@@ -221,7 +221,7 @@ tuist sandbox snapshots list --account "$TUIST_ACCOUNT" --json
 # Запуск Mac из снимка (или без снимка: заменить --snapshot <snapshot-id> на --xcode 27.3)
 tuist sandbox create --account "$TUIST_ACCOUNT" --snapshot <snapshot-id> \
   --vcpus 8 --memory-gb 24 --lifetime-minutes 40 --wait-timeout 5m --json
-#   {"id": "3f701b46-...", "status": "active", "state": "running", "platform": "darwin", "lifetime_seconds": 2400, ...}
+#   {"id": "3f701b46-...", "status": "active", "state": "running", "platform": "darwin", ...}
 
 # Передача кода, обратный проброс порта сервера с Linux-машины Capy (в фоне), команды и копирование видео
 tuist sandbox sync <id> --account "$TUIST_ACCOUNT" --path <копия репозитория> --to /Users/runner/work/<папка>
@@ -229,15 +229,17 @@ tuist sandbox port-forward <id> <порт>:127.0.0.1:<порт> -R --account "$T
 tuist sandbox exec <id> --account "$TUIST_ACCOUNT" -- '<команда>'
 tuist sandbox cp --account "$TUIST_ACCOUNT" <id>:<файл> <локальный файл>
 
-# Снимок: создание (Mac на это время перезапускается), ожидание готовности и удаление старого
+# Если нужно создать или обновить снимок — сделать это после копирования видео и до удаления Mac (Mac перезапускается)
 tuist sandbox snapshots create <id> --account "$TUIST_ACCOUNT" --name mono-<продукт> --expires-in-hours 720 --json
 #   {"id": "8e857860-...", "status": "saving", "expires_at": "2027-01-26T08:35:21Z", ...}
-tuist sandbox snapshots show <new-snapshot-id> --account "$TUIST_ACCOUNT" --json   # ждать "status": "ready"
-tuist sandbox snapshots delete <old-snapshot-id> --yes --account "$TUIST_ACCOUNT"
 
-# Остановка Mac (обязательно сразу после видео/снимка и при ошибке) и проверка, что машин не осталось
+# Остановка Mac — сразу после копирования видео (и snapshots create, если он выполнялся) и при любой ошибке
 tuist sandbox delete <id> --yes --account "$TUIST_ACCOUNT"
 tuist sandbox list --account "$TUIST_ACCOUNT" --json   # после остановки "total_count": 0
+
+# При обновлении снимка — ждать готовности нового и только после этого удалить старый
+tuist sandbox snapshots show <new-snapshot-id> --account "$TUIST_ACCOUNT" --json   # ждать "status": "ready"
+tuist sandbox snapshots delete <old-snapshot-id> --yes --account "$TUIST_ACCOUNT"
 ```
 
 Известные ответы отказов: отклонённый ключ — `"You need to be authenticated to access this resource."` (код `1`); отсутствующий снимок — `"Snapshot not found. (not_found)"` (код `1`).

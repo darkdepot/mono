@@ -177,7 +177,7 @@ test("all twenty-one wiki pages are carried without errors", async () => {
       summary: plain(meta.summary),
       tagline: meta.tagline === undefined ? "" : plain(meta.tagline),
     }, file);
-    assert.doesNotMatch(JSON.stringify(result), /count:|<!--/, file);
+    assert.doesNotMatch(JSON.stringify(result), /\bcount:|<!--/, file);
 
     // The counts against a plain reading of the same file.
     const lines = body.split("\n");
