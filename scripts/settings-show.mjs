@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
-import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, sectionLabel, settingsFile } from './settings.mjs';
+import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, roleScope, sectionLabel, settingsFile, settingsHosts } from './settings.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 import { workerLaunch, workerTransport } from './worker-transport.mjs';
@@ -17,8 +17,7 @@ import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const HOSTS = ['claude-code', 'codex'];
-const HOST_LABELS = { 'claude-code': 'Claude Code', codex: 'Codex' };
+export const HOST_LABELS = { 'claude-code': 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 export const ROLE_LABELS = {
   orchestrator: 'Оркестратор', 'second-voice': 'Второй голос', 'second-voice-alt': 'Второй голос для оркестратора GPT',
   'worker-default': 'Основной исполнитель', 'worker-complex': 'Сложный исполнитель', 'worker-claude': 'Исполнитель Claude',
@@ -60,8 +59,10 @@ function roleView(role, host, settings, defaults) {
 
 // The same settings with the active personal profile laid over one role, as its launch resolves it (MONO-819).
 function profileSettings(settings, role, host, packRoot, active) {
-  const { config: merged, sources } = withProfile(settings.merged, role, { host, packRoot, active });
-  if (merged === settings.merged) return settings;
+  if (!Object.hasOwn(active.roles, role)) return settings;
+  const scoped = roleScope(settings.merged, role, packDefaults(packRoot).models);
+  const { config: merged, sources } = withProfile(scoped, role, { host, packRoot, active });
+  if (merged === scoped) return settings;
   let route, aliases = [];
   try { route = roleRoute(role, merged, { host, packRoot }); aliases = resolveAliases(merged, packRoot).aliases; }
   catch (error) { route = { error: error.message }; }
@@ -73,22 +74,24 @@ function profileSettings(settings, role, host, packRoot, active) {
 function workerSettings(settings, role, host, packRoot, active) {
   const transport = settings.raw.orchestration?.transport;
   if (transport != null && !workerTransport(transport)) return profileSettings(settings, role, host, packRoot, active);
-  const own = settings.merged.models?.roles?.[role] ?? {}, product = productWorker(settings.merged, role, { packRoot, transport });
+  const defaults = packDefaults(packRoot);
+  const scoped = roleScope(settings.merged, role, defaults.models);
+  const own = scoped.models?.roles?.[role] ?? {}, product = productWorker(scoped, role, { packRoot, transport });
   // The pinned transport of another family brought its engine and the legacy fields.
   const inherited = product.engine !== own.engine, personal = Object.hasOwn(active.roles, role);
   let launch;
   try {
-    launch = workerLaunch(settings, role, active, packRoot);
+    launch = workerLaunch({ ...settings, merged: scoped }, role, active, packRoot);
     const mismatch = personal && modelMismatch(role, launch.route);
     if (mismatch) throw new Error(mismatch);
   }
-  catch (error) { launch = { config: settings.merged, sources: {}, route: { error: error.message } }; }
+  catch (error) { launch = { config: scoped, sources: {}, route: { error: error.message } }; }
   const { models } = launch.config;
   const merged = personal || !inherited ? launch.config : { ...launch.config, models: { ...models, roles: { ...models?.roles, [role]: product } } };
   let aliases = [];
   try { ({ aliases } = resolveAliases(merged, packRoot)); } catch { /* the route names the reason */ }
   const named = { ...(transport != null && { engine: 'product' }), ...(inherited && Object.fromEntries(['model', 'effort', 'provider']
-    .map(field => [field, product[field] !== undefined && !(field === 'model' && Object.hasOwn(packDefaults(packRoot).models.aliases, product.model)) ? 'product' : 'pack']))) };
+    .map(field => [field, product[field] !== undefined && !(field === 'model' && Object.hasOwn(defaults.models.aliases, product.model)) ? 'product' : 'pack']))) };
   return { merged, aliases, effective: { models: { [host]: { [role]: launch.route } } },
     sources: { ...settings.sources, ...Object.fromEntries(Object.entries({ ...named, ...launch.sources }).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
@@ -160,10 +163,11 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
   if (comparison && !comparison.available) comparison.reason = 'the other pack version has no settings defaults file';
   const next = comparison?.available ? settingsView({ file, worktree, config, choices, packRoot: to, profile }) : null;
   if (next) comparison.errors = next.errors;
+  const hosts = settingsHosts(defaults);
   const roles = {};
   for (const role of Object.keys(defaults.models.roles)) {
     roles[role] = {};
-    for (const host of HOSTS) {
+    for (const host of hosts) {
       const view = roleView(role, host, !profile ? settings
         : (['worker-default', 'worker-complex'].includes(role) ? workerSettings : profileSettings)(settings, role, host, packRoot, profile), defaults);
       const other = next?.roles[role]?.[host];
@@ -241,9 +245,10 @@ export function renderText(view) {
   lines.push('', 'Роли:');
   for (const [role, hosts] of Object.entries(view.roles)) {
     const label = ROLE_LABELS[role] ?? role;
-    const [first, second] = HOSTS.map(host => roleLine(hosts[host]));
-    if (first === second) lines.push(`${label}: ${first}`);
-    else for (const host of HOSTS) lines.push(`${label} (${HOST_LABELS[host]}): ${roleLine(hosts[host])}`);
+    const hostNames = Object.keys(hosts);
+    const roleLines = hostNames.map(host => roleLine(hosts[host]));
+    if (hostNames.length && roleLines.every(line => line === roleLines[0])) lines.push(`${label}: ${roleLines[0]}`);
+    else for (let i = 0; i < hostNames.length; i++) lines.push(`${label} (${HOST_LABELS[hostNames[i]] ?? hostNames[i]}): ${roleLines[i]}`);
   }
   lines.push('', 'Остальное:', ...view.values.map(valueText));
   if (view.deprecated.length || view.legacyModels.length) {

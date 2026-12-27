@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { configFile, packDefaults, roleRoute, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
+import { configFile, packDefaults, roleRoute, roleScope, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
 import { providerFor, SHORT_CLAUDE_MODEL, stateRoot, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
@@ -86,7 +86,7 @@ function entryEngine({ engine, transport, model } = {}) {
 export function productWorker(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
   const own = config.models?.roles?.[role] ?? {}, engine = TRANSPORT_ENGINES[transport];
   if (!engine || ['model', 'engine', 'transport'].some(field => own[field] !== undefined)) return own;
-  try { if (roleRoute(role, config, { packRoot }).engine === engine) return own; } catch { return own; }
+  try { if (roleRoute(role, roleScope(config, role, packDefaults(packRoot).models), { packRoot }).engine === engine) return own; } catch { return own; }
   const { transport: _transport, ...legacy } = (role === 'worker-default' && engine === 'claude' && config.models?.roles?.['worker-claude']) || {};
   return { ...legacy, ...own, engine };
 }
@@ -101,7 +101,7 @@ export function withProfile(config, role, { host, packRoot, active = activeProfi
   const product = worker ? productWorker(config, role, { packRoot, transport }) : config.models?.roles?.[role] ?? {};
   // A worker runs on the product's pinned transport, whatever family its role would resolve to.
   let productEngine = worker ? TRANSPORT_ENGINES[transport] : undefined;
-  try { productEngine ??= roleRoute(role, config, { host, packRoot }).engine; } catch { /* the launch names the reason */ }
+  try { productEngine ??= roleRoute(role, roleScope(config, role, packDefaults(packRoot).models), { host, packRoot }).engine; } catch { /* the launch names the reason */ }
   // Another family drops the product's engine, transport, model, provider and effort.
   const switched = engine !== undefined && engine !== productEngine;
   const next = switched ? { ...entry, engine } : { ...product, ...entry };
@@ -219,20 +219,106 @@ function editRoles(data, command, options) {
   if (command === 'set' && options.profile === undefined) activate(data, name);
 }
 
-async function report(roles, options, active) {
+function roleSource(view) {
+  if (!view || view.error) return null;
+  const sources = new Set([view.family?.source, view.model?.source, view.effort?.source, view.provider?.source].filter(Boolean));
+  if (sources.has('profile') && sources.has('product')) return 'из личного профиля и настроек продукта';
+  if (sources.has('profile')) return 'из личного профиля';
+  if (sources.has('product')) return 'закреплено продуктом';
+  return 'следует за паком';
+}
+
+function problemFromProfile(entry, problem) {
+  if (!entry) return false;
+  if (/противоречит orchestration\.transport/u.test(problem)) return false;
+  if (/только по подписке|native subscription|native .* route|\bprovider\b/u.test(problem)) return entry.provider !== undefined;
+  if (/unsupported effort/u.test(problem)) return entry.effort !== undefined;
+  if (/unsupported engine\/transport/u.test(problem)) return entry.engine !== undefined || entry.transport !== undefined;
+  return entry.model !== undefined || entry.engine !== undefined || entry.transport !== undefined;
+}
+
+function problemHint(role, route, problem, entry) {
+  const fromProfile = problemFromProfile(entry, problem);
+  const unset = `unset --role ${role}`;
+  if (route?.engine === 'antigravity' && /^(opus|sonnet|haiku)/u.test(route.model ?? '')) {
+    return fromProfile
+      ? `Antigravity не принимает короткие имена Claude; укажите полное имя Claude через \`set --role ${role} --engine antigravity --model <claude-…>\`, модель Gemini или уберите переопределение (\`${unset}\`)`
+      : `Antigravity не принимает короткие имена Claude; в настройках продукта укажите для \`${role}\` полное имя Claude, модель Gemini или уберите переопределение`;
+  }
+  if (/только короткое имя/u.test(problem)) {
+    return fromProfile
+      ? `укажите короткое имя (\`set --role ${role} --model opus|sonnet|haiku|fable\`) или уберите переопределение (\`${unset}\`)`
+      : `в настройках продукта укажите для \`${role}\` короткое имя (\`opus\`, \`sonnet\`, \`haiku\`, \`fable\`) или уберите переопределение`;
+  }
+  if (/только по подписке/u.test(problem)) {
+    return fromProfile
+      ? `уберите поле \`provider\` для \`${role}\` в личном профиле (${profilesFile()}) или сбросьте роль (\`${unset}\`)`
+      : `уберите поле \`provider\` для \`${role}\` в настройках продукта или запускайте вне Workbench`;
+  }
+  if (/requires the native subscription|requires a native .* route/u.test(problem)) {
+    return fromProfile
+      ? `уберите поле \`provider\` для \`${role}\` в личном профиле (${profilesFile()}) или сбросьте роль (\`${unset}\`)`
+      : `уберите поле \`provider\` для \`${role}\` в настройках продукта`;
+  }
+  if (/противоречит orchestration\.transport/u.test(problem)) {
+    return `в настройках продукта согласуйте \`orchestration.transport\` с семьёй \`${role}\` или уберите \`orchestration.transport\`, чтобы транспорт выбирался по роли`;
+  }
+  if (/unsupported engine\/transport/u.test(problem)) {
+    if (/engine: "codex"/u.test(problem)) {
+      return fromProfile
+        ? `замените \`engine\` для \`${role}\` на \`codex\` в личном профиле (${profilesFile()}) или задайте роль командой \`set --role ${role} --engine gpt\``
+        : `замените в настройках продукта \`"engine": "gpt"\` на \`"engine": "codex"\` для роли \`${role}\``;
+    }
+    return fromProfile
+      ? `укажите поддерживаемый движок (\`claude\`, \`codex\` или \`antigravity\`) для \`${role}\` в личном профиле или сбросьте роль (\`${unset}\`)`
+      : `укажите в настройках продукта для \`${role}\` поддерживаемый \`engine\` (\`claude\`, \`codex\` или \`antigravity\`)`;
+  }
+  if (/модель другой семьи|does not run on engine/u.test(problem)) {
+    return fromProfile
+      ? `подберите модель и движок одной семьи через \`set --role ${role} --engine <claude|gpt|antigravity> --model <модель>\` или уберите переопределение (\`${unset}\`)`
+      : `в настройках продукта задайте для \`${role}\` модель и \`engine\` одной семьи (\`claude\`, \`codex\` или \`antigravity\`) либо уберите лишнее поле`;
+  }
+  if (/unsupported effort/u.test(problem)) {
+    return fromProfile
+      ? `укажите допустимую глубину через \`set --role ${role} --effort low|medium|high|xhigh\` или сбросьте роль (\`${unset}\`)`
+      : `укажите в настройках продукта допустимое значение \`effort\` для \`${role}\``;
+  }
+  if (/names the .* family; engine .* is another family/u.test(problem)) {
+    return fromProfile
+      ? `уберите конфликтующий \`engine\` или замените псевдоним через \`set --role ${role} ...\` (либо \`${unset}\`)`
+      : `в настройках продукта уберите конфликтующий \`engine\` у \`${role}\` или используйте псевдоним его семьи`;
+  }
+  if (/no known review family/u.test(problem)) {
+    return fromProfile
+      ? `укажите модель GPT, Claude или Gemini через \`set --role ${role} --model <модель>\` или сбросьте роль (\`${unset}\`)`
+      : `в настройках продукта укажите для \`${role}\` модель GPT, Claude или Gemini`;
+  }
+  return fromProfile
+    ? `исправьте запись \`${role}\` в личном профиле (${profilesFile()}) или сбросьте её (\`${unset}\`)`
+    : `исправьте запись \`${role}\` в настройках продукта и перепроверьте через \`settings-show.mjs\``;
+}
+
+async function report(roles, options, active, { show = false } = {}) {
   const { launchView } = await import('./agent-launch.mjs');
-  const { ROLE_LABELS } = await import('./settings-show.mjs');
+  const { HOST_LABELS, ROLE_LABELS, settingsView } = await import('./settings-show.mjs');
   const { hostKind, chatHost } = await import('./workbench-host.mjs');
   const host = options.host ?? chatHost() ?? 'codex';
   const workbench = hostKind() === 'workbench';
   const local = path.resolve(options.config ?? configFile('.')), file = options.config || fs.existsSync(local) ? local : undefined;
+  if (show) console.log(`Среда: ${workbench ? `Workbench (${HOST_LABELS[host] ?? host})` : (HOST_LABELS[host] ?? host)}`);
+  const view = roles.some(takesProfile) ? settingsView({ ...(file ? { file } : { config: {}, choices: null }), profile: active }) : null;
   const label = role => ROLE_LABELS[role] ?? role;
   const lines = [], blocked = [];
   for (const role of roles.filter(takesProfile)) {
     const { route, problem } = await launchView({ role, host, file, workbench });
-    if (problem) blocked.push(`- ${label(role)}: ${problem}`);
-    // Claude and Antigravity both run Claude models, so the name alone does not say where.
-    else lines.push(`- ${label(role)}: ${route.model}${/^claude-/u.test(route.model) ? ` в ${route.engine === 'antigravity' ? 'Antigravity' : 'Claude'}` : ''}, глубина ${route.effort}`);
+    if (problem) {
+      const hint = problemHint(role, route, problem, active.roles[role]);
+      blocked.push(`- ${label(role)}: ${problem.replace(/\.+$/u, '')}. Что исправить: ${hint}`);
+    } else {
+      const source = roleSource(view?.roles?.[role]?.[host]);
+      // Claude and Antigravity both run Claude models, so the name alone does not say where.
+      lines.push(`- ${label(role)}: ${route.model}${/^claude-/u.test(route.model) ? ` в ${route.engine === 'antigravity' ? 'Antigravity' : 'Claude'}` : ''}, глубина ${route.effort}${source ? `, ${source}` : ''}`);
+    }
   }
   if (lines.length) console.log(['Действует на новые запуски:', ...lines].join('\n'));
   if (blocked.length) console.log([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n'));
@@ -262,10 +348,13 @@ async function main([command, ...args]) {
   if (active.problem) { warned = true; console.log(active.problem); }
   console.log(active.name ? `Включён профиль «${active.name}»` : 'Личный профиль не включён, действуют обычные настройки');
   if (command === 'show') try { console.log('Профили: ' + (Object.keys(readProfiles().profiles).join(', ') || 'нет')); } catch { /* named above */ }
-  const roles = [...new Set([...Object.keys(before.roles), ...Object.keys(active.roles)])]
-    .filter(role => command === 'show' || JSON.stringify(before.roles[role]) !== JSON.stringify(active.roles[role]));
+  const packRoles = Object.keys(packDefaults().models.roles).filter(takesProfile);
+  const roles = command === 'show'
+    ? [...new Set([...packRoles, ...Object.keys(active.roles)])]
+    : [...new Set([...Object.keys(before.roles), ...Object.keys(active.roles)])]
+        .filter(role => JSON.stringify(before.roles[role]) !== JSON.stringify(active.roles[role]));
   if (options.profile && options.profile.normalize('NFC') !== active.name) console.log(`Профиль «${options.profile}» сохранён, но не включён`);
-  await report(roles, options, active);
+  await report(roles, options, active, { show: command === 'show' });
   if (roles.length && command !== 'show') console.log('Начатые задачи доживают на своих моделях');
 }
 

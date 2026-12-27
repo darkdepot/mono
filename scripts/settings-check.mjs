@@ -517,7 +517,7 @@ function failures(config) { const out = []; validateConfig(config, out); return 
 function readerView(main, choices, packRoot) {
   const { effective, errors } = readSettings({ config: main, choices, packRoot });
   const out = structuredClone(effective);
-  for (const host of HOSTS) if (out.models?.[host]) { delete out.models[host].autoreview; for (const route of Object.values(out.models[host])) delete route.fingerprint; }
+  for (const host of Object.keys(out.models ?? {})) { delete out.models[host].autoreview; for (const route of Object.values(out.models[host])) delete route.fingerprint; }
   return JSON.stringify({ out, errors: errors.filter(text => !/autoreview/.test(text)) });
 }
 async function verifyPlan(before, after, packRoot, { main, choices } = {}) {

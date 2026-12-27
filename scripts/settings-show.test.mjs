@@ -260,3 +260,81 @@ test('MONO-1266: settings-show warns once when both config files exist and omits
     assert.doesNotMatch(show('--repo', dir).stdout, /оба файла настроек/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('MONO-1338: settings-show includes Antigravity, collapses identical 3-host roles, and keeps --to working with older packs without antigravity', () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-agy-'));
+  try {
+    const file = scratchFile(path.join(scratch, 'product'), {
+      schemaVersion: 1, projectName: 'Fixture Agy', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
+    });
+    const text = show('--config', file);
+    assert.equal(text.status, 0, text.stderr);
+    // Host-dependent roles show all three hosts.
+    for (const [label, role] of [['Помощник идей', 'idea-helper'], ['Разведчик', 'scout']]) {
+      assert.ok(text.stdout.includes(`${label} (Claude Code): ${model(role, 'claude')}, глубина ${effort(role, 'claude')}, следует за паком`), text.stdout);
+      assert.ok(text.stdout.includes(`${label} (Codex): ${model(role, 'gpt')}, глубина ${effort(role, 'gpt')}, следует за паком`), text.stdout);
+      assert.ok(text.stdout.includes(`${label} (Antigravity): ${model(role, 'antigravity')}, глубина ${effort(role, 'antigravity')}, следует за паком`), text.stdout);
+    }
+    assert.ok(text.stdout.includes(`Второй голос (Claude Code): ${model('second-voice', 'gpt')}`), text.stdout);
+    assert.ok(text.stdout.includes(`Второй голос (Codex): ${model('second-voice', 'claude')}`), text.stdout);
+    assert.ok(text.stdout.includes(`Второй голос (Antigravity): ${model('second-voice', 'gpt')}`), text.stdout);
+    // Host-independent roles collapse into one line without host labels.
+    assert.match(text.stdout, /^Этап Idea: [^(\n]+следует за паком$/m);
+    assert.doesNotMatch(text.stdout, /^Этап Idea \(/m);
+
+    const json = JSON.parse(show('--config', file, '--json').stdout);
+    assert.deepEqual(Object.keys(json.roles.scout), ['claude-code', 'codex', 'antigravity']);
+    assert.equal(json.roles.scout.antigravity.model.resolved, model('scout', 'antigravity'));
+    assert.equal(json.roles['idea-helper'].antigravity.model.resolved, model('idea-helper', 'antigravity'));
+
+    // Older pack without antigravity in hostFamilies still compares cleanly via --to.
+    const older = path.join(scratch, 'older-no-agy');
+    for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(older, name), { recursive: true });
+    fs.writeFileSync(path.join(older, 'VERSION'), '0.50.0\n');
+    const olderDefaultsFile = path.join(older, 'scripts/settings-defaults.json');
+    const olderDefaults = JSON.parse(fs.readFileSync(olderDefaultsFile, 'utf8'));
+    delete olderDefaults.models.hostFamilies.antigravity;
+    olderDefaults.models.roles['code-review'].claude.model = nextReviewer;
+    fs.writeFileSync(olderDefaultsFile, JSON.stringify(olderDefaults));
+
+    const compared = show('--config', file, '--to', older);
+    assert.equal(compared.status, 0, compared.stderr);
+    assert.ok(compared.stdout.includes(`модель сменится с ${model('code-review', 'claude')} на ${nextReviewer}`), compared.stdout);
+    const comparedJson = JSON.parse(show('--config', file, '--to', older, '--json').stdout);
+    assert.equal(comparedJson.comparison.available, true);
+    assert.deepEqual(comparedJson.comparison.errors, []);
+    assert.equal(comparedJson.roles.scout.antigravity.model.resolved, model('scout', 'antigravity'));
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
+test('MONO-1338: a broken role in product config is isolated in settings-show and engine "gpt" hints codex', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-iso-'));
+  try {
+    const file = scratchFile(dir, {
+      schemaVersion: 1, projectName: 'Fixture Iso', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
+      models: { roles: { 'stage-idea': { engine: 'gpt' }, qa: { effort: 'low' } } },
+    });
+    const run = show('--config', file);
+    assert.equal(run.status, 1);
+    assert.match(run.stdout, /^Этап Idea: ошибка: models: stage-idea: unsupported engine\/transport.*engine: "codex"/m);
+    assert.match(run.stdout, /Тестировщик \(модель\): .*глубина low закреплена продуктом/);
+    assert.match(run.stdout, /^Этап Handoff: .*следует за паком$/m);
+    assert.doesNotMatch(run.stdout, /not resolved/);
+
+    const view = JSON.parse(show('--config', file, '--json').stdout);
+    assert.match(view.roles['stage-idea'].antigravity.error, /unsupported engine\/transport.*codex/);
+    assert.equal(view.roles.qa.antigravity.effort.resolved, 'low');
+    assert.equal(view.roles.qa.antigravity.effort.source, 'product');
+    assert.equal(view.roles['stage-handoff'].codex.error, undefined);
+
+    // Broken alias on one role also stays isolated from the other roles.
+    scratchFile(dir, {
+      schemaVersion: 1, projectName: 'Fixture Alias Iso', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
+      models: { roles: { 'stage-idea': { engine: 'claude', model: 'gpt-latest' }, qa: { model: 'claude-latest' } } },
+    });
+    const aliasView = JSON.parse(show('--config', file, '--json').stdout);
+    assert.match(aliasView.roles['stage-idea'].codex.error, /gpt-latest names the gpt family/);
+    assert.equal(aliasView.roles.qa.codex.model.alias, 'claude-latest');
+    assert.equal(aliasView.roles.qa.codex.model.resolved, model('qa', 'claude'));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
