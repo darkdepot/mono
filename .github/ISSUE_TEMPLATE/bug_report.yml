@@ -1,0 +1,62 @@
+name: Сообщение об ошибке
+description: Сообщить о проблеме в работе Mono
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Не вставляйте сюда ключи доступа, токены и личные данные.
+        Если вы нашли уязвимость безопасности, не открывайте публичный Issue: сообщите о ней закрыто, как описано в [SECURITY.md](https://github.com/darkdepot/mono/blob/main/SECURITY.md).
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Что вы делали
+      description: Опишите шаги, которые привели к ошибке, и приложите команды, если запускали их вручную.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Что ожидали увидеть
+      description: Как, по вашему мнению, Mono должен был сработать.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Что вышло на самом деле
+      description: Опишите фактический результат и приложите вывод или текст ошибки без ключей и личных данных.
+    validations:
+      required: true
+
+  - type: input
+    id: mono_version
+    attributes:
+      label: Версия Mono
+      description: Укажите версию плагина, тег или коммит репозитория.
+      placeholder: Например, 0.99.0 или commit SHA
+    validations:
+      required: true
+
+  - type: input
+    id: client
+    attributes:
+      label: Claude Code или Codex
+      description: В какой программе возникла ошибка и какая у неё версия.
+      placeholder: Например, Claude Code или Codex (и версия, если известна)
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Система
+      description: Укажите операционную систему и версию Node.js (команда node -v).
+      placeholder: Например, macOS 15, Node.js 22.14
+    validations:
+      required: true
