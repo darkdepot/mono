@@ -6129,3 +6129,122 @@ test('MONO-1389: short commands status, check, gh and vercel keep the short cli 
     assert.ok(Date.now() - started < maxShortWallMs, 'vercel must time out at cliTimeoutMs, not localActionTimeoutMs');
   }
 });
+
+test('MONO-1394: retry confirms surviving install after timeout with installing=true on command and local targets', async t => {
+  for (const kind of ['command', 'local']) {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    fs.writeFileSync(
+      path.join(f.root, 'local.mjs'),
+      `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){if(s.failStatus){fs.writeFileSync(p,JSON.stringify(s));console.error('status unavailable');process.exit(1);}console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){s.local={...s.local,installing:true};fs.writeFileSync(p,JSON.stringify(s));setTimeout(()=>{},10_000);}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`,
+    );
+    const key = digest(target).slice(0, 16);
+    const clock = () => ({
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      cliTimeoutMs: 1_000,
+      localActionTimeoutMs: 700,
+    });
+
+    const first = await runDeploy('local', { ...f.request, target: 0 }, clock());
+    assert.equal(first.state, 'stopped', `${kind}: timed-out install with installing=true must stop`);
+    assert.match(first.reason, /команда install прервана по времени/);
+    assert.match(first.reason, /installing=true/);
+    assert.equal(f.savedRun().intents[`${key}:install`]?.ownershipUnproven, true, `${kind}: ownershipUnproven must be recorded`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+
+    // Still installing -> retry stops without second install or rollback.
+    const stillInstalling = await runDeploy('local', { ...f.request, target: 0 }, clock());
+    assert.equal(stillInstalling.state, 'stopped', `${kind}: retry while still installing must stop`);
+    assert.match(stillInstalling.reason, /installing=true/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+
+    // Unavailable status -> retry stops without second install or rollback.
+    f.mutate(s => { s.failStatus = true; });
+    const unavailable = await runDeploy('local', { ...f.request, target: 0 }, clock());
+    assert.equal(unavailable.state, 'stopped', `${kind}: retry with unavailable status must stop`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    f.mutate(s => { s.failStatus = false; });
+
+    // Surviving child finishes on exact target commit M after intent -> retry confirms without second install.
+    f.mutate(s => {
+      s.local = { copyCommit: M, processCommit: M, startedAt: T + 1_000, installing: false, restoring: false };
+    });
+    const retry = await runDeploy('local', { ...f.request, target: 0 }, clock());
+    assert.equal(retry.state, 'proven', `${kind}: retry must confirm surviving install (${retry.reason ?? ''})`);
+    assert.equal(f.read().local.processCommit, M);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, `${kind}: must not run install a second time`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+    assert.equal(f.savedRun().stop, undefined, `${kind}: stop marker must clear after confirmation`);
+    await f.check('scenario', 'green', M, 'local');
+    assert.equal((await f.call('outcome')).outcome, 'выкатили и проверили');
+  }
+});
+
+test('MONO-1394: ownershipUnproven keeps MONO-1017 protection for foreign commit, split-brain commits, and stale startedAt, and rolls back broken exact commit', async t => {
+  const startTimedOutInstall = async kind => {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    fs.writeFileSync(
+      path.join(f.root, 'local.mjs'),
+      `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){s.local={...s.local,installing:true};fs.writeFileSync(p,JSON.stringify(s));setTimeout(()=>{},10_000);}else{s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}`,
+    );
+    const clock = () => ({
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      cliTimeoutMs: 1_000,
+      localActionTimeoutMs: 700,
+    });
+    const first = await runDeploy('local', { ...f.request, target: 0 }, clock());
+    assert.equal(first.state, 'stopped');
+    assert.match(first.reason, /installing=true/);
+    return { f, clock };
+  };
+
+  // 1. Different commit (FM) after timeout -> stops without rollback on both command and local.
+  for (const kind of ['command', 'local']) {
+    const { f, clock } = await startTimedOutInstall(kind);
+    f.mutate(s => { s.local = { copyCommit: FM, processCommit: FM, startedAt: T + 1_000, installing: false, restoring: false }; });
+    const retry = await runDeploy('local', { ...f.request, target: 0 }, clock());
+    assert.equal(retry.state, 'stopped', `${kind}: foreign commit must stay stopped`);
+    assert.match(retry.reason, /авторство сборки не доказано, чужую установку не откатываю/);
+    assert.equal(f.read().local.processCommit, FM, `${kind}: foreign commit must stay untouched`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+
+  // 2. Split-brain (copyCommit !== processCommit) and stale startedAt (< intent.at) -> stop without rollback.
+  {
+    const { f, clock } = await startTimedOutInstall('local');
+    for (const [label, state] of [
+      ['copy=M process=OLD', { copyCommit: M, processCommit: OLD, startedAt: T + 1_000, installing: false, restoring: false }],
+      ['copy=OLD process=M', { copyCommit: OLD, processCommit: M, startedAt: T + 1_000, installing: false, restoring: false }],
+      ['startedAt before intent', { copyCommit: M, processCommit: M, startedAt: T - 1_000, installing: false, restoring: false }],
+    ]) {
+      f.mutate(s => { s.local = state; });
+      const retry = await runDeploy('local', { ...f.request, target: 0 }, clock());
+      assert.equal(retry.state, 'stopped', `${label}: must stay stopped`);
+      assert.match(retry.reason, /авторство сборки не доказано, чужую установку не откатываю/);
+      assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, `${label}: no second install`);
+      assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0, `${label}: no rollback`);
+    }
+  }
+
+  // 3. Exact surviving commit M confirmed, then health check fails twice -> rolls back broken M to baseline OLD.
+  {
+    const { f, clock } = await startTimedOutInstall('command');
+    f.mutate(s => {
+      s.local = { copyCommit: M, processCommit: M, startedAt: T + 1_000, installing: false, restoring: false };
+      s.healthByCommit = { [M]: 1, [OLD]: 0 };
+    });
+    const retry = await runDeploy('local', { ...f.request, target: 0, repairIssue: 'MONO-424' }, clock());
+    assert.equal(retry.state, 'rolled-back', `broken exact commit M must roll back to baseline (${retry.reason ?? ''})`);
+    assert.equal(retry.outcome, 'откатили');
+    assert.equal(f.read().local.processCommit, OLD);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+});
