@@ -5,6 +5,49 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const versionPattern = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const maskPattern = /`[^`]+`|\[[^\[\]]*\]\([^()\s]+\)|<https?:\/\/[^>\s]+>|https?:\/\/[^\s<>()]+|«[^»]*»|\([^()]*\)/gi;
+const sentenceEnd = /(?<!\.)[.!?](?!\.)[ \t]+(?=[\p{Lu}\d`«\[])/u;
+const issueKey = "`?[A-Z][A-Z0-9]*-[1-9]\\d*`?";
+const leadingIssueKey = new RegExp(`^(?:\\*\\*)?(?:[A-Z]\\d+[ \\t]+\\()?${issueKey}\\)?(?:\\*\\*)?[ \\t]*[:—–-](?:\\*\\*)?[ \\t]+`);
+const trailingIssueKeys = new RegExp(`[ \\t]*(?:\\(closes[ \\t]+${issueKey}\\)[ \\t]+)?\\((?:closes[ \\t]+)?${issueKey}(?:[ \\t]*,[ \\t]*(?:closes[ \\t]+)?${issueKey})*\\)(?:[ \\t]*([.!?]))?[ \\t]*$`);
+
+function isFragmentLine(line) {
+  const trimmed = line.trim();
+  return /^<!--\s*fragment:/i.test(trimmed) && trimmed.endsWith("-->") && trimmed.indexOf("-->") === trimmed.length - 3;
+}
+
+function firstSentence(text) {
+  const masked = text.replace(maskPattern, match => {
+    const body = /^https?:/i.test(match) ? match.replace(/[.,!?;:]+$/, "") : match;
+    return body[0] + "_".repeat(body.length - 1) + match.slice(body.length);
+  });
+  const match = sentenceEnd.exec(masked);
+  return (match ? text.slice(0, match.index + 1) : text).trim();
+}
+
+function stripIssueKeys(text) {
+  const out = text.trim()
+    .replace(leadingIssueKey, "")
+    .replace(trailingIssueKeys, (_, punct = "") => punct);
+  return out.trim() || text.trim();
+}
+
+function collectBullets(rows) {
+  const bullets = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].inCode || rows[i].isDef) continue;
+    const match = /^[-*][ \t]+(.+)$/.exec(rows[i].line);
+    if (!match) continue;
+    const parts = [match[1].trim()];
+    for (; i + 1 < rows.length; i++) {
+      const next = rows[i + 1], trimmed = next.line.trim();
+      if (next.inCode || next.isDef || !trimmed || /^(?:#{1,6}(?:\s|$)|[-*+][ \t]|\d+[.)][ \t]|>|\|)/.test(trimmed)) break;
+      parts.push(trimmed);
+    }
+    bullets.push(parts.join(" "));
+  }
+  return bullets;
+}
 
 function markdownRows(lines) {
   let fence = null;
@@ -73,11 +116,24 @@ export function extractReleaseNotes(changelog, version) {
     return index > start && !code[index] && !definitions.has(index) && heading && versionPattern.test(heading[1]);
   });
   const end = next < 0 ? lines.length : next;
-  if (!lines.some((line, index) => index > start && index < end && !definitions.has(index) && line.trim())) throw new Error(`empty changelog section: ${version}`);
-  const body = lines.slice(start + 1, end).filter((line, index) => !versionDefinitions.has(start + 1 + index));
-  while (body.length && !body[0].trim()) body.shift();
-  while (body.length && !body.at(-1).trim()) body.pop();
-  return body.join("\n") + "\n";
+  const isFragment = (line, index) => !code[index] && isFragmentLine(line);
+  if (!lines.some((line, index) => index > start && index < end && !definitions.has(index) && !isFragment(line, index) && line.trim())) {
+    throw new Error(`empty changelog section: ${version}`);
+  }
+  const kept = [];
+  for (let row = start + 1; row < end; row++) {
+    if (versionDefinitions.has(row) || isFragment(lines[row], row)) continue;
+    const isBlank = !code[row] && !lines[row].trim();
+    if (isBlank && kept.length && !kept.at(-1).inCode && !kept.at(-1).line.trim()) continue;
+    kept.push({ line: lines[row], inCode: code[row], isDef: definitions.has(row) });
+  }
+  while (kept.length && !kept[0].inCode && !kept[0].line.trim()) kept.shift();
+  while (kept.length && !kept.at(-1).inCode && !kept.at(-1).line.trim()) kept.pop();
+  const fullBody = kept.map(row => row.line).join("\n");
+  const bullets = collectBullets(kept);
+  if (!bullets.length) return fullBody + "\n";
+  const summary = bullets.map(item => `- ${stripIssueKeys(firstSentence(item))}`).join("\n");
+  return `## Коротко\n\n${summary}\n\n## Полный список\n\n${fullBody}\n`;
 }
 
 export function releaseNotes(repo, tag) {
