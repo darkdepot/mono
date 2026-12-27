@@ -35,7 +35,7 @@ function fixture(t, { version = "1.2.3", claude = version, codex = version, chan
 test("release notes: section found, links removed, subheadings retained", t => {
   const f = fixture(t), result = f.run();
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "### Added\n\n- Release content.\n");
+  assert.equal(result.stdout, "## Коротко\n\n- Release content.\n\n## Полный список\n\n### Added\n\n- Release content.\n");
 });
 
 test("release notes: bracketed content headings do not end the version section", t => {
@@ -66,12 +66,82 @@ for (const [name, changelog, expected] of [
 test("release notes: plugin entrypoint version decoupled from bundle VERSION", t => {
   const result = fixture(t, { version: "1.2.3", claude: "1.0.0", codex: "1.0.0" }).run();
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "### Added\n\n- Release content.\n");
+  assert.equal(result.stdout, "## Коротко\n\n- Release content.\n\n## Полный список\n\n### Added\n\n- Release content.\n");
+});
+
+test("release notes: summary strips issue keys, fragment markers removed outside fences", t => {
+  const changelog = [
+    "## [1.2.3] - 2026-12-27",
+    "",
+    "<!-- fragment: MONO-101 sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->",
+    "- Права записи остались только у публикации. Остальные шаги только читают (MONO-101).",
+    "",
+    "<!-- fragment: MONO-102 sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 -->",
+    "- MONO-102: В политике безопасности дана прямая ссылка (MONO-102, MONO-103).",
+    "- **MONO-603**: Проверка выпуска объясняет причину отказа. Вторая фраза.",
+    "- **T6 (MONO-993):** Запуск продуктов закрыт до решения.",
+    "",
+    "```md",
+    "<!-- fragment: MONO-999 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->",
+    "```",
+    "",
+    "## [1.2.2]",
+    "Older.",
+    "",
+  ].join("\n");
+  const result = fixture(t, { changelog }).run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, [
+    "## Коротко",
+    "",
+    "- Права записи остались только у публикации.",
+    "- В политике безопасности дана прямая ссылка.",
+    "- Проверка выпуска объясняет причину отказа.",
+    "- Запуск продуктов закрыт до решения.",
+    "",
+    "## Полный список",
+    "",
+    "- Права записи остались только у публикации. Остальные шаги только читают (MONO-101).",
+    "",
+    "- MONO-102: В политике безопасности дана прямая ссылка (MONO-102, MONO-103).",
+    "- **MONO-603**: Проверка выпуска объясняет причину отказа. Вторая фраза.",
+    "- **T6 (MONO-993):** Запуск продуктов закрыт до решения.",
+    "",
+    "```md",
+    "<!-- fragment: MONO-999 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->",
+    "```",
+    "",
+  ].join("\n"));
+});
+
+test("release notes: summary preserves dots in code, links, filenames, versions, quotes, and keeps whole item without clear first sentence", t => {
+  const changelog = [
+    "## [1.2.3] - 2026-12-27",
+    "",
+    "- Команда `scripts/release-notes.mjs --tag v1.2.3. Next` готовит заметки. Вторая фраза (MONO-201).",
+    "- Ссылка [SECURITY.md](https://github.com/darkdepot/mono/blob/main/SECURITY.md) и адрес https://github.com/darkdepot/mono/security/advisories/new открывают форму. Дальше детали (MONO-202).",
+    "- Обновлены release.yml и .codex-plugin/plugin.json для v0.99.0 и 1.2.3-rc.1. Детали ниже (MONO-203).",
+    "- У проекта строка «Проект идёт в Capy.» или «Проект идёт на Mac.» без лишнего разрыва (MONO-204)",
+    "- Пункт без ясной первой фразы, только запятые и версия v0.99.0 (UTF-8) (MONO-205)",
+    "",
+  ].join("\n");
+  const result = fixture(t, { changelog }).run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.split("\n\n## Полный список\n")[0], [
+    "## Коротко",
+    "",
+    "- Команда `scripts/release-notes.mjs --tag v1.2.3. Next` готовит заметки.",
+    "- Ссылка [SECURITY.md](https://github.com/darkdepot/mono/blob/main/SECURITY.md) и адрес https://github.com/darkdepot/mono/security/advisories/new открывают форму.",
+    "- Обновлены release.yml и .codex-plugin/plugin.json для v0.99.0 и 1.2.3-rc.1.",
+    "- У проекта строка «Проект идёт в Capy.» или «Проект идёт на Mac.» без лишнего разрыва",
+    "- Пункт без ясной первой фразы, только запятые и версия v0.99.0 (UTF-8)",
+  ].join("\n"));
 });
 
 for (const [name, options, message] of [
   ["section absent", { changelog: "## [Unreleased]\nPending.\n## [1.2.2]\nOlder.\n" }, "missing changelog section"],
   ["section empty after links removed", { changelog: "## [1.2.3]\n\n[1.2.3]: https://example.invalid\n\n## [1.2.2]\nOlder.\n" }, "empty changelog section"],
+  ["section empty after fragment markers removed", { changelog: "## [1.2.3]\n\n<!-- fragment: MONO-1 sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->\n\n## [1.2.2]\nOlder.\n" }, "empty changelog section"],
   ["section empty after named links removed", { changelog: "## [1.2.3]\n\n[Unreleased]: https://example.invalid/compare\n[issue]: https://example.invalid/issue\n\n## [1.2.2]\nOlder.\n" }, "empty changelog section"],
   ["section empty after indented links removed", { changelog: "## [1.2.3]\n\n   [issue]: https://example.invalid/issue\n" }, "empty changelog section"],
   ["section empty after links without colon spacing removed", { changelog: "## [1.2.3]\n\n[issue]:https://example.invalid/issue\n" }, "empty changelog section"],
