@@ -5,12 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { atomicJson, currentBootUuid, findMonoStateRoot, isMain, processStart, runtimePackRoot, samePhysicalPath, withLock } from "./runtime.mjs";
+import { atomicJson, findMonoStateRoot, isMain, runtimePackRoot, withLock } from "./runtime.mjs";
 import { currentName } from "./mono-home.mjs";
 import { checkBusy, checkTreeClean, classifyIgnored, cleanAttempt, deleteKnownFolder, listWorktrees, measureTree, readBusySnapshot,
   readPlainJson, removeTempDir, removeWorktree, runGit, safeTrimTarget } from "./cleanup.mjs";
-import { mountName, mountParent, tempName } from "./decision-storage.mjs";
-import { VERIFICATION_OWNER_FILE } from "./host-verification-sandbox.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
 import { isOwnedCanonicalDir } from "./orchestrator/launch.mjs";
 import { bindingsDirPath, listStagedReleases, readCurrentRelease, withPointerLock } from "./pack-releases.mjs";
@@ -18,7 +16,7 @@ import { cleanQaWorkspace, finishedWorkspaceIds, WORKSPACE_FILE_RE } from "./qa-
 import { dropCodexSessions, reviewSessionsDirectory } from "./review-rounds.mjs";
 
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u, ATTEMPT_RE = /^([A-Z][A-Z0-9]*-\d+)-a([1-9]\d*)$/u, HEX40_RE = /^[0-9a-f]{40}$/u;
-const QA_DEPTH = 5, GITHUB_BATCH = 50, SCOPES = ["task", "project"], VERIFICATION_AGE_MS = 24 * 60 * 60 * 1000;
+const QA_DEPTH = 5, GITHUB_BATCH = 50, SCOPES = ["task", "project"];
 const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
 const entriesOf = dir => { try { return fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return []; } };
 const namesOf = dir => entriesOf(dir).map(entry => entry.name);
@@ -139,97 +137,7 @@ function sweepReleases(root, { snapshot, dryRun, record }) {
   }
 }
 
-function isVerificationOwnerDead(owner) {
-  const boot = currentBootUuid();
-  if (typeof owner.bootUuid === "string" && owner.bootUuid && boot && owner.bootUuid !== boot) return true;
-  try { process.kill(owner.pid, 0); } catch (error) { if (error?.code === "ESRCH") return true; }
-  if (typeof owner.procStart !== "string" || !owner.procStart) return false;
-  const live = processStart(owner.pid);
-  return Boolean(live && live !== owner.procStart);
-}
-
-function latestMtimeMs(dir, dirStat) {
-  let latest = Math.max(dirStat.mtimeMs, dirStat.ctimeMs);
-  for (const entry of entriesOf(dir)) {
-    const st = fs.lstatSync(path.join(dir, entry.name), { throwIfNoEntry: false });
-    if (st) latest = Math.max(latest, st.mtimeMs, st.ctimeMs);
-  }
-  return latest;
-}
-
-function removeTreeSafe(target) {
-  try { fs.rmSync(target, { recursive: true, force: true }); }
-  catch (error) {
-    if (!["EACCES", "EPERM", "ENOTEMPTY"].includes(error?.code)) throw error;
-    const stack = [target];
-    while (stack.length) {
-      const cur = stack.pop(), st = fs.lstatSync(cur, { throwIfNoEntry: false });
-      if (!st || st.isSymbolicLink()) continue;
-      if (st.isDirectory()) { try { fs.chmodSync(cur, 0o700); } catch {} for (const name of namesOf(cur)) stack.push(path.join(cur, name)); }
-      else try { fs.chmodSync(cur, 0o600); } catch {}
-    }
-    fs.rmSync(target, { recursive: true, force: true });
-  }
-}
-
-function defaultVerificationParent(root) {
-  if (process.platform !== "darwin") return null;
-  const stateRoot = findMonoStateRoot(root);
-  if (!stateRoot) return null;
-  try {
-    return samePhysicalPath(path.dirname(stateRoot), fs.realpathSync(os.userInfo().homedir)) ? mountParent : null;
-  } catch { return null; }
-}
-
-// Picks up abandoned /Users/Shared/.mt* and .mv* folders left by interrupted host verifications.
-// Only touches private (0700) current-user non-mounted folders: immediately when the recorded owner
-// process is proven dead, or after 24h with no open files or referencing processes otherwise.
-function sweepVerificationDirs(root, { snapshot, dryRun, record, verificationParent, minAgeMs = VERIFICATION_AGE_MS, now = Date.now,
-  isMounted = (_target, st, parentStat) => st.dev !== parentStat.dev }) {
-  const parent = verificationParent === undefined ? defaultVerificationParent(root) : verificationParent;
-  if (!parent || !exists(parent)) return;
-  const parentStat = fs.lstatSync(parent, { throwIfNoEntry: false });
-  if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) return;
-  const parentReal = fs.realpathSync(parent);
-  for (const entry of entriesOf(parentReal)) {
-    const isTemp = tempName.test(entry.name), isMount = mountName.test(entry.name);
-    if (!isTemp && !isMount) continue;
-    const target = path.join(parentReal, entry.name);
-    try {
-      if (!isOwnedCanonicalDir(target)) continue;
-      const st = fs.lstatSync(target, { throwIfNoEntry: false });
-      if (!st || (st.mode & 0o077) !== 0 || isMounted(target, st, parentStat)) continue;
-      let reason;
-      if (isMount) {
-        try { if (fs.readdirSync(target).length !== 0) continue; } catch { continue; }
-        if (now() - Math.max(st.mtimeMs, st.ctimeMs) < minAgeMs) continue;
-        reason = "abandoned verification mount point";
-      } else {
-        const owner = readPlainJson(path.join(target, VERIFICATION_OWNER_FILE));
-        if (owner.status === "ok" && isRecord(owner.data) && Number.isInteger(owner.data.pid) && owner.data.pid > 0) {
-          if (!isVerificationOwnerDead(owner.data)) continue;
-        } else if (now() - latestMtimeMs(target, st) < minAgeMs) {
-          continue;
-        }
-        reason = "abandoned verification temp folder";
-      }
-      const busy = checkBusy(target, dryRun ? snapshot : readBusySnapshot(), isMount ? "verification mount" : "verification temp");
-      if (!busy.ok) { record({ path: target, action: "keep", reason: busy.reason }); continue; }
-      let stats = { files: 0, bytes: 0 };
-      if (!dryRun) {
-        const current = fs.lstatSync(target, { throwIfNoEntry: false });
-        if (!current || !isOwnedCanonicalDir(target) || (current.mode & 0o077) !== 0 || isMounted(target, current, parentStat)) continue;
-        if (isMount) { fs.rmdirSync(target); }
-        else { stats = measureTree(target); removeTreeSafe(target); }
-      }
-      record({ path: target, action: "remove", reason, ...stats });
-    } catch (error) {
-      record({ path: target, action: "keep", reason: `error: ${oneLine(error)}` });
-    }
-  }
-}
-
-async function sweepLocked(root, { dryRun, askMerged, verificationParent, minAgeMs, now, isMounted }) {
+async function sweepLocked(root, { dryRun, askMerged }) {
   const rows = [], counts = { foreign: 0, unownedReviews: 0 };
   const record = (row, { issue = null, attempt = null, logged = false } = {}) => {
     const full = { at: new Date().toISOString(), issue, attempt, path: row.path, action: row.action, reason: row.reason, files: row.files ?? 0, bytes: row.bytes ?? 0 };
@@ -306,18 +214,16 @@ async function sweepLocked(root, { dryRun, askMerged, verificationParent, minAge
   }
 
   await step(null, {}, () => sweepReleases(root, { snapshot, dryRun, record }));
-  await step(null, {}, () => sweepVerificationDirs(root, { snapshot, dryRun, record, verificationParent, minAgeMs, now, isMounted }));
   for (const main of new Set(mains.values())) counts.foreign += (listWorktrees(main) ?? []).slice(1)
     .filter(item => exists(item.path) && !(path.dirname(item.path) === path.join(main, ".worktrees") && mains.get(path.basename(item.path).split(".")[0]) === main)).length;
   if (!dryRun) atomicJson(path.join(root, "cleanup-sweep.json"), { at: new Date().toISOString(), kept: rows.filter(row => row.action === "keep" || (row.action === "trim" && exists(row.path))), ...counts });
   return { rows, ...counts };
 }
 
-export async function sweep(root, { dryRun = false, askMerged = askMergedHeads, verificationParent, minAgeMs, now, isMounted } = {}) {
-  const options = { dryRun, askMerged, verificationParent, minAgeMs, now, isMounted };
-  if (dryRun) return sweepLocked(root, options);
+export async function sweep(root, { dryRun = false, askMerged = askMergedHeads } = {}) {
+  if (dryRun) return sweepLocked(root, { dryRun, askMerged });
   let started = false;
-  try { return await withLock(path.join(root, "cleanup-sweep.lock"), () => { started = true; return sweepLocked(root, options); }, { reclaim: true }); }
+  try { return await withLock(path.join(root, "cleanup-sweep.lock"), () => { started = true; return sweepLocked(root, { dryRun, askMerged }); }, { reclaim: true }); }
   catch (error) { if (started) throw error; return { rows: [], skipped: "another sweep is running" }; }
 }
 

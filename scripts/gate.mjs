@@ -23,7 +23,6 @@ import {
   ensureWarmVerificationVolume,
   hostVerificationSandbox,
   isBootProbeCached,
-  markVerificationTempOwner,
   prepareWarmVerificationCheckout,
   probeHostVerificationSandboxOnce,
   recordBootProbeSuccess,
@@ -1360,7 +1359,6 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
         prepareWarmVerificationCheckout(checkout, objects, head, { gitArgs: safeGitArgs, gitEnv });
         preparing = "private host verification temporary directory";
         tempRoot = createHostVerificationTemp();
-        markVerificationTempOwner(tempRoot);
         Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
         preparing = "host verification sandbox";
         decisionRoots(grants);
