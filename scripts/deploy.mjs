@@ -1512,10 +1512,10 @@ export async function runDeploy(command, request, clock = {}) {
           }
           if (recorded.error) {
             if (sameLiveState(s, previous)) return { state: 'not-executed' };
+            if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
             if (recorded.ownershipUnproven) {
               return stopUnowned(`${versionLabel(target)} изменилась (${s.copyCommit}/${s.processCommit}) после недоступного/занятого status`);
             }
-            if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
             const splitBrain = s.copyCommit !== s.processCommit;
             if (splitBrain && s.processCommit === previous.processCommit && releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
               return { state: 'occurred', value: s };
