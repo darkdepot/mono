@@ -6445,3 +6445,70 @@ test('MONO-1395: timed-out status reports command, elapsed time, limit, and read
     }
   }
 });
+
+test('MONO-1392 deploy outcome reports qa.tester: none when mono:qa did not run, keeps real passed/failed and merge gate unchanged', async t => {
+  const proveVerified = async f => {
+    await f.prove();
+    await f.check('quick', 'green', 'new', 'browser', 1);
+    await f.check('scenario', 'green', 'new', 'browser', 1);
+  };
+
+  // 1. qa/state.json exists without this task -> outcome says qa.tester: none (finished: false), no "failed" anywhere.
+  {
+    const f = fixture(t);
+    atomicJson(path.join(f.root, 'qa/state.json'), { tasks: {}, projects: {}, revision: 1 });
+    assert.equal((await f.call('merge')).state, 'merged');
+    const saved = readJson(path.join(f.root, 'qa/MONO-423', H, 'gate.json'));
+    assert.deepEqual([saved.state, saved.tester.state, saved.tester.finished], ['not-connected', 'none', false]);
+    await proveVerified(f);
+    const out = await f.call('outcome');
+    assert.equal(out.state, 'closed');
+    assert.equal(out.outcome, 'выкатили и проверили');
+    assert.equal(out.qa.state, 'not-connected');
+    assert.equal(out.qa.tester, 'none');
+    assert.deepEqual(out.qa.lists, { passed: [], holding: [], polish: [], standGap: [], separate: [] });
+    assert.equal(JSON.stringify(out).includes('failed'), false, JSON.stringify(out));
+  }
+
+  // 2. Real failed mono:qa pass on ungated merge -> outcome still reports qa.tester: failed and holding items.
+  {
+    const f = fixture(t);
+    const gatePath = qaGate(f, 'MONO-423', H, { green: false });
+    const reportPath = path.join(path.dirname(gatePath), 'task-report.json');
+    const qaCert = qaCertOf(reportPath);
+    qaCert.verdict = 'failed';
+    writeCert(reportPath, qaCert);
+    const cfg = readJson(f.config); cfg.qa.beforeMerge = false; atomicJson(f.config, cfg);
+    assert.equal((await f.call('merge')).state, 'merged');
+    await proveVerified(f);
+    const out = await f.call('outcome');
+    assert.equal(out.qa.state, 'not-connected');
+    assert.equal(out.qa.tester, 'failed');
+    assert.deepEqual(out.qa.scopes, { task: 'failed' });
+    assert.deepEqual(out.qa.lists.holding.map(row => row.item).sort(), ['A-TOPUP', 'V-BALANCE']);
+  }
+
+  // 3. Real passed mono:qa pass on ungated merge -> outcome still reports qa.tester: passed and lists.
+  {
+    const f = fixture(t);
+    qaGate(f, 'MONO-423', H, { green: true });
+    const cfg = readJson(f.config); cfg.qa.beforeMerge = false; atomicJson(f.config, cfg);
+    assert.equal((await f.call('merge')).state, 'merged');
+    await proveVerified(f);
+    const out = await f.call('outcome');
+    assert.equal(out.qa.state, 'not-connected');
+    assert.equal(out.qa.tester, 'passed');
+    assert.deepEqual(out.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
+  }
+
+  // 4. Gated risky merge with qa/state.json missing this task still blocks merge.
+  {
+    const f = fixture(t);
+    const cfg = readJson(f.config); cfg.qa.beforeMerge = true; atomicJson(f.config, cfg);
+    registerRisk(f.root, 'MONO-423', 'risky');
+    atomicJson(path.join(f.root, 'qa/state.json'), { tasks: {}, projects: {}, revision: 1 });
+    const refused = await f.call('merge');
+    assert.deepEqual([refused.state, refused.qa], ['blocked', 'failed']);
+    assert.equal(f.read().merged, false);
+  }
+});

@@ -502,9 +502,17 @@ export function ungatedTester({ root, config, issue, head, ship, shipCertificate
     ...(ship !== undefined ? { ship } : {}),
     ...(shipCertificate !== undefined ? { shipCertificate } : {}),
     scopes: true, forceGate: true, ...(state ? { state } : {}) });
-  const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
+  const rawState = state ?? (() => { try { return read(path.join(root, 'qa/state.json')); } catch { return null; } })();
+  const validTasks = Boolean(rawState && typeof rawState === 'object' && !Array.isArray(rawState)
+    && rawState.tasks && typeof rawState.tasks === 'object' && !Array.isArray(rawState.tasks));
+  const missingTask = seen.state === 'failed' && seen.connected && sha(head)
+    && validTasks && rawState.tasks[issue]?.head !== head
+    && Object.keys(seen.scopes ?? {}).length === 0;
+  const tester = missingTask ? 'none'
+    : seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
+  const finished = !missingTask && (tester === 'passed' || tester === 'none');
   return { lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}), ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),
-    tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none', ...(seen.scopes ? { scopes: seen.scopes } : {}),
+    tester: { state: tester, reason: seen.reason, finished, ...(seen.scopes ? { scopes: seen.scopes } : {}),
       ...(basis ? { basis } : {}) } };
 }
 // The gate.json the closeout reads: passed, or ungated with a tester pass that ran to a verdict (or none saved), or a

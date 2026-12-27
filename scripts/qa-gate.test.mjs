@@ -2455,3 +2455,66 @@ test('MONO-1135 only risky non-release tasks wait before merge; ordinary, releas
   const closed = closePolish({ root: f.root, config: f.config, issue: f.issue, head: main });
   assert.equal(closed.state, 'closed', JSON.stringify(closed));
 });
+
+test('MONO-1392 ungatedTester reports none with finished:false when task/head is missing from qa/state.json, keeping qa-remarks and gate decisions unchanged', t => {
+  const f = fixture(t);
+  const stateFile = path.join(f.root, 'qa/state.json');
+  const gatePath = path.join(f.root, 'qa', f.issue, f.head, 'gate.json');
+
+  // 0. No qa/state.json at all -> unchanged waiting/finished:false.
+  const noFile = ungatedTester({ root: f.root, config: f.config, issue: f.issue, head: f.head, shipCertificate: f.input.shipCertificate });
+  assert.deepEqual([noFile.tester.state, noFile.tester.finished], ['waiting', false]);
+
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.mkdirSync(path.dirname(gatePath), { recursive: true });
+
+  // 1. Task missing from qa/state.json -> ungatedTester reports state:none with finished:false; gated readGate still fails; polishRemarks still stops.
+  fs.writeFileSync(stateFile, JSON.stringify({ tasks: {}, projects: {}, revision: 1 }));
+  const missing = ungatedTester({ root: f.root, config: f.config, issue: f.issue, head: f.head, shipCertificate: f.input.shipCertificate });
+  assert.deepEqual([missing.tester.state, missing.tester.finished], ['none', false]);
+  assert.deepEqual(missing.tester.scopes, {});
+  assert.equal(JSON.stringify(missing).includes('failed'), false);
+  assert.equal(readGate(f.input).state, 'failed');
+  fs.writeFileSync(gatePath, JSON.stringify({ issue: f.issue, head: f.head, state: 'not-connected', ...missing }));
+  assert.throws(() => polishRemarks(f.root, [{ issue: f.issue, head: f.head }]), /without a finished tester outcome \(none\)/);
+
+  // 2. Entry in qa/state.json points to another head -> state:none, finished:false; gated readGate still fails.
+  fs.writeFileSync(stateFile, JSON.stringify({ tasks: { [f.issue]: { head: 'c'.repeat(40), project: null } }, projects: {}, revision: 2 }));
+  const otherHead = ungatedTester({ root: f.root, config: f.config, issue: f.issue, head: f.head, shipCertificate: f.input.shipCertificate });
+  assert.deepEqual([otherHead.tester.state, otherHead.tester.finished], ['none', false]);
+  assert.equal(readGate(f.input).state, 'failed');
+
+  // 3. Corrupt qa/state.json -> stays failed.
+  for (const raw of ['{ bad', '[]', '{"tasks":null}']) {
+    fs.writeFileSync(stateFile, raw);
+    const corrupt = ungatedTester({ root: f.root, config: f.config, issue: f.issue, head: f.head, shipCertificate: f.input.shipCertificate });
+    assert.deepEqual([corrupt.tester.state, corrupt.tester.finished], ['failed', false], raw);
+  }
+
+  // 4. Existing none (task/head in qa/state.json without expectations) keeps finished:true and passes polishRemarks.
+  const validState = { tasks: { [f.issue]: { head: f.head, project: null } }, projects: {} };
+  fs.writeFileSync(stateFile, JSON.stringify(validState));
+  const noExpectations = ungatedTester({ root: f.root, config: f.config, issue: f.issue, head: f.head, shipCertificate: f.input.shipCertificate });
+  assert.deepEqual([noExpectations.tester.state, noExpectations.tester.finished], ['none', true]);
+  fs.writeFileSync(gatePath, JSON.stringify({ issue: f.issue, head: f.head, state: 'not-connected', ...noExpectations }));
+  assert.deepEqual(polishRemarks(f.root, [{ issue: f.issue, head: f.head }]), []);
+
+  // 5. Real failed pass -> still reports failed.
+  const taskPass = f.save('task');
+  taskPass.cert.verdict = 'failed';
+  taskPass.cert.items[0].outcome = 'failed';
+  taskPass.cert.items[0].reason = 'wrong total';
+  taskPass.flush();
+  pinLegacyQaFixtureReports(f.root);
+  const failed = ungatedTester({ root: f.root, config: f.config, issue: f.issue, head: f.head, shipCertificate: f.input.shipCertificate });
+  assert.deepEqual([failed.tester.state, failed.tester.finished, failed.tester.scopes.task.state], ['failed', false, 'failed']);
+
+  // 6. Real passed pass -> still reports passed.
+  taskPass.cert.verdict = 'passed';
+  taskPass.cert.items[0].outcome = 'passed';
+  delete taskPass.cert.items[0].reason;
+  taskPass.flush();
+  pinLegacyQaFixtureReports(f.root);
+  const passed = ungatedTester({ root: f.root, config: f.config, issue: f.issue, head: f.head, shipCertificate: f.input.shipCertificate });
+  assert.deepEqual([passed.tester.state, passed.tester.finished], ['passed', true]);
+});
