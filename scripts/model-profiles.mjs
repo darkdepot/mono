@@ -328,13 +328,11 @@ async function report(roles, options, active, { show = false } = {}) {
   for (const role of roles.filter(takesProfile)) {
     const { route, problem } = await launchView({ role, host, file, workbench });
     if (problem) {
-      const named = problemRole(problem);
-      const unknown = !named ? unknownRoles.filter(name =>
-        problem.startsWith(`models: ${name}:`) ||
-        problem === `models: unknown role ${name}` ||
-        (problem.startsWith('models: unknown roles: ') && problem.slice('models: unknown roles: '.length).split(', ').includes(name))) : [];
-      const target = named ?? (unknown.length ? unknown.join(', ') : role);
-      const entry = unknown.length || (!named && productBroken(role)) ? undefined
+      const unknown = unknownRoles.filter(name => problem.startsWith(`models: ${name}:`));
+      const listed = !unknown.length ? /^models: unknown roles?:? (.+)$/u.exec(problem)?.[1] : null;
+      const named = unknown.length || listed ? null : problemRole(problem);
+      const target = listed ?? (unknown.length ? unknown.join(', ') : (named ?? role));
+      const entry = unknown.length || listed || (!named && productBroken(role)) ? undefined
         : wholeConfigRole(role)
           ? (target !== 'qa' ? attemptPersonalRoles(role, active)?.[target] : undefined)
           : (target === role ? active.roles[target] : undefined);
@@ -346,7 +344,7 @@ async function report(roles, options, active, { show = false } = {}) {
       lines.push(`- ${label(role)}: ${route.model}${/^claude-/u.test(route.model) ? ` в ${route.engine === 'antigravity' ? 'Antigravity' : 'Claude'}` : ''}, глубина ${route.effort}${source ? `, ${source}` : ''}`);
     }
   }
-  if (lines.length) console.log(['Действует на новые запуски:', ...lines].join('\n'));
+  if (lines.length) console.log(redactError(['Действует на новые запуски:', ...lines].join('\n')));
   if (blocked.length) console.log(redactError([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n')));
   const saved = roles.filter(role => !takesProfile(role) && Object.hasOwn(active.roles, role)).map(label);
   if (saved.length) console.log(`Сохранено, но не действует: ${saved.join(', ')}`);

@@ -479,20 +479,39 @@ test('MONO-1346: broken JSON names file without leaking secrets; unknown role na
     assert.match(credShow.stdout, /credential values\/fields forbidden/);
     assert.ok(!(credShow.stdout + credShow.stderr).includes(secret));
 
-    // 4. Secret-like strings placed in role names, models, or engines are redacted from error messages.
+    // 4. Secret-like strings placed in role names, models, or engines are redacted from both blocked and active output.
     const ghSecret = 'ghp_fixture0123456789abcdef0123456789';
     for (const roles of [
       { [secret]: { engine: 'codex' } },
       { 'stage-idea': { model: secret } },
+      { 'stage-idea': { model: ghSecret } },
       { 'stage-idea': { engine: secret, model: 'gpt-latest' } },
       { 'code-review': { model: ghSecret } },
     ]) {
       fs.writeFileSync(configPath, JSON.stringify({ projectName: 'Fixture', models: { roles } }, null, 2));
       const ss = run('settings-show.mjs', '--config', configPath);
-      const mp = run('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', configPath);
-      const combined = ss.stdout + ss.stderr + mp.stdout + mp.stderr;
+      const ssJson = run('settings-show.mjs', '--config', configPath, '--json');
+      const mp = run('model-profiles.mjs', 'show', '--host', 'codex', '--config', configPath);
+      assert.doesNotThrow(() => JSON.parse(ssJson.stdout), `valid JSON for ${JSON.stringify(roles)}`);
+      const combined = ss.stdout + ss.stderr + ssJson.stdout + ssJson.stderr + mp.stdout + mp.stderr;
       assert.ok(!combined.includes(secret) && !combined.includes(ghSecret), `secret leaked for ${JSON.stringify(roles)}:\n${combined}`);
     }
+
+    // 5. Redaction in settings-show --json runs on string values before serialization, so Cookie text stays valid JSON.
+    fs.writeFileSync(configPath, JSON.stringify({
+      projectName: 'Fixture',
+      qa: {
+        mode: 'terminal', install: [], start: 'node fixture',
+        ready: { command: 'pwd', identity: 'fixture' },
+        data: { source: 'synthetic', description: 'Cookie: theme=dark' },
+        forbiddenActions: ['No publication'],
+      },
+    }, null, 2));
+    const cookieJson = run('settings-show.mjs', '--config', configPath, '--json');
+    assert.equal(cookieJson.status, 0, cookieJson.stderr);
+    const parsedCookie = JSON.parse(cookieJson.stdout);
+    const recipeRow = parsedCookie.values.find(row => row.key === 'qa.recipe');
+    assert.equal(recipeRow.value.data.description, 'Cookie: theme=[REDACTED]');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

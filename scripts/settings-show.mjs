@@ -300,7 +300,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       const to = extracted ?? (options.to ? path.resolve(options.to) : null);
       const view = settingsView({ file, to, profile: activeProfile() });
       if (view.comparison && !view.comparison.available) console.error(`No comparison: ${options['to-ref'] ?? options.to} has no settings defaults file.`);
-      console.log(options.json ? redactError(JSON.stringify(view, null, 2)) : renderText(view));
+      console.log(options.json ? JSON.stringify(view, (_key, value) => typeof value === 'string' ? redactError(value) : value, 2) : renderText(view));
       // Errors on either side (this pack or the compared one) fail the command.
       process.exitCode = view.errors.length || view.comparison?.errors?.length ? 1 : 0;
     }

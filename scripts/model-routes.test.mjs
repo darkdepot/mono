@@ -376,6 +376,7 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
     ['MONO-1342: legacy transport claude-code-desktop', { orchestration: { transport: 'claude-code-desktop' } }, null, 'orchestration.transport', 'product', 'unsupported managed worker role/transport'],
     ['MONO-1342: legacy transport codex with Claude worker', { orchestration: { transport: 'codex' }, models: { roles: { 'worker-default': { model: 'claude-latest' } } } }, null, 'orchestration.transport', 'product', 'unsupported managed worker role/transport'],
     ['MONO-1342: typo in product role name with model alias', { models: { roles: { 'stage-reseach': { model: 'gpt-latest' } } } }, null, 'stage-reseach', 'product'],
+    ['MONO-1342: typo in product role name with trailing dot and model alias', { models: { roles: { 'stage-research.': { model: 'gpt-latest' } } } }, null, 'stage-research.', 'product'],
     ['MONO-1342: typo in product role name with model alias and healthy worker profile', { models: { roles: { 'stage-reseach': { model: 'gpt-latest' } } } }, { 'worker-default': { model: 'opus' } }, 'stage-reseach', 'product'],
   ];
   for (const [name, extra, profileRoles, culprit, blame, reasonText = culprit] of cases) {
