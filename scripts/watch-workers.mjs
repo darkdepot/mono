@@ -446,7 +446,6 @@ function inspectLog(filePath, transport) {
         hasJsonEvent: false,
         hasThreadStarted: false,
         commands: new Set(),
-        commandRun: {},
         turnOutcome: null,
         progressCount: 0,
         hasNonProgressTail: false,
@@ -507,10 +506,7 @@ function inspectLog(filePath, transport) {
           state.hasThreadStarted = true;
         }
         if (transport.transport === "codex-cli") {
-          if (event?.type === "thread.started") {
-            state.commands.clear();
-            state.commandRun = {};
-          }
+          if (event?.type === "thread.started") state.commands.clear();
           if (event?.type === "item.started" && event.item?.type === "command_execution" &&
               state.hasThreadStarted && typeof event.item.id === "string" && event.item.id) state.commands.add(event.item.id);
           if (event?.type === "item.completed") state.commands.delete(event.item?.id);
@@ -552,7 +548,7 @@ function inspectLog(filePath, transport) {
       hasTrailingPartial: state.pendingOverflow || state.pending.length > 0,
       caughtUp: state.offset >= stat.size,
       commandRun: state.offset >= stat.size && state.commands.size
-        ? state.commandRun : null,
+        ? state.commands.values().next().value : null,
       scanComplete:
         state.hasThreadStarted || state.offset >= stat.size,
       turnOutcome: state.offset >= stat.size ? effectiveTurnOutcome : null,
