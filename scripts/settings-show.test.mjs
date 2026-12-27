@@ -422,3 +422,97 @@ test('MONO-1339: Antigravity fused model effort shows low without effort field, 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('MONO-1346: broken JSON names file without leaking secrets; unknown role names role without blaming credentials', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-1346-'));
+  const profileFile = path.join(dir, 'model-profiles.json');
+  const env = { ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile };
+  const run = (script, ...args) => spawnSync(process.execPath, [path.join(own, 'scripts', script), ...args], { cwd: own, env, encoding: 'utf8' });
+  const configPath = path.join(dir, '.agents', 'mono.config.json');
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  try {
+    // 1. Broken JSON syntax in .agents/mono.config.json: names the file, says JSON is broken, keeps exit code 1, leaks no secret.
+    const secret = 'sk-ant-fixture0123456789abcdef0123456789';
+    fs.writeFileSync(configPath, `{"projectName": "Fixture", "apiKey": ${secret}}\n`);
+    for (const [label, res] of [
+      ['settings-show --config', run('settings-show.mjs', '--config', configPath)],
+      ['settings-show --repo', run('settings-show.mjs', '--repo', dir)],
+      ['model-profiles show', run('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', configPath)],
+    ]) {
+      assert.equal(res.status, 1, `${label}: expected exit 1`);
+      assert.ok(res.stderr.includes('.agents/mono.config.json'), `${label}: stderr must name file (${res.stderr})`);
+      assert.match(res.stderr, /сломан JSON/i, `${label}: stderr must say JSON is broken (${res.stderr})`);
+      assert.doesNotMatch(res.stdout + res.stderr, /sk-ant-/, `${label}: must not leak secret or its prefix`);
+    }
+
+    // 2. Extra/unknown role name: names the role and does not mention credentials/secrets.
+    fs.writeFileSync(configPath, JSON.stringify({
+      projectName: 'Fixture',
+      models: { roles: { 'stage-reseach': { engine: 'codex' } } },
+    }, null, 2));
+    assert.throws(() => runtime.validateModels({ models: { roles: { 'stage-reseach': { engine: 'codex' } } } }), error => {
+      assert.match(error.message, /stage-reseach/);
+      assert.doesNotMatch(error.message, /credential/i);
+      return true;
+    });
+    const unknownShow = run('settings-show.mjs', '--config', configPath);
+    assert.equal(unknownShow.status, 1);
+    assert.match(unknownShow.stdout, /stage-reseach/);
+    assert.doesNotMatch(unknownShow.stdout + unknownShow.stderr, /credential|секрет/i);
+    const unknownProf = run('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', configPath);
+    assert.equal(unknownProf.status, 0, unknownProf.stderr);
+    assert.match(unknownProf.stdout, /stage-reseach/);
+    assert.doesNotMatch(unknownProf.stdout + unknownProf.stderr, /credential|секрет/i);
+
+    // 3. Real credential fields remain forbidden with their own message and without leaking the secret value.
+    fs.writeFileSync(configPath, JSON.stringify({
+      projectName: 'Fixture',
+      models: { roles: { qa: { apiKey: secret } } },
+    }, null, 2));
+    assert.throws(() => runtime.validateModels({ models: { roles: { qa: { apiKey: secret } } } }), error => {
+      assert.match(error.message, /credential values\/fields forbidden/);
+      assert.ok(!error.message.includes(secret));
+      return true;
+    });
+    const credShow = run('settings-show.mjs', '--config', configPath);
+    assert.equal(credShow.status, 1);
+    assert.match(credShow.stdout, /credential values\/fields forbidden/);
+    assert.ok(!(credShow.stdout + credShow.stderr).includes(secret));
+
+    // 4. Secret-like strings placed in role names, models, or engines are redacted from both blocked and active output.
+    const ghSecret = 'ghp_fixture0123456789abcdef0123456789';
+    for (const roles of [
+      { [secret]: { engine: 'codex' } },
+      { 'stage-idea': { model: secret } },
+      { 'stage-idea': { model: ghSecret } },
+      { 'stage-idea': { engine: secret, model: 'gpt-latest' } },
+      { 'code-review': { model: ghSecret } },
+    ]) {
+      fs.writeFileSync(configPath, JSON.stringify({ projectName: 'Fixture', models: { roles } }, null, 2));
+      const ss = run('settings-show.mjs', '--config', configPath);
+      const ssJson = run('settings-show.mjs', '--config', configPath, '--json');
+      const mp = run('model-profiles.mjs', 'show', '--host', 'codex', '--config', configPath);
+      assert.doesNotThrow(() => JSON.parse(ssJson.stdout), `valid JSON for ${JSON.stringify(roles)}`);
+      const combined = ss.stdout + ss.stderr + ssJson.stdout + ssJson.stderr + mp.stdout + mp.stderr;
+      assert.ok(!combined.includes(secret) && !combined.includes(ghSecret), `secret leaked for ${JSON.stringify(roles)}:\n${combined}`);
+    }
+
+    // 5. Redaction in settings-show --json runs on string values before serialization, so Cookie text stays valid JSON.
+    fs.writeFileSync(configPath, JSON.stringify({
+      projectName: 'Fixture',
+      qa: {
+        mode: 'terminal', install: [], start: 'node fixture',
+        ready: { command: 'pwd', identity: 'fixture' },
+        data: { source: 'synthetic', description: 'Cookie: theme=dark' },
+        forbiddenActions: ['No publication'],
+      },
+    }, null, 2));
+    const cookieJson = run('settings-show.mjs', '--config', configPath, '--json');
+    assert.equal(cookieJson.status, 0, cookieJson.stderr);
+    const parsedCookie = JSON.parse(cookieJson.stdout);
+    const recipeRow = parsedCookie.values.find(row => row.key === 'qa.recipe');
+    assert.equal(recipeRow.value.data.description, 'Cookie: theme=[REDACTED]');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

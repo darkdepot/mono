@@ -1660,11 +1660,15 @@ const EFFORTS = {
   antigravity: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
   kimi: ['on', 'off'], pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
 };
-const need = (condition, message) => { if (!condition) throw new Error(`models: ${message}`); };
+const need = (condition, message) => { if (!condition) throw new Error(`models: ${redactError(message)}`); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 function fields(value, allowed, label) {
   need(object(value), `${label} must be an object`);
-  need(Object.keys(value).every(key => allowed.includes(key)), `${label} has unsupported fields (credential values are forbidden)`);
+  const extra = Object.keys(value).filter(key => !allowed.includes(key));
+  if (!extra.length) return;
+  const names = extra.join(', ');
+  if (label === 'roles') need(false, extra.length === 1 ? `unknown role ${names}` : `unknown roles: ${names}`);
+  need(false, `${label} has unsupported fields: ${names}`);
 }
 function token(value, label) {
   need(typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/:\[\]-]{0,199}$/.test(value) && !/^sk[-_]/i.test(value), `${label} must be a non-secret identifier`);
@@ -1771,11 +1775,11 @@ function withAliases(config, skillsRoot) {
 }
 function modelState(config, skillsRoot, host = 'codex') {
   need(object(config), 'config must be an object');
-  config = withAliases(config, skillsRoot);
   const models = modelPolicy(skillsRoot);
   const defaults = defaultRoutes(models, host), roles = structuredClone(defaults);
   if (config.models === undefined) return { defaults, roles, records: [] };
   checkCredentialFields(config.models, 'models');
+  config = withAliases(config, skillsRoot);
   fields(config.models, ['roles', 'pairingAccepted'], 'models');
   fields(config.models.roles, Object.keys(models.roles), 'roles');
   const overrides = config.models.roles;
@@ -2063,6 +2067,15 @@ export function redactSecrets(text, env = process.env, route = null, patterns = 
     out = out.replace(pattern, replacement);
   }
   return out;
+}
+
+const ERROR_SECRET_FORMATS = [
+  ...SECRET_FORMATS,
+  [/\bsk[-_][A-Za-z0-9_-]{4,}/gi, '[REDACTED]'],
+  [/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
+];
+export function redactError(text) {
+  return redactSecrets(text, process.env, null, ERROR_SECRET_FORMATS);
 }
 
 // Strip embedded credentials (userinfo and secret query parameters) from URLs before persisting to state files.

@@ -10,10 +10,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, roleScope, sectionLabel, settingsFile, settingsHosts } from './settings.mjs';
-import { REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
+import { redactError, REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
-import { namedModelEffort, workerLaunch, workerTransport } from './worker-transport.mjs';
+import { namedModelEffort, workerLaunch } from './worker-transport.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -78,7 +78,6 @@ function profileSettings(settings, role, host, packRoot, active) {
 // A worker or review role as a new attempt runs it: the whole product config counts, then the profile.
 function workerSettings(settings, role, host, packRoot, active) {
   const transport = settings.raw.orchestration?.transport;
-  if (transport != null && !workerTransport(transport)) return profileSettings(settings, role, host, packRoot, active);
   const isWorker = WORKER_ROLES.includes(role);
   const defaults = packDefaults(packRoot);
   const own = settings.merged.models?.roles?.[role] ?? {};
@@ -275,7 +274,7 @@ export function renderText(view) {
   }
   if (view.errors.length) lines.push('', 'Ошибки настроек:', ...view.errors);
   if (view.comparison?.errors?.length) lines.push('', `Ошибки настроек в паке ${view.comparison.version ?? view.comparison.to}:`, ...view.comparison.errors);
-  return lines.join('\n');
+  return redactError(lines.join('\n'));
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
@@ -301,10 +300,10 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       const to = extracted ?? (options.to ? path.resolve(options.to) : null);
       const view = settingsView({ file, to, profile: activeProfile() });
       if (view.comparison && !view.comparison.available) console.error(`No comparison: ${options['to-ref'] ?? options.to} has no settings defaults file.`);
-      console.log(options.json ? JSON.stringify(view, null, 2) : renderText(view));
+      console.log(options.json ? JSON.stringify(view, (_key, value) => typeof value === 'string' ? redactError(value) : value, 2) : renderText(view));
       // Errors on either side (this pack or the compared one) fail the command.
       process.exitCode = view.errors.length || view.comparison?.errors?.length ? 1 : 0;
     }
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+  } catch (error) { console.error(redactError(error.message)); process.exitCode = 1; }
   finally { if (extracted) fs.rmSync(extracted, { recursive: true, force: true }); }
 }

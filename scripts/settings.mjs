@@ -52,7 +52,18 @@ export const CHAT_HOSTS = [...SETTINGS_HOSTS, 'antigravity'];
 export const settingsHosts = (defaults = packDefaults()) =>
   CHAT_HOSTS.filter(host => Object.hasOwn(defaults.models?.hostFamilies ?? {}, host));
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+function parseJsonFile(text, file) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    const loc = /\(line (\d+) column (\d+)\)/u.exec(error.message);
+    const pos = /\bat position (\d+)/u.exec(error.message);
+    const where = loc ? ` (строка ${loc[1]}, столбец ${loc[2]})` : pos ? ` (позиция ${pos[1]})` : '';
+    throw new SyntaxError(`сломан JSON в файле ${file}${where}`);
+  }
+}
+const readJson = file => parseJsonFile(fs.readFileSync(file, 'utf8'), file);
 
 // The pack's defaults; `root` is a pack folder (the attempt's pack for its own routes).
 export function packDefaults(root = OWN_ROOT) {
@@ -262,7 +273,7 @@ export function readBaseConfig(worktree, base, file = CONFIG_FILE, missing = {})
     file = CONFIG_PAIRS[CONFIG_FILES.indexOf(configName(name => names.includes(name)))][pair];
   }
   if (!git(['ls-tree', base, '--', file]).trim()) return missing;
-  return JSON.parse(git(['show', `${base}:${file}`]));
+  return parseJsonFile(git(['show', `${base}:${file}`]), file);
 }
 // Raw product file by path: what gates and comparisons use (no overlay, no defaults).
 export function readConfigFile(file) {
@@ -614,7 +625,7 @@ export function settingsSnapshot(repo) {
   const mainFile = configFile(repo), choicesFile = choicesFileOf(mainFile);
   const mainBytes = settingsBytes(mainFile), choicesBytes = settingsBytes(choicesFile);
   if (mainBytes === null) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
-  const main = JSON.parse(mainBytes), choices = choicesBytes === null ? null : JSON.parse(choicesBytes);
+  const main = parseJsonFile(mainBytes, mainFile), choices = choicesBytes === null ? null : parseJsonFile(choicesBytes, choicesFile);
   if (!object(main)) throw new Error(`${path.relative(repo, mainFile)} is not a JSON object`);
   if (choicesBytes !== null && !object(choices)) throw new Error(`${path.relative(repo, choicesFile)} is not a JSON object; fix it by hand first`);
   return { mainFile, choicesFile, mainBytes, choicesBytes, main, choices };

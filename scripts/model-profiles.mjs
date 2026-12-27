@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { configFile, packDefaults, roleRoute, roleScope, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
-import { providerFor, SHORT_CLAUDE_MODEL, stateRoot, wholeConfigRole, withLockSync } from './runtime.mjs';
+import { providerFor, redactError, SHORT_CLAUDE_MODEL, stateRoot, wholeConfigRole, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
 const ENGINE_WORDS = { gpt: 'codex', codex: 'codex', claude: 'claude', gemini: 'antigravity', antigravity: 'antigravity' };
@@ -264,6 +264,9 @@ function problemHint(role, route, problem, entry) {
   if (/противоречит orchestration\.transport/u.test(problem)) {
     return `в настройках продукта согласуйте \`orchestration.transport\` с семьёй \`${role}\` или уберите \`orchestration.transport\`, чтобы транспорт выбирался по роли`;
   }
+  if (/unsupported managed worker role\/transport/u.test(problem)) {
+    return 'в настройках продукта укажите для `orchestration.transport` один из поддерживаемых транспортов (`codex-cli`, `claude-cli`, `agy-cli`) или уберите это поле';
+  }
   if (/unsupported engine\/transport/u.test(problem)) {
     if (/engine: "codex"/u.test(problem)) {
       return fromProfile
@@ -312,7 +315,7 @@ async function report(roles, options, active, { show = false } = {}) {
     try { view = settingsView({ ...(file ? { file } : { config: {}, choices: null }), profile: active }); }
     catch (error) {
       if (show) throw error;
-      console.log(`Предупреждение: показать модели не удалось — не прочитались настройки продукта${file ? ` (${file})` : ''}: ${error.message}`);
+      console.log(redactError(`Предупреждение: показать модели не удалось — не прочитались настройки продукта${file ? ` (${file})` : ''}: ${error.message}`));
       return;
     }
   }
@@ -325,10 +328,11 @@ async function report(roles, options, active, { show = false } = {}) {
   for (const role of roles.filter(takesProfile)) {
     const { route, problem } = await launchView({ role, host, file, workbench });
     if (problem) {
-      const named = problemRole(problem);
-      const unknown = !named && /roles has unsupported fields/u.test(problem) && unknownRoles.length;
-      const target = named ?? (unknown ? unknownRoles.join(', ') : role);
-      const entry = !named && productBroken(role) ? undefined
+      const unknown = unknownRoles.filter(name => problem.startsWith(`models: ${name}:`));
+      const listed = !unknown.length ? /^models: unknown roles?:? (.+)$/u.exec(problem)?.[1] : null;
+      const named = unknown.length || listed ? null : problemRole(problem);
+      const target = listed ?? (unknown.length ? unknown.join(', ') : (named ?? role));
+      const entry = unknown.length || listed || (!named && productBroken(role)) ? undefined
         : wholeConfigRole(role)
           ? (target !== 'qa' ? attemptPersonalRoles(role, active)?.[target] : undefined)
           : (target === role ? active.roles[target] : undefined);
@@ -340,8 +344,8 @@ async function report(roles, options, active, { show = false } = {}) {
       lines.push(`- ${label(role)}: ${route.model}${/^claude-/u.test(route.model) ? ` в ${route.engine === 'antigravity' ? 'Antigravity' : 'Claude'}` : ''}, глубина ${route.effort}${source ? `, ${source}` : ''}`);
     }
   }
-  if (lines.length) console.log(['Действует на новые запуски:', ...lines].join('\n'));
-  if (blocked.length) console.log([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n'));
+  if (lines.length) console.log(redactError(['Действует на новые запуски:', ...lines].join('\n')));
+  if (blocked.length) console.log(redactError([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n')));
   const saved = roles.filter(role => !takesProfile(role) && Object.hasOwn(active.roles, role)).map(label);
   if (saved.length) console.log(`Сохранено, но не действует: ${saved.join(', ')}`);
 }
@@ -380,4 +384,4 @@ async function main([command, ...args]) {
 
 // runtime.mjs imports this module, so its isMain is not ready here; the command runs after this top level, as in settings.mjs.
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)))
-  setImmediate(() => main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; }));
+  setImmediate(() => main(process.argv.slice(2)).catch(error => { console.error(redactError(error.message)); process.exitCode = 1; }));
