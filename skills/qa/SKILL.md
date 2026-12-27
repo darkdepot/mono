@@ -19,7 +19,7 @@ description: >-
 - `<корень>/references/qa-claude-launch.md`: помощник Claude и сессия владельца.
 - `<корень>/references/qa-gpt-launch.md`: запуск через `qa.mjs launch-gpt` вне Workbench.
 - `references/qa-skills.md`: проверка скиллов.
-- `<корень>/references/capy.md`: работаешь в Capy; шаги бери из разделов «Браузерная проверка с видео», «Проверка iPhone на своём Mac» и «Проверка приложений Mac на своём Mac» вместо запуска через `qa.mjs`.
+- `<корень>/references/capy.md`: работаешь в Capy; шаги бери из разделов «Браузерная проверка с видео», «Проверка iPhone на своём Mac», «Проверка приложений Mac на своём Mac» и «Проверка на облачном Mac» вместо запуска через `qa.mjs`.
 
 ## Вход и границы
 
