@@ -10,9 +10,9 @@
     "docs/capy.md": {
       "version": "0.99.0",
       "sources": {
-        "references/capy.md": "279b158316e6a88a1678b3bc165a43a66763614c2d79df2786e617a5c1eba6df",
-        "templates/capy/AGENTS.md": "91d7c15bc91d944a5c77baf267a32bd367a872289711de75af1eb68806e34514",
-        "templates/capy/CREW.md": "9f459c0f15605d94a76e929a6825aae142259ed77e66577febf74b277dda20b4"
+        "references/capy.md": "aa25010c21bb89e33cc4e2ea594c5c0c30588b5598d3d30d92ee679f83cf2f44",
+        "templates/capy/AGENTS.md": "90151e9f4a6e395a987f4cfe7a8569a18316e37cce44874fb48fe9b1f6580ed8",
+        "templates/capy/CREW.md": "bda3f88674b338bf0dc7b5dfad89f707a3d53fc53d760e628bd25c2af0fc433f"
       }
     },
     "docs/internals/checks.md": {
