@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CHAT_HOSTS, choicesFileOf, packDefaults, readMergedConfig, roleRoute, roleScope, settingsFile } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
-import { sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
+import { namedModelEffort, sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { codexRollout } from './transports/codex-cli.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
 import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
@@ -206,9 +206,7 @@ export function agentRoute({ role, host, file, profile }, settings) {
     const model = config?.models?.roles?.[role]?.model ?? 'модель не разрешена';
     reject(role, { model }, error.message);
   }
-  // `gemini-4-neon-low` without its own effort field means low, not the role's default.
-  const named = route.engine === 'antigravity' && config.models?.roles?.[role]?.effort === undefined
-    ? sessionModel(route.engine, route.model).effort : null;
+  const named = namedModelEffort(route, config.models?.roles?.[role]?.effort);
   return named ? { ...route, effort: named } : route;
 }
 

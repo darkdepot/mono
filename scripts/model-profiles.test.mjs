@@ -455,3 +455,49 @@ test('MONO-1338: incompatible roles report cause and source-aware fix hint while
   const mixedOut = run('cli', 'codex', brokenProduct);
   assert.match(mixedOut, /- Этап Idea: .*unsupported engine\/transport.*Что исправить: замените в настройках продукта `"engine": "gpt"` на `"engine": "codex"`/);
 });
+
+test('MONO-1339: unreadable product settings warn with exit 0 after write (set/unset/on/off/back) while show still fails', t => {
+  const f = workspace(t);
+  const missing = path.join(f.dir, 'no-such-config.json');
+  const brokenDir = path.join(f.dir, 'broken-product');
+  const broken = f.write(path.join(brokenDir, CONFIG_FILE), '{not valid json');
+
+  // set with missing --config: writes profile, exits 0, warns why models could not be shown.
+  const setRes = f.cli('set', '--role', 'stage-idea', '--effort', 'low', '--config', missing);
+  assert.equal(setRes.status, 0, setRes.stderr);
+  assert.equal(f.saved().active, 'личный');
+  assert.match(setRes.stdout, /показать модели не удалось.*ENOENT/i);
+
+  // off with broken --config: saves active=null, exits 0, warns.
+  const offRes = f.cli('off', '--config', broken);
+  assert.equal(offRes.status, 0, offRes.stderr);
+  assert.deepEqual([f.saved().active, f.saved().previous], [null, 'личный']);
+  assert.match(offRes.stdout, /показать модели не удалось/i);
+
+  // back in cwd with damaged .agents/mono.config.json (without --config): saves switch, exits 0, warns.
+  const backRes = spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'back', '--host', host],
+    { cwd: brokenDir, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  assert.equal(backRes.status, 0, backRes.stderr);
+  assert.equal(f.saved().active, 'личный');
+  assert.match(backRes.stdout, /показать модели не удалось/i);
+
+  // on with missing --config: activates named profile, exits 0, warns.
+  ok(f.cli('set', '--profile', 'astra', '--role', 'qa', '--effort', 'high'));
+  const onRes = f.cli('on', '--profile', 'astra', '--config', missing);
+  assert.equal(onRes.status, 0, onRes.stderr);
+  assert.equal(f.saved().active, 'astra');
+  assert.match(onRes.stdout, /показать модели не удалось.*ENOENT/i);
+
+  // unset with broken --config: removes role, exits 0, warns.
+  const unsetRes = f.cli('unset', '--role', 'qa', '--config', broken);
+  assert.equal(unsetRes.status, 0, unsetRes.stderr);
+  assert.deepEqual(f.saved().profiles.astra.roles, {});
+  assert.match(unsetRes.stdout, /показать модели не удалось/i);
+
+  // show still fails with non-zero status on unreadable settings.
+  for (const bad of [missing, broken]) {
+    const showRes = f.cli('show', '--config', bad);
+    assert.equal(showRes.status, 1);
+    assert.ok(showRes.stderr.trim().length > 0);
+  }
+});

@@ -12,7 +12,7 @@ import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, roleScope, sectionLabel, settingsFile, settingsHosts } from './settings.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
-import { workerLaunch, workerTransport } from './worker-transport.mjs';
+import { namedModelEffort, workerLaunch, workerTransport } from './worker-transport.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -37,6 +37,8 @@ function roleView(role, host, settings, defaults) {
   const route = settings.effective.models?.[host]?.[role];
   if (!route) return { error: 'not resolved' };
   if (route.error) return { error: route.error };
+  const mismatch = modelMismatch(role, route);
+  if (mismatch) return { error: mismatch };
   const override = object(settings.merged.models?.roles?.[role]) ? settings.merged.models.roles[role] : {};
   const family = Object.entries(defaults.models.families).find(([, engine]) => engine === route.engine)?.[0] ?? route.engine;
   const choiceRole = modelChoiceRole(defaults.models, settings.merged.models?.roles, role, route.engine);
@@ -45,6 +47,7 @@ function roleView(role, host, settings, defaults) {
   const standard = defaults.models.roles[role]?.[family]?.model ?? null;
   const olderName = (defaults.models.legacyNames?.[role]?.[family] ?? []).includes(route.model);
   const effortKey = role === 'autoreview' ? 'effortByRisk' : 'effort';
+  const named = !/^(worker|code-review|autoreview)/u.test(role) ? namedModelEffort(route, override.effort) : null;
   // The provider is shown only by the credential variable's name, never a value.
   const provider = { value: override.provider ?? null, resolved: { ...route.provider, credentialEnv: route.credentialEnv ?? null },
     source: settings.sources[`models.${host}.${role}.provider`] ?? (Object.hasOwn(override, 'provider') ? 'product' : 'pack') };
@@ -52,7 +55,7 @@ function roleView(role, host, settings, defaults) {
     family: { value: override.transport ?? override.engine ?? (choiceRole === role ? alias?.alias : null) ?? null, resolved: family, engine: route.engine, source: source('engine') },
     model: { value: settings.merged.models?.roles?.[choiceRole]?.model ?? null, resolved: route.model, source: source('model'), standard,
       ...(alias ? { alias: alias.alias } : {}), ...(olderName ? { legacy: true } : {}) },
-    effort: { value: override[effortKey] ?? null, resolved: route[effortKey] ?? null, source: source('effort') },
+    effort: { value: override[effortKey] ?? null, resolved: named ?? route[effortKey] ?? null, source: named ? source('model') : source('effort') },
     provider,
   };
 }
@@ -82,8 +85,6 @@ function workerSettings(settings, role, host, packRoot, active) {
   let launch;
   try {
     launch = workerLaunch({ ...settings, merged: scoped }, role, active, packRoot);
-    const mismatch = personal && modelMismatch(role, launch.route);
-    if (mismatch) throw new Error(mismatch);
   }
   catch (error) { launch = { config: scoped, sources: {}, route: { error: error.message } }; }
   const { models } = launch.config;
