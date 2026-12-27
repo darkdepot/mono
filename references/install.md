@@ -632,9 +632,16 @@ tools.
    ```
 3. **Antigravity** (if installed): `agy plugin uninstall mono` (or remove only
    `~/.gemini/config/plugins/mono-entry` if the stable entrypoint was installed).
-4. **Mono state and releases:** remove `~/.mono` (or `~/.mono-agent-workflow` on
-   older machines) once all sessions are stopped and local logs/evidence are no
-   longer needed.
+4. **Mono state and releases:** deleting `~/.mono` permanently removes logs,
+   review reports, and design memory for all products (the same data lives in
+   `~/.mono-agent-workflow` on older machines). Once all sessions are stopped,
+   rename the directory first and delete it later once you are sure those files
+   are no longer needed:
+   ```bash
+   mv ~/.mono ~/.mono.backup
+   ```
+   When the backup is no longer needed, delete `~/.mono.backup` (and
+   `~/.mono-agent-workflow` if present from an older install).
 5. **Product repositories:** delete `.agents/mono.config.json` (and
    `.agents/mono.choices.json` if present) and commit the removal; clean up any
    active worktrees under `.worktrees/` with `git worktree remove`.
