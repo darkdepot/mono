@@ -27,7 +27,7 @@ sources:
 
 ## Как установить
 
-Нужен Node.js 22.13 или новее, а для Codex нужен Codex CLI 0.177.3 или новее. Подключите Linear и войдите в GitHub через `gh`. Выполните команды для своей среды. Для ревью перед PR войдите и в Claude Code, и в Codex.
+Нужен Node.js 22.13 или новее, а для Codex нужен Codex CLI 0.177.3 или новее. Подключите Linear (создавать свои статусы проектов не нужно) и войдите в GitHub через `gh`. Выполните команды для своей среды. Для полной доставки и ревью перед PR войдите и в Claude Code, и в Codex.
 
 **Claude Code**
 
@@ -46,12 +46,14 @@ node mono/scripts/codex-entry.mjs install
 
 В Codex появится один скилл `mono-entry`: он открывает действующую версию Mono.
 
-Вместо `<VERSION>` подставьте номер из файла [`VERSION`](../VERSION).
+Вместо `<VERSION>` подставьте номер со страницы выпусков GitHub или из файла [`VERSION`](../VERSION).
 
 Для Linear Workbench зарегистрируйте свои продукты вне чата и выполните [полную установку для профилей Claude этого компьютера](../references/install.md#mono-in-linear-workbench). Затем откройте новый чат в любом из них. Рабочие чаты можно оставить открытыми.
 
 ## Первый запуск
 
-Создайте настройки в репозитории продукта с помощью [`scripts/project-config.mjs`](../scripts/project-config.mjs) из Mono. Укажите команду Linear в поле `linearTeam` файла `.agents/mono.config.json`. Откройте новую сессию в проекте. В Claude Code введите [`/mono:idea`](../skills/idea/SKILL.md) и опишите замысел. В Codex откройте `/skills` и выберите `idea` из Mono.
+На чистой установке для первой идеи файл настроек не обязателен. Откройте сессию в папке проекта: в Claude Code введите [`/mono:idea`](../skills/idea/SKILL.md) и опишите замысел, в Codex откройте `/skills`, выберите `mono-entry` и назовите этап `idea` и вашу идею.
+
+Перед работой с кодом и запуском оркестратора создайте `.agents/mono.config.json` в репозитории продукта с помощью [`scripts/project-config.mjs`](../scripts/project-config.mjs) и укажите команду Linear в поле `linearTeam`.
 
 [Idea](stages/idea.md)

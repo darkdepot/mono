@@ -1,5 +1,1 @@
 blank_issues_enabled: true
-contact_links:
-  - name: Сообщить об уязвимости
-    url: https://github.com/darkdepot/mono/security/advisories/new
-    about: Об уязвимостях пишите закрыто, не открывайте публичный Issue.

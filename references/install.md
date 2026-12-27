@@ -611,6 +611,34 @@ login, and Linear MCP connectors without pre-launch login or MCP server refusals
 If the Claude CLI, login, or Linear connector is unavailable, the host surfaces the
 error at launch or during worker execution.
 
+## Uninstall
+
+Stop all running Mono sessions (orchestrators, workers, and active stage sessions)
+first so live processes do not keep writing to `~/.mono/` or product worktrees.
+Do **not** delete shared directories (`~/.claude`, `~/.codex`, `~/.codex/skills`,
+or `.agents/`) as a whole, because they may hold settings and skills for other
+tools.
+
+1. **Claude Code** (repeat in each profile where Mono was installed, passing
+   `CLAUDE_CONFIG_DIR` for non-default profiles):
+   ```bash
+   claude plugin uninstall mono@mono-marketplace
+   claude plugin marketplace remove mono-marketplace
+   ```
+2. **Codex:** remove only Mono's entrypoint skill directory (replace `~/.codex`
+   with `$CODEX_HOME` if customized):
+   ```bash
+   rm -rf ~/.codex/skills/mono-entry
+   ```
+3. **Antigravity** (if installed): `agy plugin uninstall mono` (or remove only
+   `~/.gemini/config/plugins/mono-entry` if the stable entrypoint was installed).
+4. **Mono state and releases:** remove `~/.mono` (or `~/.mono-agent-workflow` on
+   older machines) once all sessions are stopped and local logs/evidence are no
+   longer needed.
+5. **Product repositories:** delete `.agents/mono.config.json` (and
+   `.agents/mono.choices.json` if present) and commit the removal; clean up any
+   active worktrees under `.worktrees/` with `git worktree remove`.
+
 ## Release Policy
 
 Use SemVer; pre-1.0 breaking minors require clear release notes. Release tasks
