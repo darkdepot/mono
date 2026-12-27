@@ -307,6 +307,7 @@ function mergeRemarkRefusal(prData, request, binding, entry, bots) {
 }
 
 const POLL_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000];
+const LOCAL_QUICK_RETRY_DELAY_MS = 5_000;
 const pollDelay = attempt => POLL_BACKOFF_MS[Math.min(attempt, POLL_BACKOFF_MS.length - 1)];
 
 // An interrupted action is never replayed merely because its result is absent.
@@ -1683,7 +1684,12 @@ export async function runDeploy(command, request, clock = {}) {
         need(follows(desired, s.copyCommit) && follows(desired, s.processCommit), `${target.recipe.kind} process version not proven`);
         proveProcess(s);
         const first = quick(target, '');
-        if (first.result === 'green' || quick(target, '').result === 'green') {
+        let healthGreen = first.result === 'green';
+        if (!healthGreen) {
+          await sleep(LOCAL_QUICK_RETRY_DELAY_MS);
+          healthGreen = quick(target, '').result === 'green';
+        }
+        if (healthGreen) {
           const scenario = latest(target, target.proof.id, 'local', 'scenario');
           if (scenario?.result === 'red') {
             const twice = [1, 2].every(attempt => currentChecks(target).some(c => c.id === target.proof.id && c.surface === 'local' && c.kind === 'scenario' && c.result === 'red' && c.attempt === attempt));
