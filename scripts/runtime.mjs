@@ -1973,6 +1973,7 @@ export function layPersonalRoles({ raw, merged }, personalRoles, packRoot) {
 // Launch pins bind the worker and the review round roles; a launch prepared by an older pack pinned the
 // legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.
 export const REVIEW_ROUND_ROLES = ['code-review', 'code-review-checker'];
+export const wholeConfigRole = role => WORKER_ROLES.includes(role) || REVIEW_ROUND_ROLES.includes(role);
 export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, workerTransport, personalRoles, ...options } = {}) {
   const { config, configDigest } = attemptModelConfig(worktree, base, { choices, personalRoles, packRoot: options.packRoot ?? options.skillsRoot });
   need(['worker-default', 'worker-complex', 'worker-claude', 'second-voice'].includes(role), 'unsupported launch role');

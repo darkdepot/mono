@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { validateModels, validateLanding, withLockSync, workerTransportConflict, WORKER_ROLES } from './runtime.mjs';
+import { validateModels, validateLanding, withLockSync, workerTransportConflict, WORKER_ROLES, REVIEW_ROUND_ROLES, wholeConfigRole } from './runtime.mjs';
 import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
 import { validateLinearEstimatesConfig, resolveEstimateScale } from './linear-estimates.mjs';
@@ -467,9 +467,9 @@ export function readGateConfig(file) {
 }
 
 // One route per role and host with the product's choices and aliases resolved.
-export function roleRoute(role, config, { host = 'codex', packRoot = OWN_ROOT } = {}) {
+export function roleRoute(role, config, { host = 'codex', packRoot = OWN_ROOT, reviewerRole } = {}) {
   const { config: resolved } = resolveAliases(config, packRoot);
-  const routes = validateModels(resolved, { packRoot, host, ...(['code-review', 'code-review-checker'].includes(role) ? { reviewerRole: 'code-review' } : {}) });
+  const routes = validateModels(resolved, { packRoot, host, ...(reviewerRole ? { reviewerRole } : REVIEW_ROUND_ROLES.includes(role) ? { reviewerRole: 'code-review' } : {}) });
   if (!Object.hasOwn(routes, role)) throw new Error(`models: unknown role ${role}`);
   return routes[role];
 }
@@ -502,15 +502,16 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
     const aliasByRole = new Map();
     const out = {};
     for (const host of hosts) {
-      // Each role is resolved from its own slice (plus its legacyFor role), so one broken role
-      // is an error of its own and leaves the other routes intact.
+      // Roles checked on the whole models.roles at launch (workers and review) resolve on the full config;
+      // stages and helpers resolve from their own slice (plus legacyFor), so one broken role stays isolated.
       const routes = {};
       for (const role of Object.keys(defaults.models.roles)) {
-        const scoped = roleScope(merged, role, defaults.models);
+        const whole = wholeConfigRole(role);
+        const scoped = whole ? merged : roleScope(merged, role, defaults.models);
         try {
           const resolved = resolveAliases(scoped, packRoot);
           for (const entry of resolved.aliases) aliasByRole.set(entry.role, entry);
-          routes[role] = roleRoute(role, resolved.config, { host, packRoot });
+          routes[role] = roleRoute(role, resolved.config, { host, packRoot, ...(whole ? { reviewerRole: 'code-review' } : {}) });
         } catch (error) {
           routes[role] = { error: error.message };
           errors.push(`models: ${host} ${role}: ${error.message.replace(/^models: /, '')}`);

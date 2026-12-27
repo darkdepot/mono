@@ -16,7 +16,7 @@ import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { namedModelEffort, sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { codexRollout } from './transports/codex-cli.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
-import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
@@ -269,18 +269,15 @@ function pluginRoleOverrides(pluginRole, route) {
 
 // A worker or review role as a new attempt resolves it, from the settings file here.
 function workerRoute(role, file) {
-  const defaults = packDefaults(packRoot).models;
   const settings = file ? readMergedConfig(file) : { raw: {}, merged: {} };
-  const scoped = roleScope(settings.merged, role, defaults);
-  return role.startsWith('worker-') ? workerLaunch({ ...settings, merged: scoped }, role, launchProfile(), packRoot).route
-    : roleRoute(role, launchConfig(scoped, role, { packRoot }), { packRoot });
+  return workerLaunch(settings, role, launchProfile(), packRoot).route;
 }
 
 // The role's route here and, for the personal profile's answer, why it cannot run; `problem` is null when it can.
 export async function launchView({ role, host, file, workbench }) {
   let route;
   const problem = await (async () => {
-    const worker = /^(worker|code-review)/u.test(role);
+    const worker = wholeConfigRole(role);
     route = worker ? workerRoute(role, file) : agentRoute({ role, host, file });
     const { errors } = await checkSettingsModels([[role, route]]);
     if (errors.length || worker) return errors[0] ?? null;

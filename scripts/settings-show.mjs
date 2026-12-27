@@ -10,6 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, roleScope, sectionLabel, settingsFile, settingsHosts } from './settings.mjs';
+import { REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 import { namedModelEffort, workerLaunch, workerTransport } from './worker-transport.mjs';
@@ -63,38 +64,46 @@ function roleView(role, host, settings, defaults) {
 // The same settings with the active personal profile laid over one role, as its launch resolves it (MONO-819).
 function profileSettings(settings, role, host, packRoot, active) {
   if (!Object.hasOwn(active.roles, role)) return settings;
-  const scoped = roleScope(settings.merged, role, packDefaults(packRoot).models);
-  const { config: merged, sources } = withProfile(scoped, role, { host, packRoot, active });
-  if (merged === scoped) return settings;
+  const whole = wholeConfigRole(role);
+  const base = whole ? settings.merged : roleScope(settings.merged, role, packDefaults(packRoot).models);
+  const { config: merged, sources } = withProfile(base, role, { host, packRoot, active });
+  if (merged === base) return settings;
   let route, aliases = [];
-  try { route = roleRoute(role, merged, { host, packRoot }); aliases = resolveAliases(merged, packRoot).aliases; }
+  try { route = roleRoute(role, merged, { host, packRoot, ...(whole ? { reviewerRole: 'code-review' } : {}) }); aliases = resolveAliases(merged, packRoot).aliases; }
   catch (error) { route = { error: error.message }; }
   return { merged, aliases, effective: { models: { [host]: { [role]: route } } },
     sources: { ...settings.sources, ...Object.fromEntries(Object.entries(sources).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
 
-// A worker role as a new attempt runs it: the product's transport and legacy fields count, then the profile.
+// A worker or review role as a new attempt runs it: the whole product config counts, then the profile.
 function workerSettings(settings, role, host, packRoot, active) {
   const transport = settings.raw.orchestration?.transport;
   if (transport != null && !workerTransport(transport)) return profileSettings(settings, role, host, packRoot, active);
+  const isWorker = WORKER_ROLES.includes(role);
   const defaults = packDefaults(packRoot);
-  const scoped = roleScope(settings.merged, role, defaults.models);
-  const own = scoped.models?.roles?.[role] ?? {}, product = productWorker(scoped, role, { packRoot, transport });
+  const own = settings.merged.models?.roles?.[role] ?? {};
+  const product = isWorker ? productWorker(settings.merged, role, { packRoot, transport }) : own;
   // The pinned transport of another family brought its engine and the legacy fields.
-  const inherited = product.engine !== own.engine, personal = Object.hasOwn(active.roles, role);
+  const inherited = isWorker && product.engine !== own.engine, personal = Object.hasOwn(active.roles, role);
   let launch;
-  try {
-    launch = workerLaunch({ ...settings, merged: scoped }, role, active, packRoot);
-  }
-  catch (error) { launch = { config: scoped, sources: {}, route: { error: error.message } }; }
+  try { launch = workerLaunch(settings, role, active, packRoot); }
+  catch (error) { launch = { config: settings.merged, sources: {}, route: { error: error.message } }; }
   const { models } = launch.config;
   const merged = personal || !inherited ? launch.config : { ...launch.config, models: { ...models, roles: { ...models?.roles, [role]: product } } };
   let aliases = [];
   try { ({ aliases } = resolveAliases(merged, packRoot)); } catch { /* the route names the reason */ }
-  const named = { ...(transport != null && { engine: 'product' }), ...(inherited && Object.fromEntries(['model', 'effort', 'provider']
+  const named = { ...(isWorker && transport != null && { engine: 'product' }), ...(inherited && Object.fromEntries(['model', 'effort', 'provider']
     .map(field => [field, product[field] !== undefined && !(field === 'model' && Object.hasOwn(defaults.models.aliases, product.model)) ? 'product' : 'pack']))) };
+  const recovered = !launch.route.error && settings.effective.models?.[host]?.[role]?.error
+    ? Object.fromEntries(['engine', 'model', 'effort'].map(field => {
+      const choiceRole = field === 'model' ? modelChoiceRole(defaults.models, merged.models?.roles, role, launch.route.engine) : role;
+      const alias = aliases.find(entry => entry.role === choiceRole);
+      return [field, alias && field !== 'effort' ? (field === 'engine' ? 'product' : 'pack')
+        : field === 'engine' && merged.models?.roles?.[role]?.transport != null ? 'product'
+          : merged.models?.roles?.[choiceRole]?.[field] != null ? 'product' : 'pack'];
+    })) : {};
   return { merged, aliases, effective: { models: { [host]: { [role]: launch.route } } },
-    sources: { ...settings.sources, ...Object.fromEntries(Object.entries({ ...named, ...launch.sources }).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
+    sources: { ...settings.sources, ...Object.fromEntries(Object.entries({ ...recovered, ...named, ...launch.sources }).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
 
 // Values other than roles: [key, label, product field].
@@ -166,11 +175,14 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
   if (next) comparison.errors = next.errors;
   const hosts = settingsHosts(defaults);
   const roles = {};
+  const active = profile ?? { roles: {} };
   for (const role of Object.keys(defaults.models.roles)) {
     roles[role] = {};
     for (const host of hosts) {
-      const view = roleView(role, host, !profile ? settings
-        : (['worker-default', 'worker-complex'].includes(role) ? workerSettings : profileSettings)(settings, role, host, packRoot, profile), defaults);
+      const resolved = ['worker-default', 'worker-complex', ...REVIEW_ROUND_ROLES].includes(role)
+        ? workerSettings(settings, role, host, packRoot, active)
+        : profile ? profileSettings(settings, role, host, packRoot, profile) : settings;
+      const view = roleView(role, host, resolved, defaults);
       const other = next?.roles[role]?.[host];
       if (other && !view.error) for (const part of ['family', 'model', 'effort', 'provider'])
         if (view[part].source === 'pack' && !other.error && other[part] && !same(view[part].resolved, other[part].resolved)) view[part].change = { from: view[part].resolved, to: other[part].resolved };
