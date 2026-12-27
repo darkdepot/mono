@@ -732,8 +732,8 @@ test('unmarked or null danger is non-dangerous, concrete basis required in check
 });
 // MONO-518: the task's own release fragment is always in scope; another key's fragment and a product without a fragment dir are flagged.
 test('MONO-518: own changelog fragment is never out of contract; another key fragment still is',async t=>{
- for(const [label,file,ownFragment,expected] of [['own fragment','changelog.d/ZENI-1.md','changelog.d/ZENI-1.md','clean'],
-  ['another key fragment','changelog.d/ZENI-2.md','changelog.d/ZENI-1.md','not-converged'],['no fragment dir','changelog.d/ZENI-1.md',undefined,'not-converged']])await t.test(label,async t=>{
+ for(const [label,file,ownFragment,expected] of [['own fragment','changelog.d/SHOP-1.md','changelog.d/SHOP-1.md','clean'],
+  ['another key fragment','changelog.d/SHOP-2.md','changelog.d/SHOP-1.md','not-converged'],['no fragment dir','changelog.d/SHOP-1.md',undefined,'not-converged']])await t.test(label,async t=>{
   const f=fixture(t);fs.mkdirSync(path.join(f.worktree,'changelog.d'));fs.writeFileSync(path.join(f.worktree,file),'- note\n');f.git('add','.');f.git('commit','-qm','fragment');
   const head=f.git('rev-parse','HEAD'),finding={...sample,class:'scope',file,anchor:'- note',title:'Outside the task',trigger:'file not in task',evidence:file+' is not listed'};
   const prior={schemaVersion:1,base:f.request.base,contractDigest:digest(f.request.contract),rounds:[{number:1,head:f.request.base,base:f.request.base,reviewedFiles:['input.mjs'],findingKeys:[findingKey(finding)],outcome:'not-converged',costs:[]}],
@@ -748,11 +748,11 @@ test('MONO-518: own changelog fragment is never out of contract; another key fra
 });
 test('MONO-518: manual review derives ownFragment from base config and issue key, never from the request',async t=>{
  const f=fixture(t);
- assert.equal(manualReviewInput({...f.request,ownFragment:'changelog.d/ZENI-1.md'}).ownFragment,undefined,'a request field alone grants nothing');
- assert.equal(manualReviewInput({...f.request,issue:'ZENI-1',ownFragment:'src/app.mjs'}).ownFragment,undefined,'no landing config on base: nothing');
+ assert.equal(manualReviewInput({...f.request,ownFragment:'changelog.d/SHOP-1.md'}).ownFragment,undefined,'a request field alone grants nothing');
+ assert.equal(manualReviewInput({...f.request,issue:'SHOP-1',ownFragment:'src/app.mjs'}).ownFragment,undefined,'no landing config on base: nothing');
  fs.mkdirSync(path.join(f.worktree,'.agents'));fs.writeFileSync(path.join(f.worktree,'.agents/mono-workflow.config.json'),JSON.stringify({landing:{changelog:{fragmentDir:'changelog.d/',target:'CHANGELOG.md',heading:'## [Unreleased]'}}}));
  f.git('add','.');f.git('commit','-qm','landing');const base=f.git('rev-parse','HEAD');
- assert.equal(manualReviewInput({...f.request,base,issue:'ZENI-1',ownFragment:'src/app.mjs'}).ownFragment,'changelog.d/ZENI-1.md');
+ assert.equal(manualReviewInput({...f.request,base,issue:'SHOP-1',ownFragment:'src/app.mjs'}).ownFragment,'changelog.d/SHOP-1.md');
 });
 test('MONO-623/MONO-1075: round 3 runs recheck-only, round 4 refuses, and contract/base checks hold', async t => {
  const f=fixture(t); let record;

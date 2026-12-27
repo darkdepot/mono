@@ -321,7 +321,7 @@ test("recorded Claude PR probe removes owner values across the entire archive", 
   for (const name of fs.readdirSync(probeRoot, { recursive: true })) {
     const file = new URL(name, probeRoot);
     if (fs.statSync(file).isFile()) {
-      assert.doesNotMatch(fs.readFileSync(file, "utf8"), /sasha|225361662|U_kgDODW6-_g|\/private\/var\/folders\//i, name);
+      assert.doesNotMatch(fs.readFileSync(file, "utf8"), /\/Users\/(?!owner\b)|-Users-(?!owner-)|"node_id"\s*:\s*"U_(?!owner")|github\.com\/users\/(?!owner\b|darkdepot\b|greptile-apps)|\/private\/var\/folders\//, name);
     }
   }
   for (const attempt of [1, 2]) {

@@ -602,7 +602,7 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 - Скилл оркестратора, его собственные справки и шаблоны перенесены внутрь `skills/orchestrate/` и переписаны по-русски без дублирования логики скриптов и сторожа (MONO-857)
 
 <!-- fragment: MONO-916 sha256:5548fc08db4c0b9e275d3b1ee3e98c898276c56f05b018c3ff4f87fac121837d -->
-- В публичных примерах `UPGRADING.md` (раздел «Как установить с общей папкой агентов») имя профиля `~/.claude-work` заменено на нейтральное `~/.claude-second`, а ключ задачи `--issue MONO-902` — на заполнитель `--issue "<ISSUE-KEY>"` (MONO-916).
+- В публичных примерах `UPGRADING.md` (раздел «Как установить с общей папкой агентов») личное имя профиля заменено на нейтральное `~/.claude-second`, а ключ задачи `--issue MONO-902` — на заполнитель `--issue "<ISSUE-KEY>"` (MONO-916).
 
 <!-- fragment: MONO-1112 sha256:31010bb66552807c692ce08dcf907d32f5f24b0c4443e82728d358738fd8c76d -->
 - При сбое DNS во время POST вызова Greptile (`publishGreptileCall`) отметка `pending` снимается и вызывается `onRefused`, чтобы следующий проход мог опубликовать вызов, а сетевые сбои после отправки сохраняют `pending` (MONO-1112).
@@ -723,7 +723,7 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 - Raised the `sysctl` timeout in `readMonotonicClock` (`scripts/workbench-operation.mjs`) to 15 s, added retry support for `readyAt` clock capture (`scripts/pack-install.mjs`, `scripts/workbench-holders.mjs`), and backfilled missing `readyClock`/`baseClock` readings once the clock recovers (`scripts/workbench-agent.mjs`, `scripts/workbench-operation.mjs`) so a one-off clock glitch at `readyAt` never hangs Workbench collection (MONO-1061).
 
 <!-- fragment: MONO-1073 sha256:f3090ee364fedc6c5b64917c0724dd2b39af9e32521dbcc02a5c8956c4891b48 -->
-- Accelerated pack release verification (`scripts/pack-release.mjs verify`) under 3 min via full green GitHub CI provenance + parallel host-only checks (no silent full re-run, no shared host-slot queue, runnable from Workbench chats), split heavy `workbench` tests in `scripts/verify.mjs`, made local `scripts/validate-workflow.mjs` fast (~6 s `--fast` / auto-fast on doc-only diffs, parallel shard fan-out for full local runs), folded in PR #697 hotspot optimizations, and fixed `workbench-rollback` T4.7 Terminal `/usr/bin/login`, Mac Mini 15/25 watcher `SIGTERM` race, `remark-check` startup race, and `--collect` stdout flush truncation (MONO-1073).
+- Accelerated pack release verification (`scripts/pack-release.mjs verify`) under 3 min via full green GitHub CI provenance + parallel host-only checks (no silent full re-run, no shared host-slot queue, runnable from Workbench chats), split heavy `workbench` tests in `scripts/verify.mjs`, made local `scripts/validate-workflow.mjs` fast (~6 s `--fast` / auto-fast on doc-only diffs, parallel shard fan-out for full local runs), folded in PR #697 hotspot optimizations, and fixed `workbench-rollback` T4.7 Terminal `/usr/bin/login`, second-Mac 15/25 watcher `SIGTERM` race, `remark-check` startup race, and `--collect` stdout flush truncation (MONO-1073).
 
 <!-- fragment: MONO-1074 sha256:950e671370ed9fd73324f1ed8400624671b93e6956e226e77c544e541e9fbf40 -->
 - Excluded retired and closed attempts (`retired.json`, `retired/`, completed `retire-plan.json`, superseded/landed attempts, and unregistered attempts whose rounds are all terminal) from review-round holder scans in `scripts/workbench-holders.mjs`, `scripts/pack-install.mjs`, and `scripts/verify-pack-state.mjs`, narrowed Claude `preLockFolders` to installed and target versions and scoped `packRoot` before scanning `collections/`, and tightened review-holder and `lockTreeDead` liveness checks to require a live PID matching its recorded start time (or recorded command when start time is unavailable) with epoch-aware group ownership so reused PIDs/PGIDs of unrelated programs never stall installation (MONO-1074).
@@ -766,7 +766,7 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 - Added `scripts/pack-update.mjs` and `pack-install.mjs --background` for on-demand background pack updates via macOS user-domain `launchd` (`gui/<uid>`, temporary `0600` plist, `bootstrap` + `kickstart` without `-k`), eliminating Terminal windows, 20 s sleeps, shared Codex warmup and separate admission passes while coalescing duplicate requests and deferring Codex cleanly while ChatGPT runs (MONO-1088).
 
 <!-- fragment: MONO-1089 sha256:cd340fe98126efb6f9356fde00cff3bd2747106d68d56e796a406ed3aa6c3847 -->
-- Added side-by-side immutable Mono releases (`scripts/pack-releases.mjs`), decoupled plugin entrypoint versions from bundle `VERSION`, and connected Codex/ChatGPT (`scripts/codex-entry.mjs`), Claude profiles (`~/.claude`, `~/.claude-depot`, custom profiles preserving user/project scopes), and Antigravity (`scripts/host-entry.mjs`) to side-by-side releases without plugin rewrites, restarts, or mandatory model `fresh` calls while refusing real `agy` under a temporary `HOME` and tolerating Claude's `.orphaned_at` marker (MONO-1089).
+- Added side-by-side immutable Mono releases (`scripts/pack-releases.mjs`), decoupled plugin entrypoint versions from bundle `VERSION`, and connected Codex/ChatGPT (`scripts/codex-entry.mjs`), Claude profiles (`~/.claude`, `~/.claude-second`, custom profiles preserving user/project scopes), and Antigravity (`scripts/host-entry.mjs`) to side-by-side releases without plugin rewrites, restarts, or mandatory model `fresh` calls while refusing real `agy` under a temporary `HOME` and tolerating Claude's `.orphaned_at` marker (MONO-1089).
 
 <!-- fragment: MONO-1091 sha256:e3b703859aad585070d2eafb66e92c50d44dcfae899358ecfe3d9ba9a3d1e04f -->
 - Сократили тексты навыков `mono:idea`, `mono:initiative` и `mono:research` (и вынесли примеры и шаблоны разведки Idea в условное чтение), убрав микроменеджмент общения и обязательные церемонии разведчиков при сохранении контрактов записи и решений владельца (MONO-1091).
@@ -1086,7 +1086,7 @@ Handoff перешёл на нарезку задач по независимы�
 Подсчёт размера изменений после работы переведён на единый модуль `scripts/change-size.mjs` (с учётом переименований и тестов, без lock-файлов, снимков, сгенерированного и двоичных), порог предупреждения поднят до 1000 строк («больше XL»), 50 файлов и более двух смен задачи раздельно без остановки попытки, а прогноз и факт отображаются в строке ревью и в итоговом комментарии при вливании.
 
 <!-- fragment: MONO-978 sha256:f40d2bde5006c7b782f8f12a67f8069e04d8b3255cde2e255358900dc9e147b1 -->
-Добавлена настройка шкалы оценок `linearEstimates.scale` (нужна только при другой шкале; без неё — футболки `tshirt`), раздельная запись и обратное чтение оценок Linear при нарезке и для новых задач `доводка` после QA (`dispatch.mjs --size-forecast`), а при закрытии доводки без PR — без оценки с пометкой «без прогноза, без PR». Для работы шкалы владелец вручную включает оценки футболками в настройках команд Zeni и Whispr в Linear (и в команде Mono для живой пробы; ограничение пропущенной пробы — в `scripts/fixtures/linear-estimate-probe/README.md`); откат выполняется установкой предыдущего выпуска пака.
+Добавлена настройка шкалы оценок `linearEstimates.scale` (нужна только при другой шкале; без неё — футболки `tshirt`), раздельная запись и обратное чтение оценок Linear при нарезке и для новых задач `доводка` после QA (`dispatch.mjs --size-forecast`), а при закрытии доводки без PR — без оценки с пометкой «без прогноза, без PR». Для работы шкалы владелец вручную включает оценки футболками в настройках продуктовых команд в Linear (и в команде Mono для живой пробы; ограничение пропущенной пробы — в `scripts/fixtures/linear-estimate-probe/README.md`); откат выполняется установкой предыдущего выпуска пака.
 
 <!-- fragment: MONO-983 sha256:a307090ccaa4a5ad25f21526780efb92940306063320a5246406d618d64539e2 -->
 Проверка свежести описания Idea (`idea-gate.mjs verify` и `check --mode fresh --dump`) теперь распознаёт карточки соседних проектов по справочным чтениям `--reference-read` и карточку текущего проекта по `project.json`, поэтому номер другого проекта в описании больше не даёт ложный `stale` и не останавливает этап вопросом к владельцу.
@@ -1187,7 +1187,7 @@ Mono в Linear Workbench работает на любом компьютере �
 На опубликованных страницах программа сверяет число заголовков, таблиц, строк таблиц и блоков кода, текст первого абзаца, ячеек и блоков кода. На стартовой странице она ищет оставшиеся ссылки на записи, удалённые за этот запуск. При расхождении возможна одна повторная публикация, оставшиеся ошибки попадают в отчёт. Новые страницы добавляются в порядке чтения. Для агента автоматизации Linear есть инструкция в `scripts/wiki-sync/agent-instruction.md`.
 
 <!-- fragment: MONO-808 sha256:310b853f15ec33d44640b1c3a97ecdb76e4f3a95a9c2c14488ca2cc5115b797e -->
-Для Claude и Claude Depot в Linear Workbench появились отдельные роли Mono с разными именами, точными правами и режимом проверки только на чтение.
+Для основного и второго профилей Claude в Linear Workbench появились отдельные роли Mono с разными именами, точными правами и режимом проверки только на чтение.
 
 <!-- fragment: MONO-809 sha256:07eddc86b09f75eb27f41a20431b52cbe1a4f8781766b1fb29c2bf12ab65ba8a -->
 Workbench проверяет роль, модель, усилие и цель в Linear перед работой, а после вызова сверяет результат с той же сессией.
@@ -2047,7 +2047,7 @@ README стал коротким описанием плагина для люд
 
 Зачем: в паке проверка перед вливанием за десять дней добавила 73 часа на 17 задачах, после каждой правки список проверялся целиком заново, а около трети времени уходило на ложные красные и поломки стенда. Цена выключения: дефект отдельной задачи, который раньше ловился до вливания, теперь найдёт прогон по запросу или живая приёмка.
 
-Важно при установке: версии до этой отвергают незнакомое поле в `qa`. Добавляйте `beforeMerge` в конфиг продукта только после установки этой версии. В самом паке поле включается отдельной правкой после установки; Zeni и другие продукты не затронуты.
+Важно при установке: версии до этой отвергают незнакомое поле в `qa`. Добавляйте `beforeMerge` в конфиг продукта только после установки этой версии. В самом паке поле включается отдельной правкой после установки; другие продукты не затронуты.
 
 <!-- fragment: MONO-388 sha256:c2e07b44fbfcf8b962476fd42b6e4c80a3efe61d7ec854ceb1265e4d3efefd79 -->
 Проект становится делегированным не только по отметке в записи идеи. Если владелец принёс идею сам, а потом сказал оркестратору «веди сам», эти слова, записанные дословно комментарием проекта, делегируют проект с этого комментария: оркестратор дальше утверждает этапы и сам даёт старт после Handoff с причиной и независимой проверкой. Раньше такой проект проходил этапы за час с небольшим, а старт ждал ответа владельца, в одном случае около 10 часов.
@@ -3545,7 +3545,7 @@ Landing records now accept green ship certificates whose PR field contains a num
 - `scripts/validate-workflow.mjs` moves every affected pin together with its
   text and drops three pins that guarded editorial wording on a paragraph this
   change abolishes: `PROVISIONAL pending live-QA validation of the`,
-  `hermes-dashboard waves`, and
+  `product-dashboard waves`, and
   `if live QA surfaces defects that Luna-reviewed code shipped`. The pin list
   for `references/autoreview-routing.md` goes from 16 to 13 entries and gains
   no new prose pin; the anti-duplication guards for the canonical table are

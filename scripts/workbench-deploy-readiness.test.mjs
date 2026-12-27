@@ -120,7 +120,7 @@ function makeFakeWorkbenchEnv(t, prefix = 'mono-t7-wb-') {
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const home = path.join(tmp, 'home');
   const claude = path.join(home, '.claude');
-  const depot = path.join(home, '.claude-depot');
+  const depot = path.join(home, '.claude-second');
   const codex = path.join(home, '.codex');
   const products = path.join(home, '.mono-agent-workflow/orchestrator');
   const root = path.join(products, 'mono-agent-workflow');
@@ -453,7 +453,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   // Create mixed state by failing replacement on the second profile while login is revoked.
   let loginActive = false;
   let freshCalls = 0;
-  f.setFault({ failRef: 'v1.2.0', failProfile: '.claude-depot' });
+  f.setFault({ failRef: 'v1.2.0', failProfile: '.claude-second' });
   const rNoLogin1 = await f.runInstall('v1.2.0', {
     skipFresh: false,
     checkLogin: ({ place }) => loginActive ? { ok: true } : { ok: false, reason: 'нужен вход для ' + place.place },
@@ -496,7 +496,7 @@ test('T7.3: Stand Row 8 (revoked login with mixed place) & Stand Row 9 (retained
   atomicJson(path.join(extraProfile, 'settings.json'), {});
   atomicJson(path.join(extraProfile, 'plugins/installed_plugins.json'), { version: 2, plugins: {} });
 
-  // Install v1.1.0 with 3 Claude profiles (.claude, .claude-depot, .claude-extra).
+  // Install v1.1.0 with 3 Claude profiles (.claude, .claude-second, .claude-extra).
   const r9Init = await f9.runInstall('v1.1.0', { profiles: [f9.depot, extraProfile] });
   assert.equal(r9Init.outcome, 'installed', JSON.stringify(r9Init));
 
@@ -591,7 +591,7 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forw
   );
 
   // 2. Probe 42 rollback with live Codex under П4 = «да»:
-  f.setFault({ failRef: 'v1.3.0', failProfile: '.claude-depot' });
+  f.setFault({ failRef: 'v1.3.0', failProfile: '.claude-second' });
   const r3Rb = await f.runInstall('v1.3.0', { codexOutsideWorkbench: true, disableReleaseStore: true });
   assert.equal(r3Rb.outcome, 'rolled-back', 'П4 rollback with live Codex must succeed: ' + JSON.stringify(r3Rb));
   assert.equal(r3Rb.codexDeferred, true);

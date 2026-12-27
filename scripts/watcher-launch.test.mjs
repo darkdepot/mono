@@ -315,14 +315,14 @@ test('MONO-1275: --branch continues the open PR branch from origin instead of a 
   const f = fixture();
   try {
     pulse(f.root);
-    const branch = 'sasha/mono-999-taken-over';
+    const branch = 'owner/mono-999-taken-over';
     pass(f.run('git', ['switch', '-q', '-c', branch]));
     put(path.join(f.repo, 'work.txt'), 'started elsewhere\n');
     pass(f.run('git', ['add', 'work.txt'])); pass(f.run('git', ['commit', '-q', '-m', 'started elsewhere']));
     const head = pass(f.run('git', ['rev-parse', 'HEAD']));
     pass(f.run('git', ['push', '-q', 'origin', branch])); pass(f.run('git', ['switch', '-q', 'main'])); pass(f.run('git', ['branch', '-D', branch]));
     assert.match(f.dispatch('--branch', 'main').stderr, /not a task branch/);
-    assert.match(f.dispatch('--branch', 'sasha/missing').stderr, /no branch sasha\/missing on origin/);
+    assert.match(f.dispatch('--branch', 'owner/missing').stderr, /no branch owner\/missing on origin/);
     const launched = JSON.parse(pass(f.dispatch('--branch', branch)));
     const pins = read(launched.pins.file);
     assert.equal(pins.branch, branch);
@@ -353,7 +353,7 @@ test('MONO-1275: taking a branch back never overwrites an ignored file in the op
   const f = fixture();
   try {
     pulse(f.root);
-    const branch = 'sasha/mono-999-taken-over', other = path.join(f.scratch, 'other');
+    const branch = 'owner/mono-999-taken-over', other = path.join(f.scratch, 'other');
     pass(f.run('git', ['branch', branch])); pass(f.run('git', ['push', '-q', 'origin', branch]));
     const first = JSON.parse(pass(f.dispatch('--branch', branch)));
     await stopped(first.pid);

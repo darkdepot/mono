@@ -38,7 +38,7 @@ const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
 const releaseDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wb-pack-')));
 after(() => fs.rmSync(releaseDir, { recursive: true, force: true }));
 const pack = path.join(releaseDir, 'claude');
-const depot = path.join(releaseDir, 'claude-depot');
+const depot = path.join(releaseDir, 'claude-second');
 for (const name of ['scripts', 'agents', 'templates', 'skills/orchestrator/templates', 'skills/qa/templates', 'VERSION', 'references/qa-recipes.md']) {
   fs.cpSync(path.resolve(import.meta.dirname, '..', name), path.join(pack, name), { recursive: true,
     filter: file => !['fixtures', 'test-fixtures'].includes(path.basename(file)) && !file.endsWith('.test.mjs') });
@@ -126,7 +126,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const configDir = customPath ?? path.join(home, '.' + effectiveProfile);
   // Any profile name works; standard runs use ~/.claude plus this one; custom runs can omit ~/.claude.
   const names = customPath ? (standalone ? [effectiveProfile] : ['claude', effectiveProfile])
-    : ['claude', 'claude-depot'].includes(effectiveProfile) ? ['claude', 'claude-depot'] : ['claude', effectiveProfile];
+    : ['claude', 'claude-second'].includes(effectiveProfile) ? ['claude', 'claude-second'] : ['claude', effectiveProfile];
   const dirFor = name => (customPath && name === effectiveProfile ? customPath : path.join(home, '.' + name));
   if (linkAgents) {
     fs.mkdirSync(path.join(home, '.claude/agents'), { recursive: true });
@@ -300,11 +300,11 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     agent, base, before, launch, after, finish, hookRun, action, stats, installed, ready, pointer, env };
 }
 
-test('any profile name: claude-work with agents linked to ~/.claude launches, a missing install is named plainly', t => {
-  const f = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
+test('any profile name: claude-third with agents linked to ~/.claude launches, a missing install is named plainly', t => {
+  const f = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
   const alias = path.join(f.env.HOME, 'home-alias');
   fs.symlinkSync(f.env.HOME, alias);
-  f.env.CLAUDE_CONFIG_DIR = path.join(alias, '.claude-work');
+  f.env.CLAUDE_CONFIG_DIR = path.join(alias, '.claude-third');
   const started = ok(f.launch());
   assert.equal(started.name, f.role.name);
   assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
@@ -323,9 +323,9 @@ test('any profile name: claude-work with agents linked to ~/.claude launches, a 
   ok(f.hookRun(own));
   refused(f.run([resolver]), /на этой машине не установлен/, 1);
   refused(f.launch(), /на этой машине не установлен/, 1);
-  const g = fixture(t, 'claude-work');
+  const g = fixture(t, 'claude-third');
   g.env.CLAUDE_CONFIG_DIR = path.join(g.env.HOME, '.claude-other');
-  cloneTree(path.join(g.env.HOME, '.claude-work'), g.env.CLAUDE_CONFIG_DIR);
+  cloneTree(path.join(g.env.HOME, '.claude-third'), g.env.CLAUDE_CONFIG_DIR);
   ok(g.launch());
   const extra = path.join(g.env.HOME, 'extra-cache');
   cloneTree(pack, extra);
@@ -523,7 +523,7 @@ test('MONO-1079 regression 2: client detection is hermetic across agy, codex, an
   const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
   const hostModule = pathToFileURL(path.join(f.agyPack, 'scripts/workbench-host.mjs')).href;
   // Inherited CLAUDE_CONFIG_DIR leftover from user shell (no Claude session registration inside).
-  const inherited = path.join(f.home, '.claude-depot');
+  const inherited = path.join(f.home, '.claude-second');
   fs.mkdirSync(inherited, { recursive: true });
   const withStub = (stubFile, extraEnv = {}) => {
     const env = { ...f.env, CLAUDE_CONFIG_DIR: inherited, ...extraEnv, NODE_OPTIONS: '--import=' + pathToFileURL(stubFile).href };
@@ -1283,10 +1283,10 @@ test('MONO-1240: a record behind a symbolic link is refused with that reason', t
 });
 
 test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to a confirmed publication beside a Claude record', t => {
-  const f = fixture(t, 'claude-depot', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
+  const f = fixture(t, 'claude-second', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
   // As installed: Codex runs its own release, which packRoots does not list. The Claude record of the folder stays.
   const thread = '019a0000-0000-7000-8000-000000000001';
-  f.installed(f.pointer, { ...f.ready, packRoot: depot, packRoots: { claude: depot, 'claude-depot': depot } });
+  f.installed(f.pointer, { ...f.ready, packRoot: depot, packRoots: { claude: depot, 'claude-second': depot } });
   delete f.env.CLAUDE_SESSION_ID;
   Object.assign(f.env, { CODEX_THREAD_ID: thread,
     NODE_OPTIONS: '--import=' + pathToFileURL(agyWorkerProcessStub(f.env.HOME, { comm: codexApp, file: 'codex-process.mjs' })).href });
@@ -1807,7 +1807,7 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
     qa: { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
       data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['external writes'] } });
   const [bound] = registrations(write(registryPath(shared), [{ ...fixtureProduct(cwd, 'demo'), targets }]), 'work');
-  const bundle = buildWorkbenchRoles({ productRoot: cwd, binding: bound, profile: 'claude-depot', hookRoot: path.join(shared, 'hooks'), mode: 'work' });
+  const bundle = buildWorkbenchRoles({ productRoot: cwd, binding: bound, profile: 'claude-second', hookRoot: path.join(shared, 'hooks'), mode: 'work' });
   const { version } = bundle;
   const sha = '1'.repeat(40);
   const agyPack = path.join(home, inCodex ? '.mono-agent-workflow/releases/' + sha : '.gemini/config/plugins/mono');
@@ -1818,17 +1818,17 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
     source: 'darkdepot/mono', tag: 'v' + version, version, revision: sha, digest: packDigest, installedAt: '2026-12-01T00:00:00.000Z',
   });
   fs.utimesSync(metaFile, 1, 1);
-  // Register only claude-depot (plus optional antigravity); never create ~/.claude.
-  const depotDir = path.join(home, '.claude-depot');
+  // Register only claude-second (plus optional antigravity); never create ~/.claude.
+  const depotDir = path.join(home, '.claude-second');
   const source = { source: 'github', repo: 'darkdepot/mono', ref: 'v' + version };
   write(path.join(depotDir, 'settings.json'), { extraKnownMarketplaces: { 'mono-marketplace': { source } } });
   write(path.join(depotDir, 'plugins/known_marketplaces.json'), { 'mono-marketplace': { source } });
   write(path.join(depotDir, 'plugins/installed_plugins.json'), { plugins: { 'mono@mono-marketplace': [
     { version, gitCommitSha: sha, installPath: depot, scope: 'user' }] } });
   const codex = path.join(home, '.codex');
-  const packRoots = { 'claude-depot': depot, ...(includeAgyInReady ? { antigravity: agyPack } : {}) };
-  const ready = { productRoot: cwd, mode: 'work', connectors: { 'claude-depot': bundle.connectors },
-    products: [{ binding: bound, profiles: { 'claude-depot': bundle.fingerprint } }],
+  const packRoots = { 'claude-second': depot, ...(includeAgyInReady ? { antigravity: agyPack } : {}) };
+  const ready = { productRoot: cwd, mode: 'work', connectors: { 'claude-second': bundle.connectors },
+    products: [{ binding: bound, profiles: { 'claude-second': bundle.fingerprint } }],
     packRoot: depot, packRoots, version };
   const places = [
     { place: depotDir, kind: 'claude', actual: version, verified: true, folders: [depot] },
@@ -2116,7 +2116,7 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, enforces 
 
   // A Claude Workbench session that spawns an agy child stays on the Claude path (never misdetected as Antigravity).
   const claudeWithAgyChild = agyFixture(t, { comm: 'claude', parentComm: '/Users/operator/.local/bin/agy' });
-  claudeWithAgyChild.env.CLAUDE_CONFIG_DIR = path.join(claudeWithAgyChild.home, '.claude-depot');
+  claudeWithAgyChild.env.CLAUDE_CONFIG_DIR = path.join(claudeWithAgyChild.home, '.claude-second');
   refused(claudeWithAgyChild.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /нет регистрации сессии процесса Claude/, 1);
 
   assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'Antigravity refusals must never touch ~/.claude');
@@ -2149,12 +2149,12 @@ test('MONO-906 Workbench session works when HOME itself is opened through a syml
   ok(f.hookRun(own, { transcript_path: path.join(alias, path.relative(realHome, f.main)) }));
 
   // 2. Named profile with linked agents, aliased HOME and aliased CLAUDE_CONFIG_DIR.
-  const named = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
+  const named = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
   const namedHome = named.env.HOME;
   const namedAlias = path.join(linkDir, 'home-named');
   fs.symlinkSync(namedHome, namedAlias);
   named.env.HOME = namedAlias;
-  named.env.CLAUDE_CONFIG_DIR = path.join(namedAlias, '.claude-work');
+  named.env.CLAUDE_CONFIG_DIR = path.join(namedAlias, '.claude-third');
   assert.equal(ok(named.launch()).name, named.role.name);
   assert.equal(named.run([wb, 'host']).stdout.trim(), 'workbench');
   assert.equal(ok(named.run([wb, 'product'])).product, 'demo');
@@ -2271,9 +2271,9 @@ test('MONO-1082 / MONO-1076: stage recovers after a rejected call, new tool, mis
 });
 
 test('MONO-1082 / MONO-1121: switching CLAUDE_CONFIG_DIR to a profile copy returns shared plugin role and passes agent-launch check without --definition', t => {
-  const g = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo');
+  const g = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo');
   const copyDir = path.join(g.env.HOME, '.claude-other');
-  cloneTree(path.join(g.env.HOME, '.claude-work'), copyDir);
+  cloneTree(path.join(g.env.HOME, '.claude-third'), copyDir);
   g.env.CLAUDE_CONFIG_DIR = copyDir;
   const started = ok(g.launch());
   assert.equal(started.name, 'mono:handoff');

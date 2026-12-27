@@ -3172,30 +3172,30 @@ send({ data: { repository: { pullRequest: s.pr } } });
     baseRef: { branchProtectionRule: null }, ...overrides,
   });
   const staleRules = [{
-    type: 'required_status_checks', ruleset_id: 19054929, ruleset_source_type: 'Repository', ruleset_source: 'darkdepot/zeni',
+    type: 'required_status_checks', ruleset_id: 19054929, ruleset_source_type: 'Repository', ruleset_source: 'owner/shop',
     parameters: { required_status_checks: [{ context: 'Verify' }, { context: 'Subscription DB gate' }] },
   }];
-  const zeniChecks = [
+  const shopChecks = [
     { __typename: 'CheckRun', name: 'Можно вливать', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } },
     { __typename: 'CheckRun', name: 'Greptile Review', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: head }, app: { slug: 'greptile-apps' } } },
   ];
 
-  // 1. Zeni scenario: active ruleset on a plan where GitHub does not enforce it (CLEAN + completed CI, stale checks absent).
+  // 1. Shop scenario: active ruleset on a plan where GitHub does not enforce it (CLEAN + completed CI, stale checks absent).
   fs.writeFileSync(scenarioFile, JSON.stringify({
-    pr: basePr(), rules: staleRules, rulesets: { 19054929: { id: 19054929, name: 'main-required-checks', enforcement: 'active' } }, checks: zeniChecks,
+    pr: basePr(), rules: staleRules, rulesets: { 19054929: { id: 19054929, name: 'main-required-checks', enforcement: 'active' } }, checks: shopChecks,
   }));
-  const zeniSnap = readShipSnapshot('darkdepot/zeni', 1109);
-  assert.deepEqual(zeniSnap.requiredChecks, []);
-  assert.deepEqual(zeniSnap.rules.unenforcedChecks.map(item => item.name), ['Verify', 'Subscription DB gate']);
-  assert.equal(evaluateShip(zeniSnap, judgment(), { botChecks: ['Greptile Review'] }), 'all ship conditions satisfied');
+  const shopSnap = readShipSnapshot('owner/shop', 1109);
+  assert.deepEqual(shopSnap.requiredChecks, []);
+  assert.deepEqual(shopSnap.rules.unenforcedChecks.map(item => item.name), ['Verify', 'Subscription DB gate']);
+  assert.equal(evaluateShip(shopSnap, judgment(), { botChecks: ['Greptile Review'] }), 'all ship conditions satisfied');
 
   // 2. Inactive ruleset (evaluate / disabled) is excluded even if PR is BLOCKED for another reason.
   for (const enforcement of ['evaluate', 'disabled']) {
     fs.writeFileSync(scenarioFile, JSON.stringify({
       pr: basePr({ mergeStateStatus: 'BLOCKED' }), rules: staleRules,
-      rulesets: { 19054929: { id: 19054929, name: 'main-required-checks', enforcement } }, checks: zeniChecks,
+      rulesets: { 19054929: { id: 19054929, name: 'main-required-checks', enforcement } }, checks: shopChecks,
     }));
-    const snap = readShipSnapshot('darkdepot/zeni', 1109);
+    const snap = readShipSnapshot('owner/shop', 1109);
     assert.deepEqual(snap.requiredChecks, [], enforcement);
     assert.ok(snap.rules.unenforcedChecks.every(item => item.reason.includes(enforcement)));
   }
@@ -3204,9 +3204,9 @@ send({ data: { repository: { pullRequest: s.pr } } });
   for (const state of ['BLOCKED', 'UNKNOWN']) {
     fs.writeFileSync(scenarioFile, JSON.stringify({
       pr: basePr({ mergeStateStatus: state, mergeable: state === 'UNKNOWN' ? 'UNKNOWN' : 'MERGEABLE' }),
-      rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: zeniChecks,
+      rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: shopChecks,
     }));
-    const snap = readShipSnapshot('darkdepot/zeni', 1109);
+    const snap = readShipSnapshot('owner/shop', 1109);
     assert.deepEqual(snap.requiredChecks, ['Verify', 'Subscription DB gate']);
     assert.throws(() => evaluateShip(snap, judgment(), { botChecks: ['Greptile Review'] }), err => err.constructor.name === 'ShipPending');
   }
@@ -3214,35 +3214,35 @@ send({ data: { repository: { pullRequest: s.pr } } });
   // 4. Never drop ruleset checks on a draft PR, while a CI check is still pending, when only bot checks ran,
   // or when the check comes from classic branchProtectionRule.
   const keepCases = [
-    ['draft PR', { pr: basePr({ isDraft: true }), checks: zeniChecks }],
-    ['pending CI check', { pr: basePr(), checks: [...zeniChecks, { __typename: 'CheckRun', name: 'build', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } }] }],
-    ['only bot checks', { pr: basePr(), checks: [zeniChecks[1]] }],
-    ['classic branch protection', { pr: basePr({ baseRef: { branchProtectionRule: { requiredStatusCheckContexts: ['Verify'] } } }), checks: zeniChecks }],
+    ['draft PR', { pr: basePr({ isDraft: true }), checks: shopChecks }],
+    ['pending CI check', { pr: basePr(), checks: [...shopChecks, { __typename: 'CheckRun', name: 'build', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } }] }],
+    ['only bot checks', { pr: basePr(), checks: [shopChecks[1]] }],
+    ['classic branch protection', { pr: basePr({ baseRef: { branchProtectionRule: { requiredStatusCheckContexts: ['Verify'] } } }), checks: shopChecks }],
   ];
   for (const [label, extra] of keepCases) {
     fs.writeFileSync(scenarioFile, JSON.stringify({
       rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, ...extra,
     }));
-    const snap = readShipSnapshot('darkdepot/zeni', 1109);
+    const snap = readShipSnapshot('owner/shop', 1109);
     assert.ok(snap.requiredChecks.includes('Verify'), label);
   }
 
   // 5. Ruleset metadata 403/404 falls back safely; 500 fails closed as retryable ShipPending.
   for (const status of [403, 404]) {
     fs.writeFileSync(scenarioFile, JSON.stringify({
-      pr: basePr(), rules: staleRules, rulesets: { 19054929: { status } }, checks: zeniChecks,
+      pr: basePr(), rules: staleRules, rulesets: { 19054929: { status } }, checks: shopChecks,
     }));
-    const snap = readShipSnapshot('darkdepot/zeni', 1109);
+    const snap = readShipSnapshot('owner/shop', 1109);
     assert.deepEqual(snap.requiredChecks, []);
     fs.writeFileSync(scenarioFile, JSON.stringify({
-      pr: basePr({ mergeStateStatus: 'BLOCKED' }), rules: staleRules, rulesets: { 19054929: { status } }, checks: zeniChecks,
+      pr: basePr({ mergeStateStatus: 'BLOCKED' }), rules: staleRules, rulesets: { 19054929: { status } }, checks: shopChecks,
     }));
-    assert.deepEqual(readShipSnapshot('darkdepot/zeni', 1109).requiredChecks, ['Verify', 'Subscription DB gate']);
+    assert.deepEqual(readShipSnapshot('owner/shop', 1109).requiredChecks, ['Verify', 'Subscription DB gate']);
   }
   fs.writeFileSync(scenarioFile, JSON.stringify({
-    pr: basePr(), rules: staleRules, rulesets: { 19054929: { status: 500 } }, checks: zeniChecks,
+    pr: basePr(), rules: staleRules, rulesets: { 19054929: { status: 500 } }, checks: shopChecks,
   }));
-  assert.throws(() => readShipSnapshot('darkdepot/zeni', 1109), err => err.constructor.name === 'ShipPending' && /HTTP 500/.test(err.message));
+  assert.throws(() => readShipSnapshot('owner/shop', 1109), err => err.constructor.name === 'ShipPending' && /HTTP 500/.test(err.message));
 
   // 6. Mixed rulesets: evaluate + active naming the same check keeps it required when BLOCKED, and does not list it in unenforcedChecks.
   fs.writeFileSync(scenarioFile, JSON.stringify({
@@ -3252,9 +3252,9 @@ send({ data: { repository: { pullRequest: s.pr } } });
       { type: 'required_status_checks', ruleset_id: 2, parameters: { required_status_checks: [{ context: 'Verify' }] } },
     ],
     rulesets: { 1: { id: 1, enforcement: 'evaluate' }, 2: { id: 2, enforcement: 'active' } },
-    checks: zeniChecks,
+    checks: shopChecks,
   }));
-  const mixedSnap = readShipSnapshot('darkdepot/zeni', 1109);
+  const mixedSnap = readShipSnapshot('owner/shop', 1109);
   assert.deepEqual(mixedSnap.requiredChecks, ['Verify']);
   assert.equal(mixedSnap.rules.unenforcedChecks, undefined);
   assert.throws(() => evaluateShip(mixedSnap, judgment(), { botChecks: ['Greptile Review'] }),
@@ -3262,14 +3262,14 @@ send({ data: { repository: { pullRequest: s.pr } } });
 
   // 7. UNSTABLE PR due to failed bot check still drops unenforced ruleset checks, while unwaived failed CI still fails.
   const unstableChecks = [
-    zeniChecks[0],
+    shopChecks[0],
     { __typename: 'CheckRun', name: 'Greptile Review', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: head }, app: { slug: 'greptile-apps' } } },
   ];
   fs.writeFileSync(scenarioFile, JSON.stringify({
     pr: basePr({ mergeStateStatus: 'UNSTABLE' }), rules: staleRules,
     rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: unstableChecks,
   }));
-  const unstableSnap = readShipSnapshot('darkdepot/zeni', 1109);
+  const unstableSnap = readShipSnapshot('owner/shop', 1109);
   assert.deepEqual(unstableSnap.requiredChecks, []);
   assert.equal(evaluateShip(unstableSnap, judgment(), { botChecks: ['Greptile Review'], botOutcome: 'ответил' }), 'all ship conditions satisfied');
 
@@ -3277,9 +3277,9 @@ send({ data: { repository: { pullRequest: s.pr } } });
   for (const enforcement of ['', 'unknown']) {
     fs.writeFileSync(scenarioFile, JSON.stringify({
       pr: basePr({ mergeStateStatus: 'BLOCKED' }), rules: staleRules,
-      rulesets: { 19054929: { id: 19054929, enforcement } }, checks: zeniChecks,
+      rulesets: { 19054929: { id: 19054929, enforcement } }, checks: shopChecks,
     }));
-    assert.deepEqual(readShipSnapshot('darkdepot/zeni', 1109).requiredChecks, ['Verify', 'Subscription DB gate']);
+    assert.deepEqual(readShipSnapshot('owner/shop', 1109).requiredChecks, ['Verify', 'Subscription DB gate']);
   }
 
   // 9. Custom bot check in policy.botChecks never counts as CI: neither readShipSnapshot({ botChecks })
@@ -3288,17 +3288,17 @@ send({ data: { repository: { pullRequest: s.pr } } });
   fs.writeFileSync(scenarioFile, JSON.stringify({
     pr: basePr(), rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: [customBotCheck],
   }));
-  const withBotHint = readShipSnapshot('darkdepot/zeni', 1109, Infinity, null, { botChecks: ['Custom Review'] });
+  const withBotHint = readShipSnapshot('owner/shop', 1109, Infinity, null, { botChecks: ['Custom Review'] });
   assert.deepEqual(withBotHint.requiredChecks, ['Verify', 'Subscription DB gate']);
-  const withoutBotHint = readShipSnapshot('darkdepot/zeni', 1109);
+  const withoutBotHint = readShipSnapshot('owner/shop', 1109);
   assert.throws(() => evaluateShip(withoutBotHint, judgment(), { botChecks: ['Custom Review'] }),
     err => err.constructor.name === 'ShipPending' && /required check Verify absent or pending/.test(err.message));
 
   // Once a real CI check completes alongside the custom bot, unenforced ruleset checks stay excluded.
   fs.writeFileSync(scenarioFile, JSON.stringify({
-    pr: basePr(), rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: [zeniChecks[0], customBotCheck],
+    pr: basePr(), rules: staleRules, rulesets: { 19054929: { id: 19054929, enforcement: 'active' } }, checks: [shopChecks[0], customBotCheck],
   }));
-  const withCiAndCustomBot = readShipSnapshot('darkdepot/zeni', 1109);
+  const withCiAndCustomBot = readShipSnapshot('owner/shop', 1109);
   assert.equal(evaluateShip(withCiAndCustomBot, judgment(), { botChecks: ['Custom Review'] }), 'all ship conditions satisfied');
 
   // 10. Overlapping inactive + active ruleset naming the same check retains pr-unenforced kind,
@@ -3312,11 +3312,11 @@ send({ data: { repository: { pullRequest: s.pr } } });
     rulesets: { 1: { id: 1, enforcement: 'evaluate' }, 2: { id: 2, enforcement: 'active' } },
     checks: [customBotCheck],
   }));
-  const overlapNoHint = readShipSnapshot('darkdepot/zeni', 1109);
+  const overlapNoHint = readShipSnapshot('owner/shop', 1109);
   assert.equal(overlapNoHint.rules.unenforcedChecks[0].kind, 'pr-unenforced');
   assert.throws(() => evaluateShip(overlapNoHint, judgment(), { botChecks: ['Custom Review'] }),
     err => err.constructor.name === 'ShipPending' && /required check Verify absent or pending/.test(err.message));
-  const overlapWithHint = readShipSnapshot('darkdepot/zeni', 1109, Infinity, null, { botChecks: ['Custom Review'] });
+  const overlapWithHint = readShipSnapshot('owner/shop', 1109, Infinity, null, { botChecks: ['Custom Review'] });
   assert.deepEqual(overlapWithHint.requiredChecks, ['Verify']);
 });
 
@@ -3472,25 +3472,25 @@ test('MONO-1102: host verification runs in parallel with review on non-Mono host
   fs.writeFileSync(path.join(repo, 'app.swift'), 'let x = 1\n');
   git('add', '.'); git(...author, 'commit', '-q', '-m', 'base');
   const base = git('rev-parse', 'HEAD');
-  git('switch', '-qc', 'mono/w-1102');
+  git('switch', '-qc', 'mono/notes-1102');
   const modelRoutes = resolveModelRoutes(repo, base, 'worker-default', { packRoot: pack, skillsRoot: pack });
-  const pinsDir = path.join(root, 'dispatch/W-1102-a1');
+  const pinsDir = path.join(root, 'dispatch/NOTES-1102-a1');
   const snapshotDir = path.join(pinsDir, 'snapshot');
   fs.mkdirSync(snapshotDir, { recursive: true });
-  fs.writeFileSync(path.join(snapshotDir, 'issue-W-1102.md'), '# W-1102\n\nParallel host verification and review.\n');
+  fs.writeFileSync(path.join(snapshotDir, 'issue-NOTES-1102.md'), '# NOTES-1102\n\nParallel host verification and review.\n');
   const pinsFile = path.join(pinsDir, 'pins.json');
   const verification = { command: process.execPath, args: ['-e', 'process.exit(0)'] };
   const pins = {
-    product: 'whispr-fixture', root, worktree: repo, branch: 'mono/w-1102', base, baseRef: 'main',
+    product: 'notes-fixture', root, worktree: repo, branch: 'mono/notes-1102', base, baseRef: 'main',
     packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
-    evidenceRoot: evidence, risk: 'standard', critical: null, modelRoutes, shipRepo: 'owner/whispr',
+    evidenceRoot: evidence, risk: 'standard', critical: null, modelRoutes, shipRepo: 'owner/notes',
     verification, workerWritableRoots: [repo], hostVerification: true,
   };
   atomicJson(pinsFile, pins);
   const binding = { file: pinsFile, digest: sha256File(pinsFile) };
   atomicJson(path.join(root, 'workers.json'), {
-    'W-1102': {
-      issue: 'W-1102', attempt: 1, stage: 'mono-deliver', worktree: repo, branch: pins.branch,
+    'NOTES-1102': {
+      issue: 'NOTES-1102', attempt: 1, stage: 'mono-deliver', worktree: repo, branch: pins.branch,
       packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
       workerWritableRoots: [repo], pins: binding, pinsVersion: 0,
     },
@@ -3507,7 +3507,7 @@ test('MONO-1102: host verification runs in parallel with review on non-Mono host
   git('add', '.'); git(...author, 'commit', '-q', '-m', 'broken');
   const hFail = git('rev-parse', 'HEAD');
   const reqFail = makeReq(hFail, 1);
-  const admFail = admitRound(root, 'W-1102', 1, reqFail);
+  const admFail = admitRound(root, 'NOTES-1102', 1, reqFail);
   let aborted = false;
   let reviewFinished = false;
   const failStart = Date.now();
@@ -3526,7 +3526,7 @@ test('MONO-1102: host verification runs in parallel with review on non-Mono host
     }),
     /verification failed on this head on the host \(exit 1\)/,
   );
-  recordResult(root, 'W-1102', 1, admFail, { status: 'done' });
+  recordResult(root, 'NOTES-1102', 1, admFail, { status: 'done' });
   assert.equal(aborted, true, 'failing host verification must abort parallel review immediately');
   assert.equal(reviewFinished, false, 'failing host verification must not wait for review');
   assert.ok(Date.now() - failStart < 15_000, 'fail-fast host refusal must not wait on review timer');
@@ -3539,7 +3539,7 @@ test('MONO-1102: host verification runs in parallel with review on non-Mono host
   git('add', '.'); git(...author, 'commit', '-q', '-m', 'fixed');
   const hPass = git('rev-parse', 'HEAD');
   const reqPass = makeReq(hPass, 1);
-  const admPass = admitRound(root, 'W-1102', 1, reqPass);
+  const admPass = admitRound(root, 'NOTES-1102', 1, reqPass);
   let releaseHost;
   const hostBarrier = new Promise(resolve => { releaseHost = resolve; });
   let hostFinished = false;
@@ -3568,7 +3568,7 @@ test('MONO-1102: host verification runs in parallel with review on non-Mono host
       return { outcome: 'clean', findings: [], failures: [], unreviewedFiles: [], costs: [] };
     },
   });
-  recordResult(root, 'W-1102', 1, admPass, { status: 'done' });
+  recordResult(root, 'NOTES-1102', 1, admPass, { status: 'done' });
   assert.equal(reviewSawHostOpen, true, 'review must start concurrently while host verification is still running');
   assert.equal(reviewCount, 1, 'parallel review result must be reused without a second review pass');
   assert.ok(Math.max(hostStart, revStart) < Math.min(hostEnd, revEnd),

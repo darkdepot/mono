@@ -1394,7 +1394,7 @@ test('round 3: archived outgoing wave does not block a partly completed rollback
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
 });
 
-function workbenchFixture(t) {
+function workbenchFixture(t, { secondProfile = '.claude-second' } = {}) {
   const f = fixture(t, { tagInstaller: true, workbench: true });
   const home = fs.realpathSync(f.home);
   for (const key of ['MONO_HOST', 'MONO_WORKBENCH_CLIENT', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID', 'CLAUDE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID']) {
@@ -1405,7 +1405,7 @@ function workbenchFixture(t) {
   const product = path.join(home, 'Mono');
   const config = path.join(product, '.agents/mono-workflow.config.json');
   atomicJson(config, { projectName: 'Mono Agent Workflow', linearTeam: 'Mono', qa: { beforeMerge: false } });
-  const profiles = ['.claude', '.claude-depot'].map(name => path.join(home, name));
+  const profiles = ['.claude', secondProfile].map(name => path.join(home, name));
   fs.rmSync(f.profiles[1], { recursive: true });
   addClaudeProfile(f, profiles[1]);
   atomicJson(registryPath(root), [fixtureProduct(product, 'mono-agent-workflow', 0, 'Mono')]);
@@ -1415,7 +1415,7 @@ function workbenchFixture(t) {
   return { ...f, root, home, product, profiles, ready, progress };
 }
 
-test('Workbench clean install discovers Claude and Depot, admission alone leaves roles absent and a repeat preserves them', async t => {
+test('Workbench clean install discovers Claude and second profile, admission alone leaves roles absent and a repeat preserves them', async t => {
   const f = workbenchFixture(t);
   for (const dir of f.profiles) fs.rmSync(dir, { recursive: true });
   // On a clean HOME only ~/.claude is implied; a second profile is named explicitly.
@@ -1432,7 +1432,7 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.equal(ready.mode, 'work');
   assert.equal(ready.version, '1.2.0');
   assert.equal(ready.productRoot, f.product);
-  assert.notEqual(ready.products[0].profiles.claude, ready.products[0].profiles['claude-depot']);
+  assert.notEqual(ready.products[0].profiles.claude, ready.products[0].profiles['claude-second']);
   assert.ok(f.profiles.every(dir => !fs.existsSync(path.join(dir, 'agents'))), 'shared plugin roles write zero files into ~/.claude*/agents');
   const journal = read(f.progress('1.2.0')).workbench;
   assert.deepEqual(journal.created, []);
@@ -2015,10 +2015,10 @@ test('MONO-1286: vanished short-lived process whose lsof fails does not block in
   }), true);
 });
 
-test('Workbench installs ten profiles: any names, ~/.claude-work with agents linked to ~/.claude, own connectors each, repeat changes nothing', async t => {
+test('Workbench installs ten profiles: any names, ~/.claude-second with agents linked to ~/.claude, own connectors each, repeat changes nothing', async t => {
   const f = workbenchFixture(t);
   fs.rmSync(f.profiles[1], { recursive: true });
-  const work = path.join(f.home, '.claude-work');
+  const work = path.join(f.home, '.claude-second');
   addClaudeProfile(f, work);
   fs.mkdirSync(path.join(f.profiles[0], 'agents'), { recursive: true });
   fs.symlinkSync(path.join(f.profiles[0], 'agents'), path.join(work, 'agents'));
@@ -2037,10 +2037,10 @@ test('Workbench installs ten profiles: any names, ~/.claude-work with agents lin
   const result = await f.run();
   assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
   const ready = read(f.ready);
-  assert.deepEqual(Object.keys(ready.packRoots).sort(), ['claude', 'claude-teama', 'claude-teamb', 'claude-teamc', 'claude-teamd',
-    'claude-teame', 'claude-teamf', 'claude-teamg', 'claude-teamh', 'claude-work']);
-  assert.equal(ready.connectors['claude-work'].exa, 'exa');
-  assert.equal(ready.connectors['claude-work'].wonder, 'wonder');
+  assert.deepEqual(Object.keys(ready.packRoots).sort(), ['claude', 'claude-second', 'claude-teama', 'claude-teamb', 'claude-teamc', 'claude-teamd',
+    'claude-teame', 'claude-teamf', 'claude-teamg', 'claude-teamh']);
+  assert.equal(ready.connectors['claude-second'].exa, 'exa');
+  assert.equal(ready.connectors['claude-second'].wonder, 'wonder');
   assert.equal(ready.connectors.claude.wonder, 'claude_ai_Wonder');
   const fallback = { paper: 'claude_ai_Paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
   for (const { name, own } of extra) {
@@ -2051,9 +2051,9 @@ test('Workbench installs ten profiles: any names, ~/.claude-work with agents lin
   }
   assert.equal(new Set(Object.values(ready.products[0].profiles)).size, 10);
   assert.equal(fs.existsSync(path.join(f.profiles[0], 'agents')) ? fs.readdirSync(path.join(f.profiles[0], 'agents')).length : 0, 0);
-  const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-work'], 'scripts/workbench-install.mjs')],
+  const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-second'], 'scripts/workbench-install.mjs')],
     { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: work, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' }).trim();
-  assert.equal(selected, ready.packRoots['claude-work']);
+  assert.equal(selected, ready.packRoots['claude-second']);
   assert.equal((await f.run()).outcome, 'installed');
   assert.deepEqual(read(f.ready), ready);
 });
@@ -2061,14 +2061,14 @@ test('Workbench installs ten profiles: any names, ~/.claude-work with agents lin
 test('Workbench installs only the installer profile when the default is excluded', async t => {
   const f = workbenchFixture(t);
   for (const dir of f.profiles) fs.rmSync(dir, { recursive: true });
-  const work = path.join(f.home, '.claude-work');
+  const work = path.join(f.home, '.claude-second');
   f.env.CLAUDE_CONFIG_DIR = work;
   f.options.removePlaces = [f.profiles[0]];
   const result = await f.run();
   assert.equal(result.outcome, 'installed', result.reason);
   const ready = read(f.ready);
-  assert.deepEqual(Object.keys(ready.packRoots), ['claude-work']);
-  assert.equal(ready.packRoot, ready.packRoots['claude-work']);
+  assert.deepEqual(Object.keys(ready.packRoots), ['claude-second']);
+  assert.equal(ready.packRoot, ready.packRoots['claude-second']);
   assert.equal(fs.existsSync(f.profiles[0]), false);
   const reader = path.join(ready.packRoot, 'scripts/workbench-install.mjs');
   assert.equal(execFileSync(process.execPath, [reader], { cwd: f.product, env: { ...f.env, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' }).trim(), ready.packRoot);
@@ -2078,7 +2078,7 @@ test('Workbench installs only the installer profile when the default is excluded
   const target = { project: 'P-Q-23', projectId: '00000000-0000-4000-b000-000000000001' };
   const project = { entities: [{ id: target.projectId, type: 'Project', entityName: 'Project', identifier: target.project,
     teams: [{ id: binding.teamId }], url: 'https://linear.app/test-space/project/demo', trashed: false }] };
-  const role = releaseBundle(f, 'claude-work', ready.version).roles.handoff;
+  const role = releaseBundle(f, 'claude-second', ready.version).roles.handoff;
   atomicJson(path.join(work, 'sessions/98765001.json'), {
     pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId });
   const dir = path.join(work, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'));
@@ -2163,7 +2163,7 @@ test('Workbench excluded profile participates in rollback', async t => {
   const restored = await f.run({
     tag: 'v1.3.0',
     skipFresh: false,
-    removePlaces: [path.join(alias, '.claude-depot')],
+    removePlaces: [path.join(alias, '.claude-second')],
     onAfterSwitch: ({ expected }) => { if (expected.version === '1.3.0') throw new Error('stop after switch'); },
   });
   // T7 (MONO-994 Stand Row 9): retained profile has zero mutation calls on rollback,
@@ -2210,7 +2210,7 @@ test('Workbench remembered profiles survive a missing registry', async t => {
 });
 
 test('Workbench 0.74.0 restores both profiles without connectors and refuses an unknown profile before changes', async t => {
-  const f = workbenchFixture(t);
+  const f = workbenchFixture(t, { secondProfile: '.claude-depot' });
   fs.unlinkSync(path.join(f.repo, 'scripts/workbench-profiles.mjs'));
   // Simulate the tagged renderer: supports binding, rejects --connectors.
   fs.writeFileSync(path.join(f.repo, 'scripts/workbench-roles.mjs'), `
@@ -2246,12 +2246,12 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.74.0', mod
   assert.deepEqual(fs.readFileSync(f.ready), prior);
   fs.unlinkSync(agents);
   fs.renameSync(agents + '-saved', agents);
-  const work = path.join(f.home, '.claude-work');
+  const work = path.join(f.home, '.claude-second');
   addClaudeProfile(f, work);
   const before = fs.readFileSync(path.join(work, 'settings.json'));
   const offset = f.calls().length;
   const refused = await f.run(old);
-  assert.match(refused.reason, /неизвестный профиль.*claude-work/);
+  assert.match(refused.reason, /неизвестный профиль.*claude-second/);
   assert.deepEqual(f.calls().slice(offset).filter(call => call.profile === work), []);
   assert.deepEqual(fs.readFileSync(path.join(work, 'settings.json')), before);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
@@ -2266,7 +2266,7 @@ function checkInstalled(f, version) {
   const ready = read(f.ready);
   assert.equal(ready.version, version);
   const labels = [];
-  for (const [index, profile] of ['claude', 'claude-depot'].entries()) {
+  for (const [index, profile] of f.profiles.map(dir => path.basename(dir).slice(1)).entries()) {
     const bundle = releaseBundle(f, profile, version);
     const folder = path.join(f.profiles[index], 'plugins/cache/mono-marketplace/mono', version);
     assert.equal(ready.packRoots[profile], folder);
@@ -2330,7 +2330,7 @@ test('Workbench Plugin Updates already at tag still needs full install, new labe
   const changed = structuredClone(saved);
   changed.plugins['mono@mono-marketplace'][0].version = '1.0.0';
   atomicJson(registry, changed);
-  assert.match(releaseCheck(f, initial).stderr, /claude-depot/);
+  assert.match(releaseCheck(f, initial).stderr, /claude-second/);
   atomicJson(registry, saved);
   const old = checkInstalled(f, '1.2.0');
   const prior = fs.readFileSync(f.ready);
@@ -2362,7 +2362,7 @@ test('Workbench Plugin Updates already at tag still needs full install, new labe
   assert.equal(renamed.outcome, 'installed', renamed.reason);
 });
 
-test('Workbench refuses a conflicting definition or symlink in Depot, rolls back the first profile, preserves Desktop and other products', async t => {
+test('Workbench refuses a conflicting definition or symlink in second profile, rolls back the first profile, preserves Desktop and other products', async t => {
   const f = workbenchFixture(t);
   const personal = path.join(f.profiles[0], 'agents/my-helper.md');
   fs.mkdirSync(path.dirname(personal), { recursive: true });
@@ -2395,7 +2395,7 @@ test('Workbench refuses a conflicting definition or symlink in Depot, rolls back
   assert.equal(okRes.outcome, 'installed', okRes.reason ?? JSON.stringify(okRes));
   assert.deepEqual(fs.readdirSync(path.dirname(personal)), ['my-helper.md']);
   assert.deepEqual(fs.readdirSync(path.dirname(legacyWb)).sort(), ['mono-mono-agent-workflow-wb-aaaaaaaaaaaaaaaaaaaa-qa.md', 'mono-mono-qa.md']);
-  assert.equal(okRes.agentRoles.find(r => r.profile === 'claude-depot')?.monoRoleFiles, 2);
+  assert.equal(okRes.agentRoles.find(r => r.profile === 'claude-second')?.monoRoleFiles, 2);
   assert.deepEqual(okRes.agentFilesArchived, { archiveDir: null, archivedCount: 0, keptCount: 3 });
 });
 
@@ -2734,7 +2734,7 @@ test('Workbench does not create agents directories during publication or follow 
   assert.ok(!fs.existsSync(path.join(linked, 'agents')));
 });
 
-test('Workbench Depot updates and verifies both scopes of Mono without changing a foreign project', async t => {
+test('Workbench second profile updates and verifies both scopes of Mono without changing a foreign project', async t => {
   const f = workbenchFixture(t);
   const file = path.join(f.profiles[1], 'plugins/installed_plugins.json');
   const data = read(file), entries = data.plugins['mono@mono-marketplace'];
@@ -2759,7 +2759,7 @@ test('Workbench Depot updates and verifies both scopes of Mono without changing 
   const altered = read(file);
   altered.plugins['mono@mono-marketplace'][1].version = '1.0.0';
   atomicJson(file, altered);
-  assert.match(releaseCheck(f, result).stderr, /claude-depot/);
+  assert.match(releaseCheck(f, result).stderr, /claude-second/);
 });
 
 test('Workbench role preparation after Plugin Updates leaves a live Codex and neighboring product alone', async t => {
@@ -3405,7 +3405,7 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   }
   const { stamps } = read(f.progress('1.2.0')).workbench.release;
   assert.deepEqual(Object.keys(stamps).sort(), Object.values(ready.packRoots).sort());
-  const installed = path.join(ready.packRoots['claude-depot'], 'scripts/workbench.mjs');
+  const installed = path.join(ready.packRoots['claude-second'], 'scripts/workbench.mjs');
   const priorStat = fs.statSync(installed), bytes = fs.readFileSync(installed);
   const altered = Buffer.from(bytes);
   altered[0] ^= 1;
@@ -3446,7 +3446,7 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
 });
 
 test('Workbench restores the single-product 0.73.0 pointer, both caches and legacy files after a failed upgrade', async t => {
-  const f = workbenchFixture(t);
+  const f = workbenchFixture(t, { secondProfile: '.claude-depot' });
   // The old tagged CLI had no binding argument and returned a single bundle.
   // Keep this fixture independent of git tags and private release constants.
   fs.unlinkSync(path.join(f.repo, 'scripts/workbench-products.mjs'));
@@ -3562,7 +3562,7 @@ test('Workbench reserves installer state and refuses rollback until the old inde
 
 // Installing into some Claude profiles only (MONO-913).
 // Real Mac on 20.12.2026: ~/.claude is out of its weekly limit until 22.12 17:00,
-// so 0.75.1 goes to ~/.claude-depot and ~/.codex only with --remove-place ~/.claude.
+// so 0.75.1 goes to ~/.claude-second and ~/.codex only with --remove-place ~/.claude.
 
 function snapshotTree(root) {
   const out = {};
@@ -3586,7 +3586,7 @@ function mainProfileTouched(f, offset) {
   return f.calls().slice(offset).filter(call => call.profile === f.profiles[0]);
 }
 
-test('0751 depot+Codex only: --remove-place ~/.claude installs depot and Codex, ~/.claude byte-identical, depot roles generated', async t => {
+test('0751 second+Codex only: --remove-place ~/.claude installs second profile and Codex, ~/.claude byte-identical, second profile roles generated', async t => {
   const f = workbenchFixture(t);
   assert.equal((await f.run()).outcome, 'installed');
   checkInstalled(f, '1.2.0');
@@ -3608,9 +3608,9 @@ test('0751 depot+Codex only: --remove-place ~/.claude installs depot and Codex, 
   assert.deepEqual(fresh, [f.profiles[1]]);
   const ready = read(f.ready);
   assert.equal(ready.version, '1.3.0');
-  assert.deepEqual(Object.keys(ready.packRoots), ['claude-depot']);
-  const bundle = releaseBundle(f, 'claude-depot', '1.3.0');
-  assert.equal(ready.products[0].profiles['claude-depot'], bundle.fingerprint);
+  assert.deepEqual(Object.keys(ready.packRoots), ['claude-second']);
+  const bundle = releaseBundle(f, 'claude-second', '1.3.0');
+  assert.equal(ready.products[0].profiles['claude-second'], bundle.fingerprint);
   for (const role of Object.values(bundle.roles)) {
     assert.equal(role.plugin, true);
     assert.ok(fs.existsSync(role.file));
@@ -3619,16 +3619,16 @@ test('0751 depot+Codex only: --remove-place ~/.claude installs depot and Codex, 
   assert.equal(proof.status, 0, proof.stderr);
   assert.equal(fs.existsSync(path.join(f.profiles[1], 'agents')) ? fs.readdirSync(path.join(f.profiles[1], 'agents')).length : 0, 0);
   // A depot chat selects the new pack.
-  const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-depot'], 'scripts/workbench-install.mjs')],
+  const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-second'], 'scripts/workbench-install.mjs')],
     { cwd: f.product, env: { ...f.env, CLAUDE_CONFIG_DIR: f.profiles[1], NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' }).trim();
-  assert.equal(selected, ready.packRoots['claude-depot']);
+  assert.equal(selected, ready.packRoots['claude-second']);
   // A repeat with the same flags is a no-op for ~/.claude too.
   assert.equal((await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[0]] })).outcome, 'installed');
   assert.deepEqual(snapshotMain(f), before);
   assert.deepEqual(mainProfileTouched(f, offset), []);
 });
 
-test('0751 depot+Codex only: installer started with CLAUDE_CONFIG_DIR=~/.claude still leaves it untouched', async t => {
+test('0751 second+Codex only: installer started with CLAUDE_CONFIG_DIR=~/.claude still leaves it untouched', async t => {
   const f = workbenchFixture(t);
   assert.equal((await f.run()).outcome, 'installed');
   addRelease(f, '1.3.0');
@@ -3638,10 +3638,10 @@ test('0751 depot+Codex only: installer started with CLAUDE_CONFIG_DIR=~/.claude 
   assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
   assert.deepEqual(snapshotMain(f), before);
   assert.deepEqual(mainProfileTouched(f, offset), []);
-  assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude-depot']);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude-second']);
 });
 
-test('0751 depot+Codex only: a failure after the switch rolls depot and Codex back, ready.json restored, ~/.claude byte-identical', async t => {
+test('0751 second+Codex only: a failure after the switch rolls second profile and Codex back, ready.json restored, ~/.claude byte-identical', async t => {
   const f = workbenchFixture(t);
   assert.equal((await f.run()).outcome, 'installed');
   const prior = fs.readFileSync(f.ready);
@@ -3664,7 +3664,7 @@ test('0751 depot+Codex only: a failure after the switch rolls depot and Codex ba
   checkInstalled(f, '1.2.0');
 });
 
-test('0751 depot+Codex only: later run without --remove-place adds ~/.claude to the same release', async t => {
+test('0751 second+Codex only: later run without --remove-place adds ~/.claude to the same release', async t => {
   const f = workbenchFixture(t);
   assert.equal((await f.run()).outcome, 'installed');
   addRelease(f, '1.3.0');
@@ -3677,7 +3677,7 @@ test('0751 depot+Codex only: later run without --remove-place adds ~/.claude to 
   assert.ok(later.places.every(p => p.actual === '1.3.0' && p.verified), JSON.stringify(later.places));
   assert.equal(later.places.length, 3);
   checkInstalled(f, '1.3.0');
-  assert.deepEqual(Object.keys(read(f.ready).packRoots).sort(), ['claude', 'claude-depot']);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots).sort(), ['claude', 'claude-second']);
   const fresh = f.calls().slice(offset).filter(c => c.args[0] === '-p').map(c => c.profile);
   assert.ok(fresh.includes(f.profiles[0]), 'the fresh check now runs for ~/.claude');
   const proof = releaseCheck(f, later, '1.3.0');
@@ -4195,10 +4195,10 @@ test('Antigravity Workbench install: --antigravity and --antigravity-only regist
   const agyPlace = addFakeAgy(f);
   const pluginDir = path.join(agyPlace, 'plugins/mono');
 
-  // 1. Install Claude depot + Codex without Antigravity: ready.json has no antigravity key.
+  // 1. Install Claude second profile + Codex without Antigravity: ready.json has no antigravity key.
   const first = await f.run({ tag: 'v1.2.0', removePlaces: [f.profiles[0]] });
   assert.equal(first.outcome, 'installed', first.reason ?? JSON.stringify(first));
-  assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude-depot']);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude-second']);
   assert.equal(fs.existsSync(f.profiles[0]), false, '~/.claude must remain absent');
 
   const agyStub = agyWorkerProcessStub(f.home);
@@ -4242,7 +4242,7 @@ test('Antigravity Workbench install: --antigravity and --antigravity-only regist
   assert.equal(product.status, 0, product.stderr);
   assert.equal(JSON.parse(product.stdout).product, 'mono');
 
-  // 4. Missing .mono-agy-install.json fails closed for Antigravity, while Claude depot stays green.
+  // 4. Missing .mono-agy-install.json fails closed for Antigravity, while Claude second profile stays green.
   const metaFile = path.join(pluginDir, '.mono-agy-install.json');
   const savedMeta = fs.readFileSync(metaFile, 'utf8');
   fs.unlinkSync(metaFile);
@@ -4254,11 +4254,11 @@ test('Antigravity Workbench install: --antigravity and --antigravity-only regist
     { cwd: f.product, env: agyEnv, encoding: 'utf8' });
   assert.equal(missingMetaProduct.status, 1);
   assert.match(missingMetaProduct.stderr, /метаданных установки Antigravity/);
-  const depotCheck = spawnSync(process.execPath, [path.join(readyAfterOnly.packRoots['claude-depot'], 'scripts/workbench-install.mjs')],
+  const depotCheck = spawnSync(process.execPath, [path.join(readyAfterOnly.packRoots['claude-second'], 'scripts/workbench-install.mjs')],
     { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[1],
       NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' });
   assert.equal(depotCheck.status, 0, depotCheck.stderr);
-  assert.equal(depotCheck.stdout.trim(), readyAfterOnly.packRoots['claude-depot']);
+  assert.equal(depotCheck.stdout.trim(), readyAfterOnly.packRoots['claude-second']);
 
   // 5. Restore metadata and run combined --antigravity install: releaseCheck passes and packRoots.antigravity is registered.
   fs.writeFileSync(metaFile, savedMeta);
@@ -4340,7 +4340,7 @@ test('MONO-904 excluded historical Claude profile aliasing an active profile nev
   addClaudeProfile(f, claudeOld);
   assert.equal((await f.run()).outcome, 'installed');
   addRelease(f, '1.3.0');
-  // Replace the retired ~/.claude-old directory with a symlink pointing to active ~/.claude-depot.
+  // Replace the retired ~/.claude-old directory with a symlink pointing to active ~/.claude-second.
   fs.rmSync(claudeOld, { recursive: true, force: true });
   fs.symlinkSync(f.profiles[1], claudeOld);
   f.env.CLAUDE_CONFIG_DIR = f.profiles[1];
@@ -4348,7 +4348,7 @@ test('MONO-904 excluded historical Claude profile aliasing an active profile nev
   assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
   assert.deepEqual(result.places.map(p => [p.place, p.actual, p.verified]),
     [[f.profiles[0], '1.3.0', true], [f.profiles[1], '1.3.0', true], [f.env.CODEX_HOME, '1.3.0', true]]);
-  assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude', 'claude-depot']);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude', 'claude-second']);
   assert.equal(releaseCheck(f, result, '1.3.0').status, 0);
 
   // Even when retired profiles live outside ~/.claude* (including via a leaf symlink,
@@ -4563,7 +4563,7 @@ test('MONO-832 interrupted downgrade completes under QA gate while upgrades stil
   for (const point of ['between', 'switch']) {
     enableQa();
     const cls120 = releaseBundle(f, 'claude', '1.2.0');
-    const depot120 = releaseBundle(f, 'claude-depot', '1.2.0');
+    const depot120 = releaseBundle(f, 'claude-second', '1.2.0');
     const betweenFiles = [
       path.join(f.profiles[0], 'agents', cls120.roles.handoff.name + '.md'),
       path.join(f.profiles[1], 'agents', depot120.roles.handoff.name + '.md'),
@@ -4599,7 +4599,7 @@ test('MONO-832 interrupted downgrade completes under QA gate while upgrades stil
   // An interrupted UPGRADE (1.2.0 -> 1.4.0) after all plugins reach 1.4.0 must NOT bypass QA admission on resume.
   addRelease(f, '1.4.0');
   const cls140 = releaseBundle(f, 'claude', '1.4.0');
-  const depot140 = releaseBundle(f, 'claude-depot', '1.4.0');
+  const depot140 = releaseBundle(f, 'claude-second', '1.4.0');
   const upgradeFiles = [
     path.join(f.profiles[0], 'agents', cls140.roles.handoff.name + '.md'),
     path.join(f.profiles[1], 'agents', depot140.roles.handoff.name + '.md'),
@@ -4636,7 +4636,7 @@ test('MONO-832 Workbench partial downgrade resumes after ready.json switch when 
   assert.equal(check.outcome, 'admitted', JSON.stringify(check));
 
   const cls120 = releaseBundle(f, 'claude', '1.2.0');
-  const depot120 = releaseBundle(f, 'claude-depot', '1.2.0');
+  const depot120 = releaseBundle(f, 'claude-second', '1.2.0');
   const betweenFiles = [
     path.join(f.profiles[0], 'agents', cls120.roles.handoff.name + '.md'),
     path.join(f.profiles[1], 'agents', depot120.roles.handoff.name + '.md'),
@@ -4789,7 +4789,7 @@ test('MONO-836 resuming interrupted Workbench install with --remove-place aligns
   assert.deepEqual(resumed.places.map(p => p.place).sort(), expectedPlaces);
   assert.deepEqual(afterProgress.places.map(p => p.place).sort(), expectedPlaces);
   assert.deepEqual(afterProgress.workbench.places.map(p => p.place).sort(), f.profiles);
-  assert.deepEqual(Object.keys(read(f.ready).packRoots).sort(), ['claude', 'claude-depot']);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots).sort(), ['claude', 'claude-second']);
   const check = releaseCheck(f, resumed, '1.2.0');
   assert.equal(check.status, 0, check.stderr);
 });
@@ -4818,7 +4818,7 @@ test('MONO-836 resuming Workbench install interrupted after publishing roles cle
   const expectedPlaces = [f.profiles[0], f.profiles[1], f.env.CODEX_HOME].sort();
   assert.deepEqual(afterProgress.places.map(p => p.place).sort(), expectedPlaces);
   assert.deepEqual(afterProgress.workbench.places.map(p => p.place).sort(), f.profiles);
-  assert.deepEqual(Object.keys(read(f.ready).packRoots).sort(), ['claude', 'claude-depot']);
+  assert.deepEqual(Object.keys(read(f.ready).packRoots).sort(), ['claude', 'claude-second']);
   const check = releaseCheck(f, resumed, '1.2.0');
   assert.equal(check.status, 0, check.stderr);
 });
@@ -5031,15 +5031,15 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
   await t.test('restarts running watchers via primary node scan and watcher.json fallback in one batch readArgv call while skipping --once, --help, zombie, and stopped products', async t => {
     const f = fixture(t);
     const products = path.dirname(f.root);
-    const whisprRoot = path.join(products, 'whispr');
+    const notesRoot = path.join(products, 'notes');
     const fallbackRoot = path.join(products, 'fallback-prod');
     const onceRoot = path.join(products, 'once-prod');
     const stoppedRoot = path.join(products, 'stopped-prod');
-    const whisprCfg = path.join(f.tmp, 'whispr.json');
+    const notesCfg = path.join(f.tmp, 'notes.json');
     const fallbackCfg = path.join(f.tmp, 'fallback.json');
     const onceCfg = path.join(f.tmp, 'once.json');
     const stoppedCfg = path.join(f.tmp, 'stopped.json');
-    for (const [dir, cfg] of [[whisprRoot, whisprCfg], [fallbackRoot, fallbackCfg], [onceRoot, onceCfg], [stoppedRoot, stoppedCfg]]) {
+    for (const [dir, cfg] of [[notesRoot, notesCfg], [fallbackRoot, fallbackCfg], [onceRoot, onceCfg], [stoppedRoot, stoppedCfg]]) {
       fs.mkdirSync(dir, { recursive: true });
       atomicJson(path.join(dir, 'control.json'), { state: 'active' });
       atomicJson(path.join(dir, 'workers.json'), {});
@@ -5052,7 +5052,7 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
     atomicJson(path.join(stoppedRoot, 'watcher.json'), { pid: 79999, procStart: 'DEAD-PROC-START', packVersion: '1.0.0' });
 
     const monoArgs = ['--root', f.root, '--config', f.options.config, '--interval-sec', '25', '--stall-sec', '180'];
-    const whisprArgs = ['--root', whisprRoot, '--config', whisprCfg, '--idle-sec', '90'];
+    const notesArgs = ['--root', notesRoot, '--config', notesCfg, '--idle-sec', '90'];
     const fallbackArgs = ['--root', fallbackRoot, '--config', fallbackCfg];
 
     // Darwin processTable() puts ONLY the executable path in `command` (no argv).
@@ -5069,7 +5069,7 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
     const argvTable = new Map([
       [70101, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...monoArgs]],
       [fallbackPid, ['/opt/custom/bin/mono-runtime', '/old/pack/scripts/watch-workers.mjs', ...fallbackArgs]],
-      [70103, ['/usr/local/bin/node', '/old/pack/scripts/watch-workers.mjs', ...whisprArgs]],
+      [70103, ['/usr/local/bin/node', '/old/pack/scripts/watch-workers.mjs', ...notesArgs]],
       [70104, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', onceRoot, '--config', onceCfg, '--once']],
       [70105, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', onceRoot, '--config', onceCfg, '--help']],
       [70106, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', onceRoot, '--config', onceCfg]],
@@ -5093,7 +5093,7 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
     const restarted = [];
     const res = await installPack({
       ...f.options,
-      watcherConfigs: { [whisprRoot]: whisprCfg, [fallbackRoot]: fallbackCfg, [onceRoot]: onceCfg, [stoppedRoot]: stoppedCfg },
+      watcherConfigs: { [notesRoot]: notesCfg, [fallbackRoot]: fallbackCfg, [onceRoot]: onceCfg, [stoppedRoot]: stoppedCfg },
     }, {
       processes: () => darwinRows,
       readArgv: darwinReadArgv,
@@ -5112,7 +5112,7 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
       [
         { root: fallbackRoot, config: fallbackCfg, argv: fallbackArgs, version: '1.1.0' },
         { root: f.root, config: f.options.config, argv: monoArgs, version: '1.1.0' },
-        { root: whisprRoot, config: whisprCfg, argv: whisprArgs, version: '1.1.0' },
+        { root: notesRoot, config: notesCfg, argv: notesArgs, version: '1.1.0' },
       ],
       'must restart only running long-lived watchers with exact preserved argv (skipping --once, --help, zombie, and stopped products)',
     );
@@ -5519,8 +5519,8 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks f
   };
 
   const claudeU3Command = makeMonoU3Cmd({ tag: 'work', profile: 'claude', configDir: claudeProfile, ids: ['01b7f6d3-91f7-4445-a269-0e95cb52a46c'] });
-  const depotU3Command = makeMonoU3Cmd({ tag: 'work', profile: 'claude-depot', configDir: depotProfile, ids: ['01b7f6d3-91f7-4445-a269-0e95cb52a46c'] });
-  const depotProbeCommand = makeMonoU3Cmd({ tag: 'probe:old', profile: 'claude-depot', configDir: depotProfile, ids: [], mode: 'probe' });
+  const depotU3Command = makeMonoU3Cmd({ tag: 'work', profile: 'claude-second', configDir: depotProfile, ids: ['01b7f6d3-91f7-4445-a269-0e95cb52a46c'] });
+  const depotProbeCommand = makeMonoU3Cmd({ tag: 'probe:old', profile: 'claude-second', configDir: depotProfile, ids: [], mode: 'probe' });
   const retiredU3Command = makeMonoU3Cmd({ tag: 'work', profile: 'claude-retired', configDir: retiredRealProfile, ids: [] });
   const foreignPreHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo keep-foreign-pre', timeout: 5 }] };
   const foreignLookalikeHook = { matcher: '.*', hooks: [{ type: 'command', command: "echo '# mono-workbench-u3:work'" }] };
@@ -5547,7 +5547,7 @@ test('MONO-1122: install removes legacy mono-workbench-u3 and PreCompact hooks f
     },
   });
 
-  // Seed ~/.claude-depot/settings.json with foreign Stop + Mono U3 + mixed wildcard matcher.
+  // Seed ~/.claude-second/settings.json with foreign Stop + Mono U3 + mixed wildcard matcher.
   const depotSettingsFile = path.join(depotProfile, 'settings.json');
   atomicJson(depotSettingsFile, {
     ...read(depotSettingsFile),

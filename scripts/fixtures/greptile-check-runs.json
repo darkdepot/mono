@@ -11,8 +11,8 @@
       "app": {"id": 867647, "slug": "greptile-apps", "name": "Greptile Apps"}
     }
   },
-  "zeni": {
-    "pr": "darkdepot/zeni#1118",
+  "shop": {
+    "pr": "owner/shop#1118",
     "check": {
       "name": "Greptile Review",
       "head_sha": "9724030bc6413166b9ca6a0253561e1ee3c572da",
@@ -23,8 +23,8 @@
       "app": {"id": 867647, "slug": "greptile-apps", "name": "Greptile Apps"}
     }
   },
-  "whispr": {
-    "pr": "sasha-darkdepot/whispr#7",
+  "notes": {
+    "pr": "octocat/notes#7",
     "call_at": "2026-12-04T09:38:01Z",
     "check": {
       "name": "Greptile Review",

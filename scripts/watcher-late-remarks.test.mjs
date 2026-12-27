@@ -65,7 +65,7 @@ const PR477_PRE_MERGE_BOT_COMMENT = {
 const PR477_POST_MERGE_HUMAN_COMMENT = {
   id: 4859799999,
   node_id: "IC_kwDOSf2ZUM8AAAABHumanPost",
-  user: { login: "sasha-darkdepot", type: "User" },
+  user: { login: "octocat", type: "User" },
   body: "Thanks, filing follow-up.",
   created_at: "2026-12-09T16:22:00Z",
   updated_at: "2026-12-09T16:22:00Z",

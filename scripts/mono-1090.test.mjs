@@ -411,35 +411,35 @@ test('MONO-1090 Astra #3: crash between pointer switch and readyAt recovers prog
 
 test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right before it, never starts stopped ones', async t => {
   const f = makeFixture(t, 'mono-1090-watchers-');
-  const whisprRoot = path.join(f.products, 'whispr');
+  const notesRoot = path.join(f.products, 'notes');
   const prodCRoot = path.join(f.products, 'prod-c');
-  const whisprDir = path.join(f.tmp, 'product-whispr');
+  const notesDir = path.join(f.tmp, 'product-notes');
   const prodCDir = path.join(f.tmp, 'product-c');
-  const whisprCfg = path.join(whisprDir, '.agents/mono-workflow.config.json');
+  const notesCfg = path.join(notesDir, '.agents/mono-workflow.config.json');
   const prodCCfg = path.join(prodCDir, '.agents/mono-workflow.config.json');
-  for (const d of [whisprRoot, prodCRoot, path.dirname(whisprCfg), path.dirname(prodCCfg)]) fs.mkdirSync(d, { recursive: true });
-  atomicJson(whisprCfg, { projectName: 'Whispr', linearTeam: 'Whispr', orchestration: { dispatch: { product: 'whispr' } } });
+  for (const d of [notesRoot, prodCRoot, path.dirname(notesCfg), path.dirname(prodCCfg)]) fs.mkdirSync(d, { recursive: true });
+  atomicJson(notesCfg, { projectName: 'Notes', linearTeam: 'Notes', orchestration: { dispatch: { product: 'notes' } } });
   atomicJson(prodCCfg, { projectName: 'ProdC', linearTeam: 'ProdC', orchestration: { dispatch: { product: 'prod-c' } } });
-  // Whispr has control active + registered in products.json + passed via --watcher-config (reproducing MacBook incident!).
-  atomicJson(path.join(whisprRoot, 'control.json'), { state: 'active' });
-  atomicJson(path.join(whisprRoot, 'workers.json'), {});
+  // Notes has control active + registered in products.json + passed via --watcher-config (reproducing second-Mac incident!).
+  atomicJson(path.join(notesRoot, 'control.json'), { state: 'active' });
+  atomicJson(path.join(notesRoot, 'workers.json'), {});
   // ProdC has a dead/stale watcher.json.
   atomicJson(path.join(prodCRoot, 'control.json'), { state: 'active' });
   atomicJson(path.join(prodCRoot, 'workers.json'), {});
   atomicJson(path.join(prodCRoot, 'watcher.json'), { pid: 999991, procStart: 'DEAD-PROC', packVersion: '1.0.0' });
-  // Register whispr alongside mono-agent-workflow in products.json.
+  // Register notes alongside mono-agent-workflow in products.json.
   const existingProducts = readJson(registryPath(f.root));
   fs.writeFileSync(registryPath(f.root), JSON.stringify([
     ...existingProducts,
-    fixtureProduct(whisprDir, 'whispr', 1, 'Whispr', 'WH'),
+    fixtureProduct(notesDir, 'notes', 1, 'Notes', 'NT'),
   ], null, 2), { mode: 0o600 });
 
-  // Case A: ZERO long-running watchers running (including a one-shot `watch-workers.mjs --once`, active whispr,
+  // Case A: ZERO long-running watchers running (including a one-shot `watch-workers.mjs --once`, active notes,
   // registered products, dead watcher.json, and --watcher-config) -> after install STILL zero watchers started!
   const restartedA = [];
   const resA = await installPack({
     root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
-    watcherConfigs: { [whisprRoot]: whisprCfg, [prodCRoot]: prodCCfg },
+    watcherConfigs: { [notesRoot]: notesCfg, [prodCRoot]: prodCCfg },
     tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(100),
   }, {
     processes: () => [{
@@ -456,14 +456,14 @@ test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right
   assert.deepEqual(resA.watchers, []);
 
   // Case B: ONE long-running watcher with custom flags (for mono-agent-workflow) alongside a one-shot --once watcher
-  // for prodC and stopped whispr -> ONLY mono-agent-workflow is restarted with its EXACT captured argv!
+  // for prodC and stopped notes -> ONLY mono-agent-workflow is restarted with its EXACT captured argv!
   const liveWatcherPid = 55512;
   const liveWatcherStart = 'LIVE-WATCHER-1';
   atomicJson(path.join(f.root, 'watcher.json'), { pid: liveWatcherPid, procStart: liveWatcherStart, packVersion: '1.1.0' });
   const restartedB = [];
   const resB = await installPack({
     root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
-    watcherConfigs: { [whisprRoot]: whisprCfg, [prodCRoot]: prodCCfg },
+    watcherConfigs: { [notesRoot]: notesCfg, [prodCRoot]: prodCCfg },
     tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(200),
   }, {
     processes: () => [

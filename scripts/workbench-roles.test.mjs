@@ -67,8 +67,8 @@ test('MONO-1080 / MONO-1121: Workbench uses 8 shared plugin roles without tools/
 const previous = { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
 const profileCases = [
   ['claude', { ...previous, wonder: 'wonder' }],
-  ['claude-depot', previous],
-  ['claude-work', { ...previous, paper: 'plugin_paper-desktop_paper', wonder: 'wonder', exa: 'exa' }],
+  ['claude-second', previous],
+  ['claude-third', { ...previous, paper: 'plugin_paper-desktop_paper', wonder: 'wonder', exa: 'exa' }],
 ];
 for (const [profile, connectors] of profileCases) test(profile + ' maps plugin role routes without per-product copies or Mono tool lists', t => {
   const bundle = buildWorkbenchRoles({ ...fixture(t), profile, connectors });
@@ -166,7 +166,7 @@ test('the CLI emits repeatable bundles, binds fingerprint to inputs, and leaves 
   const changed = other => {
     assert.notEqual(other.fingerprint, first.fingerprint);
   };
-  changed(buildWorkbenchRoles({ ...options, profile: 'claude-depot' }));
+  changed(buildWorkbenchRoles({ ...options, profile: 'claude-second' }));
   changed(buildWorkbenchRoles({ ...options, connectors: previous }));
   changed(buildWorkbenchRoles({ ...options, hookRoot: path.join(productRoot, 'other') }));
   const moved = fixture(t).productRoot;
@@ -227,8 +227,8 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   };
   // The default profile reads ~/.claude.json, others their own file.
   const main = mk('.claude', { mcpServers: { paper: {}, wonder: {} }, claudeAiMcpEverConnected: ['claude.ai Figma', 'claude.ai Wonder', 'claude.ai Exa'] });
-  const depot = mk('.claude-depot', { mcpServers: { paper: {} }, claudeAiMcpEverConnected: ['claude.ai Wonder', 'claude.ai Exa'] });
-  const work = mk('.claude-work', { mcpServers: { exa: {}, wonder: {} }, claudeAiMcpEverConnected: ['claude.ai Figma'] });
+  const depot = mk('.claude-second', { mcpServers: { paper: {} }, claudeAiMcpEverConnected: ['claude.ai Wonder', 'claude.ai Exa'] });
+  const work = mk('.claude-third', { mcpServers: { exa: {}, wonder: {} }, claudeAiMcpEverConnected: ['claude.ai Figma'] });
   fs.mkdirSync(path.join(home, '.claude-empty'));
   fs.writeFileSync(path.join(home, '.claude.json.backup'), '{}');
   assert.deepEqual(detectConnectors(home, main), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'claude_ai_Exa' });
@@ -264,8 +264,8 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   const twice = mk('.claude-twice', { mcpServers: { exa: {}, Exa: {} } });
   assert.throws(() => detectConnectors(home, twice), /несколько серверов для exa: exa, Exa/);
   fs.rmSync(twice, { recursive: true });
-  assert.deepEqual(discoverProfiles(home).map(p => p.name), ['claude', 'claude-depot', 'claude-work']);
-  assert.deepEqual(discoverProfiles(home, [], [depot]).map(p => p.name), ['claude', 'claude-work']);
+  assert.deepEqual(discoverProfiles(home).map(p => p.name), ['claude', 'claude-second', 'claude-third']);
+  assert.deepEqual(discoverProfiles(home, [], [depot]).map(p => p.name), ['claude', 'claude-third']);
   // Arbitrary folders outside ~/.claude* are accepted when explicitly supplied
   // and receive deterministic collision-free names even when basenames match.
   const elsewhere = path.join(home, 'elsewhere');
@@ -278,7 +278,7 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   assert.notEqual(nameA, nameB);
   assert.match(nameA, /^claude-dir-claude-profile-[a-f0-9]{12}$/);
   assert.deepEqual(discoverProfiles(home, [elsewhere, teamA, teamB], [depot]).map(p => p.name),
-    ['claude', nameA, nameB, nameElsewhere, 'claude-work'].sort());
+    ['claude', nameA, nameB, nameElsewhere, 'claude-third'].sort());
   // Machine-level workbench/profiles.json validation.
   const listFile = path.join(home, 'profiles.json');
   assert.deepEqual(configuredProfiles(listFile), []);
@@ -289,8 +289,8 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   const listLink = path.join(home, 'profiles-link.json');
   fs.symlinkSync(listFile, listLink);
   assert.throws(() => configuredProfiles(listLink), /не ссылка/);
-  const ready = { packRoots: { claude: '/p', 'claude-work': '/p2', [nameA]: '/p3' }, profileDirs: { [nameA]: teamA } };
-  assert.equal(sessionProfile(ready, home, work), 'claude-work');
+  const ready = { packRoots: { claude: '/p', 'claude-third': '/p2', [nameA]: '/p3' }, profileDirs: { [nameA]: teamA } };
+  assert.equal(sessionProfile(ready, home, work), 'claude-third');
   assert.equal(sessionProfile(ready, home, teamA), nameA);
   assert.equal(sessionDirectory(home, teamA), teamA);
   assert.throws(() => sessionProfile(ready, home, depot), /не подготовлен/);
@@ -329,8 +329,8 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   assert.equal(sessionProfile(ready, home, path.join(home, '.claude-alias')), 'claude');
   assert.throws(() => sessionProfile(ready, home, elsewhere), /не подготовлен/);
   // readyProfiles skips antigravity, accepts any safe profile name, and validates profileDirs membership.
-  assert.deepEqual(readyProfiles({ packRoots: { claude: '/p', 'claude-work': '/p2', [nameA]: '/p3', antigravity: '/a' }, profileDirs: { [nameA]: teamA } }, home).map(p => p.name),
-    ['claude', nameA, 'claude-work'].sort());
+  assert.deepEqual(readyProfiles({ packRoots: { claude: '/p', 'claude-third': '/p2', [nameA]: '/p3', antigravity: '/a' }, profileDirs: { [nameA]: teamA } }, home).map(p => p.name),
+    ['claude', nameA, 'claude-third'].sort());
   assert.deepEqual(readyProfiles({ packRoots: { claude: '/p', custom: '/x' } }, home).map(p => p.name), ['claude', 'custom']);
   assert.throws(() => readyProfiles({ packRoots: { claude: '/p' }, profileDirs: { [nameA]: teamA } }, home), /лишний профиль/);
   const dotHome = path.join(home, '.my-claude');
@@ -435,7 +435,7 @@ test('MONO-1121: archiveLegacyAgentFiles moves matched mono-*-wb-*.md, keeps mod
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-archive-roles-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
-  const otherRoot = path.join(home, '.mono-agent-workflow/orchestrator/zeni');
+  const otherRoot = path.join(home, '.mono-agent-workflow/orchestrator/shop');
   const claude = path.join(home, '.claude');
   const agents = path.join(claude, 'agents');
   for (const d of [agents, path.join(root, 'workbench'), otherRoot]) fs.mkdirSync(d, { recursive: true });
@@ -444,15 +444,15 @@ test('MONO-1121: archiveLegacyAgentFiles moves matched mono-*-wb-*.md, keeps mod
 
   const [fMatch, sMatch] = put('mono-mono-agent-workflow-wb-11111111111111111111-idea.md', 'old role\n');
   const [fMod] = put('mono-mono-agent-workflow-wb-11111111111111111111-research.md', 'edited by owner\n');
-  const [fBusy, sBusy] = put('mono-zeni-wb-22222222222222222222-handoff.md', 'busy role\n');
+  const [fBusy, sBusy] = put('mono-shop-wb-22222222222222222222-handoff.md', 'busy role\n');
   const [fForeign] = put('my-custom-agent.md', 'personal\n');
-  const [fNonWb] = put('mono-callcatch-builder.md', 'pre-ledger\n');
+  const [fNonWb] = put('mono-calls-builder.md', 'pre-ledger\n');
 
   fs.writeFileSync(agentFilesLedgerPath(root), JSON.stringify({
     schema: 1,
     files: { [fMatch]: sMatch, [fMod]: sha256('original\n'), [fBusy]: sBusy },
   }));
-  fs.writeFileSync(path.join(otherRoot, 'workers.json'), JSON.stringify({ 'ZENI-1': { agent: path.basename(fBusy) } }));
+  fs.writeFileSync(path.join(otherRoot, 'workers.json'), JSON.stringify({ 'SHOP-1': { agent: path.basename(fBusy) } }));
 
   const location = { home, root, profiles: [{ name: 'claude', dir: claude, agents }] };
   const ready = { version: '0.85.0', packRoots: { claude: '/p' }, products: [] };

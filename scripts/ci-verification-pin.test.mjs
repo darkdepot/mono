@@ -180,27 +180,27 @@ test("MONO-883 U6: ciVerification accepts pack/local (+none) with releaseVerific
   assert.equal(validateCiVerification(null), null);
 });
 
-test("MONO-883 U6: Whispr and Zeni config shapes without new keys behave identically to before", async t => {
-  const whispr = {
+test("MONO-883 U6: Notes and Shop config shapes without new keys behave identically to before", async t => {
+  const notes = {
     schemaVersion: 1,
-    projectName: "Whispr",
-    linearTeam: "Whispr",
+    projectName: "Notes",
+    linearTeam: "Notes",
     languages: { linear: "Russian", repo: "English" },
     deploy: { targets: [LOCAL_TARGET, NONE_TARGET] },
     orchestration: { delivery: { evidenceLimitSec: 5400 } },
     qa: { beforeMerge: false },
   };
-  const zeni = {
+  const shop = {
     schemaVersion: 1,
-    projectName: "Zeni",
-    linearTeam: "Zeni",
+    projectName: "Shop",
+    linearTeam: "Shop",
     languages: { linear: "Russian", repo: "English" },
     deploy: { targets: [VERCEL_TARGET, NONE_TARGET] },
     orchestration: { delivery: { evidenceLimitSec: 6000 } },
     qa: { beforeMerge: false },
   };
 
-  for (const [name, cfg] of [["Whispr", whispr], ["Zeni", zeni]]) {
+  for (const [name, cfg] of [["Notes", notes], ["Shop", shop]]) {
     const d = deliveryConfig(cfg);
     assert.equal(d.releaseVerification, false, name);
     assert.equal(d.ciVerification, null, name);

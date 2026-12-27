@@ -1775,7 +1775,7 @@ test('MONO-603 round-1 regressions: pins.shipRepo mismatch, foreign PR run on sa
     f.mutate(s => { s.merged = true; s.head = H; s.merge = M; s.tags = { 'v0.2.0': M }; });
 
     await f.call('merge', { workerAttempt: 1 });
-    const places = ['.claude', '.claude-depot', '.codex'].map(place => ({ place, expected: '0.2.0', actual: '0.2.0', verified: true }));
+    const places = ['.claude', '.claude-second', '.codex'].map(place => ({ place, expected: '0.2.0', actual: '0.2.0', verified: true }));
     const stoppedWb = await f.call('outcome', { packResult: { outcome: 'installed', places } });
     assert.equal(stoppedWb.state, 'stopped');
     assert.equal(f.savedRun().closedAt, undefined);
@@ -2772,7 +2772,7 @@ test('Mono release stays open when Plugin Updates only reports verified plugin v
   atomicJson(f.config, { ...readJson(f.config), projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
   await f.call('merge', { packRelease: true });
   f.mutate(s => s.tags = { 'v0.2.0': M });
-  const places = ['.claude', '.claude-depot', '.codex'].map(place => ({ place, expected: '0.2.0', actual: '0.2.0', verified: true }));
+  const places = ['.claude', '.claude-second', '.codex'].map(place => ({ place, expected: '0.2.0', actual: '0.2.0', verified: true }));
   atomicJson(f.config, { ...readJson(f.config), projectName: 'Other' });
   const swapped = await f.call('outcome', { packResult: { outcome: 'installed', places } });
   assert.equal(swapped.state, 'stopped');

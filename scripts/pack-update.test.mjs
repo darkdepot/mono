@@ -1240,7 +1240,7 @@ test('MONO-1190: recovery after a crash reports Codex as deferred with the reaso
 
 test('MONO-1314: installPack accepts retired product saved under ~/.mono-agent-workflow after move to ~/.mono and rejects foreign symlink', async t => {
   const f = makeWorkspace(t, 'mono-1314-paths-');
-  // Move home from ~/.mono-agent-workflow to ~/.mono with compat links, matching a moved MacBook.
+  // Move home from ~/.mono-agent-workflow to ~/.mono with compat links, matching a moved second Mac.
   const oldHomeDir = path.join(f.home, '.mono-agent-workflow');
   const newHomeDir = path.join(f.home, '.mono');
   fs.renameSync(oldHomeDir, newHomeDir);
