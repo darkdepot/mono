@@ -78,7 +78,7 @@
       "version": "0.99.0",
       "sources": {
         "HANDBOOK.md#deploy-targets": "36ecc4cb254662eb4f1f68495ec20c9f5edc9c2d631e4d77ea9b1344529b181a",
-        "README.md": "37f08bc6fb30695d3daca03d9cf551ae43fb5730eedbcfff19acfec9c9602dcb",
+        "README.md": "7ed70dc9328c7e86ccee8b50405defd76a9fef620cc0e3e17ce023e23507adba",
         "skills/deploy/SKILL.md": "06c66ed17f3eaead50b3833b2444715ce242209d7170f0077eb1033847aeff94",
         "skills/deploy/references/output.md": "b95ed3b2516084506ec597c3a41a90f71d1b471c42817a727dc819068f478c72"
       }
@@ -155,7 +155,7 @@
       "version": "0.99.0",
       "sources": {
         "HANDBOOK.md#plugin-installation": "65d904a9ce7b45dba2d7c3cfed7b47cc831e0f173cc6aa8f541f18d1c9a893d0",
-        "README.md": "37f08bc6fb30695d3daca03d9cf551ae43fb5730eedbcfff19acfec9c9602dcb",
+        "README.md": "7ed70dc9328c7e86ccee8b50405defd76a9fef620cc0e3e17ce023e23507adba",
         "references/install.md": "d3a1610de5ca5a2b57a22873ee9b70de72a196e44901702ed39c1dfe4aa912e7"
       }
     },
