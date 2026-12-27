@@ -62,6 +62,16 @@ const formatDuration = ms => {
   if (safe < 10_000) return `${(safe / 1_000).toFixed(1).replace(/\.0$/, '')} с`;
   return `${Math.round(safe / 1_000)} с`;
 };
+const formatTargetTimeout = (verb, elapsedMs, limitMs) => {
+  const elapsed = formatDuration(elapsedMs);
+  const limit = formatDuration(limitMs);
+  const next = verb === 'status'
+    ? 'status только читает — проверь, почему команда не отвечает, и повтори ту же команду'
+    : `перед повтором проверь, не работает ли ещё команда ${verb === 'restore' ? 'отката' : 'установки'} (в том числе дочерняя)`;
+  const wrapped = new Error(`команда ${verb} прервана по времени (шла ${elapsed}, предел ${limit}); ${next}`);
+  wrapped.code = 'ETIMEDOUT';
+  return wrapped;
+};
 const makeCli = (defaultTimeout = CLI_TIMEOUT_MS) => {
   const cli = (command, args, options = {}) => String(execFileSync(command, args, { encoding: 'utf8', timeout: defaultTimeout, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options }) ?? '').trim();
   const vercel = args => { try { return cli('vercel', args); } catch (error) { // Logout and timeouts get an actionable reason; the Stop stays.
@@ -339,7 +349,8 @@ export async function performIntent({ state, key, action, target, persist, obser
       }
       if (fact.state === 'not-executed' && !intent.replayed) break;
       if (intent.error && fact.state === 'not-executed') need(false, `${action} did not confirm (${intent.error}); Stop without repeating`);
-      need(now() < deadline, `${action} did not confirm${intent.error ? ` (${intent.error})` : ''}; Stop without repeating`);
+      const detail = [intent.error, fact.detail].filter(Boolean).join('; ');
+      need(now() < deadline, `${action} did not confirm${detail ? ` (${detail})` : ''}; Stop without repeating`);
       await sleep(Math.min(pollDelay(attempt), deadline - now()));
     }
   }
@@ -369,12 +380,13 @@ export async function performIntent({ state, key, action, target, persist, obser
       if (fact.mark) { Object.assign(intent, fact.mark); persist(); }
       need(false, fact.reason);
     }
-    if (timedOut) need(false, `${action} did not confirm (${intent.error}); Stop without repeating`);
+    const detail = [intent.error, fact.detail].filter(Boolean).join('; ');
+    if (timedOut) need(false, `${action} did not confirm (${detail}); Stop without repeating`);
     if (intent.error && fact.state === 'not-executed') {
       delete state.intents[key]; persist();
       need(false, `${action} did not confirm (${intent.error}); Stop without repeating`);
     }
-    need(now() < observeDeadline, `${action} did not confirm${intent.error ? ` (${intent.error})` : ''}; Stop without repeating`);
+    need(now() < observeDeadline, `${action} did not confirm${detail ? ` (${detail})` : ''}; Stop without repeating`);
     await sleep(Math.min(pollDelay(attempt), observeDeadline - now()));
   }
 }
@@ -692,6 +704,19 @@ export async function runDeploy(command, request, clock = {}) {
         cur = next;
       }
     };
+    const runTargetCommand = (t, verb, sha = null, timeoutMs = cliTimeoutMs) => {
+      const startedAt = Date.now();
+      const shArgs = sha == null
+        ? ['-c', `${t.recipe.command} ${verb}`]
+        : ['-c', `${t.recipe.command} ${verb} "$1"`, 'deploy-local', sha];
+      try {
+        return cli('sh', shArgs, { cwd: request.worktree, timeout: timeoutMs });
+      } catch (error) {
+        if (error?.code === 'ETIMEDOUT') throw formatTargetTimeout(verb, Date.now() - startedAt, timeoutMs);
+        throw error;
+      }
+    };
+    const readTargetStatus = t => JSON.parse(runTargetCommand(t, 'status'));
     const quick = (target, address) => {
       let result = 'green', reason = '';
       try { cli('sh', isCommandTarget(target) ? ['-c', target.recipe.check] : ['-c', `${target.recipe.check} "$1"`, 'deploy-check', address], { cwd: request.worktree }); }
@@ -1113,7 +1138,7 @@ export async function runDeploy(command, request, clock = {}) {
       const rb = rollback(target);
       need(/^[A-Z][A-Z0-9]*-\d+$/.test(request.repairIssue) && rb?.head === run.head && (!rb.issue || rb.issue === request.repairIssue), 'repair Issue binding conflicts');
       if (isCommandTarget(target) && target.restoreStopReason) {
-        const live = JSON.parse(cli('sh', ['-c', `${target.recipe.command} status`], { cwd: request.worktree }));
+        const live = readTargetStatus(target);
         const expectedSha = rb.rollback?.processCommit ?? target.baseline?.processCommit;
         need(live.copyCommit === expectedSha && live.processCommit === expectedSha && !live.installing && !live.restoring,
           `${versionLabel(target)} изменилась после отката; привязка repair Issue не снимает стоп`);
@@ -1460,7 +1485,7 @@ export async function runDeploy(command, request, clock = {}) {
     }
     if (command === 'local') {
       need(isCommandTarget(target), 'local or command target required');
-      const current = () => { const s = JSON.parse(cli('sh', ['-c', `${target.recipe.command} status`], { cwd: request.worktree })); need(SHA.test(s.copyCommit) && SHA.test(s.processCommit) && Number.isFinite(stamp(s.startedAt)), `${target.recipe.kind} status invalid`); return s; };
+      const current = () => { const s = readTargetStatus(target); need(SHA.test(s.copyCommit) && SHA.test(s.processCommit) && Number.isFinite(stamp(s.startedAt)), `${target.recipe.kind} status invalid`); return s; };
       const proveProcess = s => {
         const previous = target.proof;
         const same = previous?.copyCommit === s.copyCommit && previous.id === s.processCommit && stamp(previous.startedAt) === stamp(s.startedAt);
@@ -1496,7 +1521,7 @@ export async function runDeploy(command, request, clock = {}) {
             if (verb === 'install' && recorded.error) {
               return stopUnowned(`status недоступен (${error.message})`, { ownershipUnproven: true });
             }
-            return { state: 'unknown' };
+            return { state: 'unknown', ...(error?.code === 'ETIMEDOUT' ? { detail: error.message } : {}) };
           }
           if (s.installing || s.restoring) {
             if (verb === 'install' && recorded.error) {
@@ -1533,22 +1558,7 @@ export async function runDeploy(command, request, clock = {}) {
           } catch { return { state: 'unknown' }; }
           if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
           return { state: 'unknown' };
-        }, () => {
-          const startedAt = Date.now();
-          try {
-            return cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree, timeout: localActionTimeoutMs });
-          } catch (error) {
-            if (error?.code === 'ETIMEDOUT') {
-              const elapsed = formatDuration(Date.now() - startedAt);
-              const limit = formatDuration(localActionTimeoutMs);
-              const kindLabel = verb === 'restore' ? 'отката' : 'установки';
-              const wrapped = new Error(`команда ${verb} прервана по времени (шла ${elapsed}, предел ${limit}); перед повтором проверь, не работает ли ещё команда ${kindLabel} (в том числе дочерняя)`);
-              wrapped.code = 'ETIMEDOUT';
-              throw wrapped;
-            }
-            throw error;
-          }
-        }, now() + localActionTimeoutMs, guard, cliTimeoutMs);
+        }, () => runTargetCommand(target, verb, sha, localActionTimeoutMs), now() + localActionTimeoutMs, guard, cliTimeoutMs);
       };
       const restore = async (before, stopReason = null, unverifiedCommit = null) => {
         const destination = repairRun?.rollback ?? target.baseline;
@@ -1774,7 +1784,7 @@ export async function runDeploy(command, request, clock = {}) {
           persist();
         }
         if (t.proof && isCommandTarget(t)) {
-          const current = JSON.parse(cli('sh', ['-c', `${t.recipe.command} status`], { cwd: request.worktree }));
+          const current = readTargetStatus(t);
           const versionKind = t.recipe.kind === 'command' ? 'released' : 'local';
           need(current.copyCommit === t.proof.copyCommit && current.processCommit === t.proof.id && stamp(current.startedAt) === stamp(t.proof.startedAt) && !current.installing && !current.restoring, `current ${versionKind} version changed; rerun local`);
           if (t.rolledBack) {
