@@ -384,6 +384,12 @@ export async function runDeploy(command, request, clock = {}) {
   const recipeDigest = () => { try { return qaRecipeSource(config) ? qaRecipeDigest(config) : null; } catch { return 'invalid'; } };
   const deploy = Object.hasOwn(config, 'deploy') ? validateDeployConfig(config.deploy) : null;
   const lock = path.join(request.root, 'deploy.lock'), deployDir = path.join(request.root, 'landing/deploy');
+  const lockOptions = {
+    reclaim: true,
+    reclaimOptions: { holderProcessOnly: true, ...(clock.lock ?? {}) },
+    ...(clock.lock?.hostname !== undefined ? { hostname: clock.lock.hostname } : {}),
+    ...(clock.lock?.currentBootUuid !== undefined ? { bootUuid: clock.lock.currentBootUuid } : {}),
+  };
   let runHead = request.head, shipHead = null, runFile = path.join(deployDir, `${request.head}.json`);
   // The ledger gets a line only when the run state changes, not on every repeated call.
   const phase = r => JSON.stringify([r.merge, r.landing?.code, r.stop?.reason, r.closedAt, r.targets.map(t => [t.proof?.id, !!t.unread, t.rolledBack, t.returned, t.failed])]);
@@ -1830,7 +1836,7 @@ export async function runDeploy(command, request, clock = {}) {
       run.closedAt = now(); run.outcome = result; persist();
       return { state: 'closed', ...result };
     }
-  });
+  }, lockOptions);
   // Merge waits ≤4 min for the main check outside deploy.lock unless waitLanding: false (e.g. non-blocking auto-merge).
   // The main check finishes in about a minute, so poll every 3 s for the first 90 s and 5 s after that.
   let landing = command === 'merge' && !result.correctedBy ? result.landing : null, waited = false, closedMeta = null;
@@ -1865,7 +1871,7 @@ export async function runDeploy(command, request, clock = {}) {
       write(run, logged);
     }
     return run.landing;
-  });
+  }, lockOptions);
   const state = waited ? { ...result, state: landing.code ? 'waiting-validation' : 'merged', landing, ...(closedMeta ?? {}) } : result;
   const resolveSyncPr = () => {
     if (Number.isInteger(request.pr) && request.pr > 0) return request.pr;
