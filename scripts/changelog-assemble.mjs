@@ -99,7 +99,18 @@ function assemble(args) {
   const newline = heading[1] || "\n";
   const additions = fragments.filter(f => !f.collected).map(f =>
     `<!-- fragment: ${f.key} sha256:${f.digest} -->${newline}${f.body}${f.body.endsWith("\n") ? "" : newline}`).join(newline);
-  const result = additions ? text.slice(0, offset) + (heading[1] ? "" : newline) + newline + additions + text.slice(offset) : text;
+  let result = text;
+  if (additions) {
+    fragmentMarker.lastIndex = 0;
+    const firstMarker = fragmentMarker.exec(targetSection);
+    if (firstMarker) {
+      const prefix = text.slice(0, offset + firstMarker.index);
+      const sep = prefix.endsWith(newline + newline) ? "" : newline;
+      result = prefix + sep + additions + newline + text.slice(offset + firstMarker.index);
+    } else {
+      result = text.slice(0, offset) + (heading[1] ? "" : newline) + newline + additions + text.slice(offset);
+    }
+  }
   if (args.check) { process.stdout.write(result); return; }
   if (additions) replaceAtomic(target, Buffer.from(result));
   for (const fragment of fragments) fs.unlinkSync(fragment.file);

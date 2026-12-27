@@ -176,3 +176,97 @@ test("release notes: exact existing tag data, not working tree or branch, no tag
     assert.equal(result.stdout, "");
   }
 });
+
+test("release notes: manual summary list before first fragment goes to Коротко verbatim and not to Полный список", t => {
+  const changelog = [
+    "## [1.2.3] - 2026-12-27",
+    "",
+    "- Страница выпуска показывает короткий список простыми словами. Вторая фраза тоже остаётся на месте.",
+    "- Обновление Codex правильно называет версию при трёхзначных номерах.",
+    "",
+    "<!-- fragment: MONO-1372 sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->",
+    "- В `scripts/release-notes.mjs` добавлен разбор краткого списка до первой метки (MONO-1372).",
+    "",
+    "<!-- fragment: MONO-1374 sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 -->",
+    "- `inspectCodexLocalState.activeVersion` сортирует кэш через `compareSemver` (MONO-1374).",
+    "",
+    "## [1.2.2] - 2026-12-26",
+    "Older.",
+    "",
+  ].join("\n");
+  const result = fixture(t, { changelog }).run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, [
+    "## Коротко",
+    "",
+    "- Страница выпуска показывает короткий список простыми словами. Вторая фраза тоже остаётся на месте.",
+    "- Обновление Codex правильно называет версию при трёхзначных номерах.",
+    "",
+    "## Полный список",
+    "",
+    "- В `scripts/release-notes.mjs` добавлен разбор краткого списка до первой метки (MONO-1372).",
+    "",
+    "- `inspectCodexLocalState.activeVersion` сортирует кэш через `compareSemver` (MONO-1374).",
+    "",
+  ].join("\n"));
+});
+
+test("release notes: prose note without bullets before first fragment keeps legacy behavior", t => {
+  const changelog = [
+    "## [1.2.3] - 2026-12-27",
+    "",
+    "Важное примечание к выпуску без списка.",
+    "",
+    "<!-- fragment: MONO-101 sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef -->",
+    "- Первое изменение. Подробности (MONO-101).",
+    "",
+  ].join("\n");
+  const result = fixture(t, { changelog }).run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, [
+    "## Коротко",
+    "",
+    "- Первое изменение.",
+    "",
+    "## Полный список",
+    "",
+    "Важное примечание к выпуску без списка.",
+    "",
+    "- Первое изменение. Подробности (MONO-101).",
+    "",
+  ].join("\n"));
+});
+
+test("release notes: fenced fragment marker does not split manual summary", t => {
+  const changelog = [
+    "## [1.2.3] - 2026-12-27",
+    "",
+    "- Обычный пункт старой версии без меток. Детали (MONO-101).",
+    "",
+    "```md",
+    "<!-- fragment: MONO-999 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->",
+    "```",
+    "",
+    "- Второй пункт (MONO-102).",
+    "",
+  ].join("\n");
+  const result = fixture(t, { changelog }).run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, [
+    "## Коротко",
+    "",
+    "- Обычный пункт старой версии без меток.",
+    "- Второй пункт.",
+    "",
+    "## Полный список",
+    "",
+    "- Обычный пункт старой версии без меток. Детали (MONO-101).",
+    "",
+    "```md",
+    "<!-- fragment: MONO-999 sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->",
+    "```",
+    "",
+    "- Второй пункт (MONO-102).",
+    "",
+  ].join("\n"));
+});
