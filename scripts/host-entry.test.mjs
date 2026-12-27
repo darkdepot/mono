@@ -754,3 +754,65 @@ test('MONO-1332: verificationEnvironment strips TMUX, TERM_PROGRAM, and SSH_TTY'
   assert.equal(scrubbed.PATH, '/usr/bin');
   assert.equal(scrubbed.HOME, '/tmp/mono-home');
 });
+
+test('MONO-1345: verificationEnvironment isolates personal model profiles from env and default home path without affecting live launches', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1345-profiles-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const activeData = {
+    active: 'personal',
+    previous: null,
+    profiles: { personal: { roles: { qa: { engine: 'codex', model: 'gpt-fixture', effort: 'low' } } } },
+  };
+  const envProfile = path.join(dir, 'env-profiles.json');
+  const fakeHome = path.join(dir, 'home');
+  const homeProfile = path.join(fakeHome, '.mono', 'model-profiles.json');
+  const fakeState = path.join(dir, 'state');
+  const stateProfile = path.join(fakeState, 'model-profiles.json');
+  for (const file of [envProfile, homeProfile, stateProfile]) atomicJson(file, activeData, { durable: false });
+
+  const profilesUrl = new URL('./model-profiles.mjs', import.meta.url).href;
+  const probeActive = env => {
+    const res = spawnSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `import { activeProfile, profilesFile } from ${JSON.stringify(profilesUrl)}; console.log(JSON.stringify({ file: profilesFile(), active: activeProfile() }));`,
+    ], { env, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+
+  // Path 1: caller passes MONO_MODEL_PROFILES_FILE pointing to an active profile.
+  const fromEnv = verificationEnvironment({
+    PATH: process.env.PATH,
+    HOME: fakeHome,
+    MONO_MODEL_PROFILES_FILE: envProfile,
+  });
+  assert.ok(fromEnv.MONO_MODEL_PROFILES_FILE);
+  assert.notEqual(fromEnv.MONO_MODEL_PROFILES_FILE, envProfile);
+  assert.equal(fs.existsSync(fromEnv.MONO_MODEL_PROFILES_FILE), false);
+  const envProbe = probeActive(fromEnv);
+  assert.deepEqual(envProbe.active, { name: null, roles: {}, problem: null });
+
+  // Path 2: MONO_MODEL_PROFILES_FILE is unset, active profile sits in default ~/.mono/model-profiles.json (and state root).
+  const fromHome = verificationEnvironment({
+    PATH: process.env.PATH,
+    HOME: fakeHome,
+    MONO_WORKFLOW_STATE_ROOT: fakeState,
+  });
+  assert.ok(fromHome.MONO_MODEL_PROFILES_FILE);
+  assert.equal(fs.existsSync(fromHome.MONO_MODEL_PROFILES_FILE), false);
+  const homeProbe = probeActive(fromHome);
+  assert.deepEqual(homeProbe.active, { name: null, roles: {}, problem: null });
+
+  // Live (non-verification) launches still read personal profiles from both env var and default home path.
+  const liveFromEnv = probeActive({ PATH: process.env.PATH, HOME: fakeHome, MONO_MODEL_PROFILES_FILE: envProfile });
+  assert.equal(liveFromEnv.file, envProfile);
+  assert.equal(liveFromEnv.active.name, 'personal');
+  assert.equal(liveFromEnv.active.roles.qa.model, 'gpt-fixture');
+
+  const liveFromHome = probeActive({ PATH: process.env.PATH, HOME: fakeHome });
+  assert.equal(liveFromHome.file, homeProfile);
+  assert.equal(liveFromHome.active.name, 'personal');
+  assert.equal(liveFromHome.active.roles.qa.model, 'gpt-fixture');
+});

@@ -1433,16 +1433,19 @@ test("verify.mjs isolates step environments when the gate passes live state thro
   fs.mkdirSync(bin);
   // Run the real verification runner with fixture executables in place of its suites.
   const step = `#!/bin/sh
-printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "\${MONO_REVIEW_PROCESSES_FILE+x}" "\${MONO_WORKFLOW_STATE_ROOT+x}" "$MONO_HOST_SLOTS_DIR" "$MONO_HOST_SLOTS" "$MONO_VERIFY_JOBS" >> "$TMPDIR/steps"
+printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "\${MONO_REVIEW_PROCESSES_FILE+x}" "\${MONO_WORKFLOW_STATE_ROOT+x}" "$MONO_HOST_SLOTS_DIR" "$MONO_HOST_SLOTS" "$MONO_VERIFY_JOBS" "$MONO_MODEL_PROFILES_FILE" >> "$TMPDIR/steps"
 `;
   for (const cmd of ["node", "git"]) fs.writeFileSync(path.join(bin, cmd), step, { mode: 0o700 });
   const liveSlots = path.join(scratch, "live-slots");
+  const liveProfiles = path.join(scratch, "live-model-profiles.json");
+  fs.writeFileSync(liveProfiles, JSON.stringify({ active: "personal", previous: null, profiles: { personal: { roles: { qa: { effort: "low" } } } } }));
   const env = {
     ...process.env,
     PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     TMPDIR: scratch,
     MONO_REVIEW_PROCESSES_FILE: path.join(scratch, "review-processes.json"),
     MONO_WORKFLOW_STATE_ROOT: path.join(scratch, "live-state"),
+    MONO_MODEL_PROFILES_FILE: liveProfiles,
     MONO_HOST_SLOTS_DIR: liveSlots,
     MONO_HOST_SLOTS: "3",
     MONO_VERIFY_JOBS: "1",
@@ -1453,10 +1456,13 @@ printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "\${MONO_REVIEW_PROCESSES_FILE+x}" "\${MONO_W
   const steps = fs.readFileSync(path.join(scratch, "steps"), "utf8").trimEnd().split("\n");
   assert.ok(steps.length > 1, "the runner launched multiple steps");
   for (const row of steps) {
-    const [reviewProcesses, workflowState, slots, capacity, jobs] = row.split("\t");
+    const [reviewProcesses, workflowState, slots, capacity, jobs, profiles] = row.split("\t");
     assert.deepEqual([reviewProcesses, workflowState, capacity, jobs], ["", "", "3", "1"]);
     assert.equal(path.dirname(slots), scratch);
     assert.notEqual(slots, liveSlots);
+    assert.ok(profiles);
+    assert.notEqual(profiles, liveProfiles);
+    assert.equal(fs.existsSync(profiles), false);
   }
 });
 
