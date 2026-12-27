@@ -5759,3 +5759,97 @@ test('MONO-1373: after interrupted install and manual deploy.lock removal, retry
     assert.equal(fs.existsSync(lock), false);
   }
 });
+
+test('MONO-1381: first red quick check pauses before retry; second green proves without rollback', async t => {
+  for (const kind of ['command', 'local']) {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    const glitchUntil = T + 2_000;
+    fs.writeFileSync(
+      path.join(f.root, 'health.mjs'),
+      `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p));s.calls.push(['health',s.clock,s.local.processCommit]);const code=s.local.processCommit===${JSON.stringify(M)}&&s.clock<${glitchUntil}?1:0;fs.writeFileSync(p,JSON.stringify(s));process.exit(code);`,
+    );
+    const sleeps = [];
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => { sleeps.push(ms); f.mutate(s => { s.clock += ms; }); },
+    });
+    assert.equal(res.state, 'proven', `${kind}: second green check after pause must prove release`);
+    assert.deepEqual(sleeps, [5_000], `${kind}: must pause once before second quick check`);
+    assert.equal(f.read().local.processCommit, M, `${kind}: new version must stay live`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0, `${kind}: must not roll back`);
+    assert.equal(fs.existsSync(f.rbFile()), false, `${kind}: must not write rollback file`);
+    const quickChecks = f.savedRun().targets[0].checks.filter(c => c.kind === 'quick' && c.id === M);
+    assert.equal(quickChecks.length, 2, `${kind}: expected two quick checks`);
+    assert.equal(quickChecks[0].result, 'red');
+    assert.equal(quickChecks[1].result, 'green');
+    assert.equal(quickChecks[1].at - quickChecks[0].at, 5_000, `${kind}: timestamps must reflect pause`);
+    await f.check('scenario', 'green', M, 'local');
+    assert.equal((await f.call('outcome')).outcome, 'выкатили и проверили');
+  }
+});
+
+test('MONO-1381: two red quick checks pause once then roll back once to previous version', async t => {
+  for (const kind of ['command', 'local']) {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    f.mutate(s => { s.healthByCommit = { [M]: 1, [OLD]: 0 }; });
+    const sleeps = [];
+    const res = await runDeploy('local', { ...f.request, target: 0, repairIssue: 'MONO-424' }, {
+      now: () => f.read().clock,
+      sleep: async ms => { sleeps.push(ms); f.mutate(s => { s.clock += ms; }); },
+    });
+    assert.equal(res.state, 'rolled-back', `${kind}: two red checks must roll back`);
+    assert.equal(res.outcome, 'откатили');
+    assert.deepEqual(sleeps, [5_000], `${kind}: must pause once before second quick check`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1, `${kind}: must roll back exactly once`);
+    assert.equal(f.read().local.copyCommit, OLD, `${kind}: previous copy must be live`);
+    assert.equal(f.read().local.processCommit, OLD, `${kind}: previous process must be live`);
+    const quickOnNew = f.savedRun().targets[0].checks.filter(c => c.kind === 'quick' && c.id === M);
+    assert.equal(quickOnNew.length, 2);
+    assert.deepEqual(quickOnNew.map(c => c.result), ['red', 'red']);
+    assert.equal(quickOnNew[1].at - quickOnNew[0].at, 5_000);
+    assert.equal((await f.call('outcome')).outcome, 'откатили');
+  }
+
+  // Already-released command version with two red quick checks pauses once and stops without rollback.
+  {
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    f.mutate(s => {
+      s.local = { copyCommit: M, processCommit: M, startedAt: T - 1000, installing: false, restoring: false };
+      s.healthByCommit = { [M]: 1 };
+    });
+    const sleeps = [];
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => { sleeps.push(ms); f.mutate(s => { s.clock += ms; }); },
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /чужой выпуск не откатываю/);
+    assert.deepEqual(sleeps, [5_000]);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && ['install', 'restore'].includes(c[1])).length, 0);
+    assert.equal(f.read().local.processCommit, M);
+  }
+});
+
+test('MONO-1381: first green quick check finishes without pausing', async t => {
+  for (const kind of ['command', 'local']) {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    const sleeps = [];
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => { sleeps.push(ms); f.mutate(s => { s.clock += ms; }); },
+    });
+    assert.equal(res.state, 'proven', `${kind}: first green check must prove release`);
+    assert.deepEqual(sleeps, [], `${kind}: must not pause when first check is green`);
+    assert.equal(f.read().clock, T, `${kind}: clock must not advance`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'health').length, 1, `${kind}: must run only one quick check`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
+  }
+});
