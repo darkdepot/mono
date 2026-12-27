@@ -78,7 +78,7 @@
       "version": "0.99.0",
       "sources": {
         "HANDBOOK.md#deploy-targets": "36ecc4cb254662eb4f1f68495ec20c9f5edc9c2d631e4d77ea9b1344529b181a",
-        "README.md": "5cc94c96d50d9b5da9e75483b72bfb802060e90def802089dc7a9df726f94db2",
+        "README.md": "7ed70dc9328c7e86ccee8b50405defd76a9fef620cc0e3e17ce023e23507adba",
         "skills/deploy/SKILL.md": "06c66ed17f3eaead50b3833b2444715ce242209d7170f0077eb1033847aeff94",
         "skills/deploy/references/output.md": "b95ed3b2516084506ec597c3a41a90f71d1b471c42817a727dc819068f478c72"
       }
@@ -152,11 +152,11 @@
       }
     },
     "docs/what-is-mono.md": {
-      "version": "0.72.0",
+      "version": "0.99.0",
       "sources": {
-        "HANDBOOK.md#plugin-installation": "c91bc5db9bd7f2fa944d6d127307b8c758c3f44776ae173f427fe1695fc202df",
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "references/install.md": "4ed41d6bc63d5114d05a91f5318bad15cbeac35d5a7afa888311505786b8d1a3"
+        "HANDBOOK.md#plugin-installation": "65d904a9ce7b45dba2d7c3cfed7b47cc831e0f173cc6aa8f541f18d1c9a893d0",
+        "README.md": "7ed70dc9328c7e86ccee8b50405defd76a9fef620cc0e3e17ce023e23507adba",
+        "references/install.md": "d3a1610de5ca5a2b57a22873ee9b70de72a196e44901702ed39c1dfe4aa912e7"
       }
     },
     "docs/workflow.md": {
