@@ -835,10 +835,10 @@ const NUMBERS = new Set(['seats', 'continuation', 'session']);
 function parse(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i += 2) {
-    const flag = argv[i];
-    need(/^--[a-z-]+$/u.test(flag ?? '') && argv[i + 1] !== undefined, `bad argument ${flag}\n${USAGE}`);
+    const flag = argv[i], value = argv[i + 1];
+    need(/^--[a-z-]+$/u.test(flag ?? '') && value !== undefined && !value.startsWith('--'), `bad argument ${flag}\n${USAGE}`);
     const name = flag.slice(2).replace(/-([a-z])/gu, (_, c) => c.toUpperCase());
-    args[name] = NUMBERS.has(name) && !(name === 'continuation' && argv[i + 1] === 'auto') ? Number(argv[i + 1]) : argv[i + 1];
+    args[name] = NUMBERS.has(name) && !(name === 'continuation' && value === 'auto') ? Number(value) : value;
   }
   return args;
 }

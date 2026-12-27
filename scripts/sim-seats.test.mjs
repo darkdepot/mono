@@ -1039,3 +1039,23 @@ test('MONO-528 Greptile: a screen-check ticket saved under the key form before t
   assert.equal(listTickets(dir).length, 1, 'no second ticket');
   assert.equal(readJournal(dir).filter(event => event.event === 'stand-starting').length, 1, 'one stand');
 });
+
+test('MONO-1369: a flag without a value before the next flag is refused and leaves the seat untouched', async t => {
+  const dir = seatsDir(t, 1), owner = session(t);
+  const held = ask(dir, stand('APP-1'), owner);
+  assert.equal((await cli(t, dir, ['mark', '--ticket', held.id, '--stand', 'starting', '--attempt', 'a1'])).code, EXIT.ok);
+  const bad = await cli(t, dir, ['mark', '--ticket', held.id, '--stand', 'ready', '--udid', '--run']);
+  assert.equal(bad.code, EXIT.usage, `expected usage error, got code=${bad.code} udid=${status(dir, held.id).udid}`);
+  assert.match(bad.stderr, /bad argument --udid/);
+  assert.deepEqual([status(dir, held.id).status, status(dir, held.id).udid, status(dir, held.id).run], ['starting', null, null]);
+  const badWithValue = await cli(t, dir, ['mark', '--ticket', held.id, '--stand', 'ready', '--udid', '--run', 'run-1']);
+  assert.equal(badWithValue.code, EXIT.usage);
+  assert.match(badWithValue.stderr, /bad argument --udid/);
+  assert.equal(status(dir, held.id).status, 'starting');
+  const ok = await cli(t, dir, ['mark', '--ticket', held.id, '--stand', 'ready', '--udid', 'SIM-1', '--run', 'run-1']);
+  assert.equal(ok.code, EXIT.ok, ok.stderr);
+  assert.deepEqual([status(dir, held.id).status, status(dir, held.id).udid, status(dir, held.id).run], ['ready', 'SIM-1', 'run-1']);
+  const exported = await cli(t, dir, ['journal', '--jsonl']);
+  assert.equal(exported.code, EXIT.ok, exported.stderr);
+  assert.deepEqual(exported.stdout.trim().split('\n').map(line => JSON.parse(line).event), ['requested', 'granted', 'stand-starting', 'stand-ready']);
+});
