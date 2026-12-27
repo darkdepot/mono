@@ -362,6 +362,42 @@ export async function performIntent({ state, key, action, target, persist, obser
   }
 }
 
+function formatDeployLockError(lock, error) {
+  let holder = null, readNote = null;
+  try {
+    const parsed = readJson(lock);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) holder = parsed;
+    else readNote = 'некорректный JSON';
+  } catch (cause) { readNote = cause.code || cause.message; }
+  let detail;
+  if (!holder) {
+    detail = `не удалось прочитать замок (${readNote}); проверь, не работает ли ещё deploy.mjs или команда установки (в том числе дочерняя), затем удали ${lock} и повтори ту же команду`;
+  } else {
+    const pid = Number.isInteger(holder.pid) && holder.pid > 0 ? holder.pid : null;
+    const who = [
+      `pid ${pid ?? 'неизвестен'}`,
+      typeof holder.createdAt === 'string' && holder.createdAt.trim() ? `время ${holder.createdAt.trim()}` : null,
+      typeof holder.hostname === 'string' && holder.hostname.trim() ? `машина ${holder.hostname.trim()}` : null,
+    ].filter(Boolean).join(', ');
+    let procState = 'pid неизвестен', alive = false;
+    if (pid) {
+      try { process.kill(pid, 0); alive = true; procState = 'процесс с этим pid на этой машине жив'; }
+      catch (cause) {
+        if (cause.code === 'ESRCH') procState = 'процесса с этим pid на этой машине нет';
+        else if (cause.code === 'EPERM') { alive = true; procState = 'процесс с этим pid на этой машине жив или нет прав (EPERM)'; }
+        else procState = `состояние процесса на этой машине не проверено (${cause.code || cause.message})`;
+      }
+    }
+    const next = alive
+      ? `дождись завершения и проверь, не работает ли ещё deploy.mjs или команда установки (в том числе дочерняя); только после этого удали ${lock} и повтори ту же команду`
+      : `проверь, не работает ли ещё команда установки (в том числе дочерняя), затем удали ${lock} и повтори ту же команду`;
+    detail = `${who}; ${procState}; ${next}`;
+  }
+  const wrapped = new Error(`operation locked: ${lock}; ${detail}`);
+  wrapped.code = error.code ?? 'ELOCKED';
+  return wrapped;
+}
+
 export async function runDeploy(command, request, clock = {}) {
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
@@ -384,12 +420,10 @@ export async function runDeploy(command, request, clock = {}) {
   const recipeDigest = () => { try { return qaRecipeSource(config) ? qaRecipeDigest(config) : null; } catch { return 'invalid'; } };
   const deploy = Object.hasOwn(config, 'deploy') ? validateDeployConfig(config.deploy) : null;
   const lock = path.join(request.root, 'deploy.lock'), deployDir = path.join(request.root, 'landing/deploy');
-  const lockOptions = {
-    reclaim: true,
-    reclaimOptions: { holderProcessOnly: true, ...(clock.lock ?? {}) },
-    ...(clock.lock?.hostname !== undefined ? { hostname: clock.lock.hostname } : {}),
-    ...(clock.lock?.currentBootUuid !== undefined ? { bootUuid: clock.lock.currentBootUuid } : {}),
-  };
+  const underDeployLock = action => withLock(lock, action).catch(error => {
+    if (error?.code === 'ELOCKED' || /^operation locked:/u.test(error?.message ?? '')) throw formatDeployLockError(lock, error);
+    throw error;
+  });
   let runHead = request.head, shipHead = null, runFile = path.join(deployDir, `${request.head}.json`);
   // The ledger gets a line only when the run state changes, not on every repeated call.
   const phase = r => JSON.stringify([r.merge, r.landing?.code, r.stop?.reason, r.closedAt, r.targets.map(t => [t.proof?.id, !!t.unread, t.rolledBack, t.returned, t.failed])]);
@@ -398,7 +432,7 @@ export async function runDeploy(command, request, clock = {}) {
     const fd = fs.openSync(path.join(request.root, 'ledger.md'), 'a', 0o600);
     try { fs.writeSync(fd, `- ${new Date(now()).toISOString()} DEPLOY ${JSON.stringify({ head: r.head, command, closed: !!r.closedAt })}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } return phase(r);
   };
-  const result = await withLock(lock, async () => {
+  const result = await underDeployLock(async () => {
     refreshQa();
     const isGitRepo = () => {
       try {
@@ -1836,7 +1870,7 @@ export async function runDeploy(command, request, clock = {}) {
       run.closedAt = now(); run.outcome = result; persist();
       return { state: 'closed', ...result };
     }
-  }, lockOptions);
+  });
   // Merge waits ≤4 min for the main check outside deploy.lock unless waitLanding: false (e.g. non-blocking auto-merge).
   // The main check finishes in about a minute, so poll every 3 s for the first 90 s and 5 s after that.
   let landing = command === 'merge' && !result.correctedBy ? result.landing : null, waited = false, closedMeta = null;
@@ -1844,7 +1878,7 @@ export async function runDeploy(command, request, clock = {}) {
     const pause = now() - started < 90_000 ? 3_000 : 5_000;
     await sleep(pause); waited = true; landing = await landingCheck({ root: request.root, repo: request.repo, sha: result.merge, config: request.config });
   }
-  if (waited) landing = await withLock(lock, () => { // Only the result write retakes the lock; a newer persisted result wins.
+  if (waited) landing = await underDeployLock(() => { // Only the result write retakes the lock; a newer persisted result wins.
     const run = readJson(runFile), logged = phase(run);
     need(run.merge === result.merge && !run.closedAt, 'run changed while waiting for main check');
     if (canonical(run.landing) === canonical(result.landing)) {
@@ -1871,7 +1905,7 @@ export async function runDeploy(command, request, clock = {}) {
       write(run, logged);
     }
     return run.landing;
-  }, lockOptions);
+  });
   const state = waited ? { ...result, state: landing.code ? 'waiting-validation' : 'merged', landing, ...(closedMeta ?? {}) } : result;
   const resolveSyncPr = () => {
     if (Number.isInteger(request.pr) && request.pr > 0) return request.pr;

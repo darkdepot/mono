@@ -907,34 +907,6 @@ export function createLockFileAtomically(file, payload) {
   }
 }
 
-const normalizeHostname = value => typeof value === "string" && value.trim() ? value.trim() : null;
-const safeHostname = () => { try { return normalizeHostname(os.hostname()); } catch { return null; } };
-const validBootUuid = value => typeof value === "string" && BOOT_UUID_RE.test(value) ? value : null;
-const lockedError = message => { const error = new Error(message); error.code = "ELOCKED"; return error; };
-function describeLockHolder(holder) {
-  if (!holder || typeof holder !== "object" || Array.isArray(holder)) return "unknown holder";
-  const parts = [];
-  if (Number.isInteger(holder.pid) && holder.pid > 0) parts.push(`pid ${holder.pid}`);
-  const host = normalizeHostname(holder.hostname);
-  if (host) parts.push(`host ${host}`);
-  if (typeof holder.createdAt === "string" && holder.createdAt.trim()) parts.push(`since ${holder.createdAt.trim()}`);
-  return parts.length ? parts.join(", ") : "unknown holder";
-}
-function lockMachineRelation(record, { hostname, currentBootUuid: bootUuid } = {}) {
-  const localHost = normalizeHostname(hostname !== undefined ? hostname : safeHostname());
-  const holderHost = normalizeHostname(record?.hostname);
-  const localBoot = validBootUuid(bootUuid !== undefined ? bootUuid : currentBootUuid());
-  const holderBoot = validBootUuid(record?.bootUuid);
-  if (holderBoot && localBoot && holderBoot === localBoot) return { kind: "same-boot", localHost, holderHost };
-  if (holderHost) {
-    if (!localHost || holderHost !== localHost) return { kind: "foreign", localHost, holderHost };
-    if (holderBoot && localBoot) return { kind: "prior-boot", localHost, holderHost };
-    return { kind: "same-host", localHost, holderHost };
-  }
-  return { kind: "unknown", localHost, holderHost };
-}
-const foreignMachineDetail = (holder, machine) =>
-  `held by ${describeLockHolder(holder)}; on another machine (local host: ${machine.localHost ?? "unknown"}); check process ${holder?.pid ?? "unknown"} on ${machine.holderHost} before removing the lock`;
 const normalizeLockProcStart = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 const sameLockProcStart = (row, record) => {
   if (Number.isFinite(record?.procStartEpoch) && Number.isFinite(row?.procStartEpoch)) {
@@ -943,69 +915,6 @@ const sameLockProcStart = (row, record) => {
   const a = normalizeLockProcStart(row?.procStart), b = normalizeLockProcStart(record?.procStart);
   return Boolean(a && b && a === b);
 };
-
-function checkLockHolderDead(holder, options = {}) {
-  const machine = options.machine ?? lockMachineRelation(holder, options);
-  const who = describeLockHolder(holder);
-  const pid = holder.pid;
-  const hold = (reason, check = `check process ${pid} before removing the lock`) => ({
-    dead: false,
-    detail: `held by ${who}; ${reason}; ${check}`,
-  });
-
-  if (machine.kind === "foreign") return { dead: false, detail: foreignMachineDetail(holder, machine) };
-  if (machine.kind === "unknown") {
-    return hold(`cannot confirm lock belongs to this machine (${machine.localHost ?? "unknown"})`, "check whether the holder is still running before removing the lock");
-  }
-  if (machine.kind === "prior-boot") return { dead: true, reason: "holder-prior-boot" };
-  if (!Number.isInteger(pid) || pid <= 0) return hold("invalid lock record", "check running processes before removing the lock");
-
-  const killFn = options.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
-  const probePid = () => {
-    try { killFn(pid, 0); return null; }
-    catch (error) { return error; }
-  };
-  const firstErr = probePid();
-  if (firstErr?.code === "ESRCH") return { dead: true, reason: "holder-pid-absent" };
-  if (firstErr) {
-    return hold(
-      firstErr.code === "EPERM" ? "no permission (EPERM) to verify process state" : `could not verify process (${firstErr.code || firstErr.message || "unknown error"})`,
-      firstErr.code === "EPERM" ? `check process ${pid} with sufficient permissions before removing the lock` : undefined,
-    );
-  }
-
-  const wantEpoch = Number.isFinite(holder.procStartEpoch);
-  const recordedStart = normalizeLockProcStart(holder.procStart);
-  if (!wantEpoch && !recordedStart) {
-    return { dead: false, detail: `live holder (${who}); lock lacks process start time; check process ${pid} before removing the lock` };
-  }
-
-  let info;
-  try {
-    info = typeof options.readProcessInfo === "function"
-      ? options.readProcessInfo(pid, { epoch: wantEpoch })
-      : processInfo(pid, { epoch: wantEpoch });
-  } catch (error) {
-    return hold(`could not read process state (${error?.message || "ps failed"})`);
-  }
-
-  if (!info) {
-    const secondErr = probePid();
-    if (secondErr?.code === "ESRCH") return { dead: true, reason: "holder-pid-absent" };
-    return hold(secondErr ? `could not confirm process exit (${secondErr.code || secondErr.message || "unknown error"})` : "process exists but start time could not be read");
-  }
-  if (typeof info.state === "string" && info.state.startsWith("Z")) return { dead: true, reason: "holder-zombie" };
-
-  if (wantEpoch) {
-    if (!Number.isFinite(info.procStartEpoch)) return hold("could not read process start time");
-    if (info.procStartEpoch !== holder.procStartEpoch) return { dead: true, reason: "holder-pid-reused" };
-  } else {
-    const actualStart = normalizeLockProcStart(info.procStart);
-    if (!/\d{2}:\d{2}:\d{2}\s+\d{4}$/u.test(actualStart)) return hold("could not read process start time");
-    if (actualStart !== recordedStart) return { dead: true, reason: "holder-pid-reused" };
-  }
-  return { dead: false, detail: `live holder (${who}); retry after completion or check process ${pid} before removing the lock` };
-}
 
 export function lockTreeDead(holder, { processes = null } = {}) {
   let rows = processes ? processes.filter(row => !row.state.startsWith("Z")) : null;
@@ -1122,18 +1031,14 @@ function recoverStaleReclaimMarker(marker, options = {}) {
 
   let rec;
   try { rec = JSON.parse(raw1); } catch { return false; }
-  const machine = lockMachineRelation(rec, options);
-  if (machine.kind === "foreign") return false;
-  if (machine.kind !== "prior-boot") {
-    if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || typeof rec.procStart !== "string" || !rec.procStart.trim()) {
-      return false;
-    }
-    let procs;
-    try { procs = options.processes ? options.processes() : processTable({ commands: false, epochs: false }); }
-    catch { return false; }
-    const alive = procs.some(row => !row.state?.startsWith("Z") && row.pid === rec.pid && sameLockProcStart(row, rec));
-    if (alive) return false;
+  if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || typeof rec.procStart !== "string" || !rec.procStart.trim()) {
+    return false;
   }
+  let procs;
+  try { procs = options.processes ? options.processes() : processTable({ commands: false, epochs: false }); }
+  catch { return false; }
+  const alive = procs.some(row => !row.state?.startsWith("Z") && row.pid === rec.pid && row.procStart === rec.procStart);
+  if (alive) return false;
   const st2 = fs.lstatSync(marker, { throwIfNoEntry: false });
   if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) return false;
   let raw2;
@@ -1147,14 +1052,11 @@ function recoverStaleReclaimMarker(marker, options = {}) {
 export function reclaimLock(file, options = {}) {
   const marker = file + ".reclaim";
   durableDirectory(path.dirname(file));
-  const localHost = normalizeHostname(options.hostname !== undefined ? options.hostname : safeHostname());
   const bootUuid = options.currentBootUuid !== undefined ? options.currentBootUuid : currentBootUuid();
   const bootEpochMs = options.currentBootEpochMs !== undefined ? options.currentBootEpochMs : currentBootEpochMs();
   const markerPayload = {
     pid: process.pid,
-    ...(localHost ? { hostname: localHost } : {}),
     procStart: processStart(process.pid),
-    procStartEpoch: processStartEpoch(process.pid),
     processGroup: processGroupOf(process.pid),
     bootUuid,
     createdAt: new Date().toISOString(),
@@ -1167,24 +1069,17 @@ export function reclaimLock(file, options = {}) {
       break;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      if (attempt === 0 && recoverStaleReclaimMarker(marker, { ...options, hostname: localHost, currentBootUuid: bootUuid })) continue;
-      let markerWho = null;
-      try { markerWho = describeLockHolder(readJson(marker)); } catch {}
-      throw lockedError(`operation locked: ${marker}${markerWho ? `; held by ${markerWho}; another recovery is in progress, retry after completion` : ""}`);
+      if (attempt === 0 && recoverStaleReclaimMarker(marker, options)) continue;
+      throw new Error(`operation locked: ${marker}`);
     }
   }
   try {
     const st1 = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!st1) return { reclaimed: false, missing: true };
     if (!st1.isFile() || st1.isSymbolicLink()) {
-      throw lockedError(`operation locked: ${file}; lock path is not a regular file`);
+      throw new Error(`operation locked: ${file}; lock path is not a regular file`);
     }
-    let raw1;
-    try { raw1 = fs.readFileSync(file, "utf8"); }
-    catch (error) {
-      if (error.code === "ENOENT") return { reclaimed: false, missing: true };
-      throw lockedError(`operation locked: ${file}; cannot read lock file (${error.code || error.message}); check file permissions and holder process before removing the lock`);
-    }
+    const raw1 = fs.readFileSync(file, "utf8");
     const checkOpen = options.hasOpenDescriptors ?? (f => hasOpenDescriptors(f));
     const checkTreeDead = holder => options.isLockTreeDead
       ? Boolean(options.isLockTreeDead(holder))
@@ -1192,15 +1087,11 @@ export function reclaimLock(file, options = {}) {
     const finishReclaim = () => {
       const st2 = fs.lstatSync(file, { throwIfNoEntry: false });
       if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) {
-        throw lockedError(`operation locked: ${file}; lock inode changed during reclaim`);
+        throw new Error(`operation locked: ${file}; lock inode changed during reclaim`);
       }
-      let raw2;
-      try { raw2 = fs.readFileSync(file, "utf8"); }
-      catch (error) {
-        throw lockedError(`operation locked: ${file}; cannot re-read lock file (${error.code || error.message})`);
-      }
+      const raw2 = fs.readFileSync(file, "utf8");
       if (raw2 !== raw1) {
-        throw lockedError(`operation locked: ${file}; lock content changed during reclaim`);
+        throw new Error(`operation locked: ${file}; lock content changed during reclaim`);
       }
       // Gapless atomic in-place takeover under .reclaim: write + fsync + renameSync (never unlink-then-create).
       if (options.replaceWith && typeof options.replaceWith === "object") {
@@ -1225,42 +1116,25 @@ export function reclaimLock(file, options = {}) {
 
     // Row 2: Empty lock file (including from crashed withLock / withLockSync / launch.lock / settings lock).
     if (raw1.trim() === "") {
-      if (options.holderProcessOnly) {
-        throw lockedError(`operation locked: ${file}; empty lock record, cannot confirm holder; check running processes before removing the lock`);
-      }
       const openRes = checkOpen(file);
       if (!openRes.ok || openRes.open) {
-        throw lockedError(`operation locked: ${file}; empty lock file still open or descriptor check unproven`);
+        throw new Error(`operation locked: ${file}; empty lock file still open or descriptor check unproven`);
       }
       return { reclaimed: true, reason: "empty-no-descriptors", ...(finishReclaim() ?? {}) };
     }
 
     let holder;
     try { holder = JSON.parse(raw1); }
-    catch { throw lockedError(`operation locked: ${file}; corrupt lock record; check running processes before removing the lock`); }
+    catch { throw new Error(`operation locked: ${file}; corrupt lock record`); }
     if (!holder || typeof holder !== "object" || Array.isArray(holder)) {
-      throw lockedError(`operation locked: ${file}; invalid lock record; check running processes before removing the lock`);
+      throw new Error(`operation locked: ${file}; invalid lock record`);
     }
 
     // Operation-tagged lock protection: foreign callers cannot reclaim unless proven-dead
     // operation recovery explicitly authorizes it (Возврат процесса item 4).
     const callerOpId = options.callerOperationId ?? null;
     if (holder.operationId && callerOpId !== holder.operationId && !options.allowDeadOperationReclaim) {
-      throw lockedError(`operation locked: ${file}; belongs to operation ${holder.operationId}`);
-    }
-
-    const machine = lockMachineRelation(holder, { hostname: localHost, currentBootUuid: bootUuid });
-    if (machine.kind === "foreign") {
-      throw lockedError(`operation locked: ${file}; ${foreignMachineDetail(holder, machine)}`);
-    }
-
-    if (options.holderProcessOnly) {
-      if (holder.retire === true) {
-        throw lockedError(`operation locked: ${file}; held by retire (${describeLockHolder(holder)}); wait for retire to finish or re-run retire`);
-      }
-      const verdict = checkLockHolderDead(holder, { ...options, machine });
-      if (!verdict.dead) throw lockedError(`operation locked: ${file}; ${verdict.detail}`);
-      return { reclaimed: true, reason: verdict.reason, ...(finishReclaim() ?? {}) };
+      throw new Error(`operation locked: ${file}; belongs to operation ${holder.operationId}`);
     }
 
     const isSettingsLock = Boolean(options.settingsLock);
@@ -1513,13 +1387,13 @@ export function tryDescriptorLock(fd, { exclusive = false, label = "file lock" }
   return true;
 }
 
-export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined, hostname = undefined } = {}) {
+export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined } = {}) {
   durableDirectory(path.dirname(file));
-  const localHost = normalizeHostname(hostname !== undefined ? hostname : safeHostname());
   const processGroup = processGroupOf(process.pid);
+  const hostname = (() => { try { return os.hostname().trim(); } catch { return ""; } })();
   const holder = {
     pid: process.pid,
-    ...(localHost ? { hostname: localHost } : {}),
+    ...(hostname ? { hostname } : {}),
     procStart: processStart(process.pid),
     procStartEpoch: processStartEpoch(process.pid),
     processGroup,
@@ -1528,36 +1402,27 @@ export async function withLock(file, action, { reclaim = false, reclaimOptions =
     ...(operationId ? { operationId } : {}),
     createdAt: new Date().toISOString(),
   };
-  const effectiveReclaimOptions = {
-    ...(reclaimOptions ?? (operationId ? { callerOperationId: operationId } : {})),
-    ...(reclaimOptions?.hostname === undefined && localHost ? { hostname: localHost } : {}),
-    ...(reclaimOptions?.currentBootUuid === undefined && bootUuid !== undefined ? { currentBootUuid: bootUuid } : {}),
-  };
   let fd = null;
-  for (let attempt = 0; attempt < 2 && fd === null; attempt++) {
-    if (reclaim && fs.existsSync(file)) {
-      // Gapless atomic in-place takeover under .reclaim when replacing a dead lock (T6 «Гибель»):
-      // zero window where the lock file disappears from disk!
-      const taken = reclaimLock(file, {
-        ...effectiveReclaimOptions,
-        replaceWith: holder,
-      });
-      if (taken?.replaced) {
-        fd = taken.fd;
-        break;
-      }
+  if (reclaim && fs.existsSync(file)) {
+    // Gapless atomic in-place takeover under .reclaim when replacing a dead lock (T6 «Гибель»):
+    // zero window where the lock file disappears from disk!
+    const taken = reclaimLock(file, {
+      ...(reclaimOptions ?? (operationId ? { callerOperationId: operationId } : {})),
+      replaceWith: holder,
+    });
+    if (taken?.replaced) {
+      fd = taken.fd;
     }
-    if (fs.existsSync(file + ".reclaim")) {
-      if (!(reclaim && recoverStaleReclaimMarker(file + ".reclaim", effectiveReclaimOptions))) {
-        let markerWho = null;
-        try { markerWho = describeLockHolder(readJson(file + ".reclaim")); } catch {}
-        throw lockedError(`operation locked: ${file}.reclaim${markerWho ? `; held by ${markerWho}; another recovery is in progress, retry after completion` : ""}`);
-      }
+  }
+  if (fd === null && fs.existsSync(file + ".reclaim")) {
+    if (!(reclaim && recoverStaleReclaimMarker(file + ".reclaim", reclaimOptions ?? {}))) {
+      throw new Error(`operation locked: ${file}.reclaim`);
     }
-    try { ({ fd } = createLockFileAtomically(file, holder)); break; }
+  }
+  if (fd === null) {
+    try { ({ fd } = createLockFileAtomically(file, holder)); }
     catch (error) {
       if (error.code !== "EEXIST") throw error;
-      if (reclaim && attempt === 0) continue;
       let heldPid, live = false;
       try {
         heldPid = readJson(file).pid;
@@ -1565,10 +1430,12 @@ export async function withLock(file, action, { reclaim = false, reclaimOptions =
           try { process.kill(heldPid, 0); live = true; } catch (cause) { live = cause.code === "EPERM"; }
         }
       } catch {}
-      throw lockedError(`operation locked: ${file}; ${live ? `live holder ${heldPid}, retry after completion; do not remove its lock` : "holder not confirmed live; establish process state and reconcile before any lock removal"}`);
+      const locked = new Error(`operation locked: ${file}; ${live ? `live holder ${heldPid}, retry after completion; do not remove its lock` : "holder not confirmed live; establish process state and reconcile before any lock removal"}`);
+      locked.code = "ELOCKED"; throw locked;
     }
   }
   try {
+    if (fs.existsSync(file + ".reclaim")) throw new Error(`operation locked: ${file}.reclaim`);
     return await action(holder);
   } finally {
     try { fs.closeSync(fd); } catch {}

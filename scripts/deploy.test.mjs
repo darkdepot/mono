@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { before, after, test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { standalone, startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected, validateDeployConfig, ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { composeBody, collectRemarks, requestRemark } from './ship-pr.mjs';
-import { currentBootUuid, digest, processStart, processStartEpoch, readJson, reclaimLock } from './runtime.mjs';
+import { digest, readJson, withLock } from './runtime.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { prepareQa } from './orchestrator/qa.mjs';
@@ -960,7 +960,7 @@ test('MONO-650 release holds the QA state and task mutexes through the install c
   ];
   // Ask another host process to take each mutex while the install is executing.
   fs.appendFileSync(path.join(f.root, 'local.mjs'), `
-import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 if (verb === 'install') {
   s.releaseProbes = ${JSON.stringify(probes)}.map(probe =>
     spawnSync(process.execPath, [${JSON.stringify(probeScript)}, JSON.stringify(probe)], { encoding: 'utf8' }).status);
@@ -5676,415 +5676,86 @@ test('MONO-1360 review 2: command repair with descendant N skips install, proves
   }
 });
 
-const DEPLOY_SCRIPT = fileURLToPath(new URL('./deploy.mjs', import.meta.url));
-const waitForPidFile = async (file, timeoutMs = 15_000) => {
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    if (fs.existsSync(file)) {
-      const raw = fs.readFileSync(file, 'utf8').trim();
-      if (/^[1-9]\d*$/u.test(raw)) return Number(raw);
-    }
-    if (Date.now() >= deadline) throw new Error(`timed out waiting for pid in ${file}`);
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-};
-const waitForExit = child => new Promise(resolve => {
-  if (child.exitCode !== null || child.signalCode !== null) return resolve({ code: child.exitCode, signal: child.signalCode });
-  child.once('exit', (code, signal) => resolve({ code, signal }));
-});
-
-test('MONO-1373: deploy killed mid-install recovers dead lock on retry without a second install when version is already out', async t => {
-  for (const kind of ['command', 'local']) {
-    const target = { kind, paths: ['src/**'], command: 'node stall-local.mjs', check: 'node health.mjs' };
-    const f = fixture(t, [target]);
-    const startedFile = path.join(f.root, 'install-started.pid');
-    fs.writeFileSync(path.join(f.root, 'stall-local.mjs'), [
-      "import fs from 'node:fs';",
-      "const p = process.env.MONO_DEPLOY_FIXTURE, s = JSON.parse(fs.readFileSync(p)), [verb, sha] = process.argv.slice(2);",
-      "s.calls.push(['local', verb, sha]);",
-      "if (verb === 'status') { console.log(JSON.stringify(s.local)); fs.writeFileSync(p, JSON.stringify(s)); process.exit(0); }",
-      "if (verb === 'install') {",
-      "  s.saved = s.local.processCommit;",
-      "  s.local = { copyCommit: sha, processCommit: sha, startedAt: Date.now(), installing: false, restoring: false };",
-      "  fs.writeFileSync(p, JSON.stringify(s));",
-      `  if (!fs.existsSync(${JSON.stringify(startedFile)})) {`,
-      `    const tmp = ${JSON.stringify(startedFile + '.tmp')};`,
-      "    fs.writeFileSync(tmp, String(process.pid));",
-      `    fs.renameSync(tmp, ${JSON.stringify(startedFile)});`,
-      "    setInterval(() => {}, 1000);",
-      "  }",
-      "}",
-    ].join('\n'));
-    await f.call('merge');
-    const reqFile = path.join(f.root, 'req.json');
-    fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, target: 0 }));
-
-    // Real deploy.mjs subprocess killed mid-install (same process group as caller, leaving deploy.lock behind).
-    const first = spawn(process.execPath, [DEPLOY_SCRIPT, 'local', '--request', reqFile], {
-      cwd: f.root,
-      env: process.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let installPid = null;
-    t.after(() => {
-      try { first.kill('SIGKILL'); } catch {}
-      if (Number.isInteger(installPid) && installPid > 0) try { process.kill(installPid, 'SIGKILL'); } catch {}
-    });
-    installPid = await waitForPidFile(startedFile);
-    assert.equal(fs.existsSync(path.join(f.root, 'deploy.lock')), true, `${kind}: deploy.lock must exist mid-install`);
-    first.kill('SIGKILL');
-    await waitForExit(first);
-    if (Number.isInteger(installPid) && installPid > 0) try { process.kill(installPid, 'SIGKILL'); } catch {}
-    assert.equal(fs.existsSync(path.join(f.root, 'deploy.lock')), true, `${kind}: deploy.lock remains after SIGKILL`);
-
-    // Repeat deploy.mjs local must reclaim the dead lock and prove the already-released version without a second install.
-    const retry = spawnSync(process.execPath, [DEPLOY_SCRIPT, 'local', '--request', reqFile], {
-      cwd: f.root,
-      env: process.env,
-      encoding: 'utf8',
-      timeout: 30_000,
-    });
-    assert.equal(retry.status, 0, `${kind}: retry failed: stdout=${retry.stdout} stderr=${retry.stderr}`);
-    const out = JSON.parse(retry.stdout.trim());
-    assert.equal(out.state, 'proven', `${kind}: ${retry.stdout}`);
-    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, `${kind}: must not run install a second time`);
-    assert.equal(fs.existsSync(path.join(f.root, 'deploy.lock')), false, `${kind}: deploy.lock cleaned up after retry`);
-  }
-});
-
-test('MONO-1373: deploy killed before version changes replays install once and preserves command/local repeat behavior', async t => {
-  for (const kind of ['command', 'local']) {
-    const target = { kind, paths: ['src/**'], command: 'node stall-noop.mjs', check: 'node health.mjs' };
-    const f = fixture(t, [target]);
-    const startedFile = path.join(f.root, 'install-noop.pid');
-    fs.writeFileSync(path.join(f.root, 'stall-noop.mjs'), [
-      "import fs from 'node:fs';",
-      "const p = process.env.MONO_DEPLOY_FIXTURE, s = JSON.parse(fs.readFileSync(p)), [verb, sha] = process.argv.slice(2);",
-      "s.calls.push(['local', verb, sha]);",
-      "if (verb === 'status') { console.log(JSON.stringify(s.local)); fs.writeFileSync(p, JSON.stringify(s)); process.exit(0); }",
-      "if (verb === 'install') {",
-      `  if (!fs.existsSync(${JSON.stringify(startedFile)})) {`,
-      `    fs.writeFileSync(p, JSON.stringify(s));`,
-      `    const tmp = ${JSON.stringify(startedFile + '.tmp')};`,
-      "    fs.writeFileSync(tmp, String(process.pid));",
-      `    fs.renameSync(tmp, ${JSON.stringify(startedFile)});`,
-      "    setInterval(() => {}, 1000);",
-      "  } else {",
-      "    s.saved = s.local.processCommit;",
-      "    s.local = { copyCommit: sha, processCommit: sha, startedAt: Date.now(), installing: false, restoring: false };",
-      "    fs.writeFileSync(p, JSON.stringify(s));",
-      "  }",
-      "}",
-    ].join('\n'));
-    await f.call('merge');
-    const reqFile = path.join(f.root, 'req.json');
-    fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, target: 0 }));
-
-    const first = spawn(process.execPath, [DEPLOY_SCRIPT, 'local', '--request', reqFile], {
-      cwd: f.root, env: process.env, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let installPid = null;
-    t.after(() => {
-      try { first.kill('SIGKILL'); } catch {}
-      if (Number.isInteger(installPid) && installPid > 0) try { process.kill(installPid, 'SIGKILL'); } catch {}
-    });
-    installPid = await waitForPidFile(startedFile);
-    first.kill('SIGKILL');
-    await waitForExit(first);
-    if (Number.isInteger(installPid) && installPid > 0) try { process.kill(installPid, 'SIGKILL'); } catch {}
-    assert.equal(fs.existsSync(path.join(f.root, 'deploy.lock')), true);
-
-    const retry = spawnSync(process.execPath, [DEPLOY_SCRIPT, 'local', '--request', reqFile], {
-      cwd: f.root, env: process.env, encoding: 'utf8', timeout: 30_000,
-    });
-    assert.equal(retry.status, 0, `${kind}: retry failed: ${retry.stdout} ${retry.stderr}`);
-    assert.equal(JSON.parse(retry.stdout.trim()).state, 'proven');
-    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 2, `${kind}: replays install once when version stayed OLD`);
-    assert.equal(f.read().local.processCommit, M);
-  }
-});
-
-test('MONO-1373: reused PID on this machine (different start time) is reclaimed while live holder is refused with actionable details', async t => {
+test('MONO-1373: deploy.lock refuses dead, live and unreadable holders without removing lock and explains recovery', async t => {
   const f = fixture(t, [commandTarget]);
   await f.call('merge');
   const lock = path.join(f.root, 'deploy.lock');
-  const localHost = os.hostname();
-  const realStart = processStart(process.pid);
-  const realEpoch = processStartEpoch(process.pid);
-  const realBoot = currentBootUuid();
+  await withLock(lock, () => { assert.equal(readJson(lock).hostname, os.hostname()); });
 
-  // 1. Live holder on this machine (matching PID + start time): refused with holder details, lock untouched, no install.
-  const liveHolder = {
-    pid: process.pid, hostname: localHost, procStart: realStart, procStartEpoch: realEpoch,
-    processGroup: process.pid, lockId: 'live-holder-id', bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
-  };
+  // 1. Dead holder: refuses, keeps lock intact, reports path, pid, time, host, dead status and next steps.
+  const deadHolder = { pid: 999999999, hostname: 'box.local', createdAt: '2026-12-27T10:00:00.000Z', lockId: 'dead-holder' };
+  atomicJson(lock, deadHolder);
+  await assert.rejects(f.call('local'), err => {
+    assert.equal(err.code, 'ELOCKED');
+    assert.ok(err.message.includes(`operation locked: ${lock};`));
+    assert.ok(err.message.includes('pid 999999999'));
+    assert.ok(err.message.includes('2026-12-27T10:00:00.000Z'));
+    assert.ok(err.message.includes('box.local'));
+    assert.ok(err.message.includes('процесса с этим pid на этой машине нет'));
+    assert.ok(err.message.includes('дочерняя'));
+    assert.ok(err.message.includes(`удали ${lock} и повтори ту же команду`));
+    return true;
+  });
+  assert.deepEqual(readJson(lock), deadHolder);
+
+  // 2. Live holder: refuses, keeps lock intact, reports live pid on this machine and wait guidance.
+  const liveHolder = { pid: process.pid, hostname: os.hostname(), createdAt: '2026-12-27T10:05:00.000Z', lockId: 'live-holder' };
   atomicJson(lock, liveHolder);
   await assert.rejects(f.call('local'), err => {
     assert.equal(err.code, 'ELOCKED');
-    assert.match(err.message, /operation locked:/);
-    assert.match(err.message, new RegExp(`pid ${process.pid}`));
-    assert.match(err.message, /live holder/);
-    assert.match(err.message, /check process|retry after/);
+    assert.ok(err.message.includes(`pid ${process.pid}`));
+    assert.ok(err.message.includes('2026-12-27T10:05:00.000Z'));
+    assert.ok(err.message.includes(os.hostname()));
+    assert.ok(err.message.includes('процесс с этим pid на этой машине жив'));
+    assert.ok(err.message.includes('дочерняя'));
+    assert.ok(err.message.includes(`удали ${lock} и повтори ту же команду`));
     return true;
   });
   assert.deepEqual(readJson(lock), liveHolder);
-  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
 
-  // 2. Live holder with same UTC procStartEpoch but different TZ-formatted procStart string stays refused (live).
-  const tzHolder = { ...liveHolder, procStart: 'Mon Jan  1 00:00:00 1970', lockId: 'tz-live-id' };
-  atomicJson(lock, tzHolder);
-  await assert.rejects(f.call('local'), /operation locked:.*live holder/);
-  assert.deepEqual(readJson(lock), tzHolder);
-
-  // 3. Reused live PID with a different start time (procStartEpoch) on this machine: proven dead -> reclaimed.
-  atomicJson(lock, {
-    pid: process.pid, hostname: localHost, procStart: 'Mon Jan  1 00:00:00 2020', procStartEpoch: realEpoch - 60_000,
-    processGroup: process.pid, lockId: 'reused-pid-id', bootUuid: realBoot, createdAt: '2026-12-27T09:00:00.000Z',
-  });
-  const res = await f.call('local');
-  assert.equal(res.state, 'proven');
-  assert.equal(fs.existsSync(lock), false);
-  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
-
-  // 4. Reused live PID with procStart-only (no procStartEpoch) and different start time: proven dead -> reclaimed.
-  const f2 = fixture(t, [commandTarget]);
-  await f2.call('merge');
-  const lock2 = path.join(f2.root, 'deploy.lock');
-  atomicJson(lock2, {
-    pid: process.pid, hostname: localHost, procStart: 'Mon Jan  1 00:00:00 2020',
-    processGroup: process.pid, lockId: 'reused-start-only', bootUuid: realBoot, createdAt: '2026-12-27T09:00:00.000Z',
-  });
-  assert.equal((await f2.call('local')).state, 'proven');
-  assert.equal(fs.existsSync(lock2), false);
-});
-
-test('MONO-1373: foreign machine, missing host proof, EPERM and read errors refuse without removing lock', async t => {
-  const f = fixture(t, [commandTarget]);
-  await f.call('merge');
-  const lock = path.join(f.root, 'deploy.lock');
-  const localHost = os.hostname();
-  const realBoot = currentBootUuid();
-  const foreignBoot = realBoot === '00000000-0000-4000-8000-000000000001'
-    ? '00000000-0000-4000-8000-000000000002'
-    : '00000000-0000-4000-8000-000000000001';
-  const callWithLock = lockClock => runDeploy('local', { ...f.request, target: 0 }, {
-    now: () => f.read().clock,
-    sleep: async ms => f.mutate(s => { s.clock += ms; }),
-    lock: lockClock,
-  });
-
-  // 1. Different hostname (even with absent PID and different bootUuid): must refuse and name foreign host + PID.
-  const foreignHolder = {
-    pid: 999999999, hostname: 'other-host.local', procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
-    processGroup: 999999999, lockId: 'foreign-host-lock', bootUuid: foreignBoot, createdAt: '2026-12-27T10:00:00.000Z',
-  };
-  atomicJson(lock, foreignHolder);
+  // 3. Unreadable / corrupt lock: refuses, keeps lock intact, explains manual check and removal.
+  fs.writeFileSync(lock, '{broken');
   await assert.rejects(f.call('local'), err => {
     assert.equal(err.code, 'ELOCKED');
-    assert.match(err.message, /operation locked:/);
-    assert.match(err.message, /pid 999999999/);
-    assert.match(err.message, /other-host\.local/);
-    assert.match(err.message, /another machine/);
+    assert.ok(err.message.includes('не удалось прочитать замок'));
+    assert.ok(err.message.includes('дочерняя'));
+    assert.ok(err.message.includes(`удали ${lock} и повтори ту же команду`));
     return true;
   });
-  assert.deepEqual(readJson(lock), foreignHolder);
+  assert.equal(fs.readFileSync(lock, 'utf8'), '{broken');
 
-  // 2. Missing hostname without matching local bootUuid: cannot prove same machine -> refuse.
-  const noHostHolder = {
-    pid: 999999999, procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
-    processGroup: 999999999, lockId: 'no-host-lock', bootUuid: foreignBoot, createdAt: '2026-12-27T10:00:00.000Z',
-  };
-  atomicJson(lock, noHostHolder);
-  await assert.rejects(f.call('local'), /operation locked:.*cannot confirm lock belongs to this machine/);
-  assert.deepEqual(readJson(lock), noHostHolder);
-
-  // 3. EPERM on process.kill(pid, 0): no permission to confirm death -> refuse with holder + EPERM details.
-  const epermHolder = {
-    pid: 54321, hostname: localHost, procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
-    processGroup: 54321, lockId: 'eperm-lock', bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
-  };
-  atomicJson(lock, epermHolder);
-  await assert.rejects(callWithLock({
-    kill: () => { const e = new Error('not permitted'); e.code = 'EPERM'; throw e; },
-  }), err => {
-    assert.equal(err.code, 'ELOCKED');
-    assert.match(err.message, /operation locked:/);
-    assert.match(err.message, /pid 54321/);
-    assert.match(err.message, /EPERM/);
-    return true;
-  });
-  assert.deepEqual(readJson(lock), epermHolder);
-
-  // 4. Process state read error (ps fails): fail closed, keep lock untouched.
-  await assert.rejects(callWithLock({
-    kill: () => {},
-    readProcessInfo: () => { throw new Error('ps EACCES'); },
-  }), /operation locked:.*pid 54321.*could not read process state/);
-  assert.deepEqual(readJson(lock), epermHolder);
-
-  // 5. Corrupt JSON lock file: fail closed, keep lock untouched.
-  fs.writeFileSync(lock, '{broken-json');
-  await assert.rejects(f.call('local'), /operation locked:.*corrupt lock record/);
-  assert.equal(fs.readFileSync(lock, 'utf8'), '{broken-json');
-
-  // 6. Empty lock file: fail closed, keep lock untouched.
-  fs.writeFileSync(lock, '');
-  await assert.rejects(f.call('local'), /operation locked:.*empty lock record/);
-  assert.equal(fs.readFileSync(lock, 'utf8'), '');
-
-  // 7. Unreadable lock file (chmod 0o000 when non-root): fail closed with EACCES, keep lock untouched.
   if (typeof process.getuid === 'function' && process.getuid() !== 0) {
-    fs.writeFileSync(lock, JSON.stringify(epermHolder));
     fs.chmodSync(lock, 0o000);
     t.after(() => { try { fs.chmodSync(lock, 0o600); } catch {} });
-    await assert.rejects(f.call('local'), /operation locked:.*cannot read lock file/);
+    await assert.rejects(f.call('local'), /operation locked:.*не удалось прочитать замок/);
     fs.chmodSync(lock, 0o600);
-    assert.deepEqual(readJson(lock), epermHolder);
+    assert.equal(fs.readFileSync(lock, 'utf8'), '{broken');
   }
-
-  // Verify no install ran across all refusal cases.
   assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+});
 
-  // 8. Control: legacy lock without hostname but with matching currentBootUuid and dead PID on this machine IS reclaimed.
-  if (realBoot) {
-    atomicJson(lock, {
-      pid: 999999999, procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
-      processGroup: 999999999, lockId: 'legacy-same-boot', bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
+test('MONO-1373: after interrupted install and manual deploy.lock removal, retry proves already-released version without second install', async t => {
+  for (const kind of ['command', 'local']) {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    // Simulate crash mid-install after version already came out and deploy.lock was left on disk.
+    const key = digest(target).slice(0, 16);
+    f.editRun(r => {
+      r.targets[0].baseline = { copyCommit: OLD, processCommit: OLD, startedAt: T - 10000, installing: false, restoring: false, id: OLD };
+      r.intents[`${key}:install`] = { action: 'install', target: M, at: T };
     });
-    assert.equal((await f.call('local')).state, 'proven');
+    f.mutate(s => { s.local = { copyCommit: M, processCommit: M, startedAt: T + 1000, installing: false, restoring: false }; });
+    const lock = path.join(f.root, 'deploy.lock');
+    atomicJson(lock, { pid: 999999999, hostname: os.hostname(), createdAt: '2026-12-27T10:00:00.000Z', lockId: `interrupted-${kind}` });
+
+    await assert.rejects(f.call('local'), /operation locked:.*процесса с этим pid на этой машине нет/);
+    assert.equal(fs.existsSync(lock), true, `${kind}: lock must remain until removed manually`);
+
+    fs.unlinkSync(lock);
+    const out = await f.call('local');
+    assert.equal(out.state, 'proven', `${kind}: retry must prove already-released version`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0, `${kind}: must not run install a second time`);
     assert.equal(fs.existsSync(lock), false);
   }
-});
-
-test('MONO-1373: two simultaneous retries racing on a dead deploy.lock let exactly one proceed', async t => {
-  for (let round = 0; round < 3; round++) {
-    const target = { kind: 'command', paths: ['src/**'], command: 'node slow-local.mjs', check: 'node health.mjs' };
-    const f = fixture(t, [target]);
-    const installCountFile = path.join(f.root, 'install-count.log');
-    fs.writeFileSync(path.join(f.root, 'slow-local.mjs'), [
-      "import fs from 'node:fs';",
-      "const p = process.env.MONO_DEPLOY_FIXTURE, s = JSON.parse(fs.readFileSync(p)), [verb, sha] = process.argv.slice(2);",
-      "if (verb === 'status') { console.log(JSON.stringify(s.local)); process.exit(0); }",
-      "if (verb === 'install') {",
-      `  fs.appendFileSync(${JSON.stringify(installCountFile)}, process.pid + '\\n');`,
-      "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);",
-      "  s.saved = s.local.processCommit;",
-      "  s.local = { copyCommit: sha, processCommit: sha, startedAt: Date.now(), installing: false, restoring: false };",
-      "  fs.writeFileSync(p, JSON.stringify(s));",
-      "}",
-    ].join('\n'));
-    await f.call('merge');
-    const lock = path.join(f.root, 'deploy.lock');
-    atomicJson(lock, {
-      pid: 999999999, hostname: os.hostname(), procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
-      processGroup: 999999999, lockId: `dead-race-${round}`, bootUuid: currentBootUuid(), createdAt: '2026-12-27T10:00:00.000Z',
-    });
-    const reqFile = path.join(f.root, 'req.json');
-    fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, target: 0 }));
-
-    const runOne = () => new Promise(resolve => {
-      const child = spawn(process.execPath, [DEPLOY_SCRIPT, 'local', '--request', reqFile], {
-        cwd: f.root, env: process.env, stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let stdout = '', stderr = '';
-      child.stdout.on('data', chunk => { stdout += chunk; });
-      child.stderr.on('data', chunk => { stderr += chunk; });
-      child.once('exit', code => resolve({ code, stdout, stderr }));
-    });
-
-    const [a, b] = await Promise.all([runOne(), runOne()]);
-    const winners = [a, b].filter(r => r.code === 0);
-    const losers = [a, b].filter(r => r.code !== 0);
-    assert.equal(winners.length, 1, `round ${round}: expected exactly 1 winner, got a=${JSON.stringify(a)} b=${JSON.stringify(b)}`);
-    assert.equal(losers.length, 1, `round ${round}: expected exactly 1 loser, got a=${JSON.stringify(a)} b=${JSON.stringify(b)}`);
-    assert.equal(JSON.parse(winners[0].stdout.trim()).state, 'proven');
-    assert.match(losers[0].stderr, /operation locked:/, `round ${round}: loser must fail with operation locked, got ${losers[0].stderr}`);
-    const installs = fs.readFileSync(installCountFile, 'utf8').trim().split('\n').filter(Boolean);
-    assert.equal(installs.length, 1, `round ${round}: install must execute exactly once, got ${installs.length}`);
-    assert.equal(fs.existsSync(lock), false, `round ${round}: deploy.lock must be cleaned up after winner finishes`);
-  }
-});
-
-test('MONO-1373: matching bootUuid proves same machine across hostname changes for deploy.lock, .reclaim, and general reclaimLock', async t => {
-  const realBoot = currentBootUuid();
-  assert.ok(realBoot, 'test host must expose a valid bootUuid');
-  const foreignBoot = realBoot === '00000000-0000-4000-8000-000000000001'
-    ? '00000000-0000-4000-8000-000000000002'
-    : '00000000-0000-4000-8000-000000000001';
-  const localHost = os.hostname();
-  const changedHost = `${localHost}-dhcp-changed`;
-  const realStart = processStart(process.pid);
-  const realEpoch = processStartEpoch(process.pid);
-
-  // 1. Same bootUuid + different hostname + live PID on deploy.lock -> refused (live holder).
-  const f = fixture(t, [commandTarget]);
-  await f.call('merge');
-  const lock = path.join(f.root, 'deploy.lock');
-  const marker = `${lock}.reclaim`;
-  const liveChangedHost = {
-    pid: process.pid, hostname: changedHost, procStart: realStart, procStartEpoch: realEpoch,
-    processGroup: process.pid, lockId: 'live-changed-host', bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
-  };
-  atomicJson(lock, liveChangedHost);
-  await assert.rejects(f.call('local'), /operation locked:.*live holder/);
-  assert.deepEqual(readJson(lock), liveChangedHost);
-
-  // 2. Same bootUuid + different hostname + live .reclaim marker -> refused.
-  const deadChangedHost = {
-    pid: 999999999, hostname: changedHost, procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
-    processGroup: 999999999, lockId: 'dead-changed-host', bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
-  };
-  const liveMarker = {
-    pid: process.pid, hostname: changedHost, procStart: realStart, procStartEpoch: realEpoch,
-    processGroup: process.pid, bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
-  };
-  atomicJson(lock, deadChangedHost);
-  atomicJson(marker, liveMarker);
-  await assert.rejects(f.call('local'), /operation locked:.*deploy\.lock\.reclaim/);
-  assert.deepEqual(readJson(marker), liveMarker);
-  assert.deepEqual(readJson(lock), deadChangedHost);
-
-  // 3. Different bootUuid + different hostname on .reclaim marker -> foreign machine, refused.
-  const foreignMarker = {
-    pid: 999999998, hostname: 'other-host.local', procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
-    processGroup: 999999998, bootUuid: foreignBoot, createdAt: '2026-12-27T10:00:00.000Z',
-  };
-  atomicJson(marker, foreignMarker);
-  await assert.rejects(f.call('local'), /operation locked:.*deploy\.lock\.reclaim/);
-  assert.deepEqual(readJson(marker), foreignMarker);
-
-  // 4. Same bootUuid + different hostname + dead .reclaim marker + dead deploy.lock -> both recovered and deploy succeeds.
-  const deadMarker = {
-    pid: 999999998, hostname: changedHost, procStart: 'Mon Jan  1 00:00:00 2026', procStartEpoch: 1767225600000,
-    processGroup: 999999998, bootUuid: realBoot, createdAt: '2026-12-27T10:00:00.000Z',
-  };
-  atomicJson(marker, deadMarker);
-  assert.equal((await f.call('local')).state, 'proven');
-  assert.equal(fs.existsSync(marker), false);
-  assert.equal(fs.existsSync(lock), false);
-
-  // 5. Same bootUuid + different hostname + dead PID on deploy.lock (no marker) -> reclaimed.
-  const f2 = fixture(t, [commandTarget]);
-  await f2.call('merge');
-  const lock2 = path.join(f2.root, 'deploy.lock');
-  atomicJson(lock2, deadChangedHost);
-  assert.equal((await f2.call('local')).state, 'proven');
-  assert.equal(fs.existsSync(lock2), false);
-
-  // 6. Same hostname + different bootUuid (prior boot on this machine) -> reclaimed even if PID is currently live.
-  const f3 = fixture(t, [commandTarget]);
-  await f3.call('merge');
-  const lock3 = path.join(f3.root, 'deploy.lock');
-  atomicJson(lock3, {
-    pid: process.pid, hostname: localHost, procStart: realStart, procStartEpoch: realEpoch,
-    processGroup: process.pid, lockId: 'prior-boot-same-host', bootUuid: foreignBoot, createdAt: '2026-12-27T08:00:00.000Z',
-  });
-  assert.equal((await f3.call('local')).state, 'proven');
-  assert.equal(fs.existsSync(lock3), false);
-
-  // 7. General reclaimLock (non-deploy caller) also honours matching bootUuid across hostname changes.
-  const otherLock = path.join(f3.root, 'other.lock');
-  atomicJson(otherLock, deadChangedHost);
-  assert.equal(reclaimLock(otherLock).reclaimed, true);
-  assert.equal(fs.existsSync(otherLock), false);
 });
