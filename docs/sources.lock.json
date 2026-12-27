@@ -8,10 +8,10 @@
       }
     },
     "docs/capy.md": {
-      "version": "0.96.0",
+      "version": "0.98.0",
       "sources": {
-        "references/capy.md": "8ce3081781889d20740fe4adc86871e1b16cb824eb83e5a8b36c033b11c495fc",
-        "templates/capy/AGENTS.md": "0dffa5b2b7f31af542d99bcc6583eb5aeb3dc89de4b99bed0f026bd251b3c792",
+        "references/capy.md": "b76cd57963e66a11a2627b420555d7aa0b5519e90e531fdf2c685ebb7ba34d74",
+        "templates/capy/AGENTS.md": "0f3249af6f67a0c69e1fdbdc517a38b1452e6ad23799964a9e5b145498135bee",
         "templates/capy/CREW.md": "bda94e8c9c23c588735d0eba7406c05a0b175f02a954e6ded0bbf53f777ebdfc"
       }
     },
