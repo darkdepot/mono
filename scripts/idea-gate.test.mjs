@@ -767,3 +767,95 @@ test('MONO-1083: short-package start record passes checkIdea without mono-idea, 
     approval: { commentId: orchLegacyComment.id, createdAt: orchLegacyComment.createdAt, bodySha256: hash(orchLegacyBody), body: orchLegacyBody },
   }, 'no-record');
 });
+
+test('MONO-1365: standard Linear project statuses Backlog, Planned and In Progress pass the same Idea checks as Mono statuses', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-std-status-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const draftText = idea('Проект в обычном Linear со стандартными статусами');
+  const body = draftText.split('## Неизвестные')[0];
+  const fp = ideaFingerprint(draftText);
+  const directIdeaComment = {
+    id: 'idea-std',
+    createdAt: '2026-12-27T01:00:00Z',
+    body: `Описание утверждено.\n\n\`\`\`mono-idea-snapshot\n${draftText}\`\`\`\n\n\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fp} consent=start\n\`\`\``,
+  };
+  const startBody = `Старт записан.\n\n\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-1365 by=idea idea=idea-std\napproval_status=approved\n\`\`\``;
+  const startComment = { id: 'start-std', createdAt: '2026-12-27T02:00:00Z', body: startBody };
+
+  const baseline = (mode, approval) => checkIdea({
+    mode,
+    since: '2026-10-18',
+    project: { id: projectId, createdAt: '2026-12-27T00:00:00Z', status: 'Discovery', body, language: 'ru' },
+    records: { complete: true, comments: [directIdeaComment, startComment] },
+    approval,
+  });
+  const directApproval = { commentId: directIdeaComment.id, createdAt: directIdeaComment.createdAt, bodySha256: hash(directIdeaComment.body), body: directIdeaComment.body };
+  const packageApproval = { commentId: startComment.id, createdAt: startComment.createdAt, bodySha256: hash(startBody), body: startBody };
+  const expectedFresh = baseline('fresh', undefined);
+  const expectedDirect = baseline('approved', directApproval);
+  const expectedStart = baseline('approved', packageApproval);
+  assert.equal(expectedFresh.code, 'pass');
+  assert.equal(expectedDirect.code, 'pass');
+  assert.equal(expectedStart.code, 'pass');
+
+  for (const status of ['Backlog', 'Planned', 'In Progress', 'Discovery', 'Ready', 'Delivery']) {
+    const project = { id: projectId, createdAt: '2026-12-27T00:00:00Z', status, body, language: 'ru' };
+    const records = { complete: true, comments: [directIdeaComment, startComment] };
+    assert.deepEqual(checkIdea({ mode: 'fresh', since: '2026-10-18', project, records }), expectedFresh, status);
+    assert.deepEqual(checkIdea({ mode: 'approved', since: '2026-10-18', project, records, approval: directApproval }), expectedDirect, status);
+    assert.deepEqual(checkIdea({ mode: 'approved', since: '2026-10-18', project, records, approval: packageApproval }), expectedStart, status);
+  }
+  // Mono statuses Idea (for autonomous start) and Canceled retain their existing blocking behavior.
+  expectCode({ mode: 'approved', since: '2026-10-18', project: { id: projectId, createdAt: '2026-12-27T00:00:00Z', status: 'Idea', body, language: 'ru' },
+    records: { complete: true, comments: [directIdeaComment, startComment] }, approval: packageApproval }, 'idea-status-blocked');
+  expectCode({ mode: 'approved', since: '2026-10-18', project: { id: projectId, createdAt: '2026-12-27T00:00:00Z', status: 'Canceled', body, language: 'ru' },
+    records: { complete: true, comments: [directIdeaComment, startComment] }, approval: packageApproval }, 'idea-status-blocked');
+
+  // CLI record -> verify -> check with RetrieveEntities dumps for Backlog, Planned and In Progress.
+  const configFile = path.join(dir, 'config.json');
+  const draftFile = path.join(dir, 'approved.md');
+  const briefDraftFile = path.join(dir, 'brief.md');
+  const decisionFile = path.join(dir, 'decision.md');
+  const briefUrl = 'https://linear.app/example/document/brief-std-status';
+  const briefBody = `## Суть сейчас\n\nКоротко.\n\n\`\`\`mono-brief\n{"project":"${projectId}"}\n\`\`\`\n`;
+  fs.writeFileSync(configFile, JSON.stringify({ projectName: 'Demo', linearTeam: 'Demo' }));
+  fs.writeFileSync(draftFile, draftText);
+  fs.writeFileSync(briefDraftFile, briefBody);
+  fs.writeFileSync(decisionFile, 'Решение владельца: делаем.\nВедёт оркестратор.\n');
+  const briefReadFile = path.join(dir, 'brief-read.json');
+  fs.writeFileSync(briefReadFile, JSON.stringify({
+    entities: [{ id: '22222222-2222-4222-8222-222222222222', entityName: 'Document', title: 'Бриф: Demo', body: briefBody, url: briefUrl, workspaceLevel: false, parent: { type: 'Project', id: projectId }, trashed: false }],
+  }));
+
+  for (const statusName of ['Backlog', 'Planned', 'In Progress']) {
+    const slug = statusName.toLowerCase().replace(/\s+/g, '-');
+    const outDir = path.join(dir, `out-${slug}`);
+    const dumpDir = path.join(dir, `dump-${slug}`);
+    fs.mkdirSync(dumpDir, { recursive: true });
+    const projectDump = {
+      entities: [{
+        id: projectId, entityName: 'Project', identifier: 'P-DEMO-1', name: 'Demo',
+        createdAt: '2026-12-27T00:00:00Z', content: body,
+        status: { id: '33333333-3333-4333-8333-333333333333', name: statusName },
+        url: 'https://linear.app/example/project/demo-1', trashed: false,
+      }],
+    };
+    const projectReadFile = path.join(dumpDir, 'project.json');
+    fs.writeFileSync(projectReadFile, JSON.stringify(projectDump));
+    const rec = cli(['record', '--project', projectId, '--draft', draftFile, '--brief-read', briefReadFile,
+      '--project-read', projectReadFile, '--brief', briefUrl, '--brief-draft', briefDraftFile,
+      '--decision', decisionFile, '--config', configFile, '--out', outDir]);
+    assert.equal(rec.status, 0, `${statusName} record: ${rec.stdout}${rec.stderr}`);
+    const commentBody = fs.readFileSync(path.join(outDir, 'comment.md'), 'utf8');
+    fs.writeFileSync(path.join(dumpDir, 'comments-1.request.json'), JSON.stringify({}));
+    fs.writeFileSync(path.join(dumpDir, 'comments-1.json'), JSON.stringify({
+      entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [{ id: 'c1', body: commentBody, createdAt: '2026-12-27T01:00:00Z' }] } }],
+    }));
+    const ver = cli(['verify', '--project', projectId, '--dump', dumpDir, '--expect', path.join(outDir, 'comment.md'), '--config', configFile]);
+    assert.equal(ver.status, 0, `${statusName} verify: ${ver.stdout}${ver.stderr}`);
+    assert.match(ver.stdout, /^Готово\n/);
+    const chk = cli(['check', '--mode', 'fresh', '--dump', dumpDir, '--config', configFile]);
+    assert.equal(chk.status, 0, `${statusName} check: ${chk.stdout}${chk.stderr}`);
+    assert.match(chk.stdout, /idea-gate: pass: pass /);
+  }
+});

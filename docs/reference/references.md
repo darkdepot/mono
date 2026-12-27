@@ -38,7 +38,7 @@ sources:
 | [`questioning.md`](../../references/questioning.md) | Указатель совместимости для контракта PRD (правила в `skills/orchestrator/references/orchestration.md`) |
 | [`human-friendly-output.md`](../../references/human-friendly-output.md) | Как объяснить итог или статус работы |
 | [`writing.md`](../../references/writing.md) | Примеры текстов для Linear и GitHub |
-| [`linear-links.md`](../../references/linear-links.md) | Форматы ссылок на записи в Linear |
+| [`linear-links.md`](../../references/linear-links.md) | Форматы ссылок, узкие запросы и выбор статуса проекта в Linear |
 
 ## Настройка и запуск
 
