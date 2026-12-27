@@ -5683,14 +5683,14 @@ test('MONO-1373: deploy.lock refuses dead, live and unreadable holders without r
   await withLock(lock, () => { assert.equal(readJson(lock).hostname, os.hostname()); });
 
   // 1. Dead holder: refuses, keeps lock intact, reports path, pid, time, host, dead status and next steps.
-  const deadHolder = { pid: 999999999, hostname: 'box.local', createdAt: '2026-12-27T10:00:00.000Z', lockId: 'dead-holder' };
+  const deadHolder = { pid: 999999999, hostname: os.hostname(), createdAt: '2026-12-27T10:00:00.000Z', lockId: 'dead-holder' };
   atomicJson(lock, deadHolder);
   await assert.rejects(f.call('local'), err => {
     assert.equal(err.code, 'ELOCKED');
     assert.ok(err.message.includes(`operation locked: ${lock};`));
     assert.ok(err.message.includes('pid 999999999'));
     assert.ok(err.message.includes('2026-12-27T10:00:00.000Z'));
-    assert.ok(err.message.includes('box.local'));
+    assert.ok(err.message.includes(os.hostname()));
     assert.ok(err.message.includes('процесса с этим pid на этой машине нет'));
     assert.ok(err.message.includes('дочерняя'));
     assert.ok(err.message.includes(`удали ${lock} и повтори ту же команду`));
@@ -5758,6 +5758,78 @@ test('MONO-1373: after interrupted install and manual deploy.lock removal, retry
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0, `${kind}: must not run install a second time`);
     assert.equal(fs.existsSync(lock), false);
   }
+});
+
+test('MONO-1384: deploy.lock from another hostname advises checking that machine without judging local pid; same or missing hostname keeps existing messages', async t => {
+  const f = fixture(t, [commandTarget]);
+  await f.call('merge');
+  const lock = path.join(f.root, 'deploy.lock');
+  const localHost = os.hostname().trim();
+  const otherHost = localHost === 'other-box.local' ? 'second-box.local' : 'other-box.local';
+
+  // 1. Different hostname with a locally alive pid: must NOT conclude local pid is live / wait.
+  const otherLiveHolder = { pid: process.pid, hostname: otherHost, createdAt: '2026-12-27T11:00:00.000Z', lockId: 'other-live' };
+  atomicJson(lock, otherLiveHolder);
+  await assert.rejects(f.call('local'), err => {
+    assert.equal(err.code, 'ELOCKED');
+    assert.equal(
+      err.message,
+      `operation locked: ${lock}; pid ${process.pid}, время 2026-12-27T11:00:00.000Z; замок записан на ${otherHost}; если это другая машина, проверь там; если это тот же компьютер под прежним именем, проверь процесс ${process.pid} здесь; убедись, что deploy.mjs и команда установки (в том числе дочерняя) не работают, и только после этого удали ${lock} и повтори ту же команду`,
+    );
+    assert.doesNotMatch(err.message, /жив|дождись|процесса с этим pid на этой машине нет/u);
+    return true;
+  });
+  assert.deepEqual(readJson(lock), otherLiveHolder);
+
+  // 2. Different hostname with a locally free pid: must NOT conclude process is absent locally.
+  const otherDeadHolder = { pid: 999999999, hostname: otherHost, createdAt: '2026-12-27T11:05:00.000Z', lockId: 'other-dead' };
+  atomicJson(lock, otherDeadHolder);
+  await assert.rejects(f.call('local'), err => {
+    assert.equal(err.code, 'ELOCKED');
+    assert.equal(
+      err.message,
+      `operation locked: ${lock}; pid 999999999, время 2026-12-27T11:05:00.000Z; замок записан на ${otherHost}; если это другая машина, проверь там; если это тот же компьютер под прежним именем, проверь процесс 999999999 здесь; убедись, что deploy.mjs и команда установки (в том числе дочерняя) не работают, и только после этого удали ${lock} и повтори ту же команду`,
+    );
+    assert.doesNotMatch(err.message, /жив|дождись|процесса с этим pid на этой машине нет/u);
+    return true;
+  });
+  assert.deepEqual(readJson(lock), otherDeadHolder);
+
+  // 3. Same hostname (live and dead) and missing hostname keep existing local pid messages unchanged.
+  const sameLiveHolder = { pid: process.pid, hostname: localHost, createdAt: '2026-12-27T11:10:00.000Z', lockId: 'same-live' };
+  atomicJson(lock, sameLiveHolder);
+  await assert.rejects(f.call('local'), err => {
+    assert.equal(err.code, 'ELOCKED');
+    assert.equal(
+      err.message,
+      `operation locked: ${lock}; pid ${process.pid}, время 2026-12-27T11:10:00.000Z, машина ${localHost}; процесс с этим pid на этой машине жив; дождись завершения и проверь, не работает ли ещё deploy.mjs или команда установки (в том числе дочерняя); только после этого удали ${lock} и повтори ту же команду`,
+    );
+    return true;
+  });
+
+  const sameDeadHolder = { pid: 999999999, hostname: localHost, createdAt: '2026-12-27T11:15:00.000Z', lockId: 'same-dead' };
+  atomicJson(lock, sameDeadHolder);
+  await assert.rejects(f.call('local'), err => {
+    assert.equal(err.code, 'ELOCKED');
+    assert.equal(
+      err.message,
+      `operation locked: ${lock}; pid 999999999, время 2026-12-27T11:15:00.000Z, машина ${localHost}; процесса с этим pid на этой машине нет; проверь, не работает ли ещё команда установки (в том числе дочерняя), затем удали ${lock} и повтори ту же команду`,
+    );
+    return true;
+  });
+
+  const noHostHolder = { pid: 999999999, createdAt: '2026-12-27T11:20:00.000Z', lockId: 'no-host' };
+  atomicJson(lock, noHostHolder);
+  await assert.rejects(f.call('local'), err => {
+    assert.equal(err.code, 'ELOCKED');
+    assert.equal(
+      err.message,
+      `operation locked: ${lock}; pid 999999999, время 2026-12-27T11:20:00.000Z; процесса с этим pid на этой машине нет; проверь, не работает ли ещё команда установки (в том числе дочерняя), затем удали ${lock} и повтори ту же команду`,
+    );
+    return true;
+  });
+  assert.deepEqual(readJson(lock), noHostHolder);
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
 });
 
 test('MONO-1381: first red quick check pauses before retry; second green proves without rollback', async t => {

@@ -391,24 +391,32 @@ function formatDeployLockError(lock, error) {
     detail = `не удалось прочитать замок (${readNote}); проверь, не работает ли ещё deploy.mjs или команда установки (в том числе дочерняя), затем удали ${lock} и повтори ту же команду`;
   } else {
     const pid = Number.isInteger(holder.pid) && holder.pid > 0 ? holder.pid : null;
+    const holderHost = typeof holder.hostname === 'string' && holder.hostname.trim() ? holder.hostname.trim() : null;
+    const localHost = (() => { try { return os.hostname().trim(); } catch { return ''; } })();
+    const otherHost = Boolean(holderHost && localHost && holderHost !== localHost);
     const who = [
       `pid ${pid ?? 'неизвестен'}`,
       typeof holder.createdAt === 'string' && holder.createdAt.trim() ? `время ${holder.createdAt.trim()}` : null,
-      typeof holder.hostname === 'string' && holder.hostname.trim() ? `машина ${holder.hostname.trim()}` : null,
+      !otherHost && holderHost ? `машина ${holderHost}` : null,
     ].filter(Boolean).join(', ');
-    let procState = 'pid неизвестен', alive = false;
-    if (pid) {
-      try { process.kill(pid, 0); alive = true; procState = 'процесс с этим pid на этой машине жив'; }
-      catch (cause) {
-        if (cause.code === 'ESRCH') procState = 'процесса с этим pid на этой машине нет';
-        else if (cause.code === 'EPERM') { alive = true; procState = 'процесс с этим pid на этой машине жив или нет прав (EPERM)'; }
-        else procState = `состояние процесса на этой машине не проверено (${cause.code || cause.message})`;
+    if (otherHost) {
+      const pidCheck = pid ? `процесс ${pid}` : 'deploy.mjs';
+      detail = `${who}; замок записан на ${holderHost}; если это другая машина, проверь там; если это тот же компьютер под прежним именем, проверь ${pidCheck} здесь; убедись, что deploy.mjs и команда установки (в том числе дочерняя) не работают, и только после этого удали ${lock} и повтори ту же команду`;
+    } else {
+      let procState = 'pid неизвестен', alive = false;
+      if (pid) {
+        try { process.kill(pid, 0); alive = true; procState = 'процесс с этим pid на этой машине жив'; }
+        catch (cause) {
+          if (cause.code === 'ESRCH') procState = 'процесса с этим pid на этой машине нет';
+          else if (cause.code === 'EPERM') { alive = true; procState = 'процесс с этим pid на этой машине жив или нет прав (EPERM)'; }
+          else procState = `состояние процесса на этой машине не проверено (${cause.code || cause.message})`;
+        }
       }
+      const next = alive
+        ? `дождись завершения и проверь, не работает ли ещё deploy.mjs или команда установки (в том числе дочерняя); только после этого удали ${lock} и повтори ту же команду`
+        : `проверь, не работает ли ещё команда установки (в том числе дочерняя), затем удали ${lock} и повтори ту же команду`;
+      detail = `${who}; ${procState}; ${next}`;
     }
-    const next = alive
-      ? `дождись завершения и проверь, не работает ли ещё deploy.mjs или команда установки (в том числе дочерняя); только после этого удали ${lock} и повтори ту же команду`
-      : `проверь, не работает ли ещё команда установки (в том числе дочерняя), затем удали ${lock} и повтори ту же команду`;
-    detail = `${who}; ${procState}; ${next}`;
   }
   const wrapped = new Error(`operation locked: ${lock}; ${detail}`);
   wrapped.code = error.code ?? 'ELOCKED';
