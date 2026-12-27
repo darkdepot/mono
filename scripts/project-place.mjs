@@ -49,8 +49,9 @@ export function placeFromFiles(files) {
   for (const file of files) {
     const extracted = extractCommentsPayload(readJson(file));
     if (!extracted) throw new Error(`${file}: нет комментариев проекта в ответе Linear`);
-    if (extracted.entityType && extracted.entityType !== 'Project') {
-      throw new Error(`${file}: в ответе Linear не проект, а ${extracted.entityType}`);
+    const entityType = extracted.entityType ?? (extracted.issueId || extracted.issueKey ? 'Issue' : null);
+    if (entityType && entityType !== 'Project') {
+      throw new Error(`${file}: в ответе Linear не проект, а ${entityType}`);
     }
     if (extracted.entityId) {
       if (entityId && extracted.entityId !== entityId) {
@@ -80,7 +81,7 @@ export function placeFromFiles(files) {
     }
   }
   const cursors = pages.filter(p => p.mode === 'cursor');
-  if (cursors.length && cursors.at(-1).hasNextPage) {
+  if (cursors.length && cursors.every(p => p.hasNextPage)) {
     throw new Error('неполный ответ Linear (hasNextPage: true): передай остальные страницы комментариев');
   }
   return projectPlace([...seen.values()]);

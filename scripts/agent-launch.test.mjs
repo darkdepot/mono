@@ -303,12 +303,13 @@ test('MONO-1080 / MONO-1121: shared plugin mono:qa launches without --definition
   const f = qaCommands(t);
   const rawQa = fs.readFileSync(path.join(root, 'agents/qa.md'), 'utf8');
   assert.doesNotMatch(rawQa, /^(tools|disallowedTools|hooks):/m);
+  f.choices({ engine: 'claude', model: 'sonnet', effort: 'low' });
   f.expected('task', 'no-behavior');
   const launched = success(f.run(qa, 'launch-claude', ...f.common, '--config', f.file,
     '--video-omission-reason', 'Plugin role needs no definition file'));
   assert.equal(launched.launch.agent, 'mono:qa');
   assert.equal(launched.launch.workbench, undefined);
-  assert.deepEqual(launched.agentParams, { model: other, effort: 'low' });
+  assert.deepEqual(launched.agentParams, { model: 'sonnet', effort: 'low' });
 });
 
 test('MONO-1121: shared plugin roles surface model and effort overrides and verify-claude never fabricates overridden effort', async t => {
@@ -318,7 +319,8 @@ test('MONO-1121: shared plugin roles surface model and effort overrides and veri
   assert.equal(designDefault.mode, 'claude-agent');
   assert.deepEqual(designDefault.agentParams, {});
 
-  f.write(CHOICES_FILE, config({ 'stage-design': { model: defaultRoute.model, effort: 'max' }, qa: qaChoice }));
+  const shortQa = 'sonnet', observedQa = `claude-${shortQa}-fixture`;
+  f.write(CHOICES_FILE, config({ 'stage-design': { model: defaultRoute.model, effort: 'max' }, qa: { engine: 'claude', model: shortQa, effort: 'low' } }));
   const designMax = await prepareAgentLaunch({ role: 'stage-design', host: claudeHost, file: f.file, name: 'mono:design' }, goodLogins);
   assert.equal(designMax.mode, 'claude-agent');
   assert.equal(designMax.effort, 'max');
@@ -327,18 +329,18 @@ test('MONO-1121: shared plugin roles surface model and effort overrides and veri
   f.expected('task', 'no-behavior');
   const launchedLow = success(f.run(qa, 'launch-claude', ...f.common, '--config', f.file, '--name', 'mono:qa',
     '--video-omission-reason', 'Text only'));
-  assert.deepEqual(launchedLow.agentParams, { model: other, effort: 'low' });
+  assert.deepEqual(launchedLow.agentParams, { model: shortQa, effort: 'low' });
   const native = { agentId: 'a-plugin', sessionId: 'session-plugin' };
   const promptLow = { ...native, type: 'user', message: { content: `mono-qa launch: ${launchedLow.launch.id}\nГотов.` } };
   const verify = (launchId, ...rows) => f.run(qa, 'verify-claude', ...f.common, '--launch-id', launchId,
     '--agent-id', native.agentId, '--log', f.write('plugin-qa.jsonl', rows.map(row => JSON.stringify(row)).join('\n')));
 
   // Overridden effort missing from transcript must stay null (never fabricated as configured effort).
-  assert.equal(success(verify(launchedLow.launch.id, promptLow, { ...native, type: 'assistant', message: { model: other } })).effort, null);
+  assert.equal(success(verify(launchedLow.launch.id, promptLow, { ...native, type: 'assistant', message: { model: observedQa } })).effort, null);
   // Confirmed overridden effort in transcript passes with that effort.
-  assert.equal(success(verify(launchedLow.launch.id, promptLow, { ...native, type: 'assistant', effort: 'low', message: { model: other } })).effort, 'low');
+  assert.equal(success(verify(launchedLow.launch.id, promptLow, { ...native, type: 'assistant', effort: 'low', message: { model: observedQa } })).effort, 'low');
   // Frontmatter default effort recorded instead of overridden effort is refused.
-  refusal(verify(launchedLow.launch.id, promptLow, { ...native, type: 'assistant', effort: 'high', message: { model: other } }), /усилие не совпадает/);
+  refusal(verify(launchedLow.launch.id, promptLow, { ...native, type: 'assistant', effort: 'high', message: { model: observedQa } }), /усилие не совпадает/);
 
   // When QA uses agents/qa.md defaults (model + effort high), agentParams is empty and frontmatter pins high.
   const qaDefault = defaults.roles.qa.claude;

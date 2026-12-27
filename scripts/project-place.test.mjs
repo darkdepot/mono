@@ -217,3 +217,44 @@ test('MONO-1336: accepts normal Project responses with type/entityName and respo
   assert.equal(partialIdRes.status, 0, partialIdRes.stderr);
   assert.equal(JSON.parse(partialIdRes.stdout).place, 'capy');
 });
+
+test('MONO-1347: cursor pages in reverse order succeed and list_comments with issueId or issueKey is rejected', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-place-1347-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const save = (name, data) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, JSON.stringify(data));
+    return file;
+  };
+  const run = (...files) => spawnSync(process.execPath, [script, ...files], { encoding: 'utf8' });
+
+  const cur1 = save('cur-1.json', { comments: [idea], hasNextPage: true, cursor: 'abc' });
+  const cur2 = save('cur-2.json', { comments: [comment('c2', '2026-12-21T10:00:00Z', 'Обсуждение')], hasNextPage: true, cursor: 'def' });
+  const cur3Last = save('cur-3-last.json', { comments: [comment('c3', '2026-12-22T10:00:00Z', PLACE_LINES.capy)], hasNextPage: false });
+
+  // Complete cursor sets pass in reverse or arbitrary order.
+  for (const args of [[cur3Last, cur1], [cur2, cur3Last, cur1]]) {
+    const res = run(...args);
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout), { place: 'capy', line: 'Проект идёт в Capy.', commentId: 'c3', createdAt: '2026-12-22T10:00:00Z' });
+  }
+  // Incomplete cursor sets without a terminal page still fail.
+  for (const args of [[cur1], [cur2, cur1]]) {
+    const res = run(...args);
+    assert.equal(res.status, 1, res.stdout);
+    assert.match(res.stderr, /неполн.*hasNextPage: true/i);
+  }
+
+  // list_comments responses carrying issueId or issueKey are rejected as Issue, not Project.
+  const issueCursor = save('issue-cursor.json', { issueId: 'issue-uuid-1', comments: [comment('c4', '2026-12-22T10:00:00Z', PLACE_LINES.capy)], hasNextPage: false });
+  const issueArray = save('issue-array.json', { issueId: 'issue-uuid-1', comments: [comment('c5', '2026-12-22T10:00:00Z', PLACE_LINES.capy)] });
+  const issueKeyOnly = save('issue-key.json', { issueKey: 'MONO-1347', comments: [comment('c6', '2026-12-22T10:00:00Z', PLACE_LINES.capy)], hasNextPage: false });
+  const validProject = save('project.json', { entities: [{ id: 'p1', entityName: 'Project', comments: [idea] }] });
+
+  for (const [args, badFile] of [[[issueCursor], issueCursor], [[issueArray], issueArray], [[issueKeyOnly], issueKeyOnly], [[validProject, issueCursor], issueCursor]]) {
+    const res = run(...args);
+    assert.equal(res.status, 1, res.stdout);
+    assert.ok(res.stderr.includes(badFile), res.stderr);
+    assert.match(res.stderr, /не проект.*Issue/i);
+  }
+});

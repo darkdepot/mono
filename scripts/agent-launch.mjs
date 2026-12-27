@@ -267,6 +267,11 @@ function pluginRoleOverrides(pluginRole, route) {
   return params;
 }
 
+function pluginRoleModelProblem(params) {
+  return !params.model || SHORT_CLAUDE_MODEL.test(params.model) ? null
+    : `${params.model}: Claude Code принимает для этой роли только короткое имя (opus, sonnet, haiku, fable)`;
+}
+
 // A worker or review role as a new attempt resolves it, from the settings file here.
 function workerRoute(role, file) {
   const settings = file ? readMergedConfig(file) : { raw: {}, merged: {} };
@@ -287,9 +292,7 @@ export async function launchView({ role, host, file, workbench }) {
     // QA has its own session there: only its helper outside is bound to short names.
     if (workbench && role === 'qa') return null;
     if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent' || role === 'idea-helper') return null;
-    const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
-    return !model || SHORT_CLAUDE_MODEL.test(model) ? null
-      : `${model}: Claude Code принимает для этой роли только короткое имя (opus, sonnet, haiku, fable)`;
+    return pluginRoleModelProblem(pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route));
   })().catch(error => error.message);
   return { route, problem };
 }
@@ -316,7 +319,11 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
       reject(options.role, route, `имя плагинной роли ${options.name} не совпадает с ролью запуска`);
     }
     if (workbench) checkLaunch(options, route, budget);
-    if (pluginRole) agentParams = pluginRoleOverrides(pluginRole, route);
+    if (pluginRole) {
+      agentParams = pluginRoleOverrides(pluginRole, route);
+      const problem = !workbench && pluginRoleModelProblem(agentParams);
+      if (problem) throw new Error(redactError(problem));
+    }
     else checkDefinition(options, route, workbench);
   }
   return { role: options.role, ...route, mode, ...(agentParams ? { agentParams } : {}) };

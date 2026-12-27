@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { agentRoute, checkOwnerQaSession } from './agent-launch.mjs';
+import { agentRoute, checkOwnerQaSession, launchView, prepareAgentLaunch } from './agent-launch.mjs';
 import { activeProfile, profilesFile, withProfile, allExhausted, exhaustedEngines, spareRoles } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
@@ -503,5 +503,84 @@ test('MONO-1339: unreadable product settings warn with exit 0 after write (set/u
     const showRes = f.cli('show', '--config', bad);
     assert.equal(showRes.status, 1);
     assert.ok(showRes.stderr.trim().length > 0);
+  }
+});
+
+test('MONO-1347: qa full Claude model name outside Workbench fails identically in show and prepareAgentLaunch without opening a pass', async t => {
+  const f = workspace(t);
+  const fullModel = ['claude', 'sonnet', '5-6'].join('-');
+  const prevHost = process.env.MONO_HOST;
+  process.env.MONO_HOST = 'cli';
+  t.after(() => { process.env.MONO_HOST = prevHost; });
+  const qaRecipe = {
+    mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
+    data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['No external writes'],
+  };
+  const qaProduct = (name, roles = {}) => f.write(path.join(f.dir, name, CONFIG_FILE), {
+    projectName: name, models: { roles }, qa: qaRecipe, orchestration: { ship: { greptile: { mode: 'none' } } },
+  });
+  const qaHead = 'a'.repeat(40);
+
+  for (const [label, setup] of [
+    ['product config', () => {
+      fs.rmSync(f.file, { force: true });
+      return qaProduct('prod-qa', { qa: { engine: 'claude', model: fullModel } });
+    }],
+    ['personal profile', () => {
+      f.profile({ qa: { engine: 'claude', model: fullModel } });
+      return qaProduct('prof-qa');
+    }],
+  ]) {
+    const file = setup();
+    const view = await launchView({ role: 'qa', host: 'claude-code', file, workbench: false });
+    assert.ok(view.problem && view.problem.includes(fullModel) && /только короткое имя/u.test(view.problem), `${label}: ${view.problem}`);
+    await assert.rejects(
+      prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file, name: 'mono:qa' }),
+      error => error.message === view.problem,
+      `${label}: prepareAgentLaunch must reject with the exact same reason as launchView`,
+    );
+    const showOut = ok(f.cli('show', '--config', file));
+    assert.ok(showOut.includes(`- Тестировщик (модель): ${view.problem}.`), `${label}:\n${showOut}`);
+
+    // Workbench still allows the full Claude model name for QA (separate session).
+    const wbView = await launchView({ role: 'qa', host: 'claude-code', file, workbench: true });
+    assert.equal(wbView.problem, null, `${label}: Workbench allows full Claude name for QA`);
+    const wbShow = ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'show', '--host', 'claude-code', '--config', file],
+      { cwd: f.dir, env: { ...process.env, MONO_HOST: 'workbench', HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
+    assert.match(wbShow, new RegExp(`^- Тестировщик \\(модель\\): ${fullModel} в Claude, глубина high,`, 'm'), label);
+
+    // qa.mjs launch-claude refuses before opening any pass files.
+    const state = path.join(f.dir, `state-${label.replace(/\s+/g, '-')}`);
+    const passDir = path.join(state, 'qa', 'TEST-1', qaHead);
+    f.write(path.join(passDir, 'task-expected.json'), { kind: 'no-behavior', expectedItems: [] });
+    const launchRes = f.node('orchestrator/qa.mjs', 'launch-claude', '--root', state, '--issue', 'TEST-1', '--head', qaHead,
+      '--config', file, '--name', 'mono:qa', '--video-omission-reason', 'Text only');
+    assert.equal(launchRes.status, 1, `${label}: launch-claude must fail`);
+    assert.equal(launchRes.stdout, '', label);
+    assert.ok(launchRes.stderr.includes(view.problem), `${label}: ${launchRes.stderr}`);
+    assert.equal(fs.existsSync(path.join(passDir, 'task-launch.json')), false, `${label}: no launch file created`);
+    assert.equal(fs.existsSync(path.join(passDir, 'task-progress.json')), false, `${label}: no progress file created`);
+  }
+
+  // Working cases pass in both launchView and prepareAgentLaunch:
+  // 1) frontmatter default (no model override), 2) short Claude names, 3) GPT, 4) Gemini.
+  fs.rmSync(f.file, { force: true });
+  const frontmatterFile = qaProduct('qa-default', { qa: { engine: 'claude', model: defaults.qa.claude.model } });
+  assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: frontmatterFile, workbench: false })).problem, null);
+  const frontmatterLaunch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: frontmatterFile, name: 'mono:qa' });
+  assert.deepEqual([frontmatterLaunch.mode, frontmatterLaunch.agentParams], ['claude-agent', {}]);
+
+  for (const shortName of ['opus', 'sonnet', 'haiku', 'fable']) {
+    const shortFile = qaProduct(`qa-${shortName}`, { qa: { engine: 'claude', model: shortName } });
+    assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: shortFile, workbench: false })).problem, null, shortName);
+    const shortLaunch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: shortFile, name: 'mono:qa' });
+    assert.deepEqual([shortLaunch.mode, shortLaunch.agentParams], ['claude-agent', { model: shortName }], shortName);
+  }
+
+  for (const [engine, expectedMode] of [['codex', 'codex-cli'], ['antigravity', 'agy-cli']]) {
+    const otherFile = qaProduct(`qa-${engine}`, { qa: { engine } });
+    assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: otherFile, workbench: false })).problem, null, engine);
+    const otherLaunch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: otherFile, name: 'mono:qa' });
+    assert.equal(otherLaunch.mode, expectedMode, engine);
   }
 });
