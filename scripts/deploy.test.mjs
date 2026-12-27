@@ -8,7 +8,7 @@ import { before, after, test, atomicFixtureJson as atomicJson } from './test-fix
 import { standalone, startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip } from './deploy.mjs';
-import { affected } from './deploy-config.mjs';
+import { affected, validateDeployConfig, ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { composeBody, collectRemarks, requestRemark } from './ship-pr.mjs';
 import { digest, readJson } from './runtime.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
@@ -5368,4 +5368,122 @@ test('MONO-1329 honest QA: QA passed on Ship commit A never marks merged descend
   const done = retire(f, 1, 'closeout');
   assert.equal(done.status, 0, done.stdout + done.stderr);
   assert.equal(readJson(path.join(f.root, 'consumed/MONO-423-a1/retired.json')).deployRun.shipHead, H);
+});
+
+const commandTarget = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+
+test('MONO-1360: command target releases, checks with surface local, and closes verified', async t => {
+  const f = fixture(t, [commandTarget]);
+  assert.equal((await f.call('merge')).state, 'merged');
+  const deployed = await f.call('local');
+  assert.equal(deployed.state, 'proven');
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+  assert.equal((await f.check('scenario', 'green', M, 'local')).state, 'recorded');
+  const out = await f.call('outcome');
+  assert.equal(out.state, 'closed');
+  assert.equal(out.outcome, 'выкатили и проверили');
+  assert.equal(out.targets[0].versionProven, true);
+  assert.equal(out.projectUpdateAllowed, true);
+});
+
+test('MONO-1360: command resume after interrupted install observes already-released commit without second install', async t => {
+  const f = fixture(t, [commandTarget]);
+  await f.call('merge');
+  f.editRun(run => {
+    run.intents[`${run.targets[0].key}:install`] = { action: 'install', target: M, at: T };
+  });
+  f.mutate(s => {
+    s.local = { copyCommit: M, processCommit: M, startedAt: T + 1000, installing: false, restoring: false };
+  });
+  const res = await f.call('local');
+  assert.equal(res.state, 'proven');
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+  assert.ok(f.read().calls.some(c => c[0] === 'health'));
+});
+
+test('MONO-1360: command on a machine without prior record skips install when status already shows desired commit, while local still installs', async t => {
+  const fc = fixture(t, [commandTarget]);
+  await fc.call('merge');
+  fc.mutate(s => { s.local = { copyCommit: M, processCommit: M, startedAt: T - 5000, installing: false, restoring: false }; });
+  assert.equal((await fc.call('local')).state, 'proven');
+  assert.equal(fc.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+  assert.ok(fc.read().calls.some(c => c[0] === 'health'));
+  await fc.check('scenario', 'green', M, 'local');
+  assert.equal((await fc.call('outcome')).outcome, 'выкатили и проверили');
+
+  // Red health twice on already-released command stops with «вышедшая версия» without rolling back.
+  const fcRed = fixture(t, [commandTarget]);
+  await fcRed.call('merge');
+  fcRed.mutate(s => {
+    s.local = { copyCommit: M, processCommit: M, startedAt: T - 5000, installing: false, restoring: false };
+    s.health = 1;
+  });
+  const stopped = await fcRed.call('local');
+  assert.equal(stopped.state, 'stopped');
+  assert.match(stopped.reason, /вышедшая версия/);
+  assert.equal(fcRed.read().calls.filter(c => c[0] === 'local' && ['install', 'restore'].includes(c[1])).length, 0);
+
+  // Control: local target with the same pre-existing commit still invokes install.
+  const fl = fixture(t, [{ kind: 'local', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' }]);
+  await fl.call('merge');
+  fl.mutate(s => { s.local = { copyCommit: M, processCommit: M, startedAt: T - 5000, installing: false, restoring: false }; });
+  assert.equal((await fl.call('local')).state, 'proven');
+  assert.equal(fl.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+});
+
+test('MONO-1360: command rolls back after two red checks and uses released-version wording on drift', async t => {
+  const f = fixture(t, [commandTarget]);
+  await f.call('merge');
+  f.mutate(s => { s.healthByCommit = { [M]: 1, [OLD]: 0 }; });
+  const rb = await f.call('local');
+  assert.equal(rb.state, 'rolled-back');
+  assert.equal(rb.outcome, 'откатили');
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  assert.equal(f.read().local.processCommit, OLD);
+  assert.equal((await f.call('outcome')).outcome, 'откатили');
+
+  const fDrift = fixture(t, [commandTarget]);
+  await fDrift.call('merge');
+  fDrift.mutate(s => {
+    s.health = 1;
+    s.localAfterHealth = { copyCommit: F, processCommit: F, startedAt: T, installing: false, restoring: false };
+  });
+  const driftStop = await fDrift.call('local');
+  assert.equal(driftStop.state, 'stopped');
+  assert.match(driftStop.reason, /вышедшая версия изменилась; откат не делаю/);
+  assert.equal(fDrift.read().calls.some(c => c[0] === 'local' && c[1] === 'restore'), false);
+});
+
+test('MONO-1360: command refusing install before changes stops without rollback and allows retry once fixed', async t => {
+  const target = { kind: 'command', paths: ['src/**'], command: 'node cmd-gate.mjs', check: 'node health.mjs' };
+  const f = fixture(t, [target]);
+  fs.writeFileSync(path.join(f.root, 'cmd-gate.mjs'), [
+    "import fs from 'node:fs';",
+    "const p = process.env.MONO_DEPLOY_FIXTURE, s = JSON.parse(fs.readFileSync(p)), [verb, sha] = process.argv.slice(2);",
+    "s.calls.push(['cmd', verb, sha]);",
+    "if (verb === 'status') { console.log(JSON.stringify(s.local)); fs.writeFileSync(p, JSON.stringify(s)); process.exit(0); }",
+    "if (verb === 'install' && s.missingKey) { fs.writeFileSync(p, JSON.stringify(s)); console.error('missing release credential'); process.exit(1); }",
+    "s.local = { copyCommit: sha, processCommit: sha, startedAt: s.clock, installing: false, restoring: false };",
+    "fs.writeFileSync(p, JSON.stringify(s));",
+  ].join('\n'));
+  await f.call('merge');
+  f.mutate(s => { s.missingKey = true; });
+  const refused = await f.call('local');
+  assert.equal(refused.state, 'stopped');
+  assert.match(refused.reason, /Stop without repeating/);
+  assert.equal(f.read().local.processCommit, OLD);
+  assert.equal(f.read().calls.filter(c => c[0] === 'cmd' && c[1] === 'install').length, 1);
+  assert.equal(f.read().calls.some(c => c[0] === 'cmd' && c[1] === 'restore'), false);
+
+  f.mutate(s => { s.missingKey = false; });
+  assert.equal((await f.call('local')).state, 'proven');
+  assert.equal(f.read().calls.filter(c => c[0] === 'cmd' && c[1] === 'install').length, 2);
+});
+
+test('MONO-1360: validateDeployConfig and ciVerificationTargetRefusal validate command targets and reject unknown fields', () => {
+  assert.deepEqual(validateDeployConfig({ targets: [commandTarget] }), { targets: [commandTarget] });
+  assert.equal(ciVerificationTargetRefusal({ targets: [commandTarget] }), null);
+  assert.throws(() => validateDeployConfig({ targets: [{ ...commandTarget, where: 'cloud' }] }), /unknown target field/);
+  assert.throws(() => validateDeployConfig({ targets: [{ kind: 'command', command: 'node rel.mjs' }] }), /command\.check required/);
+  assert.match(ciVerificationTargetRefusal({ targets: [{ kind: 'none', reason: 'manual' }] }), /pack, local или command/);
 });
