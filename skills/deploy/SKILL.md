@@ -15,7 +15,7 @@ description: >-
 Прочитай, когда:
 - `<корень>/references/places.md`: правила чата назвали место работы; найди его в списке и следуй справке, иначе работай как обычно.
 - `references/web.md`: затронута цель `vercel`.
-- `references/local.md`: затронута цель `local`.
+- `references/local.md`: затронута цель `local` или `command`.
 - `references/none.md`: затронута цель `none`.
 - `references/pack.md`: цель `pack` или выпуск пака.
 

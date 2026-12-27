@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, shipBotChecks } from './runtime.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
-import { validateDeployConfig, affected } from './deploy-config.mjs';
+import { validateDeployConfig, affected, isCommandDeployKind } from './deploy-config.mjs';
 import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipChecks, lateFixReceipt } from './gate.mjs';
 import { applyGreptileObservations } from './greptile-ship.mjs';
@@ -47,6 +47,8 @@ function requireCurrentAttempt(request) {
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const need = (ok, message) => { if (!ok) throw new Error(`deploy: ${message}`); };
+const isCommandTarget = target => isCommandDeployKind(target?.recipe?.kind);
+const versionLabel = target => target?.recipe?.kind === 'command' ? 'вышедшая версия' : 'локальная версия';
 const SHA = /^[a-f0-9]{40}$/;
 const stamp = value => typeof value === 'number' ? value : Date.parse(value);
 const url = value => `https://${String(value).replace(/^https:\/\//, '').replace(/\/$/, '')}`;
@@ -624,12 +626,12 @@ export async function runDeploy(command, request, clock = {}) {
     };
     const quick = (target, address) => {
       let result = 'green', reason = '';
-      try { cli('sh', target.recipe.kind === 'local' ? ['-c', target.recipe.check] : ['-c', `${target.recipe.check} "$1"`, 'deploy-check', address], { cwd: request.worktree }); }
+      try { cli('sh', isCommandTarget(target) ? ['-c', target.recipe.check] : ['-c', `${target.recipe.check} "$1"`, 'deploy-check', address], { cwd: request.worktree }); }
       catch (error) { result = 'red'; reason = String(error.stderr ?? error.message).slice(0, 1500); }
-      const check = { id: target.proof.id, url: address, kind: 'quick', surface: target.recipe.kind === 'local' ? 'local' : 'domain', result, reason, attempt: target.checks.filter(c => c.id === target.proof.id && c.kind === 'quick' && c.surface === 'domain').length + 1, at: now() };
+      const check = { id: target.proof.id, url: address, kind: 'quick', surface: isCommandTarget(target) ? 'local' : 'domain', result, reason, attempt: target.checks.filter(c => c.id === target.proof.id && c.kind === 'quick' && c.surface === 'domain').length + 1, at: now() };
       target.checks.push(check); persist(); return check;
     };
-    const health = target => need(quick(target, target.recipe.kind === 'local' ? '' : url(target.recipe.domain)).result === 'green', 'restored production quick check failed; Stop');
+    const health = target => need(quick(target, isCommandTarget(target) ? '' : url(target.recipe.domain)).result === 'green', 'restored production quick check failed; Stop');
     const followup = (target, reason, kind = 'repair') => {
       if (!(run.followups ??= []).some(row => row.target === target.key && row.reason === reason)) run.followups.push({ target: target.key, reason, kind }); persist(); };
     const stopped = (reason, target, browser = false, customLines = null) => {
@@ -1042,11 +1044,11 @@ export async function runDeploy(command, request, clock = {}) {
     if (command === 'rollback' && request.repairIssue && target?.rolledBack) {
       const rb = rollback(target);
       need(/^[A-Z][A-Z0-9]*-\d+$/.test(request.repairIssue) && rb?.head === run.head && (!rb.issue || rb.issue === request.repairIssue), 'repair Issue binding conflicts');
-      if (target.recipe.kind === 'local' && target.restoreStopReason) {
+      if (isCommandTarget(target) && target.restoreStopReason) {
         const live = JSON.parse(cli('sh', ['-c', `${target.recipe.command} status`], { cwd: request.worktree }));
         const expectedSha = rb.rollback?.processCommit ?? target.baseline?.processCommit;
         need(live.copyCommit === expectedSha && live.processCommit === expectedSha && !live.installing && !live.restoring,
-          'локальная версия изменилась после отката; привязка repair Issue не снимает стоп');
+          `${versionLabel(target)} изменилась после отката; привязка repair Issue не снимает стоп`);
       }
       rb.issue = request.repairIssue; save(rollbackFile(target), rb);
       if (target.restoreStopReason && run.stop?.target === target.key) {
@@ -1126,7 +1128,7 @@ export async function runDeploy(command, request, clock = {}) {
         .find(rb => rb.head !== run.head && rb.fix?.head !== run.head);
       need(!foreignRollback, 'product on rollback; only recorded repair Issue allowed');
     }
-    const currentChecks = t => t.recipe.kind === 'local' ? t.checks.slice(t.proof?.checksFrom ?? 0) : t.checks;
+    const currentChecks = t => isCommandTarget(t) ? t.checks.slice(t.proof?.checksFrom ?? 0) : t.checks;
     const latest = (t, id, surface, kind) => currentChecks(t).filter(check => check.id === id && check.surface === surface && check.kind === kind).at(-1);
     const green = (t, id, surface) => ['quick', 'scenario'].every(kind => latest(t, id, surface, kind)?.result === 'green');
     const browserMissing = t => t.checks.some((check, index) => check.surface === 'browser' && check.result === 'unavailable' && check.browserAvailable !== true && !t.checks.slice(index + 1).some(next => next.id === check.id && next.kind === check.kind && next.surface === 'browser' && (next.result !== 'unavailable' || next.browserAvailable === true)));
@@ -1266,7 +1268,7 @@ export async function runDeploy(command, request, clock = {}) {
       need(['quick', 'scenario'].includes(request.kind) && ['green', 'red', 'unavailable'].includes(request.result) && [1, 2].includes(request.attempt), 'check kind/result/attempt invalid');
       const surface = request.surface, available = request.browserAvailable === true || request.blockedBy === 'auth';
       need(['domain', 'browser', 'local', 'none'].includes(surface), 'check surface required');
-      need(['local', 'none'].includes(surface) ? target.recipe.kind === surface : target.recipe.kind === 'vercel', 'check surface mismatches target');
+      need(surface === 'local' ? isCommandTarget(target) : surface === 'none' ? target.recipe.kind === 'none' : target.recipe.kind === 'vercel', 'check surface mismatches target');
       const rb = rollback(target), allowed = [target.proof, target.baseline, rb?.deployment, rb?.rollback, surface === 'none' && { id: deploySha }].filter(Boolean);
       const d = allowed.find(d => d.id === request.id);
       need(d, 'check deployment/process id not in run');
@@ -1389,8 +1391,8 @@ export async function runDeploy(command, request, clock = {}) {
       persist(); return { state: 'returned', outcome: 'выкатили и проверили' };
     }
     if (command === 'local') {
-      need(target.recipe.kind === 'local', 'local target required');
-      const current = () => { const s = JSON.parse(cli('sh', ['-c', `${target.recipe.command} status`], { cwd: request.worktree })); need(SHA.test(s.copyCommit) && SHA.test(s.processCommit) && Number.isFinite(stamp(s.startedAt)), 'local status invalid'); return s; };
+      need(isCommandTarget(target), 'local or command target required');
+      const current = () => { const s = JSON.parse(cli('sh', ['-c', `${target.recipe.command} status`], { cwd: request.worktree })); need(SHA.test(s.copyCommit) && SHA.test(s.processCommit) && Number.isFinite(stamp(s.startedAt)), `${target.recipe.kind} status invalid`); return s; };
       const proveProcess = s => {
         const previous = target.proof;
         const same = previous?.copyCommit === s.copyCommit && previous.id === s.processCommit && stamp(previous.startedAt) === stamp(s.startedAt);
@@ -1443,14 +1445,14 @@ export async function runDeploy(command, request, clock = {}) {
           if (recorded.error) {
             if (sameLiveState(s, previous)) return { state: 'not-executed' };
             if (recorded.ownershipUnproven) {
-              return stopUnowned(`локальная версия изменилась (${s.copyCommit}/${s.processCommit}) после недоступного/занятого status`);
+              return stopUnowned(`${versionLabel(target)} изменилась (${s.copyCommit}/${s.processCommit}) после недоступного/занятого status`);
             }
             if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
             const splitBrain = s.copyCommit !== s.processCommit;
             if (splitBrain && s.processCommit === previous.processCommit && releaseCheckApplies(s, verifyRequired) && isUnverifiedLocalBuild(s)) {
               return { state: 'occurred', value: s };
             }
-            return stopUnowned(`локальная версия изменилась (${s.copyCommit}/${s.processCommit}) при ошибке install`);
+            return stopUnowned(`${versionLabel(target)} изменилась (${s.copyCommit}/${s.processCommit}) при ошибке install`);
           }
           if (s.copyCommit === sha && s.processCommit === sha && confirmedTime) return { state: 'occurred', value: s };
           const changedFromPrevious = s.copyCommit !== previous.copyCommit || s.processCommit !== previous.processCommit;
@@ -1471,7 +1473,7 @@ export async function runDeploy(command, request, clock = {}) {
         need(!activeRb || activeRb.head === run.head || repairRun, 'product on rollback; rollback record belongs to another run');
         if (!run.intents[`${target.key}:restore`]) {
           const s = current();
-          need(s.copyCommit === before.copyCommit && s.processCommit === before.processCommit, 'локальная версия изменилась; откат не делаю');
+          need(s.copyCommit === before.copyCommit && s.processCommit === before.processCommit, `${versionLabel(target)} изменилась; откат не делаю`);
         }
         target.restoreFrom = before;
         if (stopReason) target.restoreStopReason = stopReason;
@@ -1480,7 +1482,7 @@ export async function runDeploy(command, request, clock = {}) {
         await action('restore', destination.processCommit, 'restore', before);
         const live = current();
         need(live.copyCommit === destination.processCommit && live.processCommit === destination.processCommit && !live.installing && !live.restoring,
-          'локальная версия изменилась после отката; доказательство отката не подтверждено');
+          `${versionLabel(target)} изменилась после отката; доказательство отката не подтверждено`);
         proveProcess(live); health(target);
         const currentRb = rollback(target);
         need(!currentRb || currentRb.head === run.head || repairRun, 'product on rollback; rollback record belongs to another run');
@@ -1489,7 +1491,7 @@ export async function runDeploy(command, request, clock = {}) {
         const reason = stopReason ?? target.restoreStopReason ?? null;
         if (reason) return stopped(reason, target);
         delete run.stop; persist();
-        return repairRun ? stopped('local repair failed; restored rollback version until morning', target) : { state: 'rolled-back', outcome: 'откатили' };
+        return repairRun ? stopped(`${target.recipe.kind} repair failed; restored rollback version until morning`, target) : { state: 'rolled-back', outcome: 'откатили' };
       };
       const ensureLocalReleaseRecord = async sha => {
         try { return readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: sha }); }
@@ -1507,7 +1509,7 @@ export async function runDeploy(command, request, clock = {}) {
               const destination = repairRun?.rollback ?? target.baseline;
               const live = current();
               need(live.copyCommit === destination.processCommit && live.processCommit === destination.processCommit && !live.installing && !live.restoring,
-                'локальная версия изменилась после отката; привязка repair Issue не снимает стоп');
+                `${versionLabel(target)} изменилась после отката; привязка repair Issue не снимает стоп`);
               ownRollback.issue = request.repairIssue;
               save(rollbackFile(target), ownRollback);
               delete target.restoreStopReason;
@@ -1548,21 +1550,25 @@ export async function runDeploy(command, request, clock = {}) {
         const verifyRequired = releaseVerificationOn(desired) || releaseVerificationOn(run.merge);
         const pendingInstall = run.intents[`${target.key}:install`];
         const liveBeforeInstall = current();
+        const liveClean = !liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit;
         let alreadySatisfied = false;
         let supersededBy = null;
-        if (!pendingInstall && !repairRun && !rb) {
-          if (!liveBeforeInstall.installing && !liveBeforeInstall.restoring && liveBeforeInstall.copyCommit === liveBeforeInstall.processCommit) {
-            if (corrected) {
+        const commandRepair = Boolean(repairRun && target.recipe.kind === 'command');
+        if (!pendingInstall && ((!repairRun && !rb) || commandRepair)) {
+          if (liveClean) {
+            if (corrected && !repairRun) {
               alreadySatisfied = follows(desired, liveBeforeInstall.copyCommit);
-            } else if (liveBeforeInstall.copyCommit !== desired) {
+            } else if (liveBeforeInstall.copyCommit === desired) {
+              alreadySatisfied = target.recipe.kind === 'command';
+            } else {
               alreadySatisfied = isDescendantCommit(desired, liveBeforeInstall.copyCommit);
             }
             if (alreadySatisfied && liveBeforeInstall.copyCommit !== desired) {
               supersededBy = liveBeforeInstall.copyCommit;
             }
           }
-          if (!alreadySatisfied) {
-            const provenDesc = provenDescendantOnTarget(target.key, 'local', desired);
+          if (!alreadySatisfied && !repairRun && !rb) {
+            const provenDesc = provenDescendantOnTarget(target.key, target.recipe.kind, desired);
             if (provenDesc) {
               target.proof = provenDesc.proof;
               target.supersededBy = provenDesc.sha;
@@ -1574,14 +1580,22 @@ export async function runDeploy(command, request, clock = {}) {
         }
         let installed;
         if (alreadySatisfied) {
+          if (verifyRequired && target.recipe.kind === 'command' && liveBeforeInstall.copyCommit === desired) {
+            await ensureLocalReleaseRecord(desired);
+          }
           installed = liveBeforeInstall;
         } else {
+          if (!pendingInstall && target.recipe.kind === 'command' && !liveBeforeInstall.installing && !liveBeforeInstall.restoring && !sameLiveState(target.baseline, liveBeforeInstall)) {
+            target.baseline = { ...liveBeforeInstall, id: liveBeforeInstall.processCommit };
+            delete target.proof;
+            persist();
+          }
           if (verifyRequired && !pendingInstall) {
             const beforeVerify = liveBeforeInstall;
             await ensureLocalReleaseRecord(desired);
             const afterVerify = current();
             if (!sameLiveState(afterVerify, beforeVerify) || !sameLiveState(afterVerify, target.baseline) || afterVerify.installing || afterVerify.restoring) {
-              return stopped('локальная версия изменилась во время проверки выпуска; установку не запускаю и чужую сборку не откатываю', target);
+              return stopped(`${versionLabel(target)} изменилась во время проверки выпуска; установку не запускаю и чужую сборку не откатываю`, target);
             }
           }
           installed = await action('install', desired, 'install', target.baseline,
@@ -1589,7 +1603,7 @@ export async function runDeploy(command, request, clock = {}) {
               readAndValidateReleaseRecord({ root: request.root, repo: request.worktree, commit: desired });
               const liveAtExec = current();
               need(sameLiveState(liveAtExec, target.baseline) && !liveAtExec.installing && !liveAtExec.restoring,
-                'локальная версия изменилась до запуска установки; чужую установку не трогаю');
+                `${versionLabel(target)} изменилась до запуска установки; чужую установку не трогаю`);
             } : undefined,
             verifyRequired);
         }
@@ -1621,19 +1635,19 @@ export async function runDeploy(command, request, clock = {}) {
           }
           if (verifyError) {
             if (!installedByThisRun) {
-              return stopped(`локальная версия изменилась (${verifyError}); чужую установку не откатываю`, target);
+              return stopped(`${versionLabel(target)} изменилась (${verifyError}); чужую установку не откатываю`, target);
             }
-            return await restore(s, `выкатка local остановлена: ${verifyError}`, unverifiedCommit);
+            return await restore(s, `выкатка ${target.recipe.kind} остановлена: ${verifyError}`, unverifiedCommit);
           }
         }
-        need(follows(desired, s.copyCommit) && follows(desired, s.processCommit), 'local process version not proven');
+        need(follows(desired, s.copyCommit) && follows(desired, s.processCommit), `${target.recipe.kind} process version not proven`);
         proveProcess(s);
         const first = quick(target, '');
         if (first.result === 'green' || quick(target, '').result === 'green') {
           const scenario = latest(target, target.proof.id, 'local', 'scenario');
           if (scenario?.result === 'red') {
             const twice = [1, 2].every(attempt => currentChecks(target).some(c => c.id === target.proof.id && c.surface === 'local' && c.kind === 'scenario' && c.result === 'red' && c.attempt === attempt));
-            if (twice) return (alreadySatisfied || liveIsSuperseded) ? stopped('сценарий на уже установленной локальной версии красный; чужую установку не откатываю', target) : await restore(s);
+            if (twice) return (alreadySatisfied || liveIsSuperseded) ? stopped(target.recipe.kind === 'command' ? 'сценарий на уже вышедшей версии красный; чужой выпуск не откатываю' : 'сценарий на уже установленной локальной версии красный; чужую установку не откатываю', target) : await restore(s);
             return { state: 'awaiting-local-scenario-repeat', outcome: null };
           }
           if (repairRun && scenario?.result !== 'green') return { state: 'awaiting-local-scenario', outcome: null };
@@ -1642,7 +1656,7 @@ export async function runDeploy(command, request, clock = {}) {
           if (run.stop?.target === target.key) delete run.stop;
           persist(); return { state: 'proven', ...(target.supersededBy ? { supersededBy: target.supersededBy } : {}) };
         }
-        return (alreadySatisfied || liveIsSuperseded) ? stopped('локальная версия уже установлена, но health-check красный; чужую установку не откатываю', target) : await restore(s);
+        return (alreadySatisfied || liveIsSuperseded) ? stopped(target.recipe.kind === 'command' ? 'вышедшая версия уже опубликована, но health-check красный; чужой выпуск не откатываю' : 'локальная версия уже установлена, но health-check красный; чужую установку не откатываю', target) : await restore(s);
       } catch (error) { return actionFailure(error); }
     }
     if (command === 'outcome') {
@@ -1671,12 +1685,13 @@ export async function runDeploy(command, request, clock = {}) {
           if (current) need(ready(current) && current.id === expectedWeb.id, 'current production version changed; rerun prove');
           persist();
         }
-        if (t.proof && t.recipe.kind === 'local') {
+        if (t.proof && isCommandTarget(t)) {
           const current = JSON.parse(cli('sh', ['-c', `${t.recipe.command} status`], { cwd: request.worktree }));
-          need(current.copyCommit === t.proof.copyCommit && current.processCommit === t.proof.id && stamp(current.startedAt) === stamp(t.proof.startedAt) && !current.installing && !current.restoring, 'current local version changed; rerun local');
+          const versionKind = t.recipe.kind === 'command' ? 'released' : 'local';
+          need(current.copyCommit === t.proof.copyCommit && current.processCommit === t.proof.id && stamp(current.startedAt) === stamp(t.proof.startedAt) && !current.installing && !current.restoring, `current ${versionKind} version changed; rerun local`);
           if (t.rolledBack) {
             const rbTarget = activeRollback?.rollback ?? t.baseline;
-            if (rbTarget) need(current.copyCommit === rbTarget.processCommit && current.processCommit === rbTarget.processCommit, 'current local version is not the restored rollback version');
+            if (rbTarget) need(current.copyCommit === rbTarget.processCommit && current.processCommit === rbTarget.processCommit, `current ${versionKind} version is not the restored rollback version`);
           }
           let verifyOutcome = false;
           try { verifyOutcome = !t.rolledBack && !t.failed && (releaseVerificationOn(run.merge) || releaseVerificationOn(deploySha) || releaseVerificationOn(t.proof.id)); }
@@ -1768,7 +1783,7 @@ export async function runDeploy(command, request, clock = {}) {
         else {
           need(t.proof, 'version not proven');
           if (browserMissing(t)) return stopped('browser with Vercel login unavailable', t, true);
-          const surface = t.recipe.kind === 'local' ? 'local' : 'domain';
+          const surface = isCommandTarget(t) ? 'local' : 'domain';
           // Own build URL behind a login: green production quick and scenario on the proven version verify it.
           const own = ['quick', 'scenario'].map(kind => latest(t, t.proof.id, 'browser', kind)).filter(Boolean), prod = ['quick', 'scenario'].map(kind => latest(t, t.proof.id, 'domain', kind));
           const walled = t.recipe.kind === 'vercel' && own.some(check => check.blockedBy === 'auth') && own.every(check => check.result === 'green' || check.blockedBy === 'auth') && !t.checks.some(check => check.id === t.proof.id && check.surface === 'browser' && check.result === 'red');

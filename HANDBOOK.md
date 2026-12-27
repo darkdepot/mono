@@ -446,7 +446,7 @@ Design и Tech Evaluation выпущены вместе в 0.36.0.
 Проект, бриф и PRD читаются один раз на входе этапа, а обратное чтение после
 записи выполняется узким запросом (`status`, `updatedAt`, либо машинный блок;
 примеры в [references/linear-links.md](references/linear-links.md)).
-Статус задаётся точным именем из списка команды.
+Статус задачи задаётся точным именем из списка команды; статус проекта выбирается по [правилу статусов](references/linear-links.md#статус-проекта) (имя Mono, иначе стандартный статус нужного типа, без остановки в пустом Linear).
 В итоге Research сохраняет регистр названия колонки из задания. Discovery
 оставляет владельцу выбор, который тот явно оставил открытым в утверждённой
 идее или описании проекта. Правило «Решил сам» приведено в [Discovery](skills/discovery/SKILL.md).
@@ -454,11 +454,11 @@ Design и Tech Evaluation выпущены вместе в 0.36.0.
 [«Задачах этапов»](references/lifecycle.md#задачи-этапов), архивный шаблон для
 старых задач в [templates/stage-task.md](templates/stage-task.md).
 
-Handoff после записи и обратного чтения пакета/задач переводит проект в Ready (предварительный `mono:review` доброволен, по запросу).
+Handoff после записи и обратного чтения пакета/задач переводит проект в Ready по [правилу статусов](references/linear-links.md#статус-проекта) (предварительный `mono:review` доброволен, по запросу).
 Ready — готовность, не старт: при «Ведёт оркестратор.» старт сразу пишет Handoff (`by=idea`),
-при «Ведёт владелец.» старт даёт владелец. Нет Ready — остаётся Discovery.
-Реализация из Ready, старый проект или нет Ready — из Discovery после проверок.
-Крупная правка снимает старт; класс 3 старого пакета возвращает Delivery/Ready в Discovery.
+при «Ведёт владелец.» старт даёт владелец.
+Реализация идёт после проверок и разрешения старта независимо от того, заведены ли статусы Mono.
+Крупная правка снимает старт; класс 3 старого пакета возвращает Delivery/Ready в Discovery (по правилу статусов).
 
 Старый пакет с задачей доводки (метка `Доводка`, причина `доводка`, без размера) остаётся годным;
 Handoff новых таких задач не заводит. Поле `polishGate` в старом конфиге не читается.
@@ -2021,10 +2021,10 @@ as `{ "targets": [...] }`; without a block Deploy still merges after the same
 pre-merge gates and closes «выкатили, не проверено» with the reason that the
 product has no deploy settings, no version proof and no project update; an
 invalid block refuses. Targets: `vercel` has paths,
-domain, team (Vercel team ID, never a slug), check; `local` has paths, command, check; `pack` has only kind;
+domain, team (Vercel team ID, never a slug), check; `local` and `command` have paths, command, check; `pack` has only kind;
 `none` has paths/reason. Unknown fields and a sixth field fail. Paths are root
 relative * / ** globs; omitted means all files. See the [web](skills/deploy/references/web.md),
-[local](skills/deploy/references/local.md), [none](skills/deploy/references/none.md)
+[local/command](skills/deploy/references/local.md), [none](skills/deploy/references/none.md)
 and [pack](skills/deploy/references/pack.md)
 recipes. A verified pack release publishes project updates for the Issues it delivered.
 Each block needs owner yes in its own product session. Web paths cover
@@ -2033,14 +2033,16 @@ the product's ignore-build list and mobile uses none. Mono's exact block is
 only reads other products' blocks. Block examples:
 
 - web: `{"targets":[{"kind":"vercel","paths":["src/**"],"domain":"app.example.com","team":"team_id","check":"node scripts/smoke.mjs"}]}`;
-- local: `{"targets":[{"kind":"local","paths":["src/**"],"command":"node scripts/local.mjs","check":"node scripts/health.mjs"}]}`.
+- local: `{"targets":[{"kind":"local","paths":["src/**"],"command":"node scripts/local.mjs","check":"node scripts/health.mjs"}]}`;
+- command: `{"targets":[{"kind":"command","paths":["src/**"],"command":"node scripts/release.mjs","check":"node scripts/health.mjs"}]}`.
 
-The local `command` is the product's own script with three subcommands:
-`install <commit>`, `restore <commit>` and `status`. `install` saves the prior
-build BEFORE changing any file; when it cannot save it, it refuses and the
-install stops before files are replaced. `status` prints JSON with `copyCommit`,
+Choose `local` when the product installs on one specific computer (for example, a local daemon or desktop app on a workstation) and `command` when a script publishes a release externally and can run from any machine that has the credentials (for example, publishing a service, package, or hosted artifact with a product script). Rollout order: update Mono on every user device and in Capy before adding `command` to a product config; older Mono versions refuse with `unknown target kind`.
+
+The `local` and `command` `command` field is the product's own script with three subcommands:
+`install <commit>`, `restore <commit>` and `status`. For `local`, `install` saves the prior
+build BEFORE changing any file; for `command`, `install` verifies its credentials and the ability to restore the prior version BEFORE any change (never printing secrets) and refuses otherwise. `status` prints JSON with `copyCommit`,
 `processCommit`, `startedAt` (ISO or epoch milliseconds) and the booleans
-`installing` and `restoring`. Deploy then requires both the copy and the running
+`installing` and `restoring`; for `command`, `status` works from any machine where `copyCommit` is the published commit, `processCommit` is the commit running for users, and `startedAt` is the release time. Both targets run through `deploy.mjs local` with `surface: local`. The one behavioral difference is that for `command`, when `status` already reports the desired commit and this machine has no prior run record, `deploy.mjs local` skips `install` and proceeds straight to verification (whereas `local` still re-runs `install`). For `command`, `restore <commit>` works from another machine without files from the releasing machine; `scripts/deploy.mjs` itself only rolls back on the machine whose `--root` holds the release state, so on another machine invoke `restore <previous-commit>` directly, followed by `status` and `check`. Deploy then requires both the copy and the running
 process to contain the merge, with the process started after the install intent.
 When `orchestration.delivery.releaseVerification` is enabled, `deploy.mjs local`
 verifies the exact commit passed to `install` on the host before starting the
@@ -2308,7 +2310,7 @@ Outside Workbench, orchestrated GPT QA supports terminal recipes through
 recipe on the host, stops its process group, verifies that the Codex turn's
 commands finished and settles the certificate.
 
-Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate. Pre-applied `.agents/mono.config.json` bytes are validated against delivery rules (`orchestration.delivery.ciVerification` requires `releaseVerification: true` and Mono release-step targets `pack`/`local`, refusing `vercel` and `none`-only lists) and refused when they disable `releaseVerification` while `ciVerification` is enabled on BASE or any unfinished attempt in `workers.json` carries a `ciVerification` pin. Dispatch pins `ciVerification` from BASE per attempt, so turning CI off applies only to new attempts.
+Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate. Pre-applied `.agents/mono.config.json` bytes are validated against delivery rules (`orchestration.delivery.ciVerification` requires `releaseVerification: true` and Mono release-step targets `pack`/`local`/`command`, refusing `vercel` and `none`-only lists) and refused when they disable `releaseVerification` while `ciVerification` is enabled on BASE or any unfinished attempt in `workers.json` carries a `ciVerification` pin. Dispatch pins `ciVerification` from BASE per attempt, so turning CI off applies only to new attempts.
 
 Product repositories keep only `.agents/mono.config.json` for Mono. Do not vendor skill bodies, wrappers, locks, local workflow checkers, hooks or updater CI there.
 

@@ -57,9 +57,9 @@
       }
     },
     "docs/reference/references.md": {
-      "version": "0.83.0",
+      "version": "0.99.0",
       "sources": {
-        "HANDBOOK.md#documentation-map": "89dd9745ec1c7282e329499fe2d50ba998012a6142b9f36cd9322731f94bc1f0"
+        "HANDBOOK.md#documentation-map": "57181f5e9b116008e84cdda5abf831dd5880d1faecc59906119d4902b1044f5d"
       }
     },
     "docs/reference/skills.md": {
@@ -75,12 +75,12 @@
       }
     },
     "docs/stages/deploy.md": {
-      "version": "0.72.0",
+      "version": "0.99.0",
       "sources": {
-        "HANDBOOK.md#deploy-targets": "83643b9a6fe8a1d740a2f75384666530f9cf716cb96cb3f803e48377e9dcca42",
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "skills/deploy/SKILL.md": "af69ebe2332f8d64c082e5ba78c6fad43ca8a57149dd7bda80edb943057a8911",
-        "skills/deploy/references/output.md": "de1a37103d75a9086793b4f46643817c80746bfba96f74567873f816e038d03f"
+        "HANDBOOK.md#deploy-targets": "36ecc4cb254662eb4f1f68495ec20c9f5edc9c2d631e4d77ea9b1344529b181a",
+        "README.md": "5cc94c96d50d9b5da9e75483b72bfb802060e90def802089dc7a9df726f94db2",
+        "skills/deploy/SKILL.md": "06c66ed17f3eaead50b3833b2444715ce242209d7170f0077eb1033847aeff94",
+        "skills/deploy/references/output.md": "b95ed3b2516084506ec597c3a41a90f71d1b471c42817a727dc819068f478c72"
       }
     },
     "docs/stages/design.md": {
