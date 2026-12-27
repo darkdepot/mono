@@ -5,6 +5,9 @@
   "author": {
     "name": "Mono"
   },
+  "homepage": "https://github.com/darkdepot/mono",
+  "repository": "https://github.com/darkdepot/mono",
+  "license": "MIT",
   "skills": "./skills/",
   "interface": {
     "displayName": "Mono",

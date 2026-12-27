@@ -11,8 +11,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  statuses: read
+  contents: read
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -21,6 +20,9 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: write
+      statuses: read
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       GH_REPO: ${{ github.repository }}
