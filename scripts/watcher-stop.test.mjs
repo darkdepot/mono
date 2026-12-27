@@ -657,3 +657,210 @@ await import(${JSON.stringify(pathToFileURL(watchScript).href)});
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stderr, /--repeat-sec.*once per state/i, help.stderr);
 });
+
+test("MONO-1391: Claude command past 60m with tool_progress liveness pings emits long-command once per command without killing", { skip: skipProc }, async t => {
+  const root = makeRoot(t, "mono-1391-stuck-");
+  const child = spawnDetachedSleeper(t);
+  const start = processStart(child.pid);
+  const startEpoch = processStartEpoch(child.pid);
+  assert.ok(start);
+
+  const issue = "MONO-1391";
+  const threadId = "s-claude-stuck";
+  const log = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
+  const powerLog = path.join(root, "no-sleep-pmset.log");
+  fs.writeFileSync(powerLog, "2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n");
+
+  const startWall = Date.now();
+  const initLines = [
+    { type: "mono.worker-instance", issue, attempt: 1, thread_id: threadId, pid: child.pid, procStart: start },
+    { type: "system", subtype: "init", session_id: threadId, model: "fixture-model" },
+    { type: "assistant", session_id: threadId, message: { content: [{ type: "tool_use", id: "call-1", name: "Bash", input: { command: "cat > /tmp/x.py" } }] } },
+  ];
+  fs.writeFileSync(log, initLines.map(e => JSON.stringify(e)).join("\n") + "\n");
+  fs.utimesSync(log, new Date(startWall), new Date(startWall));
+
+  atomicJson(path.join(root, "workers.json"), {
+    [issue]: {
+      issue, stage: "mono-deliver", transport: "claude-cli", attempt: 1,
+      pid: child.pid, processGroup: child.pid, procStart: start, procStartEpoch: startEpoch,
+      thread_id: threadId, log,
+    },
+  });
+
+  const runner = path.join(root, "stuck-clock.mjs");
+  fs.writeFileSync(runner, `import fs from "node:fs";
+const log = ${JSON.stringify(log)};
+const threadId = ${JSON.stringify(threadId)};
+let clock = ${startWall};
+Date.now = () => clock;
+const append = (event) => {
+  fs.appendFileSync(log, JSON.stringify(event) + "\\n");
+  const at = new Date(clock);
+  fs.utimesSync(log, at, at);
+};
+globalThis.setInterval = scan => {
+  // 30s..59m30s: repeated liveness-only tool_progress pings keep log mtime fresh (ageSec = 0).
+  clock += 30 * 1000;
+  append({ type: "tool_progress", session_id: threadId, tool_use_id: "call-1", elapsed_time_seconds: 30 });
+  scan();
+  clock += 59 * 60 * 1000;
+  append({ type: "tool_progress", session_id: threadId, tool_use_id: "call-1", elapsed_time_seconds: 3570 });
+  scan();
+  console.log("MARK:before-60m");
+
+  // 60m00s: still receiving fresh tool_progress ping -> must emit EVENT:long-command once.
+  clock += 30 * 1000;
+  append({ type: "tool_progress", session_id: threadId, tool_use_id: "call-1", elapsed_time_seconds: 3600 });
+  scan();
+  console.log("MARK:at-60m");
+
+  // 75m00s: further liveness pings must NOT repeat long-command for call-1.
+  clock += 15 * 60 * 1000;
+  append({ type: "tool_progress", session_id: threadId, tool_use_id: "call-1", elapsed_time_seconds: 4500 });
+  scan();
+  console.log("MARK:at-75m");
+
+  // call-1 finishes and call-2 starts in the same turn -> call-2 gets its own 60m window and one alert.
+  clock += 60 * 1000;
+  append({ type: "user", session_id: threadId, message: { content: [{ type: "tool_result", tool_use_id: "call-1", content: "done" }] } });
+  append({ type: "assistant", session_id: threadId, message: { content: [{ type: "tool_use", id: "call-2", name: "Bash", input: { command: "cat > /tmp/y.py" } }] } });
+  scan();
+  clock += 59 * 60 * 1000 + 30 * 1000;
+  append({ type: "tool_progress", session_id: threadId, tool_use_id: "call-2", elapsed_time_seconds: 3570 });
+  scan();
+  console.log("MARK:cmd2-before-60m");
+
+  clock += 30 * 1000;
+  append({ type: "tool_progress", session_id: threadId, tool_use_id: "call-2", elapsed_time_seconds: 3600 });
+  scan();
+  console.log("MARK:cmd2-at-60m");
+
+  clock += 5 * 60 * 1000;
+  append({ type: "tool_progress", session_id: threadId, tool_use_id: "call-2", elapsed_time_seconds: 3900 });
+  scan();
+  console.log("MARK:cmd2-after-60m");
+  process.exit(0);
+};
+await import(${JSON.stringify(pathToFileURL(watchScript).href)});
+`);
+
+  const res = spawnSync(process.execPath, [runner, "--root", root], {
+    cwd: checkout, encoding: "utf8", timeout: 15_000,
+    env: { ...process.env, MONO_POWER_LOG_FILE: powerLog },
+  });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const upTo = mark => res.stdout.slice(0, res.stdout.indexOf(`MARK:${mark}`));
+  const count = (text, re) => (text.match(re) ?? []).length;
+
+  assert.equal(count(upTo("before-60m"), /EVENT:(long-command|deadline|dead)\b/g), 0, res.stdout);
+  assert.equal(count(upTo("at-60m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 1, res.stdout);
+  assert.match(upTo("at-60m"), /идёт команда дольше 60 минут/, res.stdout);
+  assert.equal(count(upTo("at-75m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 1, "must not repeat for the same command:\n" + res.stdout);
+  assert.equal(count(upTo("cmd2-before-60m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 1, "second command starts a fresh 60m clock:\n" + res.stdout);
+  assert.equal(count(upTo("cmd2-at-60m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 2, "second stuck command must emit once:\n" + res.stdout);
+  assert.equal(count(upTo("cmd2-after-60m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 2, "second command must not repeat:\n" + res.stdout);
+  assert.equal(count(res.stdout, /EVENT:(deadline|dead)\b/g), 0, res.stdout);
+  assert.equal(alive(child.pid), true, "watcher must never kill a running worker");
+  assert.equal(readJson(path.join(root, "workers.json"))[issue]?.stopRequested, undefined, "watcher must not stamp stopRequested");
+});
+
+test("MONO-1391: long commands writing real output (Claude, Codex, Antigravity) avoid false long-command alerts", { skip: skipProc }, async t => {
+  const root = makeRoot(t, "mono-1391-output-");
+  const child = spawnDetachedSleeper(t);
+  const start = processStart(child.pid);
+  const startEpoch = processStartEpoch(child.pid);
+  assert.ok(start);
+
+  const powerLog = path.join(root, "no-sleep-pmset.log");
+  fs.writeFileSync(powerLog, "2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n");
+  const startWall = Date.now();
+
+  const claudeLog = path.join(root, "logs", "MONO-1392-mono-deliver-a1.jsonl");
+  const codexLog = path.join(root, "logs", "MONO-1393-mono-deliver-a1.jsonl");
+  const agyLog = path.join(root, "logs", "MONO-1394-mono-deliver-a1.jsonl");
+
+  const writeInitial = (file, events) => {
+    fs.writeFileSync(file, events.map(e => JSON.stringify(e)).join("\n") + "\n");
+    fs.utimesSync(file, new Date(startWall), new Date(startWall));
+  };
+  writeInitial(claudeLog, [
+    { type: "mono.worker-instance", issue: "MONO-1392", attempt: 1, thread_id: "s-claude-out", pid: child.pid, procStart: start },
+    { type: "system", subtype: "init", session_id: "s-claude-out", model: "fixture-model" },
+    { type: "assistant", session_id: "s-claude-out", message: { content: [{ type: "tool_use", id: "bash-out", name: "Bash", input: { command: "node scripts/verify.mjs" } }] } },
+  ]);
+  writeInitial(codexLog, [
+    { type: "thread.started", thread_id: "t-codex-out" },
+    { type: "item.started", item: { type: "command_execution", id: "cmd-out", command: "node scripts/verify.mjs" } },
+  ]);
+  writeInitial(agyLog, [
+    { event: "init", conversation_id: "c-agy-out", init: { model: "gemini-4-neon-high" } },
+    { event: "step_update", step_update: { conversation_id: "c-agy-out", step_index: 2, state: "ACTIVE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { CommandLine: "node scripts/verify.mjs" } } } },
+  ]);
+
+  atomicJson(path.join(root, "workers.json"), {
+    "MONO-1392": { issue: "MONO-1392", stage: "mono-deliver", transport: "claude-cli", attempt: 1, pid: child.pid, processGroup: child.pid, procStart: start, procStartEpoch: startEpoch, thread_id: "s-claude-out", log: claudeLog },
+    "MONO-1393": { issue: "MONO-1393", stage: "mono-deliver", transport: "codex-cli", attempt: 1, pid: child.pid, processGroup: child.pid, procStart: start, procStartEpoch: startEpoch, thread_id: "t-codex-out", log: codexLog },
+    "MONO-1394": { issue: "MONO-1394", stage: "mono-deliver", transport: "agy-cli", attempt: 1, pid: child.pid, processGroup: child.pid, procStart: start, procStartEpoch: startEpoch, thread_id: "c-agy-out", log: agyLog, logOffset: 0 },
+  });
+
+  const runner = path.join(root, "output-clock.mjs");
+  fs.writeFileSync(runner, `import fs from "node:fs";
+const claudeLog = ${JSON.stringify(claudeLog)};
+const codexLog = ${JSON.stringify(codexLog)};
+const agyLog = ${JSON.stringify(agyLog)};
+let clock = ${startWall};
+Date.now = () => clock;
+const append = (file, event) => {
+  fs.appendFileSync(file, JSON.stringify(event) + "\\n");
+  const at = new Date(clock);
+  fs.utimesSync(file, at, at);
+};
+globalThis.setInterval = scan => {
+  // Minute 35: real output across all 3 transports.
+  clock += 35 * 60 * 1000;
+  append(claudeLog, { type: "tool_progress", session_id: "s-claude-out", tool_use_id: "bash-out", elapsed_time_seconds: 2100, text: "passed shard 1\\n" });
+  append(codexLog, { type: "item.updated", item: { type: "command_execution", id: "cmd-out", aggregated_output: "passed shard 1\\n" } });
+  append(agyLog, { event: "step_update", step_update: { conversation_id: "c-agy-out", step_index: 2, state: "ACTIVE", step_type: "tool", tool_name: "run_command", tool_info: { output: "passed shard 1\\n" } } });
+  scan();
+
+  // Minute 65 (past 60m wall-clock, only 30m since real output): Claude gets liveness ping, Codex/Agy are quiet -> NO false alerts!
+  clock += 30 * 60 * 1000;
+  append(claudeLog, { type: "tool_progress", session_id: "s-claude-out", tool_use_id: "bash-out", elapsed_time_seconds: 3900 });
+  scan();
+  console.log("MARK:at-65m-with-output");
+
+  // Minute 70: more real output across all 3 transports -> still NO false alerts!
+  clock += 5 * 60 * 1000;
+  append(claudeLog, { type: "tool_progress", session_id: "s-claude-out", tool_use_id: "bash-out", elapsed_time_seconds: 4200, text: "passed shard 2\\n" });
+  append(codexLog, { type: "item.updated", item: { type: "command_execution", id: "cmd-out", aggregated_output: "passed shard 1\\npassed shard 2\\n" } });
+  append(agyLog, { event: "step_update", step_update: { conversation_id: "c-agy-out", step_index: 2, state: "ACTIVE", step_type: "tool", tool_name: "run_command", tool_info: { output: "passed shard 1\\npassed shard 2\\n" } } });
+  scan();
+  console.log("MARK:at-70m-still-writing");
+
+  // Minute 130 (60m after last real output at minute 70, with only a liveness ping on Claude): NOW all 3 fire once.
+  clock += 60 * 60 * 1000;
+  append(claudeLog, { type: "tool_progress", session_id: "s-claude-out", tool_use_id: "bash-out", elapsed_time_seconds: 7800 });
+  scan();
+  console.log("MARK:at-130m-hung-after-output");
+  process.exit(0);
+};
+await import(${JSON.stringify(pathToFileURL(watchScript).href)});
+`);
+
+  const res = spawnSync(process.execPath, [runner, "--root", root], {
+    cwd: checkout, encoding: "utf8", timeout: 15_000,
+    env: { ...process.env, MONO_POWER_LOG_FILE: powerLog },
+  });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const upTo = mark => res.stdout.slice(0, res.stdout.indexOf(`MARK:${mark}`));
+  const after = mark => res.stdout.slice(res.stdout.indexOf(`MARK:${mark}`));
+  const count = (text, re) => (text.match(re) ?? []).length;
+
+  assert.equal(count(upTo("at-65m-with-output"), /EVENT:(long-command|deadline|dead)\b/g), 0, "must not false-alarm at 65m when real output happened at 35m:\n" + res.stdout);
+  assert.equal(count(upTo("at-70m-still-writing"), /EVENT:(long-command|deadline|dead)\b/g), 0, res.stdout);
+  for (const key of ["MONO-1392", "MONO-1393", "MONO-1394"]) {
+    assert.equal(count(after("at-70m-still-writing"), new RegExp(`EVENT:long-command ${key}\\b`, "g")), 1, `expected one long-command for ${key} after 60m without real output:\n` + res.stdout);
+  }
+  assert.equal(alive(child.pid), true, "watcher must never kill live workers");
+});

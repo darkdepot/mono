@@ -357,12 +357,36 @@ function isJsonEventLine(line) {
   return parseJsonEventLine(line) !== null;
 }
 
+function hasNonEmptyOutput(value) {
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) {
+    return value.some(item => hasNonEmptyOutput(
+      item && typeof item === "object" ? (item.text ?? item.content ?? item.output) : item
+    ));
+  }
+  return false;
+}
+
+function isToolProgressHeartbeat(event) {
+  if (event?.type !== "tool_progress") return false;
+  return !["text", "output", "stdout", "stderr", "content", "delta"].some(key => hasNonEmptyOutput(event[key]));
+}
+
+function hasGrowingOutput(state, key, value) {
+  if (typeof value !== "string" || value.trim().length === 0) return false;
+  const prev = state.commandOutputLengths.get(key) ?? 0;
+  if (value.length <= prev) return false;
+  state.commandOutputLengths.set(key, value.length);
+  return true;
+}
+
 function isNonProgressEvent(event) {
   if (!event || typeof event !== "object") return true;
   const type = event.type;
   if (type === "error" || type === "turn.failed" || type === "reconnect" || type === "retry" || type === "heartbeat") return true;
   if (type === "mono.launch" || type === "mono.worker-instance") return true;
   if (type === "system" && event.subtype !== "init") return true;
+  if (isToolProgressHeartbeat(event)) return true;
   if (event.reconnecting === true || event.retry === true) return true;
   return false;
 }
@@ -423,6 +447,7 @@ function inspectLog(filePath, transport) {
       progressCount: 0,
       hasNonProgressTail: false,
       lastProgressEventMs: null,
+      commandOutputCount: 0,
     };
   }
   try {
@@ -446,7 +471,10 @@ function inspectLog(filePath, transport) {
         hasJsonEvent: false,
         hasThreadStarted: false,
         commands: new Set(),
-        commandRun: {},
+        commandEpoch: 0,
+        commandOutputCounts: new Map(),
+        commandOutputLengths: new Map(),
+        sessionId: null,
         turnOutcome: null,
         progressCount: 0,
         hasNonProgressTail: false,
@@ -509,11 +537,85 @@ function inspectLog(filePath, transport) {
         if (transport.transport === "codex-cli") {
           if (event?.type === "thread.started") {
             state.commands.clear();
-            state.commandRun = {};
+            state.commandOutputCounts.clear();
+            state.commandOutputLengths.clear();
+            state.commandEpoch += 1;
           }
           if (event?.type === "item.started" && event.item?.type === "command_execution" &&
-              state.hasThreadStarted && typeof event.item.id === "string" && event.item.id) state.commands.add(event.item.id);
-          if (event?.type === "item.completed") state.commands.delete(event.item?.id);
+              state.hasThreadStarted && typeof event.item.id === "string" && event.item.id) {
+            state.commands.add(event.item.id);
+          }
+          if (event?.type === "item.updated" && event.item?.type === "command_execution" &&
+              typeof event.item.id === "string" && state.commands.has(event.item.id)) {
+            const grew = hasGrowingOutput(state, event.item.id, event.item.aggregated_output) ||
+              ["delta", "text", "output", "stdout", "stderr", "content"].some(k => hasNonEmptyOutput(event.item[k]));
+            if (grew) state.commandOutputCounts.set(event.item.id, (state.commandOutputCounts.get(event.item.id) ?? 0) + 1);
+          }
+          if (event?.type === "item.completed") {
+            state.commands.delete(event.item?.id);
+            state.commandOutputCounts.delete(event.item?.id);
+            state.commandOutputLengths.delete(event.item?.id);
+          }
+        } else if (transport.transport === "claude-cli") {
+          if (event?.type === "mono.worker-instance") {
+            state.sessionId = event.thread_id ?? null;
+            state.commands.clear();
+            state.commandOutputCounts.clear();
+            state.commandOutputLengths.clear();
+          } else if (!event?.session_id || !state.sessionId || event.session_id === state.sessionId) {
+            if (event?.type === "result" || (event?.type === "system" && event.subtype === "init")) {
+              if (event.type === "system" && event.session_id && !state.sessionId) state.sessionId = event.session_id;
+              state.commands.clear();
+              state.commandOutputCounts.clear();
+              state.commandOutputLengths.clear();
+            } else if (event?.type === "system" && event.subtype === "permission_denied") {
+              if (event.tool_use_id) {
+                state.commands.delete(event.tool_use_id);
+                state.commandOutputCounts.delete(event.tool_use_id);
+              } else {
+                state.commands.clear();
+                state.commandOutputCounts.clear();
+              }
+            } else if (event?.type === "tool_progress" && !isToolProgressHeartbeat(event)) {
+              const id = typeof event.tool_use_id === "string" && event.tool_use_id ? event.tool_use_id : "*";
+              state.commandOutputCounts.set(id, (state.commandOutputCounts.get(id) ?? 0) + 1);
+            }
+            for (const item of event?.message?.content ?? []) {
+              if (item.type === "tool_result") {
+                state.commands.delete(item.tool_use_id);
+                state.commandOutputCounts.delete(item.tool_use_id);
+              }
+              if (event?.type === "assistant" && (!state.sessionId || event.session_id === state.sessionId) &&
+                  item.type === "tool_use" && item.name === "Bash" && typeof item.id === "string" && item.id) {
+                state.commands.add(item.id);
+              }
+            }
+          }
+        } else if (transport.transport === "agy-cli") {
+          if (event?.event === "init") {
+            state.sessionId = typeof event.conversation_id === "string" ? event.conversation_id : null;
+            state.commands.clear();
+            state.commandOutputCounts.clear();
+            state.commandOutputLengths.clear();
+          } else if (event?.event === "result" && (!state.sessionId || event.result?.conversation_id === state.sessionId)) {
+            state.commands.clear();
+            state.commandOutputCounts.clear();
+            state.commandOutputLengths.clear();
+          } else if (event?.event === "step_update") {
+            const update = event.step_update;
+            if ((!state.sessionId || update?.conversation_id === state.sessionId) && update?.step_type === "tool") {
+              const id = String(update.step_index ?? "");
+              if (id && update.state === "ACTIVE" && update.tool_name === "run_command") {
+                state.commands.add(id);
+                const grew = hasGrowingOutput(state, id, update.tool_info?.output) || hasNonEmptyOutput(update.text_delta);
+                if (grew) state.commandOutputCounts.set(id, (state.commandOutputCounts.get(id) ?? 0) + 1);
+              } else if (id && update.state !== "ACTIVE") {
+                state.commands.delete(id);
+                state.commandOutputCounts.delete(id);
+                state.commandOutputLengths.delete(id);
+              }
+            }
+          }
         }
         state.pending = "";
         state.pendingOverflow = false;
@@ -542,6 +644,11 @@ function inspectLog(filePath, transport) {
       effectiveTurnOutcome = probe.turnOutcome;
     }
 
+    const activeCommandId = state.commands.size ? state.commands.values().next().value : null;
+    const commandOutputCount = activeCommandId !== null
+      ? (state.commandOutputCounts.get(activeCommandId) ?? 0) + (state.commandOutputCounts.get("*") ?? 0)
+      : 0;
+
     return {
       firstLine:
         state.firstLine ??
@@ -551,8 +658,9 @@ function inspectLog(filePath, transport) {
       hasCompleteLine: state.completeLineCount > 0,
       hasTrailingPartial: state.pendingOverflow || state.pending.length > 0,
       caughtUp: state.offset >= stat.size,
-      commandRun: state.offset >= stat.size && state.commands.size
-        ? state.commandRun : null,
+      commandRun: transport.transport === "codex-cli" && state.offset >= stat.size && activeCommandId !== null
+        ? `${state.commandEpoch}:${activeCommandId}` : null,
+      commandOutputCount,
       scanComplete:
         state.hasThreadStarted || state.offset >= stat.size,
       turnOutcome: state.offset >= stat.size ? effectiveTurnOutcome : null,
@@ -887,8 +995,22 @@ function checkLog(log, report, registry, nowMs, phasePending = false, latestPhas
     commandObservations.delete(log.filePath);
     command = null;
   } else if (commandRun && (!command || command.run !== commandRun || command.pid !== registryEntry.pid || command.procStart !== registryEntry.procStart)) {
-    command = { run: commandRun, pid: registryEntry.pid, procStart: registryEntry.procStart, since: nowMs };
+    command = {
+      run: commandRun,
+      pid: registryEntry.pid,
+      procStart: registryEntry.procStart,
+      since: nowMs,
+      outputCount: inspection.caughtUp !== false ? inspection.commandOutputCount : null,
+    };
     commandObservations.set(log.filePath, command);
+  } else if (command && inspection.caughtUp !== false) {
+    if (command.outputCount === null || inspection.commandOutputCount < command.outputCount) {
+      command.outputCount = inspection.commandOutputCount;
+    } else if (inspection.commandOutputCount > command.outputCount) {
+      command.outputCount = inspection.commandOutputCount;
+      command.since = nowMs;
+      command.expiredEmitted = false;
+    }
   }
   let progressObs = progressObservations.get(log.filePath);
   if (pidState !== "alive") {
@@ -980,6 +1102,27 @@ function checkLog(log, report, registry, nowMs, phasePending = false, latestPhas
       return;
     }
   }
+  const ordinaryCommand = !phasePending && !hasFreshReport && !decisionWait ? command : null;
+  if (ordinaryCommand && inspection.caughtUp === false && pidState === "alive") {
+    oneShotNeedsRescan = true;
+    return;
+  }
+  if (ordinaryCommand && nowMs - ordinaryCommand.since >= commandLimitMs &&
+      awakeWindow(ordinaryCommand.since, nowMs, getPower(ordinaryCommand.since)).ms >= commandLimitMs) {
+    if (!ordinaryCommand.expiredEmitted) {
+      ordinaryCommand.expiredEmitted = true;
+      const runKey = typeof ordinaryCommand.run === "string" ? `:${ordinaryCommand.run}` : "";
+      emitEvent(
+        "long-command",
+        log.issue,
+        `log ${log.name} last event ${ageSec}s ago (stall threshold ${args.stallSec}s); идёт команда дольше 60 минут`,
+        `long-command:${log.name}:${ordinaryCommand.pid}:${ordinaryCommand.procStart ?? ""}${runKey}:${ordinaryCommand.outputCount ?? 0}`,
+        nowMs,
+        Infinity
+      );
+    }
+    return;
+  }
   if (ageSec < args.stallSec) {
     emittedAt.delete(`deadline:${log.name}`);
     emittedAt.delete(`stall:${log.name}`);
@@ -994,22 +1137,7 @@ function checkLog(log, report, registry, nowMs, phasePending = false, latestPhas
     oneShotNeedsRescan = true;
     return;
   }
-  const ordinaryCommand = !phasePending ? command : null;
-  if (ordinaryCommand) {
-    if (nowMs - command.since < commandLimitMs) return;
-    if (awakeWindow(command.since, nowMs, getPower(command.since)).ms < commandLimitMs) return;
-    if (ordinaryCommand.expiredEmitted) return;
-    ordinaryCommand.expiredEmitted = true;
-    emitEvent(
-      "long-command",
-      log.issue,
-      `log ${log.name} last event ${ageSec}s ago (stall threshold ${args.stallSec}s); идёт команда дольше 60 минут`,
-      `long-command:${log.name}:${command.pid}:${command.procStart ?? ""}`,
-      nowMs,
-      Infinity
-    );
-    return;
-  }
+  if (ordinaryCommand) return;
 
   if (pidState === "dead" || (pidState !== "alive" && ageSec >= args.stallSec * 2)) {
     // MONO-847 (U1): a cleanly finished turn is not a crash; emit EVENT:dead only without

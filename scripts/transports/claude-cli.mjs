@@ -134,7 +134,9 @@ function currentState(entry) {
 
 function runningCommandState(entry) {
   const state = currentState(entry);
-  return state?.calls.size ? state.instance : null;
+  if (!state?.calls.size) return null;
+  const firstCallId = state.calls.keys().next().value;
+  return `${entry.thread_id}:${state.instance.pid}:${state.instance.procStart}:${firstCallId}`;
 }
 
 function waitingPhase(entry, roundFile) {
