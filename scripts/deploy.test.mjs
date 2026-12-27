@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected, validateDeployConfig, ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { composeBody, collectRemarks, requestRemark } from './ship-pr.mjs';
-import { digest, readJson } from './runtime.mjs';
+import { digest, readJson, withLock } from './runtime.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { prepareQa } from './orchestrator/qa.mjs';
@@ -5673,5 +5673,89 @@ test('MONO-1360 review 2: command repair with descendant N skips install, proves
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && ['install', 'restore'].includes(c[1])).length, 0);
     assert.equal(f.read().local.processCommit, N);
     assert.equal(fs.existsSync(f.rbFile()), true);
+  }
+});
+
+test('MONO-1373: deploy.lock refuses dead, live and unreadable holders without removing lock and explains recovery', async t => {
+  const f = fixture(t, [commandTarget]);
+  await f.call('merge');
+  const lock = path.join(f.root, 'deploy.lock');
+  await withLock(lock, () => { assert.equal(readJson(lock).hostname, os.hostname()); });
+
+  // 1. Dead holder: refuses, keeps lock intact, reports path, pid, time, host, dead status and next steps.
+  const deadHolder = { pid: 999999999, hostname: 'box.local', createdAt: '2026-12-27T10:00:00.000Z', lockId: 'dead-holder' };
+  atomicJson(lock, deadHolder);
+  await assert.rejects(f.call('local'), err => {
+    assert.equal(err.code, 'ELOCKED');
+    assert.ok(err.message.includes(`operation locked: ${lock};`));
+    assert.ok(err.message.includes('pid 999999999'));
+    assert.ok(err.message.includes('2026-12-27T10:00:00.000Z'));
+    assert.ok(err.message.includes('box.local'));
+    assert.ok(err.message.includes('процесса с этим pid на этой машине нет'));
+    assert.ok(err.message.includes('дочерняя'));
+    assert.ok(err.message.includes(`удали ${lock} и повтори ту же команду`));
+    return true;
+  });
+  assert.deepEqual(readJson(lock), deadHolder);
+
+  // 2. Live holder: refuses, keeps lock intact, reports live pid on this machine and wait guidance.
+  const liveHolder = { pid: process.pid, hostname: os.hostname(), createdAt: '2026-12-27T10:05:00.000Z', lockId: 'live-holder' };
+  atomicJson(lock, liveHolder);
+  await assert.rejects(f.call('local'), err => {
+    assert.equal(err.code, 'ELOCKED');
+    assert.ok(err.message.includes(`pid ${process.pid}`));
+    assert.ok(err.message.includes('2026-12-27T10:05:00.000Z'));
+    assert.ok(err.message.includes(os.hostname()));
+    assert.ok(err.message.includes('процесс с этим pid на этой машине жив'));
+    assert.ok(err.message.includes('дочерняя'));
+    assert.ok(err.message.includes(`удали ${lock} и повтори ту же команду`));
+    return true;
+  });
+  assert.deepEqual(readJson(lock), liveHolder);
+
+  // 3. Unreadable / corrupt lock: refuses, keeps lock intact, explains manual check and removal.
+  fs.writeFileSync(lock, '{broken');
+  await assert.rejects(f.call('local'), err => {
+    assert.equal(err.code, 'ELOCKED');
+    assert.ok(err.message.includes('не удалось прочитать замок'));
+    assert.ok(err.message.includes('дочерняя'));
+    assert.ok(err.message.includes(`удали ${lock} и повтори ту же команду`));
+    return true;
+  });
+  assert.equal(fs.readFileSync(lock, 'utf8'), '{broken');
+
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    fs.chmodSync(lock, 0o000);
+    t.after(() => { try { fs.chmodSync(lock, 0o600); } catch {} });
+    await assert.rejects(f.call('local'), /operation locked:.*не удалось прочитать замок/);
+    fs.chmodSync(lock, 0o600);
+    assert.equal(fs.readFileSync(lock, 'utf8'), '{broken');
+  }
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0);
+});
+
+test('MONO-1373: after interrupted install and manual deploy.lock removal, retry proves already-released version without second install', async t => {
+  for (const kind of ['command', 'local']) {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    // Simulate crash mid-install after version already came out and deploy.lock was left on disk.
+    const key = digest(target).slice(0, 16);
+    f.editRun(r => {
+      r.targets[0].baseline = { copyCommit: OLD, processCommit: OLD, startedAt: T - 10000, installing: false, restoring: false, id: OLD };
+      r.intents[`${key}:install`] = { action: 'install', target: M, at: T };
+    });
+    f.mutate(s => { s.local = { copyCommit: M, processCommit: M, startedAt: T + 1000, installing: false, restoring: false }; });
+    const lock = path.join(f.root, 'deploy.lock');
+    atomicJson(lock, { pid: 999999999, hostname: os.hostname(), createdAt: '2026-12-27T10:00:00.000Z', lockId: `interrupted-${kind}` });
+
+    await assert.rejects(f.call('local'), /operation locked:.*процесса с этим pid на этой машине нет/);
+    assert.equal(fs.existsSync(lock), true, `${kind}: lock must remain until removed manually`);
+
+    fs.unlinkSync(lock);
+    const out = await f.call('local');
+    assert.equal(out.state, 'proven', `${kind}: retry must prove already-released version`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 0, `${kind}: must not run install a second time`);
+    assert.equal(fs.existsSync(lock), false);
   }
 });

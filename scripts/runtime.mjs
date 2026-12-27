@@ -1390,8 +1390,10 @@ export function tryDescriptorLock(fd, { exclusive = false, label = "file lock" }
 export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined } = {}) {
   durableDirectory(path.dirname(file));
   const processGroup = processGroupOf(process.pid);
+  const hostname = (() => { try { return os.hostname().trim(); } catch { return ""; } })();
   const holder = {
     pid: process.pid,
+    ...(hostname ? { hostname } : {}),
     procStart: processStart(process.pid),
     procStartEpoch: processStartEpoch(process.pid),
     processGroup,
