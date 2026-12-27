@@ -306,18 +306,53 @@ export function isChatGptOrCodexProcess(command) {
     /(?:^|[\s/])ChatGPT(?:\s|$)/.test(text);
 }
 
+const SEMVER_TAG_PATTERN = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+export function compareSemver(leftTag, rightTag) {
+  const left = SEMVER_TAG_PATTERN.exec(leftTag ?? ''), right = SEMVER_TAG_PATTERN.exec(rightTag ?? '');
+  if (!left || !right) return null;
+  for (let i = 1; i <= 3; i++) {
+    const a = BigInt(left[i]), b = BigInt(right[i]);
+    if (a !== b) return a < b ? -1 : 1;
+  }
+  if (!left[4] && !right[4]) return 0;
+  if (!left[4] || !right[4]) return left[4] ? -1 : 1;
+  const a = left[4].split('.'), b = right[4].split('.');
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const numA = /^\d+$/.test(a[i]), numB = /^\d+$/.test(b[i]);
+    if (numA && numB) {
+      const va = BigInt(a[i]), vb = BigInt(b[i]);
+      if (va !== vb) return va < vb ? -1 : 1;
+    } else if (numA !== numB) return numA ? -1 : 1;
+    else if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+}
+
+function compareCachedVersion(left, right) {
+  const toTag = value => {
+    const text = String(value ?? '').trim();
+    return text.startsWith('v') ? text : `v${text}`;
+  };
+  const cmp = compareSemver(toTag(left), toTag(right));
+  if (cmp !== null) return cmp;
+  const leftValid = compareSemver(toTag(left), toTag(left)) !== null;
+  const rightValid = compareSemver(toTag(right), toTag(right)) !== null;
+  if (leftValid !== rightValid) return leftValid ? 1 : -1;
+  return String(left).localeCompare(String(right));
+}
+
 // Read-only local inspection of Codex config ref and version cache without invoking `codex plugin list`.
 export function inspectCodexLocalState(codexHome) {
   const place = path.resolve(codexHome);
   let ref = null;
   try { ref = codexRef({ place }); } catch { ref = null; }
   const cacheRoot = path.join(place, 'plugins/cache/mono-marketplace/mono');
-  const cachedVersions = [];
-  const cachePaths = [];
+  const cached = [];
   try {
     const info = fs.lstatSync(cacheRoot, { throwIfNoEntry: false });
     if (info?.isDirectory()) {
-      for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      for (const entry of fs.readdirSync(cacheRoot, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const dir = path.join(cacheRoot, entry.name);
         let version = entry.name;
@@ -328,11 +363,13 @@ export function inspectCodexLocalState(codexHome) {
             if (text) version = text;
           }
         } catch { /* fallback to directory name */ }
-        cachedVersions.push(version);
-        cachePaths.push(dir);
+        cached.push({ version, dir });
       }
+      cached.sort((a, b) => compareCachedVersion(a.version, b.version) || a.dir.localeCompare(b.dir));
     }
   } catch { /* cache directory absent or unreadable */ }
+  const cachedVersions = cached.map(item => item.version);
+  const cachePaths = cached.map(item => item.dir);
   const refVersion = typeof ref === 'string' && ref.startsWith('v') ? ref.slice(1) : null;
   const activeVersion = (refVersion && cachedVersions.includes(refVersion))
     ? refVersion

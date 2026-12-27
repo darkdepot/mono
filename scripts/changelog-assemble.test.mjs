@@ -240,3 +240,47 @@ test("landing U4: non-release heading inside an Unreleased fragment never ends t
   assert.equal(ok.status, 0, ok.stderr);
   assert.match(fs.readFileSync(f.target, "utf8"), /## \[Unreleased\]\n\n<!-- fragment: MONO-1118 sha256:[a-f0-9]{64} -->\n- Reopened MONO-1118\./);
 });
+
+test("landing U4: plain-language summary before first fragment survives assemble and --issues", t => {
+  const f = fixture(t);
+  for (const name of fs.readdirSync(path.join(f.root, "changelog.d"))) fs.unlinkSync(path.join(f.root, "changelog.d", name));
+  fs.writeFileSync(
+    f.target,
+    [
+      "# Changelog",
+      "",
+      "## [Unreleased]",
+      "",
+      "- Короткий итог в черновике выпуска.",
+      "",
+      `<!-- fragment: MONO-10 sha256:${"b".repeat(64)} -->`,
+      "- Запись MONO-10.",
+      "",
+      "## [0.101.0] - 2026-12-28",
+      "",
+      "- Краткий список простыми словами для 0.101.0.",
+      "- Ещё один пункт для 0.101.0.",
+      "",
+      `<!-- fragment: MONO-1372 sha256:${"a".repeat(64)} -->`,
+      "- Полная запись MONO-1372.",
+      "",
+      `<!-- fragment: MONO-1374 sha256:${"c".repeat(64)} -->`,
+      "- Полная запись MONO-1374.",
+      "",
+    ].join("\n"),
+  );
+  fs.writeFileSync(path.join(f.root, "changelog.d/MONO-11.md"), "- Новая запись MONO-11.\n");
+
+  const assembled = f.run();
+  assert.equal(assembled.status, 0, assembled.stderr);
+  const out = fs.readFileSync(f.target, "utf8");
+  const summaryIdx = out.indexOf("- Короткий итог в черновике выпуска.");
+  const newFragIdx = out.indexOf("<!-- fragment: MONO-11 ");
+  const oldFragIdx = out.indexOf("<!-- fragment: MONO-10 ");
+  assert.ok(summaryIdx > 0 && newFragIdx > summaryIdx && oldFragIdx > newFragIdx, out);
+  assert.ok(out.includes("- Краткий список простыми словами для 0.101.0.\n- Ещё один пункт для 0.101.0.\n"), out);
+
+  const issues = f.run(["--issues", "0.101.0"]);
+  assert.equal(issues.status, 0, issues.stderr);
+  assert.deepEqual(JSON.parse(issues.stdout), { version: "0.101.0", issues: ["MONO-1372", "MONO-1374"] });
+});

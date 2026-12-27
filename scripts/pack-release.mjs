@@ -12,6 +12,9 @@ import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
 import { enqueueReleaseUpdate } from "./linear-sync.mjs";
 import { extractIssueKey } from "./speed-report.mjs";
+import { compareSemver } from "./pack-catalog.mjs";
+
+export { compareSemver };
 
 export const RELEASE_VERIFICATION_CONTEXT = "mono/release-verification";
 export const RELEASE_VERIFICATION_DIR = "landing/release-verification";
@@ -92,27 +95,6 @@ export function resolveTree(repo, commit, env = process.env) {
   const tree = git(repo, ["rev-parse", "--verify", "--end-of-options", `${commit}^{tree}`], env);
   if (!TREE_PATTERN.test(tree)) throw new Error(`invalid tree for ${commit}: ${tree}`);
   return tree;
-}
-
-export function compareSemver(leftTag, rightTag) {
-  const left = TAG_PATTERN.exec(leftTag ?? ""), right = TAG_PATTERN.exec(rightTag ?? "");
-  if (!left || !right) return null;
-  for (let i = 1; i <= 3; i++) {
-    const a = BigInt(left[i]), b = BigInt(right[i]);
-    if (a !== b) return a < b ? -1 : 1;
-  }
-  if (!left[4] && !right[4]) return 0;
-  if (!left[4] || !right[4]) return left[4] ? -1 : 1;
-  const a = left[4].split("."), b = right[4].split(".");
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    const numA = /^\d+$/.test(a[i]), numB = /^\d+$/.test(b[i]);
-    if (numA && numB) {
-      const va = BigInt(a[i]), vb = BigInt(b[i]);
-      if (va !== vb) return va < vb ? -1 : 1;
-    } else if (numA !== numB) return numA ? -1 : 1;
-    else if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-  }
-  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
 }
 
 export function parseGithubRepo(repo, { env = process.env, githubRepo } = {}) {

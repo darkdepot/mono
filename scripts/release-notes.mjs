@@ -120,15 +120,30 @@ export function extractReleaseNotes(changelog, version) {
   if (!lines.some((line, index) => index > start && index < end && !definitions.has(index) && !isFragment(line, index) && line.trim())) {
     throw new Error(`empty changelog section: ${version}`);
   }
-  const kept = [];
+  const cleanRows = (from, to) => {
+    const rows = [];
+    for (let row = from; row < to; row++) {
+      if (versionDefinitions.has(row) || isFragment(lines[row], row)) continue;
+      const isBlank = !code[row] && !lines[row].trim();
+      if (isBlank && rows.length && !rows.at(-1).inCode && !rows.at(-1).line.trim()) continue;
+      rows.push({ line: lines[row], inCode: code[row], isDef: definitions.has(row) });
+    }
+    while (rows.length && !rows[0].inCode && !rows[0].line.trim()) rows.shift();
+    while (rows.length && !rows.at(-1).inCode && !rows.at(-1).line.trim()) rows.pop();
+    return rows;
+  };
+  let firstFragment = -1;
   for (let row = start + 1; row < end; row++) {
-    if (versionDefinitions.has(row) || isFragment(lines[row], row)) continue;
-    const isBlank = !code[row] && !lines[row].trim();
-    if (isBlank && kept.length && !kept.at(-1).inCode && !kept.at(-1).line.trim()) continue;
-    kept.push({ line: lines[row], inCode: code[row], isDef: definitions.has(row) });
+    if (isFragment(lines[row], row)) { firstFragment = row; break; }
   }
-  while (kept.length && !kept[0].inCode && !kept[0].line.trim()) kept.shift();
-  while (kept.length && !kept.at(-1).inCode && !kept.at(-1).line.trim()) kept.pop();
+  if (firstFragment >= 0) {
+    const manual = cleanRows(start + 1, firstFragment);
+    const details = cleanRows(firstFragment + 1, end);
+    if (collectBullets(manual).length && details.some(row => !row.isDef)) {
+      return `## Коротко\n\n${manual.map(row => row.line).join("\n")}\n\n## Полный список\n\n${details.map(row => row.line).join("\n")}\n`;
+    }
+  }
+  const kept = cleanRows(start + 1, end);
   const fullBody = kept.map(row => row.line).join("\n");
   const bullets = collectBullets(kept);
   if (!bullets.length) return fullBody + "\n";

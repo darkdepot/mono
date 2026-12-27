@@ -1402,3 +1402,28 @@ test('MONO-1328: status detects dead preparing publisher by full process identit
   assert.equal(done.state, 'active');
   assert.equal(readBackgroundUpdateStatus(f.root, enq.requestId).state, 'active');
 });
+
+test('MONO-1374: inspectCodexLocalState selects highest semver across 3-digit versions without ref', t => {
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-codex-semver-'));
+  t.after(() => fs.rmSync(codexHome, { recursive: true, force: true }));
+  const cacheRoot = path.join(codexHome, 'plugins/cache/mono-marketplace/mono');
+  for (const version of ['0.98.1', '0.99.0', '0.100.0', '0.100.0-rc.1']) {
+    const dir = path.join(cacheRoot, version);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'VERSION'), `${version}\n`);
+  }
+
+  const withoutRef = inspectCodexLocalState(codexHome);
+  assert.equal(withoutRef.ref, null);
+  assert.deepEqual(withoutRef.cachedVersions, ['0.98.1', '0.99.0', '0.100.0-rc.1', '0.100.0']);
+  assert.equal(withoutRef.activeVersion, '0.100.0');
+
+  // Explicit config ref still pins activeVersion when present in cache.
+  fs.writeFileSync(
+    path.join(codexHome, 'config.toml'),
+    '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v0.99.0"\n',
+  );
+  const withRef = inspectCodexLocalState(codexHome);
+  assert.equal(withRef.ref, 'v0.99.0');
+  assert.equal(withRef.activeVersion, '0.99.0');
+});
