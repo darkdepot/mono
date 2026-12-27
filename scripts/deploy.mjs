@@ -54,11 +54,24 @@ const stamp = value => typeof value === 'number' ? value : Date.parse(value);
 const url = value => `https://${String(value).replace(/^https:\/\//, '').replace(/\/$/, '')}`;
 const commit = deployment => deployment?.meta?.githubCommitSha ?? deployment?.gitSource?.sha;
 const ready = deployment => deployment?.target === 'production' && deployment.readyState === 'READY';
-const cli = (command, args, options = {}) => String(execFileSync(command, args, { encoding: 'utf8', timeout: 120_000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options }) ?? '').trim();
-const vercel = args => { try { return cli('vercel', args); } catch (error) { // Logout and timeouts get an actionable reason; the Stop stays.
-  throw /ETIMEDOUT|not logged in|No existing credentials|\b40[13]\b/i.test(`${error.code} ${error.stderr}`) ? new Error('Vercel CLI не вошёл в аккаунт или не отвечает: войди (`vercel login`) и повтори') : error; } };
-const gh = (...args) => JSON.parse(cli('gh', ['api', ...args]));
-const pages = endpoint => gh('--paginate', '--slurp', endpoint).flat();
+const CLI_TIMEOUT_MS = 120_000;
+const LOCAL_ACTION_TIMEOUT_MS = 600_000;
+const formatDuration = ms => {
+  const safe = Math.max(0, Math.round(ms));
+  if (safe < 1_000) return `${safe} мс`;
+  if (safe < 10_000) return `${(safe / 1_000).toFixed(1).replace(/\.0$/, '')} с`;
+  return `${Math.round(safe / 1_000)} с`;
+};
+const makeCli = (defaultTimeout = CLI_TIMEOUT_MS) => {
+  const cli = (command, args, options = {}) => String(execFileSync(command, args, { encoding: 'utf8', timeout: defaultTimeout, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options }) ?? '').trim();
+  const vercel = args => { try { return cli('vercel', args); } catch (error) { // Logout and timeouts get an actionable reason; the Stop stays.
+    throw /ETIMEDOUT|not logged in|No existing credentials|\b40[13]\b/i.test(`${error.code} ${error.stderr}`) ? new Error('Vercel CLI не вошёл в аккаунт или не отвечает: войди (`vercel login`) и повтори') : error; } };
+  const gh = (...args) => JSON.parse(cli('gh', ['api', ...args]));
+  const pages = endpoint => gh('--paginate', '--slurp', endpoint).flat();
+  return { cli, vercel, gh, pages };
+};
+const defaultClients = makeCli();
+const gh = defaultClients.gh;
 const save = (file, value) => {
   const data = JSON.parse(JSON.stringify(value));
   atomicJson(file, data); need(canonical(readJson(file)) === canonical(data), 'state read-back failed');
@@ -312,7 +325,7 @@ const pollDelay = attempt => POLL_BACKOFF_MS[Math.min(attempt, POLL_BACKOFF_MS.l
 
 // An interrupted action is never replayed merely because its result is absent.
 // The adapter must positively establish non-execution; unknown waits then stops.
-export async function performIntent({ state, key, action, target, persist, observe, execute, withExecution = run => run(), now, sleep, deadline }) {
+export async function performIntent({ state, key, action, target, persist, observe, execute, withExecution = run => run(), now, sleep, deadline, postObserveMs = 0 }) {
   let intent = state.intents[key];
   if (intent?.result) return intent.result;
   if (intent) {
@@ -330,7 +343,7 @@ export async function performIntent({ state, key, action, target, persist, obser
       await sleep(Math.min(pollDelay(attempt), deadline - now()));
     }
   }
-  let issued = false;
+  let issued = false, timedOut = false;
   try {
     await withExecution(() => {
       if (intent) {
@@ -346,7 +359,9 @@ export async function performIntent({ state, key, action, target, persist, obser
   } catch (error) {
     if (!issued) throw error;
     intent.error = error.message; persist();
+    timedOut = error.code === 'ETIMEDOUT';
   }
+  const observeDeadline = !intent.error && postObserveMs > 0 ? Math.max(deadline, now() + postObserveMs) : deadline;
   for (let attempt = 0; ; attempt++) {
     const fact = await observe(intent);
     if (fact.state === 'occurred') { intent.result = fact.value; persist(); return intent.result; }
@@ -354,12 +369,13 @@ export async function performIntent({ state, key, action, target, persist, obser
       if (fact.mark) { Object.assign(intent, fact.mark); persist(); }
       need(false, fact.reason);
     }
+    if (timedOut) need(false, `${action} did not confirm (${intent.error}); Stop without repeating`);
     if (intent.error && fact.state === 'not-executed') {
       delete state.intents[key]; persist();
       need(false, `${action} did not confirm (${intent.error}); Stop without repeating`);
     }
-    need(now() < deadline, `${action} did not confirm${intent.error ? ` (${intent.error})` : ''}; Stop without repeating`);
-    await sleep(Math.min(pollDelay(attempt), deadline - now()));
+    need(now() < observeDeadline, `${action} did not confirm${intent.error ? ` (${intent.error})` : ''}; Stop without repeating`);
+    await sleep(Math.min(pollDelay(attempt), observeDeadline - now()));
   }
 }
 
@@ -403,6 +419,9 @@ export async function runDeploy(command, request, clock = {}) {
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
   const verifyRelease = clock.verifyRelease ?? verifyPackRelease;
+  const cliTimeoutMs = clock.cliTimeoutMs ?? CLI_TIMEOUT_MS;
+  const localActionTimeoutMs = clock.localActionTimeoutMs ?? LOCAL_ACTION_TIMEOUT_MS;
+  const { cli, vercel, gh, pages } = cliTimeoutMs === CLI_TIMEOUT_MS ? defaultClients : makeCli(cliTimeoutMs);
   need(['merge', 'prove', 'local', 'check', 'rollback', 'return', 'outcome'].includes(command), 'unknown command');
   need(path.isAbsolute(request.root ?? '') && path.isAbsolute(request.config ?? '') && path.isAbsolute(request.worktree ?? ''), 'absolute root/config/worktree required');
   need(/^[\w.-]+\/[\w.-]+$/.test(request.repo ?? '') && SHA.test(request.head ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue ?? ''), 'repo, head and issue required');
@@ -1178,8 +1197,8 @@ export async function runDeploy(command, request, clock = {}) {
       const found = [...(p.latestDeployments ?? []), p.targets?.production].filter(Boolean).find(item => commit(item) === deploySha && item.target === 'production');
       return found ? api(t, `/v13/deployments/${found.id}`) : null;
     };
-    const intent = (key, action, destination, observe, execute, deadline, guard) => performIntent({
-      state: run, key: `${target.key}:${key}`, action, target: destination, persist, observe, execute, now, sleep, deadline,
+    const intent = (key, action, destination, observe, execute, deadline, guard, postObserveMs = 0) => performIntent({
+      state: run, key: `${target.key}:${key}`, action, target: destination, persist, observe, execute, now, sleep, deadline, postObserveMs,
       withExecution: ['install', 'repeat', 'promote'].includes(action)
         ? (runAction => withReleaseAdmission(() => { guard?.(); return runAction(); }))
         : undefined,
@@ -1506,7 +1525,22 @@ export async function runDeploy(command, request, clock = {}) {
           } catch { return { state: 'unknown' }; }
           if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit) return { state: 'not-executed' };
           return { state: 'unknown' };
-        }, () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000, guard);
+        }, () => {
+          const startedAt = Date.now();
+          try {
+            return cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree, timeout: localActionTimeoutMs });
+          } catch (error) {
+            if (error?.code === 'ETIMEDOUT') {
+              const elapsed = formatDuration(Date.now() - startedAt);
+              const limit = formatDuration(localActionTimeoutMs);
+              const kindLabel = verb === 'restore' ? 'отката' : 'установки';
+              const wrapped = new Error(`команда ${verb} прервана по времени (шла ${elapsed}, предел ${limit}); перед повтором проверь, не работает ли ещё команда ${kindLabel} (в том числе дочерняя)`);
+              wrapped.code = 'ETIMEDOUT';
+              throw wrapped;
+            }
+            throw error;
+          }
+        }, now() + localActionTimeoutMs, guard, cliTimeoutMs);
       };
       const restore = async (before, stopReason = null, unverifiedCommit = null) => {
         const destination = repairRun?.rollback ?? target.baseline;
