@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { configFile, packDefaults, roleRoute, roleScope, TRANSPORT_ENGINES, writeFileAtomic } from './settings.mjs';
-import { providerFor, SHORT_CLAUDE_MODEL, stateRoot, withLockSync } from './runtime.mjs';
+import { providerFor, SHORT_CLAUDE_MODEL, stateRoot, wholeConfigRole, withLockSync } from './runtime.mjs';
 
 const FIRST_PROFILE = 'личный';
 const ENGINE_WORDS = { gpt: 'codex', codex: 'codex', claude: 'claude', gemini: 'antigravity', antigravity: 'antigravity' };
@@ -132,8 +132,8 @@ export function launchProfile() {
 export const launchConfig = (config, role, { active = launchProfile(), ...options }) => withProfile(config, role, { ...options, active }).config;
 
 // MONO-822: the profile's entries a new worker attempt records as `modelRoutes.personalRoles`; undefined when none apply.
-export function attemptPersonalRoles(role) {
-  const { roles } = launchProfile();
+export function attemptPersonalRoles(role, active = launchProfile()) {
+  const { roles } = active;
   const used = [role === 'worker-complex' ? role : 'worker-default', 'code-review', 'code-review-checker', 'qa'].filter(name => Object.hasOwn(roles, name));
   return used.length ? Object.fromEntries(used.map(name => [name, roles[name]])) : undefined;
 }
@@ -237,10 +237,16 @@ function problemFromProfile(entry, problem) {
   return entry.model !== undefined || entry.engine !== undefined || entry.transport !== undefined;
 }
 
+function problemRole(role, problem) {
+  const match = /(?:^|:\s)models:\s(?:role\s+)?([a-z0-9-]+)(?::|\.| )/u.exec(problem) ?? /^([a-z0-9-]+)\s\(/u.exec(problem);
+  return match && Object.hasOwn(packDefaults().models.roles, match[1]) ? match[1] : role;
+}
+
 function problemHint(role, route, problem, entry) {
   const fromProfile = problemFromProfile(entry, problem);
   const unset = `unset --role ${role}`;
-  if (route?.engine === 'antigravity' && /^(opus|sonnet|haiku)/u.test(route.model ?? '')) {
+  if ((route?.engine === 'antigravity' && /^(opus|sonnet|haiku)/u.test(route.model ?? '')) ||
+      /\((?:opus|sonnet|haiku)\): модель другой семьи, выбран Antigravity/u.test(problem)) {
     return fromProfile
       ? `Antigravity не принимает короткие имена Claude; укажите полное имя Claude через \`set --role ${role} --engine antigravity --model <claude-…>\`, модель Gemini или уберите переопределение (\`${unset}\`)`
       : `Antigravity не принимает короткие имена Claude; в настройках продукта укажите для \`${role}\` полное имя Claude, модель Gemini или уберите переопределение`;
@@ -315,7 +321,11 @@ async function report(roles, options, active, { show = false } = {}) {
   for (const role of roles.filter(takesProfile)) {
     const { route, problem } = await launchView({ role, host, file, workbench });
     if (problem) {
-      const hint = problemHint(role, route, problem, active.roles[role]);
+      const target = problemRole(role, problem);
+      const entry = wholeConfigRole(role)
+        ? (target !== 'qa' ? attemptPersonalRoles(role, active)?.[target] : undefined)
+        : (target === role ? active.roles[target] : undefined);
+      const hint = problemHint(target, route, problem, entry);
       blocked.push(`- ${label(role)}: ${problem.replace(/\.+$/u, '')}. Что исправить: ${hint}`);
     } else {
       const source = roleSource(view?.roles?.[role]?.[host]);

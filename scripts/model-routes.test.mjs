@@ -5,18 +5,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { resolveModelRoutes, attemptModelConfig, digest, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE } from './runtime.mjs';
+import { resolveModelRoutes, attemptModelConfig, digest, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE, WORKER_ROLES, REVIEW_ROUND_ROLES } from './runtime.mjs';
 import { verifyModelPins } from './gate.mjs';
 import { resolveReviewRoles, roleFailureCause, ENVIRONMENT_CAUSES } from './code-review.mjs';
 import { uncountedReason } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
-import { activeProfile } from './model-profiles.mjs';
+import { activeProfile, takesProfile } from './model-profiles.mjs';
 import { resolveWorkerPins, withLiveProfile } from './orchestrator/launch.mjs';
-import { launchView } from './agent-launch.mjs';
-import { settingsView } from './settings-show.mjs';
+import { agentRoute, launchView } from './agent-launch.mjs';
+import { ROLE_LABELS, settingsView } from './settings-show.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
@@ -325,4 +325,76 @@ test('the review round runs the reviewer the attempt pinned, not the one a later
   };
   assert.deepEqual(await seenWith(pins.roles), [pins.roles['code-review'].model]);
   assert.deepEqual(await seenWith(null), ['claude-fixture-later']);
+});
+
+test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and settings-show (text and --json)', t => {
+  const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
+  const host = 'claude-code', roles = Object.keys(defaults.models.roles).filter(takesProfile);
+  assert.equal(roles.length, 14);
+  const whole = role => WORKER_ROLES.includes(role) || REVIEW_ROUND_ROLES.includes(role);
+  const runCli = (script, ...args) => spawnSync(process.execPath, [path.join(OWN, 'scripts', script), ...args],
+    { cwd: p.repo, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  const realLaunch = (base, role) => {
+    try {
+      if (whole(role)) {
+        const pins = newAttempt(p.repo, base, OWN, role === 'worker-complex' ? role : undefined);
+        const key = role === 'worker-default' && pins.workerTransport === 'claude-cli' ? 'worker-claude' : role;
+        return { ok: true, route: pins.roles[key] };
+      }
+      return { ok: true, route: agentRoute({ role, host, file }) };
+    } catch (error) { return { ok: false, error: error.message }; }
+  };
+  const parseShow = stdout => {
+    const out = new Map();
+    let bucket = null;
+    for (const line of stdout.split('\n')) {
+      if (line === 'Действует на новые запуски:') { bucket = 'ok'; continue; }
+      if (/^Здесь .* не запустятся:$/.test(line)) { bucket = 'blocked'; continue; }
+      if (bucket && line.startsWith('- ')) {
+        const at = line.indexOf(': ');
+        out.set(line.slice(2, at), { ok: bucket === 'ok', detail: line.slice(at + 2) });
+      }
+    }
+    return out;
+  };
+  const showLine = (stdout, label) => stdout.split('\n').find(line => line.startsWith(`${label}: `) || line.startsWith(`${label} (Claude Code): `));
+  const cases = [
+    ['broken stage-research, no profile', { 'stage-research': { engine: 'gpt' } }, null, 'stage-research', 'product'],
+    ['broken stage-research, profile overrides stage-research', { 'stage-research': { engine: 'gpt' } }, { 'stage-research': { engine: 'codex' }, 'worker-default': { model: 'opus' } }, 'stage-research', 'product'],
+    ['broken worker-complex, no profile', { 'worker-complex': { engine: 'gpt' } }, null, 'worker-complex', 'product'],
+    ['broken worker-complex, profile fixes worker-complex', { 'worker-complex': { engine: 'gpt' } }, { 'worker-complex': { engine: 'codex' } }, 'worker-complex', 'product'],
+    ['broken code-review, no profile', { 'code-review': { engine: 'claude', model: 'gpt-fixture' } }, null, 'code-review', 'product'],
+    ['broken code-review, profile fixes code-review', { 'code-review': { engine: 'claude', model: 'gpt-fixture' } }, { 'code-review': { engine: 'claude', model: OPUS } }, null, null],
+    ['clean settings, no profile', { qa: { effort: 'low' } }, null, null, null],
+    ['clean settings, healthy profile', { qa: { effort: 'low' } }, { 'worker-default': { model: 'opus' }, 'code-review': { engine: 'codex' }, 'stage-idea': { effort: 'low' } }, null, null],
+    ['clean settings, profile breaks code-review', { qa: { effort: 'low' } }, { 'code-review': { engine: 'claude', model: 'gpt-fixture' }, 'stage-idea': { effort: 'low' } }, 'code-review', 'profile'],
+  ];
+  for (const [name, configRoles, profileRoles, culprit, blame] of cases) {
+    const base = p.commit({ [CONFIG_FILE]: { projectName: 'Fixture', models: { roles: configRoles } } });
+    live(profileRoles ? { a: { roles: profileRoles } } : null);
+    const profShow = runCli('model-profiles.mjs', 'show', '--host', host, '--config', file);
+    assert.equal(profShow.status, 0, `${name}: ${profShow.stderr}`);
+    const shown = parseShow(profShow.stdout);
+    const settingsJson = JSON.parse(runCli('settings-show.mjs', '--config', file, '--json').stdout);
+    const settingsText = runCli('settings-show.mjs', '--config', file).stdout;
+    for (const role of roles) {
+      const tag = `${name} / ${role}`, label = ROLE_LABELS[role];
+      const real = realLaunch(base, role), row = shown.get(label), view = settingsJson.roles[role][host], textRow = showLine(settingsText, label);
+      assert.ok(row && textRow, `${tag}: missing output row`);
+      assert.equal(row.ok, real.ok, `${tag}: show=${row.ok} vs real=${real.ok} (${real.error ?? row.detail})`);
+      assert.equal(!view.error, real.ok, `${tag}: settings-show --json=${!view.error} vs real=${real.ok}`);
+      assert.equal(!textRow.includes(': ошибка: '), real.ok, `${tag}: settings-show text vs real=${real.ok} (${textRow})`);
+      if (real.ok) {
+        assert.equal(view.model.resolved, real.route.model, `${tag}: settings-show model`);
+        assert.ok(row.detail.includes(real.route.model), `${tag}: show model (${row.detail})`);
+      } else {
+        assert.ok(row.detail.includes(culprit), `${tag}: show reason names ${culprit} (${row.detail})`);
+        assert.ok(view.error.includes(culprit), `${tag}: json error names ${culprit} (${view.error})`);
+        assert.ok(textRow.includes(culprit), `${tag}: text error names ${culprit} (${textRow})`);
+        const hint = row.detail.split('Что исправить: ')[1] ?? '';
+        assert.ok(hint.includes(culprit), `${tag}: hint names ${culprit}, not ${role} (${hint})`);
+        assert.match(hint, blame === 'profile' ? new RegExp(`--role ${culprit}`) : /в настройках продукта/, `${tag}: hint blames ${blame} (${hint})`);
+      }
+    }
+  }
 });

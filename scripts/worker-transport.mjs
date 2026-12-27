@@ -3,7 +3,9 @@ import { claudeCli } from "./transports/claude-cli.mjs";
 import { agyCli, resolveAgyModel } from "./transports/agy-cli.mjs";
 import { readJsonLines } from "./transports/journal.mjs";
 import { TRANSPORT_ENGINES } from "./settings.mjs";
-import { layPersonalRoles, resolveWorkerRole, workerTransportConflict, workerTransportName } from "./runtime.mjs";
+import { layPersonalRoles, resolveRole, resolveWorkerRole, REVIEW_ROUND_ROLES, workerTransportConflict, workerTransportName, WORKER_ROLES } from "./runtime.mjs";
+import { attemptPersonalRoles } from "./model-profiles.mjs";
+import { modelMismatch } from "./login-preflight.mjs";
 
 // Consumers use capabilities; journal events and CLI options belong to implementations.
 export const workerTransports = Object.freeze({ "codex-cli": codexCli, "claude-cli": claudeCli, "agy-cli": agyCli });
@@ -85,13 +87,23 @@ export function selectWorkerAttempt(config, requestedRole, { allowPinnedConflict
   return { transport, role };
 }
 
-// What a new attempt of `worker-default` or `worker-complex` would run on, for the profile's answer and settings-show.
-// `settings` comes from readSettings; the profile's part is laid over it exactly as in dispatch.
+// What a new attempt of a worker or review role would run on, for the profile's answer and settings-show.
+// `settings` comes from readSettings; the profile's part is laid over the whole config exactly as in dispatch.
 export function workerLaunch(settings, role, active, packRoot) {
-  const personalRoles = Object.hasOwn(active.roles, role) ? { [role]: active.roles[role] } : {};
+  const personalRoles = attemptPersonalRoles(role, active) ?? {};
   const { config, sources, ...options } = layPersonalRoles(settings, personalRoles, packRoot);
-  const attempt = selectWorkerAttempt(config, role === "worker-complex" ? role : undefined, { ...options, packRoot });
-  return { config, sources: sources[role] ?? {}, route: resolveWorkerRole(attempt.role, config, attempt.transport.transport, { packRoot }) };
+  const attempt = WORKER_ROLES.includes(role)
+    ? selectWorkerAttempt(config, role === "worker-complex" ? role : undefined, { ...options, packRoot })
+    : null;
+  const workerRoute = attempt ? resolveWorkerRole(attempt.role, config, attempt.transport.transport, { packRoot }) : null;
+  const reviewRoutes = Object.fromEntries(REVIEW_ROUND_ROLES.map(name => [name, resolveRole(name, config, { packRoot })]));
+  const checked = attempt ? { [attempt.role]: workerRoute, ...reviewRoutes } : reviewRoutes;
+  for (const [name, chosen] of Object.entries(checked)) {
+    const policyRole = name === "worker-claude" ? "worker-default" : name;
+    const mismatch = Object.hasOwn(personalRoles, policyRole) && modelMismatch(policyRole, chosen);
+    if (mismatch) throw new Error(mismatch);
+  }
+  return { config, sources: sources[role] ?? {}, route: attempt ? workerRoute : reviewRoutes[role] };
 }
 
 export function workerLog(filename) {

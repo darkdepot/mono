@@ -410,15 +410,17 @@ test('MONO-1338: incompatible roles report cause and source-aware fix hint while
   const cliOut = run('cli', 'claude-code', cleanFile);
   assert.match(cliOut, new RegExp(`- Тестировщик \\(модель\\): ${claude(9)}: .*короткое имя.*Что исправить:.*set --role qa.*unset --role qa`));
   assert.match(cliOut, /- Этап Design: stage-design \(sonnet\): модель другой семьи, выбран Antigravity\. Что исправить: Antigravity не принимает короткие имена Claude.*unset --role stage-design/);
-  assert.match(cliOut, /- Ревьюер кода: .*does not run on engine claude.*Что исправить:.*set --role code-review.*unset --role code-review/);
-  assert.match(cliOut, /- Основной исполнитель: worker-default \(sonnet\): модель другой семьи, выбран Codex\. Что исправить:.*set --role worker-default.*unset --role worker-default/);
-  // Healthy roles (including stage-idea outside Workbench and code-review-checker) remain listed.
+  for (const label of ['Основной исполнитель', 'Сложный исполнитель', 'Ревьюер кода', 'Проверяющий находок ревью'])
+    assert.match(cliOut, new RegExp(`- ${label}: .*does not run on engine claude.*Что исправить:.*set --role code-review.*unset --role code-review`));
+  // Healthy sliced roles (including stage-idea outside Workbench) remain listed.
   assert.match(cliOut, /^- Этап Idea: .*, из личного профиля$/m);
-  assert.match(cliOut, /^- Проверяющий находок ревью: .*, следует за паком$/m);
 
   const wbOut = run('workbench', 'claude-code', cleanFile);
   assert.match(wbOut, /^Среда: Workbench \(Claude Code\)$/m);
   assert.match(wbOut, /- Этап Idea: .*Workbench открывает этап только по подписке\. Что исправить: уберите поле `provider` для `stage-idea` в личном профиле.*unset --role stage-idea/);
+
+  f.profile({ 'worker-default': { engine: 'codex', model: 'sonnet' } });
+  assert.match(run('cli', 'claude-code', cleanFile), /- Основной исполнитель: worker-default \(sonnet\): модель другой семьи, выбран Codex\. Что исправить:.*set --role worker-default.*unset --role worker-default/);
 
   // Product incompatibilities: engine "gpt" on stage-idea, transport conflict on worker-default,
   // broken code-review, and profile effort-only on broken product stage-idea still points to product settings.
@@ -432,7 +434,6 @@ test('MONO-1338: incompatible roles report cause and source-aware fix hint while
         'worker-default': { model: 'claude-latest' },
         'stage-design': { engine: 'antigravity', model: 'opus' },
         'stage-research': { engine: 'claude', model: claude(7), provider: external },
-        'code-review': { engine: 'claude', model: 'gpt-fixture' },
         qa: { effort: 'low' },
       },
     },
@@ -441,11 +442,14 @@ test('MONO-1338: incompatible roles report cause and source-aware fix hint while
   assert.match(prodCli, /- Этап Idea: .*unsupported engine\/transport.*engine: "codex".*Что исправить: замените в настройках продукта `"engine": "gpt"` на `"engine": "codex"` для роли `stage-idea`/);
   assert.match(prodCli, /- Основной исполнитель: .*противоречит orchestration\.transport=codex-cli.*Что исправить: в настройках продукта согласуйте `orchestration\.transport`/);
   assert.match(prodCli, /- Этап Design: stage-design \(opus\): модель другой семьи, выбран Antigravity\. Что исправить: Antigravity не принимает короткие имена Claude; в настройках продукта/);
-  assert.match(prodCli, /- Ревьюер кода: .*does not run on engine claude.*Что исправить: в настройках продукта/);
-  // All 10 remaining healthy roles (including code-review-checker and qa) stay intact.
-  assert.match(prodCli, /^- Проверяющий находок ревью: .*, следует за паком$/m);
+  for (const label of ['Сложный исполнитель', 'Ревьюер кода', 'Проверяющий находок ревью'])
+    assert.match(prodCli, new RegExp(`- ${label}: .*stage-idea: unsupported engine/transport.*Что исправить: замените в настройках продукта \`"engine": "gpt"\` на \`"engine": "codex"\` для роли \`stage-idea\``));
+  // Healthy sliced roles (including qa and stage-handoff) stay intact.
   assert.match(prodCli, /^- Тестировщик \(модель\): .*, глубина low, закреплено продуктом$/m);
   assert.match(prodCli, /^- Этап Handoff: .*, следует за паком$/m);
+
+  const brokenReview = f.product('broken-review', { 'code-review': { engine: 'claude', model: 'gpt-fixture' } });
+  assert.match(run('cli', 'codex', brokenReview), /- Ревьюер кода: .*does not run on engine claude.*Что исправить: в настройках продукта/);
 
   const prodWb = run('workbench', 'claude-code', brokenProduct);
   assert.match(prodWb, /- Этап Research: .*Workbench открывает этап только по подписке\. Что исправить: уберите поле `provider` для `stage-research` в настройках продукта/);
