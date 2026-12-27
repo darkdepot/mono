@@ -6,6 +6,11 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.98.1] - 2026-12-27
+
+<!-- fragment: MONO-1341 sha256:8338b4cef3c5b05669afe07a29d34e5aad235cd81fb4e42d10aee3225460886e -->
+- Обзор моделей (`model-profiles.mjs show` и `settings-show.mjs`) проверяет исполнителей и роли ревью по всем настройкам и профилю так же, как настоящий запуск, а подсказка «Что исправить» называет виновную роль и её источник (MONO-1341).
+
 ## [0.98.0] - 2026-12-27
 
 <!-- fragment: MONO-1332 sha256:5624fc67f9409b6eea031d705861376ee68f911f3f0d88ccc98056bffa25a9b1 -->
