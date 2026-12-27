@@ -5853,3 +5853,207 @@ test('MONO-1381: first green quick check finishes without pausing', async t => {
     assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0);
   }
 });
+
+test('MONO-1389: install and restore longer than short cli limit complete release and keep post-command status headroom', async t => {
+  // 1. Both command and local targets complete install running longer than cliTimeoutMs (old 120s limit).
+  for (const kind of ['command', 'local']) {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    fs.writeFileSync(
+      path.join(f.root, 'local.mjs'),
+      `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,[verb,sha]=process.argv.slice(2);const finish=()=>{const s=JSON.parse(fs.readFileSync(p));s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));};if(verb==='install'){setTimeout(finish,1200);}else{finish();}`,
+    );
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      cliTimeoutMs: 700,
+      localActionTimeoutMs: 8_000,
+    });
+    assert.equal(res.state, 'proven', `${kind}: install longer than cliTimeoutMs must prove release (${res.reason ?? ''})`);
+    assert.equal(f.read().local.processCommit, M, `${kind}: released version must be live`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+    await f.check('scenario', 'green', M, 'local');
+    assert.equal((await f.call('outcome')).outcome, 'выкатили и проверили');
+  }
+
+  // 2. Restore longer than cliTimeoutMs also completes rollback.
+  {
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    f.mutate(s => { s.healthByCommit = { [M]: 1, [OLD]: 0 }; });
+    fs.writeFileSync(
+      path.join(f.root, 'local.mjs'),
+      `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,[verb,sha]=process.argv.slice(2);const finish=()=>{const s=JSON.parse(fs.readFileSync(p));s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else{if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));};if(verb==='restore'){setTimeout(finish,1200);}else{finish();}`,
+    );
+    const res = await runDeploy('local', { ...f.request, target: 0, repairIssue: 'MONO-424' }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      cliTimeoutMs: 700,
+      localActionTimeoutMs: 8_000,
+    });
+    assert.equal(res.state, 'rolled-back', `restore longer than cliTimeoutMs must finish rollback (${res.reason ?? ''})`);
+    assert.equal(res.outcome, 'откатили');
+    assert.equal(f.read().local.processCommit, OLD);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+
+  // 3. When install consumes almost the entire action deadline and status needs a retry poll, release is still proven.
+  {
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    fs.writeFileSync(
+      path.join(f.root, 'local.mjs'),
+      `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='install'){s.saved=s.local.processCommit;s.clock+=600_000;s.pendingPolls=1;s.targetSha=sha;}else if(verb==='status'){if(s.pendingPolls>0){s.pendingPolls-=1;console.log(JSON.stringify({...s.local,installing:true}));}else{if(s.targetSha){s.local={copyCommit:s.targetSha,processCommit:s.targetSha,startedAt:s.clock,installing:false,restoring:false};delete s.targetSha;}console.log(JSON.stringify(s.local));}}fs.writeFileSync(p,JSON.stringify(s));`,
+    );
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+    });
+    assert.equal(res.state, 'proven', `post-command status read must have headroom after near-limit install (${res.reason ?? ''})`);
+    assert.equal(f.read().local.processCommit, M);
+  }
+});
+
+test('MONO-1389: timed-out install or restore reports clear elapsed reason, warns about child processes, and does not repeat', async t => {
+  // 1. Timed-out install on command and local targets stops with clear reason, keeps intent, never runs a second install or restore.
+  for (const kind of ['command', 'local']) {
+    const target = { kind, paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    fs.writeFileSync(
+      path.join(f.root, 'local.mjs'),
+      `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);fs.writeFileSync(p,JSON.stringify(s));if(verb==='status'){console.log(JSON.stringify(s.local));}else if(verb==='install'){setTimeout(()=>{},10_000);}`,
+    );
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      cliTimeoutMs: 1_000,
+      localActionTimeoutMs: 700,
+    });
+    assert.equal(res.state, 'stopped', `${kind}: timed-out install must stop`);
+    assert.match(res.reason, /команда install прервана по времени/, `${kind}: reason must state timeout explicitly`);
+    assert.match(res.reason, /шла \d+(?:\.\d+)? (?:с|мс)/, `${kind}: reason must report elapsed duration`);
+    assert.match(res.reason, /перед повтором проверь.*дочерн/, `${kind}: reason must remind to check child processes`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, `${kind}: must not run install a second time`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 0, `${kind}: must not restore`);
+    const key = digest(target).slice(0, 16);
+    assert.ok(f.savedRun().intents[`${key}:install`], `${kind}: intent must stay saved after timeout`);
+
+    // If a surviving child finishes releasing M, retrying local proves M without running a second install.
+    f.mutate(s => { s.local = { copyCommit: M, processCommit: M, startedAt: T + 1000, installing: false, restoring: false }; });
+    const retry = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      cliTimeoutMs: 1_000,
+      localActionTimeoutMs: 700,
+    });
+    assert.equal(retry.state, 'proven', `${kind}: retry must prove version released by surviving child`);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1, `${kind}: retry must not run a second install`);
+  }
+
+  // 2. Timed-out restore stops with clear reason and does not run a second restore.
+  {
+    const target = { kind: 'local', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    f.mutate(s => { s.healthByCommit = { [M]: 1, [OLD]: 0 }; });
+    fs.writeFileSync(
+      path.join(f.root, 'local.mjs'),
+      `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='install'){s.saved=s.local.processCommit;s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};fs.writeFileSync(p,JSON.stringify(s));}else if(verb==='restore'){fs.writeFileSync(p,JSON.stringify(s));setTimeout(()=>{},10_000);}`,
+    );
+    const res = await runDeploy('local', { ...f.request, target: 0, repairIssue: 'MONO-424' }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      cliTimeoutMs: 1_000,
+      localActionTimeoutMs: 700,
+    });
+    assert.equal(res.state, 'stopped');
+    assert.match(res.reason, /команда restore прервана по времени/);
+    assert.match(res.reason, /шла \d+(?:\.\d+)? (?:с|мс)/);
+    assert.match(res.reason, /перед повтором проверь.*дочерн/);
+    assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'restore').length, 1);
+  }
+});
+
+test('MONO-1389: short commands status, check, gh and vercel keep the short cli timeout', async t => {
+  const shortLimit = 600;
+  const longLimit = 10_000;
+  const maxShortWallMs = 4_500;
+
+  // 1. status keeps cliTimeoutMs.
+  {
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    fs.writeFileSync(path.join(f.root, 'local.mjs'), `setTimeout(()=>{},10_000);`);
+    const started = Date.now();
+    await assert.rejects(
+      runDeploy('local', { ...f.request, target: 0 }, {
+        now: () => f.read().clock,
+        sleep: async ms => f.mutate(s => { s.clock += ms; }),
+        cliTimeoutMs: shortLimit,
+        localActionTimeoutMs: longLimit,
+      }),
+      err => err.code === 'ETIMEDOUT',
+    );
+    assert.ok(Date.now() - started < maxShortWallMs, 'status must time out at cliTimeoutMs, not localActionTimeoutMs');
+  }
+
+  // 2. check (health) keeps cliTimeoutMs.
+  {
+    const target = { kind: 'command', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
+    const f = fixture(t, [target]);
+    await f.call('merge');
+    f.mutate(s => { s.local = { copyCommit: M, processCommit: M, startedAt: T - 1000, installing: false, restoring: false }; });
+    fs.writeFileSync(path.join(f.root, 'health.mjs'), `setTimeout(()=>{},10_000);`);
+    const started = Date.now();
+    const res = await runDeploy('local', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      cliTimeoutMs: shortLimit,
+      localActionTimeoutMs: longLimit,
+    });
+    assert.equal(res.state, 'stopped');
+    assert.equal(f.savedRun().targets[0].checks.filter(c => c.kind === 'quick' && c.result === 'red').length, 2);
+    assert.ok(Date.now() - started < maxShortWallMs, 'check must time out at cliTimeoutMs, not localActionTimeoutMs');
+  }
+
+  // 3. gh keeps cliTimeoutMs.
+  {
+    const f = fixture(t);
+    fs.writeFileSync(path.join(f.root, 'gh'), `#!/bin/sh\nexec sleep 10\n`);
+    fs.chmodSync(path.join(f.root, 'gh'), 0o755);
+    const started = Date.now();
+    await assert.rejects(
+      runDeploy('merge', { ...f.request, target: 0 }, {
+        now: () => f.read().clock,
+        sleep: async ms => f.mutate(s => { s.clock += ms; }),
+        cliTimeoutMs: shortLimit,
+        localActionTimeoutMs: longLimit,
+      }),
+      err => err.code === 'ETIMEDOUT',
+    );
+    assert.ok(Date.now() - started < maxShortWallMs, 'gh must time out at cliTimeoutMs, not localActionTimeoutMs');
+  }
+
+  // 4. vercel keeps cliTimeoutMs.
+  {
+    const f = fixture(t);
+    await f.call('merge');
+    fs.writeFileSync(path.join(f.root, 'vercel'), `#!/bin/sh\nexec sleep 10\n`);
+    fs.chmodSync(path.join(f.root, 'vercel'), 0o755);
+    const started = Date.now();
+    const res = await runDeploy('prove', { ...f.request, target: 0 }, {
+      now: () => f.read().clock,
+      sleep: async ms => f.mutate(s => { s.clock += ms; }),
+      cliTimeoutMs: shortLimit,
+      localActionTimeoutMs: longLimit,
+    });
+    assert.equal(res.state, 'unverified');
+    assert.match(f.savedRun().targets[0].unread, /Vercel CLI не вошёл в аккаунт или не отвечает/);
+    assert.ok(Date.now() - started < maxShortWallMs, 'vercel must time out at cliTimeoutMs, not localActionTimeoutMs');
+  }
+});
