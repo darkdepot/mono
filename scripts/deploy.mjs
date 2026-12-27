@@ -724,7 +724,7 @@ export async function runDeploy(command, request, clock = {}) {
       const check = { id: target.proof.id, url: address, kind: 'quick', surface: isCommandTarget(target) ? 'local' : 'domain', result, reason, attempt: target.checks.filter(c => c.id === target.proof.id && c.kind === 'quick' && c.surface === 'domain').length + 1, at: now() };
       target.checks.push(check); persist(); return check;
     };
-    const health = target => need(quick(target, isCommandTarget(target) ? '' : url(target.recipe.domain)).result === 'green', 'restored production quick check failed; Stop');
+    const health = (target, message = 'restored production quick check failed; Stop') => need(quick(target, isCommandTarget(target) ? '' : url(target.recipe.domain)).result === 'green', message);
     const followup = (target, reason, kind = 'repair') => {
       if (!(run.followups ??= []).some(row => row.target === target.key && row.reason === reason)) run.followups.push({ target: target.key, reason, kind }); persist(); };
     const stopped = (reason, target, browser = false, customLines = null) => {
@@ -1576,7 +1576,11 @@ export async function runDeploy(command, request, clock = {}) {
         const live = current();
         need(live.copyCommit === destination.processCommit && live.processCommit === destination.processCommit && !live.installing && !live.restoring,
           `${versionLabel(target)} изменилась после отката; доказательство отката не подтверждено`);
-        proveProcess(live); health(target);
+        const sameVersionRollback = !repairRun && destination.processCommit === before?.processCommit && destination.processCommit === desired;
+        proveProcess(live);
+        health(target, sameVersionRollback
+          ? 'быстрая проверка после отката красная: прежняя версия не записана, потому что local впервые запущен после выхода новой; верни её командой restore с прежней версией из задачи'
+          : undefined);
         const currentRb = rollback(target);
         need(!currentRb || currentRb.head === run.head || repairRun, 'product on rollback; rollback record belongs to another run');
         if (!currentRb) save(rollbackFile(target), { head: run.head, issue: request.repairIssue ?? null, rollback: destination, before, fix: null, phase: 'rolled-back' });
