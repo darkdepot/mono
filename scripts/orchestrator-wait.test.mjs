@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
+import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { currentBootUuid, processStart, processStartEpoch } from "./runtime.mjs";
 import {
   REPORT_END_MARKER,
@@ -28,6 +29,7 @@ import {
 const checkout = process.cwd();
 const waitScript = path.resolve("scripts/orchestrator/wait.mjs");
 const watchScript = path.resolve("scripts/watch-workers.mjs");
+const orphanGuardUrl = new URL("./test-fixtures/orphan-guard.mjs", import.meta.url).href;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -235,16 +237,17 @@ test("MONO-848 regression (blocker 1): SIGTERM to wait run forwards signal to ch
   const pidFile = path.join(root, "child-pids.json");
   // Child spawns a grandchild and writes both PIDs so we prove neither survives as an orphan (PPID=1).
   const helper = path.join(root, "spawn-tree.mjs");
+  const watchdog = ownerWatchdog();
   fs.writeFileSync(helper, `import fs from "node:fs";
 import { spawn } from "node:child_process";
-const grand = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+const grand = spawn(process.execPath, ["-e", ${JSON.stringify(`${watchdog} setInterval(() => {}, 1000);`)}], { stdio: "ignore" });
 fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, grand: grand.pid }));
 setInterval(() => { if (process.ppid === 1) process.kill(0, "SIGKILL"); }, 1000); // the wrapper is gone: leave no orphans
 `);
 
   const wrapper = spawn(
     process.execPath,
-    [waitScript, "run", "build", "sigterm-test", "--root", root, "--", process.execPath, helper],
+    [`--import=${orphanGuardUrl}`, waitScript, "run", "build", "sigterm-test", "--root", root, "--", process.execPath, helper],
     { cwd: checkout, stdio: ["ignore", "pipe", "pipe"] },
   );
   let stdout = "";
@@ -283,11 +286,12 @@ test("MONO-848 regression (round 2): SIGTERM keeps SIGKILL fallback armed until 
   // Main child exits immediately on SIGTERM, while descendant explicitly ignores SIGTERM.
   // Descendant signals readiness on stdout before the parent writes pidFile so SIGTERM never races setup.
   const helper = path.join(root, "spawn-stubborn-tree.mjs");
+  const watchdog = ownerWatchdog();
   fs.writeFileSync(helper, `import fs from "node:fs";
 import { spawn } from "node:child_process";
 const grand = spawn(
   process.execPath,
-  ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('READY\\\\n'); setInterval(() => {}, 1000);"],
+  ["-e", ${JSON.stringify(`${watchdog} process.on('SIGTERM', () => {}); process.stdout.write('READY\\n'); setInterval(() => {}, 1000);`)}],
   { stdio: ["ignore", "pipe", "ignore"] },
 );
 grand.stdout.once("data", () => {
@@ -298,7 +302,7 @@ setInterval(() => { if (process.ppid === 1) process.kill(0, "SIGKILL"); }, 1000)
 
   const wrapper = spawn(
     process.execPath,
-    [waitScript, "run", "build", "sigterm-stubborn", "--root", root, "--", process.execPath, helper],
+    [`--import=${orphanGuardUrl}`, waitScript, "run", "build", "sigterm-stubborn", "--root", root, "--", process.execPath, helper],
     { cwd: checkout, stdio: ["ignore", "pipe", "pipe"] },
   );
   let stdout = "";
@@ -345,12 +349,13 @@ test("MONO-848 regression (round 2b): SIGTERM-ignoring main child is SIGKILLed w
   const root = makeRoot(t);
   const pidFile = path.join(root, "stubborn-main-pids.json");
   const helper = path.join(root, "stubborn-main.mjs");
+  const watchdog = ownerWatchdog();
   fs.writeFileSync(helper, `import fs from "node:fs";
 import { spawn } from "node:child_process";
 process.on("SIGTERM", () => {});
 const grand = spawn(
   process.execPath,
-  ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('READY\\\\n'); setInterval(() => {}, 1000);"],
+  ["-e", ${JSON.stringify(`${watchdog} process.on('SIGTERM', () => {}); process.stdout.write('READY\\n'); setInterval(() => {}, 1000);`)}],
   { stdio: ["ignore", "pipe", "ignore"] },
 );
 grand.stdout.once("data", () => {
@@ -361,7 +366,7 @@ setInterval(() => { if (process.ppid === 1) process.kill(0, "SIGKILL"); }, 1000)
 
   const wrapper = spawn(
     process.execPath,
-    [waitScript, "run", "build", "sigterm-stubborn-main", "--root", root, "--", process.execPath, helper],
+    [`--import=${orphanGuardUrl}`, waitScript, "run", "build", "sigterm-stubborn-main", "--root", root, "--", process.execPath, helper],
     { cwd: checkout, stdio: ["ignore", "pipe", "pipe"] },
   );
   let stdout = "";
@@ -395,7 +400,7 @@ test("MONO-848 regression (blocker 2): persistent watcher emits second deadline 
   const root = makeRoot(t);
   const reportPath = path.join(root, "reports", "reopen.md");
 
-  const watcher = spawn(process.execPath, [watchScript, "--root", root, "--interval-sec", "1"], {
+  const watcher = spawn(process.execPath, [`--import=${orphanGuardUrl}`, watchScript, "--root", root, "--interval-sec", "1"], {
     cwd: checkout, stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "";

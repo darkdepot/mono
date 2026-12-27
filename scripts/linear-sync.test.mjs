@@ -7,6 +7,7 @@ import { monoHome } from "./mono-home.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
+import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import {
   DEFAULT_NOTIFY_INTERVAL_SEC,
   DEFAULT_RECONCILE_INTERVAL_SEC,
@@ -380,7 +381,7 @@ test("Round 2 #1 (blocker): launch outbox dir creation failure warns only and ne
   copyPluginFixture(pack);
   recordProductCatalog(scratch, { home, env: {} });
   const put = (f, text) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); };
-  put(path.join(bin, "codex"), `#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"ls-launch"}));setInterval(()=>{},1000);\n`);
+  put(path.join(bin, "codex"), `#!/usr/bin/env node\n${ownerWatchdog()}\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"ls-launch"}));setInterval(()=>{},1000);\n`);
   fs.chmodSync(path.join(bin, "codex"), 0o700);
   put(path.join(bin, "ps"), "#!/bin/sh\necho fixture-start\n");
   fs.chmodSync(path.join(bin, "ps"), 0o700);

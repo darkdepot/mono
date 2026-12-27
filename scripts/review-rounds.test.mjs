@@ -8,6 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
+import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { beginCollection, admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold, hostVerificationInRoot, dispatchEvidenceRoots, spentRounds, writeCollectorHeartbeat } from "./review-rounds.mjs";
 import { acceptScreenRemark, readRemarks } from "./qa-remarks.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
@@ -1871,17 +1872,18 @@ test("MONO-716 stopHostGroup never signals reused, foreign-leaderless, or unconf
     const readyFile = path.join(tempRoot, "leaked.ready");
     const logFile = path.join(tempRoot, "verify.log");
     fs.mkdirSync(path.dirname(fakeCodex), { recursive: true });
-    fs.writeFileSync(fakeCodex, `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(readyFile)}, "ok");\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
+    const watchdog = ownerWatchdog();
+    fs.writeFileSync(fakeCodex, `#!/usr/bin/env node\n${watchdog}\nrequire("node:fs").writeFileSync(${JSON.stringify(readyFile)}, "ok");\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
     fs.writeFileSync(logFile, "line 1\n");
-    const bystanderScript = path.join(otherRoot, "bystander.mjs");
-    fs.writeFileSync(bystanderScript, "setInterval(() => {}, 1000);\n");
+    const bystanderScript = path.join(otherRoot, "bystander.cjs");
+    fs.writeFileSync(bystanderScript, `${watchdog}\nsetInterval(() => {}, 1000);\n`);
     const startedAt = Date.now();
     const leaked = spawn(process.execPath, [fakeCodex, "debug", "models", "--bundled"], {
       detached: true, stdio: "ignore", env: { ...process.env, TMPDIR: path.join(tempRoot, "sub"), TMP: tempRoot, TEMP: tempRoot },
     });
     const leakedExited = new Promise(resolve => leaked.once("exit", (code, sig) => resolve({ code, sig })));
     // Independent user process inspecting a file inside tempRoot (argv names tempRoot, but env TMPDIR does not).
-    const inspector = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", logFile, `TMPDIR=${tempRoot}`], {
+    const inspector = spawn(process.execPath, ["-e", `${watchdog} setInterval(() => {}, 1000);`, logFile, `TMPDIR=${tempRoot}`], {
       detached: true, stdio: "ignore", env: { ...process.env, TMPDIR: otherRoot, TMP: otherRoot, TEMP: otherRoot },
     });
     const sibling = spawn(process.execPath, [bystanderScript], {

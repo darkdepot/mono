@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
+import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
 import { workerTransport } from "./worker-transport.mjs";
 import { requiredPairings, resolvedLocation, workerDeathCause } from "./runtime.mjs";
@@ -243,7 +244,7 @@ async function fixture(run, { config, missingTool = false, shortWindow = false, 
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
     write(path.join(root, "control.json"), { state: "active", halt: false });
     write(path.join(root, "workers.json"), {});
-    if (!missingTool) { write(path.join(bin, "claude"), cliStub); fs.chmodSync(path.join(bin, "claude"), 0o700); }
+    if (!missingTool) { write(path.join(bin, "claude"), cliStub.replace("#!/usr/bin/env node\n", `#!/usr/bin/env node\n${ownerWatchdog()}\n`)); fs.chmodSync(path.join(bin, "claude"), 0o700); }
     const secret = crypto.randomBytes(30).toString("hex");
     for (const [name, target] of [["node", process.execPath], ["git", "/usr/bin/git"], ["date", "/bin/date"]]) fs.symlinkSync(target, path.join(bin, name));
     // Process metadata is also a stub: worker sandboxes may deny the real ps.
@@ -709,7 +710,7 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
   const useProfile = roles => fs.writeFileSync(profiles, JSON.stringify({ active: "a", previous: null, profiles: { a: { roles } } }));
   await fixture(async ({ scratch, repo, bin, root, pack, request, registry, runtime, git }) => {
     const codex = path.join(bin, "codex");
-    write(codex, '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"routing-fixture"}));setInterval(()=>{},1000);\n');
+    write(codex, `#!/usr/bin/env node\n${ownerWatchdog()}\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"routing-fixture"}));setInterval(()=>{},1000);\n`);
     fs.chmodSync(codex, 0o700);
     process.env.MONO_CODEX_PROBE_BIN = new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
     const origin = path.join(scratch, "origin.git"), snapshot = path.join(scratch, "snapshot");
@@ -1014,7 +1015,7 @@ test("Claude resume refuses surviving commands after its journal owner exits", a
     const entry = registry()["MONO-999"];
     while (true) { try { process.kill(entry.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
     const leader = spawn(process.execPath, ["-e", `const {spawn}=require("node:child_process");
-      const child=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});
+      const child=spawn(process.execPath,["-e",${JSON.stringify(`${ownerWatchdog()} setInterval(()=>{},1000);`)}],{stdio:"ignore"});
       child.unref();`], { detached: true, stdio: "ignore" });
     try {
       await new Promise(resolve => leader.once("exit", resolve));

@@ -223,3 +223,30 @@ test('MONO-1306: reapScratch fails with a clear error when a live process stays 
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test('MONO-1371: ownerWatchdog works inside inline node -e stubs (even when ignoring SIGTERM)', async () => {
+  const ownerCode = `import { spawn } from 'node:child_process';
+import { ownerWatchdog } from ${JSON.stringify(helper)};
+const child = spawn(process.execPath, ['-e', ownerWatchdog() + " process.on('SIGTERM', () => {}); console.log('READY'); setInterval(() => {}, 1000);"],
+  { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+child.unref();
+child.stdout.once('data', () => console.log(child.pid));
+setInterval(() => {}, 1000);`;
+  const owner = spawn(process.execPath, ['--input-type=module', '-e', ownerCode], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let stubPid = null;
+  try {
+    stubPid = await new Promise((resolve, reject) => {
+      let out = '';
+      owner.stdout.on('data', chunk => { out += chunk; if (out.includes('\n')) resolve(Number(out.trim())); });
+      owner.once('exit', code => reject(new Error(`owner exited early: ${code}`)));
+    });
+    assert.ok(Number.isInteger(stubPid) && stubPid > 1);
+    await sleep(500);
+    assert.ok(alive(stubPid), 'inline eval stub must stay alive while its owner is alive');
+    owner.kill('SIGKILL');
+    assert.ok(await until(() => !alive(stubPid)), 'inline eval stub ignoring SIGTERM must exit once its owner is SIGKILLed');
+  } finally {
+    try { owner.kill('SIGKILL'); } catch {}
+    if (stubPid) try { process.kill(stubPid, 'SIGKILL'); } catch {}
+  }
+});

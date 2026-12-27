@@ -1,3 +1,4 @@
+import "./test-fixtures/orphan-guard.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import EventEmitter from "node:events";
@@ -5,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { cleanAttempt, parseLsofCwds, parsePsCommands, readBusySnapshot, removeReviewSessions, removeWorktree, spawnWorktreeCleanup, worktreeVerdict } from "./cleanup.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
 import { attemptLockFile } from "./orchestrator/launch.mjs";
@@ -117,7 +119,7 @@ const initNestedRepo = dir => {
   writeFile(path.join(dir, "lib.swift"), "let x = 1\n"); git(dir, "add", "."); git(dir, "commit", "-q", "-m", "pkg");
 };
 const spawnWaiter = async (t, { cwd, args = [], env = process.env, code = "console.log('ready'); setInterval(() => {}, 1000);" }) => {
-  const child = spawn(process.execPath, ["-e", code, ...args], { cwd, env, stdio: ["ignore", "pipe", "ignore"] });
+  const child = spawn(process.execPath, ["-e", `${ownerWatchdog()}\n${code}`, ...args], { cwd, env, stdio: ["ignore", "pipe", "ignore"] });
   t.after(() => { try { child.kill("SIGKILL"); } catch {} });
   await new Promise((resolve, reject) => { child.once("error", reject); child.stdout.once("data", () => resolve()); });
   return child;
@@ -507,8 +509,10 @@ test("MONO-1186 a removal stopped by its time limit is finished by the next run"
   for (const [issue, deleted, whole] of [["MONO-47", ["tracked.txt"], true], ["MONO-48", ["tracked.txt", ".git"], false]]) {
     const f = makeWorktreeFixture(t, { issue }), bin = path.join(f.scratch, "bin"), trash = `${f.worktree}.mono-trash.noindex`;
     const options = { root: f.root, issue, worktree: f.worktree, mergedHead: f.head, busy: { cwds: [], commands: [] } };
+    const stallScript = path.join(f.scratch, "stall.cjs");
+    writeFile(stallScript, `${ownerWatchdog()}\nsetInterval(() => {}, 1000);\n`);
     writeFile(path.join(bin, "git"), `#!/bin/sh
-case "$*" in *"worktree remove"*) cd '${trash}' && rm ${deleted.join(" ")}; exec sleep 600;; esac
+case "$*" in *"worktree remove"*) cd '${trash}' && rm ${deleted.join(" ")}; exec '${process.execPath}' '${stallScript}';; esac
 exec '${realGit}' "$@"
 `);
     fs.chmodSync(path.join(bin, "git"), 0o755);
@@ -682,7 +686,7 @@ test("MONO-1178 process entering worktree after tempDir deletion or before move/
     if (withTrim) { writeFile(path.join(f.worktree, ".env"), "SECRET=1\n"); writeFile(path.join(f.worktree, "node_modules/a/index.js"), "x\n"); }
     const bin = path.join(f.scratch, "bin"), shim = path.join(bin, "git");
     const pidFile = path.join(f.scratch, "waiter.pid"), readyFile = path.join(f.scratch, "waiter.ready");
-    const waiterCode = `require("node:fs").writeFileSync(${JSON.stringify(readyFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+    const waiterCode = `${ownerWatchdog()} require("node:fs").writeFileSync(${JSON.stringify(readyFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
     const trigger = withTemp
       ? `args.includes("worktree") && args.includes("list") && !fs.existsSync(${JSON.stringify(tempDir)})`
       : `args.includes("status")`;

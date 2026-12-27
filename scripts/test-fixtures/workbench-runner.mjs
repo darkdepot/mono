@@ -104,6 +104,7 @@ async function runChild(pack) {
 }
 
 if (process.argv[2] === '--child') {
+  await import('./orphan-guard.mjs');
   runChild(process.argv[3]);
 } else if (workerData?.workbenchRunner) {
   const { cwd, env, pack, shared, port } = workerData;

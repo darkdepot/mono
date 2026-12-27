@@ -1,3 +1,4 @@
+import "./test-fixtures/orphan-guard.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -5,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { askMergedHeads, summaryLine, sweep } from "./cleanup-sweep.mjs";
+import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
 import { activateRelease, computeManifestDigest, RELEASE_MANIFEST_FILE, RELEASE_STORE_SCHEMA } from "./pack-releases.mjs";
 
@@ -47,7 +49,7 @@ function makeFixture(t) {
   return { scratch, state, root, repo, task, journal };
 }
 const waiter = async (t, cwd) => {
-  const child = spawn(process.execPath, ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], { cwd, stdio: ["ignore", "pipe", "ignore"] });
+  const child = spawn(process.execPath, ["-e", `${ownerWatchdog()} console.log('ready'); setInterval(() => {}, 1000);`], { cwd, stdio: ["ignore", "pipe", "ignore"] });
   t.after(() => child.kill("SIGKILL"));
   await new Promise(resolve => child.stdout.once("data", resolve));
   return child;
@@ -134,7 +136,10 @@ test("MONO-1180 the rest of an interrupted removal goes on the next pass, but no
 test("MONO-1197 a removal killed while it held the task lock is finished by the next pass, a live holder is left alone", async t => {
   const f = makeFixture(t), task = f.task("MONO-1"), trash = `${task.worktree}.mono-trash.noindex`, lock = path.join(f.root, "locks/MONO-1.lock");
   git(f.repo, "worktree", "move", task.worktree, trash);
-  const code = `import { withLock } from ${JSON.stringify(new URL("./runtime.mjs", import.meta.url).href)};
+  const code = `import { createRequire } from "node:module";
+    import { withLock } from ${JSON.stringify(new URL("./runtime.mjs", import.meta.url).href)};
+    const require = createRequire(import.meta.url);
+    ${ownerWatchdog()}
     await withLock(${JSON.stringify(lock)}, () => { console.log("held"); return new Promise(() => setInterval(() => {}, 1000)); });`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", code], { detached: true, stdio: ["ignore", "pipe", "inherit"] });
   t.after(() => child.kill("SIGKILL"));
