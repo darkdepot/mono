@@ -1930,7 +1930,7 @@ export function workerTransportConflict(config, role, { packRoot, transport = co
   const policyRole = role === 'worker-complex' ? role : 'worker-default';
   const selected = explicitWorkerRoute(policyRole, config, packRoot);
   if (!selected || selected.engine === TRANSPORT_ENGINES[transport]) return null;
-  return redactError(`${policyRole} (${selected.model}): выбранная семья противоречит orchestration.transport=${transport}`);
+  return `${policyRole} (${selected.model}): выбранная семья противоречит orchestration.transport=${transport}`;
 }
 
 export function resolveWorkerRole(role, config, transport, { packRoot, skillsRoot, configDigest = digest(config), pinnedRoute } = {}) {

@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { redactError, validateModels, validateLanding, withLockSync, workerTransportConflict, WORKER_ROLES, REVIEW_ROUND_ROLES, wholeConfigRole } from './runtime.mjs';
+import { validateModels, validateLanding, withLockSync, workerTransportConflict, WORKER_ROLES, REVIEW_ROUND_ROLES, wholeConfigRole } from './runtime.mjs';
 import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
 import { validateLinearEstimatesConfig, resolveEstimateScale } from './linear-estimates.mjs';
@@ -218,7 +218,7 @@ export function orchestrationTools(config = {}, packRoot = OWN_ROOT) {
     const tool = typeof item === 'string' ? { name: item } : item;
     if (!object(tool) || Object.keys(tool).some(key => !['name', 'url'].includes(key)))
       throw new Error(`${field}.allow must be a list of strings or {name, url} entries`);
-    if (!isMcpServerName(tool.name)) throw new Error(redactError(`${field}.allow has invalid name ${JSON.stringify(tool.name)}`));
+    if (!isMcpServerName(tool.name)) throw new Error(`${field}.allow has invalid name ${JSON.stringify(tool.name)}`);
     const { name, url } = tool;
     if (url !== undefined && (typeof url !== 'string' || !/^https?:\/\/\S+$/u.test(url) || !URL.canParse(url) || name === 'playwright'))
       throw new Error(`${field}.allow has an invalid URL for ${name}`);
@@ -303,7 +303,7 @@ export function validateDesignConfig(design) {
   if (!object(design.parts)) throw new Error('design: design.parts must be an object');
   for (const [key, part] of Object.entries(design.parts)) {
     const field = `design.parts.${key}`;
-    if (!DESIGN_PART_KEY.test(key) || UNSAFE.has(key)) throw new Error(redactError(`design: invalid design.parts key ${JSON.stringify(key)}`));
+    if (!DESIGN_PART_KEY.test(key) || UNSAFE.has(key)) throw new Error(`design: invalid design.parts key ${JSON.stringify(key)}`);
     if (!object(part)) throw new Error(`design: ${field} must be an object`);
     for (const name of Object.keys(part)) {
       if (!['path', 'tool', 'main', 'sandbox'].includes(name)) throw new Error(`design: unknown field ${field}.${name}`);
@@ -323,7 +323,7 @@ export function validateDesignConfig(design) {
 
 function fieldPath(dotted) {
   const keys = typeof dotted === 'string' && FIELD.test(dotted) ? dotted.split('.') : null;
-  if (!keys || keys.some(key => UNSAFE.has(key))) throw new Error(redactError(`choice: invalid field ${JSON.stringify(dotted)}`));
+  if (!keys || keys.some(key => UNSAFE.has(key))) throw new Error(`choice: invalid field ${JSON.stringify(dotted)}`);
   return keys;
 }
 function setPath(target, dotted, value) {
@@ -375,10 +375,7 @@ export function suggestSection(name, known = KNOWN_SECTIONS) {
   return best;
 }
 // A field name for one output line: a name with a control character (a line break) is shown quoted.
-export const sectionLabel = field => {
-  const safe = redactError(field);
-  return /[\u0000-\u001f\u007f]/.test(safe) ? JSON.stringify(safe) : safe;
-};
+export const sectionLabel = field => /[\u0000-\u001f\u007f]/.test(field) ? JSON.stringify(field) : field;
 // Unknown top-level sections of the main file (`config`) and of the choices file (`choices`), each file on its own.
 export function unknownSections(config, choices = null, defaults = packDefaults()) {
   const known = [...KNOWN_SECTIONS];
@@ -443,10 +440,10 @@ export function resolveAliases(config, packRoot = OWN_ROOT) {
     const family = defaults.models.aliases[route.model], engine = defaults.models.families[family];
     const named = route.transport !== undefined ? TRANSPORT_ENGINES[route.transport] : route.engine;
     if (route.transport === undefined && typeof route.engine === 'string' && route.engine.toLowerCase() === 'gpt' && defaults.models.roles[role]?.gpt)
-      throw new Error(redactError(`models: ${role}: unsupported engine/transport (для моделей GPT вместо "gpt" укажите engine: "codex")`));
-    if (named !== undefined && named !== engine) throw new Error(redactError(`models: ${role}: ${route.model} names the ${family} family; engine ${named} is another family`));
+      throw new Error(`models: ${role}: unsupported engine/transport (для моделей GPT вместо "gpt" укажите engine: "codex")`);
+    if (named !== undefined && named !== engine) throw new Error(`models: ${role}: ${route.model} names the ${family} family; engine ${named} is another family`);
     const pack = defaults.models.roles[role]?.[family];
-    if (!pack) throw new Error(redactError(`models: ${role}: the pack has no ${family} model for this role`));
+    if (!pack) throw new Error(`models: ${role}: the pack has no ${family} model for this role`);
     aliases.push({ role, alias: route.model, family, model: pack.model });
     route.model = pack.model;
     if (route.transport === undefined) route.engine = engine;
@@ -500,7 +497,7 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
   const merged = overlayChoices(raw, chosen);
   const errors = [], effective = {}, sources = {};
   const source = field => has(merged, field) && getPath(merged, field) !== null ? 'product' : 'pack';
-  const section = (name, compute) => { try { effective[name] = compute(); } catch (error) { errors.push(redactError(error.message.startsWith(`${name}:`) ? error.message : `${name}: ${error.message}`)); } };
+  const section = (name, compute) => { try { effective[name] = compute(); } catch (error) { errors.push(error.message.startsWith(`${name}:`) ? error.message : `${name}: ${error.message}`); } };
   let aliases = [];
   section('models', () => {
     const hosts = settingsHosts(defaults);
@@ -509,7 +506,7 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
       validateModels(shape, { packRoot, host: hosts[0] ?? 'codex' });
       if (object(merged.models?.roles)) {
         for (const name of Object.keys(merged.models.roles)) {
-          if (!Object.hasOwn(defaults.models.roles, name)) errors.push(redactError(`models: unknown role ${name}`));
+          if (!Object.hasOwn(defaults.models.roles, name)) errors.push(`models: unknown role ${name}`);
         }
       }
     }
@@ -527,9 +524,8 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
           for (const entry of resolved.aliases) aliasByRole.set(entry.role, entry);
           routes[role] = roleRoute(role, resolved.config, { host, packRoot, ...(whole ? { reviewerRole: 'code-review' } : {}) });
         } catch (error) {
-          const message = redactError(error.message);
-          routes[role] = { error: message };
-          errors.push(`models: ${host} ${role}: ${message.replace(/^models: /, '')}`);
+          routes[role] = { error: error.message };
+          errors.push(`models: ${host} ${role}: ${error.message.replace(/^models: /, '')}`);
         }
       }
       out[host] = routes;

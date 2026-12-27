@@ -230,20 +230,16 @@ function roleSource(view) {
 
 function problemFromProfile(entry, problem) {
   if (!entry) return false;
-  if (/противоречит orchestration\.transport|unsupported managed worker role\/transport/u.test(problem)) return false;
+  if (/противоречит orchestration\.transport/u.test(problem)) return false;
   if (/только по подписке|native subscription|native .* route|\bprovider\b/u.test(problem)) return entry.provider !== undefined;
   if (/unsupported effort/u.test(problem)) return entry.effort !== undefined;
   if (/unsupported engine\/transport/u.test(problem)) return entry.engine !== undefined || entry.transport !== undefined;
   return entry.model !== undefined || entry.engine !== undefined || entry.transport !== undefined;
 }
 
-function problemRole(problem, unknownRoles = []) {
-  const unknown = /(?:^|:\s)models:\sunknown roles?:?\s+(.+)$/u.exec(problem);
-  if (unknown) return unknown[1];
-  const match = /(?:^|:\s)models:\s(?:role\s+)?([^\s:]+):/u.exec(problem)
-    ?? /(?:^|:\s)models:\s(?:role\s+)?([^\s:.]+)(?:\.| )/u.exec(problem)
-    ?? /^([a-z0-9-]+)\s\(/u.exec(problem);
-  return match && (Object.hasOwn(packDefaults().models.roles, match[1]) || unknownRoles.includes(match[1])) ? match[1] : null;
+function problemRole(problem) {
+  const match = /(?:^|:\s)models:\s(?:role\s+)?([a-z0-9-]+)(?::|\.| )/u.exec(problem) ?? /^([a-z0-9-]+)\s\(/u.exec(problem);
+  return match && Object.hasOwn(packDefaults().models.roles, match[1]) ? match[1] : null;
 }
 
 function problemHint(role, route, problem, entry) {
@@ -319,7 +315,7 @@ async function report(roles, options, active, { show = false } = {}) {
     try { view = settingsView({ ...(file ? { file } : { config: {}, choices: null }), profile: active }); }
     catch (error) {
       if (show) throw error;
-      console.log(`Предупреждение: показать модели не удалось — не прочитались настройки продукта${file ? ` (${file})` : ''}: ${error.message}`);
+      console.log(redactError(`Предупреждение: показать модели не удалось — не прочитались настройки продукта${file ? ` (${file})` : ''}: ${error.message}`));
       return;
     }
   }
@@ -332,15 +328,18 @@ async function report(roles, options, active, { show = false } = {}) {
   for (const role of roles.filter(takesProfile)) {
     const { route, problem } = await launchView({ role, host, file, workbench });
     if (problem) {
-      const named = problemRole(problem, unknownRoles);
-      const target = named ?? role;
-      const fromUnknown = unknownRoles.includes(target) || /(?:^|:\s)models:\sunknown roles?\b/u.test(problem);
-      const entry = fromUnknown || (!named && productBroken(role)) ? undefined
+      const named = problemRole(problem);
+      const unknown = !named ? unknownRoles.filter(name =>
+        problem.startsWith(`models: ${name}:`) ||
+        problem === `models: unknown role ${name}` ||
+        (problem.startsWith('models: unknown roles: ') && problem.slice('models: unknown roles: '.length).split(', ').includes(name))) : [];
+      const target = named ?? (unknown.length ? unknown.join(', ') : role);
+      const entry = unknown.length || (!named && productBroken(role)) ? undefined
         : wholeConfigRole(role)
           ? (target !== 'qa' ? attemptPersonalRoles(role, active)?.[target] : undefined)
           : (target === role ? active.roles[target] : undefined);
       const hint = problemHint(target, route, problem, entry);
-      blocked.push(`- ${label(role)}: ${redactError(problem.replace(/\.+$/u, ''))}. Что исправить: ${hint}`);
+      blocked.push(`- ${label(role)}: ${problem.replace(/\.+$/u, '')}. Что исправить: ${hint}`);
     } else {
       const source = roleSource(view?.roles?.[role]?.[host]);
       // Claude and Antigravity both run Claude models, so the name alone does not say where.
@@ -348,7 +347,7 @@ async function report(roles, options, active, { show = false } = {}) {
     }
   }
   if (lines.length) console.log(['Действует на новые запуски:', ...lines].join('\n'));
-  if (blocked.length) console.log([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n'));
+  if (blocked.length) console.log(redactError([`Здесь (${workbench ? 'Workbench' : host}) не запустятся:`, ...blocked].join('\n')));
   const saved = roles.filter(role => !takesProfile(role) && Object.hasOwn(active.roles, role)).map(label);
   if (saved.length) console.log(`Сохранено, но не действует: ${saved.join(', ')}`);
 }

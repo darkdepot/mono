@@ -70,7 +70,7 @@ function profileSettings(settings, role, host, packRoot, active) {
   if (merged === base) return settings;
   let route, aliases = [];
   try { route = roleRoute(role, merged, { host, packRoot, ...(whole ? { reviewerRole: 'code-review' } : {}) }); aliases = resolveAliases(merged, packRoot).aliases; }
-  catch (error) { route = { error: redactError(error.message) }; }
+  catch (error) { route = { error: error.message }; }
   return { merged, aliases, effective: { models: { [host]: { [role]: route } } },
     sources: { ...settings.sources, ...Object.fromEntries(Object.entries(sources).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
@@ -86,7 +86,7 @@ function workerSettings(settings, role, host, packRoot, active) {
   const inherited = isWorker && product.engine !== own.engine, personal = Object.hasOwn(active.roles, role);
   let launch;
   try { launch = workerLaunch(settings, role, active, packRoot); }
-  catch (error) { launch = { config: settings.merged, sources: {}, route: { error: redactError(error.message) } }; }
+  catch (error) { launch = { config: settings.merged, sources: {}, route: { error: error.message } }; }
   const { models } = launch.config;
   const merged = personal || !inherited ? launch.config : { ...launch.config, models: { ...models, roles: { ...models?.roles, [role]: product } } };
   let aliases = [];
@@ -274,7 +274,7 @@ export function renderText(view) {
   }
   if (view.errors.length) lines.push('', 'Ошибки настроек:', ...view.errors);
   if (view.comparison?.errors?.length) lines.push('', `Ошибки настроек в паке ${view.comparison.version ?? view.comparison.to}:`, ...view.comparison.errors);
-  return lines.join('\n');
+  return redactError(lines.join('\n'));
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
@@ -300,7 +300,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       const to = extracted ?? (options.to ? path.resolve(options.to) : null);
       const view = settingsView({ file, to, profile: activeProfile() });
       if (view.comparison && !view.comparison.available) console.error(`No comparison: ${options['to-ref'] ?? options.to} has no settings defaults file.`);
-      console.log(options.json ? JSON.stringify(view, null, 2) : renderText(view));
+      console.log(options.json ? redactError(JSON.stringify(view, null, 2)) : renderText(view));
       // Errors on either side (this pack or the compared one) fail the command.
       process.exitCode = view.errors.length || view.comparison?.errors?.length ? 1 : 0;
     }
