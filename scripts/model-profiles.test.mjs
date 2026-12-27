@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { agentRoute, checkOwnerQaSession } from './agent-launch.mjs';
+import { agentRoute, checkOwnerQaSession, launchView, prepareAgentLaunch } from './agent-launch.mjs';
 import { activeProfile, profilesFile, withProfile, allExhausted, exhaustedEngines, spareRoles } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
@@ -192,8 +192,10 @@ test('an unclear model asks for the engine, and the answer names roles that cann
   ok(f.cli('set', '--role', 'qa', '--model', 'mystery-9', '--engine', 'gpt'));
   assert.equal(f.saved().profiles['личный'].roles.qa.engine, 'codex');
   const out = ok(f.cli('set', '--role', 'qa,second-voice', '--model', claude(9)));
-  assert.match(out, new RegExp(`не запустятся:\n- Тестировщик \\(модель\\): ${claude(9)}: .*короткое имя`));
-  assert.match(out, new RegExp(`Действует на новые запуски:\n- Второй голос: ${claude(9)}`));
+  assert.doesNotMatch(out, /не запустятся:/);
+  assert.match(out, new RegExp(`Действует на новые запуски:\n- Тестировщик \\(модель\\): ${claude(9)} в Claude,.*\n- Второй голос: ${claude(9)} в Claude`));
+  const blocked = ok(f.cli('set', '--role', 'qa', '--model', 'sonnet', '--engine', 'antigravity'));
+  assert.match(blocked, /не запустятся:\n- Тестировщик \(модель\): qa \(sonnet\): модель другой семьи, выбран Antigravity/);
   const stage = (hostKind, ...args) => ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'set', '--role', 'stage-idea', ...args, '--host', host],
     { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
   for (const model of ['gemini-fixture', claude(9)]) assert.doesNotMatch(stage('cli', '--model', model), /не запустятся/, 'a stage outside the Workbench is a process');
@@ -397,8 +399,8 @@ test('MONO-1338: incompatible roles report cause and source-aware fix hint while
     [path.join(root, 'scripts/model-profiles.mjs'), 'show', '--host', target, '--config', file],
     { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
 
-  // Profile incompatibilities: full Claude name for qa in claude-code, short Claude in antigravity,
-  // external provider in Workbench, cross-family review and worker.
+  // Profile incompatibilities: short Claude in antigravity, external provider in Workbench,
+  // cross-family review and worker; full Claude name for qa in claude-code stays working.
   const cleanFile = f.product('clean');
   f.profile({
     qa: { engine: 'claude', model: claude(9) },
@@ -408,7 +410,7 @@ test('MONO-1338: incompatible roles report cause and source-aware fix hint while
     'worker-default': { engine: 'codex', model: 'sonnet' },
   });
   const cliOut = run('cli', 'claude-code', cleanFile);
-  assert.match(cliOut, new RegExp(`- Тестировщик \\(модель\\): ${claude(9)}: .*короткое имя.*Что исправить:.*set --role qa.*unset --role qa`));
+  assert.match(cliOut, new RegExp(`^- Тестировщик \\(модель\\): ${claude(9)} в Claude, глубина high, из личного профиля$`, 'm'));
   assert.match(cliOut, /- Этап Design: stage-design \(sonnet\): модель другой семьи, выбран Antigravity\. Что исправить: Antigravity не принимает короткие имена Claude.*unset --role stage-design/);
   for (const label of ['Основной исполнитель', 'Сложный исполнитель', 'Ревьюер кода', 'Проверяющий находок ревью'])
     assert.match(cliOut, new RegExp(`- ${label}: .*does not run on engine claude.*Что исправить:.*set --role code-review.*unset --role code-review`));
@@ -503,5 +505,36 @@ test('MONO-1339: unreadable product settings warn with exit 0 after write (set/u
     const showRes = f.cli('show', '--config', bad);
     assert.equal(showRes.status, 1);
     assert.ok(showRes.stderr.trim().length > 0);
+  }
+});
+
+test('MONO-1347: qa with full Claude model name agrees between model-profiles show, launchView, and prepareAgentLaunch', async t => {
+  const f = workspace(t);
+  const model = ['claude', 'sonnet', '5-6'].join('-');
+  const prevHost = process.env.MONO_HOST;
+  process.env.MONO_HOST = 'cli';
+  t.after(() => { process.env.MONO_HOST = prevHost; });
+
+  for (const [label, setup, expectedSource] of [
+    ['product config', () => {
+      fs.rmSync(f.file, { force: true });
+      return f.product('prod-qa', { qa: { engine: 'claude', model } });
+    }, 'закреплено продуктом'],
+    ['personal profile', () => {
+      f.profile({ qa: { engine: 'claude', model } });
+      return f.product('prof-qa');
+    }, 'из личного профиля'],
+  ]) {
+    const file = setup();
+    const view = await launchView({ role: 'qa', host: 'claude-code', file, workbench: false });
+    const launch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file, name: 'mono:qa' });
+    assert.equal(view.problem, null, `${label}: launchView should agree with prepareAgentLaunch`);
+    assert.equal(view.route.model, model, label);
+    assert.equal(launch.mode, 'claude-agent', label);
+    assert.equal(launch.model, model, label);
+    assert.deepEqual(launch.agentParams, { model }, label);
+    const out = ok(f.cli('show', '--config', file));
+    assert.doesNotMatch(out, /не запустятся:/, label);
+    assert.match(out, new RegExp(`^- Тестировщик \\(модель\\): ${model} в Claude, глубина high, ${expectedSource}$`, 'm'), label);
   }
 });

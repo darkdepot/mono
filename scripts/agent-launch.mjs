@@ -284,12 +284,7 @@ export async function launchView({ role, host, file, workbench }) {
     if (role === 'second-voice') return null;
     if (isStage(role)) return !workbench || isNativeRoute(route) ? null : `${route.model}: Workbench открывает этап только по подписке`;
     if (workbench && !isNativeRoute(route)) return `${route.model}: Workbench запускает эту роль только по подписке`;
-    // QA has its own session there: only its helper outside is bound to short names.
-    if (workbench && role === 'qa') return null;
-    if (launchMode({ role, host, kind: 'code', delegated: workbench }, route) !== 'claude-agent' || role === 'idea-helper') return null;
-    const { model } = pluginRoleOverrides(Object.values(PLUGIN_ROLES).find(entry => entry.role === role), route);
-    return !model || SHORT_CLAUDE_MODEL.test(model) ? null
-      : `${model}: Claude Code принимает для этой роли только короткое имя (opus, sonnet, haiku, fable)`;
+    return null;
   })().catch(error => error.message);
   return { route, problem };
 }

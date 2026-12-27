@@ -251,11 +251,6 @@ function problemHint(role, route, problem, entry) {
       ? `Antigravity не принимает короткие имена Claude; укажите полное имя Claude через \`set --role ${role} --engine antigravity --model <claude-…>\`, модель Gemini или уберите переопределение (\`${unset}\`)`
       : `Antigravity не принимает короткие имена Claude; в настройках продукта укажите для \`${role}\` полное имя Claude, модель Gemini или уберите переопределение`;
   }
-  if (/только короткое имя/u.test(problem)) {
-    return fromProfile
-      ? `укажите короткое имя (\`set --role ${role} --model opus|sonnet|haiku|fable\`) или уберите переопределение (\`${unset}\`)`
-      : `в настройках продукта укажите для \`${role}\` короткое имя (\`opus\`, \`sonnet\`, \`haiku\`, \`fable\`) или уберите переопределение`;
-  }
   if (/только по подписке|requires the native subscription|requires a native .* route/u.test(problem)) {
     return fromProfile
       ? `уберите поле \`provider\` для \`${role}\` в личном профиле (${profilesFile()}) или сбросьте роль (\`${unset}\`)`
