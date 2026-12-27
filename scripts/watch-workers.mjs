@@ -360,7 +360,7 @@ function isJsonEventLine(line) {
 function isNonProgressEvent(event) {
   if (!event || typeof event !== "object") return true;
   const type = event.type;
-  if (type === "error" || type === "turn.failed" || type === "reconnect" || type === "retry" || type === "heartbeat") return true;
+  if (type === "error" || type === "turn.failed" || type === "reconnect" || type === "retry" || type === "heartbeat" || type === "tool_progress") return true;
   if (type === "mono.launch" || type === "mono.worker-instance") return true;
   if (type === "system" && event.subtype !== "init") return true;
   if (event.reconnecting === true || event.retry === true) return true;
@@ -446,7 +446,6 @@ function inspectLog(filePath, transport) {
         hasJsonEvent: false,
         hasThreadStarted: false,
         commands: new Set(),
-        commandRun: {},
         turnOutcome: null,
         progressCount: 0,
         hasNonProgressTail: false,
@@ -507,10 +506,7 @@ function inspectLog(filePath, transport) {
           state.hasThreadStarted = true;
         }
         if (transport.transport === "codex-cli") {
-          if (event?.type === "thread.started") {
-            state.commands.clear();
-            state.commandRun = {};
-          }
+          if (event?.type === "thread.started") state.commands.clear();
           if (event?.type === "item.started" && event.item?.type === "command_execution" &&
               state.hasThreadStarted && typeof event.item.id === "string" && event.item.id) state.commands.add(event.item.id);
           if (event?.type === "item.completed") state.commands.delete(event.item?.id);
@@ -552,7 +548,7 @@ function inspectLog(filePath, transport) {
       hasTrailingPartial: state.pendingOverflow || state.pending.length > 0,
       caughtUp: state.offset >= stat.size,
       commandRun: state.offset >= stat.size && state.commands.size
-        ? state.commandRun : null,
+        ? state.commands.values().next().value : null,
       scanComplete:
         state.hasThreadStarted || state.offset >= stat.size,
       turnOutcome: state.offset >= stat.size ? effectiveTurnOutcome : null,
@@ -963,7 +959,7 @@ function checkLog(log, report, registry, nowMs, phasePending = false, latestPhas
   // errors do not reset progress) emits one advisory EVENT:long-command for inspection without
   // sending any signal. Never kill live work on a timer.
   if (pidState === "alive" && progressObs && !command && !commandInspectionPending &&
-      !phasePending && !decisionWait && !hasFreshReport &&
+      !inspection.hasTrailingPartial && !phasePending && !decisionWait && !hasFreshReport &&
       inspection.turnOutcome !== "completed" && !progressObs.hungHandled &&
       nowMs - progressObs.since >= hangLimitMs) {
     const awake = awakeWindow(progressObs.since, nowMs, getPower(progressObs.since));
@@ -980,6 +976,27 @@ function checkLog(log, report, registry, nowMs, phasePending = false, latestPhas
       return;
     }
   }
+  const ordinaryCommand = !phasePending && !hasFreshReport && !decisionWait ? command : null;
+  if (ordinaryCommand && inspection.caughtUp === false && pidState === "alive") {
+    oneShotNeedsRescan = true;
+    return;
+  }
+  if (ordinaryCommand && nowMs - ordinaryCommand.since >= commandLimitMs &&
+      awakeWindow(ordinaryCommand.since, nowMs, getPower(ordinaryCommand.since)).ms >= commandLimitMs) {
+    if (!ordinaryCommand.expiredEmitted) {
+      ordinaryCommand.expiredEmitted = true;
+      const runKey = typeof ordinaryCommand.run === "string" ? `:${ordinaryCommand.run}` : "";
+      emitEvent(
+        "long-command",
+        log.issue,
+        `log ${log.name} last event ${ageSec}s ago (stall threshold ${args.stallSec}s); идёт команда дольше 60 минут; проверь, не ждёт ли команда ввода`,
+        `long-command:${log.name}:${ordinaryCommand.pid}:${ordinaryCommand.procStart ?? ""}${runKey}`,
+        nowMs,
+        Infinity
+      );
+    }
+    return;
+  }
   if (ageSec < args.stallSec) {
     emittedAt.delete(`deadline:${log.name}`);
     emittedAt.delete(`stall:${log.name}`);
@@ -994,22 +1011,7 @@ function checkLog(log, report, registry, nowMs, phasePending = false, latestPhas
     oneShotNeedsRescan = true;
     return;
   }
-  const ordinaryCommand = !phasePending ? command : null;
-  if (ordinaryCommand) {
-    if (nowMs - command.since < commandLimitMs) return;
-    if (awakeWindow(command.since, nowMs, getPower(command.since)).ms < commandLimitMs) return;
-    if (ordinaryCommand.expiredEmitted) return;
-    ordinaryCommand.expiredEmitted = true;
-    emitEvent(
-      "long-command",
-      log.issue,
-      `log ${log.name} last event ${ageSec}s ago (stall threshold ${args.stallSec}s); идёт команда дольше 60 минут`,
-      `long-command:${log.name}:${command.pid}:${command.procStart ?? ""}`,
-      nowMs,
-      Infinity
-    );
-    return;
-  }
+  if (ordinaryCommand) return;
 
   if (pidState === "dead" || (pidState !== "alive" && ageSec >= args.stallSec * 2)) {
     // MONO-847 (U1): a cleanly finished turn is not a crash; emit EVENT:dead only without

@@ -657,3 +657,205 @@ await import(${JSON.stringify(pathToFileURL(watchScript).href)});
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stderr, /--repeat-sec.*once per state/i, help.stderr);
 });
+
+test("MONO-1391: Claude command past 60m with tool_progress liveness pings emits one long-command per command without no-progress duplicate or kill", { skip: skipProc }, async t => {
+  const root = makeRoot(t, "mono-1391-stuck-");
+  const child = spawnDetachedSleeper(t);
+  const start = processStart(child.pid);
+  const startEpoch = processStartEpoch(child.pid);
+  assert.ok(start);
+
+  const issue = "MONO-1391";
+  const threadId = "s-claude-stuck";
+  const log = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
+  const powerLog = path.join(root, "no-sleep-pmset.log");
+  fs.writeFileSync(powerLog, "2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n");
+
+  const startWall = Date.now();
+  const initLines = [
+    { type: "mono.worker-instance", issue, attempt: 1, thread_id: threadId, pid: child.pid, procStart: start },
+    { type: "system", subtype: "init", session_id: threadId, model: "fixture-model" },
+    { type: "assistant", session_id: threadId, message: { content: [{ type: "tool_use", id: "toolu_fixture_1", name: "Bash", input: { command: "cat > /tmp/x.py" } }] } },
+  ];
+  fs.writeFileSync(log, initLines.map(e => JSON.stringify(e)).join("\n") + "\n");
+  fs.utimesSync(log, new Date(startWall), new Date(startWall));
+
+  atomicJson(path.join(root, "workers.json"), {
+    [issue]: {
+      issue, stage: "mono-deliver", transport: "claude-cli", attempt: 1,
+      pid: child.pid, processGroup: child.pid, procStart: start, procStartEpoch: startEpoch,
+      thread_id: threadId, log,
+    },
+  });
+
+  const runner = path.join(root, "stuck-clock.mjs");
+  fs.writeFileSync(runner, `import fs from "node:fs";
+const log = ${JSON.stringify(log)};
+const threadId = ${JSON.stringify(threadId)};
+let clock = ${startWall};
+let hbSeq = 0;
+Date.now = () => clock;
+const append = (event) => {
+  fs.appendFileSync(log, JSON.stringify(event) + "\\n");
+  const at = new Date(clock);
+  fs.utimesSync(log, at, at);
+};
+const heartbeat = (parentId, elapsedSec, extra = {}) => ({
+  type: "tool_progress",
+  tool_use_id: parentId + "-heartbeat-" + (hbSeq++),
+  tool_name: "Bash",
+  parent_tool_use_id: parentId,
+  elapsed_time_seconds: elapsedSec,
+  heartbeat: true,
+  session_id: threadId,
+  uuid: "uuid-hb-" + hbSeq,
+  ...extra,
+});
+globalThis.setInterval = scan => {
+  // 30s..59m30s: repeated tool_progress heartbeats keep log mtime fresh (ageSec = 0).
+  clock += 30 * 1000;
+  append(heartbeat("toolu_fixture_1", 30));
+  scan();
+  clock += 59 * 60 * 1000;
+  append(heartbeat("toolu_fixture_1", 3570, { description: "Run shell command", written_at: new Date(clock).toISOString() }));
+  scan();
+  console.log("MARK:before-60m");
+
+  // 60m00s: still receiving fresh tool_progress heartbeat -> must emit one EVENT:long-command (no hangSec duplicate).
+  clock += 30 * 1000;
+  append(heartbeat("toolu_fixture_1", 3600));
+  scan();
+  console.log("MARK:at-60m");
+
+  // 75m00s: further heartbeats must NOT repeat long-command or emit no-progress.
+  clock += 15 * 60 * 1000;
+  append(heartbeat("toolu_fixture_1", 4500));
+  scan();
+  console.log("MARK:at-75m");
+
+  // toolu_fixture_1 finishes and toolu_fixture_2 starts in the same turn -> toolu_fixture_2 gets its own 60m window.
+  clock += 60 * 1000;
+  append({ type: "user", session_id: threadId, message: { content: [{ type: "tool_result", tool_use_id: "toolu_fixture_1", content: "done" }] } });
+  append({ type: "assistant", session_id: threadId, message: { content: [{ type: "tool_use", id: "toolu_fixture_2", name: "Bash", input: { command: "cat > /tmp/y.py" } }] } });
+  scan();
+  clock += 59 * 60 * 1000 + 30 * 1000;
+  append(heartbeat("toolu_fixture_2", 3570));
+  scan();
+  console.log("MARK:cmd2-before-60m");
+
+  clock += 30 * 1000;
+  append(heartbeat("toolu_fixture_2", 3600));
+  scan();
+  console.log("MARK:cmd2-at-60m");
+
+  clock += 5 * 60 * 1000;
+  append(heartbeat("toolu_fixture_2", 3900));
+  scan();
+  console.log("MARK:cmd2-after-60m");
+  process.exit(0);
+};
+await import(${JSON.stringify(pathToFileURL(watchScript).href)});
+`);
+
+  const res = spawnSync(process.execPath, [runner, "--root", root], {
+    cwd: checkout, encoding: "utf8", timeout: 15_000,
+    env: { ...process.env, MONO_POWER_LOG_FILE: powerLog },
+  });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const upTo = mark => res.stdout.slice(0, res.stdout.indexOf(`MARK:${mark}`));
+  const count = (text, re) => (text.match(re) ?? []).length;
+
+  assert.equal(count(upTo("before-60m"), /EVENT:(long-command|deadline|dead)\b/g), 0, res.stdout);
+  assert.equal(count(upTo("at-60m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 1, res.stdout);
+  assert.match(upTo("at-60m"), /идёт команда дольше 60 минут; проверь, не ждёт ли команда ввода/, res.stdout);
+  assert.equal(count(upTo("at-75m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 1, "must not repeat or emit hangSec duplicate:\n" + res.stdout);
+  assert.equal(count(upTo("cmd2-before-60m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 1, "second command starts a fresh 60m clock:\n" + res.stdout);
+  assert.equal(count(upTo("cmd2-at-60m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 2, "second stuck command must emit once:\n" + res.stdout);
+  assert.equal(count(upTo("cmd2-after-60m"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 2, "second command must not repeat:\n" + res.stdout);
+  assert.doesNotMatch(res.stdout, /no progress for/, "stuck command must not trigger hangSec no-progress alongside long-command:\n" + res.stdout);
+  assert.equal(count(res.stdout, /EVENT:(deadline|dead)\b/g), 0, res.stdout);
+  assert.equal(alive(child.pid), true, "watcher must never kill a running worker");
+  assert.equal(readJson(path.join(root, "workers.json"))[issue]?.stopRequested, undefined, "watcher must not stamp stopRequested");
+});
+
+test("MONO-1391: Codex tracks command identity per command (two 40m commands give no alert; one 61m command with fresh log gives one)", { skip: skipProc }, async t => {
+  const root = makeRoot(t, "mono-1391-codex-");
+  const child = spawnDetachedSleeper(t);
+  const start = processStart(child.pid);
+  const startEpoch = processStartEpoch(child.pid);
+  assert.ok(start);
+
+  const issue = "MONO-1391";
+  const log = path.join(root, "logs", `${issue}-mono-deliver-a1.jsonl`);
+  const powerLog = path.join(root, "no-sleep-pmset.log");
+  fs.writeFileSync(powerLog, "2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n");
+
+  const startWall = Date.now();
+  fs.writeFileSync(log, [
+    { type: "thread.started", thread_id: "t-codex-seq" },
+    { type: "item.started", item: { type: "command_execution", id: "cmd-1", command: "wait-ci-1" } },
+  ].map(e => JSON.stringify(e)).join("\n") + "\n");
+  fs.utimesSync(log, new Date(startWall), new Date(startWall));
+
+  atomicJson(path.join(root, "workers.json"), {
+    [issue]: {
+      issue, stage: "mono-deliver", transport: "codex-cli", attempt: 1,
+      pid: child.pid, processGroup: child.pid, procStart: start, procStartEpoch: startEpoch,
+      thread_id: "t-codex-seq", log,
+    },
+  });
+
+  const runner = path.join(root, "codex-clock.mjs");
+  fs.writeFileSync(runner, `import fs from "node:fs";
+const log = ${JSON.stringify(log)};
+let clock = ${startWall};
+Date.now = () => clock;
+const append = (...events) => {
+  fs.appendFileSync(log, events.map(e => JSON.stringify(e)).join("\\n") + "\\n");
+  const at = new Date(clock);
+  fs.utimesSync(log, at, at);
+};
+globalThis.setInterval = scan => {
+  // Minute 40: cmd-1 finishes and cmd-2 starts before any scan sees an idle gap.
+  clock += 40 * 60 * 1000;
+  append(
+    { type: "item.completed", item: { type: "command_execution", id: "cmd-1" } },
+    { type: "item.started", item: { type: "command_execution", id: "cmd-2", command: "wait-ci-2" } },
+  );
+  scan();
+
+  // Minute 80 (40m into cmd-2, 80m total): must NOT emit long-command.
+  clock += 40 * 60 * 1000;
+  fs.utimesSync(log, new Date(clock), new Date(clock));
+  scan();
+  console.log("MARK:after-two-40m");
+
+  // Minute 101 (61m into cmd-2) with fresh log -> must emit one long-command.
+  clock += 21 * 60 * 1000;
+  fs.utimesSync(log, new Date(clock), new Date(clock));
+  scan();
+  console.log("MARK:at-61m-cmd2");
+
+  // Minute 105 (65m into cmd-2) -> must NOT repeat.
+  clock += 4 * 60 * 1000;
+  fs.utimesSync(log, new Date(clock), new Date(clock));
+  scan();
+  console.log("MARK:at-65m-cmd2");
+  process.exit(0);
+};
+await import(${JSON.stringify(pathToFileURL(watchScript).href)});
+`);
+
+  const res = spawnSync(process.execPath, [runner, "--root", root], {
+    cwd: checkout, encoding: "utf8", timeout: 15_000,
+    env: { ...process.env, MONO_POWER_LOG_FILE: powerLog },
+  });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const upTo = mark => res.stdout.slice(0, res.stdout.indexOf(`MARK:${mark}`));
+  const count = (text, re) => (text.match(re) ?? []).length;
+
+  assert.equal(count(upTo("after-two-40m"), /EVENT:(long-command|deadline|dead)\b/g), 0, "two 40m commands back-to-back must not alert:\n" + res.stdout);
+  assert.equal(count(upTo("at-61m-cmd2"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 1, "61m command with fresh log must emit once:\n" + res.stdout);
+  assert.equal(count(upTo("at-65m-cmd2"), new RegExp(`EVENT:long-command ${issue}\\b`, "g")), 1, "must not repeat:\n" + res.stdout);
+  assert.equal(alive(child.pid), true);
+});
