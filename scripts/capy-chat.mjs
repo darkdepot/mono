@@ -9,10 +9,12 @@ import { monoHome } from './mono-home.mjs';
 export const DEFAULT_API_BASE = 'https://api.capy.ai/api/v1';
 const CAPTAINS_PAGE_LIMIT = 100, MAX_PAGES = 50, MAX_CLIENT_KEY = 64;
 const DEFAULT_TIMEOUT_MS = 20_000, DEFAULT_MAX_ATTEMPTS = 4, DEFAULT_BASE_DELAY_MS = 250, DEFAULT_MAX_RETRY_AFTER_MS = 30_000;
-const MISSING_KEY_HINT = 'Нет ключа Capy: скопируй его и выполни pbpaste | node scripts/capy-chat.mjs key (или задай CAPY_API_KEY).';
+const SELF = import.meta.filename;
+const KEY_CMD = `передай ключ на стандартный ввод, например: pbpaste | node "${SELF}" key`;
+const MISSING_KEY_HINT = `Нет ключа Capy: ${KEY_CMD} (или задай CAPY_API_KEY).`;
 const STATUS_ERRORS = {
   400: 'Capy отклонил запрос (400)',
-  401: 'Ключ Capy отклонён (401): проверь или обнови его через pbpaste | node scripts/capy-chat.mjs key',
+  401: `Ключ Capy отклонён (401): проверь или обнови его — ${KEY_CMD}`,
   403: 'Ключ Capy не имеет доступа (403)',
   404: 'Captain не найден или недоступен этому ключу (404)',
   409: 'Конфликт состояния в Capy (409)',
@@ -27,7 +29,7 @@ export function redactSecret(text, secret) {
       if (value) out = out.split(value).join('[скрыто]');
     }
   }
-  return out.replace(/Bearer\s+\S+/giu, 'Bearer [скрыто]');
+  return out.replace(/Bearer\s+[^\s"'`\]})>,;]+/giu, 'Bearer [скрыто]');
 }
 
 const cleanSnippet = (text, secret, max = 180) => {
@@ -39,7 +41,7 @@ export const keyPath = (env = process.env) => path.join(monoHome(env.HOME || os.
 
 function validateKeyValue(raw) {
   const key = String(raw ?? '').trim();
-  if (!key) throw new Error('Пустой ключ Capy. Передай ключ через стандартный ввод: pbpaste | node scripts/capy-chat.mjs key');
+  if (!key) throw new Error(`Пустой ключ Capy: ${KEY_CMD}.`);
   if (/[\s\r\n\0]/u.test(key)) throw new Error('Некорректный ключ Capy: ожидается одна строка без пробелов и переносов.');
   return key;
 }
@@ -146,6 +148,7 @@ export async function capyRequest(pathname, options = {}) {
         throw new Error(formatApiError(429, raw, secret, `Capy просит подождать ${Math.ceil(retryAfterMs / 1000)} с, повтори позже`));
       }
       if (attempt < maxAttempts) { await sleep(retryAfterMs ?? baseDelayMs * 2 ** (attempt - 1)); continue; }
+      throw new Error(formatApiError(429, raw, secret, method === 'POST' ? 'сообщение не отправлено, повтори позже' : 'повтори позже'));
     } else if (response.status >= 500 && response.status <= 599) {
       if (attempt < maxAttempts) { await sleep(baseDelayMs * 2 ** (attempt - 1)); continue; }
       throw Object.assign(new Error(formatApiError(response.status, raw, secret, `после ${maxAttempts} попыток`)), { uncertain: true });
@@ -253,7 +256,7 @@ function parseSendArgs(argv) {
 
 function usage(exitCode = 2) {
   const out = exitCode === 0 ? console.log : console.error;
-  out('Использование:\n  pbpaste | node scripts/capy-chat.mjs key\n  node scripts/capy-chat.mjs key --remove\n  node scripts/capy-chat.mjs list\n  node scripts/capy-chat.mjs send --from <продукт> --to <имя или id> --text-file <файл или -> [--client-key <ключ>]');
+  out(`Использование:\n  pbpaste | node "${SELF}" key\n  node "${SELF}" key --remove\n  node "${SELF}" list\n  node "${SELF}" send --from <продукт> --to <имя или id> --text-file <файл или -> [--client-key <ключ>]`);
   process.exit(exitCode);
 }
 
@@ -268,10 +271,10 @@ async function main(argv) {
         return;
       }
       if (rest.length > 0) {
-        console.error('Ключ передаётся только через стандартный ввод (pbpaste | node scripts/capy-chat.mjs key), не в аргументах. Для удаления: key --remove.');
+        console.error(`Ключ передаётся не в аргументах: ${KEY_CMD}. Для удаления: node "${SELF}" key --remove.`);
         process.exit(2);
       }
-      const key = validateKeyValue(readStdinText('Передай ключ через стандартный ввод: pbpaste | node scripts/capy-chat.mjs key'));
+      const key = validateKeyValue(readStdinText(`Пустой ключ Capy: ${KEY_CMD}.`));
       loadedSecret = key;
       const captains = await listCaptains({ key });
       saveKey(key);
@@ -287,9 +290,9 @@ async function main(argv) {
     }
     if (command === 'send') {
       const { from, to, textFile, clientKey } = parseSendArgs(rest);
-      const text = textFile === '-'
-        ? readStdinText('Передай текст сообщения через стандартный ввод или укажи файл в --text-file.')
-        : fs.readFileSync(textFile, 'utf8');
+      let text;
+      if (textFile === '-') text = readStdinText('Передай текст сообщения через стандартный ввод или укажи файл в --text-file.');
+      else { try { text = fs.readFileSync(textFile, 'utf8'); } catch { throw new Error(`Не удалось прочитать файл сообщения ${textFile}, ничего не отправлено.`); } }
       const key = readKey();
       loadedSecret = key;
       const result = await sendMessage({ from, to, text, clientKey, key });

@@ -58,8 +58,8 @@ test('key save, permissions 0700/0600, CAPY_API_KEY precedence, remove, and miss
   });
 
   for (const [args, code, check] of [
-    [['list'], 1, r => assert.match(r.stderr, /Нет ключа Capy.*key/u)],
-    [['key', TEST_KEY], 2, r => assert.ok(!r.stdout.includes(TEST_KEY) && !r.stderr.includes(TEST_KEY))],
+    [['list'], 1, r => assert.ok(/Нет ключа Capy: передай ключ на стандартный ввод, например: pbpaste \| node "/u.test(r.stderr) && r.stderr.includes(`"${script}" key`))],
+    [['key', TEST_KEY], 2, r => assert.ok(!r.stdout.includes(TEST_KEY) && !r.stderr.includes(TEST_KEY) && r.stderr.includes(`"${script}" key`))],
   ]) { const r = await runCli(args, { home, base }); assert.equal(r.status, code); check(r); }
 
   const badSave = await runCli(['key'], { home, base, input: 'capy_bad_secret_000\n' });
@@ -131,13 +131,9 @@ test('send resolves name case-insensitively, adds prefix, uses queue, and suppor
   assert.ok(sent[0].clientKey.length > 0 && sent[0].clientKey.length <= 64);
   assert.equal(sent[0].text, 'Сообщение от оркестратора Маяк. Это просьба, не решение владельца.\n\nПроверь статус сборки.');
 
-  const resStdin = await runCli(['send', '--from', 'Маяк', '--to', 'jam_01parus', '--text-file', '-'], {
-    home, base, input: 'Второе сообщение.\n', extraEnv: { CAPY_API_KEY: TEST_KEY },
-  });
+  const resStdin = await runCli(['send', '--from', 'Маяк', '--to', 'jam_01parus', '--text-file', '-'], { home, base, input: 'Второе сообщение.\n', extraEnv: { CAPY_API_KEY: TEST_KEY } });
   assert.equal(resStdin.status, 0, resStdin.stderr);
-  assert.equal(sent.length, 2);
-  assert.equal(sent[1].delivery, 'queue');
-  assert.equal(formatOutgoingText('Маяк', sent[0].text), sent[0].text);
+  assert.deepEqual([sent.length, sent[1].delivery, formatOutgoingText('Маяк', sent[0].text)], [2, 'queue', sent[0].text]);
 });
 
 test('send refuses ambiguous name, missing Captain, and archived Captain without POST', async t => {
@@ -162,6 +158,10 @@ test('send refuses ambiguous name, missing Captain, and archived Captain without
     assert.equal(res.status, 1);
     assert.match(res.stderr, pattern);
   }
+  const badFile = path.join(home, 'missing.txt');
+  const noFile = await runCli(['send', '--from', 'Маяк', '--to', 'Парус', '--text-file', badFile], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.equal(noFile.status, 1);
+  assert.match(noFile.stderr, /Не удалось прочитать файл сообщения .*missing\.txt, ничего не отправлено\./u);
   assert.equal(posts, 0);
   assert.throws(() => findCaptain(captains, ''), /--to/u);
 });
@@ -184,10 +184,7 @@ test('send retries after network drop, 5xx, and 429 retry-after with identical c
   const sleeps = [];
   const result = await sendMessage({ from: 'Маяк', to: 'Парус', text: 'Одна копия.', key: TEST_KEY, base, sleep: async ms => { sleeps.push(ms); } });
   assert.deepEqual(result, { id: '01JDEDUP1', deduped: true, captainId: 'jam_01parus', captainName: 'Парус' });
-  assert.equal(postAttempt, 4);
-  assert.equal(new Set(seenKeys).size, 1);
-  assert.equal(inbox.size, 1);
-  assert.equal(sleeps[1], 0);
+  assert.deepEqual([postAttempt, new Set(seenKeys).size, inbox.size, sleeps[1]], [4, 1, 1, 0]);
 });
 
 test('non-retryable 404, finite retry limits, and secret redaction', async t => {
@@ -196,6 +193,7 @@ test('non-retryable 404, finite retry limits, and secret redaction', async t => 
     hits++;
     if (req.url.endsWith('/404')) return json(res, 404, { _tag: 'NotFoundError', message: `missing ${TEST_KEY} ${encodeURIComponent(TEST_KEY)}` });
     if (req.url.endsWith('/429-long')) return json(res, 429, { _tag: 'RateLimitError' }, { 'retry-after': '3600' });
+    if (req.url.endsWith('/429-plain')) return json(res, 429, { _tag: 'RateLimitError' });
     json(res, 503, { _tag: 'UnavailableError', message: `Bearer ${TEST_KEY}` });
   });
 
@@ -207,10 +205,7 @@ test('non-retryable 404, finite retry limits, and secret redaction', async t => 
   assert.equal(hits, 1);
 
   hits = 0;
-  await assert.rejects(
-    () => capyRequest('/429-long', { key: TEST_KEY, base, maxRetryAfterMs: 5000, sleep: async () => { throw new Error('no sleep'); } }),
-    /подождать 3600 с/u,
-  );
+  await assert.rejects(() => capyRequest('/429-long', { key: TEST_KEY, base, maxRetryAfterMs: 5000, sleep: async () => { throw new Error('no sleep'); } }), /подождать 3600 с/u);
   assert.equal(hits, 1);
 
   hits = 0;
@@ -220,9 +215,10 @@ test('non-retryable 404, finite retry limits, and secret redaction', async t => 
     return true;
   });
   assert.equal(hits, 3);
+  await assert.rejects(() => capyRequest('/429-plain', { method: 'POST', body: {}, key: TEST_KEY, base, maxAttempts: 2, sleep: async () => {} }), /429.*сообщение не отправлено, повтори позже/u);
   assert.equal(parseRetryAfter('2'), 2000);
   assert.equal(parseRetryAfter('Wed, 30 Dec 2026 00:00:05 GMT', Date.parse('Wed, 30 Dec 2026 00:00:00 GMT')), 5000);
-  assert.equal(redactSecret(`token=${TEST_KEY} Bearer other_tok`, TEST_KEY), 'token=[скрыто] Bearer [скрыто]');
+  assert.equal(redactSecret(`token=${TEST_KEY} ["Bearer other_tok"]`, TEST_KEY), 'token=[скрыто] ["Bearer [скрыто]"]');
 });
 
 test('uncertain POST suggests --client-key for deduped retry, definite errors and list failures do not, redirects do not follow', async t => {
