@@ -262,15 +262,18 @@ tuist sandbox snapshots delete <old-snapshot-id> --yes --account "$TUIST_ACCOUNT
 
 ### Приёмник выпуска
 
-Образец для команды продукта (не скрипт Mono): тред выпуска запускает на Linux-машине Capy небольшой HTTP-приёмник, который слушает только `localhost` (`127.0.0.1:<порт>`), принимает файл выпуска с ключом продукта и сам публикует его с доступом Linux. Облачный Mac доходит до него по `http://127.0.0.1:<порт>` через `port-forward -R` и получает только ключ продукта на время команды (без доступа к GitHub и без записи в снимок); проверить приём можно командой `status` продукта (показывает новую версию), а в конце и при ошибке нужно остановить `port-forward` и приёмник, сохранив код выхода команды выпуска:
+Образец для команды продукта (не скрипт Mono): тред выпуска запускает на Linux-машине Capy небольшой HTTP-приёмник, который слушает только `localhost` (`127.0.0.1:<порт>`), принимает файл выпуска с ключом продукта и сам публикует его с доступом Linux. Облачный Mac доходит до него по `http://127.0.0.1:<порт>` через `port-forward -R` и получает только ключ продукта на время команды (без доступа к GitHub и без записи в снимок); проверить приём можно командой `status` продукта (показывает новую версию), а в конце, при ошибке и прерывании нужно остановить `port-forward` и приёмник, сохранив код выхода команды выпуска:
 
 ```bash
 (
-  STORE_PID= PF_PID=
-  trap 'rc=$?; kill $PF_PID $STORE_PID 2>/dev/null || true; wait $PF_PID $STORE_PID 2>/dev/null || true; exit "$rc"' EXIT
+  STORE_PID= PF_PID= EXEC_PID=
+  trap 'rc=$?; trap - EXIT INT TERM; kill $EXEC_PID $PF_PID $STORE_PID 2>/dev/null || true; wait 2>/dev/null || true; exit "$rc"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   <приёмник продукта на 127.0.0.1:<порт>> & STORE_PID=$!
   tuist sandbox port-forward <id> <порт>:127.0.0.1:<порт> -R --account "$TUIST_ACCOUNT" & PF_PID=$!
-  tuist sandbox exec <id> --account "$TUIST_ACCOUNT" -- '<выпуск на http://127.0.0.1:<порт> с ключом продукта>'
+  tuist sandbox exec <id> --account "$TUIST_ACCOUNT" -- '<выпуск на http://127.0.0.1:<порт> с ключом продукта>' & EXEC_PID=$!
+  wait "$EXEC_PID"
 )
 ```
 
