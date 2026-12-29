@@ -309,8 +309,8 @@ export async function waitForAnswer({
   const waitCommand = formatWaitCommand({ to: captainId, after: initialAfter, code: questionCode, from: product });
   const deadlineMs = now() + waitTimeoutMs;
   const reqOpts = { ...options, maxAttempts: 1, now };
-  const seenAssistantIds = new Set(), assistantMessages = [];
-  let cursor = initialAfter, lastMessageId = null, inFullScan = false, afterBoundary = true;
+  const seenAssistantIds = new Set(), assistantMessages = [], rejectedCursors = new Set();
+  let cursor = initialAfter, lastMessageId = null, afterBoundary = true;
   let lastStatus = 'unknown', stickyStatus = null, stickySinceMs = null;
 
   const pollRequest = pathname => {
@@ -327,16 +327,20 @@ export async function waitForAnswer({
       const archived = isArchivedCaptain(thread);
       lastStatus = archived ? 'archived' : (thread?.status || 'unknown');
 
-      let caughtUp = false;
+      let caughtUp = false, resetThisPoll = false;
       const seenPageCursors = new Set(cursor ? [cursor] : []);
+      if (cursor === null) { afterBoundary = false; lastMessageId = null; }
       while (deadlineMs - now() > 0) {
         const query = cursor ? `?after=${encodeURIComponent(cursor)}&limit=${MESSAGES_PAGE_LIMIT}` : `?limit=${MESSAGES_PAGE_LIMIT}`;
         let data;
         try {
           data = await pollRequest(`/threads/${encodeURIComponent(captainId)}/messages${query}`);
         } catch (error) {
-          if (error?.status === 400 && cursor !== null && !inFullScan) {
-            inFullScan = true; afterBoundary = false; cursor = null; lastMessageId = null; seenPageCursors.clear();
+          if (error?.status === 400 && cursor !== null) {
+            rejectedCursors.add(cursor);
+            cursor = null; lastMessageId = null; afterBoundary = false; seenPageCursors.clear();
+            if (resetThisPoll) break;
+            resetThisPoll = true;
             continue;
           }
           throw error;
@@ -344,7 +348,7 @@ export async function waitForAnswer({
         if (!data) break;
         if (!Array.isArray(data.items)) throw Object.assign(new Error('Неожиданный ответ Capy: в /messages отсутствует массив items.'), { uncertain: true });
         for (const item of data.items) {
-          if (isCursorMessage(item)) lastMessageId = item.id;
+          if (isCursorMessage(item) && !rejectedCursors.has(item.id)) lastMessageId = item.id;
           if (!afterBoundary) {
             if (item?.id === initialAfter || (item?.source === 'user' && hasFullLabel(item.text, { from: product, code: questionCode }))) afterBoundary = true;
             continue;
@@ -357,8 +361,8 @@ export async function waitForAnswer({
           }
         }
         const nextCursor = typeof data.cursor === 'string' && data.cursor.trim() ? data.cursor : null;
-        if (!nextCursor) { if (lastMessageId) cursor = lastMessageId; caughtUp = true; break; }
-        if (seenPageCursors.has(nextCursor)) break;
+        if (!nextCursor) { cursor = lastMessageId ?? (cursor && !rejectedCursors.has(cursor) ? cursor : null); caughtUp = true; break; }
+        if (seenPageCursors.has(nextCursor) || rejectedCursors.has(nextCursor)) break;
         seenPageCursors.add(nextCursor);
         cursor = nextCursor;
       }

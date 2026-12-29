@@ -347,6 +347,34 @@ test('400 fallback scans >50 pages, saves cursor across outages, and enforces qu
   assert.deepEqual([unl.outcome, unl.assistantMessages.map(m => m.id)], ['unlabelled', ['01JNEW']]);
 });
 
+test('persistent 400 on question id never reuses rejected cursor (with and without trailing tool) and fails only on 400 without after', async t => {
+  for (const [withPrev, withTool] of [[true, false], [false, true], [true, true]]) {
+    const seenAfter = [];
+    let poll = 0;
+    const base = await startStub(t, (req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      if (url.pathname === '/api/v1/threads/jam_01parus') { poll++; return json(res, 200, { id: 'jam_01parus', status: 'working', archived: false }); }
+      const after = url.searchParams.get('after');
+      seenAfter.push(after);
+      if (after === '01JQ_BAD') return json(res, 400, { _tag: 'BadRequestError', message: 'bad after' });
+      const items = [
+        ...(withPrev && !after ? [{ id: '01JPREV', source: 'assistant', text: 'Старый ответ.' }] : []),
+        { id: '01JQ_BAD', source: 'user', text: 'Вопрос\nОтвет для Маяк · c0ffee' },
+        ...(withTool ? [{ id: 'toolu_01', source: 'tool', text: 'working' }] : []),
+        ...(poll >= 2 ? [{ id: '01JANS', source: 'assistant', text: 'Ответ для Маяк · c0ffee\nПолучено.' }] : []),
+      ];
+      return json(res, 200, { items, cursor: null });
+    });
+    const c = makeClock();
+    const res = await waitForAnswer({ to: 'jam_01parus', after: '01JQ_BAD', code: 'c0ffee', from: 'Маяк', key: TEST_KEY, base, now: c.now, sleep: c.sleep });
+    assert.deepEqual([res.outcome, res.answer.text, seenAfter], ['replied', 'Получено.', ['01JQ_BAD', null, withPrev ? '01JPREV' : null]]);
+  }
+  const badBase = await startStub(t, (req, res) => req.url === '/api/v1/threads/jam_01parus'
+    ? json(res, 200, { id: 'jam_01parus', status: 'working', archived: false })
+    : json(res, 400, { _tag: 'BadRequestError', message: 'always 400' }));
+  await assert.rejects(() => waitForAnswer({ to: 'jam_01parus', after: '01JQ_BAD', code: 'c0ffee', from: 'Маяк', key: TEST_KEY, base: badBase, ...makeClock() }), err => err.status === 400);
+});
+
 test('transient poll failures recover, huge Retry-After respects deadline, timeout resumes via wait, and 401/403/404 abort with wait command', async t => {
   let step = 0, mode = 'recover', posts = 0;
   const base = await startStub(t, (req, res) => {
