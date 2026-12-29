@@ -445,17 +445,16 @@ function checkExpected(ctx, args, expected, target) {
 
 function checkIssueContext(binding, issue, issueId, context) {
   const scope = context && typeof context === 'object' && !Array.isArray(context) ? context : null;
-  if (!scope || scope.issueKey !== issue) return 'снимок не совпадает с задачей ' + issue;
+  if (!scope || !sameIssueNumber(scope.issueKey, issue)) return 'снимок не совпадает с задачей ' + issue;
   if (Array.isArray(scope.comments)) {
-    const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + issue;
     for (const comment of scope.comments) {
       if (!comment || typeof comment !== 'object') continue;
-      if ((comment.issueKey != null && comment.issueKey !== issue) ||
+      if ((comment.issueKey != null && !sameIssueNumber(comment.issueKey, issue)) ||
           (comment.issueId != null && comment.issueId !== issueId) ||
-          (comment.issue?.identifier != null && comment.issue.identifier !== issue) ||
+          (comment.issue?.identifier != null && !sameIssueNumber(comment.issue.identifier, issue)) ||
           (comment.issue?.id != null && comment.issue.id !== issueId) ||
           (typeof comment.url === 'string' && comment.url.trim() &&
-            !(comment.url === prefix || comment.url.startsWith(prefix + '/') || comment.url.startsWith(prefix + '#')))) {
+            !sameIssueUrl(comment.url, binding.workspace, issue, { allowBare: true }))) {
         return 'комментарии не принадлежат задаче ' + issue;
       }
     }
@@ -492,13 +491,14 @@ function dispatchTarget(ctx, args) {
 const stateRoot = value => currentName(value)?.replace(/\/+$/, '');
 const gitOverride = /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|GRAFT_FILE|SHALLOW_FILE|NAMESPACE|REPLACE_REF_BASE|QUARANTINE_PATH|PREFIX|IMPLICIT_WORK_TREE)$/;
 
-function sameIssueUrl(url, workspace, issue) {
+function sameIssueUrl(url, workspace, issue, { allowBare = false } = {}) {
   if (typeof url !== 'string') return false;
   const prefix = 'https://linear.app/' + workspace + '/issue/';
   if (!url.startsWith(prefix)) return false;
   const rest = url.slice(prefix.length);
   const sep = rest.search(/[\/#]/);
-  if (sep <= 0 || !sameIssueNumber(rest.slice(0, sep), issue)) return false;
+  const key = sep === -1 ? (allowBare ? rest : '') : rest.slice(0, sep);
+  if (!sameIssueNumber(key, issue)) return false;
   try { return new URL(url).href === url; }
   catch { return false; }
 }

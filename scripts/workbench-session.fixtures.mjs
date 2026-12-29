@@ -2056,6 +2056,25 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, enforces 
   refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', foreignCommentsKey]), /снимок не совпадает с поручением/, 1);
   refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', foreignCommentsUrl]), /комментарии не принадлежат задаче Q-1/, 1);
 
+  // MONO-1403: saved Q-1 attempt accepts fresh comments arriving under REN-1 with the same UUID, and refuses another UUID or key number.
+  const renamedComments = write(path.join(decisionsDir, 'ren1-comments.json'), {
+    issueId: issue, issueKey: 'REN-1',
+    comments: [{ id: 'c2', issueKey: 'REN-1', issueId: issue, issue: { id: issue, identifier: 'REN-1' },
+      url: `https://linear.app/${prod.workbench.workspace}/issue/REN-1#comment-c2`, body: 'Старт: сейчас ' + laneDigest }],
+  });
+  const renamedSpawn = f.run([agySpawn, '--request', spawnFile, '--owner-comments', renamedComments]);
+  assert.doesNotMatch(renamedSpawn.stderr, /Workbench, spawn/);
+  const renamedOtherRootUuid = write(path.join(decisionsDir, 'ren1-bad-uuid.json'), {
+    issueId: other, issueKey: 'REN-1',
+    comments: [{ id: 'c2', issueKey: 'REN-1', issueId: other, url: `https://linear.app/${prod.workbench.workspace}/issue/REN-1#comment-c2`, body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', renamedOtherRootUuid]), /снимок не совпадает с поручением/, 1);
+  const renamedOtherCommentUuid = write(path.join(decisionsDir, 'ren1-bad-comment-uuid.json'), {
+    issueId: issue, issueKey: 'REN-1',
+    comments: [{ id: 'c2', issueKey: 'REN-1', issueId: other, url: `https://linear.app/${prod.workbench.workspace}/issue/REN-1#comment-c2`, body: 'Старт: сейчас ' + laneDigest }],
+  });
+  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', renamedOtherCommentUuid]), /комментарии не принадлежат задаче Q-1/, 1);
+
   // Claude-only commands fail closed cleanly in Antigravity Workbench.
   refused(f.run([agyWb, 'before', '--role', 'handoff', '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
   refused(f.run([agyWb, 'after', '--agent', 'a1', '--name', 'x', '--session', session, '--read', 'r',
