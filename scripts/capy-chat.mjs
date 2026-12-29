@@ -130,11 +130,11 @@ export async function capyRequest(pathname, options = {}) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let response, raw;
     try {
-      response = await fetchImpl(url, { method, headers, body: payload, signal: AbortSignal.timeout(timeoutMs) });
+      response = await fetchImpl(url, { method, headers, body: payload, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
       raw = await response.text();
     } catch (error) {
       if (attempt < maxAttempts) { await sleep(baseDelayMs * 2 ** (attempt - 1)); continue; }
-      throw new Error(redactSecret(`Не удалось связаться с Capy после ${maxAttempts} попыток: ${error?.message || error}`, secret));
+      throw Object.assign(new Error(redactSecret(`Не удалось связаться с Capy после ${maxAttempts} попыток: ${error?.message || error}.`, secret)), { uncertain: true });
     }
     if (response.ok) {
       if (!raw.trim()) return {};
@@ -148,7 +148,7 @@ export async function capyRequest(pathname, options = {}) {
       if (attempt < maxAttempts) { await sleep(retryAfterMs ?? baseDelayMs * 2 ** (attempt - 1)); continue; }
     } else if (response.status >= 500 && response.status <= 599) {
       if (attempt < maxAttempts) { await sleep(baseDelayMs * 2 ** (attempt - 1)); continue; }
-      throw new Error(formatApiError(response.status, raw, secret, `после ${maxAttempts} попыток`));
+      throw Object.assign(new Error(formatApiError(response.status, raw, secret, `после ${maxAttempts} попыток`)), { uncertain: true });
     }
     throw new Error(formatApiError(response.status, raw, secret));
   }
@@ -210,12 +210,20 @@ export function formatOutgoingText(from, text) {
 
 export async function sendMessage({ from, to, text, clientKey, ...options }) {
   const outgoing = formatOutgoingText(from, text);
-  const dedupeKey = clientKey === undefined ? `mono-${crypto.randomUUID()}` : String(clientKey);
+  const dedupeKey = clientKey === undefined ? `mono-${crypto.randomUUID()}` : String(clientKey).trim();
   if (!dedupeKey || dedupeKey.length > MAX_CLIENT_KEY) throw new Error(`clientKey должен быть от 1 до ${MAX_CLIENT_KEY} знаков.`);
   const captain = findCaptain(await listCaptains(options), to);
-  const response = await capyRequest(`/threads/${encodeURIComponent(captain.id)}/message`, {
-    ...options, method: 'POST', body: { text: outgoing, delivery: 'queue', clientKey: dedupeKey },
-  });
+  let response;
+  try {
+    response = await capyRequest(`/threads/${encodeURIComponent(captain.id)}/message`, {
+      ...options, method: 'POST', body: { text: outgoing, delivery: 'queue', clientKey: dedupeKey },
+    });
+  } catch (error) {
+    if (error?.uncertain) {
+      throw new Error(`${error.message} Сообщение могло дойти: чтобы не отправить второе, повтори ту же команду с --client-key ${dedupeKey}`);
+    }
+    throw error;
+  }
   if (typeof response?.id !== 'string' || !response.id.trim()) {
     throw new Error('Неожиданный ответ Capy: после отправки сообщения отсутствует id.');
   }
@@ -228,8 +236,8 @@ function readStdinText(emptyHint) {
 }
 
 function parseSendArgs(argv) {
-  const values = { from: null, to: null, textFile: null };
-  const map = { '--from': 'from', '--to': 'to', '--text-file': 'textFile' };
+  const values = { from: null, to: null, textFile: null, clientKey: undefined };
+  const map = { '--from': 'from', '--to': 'to', '--text-file': 'textFile', '--client-key': 'clientKey' };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i], eq = arg.indexOf('='), flag = eq === -1 ? arg : arg.slice(0, eq), field = map[flag];
     if (!field) throw Object.assign(new Error(`Неизвестный аргумент: ${flag}`), { exitCode: 2 });
@@ -245,7 +253,7 @@ function parseSendArgs(argv) {
 
 function usage(exitCode = 2) {
   const out = exitCode === 0 ? console.log : console.error;
-  out('Использование:\n  pbpaste | node scripts/capy-chat.mjs key\n  node scripts/capy-chat.mjs key --remove\n  node scripts/capy-chat.mjs list\n  node scripts/capy-chat.mjs send --from <продукт> --to <имя или id> --text-file <файл или ->');
+  out('Использование:\n  pbpaste | node scripts/capy-chat.mjs key\n  node scripts/capy-chat.mjs key --remove\n  node scripts/capy-chat.mjs list\n  node scripts/capy-chat.mjs send --from <продукт> --to <имя или id> --text-file <файл или -> [--client-key <ключ>]');
   process.exit(exitCode);
 }
 
@@ -274,18 +282,18 @@ async function main(argv) {
       if (rest.length > 0) usage(2);
       const key = readKey();
       loadedSecret = key;
-      console.log(formatCaptains(await listCaptains({ key })));
+      console.log(redactSecret(formatCaptains(await listCaptains({ key })), loadedSecret));
       return;
     }
     if (command === 'send') {
-      const { from, to, textFile } = parseSendArgs(rest);
+      const { from, to, textFile, clientKey } = parseSendArgs(rest);
       const text = textFile === '-'
         ? readStdinText('Передай текст сообщения через стандартный ввод или укажи файл в --text-file.')
         : fs.readFileSync(textFile, 'utf8');
       const key = readKey();
       loadedSecret = key;
-      const result = await sendMessage({ from, to, text, key });
-      console.log(`messageId: ${result.id}\ncaptainId: ${result.captainId}\ncaptain: ${result.captainName}\ndeduped: ${result.deduped}`);
+      const result = await sendMessage({ from, to, text, clientKey, key });
+      console.log(redactSecret(`messageId: ${result.id}\ncaptainId: ${result.captainId}\ncaptain: ${result.captainName}\ndeduped: ${result.deduped}`, loadedSecret));
       return;
     }
     usage(2);

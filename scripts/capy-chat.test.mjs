@@ -57,24 +57,19 @@ test('key save, permissions 0700/0600, CAPY_API_KEY precedence, remove, and miss
     json(res, 401, { _tag: 'UnauthorizedError', message: `bad header ${req.headers.authorization}` });
   });
 
-  const noKey = await runCli(['list'], { home, base });
-  assert.equal(noKey.status, 1);
-  assert.match(noKey.stderr, /Нет ключа Capy.*key/u);
-
-  const argReject = await runCli(['key', TEST_KEY], { home, base });
-  assert.equal(argReject.status, 2);
-  assert.ok(!argReject.stdout.includes(TEST_KEY) && !argReject.stderr.includes(TEST_KEY));
+  for (const [args, code, check] of [
+    [['list'], 1, r => assert.match(r.stderr, /Нет ключа Capy.*key/u)],
+    [['key', TEST_KEY], 2, r => assert.ok(!r.stdout.includes(TEST_KEY) && !r.stderr.includes(TEST_KEY))],
+  ]) { const r = await runCli(args, { home, base }); assert.equal(r.status, code); check(r); }
 
   const badSave = await runCli(['key'], { home, base, input: 'capy_bad_secret_000\n' });
   assert.equal(badSave.status, 1);
   assert.match(badSave.stderr, /401/);
-  assert.ok(!badSave.stderr.includes('capy_bad_secret_000'));
-  assert.equal(fs.existsSync(path.join(home, '.mono', 'capy', 'key')), false);
+  assert.ok(!badSave.stderr.includes('capy_bad_secret_000') && !fs.existsSync(path.join(home, '.mono', 'capy', 'key')));
 
   const saved = await runCli(['key'], { home, base, input: `${TEST_KEY}\n` });
   assert.equal(saved.status, 0, saved.stderr);
-  assert.match(saved.stdout, /сохранён.*1/u);
-  assert.ok(!saved.stdout.includes(TEST_KEY) && !saved.stderr.includes(TEST_KEY));
+  assert.ok(/сохранён.*1/u.test(saved.stdout) && !saved.stdout.includes(TEST_KEY) && !saved.stderr.includes(TEST_KEY));
 
   const dir = path.join(home, '.mono', 'capy'), file = path.join(dir, 'key');
   assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
@@ -84,7 +79,6 @@ test('key save, permissions 0700/0600, CAPY_API_KEY precedence, remove, and miss
   const envWin = await runCli(['list'], { home, base, extraEnv: { CAPY_API_KEY: 'capy_env_override_123' } });
   assert.equal(envWin.status, 0, envWin.stderr);
   assert.equal(seenAuth.at(-1), 'Bearer capy_env_override_123');
-
   assert.equal((await runCli(['key', '--remove'], { home, base })).status, 0);
   assert.equal(fs.existsSync(file), false);
   assert.equal((await runCli(['key', '--remove'], { home, base })).status, 0);
@@ -95,7 +89,7 @@ test('list paginates cursors without writing state and rejects cursor loops', as
   const base = await startStub(t, (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1'), cursor = url.searchParams.get('cursor');
     if (url.pathname === '/api/v1/captains' && !cursor) {
-      return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', description: 'Чат\nПаруса', status: 'working', archived: false }], cursor: 'page-2' });
+      return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', description: `Чат\nПаруса ${TEST_KEY}`, status: 'working', archived: false }], cursor: 'page-2' });
     }
     if (url.pathname === '/api/v1/captains' && cursor === 'page-2') {
       return json(res, 200, { items: [{ id: 'jam_02old', name: 'Архив', description: 'Старый', status: 'idle', archived: true }], cursor: null });
@@ -105,7 +99,8 @@ test('list paginates cursors without writing state and rejects cursor loops', as
 
   const listed = await runCli(['list'], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
   assert.equal(listed.status, 0, listed.stderr);
-  assert.match(listed.stdout, /Парус \| jam_01parus \| working \| Чат Паруса/u);
+  assert.match(listed.stdout, /Парус \| jam_01parus \| working \| Чат Паруса \[скрыто\]/u);
+  assert.ok(!listed.stdout.includes(TEST_KEY));
   assert.match(listed.stdout, /Архив \| jam_02old \| archived \| Старый/u);
   assert.equal(fs.existsSync(path.join(home, '.mono')), false);
 
@@ -121,7 +116,7 @@ test('send resolves name case-insensitively, adds prefix, uses queue, and suppor
     }
     if (req.method === 'POST' && req.url === '/api/v1/threads/jam_01parus/message') {
       sent.push(JSON.parse(rawBody));
-      return json(res, 200, { id: `01JMSG00${sent.length}`, deduped: false });
+      return json(res, 200, { id: `01JMSG00${sent.length}_${TEST_KEY}`, deduped: false });
     }
     res.writeHead(404).end();
   });
@@ -130,7 +125,7 @@ test('send resolves name case-insensitively, adds prefix, uses queue, and suppor
   fs.writeFileSync(msgFile, 'Проверь статус сборки.');
   const resFile = await runCli(['send', '--from', 'Маяк', '--to', 'парус', '--text-file', msgFile], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
   assert.equal(resFile.status, 0, resFile.stderr);
-  assert.match(resFile.stdout, /messageId: 01JMSG001\ncaptainId: jam_01parus\ncaptain: Парус/u);
+  assert.match(resFile.stdout, /messageId: 01JMSG001_\[скрыто\]\ncaptainId: jam_01parus\ncaptain: Парус/u);
   assert.ok(!resFile.stdout.includes(TEST_KEY));
   assert.equal(sent[0].delivery, 'queue');
   assert.ok(sent[0].clientKey.length > 0 && sent[0].clientKey.length <= 64);
@@ -228,4 +223,40 @@ test('non-retryable 404, finite retry limits, and secret redaction', async t => 
   assert.equal(parseRetryAfter('2'), 2000);
   assert.equal(parseRetryAfter('Wed, 30 Dec 2026 00:00:05 GMT', Date.parse('Wed, 30 Dec 2026 00:00:00 GMT')), 5000);
   assert.equal(redactSecret(`token=${TEST_KEY} Bearer other_tok`, TEST_KEY), 'token=[скрыто] Bearer [скрыто]');
+});
+
+test('uncertain POST suggests --client-key for deduped retry, definite errors and list failures do not, redirects do not follow', async t => {
+  const home = makeTempHome(t), inbox = new Map();
+  let dropAll = true, targetHits = 0, redirHits = 0;
+  const targetBase = await startStub(t, (_, res) => { targetHits++; res.writeHead(200).end('{}'); });
+  const redirBase = await startStub(t, (_, res) => { redirHits++; res.writeHead(307, { location: `${targetBase}/stolen` }).end(); });
+  const base = await startStub(t, (req, res, rawBody) => {
+    if (req.method === 'GET') return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    const body = JSON.parse(rawBody);
+    const existing = inbox.get(body.clientKey);
+    if (!existing) inbox.set(body.clientKey, { id: '01JLOST1', text: body.text });
+    if (dropAll) return req.socket.destroy();
+    json(res, 200, { id: inbox.get(body.clientKey).id, deduped: Boolean(existing) });
+  });
+
+  const msgFile = path.join(home, 'msg.txt');
+  fs.writeFileSync(msgFile, 'Не дублируй.');
+  const lost = await runCli(['send', '--from', 'Маяк', '--to', 'Парус', '--text-file', msgFile], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.equal(lost.status, 1);
+  const keyMatch = /Сообщение могло дойти:.*--client-key (\S+)/u.exec(lost.stderr);
+  assert.ok(keyMatch, lost.stderr);
+  dropAll = false;
+  const retry = await runCli(['send', '--from', 'Маяк', '--to', 'Парус', '--text-file', msgFile, '--client-key', keyMatch[1]], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.match(retry.stdout, /messageId: 01JLOST1\ncaptainId: jam_01parus\ncaptain: Парус\ndeduped: true/u);
+  assert.equal(inbox.size, 1);
+
+  const errBase = await startStub(t, (req, res) => req.method === 'GET'
+    ? json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null })
+    : json(res, 409, { _tag: 'ConflictError' }));
+  await assert.rejects(() => sendMessage({ from: 'Маяк', to: 'Парус', text: 'x', key: TEST_KEY, base: errBase, sleep: async () => {} }), err => !err.message.includes('--client-key'));
+  const downBase = await startStub(t, (_, res) => json(res, 503, { _tag: 'Down' }));
+  await assert.rejects(() => sendMessage({ from: 'Маяк', to: 'Парус', text: 'x', key: TEST_KEY, base: downBase, maxAttempts: 2, sleep: async () => {} }), err => !err.message.includes('--client-key'));
+  await assert.rejects(() => capyRequest('/captains', { key: TEST_KEY, base: redirBase, sleep: async () => {} }), /Ошибка Capy \(307\)/u);
+  assert.deepEqual([redirHits, targetHits], [1, 0]);
 });
