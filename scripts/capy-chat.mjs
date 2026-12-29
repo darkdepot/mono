@@ -129,31 +129,36 @@ export async function capyRequest(pathname, options = {}) {
   const url = `${base.replace(/\/+$/u, '')}${pathname.startsWith('/') ? pathname : `/${pathname}`}`;
   const headers = { Authorization: `Bearer ${secret}`, Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) };
   const payload = body !== undefined ? JSON.stringify(body) : undefined;
+  let uncertain = false;
+  const fail = (message, forceUncertain = false) => Object.assign(new Error(message), uncertain || forceUncertain ? { uncertain: true } : {});
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let response, raw;
     try {
       response = await fetchImpl(url, { method, headers, body: payload, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
       raw = await response.text();
     } catch (error) {
+      uncertain = true;
       if (attempt < maxAttempts) { await sleep(baseDelayMs * 2 ** (attempt - 1)); continue; }
-      throw Object.assign(new Error(redactSecret(`Не удалось связаться с Capy после ${maxAttempts} попыток: ${error?.message || error}.`, secret)), { uncertain: true });
+      throw fail(redactSecret(`Не удалось связаться с Capy после ${maxAttempts} попыток: ${error?.message || error}.`, secret));
     }
     if (response.ok) {
       if (!raw.trim()) return {};
-      try { return JSON.parse(raw); } catch { throw new Error(redactSecret(`Capy вернул некорректный JSON (${response.status}).`, secret)); }
+      try { return JSON.parse(raw); } catch { throw fail(redactSecret(`Capy вернул некорректный JSON (${response.status}).`, secret), true); }
     }
     if (response.status === 429) {
       const retryAfterMs = parseRetryAfter(response.headers?.get?.('retry-after'));
+      const tail = !uncertain && method === 'POST' ? 'сообщение не отправлено, повтори позже' : 'повтори позже';
       if (retryAfterMs !== null && retryAfterMs > maxRetryAfterMs) {
-        throw new Error(formatApiError(429, raw, secret, `Capy просит подождать ${Math.ceil(retryAfterMs / 1000)} с, повтори позже`));
+        throw fail(formatApiError(429, raw, secret, `Capy просит подождать ${Math.ceil(retryAfterMs / 1000)} с, ${tail}`));
       }
       if (attempt < maxAttempts) { await sleep(retryAfterMs ?? baseDelayMs * 2 ** (attempt - 1)); continue; }
-      throw new Error(formatApiError(429, raw, secret, method === 'POST' ? 'сообщение не отправлено, повтори позже' : 'повтори позже'));
+      throw fail(formatApiError(429, raw, secret, tail));
     } else if (response.status >= 500 && response.status <= 599) {
+      uncertain = true;
       if (attempt < maxAttempts) { await sleep(baseDelayMs * 2 ** (attempt - 1)); continue; }
-      throw Object.assign(new Error(formatApiError(response.status, raw, secret, `после ${maxAttempts} попыток`)), { uncertain: true });
+      throw fail(formatApiError(response.status, raw, secret, `после ${maxAttempts} попыток`));
     }
-    throw new Error(formatApiError(response.status, raw, secret));
+    throw fail(formatApiError(response.status, raw, secret));
   }
 }
 
@@ -221,14 +226,14 @@ export async function sendMessage({ from, to, text, clientKey, ...options }) {
     response = await capyRequest(`/threads/${encodeURIComponent(captain.id)}/message`, {
       ...options, method: 'POST', body: { text: outgoing, delivery: 'queue', clientKey: dedupeKey },
     });
+    if (typeof response?.id !== 'string' || !response.id.trim()) {
+      throw Object.assign(new Error('Неожиданный ответ Capy: после отправки сообщения отсутствует id.'), { uncertain: true });
+    }
   } catch (error) {
     if (error?.uncertain) {
       throw new Error(`${error.message} Сообщение могло дойти: чтобы не отправить второе, повтори ту же команду с --client-key ${dedupeKey}`);
     }
     throw error;
-  }
-  if (typeof response?.id !== 'string' || !response.id.trim()) {
-    throw new Error('Неожиданный ответ Capy: после отправки сообщения отсутствует id.');
   }
   return { id: response.id, deduped: Boolean(response.deduped), captainId: captain.id, captainName: captain.name };
 }

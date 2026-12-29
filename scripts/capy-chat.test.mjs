@@ -197,23 +197,13 @@ test('non-retryable 404, finite retry limits, and secret redaction', async t => 
     json(res, 503, { _tag: 'UnavailableError', message: `Bearer ${TEST_KEY}` });
   });
 
-  await assert.rejects(() => capyRequest('/404', { key: TEST_KEY, base, sleep: async () => {} }), err => {
-    assert.match(err.message, /404.*NotFoundError/u);
-    assert.ok(!err.message.includes(TEST_KEY) && err.message.includes('[скрыто]'));
-    return true;
-  });
+  await assert.rejects(() => capyRequest('/404', { key: TEST_KEY, base, sleep: async () => {} }), err => /404.*NotFoundError/u.test(err.message) && !err.message.includes(TEST_KEY) && err.message.includes('[скрыто]'));
   assert.equal(hits, 1);
-
   hits = 0;
   await assert.rejects(() => capyRequest('/429-long', { key: TEST_KEY, base, maxRetryAfterMs: 5000, sleep: async () => { throw new Error('no sleep'); } }), /подождать 3600 с/u);
   assert.equal(hits, 1);
-
   hits = 0;
-  await assert.rejects(() => capyRequest('/503', { key: TEST_KEY, base, maxAttempts: 3, sleep: async () => {} }), err => {
-    assert.match(err.message, /503.*после 3 попыток/u);
-    assert.ok(!err.message.includes(TEST_KEY));
-    return true;
-  });
+  await assert.rejects(() => capyRequest('/503', { key: TEST_KEY, base, maxAttempts: 3, sleep: async () => {} }), err => /503.*после 3 попыток/u.test(err.message) && !err.message.includes(TEST_KEY));
   assert.equal(hits, 3);
   await assert.rejects(() => capyRequest('/429-plain', { method: 'POST', body: {}, key: TEST_KEY, base, maxAttempts: 2, sleep: async () => {} }), /429.*сообщение не отправлено, повтори позже/u);
   assert.equal(parseRetryAfter('2'), 2000);
@@ -223,36 +213,50 @@ test('non-retryable 404, finite retry limits, and secret redaction', async t => 
 
 test('uncertain POST suggests --client-key for deduped retry, definite errors and list failures do not, redirects do not follow', async t => {
   const home = makeTempHome(t), inbox = new Map();
-  let dropAll = true, targetHits = 0, redirHits = 0;
+  let mode = 'drop-all', postCount = 0, targetHits = 0, redirHits = 0;
   const targetBase = await startStub(t, (_, res) => { targetHits++; res.writeHead(200).end('{}'); });
-  const redirBase = await startStub(t, (_, res) => { redirHits++; res.writeHead(307, { location: `${targetBase}/stolen` }).end(); });
   const base = await startStub(t, (req, res, rawBody) => {
-    if (req.method === 'GET') return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
-    const body = JSON.parse(rawBody);
-    const existing = inbox.get(body.clientKey);
-    if (!existing) inbox.set(body.clientKey, { id: '01JLOST1', text: body.text });
-    if (dropAll) return req.socket.destroy();
-    json(res, 200, { id: inbox.get(body.clientKey).id, deduped: Boolean(existing) });
+    if (mode === 'redir') { redirHits++; return res.writeHead(307, { location: `${targetBase}/stolen` }).end(); }
+    if (req.method === 'GET') return mode === 'down-list'
+      ? json(res, 503, { _tag: 'Down' })
+      : json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    postCount++;
+    const body = JSON.parse(rawBody), existing = inbox.get(body.clientKey);
+    if (mode === 'drop-all' || mode === 'drop-429') {
+      if (!existing) inbox.set(body.clientKey, { id: `01J${inbox.size + 1}` });
+      return mode === 'drop-all' || postCount === 1 ? req.socket.destroy() : json(res, 429, { _tag: 'RateLimitError' }, { 'retry-after': '0' });
+    }
+    if (mode === 'ok') return json(res, 200, { id: existing.id, deduped: Boolean(existing) });
+    if (mode === 'bad-json') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{broken'); }
+    if (mode === 'no-id') return json(res, 200, { deduped: false });
+    if (mode === '429') return json(res, 429, { _tag: 'RateLimitError' });
+    json(res, 409, { _tag: 'ConflictError' });
   });
 
   const msgFile = path.join(home, 'msg.txt');
   fs.writeFileSync(msgFile, 'Не дублируй.');
   const lost = await runCli(['send', '--from', 'Маяк', '--to', 'Парус', '--text-file', msgFile], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
-  assert.equal(lost.status, 1);
   const keyMatch = /Сообщение могло дойти:.*--client-key (\S+)/u.exec(lost.stderr);
-  assert.ok(keyMatch, lost.stderr);
-  dropAll = false;
+  assert.ok(lost.status === 1 && keyMatch, lost.stderr);
+  mode = 'ok';
   const retry = await runCli(['send', '--from', 'Маяк', '--to', 'Парус', '--text-file', msgFile, '--client-key', keyMatch[1]], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
   assert.equal(retry.status, 0, retry.stderr);
-  assert.match(retry.stdout, /messageId: 01JLOST1\ncaptainId: jam_01parus\ncaptain: Парус\ndeduped: true/u);
-  assert.equal(inbox.size, 1);
+  assert.ok(/messageId: 01J1\ncaptainId: jam_01parus\ncaptain: Парус\ndeduped: true/u.test(retry.stdout) && inbox.size === 1);
 
-  const errBase = await startStub(t, (req, res) => req.method === 'GET'
-    ? json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null })
-    : json(res, 409, { _tag: 'ConflictError' }));
-  await assert.rejects(() => sendMessage({ from: 'Маяк', to: 'Парус', text: 'x', key: TEST_KEY, base: errBase, sleep: async () => {} }), err => !err.message.includes('--client-key'));
-  const downBase = await startStub(t, (_, res) => json(res, 503, { _tag: 'Down' }));
-  await assert.rejects(() => sendMessage({ from: 'Маяк', to: 'Парус', text: 'x', key: TEST_KEY, base: downBase, maxAttempts: 2, sleep: async () => {} }), err => !err.message.includes('--client-key'));
-  await assert.rejects(() => capyRequest('/captains', { key: TEST_KEY, base: redirBase, sleep: async () => {} }), /Ошибка Capy \(307\)/u);
+  for (const [m, expectHint, pattern] of [['drop-429', true, null], ['bad-json', true, null], ['no-id', true, null], ['429', false, /сообщение не отправлено/u], ['409', false, null], ['down-list', false, null]]) {
+    mode = m; postCount = 0; inbox.clear();
+    let err;
+    try { await sendMessage({ from: 'Маяк', to: 'Парус', text: 'x', key: TEST_KEY, base, maxAttempts: 2, sleep: async () => {} }); } catch (e) { err = e; }
+    assert.ok(err && err.message.includes('--client-key') === expectHint, `${m}: ${err?.message}`);
+    if (pattern) assert.match(err.message, pattern);
+    if (m === 'drop-429') {
+      assert.doesNotMatch(err.message, /не отправлено/u);
+      mode = 'ok';
+      const retried = await sendMessage({ from: 'Маяк', to: 'Парус', text: 'x', clientKey: /--client-key (\S+)/u.exec(err.message)[1], key: TEST_KEY, base, sleep: async () => {} });
+      assert.deepEqual([retried.deduped, inbox.size], [true, 1]);
+    }
+  }
+  mode = 'redir';
+  await assert.rejects(() => capyRequest('/captains', { key: TEST_KEY, base, sleep: async () => {} }), /Ошибка Capy \(307\)/u);
   assert.deepEqual([redirHits, targetHits], [1, 0]);
 });
