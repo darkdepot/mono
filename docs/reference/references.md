@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежит <!-- count:references -->35<!-- /count --> файлов с правилами для скиллов и требованиями к документам.
+summary: В папке references/ лежит <!-- count:references -->36<!-- /count --> файлов с правилами для скиллов и требованиями к документам.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -60,6 +60,7 @@ sources:
 
 | Файл | Назначение |
 | --- | --- |
+| [`orchestrators-talk.md`](../../references/orchestrators-talk.md) | Как оркестратору найти оркестратора другого продукта и передать ему сообщение |
 | [`worker-contract.md`](../../references/worker-contract.md) | Обязанности и отчёт исполнителя |
 | [`landing.md`](../../references/landing.md) | Порядок слияния и сборка списка изменений |
 
