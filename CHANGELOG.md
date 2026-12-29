@@ -31,6 +31,9 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 <!-- fragment: MONO-1413 sha256:f8e304b182eb815643cc493e7732108a8dff7ba20a32f06a38d30df66f90e613 -->
 - В шаблон правил Captain (`templates/capy/AGENTS.md`) добавлены правила общения с другими оркестраторами и метки сообщений (`Ответ для <продукт> · <код>`, `Для <продукт>: …`), а в инструкцию подключения (`docs/capy.md`) — необязательный шаг «Связь с оркестраторами на Mac» (MONO-1413)
 
+<!-- fragment: MONO-1415 sha256:1904756b7f2e223b709c8eba43fce2267f3623e823b8904c3656cae5431fb984 -->
+- В `scripts/capy-chat.mjs` проверка терминала в `readStdinText` переведена с `process.stdin.isTTY` на `tty.isatty(0)`, чтобы чтение ключа и `--text-file -` из трубы не падало с `EAGAIN`, когда данные приходят после запуска команды (MONO-1415)
+
 ## [0.103.2] - 2026-12-29
 
 - Переименовали команду в Linear или сменили её букву: Mono работает дальше, файлы править и переустанавливать не нужно.
