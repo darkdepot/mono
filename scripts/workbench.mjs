@@ -10,7 +10,7 @@ import { checkWorkbenchRole, currentRoute, isPluginRole, PLUGIN_ROLES, selectWor
 import { home, installerRoot, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
-import { checkLinearTarget, uuid } from './workbench-linear.mjs';
+import { checkLinearTarget, issueKey, sameIssueNumber, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { configFile, sameSettingsFile } from './settings.mjs';
@@ -445,17 +445,16 @@ function checkExpected(ctx, args, expected, target) {
 
 function checkIssueContext(binding, issue, issueId, context) {
   const scope = context && typeof context === 'object' && !Array.isArray(context) ? context : null;
-  if (!scope || scope.issueKey !== issue) return 'снимок не совпадает с задачей ' + issue;
+  if (!scope || !sameIssueNumber(scope.issueKey, issue)) return 'снимок не совпадает с задачей ' + issue;
   if (Array.isArray(scope.comments)) {
-    const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + issue;
     for (const comment of scope.comments) {
       if (!comment || typeof comment !== 'object') continue;
-      if ((comment.issueKey != null && comment.issueKey !== issue) ||
+      if ((comment.issueKey != null && !sameIssueNumber(comment.issueKey, issue)) ||
           (comment.issueId != null && comment.issueId !== issueId) ||
-          (comment.issue?.identifier != null && comment.issue.identifier !== issue) ||
+          (comment.issue?.identifier != null && !sameIssueNumber(comment.issue.identifier, issue)) ||
           (comment.issue?.id != null && comment.issue.id !== issueId) ||
           (typeof comment.url === 'string' && comment.url.trim() &&
-            !(comment.url === prefix || comment.url.startsWith(prefix + '/') || comment.url.startsWith(prefix + '#')))) {
+            !sameIssueUrl(comment.url, binding.workspace, issue, { allowBare: true }))) {
         return 'комментарии не принадлежат задаче ' + issue;
       }
     }
@@ -492,6 +491,18 @@ function dispatchTarget(ctx, args) {
 const stateRoot = value => currentName(value)?.replace(/\/+$/, '');
 const gitOverride = /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|GRAFT_FILE|SHALLOW_FILE|NAMESPACE|REPLACE_REF_BASE|QUARANTINE_PATH|PREFIX|IMPLICIT_WORK_TREE)$/;
 
+function sameIssueUrl(url, workspace, issue, { allowBare = false } = {}) {
+  if (typeof url !== 'string') return false;
+  const prefix = 'https://linear.app/' + workspace + '/issue/';
+  if (!url.startsWith(prefix)) return false;
+  const rest = url.slice(prefix.length);
+  const sep = rest.search(/[\/#]/);
+  const key = sep === -1 ? (allowBare ? rest : '') : rest.slice(0, sep);
+  if (!sameIssueNumber(key, issue)) return false;
+  try { return new URL(url).href === url; }
+  catch { return false; }
+}
+
 export function checkWorkbenchState(args, role = 'QA', command, budget) {
   let ctx;
   try {
@@ -503,14 +514,13 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
     need(current.mode === 'work' && (!args.root || stateRoot(args.root) === current.root) &&
       (!args.config || sameSettingsFile(args.config, current.config)) &&
       (!args.repo || args.repo.toLowerCase() === binding.repository) &&
-      (!args.issue || args.issue.startsWith(current.teamKey + '-')), 'другое состояние ' + role);
+      (!args.issue || issueKey(args.issue)), 'другое состояние ' + role);
     if (args.root) args.root = current.root;
     if (role === 'dispatch') return dispatchTarget(ctx, args);
     if (role === 'retire') {
       need(args.root === current.root && args.issue &&
-        (!args.repair || args.repair.startsWith(current.teamKey + '-')) &&
-        (!args.closeout || args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '/') ||
-          args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '#')),
+        (!args.repair || issueKey(args.repair)) &&
+        (!args.closeout || sameIssueUrl(args.closeout, binding.workspace, args.issue)),
         'другая попытка retire');
       return { ...current, productRoot: binding.productRoot };
     }
@@ -562,9 +572,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       sameProduct(worker.product_name, current.product) && worker.worktree === path.join(binding.productRoot, '.worktrees', args.issue),
       'другой запуск исполнителя');
     if (args.taskChange) {
-      const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + args.issue;
-      need(args.taskChange.startsWith(prefix) && ['/', '#'].includes(args.taskChange[prefix.length]) &&
-        new URL(args.taskChange).href === args.taskChange, 'другое поручение продолжения');
+      need(sameIssueUrl(args.taskChange, binding.workspace, args.issue), 'другое поручение продолжения');
     }
     if (worker || args.pins) {
       const file = currentName(worker ? worker.pins.file : args.pins);
@@ -572,7 +580,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       const dir = path.dirname(file);
       const match = /^([A-Z][A-Z0-9]*-\d+)-a[1-9]\d*$/.exec(path.basename(dir));
       need(path.dirname(dir) === path.join(current.root, 'dispatch') && path.basename(file) === 'pins.json' &&
-        match?.[1].startsWith(current.teamKey + '-'), 'другая папка попытки QA');
+        issueKey(match?.[1]), 'другая папка попытки QA');
       const pins = json(file);
       if (worker) {
         const saved = json(path.join(dir, 'spawn.json'));
@@ -609,9 +617,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       need(stateRoot(pins.root) === current.root && sameProduct(pins.product, current.product) &&
         pins.shipRepo?.toLowerCase() === binding.repository, 'другой продукт попытки QA');
       if (args.report?.includes('://')) {
-        const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + match[1];
-        need(args.report.startsWith(prefix) && ['/', '#'].includes(args.report[prefix.length]) &&
-          new URL(args.report).href === args.report, 'другое пространство или задача отчёта QA');
+        need(sameIssueUrl(args.report, binding.workspace, match[1]), 'другое пространство или задача отчёта QA');
       }
     }
   } catch (error) { throw diagnostic(role, error, ctx?.bundle.product); }

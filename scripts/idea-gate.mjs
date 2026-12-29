@@ -18,6 +18,7 @@ import { launchConfig } from './model-profiles.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
 import { currentProduct, monoHome, productFolder } from './mono-home.mjs';
 import { packInstalled } from './decision-storage.mjs';
+import { sameIssueNumber } from './workbench-linear.mjs';
 
 // Pack defaults stand in for product settings only without an installed pack and without settings under either name.
 const noProductSettings = file => noSettingsFile(file) && !packInstalled();
@@ -546,7 +547,7 @@ export function evaluateIdeaConsent({
   const start = startComment ? parsePackageStart(startComment.body) : null;
   if (start) {
     if (start.project !== projectId) fail('other-project');
-    if (start.by === 'idea' && issueKey && !start.issues.split(',').map(pair => pair.match(START_ISSUE_PAIR)?.[1]).includes(issueKey))
+    if (start.by === 'idea' && issueKey && !start.issues.split(',').map(pair => pair.match(START_ISSUE_PAIR)?.[1]).some(member => sameIssueNumber(member, issueKey)))
       fail('issue-not-in-start');
   }
   const directIdea = !start && (approval !== undefined

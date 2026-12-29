@@ -549,3 +549,16 @@ test('MONO-1314: computePlaceSnapshotSha256 ignores Claude root .in_use dir and 
   fs.symlinkSync('VERSION', path.join(plugin, '.orphaned_at'));
   assert.notEqual(snap().sha256, base.sha256, 'symlink .orphaned_at at root must not be ignored');
 });
+
+test('MONO-1403: rollback completes when linearTeam was renamed in product settings', async t => {
+  const f = makeFakeEnv(t, 'mono-1403-rollback-');
+  const r1 = await f.runInstall('v1.1.0');
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  const current = JSON.parse(fs.readFileSync(f.config, 'utf8'));
+  atomicJson(f.config, { ...current, linearTeam: 'Renamed Team' });
+  atomicJson(path.join(f.tmp, 'fault.json'), { failRef: 'v1.2.0', failProfile: '.claude-second' });
+  const r2 = await f.runInstall('v1.2.0');
+  assert.equal(r2.outcome, 'rolled-back', JSON.stringify(r2));
+  const restored = JSON.parse(fs.readFileSync(path.join(f.root, 'workbench/ready.json'), 'utf8'));
+  assert.equal(restored.version, '1.1.0');
+});

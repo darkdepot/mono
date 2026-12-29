@@ -13,7 +13,7 @@ pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
 node "$pack/scripts/workbench.mjs" product
 ```
 
-- Сохрани `product`, `config`, `root` и `teamKey` из вывода `product` на всю сессию (проверки настроек, QA, watcher, исполнители).
+- Сохрани `product`, `config`, `root` и `teamKey` из вывода `product` на всю сессию (проверки настроек, QA, watcher, исполнители). Смена имени или буквы команды в Linear не требует переустановки Mono, а `linearTeam` в настройках продукта можно поправить когда удобно.
 - Работай только со встроенным `mcp__linear__`, не смешивай его с дублями. Запущенные сессии остаются на привязанном релизе (`MONO_BOUND_PACK_ROOT`) без хуков принятия U3/U4 и без синхронных блокировок `PreToolUse`.
 - Чат Codex остаётся на версии Mono, из которой запущен, чат Antigravity работает по `packRoots.antigravity`; `~/.claude` им не нужен. Значение `--host` в командах запуска: `claude-code`, `codex` или `antigravity`, по программе своего чата. Помощник этапа, `before`, `after` и помощник QA бывают только в чате Claude: в других чатах этап идёт в сессии проекта, QA в своей.
 

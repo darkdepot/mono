@@ -379,8 +379,13 @@ verify the workspace slug in the canonical Linear URL, team UUID and actual
 key there. Confirm both project identifiers, workspace and team for the
 read-only probe in advance. Never infer the key from the name. Distinct
 workspaces may use the same key. Multiple products may share one Linear
-team when its UUID, workspace and key agree. Give each its own verified
-probe target.
+team when its UUID and workspace agree. Give each its own verified
+probe target. Renaming the team or changing its key in Linear does not
+require reinstalling Mono or updating `products.json`, because binding uses
+`teamId`, product ID and repository. You can update `linearTeam` in the
+product config whenever convenient. Rolling back to 0.103.1 or older still
+checks the team name, so `linearTeam` must match `products.json` for that
+rollback.
 
 For a shared team add `targets` to each product in the private registry.
 Verify ownership outside the chat. Include every assigned project UUID,

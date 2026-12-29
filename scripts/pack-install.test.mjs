@@ -3433,6 +3433,9 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   assert.deepEqual(read(f.ready), ready);
   const original = read(changed);
   atomicJson(changed, { ...original, linearTeam: 'renamed' });
+  assert.equal(select(products[2].productRoot).status, 0);
+  assert.equal(releaseCheck(f, result).status, 0);
+  atomicJson(changed, { ...original, projectName: 'wrong-product' });
   assert.equal(select(products[2].productRoot).status, 1);
   assert.equal(select(products[1].productRoot).status, 0);
   assert.equal(select(clone).status, 0);

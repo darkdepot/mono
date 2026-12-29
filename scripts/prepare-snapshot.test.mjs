@@ -110,6 +110,15 @@ test('Blocked by requires --package-issues and validates predecessors via copyCh
   wj(path.join(preds, 'TEST-9/code-report.json'), { issue: 'TEST-9', phase: 'code', phase_result: 'implemented-needs-preflight', criteria: [] });
   const rOk = prepareSnapshot({ issue: 'TEST-10', out: path.join(dir, 'b3'), approvalComment: 'c-idea', inputs: [blocked], packageIssues: ['TEST-9', 'TEST-10'], predecessorsRoot: preds, repo, base: head });
   assert.equal(rOk.ok, true, JSON.stringify(rOk));
+
+  // MONO-1403: predecessor merged under old key (preds/TEST-9 with TEST-9 in merge.json/code-report.json), Linear now returns REN-9 / REN-10.
+  const renamedBlocked = rawInput(dir, 'ren-blk.json', [ideaC('c-idea', '2026-12-22T06:05:00Z')], {
+    issue: { id: ISSUE_ID, type: 'Issue', identifier: 'REN-10', project: { id: PROJ }, description: 'Body',
+      relations: [{ relationType: 'blockedBy', direction: 'inbound', issue: { identifier: 'REN-9' } }] },
+  });
+  const rRen = prepareSnapshot({ issue: 'REN-10', out: path.join(dir, 'b4'), approvalComment: 'c-idea', inputs: [renamedBlocked], packageIssues: ['TEST-9', 'TEST-10'], predecessorsRoot: preds, repo, base: head });
+  assert.equal(rRen.ok, true, JSON.stringify(rRen));
+  assert.equal(fs.existsSync(path.join(dir, 'b4/predecessors/REN-9/merge.json')), true);
 });
 
 test('dispatchIdea reports exact missing files alongside idea-gate: fail: read-failed project=null', t => {
