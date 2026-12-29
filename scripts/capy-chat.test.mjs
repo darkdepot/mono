@@ -856,4 +856,43 @@ test('inbox shows found questions on timeout (twice in a row) and 500, hides ans
   rereadPhase = 'answered';
   const closed = await checkInbox({ product: 'Маяк', root: rootReread, key: TEST_KEY, base: baseReread, sleep: async () => {} });
   assert.deepEqual([closed.questions.length, JSON.parse(fs.readFileSync(inboxStatePath(rootReread), 'utf8')).chats.jam_01parus.cursor], [0, '01JR_B']);
+
+  // Progress on 400 reread before reaching prior question + order preserved across two consecutive 400s then 500.
+  const rootProg = path.join(home, 'orch-prog');
+  fs.mkdirSync(rootProg, { recursive: true });
+  fs.writeFileSync(inboxStatePath(rootProg), JSON.stringify({ version: 1, chats: { jam_01parus: { cursor: 'p2' } } }));
+  let progRun = 1, progReread = false;
+  const progAfter = [];
+  const baseProg = await startStub(t, (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1'), after = url.searchParams.get('after');
+    if (url.pathname === '/api/v1/captains') return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    progAfter.push(after);
+    if (after === 'bad_p3') { progReread = true; return json(res, 400, { _tag: 'BadRequestError' }); }
+    if (!after) return json(res, 200, { items: [{ id: '01JM1', source: 'user', text: 'p1' }], cursor: 'p2' });
+    if (after === 'p2') {
+      if (progRun === 1 && progReread) return json(res, 429, { _tag: 'RateLimitError' }, { 'retry-after': '120' });
+      return json(res, 200, { items: [{ id: '01JM2', source: 'user', text: 'p2' }, { id: '01JQ1', source: 'assistant', text: 'Для Маяк: первый' }], cursor: progRun === 1 ? 'bad_p3' : 'p3' });
+    }
+    return json(res, 200, { items: [{ id: '01JQ2', source: 'assistant', text: 'Для Маяк: поздний' }], cursor: null });
+  });
+  const p1 = await checkInbox({ product: 'Маяк', root: rootProg, key: TEST_KEY, base: baseProg, timeoutMs: 60_000, ...makeClock() });
+  assert.deepEqual([p1.incomplete, p1.questions.map(q => q.id), JSON.parse(fs.readFileSync(inboxStatePath(rootProg), 'utf8')).chats.jam_01parus.cursor], [true, ['01JQ1'], 'p2']);
+  progRun = 2; progAfter.length = 0;
+  const p2 = await checkInbox({ product: 'Маяк', root: rootProg, key: TEST_KEY, base: baseProg, sleep: async () => {} });
+  assert.deepEqual([p2.questions.map(q => q.id), progAfter], [['01JQ1', '01JQ2'], ['p2', 'p3']]);
+
+  const rootTwo = path.join(home, 'orch-two400');
+  fs.mkdirSync(rootTwo, { recursive: true });
+  fs.writeFileSync(inboxStatePath(rootTwo), JSON.stringify({ version: 1, chats: { jam_01parus: { cursor: 'p2' } } }));
+  let resetsSeen = 0;
+  const baseTwo = await startStub(t, (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1'), after = url.searchParams.get('after');
+    if (url.pathname === '/api/v1/captains') return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    if (after === 'bad_1' || after === 'bad_2') { resetsSeen++; return json(res, 400, { _tag: 'BadRequestError' }); }
+    if (resetsSeen >= 2) return json(res, 500, { _tag: 'ServerError' });
+    if (after === 'p2') return json(res, 200, { items: [{ id: '01JQ_LATE', source: 'assistant', text: 'Для Маяк: поздний' }], cursor: 'bad_1' });
+    return json(res, 200, { items: [{ id: '01JQ_EARLY', source: 'assistant', text: 'Для Маяк: ранний' }], cursor: 'bad_2' });
+  });
+  const two = await checkInbox({ product: 'Маяк', root: rootTwo, key: TEST_KEY, base: baseTwo, maxAttempts: 1, sleep: async () => {} });
+  assert.deepEqual([two.errors.length, two.questions.map(q => q.id)], [1, ['01JQ_EARLY', '01JQ_LATE']]);
 });

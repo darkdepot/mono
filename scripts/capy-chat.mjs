@@ -566,7 +566,7 @@ export async function checkInbox({
       } catch (error) {
         if (error?.status === 400 && pageCursor !== null) {
           rejectedCursors.add(pageCursor);
-          for (const [id, entry] of unanswered) if (!priorUnanswered.has(id)) priorUnanswered.set(id, entry);
+          priorUnanswered = new Map([...unanswered, ...priorUnanswered]);
           unanswered = new Map();
           cursor = null; scanStartCursor = null; lastMessageId = null; seenPageCursors = new Set();
           persistChatCursor(captain.id, null);
@@ -600,7 +600,7 @@ export async function checkInbox({
 
       const oldestUnanswered = unanswered.values().next().value;
       const fallbackCursor = lastMessageId ?? (scanStartCursor && !rejectedCursors.has(scanStartCursor) ? scanStartCursor : null);
-      const boundedCursor = end => (priorUnanswered.size ? null : (oldestUnanswered ? oldestUnanswered.cursorBefore : end));
+      const boundedCursor = end => (oldestUnanswered ? oldestUnanswered.cursorBefore : end);
       if (!page.rawNext) {
         persistChatCursor(captain.id, boundedCursor(fallbackCursor));
         caughtUp = true;
