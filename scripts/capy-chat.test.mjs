@@ -373,6 +373,20 @@ test('persistent 400 on question id never reuses rejected cursor (with and witho
     ? json(res, 200, { id: 'jam_01parus', status: 'working', archived: false })
     : json(res, 400, { _tag: 'BadRequestError', message: 'always 400' }));
   await assert.rejects(() => waitForAnswer({ to: 'jam_01parus', after: '01JQ_BAD', code: 'c0ffee', from: 'Маяк', key: TEST_KEY, base: badBase, ...makeClock() }), err => err.status === 400);
+
+  for (const prefixCount of [2, 5]) {
+    const history = [...Array.from({ length: prefixCount }, (_, i) => ({ id: `01JM${i + 1}`, source: 'user', text: `old ${i + 1}` })),
+      { id: '01JQ_BAD', source: 'user', text: 'Вопрос\nОтвет для Маяк · c0ffee' }, { id: '01JANS', source: 'assistant', text: 'Ответ для Маяк · c0ffee\nЗа один опрос.' }];
+    const base = await startStub(t, (req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1'), after = url.searchParams.get('after');
+      if (url.pathname === '/api/v1/threads/jam_01parus') return json(res, 200, { id: 'jam_01parus', status: 'working', archived: false });
+      if (after === '01JQ_BAD') return json(res, 400, { _tag: 'BadRequestError', message: 'bad after' });
+      const start = after ? history.findIndex(m => m.id === after) + 1 : 0, slice = history.slice(start, start + 3);
+      return json(res, 200, { items: slice, cursor: start + 3 < history.length ? slice.at(-1).id : null });
+    });
+    const c = makeClock(), res = await waitForAnswer({ to: 'jam_01parus', after: '01JQ_BAD', code: 'c0ffee', from: 'Маяк', key: TEST_KEY, base, now: c.now, sleep: c.sleep });
+    assert.deepEqual([res.outcome, res.answer.text, c.sleeps.length], ['replied', 'За один опрос.', 0]);
+  }
 });
 
 test('transient poll failures recover, huge Retry-After respects deadline, timeout resumes via wait, and 401/403/404 abort with wait command', async t => {

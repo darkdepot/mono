@@ -362,9 +362,10 @@ export async function waitForAnswer({
         }
         const nextCursor = typeof data.cursor === 'string' && data.cursor.trim() ? data.cursor : null;
         if (!nextCursor) { cursor = lastMessageId ?? (cursor && !rejectedCursors.has(cursor) ? cursor : null); caughtUp = true; break; }
-        if (seenPageCursors.has(nextCursor) || rejectedCursors.has(nextCursor)) break;
-        seenPageCursors.add(nextCursor);
-        cursor = nextCursor;
+        const pageNext = rejectedCursors.has(nextCursor) ? lastMessageId : nextCursor;
+        if (!pageNext || seenPageCursors.has(pageNext)) break;
+        seenPageCursors.add(pageNext);
+        cursor = pageNext;
       }
 
       if (deadlineMs - now() <= 0) break;
