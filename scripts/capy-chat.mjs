@@ -610,8 +610,9 @@ export async function checkInbox({
     if (!caughtUp && !chatFailed) {
       incomplete = true;
       incompleteChats.push({ captainId: captain.id, captainName });
-    } else if (caughtUp) {
-      for (const { cursorBefore: _unused, ...pub } of unanswered.values()) questions.push(pub);
+    }
+    for (const { cursorBefore: _unused, ...pub } of unanswered.values()) {
+      questions.push({ ...pub, ...(!caughtUp ? { incomplete: true } : {}) });
     }
   }
   if (needsRepair) atomicJson(stateFile, state);
@@ -626,6 +627,7 @@ export function formatInbox(result) {
         `captainId: ${q.captainId}`,
         `captain: ${q.captainName}`,
         `createdAt: ${q.createdAt || 'неизвестно'}`,
+        ...(q.incomplete ? ['note: чат не дочитан, ответ на вопрос мог уже уйти; повторный reply второго сообщения не создаст.'] : []),
         ...(q.text ? ['', q.text] : []),
       ].join('\n')).join('\n\n---\n\n')
       : 'Новых вопросов от Captain нет.',

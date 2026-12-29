@@ -700,14 +700,16 @@ test('inbox saves cursor per page, never passes oldest unanswered question acros
   });
 
   const interrupted = await checkInbox({ product: 'Маяк', root, key: TEST_KEY, base: base1, maxAttempts: 1, sleep: async () => {} });
-  assert.equal(interrupted.errors.length, 1);
+  assert.deepEqual([interrupted.errors.length, interrupted.questions.map(q => [q.id, q.incomplete])], [1, [['01JQ1', true]]]);
+  assert.match(formatInbox(interrupted), /чат не дочитан, ответ на вопрос мог уже уйти; повторный reply второго сообщения не создаст\./u);
   // Saved 'p2' after page 1, then '01JM3' (before 01JQ1, NOT 'p3' or '01JQ1' or 'toolu_1') after page 2!
   assert.deepEqual(savedSnapshots, [['p2', 'p2'], ['p3', '01JM3']]);
   assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8')).chats.jam_01parus.cursor, '01JM3');
 
   failPage3 = false;
   const resumed = await checkInbox({ product: 'Маяк', root, key: TEST_KEY, base: base1, sleep: async () => {} });
-  assert.deepEqual(resumed.questions.map(q => q.id), ['01JQ1']);
+  assert.deepEqual([resumed.questions.map(q => q.id), resumed.questions[0].incomplete], [['01JQ1'], undefined]);
+  assert.doesNotMatch(formatInbox(resumed), /чат не дочитан/u);
   assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8')).chats.jam_01parus.cursor, '01JM3');
 
   // >50 pages (55 pages), saved 400 fallback, boundary 400 without loop, and tool cursor ignored.
@@ -779,4 +781,39 @@ test('inbox respects 429 retry-after and overall time budget, reply enforces 64-
   dropPost = false;
   const retried = await replyToQuestion({ from: 'Маяк', to: 'jam_01parus', question: '01JQ_DROP', text: 'Ответ.', key: TEST_KEY, base, sleep: async () => {} });
   assert.deepEqual([retried.deduped, retried.clientKey, inbox.size], [true, 're-01JQ_DROP', 1]);
+});
+
+test('inbox shows found questions on timeout (twice in a row) and 500, hides answered on read pages, and avoids duplicates after 400', async t => {
+  const home = makeTempHome(t), root = path.join(home, 'orch');
+  const page1 = [
+    { id: '01JM0', source: 'user', text: 'init' },
+    { id: '01JQ_DONE', source: 'assistant', text: 'Для Маяк: уже закрытый' },
+    { id: '01JR_DONE', source: 'user', text: 'Ок', clientKey: 're-01JQ_DONE' },
+    { id: '01JQ_OPEN', source: 'assistant', text: 'Для Маяк: проверь деплой', createdAt: '2026-12-30T10:00:00Z' },
+  ];
+  let mode = 'timeout';
+  const base = await startStub(t, (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1'), after = url.searchParams.get('after');
+    if (url.pathname === '/api/v1/captains') return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    if (after === '01JBAD_400') return json(res, 400, { _tag: 'BadRequestError' });
+    if (!after || after === '01JR_DONE') {
+      const idx = after ? page1.findIndex(m => m.id === after) + 1 : 0;
+      return json(res, 200, { items: page1.slice(idx), cursor: mode === '400-then-timeout' ? '01JBAD_400' : 'p2' });
+    }
+    return mode === '500' ? json(res, 500, { _tag: 'ServerError' }) : json(res, 429, { _tag: 'RateLimitError' }, { 'retry-after': '120' });
+  });
+
+  for (let i = 0; i < 2; i++) {
+    const c = makeClock(), r = await checkInbox({ product: 'Маяк', root, key: TEST_KEY, base, timeoutMs: 60_000, now: c.now, sleep: c.sleep });
+    assert.deepEqual([r.incomplete, r.errors.length, r.questions.map(q => [q.id, q.incomplete])], [true, 0, [['01JQ_OPEN', true]]]);
+    assert.match(formatInbox(r), /questionId: 01JQ_OPEN.*note: чат не дочитан, ответ на вопрос мог уже уйти; повторный reply второго сообщения не создаст\./su);
+    assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8')).chats.jam_01parus.cursor, '01JR_DONE');
+  }
+  mode = '500';
+  const r500 = await checkInbox({ product: 'Маяк', root, key: TEST_KEY, base, maxAttempts: 1, sleep: async () => {} });
+  assert.deepEqual([r500.errors.length, r500.questions.map(q => [q.id, q.incomplete])], [1, [['01JQ_OPEN', true]]]);
+  assert.match(formatInbox(r500), /note: чат не дочитан.*Недоступные чаты:.*500/su);
+  mode = '400-then-timeout';
+  const c400 = makeClock(), r400 = await checkInbox({ product: 'Маяк', root, key: TEST_KEY, base, timeoutMs: 60_000, now: c400.now, sleep: c400.sleep });
+  assert.deepEqual([r400.incomplete, r400.questions.map(q => q.id)], [true, ['01JQ_OPEN']]);
 });
