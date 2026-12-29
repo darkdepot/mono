@@ -8,7 +8,7 @@ import { monoHome } from './mono-home.mjs';
 
 export const DEFAULT_API_BASE = 'https://api.capy.ai/api/v1';
 const CAPTAINS_PAGE_LIMIT = 100, MAX_PAGES = 50, MAX_CLIENT_KEY = 64;
-const DEFAULT_TIMEOUT_MS = 20_000, DEFAULT_MAX_ATTEMPTS = 4, DEFAULT_BASE_DELAY_MS = 250, DEFAULT_MAX_RETRY_AFTER_MS = 30_000;
+const DEFAULT_TIMEOUT_MS = 10_000, DEFAULT_MAX_ATTEMPTS = 4, DEFAULT_BASE_DELAY_MS = 250, DEFAULT_MAX_RETRY_AFTER_MS = 30_000;
 const SELF = import.meta.filename;
 const KEY_CMD = `передай ключ на стандартный ввод, например: pbpaste | node "${SELF}" key`;
 const MISSING_KEY_HINT = `Нет ключа Capy: ${KEY_CMD} (или задай CAPY_API_KEY).`;
