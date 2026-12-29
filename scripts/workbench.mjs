@@ -10,7 +10,7 @@ import { checkWorkbenchRole, currentRoute, isPluginRole, PLUGIN_ROLES, selectWor
 import { home, installerRoot, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
-import { checkLinearTarget, uuid } from './workbench-linear.mjs';
+import { checkLinearTarget, issueKey, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { configFile, sameSettingsFile } from './settings.mjs';
@@ -503,12 +503,12 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
     need(current.mode === 'work' && (!args.root || stateRoot(args.root) === current.root) &&
       (!args.config || sameSettingsFile(args.config, current.config)) &&
       (!args.repo || args.repo.toLowerCase() === binding.repository) &&
-      (!args.issue || args.issue.startsWith(current.teamKey + '-')), 'другое состояние ' + role);
+      (!args.issue || issueKey(args.issue)), 'другое состояние ' + role);
     if (args.root) args.root = current.root;
     if (role === 'dispatch') return dispatchTarget(ctx, args);
     if (role === 'retire') {
       need(args.root === current.root && args.issue &&
-        (!args.repair || args.repair.startsWith(current.teamKey + '-')) &&
+        (!args.repair || issueKey(args.repair)) &&
         (!args.closeout || args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '/') ||
           args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '#')),
         'другая попытка retire');
@@ -572,7 +572,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       const dir = path.dirname(file);
       const match = /^([A-Z][A-Z0-9]*-\d+)-a[1-9]\d*$/.exec(path.basename(dir));
       need(path.dirname(dir) === path.join(current.root, 'dispatch') && path.basename(file) === 'pins.json' &&
-        match?.[1].startsWith(current.teamKey + '-'), 'другая папка попытки QA');
+        issueKey(match?.[1]), 'другая папка попытки QA');
       const pins = json(file);
       if (worker) {
         const saved = json(path.join(dir, 'spawn.json'));

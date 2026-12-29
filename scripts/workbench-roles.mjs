@@ -85,6 +85,15 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const routes = {};
   const routeErrors = {};
   const warnings = [];
+  if (typeof binding.teamName === 'string' && binding.teamName.trim() &&
+      typeof raw.linearTeam === 'string' && raw.linearTeam.trim() &&
+      binding.teamName !== raw.linearTeam) {
+    warnings.push({
+      product,
+      role: 'linearTeam',
+      reason: `имя команды в настройках (${raw.linearTeam}) отличается от списка продуктов (${binding.teamName}); привязка идёт по UUID`,
+    });
+  }
   for (const role of routeRoles) {
     const route = agentRoute({ role, host: 'claude-code' }, merged);
     const reason = notNative(role, route);
@@ -121,7 +130,8 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const summary = { stages: [...PLUGIN_STAGE_IDS], roleCount: Object.keys(roles).length, linear: 'mcp__linear__' };
   return {
     ...identity, fingerprint, summary, workRights, hook: null, roles,
-    ...(warnings.length ? { warnings, routeErrors } : {}),
+    ...(warnings.length ? { warnings } : {}),
+    ...(Object.keys(routeErrors).length ? { routeErrors } : {}),
   };
 }
 

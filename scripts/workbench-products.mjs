@@ -79,20 +79,20 @@ function checkout(dir, { repository, anchor }) {
 // registry. Validate the actual checkout and config, not only their path.
 export function checkWatcher(binding, config) {
   if (!binding) return;
-  const { productRoot, repository, product, anchor, teamName } = binding;
+  const { productRoot, repository, product, anchor } = binding;
   const root = currentName(productRoot);
   const file = settingsFile(currentName(config));
   regular(file);
   const settings = readJson(file);
-  requireProduct(file === configFile(root) && sameProduct(productId(settings), product) &&
-    (!teamName || settings.linearTeam === teamName), 'watcher config does not match product ' + product);
+  requireProduct(file === configFile(root) && sameProduct(productId(settings), product),
+    'watcher config does not match product ' + product);
   checkout(root, { repository, anchor: anchor ?? 'HEAD' });
 }
 
 export function checkSettings(binding, raw, mode) {
   checkLinear(binding, mode);
-  requireProduct(sameProduct(productId(raw), binding.product) && !!binding.product && typeof binding.teamName === 'string' &&
-    binding.teamName.trim() && binding.teamName === raw.linearTeam, 'изменён продукт или команда ' + binding.product);
+  requireProduct(sameProduct(productId(raw), binding.product) && !!binding.product,
+    'изменён продукт ' + binding.product);
 }
 
 function knownLocation(saved, current) {
@@ -185,24 +185,19 @@ export function registrations(file, mode = 'work') {
   regular(file);
   const source = readJson(file);
   requireProduct(Array.isArray(source) && source.length, 'пустой список продуктов');
-  const products = new Set(), paths = new Set(), repos = new Set();
-  const teamKeys = new Map(), teamIds = new Map();
+  const products = new Set(), paths = new Set(), repos = new Set(), teamWorkspaces = new Map();
   const entries = source.map(row => {
     const { product, productRoot, repository, anchor, copies, teamName, teamId, teamKey, workspace, probe } = row;
     requireProduct(typeof repository === 'string' && /^[\w-]+\/[\w.-]+$/.test(repository) &&
       typeof anchor === 'string' && /^[a-f\d]{40}$/.test(anchor) && Array.isArray(copies), 'неполная регистрация ' + product);
     const binding = { product, productRoot, repository: repository.toLowerCase(), anchor, teamName, teamId, teamKey, workspace,
       ...(probe !== undefined && { probe }), ...(row.targets !== undefined && { targets: row.targets }) };
-    // The team is a target constraint, not a product selector. Multiple
-    // repositories can use one verified pair, never conflicting aliases.
-    const key = workspace + '/' + teamKey;
+    // The team is identified by UUID within one workspace; its key may change on rename.
     requireProduct(!products.has(product) && !repos.has(binding.repository) &&
-      (!teamKeys.has(teamId) || teamKeys.get(teamId) === key) &&
-      (!teamIds.has(key) || teamIds.get(key) === teamId), 'неоднозначное подключение ' + product);
+      (!teamWorkspaces.has(teamId) || teamWorkspaces.get(teamId) === workspace), 'неоднозначное подключение ' + product);
     products.add(product);
     repos.add(binding.repository);
-    teamKeys.set(teamId, key);
-    teamIds.set(key, teamId);
+    teamWorkspaces.set(teamId, workspace);
     binding.checkouts = [productRoot, ...copies].map(dir => {
       requireProduct(!paths.has(dir), 'повтор пути ' + dir);
       paths.add(dir);

@@ -539,3 +539,20 @@ test('MONO-1170 #2: non-native Claude route emits warning without breaking other
   assert.throws(() => selectWorkbenchRole(bundle, 'handoff'), /stage-handoff.*native/);
   assert.throws(() => selectWorkbenchRole(bundle, 'issue'), /stage-handoff.*native/);
 });
+
+test('MONO-1403: renamed linearTeam in settings passes buildWorkbenchRoles with warning while wrong product or invalid teamId still fails', t => {
+  const options = fixture(t);
+  const first = buildWorkbenchRoles(options);
+  assert.equal(first.warnings, undefined);
+  fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ ...config, linearTeam: 'Renamed Team' }));
+  const renamed = buildWorkbenchRoles(options);
+  assert.equal(renamed.fingerprint, first.fingerprint);
+  assert.equal(renamed.routeErrors, undefined);
+  assert.equal(renamed.warnings?.length, 1);
+  assert.equal(renamed.warnings[0].product, 'sample');
+  assert.equal(renamed.warnings[0].role, 'linearTeam');
+  assert.match(renamed.warnings[0].reason, /Renamed Team.*Cloud House/);
+  assert.throws(() => buildWorkbenchRoles({ ...options, binding: { ...options.binding, teamId: 'not-a-uuid' } }), /команды Linear/);
+  fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ projectName: 'Other Product', linearTeam: 'Renamed Team' }));
+  assert.throws(() => buildWorkbenchRoles(options), /изменён продукт/);
+});

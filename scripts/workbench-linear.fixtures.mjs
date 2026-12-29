@@ -18,12 +18,16 @@ test('a shared team does not assign its other projects, initiatives or standalon
   const assigned = { ...target, issue: task.id, issueId: issue };
   for (const role of ['orchestrator', 'handoff', 'handoff-linear-scout', 'qa']) {
     assert.doesNotThrow(() => checkLinearTarget(scoped, assigned, role));
+    assert.doesNotThrow(() => checkLinearTarget(scoped, { ...assigned, project: 'P-REN-23', issue: 'REN-1' }, role));
     assert.throws(() => checkLinearTarget(scoped, { ...assigned, projectId: other, project: 'P-Q-24' }, role), unregistered);
+    assert.throws(() => checkLinearTarget(scoped, { ...assigned, projectId: other, project: 'P-REN-24', issue: 'REN-1' }, role), unregistered);
   }
   for (const role of ['orchestrator', 'qa']) {
     const standalone = { issue: task.id, issueId: issue, projectId: null };
     checkLinearTarget(scoped, standalone, role);
+    checkLinearTarget(scoped, { ...standalone, issue: 'REN-1' }, role);
     assert.throws(() => checkLinearTarget(scoped, { ...standalone, issue: 'Q-2', issueId: other }, role), unregistered);
+    assert.throws(() => checkLinearTarget(scoped, { ...standalone, issue: 'REN-2', issueId: other }, role), unregistered);
   }
   checkLinearTarget(scoped, { create: true, initiativeId: issue }, 'idea');
   assert.throws(() => checkLinearTarget(scoped, { create: true, initiativeId: other }, 'idea'), /чужая инициатива продукта/);
@@ -34,15 +38,17 @@ test('only a verified Linear team and well-formed target identities pass', () =>
     assert.throws(() => checkLinearTarget({ ...binding, ...invalid }, { create: true }, 'idea'), /нет проверенной команды Linear/);
   assert.throws(() => checkLinearTarget({ ...binding, targets: { projectIds: ['x'], standaloneIssueIds: [], initiativeIds: [] } }, target, 'handoff'),
     /нужны проверенные UUID целей продукта/);
-  assert.throws(() => checkLinearTarget({ ...binding, probe: { projectId: project, project: 'P-X-1' } }, target, 'handoff'), /нет точной цели приватной пробы/);
+  assert.doesNotThrow(() => checkLinearTarget({ ...binding, probe: { projectId: project, project: 'P-X-1' } }, target, 'handoff'));
+  assert.throws(() => checkLinearTarget({ ...binding, probe: { projectId: project, project: 'P-123-1' } }, target, 'handoff'), /нет точной цели приватной пробы/);
   for (const teamKey of ['Q', 'TEAM2']) {
     checkLinearTarget({ ...binding, teamKey }, { create: true }, 'idea');
     checkLinearTarget({ ...binding, teamKey }, { projectId: project, project: 'P-' + teamKey + '-42' }, 'handoff');
   }
+  checkLinearTarget(binding, { projectId: project, project: 'P-REN-42', issue: 'REN-1', issueId: issue }, 'handoff');
   assert.throws(() => checkLinearTarget(binding, { ...target, extra: 1 }, 'handoff'), /неподтверждённый аргумент Linear/);
   for (const wrong of [
-    { project: 'P-WRONG-42' }, { projectId: 'P-Q-23' }, { projectId: undefined }, { initiativeId: 'x' },
-    { issue: 'X-1', issueId: issue }, { issue: task.id }, { issueId: issue }, { create: false },
+    { project: 'P-123-42' }, { project: 'REN-42' }, { projectId: 'P-Q-23' }, { projectId: undefined }, { initiativeId: 'x' },
+    { issue: '123-1', issueId: issue }, { issue: 'ren-1', issueId: issue }, { issue: task.id }, { issueId: issue }, { create: false },
   ]) assert.throws(() => checkLinearTarget(binding, { ...target, ...wrong }, 'handoff'), mismatch, JSON.stringify(wrong));
   assert.throws(() => checkLinearTarget(binding, target, 'qa'), mismatch, 'QA needs an exact task');
   assert.throws(() => checkLinearTarget(binding, { create: true, projectId: project }, 'idea'), mismatch);

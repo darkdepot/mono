@@ -18,7 +18,7 @@ import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub, chainStub } from './fixtures/workbench.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
-import { registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
+import { checkWatcher, registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
 import { NEW_LINEAR_READ_TOOLS, NEW_LINEAR_WRITE_TOOLS } from './linear-tools.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
@@ -790,6 +790,8 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   assert.throws(() => registrations(registry), /targets/);
   const scoped = rows.map(row => ({ ...row, targets: { projectIds: [row.probe.projectId], standaloneIssueIds: [], initiativeIds: [] } }));
   assert.equal(registrations(write(registry, scoped)).length, 2);
+  assert.equal(registrations(write(registry, [{ ...rows[0], teamId: other }, rows[1]])).length, 2);
+  assert.equal(registrations(write(registry, [{ ...scoped[0], teamKey: 'REN' }, scoped[1]])).length, 2);
   for (const targets of [{ ...scoped[0].targets, projectIds: [rows[1].probe.projectId] },
     { ...scoped[0].targets, standaloneIssueIds: [rows[1].probe.projectId] }, { projectIds: [] }]) {
     assert.throws(() => registrations(write(registry, [{ ...scoped[0], targets }, scoped[1]])), /целей|занята/);
@@ -841,7 +843,7 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   git('clone', '-q', rows[0].productRoot, clone);
   git('-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:other/wrong.git');
   assert.throws(() => selectProduct(ready, clone), /не подтверждена копия/);
-  for (const change of [{ copies: [rows[1].productRoot] }, { teamId: other }, { workspace: 'other-space' }, { product: rows[1].product },
+  for (const change of [{ copies: [rows[1].productRoot] }, { teamId: 'not-a-uuid' }, { workspace: 'other-space' }, { product: rows[1].product },
     { repository: 'wrong/app' }, { anchor: rows[1].anchor }, { probe: rows[1].probe, teamKey: 'B' }, { probe: null }]) {
     write(registry, [{ ...rows[0], ...change }, rows[1]]);
     assert.throws(() => registrations(registry));
@@ -2369,4 +2371,74 @@ test('MONO-1354: pack mismatch refusal names the working pack path for both boun
   const codexBound = codex.run([path.join(codex.agyPack, 'scripts/workbench.mjs'), 'product']);
   refused(codexBound, /не совпадает пакет/, 1);
   assert.ok(codexBound.stderr.includes(`не совпадает пакет: запускайте команду из ${depot}`), codexBound.stderr);
+});
+
+test('MONO-1403: renamed linearTeam and old/new team keys pass spawn, retire, QA and checkWatcher while foreign UUID, product and repo still fail', t => {
+  const f = fixture(t, 'claude');
+  const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
+  const currentConfig = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  write(f.file, { ...currentConfig, linearTeam: 'Renamed Team' });
+  const productBinding = f.ready.products[0].binding;
+  assert.doesNotThrow(() => checkWatcher(productBinding, f.file));
+  assert.throws(() => checkWatcher({ ...productBinding, product: 'other' }, f.file), /watcher config does not match/);
+  assert.throws(() => checkWatcher({ ...productBinding, repository: 'other/app' }, f.file), /не подтверждена копия/);
+
+  const prod = ok(f.run([wb, 'product']));
+  assert.equal(prod.teamKey, 'Q');
+  const head = '1'.repeat(40);
+  const verifySpawn = request => f.run(['--input-type=module', '-e',
+    'import { checkWorkerRequest } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/orchestrator/launch.mjs')).href) + ';' +
+    "import fs from 'node:fs'; const entry = { ...JSON.parse(fs.readFileSync(0)), sourceCommit: undefined };" +
+    "await checkWorkerRequest(entry, 'spawn')"], request);
+  f.env.WB_FIXTURE_RETIRE = '1';
+
+  for (const key of ['Q-1', 'REN-1']) {
+    const dir = path.join(f.root, `dispatch/${key}-a1`);
+    const snapshot = path.join(dir, 'snapshot');
+    write(path.join(snapshot, `issue-${key}.md`), 'job');
+    const target = { issue: key, issueId: issue, projectId: project, project: 'P-REN-23' };
+    const order = { binding: prod.workbench, target, description: digest('job'), body: digest('job') };
+    const worktree = path.join(f.cwd, '.worktrees', key);
+    const pinsFile = write(path.join(dir, 'pins.json'), {
+      worktree, product: 'demo', root: f.root, shipRepo: 'sample-0/app', liveRun: true, workbench: order, idea: { path: snapshot, projectId: project },
+    });
+    const dispatchFile = write(path.join(dir, 'dispatch.md'), 'job prompt');
+    const saved = {
+      issue: key, config: f.file, product_name: 'demo', root: f.root, attempt: 1,
+      worktree, pins: { file: pinsFile },
+      workbenchDispatch: digest('job prompt'), dispatchFile,
+    };
+    write(path.join(dir, 'spawn.json'), saved);
+    ok(verifySpawn(saved));
+
+    const expectedFile = write(path.join(f.root, `expected-${key}.json`), {
+      workbench: prod.workbench, issue: key, issueId: issue, projectId: project, head, scope: 'task',
+      evidenceRoot: path.join(f.root, 'qa', key, head),
+    });
+    ok(command('qa', 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', key, '--head', head, '--part', 'expected', '--file', expectedFile));
+    ok(command('qa', 'live-run', '--pins', pinsFile, '--head', head, '--outcome', 'passed',
+      '--report', `https://linear.app/test-space/issue/${key}#comment-ok`));
+
+    const entry = {
+      stage: 'mono-deliver', issue: key, attempt: 1, product_name: 'demo', config: f.file,
+      worktree: saved.worktree, dispatchFile,
+      pins: { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') },
+    };
+    write(path.join(f.root, 'workers.json'), { [key]: entry });
+    const ret = command('retire', '--root', f.root, '--issue', key, '--attempt', '1', '--mode', 'retry', '--repair', 'REN-99', '--inner');
+    assert.equal(ret.status, 0, ret.stderr + ret.stdout);
+  }
+
+  // Foreign team UUID, wrong product, wrong repository, and malformed issue key remain refused.
+  const badTeamExpected = write(path.join(f.root, 'bad-team-expected.json'), {
+    workbench: { ...prod.workbench, teamId: other }, issue: 'REN-1', issueId: issue, projectId: project, head, scope: 'task',
+    evidenceRoot: path.join(f.root, 'qa', 'REN-1', head),
+  });
+  refused(command('qa', 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', 'REN-1', '--head', head, '--part', 'expected', '--file', badTeamExpected), /ожидания QA/, 1);
+  refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'REN-1', '--head', head, '--repo', 'other/app'), /состояние QA/, 1);
+  refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'bad-1', '--head', head, '--repo', 'sample-0/app'), /состояние QA/, 1);
+  const badRet = command('retire', '--root', f.root, '--issue', 'REN-1', '--attempt', '1', '--mode', 'retry', '--repair', 'bad-9', '--inner');
+  assert.notEqual(badRet.status, 0);
+  write(f.file, { ...currentConfig, projectName: 'other', linearTeam: 'Renamed Team' });
+  refused(f.run([wb, 'product']), /изменён продукт/, 1);
 });
