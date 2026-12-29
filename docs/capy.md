@@ -2,7 +2,7 @@
 title: Подключить продукт к Capy
 section: Начало
 order: 20
-summary: Пошаговая настройка продукта в Capy: репозиторий, плагин Mono, Linear, подписки на модели, создание Captain, подключение своего Mac и облачный Mac.
+summary: Пошаговая настройка продукта в Capy: репозиторий, плагин Mono, Linear, подписки на модели, создание Captain, подключение своего Mac, облачный Mac и связь с оркестраторами на Mac.
 tagline: Подключение любого продукта к Capy за одну настройку
 sources:
   - references/capy.md
@@ -225,7 +225,36 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.user.capy-dock.pli
 2. Попроси Captain в чате проверить подключение к облачному Mac без его запуска: тред скачает закреплённую версию программы Tuist (с проверкой `sha256`), выполнит `tuist sandbox usage --account "$TUIST_ACCOUNT"` и покажет остаток из 100 бесплатных минут.
 3. При недоступном своём Mac (или без него) попроси Captain проверить приложение продукта: перед уходом в облако Captain одной фразой назовёт причину и остаток минут, тред проведёт проверку по рецепту продукта, приложит видео к задаче Linear и в конце подтвердит, что созданного им облачного Mac в списке больше нет.
 
-## 9. Как обновить Mono
+## 9. Связь с оркестраторами на Mac (необязательно)
+
+Этот шаг позволяет оркестраторам Mono на Mac общаться с Captain в Capy напрямую без переноса сообщений руками ([справка общения оркестраторов](../references/orchestrators-talk.md)). **Никогда не вставляй ключ Capy в чат** — передавай его только в терминале командой `key`.
+
+1. Открой **Settings → API** в Capy ([ключи API](https://docs.capy.ai/api-reference/authentication)).
+2. Создай служебного пользователя: задай имя (например, `mono-mac`), выбери роль `read_write`, укажи доступ к проектам нужных Captain и при желании задай месячный лимит расходов.
+3. Выпусти для него API-ключ и сразу скопируй его в буфер обмена: открытое значение вида `capy_...` показывается один раз.
+
+Сохрани ключ в терминале, подставив в `<корень>` путь `packRoot` из `~/.mono/releases/current.json` или путь к копии репозитория Mono. На Mac:
+
+```sh
+pbpaste | node "<корень>/scripts/capy-chat.mjs" key
+```
+
+Команда `pbpaste` есть только на Mac. На другом компьютере (в `bash` или `zsh`) введи ключ без отображения на экране и нажми Enter:
+
+```sh
+(read -rs k && printf %s "$k") | node "<корень>/scripts/capy-chat.mjs" key
+```
+
+Проверь связь командой `node "<корень>/scripts/capy-chat.mjs" list`: она выведет доступных Captain по строке на чат (например, `Парус | jam_01parus | idle | Оркестратор Паруса`). Если в окружении задана `CAPY_API_KEY`, используется она, а не сохранённый ключ; если список пуст, проверь доступ служебного пользователя к проекту и доступ Captain.
+
+**Предупреждения:**
+
+- Captain с доступом только для выбранных людей (**Only specific people** в **Captain settings → Sharing**) служебному пользователю может быть не виден ([документация Captain](https://docs.capy.ai/captains)).
+- Если Captain работает на бесплатной модели с рекламой, ход от сообщения через API завершится ошибкой ([тарифы](https://docs.capy.ai/models-and-pricing)), нужна другая модель.
+
+**Отключение:** удали сохранённый ключ командой `node "<корень>/scripts/capy-chat.mjs" key --remove` (и убери `CAPY_API_KEY`, если задавал) и отзови ключ в **Settings → API** в Capy.
+
+## 10. Как обновить Mono
 
 Плагин из GitHub не обновляется автоматически ([документация плагинов](https://docs.capy.ai/plugins), [обновления и откат](https://docs.capy.ai/plugins/sharing)). После нового выпуска Mono обычно достаточно **Sync**: правила `AGENTS.md` и `CREW.md` Captain обновит сам на первом же ходе после него, сохранив строку «Продукт» и раздел «Правила этого продукта».
 
@@ -237,7 +266,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.user.capy-dock.pli
 
 Должно появиться: обновлённая версия плагина из GitHub, а после первого хода Captain свежие правила и новая версия в **Captain settings → Instructions**. Проектам, которые Captain уже ведёт, он на первом ходе допишет комментарий «Проект идёт в Capy.», чтобы Mono на Mac их не взял. Новые треды сразу получают обновлённые скиллы и справку `references/capy.md`. Для отката на предыдущую версию открой меню **⋯** на странице плагина и выбери **Roll back**: при откате плагина Captain на первом же ходе вернёт правила к версии плагина.
 
-## 10. Что делать при сбое
+## 11. Что делать при сбое
 
 - **Пропала связь с Linear.** Открой **Settings → Integrations → Linear** и переподключи интеграцию: маршруты команд сохраняются ([документация Linear](https://docs.capy.ai/integrations/linear)). Для MCP-сервера открой **Settings → MCP & plugins** и нажми **Connect** при **Needs connection**, **Reconnect** при **Needs reconnect** или **Grant permissions** при **Missing permissions** (делает владелец). Проверь связь через **Server actions (⋯) → Test connection** ([документация MCP](https://docs.capy.ai/integrations/mcp)).
 - **Пуш не проходит или коммиты идут от бота.** В **Settings → Integrations → GitHub** переподключи **Your account** при статусе **Reconnect needed** и проверь список репозиториев через **Manage access on GitHub**. В **Settings → Git & pull requests** убедись, что выбран **Commit author: You** ([документация GitHub](https://docs.capy.ai/integrations/github)).
