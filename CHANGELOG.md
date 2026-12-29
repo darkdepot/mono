@@ -6,6 +6,31 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.104.0] - 2026-12-30
+
+- Оркестратор на Mac может спросить Captain в Capy и сам приносит ответ в чат, где задали вопрос. Нужен ключ Capy, без него всё работает как раньше.
+- Captain может спросить оркестратора на Mac в своём чате: тот увидит вопрос, когда вернётся к работе, и ответит один раз.
+- Справка объясняет, как написать сессиям Claude Code и Codex, и прямо говорит, что для Antigravity простого способа пока нет.
+- Пример выпуска из Capy после прерывания не оставляет запущенных процессов.
+
+<!-- fragment: MONO-1407 sha256:d635fde0f843aa4eb70f033c3e985822e0c0004b473aad1b2fde731ddd62cc38 -->
+- В примере «Приёмник выпуска» в `references/capy.md` добавлена обработка `INT` и `TERM` с запуском команды выпуска через `wait`, чтобы после прерывания в `zsh 5.9` и `bash 3.2` завершались приёмник и `port-forward` и сохранялся код выхода (MONO-1407)
+
+<!-- fragment: MONO-1408 sha256:74994cd7d4142f6810a89bc03765f27e6142a74e7009328ca52c171126e871e6 -->
+- Добавлен скрипт `scripts/capy-chat.mjs` для хранения ключа Capy, просмотра доступных Captain и отправки им сообщений в очередь (`delivery: "queue"`) с дедупликацией по `clientKey` (включая повтор с `--client-key`), а также справка `references/orchestrators-talk.md` для связи оркестраторов между Workbench и Capy (MONO-1408)
+
+<!-- fragment: MONO-1409 sha256:80b298f436a9a4b3c29b0bbdad40d36548efe30bed333c0638f831a91639cc80 -->
+- Добавлены подкоманды `ask` и `wait` в `scripts/capy-chat.mjs` для ожидания ответа Captain по метке `Ответ для <продукт> · <код>` с разделением исходов (`replied`, `timeout`, `unlabelled`, `failed`, `archived`) и обновлена справка `references/orchestrators-talk.md` (MONO-1409)
+
+<!-- fragment: MONO-1410 sha256:4ee10cacb6fb0a19f2ca80ae0a6d50188fde0168150c354905c22f160bc0f90c -->
+- Добавлены подкоманды `inbox` и `reply` в `scripts/capy-chat.mjs` для чтения и однократного ответа на вопросы Captain с сохранением места чтения в `<root>/capy.json`, обновлены `skills/orchestrator/SKILL.md` и `references/orchestrators-talk.md` (MONO-1410)
+
+<!-- fragment: MONO-1411 sha256:9fce2087467f4da3504ffa4df38711462e9b73f090cdaae6892388deeb61bb0b -->
+- В справку `references/orchestrators-talk.md` добавлен раздел «Вне Workbench и Capy» с правилами связи для Claude Code, Codex и Antigravity (MONO-1411)
+
+<!-- fragment: MONO-1413 sha256:f8e304b182eb815643cc493e7732108a8dff7ba20a32f06a38d30df66f90e613 -->
+- В шаблон правил Captain (`templates/capy/AGENTS.md`) добавлены правила общения с другими оркестраторами и метки сообщений (`Ответ для <продукт> · <код>`, `Для <продукт>: …`), а в инструкцию подключения (`docs/capy.md`) — необязательный шаг «Связь с оркестраторами на Mac» (MONO-1413)
+
 ## [0.103.2] - 2026-12-29
 
 - Переименовали команду в Linear или сменили её букву: Mono работает дальше, файлы править и переустанавливать не нужно.
