@@ -553,7 +553,7 @@ test('CLI ask and wait cover exit codes 0..6, flush large piped output cleanly, 
   assert.equal(fs.existsSync(path.join(home, '.mono')), false);
 });
 
-test('label relaxation accepts edge markdown formatting (and trailing :/. on answers) without guessing', () => {
+test('label relaxation accepts formatting around labels, preserves special trailing chars in codes and question text', () => {
   for (const line of [
     '**Ответ для Маяк · a1b2c3**', '**Ответ для Маяк · a1b2c3:**', '### Ответ для Маяк · a1b2c3.',
     '_Ответ для Маяк · a1b2c3_', '`Ответ для Маяк · a1b2c3:`', '  ответ для маяк · A1B2C3 . ',
@@ -561,14 +561,23 @@ test('label relaxation accepts edge markdown formatting (and trailing :/. on ans
     assert.equal(matchAnswerMessage({ id: '1', source: 'assistant', text: `${line}\nГотово.` }, { from: 'Маяк', code: 'a1b2c3' })?.text, 'Готово.');
     assert.equal(matchAnswerMessage({ id: '1', source: 'assistant', text: `${line}\nГотово.` }, { from: '', code: 'a1b2c3' })?.text, 'Готово.');
   }
+  for (const code of ['rel_', 'rel#', 'rel.', 'rel:']) {
+    const msg = { id: '1', source: 'assistant', text: `  Ответ для Маяк · ${code}  \nОк.` };
+    assert.equal(matchAnswerMessage(msg, { from: 'Маяк', code })?.text, 'Ок.');
+    assert.equal(matchAnswerMessage(msg, { from: '', code })?.text, 'Ок.');
+  }
   assert.equal(matchAnswerMessage({ id: '1', source: 'assistant', text: '**Ответ для Маяк · a1b2c3 лишнее**\nНет' }, { from: 'Маяк', code: 'a1b2c3' }), null);
 
   for (const [text, expected] of [
     ['Для Маяк: какая версия на проде?', 'какая версия на проде?'],
+    ['Для Маяк: Стек C#', 'Стек C#'],
+    ['**Для Маяк:** проверь ENV_*', 'проверь ENV_*'],
+    ['**Для Маяк**: проверь ENV_*', 'проверь ENV_*'],
+    ['**Для Маяк: Стек C#**', 'Стек C#**'],
+    ['Для Маяк:**срочно**', '**срочно**'],
     ['  для маяк: проверь релиз  \nСтрока 2.', 'проверь релиз\nСтрока 2.'],
-    ['**Для Маяк: проверь сборку?**', 'проверь сборку?'],
     ['### Для Маяк:\nНужен статус.', 'Нужен статус.'],
-    ['`_Для Маяк: срочно_`', 'срочно'],
+    ['`_Для Маяк:_`\nДетали.', 'Детали.'],
   ]) {
     assert.equal(matchQuestionMessage({ id: '01JQ1', source: 'assistant', text }, 'Маяк')?.text, expected);
   }
@@ -598,7 +607,7 @@ test('inbox and reply handle filtering, archived/inaccessible chats, dedupe, and
       { id: '01JM1', source: 'assistant', text: 'Для Парус: не наш вопрос', createdAt: '2026-12-30T08:00:00Z' },
       { id: '01JQ_OLD', source: 'assistant', text: 'Для Маяк: старый вопрос', createdAt: '2026-12-30T08:05:00Z' },
       { id: '01JR_OLD', source: 'user', text: 'Уже отвечено', clientKey: 're-01JQ_OLD', createdAt: '2026-12-30T08:06:00Z' },
-      { id: '01JQ1', source: 'assistant', text: '**Для Маяк: какая версия на проде?**', createdAt: '2026-12-30T09:00:00Z' },
+      { id: '01JQ1', source: 'assistant', text: '**Для Маяк:** какая версия на проде?', createdAt: '2026-12-30T09:00:00Z' },
     ],
     jam_04volna: [
       { id: '01JQ2', source: 'assistant', text: `Для Маяк: проверь токен ${TEST_KEY}`, createdAt: '2026-12-30T09:10:00Z' },
@@ -816,4 +825,35 @@ test('inbox shows found questions on timeout (twice in a row) and 500, hides ans
   mode = '400-then-timeout';
   const c400 = makeClock(), r400 = await checkInbox({ product: 'Маяк', root, key: TEST_KEY, base, timeoutMs: 60_000, now: c400.now, sleep: c400.sleep });
   assert.deepEqual([r400.incomplete, r400.questions.map(q => q.id)], [true, ['01JQ_OPEN']]);
+
+  // Question on page 1, 400 on page 2, then 500 on reread: question still visible, next run sees it, disappears after answer.
+  const rootReread = path.join(home, 'orch-reread');
+  let rereadPhase = '400-then-500', seen400 = false;
+  const baseReread = await startStub(t, (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1'), after = url.searchParams.get('after');
+    if (url.pathname === '/api/v1/captains') return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    if (rereadPhase === '400-then-500') {
+      if (after === 'bad_p2') { seen400 = true; return json(res, 400, { _tag: 'BadRequestError' }); }
+      if (seen400) return json(res, 500, { _tag: 'ServerError' });
+      return json(res, 200, { items: [{ id: '01JM1', source: 'user', text: 'hi' }, { id: '01JQ_KEEP', source: 'assistant', text: 'Для Маяк: не потеряй' }], cursor: 'bad_p2' });
+    }
+    const list = [
+      { id: '01JM0', source: 'user', text: 'earlier' },
+      { id: '01JQ_OLDER', source: 'assistant', text: 'Для Маяк: более старый' },
+      { id: '01JM1', source: 'user', text: 'hi' },
+      { id: '01JQ_KEEP', source: 'assistant', text: 'Для Маяк: не потеряй' },
+      ...(rereadPhase === 'answered' ? [{ id: '01JR_A', source: 'user', text: 'Ок', clientKey: 're-01JQ_OLDER' }, { id: '01JR_B', source: 'user', text: 'Ок', clientKey: 're-01JQ_KEEP' }] : []),
+    ];
+    const start = after ? list.findIndex(m => m.id === after) + 1 : 0;
+    return json(res, 200, { items: list.slice(start), cursor: null });
+  });
+  const failReread = await checkInbox({ product: 'Маяк', root: rootReread, key: TEST_KEY, base: baseReread, maxAttempts: 1, sleep: async () => {} });
+  assert.deepEqual([failReread.errors.length, failReread.questions.map(q => [q.id, q.incomplete])], [1, [['01JQ_KEEP', true]]]);
+  assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(rootReread), 'utf8')).chats.jam_01parus, undefined);
+  rereadPhase = 'recovered';
+  const recovered = await checkInbox({ product: 'Маяк', root: rootReread, key: TEST_KEY, base: baseReread, sleep: async () => {} });
+  assert.deepEqual([recovered.questions.map(q => q.id), JSON.parse(fs.readFileSync(inboxStatePath(rootReread), 'utf8')).chats.jam_01parus.cursor], [['01JQ_OLDER', '01JQ_KEEP'], '01JM0']);
+  rereadPhase = 'answered';
+  const closed = await checkInbox({ product: 'Маяк', root: rootReread, key: TEST_KEY, base: baseReread, sleep: async () => {} });
+  assert.deepEqual([closed.questions.length, JSON.parse(fs.readFileSync(inboxStatePath(rootReread), 'utf8')).chats.jam_01parus.cursor], [0, '01JR_B']);
 });

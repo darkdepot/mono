@@ -257,19 +257,23 @@ export function formatQuestionText(from, text, code) {
   return head.endsWith(suffix) ? head : `${head}\n\n${suffix}`;
 }
 
-const stripFirstLine = (line, trailingPunct = false) => {
-  const cleaned = String(line ?? '').replace(/^[\s*_`#]+|[\s*_`#]+$/gu, '');
-  return trailingPunct ? cleaned.replace(/[\s*_`#:.]+$/gu, '') : cleaned;
+const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+const matchesAnswerLine = (line, from, expectedCode) => {
+  if (from) return line.toLowerCase() === `ответ для ${String(from).trim().toLowerCase()} · ${expectedCode}`;
+  const m = /^ответ для (.+?) · (\S+)$/iu.exec(line);
+  return Boolean(m && m[1].trim() && m[2].toLowerCase() === expectedCode);
 };
 
 export function matchAnswerMessage(message, { from, code }) {
   if (message?.source !== 'assistant' || typeof message.text !== 'string') return null;
   const raw = message.text, nl = raw.indexOf('\n');
-  const firstLine = stripFirstLine((nl === -1 ? raw : raw.slice(0, nl)).replace(/\r$/u, ''), true);
+  const rawFirst = (nl === -1 ? raw : raw.slice(0, nl)).replace(/\r$/u, '').trim();
   const expectedCode = String(code ?? '').trim().toLowerCase();
   if (!expectedCode) return null;
-  if (from) { if (firstLine.toLowerCase() !== `ответ для ${String(from).trim().toLowerCase()} · ${expectedCode}`) return null; }
-  else { const m = /^ответ для (.+?) · (\S+)$/iu.exec(firstLine); if (!m || !m[1].trim() || m[2].toLowerCase() !== expectedCode) return null; }
+  const cleanedFirst = rawFirst.replace(/^[\s*_`#]+|[\s*_`#]+$/gu, '').replace(/[\s*_`#:.]+$/gu, '');
+  const firstLine = matchesAnswerLine(rawFirst, from, expectedCode) ? rawFirst
+    : (matchesAnswerLine(cleanedFirst, from, expectedCode) ? cleanedFirst : null);
+  if (!firstLine) return null;
   return { id: message.id, firstLine, text: nl === -1 ? '' : raw.slice(nl + 1).replace(/^(?:\r?\n)+/u, '').trimEnd(), fullText: raw, authorName: message.authorName ?? null, createdAt: message.createdAt ?? null };
 }
 
@@ -278,12 +282,12 @@ export function matchQuestionMessage(message, product) {
   const target = String(product ?? '').trim();
   if (!target) return null;
   const raw = message.text, nl = raw.indexOf('\n');
-  const firstLine = stripFirstLine((nl === -1 ? raw : raw.slice(0, nl)).replace(/\r$/u, ''));
-  const prefix = `для ${target.toLowerCase()}:`;
-  if (!firstLine.toLowerCase().startsWith(prefix)) return null;
-  const afterPrefix = firstLine.slice(prefix.length).trim();
+  const rawFirst = (nl === -1 ? raw : raw.slice(0, nl)).replace(/\r$/u, '');
+  const match = new RegExp(`^[\\s*_\`#]*для ${escapeRe(target)}[*_\`#]*:(?:[*_\`#]+(?=$|\\s))?`, 'iu').exec(rawFirst);
+  if (!match) return null;
+  const afterPrefix = rawFirst.slice(match[0].length).trim();
   const rest = nl === -1 ? '' : raw.slice(nl + 1).replace(/^(?:\r?\n)+/u, '').trimEnd();
-  return { id: message.id.trim(), firstLine, text: [afterPrefix, rest].filter(Boolean).join('\n'), fullText: raw, authorName: message.authorName ?? null, createdAt: message.createdAt ?? null };
+  return { id: message.id.trim(), firstLine: rawFirst.trim(), text: [afterPrefix, rest].filter(Boolean).join('\n'), fullText: raw, authorName: message.authorName ?? null, createdAt: message.createdAt ?? null };
 }
 
 const shellArg = value => (/^[A-Za-z0-9._:@/-]+$/u.test(String(value)) ? String(value) : `'${String(value).replace(/'/gu, "'\\''")}'`);
@@ -353,7 +357,6 @@ async function fetchMessagesPage(captainId, cursor, requestFn) {
   const usableNext = rawNext && !rawNext.startsWith('toolu_') && !toolIds.has(rawNext) ? rawNext : null;
   return { items: data.items, rawNext, usableNext };
 }
-const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 const hasFullLabel = (text, { from, code }) => {
   if (typeof text !== 'string') return false;
   const c = escapeRe(String(code ?? '').trim());
@@ -549,7 +552,8 @@ export async function checkInbox({
   for (const captain of activeCaptains) {
     const captainName = captain.name || captain.id;
     if (deadlineMs - now() <= 0) { incomplete = true; incompleteChats.push({ captainId: captain.id, captainName }); continue; }
-    const rejectedCursors = new Set(), unanswered = new Map(), answeredIds = new Set();
+    const rejectedCursors = new Set(), answeredIds = new Set();
+    let unanswered = new Map(), priorUnanswered = new Map();
     let cursor = state.chats[captain.id]?.cursor ?? null;
     let scanStartCursor = cursor, lastMessageId = null, caughtUp = false, resets = 0, chatFailed = false;
     let seenPageCursors = new Set(cursor ? [cursor] : []);
@@ -562,8 +566,9 @@ export async function checkInbox({
       } catch (error) {
         if (error?.status === 400 && pageCursor !== null) {
           rejectedCursors.add(pageCursor);
-          cursor = null; scanStartCursor = null; lastMessageId = null;
-          unanswered.clear(); answeredIds.clear(); seenPageCursors = new Set();
+          for (const [id, entry] of unanswered) if (!priorUnanswered.has(id)) priorUnanswered.set(id, entry);
+          unanswered = new Map();
+          cursor = null; scanStartCursor = null; lastMessageId = null; seenPageCursors = new Set();
           persistChatCursor(captain.id, null);
           if (++resets > MAX_INBOX_RESETS) break;
           continue;
@@ -580,11 +585,12 @@ export async function checkInbox({
         const cursorBefore = pageLastMessageId ?? (pageCursor && !rejectedCursors.has(pageCursor) ? pageCursor : null);
         if (typeof item?.clientKey === 'string' && item.clientKey.startsWith('re-')) {
           const answeredId = item.clientKey.slice(3);
-          if (answeredId) { answeredIds.add(answeredId); unanswered.delete(answeredId); }
+          if (answeredId) { answeredIds.add(answeredId); unanswered.delete(answeredId); priorUnanswered.delete(answeredId); }
         }
         const q = matchQuestionMessage(item, target);
-        if (q && !answeredIds.has(q.id) && !unanswered.has(q.id)) {
-          unanswered.set(q.id, { ...q, captainId: captain.id, captainName, cursorBefore });
+        if (q && !answeredIds.has(q.id)) {
+          priorUnanswered.delete(q.id);
+          if (!unanswered.has(q.id)) unanswered.set(q.id, { ...q, captainId: captain.id, captainName, cursorBefore });
         }
         if (isCursorMessage(item) && !rejectedCursors.has(item.id)) {
           lastMessageId = item.id;
@@ -594,14 +600,15 @@ export async function checkInbox({
 
       const oldestUnanswered = unanswered.values().next().value;
       const fallbackCursor = lastMessageId ?? (scanStartCursor && !rejectedCursors.has(scanStartCursor) ? scanStartCursor : null);
+      const boundedCursor = end => (priorUnanswered.size ? null : (oldestUnanswered ? oldestUnanswered.cursorBefore : end));
       if (!page.rawNext) {
-        persistChatCursor(captain.id, oldestUnanswered ? oldestUnanswered.cursorBefore : fallbackCursor);
+        persistChatCursor(captain.id, boundedCursor(fallbackCursor));
         caughtUp = true;
         break;
       }
       const pageNext = page.usableNext && !rejectedCursors.has(page.usableNext) ? page.usableNext : lastMessageId;
       const noProgress = !pageNext || seenPageCursors.has(pageNext);
-      persistChatCursor(captain.id, oldestUnanswered ? oldestUnanswered.cursorBefore : (!noProgress ? pageNext : fallbackCursor));
+      persistChatCursor(captain.id, boundedCursor(!noProgress ? pageNext : fallbackCursor));
       if (noProgress) break;
       seenPageCursors.add(pageNext);
       cursor = pageNext;
@@ -611,7 +618,8 @@ export async function checkInbox({
       incomplete = true;
       incompleteChats.push({ captainId: captain.id, captainName });
     }
-    for (const { cursorBefore: _unused, ...pub } of unanswered.values()) {
+    if (caughtUp && scanStartCursor === null) priorUnanswered.clear();
+    for (const { cursorBefore: _unused, ...pub } of [...unanswered.values(), ...priorUnanswered.values()]) {
       questions.push({ ...pub, ...(!caughtUp ? { incomplete: true } : {}) });
     }
   }
