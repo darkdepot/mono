@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import tty from 'node:tty';
 import { monoHome } from './mono-home.mjs';
 import { atomicJson } from './runtime.mjs';
 
@@ -651,7 +652,7 @@ export function formatInbox(result) {
 }
 
 function readStdinText(emptyHint) {
-  if (process.stdin.isTTY) throw new Error(emptyHint);
+  if (tty.isatty(0)) throw new Error(emptyHint);
   return fs.readFileSync(0, 'utf8');
 }
 

@@ -37,17 +37,23 @@ async function startStub(t, handler) {
   return `http://127.0.0.1:${server.address().port}/api/v1`;
 }
 
-function runCli(args, { home, base, input = '', extraEnv = {} } = {}) {
+function runCli(args, { home, base, input = '', inputDelayMs = 0, extraEnv = {} } = {}) {
   const env = { ...process.env, HOME: home, CAPY_API_BASE: base, ...extraEnv };
   if (!('CAPY_API_KEY' in extraEnv)) delete env.CAPY_API_KEY;
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [script, ...args], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     const out = [], err = [];
+    let timer = null;
     child.stdout.on('data', d => out.push(d));
     child.stderr.on('data', d => err.push(d));
-    child.on('error', reject);
-    child.on('close', status => resolve({ status, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }));
-    child.stdin.end(input);
+    child.stdin.on('error', () => {});
+    child.on('error', error => { if (timer) clearTimeout(timer); reject(error); });
+    child.on('close', status => {
+      if (timer) clearTimeout(timer);
+      resolve({ status, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
+    });
+    if (inputDelayMs > 0) timer = setTimeout(() => child.stdin.end(input), inputDelayMs);
+    else child.stdin.end(input);
   });
 }
 
@@ -895,4 +901,35 @@ test('inbox shows found questions on timeout (twice in a row) and 500, hides ans
   });
   const two = await checkInbox({ product: 'Маяк', root: rootTwo, key: TEST_KEY, base: baseTwo, maxAttempts: 1, sleep: async () => {} });
   assert.deepEqual([two.errors.length, two.questions.map(q => q.id)], [1, ['01JQ_EARLY', '01JQ_LATE']]);
+});
+
+test('key and --text-file - wait for delayed stdin without EAGAIN', async t => {
+  const home = makeTempHome(t), sent = [];
+  const base = await startStub(t, (req, res, rawBody) => {
+    if (req.headers.authorization !== `Bearer ${TEST_KEY}`) return json(res, 401, { _tag: 'UnauthorizedError' });
+    if (req.method === 'GET' && req.url.startsWith('/api/v1/captains')) {
+      return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    }
+    if (req.method === 'POST' && req.url === '/api/v1/threads/jam_01parus/message') {
+      sent.push(JSON.parse(rawBody));
+      return json(res, 200, { id: '01JDELAY1', deduped: false });
+    }
+    res.writeHead(404).end();
+  });
+
+  await t.test('key waits for delayed stdin', async () => {
+    const saved = await runCli(['key'], { home, base, input: `${TEST_KEY}\n`, inputDelayMs: 300 });
+    assert.equal(saved.status, 0, saved.stderr);
+    assert.match(saved.stdout, /сохранён.*1/u);
+    assert.equal(fs.readFileSync(path.join(home, '.mono', 'capy', 'key'), 'utf8').trim(), TEST_KEY);
+  });
+
+  await t.test('send --text-file - waits for delayed stdin', async () => {
+    const sentRes = await runCli(['send', '--from', 'Маяк', '--to', 'Парус', '--text-file', '-'], {
+      home, base, input: 'Отложенный текст.\n', inputDelayMs: 300, extraEnv: { CAPY_API_KEY: TEST_KEY },
+    });
+    assert.equal(sentRes.status, 0, sentRes.stderr);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].text, 'Сообщение от оркестратора Маяк. Это просьба, не решение владельца.\n\nОтложенный текст.');
+  });
 });
