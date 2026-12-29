@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// MONO-1408: save Capy key, list available Captains, and send a queued message once.
+// MONO-1408, MONO-1409: Capy key, list Captains, send queued messages, and ask/wait for labeled replies.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,8 +7,10 @@ import path from 'node:path';
 import { monoHome } from './mono-home.mjs';
 
 export const DEFAULT_API_BASE = 'https://api.capy.ai/api/v1';
-const CAPTAINS_PAGE_LIMIT = 100, MAX_PAGES = 50, MAX_CLIENT_KEY = 64;
+const CAPTAINS_PAGE_LIMIT = 100, MESSAGES_PAGE_LIMIT = 200, MAX_PAGES = 50, MAX_CLIENT_KEY = 64, MAX_CODE = 32;
 const DEFAULT_TIMEOUT_MS = 10_000, DEFAULT_MAX_ATTEMPTS = 4, DEFAULT_BASE_DELAY_MS = 250, DEFAULT_MAX_RETRY_AFTER_MS = 30_000;
+export const DEFAULT_WAIT_TIMEOUT_MS = 110 * 60_000, DEFAULT_POLL_INTERVAL_MS = 12_000, DEFAULT_IDLE_CONFIRM_MS = 60_000;
+export const EXIT_CODES = { replied: 0, error: 1, usage: 2, timeout: 3, unlabelled: 4, failed: 5, archived: 6 };
 const SELF = import.meta.filename;
 const KEY_CMD = `передай ключ на стандартный ввод, например: pbpaste | node "${SELF}" key`;
 const MISSING_KEY_HINT = `Нет ключа Capy: ${KEY_CMD} (или задай CAPY_API_KEY).`;
@@ -123,14 +125,14 @@ export async function capyRequest(pathname, options = {}) {
     method = 'GET', body, env = process.env, key = readKey(env), base = apiBase(env),
     timeoutMs = DEFAULT_TIMEOUT_MS, maxAttempts = DEFAULT_MAX_ATTEMPTS,
     baseDelayMs = DEFAULT_BASE_DELAY_MS, maxRetryAfterMs = DEFAULT_MAX_RETRY_AFTER_MS,
-    fetchImpl = fetch, sleep = sleepMs,
+    fetchImpl = fetch, sleep = sleepMs, now = Date.now,
   } = options;
   const secret = validateKeyValue(key);
   const url = `${base.replace(/\/+$/u, '')}${pathname.startsWith('/') ? pathname : `/${pathname}`}`;
   const headers = { Authorization: `Bearer ${secret}`, Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) };
   const payload = body !== undefined ? JSON.stringify(body) : undefined;
   let uncertain = false;
-  const fail = (message, forceUncertain = false) => Object.assign(new Error(message), uncertain || forceUncertain ? { uncertain: true } : {});
+  const fail = (message, extra = {}) => Object.assign(new Error(message), uncertain ? { uncertain: true } : {}, extra);
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let response, raw;
     try {
@@ -143,22 +145,22 @@ export async function capyRequest(pathname, options = {}) {
     }
     if (response.ok) {
       if (!raw.trim()) return {};
-      try { return JSON.parse(raw); } catch { throw fail(redactSecret(`Capy вернул некорректный JSON (${response.status}).`, secret), true); }
+      try { return JSON.parse(raw); } catch { throw fail(redactSecret(`Capy вернул некорректный JSON (${response.status}).`, secret), { uncertain: true, status: response.status }); }
     }
     if (response.status === 429) {
-      const retryAfterMs = parseRetryAfter(response.headers?.get?.('retry-after'));
+      const retryAfterMs = parseRetryAfter(response.headers?.get?.('retry-after'), now());
       const tail = !uncertain && method === 'POST' ? 'сообщение не отправлено, повтори позже' : 'повтори позже';
       if (retryAfterMs !== null && retryAfterMs > maxRetryAfterMs) {
-        throw fail(formatApiError(429, raw, secret, `Capy просит подождать ${Math.ceil(retryAfterMs / 1000)} с, ${tail}`));
+        throw fail(formatApiError(429, raw, secret, `Capy просит подождать ${Math.ceil(retryAfterMs / 1000)} с, ${tail}`), { status: 429, retryAfterMs });
       }
       if (attempt < maxAttempts) { await sleep(retryAfterMs ?? baseDelayMs * 2 ** (attempt - 1)); continue; }
-      throw fail(formatApiError(429, raw, secret, tail));
+      throw fail(formatApiError(429, raw, secret, tail), { status: 429, retryAfterMs });
     } else if (response.status >= 500 && response.status <= 599) {
       uncertain = true;
       if (attempt < maxAttempts) { await sleep(baseDelayMs * 2 ** (attempt - 1)); continue; }
-      throw fail(formatApiError(response.status, raw, secret, `после ${maxAttempts} попыток`));
+      throw fail(formatApiError(response.status, raw, secret, `после ${maxAttempts} попыток`), { status: response.status });
     }
-    throw fail(formatApiError(response.status, raw, secret));
+    throw fail(formatApiError(response.status, raw, secret), { status: response.status });
   }
 }
 
@@ -216,8 +218,65 @@ export function formatOutgoingText(from, text) {
   return body.startsWith(prefix) ? body : `${prefix}\n\n${body}`;
 }
 
-export async function sendMessage({ from, to, text, clientKey, ...options }) {
-  const outgoing = formatOutgoingText(from, text);
+export const generateQuestionCode = () => crypto.randomBytes(3).toString('hex');
+
+export function validateQuestionCode(raw) {
+  const code = String(raw ?? '').trim();
+  if (!code || code.length > MAX_CODE || /[\s\r\n\0]/u.test(code)) {
+    throw Object.assign(new Error(`Код вопроса (--code) должен быть от 1 до ${MAX_CODE} знаков без пробелов и переносов.`), { exitCode: EXIT_CODES.usage });
+  }
+  return code;
+}
+
+export const answerLabel = (from, code) => `Ответ для ${String(from ?? '').trim()} · ${String(code ?? '').trim()}`;
+
+export function formatQuestionText(from, text, code) {
+  const product = String(from ?? '').trim(), body = String(text ?? '').trim(), tag = validateQuestionCode(code);
+  if (!product) throw new Error('Укажи имя продукта через --from <продукт>.');
+  if (!body) throw new Error('Текст сообщения пуст, ничего не отправлено.');
+  const prefix = `Вопрос от оркестратора ${product}. Это просьба, не решение владельца.`;
+  const suffix = `Ответь отдельным сообщением в этом чате и начни его с первой строки:\n${answerLabel(product, tag)}`;
+  const head = body.startsWith(prefix) ? body : `${prefix}\n\n${body}`;
+  return head.endsWith(suffix) ? head : `${head}\n\n${suffix}`;
+}
+
+export function matchAnswerMessage(message, { from, code }) {
+  if (message?.source !== 'assistant' || typeof message.text !== 'string') return null;
+  const raw = message.text, nl = raw.indexOf('\n');
+  const firstLine = (nl === -1 ? raw : raw.slice(0, nl)).replace(/\r$/u, '').trim();
+  const expectedCode = String(code ?? '').trim().toLowerCase();
+  if (!expectedCode) return null;
+  if (from) {
+    if (firstLine.toLowerCase() !== `ответ для ${String(from).trim().toLowerCase()} · ${expectedCode}`) return null;
+  } else {
+    const m = /^ответ для (.+?) · (\S+)$/iu.exec(firstLine);
+    if (!m || !m[1].trim() || m[2].toLowerCase() !== expectedCode) return null;
+  }
+  const body = nl === -1 ? '' : raw.slice(nl + 1).replace(/^(?:\r?\n)+/u, '').trimEnd();
+  return { id: message.id, firstLine, text: body, fullText: raw, authorName: message.authorName ?? null, createdAt: message.createdAt ?? null };
+}
+
+const shellArg = value => (/^[A-Za-z0-9._:@/-]+$/u.test(String(value)) ? String(value) : `'${String(value).replace(/'/gu, "'\\''")}'`);
+
+export function formatWaitCommand({ to, after, code, from }, scriptPath = SELF) {
+  const parts = [`node "${scriptPath}" wait`, `--to ${shellArg(to)}`, `--after ${shellArg(after)}`, `--code ${shellArg(code)}`];
+  if (from) parts.push(`--from ${shellArg(from)}`);
+  return parts.join(' ');
+}
+
+export function parseTimeoutMs(raw, fallbackMs = DEFAULT_WAIT_TIMEOUT_MS) {
+  if (raw === undefined) return fallbackMs;
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/iu.exec(String(raw).trim());
+  const scale = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+  const ms = match ? Math.round(Number(match[1]) * scale[(match[2] || 'm').toLowerCase()]) : NaN;
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw Object.assign(new Error('Некорректный --timeout: укажи положительное число минут или длительность с единицей (например, 110m, 30s, 2h).'), { exitCode: EXIT_CODES.usage });
+  }
+  return ms;
+}
+
+export async function sendMessage({ from, to, text, clientKey, formattedText, retryCode, ...options }) {
+  const outgoing = formattedText !== undefined ? formattedText : formatOutgoingText(from, text);
   const dedupeKey = clientKey === undefined ? `mono-${crypto.randomUUID()}` : String(clientKey).trim();
   if (!dedupeKey || dedupeKey.length > MAX_CLIENT_KEY) throw new Error(`clientKey должен быть от 1 до ${MAX_CLIENT_KEY} знаков.`);
   const captain = findCaptain(await listCaptains(options), to);
@@ -231,11 +290,149 @@ export async function sendMessage({ from, to, text, clientKey, ...options }) {
     }
   } catch (error) {
     if (error?.uncertain) {
-      throw new Error(`${error.message} Сообщение могло дойти: чтобы не отправить второе, повтори ту же команду с --client-key ${dedupeKey}`);
+      const codeFlag = retryCode ? ` --code ${shellArg(retryCode)}` : '';
+      throw Object.assign(
+        new Error(`${error.message} Сообщение могло дойти: чтобы не отправить второе, повтори ту же команду с --client-key ${dedupeKey}${codeFlag}`),
+        { uncertain: true, clientKey: dedupeKey, ...(retryCode ? { code: retryCode } : {}) },
+      );
     }
     throw error;
   }
   return { id: response.id, deduped: Boolean(response.deduped), captainId: captain.id, captainName: captain.name };
+}
+
+const isCursorMessage = item => (item?.source === 'user' || item?.source === 'assistant')
+  && typeof item.id === 'string' && Boolean(item.id.trim()) && !item.id.startsWith('toolu_');
+
+export async function waitForAnswer({
+  to, after, code, from, waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS, idleConfirmMs = DEFAULT_IDLE_CONFIRM_MS,
+  requestTimeoutMs = DEFAULT_TIMEOUT_MS, now = Date.now, sleep = sleepMs, ...options
+}) {
+  const captainId = String(to ?? '').trim(), initialAfter = String(after ?? '').trim();
+  const questionCode = validateQuestionCode(code), product = from ? String(from).trim() : '';
+  if (!captainId) throw Object.assign(new Error('Укажи id Captain через --to <id Captain>.'), { exitCode: EXIT_CODES.usage });
+  if (!initialAfter) throw Object.assign(new Error('Укажи id сообщения через --after <id>.'), { exitCode: EXIT_CODES.usage });
+  const waitCommand = formatWaitCommand({ to: captainId, after: initialAfter, code: questionCode, from: product });
+  const deadlineMs = now() + waitTimeoutMs;
+  const reqOpts = { ...options, maxAttempts: 1, now };
+  const seenAssistantIds = new Set(), assistantMessages = [];
+  let cursor = initialAfter, lastStatus = 'unknown', idleSinceMs = null;
+
+  const pollRequest = pathname => {
+    const leftMs = deadlineMs - now();
+    if (leftMs <= 0) return null;
+    return capyRequest(pathname, { ...reqOpts, timeoutMs: Math.max(1, Math.min(requestTimeoutMs, leftMs)) });
+  };
+
+  while (deadlineMs - now() > 0) {
+    let delayMs = pollIntervalMs;
+    try {
+      const thread = await pollRequest(`/threads/${encodeURIComponent(captainId)}`);
+      if (!thread) break;
+      const archived = isArchivedCaptain(thread);
+      lastStatus = archived ? 'archived' : (thread?.status || 'unknown');
+
+      let pageCursor = cursor, triedFullScan = false, inFullScan = false, sawQuestion = false, lastCursorCandidate = null;
+      const seenPageCursors = new Set();
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const query = pageCursor ? `?after=${encodeURIComponent(pageCursor)}&limit=${MESSAGES_PAGE_LIMIT}` : `?limit=${MESSAGES_PAGE_LIMIT}`;
+        let data;
+        try {
+          data = await pollRequest(`/threads/${encodeURIComponent(captainId)}/messages${query}`);
+        } catch (error) {
+          if (error?.status === 400 && pageCursor !== null && !triedFullScan) {
+            triedFullScan = true; inFullScan = true; sawQuestion = false; pageCursor = null; cursor = null; seenPageCursors.clear();
+            continue;
+          }
+          throw error;
+        }
+        if (!data) break;
+        if (!Array.isArray(data.items)) throw Object.assign(new Error('Неожиданный ответ Capy: в /messages отсутствует массив items.'), { uncertain: true });
+        for (const item of data.items) {
+          if (isCursorMessage(item)) lastCursorCandidate = item.id;
+          if (inFullScan && !sawQuestion) {
+            if (item?.id === initialAfter || (item?.source === 'user' && typeof item.text === 'string' && item.text.toLowerCase().includes(questionCode.toLowerCase()))) {
+              sawQuestion = true;
+            }
+          }
+          const matched = matchAnswerMessage(item, { from: product, code: questionCode });
+          if (matched) {
+            return { outcome: 'replied', exitCode: EXIT_CODES.replied, captainId, status: lastStatus, code: questionCode, from: product, waitCommand, answer: matched };
+          }
+          if (item?.source === 'assistant' && (!inFullScan || sawQuestion)) {
+            const key = item.id || `${item.createdAt || ''}:${item.text || ''}`;
+            if (!seenAssistantIds.has(key)) {
+              seenAssistantIds.add(key);
+              assistantMessages.push({ id: item.id ?? null, text: String(item.text ?? '').trim(), createdAt: item.createdAt ?? null });
+            }
+          }
+        }
+        const nextCursor = typeof data.cursor === 'string' && data.cursor.trim() ? data.cursor : null;
+        if (!nextCursor || (data.items.length === 0 && nextCursor === pageCursor) || seenPageCursors.has(nextCursor)) {
+          if (lastCursorCandidate) cursor = lastCursorCandidate;
+          break;
+        }
+        seenPageCursors.add(nextCursor);
+        pageCursor = nextCursor;
+      }
+
+      if (deadlineMs - now() <= 0) break;
+      const done = (outcome, exitCode, extra = {}) => ({ outcome, exitCode, captainId, status: lastStatus, code: questionCode, from: product, waitCommand, assistantMessages, ...extra });
+      if (archived) return done('failed', EXIT_CODES.archived, { reason: 'archived', status: 'archived' });
+      if (thread?.status === 'failed') return done('failed', EXIT_CODES.failed, { reason: 'failed', status: 'failed' });
+      if (thread?.status === 'idle') {
+        if (idleSinceMs === null) idleSinceMs = now();
+        else if (now() - idleSinceMs >= idleConfirmMs) return done('unlabelled', EXIT_CODES.unlabelled, { status: 'idle' });
+      } else {
+        idleSinceMs = null;
+      }
+    } catch (error) {
+      idleSinceMs = null;
+      const retryable = error?.status === 429 || (error?.status >= 500 && error?.status <= 599) || !error?.status || error?.uncertain;
+      if (!retryable) {
+        throw Object.assign(new Error(`${error.message}\nПродолжить ожидание: ${waitCommand}`), { exitCode: EXIT_CODES.error, status: error.status, waitCommand });
+      }
+      if (error?.status === 429 && error.retryAfterMs !== null && error.retryAfterMs !== undefined) {
+        delayMs = Math.max(pollIntervalMs, error.retryAfterMs);
+      }
+    }
+    const leftMs = deadlineMs - now();
+    if (leftMs <= 0) break;
+    await sleep(Math.min(delayMs, leftMs));
+  }
+  return { outcome: 'timeout', exitCode: EXIT_CODES.timeout, captainId, status: lastStatus, code: questionCode, from: product, waitCommand, assistantMessages };
+}
+
+export async function askQuestion({ from, to, text, clientKey, code, onSent, waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS, ...options }) {
+  const product = String(from ?? '').trim();
+  const questionCode = code === undefined ? generateQuestionCode() : validateQuestionCode(code);
+  const outgoing = formatQuestionText(product, text, questionCode);
+  const sent = await sendMessage({ from: product, to, text, formattedText: outgoing, clientKey, retryCode: questionCode, ...options });
+  const waitCommand = formatWaitCommand({ to: sent.captainId, after: sent.id, code: questionCode, from: product });
+  await onSent?.({ ...sent, code: questionCode, waitCommand });
+  const result = await waitForAnswer({ to: sent.captainId, after: sent.id, code: questionCode, from: product, waitTimeoutMs, ...options });
+  return { ...result, sent };
+}
+
+export function formatOutcome(result) {
+  const labelText = result.from ? `«${answerLabel(result.from, result.code)}»` : `с кодом «${result.code}»`;
+  if (result.outcome === 'replied') {
+    const head = `outcome: replied\nmessageId: ${result.answer.id}\ncaptainId: ${result.captainId}`;
+    return result.answer.text ? `${head}\n\n${result.answer.text}` : head;
+  }
+  const base = (outcome, extra = '') => `outcome: ${outcome}${extra}\ncaptainId: ${result.captainId}\nstatus: ${result.status}\nwait: ${result.waitCommand}`;
+  if (result.outcome === 'timeout') {
+    return `${base('timeout')}\n\nИстёк предел ожидания ответа Captain (последнее состояние: ${result.status}). Продолжи ожидание командой выше.`;
+  }
+  if (result.outcome === 'unlabelled') {
+    const head = `${base('unlabelled')}\n\nCaptain был в состоянии idle около минуты, но ответа с меткой ${labelText} нет.`;
+    if (!result.assistantMessages?.length) return `${head}\nНовых сообщений от Captain после вопроса не было.`;
+    return `${head}\nСообщения Captain после вопроса (это может быть ответ владельцу, а не на наш вопрос — решает оркестратор):\n${result.assistantMessages.map(m => `--- [${m.id || '?'}] ---\n${m.text}`).join('\n')}`;
+  }
+  return result.reason === 'archived'
+    ? `${base('failed', '\nreason: archived')}\n\nЧат Captain в архиве, ответа с меткой ${labelText} нет.`
+    : `${base('failed', '\nreason: failed')}\n\nПоследний ход Captain завершился ошибкой (failed), ответа с меткой ${labelText} нет.`;
 }
 
 function readStdinText(emptyHint) {
@@ -243,74 +440,95 @@ function readStdinText(emptyHint) {
   return fs.readFileSync(0, 'utf8');
 }
 
-function parseSendArgs(argv) {
-  const values = { from: null, to: null, textFile: null, clientKey: undefined };
-  const map = { '--from': 'from', '--to': 'to', '--text-file': 'textFile', '--client-key': 'clientKey' };
+function readMessageFile(textFile) {
+  if (textFile === '-') return readStdinText('Передай текст сообщения через стандартный ввод или укажи файл в --text-file.');
+  try { return fs.readFileSync(textFile, 'utf8'); } catch {
+    throw new Error(`Не удалось прочитать файл сообщения ${textFile}, ничего не отправлено.`);
+  }
+}
+
+function parseFlags(argv, allowed, required, hint) {
+  const values = {};
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i], eq = arg.indexOf('='), flag = eq === -1 ? arg : arg.slice(0, eq), field = map[flag];
-    if (!field) throw Object.assign(new Error(`Неизвестный аргумент: ${flag}`), { exitCode: 2 });
+    const arg = argv[i], eq = arg.indexOf('='), flag = eq === -1 ? arg : arg.slice(0, eq), field = allowed[flag];
+    if (!field) throw Object.assign(new Error(`Неизвестный аргумент: ${flag}`), { exitCode: EXIT_CODES.usage });
     const value = eq === -1 ? argv[++i] : arg.slice(eq + 1);
-    if (value === undefined) throw Object.assign(new Error(`Для ${flag} нужно значение.`), { exitCode: 2 });
+    if (value === undefined) throw Object.assign(new Error(`Для ${flag} нужно значение.`), { exitCode: EXIT_CODES.usage });
     values[field] = value;
   }
-  if (!values.from || !values.to || !values.textFile) {
-    throw Object.assign(new Error('Нужны флаги --from <продукт> --to <имя или id> --text-file <файл или ->.'), { exitCode: 2 });
-  }
+  if (required.some(field => !values[field])) throw Object.assign(new Error(hint), { exitCode: EXIT_CODES.usage });
   return values;
 }
 
-function usage(exitCode = 2) {
-  const out = exitCode === 0 ? console.log : console.error;
-  out(`Использование:\n  pbpaste | node "${SELF}" key\n  node "${SELF}" key --remove\n  node "${SELF}" list\n  node "${SELF}" send --from <продукт> --to <имя или id> --text-file <файл или -> [--client-key <ключ>]`);
-  process.exit(exitCode);
+function usage(exitCode = EXIT_CODES.usage, write = exitCode === 0 ? console.log : console.error) {
+  write(`Использование:
+  pbpaste | node "${SELF}" key
+  node "${SELF}" key --remove
+  node "${SELF}" list
+  node "${SELF}" send --from <продукт> --to <имя или id> --text-file <файл или -> [--client-key <ключ>]
+  node "${SELF}" ask --from <продукт> --to <имя или id> --text-file <файл или -> [--timeout <длительность>] [--client-key <ключ>] [--code <код>]
+  node "${SELF}" wait --to <id Captain> --after <id> --code <код> [--from <продукт>] [--timeout <длительность>]`);
+  return exitCode;
 }
 
-async function main(argv) {
+export async function runMain(argv, deps = {}) {
+  const { stdout = console.log, stderr = console.error, ...runtime } = deps;
   const [command, ...rest] = argv;
-  if (!command || command === '--help' || command === '-h') usage(command ? 0 : 2);
-  let loadedSecret = process.env.CAPY_API_KEY?.trim() || '';
+  if (!command || command === '--help' || command === '-h') return usage(command ? 0 : EXIT_CODES.usage, command ? stdout : stderr);
+  let loadedSecret = (runtime.env || process.env).CAPY_API_KEY?.trim() || '';
   try {
     if (command === 'key') {
-      if (rest.length === 1 && rest[0] === '--remove') {
-        console.log(removeKey() ? 'Ключ Capy удалён.' : 'Ключ Capy уже отсутствует.');
-        return;
-      }
-      if (rest.length > 0) {
-        console.error(`Ключ передаётся не в аргументах: ${KEY_CMD}. Для удаления: node "${SELF}" key --remove.`);
-        process.exit(2);
-      }
+      if (rest.length === 1 && rest[0] === '--remove') { stdout(removeKey(runtime.env) ? 'Ключ Capy удалён.' : 'Ключ Capy уже отсутствует.'); return 0; }
+      if (rest.length > 0) { stderr(`Ключ передаётся не в аргументах: ${KEY_CMD}. Для удаления: node "${SELF}" key --remove.`); return EXIT_CODES.usage; }
       const key = validateKeyValue(readStdinText(`Пустой ключ Capy: ${KEY_CMD}.`));
       loadedSecret = key;
-      const captains = await listCaptains({ key });
-      saveKey(key);
-      console.log(`Ключ Capy проверен и сохранён (доступно Captain: ${captains.length}).`);
-      return;
+      const captains = await listCaptains({ ...runtime, key });
+      saveKey(key, runtime.env);
+      stdout(`Ключ Capy проверен и сохранён (доступно Captain: ${captains.length}).`);
+      return 0;
     }
     if (command === 'list') {
-      if (rest.length > 0) usage(2);
-      const key = readKey();
+      if (rest.length > 0) return usage(EXIT_CODES.usage, stderr);
+      const key = readKey(runtime.env);
       loadedSecret = key;
-      console.log(redactSecret(formatCaptains(await listCaptains({ key })), loadedSecret));
-      return;
+      stdout(redactSecret(formatCaptains(await listCaptains({ ...runtime, key })), loadedSecret));
+      return 0;
     }
-    if (command === 'send') {
-      const { from, to, textFile, clientKey } = parseSendArgs(rest);
-      let text;
-      if (textFile === '-') text = readStdinText('Передай текст сообщения через стандартный ввод или укажи файл в --text-file.');
-      else { try { text = fs.readFileSync(textFile, 'utf8'); } catch { throw new Error(`Не удалось прочитать файл сообщения ${textFile}, ничего не отправлено.`); } }
-      const key = readKey();
+    if (command === 'send' || command === 'ask') {
+      const allowed = { '--from': 'from', '--to': 'to', '--text-file': 'textFile', '--client-key': 'clientKey', ...(command === 'ask' ? { '--code': 'code', '--timeout': 'timeout' } : {}) };
+      const { from, to, textFile, clientKey, code, timeout } = parseFlags(rest, allowed, ['from', 'to', 'textFile'], 'Нужны флаги --from <продукт> --to <имя или id> --text-file <файл или ->.');
+      const waitTimeoutMs = command === 'ask' ? parseTimeoutMs(timeout) : 0;
+      const text = readMessageFile(textFile);
+      const key = readKey(runtime.env);
       loadedSecret = key;
-      const result = await sendMessage({ from, to, text, clientKey, key });
-      console.log(redactSecret(`messageId: ${result.id}\ncaptainId: ${result.captainId}\ncaptain: ${result.captainName}\ndeduped: ${result.deduped}`, loadedSecret));
-      return;
+      if (command === 'send') {
+        const result = await sendMessage({ ...runtime, from, to, text, clientKey, key });
+        stdout(redactSecret(`messageId: ${result.id}\ncaptainId: ${result.captainId}\ncaptain: ${result.captainName}\ndeduped: ${result.deduped}`, loadedSecret));
+        return 0;
+      }
+      const result = await askQuestion({
+        ...runtime, from, to, text, clientKey, code, waitTimeoutMs, key,
+        onSent: info => stdout(redactSecret(`sent: messageId=${info.id} captainId=${info.captainId} captain=${info.captainName} code=${info.code} deduped=${info.deduped}\nwait: ${info.waitCommand}`, loadedSecret)),
+      });
+      stdout(redactSecret(formatOutcome(result), loadedSecret));
+      return result.exitCode;
     }
-    usage(2);
+    if (command === 'wait') {
+      const { to, after, code, from, timeout } = parseFlags(rest, { '--to': 'to', '--after': 'after', '--code': 'code', '--from': 'from', '--timeout': 'timeout' }, ['to', 'after', 'code'], 'Нужны флаги --to <id Captain> --after <id> --code <код>.');
+      const waitTimeoutMs = parseTimeoutMs(timeout);
+      const key = readKey(runtime.env);
+      loadedSecret = key;
+      const result = await waitForAnswer({ ...runtime, to, after, code, from, waitTimeoutMs, key });
+      stdout(redactSecret(formatOutcome(result), loadedSecret));
+      return result.exitCode;
+    }
+    return usage(EXIT_CODES.usage, stderr);
   } catch (error) {
-    console.error(redactSecret(error?.message || String(error), loadedSecret));
-    process.exit(error?.exitCode ?? 1);
+    stderr(redactSecret(error?.message || String(error), loadedSecret));
+    return error?.exitCode ?? EXIT_CODES.error;
   }
 }
 
 if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === import.meta.filename) {
-  await main(process.argv.slice(2));
+  process.exit(await runMain(process.argv.slice(2)));
 }
