@@ -859,3 +859,27 @@ test('MONO-1365: standard Linear project statuses Backlog, Planned and In Progre
     assert.match(chk.stdout, /idea-gate: pass: pass /);
   }
 });
+
+test('MONO-1403: approved package start recorded with old team key accepts same issue number under new key and still checks other-project', () => {
+  const pid = '11111111-1111-4111-8111-111111111199';
+  const otherProjectId = '22222222-2222-4222-8222-222222222299';
+  const draftText = idea('Переименованная команда');
+  const body = draftText.split('## Неизвестные')[0];
+  const fp = ideaFingerprint(draftText);
+  const ideaComment = {
+    id: 'idea-ren', createdAt: '2026-12-27T01:00:00Z',
+    body: `Описание утверждено.\n\n\`\`\`mono-idea-snapshot\n${draftText}\`\`\`\n\n\`\`\`text\nmono-idea: approved project=${pid} sha256=${fp} consent=start\n\`\`\``,
+  };
+  const startBody = `Старт.\n\n\`\`\`text\nmono-package: start project=${pid} mode=short issues=T1:TEST-10 by=idea idea=idea-ren\napproval_status=approved\n\`\`\``;
+  const startComment = { id: 'start-ren', createdAt: '2026-12-27T02:00:00Z', body: startBody };
+  const approval = { commentId: startComment.id, createdAt: startComment.createdAt, bodySha256: hash(startBody), body: startBody };
+  const project = { id: pid, createdAt: '2026-12-27T00:00:00Z', status: 'In Progress', body, language: 'ru' };
+  const records = { complete: true, comments: [ideaComment, startComment] };
+
+  assert.equal(checkIdea({ mode: 'approved', since: '2026-10-18', project, records, approval, issueContext: { projectId: pid, issueKey: 'REN-10' } }).code, 'pass');
+  expectCode({ mode: 'approved', since: '2026-10-18', project, records, approval, issueContext: { projectId: pid, issueKey: 'REN-11' } }, 'issue-not-in-start');
+
+  const wrongStartBody = startBody.replace(pid, otherProjectId);
+  const wrongApproval = { commentId: 'start-wrong', createdAt: startComment.createdAt, bodySha256: hash(wrongStartBody), body: wrongStartBody };
+  expectCode({ mode: 'approved', since: '2026-10-18', project, records: { complete: true, comments: [ideaComment, { ...startComment, id: 'start-wrong', body: wrongStartBody }] }, approval: wrongApproval, issueContext: { projectId: pid, issueKey: 'REN-10' } }, 'other-project');
+});

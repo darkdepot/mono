@@ -10,7 +10,7 @@ import { checkWorkbenchRole, currentRoute, isPluginRole, PLUGIN_ROLES, selectWor
 import { home, installerRoot, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache } from './workbench-host.mjs';
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
-import { checkLinearTarget, issueKey, uuid } from './workbench-linear.mjs';
+import { checkLinearTarget, issueKey, sameIssueNumber, uuid } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { configFile, sameSettingsFile } from './settings.mjs';
@@ -492,6 +492,17 @@ function dispatchTarget(ctx, args) {
 const stateRoot = value => currentName(value)?.replace(/\/+$/, '');
 const gitOverride = /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|GRAFT_FILE|SHALLOW_FILE|NAMESPACE|REPLACE_REF_BASE|QUARANTINE_PATH|PREFIX|IMPLICIT_WORK_TREE)$/;
 
+function sameIssueUrl(url, workspace, issue) {
+  if (typeof url !== 'string') return false;
+  const prefix = 'https://linear.app/' + workspace + '/issue/';
+  if (!url.startsWith(prefix)) return false;
+  const rest = url.slice(prefix.length);
+  const sep = rest.search(/[\/#]/);
+  if (sep <= 0 || !sameIssueNumber(rest.slice(0, sep), issue)) return false;
+  try { return new URL(url).href === url; }
+  catch { return false; }
+}
+
 export function checkWorkbenchState(args, role = 'QA', command, budget) {
   let ctx;
   try {
@@ -509,8 +520,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
     if (role === 'retire') {
       need(args.root === current.root && args.issue &&
         (!args.repair || issueKey(args.repair)) &&
-        (!args.closeout || args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '/') ||
-          args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '#')),
+        (!args.closeout || sameIssueUrl(args.closeout, binding.workspace, args.issue)),
         'другая попытка retire');
       return { ...current, productRoot: binding.productRoot };
     }
@@ -562,9 +572,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       sameProduct(worker.product_name, current.product) && worker.worktree === path.join(binding.productRoot, '.worktrees', args.issue),
       'другой запуск исполнителя');
     if (args.taskChange) {
-      const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + args.issue;
-      need(args.taskChange.startsWith(prefix) && ['/', '#'].includes(args.taskChange[prefix.length]) &&
-        new URL(args.taskChange).href === args.taskChange, 'другое поручение продолжения');
+      need(sameIssueUrl(args.taskChange, binding.workspace, args.issue), 'другое поручение продолжения');
     }
     if (worker || args.pins) {
       const file = currentName(worker ? worker.pins.file : args.pins);
@@ -609,9 +617,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       need(stateRoot(pins.root) === current.root && sameProduct(pins.product, current.product) &&
         pins.shipRepo?.toLowerCase() === binding.repository, 'другой продукт попытки QA');
       if (args.report?.includes('://')) {
-        const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + match[1];
-        need(args.report.startsWith(prefix) && ['/', '#'].includes(args.report[prefix.length]) &&
-          new URL(args.report).href === args.report, 'другое пространство или задача отчёта QA');
+        need(sameIssueUrl(args.report, binding.workspace, match[1]), 'другое пространство или задача отчёта QA');
       }
     }
   } catch (error) { throw diagnostic(role, error, ctx?.bundle.product); }

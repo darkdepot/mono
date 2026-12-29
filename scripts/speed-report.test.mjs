@@ -10,6 +10,7 @@ import {
   extractIssueKey,
   fetchLinearProjectsApi,
   fetchMergedPrs,
+  filterLinearProjectsByTeam,
   formatDuration,
   formatMarkdownReport,
   normalizeLinearApiKey,
@@ -303,4 +304,34 @@ test("CLI --help, invalid LINEAR_API_KEY redaction, and fetchMergedPrs page-shif
     return [];
   });
   assert.equal(merged.length, 101);
+});
+
+test("MONO-1403: speed-report prefers teamId in API query and filterLinearProjectsByTeam, falling back to key/name only without UUID", async () => {
+  const teamA = "11111111-1111-4111-8111-111111111111";
+  const teamB = "22222222-2222-4222-8222-222222222222";
+  const renamedOwn = { id: "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaaa", slugId: "own", name: "Own", teams: { nodes: [{ id: teamA, key: "REN", name: "Renamed" }] }, comments: { nodes: [] }, issues: { nodes: [] } };
+  const foreignOldKey = { id: "bbbbbbb2-bbbb-4bbb-8bbb-bbbbbbbbbbbb", slugId: "foreign", name: "Foreign", teams: { nodes: [{ id: teamB, key: "OLD", name: "Old" }] }, comments: { nodes: [] }, issues: { nodes: [] } };
+  let seenReq = null;
+  const projects = await fetchLinearProjectsApi("2026-12-23T00:00:00Z", "lin_api_test_123", async (_url, init) => {
+    seenReq = JSON.parse(init.body);
+    return { ok: true, json: async () => ({ data: { projects: { nodes: [renamedOwn, foreignOldKey] } } }) };
+  }, { teamId: teamA, teamKey: "OLD", teamName: "Old" });
+  assert.match(seenReq.query, /accessibleTeams: \{ some: \{ id: \{ eq: \$teamId \} \} \}/);
+  assert.equal(seenReq.variables.teamId, teamA);
+  assert.equal(seenReq.variables.teamKey, undefined);
+  assert.deepEqual(projects.map((p) => p.id), [renamedOwn.id]);
+
+  // Fallback to key/name only when teamId is absent in settings or in the response.
+  const withoutRespId = [{ id: "c1", teams: [{ id: null, key: "OLD", name: "Old" }] }, { id: "c2", teams: [{ id: null, key: "OTHER", name: "Other" }] }];
+  assert.deepEqual(filterLinearProjectsByTeam(withoutRespId, { teamId: teamA, teamKey: "OLD", teamName: "Old" }).map((p) => p.id), ["c1"]);
+  const withRespIds = [{ id: "d1", teams: [{ id: teamA, key: "REN", name: "Renamed" }] }, { id: "d2", teams: [{ id: teamB, key: "OLD", name: "Old" }] }];
+  assert.deepEqual(filterLinearProjectsByTeam(withRespIds, { teamKey: "OLD", teamName: "Old" }).map((p) => p.id), ["d2"]);
+
+  let keyReq = null;
+  await fetchLinearProjectsApi("2026-12-23T00:00:00Z", "lin_api_test_123", async (_url, init) => {
+    keyReq = JSON.parse(init.body);
+    return { ok: true, json: async () => ({ data: { projects: { nodes: [] } } }) };
+  }, { teamKey: "OLD" });
+  assert.match(keyReq.query, /accessibleTeams: \{ some: \{ key: \{ eq: \$teamKey \} \} \}/);
+  assert.equal(keyReq.variables.teamKey, "OLD");
 });

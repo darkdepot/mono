@@ -383,7 +383,9 @@ team when its UUID and workspace agree. Give each its own verified
 probe target. Renaming the team or changing its key in Linear does not
 require reinstalling Mono or updating `products.json`, because binding uses
 `teamId`, product ID and repository. You can update `linearTeam` in the
-product config whenever convenient.
+product config whenever convenient. Rolling back to 0.103.1 or older still
+checks the team name, so `linearTeam` must match `products.json` for that
+rollback.
 
 For a shared team add `targets` to each product in the private registry.
 Verify ownership outside the chat. Include every assigned project UUID,

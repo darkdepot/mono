@@ -15,6 +15,7 @@ import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
 import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDetails, screenRemarkIssues, selectedScreenFiles } from "./qa-screen.mjs";
 import { withTaskMutexes } from "./qa-mutex.mjs";
+import { sameIssueNumber } from "./workbench-linear.mjs";
 
 export const TERMINAL = ["done", "refused", "failed"];
 export const roundRequestName = (issue, attempt) => `${issue}-round-a${attempt}.json`;
@@ -1655,7 +1656,7 @@ export function readLiveRun(head, binding) {
   try {
     const result = readRegular(liveRunFile(binding, head, "live-run"));
     return result?.head === head && sameRecord(result.pins, binding) && Number.isFinite(Date.parse(result.recordedAt)) &&
-      LIVE_RUN_OUTCOMES.includes(result.outcome) && liveRunReport.exec(result.report)?.[1] === issueOf(binding.file) &&
+      LIVE_RUN_OUTCOMES.includes(result.outcome) && sameIssueNumber(liveRunReport.exec(result.report)?.[1], issueOf(binding.file)) &&
       (result.outcome !== "failed" || nonEmpty(result.reason)) ? result : null;
   } catch { return null; }
 }
@@ -1682,7 +1683,7 @@ export function liveRunRequestHeads(binding) {
 export function writeLiveRun({ head, outcome, report, reason, replace }, binding) {
   if (!LIVE_RUN_OUTCOMES.includes(outcome)) throw new Error("live-run: outcome must be passed or failed");
   const issue = issueOf(binding.file);
-  if (!issue || liveRunReport.exec(report)?.[1] !== issue)
+  if (!sameIssueNumber(liveRunReport.exec(report)?.[1], issue))
     throw new Error("live-run: report must link to the Linear issue comment for this attempt");
   if ((outcome === "failed" || replace) && !nonEmpty(reason)) throw new Error("live-run: --reason required for failed or --replace");
   const file = liveRunFile(binding, head, "live-run", true);

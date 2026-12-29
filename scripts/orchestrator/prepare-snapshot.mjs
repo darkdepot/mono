@@ -9,6 +9,7 @@ import { checkResearchSnapshot, isDirectIdeaApproval, parsePackageStart, readCom
 import { readConfigFile, settingsFile } from '../settings.mjs';
 import { dispatchIdea } from './command-state.mjs';
 import { copyChainSnapshot } from './chain-snapshot.mjs';
+import { sameIssueNumber } from '../workbench-linear.mjs';
 
 const ISSUE_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const FULL_MSG = 'полный пакет собирай как раньше по справке';
@@ -125,8 +126,9 @@ export function prepareSnapshot({ issue, out, approvalComment, config: configFil
   const members = startIssues.length ? startIssues : (explicitMembers ?? []);
   if (blockedBy.length && !members.length)
     missing.push({ item: 'package-issues', file: 'issue-context.json', reason: 'Issue has Blocked by; pass --package-issues or include issues= in start comment' });
+  const inMembers = key => members.some(member => sameIssueNumber(member, key));
   for (const key of blockedBy) {
-    if (!members.includes(key)) { notes.push(`cross-package blocker ${key}`); continue; }
+    if (!inMembers(key)) { notes.push(`cross-package blocker ${key}`); continue; }
     const src = predecessorsRoot ? path.join(predecessorsRoot, key) : null;
     const hasMerge = Boolean(src && fs.existsSync(path.join(src, 'merge.json')));
     const hasRep = Boolean(src && (fs.existsSync(path.join(src, 'code-report.json')) || fs.existsSync(path.join(src, 'code-report.md'))));
@@ -145,7 +147,7 @@ export function prepareSnapshot({ issue, out, approvalComment, config: configFil
     writeText(path.join(stage, 'approval.md'), selected.body);
     atomicJson(path.join(stage, 'approval.json'), { commentId: selected.id, createdAt: selected.createdAt, bodySha256: sha256(selected.body) });
     written.push(`issue-${issue}.md`, 'issue-context.json', 'idea/project.json', 'idea/idea-records.json', 'approval.md', 'approval.json');
-    for (const key of blockedBy.filter(k => members.includes(k))) {
+    for (const key of blockedBy.filter(inMembers)) {
       const src = path.join(predecessorsRoot, key), dst = path.join(stage, 'predecessors', key);
       fs.mkdirSync(dst, { recursive: true });
       for (const n of ['merge.json', 'code-report.json', 'code-report.md']) if (fs.existsSync(path.join(src, n))) { fs.copyFileSync(path.join(src, n), path.join(dst, n)); written.push(`predecessors/${key}/${n}`); }

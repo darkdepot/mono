@@ -424,9 +424,11 @@ export function filterLinearProjectsByTeam(projects, teamScope) {
   return projects.filter((p) => {
     if (targetProjectIds && !targetProjectIds.has(String(p.id || "").toLowerCase())) return false;
     if (Array.isArray(p.teams) && p.teams.length > 0) {
+      if (targetId && p.teams.some((t) => t.id)) {
+        return p.teams.some((t) => t.id && t.id.toLowerCase() === targetId);
+      }
       return p.teams.some((t) => (
         (targetKey && t.key && t.key.toUpperCase() === targetKey)
-        || (targetId && t.id && t.id.toLowerCase() === targetId)
         || (targetName && t.name && t.name.toLowerCase() === targetName)
       ));
     }
@@ -486,14 +488,14 @@ export async function fetchLinearProjectsApi(sinceIso, apiKey, fetchImpl = fetch
   const variables = { since: sinceIso };
   let varDecl = "";
   let teamFilter = "";
-  if (scope.teamKey) {
-    varDecl = ", $teamKey: String!";
-    teamFilter = ", accessibleTeams: { some: { key: { eq: $teamKey } } }";
-    variables.teamKey = scope.teamKey;
-  } else if (scope.teamId) {
+  if (scope.teamId) {
     varDecl = ", $teamId: ID!";
     teamFilter = ", accessibleTeams: { some: { id: { eq: $teamId } } }";
     variables.teamId = scope.teamId;
+  } else if (scope.teamKey) {
+    varDecl = ", $teamKey: String!";
+    teamFilter = ", accessibleTeams: { some: { key: { eq: $teamKey } } }";
+    variables.teamKey = scope.teamKey;
   } else {
     varDecl = ", $teamName: String!";
     teamFilter = ", accessibleTeams: { some: { name: { eqIgnoreCase: $teamName } } }";

@@ -1,6 +1,7 @@
 // Checks of a product's Linear binding and of the assigned target.
 export const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value);
 export const issueKey = value => typeof value === 'string' && /^[A-Z][A-Z0-9]*-\d+$/.test(value);
+export const sameIssueNumber = (a, b) => issueKey(a) && issueKey(b) && a.slice(a.lastIndexOf('-') + 1) === b.slice(b.lastIndexOf('-') + 1);
 export const projectKey = value => typeof value === 'string' && value.startsWith('P-') && issueKey(value.slice(2));
 const need = (ok, reason = 'цель Linear не совпадает с поручением') => { if (!ok) throw new Error(reason); };
 const has = (obj, key) => Object.hasOwn(obj, key);

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicJson, digest, readJson } from '../runtime.mjs';
 import { isDirectIdeaApproval } from '../idea-gate.mjs';
+import { sameIssueNumber } from '../workbench-linear.mjs';
 
 export const PREDECESSOR_BODY_LIMIT = 16_000;
 
@@ -79,11 +80,12 @@ export function copyChainSnapshot(source, target, issue, approval, worktree, bas
     if (blockers.length) throw new Error('Blocked by requires issues= in mono-package: start or packageIssues in issue-context.json');
     return null;
   }
-  if (blockers.length && (!members.includes(issue) || members.some(key => !key))) throw new Error('Blocked by requires the approved package Issue set');
-  const chain = [...new Set(blockers.filter(key => members.includes(key)))];
+  const inMembers = key => members.some(member => sameIssueNumber(member, key));
+  if (blockers.length && (!inMembers(issue) || members.some(key => !key))) throw new Error('Blocked by requires the approved package Issue set');
+  const chain = [...new Set(blockers.filter(inMembers))];
   if (!chain.length) return null;
   const predecessors = chain.map(key => {
-    if (key === issue) throw new Error('a chain cannot depend on itself');
+    if (sameIssueNumber(key, issue)) throw new Error('a chain cannot depend on itself');
     const directory = path.join(source, 'predecessors', key), mergeFile = path.join(directory, 'merge.json');
     const json = path.join(directory, 'code-report.json'), markdown = path.join(directory, 'code-report.md');
     const reportFile = fs.existsSync(json) ? json : markdown;

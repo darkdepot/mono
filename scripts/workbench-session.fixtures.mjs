@@ -2439,6 +2439,38 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass spawn, retire, QA
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'bad-1', '--head', head, '--repo', 'sample-0/app'), /состояние QA/, 1);
   const badRet = command('retire', '--root', f.root, '--issue', 'REN-1', '--attempt', '1', '--mode', 'retry', '--repair', 'bad-9', '--inner');
   assert.notEqual(badRet.status, 0);
+
+  // Old-key attempt (Q-1) accepts new-key Linear URLs (REN-1) for closeout, taskChange and report,
+  // and refuses another issue number, another workspace, or non-canonical href.
+  const q1Pins = path.join(f.root, 'dispatch/Q-1-a1/pins.json');
+  ok(command('qa', 'live-run', '--pins', q1Pins, '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck',
+    '--report', 'https://linear.app/test-space/issue/REN-1#comment-new'));
+  ok(command('qa', 'live-run', '--pins', q1Pins, '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck-slug',
+    '--report', 'https://linear.app/test-space/issue/REN-1/slug#comment-new'));
+  for (const badUrl of [
+    'https://linear.app/test-space/issue/REN-2#comment-new',
+    'https://linear.app/other/issue/REN-1#comment-new',
+    'https://linear.app/test-space/issue/REN-1/../REN-2',
+  ]) {
+    refused(command('qa', 'live-run', '--pins', q1Pins, '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl), /пространство или задача/, 1);
+  }
+  const checkState = (args, role) => f.run(['--input-type=module', '-e',
+    'import fs from "node:fs"; import { checkWorkbenchState } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/workbench.mjs')).href) + ';' +
+    'const { args, role } = JSON.parse(fs.readFileSync(0, "utf8")); checkWorkbenchState(args, role);'], { args, role });
+  for (const goodUrl of ['https://linear.app/test-space/issue/REN-1#comment-1', 'https://linear.app/test-space/issue/REN-1/slug']) {
+    ok(checkState({ root: f.root, issue: 'Q-1', closeout: goodUrl }, 'retire'));
+    ok(checkState({ root: f.root, issue: 'Q-1', taskChange: goodUrl }, 'QA'));
+  }
+  for (const badUrl of [
+    'https://linear.app/test-space/issue/REN-2#comment-1',
+    'https://linear.app/other/issue/REN-1#comment-1',
+    'https://linear.app/test-space/issue/REN-1',
+    'https://linear.app/test-space/issue/REN-1/../REN-2',
+  ]) {
+    refused(checkState({ root: f.root, issue: 'Q-1', closeout: badUrl }, 'retire'), /другая попытка retire/, 1);
+    refused(checkState({ root: f.root, issue: 'Q-1', taskChange: badUrl }, 'QA'), /другое поручение продолжения/, 1);
+  }
+
   write(f.file, { ...currentConfig, projectName: 'other', linearTeam: 'Renamed Team' });
   refused(f.run([wb, 'product']), /изменён продукт/, 1);
 });

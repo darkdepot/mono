@@ -173,3 +173,18 @@ test('chain dispatch accepts a finished unified single report (phase=ship, statu
     assert.throws(f.copy, /invalid final code report/);
   }
 }));
+
+test('MONO-1403: chain snapshot matches renamed issue and blocker by number against old-key start list', () => fixture(f => {
+  const approval = 'mono-package: start issues=T1:TEST-991,T2:TEST-993';
+  const renamedPredDir = path.join(f.source, 'predecessors', 'REN-991');
+  f.write(path.join(f.source, 'issue-context.json'), { issueKey: 'REN-993', blockedBy: ['REN-991', 'OTHER-1'] });
+  f.write(path.join(renamedPredDir, 'merge.json'), { issue: 'REN-991', mergeCommit: f.base, head: 'a'.repeat(40) });
+  f.write(path.join(renamedPredDir, 'code-report.json'), { issue: 'REN-991', phase: 'code', phase_result: 'implemented-needs-preflight', head: 'a'.repeat(40), criteria: [{ criterion: 'Команда работает' }] });
+  const result = copyChainSnapshot(f.source, f.target, 'REN-993', approval, f.root, f.base);
+  assert.deepEqual(result.predecessors.map(p => p.issue), ['REN-991']);
+  assert.equal(fs.existsSync(path.join(f.target, 'predecessors/OTHER-1')), false);
+
+  assert.throws(() => copyChainSnapshot(f.source, f.target, 'REN-999', approval, f.root, f.base), /approved package Issue set/);
+  f.write(path.join(f.source, 'issue-context.json'), { issueKey: 'REN-993', blockedBy: ['TEST-993'] });
+  assert.throws(() => copyChainSnapshot(f.source, f.target, 'REN-993', approval, f.root, f.base), /cannot depend on itself/);
+}));
