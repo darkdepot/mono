@@ -272,7 +272,6 @@ function makeClock(start = Date.parse('2026-12-30T00:00:00Z')) {
 
 test('formatQuestionText, matchAnswerMessage, and parseTimeoutMs enforce label and timeout rules', () => {
   const q1 = formatQuestionText('Маяк', 'Нужен статус.', 'a1b2c3');
-  assert.equal(q1, formatQuestionText('Маяк', 'Нужен статус.', 'a1b2c3'));
   assert.match(q1, /^Вопрос от оркестратора Маяк\. Это просьба, не решение владельца\.\n\nНужен статус\..*Ответ для Маяк · a1b2c3$/su);
   assert.equal(formatQuestionText('Маяк', q1, 'a1b2c3'), q1);
   assert.equal(matchAnswerMessage({ id: '1', source: 'assistant', text: '  ответ для маяк · A1B2C3  \r\n\r\nДа, готово.\nСтрока 2.' }, { from: 'Маяк', code: 'a1b2c3' })?.text, 'Да, готово.\nСтрока 2.');
@@ -287,7 +286,7 @@ test('formatQuestionText, matchAnswerMessage, and parseTimeoutMs enforce label a
   for (const bad of ['0', '-5m', 'abc']) assert.throws(() => parseTimeoutMs(bad), err => err.exitCode === 2);
 });
 
-test('ask prints wait command early, handles early idle, waiting, two pages, tool cursor, same-cursor empty page, and filters noise', async t => {
+test('ask prints wait command early, handles early idle, waiting, multi-page answer, tool cursor, same-cursor empty page, and filters noise', async t => {
   const seenAfter = [], sentEvents = [];
   let poll = 0, posts = 0, sentText = '';
   const base = await startStub(t, (req, res, rawBody) => {
@@ -304,31 +303,48 @@ test('ask prints wait command early, handles early idle, waiting, two pages, too
     }
     if (poll === 3 && after === 'p2') return json(res, 200, { items: [{ id: 'toolu_02', source: 'tool', text: 'tool' }], cursor: null });
     const code = /Ответ для Маяк · (\S+)$/u.exec(sentText)[1];
-    return json(res, 200, { items: [{ id: '01JU1', source: 'user', text: `Ответ для Маяк · ${code}\nЭхо` }, { id: '01JA3', source: 'assistant', text: `  ОТВЕТ ДЛЯ МАЯК · ${code.toUpperCase()}  \nСборка зелёная.` }], cursor: null });
+    if (after === '01JA2') return json(res, 200, { items: [{ id: '01JU1', source: 'user', text: `Ответ для Маяк · ${code}\nЭхо` }], cursor: 'p3' });
+    return json(res, 200, { items: [{ id: '01JA3', source: 'assistant', text: `  ОТВЕТ ДЛЯ МАЯК · ${code.toUpperCase()}  \nСборка зелёная.` }], cursor: null });
   });
 
   const clock = makeClock();
   const res = await askQuestion({ from: 'Маяк', to: 'Парус', text: 'Как сборка?', key: TEST_KEY, base, now: clock.now, sleep: clock.sleep, onSent: info => { assert.equal(poll, 0); sentEvents.push(info); } });
   assert.deepEqual([res.outcome, res.exitCode, res.answer.id, res.answer.text, posts, sentEvents.length], ['replied', 0, '01JA3', 'Сборка зелёная.', 1, 1]);
   assert.ok(sentEvents[0].waitCommand.includes(`--to jam_01parus --after 01JQ1 --code ${sentEvents[0].code}`));
-  assert.deepEqual(seenAfter, ['01JQ1', '01JQ1', '01JQ1', 'p2', '01JA2']);
+  assert.deepEqual(seenAfter, ['01JQ1', '01JQ1', '01JQ1', 'p2', '01JA2', 'p3']);
 });
 
-test('400 on after falls back to scanning from start of chat without re-sending', async t => {
-  const urls = [];
+test('400 fallback scans >50 pages, saves cursor across outages, and enforces question boundary for replied and unlabelled', async t => {
+  const seenAfter = [];
+  let mode = 'long', failedOnce = false;
   const base = await startStub(t, (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
-    urls.push(req.url);
-    if (url.pathname === '/api/v1/threads/jam_01parus') return json(res, 200, { id: 'jam_01parus', status: 'working', archived: false });
+    if (url.pathname === '/api/v1/threads/jam_01parus') return json(res, 200, { id: 'jam_01parus', status: mode === 'long' ? 'working' : 'idle', archived: false });
     const after = url.searchParams.get('after');
+    seenAfter.push(after);
     if (after === '01JBAD') return json(res, 400, { _tag: 'BadRequestError', message: 'unknown cursor' });
-    if (!after) return json(res, 200, { items: [{ id: '01JOLD', source: 'assistant', text: 'Старый ответ.' }], cursor: '01JOLD' });
-    return json(res, 200, { items: [{ id: '01JANS', source: 'assistant', text: 'Ответ для Маяк · c0ffee\nНашлось с начала.' }], cursor: null });
+    if (mode === 'long') {
+      const page = after ? Number(after.slice(1)) : 1;
+      if (page === 51 && !failedOnce) { failedOnce = true; return json(res, 503, { _tag: 'Temporary' }); }
+      if (page === 1) return json(res, 200, { items: [{ id: '01JPRE', source: 'assistant', text: 'Ответ для Маяк · c0ffee\nДо границы!' }, { id: '01JU0', source: 'user', text: 'Просто код c0ffee без метки' }], cursor: 'p2' });
+      if (page === 50) return json(res, 200, { items: [{ id: '01JQREAL', source: 'user', text: 'Вопрос...\nОтвет для Маяк · c0ffee' }], cursor: 'p51' });
+      if (page === 52) return json(res, 200, { items: [{ id: '01JANS52', source: 'assistant', text: 'Ответ для Маяк · c0ffee\nНа 52-й странице.' }], cursor: null });
+      return json(res, 200, { items: [{ id: `01JM${page}`, source: 'user', text: `msg ${page}` }], cursor: `p${page + 1}` });
+    }
+    if (!after) return json(res, 200, { items: [{ id: '01JOLD', source: 'assistant', text: 'Старый до вопроса.' }, { id: '01JQ2', source: 'user', text: 'Вопрос\nОтвет для Маяк · c0ffee' }, { id: '01JNEW', source: 'assistant', text: 'После вопроса без метки.' }], cursor: null });
+    return json(res, 200, { items: [], cursor: null });
   });
-  const clock = makeClock();
-  const res = await waitForAnswer({ to: 'jam_01parus', after: '01JBAD', code: 'c0ffee', from: 'Маяк', key: TEST_KEY, base, now: clock.now, sleep: clock.sleep });
-  assert.deepEqual([res.outcome, res.answer.text], ['replied', 'Нашлось с начала.']);
-  assert.deepEqual(urls, ['/api/v1/threads/jam_01parus', '/api/v1/threads/jam_01parus/messages?after=01JBAD&limit=200', '/api/v1/threads/jam_01parus/messages?limit=200', '/api/v1/threads/jam_01parus/messages?after=01JOLD&limit=200']);
+
+  const c1 = makeClock();
+  const res = await waitForAnswer({ to: 'jam_01parus', after: '01JBAD', code: 'c0ffee', from: 'Маяк', key: TEST_KEY, base, now: c1.now, sleep: c1.sleep });
+  assert.deepEqual([res.outcome, res.answer.id, res.answer.text], ['replied', '01JANS52', 'На 52-й странице.']);
+  assert.equal(seenAfter.filter(x => x === null).length, 1);
+  assert.equal(seenAfter.filter(x => x === 'p51').length, 2);
+
+  mode = 'unlabelled-after-400';
+  const c2 = makeClock();
+  const unl = await waitForAnswer({ to: 'jam_01parus', after: '01JBAD', code: 'c0ffee', from: 'Маяк', key: TEST_KEY, base, now: c2.now, sleep: c2.sleep });
+  assert.deepEqual([unl.outcome, unl.assistantMessages.map(m => m.id)], ['unlabelled', ['01JNEW']]);
 });
 
 test('transient poll failures recover, huge Retry-After respects deadline, timeout resumes via wait, and 401/403/404 abort with wait command', async t => {
@@ -376,43 +392,45 @@ test('transient poll failures recover, huge Retry-After respects deadline, timeo
   }
 });
 
-test('unlabelled (1 min consecutive idle), failed turn, and archived chat produce distinct outcomes and exit codes', async t => {
-  let scenario = 'unlabelled-msg', poll = 0;
+test('incomplete read defers terminal outcomes, early failed recovers, 1-min idle/failed confirm, and archived returns immediately', async t => {
+  let scenario = 'incomplete-archived', poll = 0;
   const base = await startStub(t, (req, res) => {
     if (req.url === '/api/v1/threads/jam_01parus') {
       poll++;
-      const status = { 'unlabelled-msg': poll === 2 ? 'working' : 'idle', 'unlabelled-silent': 'idle', failed: 'failed', 'archived-flag': 'idle', 'archived-status': 'archived' }[scenario];
-      return json(res, 200, { id: 'jam_01parus', status, archived: scenario === 'archived-flag' });
+      const status = {
+        'incomplete-archived': 'idle', 'early-failed': poll === 1 ? 'failed' : 'working',
+        'unlabelled-msg': poll === 2 ? 'working' : 'idle', 'unlabelled-silent': 'idle',
+        failed: 'failed', 'archived-flag': 'idle', 'archived-status': 'archived',
+      }[scenario];
+      return json(res, 200, { id: 'jam_01parus', status, archived: scenario === 'archived-flag' || (scenario === 'incomplete-archived' && poll === 1) });
     }
+    if (scenario === 'incomplete-archived') {
+      return poll === 1 ? json(res, 200, { items: [], cursor: '01JQ1' }) : json(res, 200, { items: [{ id: '01JAOK', source: 'assistant', text: 'Ответ для Маяк · aa11bb\nДочитано.' }], cursor: null });
+    }
+    if (scenario === 'early-failed' && poll === 2) return json(res, 200, { items: [{ id: '01JAF', source: 'assistant', text: 'Ответ для Маяк · aa11bb\nПосле старого failed.' }], cursor: null });
     if (scenario === 'unlabelled-msg' && poll === 2) return json(res, 200, { items: [{ id: '01JFREE', source: 'assistant', text: 'Ответил без метки.' }], cursor: null });
     return json(res, 200, { items: [], cursor: null });
   });
 
-  const c1 = makeClock();
-  const unl = await waitForAnswer({ to: 'jam_01parus', after: '01JQ1', code: 'aa11bb', from: 'Маяк', key: TEST_KEY, base, now: c1.now, sleep: c1.sleep });
-  assert.deepEqual([unl.outcome, unl.exitCode, unl.assistantMessages.length], ['unlabelled', EXIT_CODES.unlabelled, 1]);
-  assert.ok(c1.elapsed() >= 72_000 && /может быть ответ владельцу.*Ответил без метки\./su.test(formatOutcome(unl)));
-
-  scenario = 'unlabelled-silent'; poll = 0;
-  const c2 = makeClock();
-  const silent = await waitForAnswer({ to: 'jam_01parus', after: '01JQ1', code: 'aa11bb', from: 'Маяк', key: TEST_KEY, base, now: c2.now, sleep: c2.sleep });
-  assert.deepEqual([silent.outcome, silent.exitCode, c2.elapsed()], ['unlabelled', EXIT_CODES.unlabelled, 60_000]);
-  assert.match(formatOutcome(silent), /Новых сообщений от Captain после вопроса не было/u);
-
-  for (const [name, expectedReason, expectedCode, pattern] of [
-    ['failed', 'failed', EXIT_CODES.failed, /завершился ошибкой \(failed\)/u],
-    ['archived-flag', 'archived', EXIT_CODES.archived, /в архиве/u],
-    ['archived-status', 'archived', EXIT_CODES.archived, /в архиве/u],
+  for (const [name, expectedText] of [['incomplete-archived', 'Дочитано.'], ['early-failed', 'После старого failed.']]) {
+    scenario = name; poll = 0;
+    const c = makeClock(), ok = await waitForAnswer({ to: 'jam_01parus', after: '01JQ1', code: 'aa11bb', from: 'Маяк', key: TEST_KEY, base, now: c.now, sleep: c.sleep });
+    assert.deepEqual([ok.outcome, ok.answer.text], ['replied', expectedText]);
+  }
+  for (const [name, check] of [
+    ['unlabelled-msg', (r, c) => assert.ok(r.outcome === 'unlabelled' && r.exitCode === EXIT_CODES.unlabelled && r.assistantMessages.length === 1 && c.elapsed() >= 72_000 && /может быть ответ владельцу.*Ответил без метки\./su.test(formatOutcome(r)))],
+    ['unlabelled-silent', (r, c) => assert.ok(r.outcome === 'unlabelled' && c.elapsed() === 60_000 && /Новых сообщений от Captain после вопроса не было/u.test(formatOutcome(r)))],
+    ['failed', (r, c) => assert.ok(r.reason === 'failed' && r.exitCode === EXIT_CODES.failed && c.elapsed() === 60_000 && /завершился ошибкой \(failed\)/u.test(formatOutcome(r)))],
+    ['archived-flag', (r, c) => assert.ok(r.reason === 'archived' && r.exitCode === EXIT_CODES.archived && c.elapsed() === 0 && /в архиве/u.test(formatOutcome(r)))],
+    ['archived-status', (r, c) => assert.ok(r.reason === 'archived' && r.exitCode === EXIT_CODES.archived && c.elapsed() === 0 && /в архиве/u.test(formatOutcome(r)))],
   ]) {
     scenario = name; poll = 0;
     const c = makeClock();
-    const out = await waitForAnswer({ to: 'jam_01parus', after: '01JQ1', code: 'aa11bb', from: 'Маяк', key: TEST_KEY, base, now: c.now, sleep: c.sleep });
-    assert.deepEqual([out.outcome, out.reason, out.exitCode], ['failed', expectedReason, expectedCode]);
-    assert.match(formatOutcome(out), pattern);
+    check(await waitForAnswer({ to: 'jam_01parus', after: '01JQ1', code: 'aa11bb', from: 'Маяк', key: TEST_KEY, base, now: c.now, sleep: c.sleep }), c);
   }
 });
 
-test('uncertain ask POST suggests --client-key and --code and retry sends identical question text without duplicate', async t => {
+test('uncertain ask POST quotes --client-key via shellArg, suggests --code, and retry sends identical question text without duplicate', async t => {
   const sentBodies = [], inbox = new Map();
   let drop = true;
   const base = await startStub(t, (req, res, rawBody) => {
@@ -429,6 +447,8 @@ test('uncertain ask POST suggests --client-key and --code and retry sends identi
   });
 
   const clock = makeClock();
+  await assert.rejects(() => sendMessage({ from: 'Маяк', to: 'Парус', text: 'x', clientKey: 'key with space', key: TEST_KEY, base, maxAttempts: 1, sleep: async () => {} }), /--client-key 'key with space'/u);
+  sentBodies.length = 0; inbox.clear();
   let err;
   try { await askQuestion({ from: 'Маяк', to: 'Парус', text: 'Проверь релиз.', key: TEST_KEY, base, maxAttempts: 2, now: clock.now, sleep: clock.sleep }); } catch (e) { err = e; }
   const m = /--client-key (\S+) --code (\S+)/u.exec(err?.message || '');
@@ -438,15 +458,17 @@ test('uncertain ask POST suggests --client-key and --code and retry sends identi
   assert.deepEqual([retried.outcome, retried.sent.deduped, inbox.size, retried.answer.text, sentBodies.at(-1).text, sentBodies.at(-1).clientKey], ['replied', true, 1, 'Один вопрос.', sentBodies[0].text, sentBodies[0].clientKey]);
 });
 
-test('CLI ask and wait cover exit codes 0..6, redact secrets, and write nothing to disk', async t => {
+test('CLI ask and wait cover exit codes 0..6, flush large piped output cleanly, redact secrets, and write nothing to disk', async t => {
   const home = makeTempHome(t);
+  const longBody = `${'А'.repeat(180_000)}END_MARKER`;
   let mode = 'replied', lastCode = 'abc123';
   const base = await startStub(t, (req, res, rawBody) => {
     if (req.url.startsWith('/api/v1/captains')) return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'working', archived: false }], cursor: null });
     if (req.method === 'POST') { lastCode = /Ответ для Маяк · (\S+)$/u.exec(JSON.parse(rawBody).text)[1]; return json(res, 200, { id: '01JCLI1', deduped: false }); }
     if (mode === '403') return json(res, 403, { _tag: 'ForbiddenError', message: `leak ${TEST_KEY}` });
-    if (req.url === '/api/v1/threads/jam_01parus') return json(res, 200, { id: 'jam_01parus', status: { replied: 'idle', timeout: 'working', unlabelled: 'idle', failed: 'failed', archived: 'idle' }[mode], archived: mode === 'archived' });
-    return json(res, 200, { items: mode === 'replied' ? [{ id: '01JA_CLI', source: 'assistant', text: `Ответ для Маяк · ${lastCode}\nОк ${TEST_KEY}` }] : [], cursor: null });
+    if (req.url === '/api/v1/threads/jam_01parus') return json(res, 200, { id: 'jam_01parus', status: { replied: 'idle', long: 'idle', timeout: 'working', unlabelled: 'idle', failed: 'failed', archived: 'idle' }[mode], archived: mode === 'archived' });
+    const text = mode === 'long' ? `Ответ для Маяк · ${lastCode}\n${longBody}` : `Ответ для Маяк · ${lastCode}\nОк ${TEST_KEY}`;
+    return json(res, 200, { items: mode === 'replied' || mode === 'long' ? [{ id: '01JA_CLI', source: 'assistant', text }] : [], cursor: null });
   });
 
   const qFile = path.join(home, 'q.txt');
@@ -457,17 +479,33 @@ test('CLI ask and wait cover exit codes 0..6, redact secrets, and write nothing 
   assert.ok(!askOk.stdout.includes(TEST_KEY) && !askOk.stderr.includes(TEST_KEY));
   assert.equal((await runCli(['wait', '--to', 'jam_01parus'], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } })).status, EXIT_CODES.usage);
 
-  for (const [m, extra, expectedCode] of [['403', [], EXIT_CODES.error], ['timeout', ['--timeout', '20ms'], EXIT_CODES.timeout], ['failed', [], EXIT_CODES.failed], ['archived', [], EXIT_CODES.archived]]) {
+  mode = 'long';
+  const piped = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [script, 'wait', '--to', 'jam_01parus', '--after', '01JCLI1', '--code', lastCode, '--from', 'Маяк'], {
+      env: { ...process.env, HOME: home, CAPY_API_BASE: base, CAPY_API_KEY: TEST_KEY }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const out = [];
+    child.stdout.pause();
+    setTimeout(() => { child.stdout.on('data', d => out.push(d)); child.stdout.resume(); }, 80);
+    child.on('error', reject);
+    child.on('close', status => resolve({ status, stdout: Buffer.concat(out).toString('utf8') }));
+  });
+  assert.ok(piped.status === 0 && piped.stdout.endsWith('END_MARKER\n') && piped.stdout.includes(longBody));
+
+  for (const [m, extra, expectedCode] of [['403', [], EXIT_CODES.error], ['timeout', ['--timeout', '20ms'], EXIT_CODES.timeout], ['archived', [], EXIT_CODES.archived]]) {
     mode = m;
     const r = await runCli(['wait', '--to', 'jam_01parus', '--after', '01JCLI1', '--code', 'abc123', '--from', 'Маяк', ...extra], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
     assert.equal(r.status, expectedCode, `${m}: ${r.stdout} ${r.stderr}`);
     assert.ok(!r.stdout.includes(TEST_KEY) && !r.stderr.includes(TEST_KEY));
   }
 
-  mode = 'unlabelled';
-  const clock = makeClock(), out = [], err = [];
-  const unlCode = await runMain(['wait', '--to', 'jam_01parus', '--after', '01JCLI1', '--code', 'abc123', '--from', 'Маяк'],
-    { env: { ...process.env, HOME: home, CAPY_API_BASE: base, CAPY_API_KEY: TEST_KEY }, now: clock.now, sleep: clock.sleep, stdout: s => out.push(s), stderr: s => err.push(s) });
-  assert.deepEqual([unlCode, err.length, fs.existsSync(path.join(home, '.mono'))], [EXIT_CODES.unlabelled, 0, false]);
-  assert.match(out.join('\n'), /outcome: unlabelled/u);
+  for (const [m, expectedCode, pattern] of [['unlabelled', EXIT_CODES.unlabelled, /outcome: unlabelled/u], ['failed', EXIT_CODES.failed, /reason: failed/u]]) {
+    mode = m;
+    const clock = makeClock(), out = [], err = [];
+    const code = await runMain(['wait', '--to', 'jam_01parus', '--after', '01JCLI1', '--code', 'abc123', '--from', 'Маяк'],
+      { env: { ...process.env, HOME: home, CAPY_API_BASE: base, CAPY_API_KEY: TEST_KEY }, now: clock.now, sleep: clock.sleep, stdout: s => out.push(s), stderr: s => err.push(s) });
+    assert.deepEqual([code, err.length], [expectedCode, 0]);
+    assert.match(out.join('\n'), pattern);
+  }
+  assert.equal(fs.existsSync(path.join(home, '.mono')), false);
 });

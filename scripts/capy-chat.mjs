@@ -222,9 +222,7 @@ export const generateQuestionCode = () => crypto.randomBytes(3).toString('hex');
 
 export function validateQuestionCode(raw) {
   const code = String(raw ?? '').trim();
-  if (!code || code.length > MAX_CODE || /[\s\r\n\0]/u.test(code)) {
-    throw Object.assign(new Error(`Код вопроса (--code) должен быть от 1 до ${MAX_CODE} знаков без пробелов и переносов.`), { exitCode: EXIT_CODES.usage });
-  }
+  if (!code || code.length > MAX_CODE || /[\s\r\n\0]/u.test(code)) throw Object.assign(new Error(`Код вопроса (--code) должен быть от 1 до ${MAX_CODE} знаков без пробелов и переносов.`), { exitCode: EXIT_CODES.usage });
   return code;
 }
 
@@ -246,32 +244,20 @@ export function matchAnswerMessage(message, { from, code }) {
   const firstLine = (nl === -1 ? raw : raw.slice(0, nl)).replace(/\r$/u, '').trim();
   const expectedCode = String(code ?? '').trim().toLowerCase();
   if (!expectedCode) return null;
-  if (from) {
-    if (firstLine.toLowerCase() !== `ответ для ${String(from).trim().toLowerCase()} · ${expectedCode}`) return null;
-  } else {
-    const m = /^ответ для (.+?) · (\S+)$/iu.exec(firstLine);
-    if (!m || !m[1].trim() || m[2].toLowerCase() !== expectedCode) return null;
-  }
-  const body = nl === -1 ? '' : raw.slice(nl + 1).replace(/^(?:\r?\n)+/u, '').trimEnd();
-  return { id: message.id, firstLine, text: body, fullText: raw, authorName: message.authorName ?? null, createdAt: message.createdAt ?? null };
+  if (from) { if (firstLine.toLowerCase() !== `ответ для ${String(from).trim().toLowerCase()} · ${expectedCode}`) return null; }
+  else { const m = /^ответ для (.+?) · (\S+)$/iu.exec(firstLine); if (!m || !m[1].trim() || m[2].toLowerCase() !== expectedCode) return null; }
+  return { id: message.id, firstLine, text: nl === -1 ? '' : raw.slice(nl + 1).replace(/^(?:\r?\n)+/u, '').trimEnd(), fullText: raw, authorName: message.authorName ?? null, createdAt: message.createdAt ?? null };
 }
 
 const shellArg = value => (/^[A-Za-z0-9._:@/-]+$/u.test(String(value)) ? String(value) : `'${String(value).replace(/'/gu, "'\\''")}'`);
-
-export function formatWaitCommand({ to, after, code, from }, scriptPath = SELF) {
-  const parts = [`node "${scriptPath}" wait`, `--to ${shellArg(to)}`, `--after ${shellArg(after)}`, `--code ${shellArg(code)}`];
-  if (from) parts.push(`--from ${shellArg(from)}`);
-  return parts.join(' ');
-}
+export const formatWaitCommand = ({ to, after, code, from }, scriptPath = SELF) =>
+  [`node "${scriptPath}" wait`, `--to ${shellArg(to)}`, `--after ${shellArg(after)}`, `--code ${shellArg(code)}`, ...(from ? [`--from ${shellArg(from)}`] : [])].join(' ');
 
 export function parseTimeoutMs(raw, fallbackMs = DEFAULT_WAIT_TIMEOUT_MS) {
   if (raw === undefined) return fallbackMs;
   const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/iu.exec(String(raw).trim());
-  const scale = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
-  const ms = match ? Math.round(Number(match[1]) * scale[(match[2] || 'm').toLowerCase()]) : NaN;
-  if (!Number.isFinite(ms) || ms <= 0) {
-    throw Object.assign(new Error('Некорректный --timeout: укажи положительное число минут или длительность с единицей (например, 110m, 30s, 2h).'), { exitCode: EXIT_CODES.usage });
-  }
+  const ms = match ? Math.round(Number(match[1]) * { ms: 1, s: 1000, m: 60_000, h: 3_600_000 }[(match[2] || 'm').toLowerCase()]) : NaN;
+  if (!Number.isFinite(ms) || ms <= 0) throw Object.assign(new Error('Некорректный --timeout: укажи положительное число минут или длительность с единицей (например, 110m, 30s, 2h).'), { exitCode: EXIT_CODES.usage });
   return ms;
 }
 
@@ -292,7 +278,7 @@ export async function sendMessage({ from, to, text, clientKey, formattedText, re
     if (error?.uncertain) {
       const codeFlag = retryCode ? ` --code ${shellArg(retryCode)}` : '';
       throw Object.assign(
-        new Error(`${error.message} Сообщение могло дойти: чтобы не отправить второе, повтори ту же команду с --client-key ${dedupeKey}${codeFlag}`),
+        new Error(`${error.message} Сообщение могло дойти: чтобы не отправить второе, повтори ту же команду с --client-key ${shellArg(dedupeKey)}${codeFlag}`),
         { uncertain: true, clientKey: dedupeKey, ...(retryCode ? { code: retryCode } : {}) },
       );
     }
@@ -303,6 +289,13 @@ export async function sendMessage({ from, to, text, clientKey, formattedText, re
 
 const isCursorMessage = item => (item?.source === 'user' || item?.source === 'assistant')
   && typeof item.id === 'string' && Boolean(item.id.trim()) && !item.id.startsWith('toolu_');
+const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+const hasFullLabel = (text, { from, code }) => {
+  if (typeof text !== 'string') return false;
+  const c = escapeRe(String(code ?? '').trim());
+  if (!c) return false;
+  return new RegExp(`ответ для ${from ? escapeRe(String(from).trim()) : '[^\\r\\n]+?'} · ${c}(?=$|\\s)`, 'iu').test(text);
+};
 
 export async function waitForAnswer({
   to, after, code, from, waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
@@ -317,7 +310,8 @@ export async function waitForAnswer({
   const deadlineMs = now() + waitTimeoutMs;
   const reqOpts = { ...options, maxAttempts: 1, now };
   const seenAssistantIds = new Set(), assistantMessages = [];
-  let cursor = initialAfter, lastStatus = 'unknown', idleSinceMs = null;
+  let cursor = initialAfter, lastMessageId = null, inFullScan = false, afterBoundary = true;
+  let lastStatus = 'unknown', stickyStatus = null, stickySinceMs = null;
 
   const pollRequest = pathname => {
     const leftMs = deadlineMs - now();
@@ -333,16 +327,16 @@ export async function waitForAnswer({
       const archived = isArchivedCaptain(thread);
       lastStatus = archived ? 'archived' : (thread?.status || 'unknown');
 
-      let pageCursor = cursor, triedFullScan = false, inFullScan = false, sawQuestion = false, lastCursorCandidate = null;
-      const seenPageCursors = new Set();
-      for (let page = 0; page < MAX_PAGES; page++) {
-        const query = pageCursor ? `?after=${encodeURIComponent(pageCursor)}&limit=${MESSAGES_PAGE_LIMIT}` : `?limit=${MESSAGES_PAGE_LIMIT}`;
+      let caughtUp = false;
+      const seenPageCursors = new Set(cursor ? [cursor] : []);
+      while (deadlineMs - now() > 0) {
+        const query = cursor ? `?after=${encodeURIComponent(cursor)}&limit=${MESSAGES_PAGE_LIMIT}` : `?limit=${MESSAGES_PAGE_LIMIT}`;
         let data;
         try {
           data = await pollRequest(`/threads/${encodeURIComponent(captainId)}/messages${query}`);
         } catch (error) {
-          if (error?.status === 400 && pageCursor !== null && !triedFullScan) {
-            triedFullScan = true; inFullScan = true; sawQuestion = false; pageCursor = null; cursor = null; seenPageCursors.clear();
+          if (error?.status === 400 && cursor !== null && !inFullScan) {
+            inFullScan = true; afterBoundary = false; cursor = null; lastMessageId = null; seenPageCursors.clear();
             continue;
           }
           throw error;
@@ -350,52 +344,40 @@ export async function waitForAnswer({
         if (!data) break;
         if (!Array.isArray(data.items)) throw Object.assign(new Error('Неожиданный ответ Capy: в /messages отсутствует массив items.'), { uncertain: true });
         for (const item of data.items) {
-          if (isCursorMessage(item)) lastCursorCandidate = item.id;
-          if (inFullScan && !sawQuestion) {
-            if (item?.id === initialAfter || (item?.source === 'user' && typeof item.text === 'string' && item.text.toLowerCase().includes(questionCode.toLowerCase()))) {
-              sawQuestion = true;
-            }
+          if (isCursorMessage(item)) lastMessageId = item.id;
+          if (!afterBoundary) {
+            if (item?.id === initialAfter || (item?.source === 'user' && hasFullLabel(item.text, { from: product, code: questionCode }))) afterBoundary = true;
+            continue;
           }
           const matched = matchAnswerMessage(item, { from: product, code: questionCode });
-          if (matched) {
-            return { outcome: 'replied', exitCode: EXIT_CODES.replied, captainId, status: lastStatus, code: questionCode, from: product, waitCommand, answer: matched };
-          }
-          if (item?.source === 'assistant' && (!inFullScan || sawQuestion)) {
+          if (matched) return { outcome: 'replied', exitCode: EXIT_CODES.replied, captainId, status: lastStatus, code: questionCode, from: product, waitCommand, answer: matched };
+          if (item?.source === 'assistant') {
             const key = item.id || `${item.createdAt || ''}:${item.text || ''}`;
-            if (!seenAssistantIds.has(key)) {
-              seenAssistantIds.add(key);
-              assistantMessages.push({ id: item.id ?? null, text: String(item.text ?? '').trim(), createdAt: item.createdAt ?? null });
-            }
+            if (!seenAssistantIds.has(key)) { seenAssistantIds.add(key); assistantMessages.push({ id: item.id ?? null, text: String(item.text ?? '').trim(), createdAt: item.createdAt ?? null }); }
           }
         }
         const nextCursor = typeof data.cursor === 'string' && data.cursor.trim() ? data.cursor : null;
-        if (!nextCursor || (data.items.length === 0 && nextCursor === pageCursor) || seenPageCursors.has(nextCursor)) {
-          if (lastCursorCandidate) cursor = lastCursorCandidate;
-          break;
-        }
+        if (!nextCursor) { if (lastMessageId) cursor = lastMessageId; caughtUp = true; break; }
+        if (seenPageCursors.has(nextCursor)) break;
         seenPageCursors.add(nextCursor);
-        pageCursor = nextCursor;
+        cursor = nextCursor;
       }
 
       if (deadlineMs - now() <= 0) break;
       const done = (outcome, exitCode, extra = {}) => ({ outcome, exitCode, captainId, status: lastStatus, code: questionCode, from: product, waitCommand, assistantMessages, ...extra });
-      if (archived) return done('failed', EXIT_CODES.archived, { reason: 'archived', status: 'archived' });
-      if (thread?.status === 'failed') return done('failed', EXIT_CODES.failed, { reason: 'failed', status: 'failed' });
-      if (thread?.status === 'idle') {
-        if (idleSinceMs === null) idleSinceMs = now();
-        else if (now() - idleSinceMs >= idleConfirmMs) return done('unlabelled', EXIT_CODES.unlabelled, { status: 'idle' });
-      } else {
-        idleSinceMs = null;
-      }
+      if (!caughtUp) { stickyStatus = null; stickySinceMs = null; }
+      else if (archived) return done('failed', EXIT_CODES.archived, { reason: 'archived', status: 'archived' });
+      else if (thread?.status === 'idle' || thread?.status === 'failed') {
+        if (stickyStatus !== thread.status) { stickyStatus = thread.status; stickySinceMs = now(); }
+        else if (now() - stickySinceMs >= idleConfirmMs) {
+          return stickyStatus === 'idle' ? done('unlabelled', EXIT_CODES.unlabelled, { status: 'idle' }) : done('failed', EXIT_CODES.failed, { reason: 'failed', status: 'failed' });
+        }
+      } else { stickyStatus = null; stickySinceMs = null; }
     } catch (error) {
-      idleSinceMs = null;
+      stickyStatus = null; stickySinceMs = null;
       const retryable = error?.status === 429 || (error?.status >= 500 && error?.status <= 599) || !error?.status || error?.uncertain;
-      if (!retryable) {
-        throw Object.assign(new Error(`${error.message}\nПродолжить ожидание: ${waitCommand}`), { exitCode: EXIT_CODES.error, status: error.status, waitCommand });
-      }
-      if (error?.status === 429 && error.retryAfterMs !== null && error.retryAfterMs !== undefined) {
-        delayMs = Math.max(pollIntervalMs, error.retryAfterMs);
-      }
+      if (!retryable) throw Object.assign(new Error(`${error.message}\nПродолжить ожидание: ${waitCommand}`), { exitCode: EXIT_CODES.error, status: error.status, waitCommand });
+      if (error?.status === 429 && error.retryAfterMs !== null && error.retryAfterMs !== undefined) delayMs = Math.max(pollIntervalMs, error.retryAfterMs);
     }
     const leftMs = deadlineMs - now();
     if (leftMs <= 0) break;
@@ -530,5 +512,5 @@ export async function runMain(argv, deps = {}) {
 }
 
 if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === import.meta.filename) {
-  process.exit(await runMain(process.argv.slice(2)));
+  process.exitCode = await runMain(process.argv.slice(2));
 }
