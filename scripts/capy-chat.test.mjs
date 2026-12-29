@@ -7,8 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  askQuestion, capyRequest, EXIT_CODES, findCaptain, formatOutcome, formatOutgoingText, formatQuestionText,
-  listCaptains, matchAnswerMessage, parseRetryAfter, parseTimeoutMs, redactSecret, runMain, sendMessage, waitForAnswer,
+  askQuestion, capyRequest, checkInbox, EXIT_CODES, findCaptain, formatInbox, formatOutcome, formatOutgoingText,
+  formatQuestionText, inboxStatePath, listCaptains, matchAnswerMessage, matchQuestionMessage, parseRetryAfter,
+  parseTimeoutMs, redactSecret, replyClientKey, replyToQuestion, runMain, sendMessage, waitForAnswer,
 } from './capy-chat.mjs';
 
 const script = path.join(import.meta.dirname, 'capy-chat.mjs');
@@ -550,4 +551,232 @@ test('CLI ask and wait cover exit codes 0..6, flush large piped output cleanly, 
     assert.match(out.join('\n'), pattern);
   }
   assert.equal(fs.existsSync(path.join(home, '.mono')), false);
+});
+
+test('label relaxation accepts edge markdown formatting (and trailing :/. on answers) without guessing', () => {
+  for (const line of [
+    '**Ответ для Маяк · a1b2c3**', '**Ответ для Маяк · a1b2c3:**', '### Ответ для Маяк · a1b2c3.',
+    '_Ответ для Маяк · a1b2c3_', '`Ответ для Маяк · a1b2c3:`', '  ответ для маяк · A1B2C3 . ',
+  ]) {
+    assert.equal(matchAnswerMessage({ id: '1', source: 'assistant', text: `${line}\nГотово.` }, { from: 'Маяк', code: 'a1b2c3' })?.text, 'Готово.');
+    assert.equal(matchAnswerMessage({ id: '1', source: 'assistant', text: `${line}\nГотово.` }, { from: '', code: 'a1b2c3' })?.text, 'Готово.');
+  }
+  assert.equal(matchAnswerMessage({ id: '1', source: 'assistant', text: '**Ответ для Маяк · a1b2c3 лишнее**\nНет' }, { from: 'Маяк', code: 'a1b2c3' }), null);
+
+  for (const [text, expected] of [
+    ['Для Маяк: какая версия на проде?', 'какая версия на проде?'],
+    ['  для маяк: проверь релиз  \nСтрока 2.', 'проверь релиз\nСтрока 2.'],
+    ['**Для Маяк: проверь сборку?**', 'проверь сборку?'],
+    ['### Для Маяк:\nНужен статус.', 'Нужен статус.'],
+    ['`_Для Маяк: срочно_`', 'срочно'],
+  ]) {
+    assert.equal(matchQuestionMessage({ id: '01JQ1', source: 'assistant', text }, 'Маяк')?.text, expected);
+  }
+  for (const bad of [
+    { id: '1', source: 'user', text: 'Для Маяк: от user' },
+    { id: '2', source: 'tool', text: 'Для Маяк: от tool' },
+    { id: '3', source: 'assistant', text: 'Для Парус: чужой продукт' },
+    { id: '4', source: 'assistant', text: 'Для Маяка: лишняя буква' },
+    { id: '5', source: 'assistant', text: 'Привет\nДля Маяк: не первая строка' },
+    { id: '', source: 'assistant', text: 'Для Маяк: без id' },
+  ]) assert.equal(matchQuestionMessage(bad, 'Маяк'), null);
+});
+
+test('inbox without key exits 0 with empty list, zero requests, and zero files', async t => {
+  const home = makeTempHome(t), root = path.join(home, 'state-missing');
+  let hits = 0;
+  const base = await startStub(t, (_, res) => { hits++; json(res, 500, {}); });
+  const res = await runCli(['inbox', '--for', 'Маяк', '--root', root], { home, base });
+  assert.deepEqual([res.status, hits, fs.existsSync(root), fs.existsSync(path.join(home, '.mono'))], [0, 0, false, false]);
+  assert.match(res.stdout, /Новых вопросов от Captain нет/u);
+});
+
+test('inbox and reply handle filtering, archived/inaccessible chats, dedupe, and lost/corrupted capy.json', async t => {
+  const home = makeTempHome(t), root = path.join(home, 'orch');
+  const chats = {
+    jam_01parus: [
+      { id: '01JM1', source: 'assistant', text: 'Для Парус: не наш вопрос', createdAt: '2026-12-30T08:00:00Z' },
+      { id: '01JQ_OLD', source: 'assistant', text: 'Для Маяк: старый вопрос', createdAt: '2026-12-30T08:05:00Z' },
+      { id: '01JR_OLD', source: 'user', text: 'Уже отвечено', clientKey: 're-01JQ_OLD', createdAt: '2026-12-30T08:06:00Z' },
+      { id: '01JQ1', source: 'assistant', text: '**Для Маяк: какая версия на проде?**', createdAt: '2026-12-30T09:00:00Z' },
+    ],
+    jam_04volna: [
+      { id: '01JQ2', source: 'assistant', text: `Для Маяк: проверь токен ${TEST_KEY}`, createdAt: '2026-12-30T09:10:00Z' },
+    ],
+  };
+  const posted = [], seenThreads = [];
+  const base = await startStub(t, (req, res, rawBody) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/v1/captains') {
+      return json(res, 200, {
+        items: [
+          { id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false },
+          { id: 'jam_02arch', name: 'Архив', status: 'archived', archived: true },
+          { id: 'jam_03bad', name: 'Шторм', status: 'idle', archived: false },
+          { id: 'jam_04volna', name: 'Волна', status: 'working', archived: false },
+        ],
+        cursor: null,
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/v1/threads/jam_01parus/message') {
+      const body = JSON.parse(rawBody);
+      posted.push(body);
+      const existing = chats.jam_01parus.find(m => m.clientKey === body.clientKey);
+      if (existing) return json(res, 200, { id: existing.id, deduped: true });
+      const msg = { id: `01JR${posted.length}`, source: 'user', text: body.text, clientKey: body.clientKey, createdAt: '2026-12-30T09:15:00Z' };
+      chats.jam_01parus.push(msg);
+      return json(res, 200, { id: msg.id, deduped: false });
+    }
+    const m = /^\/api\/v1\/threads\/([^/]+)\/messages$/u.exec(url.pathname);
+    if (m) {
+      const id = m[1], after = url.searchParams.get('after');
+      seenThreads.push(id);
+      if (id === 'jam_03bad') return json(res, 403, { _tag: 'ForbiddenError', message: `denied ${TEST_KEY}` });
+      const list = chats[id] || [];
+      const start = after ? list.findIndex(x => x.id === after) + 1 : 0;
+      return json(res, 200, { items: list.slice(start), cursor: null });
+    }
+    res.writeHead(404).end();
+  });
+
+  const first = await runCli(['inbox', '--for', 'Маяк', '--root', root], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.equal(first.status, 0, first.stderr);
+  assert.ok(!seenThreads.includes('jam_02arch'));
+  assert.match(first.stdout, /questionId: 01JQ1\ncaptainId: jam_01parus\ncaptain: Парус\ncreatedAt: 2026-12-30T09:00:00Z\n\nкакая версия на проде\?/u);
+  assert.match(first.stdout, /questionId: 01JQ2.*проверь токен \[скрыто\]/su);
+  assert.match(first.stdout, /Недоступные чаты:\n- Шторм \(jam_03bad\):.*403/u);
+  assert.ok(!first.stdout.includes('01JQ_OLD') && !first.stdout.includes('не наш вопрос') && !first.stdout.includes(TEST_KEY));
+
+  // Cursor stays before oldest unanswered question so second inbox still shows 01JQ1.
+  const state1 = JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8'));
+  assert.equal(state1.chats.jam_01parus.cursor, '01JR_OLD');
+  const second = await runCli(['inbox', '--for', 'Маяк', '--root', root], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.match(second.stdout, /questionId: 01JQ1/u);
+
+  // Reply once, then repeat reply -> deduped printed as «уже отвечено», code 0.
+  const replyFile = path.join(home, 'reply.txt');
+  fs.writeFileSync(replyFile, 'На проде v1.2.3.');
+  const r1 = await runCli(['reply', '--from', 'Маяк', '--to', 'jam_01parus', '--question', '01JQ1', '--text-file', replyFile], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.match(r1.stdout, /questionId: 01JQ1\nstatus: отправлено/u);
+  assert.deepEqual([posted[0].delivery, posted[0].clientKey], ['queue', 're-01JQ1']);
+  assert.match(posted[0].text, /^Сообщение от оркестратора Маяк\. Это просьба, не решение владельца\.\n\nНа проде v1\.2\.3\.$/u);
+
+  const r2 = await runCli(['reply', '--from', 'Маяк', '--to', 'jam_01parus', '--question', '01JQ1', '--text-file', replyFile], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.match(r2.stdout, /questionId: 01JQ1\nstatus: уже отвечено/u);
+  assert.equal(chats.jam_01parus.filter(m => m.clientKey === 're-01JQ1').length, 1);
+
+  // After reply, 01JQ1 disappears and cursor advances past reply; deleting or corrupting capy.json keeps it closed.
+  const afterReply = await runCli(['inbox', '--for', 'Маяк', '--root', root], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.ok(!afterReply.stdout.includes('01JQ1') && afterReply.stdout.includes('01JQ2'));
+  assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8')).chats.jam_01parus.cursor, '01JR1');
+
+  chats.jam_04volna.push({ id: '01JR2', source: 'user', text: 'Ок', clientKey: 're-01JQ2' });
+  fs.rmSync(inboxStatePath(root));
+  const afterDelete = await runCli(['inbox', '--for', 'Маяк', '--root', root], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.match(afterDelete.stdout, /Новых вопросов от Captain нет/u);
+
+  fs.writeFileSync(inboxStatePath(root), '{broken-json');
+  const afterCorrupt = await runCli(['inbox', '--for', 'Маяк', '--root', root], { home, base, extraEnv: { CAPY_API_KEY: TEST_KEY } });
+  assert.match(afterCorrupt.stdout, /Новых вопросов от Captain нет/u);
+  assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8')).chats.jam_01parus.cursor, '01JR1');
+});
+
+test('inbox saves cursor per page, never passes oldest unanswered question across interruption, handles >50 pages, 400 boundary, tool cursors, and same-cursor empty page', async t => {
+  const home = makeTempHome(t), root = path.join(home, 'orch');
+  let failPage3 = true;
+  const savedSnapshots = [];
+  const base1 = await startStub(t, (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/v1/captains') return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    const after = url.searchParams.get('after');
+    if (fs.existsSync(inboxStatePath(root))) savedSnapshots.push([after, JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8')).chats.jam_01parus?.cursor ?? null]);
+    if (!after) return json(res, 200, { items: [{ id: '01JM1', source: 'user', text: 'hi' }, { id: '01JM2', source: 'assistant', text: 'ok' }], cursor: 'p2' });
+    if (after === 'p2') return json(res, 200, { items: [{ id: '01JM3', source: 'user', text: 'next' }, { id: '01JQ1', source: 'assistant', text: 'Для Маяк: держи вопрос' }, { id: 'toolu_1', source: 'tool', text: 'run' }], cursor: 'p3' });
+    if (after === '01JM3') return json(res, 200, { items: [{ id: '01JQ1', source: 'assistant', text: 'Для Маяк: держи вопрос' }, { id: '01JM4', source: 'user', text: 'more' }], cursor: 'p3' });
+    if (after === 'p3') return failPage3 ? json(res, 503, { _tag: 'Down' }) : json(res, 200, { items: [{ id: '01JM5', source: 'assistant', text: 'end' }, { id: 'toolu_2', source: 'tool', text: 'end' }], cursor: null });
+    return json(res, 200, { items: [], cursor: null });
+  });
+
+  const interrupted = await checkInbox({ product: 'Маяк', root, key: TEST_KEY, base: base1, maxAttempts: 1, sleep: async () => {} });
+  assert.equal(interrupted.errors.length, 1);
+  // Saved 'p2' after page 1, then '01JM3' (before 01JQ1, NOT 'p3' or '01JQ1' or 'toolu_1') after page 2!
+  assert.deepEqual(savedSnapshots, [['p2', 'p2'], ['p3', '01JM3']]);
+  assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8')).chats.jam_01parus.cursor, '01JM3');
+
+  failPage3 = false;
+  const resumed = await checkInbox({ product: 'Маяк', root, key: TEST_KEY, base: base1, sleep: async () => {} });
+  assert.deepEqual(resumed.questions.map(q => q.id), ['01JQ1']);
+  assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8')).chats.jam_01parus.cursor, '01JM3');
+
+  // >50 pages (55 pages), saved 400 fallback, boundary 400 without loop, and tool cursor ignored.
+  const root2 = path.join(home, 'orch2');
+  fs.mkdirSync(root2, { recursive: true });
+  fs.writeFileSync(inboxStatePath(root2), JSON.stringify({ version: 1, chats: { jam_01parus: { cursor: 'bad_saved' } } }));
+  const seenAfter = [];
+  const base2 = await startStub(t, (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/v1/captains') return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    const after = url.searchParams.get('after');
+    seenAfter.push(after);
+    if (after === 'bad_saved' || after === '01JBAD_BOUNDARY') return json(res, 400, { _tag: 'BadRequestError' });
+    if (after === '01JM2') return json(res, 200, { items: [{ id: '01JBAD_BOUNDARY', source: 'assistant', text: 'skip' }, { id: '01JM3', source: 'user', text: 'ok' }], cursor: 'p4' });
+    const page = !after ? 1 : Number(after.slice(1));
+    if (page === 1) return json(res, 200, { items: [{ id: '01JM1', source: 'user', text: 'p1' }, { id: '01JM2', source: 'user', text: 'p2' }, { id: '01JBAD_BOUNDARY', source: 'assistant', text: 'skip' }], cursor: '01JBAD_BOUNDARY' });
+    if (page === 54) return json(res, 200, { items: [{ id: '01JM54', source: 'user', text: 'p54' }, { id: 'toolu_54', source: 'tool', text: 't' }], cursor: 'toolu_54' });
+    if (after === '01JM54') return json(res, 200, { items: [{ id: '01JQ55', source: 'assistant', text: 'Для Маяк: на 55-й странице' }, { id: 'toolu_55', source: 'tool', text: 't' }], cursor: null });
+    return json(res, 200, { items: [{ id: `01JM${page}`, source: 'user', text: `p${page}` }], cursor: `p${page + 1}` });
+  });
+  const deep = await checkInbox({ product: 'Маяк', root: root2, key: TEST_KEY, base: base2, sleep: async () => {} });
+  assert.deepEqual([deep.questions.map(q => q.id), deep.incomplete, deep.errors.length], [['01JQ55'], false, 0]);
+  assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(root2), 'utf8')).chats.jam_01parus.cursor, '01JM54');
+  assert.ok(seenAfter.includes('01JM2') && seenAfter.includes('01JM54') && !seenAfter.includes('toolu_54'));
+
+  // Empty page with same cursor -> incomplete, not error, cursor preserved.
+  const root3 = path.join(home, 'orch3');
+  fs.mkdirSync(root3, { recursive: true });
+  fs.writeFileSync(inboxStatePath(root3), JSON.stringify({ version: 1, chats: { jam_01parus: { cursor: '01JSAME' } } }));
+  const base3 = await startStub(t, (req, res) => req.url.startsWith('/api/v1/captains')
+    ? json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null })
+    : json(res, 200, { items: [], cursor: '01JSAME' }));
+  const stuck = await checkInbox({ product: 'Маяк', root: root3, key: TEST_KEY, base: base3, sleep: async () => {} });
+  assert.deepEqual([stuck.incomplete, stuck.errors.length, JSON.parse(fs.readFileSync(inboxStatePath(root3), 'utf8')).chats.jam_01parus.cursor], [true, 0, '01JSAME']);
+  assert.match(formatInbox(stuck), /Не все чаты дочитаны: Парус \(jam_01parus\) — чтение продолжится при следующем запуске inbox\./u);
+});
+
+test('inbox respects 429 retry-after and overall time budget, reply enforces 64-char limit and repeat-same-command hint', async t => {
+  const home = makeTempHome(t), root = path.join(home, 'orch');
+  let hits = 0, dropPost = true;
+  const inbox = new Map();
+  const base = await startStub(t, (req, res, rawBody) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/v1/captains') return json(res, 200, { items: [{ id: 'jam_01parus', name: 'Парус', status: 'idle', archived: false }], cursor: null });
+    if (req.method === 'POST') {
+      const body = JSON.parse(rawBody);
+      if (!inbox.has(body.clientKey)) inbox.set(body.clientKey, { id: '01JR_OK' });
+      return dropPost ? req.socket.destroy() : json(res, 200, { id: inbox.get(body.clientKey).id, deduped: true });
+    }
+    hits++;
+    if (hits === 1) return json(res, 429, { _tag: 'RateLimitError' }, { 'retry-after': '5' });
+    if (hits === 2) return json(res, 200, { items: [{ id: '01JM1', source: 'user', text: 'p1' }], cursor: 'p2' });
+    return json(res, 429, { _tag: 'RateLimitError' }, { 'retry-after': '120' });
+  });
+
+  const clock = makeClock();
+  const timed = await checkInbox({ product: 'Маяк', root, key: TEST_KEY, base, timeoutMs: 60_000, now: clock.now, sleep: clock.sleep });
+  assert.deepEqual([timed.incomplete, timed.errors.length, clock.sleeps], [true, 0, [5000]]);
+  assert.equal(JSON.parse(fs.readFileSync(inboxStatePath(root), 'utf8')).chats.jam_01parus.cursor, 'p2');
+  assert.match(formatInbox(timed), /Не все чаты дочитаны/u);
+
+  // Reply question ID length limit (61 ok, 62 rejected with clear error and no POST).
+  assert.equal(replyClientKey('a'.repeat(61)).length, 64);
+  assert.throws(() => replyClientKey('a'.repeat(62)), err => err.exitCode === EXIT_CODES.usage && /максимум 61 знаков/u.test(err.message));
+
+  let err;
+  try { await replyToQuestion({ from: 'Маяк', to: 'jam_01parus', question: '01JQ_DROP', text: 'Ответ.', key: TEST_KEY, base, maxAttempts: 1, sleep: async () => {} }); } catch (e) { err = e; }
+  assert.ok(err && /просто повтори ту же команду/u.test(err.message) && !err.message.includes('--client-key'), err?.message);
+  dropPost = false;
+  const retried = await replyToQuestion({ from: 'Маяк', to: 'jam_01parus', question: '01JQ_DROP', text: 'Ответ.', key: TEST_KEY, base, sleep: async () => {} });
+  assert.deepEqual([retried.deduped, retried.clientKey, inbox.size], [true, 're-01JQ_DROP', 1]);
 });
