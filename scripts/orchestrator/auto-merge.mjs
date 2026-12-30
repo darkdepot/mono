@@ -39,6 +39,7 @@ const SHA40 = /^[a-f0-9]{40}$/;
 export const AUTO_MERGE_POLL_CI_MS = 15_000;
 export const AUTO_MERGE_POLL_QUEUE_MS = 15_000;
 export const AUTO_MERGE_POLL_QA_MS = 30_000;
+export const AUTO_MERGE_POLL_STOP_MS = 300_000;
 export const AUTO_MERGE_DEFAULT_WAIT_SEC = 3600;
 
 function isControlHalted(root) {
@@ -455,7 +456,7 @@ function resolveJudgment({ judgment = null, judgmentFile = null, head, root = nu
   return { head };
 }
 
-function classifyMergeBlock(snapshot, head, policy = {}, { repo = null, pr = null } = {}) {
+function classifyMergeBlock(snapshot, head, policy = {}, { repo = null, pr = null, expectChecks = true } = {}) {
   const link = prLinkOf(repo, pr), suffix = link ? ` (${link})` : '';
   if (!snapshot) return { kind: 'obstacle', reason: `PR snapshot unavailable${suffix}` };
   if (snapshot.state !== 'OPEN') return { kind: 'obstacle', reason: `PR is ${snapshot.state}${suffix}` };
@@ -484,7 +485,7 @@ function classifyMergeBlock(snapshot, head, policy = {}, { repo = null, pr = nul
     : ['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED'].includes(check.status);
   const isOptional = check => isBotCheck(check, snapshot, policy) || (required.length > 0 && !required.includes(checkName(check)));
 
-  let pendingFound = onHead.length === 0 || snapshot.mergeable === 'UNKNOWN' || snapshot.mergeStateStatus === 'UNKNOWN', optionalPending = false;
+  let pendingFound = (expectChecks && onHead.length === 0) || snapshot.mergeable === 'UNKNOWN' || snapshot.mergeStateStatus === 'UNKNOWN', optionalPending = false;
   for (const check of onHead) {
     if (isOptional(check)) { optionalPending ||= isPending(check); continue; }
     if (isPending(check)) { pendingFound = true; continue; }
@@ -591,28 +592,18 @@ function readJsonWithStamp(file) {
   }
 }
 
-function fileStamp(file) {
-  if (typeof file !== 'string' || !file) return null;
+function statStampMatch(file, expected) {
+  if (typeof file !== 'string' || !file || !expected) return false;
   try {
     const stat = fs.statSync(file, { bigint: true });
-    return stat.isFile() ? stampFromStat(stat) : null;
+    return stat.isFile() && sameStamp(stampFromStat(stat), expected);
   } catch {
-    return null;
+    return false;
   }
-}
-
-function statStampMatch(file, expected) {
-  return Boolean(expected && sameStamp(fileStamp(file), expected));
 }
 
 const TERMINAL_STATUSES = new Set(['closed', 'merged-awaiting-deploy']);
 const WAITING_BACKOFF_STATUSES = new Set(['waiting-ci', 'waiting-qa', 'waiting-queue', 'awaiting-validation']);
-
-function receiptStampChanged(previous) {
-  if (!previous?.receiptFile) return false;
-  const current = fileStamp(previous.receiptFile);
-  return previous.receiptStamp ? !sameStamp(current, previous.receiptStamp) : current !== null;
-}
 
 function cachedAutoMergeAction(previous, nowMs) {
   if (!previous) return null;
@@ -620,7 +611,7 @@ function cachedAutoMergeAction(previous, nowMs) {
     return { action: 'skip', reason: previous.status, state: previous };
   }
   if (previous.status === 'stopped') {
-    if (Number.isFinite(previous.nextAt) && nowMs < previous.nextAt && !receiptStampChanged(previous)) {
+    if (previous.reviewBlocked !== true && Number.isFinite(previous.nextAt) && nowMs < previous.nextAt) {
       return { action: 'skip', reason: 'stopped', state: previous };
     }
     return null;
@@ -629,6 +620,42 @@ function cachedAutoMergeAction(previous, nowMs) {
     return { action: 'wait', reason: previous.status, nextAt: previous.nextAt };
   }
   return null;
+}
+
+function normalizeStopText(text) {
+  return String(text ?? '')
+    .replace(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/gi, '<ts>')
+    .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '<ts>')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<id>')
+    .replace(/\b(?:x-github-request-id|request[_ -]?id|req[_ -]?id|trace[_ -]?id|correlation[_ -]?id)(?:\s*[:=]\s*|\s+)[^\s,;)]+/gi, '<req>')
+    .replace(/\b[0-9a-f]{4}(?::[0-9a-f]{4,}){2,}\b/gi, '<req>')
+    .replace(/:\s*([A-Za-z0-9_.-]+(?:\s*,\s*[A-Za-z0-9_.-]+)+)/g, (_, list) =>
+      `: ${[...new Set(list.split(/\s*,\s*/).map(s => s.toLowerCase()))].sort().join(', ')}`)
+    .replace(/(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?:ms|s|m|h|мс|с|м|ч)?(?![A-Za-z0-9_])/gi, '<n>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function stopNotificationKey(kind, reason, ids = null) {
+  if (kind === 'thread' && Array.isArray(ids) && ids.length) {
+    return `thread:${[...new Set(ids.map(id => String(id).trim().toLowerCase()).filter(Boolean))].sort().join(',')}`;
+  }
+  if (kind === 'remarks') {
+    const match = /new remarks after Ship:\s*([^;]+)/i.exec(String(reason ?? ''));
+    if (match) {
+      const sorted = [...new Set(match[1].split(',').map(s => s.trim().toLowerCase()).filter(Boolean))].sort();
+      if (sorted.length) return `remarks:${sorted.join(',')}`;
+    }
+  }
+  return `${kind}:${normalizeStopText(reason)}`;
+}
+
+function legacyStopKind(previous) {
+  if (previous?.threadsBlocked === true) return 'thread';
+  if (previous?.remarksBlocked === true) return 'remarks';
+  if (previous?.reviewBlocked === true) return 'review';
+  return 'obstacle';
 }
 
 // Host-side automatic merge for a managed attempt (called by collector.mjs on every loop tick).
@@ -643,7 +670,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   const pollCiMs = io.pollCiMs ?? AUTO_MERGE_POLL_CI_MS;
   const pollQueueMs = io.pollQueueMs ?? AUTO_MERGE_POLL_QUEUE_MS;
   const pollQaMs = io.pollQaMs ?? AUTO_MERGE_POLL_QA_MS;
-  const pollThreadsMs = io.pollThreadsMs ?? pollQaMs;
+  const pollStopMs = io.pollThreadsMs ?? AUTO_MERGE_POLL_STOP_MS;
 
   if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
 
@@ -730,13 +757,20 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     ? { ...shipSnap.stamp, head: request.head }
     : null;
   const configFile = typeof request.config === 'string' ? request.config : null;
-  const configStamp = fileStamp(configFile);
-  const receiptFile = typeof evidenceRoot === 'string' && evidenceRoot.trim()
-    ? path.join(evidenceRoot, `${request.head}.json`)
-    : null;
+  const configStamp = configFile ? (readJsonWithStamp(configFile)?.stamp ?? null) : null;
+  const shipPrReport = [request.prReport, confirmed?.prReport].find(r => r && (!r.head || r.head === request.head));
+  const expectChecks = Number(shipPrReport?.checks?.total ?? 0) > 0;
+  const priorNotified = previous?.head === request.head
+    ? (Array.isArray(previous.notifiedStops)
+      ? previous.notifiedStops.filter(item => typeof item === 'string')
+      : previous.status === 'stopped' && typeof previous.reason === 'string'
+        ? [stopNotificationKey(legacyStopKind(previous), previous.reason, previous.openThreadIds)]
+        : [])
+    : [];
   const EPHEMERAL_STATUSES = new Set(['waiting-ci', 'waiting-qa', 'waiting-queue', 'waiting-review', 'awaiting-validation']);
   const saveState = next => {
     const savedAtMs = now();
+    const keepNotified = !TERMINAL_STATUSES.has(next?.status) && !Object.hasOwn(next ?? {}, 'notifiedStops') && priorNotified.length;
     const record = {
       issue,
       attempt,
@@ -748,42 +782,44 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       ...(configFile ? { configFile } : {}),
       ...(configStamp ? { configStamp } : {}),
       updatedAt: new Date(savedAtMs).toISOString(),
+      ...(keepNotified ? { notifiedStops: priorNotified } : {}),
       ...next,
     };
     atomicJson(stateFile, record, { durable: !EPHEMERAL_STATUSES.has(next?.status) });
     return record;
   };
-  const stopWithBackoff = (reason, extra = {}) => {
-    const unchanged = previous?.head === request.head && previous.status === 'stopped' && previous.reason === reason;
-    const saved = saveState({ status: 'stopped', ...extra, reason, nextAt: now() + pollThreadsMs });
-    return unchanged
+  const stopWithBackoff = (reason, kind = 'obstacle', extra = {}, ids = null) => {
+    const key = stopNotificationKey(kind, reason, ids);
+    const alreadyNotified = priorNotified.includes(key);
+    const notifiedStops = alreadyNotified ? priorNotified : [...priorNotified, key];
+    const saved = saveState({ status: 'stopped', ...extra, reason, notifiedStops, nextAt: now() + pollStopMs });
+    return alreadyNotified
       ? { action: 'skip', reason: 'stopped', state: saved }
       : { action: 'stopped', reason };
   };
-  const reviewStop = reason => {
-    const receiptStamp = fileStamp(receiptFile);
-    return stopWithBackoff(reason, {
-      reviewBlocked: true,
-      ...(receiptFile ? { receiptFile } : {}),
-      ...(receiptStamp ? { receiptStamp } : {}),
-    });
-  };
-  const threadStop = (reason, openThreadIds, { forceQuiet = false } = {}) => {
-    const extra = { threadsBlocked: true, ...(openThreadIds?.length ? { openThreadIds } : {}) };
-    if (forceQuiet) {
-      const saved = saveState({ status: 'stopped', ...extra, reason, nextAt: now() + pollThreadsMs });
-      return { action: 'skip', reason: 'stopped', state: saved };
+  const threadStop = (reason, openThreadIds) => stopWithBackoff(
+    reason,
+    'thread',
+    { threadsBlocked: true, ...(openThreadIds?.length ? { openThreadIds } : {}) },
+    openThreadIds,
+  );
+  const handleBlock = (state, fallback) => {
+    if (state.kind === 'pending' || state.kind === 'clean') {
+      const detail = fallback ?? state.reason ?? 'checks or merge state pending';
+      saveState({ status: 'waiting-ci', reason: detail, nextAt: now() + pollCiMs });
+      return { action: 'wait', reason: 'waiting-ci', detail };
     }
-    return stopWithBackoff(reason, extra);
+    if (state.kind === 'thread') return threadStop(state.reason, state.openThreadIds);
+    return stopWithBackoff(state.reason ?? fallback ?? 'merge blocked');
   };
   if (previous?.head === request.head && previous.status === 'stopped' && previous.threadsBlocked === true) {
     const botChecks = shipBotChecks(config);
     try {
       const snapshot = (io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks })))(request.repo, binding.pr);
-      const state = classifyMergeBlock(snapshot, request.head, { botChecks }, { repo: request.repo, pr: binding.pr });
-      if (state.kind === 'thread') return threadStop(state.reason, state.openThreadIds, { forceQuiet: true });
+      const state = classifyMergeBlock(snapshot, request.head, { botChecks }, { repo: request.repo, pr: binding.pr, expectChecks });
+      if (state.kind === 'thread') return threadStop(state.reason, state.openThreadIds);
     } catch {
-      return threadStop(previous.reason, previous.openThreadIds, { forceQuiet: true });
+      return threadStop(previous.reason, previous.openThreadIds);
     }
   }
 
@@ -796,6 +832,13 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   );
   if (!approval.ok || approval.approvedHead !== request.head) {
     const reason = approval.reason ?? `approved head ${approval.approvedHead ?? 'unknown'} !== ${request.head}`;
+    if (previous?.head === request.head && previous.status === 'stopped' && previous.reviewBlocked === true) {
+      return { action: 'skip', reason: 'stopped', state: previous };
+    }
+    const reviewStop = detail => {
+      saveState({ status: 'stopped', reviewBlocked: true, reason: detail });
+      return { action: 'stopped', reason: detail };
+    };
     let ledger = [];
     try {
       ledger = readLedger(root, issue, attempt);
@@ -850,9 +893,19 @@ export async function tryAutoMergeAttempt(options, io = {}) {
   if (isControlHalted(root)) return { action: 'skip', reason: 'halted' };
 
   const deployFn = io.runDeploy ?? runDeploy;
+  let lastBlock = null;
 
   try {
-    const mergeRequest = { ...request, waitLanding: false, afk: true };
+    const mergeRequest = {
+      ...request,
+      waitLanding: false,
+      afk: true,
+      checkSnapshot: (snapshot, bots) => {
+        const state = classifyMergeBlock(snapshot, request.head, { botChecks: bots }, { repo: request.repo, pr: binding.pr, expectChecks });
+        lastBlock = state;
+        return state.kind === 'clean' ? null : state;
+      },
+    };
     const merged = await deployFn('merge', mergeRequest, io.clock);
     if (merged?.state === 'merged' || merged?.state === 'waiting-validation') {
       const alreadyLogged = previous?.head === request.head && SHA40.test(previous?.merge ?? '');
@@ -908,6 +961,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       saveState({ status: 'merged-awaiting-deploy', merge: merged.merge, targets: merged.targets ?? [] });
       return { action: 'merged', closed: false, merge: merged.merge, targets: merged.targets ?? [], ...mergedPub };
     }
+    if (merged?.state === 'blocked' && merged.block) return handleBlock(merged.block, merged.reason);
     if (merged?.state === 'blocked' && merged.qa === 'waiting') {
       saveState({ status: 'waiting-qa', reason: merged.reason ?? 'waiting QA', nextAt: now() + pollQaMs });
       return { action: 'wait', reason: 'waiting-qa', detail: merged.reason };
@@ -943,7 +997,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       return { action: 'wait', reason: 'waiting-queue', detail: message };
     }
     if (LATE_REMARK_ERROR.test(message)) {
-      return stopWithBackoff(message, { remarksBlocked: true });
+      return stopWithBackoff(message, 'remarks', { remarksBlocked: true });
     }
     if (UNRESOLVED_THREAD_ERROR.test(message)) {
       const link = prLinkOf(request.repo, binding.pr);
@@ -951,20 +1005,18 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       return threadStop(reason);
     }
     if (/checks unfinished or red|merge state is not clean|base branch policy prohibits the merge/i.test(message)) {
-      const botChecks = shipBotChecks(config);
-      try {
-        const snapshot = (io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks })))(request.repo, binding.pr);
-        const state = classifyMergeBlock(snapshot, request.head, { botChecks }, { repo: request.repo, pr: binding.pr });
-        if (state.kind === 'pending' || state.kind === 'clean') {
+      let state = lastBlock;
+      if (!state || BASE_BRANCH_POLICY_ERROR.test(message)) {
+        const botChecks = shipBotChecks(config);
+        try {
+          const snapshot = (io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks })))(request.repo, binding.pr);
+          state = classifyMergeBlock(snapshot, request.head, { botChecks }, { repo: request.repo, pr: binding.pr, expectChecks });
+        } catch {
           saveState({ status: 'waiting-ci', reason: message, nextAt: now() + pollCiMs });
           return { action: 'wait', reason: 'waiting-ci', detail: message };
         }
-        if (state.kind === 'thread') return threadStop(state.reason, state.openThreadIds);
-        if (state.reason) return stopWithBackoff(state.reason);
-      } catch {
-        saveState({ status: 'waiting-ci', reason: message, nextAt: now() + pollCiMs });
-        return { action: 'wait', reason: 'waiting-ci', detail: message };
       }
+      return handleBlock(state, message);
     }
     return stopWithBackoff(message);
   }

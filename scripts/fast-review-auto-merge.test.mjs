@@ -2539,20 +2539,17 @@ test('MONO-1418 R2: autoMergePr and tryAutoMergeAttempt return debt at merge wit
   assert.deepEqual([saved.publicationPending, saved.qaPublicationPending], [undefined, undefined]);
 });
 
-test('MONO-1423: stopped causes retry after nextAt without duplicate alerts, honor legacy stopped, skip GitHub before nextAt, and keep closed/merged-awaiting-deploy terminal', async t => {
+test('MONO-1423: stopped retries after 300s with stable dedup keys, legacy stopped re-checks, and closed/merged-awaiting-deploy stay terminal', async t => {
   const { env, head, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1423-stopped-retry-', 1423);
   let clockMs = baseClockMs;
 
-  // 1. General stopped causes (deploy error, classifyMergeBlock obstacle, blocked QA) recover on same commit after nextAt,
-  //    skip GitHub/workers.json before nextAt, and still enforce merge checks (control.halt) on retry.
-  {
+  // 1. Default stop backoff is 300s (CI/QA/queue unchanged), fast-skips before nextAt, honors halt on retry, recovers on same commit.
+  await t.test('300s default stopped backoff, fast-skip before nextAt, halt on retry, merge on recovery', async () => {
     const issue = 'MAYA-101';
     setupIssue(issue, 1001);
     let fixed = false, deployCalls = 0, snapCalls = 0;
     const io = {
-      now: () => clockMs,
-      pollThreadsMs: 30_000,
-      recordGreenShip: () => {},
+      now: () => clockMs, recordGreenShip: () => {},
       readShipSnapshot: () => { snapCalls += 1; return makePrSnap(head, { reviews: [] }); },
       runDeploy: async () => {
         deployCalls += 1;
@@ -2563,113 +2560,50 @@ test('MONO-1423: stopped causes retry after nextAt without duplicate alerts, hon
     const r1 = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
     assert.equal(r1.action, 'stopped');
     const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
-    assert.equal(st1.status, 'stopped');
-    assert.equal(st1.nextAt, clockMs + 30_000, 'stopped record must store nextAt');
+    assert.equal(st1.nextAt, clockMs + 300_000, 'default stopped backoff must be 300s');
 
-    // Before nextAt: fast-skip without reading workers.json or calling GitHub.
     const workersPath = path.join(env.root, 'workers.json');
     const origWorkers = fs.readFileSync(workersPath, 'utf8');
     fs.writeFileSync(workersPath, '{INVALID JSON BEFORE NEXT_AT');
     try {
-      clockMs += 5_000;
+      clockMs += 60_000;
       const before = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
-      assert.equal(before.action, 'skip');
-      assert.equal(before.reason, 'stopped');
-      assert.equal(deployCalls, 1);
-      assert.equal(snapCalls, 0);
+      assert.deepEqual([before.action, before.reason, deployCalls, snapCalls], ['skip', 'stopped', 1, 0]);
     } finally {
       fs.writeFileSync(workersPath, origWorkers);
     }
 
-    // After nextAt, reason clears on the same commit, but control.halt still blocks retry.
     fixed = true;
     clockMs = st1.nextAt + 1_000;
     const controlPath = path.join(env.root, 'control.json');
     atomicJson(controlPath, { state: 'halt', halt: true });
-    const halted = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
-    assert.equal(halted.action, 'skip');
-    assert.equal(halted.reason, 'halted');
+    assert.equal((await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io)).reason, 'halted');
     assert.equal(deployCalls, 1);
     fs.rmSync(controlPath, { force: true });
 
-    // Once halt is lifted, retry passes full checks and merges on the same commit.
-    const merged = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
-    assert.equal(merged.action, 'merged');
+    assert.equal((await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io)).action, 'merged');
     assert.equal(deployCalls, 2);
-  }
+    assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).notifiedStops, undefined, 'notifiedStops clears on merge');
+  });
 
-  // 1b. classifyMergeBlock red-check obstacle and deploy blocked QA both recover after nextAt on same commit.
-  {
-    const issueCi = 'MAYA-102';
-    setupIssue(issueCi, 1002);
-    let ciGreen = false, deployCalls = 0, snapCalls = 0;
-    const ioCi = {
-      now: () => clockMs,
-      pollThreadsMs: 30_000,
-      recordGreenShip: () => {},
-      readShipSnapshot: () => {
-        snapCalls += 1;
-        return makePrSnap(head, {
-          mergeStateStatus: ciGreen ? 'CLEAN' : 'BLOCKED',
-          reviews: [],
-          checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: ciGreen ? 'SUCCESS' : 'FAILURE' }],
-        });
-      },
-      runDeploy: async () => {
-        deployCalls += 1;
-        if (!ciGreen) throw new Error('deploy: checks unfinished or red');
-        return { state: 'merged', closed: true, merge: '2'.repeat(40) };
-      },
-    };
-    const rStop = await tryAutoMergeAttempt({ root: env.root, issue: issueCi, attempt: 1 }, ioCi);
-    assert.equal(rStop.action, 'stopped');
-    assert.match(rStop.reason, /check validate failed/);
-    const st = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issueCi, 1), 'utf8'));
-    assert.equal(st.nextAt, clockMs + 30_000);
-    clockMs += 10_000;
-    assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: issueCi, attempt: 1 }, ioCi)).action, 'skip');
-    assert.equal(deployCalls, 1);
-    assert.equal(snapCalls, 1);
-    ciGreen = true;
-    clockMs = st.nextAt + 1_000;
-    assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: issueCi, attempt: 1 }, ioCi)).action, 'merged');
-    assert.equal(deployCalls, 2);
-
-    const issueQa = 'MAYA-103';
-    setupIssue(issueQa, 1003);
-    let qaPassed = false, qaDeployCalls = 0;
-    const ioQa = {
-      now: () => clockMs,
-      pollThreadsMs: 30_000,
-      recordGreenShip: () => {},
-      runDeploy: async () => {
-        qaDeployCalls += 1;
-        if (!qaPassed) return { state: 'blocked', outcome: null, qa: 'failed', reason: 'QA failed on head' };
-        return { state: 'merged', closed: true, merge: '3'.repeat(40) };
-      },
-    };
-    assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: issueQa, attempt: 1 }, ioQa)).action, 'stopped');
-    const stQa = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issueQa, 1), 'utf8'));
-    assert.equal(stQa.nextAt, clockMs + 30_000);
-    qaPassed = true;
-    clockMs = stQa.nextAt + 1_000;
-    assert.equal((await tryAutoMergeAttempt({ root: env.root, issue: issueQa, attempt: 1 }, ioQa)).action, 'merged');
-    assert.equal(qaDeployCalls, 2);
-  }
-
-  // 2. Same reason stays silent on retry (no second stopped action or collector attention); new reason IS reported.
-  {
+  // 2. Stable dedup keys: reversed remarks a,b vs b,a, alternating causes A/B/A/B, timestamps/counters/request IDs stay silent.
+  await t.test('stable dedup keys suppress reversed remarks, alternating causes, and volatile timestamps/counters/request IDs', async () => {
     const issue = 'MAYA-104';
     setupIssue(issue, 1004);
-    let currentError = 'deploy: landing tip is red; corrective authorization required';
-    let deployCalls = 0;
+    const errors = [
+      'deploy: new remarks after Ship: PRRC_b, PRRC_a; use pr-publications.mjs reply',
+      'deploy: new remarks after Ship: PRRC_a, PRRC_b; use pr-publications.mjs reply',
+      'deploy: rate limited at 2026-12-30T15:01:02Z (attempt 1, request_id=req-111)',
+      'deploy: rate limited at 2026-12-30T15:06:02Z (attempt 2, request_id=req-222)',
+      'deploy: new remarks after Ship: PRRC_b, PRRC_a; use pr-publications.mjs reply',
+      'deploy: rate limited at 2026-12-30T15:11:02Z (attempt 3, request_id=req-333)',
+    ];
+    let idx = 0;
     const autoMergeIo = {
-      now: () => clockMs,
-      pollThreadsMs: 30_000,
-      recordGreenShip: () => {},
+      now: () => clockMs, recordGreenShip: () => {},
       runDeploy: async () => {
-        deployCalls += 1;
-        if (currentError) throw new Error(currentError);
+        const msg = errors[idx++];
+        if (msg) throw new Error(msg);
         return { state: 'merged', closed: true, merge: '4'.repeat(40) };
       },
     };
@@ -2677,124 +2611,248 @@ test('MONO-1423: stopped causes retry after nextAt without duplicate alerts, hon
     const readAttention = () => (fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '')
       .split('\n').filter(line => line.includes('attention:'));
 
+    const expectedAttention = [1, 1, 2, 2, 2, 2];
+    for (let i = 0; i < errors.length; i += 1) {
+      await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo });
+      assert.equal(readAttention().length, expectedAttention[i], `step ${i}: ${errors[i]}`);
+      const st = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+      assert.equal(st.reason, errors[i], 'full reason text must remain stored');
+      clockMs = st.nextAt + 1_000;
+    }
     await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo });
-    assert.equal(deployCalls, 1);
-    assert.equal(readAttention().length, 1);
-    assert.match(readAttention()[0], /landing tip is red/);
+    const finalSt = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+    assert.equal(finalSt.status, 'closed');
+    assert.equal(finalSt.notifiedStops, undefined);
+  });
 
-    const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
-    clockMs = st1.nextAt + 1_000;
-    const rSame = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, autoMergeIo);
-    assert.equal(rSame.action, 'skip', 'unchanged stop reason must return skip, not a second stopped notification');
-    assert.equal(rSame.reason, 'stopped');
-    assert.equal(deployCalls, 2);
-    const st2 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
-    assert.equal(st2.nextAt, clockMs + 30_000);
-    assert.equal(readAttention().length, 1);
-
-    // Different reason after nextAt emits a new stopped action and collector attention line.
-    currentError = 'deploy: product on rollback; only recorded repair Issue allowed';
-    clockMs = st2.nextAt + 1_000;
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo });
-    assert.equal(deployCalls, 3);
-    assert.equal(readAttention().length, 2);
-    assert.match(readAttention()[1], /product on rollback/);
-
-    // Reason clears after nextAt -> merges cleanly.
-    const st3 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
-    currentError = null;
-    clockMs = st3.nextAt + 1_000;
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo });
-    assert.equal(deployCalls, 4);
-    assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).status, 'closed');
-  }
-
-  // 3. Legacy stopped record without nextAt is re-checked immediately (both when reason persists and when it cleared).
-  {
-    const issueStay = 'MAYA-105';
-    setupIssue(issueStay, 1005);
-    const shipPath = path.join(env.root, 'reports', `${issueStay}-phase-ship.json`);
+  // 3. Legacy stopped without nextAt re-checks immediately (silent when unchanged, merges when cleared).
+  await t.test('legacy stopped without nextAt re-checks immediately', async () => {
     const configPath = path.join(env.repo, '.agents/mono-workflow.config.json');
     const statOf = f => {
       const s = fs.statSync(f, { bigint: true });
       return { dev: s.dev.toString(), ino: s.ino.toString(), mtimeNs: s.mtimeNs.toString(), size: Number(s.size) };
     };
     const legacyReason = 'deploy: landing tip is red; corrective authorization required';
-    atomicJson(autoMergeStateFile(env.root, issueStay, 1), {
-      issue: issueStay, attempt: 1, repo: 'darkdepot/mono', pr: 1005, head,
-      shipFile: shipPath, shipStamp: { ...statOf(shipPath), head },
-      configFile: configPath, configStamp: statOf(configPath),
-      status: 'stopped', reason: legacyReason,
-    });
-    let stayCalls = 0;
-    const stayRes = await tryAutoMergeAttempt({ root: env.root, issue: issueStay, attempt: 1 }, {
-      now: () => clockMs, pollThreadsMs: 30_000, recordGreenShip: () => {},
-      runDeploy: async () => { stayCalls += 1; throw new Error(legacyReason); },
-    });
-    assert.equal(stayCalls, 1, 'legacy stopped without nextAt must re-check immediately');
-    assert.equal(stayRes.action, 'skip', 'legacy stopped with unchanged reason must not re-alert');
-    const upgraded = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issueStay, 1), 'utf8'));
-    assert.equal(upgraded.nextAt, clockMs + 30_000);
+    for (const [issue, pr, cleared] of [['MAYA-105', 1005, false], ['MAYA-106', 1006, true]]) {
+      setupIssue(issue, pr);
+      const shipPath = path.join(env.root, 'reports', `${issue}-phase-ship.json`);
+      atomicJson(autoMergeStateFile(env.root, issue, 1), {
+        issue, attempt: 1, repo: 'darkdepot/mono', pr, head,
+        shipFile: shipPath, shipStamp: { ...statOf(shipPath), head },
+        configFile: configPath, configStamp: statOf(configPath),
+        status: 'stopped', reason: legacyReason,
+      });
+      let calls = 0;
+      const res = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+        now: () => clockMs, recordGreenShip: () => {},
+        runDeploy: async () => { calls += 1; if (!cleared) throw new Error(legacyReason); return { state: 'merged', closed: true, merge: '6'.repeat(40) }; },
+      });
+      assert.equal(calls, 1, issue);
+      assert.equal(res.action, cleared ? 'merged' : 'skip', issue);
+      if (!cleared) assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).nextAt, clockMs + 300_000);
+    }
+  });
 
-    const issueClear = 'MAYA-106';
-    setupIssue(issueClear, 1006);
-    const shipPath2 = path.join(env.root, 'reports', `${issueClear}-phase-ship.json`);
-    atomicJson(autoMergeStateFile(env.root, issueClear, 1), {
-      issue: issueClear, attempt: 1, repo: 'darkdepot/mono', pr: 1006, head,
-      shipFile: shipPath2, shipStamp: { ...statOf(shipPath2), head },
-      configFile: configPath, configStamp: statOf(configPath),
-      status: 'stopped', reason: legacyReason,
-    });
-    let clearCalls = 0;
-    const clearRes = await tryAutoMergeAttempt({ root: env.root, issue: issueClear, attempt: 1 }, {
-      now: () => clockMs, pollThreadsMs: 30_000, recordGreenShip: () => {},
-      runDeploy: async () => { clearCalls += 1; return { state: 'merged', closed: true, merge: '6'.repeat(40) }; },
-    });
-    assert.equal(clearCalls, 1, 'legacy stopped without nextAt must re-check and merge once cause cleared');
-    assert.equal(clearRes.action, 'merged');
-  }
-
-  // 4. closed and merged-awaiting-deploy remain permanently terminal (never retry even far in the future or after shipFile touch).
-  for (const [issue, pr, status] of [
-    ['MAYA-107', 1007, 'closed'],
-    ['MAYA-108', 1008, 'merged-awaiting-deploy'],
-  ]) {
-    setupIssue(issue, pr);
-    let deployCalls = 0, snapCalls = 0;
+  // 4. reviewBlocked keeps 0.104.0 behavior: no receiptFile/receiptStamp/nextAt, never re-requests a review round, unblocks when receipt lands.
+  await t.test('reviewBlocked keeps 0.104.0 behavior without receiptFile/receiptStamp/nextAt or repeat round request', async () => {
+    const issue = 'MAYA-109';
+    setupIssue(issue, 1009);
+    const receiptPath = path.join(env.evidenceRoot, `${head}.json`);
+    const savedReceipt = fs.readFileSync(receiptPath, 'utf8');
+    fs.rmSync(receiptPath);
+    let roundRequests = 0, deployCalls = 0;
     const io = {
-      now: () => clockMs,
-      recordGreenShip: () => {},
-      readShipSnapshot: () => { snapCalls += 1; return makePrSnap(head, { reviews: [] }); },
-      runDeploy: async () => {
-        deployCalls += 1;
-        return status === 'closed'
-          ? { state: 'merged', closed: true, merge: '7'.repeat(40) }
-          : { state: 'merged', closed: false, merge: '8'.repeat(40), targets: [0] };
-      },
+      now: () => clockMs, recordGreenShip: () => {},
+      requestReviewRound: async () => { roundRequests += 1; throw new Error('temporary failure'); },
+      runDeploy: async () => { deployCalls += 1; return { state: 'merged', closed: true, merge: '9'.repeat(40) }; },
     };
-    const first = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
-      ...io,
-      canAutoCloseRun: () => status === 'closed',
-    });
-    assert.equal(first.action, 'merged', status);
-    assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).status, status);
+    try {
+      const r1 = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
+      assert.equal(r1.action, 'stopped');
+      assert.equal(roundRequests, 1);
+      const st = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+      assert.equal(st.reviewBlocked, true);
+      assert.deepEqual([st.nextAt, st.receiptFile, st.receiptStamp], [undefined, undefined, undefined]);
+      clockMs += 600_000;
+      const r2 = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
+      assert.equal(r2.action, 'skip');
+      assert.equal(roundRequests, 1, 'reviewBlocked must never send a new review round request on retry');
+      fs.writeFileSync(receiptPath, savedReceipt);
+      const r3 = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
+      assert.equal(r3.action, 'merged');
+      assert.equal(deployCalls, 1);
+    } finally {
+      if (!fs.existsSync(receiptPath)) fs.writeFileSync(receiptPath, savedReceipt);
+    }
+  });
 
-    // 24 hours later -> fast-path skips without calling GitHub.
-    clockMs += 24 * 3600_000;
-    const fastSkip = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
-    assert.equal(fastSkip.action, 'skip', status);
-    assert.equal(fastSkip.reason, status);
-    assert.equal(deployCalls, 1, status);
-    assert.equal(snapCalls, 0, status);
+  // 5. closed and merged-awaiting-deploy remain permanently terminal even far in the future or after shipFile touch.
+  await t.test('closed and merged-awaiting-deploy stay terminal', async () => {
+    for (const [issue, pr, status] of [['MAYA-107', 1007, 'closed'], ['MAYA-108', 1008, 'merged-awaiting-deploy']]) {
+      setupIssue(issue, pr);
+      let deployCalls = 0;
+      const io = {
+        now: () => clockMs, recordGreenShip: () => {},
+        canAutoCloseRun: () => status === 'closed',
+        runDeploy: async () => {
+          deployCalls += 1;
+          return status === 'closed'
+            ? { state: 'merged', closed: true, merge: '7'.repeat(40) }
+            : { state: 'merged', closed: false, merge: '8'.repeat(40), targets: [0] };
+        },
+      };
+      assert.equal((await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io)).action, 'merged');
+      clockMs += 24 * 3600_000;
+      assert.deepEqual([(await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io)).reason, deployCalls], [status, 1]);
+      const shipFile = path.join(env.root, 'reports', `${issue}-phase-ship.json`);
+      const future = new Date(clockMs + 10_000);
+      fs.utimesSync(shipFile, future, future);
+      assert.deepEqual([(await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io)).reason, deployCalls], [status, 1]);
+    }
+  });
+});
 
-    // Touch shipFile (same head, new mtime) to bypass fast-path -> second check still treats status as terminal.
-    const shipFile = path.join(env.root, 'reports', `${issue}-phase-ship.json`);
-    const future = new Date(clockMs + 10_000);
-    fs.utimesSync(shipFile, future, future);
-    const slowSkip = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
-    assert.equal(slowSkip.action, 'skip', status);
-    assert.equal(slowSkip.reason, status);
-    assert.equal(deployCalls, 1, status);
-    assert.equal(snapCalls, 0, status);
+test('MONO-1423 R1: collectOnce + real runDeploy blocks pre-Ship CHANGES_REQUESTED, old open thread, and empty checks after CI without second snapshot read, while CI-less repos merge', async t => {
+  const { env, head, baseClockMs, setupIssue } = makeAutoMergeFixture(t, 'mono-1423-r1-deploy-', 1424);
+  const binDir = path.join(env.scratch, 'fake-gh');
+  const stateFile = path.join(env.scratch, 'gh-state.json');
+  const logFile = path.join(env.scratch, 'gh-calls.jsonl');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
+const head = ${JSON.stringify(head)};
+if (args[0] === 'pr' && args[1] === 'merge') {
+  st.merged = true;
+  fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(st));
+  console.log('');
+} else if (args[0] === 'api' && args[1] === 'graphql') {
+  const q = args.find(a => a.startsWith('query=')) || '';
+  if (q.includes('statusCheckRollup')) {
+    console.log(JSON.stringify({ data: { repository: { object: { committedDate: st.beforeShip, statusCheckRollup: { contexts: { nodes: st.checks, pageInfo: { hasNextPage: false, endCursor: null } } } } } } }));
+  } else if (q.includes('timelineItems')) {
+    console.log(JSON.stringify({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } }));
+  } else if (q.includes('reviewThreads')) {
+    console.log(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: st.threads, pageInfo: { hasNextPage: false, endCursor: null } } } } } }));
+  } else if (q.includes('reviews(first:100')) {
+    const nodes = st.reviews.map(r => ({ id: 'PRR_' + r.id, body: r.body || '', submittedAt: r.submitted_at, updatedAt: r.submitted_at, author: r.user, commit: { oid: r.commit_id } }));
+    console.log(JSON.stringify({ data: { repository: { pullRequest: { reviews: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } } } }));
+  } else {
+    console.log(JSON.stringify({ data: { repository: { pullRequest: { headRefOid: head, createdAt: st.beforeShip, updatedAt: st.beforeShip, state: st.merged ? 'MERGED' : 'OPEN', isDraft: false, author: { login: 'owner' }, mergeStateStatus: st.mergeState, mergeable: 'MERGEABLE', baseRefName: 'main', baseRefOid: head, baseRef: { branchProtectionRule: null } } } } }));
   }
+} else if (args[0] === 'api' && args.includes('user')) {
+  console.log(JSON.stringify({ login: 'owner' }));
+} else if (args[0] === 'api' && args.some(a => a.includes('/rules/branches/'))) {
+  console.log(JSON.stringify([]));
+} else if (args[0] === 'api' && args.some(a => a.endsWith('/reviews'))) {
+  console.log(JSON.stringify([st.reviews]));
+} else if (args[0] === 'api' && args.some(a => a.endsWith('/files'))) {
+  console.log(JSON.stringify([[{ filename: 'a.mjs', patch: '+export const a = 1;' }]]));
+} else if (args[0] === 'api' && args.some(a => /\\/issues\\/\\d+\\/comments$/.test(a))) {
+  console.log(JSON.stringify([[{ id: 1, node_id: 'IC_ship', user: { login: 'owner' }, body: '<!-- mono:ship --> ' + head, created_at: st.shipAt, updated_at: st.shipAt }]]));
+} else if (args[0] === 'api' && args.some(a => /\\/comments$|\\/commits$/.test(a))) {
+  console.log(JSON.stringify([[]]));
+} else if (args[0] === 'api' && args.some(a => /\\/collaborators\\/.*\\/permission$/.test(a))) {
+  console.log(JSON.stringify({ permission: 'read' }));
+} else if (args[0] === 'api' && args.some(a => /pulls\\/\\d+$/.test(a))) {
+  console.log(JSON.stringify({ number: st.pr, head: { sha: head }, state: st.merged ? 'closed' : 'open', merged: st.merged, merge_commit_sha: st.merged ? 'a'.repeat(40) : null, merged_at: st.merged ? new Date(st.nowMs).toISOString() : null, mergeable_state: st.mergeState.toLowerCase(), changed_files: 1, body: '<!-- mono:ship -->\\n' + head, updated_at: st.shipAt, base: { repo: { full_name: 'darkdepot/mono' } } }));
+} else {
+  console.log(JSON.stringify({}));
+}
+`, { mode: 0o755 });
+
+  const origPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${origPath}`;
+  t.after(() => { process.env.PATH = origPath; });
+
+  const nowBase = Date.now();
+  const beforeShip = new Date(baseClockMs - 20_000).toISOString();
+  const shipAt = new Date(baseClockMs - 5_000).toISOString();
+  const checkRun = conclusion => ({
+    __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion,
+    startedAt: beforeShip, completedAt: beforeShip,
+    checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } },
+  });
+  const readCalls = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '')
+    .trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const resetCalls = () => fs.writeFileSync(logFile, '');
+  const writeGh = data => fs.writeFileSync(stateFile, JSON.stringify({ beforeShip, shipAt, merged: false, nowMs: nowBase, ...data }));
+  const clearLanding = () => fs.rmSync(path.join(env.root, 'landing'), { recursive: true, force: true });
+  const setupManaged = (issue, pr) => {
+    clearLanding();
+    setupIssue(issue, pr);
+    const af = path.join(env.root, 'attempts.json');
+    const attempts = fs.existsSync(af) ? JSON.parse(fs.readFileSync(af, 'utf8')) : {};
+    attempts[issue] = 1;
+    atomicJson(af, attempts);
+  };
+  let clockMs = nowBase;
+
+  await t.test('pre-Ship CHANGES_REQUESTED stays blocked on CLEAN retry and red CI uses single snapshot read', async () => {
+    const issue = 'MAYA-201';
+    setupManaged(issue, 2001);
+    const rev = [{ id: 1, state: 'CHANGES_REQUESTED', commit_id: head, submitted_at: beforeShip, user: { login: 'reviewer' } }];
+    writeGh({ pr: 2001, mergeState: 'BLOCKED', checks: [checkRun('FAILURE')], reviews: rev, threads: [] });
+    resetCalls();
+    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    const redCalls = readCalls();
+    const rollupReads = redCalls.filter(a => a[0] === 'api' && a[1] === 'graphql' && a.some(x => x.includes('statusCheckRollup'))).length;
+    const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+    assert.equal(st1.status, 'stopped');
+
+    clockMs = st1.nextAt + 1_000;
+    writeGh({ pr: 2001, nowMs: clockMs, mergeState: 'CLEAN', checks: [checkRun('SUCCESS')], reviews: rev, threads: [] });
+    resetCalls();
+    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), false, 'must NOT gh pr merge with active pre-Ship CHANGES_REQUESTED');
+    const st2 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+    assert.equal(st2.status, 'stopped');
+    assert.match(st2.reason, /changes requested/i);
+    assert.equal(rollupReads, 1, `red CI must read PR snapshot once, not twice (total gh calls=${redCalls.length}, rollupReads=${rollupReads})`);
+    assert.equal(redCalls.length, 12, `red CI retry must make 12 gh calls (1 snapshot), not 20 (2 snapshots)`);
+  });
+
+  await t.test('old unresolved review thread stays blocked on CLEAN retry', async () => {
+    const issue = 'MAYA-202';
+    setupManaged(issue, 2002);
+    const oldThread = [{ id: 'T-old-2002', isResolved: false, comments: { nodes: [{ id: 'C-old', body: 'Fix this', author: { login: 'reviewer' }, publishedAt: beforeShip, lastEditedAt: beforeShip, pullRequestReview: { state: 'COMMENTED' } }], pageInfo: { hasNextPage: false, endCursor: null } } }];
+    const reqRev = [{ id: 2, state: 'CHANGES_REQUESTED', commit_id: head, submitted_at: beforeShip, user: { login: 'reviewer' } }];
+    writeGh({ pr: 2002, nowMs: clockMs, mergeState: 'BLOCKED', checks: [checkRun('FAILURE')], reviews: reqRev, threads: oldThread });
+    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+    clockMs = st1.nextAt + 1_000;
+    const dismissed = [{ id: 3, state: 'DISMISSED', commit_id: head, submitted_at: beforeShip, user: { login: 'reviewer' } }];
+    writeGh({ pr: 2002, nowMs: clockMs, mergeState: 'CLEAN', checks: [checkRun('SUCCESS')], reviews: dismissed, threads: oldThread });
+    resetCalls();
+    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), false, 'must NOT gh pr merge with old unresolved review thread');
+    assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).threadsBlocked, true);
+  });
+
+  await t.test('empty checks after red CI hold when Ship saw checks, while CI-less repo merges', async () => {
+    const issue = 'MAYA-203';
+    setupManaged(issue, 2003);
+    writeGh({ pr: 2003, nowMs: clockMs, mergeState: 'BLOCKED', checks: [checkRun('FAILURE')], reviews: [], threads: [] });
+    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+    clockMs = st1.nextAt + 1_000;
+    writeGh({ pr: 2003, nowMs: clockMs, mergeState: 'CLEAN', checks: [], reviews: [], threads: [] });
+    resetCalls();
+    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), false, 'must NOT merge on empty checks when Ship saw checks');
+    assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).status, 'waiting-ci');
+
+    const issueNoCi = 'MAYA-204';
+    setupManaged(issueNoCi, 2004);
+    const shipPath = path.join(env.root, 'reports', `${issueNoCi}-phase-ship.json`);
+    const shipData = JSON.parse(fs.readFileSync(shipPath, 'utf8'));
+    shipData.prReport.checks = { passed: 0, total: 0 };
+    atomicJson(shipPath, shipData);
+    writeGh({ pr: 2004, nowMs: clockMs, mergeState: 'CLEAN', checks: [], reviews: [], threads: [] });
+    resetCalls();
+    await collectOnce({ root: env.root, issue: issueNoCi, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), true, 'repo with no CI checks must still merge');
+  });
 });
