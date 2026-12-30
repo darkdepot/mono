@@ -1327,10 +1327,13 @@ function readPhaseReports(issueKey, entry, reportsDir, nowMs, { emitRejections =
   for (const name of ["mono-deliver", "phase-code", "phase-preflight"]) {
     const present = dirs.map(dir => path.join(dir, `${issueKey}-${name}.json`)).filter(file => fs.existsSync(file) && !shipSet.has(file));
     if (!present.length) continue;
-    const isPhase = file => { try { return JSON.parse(fs.readFileSync(file, "utf8"))?.kind === "phase"; } catch { return false; } };
-    const own = present.filter(file => { try { const r = JSON.parse(fs.readFileSync(file, "utf8")); return !(Number.isInteger(r?.attempt) && r.attempt !== entry.attempt); } catch { return true; } });
+    const isNonShipPhase = file => {
+      try { const r = JSON.parse(fs.readFileSync(file, "utf8")); return r?.kind === "phase" && ["code", "preflight"].includes(r.phase); }
+      catch { return false; }
+    };
+    const own = present.filter(file => { try { const r = JSON.parse(fs.readFileSync(file, "utf8")); return !(Number.isInteger(r?.attempt) && r.attempt >= 1 && r.attempt !== entry.attempt); } catch { return true; } });
     const group = own.length ? own : present;
-    if (name === "mono-deliver" && !group.some(isPhase)) continue;
+    if (name === "mono-deliver" && !group.some(isNonShipPhase)) continue;
     groups.push([group, false]);
   }
   for (const [present, isShip] of groups) {

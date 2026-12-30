@@ -30,13 +30,12 @@ export function attemptReportFiles(dirs, issue, phase = null, attempt = null) {
       try {
         const r = readJson(file);
         if (r && typeof r === "object" && !Array.isArray(r)) {
-          if (attempt !== null && Number.isInteger(r.attempt) && r.attempt !== attempt) return false;
+          if (attempt !== null && Number.isInteger(r.attempt) && r.attempt >= 1 && r.attempt !== attempt) return false;
           if (!isLegacy && r.kind === "phase" && ["code", "preflight"].includes(r.phase)) return false;
           if (!isLegacy && r.kind === undefined && r.phase === undefined && r.sequence === undefined
-              && r.capsule === undefined && r.issue === issue && r.stage === "mono-deliver"
-              && r.status === "green" && identity(r)) return false;
+              && r.issue === issue && r.stage === "mono-deliver" && r.status === "green" && identity(r)) return false;
           if (r.kind === "phase" && r.issue === issue && (isLegacy || r.phase === "ship")
-              && (attempt === null || r.attempt === attempt) && Number.isInteger(r.sequence))
+              && (attempt === null || r.attempt === attempt) && Number.isInteger(r.sequence) && r.sequence >= 1)
             return r.sequence;
         }
       } catch {}

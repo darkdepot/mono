@@ -809,8 +809,9 @@ test('MONO-1125: single mono-deliver.json report evolves code -> ship, carries f
     fs.writeFileSync(reportFile, JSON.stringify({ ...shipReport, sequence: 1 }));
     assert.throws(() => confirmedShip(root, entry), /phase code report is foreign/);
 
-    // 5. Legacy in-flight attempt with split phase-*.json + non-phase mono-deliver.json still passes via fallback.
-    fs.writeFileSync(reportFile, JSON.stringify({ ...id, issue, stage: 'mono-deliver', attempt: 1, status: 'green', head: head2 }));
+    // 5. Legacy in-flight attempt with split phase-*.json + non-phase mono-deliver.json (including old capsule) still passes via fallback.
+    fs.writeFileSync(reportFile, JSON.stringify({ ...id, issue, stage: 'mono-deliver', attempt: 1, status: 'green', head: head2,
+      capsule: { phase: 'ship', head: head2, decisions: [], writable_roots: [reports, worktree] } }));
     fs.writeFileSync(path.join(reports, `${issue}-phase-code.json`), JSON.stringify(codeReport));
     fs.writeFileSync(path.join(reports, `${issue}-phase-ship.json`), JSON.stringify({ ...shipReport, sequence: 1 }));
     assert.equal(findShipReportFile(root, entry), path.join(reports, `${issue}-phase-ship.json`));
@@ -956,13 +957,18 @@ test('MONO-1425: confirmedShip, retiredShip, watcher and history handle identica
     assert.throws(() => retiredShip(root, issue, 1), /is not green for this attempt/);
     const parkedScan = scan();
     assert.match(parkedScan.stdout, /EVENT:parked /); assert.doesNotMatch(parkedScan.stdout, /EVENT:green /);
+    // Opposite layout: mono-deliver green(seq 2) + phase-ship parked(seq 3) must also deliver EVENT:parked.
+    write(reportFile, { ...shipReport, sequence: 2, publishedAt: tNew });
+    write(rShip, { ...parked, sequence: 3, publishedAt: tOld }); fs.rmSync(fShip);
+    const parkedLegacyScan = scan();
+    assert.match(parkedLegacyScan.stdout, /EVENT:parked /); assert.doesNotMatch(parkedLegacyScan.stdout, /EVENT:green /);
     write(path.join(reports, `${issue}-phase-code.json`), codeReport);
-    write(rShip, { ...shipReport, sequence: 2, publishedAt: tOld }); fs.rmSync(fShip);
+    write(rShip, { ...shipReport, sequence: 2, publishedAt: tOld });
     write(reportFile, { ...parked, sequence: 1, publishedAt: tNew });
     const greenScan = scan();
     assert.match(greenScan.stdout, /EVENT:green /); assert.doesNotMatch(greenScan.stdout, /EVENT:parked /);
     const noKind = { ...parked }, noAttempt = { ...parked }; delete noKind.kind; delete noAttempt.attempt;
-    for (const bad of [noKind, {}, noAttempt]) {
+    for (const bad of [noKind, {}, noAttempt, { ...parked, attempt: 0 }, { ...parked, sequence: 0 }]) {
       write(rShip, legacyGreen); write(reportFile, bad); assert.throws(() => confirmedShip(root, entry), /invalid phase identity/);
       write(reportFile, shipReport); write(rShip, bad); assert.throws(() => confirmedShip(root, entry), /invalid phase identity/);
     }
