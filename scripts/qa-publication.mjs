@@ -801,6 +801,31 @@ function hasProvenClosedPass(paths, { issue, head, scope }, launch, reportDigest
     && progress.closedBy === 'certificate' && progress.certificate === reportDigest);
 }
 
+function requireConfirmedPublication(identity, launch, paths, hashes, video) {
+  const confirmation = readOptional(paths.confirmation);
+  need(confirmation?.launchId === launch.id && text(confirmation.commentId)
+    && confirmation.report === hashes.report && confirmation.certificate === hashes.certificate,
+  'matching publication confirmation is missing');
+  if (launch.agent) requireConfirmedClaudeVerification(identity, launch, paths.dir, confirmation);
+  need(launch.mainVideo === null ? confirmation.attachment === null
+    : text(confirmation.attachment?.id) && confirmation.attachment.sha256 === video.digest,
+  'matching video attachment confirmation is missing');
+}
+
+export function isQaPublicationConfirmed({ root, issue, head, scope, report, bytes }) {
+  try {
+    const paths = files(root, issue, head, scope);
+    const launch = readOptional(paths.launch);
+    if (!launch) return false;
+    const hashes = reportPublicationDigests(report, bytes);
+    const video = launch.mainVideo === null ? null : mainVideoDigest(launch, paths.dir);
+    requireConfirmedPublication({ root, issue, head, scope }, launch, paths, hashes, video);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function requireQaPublication({ root, issue, head, scope, report, bytes, legacyPublications }) {
   const paths = files(root, issue, head, scope);
   let launch, hashes, video = null;
@@ -830,14 +855,7 @@ export function requireQaPublication({ root, issue, head, scope, report, bytes, 
   }
   let publicationError = null;
   try {
-    const confirmation = readOptional(paths.confirmation);
-    need(confirmation?.launchId === launch.id && text(confirmation.commentId)
-      && confirmation.report === hashes.report && confirmation.certificate === hashes.certificate,
-    'matching publication confirmation is missing');
-    if (launch.agent) requireConfirmedClaudeVerification({ root, issue, head, scope }, launch, paths.dir, confirmation);
-    need(launch.mainVideo === null ? confirmation.attachment === null
-      : text(confirmation.attachment?.id) && confirmation.attachment.sha256 === video.digest,
-    'matching video attachment confirmation is missing');
+    requireConfirmedPublication({ root, issue, head, scope }, launch, paths, hashes, video);
     return null;
   } catch (error) {
     publicationError = error;

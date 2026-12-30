@@ -2620,8 +2620,8 @@ test('MONO-1425 gate and publicationPending ignore forged gateEligible and alway
   finally { console.warn = orig; }
 
   const runPass = (expected, certPatch, extra = {}) => {
-    publishPassFile({ root, issue: f.issue, head: f.head, scope: 'task', part: 'expected', value: expected });
-    const opened = openQaPass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task', family: 'claude', model: 'fixture', effort: 'high', mainVideo });
+    publishPassFile({ root, issue: f.issue, head: f.head, scope: 'task', part: 'expected', value: expected, replace: true });
+    const opened = openQaPass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task', family: 'claude', model: 'fixture', effort: 'high', mainVideo, replace: true });
     writeFixtureVideo(opened.launch.mainVideo);
     const cert = { ...saved.cert, pass: opened.progress.pass, ...certPatch };
     if (certPatch.gateEligible === undefined && 'gateEligible' in certPatch) delete cert.gateEligible;
