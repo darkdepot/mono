@@ -286,8 +286,8 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
       const reportFile = path.join(dir, `${scope}-report.json`);
       const reportBytes = fs.readFileSync(reportFile);
       const report = JSON.parse(reportBytes);
-      let publicationError;
-      try { requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes, legacyPublications }); }
+      let publicationError, publicationDebt = null;
+      try { publicationDebt = requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes, legacyPublications }); }
       catch (error) { publicationError = error; }
       const closed = honourProgress && openPassReason(root, target.issue, target.head, scope, reportBytes);
       if (closed) throw publicationError ?? Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
@@ -312,12 +312,13 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
         const details = holding.length ? `; holding: ${holding.join(', ')}` : '';
         throw Object.assign(new Error(`QA: ${scope} QA ${cert.verdict}${details}${next}`), { code: 'QA_VERDICT', verdict: cert.verdict });
       }
+      if (publicationDebt) publicationPending.push({ issue: target.issue, head: target.head, scope, reason: publicationDebt });
       if (each) scopes[scope] = { state: 'passed', finished: true };
       successors.push(...cert.successors.map(bug => ({ ...bug, scope })));
       closedRemarks.push(...(cert.remarks ?? []).filter(entry => entry.outcome === 'closed').map(entry => entry.id));
     };
     // MONO-503: successor bugs never hold merge; the orchestrator files each one as a new issue.
-    const successors = [], closedRemarks = [];
+    const successors = [], closedRemarks = [], publicationPending = [];
     const observe = (scope, ...args) => {
       if (!each) return check(scope, ...args);
       try { check(scope, ...args); }
@@ -347,6 +348,7 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
     return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed', ...(each ? { scopes } : {}),
       ...(successors.length ? { successors } : {}), lists, ...(taskPolish ? { polish: task.project === null ? 'issue' : 'project' } : {}),
       ...(closedRemarks.length ? { closedRemarks } : {}),
+      ...(publicationPending.length ? { publicationPending } : {}),
       ...(closes && !open ? { closesProject: true } : {}),
       ...(closes && open ? { projectOpen: `visual findings remain in lists.polish${later.length ? ` (also of ${later.join(', ')})` : ''}` } : {}) };
   } catch (error) {
@@ -418,7 +420,8 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   if (safe && previous?.closedWithoutChanges !== true)
     atomicJson(file, { issue, head, state: passed ? qa.state : unchanged ? qa.state : 'waiting',
       reason: unchanged ? qa.reason : 'QA: host state changed during the closure', lists: qa.lists ?? null, mode: 'main-final',
-      polish: qa.polish ?? null, ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}), closedWithoutChanges: passed && safe, at });
+      polish: qa.polish ?? null, ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
+      ...(qa.publicationPending?.length ? { publicationPending: qa.publicationPending } : {}), closedWithoutChanges: passed && safe, at });
   if (!unchanged) return { state: 'waiting', reason: 'QA: host state changed during the closure; run close-polish again', lists: qa.lists };
   if (!passed) return { state: qa.state === 'waiting' ? 'waiting' : 'blocked', reason: qa.reason, lists: qa.lists };
   need(safe, `build folder qa/${issue}/${head} must be a real folder inside qa/${issue}/`);
@@ -512,6 +515,7 @@ export function ungatedTester({ root, config, issue, head, ship, shipCertificate
     : seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
   const finished = !missingTask && (tester === 'passed' || tester === 'none');
   return { lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}), ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),
+    ...(seen.publicationPending?.length ? { publicationPending: seen.publicationPending } : {}),
     tester: { state: tester, reason: seen.reason, finished, ...(seen.scopes ? { scopes: seen.scopes } : {}),
       ...(basis ? { basis } : {}) } };
 }

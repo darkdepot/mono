@@ -567,28 +567,42 @@ function requireConfirmedClaudeVerification(identity, launch, dir, confirmation)
 
 export function requireQaPublication({ root, issue, head, scope, report, bytes, legacyPublications }) {
   const paths = files(root, issue, head, scope);
+  let launch, hashes, video = null;
   try {
-    const launch = readOptional(paths.launch);
-    const hashes = reportPublicationDigests(report, bytes);
+    launch = readOptional(paths.launch);
+    hashes = reportPublicationDigests(report, bytes);
     if (launch) {
       checkLaunch(launch, { issue, head, scope }, paths.dir, true);
       checkReportLaunch(report, launch);
       requireClosedPass({ root, issue, head, scope }, bytes);
-      const confirmation = readOptional(paths.confirmation);
-      need(confirmation?.launchId === launch.id && text(confirmation.commentId)
-        && confirmation.report === hashes.report && confirmation.certificate === hashes.certificate,
-      'matching publication confirmation is missing');
-      if (launch.agent) requireConfirmedClaudeVerification({ root, issue, head, scope }, launch, paths.dir, confirmation);
-      need(launch.mainVideo === null ? confirmation.attachment === null
-        : text(confirmation.attachment?.id) && confirmation.attachment.sha256 === mainVideoDigest(launch, paths.dir).digest,
-      'matching video attachment confirmation is missing');
-      return;
+      if (launch.mainVideo !== null) video = mainVideoDigest(launch, paths.dir);
+      if (launch.agent) {
+        requireClaudeLaunchVersion(launch);
+        const verification = readOptional(claudeVerificationFile(paths.dir, launch.id));
+        if (verification?.verdict === 'refused' && verification.launchId === launch.id && verification.report === hashes.report)
+          need(false, verification.reason || 'итоговая сверка помощника Claude не совпала');
+      }
+    } else {
+      need(!requiresLaunch(report), 'QA launch record is missing');
+      const snapshot = readOptional(path.join(root, LEGACY_PUBLICATIONS)) ?? legacyPublications;
+      const saved = snapshot?.version === 1 && snapshot.passes?.[`${issue}/${head}/${scope}`];
+      need(saved?.report === hashes.report && saved.certificate === hashes.certificate, 'report and certificate were not in the install snapshot');
+      return null;
     }
-    need(!requiresLaunch(report), 'QA launch record is missing');
-    const snapshot = readOptional(path.join(root, LEGACY_PUBLICATIONS)) ?? legacyPublications;
-    const saved = snapshot?.version === 1 && snapshot.passes?.[`${issue}/${head}/${scope}`];
-    need(saved?.report === hashes.report && saved.certificate === hashes.certificate, 'report and certificate were not in the install snapshot');
   } catch (error) {
     throw Object.assign(new Error(`не опубликовано: ${error.message}`), { code: 'QA_NOT_PUBLISHED' });
+  }
+  try {
+    const confirmation = readOptional(paths.confirmation);
+    need(confirmation?.launchId === launch.id && text(confirmation.commentId)
+      && confirmation.report === hashes.report && confirmation.certificate === hashes.certificate,
+    'matching publication confirmation is missing');
+    if (launch.agent) requireConfirmedClaudeVerification({ root, issue, head, scope }, launch, paths.dir, confirmation);
+    need(launch.mainVideo === null ? confirmation.attachment === null
+      : text(confirmation.attachment?.id) && confirmation.attachment.sha256 === video.digest,
+    'matching video attachment confirmation is missing');
+    return null;
+  } catch (error) {
+    return `не опубликовано: ${error.message}`;
   }
 }

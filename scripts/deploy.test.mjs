@@ -14,7 +14,7 @@ import { digest, readJson, withLock } from './runtime.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { prepareQa } from './orchestrator/qa.mjs';
-import { openQaPass, publishPassFile } from './qa-progress.mjs';
+import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
 import { packDefaults } from './settings.mjs';
 import { prRemarkFindings } from './code-review.mjs';
@@ -829,14 +829,18 @@ test('MONO-650 manual publication and attachment removal agree in QA preparation
   assert.equal(settled.status, 0, settled.stderr);
   assert.equal(JSON.parse(settled.stdout).action, 'closed');
   const prepare = () => prepareQa({ ...f });
-  const expectRefused = async () => {
-    assert.throws(prepare, /не опубликовано/);
-    const merged = await deploy.call('merge');
-    assert.equal(merged.state, 'blocked');
-    assert.match(merged.reason, /не опубликовано/);
-    assert.deepEqual(runFiles(deploy), []);
-  };
-  await expectRefused();
+  const pendingPrep = prepare();
+  assert.equal(pendingPrep.state, 'passed');
+  assert.match(pendingPrep.publicationPending?.[0]?.reason ?? '', /не опубликовано/);
+  // Missing main video file still refuses both prepare and merge.
+  const videoBytes = fs.readFileSync(f.mainVideo);
+  fs.unlinkSync(f.mainVideo);
+  assert.throws(prepare, /не опубликовано/);
+  const blockedNoVideo = await deploy.call('merge');
+  assert.equal(blockedNoVideo.state, 'blocked');
+  assert.match(blockedNoVideo.reason, /не опубликовано/);
+  assert.deepEqual(runFiles(deploy), []);
+  fs.writeFileSync(f.mainVideo, videoBytes);
   const formatted = cli('publication-body', '--launch-id', run.launch.id);
   assert.equal(formatted.status, 0, formatted.stderr);
   const body = path.join(f.root, 'comment-readback.md'), downloaded = path.join(f.root, 'download.mp4');
@@ -846,13 +850,16 @@ test('MONO-650 manual publication and attachment removal agree in QA preparation
   const confirmed = confirm(...attachment);
   assert.equal(confirmed.status, 0, confirmed.stderr);
   assert.equal(prepare().state, 'passed');
+  assert.equal(prepare().publicationPending, undefined);
   const removed = confirm();
   assert.equal(removed.status, 1);
   assert.match(removed.stderr, /не опубликовано.*attachment is missing/);
-  await expectRefused();
+  assert.match(prepare().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   assert.equal(confirm(...attachment).status, 0);
   assert.equal((await deploy.call('merge')).state, 'merged');
   assert.equal(confirm().status, 1);
+  // Publication debt alone does not block prove, local, or outcome; missing main video still does.
+  fs.unlinkSync(f.mainVideo);
   for (const action of ['prove', 'outcome']) {
     const refused = await deploy.call(action);
     assert.equal(refused.state, 'blocked');
@@ -861,6 +868,7 @@ test('MONO-650 manual publication and attachment removal agree in QA preparation
   const refusedInstall = await deploy.call('local', { target: 1 });
   assert.match(refusedInstall.reason, /не опубликовано/);
   assert.equal(deploy.read().calls.some(call => call[0] === 'local' && call[1] === 'install'), false);
+  fs.writeFileSync(f.mainVideo, videoBytes);
   assert.equal(confirm(...attachment).status, 0);
   assert.notEqual((await deploy.call('prove')).state, 'blocked');
   assert.equal((await deploy.call('local', { target: 1 })).state, 'proven');
@@ -873,15 +881,18 @@ function releasePublication(deploy, issue = deploy.request.issue, head = deploy.
   atomicJson(deploy.config, config);
   const opened = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: null, videoOmissionReason: 'Comments only' });
   publishPassFile({ ...f, part: 'report', value: fixtureReport(f, opened) });
+  const launchFile = path.join(f.dir, 'task-launch.json'), savedLaunch = fs.readFileSync(launchFile);
   const bodyFile = path.join(f.dir, 'comment-readback.md');
   const input = { ...f, launchId: opened.launch.id, commentId: 'comment-id', bodyFile };
   const confirm = () => {
+    fs.writeFileSync(launchFile, savedLaunch);
     fs.writeFileSync(bodyFile, formatQaPublication(input));
     confirmQaPublication(input);
   };
   const withdraw = () => {
     fs.writeFileSync(bodyFile, 'The published report is missing');
     assert.throws(() => confirmQaPublication(input), /не опубликовано/);
+    fs.rmSync(launchFile, { force: true });
   };
   confirm();
   return { confirm, withdraw };
@@ -6563,4 +6574,41 @@ test('MONO-1401: local rollback to the same new version explains missing baselin
     assert.equal(f.read().local.processCommit, OLD);
     assert.equal(fs.existsSync(f.rbFile()), false);
   }
+});
+
+test('MONO-1418: closed green pass without publication merges with debt in gate.json and outcome, cleared after confirm-publication', async t => {
+  const deploy = fixture(t, [web], { legacyQa: false });
+  const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD });
+  const config = readJson(deploy.config); config.qa = f.config.qa; atomicJson(deploy.config, config);
+  const opened = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: f.mainVideo });
+  writeFixtureVideo(f.mainVideo);
+  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(fixtureReport(f, opened)) + '\n') });
+  assert.equal(settlePass(f).action, 'closed');
+
+  const merged = await deploy.call('merge');
+  assert.equal(merged.state, 'merged', JSON.stringify(merged));
+  assert.match(merged.qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы в Linear, опубликуйте/);
+  const gate = readJson(path.join(f.dir, 'gate.json'));
+  assert.equal(gate.state, 'passed');
+  assert.equal(gate.publicationPending?.length, 1);
+
+  deploy.mutate(s => { s.domain = s.deployments.new; });
+  assert.equal((await deploy.call('prove')).state, 'proven');
+  await deploy.check('quick', 'green');
+  await deploy.check('scenario', 'green');
+  const closedPending = await deploy.call('outcome');
+  assert.equal(closedPending.state, 'closed');
+  assert.match(closedPending.qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы в Linear, опубликуйте/);
+  assert.equal(closedPending.qa?.publicationPending?.length, 1);
+
+  // After confirm-publication, outcome re-reads the debt and omits the warning line.
+  const bodyFile = path.join(f.root, 'comment-readback.md'), downloadedFile = path.join(f.root, 'download.mp4');
+  fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: opened.launch.id }));
+  fs.copyFileSync(f.mainVideo, downloadedFile);
+  confirmQaPublication({ ...f, launchId: opened.launch.id, commentId: 'comment-id', bodyFile, attachmentId: 'att-id', downloadedFile });
+  const closedAfterConfirm = await deploy.call('outcome');
+  assert.equal(closedAfterConfirm.state, 'closed');
+  assert.equal(closedAfterConfirm.qaPublicationPending, undefined);
+  assert.equal(closedAfterConfirm.qa?.publicationPending, undefined);
+  assert.equal(readJson(path.join(f.dir, 'gate.json')).publicationPending, undefined);
 });

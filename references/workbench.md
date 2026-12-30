@@ -132,6 +132,6 @@ confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <фа�
 После остановки сначала выполни `check-owner --launch-id <launch.id>` с аргументами `open` без видео. Затем:
 
 - **Проход открыт**: `progress start --launch-id <launch.id> --config <config>` продолжит его с первого пункта без результата.
-- **Проход закрыт** (`closedAt` в `<scope>-progress.json`, для `no-behavior` сохранён отчёт): `progress start` не вызывай. С тем же `launch.id` найди в задаче свой комментарий и видео, допиши только недостающее и подтверди.
+- **Проход закрыт** (`closedAt` в `<scope>-progress.json`, для `no-behavior` сохранён отчёт): `progress start` не вызывай и не перезаписывай отчёт (`publish --part report` откажет при других байтах). С тем же `launch.id` найди в задаче свой комментарий и видео, допиши только недостающее и подтверди.
 
 `verify-claude` и `publication-claude-*` нужны только помощнику Claude.

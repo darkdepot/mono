@@ -94,7 +94,7 @@ test('MONO-657: early Claude model checks and a legacy receipt do not attest a s
     certificate: publicationDigest(JSON.parse(fs.readFileSync(f.files.report)).certificate),
     attachment: { id: evidence.attachmentId, sha256: publicationDigest(fs.readFileSync(f.mainVideo)) } };
   atomicJson(f.files.publication, previous);
-  assert.match(f.gate().reason, /не опубликовано.*нет итоговой сверки/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано.*нет итоговой сверки/);
 });
 
 test('MONO-657: a pre-upgrade Claude launch cannot gain final verification from a later assignment', t => {
@@ -196,7 +196,7 @@ test('MONO-657: the helper, report digest, launch and model route must match at 
   ]) {
     atomicJson(qa.verification, { ...verification, [field]: value });
     atomicJson(f.files.publication, receipt);
-    assert.match(f.gate().reason, /не опубликовано/);
+    assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
     assert.throws(() => verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body }), reason);
     assert.throws(() => confirmQaPublication({ ...f, ...evidence }), reason);
     assert.equal(fs.existsSync(f.files.publication), false);
@@ -217,9 +217,9 @@ test('MONO-657: every new Claude check revokes the receipt, and a publication co
   qa.journal(qa.assignment, final, publication, qa.reply('Жду ответа Linear.'), followUp, qa.reply('Опубликовал этот итог.'));
   qa.beginAndEnd();
   assert.equal(fs.existsSync(f.files.publication), false);
-  assert.match(f.gate().reason, /не опубликовано/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   atomicJson(f.files.publication, old);
-  assert.match(f.gate().reason, /отпечаток итоговой сверки/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /отпечаток итоговой сверки/);
   const updated = confirmQaPublication({ ...f, ...evidence });
   assert.notEqual(updated.claudeVerification, old.claudeVerification);
   assert.equal(f.gate().state, 'passed');
@@ -263,20 +263,21 @@ for (const family of ['gpt', 'claude']) test(`${family} requires the current lau
   const f = fixture(t);
   const opened = f.open(family);
   save(f, opened);
-  assert.match(f.gate().reason, /не опубликовано/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   const evidence = readback(f, opened.launch);
   assert.throws(() => confirmQaPublication({ ...f, ...evidence, attachmentId: undefined }), /attachment is missing/);
   assert.equal(fs.existsSync(f.files.publication), false);
   assert.equal(confirmQaPublication({ ...f, ...evidence }).attachment.id, evidence.attachmentId);
   assert.equal(f.gate().state, 'passed');
+  assert.equal(f.gate().publicationPending, undefined);
   const receipt = JSON.parse(fs.readFileSync(f.files.publication));
   const video = fs.readFileSync(f.mainVideo);
   fs.writeFileSync(f.mainVideo, 'replacement recording');
-  assert.match(f.gate().reason, /не опубликовано.*attachment confirmation/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано.*attachment confirmation/);
   fs.writeFileSync(f.mainVideo, video);
   for (const field of ['report', 'certificate', 'launchId']) {
     atomicJson(f.files.publication, { ...receipt, [field]: 'wrong' });
-    assert.match(f.gate().reason, /не опубликовано/);
+    assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   }
   atomicJson(f.files.publication, receipt);
   fs.unlinkSync(f.files.launch);
@@ -316,7 +317,7 @@ test('only a read-back body and a separately downloaded matching file can confir
   assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
   assert.throws(() => confirmQaPublication({ ...f, ...evidence, attachmentId: undefined }), /attachment is missing/);
   assert.equal(fs.existsSync(f.files.publication), false);
-  assert.match(f.gate().reason, /не опубликовано/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   const otherVideo = path.join(f.dir, 'other.mp4');
   atomicJson(f.files.report, { ...report, mainVideo: otherVideo });
   assert.throws(() => formatQaPublication({ ...f, launchId: opened.launch.id }), /main video path differs/);
@@ -366,7 +367,7 @@ test('a replacement run on the same head cannot confirm the previous run', t => 
   save(f, second);
   assert.equal(body('--launch-id', second.launch.id).status, 0);
   atomicJson(f.files.publication, priorReceipt);
-  assert.match(f.gate().reason, /не опубликовано/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   const current = readback(f, second.launch);
   confirmQaPublication({ ...f, ...current });
   assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /different launch/);
@@ -379,9 +380,10 @@ test('MONO-1135: a behavior pass with kind-less items saves its results and sett
   assert.deepEqual([opened.progress.action, opened.progress.pending], ['start', ['C1']]);
   assert.equal(JSON.parse(fs.readFileSync(f.files.launch)).id, opened.launch.id);
   save(f, opened);
-  assert.match(f.gate().reason, /не опубликовано/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   confirmQaPublication({ ...f, ...readback(f, opened.launch) });
   assert.equal(f.gate().state, 'passed');
+  assert.equal(f.gate().publicationPending, undefined);
 });
 
 test('only a checked short certificate and recorded omission reason allow confirmation without a video', t => {
@@ -440,7 +442,9 @@ for (const verdict of ['failed', 'unverified']) test(`published ${verdict} retai
   const f = fixture(t), opened = f.open();
   save(f, opened, verdict);
   const pending = f.gate();
-  assert.match(pending.reason, /не опубликовано/);
+  assert.equal(pending.state, 'failed');
+  assert.match(pending.reason, new RegExp(`task QA ${verdict}`));
+  assert.equal(pending.publicationPending, undefined);
   assert.equal(pending.lists.holding[0].item, 'C1');
   confirmQaPublication({ ...f, ...readback(f, opened.launch) });
   assert.match(f.gate().reason, new RegExp(`task QA ${verdict}`));
@@ -472,9 +476,10 @@ test('main-final and project scopes use the same publication gate', t => {
   const f = fixture(t, { mode: 'main-final' });
   const opened = f.open();
   save(f, opened);
-  assert.match(f.gate().reason, /не опубликовано/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   confirmQaPublication({ ...f, ...readback(f, opened.launch) });
   assert.equal(f.gate().state, 'passed');
+  assert.equal(f.gate().publicationPending, undefined);
   const project = 'fixture-project', build = [{ issue: f.issue, head: f.head }];
   const scope = 'project', expected = { ...f.expected, scope, project, build };
   const input = { ...f, scope };
@@ -492,8 +497,10 @@ test('main-final and project scopes use the same publication gate', t => {
   assert.match(gate().reason, /не опубликовано/);
   input.mainVideo = run.launch.mainVideo;
   writeFixtureVideo(input.mainVideo);
+  assert.match(gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   confirmQaPublication({ ...input, ...readback(input, run.launch) });
   assert.equal(gate().state, 'passed');
+  assert.equal(gate().publicationPending, undefined);
 });
 
 test('MONO-1224: a pass that did not close has no publication body, confirmation or admission', t => {
@@ -832,7 +839,7 @@ test('MONO-1204: a main MP4 without a picture or cut short is not confirmed, who
     ['webm', /не MP4/], ['short', /обрезано/], ['damaged', /не читается, ffmpeg: Invalid NAL/]]) {
     fs.writeFileSync(f.mainVideo, bytes);
     assert.throws(() => confirmQaPublication({ ...f, ...readback(f, opened.launch) }), reason);
-    assert.notEqual(f.gate().state, 'passed');
+    assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   }
 });
 
@@ -906,4 +913,111 @@ test('MONO-1204: real files that are cut, renamed or have no picture are refused
   assert.deepEqual(accepted, []);
   assert.equal(convertQaVideo({ from: whole, to: whole }), whole);
   checkQaVideo(whole);
+});
+
+test('MONO-1418: closed pass refuses a different report without altering saved files and accepts identical bytes', t => {
+  const f = fixture(t);
+  const opened = f.open('claude');
+  const report = save(f, opened);
+  const originalBytes = fs.readFileSync(f.files.report);
+  const shorter = { ...report, summary: 'Shortened report for Linear' };
+  const shorterBytes = Buffer.from(JSON.stringify(shorter, null, 2) + '\n');
+  assert.throws(
+    () => publishPassFile({ ...f, part: 'report', bytes: shorterBytes }),
+    /проход закрыт/i,
+  );
+  // Refusing a different report happens before writing qaCaptureBindingsFile.
+  const bindingsFile = path.join(f.dir, 'task-report.captures.json');
+  const cert = reportCertificate(report);
+  const withScreen = { ...report, certificate: `${QA_MARKER}\n${JSON.stringify({ ...cert, screenComparison: [{ screen: 'main', screens: [] }] })}` };
+  assert.throws(
+    () => publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(withScreen) + '\n') }),
+    /проход закрыт/i,
+  );
+  assert.equal(fs.existsSync(bindingsFile), false, 'capture bindings must not be written on refusal');
+  assert.deepEqual(fs.readFileSync(f.files.report), originalBytes, 'saved report must stay intact');
+  // Re-publishing the exact same bytes succeeds.
+  assert.equal(publishPassFile({ ...f, part: 'report', bytes: originalBytes }).file, f.files.report);
+  assert.deepEqual(fs.readFileSync(f.files.report), originalBytes);
+});
+
+test('MONO-1418: closed green pass without publication passes gate with publicationPending; kind-less open/tampered and missing video still hold', t => {
+  for (const kinded of [true, false]) {
+    const f = fixture(t, { kinded });
+    const opened = f.open('claude');
+    save(f, opened);
+    const gate = f.gate();
+    assert.equal(gate.state, 'passed', `kinded=${kinded}: ${gate.reason}`);
+    assert.equal(gate.publicationPending?.length, 1);
+    assert.equal(gate.publicationPending[0].issue, f.issue);
+    assert.equal(gate.publicationPending[0].head, f.head);
+    assert.equal(gate.publicationPending[0].scope, 'task');
+    assert.match(gate.publicationPending[0].reason, /не опубликовано/);
+
+    // Missing main video file holds merge.
+    const videoBytes = fs.readFileSync(f.mainVideo);
+    fs.unlinkSync(f.mainVideo);
+    assert.equal(f.gate().state, 'waiting');
+    fs.writeFileSync(f.mainVideo, videoBytes);
+    assert.equal(f.gate().state, 'passed');
+
+    // Tampered report on disk (different bytes from progress.certificate) holds merge, including kind-less.
+    const savedBytes = fs.readFileSync(f.files.report);
+    const tampered = { ...JSON.parse(savedBytes), summary: 'tampered' };
+    atomicJson(f.files.report, tampered);
+    assert.equal(f.gate().state, 'waiting', `kinded=${kinded}: tampered report must hold`);
+    fs.writeFileSync(f.files.report, savedBytes);
+
+    // After confirmation, publicationPending disappears.
+    confirmQaPublication({ ...f, ...readback(f, opened.launch) });
+    const confirmed = f.gate();
+    assert.equal(confirmed.state, 'passed');
+    assert.equal(confirmed.publicationPending, undefined);
+  }
+
+  // Kind-less open pass still holds merge.
+  const openF = fixture(t, { kinded: false });
+  const openRun = openF.open('claude');
+  writeFixtureVideo(openF.mainVideo);
+  publishPassFile({ ...openF, part: 'report', bytes: Buffer.from(JSON.stringify(fixtureReport(openF, openRun)) + '\n') });
+  assert.equal(openF.gate().state, 'waiting');
+});
+
+test('MONO-1418: open and launch-claude warn on stderr when replacing a closed unpublished pass and keep stdout clean JSON', t => {
+  const f = fixture(t);
+  const tools = writeVideoTools(path.join(f.root, 'tools'), ['agg', 'ffmpeg', 'ffprobe']);
+  const opened = f.open('claude');
+  save(f, opened);
+  const { model, effort } = packDefaults().models.roles.qa.claude;
+  const runQa = (...args) => spawnSync(process.execPath, [
+    new URL('./orchestrator/qa.mjs', import.meta.url).pathname,
+    ...args, '--root', f.root, '--issue', f.issue, '--head', f.head, '--config', f.configFile,
+  ], { encoding: 'utf8', env: { ...process.env, PATH: tools + path.delimiter + HOST_PATH } });
+
+  const reopened = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo);
+  assert.equal(reopened.status, 0, reopened.stderr);
+  assert.match(reopened.stderr, /ещё можно опубликовать.*заменит/);
+  const parsedOpen = JSON.parse(reopened.stdout);
+  assert.ok(parsedOpen.launch?.id && parsedOpen.launch.id !== opened.launch.id);
+
+  // Settle the new pass and test launch-claude warning.
+  f.mainVideo = parsedOpen.launch.mainVideo;
+  save(f, parsedOpen);
+  const relaunched = runQa('launch-claude', '--recording', 'cast');
+  assert.equal(relaunched.status, 0, relaunched.stderr);
+  assert.match(relaunched.stderr, /ещё можно опубликовать.*заменит/);
+  const parsedLaunch = JSON.parse(relaunched.stdout);
+  assert.ok(parsedLaunch.launch?.id && parsedLaunch.launch.id !== parsedOpen.launch.id);
+
+  // Confirmed pass produces no warning on open.
+  f.mainVideo = parsedOpen.launch.mainVideo;
+  const reopenedAgain = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo);
+  assert.equal(reopenedAgain.status, 0, reopenedAgain.stderr);
+  const parsedThird = JSON.parse(reopenedAgain.stdout);
+  f.mainVideo = parsedThird.launch.mainVideo;
+  save(f, parsedThird);
+  confirmQaPublication({ ...f, ...readback(f, parsedThird.launch) });
+  const afterConfirm = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo);
+  assert.equal(afterConfirm.status, 0, afterConfirm.stderr);
+  assert.doesNotMatch(afterConfirm.stderr, /ещё можно опубликовать/);
 });

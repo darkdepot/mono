@@ -15,6 +15,7 @@ import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, ve
 import { urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
+import { qaPassFolder, requireQaPublication } from './qa-publication.mjs';
 import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
@@ -87,6 +88,7 @@ const save = (file, value) => {
   atomicJson(file, data); need(canonical(readJson(file)) === canonical(data), 'state read-back failed');
 };
 const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
+export const QA_PUBLICATION_PENDING_LINE = 'отчёт тестировщика или видео ещё не опубликованы в Linear, опубликуйте';
 // MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
 // MONO-529 (review 3): an ungated merge (not-connected) brings the lists of the tester pass that ran to a verdict on
 // that head (passed or failed, or none saved); a pass still open brings none.
@@ -111,10 +113,14 @@ function qaOutcome(root, run) {
     : `влитый коммит ${run.head} (после Ship ${run.shipHead}) не проверен QA`;
   if ((gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && gate.lists) {
     const unverifiedMerged = descendantAfterShip && gate.state !== 'passed' && gate.tester?.state !== 'passed';
-    return { qa: { state: gate.state, lists: gate.lists,
+    const pending = Array.isArray(gate.publicationPending) && gate.publicationPending.length ? gate.publicationPending : null;
+    return {
+      ...(pending ? { qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {}),
+      qa: { state: gate.state, lists: gate.lists,
       ...(ungated ? { tester: gate.tester.state, ...(scopes ? { scopes: Object.fromEntries(Object.entries(scopes).map(([name, scope]) => [name, scope.state])) } : {}) } : {}),
       ...(unverifiedMerged ? { unverifiedHead: run.head, shipHead: run.shipHead, ...(shipQaRecorded ? { shipQaRecorded: true } : {}), note: qaMismatchReason } : {}),
       ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
+      ...(pending ? { publicationPending: pending, publicationNote: QA_PUBLICATION_PENDING_LINE } : {}),
       // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
       ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } };
   }
@@ -607,6 +613,38 @@ export async function runDeploy(command, request, clock = {}) {
       if (Object.values(seen.tester.scopes ?? {}).some(scope => scope?.finished === true && scope.state !== 'none'))
         save(gateFile(request.root, request.issue, runHead), keepConfirmedGate(prev, { issue: prev.issue, head: prev.head, state: prev.state, reason: prev.reason, ...seen, at: now() }));
     } catch { /* an unwritable qa/ never stops the closeout */ } };
+    const syncGatePublicationPending = pending => {
+      try {
+        const gate = gateOf();
+        if (!gate || gate.issue !== request.issue || gate.head !== runHead) return;
+        const next = Array.isArray(pending) && pending.length ? pending : null;
+        const prev = Array.isArray(gate.publicationPending) && gate.publicationPending.length ? gate.publicationPending : null;
+        if (canonical(prev) === canonical(next)) return;
+        const updated = { ...gate };
+        if (next) updated.publicationPending = next;
+        else delete updated.publicationPending;
+        save(gateFile(request.root, request.issue, runHead), updated);
+      } catch { /* an unwritable qa/ never stops the closeout */ }
+    };
+    const refreshGatePublicationPending = () => {
+      try {
+        const gate = gateOf();
+        if (!gate || gate.issue !== request.issue || gate.head !== runHead) return;
+        if (!Array.isArray(gate.publicationPending) || !gate.publicationPending.length) return;
+        const next = [];
+        for (const entry of gate.publicationPending) {
+          try {
+            const reportFile = path.join(qaPassFolder(request.root, entry.issue, entry.head), `${entry.scope}-report.json`);
+            const bytes = fs.readFileSync(reportFile);
+            const debt = requireQaPublication({ root: request.root, issue: entry.issue, head: entry.head, scope: entry.scope, report: JSON.parse(bytes), bytes });
+            if (debt) next.push({ ...entry, reason: debt });
+          } catch (error) {
+            next.push({ ...entry, reason: error?.message || entry.reason });
+          }
+        }
+        syncGatePublicationPending(next);
+      } catch { /* an unwritable qa/ never stops the closeout */ }
+    };
     const rollbackFile = target => path.join(request.root, 'landing/rollback', `${target.key}.json`);
     const rollback = target => fs.existsSync(rollbackFile(target)) ? readJson(rollbackFile(target)) : null;
     const archive = target => { const file = rollbackFile(target), value = readJson(file);
@@ -835,6 +873,8 @@ export async function runDeploy(command, request, clock = {}) {
           run.autoClosed = true;
           persist();
         }
+        const mergeGate = gateOf();
+        const mergePending = Array.isArray(mergeGate?.publicationPending) && mergeGate.publicationPending.length ? mergeGate.publicationPending : null;
         return { state: run.landing && run.landing.code !== 0 && !corrected ? 'waiting-validation' : 'merged', head: run.head,
           ...(run.shipHead ? { shipHead: run.shipHead } : {}),
           merge: run.merge, landing: run.landing,
@@ -842,6 +882,7 @@ export async function runDeploy(command, request, clock = {}) {
           ...(corrected ? { correctedBy: { issue: corrected.issue, head: corrected.head, pr: corrected.pr, merge: corrected.merge } } : {}),
           targets: run.targets.map(target => target.index),
           ...(testerLine ? { tester: testerLine } : {}),
+          ...(mergePending ? { publicationPending: mergePending, qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {}),
           ...(run.shipHead ? qaOutcome(request.root, run) : {}),
           ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}) };
       };
@@ -879,6 +920,7 @@ export async function runDeploy(command, request, clock = {}) {
         const value = () => ({ issue: request.issue, head: runHead, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
           ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}),
           ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
+          ...(qa.publicationPending?.length ? { publicationPending: qa.publicationPending } : {}),
           ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
         // MONO-529 (review 4): on a merged PR the rows already recorded stay; before the merge the latest check replaces.
         const record = () => {
@@ -1179,11 +1221,18 @@ export async function runDeploy(command, request, clock = {}) {
       if (command === 'outcome') {
         if (run.autoClosed && !awaitingNone) { delete run.autoClosed; persist(); }
         refreshUngated();
+        refreshGatePublicationPending();
       }
-      if (run.outcome?.qa && run.outcome.qa.state === 'passed') return { state: 'closed', ...run.outcome, ...hint };
-      // An ungated or unverified outcome is never taken from the cache: a pass finished later brings its lists, one started later none.
-      const { qa: _cached, ...rest } = run.outcome ?? {};
-      return { state: 'closed', ...rest, ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}), ...qaOutcome(request.root, run), ...hint };
+      const cachedHasPending = Boolean(run.outcome?.qaPublicationPending || run.outcome?.qa?.publicationPending?.length);
+      if (run.outcome?.qa && run.outcome.qa.state === 'passed' && !cachedHasPending) return { state: 'closed', ...run.outcome, ...hint };
+      // An ungated, unverified or publication-pending outcome is never taken from the cache.
+      const { qa: _cached, qaPublicationPending: _cachedPending, ...rest } = run.outcome ?? {};
+      const freshQa = qaOutcome(request.root, run);
+      if (command === 'outcome' && cachedHasPending && !freshQa.qaPublicationPending && run.outcome) {
+        run.outcome = { ...rest, ...freshQa };
+        persist();
+      }
+      return { state: 'closed', ...rest, ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}), ...freshQa, ...hint };
     }
     const directLandingGreen = !config.landing?.validation || (run.landing?.code === 0 && run.landing.sha === run.merge);
     const corrected = config.landing?.validation ? verifiedCorrectiveLanding(run) : null;
@@ -1193,14 +1242,14 @@ export async function runDeploy(command, request, clock = {}) {
     // Retain the merge's QA basis when available. Older runs consult current
     // host state and have to pass the same gate before any new release write.
     const admitRelease = state => {
-      if (!gated()) return;
+      if (!gated()) return null;
       let ship;
       try { ship = resolveDeployShip(); }
       catch (error) {
         const qa = { state: 'failed', reason: `QA: ${error.message}` };
         throw Object.assign(new Error(`QA: failed: ${error.message}`), { qa });
       }
-      requireQaPassed({ root: request.root, config, issue: run.issue, head: run.head, ...(ship ? { ship } : {}), state });
+      return requireQaPassed({ root: request.root, config, issue: run.issue, head: run.head, ...(ship ? { ship } : {}), state });
     };
     const withReleaseAdmission = writeIntent => {
       if (!gated() && underSettings(() => {
@@ -1770,10 +1819,13 @@ export async function runDeploy(command, request, clock = {}) {
         : null;
       const packOpClosedRollback = Boolean(packOpForAdmit && packOpForAdmit.open === false && packOpForAdmit.outcome === 'rolled-back');
       const backfilledDescendant = Boolean(run.alreadyMerged && run.shipHead && run.shipHead !== run.head);
+      let admittedQa = null;
       if (!backfilledDescendant && !run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && (request.packResult?.outcome === 'rolled-back' || packOpClosedRollback)))) {
-        try { underSettings(() => admitRelease(run.qaAdmission?.state)); }
+        try { admittedQa = underSettings(() => admitRelease(run.qaAdmission?.state)); }
         catch (error) { if (error.qa) return qaBlocked(error); throw error; }
       }
+      if (admittedQa?.state === 'passed') syncGatePublicationPending(admittedQa.publicationPending);
+      else refreshGatePublicationPending();
       const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
       const rows = [];
       for (const t of run.targets) {

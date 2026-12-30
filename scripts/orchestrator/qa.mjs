@@ -9,7 +9,7 @@ import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mj
 import { normalizeShipBinding } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
-import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPassFolder, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
+import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPassFolder, qaPublicationPrompt, readQaLaunch, requireQaPublication } from '../qa-publication.mjs';
 import { checkWorkbenchState } from '../workbench.mjs';
 import { hostKind, wbName, processBudget } from '../workbench-host.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
@@ -156,6 +156,22 @@ export function qaProfile({ root, issue, scope }) {
   return routes ? { roles: routes.personalRoles ?? {} } : launchProfile();
 }
 
+function unpublishedClosedPassWarning(identity) {
+  try {
+    const dir = qaPassFolder(identity.root, identity.issue, identity.head);
+    const progress = readJson(path.join(dir, `${identity.scope}-progress.json`));
+    if (!(typeof progress?.closedAt === 'string' && progress.closedAt && progress.closedBy === 'certificate')) return null;
+    const reportBytes = fs.readFileSync(path.join(dir, `${identity.scope}-report.json`));
+    const report = JSON.parse(reportBytes);
+    const debt = requireQaPublication({ ...identity, report, bytes: reportBytes });
+    if (!debt) return null;
+    const launch = readJson(path.join(dir, `${identity.scope}-launch.json`));
+    return `QA: на ${identity.head} уже есть закрытый, но не подтверждённый проход (${identity.scope}, запуск ${launch.id}): его ещё можно опубликовать, новый проход его заменит`;
+  } catch {
+    return null;
+  }
+}
+
 async function launchClaudeQa(identity, args, checkExpected, budget) {
   const name = args.name ?? 'mono:qa';
   const isWorkbench = Boolean(checkExpected) || wbName(name);
@@ -169,10 +185,12 @@ async function launchClaudeQa(identity, args, checkExpected, budget) {
     throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
   }
   if (recording) requireVideoTools(recording);
+  const warning = unpublishedClosedPassWarning(identity);
   const open = () => openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: name,
     ...(isWorkbench ? { workbench: { root: identity.root, session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
     model: route.model, effort: route.effort, ...(recording && { recordingExtension: 'mp4' }), videoOmissionReason });
   const opened = checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
+  if (warning) console.error(warning);
   return { ...opened, ...(recording && { recording: recordingBeside(opened.launch.mainVideo, recording) }),
     ...(route.agentParams && { agentParams: route.agentParams }) };
 }
@@ -325,9 +343,12 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         const config = readGateConfig(args.config);
         if (!launch && args['main-video']) requireVideoTools({ web: 'webm', mobile: 'mp4' }[config.qa?.mode] ?? 'cast');
         if (launch) checkedState?.(readJson(path.join(qaPassFolder(identity.root, identity.issue, identity.head), `${identity.scope}-expected.json`)));
+        const warning = !launch ? unpublishedClosedPassWarning(identity) : null;
         const open = () => openQaPass({ ...identity, ...session, ...verified, session: args.session, checkExpected: checkedState, config,
           mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] });
-        console.log(JSON.stringify(launch ? { launch } : checkedState && identity.scope === 'project' ? withStateMutex(identity.root, open) : open()));
+        const output = launch ? { launch } : checkedState && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
+        if (warning) console.error(warning);
+        console.log(JSON.stringify(output));
       } else if (command === 'launch-claude') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
         console.log(JSON.stringify(await launchClaudeQa(identity, args, checkedState, budget)));

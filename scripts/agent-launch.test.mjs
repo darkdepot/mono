@@ -394,7 +394,7 @@ test('MONO-669: Claude publication serializes continuation and never confirms an
   const fakeConfirmation = { launchId: launch.id, commentId: 'comment', attachmentId: 'video' };
   for (const folder of [f.dir, path.join(pass.dir, 'publish-' + launch.id + '-1')])
     fs.writeFileSync(path.join(folder, 'task-publication.json'), JSON.stringify(fakeConfirmation));
-  assert.match(qaDeliveryState(pass).reason, /не опубликовано/);
+  assert.match(qaDeliveryState(pass).publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   success(end(recovered.token));
   refusal(active('agent-a'), /нет активного хода/);
   refusal(begin('agent-b'), /исходный помощник/);
@@ -407,7 +407,7 @@ test('MONO-669: Claude publication serializes continuation and never confirms an
   refusal(end(first.token), /нет активного хода/);
   refusal(begin('agent-a'), /уже публикует/);
   success(end(retry.token));
-  assert.match(qaDeliveryState(pass).reason, /не опубликовано/);
+  assert.match(qaDeliveryState(pass).publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   assert.equal(linear.comments.length, 1);
   assert.equal(linear.attachments.length, 1);
   const [comment] = linear.comments, [attachment] = linear.attachments;

@@ -1034,11 +1034,18 @@ async function releaseQa(t, { legacy = false } = {}) {
     fs.copyFileSync(pass.mainVideo, downloadedFile);
     publication = { ...pass, launchId: opened.launch.id, commentId: 'readback-comment', bodyFile, downloadedFile };
   }
+  const videoBackup = !legacy && fs.readFileSync(pass.mainVideo);
   return { ...f, pass, issue, config, record, recordFile, runRelease, publication,
     snapshotFile: path.join(f.root, LEGACY_PUBLICATIONS),
     installProgress: path.join(f.root, 'landing/install/v1.1.0.progress.json'),
-    confirm: () => confirmQaPublication({ ...publication, attachmentId: 'readback-attachment' }),
-    revoke: () => assert.throws(() => confirmQaPublication(publication), /attachment is missing/),
+    confirm: () => {
+      if (videoBackup) fs.writeFileSync(pass.mainVideo, videoBackup);
+      return confirmQaPublication({ ...publication, attachmentId: 'readback-attachment' });
+    },
+    revoke: () => {
+      assert.throws(() => confirmQaPublication(publication), /attachment is missing/);
+      fs.rmSync(pass.mainVideo, { force: true });
+    },
     manual: (...extra) => {
       const run = spawnSync(process.execPath, [script, '--check-admission', '--root', f.root, '--repo', f.repo,
         '--tag', 'v1.1.0', '--config', config, '--issue', issue, ...extra], { env: f.env, encoding: 'utf8', timeout: 30_000 });
@@ -1146,6 +1153,7 @@ catch (error) {
   });
   assert.ok(fs.existsSync(written), 'revocation result was not fully written');
   assert.match(read(resultFile), /attachment is missing/);
+  f.revoke();
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.1.0']);
 });
 
@@ -1160,6 +1168,7 @@ test('MONO-650 installs from the merged Deploy run after an unmerged run was sup
   const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
   atomicJson(expectedFile, { ...read(expectedFile), shipCertificate: shipCert465 });
   atomicJson(f.recordFile, { ...f.record, pr, qaAdmission: { ...f.record.qaAdmission, shipCertificate: shipCert465 } });
+  f.revoke();
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
   f.confirm();
   const result = await f.runRelease();
@@ -1213,6 +1222,7 @@ test('MONO-650 retry recovers a dead installer settings lock and rechecks public
   const lock = path.join(path.dirname(f.config), 'mono-workflow.settings.lock');
   atomicJson(lock, { packInstall: true, pid: 1_900_000_000, processGroup: 1_900_000_000,
     procStart: 'Mon Jan  1 00:00:00 2024', lockId: 'interrupted-installer' });
+  f.revoke();
   stoppedBeforeReplacing(f.manual(), /не опубликовано/, ['1.0.0', '1.0.0']);
   assert.ok(!fs.existsSync(lock));
   f.confirm();
@@ -1259,6 +1269,7 @@ test('MONO-650 mixed upgrade and downgrade still requires admission before any r
   addRelease(f, '1.2.0');
   addClaudeProfile(f, f.profiles[0], 'v1.2.0');
   f.git('checkout', '--detach', 'v1.1.0');
+  f.revoke();
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.2.0', '1.0.0']);
 });
 
