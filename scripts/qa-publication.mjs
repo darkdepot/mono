@@ -206,10 +206,11 @@ function readUtf8(file) {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(file));
 }
 
+const normalizeReason = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
+
 function singleLine(value, maxLength) {
-  const normalized = String(value ?? '').replace(/\s+/gu, ' ').trim();
-  if (!normalized) return '';
-  if (normalized.length <= maxLength) return normalized;
+  const normalized = normalizeReason(value);
+  if (!normalized || normalized.length <= maxLength) return normalized;
   let out = '';
   for (const ch of normalized) {
     if (out.length + ch.length >= maxLength) break;
@@ -240,7 +241,7 @@ function publicationCertificateRecord({ report, bytes, launch, issue, head, scop
   need(cert !== null && typeof cert === 'object' && !Array.isArray(cert), 'saved report certificate must be a JSON object');
   need(Object.hasOwn(QA_VERDICT_LABELS, cert.verdict), 'saved report certificate verdict must be passed, failed or unverified');
   need(cert.scope === scope && cert.head === head && (scope === 'project'
-    ? (cert.issue === undefined || cert.issue === issue) : cert.issue === issue),
+    ? (cert.issue == null || cert.issue === issue) : cert.issue === issue),
   'saved report certificate names another task or commit');
   const hashes = reportPublicationDigests(report, bytes);
   return {
@@ -275,19 +276,24 @@ function qaProblemSection(cert, reportFile) {
       ? `Причина: ${singleLine(cert.reason, MAX_ITEM_REASON_LENGTH)}`
       : '';
   }
-  const failedReasons = new Map();
+  const shown = new Map();
+  const trackReason = (key, value) => {
+    const full = normalizeReason(value);
+    const set = shown.get(key) ?? shown.set(key, new Set()).get(key);
+    if (!full || set.has(full)) return false;
+    set.add(full);
+    return true;
+  };
   const failedEntries = cert.items.filter(item => item.outcome === 'failed').map(item => {
-    const reason = singleLine(item.reason ?? item.actual ?? '', MAX_ITEM_REASON_LENGTH);
-    failedReasons.set(item.id, reason);
+    const reason = item.reason ?? item.actual ?? '';
+    trackReason(item.id, reason);
     return { id: item.id, label: 'не прошёл', reason };
   });
   const blockingBugs = (Array.isArray(cert.bugs) ? cert.bugs : [])
     .filter(bug => bug && typeof bug === 'object' && bug.class === 'blocking')
     .filter(bug => {
-      if (!failedReasons.has(bug.item)) return true;
-      if (['acceptance', 'regression'].includes(bug.why)) return false;
-      const summary = singleLine(bug.summary ?? '', MAX_ITEM_REASON_LENGTH);
-      return Boolean(summary) && summary !== failedReasons.get(bug.item);
+      const key = bug.item ?? null, full = normalizeReason(bug.summary ?? '');
+      return full ? trackReason(key, full) : !shown.has(key);
     })
     .map(bug => {
       const parts = ['блокирующий баг', singleLine(bug.why, 30), bug.item ? singleLine(bug.item, MAX_ITEM_ID_LENGTH) : ''].filter(Boolean);
