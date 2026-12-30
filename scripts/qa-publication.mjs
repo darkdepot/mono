@@ -16,7 +16,13 @@ import { checkQaVideo } from './qa-video.mjs';
 export const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 export const QA_HEAD = /^[a-f0-9]{40}$/;
 export const LEGACY_PUBLICATIONS = 'qa/legacy-publications.json';
+const QA_PUBLICATION_MARKER = 'mono-qa publication';
 const RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const MAX_PROBLEM_ITEMS = 20;
+const MAX_ITEM_ID_LENGTH = 80;
+const MAX_ITEM_REASON_LENGTH = 300;
+const MAX_META_VALUE_LENGTH = 200;
+const QA_PUBLICATION_FIELDS = new Set(['version', 'issue', 'scope', 'head', 'launchId', 'verdict', 'reportFile', 'reportSha256', 'certificateSha256']);
 const CLAUDE_VERIFICATION_VERSION = 1;
 const publicationRefusals = Object.freeze({
   'duplicate-comment': 'в Linear несколько комментариев этого запуска',
@@ -134,20 +140,37 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
   return { launch, launchFile: paths.launch };
 }
 
-function checkReportLaunch(report, launch) {
-  need(report.launchId === launch.id, 'report launch id differs from the current launch');
-  need(report.family === undefined || report.family === launch.family, 'report family differs from the current launch');
-  need(samePath(report.mainVideo ?? null, launch.mainVideo), 'report main video path differs from the current launch');
+function reportLaunchBinding(report, cert) {
+  return {
+    launchId: report.launchId,
+    ...(report.family !== undefined ? { family: report.family } : {}),
+    mainVideo: report.mainVideo ?? null,
+    ...(cert?.mode !== undefined ? { mode: cert.mode } : {}),
+    ...(cert?.reason !== undefined ? { reason: cert.reason } : {}),
+  };
+}
+
+function checkLaunchBinding(binding, launch) {
+  need(binding && typeof binding === 'object' && !Array.isArray(binding), 'report launch binding is missing');
+  need(binding.launchId === launch.id, 'report launch id differs from the current launch');
+  need(binding.family === undefined || binding.family === launch.family, 'report family differs from the current launch');
+  need(samePath(binding.mainVideo ?? null, launch.mainVideo), 'report main video path differs from the current launch');
   if (launch.agent && launch.kind === 'no-behavior') {
-    need(reportCertificate(report)?.reason === launch.videoOmissionReason, 'report video omission reason differs from the current launch');
+    need(binding.reason === launch.videoOmissionReason, 'report video omission reason differs from the current launch');
   }
   if (launch.mode === 'given-version') {
-    need(typeof report.certificate === 'string' && report.certificate.startsWith(QA_MARKER + '\n') &&
-      reportCertificate(report)?.mode === 'given-version', 'report mode differs from the current launch');
-  } else if (launch.mode !== undefined && typeof report.certificate === 'string' && report.certificate.startsWith(QA_MARKER + '\n')) {
-    const certMode = reportCertificate(report)?.mode;
-    if (certMode !== undefined) need(certMode === launch.mode, 'report mode differs from the current launch');
+    need(binding.mode === 'given-version', 'report mode differs from the current launch');
+  } else if (launch.mode !== undefined && binding.mode !== undefined) {
+    need(binding.mode === launch.mode, 'report mode differs from the current launch');
   }
+}
+
+function checkReportLaunch(report, launch) {
+  let cert;
+  if (typeof report?.certificate === 'string' && report.certificate.startsWith(QA_MARKER + '\n')) {
+    try { cert = reportCertificate(report); } catch {}
+  }
+  checkLaunchBinding(reportLaunchBinding(report, cert), launch);
 }
 
 // A report is published, confirmed and admitted only with the very bytes its pass was closed with.
@@ -179,17 +202,29 @@ export function reportPublicationDigests(report, bytes) {
   return { report: publicationDigest(bytes), certificate: publicationDigest(report.certificate) };
 }
 
-function longestBackticks(value) {
-  return [...value.matchAll(/`+/g)].reduce((longest, run) => Math.max(longest, run[0].length), 0);
-}
-
-function fence(value) {
-  const ticks = '`'.repeat(Math.max(3, 1 + longestBackticks(value)));
-  return `${ticks}\n${value}\n${ticks}`;
-}
-
 function readUtf8(file) {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(file));
+}
+
+const normalizeReason = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
+
+function singleLine(value, maxLength) {
+  const normalized = normalizeReason(value);
+  if (!normalized || normalized.length <= maxLength) return normalized;
+  let out = '';
+  for (const ch of normalized) {
+    if (out.length + ch.length >= maxLength) break;
+    out += ch;
+  }
+  return `${out.trimEnd()}…`;
+}
+
+function russianRecordsCount(count) {
+  const mod100 = count % 100, mod10 = count % 10;
+  if (mod100 >= 11 && mod100 <= 14) return `${count} записей`;
+  if (mod10 === 1) return `${count} запись`;
+  if (mod10 >= 2 && mod10 <= 4) return `${count} записи`;
+  return `${count} записей`;
 }
 
 const AGENT_FOLD = '>>> **Для агента**';
@@ -199,11 +234,24 @@ const QA_VERDICT_LABELS = Object.freeze({
   unverified: 'не завершена',
 });
 
-function qaPublicationSummary(certificate) {
-  need(certificate.startsWith(QA_MARKER + '\n'), 'saved report certificate must start with QA marker');
-  const cert = reportCertificate({ certificate });
+function publicationCertificateRecord({ report, bytes, launch, issue, head, scope }) {
+  need(typeof report?.certificate === 'string' && report.certificate.startsWith(QA_MARKER + '\n'),
+    'saved report certificate must start with QA marker');
+  const cert = reportCertificate(report);
   need(cert !== null && typeof cert === 'object' && !Array.isArray(cert), 'saved report certificate must be a JSON object');
   need(Object.hasOwn(QA_VERDICT_LABELS, cert.verdict), 'saved report certificate verdict must be passed, failed or unverified');
+  need(cert.scope === scope && cert.head === head && (scope === 'project'
+    ? (cert.issue == null || cert.issue === issue) : cert.issue === issue),
+  'saved report certificate names another task or commit');
+  const hashes = reportPublicationDigests(report, bytes);
+  return {
+    cert, hashes, reportLaunch: reportLaunchBinding(report, cert),
+    publication: { issue: cert.issue ?? null, scope: cert.scope, head: cert.head, launchId: launch.id,
+      verdict: cert.verdict, reportSha256: hashes.report, certificateSha256: hashes.certificate },
+  };
+}
+
+function qaPublicationSummary(cert) {
   let passed = 0, failed = 0, unverified = 0;
   if (cert.kind === 'no-behavior') {
     need(cert.items === undefined, 'no-behavior certificate must not carry items');
@@ -222,22 +270,79 @@ function qaPublicationSummary(certificate) {
   return `Проверка тестировщика ${QA_VERDICT_LABELS[cert.verdict]}: пунктов ${total}, прошло ${passed}, не прошло ${failed}, не проверено ${unverified}. От владельца ничего не нужно.`;
 }
 
+function qaProblemSection(cert, reportFile) {
+  if (cert.kind === 'no-behavior') {
+    return cert.verdict !== 'passed' && text(cert.reason)
+      ? `Причина: ${singleLine(cert.reason, MAX_ITEM_REASON_LENGTH)}`
+      : '';
+  }
+  const failedReasons = new Map(), seenBugs = new Set();
+  const failedEntries = cert.items.filter(item => item.outcome === 'failed').map(item => {
+    const reason = item.reason ?? item.actual ?? '';
+    failedReasons.set(item.id, normalizeReason(reason));
+    return { id: item.id, label: 'не прошёл', reason };
+  });
+  const blockingBugs = (Array.isArray(cert.bugs) ? cert.bugs : [])
+    .filter(bug => bug && typeof bug === 'object' && bug.class === 'blocking')
+    .filter(bug => {
+      const full = normalizeReason(bug.summary ?? '');
+      if (failedReasons.has(bug.item) && (!full || failedReasons.get(bug.item) === full)) return false;
+      const key = JSON.stringify([bug.item ?? null, normalizeReason(bug.why ?? ''), full]);
+      if (seenBugs.has(key)) return false;
+      seenBugs.add(key);
+      return true;
+    })
+    .map(bug => {
+      const parts = ['блокирующий баг', singleLine(bug.why, 30), bug.item ? singleLine(bug.item, MAX_ITEM_ID_LENGTH) : ''].filter(Boolean);
+      return { id: bug.id, label: parts.join(', '), reason: bug.summary ?? '' };
+    });
+  const unverifiedEntries = cert.items.filter(item => item.outcome === 'unverified').map(item => ({
+    id: item.id, label: 'не проверен', reason: item.reason ?? item.actual ?? '',
+  }));
+  const problems = [...failedEntries, ...blockingBugs, ...unverifiedEntries];
+  if (!problems.length) return '';
+  const lines = ['Непройденные и непроверенные пункты:'];
+  for (const entry of problems.slice(0, MAX_PROBLEM_ITEMS)) {
+    const id = singleLine(entry.id, MAX_ITEM_ID_LENGTH) || 'без id';
+    const reason = singleLine(entry.reason, MAX_ITEM_REASON_LENGTH) || 'причина не указана';
+    lines.push(`- ${id} (${entry.label}): ${reason}`);
+  }
+  const omitted = problems.length - Math.min(problems.length, MAX_PROBLEM_ITEMS);
+  if (omitted > 0) lines.push(`Ещё ${russianRecordsCount(omitted)} в полном отчёте (${reportFile}).`);
+  return lines.join('\n');
+}
+
 export function formatQaPublication({ root, issue, head, scope, launchId }) {
   const paths = files(root, issue, head, scope);
   const launch = readQaLaunch({ root, issue, head, scope, launchId });
-  const reportText = readUtf8(paths.report);
+  const reportBytes = fs.readFileSync(paths.report);
+  const reportText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(reportBytes);
   const report = JSON.parse(reportText);
   checkReportLaunch(report, launch);
-  requireClosedPass({ root, issue, head, scope }, reportText);
+  requireClosedPass({ root, issue, head, scope }, reportBytes);
   need(typeof report.certificate === 'string', 'saved report lacks its certificate string');
   need(!reportText.includes('\r') && !report.certificate.includes('\r'), 'saved report and certificate must use LF');
-  const summary = qaPublicationSummary(report.certificate);
-  const cert = reportCertificate(report);
-  need(cert.head === head && (scope === 'project' || cert.issue === issue), 'saved report certificate names another task or commit');
+  const { cert, publication } = publicationCertificateRecord({ report, bytes: reportBytes, launch, issue, head, scope });
+  const summary = qaPublicationSummary(cert);
+  const reportFile = path.basename(paths.report);
+  const videoFile = launch.mainVideo ? singleLine(path.basename(launch.mainVideo), MAX_META_VALUE_LENGTH) : null;
+  const problemSection = qaProblemSection(cert, reportFile);
+  const model = singleLine(launch.model, MAX_META_VALUE_LENGTH);
+  const effort = singleLine(launch.effort, MAX_META_VALUE_LENGTH);
   const modelLine = launch.modelConfirmed === false
-    ? `Проверка: выбрано ${launch.model}, усилие ${launch.effort}, не подтверждено.`
-    : `Проверка шла на ${launch.model}, усилие ${launch.effort}.`;
-  return `${summary}\n\n${AGENT_FOLD}\n\n${modelLine}\n\n${fence(reportText)}\n\n${fence(report.certificate)}\n>>>`;
+    ? `Проверка: выбрано ${model}, усилие ${effort}, не подтверждено.`
+    : `Проверка шла на ${model}, усилие ${effort}.`;
+  const filesLine = videoFile
+    ? `Файлы в папке проверки: ${reportFile} (отчёт и сертификат), ${videoFile}.`
+    : `Файлы в папке проверки: ${reportFile} (отчёт и сертификат).`;
+  const machine = [
+    QA_PUBLICATION_MARKER, 'version: 1', ...(publication.issue ? [`issue: ${publication.issue}`] : []),
+    `scope: ${publication.scope}`, `head: ${publication.head}`, `launchId: ${publication.launchId}`,
+    `verdict: ${publication.verdict}`, `reportFile: ${reportFile}`,
+    `reportSha256: ${publication.reportSha256}`, `certificateSha256: ${publication.certificateSha256}`,
+  ].join('\n');
+  const human = problemSection ? `${summary}\n\n${problemSection}` : summary;
+  return `${human}\n\n${AGENT_FOLD}\n\n${modelLine}\n${filesLine}\n\n\`\`\`text\n${machine}\n\`\`\`\n>>>`;
 }
 
 function publicationTurnFile({ root, issue, head, launchId }) {
@@ -402,7 +507,7 @@ export function qaPublicationPrompt({ launch, bodyFile, resultFile }, { codex = 
       ? ['В режиме given-version до чтения файла и записи вызови RetrieveEntities по ключу и по UUID задачи (selectByType.Issue: identifier, url, project, team) и сверь id, identifier, project, team, url с поручением.']
       : []),
     `Прочитай точное тело из ${JSON.stringify(bodyFile)}. Передай его в PostComment (target: {type:"Issue",id:<UUID задачи>}) целиком, сохрани все LF и заборы.`,
-    'До записи прочитай все страницы комментариев и вложения задачи через RetrieveEntities (selectByType.Issue: attachments: true, comments: {limit: 5, offset: ...}). Если ответ сохранён в файл, начни заново с offset: 0 с меньшим limit (вплоть до 1). Сопоставь комментарий по launchId в отчёте и сравни тело целиком.',
+    'До записи прочитай все страницы комментариев и вложения задачи через RetrieveEntities (selectByType.Issue: attachments: true, comments: {limit: 5, offset: ...}). Если ответ сохранён в файл, начни заново с offset: 0 с меньшим limit (вплоть до 1). Сопоставь комментарий по launchId в блоке «Для агента» и сравни тело целиком.',
     'Если найден один точный комментарий, используй его id. Если у запуска другое тело или несколько комментариев, остановись с причиной.',
     ...(video ? [
       `Главное видео: ${JSON.stringify(video)}. Ищи вложение с точным заголовком ${JSON.stringify(title)} в ресурсах этой задачи. Повтор использует то же имя.`,
@@ -447,9 +552,137 @@ export function readFences(body) {
 // Linear stores a code block without its last newline, so a read-back report may lack the one its file ends with.
 const isPublishedReport = (block, sha256) => [block, block + '\n'].some(text => publicationDigest(text) === sha256);
 
-export function verifyQaCommentPublication({ root, issue, commentId, body }) {
+const stripQuote = line => line.replace(/^ {0,3}(?:>[ \t]*)+/u, '');
+const unescapeLine = value => value.replace(/\\([-._])/gu, '$1');
+
+function parseQaPublicationBlock(raw) {
+  const lines = raw.split('\n').map(line => stripQuote(line).trim()).filter(Boolean);
+  if (!lines.length || unescapeLine(lines[0]) !== QA_PUBLICATION_MARKER) return null;
+  const fields = {};
+  for (const line of lines.slice(1)) {
+    const match = /^([A-Za-z][A-Za-z0-9]*)\s*:\s*(.+)$/.exec(line);
+    if (!match) return null;
+    const [, key, value] = match;
+    if (!QA_PUBLICATION_FIELDS.has(key) || Object.hasOwn(fields, key)) return null;
+    fields[key] = unescapeLine(value.trim());
+  }
+  const validIssue = fields.scope === 'project'
+    ? (fields.issue === undefined || QA_KEY.test(fields.issue))
+    : QA_KEY.test(fields.issue ?? '');
+  if (fields.version !== '1' || !validIssue || !['task', 'project'].includes(fields.scope)
+    || !QA_HEAD.test(fields.head ?? '') || !RUN_ID.test(fields.launchId ?? '')
+    || !Object.hasOwn(QA_VERDICT_LABELS, fields.verdict)
+    || !text(fields.reportSha256) || !text(fields.certificateSha256)) {
+    return null;
+  }
+  if (fields.reportFile !== undefined && fields.reportFile !== `${fields.scope}-report.json`) return null;
+  return {
+    version: 1, issue: fields.issue ?? null, scope: fields.scope, head: fields.head, launchId: fields.launchId,
+    verdict: fields.verdict, reportFile: fields.reportFile ?? `${fields.scope}-report.json`,
+    report: fields.reportSha256.toLowerCase(), certificate: fields.certificateSha256.toLowerCase(),
+  };
+}
+
+export function readQaPublicationBlocks(body) {
+  need(typeof body === 'string', 'Linear comment body is required');
+  const lines = body.replace(/\r\n?/gu, '\n').split('\n');
+  const blocks = [];
+  const inFence = new Array(lines.length).fill(false);
+  let open = null;
+  for (let i = 0; i < lines.length; i++) {
+    const fenceLine = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/u.exec(stripQuote(lines[i]));
+    if (!open) {
+      if (fenceLine && (fenceLine[1][0] === '~' || !fenceLine[2].includes('`'))) {
+        open = { char: fenceLine[1][0], length: fenceLine[1].length, start: i };
+        inFence[i] = true;
+      }
+    } else {
+      inFence[i] = true;
+      if (fenceLine && !fenceLine[2].trim() && fenceLine[1][0] === open.char && fenceLine[1].length >= open.length) {
+        const parsed = parseQaPublicationBlock(lines.slice(open.start + 1, i).join('\n'));
+        if (parsed) blocks.push(parsed);
+        open = null;
+      }
+    }
+  }
+  // Fallback when Linear or a client strips code fences around the machine block.
+  for (let i = 0; i < lines.length; i++) {
+    if (inFence[i]) continue;
+    const stripped = unescapeLine(stripQuote(lines[i]).trim());
+    if (stripped !== QA_PUBLICATION_MARKER) continue;
+    const collected = [stripped];
+    let j = i + 1;
+    for (; j < lines.length && !inFence[j]; j++) {
+      if (/^ {0,3}>>>\s*$/u.test(lines[j])) break;
+      const next = stripQuote(lines[j]).trim();
+      if (!next) continue;
+      if (!/^[A-Za-z][A-Za-z0-9]*\s*:\s*.+$/.test(next)) break;
+      collected.push(next);
+    }
+    const parsed = parseQaPublicationBlock(collected.join('\n'));
+    if (parsed) blocks.push(parsed);
+    i = j - 1;
+  }
+  return blocks;
+}
+
+function matchPublicationBlock(block, expected, source) {
+  if (block.issue !== expected.issue || block.scope !== expected.scope) return `Linear publication block names another task or scope`;
+  if (block.head !== expected.head) return 'Linear publication block names another commit';
+  if (block.launchId !== expected.launchId) return `Linear publication block launch id differs from the ${source}`;
+  if (block.verdict !== expected.verdict) return `Linear publication block verdict differs from the ${source}`;
+  if (block.report !== expected.reportSha256) return `Linear report digest differs from the ${source}`;
+  if (block.certificate !== expected.certificateSha256) return `Linear certificate digest differs from the ${source}`;
+  return null;
+}
+
+function verifyPublishedCommentBody(body, { publication, hashes }) {
+  const shortBlocks = readQaPublicationBlocks(body);
+  let shortMismatch = null;
+  for (const block of shortBlocks) {
+    shortMismatch = matchPublicationBlock(block, publication, 'saved report');
+    if (!shortMismatch) return;
+  }
   const blocks = readFences(body);
+  if (blocks.length >= 2) {
+    const reportIndex = blocks.findIndex(block => isPublishedReport(block, hashes.report));
+    if (reportIndex >= 0 && blocks.slice(reportIndex + 1).some(block => publicationDigest(block) === hashes.certificate)) return;
+    if (shortMismatch) throw new Error(shortMismatch);
+    need(reportIndex >= 0, 'Linear report digest differs from the saved report');
+    need(false, 'Linear certificate digest differs from the saved certificate');
+  }
+  if (shortMismatch) throw new Error(shortMismatch);
+  need(false, 'Linear comment must contain a QA publication block or two fences with LF, report then certificate');
+}
+
+export function verifyQaCommentPublication({ root, issue, commentId, body }) {
   let mismatch = 'expected a QA certificate block with a matching publication confirmation';
+  for (const block of readQaPublicationBlocks(body)) {
+    if (block.issue !== issue) continue;
+    let paths, confirmation;
+    try {
+      paths = files(root, issue, block.head, block.scope);
+      confirmation = readOptional(paths.confirmation);
+    } catch { continue; }
+    if (confirmation?.commentId !== commentId) continue;
+    const saved = confirmation.publication;
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)
+      || saved.reportSha256 !== confirmation.report || saved.certificateSha256 !== confirmation.certificate
+      || saved.launchId !== confirmation.launchId) {
+      mismatch = 'publication confirmation lacks verified block metadata';
+      continue;
+    }
+    const diff = matchPublicationBlock(block, saved, 'confirmation');
+    if (diff) { mismatch = diff; continue; }
+    try {
+      const identity = { root, issue, head: block.head, scope: block.scope, launchId: confirmation.launchId };
+      const launch = readLaunch(identity, true);
+      checkLaunchBinding(confirmation.reportLaunch, launch);
+      if (launch.agent) requireConfirmedClaudeVerification(identity, launch, paths.dir, confirmation);
+      return;
+    } catch (error) { mismatch = error.message; }
+  }
+  const blocks = readFences(body);
   for (const [index, certificate] of blocks.entries()) {
     if (!certificate.startsWith(QA_MARKER + '\n')) continue;
     let head, scope, confirmation;
@@ -515,7 +748,7 @@ export function confirmQaPublication(input, budget) {
       const report = JSON.parse(bytes);
       checkReportLaunch(report, launch);
       requireClosedPass(input, bytes);
-      const hashes = reportPublicationDigests(report, bytes);
+      const { hashes, publication, reportLaunch } = publicationCertificateRecord({ report, bytes, launch, issue, head, scope });
       const claudeVerification = launch.agent && requireClaudeVerification(input, launch, paths.dir, hashes.report);
       if (isWorkbenchQa(launch)) {
         const turn = readOptional(publicationTurnFile(input));
@@ -525,12 +758,7 @@ export function confirmQaPublication(input, budget) {
         const result = verifyClaudeQaPassLog(verified.path, turn.agentId, launch, report, false, budget);
         need(!result.reason, result.reason);
       }
-      const blocks = readFences(readUtf8(bodyFile));
-      need(blocks.length >= 2, 'Linear comment must contain two fences with LF, report then certificate');
-      const reportIndex = blocks.findIndex(block => isPublishedReport(block, hashes.report));
-      need(reportIndex >= 0, 'Linear report digest differs from the saved report');
-      need(blocks.slice(reportIndex + 1).some(block => publicationDigest(block) === hashes.certificate),
-        'Linear certificate digest differs from the saved certificate');
+      verifyPublishedCommentBody(readUtf8(bodyFile), { publication, hashes });
       let attachment = null;
       if (launch.mainVideo === null) {
         need(attachmentId === undefined && downloadedFile === undefined, 'no-behavior launch has no main video attachment');
@@ -551,7 +779,7 @@ export function confirmQaPublication(input, budget) {
         if (path.extname(launch.mainVideo) === '.mp4') checkQaVideo(launch.mainVideo);
         attachment = { id: attachmentId, sha256: downloaded.digest };
       }
-      const confirmation = { launchId, commentId, ...hashes, attachment, ...(claudeVerification && { claudeVerification }) };
+      const confirmation = { launchId, commentId, ...hashes, publication, reportLaunch, attachment, ...(claudeVerification && { claudeVerification }) };
       atomicJson(paths.confirmation, confirmation);
       return { file: paths.confirmation, ...confirmation };
     } catch (error) {

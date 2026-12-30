@@ -48,6 +48,8 @@ function smallFixFixture(root, fingerprint) {
   const bodyFile = path.join(root, "qa-comment.md"), downloadedFile = path.join(root, "download.mp4");
   write(path.join(qa.dir, "task-report.json"), report);
   const body = formatQaPublication({ ...qa, launchId: launch.id });
+  const rawReport = fs.readFileSync(path.join(qa.dir, "task-report.json"), "utf8");
+  const legacyBody = `\`\`\`\`\`\n${rawReport}\n\`\`\`\`\`\n\n\`\`\`\n${report.certificate}\n\`\`\``;
   write(bodyFile, body);
   writeFixtureVideo(qa.mainVideo);
   fs.copyFileSync(qa.mainVideo, downloadedFile);
@@ -64,7 +66,7 @@ function smallFixFixture(root, fingerprint) {
   const sourceComments = protectedComment("source.json");
   const refresh = (value = body, id = commentId) => ownerComments(sourceComments, [{ id, body: value }]);
   const confirm = () => confirmQaPublication({ ...qa, launchId: launch.id, commentId, bodyFile, attachmentId: "fixture-video", downloadedFile });
-  return { permission, body, sourceComments, fields, approval, commentId, refresh, confirm };
+  return { permission, body, legacyBody, sourceComments, fields, approval, commentId, refresh, confirm };
 }
 
 test("owner and QA source reads reject worker grants, symlinks, shared inodes and unregistered roots before parsing", t => {
@@ -156,7 +158,7 @@ test("small fix start binds the latest approval to permission, risk and the conf
   const root = path.join(scratch, "delivery");
   fs.mkdirSync(root);
   const fingerprint = "b".repeat(64);
-  const { permission, body, sourceComments, fields, approval, commentId, refresh, confirm } = smallFixFixture(root, fingerprint);
+  const { permission, body, legacyBody, sourceComments, fields, approval, commentId, refresh, confirm } = smallFixFixture(root, fingerprint);
   const config = path.join(root, "config.json"), comments = protectedComment("comments.json");
   const writeConfig = value => write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" },
     orchestration: { smallFixes: value === undefined ? {} : { permission: value } } });
@@ -186,20 +188,18 @@ test("small fix start binds the latest approval to permission, risk and the conf
   assert.throws(() => check(), /Источник.*QA certificate/u);
   refresh("```\nmono-review round receipt\n```");
   assert.throws(() => check(), /Источник.*QA certificate/u);
-  refresh(body.replace("Fixture report", "Changed report"));
+  const tamperHex = (text, key) => text.replace(new RegExp(`^(${key}: )([a-f0-9])`, "m"), (_, p, c) => `${p}${c === "a" ? "b" : "a"}`);
+  refresh(tamperHex(body, "reportSha256"));
   assert.throws(() => check(), /Linear report digest differs/u);
-  const certificateOffset = body.lastIndexOf("mono-qa certificate");
-  refresh(body.slice(0, certificateOffset) + body.slice(certificateOffset).replace("ready", "changed"));
+  refresh(tamperHex(body, "certificateSha256"));
   assert.throws(() => check(), /Linear certificate digest differs/u);
   assert.equal(check('standard', approval, [owner]).approval, owner.id);
   refresh("Новая вводная\n\n" + body + "\n\n```text\nПояснение изменилось.\n```");
   assert.equal(check().approval, approval.id);
-  const foldMarker = "\n\n>>> **Для агента**\n\n";
-  const legacyFencesStart = body.indexOf(foldMarker);
-  assert.ok(legacyFencesStart > 0 && body.endsWith("\n>>>"), "expected folded QA publication body");
-  const legacyBody = body.slice(legacyFencesStart + foldMarker.length, -"\n>>>".length);
   refresh(legacyBody);
   assert.equal(check().approval, approval.id);
+  refresh(legacyBody.replace("Fixture report", "Changed report"));
+  assert.throws(() => check(), /Linear report digest differs/u);
   const stop = { ...approval, id: "stop", createdAt: "2026-12-02T11:00:00.000Z", body: "Решение владельца: остановить." };
   assert.throws(() => check("standard", approval, [stop]), /latest decision \(comment stop\)/u);
   const revoked = { ...stop, body: "mono-issue-only marker\nApproval: superseded" };
@@ -1253,10 +1253,10 @@ test("installed command workflow on scratch: refusals, dispatch, sessions, round
     assert.match(run(process.execPath, [command, ...laneOptions.slice(0, -2), ...smallOwner, ...smallSource]).stderr,
       /orchestration\.smallFixes\.permission/u);
     atomicJson(laneConfigFile, smallConfig);
-    small.refresh(small.body.replace("Fixture report", "Updated report"));
+    const tamperHex = (text, key) => text.replace(new RegExp(`^(${key}: )([a-f0-9])`, "m"), (_, p, c) => `${p}${c === "a" ? "b" : "a"}`);
+    small.refresh(tamperHex(small.body, "reportSha256"));
     assert.match(retrySmall(...smallSource), /Linear report digest differs/u);
-    const certificate = small.body.lastIndexOf("mono-qa certificate");
-    small.refresh(small.body.slice(0, certificate) + small.body.slice(certificate).replace("ready", "updated"));
+    small.refresh(tamperHex(small.body, "certificateSha256"));
     assert.match(retrySmall(...smallSource), /Linear certificate digest differs/u);
     small.refresh(small.body + "\n\nОбновлено пояснение.");
     assert.match(retrySmall(...smallSource), /Issue already registered|stale dispatch attempt|duplicate dispatch/u);
