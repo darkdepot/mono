@@ -7,7 +7,7 @@ import { readGateConfig } from './settings.mjs';
 export { qaDeliveryState } from './qa-gate.mjs';
 import path from "node:path";
 import { atomicJson, canonical, readJson, identity, IDENTITY_FIELDS, isMain, flags, deliveryConfig } from "./runtime.mjs";
-import { waitForRound } from "./review-rounds.mjs";
+import { admissionFor, environmentRetryAt, readLedger, waitForRound } from "./review-rounds.mjs";
 import { elapsed } from "./timing.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
@@ -227,6 +227,19 @@ export function publishPhase(report, output, root) {
   atomicJson(output, published);
   return published;
 }
+export function waitRoundWaitingLine(roundFile, { nowMs = Date.now(), startMs = fs.statSync(roundFile).mtimeMs } = {}) {
+  let retryAtMs = null;
+  try {
+    const round = readJson(roundFile);
+    const request = round?.request;
+    const admitted = typeof request?.root === "string" && round?.issue && round?.attempt && request?.collectionId
+      ? admissionFor(readLedger(request.root, round.issue, round.attempt), request.collectionId)
+      : null;
+    if (!admitted) retryAtMs = environmentRetryAt(request, { nowMs });
+  } catch { /* waitForRound validates and reports malformed requests */ }
+  const retry = retryAtMs !== null && nowMs < retryAtMs ? `, повтор после ${new Date(retryAtMs).toISOString()}` : "";
+  return `delivery-state wait-round: waiting; ${elapsed(startMs, nowMs)}${retry}`;
+}
 if (isMain(import.meta.url)) {
   try {
     const [command, ...rest] = process.argv.slice(2); const args = flags(rest);
@@ -246,7 +259,7 @@ if (isMain(import.meta.url)) {
       console.log("delivery-state capture-criteria: pass");
     } else if (command === "wait-round") {
       const start = fs.statSync(args.request).mtimeMs;
-      console.error(`delivery-state wait-round: waiting; ${elapsed(start, Date.now())}`);
+      console.error(waitRoundWaitingLine(args.request, { startMs: start }));
       const result = await waitForRound(args.request);
       console.log(JSON.stringify(result));
       if (result.status !== "done") throw new Error(`review round ${result.status}: ${result.reason ?? "see the collector log"}`);

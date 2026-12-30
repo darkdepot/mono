@@ -1092,7 +1092,7 @@ test('MONO-1430: open and launch-claude keep an unpublished passed pass intact w
   assert.match(blockedOpen.stderr, /готовая проверка/);
   assert.doesNotMatch(blockedOpen.stderr, /Слиянию публикация не нужна/i);
   assert.ok(blockedOpen.stderr.includes(`publication-body`) && blockedOpen.stderr.includes(`--launch-id ${sopen.launch.id}`), blockedOpen.stderr);
-  assert.match(blockedOpen.stderr, /--replace/);
+  assert.match(blockedOpen.stderr, /Повторите исходную команду с --replace/u);
   assert.deepEqual(snapshotDir(), before);
   const pubBody = spawnSync(process.execPath, [new URL('./orchestrator/qa.mjs', import.meta.url).pathname,
     'publication-body', '--root', sf.root, '--issue', sf.issue, '--head', sf.head, '--launch-id', sopen.launch.id],

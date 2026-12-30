@@ -213,15 +213,20 @@ test('command arguments reach a script with the real folder name', t => {
 });
 
 test('installed resolve.mjs files find the release on a clean, an old and a moved home', t => {
-  for (const [name, prepare, expected] of [LAYOUTS[0], LAYOUTS[1], LAYOUTS[3], LAYOUTS[4], LAYOUTS[9], LAYOUTS[11]]) {
-    const home = makeHome(t);
+  const homes = [
+    ...([LAYOUTS[0], LAYOUTS[1], LAYOUTS[3], LAYOUTS[4], LAYOUTS[9], LAYOUTS[11]].map(layout => [layout, () => makeHome(t)])),
+    // MONO-1437: a checkout (and its temp home) living inside ~/.mono must not break the moved-home pointer.
+    [LAYOUTS[4], () => { const dir = path.join(makeHome(t), NEW, 'repo', 'home'); fs.mkdirSync(dir, { recursive: true }); return dir; }],
+  ];
+  for (const [[name, prepare, expected], createHome] of homes) {
+    const home = createHome();
     prepare(home);
     const pack = path.join(home, expected, 'releases', 'a'.repeat(40)), claude = path.join(home, '.claude'), codex = path.join(home, '.codex');
     for (const dir of [claude, codex, path.join(home, '.gemini/config'), path.join(pack, 'skills/ship')]) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(pack, 'VERSION'), '1.0.0\n');
     fs.writeFileSync(path.join(pack, 'skills/ship/SKILL.md'), '# ship\n');
     // After a move the pointer still names the old path.
-    const pointer = expected === NEW && fs.existsSync(path.join(home, OLD)) ? pack.replace(`/${NEW}/`, `/${OLD}/`) : pack;
+    const pointer = expected === NEW && fs.existsSync(path.join(home, OLD)) ? path.join(home, OLD, 'releases', 'a'.repeat(40)) : pack;
     atomicJson(path.join(home, expected, 'releases/current.json'), { schema: 1, sequence: 1, version: '1.0.0', tag: 'v1.0.0', commit: 'a'.repeat(40), packRoot: pointer });
     const scripts = [
       [installClaudeStableEntry({ home, profileDir: claude }).resolverScript, '--host', 'claude'],
