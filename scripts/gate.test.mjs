@@ -3733,7 +3733,6 @@ test('MONO-1424: deadline progression, invalid/future timestamps, recordedAt at 
   const { resolveModelRoutes } = await import('./runtime.mjs');
   const { sha256File } = await import('./orchestrator/command-state.mjs');
   const rounds = await import('./review-rounds.mjs');
-  const { collectOnce } = await import('./orchestrator/collector.mjs');
 
   const t0 = Date.UTC(2026, 10, 10, 10, 0, 0);
   const iso = ms => new Date(ms).toISOString();
