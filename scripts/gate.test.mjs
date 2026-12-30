@@ -510,7 +510,7 @@ test("preflight accepts only a v3 receipt with an accepted review, exact head/ba
     [{ review: { outcome: 'not-reviewed', round: null, reason: 'role failed (1); no response admitted', repeated: true, streakWork: ['CLI login', 'malformed or incomplete reviewer answer'] } },
       /^blocked: not-reviewed twice in a row on this head \(review: CLI login, malformed or incomplete reviewer answer\); check the login of the failed review role, then fix it \(a code fix is a new head\) or resume the worker with reviewRetry, without a task change: role failed/],
     [{ review: { outcome: 'not-reviewed', round: null, reason: 'role failed (timeout)', repeated: true, cause: 'environment', causes: ['timeout', 'host-slept'] } },
-      /^blocked: not-reviewed twice in a row on this head \(environment: timeout, host-slept\); restore the environment \(host awake, load down, network, CLI login; an overloaded model or a rate limit: wait 1, 5, 15 minutes\) and resume the worker with reviewRetry, without a task change: role failed \(timeout\)$/],
+      /^not-reviewed: role failed \(timeout\); no round spent, request this head once more$/],
     [{ review: { outcome: 'refused', round: null, reason: 'review round limit reached (2 strict rounds + 1 recheck)' } }, /^review round limit reached \(2 strict rounds \+ 1 recheck\)$/],
     [{ verification: { exitCode: 1, sandbox: { mode: "workspace-write", probed: true } } }, /^verification failed/],
     [{ verification: { exitCode: null } }, /^worker verification missing on this head/],
@@ -788,9 +788,8 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const offline = commit('export const offline = 0;\n');
         receipt = await round(at(offline), 1, /fail: not-reviewed: .*no round spent, request this head once more/);
         assert.deepEqual([receipt.review.spent, receipt.review.record], [false, null]);
-        await round(at(offline, 2), 1, /fail: blocked: not-reviewed twice in a row on this head/);
-        const blocked = call(at(offline, 3)); assert.equal(blocked.status, 1); assert.match(blocked.stdout, /fail: blocked: not-reviewed twice in a row/);
-        assert.match(blocked.stdout, /environment: login/, 'a logged-out Claude is an environmental login cause');
+        await round(at(offline, 2), 1, /fail: not-reviewed: .*no round spent, request this head once more/);
+        const retryable = call(at(offline, 3)); assert.equal(retryable.status, 2, 'environment streak still publishes next round request for collector cooldown');
         setReview(bin, { loggedOut: null, findings: [], verdict: closing });
         const second = commit('export const two = 2;\n');
         // A bot remark from the draft PR, fixed on this head: it enters the round and is signed with the receipt.
@@ -917,9 +916,9 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         for (const side of ['start', 'end']) assert.ok(Number.isFinite(receipt.review.host[side].load1) && receipt.review.host[side].cpus > 0, `host load at the ${side} of the round`);
         assert.equal(typeof receipt.review.host.slept, 'boolean');
         const contractDigest = receipt.review.contractDigest;
-        receipt = await round(at(offline, 2), 1, /fail: blocked: not-reviewed twice in a row on this head \(environment: network\); restore the environment .*resume the worker with reviewRetry, without a task change/);
+        receipt = await round(at(offline, 2), 1, /fail: not-reviewed: .*Could not resolve host.*no round spent, request this head once more/);
         assert.equal(receipt.review.cause, 'environment');
-        const parked = call(at(offline, 3)); assert.equal(parked.status, 1); assert.match(parked.stdout, /fail: blocked: not-reviewed twice in a row on this head \(environment: network\).*reviewRetry/);
+        const nextPub = call(at(offline, 3)); assert.equal(nextPub.status, 2, 'environment streak publishes 3rd round request without blocking in gate');
         // The orchestrator restored the network and resumed the worker with reviewRetry: the next collection on the same head runs a round.
         setReview(bin, { failRole: null });
         recordReviewRetry(attempt);
@@ -3574,4 +3573,288 @@ test('MONO-1102: host verification runs in parallel with review on non-Mono host
   assert.ok(Math.max(hostStart, revStart) < Math.min(hostEnd, revEnd),
     `host (${hostStart}-${hostEnd}) and review (${revStart}-${revEnd}) must overlap concurrently`);
   assert.match(passResult.reason, /review clean \(round 1 of 1\) and host verification verified on head/);
+});
+
+test('MONO-1424: end-to-end environment retry via real gate.mjs publishRequest and collector cooldown before admission', async t => {
+  const { resolveModelRoutes } = await import('./runtime.mjs');
+  const { sha256File, recordReviewRetry } = await import('./orchestrator/command-state.mjs');
+  const rounds = await import('./review-rounds.mjs');
+  const { collectOnce } = await import('./orchestrator/collector.mjs');
+  assert.equal(typeof rounds.environmentRetryDeadline, 'function', 'environmentRetryDeadline must be exported from review-rounds.mjs');
+  assert.equal(typeof rounds.environmentRetryAt, 'function', 'environmentRetryAt must be exported from review-rounds.mjs');
+
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1424-e2e-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
+  const pack = fixturePack();
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'control'), evidence = path.join(scratch, 'evidence'), bin = path.join(scratch, 'bin');
+  for (const dir of [repo, root, evidence, path.join(root, 'reports')]) fs.mkdirSync(dir, { recursive: true });
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const v = 0;\n');
+  git('add', '.'); git(...author, 'commit', '-q', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  git('switch', '-qc', 'mono/mayak-1424');
+  const commit = text => { fs.appendFileSync(path.join(repo, 'app.mjs'), text); git('add', 'app.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
+  const h1 = commit('export const a = 1;\n');
+
+  const modelRoutes = resolveModelRoutes(repo, base, 'worker-default', { packRoot: pack, skillsRoot: pack });
+  const verification = { command: process.execPath, args: ['-e', 'process.exit(0)'] };
+  const oldPath = process.env.PATH;
+  installReviewClis(bin, { packRoot: pack, failRole: 'network', findings: [], verdict: reviewVerdict() });
+  process.env.PATH = `${bin}:${oldPath}`;
+  t.after(() => { process.env.PATH = oldPath; });
+  const gateScript = path.join(pack, 'scripts/gate.mjs');
+  const workersFile = path.join(root, 'workers.json');
+  const setupIssue = (issue, tip) => {
+    const pinsDir = path.join(root, `dispatch/${issue}-a1`);
+    fs.mkdirSync(path.join(pinsDir, 'snapshot'), { recursive: true });
+    fs.writeFileSync(path.join(pinsDir, `snapshot/issue-${issue}.md`), `# ${issue}\n\nAuto retry.\n`);
+    const pinsFile = path.join(pinsDir, 'pins.json');
+    const pins = {
+      product: 'mayak-fixture', root, worktree: repo, branch: 'mono/mayak-1424', base, baseRef: 'main',
+      packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
+      evidenceRoot: evidence, risk: 'standard', critical: null, modelRoutes, shipRepo: 'owner/mayak',
+      verification, workerWritableRoots: [repo],
+    };
+    atomicJson(pinsFile, pins);
+    const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+    const workers = fs.existsSync(workersFile) ? JSON.parse(fs.readFileSync(workersFile, 'utf8')) : {};
+    workers[issue] = {
+      issue, attempt: 1, stage: 'mono-deliver', worktree: repo, branch: pins.branch,
+      packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
+      workerWritableRoots: [repo], pins: binding, pinsVersion: 0,
+    };
+    atomicJson(workersFile, workers);
+    atomicJson(path.join(root, `reports/${issue}-mono-deliver.json`), {
+      issue, stage: 'mono-deliver', attempt: 1, sequence: 1, phase: 'code', kind: 'phase',
+      head: tip, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
+      phase_result: 'in-progress', capsule: { phase: 'code', head: tip, decisions: [], writable_roots: [repo] },
+    });
+    const roundFile = path.join(root, 'reports', rounds.roundRequestName(issue, 1));
+    const reqFor = (sha, n) => ({
+      product: pins.product, collectionId: `preflight-collect:${sha}:${n}`, root, worktree: repo, head: sha,
+      packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
+      baseRef: 'main', evidenceRoot: evidence, verification, risk: 'standard', critical: null,
+      modelRoutes, workerWritableRoots: [repo], pins: binding, collect: false,
+      workerVerification: { head: sha, exitCode: 0 },
+    });
+    const callGate = req => {
+      const file = path.join(scratch, `${issue}-${req.collectionId.replace(/[^a-z0-9]+/gi, '-')}.json`);
+      atomicJson(file, req);
+      return spawnSync(process.execPath, [gateScript, 'preflight', '--request', file], { encoding: 'utf8', env: process.env });
+    };
+    const publishViaGate = req => {
+      const res = callGate(req);
+      assert.equal(res.status, 2, `expected exit 2 publishRequest: ${res.stdout}${res.stderr}`);
+      const parsed = JSON.parse(res.stdout.trim().split('\n').at(-1));
+      assert.ok(parsed.publishRequest, 'gate must return publishRequest');
+      atomicJson(roundFile, { issue, attempt: 1, request: parsed.publishRequest });
+      return parsed.publishRequest;
+    };
+    return { pinsDir, opts: { root, issue, attempt: 1 }, reqFor, callGate, publishViaGate, ledger: () => rounds.readLedger(root, issue, 1) };
+  };
+
+  // 1. Two environment failures -> 3rd publishRequest -> held without ledger entry -> runs at 5m -> clean round 1.
+  const a1 = setupIssue('MAYAK-1424', h1);
+  a1.publishViaGate(a1.reqFor(h1, 1));
+  await collectOnce(a1.opts);
+  assert.match(a1.ledger()[0].result.gate, /^gate preflight: fail: not-reviewed:/);
+  a1.publishViaGate(a1.reqFor(h1, 2));
+  await collectOnce(a1.opts);
+  const res2 = a1.ledger()[1].result;
+  assert.match(res2.gate, /^gate preflight: fail: not-reviewed:.*no round spent, request this head once more/);
+  const t2 = Date.parse(JSON.parse(fs.readFileSync(res2.receipt, 'utf8')).receipt.recordedAt);
+
+  setReview(bin, { failRole: null, findings: [], verdict: reviewVerdict() });
+  a1.publishViaGate(a1.reqFor(h1, 3));
+  const callsBeforeWait = reviewCalls(bin).length;
+  await collectOnce(a1.opts, { now: () => t2 + 4 * 60_000 });
+  assert.equal(a1.ledger().length, 2, 'held request must not create a ledger admission');
+  assert.equal(reviewCalls(bin).length, callsBeforeWait, 'reviewer must not run before cooldown');
+
+  await collectOnce(a1.opts, { now: () => t2 + 5 * 60_000 });
+  assert.equal(a1.ledger().length, 3);
+  assert.match(a1.ledger()[2].result.gate, /^gate preflight: pass: review clean \(round 1 of 1\)/);
+  const cleanReceipt = JSON.parse(fs.readFileSync(a1.ledger()[2].result.receipt, 'utf8')).receipt;
+  assert.deepEqual([cleanReceipt.review.outcome, cleanReceipt.review.spent, cleanReceipt.review.round], ['clean', true, 1]);
+  const confirmed = a1.callGate(a1.reqFor(h1, 3));
+  assert.equal(confirmed.status, 0, confirmed.stdout + confirmed.stderr);
+  assert.match(confirmed.stdout, /^gate preflight: pass: review clean \(round 1 of 1\)/);
+
+  // 2. reviewRetry during cooldown unblocks immediately (nothing in-flight in the ledger).
+  setReview(bin, { failRole: 'network' });
+  const h2 = commit('export const b = 2;\n');
+  const a2 = setupIssue('MAYAK-1425', h2);
+  a2.publishViaGate(a2.reqFor(h2, 1)); await collectOnce(a2.opts);
+  a2.publishViaGate(a2.reqFor(h2, 2)); await collectOnce(a2.opts);
+  const h2T2 = Date.parse(JSON.parse(fs.readFileSync(a2.ledger()[1].result.receipt, 'utf8')).receipt.recordedAt);
+  setReview(bin, { failRole: null, findings: [], verdict: reviewVerdict() });
+  a2.publishViaGate(a2.reqFor(h2, 3));
+  await collectOnce(a2.opts, { now: () => h2T2 + 60_000 });
+  assert.equal(a2.ledger().length, 2, 'held before reviewRetry');
+  recordReviewRetry(a2.pinsDir);
+  await collectOnce(a2.opts, { now: () => Date.now() + 1_000 });
+  assert.equal(a2.ledger().length, 3, 'reviewRetry unblocks cooldown immediately');
+  assert.match(a2.ledger()[2].result.gate, /^gate preflight: pass: review clean \(round 1 of 1\)/);
+
+  // 3. New commit during cooldown replaces the held request and runs immediately without waiting.
+  setReview(bin, { failRole: 'network' });
+  const h3 = commit('export const c = 3;\n');
+  const a3 = setupIssue('MAYAK-1426', h3);
+  a3.publishViaGate(a3.reqFor(h3, 1)); await collectOnce(a3.opts);
+  a3.publishViaGate(a3.reqFor(h3, 2)); await collectOnce(a3.opts);
+  const h3T2 = Date.parse(JSON.parse(fs.readFileSync(a3.ledger()[1].result.receipt, 'utf8')).receipt.recordedAt);
+  a3.publishViaGate(a3.reqFor(h3, 3));
+  await collectOnce(a3.opts, { now: () => h3T2 + 60_000 });
+  assert.equal(a3.ledger().length, 2, 'h3 held before cooldown');
+  setReview(bin, { failRole: null, findings: [], verdict: reviewVerdict() });
+  const h4 = commit('export const d = 4;\n');
+  a3.publishViaGate(a3.reqFor(h4, 1));
+  await collectOnce(a3.opts, { now: () => h3T2 + 61_000 });
+  assert.equal(a3.ledger().length, 3, 'new commit bypasses prior head cooldown immediately');
+  assert.match(a3.ledger()[2].result.gate, /^gate preflight: pass: review clean \(round 1 of 1\)/);
+
+  // 4. Work cause and mixed (environment + review) stay blocked in gate.mjs as in 0.104.0.
+  setReview(bin, { failRole: 'network' });
+  const hMix = commit('export const m = 5;\n');
+  const aMix = setupIssue('MAYAK-1427', hMix);
+  aMix.publishViaGate(aMix.reqFor(hMix, 1)); await collectOnce(aMix.opts);
+  setReview(bin, { failRole: 'malformed' });
+  aMix.publishViaGate(aMix.reqFor(hMix, 2)); await collectOnce(aMix.opts);
+  assert.match(aMix.ledger()[1].result.gate, /^gate preflight: fail: blocked: not-reviewed twice in a row on this head \(review:/);
+  const blockedMix = aMix.callGate(aMix.reqFor(hMix, 3));
+  assert.equal(blockedMix.status, 1);
+  assert.match(blockedMix.stdout, /^gate preflight: fail: blocked: not-reviewed twice in a row on this head \(review:/);
+});
+
+test('MONO-1424: deadline progression, invalid/future timestamps, recordedAt at completion, and wait-round excludes 60m cooldown from 1800s budget', async t => {
+  const { resolveModelRoutes } = await import('./runtime.mjs');
+  const { sha256File } = await import('./orchestrator/command-state.mjs');
+  const rounds = await import('./review-rounds.mjs');
+  const { collectOnce } = await import('./orchestrator/collector.mjs');
+
+  const t0 = Date.UTC(2026, 10, 10, 10, 0, 0);
+  const iso = ms => new Date(ms).toISOString();
+
+  // 1. Escalating cooldown (5, 15, 60, 60 min) and fail-open on missing, corrupted, or future lastFailedAt.
+  assert.equal(rounds.environmentRetryDeadline(1, iso(t0), t0 + 1000), null);
+  assert.equal(rounds.environmentRetryDeadline(2, iso(t0), t0 + 1000), t0 + 5 * 60_000);
+  assert.equal(rounds.environmentRetryDeadline(3, iso(t0), t0 + 1000), t0 + 15 * 60_000);
+  assert.equal(rounds.environmentRetryDeadline(4, iso(t0), t0 + 1000), t0 + 60 * 60_000);
+  assert.equal(rounds.environmentRetryDeadline(5, iso(t0), t0 + 1000), t0 + 60 * 60_000);
+  assert.equal(rounds.environmentRetryDeadline(2, null, t0), null, 'missing timestamp -> elapsed');
+  assert.equal(rounds.environmentRetryDeadline(2, 'not-a-date', t0), null, 'corrupted timestamp -> elapsed');
+  assert.equal(rounds.environmentRetryDeadline(2, iso(t0 + 60_000), t0), null, 'future timestamp -> elapsed');
+
+  // 2. Fixture for wait-round (evidenceLimitSec 1800 + 60m cooldown), future/corrupted receipts, and recordedAt at completion.
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1424-wait-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  registerFixtureCatalog(scratch, { t });
+  const pack = fixturePack();
+  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'control'), evidence = path.join(scratch, 'evidence');
+  for (const dir of [repo, root, evidence, path.join(root, 'reports'), path.join(evidence, 'history')]) fs.mkdirSync(dir, { recursive: true });
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  git('init', '-q', '-b', 'main');
+  fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.agents/mono.config.json'), JSON.stringify({ orchestration: { delivery: { evidenceLimitSec: 1800 } } }, null, 2));
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const x = 0;\n');
+  git('add', '.'); git(...author, 'commit', '-q', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  git('switch', '-qc', 'mono/parus-1424');
+  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const x = 1;\n');
+  git('add', '.'); git(...author, 'commit', '-q', '-m', 'change');
+  const tip = git('rev-parse', 'HEAD');
+
+  const modelRoutes = resolveModelRoutes(repo, base, 'worker-default', { packRoot: pack, skillsRoot: pack });
+  const verification = { command: process.execPath, args: ['-e', 'process.exit(0)'] };
+  const pinsDir = path.join(root, 'dispatch/PARUS-1424-a1');
+  fs.mkdirSync(path.join(pinsDir, 'snapshot'), { recursive: true });
+  const contractText = '# PARUS-1424\n\nWait budget test.\n';
+  fs.writeFileSync(path.join(pinsDir, 'snapshot/issue-PARUS-1424.md'), contractText);
+  const contractDigest = digest(contractText);
+  const pinsFile = path.join(pinsDir, 'pins.json');
+  const pins = {
+    product: 'parus-fixture', root, worktree: repo, branch: 'mono/parus-1424', base, baseRef: 'main',
+    packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
+    evidenceRoot: evidence, risk: 'standard', critical: null, modelRoutes, shipRepo: 'owner/parus',
+    verification, workerWritableRoots: [repo],
+  };
+  atomicJson(pinsFile, pins);
+  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+  atomicJson(path.join(root, 'workers.json'), {
+    'PARUS-1424': {
+      issue: 'PARUS-1424', attempt: 1, stage: 'mono-deliver', worktree: repo, branch: pins.branch,
+      packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
+      workerWritableRoots: [repo], pins: binding, pinsVersion: 0,
+    },
+  });
+  const req5 = {
+    product: pins.product, collectionId: `preflight-collect:${tip}:5`, root, worktree: repo, head: tip,
+    packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
+    baseRef: 'main', evidenceRoot: evidence, verification, risk: 'standard', critical: null,
+    modelRoutes, workerWritableRoots: [repo], pins: binding, collect: false,
+    workerVerification: { head: tip, exitCode: 0 },
+  };
+  const writeEnvReceipt = (idx, recordedAt) => {
+    const runId = `00000000-0000-4000-8000-00000000000${idx}`;
+    atomicJson(path.join(evidence, 'history', `${runId}.json`), {
+      receipt: {
+        producer: REVIEW_PRODUCER, recordedAt, runId, product: pins.product,
+        collectionId: `preflight-collect:${tip}:${idx}`, head: tip, base, root, worktree: repo,
+        evidenceRoot: evidence, packRoot: pack, skillsRoot: pack, risk: 'standard', critical: null,
+        modelRoutes, workerWritableRoots: [repo], pins: binding, verification: { ...verification, exitCode: null },
+        workerVerification: { head: tip, exitCode: 0 }, consistency: { passed: true, error: null },
+        review: { outcome: 'not-reviewed', spent: false, round: null, repeated: idx > 1, cause: 'environment',
+          streakCause: 'environment', contractDigest, reason: 'overloaded',
+          failures: [{ head: tip, round: 1, role: 'code-review', attempt: 1, cause: 'capacity', reason: 'overloaded' }] },
+      },
+    });
+  };
+  for (let i = 1; i <= 4; i++) writeEnvReceipt(i, iso(t0 - (4 - i) * 60_000));
+
+  // waitForRound with evidenceLimitSec=1800 and 60m cooldown (t0 -> t0+3600s): must not time out during 60m pause or first 29m59s after it.
+  const roundFile = path.join(root, 'reports', rounds.roundRequestName('PARUS-1424', 1));
+  atomicJson(roundFile, { issue: 'PARUS-1424', attempt: 1, request: req5 });
+  const mtimeSec = (t0 + 1000) / 1000;
+  fs.utimesSync(roundFile, mtimeSec, mtimeSec);
+  let waitNow = t0 + 1801_000; // past 1800s from request start, still inside 60m cooldown
+  const ticks = [t0 + 1801_000, t0 + 3600_000, t0 + 3600_000 + 1799_000, t0 + 3600_000 + 1800_000];
+  let idx = 0;
+  await assert.rejects(
+    rounds.waitForRound(roundFile, 1, {
+      now: () => waitNow,
+      sleep: async () => { idx += 1; waitNow = ticks[Math.min(idx, ticks.length - 1)]; },
+      journal: () => [],
+      collectorAlive: () => true,
+    }),
+    /timed-out: wait-round exceeded 1800s/,
+  );
+  assert.equal(idx, 3, 'wait-round must wait full 60m cooldown plus full 1800s budget before timing out');
+
+  // Corrupted or future recordedAt in receipts treats cooldown as elapsed in environmentRetryAt.
+  writeEnvReceipt(4, 'corrupted-timestamp');
+  assert.equal(rounds.environmentRetryAt(req5, { nowMs: t0 + 1000 }), null, 'corrupted receipt recordedAt -> elapsed');
+  writeEnvReceipt(4, iso(t0 + 10 * 60_000));
+  assert.equal(rounds.environmentRetryAt(req5, { nowMs: t0 + 1000 }), null, 'future receipt recordedAt -> elapsed');
+
+  // recordedAt on a newly written receipt reflects review completion, not collection start.
+  const req6 = { ...req5, collectionId: `preflight-collect:${tip}:6`, collect: true };
+  const adm6 = rounds.admitRound(root, 'PARUS-1424', 1, { ...req6, collect: false });
+  let finishedAt = 0;
+  try {
+    await verifyPreflight(req6, null, false, {
+      runReviewRound: async () => {
+        await new Promise(resolve => setTimeout(resolve, 60));
+        finishedAt = Date.now();
+        return { outcome: 'clean', findings: [], failures: [], unreviewedFiles: [], costs: [] };
+      },
+    });
+  } finally {
+    rounds.recordResult(root, 'PARUS-1424', 1, adm6, { status: 'done' });
+  }
+  const writtenReceipt = JSON.parse(fs.readFileSync(path.join(evidence, `${tip}.json`), 'utf8')).receipt;
+  assert.ok(Date.parse(writtenReceipt.recordedAt) >= finishedAt, 'receipt recordedAt must reflect review completion, not start');
 });

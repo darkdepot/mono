@@ -2172,6 +2172,68 @@ function hasOpenSleep(events, to) {
   return asleep;
 }
 
+const ENV_RETRY_DELAY_MINUTES = [5, 15, 60];
+export function environmentRetryDeadline(count, lastFailedAt, nowMs = Date.now()) {
+  if (!Number.isInteger(count) || count < 2) return null;
+  const lastMs = typeof lastFailedAt === "number" ? lastFailedAt : Date.parse(lastFailedAt ?? "");
+  if (!Number.isFinite(lastMs) || !Number.isFinite(nowMs) || lastMs > nowMs) return null;
+  const delayMin = ENV_RETRY_DELAY_MINUTES[Math.min(count - 2, ENV_RETRY_DELAY_MINUTES.length - 1)];
+  return lastMs + delayMin * 60_000;
+}
+
+const readOptionalArray = file => {
+  try { const value = readJson(file); return Array.isArray(value) ? value : []; }
+  catch { return []; }
+};
+
+// Single cooldown source for collector and wait-round: counts the trailing all-environment
+// not-reviewed streak for this head/contract (after any reviewRetry) and returns its retry
+// deadline in ms, or null when no cooldown applies (or when timestamps are missing/corrupted/future).
+export function environmentRetryAt(request, { nowMs = Date.now(), pinsFile = request?.pins?.file, evidenceRoot = request?.evidenceRoot } = {}) {
+  if (typeof pinsFile !== "string" || !pinsFile || typeof evidenceRoot !== "string" || !evidenceRoot ||
+      !/^[a-f0-9]{40}$/.test(request?.head ?? "")) return null;
+  const resolvedPins = currentName(pinsFile), pinsDir = path.dirname(resolvedPins);
+  const issue = issueOf(resolvedPins);
+  if (!issue) return null;
+  const pins = readOptionalJson(resolvedPins);
+  const snapshotDir = pins?.fullSnapshot?.directory ?? path.join(pinsDir, "snapshot");
+  let contract;
+  try { contract = fs.readFileSync(path.join(snapshotDir, `issue-${issue}.md`), "utf8"); } catch { return null; }
+  for (const change of readOptionalArray(path.join(pinsDir, "task-changes.json"))) {
+    if (change && change.status !== "pending") contract += `\n\n## Изменение задачи ${change.number} (${change.url})\n${change.text}`;
+  }
+  const contractDigest = digest(contract);
+  let voided = [];
+  try { voided = readVoidedRounds(pinsDir); } catch {}
+  let entries;
+  try { entries = receiptHistoryEntries(evidenceRoot, { sinceNs: pinsHistoryFloorNs(resolvedPins) }); } catch { return null; }
+  const onHead = entries.flatMap(({ receipt }) =>
+    receipt?.producer === REVIEW_PRODUCER &&
+    receipt.head === request.head &&
+    typeof receipt.pins?.file === "string" && currentName(receipt.pins.file) === resolvedPins &&
+    receipt.review && receipt.review.outcome !== "refused" &&
+    receipt.review.contractDigest === contractDigest &&
+    !isVoidedRound(receipt, voided) ? [receipt] : []
+  ).sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
+  let start = onHead.length;
+  while (start > 0 && onHead[start - 1].review.outcome === "not-reviewed") start--;
+  let streak = onHead.slice(start);
+  if (streak.length < 2) return null;
+  const nowIso = new Date(nowMs).toISOString();
+  const retries = readOptionalArray(path.join(pinsDir, "review-retries.json"))
+    .filter(retry => typeof retry?.recordedAt === "string" && retry.recordedAt <= nowIso && retry.void === undefined);
+  for (let index = streak.length - 1; index >= 0; index--) {
+    const after = streak[index].recordedAt, next = streak[index + 1]?.recordedAt;
+    if (retries.some(retry => String(retry.recordedAt) > String(after) && (next === undefined || String(retry.recordedAt) < String(next)))) {
+      streak = streak.slice(index + 1);
+      break;
+    }
+  }
+  if (streak.length < 2 || !streak.every(receipt => receipt.review.cause === "environment")) return null;
+  if (streak.some(receipt => !Number.isFinite(Date.parse(receipt.recordedAt ?? "")))) return null;
+  return environmentRetryDeadline(streak.length, streak.at(-1).recordedAt, nowMs);
+}
+
 // Worker side: wait until the collector records the result of exactly this request.
 // The collector starts with the attempt just after the worker and refreshes
 // consumed/<KEY>-a<N>/collector-heartbeat.json; waitForRound exits non-zero with reason
@@ -2188,6 +2250,7 @@ export async function waitForRound(roundFile, pollMs = 2000, options = {}) {
   const timeout = waitRoundTimeoutSec(request);
   const limitMs = timeout.totalSec * 1000;
   let lastObservedAliveMs = null;
+  let pausedUntilMs = 0;
   let cachedEvents;
   let hasCachedEvents = false;
   let fetchedTick = -1;
@@ -2219,7 +2282,10 @@ export async function waitForRound(roundFile, pollMs = 2000, options = {}) {
     }
     const nowMs = now();
     const startMs = fs.statSync(roundFile).mtimeMs;
-    const waitAwake = exceededAwake(startMs, nowMs, limitMs, false);
+    const retryAtMs = environmentRetryAt(request, { nowMs });
+    if (retryAtMs !== null) pausedUntilMs = Math.max(pausedUntilMs, Math.min(nowMs, retryAtMs));
+    const waitStartMs = Math.max(startMs, retryAtMs ?? pausedUntilMs);
+    const waitAwake = exceededAwake(waitStartMs, nowMs, limitMs, false);
     if (waitAwake) {
       throw new Error(`timed-out: wait-round exceeded ${timeout.totalSec}s (evidenceLimitSec ${timeout.evidenceLimitSec}s + waitSec ${timeout.waitSec}s); ${waitAwake.text}`);
     }

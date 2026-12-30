@@ -383,7 +383,7 @@ export function roundOutcome(record, round, strict = false) {
 }
 function reviewRefusal(review, host = false, risk = undefined, ciPinned = false) {
   if (review.outcome === 'refused') return review.reason;
-  if (review.outcome === 'not-reviewed') return review.repeated
+  if (review.outcome === 'not-reviewed') return review.repeated && (review.streakCause ?? review.cause) !== 'environment'
     ? `blocked: ${notReviewedTwice(review.streakCause ?? review.cause, review.causes, review.streakWork ?? receiptWork(review))}: ${review.reason}`
     : `not-reviewed: ${review.reason}; no round spent, request this head once more`;
   // The collector reads the last 64 KiB of gate output: keep the line inside it and say what was left out.
@@ -1733,6 +1733,7 @@ export function progressStop(passes) {
 // a login still failing after its refresh, MONO-504: an overloaded model or a rate limit) is restored and retried without a task change; MONO-502: so is the work's own
 // cause once fixed (a code fix is a new head; anything else is a review retry): a retry is never a task change.
 // MONO-488: the work's cause is named; login is mentioned only when a role failed on its login.
+const workBlocked = prior => prior.notReviewed >= 2 && prior.notReviewedCause !== 'environment';
 const notReviewedTwice = (cause, causes = [], work = []) => cause === 'environment'
   ? `not-reviewed twice in a row on this head (environment${causes.length ? `: ${causes.join(', ')}` : ''}); restore the environment (host awake, load down, network, CLI login; an overloaded model or a rate limit: wait 1, 5, 15 minutes) and resume the worker with reviewRetry, without a task change`
   : `not-reviewed twice in a row on this head (review${work.length ? `: ${work.join(', ')}` : ''}); ${work.includes(LOGIN_CAUSE) ? 'check the login of the failed review role, then ' : ''}fix it (a code fix is a new head) or resume the worker with reviewRetry, without a task change`;
@@ -2278,7 +2279,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       }
       requireRemarkTreeChange();
       if (prior && !prior.reuse) {
-        requireThat(prior.notReviewed < 2, blockedTwice(prior));
+        requireThat(!workBlocked(prior), blockedTwice(prior));
         // With host verification or pinned CI the collection (or fallback) verifies the fixed head.
         const canFastVerify = hostVerify || (ciPinned && workerCheck === undefined) ||
           (ciPinned && !hostVerify && workerVerified && Boolean(readCiFallback(head, request.pins))) ||
@@ -2348,7 +2349,6 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       "head or base changed during verification");
   };
   if (request.collect === true) {
-    const recordedAt = new Date().toISOString();
     let prior = history;
     requireThat(prior, "review contract missing in the pinned dispatch snapshot (issue-<KEY>.md)");
     const confirmedContract = fixOf && contractDigest;
@@ -2464,13 +2464,13 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     // MONO-1102 & MONO-1101: for every ciVerification repo (including CI-fix pushes), start single-pass review
     // immediately in parallel with the latest GitHub CI check without reserving a host-run or waiting serially.
     // Abort review on stale/moved PR head; on red CI keep the running/finished review so the worker fixes both in one turn.
-    if (ciParallel && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
+    if (ciParallel && !screen && !freeze && (prior.reuse || !workBlocked(prior))) {
       const ciAbort = new AbortController();
       const reviewAbort = new AbortController();
       const reviewStartRecord = hasOpenCi(prior.record) ? dropGreenCiFindings(prior.record, pinnedGreenChecks, head) : prior.record;
       const reviewStartPrior = reviewStartRecord === prior.record ? prior : { ...prior, record: reviewStartRecord };
       const otherOpenCi = hasOpenCi(reviewStartRecord, dropGreenCiRemarks(request.prRemarks, pinnedGreenChecks, head));
-      const startReview = !prior.reuse && prior.notReviewed < 2 && !otherOpenCi && roundOpen(reviewStartPrior, attemptReceipts);
+      const startReview = !prior.reuse && !workBlocked(prior) && !otherOpenCi && roundOpen(reviewStartPrior, attemptReceipts);
       parallelReviewDigest = startReview ? reviewContextDigest(reviewStartRecord, reviewStartPrior) : null;
       process.stderr.write(`${new Date().toISOString()} ci wait start ${head}\n`);
       const ciPromise = (io.watchPinnedCiCheck ?? watchPinnedCiCheck)({
@@ -2561,7 +2561,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       }
     }
     // Host verification runs in parallel with review (warm Seatbelt checkout/volume) rather than serially before it.
-    else if (hostVerify && !screen && !freeze && (prior.reuse || prior.notReviewed < 2)) {
+    else if (hostVerify && !screen && !freeze && (prior.reuse || !workBlocked(prior))) {
       const mono = standardMono(pins);
       const passed = mono && pins.release && releasePass(evidenceRoot, request.pins, head, base, pins);
       if (passed) verification = { ...passed.verification, reusedFrom: passed.runId };
@@ -2569,7 +2569,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         // CI wait, focused macOS tests and model review each depend only on the pushed head: run them concurrently.
         const ciAbort = new AbortController();
         const reviewAbort = new AbortController();
-        const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
+        const startReview = !prior.reuse && !workBlocked(prior) && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
         parallelReviewDigest = startReview ? reviewContextDigest() : null;
         const ciPromise = reviewCI(pins, repo, head, base, { signal: ciAbort.signal });
         const macPromise = runAndSettleHost({ ...request.verification, macOnly: true, mono }).then(result => {
@@ -2599,7 +2599,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       }
       else {
         const reviewAbort = new AbortController();
-        const startReview = !prior.reuse && prior.notReviewed < 2 && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
+        const startReview = !prior.reuse && !workBlocked(prior) && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
         parallelReviewDigest = startReview ? reviewContextDigest() : null;
         const reviewPromise = startReview ? executeReview(prior.record, { signal: reviewAbort.signal }) : null;
         reviewPromise?.catch(() => {});
@@ -2679,7 +2679,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       const reusedRecord = hasOpenCi(prior.reuse.review.record) ? dropGreenCiFindings(prior.reuse.review.record, effectiveHeadChecks(), head) : prior.reuse.review.record;
       review = { ...prior.reuse.review, record: reusedRecord, ...roundOutcome(reusedRecord, prior.reuse.review.round, strict), spent: false, reusedFrom: prior.reuse.runId };
     }
-    else if (prior.notReviewed >= 2) review = refuse(blockedTwice(prior));
+    else if (workBlocked(prior)) review = refuse(blockedTwice(prior));
     else if (!roundOpen(postCleanBeforeDrop.cleanHead ? prior : effectivePrior, attemptReceipts)) review = workerFixed(effectivePrior, verificationVerdict, true) ?? refuse(closedRefusal(effectivePrior));
     else {
       let ran;
@@ -2745,6 +2745,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
     review.contractDigest = contractDigest; review.limit = limit; review.attemptLimit = ROUND_LIMIT;
     if ((review.spent || review.fixOf) && taskChangeRecords?.length) review.taskChanges = taskChangeRecords;
     checkConsistency();
+    const recordedAt = new Date().toISOString();
     receipt = { producer: REVIEW_PRODUCER, recordedAt, ...binding, runId: crypto.randomUUID(), head, base, review,
       // Without host verification the worker runs the full verification; the collection records the pinned command unrun.
       verification, consistency, size: changeSize(repo, base, head, request.pins ? taskChanges(path.dirname(request.pins.file)).length : 0, pins?.sizeForecast ?? null) };
@@ -3248,8 +3249,8 @@ preflight request: {product,collectionId,root,worktree,head,issue?,skillsRoot,ri
   Releases still require full verification. Exit 0 passes in place of workerVerification, a red head spends no round.
   Hard limit, no exceptions: ${ROUND_LIMIT} strict rounds, then 1 recheck-only pass (recheck cannot open new blockers), then merge; anything remaining or new goes into one Triage issue. Fast path verifies fixes after one round per contract. First clean/clean-with-successors is final for its head; within the hard limit only an unsettled urgent remark, a red CI check, or an owner remark may open another round. The same head reuses its round; not-reviewed spends nothing.
   not-reviewed names review.cause: environment (every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit)
-  or review (anything else, and older receipts); with host load at the start and end of the round and a sleep flag. Twice in a row on a head is blocked:
-  environment -> restore it and resume the worker with reviewRetry (no task change, no round, same contract); review -> fix the cause (a code fix is a new head) or resume with reviewRetry; never a task change.
+  or review (anything else, and older receipts); with host load at the start and end of the round and a sleep flag.
+  Two or more in a row on a head: environment retries automatically through the collector after an escalating cooldown (5 min after the 2nd failure, 15 min after the 3rd, 60 min after the 4th+; gate keeps returning publishRequest and reviewRetry still cuts the streak immediately without a task change); review (or mixed) parks blocked until the cause is fixed (a code fix is a new head) or resumed with reviewRetry; never a task change.
   Refusals are receipts too: fix and request the next round, or park on a needs-decision:/blocked: line.
   The sandbox write boundary is the trust anchor: evidenceRoot is outside every worker grant, so receipts are not worker-writable.
 ship request: {repo:"owner/repo", number:123, head:"<sha>", preflight?:<preflight collect:false request>, targetVerification?:{head,exitCode,command?}, stateFile?:"/absolute/file", judgmentFile?:"/absolute/file or /dev/stdin", policy?:{requiredChecks:[],nonBlockingChecks:[{name,reason}]}}
