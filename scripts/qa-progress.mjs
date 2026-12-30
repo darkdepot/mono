@@ -114,6 +114,21 @@ export function publishPassFile({ root, issue, head, scope, part, value, bytes, 
     if (part === "report") {
       if (resumeLaunch) need(value.launchId === resumeLaunch, 'Workbench: отчёт другого запуска QA');
       checkReportForLaunch({ root, issue, head, scope, report: value });
+      const progress = readFile(progressFile(root, issue, head, scope));
+      if (typeof progress?.closedAt === "string" && progress.closedAt && progress.closedBy === "certificate") {
+        let sameLaunch;
+        if (progress.launchId !== undefined) sameLaunch = value.launchId === progress.launchId;
+        else {
+          let prior = null;
+          try { prior = readFile(file); } catch {}
+          sameLaunch = prior !== null ? prior.launchId === value.launchId : value.launchId === undefined;
+        }
+        if (sameLaunch) {
+          const incomingBytes = bytes !== undefined ? bytes : Buffer.from(JSON.stringify(value, null, 2) + "\n");
+          need(publicationDigest(incomingBytes) === progress.certificate,
+            "проход закрыт, его отчёт уже не меняется, публикуйте сохранённый");
+        }
+      }
       const cert = reportCertificate(value);
       if (Array.isArray(cert?.screenComparison)) {
         const prior = readFile(file);
@@ -153,7 +168,7 @@ export function openQaPass(input) {
       : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
     const opened = recordQaLaunch({ ...input, mainVideo, kind: expected.kind ?? 'behavior',
       ...(expected.mode !== undefined ? { mode: expected.mode } : {}) });
-    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true, launchId: (input.workbench || input.checkExpected) && opened.launch.id,
+    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true, launchId: opened.launch.id,
       itemsFile: input.family === 'gpt' && path.join(path.dirname(file), `gpt-${opened.launch.id}`, 'items.jsonl') }) : null;
     if (!resumable && archiveProgress(file, scope, now)) {
       fs.unlinkSync(file);

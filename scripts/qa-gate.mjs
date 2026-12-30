@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { validateQaCertificate, qaLists, reportWithQaCaptures } from './qa-certificate.mjs';
+import { validateQaCertificate, qaLists, reportCertificate, reportWithQaCaptures } from './qa-certificate.mjs';
 import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
@@ -87,7 +87,50 @@ export function qaRecipeDigest(config) {
 // Expectations are saved before QA; certificates cannot choose their own inputs.
 // MONO-522 (U8): `mode: 'main-final'` checks the polish task on the current main SHA without a ship certificate or PR.
 export const MOBILE_RELEASE_LINE = 'мобильный выпуск решает владелец';
+export const QA_PUBLICATION_PENDING_LINE = 'отчёт тестировщика или видео ещё не опубликованы в Linear, опубликуйте';
+export const qaPublicationFields = pending => Array.isArray(pending) && pending.length
+  ? { publicationPending: pending, qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {};
 const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
+
+function targetPublicationDebt({ root, issue, head, scope }) {
+  try {
+    const dir = qaPassFolder(root, issue, head), reportFile = path.join(dir, `${scope}-report.json`);
+    if (!fs.existsSync(path.join(dir, `${scope}-launch.json`)) || !fs.existsSync(reportFile)) return null;
+    const bytes = fs.readFileSync(reportFile), report = JSON.parse(bytes), cert = reportCertificate(report);
+    if (cert?.verdict !== 'passed' || cert?.gateEligible !== true) return null;
+    const debt = requireQaPublication({ root, issue, head, scope, report, bytes });
+    return debt ? { issue, head, scope, reason: debt } : null;
+  } catch {
+    return null;
+  }
+}
+
+function projectPassTarget(state, issue, mode = 'ship') {
+  const project = state?.projects?.[state?.tasks?.[issue]?.project];
+  if (!Array.isArray(project?.issues)) return null;
+  const eligible = project.issues.filter(row => !row?.labels?.includes('Этап') && !['canceled', 'duplicate'].includes(row?.statusType));
+  const unmerged = eligible.filter(row => row.mergedAt === null), held = Array.isArray(project.heldIssues) ? project.heldIssues : [];
+  let finalKey = null;
+  if (mode === 'main-final' && unmerged.every(row => row.issue === issue)) finalKey = issue;
+  else if (unmerged.length === 1) finalKey = unmerged[0].issue;
+  else if (unmerged.length > 1) finalKey = held.at(-1) ?? null;
+  else if (eligible.length) {
+    const latest = Math.max(...eligible.map(row => Date.parse(row.mergedAt)));
+    const last = eligible.filter(row => Date.parse(row.mergedAt) === latest);
+    finalKey = last.length === 1 ? last[0].issue : (held.at(-1) ?? null);
+  }
+  if (!finalKey || (!held.includes(issue) && finalKey !== issue)) return null;
+  const target = eligible.find(row => row.issue === finalKey);
+  return target && sha(target.head) ? { issue: target.issue, head: target.head, scope: 'project' } : null;
+}
+
+export function qaPublicationPending({ root, issue, head, mode = 'ship', state }) {
+  const hostState = state ?? (() => { try { return read(path.join(root, 'qa/state.json')); } catch { return null; } })();
+  const targets = [{ issue, head, scope: 'task' }];
+  const proj = projectPassTarget(hostState, issue, mode);
+  if (proj) targets.push(proj);
+  return targets.map(target => targetPublicationDebt({ root, ...target })).filter(Boolean);
+}
 // A polish task closed without changes stays closed by its own gate.json; nothing is validated again (rollback too).
 function closedGate(root, row) {
   const gate = read(gateFile(root, row.issue, row.head));
@@ -286,8 +329,8 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
       const reportFile = path.join(dir, `${scope}-report.json`);
       const reportBytes = fs.readFileSync(reportFile);
       const report = JSON.parse(reportBytes);
-      let publicationError;
-      try { requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes, legacyPublications }); }
+      let publicationError, publicationDebt = null;
+      try { publicationDebt = requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes, legacyPublications }); }
       catch (error) { publicationError = error; }
       const closed = honourProgress && openPassReason(root, target.issue, target.head, scope, reportBytes);
       if (closed) throw publicationError ?? Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
@@ -312,12 +355,13 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
         const details = holding.length ? `; holding: ${holding.join(', ')}` : '';
         throw Object.assign(new Error(`QA: ${scope} QA ${cert.verdict}${details}${next}`), { code: 'QA_VERDICT', verdict: cert.verdict });
       }
+      if (publicationDebt) publicationPending.push({ issue: target.issue, head: target.head, scope, reason: publicationDebt });
       if (each) scopes[scope] = { state: 'passed', finished: true };
       successors.push(...cert.successors.map(bug => ({ ...bug, scope })));
       closedRemarks.push(...(cert.remarks ?? []).filter(entry => entry.outcome === 'closed').map(entry => entry.id));
     };
     // MONO-503: successor bugs never hold merge; the orchestrator files each one as a new issue.
-    const successors = [], closedRemarks = [];
+    const successors = [], closedRemarks = [], publicationPending = [];
     const observe = (scope, ...args) => {
       if (!each) return check(scope, ...args);
       try { check(scope, ...args); }
@@ -347,6 +391,7 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
     return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed', ...(each ? { scopes } : {}),
       ...(successors.length ? { successors } : {}), lists, ...(taskPolish ? { polish: task.project === null ? 'issue' : 'project' } : {}),
       ...(closedRemarks.length ? { closedRemarks } : {}),
+      ...qaPublicationFields(publicationPending),
       ...(closes && !open ? { closesProject: true } : {}),
       ...(closes && open ? { projectOpen: `visual findings remain in lists.polish${later.length ? ` (also of ${later.join(', ')})` : ''}` } : {}) };
   } catch (error) {
@@ -390,7 +435,9 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   // closes is decided again on the current composition (a repair added since keeps it open).
   if (before.tasks?.[issue]?.closedWithoutChanges === true && before.tasks[issue].head === head) {
     const gate = closedGate(root, { issue, head });
+    const pending = qaPublicationPending({ root, issue, head, mode: 'main-final', state: before });
     return { state: 'closed', issue, head, at: gate.at, lists: gate.lists,
+      ...qaPublicationFields(pending),
       ...(gate.polish === 'project' && projectCloses(root, before, issue, gate.lists, gate.closedRemarks ?? []) ? { closing: MOBILE_RELEASE_LINE } : {}) };
   }
   // The caller's main SHA is compared with the tip read under the lock: a main that moved meanwhile closes nothing.
@@ -428,6 +475,7 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   if (row) Object.assign(row, { mergedAt: row.mergedAt ?? at, closedWithoutChanges: true });
   swapState(root, state, stateRevision(state));
   return { state: 'closed', issue, head, at, lists: qa.lists,
+    ...qaPublicationFields(qa.publicationPending),
     ...(qa.polish === 'project' && projectCloses(root, state, issue, qa.lists, qa.closedRemarks ?? []) ? { closing: MOBILE_RELEASE_LINE } : {}) };
 }
 

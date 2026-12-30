@@ -508,9 +508,10 @@ test('MONO-585: terminal QA executes main recipe, opens a host-baseline Codex se
   const actual = f.read(f.linearFile);
   assert.deepEqual(Buffer.from(actual.attachments[0].bytes, 'base64'), fs.readFileSync(outcome.launch.mainVideo));
   assert.equal(actual.comments[0].body, publishing.body);
-  assert.match(f.gate().reason, /не опубликовано/);
+  assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   assert.equal(f.confirm(outcome).launchId, outcome.launch.id);
   assert.equal(f.gate().state, 'passed');
+  assert.equal(f.gate().publicationPending, undefined);
 });
 
 test('MONO-1204: a missing video tool stops launch-gpt before the pass, a failed conversion before the tester', t => {
@@ -692,7 +693,7 @@ test('MONO-669: retry uses saved bytes and fills missing resources after lost re
     if (attachmentsBefore) assert.deepEqual(after.attachments, before.attachments);
     assert.deepEqual(fs.readFileSync(opened.reportFile), report);
     assert.deepEqual(fs.readFileSync(f.modelCalls), checking);
-    assert.match(f.gate().reason, /не опубликовано/);
+    assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
   }
 });
 
