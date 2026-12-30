@@ -1227,19 +1227,33 @@ test('MONO-1419 R1-3: blocking bugs on passed/unverified/failed items (including
     assert.match(body, new RegExp(`B1.*${why}.*${summary}`), `missing ${why} bug for ${outcome}`);
   }
   const prefix299 = 'П'.repeat(299);
-  for (const [why, reason, bugs, present, absent] of [
-    ['acceptance', 'Сбой кнопки', [
+  for (const [name, count, reason, bugs, present, absent] of [
+    ['acceptance', 1, 'Сбой кнопки', [
       { id: 'B1', class: 'blocking', why: 'acceptance', item: 'C1', summary: 'Сбой   кнопки' },
       { id: 'B2', class: 'blocking', why: 'acceptance', item: 'C1', summary: 'Потеря данных в форме' },
       { id: 'B3', class: 'blocking', why: 'crash', summary: 'Аварийное завершение процесса' },
     ], ['- B2 (блокирующий баг, acceptance, C1): Потеря данных в форме', '- B3 (блокирующий баг, crash): Аварийное завершение процесса'], ['- B1 (']],
-    ['regression', `${prefix299}1`, [
+    ['regression', 1, `${prefix299}1`, [
       { id: 'B1', class: 'blocking', why: 'regression', item: 'C1', summary: `${prefix299}1` },
       { id: 'B2', class: 'blocking', why: 'regression', item: 'C1', summary: `${prefix299}2` },
     ], ['- B2 (блокирующий баг, regression, C1): '], ['- B1 (']],
+    ['same-summary-diff-why', 1, 'Сбой кнопки', [
+      { id: 'B1', class: 'blocking', why: 'crash', item: 'C1', summary: 'Обрыв записи' },
+      { id: 'B2', class: 'blocking', why: 'data', item: 'C1', summary: 'Обрыв записи' },
+      { id: 'B3', class: 'blocking', why: 'data', item: 'C1', summary: 'Обрыв   записи' },
+      { id: 'B4', class: 'blocking', why: 'crash', summary: 'Общий сбой' },
+      { id: 'B5', class: 'blocking', why: 'data', summary: 'Общий сбой' },
+    ], ['- B1 (блокирующий баг, crash, C1): Обрыв записи', '- B2 (блокирующий баг, data, C1): Обрыв записи',
+      '- B4 (блокирующий баг, crash): Общий сбой', '- B5 (блокирующий баг, data): Общий сбой'], ['- B3 (']],
+    ['tail-19-failed', 19, 'Сбой', [
+      { id: 'B1', class: 'blocking', why: 'crash', item: 'C1', summary: 'Обрыв записи' },
+      { id: 'B2', class: 'blocking', why: 'data', item: 'C1', summary: 'Обрыв записи' },
+    ], ['- B1 (блокирующий баг, crash, C1): Обрыв записи', 'Ещё 1 запись в полном отчёте (task-report.json).'], ['- B2 (']],
   ]) {
-    const f = fixture(t), body = publishCert(f, f.open('claude'), [{ ...f.item, outcome: 'failed', reason, evidence: [f.mainVideo] }], bugs);
-    for (const s of present) assert.ok(body.includes(s), `${why}: expected ${s}`);
-    for (const s of absent) assert.equal(body.includes(s), false, `${why}: unexpected ${s}`);
+    const f = fixture(t), items = Array.from({ length: count }, (_, i) => ({ ...f.item, id: `C${i + 1}` }));
+    if (count > 1) publishPassFile({ ...f, part: 'expected', value: { ...f.expected, expectedItems: items, taskCriteria: items.map(x => x.id) } });
+    const body = publishCert(f, f.open('claude'), items.map(x => ({ ...x, outcome: 'failed', reason, evidence: [f.mainVideo] })), bugs);
+    for (const s of present) assert.ok(body.includes(s), `${name}: expected ${s}`);
+    for (const s of absent) assert.equal(body.includes(s), false, `${name}: unexpected ${s}`);
   }
 });

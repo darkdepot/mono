@@ -276,24 +276,21 @@ function qaProblemSection(cert, reportFile) {
       ? `Причина: ${singleLine(cert.reason, MAX_ITEM_REASON_LENGTH)}`
       : '';
   }
-  const shown = new Map();
-  const trackReason = (key, value) => {
-    const full = normalizeReason(value);
-    const set = shown.get(key) ?? shown.set(key, new Set()).get(key);
-    if (!full || set.has(full)) return false;
-    set.add(full);
-    return true;
-  };
+  const failedReasons = new Map(), seenBugs = new Set();
   const failedEntries = cert.items.filter(item => item.outcome === 'failed').map(item => {
     const reason = item.reason ?? item.actual ?? '';
-    trackReason(item.id, reason);
+    failedReasons.set(item.id, normalizeReason(reason));
     return { id: item.id, label: 'не прошёл', reason };
   });
   const blockingBugs = (Array.isArray(cert.bugs) ? cert.bugs : [])
     .filter(bug => bug && typeof bug === 'object' && bug.class === 'blocking')
     .filter(bug => {
-      const key = bug.item ?? null, full = normalizeReason(bug.summary ?? '');
-      return full ? trackReason(key, full) : !shown.has(key);
+      const full = normalizeReason(bug.summary ?? '');
+      if (failedReasons.has(bug.item) && (!full || failedReasons.get(bug.item) === full)) return false;
+      const key = JSON.stringify([bug.item ?? null, normalizeReason(bug.why ?? ''), full]);
+      if (seenBugs.has(key)) return false;
+      seenBugs.add(key);
+      return true;
     })
     .map(bug => {
       const parts = ['блокирующий баг', singleLine(bug.why, 30), bug.item ? singleLine(bug.item, MAX_ITEM_ID_LENGTH) : ''].filter(Boolean);
