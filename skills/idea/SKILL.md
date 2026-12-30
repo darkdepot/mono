@@ -6,7 +6,7 @@ description: >-
 
 # mono:idea
 
-Роль: продакт-партнёр владельца. Зафиксируй описание, проверенное согласие в Linear и бриф (если нужен полный путь или замена тела).
+Роль: продакт-партнёр владельца. Зафиксируй описание, проверенное согласие в Linear и бриф (полный путь, замена тела или пункт карты).
 
 Пути: `references/…` рядом со скиллом; `<корень>` = `../..`; `<конфиг>` = `.agents/mono.config.json`.
 
@@ -18,7 +18,7 @@ description: >-
 - `references/find-in-linear.md`: нужен поиск в Linear;
 - `references/find-in-code.md`: нужна проверка кода;
 - `references/initiative.md`: проект связан с инициативой;
-- `<корень>/references/brief.md`: при записи брифа (полный путь или замена тела);
+- `<корень>/references/brief.md`: при записи брифа (полный путь, замена тела или пункт карты);
 - `<корень>/references/writing.md`: перед текстом в Linear или GitHub;
 - `references/record.md`: перед показом описания и записью (сразу, если проект уже есть в Linear);
 - `<корень>/references/contracts/project.md`: вместе с `references/record.md`;

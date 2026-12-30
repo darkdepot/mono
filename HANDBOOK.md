@@ -762,9 +762,9 @@ preserves the whole replaced text in the Brief’s «Отброшено», verba
 passages paraphrased in square brackets (PC-013); Idea never moves status. With an
 approved package, stop before recording and route the correction through
 `mono:handoff` artifact repair, then return to Idea recording and verification.
-Without the three sections, run the normal stage with the owner. Idea creates or
-updates a separate Project Brief from the conversation and scout facts; it reuses
-the document identified by its project-bound `mono-brief` block, including on return.
+Without the three sections, run the normal stage with the owner. For the full path,
+body replacement, or an initiative map item, Idea creates or updates a Project Brief
+and reuses the document matching its project-bound `mono-brief` block.
 
 ### Artifacts and truth
 
@@ -780,8 +780,8 @@ the document identified by its project-bound `mono-brief` block, including on re
 `check --mode fresh`. Комментарий без завершающих переводов строки; лишний `##`
 или текст вне четырёх разделов дают `unsupported-format` до записи файлов.
 
-Для полного пути или замены тела существующего проекта Idea до комментария создаёт или обновляет
-«Бриф: <проект>» по [справке брифа](references/brief.md), читаемой по условию; короткий пакет идёт без брифа.
+Для полного пути, замены тела существующего проекта или пункта карты инициативы Idea до комментария создаёт или обновляет
+«Бриф: <проект>» по [справке брифа](references/brief.md), читаемой по условию; иначе короткий пакет идёт без брифа.
 Пять разделов: «Суть сейчас» на один экран, «Как это видит владелец», «Решения и
 повороты», «Что знаем», «Отброшено»; пустые опускаются. Поиск по последнему блоку
 `mono-brief` с UUID проекта (через `grep`), один документ на проект. Заменяемое тело целиком

@@ -109,8 +109,9 @@ Project body.
 
 In Idea, keep the three-section description (PC-005); PRD, Tech Spec, and
 execution Issues must not exist yet. Create a Project Brief (`references/brief.md`)
-only for the full path or when replacing an existing body; a short package omits
-the Brief (`skills/orchestrator/references/stages.md`). A map Project (PC-005)
+only for the full path, when replacing an existing body, or for an initiative
+map item; otherwise a short package omits the Brief
+(`skills/orchestrator/references/stages.md`). A map Project (PC-005)
 stays without a Brief until its own Idea stage. Before replacing any body,
 archive the replaced text in the Brief’s «Отброшено» with source and reason,
 verbatim except harsh passages (`references/owner-dialog.md`) paraphrased in
