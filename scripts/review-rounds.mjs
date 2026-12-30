@@ -2195,13 +2195,16 @@ const compareReceipts = (a, b) => {
   return String(a.recordedAt).localeCompare(String(b.recordedAt));
 };
 
+const attemptPinsDir = pinsFile => (typeof pinsFile === "string" && pinsFile ? path.dirname(currentName(pinsFile)) : null);
+
 // Single cooldown source for collector and wait-round: counts the trailing all-environment
 // not-reviewed streak for this head/contract (after any reviewRetry) and returns its retry
 // deadline in ms, or null when no cooldown applies (or when the latest timestamp is missing/corrupted/future).
 export function environmentRetryAt(request, { nowMs = Date.now(), pinsFile = request?.pins?.file, evidenceRoot = request?.evidenceRoot } = {}) {
-  if (typeof pinsFile !== "string" || !pinsFile || typeof evidenceRoot !== "string" || !evidenceRoot ||
+  const pinsDir = attemptPinsDir(pinsFile);
+  if (!pinsDir || typeof evidenceRoot !== "string" || !evidenceRoot ||
       !/^[a-f0-9]{40}$/.test(request?.head ?? "")) return null;
-  const resolvedPins = currentName(pinsFile), pinsDir = path.dirname(resolvedPins);
+  const resolvedPins = currentName(pinsFile);
   const issue = issueOf(resolvedPins);
   if (!issue) return null;
   const pins = readOptionalJson(resolvedPins);
@@ -2246,6 +2249,21 @@ export function environmentRetryAt(request, { nowMs = Date.now(), pinsFile = req
   return environmentRetryDeadline(streak.length, streak.at(-1).recordedAt, nowMs);
 }
 
+function preAdmissionBudgetStartMs(request, startMs, nowMs) {
+  let floorMs = Math.max(startMs, environmentRetryAt(request, { nowMs }) ?? startMs);
+  const pinsDir = attemptPinsDir(request?.pins?.file);
+  if (!pinsDir) return floorMs;
+  const lastRetry = readOptionalArray(path.join(pinsDir, "review-retries.json"))
+    .filter(retry => retry && retry.void === undefined).at(-1);
+  const lastChange = readOptionalArray(path.join(pinsDir, "task-changes.json"))
+    .filter(change => change && change.status !== "pending").at(-1);
+  for (const entry of [lastRetry, lastChange]) {
+    const ms = typeof entry?.recordedAt === "string" ? Date.parse(entry.recordedAt) : Number.NaN;
+    if (Number.isFinite(ms) && ms <= nowMs && ms > floorMs) floorMs = ms;
+  }
+  return floorMs;
+}
+
 // Worker side: wait until the collector records the result of exactly this request.
 // The collector starts with the attempt just after the worker and refreshes
 // consumed/<KEY>-a<N>/collector-heartbeat.json; waitForRound exits non-zero with reason
@@ -2287,14 +2305,15 @@ export async function waitForRound(roundFile, pollMs = 2000, options = {}) {
     tick += 1;
     const found = admissionFor(readLedger(request.root, round.issue, round.attempt), request.collectionId);
     if (found && found.admission.requestDigest !== hash) throw new Error(`collectionId ${request.collectionId} already admitted for another request; use a new collectionId`);
-    if (canonical(readJson(roundFile)) !== canonical(round)) throw new Error("round request changed while waiting");
-    if (found?.result) return found.result;
+    const currentRound = readOptionalJson(roundFile);
+    if (currentRound !== null && canonical(currentRound) !== canonical(round)) throw new Error("round request changed while waiting");
+    if (found?.result && currentRound !== null) return found.result;
     const nowMs = now();
     const startMs = fs.statSync(roundFile).mtimeMs;
     const admittedMs = found ? Date.parse(found.admission.admittedAt ?? "") : Number.NaN;
     const waitStartMs = Number.isFinite(admittedMs)
       ? Math.max(startMs, admittedMs)
-      : Math.max(startMs, environmentRetryAt(request, { nowMs }) ?? startMs);
+      : preAdmissionBudgetStartMs(request, startMs, nowMs);
     const waitAwake = exceededAwake(waitStartMs, nowMs, limitMs, false);
     if (waitAwake) {
       throw new Error(`timed-out: wait-round exceeded ${timeout.totalSec}s (evidenceLimitSec ${timeout.evidenceLimitSec}s + waitSec ${timeout.waitSec}s); ${waitAwake.text}`);

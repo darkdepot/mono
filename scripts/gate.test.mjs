@@ -3860,6 +3860,83 @@ test('MONO-1424: deadline progression, invalid/future timestamps, recordedAt at 
   atomicJson(roundFile, { issue: 'PARUS-1424', attempt: 1, request: req5 });
   fs.utimesSync(roundFile, mtimeSec, mtimeSec);
 
+  // Early pause release at 40m BEFORE admission (reviewRetry and taskChange): both live and restarted waitForRound keep full 1800s budget.
+  for (const [label, fileName, entry] of [
+    ['reviewRetry', 'review-retries.json', [{ number: 1, recordedAt: iso(t0 + 40 * 60_000) }]],
+    ['taskChange', 'task-changes.json', [{ number: 1, url: 'https://linear.app/example/issue/PARUS-1424#comment-1', text: 'Изменение задачи: https://linear.app/example/issue/PARUS-1424#comment-1', recordedAt: iso(t0 + 40 * 60_000) }]],
+  ]) {
+    await t.test(`early release before admission via ${label} (live and restarted)`, async () => {
+      const controlFile = path.join(pinsDir, fileName);
+      try {
+        const liveTicks = [t0 + 1801_000, t0 + 40 * 60_000 + 5_000, t0 + 40 * 60_000 + 1799_000, t0 + 40 * 60_000 + 1800_000];
+        let liveNow = liveTicks[0], liveIdx = 0;
+        await assert.rejects(
+          rounds.waitForRound(roundFile, 1, {
+            now: () => liveNow,
+            sleep: async () => {
+              liveIdx += 1;
+              if (liveIdx === 1) atomicJson(controlFile, entry);
+              if (liveIdx >= liveTicks.length) throw new Error(`${label} live waitForRound exceeded expected ticks`);
+              liveNow = liveTicks[liveIdx];
+            },
+            journal: () => [],
+            collectorAlive: () => true,
+          }),
+          /timed-out: wait-round exceeded 1800s/,
+        );
+        assert.equal(liveIdx, 3, `live wait-round must not false-timeout after ${label} release before admission`);
+
+        const restartPreTicks = [t0 + 40 * 60_000 + 5_000, t0 + 40 * 60_000 + 1799_000, t0 + 40 * 60_000 + 1800_000];
+        let restartPreNow = restartPreTicks[0], restartPreIdx = 0;
+        await assert.rejects(
+          rounds.waitForRound(roundFile, 1, {
+            now: () => restartPreNow,
+            sleep: async () => {
+              restartPreIdx += 1;
+              if (restartPreIdx >= restartPreTicks.length) throw new Error(`${label} restarted waitForRound exceeded expected ticks`);
+              restartPreNow = restartPreTicks[restartPreIdx];
+            },
+            journal: () => [],
+            collectorAlive: () => true,
+          }),
+          /timed-out: wait-round exceeded 1800s/,
+        );
+        assert.equal(restartPreIdx, 2, `restarted wait-round must not false-timeout after ${label} release before admission`);
+      } finally {
+        fs.rmSync(controlFile, { force: true });
+      }
+    });
+  }
+
+  await t.test('future recordedAt in reviewRetry and taskChange does not extend wait budget', async () => {
+    const reqFresh = { ...req5, head: '8'.repeat(40), collectionId: `preflight-collect:${'8'.repeat(40)}:1` };
+    try {
+      atomicJson(roundFile, { issue: 'PARUS-1424', attempt: 1, request: reqFresh });
+      fs.utimesSync(roundFile, mtimeSec, mtimeSec);
+      atomicJson(path.join(pinsDir, 'review-retries.json'), [{ number: 1, recordedAt: iso(t0 + 999 * 60_000) }]);
+      atomicJson(path.join(pinsDir, 'task-changes.json'), [{ number: 1, url: 'https://linear.app/example/issue/PARUS-1424#comment-2', text: 'Изменение задачи: https://linear.app/example/issue/PARUS-1424#comment-2', recordedAt: iso(t0 + 999 * 60_000) }]);
+      let futureTicks = 0;
+      await assert.rejects(
+        rounds.waitForRound(roundFile, 1, {
+          now: () => t0 + 1801_000,
+          sleep: async () => {
+            futureTicks += 1;
+            throw new Error('future reviewRetry/taskChange timestamp wrongly extended waitForRound budget');
+          },
+          journal: () => [],
+          collectorAlive: () => true,
+        }),
+        /timed-out: wait-round exceeded 1800s/,
+      );
+      assert.equal(futureTicks, 0, 'future timestamps must not extend wait budget');
+    } finally {
+      fs.rmSync(path.join(pinsDir, 'review-retries.json'), { force: true });
+      fs.rmSync(path.join(pinsDir, 'task-changes.json'), { force: true });
+      atomicJson(roundFile, { issue: 'PARUS-1424', attempt: 1, request: req5 });
+      fs.utimesSync(roundFile, mtimeSec, mtimeSec);
+    }
+  });
+
   // Restarted waitForRound after reviewRetry admission at 40m of a 60m cooldown uses ledger admittedAt (no immediate timeout).
   const adm5 = rounds.admitRound(root, 'PARUS-1424', 1, req5);
   const adm5File = path.join(rounds.roundsDirectory(root, 'PARUS-1424', 1), `${adm5.ordinal}.json`);
@@ -3882,7 +3959,30 @@ test('MONO-1424: deadline progression, invalid/future timestamps, recordedAt at 
     /timed-out: wait-round exceeded 1800s/,
   );
   assert.equal(restartIdx, 2, 'restarted wait-round must measure budget from ledger admittedAt after reviewRetry');
-  rounds.recordResult(root, 'PARUS-1424', 1, adm5, { status: 'done' });
+
+  await t.test('truncated roundFile JSON on one tick recovers and returns result', async () => {
+    let partialTick = 0;
+    const partialRes = await rounds.waitForRound(roundFile, 1, {
+      now: () => t0 + 40 * 60_000 + 10_000,
+      sleep: async () => {
+        partialTick += 1;
+        if (partialTick === 1) {
+          fs.writeFileSync(roundFile, '{"issue":"PARUS-1424",');
+          fs.utimesSync(roundFile, mtimeSec, mtimeSec);
+        } else if (partialTick === 2) {
+          atomicJson(roundFile, { issue: 'PARUS-1424', attempt: 1, request: req5 });
+          fs.utimesSync(roundFile, mtimeSec, mtimeSec);
+          rounds.recordResult(root, 'PARUS-1424', 1, adm5, { status: 'done' });
+        } else {
+          throw new Error('waitForRound did not finish after truncated roundFile recovered');
+        }
+      },
+      journal: () => [],
+      collectorAlive: () => true,
+    });
+    assert.equal(partialRes.status, 'done');
+    assert.equal(partialTick, 2);
+  });
   fs.rmSync(path.join(pinsDir, 'review-retries.json'), { force: true });
 
   // An earlier corrupted timestamp does not disable cooldown when the latest failure timestamp is valid.
