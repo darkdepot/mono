@@ -832,3 +832,32 @@ test('MONO-1179: a workspace that cannot be removed does not fail a finished che
   assert.equal(run.status, 0, run.stderr);
   assert.equal(Boolean(JSON.parse(run.stdout).launch.id && record), true);
 });
+
+test('MONO-1430: launch-gpt keeps an unpublished passed pass intact without --replace and replaces with --replace', t => {
+  const f = fixture(t, { publisher: 'refusal' });
+  const tempHome = path.join(f.root, 'home'); fs.mkdirSync(tempHome, { recursive: true });
+  const runGpt = (...extra) => spawnSync(process.execPath, [...f.launchArgs, ...extra],
+    { encoding: 'utf8', env: { ...f.env, HOME: tempHome, MONO_FAKE_LOGIN: '{}' } });
+  const first = runGpt();
+  assert.equal(first.status, 0, first.stderr);
+  const firstId = JSON.parse(first.stdout).launch.id;
+  const snapshotDir = () => Object.fromEntries(fs.readdirSync(f.dir).sort().filter(n => fs.statSync(path.join(f.dir, n)).isFile())
+    .map(name => [name, fs.readFileSync(path.join(f.dir, name))]));
+  const before = snapshotDir();
+
+  const blocked = runGpt();
+  assert.equal(blocked.status, 1, blocked.stdout);
+  assert.equal(blocked.stdout, '');
+  assert.match(blocked.stderr, /готовая проверка/);
+  assert.match(blocked.stderr, /Слиянию публикация не нужна/);
+  assert.ok(blocked.stderr.includes(`publication-body`) && blocked.stderr.includes(`--launch-id ${firstId}`) && blocked.stderr.includes('--replace'), blocked.stderr);
+  assert.deepEqual(snapshotDir(), before);
+  const body = spawnSync(process.execPath, [qa, 'publication-body', ...f.common, '--launch-id', firstId],
+    { encoding: 'utf8', env: { ...f.env, HOME: tempHome } });
+  assert.equal(body.status, 0, body.stderr);
+  assert.ok(body.stdout.includes(`launchId: ${firstId}`));
+
+  const replaced = runGpt('--replace');
+  assert.equal(replaced.status, 0, replaced.stderr);
+  assert.notEqual(JSON.parse(replaced.stdout).launch.id, firstId);
+});

@@ -297,7 +297,6 @@ export async function launchGptQa(identity, options, budget) {
   const repo = fs.realpathSync(options.repo);
   let workspace = null, workspaceRecord = null;
   const stateRoot = findMonoStateRoot(identity?.root);
-  if (stateRoot) ensureNoIndexMarker(stateRoot);
   const started = Date.now();
   try {
     const { root, issue, head, scope } = identity;
@@ -339,7 +338,8 @@ export async function launchGptQa(identity, options, budget) {
     if (!short) requireVideoTools('cast');
     const completed = await withTerminalRecipeMutex(root, async () => {
       const opened = openQaPass({ ...identity, config, expectedInput, family: 'gpt', model: route.model, effort: route.effort,
-        ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'mp4' }) });
+        replace: Boolean(options.replace), ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'mp4' }) });
+      if (stateRoot) ensureNoIndexMarker(stateRoot);
       // Created only once the launch exists: a folder is on disk without its record for no longer than this line.
       workspace = mkdtempNoIndex(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-');
       workspaceRecord = recordQaWorkspace({ ...identity, launchId: opened.launch.id, workspace });

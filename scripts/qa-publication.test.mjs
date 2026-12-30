@@ -1034,7 +1034,7 @@ test('MONO-1418 R1-2: no-behavior requires confirmation (red->green same launchI
   assert.deepEqual([f.gate().state, f.gate().publicationPending], ['passed', undefined]);
 });
 
-test('MONO-1418 R2: closePolish live debt, project pass of another task on same SHA, and 0.104.0 open/launch-claude warning', t => {
+test('MONO-1418 R2: closePolish live debt and project pass of another task on same SHA', t => {
   // closePolish: live debt in answer (never stored in gate.json), clears on confirm, reappears on loss.
   const f = fixture(t, { mode: 'main-final' }), opened = f.open('claude');
   save(f, opened);
@@ -1069,29 +1069,80 @@ test('MONO-1418 R2: closePolish live debt, project pass of another task on same 
   assert.deepEqual(sameShaDebt.map(({ issue, head, scope }) => ({ issue, head, scope })), [{ issue: other, head: pf.head, scope: 'project' }]);
   confirmQaPublication({ ...pIn, ...readback(pIn, pRun.launch) });
   assert.deepEqual(qaPublicationPending({ root: pf.root, issue: pf.issue, head: pf.head, state: pState }), []);
+});
 
-  // Warning on open (including 0.104.0 pass without progress.launchId) and launch-claude; clean stdout JSON; silent after confirm.
+test('MONO-1430: open and launch-claude keep an unpublished passed pass intact without --replace', t => {
   const sf = fixture(t), tools = writeVideoTools(path.join(sf.root, 'tools'), ['agg', 'ffmpeg', 'ffprobe']);
+  const tempHome = path.join(sf.root, 'home'); fs.mkdirSync(tempHome, { recursive: true });
   const sopen = sf.open('claude'); save(sf, sopen);
+  // 0.104.0 pass without progress.launchId is also protected.
   const legacyProg = JSON.parse(fs.readFileSync(sf.files.progress, 'utf8'));
   delete legacyProg.launchId; atomicJson(sf.files.progress, legacyProg);
   const { model, effort } = packDefaults().models.roles.qa.claude;
   const runQa = (...args) => spawnSync(process.execPath, [new URL('./orchestrator/qa.mjs', import.meta.url).pathname,
     ...args, '--root', sf.root, '--issue', sf.issue, '--head', sf.head, '--config', sf.configFile],
-  { encoding: 'utf8', env: { ...process.env, PATH: tools + path.delimiter + HOST_PATH } });
-  const reopened = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo);
-  assert.equal(reopened.status, 0, reopened.stderr);
-  assert.match(reopened.stderr, /ещё можно опубликовать.*заменит/);
-  const parsedOpen = JSON.parse(reopened.stdout);
+  { encoding: 'utf8', env: { ...process.env, HOME: tempHome, PATH: tools + path.delimiter + HOST_PATH } });
+  const snapshotDir = () => Object.fromEntries(fs.readdirSync(sf.dir).sort().map(name => [name, fs.readFileSync(path.join(sf.dir, name))]));
+  const before = snapshotDir();
+
+  // open without --replace refuses, leaves every file byte-for-byte intact, and publication-body works with old launchId.
+  const blockedOpen = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo);
+  assert.equal(blockedOpen.status, 1, blockedOpen.stdout);
+  assert.equal(blockedOpen.stdout, '');
+  assert.match(blockedOpen.stderr, /готовая проверка/);
+  assert.match(blockedOpen.stderr, /Слиянию публикация не нужна/);
+  assert.ok(blockedOpen.stderr.includes(`publication-body`) && blockedOpen.stderr.includes(`--launch-id ${sopen.launch.id}`), blockedOpen.stderr);
+  assert.match(blockedOpen.stderr, /--replace/);
+  assert.deepEqual(snapshotDir(), before);
+  const pubBody = spawnSync(process.execPath, [new URL('./orchestrator/qa.mjs', import.meta.url).pathname,
+    'publication-body', '--root', sf.root, '--issue', sf.issue, '--head', sf.head, '--launch-id', sopen.launch.id],
+  { encoding: 'utf8', env: { ...process.env, HOME: tempHome } });
+  assert.equal(pubBody.status, 0, pubBody.stderr);
+  assert.ok(pubBody.stdout.includes(`launchId: ${sopen.launch.id}`));
+
+  // launch-claude without --replace also refuses and touches nothing.
+  const blockedClaude = runQa('launch-claude', '--recording', 'cast');
+  assert.equal(blockedClaude.status, 1, blockedClaude.stdout);
+  assert.equal(blockedClaude.stdout, '');
+  assert.ok(blockedClaude.stderr.includes(`--launch-id ${sopen.launch.id}`) && blockedClaude.stderr.includes('--replace'), blockedClaude.stderr);
+  assert.deepEqual(snapshotDir(), before);
+
+  // With --replace, open starts a new pass without the old late warning.
+  const replacedOpen = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo, '--replace');
+  assert.equal(replacedOpen.status, 0, replacedOpen.stderr);
+  assert.equal(replacedOpen.stderr, '');
+  const parsedOpen = JSON.parse(replacedOpen.stdout);
+  assert.notEqual(parsedOpen.launch.id, sopen.launch.id);
   sf.mainVideo = parsedOpen.launch.mainVideo; save(sf, parsedOpen);
-  const relaunched = runQa('launch-claude', '--recording', 'cast');
-  assert.equal(relaunched.status, 0, relaunched.stderr);
-  assert.match(relaunched.stderr, /ещё можно опубликовать.*заменит/);
-  assert.ok(JSON.parse(relaunched.stdout).launch?.id);
-  const third = JSON.parse(runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo).stdout);
-  sf.mainVideo = third.launch.mainVideo; save(sf, third);
-  confirmQaPublication({ ...sf, ...readback(sf, third.launch) });
-  assert.doesNotMatch(runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo).stderr, /ещё можно опубликовать/);
+
+  // With --replace, launch-claude starts a new pass without warning; an open (unclosed) pass replaces without --replace.
+  const replacedClaude = runQa('launch-claude', '--recording', 'cast', '--replace');
+  assert.equal(replacedClaude.status, 0, replacedClaude.stderr);
+  assert.equal(replacedClaude.stderr, '');
+  assert.ok(JSON.parse(replacedClaude.stdout).launch?.id);
+  const overOpen = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo);
+  assert.equal(overOpen.status, 0, overOpen.stderr);
+  assert.ok(JSON.parse(overOpen.stdout).launch.id);
+
+  // Failed, unverified, confirmed and damaged passes replace without --replace.
+  for (const verdict of ['failed', 'unverified']) {
+    const cur = JSON.parse(runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo).stdout);
+    sf.mainVideo = cur.launch.mainVideo; save(sf, cur, verdict);
+    const overRed = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo);
+    assert.equal(overRed.status, 0, `verdict=${verdict}: ${overRed.stderr}`);
+  }
+  const fourth = JSON.parse(runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo).stdout);
+  sf.mainVideo = fourth.launch.mainVideo; save(sf, fourth);
+  confirmQaPublication({ ...sf, ...readback(sf, fourth.launch) });
+  const overConfirmed = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo);
+  assert.equal(overConfirmed.status, 0, overConfirmed.stderr);
+  assert.equal(overConfirmed.stderr, '');
+
+  const fifth = JSON.parse(overConfirmed.stdout);
+  sf.mainVideo = fifth.launch.mainVideo; save(sf, fifth);
+  fs.writeFileSync(sf.files.report, '{damaged');
+  const overDamaged = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo);
+  assert.equal(overDamaged.status, 0, overDamaged.stderr);
 });
 
 test('MONO-1419: huge reports, truncated lists/reasons, Linear markup variants and foreign report refusal', t => {

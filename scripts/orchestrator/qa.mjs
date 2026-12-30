@@ -9,7 +9,7 @@ import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mj
 import { normalizeShipBinding } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
-import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, publicationDigest, qaPassFolder, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
+import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPassFolder, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
 import { checkWorkbenchState } from '../workbench.mjs';
 import { hostKind, wbName, processBudget } from '../workbench-host.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
@@ -156,31 +156,6 @@ export function qaProfile({ root, issue, scope }) {
   return routes ? { roles: routes.personalRoles ?? {} } : launchProfile();
 }
 
-function unpublishedClosedPassWarning({ root, issue, head, scope }) {
-  try {
-    const dir = qaPassFolder(root, issue, head);
-    const progress = readJson(path.join(dir, `${scope}-progress.json`));
-    if (!(typeof progress?.closedAt === 'string' && progress.closedAt && progress.closedBy === 'certificate')) return null;
-    const reportBytes = fs.readFileSync(path.join(dir, `${scope}-report.json`));
-    const reportDigest = publicationDigest(reportBytes);
-    if (progress.certificate !== reportDigest) return null;
-    const report = JSON.parse(reportBytes), launch = readJson(path.join(dir, `${scope}-launch.json`));
-    if (report?.launchId !== launch?.id || typeof report?.certificate !== 'string') return null;
-    let confirmed = false;
-    try {
-      const conf = readJson(path.join(dir, `${scope}-publication.json`));
-      const hasAttachment = launch.mainVideo === null ? conf?.attachment === null : typeof conf?.attachment?.id === 'string' && conf.attachment.id.trim().length > 0;
-      confirmed = Boolean(conf?.launchId === launch.id && typeof conf.commentId === 'string' && conf.commentId.trim()
-        && conf.report === reportDigest && conf.certificate === publicationDigest(report.certificate) && hasAttachment
-        && (!launch.agent || (typeof conf.claudeVerification === 'string' && conf.claudeVerification.trim().length > 0)));
-    } catch {}
-    if (confirmed) return null;
-    return `QA: на ${head} уже есть закрытый, но не подтверждённый проход (${scope}, запуск ${launch.id}): его ещё можно опубликовать, новый проход его заменит`;
-  } catch {
-    return null;
-  }
-}
-
 async function launchClaudeQa(identity, args, checkExpected, budget) {
   const name = args.name ?? 'mono:qa';
   const isWorkbench = Boolean(checkExpected) || wbName(name);
@@ -194,12 +169,10 @@ async function launchClaudeQa(identity, args, checkExpected, budget) {
     throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
   }
   if (recording) requireVideoTools(recording);
-  const warning = unpublishedClosedPassWarning(identity);
   const open = () => openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: name,
     ...(isWorkbench ? { workbench: { root: identity.root, session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
-    model: route.model, effort: route.effort, ...(recording && { recordingExtension: 'mp4' }), videoOmissionReason });
+    model: route.model, effort: route.effort, ...(recording && { recordingExtension: 'mp4' }), videoOmissionReason, replace: Boolean(args.replace) });
   const opened = checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
-  if (warning) console.error(warning);
   return { ...opened, ...(recording && { recording: recordingBeside(opened.launch.mainVideo, recording) }),
     ...(route.agentParams && { agentParams: route.agentParams }) };
 }
@@ -222,7 +195,7 @@ function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
 export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
     const [command, ...argv] = argvInput;
-    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
+    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, ['live-run', 'open', 'launch-claude', 'launch-gpt'].includes(command) ? ['replace'] : []);
     const budget = processBudget();
     // release-scope only reads git and the host's own records.
     const workbench = command !== 'release-scope' && (wbName(args.name) || Boolean(args.session) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench');
@@ -239,11 +212,11 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--session <id> (Workbench)] [--launch-id <id> (Workbench report)]' +
       ' | check-owner [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude|antigravity [--model <session model> --effort <session effort>]' +
-      ' | open [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude|antigravity [--model <session model> --effort <session effort>] (--main-video <path> | --video-omission-reason <text>)' +
+      ' | open [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude|antigravity [--model <session model> --effort <session effort>] (--main-video <path> | --video-omission-reason <text>) [--replace]' +
       ' | copy --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --source <checkout> [--name <name>] [--version <SHA>]' +
-      ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> [--name <agent>] [--definition <file> --session-started <ISO>] (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
+      ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> [--name <agent>] [--definition <file> --session-started <ISO>] (--recording cast|webm|mp4 | --video-omission-reason <text>) [--replace]' +
       ' | video --from <recording.cast|webm> --to <main video.mp4>' +
-      ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>]' +
+      ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>] [--replace]' +
       ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +
       ' | publish-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +
@@ -305,11 +278,11 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
     } else if (['open', 'copy', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
       'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {
       const flags = {
-        open: ['session', 'target', 'config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason'],
+        open: ['session', 'target', 'config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason', 'replace'],
         copy: ['launch-id', 'source', 'name', 'version'],
         'check-owner': ['session', 'target', 'config', 'family', 'model', 'effort', 'launch-id'],
-        'launch-claude': ['session', 'target', 'read', 'config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
-        'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'video-omission-reason'],
+        'launch-claude': ['session', 'target', 'read', 'config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason', 'replace'],
+        'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'video-omission-reason', 'replace'],
         'verify-claude': ['launch-id', 'agent-id', 'log'],
         'publication-body': ['launch-id'],
         'publish-gpt': ['launch-id'],
@@ -352,11 +325,9 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         const config = readGateConfig(args.config);
         if (!launch && args['main-video']) requireVideoTools({ web: 'webm', mobile: 'mp4' }[config.qa?.mode] ?? 'cast');
         if (launch) checkedState?.(readJson(path.join(qaPassFolder(identity.root, identity.issue, identity.head), `${identity.scope}-expected.json`)));
-        const warning = !launch ? unpublishedClosedPassWarning(identity) : null;
         const open = () => openQaPass({ ...identity, ...session, ...verified, session: args.session, checkExpected: checkedState, config,
-          mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] });
+          mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'], replace: Boolean(args.replace) });
         const output = launch ? { launch } : checkedState && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
-        if (warning) console.error(warning);
         console.log(JSON.stringify(output));
       } else if (command === 'launch-claude') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
@@ -364,7 +335,10 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       } else if (command === 'launch-gpt') {
         for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
         // A pass that fails after opening has replaced the previous launch all the same.
-        try { console.log(JSON.stringify(await launchGptQa(identity, { ...args, profile: qaProfile(identity) }, budget))); } finally { spawnQaWorkspaceCleanup(identity); }
+        let cleanup = true;
+        try { console.log(JSON.stringify(await launchGptQa(identity, { ...args, profile: qaProfile(identity) }, budget))); }
+        catch (error) { if (error.code === 'QA_PASS_EXISTS' || error.cause?.code === 'QA_PASS_EXISTS') cleanup = false; throw error; }
+        finally { if (cleanup) spawnQaWorkspaceCleanup(identity); }
       } else if (command === 'verify-claude') {
         const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
         if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
