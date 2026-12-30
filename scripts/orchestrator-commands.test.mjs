@@ -3260,6 +3260,35 @@ test("issue-only start rejects a fingerprint only inside a code fence or quote a
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
+test("MONO-1432: consent with visible decision line and collapsible agent block verifies on current code", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-collapsible-consent-"));
+  try {
+    const fp = "c".repeat(64), otherFp = "d".repeat(64), at = "2026-12-22T10:00:00.000Z";
+    const config = path.join(scratch, "config.json");
+    write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" } });
+    const makeBody = ({ suffix = "Можно начинать.", start = "сейчас" } = {}) => [
+      `Решение владельца: делаем правку в одном PR. ${suffix}`,
+      "",
+      ">>> **Для агента**",
+      `Отпечаток: ${fp}`,
+      `Старт: ${start}`,
+      "Owner principal: owner-fixture",
+      ">>>",
+    ].join("\n");
+    let files = 0;
+    const check = (body, fingerprint = fp) => verifyIssueOnlyOwner(
+      { fingerprint, ownerApproval: { id: "approval-fixture" } },
+      ownerComments(protectedComment(`collapsible-consent-${files++}.json`), [
+        { id: "approval-fixture", createdAt: at, author: { id: "owner-fixture" }, body },
+      ]),
+      config,
+    );
+    assert.deepEqual(check(makeBody()), { owner: "owner-fixture", approval: "approval-fixture" });
+    assert.throws(() => check(makeBody(), otherFp), new RegExp(`for fingerprint ${otherFp}`, "u"));
+    assert.throws(() => check(makeBody({ suffix: "Старт за владельцем.", start: "по слову «запускай»" })), /is not one «Старт: сейчас»/u);
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
 function decisionFixture(t, number = 596, setup = () => ({ head: 'a'.repeat(40), base: 'b'.repeat(40) })) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-decide-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
