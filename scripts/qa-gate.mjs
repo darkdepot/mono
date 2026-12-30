@@ -92,54 +92,44 @@ export const qaPublicationFields = pending => Array.isArray(pending) && pending.
   ? { publicationPending: pending, qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {};
 const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
 
-function targetPublicationDebt({ root, issue, head, scope, priorReason = null }) {
+function targetPublicationDebt({ root, issue, head, scope }) {
   try {
     const dir = qaPassFolder(root, issue, head), reportFile = path.join(dir, `${scope}-report.json`);
-    if (!fs.existsSync(path.join(dir, `${scope}-launch.json`)) || !fs.existsSync(reportFile))
-      return priorReason ? { issue, head, scope, reason: priorReason } : null;
+    if (!fs.existsSync(path.join(dir, `${scope}-launch.json`)) || !fs.existsSync(reportFile)) return null;
     const bytes = fs.readFileSync(reportFile), report = JSON.parse(bytes), cert = reportCertificate(report);
+    if (cert?.verdict !== 'passed' || cert?.gateEligible !== true) return null;
     const debt = requireQaPublication({ root, issue, head, scope, report, bytes });
-    if (debt) return { issue, head, scope, reason: debt };
-    return cert?.verdict === 'passed' && cert?.gateEligible === true ? null : priorReason ? { issue, head, scope, reason: priorReason } : null;
-  } catch (error) {
-    if (priorReason) return { issue, head, scope, reason: priorReason };
-    return error?.code === 'QA_NOT_PUBLISHED' ? { issue, head, scope, reason: error.message } : null;
+    return debt ? { issue, head, scope, reason: debt } : null;
+  } catch {
+    return null;
   }
 }
 
-export function qaPublicationPending({ root, issue, head, scopes, gate, state }) {
-  const targets = new Map();
-  const add = (tIssue, tHead, tScope, priorReason = null) => {
-    if (!tIssue || !tHead || !tScope) return;
-    const key = `${tIssue}/${tHead}/${tScope}`;
-    targets.set(key, { issue: tIssue, head: tHead, scope: tScope, priorReason: targets.get(key)?.priorReason ?? priorReason });
-  };
-  for (const e of gate?.publicationPending ?? []) add(e?.issue, e?.head, e?.scope, e?.reason ?? null);
-  for (const e of scopes ?? []) add(e?.issue ?? issue, e?.head ?? head, e?.scope ?? e);
-  if (!scopes) {
-    add(issue, head, 'task');
-    try {
-      const dir = qaPassFolder(root, issue, head);
-      if (fs.existsSync(path.join(dir, 'project-launch.json')) || fs.existsSync(path.join(dir, 'project-report.json'))) add(issue, head, 'project');
-    } catch {}
-    const projHead = gate?.lists && Object.values(gate.lists).flat().find(row => row?.scope === 'project' && sha(row?.head))?.head;
-    if (projHead && projHead !== head) {
-      const hostState = state ?? (() => { try { return read(path.join(root, 'qa/state.json')); } catch { return null; } })();
-      const member = hostState?.projects?.[hostState?.tasks?.[issue]?.project]?.issues?.find(row => row?.head === projHead);
-      if (member) add(member.issue, projHead, 'project');
-    }
+function projectPassTarget(state, issue, mode = 'ship') {
+  const project = state?.projects?.[state?.tasks?.[issue]?.project];
+  if (!Array.isArray(project?.issues)) return null;
+  const eligible = project.issues.filter(row => !row?.labels?.includes('Этап') && !['canceled', 'duplicate'].includes(row?.statusType));
+  const unmerged = eligible.filter(row => row.mergedAt === null), held = Array.isArray(project.heldIssues) ? project.heldIssues : [];
+  let finalKey = null;
+  if (mode === 'main-final' && unmerged.every(row => row.issue === issue)) finalKey = issue;
+  else if (unmerged.length === 1) finalKey = unmerged[0].issue;
+  else if (unmerged.length > 1) finalKey = held.at(-1) ?? null;
+  else if (eligible.length) {
+    const latest = Math.max(...eligible.map(row => Date.parse(row.mergedAt)));
+    const last = eligible.filter(row => Date.parse(row.mergedAt) === latest);
+    finalKey = last.length === 1 ? last[0].issue : (held.at(-1) ?? null);
   }
-  return [...targets.values()].map(target => targetPublicationDebt({ root, ...target })).filter(Boolean);
+  if (!finalKey || (!held.includes(issue) && finalKey !== issue)) return null;
+  const target = eligible.find(row => row.issue === finalKey);
+  return target && sha(target.head) ? { issue: target.issue, head: target.head, scope: 'project' } : null;
 }
 
-export function syncGatePublicationPending(file, gate, pending) {
-  try {
-    if (gate?.state !== 'passed') return;
-    const next = pending?.length ? pending : null, prev = gate.publicationPending?.length ? gate.publicationPending : null;
-    if (canonical(prev) === canonical(next)) return;
-    const { publicationPending: _old, ...rest } = gate;
-    atomicJson(file, next ? { ...rest, publicationPending: next } : rest);
-  } catch { /* an unwritable qa/ never blocks */ }
+export function qaPublicationPending({ root, issue, head, mode = 'ship', state }) {
+  const hostState = state ?? (() => { try { return read(path.join(root, 'qa/state.json')); } catch { return null; } })();
+  const targets = [{ issue, head, scope: 'task' }];
+  const proj = projectPassTarget(hostState, issue, mode);
+  if (proj) targets.push(proj);
+  return targets.map(target => targetPublicationDebt({ root, ...target })).filter(Boolean);
 }
 // A polish task closed without changes stays closed by its own gate.json; nothing is validated again (rollback too).
 function closedGate(root, row) {
@@ -445,8 +435,7 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   // closes is decided again on the current composition (a repair added since keeps it open).
   if (before.tasks?.[issue]?.closedWithoutChanges === true && before.tasks[issue].head === head) {
     const gate = closedGate(root, { issue, head });
-    const pending = qaPublicationPending({ root, issue, head, gate, state: before });
-    syncGatePublicationPending(file, gate, pending);
+    const pending = qaPublicationPending({ root, issue, head, mode: 'main-final', state: before });
     return { state: 'closed', issue, head, at: gate.at, lists: gate.lists,
       ...qaPublicationFields(pending),
       ...(gate.polish === 'project' && projectCloses(root, before, issue, gate.lists, gate.closedRemarks ?? []) ? { closing: MOBILE_RELEASE_LINE } : {}) };
@@ -476,8 +465,7 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   if (safe && previous?.closedWithoutChanges !== true)
     atomicJson(file, { issue, head, state: passed ? qa.state : unchanged ? qa.state : 'waiting',
       reason: unchanged ? qa.reason : 'QA: host state changed during the closure', lists: qa.lists ?? null, mode: 'main-final',
-      polish: qa.polish ?? null, ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
-      ...(qa.publicationPending?.length ? { publicationPending: qa.publicationPending } : {}), closedWithoutChanges: passed && safe, at });
+      polish: qa.polish ?? null, ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}), closedWithoutChanges: passed && safe, at });
   if (!unchanged) return { state: 'waiting', reason: 'QA: host state changed during the closure; run close-polish again', lists: qa.lists };
   if (!passed) return { state: qa.state === 'waiting' ? 'waiting' : 'blocked', reason: qa.reason, lists: qa.lists };
   need(safe, `build folder qa/${issue}/${head} must be a real folder inside qa/${issue}/`);

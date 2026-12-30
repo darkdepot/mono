@@ -5,8 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { closePolish, qaDeliveryState } from './qa-gate.mjs';
-import { prepareQa } from './orchestrator/qa.mjs';
+import { closePolish, qaDeliveryState, qaPublicationPending } from './qa-gate.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, readFences, verifyQaCommentPublication } from './qa-publication.mjs';
 import { checkQaVideo, convertQaVideo, recordingBeside, RECORDINGS, requireVideoTools } from './qa-video.mjs';
@@ -995,22 +994,47 @@ test('MONO-1418 R1-2: no-behavior requires confirmation (red->green same launchI
   assert.deepEqual([f.gate().state, f.gate().publicationPending], ['passed', undefined]);
 });
 
-test('MONO-1418 R1-3 & open/launch-claude warnings: closePolish, prepareQa live debt and stderr warnings', t => {
+test('MONO-1418 R2: closePolish live debt, project pass of another task on same SHA, and 0.104.0 open/launch-claude warning', t => {
+  // closePolish: live debt in answer (never stored in gate.json), clears on confirm, reappears on loss.
   const f = fixture(t, { mode: 'main-final' }), opened = f.open('claude');
   save(f, opened);
   const closed = closePolish({ root: f.root, config: f.config, issue: f.issue, head: f.head });
   assert.equal(closed.state, 'closed');
   assert.equal(closed.publicationPending?.length, 1);
   assert.match(closed.qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.dir, 'gate.json'), 'utf8')).publicationPending, undefined);
   confirmQaPublication({ ...f, ...readback(f, opened.launch) });
   assert.equal(closePolish({ root: f.root, config: f.config, issue: f.issue, head: f.head }).qaPublicationPending, undefined);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(f.dir, 'gate.json'), 'utf8')).publicationPending, undefined);
   fs.unlinkSync(f.files.publication);
   assert.equal(closePolish({ root: f.root, config: f.config, issue: f.issue, head: f.head }).publicationPending?.length, 1);
 
+  // Project pass owned by another task on the SAME SHA is found via build composition.
+  const pf = fixture(t), other = 'TEST-2';
+  const taskRun = pf.open('claude'); save(pf, taskRun);
+  confirmQaPublication({ ...pf, ...readback(pf, taskRun.launch) });
+  const projDir = path.join(pf.root, 'qa', other, pf.head), projVideo = path.join(projDir, 'proj.mp4');
+  const build = [{ issue: pf.issue, head: pf.head }, { issue: other, head: pf.head }];
+  const pState = { tasks: { [pf.issue]: { head: pf.head, project: 'p-same' }, [other]: { head: pf.head, project: 'p-same' } },
+    projects: { 'p-same': { heldIssues: [pf.issue, other], issues: build.map(b => ({ ...b, labels: [], statusType: 'started', mergedAt: null })) } } };
+  const otherShip = pf.shipCertificate.replace(pf.issue, other);
+  const pIn = { ...pf, issue: other, scope: 'project', dir: projDir, mainVideo: projVideo, shipCertificate: otherShip,
+    expected: { ...pf.expected, issue: other, scope: 'project', project: 'p-same', build, evidenceRoot: projDir, shipCertificate: otherShip } };
+  publishPassFile({ ...pIn, part: 'expected', value: pIn.expected });
+  const pRun = openQaPass({ ...pIn, family: 'claude', model: 'fixture', effort: 'high', mainVideo: projVideo });
+  writeFixtureVideo(pRun.launch.mainVideo);
+  const pRep = fixtureReport(pIn, pRun), pCert = { ...reportCertificate(pRep), issue: other, scope: 'project', project: 'p-same', build };
+  publishPassFile({ ...pIn, part: 'report', bytes: Buffer.from(JSON.stringify({ ...pRep, certificate: `${QA_MARKER}\n${JSON.stringify(pCert)}` })) });
+  assert.equal(settlePass(pIn).action, 'closed');
+  const sameShaDebt = qaPublicationPending({ root: pf.root, issue: pf.issue, head: pf.head, state: pState });
+  assert.deepEqual(sameShaDebt.map(({ issue, head, scope }) => ({ issue, head, scope })), [{ issue: other, head: pf.head, scope: 'project' }]);
+  confirmQaPublication({ ...pIn, ...readback(pIn, pRun.launch) });
+  assert.deepEqual(qaPublicationPending({ root: pf.root, issue: pf.issue, head: pf.head, state: pState }), []);
+
+  // Warning on open (including 0.104.0 pass without progress.launchId) and launch-claude; clean stdout JSON; silent after confirm.
   const sf = fixture(t), tools = writeVideoTools(path.join(sf.root, 'tools'), ['agg', 'ffmpeg', 'ffprobe']);
   const sopen = sf.open('claude'); save(sf, sopen);
-  assert.equal(prepareQa(sf).publicationPending?.length, 1);
+  const legacyProg = JSON.parse(fs.readFileSync(sf.files.progress, 'utf8'));
+  delete legacyProg.launchId; atomicJson(sf.files.progress, legacyProg);
   const { model, effort } = packDefaults().models.roles.qa.claude;
   const runQa = (...args) => spawnSync(process.execPath, [new URL('./orchestrator/qa.mjs', import.meta.url).pathname,
     ...args, '--root', sf.root, '--issue', sf.issue, '--head', sf.head, '--config', sf.configFile],
@@ -1026,10 +1050,6 @@ test('MONO-1418 R1-3 & open/launch-claude warnings: closePolish, prepareQa live 
   assert.ok(JSON.parse(relaunched.stdout).launch?.id);
   const third = JSON.parse(runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo).stdout);
   sf.mainVideo = third.launch.mainVideo; save(sf, third);
-  confirmQaPublication({ ...sf, ...readback(sf, third.launch) });
-  assert.equal(prepareQa(sf).publicationPending, undefined);
-  fs.unlinkSync(sf.files.publication);
-  assert.equal(prepareQa(sf).publicationPending?.length, 1);
   confirmQaPublication({ ...sf, ...readback(sf, third.launch) });
   assert.doesNotMatch(runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo).stderr, /ещё можно опубликовать/);
 });

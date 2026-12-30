@@ -9,7 +9,7 @@ import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mj
 import { normalizeShipBinding } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
-import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPassFolder, qaPublicationPrompt, readQaLaunch, requireQaPublication } from '../qa-publication.mjs';
+import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, publicationDigest, qaPassFolder, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
 import { checkWorkbenchState } from '../workbench.mjs';
 import { hostKind, wbName, processBudget } from '../workbench-host.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
@@ -156,17 +156,26 @@ export function qaProfile({ root, issue, scope }) {
   return routes ? { roles: routes.personalRoles ?? {} } : launchProfile();
 }
 
-function unpublishedClosedPassWarning(identity) {
+function unpublishedClosedPassWarning({ root, issue, head, scope }) {
   try {
-    const dir = qaPassFolder(identity.root, identity.issue, identity.head);
-    const progress = readJson(path.join(dir, `${identity.scope}-progress.json`));
+    const dir = qaPassFolder(root, issue, head);
+    const progress = readJson(path.join(dir, `${scope}-progress.json`));
     if (!(typeof progress?.closedAt === 'string' && progress.closedAt && progress.closedBy === 'certificate')) return null;
-    const reportBytes = fs.readFileSync(path.join(dir, `${identity.scope}-report.json`));
-    const report = JSON.parse(reportBytes);
-    const debt = requireQaPublication({ ...identity, report, bytes: reportBytes });
-    if (!debt) return null;
-    const launch = readJson(path.join(dir, `${identity.scope}-launch.json`));
-    return `QA: на ${identity.head} уже есть закрытый, но не подтверждённый проход (${identity.scope}, запуск ${launch.id}): его ещё можно опубликовать, новый проход его заменит`;
+    const reportBytes = fs.readFileSync(path.join(dir, `${scope}-report.json`));
+    const reportDigest = publicationDigest(reportBytes);
+    if (progress.certificate !== reportDigest) return null;
+    const report = JSON.parse(reportBytes), launch = readJson(path.join(dir, `${scope}-launch.json`));
+    if (report?.launchId !== launch?.id || typeof report?.certificate !== 'string') return null;
+    let confirmed = false;
+    try {
+      const conf = readJson(path.join(dir, `${scope}-publication.json`));
+      const hasAttachment = launch.mainVideo === null ? conf?.attachment === null : typeof conf?.attachment?.id === 'string' && conf.attachment.id.trim().length > 0;
+      confirmed = Boolean(conf?.launchId === launch.id && typeof conf.commentId === 'string' && conf.commentId.trim()
+        && conf.report === reportDigest && conf.certificate === publicationDigest(report.certificate) && hasAttachment
+        && (!launch.agent || (typeof conf.claudeVerification === 'string' && conf.claudeVerification.trim().length > 0)));
+    } catch {}
+    if (confirmed) return null;
+    return `QA: на ${head} уже есть закрытый, но не подтверждённый проход (${scope}, запуск ${launch.id}): его ещё можно опубликовать, новый проход его заменит`;
   } catch {
     return null;
   }

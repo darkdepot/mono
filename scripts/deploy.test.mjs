@@ -6573,46 +6573,30 @@ test('MONO-1401: local rollback to the same new version explains missing baselin
   }
 });
 
-test('MONO-1418: closed green pass merges with live debt (confirm, loss, open/red/confirmed new launch)', async t => {
+test('MONO-1418: closed green pass merges with live debt in merge and outcome, never stored in gate.json', async t => {
   const deploy = fixture(t, [web], { legacyQa: false });
   const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD });
   const config = readJson(deploy.config); config.qa = f.config.qa; atomicJson(deploy.config, config);
-  const finishPass = (run, verdict = 'passed') => {
-    f.mainVideo = run.launch.mainVideo; writeFixtureVideo(f.mainVideo);
-    publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(fixtureReport(f, { ...run, verdict })) + '\n') });
-    assert.equal(settlePass(f).action, 'closed');
-  };
-  const bodyFile = path.join(f.root, 'comment-readback.md'), downloadedFile = path.join(f.root, 'download.mp4');
-  const confirmRun = (run, tag) => {
-    fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: run.launch.id }));
-    fs.copyFileSync(f.mainVideo, downloadedFile);
-    confirmQaPublication({ ...f, launchId: run.launch.id, commentId: `${tag}-c`, bodyFile, attachmentId: `${tag}-a`, downloadedFile });
-  };
   const open1 = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: f.mainVideo });
-  finishPass(open1);
+  writeFixtureVideo(f.mainVideo);
+  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(fixtureReport(f, open1)) + '\n') });
+  assert.equal(settlePass(f).action, 'closed');
   const merged = await deploy.call('merge');
   assert.equal(merged.state, 'merged', JSON.stringify(merged));
   assert.match(merged.qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
-  assert.deepEqual([readJson(path.join(f.dir, 'gate.json')).state, readJson(path.join(f.dir, 'gate.json')).publicationPending?.length], ['passed', 1]);
+  assert.deepEqual([readJson(path.join(f.dir, 'gate.json')).state, readJson(path.join(f.dir, 'gate.json')).publicationPending], ['passed', undefined]);
   deploy.mutate(s => { s.domain = s.deployments.new; });
   assert.equal((await deploy.call('prove')).state, 'proven');
   await deploy.check('quick', 'green'); await deploy.check('scenario', 'green');
   assert.match((await deploy.call('outcome')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
-  // Confirm clears debt in outcome, repeated merge, and gate.json; deleting confirmation re-surfaces debt.
-  confirmRun(open1, 'g1');
+  const bodyFile = path.join(f.root, 'comment-readback.md'), downloadedFile = path.join(f.root, 'download.mp4');
+  fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: open1.launch.id }));
+  fs.copyFileSync(f.mainVideo, downloadedFile);
+  confirmQaPublication({ ...f, launchId: open1.launch.id, commentId: 'g1-c', bodyFile, attachmentId: 'g1-a', downloadedFile });
   const afterConfirm = await deploy.call('outcome');
-  assert.deepEqual([afterConfirm.state, afterConfirm.qaPublicationPending, afterConfirm.qa?.publicationPending, readJson(path.join(f.dir, 'gate.json')).publicationPending], ['closed', undefined, undefined, undefined]);
+  assert.deepEqual([afterConfirm.state, afterConfirm.qaPublicationPending, afterConfirm.publicationPending], ['closed', undefined, undefined]);
   assert.equal((await deploy.call('merge')).qaPublicationPending, undefined);
   fs.unlinkSync(path.join(f.dir, 'task-publication.json'));
   assert.match((await deploy.call('merge')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
   assert.match((await deploy.call('outcome')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
-  // Open or red new launch keeps debt visible; confirmed green new launch on same SHA clears it.
-  const open2 = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: f.mainVideo });
-  assert.match((await deploy.call('outcome')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
-  finishPass(open2, 'failed'); confirmRun(open2, 'r2');
-  assert.match((await deploy.call('outcome')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
-  const open3 = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: f.mainVideo });
-  finishPass(open3, 'passed'); confirmRun(open3, 'g3');
-  const cleared = await deploy.call('outcome');
-  assert.deepEqual([cleared.qaPublicationPending, cleared.qa?.publicationPending], [undefined, undefined]);
 });

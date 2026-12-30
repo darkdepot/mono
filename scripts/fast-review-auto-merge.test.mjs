@@ -2496,7 +2496,7 @@ test('MONO-1135 verifyQaForAutoMerge waits only for risky non-release tasks and 
   assert.equal(check({ ...qaConfig, qa: { ...qaConfig.qa, enabled: false } }).reason, 'владелец отключил тестировщика');
 });
 
-test('MONO-1418 R1-4: autoMergePr and tryAutoMergeAttempt propagate publication debt, write gate.json, and keep it on auto-close', async t => {
+test('MONO-1418 R2: autoMergePr and tryAutoMergeAttempt return debt at merge without storing it in gate.json or auto-merge.json', async t => {
   const env = initRepo(t, 'mono-1418-am-');
   const { writeQaFixtureInputs, writeFixtureVideo, fixtureReport } = await import('./fixtures/qa-publication.mjs');
   const { openQaPass, publishPassFile, settlePass } = await import('./qa-progress.mjs');
@@ -2519,8 +2519,7 @@ test('MONO-1418 R1-4: autoMergePr and tryAutoMergeAttempt propagate publication 
   assert.equal(prRes.merged, true);
   assert.equal(prRes.publicationPending?.length, 1);
   assert.match(prRes.qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
-  const gate = JSON.parse(fs.readFileSync(path.join(qa.dir, 'gate.json'), 'utf8'));
-  assert.deepEqual([gate.state, gate.publicationPending?.length], ['passed', 1]);
+  assert.equal(fs.existsSync(path.join(qa.dir, 'gate.json')), false, 'autoMergePr must not write gate.json');
 
   const nowMs = Date.now(), iso = d => new Date(nowMs + d).toISOString();
   const passingReceipt = { producer: REVIEW_PRODUCER, head, base, review: { outcome: 'clean', round: 1 }, consistency: { passed: true, error: null }, verification: { source: 'ci', exitCode: 0 } };
@@ -2537,5 +2536,5 @@ test('MONO-1418 R1-4: autoMergePr and tryAutoMergeAttempt propagate publication 
   });
   assert.deepEqual([amRes.action, amRes.closed, amRes.publicationPending?.length, amRes.qaPublicationPending], ['merged', true, 1, line]);
   const saved = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
-  assert.deepEqual([saved.publicationPending?.length, saved.qaPublicationPending], [1, line]);
+  assert.deepEqual([saved.publicationPending, saved.qaPublicationPending], [undefined, undefined]);
 });
