@@ -226,7 +226,7 @@ for (const [name, value] of acceptedPrFields) {
       if (scenario === "foreign-repo") f.mock.pr.base.repo.full_name = "other/repo";
       if (scenario === "wrong-branch") f.mock.pr.base.ref = "other";
       f.publish(); f.github();
-      assertRecordRefused(f, [], scenario === "different-pr-same-head" ? /PR does not match confirmed ship certificate/ : /mismatch|registry-correlated/, pr);
+      assertRecordRefused(f, [], scenario === "different-pr-same-head" ? /PR does not match confirmed ship certificate/ : /mismatch|registry-correlated|absent/, pr);
     });
   }
 }
@@ -336,7 +336,7 @@ for (const scenario of ["different-pr-same-head", "wrong-head", "another-attempt
     f.publish(); f.github();
     const r = f.run("record", ["--issue", f.issue, "--attempt", "1", "--pr", pr]);
     assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.match(r.stderr, /mismatch|certificate|registry-correlated/); assert.equal(fs.existsSync(f.pending), false);
+    assert.match(r.stderr, /mismatch|certificate|registry-correlated|absent/); assert.equal(fs.existsSync(f.pending), false);
   });
 }
 

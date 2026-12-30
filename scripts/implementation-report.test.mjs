@@ -65,7 +65,7 @@ for (const [name, file, before, after, pattern] of [
   ['capture-refusal-publication', 'delivery-criteria.mjs', 'const stop = report.pre_capture_stop;', 'return null; const stop = report.pre_capture_stop;', '^stop-after-capture-refusal-'],
   ['start-refusal-publication', 'delivery-criteria.mjs', 'const stop = report.pre_capture_stop;', 'return null; const stop = report.pre_capture_stop;', '^stop-after-start-refusal'],
   ['completed-without-capture', 'delivery-criteria.mjs', "fail('missing immutable delivery-start capture');", 'return;', '^work-without-capture'],
-  ['missing-top-level-head', 'delivery-state.mjs', '  validatePhase(report);\n  if (report.phase ===', '  report.head ??= report.capsule.head; validatePhase(report);\n  if (report.phase ===', '^publication-missing-top-level-head'],
+  ['missing-top-level-head', 'delivery-state.mjs', '  report = validatePhase(report);\n  if (report.phase ===', '  report.head ??= report.capsule.head; report = validatePhase(report);\n  if (report.phase ===', '^publication-missing-top-level-head'],
   ['saved-refusal-source', 'delivery-criteria.mjs', "typeof stop.source_text === 'string' ? stop.source_text : ", '', '^saved-capture-refusal'],
   ['initial-refusal-source', 'delivery-state.mjs', 'delete report.pre_capture_stop.source_text;', 'void 0;', '^work-without-capture'],
 ]) test(`implementation deliberate-break ${name} makes the named regression red`, () => {

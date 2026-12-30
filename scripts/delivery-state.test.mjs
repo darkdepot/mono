@@ -809,8 +809,9 @@ test('MONO-1125: single mono-deliver.json report evolves code -> ship, carries f
     fs.writeFileSync(reportFile, JSON.stringify({ ...shipReport, sequence: 1 }));
     assert.throws(() => confirmedShip(root, entry), /phase code report is foreign/);
 
-    // 5. Legacy in-flight attempt with split phase-*.json + non-phase mono-deliver.json still passes via fallback.
-    fs.writeFileSync(reportFile, JSON.stringify({ ...id, issue, stage: 'mono-deliver', attempt: 1, status: 'green', head: head2 }));
+    // 5. Legacy in-flight attempt with split phase-*.json + non-phase mono-deliver.json (including old capsule) still passes via fallback.
+    fs.writeFileSync(reportFile, JSON.stringify({ ...id, issue, stage: 'mono-deliver', attempt: 1, status: 'green', head: head2,
+      capsule: { phase: 'ship', head: head2, decisions: [], writable_roots: [reports, worktree] } }));
     fs.writeFileSync(path.join(reports, `${issue}-phase-code.json`), JSON.stringify(codeReport));
     fs.writeFileSync(path.join(reports, `${issue}-phase-ship.json`), JSON.stringify({ ...shipReport, sequence: 1 }));
     assert.equal(findShipReportFile(root, entry), path.join(reports, `${issue}-phase-ship.json`));
@@ -882,6 +883,137 @@ test('MONO-1168: delivery-state --help lists qa-status', () => {
   const res = spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), '--help'], { encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /\bqa-status\b/);
+});
+
+test('MONO-1425: confirmedShip, retiredShip, watcher and history handle identical/deprecated/mixed-format ship copies', async () => {
+  const { attemptReportFiles, captureCriteria, requirePredecessors } = await import('./delivery-state.mjs');
+  const { confirmedShip, retiredShip, retireFiles } = await import('./orchestrator/command-state.mjs');
+  const { recordWorkerDeath } = await import('./orchestrator/worker-deaths.mjs');
+  const { shipReportFromPr } = await import('./ship-certificate.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1425-ship-copies-'));
+  const reports = path.join(root, 'reports'), worktree = path.join(root, 'worktree'), fallback = path.join(worktree, '.orchestrator');
+  const issue = 'MAYAK-12', head = 'a'.repeat(40), fp = 'f'.repeat(64), id = { packVersion: 'test', sourceCommit: 'c'.repeat(40), surfaceRevision: 6 };
+  const reportFile = path.join(reports, `${issue}-mono-deliver.json`), fallbackFile = path.join(fallback, `${issue}-mono-deliver.json`);
+  const rShip = path.join(reports, `${issue}-phase-ship.json`), fShip = path.join(fallback, `${issue}-phase-ship.json`);
+  const watcher = path.resolve('scripts/watch-workers.mjs');
+  const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
+  const scan = () => spawnSync(process.execPath, [watcher, '--root', root, '--once'], { encoding: 'utf8' });
+  try {
+    fs.mkdirSync(fallback, { recursive: true });
+    const issueFile = path.join(root, 'issue.md');
+    fs.writeFileSync(issueFile, '# Критерии приемки\nГотово, когда:\n* Копии сверяются по содержимому\n');
+    captureCriteria({ root, issue, attempt: 1, issueFile });
+    const codeReport = publishPhase({ ...id, issue, stage: 'mono-deliver', attempt: 1, phase: 'code', sequence: 1, kind: 'phase', head,
+      phase_result: 'implemented-needs-preflight', summary: 'Синхронизация Паруса.',
+      criteria: [{ criterion: 'Копии сверяются по содержимому', done: true, outcome: 'confirmed', proof: 'test', result: 'pass', head, worktree_fingerprint: fp }],
+      not_built: [], not_verified: [], capsule: { phase: 'code', head, decisions: [], writable_roots: [reports, worktree] } }, reportFile, root);
+    const prReport = shipReportFromPr({ repo: 'mayak/app', number: 12, issue, head, snapshot: { head, checks: [], threads: [], botComments: [], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE' } });
+    const shipDelta = { phase: 'ship', sequence: 2, status: 'green', phase_result: 'green', prReport, text: 'PR #12 зелёный', next: 'mono:deploy' };
+    const shipReport = publishPhase(shipDelta, reportFile, root);
+    const mkEntry = (attempt, line) => {
+      const pinsFile = path.join(root, 'dispatch', `${issue}-a${attempt}`, 'pins.json'), log = path.join(root, 'logs', `${issue}-mono-deliver-a${attempt}.jsonl`);
+      write(pinsFile, { baseRef: 'origin/main', workerWritableRoots: [reports, worktree] });
+      fs.mkdirSync(path.dirname(log), { recursive: true }); fs.writeFileSync(log, JSON.stringify(line) + '\n');
+      return { issue, stage: 'mono-deliver', transport: 'codex-cli', attempt, ...id, worktree, log, thread_id: `t${attempt}`,
+        spawned_at: new Date(Date.now() - 5000).toISOString(), workerWritableRoots: [reports, worktree],
+        pins: { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') } };
+    };
+    const entry = mkEntry(1, { type: 'error', message: 'progress ended' });
+    write(path.join(root, 'workers.json'), { [issue]: entry });
+
+    // Identical copy (reversed keys + deprecated checkpoint) passes confirmedShip, requirePredecessors, publishPhase+history, watcher, worker-deaths, retiredShip.
+    const withDeprecated = { ...Object.fromEntries(Object.entries(shipReport).reverse()), checkpoint: { step: 'old' } };
+    write(fallbackFile, withDeprecated);
+    assert.deepEqual([confirmedShip(root, entry).report.head, 'checkpoint' in confirmedShip(root, entry).report], [head, false]);
+    assert.doesNotThrow(() => requirePredecessors({ ...shipReport, phase: 'ship' }, root, reports, 'landing'));
+    write(reportFile, codeReport); fs.rmSync(fallbackFile);
+    write(path.join(reports, `${issue}-phase-ship-a1-s2.json`), withDeprecated);
+    const fromHistory = publishPhase(shipDelta, reportFile, root);
+    assert.deepEqual([fromHistory.phase, 'checkpoint' in fromHistory], ['ship', false]);
+    write(fallbackFile, withDeprecated);
+    const scanOk = scan();
+    assert.equal(scanOk.status, 0, scanOk.stderr);
+    assert.doesNotMatch(scanOk.stderr, /phase report in both locations/);
+    assert.equal(scanOk.stdout.split('\n').filter(line => line.includes('EVENT:phase ')).length, 1);
+    assert.equal(fs.existsSync(path.join(root, 'dispatch', `${issue}-a1`, 'green-ship.json')), true);
+    assert.equal(recordWorkerDeath(root, { ...entry, pid: 101, procStart: 'p1' }, 1000).repeat, 1);
+    write(fallbackFile, { ...withDeprecated, checkpoint: { step: 'changed' } });
+    const d2 = recordWorkerDeath(root, { ...entry, pid: 102, procStart: 'p2' }, 62_000);
+    assert.deepEqual([d2.repeat, d2.retryAt], [2, null]);
+
+    const rf = retireFiles(root, issue, 1), aRep = path.join(rf.archive, 'reports'), aFb = path.join(rf.archive, 'fallback');
+    write(path.join(aRep, `${issue}-mono-deliver.json`), shipReport); write(path.join(aFb, `${issue}-mono-deliver.json`), withDeprecated);
+    write(path.join(rf.archive, 'entry.json'), entry); write(rf.receipt, { issue, attempt: 1, deployHead: head });
+    assert.deepEqual(retiredShip(root, issue, 1), { repo: 'mayak/app', pr: 12, head, branch: 'main' });
+
+    // Mixed-format Ship: newer parked overrides older green; reverse order beats publishedAt; damaged copies never vanish; foreign-only returns [].
+    const tOld = new Date(Date.now() - 3000).toISOString(), tNew = new Date(Date.now() - 1000).toISOString();
+    const legacyGreen = { ...shipReport, sequence: 1, publishedAt: tNew };
+    const parked = { ...shipReport, sequence: 3, status: 'parked', phase_result: 'blocked', reason: 'blocked', text: 'остановлено', publishedAt: tOld };
+    for (const dir of [reports, fallback, aRep, aFb]) write(path.join(dir, `${issue}-phase-ship.json`), legacyGreen);
+    write(reportFile, parked); fs.rmSync(fallbackFile);
+    write(path.join(aRep, `${issue}-mono-deliver.json`), parked); fs.rmSync(path.join(aFb, `${issue}-mono-deliver.json`));
+    assert.throws(() => confirmedShip(root, entry), /is not green for this attempt/);
+    assert.throws(() => retiredShip(root, issue, 1), /is not green for this attempt/);
+    const parkedScan = scan();
+    assert.match(parkedScan.stdout, /EVENT:parked /); assert.doesNotMatch(parkedScan.stdout, /EVENT:green /);
+    // Opposite layout: mono-deliver green(seq 2) + phase-ship parked(seq 3) must also deliver EVENT:parked.
+    write(reportFile, { ...shipReport, sequence: 2, publishedAt: tNew });
+    write(rShip, { ...parked, sequence: 3, publishedAt: tOld }); fs.rmSync(fShip);
+    const parkedLegacyScan = scan();
+    assert.match(parkedLegacyScan.stdout, /EVENT:parked /); assert.doesNotMatch(parkedLegacyScan.stdout, /EVENT:green /);
+    write(path.join(reports, `${issue}-phase-code.json`), codeReport);
+    write(rShip, { ...shipReport, sequence: 2, publishedAt: tOld });
+    write(reportFile, { ...parked, sequence: 1, publishedAt: tNew });
+    const greenScan = scan();
+    assert.match(greenScan.stdout, /EVENT:green /); assert.doesNotMatch(greenScan.stdout, /EVENT:parked /);
+    const noKind = { ...parked }, noAttempt = { ...parked }; delete noKind.kind; delete noAttempt.attempt;
+    for (const bad of [noKind, {}, noAttempt, { ...parked, attempt: 0 }, { ...parked, sequence: 0 }]) {
+      write(rShip, legacyGreen); write(reportFile, bad); assert.throws(() => confirmedShip(root, entry), /invalid phase identity/);
+      write(reportFile, shipReport); write(rShip, bad); assert.throws(() => confirmedShip(root, entry), /invalid phase identity/);
+    }
+    write(rShip, legacyGreen); fs.rmSync(reportFile);
+    assert.deepEqual(attemptReportFiles([reports, fallback], issue, 'ship', 2), []);
+
+    // Same-sequence cross-format conflict, real dual-location conflict (no EVENT:green), a2+stale-a1 alignment, and absent report.
+    write(reportFile, { ...parked, sequence: 1 }); assert.throws(() => confirmedShip(root, entry), /differs between locations/);
+    for (const file of [rShip, path.join(aRep, `${issue}-phase-ship.json`), path.join(aFb, `${issue}-phase-ship.json`), path.join(reports, `${issue}-phase-code.json`)]) fs.rmSync(file, { force: true });
+    write(reportFile, shipReport); write(fallbackFile, { ...shipReport, text: 'другой отчёт' });
+    assert.throws(() => confirmedShip(root, entry), /differs between locations/);
+    const conflictScan = scan();
+    assert.match(conflictScan.stderr, /phase report in both locations/); assert.doesNotMatch(conflictScan.stdout, /EVENT:green /);
+    write(path.join(aRep, `${issue}-mono-deliver.json`), shipReport); write(path.join(aFb, `${issue}-mono-deliver.json`), { ...shipReport, text: 'другой отчёт' });
+    assert.throws(() => retiredShip(root, issue, 1), /differs between locations/);
+
+    const entry2 = mkEntry(2, { type: 'thread.started', thread_id: 't2' });
+    write(path.join(root, 'workers.json'), { [issue]: entry2 });
+    write(reportFile, { ...shipReport, attempt: 2 }); write(fallbackFile, shipReport);
+    const a2Scan = scan();
+    assert.doesNotMatch(a2Scan.stderr, /phase report in both locations/); assert.match(a2Scan.stdout, /EVENT:green /);
+    assert.equal(fs.existsSync(path.join(root, 'dispatch', `${issue}-a2`, 'green-ship.json')), true);
+    fs.rmSync(reportFile); fs.rmSync(fallbackFile);
+    assert.throws(() => confirmedShip(root, entry2), /absent/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('MONO-1425: deprecated decision-entry fields warn and are stripped, while queued writes still refuse', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1425-deprecated-fields-')), head = 'a'.repeat(40);
+  const report = { issue: 'MAYAK-15', stage: 'mono-deliver', attempt: 1, packVersion: 'test', sourceCommit: 'b'.repeat(40),
+    surfaceRevision: 6, phase: 'code', sequence: 1, kind: 'phase', head, linear_mutations_pending: [],
+    capsule: { phase: 'code', head, decisions: [], open_queue: [], writable_roots: [path.join(root, 'reports')] } };
+  const capture = fn => { const w = [], o = console.warn; console.warn = (...a) => w.push(a.join(' ')); try { return { value: fn(), w }; } finally { console.warn = o; } };
+  try {
+    for (const extra of [{ review_dispositions: [{ type: 'decision', id: 'd1' }] }, { review_dispositions: {} },
+      { behaviour_matrices: [{ type: 'matrix', id: 'm1' }] }, { checkpoint: { confirmedDefects: 'one' } },
+      { progress_claim: { progress: 'none', evidence: 'e', eventIds: ['1'] } }]) {
+      const { value, w } = capture(() => validatePhase({ ...report, ...extra }));
+      assert.deepEqual(value, report);
+      assert.equal(w.length, 1); assert.match(w[0], new RegExp(Object.keys(extra)[0]));
+    }
+    const empty = capture(() => validatePhase({ ...report, review_dispositions: [], behaviour_matrices: [] }));
+    assert.deepEqual([empty.value, empty.w.length], [report, 0]);
+    assert.throws(() => validatePhase({ ...report, linear_mutations_pending: [{ op: 'comment' }] }), /queued writes no longer exist/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('MONO-1199: delivery-state names an unknown or missing command', () => {
