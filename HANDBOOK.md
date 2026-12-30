@@ -68,7 +68,7 @@ See [collection recovery](skills/orchestrator/references/delivery.md#барье�
 
 ## Один владелец этапа и короткий пакет
 
-После обсуждения и утверждения идеи у оркестратора проект всегда идёт в одной отдельной сессии проекта: для ясной идеи она сама собирает короткий пакет (короткое решение и задачи реализации с целью, зависимостями, результатом и критериями) без лишних этапов и жёсткого маршрута Idea -> Research -> Discovery -> Tech -> Handoff, открывая дополнительный навык (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) только при реальном пробеле.
+После утверждения идеи проект идёт в одной отдельной сессии проекта: для ясной идеи по [единой форме короткого пакета](skills/orchestrator/references/stages.md#сессия-проекта-и-короткий-пакет), а отдельные этапы (`mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`) открываются только при реальном пробеле или риске.
 
 Когда запускается отдельный этап, он сам пишет и читает обратно свои записи Linear. В implementation, круге ревью доставки и ship исполнитель сам пишет и читает обратно отчёты, комментарии и статусы своей задачи через Linear MCP. Записи оркестратора в задаче доставки описаны в [Барьеры записей и коллектор](skills/orchestrator/references/delivery.md#барьеры-записей-и-коллектор).
 
@@ -762,30 +762,26 @@ preserves the whole replaced text in the Brief’s «Отброшено», verba
 passages paraphrased in square brackets (PC-013); Idea never moves status. With an
 approved package, stop before recording and route the correction through
 `mono:handoff` artifact repair, then return to Idea recording and verification.
-Without the three sections, run the normal stage with the owner. Idea creates or
-updates a separate Project Brief from the conversation and scout facts; it reuses
-the document identified by its project-bound `mono-brief` block, including on return.
+Without the three sections, run the normal stage with the owner. For the full path,
+body replacement, or an initiative map item, Idea creates or updates a Project Brief
+and reuses the document matching its project-bound `mono-brief` block.
 
 ### Artifacts and truth
 
 `idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR` готовит
-`body.md` (без установленного пака и без настроек продукта под новым и старым именем `idea-gate.mjs` берёт значения по умолчанию): три раздела Idea с заголовками второго уровня. С `--project UUID`
-обязательны `--brief URL`, исходный `--brief-draft FILE` и ответы Linear
-`--brief-read FILE` (`RetrieveEntities` по документу после записи брифа) и `--project-read FILE`
-(`RetrieveEntities` по проекту). До записи файлов команда сверяет UUID и статус проекта, привязку,
-URL, не обрезанный текст и последний машинный блок `mono-brief` (прозу и карточки проектов в брифе не сверяет, `--reference-read` для `record` не нужен). У вернувшегося
-проекта допустим статус после Idea. Этап передаёт и `--decision FILE` (строка решения
-владельца, поправка, отметка делегирования): команда создаёт `comment.md` в две зоны. Сверху фраза для
-человека и строки решения, на виду точный четырёхраздельный снимок и строка
-«Бриф: <ссылка>» вместо блока заметок, последним свёрнутый блок
+`body.md` (без пака и конфига действуют умолчания): три раздела Idea с заголовками `##`. С `--project UUID`
+без `--brief` собирает `comment.md` без строки «Бриф:» и не требует `--brief-draft` и `--brief-read` (`--project-read FILE` проверяется, если передан). С `--brief URL` обязательны `--brief-draft`, `--brief-read` и `--project-read` (`RetrieveEntities`): сверяются UUID и статус проекта, привязка, URL, не обрезанный текст и финальный `mono-brief` (прозу и карточки не сверяет, `--reference-read` не нужен). У вернувшегося
+проекта допустим статус после Idea. Этап передаёт и `--decision FILE` (решение
+владельца, поправка, ведущий): команда создаёт `comment.md` в две зоны. Сверху фраза для
+человека и строки решения, на виду снимок и (при `--brief`) строка
+«Бриф: <ссылка>», последним свёрнутый блок
 `>>> **Для агента**` … `>>>` с прежней строкой утверждения в заборе `text`.
-Этап публикует файл без правок. Отпечаток и проверка записи Idea не меняются:
-старая запись с машинной строкой первой и с заметками проходит `verify` и
+Этап публикует файл без правок. Старая запись с машинной строкой первой и заметками проходит `verify` и
 `check --mode fresh`. Комментарий без завершающих переводов строки; лишний `##`
 или текст вне четырёх разделов дают `unsupported-format` до записи файлов.
 
-Idea до комментария создаёт или обновляет документ
-«Бриф: <проект>» по [справке брифа](references/brief.md), читаемой только по условию.
+Для полного пути, замены тела существующего проекта или пункта карты инициативы Idea до комментария создаёт или обновляет
+«Бриф: <проект>» по [справке брифа](references/brief.md), читаемой по условию; иначе короткий пакет идёт без брифа.
 Пять разделов: «Суть сейчас» на один экран, «Как это видит владелец», «Решения и
 повороты», «Что знаем», «Отброшено»; пустые опускаются. Поиск по последнему блоку
 `mono-brief` с UUID проекта (через `grep`), один документ на проект. Заменяемое тело целиком

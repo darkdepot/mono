@@ -986,3 +986,62 @@ test('MONO-958: product settings come from either name; pack defaults apply only
   }
   assert.equal(cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', path.join(root, 'out')]).status, 1);
 }));
+
+test('MONO-1433: record without --brief omits brief line, passes verify and start, and rejects brief-link drift', () => sandbox(root => {
+  const s = setup(root, 'claude-code');
+  const out = path.join(root, 'no-brief');
+  const baseArgs = ['record', '--draft', path.join(root, 'draft.md'), '--project', projectId, '--config', path.join(root, 'config.json'), '--out', out];
+  const recorded = cli(baseArgs);
+  assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+  const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+  const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
+  assert.ok(!/^Бриф:/m.test(comment), 'comment without --brief omits Brief line');
+  assert.ok(comment.includes(`\n\`\`\`\n\n>>> **Для агента**\n\`\`\`text\nmono-idea: approved project=${projectId} sha256=${ideaFingerprint(s.draft)} consent=start\n\`\`\`\n>>>`));
+
+  // Optional --project-read still validates when passed without --brief; partial brief flags without --brief fail closed.
+  const withProjectRead = cli([...baseArgs.slice(0, -1), path.join(root, 'with-proj'), '--project-read', write(root, 'proj-ok.json', target)]);
+  assert.equal(withProjectRead.status, 0, withProjectRead.stdout + withProjectRead.stderr);
+  const badProjectRead = cli([...baseArgs.slice(0, -1), path.join(root, 'bad-proj'), '--project-read', write(root, 'proj-bad.json', { uuid: otherId, status: { name: 'Idea' } })]);
+  assert.equal(badProjectRead.status, 1);
+  assert.equal(JSON.parse(badProjectRead.stdout.trim().split('\n')[1]).code, 'project-read-mismatch');
+  assert.equal(cli([...baseArgs.slice(0, -1), path.join(root, 'orphan-draft'), '--brief-draft', write(root, 'orphan.md', 'Текст')]).status, 1);
+  assert.equal(cli([...baseArgs.slice(0, -1), path.join(root, 'orphan-read'), '--brief-read', write(root, 'orphan.json', { project: { id: projectId }, url: briefUrl, content: 'Текст\n\n' + briefMarker })]).status, 1);
+
+  // verify accepts no-brief record, and rejects a published comment where a brief link appears or disappears.
+  s.project.description = body;
+  write(root, 'dump/project.json', s.project);
+  s.pages[0].comments[0].body = comment;
+  write(root, 'dump/comments-1.json', s.pages[0]);
+  const verifyNoBrief = ['verify', '--project', projectId, '--dump', path.join(root, 'dump'), '--expect', path.join(out, 'comment.md'), '--config', path.join(root, 'config.json')];
+  const verified = verify(verifyNoBrief, 'pass');
+  assert.equal(verified.recordId, s.pages[0].comments[0].id);
+  assert.equal(checkDump(root, 'pass').recordId, verified.recordId);
+
+  s.pages[0].comments[0].body = comment.replace('\n\n>>> **Для агента**', `\n\nБриф: ${briefUrl}\n\n>>> **Для агента**`);
+  write(root, 'dump/comments-1.json', s.pages[0]);
+  verify(verifyNoBrief, 'no-record');
+
+  // Expected WITH brief, published WITHOUT brief -> verify fails with no-record.
+  s.pages[0].comments[0].body = comment;
+  write(root, 'dump/comments-1.json', s.pages[0]);
+  verify(s.verify, 'no-record');
+
+  // First task start (check --mode approved) passes for both mode=short by=idea and direct mono-idea consent=start.
+  const ideaComment = { id: 'idea-nb', createdAt: '2026-12-26T01:05:00.000Z', body: comment };
+  const start = `Старт короткого пакета.\n\n\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901,T2:MONO-902 by=idea idea=idea-nb\napproval_status=approved\n\`\`\``;
+  const startComment = { id: 'start-nb', createdAt: '2026-12-26T01:10:00.000Z', body: start };
+  for (const [name, comments, approval] of [
+    ['short-start', [ideaComment, startComment], startComment],
+    ['direct-idea', [ideaComment], ideaComment],
+  ]) {
+    const snap = path.join(root, `snap-${name}`);
+    write(snap, 'idea/project.json', { id: projectId, createdAt: '2026-12-26T01:00:00.000Z', status: 'Ready', body, language: 'ru' });
+    write(snap, 'idea/idea-records.json', { complete: true, comments });
+    write(snap, 'approval.md', approval.body);
+    write(snap, 'approval.json', { commentId: approval.id, createdAt: approval.createdAt, bodySha256: crypto.createHash('sha256').update(approval.body).digest('hex') });
+    write(snap, 'issue-context.json', { issueKey: 'MONO-901', projectId });
+    const res = cli(['check', '--mode', 'approved', '--snapshot', snap, '--config', path.join(root, 'config.json')]);
+    assert.equal(res.status, 0, `${name}: ${res.stdout}${res.stderr}`);
+    assert.equal(JSON.parse(res.stdout.trim().split('\n')[1]).recordId, ideaComment.id);
+  }
+}));

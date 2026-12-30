@@ -842,6 +842,14 @@ function checkBriefBlock(body, projectId, emptyCode) {
   if (!parts.some(part => part.text.trim())) fail(emptyCode);
 }
 
+function checkedProject(options) {
+  const rawProject = readResponse(options['--project-read'], 'project-read-failed', 'Project');
+  const proj = normalizeProjectEntity(rawProject);
+  if (!proj || proj.trashed || proj.uuid !== options['--project']) fail('project-read-mismatch');
+  if (!text(proj.statusName)) fail('project-status-missing');
+  return proj;
+}
+
 function checkedBrief(options) {
   if (!options['--brief-draft']) fail('brief-draft-missing');
   let draft;
@@ -850,11 +858,8 @@ function checkedBrief(options) {
   try { draftParts = blocks(draft); } catch { fail('brief-block-invalid'); }
   if (!draftParts.filter(part => part.info !== 'mono-brief').some(part => part.text.trim())) fail('brief-draft-empty');
   const rawDoc = readResponse(options['--brief-read'], 'brief-read-failed', 'Document');
-  const rawProject = readResponse(options['--project-read'], 'project-read-failed', 'Project');
   const doc = normalizeDocumentEntity(rawDoc);
-  const proj = normalizeProjectEntity(rawProject);
-  if (!proj || proj.trashed || proj.uuid !== options['--project']) fail('project-read-mismatch');
-  if (!text(proj.statusName)) fail('project-status-missing');
+  const proj = checkedProject(options);
   if (!doc || doc.trashed || !text(doc.body)) fail('brief-empty');
   if (elided(doc.body.trimEnd())) fail('brief-truncated');
   if (doc.workspaceLevel) fail('brief-unbound');
@@ -880,9 +885,15 @@ function recordIdea(options, config) {
   }).join('\n\n') + '\n';
   let comment;
   if ('--project' in options) {
+    if (!uuid(options['--project'])) fail('read-failed');
+    const hasBrief = '--brief' in options || '--brief-read' in options || '--brief-draft' in options;
     const brief = options['--brief'];
-    if (!uuid(options['--project']) || !/^https:\/\/[^\s<>()`]+$/u.test(brief ?? '') || !new URL(brief).hostname) fail('read-failed');
-    briefDraft = checkedBrief(options);
+    if (hasBrief) {
+      if (!/^https:\/\/[^\s<>()`]+$/u.test(brief ?? '') || !new URL(brief).hostname) fail('read-failed');
+      briefDraft = checkedBrief(options);
+    } else if ('--project-read' in options) {
+      checkedProject(options);
+    }
     // Without --decision (a session still on the older record steps) the owner's lines are not in the file.
     const decision = options['--decision'] ? `${ownerLines(fs.readFileSync(options['--decision'], 'utf8'))}\n\n` : '';
     const consentMode = options['--consent'] ?? 'start';
@@ -890,8 +901,9 @@ function recordIdea(options, config) {
     const runs = [...draft.matchAll(/`+/g)].map(match => match[0].length);
     const fence = '`'.repeat(Math.max(3, ...runs.map(length => length + 1)));
     // MONO-558: two zones. The human sentence and the owner's lines come first, the approved
-    // snapshot and the brief stay visible, the machine line sits last in the folded agent block.
-    comment = `${ideaLead(config)}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\nБриф: ${options['--brief']}\n\n` +
+    // snapshot and optional brief stay visible, the machine line sits last in the folded agent block.
+    const briefLine = hasBrief ? `Бриф: ${brief}\n\n` : '';
+    comment = `${ideaLead(config)}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\n${briefLine}` +
       `${AGENT_FOLD}\n\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint} consent=${consentMode}\n\`\`\`\n>>>`;
     // The brief link is outside the unchanged approval fingerprint.
     approvedRecord({ id: 'record', body: comment }, options['--project'], headings);
@@ -1616,7 +1628,7 @@ function researchDraftMain(argv) {
 function main(argv) {
   if (argv.length === 1 && argv[0] === '--help') {
     console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--brief-draft FILE]
-       idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--decision FILE]
+       idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID [--brief URL --brief-draft FILE --brief-read FILE --project-read FILE] [--project-read FILE] [--decision FILE] [--consent start|defer]
        idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG [--reference-read FILE ...]
        idea-gate.mjs helper --host claude-code|codex|antigravity [--config CONFIG]
        idea-gate.mjs check --mode fresh --dump DIR --config CONFIG [--reference-read FILE ...]
@@ -1642,8 +1654,7 @@ Only the fields the script reads are needed: project id, createdAt, status.name,
 per page comments window/items; per comment id, createdAt, updatedAt and body.
 verify accepts comments without body (they cannot match --expect); check --dump needs every body.
 record refuses unrecognized sections or text outside the four sections before writing files.
-With --project, supply the HTTPS Brief URL, original draft and full RetrieveEntities Document and Project JSON responses.
-The comment links the Brief instead of notes.
+With --project and --brief, supply the HTTPS Brief URL, original draft and full RetrieveEntities Document and Project JSON responses; without --brief, the comment omits the Brief line.
 record --brief-draft (with or without --project) adds advisory "warnings" for long dashes and
 repository paths that do not exist: blob/tree links on the branch they name (local or origin/),
 backticked paths in the checkout holding the current directory. Outside a checkout, drafts with
