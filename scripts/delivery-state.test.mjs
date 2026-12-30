@@ -884,6 +884,108 @@ test('MONO-1168: delivery-state --help lists qa-status', () => {
   assert.match(res.stdout, /\bqa-status\b/);
 });
 
+test('MONO-1425: confirmedShip and retiredShip accept identical canonical copies in both locations and reject differing copies', async () => {
+  const { captureCriteria } = await import('./delivery-state.mjs');
+  const { confirmedShip, retiredShip, retireFiles } = await import('./orchestrator/command-state.mjs');
+  const { shipReportFromPr } = await import('./ship-certificate.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1425-ship-copies-'));
+  const reports = path.join(root, 'reports'), worktree = path.join(root, 'worktree');
+  const fallback = path.join(worktree, '.orchestrator');
+  const issue = 'MAYAK-12', head = 'a'.repeat(40), fp = 'f'.repeat(64);
+  const reportFile = path.join(reports, `${issue}-mono-deliver.json`);
+  const fallbackFile = path.join(fallback, `${issue}-mono-deliver.json`);
+  const id = { packVersion: 'test', sourceCommit: 'c'.repeat(40), surfaceRevision: 6 };
+  try {
+    fs.mkdirSync(reports, { recursive: true });
+    fs.mkdirSync(fallback, { recursive: true });
+    const issueFile = path.join(root, 'issue.md');
+    fs.writeFileSync(issueFile, '# Критерии приемки\nГотово, когда:\n* Копии сверяются по содержимому\n');
+    captureCriteria({ root, issue, attempt: 1, issueFile });
+
+    publishPhase({
+      ...id, issue, stage: 'mono-deliver', attempt: 1, phase: 'code', sequence: 1, kind: 'phase', head,
+      phase_result: 'implemented-needs-preflight', summary: 'Синхронизация Паруса.',
+      criteria: [{ criterion: 'Копии сверяются по содержимому', done: true, outcome: 'confirmed', proof: 'test', result: 'pass', head, worktree_fingerprint: fp }],
+      not_built: [], not_verified: [],
+      capsule: { phase: 'code', head, decisions: [], writable_roots: [reports, worktree] },
+    }, reportFile, root);
+    const prReport = shipReportFromPr({ repo: 'mayak/app', number: 12, issue, head, snapshot: { head, checks: [], threads: [], botComments: [], mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE' } });
+    const shipReport = publishPhase({ phase: 'ship', sequence: 2, status: 'green', phase_result: 'green', prReport, text: 'PR #12 зелёный', next: 'mono:deploy' }, reportFile, root);
+
+    const pinsFile = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
+    fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+    fs.writeFileSync(pinsFile, JSON.stringify({ baseRef: 'origin/main' }));
+    const entry = {
+      issue, stage: 'mono-deliver', attempt: 1, ...id, worktree,
+      spawned_at: new Date(Date.now() - 5000).toISOString(),
+      pins: { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') },
+    };
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ [issue]: entry }));
+
+    // Identical canonical copy (different key order) in fallback location passes confirmedShip.
+    const reordered = Object.fromEntries(Object.entries(shipReport).reverse());
+    fs.writeFileSync(fallbackFile, JSON.stringify(reordered));
+    assert.equal(confirmedShip(root, entry).report.head, head);
+
+    // Identical canonical copies in retired archive pass retiredShip.
+    const rf = retireFiles(root, issue, 1);
+    fs.mkdirSync(path.join(rf.archive, 'reports'), { recursive: true });
+    fs.mkdirSync(path.join(rf.archive, 'fallback'), { recursive: true });
+    fs.copyFileSync(reportFile, path.join(rf.archive, 'reports', `${issue}-mono-deliver.json`));
+    fs.writeFileSync(path.join(rf.archive, 'fallback', `${issue}-mono-deliver.json`), JSON.stringify(reordered));
+    fs.writeFileSync(path.join(rf.archive, 'entry.json'), JSON.stringify(entry));
+    fs.writeFileSync(rf.receipt, JSON.stringify({ issue, attempt: 1, deployHead: head }));
+    assert.deepEqual(retiredShip(root, issue, 1), { repo: 'mayak/app', pr: 12, head, branch: 'main' });
+
+    // Differing copy in fallback location is rejected by confirmedShip and retiredShip.
+    fs.writeFileSync(fallbackFile, JSON.stringify({ ...shipReport, text: 'другой отчёт' }));
+    assert.throws(() => confirmedShip(root, entry), /differs between locations/);
+    fs.writeFileSync(path.join(rf.archive, 'fallback', `${issue}-mono-deliver.json`), JSON.stringify({ ...shipReport, text: 'другой отчёт' }));
+    assert.throws(() => retiredShip(root, issue, 1), /differs between locations/);
+
+    // Missing report is still rejected.
+    fs.rmSync(reportFile); fs.rmSync(fallbackFile);
+    assert.throws(() => confirmedShip(root, entry), /absent/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('MONO-1425: deprecated decision-entry fields warn and are ignored, while queued writes still refuse', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1425-deprecated-fields-'));
+  const head = 'a'.repeat(40);
+  const report = {
+    issue: 'MAYAK-15', stage: 'mono-deliver', attempt: 1, packVersion: 'test', sourceCommit: 'b'.repeat(40),
+    surfaceRevision: 6, phase: 'code', sequence: 1, kind: 'phase', head, linear_mutations_pending: [],
+    capsule: { phase: 'code', head, decisions: [], open_queue: [], writable_roots: [path.join(root, 'reports')] },
+  };
+  try {
+    for (const extra of [
+      { review_dispositions: [{ type: 'decision', id: 'd1' }] },
+      { review_dispositions: {} },
+      { behaviour_matrices: [{ type: 'matrix', id: 'm1' }] },
+      { checkpoint: { confirmedDefects: 'one' } },
+      { progress_claim: { progress: 'none', evidence: 'e', eventIds: ['1'] } },
+    ]) {
+      const warns = [], orig = console.warn;
+      console.warn = (...args) => warns.push(args.join(' '));
+      try {
+        const candidate = { ...report, ...extra };
+        assert.equal(validatePhase(candidate), candidate);
+        assert.equal(warns.length, 1);
+        assert.match(warns[0], new RegExp(Object.keys(extra)[0]));
+      } finally { console.warn = orig; }
+    }
+    // Empty arrays stay silent.
+    const silent = [], orig = console.warn;
+    console.warn = (...args) => silent.push(args.join(' '));
+    try {
+      validatePhase({ ...report, review_dispositions: [], behaviour_matrices: [] });
+      assert.equal(silent.length, 0);
+    } finally { console.warn = orig; }
+    // Queued writes still refuse.
+    assert.throws(() => validatePhase({ ...report, linear_mutations_pending: [{ op: 'comment' }] }), /queued writes no longer exist/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('MONO-1199: delivery-state names an unknown or missing command', () => {
   const run = (...args) => spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), ...args], { encoding: 'utf8' });
   for (const [args, message] of [[['gone-command'], 'unknown command gone-command'], [['gone-command', '--root', '/x'], 'unknown command gone-command'], [[], 'no command given']]) {

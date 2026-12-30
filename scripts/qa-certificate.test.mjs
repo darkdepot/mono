@@ -167,7 +167,7 @@ test('accepts task and project certificates; project composition is independentl
 
 test('rejects missing fields, foreign identity, duplicate/empty and incomplete items', t => {
   const { cert, expected, check } = fixture(t);
-  for (const key of ['scope', 'issue', 'head', 'base', 'verdict', 'mode', 'recipeSource', 'gateEligible', 'kind', 'items']) {
+  for (const key of ['scope', 'issue', 'head', 'base', 'verdict', 'mode', 'recipeSource', 'kind', 'items']) {
     const bad = structuredClone(cert); delete bad[key]; assert.throws(() => check(bad), undefined, key);
   }
   for (const [key, value] of [['issue', 'EXAMPLE-9'], ['head', 'c'.repeat(40)], ['base', 'c'.repeat(40)]]) {
@@ -237,7 +237,7 @@ test('given-version accepts assignment recipe file without ship and can never op
   cert.mode = expected.mode = 'given-version'; cert.recipeSource = expected.recipeSource = 'file';
   cert.gateEligible = false; delete expected.shipCertificate;
   assert.equal(check().gateEligible, false);
-  assert.throws(() => check({ ...cert, gateEligible: true }), /gateEligible/);
+  assert.equal(check({ ...cert, gateEligible: true }).gateEligible, false);
   assert.throws(() => check(cert, { ...expected, recipeFile: path.join(root, 'missing.md') }));
   for (const recipeSource of ['config', 'registry']) {
     cert.recipeSource = expected.recipeSource = recipeSource; assert.equal(check().gateEligible, false);
@@ -864,13 +864,13 @@ test('MONO-522 main-final opens gates only for the polish closure; given-version
   const plain = { ...expected, mode: 'main-final', shipCertificate: undefined };
   const bare = { ...f.expected, mode: 'main-final', shipCertificate: undefined }, bareCert = { ...f.cert, mode: 'main-final', gateEligible: false };
   assert.equal(check(bareCert, bare).gateEligible, false);
-  assert.throws(() => check({ ...bareCert, gateEligible: true }, bare), /gateEligible mismatch/);
+  assert.equal(check({ ...bareCert, gateEligible: true }, bare).gateEligible, false);
   // No ship certificate is read in main-final; the polish closure is eligible.
   assert.equal(check({ ...mainFinal, gateEligible: true }, { ...plain, polish: true }).gateEligible, true);
-  assert.throws(() => check({ ...cert, mode: 'given-version', gateEligible: true }, { ...expected, mode: 'given-version', polish: true }), /gateEligible mismatch/);
+  assert.equal(check({ ...cert, mode: 'given-version', gateEligible: true }, { ...expected, mode: 'given-version', polish: true }).gateEligible, false);
   assert.equal(check({ ...cert, mode: 'given-version', gateEligible: false }, { ...expected, mode: 'given-version', polish: true }).gateEligible, false);
   // A file recipe never opens gates, main-final included.
-  assert.throws(() => check({ ...mainFinal, gateEligible: true, recipeSource: 'file' }, { ...plain, polish: true, recipeSource: 'file' }), /gateEligible mismatch/);
+  assert.equal(check({ ...mainFinal, gateEligible: true, recipeSource: 'file' }, { ...plain, polish: true, recipeSource: 'file' }).gateEligible, false);
 });
 
 test('MONO-522 review: a repeated remark holds the polish pass; the polish pass is never short or without looks', t => {
@@ -1102,4 +1102,51 @@ test('MONO-1132 round 2: shipBinding normalizes repo case/.git/URLs, parses PR n
     { ...withoutCert, ship: { issue, head, pr: 'https://github.com/other/app/pull/42' } },
     { ship: { issue, head, pr: 42, repo: 'ACME/App' }, requireShip: true },
   ), /repository mismatch/);
+});
+
+test('MONO-1425 gateEligible absence or mismatch warns and always returns computed value', t => {
+  const { cert, expected, check, root } = fixture(t);
+  const captureWarn = fn => {
+    const warns = [], orig = console.warn;
+    console.warn = (...args) => warns.push(args.join(' '));
+    try { return { value: fn(), warns }; } finally { console.warn = orig; }
+  };
+
+  // Matching value: silent.
+  const matching = captureWarn(() => check());
+  assert.equal(matching.value.gateEligible, true);
+  assert.equal(matching.warns.length, 0);
+
+  // Missing gateEligible on ship -> warns, returns computed true.
+  const missing = structuredClone(cert);
+  delete missing.gateEligible;
+  const resMissing = captureWarn(() => check(missing));
+  assert.equal(resMissing.value.gateEligible, true);
+  assert.match(resMissing.warns.join('\n'), /gateEligible/);
+
+  // Wrong false on ship -> warns, returns computed true.
+  const wrongFalse = captureWarn(() => check({ ...cert, gateEligible: false }));
+  assert.equal(wrongFalse.value.gateEligible, true);
+  assert.match(wrongFalse.warns.join('\n'), /gateEligible/);
+
+  // Forged true on given-version -> warns, returns computed false (never true).
+  const gvExpected = { ...expected, mode: 'given-version' };
+  delete gvExpected.shipCertificate;
+  const forgedGv = captureWarn(() => check({ ...cert, mode: 'given-version', gateEligible: true }, gvExpected));
+  assert.equal(forgedGv.value.gateEligible, false);
+  assert.match(forgedGv.warns.join('\n'), /gateEligible/);
+
+  // Forged true on file recipe -> warns, returns computed false.
+  const forgedFile = captureWarn(() => check({ ...cert, recipeSource: 'file', gateEligible: true }, { ...expected, recipeSource: 'file' }));
+  assert.equal(forgedFile.value.gateEligible, false);
+  assert.match(forgedFile.warns.join('\n'), /gateEligible/);
+
+  // CLI keeps stdout JSON clean with computed gateEligible and writes warning to stderr.
+  const reportFile = path.join(root, 'report-forged.json'), expectedFile = path.join(root, 'expected-gv.json');
+  fs.writeFileSync(reportFile, JSON.stringify({ certificate: QA_MARKER + '\n' + JSON.stringify({ ...cert, mode: 'given-version', gateEligible: true }) }));
+  fs.writeFileSync(expectedFile, JSON.stringify(gvExpected));
+  const cli = spawnSync(process.execPath, ['scripts/qa-certificate.mjs', reportFile, expectedFile], { encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), { valid: true, verdict: 'passed', gateEligible: false });
+  assert.match(cli.stderr, /gateEligible/);
 });

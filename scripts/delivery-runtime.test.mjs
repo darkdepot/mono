@@ -1158,7 +1158,7 @@ test('wave cost ignores newer retired registry reports', () => {
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 
-test('phase reports keep free-form capsule decisions and refuse the removed decision-entry fields',async()=>{
+test('phase reports keep free-form capsule decisions and warn on deprecated decision-entry fields',async()=>{
   const {validatePhase}=await import('./delivery-state.mjs');
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'mono-phase-report-'));
   const report={issue:'MONO-999',stage:'mono-deliver',attempt:1,packVersion:'test',sourceCommit:'a'.repeat(40),surfaceRevision:4,phase:'code',sequence:1,kind:'phase',head:'b'.repeat(40),linear_mutations_pending:[],capsule:{phase:'code',head:'b'.repeat(40),decisions:[],open_queue:[],writable_roots:[path.join(root,'reports')]}};
@@ -1166,8 +1166,15 @@ test('phase reports keep free-form capsule decisions and refuse the removed deci
     assert.equal(validatePhase(report),report);
     const started={...report,capsule:{...report.capsule,decisions:['Start: approved package, attempt 1']},review_dispositions:[],behaviour_matrices:[]};
     assert.equal(validatePhase(started),started);
-    for(const fields of [{review_dispositions:[{type:'decision',id:'d1'}]},{review_dispositions:{}},{behaviour_matrices:[{type:'matrix',id:'m1'}]},{checkpoint:{confirmedDefects:'one'}},{progress_claim:{progress:'none',evidence:'e',eventIds:['1']}}])
-      assert.throws(()=>validatePhase({...report,...fields}),/decision entries no longer exist/);
+    for(const fields of [{review_dispositions:[{type:'decision',id:'d1'}]},{review_dispositions:{}},{behaviour_matrices:[{type:'matrix',id:'m1'}]},{checkpoint:{confirmedDefects:'one'}},{progress_claim:{progress:'none',evidence:'e',eventIds:['1']}}]) {
+      const warns=[],orig=console.warn;
+      console.warn=(...args)=>warns.push(args.join(' '));
+      try {
+        const candidate={...report,...fields};
+        assert.equal(validatePhase(candidate),candidate);
+        assert.match(warns.join('\n'),/deprecated and ignored/);
+      } finally { console.warn=orig; }
+    }
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 

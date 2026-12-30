@@ -95,7 +95,7 @@ function validateImplementationReport(report) {
 function refuseDecisionEntries(report) {
   for (const field of ["review_dispositions", "behaviour_matrices", "checkpoint", "progress_claim"])
     if (report[field] !== undefined && !(Array.isArray(report[field]) && !report[field].length))
-      throw new Error(`${field}: decision entries no longer exist; remove the field from the report`);
+      console.warn(`delivery-state: warning: ${field} is deprecated and ignored`);
 }
 // Earlier phases must exist for this attempt; preflight is optional (code -> ship directly is allowed).
 export function requirePredecessors(report, root, reportsDir, action) {

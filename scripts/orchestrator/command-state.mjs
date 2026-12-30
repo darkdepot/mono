@@ -243,11 +243,18 @@ export function effectivePins(entry) {
   return base;
 }
 
+function uniqueShipReport(files, label) {
+  if (!files.length) throw new Error(`${label} absent`);
+  const candidates = files.map(readJson);
+  if (candidates.some(other => canonical(other) !== canonical(candidates[0])))
+    throw new Error(`${label} differs between locations`);
+  return validatePhase(candidates[0]);
+}
+
 // Consumes sealed ship evidence, never the open-PR gate: that PR may be merged.
 export function confirmedShip(root, entry) {
   const files = attemptReportFiles([path.join(root, "reports"), path.join(entry.worktree, ".orchestrator")], entry.issue, "ship", entry.attempt);
-  if (files.length !== 1) throw new Error("ship report absent or in both locations");
-  const report = validatePhase(readJson(files[0]));
+  const report = uniqueShipReport(files, "ship report");
   const registered = registryEntry(root, report.issue, report.attempt);
   if (IDENTITY_FIELDS.some(key => registered[key] !== report[key])) throw new Error("phase pack identity mismatch");
   const published = Date.parse(report.publishedAt);
@@ -707,8 +714,7 @@ export function retiredShip(root, issue, attempt, repo) {
   if (receipt.issue !== issue || receipt.attempt !== attempt || entry.issue !== issue || entry.attempt !== attempt)
     throw new Error(`retire receipt or archived entry of ${issue} a${attempt} names another attempt`);
   const reports = attemptReportFiles(["reports", "fallback"].map(place => path.join(files.archive, place)), issue, "ship", attempt);
-  if (reports.length !== 1) throw new Error(`archived ship report of ${issue} a${attempt} absent or in both places`);
-  const report = validatePhase(readJson(reports[0]));
+  const report = uniqueShipReport(reports, `archived ship report of ${issue} a${attempt}`);
   if (report.issue !== issue || report.attempt !== attempt || report.phase !== "ship" || report.status !== "green")
     throw new Error(`archived ship report of ${issue} a${attempt} is not green for this attempt`);
   const receiptShipHead = receipt.deployRun?.shipHead ?? receipt.deployHead;
