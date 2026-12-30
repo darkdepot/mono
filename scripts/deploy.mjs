@@ -1038,6 +1038,12 @@ export async function runDeploy(command, request, clock = {}) {
         const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, 0);
         need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; back to Ship');
         const bots = shipBotChecks(config);
+        if (typeof request.checkSnapshot === 'function') {
+          const block = request.checkSnapshot(snapshot, bots);
+          if (block && block.kind !== 'clean') {
+            return { state: 'blocked', outcome: null, block, reason: block.reason ?? 'merge blocked by PR snapshot' };
+          }
+        }
         const required = requiredShipChecks(snapshot, { botChecks: bots });
         const checkName = check => check.name ?? check.context;
         const isGreen = check => check.head === request.head && (check.__typename === 'StatusContext' ? check.state === 'SUCCESS' : check.status === 'COMPLETED' && ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion));

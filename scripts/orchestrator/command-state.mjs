@@ -14,7 +14,7 @@ import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syn
 import { visibleState } from "../worker-transport.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
-import { attemptReportFiles, findShipReportFile, validatePhase, requirePredecessors } from "../delivery-state.mjs";
+import { attemptReportFiles, findShipReportFile, readUniquePhaseReport, requirePredecessors } from "../delivery-state.mjs";
 import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, issueSpentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf, pendingTaskChangeKey, taskChangeResolutionsFile, readTaskChangeResolutions } from "../review-rounds.mjs";
 import { checkIdea, isDirectIdeaApproval, readSnapshotReferences, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
 import { readConfigFile, choicesBeside, withQaChoices, validateCiVerification } from '../settings.mjs';
@@ -246,8 +246,7 @@ export function effectivePins(entry) {
 // Consumes sealed ship evidence, never the open-PR gate: that PR may be merged.
 export function confirmedShip(root, entry) {
   const files = attemptReportFiles([path.join(root, "reports"), path.join(entry.worktree, ".orchestrator")], entry.issue, "ship", entry.attempt);
-  if (files.length !== 1) throw new Error("ship report absent or in both locations");
-  const report = validatePhase(readJson(files[0]));
+  const report = readUniquePhaseReport(files, "ship report");
   const registered = registryEntry(root, report.issue, report.attempt);
   if (IDENTITY_FIELDS.some(key => registered[key] !== report[key])) throw new Error("phase pack identity mismatch");
   const published = Date.parse(report.publishedAt);
@@ -707,8 +706,7 @@ export function retiredShip(root, issue, attempt, repo) {
   if (receipt.issue !== issue || receipt.attempt !== attempt || entry.issue !== issue || entry.attempt !== attempt)
     throw new Error(`retire receipt or archived entry of ${issue} a${attempt} names another attempt`);
   const reports = attemptReportFiles(["reports", "fallback"].map(place => path.join(files.archive, place)), issue, "ship", attempt);
-  if (reports.length !== 1) throw new Error(`archived ship report of ${issue} a${attempt} absent or in both places`);
-  const report = validatePhase(readJson(reports[0]));
+  const report = readUniquePhaseReport(reports, `archived ship report of ${issue} a${attempt}`);
   if (report.issue !== issue || report.attempt !== attempt || report.phase !== "ship" || report.status !== "green")
     throw new Error(`archived ship report of ${issue} a${attempt} is not green for this attempt`);
   const receiptShipHead = receipt.deployRun?.shipHead ?? receipt.deployHead;

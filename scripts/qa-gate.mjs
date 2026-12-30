@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { validateQaCertificate, qaLists, reportCertificate, reportWithQaCaptures } from './qa-certificate.mjs';
+import { computedGateEligible, validateQaCertificate, qaLists, reportCertificate, reportWithQaCaptures } from './qa-certificate.mjs';
 import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
-import { openPassReason, newRulesBuild } from './qa-progress.mjs';
-import { atomicJson } from './runtime.mjs';
+import { normalizeExpected, openPassReason, newRulesBuild } from './qa-progress.mjs';
+import { atomicJson, canonical } from './runtime.mjs';
 import { withStateMutex, withTaskMutex, withTaskMutexes } from './qa-mutex.mjs';
 import { acceptedScreenPassRemarks, polishRemarks, screenPassRoundStatus } from './qa-remarks.mjs';
 import { screenHoldingDetails } from './qa-screen.mjs';
@@ -60,10 +60,6 @@ export function testerMode(config, { root, issue } = {}) {
   return taskTesterMode(root, issue);
 }
 
-const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
-  : value !== null && typeof value === 'object'
-    ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
-
 // MONO-484: a pass is bound to the effective recipe, not only to its source category.
 // Gate switches (enabled, beforeMerge, earlyStart, screenCheck) are not part of the recipe.
 export function qaRecipeDigest(config) {
@@ -92,12 +88,20 @@ export const qaPublicationFields = pending => Array.isArray(pending) && pending.
   ? { publicationPending: pending, qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {};
 const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
 
-function targetPublicationDebt({ root, issue, head, scope }) {
+function targetPublicationDebt({ root, issue, head, scope, mode = 'ship', state }) {
   try {
     const dir = qaPassFolder(root, issue, head), reportFile = path.join(dir, `${scope}-report.json`);
     if (!fs.existsSync(path.join(dir, `${scope}-launch.json`)) || !fs.existsSync(reportFile)) return null;
     const bytes = fs.readFileSync(reportFile), report = JSON.parse(bytes), cert = reportCertificate(report);
-    if (cert?.verdict !== 'passed' || cert?.gateEligible !== true) return null;
+    let expected = null;
+    try { expected = read(path.join(dir, `${scope}-expected.json`)); } catch {}
+    if (expected?.mode !== undefined && cert?.mode !== expected.mode) return null;
+    if (expected?.recipeSource !== undefined && cert?.recipeSource !== expected.recipeSource) return null;
+    const polish = expected?.polish === true || (mode === 'main-final' && (
+      state?.tasks?.[issue]?.polish === true ||
+      Boolean(state?.projects?.[state?.tasks?.[issue]?.project]?.issues?.find(row => row.issue === issue)?.labels?.includes(POLISH_LABEL))
+    ));
+    if (cert?.verdict !== 'passed' || !computedGateEligible(cert, { polish })) return null;
     const debt = requireQaPublication({ root, issue, head, scope, report, bytes });
     return debt ? { issue, head, scope, reason: debt } : null;
   } catch {
@@ -129,7 +133,7 @@ export function qaPublicationPending({ root, issue, head, mode = 'ship', state }
   const targets = [{ issue, head, scope: 'task' }];
   const proj = projectPassTarget(hostState, issue, mode);
   if (proj) targets.push(proj);
-  return targets.map(target => targetPublicationDebt({ root, ...target })).filter(Boolean);
+  return targets.map(target => targetPublicationDebt({ root, mode, state: hostState, ...target })).filter(Boolean);
 }
 // A polish task closed without changes stays closed by its own gate.json; nothing is validated again (rollback too).
 function closedGate(root, row) {
@@ -303,8 +307,10 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
         return designs;
       });
       if (boundDesigns.length) {
+        const expectedDesigns = normalizeExpected({ screenDesigns: boundDesigns }).screenDesigns;
+        const savedDesigns = Array.isArray(saved.screenDesigns) ? normalizeExpected({ screenDesigns: saved.screenDesigns }).screenDesigns : [];
         need(Array.isArray(saved.screenDesigns)
-          && boundDesigns.every(entry => saved.screenDesigns.some(savedEntry => canonical(savedEntry) === canonical(entry)))
+          && expectedDesigns.every(entry => savedDesigns.some(savedEntry => canonical(savedEntry) === canonical(entry)))
           && (scope === 'project' || boundDesigns.length === saved.screenDesigns.length),
         'QA expectations must include the approved screen designs in host state');
       }

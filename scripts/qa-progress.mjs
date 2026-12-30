@@ -11,7 +11,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { atomicJson, digest, syncDir } from "./runtime.mjs";
+import { atomicJson, canonical, digest, syncDir } from "./runtime.mjs";
 import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
 import { qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
 import { hasShipEvidence } from "./ship-certificate.mjs";
@@ -58,19 +58,65 @@ export function newRulesBuild(dir, scope, expected) {
   return Array.isArray(items) && items.length ? kinded(items) : undefined;
 }
 
-// The key a continuation must match: kind of pass, build, project composition, recipe and expectations fingerprints.
-export function progressKey({ config, issue, head, scope, expected }) {
+const compareCanonical = (a, b) => {
+  const ca = canonical(a), cb = canonical(b);
+  return ca < cb ? -1 : ca > cb ? 1 : 0;
+};
+const sortUnordered = items => Array.isArray(items) ? [...items].sort(compareCanonical) : items;
+const sortEntriesWithList = (items, listKey) => Array.isArray(items)
+  ? sortUnordered(items.map(entry => Array.isArray(entry?.[listKey])
+    ? { ...entry, [listKey]: sortUnordered(entry[listKey]) } : entry))
+  : items;
+
+export function normalizeExpected(expected) {
+  if (!expected || typeof expected !== "object" || Array.isArray(expected)) return expected;
+  return {
+    ...expected,
+    ...(expected.build !== undefined ? { build: sortUnordered(expected.build) } : {}),
+    ...(expected.expectedItems !== undefined ? { expectedItems: sortUnordered(expected.expectedItems) } : {}),
+    ...(expected.taskCriteria !== undefined ? { taskCriteria: sortUnordered(expected.taskCriteria) } : {}),
+    ...(expected.remarks !== undefined ? { remarks: sortEntriesWithList(expected.remarks, "evidence") } : {}),
+    ...(expected.screenDesigns !== undefined ? { screenDesigns: sortEntriesWithList(expected.screenDesigns, "files") } : {}),
+    ...(expected.screenAccepted !== undefined ? { screenAccepted: sortUnordered(expected.screenAccepted) } : {}),
+  };
+}
+export const expectedFingerprint = expected => digest(normalizeExpected(expected));
+export const sameExpectedDigest = (expected, expectedDigest) =>
+  expectedFingerprint(expected) === expectedDigest || digest(expected) === expectedDigest;
+
+function expectationsDigest(expected, { sorted = true } = {}) {
+  const source = sorted ? normalizeExpected(expected) : expected;
+  return digest({
+    expectedItems: source.expectedItems,
+    taskCriteria: source.taskCriteria ?? [],
+    remarks: source.remarks ?? [],
+    base: source.base ?? null, kind: source.kind ?? null, purpose: source.purpose ?? null,
+    ...(source.screenNoiseOnly === true ? { screenNoiseOnly: true } : {}),
+    ...(source.screenDesigns !== undefined ? {
+      screenDesigns: source.screenDesigns,
+      screenAccepted: source.screenAccepted ?? [],
+    } : {}),
+  });
+}
+
+function progressKeyPair({ config, issue, head, scope, expected }) {
   const build = scope === "project" ? [...(expected.build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue))
     : [{ issue, head }];
   const recipe = expected.recipeSource === "file"
     ? publicationDigest(readQaRecipeFile(expected.recipeFile)) : qaRecipeDigest(config);
-  return { pass: `${scope}:${expected.mode ?? "ship"}`, head, project: expected.project ?? null, build, recipe,
-    expectations: digest({ expectedItems: expected.expectedItems, taskCriteria: expected.taskCriteria ?? [], remarks: expected.remarks ?? [],
-      base: expected.base ?? null, kind: expected.kind ?? null, purpose: expected.purpose ?? null,
-      ...(expected.screenNoiseOnly === true ? { screenNoiseOnly: true } : {}),
-      ...(expected.screenDesigns !== undefined ? { screenDesigns: expected.screenDesigns, screenAccepted: expected.screenAccepted ?? [] } : {}) }) };
+  const common = { pass: `${scope}:${expected.mode ?? "ship"}`, head, project: expected.project ?? null, build, recipe };
+  return {
+    key: { ...common, expectations: expectationsDigest(expected, { sorted: true }) },
+    legacyKey: { ...common, expectations: expectationsDigest(expected, { sorted: false }) },
+  };
+}
+
+// The key a continuation must match: kind of pass, build, project composition, recipe and expectations fingerprints.
+export function progressKey(input) {
+  return progressKeyPair(input).key;
 }
 const sameKey = (a, b) => digest(a) === digest(b);
+const matchesKey = (saved, key, legacyKey) => sameKey(saved, key) || sameKey(saved, legacyKey);
 const buildOf = build => JSON.stringify([...(build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue)));
 
 // One host step at a time per task (MONO-529): start, step, pause and settle of every pass of qa/<KEY>/ and the remark
@@ -163,12 +209,12 @@ export function openQaPass(input) {
     const expected = expectedOf(root, issue, head, scope);
     input.checkExpected?.(expected);
     const resumable = expected.kind !== "no-behavior";
-    const key = resumable ? progressKey({ config, issue, head, scope, expected }) : null;
+    const keys = resumable ? progressKeyPair({ config, issue, head, scope, expected }) : null;
     const mainVideo = input.recordingExtension === undefined ? input.mainVideo
       : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
     const opened = recordQaLaunch({ ...input, mainVideo, kind: expected.kind ?? 'behavior',
       ...(expected.mode !== undefined ? { mode: expected.mode } : {}) });
-    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true, launchId: opened.launch.id,
+    const progress = resumable ? startLocked({ file, expected, key: keys.key, legacyKey: keys.legacyKey, issue, head, scope, now, fresh: true, launchId: opened.launch.id,
       itemsFile: input.family === 'gpt' && path.join(path.dirname(file), `gpt-${opened.launch.id}`, 'items.jsonl') }) : null;
     if (!resumable && archiveProgress(file, scope, now)) {
       fs.unlinkSync(file);
@@ -188,22 +234,23 @@ export function startPass({ root, config, issue, head, scope, resumeLaunch, now 
     const expected = expectedOf(root, issue, head, scope);
     // A pass without behavior has no items to continue; its short certificate never needs a progress file.
     need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
-    const key = progressKey({ config, issue, head, scope, expected });
+    const { key, legacyKey } = progressKeyPair({ config, issue, head, scope, expected });
     fs.mkdirSync(path.dirname(file), { recursive: true });
     if (resumeLaunch) {
       const open = readFile(file);
       checkProgressLaunch(root, issue, head, scope, open, resumeLaunch);
-      need(!open.closedAt && sameKey(open.key, key), 'Workbench: начните новый проход через open или launch-claude');
+      need(!open.closedAt && matchesKey(open.key, key, legacyKey), 'Workbench: начните новый проход через open или launch-claude');
     }
-    return startLocked({ file, expected, key, issue, head, scope, now });
+    return startLocked({ file, expected, key, legacyKey, issue, head, scope, now });
   });
 }
-function startLocked({ file, expected, key, issue, head, scope, now, fresh = false, launchId, itemsFile }) {
+function startLocked({ file, expected, key, legacyKey, issue, head, scope, now, fresh = false, launchId, itemsFile }) {
   const current = readFile(file);
-  const unfinished = current && !current.closedAt && sameKey(current.key, key);
+  const unfinished = current && !current.closedAt && matchesKey(current.key, key, legacyKey);
   // Only an unfinished pass on this very key is continued. After a closed one, or on a new build, every item on the current list is checked.
   const results = unfinished ? keptResults(current) : {};
   if (!fresh && unfinished) {
+    current.key = key;
     current.results = results;
     current.resumes = [...(current.resumes ?? []), { at: now }];
     atomicJson(file, current);
@@ -327,11 +374,12 @@ export function settlePass({ root, config, issue, head, scope, ship, shipCertifi
 function settleLocked({ root, config, issue, head, scope, ship, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }) {
   const { file, progress } = openProgress(root, issue, head, scope, "any", resumeLaunch);
   const expected = expectedOf(root, issue, head, scope);
-  if (expectedDigest !== undefined && digest(expected) !== expectedDigest)
+  if (expectedDigest !== undefined && !sameExpectedDigest(expected, expectedDigest))
     return { action: "waiting", reason: "the host expectations changed during the pass" };
   if (expected.screenDesigns !== undefined && screenPassIssues(issue, scope, expected.build, expected.screenDesigns).some(key => !screenLocks.includes(key)))
     return { action: "waiting", reason: "screen sources changed while settling; retry with the current build" };
-  if (!sameKey(progress.key, progressKey({ config, issue, head, scope, expected })))
+  const { key, legacyKey } = progressKeyPair({ config, issue, head, scope, expected });
+  if (!matchesKey(progress.key, key, legacyKey))
     return { action: "waiting", reason: "the pass key changed since the pass started; start a new pass on its current list" };
   const reportFile = path.join(path.dirname(file), `${scope}-report.json`);
   let report, cert;
