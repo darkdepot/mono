@@ -943,13 +943,16 @@ test('MONO-1425: confirmedShip, retiredShip, watcher and history handle identica
     write(rf.receipt, { issue, attempt: 1, deployHead: head });
     assert.deepEqual(retiredShip(root, issue, 1), { repo: 'mayak/app', pr: 12, head, branch: 'main' });
 
-    // Two identical green phase-ship.json must NOT hide a newer parked mono-deliver.json of the same attempt.
+    // Two identical green phase-ship.json must NOT hide a newer parked mono-deliver.json (nor a same-sequence conflict) of the same attempt.
     const legacyGreen = { ...shipReport, sequence: 1 }, parked = { ...shipReport, sequence: 3, status: 'parked', reason: 'blocked', text: 'остановлено' };
     for (const dir of [reports, fallback, path.join(rf.archive, 'reports'), path.join(rf.archive, 'fallback')]) write(path.join(dir, `${issue}-phase-ship.json`), legacyGreen);
     write(reportFile, parked); fs.rmSync(fallbackFile);
     write(path.join(rf.archive, 'reports', `${issue}-mono-deliver.json`), parked);
+    fs.rmSync(path.join(rf.archive, 'fallback', `${issue}-mono-deliver.json`));
+    assert.throws(() => confirmedShip(root, entry), /is not green for this attempt/);
+    assert.throws(() => retiredShip(root, issue, 1), /is not green for this attempt/);
+    write(reportFile, { ...parked, sequence: 1 });
     assert.throws(() => confirmedShip(root, entry), /differs between locations/);
-    assert.throws(() => retiredShip(root, issue, 1), /differs between locations/);
     for (const dir of [reports, fallback, path.join(rf.archive, 'reports'), path.join(rf.archive, 'fallback')]) fs.rmSync(path.join(dir, `${issue}-phase-ship.json`));
 
     // Differing copies are rejected by confirmedShip, watcher, and retiredShip; missing report still throws absent.

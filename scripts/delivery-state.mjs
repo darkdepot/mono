@@ -26,12 +26,23 @@ export function attemptReportFiles(dirs, issue, phase = null, attempt = null) {
   const legacy = phase ? list.map(dir => path.join(dir, `${issue}-phase-${phase}.json`)).filter(fs.existsSync) : [];
   const own = file => { try { const r = readJson(file); return r.kind === "phase" && (attempt === null || r.attempt === attempt); } catch { return false; } };
   if (phase === "ship") {
-    const ownShip = (file, isLegacy) => {
-      try { const r = readJson(file); return r.kind === "phase" && (isLegacy || r.phase === "ship") && (attempt === null || r.attempt === attempt); }
-      catch { return true; }
+    const seqOf = (file, isLegacy) => {
+      try {
+        const r = readJson(file);
+        return r.kind === "phase" && (isLegacy || r.phase === "ship") && (attempt === null || r.attempt === attempt)
+          ? (Number.isInteger(r.sequence) ? r.sequence : null) : false;
+      } catch { return null; }
     };
-    const combined = [...unified.filter(file => ownShip(file, false)), ...legacy.filter(file => ownShip(file, true))];
-    if (combined.length) return combined;
+    const pick = (files, isLegacy) => files.map(file => [file, seqOf(file, isLegacy)]).filter(([, seq]) => seq !== false);
+    const ownUnified = pick(unified, false), ownLegacy = pick(legacy, true);
+    if (ownUnified.length && ownLegacy.length) {
+      const top = rows => rows.some(([, seq]) => seq === null) ? null : Math.max(...rows.map(([, seq]) => seq));
+      const uTop = top(ownUnified), lTop = top(ownLegacy);
+      if (uTop !== null && lTop !== null && uTop !== lTop)
+        return (uTop > lTop ? ownUnified : ownLegacy).map(([file]) => file);
+      return [...ownUnified, ...ownLegacy].map(([file]) => file);
+    }
+    if (ownUnified.length || ownLegacy.length) return [...ownUnified, ...ownLegacy].map(([file]) => file);
   }
   return (unified.length && (!legacy.length || (attempt !== null && unified.some(own) && !legacy.some(own)))) ? unified : (legacy.length ? legacy : unified);
 }
