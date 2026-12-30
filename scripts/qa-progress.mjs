@@ -64,7 +64,7 @@ const compareCanonical = (a, b) => {
 };
 const sortUnordered = items => Array.isArray(items) ? [...items].sort(compareCanonical) : items;
 const sortEntriesWithList = (items, listKey) => Array.isArray(items)
-  ? sortUnordered(items.map(entry => entry && typeof entry === "object" && !Array.isArray(entry) && Array.isArray(entry[listKey])
+  ? sortUnordered(items.map(entry => Array.isArray(entry?.[listKey])
     ? { ...entry, [listKey]: sortUnordered(entry[listKey]) } : entry))
   : items;
 

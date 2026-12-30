@@ -26,14 +26,23 @@ export function attemptReportFiles(dirs, issue, phase = null, attempt = null) {
   const legacy = phase ? list.map(dir => path.join(dir, `${issue}-phase-${phase}.json`)).filter(fs.existsSync) : [];
   const own = file => { try { const r = readJson(file); return r.kind === "phase" && (attempt === null || r.attempt === attempt); } catch { return false; } };
   if (phase === "ship") {
-    const seqOf = (file, isLegacy) => {
+    const classify = (file, isLegacy) => {
       try {
         const r = readJson(file);
-        return r.kind === "phase" && (isLegacy || r.phase === "ship") && (attempt === null || r.attempt === attempt)
-          ? (Number.isInteger(r.sequence) ? r.sequence : null) : false;
-      } catch { return null; }
+        if (r && typeof r === "object" && !Array.isArray(r)) {
+          if (attempt !== null && Number.isInteger(r.attempt) && r.attempt !== attempt) return false;
+          if (!isLegacy && r.kind === "phase" && ["code", "preflight"].includes(r.phase)) return false;
+          if (!isLegacy && r.kind === undefined && r.phase === undefined && r.sequence === undefined
+              && r.capsule === undefined && r.issue === issue && r.stage === "mono-deliver"
+              && r.status === "green" && identity(r)) return false;
+          if (r.kind === "phase" && r.issue === issue && (isLegacy || r.phase === "ship")
+              && (attempt === null || r.attempt === attempt) && Number.isInteger(r.sequence))
+            return r.sequence;
+        }
+      } catch {}
+      return null;
     };
-    const pick = (files, isLegacy) => files.map(file => [file, seqOf(file, isLegacy)]).filter(([, seq]) => seq !== false);
+    const pick = (files, isLegacy) => files.map(file => [file, classify(file, isLegacy)]).filter(([, seq]) => seq !== false);
     const ownUnified = pick(unified, false), ownLegacy = pick(legacy, true);
     if (ownUnified.length && ownLegacy.length) {
       const top = rows => rows.some(([, seq]) => seq === null) ? null : Math.max(...rows.map(([, seq]) => seq));
@@ -42,7 +51,7 @@ export function attemptReportFiles(dirs, issue, phase = null, attempt = null) {
         return (uTop > lTop ? ownUnified : ownLegacy).map(([file]) => file);
       return [...ownUnified, ...ownLegacy].map(([file]) => file);
     }
-    if (ownUnified.length || ownLegacy.length) return [...ownUnified, ...ownLegacy].map(([file]) => file);
+    return [...ownUnified, ...ownLegacy].map(([file]) => file);
   }
   return (unified.length && (!legacy.length || (attempt !== null && unified.some(own) && !legacy.some(own)))) ? unified : (legacy.length ? legacy : unified);
 }

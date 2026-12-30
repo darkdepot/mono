@@ -46,7 +46,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { currentName, monoHome, samePath } from "./mono-home.mjs";
 import process from "node:process";
-import { readUniquePhaseReport, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
+import { attemptReportFiles, readUniquePhaseReport, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
 import { DEATH_EXITS, recordWorkerDeath, switchCommands } from "./orchestrator/worker-deaths.mjs";
 import { appendEvent, appendEvents, readEvents, readWaits, scanWaits } from "./orchestrator/wait.mjs";
@@ -1321,12 +1321,20 @@ function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents
 
 function readPhaseReports(issueKey, entry, reportsDir, nowMs, { emitRejections = false } = {}) {
   const dirs = [...new Set([reportsDir, ...(typeof entry.worktree === "string" ? [path.join(entry.worktree, ".orchestrator")] : [])])];
-  const phases = [];
-  for (const name of ["mono-deliver", "phase-code", "phase-preflight", "phase-ship"]) {
-    const present = dirs.map(dir => path.join(dir, `${issueKey}-${name}.json`)).filter(fs.existsSync);
+  const phases = [], shipFiles = attemptReportFiles(dirs, issueKey, "ship", entry.attempt), shipSet = new Set(shipFiles);
+  let ship = null;
+  const groups = [[shipFiles, true]];
+  for (const name of ["mono-deliver", "phase-code", "phase-preflight"]) {
+    const present = dirs.map(dir => path.join(dir, `${issueKey}-${name}.json`)).filter(file => fs.existsSync(file) && !shipSet.has(file));
     if (!present.length) continue;
-    const isPhaseFile = file => { try { return JSON.parse(fs.readFileSync(file, "utf8"))?.kind === "phase"; } catch { return false; } };
-    if (name === "mono-deliver" && !present.some(isPhaseFile)) continue;
+    const isPhase = file => { try { return JSON.parse(fs.readFileSync(file, "utf8"))?.kind === "phase"; } catch { return false; } };
+    const own = present.filter(file => { try { const r = JSON.parse(fs.readFileSync(file, "utf8")); return !(Number.isInteger(r?.attempt) && r.attempt !== entry.attempt); } catch { return true; } });
+    const group = own.length ? own : present;
+    if (name === "mono-deliver" && !group.some(isPhase)) continue;
+    groups.push([group, false]);
+  }
+  for (const [present, isShip] of groups) {
+    if (!present.length) continue;
     try {
       const stats = present.map(file => fs.statSync(file));
       if (stats.some(stat => stat.size > 4 * 1024 * 1024 || stat.mtimeMs > nowMs + FS_TIMESTAMP_SLACK_MS)) continue;
@@ -1343,17 +1351,19 @@ function readPhaseReports(issueKey, entry, reportsDir, nowMs, { emitRejections =
       }
       const publishedAtMs = Date.parse(report.publishedAt);
       if (emitRejections && (!Number.isFinite(publishedAtMs) || publishedAtMs > nowMs + FS_TIMESTAMP_SLACK_MS)) continue;
-      phases.push({ file, stat, report, publishedAtMs });
-    } catch { if (present.length > 1) return { conflict: true, phases }; }
+      const parsed = { file, stat, report, publishedAtMs };
+      if (isShip) ship = parsed;
+      phases.push(parsed);
+    } catch { if (present.length > 1) return { conflict: true, phases, ship: null }; }
   }
-  return { conflict: false, phases };
+  return { conflict: false, phases, ship };
 }
 
 function checkPhase(log, entry, nowMs) {
   if (entry?.stage !== "mono-deliver" || !isCorrelatedDeliveryLog(log, entry)) return false;
   const roots = [args.root, path.join(entry.worktree, ".orchestrator")];
-  const { conflict, phases } = readPhaseReports(log.issue, entry, path.join(roots[0], "reports"), nowMs, { emitRejections: true });
-  if (conflict) { warnOnce(`phase report in both locations for ${log.issue}`); return false; }
+  const { conflict, phases, ship } = readPhaseReports(log.issue, entry, path.join(roots[0], "reports"), nowMs, { emitRejections: true });
+  if (conflict) { warnOnce(`phase report in both locations for ${log.issue}`); return { conflict: true, awaitingGreenShip: true }; }
   for (const { file, stat, report } of phases) {
     const version = `${stat.mtimeMs}:${stat.size}`;
     const key = `phase:${file}`;
@@ -1392,17 +1402,17 @@ function checkPhase(log, entry, nowMs) {
   // while the collector of this attempt lives; a stopped collector is a stall to report.
   const roundFile = [path.join(roots[0], "reports", roundRequestName(log.issue, entry.attempt)),
     path.join(roots[1], roundRequestName(log.issue, entry.attempt))].find(file => fs.existsSync(file));
-  const latest = phases[0] ?? null;
-  if (!roundFile) return phases.length ? { waiting: false, pending: false, latest } : false;
+  const latest = ship ?? phases[0] ?? null;
+  if (!roundFile) return phases.length ? { waiting: false, pending: false, latest, ship } : false;
   try {
     const round = JSON.parse(fs.readFileSync(roundFile, "utf8"));
-    if (admissionFor(readLedger(args.root, log.issue, entry.attempt), round.request?.collectionId)?.result) return { waiting: false, pending: false, latest };
-  } catch { return { waiting: false, pending: false, latest }; }
+    if (admissionFor(readLedger(args.root, log.issue, entry.attempt), round.request?.collectionId)?.result) return { waiting: false, pending: false, latest, ship };
+  } catch { return { waiting: false, pending: false, latest, ship }; }
   const transport = workerTransport(entry.transport);
   const collecting = collectorAlive(args.root, log.issue, entry.attempt);
   const waiting = collecting && (!transport?.waitingPhase ||
     (writerPidState(entry) === "alive" && processStart(entry.pid) === entry.procStart && transport.waitingPhase(entry, roundFile) !== null));
-  return { waiting, collecting, pending: true, latest };
+  return { waiting, collecting, pending: true, latest, ship };
 }
 
 // A worker that stopped (parked, blocked, needs a decision, failed) or finished
@@ -1420,14 +1430,19 @@ function stopDetail(value) {
   return typeof value === "string" && value.trim() ? value.trim().replace(/\s+/g, "_").slice(0, DETAIL_SNIPPET_LENGTH) : "-";
 }
 
-function checkStop(log, entry, report, latestPhase, nowMs) {
-  const candidates = [];
-  if (latestPhase) candidates.push({ file: latestPhase.file, stat: latestPhase.stat, report: latestPhase.report });
-  // The snapshot correlatedReport already checked: no second read that a replacement could split.
-  if (report !== null) candidates.push({ file: report.reportPath, stat: report.stat, report: report.report });
+function checkStop(log, entry, report, latestPhase, shipPhase, nowMs) {
   const at = candidate => { const ms = Date.parse(candidate.report?.publishedAt); return Number.isFinite(ms) ? ms : candidate.stat.mtimeMs; };
-  candidates.sort((a, b) => at(b) - at(a));
-  const source = candidates[0];
+  let source;
+  if (shipPhase) {
+    source = { file: shipPhase.file, stat: shipPhase.stat, report: shipPhase.report };
+  } else {
+    const candidates = [];
+    if (latestPhase) candidates.push({ file: latestPhase.file, stat: latestPhase.stat, report: latestPhase.report });
+    // The snapshot correlatedReport already checked: no second read that a replacement could split.
+    if (report !== null) candidates.push({ file: report.reportPath, stat: report.stat, report: report.report });
+    candidates.sort((a, b) => at(b) - at(a));
+    source = candidates[0];
+  }
   if (!source || log.stat.mtimeMs > source.stat.mtimeMs + args.stallSec * 1000) return;
   // A resume after the publication registers a new launch time: the worker runs again.
   if (Date.parse(entry?.last_activity_at) > Math.max(at(source), source.stat.mtimeMs)) return;
@@ -1539,8 +1554,9 @@ function scan() {
     const waitingOnPhase = checkPhase(attemptLog, registryEntry, nowMs);
     // Both report and green events can start landing. A blocked history write
     // leaves the phase unannounced so the next scan retries its publishedAt.
-    if (!waitingOnPhase?.awaitingGreenShip || report?.report.status !== "green") checkReport(log, report, nowMs);
-    if (!waitingOnPhase?.awaitingGreenShip) checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
+    const blockGreenReport = waitingOnPhase?.awaitingGreenShip || (waitingOnPhase?.ship && waitingOnPhase.ship.report.status !== "green");
+    if (!blockGreenReport || report?.report.status !== "green") checkReport(log, report, nowMs);
+    if (!waitingOnPhase?.awaitingGreenShip) checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, waitingOnPhase?.ship ?? null, nowMs);
     if (!waitingOnPhase?.waiting) checkLog(attemptLog, report, registry, nowMs, waitingOnPhase?.pending, waitingOnPhase?.latest ?? null, getPower, waitingOnPhase?.collecting);
   }
   checkRegistry(registry, nowMs);

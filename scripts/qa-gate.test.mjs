@@ -13,6 +13,7 @@ import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap, awakeWindow } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks, addRemarks, applyRemarkOutcomes, acceptScreenRemark, screenRoundStatus } from './qa-remarks.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
+import { designArtifactFingerprint } from './design-artifacts.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { releaseScope, sleepCheck } from './orchestrator/qa.mjs';
@@ -2585,17 +2586,26 @@ test('MONO-1425 progressKey, expectedDigest and screenDesigns ignore list order 
   pub('report', { certificate: `mono-qa certificate\n${JSON.stringify({ ...cert, pass: p4 })}` });
   assert.equal(settleWith(runtimeDigest(live)), 'closed');
 
-  // qa-gate approved screenDesigns check ignores files[] order and rejects missing files.
-  const design = screenDesignFixture(path.join(f.root, 'approved'), f.issue, { images: ['01-home-default.png', '02-home-empty.png'] });
+  // qa-gate approved screenDesigns check passes end-to-end when files[] order differs, and rejects missing files.
+  fs.rmSync(progPath, { force: true });
+  const snap = path.join(f.root, 'approved'), design = screenDesignFixture(snap, f.issue, { legacy: true });
+  const img1 = '01-settings-default.png', img2 = '02-settings-empty.png';
+  fs.writeFileSync(path.join(snap, 'design', img2), 'second approved screenshot');
+  const dFiles = [img1, img2], dImages = designArtifactFingerprint(path.join(snap, 'design'), dFiles);
+  fs.writeFileSync(design.manifest, JSON.stringify({ issue: f.issue, recordId: 'design-record', images: dImages, directory: 'design', tool: 'wonder', files: dFiles }));
   const sSaved = f.save('task');
-  f.state.tasks[f.issue].screenDesigns = [{ manifest: design.manifest, images: design.images, files: ['01-home-default.png', '02-home-empty.png'] }];
+  const shot2 = path.join(sSaved.dir, 'build2.png'); fs.writeFileSync(shot2, 'build screenshot 2');
+  const cap1 = design.capture(f.root, f.head);
+  cap1.images = dImages;
+  cap1.screens.push({ ...cap1.screens[0], image: img2, state: 'empty', screenshot: shot2 });
+  f.state.tasks[f.issue].screenDesigns = [{ manifest: design.manifest, images: dImages, files: [img1, img2] }];
   f.saveState();
-  sSaved.expected.screenDesigns = [{ manifest: design.manifest, images: design.images, files: ['02-home-empty.png', '01-home-default.png'] }];
-  sSaved.cert.screenComparison = [design.capture(sSaved.dir, f.head)];
-  sSaved.flush();
-  assert.doesNotMatch(qaDeliveryState(f.input).reason, /QA expectations must include the approved screen designs/);
-  sSaved.expected.screenDesigns = [{ manifest: design.manifest, images: design.images, files: ['01-home-default.png'] }];
-  sSaved.flush();
+  sSaved.expected.screenDesigns = [{ manifest: design.manifest, images: dImages, files: [img2, img1] }];
+  sSaved.cert.screenComparison = [cap1];
+  pub('expected', sSaved.expected);
+  pub('report', { certificate: `mono-qa certificate\n${JSON.stringify(sSaved.cert)}` });
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+  pub('expected', { ...sSaved.expected, screenDesigns: [{ manifest: design.manifest, images: dImages, files: [img1] }] });
   assert.match(qaDeliveryState(f.input).reason, /QA expectations must include the approved screen designs/);
 });
 
