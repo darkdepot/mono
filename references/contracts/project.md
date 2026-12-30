@@ -107,23 +107,19 @@ Project body.
 
 ## PC-013 — Idea state
 
-In Idea, keep the three-section concise description defined in PC-005 and a
-Project Brief document following `references/brief.md`; PRD, Tech Spec, and
-execution Issues must not exist yet. The PC-005 map Project exception applies
-until its own Idea stage: an item line and optional «Зависит от» line, no Brief.
-Idea then handles it as a Project without the three sections: preserve the
-whole replaced body in the Brief’s «Отброшено», then write the three sections
-and Brief under the ordinary approval rules. Before replacing the body, preserve the
-whole replaced text in the Brief’s «Отброшено», with its source and reason: verbatim
-except harsh passages (`references/owner-dialog.md`), each replaced by a bracketed
-paraphrase with the same meaning. Idea's read-back compares the archive with that
-copy, not with the original body; archive entries already written stay unchanged.
-The approval comment retains the approved snapshot, a Brief link, and `consent=start`
-(or `consent=defer` when the owner leads the Project).
-Idea approval always remains with the owner; with `consent=start` the Project moves
-directly to Research without a second start question, while with `consent=defer`
-each stage and the start wait for the owner. An owner who only postpones the start
-keeps `consent=start` plus the visible line «Старт работ за владельцем.».
+In Idea, keep the three-section description (PC-005); PRD, Tech Spec, and
+execution Issues must not exist yet. Create a Project Brief (`references/brief.md`)
+only for the full path or when replacing an existing body; a short package omits
+the Brief (`skills/orchestrator/references/stages.md`). A map Project (PC-005)
+stays without a Brief until its own Idea stage. Before replacing any body,
+archive the replaced text in the Brief’s «Отброшено» with source and reason,
+verbatim except harsh passages (`references/owner-dialog.md`) paraphrased in
+brackets; read-back compares with that copy, and prior archives stay unchanged.
+The approval comment keeps the snapshot, a Brief link when a Brief exists, and
+`consent=start` (or `consent=defer` when the owner leads). Idea approval stays
+with the owner: `consent=start` proceeds to preparation (short package or
+Research) without a second start question, `consent=defer` waits on the owner,
+and «Старт работ за владельцем.» with `consent=start` postpones only the start.
 
 ## PC-014 — Discovery state
 

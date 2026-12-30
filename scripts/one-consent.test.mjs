@@ -879,3 +879,41 @@ test('MONO-1124 compat-3: legacy bundled Idea approval with edited body and unre
   const startIdea = { id: 'start-over-old-idea', createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=idea idea=old-idea-missing-heading\napproval_status=approved\n\`\`\`` };
   assert.throws(() => dispatchIdea(writeSnap(path.join(root, 'old-idea-by-idea'), { body: bodyWithoutHeadings, comments: [oldBrokenIdea, startIdea], approvalComment: startIdea, issueKey: 'MONO-901' }), cfgRu, 'MONO-901'), /idea-gate: fail: missing-heading/);
 });
+
+test('MONO-1433: Idea recorded without brief passes verify, dispatchIdea and checkResearchSnapshot for first short-package task', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-nb-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const out = path.join(root, 'idea-no-brief');
+  const config = write(path.join(root, 'config.json'), { projectName: 'Demo Product', languages: { linear: 'Russian' } });
+  const run = cli([
+    'record', '--draft', write(path.join(root, 'approved.md'), ideaDraft), '--project', projectId,
+    '--decision', write(path.join(root, 'decision.md'), 'Решение владельца: согласен.\nВедёт оркестратор.\n'),
+    '--config', config, '--out', out,
+  ]);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
+  const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+  assert.ok(!/^Бриф:/m.test(comment));
+
+  const ideaComment = { id: 'idea-nb-1', createdAt: '2026-12-23T01:00:00.000Z', body: comment };
+  const dump = path.join(root, 'dump');
+  write(path.join(dump, 'project.json'), { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-23T00:00:00.000Z', status: { name: 'Idea' }, content: body, trashed: false }] });
+  write(path.join(dump, 'comments-1.request.json'), {});
+  write(path.join(dump, 'comments-1.json'), { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [ideaComment] } }] });
+  const verified = cli(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', config]);
+  assert.equal(verified.status, 0, verified.stdout + verified.stderr);
+  assert.equal(JSON.parse(verified.stdout.trim().split('\n')[1]).code, 'pass');
+
+  const shortStart = { id: 'short-nb-1', createdAt: '2026-12-23T01:10:00.000Z', body: `Старт короткого пакета.\n\n\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901,T2:MONO-902 by=idea idea=idea-nb-1\napproval_status=approved\n\`\`\`` };
+  const shortSnap = writeSnap(path.join(root, 'snap-short'), { body, comments: [ideaComment, shortStart], approvalComment: shortStart, issueKey: 'MONO-901' });
+  const shortVerdict = dispatchIdea(shortSnap, cfgRu, 'MONO-901');
+  assert.equal(shortVerdict.code, 'pass');
+  assert.equal(shortVerdict.recordId, ideaComment.id);
+  assert.equal(checkResearchSnapshot(shortSnap, cfgRu, shortVerdict).code, 'not-required');
+
+  const directSnap = writeSnap(path.join(root, 'snap-direct'), { body, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-901' });
+  const directVerdict = dispatchIdea(directSnap, cfgRu, 'MONO-901');
+  assert.equal(directVerdict.code, 'pass');
+  assert.equal(directVerdict.recordId, ideaComment.id);
+  assert.equal(checkResearchSnapshot(directSnap, cfgRu, directVerdict).code, 'not-required');
+});
