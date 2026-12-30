@@ -2172,6 +2172,98 @@ function hasOpenSleep(events, to) {
   return asleep;
 }
 
+const ENV_RETRY_DELAY_MINUTES = [5, 15, 60];
+export function environmentRetryDeadline(count, lastFailedAt, nowMs = Date.now()) {
+  if (!Number.isInteger(count) || count < 2) return null;
+  const lastMs = typeof lastFailedAt === "number" ? lastFailedAt : Date.parse(lastFailedAt ?? "");
+  if (!Number.isFinite(lastMs) || !Number.isFinite(nowMs) || lastMs > nowMs) return null;
+  const delayMin = ENV_RETRY_DELAY_MINUTES[Math.min(count - 2, ENV_RETRY_DELAY_MINUTES.length - 1)];
+  return lastMs + delayMin * 60_000;
+}
+
+const readOptionalArray = file => {
+  try { const value = readJson(file); return Array.isArray(value) ? value : []; }
+  catch { return []; }
+};
+
+const collectionSeq = id => Number(/:([1-9][0-9]*)$/.exec(id ?? "")?.[1] ?? Number.NaN);
+const compareReceipts = (a, b) => {
+  const ta = Date.parse(a.recordedAt ?? ""), tb = Date.parse(b.recordedAt ?? "");
+  if (Number.isFinite(ta) && Number.isFinite(tb)) return ta - tb || String(a.recordedAt).localeCompare(String(b.recordedAt));
+  const sa = collectionSeq(a.collectionId), sb = collectionSeq(b.collectionId);
+  if (Number.isFinite(sa) && Number.isFinite(sb) && sa !== sb) return sa - sb;
+  return String(a.recordedAt).localeCompare(String(b.recordedAt));
+};
+
+const attemptPinsDir = pinsFile => (typeof pinsFile === "string" && pinsFile ? path.dirname(currentName(pinsFile)) : null);
+
+// Single cooldown source for collector and wait-round: counts the trailing all-environment
+// not-reviewed streak for this head/contract (after any reviewRetry) and returns its retry
+// deadline in ms, or null when no cooldown applies (or when the latest timestamp is missing/corrupted/future).
+export function environmentRetryAt(request, { nowMs = Date.now(), pinsFile = request?.pins?.file, evidenceRoot = request?.evidenceRoot } = {}) {
+  const pinsDir = attemptPinsDir(pinsFile);
+  if (!pinsDir || typeof evidenceRoot !== "string" || !evidenceRoot ||
+      !/^[a-f0-9]{40}$/.test(request?.head ?? "")) return null;
+  const resolvedPins = currentName(pinsFile);
+  const issue = issueOf(resolvedPins);
+  if (!issue) return null;
+  const pins = readOptionalJson(resolvedPins);
+  const snapshotDir = pins?.fullSnapshot?.directory ?? path.join(pinsDir, "snapshot");
+  let contract;
+  try { contract = fs.readFileSync(path.join(snapshotDir, `issue-${issue}.md`), "utf8"); } catch { return null; }
+  for (const change of readOptionalArray(path.join(pinsDir, "task-changes.json"))) {
+    if (change && change.status !== "pending") contract += `\n\n## Изменение задачи ${change.number} (${change.url})\n${change.text}`;
+  }
+  const contractDigest = digest(contract);
+  let voided = [];
+  try { voided = readVoidedRounds(pinsDir); } catch {}
+  let entries;
+  try { entries = receiptHistoryEntries(evidenceRoot, { sinceNs: pinsHistoryFloorNs(resolvedPins) }); } catch { return null; }
+  const onHead = entries.flatMap(({ receipt }) =>
+    receipt?.producer === REVIEW_PRODUCER &&
+    receipt.head === request.head &&
+    typeof receipt.pins?.file === "string" && currentName(receipt.pins.file) === resolvedPins &&
+    receipt.review && receipt.review.outcome !== "refused" &&
+    receipt.review.contractDigest === contractDigest &&
+    !isVoidedRound(receipt, voided) ? [receipt] : []
+  ).sort(compareReceipts);
+  let start = onHead.length;
+  while (start > 0 && onHead[start - 1].review.outcome === "not-reviewed") start--;
+  let streak = onHead.slice(start);
+  if (streak.length < 2) return null;
+  const nowIso = new Date(nowMs).toISOString();
+  const retries = readOptionalArray(path.join(pinsDir, "review-retries.json"))
+    .filter(retry => typeof retry?.recordedAt === "string" && retry.recordedAt <= nowIso && retry.void === undefined);
+  for (let index = streak.length - 1; index >= 0; index--) {
+    const afterMs = Date.parse(streak[index].recordedAt ?? "");
+    const nextMs = index + 1 < streak.length ? Date.parse(streak[index + 1].recordedAt ?? "") : Infinity;
+    if (Number.isFinite(afterMs) && retries.some(retry => {
+      const retryMs = Date.parse(retry.recordedAt);
+      return Number.isFinite(retryMs) && retryMs > afterMs && (!Number.isFinite(nextMs) || retryMs < nextMs);
+    })) {
+      streak = streak.slice(index + 1);
+      break;
+    }
+  }
+  if (streak.length < 2 || !streak.every(receipt => receipt.review.cause === "environment")) return null;
+  return environmentRetryDeadline(streak.length, streak.at(-1).recordedAt, nowMs);
+}
+
+function preAdmissionBudgetStartMs(request, startMs, nowMs) {
+  let floorMs = Math.max(startMs, environmentRetryAt(request, { nowMs }) ?? startMs);
+  const pinsDir = attemptPinsDir(request?.pins?.file);
+  if (!pinsDir) return floorMs;
+  const lastRetry = readOptionalArray(path.join(pinsDir, "review-retries.json"))
+    .filter(retry => retry && retry.void === undefined).at(-1);
+  const lastChange = readOptionalArray(path.join(pinsDir, "task-changes.json"))
+    .filter(change => change && change.status !== "pending").at(-1);
+  for (const entry of [lastRetry, lastChange]) {
+    const ms = typeof entry?.recordedAt === "string" ? Date.parse(entry.recordedAt) : Number.NaN;
+    if (Number.isFinite(ms) && ms <= nowMs && ms > floorMs) floorMs = ms;
+  }
+  return floorMs;
+}
+
 // Worker side: wait until the collector records the result of exactly this request.
 // The collector starts with the attempt just after the worker and refreshes
 // consumed/<KEY>-a<N>/collector-heartbeat.json; waitForRound exits non-zero with reason
@@ -2213,13 +2305,16 @@ export async function waitForRound(roundFile, pollMs = 2000, options = {}) {
     tick += 1;
     const found = admissionFor(readLedger(request.root, round.issue, round.attempt), request.collectionId);
     if (found && found.admission.requestDigest !== hash) throw new Error(`collectionId ${request.collectionId} already admitted for another request; use a new collectionId`);
-    if (found?.result) {
-      if (canonical(readJson(roundFile)) !== canonical(round)) throw new Error("round request changed while waiting");
-      return found.result;
-    }
+    const currentRound = readOptionalJson(roundFile);
+    if (currentRound !== null && canonical(currentRound) !== canonical(round)) throw new Error("round request changed while waiting");
+    if (found?.result && currentRound !== null) return found.result;
     const nowMs = now();
     const startMs = fs.statSync(roundFile).mtimeMs;
-    const waitAwake = exceededAwake(startMs, nowMs, limitMs, false);
+    const admittedMs = found ? Date.parse(found.admission.admittedAt ?? "") : Number.NaN;
+    const waitStartMs = Number.isFinite(admittedMs)
+      ? Math.max(startMs, admittedMs)
+      : preAdmissionBudgetStartMs(request, startMs, nowMs);
+    const waitAwake = exceededAwake(waitStartMs, nowMs, limitMs, false);
     if (waitAwake) {
       throw new Error(`timed-out: wait-round exceeded ${timeout.totalSec}s (evidenceLimitSec ${timeout.evidenceLimitSec}s + waitSec ${timeout.waitSec}s); ${waitAwake.text}`);
     }

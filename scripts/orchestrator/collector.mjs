@@ -7,7 +7,7 @@ import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimeP
 import { currentNames, samePath } from "../mono-home.mjs";
 import { findShipReportFile } from "../delivery-state.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles, taskChanges } from "./command-state.mjs";
-import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, dispatchEvidenceRoots, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
+import { cleanRounds, needsGreptileCalls, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, dispatchEvidenceRoots, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, environmentRetryAt, RoundWaiting, verificationCommandMatches, COLLECTOR_HEARTBEAT_MS, writeCollectorHeartbeat } from "../review-rounds.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
 import { GREPTILE_CHECK, observationRequest, observeGreptileComments, decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
@@ -598,6 +598,17 @@ async function collectRound(options, io = {}) {
   if (known) {
     if (known.admission.requestDigest !== requestDigest(round.request)) attention(options, "request", `collectionId ${round.request.collectionId} already admitted for another request`);
     return { entry };
+  }
+  if (entry.pins) {
+    const nowMs = typeof io.now === "function" ? io.now() : Date.now();
+    const pins = effectivePins(entry);
+    const retryAtMs = environmentRetryAt(round.request, { nowMs, pinsFile: entry.pins.file, evidenceRoot: pins.evidenceRoot });
+    if (retryAtMs !== null && nowMs < retryAtMs) {
+      const reason = `environment retry waiting until ${new Date(retryAtMs).toISOString()}`;
+      lastCollectOutcome.set(options, { waiting: true, reason });
+      attention(options, round.request.collectionId, reason);
+      return { entry };
+    }
   }
   let admitted;
   try { admitted = await admitCollection(options.root, round, path.dirname(files[0])); }
