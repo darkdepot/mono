@@ -2495,3 +2495,47 @@ test('MONO-1135 verifyQaForAutoMerge waits only for risky non-release tasks and 
   // The owner switched QA off: its old failure holds nothing.
   assert.equal(check({ ...qaConfig, qa: { ...qaConfig.qa, enabled: false } }).reason, 'владелец отключил тестировщика');
 });
+
+test('MONO-1418 R1-4: autoMergePr and tryAutoMergeAttempt propagate publication debt, write gate.json, and keep it on auto-close', async t => {
+  const env = initRepo(t, 'mono-1418-am-');
+  const { writeQaFixtureInputs, writeFixtureVideo, fixtureReport } = await import('./fixtures/qa-publication.mjs');
+  const { openQaPass, publishPassFile, settlePass } = await import('./qa-progress.mjs');
+  const issue = 'ACME-1418', base = env.commit({ 'a.txt': 'base\n' }, 'base'), head = env.commit({ 'a.txt': 'change\n' }, 'change');
+  const qa = writeQaFixtureInputs({ root: env.root, issue, head, base });
+  const config = { schemaVersion: 1, projectName: 'Маяк', linearTeam: 'ACME', languages: { linear: 'Russian', repo: 'English' },
+    deploy: { targets: [{ kind: 'pack' }] }, qa: { ...qa.config.qa, beforeMerge: true } };
+  const configPath = path.join(env.repo, '.agents/mono-workflow.config.json');
+  atomicJson(configPath, config);
+  const opened = openQaPass({ ...qa, config, family: 'claude', model: 'fixture', effort: 'high', mainVideo: qa.mainVideo });
+  writeFixtureVideo(qa.mainVideo);
+  publishPassFile({ ...qa, part: 'report', bytes: Buffer.from(JSON.stringify(fixtureReport(qa, opened)) + '\n') });
+  assert.equal(settlePass({ ...qa, config }).action, 'closed');
+
+  const snap = () => ({ head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', viewer: 'owner',
+    requiredChecks: ['validate'], checks: [{ __typename: 'CheckRun', name: 'validate', head, status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    reviews: [{ id: 1, state: 'APPROVED', commit_id: head, submitted_at: '2026-12-30T00:00:00Z', user: { login: 'reviewer' } }], threads: [], botComments: [] });
+  const prRes = await autoMergePr({ repo: 'acme/app', pr: 1, head, root: env.root, issue, configPath, shipCertificate: qa.shipCertificate },
+    { readShipSnapshot: snap, gh: () => '', ghJson: () => ({ merge_commit_sha: '9'.repeat(40) }) });
+  assert.equal(prRes.merged, true);
+  assert.equal(prRes.publicationPending?.length, 1);
+  assert.match(prRes.qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
+  const gate = JSON.parse(fs.readFileSync(path.join(qa.dir, 'gate.json'), 'utf8'));
+  assert.deepEqual([gate.state, gate.publicationPending?.length], ['passed', 1]);
+
+  const nowMs = Date.now(), iso = d => new Date(nowMs + d).toISOString();
+  const passingReceipt = { producer: REVIEW_PRODUCER, head, base, review: { outcome: 'clean', round: 1 }, consistency: { passed: true, error: null }, verification: { source: 'ci', exitCode: 0 } };
+  atomicJson(path.join(env.evidenceRoot, `${head}.json`), { receipt: passingReceipt, checksum: digest(passingReceipt) });
+  atomicJson(path.join(env.root, 'workers.json'), { [issue]: { issue, attempt: 1, stage: 'mono-deliver', risk: 'risky', worktree: env.repo, config: configPath, evidenceRoot: env.evidenceRoot, spawned_at: iso(-120_000), ...FIXTURE_IDENTITY } });
+  const phaseBase = { issue, attempt: 1, stage: 'mono-deliver', kind: 'phase', ...FIXTURE_IDENTITY };
+  atomicJson(path.join(env.root, 'reports', `${issue}-phase-code.json`), { ...phaseBase, phase: 'code', sequence: 1, status: 'done', head, publishedAt: iso(-60_000), capsule: { phase: 'code', head, decisions: [], writable_roots: [env.repo] } });
+  atomicJson(path.join(env.root, 'reports', `${issue}-phase-ship.json`), { ...phaseBase, phase: 'ship', sequence: 2, status: 'green', head, publishedAt: iso(-10_000), pr: 1, prReport: { repo: 'acme/app', number: 1, head, checks: { passed: 1, total: 1 }, mergeState: 'CLEAN' }, capsule: { phase: 'ship', head, decisions: [], writable_roots: [env.repo] } });
+  const pending = [{ issue, head, scope: 'task', reason: 'не опубликовано: matching publication confirmation is missing' }];
+  const line = 'отчёт тестировщика или видео ещё не опубликованы в Linear, опубликуйте';
+  const amRes = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, {
+    now: () => nowMs, recordGreenShip: () => {},
+    runDeploy: async () => ({ state: 'merged', closed: true, outcome: 'влито, ждёт выпуска', merge: '9'.repeat(40), targets: [0], publicationPending: pending, qaPublicationPending: line }),
+  });
+  assert.deepEqual([amRes.action, amRes.closed, amRes.publicationPending?.length, amRes.qaPublicationPending], ['merged', true, 1, line]);
+  const saved = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+  assert.deepEqual([saved.publicationPending?.length, saved.qaPublicationPending], [1, line]);
+});

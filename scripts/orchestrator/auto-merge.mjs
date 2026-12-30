@@ -23,7 +23,7 @@ import {
   verifyPreflight,
 } from '../gate.mjs';
 import { protectedInput, workerGrants } from '../decision-storage.mjs';
-import { TESTER_LINES, qaDeliveryState, testerMode } from '../qa-gate.mjs';
+import { TESTER_LINES, keepConfirmedGate, qaDeliveryState, qaPublicationFields, qaPublicationPending, testerMode } from '../qa-gate.mjs';
 import { isShipReply, recordGreenShip } from '../late-pr-remarks.mjs';
 import { gh, ghJson, urgentRemark } from '../pr-publications.mjs';
 import { requestFromAttempt, runDeploy } from '../deploy.mjs';
@@ -435,7 +435,7 @@ export function verifyQaForAutoMerge(
     ...(resolvedShip ? { ship: resolvedShip } : {}),
   });
   if (qa.state === 'passed' || qa.state === 'not-connected') {
-    return { ok: true, state: qa.state, reason: null };
+    return { ok: true, state: qa.state, reason: null, ...(qa.state === 'passed' ? { qa, effectiveRoot } : {}) };
   }
   if (qa.state === 'waiting') {
     return { ok: false, waiting: true, state: 'waiting', reason: qa.reason || `QA waiting on head ${head}` };
@@ -864,22 +864,30 @@ export async function tryAutoMergeAttempt(options, io = {}) {
           console.error(`linear-sync: warning: issueMerged(${issue}) failed: ${error?.message ?? error}`);
         }
       }
+      const pubFieldsOf = source => {
+        const list = source?.publicationPending ?? source?.qa?.publicationPending;
+        if (Array.isArray(list) && list.length) return qaPublicationFields(list);
+        return source?.qaPublicationPending ? { qaPublicationPending: source.qaPublicationPending } : {};
+      };
+      const mergedPub = pubFieldsOf(merged);
       if (merged.closed === true) {
-        saveState({ status: 'closed', merge: merged.merge, outcome: merged.outcome ?? null });
-        return { action: 'merged', closed: true, merge: merged.merge, outcome: merged.outcome ?? null };
+        saveState({ status: 'closed', merge: merged.merge, outcome: merged.outcome ?? null, ...mergedPub });
+        return { action: 'merged', closed: true, merge: merged.merge, outcome: merged.outcome ?? null, ...mergedPub };
       }
       const autoCloseable = io.canAutoCloseRun ? io.canAutoCloseRun(root, request.head, merged) : canAutoCloseRun(root, request.head);
       if (merged.state === 'merged' && autoCloseable) {
         const closed = await deployFn('outcome', request, io.clock);
-        saveState({ status: 'closed', merge: merged.merge, outcome: closed?.outcome ?? null });
-        return { action: 'merged', closed: true, merge: merged.merge, outcome: closed?.outcome ?? null };
+        const closedPub = pubFieldsOf(closed);
+        const effectivePub = Object.keys(closedPub).length ? closedPub : (closed?.qa ? {} : mergedPub);
+        saveState({ status: 'closed', merge: merged.merge, outcome: closed?.outcome ?? null, ...effectivePub });
+        return { action: 'merged', closed: true, merge: merged.merge, outcome: closed?.outcome ?? null, ...effectivePub };
       }
       if (merged.state === 'waiting-validation' && autoCloseable) {
-        saveState({ status: 'awaiting-validation', merge: merged.merge, nextAt: now() + pollCiMs });
-        return { action: 'merged', closed: false, awaitingValidation: true, merge: merged.merge };
+        saveState({ status: 'awaiting-validation', merge: merged.merge, nextAt: now() + pollCiMs, ...mergedPub });
+        return { action: 'merged', closed: false, awaitingValidation: true, merge: merged.merge, ...mergedPub };
       }
-      saveState({ status: 'merged-awaiting-deploy', merge: merged.merge, targets: merged.targets ?? [] });
-      return { action: 'merged', closed: false, merge: merged.merge, targets: merged.targets ?? [] };
+      saveState({ status: 'merged-awaiting-deploy', merge: merged.merge, targets: merged.targets ?? [], ...mergedPub });
+      return { action: 'merged', closed: false, merge: merged.merge, targets: merged.targets ?? [], ...mergedPub };
     }
     if (merged?.state === 'blocked' && merged.qa === 'waiting') {
       saveState({ status: 'waiting-qa', reason: merged.reason ?? 'waiting QA', nextAt: now() + pollQaMs });
@@ -1016,7 +1024,8 @@ export async function autoMergePr(
       throw error;
     }
     if (snapshot.state === 'MERGED') {
-      return { merged: true, alreadyMerged: true, head: snapshot.head };
+      const pending = root && issue ? qaPublicationPending({ root, issue, head: snapshot.head }) : [];
+      return { merged: true, alreadyMerged: true, head: snapshot.head, ...qaPublicationFields(pending) };
     }
     if (snapshot.state !== 'OPEN') {
       return { merged: false, blocked: true, head: snapshot.head, reason: `PR #${pr} is ${snapshot.state}` };
@@ -1171,7 +1180,26 @@ export async function autoMergePr(
           console.error(`linear-sync: warning: issueMerged(${mergedIssueKey}) failed: ${error?.message ?? error}`);
         }
       }
-      return { merged: true, head: finalApproval.approvedHead, approvalSource: finalApproval.source, ...(finalQa.state === 'not-connected' && finalQa.reason ? { tester: finalQa.reason } : {}), ...(mergeCommitSha ? { mergeCommitSha } : {}) };
+      const gateRoot = finalQa.effectiveRoot ?? root, gateIssue = issue ?? mergedIssueKey;
+      const pending = !io.qaDeliveryState && finalQa.state === 'passed' && gateRoot && gateIssue
+        ? qaPublicationPending({ root: gateRoot, issue: gateIssue, head: finalApproval.approvedHead, gate: finalQa.qa })
+        : (finalQa.qa?.publicationPending ?? []);
+      if (finalQa.state === 'passed' && gateRoot && gateIssue && finalQa.qa && fs.existsSync(gateRoot)) {
+        try {
+          const gatePath = path.join(gateRoot, 'qa', gateIssue, finalApproval.approvedHead, 'gate.json');
+          let prevGate = null;
+          try { prevGate = readJson(gatePath); } catch (e) { if (e?.code !== 'ENOENT') prevGate = undefined; }
+          if (prevGate !== undefined) {
+            const qa = finalQa.qa;
+            const nextGate = { issue: gateIssue, head: finalApproval.approvedHead, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
+              ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}),
+              ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
+              ...(pending.length ? { publicationPending: pending } : {}), at: now() };
+            atomicJson(gatePath, prevGate ? keepConfirmedGate(prevGate, nextGate) : nextGate);
+          }
+        } catch { /* an unwritable qa/ never stops an already-merged PR */ }
+      }
+      return { merged: true, head: finalApproval.approvedHead, approvalSource: finalApproval.source, ...(finalQa.state === 'not-connected' && finalQa.reason ? { tester: finalQa.reason } : {}), ...qaPublicationFields(pending), ...(mergeCommitSha ? { mergeCommitSha } : {}) };
     }
 
     // Never enable GitHub native --auto: caller/collector polls and re-checks control.halt, head, QA, and threads.

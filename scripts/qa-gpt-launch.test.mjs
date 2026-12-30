@@ -772,7 +772,7 @@ test('MONO-669: the saved pass survives a publisher refusal and preserves its re
     const outcome = success(f.launch({}, ['--video-omission-reason', 'Comments only']));
     assert.equal(outcome.publication.reason, 'не опубликовано: комментарий этого запуска отличается от сохранённого тела');
     assert.equal(reportCertificate(f.read(outcome.reportFile)).verdict, 'passed');
-    assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
+    assert.match(f.gate().reason, /не опубликовано/);
   }
 });
 

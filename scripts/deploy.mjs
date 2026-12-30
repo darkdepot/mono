@@ -14,8 +14,7 @@ import { applyGreptileObservations } from './greptile-ship.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
-import { qaPassFolder, requireQaPublication } from './qa-publication.mjs';
+import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, QA_PUBLICATION_PENDING_LINE, qaPublicationFields, qaPublicationPending, syncGatePublicationPending, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
@@ -88,7 +87,7 @@ const save = (file, value) => {
   atomicJson(file, data); need(canonical(readJson(file)) === canonical(data), 'state read-back failed');
 };
 const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
-export const QA_PUBLICATION_PENDING_LINE = 'отчёт тестировщика или видео ещё не опубликованы в Linear, опубликуйте';
+export { QA_PUBLICATION_PENDING_LINE };
 // MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
 // MONO-529 (review 3): an ungated merge (not-connected) brings the lists of the tester pass that ran to a verdict on
 // that head (passed or failed, or none saved); a pass still open brings none.
@@ -113,14 +112,15 @@ function qaOutcome(root, run) {
     : `влитый коммит ${run.head} (после Ship ${run.shipHead}) не проверен QA`;
   if ((gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && gate.lists) {
     const unverifiedMerged = descendantAfterShip && gate.state !== 'passed' && gate.tester?.state !== 'passed';
-    const pending = Array.isArray(gate.publicationPending) && gate.publicationPending.length ? gate.publicationPending : null;
+    const pending = gate.state === 'passed' ? qaPublicationPending({ root, issue: run.issue, head: run.head, gate, state: run.qaAdmission?.state }) : [];
+    if (gate.state === 'passed') syncGatePublicationPending(gateFile(root, run.issue, run.head), gate, pending);
     return {
-      ...(pending ? { qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {}),
+      ...(pending.length ? { qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {}),
       qa: { state: gate.state, lists: gate.lists,
       ...(ungated ? { tester: gate.tester.state, ...(scopes ? { scopes: Object.fromEntries(Object.entries(scopes).map(([name, scope]) => [name, scope.state])) } : {}) } : {}),
       ...(unverifiedMerged ? { unverifiedHead: run.head, shipHead: run.shipHead, ...(shipQaRecorded ? { shipQaRecorded: true } : {}), note: qaMismatchReason } : {}),
       ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
-      ...(pending ? { publicationPending: pending, publicationNote: QA_PUBLICATION_PENDING_LINE } : {}),
+      ...(pending.length ? { publicationPending: pending, publicationNote: QA_PUBLICATION_PENDING_LINE } : {}),
       // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
       ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } };
   }
@@ -613,38 +613,6 @@ export async function runDeploy(command, request, clock = {}) {
       if (Object.values(seen.tester.scopes ?? {}).some(scope => scope?.finished === true && scope.state !== 'none'))
         save(gateFile(request.root, request.issue, runHead), keepConfirmedGate(prev, { issue: prev.issue, head: prev.head, state: prev.state, reason: prev.reason, ...seen, at: now() }));
     } catch { /* an unwritable qa/ never stops the closeout */ } };
-    const syncGatePublicationPending = pending => {
-      try {
-        const gate = gateOf();
-        if (!gate || gate.issue !== request.issue || gate.head !== runHead) return;
-        const next = Array.isArray(pending) && pending.length ? pending : null;
-        const prev = Array.isArray(gate.publicationPending) && gate.publicationPending.length ? gate.publicationPending : null;
-        if (canonical(prev) === canonical(next)) return;
-        const updated = { ...gate };
-        if (next) updated.publicationPending = next;
-        else delete updated.publicationPending;
-        save(gateFile(request.root, request.issue, runHead), updated);
-      } catch { /* an unwritable qa/ never stops the closeout */ }
-    };
-    const refreshGatePublicationPending = () => {
-      try {
-        const gate = gateOf();
-        if (!gate || gate.issue !== request.issue || gate.head !== runHead) return;
-        if (!Array.isArray(gate.publicationPending) || !gate.publicationPending.length) return;
-        const next = [];
-        for (const entry of gate.publicationPending) {
-          try {
-            const reportFile = path.join(qaPassFolder(request.root, entry.issue, entry.head), `${entry.scope}-report.json`);
-            const bytes = fs.readFileSync(reportFile);
-            const debt = requireQaPublication({ root: request.root, issue: entry.issue, head: entry.head, scope: entry.scope, report: JSON.parse(bytes), bytes });
-            if (debt) next.push({ ...entry, reason: debt });
-          } catch (error) {
-            next.push({ ...entry, reason: error?.message || entry.reason });
-          }
-        }
-        syncGatePublicationPending(next);
-      } catch { /* an unwritable qa/ never stops the closeout */ }
-    };
     const rollbackFile = target => path.join(request.root, 'landing/rollback', `${target.key}.json`);
     const rollback = target => fs.existsSync(rollbackFile(target)) ? readJson(rollbackFile(target)) : null;
     const archive = target => { const file = rollbackFile(target), value = readJson(file);
@@ -874,7 +842,9 @@ export async function runDeploy(command, request, clock = {}) {
           persist();
         }
         const mergeGate = gateOf();
-        const mergePending = Array.isArray(mergeGate?.publicationPending) && mergeGate.publicationPending.length ? mergeGate.publicationPending : null;
+        const mergePending = mergeGate?.state === 'passed'
+          ? qaPublicationPending({ root: request.root, issue: request.issue, head: runHead, gate: mergeGate, state: run.qaAdmission?.state }) : [];
+        if (mergeGate?.state === 'passed') syncGatePublicationPending(gateFile(request.root, request.issue, runHead), mergeGate, mergePending);
         return { state: run.landing && run.landing.code !== 0 && !corrected ? 'waiting-validation' : 'merged', head: run.head,
           ...(run.shipHead ? { shipHead: run.shipHead } : {}),
           merge: run.merge, landing: run.landing,
@@ -882,7 +852,7 @@ export async function runDeploy(command, request, clock = {}) {
           ...(corrected ? { correctedBy: { issue: corrected.issue, head: corrected.head, pr: corrected.pr, merge: corrected.merge } } : {}),
           targets: run.targets.map(target => target.index),
           ...(testerLine ? { tester: testerLine } : {}),
-          ...(mergePending ? { publicationPending: mergePending, qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {}),
+          ...qaPublicationFields(mergePending),
           ...(run.shipHead ? qaOutcome(request.root, run) : {}),
           ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}) };
       };
@@ -949,7 +919,7 @@ export async function runDeploy(command, request, clock = {}) {
           // MONO-529 (review 3): the decision (merged without the tester, `state`) and the outcome of the tester pass
           // (`tester`) are kept apart. Finished (a complete polish source): a passed pass, or none saved for a scope
           // (`expectations`). A failed one reaches the closeout with its lists but is not finished: a red task verdict
-          // stops the read before an open project pass. A pass open or a report not yet published is not finished.
+          // stops the read before an open project pass. A pass open or an unclosed/unauthenticated report is not finished.
           if (seen) { qa = { ...qa, ...seen }; try { record(); } catch { /* an unwritable qa/ never stops the merge */ } }
         } else if (qa.lists || fs.existsSync(file)) record();
         if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
@@ -1221,18 +1191,21 @@ export async function runDeploy(command, request, clock = {}) {
       if (command === 'outcome') {
         if (run.autoClosed && !awaitingNone) { delete run.autoClosed; persist(); }
         refreshUngated();
-        refreshGatePublicationPending();
       }
-      const cachedHasPending = Boolean(run.outcome?.qaPublicationPending || run.outcome?.qa?.publicationPending?.length);
-      if (run.outcome?.qa && run.outcome.qa.state === 'passed' && !cachedHasPending) return { state: 'closed', ...run.outcome, ...hint };
-      // An ungated, unverified or publication-pending outcome is never taken from the cache.
+      if (run.outcome?.qa && run.outcome.qa.state === 'passed') {
+        const closedGate = gateOf();
+        const livePending = qaPublicationPending({ root: request.root, issue: run.issue, head: runHead, gate: closedGate, state: run.qaAdmission?.state });
+        if (closedGate?.state === 'passed') syncGatePublicationPending(gateFile(request.root, run.issue, runHead), closedGate, livePending);
+        const { publicationPending: _p, publicationNote: _n, ...qaBase } = run.outcome.qa;
+        const { qa: _q, qaPublicationPending: _l, ...rest } = run.outcome;
+        const qaNext = { ...qaBase, ...(livePending.length ? { publicationPending: livePending, publicationNote: QA_PUBLICATION_PENDING_LINE } : {}) };
+        const updated = { ...rest, ...(livePending.length ? { qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {}), qa: qaNext };
+        if (command === 'outcome' && canonical(updated) !== canonical(run.outcome)) { run.outcome = updated; persist(); }
+        return { state: 'closed', ...updated, ...hint };
+      }
+      // An ungated or unverified outcome is never taken from the cache: a pass finished later brings its lists, one started later none.
       const { qa: _cached, qaPublicationPending: _cachedPending, ...rest } = run.outcome ?? {};
-      const freshQa = qaOutcome(request.root, run);
-      if (command === 'outcome' && cachedHasPending && !freshQa.qaPublicationPending && run.outcome) {
-        run.outcome = { ...rest, ...freshQa };
-        persist();
-      }
-      return { state: 'closed', ...rest, ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}), ...freshQa, ...hint };
+      return { state: 'closed', ...rest, ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}), ...qaOutcome(request.root, run), ...hint };
     }
     const directLandingGreen = !config.landing?.validation || (run.landing?.code === 0 && run.landing.sha === run.merge);
     const corrected = config.landing?.validation ? verifiedCorrectiveLanding(run) : null;
@@ -1819,13 +1792,10 @@ export async function runDeploy(command, request, clock = {}) {
         : null;
       const packOpClosedRollback = Boolean(packOpForAdmit && packOpForAdmit.open === false && packOpForAdmit.outcome === 'rolled-back');
       const backfilledDescendant = Boolean(run.alreadyMerged && run.shipHead && run.shipHead !== run.head);
-      let admittedQa = null;
       if (!backfilledDescendant && !run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && (request.packResult?.outcome === 'rolled-back' || packOpClosedRollback)))) {
-        try { admittedQa = underSettings(() => admitRelease(run.qaAdmission?.state)); }
+        try { underSettings(() => admitRelease(run.qaAdmission?.state)); }
         catch (error) { if (error.qa) return qaBlocked(error); throw error; }
       }
-      if (admittedQa?.state === 'passed') syncGatePublicationPending(admittedQa.publicationPending);
-      else refreshGatePublicationPending();
       const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
       const rows = [];
       for (const t of run.targets) {

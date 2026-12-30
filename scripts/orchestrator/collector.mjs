@@ -482,7 +482,7 @@ export async function collectOnce(options, io = {}) {
         merged = await runAutoMerge(options, io.autoMergeIo);
       }
       if (merged?.action === "merged") {
-        log(options, `auto-merged PR on ${merged.merge?.slice(0, 8) ?? "head"}${merged.closed ? " (closed)" : merged.awaitingValidation ? " (awaiting main validation)" : ""}`);
+        log(options, `auto-merged PR on ${merged.merge?.slice(0, 8) ?? "head"}${merged.closed ? " (closed)" : merged.awaitingValidation ? " (awaiting main validation)" : ""}${merged.qaPublicationPending ? `; ${merged.qaPublicationPending}` : ""}`);
       } else if (merged?.action === "stopped") {
         attention(options, "auto-merge", merged.reason);
       }

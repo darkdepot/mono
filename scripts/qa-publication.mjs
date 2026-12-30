@@ -565,6 +565,14 @@ function requireConfirmedClaudeVerification(identity, launch, dir, confirmation)
     'отпечаток итоговой сверки не совпадает с подтверждением');
 }
 
+function hasProvenClosedPass(paths, { issue, head, scope }, launch, reportDigest) {
+  if (launch.kind === 'no-behavior') return false;
+  const progress = readOptional(path.join(paths.dir, `${scope}-progress.json`));
+  return Boolean(progress && progress.issue === issue && progress.head === head && progress.scope === scope
+    && progress.launchId === launch.id && typeof progress.closedAt === 'string' && progress.closedAt
+    && progress.closedBy === 'certificate' && progress.certificate === reportDigest);
+}
+
 export function requireQaPublication({ root, issue, head, scope, report, bytes, legacyPublications }) {
   const paths = files(root, issue, head, scope);
   let launch, hashes, video = null;
@@ -592,6 +600,7 @@ export function requireQaPublication({ root, issue, head, scope, report, bytes, 
   } catch (error) {
     throw Object.assign(new Error(`не опубликовано: ${error.message}`), { code: 'QA_NOT_PUBLISHED' });
   }
+  let publicationError = null;
   try {
     const confirmation = readOptional(paths.confirmation);
     need(confirmation?.launchId === launch.id && text(confirmation.commentId)
@@ -603,6 +612,10 @@ export function requireQaPublication({ root, issue, head, scope, report, bytes, 
     'matching video attachment confirmation is missing');
     return null;
   } catch (error) {
-    return `не опубликовано: ${error.message}`;
+    publicationError = error;
   }
+  let proven = false;
+  try { proven = hasProvenClosedPass(paths, { issue, head, scope }, launch, hashes.report); } catch {}
+  if (!proven) throw Object.assign(new Error(`не опубликовано: ${publicationError.message}`), { code: 'QA_NOT_PUBLISHED' });
+  return `не опубликовано: ${publicationError.message}`;
 }

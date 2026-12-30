@@ -5,13 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { qaDeliveryState } from './qa-gate.mjs';
+import { closePolish, qaDeliveryState } from './qa-gate.mjs';
+import { prepareQa } from './orchestrator/qa.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, readFences, verifyQaCommentPublication } from './qa-publication.mjs';
 import { checkQaVideo, convertQaVideo, recordingBeside, RECORDINGS, requireVideoTools } from './qa-video.mjs';
 import { fixtureReport, HOST_PATH, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
-import { QA_MARKER, reportCertificate } from './qa-certificate.mjs';
+import { QA_MARKER, qaCaptureBindingsFile, reportCertificate } from './qa-certificate.mjs';
 import { packDefaults } from './settings.mjs';
 
 const ISSUE = 'TEST-1', HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40);
@@ -915,109 +916,120 @@ test('MONO-1204: real files that are cut, renamed or have no picture are refused
   checkQaVideo(whole);
 });
 
-test('MONO-1418: closed pass refuses a different report without altering saved files and accepts identical bytes', t => {
-  const f = fixture(t);
-  const opened = f.open('claude');
-  const report = save(f, opened);
+test('MONO-1418: closed pass refuses replacement before capture bindings and accepts identical bytes', t => {
+  const f = fixture(t), opened = f.open('claude'), report = save(f, opened);
   const originalBytes = fs.readFileSync(f.files.report);
-  const shorter = { ...report, summary: 'Shortened report for Linear' };
-  const shorterBytes = Buffer.from(JSON.stringify(shorter, null, 2) + '\n');
-  assert.throws(
-    () => publishPassFile({ ...f, part: 'report', bytes: shorterBytes }),
-    /проход закрыт/i,
-  );
-  // Refusing a different report happens before writing qaCaptureBindingsFile.
-  const bindingsFile = path.join(f.dir, 'task-report.captures.json');
-  const cert = reportCertificate(report);
-  const withScreen = { ...report, certificate: `${QA_MARKER}\n${JSON.stringify({ ...cert, screenComparison: [{ screen: 'main', screens: [] }] })}` };
-  assert.throws(
-    () => publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(withScreen) + '\n') }),
-    /проход закрыт/i,
-  );
-  assert.equal(fs.existsSync(bindingsFile), false, 'capture bindings must not be written on refusal');
-  assert.deepEqual(fs.readFileSync(f.files.report), originalBytes, 'saved report must stay intact');
-  // Re-publishing the exact same bytes succeeds.
+  const bindingsFile = qaCaptureBindingsFile(f.files.report);
+  const withScreen = { ...report, summary: 'Shortened report',
+    certificate: `${QA_MARKER}\n${JSON.stringify({ ...reportCertificate(report), screenComparison: [{ screen: 'main', screens: [] }] })}` };
+  assert.throws(() => publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(withScreen) + '\n') }), /проход закрыт/i);
+  assert.equal(fs.existsSync(bindingsFile), false);
+  assert.deepEqual(fs.readFileSync(f.files.report), originalBytes);
   assert.equal(publishPassFile({ ...f, part: 'report', bytes: originalBytes }).file, f.files.report);
   assert.deepEqual(fs.readFileSync(f.files.report), originalBytes);
 });
 
-test('MONO-1418: closed green pass without publication passes gate with publicationPending; kind-less open/tampered and missing video still hold', t => {
+test('MONO-1418: closed green pass yields publicationPending; missing video, open/tampered or unproved progress hold (kinded & kind-less, project)', t => {
   for (const kinded of [true, false]) {
-    const f = fixture(t, { kinded });
-    const opened = f.open('claude');
+    const f = fixture(t, { kinded }), opened = f.open('claude');
     save(f, opened);
     const gate = f.gate();
     assert.equal(gate.state, 'passed', `kinded=${kinded}: ${gate.reason}`);
-    assert.equal(gate.publicationPending?.length, 1);
-    assert.equal(gate.publicationPending[0].issue, f.issue);
-    assert.equal(gate.publicationPending[0].head, f.head);
-    assert.equal(gate.publicationPending[0].scope, 'task');
+    assert.deepEqual(gate.publicationPending.map(({ issue, head, scope }) => ({ issue, head, scope })), [{ issue: f.issue, head: f.head, scope: 'task' }]);
     assert.match(gate.publicationPending[0].reason, /не опубликовано/);
-
-    // Missing main video file holds merge.
-    const videoBytes = fs.readFileSync(f.mainVideo);
+    // Missing main video, tampered report, missing progress, or foreign progress all hold.
+    const videoBytes = fs.readFileSync(f.mainVideo), savedBytes = fs.readFileSync(f.files.report), savedProgress = fs.readFileSync(f.files.progress);
     fs.unlinkSync(f.mainVideo);
     assert.equal(f.gate().state, 'waiting');
     fs.writeFileSync(f.mainVideo, videoBytes);
-    assert.equal(f.gate().state, 'passed');
-
-    // Tampered report on disk (different bytes from progress.certificate) holds merge, including kind-less.
-    const savedBytes = fs.readFileSync(f.files.report);
-    const tampered = { ...JSON.parse(savedBytes), summary: 'tampered' };
-    atomicJson(f.files.report, tampered);
-    assert.equal(f.gate().state, 'waiting', `kinded=${kinded}: tampered report must hold`);
+    atomicJson(f.files.report, { ...JSON.parse(savedBytes), summary: 'tampered' });
+    assert.equal(f.gate().state, 'waiting');
     fs.writeFileSync(f.files.report, savedBytes);
-
-    // After confirmation, publicationPending disappears.
+    fs.unlinkSync(f.files.progress);
+    assert.equal(f.gate().state, 'waiting');
+    for (const patch of [{ issue: 'OTHER-9' }, { launchId: '00000000-0000-0000-0000-000000000000' }]) {
+      atomicJson(f.files.progress, { ...JSON.parse(savedProgress), ...patch });
+      assert.equal(f.gate().state, 'waiting');
+    }
+    // Confirmed pass without progress file keeps legacy behavior; restored progress + confirm has no debt.
+    fs.unlinkSync(f.files.progress);
     confirmQaPublication({ ...f, ...readback(f, opened.launch) });
-    const confirmed = f.gate();
-    assert.equal(confirmed.state, 'passed');
-    assert.equal(confirmed.publicationPending, undefined);
+    assert.deepEqual([f.gate().state, f.gate().publicationPending], ['passed', undefined]);
   }
-
-  // Kind-less open pass still holds merge.
-  const openF = fixture(t, { kinded: false });
-  const openRun = openF.open('claude');
+  // Kind-less open pass and project scope without progress file hold when unconfirmed.
+  const openF = fixture(t, { kinded: false }), openRun = openF.open('claude');
   writeFixtureVideo(openF.mainVideo);
   publishPassFile({ ...openF, part: 'report', bytes: Buffer.from(JSON.stringify(fixtureReport(openF, openRun)) + '\n') });
   assert.equal(openF.gate().state, 'waiting');
+  const pf = fixture(t, { mode: 'main-final' }), taskOpen = pf.open();
+  save(pf, taskOpen); confirmQaPublication({ ...pf, ...readback(pf, taskOpen.launch) });
+  const project = 'p-r1', build = [{ issue: pf.issue, head: pf.head }], input = { ...pf, scope: 'project' };
+  const state = { tasks: { [pf.issue]: { head: pf.head, project } },
+    projects: { [project]: { issues: [{ ...build[0], labels: ['Доводка'], statusType: 'started', mergedAt: null }] } } };
+  publishPassFile({ ...input, part: 'expected', value: { ...pf.expected, scope: 'project', project, build } });
+  const prun = openQaPass({ ...input, mainVideo: pf.mainVideo, family: 'claude', model: 'fixture', effort: 'high' });
+  input.mainVideo = prun.launch.mainVideo; writeFixtureVideo(input.mainVideo);
+  const preport = fixtureReport(pf, prun);
+  publishPassFile({ ...input, part: 'report', bytes: Buffer.from(JSON.stringify({ ...preport, certificate: `${QA_MARKER}\n${JSON.stringify({ ...reportCertificate(preport), scope: 'project', project, build })}` })) });
+  assert.equal(settlePass(input).action, 'closed');
+  fs.unlinkSync(path.join(pf.dir, 'project-progress.json'));
+  assert.equal(qaDeliveryState({ ...pf, state, mode: 'main-final' }).state, 'waiting');
 });
 
-test('MONO-1418: open and launch-claude warn on stderr when replacing a closed unpublished pass and keep stdout clean JSON', t => {
-  const f = fixture(t);
-  const tools = writeVideoTools(path.join(f.root, 'tools'), ['agg', 'ffmpeg', 'ffprobe']);
-  const opened = f.open('claude');
-  save(f, opened);
-  const { model, effort } = packDefaults().models.roles.qa.claude;
-  const runQa = (...args) => spawnSync(process.execPath, [
-    new URL('./orchestrator/qa.mjs', import.meta.url).pathname,
-    ...args, '--root', f.root, '--issue', f.issue, '--head', f.head, '--config', f.configFile,
-  ], { encoding: 'utf8', env: { ...process.env, PATH: tools + path.delimiter + HOST_PATH } });
+test('MONO-1418 R1-2: no-behavior requires confirmation (red->green same launchId and refused Claude + edited summary)', t => {
+  const f = fixture(t, { kind: 'no-behavior' });
+  publishPassFile({ ...f, part: 'expected', value: { ...f.expected, expectedItems: [], taskCriteria: [] } });
+  const opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa' });
+  save(f, opened, 'failed');
+  assert.equal(f.gate().state, 'waiting');
+  const green = save(f, opened, 'passed');
+  assert.equal(f.gate().state, 'waiting');
+  const qa = claudeHelper(f, opened);
+  qa.journal(qa.assignment, qa.finished({ ...green, summary: 'other' }));
+  assert.equal(qa.begin().status, 1);
+  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify({ ...green, summary: 'edited summary' }) + '\n') });
+  assert.equal(f.gate().state, 'waiting');
+  qa.journal(qa.assignment, qa.finished(JSON.parse(fs.readFileSync(f.files.report, 'utf8'))));
+  qa.beginAndEnd();
+  confirmQaPublication({ ...f, ...readback(f, opened.launch) });
+  assert.deepEqual([f.gate().state, f.gate().publicationPending], ['passed', undefined]);
+});
 
-  const reopened = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo);
+test('MONO-1418 R1-3 & open/launch-claude warnings: closePolish, prepareQa live debt and stderr warnings', t => {
+  const f = fixture(t, { mode: 'main-final' }), opened = f.open('claude');
+  save(f, opened);
+  const closed = closePolish({ root: f.root, config: f.config, issue: f.issue, head: f.head });
+  assert.equal(closed.state, 'closed');
+  assert.equal(closed.publicationPending?.length, 1);
+  assert.match(closed.qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
+  confirmQaPublication({ ...f, ...readback(f, opened.launch) });
+  assert.equal(closePolish({ root: f.root, config: f.config, issue: f.issue, head: f.head }).qaPublicationPending, undefined);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.dir, 'gate.json'), 'utf8')).publicationPending, undefined);
+  fs.unlinkSync(f.files.publication);
+  assert.equal(closePolish({ root: f.root, config: f.config, issue: f.issue, head: f.head }).publicationPending?.length, 1);
+
+  const sf = fixture(t), tools = writeVideoTools(path.join(sf.root, 'tools'), ['agg', 'ffmpeg', 'ffprobe']);
+  const sopen = sf.open('claude'); save(sf, sopen);
+  assert.equal(prepareQa(sf).publicationPending?.length, 1);
+  const { model, effort } = packDefaults().models.roles.qa.claude;
+  const runQa = (...args) => spawnSync(process.execPath, [new URL('./orchestrator/qa.mjs', import.meta.url).pathname,
+    ...args, '--root', sf.root, '--issue', sf.issue, '--head', sf.head, '--config', sf.configFile],
+  { encoding: 'utf8', env: { ...process.env, PATH: tools + path.delimiter + HOST_PATH } });
+  const reopened = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo);
   assert.equal(reopened.status, 0, reopened.stderr);
   assert.match(reopened.stderr, /ещё можно опубликовать.*заменит/);
   const parsedOpen = JSON.parse(reopened.stdout);
-  assert.ok(parsedOpen.launch?.id && parsedOpen.launch.id !== opened.launch.id);
-
-  // Settle the new pass and test launch-claude warning.
-  f.mainVideo = parsedOpen.launch.mainVideo;
-  save(f, parsedOpen);
+  sf.mainVideo = parsedOpen.launch.mainVideo; save(sf, parsedOpen);
   const relaunched = runQa('launch-claude', '--recording', 'cast');
   assert.equal(relaunched.status, 0, relaunched.stderr);
   assert.match(relaunched.stderr, /ещё можно опубликовать.*заменит/);
-  const parsedLaunch = JSON.parse(relaunched.stdout);
-  assert.ok(parsedLaunch.launch?.id && parsedLaunch.launch.id !== parsedOpen.launch.id);
-
-  // Confirmed pass produces no warning on open.
-  f.mainVideo = parsedOpen.launch.mainVideo;
-  const reopenedAgain = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo);
-  assert.equal(reopenedAgain.status, 0, reopenedAgain.stderr);
-  const parsedThird = JSON.parse(reopenedAgain.stdout);
-  f.mainVideo = parsedThird.launch.mainVideo;
-  save(f, parsedThird);
-  confirmQaPublication({ ...f, ...readback(f, parsedThird.launch) });
-  const afterConfirm = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo);
-  assert.equal(afterConfirm.status, 0, afterConfirm.stderr);
-  assert.doesNotMatch(afterConfirm.stderr, /ещё можно опубликовать/);
+  assert.ok(JSON.parse(relaunched.stdout).launch?.id);
+  const third = JSON.parse(runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo).stdout);
+  sf.mainVideo = third.launch.mainVideo; save(sf, third);
+  confirmQaPublication({ ...sf, ...readback(sf, third.launch) });
+  assert.equal(prepareQa(sf).publicationPending, undefined);
+  fs.unlinkSync(sf.files.publication);
+  assert.equal(prepareQa(sf).publicationPending?.length, 1);
+  confirmQaPublication({ ...sf, ...readback(sf, third.launch) });
+  assert.doesNotMatch(runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo).stderr, /ещё можно опубликовать/);
 });

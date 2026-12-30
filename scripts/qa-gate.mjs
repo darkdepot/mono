@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { validateQaCertificate, qaLists, reportWithQaCaptures } from './qa-certificate.mjs';
+import { validateQaCertificate, qaLists, reportCertificate, reportWithQaCaptures } from './qa-certificate.mjs';
 import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
@@ -87,7 +87,60 @@ export function qaRecipeDigest(config) {
 // Expectations are saved before QA; certificates cannot choose their own inputs.
 // MONO-522 (U8): `mode: 'main-final'` checks the polish task on the current main SHA without a ship certificate or PR.
 export const MOBILE_RELEASE_LINE = 'мобильный выпуск решает владелец';
+export const QA_PUBLICATION_PENDING_LINE = 'отчёт тестировщика или видео ещё не опубликованы в Linear, опубликуйте';
+export const qaPublicationFields = pending => Array.isArray(pending) && pending.length
+  ? { publicationPending: pending, qaPublicationPending: QA_PUBLICATION_PENDING_LINE } : {};
 const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
+
+function targetPublicationDebt({ root, issue, head, scope, priorReason = null }) {
+  try {
+    const dir = qaPassFolder(root, issue, head), reportFile = path.join(dir, `${scope}-report.json`);
+    if (!fs.existsSync(path.join(dir, `${scope}-launch.json`)) || !fs.existsSync(reportFile))
+      return priorReason ? { issue, head, scope, reason: priorReason } : null;
+    const bytes = fs.readFileSync(reportFile), report = JSON.parse(bytes), cert = reportCertificate(report);
+    const debt = requireQaPublication({ root, issue, head, scope, report, bytes });
+    if (debt) return { issue, head, scope, reason: debt };
+    return cert?.verdict === 'passed' && cert?.gateEligible === true ? null : priorReason ? { issue, head, scope, reason: priorReason } : null;
+  } catch (error) {
+    if (priorReason) return { issue, head, scope, reason: priorReason };
+    return error?.code === 'QA_NOT_PUBLISHED' ? { issue, head, scope, reason: error.message } : null;
+  }
+}
+
+export function qaPublicationPending({ root, issue, head, scopes, gate, state }) {
+  const targets = new Map();
+  const add = (tIssue, tHead, tScope, priorReason = null) => {
+    if (!tIssue || !tHead || !tScope) return;
+    const key = `${tIssue}/${tHead}/${tScope}`;
+    targets.set(key, { issue: tIssue, head: tHead, scope: tScope, priorReason: targets.get(key)?.priorReason ?? priorReason });
+  };
+  for (const e of gate?.publicationPending ?? []) add(e?.issue, e?.head, e?.scope, e?.reason ?? null);
+  for (const e of scopes ?? []) add(e?.issue ?? issue, e?.head ?? head, e?.scope ?? e);
+  if (!scopes) {
+    add(issue, head, 'task');
+    try {
+      const dir = qaPassFolder(root, issue, head);
+      if (fs.existsSync(path.join(dir, 'project-launch.json')) || fs.existsSync(path.join(dir, 'project-report.json'))) add(issue, head, 'project');
+    } catch {}
+    const projHead = gate?.lists && Object.values(gate.lists).flat().find(row => row?.scope === 'project' && sha(row?.head))?.head;
+    if (projHead && projHead !== head) {
+      const hostState = state ?? (() => { try { return read(path.join(root, 'qa/state.json')); } catch { return null; } })();
+      const member = hostState?.projects?.[hostState?.tasks?.[issue]?.project]?.issues?.find(row => row?.head === projHead);
+      if (member) add(member.issue, projHead, 'project');
+    }
+  }
+  return [...targets.values()].map(target => targetPublicationDebt({ root, ...target })).filter(Boolean);
+}
+
+export function syncGatePublicationPending(file, gate, pending) {
+  try {
+    if (gate?.state !== 'passed') return;
+    const next = pending?.length ? pending : null, prev = gate.publicationPending?.length ? gate.publicationPending : null;
+    if (canonical(prev) === canonical(next)) return;
+    const { publicationPending: _old, ...rest } = gate;
+    atomicJson(file, next ? { ...rest, publicationPending: next } : rest);
+  } catch { /* an unwritable qa/ never blocks */ }
+}
 // A polish task closed without changes stays closed by its own gate.json; nothing is validated again (rollback too).
 function closedGate(root, row) {
   const gate = read(gateFile(root, row.issue, row.head));
@@ -348,7 +401,7 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
     return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed', ...(each ? { scopes } : {}),
       ...(successors.length ? { successors } : {}), lists, ...(taskPolish ? { polish: task.project === null ? 'issue' : 'project' } : {}),
       ...(closedRemarks.length ? { closedRemarks } : {}),
-      ...(publicationPending.length ? { publicationPending } : {}),
+      ...qaPublicationFields(publicationPending),
       ...(closes && !open ? { closesProject: true } : {}),
       ...(closes && open ? { projectOpen: `visual findings remain in lists.polish${later.length ? ` (also of ${later.join(', ')})` : ''}` } : {}) };
   } catch (error) {
@@ -392,7 +445,10 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   // closes is decided again on the current composition (a repair added since keeps it open).
   if (before.tasks?.[issue]?.closedWithoutChanges === true && before.tasks[issue].head === head) {
     const gate = closedGate(root, { issue, head });
+    const pending = qaPublicationPending({ root, issue, head, gate, state: before });
+    syncGatePublicationPending(file, gate, pending);
     return { state: 'closed', issue, head, at: gate.at, lists: gate.lists,
+      ...qaPublicationFields(pending),
       ...(gate.polish === 'project' && projectCloses(root, before, issue, gate.lists, gate.closedRemarks ?? []) ? { closing: MOBILE_RELEASE_LINE } : {}) };
   }
   // The caller's main SHA is compared with the tip read under the lock: a main that moved meanwhile closes nothing.
@@ -431,6 +487,7 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   if (row) Object.assign(row, { mergedAt: row.mergedAt ?? at, closedWithoutChanges: true });
   swapState(root, state, stateRevision(state));
   return { state: 'closed', issue, head, at, lists: qa.lists,
+    ...qaPublicationFields(qa.publicationPending),
     ...(qa.polish === 'project' && projectCloses(root, state, issue, qa.lists, qa.closedRemarks ?? []) ? { closing: MOBILE_RELEASE_LINE } : {}) };
 }
 
@@ -515,7 +572,6 @@ export function ungatedTester({ root, config, issue, head, ship, shipCertificate
     : seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
   const finished = !missingTask && (tester === 'passed' || tester === 'none');
   return { lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}), ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),
-    ...(seen.publicationPending?.length ? { publicationPending: seen.publicationPending } : {}),
     tester: { state: tester, reason: seen.reason, finished, ...(seen.scopes ? { scopes: seen.scopes } : {}),
       ...(basis ? { basis } : {}) } };
 }
