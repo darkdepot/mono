@@ -3260,77 +3260,32 @@ test("issue-only start rejects a fingerprint only inside a code fence or quote a
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
-test("MONO-1432: one-line issue-only consent requires a later approving marker and enforces author, hold, stop, body drift and plain-line rules", () => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-one-line-consent-"));
+test("MONO-1432: consent with visible decision line and collapsible agent block verifies on current code", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-collapsible-consent-"));
   try {
-    const fp = "c".repeat(64), fp2 = "d".repeat(64);
-    const t0 = "2026-12-22T09:00:00.000Z", t1 = "2026-12-22T10:00:00.000Z", t2 = "2026-12-22T11:00:00.000Z", t3 = "2026-12-22T12:00:00.000Z";
-    const pinnedConfig = path.join(scratch, "pinned.json"), openConfig = path.join(scratch, "open.json");
-    write(pinnedConfig, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" } });
-    write(openConfig, { schemaVersion: 1 });
-    const markerBody = (approval = fp) => `Пакет переведён в issue-only.\n\nmono-issue-only marker\nMarker version: 1\nScope fingerprint: ${approval}\nAcceptance IDs: AC1\nRisk class: standard\nApproval: ${approval}`;
-    const comment = (body, { id = "approval-fixture", at = t1, author = "owner-fixture" } = {}) => ({ id, createdAt: at, author: { id: author }, body });
-    const startLine = "Решение владельца: делаем правку без новых настроек. Можно начинать.";
-    const holdLine = "Решение владельца: делаем правку без новых настроек. Старт за владельцем.";
-    const marker = (at = t2, approval = fp, id = "marker-fixture") => comment(markerBody(approval), { id, at });
+    const fp = "c".repeat(64), otherFp = "d".repeat(64), at = "2026-12-22T10:00:00.000Z";
+    const config = path.join(scratch, "config.json");
+    write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" } });
+    const makeBody = ({ suffix = "Можно начинать.", start = "сейчас" } = {}) => [
+      `Решение владельца: делаем правку в одном PR. ${suffix}`,
+      "",
+      ">>> **Для агента**",
+      `Отпечаток: ${fp}`,
+      `Старт: ${start}`,
+      "Owner principal: owner-fixture",
+      ">>>",
+    ].join("\n");
     let files = 0;
-    const check = (comments, { config = pinnedConfig, fingerprint = fp, savedId = "approval-fixture" } = {}) =>
-      verifyIssueOnlyOwner({ fingerprint, ownerApproval: { id: savedId } }, ownerComments(protectedComment(`one-line-${files++}.json`), comments), config);
-
-    // Valid one-line consent with later approving marker passes with and without configured ownerPrincipal.
-    assert.deepEqual(check([comment(startLine), marker()]), { owner: "owner-fixture", approval: "approval-fixture" }, "pinned owner");
-    assert.deepEqual(check([comment(startLine, { author: "author-fixture" }), marker()], { config: openConfig }),
-      { owner: "author-fixture", approval: "approval-fixture" }, "unpinned owner defaults to comment author");
-    // Preceding hold then start by the same author (unpinned) passes.
-    assert.deepEqual(check([
-      comment(holdLine, { id: "hold-1", at: t0, author: "author-fixture" }),
-      comment(startLine, { id: "approval-fixture", at: t1, author: "author-fixture" }),
-      marker(t2),
-    ], { config: openConfig }), { owner: "author-fixture", approval: "approval-fixture" }, "hold then start same author");
-    // Quoted prompt above the single plain consent line still counts as one line outside quotes.
-    assert.deepEqual(check([comment(`> Запускать правку?\n\n${startLine}`), marker()], { config: openConfig }),
-      { owner: "owner-fixture", approval: "approval-fixture" }, "quote above one-line consent");
-
-    const refused = [
-      ["foreign author with pinned ownerPrincipal", [comment(startLine, { author: "stranger-fixture" }), marker()], {}, /author stranger-fixture/u],
-      ["mixed authors across decisions without ownerPrincipal", [
-        comment(holdLine, { id: "hold-1", at: t0, author: "owner-a" }),
-        comment(startLine, { id: "approval-fixture", at: t1, author: "owner-b" }),
-        marker(t2),
-      ], { config: openConfig }, /another owner owner-b/u],
-      ["hold line («Старт за владельцем.»)", [comment(holdLine), marker()], {}, /owner approval:/u],
-      ["later hold after valid start", [comment(startLine), marker(t2), comment(holdLine, { id: "hold-2", at: t3 })], {}, /owner approval:/u],
-      ["later stop after valid start", [comment(startLine), marker(t2), comment("Решение владельца: стоп, отменяю.", { id: "stop-1", at: t3 })], {}, /latest decision \(comment stop-1\)/u],
-      ["body edited after consent (marker approves old fp)", [comment(startLine), marker(t2, fp)], { fingerprint: fp2 }, new RegExp(`approves ${fp}, not ${fp2}`, "u")],
-      ["missing marker", [comment(startLine)], {}, /marker/u],
-      ["marker older than consent", [marker(t0), comment(startLine, { at: t1 })], {}, /marker/u],
-      ["marker with same timestamp as consent", [comment(startLine, { at: t1 }), marker(t1)], {}, /marker/u],
-      ["consent only in a blockquote", [comment(`> ${startLine}`), marker()], {}, /owner approval:/u],
-      ["consent only in a code fence", [comment(`\`\`\`text\n${startLine}\n\`\`\``), marker()], {}, /owner approval:/u],
-      ["consent in a 4-space indented code block", [comment(`    ${startLine}`), marker()], {}, /owner approval:/u],
-      ["extra plain line disqualifies one-line form", [comment(`${startLine}\nНо сначала уточни.`), marker()], {}, /owner approval:/u],
-      ["by=orchestrator in fence is still refused", [comment(`${startLine}\n\`\`\`text\nby=orchestrator\n\`\`\``), marker()], {}, /orchestrator/u],
-      ["legacy Отпечаток: line keeps legacy check (missing Старт: сейчас)", [comment(`Отпечаток: ${fp}\n${startLine}`), marker()], {}, /Старт: сейчас/u],
-      ["legacy Старт: line keeps legacy check (deferred start)", [comment(`${startLine}\nСтарт: по слову «запускай»`), marker()], {}, /Старт: сейчас/u],
-    ];
-    for (const [label, comments, opts, pattern] of refused) {
-      assert.throws(() => check(comments, opts), pattern, label);
-    }
-
-    // Direct --verify-owner checks: accepts one-line without Owner principal/ownerPrincipal, rejects quote/fence/foreign author.
-    const verifyDirect = (body, { author = "owner-fixture", config = openConfig } = {}) => {
-      const f = protectedComment(`direct-one-line-${files++}.json`);
-      write(f, { id: "c1", author: { id: author }, body });
-      return spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"), "--verify-owner", f, "--config", config], { encoding: "utf8" });
-    };
-    const okUnpinned = verifyDirect(startLine, { author: "author-fixture", config: openConfig });
-    assert.equal(okUnpinned.status, 0, okUnpinned.stderr);
-    assert.equal(JSON.parse(okUnpinned.stdout).owner, "author-fixture");
-    const okHold = verifyDirect(holdLine, { author: "author-fixture", config: openConfig });
-    assert.equal(okHold.status, 0, okHold.stderr);
-    assert.notEqual(verifyDirect(startLine, { author: "stranger-fixture", config: pinnedConfig }).status, 0);
-    assert.notEqual(verifyDirect(`> ${startLine}`, { config: pinnedConfig }).status, 0);
-    assert.notEqual(verifyDirect(`\`\`\`text\n${startLine}\n\`\`\``, { config: pinnedConfig }).status, 0);
+    const check = (body, fingerprint = fp) => verifyIssueOnlyOwner(
+      { fingerprint, ownerApproval: { id: "approval-fixture" } },
+      ownerComments(protectedComment(`collapsible-consent-${files++}.json`), [
+        { id: "approval-fixture", createdAt: at, author: { id: "owner-fixture" }, body },
+      ]),
+      config,
+    );
+    assert.deepEqual(check(makeBody()), { owner: "owner-fixture", approval: "approval-fixture" });
+    assert.throws(() => check(makeBody(), otherFp), new RegExp(`for fingerprint ${otherFp}`, "u"));
+    assert.throws(() => check(makeBody({ suffix: "Старт за владельцем.", start: "по слову «запускай»" })), /is not one «Старт: сейчас»/u);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
@@ -4042,98 +3997,4 @@ test("MONO-690: standing-permission release verifies composition, owner approval
   writeConfig();
   git("tag", "v0.1.1", sha1);
   assert.throws(() => checkRelease(good, [], { base: sha2 }), /newer tag v0\.1\.1/u);
-});
-
-test("MONO-1432: standing-permission release accepts tasks approved with one-line consent", t => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-one-line-release-"));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  registerFixtureCatalog(scratch, { t });
-  const root = path.join(scratch, "delivery"), repo = path.join(scratch, "product");
-  fs.mkdirSync(root, { recursive: true });
-  fs.mkdirSync(repo, { recursive: true });
-  const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args],
-    { cwd: repo, encoding: "utf8" }).trim();
-  git("init", "-q", "-b", "main");
-  const permission = "https://linear.app/example/initiative/I-30#comment-release-perm";
-  const configFile = path.join(repo, ".agents", "mono.config.json");
-  write(configFile, {
-    schemaVersion: 1, projectName: "Fixture Product", linearTeam: "Fixture",
-    languages: { linear: "Russian", repo: "English" }, deploy: { targets: [{ kind: "pack" }] },
-    issueOnlyLane: { ownerPrincipal: "owner-fixture" },
-    landing: { serialPaths: ["CHANGELOG.md", "VERSION"], changelog: { fragmentDir: "changelog.d", target: "CHANGELOG.md", heading: "## [Unreleased]" } },
-    orchestration: {
-      dispatch: { verification: { command: "node", args: ["scripts/verify.mjs"] } },
-      delivery: { releaseVerification: true, ciVerification: { check: "validate", waitSec: 120 } },
-      releases: { permission },
-    },
-  });
-  write(path.join(repo, "CHANGELOG.md"), "# Changelog\n\n## [Unreleased]\n");
-  write(path.join(repo, "VERSION"), "0.1.0\n");
-  git("add", "."); git("commit", "-qm", "Initial release 0.1.0"); git("tag", "v0.1.0");
-  const commitTask = (rel, content, msg) => { write(path.join(repo, rel), content); git("add", "."); git("commit", "-qm", msg); return git("rev-parse", "HEAD"); };
-  const startLine = "Решение владельца: делаем задачу в одном PR. Можно начинать.";
-  const holdLine = "Решение владельца: делаем задачу в одном PR. Старт за владельцем.";
-  const markerBody = fp => `Пакет переведён в issue-only.\n\nmono-issue-only marker\nMarker version: 1\nScope fingerprint: ${fp}\nAcceptance IDs: AC1\nRisk class: standard\nApproval: ${fp}`;
-
-  // Task 1: dispatched on host with one-line approval.md.
-  const sha1 = commitTask("changelog.d/TEST-11.md", "- Dispatched one-line (TEST-11)\n", "TEST-11: dispatched one-line");
-  write(path.join(root, "dispatch/TEST-11-a1/pins.json"), { packageKind: "issue-only", risk: "standard" });
-  write(path.join(root, "dispatch/TEST-11-a1/snapshot/issue-only.json"), { seam: { package_kind: "issue-only", approval_status: "approved-fresh" }, ownerApproval: { id: "d1" } });
-  write(path.join(root, "dispatch/TEST-11-a1/snapshot/approval.md"), startLine);
-  write(path.join(root, "landing/deploy", `${sha1}.json`), { issue: "TEST-11", merge: sha1, head: sha1 });
-
-  // Task 2: external task verified via --source-comments with one-line consent + later marker.
-  const sha2 = commitTask("changelog.d/TEST-12.md", "- External one-line (TEST-12)\n", "TEST-12: external one-line");
-  const relFp = "e".repeat(64);
-  const relApproval = {
-    ...ownerApprovalComment("owner-fixture", "2026-12-22T12:00:00.000Z", "rel-1", relFp),
-    body: [
-      `Отпечаток: ${relFp}`,
-      "Решение оркестратора: выпуск по постоянному разрешению владельца",
-      `Разрешение: ${permission}`,
-      `База выпуска: v0.1.0..${sha2}`,
-      "Задачи выпуска: TEST-11, TEST-12",
-      "Причина: в выпуске только ранее утверждённые владельцем задачи",
-      "Старт: сейчас",
-      "Owner principal: owner-fixture",
-      "```text\nmono-issue: approve by=orchestrator\n```",
-    ].join("\n"),
-  };
-  const commentsFile = protectedComment("one-line-rel-comments.json"), sourceFile = protectedComment("one-line-rel-sources.json");
-  const runCheck = sources => {
-    write(sourceFile, sources);
-    return verifyIssueOnlyOwner(
-      { fingerprint: relFp, ownerApproval: { id: relApproval.id }, seam: { risk_class: "standard" } },
-      ownerComments(commentsFile, [relApproval]), configFile,
-      { root, release: true, repo, base: sha2, risk: "standard", sourceComments: sourceFile },
-    );
-  };
-  const t1 = "2026-12-22T09:00:00.000Z", t2 = "2026-12-22T09:01:00.000Z";
-  const goodSource = {
-    "TEST-12": { comments: [
-      { id: "c1", createdAt: t1, author: { id: "owner-fixture" }, body: startLine },
-      { id: "m1", createdAt: t2, author: { id: "owner-fixture" }, body: markerBody("f".repeat(64)) },
-    ] },
-  };
-  const res = runCheck(goodSource);
-  assert.deepEqual(res.standingRelease, { prevTag: "v0.1.0", candidate: sha2, issues: ["TEST-11", "TEST-12"] });
-
-  // Refusals on external one-line source: no marker, older marker, hold line, wrong author.
-  assert.throws(() => runCheck({ "TEST-12": { comments: [{ id: "c1", createdAt: t1, author: { id: "owner-fixture" }, body: startLine }] } }), /TEST-12.*marker/u);
-  assert.throws(() => runCheck({ "TEST-12": { comments: [
-    { id: "m1", createdAt: t1, author: { id: "owner-fixture" }, body: markerBody("f".repeat(64)) },
-    { id: "c1", createdAt: t2, author: { id: "owner-fixture" }, body: startLine },
-  ] } }), /TEST-12.*marker/u);
-  assert.throws(() => runCheck({ "TEST-12": { comments: [
-    { id: "c1", createdAt: t1, author: { id: "owner-fixture" }, body: holdLine },
-    { id: "m1", createdAt: t2, author: { id: "owner-fixture" }, body: markerBody("f".repeat(64)) },
-  ] } }), /TEST-12.*immediate start/u);
-  assert.throws(() => runCheck({ "TEST-12": { comments: [
-    { id: "c1", createdAt: t1, author: { id: "stranger-fixture" }, body: startLine },
-    { id: "m1", createdAt: t2, author: { id: "owner-fixture" }, body: markerBody("f".repeat(64)) },
-  ] } }), /TEST-12.*ownerPrincipal/u);
-
-  // Dispatched hold line is also refused.
-  write(path.join(root, "dispatch/TEST-11-a1/snapshot/approval.md"), holdLine);
-  assert.throws(() => runCheck(goodSource), /TEST-11.*immediate start/u);
 });

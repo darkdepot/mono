@@ -94,11 +94,6 @@ const plainLines = body => {
   return lines;
 };
 const DECISION_LINE = /^ {0,3}(?:Решение (?:владельца|оркестратора):[ \t]*\S|Владелец: ответил «|Owner principal:|Старт:)/u;
-const ONE_LINE_CONSENT = /^ {0,3}Решение владельца:[ \t]*(.+)\.[ \t]+(Можно начинать|Старт за владельцем)\.[ \t]*$/u;
-const parseOneLineConsent = line => {
-  const match = ONE_LINE_CONSENT.exec(line);
-  return match && /[\p{L}\p{N}]/u.test(match[1]) ? (match[2] === "Можно начинать" ? "start" : "hold") : null;
-};
 const RESOLVER = () => fileURLToPath(new URL("../resolve-issue-context.mjs", import.meta.url));
 // A broken marker block is a marker that approves nothing (fail closed).
 function markerOf(body, directory) {
@@ -130,30 +125,16 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sou
     const decisions = texts.filter(comment => !markers.get(comment).marker &&
       (comment.id === savedId || plainLines(comment.body).some(line => DECISION_LINE.test(line))));
     if (!decisions.length) throw deny("no owner decision in the fresh Issue comments");
-    // The latest decision is either a one-line start (no Отпечаток:/Старт:, bound by a later approving marker)
-    // or a legacy start now of exactly this body; a later stop, deferral or another body refuses.
+    // The latest decision is a start now of exactly this body; a later stop, deferral or another body refuses.
     const latest = decisions.at(-1), plain = plainLines(latest.body);
     const starts = plain.map(line => /^ {0,3}Старт:[ \t]*(.*)$/u.exec(line)?.[1]).filter(value => value !== undefined);
-    const hasFingerprintLine = plain.some(line => /^ {0,3}Отпечаток:/u.test(line));
-    const nonEmpty = plain.filter(line => line.trim() !== "");
-    const oneLine = !hasFingerprintLine && !starts.length && nonEmpty.length === 1 ? parseOneLineConsent(nonEmpty[0]) : null;
+    if (!fingerprint || !plain.some(line => line.includes(fingerprint)) || starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(starts[0].trim()))
+      throw deny(`the latest decision (comment ${latest.id ?? "without id"}) is not one «Старт: сейчас» for fingerprint ${fingerprint}`);
+    // A later marker that supersedes or revokes this body's approval (any name the resolver reads) cancels the start.
     const marker = texts.filter(comment => markers.get(comment).marker).at(-1);
-    if (oneLine === "start") {
-      if (!fingerprint) throw deny("missing snapshot fingerprint");
-      if (!marker) throw deny(`one-line consent (comment ${latest.id ?? "without id"}) requires a later marker approving ${fingerprint}`);
-      const latestTime = Date.parse(latest.createdAt), markerTime = Date.parse(marker.createdAt);
-      if (!Number.isFinite(latestTime) || !Number.isFinite(markerTime) || markerTime <= latestTime)
-        throw deny(`the latest marker (comment ${marker.id ?? "without id"}) is not newer than the latest decision (comment ${latest.id ?? "without id"})`);
+    if (marker) {
       const approval = markers.get(marker).approval;
       if (approval !== fingerprint) throw deny(`the latest marker (comment ${marker.id ?? "without id"}) approves ${approval || "nothing"}, not ${fingerprint}`);
-    } else {
-      if (!fingerprint || !plain.some(line => line.includes(fingerprint)) || starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(starts[0].trim()))
-        throw deny(`the latest decision (comment ${latest.id ?? "without id"}) is not one «Старт: сейчас» for fingerprint ${fingerprint}`);
-      // A later marker that supersedes or revokes this body's approval (any name the resolver reads) cancels the start.
-      if (marker) {
-        const approval = markers.get(marker).approval;
-        if (approval !== fingerprint) throw deny(`the latest marker (comment ${marker.id ?? "without id"}) approves ${approval || "nothing"}, not ${fingerprint}`);
-      }
     }
     let owner = null;
     const laneRisk = lane?.seam?.risk_class;

@@ -47,11 +47,6 @@ const OWNER_WORDS_RE = /^ {0,3}Владелец: ответил «[^]+?»[ \t]*$
 // (which stays valid): one non-empty line from its start, outside fences, quotes and
 // HTML comments, the colon right after «владельца».
 const OWNER_DECISION_RE = /^ {0,3}Решение владельца:[ \t]*\S/u;
-const ONE_LINE_CONSENT_RE = /^ {0,3}Решение владельца:[ \t]*(.+)\.[ \t]+(Можно начинать|Старт за владельцем)\.[ \t]*$/u;
-const parseOneLineConsent = line => {
-  const match = ONE_LINE_CONSENT_RE.exec(line);
-  return match && /[\p{L}\p{N}]/u.test(match[1]) ? (match[2] === "Можно начинать" ? "start" : "hold") : null;
-};
 const ORCHESTRATOR_APPROVAL_RE = /\bby=orchestrator\b/;
 const SMALL_FIX_DECISION = "Решение оркестратора: мелкая починка по постоянному разрешению владельца";
 const STANDING_RELEASE_DECISION = "Решение оркестратора: выпуск по постоянному разрешению владельца";
@@ -795,10 +790,9 @@ function parseApprovalSignals(body) {
   const orchestrator = ORCHESTRATOR_APPROVAL_RE.test(rest);
   const restLines = rest.split(/\r?\n/);
   const unquoted = restLines.map(line => (/^ {0,3}>/.test(line) ? "" : line)).join("\n");
-  let decision = false, nonEmptyVisible = 0;
+  let decision = false;
   const visible = [];
   for (const { text, inFence, index } of contentTokens(unquoted)) {
-    if (!inFence && text.trim()) nonEmptyVisible += 1;
     if (!inFence && OWNER_DECISION_RE.test(text) && OWNER_DECISION_RE.test(restLines[index])) decision = true;
     if (!inFence && /^ {0,3}\S/u.test(text) && text === restLines[index]) visible.push(text.trim());
   }
@@ -811,14 +805,10 @@ function parseApprovalSignals(body) {
   const byOwner = /\bby=owner\b/.test(rest);
   const approvedStatus = /\bapproval_status\s*=\s*approved\b/.test(rest);
   const starts = visible.map(line => /^Старт:[ \t]*(.*)$/u.exec(line)?.[1]).filter(value => value !== undefined);
-  const hasLegacyField = starts.length > 0 || visible.some(line => /^Отпечаток:/u.test(line));
-  const singleLine = !ownerWords && !orchestrator && !hasLegacyField && !ownerLines.length && nonEmptyVisible === 1 && visible.length === 1;
-  const oneLine = singleLine ? parseOneLineConsent(visible[0]) : null;
-  const oneLineDecision = singleLine && decision;
-  return { ownerWords, orchestrator, decision, visible, ownerLines, byOwner, approvedStatus, starts, hasLegacyField, oneLine, oneLineDecision };
+  return { ownerWords, orchestrator, decision, visible, ownerLines, byOwner, approvedStatus, starts };
 }
 
-function classifyApprovalBody(body, { taskKey, kind, configuredPrincipal, smallFixUrl, includeSmallFixes, authorId = null, hasLaterValidMarker = false }) {
+function classifyApprovalBody(body, { taskKey, kind, configuredPrincipal, smallFixUrl, includeSmallFixes, authorId = null }) {
   if (typeof body !== "string" || !body.trim()) return { ok: false, reason: `task ${taskKey} has empty approval record` };
   const sig = parseApprovalSignals(body);
   if (sig.ownerLines.length > 1) return { ok: false, reason: `task ${taskKey} approval has multiple Owner principal lines` };
@@ -851,18 +841,15 @@ function classifyApprovalBody(body, { taskKey, kind, configuredPrincipal, smallF
     }
     return { ok: false, reason: `task ${taskKey} was approved by orchestrator (by=orchestrator), not by the owner` };
   }
-  if (sig.oneLine === "hold" || (sig.starts.length && (sig.starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(sig.starts[0].trim())))) {
+  if (sig.starts.length && (sig.starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(sig.starts[0].trim()))) {
     return { ok: false, reason: `task ${taskKey} latest decision does not approve immediate start` };
-  }
-  if (kind === "source-comment" && sig.oneLine === "start" && !hasLaterValidMarker) {
-    return { ok: false, reason: `task ${taskKey} one-line approval requires a later approving marker` };
   }
   const hasStart = sig.starts.length === 1 && /^сейчас(?!\p{L})/u.test(sig.starts[0].trim());
   const hasOwnerSignal = kind === "project-first"
     ? (sig.byOwner || sig.approvedStatus || sig.decision || sig.ownerWords)
     : kind === "source-comment"
-      ? (sig.oneLine === "start" && hasLaterValidMarker) || (hasStart && (sig.decision || sig.ownerWords || (recorded === undefined && Boolean(configuredPrincipal)))) || (sig.byOwner && sig.approvedStatus)
-      : (sig.oneLine === "start" || sig.decision || sig.ownerWords || (recorded !== undefined && (!configuredPrincipal || recorded === configuredPrincipal)));
+      ? (hasStart && (sig.decision || sig.ownerWords || (recorded === undefined && Boolean(configuredPrincipal)))) || (sig.byOwner && sig.approvedStatus)
+      : (sig.decision || sig.ownerWords || (recorded !== undefined && (!configuredPrincipal || recorded === configuredPrincipal)));
   if (!hasOwnerSignal) {
     return { ok: false, reason: `task ${taskKey} lacks an owner approval decision` };
   }
@@ -943,7 +930,7 @@ function verifySourceTaskApproval(sourceMap, taskKey, { configuredPrincipal, sma
   }
   const time = comment => { const value = Date.parse(comment?.createdAt); return Number.isFinite(value) ? value : Infinity; };
   const sorted = comments.filter(comment => typeof comment?.body === "string").sort((a, b) => time(a) - time(b));
-  let latestMarker = null, latestMarkerTime = NaN;
+  let latestMarker = null;
   const decisions = [];
   for (const comment of sorted) {
     let block = null;
@@ -951,7 +938,6 @@ function verifySourceTaskApproval(sourceMap, taskKey, { configuredPrincipal, sma
     if (block) {
       const key = Object.keys(block).find(name => normalizeKey(name) === "approval");
       latestMarker = (block[key] ?? "").trim().split(/\s+/)[0] ?? "";
-      latestMarkerTime = Date.parse(comment.createdAt);
       continue;
     }
     const sig = parseApprovalSignals(comment.body);
@@ -966,10 +952,7 @@ function verifySourceTaskApproval(sourceMap, taskKey, { configuredPrincipal, sma
   const latest = decisions.at(-1);
   const authorId = typeof latest?.author?.id === "string" ? latest.author.id.trim() : "";
   if (!authorId) return { ok: false, reason: `task ${taskKey} approval comment lacks author.id` };
-  const latestTime = Date.parse(latest.createdAt);
-  const hasLaterValidMarker = latestMarker !== null && /^[a-f0-9]{64}$/.test(latestMarker) &&
-    Number.isFinite(latestTime) && Number.isFinite(latestMarkerTime) && latestMarkerTime > latestTime;
-  return classifyApprovalBody(latest.body, { taskKey, kind: "source-comment", configuredPrincipal, smallFixUrl, includeSmallFixes, authorId, hasLaterValidMarker });
+  return classifyApprovalBody(latest.body, { taskKey, kind: "source-comment", configuredPrincipal, smallFixUrl, includeSmallFixes, authorId });
 }
 
 function commitTaskKeys(repo, sha, fragmentDir, mergeToIssues) {
@@ -1175,43 +1158,57 @@ function verifyOwner(args) {
   const body = typeof comment?.body === "string" ? comment.body : "";
   const author = typeof comment?.author?.id === "string" ? comment.author.id.trim() : "";
   if (!body || !author) violation("owner mismatch: approval comment needs body and author.id");
-  const sig = parseApprovalSignals(body);
+  const lines = [];
+  // The quoted owner words (possibly several lines) are cut out first: they are
+  // the owner's text, never attribution or an owner line. They count only when
+  // their first line is outside a fence.
+  const words = OWNER_WORDS_RE.exec(body);
+  const wordsLine = words ? body.slice(0, words.index).split(/\r?\n/).length - 1 : -1;
+  const ownerWords = words !== null && [...contentTokens(body)].some(({ index, inFence }) => index === wordsLine && !inFence);
+  const rest = words ? body.slice(0, words.index) + body.slice(words.index + words[0].length) : body;
+  // Attribution is read from the raw rest (fences and HTML comments included).
+  const orchestrator = ORCHESTRATOR_APPROVAL_RE.test(rest);
+  // The decision line is read with quoted lines blanked (a quote opens no comment or fence outside it), and its prefix
+  // must stand in the source too: a comment inside it is no colon right after «владельца».
+  const restLines = rest.split(/\r?\n/);
+  const unquoted = restLines.map(line => (/^ {0,3}>/.test(line) ? "" : line)).join("\n");
+  let decision = false;
+  const visible = [];
+  for (const { text, inFence, index } of contentTokens(unquoted)) {
+    if (!inFence && OWNER_DECISION_RE.test(text) && OWNER_DECISION_RE.test(restLines[index])) decision = true;
+    if (!inFence && /^ {0,3}\S/u.test(text) && text === restLines[index]) visible.push(text.trim());
+  }
+  for (const { text, inFence } of contentTokens(rest)) {
+    if (inFence) continue;
+    const match = OWNER_LINE_RE.exec(text);
+    if (match) lines.push(match[1]);
+  }
   if (markerLineIndices(body).length) violation("owner mismatch: the approval comment must not carry the marker");
-  if (sig.ownerLines.length > 1) violation("owner mismatch: more than one Owner principal line");
+  if (lines.length > 1) violation("owner mismatch: more than one Owner principal line");
   if (args.config) protectedInput(path.resolve(args.config), "--config", grants);
   const configured = configuredOwner(args.config);
-  const recorded = sig.ownerLines[0];
+  const recorded = lines[0];
   let standingRelease = null;
-  if (sig.orchestrator) {
+  if (orchestrator) {
     if (!args.verifyOwnerIdentity) {
-      const decisions = sig.visible.filter(line => line.startsWith("Решение оркестратора:"));
+      const decisions = visible.filter(line => line.startsWith("Решение оркестратора:"));
       if (decisions.length === 1 && decisions[0] === STANDING_RELEASE_DECISION) {
-        standingRelease = verifyStandingRelease(args, sig.visible, configured);
+        standingRelease = verifyStandingRelease(args, visible, configured);
       } else {
-        verifySmallFix(args, sig.visible);
+        verifySmallFix(args, visible);
       }
     }
-    if (!recorded || !sig.visible.includes(`Owner principal: ${recorded}`))
+    if (!recorded || !visible.includes(`Owner principal: ${recorded}`))
       violation(`owner mismatch: ${standingRelease ? "standing release" : "small fix"} requires Owner principal`);
   }
   if (recorded !== undefined) {
-    if (!sig.orchestrator && !sig.ownerWords && !sig.decision) violation("owner mismatch: no owner decision line «Решение владельца: …» or owner words line «Владелец: ответил «…»»");
+    if (!orchestrator && !ownerWords && !decision) violation("owner mismatch: no owner decision line «Решение владельца: …» or owner words line «Владелец: ответил «…»»");
     if (!recorded) violation("owner mismatch: empty Owner principal line");
     if (author !== recorded) violation(`owner mismatch: author ${author} is not the recorded owner ${recorded}`);
     if (configured && recorded !== configured) {
       violation(`owner mismatch: recorded owner ${recorded} is not issueOnlyLane.ownerPrincipal ${configured}`);
     }
     return { owner: recorded, source: "line", ...(standingRelease ? { standingRelease } : {}) };
-  }
-  if (!sig.hasLegacyField) {
-    if (!sig.oneLine && !(args.verifyOwnerIdentity && (sig.oneLineDecision || (configured && sig.ownerWords)))) {
-      violation("owner mismatch: no owner decision line «Решение владельца: …»");
-    }
-    if (configured) {
-      if (author !== configured) violation(`owner mismatch: author ${author} is not issueOnlyLane.ownerPrincipal ${configured}`);
-      return { owner: configured, source: "config" };
-    }
-    return { owner: author, source: "author" };
   }
   if (!configured) violation("owner mismatch: no Owner principal line and no issueOnlyLane.ownerPrincipal");
   if (author !== configured) violation(`owner mismatch: author ${author} is not issueOnlyLane.ownerPrincipal ${configured}`);

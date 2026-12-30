@@ -1108,7 +1108,7 @@ const ISSUE_DECISION_STEPS = {
 const ISSUE_STEP_INPUTS = {
   "issue-start:label": ["issue-only"],
   "issue-start:linear-readback": ["RetrieveEntities", "<start-issue-response.json>"],
-  "issue-start:approval-comment": ["Решение владельца:", "Можно начинать."],
+  "issue-start:approval-comment": ["Отпечаток:", "Owner principal:", "--owner-principal"],
   "issue-start:owner-author": ["--verify-owner"],
   "issue-start:live-fingerprint": ["--emit-fingerprint"],
   "issue-edit:linear-readback": ["RetrieveEntities", "<edit-issue-response.json>"],
