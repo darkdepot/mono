@@ -456,7 +456,7 @@ function resolveJudgment({ judgment = null, judgmentFile = null, head, root = nu
   return { head };
 }
 
-function classifyMergeBlock(snapshot, head, policy = {}, { repo = null, pr = null, expectChecks = true } = {}) {
+function classifyMergeBlock(snapshot, head, policy = {}, { repo = null, pr = null, expectChecks = true, preMerge = false } = {}) {
   const link = prLinkOf(repo, pr), suffix = link ? ` (${link})` : '';
   if (!snapshot) return { kind: 'obstacle', reason: `PR snapshot unavailable${suffix}` };
   if (snapshot.state !== 'OPEN') return { kind: 'obstacle', reason: `PR is ${snapshot.state}${suffix}` };
@@ -485,7 +485,10 @@ function classifyMergeBlock(snapshot, head, policy = {}, { repo = null, pr = nul
     : ['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED'].includes(check.status);
   const isOptional = check => isBotCheck(check, snapshot, policy) || (required.length > 0 && !required.includes(checkName(check)));
 
-  let pendingFound = (expectChecks && onHead.length === 0) || snapshot.mergeable === 'UNKNOWN' || snapshot.mergeStateStatus === 'UNKNOWN', optionalPending = false;
+  if (preMerge && expectChecks && onHead.length === 0) {
+    return { kind: 'obstacle', reason: `PR checks unavailable after Ship${suffix}` };
+  }
+  let pendingFound = (!preMerge && onHead.length === 0) || snapshot.mergeable === 'UNKNOWN' || snapshot.mergeStateStatus === 'UNKNOWN', optionalPending = false;
   for (const check of onHead) {
     if (isOptional(check)) { optionalPending ||= isPending(check); continue; }
     if (isPending(check)) { pendingFound = true; continue; }
@@ -496,7 +499,7 @@ function classifyMergeBlock(snapshot, head, policy = {}, { repo = null, pr = nul
     if (!matches.length || matches.some(isPending)) { pendingFound = true; continue; }
     if (!matches.some(isPassing)) return { kind: 'obstacle', reason: `required check ${name} failed${suffix}` };
   }
-  if (pendingFound || (snapshot.mergeStateStatus === 'UNSTABLE' && optionalPending)) return { kind: 'pending', reason: null };
+  if (pendingFound || (!preMerge && snapshot.mergeStateStatus === 'UNSTABLE' && optionalPending)) return { kind: 'pending', reason: null };
   if (snapshot.mergeStateStatus === 'BLOCKED') {
     const anyOpen = unresolvedReviewThread(snapshot, policy, { repo, pr, includeNonUrgentBots: true });
     return anyOpen.ok ? { kind: 'pending', reason: null } : { kind: 'thread', reason: `${anyOpen.reason} (blocked by GitHub branch rule)`, openThreadIds: anyOpen.openThreadIds };
@@ -626,25 +629,24 @@ function normalizeStopText(text) {
   return String(text ?? '')
     .replace(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/gi, '<ts>')
     .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '<ts>')
-    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<id>')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<req>')
     .replace(/\b(?:x-github-request-id|request[_ -]?id|req[_ -]?id|trace[_ -]?id|correlation[_ -]?id)(?:\s*[:=]\s*|\s+)[^\s,;)]+/gi, '<req>')
     .replace(/\b[0-9a-f]{4}(?::[0-9a-f]{4,}){2,}\b/gi, '<req>')
+    .replace(/(?<![A-Za-z0-9_\p{L}-])(?:\d+(?:\.\d+)?(?:ms|h|m|s|мс|ч|м|с))(?:\s*\d+(?:\.\d+)?(?:ms|h|m|s|мс|ч|м|с))*(?![A-Za-z0-9_\p{L}-])/giu, '<dur>')
     .replace(/:\s*([A-Za-z0-9_.-]+(?:\s*,\s*[A-Za-z0-9_.-]+)+)/g, (_, list) =>
-      `: ${[...new Set(list.split(/\s*,\s*/).map(s => s.toLowerCase()))].sort().join(', ')}`)
-    .replace(/(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?:ms|s|m|h|мс|с|м|ч)?(?![A-Za-z0-9_])/gi, '<n>')
+      `: ${[...new Set(list.split(/\s*,\s*/))].sort().join(', ')}`)
     .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
+    .trim();
 }
 
 function stopNotificationKey(kind, reason, ids = null) {
   if (kind === 'thread' && Array.isArray(ids) && ids.length) {
-    return `thread:${[...new Set(ids.map(id => String(id).trim().toLowerCase()).filter(Boolean))].sort().join(',')}`;
+    return `thread:${[...new Set(ids.map(id => String(id).trim()).filter(Boolean))].sort().join(',')}`;
   }
   if (kind === 'remarks') {
     const match = /new remarks after Ship:\s*([^;]+)/i.exec(String(reason ?? ''));
     if (match) {
-      const sorted = [...new Set(match[1].split(',').map(s => s.trim().toLowerCase()).filter(Boolean))].sort();
+      const sorted = [...new Set(match[1].split(',').map(s => s.trim()).filter(Boolean))].sort();
       if (sorted.length) return `remarks:${sorted.join(',')}`;
     }
   }
@@ -758,8 +760,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     : null;
   const configFile = typeof request.config === 'string' ? request.config : null;
   const configStamp = configFile ? (readJsonWithStamp(configFile)?.stamp ?? null) : null;
-  const shipPrReport = [request.prReport, confirmed?.prReport].find(r => r && (!r.head || r.head === request.head));
-  const expectChecks = Number(shipPrReport?.checks?.total ?? 0) > 0;
+  const expectChecks = Number(request.prReport?.checks?.total ?? 0) > 0;
   const priorNotified = previous?.head === request.head
     ? (Array.isArray(previous.notifiedStops)
       ? previous.notifiedStops.filter(item => typeof item === 'string')
@@ -816,7 +817,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
     const botChecks = shipBotChecks(config);
     try {
       const snapshot = (io.readShipSnapshot ?? ((r, n) => readShipSnapshot(r, n, now() + 120_000, null, { botChecks })))(request.repo, binding.pr);
-      const state = classifyMergeBlock(snapshot, request.head, { botChecks }, { repo: request.repo, pr: binding.pr, expectChecks });
+      const state = classifyMergeBlock(snapshot, request.head, { botChecks }, { repo: request.repo, pr: binding.pr, expectChecks, preMerge: true });
       if (state.kind === 'thread') return threadStop(state.reason, state.openThreadIds);
     } catch {
       return threadStop(previous.reason, previous.openThreadIds);
@@ -901,7 +902,7 @@ export async function tryAutoMergeAttempt(options, io = {}) {
       waitLanding: false,
       afk: true,
       checkSnapshot: (snapshot, bots) => {
-        const state = classifyMergeBlock(snapshot, request.head, { botChecks: bots }, { repo: request.repo, pr: binding.pr, expectChecks });
+        const state = classifyMergeBlock(snapshot, request.head, { botChecks: bots }, { repo: request.repo, pr: binding.pr, expectChecks, preMerge: true });
         lastBlock = state;
         return state.kind === 'clean' ? null : state;
       },

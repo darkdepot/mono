@@ -2586,21 +2586,28 @@ test('MONO-1423: stopped retries after 300s with stable dedup keys, legacy stopp
     assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).notifiedStops, undefined, 'notifiedStops clears on merge');
   });
 
-  // 2. Stable dedup keys: reversed remarks a,b vs b,a, alternating causes A/B/A/B, timestamps/counters/request IDs stay silent.
-  await t.test('stable dedup keys suppress reversed remarks, alternating causes, and volatile timestamps/counters/request IDs', async () => {
+  // 2. Stable dedup keys: reversed remarks, alternating causes, timestamps/durations/request IDs deduplicate,
+  //    while tests-1 vs tests-2, HTTP 403 vs 429, and PRRT_b vs PRRT_B stay distinct.
+  await t.test('stable dedup keys normalize volatile parts without hiding distinct checks, HTTP codes, or case-sensitive IDs', async () => {
     const issue = 'MAYA-104';
     setupIssue(issue, 1004);
     const errors = [
       'deploy: new remarks after Ship: PRRC_b, PRRC_a; use pr-publications.mjs reply',
       'deploy: new remarks after Ship: PRRC_a, PRRC_b; use pr-publications.mjs reply',
-      'deploy: rate limited at 2026-12-30T15:01:02Z (attempt 1, request_id=req-111)',
-      'deploy: rate limited at 2026-12-30T15:06:02Z (attempt 2, request_id=req-222)',
+      'deploy: timeout at 2026-12-30T15:01:02Z after 59m10s (request_id=req-111)',
+      'deploy: timeout at 2026-12-30T15:06:02Z after 1h2m5s (request_id=req-222)',
       'deploy: new remarks after Ship: PRRC_b, PRRC_a; use pr-publications.mjs reply',
-      'deploy: rate limited at 2026-12-30T15:11:02Z (attempt 3, request_id=req-333)',
+      'check tests-1 failed',
+      'check tests-2 failed',
+      'gh: HTTP 403',
+      'gh: HTTP 429',
+      'unresolved review thread PRRT_b',
+      'unresolved review thread PRRT_B',
     ];
     let idx = 0;
     const autoMergeIo = {
       now: () => clockMs, recordGreenShip: () => {},
+      readShipSnapshot: () => makePrSnap(head, { reviews: [] }),
       runDeploy: async () => {
         const msg = errors[idx++];
         if (msg) throw new Error(msg);
@@ -2611,12 +2618,12 @@ test('MONO-1423: stopped retries after 300s with stable dedup keys, legacy stopp
     const readAttention = () => (fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '')
       .split('\n').filter(line => line.includes('attention:'));
 
-    const expectedAttention = [1, 1, 2, 2, 2, 2];
+    const expectedAttention = [1, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8];
     for (let i = 0; i < errors.length; i += 1) {
       await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo });
       assert.equal(readAttention().length, expectedAttention[i], `step ${i}: ${errors[i]}`);
       const st = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
-      assert.equal(st.reason, errors[i], 'full reason text must remain stored');
+      assert.match(st.reason, new RegExp(errors[i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'full reason text must remain stored');
       clockMs = st.nextAt + 1_000;
     }
     await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo });
@@ -2831,7 +2838,7 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).threadsBlocked, true);
   });
 
-  await t.test('empty checks after red CI hold when Ship saw checks, while CI-less repo merges', async () => {
+  await t.test('empty checks after red CI stop for 300s while running required CI waits 15s and CI-less repo merges', async () => {
     const issue = 'MAYA-203';
     setupManaged(issue, 2003);
     writeGh({ pr: 2003, nowMs: clockMs, mergeState: 'BLOCKED', checks: [checkRun('FAILURE')], reviews: [], threads: [] });
@@ -2842,7 +2849,14 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     resetCalls();
     await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
     assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), false, 'must NOT merge on empty checks when Ship saw checks');
-    assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).status, 'waiting-ci');
+    const stEmpty = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+    assert.deepEqual([stEmpty.status, stEmpty.nextAt], ['stopped', clockMs + 300_000], 'missing checks after Ship must stop for 300s');
+
+    clockMs = stEmpty.nextAt + 1_000;
+    writeGh({ pr: 2003, nowMs: clockMs, mergeState: 'BLOCKED', checks: [{ ...checkRun(null), status: 'IN_PROGRESS', conclusion: null }], reviews: [], threads: [] });
+    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    const stRun = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
+    assert.deepEqual([stRun.status, stRun.nextAt], ['waiting-ci', clockMs + 15_000], 'running required CI must still wait 15s');
 
     const issueNoCi = 'MAYA-204';
     setupManaged(issueNoCi, 2004);
@@ -2854,5 +2868,19 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     resetCalls();
     await collectOnce({ root: env.root, issue: issueNoCi, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
     assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), true, 'repo with no CI checks must still merge');
+  });
+
+  await t.test('UNSTABLE with pending bot/optional check merges cleanly when required checks are green', async () => {
+    const issue = 'MAYA-205';
+    setupManaged(issue, 2005);
+    const pendingBot = {
+      __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null,
+      startedAt: beforeShip, completedAt: null,
+      checkSuite: { commit: { oid: head }, app: { slug: 'greptile-apps' } },
+    };
+    writeGh({ pr: 2005, nowMs: clockMs, mergeState: 'UNSTABLE', checks: [checkRun('SUCCESS'), pendingBot], reviews: [], threads: [] });
+    resetCalls();
+    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), true, 'UNSTABLE with pending Greptile Review must merge like base');
   });
 });
