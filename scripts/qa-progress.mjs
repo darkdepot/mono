@@ -63,26 +63,38 @@ const compareCanonical = (a, b) => {
   return ca < cb ? -1 : ca > cb ? 1 : 0;
 };
 const sortUnordered = items => Array.isArray(items) ? [...items].sort(compareCanonical) : items;
-const sortRemarks = remarks => Array.isArray(remarks)
-  ? sortUnordered(remarks.map(entry => entry && typeof entry === "object" && !Array.isArray(entry) && Array.isArray(entry.evidence)
-    ? { ...entry, evidence: sortUnordered(entry.evidence) } : entry))
-  : remarks;
-const sortScreenDesigns = designs => Array.isArray(designs)
-  ? sortUnordered(designs.map(entry => entry && typeof entry === "object" && !Array.isArray(entry) && Array.isArray(entry.files)
-    ? { ...entry, files: sortUnordered(entry.files) } : entry))
-  : designs;
+const sortEntriesWithList = (items, listKey) => Array.isArray(items)
+  ? sortUnordered(items.map(entry => entry && typeof entry === "object" && !Array.isArray(entry) && Array.isArray(entry[listKey])
+    ? { ...entry, [listKey]: sortUnordered(entry[listKey]) } : entry))
+  : items;
+
+export function normalizeExpected(expected) {
+  if (!expected || typeof expected !== "object" || Array.isArray(expected)) return expected;
+  return {
+    ...expected,
+    ...(expected.build !== undefined ? { build: sortUnordered(expected.build) } : {}),
+    ...(expected.expectedItems !== undefined ? { expectedItems: sortUnordered(expected.expectedItems) } : {}),
+    ...(expected.taskCriteria !== undefined ? { taskCriteria: sortUnordered(expected.taskCriteria) } : {}),
+    ...(expected.remarks !== undefined ? { remarks: sortEntriesWithList(expected.remarks, "evidence") } : {}),
+    ...(expected.screenDesigns !== undefined ? { screenDesigns: sortEntriesWithList(expected.screenDesigns, "files") } : {}),
+    ...(expected.screenAccepted !== undefined ? { screenAccepted: sortUnordered(expected.screenAccepted) } : {}),
+  };
+}
+export const expectedFingerprint = expected => digest(normalizeExpected(expected));
+export const sameExpectedDigest = (expected, expectedDigest) =>
+  expectedFingerprint(expected) === expectedDigest || digest(expected) === expectedDigest;
 
 function expectationsDigest(expected, { sorted = true } = {}) {
-  const list = items => sorted ? sortUnordered(items) : items;
+  const source = sorted ? normalizeExpected(expected) : expected;
   return digest({
-    expectedItems: list(expected.expectedItems),
-    taskCriteria: list(expected.taskCriteria ?? []),
-    remarks: sorted ? sortRemarks(expected.remarks ?? []) : (expected.remarks ?? []),
-    base: expected.base ?? null, kind: expected.kind ?? null, purpose: expected.purpose ?? null,
-    ...(expected.screenNoiseOnly === true ? { screenNoiseOnly: true } : {}),
-    ...(expected.screenDesigns !== undefined ? {
-      screenDesigns: sorted ? sortScreenDesigns(expected.screenDesigns) : expected.screenDesigns,
-      screenAccepted: list(expected.screenAccepted ?? []),
+    expectedItems: source.expectedItems,
+    taskCriteria: source.taskCriteria ?? [],
+    remarks: source.remarks ?? [],
+    base: source.base ?? null, kind: source.kind ?? null, purpose: source.purpose ?? null,
+    ...(source.screenNoiseOnly === true ? { screenNoiseOnly: true } : {}),
+    ...(source.screenDesigns !== undefined ? {
+      screenDesigns: source.screenDesigns,
+      screenAccepted: source.screenAccepted ?? [],
     } : {}),
   });
 }
@@ -104,7 +116,7 @@ export function progressKey(input) {
   return progressKeyPair(input).key;
 }
 const sameKey = (a, b) => digest(a) === digest(b);
-const matchesKey = (saved, key, legacyKey) => sameKey(saved, key) || (legacyKey !== undefined && sameKey(saved, legacyKey));
+const matchesKey = (saved, key, legacyKey) => sameKey(saved, key) || sameKey(saved, legacyKey);
 const buildOf = build => JSON.stringify([...(build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue)));
 
 // One host step at a time per task (MONO-529): start, step, pause and settle of every pass of qa/<KEY>/ and the remark
@@ -362,7 +374,7 @@ export function settlePass({ root, config, issue, head, scope, ship, shipCertifi
 function settleLocked({ root, config, issue, head, scope, ship, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }) {
   const { file, progress } = openProgress(root, issue, head, scope, "any", resumeLaunch);
   const expected = expectedOf(root, issue, head, scope);
-  if (expectedDigest !== undefined && digest(expected) !== expectedDigest)
+  if (expectedDigest !== undefined && !sameExpectedDigest(expected, expectedDigest))
     return { action: "waiting", reason: "the host expectations changed during the pass" };
   if (expected.screenDesigns !== undefined && screenPassIssues(issue, scope, expected.build, expected.screenDesigns).some(key => !screenLocks.includes(key)))
     return { action: "waiting", reason: "screen sources changed while settling; retry with the current build" };

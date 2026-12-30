@@ -16,6 +16,7 @@ import {
   unwrapSingleEntity,
 } from '../linear-tools.mjs';
 import { atomicJson, digest, readJson, USAGE_LIMIT, workerDeath, withLockSync } from '../runtime.mjs';
+import { stripDeprecatedDecisionFields, validatePhase } from '../delivery-state.mjs';
 import { TRANSPORT_ENGINES } from '../settings.mjs';
 
 export const RETRY_MINUTES = [1, 5, 15];
@@ -244,8 +245,9 @@ function progress(root, entry) {
   for (const directory of directories) {
     for (const name of ['mono-deliver', 'phase-code', 'phase-preflight', 'phase-ship']) {
       try {
-        const value = readJson(path.join(directory, `${entry.issue}-${name}.json`));
-        if (value.issue === entry.issue && value.attempt === entry.attempt) reports.push(digest(value));
+        const raw = readJson(path.join(directory, `${entry.issue}-${name}.json`));
+        if (raw.issue === entry.issue && raw.attempt === entry.attempt)
+          reports.push(digest(raw.kind === 'phase' ? validatePhase(raw) : stripDeprecatedDecisionFields(raw, null)));
       } catch {}
     }
   }

@@ -8,11 +8,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { agentRoute, prepareAgentLaunch, prepareCodexQa, runCodexQa, runCodexQaPublication } from './agent-launch.mjs';
 import { deliveryTiming } from './orchestrator/command-state.mjs';
 import { helperTiming } from './timing.mjs';
-import { atomicJson, digest, ensureNoIndexMarker, findMonoStateRoot, mkdtempNoIndex, processTable, readJson } from './runtime.mjs';
+import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, mkdtempNoIndex, processTable, readJson } from './runtime.mjs';
 import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
 import { qaEarlyStart, validateQaConfig } from './qa-recipe.mjs';
 import { QA_HEAD, qaPassFolder, checkReportForLaunch, readQaPublicationSubmission, withGptQaPublication } from './qa-publication.mjs';
-import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
+import { expectedFingerprint, openQaPass, publishPassFile, sameExpectedDigest, settlePass } from './qa-progress.mjs';
 import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { qaRecipeDigest } from './qa-gate.mjs';
@@ -255,13 +255,13 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
   if (refusal && (rawCertificate.verdict === 'passed' || refusal.recipeChanged)) {
     bytes = Buffer.from(JSON.stringify(refusedVerdict(report, refusal.reason, inputsFile), null, 2) + '\n');
   }
-  const expectedDigest = digest(expected);
+  const expectedDigest = expectedFingerprint(expected);
   if (opened.progress) {
     const settled = settlePass({ ...identity, config, ...(ship ? { ship } : {}), reportBytes: bytes, launchId: opened.launch.id, expectedDigest });
     requireInput(settled.action === 'closed', settled.reason);
   } else {
     withTaskMutex(root, issue, () => {
-      requireInput(digest(readJson(expectedFile)) === expectedDigest, 'ожидания хоста изменились во время прохода');
+      requireInput(sameExpectedDigest(readJson(expectedFile), expectedDigest), 'ожидания хоста изменились во время прохода');
       checkReportForLaunch({ ...identity, report });
       const certificate = validateQaCertificate(JSON.parse(bytes), expected,
         { ...(ship ? { ship } : {}), requireShip: true, earlyShip: qaEarlyStart(config) && !ship });

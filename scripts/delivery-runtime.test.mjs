@@ -1165,13 +1165,12 @@ test('phase reports keep free-form capsule decisions and warn on deprecated deci
   try {
     assert.equal(validatePhase(report),report);
     const started={...report,capsule:{...report.capsule,decisions:['Start: approved package, attempt 1']},review_dispositions:[],behaviour_matrices:[]};
-    assert.equal(validatePhase(started),started);
+    assert.deepEqual(validatePhase(started),{...report,capsule:started.capsule});
     for(const fields of [{review_dispositions:[{type:'decision',id:'d1'}]},{review_dispositions:{}},{behaviour_matrices:[{type:'matrix',id:'m1'}]},{checkpoint:{confirmedDefects:'one'}},{progress_claim:{progress:'none',evidence:'e',eventIds:['1']}}]) {
       const warns=[],orig=console.warn;
       console.warn=(...args)=>warns.push(args.join(' '));
       try {
-        const candidate={...report,...fields};
-        assert.equal(validatePhase(candidate),candidate);
+        assert.deepEqual(validatePhase({...report,...fields}),report);
         assert.match(warns.join('\n'),/deprecated and ignored/);
       } finally { console.warn=orig; }
     }

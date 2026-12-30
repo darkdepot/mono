@@ -46,7 +46,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { currentName, monoHome, samePath } from "./mono-home.mjs";
 import process from "node:process";
-import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
+import { readUniquePhaseReport, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
 import { DEATH_EXITS, recordWorkerDeath, switchCommands } from "./orchestrator/worker-deaths.mjs";
 import { appendEvent, appendEvents, readEvents, readWaits, scanWaits } from "./orchestrator/wait.mjs";
@@ -1320,19 +1320,18 @@ function checkIdle(registrySnapshot, controlState, nowMs, getPower = powerEvents
 }
 
 function readPhaseReports(issueKey, entry, reportsDir, nowMs, { emitRejections = false } = {}) {
-  const dirs = [reportsDir, ...(typeof entry.worktree === "string" ? [path.join(entry.worktree, ".orchestrator")] : [])];
+  const dirs = [...new Set([reportsDir, ...(typeof entry.worktree === "string" ? [path.join(entry.worktree, ".orchestrator")] : [])])];
   const phases = [];
   for (const name of ["mono-deliver", "phase-code", "phase-preflight", "phase-ship"]) {
     const present = dirs.map(dir => path.join(dir, `${issueKey}-${name}.json`)).filter(fs.existsSync);
     if (!present.length) continue;
     const isPhaseFile = file => { try { return JSON.parse(fs.readFileSync(file, "utf8"))?.kind === "phase"; } catch { return false; } };
-    if (present.length > 1) { if (name !== "mono-deliver" || present.some(isPhaseFile)) return { conflict: true, phases }; continue; }
+    if (name === "mono-deliver" && !present.some(isPhaseFile)) continue;
     try {
-      const file = present[0], stat = fs.statSync(file);
-      if (stat.size > 4 * 1024 * 1024 || stat.mtimeMs > nowMs + FS_TIMESTAMP_SLACK_MS) continue;
-      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (name === "mono-deliver" && raw?.kind !== "phase") continue;
-      const report = validatePhase(raw);
+      const stats = present.map(file => fs.statSync(file));
+      if (stats.some(stat => stat.size > 4 * 1024 * 1024 || stat.mtimeMs > nowMs + FS_TIMESTAMP_SLACK_MS)) continue;
+      const report = readUniquePhaseReport(present, "phase report");
+      const file = present[0], stat = stats[0];
       const mismatches = ["issue", "attempt", ...IDENTITY_FIELDS].filter(key => report[key] !== entry[key]);
       if (mismatches.length) {
         const version = `${stat.mtimeMs}:${stat.size}:${mismatches.join(",")}`;
@@ -1345,7 +1344,7 @@ function readPhaseReports(issueKey, entry, reportsDir, nowMs, { emitRejections =
       const publishedAtMs = Date.parse(report.publishedAt);
       if (emitRejections && (!Number.isFinite(publishedAtMs) || publishedAtMs > nowMs + FS_TIMESTAMP_SLACK_MS)) continue;
       phases.push({ file, stat, report, publishedAtMs });
-    } catch {}
+    } catch { if (present.length > 1) return { conflict: true, phases }; }
   }
   return { conflict: false, phases };
 }

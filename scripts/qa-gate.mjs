@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { computedGateEligible, validateQaCertificate, qaLists, reportCertificate, reportWithQaCaptures } from './qa-certificate.mjs';
 import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
-import { openPassReason, newRulesBuild } from './qa-progress.mjs';
-import { atomicJson } from './runtime.mjs';
+import { normalizeExpected, openPassReason, newRulesBuild } from './qa-progress.mjs';
+import { atomicJson, canonical } from './runtime.mjs';
 import { withStateMutex, withTaskMutex, withTaskMutexes } from './qa-mutex.mjs';
 import { acceptedScreenPassRemarks, polishRemarks, screenPassRoundStatus } from './qa-remarks.mjs';
 import { screenHoldingDetails } from './qa-screen.mjs';
@@ -59,10 +59,6 @@ export function testerMode(config, { root, issue } = {}) {
   if (!recipe) return config.qa?.enabled === true ? 'setup' : 'ask';
   return taskTesterMode(root, issue);
 }
-
-const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
-  : value !== null && typeof value === 'object'
-    ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
 
 // MONO-484: a pass is bound to the effective recipe, not only to its source category.
 // Gate switches (enabled, beforeMerge, earlyStart, screenCheck) are not part of the recipe.
@@ -311,8 +307,10 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
         return designs;
       });
       if (boundDesigns.length) {
+        const expectedDesigns = normalizeExpected({ screenDesigns: boundDesigns }).screenDesigns;
+        const savedDesigns = Array.isArray(saved.screenDesigns) ? normalizeExpected({ screenDesigns: saved.screenDesigns }).screenDesigns : [];
         need(Array.isArray(saved.screenDesigns)
-          && boundDesigns.every(entry => saved.screenDesigns.some(savedEntry => canonical(savedEntry) === canonical(entry)))
+          && expectedDesigns.every(entry => savedDesigns.some(savedEntry => canonical(savedEntry) === canonical(entry)))
           && (scope === 'project' || boundDesigns.length === saved.screenDesigns.length),
         'QA expectations must include the approved screen designs in host state');
       }

@@ -1106,45 +1106,26 @@ test('MONO-1132 round 2: shipBinding normalizes repo case/.git/URLs, parses PR n
 
 test('MONO-1425 gateEligible absence or mismatch warns and always returns computed value', t => {
   const { cert, expected, check, root } = fixture(t);
-  const captureWarn = fn => {
-    const warns = [], orig = console.warn;
-    console.warn = (...args) => warns.push(args.join(' '));
-    try { return { value: fn(), warns }; } finally { console.warn = orig; }
+  const run = (c, e) => {
+    const w = [], o = console.warn; console.warn = (...a) => w.push(a.join(' '));
+    try { return { value: check(c, e), w }; } finally { console.warn = o; }
   };
-
-  // Matching value: silent.
-  const matching = captureWarn(() => check());
-  assert.equal(matching.value.gateEligible, true);
-  assert.equal(matching.warns.length, 0);
-
-  // Missing gateEligible on ship -> warns, returns computed true.
-  const missing = structuredClone(cert);
-  delete missing.gateEligible;
-  const resMissing = captureWarn(() => check(missing));
-  assert.equal(resMissing.value.gateEligible, true);
-  assert.match(resMissing.warns.join('\n'), /gateEligible/);
-
-  // Wrong false on ship -> warns, returns computed true.
-  const wrongFalse = captureWarn(() => check({ ...cert, gateEligible: false }));
-  assert.equal(wrongFalse.value.gateEligible, true);
-  assert.match(wrongFalse.warns.join('\n'), /gateEligible/);
-
-  // Forged true on given-version -> warns, returns computed false (never true).
-  const gvExpected = { ...expected, mode: 'given-version' };
-  delete gvExpected.shipCertificate;
-  const forgedGv = captureWarn(() => check({ ...cert, mode: 'given-version', gateEligible: true }, gvExpected));
-  assert.equal(forgedGv.value.gateEligible, false);
-  assert.match(forgedGv.warns.join('\n'), /gateEligible/);
-
-  // Forged true on file recipe -> warns, returns computed false.
-  const forgedFile = captureWarn(() => check({ ...cert, recipeSource: 'file', gateEligible: true }, { ...expected, recipeSource: 'file' }));
-  assert.equal(forgedFile.value.gateEligible, false);
-  assert.match(forgedFile.warns.join('\n'), /gateEligible/);
-
-  // CLI keeps stdout JSON clean with computed gateEligible and writes warning to stderr.
+  assert.deepEqual([run().value.gateEligible, run().w.length], [true, 0]);
+  const missing = structuredClone(cert); delete missing.gateEligible;
+  const gvExp = { ...expected, mode: 'given-version' }; delete gvExp.shipCertificate;
+  for (const [c, e, want] of [
+    [missing, expected, true],
+    [{ ...cert, gateEligible: false }, expected, true],
+    [{ ...cert, mode: 'given-version', gateEligible: true }, gvExp, false],
+    [{ ...cert, recipeSource: 'file', gateEligible: true }, { ...expected, recipeSource: 'file' }, false],
+  ]) {
+    const res = run(c, e);
+    assert.equal(res.value.gateEligible, want);
+    assert.match(res.w.join('\n'), /gateEligible/);
+  }
   const reportFile = path.join(root, 'report-forged.json'), expectedFile = path.join(root, 'expected-gv.json');
   fs.writeFileSync(reportFile, JSON.stringify({ certificate: QA_MARKER + '\n' + JSON.stringify({ ...cert, mode: 'given-version', gateEligible: true }) }));
-  fs.writeFileSync(expectedFile, JSON.stringify(gvExpected));
+  fs.writeFileSync(expectedFile, JSON.stringify(gvExp));
   const cli = spawnSync(process.execPath, ['scripts/qa-certificate.mjs', reportFile, expectedFile], { encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stderr);
   assert.deepEqual(JSON.parse(cli.stdout), { valid: true, verdict: 'passed', gateEligible: false });

@@ -25,6 +25,14 @@ export function attemptReportFiles(dirs, issue, phase = null, attempt = null) {
   const unified = list.map(dir => path.join(dir, `${issue}-mono-deliver.json`)).filter(fs.existsSync);
   const legacy = phase ? list.map(dir => path.join(dir, `${issue}-phase-${phase}.json`)).filter(fs.existsSync) : [];
   const own = file => { try { const r = readJson(file); return r.kind === "phase" && (attempt === null || r.attempt === attempt); } catch { return false; } };
+  if (phase === "ship") {
+    const ownShip = (file, isLegacy) => {
+      try { const r = readJson(file); return r.kind === "phase" && (isLegacy || r.phase === "ship") && (attempt === null || r.attempt === attempt); }
+      catch { return true; }
+    };
+    const combined = [...unified.filter(file => ownShip(file, false)), ...legacy.filter(file => ownShip(file, true))];
+    if (combined.length) return combined;
+  }
   return (unified.length && (!legacy.length || (attempt !== null && unified.some(own) && !legacy.some(own)))) ? unified : (legacy.length ? legacy : unified);
 }
 export function findShipReportFile(root, entry) {
@@ -60,7 +68,7 @@ export function validatePhase(report) {
   for (const queued of [report.linear_mutations_pending, capsule.open_queue])
     if (queued !== undefined && !(Array.isArray(queued) && !queued.length))
       throw new Error("queued writes no longer exist: write Linear through Linear MCP and request a review round with KEY-round-aN.json");
-  refuseDecisionEntries(report);
+  report = stripDeprecatedDecisionFields(report);
   if (report.phase === "code" && report.phase_result !== undefined && report.phase_result !== "in-progress")
     validateImplementationReport(report);
   return report;
@@ -92,10 +100,23 @@ function validateImplementationReport(report) {
   environmentProblemLines(report.environment_problems, console.warn);
 }
 // The review decision journal and its pilot are gone; nothing reads these fields.
-function refuseDecisionEntries(report) {
-  for (const field of ["review_dispositions", "behaviour_matrices", "checkpoint", "progress_claim"])
-    if (report[field] !== undefined && !(Array.isArray(report[field]) && !report[field].length))
-      console.warn(`delivery-state: warning: ${field} is deprecated and ignored`);
+export function stripDeprecatedDecisionFields(report, warn = console.warn) {
+  let stripped = null;
+  for (const field of ["review_dispositions", "behaviour_matrices", "checkpoint", "progress_claim"]) {
+    if (!Object.hasOwn(report, field)) continue;
+    if (warn && report[field] !== undefined && !(Array.isArray(report[field]) && !report[field].length))
+      warn(`delivery-state: warning: ${field} is deprecated and ignored`);
+    stripped ??= { ...report };
+    delete stripped[field];
+  }
+  return stripped ?? report;
+}
+export function readUniquePhaseReport(files, label = "phase report") {
+  if (!files.length) throw new Error(`${label} absent`);
+  const reports = files.map(file => validatePhase(readJson(file)));
+  if (reports.some(other => canonical(other) !== canonical(reports[0])))
+    throw new Error(`${label} differs between locations`);
+  return reports[0];
 }
 // Earlier phases must exist for this attempt; preflight is optional (code -> ship directly is allowed).
 export function requirePredecessors(report, root, reportsDir, action) {
@@ -128,17 +149,17 @@ export function publishPhase(report, output, root) {
   const unified = output.endsWith("-mono-deliver.json");
   let previous = unified && fs.existsSync(output) ? validatePhase(readJson(output)) : null;
   if (previous) report = mergeAttemptReport(previous, report);
-  validatePhase(report);
+  report = validatePhase(report);
   if (report.phase === 'code' && report.pre_capture_stop?.kind === 'capture-refused') {
     const history = phaseHistory(report, path.dirname(output));
-    const saved = fs.existsSync(history) ? readJson(history) : null;
+    const saved = fs.existsSync(history) ? validatePhase(readJson(history)) : null;
     // Only exact replay may reuse source evidence; a new publication observes the actual source.
     if (!saved || canonical(saved) !== canonical(report)) {
       report = structuredClone(report);
       delete report.pre_capture_stop.source_text;
       const refusal = preCaptureStop(report);
       if (refusal) report.pre_capture_stop.source_text = refusal.source_text;
-      validatePhase(report);
+      report = validatePhase(report);
     }
   }
   const explicitRoot = root !== undefined;
@@ -179,7 +200,7 @@ export function publishPhase(report, output, root) {
   if (implementationExit(published) || (published.phase === "ship" && published.status === "green")) {
     const history = phaseHistory(published, path.dirname(output));
     if (fs.existsSync(history)) {
-      const saved = readJson(history);
+      const saved = validatePhase(readJson(history));
       if (canonical(content(saved)) !== canonical(content(published))) throw new Error(`immutable ${published.phase} report fingerprint mismatch`);
       published = saved;
     } else atomicJson(history, published);

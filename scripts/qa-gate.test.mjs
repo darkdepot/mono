@@ -2521,179 +2521,112 @@ test('MONO-1392 ungatedTester reports none with finished:false when task/head is
   assert.deepEqual([passed.tester.state, passed.tester.finished], ['passed', true]);
 });
 
-test('MONO-1425 progressKey ignores unordered list permutation, keeps duplicates, rejects real changes, and continues 0.104.0 passes', t => {
-  const f = fixture(t);
-  const base = 'b'.repeat(40);
+test('MONO-1425 progressKey, expectedDigest and screenDesigns ignore list order while rejecting real changes', t => {
+  const f = fixture(t), base = 'b'.repeat(40), dir = path.join(f.root, 'qa', f.issue, f.head);
+  const ctx = { root: f.root, config: f.config, issue: f.issue, head: f.head, scope: 'task' };
   const itemA = { id: 'C1', source: 'task', expectation: 'Открывает список проектов Маяк', kind: 'action', artboard: 'List', mode: 'light' };
   const itemB = { id: 'C2', source: 'design', expectation: 'Показывает пустой экран Парус', kind: 'look', artboard: 'Empty', mode: 'light' };
-  const rem1 = { id: 'R1', item: 'C2', head: base, evidence: ['/tmp/e1.png', '/tmp/e2.png'] };
-  const rem2 = { id: 'R2', item: 'C2', head: base, evidence: ['/tmp/e3.png'] };
-  const sd1 = { manifest: '/tmp/a/design.json', images: '1'.repeat(64), files: ['02.png', '01.png'] };
-  const sd2 = { manifest: '/tmp/b/design.json', images: '2'.repeat(64), files: ['03.png'] };
-  const sa1 = { screen: 'List', point: 'light/title', description: 'ok', status: 'принято' };
-  const sa2 = { screen: 'Empty', point: 'light/body', description: 'ok', status: 'принято' };
-  const baseExpected = {
-    scope: 'task', issue: f.issue, head: f.head, base, kind: 'behavior', mode: 'ship', recipeSource: 'config',
-    evidenceRoot: path.join(f.root, 'qa', f.issue, f.head),
-    expectedItems: [itemB, itemA],
-    taskCriteria: ['C2', 'C1'],
-    remarks: [rem2, rem1],
-    screenDesigns: [sd2, sd1],
-    screenAccepted: [sa2, sa1],
-    shipCertificate: f.input.shipCertificate,
-  };
-  const permuted = {
-    ...baseExpected,
-    expectedItems: [itemA, itemB],
-    taskCriteria: ['C1', 'C2'],
-    remarks: [rem1, { ...rem2 }],
-    screenDesigns: [{ ...sd1, files: ['01.png', '02.png'] }, sd2],
-    screenAccepted: [sa1, sa2],
-  };
-  const keyOf = expected => progressKey({ config: f.config, issue: f.issue, head: f.head, scope: 'task', expected });
-  assert.deepEqual(keyOf(baseExpected), keyOf(permuted), 'permuted lists yield identical progressKey');
+  const rem1 = { id: 'R1', item: 'C2', head: base, evidence: ['/tmp/e1.png', '/tmp/e2.png'] }, rem2 = { id: 'R2', item: 'C2', head: base, evidence: ['/tmp/e3.png'] };
+  const sd1 = { manifest: '/tmp/a/design.json', images: '1'.repeat(64), files: ['02.png', '01.png'] }, sd2 = { manifest: '/tmp/b/design.json', images: '2'.repeat(64), files: ['03.png'] };
+  const sa1 = { screen: 'List', point: 'light/title', description: 'ok', status: 'принято' }, sa2 = { screen: 'Empty', point: 'light/body', description: 'ok', status: 'принято' };
+  const baseExp = { scope: 'task', issue: f.issue, head: f.head, base, kind: 'behavior', mode: 'ship', recipeSource: 'config', evidenceRoot: dir,
+    expectedItems: [itemB, itemA], taskCriteria: ['C2', 'C1'], remarks: [rem2, rem1], screenDesigns: [sd2, sd1], screenAccepted: [sa2, sa1], shipCertificate: f.input.shipCertificate };
+  const permuted = { ...baseExp, expectedItems: [itemA, itemB], taskCriteria: ['C1', 'C2'], remarks: [rem1, rem2],
+    screenDesigns: [{ ...sd1, files: ['01.png', '02.png'] }, sd2], screenAccepted: [sa1, sa2] };
+  const keyOf = expected => progressKey({ ...ctx, expected });
+  assert.deepEqual(keyOf(baseExp), keyOf(permuted));
+  // Duplicate ids stay distinct; text/kind/count edits change the key.
+  for (const changed of [
+    { expectedItems: [itemA, { ...itemA, expectation: 'Другой' }] }, { expectedItems: [itemA, itemA] }, { taskCriteria: ['C1', 'C1'] },
+    { expectedItems: [{ ...itemA, expectation: 'Другой' }, itemB] }, { expectedItems: [{ ...itemA, kind: 'value' }, itemB] },
+    { expectedItems: [itemA] }, { expectedItems: [itemA, itemB, { id: 'C3', source: 'task', expectation: 'Третий' }] },
+  ]) assert.notEqual(keyOf({ ...baseExp, ...changed }).expectations, keyOf(changed.taskCriteria ? { ...baseExp, taskCriteria: ['C1'] } : changed.expectedItems.length === 2 && changed.expectedItems[1].id === 'C1' ? { ...baseExp, expectedItems: [itemA] } : baseExp).expectations);
 
-  // Duplicate ids are never collapsed.
-  const dupItems = { ...baseExpected, expectedItems: [itemA, { ...itemA, expectation: 'Другой текст' }] };
-  assert.notEqual(keyOf(dupItems).expectations, keyOf({ ...baseExpected, expectedItems: [itemA] }).expectations);
-  const dupExact = { ...baseExpected, expectedItems: [itemA, itemA] };
-  assert.notEqual(keyOf(dupExact).expectations, keyOf({ ...baseExpected, expectedItems: [itemA] }).expectations);
-  const dupCriteria = { ...baseExpected, taskCriteria: ['C1', 'C1'] };
-  assert.notEqual(keyOf(dupCriteria).expectations, keyOf({ ...baseExpected, taskCriteria: ['C1'] }).expectations);
-
-  // Reverse cases: text/kind/source change, added or removed item must change progressKey.
-  assert.notEqual(keyOf({ ...baseExpected, expectedItems: [{ ...itemA, expectation: 'Другой текст' }, itemB] }).expectations, keyOf(baseExpected).expectations);
-  assert.notEqual(keyOf({ ...baseExpected, expectedItems: [{ ...itemA, kind: 'value' }, itemB] }).expectations, keyOf(baseExpected).expectations);
-  assert.notEqual(keyOf({ ...baseExpected, expectedItems: [itemA] }).expectations, keyOf(baseExpected).expectations);
-  assert.notEqual(keyOf({ ...baseExpected, expectedItems: [itemA, itemB, { id: 'C3', source: 'task', expectation: 'Третий' }] }).expectations, keyOf(baseExpected).expectations);
-
-  // Live continuation on reordered expectations keeps recorded passed results.
-  const dir = path.join(f.root, 'qa', f.issue, f.head);
   fs.mkdirSync(dir, { recursive: true });
-  const proof = path.join(dir, 'c1.mp4');
-  fs.writeFileSync(proof, 'video');
-  // Deliberately unsorted order: canonical(itemA) > canonical(itemB).
-  const liveExpected = {
-    scope: 'task', issue: f.issue, head: f.head, base, kind: 'behavior', mode: 'ship', recipeSource: 'config',
-    evidenceRoot: dir, expectedItems: [itemA, itemB], taskCriteria: ['C1'],
-    shipCertificate: f.input.shipCertificate,
-  };
-  publishPassFile({ root: f.root, issue: f.issue, head: f.head, scope: 'task', part: 'expected', value: liveExpected });
-  const started = startPass({ root: f.root, config: f.config, issue: f.issue, head: f.head, scope: 'task', now: '2026-12-30T00:00:00.000Z' });
-  assert.equal(started.action, 'start');
-  assert.equal(started.pass, 1);
-  recordStep({ root: f.root, issue: f.issue, head: f.head, scope: 'task', pass: 1, item: 'C1', result: 'passed', evidence: [proof], now: '2026-12-30T00:01:00.000Z' });
+  const proof = path.join(dir, 'c1.mp4'), proof2 = path.join(dir, 'c2.mp4');
+  fs.writeFileSync(proof, 'video'); fs.writeFileSync(proof2, 'video2');
+  const pub = (part, value) => publishPassFile({ ...ctx, part, value });
+  const live = { scope: 'task', issue: f.issue, head: f.head, base, kind: 'behavior', mode: 'ship', recipeSource: 'config',
+    evidenceRoot: dir, expectedItems: [itemA, itemB], taskCriteria: ['C1'], shipCertificate: f.input.shipCertificate };
+  pub('expected', live);
+  assert.equal(startPass({ ...ctx, now: '2026-12-30T00:00:00.000Z' }).pass, 1);
+  recordStep({ ...ctx, pass: 1, item: 'C1', result: 'passed', evidence: [proof], now: '2026-12-30T00:01:00.000Z' });
+  // Reorder expectedItems -> resumes pass 1 keeping C1.
+  pub('expected', { ...live, expectedItems: [itemB, itemA] });
+  const resumed = startPass({ ...ctx, now: '2026-12-30T00:02:00.000Z' });
+  assert.deepEqual([resumed.action, resumed.pass, resumed.pending], ['resume', 1, ['C2']]);
 
-  // Reorder expectedItems -> resumes pass 1 with C1 preserved.
-  publishPassFile({ root: f.root, issue: f.issue, head: f.head, scope: 'task', part: 'expected', value: { ...liveExpected, expectedItems: [itemB, itemA] } });
-  const resumed = startPass({ root: f.root, config: f.config, issue: f.issue, head: f.head, scope: 'task', now: '2026-12-30T00:02:00.000Z' });
-  assert.equal(resumed.action, 'resume');
-  assert.equal(resumed.pass, 1);
-  assert.deepEqual(resumed.pending, ['C2']);
-
-  // Legacy 0.104.0 pass (genuinely different unsorted key) resumes on the same expectations and settles directly.
+  // Legacy 0.104.0 unsorted key resumes via startPass and settles directly via settlePass.
   const progPath = progressFile(f.root, f.issue, f.head, 'task');
-  const legacySaved = JSON.parse(fs.readFileSync(progPath, 'utf8'));
-  publishPassFile({ root: f.root, issue: f.issue, head: f.head, scope: 'task', part: 'expected', value: liveExpected });
-  const legacyKey = {
-    pass: 'task:ship', head: f.head, project: null, build: [{ issue: f.issue, head: f.head }],
-    recipe: qaRecipeDigest(f.config),
-    expectations: runtimeDigest({
-      expectedItems: liveExpected.expectedItems, taskCriteria: liveExpected.taskCriteria, remarks: [],
-      base: liveExpected.base, kind: liveExpected.kind, purpose: null,
-    }),
-  };
-  assert.notEqual(legacyKey.expectations, keyOf(liveExpected).expectations, 'unsorted 0.104.0 digest differs from sorted digest');
-  legacySaved.key = legacyKey;
-  fs.writeFileSync(progPath, JSON.stringify(legacySaved, null, 2));
-  const resumedLegacy = startPass({ root: f.root, config: f.config, issue: f.issue, head: f.head, scope: 'task', now: '2026-12-30T00:03:00.000Z' });
-  assert.equal(resumedLegacy.action, 'resume');
-  assert.equal(resumedLegacy.pass, 1);
-  assert.deepEqual(resumedLegacy.pending, ['C2']);
+  pub('expected', live);
+  const legacyKey = { pass: 'task:ship', head: f.head, project: null, build: [{ issue: f.issue, head: f.head }], recipe: qaRecipeDigest(f.config),
+    expectations: runtimeDigest({ expectedItems: live.expectedItems, taskCriteria: live.taskCriteria, remarks: [], base, kind: live.kind, purpose: null }) };
+  assert.notEqual(legacyKey.expectations, keyOf(live).expectations);
+  const setKey = key => fs.writeFileSync(progPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(progPath, 'utf8')), key }, null, 2));
+  setKey(legacyKey);
+  assert.equal(startPass({ ...ctx, now: '2026-12-30T00:03:00.000Z' }).action, 'resume');
+  setKey(legacyKey);
+  const cert = { scope: 'task', issue: f.issue, head: f.head, base, verdict: 'passed', mode: 'ship', recipeSource: 'config', gateEligible: true, kind: 'behavior', pass: 1,
+    items: [{ id: 'C1', source: itemA.source, expectation: itemA.expectation, outcome: 'passed', evidence: [proof] },
+      { id: 'C2', source: itemB.source, expectation: itemB.expectation, outcome: 'passed', evidence: [proof2] }] };
+  pub('report', { certificate: `mono-qa certificate\n${JSON.stringify(cert)}` });
+  assert.equal(settlePass({ ...ctx, shipCertificate: f.input.shipCertificate, now: '2026-12-30T00:03:30.000Z' }).action, 'closed');
 
-  // Direct settlePass on a legacy 0.104.0 key (without prior startPass) also succeeds.
-  const legacyForSettle = JSON.parse(fs.readFileSync(progPath, 'utf8'));
-  legacyForSettle.key = legacyKey;
-  fs.writeFileSync(progPath, JSON.stringify(legacyForSettle, null, 2));
-  const proof2 = path.join(dir, 'c2.mp4');
-  fs.writeFileSync(proof2, 'video2');
-  const cert = {
-    scope: 'task', issue: f.issue, head: f.head, base, verdict: 'passed', mode: 'ship', recipeSource: 'config',
-    gateEligible: true, kind: 'behavior', pass: 1,
-    items: [
-      { id: 'C1', source: itemA.source, expectation: itemA.expectation, outcome: 'passed', evidence: [proof] },
-      { id: 'C2', source: itemB.source, expectation: itemB.expectation, outcome: 'passed', evidence: [proof2] },
-    ],
-  };
-  publishPassFile({ root: f.root, issue: f.issue, head: f.head, scope: 'task', part: 'report', value: { certificate: `mono-qa certificate\n${JSON.stringify(cert)}` } });
-  const settledLegacy = settlePass({ root: f.root, config: f.config, issue: f.issue, head: f.head, scope: 'task', shipCertificate: f.input.shipCertificate, now: '2026-12-30T00:03:30.000Z' });
-  assert.equal(settledLegacy.action, 'closed', JSON.stringify(settledLegacy));
+  // Changing item text starts pass 2; settlePass expectedDigest accepts normalized/0.104.0 digests and rejects edits.
+  pub('expected', { ...live, expectedItems: [itemA, { ...itemB, expectation: 'Изменённый текст' }] });
+  assert.equal(startPass({ ...ctx, now: '2026-12-30T00:04:00.000Z' }).pass, 2);
+  pub('expected', live);
+  const p3 = startPass({ ...ctx, now: '2026-12-30T00:05:00.000Z' }).pass;
+  pub('report', { certificate: `mono-qa certificate\n${JSON.stringify({ ...cert, pass: p3 })}` });
+  const settleWith = expectedDigest => settlePass({ ...ctx, shipCertificate: f.input.shipCertificate, expectedDigest, now: '2026-12-30T00:05:20.000Z' }).action;
+  assert.equal(settleWith(runtimeDigest({ ...live, expectedItems: [itemB, { ...itemA, expectation: 'Другой' }] })), 'waiting');
+  assert.equal(settleWith(runtimeDigest({ ...live, expectedItems: [itemB, itemA] })), 'closed');
+  const p4 = startPass({ ...ctx, now: '2026-12-30T00:05:35.000Z' }).pass;
+  pub('report', { certificate: `mono-qa certificate\n${JSON.stringify({ ...cert, pass: p4 })}` });
+  assert.equal(settleWith(runtimeDigest(live)), 'closed');
 
-  // Changing item text starts a fresh pass 2.
-  publishPassFile({
-    root: f.root, issue: f.issue, head: f.head, scope: 'task', part: 'expected',
-    value: { ...liveExpected, expectedItems: [itemA, { ...itemB, expectation: 'Изменённый текст' }] },
-  });
-  const restarted = startPass({ root: f.root, config: f.config, issue: f.issue, head: f.head, scope: 'task', now: '2026-12-30T00:04:00.000Z' });
-  assert.equal(restarted.action, 'start');
-  assert.equal(restarted.pass, 2);
+  // qa-gate approved screenDesigns check ignores files[] order and rejects missing files.
+  const design = screenDesignFixture(path.join(f.root, 'approved'), f.issue, { images: ['01-home-default.png', '02-home-empty.png'] });
+  const sSaved = f.save('task');
+  f.state.tasks[f.issue].screenDesigns = [{ manifest: design.manifest, images: design.images, files: ['01-home-default.png', '02-home-empty.png'] }];
+  f.saveState();
+  sSaved.expected.screenDesigns = [{ manifest: design.manifest, images: design.images, files: ['02-home-empty.png', '01-home-default.png'] }];
+  sSaved.cert.screenComparison = [design.capture(sSaved.dir, f.head)];
+  sSaved.flush();
+  assert.doesNotMatch(qaDeliveryState(f.input).reason, /QA expectations must include the approved screen designs/);
+  sSaved.expected.screenDesigns = [{ manifest: design.manifest, images: design.images, files: ['01-home-default.png'] }];
+  sSaved.flush();
+  assert.match(qaDeliveryState(f.input).reason, /QA expectations must include the approved screen designs/);
 });
 
 test('MONO-1425 gate and publicationPending ignore forged gateEligible and always use computed value', t => {
-  const f = fixture(t);
-  const root = fs.realpathSync(f.root);
+  const f = fixture(t), root = fs.realpathSync(f.root), dir = path.join(root, 'qa', f.issue, f.head), mainVideo = path.join(dir, 'task-video.mp4');
   f.saveState();
   const saved = f.save('task');
-  const dir = path.join(root, 'qa', f.issue, f.head);
-  const mainVideo = path.join(dir, 'task-video.mp4');
-  writeFixtureVideo(mainVideo);
-
-  // 1. Valid ship cert with missing gateEligible still passes gate and reports publicationPending when unpublished.
   delete saved.cert.gateEligible;
   saved.flush();
-  const warns = [];
-  const origWarn = console.warn;
-  console.warn = (...args) => warns.push(args.join(' '));
-  try {
-    assert.equal(qaDeliveryState(f.input).state, 'passed');
-    assert.equal(warns.some(line => /gateEligible/.test(line)), true);
-  } finally { console.warn = origWarn; }
+  const warns = [], orig = console.warn; console.warn = (...a) => warns.push(a.join(' '));
+  try { assert.equal(qaDeliveryState(f.input).state, 'passed'); assert.match(warns.join('\n'), /gateEligible/); }
+  finally { console.warn = orig; }
 
-  const opened = openQaPass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task', family: 'claude', model: 'fixture', effort: 'high', mainVideo });
-  writeFixtureVideo(opened.launch.mainVideo);
-  const shipCertNoField = { ...saved.cert, pass: opened.progress.pass };
-  delete shipCertNoField.gateEligible;
-  publishPassFile({ root, issue: f.issue, head: f.head, scope: 'task', part: 'report',
-    value: { launchId: opened.launch.id, family: 'claude', mainVideo: opened.launch.mainVideo, report: 'ok', certificate: `mono-qa certificate\n${JSON.stringify(shipCertNoField)}` } });
-  assert.equal(settlePass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task', shipCertificate: f.input.shipCertificate }).action, 'closed');
+  const runPass = (expected, certPatch, extra = {}) => {
+    publishPassFile({ root, issue: f.issue, head: f.head, scope: 'task', part: 'expected', value: expected });
+    const opened = openQaPass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task', family: 'claude', model: 'fixture', effort: 'high', mainVideo });
+    writeFixtureVideo(opened.launch.mainVideo);
+    const cert = { ...saved.cert, pass: opened.progress.pass, ...certPatch };
+    if (certPatch.gateEligible === undefined && 'gateEligible' in certPatch) delete cert.gateEligible;
+    publishPassFile({ root, issue: f.issue, head: f.head, scope: 'task', part: 'report',
+      value: { launchId: opened.launch.id, family: 'claude', mainVideo: opened.launch.mainVideo, report: 'ok', certificate: `mono-qa certificate\n${JSON.stringify(cert)}` } });
+    assert.equal(settlePass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task', ...extra }).action, 'closed');
+  };
+  runPass(saved.expected, { gateEligible: undefined }, { shipCertificate: f.input.shipCertificate });
   assert.equal(qaPublicationPending({ root, issue: f.issue, head: f.head, state: f.state }).length, 1);
-
-  // 2. Certificate claiming gateEligible: true where computed is false (given-version) never triggers gate publication debt.
-  const gvExpected = { ...saved.expected, mode: 'given-version' };
-  delete gvExpected.shipCertificate;
-  publishPassFile({ root, issue: f.issue, head: f.head, scope: 'task', part: 'expected', value: gvExpected });
-  const gvOpened = openQaPass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task', family: 'claude', model: 'fixture', effort: 'high', mainVideo });
-  writeFixtureVideo(gvOpened.launch.mainVideo);
-  publishPassFile({ root, issue: f.issue, head: f.head, scope: 'task', part: 'report',
-    value: { launchId: gvOpened.launch.id, family: 'claude', mainVideo: gvOpened.launch.mainVideo, report: 'ok', certificate: `mono-qa certificate\n${JSON.stringify({ ...saved.cert, mode: 'given-version', gateEligible: true, pass: gvOpened.progress.pass })}` } });
-  assert.equal(settlePass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task' }).action, 'closed');
+  const noShip = mode => { const e = { ...saved.expected, mode }; delete e.shipCertificate; return e; };
+  runPass(noShip('given-version'), { mode: 'given-version', gateEligible: true });
   assert.equal(qaPublicationPending({ root, issue: f.issue, head: f.head, state: f.state }).length, 0);
-
-  // 3. Non-polish main-final with forged gateEligible: true cannot pass gate or trigger gate publication debt.
-  const mfExpected = { ...saved.expected, mode: 'main-final' };
-  delete mfExpected.shipCertificate;
-  publishPassFile({ root, issue: f.issue, head: f.head, scope: 'task', part: 'expected', value: mfExpected });
-  const mfOpened = openQaPass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task', family: 'claude', model: 'fixture', effort: 'high', mainVideo });
-  writeFixtureVideo(mfOpened.launch.mainVideo);
-  publishPassFile({ root, issue: f.issue, head: f.head, scope: 'task', part: 'report',
-    value: { launchId: mfOpened.launch.id, family: 'claude', mainVideo: mfOpened.launch.mainVideo, report: 'ok', certificate: `mono-qa certificate\n${JSON.stringify({ ...saved.cert, mode: 'main-final', gateEligible: true, pass: mfOpened.progress.pass })}` } });
-  assert.equal(settlePass({ root, config: f.config, issue: f.issue, head: f.head, scope: 'task' }).action, 'closed');
+  runPass(noShip('main-final'), { mode: 'main-final', gateEligible: true });
   assert.equal(qaPublicationPending({ root, issue: f.issue, head: f.head, mode: 'main-final', state: f.state }).length, 0);
-  fs.rmSync(path.join(dir, 'task-launch.json'));
-  fs.rmSync(path.join(dir, 'task-progress.json'));
-  saved.cert.mode = saved.expected.mode = 'main-final';
-  saved.cert.gateEligible = true;
-  saved.flush();
-  const mainState = qaDeliveryState({ ...f.input, mode: 'main-final' });
-  assert.equal(mainState.state, 'failed');
+  fs.rmSync(path.join(dir, 'task-launch.json')); fs.rmSync(path.join(dir, 'task-progress.json'));
+  saved.cert.mode = saved.expected.mode = 'main-final'; saved.cert.gateEligible = true; saved.flush();
+  assert.equal(qaDeliveryState({ ...f.input, mode: 'main-final' }).state, 'failed');
 });
