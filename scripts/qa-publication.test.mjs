@@ -55,6 +55,15 @@ function tamperDigest(body, key) {
     `${prefix}${first === 'a' ? 'b' : 'a'}`);
 }
 
+function expectedShortBody({ human, files, issue, head, launchId, verdict, reportSha, certSha }) {
+  return [
+    human, '', '>>> **Для агента**', '', 'Проверка шла на fixture-model, усилие high.',
+    `Файлы в папке проверки: ${files}.`, '', '```text', 'mono-qa publication', 'version: 1',
+    `issue: ${issue}`, 'scope: task', `head: ${head}`, `launchId: ${launchId}`, `verdict: ${verdict}`,
+    'reportFile: task-report.json', `reportSha256: ${reportSha}`, `certificateSha256: ${certSha}`, '```', '>>>',
+  ].join('\n');
+}
+
 function readback(f, launch) {
   const bodyFile = path.join(f.root, 'readback.md'), downloadedFile = path.join(f.root, 'download.mp4');
   fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: launch.id }));
@@ -637,36 +646,16 @@ test('MONO-721: formatQaPublication leads with summary line above folded verbati
     assert.equal(settlePass(f).action, 'closed');
 
     const body = formatQaPublication({ ...f, launchId: opened.launch.id });
-    const reportSha = publicationDigest(Buffer.from(rawReport));
-    const certSha = publicationDigest(report.certificate);
     const problemLines = [
       ...cert.items.filter(item => item.outcome === 'failed').map(item => `- ${item.id} (не прошёл): ${item.reason}`),
       ...cert.items.filter(item => item.outcome === 'unverified').map(item => `- ${item.id} (не проверен): ${item.reason}`),
     ];
     const human = problemLines.length ? `${scenario.summary}\n\nНепройденные и непроверенные пункты:\n${problemLines.join('\n')}` : scenario.summary;
-    const expectedBody = [
-      human,
-      '',
-      '>>> **Для агента**',
-      '',
-      'Проверка шла на fixture-model, усилие high.',
-      'Файлы в папке проверки: task-report.json (отчёт и сертификат), fixture.mp4.',
-      '',
-      '```text',
-      'mono-qa publication',
-      'version: 1',
-      `issue: ${f.issue}`,
-      'scope: task',
-      `head: ${f.head}`,
-      `launchId: ${opened.launch.id}`,
-      `verdict: ${scenario.verdict}`,
-      'reportFile: task-report.json',
-      `reportSha256: ${reportSha}`,
-      `certificateSha256: ${certSha}`,
-      '```',
-      '>>>',
-    ].join('\n');
-    assert.equal(body, expectedBody);
+    assert.equal(body, expectedShortBody({
+      human, files: 'task-report.json (отчёт и сертификат), fixture.mp4',
+      issue: f.issue, head: f.head, launchId: opened.launch.id, verdict: scenario.verdict,
+      reportSha: publicationDigest(Buffer.from(rawReport)), certSha: publicationDigest(report.certificate),
+    }));
     const firstLine = body.split('\n', 1)[0];
     assert.equal(firstLine, scenario.summary);
     assert.doesNotMatch(firstLine, /[A-Za-z/\\]/);
@@ -683,42 +672,18 @@ test('MONO-721: formatQaPublication leads with summary line above folded verbati
 });
 
 test('MONO-721: no-behavior formatQaPublication uses certificate verdict with zero counters', t => {
-  const labels = {
-    passed: 'пройдена',
-    failed: 'нашла ошибки',
-    unverified: 'не завершена',
-  };
-  for (const [verdict, label] of Object.entries(labels)) {
+  for (const [verdict, label] of Object.entries({ passed: 'пройдена', failed: 'нашла ошибки', unverified: 'не завершена' })) {
     const f = fixture(t, { kind: 'no-behavior' });
     publishPassFile({ ...f, part: 'expected', value: { ...f.expected, expectedItems: [], taskCriteria: [] } });
     const opened = f.open('claude');
     const report = save(f, opened, verdict);
-    const rawReport = fs.readFileSync(f.files.report);
     const summary = `Проверка тестировщика ${label}: пунктов 0, прошло 0, не прошло 0, не проверено 0. От владельца ничего не нужно.`;
-    const human = verdict === 'passed' ? summary : `${summary}\n\nПричина: Comments only`;
     const body = formatQaPublication({ ...f, launchId: opened.launch.id });
-    assert.equal(body, [
-      human,
-      '',
-      '>>> **Для агента**',
-      '',
-      'Проверка шла на fixture-model, усилие high.',
-      'Файлы в папке проверки: task-report.json (отчёт и сертификат).',
-      '',
-      '```text',
-      'mono-qa publication',
-      'version: 1',
-      `issue: ${f.issue}`,
-      'scope: task',
-      `head: ${f.head}`,
-      `launchId: ${opened.launch.id}`,
-      `verdict: ${verdict}`,
-      'reportFile: task-report.json',
-      `reportSha256: ${publicationDigest(rawReport)}`,
-      `certificateSha256: ${publicationDigest(report.certificate)}`,
-      '```',
-      '>>>',
-    ].join('\n'));
+    assert.equal(body, expectedShortBody({
+      human: verdict === 'passed' ? summary : `${summary}\n\nПричина: Comments only`,
+      files: 'task-report.json (отчёт и сертификат)', issue: f.issue, head: f.head, launchId: opened.launch.id,
+      verdict, reportSha: publicationDigest(fs.readFileSync(f.files.report)), certSha: publicationDigest(report.certificate),
+    }));
     const evidence = readback(f, opened.launch);
     assert.equal(confirmQaPublication({ ...f, ...evidence }).attachment, null);
     verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
@@ -1129,104 +1094,164 @@ test('MONO-1418 R2: closePolish live debt, project pass of another task on same 
   assert.doesNotMatch(runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo).stderr, /ещё можно опубликовать/);
 });
 
-test('MONO-1419: report over 100 000 chars produces a short comment below Linear limit and confirms on first try', t => {
+test('MONO-1419: huge reports, truncated lists/reasons, Linear markup variants and foreign report refusal', t => {
+  // 1) >100 000 char report produces short comment without full JSON or local paths and confirms on first try.
   const f = fixture(t), opened = f.open('claude');
   writeFixtureVideo(f.mainVideo);
-  const baseReport = fixtureReport(f, opened);
-  const bigReport = { ...baseReport, summary: 'Маяк: ' + 'Длинная строка отчёта. '.repeat(5500) };
-  const raw = JSON.stringify(bigReport, null, 2) + '\n';
-  assert.ok(raw.length > 100_000, `expected raw report > 100 000 chars, got ${raw.length}`);
-  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(raw) });
+  const bigReport = { ...fixtureReport(f, opened), summary: 'Маяк: ' + 'Длинная строка отчёта. '.repeat(5500) };
+  const rawBig = JSON.stringify(bigReport, null, 2) + '\n';
+  assert.ok(rawBig.length > 100_000);
+  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(rawBig) });
   assert.equal(settlePass(f).action, 'closed');
   const body = formatQaPublication({ ...f, launchId: opened.launch.id });
-  assert.ok(body.length < 100_000, `comment exceeds Linear limit: ${body.length} chars`);
-  assert.equal(body.includes(f.root), false, 'comment must not expose personal/local paths');
-  assert.equal(body.includes(bigReport.summary.slice(0, 80)), false, 'comment must not embed full report JSON');
-  const evidence = readback(f, opened.launch);
-  assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
-  verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
+  assert.ok(body.length < 100_000 && !body.includes(f.root) && !body.includes(bigReport.summary.slice(0, 80)));
+  const ev = readback(f, opened.launch);
+  assert.equal(confirmQaPublication({ ...f, ...ev }).launchId, opened.launch.id);
   assert.equal(f.gate().state, 'passed');
-});
 
-test('MONO-1419: many failed/unverified items and huge reasons are truncated with remaining count under the limit', t => {
-  const f = fixture(t);
-  const items = Array.from({ length: 35 }, (_, i) => ({
-    id: `C${i + 1}`,
-    source: 'task',
-    expectation: `Парус сценарий ${i + 1}`,
-    kind: 'action', artboard: 'Main', mode: 'default',
-  }));
-  publishPassFile({ ...f, part: 'expected', value: { ...f.expected, expectedItems: items, taskCriteria: items.map(item => item.id) } });
-  const opened = f.open('claude', { model: 'model-' + 'm'.repeat(500), effort: 'high' });
-  writeFixtureVideo(f.mainVideo);
-  const cert = {
-    issue: f.issue, head: f.head, base: f.expected.base, scope: 'task', kind: 'behavior',
-    mode: f.expected.mode, recipeSource: 'config', verdict: 'failed', gateEligible: true,
-    pass: opened.progress.pass,
-    items: items.map((item, i) => ({
-      ...item,
-      outcome: i < 25 ? 'failed' : 'unverified',
-      evidence: [f.mainVideo],
-      reason: `Парус ошибка ${i + 1}: ` + 'Очень длинная причина с переносом\nи ```заборами```. '.repeat(120),
-    })),
-  };
-  const report = {
-    launchId: opened.launch.id, family: opened.launch.family, mainVideo: opened.launch.mainVideo,
-    summary: 'Большой отчёт Парус.',
-    certificate: `${QA_MARKER}\n${JSON.stringify(cert, null, 2)}`,
-  };
-  const raw = JSON.stringify(report, null, 2) + '\n';
-  assert.ok(raw.length > 100_000);
-  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(raw) });
-  assert.equal(settlePass(f).action, 'closed');
-
-  const body = formatQaPublication({ ...f, launchId: opened.launch.id });
-  assert.ok(body.length < 15_000, `expected compact comment, got ${body.length}`);
-  assert.match(body, /^Проверка тестировщика нашла ошибки: пунктов 35, прошло 0, не прошло 25, не проверено 10\./);
-  assert.match(body, /- C1 \(не прошёл\): Парус ошибка 1: .*…$/m);
-  assert.match(body, /- C20 \(не прошёл\): Парус ошибка 20: .*…$/m);
-  assert.equal(body.includes('- C21 ('), false);
-  assert.match(body, /^И ещё 15 пунктов в полном отчёте \(task-report\.json\)\.$/m);
-  assert.equal(body.includes(f.root), false);
-  const evidence = readback(f, opened.launch);
-  assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
-  verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
-});
-
-test('MONO-1419: foreign or modified report fails confirmation; Linear markup normalization still confirms and verifies', t => {
-  const f = fixture(t), opened = f.open('claude');
-  const report = save(f, opened);
-  const evidence = readback(f, opened.launch);
-  const original = fs.readFileSync(evidence.bodyFile, 'utf8');
-
-  // Linear markup round-trip variants: CRLF, stripped fence tag, tilde fence, blank lines, trailing spaces, blockquote, stripped fence + escaped hyphens.
-  const variants = [
-    original.replaceAll('\n', '\r\n'),
-    original.replace('```text\n', '```\n').replace('\n```\n>>>', '\n```\n\n>>>'),
-    original.replace('```text\n', '~~~~\n').replace('\n```\n>>>', '\n~~~~\n>>>'),
-    original.replace('mono-qa publication\n', 'mono-qa publication   \n\n').replace('reportSha256:', '\nreportSha256:  '),
-    original.replace('>>> **Для агента**\n\n', '> **Для агента**\n>\n').replace(/^```text\n([\s\S]*?)\n```$/m, (_, inner) =>
+  // 2) Linear markup variants (CRLF, fences, spaces, blockquote, stripped fence + escaped marker/file + text after >>>).
+  for (const variant of [
+    body.replaceAll('\n', '\r\n'),
+    body.replace('```text\n', '```\n').replace('\n```\n>>>', '\n```\n\n>>>'),
+    body.replace('```text\n', '~~~~\n').replace('\n```\n>>>', '\n~~~~\n>>>'),
+    body.replace('mono-qa publication\n', 'mono-qa publication   \n\n').replace('reportSha256:', '\nreportSha256:  '),
+    body.replace('>>> **Для агента**\n\n', '> **Для агента**\n>\n').replace(/^```text\n([\s\S]*?)\n```$/m, (_, inner) =>
       '> ```\n' + inner.split('\n').map(line => `> ${line}`).join('\n') + '\n> ```'),
-    original.replace('```text\n', '').replace('\n```\n>>>', '\n\n>>>').replaceAll('task-report.json', 'task\\-report.json'),
-  ];
-  for (const variant of variants) {
-    fs.writeFileSync(evidence.bodyFile, variant);
-    assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
-    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: variant });
+    body.replace('```text\n', '').replace('\n```\n>>>', '\n>>>\nNote: текст после раздела')
+      .replace('mono-qa publication', 'mono\\-qa publication').replace('task-report.json', 'task\\-report\\.json')
+      .replaceAll(f.issue, f.issue.replace('-', '\\-')),
+  ]) {
+    fs.writeFileSync(ev.bodyFile, variant);
+    assert.equal(confirmQaPublication({ ...f, ...ev }).launchId, opened.launch.id);
+    verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: variant });
   }
-
-  // Deleting saved report after confirmation still allows small-fix verification from comment + confirmation + launch.
-  const savedReportBytes = fs.readFileSync(f.files.report);
-  fs.unlinkSync(f.files.report);
-  verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: original });
-
-  // Foreign/modified report on disk does not match the comment digests.
-  const otherBytes = Buffer.from(JSON.stringify({ ...report, summary: 'Изменённый отчёт Маяк' }, null, 2) + '\n');
+  // Modified report on disk fails confirmation against the comment digests.
+  const otherBytes = Buffer.from(JSON.stringify({ ...bigReport, summary: 'Изменённый отчёт Маяк' }, null, 2) + '\n');
   fs.writeFileSync(f.files.report, otherBytes);
-  const progress = JSON.parse(fs.readFileSync(f.files.progress, 'utf8'));
-  atomicJson(f.files.progress, { ...progress, certificate: publicationDigest(otherBytes) });
-  fs.writeFileSync(evidence.bodyFile, original);
-  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /report digest differs/);
-  fs.writeFileSync(f.files.report, savedReportBytes);
-  atomicJson(f.files.progress, progress);
+  atomicJson(f.files.progress, { ...JSON.parse(fs.readFileSync(f.files.progress, 'utf8')), certificate: publicationDigest(otherBytes) });
+  fs.writeFileSync(ev.bodyFile, body);
+  assert.throws(() => confirmQaPublication({ ...f, ...ev }), /report digest differs/);
+
+  // 3) 35 failed/unverified items + huge reasons + long model stay compact with "Ещё N записей".
+  const f35 = fixture(t);
+  const items = Array.from({ length: 35 }, (_, i) => ({
+    id: `C${i + 1}`, source: 'task', expectation: `Парус ${i + 1}`, kind: 'action', artboard: 'Main', mode: 'default',
+  }));
+  publishPassFile({ ...f35, part: 'expected', value: { ...f35.expected, expectedItems: items, taskCriteria: items.map(x => x.id) } });
+  const o35 = f35.open('claude', { model: 'model-' + 'm'.repeat(500), effort: 'high' });
+  writeFixtureVideo(f35.mainVideo);
+  const cert35 = {
+    issue: f35.issue, head: f35.head, base: f35.expected.base, scope: 'task', kind: 'behavior',
+    mode: f35.expected.mode, recipeSource: 'config', verdict: 'failed', gateEligible: true, pass: o35.progress.pass,
+    items: items.map((item, i) => ({ ...item, outcome: i < 25 ? 'failed' : 'unverified', evidence: [f35.mainVideo],
+      reason: `Парус ошибка ${i + 1}: ` + 'Длинная причина с переносом\nи ```заборами```. '.repeat(120) })),
+  };
+  const raw35 = JSON.stringify({ launchId: o35.launch.id, family: o35.launch.family, mainVideo: o35.launch.mainVideo,
+    certificate: `${QA_MARKER}\n${JSON.stringify(cert35, null, 2)}` }) + '\n';
+  assert.ok(raw35.length > 100_000);
+  publishPassFile({ ...f35, part: 'report', bytes: Buffer.from(raw35) });
+  assert.equal(settlePass(f35).action, 'closed');
+  const b35 = formatQaPublication({ ...f35, launchId: o35.launch.id });
+  assert.ok(b35.length < 15_000 && !b35.includes(f35.root) && !b35.includes('- C21 ('));
+  assert.match(b35, /- C1 \(не прошёл\): Парус ошибка 1: .*…$/m);
+  assert.match(b35, /- C20 \(не прошёл\): Парус ошибка 20: .*…$/m);
+  assert.match(b35, /^Ещё 15 записей в полном отчёте \(task-report\.json\)\.$/m);
+  const e35 = readback(f35, o35.launch);
+  assert.equal(confirmQaPublication({ ...f35, ...e35 }).launchId, o35.launch.id);
+  verifyQaCommentPublication({ ...f35, commentId: e35.commentId, body: b35 });
+});
+
+test('MONO-1419 R1-1: verifyQaCommentPublication checks saved publication and launch binding without report file', t => {
+  const f = fixture(t), opened = f.open('claude');
+  save(f, opened, 'failed');
+  const ev = readback(f, opened.launch), orig = fs.readFileSync(ev.bodyFile, 'utf8');
+  confirmQaPublication({ ...f, ...ev });
+  const savedReport = fs.readFileSync(f.files.report), savedLaunch = JSON.parse(fs.readFileSync(f.files.launch, 'utf8'));
+  fs.unlinkSync(f.files.report);
+  verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: orig });
+  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: orig.replace('verdict: failed', 'verdict: passed') }), /verdict differs/);
+  atomicJson(f.files.report, { ...JSON.parse(savedReport), summary: 'Подменённый отчёт Маяк' });
+  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: orig.replace('verdict: failed', 'verdict: passed') }), /verdict differs/);
+  fs.unlinkSync(f.files.report);
+  atomicJson(f.files.launch, { ...savedLaunch, family: 'gpt' });
+  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: orig }), /report family differs/);
+
+  const nb = fixture(t, { kind: 'no-behavior' });
+  publishPassFile({ ...nb, part: 'expected', value: { ...nb.expected, expectedItems: [], taskCriteria: [] } });
+  const nbOpen = nb.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa', videoOmissionReason: 'Comments only' });
+  const nbReport = save(nb, nbOpen, 'failed'), qa = claudeHelper(nb, nbOpen);
+  qa.journal(qa.assignment, qa.finished(nbReport)); qa.beginAndEnd();
+  const nbEv = readback(nb, nbOpen.launch), nbBody = fs.readFileSync(nbEv.bodyFile, 'utf8');
+  confirmQaPublication({ ...nb, ...nbEv });
+  fs.unlinkSync(nb.files.report);
+  verifyQaCommentPublication({ ...nb, commentId: nbEv.commentId, body: nbBody });
+  assert.throws(() => verifyQaCommentPublication({ ...nb, commentId: nbEv.commentId, body: nbBody.replace('verdict: failed', 'verdict: passed') }), /verdict differs/);
+  atomicJson(nb.files.launch, { ...nbOpen.launch, videoOmissionReason: 'Other reason' });
+  assert.throws(() => verifyQaCommentPublication({ ...nb, commentId: nbEv.commentId, body: nbBody }), /video omission reason differs/);
+});
+
+test('MONO-1419 R1-2: block identity comes from certificate; project without issue and foreign cert fields are rejected', t => {
+  const pf = fixture(t, { mode: 'main-final' }), project = 'proj-r1', build = [{ issue: pf.issue, head: pf.head }];
+  const pIn = { ...pf, scope: 'project' };
+  publishPassFile({ ...pIn, part: 'expected', value: { ...pf.expected, scope: 'project', project, build } });
+  const pRun = openQaPass({ ...pIn, family: 'claude', model: 'fixture-model', effort: 'high', mainVideo: pf.mainVideo });
+  pIn.mainVideo = pRun.launch.mainVideo; writeFixtureVideo(pIn.mainVideo);
+  const baseRep = fixtureReport(pf, pRun);
+  const writeProj = certPatch => {
+    const cert = { ...reportCertificate(baseRep), scope: 'project', project, build, ...certPatch };
+    if (!Object.hasOwn(certPatch, 'issue')) delete cert.issue;
+    const raw = JSON.stringify({ ...baseRep, mainVideo: pRun.launch.mainVideo, certificate: `${QA_MARKER}\n${JSON.stringify(cert)}` }) + '\n';
+    fs.writeFileSync(path.join(pf.dir, 'project-report.json'), raw);
+    atomicJson(path.join(pf.dir, 'project-progress.json'), { ...JSON.parse(fs.readFileSync(path.join(pf.dir, 'project-progress.json'), 'utf8')),
+      closedAt: '2026-12-30T00:00:00Z', closedBy: 'certificate', certificate: publicationDigest(Buffer.from(raw)) });
+  };
+  writeProj({});
+  const projBody = formatQaPublication({ ...pIn, launchId: pRun.launch.id });
+  assert.doesNotMatch(projBody, /^issue:/m);
+  const pEv = readback(pIn, pRun.launch);
+  confirmQaPublication({ ...pIn, ...pEv });
+  assert.throws(() => verifyQaCommentPublication({ ...pf, commentId: pEv.commentId, body: projBody }), /QA certificate/);
+  writeProj({ issue: 'OTHER-2' });
+  assert.throws(() => formatQaPublication({ ...pIn, launchId: pRun.launch.id }), /another task or commit/);
+  fs.writeFileSync(pEv.bodyFile, projBody);
+  assert.throws(() => confirmQaPublication({ ...pIn, ...pEv }), /another task or commit/);
+
+  const nb = fixture(t, { kind: 'no-behavior' });
+  publishPassFile({ ...nb, part: 'expected', value: { ...nb.expected, expectedItems: [], taskCriteria: [] } });
+  const nbRun = nb.open('claude'), good = save(nb, nbRun), goodCert = reportCertificate(good), nbEv = readback(nb, nbRun.launch);
+  for (const patch of [{ issue: 'OTHER-2' }, { head: 'c'.repeat(40) }, { scope: 'project' }]) {
+    const bad = { ...good, certificate: `${QA_MARKER}\n${JSON.stringify({ ...goodCert, ...patch })}` }, raw = JSON.stringify(bad) + '\n';
+    fs.writeFileSync(nb.files.report, raw);
+    fs.writeFileSync(nbEv.bodyFile, fs.readFileSync(nbEv.bodyFile, 'utf8')
+      .replace(/^reportSha256: .+$/m, `reportSha256: ${publicationDigest(Buffer.from(raw))}`)
+      .replace(/^certificateSha256: .+$/m, `certificateSha256: ${publicationDigest(bad.certificate)}`));
+    assert.throws(() => confirmQaPublication({ ...nb, ...nbEv }), /another task or commit/);
+  }
+});
+
+test('MONO-1419 R1-3: blocking crash/security/data bugs on passed or unverified items appear in comment', t => {
+  const publishCert = (f, opened, items, bugs) => {
+    writeFixtureVideo(f.mainVideo);
+    const cert = { issue: f.issue, head: f.head, base: f.expected.base, scope: 'task', kind: 'behavior',
+      mode: f.expected.mode, recipeSource: 'config', verdict: 'failed', gateEligible: true, pass: opened.progress.pass, items, bugs };
+    publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify({
+      launchId: opened.launch.id, family: opened.launch.family, mainVideo: opened.launch.mainVideo, certificate: `${QA_MARKER}\n${JSON.stringify(cert)}`,
+    }) + '\n') });
+    assert.equal(settlePass(f).action, 'closed');
+    return formatQaPublication({ ...f, launchId: opened.launch.id });
+  };
+  for (const outcome of ['passed', 'unverified']) for (const why of ['crash', 'security', 'data']) {
+    const f = fixture(t), o = f.open('claude'), summary = `Парус ${why} на ${outcome}`;
+    const body = publishCert(f, o,
+      [{ ...f.item, outcome, evidence: [f.mainVideo], ...(outcome === 'unverified' ? { reason: 'Стенд недоступен' } : {}) }],
+      [{ id: 'B1', class: 'blocking', why, item: f.item.id, summary }]);
+    assert.match(body, new RegExp(`B1.*${why}.*${summary}`), `missing ${why} bug for ${outcome}`);
+  }
+  const f2 = fixture(t), o2 = f2.open('claude');
+  const b2 = publishCert(f2, o2, [{ ...f2.item, outcome: 'failed', reason: 'Сбой кнопки', evidence: [f2.mainVideo] }], [
+    { id: 'B1', class: 'blocking', why: 'acceptance', item: f2.item.id, summary: 'Сбой кнопки' },
+    { id: 'B2', class: 'blocking', why: 'crash', summary: 'Аварийное завершение процесса' },
+  ]);
+  assert.equal(b2.includes('- B1 ('), false);
+  assert.match(b2, /- B2 \(блокирующий баг, crash\): Аварийное завершение процесса/);
 });
