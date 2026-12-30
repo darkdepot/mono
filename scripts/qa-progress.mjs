@@ -11,15 +11,16 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, digest, syncDir } from "./runtime.mjs";
 import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
-import { QA_MARKER, qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
+import { qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
 import { hasShipEvidence } from "./ship-certificate.mjs";
 import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, transferCertificateRemarks } from "./qa-remarks.mjs";
 import { buildScreenCaptureDigest } from "./qa-screen.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
 import { withTaskMutex, withTaskMutexes } from "./qa-mutex.mjs";
-import { checkReportForLaunch, formatQaPublication, publicationDigest, qaPassFolder, readQaLaunch, recordQaLaunch } from "./qa-publication.mjs";
+import { checkReportForLaunch, formatQaPublication, isQaPublicationConfirmed, publicationDigest, qaPassFolder, readQaLaunch, recordQaLaunch } from "./qa-publication.mjs";
 import { qaEarlyStart, readQaRecipeFile } from "./qa-recipe.mjs";
 
 const SCOPES = ["task", "project"];
@@ -137,7 +138,7 @@ function passNumbers(dir, scope) {
 // under the task mutex of the build's task, with and without kind: Deploy holds the mutexes of every task its gate reads
 // from its last QA check through `gh pr merge`, so no report or expectation is replaced in between.
 const PARTS = ["expected", "report"];
-export function publishPassFile({ root, issue, head, scope, part, value, bytes, resumeLaunch, checkExpected }) {
+export function publishPassFile({ root, issue, head, scope, part, value, bytes, resumeLaunch, checkExpected, replace = false }) {
   need(SCOPES.includes(scope) && PARTS.includes(part), "scope task|project and part expected|report required");
   if (bytes !== undefined) value = JSON.parse(bytes);
   need(value !== null && typeof value === "object" && !Array.isArray(value), `${part} must be a JSON object`);
@@ -156,6 +157,13 @@ export function publishPassFile({ root, issue, head, scope, part, value, bytes, 
     need(!stat || (stat.isFile() && !stat.isSymbolicLink()), `${file} must be a regular file`);
     if (part === "expected" && value.screenDesigns !== undefined) {
       value = { ...value, screenAccepted: acceptedScreenPassRemarks(root, issue, scope, value.build, value.screenDesigns) };
+    }
+    if (part === "expected" && !replace) {
+      const nextBytes = Buffer.from(JSON.stringify(value, null, 2) + "\n");
+      if (!(stat && fs.readFileSync(file).equals(nextBytes))) {
+        const existing = unpublishedPassedClosedPass({ root, issue, head, scope });
+        if (existing) throw existing;
+      }
     }
     if (part === "report") {
       if (resumeLaunch) need(value.launchId === resumeLaunch, 'Workbench: отчёт другого запуска QA');
@@ -198,42 +206,25 @@ export function publishPassFile({ root, issue, head, scope, part, value, bytes, 
   });
 }
 
+const QA_CLI = fileURLToPath(new URL("./orchestrator/qa.mjs", import.meta.url));
 const shellArg = value => /[^\w./:@%+=,-]/u.test(value) ? `'${value.replaceAll("'", "'\\''")}'` : value;
 
 function unpublishedPassedClosedPass({ root, issue, head, scope }) {
   try {
     const dir = qaPassFolder(root, issue, head);
-    const progress = readFile(progressFile(root, issue, head, scope));
-    if (!(progress && progress.issue === issue && progress.head === head && progress.scope === scope
-      && typeof progress.closedAt === "string" && progress.closedAt && progress.closedBy === "certificate")) return null;
+    const launch = readFile(path.join(dir, `${scope}-launch.json`));
+    if (typeof launch?.id !== "string" || !launch.id) return null;
     const reportPath = path.join(dir, `${scope}-report.json`);
     if (!fs.lstatSync(reportPath, { throwIfNoEntry: false })?.isFile()) return null;
-    const reportBytes = fs.readFileSync(reportPath);
-    const reportDigest = publicationDigest(reportBytes);
-    if (progress.certificate !== reportDigest) return null;
-    const report = JSON.parse(reportBytes), launch = readFile(path.join(dir, `${scope}-launch.json`));
-    if (!(launch && typeof launch.id === "string" && launch.id.trim()
-      && launch.issue === issue && launch.head === head && launch.scope === scope
-      && report?.launchId === launch.id && (progress.launchId === undefined || progress.launchId === launch.id)
-      && typeof report?.certificate === "string" && report.certificate.startsWith(QA_MARKER + "\n"))) return null;
-    if (reportCertificate(report)?.verdict !== "passed") return null;
+    const bytes = fs.readFileSync(reportPath), report = JSON.parse(bytes);
     formatQaPublication({ root, issue, head, scope, launchId: launch.id });
-    let confirmed = false;
-    try {
-      const conf = readFile(path.join(dir, `${scope}-publication.json`));
-      const hasAttachment = launch.mainVideo === null
-        ? conf?.attachment === null
-        : typeof conf?.attachment?.id === "string" && conf.attachment.id.trim().length > 0;
-      confirmed = Boolean(conf && conf.launchId === launch.id && typeof conf.commentId === "string" && conf.commentId.trim()
-        && conf.report === reportDigest && conf.certificate === publicationDigest(report.certificate) && hasAttachment
-        && (!launch.agent || (typeof conf.claudeVerification === "string" && conf.claudeVerification.trim().length > 0)));
-    } catch {}
-    if (confirmed) return null;
+    if (reportCertificate(report)?.verdict !== "passed") return null;
+    if (isQaPublicationConfirmed({ root, issue, head, scope, report, bytes })) return null;
+    const cmd = `node ${shellArg(QA_CLI)} publication-body --root ${shellArg(root)} --issue ${issue} --head ${head} --scope ${scope} --launch-id ${launch.id}`;
     return Object.assign(new Error(
-      `QA: на ${head} уже есть готовая проверка (${scope}, запуск ${launch.id}), публикация ещё не подтверждена. ` +
-      `Слиянию публикация не нужна. Чтобы опубликовать прежнюю, выполните: ` +
-      `qa.mjs publication-body --root ${shellArg(root)} --issue ${issue} --head ${head} --scope ${scope} --launch-id ${launch.id}. ` +
-      `Чтобы начать новую проверку, повторите команду с --replace.`
+      `QA: на ${head} уже есть готовая проверка (${scope}, запуск ${launch.id}), публикация ещё не подтверждена. Чтобы опубликовать прежнюю:\n` +
+      `${cmd}\n` +
+      `Повторите эту же команду с --replace, чтобы начать новую проверку (это нужно и если изменились задача, рецепт или прежняя проверка уже не засчитывается).`
     ), { code: "QA_PASS_EXISTS", launchId: launch.id });
   } catch {
     return null;
@@ -251,7 +242,7 @@ export function openQaPass(input) {
       const existing = unpublishedPassedClosedPass({ root, issue, head, scope });
       if (existing) throw existing;
     }
-    if (input.expectedInput !== undefined) publishPassFile({ root, issue, head, scope, part: "expected", value: input.expectedInput });
+    if (input.expectedInput !== undefined) publishPassFile({ root, issue, head, scope, part: "expected", value: input.expectedInput, replace: Boolean(input.replace) });
     const expected = expectedOf(root, issue, head, scope);
     input.checkExpected?.(expected);
     const resumable = expected.kind !== "no-behavior";

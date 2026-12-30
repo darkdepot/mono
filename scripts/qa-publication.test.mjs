@@ -1090,7 +1090,7 @@ test('MONO-1430: open and launch-claude keep an unpublished passed pass intact w
   assert.equal(blockedOpen.status, 1, blockedOpen.stdout);
   assert.equal(blockedOpen.stdout, '');
   assert.match(blockedOpen.stderr, /готовая проверка/);
-  assert.match(blockedOpen.stderr, /Слиянию публикация не нужна/);
+  assert.doesNotMatch(blockedOpen.stderr, /Слиянию публикация не нужна/i);
   assert.ok(blockedOpen.stderr.includes(`publication-body`) && blockedOpen.stderr.includes(`--launch-id ${sopen.launch.id}`), blockedOpen.stderr);
   assert.match(blockedOpen.stderr, /--replace/);
   assert.deepEqual(snapshotDir(), before);
@@ -1143,6 +1143,74 @@ test('MONO-1430: open and launch-claude keep an unpublished passed pass intact w
   fs.writeFileSync(sf.files.report, '{damaged');
   const overDamaged = runQa('open', '--family', 'claude', '--model', model, '--effort', effort, '--main-video', sf.mainVideo);
   assert.equal(overDamaged.status, 0, overDamaged.stderr);
+});
+
+test('MONO-1430 R1: no-behavior open/launch-claude, publish --part expected, and runnable refusal command', async t => {
+  const qaScript = new URL('./orchestrator/qa.mjs', import.meta.url).pathname;
+  const { model, effort } = packDefaults().models.roles.qa.claude;
+  const checkRefusal = (res, expectedLaunchId, tempHome) => {
+    assert.equal(res.status, 1, res.stdout);
+    assert.equal(res.stdout, '');
+    assert.doesNotMatch(res.stderr, /Слиянию публикация не нужна/i);
+    assert.match(res.stderr, /изменились задача, рецепт или прежняя проверка уже не засчитывается/);
+    const cmdLine = res.stderr.split('\n').find(line => line.startsWith('node '));
+    assert.ok(cmdLine && cmdLine.includes(qaScript) && !cmdLine.endsWith('.'), res.stderr);
+    const ran = spawnSync('/bin/sh', ['-c', cmdLine], { encoding: 'utf8', env: { ...process.env, HOME: tempHome } });
+    assert.equal(ran.status, 0, `${cmdLine}\n${ran.stderr}`);
+    assert.ok(ran.stdout.includes('mono-qa publication') && ran.stdout.includes(`launchId: ${expectedLaunchId}`), ran.stdout);
+  };
+
+  await t.test('no-behavior protected for open and launch-claude', t => {
+    const nb = fixture(t, { kind: 'no-behavior' });
+    const tempHome = path.join(nb.root, 'home'); fs.mkdirSync(tempHome, { recursive: true });
+    publishPassFile({ ...nb, part: 'expected', value: { ...nb.expected, expectedItems: [], taskCriteria: [] } });
+    const runNb = (...args) => spawnSync(process.execPath, [qaScript, ...args, '--root', nb.root, '--issue', nb.issue, '--head', nb.head, '--config', nb.configFile],
+      { encoding: 'utf8', env: { ...process.env, HOME: tempHome } });
+    const reason = 'Только правка комментариев';
+    const openedNb = JSON.parse(runNb('open', '--family', 'claude', '--model', model, '--effort', effort, '--video-omission-reason', reason).stdout);
+    save(nb, openedNb);
+    const snapNb = () => Object.fromEntries(fs.readdirSync(nb.dir).sort().map(n => [n, fs.readFileSync(path.join(nb.dir, n))]));
+    const beforeNb = snapNb();
+    checkRefusal(runNb('open', '--family', 'claude', '--model', model, '--effort', effort, '--video-omission-reason', reason), openedNb.launch.id, tempHome);
+    assert.deepEqual(snapNb(), beforeNb);
+    checkRefusal(runNb('launch-claude', '--video-omission-reason', reason), openedNb.launch.id, tempHome);
+    assert.deepEqual(snapNb(), beforeNb);
+    const replacedNb = runNb('launch-claude', '--video-omission-reason', reason, '--replace');
+    assert.equal(replacedNb.status, 0, replacedNb.stderr);
+    assert.notEqual(JSON.parse(replacedNb.stdout).launch.id, openedNb.launch.id);
+    const openedNb2 = JSON.parse(runNb('open', '--family', 'claude', '--model', model, '--effort', effort, '--video-omission-reason', reason).stdout);
+    save(nb, openedNb2);
+    confirmQaPublication({ ...nb, ...readback(nb, openedNb2.launch) });
+    assert.equal(runNb('open', '--family', 'claude', '--model', model, '--effort', effort, '--video-omission-reason', reason).status, 0);
+  });
+
+  await t.test('publish --part expected same bytes pass, changed bytes refuse until --replace', t => {
+    const bf = fixture(t), bHome = path.join(bf.root, 'home'); fs.mkdirSync(bHome, { recursive: true });
+    const bOpen = bf.open('claude'); save(bf, bOpen);
+    const runPub = (...args) => spawnSync(process.execPath, [qaScript, ...args, '--root', bf.root, '--issue', bf.issue, '--head', bf.head],
+      { encoding: 'utf8', env: { ...process.env, HOME: bHome } });
+    const sameFile = path.join(bf.root, 'same-expected.json'), otherFile = path.join(bf.root, 'other-expected.json');
+    fs.writeFileSync(sameFile, fs.readFileSync(path.join(bf.dir, 'task-expected.json')));
+    fs.writeFileSync(otherFile, JSON.stringify({ ...bf.expected, expectedItems: [{ ...bf.expected.expectedItems[0], expectation: 'Новое ожидание Парус' }] }, null, 2) + '\n');
+    assert.equal(runPub('publish', '--part', 'expected', '--file', sameFile).status, 0);
+    const snapBf = () => Object.fromEntries(fs.readdirSync(bf.dir).sort().map(n => [n, fs.readFileSync(path.join(bf.dir, n))]));
+    const beforeBf = snapBf();
+    checkRefusal(runPub('publish', '--part', 'expected', '--file', otherFile), bOpen.launch.id, bHome);
+    assert.deepEqual(snapBf(), beforeBf);
+    const repPub = runPub('publish', '--part', 'expected', '--file', otherFile, '--replace');
+    assert.equal(repPub.status, 0, repPub.stderr);
+    assert.match(fs.readFileSync(path.join(bf.dir, 'task-expected.json'), 'utf8'), /Новое ожидание Парус/);
+  });
+
+  await t.test('command line from refusal runs as-is and prints comment body', t => {
+    const f = fixture(t), tools = writeVideoTools(path.join(f.root, 'tools'), ['agg', 'ffmpeg', 'ffprobe']);
+    const fHome = path.join(f.root, 'home'); fs.mkdirSync(fHome, { recursive: true });
+    const opened = f.open('claude'); save(f, opened);
+    const blocked = spawnSync(process.execPath, [qaScript, 'open', '--root', f.root, '--issue', f.issue, '--head', f.head,
+      '--config', f.configFile, '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo],
+    { encoding: 'utf8', env: { ...process.env, HOME: fHome, PATH: tools + path.delimiter + HOST_PATH } });
+    checkRefusal(blocked, opened.launch.id, fHome);
+  });
 });
 
 test('MONO-1419: huge reports, truncated lists/reasons, Linear markup variants and foreign report refusal', t => {

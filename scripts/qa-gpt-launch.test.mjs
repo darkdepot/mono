@@ -849,11 +849,12 @@ test('MONO-1430: launch-gpt keeps an unpublished passed pass intact without --re
   assert.equal(blocked.status, 1, blocked.stdout);
   assert.equal(blocked.stdout, '');
   assert.match(blocked.stderr, /готовая проверка/);
-  assert.match(blocked.stderr, /Слиянию публикация не нужна/);
+  assert.doesNotMatch(blocked.stderr, /Слиянию публикация не нужна/i);
   assert.ok(blocked.stderr.includes(`publication-body`) && blocked.stderr.includes(`--launch-id ${firstId}`) && blocked.stderr.includes('--replace'), blocked.stderr);
   assert.deepEqual(snapshotDir(), before);
-  const body = spawnSync(process.execPath, [qa, 'publication-body', ...f.common, '--launch-id', firstId],
-    { encoding: 'utf8', env: { ...f.env, HOME: tempHome } });
+  const cmdLine = blocked.stderr.split('\n').find(line => line.startsWith('node '));
+  assert.ok(cmdLine && cmdLine.includes(qa) && !cmdLine.endsWith('.'), blocked.stderr);
+  const body = spawnSync('/bin/sh', ['-c', cmdLine], { encoding: 'utf8', env: { ...f.env, HOME: tempHome } });
   assert.equal(body.status, 0, body.stderr);
   assert.ok(body.stdout.includes(`launchId: ${firstId}`));
 

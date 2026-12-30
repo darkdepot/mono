@@ -195,7 +195,7 @@ function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
 export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
     const [command, ...argv] = argvInput;
-    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, ['live-run', 'open', 'launch-claude', 'launch-gpt'].includes(command) ? ['replace'] : []);
+    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, ['live-run', 'open', 'launch-claude', 'launch-gpt', 'publish'].includes(command) ? ['replace'] : []);
     const budget = processBudget();
     // release-scope only reads git and the host's own records.
     const workbench = command !== 'release-scope' && (wbName(args.name) || Boolean(args.session) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench');
@@ -210,7 +210,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' [--config <file>] [--launch-id <id> (Workbench progress)] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome> --evidence <file,file> --reason <text> (step)] [--stand ok|failed] [--reason limit|stand|refused|sleep|invalid (pause)]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
-      ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--session <id> (Workbench)] [--launch-id <id> (Workbench report)]' +
+      ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--session <id> (Workbench)] [--launch-id <id> (Workbench report)] [--replace]' +
       ' | check-owner [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude|antigravity [--model <session model> --effort <session effort>]' +
       ' | open [--session <id> --target <json> (Workbench)] --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude|antigravity [--model <session model> --effort <session effort>] (--main-video <path> | --video-omission-reason <text>) [--replace]' +
       ' | copy --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --source <checkout> [--name <name>] [--version <SHA>]' +
@@ -351,10 +351,10 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       if (['open', 'launch-claude'].includes(command)) spawnQaWorkspaceCleanup(identity);
     } else if (command === 'publish') {
       // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
-      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['session', 'launch-id'] : [])]);
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(args.part === 'expected' ? ['replace'] : []), ...(checkedState ? ['session', 'launch-id'] : [])]);
       for (const key of ['root', 'issue', 'head', 'part', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       const publish = () => publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
-        part: args.part, ...(checkedState && args.part === 'expected' ? { value: checkedState(), checkExpected: checkedState }
+        part: args.part, replace: Boolean(args.replace), ...(checkedState && args.part === 'expected' ? { value: checkedState(), checkExpected: checkedState }
           : { bytes: fs.readFileSync(args.file), resumeLaunch: checkedState }) });
       console.log(JSON.stringify(checkedState && args.part === 'expected' && args.scope === 'project'
         ? withStateMutex(args.root, publish) : publish()));
