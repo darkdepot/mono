@@ -2186,9 +2186,18 @@ const readOptionalArray = file => {
   catch { return []; }
 };
 
+const collectionSeq = id => Number(/:([1-9][0-9]*)$/.exec(id ?? "")?.[1] ?? Number.NaN);
+const compareReceipts = (a, b) => {
+  const ta = Date.parse(a.recordedAt ?? ""), tb = Date.parse(b.recordedAt ?? "");
+  if (Number.isFinite(ta) && Number.isFinite(tb)) return ta - tb || String(a.recordedAt).localeCompare(String(b.recordedAt));
+  const sa = collectionSeq(a.collectionId), sb = collectionSeq(b.collectionId);
+  if (Number.isFinite(sa) && Number.isFinite(sb) && sa !== sb) return sa - sb;
+  return String(a.recordedAt).localeCompare(String(b.recordedAt));
+};
+
 // Single cooldown source for collector and wait-round: counts the trailing all-environment
 // not-reviewed streak for this head/contract (after any reviewRetry) and returns its retry
-// deadline in ms, or null when no cooldown applies (or when timestamps are missing/corrupted/future).
+// deadline in ms, or null when no cooldown applies (or when the latest timestamp is missing/corrupted/future).
 export function environmentRetryAt(request, { nowMs = Date.now(), pinsFile = request?.pins?.file, evidenceRoot = request?.evidenceRoot } = {}) {
   if (typeof pinsFile !== "string" || !pinsFile || typeof evidenceRoot !== "string" || !evidenceRoot ||
       !/^[a-f0-9]{40}$/.test(request?.head ?? "")) return null;
@@ -2214,7 +2223,7 @@ export function environmentRetryAt(request, { nowMs = Date.now(), pinsFile = req
     receipt.review && receipt.review.outcome !== "refused" &&
     receipt.review.contractDigest === contractDigest &&
     !isVoidedRound(receipt, voided) ? [receipt] : []
-  ).sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
+  ).sort(compareReceipts);
   let start = onHead.length;
   while (start > 0 && onHead[start - 1].review.outcome === "not-reviewed") start--;
   let streak = onHead.slice(start);
@@ -2223,14 +2232,17 @@ export function environmentRetryAt(request, { nowMs = Date.now(), pinsFile = req
   const retries = readOptionalArray(path.join(pinsDir, "review-retries.json"))
     .filter(retry => typeof retry?.recordedAt === "string" && retry.recordedAt <= nowIso && retry.void === undefined);
   for (let index = streak.length - 1; index >= 0; index--) {
-    const after = streak[index].recordedAt, next = streak[index + 1]?.recordedAt;
-    if (retries.some(retry => String(retry.recordedAt) > String(after) && (next === undefined || String(retry.recordedAt) < String(next)))) {
+    const afterMs = Date.parse(streak[index].recordedAt ?? "");
+    const nextMs = index + 1 < streak.length ? Date.parse(streak[index + 1].recordedAt ?? "") : Infinity;
+    if (Number.isFinite(afterMs) && retries.some(retry => {
+      const retryMs = Date.parse(retry.recordedAt);
+      return Number.isFinite(retryMs) && retryMs > afterMs && (!Number.isFinite(nextMs) || retryMs < nextMs);
+    })) {
       streak = streak.slice(index + 1);
       break;
     }
   }
   if (streak.length < 2 || !streak.every(receipt => receipt.review.cause === "environment")) return null;
-  if (streak.some(receipt => !Number.isFinite(Date.parse(receipt.recordedAt ?? "")))) return null;
   return environmentRetryDeadline(streak.length, streak.at(-1).recordedAt, nowMs);
 }
 
@@ -2250,7 +2262,6 @@ export async function waitForRound(roundFile, pollMs = 2000, options = {}) {
   const timeout = waitRoundTimeoutSec(request);
   const limitMs = timeout.totalSec * 1000;
   let lastObservedAliveMs = null;
-  let pausedUntilMs = 0;
   let cachedEvents;
   let hasCachedEvents = false;
   let fetchedTick = -1;
@@ -2276,15 +2287,14 @@ export async function waitForRound(roundFile, pollMs = 2000, options = {}) {
     tick += 1;
     const found = admissionFor(readLedger(request.root, round.issue, round.attempt), request.collectionId);
     if (found && found.admission.requestDigest !== hash) throw new Error(`collectionId ${request.collectionId} already admitted for another request; use a new collectionId`);
-    if (found?.result) {
-      if (canonical(readJson(roundFile)) !== canonical(round)) throw new Error("round request changed while waiting");
-      return found.result;
-    }
+    if (canonical(readJson(roundFile)) !== canonical(round)) throw new Error("round request changed while waiting");
+    if (found?.result) return found.result;
     const nowMs = now();
     const startMs = fs.statSync(roundFile).mtimeMs;
-    const retryAtMs = environmentRetryAt(request, { nowMs });
-    if (retryAtMs !== null) pausedUntilMs = Math.max(pausedUntilMs, Math.min(nowMs, retryAtMs));
-    const waitStartMs = Math.max(startMs, retryAtMs ?? pausedUntilMs);
+    const admittedMs = found ? Date.parse(found.admission.admittedAt ?? "") : Number.NaN;
+    const waitStartMs = Number.isFinite(admittedMs)
+      ? Math.max(startMs, admittedMs)
+      : Math.max(startMs, environmentRetryAt(request, { nowMs }) ?? startMs);
     const waitAwake = exceededAwake(waitStartMs, nowMs, limitMs, false);
     if (waitAwake) {
       throw new Error(`timed-out: wait-round exceeded ${timeout.totalSec}s (evidenceLimitSec ${timeout.evidenceLimitSec}s + waitSec ${timeout.waitSec}s); ${waitAwake.text}`);

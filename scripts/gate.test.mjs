@@ -3825,7 +3825,11 @@ test('MONO-1424: deadline progression, invalid/future timestamps, recordedAt at 
   await assert.rejects(
     rounds.waitForRound(roundFile, 1, {
       now: () => waitNow,
-      sleep: async () => { idx += 1; waitNow = ticks[Math.min(idx, ticks.length - 1)]; },
+      sleep: async () => {
+        idx += 1;
+        if (idx >= ticks.length) throw new Error('waitForRound exceeded expected cooldown ticks');
+        waitNow = ticks[idx];
+      },
       journal: () => [],
       collectorAlive: () => true,
     }),
@@ -3833,11 +3837,65 @@ test('MONO-1424: deadline progression, invalid/future timestamps, recordedAt at 
   );
   assert.equal(idx, 3, 'wait-round must wait full 60m cooldown plus full 1800s budget before timing out');
 
-  // Corrupted or future recordedAt in receipts treats cooldown as elapsed in environmentRetryAt.
+  // Round-file replacement by a new commit during wait rejects immediately instead of waiting until timeout.
+  let replaceTick = 0;
+  await assert.rejects(
+    rounds.waitForRound(roundFile, 1, {
+      now: () => t0 + 2000,
+      sleep: async () => {
+        replaceTick += 1;
+        if (replaceTick === 1) {
+          atomicJson(roundFile, { issue: 'PARUS-1424', attempt: 1, request: { ...req5, head: '9'.repeat(40), collectionId: `preflight-collect:${'9'.repeat(40)}:1` } });
+          fs.utimesSync(roundFile, mtimeSec, mtimeSec);
+        } else {
+          throw new Error('waitForRound did not notice replaced roundFile');
+        }
+      },
+      journal: () => [],
+      collectorAlive: () => true,
+    }),
+    /round request changed while waiting/,
+  );
+  assert.equal(replaceTick, 1, 'wait-round must notice a replaced round file on the very next tick');
+  atomicJson(roundFile, { issue: 'PARUS-1424', attempt: 1, request: req5 });
+  fs.utimesSync(roundFile, mtimeSec, mtimeSec);
+
+  // Restarted waitForRound after reviewRetry admission at 40m of a 60m cooldown uses ledger admittedAt (no immediate timeout).
+  const adm5 = rounds.admitRound(root, 'PARUS-1424', 1, req5);
+  const adm5File = path.join(rounds.roundsDirectory(root, 'PARUS-1424', 1), `${adm5.ordinal}.json`);
+  atomicJson(adm5File, { ...adm5, admittedAt: iso(t0 + 40 * 60_000) });
+  atomicJson(path.join(pinsDir, 'review-retries.json'), [{ number: 1, recordedAt: iso(t0 + 40 * 60_000) }]);
+  let restartNow = t0 + 40 * 60_000 + 5_000;
+  const restartTicks = [restartNow, t0 + 40 * 60_000 + 1799_000, t0 + 40 * 60_000 + 1800_000];
+  let restartIdx = 0;
+  await assert.rejects(
+    rounds.waitForRound(roundFile, 1, {
+      now: () => restartNow,
+      sleep: async () => {
+        restartIdx += 1;
+        if (restartIdx >= restartTicks.length) throw new Error('waitForRound exceeded expected restart ticks');
+        restartNow = restartTicks[restartIdx];
+      },
+      journal: () => [],
+      collectorAlive: () => true,
+    }),
+    /timed-out: wait-round exceeded 1800s/,
+  );
+  assert.equal(restartIdx, 2, 'restarted wait-round must measure budget from ledger admittedAt after reviewRetry');
+  rounds.recordResult(root, 'PARUS-1424', 1, adm5, { status: 'done' });
+  fs.rmSync(path.join(pinsDir, 'review-retries.json'), { force: true });
+
+  // An earlier corrupted timestamp does not disable cooldown when the latest failure timestamp is valid.
+  writeEnvReceipt(1, 'corrupted-timestamp');
+  assert.equal(rounds.environmentRetryAt(req5, { nowMs: t0 + 1000 }), t0 + 60 * 60_000,
+    'earlier corrupted recordedAt must not disable cooldown of valid latest failure');
+  writeEnvReceipt(1, iso(t0 - 3 * 60_000));
+
+  // Corrupted or future recordedAt on the latest receipt treats cooldown as elapsed in environmentRetryAt.
   writeEnvReceipt(4, 'corrupted-timestamp');
-  assert.equal(rounds.environmentRetryAt(req5, { nowMs: t0 + 1000 }), null, 'corrupted receipt recordedAt -> elapsed');
+  assert.equal(rounds.environmentRetryAt(req5, { nowMs: t0 + 1000 }), null, 'corrupted latest receipt recordedAt -> elapsed');
   writeEnvReceipt(4, iso(t0 + 10 * 60_000));
-  assert.equal(rounds.environmentRetryAt(req5, { nowMs: t0 + 1000 }), null, 'future receipt recordedAt -> elapsed');
+  assert.equal(rounds.environmentRetryAt(req5, { nowMs: t0 + 1000 }), null, 'future latest receipt recordedAt -> elapsed');
 
   // recordedAt on a newly written receipt reflects review completion, not collection start.
   const req6 = { ...req5, collectionId: `preflight-collect:${tip}:6`, collect: true };

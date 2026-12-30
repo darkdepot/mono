@@ -2470,7 +2470,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       const reviewStartRecord = hasOpenCi(prior.record) ? dropGreenCiFindings(prior.record, pinnedGreenChecks, head) : prior.record;
       const reviewStartPrior = reviewStartRecord === prior.record ? prior : { ...prior, record: reviewStartRecord };
       const otherOpenCi = hasOpenCi(reviewStartRecord, dropGreenCiRemarks(request.prRemarks, pinnedGreenChecks, head));
-      const startReview = !prior.reuse && !workBlocked(prior) && !otherOpenCi && roundOpen(reviewStartPrior, attemptReceipts);
+      const startReview = !prior.reuse && !otherOpenCi && roundOpen(reviewStartPrior, attemptReceipts);
       parallelReviewDigest = startReview ? reviewContextDigest(reviewStartRecord, reviewStartPrior) : null;
       process.stderr.write(`${new Date().toISOString()} ci wait start ${head}\n`);
       const ciPromise = (io.watchPinnedCiCheck ?? watchPinnedCiCheck)({
@@ -2569,7 +2569,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
         // CI wait, focused macOS tests and model review each depend only on the pushed head: run them concurrently.
         const ciAbort = new AbortController();
         const reviewAbort = new AbortController();
-        const startReview = !prior.reuse && !workBlocked(prior) && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
+        const startReview = !prior.reuse && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
         parallelReviewDigest = startReview ? reviewContextDigest() : null;
         const ciPromise = reviewCI(pins, repo, head, base, { signal: ciAbort.signal });
         const macPromise = runAndSettleHost({ ...request.verification, macOnly: true, mono }).then(result => {
@@ -2599,7 +2599,7 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
       }
       else {
         const reviewAbort = new AbortController();
-        const startReview = !prior.reuse && !workBlocked(prior) && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
+        const startReview = !prior.reuse && !hasOpenCi(prior.record, request.prRemarks) && roundOpen(prior, attemptReceipts);
         parallelReviewDigest = startReview ? reviewContextDigest() : null;
         const reviewPromise = startReview ? executeReview(prior.record, { signal: reviewAbort.signal }) : null;
         reviewPromise?.catch(() => {});
