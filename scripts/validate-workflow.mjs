@@ -3988,14 +3988,16 @@ function executableModelIds(text) {
   // Deliberately independent of table contents: old and fabricated ids count.
   return [...text.matchAll(/\b(?:claude|gpt)-[a-z0-9]+(?:[.-][a-z0-9]+)*\b/gi)]
     .map((match) => match[0])
-    .filter((token) => /\d/.test(token) && !MODEL_ENUM_ALLOWLIST.has(token));
+    .filter((token) => /\d/.test(token) && !/^claude-code-/i.test(token) && !MODEL_ENUM_ALLOWLIST.has(token));
 }
 
 function versionedModelIds(text) {
-  // Hardcoded versioned model ids across all three families (claude, gpt, gemini).
-  return [...text.matchAll(/\b(?:claude|gpt|gemini)-[a-z0-9]+(?:[.-][a-z0-9]+)*\b/gi)]
+  // Hardcoded versioned model ids across all three families (hyphen, dot, or space separated,
+  // including short Claude tier names with digits), excluding CLI names such as claude-code-2.1.0.
+  const pattern = /(?<![a-z0-9])(?:(?:claude|gpt|gemini)(?:[-.][a-z0-9]+)+|(?:opus|sonnet|haiku|fable)[-.\s]+\d+(?:[.-][a-z0-9]+)*|(?:claude|gpt|gemini)\s+(?:(?:opus|sonnet|haiku|fable)\s+)?\d+(?:[.-][a-z0-9]+)*)/gi;
+  return [...text.matchAll(pattern)]
     .map((match) => match[0])
-    .filter((token) => /\d/.test(token));
+    .filter((token) => /\d/.test(token) && !/^claude-code-/i.test(token));
 }
 
 // Unversioned live/latest model names allowed in defaults, policy and agent headers:
@@ -4008,6 +4010,7 @@ function isPolicyModelId(value) {
 
 function isModelId(value) {
   if (isPolicyModelId(value)) return true;
+  if (/\s/.test(value)) return false;
   const ids = versionedModelIds(value);
   return ids.length === 1 && ids[0] === value;
 }
@@ -4447,6 +4450,18 @@ async function validateModelPolicyFixtures() {
         policyRole ? `invalid model id for ${policyRole}` : `${MODEL_POLICY_PATH}: versioned model id forbidden: ${versioned}`);
       negative(`versioned ${family} in agents/research.md`, () => change("agents/research.md",
         (text) => text.replace(/^model: opus$/m, `model: ${versioned}`)), `agents/research.md: versioned model id forbidden: ${versioned}`);
+    }
+    // Tool version strings like claude-code-2.1.0 are not model versions; dot/space/underscore/tier variants are caught.
+    change(MODEL_POLICY_PATH, (text) => `${text}\nCLI: claude-code-2.1.0\n`, { sync: false });
+    check(); restore(); check();
+    for (const [label, sample] of [
+      ["dot-separated gpt", ["gpt", "6.2-sol"].join(".")],
+      ["versioned tier opus", ["opus", "5", "5"].join("-")],
+      ["spaced Claude Opus", ["Claude", "Opus", "5.6"].join(" ")],
+      ["underscore-prefixed gpt", ["openai", ["gpt", "6.3", "astra"].join("-")].join("_")],
+    ]) {
+      negative(`versioned variant ${label}`, () => change(MODEL_POLICY_PATH,
+        (text) => `${text}\n${sample}\n`, { sync: false }), `${MODEL_POLICY_PATH}: versioned model id forbidden:`);
     }
     for (const name of [MODEL_POLICY_PATH, "skills/orchestrator/SKILL.md", "skills/orchestrator/templates/orchestrator-brief.md"]) {
       negative(`orchestrator status ${name}`, () => change(name,

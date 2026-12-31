@@ -1504,7 +1504,7 @@ test('MONO-1223: outside the Workbench a stage asks, gets the answer in the same
     const next = f.calls()[2];
     assert.deepEqual([next.resumed, next.pack], [asked.session, '/older-pack']);
     assert.ok(next.input.includes(`«Требования»`) && next.input.includes('/older-pack/skills/discovery/SKILL.md'));
-    assert.match(f.run(['--resume', asked.session, ...f.first({ engine, model: { codex: 'gpt-other', claude: 'sonnet', antigravity: 'gemini-other' }[engine] })]).stderr, /откройте этап без --resume/);
+    assert.match(f.run(['--resume', asked.session, ...f.first({ engine, model: { codex: 'gpt-other', claude: 'opus', antigravity: 'gemini-other' }[engine] })]).stderr, /откройте этап без --resume/);
     assert.match(f.reply('another-id', 'да').stderr, /другая сессия/);
     assert.equal(f.calls().length, 3);
   });
@@ -1938,4 +1938,90 @@ test('MONO-1449: latest-default pack runs stageSession, askOnce, stageModel, and
     '--config', agyQaCfg, '--family', 'antigravity', '--model', 'gemini-fixture-next-low', '--effort', 'high'), /исходный запуск записан/);
   assert.deepEqual(checkOwnerQaSession({ file: agyQaCfg, family: 'antigravity', model: 'gemini-fixture-next', launch: { family: 'antigravity', model: 'gemini-fixture-next', effort: 'high' } }),
     { model: 'gemini-fixture-next', effort: 'high', modelConfirmed: false });
+});
+
+test('MONO-1450: full Claude pins use claude-cli, Antigravity stageSession checks open family, and stage --resume keeps pre-upgrade sessions', async t => {
+  const fullOpus = ['claude', 'opus', '5', '5'].join('-');
+  const legacyGpt = ['gpt', '6.3', 'astra'].join('-');
+  const otherGpt = ['gpt', '6.2', 'sol'].join('-');
+  const legacyGemini = ['gemini', '4', 'neon'].join('-');
+
+  // 1. Full Claude pin runs via claude-cli (with effort + resume) for stage-design and qa from both product config and personal profile.
+  await t.test('full Claude pin runs stage-design via claude-cli with effort and resume', t => {
+    const f = stageFixture(t);
+    const first = ok(f.run(f.first({ engine: 'claude', model: fullOpus, effort: 'max' }, 'stage-design')));
+    assert.deepEqual([first.requestedModel, first.requestedEffort, first.model, first.effort], [fullOpus, 'max', fullOpus, 'max']);
+    const resumed = ok(f.reply(first.session, 'Согласовано'));
+    assert.deepEqual([resumed.session, resumed.model, resumed.effort], [first.session, fullOpus, 'max']);
+    const [one, two] = f.calls();
+    assert.ok(one.args.includes('--model') && one.args[one.args.indexOf('--model') + 1] === fullOpus);
+    assert.ok(one.args.includes('--effort') && one.args[one.args.indexOf('--effort') + 1] === 'max');
+    assert.equal(two.resumed, first.session);
+  });
+
+  // 2. Workbench stageSession checks open model family inside Antigravity (both directions).
+  await t.test('Antigravity stageSession splits across Claude and Gemini families', t => {
+    const f = workspace(t);
+    const open = { project: 'https://linear.app/fixture/project/one', title: 'Проект', lead: 'owner' };
+    const run = (entry, openTarget, openModel) => stageSession({
+      role: 'stage-design', ...open, openTarget, openModel,
+      file: f.write(CONFIG_FILE, config({ 'stage-design': entry })),
+    });
+    // Gemini latest on Antigravity opens a new session when open Antigravity session runs Claude, stays on Gemini.
+    const geminiOnClaude = run({ engine: 'antigravity', effort: 'high' }, 'antigravity', fullOpus);
+    assert.ok(geminiOnClaude.spawnAgent, 'Gemini stage must not stay on open Claude session in Antigravity');
+    assert.equal(geminiOnClaude.spawnAgent.target, 'antigravity');
+    assert.equal(geminiOnClaude.spawnAgent.model, undefined);
+    assert.equal(run({ engine: 'antigravity', effort: 'high' }, 'antigravity', legacyGemini).spawnAgent, null);
+    assert.equal(run({ engine: 'antigravity', effort: 'high' }, 'antigravity', 'gemini-helium').spawnAgent, null);
+
+    // Reverse: manual Claude pin on Antigravity opens a new session when open Antigravity session runs Gemini, stays on matching Claude.
+    const claudeOnGemini = run({ engine: 'antigravity', model: fullOpus, effort: 'high' }, 'antigravity', legacyGemini);
+    assert.ok(claudeOnGemini.spawnAgent, 'Claude stage in Antigravity must not stay on open Gemini session');
+    assert.equal(claudeOnGemini.spawnAgent.target, 'antigravity');
+    assert.equal(claudeOnGemini.spawnAgent.model, fullOpus);
+    assert.equal(run({ engine: 'antigravity', model: fullOpus, effort: 'high' }, 'antigravity', 'gemini-helium').spawnAgent?.model, fullOpus);
+    assert.equal(run({ engine: 'antigravity', model: fullOpus, effort: 'high' }, 'antigravity', `${fullOpus}-high`).spawnAgent, null);
+  });
+
+  // 3. stage --resume with next role continues pre-upgrade sessions (old concrete -> latest/live same family/line),
+  //    and still refuses different program, family, Claude line, or explicit different manual pin.
+  await t.test('stage --resume continues pre-upgrade sessions and refuses real route changes', async t => {
+    for (const [label, initial, nextEntry, refuseEntries] of [
+      ['codex legacy -> gpt-latest', { engine: 'codex', model: legacyGpt, effort: 'low' }, { engine: 'codex', effort: 'high' },
+        [{ engine: 'codex', model: otherGpt, effort: 'low' }, { engine: 'claude', model: 'opus', effort: 'low' }, null]],
+      ['antigravity legacy -> gemini-latest', { engine: 'antigravity', model: legacyGemini, effort: 'low' }, { engine: 'antigravity', effort: 'high' },
+        [{ engine: 'antigravity', model: fullOpus, effort: 'low' }, { engine: 'claude', model: 'opus', effort: 'low' }]],
+      ['claude opus legacy -> default opus', { engine: 'claude', model: fullOpus, effort: 'low' }, null,
+        [{ engine: 'claude', model: 'sonnet', effort: 'low' }, { engine: 'antigravity', model: fullOpus, effort: 'low' }]],
+    ]) await t.test(label, t => {
+      const f = stageFixture(t);
+      const started = ok(f.run(f.first(initial, 'stage-research')));
+      assert.deepEqual([started.requestedModel, started.requestedEffort], [initial.model, 'low']);
+
+      const continued = ok(f.run(['--resume', started.session, ...f.first(nextEntry, 'stage-discovery')]));
+      assert.deepEqual([continued.session, continued.requestedModel, continued.requestedEffort], [started.session, initial.model, 'low']);
+      const call = f.calls().at(-1);
+      assert.equal(call.resumed, started.session);
+      assert.ok(call.input.includes('«Требования»'));
+
+      for (const bad of refuseEntries) {
+        const res = f.run(['--resume', started.session, ...f.first(bad, 'stage-tech-evaluation')]);
+        assert.equal(res.status, 1, `expected refusal for ${JSON.stringify(bad)}`);
+        assert.match(res.stderr, /откройте этап без --resume/);
+      }
+    });
+
+    // Explicit manual pin after latest/live, and Antigravity Claude -> Gemini latest, must also refuse.
+    const f = workspace(t);
+    const base = { role: 'stage-discovery', project: 'https://linear.app/fixture/project/one', title: 'Проект', lead: 'owner',
+      openTarget: 'claude', openModel: 'opus', log: path.join(f.dir, 's.jsonl'), resume: 'sess-1' };
+    const nextCfg = entry => f.write(CONFIG_FILE, config({ 'stage-discovery': entry }));
+    assert.throws(() => stageSession({ ...base, file: nextCfg({ engine: 'antigravity', effort: 'high' }),
+      running: { engine: 'antigravity', model: fullOpus, effort: 'high' } }), /откройте этап без --resume/);
+    assert.throws(() => stageSession({ ...base, file: nextCfg({ engine: 'codex', model: legacyGpt, effort: 'low' }),
+      running: { engine: 'codex', model: 'gpt-latest', effort: 'low' } }), /откройте этап без --resume/);
+    assert.throws(() => stageSession({ ...base, file: nextCfg({ engine: 'claude', model: fullOpus, effort: 'low' }),
+      running: { engine: 'claude', model: 'opus', effort: 'low' } }), /откройте этап без --resume/);
+  });
 });
