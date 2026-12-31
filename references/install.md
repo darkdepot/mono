@@ -552,9 +552,6 @@ Keep Desktop and terminal definitions in place.
 
 ## Compatibility
 
-Install Codex CLI 0.177.3 or later. Its bundled catalog includes the
-[pack's default GPT model](model-policy.md#roles) even when the live catalog is unavailable.
-
 Identity is `packVersion` from `VERSION`, positive integer `surfaceRevision` from
 `scripts/runtime.mjs`, and optional 40-hex `sourceCommit`. Revision 6 moves Linear writes to the worker; old attempts cannot resume on it.
 Start/resume accepts equal `surfaceRevision`; other version/commit values are
@@ -562,7 +559,7 @@ descriptive. Report/task correlation remains strict for every present identity
 field. Resolve scripts and policy from the task's saved pack folder. If that
 folder is gone or the format differs, refuse with **start a new attempt**; never
 redirect the task to new files. Protect both roots from worker writes.
-A product model alias (`gpt-latest` / `claude-latest`) follows the installed pack
+A product model alias (`gpt-latest`, `claude-latest` or `gemini-latest`) follows the latest model
 for new attempts only: an attempt keeps the model names it pinned and its own pack
 folder. Mono passes configured model identifiers directly to the host without
 pre-launch catalog allowlist refusals; if the host rejects an unknown model, update
