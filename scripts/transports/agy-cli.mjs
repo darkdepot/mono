@@ -22,7 +22,8 @@ export function resolveAgyModel(model, effort) {
   if (fused) {
     const [, baseModel, embedded] = fused;
     const cliEffort = effort ?? embedded;
-    return { requestedModel: model, baseModel, effort: cliEffort, cliModel: model, cliEffort, fused: true };
+    const cliModel = baseModel === "gemini-latest" ? null : model;
+    return { requestedModel: model, baseModel, effort: cliEffort, cliModel, cliEffort, fused: true };
   }
   return { requestedModel: model, baseModel: model, effort: effort ?? null, cliModel: model, cliEffort: effort ?? null, fused: false };
 }

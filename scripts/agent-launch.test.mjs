@@ -23,7 +23,7 @@ const stage = { role: 'stage-research', host: claudeHost };
 const scout = { role: 'scout', kind: 'code', host: 'codex' };
 const exact = defaults.roles['stage-research'].claude.model;
 const openStage = ['--project', 'https://linear.app/fixture/project/one', '--title', 'Проект', '--lead', 'owner', '--open-target', 'claude', '--open-model', exact];
-const other = defaults.legacyNames['idea-helper'].claude[0];
+const other = 'claude-sonnet-fixture';
 const definition = fs.readFileSync(path.join(root, 'agents/research.md'), 'utf8');
 const config = roles => ({ models: { roles } });
 const goodLogins = {
@@ -249,7 +249,7 @@ test('MONO-1226: Antigravity QA opens with init model or unconfirmed, resumes on
   const f = qaCommands(t);
   const expected = f.expected('task');
   const video = path.join(path.dirname(expected), 'main.mp4');
-  const agyModel = defaults.roles.qa.antigravity.model;
+  const agyModel = 'gemini-fixture-pin';
   f.choices({ engine: 'antigravity', model: agyModel, effort: 'high' });
   const open = (...extra) => f.run(qa, 'open', ...f.common, '--config', f.file, '--family', 'antigravity', ...extra, '--main-video', video);
   // Confirmed from `agy -p` init event (fused model-effort string, no separate --effort required).
@@ -496,12 +496,12 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
     file: f.write(CONFIG_FILE, config(entry ? { 'stage-design': entry } : {})) });
   const params = ({ spawnAgent: { task, ...rest } }) => rest;
   const session = { relation: 'child', worktree: 'new', name: 'Дизайн: Проект' };
-  assert.deepEqual(params(run({ engine: 'codex', model: gpt, effort: 'xhigh' })), { ...session, target: 'codex', model: gpt, effort: 'xhigh' });
+  assert.deepEqual(params(run({ engine: 'codex', model: gpt, effort: 'xhigh' })), { ...session, target: 'codex', effort: 'xhigh' });
   assert.deepEqual(params(run({ engine: 'claude', model: other, effort: 'max' })), { ...session, target: 'claude', model: other, effort: 'max' });
-  assert.deepEqual(params(run({ engine: 'antigravity' })), { ...session, target: 'antigravity', model: 'gemini-4-neon', effort: 'high' });
+  assert.deepEqual(params(run({ engine: 'antigravity' })), { ...session, target: 'antigravity', effort: 'high' });
   assert.deepEqual(params(run({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'low' })), { ...session, target: 'antigravity', model: 'gemini-4-neon', effort: 'low' });
   assert.equal(params(run({ engine: 'antigravity', model: 'gemini-4-neon-low' })).effort, 'low', 'the name carries the effort');
-  assert.deepEqual(params(run({ engine: 'antigravity', model: claude })), { ...session, target: 'antigravity', model: claude, effort: 'high' }, 'the same Claude model in another program');
+  assert.deepEqual(params(run({ engine: 'antigravity', model: other })), { ...session, target: 'antigravity', model: other, effort: 'high' }, 'the same Claude model in another program');
   assert.equal(params(run({ model: other }, { openTarget: 'claude-second' })).target, 'claude-second', 'the open session keeps its account');
   assert.equal([...params(run({ engine: 'codex' }, { title: 'я'.repeat(90) })).name].length, 64);
 
@@ -522,7 +522,7 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   const saved = process.env.MONO_MODEL_PROFILES_FILE;
   const restoreProfiles = () => { if (saved === undefined) delete process.env.MONO_MODEL_PROFILES_FILE; else process.env.MONO_MODEL_PROFILES_FILE = saved; };
   for (const short of ['opus', 'sonnet', 'fable']) assert.equal(personal({ model: `claude-${short}-fixture` }, short), `claude-${short}-fixture`);
-  assert.equal(personal({ model: claude }, 'opus'), claude);
+  assert.equal(personal({ model: other }, 'opus'), other);
   assert.equal(personal({ model: claude }, claude), null);
   assert.equal(personal({ effort: 'max' }, 'opus'), null);
 
@@ -536,7 +536,8 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.doesNotMatch(opened.task, /undefined|по ссылке проекта/);
   const existing = stageSession({ role: 'stage-idea', ...open, task: words, file: f.write(CONFIG_FILE, config({ 'stage-idea': { engine: 'codex' } })) }).spawnAgent.task;
   assert.ok(existing.includes(open.project) && existing.includes('Хочу напоминания о счетах'), 'an existing project keeps the new words');
-  assert.equal(idea(null, words), null);
+  const defaultIdea = idea(null, words);
+  assert.deepEqual([defaultIdea.relation, defaultIdea.worktree, defaultIdea.name, defaultIdea.target, defaultIdea.model], ['child', 'new', 'Идея: Счета', 'claude', claude]);
   assert.throws(() => idea({ engine: 'codex' }), /--task/);
 
   // One task for every program; only the model line differs.
@@ -545,9 +546,9 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.equal(new Set(tasks.map(common)).size, 1);
   for (const text of [path.join(root, 'skills/design/SKILL.md'), open.project, 'Ведёт владелец.', path.join(f.dir, CONFIG_FILE)]) assert.ok(tasks[0].includes(text), text);
   assert.match(tasks[0], /выбрано gpt-.*; работало <.*«неизвестно»>/);
-  assert.match(tasks[2], /выбрано gemini-4-neon.*, не подтверждено/);
+  assert.match(tasks[2], /выбрано gemini-latest.*, не подтверждено/);
 
-  assert.throws(() => run({ model: 'gemini-4-neon' }), /stage-design \(gemini-4-neon\): модель другой семьи.*Можно взять claude-/);
+  assert.throws(() => run({ model: 'gemini-4-neon' }), /stage-design \(gemini-4-neon\): модель другой семьи.*Можно взять opus в Claude/);
   assert.throws(() => run(null, { openModel: undefined }), /--open-model/);
 
   // The Workbench check no longer refuses these stages, and outside it a stage is a process of its program.
@@ -560,10 +561,132 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
     const result = check(engine, 'workbench');
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).mode, 'workbench-session');
-    assert.match(check(engine, 'workbench', 'mono:issue').stderr, /требует установленную роль Claude/, 'a standalone issue is no project stage');
+    const issueCheck = check(engine, 'workbench', 'mono:issue');
+    assert.equal(issueCheck.status, 0, issueCheck.stderr);
+    assert.equal(JSON.parse(issueCheck.stdout).mode, 'workbench-session');
   }
   assert.equal(JSON.parse(check('antigravity', 'cli').stdout).mode, 'agy-cli');
-  assert.match(check('antigravity', 'cli', 'mono:issue').stderr, /mono:issue на Antigravity не запускается/);
+  const agyIssue = check('antigravity', 'cli', 'mono:issue');
+  assert.equal(agyIssue.status, 0, agyIssue.stderr);
+  assert.equal(JSON.parse(agyIssue.stdout).mode, 'agy-cli');
+});
+
+test('MONO-1445: new idea always opens a clean Workbench session, mono:issue refusals are removed, and existing stages keep model splitting', t => {
+  const f = workspace(t);
+  const claude = defaults.roles['stage-idea'].claude.model;
+  const words = f.write('idea.txt', 'Хочу быстрый фильтр по сроку');
+  const makeCfg = (name, roles, extra = {}) => f.write(name, { projectName: 'Учебный продукт', linearTeam: 'DEMO', ...config(roles), ...extra });
+
+  // 1. New idea in Workbench without explicit model inherits open target/model across Claude, Codex, and Antigravity.
+  const emptyCfg = makeCfg('empty.json', {});
+  for (const [openTarget, openModel, expectedModel, expectedEffort] of [
+    ['claude', claude, claude, undefined],
+    ['claude-second', claude, claude, undefined],
+    ['codex', 'gpt-fixture-open', 'gpt-fixture-open', undefined],
+    ['antigravity', 'gemini-4-neon', 'gemini-4-neon', undefined],
+    ['antigravity', 'gemini-4-neon-high', 'gemini-4-neon', 'high'],
+  ]) {
+    const res = stageSession({ role: 'stage-idea', file: emptyCfg, title: 'Фильтр по сроку', task: words, openTarget, openModel });
+    assert.equal(res.chosen, false);
+    assert.ok(res.spawnAgent, `${openTarget} ${openModel}`);
+    assert.deepEqual(
+      [res.spawnAgent.relation, res.spawnAgent.worktree, res.spawnAgent.name, res.spawnAgent.target, res.spawnAgent.model, res.spawnAgent.effort],
+      ['child', 'new', 'Идея: Фильтр по сроку', openTarget, expectedModel, expectedEffort],
+    );
+    assert.equal(Object.hasOwn(res.spawnAgent, 'effort'), expectedEffort !== undefined);
+    assert.ok(res.spawnAgent.task.includes(path.join(root, 'skills/idea/SKILL.md')));
+    assert.ok(res.spawnAgent.task.includes('Слова владельца:\nХочу быстрый фильтр по сроку'));
+    assert.ok(res.spawnAgent.task.includes('Учебный продукт'));
+    assert.ok(res.spawnAgent.task.includes('DEMO'));
+    assert.match(res.spawnAgent.task, /ещё одну сессию «Идеи» внутри не открывай/);
+    assert.match(res.spawnAgent.task, /отказ.*задача.*проект.*инициатива/i);
+    assert.match(res.spawnAgent.task, /Последней строкой в ответе \(и в комментарии проекта, если он создан\)/);
+    if (openTarget === 'antigravity') assert.match(res.spawnAgent.task, /не подтверждено/);
+  }
+
+  // Review blocker 2: latest aliases never leak literally into spawnAgent.model (claude-latest resolves via pack, gemini-latest-* strips effort and omits model).
+  const claudeLatestOpen = stageSession({ role: 'stage-idea', file: emptyCfg, title: 'Фильтр', task: words, openTarget: 'claude-second', openModel: 'claude-latest' });
+  assert.deepEqual([claudeLatestOpen.spawnAgent.target, claudeLatestOpen.spawnAgent.model], ['claude-second', claude]);
+  assert.equal(Object.hasOwn(claudeLatestOpen.spawnAgent, 'effort'), false);
+
+  const agyLatestFusedOpen = stageSession({ role: 'stage-idea', file: emptyCfg, title: 'Фильтр', task: words, openTarget: 'antigravity', openModel: 'gemini-latest-high' });
+  assert.deepEqual([agyLatestFusedOpen.spawnAgent.target, agyLatestFusedOpen.spawnAgent.effort], ['antigravity', 'high']);
+  assert.equal(Object.hasOwn(agyLatestFusedOpen.spawnAgent, 'model'), false);
+
+  const agyLatestFusedCfg = makeCfg('agy-latest-low.json', { 'stage-idea': { engine: 'antigravity', model: 'gemini-latest-low' } });
+  const agyLatestFusedExplicit = stageSession({ role: 'stage-idea', file: agyLatestFusedCfg, title: 'Фильтр', task: words, openTarget: 'claude', openModel: claude });
+  assert.deepEqual([agyLatestFusedExplicit.spawnAgent.target, agyLatestFusedExplicit.spawnAgent.effort], ['antigravity', 'low']);
+  assert.equal(Object.hasOwn(agyLatestFusedExplicit.spawnAgent, 'model'), false);
+  const agyLatestFusedSame = stageSession({ role: 'stage-idea', file: agyLatestFusedCfg, title: 'Фильтр', task: words, openTarget: 'antigravity', openModel: 'gemini-4-neon' });
+  assert.deepEqual([agyLatestFusedSame.spawnAgent.target, agyLatestFusedSame.spawnAgent.effort], ['antigravity', 'low']);
+  assert.equal(Object.hasOwn(agyLatestFusedSame.spawnAgent, 'model'), false);
+
+  // Effort-only override on new idea keeps open target/model and passes the requested effort.
+  const effortCfg = makeCfg('effort.json', { 'stage-idea': { effort: 'max' } });
+  const withEffort = stageSession({ role: 'stage-idea', file: effortCfg, title: 'Фильтр', task: words, openTarget: 'codex', openModel: 'gpt-fixture-open' });
+  assert.deepEqual([withEffort.spawnAgent.target, withEffort.spawnAgent.model, withEffort.spawnAgent.effort], ['codex', 'gpt-fixture-open', 'max']);
+
+  // 2. New idea in Workbench STILL returns spawnAgent when configured program and model match open session.
+  const sameClaudeCfg = makeCfg('same-claude.json', { 'stage-idea': { engine: 'claude', model: claude, effort: 'high' } });
+  const sameClaude = stageSession({ role: 'stage-idea', file: sameClaudeCfg, title: 'Фильтр', task: words, openTarget: 'claude-second', openModel: claude });
+  assert.deepEqual([sameClaude.spawnAgent.relation, sameClaude.spawnAgent.worktree, sameClaude.spawnAgent.target, sameClaude.spawnAgent.model, sameClaude.spawnAgent.effort],
+    ['child', 'new', 'claude-second', claude, 'high']);
+
+  for (const [engine, pinModel] of [['codex', 'gpt-fixture-pin'], ['antigravity', 'gemini-fixture-pin']]) {
+    const pinCfg = makeCfg(`same-pin-${engine}.json`, { 'stage-idea': { engine, model: pinModel, effort: 'low' } });
+    const samePin = stageSession({ role: 'stage-idea', file: pinCfg, title: 'Фильтр', task: words, openTarget: engine, openModel: pinModel });
+    assert.deepEqual([samePin.spawnAgent.relation, samePin.spawnAgent.worktree, samePin.spawnAgent.target, samePin.spawnAgent.model, samePin.spawnAgent.effort],
+      ['child', 'new', engine, pinModel, 'low']);
+  }
+
+  // Under a latest-default pack, same-program latest aliases still open spawnAgent for new idea while omitting literal latest model.
+  const latestPack = path.join(f.dir, 'latest-pack');
+  for (const name of ['scripts', 'agents', 'references', 'skills', 'VERSION'])
+    fs.cpSync(path.join(root, name), path.join(latestPack, name), { recursive: true, filter: p => !p.endsWith('.test.mjs') && path.basename(p) !== 'fixtures' });
+  const latestDefaults = JSON.parse(fs.readFileSync(path.join(latestPack, 'scripts/settings-defaults.json'), 'utf8'));
+  latestDefaults.models.roles['stage-idea'].gpt.model = 'gpt-latest';
+  latestDefaults.models.roles['stage-idea'].antigravity.model = 'gemini-latest';
+  fs.writeFileSync(path.join(latestPack, 'scripts/settings-defaults.json'), JSON.stringify(latestDefaults, null, 2));
+  for (const [engine, latestModel, openModel] of [['codex', 'gpt-latest', 'gpt-fixture-open'], ['antigravity', 'gemini-latest', 'gemini-fixture-open']]) {
+    const latestCfg = makeCfg(`same-latest-${engine}.json`, { 'stage-idea': { engine, model: latestModel, effort: 'low' } });
+    const res = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage', '--role', 'stage-idea', '--config', latestCfg,
+      '--title', 'Фильтр', '--task', words, '--open-target', engine, '--open-model', openModel],
+      { encoding: 'utf8', env: { ...process.env, MONO_BOUND_PACK_ROOT: latestPack, MONO_MODEL_PROFILES_FILE: path.join(f.dir, 'no-profiles.json') } });
+    assert.equal(res.status, 0, res.stderr);
+    const sameLatest = JSON.parse(res.stdout);
+    assert.ok(sameLatest.spawnAgent, engine);
+    assert.equal(Object.hasOwn(sameLatest.spawnAgent, 'model'), false, `${engine} latest must still omit model`);
+    assert.deepEqual([sameLatest.spawnAgent.relation, sameLatest.spawnAgent.worktree, sameLatest.spawnAgent.target, sameLatest.spawnAgent.effort],
+      ['child', 'new', engine, 'low']);
+  }
+
+  // 3. Outside Workbench (--log): new idea without a different model stays null so pure CLI runs the full skill directly.
+  const cliSame = stageSession({ role: 'stage-idea', file: sameClaudeCfg, title: 'Фильтр', task: words, openTarget: 'claude', openModel: claude, log: path.join(f.dir, 'idea.jsonl') });
+  assert.equal(cliSame.spawnAgent, null);
+  const cliEmpty = stageSession({ role: 'stage-idea', file: emptyCfg, title: 'Фильтр', task: words, openTarget: 'claude', openModel: claude, log: path.join(f.dir, 'idea2.jsonl') });
+  assert.equal(cliEmpty.spawnAgent, null);
+  const cliCross = stageSession({ role: 'stage-idea', file: makeCfg('cross.json', { 'stage-idea': { engine: 'codex', model: 'gpt-fixture-pin', effort: 'low' } }),
+    title: 'Фильтр', task: words, openTarget: 'claude', openModel: claude, log: path.join(f.dir, 'idea3.jsonl') });
+  assert.equal(cliCross.route.engine, 'codex');
+  assert.ok(cliCross.task.includes(path.join(root, 'skills/idea/SKILL.md')));
+
+  // 4. U1: existing project stages (including stage-idea with --project) keep previous model-splitting rule.
+  const project = 'https://linear.app/fixture/project/one';
+  const allSameCfg = makeCfg('all-same.json', Object.fromEntries(
+    Object.keys(defaults.roles).filter(role => role.startsWith('stage-')).map(role => [role, { engine: 'claude', model: claude, effort: 'high' }]),
+  ));
+  for (const role of ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff']) {
+    const res = stageSession({ role, file: allSameCfg, project, title: 'Проект', lead: 'owner', openTarget: 'claude', openModel: claude });
+    assert.equal(res.spawnAgent, null, `${role} with --project must not split on same model`);
+  }
+  // Existing project with explicit gemini-latest-low splits without literal model from Claude and stays in open Antigravity session.
+  const projectAgyLatestCfg = makeCfg('proj-agy-latest.json', { 'stage-design': { engine: 'antigravity', model: 'gemini-latest-low' } });
+  const projSplit = stageSession({ role: 'stage-design', file: projectAgyLatestCfg, project, title: 'Проект', lead: 'owner', openTarget: 'claude', openModel: claude });
+  assert.deepEqual([projSplit.spawnAgent.target, projSplit.spawnAgent.effort], ['antigravity', 'low']);
+  assert.equal(Object.hasOwn(projSplit.spawnAgent, 'model'), false);
+  assert.match(projSplit.spawnAgent.task, /Последней строкой в ответе и в комментарии проекта о результате этапа/);
+  const projStay = stageSession({ role: 'stage-design', file: projectAgyLatestCfg, project, title: 'Проект', lead: 'owner', openTarget: 'antigravity', openModel: 'gemini-latest-high' });
+  assert.equal(projStay.spawnAgent, null);
 });
 
 test('MONO-1220: the CLI answers for a stage and reads the model of the current reply', t => {
@@ -861,7 +984,8 @@ if (args[0] === 'debug') {
     multi_agent_version:'v2',node_repl_disabled:false,supports_search_tool:true}]});
   process.exit(0);
 }
-const requested = args[args.indexOf('--model') + 1];
+const modelIndex = args.indexOf('--model');
+const requested = modelIndex >= 0 ? args[modelIndex + 1] : 'gpt-fixture-latest';
 const session = engine === 'claude' ? args[args.indexOf('--session-id') + 1] : require('node:crypto').randomUUID();
 const catalogArg = args.find(arg => arg.startsWith('model_catalog_json='));
 const catalog = catalogArg && JSON.parse(fs.readFileSync(JSON.parse(catalogArg.slice('model_catalog_json='.length)), 'utf8'));
@@ -996,7 +1120,7 @@ if (engine === 'claude') {
   const gpt = run('codex', 'gpt', 'approve');
   assert.equal(gpt.status, 0, gpt.stderr);
   const gptApproved = JSON.parse(gpt.stdout);
-  assert.equal(gptApproved.model, model);
+  assert.equal(gptApproved.model, 'gpt-fixture-latest');
   assert.equal(gptApproved.effort, 'low');
   assert.equal(gptApproved.verdict, 'approve');
   assert.equal(gptApproved.recordNote, gptBlocked.recordNote);
@@ -1229,7 +1353,8 @@ process.exit(99);
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const args = process.argv.slice(2);
 const input = fs.readFileSync(0, 'utf8');
-const model = args[args.indexOf('--model') + 1];
+const modelIndex = args.indexOf('--model');
+const model = modelIndex >= 0 ? args[modelIndex + 1] : 'gpt-fixture-latest';
 const effort = JSON.parse(args.find(arg => arg.startsWith('model_reasoning_effort=')).split('=')[1]);
 const session = crypto.randomUUID(), turn = 'turn-1';
 fs.appendFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, input, model, effort, session }) + '\\n');
@@ -1264,9 +1389,9 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
     '--task', task, '--prompt', prompt, '--log', path.join(f.dir, 'gpt-scout.jsonl')], { env, encoding: 'utf8' });
   assert.equal(runScoutRes.status, 0, runScoutRes.stderr);
   const scoutOut = JSON.parse(runScoutRes.stdout);
-  assert.equal(scoutOut.model, gptScoutModel);
+  assert.equal(scoutOut.model, 'gpt-fixture-latest');
   assert.equal(scoutOut.effort, 'low');
-  assert.equal(scoutOut.result, 'codex-ok:' + gptScoutModel);
+  assert.equal(scoutOut.result, 'codex-ok:gpt-fixture-latest');
   assert.equal(fs.existsSync(claudeCanary), false, 'GPT scout must launch Codex, never Claude');
 
   // Blocker 2: stage-research on GPT — check, render, and stage share one engine decision.
@@ -1287,13 +1412,13 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
     '--prompt', prompt, '--log', path.join(f.dir, 'gpt-stage.jsonl')], { env, encoding: 'utf8' });
   assert.equal(ranStage.status, 0, ranStage.stderr);
   const stageOut = JSON.parse(ranStage.stdout);
-  assert.equal(stageOut.model, gptStageModel);
+  assert.equal(stageOut.model, 'gpt-fixture-latest');
   assert.equal(stageOut.effort, 'low');
-  assert.equal(stageOut.result, 'codex-ok:' + gptStageModel);
+  assert.equal(stageOut.result, 'codex-ok:gpt-fixture-latest');
   assert.equal(fs.existsSync(claudeCanary), false, 'a GPT stage must launch Codex, never Claude');
 
   // The strict check reads this launch's turn among several, and never passes the requested model off as the real one.
-  for (const [words, model, effort] of [['несколько ходов', gptScoutModel, 'low'], ['без журнала', 'не подтверждено', 'не подтверждено']]) {
+  for (const [words, model, effort] of [['несколько ходов', 'gpt-fixture-latest', 'low'], ['без журнала', 'не подтверждено', 'не подтверждено']]) {
     const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'code', '--host', claudeHost,
       '--config', file, '--prompt', f.write('case.md', words), '--log', path.join(f.dir, words + '.jsonl')], { env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -1303,9 +1428,9 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
 
   const calls = fs.readFileSync(observed, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(calls.length, 4);
-  assert.equal(calls[0].model, gptScoutModel);
+  assert.equal(calls[0].model, 'gpt-fixture-latest');
   assert.match(calls[0].input, /Найди связанную реализацию\./);
-  assert.equal(calls[1].model, gptStageModel);
+  assert.equal(calls[1].model, 'gpt-fixture-latest');
 });
 
 test('MONO-1081 regression (Astra #758 round 2 item 2): GPT scout and stage redact provider and secret env tokens from journals', t => {
@@ -1334,7 +1459,8 @@ test('MONO-1081 regression (Astra #758 round 2 item 2): GPT scout and stage reda
   fs.chmodSync(f.write('bin/codex', `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const args = process.argv.slice(2);
-const model = args[args.indexOf('--model') + 1];
+const modelIndex = args.indexOf('--model');
+const model = modelIndex >= 0 ? args[modelIndex + 1] : 'gpt-fixture-latest';
 const effort = JSON.parse(args.find(arg => arg.startsWith('model_reasoning_effort=')).split('=')[1]);
 const session = crypto.randomUUID(), turn = 'turn-1';
 const leaked = ${JSON.stringify(leakedValues)}.flatMap(v => [v, Buffer.from(v).toString('base64'), encodeURIComponent(v)]).join(' ');
@@ -1474,7 +1600,7 @@ const ok = result => { assert.equal(result.status, 0, result.stderr); return JSO
 
 test('MONO-1223: outside the Workbench a stage asks, gets the answer in the same session and keeps its model, folder and pack', async t => {
   const gpt = defaults.roles['stage-research'].gpt.model;
-  for (const [engine, model, effort, worked] of [['codex', gpt, 'low', [gpt, 'low']], ['claude', other, 'max', [other, 'max']],
+  for (const [engine, model, effort, worked] of [['codex', gpt, 'low', ['gpt-fixture-latest', 'low']], ['claude', other, 'max', [other, 'max']],
     ['antigravity', 'gemini-4-neon', 'low', ['gemini-4-neon', 'low']]]) await t.test(engine, t => {
     const f = stageFixture(t);
     const asked = ok(f.run(f.first({ engine, model, effort })));
@@ -1486,7 +1612,7 @@ test('MONO-1223: outside the Workbench a stage asks, gets the answer in the same
     f.first({ engine: 'claude', model: 'sonnet' });
     const answer = '  До пятницы.\nИ «без» пересказа\n';
     const done = ok(f.reply(asked.session, answer, { cwd: f.dir, env: { ...f.env, MONO_BOUND_PACK_ROOT: f.dir } }));
-    assert.deepEqual([done.session, done.result, done.model, done.effort], [asked.session, 'Записал: ' + answer, model, effort]);
+    assert.deepEqual([done.session, done.result, done.model, done.effort], [asked.session, 'Записал: ' + answer, ...worked]);
     const [one, two] = f.calls();
     assert.deepEqual([two.resumed, two.input, two.cwd, two.pack], [asked.session, answer, f.cwd, root.replace(/\/$/, '')]);
     assert.deepEqual([one.cwd, one.pack, one.resumed], [two.cwd, two.pack, null]);
@@ -1501,7 +1627,7 @@ test('MONO-1223: outside the Workbench a stage asks, gets the answer in the same
     const next = f.calls()[2];
     assert.deepEqual([next.resumed, next.pack], [asked.session, '/older-pack']);
     assert.ok(next.input.includes(`«Требования»`) && next.input.includes('/older-pack/skills/discovery/SKILL.md'));
-    assert.match(f.run(['--resume', asked.session, ...f.first({ engine, model: { codex: 'gpt-other', claude: 'sonnet', antigravity: 'gemini-other' }[engine] })]).stderr, /откройте этап без --resume/);
+    assert.match(f.run(['--resume', asked.session, ...f.first({ engine, model: { codex: 'gpt-other', claude: 'opus', antigravity: 'gemini-other' }[engine] })]).stderr, /откройте этап без --resume/);
     assert.match(f.reply('another-id', 'да').stderr, /другая сессия/);
     assert.equal(f.calls().length, 3);
   });
@@ -1524,9 +1650,8 @@ test('MONO-1223: an unreadable model is not confirmed, and a stopped or failed s
   }
   const { session } = await f.interrupt('hang', 'SIGTERM', choice);
   assert.match(f.run(choice).stderr, new RegExp(`уже начат, продолжение: --resume ${session}`), 'a started stage is not lost to a second launch');
-  const { model } = defaults.roles['stage-research'].gpt;
   const resumed = ok(f.reply(session, 'Продолжай'));
-  assert.deepEqual([resumed.session, resumed.result, resumed.model], [session, 'Записал: Продолжай', model], 'the unfinished turn is not this one');
+  assert.deepEqual([resumed.session, resumed.result, resumed.model], [session, 'Записал: Продолжай', 'gpt-fixture-latest'], 'the unfinished turn is not this one');
 
   for (const engine of ['codex', 'claude']) {
     const quiet = stageFixture(t);
@@ -1643,7 +1768,8 @@ test('MONO-1225: a scout and the idea helper answer from any chat on the chosen 
           continue;
         }
         const done = ok(f.run('scout', role, choice, { host, where })), call = f.calls().at(-1);
-        assert.deepEqual([call.engine, done.result, done.model, done.effort], [engine === 'antigravity' ? 'agy' : engine, 'Какой срок?', choice.model, 'low']);
+        const expectedModel = choice.model === 'gpt-latest' ? 'gpt-fixture-latest' : choice.model;
+        assert.deepEqual([call.engine, done.result, done.model, done.effort], [engine === 'antigravity' ? 'agy' : engine, 'Какой срок?', expectedModel, 'low']);
         assert.match(call.input, /Где задан срок\?/);
         if (role === 'scout') assert.ok(call.input.includes(fs.readFileSync(path.join(root, 'agents/code-scout.md'), 'utf8').split('---\n')[2].trim()));
       }
@@ -1663,7 +1789,8 @@ test('MONO-1225: the second voice gives its verdict by schema on every program, 
     const f = helperFixture(t), blocked = f.run('second-voice', 'second-voice', choice, { host });
     assert.equal(blocked.status, 1, blocked.stderr);
     const { verdict, conclusion, model, recordNote } = JSON.parse(blocked.stdout);
-    assert.deepEqual([verdict, conclusion, model, recordNote], ['block', 'Нет срока, ключ [REDACTED]', choice.model, engine === 'codex' ? 'противовес той же семьи' : undefined]);
+    const expectedModel = choice.model === 'gpt-latest' ? 'gpt-fixture-latest' : choice.model;
+    assert.deepEqual([verdict, conclusion, model, recordNote], ['block', 'Нет срока, ключ [REDACTED]', expectedModel, engine === 'codex' ? 'противовес той же семьи' : undefined]);
     assert.doesNotMatch(blocked.stderr + fs.readFileSync(blocked.log, 'utf8'), /lin_api_/);
     f.write('mode', 'off-schema');
     const off = f.run('second-voice', 'second-voice', choice, { host });
@@ -1934,4 +2061,142 @@ test('MONO-1449: latest-default pack runs stageSession, askOnce, stageModel, and
     '--config', agyQaCfg, '--family', 'antigravity', '--model', 'gemini-fixture-next-low', '--effort', 'high'), /исходный запуск записан/);
   assert.deepEqual(checkOwnerQaSession({ file: agyQaCfg, family: 'antigravity', model: 'gemini-fixture-next', launch: { family: 'antigravity', model: 'gemini-fixture-next', effort: 'high' } }),
     { model: 'gemini-fixture-next', effort: 'high', modelConfirmed: false });
+});
+
+test('MONO-1445 r2: stage --log, verifyAgentModel, and checkOwnerQaSession verify fused gemini-latest-low/high via baseModel and reject wrong family or effort', t => {
+  const f = stageFixture(t);
+  for (const [fusedModel, expectedEffort] of [['gemini-latest-low', 'low'], ['gemini-latest-high', 'high']]) {
+    const cfg = f.write(`product/agy-${expectedEffort}.json`, config({ 'stage-research': { engine: 'antigravity', model: fusedModel } }));
+    const run = (tag, mode) => {
+      f.write('mode', mode);
+      return spawnSync(process.execPath, ['--import', terminal, launcher, 'stage', '--role', 'stage-research', ...openStage,
+        '--config', cfg, '--log', path.join(f.dir, `agy-${expectedEffort}-${tag}.jsonl`)], { cwd: f.cwd, env: f.env, encoding: 'utf8' });
+    };
+    const passed = ok(run('ok', ''));
+    assert.deepEqual([passed.model, passed.effort], ['gemini-fixture-latest', expectedEffort]);
+    assert.equal(f.calls().at(-1).args.includes('--model'), false, `${fusedModel} must omit --model`);
+    assert.match(run('bad-family', 'other-family').stderr, /ответила другая модель/);
+    assert.match(run('bad-effort', 'wrong-effort').stderr, /усилие не совпадает/);
+
+    // verifyAgentModel with fused gemini-latest-<effort> (accepts concrete Gemini models like gemini-4-neon-low).
+    for (const observedBase of ['gemini-fixture-latest', 'gemini-4-neon']) {
+      assert.deepEqual(
+        verifyAgentModel([{ type: 'PLANNER_RESPONSE', model: `${observedBase}-${expectedEffort}` }], { role: 'scout', engine: 'antigravity', model: fusedModel, effort: expectedEffort }),
+        { model: observedBase, effort: expectedEffort },
+      );
+    }
+    assert.throws(() => verifyAgentModel([{ type: 'PLANNER_RESPONSE', model: `claude-fixture-${expectedEffort}` }], { role: 'scout', engine: 'antigravity', model: fusedModel, effort: expectedEffort }), /не подтвердил модель/);
+    assert.throws(() => verifyAgentModel([{ type: 'PLANNER_RESPONSE', model: 'gemini-fixture-latest-max' }], { role: 'scout', engine: 'antigravity', model: fusedModel, effort: expectedEffort }), /усилие не совпадает/);
+
+    // checkOwnerQaSession with fused gemini-latest-<effort> (fresh pass and launch resume, including concrete gemini-4-neon-low).
+    const qaCfg = f.write(`product/qa-agy-${expectedEffort}.json`, config({ qa: { engine: 'antigravity', model: fusedModel } }));
+    for (const observedBase of ['gemini-fixture-latest', 'gemini-4-neon']) {
+      assert.deepEqual(
+        checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: `${observedBase}-${expectedEffort}` }),
+        { model: observedBase, effort: expectedEffort },
+      );
+      assert.deepEqual(
+        checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: `${observedBase}-${expectedEffort}`, launch: { family: 'antigravity', model: fusedModel, effort: expectedEffort } }),
+        { model: fusedModel, effort: expectedEffort },
+      );
+    }
+    assert.throws(() => checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: `claude-fixture-${expectedEffort}` }), /модель сессии не совпадает/);
+    assert.throws(() => checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: 'gemini-fixture-latest-max' }), /усилие сессии не совпадает/);
+    assert.throws(() => checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: `claude-fixture-${expectedEffort}`, launch: { family: 'antigravity', model: fusedModel, effort: expectedEffort } }), /исходный запуск записан/);
+    assert.throws(() => checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: 'gemini-fixture-latest-max', launch: { family: 'antigravity', model: fusedModel, effort: expectedEffort } }), /исходный запуск записан/);
+  }
+  // Fused gemini-latest-low on an existing project splits from Claude in Antigravity and stays on Gemini.
+  const agyProjCfg = f.write('product/agy-proj-fused.json', config({ 'stage-design': { engine: 'antigravity', model: 'gemini-latest-low' } }));
+  const projOpen = { project: 'https://linear.app/fixture/project/one', title: 'Проект', lead: 'owner', openTarget: 'antigravity' };
+  const splitFromClaude = stageSession({ role: 'stage-design', file: agyProjCfg, ...projOpen, openModel: 'claude-opus-fixture' });
+  assert.deepEqual([splitFromClaude.spawnAgent.target, splitFromClaude.spawnAgent.effort], ['antigravity', 'low']);
+  assert.equal(Object.hasOwn(splitFromClaude.spawnAgent, 'model'), false);
+  assert.equal(stageSession({ role: 'stage-design', file: agyProjCfg, ...projOpen, openModel: 'gemini-4-neon' }).spawnAgent, null);
+  assert.equal(stageSession({ role: 'stage-design', file: agyProjCfg, ...projOpen, openModel: 'gemini-latest-high' }).spawnAgent, null);
+});
+
+test('MONO-1450: full Claude pins use claude-cli, Antigravity stageSession checks open family, and stage --resume keeps pre-upgrade sessions', async t => {
+  const fullOpus = ['claude', 'opus', '5', '5'].join('-');
+  const legacyGpt = ['gpt', '6.3', 'astra'].join('-');
+  const otherGpt = ['gpt', '6.2', 'sol'].join('-');
+  const legacyGemini = ['gemini', '4', 'neon'].join('-');
+
+  // 1. Full Claude pin runs via claude-cli (with effort + resume) for stage-design and qa from both product config and personal profile.
+  await t.test('full Claude pin runs stage-design via claude-cli with effort and resume', t => {
+    const f = stageFixture(t);
+    const first = ok(f.run(f.first({ engine: 'claude', model: fullOpus, effort: 'max' }, 'stage-design')));
+    assert.deepEqual([first.requestedModel, first.requestedEffort, first.model, first.effort], [fullOpus, 'max', fullOpus, 'max']);
+    const resumed = ok(f.reply(first.session, 'Согласовано'));
+    assert.deepEqual([resumed.session, resumed.model, resumed.effort], [first.session, fullOpus, 'max']);
+    const [one, two] = f.calls();
+    assert.ok(one.args.includes('--model') && one.args[one.args.indexOf('--model') + 1] === fullOpus);
+    assert.ok(one.args.includes('--effort') && one.args[one.args.indexOf('--effort') + 1] === 'max');
+    assert.equal(two.resumed, first.session);
+  });
+
+  // 2. Workbench stageSession checks open model family inside Antigravity (both directions).
+  await t.test('Antigravity stageSession splits across Claude and Gemini families', t => {
+    const f = workspace(t);
+    const open = { project: 'https://linear.app/fixture/project/one', title: 'Проект', lead: 'owner' };
+    const run = (entry, openTarget, openModel) => stageSession({
+      role: 'stage-design', ...open, openTarget, openModel,
+      file: f.write(CONFIG_FILE, config({ 'stage-design': entry })),
+    });
+    // Gemini latest on Antigravity opens a new session when open Antigravity session runs Claude, stays on Gemini.
+    const geminiOnClaude = run({ engine: 'antigravity', effort: 'high' }, 'antigravity', fullOpus);
+    assert.ok(geminiOnClaude.spawnAgent, 'Gemini stage must not stay on open Claude session in Antigravity');
+    assert.equal(geminiOnClaude.spawnAgent.target, 'antigravity');
+    assert.equal(geminiOnClaude.spawnAgent.model, undefined);
+    assert.equal(run({ engine: 'antigravity', effort: 'high' }, 'antigravity', legacyGemini).spawnAgent, null);
+    assert.equal(run({ engine: 'antigravity', effort: 'high' }, 'antigravity', 'gemini-helium').spawnAgent, null);
+
+    // Reverse: manual Claude pin on Antigravity opens a new session when open Antigravity session runs Gemini, stays on matching Claude.
+    const claudeOnGemini = run({ engine: 'antigravity', model: fullOpus, effort: 'high' }, 'antigravity', legacyGemini);
+    assert.ok(claudeOnGemini.spawnAgent, 'Claude stage in Antigravity must not stay on open Gemini session');
+    assert.equal(claudeOnGemini.spawnAgent.target, 'antigravity');
+    assert.equal(claudeOnGemini.spawnAgent.model, fullOpus);
+    assert.equal(run({ engine: 'antigravity', model: fullOpus, effort: 'high' }, 'antigravity', 'gemini-helium').spawnAgent?.model, fullOpus);
+    assert.equal(run({ engine: 'antigravity', model: fullOpus, effort: 'high' }, 'antigravity', `${fullOpus}-high`).spawnAgent, null);
+  });
+
+  // 3. stage --resume with next role continues pre-upgrade sessions (old concrete -> latest/live same family/line),
+  //    and still refuses different program, family, Claude line, or explicit different manual pin.
+  await t.test('stage --resume continues pre-upgrade sessions and refuses real route changes', async t => {
+    for (const [label, initial, nextEntry, refuseEntries] of [
+      ['codex legacy -> gpt-latest', { engine: 'codex', model: legacyGpt, effort: 'low' }, { engine: 'codex', effort: 'high' },
+        [{ engine: 'codex', model: otherGpt, effort: 'low' }, { engine: 'claude', model: 'opus', effort: 'low' }, null]],
+      ['antigravity legacy -> gemini-latest', { engine: 'antigravity', model: legacyGemini, effort: 'low' }, { engine: 'antigravity', effort: 'high' },
+        [{ engine: 'antigravity', model: fullOpus, effort: 'low' }, { engine: 'claude', model: 'opus', effort: 'low' }]],
+      ['claude opus legacy -> default opus', { engine: 'claude', model: fullOpus, effort: 'low' }, null,
+        [{ engine: 'claude', model: 'sonnet', effort: 'low' }, { engine: 'antigravity', model: fullOpus, effort: 'low' }]],
+    ]) await t.test(label, t => {
+      const f = stageFixture(t);
+      const started = ok(f.run(f.first(initial, 'stage-research')));
+      assert.deepEqual([started.requestedModel, started.requestedEffort], [initial.model, 'low']);
+
+      const continued = ok(f.run(['--resume', started.session, ...f.first(nextEntry, 'stage-discovery')]));
+      assert.deepEqual([continued.session, continued.requestedModel, continued.requestedEffort], [started.session, initial.model, 'low']);
+      const call = f.calls().at(-1);
+      assert.equal(call.resumed, started.session);
+      assert.ok(call.input.includes('«Требования»'));
+
+      for (const bad of refuseEntries) {
+        const res = f.run(['--resume', started.session, ...f.first(bad, 'stage-tech-evaluation')]);
+        assert.equal(res.status, 1, `expected refusal for ${JSON.stringify(bad)}`);
+        assert.match(res.stderr, /откройте этап без --resume/);
+      }
+    });
+
+    // Explicit manual pin after latest/live, and Antigravity Claude -> Gemini latest, must also refuse.
+    const f = workspace(t);
+    const base = { role: 'stage-discovery', project: 'https://linear.app/fixture/project/one', title: 'Проект', lead: 'owner',
+      openTarget: 'claude', openModel: 'opus', log: path.join(f.dir, 's.jsonl'), resume: 'sess-1' };
+    const nextCfg = entry => f.write(CONFIG_FILE, config({ 'stage-discovery': entry }));
+    assert.throws(() => stageSession({ ...base, file: nextCfg({ engine: 'antigravity', effort: 'high' }),
+      running: { engine: 'antigravity', model: fullOpus, effort: 'high' } }), /откройте этап без --resume/);
+    assert.throws(() => stageSession({ ...base, file: nextCfg({ engine: 'codex', model: legacyGpt, effort: 'low' }),
+      running: { engine: 'codex', model: 'gpt-latest', effort: 'low' } }), /откройте этап без --resume/);
+    assert.throws(() => stageSession({ ...base, file: nextCfg({ engine: 'claude', model: fullOpus, effort: 'low' }),
+      running: { engine: 'claude', model: 'opus', effort: 'low' } }), /откройте этап без --resume/);
+  });
 });

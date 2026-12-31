@@ -553,7 +553,7 @@ test("managed Claude launch and resume use pinned identity, inherit host setting
 test("Claude startup refuses missing identity, response, wrong session, and CLI startup errors with retained attempts", async t => {
   for (const [mode, reason] of [
     ["wrong-session", /session/], ["no-identity", /identity/], ["no-response", /response/],
-    ["login-error", /response failed/], ["model-error", /model-unavailable: worker-claude \(claude-[^)]+\): the CLI refused/],
+    ["login-error", /response failed/], ["model-error", /model-unavailable: worker-claude \((?:opus|claude-[^)]+)\): the CLI refused/],
     ["late-response", /response/],
   ]) await t.test(mode, () => fixture(async ({ start, registry, root }) => {
     await assert.rejects(start(mode), reason);
@@ -829,7 +829,9 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
         assert.equal(JSON.parse(fs.readFileSync(path.join(root, "attempts.json"), "utf8"))[issue], 1);
         assert.deepEqual(fs.readFileSync(entry.log, "utf8").trim().split("\n").map(line => JSON.parse(line).type), ["mono.launch"]);
         const { task, ...params } = spawnAgent;
-        assert.deepEqual(params, { relation: "child", worktree: "shared", target: visible, model: scenario.model ?? entry.model,
+        const expectedModel = scenario.model ?? entry.model;
+        assert.deepEqual(params, { relation: "child", worktree: "shared", target: visible,
+          ...(expectedModel === "gpt-latest" || expectedModel === "gemini-latest" ? {} : { model: expectedModel }),
           effort: entry.effort, name: `${issue} · ${title}`.slice(0, 64).trim() });
         assert.match(task.split("\n")[0], new RegExp(`«${issue} · ${title}».*rename_session`));
         for (const part of [dispatchFile, entry.worktree, "mono:delivery"]) assert.ok(task.includes(part), part);
@@ -843,7 +845,7 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
         if (scenario.name === "MONO-1215 visible Claude") {
           fs.rmSync(profiles, { force: true });
           const { entry: next, output } = switchEngine({ issue, dispatch, flags: ["--visible-session", title], exhausted: "claude", transport: "codex-cli" });
-          assert.deepEqual([output.spawnAgent.target, output.spawnAgent.model], ["codex", next.model]);
+          assert.deepEqual([output.spawnAgent.target, output.spawnAgent.model], ["codex", next.model === "gpt-latest" ? undefined : next.model]);
           assert.deepEqual(next.modelRoutes.personalRoles, { "worker-default": { engine: "codex" }, "code-review": { engine: "antigravity" }, qa: { engine: "codex" } });
           assert.equal(next.modelRoutes.roles["code-review"].engine, "antigravity");
         }

@@ -431,14 +431,14 @@ test("config validation, route resolution, transport selection, and conflict det
   assert.equal(workerTransportName(transportOnly, "worker-default"), "agy-cli");
   assert.equal(workerTransportConflict(transportOnly, "worker-default"), null);
   const defaultAgy = resolveWorkerRole("worker-default", transportOnly, "agy-cli");
-  assert.deepEqual([defaultAgy.engine, defaultAgy.model, defaultAgy.effort], ["antigravity", "gemini-4-neon", "high"]);
+  assert.deepEqual([defaultAgy.engine, defaultAgy.model, defaultAgy.effort], ["antigravity", "gemini-latest", "high"]);
   const complexAgy = resolveWorkerRole("worker-complex", transportOnly, "agy-cli");
-  assert.deepEqual([complexAgy.engine, complexAgy.model, complexAgy.effort], ["antigravity", "gemini-4-neon", "xhigh"]);
+  assert.deepEqual([complexAgy.engine, complexAgy.model, complexAgy.effort], ["antigravity", "gemini-latest", "xhigh"]);
   const reviewUnchanged = resolveRole("code-review", transportOnly);
   assert.equal(reviewUnchanged.engine, "claude");
 
   // MONO-1222: code-review runs on antigravity too.
-  assert.equal(validateModels({ models: { roles: { "code-review": { engine: "antigravity" } } } }, { reviewerRole: "code-review" })["code-review"].model, "gemini-4-neon");
+  assert.equal(validateModels({ models: { roles: { "code-review": { engine: "antigravity" } } } }, { reviewerRole: "code-review" })["code-review"].model, "gemini-latest");
 
   // Conflict detection in both directions.
   const conflictAgyVsCodex = {

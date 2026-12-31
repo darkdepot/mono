@@ -1,7 +1,7 @@
 ---
 name: issue
 description: Готовит самостоятельную задачу без проекта по mono:issue и записывает решения в Linear.
-model: claude-opus-5-5
+model: opus
 effort: high
 ---
 

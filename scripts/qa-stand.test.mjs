@@ -106,8 +106,13 @@ test('the build starts its own worker from the ready task and the attempt is ret
   assert.ok(fs.existsSync(launched), started.stdout + started.stderr);
   const { cwd, args } = JSON.parse(fs.readFileSync(launched, 'utf8').split('\n')[0]);
   assert.equal(cwd, path.join(f.stand, 'mono/.worktrees', KEY));
-  const { model } = JSON.parse(fs.readFileSync(path.join(pack, 'scripts/settings-defaults.json'), 'utf8')).models.roles['worker-default'].gpt;
-  assert.ok(args.includes(`model="${model}"`), args.join(' '));
+  const { model, effort } = JSON.parse(fs.readFileSync(path.join(pack, 'scripts/settings-defaults.json'), 'utf8')).models.roles['worker-default'].gpt;
+  if (model === 'gpt-latest') {
+    assert.equal(args.some(arg => arg.startsWith('model=')), false, args.join(' '));
+    assert.ok(args.includes(`model_reasoning_effort="${effort}"`), args.join(' '));
+  } else {
+    assert.ok(args.includes(`model="${model}"`), args.join(' '));
+  }
   const result = await down({ stand: f.stand });
   assert.deepEqual([result.leftovers, result.removed, result.alive], [[], true, 0]);
 });

@@ -1,7 +1,7 @@
 ---
 name: discovery
 description: Вырабатывает продуктовое решение по mono:discovery и записывает утверждённый PRD в Linear.
-model: claude-opus-5-5
+model: opus
 effort: high
 ---
 
