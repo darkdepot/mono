@@ -2,8 +2,8 @@ import { codexCli } from "./transports/codex-cli.mjs";
 import { claudeCli } from "./transports/claude-cli.mjs";
 import { agyCli, resolveAgyModel } from "./transports/agy-cli.mjs";
 import { readJsonLines } from "./transports/journal.mjs";
-import { TRANSPORT_ENGINES } from "./settings.mjs";
-import { layPersonalRoles, resolveRole, resolveWorkerRole, REVIEW_ROUND_ROLES, workerTransportConflict, workerTransportName } from "./runtime.mjs";
+import { packDefaults, roleRoute, TRANSPORT_ENGINES } from "./settings.mjs";
+import { layPersonalRoles, modelFamily, resolveRole, resolveWorkerRole, REVIEW_ROUND_ROLES, workerTransportConflict, workerTransportName } from "./runtime.mjs";
 import { attemptPersonalRoles } from "./model-profiles.mjs";
 import { modelMismatch } from "./login-preflight.mjs";
 
@@ -68,6 +68,49 @@ export function sessionModel(engine, model, effort) {
 export function namedModelEffort(route, explicitEffort) {
   return route?.engine === "antigravity" && explicitEffort === undefined
     ? sessionModel(route.engine, route.model).effort : null;
+}
+
+// Single route selector for quarantined web-scout, shared by agent-launch and settings-show (including --to).
+export function resolveWebScoutRoute(config, profileSources = {}, { packRoot } = {}) {
+  const defaults = packDefaults(packRoot).models;
+  const webDefault = defaults.roles.scout.web ?? defaults.roles.scout.claude;
+  const override = config?.models?.roles?.scout ?? {};
+  let configured = roleRoute("scout", config, { host: "claude-code", packRoot });
+  const named = namedModelEffort(configured, override.effort);
+  if (named) configured = { ...configured, effort: named };
+  if (configured.engine === "claude" && modelFamily(configured, packRoot) === "claude") {
+    const alias = typeof override.model === "string" && Object.hasOwn(defaults.aliases, override.model) ? override.model : null;
+    const explicitModel = profileSources.model === "pack" ? false : override.model !== undefined && alias === null;
+    const route = explicitModel
+      ? configured
+      : { ...configured, model: webDefault.model, effort: override.effort !== undefined ? configured.effort : webDefault.effort };
+    const sources = {
+      engine: profileSources.engine ?? (override.engine !== undefined || override.transport !== undefined || alias !== null ? "product" : "pack"),
+      model: explicitModel ? (profileSources.model ?? "product") : "pack",
+      effort: override.effort !== undefined ? (profileSources.effort ?? "product") : "pack",
+      provider: override.provider !== undefined ? (profileSources.provider ?? "product") : "pack",
+    };
+    const values = {
+      family: override.transport ?? override.engine ?? alias ?? null,
+      model: explicitModel ? override.model : alias,
+      effort: override.effort ?? null,
+      provider: override.provider ?? null,
+    };
+    return { route, sources, standard: webDefault.model, alias, values, modelFallback: null };
+  }
+  const fallbackBase = roleRoute("scout", {}, { host: "claude-code", packRoot });
+  return {
+    route: { ...fallbackBase, model: webDefault.model, effort: webDefault.effort },
+    sources: { engine: "pack", model: "pack", effort: "pack", provider: "pack" },
+    standard: webDefault.model,
+    alias: null,
+    values: { family: null, model: null, effort: null, provider: null },
+    modelFallback: {
+      requestedModel: configured.model,
+      requestedEffort: configured.effort,
+      reason: "карантин web-scout работает только в Claude",
+    },
+  };
 }
 export const sessionName = text => [...text].slice(0, 64).join("").trim();
 // The ready parameters of the Workbench spawn_agent tool. The orchestrator calls it; scripts never do.
