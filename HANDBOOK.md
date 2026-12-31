@@ -84,8 +84,10 @@ Handoff идёт дальше с одной строкой причины про
 Все роли Mono (6 этапов `mono:idea`, `mono:research`, `mono:discovery`, `mono:design`,
 `mono:tech-evaluation`, `mono:handoff`, самостоятельная `mono:issue`, тестировщик `mono:qa`
 и разведчики `mono:{linear,code,web}-scout`) лежат общим набором в `agents/` плагина
-и наследуют штатные инструменты сессии без списков `tools`/`disallowedTools` и без
-генерации файлов в `~/.claude*/agents/`. Продукт, конфиг и корень пакета передаются
+без генерации файлов в `~/.claude*/agents/`; все роли, кроме карантинного `web-scout`
+(в `agents/web-scout.md` закреплены `tools: WebSearch, WebFetch` и `disallowedTools`,
+а запуск идёт только через карантинный `claude-cli`), наследуют штатные инструменты
+сессии без списков `tools`/`disallowedTools`. Продукт, конфиг и корень пакета передаются
 в задании запуска. Перед запуском `agent-launch.mjs check` сверяет маршрут без
 предварительного опроса входа или каталога моделей.
 В Workbench этап на другой программе или модели идёт отдельной видимой сессией: `agent-launch.mjs stage`
@@ -723,7 +725,7 @@ All 15 pack skills (`scripts/russian-stages.mjs`), `references/owner-dialog.md`,
 Linear templates/examples are written in Russian; machine tokens
 (commands, paths, keys and codes) stay English. Idea and Research use `scout`, resolved by
 `agent-launch.mjs check` for `claude-code`, `codex` or `antigravity`. `models.roles.scout` overrides
-the host default from the [roles table](references/model-policy.md#roles); quarantined `web-scout` (`--kind web`) defaults on every host to `models.roles.scout.web` (`opus` / `high` in Claude) unless the owner explicitly picks a Claude model or effort for `scout`, while `code-scout` and `linear-scout` keep the lighter host default.
+the host default from the [roles table](references/model-policy.md#roles); quarantined `web-scout` (`--kind web`) defaults on every host to the internal pack default `models.roles.scout.web` (`opus` / `high` in Claude; not a product config field — overrides go in `models.roles.scout`) unless the owner explicitly picks a Claude model or effort for `scout`, while `code-scout` and `linear-scout` keep the lighter host default.
 The `idea-helper` role is retained for now; removal is a separate task after 0.34.0.
 
 Idea reads its own `references/` beside the skill; `<корень>/` resolves to the
@@ -856,9 +858,11 @@ JSON с машинным кодом. Скрипт не обращается в L
 
 `agent-launch.mjs check --role scout` проверяет перед вызовом маршрут и усилие
 [role:scout](references/model-policy.md#roles) из настроек продукта без предварительного
-опроса входа или каталога моделей. Модель программы, в которой открыт чат, идёт встроенным
-помощником; другая программа (Claude Code, Codex или Antigravity), а в чате Antigravity любая,
-запускается одним процессом с одним ответом, в том числе в Workbench. Так же работает `idea-helper`.
+опроса входа или каталога моделей. Для внутренних разведчиков (`code`, `linear`) и `idea-helper`
+модель программы, в которой открыт чат, идёт встроенным помощником, а другая программа
+(Claude Code, Codex или Antigravity) и в чате Antigravity любая запускаются одним процессом
+с одним ответом, в том числе в Workbench; `web-scout` (`--kind web`) на любом хосте всегда
+идёт карантинным процессом `claude-cli` (по внутреннему значению пакета `models.roles.scout.web`, `opus` / `high`; не поле настроек продукта, переопределение идёт через `models.roles.scout`).
 Модель и усилие берутся из журнала программы; чего там нет, названо неподтверждённым,
 а расхождение с настройкой останавливает вызов.
 [Порядок вызова](references/scout-launch.md) описывает запуск помощника,
@@ -2675,7 +2679,7 @@ The default `work` build maps 8 shared plugin roles (`mono:idea`, `mono:research
 `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`,
 `mono:qa`; stages use native plugin scouts `mono:linear-scout` and `mono:code-scout`, while
 `web-scout` (`--kind web`) runs on every host through the quarantined `claude-cli`
-command in [references/scout-launch.md](references/scout-launch.md) (defaulting to `models.roles.scout.web`, `opus` / `high`, unless a Claude `models.roles.scout` override is set), never via native `Agent`
+command in [references/scout-launch.md](references/scout-launch.md) (defaulting to the internal pack default `models.roles.scout.web`, `opus` / `high` — not a product config field; overrides go in `models.roles.scout`), never via native `Agent`
 (anonymization and quarantine refusal rules, including the Capy public-docs exception, live in
 `references/scout-launch.md`; Design receives its selected tool in the task prompt; Discovery
 builder is a prompt task, not a separate role; `handoff-check` is removed). No files are written to `~/.claude*/agents`.
@@ -2797,7 +2801,7 @@ and `connectors` keyed by profile, `mode`, `version`, `owners` and `products`.
 The first profile in name order supplies `packRoot`. Each product has a pinned
 `binding` and `profiles` mapping every profile name to its full fingerprint. QA lives
 under the selected product’s own state root even for identical issue keys.
-The parent checks the assigned issue before QA can open a pass. All Mono roles (scouts, stages, QA, and standalone `issue`) live in `agents/*.md` of the plugin, inherit the host's tools directly without Mono `tools` or `disallowedTools` lists, without writing files to `~/.claude*/agents`, and without role-based Linear entity or field allowlists (MONO-1080, MONO-720, MONO-1121); response normalization remains intact. Standalone `mono:issue` (routed via `stage-handoff`) with `target='{"create":true,"projectId":null}'` confirms the registered team, creates at most one projectless Issue in that team, reads it back by returned UUID, may finish its own stage comments/record on that Issue in the same session, and returns the key and UUID (also surfaced by `workbench.mjs after` under `created`) so the operator can register the UUID in `targets.standaloneIssueIds` before Delivery (`dispatch.mjs`) or any other role admits the Issue. Follow the
+The parent checks the assigned issue before QA can open a pass. All Mono roles (scouts, stages, QA, and standalone `issue`) live in `agents/*.md` of the plugin without writing files to `~/.claude*/agents` and without role-based Linear entity or field allowlists (MONO-1080, MONO-720, MONO-1121); every role except quarantined `web-scout` (which pins `tools: WebSearch, WebFetch` and `disallowedTools` in `agents/web-scout.md` and runs only via quarantined `claude-cli`) inherits the host's tools directly without Mono `tools` or `disallowedTools` lists; response normalization remains intact. Standalone `mono:issue` (routed via `stage-handoff`) with `target='{"create":true,"projectId":null}'` confirms the registered team, creates at most one projectless Issue in that team, reads it back by returned UUID, may finish its own stage comments/record on that Issue in the same session, and returns the key and UUID (also surfaced by `workbench.mjs after` under `created`) so the operator can register the UUID in `targets.standaloneIssueIds` before Delivery (`dispatch.mjs`) or any other role admits the Issue. Follow the
 [Workbench assignment checks](references/workbench.md#worker-and-qa-assignments)
 for dispatch and state refresh. They bind the snapshot and QA membership
 to the parent's Linear reads. Worker retries and resumes recheck product

@@ -27,7 +27,7 @@ export const QUARANTINE_ENV_ALLOWLIST = Object.freeze([
 
 export function quarantineEnvironment(route, source = process.env, { tmpDir } = {}) {
   const base = environment(route, source);
-  const env = {};
+  const env = { DISABLE_AUTOUPDATER: "1" };
   for (const key of QUARANTINE_ENV_ALLOWLIST) {
     const value = base?.[key];
     if (typeof value === "string" && value !== "") env[key] = value;
