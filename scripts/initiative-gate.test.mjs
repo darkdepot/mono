@@ -307,3 +307,54 @@ test('regression(astra-r7 #3): initiative hash command unwraps RetrieveEntities 
     assert.match(r.stderr, /bad-record/);
   }
 });
+
+test('MONO-1446: single owner approval covers bet and map together across Planned->Active transitions and Заведён updates', () => fixture(({ change, check }) => {
+  const mapDecision = [
+    '## Карта проектов',
+    '',
+    '* К1. Общий график смен на неделю',
+    '  Ценность: сотрудники видят смены и отмечают замены в одном месте.',
+    '  Входит: просмотр недели, отметка замены.',
+    '  Не входит: автоподбор и расчёт часов.',
+    '  Проверяет: открывают ли расписание вместо чата; при провале останавливаемся.',
+    '  Зависимости: нет',
+    '  Приоритет: High',
+    '* К2. Шаблоны повторяющихся смен',
+    '  Ценность: менеджер собирает неделю за минуту.',
+    '  Зависимости: К1',
+    '  Приоритет: Medium',
+  ].join('\n');
+  change('decision.json', d => { d.content = mapDecision; });
+  change('comments-1.json', p => {
+    const body = p.comments[0].body.replace(/decision-sha256=[a-f0-9]{64}/, `decision-sha256=${hash(mapDecision)}`);
+    const fenceEnd = body.indexOf('\n```', 4) + 4;
+    p.comments[0].body = 'Инициатива и карта утверждены, ведёт оркестратор, стартует К1.\n\n' +
+      'Решение владельца: утвердил ставку и карту одним согласием.\n' +
+      'Условия перехода: к К2 после подтверждения привычки в К1; при провале остановка.\n\n' +
+      '>>> **Для агента**\n' + body.slice(0, fenceEnd) + '\n>>>';
+  });
+  for (const status of ['Proposed', 'Planned', 'Active', 'Completed']) {
+    change('initiative.json', d => { d.status = status; });
+    check('pass');
+  }
+  change('decision.json', d => {
+    d.content = d.content.replace('  Приоритет: High', '  Приоритет: High\n  Заведён: P-DEMO-1');
+  });
+  check('pass');
+  change('decision.json', d => {
+    d.content = d.content.replace('  Не входит: автоподбор и расчёт часов.', '  Не входит: только автоподбор.');
+  });
+  check('stale-decision');
+}));
+
+test('MONO-1446: legacy two-consent initiatives remain valid when the newer map approval matches current bodies', () => fixture(({ change, check }) => {
+  change('comments-1.json', p => {
+    const first = structuredClone(p.comments[0]);
+    first.id = 'legacy-first-brief-only';
+    first.createdAt = '2026-10-20T00:00:00Z';
+    first.updatedAt = '2026-10-20T00:00:00Z';
+    first.body = first.body.replace(/decision-sha256=[a-f0-9]{64}/, `decision-sha256=${hash('## План\n\nБез карты.')}`);
+    p.comments.push(first);
+  });
+  assert.equal(check('pass').recordId, 'c6879994-01d9-45f1-891d-08f17eeea6ee');
+}));

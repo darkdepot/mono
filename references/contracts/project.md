@@ -13,8 +13,15 @@ single source for presentation shape.
 
 Use this contract for Linear Project mutations. Owner intake routes one
 projectless PR to `mono:issue`, an idea for one Project to `mono:idea`, and an idea
-for several Projects to `mono:initiative`. Map Projects in Idea enter `mono:idea`
-like other Idea Projects; Initiative approval does not start them.
+for several Projects to `mono:initiative`. Under one-consent Initiative approval,
+the first map Project (К1) receives its approved Idea description and
+`mono-idea: approved` record right away without a second `mono:idea` round
+(starting under `consent=start` when the orchestrator leads, or waiting for the
+owner's word under `consent=defer` when the owner leads); remaining map Projects
+stay in Idea without starting, never start all at once, and advance one by one
+after prior Project facts confirm the bet (legacy two-consent initiatives and
+unstarted map Projects remain valid and enter `mono:idea` as before; non-initiative
+Projects are unchanged).
 One owner consent on Idea (`mono-idea: approved ... consent=start`, or a legacy
 `mono-idea: approved` record without `consent=start`) authorizes the Project
 through Research, Discovery, needed Design and Tech Evaluation, Handoff, Ready,
@@ -61,11 +68,11 @@ In Idea, structure the body in five second-level sections: `Что`, `Зачем
 (detailed requirements and acceptance stay in the PRD; Handoff leaves the
 approved body unchanged). Agent questions, when present, stay outside the
 description and snapshot in the approval comment (`**До начала работы выясню:** …`).
-Exception: a map Project created by `mono:initiative` stays in Idea before its
-own Idea stage with no Brief and a body consisting of its initiative link, item
-number and value, plus a «Зависит от» line when dependencies exist. Legacy
-Projects with three sections (`Что`, `Зачем`, `Образ результата`) and snapshot
-`Неизвестные` remain valid without rewriting.
+Exception: a deferred map Project (К2+ or a legacy unstarted map Project) created
+by `mono:initiative` stays in Idea before its own Idea stage with no Brief and a
+body consisting of its initiative link, item number and value, plus a «Зависит от»
+line when dependencies exist. Legacy Projects with three sections (`Что`, `Зачем`,
+`Образ результата`) and snapshot `Неизвестные` remain valid without rewriting.
 
 ## PC-006 — No workflow dashboard
 
@@ -114,8 +121,10 @@ PC-005); PRD, Tech Spec, and execution Issues must not exist yet. Create a
 Project Brief (`references/brief.md`)
 only for the full path, when replacing an existing body, or for an initiative
 map item; otherwise a short package omits the Brief
-(`skills/orchestrator/references/stages.md`). A map Project (PC-005)
-stays without a Brief until its own Idea stage. Before replacing any body,
+(`skills/orchestrator/references/stages.md`). A deferred map Project (PC-005)
+stays without a Brief until its own Idea stage; the first map Project (К1) created
+with its approved Idea body under one-consent Initiative approval may include a
+Brief when rich context exists. Before replacing any body,
 archive the replaced text in the Brief’s «Отброшено» with source and reason,
 verbatim except harsh passages (`references/owner-dialog.md`) paraphrased in
 brackets; read-back compares with that copy, and prior archives stay unchanged.
