@@ -46,7 +46,7 @@ node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$st
 
 ### Модель этапа
 
-Строку «Модель: выбрано ...; работало ...» этап заполняет по журналу своей сессии. Команда возвращает модель и усилие текущего ответа:
+Строку «Модель: выбрано ...; работало ...» этап пишет только последней строкой итогового возврата оркестратору — ни в репликах владельцу, ни в комментарии проекта. Команда возвращает модель и усилие текущего ответа:
 
 ```sh
 node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
@@ -54,8 +54,8 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 
 - Claude: `$log` это `<папка профиля Claude>/projects/*/$CLAUDE_CODE_SESSION_ID.jsonl`.
 - Codex: `$log` это `~/.codex/sessions/**/rollout-*-$CODEX_THREAD_ID.jsonl`.
-- Antigravity: `$log` это `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/brain/$ANTIGRAVITY_CONVERSATION_ID/.system_generated/logs/transcript.jsonl` (вне Workbench также поток `stream-json` с событием `init`: команда сначала читает транскрипт по `conversation_id`, при его отсутствии — `init.model`). Если транскрипт недоступен или модели в нём нет, пиши «выбрано ..., не подтверждено».
-- `null` или нет журнала: пиши «неизвестно». Выбранную модель за фактическую не выдавай, этап из-за этого не останавливай.
+- Antigravity: `$log` это `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/brain/$ANTIGRAVITY_CONVERSATION_ID/.system_generated/logs/transcript.jsonl` (вне Workbench также поток `stream-json` с событием `init`: команда сначала читает транскрипт по `conversation_id`, при его отсутствии — `init.model`). Если модель известна, а усилие `null`, пиши модель, усилие «не подтверждено»; если нет ни модели в транскрипте, ни `init.model` вне Workbench, пиши «выбрано ..., не подтверждено».
+- Для Claude и Codex при `null` или отсутствии журнала пиши «неизвестно». Выбранную модель за фактическую не выдавай, этап из-за этого не останавливай.
 
 ### Worker and QA assignments
 
@@ -81,13 +81,14 @@ QA на Claude, GPT и Antigravity идёт обычной сессией, ко�
    const pack = '<корень>', root = '<root>', issue = '<КЛЮЧ>', scope = '<scope>', file = '<config>'
    const { qaProfile } = await import(`${pack}/scripts/orchestrator/qa.mjs`)
    const { agentRoute } = await import(`${pack}/scripts/agent-launch.mjs`)
+   const { sessionModel } = await import(`${pack}/scripts/worker-transport.mjs`)
    const profile = qaProfile({ root, issue, scope })
-   const { engine, model, effort } = agentRoute({ role: 'qa', host: 'claude-code', file, profile })
-   console.log({ engine, model, effort })
+   const route = agentRoute({ role: 'qa', host: 'claude-code', file, profile })
+   console.log(sessionModel(route.engine, route.model, route.effort))
    JS
    ```
 
-   `engine: codex` это программа Codex, `engine: claude` это Claude, `engine: antigravity` это Antigravity (`sessionModel` отделяет суффикс усилия). Для latest-маршрута (`gpt-latest`, `gemini-latest` или когда `spawnAgent` не задаёт `model`) подставляй `defaultModelId` целевой программы из `list_agent_models`, чтобы на той же программе дочерняя сессия не наследовала модель родителя.
+   `target: codex` это программа Codex, `target: claude` это Claude, `target: antigravity` это Antigravity (`sessionModel` отделяет суффикс усилия и убирает latest-псевдоним из `model`). Если `model` не задан (latest-маршрут), подставляй `defaultModelId` целевой программы из `list_agent_models`, чтобы на той же программе дочерняя сессия не наследовала модель родителя.
 2. **Если не открылась** (модели нет в списке или `spawn_agent` отказал): скажи владельцу роль, модель и причину. В чате Claude запусти QA на Claude [помощником](qa-claude-launch.md). Другого запасного пути нет: модель сам не меняй.
 3. **Запуск**: `spawn_agent` с `relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target` (программа) и `model` (`id`) из списка, `effort` роли. Свою копию продукта QA создаст сама через `qa.mjs copy`. В `task`:
    - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;

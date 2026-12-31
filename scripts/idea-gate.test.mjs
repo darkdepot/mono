@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { IDEA_GATE_DEFAULT_SINCE, ideaFingerprint, checkIdea, latestDesignApproval } from './idea-gate.mjs';
+import { IDEA_GATE_DEFAULT_SINCE, ideaFingerprint, checkIdea, latestApproval, latestDesignApproval, parsePackageStart } from './idea-gate.mjs';
 import { digest } from './runtime.mjs';
 
 const fixture = name => {
@@ -1030,5 +1030,31 @@ test('MONO-1452: checkIdea accepts both short lead (with questions) and legacy l
       approval: { commentId: id, createdAt: comment.createdAt, bodySha256: hash(body), body },
     }, 'pass');
     assert.equal(approved.recordId, id);
+  }
+});
+
+test('MONO-1458: stage record checks accept model line inside agent fold and in legacy visible part', () => {
+  const five = '## Что\n\nОписание\n\n## Зачем\n\nПроблема\n\n## Образ результата\n\nРезультат\n\n## Что входит\n\n* Одно\n\n## Что не входит\n\n* Другое\n';
+  const fp = ideaFingerprint(five, 'ru'), docId = '22222222-2222-4222-8222-222222222222';
+  const modelLine = 'Модель: выбрано opus в claude, усилие high; работало claude-opus-fixture, high';
+  const wrap = (core, where) => where === 'fold'
+    ? `Записано.\n\n>>> **Для агента**\n${modelLine}\n\`\`\`text\n${core}\n\`\`\`\n>>>`
+    : where === 'visible-before'
+      ? `Записано.\n\n${modelLine}\n\n>>> **Для агента**\n\`\`\`text\n${core}\n\`\`\`\n>>>`
+      : `Записано.\n\n>>> **Для агента**\n\`\`\`text\n${core}\n\`\`\`\n>>>\n\n${modelLine}`;
+
+  for (const where of ['fold', 'visible-before', 'visible-after']) {
+    const ideaBody = `\`\`\`mono-idea-snapshot\n${five.trimEnd()}\n\`\`\`\n\n${wrap(`mono-idea: approved project=${projectId} sha256=${fp} consent=start`, where)}`;
+    const project = { id: projectId, createdAt: '2026-12-31T00:00:00Z', status: 'Discovery', body: five, language: 'ru' };
+    const comment = { id: `idea-${where}`, createdAt: '2026-12-31T01:00:00Z', body: ideaBody };
+    expectCode({ mode: 'fresh', since: '2026-10-18', project, records: { complete: true, comments: [comment] } }, 'pass');
+    expectCode({
+      mode: 'approved', since: '2026-10-18', project, records: { complete: true, comments: [comment] },
+      approval: { commentId: comment.id, createdAt: comment.createdAt, bodySha256: hash(ideaBody), body: ideaBody },
+    }, 'pass');
+    const prdBody = wrap(`mono-prd: approved project=${projectId} document=${docId} updatedAt=2026-12-31T01:00:00Z design=not-needed next=handoff by=idea`, where);
+    assert.equal(latestApproval([{ id: 'p', createdAt: '2026-12-31T02:00:00Z', body: prdBody }], 'mono-prd: approved', ['project', 'document', 'updatedAt', 'by'], ['next', 'design', 'idea']).fields.document, docId);
+    const startBody = wrap(`mono-package: start project=${projectId} mode=short issues=1:MONO-1 by=idea idea=${comment.id}\napproval_status=approved`, where);
+    assert.equal(parsePackageStart(startBody)?.by, 'idea');
   }
 });
