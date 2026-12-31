@@ -505,8 +505,7 @@ export function antigravityTranscript(conversationId, env = process.env) {
   try {
     const rootReal = fs.realpathSync(appData);
     const fileReal = fs.realpathSync(file);
-    const rel = path.relative(rootReal, fileReal);
-    return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? fileReal : null;
+    return fileReal === path.join(rootReal, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl') ? fileReal : null;
   } catch { return null; }
 }
 
@@ -564,7 +563,7 @@ export function recordedModel(events, { env = process.env } = {}) {
   return { model: reply?.message?.model ?? null, effort: (reply && recordedClaudeEfforts(events, reply)[0]) ?? null };
 }
 
-function verifyAntigravityModel(events, route, { transcript = [], session, env = process.env } = {}) {
+function verifyAntigravityModel(events, route, { session, env = process.env } = {}) {
   const inits = events.filter(event => event?.event === 'init');
   const cids = new Set();
   for (const event of events) {
@@ -572,18 +571,18 @@ function verifyAntigravityModel(events, route, { transcript = [], session, env =
       reject(route.role, route, 'журнал Antigravity не содержит идентификатор сессии');
     }
     const cid = typeof event?.conversation_id === 'string' && event.conversation_id ? event.conversation_id
-      : typeof event?.result?.conversation_id === 'string' && event.result.conversation_id ? event.result.conversation_id : null;
+      : typeof event?.result?.conversation_id === 'string' && event.result.conversation_id ? event.result.conversation_id
+        : typeof event?.step_update?.conversation_id === 'string' && event.step_update.conversation_id ? event.step_update.conversation_id : null;
     if (cid) cids.add(cid);
   }
-  if (inits.length > 1 || cids.size > 1) reject(route.role, route, 'журнал Antigravity содержит несколько сессий');
+  if (cids.size > 1) reject(route.role, route, 'журнал Antigravity содержит несколько сессий');
   const cid = cids.size === 1 ? [...cids][0] : null;
   if (session !== undefined && (!cid || cid !== session)) {
     reject(route.role, route, 'журнал Antigravity принадлежит другой сессии');
   }
   let seen = {};
   if (inits.length) {
-    const fromTranscript = (transcript.length ? plannerResponseModel(transcript) : null)
-      ?? readAntigravityTranscriptModel(cid, { env });
+    const fromTranscript = readAntigravityTranscriptModel(cid, { env });
     if (fromTranscript?.model) seen = fromTranscript;
     else {
       const initModel = typeof inits.at(-1).init?.model === 'string' && inits.at(-1).init.model.trim()
@@ -617,7 +616,7 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
     }
     return { model: context.model, effort: context.effort, turn };
   }
-  if (route.engine === 'antigravity') return verifyAntigravityModel(events, route, { transcript, session: expectedSession, env });
+  if (route.engine === 'antigravity') return verifyAntigravityModel(events, route, { session: expectedSession, env });
 
   const inits = events.filter(event => event.type === 'system' && event.subtype === 'init');
   const init = inits[0];

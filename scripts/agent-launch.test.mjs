@@ -1398,7 +1398,8 @@ const model = after('--model'), answer = mode === 'secret' ? 'Design tokens: о�
 const effort = engine === 'codex' ? args.find(arg => arg.startsWith('model_reasoning_effort=')).split('"')[1] : after('--effort');
 const schema = after(engine === 'codex' ? '--output-schema' : '--json-schema');
 const effectiveModel = model ?? (engine === 'codex' ? 'gpt-fixture-latest' : 'gemini-fixture-latest');
-const worked = mode === 'other-model' ? 'another-model' : mode === 'full-name' ? 'claude-' + effectiveModel + '-fixture' : effectiveModel;
+const worked = mode === 'other-model' ? 'another-model' : mode === 'full-name' ? 'claude-' + effectiveModel + '-fixture'
+  : mode === 'latest-turns' ? effectiveModel + (resumed ? '-two' : '-one') : effectiveModel;
 if (schema) JSON.parse(engine === 'codex' ? fs.readFileSync(schema, 'utf8') : schema);
 const verdict = mode === 'off-schema' ? undefined : { verdict: 'block', conclusion: 'Нет срока, ключ lin_api_fixtureStageKey12345' };
 const spoken = !schema ? answer : mode === 'off-schema' ? 'approve' : engine === 'codex' ? JSON.stringify(verdict) : 'Вот заключение: ' + JSON.stringify(verdict);
@@ -1746,6 +1747,10 @@ test('MONO-1449: codexArguments, Antigravity transcript reading, and latest fami
     { model: 'gemini-fixture-init', effort: 'low', session: 'cid-link' });
   assert.deepEqual(recordedModel([{ event: 'init', conversation_id: 'cid-link', init: {} }], { env }),
     { model: null, effort: null, session: 'cid-link' });
+  fs.symlinkSync(path.join(appData, 'brain', 'cid-valid'), path.join(appData, 'brain', 'cid-link-inside'));
+  assert.equal(antigravityTranscript('cid-link-inside', env), null);
+  assert.deepEqual(recordedModel([{ event: 'init', conversation_id: 'cid-link-inside', init: {} }], { env }),
+    { model: null, effort: null, session: 'cid-link-inside' });
 
   // 3. verifyAgentModel for latest aliases and manual pins (Codex, Antigravity, Claude).
   const turn = 't-1';
@@ -1779,6 +1784,16 @@ test('MONO-1449: codexArguments, Antigravity transcript reading, and latest fami
   assert.throws(() => verifyAgentModel(singleInit, { role: 'scout', engine: 'antigravity', model: 'gemini-latest', effort: 'high' }, { session: 'expected' }), /Antigravity/);
   assert.deepEqual(verifyAgentModel(singleInit, { role: 'scout', engine: 'antigravity', model: 'gemini-latest', effort: 'high' }, { session: 'abc' }),
     { model: 'gemini-fixture-b', effort: 'high', session: 'abc' });
+  // Continued Antigravity conversation (two init events with the same conversation_id) is valid, using the last init.model fallback.
+  const resumedAgyEvents = fs.readFileSync(path.join(root, 'scripts/fixtures/agy-stream-json.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const resumedCid = resumedAgyEvents.find(event => event.event === 'init').conversation_id;
+  assert.deepEqual(verifyAgentModel(resumedAgyEvents, { role: 'scout', engine: 'antigravity', model: 'gemini-latest', effort: 'high' }, { session: resumedCid, env }),
+    { model: resumedAgyEvents[0].model, effort: 'high', session: resumedCid });
+  // Foreign --transcript must not override Antigravity's own conversation transcript on disk.
+  writeTranscript('expected', '{"type":"PLANNER_RESPONSE","model":"claude-fixture-low"}\n');
+  assert.throws(() => verifyAgentModel([{ event: 'init', conversation_id: 'expected', init: {} }],
+    { role: 'scout', engine: 'antigravity', model: 'gemini-latest', effort: 'high' },
+    { session: 'expected', transcript: [{ type: 'PLANNER_RESPONSE', model: 'gemini-fixture-high' }], env }), /не подтвердил модель/);
 });
 
 test('MONO-1449: latest-default pack runs stageSession, askOnce, stageModel, and owner QA with family checks and unconfirmed fallback', t => {
@@ -1846,6 +1861,14 @@ test('MONO-1449: latest-default pack runs stageSession, askOnce, stageModel, and
     f.write('mode', 'silent');
     const stSilent = ok(runLatest(...stageArgs('silent')));
     assert.deepEqual([stSilent.model, stSilent.effort], ['не подтверждено', 'не подтверждено']);
+    if (engine === 'codex') {
+      const twoTurnLog = path.join(f.dir, 'codex-stage-two-turns.jsonl');
+      f.write('mode', 'latest-turns');
+      const turn1 = ok(runLatest('stage', '--role', 'stage-design', '--config', stageCfg, '--project', 'https://linear.app/fixture/project/one',
+        '--title', 'Проект', '--lead', 'owner', '--open-target', 'claude', '--open-model', 'opus', '--log', twoTurnLog));
+      const turn2 = ok(runLatest('stage', '--resume', turn1.session, '--prompt', prompt, '--log', twoTurnLog));
+      assert.deepEqual([turn1.model, turn2.model, turn2.effort], ['gpt-fixture-latest-one', 'gpt-fixture-latest-two', 'low']);
+    }
   }
 
   // 2b. Native Codex helper (codex-agent) separates chosen route from call parameters and never passes literal gpt-latest.
@@ -1880,6 +1903,13 @@ test('MONO-1449: latest-default pack runs stageSession, askOnce, stageModel, and
   const agyOpen = ok(qaRun('open', '--root', path.join(f.dir, 'qa-root'), '--issue', qaIssue, '--head', qaHead, '--config', agyQaCfg,
     '--family', 'antigravity', '--model', 'gemini-fixture-next-high', '--video-omission-reason', 'Text only', '--replace'));
   assert.deepEqual([agyOpen.launch.model, agyOpen.launch.effort, agyOpen.launch.modelConfirmed], ['gemini-fixture-next', 'high', undefined]);
+  // check-owner surfaces modelConfirmed: false from the current check without overwriting the saved launch record.
+  const agyCheckNoEffort = ok(qaRun('check-owner', '--root', path.join(f.dir, 'qa-root'), '--issue', qaIssue, '--head', qaHead, '--launch-id', agyOpen.launch.id,
+    '--config', agyQaCfg, '--family', 'antigravity', '--model', 'gemini-fixture-next'));
+  assert.equal(agyCheckNoEffort.launch.modelConfirmed, false);
+  const agyCheckConfirmed = ok(qaRun('check-owner', '--root', path.join(f.dir, 'qa-root'), '--issue', qaIssue, '--head', qaHead, '--launch-id', agyOpen.launch.id,
+    '--config', agyQaCfg, '--family', 'antigravity', '--model', 'gemini-fixture-next-high'));
+  assert.equal(agyCheckConfirmed.launch.modelConfirmed, undefined);
   const agySplit = ok(qaRun('open', '--root', path.join(f.dir, 'qa-root'), '--issue', qaIssue, '--head', qaHead, '--config', agyQaCfg,
     '--family', 'antigravity', '--model', 'gemini-fixture-next', '--effort', 'high', '--video-omission-reason', 'Text only', '--replace'));
   assert.deepEqual([agySplit.launch.model, agySplit.launch.effort, agySplit.launch.modelConfirmed], ['gemini-fixture-next', 'high', undefined]);
