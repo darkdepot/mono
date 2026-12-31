@@ -226,10 +226,8 @@ function launchMode({ role, kind, host, delegated, definition, name }, route, wo
     // The Agent call takes only a short Claude name: an exact version needs a definition that names it, or a process.
     if (agent === 'claude-agent' && !SHORT_CLAUDE_MODEL.test(route.model) && !(delegated && definition)) return PROCESSES[route.engine];
   } else if (workbench && (route.engine !== 'claude' || otherChat)) {
-    // A standalone issue borrows the handoff role but is no project stage.
-    if (name === 'mono:issue') reject(role, route, 'Workbench требует установленную роль Claude');
     return 'workbench-session';
-  } else if (route.engine === 'antigravity' && name === 'mono:issue') reject(role, route, 'mono:issue на Antigravity не запускается');
+  }
   return route.engine === engine ? agent : PROCESSES[route.engine];
 }
 
@@ -347,9 +345,10 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     throw new Error('stage: нужны --config, --project, --title, --lead owner|orchestrator, --open-target и --open-model; ' +
       'для новой идеи вместо --project и --lead файл со словами владельца в --task');
   const host = 'claude-code';
-  let config, route, sources;
+  let config, route, sources, merged;
   try {
-    const scoped = roleScope(readMergedConfig(file).merged, role, packDefaults(packRoot).models);
+    merged = readMergedConfig(file).merged;
+    const scoped = roleScope(merged, role, packDefaults(packRoot).models);
     ({ config, sources } = withProfile(scoped, role, { host, packRoot, active: launchProfile() }));
     route = agentRoute({ role, host }, config);
     const mismatch = modelMismatch(role, route);
@@ -360,6 +359,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   }
   const { engine, model, effort } = route;
   const chosen = ['engine', 'transport', 'model'].some(field => config.models?.roles?.[role]?.[field] !== undefined);
+  const explicitEffort = config.models?.roles?.[role]?.effort;
   const session = sessionModel(engine, model, effort);
   // `claude-second` is another Claude account of the same program.
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
@@ -369,29 +369,47 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const sameModel = latest || openModel === session.model || (!sources.model &&
     [[openModel, session.model], [session.model, openModel]].some(([full, short]) => SHORT_CLAUDE_MODEL.test(short) && full.startsWith(`claude-${short}-`)));
   const answer = { role, engine, model, effort, chosen };
-  if (!chosen || (sameProgram && sameModel)) return { ...answer, spawnAgent: null };
+  // A new idea in Workbench always gets its own clean child session; existing project stages and CLI --log keep model splitting.
+  const alwaysSplit = newIdea && !log;
+  if (!alwaysSplit && (!chosen || (sameProgram && sameModel))) return { ...answer, spawnAgent: null };
   // A resumed session keeps its model and effort.
   const kept = running ? sessionModel(running.engine, running.model, running.effort) : session;
   if (kept.target !== session.target || kept.model !== session.model)
     reject(role, route, `сессия ${resume} идёт на ${kept.model ?? running?.model}, откройте этап без --resume`);
+  const openEngine = ['claude', 'codex', 'antigravity'].find(name => openTarget === name || openTarget.startsWith(name + '-')) ?? openTarget;
+  const openSession = !chosen ? sessionModel(openEngine, openModel, explicitEffort) : null;
+  const spawnFields = chosen
+    ? { ...session, ...(sameProgram ? { target: openTarget } : {}) }
+    : { target: openTarget, ...(openSession.model ? { model: openSession.model } : {}), ...(openSession.effort ? { effort: openSession.effort } : {}) };
   const label = STAGE_LABELS[role], name = sessionName(`${label}: ${title}`);
-  const picked = `${session.model ?? model} в ${engine}, усилие ${kept.effort}`;
+  const effectiveEngine = chosen ? engine : openEngine;
+  const effectiveModel = chosen ? (session.model ?? model) : (spawnFields.model ?? openModel);
+  const effectiveEffort = chosen ? kept.effort : spawnFields.effort;
+  const picked = `${effectiveModel} в ${effectiveEngine}${effectiveEffort ? `, усилие ${effectiveEffort}` : ''}`;
   // An Antigravity session cannot see its own model; outside the Workbench the command reads it from the init event.
-  const modelLine = engine !== 'antigravity' ? `Модель: выбрано ${picked}; работало <модель и усилие из журнала сессии или «неизвестно»>`
+  const modelLine = effectiveEngine !== 'antigravity' ? `Модель: выбрано ${picked}; работало <модель и усилие из журнала сессии или «неизвестно»>`
     : `Модель: выбрано ${picked}${log ? '' : ', не подтверждено'}`;
+  const productBits = [
+    merged.projectName && `продукт: ${merged.projectName}`,
+    merged.linearTeam && `команда Linear: ${merged.linearTeam}`,
+  ].filter(Boolean);
+  const configLine = `Настройки продукта: ${path.resolve(file)}${productBits.length ? ` (${productBits.join(', ')})` : ''}`;
   const text = [...(log ? [] : [`Владелец просит: назови эту сессию «${name}» инструментом \`rename_session\`.`]),
-      newIdea ? `Ты ведёшь этап «${label}» новой идеи: проекта в Linear ещё нет, его создаёт этот этап.${lead ? ' ' + LEADS[lead] : ''}`
+      newIdea
+        ? `Ты ведёшь этап «${label}» новой идеи в отдельной чистой сессии (ещё одну сессию «Идеи» внутри не открывай, продуктовый код на этом этапе не правь): масштаб определится в разговоре (отказ, задача, проект или инициатива).${lead ? ' ' + LEADS[lead] : ''}`
         : `Ты ведёшь этап «${label}» проекта ${project}.${lead ? ' ' + LEADS[lead] : ''}`,
       ...(task ? [`Слова владельца:\n${fs.readFileSync(task, 'utf8').trim()}`] : []),
       `Прочитай целиком и выполни скилл этапа: ${path.join(pack, 'skills', role.slice('stage-'.length), 'SKILL.md')}. Корень Mono: ${pack}, файлы Mono бери только оттуда.`,
-      `Настройки продукта: ${path.resolve(file)}`,
+      configLine,
       (newIdea ? '' : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. ') + 'Делай только этот этап: следующий откроет оркестратор.',
-      'Верни ссылку на записанный в Linear результат этапа или вопрос владельцу.',
+      newIdea
+        ? 'Верни оркестратору итог одним из четырёх исходов (отказ с причиной и условием смены мнения; задача — ключ, ссылка, UUID и подтверждённое согласие; проект — ссылка, кто ведёт и бриф при наличии; инициатива — ссылка, кто ведёт и готовый первый проект) либо вопрос владельцу.'
+        : 'Верни ссылку на записанный в Linear результат этапа или вопрос владельцу.',
       `Последней строкой в ответе и в комментарии проекта о результате этапа напиши: «${modelLine}».` +
-        (log && engine === 'antigravity' ? '' : ` Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`),
+        (log && effectiveEngine === 'antigravity' ? '' : ` Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`),
     ].join('\n\n');
   if (log) return { route: { ...(running ?? route), role }, task: text };
-  return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...session, ...(sameProgram ? { target: openTarget } : {}), task: text } };
+  return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...spawnFields, task: text } };
 }
 
 function observedModelMatches(observed, requested) {
