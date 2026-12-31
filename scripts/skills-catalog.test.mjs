@@ -74,7 +74,7 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
     if(scenario.stage==='idea'){
       assert.equal(scenario.seed,null);
       assert(catalog.stages.get('idea').files.includes('references/brief.md'));
-      assert(scenario.expectedRecords.some(rule=>scenario.kind==='unclear'?rule.forbidden==='mono-brief':rule.type==='mono-brief'&&rule.count===1),'Idea scenarios require the Brief after approval and forbid it without consent');
+      assert(scenario.expectedRecords.some(rule=>scenario.kind==='unclear'?rule.forbidden==='mono-brief':scenario.kind==='main'?rule.type==='mono-brief'&&rule.count===1&&!rule.optional:rule.type==='mono-brief'&&rule.optional===true&&(rule.count??1)===1),'Idea scenarios require Brief for rich-context main, allow optional Brief for simple projects, and forbid it without consent');
     }
     if(scenario.stage!=='idea')assert(scenario.expectedRecords.some(rule=>rule.type==='mono-brief'&&rule.scope==='project'&&rule.count===1),'later stages require the existing project Brief');
     for(const host of ['claude','codex']){
