@@ -427,8 +427,8 @@ export function readMergedConfig(file) {
   const choices = choicesBeside(file);
   return { raw, choices, merged: overlayChoices(raw, choices) };
 }
-// U3: `gpt-latest` / `claude-latest` follow the pack's model for that role and family. The alias names the family
-// (pinned by the product); an explicit engine of another family is a config error; without one the alias sets it.
+// U3: `gpt-latest` / `claude-latest` / `gemini-latest` follow the pack's model for that role and family. The alias names
+// the family (pinned by the product); an explicit engine of another family is a config error; without one the alias sets it.
 export function resolveAliases(config, packRoot = OWN_ROOT) {
   const defaults = packDefaults(packRoot), aliases = [];
   const roles = config?.models?.roles;

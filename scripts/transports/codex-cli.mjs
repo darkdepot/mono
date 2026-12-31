@@ -70,7 +70,7 @@ export const CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS = 1800000;
 function workerFlags(entry) {
   const model = entry.model_launch.model_parameter, effort = entry.model_launch.effort_parameter;
   return [
-    "-c", `model=${JSON.stringify(model)}`,
+    ...(model && model !== "gpt-latest" ? ["-c", `model=${JSON.stringify(model)}`] : []),
     "-c", `model_reasoning_effort=${JSON.stringify(effort)}`,
     "-c", `background_terminal_max_timeout=${CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS}`,
   ];

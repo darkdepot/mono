@@ -72,12 +72,12 @@ export function activeProfile() {
 function entryEngine({ engine, transport, model } = {}) {
   if (transport !== undefined) return TRANSPORT_ENGINES[transport];
   if (engine !== undefined) return engine;
-  const { aliases, families, claudeModels, antigravityModels } = packDefaults().models;
+  const { aliases, families } = packDefaults().models;
   if (typeof model !== 'string') return undefined;
   if (Object.hasOwn(aliases, model)) return families[aliases[model]];
   if (/^gpt-/u.test(model)) return 'codex';
-  if (/^claude-.+$/u.test(model) || SHORT_CLAUDE_MODEL.test(model) || Object.hasOwn(claudeModels, model)) return 'claude';
-  if (/^gemini-/u.test(model) || Object.hasOwn(antigravityModels, model)) return 'antigravity';
+  if (/^claude-.+$/u.test(model) || SHORT_CLAUDE_MODEL.test(model)) return 'claude';
+  if (/^gemini-/u.test(model)) return 'antigravity';
   return undefined;
 }
 
@@ -245,8 +245,8 @@ function problemRole(problem) {
 function problemHint(role, route, problem, entry) {
   const fromProfile = problemFromProfile(entry, problem);
   const unset = `unset --role ${role}`;
-  if ((route?.engine === 'antigravity' && /^(opus|sonnet|haiku)/u.test(route.model ?? '')) ||
-      /\((?:opus|sonnet|haiku)\): модель другой семьи, выбран Antigravity/u.test(problem)) {
+  if ((route?.engine === 'antigravity' && SHORT_CLAUDE_MODEL.test(route.model ?? '')) ||
+      /\((?:opus|sonnet|haiku|fable)\): модель другой семьи, выбран Antigravity/u.test(problem)) {
     return fromProfile
       ? `Antigravity не принимает короткие имена Claude; укажите полное имя Claude через \`set --role ${role} --engine antigravity --model <claude-…>\`, модель Gemini или уберите переопределение (\`${unset}\`)`
       : `Antigravity не принимает короткие имена Claude; в настройках продукта укажите для \`${role}\` полное имя Claude, модель Gemini или уберите переопределение`;

@@ -52,12 +52,17 @@ export function visibleState(entry) {
   return isStopRequested(entry) ? "stopped" : "live";
 }
 
-// A chosen engine, model and effort as the Workbench names them. Its targets carry the engine names, and
-// Antigravity takes the model without the effort suffix.
+// A chosen engine, model and effort as the Workbench names them. Its targets carry the engine names,
+// latest family aliases omit `model` so spawn_agent never receives them literally, and Antigravity
+// strips any embedded effort suffix.
 export function sessionModel(engine, model, effort) {
-  if (engine !== "antigravity") return { target: engine, model, effort };
+  if (engine !== "antigravity") {
+    return model === "gpt-latest" ? { target: engine, effort } : { target: engine, model, effort };
+  }
   const resolved = resolveAgyModel(model, effort);
-  return { target: engine, model: resolved.baseModel, effort: resolved.effort };
+  return resolved.cliModel === null
+    ? { target: engine, effort: resolved.effort }
+    : { target: engine, model: resolved.baseModel, effort: resolved.effort };
 }
 // `gemini-4-neon-low` without its own effort field means low, not the role's default.
 export function namedModelEffort(route, explicitEffort) {

@@ -76,7 +76,7 @@ test('MONO-1222: a round runs on Antigravity and the next one continues the same
   assert.deepEqual([resumed.usage.input_tokens, resumed.usage.cached_input_tokens, resumed.usage.output_tokens], [70, 40, 15], 'only this turn, not the whole conversation');
 
   const [one, two] = f.calls(), value = (call, flag) => call.args[call.args.indexOf(flag) + 1];
-  assert.deepEqual([value(one, '--model'), value(one, '--effort'), value(one, '--output-format')], [`${GEMINI}-low`, 'low', 'stream-json']);
+  assert.deepEqual([value(one, '--model'), value(one, '--effort'), value(one, '--output-format')], [GEMINI, 'low', 'stream-json']);
   assert.match(value(one, '--json-schema'), /reviewer\.schema\.json$/);
   assert.equal(one.args.includes('--conversation'), false);
   assert.equal(value(two, '--conversation'), ID);
@@ -130,7 +130,7 @@ test('MONO-1245: a resumed review at a spent limit is not started again', async 
 test('MONO-1222: Claude on Antigravity without a named effort runs on high', () => {
   const worker = override => roleRoute('worker-complex', { models: { roles: { 'worker-complex': { engine: 'antigravity', ...override } } } }, { packRoot });
   const { model, effort } = worker({ model: CLAUDE });
-  assert.equal(resolveAgyModel(model, effort).cliModel, `${CLAUDE}-high`);
+  assert.equal(resolveAgyModel(model, effort).cliModel, CLAUDE);
   assert.equal(worker({ model: CLAUDE, effort: 'max' }).effort, 'max', 'a named effort stays');
   assert.equal(worker({ model: GEMINI }).effort, 'xhigh', 'Gemini keeps the role effort');
 });
@@ -144,7 +144,8 @@ test('MONO-1222: Claude inside Antigravity is the Claude family, Gemini is its o
   assert.throws(() => roles({ engine: 'claude', model: GEMINI }), /does not run on engine claude; set engine to antigravity/);
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-args-')); t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const { args, boundary } = roleInvocation('code-review', inside['code-review'], { scratch, worktree: scratch, schemaFile: 'schema.json' });
-  assert.equal(args[args.indexOf('--model') + 1], `${CLAUDE}-high`);
+  assert.equal(args[args.indexOf('--model') + 1], CLAUDE);
+  assert.equal(args[args.indexOf('--effort') + 1], 'high');
   assert.equal(boundary.family, 'anthropic');
   const f = fixture(t, []), head = f.commit(2);
   const pair = async (reviewer, checker) => (await runReviewRound({ worktree: f.worktree, head, base: f.base,
@@ -152,4 +153,36 @@ test('MONO-1222: Claude inside Antigravity is the Claude family, Gemini is its o
   const claude = { engine: 'claude', model: CLAUDE };
   assert.equal(await pair({ engine: 'antigravity', model: CLAUDE }, claude), 'одна семья');
   assert.equal(await pair({ engine: 'antigravity', model: GEMINI }, { engine: 'antigravity', model: CLAUDE }), null);
+});
+
+test('MONO-1449: roleInvocation omits --model for gpt-latest and gemini-latest and keeps manual pins', t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-latest-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const invoke = (route, resumeSessionId = null) => roleInvocation('code-review', route, { scratch, worktree: scratch, schemaFile: 'schema.json', resumeSessionId }).args;
+  const native = id => ({ id, endpoint: null });
+
+  for (const resumeId of [null, 'sess-1']) {
+    const codexLatest = invoke({ engine: 'codex', model: 'gpt-latest', effort: 'high', provider: native('openai'), credentialEnv: null }, resumeId);
+    assert.equal(codexLatest.some(arg => arg === '--model' || arg.startsWith('model=')), false);
+    assert.ok(codexLatest.includes('model_reasoning_effort="high"'));
+    const codexPin = invoke({ engine: 'codex', model: 'gpt-fixture-pin', effort: 'low', provider: native('openai'), credentialEnv: null }, resumeId);
+    assert.equal(codexPin[codexPin.indexOf('--model') + 1], 'gpt-fixture-pin');
+    assert.ok(codexPin.includes('model_reasoning_effort="low"'));
+
+    const agyLatest = invoke({ engine: 'antigravity', model: 'gemini-latest', effort: 'xhigh', provider: native('google'), credentialEnv: null }, resumeId);
+    assert.equal(agyLatest.includes('--model'), false);
+    assert.equal(agyLatest[agyLatest.indexOf('--effort') + 1], 'xhigh');
+    for (const [pin, eff] of [['gemini-fixture-carbon', 'low'], [`${GEMINI}-low`, 'low'], [CLAUDE, 'high']]) {
+      const agyPin = invoke({ engine: 'antigravity', model: pin, effort: eff, provider: native('google'), credentialEnv: null }, resumeId);
+      assert.equal(agyPin[agyPin.indexOf('--model') + 1], pin);
+      assert.equal(agyPin[agyPin.indexOf('--effort') + 1], eff);
+    }
+  }
+  const latestPinned = {
+    'code-review': { engine: 'antigravity', model: 'gemini-latest', effort: 'high', provider: native('google'), credentialEnv: null },
+    'code-review-checker': { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: native('openai'), credentialEnv: null },
+  };
+  assert.doesNotThrow(() => resolveReviewRoles({}, packRoot, latestPinned));
+  assert.equal(modelFamily(latestPinned['code-review'], packRoot), 'antigravity');
+  assert.equal(modelFamily(latestPinned['code-review-checker'], packRoot), 'gpt');
 });

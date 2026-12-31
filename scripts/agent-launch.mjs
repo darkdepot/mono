@@ -325,6 +325,9 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
       if (problem) throw new Error(redactError(problem));
     }
     else checkDefinition(options, route, workbench);
+  } else if (mode === 'codex-agent') {
+    const { model, effort } = sessionModel(route.engine, route.model, route.effort);
+    agentParams = { ...(model ? { model } : {}), effort };
   }
   return { role: options.role, ...route, mode, ...(agentParams ? { agentParams } : {}) };
 }
@@ -360,17 +363,19 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const session = sessionModel(engine, model, effort);
   // `claude-second` is another Claude account of the same program.
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
-  // The owner's personal choice is exact; a product's `opus` and any exact Opus are one model.
-  const sameModel = openModel === session.model || (!sources.model &&
+  // The owner's personal choice is exact; a latest alias matches any open model of the same program,
+  // and a product's `opus` and any exact Opus are one model.
+  const latest = session.model === undefined;
+  const sameModel = latest || openModel === session.model || (!sources.model &&
     [[openModel, session.model], [session.model, openModel]].some(([full, short]) => SHORT_CLAUDE_MODEL.test(short) && full.startsWith(`claude-${short}-`)));
   const answer = { role, engine, model, effort, chosen };
   if (!chosen || (sameProgram && sameModel)) return { ...answer, spawnAgent: null };
   // A resumed session keeps its model and effort.
   const kept = running ? sessionModel(running.engine, running.model, running.effort) : session;
   if (kept.target !== session.target || kept.model !== session.model)
-    reject(role, route, `сессия ${resume} идёт на ${kept.model}, откройте этап без --resume`);
+    reject(role, route, `сессия ${resume} идёт на ${kept.model ?? running?.model}, откройте этап без --resume`);
   const label = STAGE_LABELS[role], name = sessionName(`${label}: ${title}`);
-  const picked = `${session.model} в ${engine}, усилие ${kept.effort}`;
+  const picked = `${session.model ?? model} в ${engine}, усилие ${kept.effort}`;
   // An Antigravity session cannot see its own model; outside the Workbench the command reads it from the init event.
   const modelLine = engine !== 'antigravity' ? `Модель: выбрано ${picked}; работало <модель и усилие из журнала сессии или «неизвестно»>`
     : `Модель: выбрано ${picked}${log ? '' : ', не подтверждено'}`;
@@ -389,9 +394,24 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...session, ...(sameProgram ? { target: openTarget } : {}), task: text } };
 }
 
-function observedClaudeModel(observed, requested) {
-  return observed === requested || (SHORT_CLAUDE_MODEL.test(requested) && typeof observed === 'string' &&
-    observed.startsWith(`claude-${requested}-`));
+function observedModelMatches(observed, requested) {
+  if (typeof observed !== 'string' || !observed) return false;
+  if (requested === 'gpt-latest') return /^gpt-/u.test(observed) && observed !== 'gpt-latest';
+  if (requested === 'gemini-latest') return /^gemini-/u.test(observed) && observed !== 'gemini-latest';
+  if (observed === requested) return true;
+  return SHORT_CLAUDE_MODEL.test(requested) && observed.startsWith(`claude-${requested}-`);
+}
+
+function checkAntigravityQa({ model, effort, expectedModel, expectedEffort, onModelMismatch, onEffortMismatch, onContradiction }) {
+  const parsed = model ? sessionModel('antigravity', model) : null;
+  const seenModel = parsed ? (parsed.model ?? model) : null;
+  const embeddedEffort = parsed?.effort ?? null;
+  const explicitEffort = effort || null;
+  if (embeddedEffort && explicitEffort && embeddedEffort !== explicitEffort) onContradiction(embeddedEffort, explicitEffort);
+  const seenEffort = embeddedEffort ?? explicitEffort ?? null;
+  if (seenModel && !observedModelMatches(seenModel, expectedModel)) onModelMismatch(model);
+  if (seenEffort && seenEffort !== expectedEffort) onEffortMismatch(seenEffort);
+  return { seenModel, confirmed: Boolean(seenModel && seenEffort) };
 }
 
 export function checkOwnerQaSession({ file, family, model, effort, launch, profile }) {
@@ -404,11 +424,13 @@ export function checkOwnerQaSession({ file, family, model, effort, launch, profi
     if (launch.family !== family) bad();
     if (antigravity) {
       const saved = sessionModel('antigravity', launch.model, launch.effort);
-      const seen = model ? sessionModel('antigravity', model, effort) : { model: null, effort: effort ?? null };
-      if ((seen.model && seen.model !== saved.model) || (seen.effort && seen.effort !== saved.effort)) bad();
-      return { model: launch.model, effort: launch.effort, ...(launch.modelConfirmed === false ? { modelConfirmed: false } : {}) };
+      const { confirmed } = checkAntigravityQa({
+        model, effort, expectedModel: saved.model ?? launch.model, expectedEffort: saved.effort,
+        onModelMismatch: bad, onEffortMismatch: bad, onContradiction: bad,
+      });
+      return { model: launch.model, effort: launch.effort, ...(!confirmed || launch.modelConfirmed === false ? { modelConfirmed: false } : {}) };
     }
-    if (launch.model !== model || launch.effort !== effort) bad();
+    if (!observedModelMatches(model, launch.model) || launch.effort !== effort) bad();
     return { model: launch.model, effort: launch.effort };
   }
   const host = family === 'gpt' ? 'codex' : antigravity ? 'antigravity' : 'claude-code';
@@ -421,16 +443,16 @@ export function checkOwnerQaSession({ file, family, model, effort, launch, profi
   if (family !== routeFamily) stop(`семья сессии не совпадает (прочитано ${family || 'неизвестно'})`);
   if (antigravity) {
     const expected = sessionModel('antigravity', route.model, route.effort);
-    if (!model) {
-      if (effort && effort !== expected.effort) stop(`усилие сессии не совпадает (прочитано ${effort})`);
-      return { model: expected.model, effort: expected.effort, modelConfirmed: false };
-    }
-    const seen = sessionModel('antigravity', model, effort);
-    if (seen.model !== expected.model) stop(`модель сессии не совпадает (прочитано ${model})`);
-    if (seen.effort && seen.effort !== expected.effort) stop(`усилие сессии не совпадает (прочитано ${seen.effort})`);
-    return { model: seen.model, effort: expected.effort };
+    const expectedModel = expected.model ?? route.model;
+    const { seenModel, confirmed } = checkAntigravityQa({
+      model, effort, expectedModel, expectedEffort: expected.effort,
+      onModelMismatch: value => stop(`модель сессии не совпадает (прочитано ${value})`),
+      onEffortMismatch: value => stop(`усилие сессии не совпадает (прочитано ${value})`),
+      onContradiction: (embedded, explicit) => stop(`усилие сессии противоречит имени модели (${embedded} и ${explicit})`),
+    });
+    return { model: seenModel ?? expectedModel, effort: expected.effort, ...(confirmed ? {} : { modelConfirmed: false }) };
   }
-  const matches = routeFamily === 'claude' ? observedClaudeModel(model, route.model) : model === route.model;
+  const matches = observedModelMatches(model, route.model);
   if (!model) stop('модель текущей сессии прочитать не удалось');
   if (!matches) stop(`модель сессии не совпадает (прочитано ${model})`);
   if (!effort) stop('усилие текущей сессии прочитать не удалось');
@@ -475,24 +497,60 @@ function parseJson(text) {
   catch { return undefined; }
 }
 
+const AGY_CONVERSATION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u;
+export function antigravityTranscript(conversationId, env = process.env) {
+  if (typeof conversationId !== 'string' || !AGY_CONVERSATION_ID.test(conversationId)) return null;
+  const appData = env?.ANTIGRAVITY_APP_DATA_DIR?.trim() || path.join(env?.HOME || os.homedir(), '.gemini', 'antigravity-cli');
+  const file = path.join(appData, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  try {
+    const rootReal = fs.realpathSync(appData);
+    const fileReal = fs.realpathSync(file);
+    return fileReal === path.join(rootReal, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl') ? fileReal : null;
+  } catch { return null; }
+}
+
+function parseSafeLog(text) {
+  return String(text ?? '').split('\n').map(line => line.trim()).filter(Boolean)
+    .map(parseJson).filter(event => event && typeof event === 'object' && !Array.isArray(event));
+}
+
+function plannerResponseModel(events) {
+  const planner = events.findLast(event => event?.type === 'PLANNER_RESPONSE' && typeof event.model === 'string' && event.model.trim());
+  if (!planner) return null;
+  const seen = sessionModel('antigravity', planner.model.trim());
+  return { model: seen.model ?? null, effort: seen.effort ?? null };
+}
+
+function readAntigravityTranscriptModel(conversationId, { env = process.env } = {}) {
+  const file = antigravityTranscript(conversationId, env);
+  if (!file) return null;
+  try { return plannerResponseModel(parseSafeLog(fs.readFileSync(file, 'utf8'))); }
+  catch { return null; }
+}
+
 // A running session may still be writing its last line. That line is skipped, but one that opens a new turn still ends
 // the reply before it.
 function liveLog(text) {
   const end = text.lastIndexOf('\n') + 1, last = text.slice(end);
-  if (!last.trim() || parseJson(last)) return parseLog(text);
-  const events = parseLog(text.slice(0, end));
+  if (!last.trim() || parseJson(last)) return parseSafeLog(text);
+  const events = parseSafeLog(text.slice(0, end));
   if (/"type":\s*"task_started"/u.test(last)) events.push({ type: 'event_msg', payload: { type: 'task_started' } });
   else if (/"type":\s*"user"/u.test(last) && !/"tool_use_id"|"role":\s*"assistant"|"isSidechain":\s*true/u.test(last)) events.push({ type: 'user' });
   return events;
 }
 
 // What a session's journal records for its current reply, for the «работало» line; null is unknown. Compares nothing.
-export function recordedModel(events) {
+export function recordedModel(events, { env = process.env } = {}) {
   const agy = events.findLast(event => event?.event === 'init' && typeof event.conversation_id === 'string' && event.conversation_id);
   if (agy) {
-    const seen = agy.init?.model ? sessionModel('antigravity', agy.init.model) : {};
+    const fromTranscript = readAntigravityTranscriptModel(agy.conversation_id, { env });
+    if (fromTranscript?.model) return { model: fromTranscript.model, effort: fromTranscript.effort ?? null, session: agy.conversation_id };
+    const initModel = typeof agy.init?.model === 'string' && agy.init.model.trim() ? agy.init.model.trim() : null;
+    const seen = initModel ? sessionModel('antigravity', initModel) : {};
     return { model: seen.model ?? null, effort: seen.effort ?? null, session: agy.conversation_id };
   }
+  const planner = plannerResponseModel(events);
+  if (planner) return planner;
   const codex = events.findLastIndex(codexTaskStart);
   if (codex !== -1) {
     const { model = null, effort = null } = events.slice(codex).findLast(event => event.type === 'turn_context')?.payload ?? {};
@@ -505,19 +563,60 @@ export function recordedModel(events) {
   return { model: reply?.message?.model ?? null, effort: (reply && recordedClaudeEfforts(events, reply)[0]) ?? null };
 }
 
-export function verifyAgentModel(events, route, { turn, native = false, transcript = [], agentId } = {}) {
+function verifyAntigravityModel(events, route, { session, env = process.env } = {}) {
+  const inits = events.filter(event => event?.event === 'init');
+  const cids = new Set();
+  for (const event of events) {
+    if (event?.event === 'init' && (typeof event.conversation_id !== 'string' || !event.conversation_id)) {
+      reject(route.role, route, 'журнал Antigravity не содержит идентификатор сессии');
+    }
+    const cid = typeof event?.conversation_id === 'string' && event.conversation_id ? event.conversation_id
+      : typeof event?.result?.conversation_id === 'string' && event.result.conversation_id ? event.result.conversation_id
+        : typeof event?.step_update?.conversation_id === 'string' && event.step_update.conversation_id ? event.step_update.conversation_id : null;
+    if (cid) cids.add(cid);
+  }
+  if (cids.size > 1) reject(route.role, route, 'журнал Antigravity содержит несколько сессий');
+  const cid = cids.size === 1 ? [...cids][0] : null;
+  if (session !== undefined && (!cid || cid !== session)) {
+    reject(route.role, route, 'журнал Antigravity принадлежит другой сессии');
+  }
+  let seen = {};
+  if (inits.length) {
+    const fromTranscript = readAntigravityTranscriptModel(cid, { env });
+    if (fromTranscript?.model) seen = fromTranscript;
+    else {
+      const initModel = typeof inits.at(-1).init?.model === 'string' && inits.at(-1).init.model.trim()
+        ? inits.at(-1).init.model.trim() : null;
+      if (initModel) seen = sessionModel('antigravity', initModel);
+    }
+  } else {
+    seen = plannerResponseModel(events) ?? {};
+  }
+  const expected = sessionModel('antigravity', route.model, route.effort);
+  const expectedModel = expected.model ?? route.model;
+  if (!seen.model || !observedModelMatches(seen.model, expectedModel)) {
+    reject(route.role, route, 'журнал Antigravity не подтвердил модель' + (seen.model ? ` (записано ${seen.model})` : ''));
+  }
+  if (expected.effort && seen.effort !== expected.effort) {
+    reject(route.role, route, `усилие не совпадает (записано ${seen.effort ?? 'неизвестно'}, ожидалось ${expected.effort})`);
+  }
+  return { model: seen.model, effort: seen.effort, ...(cid ? { session: cid } : {}) };
+}
+
+export function verifyAgentModel(events, route, { turn, native = false, transcript = [], agentId, session: expectedSession, env = process.env } = {}) {
   if (route.engine === 'codex') {
     const start = events.findIndex(event => codexTaskStart(event) && event.payload.turn_id === turn);
     const end = events.findIndex((event, index) => index > start && codexTaskStart(event));
     const scoped = start === -1 ? [] : events.slice(start, end === -1 ? events.length : end);
     const contexts = scoped.filter(event => event.type === 'turn_context' && event.payload?.turn_id === turn);
     const context = contexts[0]?.payload;
-    if (!turn || contexts.length !== 1 || context.model !== route.model || context.effort !== route.effort) {
+    if (!turn || contexts.length !== 1 || !observedModelMatches(context.model, route.model) || context.effort !== route.effort) {
       reject(route.role, route, 'журнал хода Codex не подтвердил модель и усилие' +
         (context ? ` (записано ${context.model}, ${context.effort})` : ''));
     }
     return { model: context.model, effort: context.effort, turn };
   }
+  if (route.engine === 'antigravity') return verifyAntigravityModel(events, route, { session: expectedSession, env });
 
   const inits = events.filter(event => event.type === 'system' && event.subtype === 'init');
   const init = inits[0];
@@ -531,7 +630,7 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
   const session = sessionId(init ?? responses[0]);
   const invalidInit = (!native || inits.length > 0) && inits.length !== 1;
   const mixedSessions = !session || responses.some(event => sessionId(event) !== session || event.agentId !== responses[0].agentId);
-  if (invalidInit || mixedSessions || !observedClaudeModel(model, route.model) || !models.length || models.some(value => value !== model)) {
+  if (invalidInit || mixedSessions || !observedModelMatches(model, route.model) || !models.length || models.some(value => value !== model)) {
     reject(route.role, route, 'запись сессии Claude не подтвердила модель' + (model ? ` (записано ${model})` : ''));
   }
   const effort = observedClaudeEffort(events, responses, transcript, route);
@@ -613,9 +712,10 @@ function hostCodexEnvironment(temp) {
   return env;
 }
 
-function codexArguments(route, resume) {
+export function codexArguments(route, resume) {
   return ['exec', ...(resume ? ['resume', resume] : []), '--json', '--skip-git-repo-check',
-    '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`];
+    ...(route.model && route.model !== 'gpt-latest' ? ['--model', route.model] : []),
+    '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`];
 }
 
 function launchTiming(options, budget) {
@@ -716,18 +816,24 @@ const PROGRAMS = {
     failed: turn => agyResult(turn)?.status !== 'SUCCESS' },
 };
 const SIGNED_OUT = /not (?:logged|signed) in(?! to\b)|please (?:sign in|run \/login)|(?<!proxy )authentication (?:required|expired)|\bUNAUTHENTICATED\b|\b401 Unauthorized\b/iu;
-// The program's own journal of a session: Antigravity has none with the model in it.
+// The program's own journal of a session, including Antigravity's on-disk transcript.
 function stageJournal({ route, session, cwd }) {
-  const file = route.engine === 'codex' ? codexRollout(session) : route.engine === 'claude' ? sessionTranscript(session, cwd, process.env) : null;
+  const file = route.engine === 'codex' ? codexRollout(session)
+    : route.engine === 'claude' ? sessionTranscript(session, cwd, process.env)
+      : route.engine === 'antigravity' ? antigravityTranscript(session, process.env)
+        : null;
   return file ? fs.readFileSync(file) : Buffer.alloc(0);
 }
 // The model of this launch: only what it added to the journal counts, earlier turns may have run on another one.
 function stageModel(saved, start, earlier) {
   let seen = {};
   try {
-    seen = saved.route.engine === 'antigravity' ? sessionModel('antigravity', start.init.model)
-      : recordedModel(liveLog(stageJournal(saved).subarray(earlier).toString('utf8')));
+    seen = recordedModel(liveLog(stageJournal(saved).subarray(earlier).toString('utf8')));
   } catch {}
+  if (saved.route.engine === 'antigravity' && !seen.model) {
+    const initModel = typeof start?.init?.model === 'string' && start.init.model.trim() ? start.init.model.trim() : null;
+    if (initModel) seen = sessionModel('antigravity', initModel);
+  }
   return { model: seen.model ?? UNCONFIRMED, effort: seen.effort ?? UNCONFIRMED };
 }
 // One turn of the chosen program, for a stage and a one-shot helper alike. `reason` says why there is no answer to use.
@@ -786,6 +892,18 @@ async function runTurn({ route, cwd, packRoot: pack }, { prompt, resume, schema,
   return { reason, answered, start, session: session ?? resume, answer: answered ? JSON.parse(clean(answer)) : null };
 }
 
+function checkObservedStageModel(route, { model, effort }, log) {
+  // Unknown is said as unknown; an answer of another model is not passed off as the chosen one's.
+  const asked = sessionModel(route.engine, route.model, route.effort);
+  const expectedModel = asked.model ?? route.model;
+  if (model !== UNCONFIRMED && !observedModelMatches(model, expectedModel)) {
+    reject(route.role, route, `ответила другая модель: ${model}. Журнал: ${log}`);
+  }
+  if (effort !== UNCONFIRMED && effort !== asked.effort) {
+    reject(route.role, route, `усилие не совпадает (записано ${effort}, ожидалось ${asked.effort}). Журнал: ${log}`);
+  }
+}
+
 async function runStage(options) {
   const { resume } = options, log = path.resolve(options.log), file = log + '.session.json';
   const old = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
@@ -821,8 +939,10 @@ async function runStage(options) {
     (saved.session ? `. Продолжить: --resume ${saved.session}` : ''));
   // A failed turn leaves the session it was resumed from.
   if (session !== saved.session) save({ session });
+  const observed = stageModel(saved, start, session === resume ? earlier : 0);
+  checkObservedStageModel(route, observed, log);
   return { role: route.role, engine: route.engine, requestedModel: route.model, requestedEffort: route.effort,
-    session, ...stageModel(saved, start, session === resume ? earlier : 0), log, result: answer };
+    session, ...observed, log, result: answer };
 }
 
 // One task to a fresh session of the chosen program, one answer: a scout, the idea helper or the second voice.
@@ -835,13 +955,9 @@ async function askOnce(route, options, { cwd = process.cwd(), schema, prefix = '
   try { turn = await runTurn(job, { prompt: launchTiming(options, budget) + prefix + prompt, schema, log, fd }); }
   finally { fs.closeSync(fd); }
   if (turn.reason) reject(route.role, route, `${turn.reason}. Журнал: ${log}`);
-  const { session, start, answer } = turn, { model, effort } = stageModel({ ...job, session }, start, 0);
-  // Unknown is said as unknown; an answer of another model is not passed off as the chosen one's.
-  const asked = sessionModel(route.engine, route.model, route.effort);
-  if (model !== UNCONFIRMED && !observedClaudeModel(model, asked.model)) reject(route.role, route, `ответила другая модель: ${model}. Журнал: ${log}`);
-  if (effort !== UNCONFIRMED && effort !== asked.effort)
-    reject(route.role, route, `усилие не совпадает (записано ${effort}, ожидалось ${asked.effort}). Журнал: ${log}`);
-  return { role: route.role, engine: route.engine, requestedModel: route.model, requestedEffort: route.effort, session, model, effort, log, result: answer };
+  const { session, start, answer } = turn, observed = stageModel({ ...job, session }, start, 0);
+  checkObservedStageModel(route, observed, log);
+  return { role: route.role, engine: route.engine, requestedModel: route.model, requestedEffort: route.effort, session, ...observed, log, result: answer };
 }
 
 async function runHelper(options) {

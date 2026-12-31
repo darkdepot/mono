@@ -327,7 +327,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         if (launch) checkedState?.(readJson(path.join(qaPassFolder(identity.root, identity.issue, identity.head), `${identity.scope}-expected.json`)));
         const open = () => openQaPass({ ...identity, ...session, ...verified, session: args.session, checkExpected: checkedState, config,
           mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'], replace: Boolean(args.replace) });
-        const output = launch ? { launch } : checkedState && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
+        const output = launch ? { launch: { ...launch, ...verified } } : checkedState && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
         console.log(JSON.stringify(output));
       } else if (command === 'launch-claude') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);

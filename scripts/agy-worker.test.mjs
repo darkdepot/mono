@@ -57,7 +57,7 @@ if (record) {
   fs.appendFileSync(record, JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
 }
 const cid = ${JSON.stringify(modes.initConversation ?? null)} || value("--conversation") || "11111111-2222-4333-8444-555555555555";
-const model = ${JSON.stringify(modes.initModel ?? null)} || value("--model") || "gemini-4-neon-high";
+const model = ${JSON.stringify(modes.initModel ?? null)} || (value("--model") ? value("--model") + (value("--effort") && !/-(?:none|low|medium|high|xhigh|max)$/.test(value("--model")) ? "-" + value("--effort") : "") : "gemini-4-neon-high");
 if (${JSON.stringify(Boolean(modes.ignoreSigterm))}) {
   process.on("SIGTERM", () => {});
 }
@@ -89,22 +89,38 @@ if (waitForFile && !fs.existsSync(waitForFile)) {
   return bin;
 }
 
-test("resolveAgyModel maps split Workbench model+effort and fused agy ids explicitly", () => {
+test("resolveAgyModel maps split Workbench model+effort, latest alias, and fused agy ids explicitly", () => {
+  assert.deepEqual(resolveAgyModel("gemini-latest", "high"), {
+    requestedModel: "gemini-latest",
+    baseModel: "gemini-latest",
+    effort: "high",
+    cliModel: null,
+    cliEffort: "high",
+    fused: false,
+  });
   assert.deepEqual(resolveAgyModel("gemini-4-neon", "high"), {
     requestedModel: "gemini-4-neon",
     baseModel: "gemini-4-neon",
     effort: "high",
-    cliModel: "gemini-4-neon-high",
+    cliModel: "gemini-4-neon",
     cliEffort: "high",
-    fused: true,
+    fused: false,
   });
   assert.deepEqual(resolveAgyModel("gemini-4-neon", "xhigh"), {
     requestedModel: "gemini-4-neon",
     baseModel: "gemini-4-neon",
     effort: "xhigh",
-    cliModel: "gemini-4-neon-xhigh",
+    cliModel: "gemini-4-neon",
     cliEffort: "xhigh",
-    fused: true,
+    fused: false,
+  });
+  assert.deepEqual(resolveAgyModel(claudeWorkerModel, "low"), {
+    requestedModel: claudeWorkerModel,
+    baseModel: claudeWorkerModel,
+    effort: "low",
+    cliModel: claudeWorkerModel,
+    cliEffort: "low",
+    fused: false,
   });
   assert.deepEqual(resolveAgyModel("gemini-4-neon-xhigh", "xhigh"), {
     requestedModel: "gemini-4-neon-xhigh",
@@ -131,7 +147,7 @@ test("resolveAgyModel maps split Workbench model+effort and fused agy ids explic
     cliEffort: "xhigh",
     fused: true,
   });
-  // Models outside the known split-effort catalog pass through unchanged without inventing suffixes.
+  // Models outside the old catalog also pass through unchanged without inventing suffixes.
   assert.deepEqual(resolveAgyModel("gemini-pro-orchestrator-neon", "high"), {
     requestedModel: "gemini-pro-orchestrator-neon",
     baseModel: "gemini-pro-orchestrator-neon",
@@ -142,7 +158,8 @@ test("resolveAgyModel maps split Workbench model+effort and fused agy ids explic
   });
 });
 
-test("agy-cli builds launch and resume argv with pinned model, effort, add-dir, and conversation id", () => {
+test("agy-cli builds launch and resume argv with pinned model, latest alias, effort, add-dir, and conversation id", async () => {
+  const { sessionModel, spawnAgentParams } = await import("./worker-transport.mjs");
   const transport = workerTransport("agy-cli");
   assert.ok(transport);
   assert.deepEqual(transport.workerRoles, ["worker-default", "worker-complex"]);
@@ -164,7 +181,7 @@ test("agy-cli builds launch and resume argv with pinned model, effort, add-dir, 
   assert.deepEqual(launch.args, [
     "--print", "deliver task",
     "--output-format", "stream-json",
-    "--model", "gemini-4-neon-high",
+    "--model", "gemini-4-neon",
     "--effort", "high",
     "--dangerously-skip-permissions",
     "--no-server",
@@ -173,6 +190,54 @@ test("agy-cli builds launch and resume argv with pinned model, effort, add-dir, 
   assert.equal(launch.args.includes("--dangerously-skip-permissions"), true);
   assert.equal(launch.args.includes("--sandbox"), false);
   assert.equal(launch.args.includes("--settings"), false);
+
+  // MONO-1449: gemini-latest omits --model while keeping --effort; manual pins (Gemini, Claude, fused) keep --model.
+  const latestAgy = transport.invocation(
+    { ...entry, model_launch: { model_parameter: "gemini-latest", effort_parameter: "xhigh" } },
+    { reportsDir: "/fixture/control/reports", prompt: "deliver latest", resume: false }
+  );
+  assert.equal(latestAgy.args.includes("--model"), false);
+  assert.equal(latestAgy.args[latestAgy.args.indexOf("--effort") + 1], "xhigh");
+  for (const [pin, eff] of [["gemini-fixture-carbon", "low"], [claudeWorkerModel, "high"], ["gemini-4-neon-low", "low"]]) {
+    const pinned = transport.invocation(
+      { ...entry, model_launch: { model_parameter: pin, effort_parameter: eff } },
+      { reportsDir: "/fixture/control/reports", prompt: "pin", resume: false }
+    );
+    assert.equal(pinned.args[pinned.args.indexOf("--model") + 1], pin);
+    assert.equal(pinned.args[pinned.args.indexOf("--effort") + 1], eff);
+  }
+
+  // MONO-1449: codex-cli omits -c model=... for gpt-latest and keeps it for manual pins.
+  const codex = workerTransport("codex-cli");
+  const codexLatest = codex.invocation(
+    { ...entry, model_launch: { model_parameter: "gpt-latest", effort_parameter: "high" } },
+    { reportsDir: "/fixture/control/reports", prompt: "deliver latest", resume: false }
+  );
+  assert.equal(codexLatest.args.some(arg => arg === "--model" || arg.startsWith("model=")), false);
+  assert.ok(codexLatest.args.includes('model_reasoning_effort="high"'));
+  const codexPinned = codex.invocation(
+    { ...entry, model_launch: { model_parameter: "gpt-fixture-pin", effort_parameter: "xhigh" } },
+    { reportsDir: "/fixture/control/reports", prompt: "deliver pin", resume: true }
+  );
+  assert.ok(codexPinned.args.includes('model="gpt-fixture-pin"'));
+  assert.ok(codexPinned.args.includes('model_reasoning_effort="xhigh"'));
+
+  // MONO-1449: sessionModel and spawnAgentParams omit literal latest aliases from `model` while keeping manual pins.
+  assert.deepEqual(sessionModel("codex", "gpt-latest", "high"), { target: "codex", effort: "high" });
+  assert.deepEqual(sessionModel("antigravity", "gemini-latest", "xhigh"), { target: "antigravity", effort: "xhigh" });
+  assert.deepEqual(sessionModel("antigravity", "gemini-4-neon-low"), { target: "antigravity", model: "gemini-4-neon", effort: "low" });
+  assert.deepEqual(sessionModel("claude", "opus", "high"), { target: "claude", model: "opus", effort: "high" });
+  const baseSpawn = { issue: "MONO-1", worktree: "/fixture/worktree", dispatchFile: "/fixture/dispatch.md" };
+  for (const [transportName, target, model, effort] of [
+    ["codex-cli", "codex", "gpt-latest", "high"],
+    ["agy-cli", "antigravity", "gemini-latest", "xhigh"],
+  ]) {
+    const params = spawnAgentParams({ ...baseSpawn, transport: transportName, model, effort }, { title: "Demo", timing: "t" });
+    assert.equal(Object.hasOwn(params, "model"), false, transportName);
+    assert.deepEqual([params.target, params.effort], [target, effort]);
+  }
+  const pinnedSpawn = spawnAgentParams({ ...baseSpawn, transport: "agy-cli", model: "gemini-4-neon-low", effort: "low" }, { title: "Demo", timing: "t" });
+  assert.deepEqual([pinnedSpawn.target, pinnedSpawn.model, pinnedSpawn.effort], ["antigravity", "gemini-4-neon", "low"]);
 
   const complexEntry = {
     ...entry,
@@ -186,7 +251,7 @@ test("agy-cli builds launch and resume argv with pinned model, effort, add-dir, 
   assert.deepEqual(resumed.args, [
     "--print", "continue task",
     "--output-format", "stream-json",
-    "--model", "gemini-4-neon-xhigh",
+    "--model", "gemini-4-neon",
     "--effort", "xhigh",
     "--dangerously-skip-permissions",
     "--no-server",
@@ -529,11 +594,11 @@ test("orchestrator spawnWorker and resumeWorker launch, pin actual_model, and re
   assert.equal(calls.length, 2);
   assert.equal(calls[0].args.includes("--conversation"), false);
   assert.equal(calls[0].args.includes("--dangerously-skip-permissions"), true);
-  assert.equal(calls[0].args[calls[0].args.indexOf("--model") + 1], "gemini-4-neon-high");
+  assert.equal(calls[0].args[calls[0].args.indexOf("--model") + 1], "gemini-4-neon");
   assert.equal(calls[0].args[calls[0].args.indexOf("--effort") + 1], "high");
   assert.equal(calls[1].args.includes("--dangerously-skip-permissions"), true);
   assert.equal(calls[1].args[calls[1].args.indexOf("--conversation") + 1], "11111111-2222-4333-8444-555555555555");
-  assert.equal(calls[1].args[calls[1].args.indexOf("--model") + 1], "gemini-4-neon-high");
+  assert.equal(calls[1].args[calls[1].args.indexOf("--model") + 1], "gemini-4-neon");
 
   // workerLog reads back the full launch + resume journal cleanly.
   const logRead = workerLog(saved.log);

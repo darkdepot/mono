@@ -438,6 +438,7 @@ test('MONO-1247: a dispatch on a spare model tells what the earlier attempts rec
     };
     const next = (attempt, now, own = models('Opus')) => continuation({ root: f.root, issue: ISSUE, attempt, now, own });
     assert.deepEqual(['opus', ...Object.values(ids)].map(modelName), ['Opus', 'Opus', 'Astra', 'Neon']);
+    assert.deepEqual(['gpt-latest', 'claude-latest', 'gemini-latest'].map(modelName), ['GPT', 'Claude', 'Gemini']);
 
     // A new task: only the line, and nothing at all when the flag moved no role.
     assert.deepEqual(next(1, models('Neon')), { model_line: 'Шла на Neon: у Opus кончился лимит' });
