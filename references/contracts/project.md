@@ -13,8 +13,26 @@ single source for presentation shape.
 
 Use this contract for Linear Project mutations. Owner intake routes one
 projectless PR to `mono:issue`, an idea for one Project to `mono:idea`, and an idea
-for several Projects to `mono:initiative`. Map Projects in Idea enter `mono:idea`
-like other Idea Projects; Initiative approval does not start them.
+for several Projects to `mono:initiative`. Under Initiative approval covering the
+bet, map, and chosen leader, the first map Project (К1) receives its five-section
+Idea description (unpacked from the already-shown bet and К1 map item without
+adding unseen meaning) and `mono-idea: approved` record right away without a second
+`mono:idea` round (starting under `consent=start` when the orchestrator leads, or
+waiting for the owner's word under `consent=defer` when the owner leads); in a
+two-step approval, К1 is written only after the map-and-leader consent passes.
+Remaining map Projects stay in Idea without starting and never start all at once.
+When the Initiative approval names the orchestrator as leader with explicit
+transition conditions and prior Project facts satisfy them, the orchestrator
+advances to the next map Project (К2+) by assembling its five sections from the
+map item and prior facts using the narrowest scope, recording `mono-idea: approved`
+(`consent=start`) that cites the Initiative approval link, confirming facts, and
+the fact that К2+ was not separately shown to the owner, and stating the next
+Project and its scope in one line of the Initiative update without waiting for a
+reply. Call the owner with one question and the full description if new product
+meaning outside the map is needed, the bet or plan shifted, an owner-list choice
+applies, the owner leads, or transition conditions are absent (including legacy
+two-consent initiatives and unstarted map Projects, which remain valid and enter
+`mono:idea` as before; non-initiative Projects are unchanged).
 One owner consent on Idea (`mono-idea: approved ... consent=start`, or a legacy
 `mono-idea: approved` record without `consent=start`) authorizes the Project
 through Research, Discovery, needed Design and Tech Evaluation, Handoff, Ready,
@@ -61,11 +79,11 @@ In Idea, structure the body in five second-level sections: `Что`, `Зачем
 (detailed requirements and acceptance stay in the PRD; Handoff leaves the
 approved body unchanged). Agent questions, when present, stay outside the
 description and snapshot in the approval comment (`**До начала работы выясню:** …`).
-Exception: a map Project created by `mono:initiative` stays in Idea before its
-own Idea stage with no Brief and a body consisting of its initiative link, item
-number and value, plus a «Зависит от» line when dependencies exist. Legacy
-Projects with three sections (`Что`, `Зачем`, `Образ результата`) and snapshot
-`Неизвестные` remain valid without rewriting.
+Exception: a deferred map Project (К2+ or a legacy unstarted map Project) created
+by `mono:initiative` stays in Idea before its own Idea stage with no Brief and a
+body consisting of its initiative link, item number and value, plus a «Зависит от»
+line when dependencies exist. Legacy Projects with three sections (`Что`, `Зачем`,
+`Образ результата`) and snapshot `Неизвестные` remain valid without rewriting.
 
 ## PC-006 — No workflow dashboard
 
@@ -111,14 +129,19 @@ Project body.
 
 In Idea, keep the five-section description and `description` summary (PC-002,
 PC-005); PRD, Tech Spec, and execution Issues must not exist yet. Create a
-Project Brief (`references/brief.md`)
-only for the full path, when replacing an existing body, or for an initiative
-map item; otherwise a short package omits the Brief
-(`skills/orchestrator/references/stages.md`). A map Project (PC-005)
-stays without a Brief until its own Idea stage. Before replacing any body,
-archive the replaced text in the Brief’s «Отброшено» with source and reason,
-verbatim except harsh passages (`references/owner-dialog.md`) paraphrased in
-brackets; read-back compares with that copy, and prior archives stay unchanged.
+Project Brief (`references/brief.md`) only when rich context exists beyond the
+five sections, when replacing an existing body (including replacing a deferred
+map Project's two-line body), or for a newly created recognized map item;
+otherwise a short package or an unreplaced map item without separate shaping
+omits the Brief (`skills/orchestrator/references/stages.md`, `references/brief.md`).
+A deferred map Project (PC-005) stays without a Brief until its own Idea stage or
+body replacement; the first map Project (К1) created with its approved Idea body
+under one-consent Initiative approval includes a Brief when rich context exists.
+Before replacing any body, archive the replaced text in the Brief’s «Выбранная
+рамка и что отбросили» (legacy Briefs keep «Отброшено» without rewriting; map
+lookups check both sections) with source and reason, verbatim except harsh
+passages (`references/owner-dialog.md`) paraphrased in brackets; read-back
+compares with that copy, and prior archives stay unchanged.
 The approval comment keeps the snapshot, a Brief link when a Brief exists, and
 `consent=start` (or `consent=defer` when the owner leads). Idea approval stays
 with the owner: `consent=start` proceeds to preparation (short package or
@@ -184,10 +207,20 @@ it does not mutate artifacts and is not required before finishing a Project muta
 ## PC-019 — Owner consent and delegation
 
 The owner always approves Idea in words on the shown version; do not add `by`
-to the strict `mono-idea` record. Through an orchestrator, the exact Idea
-description is shown verbatim as its final message, and the shown text, question
-and verbatim owner reply are relayed to the stage. A `stale` or `legacy-migrate`
-Idea record stops autonomous start until the owner approves the current version.
+to the strict `mono-idea` record. Initiative autopilot exceptions (PC-001): (1) for
+К1 under Initiative approval covering the bet, map, and leader, the owner approved
+the shown bet and map together and the five sections of К1 are unpacked from that
+shown meaning without adding unseen scope (missing meaning for «Зачем» or «Образ
+результата» is added to К1 before approval; after approval ask only about genuinely
+new meaning); (2) for К2+ under an orchestrator-led Initiative approval with
+explicit transition conditions satisfied by prior Project facts, the orchestrator
+writes the narrowest five-section description and `mono-idea: approved` citing the
+Initiative approval link, confirming facts, and noting that К2+ was not separately
+shown, without attributing unstated words or decisions to the owner. Through an
+orchestrator, the exact Idea description is shown verbatim as its final message,
+and the shown text, question and verbatim owner reply are relayed to the stage. A
+`stale` or `legacy-migrate` Idea record stops autonomous start until the owner
+approves the current version.
 
 Once Idea is approved (`mono-idea: approved ... consent=start`, or a legacy
 `mono-idea: approved` record without a start restriction), the Project proceeds
