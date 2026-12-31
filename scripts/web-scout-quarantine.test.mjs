@@ -47,22 +47,37 @@ test('MONO-1455: public MCP config covers keyless, EXA_API_KEY, and NIA_API_KEY 
   });
 });
 
-test('MONO-1455: quarantine environment keeps minimal auth vars for both profiles and strips secrets', () => {
+test('MONO-1455: quarantine environment keeps Claude auth, provider mapping, proxy vars and strips foreign secrets', () => {
   const source = {
     PATH: '/usr/bin:/bin', HOME: '/Users/example', USER: 'example', LANG: 'en_US.UTF-8',
     CLAUDE_CONFIG_DIR: '/Users/example/.claude-alt',
+    ANTHROPIC_API_KEY: 'sk-ant-secret1234567890', ANTHROPIC_AUTH_TOKEN: 'tok-ant-1234',
+    ANTHROPIC_BASE_URL: 'https://api.example.invalid', CLAUDE_CODE_OAUTH_TOKEN: 'oauth-tok-1234',
+    HTTPS_PROXY: 'http://alice:proxyPass123@proxy.example.invalid:8080', http_proxy: 'http://proxy.example.invalid:3128',
+    NO_PROXY: 'localhost,127.0.0.1', no_proxy: '.local',
     GITHUB_TOKEN: 'ghp_secret1234567890123456', GH_TOKEN: 'ghp_secret9876543210987654',
     GH_CONFIG_DIR: '/Users/example/.config/gh', LINEAR_API_KEY: 'lin_api_secret1234567890',
-    ANTHROPIC_API_KEY: 'sk-ant-secret1234567890', OPENAI_API_KEY: 'sk-openai-secret123456',
-    EXA_API_KEY: 'exa-fake-key-9999', NIA_API_KEY: 'nia-fake-key-8888',
+    OPENAI_API_KEY: 'sk-openai-secret123456', EXA_API_KEY: 'exa-fake-key-9999', NIA_API_KEY: 'nia-fake-key-8888',
     MONO_ATTEMPT: '1', MONO_BOUND_PACK_ROOT: '/private/pack', CUSTOM_TOKEN: 'custom-secret',
   };
-  assert.deepEqual(quarantineEnvironment(source, { tmpDir: '/tmp/q-tmp' }), {
+  assert.deepEqual(quarantineEnvironment(null, source, { tmpDir: '/tmp/q-tmp' }), {
     PATH: '/usr/bin:/bin', HOME: '/Users/example', USER: 'example', LANG: 'en_US.UTF-8',
-    CLAUDE_CONFIG_DIR: '/Users/example/.claude-alt', TMPDIR: '/tmp/q-tmp', TMP: '/tmp/q-tmp', TEMP: '/tmp/q-tmp',
+    CLAUDE_CONFIG_DIR: '/Users/example/.claude-alt',
+    ANTHROPIC_API_KEY: 'sk-ant-secret1234567890', ANTHROPIC_AUTH_TOKEN: 'tok-ant-1234',
+    ANTHROPIC_BASE_URL: 'https://api.example.invalid', CLAUDE_CODE_OAUTH_TOKEN: 'oauth-tok-1234',
+    HTTPS_PROXY: 'http://alice:proxyPass123@proxy.example.invalid:8080', http_proxy: 'http://proxy.example.invalid:3128',
+    NO_PROXY: 'localhost,127.0.0.1', no_proxy: '.local',
+    TMPDIR: '/tmp/q-tmp', TMP: '/tmp/q-tmp', TEMP: '/tmp/q-tmp',
   });
-  const def = quarantineEnvironment({ PATH: '/usr/bin', HOME: '/Users/example', GH_TOKEN: 'secret' }, { tmpDir: '/tmp/q-2' });
-  assert.deepEqual([Object.hasOwn(def, 'CLAUDE_CONFIG_DIR'), Object.hasOwn(def, 'GH_TOKEN')], [false, false]);
+  const oauthOnly = quarantineEnvironment(null, { PATH: '/usr/bin', HOME: '/Users/example', CLAUDE_CODE_OAUTH_TOKEN: 'oauth-only-9999', GH_TOKEN: 'secret' }, { tmpDir: '/tmp/q-2' });
+  assert.deepEqual([oauthOnly.CLAUDE_CODE_OAUTH_TOKEN, Object.hasOwn(oauthOnly, 'CLAUDE_CONFIG_DIR'), Object.hasOwn(oauthOnly, 'GH_TOKEN')], ['oauth-only-9999', false, false]);
+  const providerEnv = quarantineEnvironment(
+    { engine: 'claude', provider: { id: 'custom', endpoint: 'https://gw.example.invalid/v1' }, credentialEnv: 'CUSTOM_CLAUDE_KEY' },
+    { PATH: '/usr/bin', HOME: '/Users/example', ANTHROPIC_API_KEY: 'stale-key', CUSTOM_CLAUDE_KEY: 'provider-tok-777', GH_TOKEN: 'secret' },
+    { tmpDir: '/tmp/q-3' },
+  );
+  assert.deepEqual([providerEnv.ANTHROPIC_AUTH_TOKEN, providerEnv.ANTHROPIC_BASE_URL, Object.hasOwn(providerEnv, 'ANTHROPIC_API_KEY'), Object.hasOwn(providerEnv, 'CUSTOM_CLAUDE_KEY')],
+    ['provider-tok-777', 'https://gw.example.invalid/v1', false, false]);
 
   const inv = claudeCli.invocation(
     { thread_id: '11111111-1111-4111-8111-111111111111', packRoot: '/private/pack', model_launch: { model_parameter: 'sonnet', effort_parameter: 'medium' } },
@@ -116,6 +131,149 @@ test('MONO-1455: web-scout routes to quarantined claude-cli on every host and ne
   }
   assert.equal((await prepareAgentLaunch({ role: 'scout', kind: 'code', host: 'claude-code', name: 'mono:code-scout' })).mode, 'claude-agent');
   assert.equal((await prepareAgentLaunch({ role: 'scout', kind: 'linear', host: 'codex', file: gptCfg })).mode, 'codex-agent');
+});
+
+test('MONO-1455 r1: non-Claude scout settings surface modelFallback without leaking GPT to Claude, while Claude profile stays unchanged', async t => {
+  const f = workspace(t);
+  const codexCfg = f.write('codex/' + CONFIG_FILE, { models: { roles: { scout: { engine: 'codex', model: 'gpt-latest', effort: 'low' } } } });
+  const bareGptCfg = f.write('bare/' + CONFIG_FILE, { models: { roles: { scout: { model: 'gpt-fixture-only', effort: 'low' } } } });
+  const claudeCfg = f.write('claude/' + CONFIG_FILE, { models: { roles: { scout: { engine: 'claude', model: 'opus', effort: 'low' } } } });
+  const prevProfiles = process.env.MONO_MODEL_PROFILES_FILE;
+  t.after(() => { if (prevProfiles === undefined) delete process.env.MONO_MODEL_PROFILES_FILE; else process.env.MONO_MODEL_PROFILES_FILE = prevProfiles; });
+  delete process.env.MONO_MODEL_PROFILES_FILE;
+
+  const fromCodex = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: codexCfg });
+  assert.deepEqual([fromCodex.engine, fromCodex.model, fromCodex.effort], ['claude', 'sonnet', 'medium']);
+  assert.deepEqual([fromCodex.modelFallback?.requestedModel, fromCodex.modelFallback?.requestedEffort], ['gpt-latest', 'low']);
+  assert.match(fromCodex.modelFallback?.reason ?? '', /Claude/);
+
+  const fromBareGpt = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: bareGptCfg });
+  assert.deepEqual([fromBareGpt.engine, fromBareGpt.model, fromBareGpt.effort], ['claude', 'sonnet', 'medium']);
+  assert.deepEqual([fromBareGpt.modelFallback?.requestedModel, fromBareGpt.modelFallback?.requestedEffort], ['gpt-fixture-only', 'low']);
+
+  process.env.MONO_MODEL_PROFILES_FILE = f.write('gpt-profile.json', { active: 'p', previous: null, profiles: { p: { roles: { scout: { model: 'gpt-latest', effort: 'high' } } } } });
+  const fromGptProfile = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: claudeCfg });
+  assert.deepEqual([fromGptProfile.model, fromGptProfile.effort, fromGptProfile.modelFallback?.requestedModel, fromGptProfile.modelFallback?.requestedEffort],
+    ['sonnet', 'medium', 'gpt-latest', 'high']);
+
+  process.env.MONO_MODEL_PROFILES_FILE = f.write('claude-profile.json', { active: 'p', previous: null, profiles: { p: { roles: { scout: { model: 'opus', effort: 'high' } } } } });
+  const fromClaudeProfile = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'codex', file: claudeCfg });
+  assert.deepEqual([fromClaudeProfile.engine, fromClaudeProfile.model, fromClaudeProfile.effort, Object.hasOwn(fromClaudeProfile, 'modelFallback')], ['claude', 'opus', 'high', false]);
+});
+
+test('MONO-1455 r1: trimmed key redaction, proxy credentials redaction, and runtime modelFallback', async t => {
+  const f = workspace(t);
+  const exaTrim = 'exa_trim_secret_1234', niaTrim = 'nia_trim_secret_5678', proxyPass = 'proxyPass9876';
+  const proxyUrl = `http://alice:${proxyPass}@proxy.example.invalid:8080`;
+  assert.equal(redactSecrets(`k=${exaTrim} p=${proxyUrl}`, { EXA_API_KEY: `${exaTrim}\n`, HTTPS_PROXY: proxyUrl }), 'k=[REDACTED] p=http://[REDACTED]@proxy.example.invalid:8080');
+  assert.equal(redactSecrets('abc', { EXA_API_KEY: 'abc\n' }), 'abc'); // trimmed length < 4 stays unmasked
+  const prevExaTrim = process.env.EXA_API_KEY;
+  process.env.EXA_API_KEY = `${exaTrim}\n`;
+  try { assert.equal(redactError(`err ${exaTrim}`), 'err [REDACTED]'); }
+  finally { if (prevExaTrim === undefined) delete process.env.EXA_API_KEY; else process.env.EXA_API_KEY = prevExaTrim; }
+
+  const observed = path.join(f.dir, 'obs.json'), modeFile = f.write('mode', 'ok'), binDir = path.join(f.dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2), mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : null, mcpPath = value('--mcp-config');
+const mcp = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
+fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, proxy: process.env.HTTPS_PROXY ?? null, oauth: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null }));
+const session = value('--session-id'), model = 'claude-sonnet-fixture';
+const leak = [mcp.mcpServers.exa.headers['x-api-key'], mcp.mcpServers.nia.headers.Authorization.replace(/^Bearer /, ''), process.env.HTTPS_PROXY].filter(Boolean).join(' ');
+console.error('err ' + leak);
+if (mode === 'fail') {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, tools: ['WebFetch', 'WebSearch', 'BadTool_' + mcp.mcpServers.exa.headers['x-api-key']], mcp_servers: [] }));
+  process.exit(1);
+}
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, tools: ['WebFetch', 'WebSearch'], mcp_servers: Object.keys(mcp.mcpServers).map(name => ({ name, status: 'connected' })) }));
+console.log(JSON.stringify({ type: 'assistant', session_id: session, message: { model } }));
+console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok ' + leak }));
+`, { mode: 0o700 });
+
+  const prompt = f.write('prompt.md', 'Найди дату выхода RFC 9110.');
+  const bareGptCfg = f.write(CONFIG_FILE, { models: { roles: { scout: { model: 'gpt-fixture-only', effort: 'low' } } } });
+  const env = { ...process.env, PATH: binDir + path.delimiter + process.env.PATH, EXA_API_KEY: `${exaTrim}\n`, NIA_API_KEY: ` ${niaTrim}\n`,
+    HTTPS_PROXY: proxyUrl, CLAUDE_CODE_OAUTH_TOKEN: 'oauth-tok-5555' };
+  const okLog = path.join(f.dir, 'trim-ok.jsonl');
+  const okRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'web', '--host', 'claude-code', '--config', bareGptCfg, '--prompt', prompt, '--log', okLog],
+    { env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(okRes.status, 0, okRes.stderr);
+  const okOut = JSON.parse(okRes.stdout);
+  assert.deepEqual([okOut.requestedModel, okOut.requestedEffort, okOut.modelFallback?.requestedModel, okOut.modelFallback?.requestedEffort], ['sonnet', 'medium', 'gpt-fixture-only', 'low']);
+  const obs = JSON.parse(fs.readFileSync(observed, 'utf8'));
+  assert.deepEqual([obs.args[obs.args.indexOf('--model') + 1], obs.proxy, obs.oauth], ['sonnet', proxyUrl, 'oauth-tok-5555']);
+  for (const leak of [exaTrim, niaTrim, proxyPass]) {
+    assert.equal(okOut.result.includes(leak), false, `result leaked ${leak}`);
+    assert.equal(fs.readFileSync(okLog, 'utf8').includes(leak), false, `log leaked ${leak}`);
+  }
+
+  f.write('mode', 'fail');
+  const failLog = path.join(f.dir, 'trim-fail.jsonl');
+  const failRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'web', '--host', 'claude-code', '--prompt', prompt, '--log', failLog],
+    { env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(failRes.status, 1);
+  for (const leak of [exaTrim, niaTrim, proxyPass]) {
+    assert.equal(failRes.stderr.includes(leak), false, `error stderr leaked ${leak}`);
+    assert.equal(fs.readFileSync(failLog, 'utf8').includes(leak), false, `fail log leaked ${leak}`);
+    assert.equal(fs.readFileSync(failLog + '.stderr.log', 'utf8').includes(leak), false, `.stderr.log leaked ${leak}`);
+  }
+});
+
+test('MONO-1455 r1: early SIGINT/SIGTERM and post-response SIGTERM delete public-mcp.json and temp root', t => {
+  const f = workspace(t);
+  const binDir = path.join(f.dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
+const args = process.argv.slice(2), value = fl => args.includes(fl) ? args[args.indexOf(fl) + 1] : null;
+const session = value('--session-id'), model = 'claude-sonnet-fixture';
+const names = Object.keys(JSON.parse(require('node:fs').readFileSync(value('--mcp-config'), 'utf8')).mcpServers);
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, tools: ['WebFetch', 'WebSearch'], mcp_servers: names.map(name => ({ name, status: 'connected' })) }));
+console.log(JSON.stringify({ type: 'assistant', session_id: session, message: { model } }));
+console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok' }));
+`, { mode: 0o700 });
+  const prompt = f.write('prompt.md', 'Найди дату выхода RFC 9110.');
+  const env = { ...process.env, PATH: binDir + path.delimiter + process.env.PATH, EXA_API_KEY: 'exa-early-sig-1234' };
+  const hook = f.write('signal-hook.mjs', `
+    import fs from 'node:fs'; import path from 'node:path'; import { syncBuiltinESMExports } from 'node:module';
+    const targetLog = process.env.TEST_HOOK_LOG, phase = process.env.TEST_HOOK_PHASE, sig = process.env.TEST_HOOK_SIG, rec = process.env.TEST_HOOK_REC;
+    let mcpPath = null, logFd = null;
+    const origWrite = fs.writeFileSync, origOpen = fs.openSync, origClose = fs.closeSync;
+    fs.writeFileSync = (file, data, ...rest) => {
+      const res = origWrite(file, data, ...rest);
+      if (typeof file === 'string' && path.basename(file) === 'public-mcp.json') {
+        mcpPath = file;
+        fs.writeFileSync(rec, JSON.stringify({ mcpPath, size: fs.statSync(file).size }));
+      }
+      return res;
+    };
+    fs.openSync = (file, ...rest) => {
+      const fd = origOpen(file, ...rest);
+      if (file === targetLog) {
+        logFd = fd;
+        if (phase === 'early' && mcpPath && fs.statSync(mcpPath).size > 0) process.kill(process.pid, sig);
+      }
+      return fd;
+    };
+    fs.closeSync = fd => {
+      const res = origClose(fd);
+      if (phase === 'post' && fd === logFd) process.kill(process.pid, sig);
+      return res;
+    };
+    syncBuiltinESMExports();
+  `);
+  for (const [phase, sig] of [['early', 'SIGINT'], ['early', 'SIGTERM'], ['post', 'SIGTERM']]) {
+    const sigLog = path.join(f.dir, `sig-${phase}-${sig}.jsonl`), rec = path.join(f.dir, `rec-${phase}-${sig}.json`);
+    const res = spawnSync(process.execPath, ['--import', terminal, '--import', hook, launcher, 'scout', '--role', 'scout', '--kind', 'web', '--host', 'claude-code', '--prompt', prompt, '--log', sigLog],
+      { env: { ...env, TEST_HOOK_LOG: sigLog, TEST_HOOK_PHASE: phase, TEST_HOOK_SIG: sig, TEST_HOOK_REC: rec }, encoding: 'utf8', timeout: 30_000 });
+    const info = JSON.parse(fs.readFileSync(rec, 'utf8'));
+    t.after(() => { try { fs.rmSync(path.dirname(info.mcpPath), { recursive: true, force: true }); } catch {} });
+    assert.ok(info.size > 0, `${phase} ${sig}: config was written`);
+    assert.notEqual(res.status, 0, `${phase} ${sig}: must exit non-zero`);
+    assert.equal(fs.existsSync(info.mcpPath), false, `${phase} ${sig}: public-mcp.json must be removed`);
+    assert.equal(fs.existsSync(path.dirname(info.mcpPath)), false, `${phase} ${sig}: temp root must be removed`);
+  }
 });
 
 test('MONO-1455: end-to-end quarantine launch, redaction, partial MCP, whitelist kill, missing CLI, logout, timeout, and SIGTERM cleanup', async t => {

@@ -19,14 +19,17 @@ export const QUARANTINE_ENV_ALLOWLIST = Object.freeze([
   "PATH", "HOME", "USER", "LOGNAME",
   "LANG", "LC_ALL", "LC_CTYPE", "TZ",
   "CLAUDE_CONFIG_DIR",
+  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
+  "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
   "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
   "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
 ]);
 
-export function quarantineEnvironment(source = process.env, { tmpDir } = {}) {
+export function quarantineEnvironment(route, source = process.env, { tmpDir } = {}) {
+  const base = environment(route, source);
   const env = {};
   for (const key of QUARANTINE_ENV_ALLOWLIST) {
-    const value = source?.[key];
+    const value = base?.[key];
     if (typeof value === "string" && value !== "") env[key] = value;
   }
   if (tmpDir) Object.assign(env, { TMPDIR: tmpDir, TMP: tmpDir, TEMP: tmpDir });
