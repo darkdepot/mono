@@ -230,11 +230,10 @@ test('research-draft finds the advice at the bottom of new documents and in the 
   assert.ok(warningKinds(lintResearchDraft(english('none'), { language: 'en' })).includes('advice-missing'));
 });
 
-test('research-draft reports dash, table, nested list, headings and source limits as warnings (ok: true)', () => {
+test('research-draft reports dash, nested list, headings and source limits as warnings (ok: true)', () => {
   const good = draftFixture('good.md');
   const cases = {
     'long-dash': good.replace('Готово 19.10.2026.', 'Готово — 19.10.2026.'),
-    table: good.replace('## Кратко\n', '## Кратко\n\n| а | б |\n|---|---|\n'),
     'nested-list': good.replace('- Интерфейс: нет.', '- Интерфейс: нет.\n  - вложенный пункт'),
     'heading-words': good.replace('### 2. ', '### 2. Очень длинный заголовок находки из многих слов, который никто не дочитает до конца, '),
     'source-words': good.replace('- Ф24. ', '- Ф24. ' + 'слово '.repeat(46)),
@@ -250,6 +249,24 @@ test('research-draft reports dash, table, nested list, headings and source limit
     assert.deepEqual(res.findings, [], kind);
     assert.ok(warningKinds(res).includes(kind), kind);
   }
+});
+
+test('MONO-1456: research-draft allows Markdown tables and deep body above 1000 words while keeping lead and summary limits', () => {
+  const good = draftFixture('good-advice-bottom.md');
+  const tableRows = Array.from({ length: 8 }, (_, i) => `| Вариант ${i + 1} | Короткий разбор подхода и лицензии для сравнения без лишней воды | MIT |`).join('\n');
+  const deepParagraphs = Array.from({ length: 18 }, (_, i) => `Абзац ${i + 1} ` + 'подробный разбор факта из первоисточника и опыта команды '.repeat(8).trim() + '.').join('\n\n');
+  const deep = good.replace('## Что узнали\n', `## Что узнали\n\n| Подход | Суть сравнения | Лицензия |\n|---|---|---|\n${tableRows}\n\n${deepParagraphs}\n\n`);
+  assert.notEqual(deep, good);
+  const res = lintResearchDraft(deep, { project: draftProject });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.findings, []);
+  assert.deepEqual(res.warnings, []);
+  assert.ok(res.measures.body > 1200, `expected deep body > 1200 words, got ${res.measures.body}`);
+
+  const longLead = deep.replace(/^[^\n]+/, 'Очень длинная первая строка '.repeat(10).trim() + '. 19.10.2026.');
+  assert.ok(warningKinds(lintResearchDraft(longLead, { project: draftProject })).includes('lead-words'));
+  const longSummary = deep.replace('## Кратко\n', '## Кратко\n\n' + 'слово '.repeat(160) + '\n');
+  assert.ok(warningKinds(lintResearchDraft(longSummary, { project: draftProject })).includes('summary-words'));
 });
 
 test('research-draft requires exactly one valid final top-level mono-research block', () => {
@@ -315,14 +332,14 @@ test('research-draft accepts a one-line not-required document and English marker
   assert.ok(warningKinds(lintResearchDraft(english)).includes('advice-missing'));
 });
 
-test('research-draft excludes only one final localized sources section from body-words warning', () => {
+test('research-draft requires one final localized sources section without warning on deep body length', () => {
   for (const [language, summary, advice, answers, sources] of [
     ['ru', 'Кратко', 'Совет', 'Ответы на вопросы идеи', 'Источники'],
     ['en', 'Summary', 'Advice', 'Answers to the idea questions', 'Sources'],
   ]) {
     const header = `Ready 19.10.2026.\n\n## ${summary}\n\n**${advice}: build.**\n\n`;
     const record = fence({ project: projectId, outcome: 'ready', reason: null, interface: false });
-    const longAnswer = `## ${answers}\n\n${'word '.repeat(1100)}\n\n`;
+    const longAnswer = `## ${answers}\n\n${Array.from({ length: 25 }, () => 'word '.repeat(50).trim()).join('\n\n')}\n\n`;
     for (const sections of [
       longAnswer,
       longAnswer + '## References\n\n',
@@ -334,15 +351,14 @@ test('research-draft excludes only one final localized sources section from body
         assert.equal(result.ok, true, `${language}: ${sections.slice(0, 60)}`);
         assert.deepEqual(result.findings, []);
         assert.ok(warningKinds(result).includes('sources-section'));
-        assert.ok(warningKinds(result).includes('body-words'));
+        assert.ok(!warningKinds(result).includes('body-words'));
         assert.ok(result.measures.body >= 1100);
       }
     }
     const valid = lintResearchDraft(header + longAnswer + `## ${sources}\n\n` + record, { language });
     assert.equal(valid.ok, true);
     assert.deepEqual(valid.findings, []);
-    assert.ok(!warningKinds(valid).includes('sources-section'));
-    assert.ok(warningKinds(valid).includes('body-words'));
+    assert.deepEqual(valid.warnings, []);
   }
 });
 
@@ -364,9 +380,10 @@ test('research-draft CLI exits 0 on length/phrasing warnings and exits 1 only on
     assert.equal(warnOut.ok, true);
     assert.deepEqual(warnOut.findings, []);
     assert.ok(warnOut.warnings.some(w => w.kind === 'summary-words'));
-    // A 1150-word draft with a valid mono-research block warns on body-words and exits 0.
+    // A deep draft (>1150 words) with Markdown tables passes with no table or body-words warnings.
     const goodDraft = draftFixture('good.md');
-    const longDraft = goodDraft.replace('## Ответы на вопросы идеи\n', `## Ответы на вопросы идеи\n\n${'слово '.repeat(1150)}\n\n`);
+    const longDraft = goodDraft.replace('## Ответы на вопросы идеи\n',
+      `## Ответы на вопросы идеи\n\n| Подход | Итог |\n|---|---|\n| Первый | Короткий вывод |\n\n${Array.from({ length: 24 }, () => 'слово '.repeat(50).trim()).join('\n\n')}\n\n`);
     assert.notEqual(longDraft, goodDraft);
     fs.writeFileSync(path.join(root, 'long.md'), longDraft);
     result = run(['--draft', path.join(root, 'long.md'), '--config', path.join(root, 'config.json')]);
@@ -374,7 +391,8 @@ test('research-draft CLI exits 0 on length/phrasing warnings and exits 1 only on
     const longOut = JSON.parse(result.stdout);
     assert.equal(longOut.ok, true);
     assert.deepEqual(longOut.findings, []);
-    assert.ok(longOut.warnings.some(w => w.kind === 'body-words'));
+    assert.deepEqual(longOut.warnings, []);
+    assert.ok(longOut.measures.body > 1150);
     // A draft with a missing mono-research block still fails with exit 1.
     const noBlock = draftFixture('good.md').replace(/```mono-research[\s\S]*```/, '');
     fs.writeFileSync(path.join(root, 'no-block.md'), noBlock);

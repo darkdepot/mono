@@ -41,7 +41,7 @@ node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$st
 - Для создания проекта (`idea`): `target='{"create":true}'` (с `initiativeId` при привязке инициативы). Для новой самостоятельной задачи (`--role issue`, проверка `--role stage-handoff`, имя `mono:issue`): `target='{"create":true,"projectId":null}'`. Для зарегистрированной самостоятельной задачи: `{"issue":"Q-1","issueId":"<UUID>","projectId":null}`.
 - Для `design` используется одна роль `design`; выбранный инструмент (Paper, Wonder, Figma) передавай в тексте задания.
 - Вложи строку `order` из вывода `before` в задание субагенту; продолжай того же помощника через `SendMessage` с тем же поручением.
-- Разведчики плагина (`mono:linear-scout`, `mono:code-scout`, `mono:web-scout` из поля `helpers`) запускаются напрямую без отдельного `--definition` и без ритуала `READY`/`--caller` (см. [scout-launch.md](scout-launch.md)).
+- Внутренние разведчики плагина (`mono:linear-scout`, `mono:code-scout` из поля `helpers`) запускаются напрямую без отдельного `--definition` и без ритуала `READY`/`--caller`; `mono:web-scout` (`--kind web`) на любом хосте запускается только карантинной командой `claude-cli` из [scout-launch.md](scout-launch.md), не через нативный `Agent` (при отказе карантина этап не ищет сам в обычной сессии по приватному вопросу, а пишет «не проверено»).
 - После возврата этапа или помощника при необходимости проверь завершение через `node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name" --session "$session" --target "$target"`.
 
 ### Модель этапа

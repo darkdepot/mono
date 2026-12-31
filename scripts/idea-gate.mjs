@@ -1530,10 +1530,10 @@ function authoringMain(argv) {
   process.exitCode = pass ? 0 : 1;
 }
 
-// Research document readability limits (words) for the human reader: a minute for the
-// answer, five minutes for the picture. Advisory for the stage agent before writing and
-// after read-back; never part of the research gate, so old documents keep passing.
-export const RESEARCH_DRAFT_LIMITS = { lead: 25, summary: 150, body: 1000, paragraph: 80, heading: 12, source: 45 };
+// Research document readability limits (words) for the human reader: phone-scannable
+// top summary with unconstrained deep analysis and Markdown tables below. Advisory for
+// the stage agent before writing and after read-back; never part of the research gate.
+export const RESEARCH_DRAFT_LIMITS = { lead: 25, summary: 150, paragraph: 80, heading: 12, source: 45 };
 const RESEARCH_DRAFT_MARKERS = {
   ru: { from: 'Откуда', fact: 'Ф', advice: 'Совет', sources: 'Источники', next: 'Для Discovery' },
   en: { from: 'From', fact: 'F', advice: 'Advice', sources: 'Sources', next: 'For Discovery' },
@@ -1588,7 +1588,6 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   for (const { text: line, line: n } of lines) {
     if (line.includes('—')) warn('long-dash', { line: n });
     if (shortDate.test(stripUrls(line))) warn('short-date', { line: n });
-    if (/^\s*\|/.test(line)) warn('table', { line: n });
     if (/^(?: {2,}|\t)(?:[*+-]|\d+[.)])[ \t]+/.test(line)) warn('nested-list', { line: n });
   }
   const headings = lines.map((entry, index) => ({ ...entry, index })).filter(entry => /^## /.test(entry.text));
@@ -1640,13 +1639,12 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
       if (/^### /.test(line) && heading > RESEARCH_DRAFT_LIMITS.heading) warn('heading-words', { line: n, value: heading, limit: RESEARCH_DRAFT_LIMITS.heading });
       continue;
     }
-    if (!line.trim()) { close(); continue; }
+    if (!line.trim() || /^\s*\|/.test(line)) { close(); continue; }
     if (/^(?:[*+-]|\d+[.)])[ \t]+/.test(line)) close();
     paragraph ??= { line: n, words: 0 };
     paragraph.words += words;
   }
   close();
-  if (measures.body > RESEARCH_DRAFT_LIMITS.body) warn('body-words', { value: measures.body, limit: RESEARCH_DRAFT_LIMITS.body });
   const sourceIds = new Set();
   const sourceLine = new RegExp(`^[*+-][ \\t]+${marker.fact}(\\d+)\\.\\s`, 'u');
   for (const { text: line, line: n } of source ? lines.slice(source.index + 1) : []) {

@@ -426,7 +426,12 @@ test('three scout definitions get the scout model and effort without tool lists 
     const route = agentRoute({ role: 'scout', host: claudeHost, file });
     const compiled = renderAgentDefinition(source, route);
     assert.equal(compiled.replace(/^model: .*\neffort: .*\n/mu, ''), source.replace(/^model: .*\neffort: .*\n/mu, ''));
-    assert.doesNotMatch(compiled, /^(tools|disallowedTools):/m);
+    if (kind === 'web') {
+      assert.match(compiled, /^tools: WebSearch, WebFetch$/m);
+      assert.match(compiled, /^disallowedTools: /m);
+    } else {
+      assert.doesNotMatch(compiled, /^(tools|disallowedTools):/m);
+    }
     assert.match(compiled, new RegExp('^model: ' + other + '$', 'm'));
     assert.match(compiled, /^effort: low$/m);
     const generated = f.write(kind + '.md', compiled);
