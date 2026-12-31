@@ -251,17 +251,36 @@ test('research-draft reports dash, nested list, headings and source limits as wa
   }
 });
 
-test('MONO-1456: research-draft allows Markdown tables and deep body above 1000 words while keeping lead and summary limits', () => {
+test('MONO-1456: research-draft allows Markdown tables (with or without outer pipes) and deep body above 1000 words while checking adjacent and pipe-prefixed paragraphs', () => {
   const good = draftFixture('good-advice-bottom.md');
-  const tableRows = Array.from({ length: 8 }, (_, i) => `| Вариант ${i + 1} | Короткий разбор подхода и лицензии для сравнения без лишней воды | MIT |`).join('\n');
+  const outerPipeRows = Array.from({ length: 8 }, (_, i) => `| Вариант ${i + 1} | Короткий разбор подхода и лицензии для сравнения без лишней воды | MIT |`).join('\n');
+  const noOuterPipeRows = Array.from({ length: 8 }, (_, i) => `Подход ${i + 1} | Разбор механики и ограничений решения в закрытом продукте без воды | Apache |`).join('\n');
   const deepParagraphs = Array.from({ length: 18 }, (_, i) => `Абзац ${i + 1} ` + 'подробный разбор факта из первоисточника и опыта команды '.repeat(8).trim() + '.').join('\n\n');
-  const deep = good.replace('## Что узнали\n', `## Что узнали\n\n| Подход | Суть сравнения | Лицензия |\n|---|---|---|\n${tableRows}\n\n${deepParagraphs}\n\n`);
+  const adjacentOkBefore = 'Короткий абзац вплотную перед таблицей '.repeat(10).trim() + '.';
+  const adjacentOkAfter = 'Короткий абзац вплотную после таблицы '.repeat(10).trim() + '.';
+  const deep = good.replace('## Что узнали\n',
+    `## Что узнали\n\n| Подход | Суть сравнения | Лицензия |\n|---|---|---|\n${outerPipeRows}\n\n` +
+    `${adjacentOkBefore}\nВариант | Механика и ограничения | Лицензия\n--- | :---: | ---:\n${noOuterPipeRows}\n${adjacentOkAfter}\n\n${deepParagraphs}\n\n`);
   assert.notEqual(deep, good);
   const res = lintResearchDraft(deep, { project: draftProject });
   assert.equal(res.ok, true);
   assert.deepEqual(res.findings, []);
   assert.deepEqual(res.warnings, []);
   assert.ok(res.measures.body > 1200, `expected deep body > 1200 words, got ${res.measures.body}`);
+
+  // Long paragraphs starting with |x| or \| are ordinary prose and must trigger paragraph-words.
+  const longBar = '|x| ' + 'слово '.repeat(85).trim() + '.';
+  const longEscapedBar = '\\| ' + 'слово '.repeat(85).trim() + '.';
+  assert.ok(warningKinds(lintResearchDraft(good.replace('## Что узнали\n', `## Что узнали\n\n${longBar}\n\n`), { project: draftProject })).includes('paragraph-words'));
+  assert.ok(warningKinds(lintResearchDraft(good.replace('## Что узнали\n', `## Что узнали\n\n${longEscapedBar}\n\n`), { project: draftProject })).includes('paragraph-words'));
+
+  // Long paragraphs immediately before or immediately after a table (with no blank line) must still trigger paragraph-words.
+  const longAdjacent = 'длинное предложение абзаца '.repeat(30).trim() + '.';
+  const tableNoOuter = 'Вариант | Итог\n--- | ---\nПервый | Готово';
+  const longBeforeTable = lintResearchDraft(good.replace('## Что узнали\n', `## Что узнали\n\n${longAdjacent}\n${tableNoOuter}\n\n`), { project: draftProject });
+  assert.ok(warningKinds(longBeforeTable).includes('paragraph-words'), 'long paragraph directly before table must warn');
+  const longAfterTable = lintResearchDraft(good.replace('## Что узнали\n', `## Что узнали\n\n${tableNoOuter}\n${longAdjacent}\n\n`), { project: draftProject });
+  assert.ok(warningKinds(longAfterTable).includes('paragraph-words'), 'long paragraph directly after table must warn');
 
   const longLead = deep.replace(/^[^\n]+/, 'Очень длинная первая строка '.repeat(10).trim() + '. 19.10.2026.');
   assert.ok(warningKinds(lintResearchDraft(longLead, { project: draftProject })).includes('lead-words'));

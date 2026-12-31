@@ -1562,7 +1562,8 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
       if (part.info === 'mono-research') record.push({ part, line: lineNo });
     } else {
       // Normalize Linear's Markdown escapes only in prose; fenced JSON stays literal.
-      lines.push({ text: part.text.replace(/\r$/, '').replace(/\\([[\]_*#>`|])/g, '$1'), line: lineNo });
+      const raw = part.text.replace(/\r$/, '');
+      lines.push({ text: raw.replace(/\\([[\]_*#>`|])/g, '$1'), raw, line: lineNo });
     }
     lineNo += part.text.split('\n').length;
   }
@@ -1616,14 +1617,34 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   const body = source ? lines.slice(0, source.index) : lines;
   const cited = new Set();
   let paragraph = null;
+  let inTable = false;
+  const splitPipeCells = raw => {
+    const trimmed = raw.trim();
+    if (!trimmed || !/(?<!\\)\|/.test(trimmed)) return null;
+    const stripped = trimmed.replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+    return stripped.split(/(?<!\\)\|/).map(cell => cell.trim());
+  };
+  const isBlockInterrupt = text => !text.trim() || evidence.test(text) || /^#{1,6}[ \t]/.test(text) ||
+    /^(?:[*+-]|\d+[.)])[ \t]+/.test(text) || /^\s*>/.test(text);
+  const isTableStart = idx => {
+    if (idx + 1 >= body.length) return false;
+    const header = body[idx], delim = body[idx + 1];
+    if (isBlockInterrupt(header.text) || isBlockInterrupt(delim.text)) return false;
+    const headerCells = splitPipeCells(header.raw);
+    const delimCells = splitPipeCells(delim.raw);
+    return headerCells !== null && delimCells !== null && headerCells.length === delimCells.length &&
+      delimCells.every(cell => /^:?-{1,}:?$/.test(cell));
+  };
   const close = () => {
     if (paragraph && paragraph.words > RESEARCH_DRAFT_LIMITS.paragraph) warn('paragraph-words', { line: paragraph.line, value: paragraph.words, limit: RESEARCH_DRAFT_LIMITS.paragraph });
     if (paragraph) measures.longestParagraph = Math.max(measures.longestParagraph, paragraph.words);
     paragraph = null;
   };
   measures.body = 0;
-  for (const { text: line, line: n } of body) {
+  for (let i = 0; i < body.length; i++) {
+    const { text: line, raw, line: n } = body[i];
     if (evidence.test(line)) {
+      inTable = false;
       close();
       for (const range of line.matchAll(new RegExp(`${marker.fact}(\\d+)(?:\\s*[–-]\\s*${marker.fact}(\\d+))?`, 'gu')))
         for (let id = Number(range[1]); id <= Number(range[2] ?? range[1]); id++) cited.add(id);
@@ -1634,12 +1655,18 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
     const codes = [...line.matchAll(factCode)].length;
     if (codes) { measures.codesInText += codes; warn('fact-code-in-text', { line: n, value: codes }); }
     if (/^#{2,} /.test(line)) {
+      inTable = false;
       close();
       const heading = countWords(line.replace(/^#+\s+\d+\.\s*/, ''));
       if (/^### /.test(line) && heading > RESEARCH_DRAFT_LIMITS.heading) warn('heading-words', { line: n, value: heading, limit: RESEARCH_DRAFT_LIMITS.heading });
       continue;
     }
-    if (!line.trim() || /^\s*\|/.test(line)) { close(); continue; }
+    if (!line.trim()) { inTable = false; close(); continue; }
+    if (!inTable && isTableStart(i)) { close(); inTable = true; continue; }
+    if (inTable) {
+      if (!isBlockInterrupt(line) && splitPipeCells(raw) !== null) continue;
+      inTable = false;
+    }
     if (/^(?:[*+-]|\d+[.)])[ \t]+/.test(line)) close();
     paragraph ??= { line: n, words: 0 };
     paragraph.words += words;
