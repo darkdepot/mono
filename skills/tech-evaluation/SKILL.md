@@ -16,7 +16,6 @@ description: >-
 - `<корень>/references/places.md`: правила чата назвали место работы; найди его в списке и следуй справке, иначе работай как обычно.
 - `<корень>/references/settings-check.md`: на входе с человеком;
 - `<корень>/references/simplicity.md`: у каждого нового слоя, таблицы, состояния и зависимости причина одной фразой;
-- `<корень>/references/brief.md`: перед записью брифа;
 - `<корень>/references/writing.md`: перед текстом в Linear или GitHub;
 - `<корень>/references/owner-dialog.md`: до показа итога;
 - `references/examples.md`: нужны примеры страницы;
