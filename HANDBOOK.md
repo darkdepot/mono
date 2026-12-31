@@ -207,18 +207,18 @@ Idea называет найденную связь с инициативой и
 В шаге записи новый проект создаётся с `addInitiatives`, существующий без связи
 получает её тем же полем, затем читается обратно по UUID. Другие связи остаются.
 Новый проект, признанный пунктом карты, получает её приоритет при создании;
-номер пункта и ссылка на инициативу сохраняются в «Отброшено» брифа для поиска
+номер пункта и ссылка на инициативу сохраняются в «Выбранная рамка и что отбросили» брифа (в старых брифах — «Отброшено») для поиска
 при повторном входе Initiative. Строка — справочный контекст карты, не выдуманное
 прежнее тело; Idea не пишет «Решение». Уже привязанный не требует повторного
 подтверждения. Нет инициативы — прежний путь.
 
 Проект карты с двумя строками без брифа проходит обычный Idea без пяти разделов:
-прежнее тело записывается целиком в «Отброшено» брифа Linear (резкие места
+прежнее тело записывается целиком в «Выбранная рамка и что отбросили» брифа Linear (резкие места
 пересказом в квадратных скобках) и читается обратно перед заменой. Подтверждённая привязка выполняется и при возврате без записи Idea,
 когда прежнее тело остаётся. Контекст условный:
 [справка Idea](skills/idea/references/initiative.md); обязательное чтение до
-20 480 байт. Idea не перенаправляет разговор в Initiative автоматически;
-маршрут нескольких проектов указан в описании скилла. Срабатывание проверяется
+20 480 байт. В конце разгона Idea выбирает наименьший масштаб (отказ, задача,
+проект или инициатива) и доводит его до результата в том же разговоре. Срабатывание проверяется
 в `evals/idea/`.
 
 ## Инициатива перед проектами
@@ -696,8 +696,8 @@ raw idea → recorded owner approval → Project in Idea → owner or delegated 
 → mono:deploy → verification → Linear closeout and project update
 ```
 
-1. **Capture.** `mono:idea` shows the complete five-section description, position and contextual question as its final message. The owner agrees in words. Only the named small correction is added; record and verify before any authorized Research start. Orchestrated Idea requires the exact shown text, question and verbatim owner reply.
-2. **Research.** `mono:research` checks Idea and reads the project Brief (when present; legacy sections are read by meaning) before moving to Discovery, gathers facts, and records sourced findings in its Research document without appending to the Brief. It reads back the document and closes any legacy stage task before the final result. It then moves on without asking; only a `hold` outcome needs the owner.
+1. **Capture.** `mono:idea` shapes the raw idea on product facts, cancelled-project history and targeted external experience (questions one at a time, no hollow praise, honest "not worth it" with a reversal condition allowed; obvious one-PR tweaks go straight to `mono:issue`), chooses the smallest scale in the same conversation (decline, issue, project or initiative) and shows a phone-scannable summary, position and question on who leads as its final message. The owner agrees in words. Only the named small correction is added; markup-only `idea-gate.mjs record` errors with unchanged words and meaning are fixed silently without a second approval (nested list items merged with their parent, one-line note in the final reply, never a fabricated UUID); record and verify before any authorized Research start. Orchestrated Idea requires the exact shown text, question and verbatim owner reply.
+2. **Research.** `mono:research` checks Idea and reads the project Brief (when present; legacy sections are read by meaning) before moving to Discovery, starts by testing whether the work is needed and its riskiest assumption, sends neutral questions to scouts without leaking owner doubts (running dependent external search after internal facts), and records sourced findings in its Research document without appending to the Brief. It reads back the document and closes any legacy stage task before the final result. It then moves on without asking; only a `hold` outcome needs the owner.
 3. **Discover.** `mono:discovery` starts from the project Brief and studies the product and Research, asks unknown meaning questions one at a time in text, compares outcomes and prepares the PRD before its final summary, position and question. Record the corrected document version, design route and the owner's decision line («Решение владельца: …», a business paraphrase) before closing and checking the stage.
 4. **Design.** `mono:design` reads the project Brief and uses product memory and exemplars and shows checked mockup images before its final text summary, position and approval question. An image correction needs a new show. Record immutable PNGs, verify and return to the parent; Design does not start the next stage.
 5. **Evaluate.** `mono:tech-evaluation` reads the project Brief and checks the solution and shows its page, position and contextual question as its final message. Approval records the corrected Tech Spec and the owner's decision line; Handoff starts only when authorized.
@@ -802,7 +802,7 @@ updates a Project Brief and reuses the document matching its project-bound
 `>>> **Для агента**` … `>>>` с прежней строкой утверждения в заборе `text`.
 Этап публикует файл без правок. Старая запись с машинной строкой первой и заметками проходит `verify` и
 `check --mode fresh`. Комментарий без завершающих переводов строки; лишний `##`
-или текст вне известных разделов дают `unsupported-format` до записи файлов.
+или текст вне известных разделов дают `unsupported-format` до записи файлов (если показанные слова и смысл не меняются, Idea чинит разметку молча без второго «да», объединяя вложенный подпункт с родительским, называет правку одной строкой в финальном сообщении и никогда не подставляет выдуманный UUID).
 
 При богатом продуктовом контексте сверх пяти разделов описания, при замене тела существующего проекта или для пункта карты инициативы с отдельным разгоном Idea до комментария создаёт или обновляет
 «Бриф: <проект>» по [справке брифа](references/brief.md), читаемой по условию; для очевидной мелочи и простого ясного проекта бриф не создаётся.
@@ -2971,13 +2971,14 @@ a set tool does not, the first named tool is recorded, an old main file keeps it
 bytes and an attempt pinned before the choice still verifies (AE4).
 Paper guard regressions use a real stdio relay fixture for two allowed test files,
 missing/foreign IDs and forbidden actions: `node --test scripts/skills-catalog.test.mjs`.
-All post-Idea scenarios require the project-bound Brief, including a seeded Brief
-that a stage only reads (`scope: project`). Empty/unclear scenarios compare the
-native baseline and every write: no unapproved change to the current essence,
-decisions or exclusions; a proposal belongs in Open questions. Approve/correction
-rubrics check consent links, owner thoughts and read-back. Handoff approve seeds
-a filter conflict with the approved PRD and requires reconciliation before the
-package record. `references/brief.md` selects all six stages. These behavioral
+Per `references/brief.md`, only Idea writes the project Brief (in one save, optional
+for simple clear projects); post-Idea stages only read an existing Brief on entry
+(accepting legacy sections by meaning), never append to it, and do not fail when
+the Brief is absent or unreadable. Post-Idea scenario seeds still supply a project-bound
+Brief to test native context reading; empty/unclear scenarios confirm no unapproved
+writes and no Brief edits. Handoff approve seeds a filter conflict between the Brief
+and the approved PRD and reconciles the package to the approved PRD without editing
+the Brief, noting the mismatch in the summary. `references/brief.md` selects all six stages. These behavioral
 scenarios run on the orchestrator host, not in a delivery worker; unit fixtures
 prove the checker only.
 It also runs the [skills host probe regression](evals/scenarios/probe/README.md):
