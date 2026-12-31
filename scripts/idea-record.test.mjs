@@ -96,7 +96,7 @@ for (const host of ['claude-code', 'codex']) {
     const s = setup(root, host);
     assert.equal((s.body.match(/^## /gm) ?? []).length, 3);
     assert.ok(s.comment.includes(s.draft));
-    assert.ok(s.comment.startsWith('Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\nРешение владельца: '));
+    assert.ok(s.comment.startsWith('Описание идеи утверждено и записано в проект.\n\nРешение владельца: '));
     assert.ok(s.comment.includes(`\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n\`\`\`text\nmono-idea: approved project=${projectId} sha256=`));
     assert.ok(s.comment.endsWith('\n```\n>>>'));
     assert.ok(!s.comment.includes('## Заметки'));
@@ -223,7 +223,7 @@ for (const host of ['claude-code', 'codex']) {
     for (const n of [2, 3]) for (const suffix of ['.json', '.request.json']) fs.unlinkSync(path.join(root, `dump/comments-${n}${suffix}`));
     verify(s.verify, 'pass');
     assert.match(s.body, /^## What\n/);
-    assert.ok(s.comment.startsWith('The idea description is approved and recorded in the project. Nothing is needed from the owner.\n\n'));
+    assert.ok(s.comment.startsWith('The idea description is approved and recorded in the project.\n\n'));
     // An unrelated later record with another fingerprint never stands in for the expected one;
     // prose-only edits outside the machine block keep passing.
     single.comments[1].body = noNotes;
@@ -805,7 +805,7 @@ test('MONO-558: the record starts with the human sentence and owner lines, the m
   assert.equal(run.status, 0, run.stdout + run.stderr);
   const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8'), fingerprint = ideaFingerprint(ideaDraft);
   const fence = comment.match(/^(`{3,})mono-idea-snapshot$/m)[1];
-  assert.equal(comment, 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\n' + owner.trimEnd() +
+  assert.equal(comment, 'Описание идеи утверждено и записано в проект.\n\n' + owner.trimEnd() +
     `\n\n${fence}mono-idea-snapshot\n${ideaDraft}\n${fence}\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n` +
     `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fingerprint} consent=start\n\`\`\`\n>>>`);
   const project = { id: projectId, createdAt: '2026-10-17T00:00:00Z', status: 'Idea', language: 'ru', body: fs.readFileSync(path.join(out, 'body.md'), 'utf8') };
@@ -821,7 +821,7 @@ test('MONO-558: the record starts with the human sentence and owner lines, the m
   const bare = spawnSync(process.execPath, ['scripts/idea-gate.mjs', ...args, '--out', path.join(root, 'bare')], { encoding: 'utf8' });
   assert.equal(bare.status, 0, bare.stdout + bare.stderr);
   const bareComment = fs.readFileSync(path.join(root, 'bare/comment.md'), 'utf8');
-  assert.ok(bareComment.startsWith(`Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\n${fence}mono-idea-snapshot\n`));
+  assert.ok(bareComment.startsWith(`Описание идеи утверждено и записано в проект.\n\n${fence}mono-idea-snapshot\n`));
   assert.equal(checkIdea({ mode: 'fresh', project, records: records(bareComment) }).code, 'pass');
   for (const [i, bad] of ['', 'Поправка: только поправка\n', 'Решение владельца:\n', 'Решение владельца: да\nРешение владельца: ещё\n',
     'Решение владельца: да\n```text\nx\n```\n', 'Решение владельца: да\n>>>\n', 'Решение владельца: да\nmono-idea: approved\n',
@@ -1114,30 +1114,41 @@ test('MONO-1441: record and verify support 5-section drafts without unknowns, si
 test('MONO-1452: record omits "nothing is needed from the owner" from the lead when decision has questions, and legacy records keep passing', () => sandbox(root => {
   const cases = [
     ['Russian', 'ru', '## Что\n\nСуть\n\n## Зачем\n\nПричина\n\n## Образ результата\n\nИтог\n\n## Что входит\n\n* Входит\n\n## Что не входит\n\n* Не входит',
+      '## Неизвестные',
       'Описание идеи утверждено и записано в проект.',
       'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.',
       [
         'Решение владельца: утверждено.\nВедёт оркестратор.\n**До начала работы выясню:** когда обновятся машины. От этого зависит день запуска.\n',
         'Решение владельца: утверждено.\nВедёт владелец.\nДо начала работы выясню: нужен ли экспорт. От этого зависит объём.\n',
         'Решение владельца: утверждено.\nВедёт владелец.\nКакой предел выбрать для первого запуска?\n',
+        'Решение владельца: утверждено.\nВедёт владелец.\nИспользовать https://example.org/manual?\n',
       ],
       [
         'Решение владельца: утверждено.\nВедёт оркестратор.\n',
+        'Решение владельца: на вопрос «Нужен экспорт?» ответил отказом.\nВедёт оркестратор.\n',
+        'Решение владельца: утверждено.\nПоправка: проверить a?.b.\nВедёт оркестратор.\n',
+        'Решение владельца: утверждено.\nВедёт оркестратор. Проверить a?.b.\n',
+        'Решение владельца: утверждено.\nВедёт оркестратор.\n**До начала работы выясню:**   \n',
         'Решение владельца: утверждено по заметке https://example.test/doc?v=1.\nВедёт оркестратор.\n',
       ]],
     ['English', 'en', '## What\n\nCore\n\n## Why\n\nReason\n\n## Target outcome\n\nOutcome\n\n## In scope\n\n* Included\n\n## Out of scope\n\n* Excluded',
+      '## Unknowns',
       'The idea description is approved and recorded in the project.',
       'The idea description is approved and recorded in the project. Nothing is needed from the owner.',
       [
         'Решение владельца: approved.\nВедёт оркестратор.\n**Before starting I\'ll clarify:** rollout timing. This determines the launch window.\n',
+        'Решение владельца: approved.\nВедёт владелец.\n**Questions for the owner:** confirm the limit.\n',
+        'Решение владельца: approved.\nВедёт владелец.\nUse https://example.org/manual?\n',
         'Решение владельца: approved.\nВедёт владелец.\nWhich limit should apply first?\n',
       ],
       [
         'Решение владельца: approved.\nВедёт оркестратор.\n',
+        'Решение владельца: declined the "Need export?" question.\nВедёт оркестратор.\n',
+        'Решение владельца: approved.\nВедёт оркестратор.\n**Questions:**   \n',
       ]],
   ];
 
-  for (const [linear, lang, draftText, shortLead, plainLead, withQuestions, withoutQuestions] of cases) {
+  for (const [linear, lang, draftText, unknownsHeading, shortLead, plainLead, withQuestions, withoutQuestions] of cases) {
     const sub = path.join(root, lang);
     const cfg = write(sub, 'config.json', { languages: { linear } });
     const draftFile = write(sub, 'draft.md', draftText);
@@ -1172,6 +1183,21 @@ test('MONO-1452: record omits "nothing is needed from the owner" from the lead w
       const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
       assert.equal(comment.split('\n')[0], plainLead, `${lang}/plain-${i}`);
     }
+
+    // Legacy draft with non-empty Unknowns section omits the phrase even without questions in decision.md;
+    // empty Unknowns section keeps it.
+    const plainDec = write(sub, 'plain-dec.md', withoutQuestions[0]);
+    const legacyWithUnknowns = write(sub, 'legacy-u.md', `${draftText}\n\n${unknownsHeading}\n\n1. Open item\n`);
+    const outLegacyU = path.join(sub, 'out-legacy-u');
+    const recLegacyU = cli(['record', '--draft', legacyWithUnknowns, '--project', projectId, '--decision', plainDec, '--config', cfg, '--out', outLegacyU]);
+    assert.equal(recLegacyU.status, 0, `${lang}/legacy-u: ${recLegacyU.stdout}${recLegacyU.stderr}`);
+    assert.equal(fs.readFileSync(path.join(outLegacyU, 'comment.md'), 'utf8').split('\n')[0], shortLead, `${lang}/legacy-u`);
+
+    const legacyEmptyUnknowns = write(sub, 'legacy-empty-u.md', `${draftText}\n\n${unknownsHeading}\n\n   \n`);
+    const outLegacyEmpty = path.join(sub, 'out-legacy-empty');
+    const recLegacyEmpty = cli(['record', '--draft', legacyEmptyUnknowns, '--project', projectId, '--decision', plainDec, '--config', cfg, '--out', outLegacyEmpty]);
+    assert.equal(recLegacyEmpty.status, 0, `${lang}/legacy-empty: ${recLegacyEmpty.stdout}${recLegacyEmpty.stderr}`);
+    assert.equal(fs.readFileSync(path.join(outLegacyEmpty, 'comment.md'), 'utf8').split('\n')[0], plainLead, `${lang}/legacy-empty`);
   }
 }));
 

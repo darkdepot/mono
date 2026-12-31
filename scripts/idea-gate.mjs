@@ -764,9 +764,19 @@ const IDEA_LEAD = {
     withQuestions: 'The idea description is approved and recorded in the project.',
   },
 };
-const QUESTION_LINE = /^\s*(?:\*\*|__)?(?:до начала работы выясню|вопросы?(?:\s+[^:\n]*)?|before (?:work )?starts?|before starting[^:\n]*|open questions?|questions?)\s*(?:\*\*|__)?\s*:/iu;
-const hasRecordQuestions = decisionText => Boolean(decisionText) && decisionText.split('\n').some(line =>
-  QUESTION_LINE.test(line) || stripUrls(line).includes('?'));
+const QUESTION_LABEL = /^\s*(?:\*\*|__)?(?:до начала работы выясню|вопросы?(?:\s+[^:\n]*)?|before (?:work )?starts?|before starting[^:\n]*|open questions?(?:\s+[^:\n]*)?|questions?(?:\s+[^:\n]*)?)(?:\*\*|__)?\s*:(.*)$/iu;
+const DECISION_META = /^\s*(?:решение владельца|поправка)\s*:/iu;
+function hasQuestionLine(line) {
+  const match = QUESTION_LABEL.exec(line);
+  return Boolean(match && match[1].replace(/^(?:\*\*|__)\s*/, '').trim());
+}
+function hasRecordQuestions(decisionText, foundSections) {
+  if (foundSections?.unknowns?.some(block => (block.fenced ? block.content : block.text).trim())) return true;
+  if (!decisionText) return false;
+  return decisionText.split('\n').some(line =>
+    hasQuestionLine(line) ||
+    (!DECISION_META.test(line) && /\?(?=\s|$)/u.test(line.replace(/`[^`]*`/g, ''))));
+}
 // Russian by default (no language set) and for Russian; English for English and any other language.
 const ideaLead = (config, withQuestions = false) =>
   IDEA_LEAD[[undefined, 'Russian', 'ru'].includes(config.languages?.linear) ? 'ru' : 'en'][withQuestions ? 'withQuestions' : 'plain'];
@@ -949,7 +959,7 @@ function recordIdea(options, config) {
     // MONO-558: two zones. The human sentence and the owner's lines come first, the approved
     // snapshot and optional brief stay visible, the machine line sits last in the folded agent block.
     const briefLine = hasBrief ? `Бриф: ${brief}\n\n` : '';
-    comment = `${ideaLead(config, hasRecordQuestions(ownerText))}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\n${briefLine}` +
+    comment = `${ideaLead(config, hasRecordQuestions(ownerText, found))}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\n${briefLine}` +
       `${AGENT_FOLD}\n\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint} consent=${consentMode}\n\`\`\`\n>>>`;
     // The brief link is outside the unchanged approval fingerprint.
     approvedRecord({ id: 'record', body: comment }, options['--project'], headings);
