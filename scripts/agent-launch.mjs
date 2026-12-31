@@ -14,6 +14,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CHAT_HOSTS, choicesFileOf, packDefaults, readMergedConfig, roleRoute, roleScope, settingsFile } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { namedModelEffort, sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
+import { resolveAgyModel } from './transports/agy-cli.mjs';
 import { codexRollout } from './transports/codex-cli.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
 import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
@@ -424,9 +425,14 @@ function observedModelMatches(observed, requested) {
   return SHORT_CLAUDE_MODEL.test(requested) && observed.startsWith(`claude-${requested}-`);
 }
 
+function agyExpected(model, effort) {
+  const { baseModel, effort: resolvedEffort } = resolveAgyModel(model, effort);
+  return { model: baseModel, effort: resolvedEffort };
+}
+
 function checkAntigravityQa({ model, effort, expectedModel, expectedEffort, onModelMismatch, onEffortMismatch, onContradiction }) {
-  const parsed = model ? sessionModel('antigravity', model) : null;
-  const seenModel = parsed ? (parsed.model ?? model) : null;
+  const parsed = model ? resolveAgyModel(model) : null;
+  const seenModel = parsed ? parsed.baseModel : null;
   const embeddedEffort = parsed?.effort ?? null;
   const explicitEffort = effort || null;
   if (embeddedEffort && explicitEffort && embeddedEffort !== explicitEffort) onContradiction(embeddedEffort, explicitEffort);
@@ -445,9 +451,9 @@ export function checkOwnerQaSession({ file, family, model, effort, launch, profi
       'Начните новый проход или вернитесь в сессию на этой модели и усилии');
     if (launch.family !== family) bad();
     if (antigravity) {
-      const saved = sessionModel('antigravity', launch.model, launch.effort);
+      const saved = agyExpected(launch.model, launch.effort);
       const { confirmed } = checkAntigravityQa({
-        model, effort, expectedModel: saved.model ?? launch.model, expectedEffort: saved.effort,
+        model, effort, expectedModel: saved.model, expectedEffort: saved.effort,
         onModelMismatch: bad, onEffortMismatch: bad, onContradiction: bad,
       });
       return { model: launch.model, effort: launch.effort, ...(!confirmed || launch.modelConfirmed === false ? { modelConfirmed: false } : {}) };
@@ -464,15 +470,14 @@ export function checkOwnerQaSession({ file, family, model, effort, launch, profi
   };
   if (family !== routeFamily) stop(`семья сессии не совпадает (прочитано ${family || 'неизвестно'})`);
   if (antigravity) {
-    const expected = sessionModel('antigravity', route.model, route.effort);
-    const expectedModel = expected.model ?? route.model;
+    const expected = agyExpected(route.model, route.effort);
     const { seenModel, confirmed } = checkAntigravityQa({
-      model, effort, expectedModel, expectedEffort: expected.effort,
+      model, effort, expectedModel: expected.model, expectedEffort: expected.effort,
       onModelMismatch: value => stop(`модель сессии не совпадает (прочитано ${value})`),
       onEffortMismatch: value => stop(`усилие сессии не совпадает (прочитано ${value})`),
       onContradiction: (embedded, explicit) => stop(`усилие сессии противоречит имени модели (${embedded} и ${explicit})`),
     });
-    return { model: seenModel ?? expectedModel, effort: expected.effort, ...(confirmed ? {} : { modelConfirmed: false }) };
+    return { model: seenModel ?? expected.model, effort: expected.effort, ...(confirmed ? {} : { modelConfirmed: false }) };
   }
   const matches = observedModelMatches(model, route.model);
   if (!model) stop('модель текущей сессии прочитать не удалось');
@@ -614,9 +619,8 @@ function verifyAntigravityModel(events, route, { session, env = process.env } = 
   } else {
     seen = plannerResponseModel(events) ?? {};
   }
-  const expected = sessionModel('antigravity', route.model, route.effort);
-  const expectedModel = expected.model ?? route.model;
-  if (!seen.model || !observedModelMatches(seen.model, expectedModel)) {
+  const expected = agyExpected(route.model, route.effort);
+  if (!seen.model || !observedModelMatches(seen.model, expected.model)) {
     reject(route.role, route, 'журнал Antigravity не подтвердил модель' + (seen.model ? ` (записано ${seen.model})` : ''));
   }
   if (expected.effort && seen.effort !== expected.effort) {
@@ -916,7 +920,9 @@ async function runTurn({ route, cwd, packRoot: pack }, { prompt, resume, schema,
 
 function checkObservedStageModel(route, { model, effort }, log) {
   // Unknown is said as unknown; an answer of another model is not passed off as the chosen one's.
-  const asked = sessionModel(route.engine, route.model, route.effort);
+  const asked = route.engine === 'antigravity'
+    ? agyExpected(route.model, route.effort)
+    : sessionModel(route.engine, route.model, route.effort);
   const expectedModel = asked.model ?? route.model;
   if (model !== UNCONFIRMED && !observedModelMatches(model, expectedModel)) {
     reject(route.role, route, `ответила другая модель: ${model}. Журнал: ${log}`);

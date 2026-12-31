@@ -2058,3 +2058,43 @@ test('MONO-1449: latest-default pack runs stageSession, askOnce, stageModel, and
   assert.deepEqual(checkOwnerQaSession({ file: agyQaCfg, family: 'antigravity', model: 'gemini-fixture-next', launch: { family: 'antigravity', model: 'gemini-fixture-next', effort: 'high' } }),
     { model: 'gemini-fixture-next', effort: 'high', modelConfirmed: false });
 });
+
+test('MONO-1445 r2: stage --log, verifyAgentModel, and checkOwnerQaSession verify fused gemini-latest-low/high via baseModel and reject wrong family or effort', t => {
+  const f = stageFixture(t);
+  for (const [fusedModel, expectedEffort] of [['gemini-latest-low', 'low'], ['gemini-latest-high', 'high']]) {
+    const cfg = f.write(`product/agy-${expectedEffort}.json`, config({ 'stage-research': { engine: 'antigravity', model: fusedModel } }));
+    const run = (tag, mode) => {
+      f.write('mode', mode);
+      return spawnSync(process.execPath, ['--import', terminal, launcher, 'stage', '--role', 'stage-research', ...openStage,
+        '--config', cfg, '--log', path.join(f.dir, `agy-${expectedEffort}-${tag}.jsonl`)], { cwd: f.cwd, env: f.env, encoding: 'utf8' });
+    };
+    const passed = ok(run('ok', ''));
+    assert.deepEqual([passed.model, passed.effort], ['gemini-fixture-latest', expectedEffort]);
+    assert.equal(f.calls().at(-1).args.includes('--model'), false, `${fusedModel} must omit --model`);
+    assert.match(run('bad-family', 'other-family').stderr, /ответила другая модель/);
+    assert.match(run('bad-effort', 'wrong-effort').stderr, /усилие не совпадает/);
+
+    // verifyAgentModel with fused gemini-latest-<effort>.
+    assert.deepEqual(
+      verifyAgentModel([{ type: 'PLANNER_RESPONSE', model: `gemini-fixture-latest-${expectedEffort}` }], { role: 'scout', engine: 'antigravity', model: fusedModel, effort: expectedEffort }),
+      { model: 'gemini-fixture-latest', effort: expectedEffort },
+    );
+    assert.throws(() => verifyAgentModel([{ type: 'PLANNER_RESPONSE', model: `claude-fixture-${expectedEffort}` }], { role: 'scout', engine: 'antigravity', model: fusedModel, effort: expectedEffort }), /не подтвердил модель/);
+    assert.throws(() => verifyAgentModel([{ type: 'PLANNER_RESPONSE', model: 'gemini-fixture-latest-max' }], { role: 'scout', engine: 'antigravity', model: fusedModel, effort: expectedEffort }), /усилие не совпадает/);
+
+    // checkOwnerQaSession with fused gemini-latest-<effort> (both fresh pass and launch resume).
+    const qaCfg = f.write(`product/qa-agy-${expectedEffort}.json`, config({ qa: { engine: 'antigravity', model: fusedModel } }));
+    assert.deepEqual(
+      checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: `gemini-fixture-latest-${expectedEffort}` }),
+      { model: 'gemini-fixture-latest', effort: expectedEffort },
+    );
+    assert.throws(() => checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: `claude-fixture-${expectedEffort}` }), /модель сессии не совпадает/);
+    assert.throws(() => checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: 'gemini-fixture-latest-max' }), /усилие сессии не совпадает/);
+    assert.deepEqual(
+      checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: `gemini-fixture-latest-${expectedEffort}`, launch: { family: 'antigravity', model: fusedModel, effort: expectedEffort } }),
+      { model: fusedModel, effort: expectedEffort },
+    );
+    assert.throws(() => checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: `claude-fixture-${expectedEffort}`, launch: { family: 'antigravity', model: fusedModel, effort: expectedEffort } }), /исходный запуск записан/);
+    assert.throws(() => checkOwnerQaSession({ file: qaCfg, family: 'antigravity', model: 'gemini-fixture-latest-max', launch: { family: 'antigravity', model: fusedModel, effort: expectedEffort } }), /исходный запуск записан/);
+  }
+});
