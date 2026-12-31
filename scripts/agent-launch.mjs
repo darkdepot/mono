@@ -361,13 +361,16 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const chosen = ['engine', 'transport', 'model'].some(field => config.models?.roles?.[role]?.[field] !== undefined);
   const explicitEffort = config.models?.roles?.[role]?.effort;
   const session = sessionModel(engine, model, effort);
+  const resolvedOpenModel = openModel === 'claude-latest'
+    ? (packDefaults(packRoot).models.roles[role]?.claude?.model ?? openModel)
+    : openModel;
   // `claude-second` is another Claude account of the same program.
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
   // The owner's personal choice is exact; a latest alias matches any open model of the same program,
   // and a product's `opus` and any exact Opus are one model.
   const latest = session.model === undefined;
-  const sameModel = latest || openModel === session.model || (!sources.model &&
-    [[openModel, session.model], [session.model, openModel]].some(([full, short]) => SHORT_CLAUDE_MODEL.test(short) && full.startsWith(`claude-${short}-`)));
+  const sameModel = latest || resolvedOpenModel === session.model || (!sources.model &&
+    [[resolvedOpenModel, session.model], [session.model, resolvedOpenModel]].some(([full, short]) => SHORT_CLAUDE_MODEL.test(short) && full.startsWith(`claude-${short}-`)));
   const answer = { role, engine, model, effort, chosen };
   // A new idea in Workbench always gets its own clean child session; existing project stages and CLI --log keep model splitting.
   const alwaysSplit = newIdea && !log;
@@ -377,13 +380,14 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   if (kept.target !== session.target || kept.model !== session.model)
     reject(role, route, `сессия ${resume} идёт на ${kept.model ?? running?.model}, откройте этап без --resume`);
   const openEngine = ['claude', 'codex', 'antigravity'].find(name => openTarget === name || openTarget.startsWith(name + '-')) ?? openTarget;
-  const openSession = !chosen ? sessionModel(openEngine, openModel, explicitEffort) : null;
+  const openSession = !chosen ? sessionModel(openEngine, resolvedOpenModel, explicitEffort) : null;
   const spawnFields = chosen
     ? { ...session, ...(sameProgram ? { target: openTarget } : {}) }
     : { target: openTarget, ...(openSession.model ? { model: openSession.model } : {}), ...(openSession.effort ? { effort: openSession.effort } : {}) };
   const label = STAGE_LABELS[role], name = sessionName(`${label}: ${title}`);
   const effectiveEngine = chosen ? engine : openEngine;
-  const effectiveModel = chosen ? (session.model ?? model) : (spawnFields.model ?? openModel);
+  const stripAgySuffix = value => effectiveEngine === 'antigravity' ? value.replace(/-(?:none|low|medium|high|xhigh|max)$/u, '') : value;
+  const effectiveModel = chosen ? (session.model ?? stripAgySuffix(model)) : (spawnFields.model ?? stripAgySuffix(resolvedOpenModel));
   const effectiveEffort = chosen ? kept.effort : spawnFields.effort;
   const picked = `${effectiveModel} в ${effectiveEngine}${effectiveEffort ? `, усилие ${effectiveEffort}` : ''}`;
   // An Antigravity session cannot see its own model; outside the Workbench the command reads it from the init event.
@@ -403,9 +407,9 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
       configLine,
       (newIdea ? '' : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. ') + 'Делай только этот этап: следующий откроет оркестратор.',
       newIdea
-        ? 'Верни оркестратору итог одним из четырёх исходов (отказ с причиной и условием смены мнения; задача — ключ, ссылка, UUID и подтверждённое согласие; проект — ссылка, кто ведёт и бриф при наличии; инициатива — ссылка, кто ведёт и готовый первый проект) либо вопрос владельцу.'
+        ? 'Верни оркестратору итог одним из четырёх исходов (отказ с причиной и условием смены мнения; задача — ключ, ссылка, UUID, подтверждённое согласие и стартовать ли сразу; проект — ссылка, кто ведёт и бриф при наличии; инициатива — ссылка, кто ведёт и готовый первый проект) либо вопрос владельцу.'
         : 'Верни ссылку на записанный в Linear результат этапа или вопрос владельцу.',
-      `Последней строкой в ответе и в комментарии проекта о результате этапа напиши: «${modelLine}».` +
+      `Последней строкой в ответе${newIdea ? ' (и в комментарии проекта, если он создан)' : ' и в комментарии проекта о результате этапа'} напиши: «${modelLine}».` +
         (log && effectiveEngine === 'antigravity' ? '' : ` Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`),
     ].join('\n\n');
   if (log) return { route: { ...(running ?? route), role }, task: text };

@@ -600,8 +600,26 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
     assert.ok(res.spawnAgent.task.includes('DEMO'));
     assert.match(res.spawnAgent.task, /ещё одну сессию «Идеи» внутри не открывай/);
     assert.match(res.spawnAgent.task, /отказ.*задача.*проект.*инициатива/i);
+    assert.match(res.spawnAgent.task, /Последней строкой в ответе \(и в комментарии проекта, если он создан\)/);
     if (openTarget === 'antigravity') assert.match(res.spawnAgent.task, /не подтверждено/);
   }
+
+  // Review blocker 2: latest aliases never leak literally into spawnAgent.model (claude-latest resolves via pack, gemini-latest-* strips effort and omits model).
+  const claudeLatestOpen = stageSession({ role: 'stage-idea', file: emptyCfg, title: 'Фильтр', task: words, openTarget: 'claude-second', openModel: 'claude-latest' });
+  assert.deepEqual([claudeLatestOpen.spawnAgent.target, claudeLatestOpen.spawnAgent.model], ['claude-second', claude]);
+  assert.equal(Object.hasOwn(claudeLatestOpen.spawnAgent, 'effort'), false);
+
+  const agyLatestFusedOpen = stageSession({ role: 'stage-idea', file: emptyCfg, title: 'Фильтр', task: words, openTarget: 'antigravity', openModel: 'gemini-latest-high' });
+  assert.deepEqual([agyLatestFusedOpen.spawnAgent.target, agyLatestFusedOpen.spawnAgent.effort], ['antigravity', 'high']);
+  assert.equal(Object.hasOwn(agyLatestFusedOpen.spawnAgent, 'model'), false);
+
+  const agyLatestFusedCfg = makeCfg('agy-latest-low.json', { 'stage-idea': { engine: 'antigravity', model: 'gemini-latest-low' } });
+  const agyLatestFusedExplicit = stageSession({ role: 'stage-idea', file: agyLatestFusedCfg, title: 'Фильтр', task: words, openTarget: 'claude', openModel: claude });
+  assert.deepEqual([agyLatestFusedExplicit.spawnAgent.target, agyLatestFusedExplicit.spawnAgent.effort], ['antigravity', 'low']);
+  assert.equal(Object.hasOwn(agyLatestFusedExplicit.spawnAgent, 'model'), false);
+  const agyLatestFusedSame = stageSession({ role: 'stage-idea', file: agyLatestFusedCfg, title: 'Фильтр', task: words, openTarget: 'antigravity', openModel: 'gemini-4-neon' });
+  assert.deepEqual([agyLatestFusedSame.spawnAgent.target, agyLatestFusedSame.spawnAgent.effort], ['antigravity', 'low']);
+  assert.equal(Object.hasOwn(agyLatestFusedSame.spawnAgent, 'model'), false);
 
   // Effort-only override on new idea keeps open target/model and passes the requested effort.
   const effortCfg = makeCfg('effort.json', { 'stage-idea': { effort: 'max' } });
@@ -661,6 +679,14 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
     const res = stageSession({ role, file: allSameCfg, project, title: 'Проект', lead: 'owner', openTarget: 'claude', openModel: claude });
     assert.equal(res.spawnAgent, null, `${role} with --project must not split on same model`);
   }
+  // Existing project with explicit gemini-latest-low splits without literal model from Claude and stays in open Antigravity session.
+  const projectAgyLatestCfg = makeCfg('proj-agy-latest.json', { 'stage-design': { engine: 'antigravity', model: 'gemini-latest-low' } });
+  const projSplit = stageSession({ role: 'stage-design', file: projectAgyLatestCfg, project, title: 'Проект', lead: 'owner', openTarget: 'claude', openModel: claude });
+  assert.deepEqual([projSplit.spawnAgent.target, projSplit.spawnAgent.effort], ['antigravity', 'low']);
+  assert.equal(Object.hasOwn(projSplit.spawnAgent, 'model'), false);
+  assert.match(projSplit.spawnAgent.task, /Последней строкой в ответе и в комментарии проекта о результате этапа/);
+  const projStay = stageSession({ role: 'stage-design', file: projectAgyLatestCfg, project, title: 'Проект', lead: 'owner', openTarget: 'antigravity', openModel: 'gemini-latest-high' });
+  assert.equal(projStay.spawnAgent, null);
 });
 
 test('MONO-1220: the CLI answers for a stage and reads the model of the current reply', t => {
