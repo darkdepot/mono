@@ -1995,6 +1995,7 @@ const EXPLICIT_SECRET_ENV = new Set([
   'OPENAI_API_KEY', 'CODEX_API_KEY',
   'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
   'LINEAR_API_KEY', 'KIMI_API_KEY', 'GEMINI_API_KEY', 'XAI_API_KEY', 'MINIMAX_API_KEY',
+  'EXA_API_KEY', 'NIA_API_KEY',
   'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
   'NPM_TOKEN', 'NODE_AUTH_TOKEN',
 ]);
@@ -2006,12 +2007,27 @@ function collectEnvSecrets(env = process.env, route = null) {
   if (typeof route?.credentialEnv === 'string' && route.credentialEnv) explicit.add(route.credentialEnv);
   if (typeof route?.provider?.credentialEnv === 'string' && route.provider.credentialEnv) explicit.add(route.provider.credentialEnv);
   const secrets = [];
+  const addSecret = (value, minLength) => {
+    if (typeof value !== 'string' || !value) return;
+    if (value.length >= minLength) secrets.push(value);
+    const trimmed = value.trim();
+    if (trimmed !== value && trimmed.length >= minLength) secrets.push(trimmed);
+  };
   for (const [key, value] of Object.entries(source)) {
     if (typeof value !== 'string' || !value) continue;
     if (explicit.has(key)) {
-      if (value.length >= 4) secrets.push(value);
-    } else if (SECRET_ENV_PATTERN.test(key) && value.length >= 6 && !/^(?:true|false|null|none|undefined|\d+)$/i.test(value)) {
-      secrets.push(value);
+      addSecret(value, 4);
+    } else if (/^(?:HTTPS?_PROXY|https?_proxy)$/u.test(key)) {
+      try {
+        const parsed = new URL(value.trim());
+        if (parsed.password) {
+          addSecret(parsed.password, 4);
+          try { addSecret(decodeURIComponent(parsed.password), 4); } catch {}
+          if (parsed.username) addSecret(`${parsed.username}:${parsed.password}`, 4);
+        }
+      } catch {}
+    } else if (SECRET_ENV_PATTERN.test(key) && !/^(?:true|false|null|none|undefined|\d+)$/i.test(value.trim())) {
+      addSecret(value, 6);
     }
   }
   const codexHome = source?.CODEX_HOME || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');

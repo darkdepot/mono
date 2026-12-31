@@ -433,6 +433,16 @@ test('three scout definitions get the scout model and effort without tool lists 
     const started = new Date(Math.ceil(fs.statSync(generated).mtimeMs) + 1000).toISOString();
     const options = { role: 'scout', kind, file, host: claudeHost, definition: generated,
       name: kind + '-scout', 'session-started': started };
+    if (kind === 'web') {
+      assert.deepEqual(
+        [await prepareAgentLaunch({ ...options, delegated: true }, goodLogins),
+          await prepareAgentLaunch({ role: 'scout', kind, file, host: claudeHost, delegated: true, name: 'mono:web-scout' }, goodLogins),
+          await prepareAgentLaunch(options, goodLogins),
+          await prepareAgentLaunch({ ...options, host: 'codex' }, goodLogins)].map(res => [res.mode, res.quarantine]),
+        [['claude-cli', true], ['claude-cli', true], ['claude-cli', true], ['claude-cli', true]],
+      );
+      continue;
+    }
     assert.equal((await prepareAgentLaunch({ ...options, delegated: true }, goodLogins)).mode, 'claude-agent');
     assert.equal((await prepareAgentLaunch({ role: 'scout', kind, file, host: claudeHost, delegated: true, name: `mono:${kind}-scout` }, goodLogins)).mode, 'claude-cli',
       'the Agent call of a shared role takes no exact version');
@@ -884,13 +894,13 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.equal(JSON.parse(successfulTool.stdout).result, 'scout finding');
 
   f.write('prompt.md', 'another model');
-  const mismatch = run('web', claudeHost, 'web.jsonl');
+  const mismatch = run('code', claudeHost, 'code-mismatch.jsonl');
   assert.equal(mismatch.status, 1);
   assert.equal(mismatch.stdout, '');
   assert.match(mismatch.stderr, /scout .*ответила другая модель: wrong-model/);
-  const web = JSON.parse(fs.readFileSync(observed, 'utf8'));
-  assert.equal(web.args.includes('--tools'), false);
-  assert.equal(web.args.includes('--disallowedTools'), false);
+  const codeMismatch = JSON.parse(fs.readFileSync(observed, 'utf8'));
+  assert.equal(codeMismatch.args.includes('--tools'), false);
+  assert.equal(codeMismatch.args.includes('--disallowedTools'), false);
 
   for (const [kind, expected] of [
     ['model', /выбранная модель недоступна в Claude Code/],

@@ -16,6 +16,8 @@ import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { namedModelEffort, sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { resolveAgyModel } from './transports/agy-cli.mjs';
 import { codexRollout } from './transports/codex-cli.mjs';
+import { buildPublicMcpConfig, validateQuarantineInit } from './transports/claude-cli.mjs';
+import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
 import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
@@ -54,8 +56,9 @@ export function runSecondVoiceProcess(
   } = {},
 ) {
   return new Promise(resolve => {
+    const abortSignal = () => typeof signal?.reason === 'string' && signal.reason.startsWith('SIG') ? signal.reason : 'SIGTERM';
     if (signal?.aborted) {
-      resolve({ status: null, signal: 'SIGTERM', stdout: '', stderr: '', error: null, interrupted: true, stallNotifications: 0 });
+      resolve({ status: null, signal: abortSignal(), stdout: '', stderr: '', error: null, interrupted: true, stallNotifications: 0 });
       return;
     }
     const spawnedEpoch = Date.now();
@@ -100,7 +103,7 @@ export function runSecondVoiceProcess(
     const onSigInt = () => interrupt('SIGINT');
     const onSigTerm = () => interrupt('SIGTERM');
     const onSigHup = () => interrupt('SIGHUP');
-    const onAbort = () => interrupt('SIGTERM');
+    const onAbort = () => interrupt(abortSignal());
     const interrupt = sig => {
       if (interrupted) return;
       interrupted = true;
@@ -214,10 +217,28 @@ export function agentRoute({ role, host, file, profile }, settings) {
 const reject = (role, route, reason) => { throw new Error(redactError(`${role} (${route.model}): ${reason}`)); };
 
 const isStage = role => /^stage-/u.test(role);
+const isQuarantinedWebScout = ({ role, kind } = {}) => role === 'scout' && kind === 'web';
+
+function webScoutRoute(options) {
+  if (!CHAT_HOSTS.includes(options.host)) throw new Error('укажите хост claude-code, codex или antigravity');
+  const configured = agentRoute({ ...options, host: 'claude-code' });
+  if (configured.engine === 'claude' && modelFamily(configured, packRoot) === 'claude') {
+    return { route: configured, modelFallback: null };
+  }
+  return {
+    route: agentRoute({ role: 'scout', host: 'claude-code' }, {}),
+    modelFallback: {
+      requestedModel: configured.model,
+      requestedEffort: configured.effort,
+      reason: 'карантин web-scout работает только в Claude',
+    },
+  };
+}
 
 function launchMode({ role, kind, host, delegated, definition, name }, route, workbench, otherChat) {
   const [engine, agent] = NATIVE[host];
   if (role === 'second-voice') return PROCESSES[route.engine];
+  if (isQuarantinedWebScout({ role, kind })) return 'claude-cli';
   if (role === 'qa') {
     if (route.engine !== 'claude') return PROCESSES[route.engine];
     if (host !== 'claude-code') return 'claude-cli';
@@ -306,7 +327,8 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
   const otherChat = workbench && ['codex', 'antigravity'].includes(workbenchClient(options.role, budget));
   const voice = options.role === 'second-voice' && (options.host === 'claude-code' || otherChat);
   if (workbench && voice) checkLaunch(options, undefined, budget);
-  const route = agentRoute(options);
+  const quarantine = isQuarantinedWebScout(options);
+  const { route, modelFallback } = quarantine ? webScoutRoute(options) : { route: agentRoute(options), modelFallback: null };
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
   const mode = launchMode(options, route, workbench, otherChat);
@@ -332,7 +354,7 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
     const { model, effort } = sessionModel(route.engine, route.model, route.effort);
     agentParams = { ...(model ? { model } : {}), effort };
   }
-  return { role: options.role, ...route, mode, ...(agentParams ? { agentParams } : {}) };
+  return { role: options.role, ...route, mode, ...(quarantine ? { quarantine: true } : {}), ...(modelFallback ? { modelFallback } : {}), ...(agentParams ? { agentParams } : {}) };
 }
 
 const STAGE_LABELS = { 'stage-idea': 'Идея', 'stage-research': 'Исследование', 'stage-discovery': 'Требования',
@@ -891,11 +913,15 @@ function stageModel(saved, start, earlier) {
   return { model: seen.model ?? UNCONFIRMED, effort: seen.effort ?? UNCONFIRMED };
 }
 // One turn of the chosen program, for a stage and a one-shot helper alike. `reason` says why there is no answer to use.
-async function runTurn({ route, cwd, packRoot: pack }, { prompt, resume, schema, log, fd, onSession = () => {}, ...watch }) {
-  const program = PROGRAMS[route.engine], env = { ...program.environment(route), [BOUND_PACK_ENV]: pack };
+async function runTurn({ route, cwd, packRoot: pack }, { prompt, resume, schema, log, fd, quarantine, onSession = () => {}, ...watch }) {
+  const program = PROGRAMS[route.engine];
+  const env = quarantine
+    ? program.quarantineEnvironment(route, quarantine.sourceEnv, { tmpDir: quarantine.tmpDir })
+    : { ...program.environment(route), [BOUND_PACK_ENV]: pack };
+  const redactionEnv = quarantine ? { ...quarantine.sourceEnv, ...env } : env;
   const { command, args, stdin } = route.engine === 'codex' ? { command: 'codex', args: codexArguments(route, resume), stdin: prompt }
-    : program.invocation({ thread_id: resume ?? (route.engine === 'claude' ? randomUUID() : null), packRoot: pack,
-      model_launch: { model_parameter: route.model, effort_parameter: route.effort } }, { prompt, resume });
+    : program.invocation({ thread_id: resume ?? (route.engine === 'claude' ? randomUUID() : null), packRoot: quarantine ? null : pack,
+      model_launch: { model_parameter: route.model, effort_parameter: route.effort } }, { prompt, resume, quarantine });
   if (schema && route.engine !== 'codex') args.push('--json-schema', JSON.stringify(schema));
   else if (schema) {
     const file = path.join(cwd, 'schema.json');
@@ -903,47 +929,79 @@ async function runTurn({ route, cwd, packRoot: pack }, { prompt, resume, schema,
     args.push('--output-schema', file);
   }
   if (route.engine === 'codex') args.push('-');
-  const redact = value => typeof value === 'string' ? redactSecrets(value, env, route, SECRET_FORMATS) : value;
+  const redact = value => typeof value === 'string' ? redactSecrets(value, redactionEnv, route, SECRET_FORMATS) : value;
   // Redacting the values, not the line, keeps the journal readable as JSON.
   const clean = value => JSON.stringify(value, (_, entry) => redact(entry));
   const decoder = new StringDecoder('utf8'), events = [];
-  let rest = '', start = {}, session = null;
+  const controller = quarantine ? new AbortController() : null;
+  const onParentAbort = () => controller?.abort(quarantine?.signal?.reason);
+  if (quarantine?.signal) {
+    if (quarantine.signal.aborted) onParentAbort();
+    else quarantine.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  let rest = '', start = {}, session = null, quarantineViolation = null, quarantineInit = null, timedOut = false;
+  const timeout = quarantine && Number.isFinite(quarantine.timeoutMs) && quarantine.timeoutMs > 0
+    ? setTimeout(() => { timedOut = true; controller.abort(); }, quarantine.timeoutMs) : null;
   const take = line => {
-    if (!line.trim()) return;
+    if (!line.trim() || quarantineViolation) return;
     const event = parseJson(line);
     fs.appendFileSync(fd, (event === undefined ? redact(line) : clean(event)) + '\n');
     if (!event || typeof event !== 'object') return;
     events.push(event);
+    if (quarantine && event.type === 'system' && event.subtype === 'init') {
+      const checked = validateQuarantineInit(event, quarantine.allowedServers);
+      if (!checked.ok) {
+        quarantineViolation = redact(checked.reason);
+        controller.abort();
+        return;
+      }
+      quarantineInit = checked;
+    }
     const id = program.startIdentity(event)?.thread_id;
     if (!id) return;
     start = event;
     session = id;
     onSession(id);
   };
-  const result = await runSecondVoiceProcess(command, args, { ...watch, cwd, env, input: stdin, maxBuffer: Infinity,
-    onStdout: data => {
-      const lines = (rest + decoder.write(data)).split('\n');
-      rest = lines.pop();
-      lines.forEach(take);
-    } });
+  let result;
+  try {
+    if (quarantine) await new Promise(resolve => setImmediate(resolve));
+    quarantine?.onChildState?.(true);
+    result = await runSecondVoiceProcess(command, args, { ...watch, ...(controller ? { signal: controller.signal } : {}), cwd, env, input: stdin, maxBuffer: Infinity,
+      onStdout: data => {
+        const lines = (rest + decoder.write(data)).split('\n');
+        rest = lines.pop();
+        lines.forEach(take);
+      } });
+  } finally {
+    quarantine?.onChildState?.(false);
+    clearTimeout(timeout);
+    quarantine?.signal?.removeEventListener('abort', onParentAbort);
+  }
   take(rest);
   const turn = events.slice(Math.max(0, events.findLastIndex(event => event.type === 'turn.started')));
   const answer = schema ? program.structured(turn) : program.answer(turn), failed = program.failed(turn);
-  const answered = schema ? answer !== null && typeof answer === 'object' : typeof answer === 'string' && answer.trim() !== '';
+  const answered = !quarantineViolation && !timedOut && (schema ? answer !== null && typeof answer === 'object' : typeof answer === 'string' && answer.trim() !== '');
   let reason = null;
-  if (result.status !== 0 || !answered || !(session ?? resume) || failed) {
+  if (quarantineViolation || timedOut || result.status !== 0 || !answered || !(session ?? resume) || failed || (quarantine && !quarantineInit)) {
     fs.writeFileSync(log + '.stderr.log', redact(result.stderr), { mode: 0o600 });
     const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
     // A line about an MCP server is that server's login, not the program's.
-    const errors = [...result.stderr.split('\n').filter(line => !/\bmcp\b/iu.test(line)), failed ? JSON.stringify([claudeResult(turn), turn.at(-1)]) : ''];
-    reason = cause ? program.errors[cause] : result.error ? `ошибка запуска ${program.name} (${result.error.code})`
-      : result.signal ? `${program.name} остановлен сигналом ${result.signal}`
-        : errors.some(line => SIGNED_OUT.test(line)) ? `нет входа в ${program.name}`
-          : result.status ? `${program.name} вернул код ${result.status}`
-            : failed && events.length ? `${program.name} завершил ход с ошибкой`
-              : !answered ? `${program.name} не вернул ${schema ? 'заключение по схеме' : 'ответ'}` : `${program.name} не назвал сессию`;
+    const nonMcpStderr = result.stderr.split('\n').filter(line => !/\bmcp\b/iu.test(line)).join('\n');
+    const errors = [...nonMcpStderr.split('\n'), failed ? JSON.stringify([claudeResult(turn), turn.at(-1)]) : ''];
+    const signedOut = errors.some(line => SIGNED_OUT.test(line)) || (Boolean(quarantine) && claudeLoginFailure({ stdout: result.stdout, stderr: nonMcpStderr }));
+    reason = quarantineViolation
+      ?? (timedOut ? `карантин web-scout остановлен по таймауту (${Math.round(quarantine.timeoutMs / 1000)} с)`
+        : cause ? program.errors[cause]
+          : result.error ? (quarantine ? `карантин web-scout недоступен: не найден Claude CLI (${result.error.code}); откат в обычную сессию запрещён` : `ошибка запуска ${program.name} (${result.error.code})`)
+            : result.signal ? `${program.name} остановлен сигналом ${result.signal}`
+              : signedOut ? (quarantine ? 'карантин web-scout недоступен: нет входа в Claude Code; откат в обычную сессию запрещён' : `нет входа в ${program.name}`)
+                : result.status ? `${program.name} вернул код ${result.status}`
+                  : quarantine && !quarantineInit ? 'карантин web-scout не подтверждён: отсутствует событие system.init'
+                    : failed && events.length ? `${program.name} завершил ход с ошибкой`
+                      : !answered ? `${program.name} не вернул ${schema ? 'заключение по схеме' : 'ответ'}` : `${program.name} не назвал сессию`);
   }
-  return { reason, answered, start, session: session ?? resume, answer: answered ? JSON.parse(clean(answer)) : null };
+  return { reason, answered, start, session: session ?? resume, events, quarantineInit, answer: !reason && answered ? JSON.parse(clean(answer)) : null };
 }
 
 function checkObservedStageModel(route, { model, effort }, log) {
@@ -1002,29 +1060,87 @@ async function runStage(options) {
 }
 
 // One task to a fresh session of the chosen program, one answer: a scout, the idea helper or the second voice.
-async function askOnce(route, options, { cwd = process.cwd(), schema, prefix = '', budget }) {
+async function askOnce(route, options, { cwd = process.cwd(), schema, prefix = '', budget, quarantine }) {
   if (!options.log || !options.prompt) reject(route.role, route, 'укажите новый файл журнала в --log и файл задания в --prompt');
   const prompt = fs.readFileSync(options.prompt, 'utf8'), log = path.resolve(options.log), job = { route, cwd, packRoot };
   if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
   const fd = fs.openSync(log, 'wx', 0o600);
   let turn;
-  try { turn = await runTurn(job, { prompt: launchTiming(options, budget) + prefix + prompt, schema, log, fd }); }
+  try { turn = await runTurn(job, { prompt: launchTiming(options, budget) + prefix + prompt, schema, log, fd, quarantine }); }
   finally { fs.closeSync(fd); }
   if (turn.reason) reject(route.role, route, `${turn.reason}. Журнал: ${log}`);
-  const { session, start, answer } = turn, observed = stageModel({ ...job, session }, start, 0);
+  const { session, start, answer, events, quarantineInit } = turn;
+  const observed = quarantine
+    ? (() => {
+      const seen = recordedModel(events);
+      return { model: seen.model ?? start?.model ?? UNCONFIRMED, effort: seen.effort ?? UNCONFIRMED };
+    })()
+    : stageModel({ ...job, session }, start, 0);
   checkObservedStageModel(route, observed, log);
-  return { role: route.role, engine: route.engine, requestedModel: route.model, requestedEffort: route.effort, session, ...observed, log, result: answer };
+  return {
+    role: route.role, engine: route.engine, requestedModel: route.model, requestedEffort: route.effort,
+    session, ...observed, log, result: answer,
+    ...(quarantineInit ? { quarantine: true, unavailableMcp: quarantineInit.unavailableMcp } : {}),
+  };
 }
 
-async function runHelper(options) {
+const QUARANTINE_MCP_NOTE = 'Если часть публичных MCP-серверов недоступна, продолжай работу с оставшимися и явно укажи в итоге, каких инструментов не было.';
+const QUARANTINE_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+export async function runHelper(options, { timeoutMs, sourceEnv = process.env } = {}) {
   if (!isHelper(options.role)) throw new Error('scout: для запуска нужна роль scout или idea-helper');
-  const { mode, ...route } = await prepareAgentLaunch(options);
+  const { mode, quarantine: isQuarantine, modelFallback, ...route } = await prepareAgentLaunch(options);
   if (!mode.endsWith('-cli')) reject(route.role, route, 'для этой роли используйте ' + mode);
   const task = options.task ? fs.readFileSync(options.task, 'utf8') : '';
   if (options.task && !task.trim()) reject(route.role, route, 'файл задания разведчика пуст');
   const body = route.role === 'scout' ? definitionParts(fs.readFileSync(path.join(packRoot, 'agents', options.kind + '-scout.md'), 'utf8')).body
     : 'Собери факты по заданию. Только чтение: ничего не меняй и не записывай.';
-  return askOnce(route, options, { prefix: [body, task].filter(Boolean).join('\n\n') + '\n\n', budget: { seconds: 300 } });
+  const prefix = [body, isQuarantine ? QUARANTINE_MCP_NOTE : '', task].filter(Boolean).join('\n\n') + '\n\n';
+  if (!isQuarantine) return askOnce(route, options, { prefix, budget: { seconds: 300 } });
+  const tmpBase = fs.realpathSync(os.tmpdir());
+  const abort = new AbortController();
+  let tempRoot = null, signalSeen = null, childActive = false;
+  const removeTemp = () => {
+    if (tempRoot && path.isAbsolute(tempRoot) && tempRoot.startsWith(tmpBase + path.sep + 'mono-web-scout-')) {
+      try { fs.rmSync(tempRoot, { recursive: true, force: true }); } catch {}
+    }
+  };
+  const onSignal = sig => {
+    if (signalSeen) return;
+    signalSeen = sig;
+    abort.abort(sig);
+    if (!childActive) removeTemp();
+  };
+  const handlers = QUARANTINE_SIGNALS.map(sig => [sig, () => onSignal(sig)]);
+  for (const [sig, fn] of handlers) process.on(sig, fn);
+  process.once('exit', removeTemp);
+  try {
+    tempRoot = fs.mkdtempSync(path.join(tmpBase, 'mono-web-scout-'));
+    const cwd = path.join(tempRoot, 'cwd');
+    const tmpDir = path.join(tempRoot, 'tmp');
+    fs.mkdirSync(cwd, { mode: 0o700 });
+    fs.mkdirSync(tmpDir, { mode: 0o700 });
+    const mcpConfig = buildPublicMcpConfig(sourceEnv);
+    const mcpConfigPath = path.join(tempRoot, 'public-mcp.json');
+    fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfig), { flag: 'wx', mode: 0o600 });
+    const defaultTimeoutMs = (packDefaults(packRoot).waits?.helperSec ?? 2100) * 1000;
+    const result = await askOnce(route, options, {
+      cwd, prefix, budget: { seconds: 300 },
+      quarantine: {
+        mcpConfigPath, tmpDir, sourceEnv, signal: abort.signal,
+        onChildState: active => { childActive = active; },
+        allowedServers: new Set(Object.keys(mcpConfig.mcpServers)),
+        timeoutMs: timeoutMs ?? defaultTimeoutMs,
+      },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    if (signalSeen) reject(route.role, route, `Claude Code остановлен сигналом ${signalSeen}`);
+    return { ...result, ...(modelFallback ? { modelFallback } : {}) };
+  } finally {
+    removeTemp();
+    process.removeListener('exit', removeTemp);
+    for (const [sig, fn] of handlers) process.removeListener(sig, fn);
+  }
 }
 
 async function runSecondVoice(options) {
