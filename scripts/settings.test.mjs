@@ -178,7 +178,10 @@ test('MONO-602 preserves Claude family for exact Claude model names on Second Vo
   const claudeNames = [
     model('second-voice', 'claude'),
     defaults.models.legacyNames['second-voice-alt'].claude[0],
+    'opus',
     'sonnet',
+    'haiku',
+    'fable',
     'claude-fixture-custom',
   ];
   for (const name of claudeNames) {
@@ -266,6 +269,21 @@ test('aliases follow the pack model of the role and family; the family is the pr
   assert.equal(settings.sources['models.codex.worker-default.effort'], 'pack');
   assert.throws(() => resolveAliases({ models: { roles: { 'worker-default': { engine: 'claude', model: 'gpt-latest' } } } }), /another family/);
   assert.throws(() => resolveAliases({ models: { roles: { 'orchestrator': { model: 'gpt-latest' } } } }), /no gpt model/);
+  // MONO-1449: gemini-latest works across roles and hosts; claude-latest and short Claude names work for any role.
+  const agySettings = readSettings({ config: { models: { roles: { 'worker-default': { model: 'gemini-latest' }, 'stage-idea': { model: 'gemini-latest', effort: 'low' }, 'code-review': { model: 'gemini-latest' } } } }, overlay: false });
+  assert.deepEqual(agySettings.errors, []);
+  assert.deepEqual([agySettings.effective.models.codex['worker-default'].engine, agySettings.effective.models.codex['worker-default'].model], ['antigravity', model('worker-default', 'antigravity')]);
+  assert.deepEqual([agySettings.effective.models['claude-code']['stage-idea'].engine, agySettings.effective.models['claude-code']['stage-idea'].effort], ['antigravity', 'low']);
+  assert.equal(agySettings.effective.models.codex['code-review'].engine, 'antigravity');
+  assert.throws(() => resolveAliases({ models: { roles: { 'worker-default': { engine: 'claude', model: 'gemini-latest' } } } }), /another family/);
+  assert.throws(() => resolveAliases({ models: { roles: { orchestrator: { model: 'gemini-latest' } } } }), /no antigravity model/);
+  for (const short of ['opus', 'sonnet', 'haiku', 'fable', 'claude-latest']) {
+    for (const role of ['scout', 'stage-research', 'worker-default', 'code-review', 'code-review-checker', 'qa']) {
+      const route = runtime.resolveRole(role, { models: { roles: { [role]: { engine: 'claude', model: short } } } }, { host: 'claude-code' });
+      assert.equal(route.engine, 'claude', `${role}:${short}`);
+      assert.equal(route.model, short === 'claude-latest' ? model(role, 'claude') : short, `${role}:${short}`);
+    }
+  }
 });
 
 test('deprecated fields warn once each through the config check; pairing records and the lane switch stay quiet', () => {

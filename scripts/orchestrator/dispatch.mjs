@@ -85,10 +85,13 @@ export function renderDispatch(template, values) {
   return rendered;
 }
 
+const LATEST_MODEL_NAMES = { "gpt-latest": "GPT", "claude-latest": "Claude", "gemini-latest": "Gemini" };
 // MONO-1247: a model the way the owner calls it, by its own word: Opus, Astra, Neon; without the family, version and effort.
 export function modelName(model) {
-  const word = String(model).split(/[^a-z]+/iu).find(part => part && !/^(claude|gpt|gemini|latest|low|medium|high|xhigh|max)$/iu.test(part));
-  return word ? word[0].toUpperCase() + word.slice(1) : String(model);
+  const text = String(model);
+  if (Object.hasOwn(LATEST_MODEL_NAMES, text)) return LATEST_MODEL_NAMES[text];
+  const word = text.split(/[^a-z]+/iu).find(part => part && !/^(claude|gpt|gemini|latest|low|medium|high|xhigh|max)$/iu.test(part));
+  return word ? word[0].toUpperCase() + word.slice(1) : text;
 }
 const REASONS = { "usage-limit": name => `у ${name} кончился лимит`, capacity: name => `перегрузка у ${name}`,
   "rate-limit": name => `у ${name} временное ограничение запросов`, network: () => "сбой сети", model: name => `модель ${name} недоступна` };

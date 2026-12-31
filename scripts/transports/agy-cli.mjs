@@ -2,7 +2,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
-import { packDefaults } from "../settings.mjs";
 import { readJsonLines } from "./journal.mjs";
 
 const EFFORT_SUFFIX = /^(.+)-(none|low|medium|high|xhigh|max)$/u;
@@ -10,27 +9,20 @@ const EFFORT_SUFFIX = /^(.+)-(none|low|medium|high|xhigh|max)$/u;
 const READ_TOOLS = new Set(["read_file", "view_file", "grep_search", "find_by_name", "list_dir"]);
 const unavailable = reason => `unavailable: ${reason}`;
 
-function knownAgyModels(models) {
-  if (models) return models;
-  try { return packDefaults().models.antigravityModels ?? {}; }
-  catch { return {}; }
-}
-
-// Passes the requested model identifier and effort directly to agy; fuses known split-effort
-// models so agy receives the matching tier without rejecting unknown or host-managed models.
-export function resolveAgyModel(model, effort, models) {
+// Passes manual pins directly with separate --model and --effort flags, omits --model
+// for gemini-latest, and still splits already-fused <model>-<effort> names.
+export function resolveAgyModel(model, effort) {
   if (typeof model !== "string" || !model.trim()) {
     throw new Error("agy-cli requires a model identifier");
   }
-  const known = knownAgyModels(models);
+  if (model === "gemini-latest") {
+    return { requestedModel: model, baseModel: model, effort: effort ?? null, cliModel: null, cliEffort: effort ?? null, fused: false };
+  }
   const fused = EFFORT_SUFFIX.exec(model);
   if (fused) {
     const [, baseModel, embedded] = fused;
     const cliEffort = effort ?? embedded;
     return { requestedModel: model, baseModel, effort: cliEffort, cliModel: model, cliEffort, fused: true };
-  }
-  if (effort != null && Object.hasOwn(known, model)) {
-    return { requestedModel: model, baseModel: model, effort, cliModel: `${model}-${effort}`, cliEffort: effort, fused: true };
   }
   return { requestedModel: model, baseModel: model, effort: effort ?? null, cliModel: model, cliEffort: effort ?? null, fused: false };
 }
@@ -48,7 +40,8 @@ function invocation(entry, { reportsDir, prompt, resume }) {
     entry.model_launch.model_parameter,
     entry.model_launch.effort_parameter
   );
-  const args = ["--print", prompt, "--output-format", "stream-json", "--model", cliModel];
+  const args = ["--print", prompt, "--output-format", "stream-json"];
+  if (cliModel) args.push("--model", cliModel);
   if (cliEffort) args.push("--effort", cliEffort);
   // MONO-1109: headless --print soft-denies MCP tools (e.g. mcp(linear/*)) and unsandboxed commands
   // unless full host permissions are granted at launch, without requiring per-machine settings edits.

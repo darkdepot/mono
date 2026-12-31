@@ -434,13 +434,14 @@ export function roleInvocation(role, route, { scratch, worktree, sourceRepo = nu
     role, engine: route.engine, family: modelProvider(route), model: route.model, servedModel: null,
   } };
   if (route.engine === 'codex') {
+    const modelArgs = route.model && route.model !== 'gpt-latest' ? ['--model', route.model] : [];
     if (resumeSessionId) {
       return { ...common, command: 'codex', args: ['exec', 'resume', '--skip-git-repo-check', '--json',
-        '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
+        ...modelArgs, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
         '--output-schema', schemaFile, resumeSessionId, '-'] };
     }
     return { ...common, command: 'codex', args: ['exec', ...(sessionPersistence ? [] : ['--ephemeral']), '--skip-git-repo-check', '--cd', scratch, '--json',
-      '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
+      ...modelArgs, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
       '--output-schema', schemaFile, '-'] };
   }
   if (route.engine === 'antigravity') {
@@ -449,7 +450,7 @@ export function roleInvocation(role, route, { scratch, worktree, sourceRepo = nu
     // would run Git with its own environment instead of the disposable clone above, hence --no-server.
     return { ...common, stdin: prompt => `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`,
       command: 'agy', args: ['--input-format', 'stream-json', '--output-format', 'stream-json', '--no-server', '--add-dir', worktree,
-        '--model', cliModel, ...(cliEffort ? ['--effort', cliEffort] : []),
+        ...(cliModel ? ['--model', cliModel] : []), ...(cliEffort ? ['--effort', cliEffort] : []),
         ...(resumeSessionId ? ['--conversation', resumeSessionId] : []), '--json-schema', schemaFile] };
   }
   return { ...common, command: 'claude', args: ['-p', '--add-dir', worktree,

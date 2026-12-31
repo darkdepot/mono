@@ -67,8 +67,29 @@ test('effort alone, the same family and another family follow the layering rules
   assert.deepEqual(pick(route({ model: 'claude-latest' })), ['claude', defaults.qa.claude.model, 'low', provider.endpoint]);
   assert.deepEqual(pick(route({ engine: 'codex', model: 'gpt-fixture' })), ['codex', 'gpt-fixture', defaults.qa.gpt.effort, null]);
   assert.deepEqual(pick(route({ model: 'gpt-latest', effort: 'xhigh' })), ['codex', defaults.qa.gpt.model, 'xhigh', null]);
+  assert.deepEqual(pick(route({ model: 'gemini-latest', effort: 'low' })), ['antigravity', defaults.qa.antigravity.model, 'low', null]);
+  for (const short of ['opus', 'sonnet', 'haiku', 'fable']) {
+    assert.deepEqual(pick(route({ model: short })), ['claude', short, 'low', provider.endpoint], short);
+  }
   // A name written by hand without an engine does not reach the product's engine.
   assert.equal(route({ model: 'gpt-fixture' }).engine, 'codex');
+});
+
+test('MONO-1449: model-profiles set and show accept gemini-latest, claude-latest and short Claude names for any role', t => {
+  const f = workspace(t);
+  const file = f.product('one');
+  ok(f.cli('set', '--role', 'stage-idea,code-review', '--model', 'gemini-latest', '--effort', 'low', '--config', file));
+  assert.deepEqual(f.saved().profiles['личный'].roles['stage-idea'], { engine: 'antigravity', model: 'gemini-latest', effort: 'low' });
+  assert.deepEqual(f.saved().profiles['личный'].roles['code-review'], { engine: 'antigravity', model: 'gemini-latest', effort: 'low' });
+  for (const model of ['claude-latest', 'opus', 'sonnet', 'haiku', 'fable']) {
+    const out = ok(f.cli('set', '--role', 'scout,worker-default', '--model', model, '--config', file));
+    assert.doesNotMatch(out, /не запустятся/, model);
+    assert.equal(f.saved().profiles['личный'].roles.scout.engine, 'claude', model);
+    assert.equal(f.saved().profiles['личный'].roles['worker-default'].model, model, model);
+  }
+  const shown = ok(f.cli('show', '--config', file));
+  assert.match(shown, /Этап Idea: .*глубина low, из личного профиля/);
+  assert.match(shown, /Разведчик: fable, глубина medium, из личного профиля/);
 });
 
 test('an engine without a model means the standard model of that family, shown as such', t => {

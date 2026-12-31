@@ -1765,9 +1765,9 @@ function checkCredentialFields(value, location = '') {
     checkCredentialFields(entry, at);
   }
 }
-// MONO-548 (U3): gpt-latest / claude-latest resolve against the pack that resolves the routes (the attempt's pack for
-// its pins), so a launch, its pin check and its review agree; a pack without the defaults file knows no alias.
-export const MODEL_ALIASES = ['gpt-latest', 'claude-latest'];
+// MONO-548 (U3): gpt-latest / claude-latest / gemini-latest resolve against the pack that resolves the routes (the
+// attempt's pack for its pins), so a launch, its pin check and its review agree; a pack without the defaults file knows no alias.
+export const MODEL_ALIASES = ['gpt-latest', 'claude-latest', 'gemini-latest'];
 function withAliases(config, skillsRoot) {
   const roles = config?.models?.roles;
   if (!object(roles) || !Object.values(roles).some(route => MODEL_ALIASES.includes(route?.model))) return config;
@@ -1798,7 +1798,7 @@ function modelState(config, skillsRoot, host = 'codex') {
     const defaultEngine = defaults[role].engine;
     const isClaudeModel = name => typeof name === 'string' && (
       /^claude-/u.test(name) ||
-      Object.hasOwn(models.claudeModels ?? {}, name) ||
+      SHORT_CLAUDE_MODEL.test(name) ||
       spec.claude?.model === name ||
       (models.legacyNames?.[role]?.claude ?? []).includes(name)
     );
@@ -1812,7 +1812,7 @@ function modelState(config, skillsRoot, host = 'codex') {
       // A review role named by model alone keeps that model's engine when the pack default changes family (MONO-1207).
       // Other roles keep the default engine: they already run this way, and their pins and transport depend on it.
       // Only an Antigravity chat defaults to its engine; `sonnet` or a GPT there means the same program as in Claude.
-      : ((REVIEW_ROUND_ROLES.includes(role) || defaultEngine === 'antigravity') && reviewEngine(override.model, models.claudeModels)) || defaultEngine;
+      : ((REVIEW_ROUND_ROLES.includes(role) || defaultEngine === 'antigravity') && reviewEngine(override.model)) || defaultEngine;
     const engine = override.transport === undefined ? override.engine ?? implicitEngine : TRANSPORT_ENGINES[override.transport];
     const family = Object.keys(models.families).find(name => models.families[name] === engine);
     const pack = spec[family];
@@ -1874,21 +1874,20 @@ export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude', antigra
 // Claude Code's own short model names.
 export const SHORT_CLAUDE_MODEL = /^(opus|sonnet|haiku|fable)$/u;
 // The engine a model name belongs to; null for a name of no known family.
-function reviewEngine(model, claudeModels = {}) {
+function reviewEngine(model) {
   if (/^gpt-/.test(model)) return 'codex';
   if (/^gemini-/.test(model)) return 'antigravity';
-  return /^claude-/.test(model) || SHORT_CLAUDE_MODEL.test(model) || Object.hasOwn(claudeModels, model) ? 'claude' : null;
+  return /^claude-/.test(model) || SHORT_CLAUDE_MODEL.test(model) ? 'claude' : null;
 }
 // A model's own family whatever engine runs it: Claude inside Antigravity is still Claude.
-const modelEngine = (route, packRoot) => reviewEngine(route.model, modelPolicy(packRoot).claudeModels) ?? route.engine;
-export const modelFamily = (route, packRoot = runtimePackRoot()) => route ? engineFamily(modelEngine(route, packRoot)) : null;
-export const modelProvider = (route, packRoot = runtimePackRoot()) => NATIVE_PROVIDERS[modelEngine(route, packRoot)];
-export function reviewFamilies(roles, packRoot) {
-  const { claudeModels } = modelPolicy(packRoot);
+const modelEngine = route => reviewEngine(route.model) ?? route.engine;
+export const modelFamily = (route, _packRoot = runtimePackRoot()) => route ? engineFamily(modelEngine(route)) : null;
+export const modelProvider = (route, _packRoot = runtimePackRoot()) => NATIVE_PROVIDERS[modelEngine(route)];
+export function reviewFamilies(roles, _packRoot) {
   for (const role of REVIEW_ROUND_ROLES) {
     const { engine, model, provider, credentialEnv } = roles[role];
     // Antigravity runs models of several families and names an unknown one itself.
-    const expected = engine === 'antigravity' ? engine : reviewEngine(model, claudeModels);
+    const expected = engine === 'antigravity' ? engine : reviewEngine(model);
     need(expected, `${role}: model ${model} on engine ${engine} is of no known review family; name a gpt-… model, a claude-… model, a Claude alias or a gemini-… model`);
     need(engine === expected, `${role}: model ${model} does not run on engine ${engine}; set engine to ${expected}, or name a model for ${engine}`);
     need(provider.id === NATIVE_PROVIDERS[engine] && provider.endpoint === null && credentialEnv === null,
