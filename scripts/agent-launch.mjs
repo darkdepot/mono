@@ -366,6 +366,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const { engine, model, effort } = route;
   const chosen = ['engine', 'transport', 'model'].some(field => config.models?.roles?.[role]?.[field] !== undefined);
   const explicitEffort = config.models?.roles?.[role]?.effort;
+  const effortSource = explicitEffort !== undefined || (chosen && namedModelEffort(route, explicitEffort) !== null) ? 'explicit' : 'default';
   const session = sessionModel(engine, model, effort);
   const stageModelName = engine === 'antigravity' ? agyExpected(model, effort).model : model;
   const resolvedOpenModel = openModel === 'claude-latest'
@@ -381,7 +382,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const sameModel = latest
     ? modelMatchesLatestOrLive(openBase, stageModelName)
     : openBase === session.model || (!sources.model && modelMatchesLatestOrLive(openBase, session.model));
-  const answer = { role, engine, model, effort, chosen };
+  const answer = { role, engine, model, effort, chosen, effortSource };
   // A new idea in Workbench always gets its own clean child session; existing project stages and CLI --log keep model splitting.
   const alwaysSplit = newIdea && !log;
   if (!alwaysSplit && !running && (!chosen || (sameProgram && sameModel))) return { ...answer, spawnAgent: null };
@@ -398,9 +399,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   }
   const openEngine = ['claude', 'codex', 'antigravity'].find(name => openTarget === name || openTarget.startsWith(name + '-')) ?? openTarget;
   const openFamily = Object.keys(defaults.families).find(name => defaults.families[name] === openEngine);
-  const packEffort = openFamily ? (defaults.roles[role]?.[openFamily]?.effort ?? null) : null;
-  const openDefaultEffort = openEngine === 'antigravity' && /^claude-/u.test(resolvedOpenModel) && packEffort === 'xhigh'
-    ? 'high' : packEffort;
+  const openDefaultEffort = openFamily ? (defaults.roles[role]?.[openFamily]?.effort ?? null) : null;
   const openSession = !chosen ? sessionModel(openEngine, resolvedOpenModel, explicitEffort ?? openDefaultEffort) : null;
   const spawnFields = running
     ? { ...kept, ...(openEngine === running.engine ? { target: openTarget } : {}) }
@@ -432,7 +431,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
       newIdea
         ? 'Верни оркестратору итог одним из четырёх исходов (отказ с причиной и условием смены мнения; задача — ключ, ссылка, UUID, подтверждённое согласие и стартовать ли сразу; проект — ссылка, кто ведёт и бриф при наличии; инициатива — ссылка, кто ведёт и готовый к старту первый проект карты, утверждённые одним согласием с картой) либо вопрос владельцу.'
         : 'Верни ссылку на записанный в Linear результат этапа или вопрос владельцу.',
-      `Только в итоговом возврате оркестратору (не в репликах владельцу и не в видимой части комментария проекта; в комментарии допустима лишь внутри блока «Для агента», если проверки записи это принимают, иначе не пиши её туда) добавь последней строкой: «${modelLine}». Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`,
+      `Только в итоговом возврате оркестратору (не в репликах владельцу и не в комментарии проекта) добавь последней строкой: «${modelLine}». Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`,
     ].join('\n\n');
   if (log) return { route: { ...(running ?? route), role }, task: text };
   return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...spawnFields, task: text } };

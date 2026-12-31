@@ -46,7 +46,7 @@ node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$st
 
 ### Модель этапа
 
-Строку «Модель: выбрано ...; работало ...» этап пишет только последней строкой итогового возврата оркестратору — не в обычных репликах владельцу и не в видимой части комментария проекта (в комментарии допустима лишь внутри блока «Для агента», если проверки записи её там принимают, иначе в комментарий не пишется). Команда возвращает модель и усилие текущего ответа:
+Строку «Модель: выбрано ...; работало ...» этап пишет только последней строкой итогового возврата оркестратору — ни в репликах владельцу, ни в комментарии проекта. Команда возвращает модель и усилие текущего ответа:
 
 ```sh
 node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
@@ -54,7 +54,7 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 
 - Claude: `$log` это `<папка профиля Claude>/projects/*/$CLAUDE_CODE_SESSION_ID.jsonl`.
 - Codex: `$log` это `~/.codex/sessions/**/rollout-*-$CODEX_THREAD_ID.jsonl`.
-- Antigravity: `$log` это `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/brain/$ANTIGRAVITY_CONVERSATION_ID/.system_generated/logs/transcript.jsonl` (вне Workbench также поток `stream-json` с событием `init`: команда сначала читает транскрипт по `conversation_id`, при его отсутствии — `init.model`). Если нет ни модели в транскрипте, ни `init.model` вне Workbench, пиши «выбрано ..., не подтверждено».
+- Antigravity: `$log` это `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/brain/$ANTIGRAVITY_CONVERSATION_ID/.system_generated/logs/transcript.jsonl` (вне Workbench также поток `stream-json` с событием `init`: команда сначала читает транскрипт по `conversation_id`, при его отсутствии — `init.model`). Если модель известна, а усилие `null`, пиши модель, усилие «не подтверждено»; если нет ни модели в транскрипте, ни `init.model` вне Workbench, пиши «выбрано ..., не подтверждено».
 - Для Claude и Codex при `null` или отсутствии журнала пиши «неизвестно». Выбранную модель за фактическую не выдавай, этап из-за этого не останавливай.
 
 ### Worker and QA assignments
