@@ -294,6 +294,19 @@ test('MONO-1338: settings-show includes Antigravity, collapses identical 3-host 
     assert.ok(text.stdout.includes(`Второй голос (Claude Code): ${model('second-voice', 'gpt')}`), text.stdout);
     assert.ok(text.stdout.includes(`Второй голос (Codex): ${model('second-voice', 'claude')}`), text.stdout);
     assert.ok(text.stdout.includes(`Второй голос (Antigravity): ${model('second-voice', 'gpt')}`), text.stdout);
+    assert.ok(text.stdout.includes('Веб-разведчик (карантин Claude): opus, глубина high, следует за паком'), text.stdout);
+    const effortOnlyFile = scratchFile(path.join(scratch, 'effort-only'), {
+      schemaVersion: 1, projectName: 'Fixture Effort', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
+      models: { roles: { scout: { effort: 'low' } } },
+    });
+    const effortOnlyText = show('--config', effortOnlyFile);
+    assert.equal(effortOnlyText.status, 0, effortOnlyText.stderr);
+    assert.ok(effortOnlyText.stdout.includes('Веб-разведчик (карантин Claude): семья Claude следует за паком, модель opus следует за паком, глубина low закреплена продуктом'), effortOnlyText.stdout);
+    const claudeScoutFile = scratchFile(path.join(scratch, 'claude-scout'), {
+      schemaVersion: 1, projectName: 'Fixture Claude Scout', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
+      models: { roles: { scout: { engine: 'claude', model: 'haiku', effort: 'low' } } },
+    });
+    assert.ok(show('--config', claudeScoutFile).stdout.includes('Веб-разведчик (карантин Claude): семья Claude закреплена продуктом, модель haiku закреплена продуктом, глубина low закреплена продуктом'));
     // Host-independent roles collapse into one line without host labels.
     assert.match(text.stdout, /^Этап Idea: [^(\n]+следует за паком$/m);
     assert.doesNotMatch(text.stdout, /^Этап Idea \(/m);

@@ -158,6 +158,23 @@ function recipeFrom(merged, packRoot) {
   catch { return null; }
 }
 
+function webScoutView(scoutView, defaults, nextView) {
+  const web = defaults.models.roles.scout?.web;
+  if (!web || !scoutView || scoutView.error) return null;
+  const isClaude = scoutView.family.resolved === 'claude';
+  const explicitModel = isClaude && scoutView.model.source !== 'pack';
+  const family = isClaude ? scoutView.family : { value: null, resolved: 'claude', engine: 'claude', source: 'pack' };
+  const model = explicitModel ? scoutView.model : { value: null, resolved: web.model, source: 'pack', standard: web.model };
+  const effort = isClaude && (explicitModel || scoutView.effort.source !== 'pack')
+    ? scoutView.effort : { value: null, resolved: web.effort, source: 'pack' };
+  const provider = isClaude ? scoutView.provider : { value: null, resolved: { id: 'anthropic', endpoint: null, credentialEnv: null }, source: 'pack' };
+  const view = { family: { ...family }, model: { ...model }, effort: { ...effort }, provider: { ...provider } };
+  if (nextView && !nextView.error) for (const part of ['family', 'model', 'effort', 'provider'])
+    if (view[part].source === 'pack' && nextView[part] && !same(view[part].resolved, nextView[part].resolved))
+      view[part].change = { from: view[part].resolved, to: nextView[part].resolved };
+  return view;
+}
+
 // The view of one product's settings; `to` is another pack folder to compare with.
 export function settingsView({ file, worktree, config, choices, packRoot = OWN_ROOT, to = null, profile = null } = {}) {
   packRoot = path.resolve(packRoot);
@@ -192,11 +209,12 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
     const other = next.values.find(entry => entry.key === row.key);
     if (row.source === 'pack' && other && !same(row.resolved, other.resolved)) row.change = { from: row.resolved, to: other.resolved };
   }
+  const webScout = webScoutView(roles.scout?.['claude-code'], defaults, next?.webScout ?? next?.roles?.scout?.['claude-code']);
   const duplicateWarning = duplicateConfigWarning(worktree ? path.resolve(worktree) : file ? configRepo(path.resolve(file)) : null);
   return {
     file: file ?? (worktree ? configFile(worktree) : null), pack: { root: packRoot, version: version(packRoot) },
     ...(profile?.name || profile?.problem ? { profile: { name: profile.name, problem: profile.problem } } : {}),
-    ...(duplicateWarning ? { warnings: [duplicateWarning] } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, errors, comparison,
+    ...(duplicateWarning ? { warnings: [duplicateWarning] } : {}), shape: settings.shape, roles, ...(webScout ? { webScout } : {}), values, deprecated: settings.deprecated, unknown: settings.unknown, errors, comparison,
   };
 }
 
@@ -254,6 +272,7 @@ export function renderText(view) {
     const roleLines = hostNames.map(host => roleLine(hosts[host]));
     if (hostNames.length && roleLines.every(line => line === roleLines[0])) lines.push(`${label}: ${roleLines[0]}`);
     else for (let i = 0; i < hostNames.length; i++) lines.push(`${label} (${HOST_LABELS[hostNames[i]] ?? hostNames[i]}): ${roleLines[i]}`);
+    if (role === 'scout' && view.webScout) lines.push(`Веб-разведчик (карантин Claude): ${roleLine(view.webScout)}`);
   }
   lines.push('', 'Остальное:', ...view.values.map(valueText));
   if (view.deprecated.length) {

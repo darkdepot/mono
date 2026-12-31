@@ -49,6 +49,7 @@
         "defaultFamily": "claude",
         "hostFamily": "same",
         "claude": { "model": "sonnet", "effort": "medium" },
+        "web": { "model": "opus", "effort": "high" },
         "gpt": { "model": "gpt-latest", "effort": "high" },
         "antigravity": { "model": "gemini-latest", "effort": "high" }
       },
