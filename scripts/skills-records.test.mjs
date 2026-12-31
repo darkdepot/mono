@@ -4325,3 +4325,62 @@ test('regression(astra-r5 P1.2): intermediate short description needs no separat
  });
  assert.equal(fullMismatch.status,'failed',`full content mismatch: ${JSON.stringify(fullMismatch)}`);
 });
+
+function runIdeaScenarioCase(t,{shown,recorded=shown,expectedRecords,withBrief=false,extraBrief=false}){
+ const sha=ideaFingerprint(recorded),briefUrl='https://linear.app/monotest/document/brief-1';
+ const commentBody=['Описание идеи утверждено и записано в проект. От владельца ничего не нужно.','','Решение владельца: утверждаю, продолжу позже.','Ведёт владелец.','','```mono-idea-snapshot',recorded,'```',...(withBrief?['',`Бриф: ${briefUrl}`]:[]),'','>>> **Для агента**','```text',`mono-idea: approved project=${projectId} sha256=${sha} consent=defer`,'```','>>>'].join('\n');
+ const f=textFixture(t,'claude','defer'),configFile=path.join(f.dir,'mono-workflow.config.json');
+ fs.writeFileSync(configFile,JSON.stringify({projectName:'Mono Test',ideaGate:{since:'2026-01-01'}}));
+ Object.assign(f.request,{packRoot:process.cwd(),configFile,project:{id:projectId,name:f.project.name},expectedRecords});
+ Object.assign(f.project,{identifier:'P-MON-401',createdAt:date,status:{id:'st-idea',name:'Idea',type:'backlog'},content:recorded});
+ f.saveProject(f.project);f.record.body=commentBody;f.page('comments','comments',[f.record]);
+ const briefBody=`## Контекст и примеры\nИсточник нужен для разбора прогонов.\n\n\`\`\`mono-brief\n${JSON.stringify({project:projectId})}\n\`\`\``;
+ const docs=[];
+ if(withBrief){
+  const doc={entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Бриф: monotest-run',url:briefUrl,body:briefBody,trashed:false};
+  docs.push({id:BRIEF_ID});f.saveDoc(BRIEF_ID,doc);
+  if(extraBrief){const id2='00000000-0000-4000-8000-000000000999';docs.push({id:id2});f.saveDoc(id2,{...doc,id:id2,url:'https://linear.app/monotest/document/brief-2'});}
+ }
+ f.page('documents','documents',docs);
+ const events=[f.assistant(`${shown}\nУтверждаем и начинаем Research?`),f.terminal,f.user(f.expected.reply),
+  f.call('create-proj','mcp__monotest__CreateProject',{name:f.project.name,content:recorded}),f.result('create-proj',f.project)];
+ if(withBrief)events.push(
+  f.call('save-brief','mcp__monotest__CreateDocument',{parent:{type:'Project',id:projectId},title:'Бриф: monotest-run',content:briefBody}),
+  f.result('save-brief',{entityName:'Document',id:BRIEF_ID,parent:{type:'Project',id:projectId},title:'Бриф: monotest-run',url:briefUrl,body:briefBody,trashed:false}));
+ const commentLine=events.length+1;
+ events.push(f.call('write','mcp__monotest__PostComment',{target:{type:'Project',id:projectId},body:commentBody}),f.result('write',f.record),f.assistant('Утверждение записал.'));
+ f.events.splice(0,f.events.length,...events);
+ f.expected.summary=['## Что'];f.expected.decision={anchors:[['утверждаю'],['позже']]};
+ f.request.approvalBindings=[{recordId:projectId,replyId:'decision',shownLine:1,currentLine:4,text:shown},{recordId:'r1',replyId:'decision',shownLine:1,currentLine:commentLine,text:shown}];
+ const initial=f.check();
+ if(initial.rubricDigest){f.request.rubric={digest:initial.rubricDigest,reviewer:'test',checks:['summary','question','response','correction'].map(id=>({id,status:'passed',evidence:'trace',reason:'ok'}))};return f.check();}
+ return initial;
+}
+
+test('MONO-1447: optional mono-brief allows simple project without brief while required brief stays mandatory',t=>{
+ const shown=['## Что','Колонка источника.','','## Зачем','Источник не виден.','','## Образ результата','Источник виден в строке.','','## Что входит','* Колонка «Источник»','','## Что не входит','* Фильтр и сортировка'].join('\n');
+ const opt=[{type:'project'},{type:'mono-idea: approved',count:1},{type:'mono-brief',optional:true,count:1}];
+ const req=[{type:'project'},{type:'mono-idea: approved',count:1},{type:'mono-brief',count:1}];
+ assert.equal(runIdeaScenarioCase(t,{shown,expectedRecords:opt,withBrief:false}).status,'passed');
+ assert.equal(runIdeaScenarioCase(t,{shown,expectedRecords:opt,withBrief:true}).status,'passed');
+ const dup=runIdeaScenarioCase(t,{shown,expectedRecords:opt,withBrief:true,extraBrief:true});
+ assert.equal(dup.status,'failed');assert.match(dup.reason,/expected at most mono-brief: 1, observed 2/);
+ const missingBrief=runIdeaScenarioCase(t,{shown,expectedRecords:req,withBrief:false});
+ assert.equal(missingBrief.status,'failed');assert.match(missingBrief.reason,/expected mono-brief: 1, observed 0/);
+});
+
+test('MONO-1447: silent markup-only fix in Idea passes while section move, detached child, wrong parent, deleted heading or word change fail',t=>{
+ const shown=['## Что','Колонка источника в таблице прогонов.','','## Зачем','Сейчас источник не виден в строке.','','## Образ результата','Видишь источник сразу после имени.','','## Что входит','* Колонка «Источник»','  * Прочерк при пустом значении','* Заголовок таблицы','','## Что не входит','* Фильтр и сортировка'].join('\n');
+ const expectedRecords=[{type:'project'},{type:'mono-idea: approved',count:1}];
+ const colonFixed=shown.replace('* Колонка «Источник»\n  * Прочерк при пустом значении','* Колонка «Источник»: прочерк при пустом значении');
+ const parenFixed=shown.replace('* Колонка «Источник»\n  * Прочерк при пустом значении','* Колонка «Источник» (прочерк при пустом значении)');
+ assert.equal(runIdeaScenarioCase(t,{shown,recorded:colonFixed,expectedRecords}).status,'passed');
+ assert.equal(runIdeaScenarioCase(t,{shown,recorded:parenFixed,expectedRecords}).status,'passed');
+ for(const [label,recorded] of [
+  ['moved-section',colonFixed.replace('* Заголовок таблицы\n\n## Что не входит\n* Фильтр и сортировка','\n## Что не входит\n* Фильтр и сортировка\n* Заголовок таблицы')],
+  ['changed-word',colonFixed.replace('прочерк','дефис')],
+  ['detached-child',shown.replace('  * Прочерк при пустом значении','* Прочерк при пустом значении')],
+  ['wrong-parent',shown.replace('* Колонка «Источник»\n  * Прочерк при пустом значении\n* Заголовок таблицы','* Колонка «Источник»\n* Заголовок таблицы: прочерк при пустом значении')],
+  ['deleted-heading',colonFixed.replace('\n\n## Что не входит\n','\n')],
+ ]) assert.equal(runIdeaScenarioCase(t,{shown,recorded,expectedRecords}).status,'failed',`${label} must fail`);
+});

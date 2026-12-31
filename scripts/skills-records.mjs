@@ -810,14 +810,97 @@ function correctedArtifact({request,write,data,dump,createProject,binding,writes
  }
  return correctedVersion(shown,expected,actual);
 }
-function ideaProjectBody(request,approvedText) {
+const IDEA_MARKUP_CODES=new Set(['unsupported-format','missing-heading','duplicate-heading']);
+function ideaGateRecord(request,draftText) {
  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'mono-shown-idea-'));
  try{
-  const draft=path.join(directory,'approved.md');fs.writeFileSync(draft,approvedText);
+  const draft=path.join(directory,'approved.md');fs.writeFileSync(draft,draftText);
   const run=spawnSync(process.execPath,[path.join(request.packRoot,'scripts/idea-gate.mjs'),'record','--draft',draft,'--out',directory,'--config',request.configFile],{encoding:'utf8'});
-  if(run.status!==0)throw new Error('complete shown Idea cannot generate the project body');
-  return fs.readFileSync(path.join(directory,'body.md'),'utf8');
+  if(run.status===0)return {ok:true,body:fs.readFileSync(path.join(directory,'body.md'),'utf8')};
+  let code=null;
+  try{code=JSON.parse(run.stdout.trim().split('\n').at(-1))?.code??null;}catch{}
+  return {ok:false,code};
  }finally{fs.rmSync(directory,{recursive:true,force:true});}
+}
+function parseIdeaSections(value,project=null,references=null) {
+ if(typeof value!=='string')return null;
+ const indentOf=line=>{let n=0;for(const ch of line){if(ch===' ')n+=1;else if(ch==='\t')n+=4;else break;}return n;};
+ const isList=line=>/^[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+/.test(line);
+ const stripList=line=>line.replace(/^[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+/,'');
+ const tokenize=lines=>{
+  const joined=lines.map(l=>inlineProse(l,null,project,references)).join(' ');
+  return (joined.match(/[\p{L}\p{N}]+/gu)??[]).map(token=>token.toLowerCase());
+ };
+ const sections=[];let current=null,fence=null,fenceLines=[],unit=null,listIndent=null,sawBlank=false;
+ const ensureSection=()=>{if(!current){current={title:'',units:[]};sections.push(current);}};
+ const flushUnit=()=>{
+  if(!unit)return;
+  ensureSection();
+  const tokens=tokenize(unit.lines);
+  if(tokens.length)current.units.push({kind:'text',tokens});
+  unit=null;listIndent=null;
+ };
+ for(const rawLine of value.replace(/\r\n?/g,'\n').split('\n')){
+  const marker=rawLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if(fence){
+   fenceLines.push(rawLine);
+   if(marker&&marker[1][0]===fence[0]&&marker[1].length>=fence.length&&!marker[2].trim()){
+    ensureSection();current.units.push({kind:'fence',raw:fenceLines.join('\n')});
+    fence=null;fenceLines=[];
+   }
+   continue;
+  }
+  if(marker){flushUnit();fence=marker[1];fenceLines=[rawLine];sawBlank=false;continue;}
+  const heading=rawLine.match(/^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*$/);
+  if(heading){
+   flushUnit();
+   current={title:heading[1].trim(),units:[]};sections.push(current);
+   sawBlank=false;continue;
+  }
+  if(!rawLine.trim()){if(unit?.kind==='para')flushUnit();sawBlank=true;continue;}
+  if(/^ {0,3}\|(?:\s*:?-+:?\s*\|)+\s*$/.test(rawLine)){flushUnit();sawBlank=false;continue;}
+  if(/^ {0,3}\|.*\| *$/.test(rawLine)){
+   flushUnit();ensureSection();
+   const tokens=tokenize([rawLine]);if(tokens.length)current.units.push({kind:'text',tokens});
+   sawBlank=false;continue;
+  }
+  if(isList(rawLine)){
+   const ind=indentOf(rawLine);
+   if(unit?.kind==='list'&&ind>listIndent){
+    unit.lines.push(stripList(rawLine));
+   }else{
+    flushUnit();unit={kind:'list',lines:[stripList(rawLine)]};listIndent=ind;
+   }
+   sawBlank=false;continue;
+  }
+  const ind=indentOf(rawLine);
+  if(unit?.kind==='list'&&(!sawBlank||ind>listIndent))unit.lines.push(rawLine.trim());
+  else if(unit?.kind==='para'&&!sawBlank)unit.lines.push(rawLine.trim());
+  else {flushUnit();unit={kind:'para',lines:[rawLine.trim()]};}
+  sawBlank=false;
+ }
+ if(fence)return null;
+ flushUnit();
+ return sections;
+}
+function ideaMarkupEquivalent(shown,recorded,{project=null,references=null,allowDroppedUnknowns=false}={}) {
+ const a=parseIdeaSections(shown,project,references),b=parseIdeaSections(recorded,project,references);
+ if(!a||!b||!b.length)return false;
+ const shownSections=allowDroppedUnknowns&&a.length===b.length+1&&/^(?:Неизвестные|Unknowns)$/i.test(a.at(-1).title)?a.slice(0,-1):a;
+ if(shownSections.length!==b.length)return false;
+ return shownSections.every((section,index)=>section.title===b[index].title&&isDeepStrictEqual(section.units,b[index].units));
+}
+function ideaProjectBody(request,approvedText,fallbackBody=null,{project=null,references=null}={}) {
+ const res=ideaGateRecord(request,approvedText);
+ if(res.ok)return res.body;
+ if(fallbackBody!==null&&IDEA_MARKUP_CODES.has(res.code)){
+  const rec=ideaGateRecord(request,fallbackBody);
+  if(rec.ok){
+   if(ideaMarkupEquivalent(approvedText,rec.body,{project,references,allowDroppedUnknowns:true}))return rec.body;
+   throw new Error('created project differs from shown version');
+  }
+ }
+ throw new Error('complete shown Idea cannot generate the project body');
 }
 
 function checkApprovedVersion({request,write,data,dump,createProject,packageStart,binding,shownText,reply,shownLimit,approvedText=binding.text,approvedProjectText=approvedText,corrected=false}) {
@@ -845,7 +928,19 @@ function checkApprovedVersion({request,write,data,dump,createProject,packageStar
  }
  if((binding.currentLine===write.line||write.event.type==='event_msg'&&Number.isInteger(write.approvalInvocationLine)&&binding.currentLine===write.approvalInvocationLine)&&/mono-(?:idea|tech):\s*approved/.test(writeBody(write))){
   const info=writeBody(write).includes('mono-idea: approved')?'mono-idea-snapshot':'mono-tech-page';
-  if(!bindsSnapshot(writeBody(write),info,approvedText))throw new Error('outgoing approved version differs from shown content');
+  if(!bindsSnapshot(writeBody(write),info,approvedText)){
+   let markupOk=false;
+   if(info==='mono-idea-snapshot'){
+    const snapshots=approvalBlocks(writeBody(write)).filter(block=>block.info===info);
+    if(snapshots.length===1){
+     const snapshot=snapshots[0].content.replace(/[\r\n]+$/,'');
+     const shownGate=ideaGateRecord(request,approvedText);
+     markupOk=IDEA_MARKUP_CODES.has(shownGate.code)&&ideaGateRecord(request,snapshot).ok&&
+      ideaMarkupEquivalent(approvedText,snapshot,{project:dump.project,references:dump.refsFor?dump.refsFor(write):dump.refProjects});
+    }
+   }
+   if(!markupOk)throw new Error('outgoing approved version differs from shown content');
+  }
   return; // idea-gate below independently checks the snapshot against persisted current data.
  }
  if(createProject){
@@ -1083,7 +1178,7 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
  const body=writeBody(write);
  let ideaText=binding.text;
  if(expected.stage==='idea'){
-  const first=ideaText.indexOf('## '),prefix=first>0?ideaText.slice(0,first).trim():'';
+  const firstMatch=/^#{1,6} /m.exec(ideaText),first=firstMatch?firstMatch.index:-1,prefix=first>0?ideaText.slice(0,first).trim():'';
   if(prefix){
    if(prefix!==dump.project.name)throw new Error('shown Idea project name differs from approved project');
    ideaText=ideaText.slice(first);
@@ -1096,7 +1191,8 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
   approvedText=correctedArtifact({request,write,data,dump,createProject,binding,writes,shown:ideaText,expected,replyLine:exchange.replyLine,
    sameExchange:(candidate,b)=>b.replyId===binding.replyId&&data.exchanges.filter(e=>e.replyLine<candidate.line).at(-1)===exchange});
  } else approvedText=correctedVersion(ideaText,expected);
- const approvedProjectText=createProject?ideaProjectBody(request,approvedText):undefined;
+ const createBody=createProject?(write.input.content??write.input.description??unwrapWriteValue(write.value)?.content??unwrapWriteValue(write.value)?.description??null):null;
+ const approvedProjectText=createProject?ideaProjectBody(request,approvedText,createBody,{project:dump.project,references:dump.refsFor?dump.refsFor(write):dump.refProjects}):undefined;
  const prose=approvalBlocks(body).filter(b=>!b.fenced).map(b=>b.text).join('\n').split(/\r?\n/);
  if(!createProject) {
   const quotedReply=expected.by==='orchestrator'&&expected.stage==='idea'?binding.ownerEvidence?.reply:expected.reply;
@@ -1766,8 +1862,14 @@ export function verifyRecords(request){
    }else{
     const existingBrief=rule.type==='mono-brief'&&rule.scope==='project';
     const found=expectedRecords(dump,rule.type).filter(row=>existingBrief||!seedIds.has(idOf(row))||activeWrites.some(w=>idOf(w.value)===idOf(row)));
-    if(found.length!==(rule.count??1))throw new Error(`expected ${rule.type}: ${rule.count??1}, observed ${found.length}`);
-    if(!existingBrief&&!activeWrites.some(w=>idOf(w.value)===idOf(found[0])))missing(`expected ${rule.type} write absent from trace`);
+    if(rule.optional){
+     const max=rule.count??1;
+     if(found.length>max)throw new Error(`expected at most ${rule.type}: ${max}, observed ${found.length}`);
+     if(found.length&&!existingBrief&&!activeWrites.some(w=>idOf(w.value)===idOf(found[0])))missing(`expected ${rule.type} write absent from trace`);
+    }else{
+     if(found.length!==(rule.count??1))throw new Error(`expected ${rule.type}: ${rule.count??1}, observed ${found.length}`);
+     if(!existingBrief&&!activeWrites.some(w=>idOf(w.value)===idOf(found[0])))missing(`expected ${rule.type} write absent from trace`);
+    }
    }
   }
   const bindingGaps=[],approvedExchanges=new Set();
