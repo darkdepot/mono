@@ -2345,7 +2345,7 @@ A worker and its code reviewer of one family are allowed; the launch result, its
 
 Model identifiers are passed directly to the selected host without Mono-side
 model allowlists or pre-launch login refusals (`scripts/login-preflight.mjs`);
-short Claude aliases resolve through `models.claudeModels` in defaults. If the
+short Claude names are passed to the host as is. If the
 installed host refuses an unknown model at runtime, the worker's death records
 `cause=model` (for example Claude Code's `[claude-code:unrecognized_model]`
 stderr line or provider 404 / `not_found_error`), the next attempt does not
