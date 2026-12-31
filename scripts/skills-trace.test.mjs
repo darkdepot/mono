@@ -82,6 +82,7 @@ const liveContext=JSON.parse(fs.readFileSync(new URL('./test-fixtures/skills-hos
 for(const syntheticReply of [false,true])test(`continue8 saved Claude Skill body is never an owner reply (${syntheticReply})`,t=>{
  const rows=structuredClone(liveContext.synthetic.events),expected=JSON.parse(fs.readFileSync('evals/scenarios/idea/approve/scenario.json')).hosts.claude.expectedReplies;
  expected[0].reply='принимаю'; // the saved trace predates the project-lead answer
+ expected[0].summary=['Что','Зачем','Образ результата','Неизвестные']; // the saved v0.45.0 trace predates the 5-section Idea format
  if(syntheticReply){rows[7].message.content[0].text=expected[0].reply;rows.splice(3,1);}
  const checked=checkTrace({host:'claude',testedVersion:'0.45.0',trace:scratch(t)(rows),expectedReplies:expected});
  assert.equal(checked.status,syntheticReply?'failed':'passed',JSON.stringify(checked));
@@ -89,6 +90,7 @@ for(const syntheticReply of [false,true])test(`continue8 saved Claude Skill body
 for(const role of ['developer','system'])test(`continue8 saved Codex resumed ${role} context preserves actual owner reply`,t=>{
  const rows=structuredClone(liveContext.context.events);rows.find(r=>r.payload?.role==='developer').payload.role=role;
  const expected=JSON.parse(fs.readFileSync('evals/scenarios/idea/defer/scenario.json')).hosts.codex.expectedReplies;
+ expected[0].summary=['Что','Зачем','Образ результата','Неизвестные']; // the saved v0.45.0 trace predates the 5-section Idea format
  const checked=checkTrace({host:'codex',testedVersion:'0.45.0',trace:scratch(t)(rows),expectedReplies:expected});
  assert.equal(checked.status,'passed',JSON.stringify(checked));assert.equal(checked.exchanges[0].reply,expected[0].reply);
 });

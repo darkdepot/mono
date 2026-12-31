@@ -1054,17 +1054,17 @@ test('MONO-1441: record and verify support 5-section drafts without unknowns, si
     const sub = path.join(root, lang);
     const fiveDraft = `## ${h.what}\n\nСуть\n\n## ${h.why}\n\nПричина\n\n## ${h.outcome}\n\nИтог\n\n## ${h.inScope}\n\n* Входит\n\n## ${h.outOfScope}\n\n* Не входит`;
     const cfg = write(sub, 'config.json', { languages: { linear } });
-    const decision = write(sub, 'decision.md', 'Решение владельца: утверждено.\nВедёт оркестратор.\nДо начала работы выясню: когда обновятся машины.\n');
+    const decision = write(sub, 'decision.md', 'Решение владельца: утверждено.\nВедёт оркестратор.\n**До начала работы выясню:** когда обновятся машины. От этого зависит день запуска.\n');
     const out = path.join(sub, 'out');
     const rec = cli(['record', '--draft', write(sub, 'draft.md', fiveDraft), '--project', projectId, '--decision', decision, '--config', cfg, '--out', out]);
     assert.equal(rec.status, 0, `${lang}: ${rec.stdout}${rec.stderr}`);
     const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
     const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
     assert.deepEqual(body.match(/^## .+$/gm), [`## ${h.what}`, `## ${h.why}`, `## ${h.outcome}`, `## ${h.inScope}`, `## ${h.outOfScope}`]);
-    assert.ok(comment.includes('До начала работы выясню: когда обновятся машины.'));
+    assert.ok(comment.includes('**До начала работы выясню:** когда обновятся машины. От этого зависит день запуска.'));
 
     const dump = path.join(sub, 'dump');
-    const proj = { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content: body, trashed: false }] };
+    const proj = { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, description: 'Короткая фраза о пользе проекта.', content: body, trashed: false }] };
     write(dump, 'project.json', proj);
     write(dump, 'comments-1.request.json', {});
     write(dump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c1', createdAt: '2026-12-31T01:00:00Z', body: comment }] }] });
