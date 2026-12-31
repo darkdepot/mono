@@ -129,16 +129,19 @@ Project body.
 
 In Idea, keep the five-section description and `description` summary (PC-002,
 PC-005); PRD, Tech Spec, and execution Issues must not exist yet. Create a
-Project Brief (`references/brief.md`)
-only for the full path, when replacing an existing body, or for an initiative
-map item; otherwise a short package omits the Brief
-(`skills/orchestrator/references/stages.md`). A deferred map Project (PC-005)
-stays without a Brief until its own Idea stage; the first map Project (К1) created
-with its approved Idea body under one-consent Initiative approval may include a
-Brief when rich context exists. Before replacing any body,
-archive the replaced text in the Brief’s «Отброшено» with source and reason,
-verbatim except harsh passages (`references/owner-dialog.md`) paraphrased in
-brackets; read-back compares with that copy, and prior archives stay unchanged.
+Project Brief (`references/brief.md`) only when rich context exists beyond the
+five sections, when replacing an existing body (including replacing a deferred
+map Project's two-line body), or for a newly created recognized map item;
+otherwise a short package or an unreplaced map item without separate shaping
+omits the Brief (`skills/orchestrator/references/stages.md`, `references/brief.md`).
+A deferred map Project (PC-005) stays without a Brief until its own Idea stage or
+body replacement; the first map Project (К1) created with its approved Idea body
+under one-consent Initiative approval includes a Brief when rich context exists.
+Before replacing any body, archive the replaced text in the Brief’s «Выбранная
+рамка и что отбросили» (legacy Briefs keep «Отброшено» without rewriting; map
+lookups check both sections) with source and reason, verbatim except harsh
+passages (`references/owner-dialog.md`) paraphrased in brackets; read-back
+compares with that copy, and prior archives stay unchanged.
 The approval comment keeps the snapshot, a Brief link when a Brief exists, and
 `consent=start` (or `consent=defer` when the owner leads). Idea approval stays
 with the owner: `consent=start` proceeds to preparation (short package or
