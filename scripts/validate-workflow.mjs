@@ -453,7 +453,9 @@ const PLUGIN_AGENTS = [
   ["qa", "qa"],
 ];
 function pluginAgentFaults(text, name, role) {
-  const allowed = ["name", "description", "model", "effort"];
+  const allowed = name === "web-scout"
+    ? ["name", "description", "model", "effort", "tools", "disallowedTools"]
+    : ["name", "description", "model", "effort"];
   const expectedRoute = packDefaults(root).models.roles[role].claude;
   const header = /^---\n([\s\S]*?)\n---\n/.exec(text);
   if (!header) return ["missing agent frontmatter"];
@@ -462,6 +464,11 @@ function pluginAgentFaults(text, name, role) {
   const fields = parseFrontmatter(text), errors = [];
   if (fields.name !== name || !fields.description || fields.description.length < 20) errors.push("agent name/description invalid");
   if (fields.model !== expectedRoute.model || fields.effort !== expectedRoute.effort) errors.push(`agent model/effort must match ${role} default`);
+  if (name === "web-scout") {
+    const list = value => (value ?? "").split(",").map(s => s.trim()).filter(Boolean);
+    if (list(fields.tools).some(tool => !["WebSearch", "WebFetch"].includes(tool))) errors.push("web-scout tools must stay within quarantine whitelist");
+    if (list(fields.disallowedTools).some(tool => ["WebSearch", "WebFetch"].includes(tool))) errors.push("web-scout disallowedTools must not deny quarantine tools");
+  }
   if (!text.slice(header[0].length).trim()) errors.push("agent body missing");
   return errors;
 }
@@ -541,9 +548,15 @@ function validatePluginAgents() {
     if (!exists(file)) { fail(`Missing plugin agent: ${file}`); continue; }
     const text = read(file);
     for (const error of pluginAgentFaults(text, name, role)) fail(`${file}: ${error}`);
-    for (const field of ["hooks", "mcpServers", "permissionMode", "tools", "disallowedTools", "unknownField"]) {
+    for (const field of ["hooks", "mcpServers", "permissionMode", ...(name === "web-scout" ? [] : ["tools", "disallowedTools"]), "unknownField"]) {
       const altered = text.replace("---\n", `---\n${field}: forbidden\n`);
       if (!pluginAgentFaults(altered, name, role).length) fail(`${file}: forbidden-field fixture ${field} passed`);
+    }
+    if (name === "web-scout") {
+      if (!pluginAgentFaults(text.replace(/^tools: .*$/m, "tools: WebSearch, Bash"), name, role).length)
+        fail(`${file}: quarantine whitelist tool fixture passed`);
+      if (!pluginAgentFaults(text.replace(/^disallowedTools: .*$/m, "disallowedTools: WebSearch"), name, role).length)
+        fail(`${file}: quarantine disallowedTools contradiction fixture passed`);
     }
     for (const field of ["model", "effort"]) {
       if (!pluginAgentFaults(text.replace(new RegExp(`^${field}: .*$`, "m"), `${field}: inherit`), name, role).length) fail(`${file}: fixed route fixture passed`);
@@ -758,7 +771,6 @@ function validateArtifactContractParity() {
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
-        "skills/research/SKILL.md",
         "skills/handoff/SKILL.md",
       ],
     },

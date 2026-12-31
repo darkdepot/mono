@@ -166,6 +166,11 @@ test('MONO-1455 r1: trimmed key redaction, proxy credentials redaction, and runt
   const exaTrim = 'exa_trim_secret_1234', niaTrim = 'nia_trim_secret_5678', proxyPass = 'proxyPass9876';
   const proxyUrl = `http://alice:${proxyPass}@proxy.example.invalid:8080`;
   assert.equal(redactSecrets(`k=${exaTrim} p=${proxyUrl}`, { EXA_API_KEY: `${exaTrim}\n`, HTTPS_PROXY: proxyUrl }), 'k=[REDACTED] p=http://[REDACTED]@proxy.example.invalid:8080');
+  const encodedProxyPass = 'p%40ss%2F9876', decodedProxyPass = 'p@ss/9876';
+  assert.equal(
+    redactSecrets(`raw=${encodedProxyPass} decoded=${decodedProxyPass}`, { HTTPS_PROXY: `http://alice:${encodedProxyPass}@proxy.example.invalid:8080` }),
+    'raw=[REDACTED] decoded=[REDACTED]',
+  );
   assert.equal(redactSecrets('abc', { EXA_API_KEY: 'abc\n' }), 'abc'); // trimmed length < 4 stays unmasked
   const prevExaTrim = process.env.EXA_API_KEY;
   process.env.EXA_API_KEY = `${exaTrim}\n`;
@@ -271,6 +276,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok' }));
     t.after(() => { try { fs.rmSync(path.dirname(info.mcpPath), { recursive: true, force: true }); } catch {} });
     assert.ok(info.size > 0, `${phase} ${sig}: config was written`);
     assert.notEqual(res.status, 0, `${phase} ${sig}: must exit non-zero`);
+    assert.match(res.stderr, new RegExp(`остановлен сигналом ${sig}`), `${phase} ${sig}: error must name received signal`);
     assert.equal(fs.existsSync(info.mcpPath), false, `${phase} ${sig}: public-mcp.json must be removed`);
     assert.equal(fs.existsSync(path.dirname(info.mcpPath)), false, `${phase} ${sig}: temp root must be removed`);
   }

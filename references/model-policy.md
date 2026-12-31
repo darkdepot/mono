@@ -25,7 +25,7 @@
 | `stage-tech-evaluation` | `opus` | `high` | Tech Evaluation | Владелец |
 | `stage-handoff` | `opus` | `high` | Handoff | Владелец |
 
-`idea-helper` и `scout` следуют за хостом (в чате Antigravity это `gemini-latest`, `high`), выбор другой программы запускает процесс ([таблица](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
+`idea-helper` и внутренние `scout` (`code`, `linear`) следуют за хостом (в чате Antigravity это `gemini-latest`, `high`), выбор другой программы запускает процесс; `web-scout` (`--kind web`) на любом хосте идёт через карантинный `claude-cli` ([таблица](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
 
 ## Ревьюер и автор
 

@@ -1530,10 +1530,10 @@ function authoringMain(argv) {
   process.exitCode = pass ? 0 : 1;
 }
 
-// Research document readability limits (words) for the human reader: a minute for the
-// answer, five minutes for the picture. Advisory for the stage agent before writing and
-// after read-back; never part of the research gate, so old documents keep passing.
-export const RESEARCH_DRAFT_LIMITS = { lead: 25, summary: 150, body: 1000, paragraph: 80, heading: 12, source: 45 };
+// Research document readability limits (words) for the human reader: phone-scannable
+// top summary with unconstrained deep analysis and Markdown tables below. Advisory for
+// the stage agent before writing and after read-back; never part of the research gate.
+export const RESEARCH_DRAFT_LIMITS = { lead: 25, summary: 150, paragraph: 80, heading: 12, source: 45 };
 const RESEARCH_DRAFT_MARKERS = {
   ru: { from: 'Откуда', fact: 'Ф', advice: 'Совет', sources: 'Источники', next: 'Для Discovery' },
   en: { from: 'From', fact: 'F', advice: 'Advice', sources: 'Sources', next: 'For Discovery' },
@@ -1562,7 +1562,8 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
       if (part.info === 'mono-research') record.push({ part, line: lineNo });
     } else {
       // Normalize Linear's Markdown escapes only in prose; fenced JSON stays literal.
-      lines.push({ text: part.text.replace(/\r$/, '').replace(/\\([[\]_*#>`|])/g, '$1'), line: lineNo });
+      const raw = part.text.replace(/\r$/, '');
+      lines.push({ text: raw.replace(/\\([[\]_*#>`|])/g, '$1'), raw, line: lineNo });
     }
     lineNo += part.text.split('\n').length;
   }
@@ -1588,7 +1589,6 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   for (const { text: line, line: n } of lines) {
     if (line.includes('—')) warn('long-dash', { line: n });
     if (shortDate.test(stripUrls(line))) warn('short-date', { line: n });
-    if (/^\s*\|/.test(line)) warn('table', { line: n });
     if (/^(?: {2,}|\t)(?:[*+-]|\d+[.)])[ \t]+/.test(line)) warn('nested-list', { line: n });
   }
   const headings = lines.map((entry, index) => ({ ...entry, index })).filter(entry => /^## /.test(entry.text));
@@ -1617,14 +1617,44 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   const body = source ? lines.slice(0, source.index) : lines;
   const cited = new Set();
   let paragraph = null;
+  let tableIndent = -1;
+  let prevLine = null;
+  const indentOf = s => /^([ \t]*)/.exec(s)[1].length;
+  const listMarker = /^[ \t]*(?:[*+-]|\d+[.)])[ \t]+/;
+  const splitPipeCells = raw => {
+    const trimmed = raw.trim();
+    if (!trimmed || !/(?<!\\)\|/.test(trimmed)) return null;
+    const stripped = trimmed.replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+    return stripped.split(/(?<!\\)\|/).map(cell => cell.trim());
+  };
+  const isBlockInterrupt = text => !text.trim() || evidence.test(text) || /^#{1,6}[ \t]/.test(text) ||
+    listMarker.test(text) || /^\s*>/.test(text);
+  const tableStartIndent = idx => {
+    if (idx + 1 >= body.length) return -1;
+    const header = body[idx], delim = body[idx + 1];
+    if (delim.line !== header.line + 1 || isBlockInterrupt(delim.text)) return -1;
+    const headerRaw = header.raw.replace(listMarker, '');
+    const inList = headerRaw !== header.raw;
+    if (!inList && isBlockInterrupt(header.text)) return -1;
+    const delimIndent = indentOf(delim.raw);
+    if (inList && delimIndent === 0) return -1;
+    const headerCells = splitPipeCells(headerRaw);
+    const delimCells = splitPipeCells(delim.raw);
+    return headerCells !== null && delimCells !== null && headerCells.length === delimCells.length &&
+      delimCells.every(cell => /^:?-{1,}:?$/.test(cell)) ? delimIndent : -1;
+  };
   const close = () => {
     if (paragraph && paragraph.words > RESEARCH_DRAFT_LIMITS.paragraph) warn('paragraph-words', { line: paragraph.line, value: paragraph.words, limit: RESEARCH_DRAFT_LIMITS.paragraph });
     if (paragraph) measures.longestParagraph = Math.max(measures.longestParagraph, paragraph.words);
     paragraph = null;
   };
   measures.body = 0;
-  for (const { text: line, line: n } of body) {
+  for (let i = 0; i < body.length; i++) {
+    const { text: line, raw, line: n } = body[i];
+    if (prevLine !== null && n !== prevLine + 1) { tableIndent = -1; close(); }
+    prevLine = n;
     if (evidence.test(line)) {
+      tableIndent = -1;
       close();
       for (const range of line.matchAll(new RegExp(`${marker.fact}(\\d+)(?:\\s*[–-]\\s*${marker.fact}(\\d+))?`, 'gu')))
         for (let id = Number(range[1]); id <= Number(range[2] ?? range[1]); id++) cited.add(id);
@@ -1635,18 +1665,24 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
     const codes = [...line.matchAll(factCode)].length;
     if (codes) { measures.codesInText += codes; warn('fact-code-in-text', { line: n, value: codes }); }
     if (/^#{2,} /.test(line)) {
+      tableIndent = -1;
       close();
       const heading = countWords(line.replace(/^#+\s+\d+\.\s*/, ''));
       if (/^### /.test(line) && heading > RESEARCH_DRAFT_LIMITS.heading) warn('heading-words', { line: n, value: heading, limit: RESEARCH_DRAFT_LIMITS.heading });
       continue;
     }
-    if (!line.trim()) { close(); continue; }
-    if (/^(?:[*+-]|\d+[.)])[ \t]+/.test(line)) close();
+    if (!line.trim()) { tableIndent = -1; close(); continue; }
+    if (tableIndent >= 0) {
+      if (!isBlockInterrupt(line) && indentOf(raw) >= tableIndent && splitPipeCells(raw) !== null) continue;
+      tableIndent = -1;
+    }
+    const startIndent = tableStartIndent(i);
+    if (startIndent >= 0) { close(); tableIndent = startIndent; continue; }
+    if (listMarker.test(line)) close();
     paragraph ??= { line: n, words: 0 };
     paragraph.words += words;
   }
   close();
-  if (measures.body > RESEARCH_DRAFT_LIMITS.body) warn('body-words', { value: measures.body, limit: RESEARCH_DRAFT_LIMITS.body });
   const sourceIds = new Set();
   const sourceLine = new RegExp(`^[*+-][ \\t]+${marker.fact}(\\d+)\\.\\s`, 'u');
   for (const { text: line, line: n } of source ? lines.slice(source.index + 1) : []) {
