@@ -342,7 +342,7 @@ export function validateConfig(config, failures) {
   // Resolve aliases as launches do and validate the review pair's native routes.
   try { validateModels(config, { reviewerRole: "code-review" }); } catch (error) { failures.push(error.message); }
   try { validateLanding(config); } catch (error) { failures.push(error.message); }
-  try { validateIdeaGate(config.ideaGate); } catch (error) { failures.push(error.message); }
+  try { validateIdeaGate(config.ideaGate, config.languages?.linear); } catch (error) { failures.push(error.message); }
   try { validateResearchGate(config.researchGate); } catch (error) { failures.push(error.message); }
   try { validateResearchGate(config.discoveryGate); } catch (error) { failures.push(`${error.code ? `${error.code}: ` : ""}${error.message.replaceAll("researchGate", "discoveryGate")}`); }
   if ("landWorkflow" in config || config.workflows?.land) {

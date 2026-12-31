@@ -680,3 +680,36 @@ test('MONO-1266: project-config --check warns once when both config files exist 
     assert.doesNotMatch(onlyNew.stdout, /оба файла настроек/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('MONO-1441: ideaGate.headings accepts 3-6 headings with optional scope/unknowns and preserves 4-key configs colliding with defaults', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-scope-config-'));
+  try {
+    const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
+    fs.mkdirSync(path.join(root, '.agents'));
+    const check = (linear, headings) => {
+      fs.writeFileSync(path.join(root, '.agents/mono.config.json'), JSON.stringify({
+        ...base, languages: { ...base.languages, linear }, ideaGate: { headings },
+      }));
+      return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    };
+    for (const [linear, headings, valid] of [
+      ['Russian', { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' }, true],
+      ['Russian', { what: 'A', why: 'B', outcome: 'C' }, true],
+      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: 'E', outOfScope: 'F' }, true],
+      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: 'E', outOfScope: 'F', unknowns: 'D' }, true],
+      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: 'E' }, true],
+      ['English', { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' }, true],
+      ['English', { what: 'Что входит', why: 'B', outcome: 'C', unknowns: 'D' }, true],
+      ['Russian', { what: 'Что входит', why: 'B', outcome: 'C', unknowns: 'D' }, true],
+      ['English', { what: 'In scope', why: 'B', outcome: 'C', unknowns: 'D' }, true],
+      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: '' }, false],
+      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: ' E' }, false],
+      ['Russian', { what: 'A', why: 'B', outcome: 'C', outOfScope: 'A' }, false],
+      ['Russian', { what: 'A', why: 'B', outcome: 'C', extra: 'X' }, false],
+    ]) {
+      const result = check(linear, headings);
+      assert.equal(result.status, valid ? 0 : 1, `${linear} ${JSON.stringify(headings)}: ${result.stderr}`);
+      if (!valid) assert.match(result.stderr, /ideaGate/);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

@@ -144,8 +144,8 @@ function valueRows(settings) {
 // as the gates read them. An invalid one is an error.
 function passThroughErrors(settings) {
   const errors = new Set(), rules = settings.effective.rules, merged = settings.merged ?? {};
-  for (const [check, field] of [[validateIdeaGate, 'ideaGate'], [validateResearchGate, 'researchGate']])
-    try { check(merged[field]); } catch (error) { errors.add(`rules: ${error.message}`); }
+  try { validateIdeaGate(merged.ideaGate, merged.languages?.linear); } catch (error) { errors.add(`rules: ${error.message}`); }
+  try { validateResearchGate(merged.researchGate); } catch (error) { errors.add(`rules: ${error.message}`); }
   if (rules) for (const [check, key] of [[validateIdeaGate, 'ideaSince'], [validateResearchGate, 'researchSince']])
     try { check({ since: rules[key] }); } catch (error) { errors.add(`rules: ${error.message}`); }
   return [...errors];
