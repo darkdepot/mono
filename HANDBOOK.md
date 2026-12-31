@@ -212,7 +212,7 @@ Idea называет найденную связь с инициативой и
 прежнее тело; Idea не пишет «Решение». Уже привязанный не требует повторного
 подтверждения. Нет инициативы — прежний путь.
 
-Проект карты с двумя строками без брифа проходит обычный Idea без трёх разделов:
+Проект карты с двумя строками без брифа проходит обычный Idea без пяти разделов:
 прежнее тело записывается целиком в «Отброшено» брифа Linear (резкие места
 пересказом в квадратных скобках) и читается обратно перед заменой. Подтверждённая привязка выполняется и при возврате без записи Idea,
 когда прежнее тело остаётся. Контекст условный:
@@ -754,15 +754,16 @@ contain 10 positive and 7 negative prompts, three runs at threshold 0.8; the
 orchestrator runs Claude-only checks on the final head. Stage behavior is accepted
 live after 0.32.1, not by these activation scores.
 
-A returned Project with unchanged What / Why / Target outcome keeps its body,
-package and status: show all four sections, deriving Unknowns from description
-and scout facts, then record and verify. If the owner corrects those three
-sections, a Project without an approved package writes the approved body and
-preserves the whole replaced text in the Brief’s «Отброшено», verbatim except harsh
-passages paraphrased in square brackets (PC-013); Idea never moves status. With an
+A returned Project with unchanged five-section description keeps its body,
+package and status: show the same five sections (plus the optional question line
+«**До начала работы выясню:** …» when questions exist), then record and verify.
+If the owner corrects the description, a Project without an approved package
+writes the approved body and `description` summary and preserves the whole
+replaced text in the Brief’s «Отброшено», verbatim except harsh passages
+paraphrased in square brackets (PC-013); Idea never moves status. With an
 approved package, stop before recording and route the correction through
 `mono:handoff` artifact repair, then return to Idea recording and verification.
-Without the three sections, run the normal stage with the owner. For the full path,
+Without the five sections, run the normal stage with the owner. For the full path,
 body replacement, or an initiative map item, Idea creates or updates a Project Brief
 and reuses the document matching its project-bound `mono-brief` block.
 
@@ -920,7 +921,7 @@ Known limitation: inline code spanning multiple source lines refuses `unsupporte
 
 | Surface | What belongs there |
 | --- | --- |
-| Linear Project body | Idea: what, why, target outcome; Handoff leaves it unchanged (legacy packages may carry in scope and out of scope) |
+| Linear Project body | Idea: five sections (what, why, target outcome, in scope, out of scope) plus one-sentence `description`; Handoff leaves it unchanged (legacy projects may carry three sections) |
 | Project metadata, resources, comments | Lifecycle, active documents and Issues, relationships, approvals, review disposition, the package record and the owner's start |
 | Research («Исследование») | Facts, confidence, unknowns and advice before choosing a solution |
 | PRD | WHAT: actors, problem, workflows, requirements, acceptance and success |

@@ -43,7 +43,7 @@ diagnostics). Package repairs stay with `mono:handoff`.
 
 ## PC-002 — Concise project description
 
-Create or update the Project overview as a concise project description.
+Create or update the Project overview as a concise project description, and write a one-sentence value summary to the Project `description` field on creation and body replacement.
 
 ## PC-003 — Linear-facing language
 
@@ -56,14 +56,16 @@ Keep the Project at overview level. Never inline the PRD or Tech Spec.
 
 ## PC-005 — Body concerns by stage
 
-In Idea, limit the body to what, why, and target outcome, with second-level
-headings: `Что`, `Зачем`, `Образ результата` in default Russian output. Unknowns
-live in the approval comment snapshot. Scope boundaries live in the PRD; Handoff
-leaves the approved body unchanged. Exception: a map Project created by
-`mono:initiative` stays in Idea before its own Idea stage with no Brief and a
-body consisting of its initiative link, item number and value, plus a
-«Зависит от» line when dependencies exist. Legacy packages may keep the in scope
-and out of scope sections (`Что входит`, `Что не входит`) they already added.
+In Idea, structure the body in five second-level sections: `Что`, `Зачем`,
+`Образ результата`, `Что входит`, `Что не входит` in default Russian output
+(detailed requirements and acceptance stay in the PRD; Handoff leaves the
+approved body unchanged). Agent questions, when present, stay outside the
+description and snapshot in the approval comment (`**До начала работы выясню:** …`).
+Exception: a map Project created by `mono:initiative` stays in Idea before its
+own Idea stage with no Brief and a body consisting of its initiative link, item
+number and value, plus a «Зависит от» line when dependencies exist. Legacy
+Projects with three sections (`Что`, `Зачем`, `Образ результата`) and snapshot
+`Неизвестные` remain valid without rewriting.
 
 ## PC-006 — No workflow dashboard
 
@@ -107,8 +109,9 @@ Project body.
 
 ## PC-013 — Idea state
 
-In Idea, keep the three-section description (PC-005); PRD, Tech Spec, and
-execution Issues must not exist yet. Create a Project Brief (`references/brief.md`)
+In Idea, keep the five-section description and `description` summary (PC-002,
+PC-005); PRD, Tech Spec, and execution Issues must not exist yet. Create a
+Project Brief (`references/brief.md`)
 only for the full path, when replacing an existing body, or for an initiative
 map item; otherwise a short package omits the Brief
 (`skills/orchestrator/references/stages.md`). A map Project (PC-005)
