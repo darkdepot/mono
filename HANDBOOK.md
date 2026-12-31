@@ -677,11 +677,11 @@ raw idea → recorded owner approval → Project in Idea → owner or delegated 
 ```
 
 1. **Capture.** `mono:idea` shows the complete five-section description, position and contextual question as its final message. The owner agrees in words. Only the named small correction is added; record and verify before any authorized Research start. Orchestrated Idea requires the exact shown text, question and verbatim owner reply.
-2. **Research.** `mono:research` checks Idea and reads the project Brief before moving to Discovery, gathers facts, then adds up to three sourced findings to the Brief without approval. It reads back the document and stage log, verifies and closes its task before the final result. It then moves on without asking; only a `hold` outcome needs the owner.
+2. **Research.** `mono:research` checks Idea and reads the project Brief (when present; legacy sections are read by meaning) before moving to Discovery, gathers facts, and records sourced findings in its Research document without appending to the Brief. It reads back the document and closes any legacy stage task before the final result. It then moves on without asking; only a `hold` outcome needs the owner.
 3. **Discover.** `mono:discovery` starts from the project Brief and studies the product and Research, asks unknown meaning questions one at a time in text, compares outcomes and prepares the PRD before its final summary, position and question. Record the corrected document version, design route and the owner's decision line («Решение владельца: …», a business paraphrase) before closing and checking the stage.
 4. **Design.** `mono:design` reads the project Brief and uses product memory and exemplars and shows checked mockup images before its final text summary, position and approval question. An image correction needs a new show. Record immutable PNGs, verify and return to the parent; Design does not start the next stage.
 5. **Evaluate.** `mono:tech-evaluation` reads the project Brief and checks the solution and shows its page, position and contextual question as its final message. Approval records the corrected Tech Spec and the owner's decision line; Handoff starts only when authorized.
-6. **Package.** `mono:handoff` reconciles the Brief with approved inputs before recording, records the package and execution Issues and sets Ready. When the orchestrator leads, it records the start at once; when the owner leads, it shows the package and waits for the owner's word.
+6. **Package.** `mono:handoff` reads the project Brief (when present) and checks approved inputs before recording without editing the Brief, records the package and execution Issues and sets Ready. When the orchestrator leads, it records the start at once; when the owner leads, it shows the package and waits for the owner's word.
 7. **Start.** `mono:implementation` verifies pack identity, the approved package, start authorization, and the five-field context seam. The worker goes straight to code after these checks.
 8. **Implement and prepare.** `mono:delivery` sequences `mono:implementation`, the mandatory code-review round (formerly Preflight), and `mono:ship` in one context. Implement exactly one approved Issue. Record every verification item verbatim, perform targeted checks, commit, and pass the collection's review round (`clean` or `clean-with-successors`; one round on the fast path unless urgent managed on-demand bot remarks need a review round, then the worker's full verification on the final head; a warning after two on the strict path) and verification. `profile: short` is limited to tiny/standard, `critical: null`, `afk: true` and `openDecisions: 0`: targeted checks, commit and orchestrator collection remain mandatory. The worker writes its own Linear comments and statuses and reads each back; the collector started with the attempt runs each review round from the worker's round request without an orchestrator turn. Start facts live in the code report. Review runs only in the external collection on a committed head, for every transport. Preserve phase ownership.
 9. **Ship to green.** Preflight opens the PR as a draft at its first collection request (`scripts/ship-pr.mjs open`, secrets checked before every push where GitHub push protection is off) and feeds the bot remarks, failed CI checks and owner instructions it fixed into the next review round (`prRemarks`), where a fixed remark closes when the reviewer stops reporting it on a new head. The PR title names one change in at most 70 characters with the Issue key (`open` adds the key unless the title already names it and reports a longer title without refusing it). Ship writes the description for people in the product's `languages.linear` from `templates/pr-body.md` (`ship-pr.mjs body`, rewritten after every round: the author's part between Ship's markers names its head and publication time (PR activity cannot move Deploy's boundary; republish a legacy body without that time), a bot's block outside them is kept, and Ship itself writes the checks line and the Issue key in the same language («Проверки … прошли» / «Checks … passed», where only finished successful checks count as passed; Russian when the setting is Russian or missing, English for any other language, read from the Git top level unless `--worktree` names the product)), synchronizes accepted drift, settles every other remark through a read-only pass (`ship-pr.mjs check`), leaves draft (`ship-pr.mjs ready`) only with a clean receipt on the head, no failed CI and every remark settled, and writes and reads back the Linear status. Immediately before `gh pr ready`, Ship reads the current PR head from GitHub and keeps the PR in draft if it differs from `--head`. A bot remark that needs code (a P1, or a P2 the worker accepts) and a failed CI check become a ship fix in the same worker session, with no return to draft, park, task change or orchestrator turn: fix, full verification (the worker's, or the round's own with host verification), push, a review round under the path's rules with the remark in `prRemarks` (fast path: urgent managed on-demand bot findings require a review round, other verified fixes need no second round), a reply with the Ship marker in the thread that opens with what changed and ends with the commit hash, and resolve, then the next ship-gate attempt with a new state file. A P2 without a fix gets a reasoned reply or becomes a harmless successor. Commit subjects name the substance of the change in `languages.repo`, never «review round N». Ship reports raised risk as a warning and holds for an open owner instruction or a dangerous finding. Ship speaks Russian to the owner: one to three product lines name the attempt, the review rounds spent and elapsed wait; `ship-pr.mjs report` builds the machine Ship report directly from GitHub PR facts without a manual certificate. Run by hand in the owner's session, Ship needs a branch with a ready Linear Issue and a clean receipt on the current head from the Issue's collection; otherwise it refuses with the reason, and without permission to post replies it stops with «нет права публиковать ответы». Run the configured documentation workflow before green. Wait for current-head CI and the bounded task bot outcome. Return the green Ship report once all ship conditions pass.
@@ -760,13 +760,15 @@ question line «**До начала работы выясню:** …» when ques
 and verify. If the owner corrects the description, a Project without an approved
 package takes the normal five-section path (writes the approved body and
 `description` summary and preserves the whole replaced text in the Brief’s
-«Отброшено», verbatim except harsh passages paraphrased in square brackets,
-PC-013); Idea never moves status. With an approved package, stop before recording
-and route the correction through `mono:handoff` artifact repair, then return to
-Idea recording and verification. Without three or five sections, run the normal
-stage with the owner. For the full path, body replacement, or an initiative map
-item, Idea creates or updates a Project Brief and reuses the document matching its
-project-bound `mono-brief` block.
+«Выбранная рамка и что отбросили», verbatim except harsh passages paraphrased in
+square brackets, PC-013; existing Briefs are read in full first so prior archives
+and context are preserved); Idea never moves status. With an approved package, stop
+before recording and route the correction through `mono:handoff` artifact repair,
+then return to Idea recording and verification. Without three or five sections, run
+the normal stage with the owner. When rich context exceeds the description, on body
+replacement, or for an initiative map item with its own shaping, Idea creates or
+updates a Project Brief and reuses the document matching its project-bound
+`mono-brief` block.
 
 ### Artifacts and truth
 
@@ -782,41 +784,26 @@ project-bound `mono-brief` block.
 `check --mode fresh`. Комментарий без завершающих переводов строки; лишний `##`
 или текст вне известных разделов дают `unsupported-format` до записи файлов.
 
-Для полного пути, замены тела существующего проекта или пункта карты инициативы Idea до комментария создаёт или обновляет
-«Бриф: <проект>» по [справке брифа](references/brief.md), читаемой по условию; иначе короткий пакет идёт без брифа.
-Пять разделов: «Суть сейчас» на один экран, «Как это видит владелец», «Решения и
-повороты», «Что знаем», «Отброшено»; пустые опускаются. Поиск по последнему блоку
+При богатом продуктовом контексте сверх пяти разделов описания, при замене тела существующего проекта или для пункта карты инициативы с отдельным разгоном Idea до комментария создаёт или обновляет
+«Бриф: <проект>» по [справке брифа](references/brief.md), читаемой по условию; для очевидной мелочи и простого ясного проекта бриф не создаётся.
+Пять смысловых разделов без «Сути сейчас» и без журнала этапов: «Контекст и примеры»,
+«Позиция владельца и ориентиры», «Выбранная рамка и что отбросили», «Что уже нашли»,
+«Риски и скользкие места»; пустые опускаются. Поиск по последнему блоку
 `mono-brief` с UUID проекта (через `grep`), один документ на проект. Заменяемое тело целиком
-уходит в «Отброшено» внутри забора длиннее всех серий обратных кавычек в нём;
-резкое место заменяет пересказ в квадратных скобках. Прежние архивные записи не переписываются.
-После публикации комментария Idea по своей копии заменяет временную ссылку в брифе
-и подтверждает обновление узким обратным чтением (`updatedAt` и `grep` по `mono-brief` и `#comment-`).
+уходит в «Выбранная рамка и что отбросили» (в старых брифах — «Отброшено») внутри забора длиннее всех серий обратных кавычек в нём;
+резкое место заменяет пересказ в квадратных скобках. Прежние архивные записи и прежние брифы со старыми разделами не переписываются.
+Бриф сохраняется за один проход без двухфазной перезаписи ссылки комментария после `PostComment`.
 После сбоя документ и комментарий используются повторно.
-Research, Discovery, Design, Tech Evaluation и Handoff читают бриф на входе.
-Строка «Бриф:» записи Idea указывает документ: без неё проект идёт по прежнему
-пути; ссылка без документа с блоком этого проекта даёт FAIL к Idea в проверках
-Discovery, Design, Tech и Handoff. Research строит рамку по брифу, без него по
-«Что всплыло», затем по описанию и неизвестным. Его частный `brief.md` это рамка
+Research, Discovery, Design, Tech Evaluation и Handoff (включая ремонт) только читают бриф на входе (прежние брифы со старыми разделами действительны и читаются по смыслу),
+не дописывают его на выходе и не останавливаются с отказом, если брифа нет, он не читается или без годного блока `mono-brief` (достаточно отметить пробел одной строкой). Research строит рамку по брифу, без него по
+«Что всплыло», затем по описанию и вопросам. Его частный `brief.md` это рамка
 исследования; одноимённый файл для Design это задание дизайнеру.
-
-После исследования Research без утверждения дописывает до трёх находок со
-ссылкой. Discovery, Design, Tech Evaluation и Handoff отражают утверждённое
-решение, поворот и устаревшее со ссылкой на согласие; без согласия новая мысль
-остаётся в «Открыто». Новые мысли владельца пересказываются, ответы оркестратора
-в этот раздел не идут. Каждая запись читается обратно. До записи пакета Handoff,
-включая ремонт, приводит бриф к последнему действующему утверждению PRD или пакета, называет
-пропущенный этап и снятое расхождение в итоге; возражение ведёт в Discovery или
-ремонт без отдельной остановки. Каждый этап называет конкретную опору и отмечает
-переспрос уже сказанного. После отмены прежних согласий при ремонте класса 3
-бриф следует новому утверждённому PRD; отменённый пакет его не откатывает.
 Ship и реализация бриф не ведут.
 
 Сверка QA проверяет правки брифа через `UpdateDocument` (`replace` доказывает полное тело, `patch` требует обратного чтения `RetrieveEntities`). Привязка
 полного чтения и последний блок `mono-brief` проверяются как прежде.
 Правки описания задачи (`UpdateIssue`) и проекта (`UpdateProject`) проверяются
 тем же правилом обратного чтения `RetrieveEntities`.
-Ссылка согласия в строке брифа — полный Linear URL записи с `#comment-<uuid>`,
-не голый id. При сверке Handoff итог явно называет этап пропущенного решения.
 
 `--brief-draft FILE` передаёт черновик с первых вызовов, в том числе без проекта:
 он даёт прежние предупреждения о длинных тире и несуществующих путях, но не

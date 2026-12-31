@@ -264,7 +264,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const isIdeaConsent = !issueOnly && isDirectIdeaApproval(approval);
   const isShortPackage = shortStart?.mode === "short" || (isIdeaConsent && !fs.existsSync(path.join(args.snapshot, "prd.md")));
   const optionalDoc = name => fs.existsSync(path.join(args.snapshot, name)) ? read(args.snapshot, name) : null;
-  const briefFile = issueOnly ? null : (isShortPackage ? optionalDoc("project-brief.md") : read(args.snapshot, "project-brief.md"));
+  const briefFile = issueOnly ? null : optionalDoc("project-brief.md");
   const prdFile = issueOnly ? null : (isShortPackage ? optionalDoc("prd.md") : read(args.snapshot, "prd.md"));
   const specFile = issueOnly ? null : (isShortPackage ? optionalDoc("tech-spec.md") : read(args.snapshot, "tech-spec.md"));
   const prd = issueOnly ? "n/a (issue-only)" : (prdFile ?? "n/a (short package)");
@@ -409,7 +409,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
         designSnapshot = copyDesignSnapshot(args.snapshot, preparedSnapshot, issue, body, args.config, ideaResult.projectId);
         chainSnapshot = copyChainSnapshot(args.snapshot, preparedSnapshot, issue, approval, worktree, base);
         for (const name of [`issue-${issue}.md`, "approval.md", ...(issueOnly ? ["issue-only.json"] : ["project-brief.md", ...(profile === "full" ? ["prd.md", "tech-spec.md"] : [])])]) {
-          if (isShortPackage && !fs.existsSync(path.join(args.snapshot, name))) continue;
+          if ((isShortPackage || name === "project-brief.md") && !fs.existsSync(path.join(args.snapshot, name))) continue;
           fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
         }
         if (!issueOnly) {
