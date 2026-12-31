@@ -15,7 +15,6 @@ description: >-
 Прочитай, когда:
 - `<корень>/references/places.md`: правила чата назвали место работы; найди его в списке и следуй справке, иначе работай как обычно.
 - `<корень>/references/settings-check.md`: на входе с человеком;
-- `<корень>/references/brief.md`: перед записью брифа;
 - `references/plan.md`: перед постановкой плана;
 - `<корень>/references/contracts/project.md`: перед сменой статуса;
 - `references/examples.md`: нужны примеры итогов;

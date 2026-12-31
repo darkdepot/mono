@@ -1063,7 +1063,7 @@ test('Workbench binds dispatch and QA refresh to the current issue even with a s
   f.env.GIT_DIR = path.join(f.cwd, '.git');
   refused(dispatch(), /копия Git/, 1);
   delete f.env.GIT_DIR;
-  assert.match(dispatch().stderr, /project-brief.md/); // the next required input, before any fetch
+  assert.match(dispatch().stderr, /prd\.md/); // the next required input, before any fetch
   const head = '1'.repeat(40);
   const refresh = (data, revision = 0) => command('qa', 'state-write', '--root', f.root + '/',
     '--file', write(path.join(snapshot, 'state.json'), data), '--expect', String(revision));

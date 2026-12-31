@@ -3998,3 +3998,64 @@ test("MONO-690: standing-permission release verifies composition, owner approval
   git("tag", "v0.1.1", sha1);
   assert.throws(() => checkRelease(good, [], { base: sha2 }), /newer tag v0\.1\.1/u);
 });
+
+test("MONO-1444: full-package dispatch succeeds without project-brief.md and preserves project-brief.md when present", async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-full-no-brief-"));
+  guardScratch(scratch);
+  const processes = fixtureProcesses();
+  const root = path.join(scratch, "orchestrator"), repo = path.join(scratch, "repo"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "temp"), skills = path.join(scratch, "skills");
+  registerFixtureCatalog(scratch);
+  const env = { ...process.env, MONO_HOST: "cli", PATH: `${bin}:${process.env.PATH}`, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
+  delete env.ANTIGRAVITY_CONVERSATION_ID; delete env.CODEX_THREAD_ID; delete env.CLAUDE_SESSION_ID; delete env.MONO_WORKBENCH_CLIENT;
+  const run = (cmd, args, cwd = repo) => {
+    const result = spawnSync(cmd, args, { cwd, env, encoding: "utf8" });
+    processes.registry(path.join(root, "workers.json"));
+    return result;
+  };
+  const git = (...args) => pass(run("git", args, repo));
+  const pids = [];
+  try {
+    for (const dir of [repo, bin, temp, path.join(root, "reports")]) fs.mkdirSync(dir, { recursive: true });
+    copyPluginFixture(skills);
+    const runtime = path.join(skills, "scripts");
+    write(path.join(bin, "codex"), codexFixtureStub("fixture-full-brief")); fs.chmodSync(path.join(bin, "codex"), 0o700);
+    write(path.join(bin, "ps"), callerPs); fs.chmodSync(path.join(bin, "ps"), 0o700);
+    atomicJson(path.join(root, "control.json"), { state: "active", halt: false });
+    atomicJson(path.join(root, "workers.json"), {});
+    writeWatcherFixture(root, env);
+    git("init", "-b", "main");
+    const origin = path.join(scratch, "origin.git"); pass(run("git", ["init", "--bare", origin], scratch));
+    git("remote", "add", "origin", origin);
+    const config = path.join(repo, ".agents/mono.config.json");
+    write(config, { projectName: "Fixture", ideaGate: { since: "2026-10-17" }, researchGate: { since: "2026-10-19" },
+      orchestration: { transport: "codex-cli", ship: { greptile: { mode: "none" } },
+        dispatch: { product: "fixture", evidenceRoot: path.join(scratch, "evidence"), openDecisions: 0,
+          verification: { command: "node", args: ["scripts/verify.mjs"] }, lifecycle_moves: [] } } });
+    write(path.join(repo, ".gitignore"), ".worktrees/\n.orchestrator/\n");
+    git("add", "."); git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
+    git("push", "origin", "main");
+    const writable = path.join(scratch, "writable.json"); write(writable, [temp]);
+    const command = path.join(runtime, "orchestrator/dispatch.mjs");
+    const makeBody = key => `# ${key} — fixture\n# Что сделать\nImplement command.\n# Готовность агента\nAFK\n# Покрытие PRD/Spec\nR4, U5\n# Как проверить\n1. node scripts/verify.mjs\n# Ключевые контракты\nNo direct writes.\n# Что не входит\nDeploy.\nРиск: standard\n`;
+
+    for (const [key, withBrief, profile] of [["MONO-911", false, "full"], ["MONO-912", false, "short"], ["MONO-913", true, "full"]]) {
+      const snap = path.join(scratch, `snap-${key}`);
+      write(path.join(snap, `issue-${key}.md`), makeBody(key));
+      write(path.join(snap, "prd.md"), fixture("cheap-waves-prd.md"));
+      write(path.join(snap, "tech-spec.md"), fixture("cheap-waves-spec.md"));
+      if (withBrief) write(path.join(snap, "project-brief.md"), "## Контекст и примеры\nКонтекст.\n");
+      ideaDispatchFixture(snap, key);
+      const res = run(process.execPath, [command, "--issue", key, "--root", root, "--config", config, "--snapshot", snap, "--worker-writable-roots", writable, "--profile", profile]);
+      assert.equal(res.status, 0, `${key} (withBrief=${withBrief}, profile=${profile}): ${res.stderr}${res.stdout}`);
+      const launched = JSON.parse(res.stdout.trim());
+      pids.push(processes.track(launched.pid));
+      assert.equal(fs.existsSync(path.join(launched.snapshot, "project-brief.md")), withBrief, `${key}: brief snapshot presence`);
+      assert.equal(fs.existsSync(path.join(launched.snapshot, profile === "full" ? "prd.md" : "prd-extract.md")), true, `${key}: PRD copied/extracted`);
+      assert.equal(fs.readFileSync(launched.dispatchFile, "utf8").includes("- Бриф:"), false, `${key}: full package omits brief line from dispatch.md`);
+    }
+  } finally {
+    for (const pid of pids) await processes.stop(pid).catch(() => {});
+    reapScratch(scratch);
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});
