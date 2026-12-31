@@ -1,7 +1,7 @@
 ---
 name: qa
 description: Независимо проверяет задачу или проект по mono:qa и публикует сохранённый отчёт в Linear.
-model: claude-opus-5-5
+model: opus
 effort: high
 ---
 

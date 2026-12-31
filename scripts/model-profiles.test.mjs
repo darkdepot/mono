@@ -213,8 +213,10 @@ test('an unclear model asks for the engine, and the answer names roles that cann
   ok(f.cli('set', '--role', 'qa', '--model', 'mystery-9', '--engine', 'gpt'));
   assert.equal(f.saved().profiles['личный'].roles.qa.engine, 'codex');
   const out = ok(f.cli('set', '--role', 'qa,second-voice', '--model', claude(9)));
-  assert.match(out, new RegExp(`не запустятся:\n- Тестировщик \\(модель\\): ${claude(9)}: .*короткое имя`));
-  assert.match(out, new RegExp(`Действует на новые запуски:\n- Второй голос: ${claude(9)}`));
+  assert.match(out, new RegExp(`Действует на новые запуски:\n- Тестировщик \\(модель\\): ${claude(9)} в Claude, глубина high, из личного профиля\n- Второй голос: ${claude(9)}`));
+  assert.doesNotMatch(out, /не запустятся:/);
+  const badStage = ok(f.cli('set', '--role', 'stage-design', '--engine', 'antigravity', '--model', 'sonnet'));
+  assert.match(badStage, /не запустятся:\n- Этап Design: .*модель другой семьи, выбран Antigravity/);
   const stage = (hostKind, ...args) => ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'set', '--role', 'stage-idea', ...args, '--host', host],
     { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
   for (const model of ['gemini-fixture', claude(9)]) assert.doesNotMatch(stage('cli', '--model', model), /не запустятся/, 'a stage outside the Workbench is a process');
@@ -298,7 +300,7 @@ test('settings-show marks the personal profile, and the product check does not s
   const text = ok(f.node('settings-show.mjs', '--repo', repo));
   assert.match(text, /Личный профиль: «astra»\.$/m);
   assert.match(text, new RegExp(`Тестировщик \\(модель\\): семья Claude из личного профиля, модель ${claude(3)} из личного профиля, глубина low закреплена продуктом`));
-  assert.match(text, /Этап Idea: семья Antigravity из личного профиля, модель gemini-4-neon/);
+  assert.match(text, /Этап Idea: семья Antigravity из личного профиля, модель gemini-latest/);
   assert.match(text, new RegExp(`Основной исполнитель: .*${claude(3)}`));
   const checked = f.node('settings-check.mjs', '--repo', repo);
   assert.equal(checked.status, 0, checked.stderr);
@@ -386,7 +388,7 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
     assert.match(out, new RegExp(`^- Помощник идей: ${helperModel}.*, глубина high, следует за паком$`, 'm'));
     assert.match(out, new RegExp(`^- Разведчик: ${scoutModel}, глубина (?:medium|high), следует за паком$`, 'm'));
     assert.match(out, new RegExp(`^- Второй голос: ${voiceModel}.*, глубина high, следует за паком$`, 'm'));
-    assert.match(out, new RegExp(`^- Тестировщик \\(модель\\): ${defaults.qa.claude.model} в Claude, глубина low, закреплено продуктом$`, 'm'));
+    assert.match(out, new RegExp(`^- Тестировщик \\(модель\\): ${defaults.qa.claude.model}, глубина low, закреплено продуктом$`, 'm'));
     assert.match(out, new RegExp(`^- Основной исполнитель: ${defaults['worker-default'].gpt.model}, глубина high, закреплено продуктом$`, 'm'));
     assert.doesNotMatch(out, /Оркестратор|Прежний ревьюер|Исполнитель Claude|для оркестратора GPT/);
   }
@@ -395,7 +397,7 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
   f.profile({ 'stage-idea': { engine: 'antigravity' }, qa: { model: 'opus' } });
   const withProf = ok(f.node('model-profiles.mjs', 'show', '--host', 'antigravity', '--config', file));
   assert.equal(roleLines(withProf).length, 14, withProf);
-  assert.match(withProf, /^- Этап Idea: gemini-4-neon, глубина high, из личного профиля$/m);
+  assert.match(withProf, /^- Этап Idea: gemini-latest, глубина high, из личного профиля$/m);
   assert.match(withProf, /^- Тестировщик \(модель\): opus, глубина low, из личного профиля и настроек продукта$/m);
   assert.match(withProf, /^- Основной исполнитель: .*, закреплено продуктом$/m);
   assert.match(withProf, /^- Этап Handoff: .*, следует за паком$/m);
@@ -429,11 +431,11 @@ test('MONO-1338: incompatible roles report cause and source-aware fix hint while
     'worker-default': { engine: 'codex', model: 'sonnet' },
   });
   const cliOut = run('cli', 'claude-code', cleanFile);
-  assert.match(cliOut, new RegExp(`- Тестировщик \\(модель\\): ${claude(9)}: .*короткое имя.*Что исправить:.*set --role qa.*unset --role qa`));
+  assert.match(cliOut, new RegExp(`^- Тестировщик \\(модель\\): ${claude(9)} в Claude, глубина high, из личного профиля$`, 'm'));
   assert.match(cliOut, /- Этап Design: stage-design \(sonnet\): модель другой семьи, выбран Antigravity\. Что исправить: Antigravity не принимает короткие имена Claude.*unset --role stage-design/);
   for (const label of ['Основной исполнитель', 'Сложный исполнитель', 'Ревьюер кода', 'Проверяющий находок ревью'])
     assert.match(cliOut, new RegExp(`- ${label}: .*does not run on engine claude.*Что исправить:.*set --role code-review.*unset --role code-review`));
-  // Healthy sliced roles (including stage-idea outside Workbench) remain listed.
+  // Healthy sliced roles (including qa and stage-idea outside Workbench) remain listed.
   assert.match(cliOut, /^- Этап Idea: .*, из личного профиля$/m);
 
   const wbOut = run('workbench', 'claude-code', cleanFile);
@@ -527,9 +529,9 @@ test('MONO-1339: unreadable product settings warn with exit 0 after write (set/u
   }
 });
 
-test('MONO-1347: qa full Claude model name outside Workbench fails identically in show and prepareAgentLaunch without opening a pass', async t => {
+test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses claude-cli outside Workbench without downgrading to opus', async t => {
   const f = workspace(t);
-  const fullModel = ['claude', 'sonnet', '5-6'].join('-');
+  const fullModel = ['claude', 'opus', '5', '5'].join('-');
   const prevHost = process.env.MONO_HOST;
   process.env.MONO_HOST = 'cli';
   t.after(() => { process.env.MONO_HOST = prevHost; });
@@ -545,42 +547,50 @@ test('MONO-1347: qa full Claude model name outside Workbench fails identically i
   for (const [label, setup] of [
     ['product config', () => {
       fs.rmSync(f.file, { force: true });
-      return qaProduct('prod-qa', { qa: { engine: 'claude', model: fullModel } });
+      return qaProduct('prod-qa', { qa: { engine: 'claude', model: fullModel, effort: 'max' }, 'stage-design': { engine: 'claude', model: fullModel, effort: 'low' } });
     }],
     ['personal profile', () => {
-      f.profile({ qa: { engine: 'claude', model: fullModel } });
+      f.profile({ qa: { engine: 'claude', model: fullModel, effort: 'max' }, 'stage-design': { engine: 'claude', model: fullModel, effort: 'low' } });
       return qaProduct('prof-qa');
     }],
   ]) {
     const file = setup();
-    const view = await launchView({ role: 'qa', host: 'claude-code', file, workbench: false });
-    assert.ok(view.problem && view.problem.includes(fullModel) && /только короткое имя/u.test(view.problem), `${label}: ${view.problem}`);
-    await assert.rejects(
-      prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file, name: 'mono:qa' }),
-      error => error.message === view.problem,
-      `${label}: prepareAgentLaunch must reject with the exact same reason as launchView`,
-    );
+    for (const [role, name, effort] of [['qa', 'mono:qa', 'max'], ['stage-design', 'mono:design', 'low']]) {
+      const view = await launchView({ role, host: 'claude-code', file, workbench: false });
+      assert.equal(view.problem, null, `${label} ${role}: ${view.problem}`);
+      const launch = await prepareAgentLaunch({ role, host: 'claude-code', delegated: true, file, name });
+      assert.deepEqual([launch.mode, launch.model, launch.effort], ['claude-cli', fullModel, effort], `${label} ${role}`);
+    }
     const showOut = ok(f.cli('show', '--config', file));
-    assert.ok(showOut.includes(`- Тестировщик (модель): ${view.problem}.`), `${label}:\n${showOut}`);
+    assert.match(showOut, new RegExp(`^- Тестировщик \\(модель\\): ${fullModel} в Claude, глубина max,`, 'm'), `${label}:\n${showOut}`);
+    assert.match(showOut, new RegExp(`^- Этап Design: ${fullModel} в Claude, глубина low,`, 'm'), `${label}:\n${showOut}`);
 
     // Workbench still allows the full Claude model name for QA (separate session).
     const wbView = await launchView({ role: 'qa', host: 'claude-code', file, workbench: true });
     assert.equal(wbView.problem, null, `${label}: Workbench allows full Claude name for QA`);
     const wbShow = ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'show', '--host', 'claude-code', '--config', file],
       { cwd: f.dir, env: { ...process.env, MONO_HOST: 'workbench', HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
-    assert.match(wbShow, new RegExp(`^- Тестировщик \\(модель\\): ${fullModel} в Claude, глубина high,`, 'm'), label);
+    assert.match(wbShow, new RegExp(`^- Тестировщик \\(модель\\): ${fullModel} в Claude, глубина max,`, 'm'), label);
 
-    // qa.mjs launch-claude refuses before opening any pass files.
+    // qa.mjs open works for standalone claude-cli QA with exact model and effort, and check-owner resumes it;
+    // qa.mjs launch-claude (Agent-only) refuses cleanly instead of downgrading to opus.
     const state = path.join(f.dir, `state-${label.replace(/\s+/g, '-')}`);
     const passDir = path.join(state, 'qa', 'TEST-1', qaHead);
     f.write(path.join(passDir, 'task-expected.json'), { kind: 'no-behavior', expectedItems: [] });
     const launchRes = f.node('orchestrator/qa.mjs', 'launch-claude', '--root', state, '--issue', 'TEST-1', '--head', qaHead,
       '--config', file, '--name', 'mono:qa', '--video-omission-reason', 'Text only');
-    assert.equal(launchRes.status, 1, `${label}: launch-claude must fail`);
+    assert.equal(launchRes.status, 1, `${label}: launch-claude must refuse claude-cli route`);
     assert.equal(launchRes.stdout, '', label);
-    assert.ok(launchRes.stderr.includes(view.problem), `${label}: ${launchRes.stderr}`);
+    assert.match(launchRes.stderr, /claude-cli/, `${label}: ${launchRes.stderr}`);
     assert.equal(fs.existsSync(path.join(passDir, 'task-launch.json')), false, `${label}: no launch file created`);
     assert.equal(fs.existsSync(path.join(passDir, 'task-progress.json')), false, `${label}: no progress file created`);
+
+    const opened = JSON.parse(ok(f.node('orchestrator/qa.mjs', 'open', '--root', state, '--issue', 'TEST-1', '--head', qaHead,
+      '--config', file, '--family', 'claude', '--model', fullModel, '--effort', 'max', '--video-omission-reason', 'Text only')));
+    assert.deepEqual([opened.launch.model, opened.launch.effort], [fullModel, 'max'], label);
+    const checked = JSON.parse(ok(f.node('orchestrator/qa.mjs', 'check-owner', '--root', state, '--issue', 'TEST-1', '--head', qaHead,
+      '--launch-id', opened.launch.id, '--config', file, '--family', 'claude', '--model', fullModel, '--effort', 'max')));
+    assert.equal(checked.launch.id, opened.launch.id, label);
   }
 
   // Working cases pass in both launchView and prepareAgentLaunch:
@@ -595,7 +605,8 @@ test('MONO-1347: qa full Claude model name outside Workbench fails identically i
     const shortFile = qaProduct(`qa-${shortName}`, { qa: { engine: 'claude', model: shortName } });
     assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: shortFile, workbench: false })).problem, null, shortName);
     const shortLaunch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: shortFile, name: 'mono:qa' });
-    assert.deepEqual([shortLaunch.mode, shortLaunch.agentParams], ['claude-agent', { model: shortName }], shortName);
+    const expectedParams = shortName === defaults.qa.claude.model ? {} : { model: shortName };
+    assert.deepEqual([shortLaunch.mode, shortLaunch.agentParams], ['claude-agent', expectedParams], shortName);
   }
 
   for (const [engine, expectedMode] of [['codex', 'codex-cli'], ['antigravity', 'agy-cli']]) {

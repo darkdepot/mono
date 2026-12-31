@@ -1,7 +1,7 @@
 ---
 name: design
 description: Готовит и утверждает макеты экранов по mono:design в выбранном инструменте дизайна.
-model: claude-opus-5-5
+model: opus
 effort: high
 ---
 

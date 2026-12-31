@@ -10,7 +10,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import * as runtime from './runtime.mjs';
 import { packDefaults, readSettings, deprecatedFields, isOldShape, writeChoice, resolveAliases, CHOICES_FILE, CONFIG_FILE, configFile, configName, productId, readBaseConfig, readConfigFile, sameSettingsFile } from './settings.mjs';
-import { legacyOffers, rewritePlan } from './settings-check.mjs';
+import { rewritePlan } from './settings-check.mjs';
 import { settingsView } from './settings-show.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
@@ -59,7 +59,7 @@ const productShapes = {
     ...base('Fixture Pack'), artifactRoots: ['plans'], deploy: { targets: [{ kind: 'pack' }] },
     orchestration: { transport: 'codex-cli', maxParallelWorkers: 3, delivery: { evidenceLimitSec: 5400, hostVerification: true } },
     issueOnlyLane: { enabled: true, ownerPrincipal: owner },
-    models: { roles: { autoreview: { engine: 'codex', model: model('code-review', 'gpt'), effortByRisk: defaults.models.roles.autoreview.claude.effortByRisk } } },
+    models: { roles: { autoreview: { engine: 'codex', model: ['gpt', '6.2', 'sol'].join('-'), effortByRisk: defaults.models.roles.autoreview.claude.effortByRisk } } },
     qa: { mode: 'terminal', install: [], start: 'node fixture verify', ready: { command: 'pwd', identity: 'fixture copy' }, data: { source: 'synthetic', description: 'fixtures only' },
       forbiddenActions: ['No publication'], beforeMerge: false },
   },
@@ -103,7 +103,7 @@ test('MONO-580 keeps the byte representation of existing Mono routes, fingerprin
 
 const stages = ['idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff'].map(stage => `stage-${stage}`);
 test('MONO-580 resolves each selectable role on both U14 families and keeps the orchestrator on Claude', () => {
-  const opus = ['claude', 'opus', '5', '5'].join('-');
+  const opus = model('worker-default', 'claude');
   const packGpt = model('worker-default', 'gpt');
   const expected = {
     'second-voice': [opus, packGpt, 'high', 'high'],
@@ -144,13 +144,43 @@ test('MONO-580 resolves each selectable role on both U14 families and keeps the 
   }
 });
 
+test('MONO-1450: pack defaults use latest aliases and live Claude names with no version tables or digits', () => {
+  for (const removed of ['claudeModels', 'antigravityModels', 'legacyNames']) {
+    assert.equal(Object.hasOwn(defaults.models, removed), false, `${removed} must be removed`);
+  }
+  for (const [role, entry] of Object.entries(defaults.models.roles)) {
+    if (role === 'orchestrator') {
+      assert.deepEqual(entry.claude, { model: 'session-selected', effort: null });
+      continue;
+    }
+    if (entry.claude) assert.equal(entry.claude.model, role === 'scout' ? 'sonnet' : 'opus', `${role}.claude`);
+    if (entry.gpt) assert.equal(entry.gpt.model, 'gpt-latest', `${role}.gpt`);
+    if (entry.antigravity) assert.equal(entry.antigravity.model, 'gemini-latest', `${role}.antigravity`);
+    for (const family of Object.keys(defaults.models.families)) {
+      if (entry[family]) assert.doesNotMatch(entry[family].model, /\d/, `${role}.${family} must have no version digits`);
+    }
+  }
+  const pinnedGpt = ['gpt', '6.2', 'sol'].join('-');
+  const pinnedClaude = ['claude', 'opus', '5'].join('-');
+  const pinnedGemini = ['gemini', '4', 'neon'].join('-');
+  const manual = readSettings({ config: { models: { roles: {
+    'worker-default': { model: pinnedGpt },
+    qa: { model: pinnedClaude },
+    'stage-idea': { engine: 'antigravity', model: pinnedGemini },
+  } } }, overlay: false });
+  assert.deepEqual(manual.errors, []);
+  assert.equal(manual.effective.models.codex['worker-default'].model, pinnedGpt);
+  assert.equal(manual.effective.models['claude-code'].qa.model, pinnedClaude);
+  assert.equal(manual.effective.models.antigravity['stage-idea'].model, pinnedGemini);
+});
+
 test('legacy choices supply Claude models while Second Voice defaults to the opposite family of each host', () => {
+  const pinnedClaude = ['claude', 'opus', '5'].join('-');
   const config = { models: { roles: {
-    'worker-claude': { model: defaults.models.legacyNames['worker-claude'].claude[0], effort: 'medium' },
-    'second-voice-alt': { model: defaults.models.legacyNames['second-voice-alt'].claude[0] },
+    'worker-claude': { model: pinnedClaude, effort: 'medium' },
+    'second-voice-alt': { model: pinnedClaude },
   } } };
   const roles = config.models.roles;
-  assert.deepEqual(legacyOffers(config), []);
   const voice = host => runtime.resolveRole('second-voice', config, { host });
   assert.equal(voice('claude-code').engine, 'codex');
   assert.equal(voice('claude-code').model, model('second-voice', 'gpt'));
@@ -177,7 +207,7 @@ test('MONO-602 preserves Claude family for exact Claude model names on Second Vo
     runtime.resolveRole('second-voice', { models: { roles: { ...extraRoles, 'second-voice': override } } }, { host });
   const claudeNames = [
     model('second-voice', 'claude'),
-    defaults.models.legacyNames['second-voice-alt'].claude[0],
+    ['claude', 'opus', '5'].join('-'),
     'opus',
     'sonnet',
     'haiku',
@@ -613,7 +643,8 @@ test('MONO-581 AE1: choose validates QA family/effort schema and preserves both 
   { encoding: 'utf8' });
   const cases = [
     [{ model: model('qa', 'claude') }, /qa .*модель другой семьи/],
-    [{ engine: 'claude' }, /qa .*модель другой семьи/],
+    [{ engine: 'claude' }, /qa: gpt-latest names the gpt family; engine claude is another family/],
+    [{ engine: 'claude', model: 'gpt-fixture-qa' }, /qa .*модель другой семьи/],
     [{ effort: 'wrong-effort' }, /qa: unsupported effort/],
   ];
   for (const [route, reason] of cases) {
@@ -636,7 +667,7 @@ test('MONO-645: CLI choose uses the main transport, refuses a new conflict in ei
   fs.mkdirSync(path.join(repo, '.agents'));
   const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
   fs.writeFileSync(main, JSON.stringify({ orchestration: { transport: 'codex-cli' }, models: { roles: Object.fromEntries(
-    ['worker-default', 'worker-complex'].map(role => [role, { model: defaults.models.legacyNames[role].gpt[0] }]),
+    ['worker-default', 'worker-complex'].map(role => [role, { model: ['gpt', '6.2', 'sol'].join('-') }]),
   ) } }));
   fs.writeFileSync(choices, '{"design":{"tool":"figma"},"orchestration":{"transport":"claude-cli"}}\n');
   const before = [fs.readFileSync(main), fs.readFileSync(choices)];

@@ -220,7 +220,9 @@ function launchMode({ role, kind, host, delegated, definition, name }, route, wo
   if (role === 'second-voice') return PROCESSES[route.engine];
   if (role === 'qa') {
     if (route.engine !== 'claude') return PROCESSES[route.engine];
-    return host === 'claude-code' ? 'claude-agent' : 'claude-cli';
+    if (host !== 'claude-code') return 'claude-cli';
+    if (!workbench && !SHORT_CLAUDE_MODEL.test(route.model) && !definition) return 'claude-cli';
+    return 'claude-agent';
   }
   if (isHelper(role)) {
     if (role === 'scout' && !kinds.includes(kind)) reject(role, route, 'укажите вид разведчика: code, linear или web');
@@ -228,6 +230,8 @@ function launchMode({ role, kind, host, delegated, definition, name }, route, wo
     if (agent === 'claude-agent' && !SHORT_CLAUDE_MODEL.test(route.model) && !(delegated && definition)) return PROCESSES[route.engine];
   } else if (workbench && (route.engine !== 'claude' || otherChat)) {
     return 'workbench-session';
+  } else if (!workbench && route.engine === 'claude' && agent === 'claude-agent' && !SHORT_CLAUDE_MODEL.test(route.model) && !definition) {
+    return 'claude-cli';
   }
   return route.engine === engine ? agent : PROCESSES[route.engine];
 }
@@ -362,34 +366,47 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const chosen = ['engine', 'transport', 'model'].some(field => config.models?.roles?.[role]?.[field] !== undefined);
   const explicitEffort = config.models?.roles?.[role]?.effort;
   const session = sessionModel(engine, model, effort);
+  const stageModelName = engine === 'antigravity' ? agyExpected(model, effort).model : model;
   const resolvedOpenModel = openModel === 'claude-latest'
     ? (packDefaults(packRoot).models.roles[role]?.claude?.model ?? openModel)
     : openModel;
   // `claude-second` is another Claude account of the same program.
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
-  // The owner's personal choice is exact; a latest alias matches any open model of the same program,
-  // and a product's `opus` and any exact Opus are one model.
-  const latest = session.model === undefined;
-  const sameModel = latest || resolvedOpenModel === session.model || (!sources.model &&
-    [[resolvedOpenModel, session.model], [session.model, resolvedOpenModel]].some(([full, short]) => SHORT_CLAUDE_MODEL.test(short) && full.startsWith(`claude-${short}-`)));
+  const openBase = engine === 'antigravity' && sameProgram ? agyExpected(resolvedOpenModel).model : resolvedOpenModel;
+  // A latest alias matches only an open model of its own family (not Claude inside Antigravity);
+  // a product's live short Claude name matches an open concrete model of that line,
+  // while an explicit manual pin (or any personal model choice) requires an exact match.
+  const latest = session.model === undefined || stageModelName === 'claude-latest';
+  const sameModel = latest
+    ? modelMatchesLatestOrLive(openBase, stageModelName)
+    : openBase === session.model || (!sources.model && modelMatchesLatestOrLive(openBase, session.model));
   const answer = { role, engine, model, effort, chosen };
   // A new idea in Workbench always gets its own clean child session; existing project stages and CLI --log keep model splitting.
   const alwaysSplit = newIdea && !log;
-  if (!alwaysSplit && (!chosen || (sameProgram && sameModel))) return { ...answer, spawnAgent: null };
-  // A resumed session keeps its model and effort.
+  if (!alwaysSplit && !running && (!chosen || (sameProgram && sameModel))) return { ...answer, spawnAgent: null };
+  // A resumed session keeps its model and effort; a latest/live next role may continue a pre-upgrade session of the same family/line.
   const kept = running ? sessionModel(running.engine, running.model, running.effort) : session;
-  if (kept.target !== session.target || kept.model !== session.model)
-    reject(role, route, `сессия ${resume} идёт на ${kept.model ?? running?.model}, откройте этап без --resume`);
+  const keptModel = running
+    ? (running.engine === 'antigravity' ? agyExpected(running.model, running.effort).model : (kept.model ?? running.model))
+    : (kept.model ?? stageModelName);
+  if (running) {
+    const nextModel = session.model ?? stageModelName;
+    const sameResumedModel = keptModel === nextModel || modelMatchesLatestOrLive(keptModel, nextModel);
+    if (kept.target !== session.target || !sameResumedModel)
+      reject(role, route, `сессия ${resume} идёт на ${keptModel}, откройте этап без --resume`);
+  }
   const openEngine = ['claude', 'codex', 'antigravity'].find(name => openTarget === name || openTarget.startsWith(name + '-')) ?? openTarget;
   const openSession = !chosen ? sessionModel(openEngine, resolvedOpenModel, explicitEffort) : null;
   const spawnFields = chosen
     ? { ...session, ...(sameProgram ? { target: openTarget } : {}) }
     : { target: openTarget, ...(openSession.model ? { model: openSession.model } : {}), ...(openSession.effort ? { effort: openSession.effort } : {}) };
   const label = STAGE_LABELS[role], name = sessionName(`${label}: ${title}`);
-  const effectiveEngine = chosen ? engine : openEngine;
-  const stripAgySuffix = value => effectiveEngine === 'antigravity' ? value.replace(/-(?:none|low|medium|high|xhigh|max)$/u, '') : value;
-  const effectiveModel = chosen ? (session.model ?? stripAgySuffix(model)) : (spawnFields.model ?? stripAgySuffix(resolvedOpenModel));
-  const effectiveEffort = chosen ? kept.effort : spawnFields.effort;
+  const effectiveEngine = running ? running.engine : (chosen ? engine : openEngine);
+  const openBaseForPicked = openEngine === 'antigravity' ? agyExpected(resolvedOpenModel).model : resolvedOpenModel;
+  const effectiveModel = running
+    ? keptModel
+    : (chosen ? (session.model ?? stageModelName) : (spawnFields.model ?? openBaseForPicked));
+  const effectiveEffort = running ? kept.effort : (chosen ? kept.effort : spawnFields.effort);
   const picked = `${effectiveModel} в ${effectiveEngine}${effectiveEffort ? `, усилие ${effectiveEffort}` : ''}`;
   // An Antigravity session cannot see its own model; outside the Workbench the command reads it from the init event.
   const modelLine = effectiveEngine !== 'antigravity' ? `Модель: выбрано ${picked}; работало <модель и усилие из журнала сессии или «неизвестно»>`
@@ -415,6 +432,14 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     ].join('\n\n');
   if (log) return { route: { ...(running ?? route), role }, task: text };
   return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...spawnFields, task: text } };
+}
+
+function modelMatchesLatestOrLive(actual, requested) {
+  if (typeof actual !== 'string' || !actual) return false;
+  if (requested === 'gpt-latest') return /^gpt-/u.test(actual);
+  if (requested === 'gemini-latest') return /^gemini-/u.test(actual);
+  if (requested === 'claude-latest') return /^claude-/u.test(actual) || SHORT_CLAUDE_MODEL.test(actual);
+  return SHORT_CLAUDE_MODEL.test(requested) && actual.startsWith(`claude-${requested}-`);
 }
 
 function observedModelMatches(observed, requested) {

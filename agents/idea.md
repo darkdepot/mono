@@ -1,7 +1,7 @@
 ---
 name: idea
 description: Уточняет сырую продуктовую идею по mono:idea и записывает утверждение владельца в Linear.
-model: claude-opus-5-5
+model: opus
 effort: high
 ---
 

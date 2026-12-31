@@ -7,35 +7,35 @@
 | Role | Model id | Reasoning effort | Applies to | Decided by |
 | --- | --- | --- | --- | --- |
 | `orchestrator` | `session-selected` | n/a | Выбор владельца | Владелец |
-| `second-voice` | `gpt-6.3-astra` | `high` | Второе мнение | Владелец |
-| `second-voice-alt` | `claude-opus-5-5` | `high` | Старое Claude | Владелец |
-| `worker-default` | `gpt-6.3-astra` | `high` | Исполнитель | Владелец |
-| `worker-complex` | `gpt-6.3-astra` | `xhigh` | Сложный исполнитель | Владелец |
-| `worker-claude` | `claude-opus-5-5` | `high` | Старый Claude | Владелец |
-| `idea-helper` | claude-code: `claude-opus-5-5`; codex: `gpt-6.3-astra` | `high` | Факты Idea | Владелец |
-| `scout` | claude-code: `sonnet`; codex: `gpt-6.3-astra` | claude-code: `medium`; codex: `high` | Разведчики | Владелец |
-| `qa` | `claude-opus-5-5` | `high` | QA | Владелец |
-| `code-review` | `claude-opus-5-5` | `high` | Ревьюер | Владелец |
-| `code-review-checker` | `gpt-6.3-astra` | `high` | Перепроверяющий | Владелец |
-| `autoreview` | `claude-opus-5-5` | tiny: `low`; standard: `medium`; deep: `high`; risky: `high`; riskyCritical: `xhigh` | Старые пины | Владелец |
-| `stage-idea` | `claude-opus-5-5` | `high` | Idea | Владелец |
-| `stage-research` | `claude-opus-5-5` | `high` | Research | Владелец |
-| `stage-discovery` | `claude-opus-5-5` | `high` | Discovery | Владелец |
-| `stage-design` | `claude-opus-5-5` | `high` | Design | Владелец |
-| `stage-tech-evaluation` | `claude-opus-5-5` | `high` | Tech Evaluation | Владелец |
-| `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Владелец |
+| `second-voice` | `gpt-latest` | `high` | Второе мнение | Владелец |
+| `second-voice-alt` | `opus` | `high` | Старое Claude | Владелец |
+| `worker-default` | `gpt-latest` | `high` | Исполнитель | Владелец |
+| `worker-complex` | `gpt-latest` | `xhigh` | Сложный исполнитель | Владелец |
+| `worker-claude` | `opus` | `high` | Старый Claude | Владелец |
+| `idea-helper` | claude-code: `opus`; codex: `gpt-latest` | `high` | Факты Idea | Владелец |
+| `scout` | claude-code: `sonnet`; codex: `gpt-latest` | claude-code: `medium`; codex: `high` | Разведчики | Владелец |
+| `qa` | `opus` | `high` | QA | Владелец |
+| `code-review` | `opus` | `high` | Ревьюер | Владелец |
+| `code-review-checker` | `gpt-latest` | `high` | Перепроверяющий | Владелец |
+| `autoreview` | `opus` | tiny: `low`; standard: `medium`; deep: `high`; risky: `high`; riskyCritical: `xhigh` | Старые пины | Владелец |
+| `stage-idea` | `opus` | `high` | Idea | Владелец |
+| `stage-research` | `opus` | `high` | Research | Владелец |
+| `stage-discovery` | `opus` | `high` | Discovery | Владелец |
+| `stage-design` | `opus` | `high` | Design | Владелец |
+| `stage-tech-evaluation` | `opus` | `high` | Tech Evaluation | Владелец |
+| `stage-handoff` | `opus` | `high` | Handoff | Владелец |
 
-`idea-helper` и `scout` следуют за хостом (в чате Antigravity это `gemini-4-neon`, `high`), выбор другой программы запускает процесс ([таблица](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
+`idea-helper` и `scout` следуют за хостом (в чате Antigravity это `gemini-latest`, `high`), выбор другой программы запускает процесс ([таблица](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
 
 ## Ревьюер и автор
 
-`code-review` и `code-review-checker` работают по штатным подпискам в разных семействах по умолчанию; совпадение предупреждает и ставит «одна семья» (совпадение с исполнителем: `sameFamilyReview`). Короткие имена Claude из `models.claudeModels`; отказ запасного маршрута останавливает роль.
+`code-review` и `code-review-checker` работают по штатным подпискам в разных семействах по умолчанию; совпадение предупреждает и ставит «одна семья» (совпадение с исполнителем: `sameFamilyReview`). Для Claude работают живые имена `opus`, `sonnet`, `haiku`, `fable`; отказ запасного маршрута останавливает роль.
 
 Обе роли идут и на `engine: "antigravity"`; круги и продолжение сессии те же. Семью задаёт модель, а не программа: Claude в Antigravity это семья Claude, Gemini своя.
 
 ## Переопределения продукта
 
-`models.roles` принимает имена моделей, `gpt-latest`, `claude-latest`, `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; для GPT в настройках продукта имя движка `codex`, а не `gpt`; у ролей ревью движок без `engine` следует за моделью) и `antigravity`/`agy-cli` (`<id>-<effort>`). Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. См. [транспорты](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей), [настройки](settings-check.md#выбор-моделей).
+`models.roles` принимает имена моделей (ручной пин идёт в харнесс напрямую), `gpt-latest`, `claude-latest`, `gemini-latest` (актуальная модель семейства), `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; для GPT имя движка `codex`, не `gpt`; у ролей ревью движок без `engine` следует за моделью) и `antigravity`/`agy-cli` (`<id>-<effort>` разбирается). Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. См. [транспорты](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей), [настройки](settings-check.md#выбор-моделей).
 
 ## Личный профиль
 
