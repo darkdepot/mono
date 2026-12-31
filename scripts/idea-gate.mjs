@@ -31,10 +31,12 @@ export const RESEARCH_GATE_DEFAULT_SINCE = RULES.researchSince;
 const DESIGN_ROUTE_ENABLED = true;
 const designHome = () => path.join(monoHome(), 'design');
 const DEFAULT_HEADINGS = {
-  ru: { what: 'Что', why: 'Зачем', outcome: 'Образ результата', unknowns: 'Неизвестные' },
-  en: { what: 'What', why: 'Why', outcome: 'Target outcome', unknowns: 'Unknowns' },
+  ru: { what: 'Что', why: 'Зачем', outcome: 'Образ результата', inScope: 'Что входит', outOfScope: 'Что не входит', unknowns: 'Неизвестные' },
+  en: { what: 'What', why: 'Why', outcome: 'Target outcome', inScope: 'In scope', outOfScope: 'Out of scope', unknowns: 'Unknowns' },
 };
-const KEYS = ['what', 'why', 'outcome', 'unknowns'];
+const REQUIRED_KEYS = ['what', 'why', 'outcome'];
+const BODY_KEYS = ['what', 'why', 'outcome', 'inScope', 'outOfScope'];
+const KEYS = ['what', 'why', 'outcome', 'inScope', 'outOfScope', 'unknowns'];
 const PROJECT_KEY = /^P-[A-Z0-9]+-\d+$/;
 const PROJECT_URL = /^https:\/\/linear\.app\/[^/\s]+\/project\/\S+$/;
 const PROJECT_CARD = /<project((?:[ \t]+[\w-]+="[^"<>\r\n]*")+)[ \t]*(?:\/[ \t]*>|>[^<>\r\n]*<\/project>)/y;
@@ -55,24 +57,34 @@ function date(value, cutoff = false) {
 // The time of a dumped record (Z or an offset), as the dump reader accepts it.
 export const recordTime = value => date(value);
 
-function headingDictionary(headings = 'ru') {
-  const language = { Russian: 'ru', English: 'en' }[headings] ?? headings;
-  const dictionary = typeof language === 'string' ? DEFAULT_HEADINGS[language] : language;
-  if (!object(dictionary) || Object.keys(dictionary).length !== 4 ||
-      KEYS.some(key => typeof dictionary[key] !== 'string' || !dictionary[key] || dictionary[key] !== dictionary[key].trim() || /[\r\n]/.test(dictionary[key])) ||
-      new Set(Object.values(dictionary)).size !== 4) fail('read-failed');
+function fallbackHeadings(language) {
+  return DEFAULT_HEADINGS[[undefined, 'Russian', 'ru', 'custom'].includes(language) ? 'ru' : 'en'];
+}
+
+function headingDictionary(headings = 'ru', fallbackLanguage) {
+  if (typeof headings === 'string') {
+    const language = { Russian: 'ru', English: 'en' }[headings] ?? headings;
+    const dictionary = DEFAULT_HEADINGS[language];
+    if (!dictionary) fail('read-failed');
+    return dictionary;
+  }
+  if (!object(headings)) fail('read-failed');
+  if (Object.keys(headings).some(key => !KEYS.includes(key)) || REQUIRED_KEYS.some(key => !Object.hasOwn(headings, key))) fail('read-failed');
+  const dictionary = { ...fallbackHeadings(fallbackLanguage), ...headings };
+  if (KEYS.some(key => typeof dictionary[key] !== 'string' || !dictionary[key] || dictionary[key] !== dictionary[key].trim() || /[\r\n]/.test(dictionary[key])) ||
+      new Set(Object.values(dictionary)).size !== KEYS.length) fail('read-failed');
   return dictionary;
 }
 
-export function validateIdeaGate(config) {
+export function validateIdeaGate(config, language) {
   if (config === undefined) return;
   if (!object(config) || Object.keys(config).some(key => !['since', 'headings'].includes(key))) throw new Error('ideaGate must contain only since and headings');
   if ('since' in config && !Number.isFinite(date(config.since, true))) throw Object.assign(new Error('ideaGate.since must be a valid YYYY-MM-DD date'), { code: 'bad-since' });
   if ('headings' in config) {
     try {
       if (!object(config.headings)) fail('read-failed');
-      headingDictionary(config.headings);
-    } catch { throw new Error('ideaGate.headings must define four distinct headings: what, why, outcome, unknowns'); }
+      headingDictionary(config.headings, language);
+    } catch { throw new Error('ideaGate.headings must define distinct headings: required what, why, outcome; optional inScope, outOfScope, unknowns'); }
   }
 }
 
@@ -204,7 +216,10 @@ export function checkResearchSnapshot(snapshot, config = {}, ideaVerdict) {
         approval: approval ? { ...approval, body: approvalBody } : undefined,
         records: project ? (records ?? readJson(path.join(snapshot, 'idea/idea-records.json'))) : undefined,
         references: project ? readSnapshotReferences(snapshot) : undefined,
-        since: config.ideaGate?.since, headings: config.ideaGate?.headings });
+        since: config.ideaGate?.since,
+        headings: config.ideaGate?.headings
+          ? headingDictionary(config.ideaGate.headings, config.languages?.linear ?? project?.language)
+          : (config.languages?.linear ? configuredHeadings(config) : undefined) });
     }
     const input = { ideaVerdict, project, issueContext, approval, comments: records?.comments ?? [],
       since: config.researchGate?.since === undefined ? RESEARCH_GATE_DEFAULT_SINCE : config.researchGate.since };
@@ -342,8 +357,8 @@ function ordinary(text, cards = null) {
   });
 }
 
-function sections(markdown, headings, requireUnknowns = true, rejectOutside = false) {
-  const dictionary = headingDictionary(headings), found = {}, required = requireUnknowns ? KEYS : KEYS.slice(0, 3);
+function sections(markdown, headings, rejectOutside = false) {
+  const dictionary = headingDictionary(headings), found = {};
   let current = null;
   for (const block of blocks(markdown)) {
     const heading = !block.fenced && block.text.match(/^##[ \t]+(.+?)[ \t]*\r?$/);
@@ -358,7 +373,7 @@ function sections(markdown, headings, requireUnknowns = true, rejectOutside = fa
     } else if (current) found[current].push(block);
     else if (rejectOutside && block.text.trim()) fail('unsupported-format');
   }
-  if (required.some(key => !found[key])) fail('missing-heading');
+  if (REQUIRED_KEYS.some(key => !found[key])) fail('missing-heading');
   return found;
 }
 
@@ -392,11 +407,13 @@ function freshnessText(section, cards = null) {
 
 function fingerprintSections(found, headings) {
   const dictionary = headingDictionary(headings);
-  return sha256(KEYS.map(key => `## ${dictionary[key]}\n\n${normalized(found[key]).map(line => line.text).join('\n')}`).join('\n\n'));
+  return sha256(KEYS.filter(key => Object.hasOwn(found, key))
+    .map(key => `## ${dictionary[key]}\n\n${normalized(found[key]).map(line => line.text).join('\n')}`).join('\n\n'));
 }
 
-export function ideaFingerprint(markdown, headings = 'ru') {
-  return fingerprintSections(sections(markdown, headings), headings);
+export function ideaFingerprint(markdown, headings = 'ru', fallbackLanguage) {
+  const dictionary = headingDictionary(headings, fallbackLanguage);
+  return fingerprintSections(sections(markdown, dictionary), dictionary);
 }
 
 function verdict(code, projectId = null, recordId = null, fingerprint = null) {
@@ -422,15 +439,22 @@ function approvedRecord(comment, projectId, headings) {
 }
 
 function isIdeaBodyFresh(project, selected, headings, refs = new Map()) {
-  const live = sections(project.body, headings, false);
-  live.unknowns = selected.found.unknowns;
+  const live = sections(project.body, headings);
+  const compared = {};
+  for (const key of BODY_KEYS) {
+    if (!Object.hasOwn(selected.found, key)) continue;
+    if (!Object.hasOwn(live, key)) return false;
+    compared[key] = live[key];
+  }
+  if (Object.hasOwn(selected.found, 'unknowns')) compared.unknowns = selected.found.unknowns;
   const selfKey = text(project.key) && PROJECT_KEY.test(project.key) ? project.key : null;
   const selfUrl = text(project.url) ? project.url : null;
   const cards = selfKey || refs.size
     ? { self: selfKey ? { uuid: project.id, id: selfKey, url: selfUrl } : null, refs }
     : null;
-  return fingerprintSections(live, headings) === selected.fingerprint ||
-    KEYS.every(key => freshnessText(live[key], cards) === freshnessText(selected.found[key], cards));
+  const keys = KEYS.filter(key => Object.hasOwn(selected.found, key));
+  return fingerprintSections(compared, headings) === selected.fingerprint ||
+    keys.every(key => freshnessText(compared[key], cards) === freshnessText(selected.found[key], cards));
 }
 
 function parseKvTokens(raw) {
@@ -612,7 +636,7 @@ export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_
         typeof project.body !== 'string' || typeof project.status !== 'string' || typeof project.language !== 'string' ||
         !object(records) || records.complete !== true || !Array.isArray(records.comments)) fail('read-failed');
     const refs = normalizeReferences(references, project);
-    headings = headingDictionary(headings ?? project.language);
+    headings = headingDictionary(headings ?? project.language, project.language);
     if (issueContext && issueContext.projectId !== project.id) fail('other-project');
     const ids = new Set();
     for (const comment of records.comments) {
@@ -644,7 +668,7 @@ function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
 function optionalJson(file) { return fs.existsSync(file) ? readJson(file) : undefined; }
 
 function configuredHeadings(config) {
-  return headingDictionary(config.ideaGate?.headings ?? config.languages?.linear ?? 'ru');
+  return headingDictionary(config.ideaGate?.headings ?? config.languages?.linear ?? 'ru', config.languages?.linear);
 }
 
 // The product repository holding the cwd; null when the cwd is not inside a checkout.
@@ -877,8 +901,8 @@ function recordIdea(options, config) {
   const draft = fs.readFileSync(options['--draft'], 'utf8'), headings = configuredHeadings(config);
   let briefDraft;
   if (!('--project' in options) && options['--brief-draft']) briefDraft = fs.readFileSync(options['--brief-draft'], 'utf8');
-  const found = sections(draft, headings, true, true), fingerprint = ideaFingerprint(draft, headings);
-  const body = KEYS.slice(0, 3).map(key => {
+  const found = sections(draft, headings, true), fingerprint = ideaFingerprint(draft, headings);
+  const body = BODY_KEYS.filter(key => Object.hasOwn(found, key)).map(key => {
     const content = [...found[key]];
     while (content.length && !content.at(-1).fenced && /^\r?$/.test(content.at(-1).text)) content.pop();
     return `## ${headings[key]}\n${content.map(block => block.text).join('\n')}`;
@@ -1424,7 +1448,7 @@ const VERIFY_REASONS = {
   'bad-record': 'запись повреждена; подготовьте и опубликуйте комментарий заново через record',
   'missing-heading': 'нет нужного заголовка второго уровня; проверьте язык и одобренную версию',
   'duplicate-heading': 'заголовок повторён; устраните повтор и проверьте одобренную версию',
-  'unsupported-format': 'формат текста не поддерживается; оставьте четыре раздела без текста вне них, таблиц и вложенных списков',
+  'unsupported-format': 'формат текста не поддерживается; оставьте известные разделы описания без текста вне них, таблиц и вложенных списков',
   'bad-since': 'в пакете не задана корректная дата начала проверки; исправьте установку или настройку',
   'reference-read-failed': BRIEF_ERRORS['reference-read-failed'],
   'read-failed': 'ответы Linear, страницы или настройки неполны либо повреждены; сохраните проект и все страницы заново',
@@ -1446,7 +1470,7 @@ function authoringMain(argv) {
       options[key] = argv.shift();
     }
     const config = options['--config'] && !noProductSettings(options['--config']) ? readSettings({ file: options['--config'], overlay: command === 'helper' }).merged : {};
-    validateIdeaGate(config.ideaGate);
+    validateIdeaGate(config.ideaGate, config.languages?.linear);
     if (command === 'record') return recordIdea(options, config);
     if (command === 'helper') {
       if (!CHAT_HOSTS.includes(options['--host'])) fail('read-failed');
@@ -1653,7 +1677,7 @@ strip trailing whitespace and collapse blank runs. Entity updatedAt is not a ver
 Only the fields the script reads are needed: project id, createdAt, status.name, content;
 per page comments window/items; per comment id, createdAt, updatedAt and body.
 verify accepts comments without body (they cannot match --expect); check --dump needs every body.
-record refuses unrecognized sections or text outside the four sections before writing files.
+record refuses unrecognized sections or text outside the known sections before writing files.
 With --project and --brief, supply the HTTPS Brief URL, original draft and full RetrieveEntities Document and Project JSON responses; without --brief, the comment omits the Brief line.
 record --brief-draft (with or without --project) adds advisory "warnings" for long dashes and
 repository paths that do not exist: blob/tree links on the branch they name (local or origin/),
@@ -1696,12 +1720,13 @@ only a missing, misplaced, invalid or foreign mono-research block (or read-faile
     projectId = rawProj?.uuid ?? project?.id ?? null;
     if (options['--dump'] && (command !== 'check' || options['--mode'] !== 'fresh' || !options['--config'])) fail('read-failed');
     const config = options['--config'] ? readConfigFile(options['--config']) : {};
-    try { validateIdeaGate(config.ideaGate); } catch (error) {
+    try { validateIdeaGate(config.ideaGate, config.languages?.linear); } catch (error) {
       fail(error.code === 'bad-since' ? 'bad-since' : 'read-failed');
     }
     if (command === 'fingerprint') {
       const language = { Russian: 'ru', English: 'en' }[config.languages?.linear] ?? 'ru';
-      result = verdict('pass', null, null, ideaFingerprint(fs.readFileSync(snapshot, 'utf8'), config.ideaGate?.headings ?? language));
+      result = verdict('pass', null, null, ideaFingerprint(fs.readFileSync(snapshot, 'utf8'),
+        config.ideaGate?.headings ? headingDictionary(config.ideaGate.headings, config.languages?.linear) : language));
     } else if (command === 'check') {
       const since = config.ideaGate?.since ?? IDEA_GATE_DEFAULT_SINCE;
       // Before release a configured cutoff is required even on the projectless lane.
@@ -1717,7 +1742,9 @@ only a missing, misplaced, invalid or foreign mono-research block (or read-faile
           : (options['--reference-read'] ? readReferenceFiles(options['--reference-read']) : undefined);
         result = checkIdea({ mode: options['--mode'], project, since, references,
           records: project ? readJson(path.join(snapshot, 'idea/idea-records.json')) : undefined,
-          approval, headings: config.ideaGate?.headings ?? (config.languages?.linear ? configuredHeadings(config) : undefined), issueOnlySeam: lane?.seam,
+          approval, headings: config.ideaGate?.headings
+            ? headingDictionary(config.ideaGate.headings, config.languages?.linear ?? project?.language)
+            : (config.languages?.linear ? configuredHeadings(config) : undefined), issueOnlySeam: lane?.seam,
           issueContext: optionalJson(path.join(snapshot, 'issue-context.json')) });
       }
     } else fail('read-failed');

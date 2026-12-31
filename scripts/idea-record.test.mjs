@@ -1045,3 +1045,68 @@ test('MONO-1433: record without --brief omits brief line, passes verify and star
     assert.equal(JSON.parse(res.stdout.trim().split('\n')[1]).recordId, ideaComment.id);
   }
 }));
+
+test('MONO-1441: record and verify support 5-section drafts without unknowns, single scope section, clarify line outside snapshot, custom 4 headings, and scope stale checks', () => sandbox(root => {
+  for (const [linear, lang, h] of [
+    ['Russian', 'ru', { what: 'Что', why: 'Зачем', outcome: 'Образ результата', inScope: 'Что входит', outOfScope: 'Что не входит', unknowns: 'Неизвестные' }],
+    ['English', 'en', { what: 'What', why: 'Why', outcome: 'Target outcome', inScope: 'In scope', outOfScope: 'Out of scope', unknowns: 'Unknowns' }],
+  ]) {
+    const sub = path.join(root, lang);
+    const fiveDraft = `## ${h.what}\n\nСуть\n\n## ${h.why}\n\nПричина\n\n## ${h.outcome}\n\nИтог\n\n## ${h.inScope}\n\n* Входит\n\n## ${h.outOfScope}\n\n* Не входит`;
+    const cfg = write(sub, 'config.json', { languages: { linear } });
+    const decision = write(sub, 'decision.md', 'Решение владельца: утверждено.\nВедёт оркестратор.\nДо начала работы выясню: когда обновятся машины.\n');
+    const out = path.join(sub, 'out');
+    const rec = cli(['record', '--draft', write(sub, 'draft.md', fiveDraft), '--project', projectId, '--decision', decision, '--config', cfg, '--out', out]);
+    assert.equal(rec.status, 0, `${lang}: ${rec.stdout}${rec.stderr}`);
+    const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
+    const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+    assert.deepEqual(body.match(/^## .+$/gm), [`## ${h.what}`, `## ${h.why}`, `## ${h.outcome}`, `## ${h.inScope}`, `## ${h.outOfScope}`]);
+    assert.ok(comment.includes('До начала работы выясню: когда обновятся машины.'));
+
+    const dump = path.join(sub, 'dump');
+    const proj = { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content: body, trashed: false }] };
+    write(dump, 'project.json', proj);
+    write(dump, 'comments-1.request.json', {});
+    write(dump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c1', createdAt: '2026-12-31T01:00:00Z', body: comment }] }] });
+    const verArgs = ['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg];
+    verify(verArgs, 'pass');
+
+    // Editing or removing a scope section from the project body gives stale ("Нужно новое утверждение").
+    write(dump, 'project.json', { entities: [{ ...proj.entities[0], content: body.replace('* Входит', '* Другое') }] });
+    verify(verArgs, 'stale');
+    write(dump, 'project.json', { entities: [{ ...proj.entities[0], content: body.split(`\n\n## ${h.outOfScope}`)[0] + '\n' }] });
+    verify(verArgs, 'stale');
+    write(dump, 'project.json', proj);
+
+    // Only one of the two scope sections is accepted; 6-section draft keeps unknowns out of body.md.
+    const oneScope = `## ${h.what}\n\nСуть\n\n## ${h.why}\n\nПричина\n\n## ${h.outcome}\n\nИтог\n\n## ${h.inScope}\n\n* Одно`;
+    assert.equal(cli(['record', '--draft', write(sub, 'one.md', oneScope), '--config', cfg, '--out', path.join(sub, 'out-one')]).status, 0);
+    const sixDraft = `${fiveDraft}\n\n## ${h.unknowns}\n\n1. Вопрос`;
+    assert.equal(cli(['record', '--draft', write(sub, 'six.md', sixDraft), '--config', cfg, '--out', path.join(sub, 'out-six')]).status, 0);
+    assert.ok(!fs.readFileSync(path.join(sub, 'out-six/body.md'), 'utf8').includes(`## ${h.unknowns}`));
+
+    // Duplicate scope heading and unrecognized ## heading are rejected before writing.
+    for (const [name, bad, code] of [
+      ['dup', `${fiveDraft}\n\n## ${h.inScope}\n\nПовтор`, 'duplicate-heading'],
+      ['extra', `${fiveDraft}\n\n## Extra\n\nЛишнее`, 'unsupported-format'],
+    ]) {
+      const badOut = path.join(sub, `bad-${name}`);
+      const res = cli(['record', '--draft', write(sub, `bad-${name}.md`, bad), '--config', cfg, '--out', badOut]);
+      assert.equal(res.status, 1, `${lang}/${name}`);
+      assert.equal(JSON.parse(res.stdout.trim().split('\n')[1]).code, code);
+      assert.equal(fs.existsSync(path.join(badOut, 'body.md')), false);
+    }
+
+    // Custom 4 ideaGate.headings works in both old 4-section and new 5-section forms.
+    const customCfg = write(sub, 'custom.json', { languages: { linear }, ideaGate: { headings: { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' } } });
+    const customNew = `## A\n\nOne\n\n## B\n\nTwo\n\n## C\n\nThree\n\n## ${h.inScope}\n\n* In\n\n## ${h.outOfScope}\n\n* Out`;
+    const customOut = path.join(sub, 'out-custom');
+    const customRec = cli(['record', '--draft', write(sub, 'custom-new.md', customNew), '--project', projectId, '--decision', decision, '--config', customCfg, '--out', customOut]);
+    assert.equal(customRec.status, 0, `${lang}/custom: ${customRec.stdout}${customRec.stderr}`);
+    const customDump = path.join(sub, 'dump-custom');
+    write(customDump, 'project.json', { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content: fs.readFileSync(path.join(customOut, 'body.md'), 'utf8'), trashed: false }] });
+    write(customDump, 'comments-1.request.json', {});
+    write(customDump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c2', createdAt: '2026-12-31T01:00:00Z', body: fs.readFileSync(path.join(customOut, 'comment.md'), 'utf8') }] }] });
+    verify(['verify', '--project', projectId, '--dump', customDump, '--expect', path.join(customOut, 'comment.md'), '--config', customCfg], 'pass');
+  }
+}));

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { checkIdea, checkResearch, checkResearchSnapshot, ideaFingerprint } from './idea-gate.mjs';
 import { dispatchIdea, verifyIdeaArtifact } from './orchestrator/command-state.mjs';
+import { prepareSnapshot } from './orchestrator/prepare-snapshot.mjs';
 import { copyChainSnapshot } from './orchestrator/chain-snapshot.mjs';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { compositionFixture } from './test-fixtures/design-gate.mjs';
@@ -916,4 +917,60 @@ test('MONO-1433: Idea recorded without brief passes verify, dispatchIdea and che
   assert.equal(directVerdict.code, 'pass');
   assert.equal(directVerdict.recordId, ideaComment.id);
   assert.equal(checkResearchSnapshot(directSnap, cfgRu, directVerdict).code, 'not-required');
+});
+
+test('MONO-1441 AC1: 5-section idea without unknowns passes record, verify, prepareSnapshot and dispatchIdea in RU and EN', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1441-short-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const [linear, lang, draft, customHeadings] of [
+    ['Russian', 'ru', '## Что\n\nПонятное описание.\n\n## Зачем\n\nВидно границы.\n\n## Образ результата\n\nЧитается за полминуты.\n\n## Что входит\n\n* Новые разделы\n\n## Что не входит\n\n* Правка старых проектов', null],
+    ['English', 'en', '## What\n\nClear overview.\n\n## Why\n\nScope is visible.\n\n## Target outcome\n\nReadable in half a minute.\n\n## In scope\n\n* Scope sections\n\n## Out of scope\n\n* Editing old projects', null],
+    ['English', 'en', '## Summary\n\nClear overview.\n\n## Motivation\n\nScope is visible.\n\n## Result\n\nReadable.\n\n## In scope\n\n* Scope sections\n\n## Out of scope\n\n* Old projects', { what: 'Summary', why: 'Motivation', outcome: 'Result', unknowns: 'Questions' }],
+  ]) {
+    const tag = `${lang}${customHeadings ? '-custom' : ''}`;
+    const sub = path.join(root, tag);
+    const cfgObj = { projectName: 'Demo', languages: { linear }, ...(customHeadings ? { ideaGate: { headings: customHeadings } } : {}) };
+    const cfg = write(path.join(sub, 'config.json'), cfgObj);
+    const out = path.join(sub, 'out');
+    const decision = write(path.join(sub, 'decision.md'), 'Решение владельца: утверждаю.\nВедёт оркестратор.\nДо начала работы выясню: срок обновления.\n');
+    const rec = cli(['record', '--draft', write(path.join(sub, 'draft.md'), draft), '--project', projectId, '--decision', decision, '--config', cfg, '--out', out]);
+    assert.equal(rec.status, 0, `${tag} record: ${rec.stdout}${rec.stderr}`);
+    const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
+    const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+
+    const ideaComment = { id: `idea-${tag}`, createdAt: '2026-12-31T01:00:00.000Z', body: comment };
+    const startComment = { id: `start-${tag}`, createdAt: '2026-12-31T01:05:00.000Z', body: `Старт.\n\n\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=idea idea=${ideaComment.id}\napproval_status=approved\n\`\`\`` };
+    const dump = path.join(sub, 'dump');
+    write(path.join(dump, 'project.json'), { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00.000Z', status: { name: 'Idea' }, content: body, trashed: false }] });
+    write(path.join(dump, 'comments-1.request.json'), {});
+    write(path.join(dump, 'comments-1.json'), { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: { page: { offset: 0, hasMore: false, totalCount: 1 }, items: [ideaComment] } }] });
+    const ver = cli(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg]);
+    assert.equal(ver.status, 0, `${tag} verify: ${ver.stdout}${ver.stderr}`);
+
+    // Short package via prepareSnapshot -> dispatchIdea (both mode=short start and direct Idea start).
+    const rawShort = write(path.join(sub, 'raw-short.json'), {
+      entities: [
+        { id: projectId, type: 'Project', entityName: 'Project', createdAt: '2026-12-31T00:00:00.000Z', status: 'Ready', content: body,
+          comments: { page: { offset: 0, count: 2, totalCount: 2, hasMore: false }, items: [ideaComment, startComment] } },
+        { id: '55555555-5555-4555-8555-555555555555', type: 'Issue', entityName: 'Issue', identifier: 'MONO-901', project: { id: projectId }, description: '# Коротко\nПервая задача.' },
+      ],
+    });
+    const prepShort = prepareSnapshot({ issue: 'MONO-901', out: path.join(sub, 'snap-short'), approvalComment: startComment.id, config: cfg, inputs: [rawShort] });
+    assert.equal(prepShort.ok, true, `${tag} prepareSnapshot(short): ${JSON.stringify(prepShort)}`);
+    assert.equal(dispatchIdea(path.join(sub, 'snap-short'), cfgObj, 'MONO-901').recordId, ideaComment.id);
+
+    const prepDirect = prepareSnapshot({ issue: 'MONO-901', out: path.join(sub, 'snap-direct'), approvalComment: ideaComment.id, config: cfg, inputs: [rawShort] });
+    assert.equal(prepDirect.ok, true, `${tag} prepareSnapshot(direct): ${JSON.stringify(prepDirect)}`);
+    assert.equal(dispatchIdea(path.join(sub, 'snap-direct'), cfgObj, 'MONO-901').recordId, ideaComment.id);
+
+    // Direct Idea start fails closed as stale if a scope section is edited in the project body.
+    const rawStale = write(path.join(sub, 'raw-stale.json'), {
+      entities: [
+        { id: projectId, type: 'Project', entityName: 'Project', createdAt: '2026-12-31T00:00:00.000Z', status: 'Ready', content: body.replace(/\* (Новые разделы|Scope sections)/, '* Изменено'),
+          comments: { page: { offset: 0, count: 1, totalCount: 1, hasMore: false }, items: [ideaComment] } },
+        { id: '55555555-5555-4555-8555-555555555555', type: 'Issue', entityName: 'Issue', identifier: 'MONO-901', project: { id: projectId }, description: '# Коротко\nПервая задача.' },
+      ],
+    });
+    assert.equal(prepareSnapshot({ issue: 'MONO-901', out: path.join(sub, 'snap-stale'), approvalComment: ideaComment.id, config: cfg, inputs: [rawStale] }).code, 'stale');
+  }
 });

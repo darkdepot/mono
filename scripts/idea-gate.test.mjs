@@ -883,3 +883,86 @@ test('MONO-1403: approved package start recorded with old team key accepts same 
   const wrongApproval = { commentId: 'start-wrong', createdAt: startComment.createdAt, bodySha256: hash(wrongStartBody), body: wrongStartBody };
   expectCode({ mode: 'approved', since: '2026-10-18', project, records: { complete: true, comments: [ideaComment, { ...startComment, id: 'start-wrong', body: wrongStartBody }] }, approval: wrongApproval, issueContext: { projectId: pid, issueKey: 'REN-10' } }, 'other-project');
 });
+
+test('MONO-1441: optional scope sections and optional unknowns work in RU/EN, preserve old fingerprints, and enforce scope freshness', () => {
+  const mk = (h, opts = {}) => [
+    `## ${h.what}\n\nОписание\n* пункт один`,
+    `## ${h.why}\n\nПроблема`,
+    `## ${h.outcome}\n\nРезультат`,
+    ...(opts.inScope !== undefined ? [`## ${h.inScope}\n\n${opts.inScope}`] : []),
+    ...(opts.outOfScope !== undefined ? [`## ${h.outOfScope}\n\n${opts.outOfScope}`] : []),
+    ...(opts.unknowns !== undefined ? [`## ${h.unknowns}\n\n${opts.unknowns}`] : []),
+  ].join('\n\n') + '\n';
+
+  const dicts = [
+    ['ru', { what: 'Что', why: 'Зачем', outcome: 'Образ результата', inScope: 'Что входит', outOfScope: 'Что не входит', unknowns: 'Неизвестные' }],
+    ['en', { what: 'What', why: 'Why', outcome: 'Target outcome', inScope: 'In scope', outOfScope: 'Out of scope', unknowns: 'Unknowns' }],
+  ];
+  for (const [lang, h] of dicts) {
+    const five = mk(h, { inScope: 'Граница:\n* фича А', outOfScope: '* не берём Б' });
+    const fpFive = ideaFingerprint(five, lang);
+    assert.equal(fpFive, hash(five.trim()));
+    const commentBody = `Описание утверждено.\n\nРешение владельца: да.\nДо начала работы выясню: срок обновления.\n\n\`\`\`mono-idea-snapshot\n${five}\`\`\`\n\n\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fpFive} consent=start\n\`\`\``;
+    const base = {
+      mode: 'fresh', since: '2026-10-17',
+      project: { id: projectId, createdAt: '2026-10-17T00:00:00Z', status: 'Discovery', body: five, language: lang },
+      records: { complete: true, comments: [{ id: 'c1', createdAt: '2026-10-17T01:00:00Z', body: commentBody }] },
+    };
+    expectCode(base, 'pass');
+    // Linear prose-list blank line inside scope section stays fresh.
+    expectCode({ ...base, project: { ...base.project, body: five.replace('Граница:\n*', 'Граница:\n\n*') } }, 'pass');
+    // Editing or removing an approved scope section requires re-approval (stale).
+    expectCode({ ...base, project: { ...base.project, body: five.replace('фича А', 'фича В') } }, 'stale');
+    expectCode({ ...base, project: { ...base.project, body: five.replace('не берём Б', 'не берём В') } }, 'stale');
+    expectCode({ ...base, project: { ...base.project, body: mk(h, { outOfScope: '* не берём Б' }) } }, 'stale');
+    expectCode({ ...base, project: { ...base.project, body: mk(h, { inScope: 'Граница:\n* фича А' }) } }, 'stale');
+    expectCode({ ...base, project: { ...base.project, body: mk(h) } }, 'stale');
+
+    // Only one of the two scope sections, or neither (3 sections without unknowns), or all 6 (with unknowns omitted from body).
+    for (const opts of [{}, { inScope: '* только входит' }, { outOfScope: '* только не входит' }, { inScope: '* а', outOfScope: '* б', unknowns: '1. Вопрос' }]) {
+      const snap = mk(h, opts);
+      const body = mk(h, { ...(opts.inScope !== undefined ? { inScope: opts.inScope } : {}), ...(opts.outOfScope !== undefined ? { outOfScope: opts.outOfScope } : {}) });
+      const fp = ideaFingerprint(snap, lang);
+      const c = { id: 'c1', createdAt: '2026-10-17T01:00:00Z', body: `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fp}\n\`\`\`\n\n\`\`\`mono-idea-snapshot\n${snap}\`\`\`` };
+      expectCode({ ...base, project: { ...base.project, body }, records: { complete: true, comments: [c] } }, 'pass');
+    }
+
+    // Old 4-section snapshot remains valid when scope sections are later appended to the live project body.
+    const oldSnap = mk(h, { unknowns: '1. Старый вопрос' });
+    const oldFp = ideaFingerprint(oldSnap, lang);
+    const oldRec = { id: 'c-old', createdAt: '2026-10-17T01:00:00Z', body: `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${oldFp}\n\`\`\`\n\n\`\`\`mono-idea-snapshot\n${oldSnap}\`\`\`` };
+    const bodyWithAddedScopes = mk(h, { inScope: '* дописали входит', outOfScope: '* дописали не входит' });
+    expectCode({ ...base, project: { ...base.project, body: bodyWithAddedScopes }, records: { complete: true, comments: [oldRec] } }, 'pass');
+
+    // Duplicate scope heading fails closed with duplicate-heading.
+    assert.throws(() => ideaFingerprint(`${five}\n## ${h.inScope}\n\nПовтор`, lang), { code: 'duplicate-heading' });
+    expectCode({ ...base, project: { ...base.project, body: `${five}\n## ${h.outOfScope}\n\nПовтор` } }, 'duplicate-heading');
+  }
+});
+
+test('MONO-1441: custom four-key ideaGate.headings defaults scope headings to product Linear language', () => tempSnapshot(root => {
+  for (const [linear, lang, inScope, outOfScope] of [
+    ['Russian', 'ru', 'Что входит', 'Что не входит'],
+    ['English', 'en', 'In scope', 'Out of scope'],
+  ]) {
+    const headings = { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' };
+    const oldForm = '## A\n\nOne\n\n## B\n\nTwo\n\n## C\n\nThree\n\n## D\n\nFour\n';
+    const newForm = `## A\n\nOne\n\n## B\n\nTwo\n\n## C\n\nThree\n\n## ${inScope}\n\n* In\n\n## ${outOfScope}\n\n* Out\n`;
+    const cfg = path.join(root, `config-${lang}.json`);
+    writeJson(root, `config-${lang}.json`, { languages: { linear }, ideaGate: { since: '2026-10-17', headings } });
+    for (const [label, snap] of [['old', oldForm], ['new', newForm]]) {
+      const snapFile = path.join(root, `snap-${lang}-${label}.md`);
+      fs.writeFileSync(snapFile, snap);
+      const fpRes = cli(['fingerprint', '--snapshot', snapFile, '--config', cfg]);
+      assert.equal(fpRes.status, 0, `${lang}/${label}: ${fpRes.stdout}${fpRes.stderr}`);
+      const fp = JSON.parse(fpRes.stdout.trim().split('\n')[1]).fingerprint;
+      const body = label === 'old' ? oldForm.split('## D')[0] : newForm;
+      const dir = path.join(root, `s-${lang}-${label}`);
+      writeJson(dir, 'idea/project.json', { id: projectId, createdAt: '2026-10-17T00:00:00Z', status: 'Discovery', body, language: lang });
+      writeJson(dir, 'idea/idea-records.json', { complete: true, comments: [{ id: 'c1', createdAt: '2026-10-17T01:00:00Z', body: `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fp}\n\`\`\`\n\n\`\`\`mono-idea-snapshot\n${snap}\`\`\`` }] });
+      const checkRes = cli(['check', '--mode', 'fresh', '--snapshot', dir, '--config', cfg]);
+      assert.equal(checkRes.status, 0, `${lang}/${label}: ${checkRes.stdout}${checkRes.stderr}`);
+      assert.equal(JSON.parse(checkRes.stdout.trim().split('\n')[1]).code, 'pass');
+    }
+  }
+}));

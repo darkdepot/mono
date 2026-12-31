@@ -769,7 +769,7 @@ and reuses the document matching its project-bound `mono-brief` block.
 ### Artifacts and truth
 
 `idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR` готовит
-`body.md` (без пака и конфига действуют умолчания): три раздела Idea с заголовками `##`. С `--project UUID`
+`body.md` (без пака и конфига действуют умолчания): разделы Idea с заголовками `##` («Что», «Зачем», «Образ результата» и необязательные «Что входит», «Что не входит»; необязательные «Неизвестные» в `body.md` не попадают). С `--project UUID`
 без `--brief` собирает `comment.md` без строки «Бриф:» и не требует `--brief-draft` и `--brief-read` (`--project-read FILE` проверяется, если передан). С `--brief URL` обязательны `--brief-draft`, `--brief-read` и `--project-read` (`RetrieveEntities`): сверяются UUID и статус проекта, привязка, URL, не обрезанный текст и финальный `mono-brief` (прозу и карточки не сверяет, `--reference-read` не нужен). У вернувшегося
 проекта допустим статус после Idea. Этап передаёт и `--decision FILE` (решение
 владельца, поправка, ведущий): команда создаёт `comment.md` в две зоны. Сверху фраза для
@@ -778,7 +778,7 @@ and reuses the document matching its project-bound `mono-brief` block.
 `>>> **Для агента**` … `>>>` с прежней строкой утверждения в заборе `text`.
 Этап публикует файл без правок. Старая запись с машинной строкой первой и заметками проходит `verify` и
 `check --mode fresh`. Комментарий без завершающих переводов строки; лишний `##`
-или текст вне четырёх разделов дают `unsupported-format` до записи файлов.
+или текст вне известных разделов дают `unsupported-format` до записи файлов.
 
 Для полного пути, замены тела существующего проекта или пункта карты инициативы Idea до комментария создаёт или обновляет
 «Бриф: <проект>» по [справке брифа](references/brief.md), читаемой по условию; иначе короткий пакет идёт без брифа.
@@ -859,7 +859,7 @@ JSON с машинным кодом. Скрипт не обращается в L
 `check --mode fresh --dump DIR --config CONFIG [--reference-read FILE ...]` читает сырые ответы Linear в той же
 раскладке и с теми же проверками страниц, курсоров и справочных чтений, что `verify`. Язык из конфига:
 `Russian` → `ru`, `English` → `en`, либо `ideaGate.headings`. Команда сравнивает текущие Что/Зачем/
-Образ результата с записанными Неизвестными; `check --mode approved --snapshot DIR` проверяет целостность
+Образ результата и записанные в снимок разделы границ (плюс записанные Неизвестные, если они есть); `check --mode approved --snapshot DIR` проверяет целостность
 записи без сравнения текущего тела. Принимается новейшая корректная запись проекта
 или подтверждённое одобрение пакета до отсечки. Старый проект без записи входит
 в пакет с `legacy-migrate` только в режиме `fresh`; задача без проекта требует
@@ -893,11 +893,11 @@ Dispatch и receipt связывают результат проверки и с
 
 Необязательный `ideaGate.since` принимает дату `YYYY-MM-DD`; без него действует
 `2026-10-18` (00:00 UTC, проверка включена с 0.32.1). Неверная дата даёт `bad-since`. `ideaGate.headings`
-переопределяет все четыре заголовка, например
-`{"what":"Что","why":"Зачем","outcome":"Образ результата","unknowns":"Неизвестные"}`.
+переопределяет обязательные (`what`, `why`, `outcome`) и при желании необязательные (`inScope`, `outOfScope`, `unknowns`) заголовки, например
+`{"what":"Что","why":"Зачем","outcome":"Образ результата","inScope":"Что входит","outOfScope":"Что не входит","unknowns":"Неизвестные"}`; пропущенные необязательные берутся по умолчанию на языке Linear продукта.
 Defaults normalize `Russian`/`English` from config (or `project.language` for a snapshot without a configured language) to `ru`/`en`. Snapshot examples and
 live Linear serialization samples: [fixtures](scripts/fixtures/idea-gate/README.md).
-`fingerprint --snapshot FILE --config CONFIG` hashes the four sections as canonical UTF-8 bytes;
+`fingerprint --snapshot FILE --config CONFIG` hashes the sections present in the snapshot as canonical UTF-8 bytes;
 inline code and fences remain literal. The project body stays unchanged.
 Known limitation: inline code spanning multiple source lines refuses `unsupported-format`.
 
