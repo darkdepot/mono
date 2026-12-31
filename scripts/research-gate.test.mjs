@@ -288,6 +288,46 @@ test('MONO-1456: research-draft allows Markdown tables (with or without outer pi
   assert.ok(warningKinds(lintResearchDraft(longSummary, { project: draftProject })).includes('summary-words'));
 });
 
+test('MONO-1456 r2: list-item tables pass and table state resets across fenced blocks and dedented pipe paragraphs (LF and CRLF)', () => {
+  const good = draftFixture('good-advice-bottom.md');
+  const row = '| Обычная сборка | Лицензия позволяет использовать этот код в проекте |';
+  const bulletListTable = ['- | Имя | Лицензия |', '  | --- | --- |', ...Array.from({ length: 10 }, () => '  ' + row)].join('\n');
+  const numberedListTable = ['1. | Имя | Лицензия |', '   | --- | --- |', ...Array.from({ length: 10 }, () => '   ' + row)].join('\n');
+  const pipeParagraph81 = 'Слово | ' + 'проверка '.repeat(80).trim() + '.';
+
+  for (const eol of ['\n', '\r\n']) {
+    const normalize = text => text.replace(/\n/g, eol);
+
+    // Case 1: table as the first element of a bullet or numbered list item emits no warnings.
+    for (const [label, block] of [['bullet', bulletListTable], ['numbered', numberedListTable]]) {
+      const res = lintResearchDraft(normalize(good.replace('## Что узнали\n', `## Что узнали\n\n${block}\n\n`)), { project: draftProject });
+      assert.equal(res.ok, true, `${label} (${JSON.stringify(eol)})`);
+      assert.deepEqual(res.findings, [], `${label} (${JSON.stringify(eol)})`);
+      assert.deepEqual(res.warnings, [], `${label} (${JSON.stringify(eol)})`);
+    }
+
+    // Case 2a: table immediately followed by a fenced code block (``` or ~~~), immediately followed by an 81-word paragraph with |.
+    for (const fenceMark of ['```', '~~~']) {
+      const block = `| Имя | Лицензия |\n| --- | --- |\n| Пакет | MIT |\n${fenceMark}text\ncode\n${fenceMark}\n${pipeParagraph81}`;
+      const res = lintResearchDraft(normalize(good.replace('## Что узнали\n', `## Что узнали\n\n${block}\n\n`)), { project: draftProject });
+      const paraWarn = res.warnings.find(w => w.kind === 'paragraph-words');
+      assert.ok(paraWarn, `fence ${fenceMark} (${JSON.stringify(eol)}): expected paragraph-words`);
+      assert.equal(paraWarn.value, 81, `fence ${fenceMark} (${JSON.stringify(eol)}): expected 81 words`);
+    }
+
+    // Case 2b: table inside a list item immediately followed by a dedented 81-word paragraph with |.
+    for (const [label, tableBlock] of [
+      ['bullet-first', bulletListTable],
+      ['indented-under-item', `- Пункт списка:\n  | Имя | Лицензия |\n  | --- | --- |\n  | Пакет | MIT |`],
+    ]) {
+      const res = lintResearchDraft(normalize(good.replace('## Что узнали\n', `## Что узнали\n\n${tableBlock}\n${pipeParagraph81}\n\n`)), { project: draftProject });
+      const paraWarn = res.warnings.find(w => w.kind === 'paragraph-words');
+      assert.ok(paraWarn, `${label} (${JSON.stringify(eol)}): expected paragraph-words after dedent`);
+      assert.equal(paraWarn.value, 81, `${label} (${JSON.stringify(eol)}): expected 81 words`);
+    }
+  }
+});
+
 test('research-draft requires exactly one valid final top-level mono-research block', () => {
   const good = draftFixture('good.md');
   const block = good.slice(good.indexOf('```mono-research'));
