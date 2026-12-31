@@ -193,6 +193,7 @@
     },
     {
       "type": "mono-brief",
+      "optional": true,
       "count": 1
     }
   ]
