@@ -666,7 +666,7 @@ test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and secon
   const product = JSON.parse(fs.readFileSync(f.file, 'utf8'));
   for (const [engine, model, fromClaude, fromCodex] of [
     ['codex', 'gpt-fixture', 'codex-cli', 'codex-agent'],
-    ['claude', packDefaults().models.roles['stage-research'].claude.model, 'claude-cli', 'claude-cli'],
+    ['claude', 'claude-fixture', 'claude-cli', 'claude-cli'],
     ['antigravity', 'gemini-4-neon-high', 'agy-cli', 'agy-cli'],
   ]) {
     const choice = { engine, model, effort: 'high' };
