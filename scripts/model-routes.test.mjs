@@ -78,13 +78,14 @@ test('С3: an alias launches as the pack model, the pin holds the name, and the 
   assert.throws(() => verify(p.repo, pins, after, base), /model route fingerprint mismatch/);
   // The review round runs the pinned roles, whatever the newer pack would resolve.
   assert.equal(resolveReviewRoles(config, after, pins.roles)['code-review'].model, packModel('code-review', 'gpt'));
-  // A name equal to the pack's model is pinned by the product (AE2): the newer pack does not move it.
-  const named = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: packModel('worker-default', 'gpt') } } } } });
-  assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: after }).roles['worker-default'].model, packModel('worker-default', 'gpt'));
+  // A manual pin stays pinned by the product: the newer pack does not move it.
+  const pinnedGpt = 'gpt-fixture-pinned';
+  const named = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: pinnedGpt } } } } });
+  assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: after }).roles['worker-default'].model, pinnedGpt);
   // Old pins with the legacy reviewer stay valid; a missing attempt pack folder refuses with «start a new attempt».
   const legacy = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: before, legacyReviewer: true });
   assert.deepEqual(Object.keys(legacy.roles).sort(), ['autoreview', 'worker-default']);
-  assert.doesNotThrow(() => verify(p.repo, legacy, before, named));
+  assert.doesNotThrow(() => verify(p.repo, legacy, before, base));
   assert.throws(() => verify(p.repo, pins, path.join(root, 'gone'), base), /pack folder missing: .*; start a new attempt/);
 });
 

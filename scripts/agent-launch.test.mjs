@@ -23,7 +23,7 @@ const stage = { role: 'stage-research', host: claudeHost };
 const scout = { role: 'scout', kind: 'code', host: 'codex' };
 const exact = defaults.roles['stage-research'].claude.model;
 const openStage = ['--project', 'https://linear.app/fixture/project/one', '--title', 'Проект', '--lead', 'owner', '--open-target', 'claude', '--open-model', exact];
-const other = defaults.legacyNames['idea-helper'].claude[0];
+const other = 'claude-sonnet-fixture';
 const definition = fs.readFileSync(path.join(root, 'agents/research.md'), 'utf8');
 const config = roles => ({ models: { roles } });
 const goodLogins = {
@@ -249,7 +249,7 @@ test('MONO-1226: Antigravity QA opens with init model or unconfirmed, resumes on
   const f = qaCommands(t);
   const expected = f.expected('task');
   const video = path.join(path.dirname(expected), 'main.mp4');
-  const agyModel = defaults.roles.qa.antigravity.model;
+  const agyModel = 'gemini-fixture-pin';
   f.choices({ engine: 'antigravity', model: agyModel, effort: 'high' });
   const open = (...extra) => f.run(qa, 'open', ...f.common, '--config', f.file, '--family', 'antigravity', ...extra, '--main-video', video);
   // Confirmed from `agy -p` init event (fused model-effort string, no separate --effort required).
@@ -496,12 +496,12 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
     file: f.write(CONFIG_FILE, config(entry ? { 'stage-design': entry } : {})) });
   const params = ({ spawnAgent: { task, ...rest } }) => rest;
   const session = { relation: 'child', worktree: 'new', name: 'Дизайн: Проект' };
-  assert.deepEqual(params(run({ engine: 'codex', model: gpt, effort: 'xhigh' })), { ...session, target: 'codex', model: gpt, effort: 'xhigh' });
+  assert.deepEqual(params(run({ engine: 'codex', model: gpt, effort: 'xhigh' })), { ...session, target: 'codex', effort: 'xhigh' });
   assert.deepEqual(params(run({ engine: 'claude', model: other, effort: 'max' })), { ...session, target: 'claude', model: other, effort: 'max' });
-  assert.deepEqual(params(run({ engine: 'antigravity' })), { ...session, target: 'antigravity', model: 'gemini-4-neon', effort: 'high' });
+  assert.deepEqual(params(run({ engine: 'antigravity' })), { ...session, target: 'antigravity', effort: 'high' });
   assert.deepEqual(params(run({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'low' })), { ...session, target: 'antigravity', model: 'gemini-4-neon', effort: 'low' });
   assert.equal(params(run({ engine: 'antigravity', model: 'gemini-4-neon-low' })).effort, 'low', 'the name carries the effort');
-  assert.deepEqual(params(run({ engine: 'antigravity', model: claude })), { ...session, target: 'antigravity', model: claude, effort: 'high' }, 'the same Claude model in another program');
+  assert.deepEqual(params(run({ engine: 'antigravity', model: other })), { ...session, target: 'antigravity', model: other, effort: 'high' }, 'the same Claude model in another program');
   assert.equal(params(run({ model: other }, { openTarget: 'claude-second' })).target, 'claude-second', 'the open session keeps its account');
   assert.equal([...params(run({ engine: 'codex' }, { title: 'я'.repeat(90) })).name].length, 64);
 
@@ -522,7 +522,7 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   const saved = process.env.MONO_MODEL_PROFILES_FILE;
   const restoreProfiles = () => { if (saved === undefined) delete process.env.MONO_MODEL_PROFILES_FILE; else process.env.MONO_MODEL_PROFILES_FILE = saved; };
   for (const short of ['opus', 'sonnet', 'fable']) assert.equal(personal({ model: `claude-${short}-fixture` }, short), `claude-${short}-fixture`);
-  assert.equal(personal({ model: claude }, 'opus'), claude);
+  assert.equal(personal({ model: other }, 'opus'), other);
   assert.equal(personal({ model: claude }, claude), null);
   assert.equal(personal({ effort: 'max' }, 'opus'), null);
 
@@ -545,9 +545,9 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.equal(new Set(tasks.map(common)).size, 1);
   for (const text of [path.join(root, 'skills/design/SKILL.md'), open.project, 'Ведёт владелец.', path.join(f.dir, CONFIG_FILE)]) assert.ok(tasks[0].includes(text), text);
   assert.match(tasks[0], /выбрано gpt-.*; работало <.*«неизвестно»>/);
-  assert.match(tasks[2], /выбрано gemini-4-neon.*, не подтверждено/);
+  assert.match(tasks[2], /выбрано gemini-latest.*, не подтверждено/);
 
-  assert.throws(() => run({ model: 'gemini-4-neon' }), /stage-design \(gemini-4-neon\): модель другой семьи.*Можно взять claude-/);
+  assert.throws(() => run({ model: 'gemini-4-neon' }), /stage-design \(gemini-4-neon\): модель другой семьи.*Можно взять opus в Claude/);
   assert.throws(() => run(null, { openModel: undefined }), /--open-model/);
 
   // The Workbench check no longer refuses these stages, and outside it a stage is a process of its program.
@@ -861,7 +861,8 @@ if (args[0] === 'debug') {
     multi_agent_version:'v2',node_repl_disabled:false,supports_search_tool:true}]});
   process.exit(0);
 }
-const requested = args[args.indexOf('--model') + 1];
+const modelIndex = args.indexOf('--model');
+const requested = modelIndex >= 0 ? args[modelIndex + 1] : 'gpt-fixture-latest';
 const session = engine === 'claude' ? args[args.indexOf('--session-id') + 1] : require('node:crypto').randomUUID();
 const catalogArg = args.find(arg => arg.startsWith('model_catalog_json='));
 const catalog = catalogArg && JSON.parse(fs.readFileSync(JSON.parse(catalogArg.slice('model_catalog_json='.length)), 'utf8'));
@@ -996,7 +997,7 @@ if (engine === 'claude') {
   const gpt = run('codex', 'gpt', 'approve');
   assert.equal(gpt.status, 0, gpt.stderr);
   const gptApproved = JSON.parse(gpt.stdout);
-  assert.equal(gptApproved.model, model);
+  assert.equal(gptApproved.model, 'gpt-fixture-latest');
   assert.equal(gptApproved.effort, 'low');
   assert.equal(gptApproved.verdict, 'approve');
   assert.equal(gptApproved.recordNote, gptBlocked.recordNote);
@@ -1229,7 +1230,8 @@ process.exit(99);
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const args = process.argv.slice(2);
 const input = fs.readFileSync(0, 'utf8');
-const model = args[args.indexOf('--model') + 1];
+const modelIndex = args.indexOf('--model');
+const model = modelIndex >= 0 ? args[modelIndex + 1] : 'gpt-fixture-latest';
 const effort = JSON.parse(args.find(arg => arg.startsWith('model_reasoning_effort=')).split('=')[1]);
 const session = crypto.randomUUID(), turn = 'turn-1';
 fs.appendFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, input, model, effort, session }) + '\\n');
@@ -1264,9 +1266,9 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
     '--task', task, '--prompt', prompt, '--log', path.join(f.dir, 'gpt-scout.jsonl')], { env, encoding: 'utf8' });
   assert.equal(runScoutRes.status, 0, runScoutRes.stderr);
   const scoutOut = JSON.parse(runScoutRes.stdout);
-  assert.equal(scoutOut.model, gptScoutModel);
+  assert.equal(scoutOut.model, 'gpt-fixture-latest');
   assert.equal(scoutOut.effort, 'low');
-  assert.equal(scoutOut.result, 'codex-ok:' + gptScoutModel);
+  assert.equal(scoutOut.result, 'codex-ok:gpt-fixture-latest');
   assert.equal(fs.existsSync(claudeCanary), false, 'GPT scout must launch Codex, never Claude');
 
   // Blocker 2: stage-research on GPT — check, render, and stage share one engine decision.
@@ -1287,13 +1289,13 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
     '--prompt', prompt, '--log', path.join(f.dir, 'gpt-stage.jsonl')], { env, encoding: 'utf8' });
   assert.equal(ranStage.status, 0, ranStage.stderr);
   const stageOut = JSON.parse(ranStage.stdout);
-  assert.equal(stageOut.model, gptStageModel);
+  assert.equal(stageOut.model, 'gpt-fixture-latest');
   assert.equal(stageOut.effort, 'low');
-  assert.equal(stageOut.result, 'codex-ok:' + gptStageModel);
+  assert.equal(stageOut.result, 'codex-ok:gpt-fixture-latest');
   assert.equal(fs.existsSync(claudeCanary), false, 'a GPT stage must launch Codex, never Claude');
 
   // The strict check reads this launch's turn among several, and never passes the requested model off as the real one.
-  for (const [words, model, effort] of [['несколько ходов', gptScoutModel, 'low'], ['без журнала', 'не подтверждено', 'не подтверждено']]) {
+  for (const [words, model, effort] of [['несколько ходов', 'gpt-fixture-latest', 'low'], ['без журнала', 'не подтверждено', 'не подтверждено']]) {
     const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'code', '--host', claudeHost,
       '--config', file, '--prompt', f.write('case.md', words), '--log', path.join(f.dir, words + '.jsonl')], { env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -1303,9 +1305,9 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
 
   const calls = fs.readFileSync(observed, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(calls.length, 4);
-  assert.equal(calls[0].model, gptScoutModel);
+  assert.equal(calls[0].model, 'gpt-fixture-latest');
   assert.match(calls[0].input, /Найди связанную реализацию\./);
-  assert.equal(calls[1].model, gptStageModel);
+  assert.equal(calls[1].model, 'gpt-fixture-latest');
 });
 
 test('MONO-1081 regression (Astra #758 round 2 item 2): GPT scout and stage redact provider and secret env tokens from journals', t => {
@@ -1334,7 +1336,8 @@ test('MONO-1081 regression (Astra #758 round 2 item 2): GPT scout and stage reda
   fs.chmodSync(f.write('bin/codex', `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const args = process.argv.slice(2);
-const model = args[args.indexOf('--model') + 1];
+const modelIndex = args.indexOf('--model');
+const model = modelIndex >= 0 ? args[modelIndex + 1] : 'gpt-fixture-latest';
 const effort = JSON.parse(args.find(arg => arg.startsWith('model_reasoning_effort=')).split('=')[1]);
 const session = crypto.randomUUID(), turn = 'turn-1';
 const leaked = ${JSON.stringify(leakedValues)}.flatMap(v => [v, Buffer.from(v).toString('base64'), encodeURIComponent(v)]).join(' ');
@@ -1474,7 +1477,7 @@ const ok = result => { assert.equal(result.status, 0, result.stderr); return JSO
 
 test('MONO-1223: outside the Workbench a stage asks, gets the answer in the same session and keeps its model, folder and pack', async t => {
   const gpt = defaults.roles['stage-research'].gpt.model;
-  for (const [engine, model, effort, worked] of [['codex', gpt, 'low', [gpt, 'low']], ['claude', other, 'max', [other, 'max']],
+  for (const [engine, model, effort, worked] of [['codex', gpt, 'low', ['gpt-fixture-latest', 'low']], ['claude', other, 'max', [other, 'max']],
     ['antigravity', 'gemini-4-neon', 'low', ['gemini-4-neon', 'low']]]) await t.test(engine, t => {
     const f = stageFixture(t);
     const asked = ok(f.run(f.first({ engine, model, effort })));
@@ -1486,7 +1489,7 @@ test('MONO-1223: outside the Workbench a stage asks, gets the answer in the same
     f.first({ engine: 'claude', model: 'sonnet' });
     const answer = '  До пятницы.\nИ «без» пересказа\n';
     const done = ok(f.reply(asked.session, answer, { cwd: f.dir, env: { ...f.env, MONO_BOUND_PACK_ROOT: f.dir } }));
-    assert.deepEqual([done.session, done.result, done.model, done.effort], [asked.session, 'Записал: ' + answer, model, effort]);
+    assert.deepEqual([done.session, done.result, done.model, done.effort], [asked.session, 'Записал: ' + answer, ...worked]);
     const [one, two] = f.calls();
     assert.deepEqual([two.resumed, two.input, two.cwd, two.pack], [asked.session, answer, f.cwd, root.replace(/\/$/, '')]);
     assert.deepEqual([one.cwd, one.pack, one.resumed], [two.cwd, two.pack, null]);
@@ -1524,9 +1527,8 @@ test('MONO-1223: an unreadable model is not confirmed, and a stopped or failed s
   }
   const { session } = await f.interrupt('hang', 'SIGTERM', choice);
   assert.match(f.run(choice).stderr, new RegExp(`уже начат, продолжение: --resume ${session}`), 'a started stage is not lost to a second launch');
-  const { model } = defaults.roles['stage-research'].gpt;
   const resumed = ok(f.reply(session, 'Продолжай'));
-  assert.deepEqual([resumed.session, resumed.result, resumed.model], [session, 'Записал: Продолжай', model], 'the unfinished turn is not this one');
+  assert.deepEqual([resumed.session, resumed.result, resumed.model], [session, 'Записал: Продолжай', 'gpt-fixture-latest'], 'the unfinished turn is not this one');
 
   for (const engine of ['codex', 'claude']) {
     const quiet = stageFixture(t);
@@ -1643,7 +1645,8 @@ test('MONO-1225: a scout and the idea helper answer from any chat on the chosen 
           continue;
         }
         const done = ok(f.run('scout', role, choice, { host, where })), call = f.calls().at(-1);
-        assert.deepEqual([call.engine, done.result, done.model, done.effort], [engine === 'antigravity' ? 'agy' : engine, 'Какой срок?', choice.model, 'low']);
+        const expectedModel = choice.model === 'gpt-latest' ? 'gpt-fixture-latest' : choice.model;
+        assert.deepEqual([call.engine, done.result, done.model, done.effort], [engine === 'antigravity' ? 'agy' : engine, 'Какой срок?', expectedModel, 'low']);
         assert.match(call.input, /Где задан срок\?/);
         if (role === 'scout') assert.ok(call.input.includes(fs.readFileSync(path.join(root, 'agents/code-scout.md'), 'utf8').split('---\n')[2].trim()));
       }
@@ -1663,7 +1666,8 @@ test('MONO-1225: the second voice gives its verdict by schema on every program, 
     const f = helperFixture(t), blocked = f.run('second-voice', 'second-voice', choice, { host });
     assert.equal(blocked.status, 1, blocked.stderr);
     const { verdict, conclusion, model, recordNote } = JSON.parse(blocked.stdout);
-    assert.deepEqual([verdict, conclusion, model, recordNote], ['block', 'Нет срока, ключ [REDACTED]', choice.model, engine === 'codex' ? 'противовес той же семьи' : undefined]);
+    const expectedModel = choice.model === 'gpt-latest' ? 'gpt-fixture-latest' : choice.model;
+    assert.deepEqual([verdict, conclusion, model, recordNote], ['block', 'Нет срока, ключ [REDACTED]', expectedModel, engine === 'codex' ? 'противовес той же семьи' : undefined]);
     assert.doesNotMatch(blocked.stderr + fs.readFileSync(blocked.log, 'utf8'), /lin_api_/);
     f.write('mode', 'off-schema');
     const off = f.run('second-voice', 'second-voice', choice, { host });

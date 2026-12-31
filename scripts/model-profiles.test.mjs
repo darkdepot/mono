@@ -298,7 +298,7 @@ test('settings-show marks the personal profile, and the product check does not s
   const text = ok(f.node('settings-show.mjs', '--repo', repo));
   assert.match(text, /Личный профиль: «astra»\.$/m);
   assert.match(text, new RegExp(`Тестировщик \\(модель\\): семья Claude из личного профиля, модель ${claude(3)} из личного профиля, глубина low закреплена продуктом`));
-  assert.match(text, /Этап Idea: семья Antigravity из личного профиля, модель gemini-4-neon/);
+  assert.match(text, /Этап Idea: семья Antigravity из личного профиля, модель gemini-latest/);
   assert.match(text, new RegExp(`Основной исполнитель: .*${claude(3)}`));
   const checked = f.node('settings-check.mjs', '--repo', repo);
   assert.equal(checked.status, 0, checked.stderr);
@@ -386,7 +386,7 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
     assert.match(out, new RegExp(`^- Помощник идей: ${helperModel}.*, глубина high, следует за паком$`, 'm'));
     assert.match(out, new RegExp(`^- Разведчик: ${scoutModel}, глубина (?:medium|high), следует за паком$`, 'm'));
     assert.match(out, new RegExp(`^- Второй голос: ${voiceModel}.*, глубина high, следует за паком$`, 'm'));
-    assert.match(out, new RegExp(`^- Тестировщик \\(модель\\): ${defaults.qa.claude.model} в Claude, глубина low, закреплено продуктом$`, 'm'));
+    assert.match(out, new RegExp(`^- Тестировщик \\(модель\\): ${defaults.qa.claude.model}, глубина low, закреплено продуктом$`, 'm'));
     assert.match(out, new RegExp(`^- Основной исполнитель: ${defaults['worker-default'].gpt.model}, глубина high, закреплено продуктом$`, 'm'));
     assert.doesNotMatch(out, /Оркестратор|Прежний ревьюер|Исполнитель Claude|для оркестратора GPT/);
   }
@@ -395,7 +395,7 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
   f.profile({ 'stage-idea': { engine: 'antigravity' }, qa: { model: 'opus' } });
   const withProf = ok(f.node('model-profiles.mjs', 'show', '--host', 'antigravity', '--config', file));
   assert.equal(roleLines(withProf).length, 14, withProf);
-  assert.match(withProf, /^- Этап Idea: gemini-4-neon, глубина high, из личного профиля$/m);
+  assert.match(withProf, /^- Этап Idea: gemini-latest, глубина high, из личного профиля$/m);
   assert.match(withProf, /^- Тестировщик \(модель\): opus, глубина low, из личного профиля и настроек продукта$/m);
   assert.match(withProf, /^- Основной исполнитель: .*, закреплено продуктом$/m);
   assert.match(withProf, /^- Этап Handoff: .*, следует за паком$/m);
@@ -595,7 +595,8 @@ test('MONO-1347: qa full Claude model name outside Workbench fails identically i
     const shortFile = qaProduct(`qa-${shortName}`, { qa: { engine: 'claude', model: shortName } });
     assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: shortFile, workbench: false })).problem, null, shortName);
     const shortLaunch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: shortFile, name: 'mono:qa' });
-    assert.deepEqual([shortLaunch.mode, shortLaunch.agentParams], ['claude-agent', { model: shortName }], shortName);
+    const expectedParams = shortName === defaults.qa.claude.model ? {} : { model: shortName };
+    assert.deepEqual([shortLaunch.mode, shortLaunch.agentParams], ['claude-agent', expectedParams], shortName);
   }
 
   for (const [engine, expectedMode] of [['codex', 'codex-cli'], ['antigravity', 'agy-cli']]) {

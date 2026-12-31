@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHostVerificationTemp } from "./host-verification-sandbox.mjs";
 import { recordProductCatalog, verificationMount } from "./decision-storage.mjs";
-import { resolveRole, roleDefaults, requiredPairings } from "./runtime.mjs";
+import { resolveRole, roleDefaults, requiredPairings, SHORT_CLAUDE_MODEL } from "./runtime.mjs";
 import { GREPTILE_MODES, packDefaults } from "./settings.mjs";
 import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
 import { measureReadBudget, readingPaths, READ_BUDGET_MAX_BYTES, DEPLOY_READ_BUDGET_MAX_BYTES, DELIVERY_SKILLS } from "./read-budget.mjs";
@@ -3991,8 +3991,24 @@ function executableModelIds(text) {
     .filter((token) => /\d/.test(token) && !MODEL_ENUM_ALLOWLIST.has(token));
 }
 
+function versionedModelIds(text) {
+  // Hardcoded versioned model ids across all three families (claude, gpt, gemini).
+  return [...text.matchAll(/\b(?:claude|gpt|gemini)-[a-z0-9]+(?:[.-][a-z0-9]+)*\b/gi)]
+    .map((match) => match[0])
+    .filter((token) => /\d/.test(token));
+}
+
+// Unversioned live/latest model names allowed in defaults, policy and agent headers:
+// live Claude names (opus, sonnet, haiku, fable) or any unversioned family-prefixed name
+// (gpt-latest, claude-latest, gemini-latest, gemini-helium, etc.); rejects version digits.
+function isPolicyModelId(value) {
+  return typeof value === "string" && !/\d/.test(value) &&
+    (SHORT_CLAUDE_MODEL.test(value) || /^(?:claude|gpt|gemini)-[a-z]+(?:-[a-z]+)*$/u.test(value));
+}
+
 function isModelId(value) {
-  const ids = executableModelIds(value);
+  if (isPolicyModelId(value)) return true;
+  const ids = versionedModelIds(value);
   return ids.length === 1 && ids[0] === value;
 }
 
@@ -4043,7 +4059,7 @@ function policyRoles(text, defaults) {
     const followsHost = defaults.models.roles[role].hostFamily === "same";
     const hosts = followsHost ? /^claude-code: ([^;\s]+); codex: ([^;\s]+)$/.exec(model) : null;
     if (role === "orchestrator" ? model !== "session-selected" : followsHost
-      ? !hosts || !(Object.hasOwn(defaults.models.claudeModels, hosts[1]) || isModelId(hosts[1])) || !isModelId(hosts[2]) : !isModelId(model)) throw new Error(`invalid model id for ${role}`);
+      ? !hosts || !isPolicyModelId(hosts[1]) || !isPolicyModelId(hosts[2]) : !isPolicyModelId(model)) throw new Error(`invalid model id for ${role}`);
     if (role === "orchestrator" ? effort !== "n/a" : role === "autoreview"
       ? effort !== LEGACY_REVIEW_EFFORT
       : role === "scout" ? effort !== "claude-code: medium; codex: high"
@@ -4140,12 +4156,32 @@ function checkModelPolicy(base) {
     }
   }
   try {
+    for (const id of versionedModelIds(body(SETTINGS_DEFAULTS_PATH))) errors.push(`${SETTINGS_DEFAULTS_PATH}: versioned model id forbidden: ${id}`);
+    for (const [role, spec] of Object.entries(defaults.models.roles)) {
+      for (const family of Object.keys(defaults.models.families)) {
+        const route = spec[family];
+        if (!route) continue;
+        if (role === "orchestrator" ? route.model !== "session-selected" : !isPolicyModelId(route.model))
+          errors.push(`${SETTINGS_DEFAULTS_PATH}: invalid or versioned model for ${role}.${family}: ${route.model}`);
+      }
+    }
+    for (const id of versionedModelIds(body(MODEL_POLICY_PATH))) errors.push(`${MODEL_POLICY_PATH}: versioned model id forbidden: ${id}`);
     for (const [role, entry] of roles) {
       const cells = defaultsPolicyCells(defaults, role);
       if (cells.model !== entry.model || cells.effort !== entry.effort) errors.push(`${MODEL_POLICY_PATH}: role ${role} differs from ${SETTINGS_DEFAULTS_PATH}`);
     }
+    const agentFiles = fs.readdirSync(path.join(base, "agents")).filter((name) => name.endsWith(".md")).sort().map((name) => `agents/${name}`);
+    for (const file of agentFiles) {
+      const text = body(file);
+      for (const id of versionedModelIds(text)) errors.push(`${file}: versioned model id forbidden: ${id}`);
+      const rawFields = parseFrontmatter(text);
+      if (!isPolicyModelId(rawFields.model)) errors.push(`${file}: invalid or versioned model in frontmatter: ${rawFields.model}`);
+    }
     const agentTemplates = PLUGIN_AGENTS.map(([name, role]) => [`agents/${name}.md`, role]);
     for (const [file, role] of agentTemplates) {
+      const rawFields = parseFrontmatter(body(file));
+      if (rawFields.model !== defaults.models.roles[role].claude.model || rawFields.effort !== defaults.models.roles[role].claude.effort)
+        errors.push(`${file}: ${role} model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
       const route = resolveRole(role, {}, { packRoot: base, host: "claude-code" });
       const fields = parseFrontmatter(renderAgentDefinition(body(file), route));
       if (fields.model !== defaults.models.roles[role].claude.model || fields.effort !== defaults.models.roles[role].claude.effort)
@@ -4287,6 +4323,7 @@ async function validateModelPolicyFixtures() {
     }
     // Build ids, not a second inventory of current or historic model names.
     const fabricated = (family, variant) => [family, "987", `fixture${variant}`].join("-");
+    const unversioned = (family, variant) => [family, "fixture", variant].join("-");
     const roles = policyRoles(originalPolicy, packDefaults(scratch));
     const marker = (role) => `[role:${role}]`;
     const link = (role) => `[role:${role}](references/model-policy.md#roles)`;
@@ -4333,16 +4370,33 @@ async function validateModelPolicyFixtures() {
       }
     }
     console.log("PASS scout host models/efforts, overrides and unchanged other roles");
-    change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, fabricated("gpt", "a")));
+    change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, unversioned("gpt", "a")));
     check();
     console.log("PASS model-policy AE1: changed cell, unchanged fixtures");
     restore(); check();
+    // Unversioned live names work across all families (Claude opus/sonnet/haiku/fable, Gemini gemini-helium, latest aliases).
+    for (const liveClaude of ["sonnet", "haiku", "fable"]) {
+      change(MODEL_POLICY_PATH, (text) => cell(text, "worker-claude", 1, liveClaude));
+      check();
+      restore();
+    }
+    change(MODEL_POLICY_PATH, (text) => cell(text, "scout", 1, "claude-code: opus; codex: gpt-latest"));
+    for (const scout of PLUGIN_SCOUTS) change(`agents/${scout}.md`, (text) => text.replace(/^model: sonnet$/m, "model: opus"));
+    check(); restore(); check();
+    change(SETTINGS_DEFAULTS_PATH, (text) => {
+      const settings = JSON.parse(text);
+      settings.models.roles["worker-default"].antigravity.model = "gemini-helium";
+      return `${JSON.stringify(settings, null, 2)}\n`;
+    });
+    change(MODEL_POLICY_PATH, (text) => text.replace("gemini-latest", "gemini-helium"));
+    check(); restore(); check();
+    console.log("PASS model-policy unversioned live names accepted (Claude + Gemini)");
     // A role default or the Claude scout front matter kept on one side only is a second authority.
     function negativeEarly(label, mutate, expected) {
       try { mutate(); expectCommandFailure(label, check, expected); } finally { restore(); check(); }
       console.log(`PASS model-policy ${label}: red (${expected}), restored green`);
     }
-    negativeEarly("table without defaults file", () => change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, fabricated("gpt", "c")), { sync: false }),
+    negativeEarly("table without defaults file", () => change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, unversioned("gpt", "c")), { sync: false }),
       `${MODEL_POLICY_PATH}: role worker-default differs from ${SETTINGS_DEFAULTS_PATH}`);
     negativeEarly("defaults file without table", () => change(SETTINGS_DEFAULTS_PATH, (text) => {
       const settings = JSON.parse(text);
@@ -4368,22 +4422,39 @@ async function validateModelPolicyFixtures() {
         (text) => cell(text, role, 1, "session-selected")), `invalid model id for ${role}`);
     }
     negative("idea-helper missing host", () => change(MODEL_POLICY_PATH,
-      text => cell(text, "idea-helper", 1, `codex: ${fabricated("gpt", "only")}`)), "invalid model id for idea-helper");
+      text => cell(text, "idea-helper", 1, `codex: ${unversioned("gpt", "only")}`)), "invalid model id for idea-helper");
     negative("idea-helper malformed host model", () => change(MODEL_POLICY_PATH,
-      text => cell(text, "idea-helper", 1, `claude-code: invalid; codex: ${fabricated("gpt", "valid")}`)), "invalid model id for idea-helper");
+      text => cell(text, "idea-helper", 1, `claude-code: invalid; codex: ${unversioned("gpt", "valid")}`)), "invalid model id for idea-helper");
     negative("scout invalid host effort", () => change(MODEL_POLICY_PATH,
       text => cell(text, "scout", 2, "claude-code: high; codex: high")), "invalid effort source for scout");
     negative("scout missing host", () => change(MODEL_POLICY_PATH,
       text => cell(text, "scout", 1, "sonnet")), "invalid model id for scout");
     negative("orchestrator concrete model rejected", () => change(MODEL_POLICY_PATH,
-      (text) => cell(text, "orchestrator", 1, fabricated("claude", "orchestrator"))), "invalid model id for orchestrator");
+      (text) => cell(text, "orchestrator", 1, unversioned("claude", "orchestrator"))), "invalid model id for orchestrator");
+    for (const [family, defaultsKey, policyRole] of [
+      ["claude", "claude", "worker-claude"],
+      ["gpt", "gpt", "worker-default"],
+      ["gemini", "antigravity", null],
+    ]) {
+      const versioned = fabricated(family, "ver");
+      negative(`versioned ${family} in settings-defaults.json`, () => change(SETTINGS_DEFAULTS_PATH, (text) => {
+        const settings = JSON.parse(text);
+        settings.models.roles["worker-default"][defaultsKey].model = versioned;
+        return `${JSON.stringify(settings, null, 2)}\n`;
+      }), `${SETTINGS_DEFAULTS_PATH}: versioned model id forbidden: ${versioned}`);
+      negative(`versioned ${family} in model-policy.md`, () => change(MODEL_POLICY_PATH, (text) =>
+        policyRole ? cell(text, policyRole, 1, versioned) : text.replace("gemini-latest", versioned), { sync: false }),
+        policyRole ? `invalid model id for ${policyRole}` : `${MODEL_POLICY_PATH}: versioned model id forbidden: ${versioned}`);
+      negative(`versioned ${family} in agents/research.md`, () => change("agents/research.md",
+        (text) => text.replace(/^model: opus$/m, `model: ${versioned}`)), `agents/research.md: versioned model id forbidden: ${versioned}`);
+    }
     for (const name of [MODEL_POLICY_PATH, "skills/orchestrator/SKILL.md", "skills/orchestrator/templates/orchestrator-brief.md"]) {
       negative(`orchestrator status ${name}`, () => change(name,
         (text) => text.replace("<модель запуска>", "<missing-model>")), "invalid informational orchestrator status field");
     }
     negative("AE2 stale literal", () => {
-      change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, fabricated("gpt", "b")));
-      change("skills/delivery/SKILL.md", (text) => text + `\n${roles.get("worker-default").model}\n`);
+      change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, unversioned("gpt", "b")));
+      change("skills/delivery/SKILL.md", (text) => text + `\n${fabricated("gpt", "stale")}\n`);
     }, "skills/delivery/SKILL.md: executable model id outside policy");
     negative("AE3 wrong existing role", () => change("skills/delivery/SKILL.md", (text) => text.replace(marker("code-review"), marker("worker-default"))), "role binding must be code-review;");
     negative("AE4 duplicate role", () => change(MODEL_POLICY_PATH, (text) => row(text, "worker-default", (line) => `${line}\n${line}`)), "duplicate role worker-default");
@@ -4423,8 +4494,8 @@ async function validateModelPolicyFixtures() {
     negative("registry template uncontrolled effort", () => change("skills/orchestrator/templates/orchestrator-report.md", (text) => text.replace(/("effort_source"\s*:)\s*"[^"]*"/, '$1 "explicit"')), "fallback template provenance: fallback must record alias and uncontrolled effort");
     negative("registry template desktop parameter", () => change("skills/orchestrator/templates/orchestrator-report.md", (text) => text.replace(/("effort_parameter"\s*:)\s*"[^"]*"/, '$1 "<resolved policy effort>"')), "claude-code-desktop template provenance: desktop parameters must stay unknown");
 
-    const nextVoiceModel = fabricated("gpt", "voice");
-    const nextReviewModel = fabricated("claude", "review");
+    const nextVoiceModel = unversioned("gpt", "voice");
+    const nextReviewModel = unversioned("claude", "review");
     const nextEffort = MODEL_EFFORTS.find((effort) => effort !== roles.get("second-voice").effort);
     change(MODEL_POLICY_PATH, (text) => cell(cell(cell(text, "second-voice", 1, nextVoiceModel), "second-voice", 2, nextEffort), "autoreview", 1, nextReviewModel));
     check();
@@ -4444,10 +4515,14 @@ async function validateModelPolicyFixtures() {
     const launch = { case: "codex-cli", model_parameter: intended.model, effort_parameter: intended.effort, effort_source: "explicit", actual_model: null, evidence: "requested command parameters" };
     const current = { transport: "codex-cli", model_policy: intended, model_launch: launch };
     const serialized = JSON.stringify(current);
-    change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, fabricated("gpt", "newlaunch")));
+    change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, unversioned("gpt", "newlaunch")));
     const newIntended = { ...intended, model: policyRoles(fs.readFileSync(file(MODEL_POLICY_PATH), "utf8"), packDefaults(scratch)).get("worker-default").model };
     const newRecord = { ...current, model_policy: newIntended, model_launch: { ...launch, model_parameter: newIntended.model } };
     if (modelRecordErrors(current).length || modelRecordErrors(newRecord).length || JSON.stringify(current) !== serialized || newRecord.model_policy.model === current.model_policy.model) fail("AE8 new launch/retained pins boundary");
+    for (const pinned of [fabricated("gpt", "pin"), fabricated("claude", "pin"), fabricated("gemini", "pin"), "gemini-latest", "opus"]) {
+      const pinnedRecord = { transport: "codex-cli", model_policy: { ...intended, model: pinned }, model_launch: { ...launch, model_parameter: pinned } };
+      if (modelRecordErrors(pinnedRecord).length) fail(`AE8 registry model ${pinned} rejected`);
+    }
     for (const transport of ["fallback", "claude-code-desktop"]) {
       const record = { transport, model_policy: { role: "worker-claude", model: roles.get("worker-claude").model, effort: roles.get("worker-claude").effort }, model_launch: { case: transport, model_parameter: transport === "fallback" ? "runtime-alias" : null, effort_parameter: null, effort_source: transport === "fallback" ? "runtime-default" : "unknown", actual_model: null, evidence: "transport assumption; served model unverified" } };
       if (modelRecordErrors(record).length) fail(`AE8 ${transport} valid provenance rejected`);

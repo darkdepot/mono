@@ -1799,8 +1799,7 @@ function modelState(config, skillsRoot, host = 'codex') {
     const isClaudeModel = name => typeof name === 'string' && (
       /^claude-/u.test(name) ||
       SHORT_CLAUDE_MODEL.test(name) ||
-      spec.claude?.model === name ||
-      (models.legacyNames?.[role]?.claude ?? []).includes(name)
+      spec.claude?.model === name
     );
     const keepsClaude = defaultEngine === models.families.claude && (
       override.model !== undefined

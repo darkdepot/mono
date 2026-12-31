@@ -17,7 +17,8 @@ const defaults = packDefaults();
 const model = (role, family) => defaults.models.roles[role][family].model;
 const effort = (role, family) => defaults.models.roles[role][family].effort;
 const nextReviewer = 'claude-fixture-review-next';
-const legacyWorker = defaults.models.legacyNames['worker-default'].gpt.at(-1);
+const pinnedOldWorker = ['gpt', '6.2', 'sol'].join('-');
+const pinnedOldClaude = ['claude', 'opus', '5'].join('-');
 const pairings = config => ['autoreview', 'code-review'].flatMap(reviewerRole => runtime.requiredPairings(config, { reviewerRole }))
   .map(pair => ({ ...pair, linearDecision: 'https://linear.app/fixture/issue/FIX-1#comment-1', by: 'fixture', date: '2026-11-27' }));
 const withPairings = config => { config.models.pairingAccepted = pairings(config); return config; };
@@ -32,7 +33,8 @@ const monoShape = () => withPairings({
     'worker-default': { engine: 'codex', model: model('worker-default', 'gpt'), effort: effort('worker-default', 'gpt') },
     'worker-complex': { engine: 'codex', model: model('worker-complex', 'gpt'), effort: effort('worker-complex', 'gpt') },
     'second-voice': { engine: 'codex', model: model('second-voice', 'gpt'), effort: effort('second-voice', 'gpt') },
-    autoreview: { engine: 'codex', model: model('code-review', 'gpt'), effortByRisk: defaults.models.roles.autoreview.claude.effortByRisk },
+    'worker-claude': { engine: 'claude', model: model('worker-claude', 'claude'), effort: effort('worker-claude', 'claude') },
+    autoreview: { engine: 'codex', model: pinnedOldWorker, effortByRisk: defaults.models.roles.autoreview.claude.effortByRisk },
   } },
   qa: { mode: 'terminal', install: [], start: 'node fixture verify', ready: { command: 'pwd', identity: 'fixture copy' }, data: { source: 'synthetic', description: 'fixtures only' },
     forbiddenActions: ['No publication'], beforeMerge: false },
@@ -55,7 +57,8 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
       assert.ok(text.stdout.includes(`Этап ${stage}: ${model('stage-idea', 'claude')}, глубина high, следует за паком`));
     }
     assert.ok(text.stdout.includes(`Ревьюер кода: ${model('code-review', 'claude')}, глубина ${effort('code-review', 'claude')}, следует за паком`), text.stdout);
-    assert.ok(text.stdout.includes(`Основной исполнитель: семья GPT закреплена продуктом, модель ${model('worker-default', 'gpt')} закреплена продуктом (равна стандарту)`), text.stdout);
+    assert.ok(text.stdout.includes(`Исполнитель Claude: семья Claude закреплена продуктом, модель ${model('worker-claude', 'claude')} закреплена продуктом (равна стандарту)`), text.stdout);
+    assert.ok(text.stdout.includes(`Основной исполнитель: семья GPT закреплена продуктом, модель ${model('worker-default', 'gpt')} следует за паком`), text.stdout);
     assert.ok(text.stdout.includes('Тестировщик перед вливанием: выключен, закреплено продуктом'), text.stdout);
     assert.ok(text.stdout.includes('Доставка, evidenceLimitSec: 5400, закреплено продуктом'));
     assert.ok(text.stdout.includes('Доставка, pollSec: 10, следует за паком'));
@@ -76,7 +79,8 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     const view = JSON.parse(json.stdout);
     const worker = view.roles['worker-default'].codex;
     assert.deepEqual(worker.family, { value: 'codex', resolved: 'gpt', engine: 'codex', source: 'product' });
-    assert.deepEqual(worker.model, { value: model('worker-default', 'gpt'), resolved: model('worker-default', 'gpt'), source: 'product', standard: model('worker-default', 'gpt') });
+    assert.deepEqual(worker.model, { value: 'gpt-latest', resolved: 'gpt-latest', source: 'pack', standard: 'gpt-latest', alias: 'gpt-latest' });
+    assert.deepEqual(view.roles['worker-claude'].codex.model, { value: 'opus', resolved: 'opus', source: 'product', standard: 'opus' });
     assert.deepEqual(view.roles['code-review'].codex.model, { value: null, resolved: model('code-review', 'claude'), source: 'pack', standard: model('code-review', 'claude') });
     const tester = view.values.find(row => row.key === 'qa.beforeMerge');
     assert.deepEqual(tester, { key: 'qa.beforeMerge', label: 'Тестировщик перед вливанием', value: false, resolved: false, source: 'product' });
@@ -114,27 +118,38 @@ test('unknown sections are shown with the file and a close known name; none give
     assert.ok(!show('--repo', dir).stdout.includes('Неизвестные разделы'));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
-test('an alias shows what it resolves to; an older model name is marked with the model the pack releases', async () => {
+test('an alias shows what it resolves to; a pinned older version is not marked as legacy', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-alias-'));
   try {
     const config = { schemaVersion: 1, projectName: 'Fixture', models: { roles: {
       'worker-default': { model: 'gpt-latest' },
-      'worker-complex': { model: legacyWorker, effort: 'xhigh' },
+      'worker-complex': { model: pinnedOldWorker, effort: 'xhigh' },
+      qa: { model: 'claude-latest' },
+      'stage-idea': { model: 'gemini-latest' },
+      'stage-research': { model: pinnedOldClaude },
     } } };
-    config.models.pairingAccepted = pairings({ models: { roles: { 'worker-complex': config.models.roles['worker-complex'] } } });
     const file = scratchFile(dir, config);
     const view = settingsView({ file });
     assert.deepEqual(view.errors, []);
+    assert.equal(Object.hasOwn(view, 'legacyModels'), false, 'legacyModels must be removed');
     const worker = view.roles['worker-default'].codex;
     assert.equal(worker.model.alias, 'gpt-latest');
-    assert.equal(worker.model.resolved, model('worker-default', 'gpt'));
+    assert.equal(worker.model.resolved, 'gpt-latest');
     assert.equal(worker.model.source, 'pack');
     assert.equal(worker.family.source, 'product');
+    assert.equal(view.roles.qa.codex.model.alias, 'claude-latest');
+    assert.equal(view.roles.qa.codex.model.resolved, 'opus');
+    assert.equal(view.roles['stage-idea'].antigravity.model.alias, 'gemini-latest');
+    assert.equal(view.roles['stage-idea'].antigravity.model.resolved, 'gemini-latest');
+    assert.equal(Object.hasOwn(view.roles['worker-complex'].codex.model, 'legacy'), false);
+    assert.equal(Object.hasOwn(view.roles['stage-research']['claude-code'].model, 'legacy'), false);
     const text = renderText(view);
-    assert.ok(text.includes(`Основной исполнитель: семья GPT закреплена продуктом, модель gpt-latest → ${model('worker-default', 'gpt')} следует за паком`), text);
-    assert.ok(text.includes(`модель ${legacyWorker} закреплена продуктом (старое имя, пак выпускает ${model('worker-complex', 'gpt')})`), text);
-    assert.ok(text.split('\nУстаревшее:\n')[1].includes(`Сложный исполнитель: модель ${legacyWorker}, пак выпускает ${model('worker-complex', 'gpt')}`), text);
-    assert.deepEqual(view.legacyModels, [{ role: 'worker-complex', host: 'claude-code', model: legacyWorker, packModel: model('worker-complex', 'gpt') }]);
+    assert.ok(text.includes('Основной исполнитель: семья GPT закреплена продуктом, модель gpt-latest следует за паком'), text);
+    assert.ok(text.includes('Тестировщик (модель): семья Claude закреплена продуктом, модель claude-latest → opus следует за паком'), text);
+    assert.ok(text.includes('Этап Idea: семья Antigravity закреплена продуктом, модель gemini-latest следует за паком'), text);
+    assert.ok(text.includes(`модель ${pinnedOldWorker} закреплена продуктом, глубина`), text);
+    assert.doesNotMatch(text, /старое имя|пак выпускает/);
+    assert.doesNotMatch(text, /\nУстаревшее:\n/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

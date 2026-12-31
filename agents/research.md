@@ -1,7 +1,7 @@
 ---
 name: research
 description: Собирает факты по коду, Linear и вебу по mono:research и записывает документ «Исследование».
-model: claude-opus-5-5
+model: opus
 effort: high
 ---
 

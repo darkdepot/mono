@@ -12,7 +12,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, writeChoice, isOldShape, settingsLockFile } from './settings.mjs';
-import { settingsCheck, settingsApply, settingsChoose, settingsRefuse, readersState, rewritePlan, legacyOffers, packVersion, REFUSALS_FILE } from './settings-check.mjs';
+import * as settingsCheckModule from './settings-check.mjs';
+import { settingsCheck, settingsApply, settingsChoose, settingsRefuse, readersState, rewritePlan, packVersion, REFUSALS_FILE } from './settings-check.mjs';
 import { probeLoginStatus } from './login-preflight.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { latestDesignApproval } from './idea-gate.mjs';
@@ -26,9 +27,12 @@ const model = (role, family) => defaults.models.roles[role][family].model;
 const owner = '00000000-0000-4000-8000-000000000001';
 const pair = role => ({ producer: { role, engine: 'codex', model: model('worker-default', 'gpt') }, reviewer: { engine: 'codex', model: 'fixture' },
   riskClasses: ['tiny'], linearDecision: 'https://linear.app/fixture/issue/FIX-1#comment-1', by: 'fixture', date: '2026-11-27' });
+const oldGpt = ['gpt', '6.2', 'sol'].join('-');
+const oldClaude = ['claude', 'opus', '5'].join('-');
+const oldGemini = ['gemini', '4', 'neon'].join('-');
 const knownCodex = { models: [...new Set([
   ...Object.values(defaults.models.roles).filter(role => role.gpt).map(role => role.gpt.model),
-  ...Object.values(defaults.models.legacyNames).flatMap(names => names.gpt ?? []),
+  oldGpt,
   'gpt-fixture-race', 'gpt-fixture-product',
 ])]
   .map(slug => ({ slug, supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh'].map(effort => ({ effort })) })) };
@@ -45,7 +49,8 @@ const oldShape = (extra = {}) => ({
     roles: {
       'worker-default': { engine: 'codex', model: model('worker-default', 'gpt'), effort: 'high' },
       'second-voice': { engine: 'codex', model: model('second-voice', 'gpt'), effort: 'high' },
-      autoreview: { engine: 'codex', model: model('code-review', 'gpt'), effortByRisk: { tiny: 'low', standard: 'medium', deep: 'high', risky: 'high', riskyCritical: 'xhigh' } },
+      qa: { engine: 'claude', model: model('qa', 'claude'), effort: 'high' },
+      autoreview: { engine: 'codex', model: oldGpt, effortByRisk: { tiny: 'low', standard: 'medium', deep: 'high', risky: 'high', riskyCritical: 'xhigh' } },
     },
     pairingAccepted: [pair('worker-default'), pair('worker-complex')],
   },
@@ -148,54 +153,42 @@ test('AE2: a role written with the standard model is a separate item and stays p
   const f = fixture(t);
   const result = await settingsCheck(f.options);
   const standard = rewriteOffer(result).plan.standard.map(entry => entry.role);
-  assert.deepEqual(standard.sort(), ['second-voice', 'worker-default']);
+  assert.deepEqual(standard, ['qa']);
   assert.match(result.text, /роли, записанные моделью, равной стандарту: .*; оставляю закреплёнными/);
   await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
-  assert.equal(f.read().models.roles['worker-default'].model, model('worker-default', 'gpt'));
+  assert.equal(f.read().models.roles.qa.model, model('qa', 'claude'));
   const view = readSettings({ file: path.join(f.repo, CONFIG_FILE) });
-  assert.equal(view.sources['models.codex.worker-default.model'], 'product');
+  assert.equal(view.sources['models.codex.qa.model'], 'product');
   // With its own «да» the role follows the pack and the effective model is the same today.
   const g = fixture(t), shown = await settingsCheck(g.options);
-  await settingsApply({ ...g.options, consent: shown.consent, rewrite: true, follow: ['worker-default'] });
-  assert.equal(Object.hasOwn(g.read().models.roles['worker-default'], 'model'), false);
+  await settingsApply({ ...g.options, consent: shown.consent, rewrite: true, follow: ['qa'] });
+  assert.equal(Object.hasOwn(g.read().models.roles.qa, 'model'), false);
   const followed = readSettings({ file: path.join(g.repo, CONFIG_FILE) });
-  assert.equal(followed.sources['models.codex.worker-default.model'], 'pack');
-  assert.equal(followed.effective.models.codex['worker-default'].model, model('worker-default', 'gpt'));
+  assert.equal(followed.sources['models.codex.qa.model'], 'pack');
+  assert.equal(followed.effective.models.codex.qa.model, model('qa', 'claude'));
   await assert.rejects(settingsApply({ ...g.options, consent: shown.consent, rewrite: true, follow: ['worker-complex'] }), /changed|изменился/);
 });
 
-test('AE5: older names in the pack list get the alias offer, another name of the family does not; a «нет» holds for the release', async t => {
-  // The pack's list of older names for the role and family (two older releases of the line), its current model, and
-  // another model of the same family that is the product's own choice.
-  const legacy = defaults.models.legacyNames['worker-default'].gpt, [older, old] = [legacy[0], legacy.at(-1)];
-  const current = model('worker-default', 'gpt'), other = 'gpt-fixture-product';
-  assert.ok(older !== old && ![older, old, other].includes(current) && !legacy.includes(other));
-  const config = oldShape();
-  config.models.roles['worker-default'].model = older;
-  config.models.roles['worker-complex'] = { engine: 'codex', model: old, effort: 'xhigh' };
-  config.models.roles['idea-helper'] = { engine: 'codex', model: other, effort: 'high' };
-  assert.equal(model('idea-helper', 'gpt'), current);
-  assert.ok(defaults.models.legacyNames['worker-complex'].gpt.includes(old));
-  assert.ok(!defaults.models.legacyNames['idea-helper'].gpt.includes(other));
+test('MONO-1450 AE4: manual pins of older versions produce no model offers, --latest and model:ROLE refusals are removed', async t => {
+  assert.equal('legacyOffers' in settingsCheckModule, false, 'legacyOffers must be removed');
+  const config = {
+    schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
+    models: { roles: {
+      'worker-default': { engine: 'codex', model: oldGpt, effort: 'high' },
+      qa: { engine: 'claude', model: oldClaude, effort: 'high' },
+      'stage-idea': { engine: 'antigravity', model: oldGemini, effort: 'high' },
+    } },
+  };
   const f = fixture(t, config);
-  const offers = legacyOffers(config).map(offer => [offer.role, offer.model, offer.alias, offer.packModel]);
-  assert.deepEqual(offers, [['worker-default', older, 'gpt-latest', current], ['worker-complex', old, 'gpt-latest', model('worker-complex', 'gpt')]]);
   const result = await settingsCheck(f.options);
-  assert.deepEqual(result.offers.filter(offer => offer.kind === 'model').map(offer => offer.role), ['worker-default', 'worker-complex']);
-  assert.ok(result.text.includes(`«Основной исполнитель» закреплена как ${older}, пак для этой роли выпускает ${current}; предлагаю перейти на gpt-latest`));
-  assert.doesNotMatch(result.text, /Помощник идей/);
-  settingsRefuse({ repo: f.repo, offers: ['model:worker-default'], env: f.env });
-  const again = await settingsCheck(f.options);
-  assert.deepEqual(again.offers.filter(offer => offer.kind === 'model').map(offer => offer.role), ['worker-complex']);
-  // Without «да» nothing changes; with «да» on one role only that role moves (to the choices file: the main file is old).
-  const before = f.bytes();
-  await settingsApply({ ...f.options, consent: again.consent, latest: ['worker-complex'] });
-  assert.equal(f.bytes(), before);
-  const choices = JSON.parse(fs.readFileSync(path.join(f.repo, CHOICES_FILE), 'utf8'));
-  assert.deepEqual(choices, { models: { roles: { 'worker-complex': { model: 'gpt-latest' } } } });
-  const settings = readSettings({ file: path.join(f.repo, CONFIG_FILE) });
-  assert.equal(settings.effective.models.codex['worker-complex'].model, model('worker-complex', 'gpt'));
-  assert.equal(settings.effective.models.codex['worker-default'].model, older);
+  assert.deepEqual(result.offers, []);
+  assert.equal(result.text, '');
+  assert.deepEqual(result.errors, []);
+  assert.throws(() => settingsRefuse({ repo: f.repo, offers: ['model:worker-default'], env: f.env }), /--offer rewrite required/);
+  const cliLatest = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-check.mjs'), 'apply',
+    '--repo', f.repo, '--consent', result.consent, '--latest', 'worker-default'], { encoding: 'utf8', env: { ...process.env, ...f.env } });
+  assert.equal(cliLatest.status, 1);
+  assert.match(cliLatest.stderr, /unknown argument --latest/);
 });
 
 test('an installation without the full-set marker: no rewrite is offered and the agent names what to wait for', async t => {
@@ -666,21 +659,21 @@ test('MONO-581: startup checks the effective route family for each requested rol
   settingsRefuse({ ...f.options, offers: ['rewrite'] });
   const choices = path.join(f.repo, CHOICES_FILE);
   const read = () => settingsCheck({ ...f.options, sessionHost: 'codex', roles: ['qa'] });
-  fs.writeFileSync(choices, JSON.stringify({ models: { roles: { qa: { ...gptQa, engine: 'claude' } } } }));
+  fs.writeFileSync(choices, JSON.stringify({ models: { roles: { qa: { engine: 'claude', model: oldGpt, effort: 'high' } } } }));
   const { errors } = await read();
   assert.equal(errors.length, 1);
   assert.match(errors[0], /qa .*модель другой семьи/);
 });
 
-test('MONO-581: apply refuses a GPT worker alias against an explicit Claude transport', async t => {
+test('MONO-581: choose refuses a GPT worker alias against an explicit Claude transport', async t => {
   const role = 'worker-default';
   const f = fixture(t, { orchestration: { transport: 'claude-cli' },
-    models: { roles: { [role]: { model: defaults.models.legacyNames[role].gpt[0] } } } });
+    models: { roles: { [role]: { model: oldGpt } } } });
   const choices = path.join(f.repo, CHOICES_FILE), priorChoices = '{"design":{"tool":"figma"}}\n';
   fs.writeFileSync(choices, priorChoices);
-  const before = f.bytes(), { consent } = await settingsCheck({ ...f.options, roles: [] });
+  const before = f.bytes();
   const reason = /worker-default .*orchestration\.transport/;
-  await assert.rejects(settingsApply({ ...f.options, consent, latest: [role] }), reason);
+  await assert.rejects(settingsChoose({ ...f.options, values: { [`models.roles.${role}.model`]: 'gpt-latest' } }), reason);
   assert.equal(f.bytes(), before);
   assert.equal(fs.readFileSync(choices, 'utf8'), priorChoices);
 });
@@ -729,38 +722,18 @@ test('MONO-645: saving QA, startup and a new launch agree about the worker confl
   }
 });
 
-test('MONO-645: apply allows a QA alias, refuses a conflicting worker alias and allows restoring inheritance', async t => {
+test('MONO-645: rewrite allows restoring inheritance with --follow and removes conflict', async t => {
   for (const role of ['worker-default', 'worker-complex']) {
-    const roles = {
-      [role]: { model: defaults.models.legacyNames[role].gpt[0] },
-      qa: { model: defaults.models.legacyNames.qa.claude[0] },
-    };
-    const f = fixture(t, { orchestration: { transport: 'claude-cli' }, models: { roles } });
-    const choices = path.join(f.repo, CHOICES_FILE), priorChoices = '{"design":{"tool":"figma"}}\n';
-    fs.writeFileSync(choices, priorChoices);
-    const before = f.bytes();
-    const apply = async options => {
-      const { consent } = await settingsCheck({ ...f.options, roles: [] });
-      return settingsApply({ ...f.options, consent, ...options });
-    };
-    const reason = new RegExp(`${role} .*выбранная семья противоречит orchestration\\.transport=claude-cli`);
-    await assert.rejects(apply({ latest: [role] }), reason);
-    assert.equal(f.bytes(), before);
-    assert.equal(fs.readFileSync(choices, 'utf8'), priorChoices);
-    const saved = await apply({ latest: ['qa'] });
-    assert.match(saved.warnings.join('\n'), new RegExp(reason.source + '.*не запустится до исправления'));
-    assert.equal(f.bytes(), before);
-    assert.deepEqual(JSON.parse(fs.readFileSync(choices, 'utf8')),
-      { design: { tool: 'figma' }, models: { roles: { qa: { model: 'claude-latest' } } } });
-
-    const fix = fixture(t, { orchestration: { transport: 'claude-cli' },
-      models: { roles: { [role]: { model: model(role, 'gpt') } } } });
+    const reason = new RegExp(`${role} .*выбранная семья противоречит orchestration\\.transport=codex-cli`);
+    const fix = fixture(t, { orchestration: { transport: 'codex-cli' },
+      models: { roles: { [role]: { engine: 'claude', model: 'opus' } } } });
+    const priorChoices = '{"design":{"tool":"figma"}}\n';
     fs.writeFileSync(path.join(fix.repo, CHOICES_FILE), priorChoices);
     const shown = await settingsCheck({ ...fix.options, roles: [] });
-    const repaired = await settingsApply({ ...fix.options, consent: shown.consent, rewrite: true, follow: [role] });
-    assert.doesNotMatch(repaired.warnings.join('\n'), reason);
-    assert.equal(fix.read().models?.roles?.[role]?.model, undefined);
-    assert.deepEqual((await settingsCheck(fix.options)).errors, []);
+    assert.equal(rewriteOffer(shown)?.waiting, false);
+    const repaired = await settingsApply({ ...fix.options, consent: shown.consent, rewrite: true });
+    assert.equal(repaired.removedChoices, true);
+    assert.match(repaired.warnings.join('\n'), new RegExp(reason.source));
   }
 });
 
@@ -873,25 +846,10 @@ test('MONO-711: rewrite preserves existing Claude route errors', async t => {
   assert.deepEqual((await settingsCheck({ ...f.options, roles: Object.keys(roles) })).errors, check.errors);
 });
 
-test('MONO-711: apply only offers legacy routes that can follow a pack alias', async t => {
-  const roles = Object.fromEntries(['stage-idea', 'stage-research', 'stage-discovery', 'stage-design',
-    'stage-tech-evaluation', 'stage-handoff', 'scout', 'qa'].map(role => [role, { model: model(role, 'gpt') }]));
-  const worker = 'worker-default';
-  roles[worker] = { model: defaults.models.legacyNames[worker].gpt[0] };
-  const f = fixture(t, oldShape({ models: { roles } }));
+test('MONO-711: settingsApply requires --rewrite when --greptile is not given', async t => {
+  const f = fixture(t);
   const shown = await settingsCheck({ ...f.options, roles: [] });
-  assert.deepEqual(shown.offers.filter(offer => offer.kind === 'model').map(({ role, alias }) => [role, alias]),
-    [[worker, 'gpt-latest']]);
-  const before = f.bytes();
-  for (const role of Object.keys(roles).filter(role => role !== worker)) {
-    await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, latest: [role] }),
-      { message: `no older-model offer for ${role}` });
-    assert.equal(f.bytes(), before);
-    assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
-  }
-  const saved = await settingsApply({ ...f.options, consent: shown.consent, latest: [worker] });
-  assert.equal(readSettings({ worktree: f.repo }).merged.models.roles[worker].model, 'gpt-latest');
-  assert.deepEqual(saved.latest, [worker]);
+  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent }), /nothing to apply: --rewrite/);
 });
 
 test('MONO-581 U12: a stage role waits for every installed reader, even one already supporting fullSet', async t => {
