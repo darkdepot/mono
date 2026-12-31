@@ -725,7 +725,7 @@ All 15 pack skills (`scripts/russian-stages.mjs`), `references/owner-dialog.md`,
 Linear templates/examples are written in Russian; machine tokens
 (commands, paths, keys and codes) stay English. Idea and Research use `scout`, resolved by
 `agent-launch.mjs check` for `claude-code`, `codex` or `antigravity`. `models.roles.scout` overrides
-the host default from the [roles table](references/model-policy.md#roles); quarantined `web-scout` (`--kind web`) defaults on every host to `models.roles.scout.web` (`opus` / `high` in Claude) unless the owner explicitly picks a Claude model or effort for `scout`, while `code-scout` and `linear-scout` keep the lighter host default.
+the host default from the [roles table](references/model-policy.md#roles); quarantined `web-scout` (`--kind web`) defaults on every host to the internal pack default `models.roles.scout.web` (`opus` / `high` in Claude; not a product config field — overrides go in `models.roles.scout`) unless the owner explicitly picks a Claude model or effort for `scout`, while `code-scout` and `linear-scout` keep the lighter host default.
 The `idea-helper` role is retained for now; removal is a separate task after 0.34.0.
 
 Idea reads its own `references/` beside the skill; `<корень>/` resolves to the
@@ -862,7 +862,7 @@ JSON с машинным кодом. Скрипт не обращается в L
 модель программы, в которой открыт чат, идёт встроенным помощником, а другая программа
 (Claude Code, Codex или Antigravity) и в чате Antigravity любая запускаются одним процессом
 с одним ответом, в том числе в Workbench; `web-scout` (`--kind web`) на любом хосте всегда
-идёт карантинным процессом `claude-cli` (по умолчанию `models.roles.scout.web`, `opus` / `high`).
+идёт карантинным процессом `claude-cli` (по внутреннему значению пакета `models.roles.scout.web`, `opus` / `high`; не поле настроек продукта, переопределение идёт через `models.roles.scout`).
 Модель и усилие берутся из журнала программы; чего там нет, названо неподтверждённым,
 а расхождение с настройкой останавливает вызов.
 [Порядок вызова](references/scout-launch.md) описывает запуск помощника,
@@ -2679,7 +2679,7 @@ The default `work` build maps 8 shared plugin roles (`mono:idea`, `mono:research
 `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`,
 `mono:qa`; stages use native plugin scouts `mono:linear-scout` and `mono:code-scout`, while
 `web-scout` (`--kind web`) runs on every host through the quarantined `claude-cli`
-command in [references/scout-launch.md](references/scout-launch.md) (defaulting to `models.roles.scout.web`, `opus` / `high`, unless a Claude `models.roles.scout` override is set), never via native `Agent`
+command in [references/scout-launch.md](references/scout-launch.md) (defaulting to the internal pack default `models.roles.scout.web`, `opus` / `high` — not a product config field; overrides go in `models.roles.scout`), never via native `Agent`
 (anonymization and quarantine refusal rules, including the Capy public-docs exception, live in
 `references/scout-launch.md`; Design receives its selected tool in the task prompt; Discovery
 builder is a prompt task, not a separate role; `handoff-check` is removed). No files are written to `~/.claude*/agents`.

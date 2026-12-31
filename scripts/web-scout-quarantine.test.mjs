@@ -61,6 +61,7 @@ test('MONO-1455: quarantine environment keeps Claude auth, provider mapping, pro
     MONO_ATTEMPT: '1', MONO_BOUND_PACK_ROOT: '/private/pack', CUSTOM_TOKEN: 'custom-secret',
   };
   assert.deepEqual(quarantineEnvironment(null, source, { tmpDir: '/tmp/q-tmp' }), {
+    DISABLE_AUTOUPDATER: '1',
     PATH: '/usr/bin:/bin', HOME: '/Users/example', USER: 'example', LANG: 'en_US.UTF-8',
     CLAUDE_CONFIG_DIR: '/Users/example/.claude-alt',
     ANTHROPIC_API_KEY: 'sk-ant-secret1234567890', ANTHROPIC_AUTH_TOKEN: 'tok-ant-1234',
@@ -69,6 +70,7 @@ test('MONO-1455: quarantine environment keeps Claude auth, provider mapping, pro
     NO_PROXY: 'localhost,127.0.0.1', no_proxy: '.local',
     TMPDIR: '/tmp/q-tmp', TMP: '/tmp/q-tmp', TEMP: '/tmp/q-tmp',
   });
+  assert.equal(quarantineEnvironment(null, { PATH: '/usr/bin', DISABLE_AUTOUPDATER: '0' }).DISABLE_AUTOUPDATER, '1');
   const oauthOnly = quarantineEnvironment(null, { PATH: '/usr/bin', HOME: '/Users/example', CLAUDE_CODE_OAUTH_TOKEN: 'oauth-only-9999', GH_TOKEN: 'secret' }, { tmpDir: '/tmp/q-2' });
   assert.deepEqual([oauthOnly.CLAUDE_CODE_OAUTH_TOKEN, Object.hasOwn(oauthOnly, 'CLAUDE_CONFIG_DIR'), Object.hasOwn(oauthOnly, 'GH_TOKEN')], ['oauth-only-9999', false, false]);
   const providerEnv = quarantineEnvironment(
@@ -322,6 +324,7 @@ fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
   args, input, cwd: process.cwd(), cwdEntries: fs.readdirSync(process.cwd()),
   mcpPath, mcpMode: mcpPath ? (fs.statSync(mcpPath).mode & 0o777) : null, mcpJson,
   envKeys: Object.keys(process.env).sort(), configDir: process.env.CLAUDE_CONFIG_DIR ?? null,
+  disableAutoupdater: process.env.DISABLE_AUTOUPDATER ?? null,
 }));
 if (mode === 'logout') { console.log(JSON.stringify({ type: 'result', is_error: true, result: 'Not logged in · Please run /login' })); process.exit(1); }
 const session = value('--session-id'), model = mode === 'wrong-model' ? 'wrong-model' : 'claude-opus-fixture';
@@ -345,8 +348,9 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'public fa
 
   const exaKey = 'exa_fake_key_ABC+123/=', niaKey = 'nia_fake_key_XYZ+456/=';
   const prompt = f.write('prompt.md', 'Найди дату выхода RFC 9110.');
+  const { DISABLE_AUTOUPDATER: _droppedAutoupdater, ...outerEnv } = process.env;
   const baseEnv = {
-    ...process.env, PATH: binDir + path.delimiter + process.env.PATH,
+    ...outerEnv, PATH: binDir + path.delimiter + process.env.PATH,
     CLAUDE_CONFIG_DIR: path.join(f.dir, 'profile-2'),
     GITHUB_TOKEN: 'ghp_privateTokenDoNotLeak12345', GH_TOKEN: 'ghp_privateTokenDoNotLeak67890',
     EXA_API_KEY: exaKey, NIA_API_KEY: niaKey,
@@ -368,7 +372,8 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'public fa
   const parsed = JSON.parse(okRun.stdout);
   assert.deepEqual([parsed.quarantine, parsed.unavailableMcp, parsed.model], [true, [], 'claude-opus-fixture']);
   const seen = JSON.parse(fs.readFileSync(observed, 'utf8'));
-  assert.deepEqual([seen.cwdEntries, seen.mcpMode, path.dirname(seen.mcpPath), seen.configDir], [[], 0o600, path.dirname(seen.cwd), baseEnv.CLAUDE_CONFIG_DIR]);
+  assert.deepEqual([seen.cwdEntries, seen.mcpMode, path.dirname(seen.mcpPath), seen.configDir, seen.disableAutoupdater],
+    [[], 0o600, path.dirname(seen.cwd), baseEnv.CLAUDE_CONFIG_DIR, '1']);
   assertTempGone(seen);
   for (const dropped of ['GITHUB_TOKEN', 'GH_TOKEN', 'EXA_API_KEY', 'NIA_API_KEY', 'MONO_BOUND_PACK_ROOT']) assert.equal(seen.envKeys.includes(dropped), false, dropped);
   const logText = fs.readFileSync(okRun.log, 'utf8');
