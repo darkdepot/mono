@@ -40,7 +40,7 @@ claude plugin marketplace add darkdepot/mono
 claude plugin install mono@mono-marketplace
 ```
 
-**В Codex** (нужен Codex CLI 0.177.3 или новее):
+**В Codex:**
 
 Номер последнего выпуска `<VERSION>` возьмите на странице [выпусков GitHub](https://github.com/darkdepot/mono/releases/latest) или в файле [VERSION](VERSION) (например, `0.99.0` для тега `v0.99.0`).
 
@@ -174,7 +174,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 | `orchestration.delivery.autoMerge` | Включено ли автослияние зелёных PR (`true` по умолчанию; `false` выключает его) |
 | `design.tool` | `paper`, `wonder` или `figma` для этапа Design; если не задан, этап один раз спросит и запомнит ответ |
 | `qa` | Как независимый тестировщик запускает и проверяет продукт; `"qa": {"beforeMerge": false}` выключает проверку до слияния |
-| `models.roles.<роль>.model` | Модель роли: имя закрепляет её за продуктом, `gpt-latest` или `claude-latest` следует за моделью пака |
+| `models.roles.<роль>.model` | Модель роли: имя закрепляет её за продуктом, `gpt-latest`, `claude-latest` или `gemini-latest` следует за актуальной моделью семейства |
 
 Чего нет в файле, то берётся из умолчаний пака. Посмотреть итоговые настройки и их источники можно командой:
 

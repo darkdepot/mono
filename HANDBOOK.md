@@ -1903,8 +1903,6 @@ from this summary.
 
 ## Plugin Installation
 
-Use [Codex CLI 0.177.3 or later](references/install.md#compatibility) for the pack's default GPT model.
-
 For Design, connect the selected Paper, Wonder or Figma tools in the stage session;
 see [Design tool setup](references/install.md#design-tools-mono-319). Rebuild
 stage-agent allowlists and start fresh sessions after changes.
@@ -2118,7 +2116,7 @@ Deploy does not alter design memory.
 Settings, one rule: the product file `.agents/mono.config.json` keeps only
 the product's explicit choices; everything else comes from the pack's defaults
 in [scripts/settings-defaults.json](scripts/settings-defaults.json) (role models
-and efforts per family, known older model names, delivery timings, Ship and
+and efforts per family, delivery timings, Ship and
 recognised review bots, the tester switch `qa.beforeMerge` (on), rule dates,
 deprecated fields). Every script reads
 settings through one reader, `scripts/settings.mjs`: the raw file, the effective
@@ -2127,8 +2125,8 @@ values, the source of each value (`pack` or `product`) and the deprecated fields
 the raw main file; the tester gates then lay the `qa` of the choices file over it
 (`readGateConfig`: the switch and a recipe the pack wrote; simulator seats stay
 the main file's). A role `model` is a name, pinned by the product (also when it
-equals the pack's model), or `gpt-latest` / `claude-latest`, which follows the
-pack's model for that role and family; the alias pins the family, and an `engine`
+equals the pack's model), or `gpt-latest` / `claude-latest` / `gemini-latest`, which follows the
+current model for that role and family; the alias pins the family, and an `engine`
 of the other family is an error. The code reviewer and its checker follow their
 own roles, not the worker's. Launch pins take the main file and the choices file
 at the same base commit, the choices laid over first, and resolve aliases with the
@@ -2156,11 +2154,10 @@ product files (read only): `node scripts/settings-compare.mjs --old-ref v0.58.0
 To see a product's effective settings and where each value comes from (read
 only): `node scripts/settings-show.mjs --repo <product>` (or `--config <file>`;
 `project-config.mjs --repo <product> --show` prints the same). Each line gives the
-value, what a `gpt-latest` / `claude-latest` alias resolves to, and «следует за
+value, what a `gpt-latest` / `claude-latest` / `gemini-latest` alias resolves to, and «следует за
 паком» or «закреплено продуктом»; a role has a mark for its family and for its
-model, a pinned name equal to the pack's model says «равна стандарту», a name from
-the defaults' list of older names says «пак выпускает Y». Deprecated fields and
-older model names come in their own «Устаревшее» block, unknown top-level
+model, and a pinned name equal to the pack's model says «равна стандарту».
+Deprecated fields come in their own «Устаревшее» block, unknown top-level
 sections in «Неизвестные разделы» (`unknown` in `--json`: field, `config` or
 `choices`, suggestion or `null`). `--json` gives each value
 as `value` (the product's field, `null` when absent), `resolved` and `source`
@@ -2208,10 +2205,8 @@ empty `workflows.documentation|deploy|qa` go; non-empty
 artifact roots, documentation workflow and human text (`workflows.deploy`,
 `workflows.qa`) stay, the text with an offer to move it; roles written by a name
 equal to the pack's model on both hosts are a separate item and stay pinned
-(`--follow <roles>` only on their own «да»). A role pinned to a name from the
-defaults' list of older names for its role and family gets its own offer of
-`gpt-latest` / `claude-latest` (`--latest <roles>`), with or without a rewrite;
-any other name is left alone. `apply --consent <token> --rewrite` writes the
+(`--follow <roles>` only on their own «да»); manual model pins are left alone
+without reminders. `apply --consent <token> --rewrite` writes the
 main file atomically under the settings lock and then removes the choices file;
 the token binds the bytes of both files and the pack release, so a change after
 the show refuses the write (exit 3, show again), and a rewrite stopped between
@@ -2227,7 +2222,7 @@ or unreadable folder: wait for it to close; the session running the check counts
 attempt that has not landed must use a pack whose `scripts/settings-defaults.json`
 carries `"fullSet": true` (added with this rewrite; later releases keep it).
 Otherwise the text names what to wait for (exit 4 from `apply`). `refuse --offer
-rewrite|model:<role>` remembers a «нет» per product and pack release in
+rewrite` remembers a «нет» per product and pack release in
 `<state root>/settings/refusals.json`; an edit in the same release does not
 reopen the question. A stage agent launched by the orchestrator and a delivery
 worker do not run it; the orchestrator carries the text to the owner and never

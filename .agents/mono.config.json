@@ -71,22 +71,18 @@
     "roles": {
       "worker-default": {
         "engine": "antigravity",
-        "model": "gemini-4-neon",
         "effort": "xhigh"
       },
       "worker-complex": {
         "engine": "antigravity",
-        "model": "gemini-4-neon",
         "effort": "xhigh"
       },
       "second-voice": {
         "engine": "codex",
-        "model": "gpt-6.3-astra",
         "effort": "high"
       },
       "code-review": {
         "engine": "codex",
-        "model": "gpt-6.3-astra",
         "effort": "high"
       }
     }
