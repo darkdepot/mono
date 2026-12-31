@@ -1,8 +1,8 @@
 ---
 name: web-scout
 description: Карантинный веб-разведчик этапа Mono: глубоко или прицельно ищет по рынку, живым жалобам, открытым репозиториям и первоисточникам и возвращает проверенный итог со ссылками, датами, лицензиями и цитатами. Только чтение.
-model: sonnet
-effort: medium
+model: opus
+effort: high
 tools: WebSearch, WebFetch
 disallowedTools: Bash, Read, Edit, Write, Glob, Grep, NotebookEdit, Agent
 ---

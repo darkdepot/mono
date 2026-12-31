@@ -456,7 +456,8 @@ function pluginAgentFaults(text, name, role) {
   const allowed = name === "web-scout"
     ? ["name", "description", "model", "effort", "tools", "disallowedTools"]
     : ["name", "description", "model", "effort"];
-  const expectedRoute = packDefaults(root).models.roles[role].claude;
+  const roleDefaults = packDefaults(root).models.roles[role];
+  const expectedRoute = name === "web-scout" ? roleDefaults.web : roleDefaults.claude;
   const header = /^---\n([\s\S]*?)\n---\n/.exec(text);
   if (!header) return ["missing agent frontmatter"];
   const lines = header[1].split("\n"), keys = lines.map(line => /^([A-Za-z][A-Za-z0-9_-]*):\s*.+$/.exec(line)?.[1]);
@@ -557,6 +558,10 @@ function validatePluginAgents() {
         fail(`${file}: quarantine whitelist tool fixture passed`);
       if (!pluginAgentFaults(text.replace(/^disallowedTools: .*$/m, "disallowedTools: WebSearch"), name, role).length)
         fail(`${file}: quarantine disallowedTools contradiction fixture passed`);
+      if (!pluginAgentFaults(text.replace(/^model: .*$/m, "model: sonnet"), name, role).length)
+        fail(`${file}: web-scout stale model fixture passed`);
+      if (!pluginAgentFaults(text.replace(/^effort: .*$/m, "effort: medium"), name, role).length)
+        fail(`${file}: web-scout stale effort fixture passed`);
     }
     for (const field of ["model", "effort"]) {
       if (!pluginAgentFaults(text.replace(new RegExp(`^${field}: .*$`, "m"), `${field}: inherit`), name, role).length) fail(`${file}: fixed route fixture passed`);
@@ -4179,6 +4184,12 @@ function checkModelPolicy(base) {
         if (role === "orchestrator" ? route.model !== "session-selected" : !isPolicyModelId(route.model))
           errors.push(`${SETTINGS_DEFAULTS_PATH}: invalid or versioned model for ${role}.${family}: ${route.model}`);
       }
+      if (spec.web) {
+        if (!isPolicyModelId(spec.web.model))
+          errors.push(`${SETTINGS_DEFAULTS_PATH}: invalid or versioned model for ${role}.web: ${spec.web.model}`);
+        if (!MODEL_EFFORTS.includes(spec.web.effort))
+          errors.push(`${SETTINGS_DEFAULTS_PATH}: invalid effort for ${role}.web: ${spec.web.effort}`);
+      }
     }
     for (const id of versionedModelIds(body(MODEL_POLICY_PATH))) errors.push(`${MODEL_POLICY_PATH}: versioned model id forbidden: ${id}`);
     for (const [role, entry] of roles) {
@@ -4192,14 +4203,15 @@ function checkModelPolicy(base) {
       const rawFields = parseFrontmatter(text);
       if (!isPolicyModelId(rawFields.model)) errors.push(`${file}: invalid or versioned model in frontmatter: ${rawFields.model}`);
     }
-    const agentTemplates = PLUGIN_AGENTS.map(([name, role]) => [`agents/${name}.md`, role]);
-    for (const [file, role] of agentTemplates) {
+    const agentTemplates = PLUGIN_AGENTS.map(([name, role]) => [name, `agents/${name}.md`, role]);
+    for (const [name, file, role] of agentTemplates) {
+      const expected = name === "web-scout" ? defaults.models.roles[role].web : defaults.models.roles[role].claude;
       const rawFields = parseFrontmatter(body(file));
-      if (rawFields.model !== defaults.models.roles[role].claude.model || rawFields.effort !== defaults.models.roles[role].claude.effort)
+      if (rawFields.model !== expected.model || rawFields.effort !== expected.effort)
         errors.push(`${file}: ${role} model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
-      const route = resolveRole(role, {}, { packRoot: base, host: "claude-code" });
+      const route = name === "web-scout" ? expected : resolveRole(role, {}, { packRoot: base, host: "claude-code" });
       const fields = parseFrontmatter(renderAgentDefinition(body(file), route));
-      if (fields.model !== defaults.models.roles[role].claude.model || fields.effort !== defaults.models.roles[role].claude.effort)
+      if (fields.model !== expected.model || fields.effort !== expected.effort)
         errors.push(`${file}: rendered ${role} model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
     }
   } catch (error) { errors.push(`${SETTINGS_DEFAULTS_PATH}: ${error.message}`); }
@@ -4396,7 +4408,7 @@ async function validateModelPolicyFixtures() {
       restore();
     }
     change(MODEL_POLICY_PATH, (text) => cell(text, "scout", 1, "claude-code: opus; codex: gpt-latest"));
-    for (const scout of PLUGIN_SCOUTS) change(`agents/${scout}.md`, (text) => text.replace(/^model: sonnet$/m, "model: opus"));
+    for (const scout of ["linear-scout", "code-scout"]) change(`agents/${scout}.md`, (text) => text.replace(/^model: sonnet$/m, "model: opus"));
     check(); restore(); check();
     change(SETTINGS_DEFAULTS_PATH, (text) => {
       const settings = JSON.parse(text);
@@ -4420,6 +4432,12 @@ async function validateModelPolicyFixtures() {
       return `${JSON.stringify(settings, null, 2)}\n`;
     }),
       `${MODEL_POLICY_PATH}: role worker-complex differs from ${SETTINGS_DEFAULTS_PATH}`);
+    negativeEarly("web-scout frontmatter model drift", () => change("agents/web-scout.md",
+      (text) => text.replace(/^model: opus$/m, "model: sonnet")),
+      `agents/web-scout.md: scout model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
+    negativeEarly("web-scout frontmatter effort drift", () => change("agents/web-scout.md",
+      (text) => text.replace(/^effort: high$/m, "effort: medium")),
+      `agents/web-scout.md: scout model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
     function negative(label, mutate, expected) {
       const previousFailures = failures.length;
       try {

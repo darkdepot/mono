@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CHAT_HOSTS, choicesFileOf, packDefaults, readMergedConfig, roleRoute, roleScope, settingsFile } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
-import { namedModelEffort, sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
+import { namedModelEffort, resolveWebScoutRoute, sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
 import { resolveAgyModel } from './transports/agy-cli.mjs';
 import { codexRollout } from './transports/codex-cli.mjs';
 import { buildPublicMcpConfig, validateQuarantineInit } from './transports/claude-cli.mjs';
@@ -221,18 +221,22 @@ const isQuarantinedWebScout = ({ role, kind } = {}) => role === 'scout' && kind 
 
 function webScoutRoute(options) {
   if (!CHAT_HOSTS.includes(options.host)) throw new Error('укажите хост claude-code, codex или antigravity');
-  const configured = agentRoute({ ...options, host: 'claude-code' });
-  if (configured.engine === 'claude' && modelFamily(configured, packRoot) === 'claude') {
-    return { route: configured, modelFallback: null };
+  const defaults = packDefaults(packRoot).models;
+  let config, sources;
+  try {
+    const base = options.file ? readMergedConfig(options.file).merged : {};
+    const scoped = roleScope(base, 'scout', defaults);
+    ({ config, sources } = withProfile(scoped, 'scout', {
+      host: 'claude-code',
+      packRoot,
+      active: options.profile ?? launchProfile(),
+    }));
+    const { route, modelFallback } = resolveWebScoutRoute(config, sources, { packRoot });
+    return { route, modelFallback };
+  } catch (error) {
+    const model = config?.models?.roles?.scout?.model ?? 'модель не разрешена';
+    reject('scout', { model }, error.message);
   }
-  return {
-    route: agentRoute({ role: 'scout', host: 'claude-code' }, {}),
-    modelFallback: {
-      requestedModel: configured.model,
-      requestedEffort: configured.effort,
-      reason: 'карантин web-scout работает только в Claude',
-    },
-  };
 }
 
 function launchMode({ role, kind, host, delegated, definition, name }, route, workbench, otherChat) {

@@ -154,6 +154,7 @@ test('MONO-1450: pack defaults use latest aliases and live Claude names with no 
       continue;
     }
     if (entry.claude) assert.equal(entry.claude.model, role === 'scout' ? 'sonnet' : 'opus', `${role}.claude`);
+    if (role === 'scout') assert.deepEqual(entry.web, { model: 'opus', effort: 'high' }, 'scout.web');
     if (entry.gpt) assert.equal(entry.gpt.model, 'gpt-latest', `${role}.gpt`);
     if (entry.antigravity) assert.equal(entry.antigravity.model, 'gemini-latest', `${role}.antigravity`);
     for (const family of Object.keys(defaults.models.families)) {

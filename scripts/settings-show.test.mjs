@@ -531,3 +531,80 @@ test('MONO-1346: broken JSON names file without leaking secrets; unknown role na
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('MONO-1457 r1: settings-show webScout matches agent-launch check across product, profile, fallback, and --to cases', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-web-scout-show-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const terminal = new URL('./fixtures/terminal-ancestry.mjs', import.meta.url).href;
+  const profileFile = path.join(dir, 'model-profiles.json');
+  const env = { ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile };
+  const base = { schemaVersion: 1, projectName: 'Fixture Web', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+  const runShow = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, env, encoding: 'utf8' });
+  const checkWeb = (file, host) => {
+    const res = spawnSync(process.execPath, ['--import', terminal, 'scripts/agent-launch.mjs', 'check', '--role', 'scout', '--kind', 'web', '--host', host, '--config', file],
+      { cwd: own, env, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+  const cases = [
+    ['default', null, null],
+    ['profile claude-latest', null, { model: 'claude-latest' }],
+    ['bare gpt-fixture-only', { model: 'gpt-fixture-only', effort: 'low' }, null],
+    ['bare gemini-fixture', { model: 'gemini-fixture', effort: 'low' }, null],
+    ['explicit sonnet', { model: 'sonnet' }, null],
+    ['explicit opus', { model: 'opus' }, null],
+    ['product effort only', { effort: 'low' }, null],
+    ['profile effort only', null, { effort: 'xhigh' }],
+    ['product claude + profile effort', { engine: 'claude', model: 'haiku', effort: 'low' }, { effort: 'high' }],
+    ['product codex fallback', { engine: 'codex', model: 'gpt-latest', effort: 'low' }, null],
+    ['product claude + profile gpt fallback', { engine: 'claude', model: 'haiku', effort: 'low' }, { model: 'gpt-latest', effort: 'high' }],
+    ['product sonnet + profile engine claude', { model: 'sonnet', effort: 'low' }, { engine: 'claude' }],
+  ];
+  for (const [label, productScout, profileScout] of cases) {
+    await t.test(label, () => {
+      const cfg = productScout ? { ...base, models: { roles: { scout: productScout } } } : base;
+      const file = scratchFile(path.join(dir, label.replace(/[^a-z0-9]+/gi, '-')), cfg);
+      if (profileScout) fs.writeFileSync(profileFile, JSON.stringify({ active: 'p', previous: null, profiles: { p: { roles: { scout: profileScout } } } }));
+      else fs.rmSync(profileFile, { force: true });
+
+      const textRes = runShow('--config', file), jsonRes = runShow('--config', file, '--json');
+      assert.equal(textRes.status, 0, `${label}: ${textRes.stderr}`);
+      assert.equal(jsonRes.status, 0, `${label}: ${jsonRes.stderr}`);
+      const shown = JSON.parse(jsonRes.stdout).webScout;
+      const webLine = textRes.stdout.split('\n').find(line => line.startsWith('Веб-разведчик (карантин Claude): '));
+      assert.ok(shown && !shown.error && webLine, `${label}: webScout missing or errored (${JSON.stringify(shown)})`);
+      for (const host of ['claude-code', 'codex', 'antigravity']) {
+        const launch = checkWeb(file, host);
+        assert.deepEqual([shown.family.engine, shown.model.resolved, shown.effort.resolved, shown.modelFallback ?? null],
+          [launch.engine, launch.model, launch.effort, launch.modelFallback ?? null], `${label} (${host})`);
+      }
+      if (shown.modelFallback) assert.match(webLine, /в карантине не используется/, `${label}: fallback note missing (${webLine})`);
+      if (label === 'explicit sonnet') assert.doesNotMatch(webLine, /равна стандарту/, webLine);
+      if (label === 'explicit opus') assert.match(webLine, /равна стандарту/, webLine);
+    });
+  }
+
+  await t.test('--to older pack without scout.web keeps Claude/Anthropic', () => {
+    fs.rmSync(profileFile, { force: true });
+    const older = path.join(dir, 'older-no-web');
+    for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(older, name), { recursive: true });
+    fs.writeFileSync(path.join(older, 'VERSION'), '0.99.0\n');
+    const olderDefaultsFile = path.join(older, 'scripts/settings-defaults.json');
+    const olderDefaults = JSON.parse(fs.readFileSync(olderDefaultsFile, 'utf8'));
+    delete olderDefaults.models.roles.scout.web;
+    fs.writeFileSync(olderDefaultsFile, JSON.stringify(olderDefaults));
+
+    const codexFile = scratchFile(path.join(dir, 'codex-to'), { ...base, models: { roles: { scout: { engine: 'codex', model: 'gpt-latest', effort: 'low' } } } });
+    const launch = checkWeb(codexFile, 'claude-code');
+    const cmpJson = JSON.parse(runShow('--config', codexFile, '--to', older, '--json').stdout);
+    const cmpText = runShow('--config', codexFile, '--to', older).stdout;
+    const cmpLine = cmpText.split('\n').find(line => line.startsWith('Веб-разведчик (карантин Claude): '));
+    assert.equal(cmpJson.webScout.family.change, undefined);
+    assert.equal(cmpJson.webScout.provider.change, undefined);
+    assert.deepEqual(cmpJson.webScout.model.change, { from: launch.model, to: olderDefaults.models.roles.scout.claude.model });
+    assert.deepEqual(cmpJson.webScout.effort.change, { from: launch.effort, to: olderDefaults.models.roles.scout.claude.effort });
+    assert.ok(cmpLine && cmpLine.includes(`модель сменится с ${launch.model} на ${olderDefaults.models.roles.scout.claude.model}`), cmpLine);
+    assert.match(cmpLine, /в карантине не используется/, cmpLine);
+    assert.doesNotMatch(cmpLine, /семья сменится|провайдер сменится|openai/i, cmpLine);
+  });
+});

@@ -723,7 +723,7 @@ All 15 pack skills (`scripts/russian-stages.mjs`), `references/owner-dialog.md`,
 Linear templates/examples are written in Russian; machine tokens
 (commands, paths, keys and codes) stay English. Idea and Research use `scout`, resolved by
 `agent-launch.mjs check` for `claude-code`, `codex` or `antigravity`. `models.roles.scout` overrides
-the host default from the [roles table](references/model-policy.md#roles).
+the host default from the [roles table](references/model-policy.md#roles); quarantined `web-scout` (`--kind web`) defaults on every host to `models.roles.scout.web` (`opus` / `high` in Claude) unless the owner explicitly picks a Claude model or effort for `scout`, while `code-scout` and `linear-scout` keep the lighter host default.
 The `idea-helper` role is retained for now; removal is a separate task after 0.34.0.
 
 Idea reads its own `references/` beside the skill; `<корень>/` resolves to the
@@ -2675,7 +2675,7 @@ The default `work` build maps 8 shared plugin roles (`mono:idea`, `mono:research
 `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`,
 `mono:qa`; stages use native plugin scouts `mono:linear-scout` and `mono:code-scout`, while
 `web-scout` (`--kind web`) runs on every host through the quarantined `claude-cli`
-command in [references/scout-launch.md](references/scout-launch.md), never via native `Agent`
+command in [references/scout-launch.md](references/scout-launch.md) (defaulting to `models.roles.scout.web`, `opus` / `high`, unless a Claude `models.roles.scout` override is set), never via native `Agent`
 (anonymization and quarantine refusal rules, including the Capy public-docs exception, live in
 `references/scout-launch.md`; Design receives its selected tool in the task prompt; Discovery
 builder is a prompt task, not a separate role; `handoff-check` is removed). No files are written to `~/.claude*/agents`.

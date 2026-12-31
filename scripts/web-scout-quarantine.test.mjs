@@ -80,7 +80,7 @@ test('MONO-1455: quarantine environment keeps Claude auth, provider mapping, pro
     ['provider-tok-777', 'https://gw.example.invalid/v1', false, false]);
 
   const inv = claudeCli.invocation(
-    { thread_id: '11111111-1111-4111-8111-111111111111', packRoot: '/private/pack', model_launch: { model_parameter: 'sonnet', effort_parameter: 'medium' } },
+    { thread_id: '11111111-1111-4111-8111-111111111111', packRoot: '/private/pack', model_launch: { model_parameter: 'opus', effort_parameter: 'high' } },
     { prompt: 'public question', quarantine: { mcpConfigPath: '/tmp/q/public-mcp.json' } },
   );
   assert.deepEqual(
@@ -120,45 +120,71 @@ test('MONO-1455: system.init whitelist rejects extra tools or servers and allows
   assert.equal(validateQuarantineInit({ type: 'system', subtype: 'init' }, baseServers).ok, false);
 });
 
-test('MONO-1455: web-scout routes to quarantined claude-cli on every host and never falls back', async t => {
+test('MONO-1455 / MONO-1457: web-scout defaults to opus/high in quarantined claude-cli on every host while code and linear keep host defaults', async t => {
   const f = workspace(t);
+  const prevProfiles = process.env.MONO_MODEL_PROFILES_FILE;
+  t.after(() => { if (prevProfiles === undefined) delete process.env.MONO_MODEL_PROFILES_FILE; else process.env.MONO_MODEL_PROFILES_FILE = prevProfiles; });
+  process.env.MONO_MODEL_PROFILES_FILE = path.join(f.dir, 'no-profiles.json');
   const gptCfg = f.write(CONFIG_FILE, { models: { roles: { scout: { engine: 'codex', model: 'gpt-latest', effort: 'low' } } } });
   for (const host of ['claude-code', 'codex', 'antigravity']) {
     for (const extra of [{}, { file: gptCfg }, { delegated: true, name: 'mono:web-scout' }]) {
       const prep = await prepareAgentLaunch({ role: 'scout', kind: 'web', host, ...extra });
-      assert.deepEqual([prep.engine, prep.mode, prep.quarantine], ['claude', 'claude-cli', true], `${host} ${JSON.stringify(extra)}`);
+      assert.deepEqual([prep.engine, prep.model, prep.effort, prep.mode, prep.quarantine],
+        ['claude', 'opus', 'high', 'claude-cli', true], `${host} ${JSON.stringify(extra)}`);
+      if (!extra.file) assert.equal(Object.hasOwn(prep, 'modelFallback'), false, `${host} default has no modelFallback`);
     }
   }
-  assert.equal((await prepareAgentLaunch({ role: 'scout', kind: 'code', host: 'claude-code', name: 'mono:code-scout' })).mode, 'claude-agent');
+  const codeClaude = await prepareAgentLaunch({ role: 'scout', kind: 'code', host: 'claude-code', name: 'mono:code-scout' });
+  const linearClaude = await prepareAgentLaunch({ role: 'scout', kind: 'linear', host: 'claude-code', name: 'mono:linear-scout' });
+  assert.deepEqual([codeClaude.mode, codeClaude.model, codeClaude.effort], ['claude-agent', 'sonnet', 'medium']);
+  assert.deepEqual([linearClaude.mode, linearClaude.model, linearClaude.effort], ['claude-agent', 'sonnet', 'medium']);
   assert.equal((await prepareAgentLaunch({ role: 'scout', kind: 'linear', host: 'codex', file: gptCfg })).mode, 'codex-agent');
 });
 
-test('MONO-1455 r1: non-Claude scout settings surface modelFallback without leaking GPT to Claude, while Claude profile stays unchanged', async t => {
+test('MONO-1455 / MONO-1457: explicit Claude model or effort overrides scout.web; non-Claude falls back to opus/high with modelFallback', async t => {
   const f = workspace(t);
   const codexCfg = f.write('codex/' + CONFIG_FILE, { models: { roles: { scout: { engine: 'codex', model: 'gpt-latest', effort: 'low' } } } });
   const bareGptCfg = f.write('bare/' + CONFIG_FILE, { models: { roles: { scout: { model: 'gpt-fixture-only', effort: 'low' } } } });
-  const claudeCfg = f.write('claude/' + CONFIG_FILE, { models: { roles: { scout: { engine: 'claude', model: 'opus', effort: 'low' } } } });
+  const claudeCfg = f.write('claude/' + CONFIG_FILE, { models: { roles: { scout: { engine: 'claude', model: 'haiku', effort: 'low' } } } });
+  const effortOnlyCfg = f.write('effort/' + CONFIG_FILE, { models: { roles: { scout: { effort: 'low' } } } });
+  const aliasCfg = f.write('alias/' + CONFIG_FILE, { models: { roles: { scout: { model: 'claude-latest' } } } });
   const prevProfiles = process.env.MONO_MODEL_PROFILES_FILE;
   t.after(() => { if (prevProfiles === undefined) delete process.env.MONO_MODEL_PROFILES_FILE; else process.env.MONO_MODEL_PROFILES_FILE = prevProfiles; });
-  delete process.env.MONO_MODEL_PROFILES_FILE;
+  process.env.MONO_MODEL_PROFILES_FILE = path.join(f.dir, 'no-profiles.json');
 
   const fromCodex = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: codexCfg });
-  assert.deepEqual([fromCodex.engine, fromCodex.model, fromCodex.effort], ['claude', 'sonnet', 'medium']);
+  assert.deepEqual([fromCodex.engine, fromCodex.model, fromCodex.effort], ['claude', 'opus', 'high']);
   assert.deepEqual([fromCodex.modelFallback?.requestedModel, fromCodex.modelFallback?.requestedEffort], ['gpt-latest', 'low']);
   assert.match(fromCodex.modelFallback?.reason ?? '', /Claude/);
 
   const fromBareGpt = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: bareGptCfg });
-  assert.deepEqual([fromBareGpt.engine, fromBareGpt.model, fromBareGpt.effort], ['claude', 'sonnet', 'medium']);
+  assert.deepEqual([fromBareGpt.engine, fromBareGpt.model, fromBareGpt.effort], ['claude', 'opus', 'high']);
   assert.deepEqual([fromBareGpt.modelFallback?.requestedModel, fromBareGpt.modelFallback?.requestedEffort], ['gpt-fixture-only', 'low']);
+
+  const fromProductClaude = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'codex', file: claudeCfg });
+  assert.deepEqual([fromProductClaude.engine, fromProductClaude.model, fromProductClaude.effort, Object.hasOwn(fromProductClaude, 'modelFallback')],
+    ['claude', 'haiku', 'low', false]);
+
+  const fromEffortOnly = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'codex', file: effortOnlyCfg });
+  assert.deepEqual([fromEffortOnly.engine, fromEffortOnly.model, fromEffortOnly.effort, Object.hasOwn(fromEffortOnly, 'modelFallback')],
+    ['claude', 'opus', 'low', false]);
+
+  const fromClaudeLatest = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'codex', file: aliasCfg });
+  assert.deepEqual([fromClaudeLatest.engine, fromClaudeLatest.model, fromClaudeLatest.effort, Object.hasOwn(fromClaudeLatest, 'modelFallback')],
+    ['claude', 'opus', 'high', false]);
+
+  process.env.MONO_MODEL_PROFILES_FILE = f.write('effort-profile.json', { active: 'p', previous: null, profiles: { p: { roles: { scout: { effort: 'xhigh' } } } } });
+  const fromEffortProfile = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'antigravity' });
+  assert.deepEqual([fromEffortProfile.model, fromEffortProfile.effort, Object.hasOwn(fromEffortProfile, 'modelFallback')], ['opus', 'xhigh', false]);
 
   process.env.MONO_MODEL_PROFILES_FILE = f.write('gpt-profile.json', { active: 'p', previous: null, profiles: { p: { roles: { scout: { model: 'gpt-latest', effort: 'high' } } } } });
   const fromGptProfile = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: claudeCfg });
   assert.deepEqual([fromGptProfile.model, fromGptProfile.effort, fromGptProfile.modelFallback?.requestedModel, fromGptProfile.modelFallback?.requestedEffort],
-    ['sonnet', 'medium', 'gpt-latest', 'high']);
+    ['opus', 'high', 'gpt-latest', 'high']);
 
-  process.env.MONO_MODEL_PROFILES_FILE = f.write('claude-profile.json', { active: 'p', previous: null, profiles: { p: { roles: { scout: { model: 'opus', effort: 'high' } } } } });
+  process.env.MONO_MODEL_PROFILES_FILE = f.write('claude-profile.json', { active: 'p', previous: null, profiles: { p: { roles: { scout: { model: 'sonnet', effort: 'medium' } } } } });
   const fromClaudeProfile = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'codex', file: claudeCfg });
-  assert.deepEqual([fromClaudeProfile.engine, fromClaudeProfile.model, fromClaudeProfile.effort, Object.hasOwn(fromClaudeProfile, 'modelFallback')], ['claude', 'opus', 'high', false]);
+  assert.deepEqual([fromClaudeProfile.engine, fromClaudeProfile.model, fromClaudeProfile.effort, Object.hasOwn(fromClaudeProfile, 'modelFallback')], ['claude', 'sonnet', 'medium', false]);
 });
 
 test('MONO-1455 r1: trimmed key redaction, proxy credentials redaction, and runtime modelFallback', async t => {
@@ -185,7 +211,7 @@ const args = process.argv.slice(2), mode = fs.readFileSync(${JSON.stringify(mode
 const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : null, mcpPath = value('--mcp-config');
 const mcp = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
 fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, proxy: process.env.HTTPS_PROXY ?? null, oauth: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null }));
-const session = value('--session-id'), model = 'claude-sonnet-fixture';
+const session = value('--session-id'), model = 'claude-opus-fixture';
 const leak = [mcp.mcpServers.exa.headers['x-api-key'], mcp.mcpServers.nia.headers.Authorization.replace(/^Bearer /, ''), process.env.HTTPS_PROXY].filter(Boolean).join(' ');
 console.error('err ' + leak);
 if (mode === 'fail') {
@@ -206,9 +232,9 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok ' + le
     { env, encoding: 'utf8', timeout: 30_000 });
   assert.equal(okRes.status, 0, okRes.stderr);
   const okOut = JSON.parse(okRes.stdout);
-  assert.deepEqual([okOut.requestedModel, okOut.requestedEffort, okOut.modelFallback?.requestedModel, okOut.modelFallback?.requestedEffort], ['sonnet', 'medium', 'gpt-fixture-only', 'low']);
+  assert.deepEqual([okOut.requestedModel, okOut.requestedEffort, okOut.modelFallback?.requestedModel, okOut.modelFallback?.requestedEffort], ['opus', 'high', 'gpt-fixture-only', 'low']);
   const obs = JSON.parse(fs.readFileSync(observed, 'utf8'));
-  assert.deepEqual([obs.args[obs.args.indexOf('--model') + 1], obs.proxy, obs.oauth], ['sonnet', proxyUrl, 'oauth-tok-5555']);
+  assert.deepEqual([obs.args[obs.args.indexOf('--model') + 1], obs.proxy, obs.oauth], ['opus', proxyUrl, 'oauth-tok-5555']);
   for (const leak of [exaTrim, niaTrim, proxyPass]) {
     assert.equal(okOut.result.includes(leak), false, `result leaked ${leak}`);
     assert.equal(fs.readFileSync(okLog, 'utf8').includes(leak), false, `log leaked ${leak}`);
@@ -232,7 +258,7 @@ test('MONO-1455 r1: early SIGINT/SIGTERM and post-response SIGTERM delete public
   fs.mkdirSync(binDir, { recursive: true });
   fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
 const args = process.argv.slice(2), value = fl => args.includes(fl) ? args[args.indexOf(fl) + 1] : null;
-const session = value('--session-id'), model = 'claude-sonnet-fixture';
+const session = value('--session-id'), model = 'claude-opus-fixture';
 const names = Object.keys(JSON.parse(require('node:fs').readFileSync(value('--mcp-config'), 'utf8')).mcpServers);
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, tools: ['WebFetch', 'WebSearch'], mcp_servers: names.map(name => ({ name, status: 'connected' })) }));
 console.log(JSON.stringify({ type: 'assistant', session_id: session, message: { model } }));
@@ -298,7 +324,7 @@ fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
   envKeys: Object.keys(process.env).sort(), configDir: process.env.CLAUDE_CONFIG_DIR ?? null,
 }));
 if (mode === 'logout') { console.log(JSON.stringify({ type: 'result', is_error: true, result: 'Not logged in · Please run /login' })); process.exit(1); }
-const session = value('--session-id'), model = mode === 'wrong-model' ? 'wrong-model' : 'claude-sonnet-fixture';
+const session = value('--session-id'), model = mode === 'wrong-model' ? 'wrong-model' : 'claude-opus-fixture';
 const names = Object.keys(mcpJson?.mcpServers ?? {});
 const mcp_servers = names.map(name => ({ name, status: mode === 'partial-mcp' && name === 'exa' ? 'failed' : 'connected' }));
 const tools = ['WebFetch', 'WebSearch', ...names.filter(n => !(mode === 'partial-mcp' && n === 'exa')).map(n => 'mcp__' + n + '__tool')];
@@ -340,7 +366,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'public fa
   const okRun = runCli('codex');
   assert.equal(okRun.status, 0, okRun.stderr);
   const parsed = JSON.parse(okRun.stdout);
-  assert.deepEqual([parsed.quarantine, parsed.unavailableMcp, parsed.model], [true, [], 'claude-sonnet-fixture']);
+  assert.deepEqual([parsed.quarantine, parsed.unavailableMcp, parsed.model], [true, [], 'claude-opus-fixture']);
   const seen = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.deepEqual([seen.cwdEntries, seen.mcpMode, path.dirname(seen.mcpPath), seen.configDir], [[], 0o600, path.dirname(seen.cwd), baseEnv.CLAUDE_CONFIG_DIR]);
   assertTempGone(seen);

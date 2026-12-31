@@ -13,7 +13,7 @@ import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelC
 import { redactError, REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
-import { namedModelEffort, workerLaunch } from './worker-transport.mjs';
+import { namedModelEffort, resolveWebScoutRoute, workerLaunch } from './worker-transport.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -158,6 +158,33 @@ function recipeFrom(merged, packRoot) {
   catch { return null; }
 }
 
+function webScoutView(settings, defaults, packRoot, active, nextView) {
+  if (!defaults.models.roles.scout) return null;
+  const scoped = roleScope(settings.merged, 'scout', defaults.models);
+  const { config, sources: profileSources } = Object.hasOwn(active.roles, 'scout')
+    ? withProfile(scoped, 'scout', { host: 'claude-code', packRoot, active })
+    : { config: scoped, sources: {} };
+  let resolved;
+  try {
+    resolved = resolveWebScoutRoute(config, profileSources, { packRoot });
+  } catch (error) {
+    return { error: error.message };
+  }
+  const { route, sources, standard, alias, values, modelFallback } = resolved;
+  const family = Object.entries(defaults.models.families).find(([, engine]) => engine === route.engine)?.[0] ?? route.engine;
+  const view = {
+    family: { value: values.family, resolved: family, engine: route.engine, source: sources.engine },
+    model: { value: values.model, resolved: route.model, source: sources.model, standard, ...(alias ? { alias } : {}) },
+    effort: { value: values.effort, resolved: route.effort, source: sources.effort },
+    provider: { value: values.provider, resolved: { ...route.provider, credentialEnv: route.credentialEnv ?? null }, source: sources.provider },
+    ...(modelFallback ? { modelFallback } : {}),
+  };
+  if (nextView && !nextView.error) for (const part of ['family', 'model', 'effort', 'provider'])
+    if (view[part].source === 'pack' && nextView[part] && !same(view[part].resolved, nextView[part].resolved))
+      view[part].change = { from: view[part].resolved, to: nextView[part].resolved };
+  return view;
+}
+
 // The view of one product's settings; `to` is another pack folder to compare with.
 export function settingsView({ file, worktree, config, choices, packRoot = OWN_ROOT, to = null, profile = null } = {}) {
   packRoot = path.resolve(packRoot);
@@ -192,11 +219,12 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
     const other = next.values.find(entry => entry.key === row.key);
     if (row.source === 'pack' && other && !same(row.resolved, other.resolved)) row.change = { from: row.resolved, to: other.resolved };
   }
+  const webScout = webScoutView(settings, defaults, packRoot, active, next?.webScout);
   const duplicateWarning = duplicateConfigWarning(worktree ? path.resolve(worktree) : file ? configRepo(path.resolve(file)) : null);
   return {
     file: file ?? (worktree ? configFile(worktree) : null), pack: { root: packRoot, version: version(packRoot) },
     ...(profile?.name || profile?.problem ? { profile: { name: profile.name, problem: profile.problem } } : {}),
-    ...(duplicateWarning ? { warnings: [duplicateWarning] } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, errors, comparison,
+    ...(duplicateWarning ? { warnings: [duplicateWarning] } : {}), shape: settings.shape, roles, ...(webScout ? { webScout } : {}), values, deprecated: settings.deprecated, unknown: settings.unknown, errors, comparison,
   };
 }
 
@@ -254,6 +282,10 @@ export function renderText(view) {
     const roleLines = hostNames.map(host => roleLine(hosts[host]));
     if (hostNames.length && roleLines.every(line => line === roleLines[0])) lines.push(`${label}: ${roleLines[0]}`);
     else for (let i = 0; i < hostNames.length; i++) lines.push(`${label} (${HOST_LABELS[hostNames[i]] ?? hostNames[i]}): ${roleLines[i]}`);
+    if (role === 'scout' && view.webScout) {
+      const note = view.webScout.modelFallback ? ` (выбранная ${view.webScout.modelFallback.requestedModel} в карантине не используется)` : '';
+      lines.push(`Веб-разведчик (карантин Claude): ${roleLine(view.webScout)}${note}`);
+    }
   }
   lines.push('', 'Остальное:', ...view.values.map(valueText));
   if (view.deprecated.length) {
