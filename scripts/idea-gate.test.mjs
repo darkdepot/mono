@@ -964,5 +964,32 @@ test('MONO-1441: custom four-key ideaGate.headings defaults scope headings to pr
       assert.equal(checkRes.status, 0, `${lang}/${label}: ${checkRes.stdout}${checkRes.stderr}`);
       assert.equal(JSON.parse(checkRes.stdout.trim().split('\n')[1]).code, 'pass');
     }
+
+    // A 4-key product whose own heading matches a default scope name keeps its old record valid (colliding optional key omitted).
+    const colliding = { what: inScope, why: 'B', outcome: 'C', unknowns: 'D' };
+    const oldColliding = `## ${inScope}\n\nOne\n\n## B\n\nTwo\n\n## C\n\nThree\n\n## D\n\nFour\n`;
+    const colFp = ideaFingerprint(oldColliding, colliding, lang);
+    assert.equal(colFp, hash(oldColliding.trim()));
+    const colBody = oldColliding.split('## D')[0];
+    const colComment = { id: 'c-col', createdAt: '2026-10-17T01:00:00Z', body: `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${colFp}\n\`\`\`\n\n\`\`\`mono-idea-snapshot\n${oldColliding}\`\`\`` };
+    expectCode({ mode: 'fresh', since: '2026-10-17', headings: colliding,
+      project: { id: projectId, createdAt: '2026-10-17T00:00:00Z', status: 'Discovery', body: colBody, language: lang },
+      records: { complete: true, comments: [colComment] } }, 'pass');
+    const colCfg = path.join(root, `config-col-${lang}.json`);
+    writeJson(root, `config-col-${lang}.json`, { languages: { linear }, ideaGate: { since: '2026-10-17', headings: colliding } });
+    const colDir = path.join(root, `s-col-${lang}`);
+    writeJson(colDir, 'idea/project.json', { id: projectId, createdAt: '2026-10-17T00:00:00Z', status: 'Discovery', body: colBody, language: lang });
+    writeJson(colDir, 'idea/idea-records.json', { complete: true, comments: [colComment] });
+    const colCheck = cli(['check', '--mode', 'fresh', '--snapshot', colDir, '--config', colCfg]);
+    assert.equal(colCheck.status, 0, `${lang}/col: ${colCheck.stdout}${colCheck.stderr}`);
+    assert.equal(JSON.parse(colCheck.stdout.trim().split('\n')[1]).code, 'pass');
+    const colDraft = path.join(root, `draft-col-${lang}.md`);
+    fs.writeFileSync(colDraft, oldColliding);
+    const colRec = cli(['record', '--draft', colDraft, '--config', colCfg, '--out', path.join(root, `out-col-${lang}`)]);
+    assert.equal(colRec.status, 0, `${lang}/col record: ${colRec.stdout}${colRec.stderr}`);
+    if (lang === 'en') {
+      fs.writeFileSync(colDraft, `${oldColliding}\n## Что входит\n\nLeak\n`);
+      assert.equal(cli(['record', '--draft', colDraft, '--config', colCfg, '--out', path.join(root, 'out-col-en-leak')]).status, 1);
+    }
   }
 }));

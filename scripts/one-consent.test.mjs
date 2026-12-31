@@ -926,6 +926,7 @@ test('MONO-1441 AC1: 5-section idea without unknowns passes record, verify, prep
     ['Russian', 'ru', '## Что\n\nПонятное описание.\n\n## Зачем\n\nВидно границы.\n\n## Образ результата\n\nЧитается за полминуты.\n\n## Что входит\n\n* Новые разделы\n\n## Что не входит\n\n* Правка старых проектов', null],
     ['English', 'en', '## What\n\nClear overview.\n\n## Why\n\nScope is visible.\n\n## Target outcome\n\nReadable in half a minute.\n\n## In scope\n\n* Scope sections\n\n## Out of scope\n\n* Editing old projects', null],
     ['English', 'en', '## Summary\n\nClear overview.\n\n## Motivation\n\nScope is visible.\n\n## Result\n\nReadable.\n\n## In scope\n\n* Scope sections\n\n## Out of scope\n\n* Old projects', { what: 'Summary', why: 'Motivation', outcome: 'Result', unknowns: 'Questions' }],
+    ['French', 'fr', '## Quoi\n\nVue claire.\n\n## Pourquoi\n\nLimites visibles.\n\n## Résultat\n\nLisible.\n\n## Что входит\n\n* Новые разделы\n\n## Что не входит\n\n* Старые проекты', { what: 'Quoi', why: 'Pourquoi', outcome: 'Résultat', unknowns: 'Questions' }],
   ]) {
     const tag = `${lang}${customHeadings ? '-custom' : ''}`;
     const sub = path.join(root, tag);

@@ -57,11 +57,14 @@ function date(value, cutoff = false) {
 // The time of a dumped record (Z or an offset), as the dump reader accepts it.
 export const recordTime = value => date(value);
 
+const RESOLVED_DICTIONARIES = new WeakSet();
+
 function fallbackHeadings(language) {
-  return DEFAULT_HEADINGS[[undefined, 'Russian', 'ru', 'custom'].includes(language) ? 'ru' : 'en'];
+  return DEFAULT_HEADINGS[language === 'English' || language === 'en' ? 'en' : 'ru'];
 }
 
 function headingDictionary(headings = 'ru', fallbackLanguage) {
+  if (RESOLVED_DICTIONARIES.has(headings)) return headings;
   if (typeof headings === 'string') {
     const language = { Russian: 'ru', English: 'en' }[headings] ?? headings;
     const dictionary = DEFAULT_HEADINGS[language];
@@ -69,10 +72,16 @@ function headingDictionary(headings = 'ru', fallbackLanguage) {
     return dictionary;
   }
   if (!object(headings)) fail('read-failed');
-  if (Object.keys(headings).some(key => !KEYS.includes(key)) || REQUIRED_KEYS.some(key => !Object.hasOwn(headings, key))) fail('read-failed');
-  const dictionary = { ...fallbackHeadings(fallbackLanguage), ...headings };
-  if (KEYS.some(key => typeof dictionary[key] !== 'string' || !dictionary[key] || dictionary[key] !== dictionary[key].trim() || /[\r\n]/.test(dictionary[key])) ||
-      new Set(Object.values(dictionary)).size !== KEYS.length) fail('read-failed');
+  const ownKeys = Object.keys(headings);
+  if (ownKeys.some(key => !KEYS.includes(key)) || REQUIRED_KEYS.some(key => !Object.hasOwn(headings, key))) fail('read-failed');
+  if (ownKeys.some(key => typeof headings[key] !== 'string' || !headings[key] || headings[key] !== headings[key].trim() || /[\r\n]/.test(headings[key])) ||
+      new Set(ownKeys.map(key => headings[key])).size !== ownKeys.length) fail('read-failed');
+  const ownValues = new Set(ownKeys.map(key => headings[key]));
+  const dictionary = { ...headings };
+  for (const [key, value] of Object.entries(fallbackHeadings(fallbackLanguage))) {
+    if (!Object.hasOwn(dictionary, key) && !ownValues.has(value)) dictionary[key] = value;
+  }
+  RESOLVED_DICTIONARIES.add(dictionary);
   return dictionary;
 }
 

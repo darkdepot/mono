@@ -681,7 +681,7 @@ test('MONO-1266: project-config --check warns once when both config files exist 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('MONO-1441: ideaGate.headings accepts 3-6 headings with optional scope/unknowns and checks collisions against Linear language defaults', () => {
+test('MONO-1441: ideaGate.headings accepts 3-6 headings with optional scope/unknowns and preserves 4-key configs colliding with defaults', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-scope-config-'));
   try {
     const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
@@ -700,8 +700,8 @@ test('MONO-1441: ideaGate.headings accepts 3-6 headings with optional scope/unkn
       ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: 'E' }, true],
       ['English', { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' }, true],
       ['English', { what: 'Что входит', why: 'B', outcome: 'C', unknowns: 'D' }, true],
-      ['Russian', { what: 'Что входит', why: 'B', outcome: 'C', unknowns: 'D' }, false],
-      ['English', { what: 'In scope', why: 'B', outcome: 'C', unknowns: 'D' }, false],
+      ['Russian', { what: 'Что входит', why: 'B', outcome: 'C', unknowns: 'D' }, true],
+      ['English', { what: 'In scope', why: 'B', outcome: 'C', unknowns: 'D' }, true],
       ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: '' }, false],
       ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: ' E' }, false],
       ['Russian', { what: 'A', why: 'B', outcome: 'C', outOfScope: 'A' }, false],
