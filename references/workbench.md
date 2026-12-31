@@ -15,17 +15,19 @@ node "$pack/scripts/workbench.mjs" product
 
 - Сохрани `product`, `config`, `root` и `teamKey` из вывода `product` на всю сессию (проверки настроек, QA, watcher, исполнители). Смена имени или буквы команды в Linear не требует переустановки Mono, а `linearTeam` в настройках продукта можно поправить когда удобно.
 - Работай только со встроенным `mcp__linear__`, не смешивай его с дублями. Запущенные сессии остаются на привязанном релизе (`MONO_BOUND_PACK_ROOT`) без хуков принятия U3/U4 и без синхронных блокировок `PreToolUse`.
-- Чат Codex остаётся на версии Mono, из которой запущен, чат Antigravity работает по `packRoots.antigravity`; `~/.claude` им не нужен. Значение `--host` в командах запуска: `claude-code`, `codex` или `antigravity`, по программе своего чата. Помощник этапа, `before`, `after` и помощник QA бывают только в чате Claude: в других чатах этап идёт в сессии проекта, QA в своей.
+- Чат Codex остаётся на версии Mono, из которой запущен, чат Antigravity работает по `packRoots.antigravity`; `~/.claude` им не нужен. Значение `--host` в командах запуска: `claude-code`, `codex` или `antigravity`, по программе своего чата. Помощник этапа, `before`, `after` и помощник QA бывают только в чате Claude: в других чатах этап существующего проекта идёт в сессии проекта (новая идея — в своей дочерней сессии), QA в своей.
 
 ## Before every write and delegation
 
 Запись родителя в Linear не требует вызова `before --tool` (оставайся в пределах подтверждённой цели и перечитывай созданные/изменённые объекты по UUID).
 
-После утверждения идеи открой одну дочернюю сессию проекта через `spawn_agent` (`relation: "child"`, `worktree: "new"`, имя по проекту; в `task` ссылка на проект, кто ведёт, до какого места вести и что вернуть) и скажи владельцу, где она (`skills/orchestrator/references/stages.md`).
+Для любой обсуждаемой идеи или оценки масштаба открой чистую дочернюю сессию «Идеи» через `agent-launch.mjs stage --role stage-idea ...` и `spawn_agent` (`relation: "child"`, `worktree: "new"`, понятное имя идеи без внутренних кодов, полный `skills/idea/SKILL.md`) — даже при совпадении программы и модели; внутри уже отдельной сессии идеи ещё одну не открывай. Очевидную мелочь на один PR оформи на месте (`mono:issue`, без помощника этапа и `before/after`) и после одного согласия тем же ходом запусти исполнителя (исключение для общей команды Linear — в [Worker and QA assignments](#worker-and-qa-assignments)); по возврату любого из четырёх исходов (отказ, задача, проект, инициатива с готовым первым проектом) продолжай сам (`skills/orchestrator/references/stages.md#вложенная-сессия-идеи`).
 
-Если для этапа выбрана другая программа или модель, его открывает оркестратор отдельной сессией: [этап на другой модели](../skills/orchestrator/references/stages.md#этап-на-другой-модели). Модель Claude в Antigravity требует явного `engine`.
+После утверждения проекта (а для первого проекта инициативы — с учётом ведущего по `skills/orchestrator/references/stages.md#вложенная-сессия-идеи`) открой одну дочернюю сессию проекта через `spawn_agent` (`relation: "child"`, `worktree: "new"`, имя по проекту; в `task` ссылка на проект, кто ведёт, до какого места вести и что вернуть) и скажи владельцу, где она (`skills/orchestrator/references/stages.md`).
 
-Общие плагинные роли: `mono:idea`, `mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`, `mono:qa`, `mono:{linear,code,web}-scout`. Перед запуском или продолжением помощника этапа в чате Claude (`mode: "workbench-session"` в ответе `check` значит, что этап идёт отдельной сессией):
+Если для этапа существующего проекта выбрана другая программа или модель, его открывает оркестратор отдельной сессией: [этап на другой модели](../skills/orchestrator/references/stages.md#этап-на-другой-модели). Модель Claude в Antigravity требует явного `engine`.
+
+Общие плагинные роли: `mono:idea`, `mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`, `mono:qa`, `mono:{linear,code,web}-scout`. Перед запуском или продолжением помощника этапа в чате Claude (`mode: "workbench-session"` в ответе `check` значит, что этап идёт отдельной сессией; для очевидной мелочи, которую оркестратор оформляет на месте по `mono:issue`, помощника этапа и `before/after` не вызывают):
 
 ```sh
 target='{"project":"P-Q-23","projectId":"<UUID>"}'
@@ -58,7 +60,7 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 ### Worker and QA assignments
 
 - **Цель для исполнителей и QA:** в `target` обязательно добавь `issue` и `issueId`, например `target='{"project":"P-Q-23","projectId":"<UUID>","issue":"Q-1","issueId":"<UUID>"}'` (для самостоятельной задачи без проекта: `projectId: null`). Без `issue`/`issueId` `qa.mjs launch-claude` вернёт «другая цель ожиданий QA».
-- **Общая команда Linear:** перед работой с существующим проектом или самостоятельной задачей убедись, что их UUID зарегистрированы в `targets` (`products.json`). После создания новой самостоятельной задачи через `mono:issue` до диспатча добавь UUID в `targets.standaloneIssueIds` по [порядку регистрации](install.md#register-products-outside-chats): это делается вне чата Workbench.
+- **Общая команда Linear:** перед работой с существующим проектом или самостоятельной задачей убедись, что их UUID зарегистрированы в `targets` (`products.json`). Для новой самостоятельной задачи в обычной команде оркестратор запускает исполнителя тем же ходом после согласия владельца; в общей команде Linear (где у продуктов заданы `targets`) диспатч отказывает, пока UUID задачи не добавлен в `targets.standaloneIssueIds` вне чата Workbench по [порядку регистрации](install.md#register-products-outside-chats). В этом случае не сообщай владельцу, что задача запущена, пока запуск не удался: попроси зарегистрировать UUID, а после регистрации продолжи запуск сам без повторного согласия.
 - **Диспатч и исполнители (`orchestrator/dispatch.mjs`):** передавай `target` с `issue` и `issueId` (`--target "$target"`), для самостоятельных задач — `--owner-comments` (`{issueId, issueKey, comments}`) во временный файл в `~/.mono/decisions` (права `0700`, без симлинков, удалить после использования). Запускай команды с точными `config` и `root` из `product`.
 - **QA (`orchestrator/qa.mjs`):**
   - В `state-write` и в файле ожиданий QA копируй объект `workbench` из `product` и указывай `issue`, `issueId`, `projectId` (или `null`), `head`, `scope` и физический `evidenceRoot` (`<root>/qa/<issue>/<head>`).

@@ -14,6 +14,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CHAT_HOSTS, choicesFileOf, packDefaults, readMergedConfig, roleRoute, roleScope, settingsFile } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { namedModelEffort, sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
+import { resolveAgyModel } from './transports/agy-cli.mjs';
 import { codexRollout } from './transports/codex-cli.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
 import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
@@ -228,11 +229,8 @@ function launchMode({ role, kind, host, delegated, definition, name }, route, wo
     // The Agent call takes only a short Claude name: an exact version needs a definition that names it, or a process.
     if (agent === 'claude-agent' && !SHORT_CLAUDE_MODEL.test(route.model) && !(delegated && definition)) return PROCESSES[route.engine];
   } else if (workbench && (route.engine !== 'claude' || otherChat)) {
-    // A standalone issue borrows the handoff role but is no project stage.
-    if (name === 'mono:issue') reject(role, route, 'Workbench требует установленную роль Claude');
     return 'workbench-session';
-  } else if (route.engine === 'antigravity' && name === 'mono:issue') reject(role, route, 'mono:issue на Antigravity не запускается');
-  else if (!workbench && route.engine === 'claude' && agent === 'claude-agent' && !SHORT_CLAUDE_MODEL.test(route.model) && !definition) {
+  } else if (!workbench && route.engine === 'claude' && agent === 'claude-agent' && !SHORT_CLAUDE_MODEL.test(route.model) && !definition) {
     return 'claude-cli';
   }
   return route.engine === engine ? agent : PROCESSES[route.engine];
@@ -352,9 +350,10 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     throw new Error('stage: нужны --config, --project, --title, --lead owner|orchestrator, --open-target и --open-model; ' +
       'для новой идеи вместо --project и --lead файл со словами владельца в --task');
   const host = 'claude-code';
-  let config, route, sources;
+  let config, route, sources, merged;
   try {
-    const scoped = roleScope(readMergedConfig(file).merged, role, packDefaults(packRoot).models);
+    merged = readMergedConfig(file).merged;
+    const scoped = roleScope(merged, role, packDefaults(packRoot).models);
     ({ config, sources } = withProfile(scoped, role, { host, packRoot, active: launchProfile() }));
     route = agentRoute({ role, host }, config);
     const mismatch = modelMismatch(role, route);
@@ -365,46 +364,74 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   }
   const { engine, model, effort } = route;
   const chosen = ['engine', 'transport', 'model'].some(field => config.models?.roles?.[role]?.[field] !== undefined);
+  const explicitEffort = config.models?.roles?.[role]?.effort;
   const session = sessionModel(engine, model, effort);
+  const stageModelName = engine === 'antigravity' ? agyExpected(model, effort).model : model;
+  const resolvedOpenModel = openModel === 'claude-latest'
+    ? (packDefaults(packRoot).models.roles[role]?.claude?.model ?? openModel)
+    : openModel;
   // `claude-second` is another Claude account of the same program.
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
-  const openBase = engine === 'antigravity' && sameProgram ? (sessionModel('antigravity', openModel).model ?? openModel) : openModel;
+  const openBase = engine === 'antigravity' && sameProgram ? agyExpected(resolvedOpenModel).model : resolvedOpenModel;
   // A latest alias matches only an open model of its own family (not Claude inside Antigravity);
   // a product's live short Claude name matches an open concrete model of that line,
   // while an explicit manual pin (or any personal model choice) requires an exact match.
-  const latest = session.model === undefined || model === 'claude-latest';
+  const latest = session.model === undefined || stageModelName === 'claude-latest';
   const sameModel = latest
-    ? modelMatchesLatestOrLive(openBase, model)
+    ? modelMatchesLatestOrLive(openBase, stageModelName)
     : openBase === session.model || (!sources.model && modelMatchesLatestOrLive(openBase, session.model));
   const answer = { role, engine, model, effort, chosen };
-  if (!running && (!chosen || (sameProgram && sameModel))) return { ...answer, spawnAgent: null };
+  // A new idea in Workbench always gets its own clean child session; existing project stages and CLI --log keep model splitting.
+  const alwaysSplit = newIdea && !log;
+  if (!alwaysSplit && !running && (!chosen || (sameProgram && sameModel))) return { ...answer, spawnAgent: null };
   // A resumed session keeps its model and effort; a latest/live next role may continue a pre-upgrade session of the same family/line.
   const kept = running ? sessionModel(running.engine, running.model, running.effort) : session;
-  const keptModel = kept.model ?? (running ?? route).model;
+  const keptModel = running
+    ? (running.engine === 'antigravity' ? agyExpected(running.model, running.effort).model : (kept.model ?? running.model))
+    : (kept.model ?? stageModelName);
   if (running) {
-    const nextModel = session.model ?? model;
+    const nextModel = session.model ?? stageModelName;
     const sameResumedModel = keptModel === nextModel || modelMatchesLatestOrLive(keptModel, nextModel);
     if (kept.target !== session.target || !sameResumedModel)
       reject(role, route, `сессия ${resume} идёт на ${keptModel}, откройте этап без --resume`);
   }
+  const openEngine = ['claude', 'codex', 'antigravity'].find(name => openTarget === name || openTarget.startsWith(name + '-')) ?? openTarget;
+  const openSession = !chosen ? sessionModel(openEngine, resolvedOpenModel, explicitEffort) : null;
+  const spawnFields = chosen
+    ? { ...session, ...(sameProgram ? { target: openTarget } : {}) }
+    : { target: openTarget, ...(openSession.model ? { model: openSession.model } : {}), ...(openSession.effort ? { effort: openSession.effort } : {}) };
   const label = STAGE_LABELS[role], name = sessionName(`${label}: ${title}`);
-  const picked = `${keptModel ?? model} в ${engine}, усилие ${kept.effort}`;
+  const effectiveEngine = running ? running.engine : (chosen ? engine : openEngine);
+  const openBaseForPicked = openEngine === 'antigravity' ? agyExpected(resolvedOpenModel).model : resolvedOpenModel;
+  const effectiveModel = running
+    ? keptModel
+    : (chosen ? (session.model ?? stageModelName) : (spawnFields.model ?? openBaseForPicked));
+  const effectiveEffort = running ? kept.effort : (chosen ? kept.effort : spawnFields.effort);
+  const picked = `${effectiveModel} в ${effectiveEngine}${effectiveEffort ? `, усилие ${effectiveEffort}` : ''}`;
   // An Antigravity session cannot see its own model; outside the Workbench the command reads it from the init event.
-  const modelLine = engine !== 'antigravity' ? `Модель: выбрано ${picked}; работало <модель и усилие из журнала сессии или «неизвестно»>`
+  const modelLine = effectiveEngine !== 'antigravity' ? `Модель: выбрано ${picked}; работало <модель и усилие из журнала сессии или «неизвестно»>`
     : `Модель: выбрано ${picked}${log ? '' : ', не подтверждено'}`;
+  const productBits = [
+    merged.projectName && `продукт: ${merged.projectName}`,
+    merged.linearTeam && `команда Linear: ${merged.linearTeam}`,
+  ].filter(Boolean);
+  const configLine = `Настройки продукта: ${path.resolve(file)}${productBits.length ? ` (${productBits.join(', ')})` : ''}`;
   const text = [...(log ? [] : [`Владелец просит: назови эту сессию «${name}» инструментом \`rename_session\`.`]),
-      newIdea ? `Ты ведёшь этап «${label}» новой идеи: проекта в Linear ещё нет, его создаёт этот этап.${lead ? ' ' + LEADS[lead] : ''}`
+      newIdea
+        ? `Ты ведёшь этап «${label}» новой идеи в отдельной чистой сессии (ещё одну сессию «Идеи» внутри не открывай, продуктовый код на этом этапе не правь): масштаб определится в разговоре (отказ, задача, проект или инициатива).${lead ? ' ' + LEADS[lead] : ''}`
         : `Ты ведёшь этап «${label}» проекта ${project}.${lead ? ' ' + LEADS[lead] : ''}`,
       ...(task ? [`Слова владельца:\n${fs.readFileSync(task, 'utf8').trim()}`] : []),
       `Прочитай целиком и выполни скилл этапа: ${path.join(pack, 'skills', role.slice('stage-'.length), 'SKILL.md')}. Корень Mono: ${pack}, файлы Mono бери только оттуда.`,
-      `Настройки продукта: ${path.resolve(file)}`,
+      configLine,
       (newIdea ? '' : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. ') + 'Делай только этот этап: следующий откроет оркестратор.',
-      'Верни ссылку на записанный в Linear результат этапа или вопрос владельцу.',
-      `Последней строкой в ответе и в комментарии проекта о результате этапа напиши: «${modelLine}».` +
-        (log && engine === 'antigravity' ? '' : ` Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`),
+      newIdea
+        ? 'Верни оркестратору итог одним из четырёх исходов (отказ с причиной и условием смены мнения; задача — ключ, ссылка, UUID, подтверждённое согласие и стартовать ли сразу; проект — ссылка, кто ведёт и бриф при наличии; инициатива — ссылка, кто ведёт и готовый к старту первый проект карты, утверждённые одним согласием с картой) либо вопрос владельцу.'
+        : 'Верни ссылку на записанный в Linear результат этапа или вопрос владельцу.',
+      `Последней строкой в ответе${newIdea ? ' (и в комментарии проекта, если он создан)' : ' и в комментарии проекта о результате этапа'} напиши: «${modelLine}».` +
+        (log && effectiveEngine === 'antigravity' ? '' : ` Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`),
     ].join('\n\n');
   if (log) return { route: { ...(running ?? route), role }, task: text };
-  return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...session, ...(sameProgram ? { target: openTarget } : {}), task: text } };
+  return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...spawnFields, task: text } };
 }
 
 function modelMatchesLatestOrLive(actual, requested) {
@@ -423,9 +450,14 @@ function observedModelMatches(observed, requested) {
   return SHORT_CLAUDE_MODEL.test(requested) && observed.startsWith(`claude-${requested}-`);
 }
 
+function agyExpected(model, effort) {
+  const { baseModel, effort: resolvedEffort } = resolveAgyModel(model, effort);
+  return { model: baseModel, effort: resolvedEffort };
+}
+
 function checkAntigravityQa({ model, effort, expectedModel, expectedEffort, onModelMismatch, onEffortMismatch, onContradiction }) {
-  const parsed = model ? sessionModel('antigravity', model) : null;
-  const seenModel = parsed ? (parsed.model ?? model) : null;
+  const parsed = model ? resolveAgyModel(model) : null;
+  const seenModel = parsed ? parsed.baseModel : null;
   const embeddedEffort = parsed?.effort ?? null;
   const explicitEffort = effort || null;
   if (embeddedEffort && explicitEffort && embeddedEffort !== explicitEffort) onContradiction(embeddedEffort, explicitEffort);
@@ -444,9 +476,9 @@ export function checkOwnerQaSession({ file, family, model, effort, launch, profi
       'Начните новый проход или вернитесь в сессию на этой модели и усилии');
     if (launch.family !== family) bad();
     if (antigravity) {
-      const saved = sessionModel('antigravity', launch.model, launch.effort);
+      const saved = agyExpected(launch.model, launch.effort);
       const { confirmed } = checkAntigravityQa({
-        model, effort, expectedModel: saved.model ?? launch.model, expectedEffort: saved.effort,
+        model, effort, expectedModel: saved.model, expectedEffort: saved.effort,
         onModelMismatch: bad, onEffortMismatch: bad, onContradiction: bad,
       });
       return { model: launch.model, effort: launch.effort, ...(!confirmed || launch.modelConfirmed === false ? { modelConfirmed: false } : {}) };
@@ -463,15 +495,14 @@ export function checkOwnerQaSession({ file, family, model, effort, launch, profi
   };
   if (family !== routeFamily) stop(`семья сессии не совпадает (прочитано ${family || 'неизвестно'})`);
   if (antigravity) {
-    const expected = sessionModel('antigravity', route.model, route.effort);
-    const expectedModel = expected.model ?? route.model;
+    const expected = agyExpected(route.model, route.effort);
     const { seenModel, confirmed } = checkAntigravityQa({
-      model, effort, expectedModel, expectedEffort: expected.effort,
+      model, effort, expectedModel: expected.model, expectedEffort: expected.effort,
       onModelMismatch: value => stop(`модель сессии не совпадает (прочитано ${value})`),
       onEffortMismatch: value => stop(`усилие сессии не совпадает (прочитано ${value})`),
       onContradiction: (embedded, explicit) => stop(`усилие сессии противоречит имени модели (${embedded} и ${explicit})`),
     });
-    return { model: seenModel ?? expectedModel, effort: expected.effort, ...(confirmed ? {} : { modelConfirmed: false }) };
+    return { model: seenModel ?? expected.model, effort: expected.effort, ...(confirmed ? {} : { modelConfirmed: false }) };
   }
   const matches = observedModelMatches(model, route.model);
   if (!model) stop('модель текущей сессии прочитать не удалось');
@@ -613,9 +644,8 @@ function verifyAntigravityModel(events, route, { session, env = process.env } = 
   } else {
     seen = plannerResponseModel(events) ?? {};
   }
-  const expected = sessionModel('antigravity', route.model, route.effort);
-  const expectedModel = expected.model ?? route.model;
-  if (!seen.model || !observedModelMatches(seen.model, expectedModel)) {
+  const expected = agyExpected(route.model, route.effort);
+  if (!seen.model || !observedModelMatches(seen.model, expected.model)) {
     reject(route.role, route, 'журнал Antigravity не подтвердил модель' + (seen.model ? ` (записано ${seen.model})` : ''));
   }
   if (expected.effort && seen.effort !== expected.effort) {
@@ -915,7 +945,9 @@ async function runTurn({ route, cwd, packRoot: pack }, { prompt, resume, schema,
 
 function checkObservedStageModel(route, { model, effort }, log) {
   // Unknown is said as unknown; an answer of another model is not passed off as the chosen one's.
-  const asked = sessionModel(route.engine, route.model, route.effort);
+  const asked = route.engine === 'antigravity'
+    ? agyExpected(route.model, route.effort)
+    : sessionModel(route.engine, route.model, route.effort);
   const expectedModel = asked.model ?? route.model;
   if (model !== UNCONFIRMED && !observedModelMatches(model, expectedModel)) {
     reject(route.role, route, `ответила другая модель: ${model}. Журнал: ${log}`);

@@ -175,7 +175,10 @@ test('MONO-1449: roleInvocation omits --model for gpt-latest and gemini-latest a
     const agyLatest = invoke({ engine: 'antigravity', model: 'gemini-latest', effort: 'xhigh', provider: native('google'), credentialEnv: null }, resumeId);
     assert.equal(agyLatest.includes('--model'), false);
     assert.equal(agyLatest[agyLatest.indexOf('--effort') + 1], 'xhigh');
-    for (const [pin, eff] of [['gemini-fixture-carbon', 'low'], [`${GEMINI}-low`, 'low'], [CLAUDE_PIN, 'high']]) {
+    const agyLatestFused = invoke({ engine: 'antigravity', model: 'gemini-latest-low', effort: 'low', provider: native('google'), credentialEnv: null }, resumeId);
+    assert.equal(agyLatestFused.includes('--model'), false);
+    assert.equal(agyLatestFused[agyLatestFused.indexOf('--effort') + 1], 'low');
+    for (const [pin, eff] of [['gemini-fixture-carbon', 'low'], ['gemini-fixture-neon-low', 'low'], [CLAUDE_PIN, 'high']]) {
       const agyPin = invoke({ engine: 'antigravity', model: pin, effort: eff, provider: native('google'), credentialEnv: null }, resumeId);
       assert.equal(agyPin[agyPin.indexOf('--model') + 1], pin);
       assert.equal(agyPin[agyPin.indexOf('--effort') + 1], eff);
