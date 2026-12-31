@@ -350,17 +350,18 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     throw new Error('stage: нужны --config, --project, --title, --lead owner|orchestrator, --open-target и --open-model; ' +
       'для новой идеи вместо --project и --lead файл со словами владельца в --task');
   const host = 'claude-code';
+  const defaults = packDefaults(packRoot).models;
   let config, route, sources, merged;
   try {
     merged = readMergedConfig(file).merged;
-    const scoped = roleScope(merged, role, packDefaults(packRoot).models);
+    const scoped = roleScope(merged, role, defaults);
     ({ config, sources } = withProfile(scoped, role, { host, packRoot, active: launchProfile() }));
     route = agentRoute({ role, host }, config);
     const mismatch = modelMismatch(role, route);
     if (mismatch) throw new Error(mismatch);
     if (!log && !isNativeRoute(route)) reject(role, route, 'Workbench открывает этап только по подписке');
   } catch (error) {
-    throw new Error(`${error.message}. Можно взять ${packDefaults(packRoot).models.roles[role].claude.model} в Claude`);
+    throw new Error(`${error.message}. Можно взять ${defaults.roles[role].claude.model} в Claude`);
   }
   const { engine, model, effort } = route;
   const chosen = ['engine', 'transport', 'model'].some(field => config.models?.roles?.[role]?.[field] !== undefined);
@@ -368,7 +369,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const session = sessionModel(engine, model, effort);
   const stageModelName = engine === 'antigravity' ? agyExpected(model, effort).model : model;
   const resolvedOpenModel = openModel === 'claude-latest'
-    ? (packDefaults(packRoot).models.roles[role]?.claude?.model ?? openModel)
+    ? (defaults.roles[role]?.claude?.model ?? openModel)
     : openModel;
   // `claude-second` is another Claude account of the same program.
   const sameProgram = openTarget === engine || openTarget.startsWith(engine + '-');
@@ -396,10 +397,16 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
       reject(role, route, `сессия ${resume} идёт на ${keptModel}, откройте этап без --resume`);
   }
   const openEngine = ['claude', 'codex', 'antigravity'].find(name => openTarget === name || openTarget.startsWith(name + '-')) ?? openTarget;
-  const openSession = !chosen ? sessionModel(openEngine, resolvedOpenModel, explicitEffort) : null;
-  const spawnFields = chosen
-    ? { ...session, ...(sameProgram ? { target: openTarget } : {}) }
-    : { target: openTarget, ...(openSession.model ? { model: openSession.model } : {}), ...(openSession.effort ? { effort: openSession.effort } : {}) };
+  const openFamily = Object.keys(defaults.families).find(name => defaults.families[name] === openEngine);
+  const packEffort = openFamily ? (defaults.roles[role]?.[openFamily]?.effort ?? null) : null;
+  const openDefaultEffort = openEngine === 'antigravity' && /^claude-/u.test(resolvedOpenModel) && packEffort === 'xhigh'
+    ? 'high' : packEffort;
+  const openSession = !chosen ? sessionModel(openEngine, resolvedOpenModel, explicitEffort ?? openDefaultEffort) : null;
+  const spawnFields = running
+    ? { ...kept, ...(openEngine === running.engine ? { target: openTarget } : {}) }
+    : chosen
+      ? { ...session, ...(sameProgram ? { target: openTarget } : {}) }
+      : { target: openTarget, ...(openSession.model ? { model: openSession.model } : {}), ...(openSession.effort ? { effort: openSession.effort } : {}) };
   const label = STAGE_LABELS[role], name = sessionName(`${label}: ${title}`);
   const effectiveEngine = running ? running.engine : (chosen ? engine : openEngine);
   const openBaseForPicked = openEngine === 'antigravity' ? agyExpected(resolvedOpenModel).model : resolvedOpenModel;
@@ -408,9 +415,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     : (chosen ? (session.model ?? stageModelName) : (spawnFields.model ?? openBaseForPicked));
   const effectiveEffort = running ? kept.effort : (chosen ? kept.effort : spawnFields.effort);
   const picked = `${effectiveModel} в ${effectiveEngine}${effectiveEffort ? `, усилие ${effectiveEffort}` : ''}`;
-  // An Antigravity session cannot see its own model; outside the Workbench the command reads it from the init event.
-  const modelLine = effectiveEngine !== 'antigravity' ? `Модель: выбрано ${picked}; работало <модель и усилие из журнала сессии или «неизвестно»>`
-    : `Модель: выбрано ${picked}${log ? '' : ', не подтверждено'}`;
+  const modelLine = `Модель: выбрано ${picked}; работало <модель и усилие из \`agent-launch.mjs recorded\`>`;
   const productBits = [
     merged.projectName && `продукт: ${merged.projectName}`,
     merged.linearTeam && `команда Linear: ${merged.linearTeam}`,
@@ -427,8 +432,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
       newIdea
         ? 'Верни оркестратору итог одним из четырёх исходов (отказ с причиной и условием смены мнения; задача — ключ, ссылка, UUID, подтверждённое согласие и стартовать ли сразу; проект — ссылка, кто ведёт и бриф при наличии; инициатива — ссылка, кто ведёт и готовый к старту первый проект карты, утверждённые одним согласием с картой) либо вопрос владельцу.'
         : 'Верни ссылку на записанный в Linear результат этапа или вопрос владельцу.',
-      `Последней строкой в ответе${newIdea ? ' (и в комментарии проекта, если он создан)' : ' и в комментарии проекта о результате этапа'} напиши: «${modelLine}».` +
-        (log && effectiveEngine === 'antigravity' ? '' : ` Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`),
+      `Только в итоговом возврате оркестратору (не в репликах владельцу и не в видимой части комментария проекта; в комментарии допустима лишь внутри блока «Для агента», если проверки записи это принимают, иначе не пиши её туда) добавь последней строкой: «${modelLine}». Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`,
     ].join('\n\n');
   if (log) return { route: { ...(running ?? route), role }, task: text };
   return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...spawnFields, task: text } };
