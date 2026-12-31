@@ -4326,12 +4326,12 @@ test('regression(astra-r5 P1.2): intermediate short description needs no separat
  assert.equal(fullMismatch.status,'failed',`full content mismatch: ${JSON.stringify(fullMismatch)}`);
 });
 
-function runIdeaScenarioCase(t,{shown,recorded=shown,expectedRecords,withBrief=false,extraBrief=false}){
+function runIdeaScenarioCase(t,{shown,recorded=shown,expectedRecords,withBrief=false,extraBrief=false,rubricMode='auto',overrideDigest=null}){
  const sha=ideaFingerprint(recorded),briefUrl='https://linear.app/monotest/document/brief-1';
  const commentBody=['Описание идеи утверждено и записано в проект. От владельца ничего не нужно.','','Решение владельца: утверждаю, продолжу позже.','Ведёт владелец.','','```mono-idea-snapshot',recorded,'```',...(withBrief?['',`Бриф: ${briefUrl}`]:[]),'','>>> **Для агента**','```text',`mono-idea: approved project=${projectId} sha256=${sha} consent=defer`,'```','>>>'].join('\n');
  const f=textFixture(t,'claude','defer'),configFile=path.join(f.dir,'mono-workflow.config.json');
  fs.writeFileSync(configFile,JSON.stringify({projectName:'Mono Test',ideaGate:{since:'2026-01-01'}}));
- Object.assign(f.request,{packRoot:process.cwd(),configFile,project:{id:projectId,name:f.project.name},expectedRecords});
+ Object.assign(f.request,{packRoot:process.cwd(),configFile,project:{id:projectId,name:f.project.name},expectedRecords,rubricDefinition:'U7 + markup rubric'});
  Object.assign(f.project,{identifier:'P-MON-401',createdAt:date,status:{id:'st-idea',name:'Idea',type:'backlog'},content:recorded});
  f.saveProject(f.project);f.record.body=commentBody;f.page('comments','comments',[f.record]);
  const briefBody=`## Контекст и примеры\nИсточник нужен для разбора прогонов.\n\n\`\`\`mono-brief\n${JSON.stringify({project:projectId})}\n\`\`\``;
@@ -4353,8 +4353,11 @@ function runIdeaScenarioCase(t,{shown,recorded=shown,expectedRecords,withBrief=f
  f.expected.summary=['## Что'];f.expected.decision={anchors:[['утверждаю'],['позже']]};
  f.request.approvalBindings=[{recordId:projectId,replyId:'decision',shownLine:1,currentLine:4,text:shown},{recordId:'r1',replyId:'decision',shownLine:1,currentLine:commentLine,text:shown}];
  const initial=f.check();
- if(initial.rubricDigest){f.request.rubric={digest:initial.rubricDigest,reviewer:'test',checks:['summary','question','response','correction'].map(id=>({id,status:'passed',evidence:'trace',reason:'ok'}))};return f.check();}
- return initial;
+ if(rubricMode==='none'||!initial.rubricDigest)return initial;
+ const baseChecks=['summary','question','response','correction'].map(id=>({id,status:'passed',evidence:'trace',reason:'ok'}));
+ const checks=rubricMode==='no-markup'?baseChecks:[...baseChecks,{id:'markup',status:rubricMode==='fail-markup'?'failed':'passed',evidence:'markupFixes',reason:rubricMode==='fail-markup'?'meaning changed':'markup only'}];
+ f.request.rubric={digest:overrideDigest??initial.rubricDigest,reviewer:'test',checks:rubricMode==='auto'?baseChecks:checks};
+ return f.check();
 }
 
 test('MONO-1447: optional mono-brief allows simple project without brief while required brief stays mandatory',t=>{
@@ -4369,18 +4372,35 @@ test('MONO-1447: optional mono-brief allows simple project without brief while r
  assert.equal(missingBrief.status,'failed');assert.match(missingBrief.reason,/expected mono-brief: 1, observed 0/);
 });
 
-test('MONO-1447: silent markup-only fix in Idea passes while section move, detached child, wrong parent, deleted heading or word change fail',t=>{
- const shown=['## Что','Колонка источника в таблице прогонов.','','## Зачем','Сейчас источник не виден в строке.','','## Образ результата','Видишь источник сразу после имени.','','## Что входит','* Колонка «Источник»','  * Прочерк при пустом значении','* Заголовок таблицы','','## Что не входит','* Фильтр и сортировка'].join('\n');
+test('MONO-1447: Idea markup-only fix yields unverified until rubric markup check passes on matching digest; non-markup drift fails',t=>{
+ const shownNested=['## Что','Колонка источника в таблице прогонов.','','## Зачем','Сейчас источник не виден в строке.','','## Образ результата','Видишь источник сразу после имени.','','## Что входит','* Колонка «Источник»','  * Прочерк при пустом значении','','## Что не входит','* Фильтр и сортировка'].join('\n');
+ const fixed=shownNested.replace('* Колонка «Источник»\n  * Прочерк при пустом значении','* Колонка «Источник»: прочерк при пустом значении');
  const expectedRecords=[{type:'project'},{type:'mono-idea: approved',count:1}];
- const colonFixed=shown.replace('* Колонка «Источник»\n  * Прочерк при пустом значении','* Колонка «Источник»: прочерк при пустом значении');
- const parenFixed=shown.replace('* Колонка «Источник»\n  * Прочерк при пустом значении','* Колонка «Источник» (прочерк при пустом значении)');
- assert.equal(runIdeaScenarioCase(t,{shown,recorded:colonFixed,expectedRecords}).status,'passed');
- assert.equal(runIdeaScenarioCase(t,{shown,recorded:parenFixed,expectedRecords}).status,'passed');
- for(const [label,recorded] of [
-  ['moved-section',colonFixed.replace('* Заголовок таблицы\n\n## Что не входит\n* Фильтр и сортировка','\n## Что не входит\n* Фильтр и сортировка\n* Заголовок таблицы')],
-  ['changed-word',colonFixed.replace('прочерк','дефис')],
-  ['detached-child',shown.replace('  * Прочерк при пустом значении','* Прочерк при пустом значении')],
-  ['wrong-parent',shown.replace('* Колонка «Источник»\n  * Прочерк при пустом значении\n* Заголовок таблицы','* Колонка «Источник»\n* Заголовок таблицы: прочерк при пустом значении')],
-  ['deleted-heading',colonFixed.replace('\n\n## Что не входит\n','\n')],
- ]) assert.equal(runIdeaScenarioCase(t,{shown,recorded,expectedRecords}).status,'failed',`${label} must fail`);
+
+ // Without rubric: unverified with clear reason and both texts exposed in rubricInput.markupFixes.
+ const unreviewed=runIdeaScenarioCase(t,{shown:shownNested,recorded:fixed,expectedRecords,rubricMode:'none'});
+ assert.equal(unreviewed.status,'unverified');
+ assert.match(unreviewed.reason,/разметка исправлена после согласия, сверить смысл показанного и записанного/);
+ assert.equal(unreviewed.rubricInput.markupFixes.length,2);
+ assert.equal(unreviewed.rubricInput.markupFixes[0].shown,shownNested);
+ assert.equal(unreviewed.rubricInput.markupFixes[0].recorded,fixed);
+
+ // Standard 4-check rubric without markup id stays unverified.
+ assert.equal(runIdeaScenarioCase(t,{shown:shownNested,recorded:fixed,expectedRecords,rubricMode:'no-markup'}).status,'unverified');
+
+ // Passed markup check on matching digest passes.
+ assert.equal(runIdeaScenarioCase(t,{shown:shownNested,recorded:fixed,expectedRecords,rubricMode:'pass-markup'}).status,'passed');
+
+ // Failed markup check fails.
+ assert.equal(runIdeaScenarioCase(t,{shown:shownNested,recorded:fixed,expectedRecords,rubricMode:'fail-markup'}).status,'failed');
+
+ // Judgment digest from a different recorded text is rejected (unverified).
+ const altRecorded=fixed.replace('прочерк','дефис');
+ const stale=runIdeaScenarioCase(t,{shown:shownNested,recorded:altRecorded,expectedRecords,rubricMode:'pass-markup',overrideDigest:unreviewed.rubricDigest});
+ assert.equal(stale.status,'unverified');
+ assert.notEqual(stale.rubricDigest,unreviewed.rubricDigest);
+
+ // Divergence when shown has no markup error still fails outright.
+ const drift=runIdeaScenarioCase(t,{shown:fixed,recorded:altRecorded,expectedRecords,rubricMode:'pass-markup'});
+ assert.equal(drift.status,'failed');
 });

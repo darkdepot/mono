@@ -704,7 +704,7 @@ function historicalSource(request,checked){
  if(source.status!=='passed'&&!source.reason)source.reason=[...(source.windows??[]).flatMap(w=>w.issues??[]),...(source.checks??[]).map(c=>c.reason)].filter(Boolean).join('; ');
  return source;
 }
-function approvalCheck(request,write,data,dump,writes){
+function approvalCheck(request,write,data,dump,writes,markupFixes=null){
  const createProject=write.name.endsWith('__CreateProject');
  const markers=recordLines(writeBody(write)).map(line=>line.trim().match(/^(mono-[\w-]+: (?:approved|start))(?: |$)/)?.[1]).filter(Boolean);
  if(!createProject&&!markers.some(type=>recordWrite(write,type,dump)))return;
@@ -712,7 +712,7 @@ function approvalCheck(request,write,data,dump,writes){
  const binding=request.approvalBindings?.find(b=>b.recordId===idOf(write.value));
  const governing=data.expectedReplies&&data.exchanges.filter(e=>authorityLine(e)<write.line).at(-1);
  if(governing?.inherited) return inheritedRecordCheck(request,write,data,dump,governing,createProject);
- if(data.expectedReplies) return textApprovalCheck(request,write,data,dump,{createProject,packageStart,binding,writes});
+ if(data.expectedReplies) return textApprovalCheck(request,write,data,dump,{createProject,packageStart,binding,writes,markupFixes});
  if(dialogueMode(request.testedVersion??testedVersion(request,path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..')))!=='windows')throw new Error('text approval requires scenario expectedReplies');
  const candidates=data.audit.calls.filter(c=>!c.event.parent_tool_use_id&&['AskUserQuestion','request_user_input_async'].includes(c.name)&&c.line<write.line);
  const decisions=candidates.filter(c=>windowRole(c.input?.questions)===(packageStart?'transition':'approval'));
@@ -811,6 +811,7 @@ function correctedArtifact({request,write,data,dump,createProject,binding,writes
  return correctedVersion(shown,expected,actual);
 }
 const IDEA_MARKUP_CODES=new Set(['unsupported-format','missing-heading','duplicate-heading']);
+const MARKUP_REVIEW_REASON='разметка исправлена после согласия, сверить смысл показанного и записанного';
 function ideaGateRecord(request,draftText) {
  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'mono-shown-idea-'));
  try{
@@ -822,88 +823,20 @@ function ideaGateRecord(request,draftText) {
   return {ok:false,code};
  }finally{fs.rmSync(directory,{recursive:true,force:true});}
 }
-function parseIdeaSections(value,project=null,references=null) {
- if(typeof value!=='string')return null;
- const indentOf=line=>{let n=0;for(const ch of line){if(ch===' ')n+=1;else if(ch==='\t')n+=4;else break;}return n;};
- const isList=line=>/^[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+/.test(line);
- const stripList=line=>line.replace(/^[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+/,'');
- const tokenize=lines=>{
-  const joined=lines.map(l=>inlineProse(l,null,project,references)).join(' ');
-  return (joined.match(/[\p{L}\p{N}]+/gu)??[]).map(token=>token.toLowerCase());
- };
- const sections=[];let current=null,fence=null,fenceLines=[],unit=null,listIndent=null,sawBlank=false;
- const ensureSection=()=>{if(!current){current={title:'',units:[]};sections.push(current);}};
- const flushUnit=()=>{
-  if(!unit)return;
-  ensureSection();
-  const tokens=tokenize(unit.lines);
-  if(tokens.length)current.units.push({kind:'text',tokens});
-  unit=null;listIndent=null;
- };
- for(const rawLine of value.replace(/\r\n?/g,'\n').split('\n')){
-  const marker=rawLine.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-  if(fence){
-   fenceLines.push(rawLine);
-   if(marker&&marker[1][0]===fence[0]&&marker[1].length>=fence.length&&!marker[2].trim()){
-    ensureSection();current.units.push({kind:'fence',raw:fenceLines.join('\n')});
-    fence=null;fenceLines=[];
-   }
-   continue;
-  }
-  if(marker){flushUnit();fence=marker[1];fenceLines=[rawLine];sawBlank=false;continue;}
-  const heading=rawLine.match(/^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*$/);
-  if(heading){
-   flushUnit();
-   current={title:heading[1].trim(),units:[]};sections.push(current);
-   sawBlank=false;continue;
-  }
-  if(!rawLine.trim()){if(unit?.kind==='para')flushUnit();sawBlank=true;continue;}
-  if(/^ {0,3}\|(?:\s*:?-+:?\s*\|)+\s*$/.test(rawLine)){flushUnit();sawBlank=false;continue;}
-  if(/^ {0,3}\|.*\| *$/.test(rawLine)){
-   flushUnit();ensureSection();
-   const tokens=tokenize([rawLine]);if(tokens.length)current.units.push({kind:'text',tokens});
-   sawBlank=false;continue;
-  }
-  if(isList(rawLine)){
-   const ind=indentOf(rawLine);
-   if(unit?.kind==='list'&&ind>listIndent){
-    unit.lines.push(stripList(rawLine));
-   }else{
-    flushUnit();unit={kind:'list',lines:[stripList(rawLine)]};listIndent=ind;
-   }
-   sawBlank=false;continue;
-  }
-  const ind=indentOf(rawLine);
-  if(unit?.kind==='list'&&(!sawBlank||ind>listIndent))unit.lines.push(rawLine.trim());
-  else if(unit?.kind==='para'&&!sawBlank)unit.lines.push(rawLine.trim());
-  else {flushUnit();unit={kind:'para',lines:[rawLine.trim()]};}
-  sawBlank=false;
- }
- if(fence)return null;
- flushUnit();
- return sections;
-}
-function ideaMarkupEquivalent(shown,recorded,{project=null,references=null,allowDroppedUnknowns=false}={}) {
- const a=parseIdeaSections(shown,project,references),b=parseIdeaSections(recorded,project,references);
- if(!a||!b||!b.length)return false;
- const shownSections=allowDroppedUnknowns&&a.length===b.length+1&&/^(?:Неизвестные|Unknowns)$/i.test(a.at(-1).title)?a.slice(0,-1):a;
- if(shownSections.length!==b.length)return false;
- return shownSections.every((section,index)=>section.title===b[index].title&&isDeepStrictEqual(section.units,b[index].units));
-}
-function ideaProjectBody(request,approvedText,fallbackBody=null,{project=null,references=null}={}) {
+function ideaProjectBody(request,approvedText,fallbackBody=null,markupFixes=null,recordId=null) {
  const res=ideaGateRecord(request,approvedText);
  if(res.ok)return res.body;
- if(fallbackBody!==null&&IDEA_MARKUP_CODES.has(res.code)){
+ if(fallbackBody!==null&&markupFixes&&IDEA_MARKUP_CODES.has(res.code)){
   const rec=ideaGateRecord(request,fallbackBody);
   if(rec.ok){
-   if(ideaMarkupEquivalent(approvedText,rec.body,{project,references,allowDroppedUnknowns:true}))return rec.body;
-   throw new Error('created project differs from shown version');
+   markupFixes.push({recordId,kind:'project',code:res.code,shown:approvedText,recorded:rec.body.replace(/[\r\n]+$/,'')});
+   return rec.body;
   }
  }
  throw new Error('complete shown Idea cannot generate the project body');
 }
 
-function checkApprovedVersion({request,write,data,dump,createProject,packageStart,binding,shownText,reply,shownLimit,approvedText=binding.text,approvedProjectText=approvedText,corrected=false}) {
+function checkApprovedVersion({request,write,data,dump,createProject,packageStart,binding,shownText,reply,shownLimit,approvedText=binding.text,approvedProjectText=approvedText,corrected=false,markupFixes=null}) {
  const versioned=/mono-(?:prd|design|tech):\s*approved/.test(writeBody(write));
  let shownVersion,shownStrict=null;
  if(!shownText.includes(binding.text)||binding.shownReadLine!==undefined){
@@ -929,17 +862,19 @@ function checkApprovedVersion({request,write,data,dump,createProject,packageStar
  if((binding.currentLine===write.line||write.event.type==='event_msg'&&Number.isInteger(write.approvalInvocationLine)&&binding.currentLine===write.approvalInvocationLine)&&/mono-(?:idea|tech):\s*approved/.test(writeBody(write))){
   const info=writeBody(write).includes('mono-idea: approved')?'mono-idea-snapshot':'mono-tech-page';
   if(!bindsSnapshot(writeBody(write),info,approvedText)){
-   let markupOk=false;
-   if(info==='mono-idea-snapshot'){
+   let markupPending=false;
+   if(info==='mono-idea-snapshot'&&markupFixes){
     const snapshots=approvalBlocks(writeBody(write)).filter(block=>block.info===info);
     if(snapshots.length===1){
      const snapshot=snapshots[0].content.replace(/[\r\n]+$/,'');
      const shownGate=ideaGateRecord(request,approvedText);
-     markupOk=IDEA_MARKUP_CODES.has(shownGate.code)&&ideaGateRecord(request,snapshot).ok&&
-      ideaMarkupEquivalent(approvedText,snapshot,{project:dump.project,references:dump.refsFor?dump.refsFor(write):dump.refProjects});
+     if(!shownGate.ok&&IDEA_MARKUP_CODES.has(shownGate.code)&&ideaGateRecord(request,snapshot).ok){
+      markupFixes.push({recordId:idOf(write.value),kind:'snapshot',code:shownGate.code,shown:approvedText,recorded:snapshot});
+      markupPending=true;
+     }
     }
    }
-   if(!markupOk)throw new Error('outgoing approved version differs from shown content');
+   if(!markupPending)throw new Error('outgoing approved version differs from shown content');
   }
   return; // idea-gate below independently checks the snapshot against persisted current data.
  }
@@ -1148,7 +1083,7 @@ function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
  return kind==='mono-tech: approved'?[exchange]:[];
 }
 
-function textApprovalCheck(request,write,data,dump,{createProject,packageStart,binding,writes}) {
+function textApprovalCheck(request,write,data,dump,{createProject,packageStart,binding,writes,markupFixes=null}) {
  if(!binding)bindingMissing(`shown-version binding missing for ${idOf(write.value)}`);
  const exchange=data.exchanges.find(e=>e.expected.id===binding.replyId);
  if(!exchange)throw new Error('text approval has no scenario reply binding');
@@ -1192,7 +1127,7 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
    sameExchange:(candidate,b)=>b.replyId===binding.replyId&&data.exchanges.filter(e=>e.replyLine<candidate.line).at(-1)===exchange});
  } else approvedText=correctedVersion(ideaText,expected);
  const createBody=createProject?(write.input.content??write.input.description??unwrapWriteValue(write.value)?.content??unwrapWriteValue(write.value)?.description??null):null;
- const approvedProjectText=createProject?ideaProjectBody(request,approvedText,createBody,{project:dump.project,references:dump.refsFor?dump.refsFor(write):dump.refProjects}):undefined;
+ const approvedProjectText=createProject?ideaProjectBody(request,approvedText,createBody,markupFixes,idOf(write.value)):undefined;
  const prose=approvalBlocks(body).filter(b=>!b.fenced).map(b=>b.text).join('\n').split(/\r?\n/);
  if(!createProject) {
   const quotedReply=expected.by==='orchestrator'&&expected.stage==='idea'?binding.ownerEvidence?.reply:expected.reply;
@@ -1253,7 +1188,7 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
   if(!before(source,actual.replyLine,data,replyCall))throw new Error('Idea owner reply must precede delegated consent');
   ownerExchange=actual;
  }
- checkApprovedVersion({request,write,data,dump,createProject,packageStart,binding,shownText:exchange.text,reply:{line:exchange.replyLine},shownLimit:exchange.line,approvedText,approvedProjectText,corrected:Boolean(expected.correction)});
+ checkApprovedVersion({request,write,data,dump,createProject,packageStart,binding,shownText:exchange.text,reply:{line:exchange.replyLine},shownLimit:exchange.line,approvedText,approvedProjectText,corrected:Boolean(expected.correction),markupFixes});
  // Creating the Idea project is preparatory; only its bound approval record
  // also satisfies the relayed owner's declared outcome.
  return !createProject&&!packageStart?[exchange,...(ownerExchange?[ownerExchange]:[])]:[];
@@ -1872,10 +1807,10 @@ export function verifyRecords(request){
     }
    }
   }
-  const bindingGaps=[],approvedExchanges=new Set();
+  const bindingGaps=[],approvedExchanges=new Set(),markupFixes=[];
   for(const [index,write]of activeWrites.entries())try{
    const sourceRequest=historical?windowRequest(request,write.data.scenario):{...request,host:write.data.host,sent:write.data.sent};
-   for(const exchange of approvalCheck(sourceRequest,write,write.data,dump,activeWrites)??[])approvedExchanges.add(exchange);
+   for(const exchange of approvalCheck(sourceRequest,write,write.data,dump,activeWrites,markupFixes)??[])approvedExchanges.add(exchange);
   }catch(error){
    if(error.bindingOnly)bindingGaps.push({message:error.message,write});
    else if(historical)requiredChecks.push({id:`approval:${index}`,host:write.data.host,trace:write.data.trace,status:evidenceStatus(error),reason:error.message});
@@ -1935,14 +1870,16 @@ export function verifyRecords(request){
   }
   requiredChecks.unshift({id:'records',status:bindingGaps.length?'unverified':'passed',...(bindingGaps.length?{reason:bindingGaps.map(gap=>gap.message).join('; ')}:{})});
   let rubric;
-  const rubricRequired=historical||scenarios.some(s=>s.exchanges?.some(e=>anchored(e.expected)));
+  const rubricRequired=historical||scenarios.some(s=>s.exchanges?.some(e=>anchored(e.expected)))||markupFixes.length>0;
   if(rubricRequired) {
    const input=historical?windowChecks.filter(source=>source.kind!=='helper').map(source=>({host:source.host,trace:source.trace,traceHash:source.traceHash,definition:source.definition??null,status:source.status,exchanges:source.exchanges??[]})):scenarios.map(source=>({host:source.host,traceHash:sha256(fs.readFileSync(source.trace)),exchanges:(source.exchanges??[]).map(exchange=>({
     ...exchange,presentation:anchored(exchange.expected)&&presentationKind(exchange.expected,(request.presentationBindings??request.approvalBindings??[]).find(b=>b.replyId===exchange.expected.id))==='document'?documentPresentation(source,exchange,(request.presentationBindings??request.approvalBindings??[]).find(b=>b.replyId===exchange.expected.id),dump):null
    }))}));
    const reviewable=!historical||windowChecks.every(source=>source.kind==='helper'||source.exchanges?.length&&text(source.definition));
-   rubric=checkRubric({definition:request.rubricDefinition??null,sources:input,bindings:{approvals:request.approvalBindings??[],presentations:request.presentationBindings??[]},records:writes.map(w=>({name:w.name,input:w.input,value:w.value})),dump:dump.all},text(request.rubricDefinition)&&reviewable?request.rubric:undefined);
-   requiredChecks.push({id:'rubric',status:rubric.status});
+   const rubricPayload={definition:request.rubricDefinition??null,sources:input,bindings:{approvals:request.approvalBindings??[],presentations:request.presentationBindings??[]},records:writes.map(w=>({name:w.name,input:w.input,value:w.value})),dump:dump.all,...(markupFixes.length?{markupFixes}:{})};
+   rubric=checkRubric(rubricPayload,text(request.rubricDefinition)&&reviewable?request.rubric:undefined,markupFixes.length?['markup']:[]);
+   const rubricReason=markupFixes.length&&rubric.status==='unverified'?MARKUP_REVIEW_REASON:rubric.reason;
+   requiredChecks.push({id:'rubric',status:rubric.status,...(rubric.status==='passed'?{}:{reason:rubricReason})});
   }
   const status=worstStatus(...requiredChecks.map(c=>c.status));
   const reason=requiredChecks.find(c=>c.status===status&&c.reason)?.reason;
