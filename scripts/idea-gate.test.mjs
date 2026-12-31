@@ -993,3 +993,42 @@ test('MONO-1441: custom four-key ideaGate.headings defaults scope headings to pr
     }
   }
 }));
+
+test('MONO-1452: checkIdea accepts both short lead (with questions) and legacy lead with "nothing is needed from the owner"', () => {
+  const five = '## Что\n\nОписание\n\n## Зачем\n\nПроблема\n\n## Образ результата\n\nРезультат\n\n## Что входит\n\n* Одно\n\n## Что не входит\n\n* Другое\n';
+  const fp = ideaFingerprint(five, 'ru');
+  const buildComment = lead => [
+    lead,
+    '',
+    'Решение владельца: утверждено.',
+    'Ведёт оркестратор.',
+    '**До начала работы выясню:** нужен ли экспорт. От этого зависит объём.',
+    '',
+    '```mono-idea-snapshot',
+    five.trimEnd(),
+    '```',
+    '',
+    '>>> **Для агента**',
+    '```text',
+    `mono-idea: approved project=${projectId} sha256=${fp} consent=start`,
+    '```',
+    '>>>',
+  ].join('\n');
+
+  for (const [id, lead] of [
+    ['c-new', 'Описание идеи утверждено и записано в проект.'],
+    ['c-legacy', 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.'],
+  ]) {
+    const body = buildComment(lead);
+    const comment = { id, createdAt: '2026-12-31T01:00:00Z', body };
+    const project = { id: projectId, createdAt: '2026-12-31T00:00:00Z', status: 'Discovery', body: five, language: 'ru' };
+    const fresh = expectCode({ mode: 'fresh', since: '2026-10-18', project, records: { complete: true, comments: [comment] } }, 'pass');
+    assert.equal(fresh.fingerprint, fp);
+    const approved = expectCode({
+      mode: 'approved', since: '2026-10-18', project,
+      records: { complete: true, comments: [comment] },
+      approval: { commentId: id, createdAt: comment.createdAt, bodySha256: hash(body), body },
+    }, 'pass');
+    assert.equal(approved.recordId, id);
+  }
+});

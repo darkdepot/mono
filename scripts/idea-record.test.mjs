@@ -96,7 +96,7 @@ for (const host of ['claude-code', 'codex']) {
     const s = setup(root, host);
     assert.equal((s.body.match(/^## /gm) ?? []).length, 3);
     assert.ok(s.comment.includes(s.draft));
-    assert.ok(s.comment.startsWith('Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\nРешение владельца: '));
+    assert.ok(s.comment.startsWith('Описание идеи утверждено и записано в проект.\n\nРешение владельца: '));
     assert.ok(s.comment.includes(`\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n\`\`\`text\nmono-idea: approved project=${projectId} sha256=`));
     assert.ok(s.comment.endsWith('\n```\n>>>'));
     assert.ok(!s.comment.includes('## Заметки'));
@@ -223,7 +223,7 @@ for (const host of ['claude-code', 'codex']) {
     for (const n of [2, 3]) for (const suffix of ['.json', '.request.json']) fs.unlinkSync(path.join(root, `dump/comments-${n}${suffix}`));
     verify(s.verify, 'pass');
     assert.match(s.body, /^## What\n/);
-    assert.ok(s.comment.startsWith('The idea description is approved and recorded in the project. Nothing is needed from the owner.\n\n'));
+    assert.ok(s.comment.startsWith('The idea description is approved and recorded in the project.\n\n'));
     // An unrelated later record with another fingerprint never stands in for the expected one;
     // prose-only edits outside the machine block keep passing.
     single.comments[1].body = noNotes;
@@ -805,7 +805,7 @@ test('MONO-558: the record starts with the human sentence and owner lines, the m
   assert.equal(run.status, 0, run.stdout + run.stderr);
   const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8'), fingerprint = ideaFingerprint(ideaDraft);
   const fence = comment.match(/^(`{3,})mono-idea-snapshot$/m)[1];
-  assert.equal(comment, 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\n' + owner.trimEnd() +
+  assert.equal(comment, 'Описание идеи утверждено и записано в проект.\n\n' + owner.trimEnd() +
     `\n\n${fence}mono-idea-snapshot\n${ideaDraft}\n${fence}\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n` +
     `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fingerprint} consent=start\n\`\`\`\n>>>`);
   const project = { id: projectId, createdAt: '2026-10-17T00:00:00Z', status: 'Idea', language: 'ru', body: fs.readFileSync(path.join(out, 'body.md'), 'utf8') };
@@ -821,7 +821,7 @@ test('MONO-558: the record starts with the human sentence and owner lines, the m
   const bare = spawnSync(process.execPath, ['scripts/idea-gate.mjs', ...args, '--out', path.join(root, 'bare')], { encoding: 'utf8' });
   assert.equal(bare.status, 0, bare.stdout + bare.stderr);
   const bareComment = fs.readFileSync(path.join(root, 'bare/comment.md'), 'utf8');
-  assert.ok(bareComment.startsWith(`Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\n${fence}mono-idea-snapshot\n`));
+  assert.ok(bareComment.startsWith(`Описание идеи утверждено и записано в проект.\n\n${fence}mono-idea-snapshot\n`));
   assert.equal(checkIdea({ mode: 'fresh', project, records: records(bareComment) }).code, 'pass');
   for (const [i, bad] of ['', 'Поправка: только поправка\n', 'Решение владельца:\n', 'Решение владельца: да\nРешение владельца: ещё\n',
     'Решение владельца: да\n```text\nx\n```\n', 'Решение владельца: да\n>>>\n', 'Решение владельца: да\nmono-idea: approved\n',
@@ -1108,5 +1108,154 @@ test('MONO-1441: record and verify support 5-section drafts without unknowns, si
     write(customDump, 'comments-1.request.json', {});
     write(customDump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c2', createdAt: '2026-12-31T01:00:00Z', body: fs.readFileSync(path.join(customOut, 'comment.md'), 'utf8') }] }] });
     verify(['verify', '--project', projectId, '--dump', customDump, '--expect', path.join(customOut, 'comment.md'), '--config', customCfg], 'pass');
+  }
+}));
+
+test('MONO-1452: record omits "nothing is needed from the owner" from the lead when decision has questions, and legacy records keep passing', () => sandbox(root => {
+  const cases = [
+    ['Russian', 'ru', '## Что\n\nСуть\n\n## Зачем\n\nПричина\n\n## Образ результата\n\nИтог\n\n## Что входит\n\n* Входит\n\n## Что не входит\n\n* Не входит',
+      '## Неизвестные',
+      'Описание идеи утверждено и записано в проект.',
+      'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.',
+      [
+        'Решение владельца: утверждено.\nВедёт оркестратор.\n**До начала работы выясню:** когда обновятся машины. От этого зависит день запуска.\n',
+        'Решение владельца: утверждено.\nВедёт владелец.\nДо начала работы выясню: нужен ли экспорт. От этого зависит объём.\n',
+        'Решение владельца: утверждено.\nВедёт владелец.\nКакой предел выбрать для первого запуска?\n',
+        'Решение владельца: утверждено.\nВедёт владелец.\nИспользовать https://example.org/manual?\n',
+      ],
+      [
+        'Решение владельца: утверждено.\nВедёт оркестратор.\n',
+        'Решение владельца: на вопрос «Нужен экспорт?» ответил отказом.\nВедёт оркестратор.\n',
+        'Решение владельца: утверждено.\nПоправка: проверить a?.b.\nВедёт оркестратор.\n',
+        'Решение владельца: утверждено.\nВедёт оркестратор. Проверить a?.b.\n',
+        'Решение владельца: утверждено.\nВедёт оркестратор.\n**До начала работы выясню:**   \n',
+        'Решение владельца: утверждено по заметке https://example.test/doc?v=1.\nВедёт оркестратор.\n',
+      ]],
+    ['English', 'en', '## What\n\nCore\n\n## Why\n\nReason\n\n## Target outcome\n\nOutcome\n\n## In scope\n\n* Included\n\n## Out of scope\n\n* Excluded',
+      '## Unknowns',
+      'The idea description is approved and recorded in the project.',
+      'The idea description is approved and recorded in the project. Nothing is needed from the owner.',
+      [
+        'Решение владельца: approved.\nВедёт оркестратор.\n**Before starting I\'ll clarify:** rollout timing. This determines the launch window.\n',
+        'Решение владельца: approved.\nВедёт владелец.\n**Questions for the owner:** confirm the limit.\n',
+        'Решение владельца: approved.\nВедёт владелец.\nUse https://example.org/manual?\n',
+        'Решение владельца: approved.\nВедёт владелец.\nWhich limit should apply first?\n',
+      ],
+      [
+        'Решение владельца: approved.\nВедёт оркестратор.\n',
+        'Решение владельца: declined the "Need export?" question.\nВедёт оркестратор.\n',
+        'Решение владельца: approved.\nВедёт оркестратор.\n**Questions:**   \n',
+      ]],
+  ];
+
+  for (const [linear, lang, draftText, unknownsHeading, shortLead, plainLead, withQuestions, withoutQuestions] of cases) {
+    const sub = path.join(root, lang);
+    const cfg = write(sub, 'config.json', { languages: { linear } });
+    const draftFile = write(sub, 'draft.md', draftText);
+
+    for (const [i, dec] of withQuestions.entries()) {
+      const out = path.join(sub, `q-${i}`);
+      const rec = cli(['record', '--draft', draftFile, '--project', projectId, '--decision', write(sub, `q-${i}.md`, dec), '--config', cfg, '--out', out]);
+      assert.equal(rec.status, 0, `${lang}/q-${i}: ${rec.stdout}${rec.stderr}`);
+      const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+      assert.equal(comment.split('\n')[0], shortLead, `${lang}/q-${i}`);
+
+      if (i === 0) {
+        const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
+        const legacyComment = comment.replace(shortLead, plainLead);
+        assert.notEqual(legacyComment, comment);
+        const dump = path.join(sub, 'dump-legacy');
+        write(dump, 'project.json', { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content: body, trashed: false }] });
+        write(dump, 'comments-1.request.json', {});
+        write(dump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c-old', createdAt: '2026-12-31T01:00:00Z', body: legacyComment }] }] });
+        verify(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg], 'pass');
+        verify(['verify', '--project', projectId, '--dump', dump, '--expect', write(sub, 'legacy-expect.md', legacyComment), '--config', cfg], 'pass');
+        const chk = cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]);
+        assert.equal(chk.status, 0, `${lang}/legacy-check: ${chk.stdout}${chk.stderr}`);
+        assert.match(chk.stdout, /^idea-gate: pass: pass /);
+      }
+    }
+
+    for (const [i, dec] of withoutQuestions.entries()) {
+      const out = path.join(sub, `plain-${i}`);
+      const rec = cli(['record', '--draft', draftFile, '--project', projectId, '--decision', write(sub, `plain-${i}.md`, dec), '--config', cfg, '--out', out]);
+      assert.equal(rec.status, 0, `${lang}/plain-${i}: ${rec.stdout}${rec.stderr}`);
+      const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+      assert.equal(comment.split('\n')[0], plainLead, `${lang}/plain-${i}`);
+    }
+
+    // Legacy draft with non-empty Unknowns section omits the phrase even without questions in decision.md;
+    // empty Unknowns section keeps it.
+    const plainDec = write(sub, 'plain-dec.md', withoutQuestions[0]);
+    const legacyWithUnknowns = write(sub, 'legacy-u.md', `${draftText}\n\n${unknownsHeading}\n\n1. Open item\n`);
+    const outLegacyU = path.join(sub, 'out-legacy-u');
+    const recLegacyU = cli(['record', '--draft', legacyWithUnknowns, '--project', projectId, '--decision', plainDec, '--config', cfg, '--out', outLegacyU]);
+    assert.equal(recLegacyU.status, 0, `${lang}/legacy-u: ${recLegacyU.stdout}${recLegacyU.stderr}`);
+    assert.equal(fs.readFileSync(path.join(outLegacyU, 'comment.md'), 'utf8').split('\n')[0], shortLead, `${lang}/legacy-u`);
+
+    const legacyEmptyUnknowns = write(sub, 'legacy-empty-u.md', `${draftText}\n\n${unknownsHeading}\n\n   \n`);
+    const outLegacyEmpty = path.join(sub, 'out-legacy-empty');
+    const recLegacyEmpty = cli(['record', '--draft', legacyEmptyUnknowns, '--project', projectId, '--decision', plainDec, '--config', cfg, '--out', outLegacyEmpty]);
+    assert.equal(recLegacyEmpty.status, 0, `${lang}/legacy-empty: ${recLegacyEmpty.stdout}${recLegacyEmpty.stderr}`);
+    assert.equal(fs.readFileSync(path.join(outLegacyEmpty, 'comment.md'), 'utf8').split('\n')[0], plainLead, `${lang}/legacy-empty`);
+  }
+}));
+
+test('MONO-1444: record, verify and check accept both new 5-section product briefs and legacy briefs in one save', () => sandbox(root => {
+  const draftText = '## Что\n\nОбщий чек-лист снаряжения для выезда.\n\n## Зачем\n\nСписок теряется в чате.\n\n## Образ результата\n\nОткрыл ссылку и отметил свои вещи.\n\n## Что входит\n\n* Список вещей с закреплением по имени\n\n## Что не входит\n\n* Учёт расходов';
+  const cfg = write(root, 'config.json', { languages: { linear: 'Russian' } });
+  const draftFile = write(root, 'draft.md', draftText);
+  const decision = write(root, 'decision.md', 'Решение владельца: утверждаю.\nВедёт оркестратор.\n');
+  const briefs = [
+    ['new-5-section-partial', [
+      '## Контекст и примеры',
+      'На выезде список снаряжения потерялся в чате.',
+      '',
+      '## Позиция владельца и ориентиры',
+      'Простая страница по ссылке без паролей.',
+      '',
+      '## Риски и скользкие места',
+      'Два участника могут одновременно отметить одну вещь.',
+    ].join('\n')],
+    ['legacy-sections', [
+      '## Суть сейчас',
+      'Общий список снаряжения.',
+      '',
+      '## Как это видит владелец',
+      '05.11.2026, Idea: без паролей.',
+      '',
+      '## Решения и повороты',
+      '05.11.2026, Idea: выбрали простую ссылку, https://linear.app/monotest/project/demo#comment-11111111-1111-4111-8111-111111111111',
+      '',
+      '## Что знаем',
+      '05.11.2026, Idea: карточка выезда уже есть.',
+      '',
+      '## Отброшено',
+      '05.11.2026, Idea: личный кабинет не берём.',
+    ].join('\n')],
+  ];
+
+  for (const [label, briefBody] of briefs) {
+    const sub = path.join(root, label);
+    const out = path.join(sub, 'out');
+    const stored = `${briefBody}\n\n${briefMarker}`;
+    const projRead = write(sub, 'project-read.json', { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content: draftText, trashed: false }] });
+    const briefRead = write(sub, 'brief-read.json', { entities: [{ id: '22222222-2222-4222-8222-222222222222', entityName: 'Document', title: 'Бриф: Выезды', body: stored, url: briefUrl, workspaceLevel: false, parent: { type: 'Project', id: projectId }, trashed: false }] });
+    const rec = cli(['record', '--draft', draftFile, '--project', projectId, '--brief', briefUrl,
+      '--brief-draft', write(sub, 'brief.md', briefBody), '--brief-read', briefRead, '--project-read', projRead,
+      '--decision', decision, '--config', cfg, '--out', out]);
+    assert.equal(rec.status, 0, `${label}: ${rec.stdout}${rec.stderr}`);
+    const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
+    const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+    assert.ok(comment.includes(`\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n`), label);
+
+    const dump = path.join(sub, 'dump');
+    write(dump, 'project.json', { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content: body, trashed: false }] });
+    write(dump, 'comments-1.request.json', {});
+    write(dump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: `c-${label}`, createdAt: '2026-12-31T01:00:00Z', body: comment }] }] });
+    verify(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg], 'pass');
+    const chk = cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]);
+    assert.equal(chk.status, 0, `${label}/check: ${chk.stdout}${chk.stderr}`);
+    assert.match(chk.stdout, /^idea-gate: pass: pass /);
   }
 }));

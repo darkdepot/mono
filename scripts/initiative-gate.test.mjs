@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { dispatchIdea } from './orchestrator/command-state.mjs';
 
 const samples = new URL('./fixtures/initiative-gate/', import.meta.url);
 const hash = text => createHash('sha256').update(text).digest('hex');
@@ -306,4 +307,270 @@ test('regression(astra-r7 #3): initiative hash command unwraps RetrieveEntities 
     assert.notEqual(r.status, 0, `${name} must fail`);
     assert.match(r.stderr, /bad-record/);
   }
+});
+
+test('MONO-1446: single owner approval covers bet and map together across Planned->Active transitions and Заведён updates', () => fixture(({ change, check }) => {
+  const mapDecision = [
+    '## Карта проектов',
+    '',
+    '* К1. Общий график смен на неделю',
+    '  Ценность: сотрудники видят смены и отмечают замены в одном месте.',
+    '  Входит: просмотр недели, отметка замены.',
+    '  Не входит: автоподбор и расчёт часов.',
+    '  Проверяет: открывают ли расписание вместо чата; при провале останавливаемся.',
+    '  Зависимости: нет',
+    '  Приоритет: High',
+    '* К2. Шаблоны повторяющихся смен',
+    '  Ценность: менеджер собирает неделю за минуту.',
+    '  Зависимости: К1',
+    '  Приоритет: Medium',
+  ].join('\n');
+  change('decision.json', d => { d.content = mapDecision; });
+  change('comments-1.json', p => {
+    const body = p.comments[0].body.replace(/decision-sha256=[a-f0-9]{64}/, `decision-sha256=${hash(mapDecision)}`);
+    const fenceEnd = body.indexOf('\n```', 4) + 4;
+    p.comments[0].body = 'Инициатива и карта утверждены, ведёт оркестратор, стартует К1.\n\n' +
+      'Решение владельца: утвердил ставку и карту одним согласием.\n' +
+      'Условия перехода: к К2 после подтверждения привычки в К1; при провале остановка.\n\n' +
+      '>>> **Для агента**\n' + body.slice(0, fenceEnd) + '\n>>>';
+  });
+  for (const status of ['Proposed', 'Planned', 'Active', 'Completed']) {
+    change('initiative.json', d => { d.status = status; });
+    check('pass');
+  }
+  change('decision.json', d => {
+    d.content = d.content.replace('  Приоритет: High', '  Приоритет: High\n  Заведён: P-DEMO-1');
+  });
+  check('pass');
+  change('decision.json', d => {
+    d.content = d.content.replace('  Не входит: автоподбор и расчёт часов.', '  Не входит: только автоподбор.');
+  });
+  check('stale-decision');
+}));
+
+test('MONO-1446: legacy two-consent initiatives remain valid when the newer map approval matches current bodies', () => fixture(({ change, check }) => {
+  change('comments-1.json', p => {
+    const first = structuredClone(p.comments[0]);
+    first.id = 'legacy-first-brief-only';
+    first.createdAt = '2026-10-20T00:00:00Z';
+    first.updatedAt = '2026-10-20T00:00:00Z';
+    first.body = first.body.replace(/decision-sha256=[a-f0-9]{64}/, `decision-sha256=${hash('## План\n\nБез карты.')}`);
+    p.comments.push(first);
+  });
+  assert.equal(check('pass').recordId, 'c6879994-01d9-45f1-891d-08f17eeea6ee');
+}));
+
+test('MONO-1446: K1 from map passes record/verify/fresh, blocks start under consent=defer, and K2 auto-transition passes with honest decision', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1446-k1-k2-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (rel, val) => {
+    const full = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, typeof val === 'string' ? val : JSON.stringify(val, null, 2));
+    return full;
+  };
+  const cli = args => spawnSync(process.execPath, ['scripts/idea-gate.mjs', ...args], { encoding: 'utf8' });
+  const cfgPath = write('config.json', { projectName: 'Demo Shifts', languages: { linear: 'Russian' } });
+  const cfgObj = { languages: { linear: 'Russian' } };
+  const initApprovalUrl = 'https://linear.app/demo/initiative/shifts#comment-55555555-5555-4555-8555-555555555555';
+
+  // Raw map item is rejected by record --draft (why K1 unpacks shown meaning into 5 sections).
+  const rawRes = cli(['record', '--draft', write('raw.md', '* К1. График смен\n  Ценность: общий график.\n'), '--config', cfgPath, '--out', path.join(dir, 'raw-out')]);
+  assert.equal(rawRes.status, 1);
+  assert.equal(JSON.parse(rawRes.stdout.trim().split('\n')[1]).code, 'unsupported-format');
+
+  const runProject = (prefix, { projectId, key, name, draft, decision, consent, commentId, issueKey }) => {
+    const draftFile = write(`${prefix}/approved.md`, draft);
+    const pre = cli(['record', '--draft', draftFile, '--config', cfgPath, '--out', path.join(dir, `${prefix}/out`)]);
+    assert.equal(pre.status, 0, pre.stdout + pre.stderr);
+    const body = fs.readFileSync(path.join(dir, `${prefix}/out/body.md`), 'utf8');
+    const project = {
+      id: projectId, entityName: 'Project', identifier: key, name, content: body,
+      status: { name: 'Idea' }, createdAt: '2026-12-31T10:05:00.000Z',
+      url: `https://linear.app/demo/project/${prefix}`, teams: [{ id: 't1', key: 'DEMO' }], trashed: false,
+    };
+    const rec = cli([
+      'record', '--project', projectId, '--draft', draftFile,
+      '--project-read', write(`${prefix}/project-read.json`, { entities: [project] }),
+      '--decision', write(`${prefix}/decision.md`, decision),
+      '--consent', consent, '--config', cfgPath, '--out', path.join(dir, `${prefix}/out`),
+    ]);
+    assert.equal(rec.status, 0, rec.stdout + rec.stderr);
+    const commentFile = path.join(dir, `${prefix}/out/comment.md`);
+    const commentBody = fs.readFileSync(commentFile, 'utf8');
+    write(`${prefix}/dump/project.json`, { entities: [project] });
+    write(`${prefix}/dump/comments-1.json`, {
+      entities: [{
+        id: projectId, entityName: 'Project', identifier: key, url: project.url, teams: project.teams, trashed: false,
+        comments: { page: { offset: 0, count: 1, totalCount: 1, hasMore: false }, items: [{ id: commentId, createdAt: '2026-12-31T10:06:00.000Z', body: commentBody }] },
+      }],
+    });
+    write(`${prefix}/dump/comments-1.request.json`, { offset: 0 });
+    const ver = cli(['verify', '--project', projectId, '--dump', path.join(dir, `${prefix}/dump`), '--expect', commentFile, '--config', cfgPath]);
+    assert.equal(ver.status, 0, ver.stdout + ver.stderr);
+    const fresh = cli(['check', '--mode', 'fresh', '--dump', path.join(dir, `${prefix}/dump`), '--config', cfgPath]);
+    assert.equal(fresh.status, 0, fresh.stdout + fresh.stderr);
+    assert.match(fresh.stdout, /^idea-gate: pass: pass /);
+    const snap = path.join(dir, `${prefix}/snap`);
+    const commentObj = { id: commentId, createdAt: '2026-12-31T10:06:00.000Z', body: commentBody };
+    write(`${prefix}/snap/idea/project.json`, { id: projectId, createdAt: project.createdAt, status: 'Ready', body, language: 'ru' });
+    write(`${prefix}/snap/idea/idea-records.json`, { complete: true, comments: [commentObj] });
+    write(`${prefix}/snap/approval.md`, commentBody);
+    write(`${prefix}/snap/approval.json`, { commentId, createdAt: commentObj.createdAt, bodySha256: hash(commentBody) });
+    write(`${prefix}/snap/issue-context.json`, { issueId: `iss-${issueKey}`, issueKey, projectId, blockedBy: [] });
+    return { snap, commentBody };
+  };
+
+  const k1Draft = [
+    '## Что', 'Сотрудники видят общий график смен на неделю и отмечают замены в одном месте.', '',
+    '## Зачем', 'График ведут в чате, сотрудники пропускают замены и путают время выхода.', '',
+    '## Образ результата', 'Сотрудник открывает неделю, отмечает замену и менеджер получает уведомление.', '',
+    '## Что входит', '- Просмотр недели и отметка замены', '- Уведомление менеджеру', '',
+    '## Что не входит', '- Автоподбор смен и учёт зарплаты',
+  ].join('\n');
+
+  // 1. K1 under orchestrator-led one-consent -> passes record/verify/fresh and dispatches.
+  const k1Orch = runProject('k1-orch', {
+    projectId: '33333333-3333-4333-8333-333333333333', key: 'P-DEMO-1', name: 'Общий график смен на неделю',
+    draft: k1Draft, consent: 'start', commentId: 'c-k1-orch', issueKey: 'DEMO-1',
+    decision: `Решение владельца: утвердил ставку, карту и К1 общим согласием на инициативу ([Единое расписание смен](${initApprovalUrl})).\nВедёт оркестратор.\n`,
+  });
+  assert.equal(dispatchIdea(k1Orch.snap, cfgObj, 'DEMO-1').ok, true);
+
+  // 2. K1 under owner-led consent=defer -> passes record/verify/fresh, but start is refused with start-deferred.
+  const k1Owner = runProject('k1-owner', {
+    projectId: '33333333-3333-4333-8333-333333333333', key: 'P-DEMO-1', name: 'Общий график смен на неделю',
+    draft: k1Draft, consent: 'defer', commentId: 'c-k1-owner', issueKey: 'DEMO-1',
+    decision: `Решение владельца: утвердил ставку, карту и К1 общим согласием на инициативу ([Единое расписание смен](${initApprovalUrl})); ведёт владелец.\nВедёт владелец.\n`,
+  });
+  assert.throws(() => dispatchIdea(k1Owner.snap, cfgObj, 'DEMO-1'), /idea-gate: fail: start-deferred/);
+
+  // 3. K2 auto-transition after K1 facts confirm transition conditions -> honest record passes and dispatches.
+  const k2Draft = [
+    '## Что', 'Менеджер сохраняет шаблон недели и заполняет новую неделю в одно действие.', '',
+    '## Зачем', 'По фактам К1 78% замен идут через расписание, но менеджер всё ещё заполняет смены вручную.', '',
+    '## Образ результата', 'Менеджер применяет шаблон к пустой неделе и получает готовый график.', '',
+    '## Что входит', '- Сохранение недели как шаблона и применение к пустой неделе', '',
+    '## Что не входит', '- Напоминания (К3) и автоподбор смен',
+  ].join('\n');
+  const k2 = runProject('k2-auto', {
+    projectId: '44444444-4444-4444-8444-444444444444', key: 'P-DEMO-2', name: 'Шаблоны повторяющихся смен',
+    draft: k2Draft, consent: 'start', commentId: 'c-k2-orch', issueKey: 'DEMO-2',
+    decision: `Решение владельца: по согласию на инициативу ([Единое расписание смен](${initApprovalUrl})) с ведущим оркестратором и условиями перехода; подтверждено фактами К1 (78% замен за две недели через расписание); описание К2 владельцу отдельно не показывалось.\nВедёт оркестратор.\n`,
+  });
+  assert.match(k2.commentBody, /описание К2 владельцу отдельно не показывалось/);
+  assert.equal(dispatchIdea(k2.snap, cfgObj, 'DEMO-2').ok, true);
+});
+
+test('MONO-1446 r2: existing K1 leader switch uses mono-idea defer/resume, and replaced K2 is found in both new and legacy brief sections', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1446-r2-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (rel, val) => {
+    const full = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, typeof val === 'string' ? val : JSON.stringify(val, null, 2));
+    return full;
+  };
+  const cli = args => spawnSync(process.execPath, ['scripts/idea-gate.mjs', ...args], { encoding: 'utf8' });
+  const cfgPath = write('config.json', { projectName: 'Demo Shifts', languages: { linear: 'Russian' } });
+  const cfgObj = { languages: { linear: 'Russian' } };
+  const initUrl = 'https://linear.app/demo/initiative/shifts';
+  const k1Id = '33333333-3333-4333-8333-333333333333';
+  const k2NewId = '44444444-4444-4444-8444-444444444444';
+  const k2OldId = '55555555-5555-4555-8555-555555555555';
+
+  const makeK1Snap = (name, consent, extraComments = []) => {
+    const draft = [
+      '## Что', 'Общий график смен на неделю.', '',
+      '## Зачем', 'В чате теряются замены.', '',
+      '## Образ результата', 'Сотрудник отмечает замену в графике.', '',
+      '## Что входит', '- Просмотр недели и отметка замены', '',
+      '## Что не входит', '- Автоподбор смен',
+    ].join('\n');
+    const draftFile = write(`${name}/approved.md`, draft);
+    assert.equal(cli(['record', '--draft', draftFile, '--config', cfgPath, '--out', path.join(dir, `${name}/out`)]).status, 0);
+    const body = fs.readFileSync(path.join(dir, `${name}/out/body.md`), 'utf8');
+    const proj = { id: k1Id, entityName: 'Project', identifier: 'P-DEMO-1', name: 'График смен', content: body, status: { name: 'Idea' }, createdAt: '2026-12-31T10:00:00.000Z', url: 'https://linear.app/demo/project/k1', teams: [{ id: 't1', key: 'DEMO' }], trashed: false };
+    assert.equal(cli([
+      'record', '--project', k1Id, '--draft', draftFile,
+      '--project-read', write(`${name}/proj-read.json`, { entities: [proj] }),
+      '--decision', write(`${name}/dec.md`, `Решение владельца: старое согласие проекта.\n${consent === 'start' ? 'Ведёт оркестратор.' : 'Ведёт владелец.'}\n`),
+      '--consent', consent, '--config', cfgPath, '--out', path.join(dir, `${name}/out`),
+    ]).status, 0);
+    const ideaBody = fs.readFileSync(path.join(dir, `${name}/out/comment.md`), 'utf8');
+    const ideaComment = { id: `idea-${name}`, createdAt: '2026-12-31T10:01:00.000Z', body: ideaBody };
+    const snap = path.join(dir, `${name}/snap`);
+    write(`${name}/snap/idea/project.json`, { id: k1Id, createdAt: proj.createdAt, status: 'Ready', body, language: 'ru' });
+    write(`${name}/snap/idea/idea-records.json`, { complete: true, comments: [ideaComment, ...extraComments] });
+    write(`${name}/snap/approval.md`, ideaBody);
+    write(`${name}/snap/approval.json`, { commentId: ideaComment.id, createdAt: ideaComment.createdAt, bodySha256: hash(ideaBody) });
+    write(`${name}/snap/issue-context.json`, { issueId: 'iss-1', issueKey: 'DEMO-1', projectId: k1Id, blockedBy: [] });
+    return snap;
+  };
+
+  // Case 1a: existing K1 with consent=start -> allowed before switch, blocked after mono-idea: defer.
+  assert.equal(dispatchIdea(makeK1Snap('k1-start-before', 'start'), cfgObj, 'DEMO-1').ok, true);
+  const deferComment = {
+    id: 'switch-defer', createdAt: '2026-12-31T10:05:00.000Z',
+    body: `Решение владельца: при утверждении инициативы выбрал режим «Ведёт владелец.».\nВедёт владелец.\n\n>>> **Для агента**\n\`\`\`text\nmono-idea: defer project=${k1Id} idea=idea-k1-start-after by=owner\n\`\`\`\n>>>`,
+  };
+  assert.throws(() => dispatchIdea(makeK1Snap('k1-start-after', 'start', [deferComment]), cfgObj, 'DEMO-1'), /idea-gate: fail: start-deferred/);
+
+  // Case 1b: existing K1 with consent=defer -> blocked before switch, allowed after mono-idea: resume.
+  assert.throws(() => dispatchIdea(makeK1Snap('k1-defer-before', 'defer'), cfgObj, 'DEMO-1'), /idea-gate: fail: start-deferred/);
+  const resumeComment = {
+    id: 'switch-resume', createdAt: '2026-12-31T10:05:00.000Z',
+    body: `Решение владельца: при утверждении инициативы передал ведение оркестратору.\nВедёт оркестратор.\n\n>>> **Для агента**\n\`\`\`text\nmono-idea: resume project=${k1Id} idea=idea-k1-defer-after by=owner\n\`\`\`\n>>>`,
+  };
+  assert.equal(dispatchIdea(makeK1Snap('k1-defer-after', 'defer', [resumeComment]), cfgObj, 'DEMO-1').ok, true);
+
+  // Case 2: K2 with replaced 5-section body and no «Заведён» in Decision is found in both new and legacy Brief sections.
+  const k2Draft = [
+    '## Что', 'Шаблоны повторяющихся смен.', '',
+    '## Зачем', 'Менеджер заполняет неделю вручную.', '',
+    '## Образ результата', 'Неделя заполняется шаблоном в одно действие.', '',
+    '## Что входит', '- Сохранение и применение шаблона недели', '',
+    '## Что не входит', '- Напоминания (К3)',
+  ].join('\n');
+  const k2DraftFile = write('k2/approved.md', k2Draft);
+  const k2NewBriefText = [
+    '## Выбранная рамка и что отбросили',
+    'Автопереход по фактам К1; прежнее двухстрочное тело сохранено ниже.',
+    '```text',
+    `[Единое расписание смен](${initUrl}) — К2: менеджер собирает неделю за минуту.`,
+    'Зависит от: P-DEMO-1',
+    '```',
+  ].join('\n');
+  const k2NewBriefBody = `${k2NewBriefText}\n\n\`\`\`mono-brief\n${JSON.stringify({ project: k2NewId })}\n\`\`\``;
+  const k2OldBriefBody = [
+    '## Отброшено',
+    '```text',
+    `[Единое расписание смен](${initUrl}) — К2: менеджер собирает неделю за минуту.`,
+    'Зависит от: P-DEMO-1',
+    '```',
+    '',
+    '```mono-brief',
+    JSON.stringify({ project: k2OldId }),
+    '```',
+  ].join('\n');
+  const k2NewProj = { id: k2NewId, entityName: 'Project', identifier: 'P-DEMO-2', name: 'Шаблоны смен', content: k2Draft, status: { name: 'Idea' }, createdAt: '2026-12-31T10:10:00.000Z', url: 'https://linear.app/demo/project/k2-new', teams: [{ id: 't1', key: 'DEMO' }], trashed: false };
+  const briefUrl = 'https://linear.app/demo/document/brief-k2-new';
+  const k2Rec = cli([
+    'record', '--project', k2NewId, '--draft', k2DraftFile,
+    '--brief', briefUrl, '--brief-draft', write('k2/brief.md', k2NewBriefText),
+    '--brief-read', write('k2/brief-read.json', { entities: [{ id: 'doc-k2-new', entityName: 'Document', title: 'Бриф: Шаблоны смен', url: briefUrl, body: k2NewBriefBody, parent: { type: 'Project', id: k2NewId }, workspaceLevel: false, trashed: false }] }),
+    '--project-read', write('k2/proj-read.json', { entities: [k2NewProj] }),
+    '--decision', write('k2/dec.md', `Решение владельца: по согласию на инициативу ([Единое расписание смен](${initUrl}#comment-1)) с ведущим оркестратором и условиями перехода; описание К2 отдельно не показывалось.\nВедёт оркестратор.\n`),
+    '--consent', 'start', '--config', cfgPath, '--out', path.join(dir, 'k2/out'),
+  ]);
+  assert.equal(k2Rec.status, 0, k2Rec.stdout + k2Rec.stderr);
+
+  const findMapItem = (projects, itemKey, url) => projects.filter(p => {
+    const inBody = p.content.includes(url) && p.content.includes(itemKey);
+    const inBrief = /^## (?:Выбранная рамка и что отбросили|Отброшено)$/m.test(p.briefBody)
+      && p.briefBody.includes(url) && p.briefBody.includes(itemKey);
+    return inBody || inBrief;
+  });
+  assert.deepEqual(findMapItem([{ id: k2NewId, content: k2Draft, briefBody: k2NewBriefBody }], 'К2', initUrl).map(p => p.id), [k2NewId]);
+  assert.deepEqual(findMapItem([{ id: k2OldId, content: k2Draft, briefBody: k2OldBriefBody }], 'К2', initUrl).map(p => p.id), [k2OldId]);
 });

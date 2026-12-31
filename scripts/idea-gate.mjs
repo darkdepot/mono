@@ -754,10 +754,32 @@ export function lintNotes(notes, repo = repositoryRoot()) {
 
 // The first line a person sees in the Idea approval record and the folded block that carries its machine line.
 // It follows the product's Linear language, so the stage can publish the generated file unchanged.
-const IDEA_LEAD = { ru: 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.',
-  en: 'The idea description is approved and recorded in the project. Nothing is needed from the owner.' };
+const IDEA_LEAD = {
+  ru: {
+    plain: 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.',
+    withQuestions: 'Описание идеи утверждено и записано в проект.',
+  },
+  en: {
+    plain: 'The idea description is approved and recorded in the project. Nothing is needed from the owner.',
+    withQuestions: 'The idea description is approved and recorded in the project.',
+  },
+};
+const QUESTION_LABEL = /^\s*(?:\*\*|__)?(?:до начала работы выясню|вопросы?(?:\s+[^:\n]*)?|before (?:work )?starts?|before starting[^:\n]*|open questions?(?:\s+[^:\n]*)?|questions?(?:\s+[^:\n]*)?)(?:\*\*|__)?\s*:(.*)$/iu;
+const DECISION_META = /^\s*(?:решение владельца|поправка)\s*:/iu;
+function hasQuestionLine(line) {
+  const match = QUESTION_LABEL.exec(line);
+  return Boolean(match && match[1].replace(/^(?:\*\*|__)\s*/, '').trim());
+}
+function hasRecordQuestions(decisionText, foundSections) {
+  if (foundSections?.unknowns?.some(block => (block.fenced ? block.content : block.text).trim())) return true;
+  if (!decisionText) return false;
+  return decisionText.split('\n').some(line =>
+    hasQuestionLine(line) ||
+    (!DECISION_META.test(line) && /\?(?=\s|$)/u.test(line.replace(/`[^`]*`/g, ''))));
+}
 // Russian by default (no language set) and for Russian; English for English and any other language.
-const ideaLead = config => IDEA_LEAD[[undefined, 'Russian', 'ru'].includes(config.languages?.linear) ? 'ru' : 'en'];
+const ideaLead = (config, withQuestions = false) =>
+  IDEA_LEAD[[undefined, 'Russian', 'ru'].includes(config.languages?.linear) ? 'ru' : 'en'][withQuestions ? 'withQuestions' : 'plain'];
 const AGENT_FOLD = '>>> **Для агента**';
 // The owner's visible lines of an Idea record: «Решение владельца: …» first, then optional «Поправка: …» and
 // «Ведёт оркестратор: …». Nothing here may open a fence or a fold, or pose as a machine or brief line.
@@ -928,7 +950,8 @@ function recordIdea(options, config) {
       checkedProject(options);
     }
     // Without --decision (a session still on the older record steps) the owner's lines are not in the file.
-    const decision = options['--decision'] ? `${ownerLines(fs.readFileSync(options['--decision'], 'utf8'))}\n\n` : '';
+    const ownerText = options['--decision'] ? ownerLines(fs.readFileSync(options['--decision'], 'utf8')) : '';
+    const decision = ownerText ? `${ownerText}\n\n` : '';
     const consentMode = options['--consent'] ?? 'start';
     if (!['start', 'defer'].includes(consentMode)) fail('read-failed');
     const runs = [...draft.matchAll(/`+/g)].map(match => match[0].length);
@@ -936,7 +959,7 @@ function recordIdea(options, config) {
     // MONO-558: two zones. The human sentence and the owner's lines come first, the approved
     // snapshot and optional brief stay visible, the machine line sits last in the folded agent block.
     const briefLine = hasBrief ? `Бриф: ${brief}\n\n` : '';
-    comment = `${ideaLead(config)}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\n${briefLine}` +
+    comment = `${ideaLead(config, hasRecordQuestions(ownerText, found))}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\n${briefLine}` +
       `${AGENT_FOLD}\n\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint} consent=${consentMode}\n\`\`\`\n>>>`;
     // The brief link is outside the unchanged approval fingerprint.
     approvedRecord({ id: 'record', body: comment }, options['--project'], headings);
