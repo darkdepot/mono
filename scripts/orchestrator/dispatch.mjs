@@ -277,7 +277,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
     throw new Error(`--size-forecast (${explicitForecast}) differs from Issue Размер: (${bodyForecast})`);
   }
   const sizeForecast = explicitForecast ?? bodyForecast;
-  const risk = args.risk ?? settings.risk ?? /(?:Риск|risk_class)\s*[:=]\s*(tiny|standard|deep|risky)/u.exec(body)?.[1];
+  const risk = args.risk ?? settings.risk ?? lane?.seam?.risk_class ?? /(?:Риск|risk_class)\s*[:=]\s*(tiny|standard|deep|risky)/u.exec(body)?.[1];
   const critical = args.critical ?? settings.critical ?? null;
   if (!RISK_KEYS.slice(0, 4).includes(risk) || (critical !== null && (risk !== "risky" || !critical.trim()))) throw new Error("approved risk/critical required");
   const afk = /^\s*AFK\b/u.test(section(body, "Готовность агента", true).split("\n").slice(1).join("\n"));

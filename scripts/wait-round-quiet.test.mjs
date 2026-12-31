@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
-import { lockTreeDead, packLayout, processStart, resolveRole } from "./runtime.mjs";
+import { lockTreeDead, packLayout, processStart, resolveRole, digest, REVIEW_PRODUCER } from "./runtime.mjs";
 import { workerTransport } from "./worker-transport.mjs";
 import { codexCli, CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS } from "./transports/codex-cli.mjs";
 import { collectorStart, collectorStop } from "./orchestrator/collector.mjs";
@@ -14,6 +14,7 @@ import {
   admitRound,
   collectorHeartbeatFile,
   collectorLock,
+  environmentRetryAt,
   readCollectorHeartbeat,
   recordResult,
   roundRequestName,
@@ -509,4 +510,87 @@ test("MONO-888: worker contract, deliver skill, dispatch template and HANDBOOK a
   assert.match(handbook, /background_terminal_max_timeout=1800000/);
   assert.match(handbook, /collector-heartbeat\.json/);
   assert.match(handbook, /evidenceLimitSec/);
+});
+
+test("MONO-1437: wait-round waiting line prints environmentRetryAt during cooldown and stays unchanged without pause", t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-1437-wait-line-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const worktree = path.join(root, "worktree");
+  const evidence = path.join(root, "evidence");
+  const pinsDir = path.join(root, "dispatch", "PARUS-1437-a1");
+  const pinsFile = path.join(pinsDir, "pins.json");
+  const issueFile = path.join(pinsDir, "snapshot", "issue-PARUS-1437.md");
+  fs.mkdirSync(worktree, { recursive: true });
+  fs.mkdirSync(path.dirname(issueFile), { recursive: true });
+  fs.mkdirSync(path.join(evidence, "history"), { recursive: true });
+  const contract = "# PARUS-1437\n\nWait line cooldown test.\n";
+  fs.writeFileSync(issueFile, contract);
+  const contractDigest = digest(contract);
+  atomicJson(pinsFile, { worktree, packRoot: repoRoot, evidenceRoot: evidence });
+  const req = roundRequest(root, 3, {
+    worktree,
+    evidenceRoot: evidence,
+    pins: { file: pinsFile, digest: "0".repeat(64) },
+  });
+  const roundFile = path.join(root, "reports", roundRequestName("PARUS-1437", 1));
+  atomicJson(roundFile, { issue: "PARUS-1437", attempt: 1, request: req });
+
+  // Dead collector with stale heartbeat so CLI prints the waiting line and exits immediately.
+  const staleBeat = new Date(Date.now() - 120_000).toISOString();
+  atomicJson(collectorLock(root, "PARUS-1437", 1), { pid: 999999, procStart: "dead", processGroup: 999999 });
+  writeCollectorHeartbeat(root, "PARUS-1437", 1, { pid: 999999, procStart: "dead", now: staleBeat });
+
+  const runWaitLine = () => {
+    const cli = spawnSync(process.execPath, [path.join(scriptsDir, "delivery-state.mjs"), "wait-round", "--request", roundFile], { encoding: "utf8" });
+    return cli.stderr.split("\n")[0];
+  };
+
+  const writeEnvReceipt = (idx, recordedAt) => {
+    atomicJson(path.join(evidence, "history", `00000000-0000-4000-8000-00000000000${idx}.json`), {
+      receipt: {
+        producer: REVIEW_PRODUCER,
+        recordedAt,
+        runId: `00000000-0000-4000-8000-00000000000${idx}`,
+        collectionId: `preflight-collect:${head}:${idx}`,
+        head,
+        base,
+        root,
+        worktree,
+        evidenceRoot: evidence,
+        pins: { file: pinsFile, digest: "0".repeat(64) },
+        review: { outcome: "not-reviewed", spent: false, round: null, cause: "environment", contractDigest },
+      },
+    });
+  };
+
+  // 1. Without cooldown (0 receipts): exact existing line, no retry time.
+  const plainLine = runWaitLine();
+  assert.match(plainLine, /^delivery-state wait-round: waiting; начало [^,]+, прошло \d+ мин$/u);
+
+  // 2. Active cooldown (2 recent environment receipts): same line includes exact environmentRetryAt time.
+  const nowMs = Date.now();
+  writeEnvReceipt(1, new Date(nowMs - 90_000).toISOString());
+  writeEnvReceipt(2, new Date(nowMs - 10_000).toISOString());
+  const expectedRetryAt = environmentRetryAt(req, { nowMs });
+  assert.ok(expectedRetryAt !== null && expectedRetryAt > nowMs, "fixture must be inside active cooldown");
+  const expectedIso = new Date(expectedRetryAt).toISOString();
+  const pausedLine = runWaitLine();
+  assert.match(pausedLine, new RegExp(`^delivery-state wait-round: waiting; начало [^,]+, прошло \\d+ мин, повтор после ${expectedIso.replaceAll(".", "\\.")}$`, "u"));
+
+  // 3. Once the round is admitted, cooldown no longer applies -> original line.
+  admitRound(root, "PARUS-1437", 1, req);
+  const admittedLine = runWaitLine();
+  assert.match(admittedLine, /^delivery-state wait-round: waiting; начало [^,]+, прошло \d+ мин$/u);
+
+  // 4. Expired cooldown (last failure > 5 min ago) on a fresh unadmitted round -> original line.
+  const req4 = roundRequest(root, 4, {
+    worktree,
+    evidenceRoot: evidence,
+    pins: { file: pinsFile, digest: "0".repeat(64) },
+  });
+  atomicJson(roundFile, { issue: "PARUS-1437", attempt: 1, request: req4 });
+  writeEnvReceipt(1, new Date(nowMs - 12 * 60_000).toISOString());
+  writeEnvReceipt(2, new Date(nowMs - 10 * 60_000).toISOString());
+  const expiredLine = runWaitLine();
+  assert.match(expiredLine, /^delivery-state wait-round: waiting; начало [^,]+, прошло \d+ мин$/u);
 });

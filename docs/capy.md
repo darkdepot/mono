@@ -249,8 +249,14 @@ pbpaste | node "<корень>/scripts/capy-chat.mjs" key
 
 **Предупреждения:**
 
-- Captain с доступом только для выбранных людей (**Only specific people** в **Captain settings → Sharing**) служебному пользователю может быть не виден ([документация Captain](https://docs.capy.ai/captains)).
+- Captain с доступом только для выбранных людей (**Only specific people** в **Captain settings → Sharing**) служебному пользователю может быть не виден ([документация Captain](https://docs.capy.ai/captains)). Чтобы подключить такого Captain и оставить чат личным: сначала в **Settings → MCP & plugins** сними **Private threads only** у личных MCP-серверов, нужных Captain (иначе они пропадут из чата), затем временно включи доступ для всех в **Captain settings → Sharing**, подключи служебного пользователя запросом `POST /threads/{id}/join` командой ниже (подставив id чата вместо `jam_01parus`) и сразу выключи доступ для всех (даже если команда завершилась ошибкой) — чат останется личным, а служебный пользователь сохранит доступ.
 - Если Captain работает на бесплатной модели с рекламой, ход от сообщения через API завершится ошибкой ([тарифы](https://docs.capy.ai/models-and-pricing)), нужна другая модель.
+
+Команда подключения служебного пользователя к чату Captain (читает ключ из файла `~/.mono/capy/key` и не показывает его в выводе и в истории команд):
+
+```sh
+(set +x; key=$(tr -d '\r\n' < ~/.mono/capy/key) && printf 'header = "Authorization: Bearer %s"\n' "$key") | curl -q -fsS -o /dev/null -w '%{http_code}\n' -X POST -K - "https://api.capy.ai/api/v1/threads/jam_01parus/join"
+```
 
 **Отключение:** удали сохранённый ключ командой `node "<корень>/scripts/capy-chat.mjs" key --remove` (и убери `CAPY_API_KEY`, если задавал) и отзови ключ в **Settings → API** в Capy.
 

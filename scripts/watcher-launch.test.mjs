@@ -20,6 +20,7 @@ import { verifyIdeaArtifact } from './orchestrator/command-state.mjs';
 import { checkIdea, ideaFingerprint } from './idea-gate.mjs';
 import { preapplyRollbackBody } from './orchestrator/launch.mjs';
 import { cleanAttempt } from './cleanup.mjs';
+import { monoHome } from './mono-home.mjs';
 import { createHash } from 'node:crypto';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -753,4 +754,101 @@ test('MONO-1178: two roots with same key and attempt do not collide after purge 
     await cleanAttempt(f1.root, f1.issue, 1, { busy: { cwds: [], commands: [] } });
     assert.equal(fs.readFileSync(path.join(dir2, 'live.txt'), 'utf8'), 'keep-root2\n'); assert.notEqual(dir2, dir1);
   } finally { await f1.cleanup(); await f2.cleanup(); }
+});
+
+test('MONO-1437: issue-only dispatch reads risk_class from marker before body, keeps --risk higher, refuses without risk, and keeps project dispatch unchanged', async () => {
+  const f = fixture();
+  try {
+    const policy = read(f.config);
+    policy.issueOnlyLane = { enabled: true, ownerPrincipal: 'owner-fixture' };
+    delete policy.orchestration.dispatch.risk;
+    atomicJson(f.config, policy);
+    pass(f.run('git', ['add', '.']));
+    pass(f.run('git', ['commit', '-m', 'enable issue-only lane']));
+    pass(f.run('git', ['push', 'origin', 'main']));
+
+    const runLane = async ({ issue, body, markerRisk, extraArgs = [] }) => {
+      const snap = path.join(f.scratch, `snap-${issue}`);
+      put(path.join(snap, `issue-${issue}.md`), body);
+      put(path.join(snap, 'approval.md'), 'Approved issue-only fixture.\n');
+      const fingerprint = createHash('sha256').update(body.trimEnd()).digest('hex');
+      atomicJson(path.join(snap, 'issue-only.json'), {
+        marker: 'fixture marker',
+        label: 'issue-only',
+        fingerprint,
+        config: 'enabled=true; ownerPrincipal=owner-fixture',
+        ownerApproval: { id: 'approval-fixture', body: 'approved fixture fingerprint' },
+        seam: {
+          package_kind: 'issue-only',
+          lifecycle_state_entity: 'issue',
+          behavioral_oracle: 'fixture oracle',
+          risk_class: markerRisk,
+          approval_status: 'approved-fresh',
+        },
+      });
+      const commentsFile = path.join(monoHome(), 'decisions', `mono-1437-${issue}.json`);
+      atomicJson(commentsFile, {
+        comments: [{
+          id: 'approval-fixture',
+          createdAt: '2026-12-02T10:00:00.000Z',
+          author: { id: 'owner-fixture' },
+          body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: сейчас\nOwner principal: owner-fixture`,
+        }],
+      });
+      const writable = path.join(f.scratch, 'writable.json');
+      const res = f.call(
+        'orchestrator/dispatch.mjs',
+        '--issue', issue, '--root', f.root, '--config', f.config,
+        '--snapshot', snap, '--skills-root', f.pack,
+        '--worker-writable-roots', writable, '--owner-comments', commentsFile,
+        ...extraArgs,
+      );
+      if (res.status === 0) {
+        const launched = JSON.parse(res.stdout.trim());
+        await stopped(launched.pid);
+        return { res, pins: read(launched.pins.file) };
+      }
+      return { res, pins: null };
+    };
+
+    const noRiskBody = title => `# ${title}\n# Что сделать\nСделать правку.\n# Готовность агента\nAFK\n# Как проверить\nЗапустить тесты.\n# Ключевые контракты\nБез регрессий.\n`;
+
+    // 1. Marker tiny and standard start without --risk or body Риск: line.
+    const tiny = await runLane({ issue: 'MONO-911', body: noRiskBody('Маленькая правка'), markerRisk: 'tiny' });
+    assert.equal(tiny.res.status, 0, tiny.res.stderr);
+    assert.equal(tiny.pins.risk, 'tiny');
+
+    const standard = await runLane({ issue: 'MONO-912', body: noRiskBody('Обычная правка'), markerRisk: 'standard' });
+    assert.equal(standard.res.status, 0, standard.res.stderr);
+    assert.equal(standard.pins.risk, 'standard');
+
+    // 2. Marker beats conflicting body Риск: line.
+    const markerBeatsBody = await runLane({
+      issue: 'MONO-913',
+      body: noRiskBody('Маркер важнее тела') + 'Риск: deep\n',
+      markerRisk: 'tiny',
+    });
+    assert.equal(markerBeatsBody.res.status, 0, markerBeatsBody.res.stderr);
+    assert.equal(markerBeatsBody.pins.risk, 'tiny');
+
+    // 3. Explicit --risk beats marker risk_class.
+    const flagBeatsMarker = await runLane({
+      issue: 'MONO-914',
+      body: noRiskBody('Флаг главнее маркера'),
+      markerRisk: 'tiny',
+      extraArgs: ['--risk', 'standard'],
+    });
+    assert.equal(flagBeatsMarker.res.status, 0, flagBeatsMarker.res.stderr);
+    assert.equal(flagBeatsMarker.pins.risk, 'standard');
+
+    // 4. Missing risk in all sources keeps the exact old refusal.
+    const missing = await runLane({ issue: 'MONO-915', body: noRiskBody('Без риска'), markerRisk: null });
+    assert.notEqual(missing.res.status, 0);
+    assert.match(missing.res.stderr, /approved risk\/critical required/u);
+
+    // 5. Project task without issue-only.json still reads Риск: from body as before.
+    const projectRun = JSON.parse(pass(f.dispatch()));
+    assert.equal(read(projectRun.pins.file).risk, 'risky');
+    await stopped(projectRun.pid);
+  } finally { await f.cleanup(); }
 });
