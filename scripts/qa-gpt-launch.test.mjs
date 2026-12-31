@@ -215,7 +215,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     const rollout = [
       { type: 'session_meta', payload: { id: thread } },
       { type: 'event_msg', payload: { type: 'task_started', turn_id: turn } },
-      { type: 'turn_context', payload: { turn_id: turn, model: launch.model, effort: tester === 'wrong effort' ? 'low' : launch.effort } },
+      { type: 'turn_context', payload: { turn_id: turn, model: launch.model === 'gpt-latest' ? 'gpt-fixture-latest' : launch.model, effort: tester === 'wrong effort' ? 'low' : launch.effort } },
       ...(tester === 'helper' ? [{ type: 'response_item', payload: { type: 'function_call', namespace: 'collaboration', name: 'spawn_agent' } }] : []),
       ...(tester === 'mcp' ? [{ type: 'response_item', payload: { type: 'function_call', namespace: 'mcp__linear', name: 'RetrieveEntities' } }] : []),
       { type: 'event_msg', payload: { type: 'task_complete', turn_id: turn } },
@@ -474,7 +474,7 @@ test('MONO-585: terminal QA executes main recipe, opens a host-baseline Codex se
   assert.match(call.prompt, /Никаких тестовых записей на боевом/u);
   assert.equal(call.launch.model, model);
   assert.equal(call.launch.effort, effort);
-  assert.equal(outcome.session.model, model);
+  assert.equal(outcome.session.model, model === 'gpt-latest' ? 'gpt-fixture-latest' : model);
   assert.equal(outcome.session.effort, effort);
   assert.equal(f.read(path.join(f.dir, 'task-progress.json')).closedBy, 'certificate');
   assert.ok(call.prompt.endsWith(issueBody));
@@ -499,7 +499,8 @@ test('MONO-585: terminal QA executes main recipe, opens a host-baseline Codex se
   assert.equal(publishing.home, f.env.CODEX_HOME);
   assert.equal(path.dirname(publishing.cwd), f.dir);
   assert.equal(path.basename(publishing.cwd), 'publish-' + outcome.launch.id + '-1');
-  assert.equal(publishing.args[publishing.args.indexOf('--model') + 1], model);
+  if (model === 'gpt-latest') assert.equal(publishing.args.includes('--model'), false);
+  else assert.equal(publishing.args[publishing.args.indexOf('--model') + 1], model);
   assert.ok(publishing.args.includes('model_reasoning_effort="' + effort + '"'));
   for (const forbidden of ['--sandbox', 'features.apps=false', 'agents.enabled=false', 'web_search="disabled"',
     '--ignore-user-config', 'mcp_servers={}', 'resume'])
@@ -664,7 +665,7 @@ test('MONO-822: QA of a started attempt launches on its recorded model while the
   const launch = () => f.launch({}, ['--video-omission-reason', 'Comments only']);
   const refused = launch();
   assert.equal(refused.status, 1, 'without an attempt the live profile decides');
-  assert.match(refused.stderr, /claude/);
+  assert.match(refused.stderr, /opus|claude/i);
   f.write('workers.json', { 'TEST-585': { risk: 'standard', modelRoutes: { roles: {}, personalRoles: { qa: { model: 'gpt-latest' } } } } });
   assert.equal(success(launch()).launch.model, model);
 });

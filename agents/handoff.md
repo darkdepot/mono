@@ -1,7 +1,7 @@
 ---
 name: handoff
 description: Нарезает проект на задачи и оформляет пакет по mono:handoff, переводит проект в Ready.
-model: claude-opus-5-5
+model: opus
 effort: high
 ---
 

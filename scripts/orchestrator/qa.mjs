@@ -162,6 +162,9 @@ async function launchClaudeQa(identity, args, checkExpected, budget) {
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config, profile: qaProfile(identity),
     expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
     definition: args.definition, name, 'session-started': args['session-started'] }, {}, budget);
+  if (route.mode !== 'claude-agent') {
+    throw new Error(`qa (${route.model}): для полного имени Claude вне Workbench используйте отдельную сессию claude-cli (qa.mjs open --family claude --model ${route.model} --effort ${route.effort}) или передайте --definition`);
+  }
   const { recording } = args;
   const videoOmissionReason = args['video-omission-reason'];
   if ((recording === undefined) === (videoOmissionReason === undefined) ||

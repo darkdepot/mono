@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // MONO-546 (U12): shows a product's effective settings and where each value comes from. A thin view over the one
 // reader (settings.mjs): every value, what an alias resolves to, «следует за паком» or «закреплено продуктом» (for a
-// role separately for family and model), deprecated fields and older model names. The text and `--json` come from
+// role separately for family and model) and deprecated fields. The text and `--json` come from
 // one list of rows. «сменится с X на Y» appears only against another pack folder that has the defaults file. That
 // side is read as data only (its defaults file, policy table and QA registry) through this pack's reader: no code of
 // the other version runs. Read only: nothing is written.
@@ -46,7 +46,6 @@ function roleView(role, host, settings, defaults) {
   const alias = settings.aliases.find(entry => entry.role === choiceRole);
   const source = field => settings.sources[`models.${host}.${role}.${field}`] ?? 'pack';
   const standard = defaults.models.roles[role]?.[family]?.model ?? null;
-  const olderName = (defaults.models.legacyNames?.[role]?.[family] ?? []).includes(route.model);
   const effortKey = role === 'autoreview' ? 'effortByRisk' : 'effort';
   const named = !/^(worker|code-review|autoreview)/u.test(role) ? namedModelEffort(route, override.effort) : null;
   // The provider is shown only by the credential variable's name, never a value.
@@ -55,7 +54,7 @@ function roleView(role, host, settings, defaults) {
   return {
     family: { value: override.transport ?? override.engine ?? (choiceRole === role ? alias?.alias : null) ?? null, resolved: family, engine: route.engine, source: source('engine') },
     model: { value: settings.merged.models?.roles?.[choiceRole]?.model ?? null, resolved: route.model, source: source('model'), standard,
-      ...(alias ? { alias: alias.alias } : {}), ...(olderName ? { legacy: true } : {}) },
+      ...(alias ? { alias: alias.alias } : {}) },
     effort: { value: override[effortKey] ?? null, resolved: named ?? route[effortKey] ?? null, source: named ? source('model') : source('effort') },
     provider,
   };
@@ -193,15 +192,11 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
     const other = next.values.find(entry => entry.key === row.key);
     if (row.source === 'pack' && other && !same(row.resolved, other.resolved)) row.change = { from: row.resolved, to: other.resolved };
   }
-  const legacyModels = [];
-  for (const [role, hosts] of Object.entries(roles)) for (const [host, view] of Object.entries(hosts))
-    if (view.model?.legacy && !legacyModels.some(entry => entry.role === role && entry.model === view.model.resolved))
-      legacyModels.push({ role, host, model: view.model.resolved, packModel: view.model.standard });
   const duplicateWarning = duplicateConfigWarning(worktree ? path.resolve(worktree) : file ? configRepo(path.resolve(file)) : null);
   return {
     file: file ?? (worktree ? configFile(worktree) : null), pack: { root: packRoot, version: version(packRoot) },
     ...(profile?.name || profile?.problem ? { profile: { name: profile.name, problem: profile.problem } } : {}),
-    ...(duplicateWarning ? { warnings: [duplicateWarning] } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, legacyModels, errors, comparison,
+    ...(duplicateWarning ? { warnings: [duplicateWarning] } : {}), shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, errors, comparison,
   };
 }
 
@@ -211,7 +206,7 @@ const plain = value => value === null ? 'нет' : Array.isArray(value) ? (value
 const changeText = change => change ? `, сменится с ${plain(change.from)} на ${plain(change.to)}` : '';
 function modelText(model) {
   if (model.resolved === 'session-selected') return 'модель сессии';
-  return model.alias ? `${model.alias} → ${model.resolved}` : model.resolved;
+  return model.alias && model.alias !== model.resolved ? `${model.alias} → ${model.resolved}` : model.resolved;
 }
 function providerText(provider) {
   if (!provider || (provider.source === 'pack' && provider.resolved.endpoint === null && provider.resolved.credentialEnv === null)) return '';
@@ -229,9 +224,7 @@ function roleLine(view) {
     if (view.provider?.change) changes.push(`провайдер сменится с ${providerName(view.provider.change.from)} на ${providerName(view.provider.change.to)}`);
     return `${modelText(model)}, глубина ${effortText}, следует за паком${changes.length ? `; ${changes.join('; ')}` : ''}${providerText(view.provider)}`;
   }
-  let note = '';
-  if (model.legacy) note = ` (старое имя, пак выпускает ${model.standard})`;
-  else if (model.source === 'product' && model.standard !== null && model.resolved === model.standard) note = ' (равна стандарту)';
+  const note = model.source === 'product' && model.standard !== null && model.resolved === model.standard ? ' (равна стандарту)' : '';
   return [
     `семья ${FAMILY_LABELS[family.resolved] ?? family.resolved} ${sourceText(family.source, true)}${changeText(family.change)}`,
     `модель ${modelText(model)} ${sourceText(model.source, true)}${note}${changeText(model.change)}`,
@@ -263,10 +256,9 @@ export function renderText(view) {
     else for (let i = 0; i < hostNames.length; i++) lines.push(`${label} (${HOST_LABELS[hostNames[i]] ?? hostNames[i]}): ${roleLines[i]}`);
   }
   lines.push('', 'Остальное:', ...view.values.map(valueText));
-  if (view.deprecated.length || view.legacyModels.length) {
+  if (view.deprecated.length) {
     lines.push('', 'Устаревшее:');
     for (const entry of view.deprecated) lines.push(`${entry.field}: ${DEPRECATED_KINDS[entry.kind] ?? entry.kind}`);
-    for (const entry of view.legacyModels) lines.push(`${ROLE_LABELS[entry.role] ?? entry.role}: модель ${entry.model}, пак выпускает ${entry.packModel}`);
   }
   if (view.unknown.length) {
     lines.push('', 'Неизвестные разделы:');

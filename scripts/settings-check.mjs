@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // MONO-549 (U10, U11, U16): the one check a session with a person runs at its start (orchestrator session start and
-// the entry of every stage that talks to a person). It notices an old-shape settings file and roles pinned to an older
-// model name, and prints what to propose: «было / станет» for the rewrite and a separate item for each older model.
+// the entry of every stage that talks to a person). It notices an old-shape settings file and prints what to propose:
+// «было / станет» for the rewrite.
 // Nothing is written by `check`. `apply` writes only after the person's «да», only what was shown (the consent binds
 // the bytes of the main file and of the choices file and the pack version), only while every reader of the file is
 // confirmed to read the new shape (U10), and only when a rewrite preserves the effective settings. `refuse` remembers
-// rewrite/model refusals for this release. Every Greptile answer, including «нет», goes into the main product file.
+// rewrite refusals for this release. Every Greptile answer, including «нет», goes into the main product file.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -428,28 +428,7 @@ async function startupModels(config, { sessionHost, roles, packRoot, workers }) 
   return { errors: [...errors], warnings: [...warnings] };
 }
 
-const familyOf = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;
 const bare = route => { const { fingerprint, ...rest } = route; return rest; };
-
-// R7, AE5: a role pinned (by the product) to a name in the pack's list of older names for its role and family gets a
-// separate offer to follow the pack with the family's alias. A name outside the list is the product's choice.
-export function legacyOffers(config, packRoot = OWN_ROOT) {
-  const defaults = packDefaults(packRoot), offers = [];
-  for (const [role, route] of Object.entries(config?.models?.roles ?? {})) {
-    if (role === 'autoreview' || defaults.models.roles[role]?.legacyFor || role.startsWith('stage-') ||
-        !object(route) || typeof route.model !== 'string' || Object.hasOwn(defaults.models.aliases, route.model)) continue;
-    for (const host of HOSTS) {
-      let resolved;
-      try { resolved = roleRoute(role, config, { host, packRoot }); } catch { continue; }
-      const family = familyOf(defaults, resolved.engine);
-      if (!(defaults.models.legacyNames?.[role]?.[family] ?? []).includes(route.model)) continue;
-      const alias = Object.entries(defaults.models.aliases).find(([, value]) => value === family)?.[0];
-      if (alias) offers.push({ role, model: route.model, family, alias, packModel: defaults.models.roles[role]?.[family]?.model ?? null });
-      break;
-    }
-  }
-  return offers;
-}
 
 // U11: «было / станет». Only the listed deprecated fields and the pair records go; the choices file is merged in;
 // human text stays (with an offer to move it); non-empty artifact roots and the documentation workflow stay; empty
@@ -544,7 +523,6 @@ const productKey = (config, repo) => productId(config) ?? path.basename(repo);
 const node = `node ${shellWord(path.join(OWN_ROOT, 'scripts', 'settings-check.mjs'))}`;
 function render(result, repo, root) {
   const lines = [], name = result.projectName ?? result.product, rewrite = result.offers.find(offer => offer.kind === 'rewrite');
-  const models = result.offers.filter(offer => offer.kind === 'model');
   const greptile = result.offers.find(offer => offer.kind === 'greptile');
   const repoArg = `${shellWord(repo)}${root ? ` --root ${shellWord(root)}` : ''}`;
   if (rewrite?.waiting) {
@@ -564,8 +542,6 @@ function render(result, repo, root) {
     if (plan.standard.length) lines.push(`- отдельно: роли, записанные моделью, равной стандарту: ${plan.standard.map(entry => `${roleLabel(entry.role)} (${entry.model})`).join(', ')}; оставляю закреплёнными, скажи, если перевести их на «следует за паком»;`);
     if (rewrite.failing.length) lines.push(`- файл и сейчас не проходит проверку (${rewrite.failing.join('; ')}); перепись этого не меняет;`);
   }
-  for (const offer of models) lines.push(`${rewrite && !rewrite.waiting ? '- отдельно: ' : `${models.length > 1 || rewrite ? '- ' : ''}`}роль «${roleLabel(offer.role)}» закреплена как ${offer.model}, пак для этой роли выпускает ${offer.packModel}; предлагаю перейти на ${offer.alias} (следует за паком). Без «да» по этому пункту остаётся как есть.${offer.waiting ? ` Записать можно будет после: ${result.waits.join('; ')}.` : ''}`);
-  if (models.length && !rewrite) lines.unshift(`Модели ${name}: пак выпустил модели новее закреплённых.`);
   if (rewrite && !rewrite.waiting) lines.push('Модели, глубина, сроки, тестировщик и бот после обновления те же. Если пак стоит ещё на других компьютерах, сначала обнови его там. Обновить?');
   if (greptile) {
     lines.push(`Пользуетесь Greptile в ${name}? Ответ «нет» сохраню в настройках продукта, и Ship перестанет ждать Greptile.`);
@@ -576,13 +552,11 @@ function render(result, repo, root) {
     lines.push('Если файл читают на других компьютерах, сначала убедитесь, что там установлен пак с поддержкой всех трёх режимов.');
   }
   if (!lines.length) return '';
-  const ready = models.filter(offer => !offer.waiting);
   lines.push('', 'Для агента (владельцу не показывай): покажи текст выше владельцу как есть; ответ на каждый пункт даёт только он, ты за него не отвечаешь, оркестратор тоже.');
-  if (rewrite && !rewrite.waiting)
-    lines.push(`- «да» на обновление: ${node} apply --repo ${repoArg} --consent ${result.consent} --rewrite${rewrite.plan.standard.length ? ' [--follow <роли>, только по «да» на пункт о ролях, равных стандарту]' : ''}${ready.length ? ' [--latest <роли>, только по «да» на их пункты]' : ''}`);
-  if (ready.length) lines.push(`- «да» на модель без обновления файла: ${node} apply --repo ${repoArg} --consent ${result.consent} --latest ${ready.map(offer => offer.role).join(',')} (только роли с «да»)`);
-  if ((rewrite && !rewrite.waiting) || ready.length)
-    lines.push(`- «нет»: ${node} refuse --repo ${repoArg} ${[...(rewrite && !rewrite.waiting ? ['--offer rewrite'] : []), ...ready.map(offer => `--offer model:${offer.role}`)].join(' ')} (только отклонённые пункты); вопрос вернётся со следующим выпуском пака`);
+  if (rewrite && !rewrite.waiting) {
+    lines.push(`- «да» на обновление: ${node} apply --repo ${repoArg} --consent ${result.consent} --rewrite${rewrite.plan.standard.length ? ' [--follow <роли>, только по «да» на пункт о ролях, равных стандарту]' : ''}`);
+    lines.push(`- «нет»: ${node} refuse --repo ${repoArg} --offer rewrite (только отклонённые пункты); вопрос вернётся со следующим выпуском пака`);
+  }
   if (greptile) {
     const apply = `${node} apply --repo ${repoArg} --consent ${result.consent}`;
     const details = '--audience <external|internal> --security-review <on|declined>';
@@ -626,14 +600,6 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     } catch (error) { result.errors.push(error.message); }
   }
   const merged = overlayChoices(input.main, input.choices);
-  for (const offer of legacyOffers(merged, packRoot)) {
-    if (refused[`model:${offer.role}`]) continue;
-    // Into a new-shape main file the alias goes only while every reader understands it; a choices file is read by
-    // the new pack alone.
-    const intoMain = result.shape === 'new' && !result.choicesFile;
-    if (intoMain && !confirm().ok) { result.waits = readers.waits; offer.waiting = true; }
-    result.offers.push({ kind: 'model', ...offer });
-  }
   if (input.main.orchestration?.ship?.greptile === undefined && supportsGreptile(packRoot) &&
       greptileReaders({ inventory: getInventory() }).ok) {
     const { branchConsent, reason } = greptileBranchOffer(repo, host?.github);
@@ -831,21 +797,19 @@ async function applyGreptile({ repo, input, consent, greptile, branchConsent, pa
   return saved;
 }
 
-// After the person's «да»: `rewrite` (the shown plan), `follow` (roles equal to the standard that follow the pack from
-// now on), `latest` (roles with an older model that move to the family's alias). Each list needs its own «да».
+// After the person's «да»: `rewrite` (the shown plan) and `follow` (roles equal to the standard that follow the pack
+// from now on). Each list needs its own «да».
 // Reader and model probes run before the settings lock. Consent still binds the exact pair shown.
-export async function settingsApply({ repo, consent, rewrite = false, follow = [], latest = [], greptile, branchConsent, packRoot = OWN_ROOT, home, env = process.env, root = null, host } = {}) {
+export async function settingsApply({ repo, consent, rewrite = false, follow = [], greptile, branchConsent, packRoot = OWN_ROOT, home, env = process.env, root = null, host } = {}) {
   repo = path.resolve(repo);
   if (greptile !== undefined) {
-    if (rewrite || follow.length || latest.length) throw new Error('--greptile applies one answer separately');
+    if (rewrite || follow.length) throw new Error('--greptile applies one answer separately');
     return applyGreptile({ repo, input: inputs(repo, packRoot), consent, greptile, branchConsent, packRoot, home, env, root, host });
   }
-  if (!rewrite && !latest.length) throw new Error('nothing to apply: --rewrite and/or --latest ROLE');
-  if (follow.length && !rewrite) throw new Error('--follow goes with --rewrite');
+  if (!rewrite) throw new Error('nothing to apply: --rewrite');
   const input = inputs(repo, packRoot), lockFile = settingsLockFile(input.mainFile), journal = journalFile(env, repo);
-  const state = () => readersState({ repo, config: input.main, home, env, root, host });
   if (input.consent !== consent) {
-    const record = rewrite ? readJournal(journal) : null;
+    const record = readJournal(journal);
     if (record && record.consent === consent && input.choicesBytes !== null && sha(input.mainBytes) === record.output &&
         sha(input.choicesBytes) === record.choices) {
       reclaimDeadLock(lockFile);
@@ -859,28 +823,9 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
     throw refusedChange('файл настроек изменился после показа: покажи «было / станет» заново');
   }
   const refused = readRefusals(env)[productKey(input.main, repo)]?.[input.version] ?? {};
-  if (rewrite && refused.rewrite) throw refusedChange('владелец отказался от переписи в этом выпуске пака');
-  for (const role of latest) if (refused[`model:${role}`]) throw refusedChange(`владелец отказался от перехода роли ${role} в этом выпуске пака`);
-  const offers = legacyOffers(overlayChoices(input.main, input.choices), packRoot);
-  for (const role of latest) if (!offers.some(offer => offer.role === role)) throw new Error(`no older-model offer for ${role}`);
-  const alias = role => offers.find(offer => offer.role === role).alias;
+  if (refused.rewrite) throw refusedChange('владелец отказался от переписи в этом выпуске пака');
   const beforeTransport = input.main.orchestration?.transport;
   const options = { repo, packRoot, home, env, root, host, beforeTransport, transport: beforeTransport };
-  if (!rewrite) {
-    const values = Object.fromEntries(latest.map(role => [`models.roles.${role}.model`, alias(role)]));
-    const saved = await checkedSettingsWrite(input, async () => {
-      const { file, current, before, after } = choicePlan(input, values, { packRoot });
-      const warnings = await checkChangedModels(before, after, options);
-      // An alias goes into a new-shape main file only while every reader understands it.
-      if (file === input.mainFile) {
-        const readers = state();
-        if (!readers.ok) throw waitError('записать', readers);
-      }
-      return () => { writeFileAtomic(file, current); return { file, latest, warnings }; };
-    });
-    if (!saved) throw refusedChange('файл настроек изменился после показа: покажи заново');
-    return saved;
-  }
   if (!isOldShape(input.main) && input.choicesBytes === null) throw refusedChange('файл уже нового вида: переписывать нечего');
   const plan = rewritePlan(input.main, input.choices, packRoot, choicesName(repo));
   for (const role of follow) {
@@ -888,8 +833,6 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
     removeField(plan.after, `models.roles.${role}.model`);
   }
   await verifyPlan(plan.merged, plan.after, packRoot, input);
-  for (const role of latest) plan.after.models.roles[role].model = alias(role);
-  for (const role of latest) for (const host of HOSTS) roleRoute(role, plan.after, { host, packRoot });
   const output = serialize(plan.after);
   const saved = await checkedSettingsWrite(input, async () => {
     const warnings = await checkChangedModels(plan.merged, plan.after, { ...options, rewrite: true, transport: plan.after.orchestration?.transport });
@@ -912,7 +855,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
         }
         fs.rmSync(input.choicesFile); fs.rmSync(journal, { force: true });
       }
-      return { file: input.mainFile, removedChoices: input.choicesBytes !== null, follow, latest, bytes: output.length, warnings };
+      return { file: input.mainFile, removedChoices: input.choicesBytes !== null, follow, bytes: output.length, warnings };
     };
   });
   if (!saved) throw refusedChange('файл настроек изменился после показа: покажи «было / станет» заново');
@@ -922,7 +865,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
 // «нет»: remembered for this product and pack release; a later edit in the same release does not reopen the question.
 export function settingsRefuse({ repo, offers, packRoot = OWN_ROOT, env = process.env, at = new Date().toISOString() }) {
   repo = path.resolve(repo);
-  if (!offers?.length || offers.some(offer => offer !== 'rewrite' && !/^model:[a-z-]+$/.test(offer))) throw new Error('--offer rewrite|model:ROLE required');
+  if (!offers?.length || offers.some(offer => offer !== 'rewrite')) throw new Error('--offer rewrite required');
   const config = readJson(configFile(repo)), product = productKey(config, repo), version = packVersion(packRoot);
   const file = path.join(stateRoot(env), REFUSALS_FILE);
   return withLockSync(`${file}.lock`, () => {
@@ -936,17 +879,17 @@ export function settingsRefuse({ repo, offers, packRoot = OWN_ROOT, env = proces
 if (isMain(import.meta.url)) {
   const argv = process.argv.slice(2);
   const command = argv[0] && !argv[0].startsWith('--') ? argv.shift() : 'check';
-  const options = { offers: [], follow: [], latest: [] };
+  const options = { offers: [], follow: [] };
   try {
     while (argv.length) {
       const arg = argv.shift();
       if (arg === '--json') options.json = true;
       else if (arg === '--rewrite') options.rewrite = true;
-      else if (['--repo', '--consent', '--root', '--offer', '--follow', '--latest', '--greptile', '--audience', '--security-review', '--branch-consent', '--host', '--roles'].includes(arg)) {
+      else if (['--repo', '--consent', '--root', '--offer', '--follow', '--greptile', '--audience', '--security-review', '--branch-consent', '--host', '--roles'].includes(arg)) {
         const value = argv.shift();
         if (!value || value.startsWith('--')) throw new Error(`${arg} needs a value`);
         if (arg === '--offer') options.offers.push(value);
-        else if (arg === '--follow' || arg === '--latest') options[arg.slice(2)].push(...value.split(',').filter(Boolean));
+        else if (arg === '--follow') options.follow.push(...value.split(',').filter(Boolean));
         else options[arg.slice(2)] = value;
       } else throw new Error(`unknown argument ${arg}`);
     }
@@ -955,7 +898,7 @@ if (isMain(import.meta.url)) {
     if ((options.host !== undefined || options.roles !== undefined) && command !== 'check') throw new Error('--host and --roles are check options');
     if (options.host !== undefined && !CHAT_HOSTS.includes(options.host)) throw new Error('--host must be claude-code, codex or antigravity');
     if (!options.repo || !['check', 'apply', 'refuse'].includes(command)) {
-      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json] [--host claude-code|codex|antigravity] [--roles ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN [--rewrite] [--follow ROLE,...] [--latest ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN --greptile MODE [--audience AUDIENCE --security-review ANSWER] [--branch-consent TOKEN]\n       settings-check.mjs refuse --repo DIR --offer rewrite|model:ROLE [--offer ...]');
+      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json] [--host claude-code|codex|antigravity] [--roles ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN --rewrite [--follow ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN --greptile MODE [--audience AUDIENCE --security-review ANSWER] [--branch-consent TOKEN]\n       settings-check.mjs refuse --repo DIR --offer rewrite');
       process.exitCode = 2;
     } else if (command === 'check') {
       // The check never stops a stage entry: a failure is one line and exit 0.
@@ -972,7 +915,7 @@ if (isMain(import.meta.url)) {
       const greptile = options.greptile === undefined ? undefined : { mode: options.greptile,
         ...(options.audience === undefined ? {} : { audience: options.audience }),
         ...(options['security-review'] === undefined ? {} : { securityReview: options['security-review'] }) };
-      const result = await settingsApply({ repo: options.repo, consent: options.consent, rewrite: options.rewrite, follow: options.follow, latest: options.latest,
+      const result = await settingsApply({ repo: options.repo, consent: options.consent, rewrite: options.rewrite, follow: options.follow,
         greptile, branchConsent: options['branch-consent'], root: options.root ? path.resolve(options.root) : null });
       console.log(JSON.stringify(result));
     } else console.log(JSON.stringify(settingsRefuse({ repo: options.repo, offers: options.offers })));

@@ -427,7 +427,7 @@ test('MONO-1247: a dispatch on a spare model tells what the earlier attempts rec
   const f = fixture();
   try {
     const models = (worker, review = 'Astra') => ({ worker, review }), standard = packDefaults().models.roles['worker-default'];
-    const ids = { Opus: standard.claude.model, Astra: standard.gpt.model, Neon: `${standard.antigravity.model}-high` };
+    const ids = { Opus: standard.claude.model, Astra: 'gpt-astra', Neon: 'gemini-neon-high' };
     const log = attempt => path.join(f.root, 'logs', `${ISSUE}-a${attempt}.jsonl`);
     const past = (attempt, { worker, review = 'Astra', stop, by = 'orchestrator', death, own }) => {
       const entry = { issue: ISSUE, attempt, pid: 7, procStart: `start ${attempt}`, transport: { Opus: 'claude-cli', Astra: 'codex-cli', Neon: 'agy-cli' }[worker], model: ids[worker], log: log(attempt), ...(stop ? { stopRequested: { reason: stop, by } } : {}),
@@ -438,6 +438,7 @@ test('MONO-1247: a dispatch on a spare model tells what the earlier attempts rec
     };
     const next = (attempt, now, own = models('Opus')) => continuation({ root: f.root, issue: ISSUE, attempt, now, own });
     assert.deepEqual(['opus', ...Object.values(ids)].map(modelName), ['Opus', 'Opus', 'Astra', 'Neon']);
+    assert.deepEqual([standard.claude.model, standard.gpt.model, standard.antigravity.model].map(modelName), ['Opus', 'GPT', 'Gemini']);
     assert.deepEqual(['gpt-latest', 'claude-latest', 'gemini-latest'].map(modelName), ['GPT', 'Claude', 'Gemini']);
 
     // A new task: only the line, and nothing at all when the flag moved no role.

@@ -78,10 +78,17 @@ test('С3: an alias launches as the pack model, the pin holds the name, and the 
   assert.throws(() => verify(p.repo, pins, after, base), /model route fingerprint mismatch/);
   // The review round runs the pinned roles, whatever the newer pack would resolve.
   assert.equal(resolveReviewRoles(config, after, pins.roles)['code-review'].model, packModel('code-review', 'gpt'));
-  // A name equal to the pack's model is pinned by the product (AE2): the newer pack does not move it.
-  const named = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: packModel('worker-default', 'gpt') } } } } });
-  assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: after }).roles['worker-default'].model, packModel('worker-default', 'gpt'));
-  // Old pins with the legacy reviewer stay valid; a missing attempt pack folder refuses with «start a new attempt».
+  // A manual pin stays pinned by the product: the newer pack does not move it,
+  // including a pin that matched the previous pack's default.
+  const pinnedGpt = 'gpt-fixture-pinned';
+  const named = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: pinnedGpt } } } } });
+  assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: after }).roles['worker-default'].model, pinnedGpt);
+  const olderPack = pack(root, 'pack-older', settings => {
+    settings.models.roles['worker-default'].gpt.model = pinnedGpt;
+  });
+  assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: olderPack }).roles['worker-default'].model, pinnedGpt);
+  assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: after }).roles['worker-default'].model, pinnedGpt);
+  // Old pins with the legacy reviewer stay valid across a newer base commit; a missing attempt pack folder refuses with «start a new attempt».
   const legacy = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: before, legacyReviewer: true });
   assert.deepEqual(Object.keys(legacy.roles).sort(), ['autoreview', 'worker-default']);
   assert.doesNotThrow(() => verify(p.repo, legacy, before, named));
