@@ -31,7 +31,7 @@
 | Выбор | `mode` | Как запустить |
 | --- | --- | --- |
 | Claude по короткому имени, чат в Claude | `claude-agent` | Вызов `Agent`. Разведчики общие, из плагина (`mono:linear-scout`, `mono:code-scout`, `mono:web-scout`), `--definition` не нужен. Передай `model` и `effort` из `agentParams`, если они там есть |
-| GPT, чат в Codex | `codex-agent` | Встроенный субагент с `fork_turns: "none"`, выданными `model` и `effort` и телом определения из `agents/` без шапки |
+| GPT, чат в Codex | `codex-agent` | Встроенный субагент с `fork_turns: "none"`, параметрами `model` и `effort` из `agentParams` (если `model` там нет, не передавай её) и телом определения из `agents/` без шапки |
 | Другая программа, точная модель Claude или чат в Antigravity (своего помощника Mono там нет), в Workbench и вне его | `claude-cli`, `codex-cli`, `agy-cli` | Один процесс с одним ответом, команда ниже |
 
 ```sh

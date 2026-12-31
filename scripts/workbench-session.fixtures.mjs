@@ -672,10 +672,12 @@ test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and secon
     const choice = { engine, model, effort: 'high' };
     write(f.file, { ...product, models: { roles: { scout: choice, 'idea-helper': choice, 'second-voice': choice, 'stage-research': choice } } });
     for (const role of ['scout', 'idea-helper', 'second-voice']) {
-      const { mode: one, ...left } = check(claude, 'claude-code', role, '--kind', 'code');
-      const { mode: two, ...right } = check(codex, 'codex', role, '--kind', 'code');
+      const { mode: one, agentParams: oneParams, ...left } = check(claude, 'claude-code', role, '--kind', 'code');
+      const { mode: two, agentParams: twoParams, ...right } = check(codex, 'codex', role, '--kind', 'code');
       assert.deepEqual(right, left, role);
       assert.deepEqual([one, two], [fromClaude, role === 'second-voice' ? fromClaude : fromCodex], role);
+      assert.deepEqual(oneParams, undefined, role);
+      assert.deepEqual(twoParams, two === 'codex-agent' ? { model, effort: 'high' } : undefined, role);
     }
     assert.equal(check(codex, 'codex', 'stage-research').mode, 'workbench-session');
     const stage = env => ok(call(env, agents, 'stage', '--role', 'stage-research', '--config', f.file, '--project', record.url,
