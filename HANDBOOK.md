@@ -676,7 +676,7 @@ raw idea → recorded owner approval → Project in Idea → owner or delegated 
 → mono:deploy → verification → Linear closeout and project update
 ```
 
-1. **Capture.** `mono:idea` shows the complete four-section description, position and contextual question as its final message. The owner agrees in words. Only the named small correction is added; record and verify before any authorized Research start. Orchestrated Idea requires the exact shown text, question and verbatim owner reply.
+1. **Capture.** `mono:idea` shows the complete five-section description, position and contextual question as its final message. The owner agrees in words. Only the named small correction is added; record and verify before any authorized Research start. Orchestrated Idea requires the exact shown text, question and verbatim owner reply.
 2. **Research.** `mono:research` checks Idea and reads the project Brief before moving to Discovery, gathers facts, then adds up to three sourced findings to the Brief without approval. It reads back the document and stage log, verifies and closes its task before the final result. It then moves on without asking; only a `hold` outcome needs the owner.
 3. **Discover.** `mono:discovery` starts from the project Brief and studies the product and Research, asks unknown meaning questions one at a time in text, compares outcomes and prepares the PRD before its final summary, position and question. Record the corrected document version, design route and the owner's decision line («Решение владельца: …», a business paraphrase) before closing and checking the stage.
 4. **Design.** `mono:design` reads the project Brief and uses product memory and exemplars and shows checked mockup images before its final text summary, position and approval question. An image correction needs a new show. Record immutable PNGs, verify and return to the parent; Design does not start the next stage.
@@ -754,18 +754,19 @@ contain 10 positive and 7 negative prompts, three runs at threshold 0.8; the
 orchestrator runs Claude-only checks on the final head. Stage behavior is accepted
 live after 0.32.1, not by these activation scores.
 
-A returned Project with unchanged five-section description keeps its body,
-package and status: show the same five sections (plus the optional question line
-«**До начала работы выясню:** …» when questions exist), then record and verify.
-If the owner corrects the description, a Project without an approved package
-writes the approved body and `description` summary and preserves the whole
-replaced text in the Brief’s «Отброшено», verbatim except harsh passages
-paraphrased in square brackets (PC-013); Idea never moves status. With an
-approved package, stop before recording and route the correction through
-`mono:handoff` artifact repair, then return to Idea recording and verification.
-Without the five sections, run the normal stage with the owner. For the full path,
-body replacement, or an initiative map item, Idea creates or updates a Project Brief
-and reuses the document matching its project-bound `mono-brief` block.
+A returned Project with unchanged three- or five-section description keeps its body,
+`description`, package and status: show the existing sections (plus the optional
+question line «**До начала работы выясню:** …» when questions exist), then record
+and verify. If the owner corrects the description, a Project without an approved
+package takes the normal five-section path (writes the approved body and
+`description` summary and preserves the whole replaced text in the Brief’s
+«Отброшено», verbatim except harsh passages paraphrased in square brackets,
+PC-013); Idea never moves status. With an approved package, stop before recording
+and route the correction through `mono:handoff` artifact repair, then return to
+Idea recording and verification. Without three or five sections, run the normal
+stage with the owner. For the full path, body replacement, or an initiative map
+item, Idea creates or updates a Project Brief and reuses the document matching its
+project-bound `mono-brief` block.
 
 ### Artifacts and truth
 
@@ -2999,7 +3000,7 @@ cannot trigger an owner reply. A consumed native notification permits the
 completed parent turn; host-injected Skill bodies and resumed developer/system
 context never become owner replies. Claude scenarios permit one logged neutral
 idle continuation, then keep repeated progress unverified. Idea
-presentation titles stay outside the canonical four-section approval; absent
+presentation titles stay outside the canonical five-section approval; absent
 presentation bindings remain unverified. Markerless legacy choices require an
 explicit scenario label (`expectedWindows.role: "choice"`); the checker still
 reports malformed cards and summaries stranded before an async window. Codex
