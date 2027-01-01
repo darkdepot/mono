@@ -584,7 +584,7 @@ test('MONO-1457 r1: settings-show webScout matches agent-launch check across pro
     });
   }
 
-  await t.test('--to older pack without scout.web keeps Claude/Anthropic', () => {
+  await t.test('--to older pack without scout.web shows "как обычный разведчик" instead of sonnet/medium', () => {
     fs.rmSync(profileFile, { force: true });
     const older = path.join(dir, 'older-no-web');
     for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(older, name), { recursive: true });
@@ -594,17 +594,22 @@ test('MONO-1457 r1: settings-show webScout matches agent-launch check across pro
     delete olderDefaults.models.roles.scout.web;
     fs.writeFileSync(olderDefaultsFile, JSON.stringify(olderDefaults));
 
-    const codexFile = scratchFile(path.join(dir, 'codex-to'), { ...base, models: { roles: { scout: { engine: 'codex', model: 'gpt-latest', effort: 'low' } } } });
-    const launch = checkWeb(codexFile, 'claude-code');
-    const cmpJson = JSON.parse(runShow('--config', codexFile, '--to', older, '--json').stdout);
-    const cmpText = runShow('--config', codexFile, '--to', older).stdout;
-    const cmpLine = cmpText.split('\n').find(line => line.startsWith('Веб-разведчик (карантин Claude): '));
-    assert.equal(cmpJson.webScout.family.change, undefined);
-    assert.equal(cmpJson.webScout.provider.change, undefined);
-    assert.deepEqual(cmpJson.webScout.model.change, { from: launch.model, to: olderDefaults.models.roles.scout.claude.model });
-    assert.deepEqual(cmpJson.webScout.effort.change, { from: launch.effort, to: olderDefaults.models.roles.scout.claude.effort });
-    assert.ok(cmpLine && cmpLine.includes(`модель сменится с ${launch.model} на ${olderDefaults.models.roles.scout.claude.model}`), cmpLine);
-    assert.match(cmpLine, /в карантине не используется/, cmpLine);
-    assert.doesNotMatch(cmpLine, /семья сменится|провайдер сменится|openai/i, cmpLine);
+    for (const [caseName, cfg] of [
+      ['default', base],
+      ['codex fallback', { ...base, models: { roles: { scout: { engine: 'codex', model: 'gpt-latest', effort: 'low' } } } }],
+    ]) {
+      const cfgFile = scratchFile(path.join(dir, `to-old-${caseName.replace(/\s+/g, '-')}`), cfg);
+      const cmpJson = JSON.parse(runShow('--config', cfgFile, '--to', older, '--json').stdout);
+      const cmpText = runShow('--config', cfgFile, '--to', older).stdout;
+      const cmpLine = cmpText.split('\n').find(line => line.startsWith('Веб-разведчик (карантин Claude): '));
+      assert.equal(cmpJson.webScout.family.change, undefined, caseName);
+      assert.equal(cmpJson.webScout.provider.change, undefined, caseName);
+      assert.equal(cmpJson.webScout.model.change, undefined, caseName);
+      assert.equal(cmpJson.webScout.effort.change, undefined, caseName);
+      assert.deepEqual(cmpJson.webScout.change, { to: 'как обычный разведчик' }, caseName);
+      assert.ok(cmpLine && cmpLine.includes('как обычный разведчик'), cmpLine);
+      assert.doesNotMatch(cmpLine, /сменится с .* на sonnet|сменится с .* на medium|семья сменится|провайдер сменится/i, cmpLine);
+      if (caseName === 'codex fallback') assert.match(cmpLine, /в карантине не используется/, cmpLine);
+    }
   });
 });

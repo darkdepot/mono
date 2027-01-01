@@ -65,8 +65,8 @@ export function modelMismatch(role, route) {
   if (!['claude', 'codex', 'antigravity'].includes(route?.engine)) return null;
   const engine = route.engine, model = String(route.model ?? ''), name = HOST_NAMES[engine];
   if ((engine === 'claude' && (/^gpt-/u.test(model) || /^gemini-/u.test(model))) ||
-      (engine === 'codex' && (/^(claude-|opus|sonnet|haiku)/u.test(model) || /^gemini-/u.test(model))) ||
-      (engine === 'antigravity' && (/^gpt-/u.test(model) || /^(opus|sonnet|haiku)/u.test(model)))) {
+      (engine === 'codex' && (/^(claude-|opus|sonnet|haiku|fable)/u.test(model) || /^gemini-/u.test(model))) ||
+      (engine === 'antigravity' && (/^gpt-/u.test(model) || /^(opus|sonnet|haiku|fable)/u.test(model)))) {
     return `${role} (${model}): модель другой семьи, выбран ${name}`;
   }
   return null;

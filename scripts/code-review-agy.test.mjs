@@ -192,3 +192,24 @@ test('MONO-1449: roleInvocation omits --model for gpt-latest and gemini-latest a
   assert.equal(modelFamily(latestPinned['code-review'], packRoot), 'antigravity');
   assert.equal(modelFamily(latestPinned['code-review-checker'], packRoot), 'gpt');
 });
+
+test('MONO-1467: Antigravity review honors embedded effort in model name without separate effort and lets explicit effort win', t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-fused-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const invoke = route => roleInvocation('code-review', route, { scratch, worktree: scratch, schemaFile: 'schema.json' }).args;
+  const val = (args, flag) => args[args.indexOf(flag) + 1];
+  const claudeLow = `${CLAUDE_PIN}-low`;
+
+  for (const [override, expectedEffort] of [
+    [{ model: 'gemini-4-neon-low' }, 'low'],
+    [{ engine: 'antigravity', model: claudeLow }, 'low'],
+    [{ model: 'gemini-4-neon-low', effort: 'high' }, 'high'],
+    [{ engine: 'antigravity', model: claudeLow, effort: 'high' }, 'high'],
+  ]) {
+    const resolved = resolveReviewRoles({ models: { roles: { 'code-review': override } } }, packRoot)['code-review'];
+    assert.equal(resolved.effort, expectedEffort, JSON.stringify(override));
+    const args = invoke(resolved);
+    assert.equal(val(args, '--model'), override.model);
+    assert.equal(val(args, '--effort'), expectedEffort);
+  }
+});

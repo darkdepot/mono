@@ -4079,7 +4079,7 @@ function policyRoles(text, defaults) {
     const followsHost = defaults.models.roles[role].hostFamily === "same";
     const hosts = followsHost ? /^claude-code: ([^;\s]+); codex: ([^;\s]+)$/.exec(model) : null;
     if (role === "orchestrator" ? model !== "session-selected" : followsHost
-      ? !hosts || !isPolicyModelId(hosts[1]) || !isPolicyModelId(hosts[2]) : !isPolicyModelId(model)) throw new Error(`invalid model id for ${role}`);
+      ? !hosts || !isPolicyModelId(hosts[1]) || !isPolicyModelId(hosts[2]) : !isPolicyModelId(model)) throw new Error(`invalid model id for ${role}: ${model}`);
     if (role === "orchestrator" ? effort !== "n/a" : role === "autoreview"
       ? effort !== LEGACY_REVIEW_EFFORT
       : role === "scout" ? effort !== "claude-code: medium; codex: high"
@@ -4477,10 +4477,14 @@ async function validateModelPolicyFixtures() {
       }), `${SETTINGS_DEFAULTS_PATH}: versioned model id forbidden: ${versioned}`);
       negative(`versioned ${family} in model-policy.md`, () => change(MODEL_POLICY_PATH, (text) =>
         policyRole ? cell(text, policyRole, 1, versioned) : text.replace("gemini-latest", versioned), { sync: false }),
-        policyRole ? `invalid model id for ${policyRole}` : `${MODEL_POLICY_PATH}: versioned model id forbidden: ${versioned}`);
+        policyRole ? `invalid model id for ${policyRole}: ${versioned}` : `${MODEL_POLICY_PATH}: versioned model id forbidden: ${versioned}`);
       negative(`versioned ${family} in agents/research.md`, () => change("agents/research.md",
         (text) => text.replace(/^model: opus$/m, `model: ${versioned}`)), `agents/research.md: versioned model id forbidden: ${versioned}`);
     }
+    const versionedVoice = fabricated("gpt", "voice");
+    negative("versioned second-voice in model-policy.md names model", () => change(MODEL_POLICY_PATH,
+      (text) => cell(text, "second-voice", 1, versionedVoice), { sync: false }),
+      `invalid model id for second-voice: ${versionedVoice}`);
     // Tool version strings like claude-code-2.1.0 are not model versions; dot/space/underscore/tier variants are caught.
     change(MODEL_POLICY_PATH, (text) => `${text}\nCLI: claude-code-2.1.0\n`, { sync: false });
     check(); restore(); check();

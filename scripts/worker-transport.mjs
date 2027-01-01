@@ -75,10 +75,9 @@ export function resolveWebScoutRoute(config, profileSources = {}, { packRoot } =
   const defaults = packDefaults(packRoot).models;
   const webDefault = defaults.roles.scout.web ?? defaults.roles.scout.claude;
   const override = config?.models?.roles?.scout ?? {};
-  let configured = roleRoute("scout", config, { host: "claude-code", packRoot });
-  const named = namedModelEffort(configured, override.effort);
-  if (named) configured = { ...configured, effort: named };
-  if (configured.engine === "claude" && modelFamily(configured, packRoot) === "claude") {
+  const configured = roleRoute("scout", config, { host: "claude-code", packRoot });
+  const family = modelFamily(configured, packRoot);
+  if (configured.engine === "claude" && family === "claude") {
     const alias = typeof override.model === "string" && Object.hasOwn(defaults.aliases, override.model) ? override.model : null;
     const explicitModel = profileSources.model === "pack" ? false : override.model !== undefined && alias === null;
     const route = explicitModel
@@ -99,6 +98,9 @@ export function resolveWebScoutRoute(config, profileSources = {}, { packRoot } =
     return { route, sources, standard: webDefault.model, alias, values, modelFallback: null };
   }
   const fallbackBase = roleRoute("scout", {}, { host: "claude-code", packRoot });
+  const requestedEffort = override.effort
+    ?? (configured.engine === "antigravity" || family === "antigravity"
+      ? resolveAgyModel(configured.model).effort : null);
   return {
     route: { ...fallbackBase, model: webDefault.model, effort: webDefault.effort },
     sources: { engine: "pack", model: "pack", effort: "pack", provider: "pack" },
@@ -107,7 +109,7 @@ export function resolveWebScoutRoute(config, profileSources = {}, { packRoot } =
     values: { family: null, model: null, effort: null, provider: null },
     modelFallback: {
       requestedModel: configured.model,
-      requestedEffort: configured.effort,
+      ...(requestedEffort ? { requestedEffort } : {}),
       reason: "карантин web-scout работает только в Claude",
     },
   };

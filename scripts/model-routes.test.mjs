@@ -8,15 +8,17 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { resolveModelRoutes, attemptModelConfig, digest, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE, WORKER_ROLES, REVIEW_ROUND_ROLES } from './runtime.mjs';
+import { resolveModelRoutes, resolveWorkerRole, attemptModelConfig, digest, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE, WORKER_ROLES, REVIEW_ROUND_ROLES } from './runtime.mjs';
 import { verifyModelPins } from './gate.mjs';
-import { resolveReviewRoles, roleFailureCause, ENVIRONMENT_CAUSES } from './code-review.mjs';
+import { resolveReviewRoles, roleInvocation, roleFailureCause, ENVIRONMENT_CAUSES } from './code-review.mjs';
 import { uncountedReason } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
 import { activeProfile, takesProfile } from './model-profiles.mjs';
 import { resolveWorkerPins, withLiveProfile } from './orchestrator/launch.mjs';
-import { agentRoute, launchView } from './agent-launch.mjs';
+import { agentRoute, launchView, prepareAgentLaunch } from './agent-launch.mjs';
 import { ROLE_LABELS, settingsView } from './settings-show.mjs';
+import { spawnAgentParams, workerLaunch, workerTransport } from './worker-transport.mjs';
+import { modelMismatch } from './login-preflight.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
@@ -418,5 +420,162 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
         for (const role of ['worker-default', 'code-review', 'code-review-checker']) assert.equal(shown.get(ROLE_LABELS[role]).ok, true, `${name}: ${role} stays working`);
       }
     });
+  }
+});
+
+test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout, and reviewer; explicit effort wins; started pins stay intact', async t => {
+  const root = scratch(t), p = product(root), file = path.join(p.repo, CONFIG_FILE);
+  liveProfile(t, root)(null);
+  const claudeLow = ['claude', 'opus', '5', '5', 'low'].join('-');
+  const agy = workerTransport('agy-cli');
+  const argVal = (args, flag) => args[args.indexOf(flag) + 1];
+
+  for (const model of ['gemini-4-neon-low', claudeLow]) {
+    const cfg = {
+      models: {
+        roles: {
+          'worker-default': { engine: 'antigravity', model },
+          'worker-complex': { engine: 'antigravity', model },
+          scout: { engine: 'antigravity', model },
+          'code-review': { engine: 'antigravity', model },
+          'code-review-checker': { engine: 'antigravity', model },
+        },
+      },
+    };
+    const base = p.commit({ [CONFIG_FILE]: cfg });
+    const worker = resolveWorkerRole('worker-default', cfg, 'agy-cli', { packRoot: OWN });
+    const complex = resolveWorkerRole('worker-complex', cfg, 'agy-cli', { packRoot: OWN });
+    const scout = agentRoute({ role: 'scout', host: 'codex', file });
+    const review = resolveReviewRoles(cfg, OWN);
+    assert.deepEqual(
+      [worker.effort, complex.effort, scout.effort, review['code-review'].effort, review['code-review-checker'].effort],
+      ['low', 'low', 'low', 'low', 'low'],
+      `${model}: fused effort must apply to every role`,
+    );
+
+    const cliInv = agy.invocation(
+      { worktree: p.repo, model_launch: { model_parameter: worker.model, effort_parameter: worker.effort } },
+      { reportsDir: p.repo, prompt: 'go', resume: false },
+    );
+    assert.equal(argVal(cliInv.args, '--effort'), 'low', `${model}: agy-cli worker --effort`);
+    const wbParams = spawnAgentParams(
+      { issue: 'MONO-1', worktree: p.repo, dispatchFile: '/tmp/d.md', transport: 'agy-cli', model: worker.model, effort: worker.effort },
+      { title: 'Demo', timing: 't' },
+    );
+    assert.equal(wbParams.effort, 'low', `${model}: Workbench spawn effort`);
+    const revInv = roleInvocation('code-review', review['code-review'], { scratch: root, worktree: p.repo, schemaFile: 's.json' });
+    assert.equal(argVal(revInv.args, '--effort'), 'low', `${model}: reviewer --effort`);
+
+    const view = settingsView({ file, packRoot: OWN });
+    assert.deepEqual(view.roles['worker-default'].codex.effort, { value: null, resolved: 'low', source: 'product' });
+    assert.deepEqual(view.roles['code-review'].codex.effort, { value: null, resolved: 'low', source: 'product' });
+
+    // Explicit effort beats embedded suffix across all roles.
+    const explicitCfg = {
+      models: {
+        roles: {
+          'worker-default': { engine: 'antigravity', model, effort: 'high' },
+          scout: { engine: 'antigravity', model, effort: 'high' },
+          'code-review': { engine: 'antigravity', model, effort: 'high' },
+        },
+      },
+    };
+    p.commit({ [CONFIG_FILE]: explicitCfg });
+    assert.equal(resolveWorkerRole('worker-default', explicitCfg, 'agy-cli', { packRoot: OWN }).effort, 'high');
+    assert.equal(agentRoute({ role: 'scout', host: 'codex', file }).effort, 'high');
+    assert.equal(resolveReviewRoles(explicitCfg, OWN)['code-review'].effort, 'high');
+
+    // Started attempts (pins) preserve their model & effort:
+    // 1) A pin created on the new rule survives later product config changes.
+    const newPins = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: OWN, workerTransport: 'agy-cli' });
+    assert.equal(newPins.roles['worker-default'].effort, 'low');
+    assert.equal(newPins.roles['code-review'].effort, 'low');
+    const changed = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { engine: 'antigravity', model, effort: 'high' } } } } });
+    assert.doesNotThrow(() => verify(p.repo, newPins, OWN, changed));
+    assert.equal(resolveReviewRoles(explicitCfg, OWN, newPins.roles)['code-review'].effort, 'low');
+
+    // 2) A historical pin recorded before this fix (with effort='high' from role default) stays valid,
+    //    while a tampered effort is still rejected.
+    const legacyRoute = route => {
+      const bare = { ...route, effort: 'high' };
+      delete bare.fingerprint;
+      return { ...bare, fingerprint: digest({ route: bare, configDigest: newPins.configDigest }) };
+    };
+    const historicalWorkerOnly = {
+      ...newPins,
+      roles: {
+        ...newPins.roles,
+        'worker-default': legacyRoute(newPins.roles['worker-default']),
+      },
+    };
+    assert.doesNotThrow(() => verify(p.repo, historicalWorkerOnly, OWN, changed));
+    assert.deepEqual(
+      resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: historicalWorkerOnly }),
+      historicalWorkerOnly,
+    );
+    const historicalBoth = {
+      ...historicalWorkerOnly,
+      roles: {
+        ...historicalWorkerOnly.roles,
+        'code-review': legacyRoute(newPins.roles['code-review']),
+        'code-review-checker': legacyRoute(newPins.roles['code-review-checker']),
+      },
+    };
+    assert.doesNotThrow(() => verify(p.repo, historicalBoth, OWN, changed));
+    const tampered = {
+      ...newPins,
+      roles: {
+        ...newPins.roles,
+        'worker-default': { ...newPins.roles['worker-default'], effort: 'medium' },
+      },
+    };
+    assert.throws(() => verify(p.repo, tampered, OWN, changed), /fingerprint mismatch/);
+  }
+});
+
+test('MONO-1467 p2: short Claude names on Antigravity are rejected identically across all roles', async t => {
+  const root = scratch(t), p = product(root), file = path.join(p.repo, CONFIG_FILE);
+  const prevHost = process.env.MONO_HOST;
+  process.env.MONO_HOST = 'cli';
+  t.after(() => { if (prevHost === undefined) delete process.env.MONO_HOST; else process.env.MONO_HOST = prevHost; });
+  const setProfile = liveProfile(t, root);
+  setProfile(null);
+  for (const shortName of ['opus', 'sonnet', 'haiku', 'fable']) {
+    const expected = role => `${role} (${shortName}): модель другой семьи, выбран Antigravity`;
+    assert.equal(modelMismatch('stage-idea', { engine: 'antigravity', model: shortName }), expected('stage-idea'));
+
+    // Product config across every role family.
+    const workerCfg = { models: { roles: { 'worker-default': { engine: 'antigravity', model: shortName }, 'worker-complex': { engine: 'antigravity', model: shortName } } } };
+    const workerBase = p.commit({ [CONFIG_FILE]: workerCfg });
+    assert.throws(() => resolveWorkerRole('worker-default', workerCfg, 'agy-cli', { packRoot: OWN }), { message: expected('worker-default') });
+    assert.throws(() => resolveWorkerRole('worker-complex', workerCfg, 'agy-cli', { packRoot: OWN }), { message: expected('worker-complex') });
+    assert.throws(() => resolveWorkerPins({ worktree: p.repo, base: workerBase, packRoot: OWN }), { message: expected('worker-default') });
+    assert.equal(settingsView({ file, packRoot: OWN }).roles['worker-default'].codex.error, expected('worker-default'));
+
+    const reviewCfg = { models: { roles: { 'code-review': { engine: 'antigravity', model: shortName } } } };
+    assert.throws(() => resolveReviewRoles(reviewCfg, OWN), { message: expected('code-review') });
+    const checkerCfg = { models: { roles: { 'code-review-checker': { engine: 'antigravity', model: shortName } } } };
+    assert.throws(() => resolveReviewRoles(checkerCfg, OWN), { message: expected('code-review-checker') });
+
+    for (const [role, extra] of [
+      ['scout', { kind: 'code' }],
+      ['idea-helper', {}],
+      ['second-voice', {}],
+      ['qa', {}],
+      ['stage-idea', {}],
+      ['stage-design', {}],
+    ]) {
+      p.commit({ [CONFIG_FILE]: { models: { roles: { [role]: { engine: 'antigravity', model: shortName } } } } });
+      assert.throws(() => agentRoute({ role, host: 'claude-code', file }), { message: expected(role) }, `${role} ${shortName} agentRoute`);
+      await assert.rejects(() => prepareAgentLaunch({ role, host: 'claude-code', file, ...extra }), { message: expected(role) }, `${role} ${shortName} prepareAgentLaunch`);
+      assert.equal(settingsView({ file, packRoot: OWN }).roles[role]['claude-code'].error, expected(role), `${role} ${shortName} settingsView`);
+    }
+
+    // Personal profile also rejects short Claude names on Antigravity (including fable).
+    p.commit({ [CONFIG_FILE]: {} });
+    setProfile({ a: { roles: { 'worker-default': { engine: 'antigravity', model: shortName }, scout: { engine: 'antigravity', model: shortName } } } });
+    assert.equal((await launchView({ role: 'worker-default', host: 'codex', file })).problem, expected('worker-default'));
+    assert.equal((await launchView({ role: 'scout', host: 'claude-code', file })).problem, expected('scout'));
+    setProfile(null);
   }
 });

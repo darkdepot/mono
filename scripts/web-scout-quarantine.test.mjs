@@ -189,6 +189,33 @@ test('MONO-1455 / MONO-1457: explicit Claude model or effort overrides scout.web
   assert.deepEqual([fromClaudeProfile.engine, fromClaudeProfile.model, fromClaudeProfile.effort, Object.hasOwn(fromClaudeProfile, 'modelFallback')], ['claude', 'sonnet', 'medium', false]);
 });
 
+test('MONO-1467 p5: modelFallback omits requestedEffort unless given explicitly or in model name', async t => {
+  const f = workspace(t);
+  const prevProfiles = process.env.MONO_MODEL_PROFILES_FILE;
+  t.after(() => { if (prevProfiles === undefined) delete process.env.MONO_MODEL_PROFILES_FILE; else process.env.MONO_MODEL_PROFILES_FILE = prevProfiles; });
+  process.env.MONO_MODEL_PROFILES_FILE = path.join(f.dir, 'no-profiles.json');
+  const claudeLow = ['claude', 'opus', '5', '5', 'low'].join('-');
+
+  for (const [label, scout, expectedEffort] of [
+    ['bare gpt without effort', { model: 'gpt-fixture-sol' }, undefined],
+    ['codex without effort', { engine: 'codex', model: 'gpt-latest' }, undefined],
+    ['antigravity plain without effort', { engine: 'antigravity', model: 'gemini-4-neon' }, undefined],
+    ['bare gemini-4-neon-low', { model: 'gemini-4-neon-low' }, 'low'],
+    ['antigravity gemini-4-neon-low', { engine: 'antigravity', model: 'gemini-4-neon-low' }, 'low'],
+    ['antigravity claude-low', { engine: 'antigravity', model: claudeLow }, 'low'],
+    ['explicit effort beats name', { model: 'gemini-4-neon-low', effort: 'high' }, 'high'],
+  ]) {
+    const file = f.write(`${label.replace(/[^a-z0-9]+/gi, '-')}/${CONFIG_FILE}`, { models: { roles: { scout } } });
+    const prep = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file });
+    assert.equal(prep.modelFallback?.requestedModel, scout.model, label);
+    if (expectedEffort === undefined) {
+      assert.equal(Object.hasOwn(prep.modelFallback, 'requestedEffort'), false, `${label}: unexpected requestedEffort=${prep.modelFallback?.requestedEffort}`);
+    } else {
+      assert.equal(prep.modelFallback?.requestedEffort, expectedEffort, label);
+    }
+  }
+});
+
 test('MONO-1455 r1: trimmed key redaction, proxy credentials redaction, and runtime modelFallback', async t => {
   const f = workspace(t);
   const exaTrim = 'exa_trim_secret_1234', niaTrim = 'nia_trim_secret_5678', proxyPass = 'proxyPass9876';

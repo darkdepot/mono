@@ -188,7 +188,7 @@ export function verifyModelPins(request, base) {
           throw new Error(`model route fingerprint mismatch: ${role} (host codex: ${detail(second.error)})`, { cause: second.error });
         requireThat(false, `model route fingerprint mismatch: ${role}`);
       }
-      requireThat(expected === canonical(resolveRole(role, config, options)), `model route fingerprint mismatch: ${role}`);
+      requireThat(expected === canonical(resolveRole(role, config, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
     }
   } else requireThat(config.models === undefined, 'modelRoutes launch pins required for product model overrides');
   requireThat(['tiny', 'standard', 'deep', 'risky'].includes(request.risk) && (!request.critical || request.risk === 'risky'), 'unresolved final risk route');

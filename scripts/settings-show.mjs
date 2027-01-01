@@ -47,7 +47,7 @@ function roleView(role, host, settings, defaults) {
   const source = field => settings.sources[`models.${host}.${role}.${field}`] ?? 'pack';
   const standard = defaults.models.roles[role]?.[family]?.model ?? null;
   const effortKey = role === 'autoreview' ? 'effortByRisk' : 'effort';
-  const named = !/^(worker|code-review|autoreview)/u.test(role) ? namedModelEffort(route, override.effort) : null;
+  const named = role !== 'autoreview' ? namedModelEffort(route, override.effort) : null;
   // The provider is shown only by the credential variable's name, never a value.
   const provider = { value: override.provider ?? null, resolved: { ...route.provider, credentialEnv: route.credentialEnv ?? null },
     source: settings.sources[`models.${host}.${role}.provider`] ?? (Object.hasOwn(override, 'provider') ? 'product' : 'pack') };
@@ -158,8 +158,8 @@ function recipeFrom(merged, packRoot) {
   catch { return null; }
 }
 
-function webScoutView(settings, defaults, packRoot, active, nextView) {
-  if (!defaults.models.roles.scout) return null;
+function webScoutView(settings, defaults, packRoot, active, next) {
+  if (!defaults.models.roles.scout?.web) return null;
   const scoped = roleScope(settings.merged, 'scout', defaults.models);
   const { config, sources: profileSources } = Object.hasOwn(active.roles, 'scout')
     ? withProfile(scoped, 'scout', { host: 'claude-code', packRoot, active })
@@ -179,9 +179,16 @@ function webScoutView(settings, defaults, packRoot, active, nextView) {
     provider: { value: values.provider, resolved: { ...route.provider, credentialEnv: route.credentialEnv ?? null }, source: sources.provider },
     ...(modelFallback ? { modelFallback } : {}),
   };
-  if (nextView && !nextView.error) for (const part of ['family', 'model', 'effort', 'provider'])
-    if (view[part].source === 'pack' && nextView[part] && !same(view[part].resolved, nextView[part].resolved))
-      view[part].change = { from: view[part].resolved, to: nextView[part].resolved };
+  if (next) {
+    const nextView = next.webScout;
+    if (nextView && !nextView.error) {
+      for (const part of ['family', 'model', 'effort', 'provider'])
+        if (view[part].source === 'pack' && nextView[part] && !same(view[part].resolved, nextView[part].resolved))
+          view[part].change = { from: view[part].resolved, to: nextView[part].resolved };
+    } else if (!nextView) {
+      view.change = { to: 'как обычный разведчик' };
+    }
+  }
   return view;
 }
 
@@ -219,7 +226,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
     const other = next.values.find(entry => entry.key === row.key);
     if (row.source === 'pack' && other && !same(row.resolved, other.resolved)) row.change = { from: row.resolved, to: other.resolved };
   }
-  const webScout = webScoutView(settings, defaults, packRoot, active, next?.webScout);
+  const webScout = webScoutView(settings, defaults, packRoot, active, next);
   const duplicateWarning = duplicateConfigWarning(worktree ? path.resolve(worktree) : file ? configRepo(path.resolve(file)) : null);
   return {
     file: file ?? (worktree ? configFile(worktree) : null), pack: { root: packRoot, version: version(packRoot) },
@@ -284,7 +291,8 @@ export function renderText(view) {
     else for (let i = 0; i < hostNames.length; i++) lines.push(`${label} (${HOST_LABELS[hostNames[i]] ?? hostNames[i]}): ${roleLines[i]}`);
     if (role === 'scout' && view.webScout) {
       const note = view.webScout.modelFallback ? ` (выбранная ${view.webScout.modelFallback.requestedModel} в карантине не используется)` : '';
-      lines.push(`Веб-разведчик (карантин Claude): ${roleLine(view.webScout)}${note}`);
+      const change = view.webScout.change ? `; в паке ${view.comparison?.version ?? view.comparison?.to}: ${view.webScout.change.to}` : '';
+      lines.push(`Веб-разведчик (карантин Claude): ${roleLine(view.webScout)}${change}${note}`);
     }
   }
   lines.push('', 'Остальное:', ...view.values.map(valueText));
