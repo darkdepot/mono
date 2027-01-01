@@ -1,0 +1,9 @@
+Package {
+    name: "mono_cli"
+    version: "0.109.0"
+    entry: "mono_cli.main"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "mono_posix", allow_ffi: true }
+    ]
+}

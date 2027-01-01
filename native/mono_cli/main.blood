@@ -1,0 +1,46 @@
+namespace mono_cli
+
+pub const CLI_VERSION: str = "0.109.0"
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("mono: stdout write failed: ${kind.message()}")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+priv fn usage_text() -> str {
+    "Usage: mono <command> [args...]\n\nCommands:\n  docs-check       Check docs/ against the repository\n  read-budget      Measure skill read budget\n  validate-plugin  Verify plugin manifests and skill paths\n\nOptions:\n  -h, --help       Show this help message\n  -V, --version    Show version\n"
+}
+
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("mono: missing command (run `mono --help` for usage)")
+        return 2u8
+    }
+    let cmd = args[0]
+    let sub: Vec<str> = []
+    for i in 1..args.len() {
+        sub.push(args[i].clone())
+    }
+    match cmd {
+        "--help" | "-h" | "help" => write_stdout(usage_text()),
+        "--version" | "-V" => write_stdout("mono $CLI_VERSION\n"),
+        "docs-check" => run_docs_check(sub),
+        "read-budget" => run_read_budget(sub),
+        "validate-plugin" => run_validate_plugin(sub),
+        _ => {
+            std.sys.Stdio.eprintln("mono: unknown command '$cmd' (run `mono --help` for usage)")
+            2u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        dispatch(std.os.args())
+    }
+}

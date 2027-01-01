@@ -44,6 +44,11 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 
 `scripts/validate-workflow.mjs` validates structure and scratch fixtures so prose stays free to reword: put required literals in `MACHINE_TOKENS` (never pin sentences), keep the four `references/contracts/` SHA-256 fingerprints unless explicitly changing a contract, and record removed pins + replacements in the PR.
 
+## Native Binary (`native/`)
+
+The Blood `0.0.30` workspace (`mono_posix` + `mono_cli`) lives under `native/`.
+Its coding laws, UTF-8 rules, FFI isolation (`mono_posix` only), and `blood check`/`test`/`lint` commands are in `native/AGENTS.md`.
+
 ## Deeper Docs
 
 [HANDBOOK.md](HANDBOOK.md) ([Skills](HANDBOOK.md#skills), [Documentation Map](HANDBOOK.md#documentation-map)), `references/contracts/`, `templates/`, `skills/<name>/SKILL.md`.

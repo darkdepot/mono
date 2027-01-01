@@ -1,0 +1,6 @@
+namespace mono_cli
+
+pub fn run_docs_check(_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.eprintln("mono: docs-check is not implemented yet")
+    1u8
+}
