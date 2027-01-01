@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, roleScope, sectionLabel, settingsFile, settingsHosts } from './settings.mjs';
 import { layPersonalRoles, redactError, resolveRole, REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
-import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
+import { activeProfile, attemptPersonalRoles, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 import { namedModelEffort, resolveWebScoutRoute, workerLaunch } from './worker-transport.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
@@ -78,16 +78,21 @@ function profileSettings(settings, role, host, packRoot, active) {
     sources: { ...settings.sources, ...Object.fromEntries(Object.entries(sources).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
 
-// A review role as a review round resolves it: the product config plus review's own personal roles,
-// without failing on a broken worker-default model or worker transport.
+// A review role as a review round resolves it: the product config plus the attempt's personal roles,
+// checking review's own route first so foreign role errors never mask review errors, without failing on
+// worker-only checks (resolveWorkerRole / worker transport / worker-default modelMismatch).
 function reviewLaunch(settings, role, active, packRoot) {
-  const personalRoles = Object.fromEntries(
-    REVIEW_ROUND_ROLES.filter(name => Object.hasOwn(active.roles, name)).map(name => [name, active.roles[name]]),
-  );
+  const defaults = packDefaults(packRoot).models;
+  const personalRoles = attemptPersonalRoles(role, active) ?? {};
   const { config, sources } = layPersonalRoles(settings, personalRoles, packRoot);
-  const route = resolveRole(role, config, { packRoot });
-  const mismatch = Object.hasOwn(personalRoles, role) && modelMismatch(role, route);
+  const ownRoute = resolveRole(role, roleScope(config, role, defaults), { packRoot });
+  const mismatch = Object.hasOwn(personalRoles, role) && modelMismatch(role, ownRoute);
   if (mismatch) throw new Error(mismatch);
+  if (object(config.models?.roles)) {
+    const reviewRoles = Object.fromEntries(Object.entries(config.models.roles).filter(([name]) => REVIEW_ROUND_ROLES.includes(name)));
+    resolveRole(role, { ...config, models: { ...config.models, roles: reviewRoles } }, { packRoot });
+  }
+  const route = resolveRole(role, config, { packRoot });
   return { config, sources: sources[role] ?? {}, route };
 }
 

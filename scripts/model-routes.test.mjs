@@ -13,7 +13,7 @@ import { verifyModelPins } from './gate.mjs';
 import { resolveReviewRoles, roleInvocation, roleFailureCause, ENVIRONMENT_CAUSES } from './code-review.mjs';
 import { uncountedReason } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
-import { activeProfile, takesProfile } from './model-profiles.mjs';
+import { activeProfile, attemptPersonalRoles, takesProfile } from './model-profiles.mjs';
 import { resolveWorkerPins, withLiveProfile } from './orchestrator/launch.mjs';
 import { agentRoute, launchView, prepareAgentLaunch } from './agent-launch.mjs';
 import { ROLE_LABELS, settingsView } from './settings-show.mjs';
@@ -355,8 +355,7 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
   };
   const realReviewLaunch = (base, role) => {
     try {
-      const active = activeProfile().roles;
-      const personalRoles = Object.fromEntries(REVIEW_ROUND_ROLES.filter(name => Object.hasOwn(active, name)).map(name => [name, active[name]]));
+      const personalRoles = attemptPersonalRoles(role, activeProfile()) ?? {};
       const { config } = attemptModelConfig(p.repo, base, { personalRoles, packRoot: OWN });
       const route = resolveReviewRoles(config, OWN)[role];
       const mismatch = Object.hasOwn(personalRoles, role) && modelMismatch(role, route);
@@ -383,6 +382,7 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
     ['broken stage-research, profile overrides stage-research', { models: { roles: { 'stage-research': { engine: 'gpt' } } } }, { 'stage-research': { engine: 'codex' }, 'worker-default': { model: 'opus' } }, 'stage-research', 'product'],
     ['broken worker-complex, no profile', { models: { roles: { 'worker-complex': { engine: 'gpt' } } } }, null, 'worker-complex', 'product'],
     ['broken worker-complex, profile fixes worker-complex', { models: { roles: { 'worker-complex': { engine: 'gpt' } } } }, { 'worker-complex': { engine: 'codex' } }, 'worker-complex', 'product'],
+    ['broken worker-default alias, profile fixes worker-default', { models: { roles: { 'worker-default': { engine: 'codex', model: 'claude-latest' } } } }, { 'worker-default': { engine: 'codex', model: 'gpt-latest' } }, 'worker-default', 'product'],
     ['broken code-review, no profile', { models: { roles: { 'code-review': { engine: 'claude', model: 'gpt-fixture' } } } }, null, 'code-review', 'product'],
     ['broken code-review, profile fixes code-review', { models: { roles: { 'code-review': { engine: 'claude', model: 'gpt-fixture' } } } }, { 'code-review': { engine: 'claude', model: OPUS } }, null, null],
     ['clean settings, no profile', { models: { roles: { qa: { effort: 'low' } } } }, null, null, null],

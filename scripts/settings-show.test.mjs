@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
 import { resolveReviewRoles } from './code-review.mjs';
+import { resolveWorkerPins, withLiveProfile } from './orchestrator/launch.mjs';
 import { agentRoute, launchView } from './agent-launch.mjs';
 import { packDefaults } from './settings.mjs';
 import { settingsView, renderText } from './settings-show.mjs';
@@ -749,6 +750,109 @@ test('MONO-1478: settings-show matches launch acceptance for worker and review a
     assert.ok(text.stdout.includes('Основной исполнитель: семья Antigravity закреплена продуктом, модель opus-x-low закреплена продуктом, глубина low закреплена продуктом'), text.stdout);
     assert.ok(text.stdout.includes('Ревьюер кода: семья Antigravity закреплена продуктом, модель opus-x-low закреплена продуктом, глубина low закреплена продуктом'), text.stdout);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MONO-1478 r1: broken product worker-default alias with profile fix, without profile, and with broken review', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-1478-r1-'));
+  const home = path.join(dir, 'home');
+  const repo = path.join(dir, 'repo');
+  const profileFile = path.join(dir, 'model-profiles.json');
+  const prevProfile = process.env.MONO_MODEL_PROFILES_FILE;
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+  const env = {
+    ...process.env, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile,
+    GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  };
+  const git = (...args) => spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }).stdout.trim();
+  const runScript = (script, ...args) => spawnSync(process.execPath, [path.join(own, 'scripts', script), ...args], { cwd: own, env, encoding: 'utf8' });
+  const base = { schemaVersion: 1, projectName: 'Fixture 1478 R1', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+  const file = path.join(repo, '.agents', 'mono.config.json');
+  const commitCfg = cfg => {
+    fs.writeFileSync(file, JSON.stringify(cfg, null, 2));
+    git('add', '-A');
+    git('commit', '-q', '--allow-empty', '-m', 'cfg');
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q', '-b', 'main');
+  try {
+    process.env.MONO_MODEL_PROFILES_FILE = profileFile;
+
+    // Case 1: Product has worker-default = codex + claude-latest, personal profile fixes worker-default = codex + gpt-latest.
+    // Real resolveWorkerPins and resolveReviewRoles succeed; settings-show (text & --json) and model-profiles show must show both review models and their sources.
+    const brokenWorkerCfg = { ...base, models: { roles: { 'worker-default': { engine: 'codex', model: 'claude-latest' } } } };
+    const baseSha1 = commitCfg(brokenWorkerCfg);
+    fs.writeFileSync(profileFile, JSON.stringify({
+      active: 'fix', previous: null,
+      profiles: { fix: { roles: { 'worker-default': { engine: 'codex', model: 'gpt-latest' } } } },
+    }));
+    const pins1 = resolveWorkerPins(withLiveProfile({ worktree: repo, base: baseSha1, packRoot: own }));
+    const { config: reviewCfg1 } = runtime.attemptModelConfig(repo, baseSha1, { personalRoles: pins1.personalRoles, packRoot: own });
+    const rev1 = resolveReviewRoles(reviewCfg1, own);
+    assert.equal(rev1['code-review'].model, model('code-review', 'claude'));
+    assert.equal(rev1['code-review-checker'].model, model('code-review-checker', 'gpt'));
+
+    const text1 = runScript('settings-show.mjs', '--config', file);
+    const json1 = runScript('settings-show.mjs', '--config', file, '--json');
+    const view1 = JSON.parse(json1.stdout);
+    for (const role of ['worker-default', 'code-review', 'code-review-checker']) {
+      assert.equal(view1.roles[role].codex.error, undefined, `case1 ${role} json error`);
+    }
+    assert.equal(view1.roles['code-review'].codex.model.resolved, rev1['code-review'].model);
+    assert.equal(view1.roles['code-review'].codex.model.source, 'pack');
+    assert.equal(view1.roles['code-review-checker'].codex.model.resolved, rev1['code-review-checker'].model);
+    assert.equal(view1.roles['code-review-checker'].codex.model.source, 'pack');
+    assert.ok(text1.stdout.includes(`Ревьюер кода: ${rev1['code-review'].model}, глубина ${rev1['code-review'].effort}, следует за паком`), text1.stdout);
+    assert.ok(text1.stdout.includes(`Проверяющий находок ревью: ${rev1['code-review-checker'].model}, глубина ${rev1['code-review-checker'].effort}, следует за паком`), text1.stdout);
+    const prof1 = runScript('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', file);
+    assert.equal(prof1.status, 0, prof1.stderr);
+    assert.ok(prof1.stdout.includes(`- Ревьюер кода: ${rev1['code-review'].model}, глубина ${rev1['code-review'].effort}, следует за паком`), prof1.stdout);
+    assert.ok(prof1.stdout.includes(`- Проверяющий находок ревью: ${rev1['code-review-checker'].model}, глубина ${rev1['code-review-checker'].effort}, следует за паком`), prof1.stdout);
+
+    // Case 2: Same broken product worker-default without profile.
+    // Real resolveReviewRoles itself refuses because of worker-default's alias conflict; settings-show does not hide that refusal and names worker-default.
+    fs.rmSync(profileFile, { force: true });
+    let realRevErr2 = null;
+    try { resolveReviewRoles(brokenWorkerCfg, own); } catch (err) { realRevErr2 = err.message; }
+    assert.match(realRevErr2 ?? '', /worker-default: claude-latest names the claude family; engine codex is another family/);
+    assert.throws(() => resolveWorkerPins({ worktree: repo, base: baseSha1, packRoot: own }), /worker-default: claude-latest/);
+    const text2 = runScript('settings-show.mjs', '--config', file);
+    const view2 = JSON.parse(runScript('settings-show.mjs', '--config', file, '--json').stdout);
+    assert.equal(view2.roles['worker-default'].codex.error, realRevErr2);
+    assert.equal(view2.roles['code-review'].codex.error, realRevErr2);
+    assert.equal(view2.roles['code-review-checker'].codex.error, realRevErr2);
+    assert.match(text2.stdout, /^Основной исполнитель: ошибка: models: worker-default: claude-latest/m);
+    assert.match(text2.stdout, /^Ревьюер кода: ошибка: models: worker-default: claude-latest/m);
+
+    // Case 3: Broken product worker-default alias PLUS broken code-review (antigravity + opus), no profile.
+    // Review rows show review's own error (not masked by worker-default), while worker-default keeps its own error.
+    const bothBrokenCfg = {
+      ...base,
+      models: {
+        roles: {
+          'worker-default': { engine: 'codex', model: 'claude-latest' },
+          'code-review': { engine: 'antigravity', model: 'opus' },
+        },
+      },
+    };
+    commitCfg(bothBrokenCfg);
+    let ownRevErr3 = null;
+    try { resolveReviewRoles({ ...base, models: { roles: { 'code-review': { engine: 'antigravity', model: 'opus' } } } }, own); }
+    catch (err) { ownRevErr3 = err.message; }
+    assert.equal(ownRevErr3, 'code-review (opus): модель другой семьи, выбран Antigravity');
+    const text3 = runScript('settings-show.mjs', '--config', file);
+    const view3 = JSON.parse(runScript('settings-show.mjs', '--config', file, '--json').stdout);
+    assert.equal(view3.roles['code-review'].codex.error, ownRevErr3);
+    assert.equal(view3.roles['code-review-checker'].codex.error, ownRevErr3);
+    assert.match(view3.roles['worker-default'].codex.error ?? '', /worker-default: claude-latest/);
+    assert.ok(text3.stdout.includes(`Ревьюер кода: ошибка: ${ownRevErr3}`), text3.stdout);
+    assert.match(text3.stdout, /^Основной исполнитель: ошибка: models: worker-default: claude-latest/m);
+  } finally {
+    if (prevProfile === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
+    else process.env.MONO_MODEL_PROFILES_FILE = prevProfile;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
