@@ -43,12 +43,49 @@ export function stricterRisk(...values) {
   return best >= 0 ? RISK_LEVELS[best] : null;
 }
 
-// MONO-1135, MONO-1480: the risk the host recorded at launch (never a worker report) and/or passed by the
-// orchestrator from the task's «Ревью-гейт». Retire removes the registry entry but keeps the launch pins, so a risky
-// task merged after its worker was retired still waits. When both sources exist and disagree, the stricter wins.
+export function issueRiskFile(root, issue) {
+  return path.join(root, 'qa', issue, 'risk.json');
+}
+
+export function recordIssueRisk({ root, issue, risk, pr = null, release = false }) {
+  const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : null;
+  const parsedRisk = parseRisk(risk);
+  if (!resolvedRoot || !issue || !parsedRisk) return null;
+  const file = issueRiskFile(resolvedRoot, issue);
+  return withTaskMutex(resolvedRoot, issue, () => {
+    let prior = null;
+    try { prior = read(file); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw new Error(`QA: risk.json unreadable for ${issue} (${file}): ${error.message}`);
+    }
+    if (prior !== null && (typeof prior !== 'object' || Array.isArray(prior))) {
+      throw new Error(`QA: risk.json invalid for ${issue} (${file})`);
+    }
+    const priorRisk = parseRisk(prior?.risk, `saved risk in ${file}`);
+    const nextRisk = stricterRisk(priorRisk, parsedRisk);
+    const nonReleaseRisky = Boolean(
+      prior?.nonReleaseRisky === true ||
+      (priorRisk === 'risky' && prior?.release !== true) ||
+      (parsedRisk === 'risky' && release !== true),
+    );
+    const next = {
+      issue,
+      risk: nextRisk,
+      ...(Number.isInteger(pr) && pr > 0 ? { pr } : Number.isInteger(prior?.pr) ? { pr: prior.pr } : {}),
+      ...(release === true || prior?.release === true ? { release: true } : {}),
+      ...(nonReleaseRisky ? { nonReleaseRisky: true } : {}),
+      at: Date.now(),
+    };
+    atomicJson(file, next);
+    return next;
+  });
+}
+
+// MONO-1135, MONO-1480, MONO-1485: the risk the host recorded at launch, on the issue (survives head changes),
+// or in gate.json. Stored risk values are validated strictly; when sources disagree, the strictest wins.
 export function recordedRisk(root, issue, head = null) {
   const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : root;
-  let entry = null, pins = null, gate = null;
+  let entry = null, pins = null, issueRisk = null, gate = null;
   try { entry = read(path.join(resolvedRoot, 'workers.json'))?.[issue] ?? null; } catch { /* corrupt/missing workers.json falls back to dispatch pins */ }
   const explicitPins = typeof entry?.pins?.file === 'string' && entry.pins.file.trim() ? entry.pins.file.trim() : null;
   const expectedDigest = typeof entry?.pins?.digest === 'string' && /^[a-f0-9]{64}$/i.test(entry.pins.digest) ? entry.pins.digest.toLowerCase() : null;
@@ -63,6 +100,16 @@ export function recordedRisk(root, issue, head = null) {
   } else {
     try { pins = read(recordedPinsFile(resolvedRoot, issue, entry)); } catch { /* an entry marked risky still waits */ }
   }
+  if (resolvedRoot && issue) {
+    const rf = issueRiskFile(resolvedRoot, issue);
+    try { issueRisk = read(rf); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw new Error(`QA: risk.json unreadable for ${issue} (${rf}): ${error.message}`);
+    }
+    if (issueRisk !== null && (typeof issueRisk !== 'object' || Array.isArray(issueRisk))) {
+      throw new Error(`QA: risk.json invalid for ${issue} (${rf})`);
+    }
+  }
   if (resolvedRoot && issue && sha(head)) {
     const gf = gateFile(resolvedRoot, issue, head);
     try { gate = read(gf); }
@@ -73,7 +120,23 @@ export function recordedRisk(root, issue, head = null) {
       throw new Error(`QA: gate.json invalid for ${issue} (${gf})`);
     }
   }
-  return { risk: stricterRisk(entry?.risk, pins?.risk, gate?.risk), release: pins?.release === true, modelRoutes: entry?.modelRoutes ?? pins?.modelRoutes ?? null };
+  const entryRisk = parseRisk(entry?.risk, `saved workers.json risk for ${issue}`);
+  const pinsRisk = parseRisk(pins?.risk, `saved pins.json risk for ${issue}`);
+  const issueRiskVal = parseRisk(issueRisk?.risk, `saved risk.json risk for ${issue}`);
+  const gateRiskVal = parseRisk(gate?.risk, `saved gate.json risk for ${issue}`);
+  const nonReleaseRisky = Boolean(
+    (entryRisk === 'risky' && pins?.release !== true) ||
+    (pinsRisk === 'risky' && pins?.release !== true) ||
+    issueRisk?.nonReleaseRisky === true ||
+    (issueRiskVal === 'risky' && issueRisk?.release !== true) ||
+    (gateRiskVal === 'risky' && gate?.release !== true),
+  );
+  return {
+    risk: stricterRisk(entryRisk, pinsRisk, issueRiskVal, gateRiskVal),
+    release: pins?.release === true || issueRisk?.release === true || gate?.release === true,
+    nonReleaseRisky,
+    modelRoutes: entry?.modelRoutes ?? pins?.modelRoutes ?? null,
+  };
 }
 function recordedPinsFile(root, issue, entry) {
   if (typeof entry?.pins?.file === 'string' && entry.pins.file.trim()) return entry.pins.file;
@@ -86,8 +149,9 @@ function recordedPinsFile(root, issue, entry) {
 function taskTesterMode(root, issue, { head, risk, release } = {}) {
   const requested = parseRisk(risk);
   const recorded = recordedRisk(root, issue, head);
-  if (recorded.risk === 'risky') return 'gate';
+  if (recorded.nonReleaseRisky) return 'gate';
   if (release === true) return 'release';
+  if (recorded.risk === 'risky') return 'gate';
   if (recorded.release && requested !== 'risky') return 'release';
   const effective = stricterRisk(requested, recorded.risk);
   return effective === 'risky' ? 'gate' : ORDINARY_RISKS.includes(effective) ? 'release' : 'no-risk';

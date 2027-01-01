@@ -9,10 +9,10 @@ import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected, isCommandDeployKind } from './deploy-config.mjs';
 import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
-import { readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipChecks } from './pr-checks.mjs';
+import { RULES_UNAVAILABLE_NO_CHECKS_REASON, checkMatchesRequired, readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipCheckSpecs, requiredShipChecks } from './pr-checks.mjs';
 import { commentId, isShipReply, urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { RISK_LEVELS, stricterRisk, requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, QA_PUBLICATION_PENDING_LINE, qaPublicationFields, qaPublicationPending, testerMode, withQaGateBasis } from './qa-gate.mjs';
+import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, QA_PUBLICATION_PENDING_LINE, qaPublicationFields, qaPublicationPending, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
@@ -191,11 +191,15 @@ const filesIn = directory => fs.existsSync(directory) ? fs.readdirSync(directory
 // MONO-532: the review bots Deploy recognizes are the pack's (settings-defaults.json), never a list of its own.
 const recognizedBots = () => packDefaults().reviewBots.recognized;
 const GREPTILE_BOT_LOGIN = /^(greptile-apps|greptile)(?:\[bot\])?$/i;
-const GREPTILE_STATUS_ONLY = /^\s*<!--\s*greptile-status\s*-->\s*(?:<[^>]+>\s*)*Automatic reviews are disabled for this repository\.?(?:\s+(?:Mention\s+`?@greptileai`?\s+(?:in a comment\s+)?to (?:request|trigger) a review(?:,\s*or\s+enable automatic reviews in (?:your\s+)?(?:\[[^\]]+\]\(https:\/\/app\.greptile\.com\/[^\s)]+\)|Greptile settings))?\.?|To trigger a (?:single )?review,\s*mention\s+`?@greptileai`?\.?))?(?:\s*<[^>]+>)*\s*$/i;
+const GREPTILE_STATUS_PREFIX = /^\s*<!--\s*greptile-status\s*-->\s*Automatic reviews are disabled for this repository\./i;
+const GREPTILE_SEVERITY_TAG = /\bP[0-3]\b|badges\/p[0-3]\.svg/i;
 function isGreptileStatusOnly(comment) {
   const login = comment.user?.login ?? comment.author?.login ?? '';
   if (!GREPTILE_BOT_LOGIN.test(login)) return false;
-  return GREPTILE_STATUS_ONLY.test(String(comment.body ?? ''));
+  const body = String(comment.body ?? '');
+  if (!GREPTILE_STATUS_PREFIX.test(body) || GREPTILE_SEVERITY_TAG.test(body)) return false;
+  const rest = body.replace(/^\s*<!--\s*greptile-status\s*-->\s*/i, '').trim();
+  return !/\r?\n/.test(rest);
 }
 function manualShipRemarks({ snapshot, issueComments, reviewComments, pr, reviewBodies = snapshot.reviews }, head, ignoreBots = false, botChecks = recognizedBots()) {
   const ship = comment => !!snapshot.viewer && (comment.user?.login ?? comment.author?.login) === snapshot.viewer && comment.body?.includes(SHIP_MARKER);
@@ -214,7 +218,10 @@ function manualShipRemarks({ snapshot, issueComments, reviewComments, pr, review
     (Date.parse(a.submitted_at ?? a.submittedAt) || 0) - (Date.parse(b.submitted_at ?? b.submittedAt) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
     const reviewer = review.user?.login ?? review.author?.login;
-    if (!reviewer) continue;
+    if (!reviewer) {
+      if (review.state === 'CHANGES_REQUESTED') return { unresolved: false, changesRequestedBy: 'unknown reviewer', open: [] };
+      continue;
+    }
     decisions.set(reviewer, review.state);
   }
   for (const [reviewer, decision] of decisions) {
@@ -498,6 +505,7 @@ export async function runDeploy(command, request, clock = {}) {
     };
     const hasPackConfig = Boolean(deploy?.targets?.some(t => t.kind === 'pack'));
     let mergeFiles = null;
+    let prReleaseConfirmed = null;
     // null: no gate.json yet; undefined: one that cannot be read, never replaced (MONO-529 review 4).
     const gateOf = () => {
       try {
@@ -510,16 +518,72 @@ export async function runDeploy(command, request, clock = {}) {
     const requireReadableGate = () => {
       const prior = gateOf();
       need(prior !== undefined, `QA: gate.json unreadable for ${request.issue} on ${runHead}; cannot verify risk`);
+      if (prior) parseRisk(prior.risk, `saved gate.json risk for ${request.issue}`);
+      if (run) parseRisk(run.risk, `saved deploy run risk for ${request.issue}`);
+      recordedRisk(request.root, request.issue, runHead);
       return prior;
     };
     const gateRisk = () => {
       const prior = gateOf();
-      return prior ? stricterRisk(prior.risk) : null;
+      return prior ? parseRisk(prior.risk, `saved gate.json risk for ${request.issue}`) : null;
     };
-    const prIsPackRelease = () => hasPackConfig && Array.isArray(mergeFiles) && mergeFiles.some(file => file?.filename === 'VERSION');
-    const priorNonReleaseRisky = () =>
-      (run?.risk === 'risky' && run?.release !== true) ||
-      (gateOf()?.risk === 'risky' && gateOf()?.release !== true);
+    const parseSemver = raw => {
+      const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(raw ?? '').trim());
+      return match ? match.slice(1).map(Number) : null;
+    };
+    const semverGreater = (a, b) => {
+      for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+      return false;
+    };
+    const readRepoFileText = (filePath, ref) => {
+      try {
+        const encoded = filePath.split('/').map(encodeURIComponent).join('/');
+        const data = gh(`repos/${request.repo}/contents/${encoded}?ref=${encodeURIComponent(ref)}`);
+        if (!data || typeof data.content !== 'string') return null;
+        return data.encoding === 'base64'
+          ? Buffer.from(data.content.replace(/\s+/g, ''), 'base64').toString('utf8')
+          : data.content;
+      } catch {
+        return null;
+      }
+    };
+    const prIsPackRelease = () => {
+      if (prReleaseConfirmed !== null) return prReleaseConfirmed;
+      if (!hasPackConfig || !Array.isArray(mergeFiles)) return false;
+      const versionFile = mergeFiles.find(file => file?.filename === 'VERSION');
+      if (!versionFile || versionFile.status !== 'modified') {
+        prReleaseConfirmed = false;
+        return false;
+      }
+      const baseRef = mergePr?.base?.sha || mergePr?.base?.ref || 'main';
+      const baseVerText = readRepoFileText('VERSION', baseRef);
+      const headVerText = readRepoFileText('VERSION', runHead);
+      const baseSemver = parseSemver(baseVerText);
+      const headSemver = parseSemver(headVerText);
+      if (!baseSemver || !headSemver || !semverGreater(headSemver, baseSemver)) {
+        prReleaseConfirmed = false;
+        return false;
+      }
+      const expectedVersion = headVerText.trim();
+      for (const manifest of ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json']) {
+        const raw = readRepoFileText(manifest, runHead);
+        let parsed = null;
+        try { parsed = raw ? JSON.parse(raw) : null; } catch { parsed = null; }
+        if (!parsed || typeof parsed !== 'object' || parsed.version !== expectedVersion) {
+          prReleaseConfirmed = false;
+          return false;
+        }
+      }
+      prReleaseConfirmed = true;
+      return true;
+    };
+    const priorNonReleaseRisky = () => {
+      const gate = gateOf();
+      const rec = recordedRisk(request.root, request.issue, runHead);
+      return rec.nonReleaseRisky === true ||
+        (run?.risk === 'risky' && run?.release !== true) ||
+        (gate?.risk === 'risky' && gate?.release !== true);
+    };
     const requestRelease = () => {
       if (mergePr?.merged === true) return run?.release === true || (request.packRelease === true && prIsPackRelease());
       if (request.packRelease !== true) return false;
@@ -531,7 +595,11 @@ export async function runDeploy(command, request, clock = {}) {
       }
       return requestRelease();
     };
-    const effectiveRisk = () => stricterRisk(request.risk, run?.risk, gateRisk());
+    const effectiveRisk = () => {
+      const runRisk = parseRisk(run?.risk, `saved deploy run risk for ${request.issue}`);
+      const recRisk = recordedRisk(request.root, request.issue, runHead).risk;
+      return stricterRisk(request.risk, runRisk, gateRisk(), recRisk);
+    };
     const tester = () => { try { return testerMode(config, { root: request.root, issue: request.issue, head: runHead, risk: effectiveRisk(), release: requestRelease() }); } catch { return 'gate'; } };
     // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
     const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
@@ -847,7 +915,8 @@ export async function runDeploy(command, request, clock = {}) {
         const file = gateFile(request.root, request.issue, runHead);
         // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, so the
         // polish input can tell «merged without the tester» from a missing record.
-        const value = () => ({ issue: request.issue, head: runHead, ...(risk && !requestRelease() ? { risk } : {}), ...(requestRelease() ? { release: true } : {}), state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
+        const preserveGateRelease = !merged && request.packRelease === true && gateOf()?.release === true && !priorNonReleaseRisky();
+        const value = () => ({ issue: request.issue, head: runHead, ...(risk && !requestRelease() ? { risk } : {}), ...(requestRelease() || preserveGateRelease ? { release: true } : {}), state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
           ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}),
           ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
           ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
@@ -886,9 +955,14 @@ export async function runDeploy(command, request, clock = {}) {
         return null;
       };
       const elevateRunRisk = () => {
+        const nextRisk = effectiveRisk();
+        if (!pr.merged && nextRisk) {
+          const rec = recordedRisk(request.root, request.issue, runHead);
+          const preservePreparedRelease = request.packRelease === true && !rec.nonReleaseRisky && rec.release === true;
+          recordIssueRisk({ root: request.root, issue: request.issue, risk: nextRisk, pr: binding.pr, release: requestRelease() || preservePreparedRelease });
+        }
         if (!run || run.closedAt) return;
         let changed = false;
-        const nextRisk = effectiveRisk();
         if (nextRisk && run.risk !== nextRisk) { run.risk = nextRisk; changed = true; }
         if (!pr.merged) {
           const confirmedRelease = requestRelease();
@@ -1031,22 +1105,22 @@ export async function runDeploy(command, request, clock = {}) {
             return { state: 'blocked', outcome: null, block, reason: block.reason ?? 'merge blocked by PR snapshot' };
           }
         }
-        const required = requiredShipChecks(snapshot, { botChecks: bots });
+        const requiredSpecs = requiredShipCheckSpecs(snapshot, { botChecks: bots });
         const checkName = check => check.name ?? check.context;
         const isGreen = check => check.head === request.head && (check.__typename === 'StatusContext' ? check.state === 'SUCCESS' : check.status === 'COMPLETED' && ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion));
         const isOptional = check =>
           isBotCheck(check, snapshot, { botChecks: bots }) ||
-          (required.length > 0 && !required.includes(checkName(check)));
+          (requiredSpecs.length > 0 && !requiredSpecs.some(spec => checkMatchesRequired(check, spec)));
         const onHead = latestChecksForHead(snapshot.checks, request.head);
         const blockingChecks = onHead.filter(check => !isOptional(check));
         const rulesUnavailableWithoutChecks = snapshot.rules?.available === false && blockingChecks.length === 0;
-        need(!rulesUnavailableWithoutChecks, 'required branch rules unavailable and no checks on head');
+        need(!rulesUnavailableWithoutChecks, RULES_UNAVAILABLE_NO_CHECKS_REASON);
         const headBlockingNames = new Set(blockingChecks.map(checkName));
         const staleBlocking = snapshot.checks.some(check =>
           check.head !== request.head && !isOptional(check) && !headBlockingNames.has(checkName(check)));
         const optionalNotGreen = onHead.some(check => isOptional(check) && !isGreen(check));
         const allBlockingGreen = !staleBlocking && blockingChecks.every(isGreen) &&
-          (required.length === 0 || required.every(name => blockingChecks.some(check => checkName(check) === name && isGreen(check))));
+          (requiredSpecs.length === 0 || requiredSpecs.every(spec => blockingChecks.some(check => checkMatchesRequired(check, spec) && isGreen(check))));
         const prUrl = `https://github.com/${request.repo}/pull/${binding.pr}`;
         if ((snapshot.mergeStateStatus === 'BLOCKED' || pr.mergeable_state === 'blocked') && allBlockingGreen) {
           const openThread = (snapshot.threads ?? []).find(thread => thread?.isResolved !== true);

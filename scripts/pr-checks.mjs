@@ -32,6 +32,7 @@ function git(cwd, ...args) {
 }
 
 export class ShipPending extends Error {}
+export const RULES_UNAVAILABLE_NO_CHECKS_REASON = "branch rules unavailable and no checks on head: добавь проверку или влей в GitHub вручную";
 
 const checkTerminal = check => check.__typename === "CheckRun"
   ? check.status === "COMPLETED"
@@ -39,54 +40,123 @@ const checkTerminal = check => check.__typename === "CheckRun"
 const checkPassing = check => check.__typename === "CheckRun"
   ? check.status === "COMPLETED" && ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(check.conclusion)
   : check.__typename === "StatusContext" && check.state === "SUCCESS";
-const checkAppKey = check => String(check.checkSuite?.app?.slug ?? check.checkSuite?.app?.id ?? check.app?.slug ?? check.app?.id ?? check.creator?.login ?? "");
+const checkAppId = check => {
+  const id = check?.checkSuite?.app?.databaseId ?? check?.app?.databaseId ?? check?.app?.id;
+  return Number.isSafeInteger(id) ? id : null;
+};
+const checkAppSlug = check => {
+  const slug = check?.checkSuite?.app?.slug ?? check?.app?.slug;
+  return typeof slug === "string" && slug.trim() ? slug.trim() : null;
+};
+const checkAppKey = check => String(checkAppId(check) ?? checkAppSlug(check) ?? check.creator?.login ?? "");
+const checkStartTime = check => Date.parse(check.startedAt ?? check.createdAt ?? check.completedAt ?? "");
+const checkRunNumber = check => Number.isSafeInteger(check.databaseId) ? check.databaseId : null;
 
-// Keep the latest check event per (check name, app) for `head`, so reruns supersede older runs.
+// Keep the effective check event per (check name, app) for `head`:
+// - If ANY run for that (name, app) on `head` is still unfinished, wait on it.
+// - Among completed runs, pick the latest by start time, breaking ties by run number (databaseId).
 export function latestChecksForHead(checks = [], head) {
-  const byKey = new Map();
+  const groups = new Map();
   for (const check of checks) {
     if (check.head !== head) continue;
     const key = `${checkName(check)}\0${checkAppKey(check)}`;
-    const at = Date.parse(check.completedAt ?? check.startedAt ?? check.createdAt ?? "");
-    const pending = !checkTerminal(check);
-    const prev = byKey.get(key);
-    if (!prev) {
-      byKey.set(key, { check, at, pending });
-      continue;
-    }
-    // A live non-terminal check without timestamps (e.g. QUEUED before startedAt) never loses to an older terminal run.
-    if (pending && !Number.isFinite(at)) {
-      byKey.set(key, { check, at, pending });
-      continue;
-    }
-    if (prev.pending && !Number.isFinite(prev.at)) continue;
-    if ((Number.isFinite(at) && (!Number.isFinite(prev.at) || at >= prev.at)) || (!Number.isFinite(at) && !Number.isFinite(prev.at))) {
-      byKey.set(key, { check, at, pending });
-    }
+    let list = groups.get(key);
+    if (!list) { list = []; groups.set(key, list); }
+    list.push(check);
   }
-  return [...byKey.values()].map(item => item.check);
+  const latest = [];
+  for (const list of groups.values()) {
+    const unfinished = list.filter(check => !checkTerminal(check));
+    if (unfinished.length) {
+      latest.push(unfinished.at(-1));
+      continue;
+    }
+    let best = list[0];
+    let bestAt = checkStartTime(best);
+    let bestId = checkRunNumber(best);
+    for (let i = 1; i < list.length; i++) {
+      const candidate = list[i];
+      const at = checkStartTime(candidate);
+      const id = checkRunNumber(candidate);
+      let wins = false;
+      if (Number.isFinite(at) && Number.isFinite(bestAt)) {
+        if (at > bestAt) wins = true;
+        else if (at === bestAt) {
+          if (id !== null && bestId !== null) wins = id > bestId;
+          else if (id !== null && bestId === null) wins = true;
+          else if (id === null && bestId === null) wins = true;
+        }
+      } else if (Number.isFinite(at) && !Number.isFinite(bestAt)) {
+        wins = true;
+      } else if (!Number.isFinite(at) && !Number.isFinite(bestAt)) {
+        if (id !== null && bestId !== null) wins = id > bestId;
+        else wins = true;
+      }
+      if (wins) { best = candidate; bestAt = at; bestId = id; }
+    }
+    latest.push(best);
+  }
+  return latest;
 }
 
-// Resolve required status checks from branch protection and active rulesets while dropping checks
-// from inactive rulesets (evaluate/disabled).
-export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = () => null, branchProtectionChecks = [] }) {
+const normalizeRequiredSpec = spec => {
+  if (typeof spec === "string") return { context: spec, appId: null, appSlug: null };
+  return {
+    context: spec.context,
+    appId: Number.isSafeInteger(spec.appId) ? spec.appId : (Number.isSafeInteger(spec.integration_id) ? spec.integration_id : null),
+    appSlug: typeof spec.appSlug === "string" && spec.appSlug.trim() ? spec.appSlug.trim() : null,
+  };
+};
+const requiredSpecKey = spec => `${spec.context}\0${spec.appId ?? ""}\0${spec.appSlug ?? ""}`;
+
+export function checkMatchesRequired(check, spec) {
+  const normalized = normalizeRequiredSpec(spec);
+  if (checkName(check) !== normalized.context) return false;
+  if (normalized.appId !== null) return checkAppId(check) === normalized.appId;
+  if (normalized.appSlug !== null) return checkAppSlug(check) === normalized.appSlug;
+  return true;
+}
+
+// Resolve required status checks (preserving app identity) from branch protection and active rulesets
+// while dropping checks from inactive rulesets (evaluate/disabled).
+export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = () => null, branchProtectionChecks = [], branchProtectionSpecs = [] }) {
   requireThat(branchProtectionChecks.every(name => typeof name === "string" && name.trim()), "invalid required checks");
-  const activeChecks = [], inactiveIgnored = [];
+  const activeSpecs = [], inactiveIgnored = [];
+  const bpSpecs = branchProtectionSpecs.length
+    ? branchProtectionSpecs.map(item => {
+        requireThat(typeof item?.context === "string" && item.context.trim(), "invalid required checks");
+        const appId = Number.isSafeInteger(item.app?.databaseId) ? item.app.databaseId : (Number.isSafeInteger(item.appId) ? item.appId : null);
+        const appSlug = typeof item.app?.slug === "string" && item.app.slug.trim() ? item.app.slug.trim() : (typeof item.appSlug === "string" && item.appSlug.trim() ? item.appSlug.trim() : null);
+        return { context: item.context, appId, appSlug };
+      })
+    : branchProtectionChecks.map(context => ({ context, appId: null, appSlug: null }));
   for (const rule of rules.filter(item => item?.type === "required_status_checks")) {
     requireThat(Array.isArray(rule.parameters?.required_status_checks), "required status rule incomplete");
-    const contexts = rule.parameters.required_status_checks.map(check => check?.context);
-    requireThat(contexts.every(name => typeof name === "string" && name.trim()), "invalid required checks");
+    const entries = rule.parameters.required_status_checks;
+    requireThat(entries.every(check => typeof check?.context === "string" && check.context.trim()), "invalid required checks");
     const enforcement = typeof rule.enforcement === "string"
       ? rule.enforcement
       : Number.isInteger(rule.ruleset_id) && rule.ruleset_id > 0 ? rulesetEnforcement(rule.ruleset_id) : null;
     if (["evaluate", "disabled"].includes(enforcement)) {
-      for (const name of contexts)
-        inactiveIgnored.push({ name, kind: "inactive-ruleset", reason: `ruleset enforcement is ${enforcement}`, ...(Number.isInteger(rule.ruleset_id) ? { rulesetId: rule.ruleset_id } : {}) });
+      for (const check of entries)
+        inactiveIgnored.push({ name: check.context, kind: "inactive-ruleset", reason: `ruleset enforcement is ${enforcement}`, ...(Number.isInteger(rule.ruleset_id) ? { rulesetId: rule.ruleset_id } : {}) });
       continue;
     }
-    activeChecks.push(...contexts);
+    for (const check of entries) {
+      activeSpecs.push({
+        context: check.context,
+        appId: Number.isSafeInteger(check.integration_id) ? check.integration_id : null,
+        appSlug: null,
+      });
+    }
   }
-  const requiredChecks = [...new Set([...branchProtectionChecks, ...activeChecks])];
+  const seenSpecs = new Map();
+  for (const spec of [...bpSpecs, ...activeSpecs]) {
+    const key = requiredSpecKey(spec);
+    if (!seenSpecs.has(key)) seenSpecs.set(key, spec);
+  }
+  const requiredCheckSpecs = [...seenSpecs.values()];
+  const requiredChecks = [...new Set(requiredCheckSpecs.map(spec => spec.context))];
   const requiredSet = new Set(requiredChecks);
   const seenIgnored = new Set();
   const effectiveIgnored = inactiveIgnored.filter(item => {
@@ -94,7 +164,7 @@ export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = (
     seenIgnored.add(item.name);
     return true;
   });
-  return { requiredChecks, ignored: effectiveIgnored };
+  return { requiredChecks, requiredCheckSpecs, ignored: effectiveIgnored };
 }
 
 export function readShipSnapshot(repo, number, deadline = Infinity, botSince = null, { greptileCalls = false, managed = false, accepted = [], botChecks = [] } = {}) {
@@ -133,7 +203,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   }
   requireThat(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) && Number.isInteger(number) && number > 0, "repo and PR required");
   const [owner, name] = repo.split("/"); const variables = { owner, name, number };
-  const pr = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid headRefName title createdAt updatedAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
+  const pr = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid headRefName title createdAt updatedAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts requiredStatusChecks{context app{slug databaseId}}}}}}}', variables).repository.pullRequest;
   requireThat(pr?.headRefOid, "PR not found");
   const head = pr.headRefOid;
   if (botSince === 0 && Number.isFinite(Date.parse(pr.createdAt))) botSince = Date.parse(pr.createdAt);
@@ -148,6 +218,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
     rulesEvidence = { available: false, reason: `rules unavailable on this plan/visibility (HTTP ${error.httpStatus})` };
   }
   const branchProtectionChecks = pr.baseRef?.branchProtectionRule?.requiredStatusCheckContexts ?? [];
+  const branchProtectionSpecs = pr.baseRef?.branchProtectionRule?.requiredStatusChecks ?? [];
   requireThat(branchProtectionChecks.every(name => typeof name === "string" && name.trim()), "invalid required checks");
   const rulesetEnforcementMap = new Map();
   for (const rule of rules.filter(item => item?.type === "required_status_checks")) {
@@ -168,8 +239,21 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   }
   function checksFor(commitHead) {
     let headStartedAt;
-    const checks = pages('query($owner:String!,$name:String!,$head:GitObjectID!,$after:String){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{committedDate statusCheckRollup{contexts(first:100,after:$after){nodes{__typename ... on CheckRun{name status conclusion createdAt startedAt completedAt checkSuite{commit{oid} app{slug}}} ... on StatusContext{context state createdAt targetUrl creator{__typename login}}} pageInfo{hasNextPage endCursor}}}}}}}',
-      { owner, name, head: commitHead }, d => { headStartedAt = d.repository.object?.committedDate; return d.repository.object?.statusCheckRollup?.contexts ?? { nodes: [], pageInfo: { hasNextPage: false } }; })
+    const checks = pages('query($owner:String!,$name:String!,$head:GitObjectID!,$after:String){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{committedDate statusCheckRollup{contexts(first:100,after:$after){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt databaseId checkSuite{commit{oid} app{slug databaseId}}} ... on StatusContext{context state createdAt targetUrl creator{__typename login}}} pageInfo{hasNextPage endCursor}}}}}}}',
+      { owner, name, head: commitHead }, d => {
+        const obj = d?.repository?.object;
+        if (!obj || typeof obj !== "object") {
+          throw new ShipPending(`GitHub check response incomplete: commit object ${commitHead} unavailable`);
+        }
+        headStartedAt = obj.committedDate;
+        if (obj.statusCheckRollup === null) {
+          return { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+        }
+        if (!obj.statusCheckRollup || typeof obj.statusCheckRollup !== "object" || !obj.statusCheckRollup.contexts) {
+          throw new ShipPending(`GitHub check response incomplete: statusCheckRollup.contexts missing for ${commitHead}`);
+        }
+        return obj.statusCheckRollup.contexts;
+      })
       .map(check => ({ ...check, head: check.__typename === "CheckRun" ? check.checkSuite?.commit?.oid : commitHead }));
     return { head: commitHead, headStartedAt, checks };
   }
@@ -219,12 +303,13 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   const inlineComments = greptileCalls ? gh("api", "--paginate", "--slurp", `repos/${repo}/pulls/${number}/comments`).flat() : [];
   const botComments = [...comments, ...reviews].filter(comment => (comment.user?.type === "Bot" || isReviewBot(comment.user)) && comment.body?.trim())
     .map(comment => ({ id: comment.node_id, body: comment.body, user: comment.user, reviewBot: isReviewBot(comment.user), head: comment.commit_id, createdAt: comment.created_at ?? comment.submitted_at, updatedAt: comment.updated_at ?? comment.submitted_at }));
-  const final = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid headRefName title createdAt updatedAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
+  const final = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid headRefName title createdAt updatedAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts requiredStatusChecks{context app{slug databaseId}}}}}}}', variables).repository.pullRequest;
   requireThat(final.headRefOid === head && final.updatedAt === pr.updatedAt && final.baseRefName === pr.baseRefName && final.baseRefOid === pr.baseRefOid && canonical(final.baseRef) === canonical(pr.baseRef), "head/base policy changed during GitHub read");
-  const { requiredChecks, ignored } = filterEnforcedRulesetChecks({
+  const { requiredChecks, requiredCheckSpecs, ignored } = filterEnforcedRulesetChecks({
     rules,
     rulesetEnforcement: id => rulesetEnforcementMap.get(id) ?? null,
-    pr, final, checks, head, branchProtectionChecks, botChecks,
+    branchProtectionChecks,
+    branchProtectionSpecs,
   });
   if (rulesEvidence.available && ignored.length) rulesEvidence = { ...rulesEvidence, unenforcedChecks: ignored };
   const updated = [final.updatedAt, ...comments.map(row => row.updated_at ?? row.created_at),
@@ -232,7 +317,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
     ...threads.flatMap(thread => thread.comments.map(row => row.lastEditedAt ?? row.publishedAt)),
     ...checks.map(row => row.completedAt ?? row.createdAt ?? row.startedAt)].map(Date.parse);
   const githubEventAt = updated.every(Number.isFinite) ? Math.max(...updated) : null;
-  return { ...final, githubEventAt, head, headStartedAt, ciHistory, botSince, rules: rulesEvidence, requiredChecks, checks, threads, viewer, reviews, botComments, greptile,
+  return { ...final, githubEventAt, head, headStartedAt, ciHistory, botSince, rules: rulesEvidence, requiredChecks, requiredCheckSpecs, checks, threads, viewer, reviews, botComments, greptile,
     ...(greptileCalls ? { inlineComments } : {}) };
 }
 
@@ -258,18 +343,35 @@ function hasNonGreptileCheckOnHead(name, snapshot) {
     .some(check => checkName(check) === name && !greptileAppCheck(check));
 }
 
+export function requiredShipCheckSpecs(snapshot, policy = {}) {
+  const fromSnap = Array.isArray(snapshot.requiredCheckSpecs) && snapshot.requiredCheckSpecs.length
+    ? snapshot.requiredCheckSpecs.map(normalizeRequiredSpec)
+    : (snapshot.requiredChecks ?? []).map(normalizeRequiredSpec);
+  const fromPolicy = (policy.requiredChecks ?? []).map(normalizeRequiredSpec);
+  const byKey = new Map();
+  for (const spec of [...fromSnap, ...fromPolicy]) {
+    const key = requiredSpecKey(spec);
+    if (!byKey.has(key)) byKey.set(key, spec);
+  }
+  return [...byKey.values()];
+}
+
 export function requiredShipChecks(snapshot, policy = {}) {
-  return [...new Set([...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])])];
+  return [...new Set(requiredShipCheckSpecs(snapshot, policy).map(spec => spec.context))];
 }
 
 export function isBotCheck(checkOrName, snapshot, policy = {}) {
-  const required = requiredShipChecks(snapshot, policy);
+  const specs = requiredShipCheckSpecs(snapshot, policy);
+  const required = specs.map(spec => spec.context);
   if (checkOrName && typeof checkOrName === "object") {
     const name = checkName(checkOrName);
+    const matchedRequired = specs.some(spec => checkMatchesRequired(checkOrName, spec));
     if (greptileAppCheck(checkOrName)) {
-      return !required.includes(name) || hasNonGreptileCheckOnHead(name, snapshot);
+      if (!matchedRequired) return true;
+      const appBound = specs.some(spec => checkMatchesRequired(checkOrName, spec) && (spec.appId !== null || spec.appSlug !== null));
+      return !appBound && hasNonGreptileCheckOnHead(name, snapshot);
     }
-    if (required.includes(name)) return false;
+    if (matchedRequired) return false;
     return [...(policy.botChecks ?? []), ...BOTS.recognized].includes(name);
   }
   if (required.includes(checkOrName)) return false;
@@ -301,13 +403,20 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
   requireThat(Array.isArray(s.checks), "check evidence unavailable");
   const onHead = latestChecksForHead(s.checks, s.head);
   const headNames = new Set(onHead.map(checkName));
-  const required = requiredShipChecks(s, policy);
+  const requiredSpecs = requiredShipCheckSpecs(s, policy);
+  const required = [...new Set(requiredSpecs.map(spec => spec.context))];
   const isExcludedBot = (check, name) =>
-    isBotCheck(check, s, policy) || (!required.includes(name) && ignoresGreptileCheck(name, s, policy));
-  let pendingReason = onHead.length || !required.length ? null : "checks not created on head";
-  if (!s.checks.length) pendingReason = "checks not created on head";
+    isBotCheck(check, s, policy) || (!requiredSpecs.some(spec => checkMatchesRequired(check, spec)) && ignoresGreptileCheck(name, s, policy));
+  const blockingOnHead = onHead.filter(check => !isExcludedBot(check, checkName(check)));
+  if (s.rules?.available === false && blockingOnHead.length === 0) {
+    requireThat(false, RULES_UNAVAILABLE_NO_CHECKS_REASON);
+  }
+  const readableEmptyRepo = s.rules?.available === true && requiredSpecs.length === 0 && s.checks.length === 0;
+  let pendingReason = readableEmptyRepo ? null : (onHead.length || !requiredSpecs.length ? null : "checks not created on head");
+  if (!readableEmptyRepo && !s.checks.length) pendingReason = "checks not created on head";
   const pending = reason => { pendingReason ??= reason; };
-  const successful = new Set(), pendingChecks = new Set();
+  const pendingChecks = new Set();
+  const passingOnHead = [];
   let acceptedFailure = false, excludedBotFailure = false;
   for (const check of s.checks) {
     if (check.head === s.head) continue;
@@ -323,8 +432,9 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
     const pass = check.__typename === "CheckRun"
       ? check.status === "COMPLETED" && ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(check.conclusion)
       : check.__typename === "StatusContext" && check.state === "SUCCESS";
+    const matchesAnyRequired = requiredSpecs.some(spec => checkMatchesRequired(check, spec));
     const nonBlocking = policy.nonBlockingChecks?.find(item => item.name === name && item.reason?.trim())
-      || (required.length > 0 && !required.includes(name));
+      || (requiredSpecs.length > 0 && !matchesAnyRequired);
     const terminal = check.__typename === "CheckRun" ? check.status === "COMPLETED" : ["SUCCESS", "FAILURE", "ERROR"].includes(check.state);
     const awaiting = check.__typename === "CheckRun"
       ? ["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED"].includes(check.status)
@@ -332,16 +442,20 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
     requireThat(pass || (nonBlocking && terminal) || awaiting, `check ${name} not green or accepted non-blocking`);
     if (awaiting) { pendingChecks.add(name); pending(`check ${name} pending on head`); }
     if (!pass && nonBlocking && terminal) acceptedFailure = true;
-    if (pass) successful.add(name);
+    if (pass) passingOnHead.push(check);
   }
-  for (const name of required) {
-    const present = onHead.some(c => checkName(c) === name && !isExcludedBot(c, name));
-    if (!present || pendingChecks.has(name)) {
+  for (const spec of requiredSpecs) {
+    const name = spec.context;
+    const matching = onHead.filter(c => checkMatchesRequired(c, spec) && !isExcludedBot(c, name));
+    const anyPending = matching.some(c => !checkTerminal(c));
+    if (!matching.length || anyPending) {
       const ciPending = [...pendingChecks].some(check => !isBotCheck(check, s, policy));
-      pending(!present && onHead.length > 0 && !ciPending
+      pending(!matching.length && onHead.length > 0 && !ciPending
         ? `required check ${name} absent or pending (not among current CI checks on head)`
         : `required check ${name} absent or pending`);
-    } else requireThat(successful.has(name), `required check ${name} not successful`);
+    } else {
+      requireThat(matching.some(c => passingOnHead.includes(c)), `required check ${name} not successful`);
+    }
   }
   requireThat(s.viewer && Array.isArray(s.reviews), "own review state unavailable");
   requireThat(!s.reviews.some(review => review.state === "PENDING" && review.user?.login === s.viewer), "unpublished own PENDING review");

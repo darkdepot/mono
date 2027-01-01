@@ -262,7 +262,36 @@ export function landingRecords(root) {
 export function attemptState(root, entry, config) {
   let qa;
   const active = reason => ({ issue: entry?.issue, attempt: entry?.attempt, state: "active", reason, ...(qa ? { qa } : {}) });
+  const stopped = reason => ({ issue: entry?.issue, attempt: entry?.attempt, state: "stopped", reason, ...(qa ? { qa } : {}) });
   try {
+    const live = isLiveRegisteredWorker(entry);
+    if (!live) {
+      // Legacy stopped/dead attempts can never resume on this version; classify as landed if proven, else stopped.
+      try {
+        if (identity(entry) && entry.stage === "mono-deliver") {
+          legacyEffectivePins(entry);
+          const effectiveConfig = qaConfig(root, entry, config);
+          if (findShipReportFile(root, entry)) {
+            const { report } = legacyConfirmedShip(root, entry);
+            const pinsRepo = legacyEffectivePins(entry)?.shipRepo;
+            const ship = normalizeShipBinding(report, { issue: entry.issue, head: report.head, ...(pinsRepo ? { repo: pinsRepo } : {}) });
+            qa = qaDeliveryState({ root, config: effectiveConfig, issue: entry.issue, head: report.head, ship });
+            if (!["passed", "not-connected"].includes(qa.state)) return stopped(qa.reason);
+          }
+          const landed = landingRecords(root).filter(record => record.issue === entry.issue && record.attempt === entry.attempt);
+          if (landed.length === 1) {
+            const ship = landedShip(root, entry, landed[0].repo, effectiveConfig);
+            if (!["repo", "pr", "head"].some(key => landed[0][key] !== ship[key]) &&
+                /^[a-f0-9]{40}$/.test(landed[0].mergeSha ?? "") && Number.isFinite(Date.parse(landed[0].mergedAt))) {
+              return { issue: entry.issue, attempt: entry.attempt, state: "landed", reason: "matching landing recorded and worker stopped", ...(qa ? { qa } : {}) };
+            }
+          }
+        }
+      } catch (error) {
+        return stopped(error.message);
+      }
+      return stopped("worker process is not running; legacy attempt cannot resume");
+    }
     if (!identity(entry) || entry.stage !== "mono-deliver") return active("attempt identity unavailable");
     legacyEffectivePins(entry);
     config = qaConfig(root, entry, config);
@@ -275,22 +304,7 @@ export function attemptState(root, entry, config) {
     }
     const visible = visibleState(entry);
     if (visible === "live") return active("visible session is live");
-    if (!visible && (!Number.isInteger(entry.pid) || entry.pid <= 0 || !entry.thread_id)) return active("unfinished start or suspended attempt");
-    let stopped = visible === "stopped";
-    if (!stopped) try { process.kill(entry.pid, 0); }
-    catch (error) { if (error.code === "ESRCH") stopped = true; else return active("process state unreadable"); }
-    if (!stopped) {
-      const start = processStart(entry.pid);
-      if (!start || !entry.procStart) return active("process start unavailable");
-      if (start === entry.procStart) return active("worker process is live");
-    }
-    const landed = landingRecords(root).filter(record => record.issue === entry.issue && record.attempt === entry.attempt);
-    if (landed.length !== 1) return active("matching landing record absent, malformed or ambiguous");
-    const ship = landedShip(root, entry, landed[0].repo, config);
-    if (["repo", "pr", "head"].some(key => landed[0][key] !== ship[key]) ||
-        !/^[a-f0-9]{40}$/.test(landed[0].mergeSha ?? "") || !Number.isFinite(Date.parse(landed[0].mergedAt)))
-      return active("matching landing record absent, malformed or ambiguous");
-    return { issue: entry.issue, attempt: entry.attempt, state: "landed", reason: "matching landing recorded and worker stopped", ...(qa ? { qa } : {}) };
+    return active("worker process is live");
   } catch (error) { return active(error.message); }
 }
 

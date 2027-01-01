@@ -5,7 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
-import { attemptState } from "./legacy-workers.mjs";
+import { isLiveRegisteredWorker } from "./legacy-workers.mjs";
 import { readReleaseTree, verifyTree } from "./pack-tree.mjs";
 import { requireCompatiblePack, packLayout, isMain, isSameOrAncestorPath, resolvedLocation, processTable, processStart } from "./runtime.mjs";
 import { monoHome } from './mono-home.mjs';
@@ -519,7 +519,9 @@ export function verifyQuiescence(control, workers) {
   if (control.state !== "idle") {
     blockers.push(`control.state=${control.state} (requires idle)`);
   }
-  const workerKeys = Object.keys(workers);
+  const workerKeys = Object.entries(workers)
+    .filter(([, entry]) => isLiveRegisteredWorker(entry))
+    .map(([key]) => key);
   if (workerKeys.length > 0) {
     blockers.push(
       `workers.json has ${workerKeys.length} active worker${workerKeys.length === 1 ? "" : "s"}: ${workerKeys.join(", ")}`
@@ -551,7 +553,7 @@ export function updateBlockers(folder, productsRoot = path.join(monoHome(), 'orc
           fs.existsSync(path.join(root, 'consumed', `${issueKey}-a${entry.attempt}`, 'retired.json'))) continue;
       const packRoot = entry.packRoot;
       const saved = resolvedLocation(packRoot);
-      if (isSameOrAncestorPath(folder, saved) && attemptState(root, entry).state !== 'landed')
+      if (isSameOrAncestorPath(folder, saved) && isLiveRegisteredWorker(entry))
         blockers.push({ product: product.name, issue: issueKey, attempt: entry.attempt, packRoot: saved });
     }
   }

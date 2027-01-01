@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicJson, canonical, digest, readJson, isMain, shipBotMode, shipBotChecks, commandFlags } from './runtime.mjs';
-import { ShipPending, directShipGateResult, ignoresGreptileCheck, isBotCheck, latestChecksForHead, readShipSnapshot, requiredShipChecks } from './pr-checks.mjs';
+import { ShipPending, checkMatchesRequired, directShipGateResult, ignoresGreptileCheck, isBotCheck, latestChecksForHead, readShipSnapshot, requiredShipCheckSpecs, requiredShipChecks } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { configFile, configName } from './settings.mjs';
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark, clipRemark, commentId } from './pr-publications.mjs';
@@ -215,9 +215,9 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
     headless: !/^[a-f0-9]{40}$/.test(comment.head ?? ''), digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
   for (const comment of issueComments.filter(owner)) remarks.push({ id: remarkId(comment.node_id), source: 'owner', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
-  const requiredSet = new Set(requiredShipChecks(snapshot, policy));
+  const requiredSpecs = requiredShipCheckSpecs(snapshot, policy);
   for (const check of latestChecksForHead(snapshot.checks ?? [], head)) {
-    if (!isBlockingCheck(check, snapshot, policy, requiredSet)) continue;
+    if (!isBlockingCheck(check, snapshot, policy, requiredSpecs)) continue;
     const name = checkName(check);
     if (checkIsFailed(check)) remarks.push({ id: remarkId(`ci:${name}`), source: 'ci', file: '(pr)', line: 1, title: `CI check failed: ${name}`,
       body: clip(`${name}: ${check.conclusion ?? check.state}${check.targetUrl ? ` ${check.targetUrl}` : ''}`, 4000), urgent: false, head,
@@ -294,31 +294,34 @@ const checkIsFailed = check => check.__typename === 'StatusContext'
   ? ['FAILURE', 'ERROR'].includes(check.state)
   : check.status === 'COMPLETED' && FAILED_RUNS.includes(check.conclusion);
 
-const isBlockingCheck = (check, snapshot, policy = {}, requiredSet = new Set()) => {
+const isBlockingCheck = (check, snapshot, policy = {}, requiredSpecs = []) => {
   const name = checkName(check);
   if (isBotCheck(check, snapshot, policy)) return false;
-  if (requiredSet.has(name)) return true;
+  if (requiredSpecs.length) return requiredSpecs.some(spec => checkMatchesRequired(check, spec));
   if (greptileAppCheck(check) || ignoresGreptileCheck(name, snapshot, policy)) return false;
-  if (requiredSet.size) return false;
   if ((policy.nonBlockingChecks ?? []).some(item => item?.name === name)) return false;
   return true;
 };
 
 // Single-read draft-exit check evaluation using the latest check event per name on HEAD.
 export function requiredReadyState({ snapshot, head, policy = {}, ciCheck }) {
-  const required = [...new Set([ciCheck, ...requiredShipChecks(snapshot, policy)].filter(Boolean))];
-  const requiredSet = new Set(required);
+  const baseSpecs = requiredShipCheckSpecs(snapshot, policy);
+  const requiredSpecs = ciCheck && !baseSpecs.some(spec => spec.context === ciCheck)
+    ? [{ context: ciCheck, appId: null, appSlug: null }, ...baseSpecs]
+    : baseSpecs;
+  const required = [...new Set(requiredSpecs.map(spec => spec.context))];
   const onHead = latestChecksForHead(snapshot.checks ?? [], head);
   const failed = new Set(), pending = new Set(), deferred = new Set();
   for (const check of onHead) {
-    if (!isBlockingCheck(check, snapshot, policy, requiredSet)) continue;
+    if (!isBlockingCheck(check, snapshot, policy, requiredSpecs)) continue;
     const name = checkName(check);
     if (checkIsFailed(check)) failed.add(name);
     else if (checkIsPending(check)) pending.add(name);
     else if (!checkIsPassing(check)) failed.add(name);
   }
-  for (const name of required) {
-    const matches = onHead.filter(check => checkName(check) === name && !isBotCheck(check, snapshot, policy));
+  for (const spec of requiredSpecs) {
+    const name = spec.context;
+    const matches = onHead.filter(check => checkMatchesRequired(check, spec) && !isBotCheck(check, snapshot, policy));
     if (!matches.length) { deferred.add(name); continue; }
     if (matches.some(checkIsFailed)) { failed.add(name); continue; }
     if (matches.some(checkIsPending)) { pending.add(name); continue; }

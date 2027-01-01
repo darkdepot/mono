@@ -354,8 +354,23 @@ function reconcileEvidenceSnapshot(evidenceRoot, snapshot = {}) {
   return touched.length ? `evidence changed during host verification: ${touched.join("; ")}` : null;
 }
 
-function hostRunMarkerState(state, rows, { allowOwnPid = false } = {}) {
+export const HOST_RUN_LEGACY_MAX_AGE_MS = 3600_000;
+const releaseVerifyTree = id => /^release-verify:([a-f0-9]{40}):/.exec(id ?? "")?.[1] ?? null;
+
+function ownerProcessLive(state, rows, { allowOwnPid = false } = {}) {
+  if (!Number.isSafeInteger(state?.ownerPid) || state.ownerPid <= 1) return false;
+  if (allowOwnPid && state.ownerPid === process.pid) return false;
+  const owner = rows.find(row => row.pid === state.ownerPid && !row.state.startsWith("Z"));
+  if (!owner) return false;
+  if (state.ownerProcStart || Number.isFinite(state.ownerProcStartEpoch)) {
+    return sameLeader(owner, state.ownerProcStart ?? null, state.ownerProcStartEpoch ?? null);
+  }
+  return true;
+}
+
+function hostRunMarkerState(state, rows, { allowOwnPid = false, now = Date.now() } = {}) {
   if (!state || typeof state !== "object" || Array.isArray(state)) return "unconfirmed";
+  if (ownerProcessLive(state, rows, { allowOwnPid })) return "live";
   if (state.group !== null && state.group !== undefined) {
     return hostGroupState(rows, state.group, {
       procStart: state.procStart ?? null,
@@ -363,19 +378,18 @@ function hostRunMarkerState(state, rows, { allowOwnPid = false } = {}) {
     });
   }
   if (Number.isSafeInteger(state.ownerPid) && state.ownerPid > 1) {
-    if (allowOwnPid && state.ownerPid === process.pid) return "stopped";
-    const owner = rows.find(row => row.pid === state.ownerPid && !row.state.startsWith("Z"));
-    if (!owner) return "stopped";
-    if (state.ownerProcStart || Number.isFinite(state.ownerProcStartEpoch)) {
-      return sameLeader(owner, state.ownerProcStart ?? null, state.ownerProcStartEpoch ?? null) ? "live" : "stopped";
-    }
-    return "live";
+    return "stopped";
   }
-  // Legacy marker written before ownerPid existed, with no spawned group.
-  return state.ownerPid === undefined ? "stopped" : "unconfirmed";
+  // Legacy marker without ownerPid stays live until max run age, then can be cleaned.
+  if (state.ownerPid === undefined) {
+    const started = Date.parse(state.startedAt ?? "");
+    if (!Number.isFinite(started)) return "unconfirmed";
+    return now - started < HOST_RUN_LEGACY_MAX_AGE_MS ? "live" : "stopped";
+  }
+  return "unconfirmed";
 }
 
-function trySettleDeadHostRunsSync(openMarkers) {
+function trySettleDeadHostRunsSync(openMarkers, { ownTree = null, now = Date.now() } = {}) {
   let rows;
   try { rows = processTable({ commands: false }); }
   catch { return openMarkers; }
@@ -385,10 +399,13 @@ function trySettleDeadHostRunsSync(openMarkers) {
     try { state = readRunRecord(marker); }
     catch { stillOpen.push(marker); continue; }
     if (!state) continue;
-    if (typeof state.collectionId !== "string" || !state.collectionId || hostRunMarkerState(state, rows) !== "stopped") {
+    if (typeof state.collectionId !== "string" || !state.collectionId || hostRunMarkerState(state, rows, { now }) !== "stopped") {
       stillOpen.push(marker);
       continue;
     }
+    const markerTree = releaseVerifyTree(state.collectionId);
+    // Never delete or reconcile markers/checkouts belonging to another release tree.
+    if (ownTree && markerTree && markerTree !== ownTree) continue;
     const evidenceRoot = resolvedLocation(path.dirname(path.dirname(marker)));
     if (state.evidenceSnapshot) reconcileEvidenceSnapshot(evidenceRoot, state.evidenceSnapshot);
     removeHostCheckout(evidenceRoot, state.collectionId);
@@ -401,7 +418,7 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
   const marker = hostRunMarker(evidenceRoot, collectionId);
   const root = hostRunRoot(pinsFile);
   return withLockSync(path.join(root, "launch.lock"), () => {
-    const open = trySettleDeadHostRunsSync(hostRunsInProgress(root));
+    const open = trySettleDeadHostRunsSync(hostRunsInProgress(root), { ownTree: releaseVerifyTree(collectionId) });
     if (open.length) {
       throw new HostRunBusy(`host verification ${path.basename(open[0], ".running")} is running or unrecovered in this orchestrator root; repeat after it ends`);
     }
@@ -433,14 +450,18 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
   if (!state || state.collectionId !== collectionId || !samePath(state.pinsFile ?? pinsFile, pinsFile)) return null;
   evidenceRoot = fs.realpathSync(evidenceRoot);
   const marker = hostRunMarker(evidenceRoot, collectionId);
+  let rows = null;
+  try { rows = processTable({ commands: false }); } catch {}
+  if (rows && ownerProcessLive(state, rows, { allowOwnPid: true })) {
+    throw new HostRunBusy(`host verification ${collectionId} is owned by a live process`);
+  }
   if (state.group !== null) {
     const failure = Number.isInteger(state.group) && state.group > 0 && state.procStart
       ? await stopHostGroup(state.group, state.procStart, { procStartEpoch: state.procStartEpoch ?? null })
       : "verification group without a start identity";
     if (failure) throw new Error(`host verification group of ${collectionId} not confirmed stopped: ${failure}`);
   } else {
-    let disposition = "unconfirmed";
-    try { disposition = hostRunMarkerState(state, processTable({ commands: false }), { allowOwnPid: true }); } catch {}
+    const disposition = rows ? hostRunMarkerState(state, rows, { allowOwnPid: true }) : "unconfirmed";
     if (disposition !== "stopped") {
       throw new HostRunBusy(`host verification ${collectionId} is still starting or owner status unconfirmed`);
     }

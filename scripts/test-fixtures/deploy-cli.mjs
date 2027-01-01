@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { assertValidGithubGraphql } from './graphql-schema.mjs';
 
 export function deployReply(file, cwd, name, a) {
   const s = JSON.parse(fs.readFileSync(file));
@@ -29,12 +30,19 @@ export function deployReply(file, cwd, name, a) {
     if(s.advanceOnSnapshot&&!s.advanced){s.clock+=s.advanceOnSnapshot===true?600001:s.advanceOnSnapshot;s.advanced=true;}
     if(s.writeOnSnapshot&&!s.wroteOnSnapshot){fs.writeFileSync(s.writeOnSnapshot.file,s.writeOnSnapshot.body);s.wroteOnSnapshot=true;}
     const q=a.find(x=>x.startsWith('query='));
+    try { assertValidGithubGraphql(q?.slice('query='.length)); }
+    catch (err) { return fail(err.message, JSON.stringify({ errors: [{ message: err.message }] })); }
     if(q.includes('timelineItems')) return send({data:{repository:{pullRequest:{timelineItems:conn(s.rewrites||[])}}}});
     if(q.includes('reviewThreads')) return send({data:{repository:{pullRequest:{reviewThreads:conn(s.threads)}}}});
     if(q.includes('reviews(')) return send({data:{repository:{pullRequest:{reviews:s.reviewPages?s.reviewPages[a.some(v=>v.startsWith('after='))?1:0]:conn(s.reviewBodies||s.reviews.map(r=>({...r,commit:{oid:r.commit_id},submittedAt:r.submitted_at,updatedAt:r.updated_at||r.submitted_at})))}}}});
     if(q.includes('node(id:')) {const id=a.find(x=>x.startsWith('id=')).slice(3); return send({data:{node:{comments:conn(s.threads.find(t=>t.id===id).comments)}}});}
-    if(q.includes('statusCheckRollup')) { const head=a.find(x=>x.startsWith('head=')).slice(5); return send({data:{repository:{object:{committedDate:s.headStartedAt,statusCheckRollup:{contexts:conn(s.historicalChecks?.[head]||s.checks)}}}}}); }
-    return send({data:{repository:{pullRequest:{headRefOid:s.head,state:s.merged?'MERGED':'OPEN',isDraft:Boolean(s.draft),mergeStateStatus:s.mergeState||'CLEAN',mergeable:'MERGEABLE',baseRefName:'main',baseRefOid:s.main,baseRef:null}}}});
+    if(q.includes('statusCheckRollup')) {
+      const head=a.find(x=>x.startsWith('head=')).slice(5);
+      if (Object.hasOwn(s, 'checkObject')) return send({data:{repository:{object:s.checkObject}}});
+      const rollup = Object.hasOwn(s, 'statusCheckRollup') ? s.statusCheckRollup : {contexts:conn(s.historicalChecks?.[head]||s.checks)};
+      return send({data:{repository:{object:{committedDate:s.headStartedAt,statusCheckRollup:rollup}}}});
+    }
+    return send({data:{repository:{pullRequest:{headRefOid:s.head,state:s.merged?'MERGED':'OPEN',isDraft:Boolean(s.draft),mergeStateStatus:s.mergeState||'CLEAN',mergeable:'MERGEABLE',baseRefName:'main',baseRefOid:s.main,baseRef:s.baseRef ?? null}}}});
    }
    if(a[1]==='user') return send({login:'owner',id:1});
    if(endpoint?.includes('/collaborators/')) return send({permission:endpoint.includes('/owner/')?'write':'read'});
@@ -100,7 +108,7 @@ export function deployReply(file, cwd, name, a) {
    if(prMatch){
     const num=Number(prMatch[1]),p=s.prs?.[num]||s;
     if(num===1&&p.merged&&s.probeOnConfirm&&!s.confirmProbe){ try{ execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeOnConfirm)],{cwd,stdio:'ignore'}); s.confirmProbe='free'; }catch{ s.confirmProbe='held'; } }
-    return send({number:num,changed_files:Object.hasOwn(p,'changedFiles')?p.changedFiles:(p.files||s.files).length,user:{login:'owner'},head:{sha:p.head},base:{ref:'main',repo:{full_name:'test/product'}},state:p.merged?'closed':'open',draft:Boolean(p.draft),merged:p.merged,mergeable_state:(p.mergeState||'CLEAN').toLowerCase(),merged_at:p.merged?new Date(s.clock-(p.mergeAge||0)).toISOString():null,merge_commit_sha:p.merge});
+    return send({number:num,changed_files:Object.hasOwn(p,'changedFiles')?p.changedFiles:(p.files||s.files).length,user:{login:'owner'},head:{sha:p.head},base:{ref:'main',sha:p.baseSha||s.main,repo:{full_name:'test/product'}},state:p.merged?'closed':'open',draft:Boolean(p.draft),merged:p.merged,mergeable_state:(p.mergeState||'CLEAN').toLowerCase(),merged_at:p.merged?new Date(s.clock-(p.mergeAge||0)).toISOString():null,merge_commit_sha:p.merge});
    }
    return fail('unexpected gh '+JSON.stringify(a));
   }

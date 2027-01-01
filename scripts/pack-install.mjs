@@ -1025,7 +1025,7 @@ export function verifyInstallQuiescence(root, roots, config, wave = false, optio
     const workers = readJson(path.join(dir, 'workers.json'));
     // This wave must retain its landed/stopped provenance until close. These
     // records are history, not active attempts; an unproven/paused one still blocks.
-    const active = dir === root && wave ? Object.fromEntries(Object.entries(workers).filter(([, entry]) => attemptState(dir, entry, readConfigFile(config)).state !== 'landed')) : workers;
+    const active = Object.fromEntries(Object.entries(workers).filter(([, entry]) => isLiveRegisteredWorker(entry)));
     verifyQuiescence(readJson(path.join(dir, 'control.json')), active);
   }
 }

@@ -3385,10 +3385,16 @@ test('MONO-1103 Astra blocker 5: manual release with targets pack+none stays ope
     assert.equal(f.savedRun().closedAt, undefined, 'manual pack+none release with waiting packResult must stay open');
   }
 
-  // 5b. Merged with explicit packRelease:true on pack+none (confirmed release PR touching VERSION) -> never auto-closes on merge, and bare outcome stops without closing.
+  // 5b. Merged with explicit packRelease:true on pack+none (confirmed release PR touching VERSION + plugin.json) -> never auto-closes on merge, and bare outcome stops without closing.
   {
     const f = fixture(t, [{ kind: 'pack' }, none]);
-    f.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }, { filename: 'src/a.js', patch: '+a' }]; });
+    f.mutate(s => {
+      s.files = [{ filename: 'VERSION', status: 'modified', patch: '-0.1.0\n+0.2.0' }, { filename: 'src/a.js', status: 'modified', patch: '+a' }];
+      s.contentsByRef = {
+        [M]: { VERSION: '0.1.0\n' }, main: { VERSION: '0.1.0\n' },
+        [H]: { VERSION: '0.2.0\n', '.claude-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }), '.codex-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }) },
+      };
+    });
     const merged = await f.call('merge', { packRelease: true });
     assert.equal(merged.state, 'merged');
     assert.equal(merged.closed, undefined);
@@ -5394,9 +5400,15 @@ test('MONO-1480: deploy merge uses risk from orchestrator request without worker
   registerRisk(conflict2.root, 'MONO-423', 'risky');
   assert.equal((await conflict2.call('merge', { risk: 'standard' })).state, 'blocked');
 
-  // 5. Risky pack release (packRelease: true on PR touching VERSION) without recorded risky does not wait for QA.
+  // 5. Risky pack release (packRelease: true on PR with modified VERSION > base + matching plugin.json) without recorded risky does not wait for QA.
   const rel = fixture(t, [{ kind: 'pack' }]); enableQa(rel);
-  rel.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }]; });
+  rel.mutate(s => {
+    s.files = [{ filename: 'VERSION', status: 'modified', patch: '-0.1.0\n+0.2.0' }];
+    s.contentsByRef = {
+      [M]: { VERSION: '0.1.0\n' }, main: { VERSION: '0.1.0\n' },
+      [H]: { VERSION: '0.2.0\n', '.claude-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }), '.codex-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }) },
+    };
+  });
   const relRes = await rel.call('merge', { risk: 'risky', packRelease: true });
   assert.equal(relRes.state, 'merged');
   assert.equal(relRes.tester, 'тестировщик проверит выпуск целиком');
@@ -5502,15 +5514,15 @@ test('MONO-1480 R3-2: saved risky refusal applies to issue+SHA across PRs withou
   assert.equal(r3.qa, 'waiting');
   assert.equal(f.read().merged, false);
 
-  // 4. Another SHA of the same issue does not inherit the saved risk -> no-risk merges.
+  // 4. Another SHA of the same issue inherits the saved issue risk (MONO-1485 R2 P1 #3) -> still blocks until QA passes on F.
   f.mutate(s => {
     s.head = F;
     s.checks[0].checkSuite.commit.oid = F;
     s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
   });
   const otherSha = await f.call('merge', { head: F, certificate: prCert(F, 1) });
-  assert.equal(otherSha.state, 'merged');
-  assert.equal(otherSha.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
+  assert.equal(otherSha.state, 'blocked');
+  assert.equal(otherSha.qa, 'waiting');
 
   // 5. Another issue on the same SHA H does not inherit the saved risk -> no-risk merges.
   const f2 = fixture(t); enableQa(f2);
@@ -5614,7 +5626,14 @@ test('MONO-1485 R1: P1 #2 stale run.release does not survive retries, recorded r
 
   // 2. Stale run.release saved on failed merge attempt does not survive a retry without packRelease or with risk: risky.
   const retry = fixture(t, [{ kind: 'pack' }]); enableQa(retry);
-  retry.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }]; s.mergeFail = true; });
+  retry.mutate(s => {
+    s.files = [{ filename: 'VERSION', status: 'modified', patch: '-0.1.0\n+0.2.0' }];
+    s.contentsByRef = {
+      [M]: { VERSION: '0.1.0\n' }, main: { VERSION: '0.1.0\n' },
+      [H]: { VERSION: '0.2.0\n', '.claude-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }), '.codex-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }) },
+    };
+    s.mergeFail = true;
+  });
   await assert.rejects(retry.call('merge', { packRelease: true }), /merge refused/);
   assert.equal(retry.savedRun().release, true);
   // Retry without packRelease and with risk: risky must block (not reuse run.release) and clear run.release.
@@ -5749,4 +5768,204 @@ test('MONO-1485 R1: P2 required Greptile Review with app slug and draft PR both 
   draft.mutate(s => { s.draft = true; });
   await assert.rejects(draft.call('merge'), /draft/i);
   assert.equal(draft.read().merged, false);
+});
+
+test('MONO-1485 R2: P1 #2 pack release requires modified VERSION > base and matching plugin.json files, allowing extra code files', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const setReleaseContents = (s, { baseVer = '0.1.0', headVer = '0.2.0', claudeVer = headVer, codexVer = headVer } = {}) => {
+    s.contentsByRef = {
+      [M]: { VERSION: `${baseVer}\n` },
+      main: { VERSION: `${baseVer}\n` },
+      [H]: {
+        VERSION: `${headVer}\n`,
+        '.claude-plugin/plugin.json': JSON.stringify({ name: 'mono', version: claudeVer }),
+        '.codex-plugin/plugin.json': JSON.stringify({ name: 'mono', version: codexVer }),
+      },
+    };
+  };
+
+  // Rejected cases: added VERSION, removed VERSION, non-increasing VERSION, mismatched claude/codex plugin.json.
+  for (const [label, setup] of [
+    ['VERSION added', s => { s.files = [{ filename: 'VERSION', status: 'added', patch: '+0.2.0' }]; setReleaseContents(s); }],
+    ['VERSION removed', s => { s.files = [{ filename: 'VERSION', status: 'removed', patch: '-0.1.0' }]; setReleaseContents(s); }],
+    ['VERSION unchanged', s => { s.files = [{ filename: 'VERSION', status: 'modified', patch: '+0.1.0' }]; setReleaseContents(s, { baseVer: '0.1.0', headVer: '0.1.0' }); }],
+    ['VERSION downgraded', s => { s.files = [{ filename: 'VERSION', status: 'modified', patch: '+0.0.9' }]; setReleaseContents(s, { baseVer: '0.1.0', headVer: '0.0.9' }); }],
+    ['claude plugin mismatch', s => { s.files = [{ filename: 'VERSION', status: 'modified', patch: '+0.2.0' }]; setReleaseContents(s, { claudeVer: '0.1.0' }); }],
+    ['codex plugin mismatch', s => { s.files = [{ filename: 'VERSION', status: 'modified', patch: '+0.2.0' }]; setReleaseContents(s, { codexVer: '0.1.0' }); }],
+  ]) {
+    const f = fixture(t, [{ kind: 'pack' }]); enableQa(f);
+    f.mutate(setup);
+    const res = await f.call('merge', { risk: 'risky', packRelease: true });
+    assert.equal(res.state, 'blocked', `${label}: must not confirm pack release`);
+    assert.equal(f.read().merged, false, label);
+  }
+
+  // Accepted: modified VERSION > base, both plugin.json match on head, extra code files allowed.
+  const ok = fixture(t, [{ kind: 'pack' }]); enableQa(ok);
+  ok.mutate(s => {
+    s.files = [
+      { filename: 'VERSION', status: 'modified', patch: '-0.1.0\n+0.2.0' },
+      { filename: '.claude-plugin/plugin.json', status: 'modified', patch: '+0.2.0' },
+      { filename: '.codex-plugin/plugin.json', status: 'modified', patch: '+0.2.0' },
+      { filename: 'scripts/fix.mjs', status: 'modified', patch: '+export const ok = 1;' },
+    ];
+    setReleaseContents(s);
+  });
+  const okRes = await ok.call('merge', { risk: 'risky', packRelease: true });
+  assert.equal(okRes.state, 'merged');
+  assert.equal(okRes.tester, 'тестировщик проверит выпуск целиком');
+});
+
+test('MONO-1485 R2: P1 #3 risk survives new head commit while QA verdict stays bound to checked commit', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const qaCli = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
+  const f = fixture(t); enableQa(f);
+
+  // Prepare risky on head H -> fails waiting for QA and records risk.
+  const prep = spawnSync(process.execPath, [
+    qaCli, 'prepare', '--root', f.root, '--config', f.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky',
+  ], { encoding: 'utf8' });
+  assert.equal(prep.status, 1);
+
+  // Pass QA on H, then move PR to a new head F: risk MUST survive onto F, and QA from H must NOT pass F.
+  qaGate(f, 'MONO-423', H, { green: true });
+  f.mutate(s => {
+    s.head = F;
+    s.checks[0].checkSuite.commit.oid = F;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+  });
+  const blockedOnF = await f.call('merge', { head: F, certificate: cert(F) });
+  assert.equal(blockedOnF.state, 'blocked');
+  assert.ok(['waiting', 'failed'].includes(blockedOnF.qa), `expected waiting/failed on new head F, got ${blockedOnF.qa}`);
+  assert.equal(f.read().merged, false);
+});
+
+test('MONO-1485 R2: P1 #6 incomplete GraphQL check response stops Deploy while honest statusCheckRollup:null allows empty rules', async t => {
+  // 1. object: null stops merge with incomplete response reason.
+  const nullObj = fixture(t);
+  nullObj.mutate(s => { s.checkObject = null; });
+  await assert.rejects(nullObj.call('merge'), /incomplete|object/i);
+  assert.equal(nullObj.read().merged, false);
+
+  // 2. statusCheckRollup: {} (missing contexts) stops merge.
+  const noCtx = fixture(t);
+  noCtx.mutate(s => { s.statusCheckRollup = {}; });
+  await assert.rejects(noCtx.call('merge'), /incomplete|contexts/i);
+  assert.equal(noCtx.read().merged, false);
+
+  // 3. Honest statusCheckRollup: null with readable empty rules merges cleanly.
+  const honestEmpty = fixture(t);
+  honestEmpty.mutate(s => { s.statusCheckRollup = null; s.requiredRules = []; });
+  await honestEmpty.call('merge');
+  assert.equal(honestEmpty.read().merged, true);
+});
+
+test('MONO-1485 R2: P2 #8 required check enforces specific integration_id app identity in Deploy', async t => {
+  const f = fixture(t);
+  f.mutate(s => {
+    s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'validate', integration_id: 15368 }] } }];
+    // Wrong app (databaseId 99999) reports SUCCESS for 'validate'.
+    s.checks = [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: new Date(T - 5000).toISOString(), completedAt: new Date(T - 4000).toISOString(), databaseId: 10, checkSuite: { commit: { oid: H }, app: { slug: 'other-app', databaseId: 99999 } } }];
+  });
+  await assert.rejects(f.call('merge'), /checks/);
+  assert.equal(f.read().merged, false);
+
+  // Once the required app (15368) passes, merge succeeds.
+  f.mutate(s => {
+    s.checks.push({ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: new Date(T - 3000).toISOString(), completedAt: new Date(T - 2000).toISOString(), databaseId: 11, checkSuite: { commit: { oid: H }, app: { slug: 'github-actions', databaseId: 15368 } } });
+  });
+  await f.call('merge');
+  assert.equal(f.read().merged, true);
+});
+
+test('MONO-1485 R2: P2 #9 real #1127 greptile-status comment passes while P0-P3 anywhere including link text blocks', async t => {
+  // Real text from darkdepot/mono#1127.
+  const ok = fixture(t, [{ kind: 'pack' }]);
+  ok.request.certificate += '\nБот: молчал';
+  ok.mutate(s => {
+    s.comments.push({
+      id: 9127,
+      user: { login: 'greptile-apps[bot]', type: 'Bot' },
+      body: '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. Configure in [Code Review Settings](https://app.greptile.com/settings/review).',
+      created_at: new Date(T + 5000).toISOString(),
+      updated_at: new Date(T + 5000).toISOString(),
+    });
+  });
+  await ok.call('merge');
+  assert.equal(ok.read().merged, true);
+
+  // P0–P3 anywhere (including inside link text) turns it into a blocking remark.
+  for (const body of [
+    '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. See [P2 finding](https://example.com).',
+    '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. See [P3 note](https://example.com).',
+    '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. P0 blocker.',
+  ]) {
+    const blocked = fixture(t, [{ kind: 'pack' }]);
+    blocked.request.certificate += '\nБот: молчал';
+    blocked.mutate(s => {
+      s.comments.push({
+        id: 9128,
+        user: { login: 'greptile-apps[bot]', type: 'Bot' },
+        body,
+        created_at: new Date(T + 5000).toISOString(),
+        updated_at: new Date(T + 5000).toISOString(),
+      });
+    });
+    await assert.rejects(blocked.call('merge'), /new remarks after Ship: 9128/, body);
+    assert.equal(blocked.read().merged, false, body);
+  }
+});
+
+test('MONO-1485 R2: P2 #10/#11/#12/#13 closed rules reason, anonymous CHANGES_REQUESTED, invalid stored risk, and prepare release persistence', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const qaCli = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
+
+  // P2 #10: closed rules (403) + no checks gives actionable message to add check or merge manually in GitHub.
+  const closedRules = fixture(t);
+  closedRules.mutate(s => { s.checks = []; s.rulesStatus = 403; });
+  await assert.rejects(closedRules.call('merge'), /добавь проверку или влей в GitHub вручную/i);
+
+  // P2 #11: CHANGES_REQUESTED without author login still blocks merge.
+  const anonCr = fixture(t);
+  anonCr.mutate(s => {
+    s.reviews = [{ id: 201, state: 'CHANGES_REQUESTED', user: null, body: 'Fix', submitted_at: new Date(T - 5000).toISOString(), commit_id: H }];
+  });
+  await assert.rejects(anonCr.call('merge'), /changes requested/i);
+  assert.equal(anonCr.read().merged, false);
+
+  // P2 #12: invalid stored risk in gate.json throws clear error instead of silently falling back.
+  const badRisk = fixture(t); enableQa(badRisk);
+  const gatePath = path.join(badRisk.root, 'qa', 'MONO-423', H, 'gate.json');
+  fs.mkdirSync(path.dirname(gatePath), { recursive: true });
+  fs.writeFileSync(gatePath, JSON.stringify({ issue: 'MONO-423', head: H, risk: 'urgent', state: 'waiting' }));
+  await assert.rejects(badRisk.call('merge'), /invalid .*risk.*urgent/i);
+
+  // P2 #13: qa.mjs prepare --risk risky --release records both risk and release:true, and Deploy still confirms release on PR.
+  const relPrep = fixture(t, [{ kind: 'pack' }]); enableQa(relPrep);
+  const prep = spawnSync(process.execPath, [
+    qaCli, 'prepare', '--root', relPrep.root, '--config', relPrep.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky', '--release',
+  ], { encoding: 'utf8' });
+  assert.equal(prep.status, 0, prep.stderr);
+  const savedGate = JSON.parse(fs.readFileSync(path.join(relPrep.root, 'qa', 'MONO-423', H, 'gate.json'), 'utf8'));
+  assert.equal(savedGate.risk, 'risky');
+  assert.equal(savedGate.release, true);
+  // Without real VERSION bump on PR, Deploy refuses even though prepare recorded release:true.
+  const fakeMerge = await relPrep.call('merge', { packRelease: true });
+  assert.equal(fakeMerge.state, 'blocked');
+  assert.equal(relPrep.read().merged, false);
+  // With real VERSION bump + matching plugin.jsons on PR, Deploy confirms release and merges.
+  relPrep.mutate(s => {
+    s.files = [{ filename: 'VERSION', status: 'modified', patch: '-0.1.0\n+0.2.0' }];
+    s.contentsByRef = {
+      [M]: { VERSION: '0.1.0\n' },
+      main: { VERSION: '0.1.0\n' },
+      [H]: {
+        VERSION: '0.2.0\n',
+        '.claude-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }),
+        '.codex-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }),
+      },
+    };
+  });
+  const realMerge = await relPrep.call('merge', { packRelease: true });
+  assert.equal(realMerge.state, 'merged');
 });

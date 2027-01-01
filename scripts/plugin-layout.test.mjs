@@ -56,8 +56,10 @@ test('incompatible-update quiescence requires idle control and an empty registry
     fs.writeFileSync(path.join(root, 'control.json'), JSON.stringify({ state: 'idle' }));
     fs.writeFileSync(path.join(root, 'workers.json'), '{}');
     assert.equal(run().status, 0);
-    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ 'MONO-999': {} }));
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ 'MONO-999': { pid: process.pid } }));
     assert.match(run().stderr, /workers.json has 1 active worker/);
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ 'MONO-999': { pid: 99999999 } }));
+    assert.equal(run().status, 0, 'dead legacy worker must not fail quiescence');
     fs.writeFileSync(path.join(root, 'workers.json'), '{}');
     for (const state of ['active', 'draining', 'paused']) {
       fs.writeFileSync(path.join(root, 'control.json'), JSON.stringify({ state }));
@@ -165,4 +167,27 @@ test('MONO-1133: compatibility with pinned 0.81.0 packs and delivery records cre
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test('MONO-1485 R2: P2 #14 dead legacy attempt is not active and does not block update or cache cleanup', async t => {
+  const { updateBlockers, verifyQuiescence } = await import('./verify-pack-state.mjs');
+  const { attemptState } = await import('./legacy-workers.mjs');
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r2-dead-legacy-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const folder = path.join(scratch, 'plugin'), product = path.join(scratch, 'demo');
+  fs.mkdirSync(folder, { recursive: true });
+  fs.mkdirSync(product, { recursive: true });
+  const deadEntry = { issue: 'MONO-999', attempt: 1, stage: 'mono-deliver', pid: 99999999, procStart: 'Mon Jan  1 00:00:00 2001', packRoot: folder };
+  fs.writeFileSync(path.join(product, 'workers.json'), JSON.stringify({ 'MONO-999': deadEntry }));
+  fs.writeFileSync(path.join(product, 'control.json'), JSON.stringify({ state: 'idle' }));
+
+  assert.notEqual(attemptState(product, deadEntry).state, 'active', 'dead legacy process must not be classified as active');
+  assert.deepEqual(updateBlockers(folder, scratch).blockers, [], 'dead legacy process must not block update or cache cleanup');
+  assert.doesNotThrow(() => verifyQuiescence({ state: 'idle' }, { 'MONO-999': deadEntry }), 'dead legacy process must not fail quiescence');
+
+  // Live worker still blocks.
+  const liveEntry = { ...deadEntry, pid: process.pid, procStart: null };
+  fs.writeFileSync(path.join(product, 'workers.json'), JSON.stringify({ 'MONO-999': liveEntry }));
+  assert.equal(updateBlockers(folder, scratch).blockers.length, 1, 'live worker must still block update');
+  assert.throws(() => verifyQuiescence({ state: 'idle' }, { 'MONO-999': liveEntry }), /not quiescent/);
 });

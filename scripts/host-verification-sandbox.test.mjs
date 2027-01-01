@@ -1402,8 +1402,8 @@ test("MONO-1485 R1: P1 #8 dead group:null marker is safely cleaned while live gr
     fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: releaseEvidence }));
   }
 
-  // 1. Legacy dead marker with group: null (from an earlier tree) does not permanently block a new run.
-  const deadId = `release-verify:${"a".repeat(40)}:old`;
+  // 1. Expired legacy dead marker with group: null (same tree) does not permanently block a new run.
+  const deadId = `release-verify:${"b".repeat(40)}:old`;
   const deadMarker = hostRunMarker(releaseEvidence, deadId);
   const deadCheckout = hostRunCheckout(releaseEvidence, deadId);
   fs.mkdirSync(path.dirname(deadMarker), { recursive: true });
@@ -1412,12 +1412,12 @@ test("MONO-1485 R1: P1 #8 dead group:null marker is safely cleaned while live gr
 
   const liveId = `release-verify:${"b".repeat(40)}:live`;
   const liveMarker = openHostRun(releaseEvidence, liveId, pinsB);
-  assert.equal(fs.existsSync(deadMarker), false, "dead group:null marker must be settled by openHostRun");
-  assert.equal(fs.existsSync(deadCheckout), false, "dead group:null checkout must be removed");
+  assert.equal(fs.existsSync(deadMarker), false, "expired same-tree dead group:null marker must be settled by openHostRun");
+  assert.equal(fs.existsSync(deadCheckout), false, "expired same-tree dead group:null checkout must be removed");
   assert.equal(fs.existsSync(liveMarker), true);
 
   // 2. A live process's group: null marker is NOT touched by openHostRun (same or other process) or recoverHostRun (other live process).
-  const nextId = `release-verify:${"c".repeat(40)}:next`;
+  const nextId = `release-verify:${"b".repeat(40)}:next`;
   assert.throws(() => openHostRun(releaseEvidence, nextId, pinsA), err => err.code === "EHOSTRUN", "live group:null run must stay busy");
   const { processStart, processStartEpoch } = await import("./runtime.mjs");
   const otherOwner = childProcess.spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
@@ -1475,10 +1475,16 @@ test("MONO-1485 P3: stale marker with reused PID does not block new run and reco
     fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
   }
   const idA = `release-verify:${"a".repeat(40)}:1`;
-  const idB = `release-verify:${"b".repeat(40)}:1`;
+  const idB = `release-verify:${"a".repeat(40)}:2`;
   const marker = hostRunMarker(evidence, idA);
   openHostRun(evidence, idA, pinsA);
-  const mark = procStart => fs.writeFileSync(marker, JSON.stringify({ ...JSON.parse(fs.readFileSync(marker, "utf8")), group: child.pid, procStart }));
+  const deadOwner = spawnSync(process.execPath, ["-e", "process.exit(0)"], { encoding: "utf8" }).pid;
+  const mark = procStart => fs.writeFileSync(marker, JSON.stringify({
+    ...JSON.parse(fs.readFileSync(marker, "utf8")),
+    ownerPid: deadOwner,
+    group: child.pid,
+    procStart,
+  }));
 
   // 1. Live run with matching group start identity keeps root busy.
   mark(start);
@@ -1597,4 +1603,76 @@ test("MONO-1485 P3: stopHostGroup handles leaderless descendants and reapHostTem
   const stopErr = await stopHostGroup(leader.pid, leaderStart, { procStartEpoch: leaderEpoch, leaderExited: true });
   assert.equal(stopErr, null, `surviving descendant must be stopped: ${stopErr}`);
   assert.throws(() => process.kill(descPid, 0), { code: "ESRCH" });
+});
+
+test("MONO-1485 R2: P1 #4/#5 foreign-tree markers and live owners are never touched, and fresh legacy markers stay live until max age", async t => {
+  const { openHostRun, recoverHostRun, settleHostRun, hostRunMarker, hostRunCheckout } = await import("./host-verification.mjs");
+  const { processStart, processStartEpoch } = await import("./runtime.mjs");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-r2-host-")));
+  const evidence = path.join(root, "landing", "release-verification");
+  const pinsA = path.join(root, "dispatch", "MONO-1-a1", "pins.json");
+  const pinsB = path.join(root, "dispatch", "MONO-2-a1", "pins.json");
+  for (const pins of [pinsA, pinsB]) {
+    fs.mkdirSync(path.dirname(pins), { recursive: true });
+    fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  }
+  const child = childProcess.spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
+  t.after(() => {
+    try { process.kill(-child.pid, "SIGKILL"); } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await new Promise(resolve => child.once("spawn", resolve));
+  let childStart = null;
+  for (let i = 0; i < 100 && !childStart; i++) {
+    childStart = processStart(child.pid);
+    if (!childStart) await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const childEpoch = processStartEpoch(child.pid);
+
+  // P1 #4a: recoverHostRun with a live ownerPid and live group NEVER signals the group and refuses with EHOSTRUN.
+  const idA = `release-verify:${"a".repeat(40)}:live`;
+  const markerA = hostRunMarker(evidence, idA);
+  fs.mkdirSync(path.dirname(markerA), { recursive: true });
+  fs.writeFileSync(markerA, JSON.stringify({
+    collectionId: idA, pinsFile: pinsA,
+    ownerPid: child.pid, ownerProcStart: childStart, ...(Number.isFinite(childEpoch) ? { ownerProcStartEpoch: childEpoch } : {}),
+    group: child.pid, procStart: childStart, ...(Number.isFinite(childEpoch) ? { procStartEpoch: childEpoch } : {}),
+    startedAt: new Date().toISOString(),
+  }));
+  await assert.rejects(() => recoverHostRun(evidence, idA, pinsA), err => err.code === "EHOSTRUN", "live owner with group must not be stopped");
+  assert.equal(child.exitCode === null && child.signalCode === null, true, "live owner process must stay alive");
+  fs.rmSync(markerA, { force: true });
+
+  // P1 #4b: openHostRun for treeB never deletes or reconciles a foreign treeA marker/checkout.
+  const deadTreeAId = `release-verify:${"a".repeat(40)}:dead`;
+  const deadTreeAMarker = hostRunMarker(evidence, deadTreeAId);
+  const deadTreeACheckout = hostRunCheckout(evidence, deadTreeAId);
+  fs.mkdirSync(deadTreeACheckout, { recursive: true });
+  fs.writeFileSync(deadTreeAMarker, JSON.stringify({
+    collectionId: deadTreeAId, pinsFile: pinsA, group: null, startedAt: new Date(0).toISOString(),
+  }));
+  const idB = `release-verify:${"b".repeat(40)}:run`;
+  const markerB = openHostRun(evidence, idB, pinsB);
+  assert.equal(fs.existsSync(deadTreeAMarker), true, "foreign tree marker must NOT be deleted by treeB");
+  assert.equal(fs.existsSync(deadTreeACheckout), true, "foreign tree checkout must NOT be deleted by treeB");
+  settleHostRun(evidence, idB, pinsB);
+  fs.rmSync(deadTreeAMarker, { force: true });
+  fs.rmSync(deadTreeACheckout, { recursive: true, force: true });
+
+  // P1 #5: legacy marker without ownerPid stays live while younger than max run age, and is removed once expired.
+  const freshLegacyId = `release-verify:${"b".repeat(40)}:legacy-fresh`;
+  const freshLegacyMarker = hostRunMarker(evidence, freshLegacyId);
+  fs.writeFileSync(freshLegacyMarker, JSON.stringify({
+    collectionId: freshLegacyId, pinsFile: pinsA, group: null, startedAt: new Date(Date.now() - 60_000).toISOString(),
+  }));
+  assert.throws(() => openHostRun(evidence, idB, pinsB), err => err.code === "EHOSTRUN", "fresh legacy marker without ownerPid must stay live");
+  assert.equal(fs.existsSync(freshLegacyMarker), true);
+  // Once expired (> 1h), same-tree openHostRun cleans it cleanly.
+  fs.writeFileSync(freshLegacyMarker, JSON.stringify({
+    collectionId: freshLegacyId, pinsFile: pinsA, group: null, startedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+  }));
+  const openedAfterExpiry = openHostRun(evidence, idB, pinsB);
+  assert.equal(fs.existsSync(freshLegacyMarker), false, "expired legacy marker must be cleaned");
+  assert.equal(fs.existsSync(openedAfterExpiry), true);
+  settleHostRun(evidence, idB, pinsB);
 });

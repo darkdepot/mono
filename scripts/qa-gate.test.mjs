@@ -2687,13 +2687,13 @@ test('MONO-1480: risk from orchestrator request gates risky tasks without worker
   const blocked = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'risky');
   assert.notEqual(blocked.status, 0);
   assert.equal(JSON.parse(blocked.stdout).state, 'waiting');
-  const std = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', stdHead, '--pr', '1', '--risk', 'standard');
+  const std = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', 'EXAMPLE-2', '--head', stdHead, '--pr', '1', '--risk', 'standard');
   assert.equal(std.status, 0, std.stderr);
   assert.deepEqual(JSON.parse(std.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
-  const rel = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', relHead, '--pr', '1', '--risk', 'risky', '--release');
+  const rel = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', 'EXAMPLE-3', '--head', relHead, '--pr', '1', '--risk', 'risky', '--release');
   assert.equal(rel.status, 0, rel.stderr);
   assert.deepEqual(JSON.parse(rel.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
-  const missing = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', missingHead, '--pr', '1');
+  const missing = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', 'EXAMPLE-4', '--head', missingHead, '--pr', '1');
   assert.equal(missing.status, 0, missing.stderr);
   assert.deepEqual(JSON.parse(missing.stdout), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
 });
@@ -2797,13 +2797,12 @@ test('MONO-1480 R1-1: strictest valid risk wins across request, workers.json and
   f.setRisk(f.issue, 'standard', { pins: { file: pinsFile } });
   assert.equal(mode(), 'gate');
 
-  // workers.json has invalid value, pins.json has risky -> invalid skipped, risky wins.
+  // Invalid saved risk on disk throws a clear error instead of silently falling back (MONO-1485 R2 P2 #12).
   f.setRisk(f.issue, 'bogus', { pins: { file: pinsFile } });
-  assert.equal(mode(), 'gate');
+  assert.throws(() => mode(), /invalid .*risk.*bogus/i);
 
-  // workers.json has invalid value, no pins, no request -> behaves like no risk anywhere.
   fs.rmSync(pinsFile);
-  assert.equal(mode(), 'no-risk');
+  assert.throws(() => mode(), /invalid .*risk.*bogus/i);
 });
 
 test('MONO-1480 R1-4 & R1-5: direct screen-check binds saved design, serializes 6 concurrent writers, and protects --outcome with --replace', async t => {

@@ -704,3 +704,105 @@ send({ data: { repository: { pullRequest: s.pr } } });
   fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules, rulesets: { 19: { status: 500 } }, checks }));
   assert.throws(() => readShipSnapshot('owner/repo', 42), err => err instanceof ShipPending && /HTTP 500/.test(err.message));
 });
+
+test('MONO-1485 R2: P1 #1/#6/#7 and P2 #8/#10 schema validation, incomplete responses, reruns, app identity, and empty-checks repos', async t => {
+  const { readShipSnapshot, evaluateShip, filterEnforcedRulesetChecks, latestChecksForHead, ShipPending } = await import('./pr-checks.mjs');
+  const { assertValidGithubGraphql } = await import('./test-fixtures/graphql-schema.mjs');
+
+  // P1 #1: GraphQL query in readShipSnapshot must pass real GitHub schema validation (no CheckRun.createdAt).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r2-schema-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const scenarioFile = path.join(dir, 'scenario.json');
+  const schemaModule = new URL('./test-fixtures/graphql-schema.mjs', import.meta.url).href;
+  fs.writeFileSync(path.join(dir, 'gh'), `#!${process.execPath}
+(async () => {
+  const fs = require('node:fs');
+  const { assertValidGithubGraphql } = await import(${JSON.stringify(schemaModule)});
+  const s = JSON.parse(fs.readFileSync(${JSON.stringify(scenarioFile)}, 'utf8'));
+  const args = process.argv.slice(2);
+  const send = v => { process.stdout.write(JSON.stringify(v) + '\\n'); process.exit(0); };
+  const fail = (status, msg) => { process.stdout.write(JSON.stringify({ status: String(status), message: msg }) + '\\n'); process.stderr.write('gh: ' + msg + ' (HTTP ' + status + ')\\n'); process.exit(1); };
+  const query = args.find(a => a.startsWith('query=')) || '';
+  if (query) {
+    try { assertValidGithubGraphql(query.slice('query='.length)); }
+    catch (err) { process.stdout.write(JSON.stringify({ errors: [{ message: err.message }] }) + '\\n'); process.stderr.write(err.message + '\\n'); process.exit(1); }
+  }
+  if (args.includes('user')) send({ login: 'owner' });
+  if (args.includes('--slurp')) send([[]]);
+  if (args.some(a => a.includes('/rules/branches/'))) {
+    if (s.rulesStatus) fail(s.rulesStatus, 'rules unavailable');
+    send(s.rules || []);
+  }
+  if (query.includes('statusCheckRollup')) {
+    if (Object.hasOwn(s, 'object')) send({ data: { repository: { object: s.object } } });
+    send({ data: { repository: { object: { committedDate: '2026-12-23T00:00:00Z', statusCheckRollup: Object.hasOwn(s, 'rollup') ? s.rollup : { contexts: { nodes: s.checks || [], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+  }
+  if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+  if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+  send({ data: { repository: { pullRequest: s.pr } } });
+})();
+`, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const basePr = (overrides = {}) => ({
+    headRefOid: head, createdAt: '2026-12-23T00:00:00Z', updatedAt: '2026-12-23T00:01:00Z', state: 'OPEN', isDraft: false,
+    author: { login: 'owner' }, mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE',
+    baseRefName: 'main', baseRefOid: 'b'.repeat(40), baseRef: { branchProtectionRule: null }, ...overrides,
+  });
+
+  // P1 #1 + P1 #6: valid schema read + honest statusCheckRollup: null + incomplete responses refused.
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules: [], rollup: null }));
+  const emptySnap = readShipSnapshot('owner/repo', 1);
+  assert.deepEqual(emptySnap.checks, []);
+  // P2 #10: readable empty rules with honest empty checks passes evaluateShip too.
+  assert.equal(evaluateShip(emptySnap), 'all ship conditions satisfied');
+
+  // P1 #6: object: null and statusCheckRollup: {} (missing contexts) throw ShipPending.
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules: [], object: null }));
+  assert.throws(() => readShipSnapshot('owner/repo', 1), err => err instanceof ShipPending && /incomplete|object/i.test(err.message));
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules: [], rollup: {} }));
+  assert.throws(() => readShipSnapshot('owner/repo', 1), err => err instanceof ShipPending && /incomplete|contexts/i.test(err.message));
+
+  // P2 #10: closed rules (403) + no checks stops evaluateShip with actionable message.
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rulesStatus: 403, rollup: null }));
+  const closedSnap = readShipSnapshot('owner/repo', 1);
+  assert.throws(() => evaluateShip(closedSnap), /добавь проверку или влей в GitHub вручную/i);
+
+  // P1 #7: reruns wait on ANY unfinished run (even with older startedAt), and among completed runs pick latest startedAt then databaseId.
+  const mkRun = (extra) => ({
+    __typename: 'CheckRun', name: 'validate', head,
+    checkSuite: { commit: { oid: head }, app: { slug: 'github-actions', databaseId: 15368 } },
+    ...extra,
+  });
+  // Unfinished run with older startedAt still wins over completed run.
+  const olderInProgress = mkRun({ status: 'IN_PROGRESS', conclusion: null, startedAt: '2026-12-23T10:00:00Z', completedAt: null, databaseId: 10 });
+  const newerSuccess = mkRun({ status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:01:00Z', completedAt: '2026-12-23T10:02:00Z', databaseId: 11 });
+  assert.equal(latestChecksForHead([newerSuccess, olderInProgress], head)[0].status, 'IN_PROGRESS');
+
+  // Among completed runs, latest startedAt wins even if the older run completed later.
+  const earlierStartLateFinish = mkRun({ status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:10:00Z', databaseId: 20 });
+  const laterStartFastFinish = mkRun({ status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:02:00Z', completedAt: '2026-12-23T10:03:00Z', databaseId: 21 });
+  assert.equal(latestChecksForHead([laterStartFastFinish, earlierStartLateFinish], head)[0].conclusion, 'SUCCESS');
+
+  // Tie on startedAt breaks by higher databaseId regardless of array order.
+  const tieLower = mkRun({ status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:02:00Z', databaseId: 500 });
+  const tieHigher = mkRun({ status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:02:00Z', databaseId: 501 });
+  assert.equal(latestChecksForHead([tieHigher, tieLower], head)[0].databaseId, 501);
+  assert.equal(latestChecksForHead([tieLower, tieHigher], head)[0].databaseId, 501);
+
+  // P2 #8: required check app identity preserved across rulesets and branchProtectionRule.
+  const filtered = filterEnforcedRulesetChecks({
+    rules: [{ type: 'required_status_checks', enforcement: 'active', parameters: { required_status_checks: [{ context: 'validate', integration_id: 15368 }] } }],
+  });
+  assert.deepEqual(filtered.requiredCheckSpecs, [{ context: 'validate', appId: 15368, appSlug: null }]);
+  const spoofedSnap = {
+    ...emptySnap,
+    requiredChecks: ['validate'],
+    requiredCheckSpecs: [{ context: 'validate', appId: 15368, appSlug: null }],
+    checks: [mkRun({ status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:01:00Z', databaseId: 30, checkSuite: { commit: { oid: head }, app: { slug: 'other-app', databaseId: 99999 } } })],
+  };
+  assert.throws(() => evaluateShip(spoofedSnap), ShipPending);
+  assert.throws(() => assertValidGithubGraphql('{ repository { object { ... on Commit { statusCheckRollup { contexts { nodes { ... on CheckRun { createdAt } } } } } } } }'), /CheckRun/);
+});

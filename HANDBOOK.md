@@ -981,19 +981,21 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof.
 
 `ship-pr.mjs ready` evaluates an open PR on `HEAD` in a single pass against host
-branch protection and enforced rulesets (`requiredShipChecks` and
-`checkReadyChecks` in `scripts/pr-checks.mjs`), using the latest check event per
-check name on `HEAD` (`latestChecksForHead`), without polling loops or Greptile
+branch protection and enforced rulesets (`requiredShipChecks` in `scripts/pr-checks.mjs` and
+`checkReadyChecks` in `scripts/ship-pr.mjs`), using the latest check event per
+check name and app on `HEAD` (`latestChecksForHead`), without polling loops or Greptile
 waits. Merge state must be `MERGEABLE`/`CLEAN`, or `UNSTABLE` only for accepted
-non-blocking or optional bot failures. A rules API 403/404 is recorded as
-unavailable rather than silently passing. Optional bot checks (including
-`Greptile Review` and Greptile app security checks) never block Ready or Ship
-unless GitHub branch protection requires them; any bot remarks already on the PR
-remain visible in `ship-pr.mjs remarks`. `ship-pr.mjs ready` returns `ship`
-(`green | pending | fail`) and `prReport` (`shipReportFromPr`) without a manual
-certificate or second Linear write. On-demand Greptile (`scripts/greptile-ship.mjs`)
-remains available manually (`decide`, `call`). Mandatory CI and owner remarks
-still block. Keep bot checks outside branch-required CI.
+non-blocking or optional bot failures. If branch rules are readable and empty with
+no checks, Ship and Deploy both allow merge; if branch rules are closed (403/404)
+and no checks ran, both stop and ask to add a check or merge manually in GitHub.
+Optional bot checks (including `Greptile Review` and Greptile app security checks)
+never block Ready or Ship unless GitHub branch protection requires them; any bot
+remarks already on the PR remain visible in `ship-pr.mjs remarks`. `ship-pr.mjs ready`
+returns `ship` (`green | pending | fail`) and `prReport` (`shipReportFromPr`) without
+a manual certificate or second Linear write. On-demand Greptile (`scripts/greptile-ship.mjs`)
+remains available manually via `ship-pr.mjs decide --decision call|skip` (or `mention`
+outside `on-demand`). Mandatory CI and owner remarks still block. Keep bot checks
+outside branch-required CI.
 
 ### Visible sessions and legacy read-only records
 
@@ -1028,7 +1030,7 @@ so `check` and `outcome` can finish closeout cleanly.
 
 For QA passes, `qa.mjs copy` (`scripts/qa-workspace.mjs`) creates one workspace folder per launch at `<stateRoot>/qa-copies.noindex/<KEY>-XXXXXX` (mode `0700`, `stateRoot = findMonoStateRoot(root) ?? root`), writes `qa/<KEY>/<head>/workspace-<launchId>.json`, creates the isolated copy via `makeQaCopy`, and writes `copy-<launchId>-<name>.json` into the evidence folder; repeated calls with the same `launchId` reuse the same workspace, while pauses keep it intact. The copy is built under a hidden name and renamed last, after its record, so the same command works again after an interruption and never touches a finished copy. A closed pass, or expectations republished in another mode, refuse a new copy. `scripts/qa-workspace.mjs` removes recorded workspaces detached at low priority (logging one row per workspace to `<root>/cleanup.jsonl` in `cleanAttempt` format) when `progress settle` closes a pass, when `confirm-publication` succeeds, or after a new launch (`open`, `launch-claude`): every launch of the same `issue`, `head`, and `scope` that the current `<scope>-launch.json` no longer names is over, only when the record matches its filename, the path is a current-user directory with a location and name Mono itself gives (`<KEY>-XXXXXX` in the container or `mono-qa-gpt-XXXXXX`), and a fresh `readBusySnapshot()`/`checkBusy` check finds no live process using it.
 
-Deploy merges a PR through `deploy.mjs merge --request <json>` carrying `pr`, `head`, and `risk` (with `qa.mjs prepare --risk` persisting the prepared risk in `gate.json` so `deploy.mjs merge` always sees it, and failing closed if a legacy pinned `pins.json` is tampered or missing). Merging is serialized on GitHub via `--match-head-commit` and branch protection. A request after the merge (`--already-merged` / `waiting-validation`, a backfill) merges nothing and records the run cleanly.
+Deploy merges a PR through `deploy.mjs merge --request <json>` carrying `pr`, `head`, and `risk` (with `qa.mjs prepare --risk` persisting the prepared risk in `gate.json` and `qa/<ISSUE>/risk.json` so `deploy.mjs merge` always sees it even after a new head commit, while QA results stay bound to the checked commit, and failing closed if a stored risk or legacy pinned `pins.json` is invalid, tampered, or missing). Merging is serialized on GitHub via `--match-head-commit` and branch protection. A request after the merge (`--already-merged` / `waiting-validation`, a backfill) merges nothing and records the run cleanly.
 
 ## Roles and Decisions
 
@@ -1465,8 +1467,7 @@ waives bot waits. QA beforeMerge (started in parallel with review by default via
 landing tip remain merge gates; when PR CI already verified the identical merge commit tree,
 Deploy marks `landing` green without waiting for a duplicate post-merge `main` push run (and subsequent merges reuse that verified tip). Ordinary `kind: "pack"` (non-release) and `kind: "none"` runs close immediately on merge (`closedAt` and `outcome` recorded; optional `check --surface none` can still upgrade a `none` run). When the merge tree differs, Deploy waits up to 4 minutes outside
 the lock for the main check on the merge commit (`waiting-validation` means repeat
-the same call, or pass `--no-wait-landing`); a red main tip yields to the corrective Issue authorized by `landing-guard.mjs corrective` for that red SHA and closes via `correctedBy`. The ledger gets a DEPLOY line only when run state changes. Background auto-merge (`auto-merge.mjs`) has been removed (MONO-1485): merging runs explicitly through `deploy.mjs merge --request <file>`. Manual pack PRs without
-registry attempts skip landing-drain record. CLI calls are bounded at 120 seconds.
+the same call, or pass `--no-wait-landing`); a red main tip yields to the corrective Issue authorized by `landing-guard.mjs corrective` for that red SHA and closes via `correctedBy`. The ledger gets a DEPLOY line only when run state changes. Background auto-merge (`auto-merge.mjs`) has been removed (MONO-1485): merging runs explicitly through `deploy.mjs merge --request <file>`, and `deploy.mjs` no longer invokes `landing-drain.mjs record`. CLI calls are bounded at 120 seconds.
 Before an issue-only merge, Deploy rereads the current body, marker, label and
 approved whole-body fingerprint; changed or revoked approval stops the merge (K-21).
 Review body edit times come from GraphQL. Before rollback or a final outcome,
@@ -1796,14 +1797,12 @@ for a green main tip; a repair uses the named corrective exception, which also
 unblocks an open unvalidated run on that red tip so it closes once the corrective
 merge turns green. See
 [merge validation](references/landing.md#проверка-слияния) for commands, result
-codes and first-rollout qualification. Mono selects `landing.install: "wave-drain"`:
-Deploy records each registered task's merge in `pending-install.json`. The task
-is Done on merge and its worker is retired after that closeout; the records do
-not block retirement. Each release installs by plugin update with cache and
-fresh-run checks ([Plugin Updates](references/install.md#plugin-updates)), and
-nothing closes these records. Collecting a wave (`landing-drain verify/close`,
-`pack-install --wave`) is optional and not used now. See
-[install and recovery](references/landing.md#установка).
+codes and first-rollout qualification. Mono keeps `landing.install: "wave-drain"` in config for compatibility, but
+Deploy no longer auto-records merges into `pending-install.json`. Each release
+installs by plugin update with cache and fresh-run checks
+([Plugin Updates](references/install.md#plugin-updates)). Collecting a wave
+manually (`landing-drain.mjs`, `pack-install --wave`) is legacy and not used
+now. See [install and recovery](references/landing.md#установка).
 
 ## Owner Rules
 
@@ -1913,7 +1912,7 @@ The [writing guide](references/writing.md) gives the form of every text kind for
 
 The templates open in plain words. An Issue starts with «Коротко», two or three sentences on what changes and why; current behavior, desired behavior and reproduction steps belong only to bug and performance Issues, other Issues omit them rather than marking them «Не относится», and «Что не входит» is required in every Issue. Section order is not part of the Issue contract: the issue-context resolver and criteria capture find sections by heading. PRD and Tech Spec open with «Кратко» without codes; requirement and decision lines open with `- R<n>.` and `- U<n>.` so the dispatch snapshot can extract them (an Issue's coverage names the `AE` examples its requirements rely on), a requirement stays within three sentences and a decision within five, and sources go to «Откуда:» lines and «Связи». The Research document leads with the main result and findings (keeping `lead` ≤ 25 words and top «Кратко» ≤ 150 words for phone reading, while allowing Markdown tables and unconstrained deep body length below) and ends its «Для Discovery» part with one advice line `**Совет: …**`; the `research-draft` check accepts the advice only there or, in older documents, in «Кратко», and emits advisory warnings (exit 0) for `lead`/«Кратко» length, phrasing, formatting, or missing advice (never for Markdown tables or deep body length), failing with exit 1 only on a missing/invalid/foreign `mono-research` block or read error; Discovery reads the advice from the same two places.
 
-Runtime scripts live in [scripts/](scripts/): `pr-checks.mjs` inspects GitHub PRs and required branch-protection checks (`checkReadyChecks`, `requiredShipChecks`); `ship-pr.mjs` opens/updates PR bodies (`body`), reads remarks (`remarks`), and verifies PR readiness (`ready`); `deploy.mjs` handles guarded merges (`--match-head-commit`), QA gate checks, post-deploy verification, rollback, and closeout; `host-verification.mjs` and `pack-release.mjs` run sandboxed release verification and publishing; `runtime.mjs` provides role resolution, config validation, durable writes, locks and hashes; `model-routing.mjs` and `agent-launch.mjs` (`route`, `check`) resolve role routes and session models; `legacy-workers.mjs` reads legacy `workers.json` read-only for installer and cleanup checks; `linear-sync.mjs` keeps Linear statuses, updates and dates current; `resolve-issue-context.mjs` resolves the issue-only seam; `verify-pack-state.mjs` verifies identity/quiescence; `wave-cost.mjs` measures cost; `read-budget.mjs` bounds reading. Invoke runtime scripts from the installed pack, with `--help`. Install and update through the [GitHub marketplace](references/install.md#plugin-updates); maintain product config with `project-config.mjs` from the upstream checkout.
+Runtime scripts live in [scripts/](scripts/): `pr-checks.mjs` inspects GitHub PRs and required branch-protection checks (`requiredShipChecks`, `evaluateShip`); `ship-pr.mjs` opens/updates PR bodies (`body`), reads remarks (`remarks`), and verifies PR readiness (`ready`, `checkReadyChecks`); `deploy.mjs` handles guarded merges (`--match-head-commit`), QA gate checks, post-deploy verification, rollback, and closeout; `host-verification.mjs` and `pack-release.mjs` run sandboxed release verification and publishing; `runtime.mjs` provides role resolution, config validation, durable writes, locks and hashes; `model-routing.mjs` and `agent-launch.mjs` (`route`, `check`) resolve role routes and session models; `legacy-workers.mjs` reads legacy `workers.json` read-only for installer and cleanup checks; `linear-sync.mjs` keeps Linear statuses, updates and dates current; `resolve-issue-context.mjs` resolves the issue-only seam; `verify-pack-state.mjs` verifies identity/quiescence; `wave-cost.mjs` measures cost; `read-budget.mjs` bounds reading. Invoke runtime scripts from the installed pack, with `--help`. Install and update through the [GitHub marketplace](references/install.md#plugin-updates); maintain product config with `project-config.mjs` from the upstream checkout.
 
 ## Principles
 

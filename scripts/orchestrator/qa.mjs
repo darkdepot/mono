@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { atomicJson, canonical, digest, readJson, isMain, withLockSync, commandFlags, allowedFlags, sha256File } from '../runtime.mjs';
 import path from 'node:path';
-import { parseRisk, stricterRisk, recordedRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
+import { parseRisk, stricterRisk, recordedRisk, recordIssueRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
 import { launchProfile } from '../model-profiles.mjs';
 import { acceptScreenRemark, acceptedScreenRemarks, addRemarks, polishRemarks, readRemarks, screenRoundStatus } from '../qa-remarks.mjs';
@@ -60,9 +60,10 @@ function ensureDirectDir(root, issue, folder) {
   return dir;
 }
 
-function persistPreparedRisk({ root, issue, head, risk, qa, release }) {
+function persistPreparedRisk({ root, issue, head, risk, qa, release, pr = null }) {
   const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : null;
   if (!risk || !resolvedRoot || !ISSUE_KEY_RE.test(issue ?? '') || !SHA40_RE.test(head ?? '')) return;
+  const parsedRisk = parseRisk(risk);
   const file = path.join(resolvedRoot, 'qa', issue, head, 'gate.json');
   withTaskMutex(resolvedRoot, issue, () => {
     let prior = null;
@@ -72,34 +73,39 @@ function persistPreparedRisk({ root, issue, head, risk, qa, release }) {
     if (prior !== null && (typeof prior !== 'object' || Array.isArray(prior))) {
       throw new Error(`QA: gate.json invalid (${file})`);
     }
-    const nextRisk = stricterRisk(prior?.risk, risk);
+    const priorRisk = parseRisk(prior?.risk, `saved risk in ${file}`);
+    const nextRisk = stricterRisk(priorRisk, parsedRisk);
     if (prior) {
-      if (prior.risk === nextRisk) return;
-      atomicJson(file, { ...prior, risk: nextRisk });
+      const next = { ...prior, risk: nextRisk };
+      if (release === true) next.release = true;
+      if (prior.risk === next.risk && prior.release === next.release) return;
+      atomicJson(file, next);
       return;
     }
     atomicJson(file, {
       issue,
       head,
       risk: nextRisk,
-      ...(release === true && nextRisk !== 'risky' ? { release: true } : {}),
+      ...(release === true ? { release: true } : {}),
       state: qa?.state ?? 'waiting',
       reason: qa?.reason ?? null,
       lists: qa?.lists ?? null,
       at: Date.now(),
     });
   });
+  recordIssueRisk({ root: resolvedRoot, issue, risk: parsedRisk, pr, release: release === true });
 }
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
 // MONO-532 (R9), MONO-1480, MONO-1495: accepts --risk / --pr from the orchestrator's request without requiring workers.json,
-// and records risk in gate.json so deploy.mjs merge sees the prepared risk.
+// and records risk in gate.json + issue risk.json so deploy.mjs merge sees the prepared risk across head changes.
 export function prepareQa({ root, config, issue, head, shipReport, pr, repo, risk, release }) {
   const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : root;
   const parsedRisk = parseRisk(risk);
+  const prNumber = pr !== undefined && Number.isInteger(Number(pr)) && Number(pr) > 0 ? Number(pr) : null;
   if (!qaRecipeSource(config)) {
     const qa = qaDeliveryState({ root: resolvedRoot, config, issue, head, risk: parsedRisk, release });
-    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa, release });
+    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa, release, pr: prNumber });
     return qa;
   }
   let ship;
@@ -114,10 +120,10 @@ export function prepareQa({ root, config, issue, head, shipReport, pr, repo, ris
   }
   try {
     const qa = requireQaPassed({ root: resolvedRoot, config, issue, head, ship, risk: parsedRisk, release });
-    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa, release });
+    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa, release, pr: ship.pr ?? prNumber });
     return qa;
   } catch (error) {
-    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa: error?.qa, release });
+    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa: error?.qa, release, pr: ship.pr ?? prNumber });
     throw error;
   }
 }
