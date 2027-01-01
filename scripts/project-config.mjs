@@ -292,18 +292,7 @@ export function validateConfig(config, failures) {
   try { validateDesignConfig(config.design); } catch (error) { failures.push(error.message); }
   try { validateLinearEstimatesConfig(config.linearEstimates); } catch (error) { failures.push(error.message); }
   try { validateProjectLabelsConfig(config.projectLabels); } catch (error) { failures.push(error.message); }
-  if ("issueOnlyLane" in config) {
-    const lane = config.issueOnlyLane;
-    // The lane has no switch: `enabled` is accepted silently and ignored.
-    if (typeof lane !== "object" || lane === null || Array.isArray(lane)) {
-      failures.push("Project config issueOnlyLane must be an object");
-    } else if (
-      "ownerPrincipal" in lane &&
-      (typeof lane.ownerPrincipal !== "string" || lane.ownerPrincipal.trim().length === 0)
-    ) {
-      failures.push("Project config issueOnlyLane.ownerPrincipal must be a non-empty stable Linear user ID when set");
-    }
-  }
+  // Legacy issueOnlyLane is accepted and ignored.
   if ("qa" in config) {
     try { validateQaConfig(config.qa, config); } catch (error) { failures.push(error.message); }
   }
@@ -343,12 +332,13 @@ export function validateConfig(config, failures) {
       try { shipBotMode(config); } catch (error) { failures.push(`Project config ${error.message}`); }
     }
   }
-  // Deprecated fields only warn (MONO-545): their old text is not scanned for placeholders.
+  // Deprecated fields only warn (MONO-545) and legacy issueOnlyLane is ignored: do not scan them for placeholders.
   const currentFields = structuredClone(config);
   for (const { field } of deprecatedFields(config)) {
     const keys = field.split("."), parent = keys.slice(0, -1).reduce((at, key) => at?.[key], currentFields);
     if (parent && typeof parent === "object") delete parent[keys.at(-1)];
   }
+  delete currentFields.issueOnlyLane;
   if (hasPlaceholder(currentFields)) {
     failures.push("Project config contains unresolved <...> placeholder");
   }
@@ -447,7 +437,7 @@ function checkProject(repo) {
       try { checked = overlayChoices(config, choices); } catch (error) { failures.push(error.message); checked = null; }
     }
     if (checked) validateConfig(checked, failures);
-    // Deprecated fields are accepted with one warning line each; pairingAccepted and issueOnlyLane.enabled quietly.
+    // Deprecated fields are accepted with one warning line each; pairingAccepted quietly.
     if (checked && typeof checked === "object" && !Array.isArray(checked)) {
       const warning = toolConfigWarning(checked);
       if (warning) warnings.push(`Warning: ${warning}`);

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { installCodexStableEntry } from './codex-entry.mjs';
-import { commentsPath, decisionRoots, evidenceStorage, readProductCatalogs, recordProductCatalog, workerGrants } from './decision-storage.mjs';
+import { decisionRoots, protectedLocation, readProductCatalogs, recordProductCatalog, workerGrants } from './decision-storage.mjs';
 import { installAgyStableEntry, installClaudeStableEntry } from './host-entry.mjs';
 import { currentName, currentNames, folderProduct, formerName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder, settleMonoHome } from './mono-home.mjs';
 import { openHostRun, recoverHostRun } from './host-verification.mjs';
@@ -141,9 +141,8 @@ test('state saved with old paths works by both names after the move, and Codex g
       const rights = workerGrants(given, { home, env });
       assert.ok(rights.includes(at(real, 'orchestrator', installer, 'reports')) && rights.includes(worktree));
       for (const dir of rights.filter(dir => fs.existsSync(dir))) assert.equal(fs.realpathSync(dir), dir, 'a write permission through a link');
-      assert.equal(evidenceStorage(at(name, 'evidence', PRODUCT), rights, 'codex-cli', { home, env }), at(real, 'evidence', PRODUCT));
-      assert.equal(commentsPath(at(name, 'decisions/comments.json'), '--owner-comments', rights, { home }), at(real, 'decisions/comments.json'));
-      assert.throws(() => evidenceStorage(at(name, 'orchestrator', last, 'reports'), rights, 'codex-cli', { home, env }), /no overlapping grants/);
+      assert.equal(protectedLocation(at(name, 'evidence', PRODUCT), 'evidenceRoot', rights), at(real, 'evidence', PRODUCT));
+      assert.throws(() => protectedLocation(at(name, 'orchestrator', last, 'reports'), 'evidenceRoot', rights), /no overlapping grants/);
     }
     assert.deepEqual(readProductCatalogs([], { home, env }).catalogs, [at(real, 'orchestrator')]);
     assert.equal(decisionRoots([], { home }).service, at(real, 'decisions'));
@@ -156,9 +155,8 @@ test('state saved with old paths works by both names after the move, and Codex g
   assert.equal(fs.readFileSync(at(NEW, 'orchestrator/mono/workers.json'), 'utf8'), saved, 'saved records are not rewritten');
   recordProductCatalog(at(NEW, 'orchestrator'), { home, env });
   assert.deepEqual(readJson(at(NEW, 'product-catalogs.json')).catalogs, savedCatalogs, 'a repeated install keeps the saved catalogs');
-  assert.throws(() => commentsPath(at('worktree/c.json'), '--owner-comments', [], { home }), error => error.message.includes(at(NEW, 'decisions')));
   fs.symlinkSync(at(NEW, 'evidence'), at(NEW, 'linked'));
-  assert.throws(() => evidenceStorage(at(NEW, 'linked', PRODUCT), [], 'codex-cli', { home, env }), /without symlinks/);
+  assert.throws(() => protectedLocation(at(NEW, 'linked', PRODUCT), 'evidenceRoot', []), /without symlinks/);
 });
 
 // A saved host run survives a home folder move.
@@ -382,13 +380,13 @@ test('MONO-1281: symlinked Mono folder works in decision-storage without weakeni
     recordProductCatalog(at(OLD, 'orchestrator'), { home, env });
     assert.deepEqual(readProductCatalogs([], { home, env }).catalogs, [at('disk/orchestrator')], label);
     assert.equal(decisionRoots([], { home }).service, at('disk/decisions'), label);
-    assert.equal(evidenceStorage(at(OLD, 'evidence', inner), [worktree], 'codex-cli', { home, env }), evidence, label);
+    assert.equal(protectedLocation(at(OLD, 'evidence', inner), 'evidenceRoot', [worktree]), evidence, label);
     // A symlink inside the external Mono folder is still refused.
     fs.symlinkSync(at('disk/evidence'), at('disk/linked'));
-    assert.throws(() => evidenceStorage(at('disk/linked', inner), [], 'codex-cli', { home, env }), /without symlinks/, `${label}: inner symlink`);
+    assert.throws(() => protectedLocation(at('disk/linked', inner), 'evidenceRoot', []), /without symlinks/, `${label}: inner symlink`);
     // A forged .mono symlink inside a worker-writable worktree is still refused.
     fs.symlinkSync(at('disk'), path.join(worktree, NEW));
-    assert.throws(() => evidenceStorage(path.join(worktree, NEW, 'evidence', inner), [worktree], 'codex-cli', { home, env }), /without symlinks/, `${label}: worktree .mono symlink`);
+    assert.throws(() => protectedLocation(path.join(worktree, NEW, 'evidence', inner), 'evidenceRoot', [worktree]), /without symlinks/, `${label}: worktree .mono symlink`);
   }
 });
 
@@ -418,7 +416,7 @@ test('MONO-1284: custom-named Mono folder resolves inner compat links without we
   const outside = at('outside');
   folder(home, 'outside');
   fs.symlinkSync(path.join(data, 'evidence'), path.join(data, 'linked'));
-  assert.throws(() => evidenceStorage(path.join(data, 'linked/mono'), [], 'codex-cli', { home, env }), /without symlinks/);
+  assert.throws(() => protectedLocation(path.join(data, 'linked/mono'), 'evidenceRoot', []), /without symlinks/);
   fs.symlinkSync(outside, path.join(data, 'orchestrator/demo'));
   atomicJson(path.join(outside, 'workers.json'), {});
   assert.throws(() => workerGrants(path.join(data, 'orchestrator/mono'), { home, env }), /without symlinks/);
@@ -439,7 +437,7 @@ test('MONO-1284: custom-named Mono folder resolves inner compat links without we
   const nestedWt = path.join(nestedPlain, 'worktree');
   fs.mkdirSync(nestedWt, { recursive: true });
   link(nestedWt, NEW, data);
-  assert.throws(() => evidenceStorage(path.join(nestedWt, NEW, 'evidence/mono'), [nestedWt], 'codex-cli', { home, env }), /without symlinks/);
+  assert.throws(() => protectedLocation(path.join(nestedWt, NEW, 'evidence/mono'), 'evidenceRoot', [nestedWt]), /without symlinks/);
 });
 
 test('MONO-1284: unmounted disk prints one clear message without stack trace and exits non-zero', t => {

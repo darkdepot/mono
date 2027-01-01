@@ -544,13 +544,13 @@ test("macOS opt-in verification runs in parallel outside the verification disk q
 });
 
 test("protected files reject snapshot links, peer grants and macOS case aliases", async t => {
-  const { protectedInput, protectedLocation, evidenceStorage, decisionRoots, workerGrants } = await import("./decision-storage.mjs");
+  const { protectedInput, protectedLocation, decisionRoots, workerGrants } = await import("./decision-storage.mjs");
   const { root, checkout, tempRoot } = layout(t);
   const grant = path.join(root, "Grant");
   fs.mkdirSync(grant);
   assert.throws(() => protectedLocation(tempRoot, "private host verification volume", [root]), /overlapping grants/);
   for (const name of ["history", "dispatch"]) fs.symlinkSync(checkout, path.join(root, name));
-  assert.throws(() => evidenceStorage(root, []), /history.*without symlinks/);
+  assert.throws(() => protectedLocation(path.join(root, "history"), "evidenceRoot/history", []), /history.*without symlinks/);
   assert.throws(() => protectedLocation(path.join(root, "dispatch", "next"), "snapshot", []), /without symlinks/);
   const approval = path.join(checkout, "approval.md");
   fs.writeFileSync(approval, "fixture");
@@ -574,7 +574,7 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
       const grants = workerGrants(own);
       assert.throws(() => decisionRoots(grants), /overlapping grants/);
       assert.throws(() => protectedLocation(tempRoot, "private host verification volume", grants), /overlapping grants/);
-      assert.throws(() => evidenceStorage(otherEvidence, grants), /overlapping grants/);
+      assert.throws(() => protectedLocation(path.join(otherEvidence, "remark-checks"), "evidenceRoot/remark-checks", grants), /overlapping grants/);
     } finally { fs.rmSync(product, { recursive: true }); }
   }
   const registry = path.join(own, "workers.json");
@@ -610,7 +610,7 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   assert.throws(() => decisionRoots(workerGrants(tempRoot)), /overlapping grants/);
   if (process.platform !== "darwin") return;
   for (const dir of ["/private/tmp", "/tmp"]) assert.throws(() =>
-    evidenceStorage(path.join(dir, "mono-evidence"), []), /overlapping grants/);
+    protectedLocation(path.join(dir, "mono-evidence"), "evidenceRoot", ["/private/tmp"]), /overlapping grants/);
   fs.writeFileSync(registry, savedRegistry);
   fs.writeFileSync(path.join(archive, "pins.json"), JSON.stringify({ evidenceRoot: "/private/tmp/retired" }));
   assert.throws(() => admit(otherFile), /evidenceRoot.*overlapping grants/);

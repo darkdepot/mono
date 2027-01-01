@@ -675,5 +675,48 @@ test('MONO-1487: installing Codex entry over previous 1.3.0 refreshes SKILL.md d
   const nextSkill = fs.readFileSync(path.join(entryDir, 'SKILL.md'), 'utf8');
   const descLine = nextSkill.match(/^description:.*$/m)?.[0] ?? '';
   assert.equal(descLine.includes('initiative'), false, `removed skill must not remain in description: ${descLine}`);
+  assert.equal(descLine.includes('issue'), false, `removed issue skill must not remain in description: ${descLine}`);
+  assert.equal(descLine.includes('idea'), true);
+});
+
+test('MONO-1491: installing Codex entry over previous 1.3.1 refreshes SKILL.md description and drops removed issue skill', t => {
+  const f = makeIsolatedCodexHome(t, 'mono-codex-1491-');
+  const entryDir = codexEntryDir(f.codexHome);
+  const resolver = codexEntryResolverPath(f.codexHome);
+  const pointer = currentPointerPath(f.home);
+  const oldSkill = [
+    '---',
+    'name: mono-entry',
+    'description: "Mono for Codex and ChatGPT: opens the active release for idea, research, discovery, design, tech-evaluation, handoff, issue, implementation, delivery, review, ship, qa, deploy and orchestrator."',
+    '---',
+    '',
+    '# Mono Stable Entrypoint',
+    '',
+    'Source: `darkdepot/mono`. Entrypoint version: `1.3.1` (independent of bundle `VERSION`).',
+    '',
+  ].join('\n');
+  const oldResolver = '#!/usr/bin/env node\n';
+  fs.mkdirSync(entryDir, { recursive: true });
+  fs.writeFileSync(path.join(entryDir, 'SKILL.md'), oldSkill);
+  fs.writeFileSync(resolver, oldResolver);
+  const sha = text => `sha256:${createHash('sha256').update(text).digest('hex')}`;
+  atomicJson(path.join(entryDir, 'entry.json'), {
+    schema: 1,
+    name: 'mono-entry',
+    source: 'darkdepot/mono',
+    entryVersion: '1.3.1',
+    pointerPath: pointer,
+    resolverScript: resolver,
+    files: { 'SKILL.md': sha(oldSkill), 'resolve.mjs': sha(oldResolver) },
+    installedAt: '2027-01-01T00:00:00.000Z',
+  });
+
+  const updated = installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] });
+  assert.equal(updated.outcome, 'updated');
+  assert.equal(updated.entryVersion, CODEX_ENTRY_VERSION);
+  assert.notEqual(CODEX_ENTRY_VERSION, '1.3.1');
+  const nextSkill = fs.readFileSync(path.join(entryDir, 'SKILL.md'), 'utf8');
+  const descLine = nextSkill.match(/^description:.*$/m)?.[0] ?? '';
+  assert.equal(descLine.includes('issue'), false, `removed skill must not remain in description: ${descLine}`);
   assert.equal(descLine.includes('idea'), true);
 });

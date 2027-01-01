@@ -11,7 +11,7 @@ import { home, installerRoot, hostKind, wbName, workbenchSession, processBudget,
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
 import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { checkLinearTarget, issueKey, sameIssueNumber, uuid } from './workbench-linear.mjs';
-import { verifyWorkPair } from './workbench-install.mjs';
+import { isCurrentReleasePack, verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { configFile, sameSettingsFile } from './settings.mjs';
 import { boundPackRoot, digest, inheritedPack, isMain } from './runtime.mjs';
@@ -295,17 +295,20 @@ function packMismatchReason(ready, expected, bound) {
     : 'не совпадает пакет: путь рабочего пакета не задан';
 }
 
-function verifyPackRoot(ready, profile, bound) {
+function verifyPackRoot(ready, profile, bound, root, realHome) {
   const realPack = fs.realpathSync(pack);
   if (bound) {
     const boundReal = stat(bound) ? fs.realpathSync(bound) : null;
-    if (boundReal !== realPack || ready.mode !== 'work') {
+    const expected = ready.packRoots?.[profile];
+    const matchesRelease = Boolean(boundReal && boundReal === expected && isCurrentReleasePack(root, realHome, ready, realPack));
+    if ((boundReal !== realPack && !matchesRelease) || ready.mode !== 'work') {
       need(false, packMismatchReason(ready, boundReal, true));
     }
     return realPack;
   }
   const expected = ready.packRoots?.[profile];
-  if (expected !== pack || ready.mode !== 'work') {
+  const matchesRelease = Boolean(typeof expected === 'string' && expected.trim() && isCurrentReleasePack(root, realHome, ready, realPack));
+  if ((expected !== pack && !matchesRelease) || ready.mode !== 'work') {
     need(false, packMismatchReason(ready, expected, false));
   }
   need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
@@ -326,9 +329,10 @@ function sessionContext(requested, budget) {
     const { client, session, started } = resolved;
     const ready = json(readyFile, Infinity);
     const codex = client === CODEX_PROFILE;
-    const profile = codex ? client : antigravityProfile(ready, fs.realpathSync(home));
+    const realHome = fs.realpathSync(home);
+    const profile = codex ? client : antigravityProfile(ready, realHome);
     const bound = codex ? inheritedPack()?.packRoot ?? pack : boundPackRoot(process.env);
-    const realPack = verifyPackRoot(ready, profile, bound);
+    const realPack = verifyPackRoot(ready, profile, bound, root, realHome);
     const bundle = verifyWorkPair(cwd, ready, profile, started, bound ? { boundPack: realPack } : {});
     const { binding } = bundle;
     const state = productFolder(path.dirname(root), binding.product);
@@ -354,7 +358,7 @@ function sessionContext(requested, budget) {
   const allowedOwners = resolvedProfiles.map(p => p.dir);
   const profileDir = resolvedProfiles.find(p => p.name === profile)?.dir ?? null;
   const bound = boundPackRoot(process.env);
-  const realPack = verifyPackRoot(ready, profile, bound);
+  const realPack = verifyPackRoot(ready, profile, bound, root, realHome);
   const bundle = verifyWorkPair(cwd, ready, profile, fileBefore, bound ? { boundPack: realPack } : {});
   const { binding } = bundle;
   const state = productFolder(path.dirname(root), binding.product);

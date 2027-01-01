@@ -66,9 +66,6 @@ test('codes, hashes and paths in the human part; the agent block, fences and anc
   assert.ok(rules('Техника идёт под `<details>`.\nСверено на 9f8e7d6c5b4a.').includes('service-marks'));
   // Prose after the folded agent block is checked again.
   assert.deepEqual(check('Готово.\n\n>>> **Для агента**\n9f8e7d6c5b4a\n>>>\n\nСверено на 9f8e7d6c5b4a.').filter(h => h.rule === 'service-marks').map(h => h.line), [7]);
-  // From the run: issue-only marker fields stand outside fences by their own rule (synthetic values).
-  const marker = 'Пакет переведён в issue-only.\n\nmono-issue-only marker\nMarker version: 1\nScope fingerprint: ' + 'ab12'.repeat(16) + '\nApproval: ' + 'ab12'.repeat(16) + ' (approved by owner 2026-01-01)\nOwner principal: 0a1b2c3d-0000-4000-8000-000000000000';
-  assert.ok(!rules(marker).includes('service-marks'));
   // A labelled coverage list at a line end and the PR reply's fix commit are allowed by the guide.
   assert.ok(!rules('- U3. Гайд письма для этапов. Покрывает R6, AE2, Н2.', { kind: 'document' }).includes('service-marks'));
   assert.ok(!rules('Проверка теперь идёт до счёта лимита. Исправлено в 3f2a1c9.').includes('service-marks'));
@@ -179,6 +176,108 @@ test('humanLines blanks machine parts but keeps line numbers', () => {
 
 test('no readiness check and no Ship command reads the hint', () => {
   const root = new URL('..', import.meta.url).pathname;
-  for (const file of ['scripts/ship-pr.mjs', 'scripts/pr-checks.mjs', 'scripts/idea-gate.mjs', 'scripts/resolve-issue-context.mjs', 'scripts/lint-mono-artifacts.mjs'])
+  for (const file of ['scripts/ship-pr.mjs', 'scripts/pr-checks.mjs', 'scripts/idea-gate.mjs', 'scripts/lint-mono-artifacts.mjs'])
     assert.doesNotMatch(fs.readFileSync(path.join(root, file), 'utf8'), /prose-check/, file);
+});
+
+test('MONO-1499: two-zone issue template, tiny/standard samples, and legacy Review-gate issue work cleanly', () => {
+  const template = fs.readFileSync(new URL('../templates/issue.md', import.meta.url), 'utf8');
+  assert.deepEqual(check(template, { kind: 'issue' }), [], 'templates/issue.md itself has no hints');
+
+  const standardIssue = [
+    '# Зачем и что изменится',
+    '',
+    'Сейчас длинные фильтры на экране отчёта сбивают раскладку на телефоне. После правки фильтры переносятся в компактную панель и не перекрывают таблицу.',
+    '',
+    '# Что делаем',
+    '',
+    '- Выносим выбор периода и статуса в сворачиваемую панель над таблицей.',
+    '- Сохраняем выбранные фильтры при обновлении страницы.',
+    '',
+    '# Готово, когда',
+    '',
+    '- На узком экране панель не обрезает названия колонок таблицы.',
+    '- Выбранный период остаётся активным после перезагрузки страницы.',
+    '',
+    '# Не входит',
+    '',
+    '- Новые виды отчётов и экспорт таблицы.',
+    '',
+    'Риск: `standard` · Размер: `M` (~320 строк, тесты ~35%) · Зависимости: нет',
+    '',
+    '>>> **Для агента**',
+    '',
+    '**Контекст и ловушки (на 02.01.2027):**',
+    '- Покрытие: `R2`, `AE1`, `U3`; коммит базы `3f2a1c9`, файлы `src/ui/filter-bar.tsx`, `src/state/filters.ts`.',
+    '',
+    '**Инварианты:**',
+    '- Пустой фильтр не пишет пустую строку в URL.',
+    '',
+    '**Обязано выжить:**',
+    '- Старые закладки с параметром `period=month`.',
+    '',
+    '**Где менять (на 02.01.2027):** `src/ui/filter-bar.tsx`, `src/state/filters.ts`.',
+    '**Как проверить:** `npm test -- filter-bar`.',
+    '**После PR:** ревью на другой модели.',
+    '',
+    '>>>',
+  ].join('\n');
+  assert.deepEqual(check(standardIssue, { kind: 'issue' }), [], 'standard two-zone issue');
+
+  const tinyIssue = [
+    '# Зачем и что изменится',
+    '',
+    'В пустом списке напоминаний сейчас показывается технический прочерк. После правки человек увидит короткую подсказку с кнопкой создания первого напоминания.',
+    '',
+    '# Готово, когда',
+    '',
+    '- На пустом экране вместо прочерка видна подсказка и кнопка добавления.',
+    '- После создания первого напоминания подсказка сразу исчезает.',
+    '',
+    '# Не входит',
+    '',
+    '- Изменение формы создания напоминания.',
+    '',
+    'Риск: `tiny` · Зависимости: нет',
+    '',
+    '>>> **Для агента**',
+    '- Где менять (на 02.01.2027): `src/ui/empty-state.tsx`. Как проверить: `npm test -- empty-state`.',
+    '>>>',
+  ].join('\n');
+  assert.deepEqual(check(tinyIssue, { kind: 'issue' }), [], 'tiny two-zone issue');
+
+  // Technical details leaked into the human zone still trigger a hint.
+  const leaked = tinyIssue.replace('технический прочерк', 'прочерк в src/ui/empty-state.tsx на 3f2a1c9');
+  assert.ok(rules(leaked, { kind: 'issue' }).includes('service-marks'));
+
+  // Legacy 18-section issue with «Ревью-гейт» stays readable without errors.
+  const legacyIssue = [
+    '# Коротко',
+    '',
+    'Кнопка сохранения больше не отправляет форму дважды.',
+    '',
+    '# Что сделать',
+    '',
+    'Отключать кнопку на время отправки запроса.',
+    '',
+    '# Критерии приемки',
+    '',
+    'Готово, когда: двойной клик создаёт одну запись.',
+    '',
+    '# Как проверить',
+    '',
+    'Проверить повторное нажатие на форме.',
+    '',
+    '# Что не входит',
+    '',
+    'Изменение внешнего вида кнопки.',
+    '',
+    '# Ревью-гейт',
+    '',
+    'Риск: `standard`',
+  ].join('\n');
+  assert.deepEqual(check(legacyIssue, { kind: 'issue' }), [], 'legacy Review-gate issue');
+  const legacyRun = spawnSync(process.execPath, [script, '--kind', 'issue', '--json'], { input: legacyIssue, encoding: 'utf8' });
+  assert.equal(legacyRun.status, 0);
+  assert.deepEqual(JSON.parse(legacyRun.stdout).hints, []);
 });

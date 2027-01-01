@@ -30,10 +30,9 @@ export function checkLinearTarget(binding, target, role) {
   const creating = target.create === true;
   const creatingIssue = creating && issueOnly;
   const creatingProject = creating && !issueOnly;
-  if (issueOnly) need(['orchestrator', 'qa', 'issue'].includes(role));
-  if (role === 'issue') need(issueOnly);
+  if (issueOnly) need(['orchestrator', 'qa', 'idea'].includes(role));
   if (creatingIssue) {
-    need(['issue', 'orchestrator'].includes(role));
+    need(['idea', 'orchestrator'].includes(role));
     need(Object.keys(target).every(k => ['create', 'projectId'].includes(k)));
   } else if (creatingProject) {
     need(Object.keys(target).every(k => ['create', 'initiativeId'].includes(k)));

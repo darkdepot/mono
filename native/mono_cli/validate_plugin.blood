@@ -1,8 +1,8 @@
 namespace mono_cli
 
-priv const RUSSIAN_STAGES: [str; 14] = [
+priv const RUSSIAN_STAGES: [str; 13] = [
     "idea", "research", "discovery", "design",
-    "tech-evaluation", "handoff", "issue", "delivery", "implementation",
+    "tech-evaluation", "handoff", "delivery", "implementation",
     "ship", "qa", "deploy", "orchestrator", "review",
 ]
 priv const SEMVER_PATTERN: str = "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
@@ -41,7 +41,7 @@ pub fn skill_prefix_of(file: str) -> Option<str> {
 pub fn is_russian_stage(file: str) -> bool {
     let .Some(prefix) = skill_prefix_of(file) else { return false }
     let name = prefix[7u64..prefix.len() - 1u64]
-    for i in 0u64..14u64 { if RUSSIAN_STAGES[i] == name { return true } }
+    for i in 0u64..13u64 { if RUSSIAN_STAGES[i] == name { return true } }
     false
 }
 

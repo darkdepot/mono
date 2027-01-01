@@ -17,10 +17,8 @@ import {
   validateEvidenceGrants,
 } from './runtime.mjs';
 import {
-  commentsPath,
   decisionRoots,
   decisionScratch,
-  evidenceStorage,
   implicitWorkerGrants,
   localGrantStamp,
   outsideUserTemp,
@@ -306,7 +304,7 @@ test('S9 #1: workerGrants reads live attempts across peer catalogs without touch
   });
   const grantsWithLive = workerGrants(prodA, { home, platform: 'darwin' });
   assert.ok(grantsWithLive.includes(evA));
-  assert.throws(() => evidenceStorage(evA, grantsWithLive, 'codex-cli', { home, platform: 'darwin' }), /no overlapping grants/);
+  assert.throws(() => protectedLocation(evA, 'evidenceRoot', grantsWithLive, { platform: 'darwin' }), /no overlapping grants/);
 });
 
 test('S9 #4: agy-cli implicit grants cover ~/.gemini, ANTIGRAVITY_CLI_HOME, and darwin /private/tmp', t => {
@@ -348,11 +346,11 @@ test('S9 #4: agy-cli implicit grants cover ~/.gemini, ANTIGRAVITY_CLI_HOME, and 
 
   // Evidence inside ~/.gemini or ANTIGRAVITY_CLI_HOME is refused.
   assert.throws(
-    () => evidenceStorage(path.join(home, '.gemini', 'ev'), [], 'agy-cli', { home, env, platform: 'darwin' }),
+    () => protectedLocation(path.join(home, '.gemini', 'ev'), 'evidenceRoot', grants, { platform: 'darwin' }),
     /no overlapping grants/,
   );
   assert.throws(
-    () => evidenceStorage(path.join(agyCustom, 'ev'), [], 'agy-cli', { home, env, platform: 'darwin' }),
+    () => protectedLocation(path.join(agyCustom, 'ev'), 'evidenceRoot', grants, { platform: 'darwin' }),
     /no overlapping grants/,
   );
 
@@ -362,12 +360,10 @@ test('S9 #4: agy-cli implicit grants cover ~/.gemini, ANTIGRAVITY_CLI_HOME, and 
     /overlaps private host verification volumes/,
   );
 
-  // Scratch + commentsPath work cleanly in isolated decisions directory.
+  // Scratch + protectedInput work cleanly in isolated decisions directory.
   const scratch = decisionScratch('mono-owner-', grants, { home, platform: 'darwin' });
   const commentsFile = path.join(scratch, 'comments.json');
   fs.writeFileSync(commentsFile, '[]\n');
-  assert.equal(commentsPath(commentsFile, '--owner-comments', grants, { ownerCopy: true, home, platform: 'darwin' }), commentsFile);
-  assert.throws(() => commentsPath(commentsFile, '--owner-comments', grants, { ownerCopy: false, home, platform: 'darwin' }), /unexpected path/);
   assert.equal(protectedInput(commentsFile, 'comments', grants, false, { platform: 'darwin' }), commentsFile);
 });
 
@@ -834,7 +830,7 @@ test('MONO-1127: workerGrants skips grants from 2000 retired pins.json while pro
   assert.ok(grantSet.has(agyHome));
 
   decisionRoots(grants, { home, platform: 'darwin' });
-  evidenceStorage(evDirs[0], grants, 'codex-cli', { home, env, platform: 'darwin' });
+  protectedLocation(evDirs[0], 'evidenceRoot', grants, { platform: 'darwin' });
 
   // Poison 1: live attempt in prod-b grants /Users/Shared -> refusal naming attempt.
   const pinLiveB = livePinsFiles[1];

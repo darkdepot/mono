@@ -1,96 +1,99 @@
 # Issue artifact contract
 
-This bounded contract is the normative source for the Issue lifecycle writers:
-Project-first package creation and repair owned by `mono:handoff`, projectless
-issue-only intake and renewal owned by `mono:issue`, and accepted pre-ship drift
-owned by `mono:ship`. Use the shared
-[artifact rules](../artifact-rules.md), [artifact quality](../artifact-quality.md),
+Normative source for Issue writers: Project-first package creation and repair
+(`mono:handoff`), projectless one-PR tasks (`mono:idea`,
+`skills/idea/references/task.md`), and accepted pre-ship drift (`mono:ship`).
+Shared policy: [artifact rules](../artifact-rules.md),
+[artifact quality](../artifact-quality.md),
 [readiness gates](../readiness-gates.md), and
-[execution quality](../execution-quality.md) for cross-artifact policy. Render
-the description with [templates/issue.md](../../templates/issue.md); do not
+[execution quality](../execution-quality.md). Render every Issue in the unified
+two-zone format of [templates/issue.md](../../templates/issue.md); do not
 duplicate the template here.
 
 ## IS-001 — Issue routing
 
 Use this contract to create or update a one-PR Linear Issue. `mono:handoff`
 owns the Project-first branch from Project, Research, approved PRD, and package
-record context (a legacy package: its approved set, IS-008);
-`mono:issue` owns only unmistakable projectless issue-only intake and renewal;
-`mono:ship` owns accepted pre-ship drift sync.
+record (legacy package: its approved set, IS-008); `mono:idea`
+(`skills/idea/references/task.md`) owns projectless one-PR tasks and agent
+findings; `mono:ship` owns accepted pre-ship drift sync.
 
 ## IS-002 — Execution contract
 
-The Issue is the one-PR execution contract.
+The Issue is the one-PR execution contract and single source of truth for its
+requirements.
 
 ## IS-003 — Internal helper boundary
 
 Issue writing stays behind its lifecycle owner. `mono:handoff` writes and
-repairs the Project-first package before pre-ship; `mono:issue` is the issue-only
-front door and must refuse Project relations or Project, PRD, or Tech Spec
-chips; `mono:ship` applies accepted pre-ship drift.
+repairs Project-first packages before pre-ship; `mono:idea`
+(`skills/idea/references/task.md`) owns projectless one-PR tasks without Project
+relations or Project, PRD, or Tech Spec chips; `mono:ship` applies accepted
+pre-ship drift.
 
 ## IS-004 — Targeted-use eligibility
 
-Route Project-first Issue creation and repair before pre-ship through
-`mono:handoff`, including reviewer-feedback updates or maintenance. Accepted
-pre-ship drift is the terminal override and belongs to `mono:ship`. An existing
-issue-only Issue body may change only through `mono:issue` renewal using the
-full create-then-approve transaction. No other direct Issue mutation route is
-eligible.
+Route Project-first creation and repair before pre-ship through `mono:handoff`.
+Accepted pre-ship drift belongs to `mono:ship`. Projectless one-PR Issues are
+created, clarified, or canceled under `mono:idea`
+(`skills/idea/references/task.md`). No other direct mutation route is eligible.
 
 ## IS-005 — Issue-only branch
 
-In the `mono:issue` branch, apply the
-[issue-only lane contract](../issue-only-lane.md) in full for its authoring
-modes, mutation limits, renewal path, routing exception, absent Project
-artifacts, and project-first fallback. The owner approves ordinary work.
-Under `orchestration.smallFixes.permission`, the orchestrator may approve a tiny
-or standard fix within the approved scope and criterion, with no new access,
-irreversible action or product decision. The source is a confirmed QA publication
-or a finding with `dangerMaximum` strictly `false` among the successors in the
-host review receipt for the named attempt. A review approval names the finding's
-title and file for verification against that receipt.
-Under `orchestration.releases.permission`, the orchestrator may approve a tiny
-or standard release Issue (`--release true`) whose actual git composition since
-the latest release tag contains only previously owner-approved tasks (plus
-delegated small fixes only when `orchestration.releases.includeSmallFixes` is
-`true`).
-A later owner stop or revocation controls start.
+For a projectless one-PR task, apply
+[skills/idea/references/task.md](../../skills/idea/references/task.md) in the
+same two-zone format: classify risk via
+[references/readiness-gates.md](../readiness-gates.md) before showing (`deep`
+and `risky` route to a Project); short summary (up to 120 words), one launch
+question, and one comment line (`Решение владельца: … Можно начинать.` or
+`Старт за владельцем.`); clarification without changing outcome, scope, or risk
+needs no second approval, while changing any of those does; agent findings
+follow the four outcomes, with autonomous small-fix launch only under active
+`orchestration.smallFixes.permission` (`Решил сам: … Можно начинать.`).
+Standing releases follow
+[references/landing.md#задача-выпуска](../landing.md#задача-выпуска)
+(`orchestration.releases.includeSmallFixes` controls autonomous small fixes).
+Legacy `issue-only` tasks remain readable per «Прежние задачи». A later owner
+stop or revocation always controls start and merge.
 
 ## IS-006 — Linear-facing language
 
-Write Issue content in the project-config language; default to Russian when the
-config is absent.
+Write Issue content in the project-config language; default to Russian when
+absent.
 
 ## IS-007 — Goal-based Issue slicing
 
-Create one Issue per independent verifiable goal, naming its reason and T-shirt
-size under IS-023 (except a polish Issue, which stays unsized at package
-creation).
+Create one Issue per independent verifiable goal with reason and size under
+IS-023 (except legacy polish Issues). Never bundle heterogeneous leftovers; when
+splitting a mixed list, create all resulting Issues at once and set them as
+`Blocked by` on the dependent Issue.
 
 ## IS-008 — Project-first sources
 
-In the `mono:handoff` branch, build a project-first Issue from Project,
-Research, approved PRD, and the package record; Tech Spec and design when they
-exist. A legacy package keeps its approved set: Project, PRD, Tech Spec or an
-explicit no-spec exception, Research or its allowed exception; repair never
-forces migration. These sources make the package ineligible for `mono:issue`.
+In `mono:handoff`, build a project-first Issue from Project, Research, approved
+PRD, and package record; Tech Spec and design when present. A legacy package
+keeps its approved set (Project, PRD, Tech Spec or explicit exception, Research
+or allowed exception); repair never forces migration.
 
 ## IS-009 — Read-first context
 
-Include a localized Read first section naming Project, PRD, Tech Spec when it
-exists, supporting documents or code paths, and for a package-record package also
-Research and the package record.
+Inside `>>> **Для агента**`, name Project-first inputs when present (Project,
+PRD, Tech Spec, Research, package record) and UI design record plus taste rules
+when UI changes (omit without UI). Legacy `# Прочитать сначала` stays readable.
 
-## IS-010 — Review-gate record
+## IS-010 — Risk and review record
 
-Carry the risk classification and review-gate disposition: verdict, evidence
-or comment link, finding disposition, owner workflow, and next step. A tiny
-advisory exception must be explicit.
+Place risk once at the bottom of the human zone (`Риск: tiny|standard|deep|risky`).
+Put voluntary review outcomes/links inside `>>> **Для агента**` only when run.
+Legacy `# Ревью-гейт` remains readable.
 
-## IS-011 — Context snapshot
+## IS-011 — Two-zone structure and context snapshot
 
-Put implementation-critical context directly in the Issue.
+Top zone: startup product-announcement prose for humans (no paths, function
+names, hashes, or internal codes; `tiny` merges «Что делаем» and «Готово, когда»
+into 100–150 words). Folded `>>> **Для агента**` holds critical context, code
+traps, invariants, preserved behavior, and proportional details; keep repo-wide
+rules in `AGENTS.md`.
 
 ## IS-012 — Extract, do not copy
 
@@ -99,55 +102,57 @@ surfaces, validation, acceptance, and non-goals.
 
 ## IS-013 — Scope trace
 
-Map Issue scope to PRD requirement IDs (required in a package-record package;
-a legacy package keeps its previous tracing) and to package-record or Tech Spec
-`U` units when available.
+Map Issue scope to PRD requirement IDs (required in package-record packages;
+legacy keeps previous tracing) and `U` units when available, inside
+`>>> **Для агента**`.
 
 ## IS-014 — Agent readiness
 
-Mark `AFK` only when another agent can execute from the artifact set without
-new human judgment. Otherwise mark `HITL` and name the exact product, design,
-external-access, manual-QA, or risk-acceptance dependency.
+Without a human-dependency line an Issue is `AFK` (executable without new human
+judgment). Otherwise add `Нужен человек (HITL): <exact dependency>` in the top
+zone naming the product, design, external-access, manual-QA, or risk dependency.
 
 ## IS-015 — Dependencies
 
-Name the parent or source package, `Blocked by` dependencies, and whether the
-Issue can start immediately. Issues touching the same surfaces are chained and
-never run in parallel; a probe blocks the Issues that depend on it.
+Name `Blocked by` dependencies in the metadata line. Issues touching the same
+surfaces are chained and never run in parallel; a `probe` blocks dependent
+Issues.
 
 ## IS-016 — Bug and performance proof
 
-For bug or performance work, include current behavior, desired behavior,
-reproduction or benchmark loop, and fix-proof expectation. If the original
-symptom is not reproducible yet, say so explicitly.
+For bug or performance work, put current/desired behavior, reproduction or
+baseline loop (relative thresholds against baseline on the same data, not
+brittle ms), and fix-proof expectation inside `>>> **Для агента**`. Omit on
+other tasks; if not reproducible yet, say so explicitly.
 
-## IS-017 — Key contracts
+## IS-017 — Key contracts and preserved behavior
 
-When material, name stable types, config shapes, endpoints, domain contracts,
-invariants, or external behavior. Do not turn them into a file-by-file edit
-script. Without a Tech Spec, an Issue integrating an external service carries
-live response samples or waits for its probe Issue.
+Inside `>>> **Для агента**`, state invariants (state/domain ownership, parsing,
+stable contracts, `U` references) without a file-by-file edit script. For
+deletions, migrations, and refactors, list live behavior, compatibility, and
+fixtures under «Обязано выжить». Without a Tech Spec, external integrations
+carry live response samples or wait for a `probe`.
 
 ## IS-018 — Verification boundary
 
-Include concrete validation, acceptance criteria starting «Готово, когда»,
-and non-goals. Without a Tech Spec, the Issue and its package-record units carry
-the relevant failure modes, validation, rollout and rollback.
+Put concrete acceptance under `# Готово, когда` (EN: `Done when`) and mandatory
+non-empty `# Не входит` (EN: `Out of scope`) in the top zone. Inside
+`>>> **Для агента**`, split pre-PR checks (`Как проверить`) from post-PR checks
+(`После PR`). Without a Tech Spec, the Issue and its `U` units carry failure
+modes, validation, rollout, and rollback.
 
 ## IS-019 — Project-first chips
 
-Use Project, PRD, and Tech Spec chips only in the `mono:handoff` Project-first
-branch. Their presence makes `mono:issue` refuse the request.
+Use Project, PRD, and Tech Spec chips only in `mono:handoff` (inside
+`>>> **Для агента**`). Projectless tasks omit them.
 
 ## IS-020 — Document resources
 
-Add PRD and Tech Spec as Linear resources or links when the connector supports
-it.
+Add PRD and Tech Spec as Linear resources or links when supported.
 
 ## IS-021 — Prefer chips to raw URLs
 
-Do not put raw PRD or Tech Spec URLs in the body when chips can represent the
-documents.
+Do not put raw PRD or Tech Spec URLs in the body when chips can represent them.
 
 ## IS-022 — No attached documents
 
@@ -155,17 +160,14 @@ Do not attach PRD or Tech Spec documents to the Issue.
 
 ## IS-023 — Vertical slicing
 
-Only `mono:handoff` may slice work, by independent verifiable goal, never by
-layer. Each Issue carries one recorded reason: `цель` (an independent verifiable
-goal, target up to 600 counted lines including tests, occasionally 1000), `shared-base` (a shared
-base several parts wait for), or `probe` (an external service needs a live
-sample first). Every new package Issue except `доводка` carries a T-shirt size
-forecast (`XS`–`XL`) by the shared counting categories (tests included;
-lockfiles, snapshots, generated and binary files excluded); an indivisible goal
-over 1000 lines stays `XL` with a recorded indivisibility reason. The Issue count
-is not capped. Legacy package records with `одна` and `too-big` and without size
-fields remain valid. A request for slicing is ineligible for `mono:issue`. A legacy
-`доводка` Issue (label `Доводка`) stays valid without a size.
+Only `mono:handoff` slices work, by independent verifiable goal, never by layer.
+Reasons: `цель` (target <=600 counted lines with tests, occasionally 1000),
+`shared-base`, or `probe`. New package Issues except legacy `доводка` carry
+`Размер:` (`XS`–`XL`; tests included, lockfiles/snapshots/generated/binaries
+excluded; >1000 stays `XL` with `Неделимая:`). Numeric Linear estimates are not
+written; `linearEstimates` in existing configs remains accepted without error.
+Legacy `одна`, `too-big`, `доводка`, and unsized records remain valid. Slicing
+requests route to a Project through `mono:handoff`.
 
 ## IS-024 — Ready before coding
 
@@ -177,30 +179,27 @@ Do not add PR chips before a real PR exists.
 
 ## IS-026 — No raw-discovery creation
 
-Do not create Issues directly from raw discovery plans before Project,
-Research, approved PRD, and the package record (a legacy package: its approved
-set, IS-008) are current.
+Do not create Issues from raw discovery plans before Project, Research, approved
+PRD, and package record (or legacy approved set, IS-008) are current.
 
 ## IS-027 — No Delivery transition
 
-`mono:issue` never moves the Project to Delivery. `mono:implementation` owns Delivery
-Start after approval to execute from the Issue.
+Projectless intake under `mono:idea` never moves a Project to Delivery.
+`mono:implementation` owns Delivery Start after approval.
 
 ## IS-028 — Durable instructions
 
-Exclude line numbers, brittle implementation choreography, and open-file-at-line
-instructions. File paths are allowed as stable read-first surfaces and in the
-change surfaces section marked with the slicing date.
+Exclude line numbers and brittle choreography. Keep file paths and dated change
+surfaces inside `>>> **Для агента**`.
 
 ## IS-029 — Zero-context self-review
 
-Verify another zero-context implementation agent can start without the
-discovery transcript.
+Verify a zero-context agent can start without the discovery transcript.
 
 ## IS-030 — Readiness self-review
 
-Verify `AFK` contains no unresolved human judgment and `HITL` names the exact
-human dependency.
+Verify `AFK` has no unresolved human judgment and `HITL` names the exact
+dependency.
 
 ## IS-031 — Feedback-loop self-review
 
@@ -210,14 +209,15 @@ Verify bug and performance work carries a feedback-loop contract.
 
 Verify acceptance criteria are concrete enough to check after the PR.
 
-## IS-033 — Scope-drift self-review
+## IS-033 — Scope-drift and body-update self-review
 
-If a Project-first Issue introduces scope absent from PRD, the package record or
-Tech Spec before pre-ship, return to `mono:handoff` repair. At pre-ship, `mono:ship`
-applies accepted drift and routes unaccepted scope change back through handoff repair. If
-issue-only scope grows beyond its approved one-PR envelope, fail closed to
-Project-first instead of renewing it in place.
+When requirements of an existing Issue change, update the Issue body in full and
+post a short «Было / Стало» comment so the body stays the single source of
+truth. Return Project-first pre-ship scope additions to `mono:handoff` repair;
+`mono:ship` applies accepted pre-ship drift. Ask the owner or move to a Project
+if a projectless task grows beyond one PR.
 
 ## IS-034 — Issue check
 
-`mono:review issue` is an opt-in diagnostic for checking Issue readiness; it is not required before finishing an Issue mutation.
+`mono:review issue` is an opt-in diagnostic, not required before finishing an
+Issue mutation.

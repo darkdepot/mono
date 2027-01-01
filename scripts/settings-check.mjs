@@ -46,7 +46,7 @@ const FIELD_LABELS = {
   'workflows.implementation': 'процесс разработки', 'workflows.ship': 'процесс Ship', 'workflows.reviewFeedback': 'процесс ответов на ревью',
   deployApproval: 'одобрение выкатки', 'prerequisites.autoreviewHelper': 'помощник ревью', 'orchestration.delivery.attemptCap': 'лимит попыток',
   'orchestration.delivery.collectionTimeoutSec': 'срок collectionTimeoutSec', 'orchestration.delivery.confirmationTimeoutSec': 'срок confirmationTimeoutSec',
-  'models.roles.autoreview': 'прежний ревьюер (не запускается)', 'issueOnlyLane.enabled': 'выключатель задач без проекта',
+  'models.roles.autoreview': 'прежний ревьюер (не запускается)',
   'workflows.deploy': 'выкатка', 'workflows.qa': 'процесс QA', artifactRoots: 'пути к материалам', 'workflows.documentation': 'процесс документации',
 };
 

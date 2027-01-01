@@ -242,3 +242,55 @@ test('MONO-1483: legacy tool=page design fails stale-images without local archiv
   assert.equal(parsedSnap.tool, 'page');
   assert.equal(parsedSnap.images, f.composition.images);
 }, true));
+
+test('MONO-1499: two-zone issue binds design snapshot inside folded agent block and omits non-UI cleanly', () => fixture(f => {
+  const twoZoneBody = [
+    '# Зачем и что изменится',
+    '',
+    'Обновляем экран настроек, чтобы переключатели читались с телефона.',
+    '',
+    '# Готово, когда',
+    '',
+    '- Переключатели совпадают с утверждённым макетом.',
+    '',
+    '# Не входит',
+    '',
+    '- Новый раздел профиля.',
+    '',
+    'Риск: `standard` · Размер: `S` (~120 строк, тесты ~30%) · Зависимости: нет',
+    '',
+    '>>> **Для агента**',
+    '',
+    '**Контекст и ловушки (на 02.01.2027):**',
+    `- Дизайн: запись mono-design ${recordId}, canvas https://wonder.app/file/demo, tool wonder, images ${f.composition.images}`,
+    '',
+    '>>>',
+  ].join('\n');
+
+  const result = copyDesignSnapshot(f.source, f.target, 'MONO-999', twoZoneBody, f.config, project);
+  assert.equal(result.recordId, recordId);
+  assert.equal(result.images, f.composition.images);
+
+  // Direct CLI command also reads design binding from the folded agent block.
+  const stateRoot = fs.realpathSync(path.join(f.target, '..'));
+  const qaScript = path.resolve('scripts/orchestrator/qa.mjs');
+  const issueFile = path.join(stateRoot, 'two-zone-MONO-999.md');
+  fs.writeFileSync(issueFile, twoZoneBody);
+  const dumpDir = path.join(f.source, 'design-input');
+  const commentsFile = path.join(dumpDir, 'comments-1.json');
+  fs.writeFileSync(commentsFile, fs.readFileSync(commentsFile, 'utf8').replace('paper=https://app.paper.design/file/demo', 'canvas=https://wonder.app/file/demo tool=wonder'));
+  const snap = spawnSync(process.execPath, [
+    qaScript, 'design-snapshot',
+    '--root', stateRoot, '--issue', 'MONO-999', '--config', f.config,
+    '--issue-file', issueFile, '--dump', dumpDir, '--project-id', project,
+  ], { encoding: 'utf8', env: { ...process.env, MONO_HOST: 'cli' } });
+  assert.equal(snap.status, 0, snap.stderr);
+  assert.equal(JSON.parse(snap.stdout).recordId, recordId);
+
+  // Non-UI two-zone issue (no design line) and UI without mockup («Дизайн: нет») both return null.
+  const noDesignTarget = path.join(stateRoot, 'no-design');
+  fs.mkdirSync(noDesignTarget, { recursive: true });
+  fs.rmSync(path.join(f.source, 'design.json'));
+  assert.equal(copyDesignSnapshot(f.source, noDesignTarget, 'MONO-999', '# Зачем и что изменится\n\nБез UI.\n\n>>> **Для агента**\n**Как проверить:** `npm test`\n>>>\n', f.config, project), null);
+  assert.equal(copyDesignSnapshot(f.source, noDesignTarget, 'MONO-999', '# Зачем и что изменится\n\nUI без макета.\n\n>>> **Для агента**\n- Дизайн: нет\n>>>\n', f.config, project), null);
+}, true));

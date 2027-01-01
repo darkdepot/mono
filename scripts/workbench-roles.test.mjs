@@ -29,11 +29,11 @@ function fixture(t) {
   return { productRoot, binding, hookRoot: path.join(productRoot, "Mono's hooks"), profile: 'claude' };
 }
 
-test('MONO-1080 / MONO-1121: Workbench uses 8 shared plugin roles without tools/disallowedTools or ~/.claude/agents writes', t => {
+test('MONO-1080 / MONO-1121: Workbench uses 7 shared plugin roles without tools/disallowedTools or ~/.claude/agents writes', t => {
   const bundle = buildWorkbenchRoles(fixture(t));
   assert.equal(bundle.hook, null);
-  assert.deepEqual(Object.keys(bundle.roles).sort(), [...stages, 'issue', 'qa'].sort());
-  assert.equal(bundle.summary.roleCount, 8);
+  assert.deepEqual(Object.keys(bundle.roles).sort(), [...stages, 'qa'].sort());
+  assert.equal(bundle.summary.roleCount, 7);
   for (const [id, role] of Object.entries(bundle.roles)) {
     assert.equal(role.name, 'mono:' + id);
     assert.equal(role.plugin, true);
@@ -51,10 +51,10 @@ test('MONO-1080 / MONO-1121: Workbench uses 8 shared plugin roles without tools/
   for (const id of stages) {
     assert.deepEqual(bundle.roles[id].helpers, [...PLUGIN_SCOUTS]);
   }
-  assert.deepEqual(bundle.roles.issue.helpers, []);
   assert.deepEqual(bundle.roles.qa.helpers, []);
+  assert.equal(bundle.roles.issue, undefined);
   assert.equal(bundle.roles['handoff-check'], undefined);
-  assert.equal(Object.keys(PLUGIN_ROLES).length, 11);
+  assert.equal(Object.keys(PLUGIN_ROLES).length, 10);
   // Legacy checkWorkbenchRole still rejects tampered/unknown bytes for rollback safety.
   const legacy = { roles: { handoff: { name: 'mono-sample-wb-' + 'a'.repeat(20) + '-handoff', bytes: 'ok' } } };
   assert.equal(checkWorkbenchRole(legacy, legacy.roles.handoff.name, Buffer.from('ok')), legacy.roles.handoff);
@@ -92,10 +92,6 @@ for (const [profile, connectors] of profileCases) test(profile + ' maps plugin r
       assert.match(body, /launch\.id/);
       assert.match(body, /Никогда не проверяй запись на боевых данных/);
     }
-    if (id === 'issue') {
-      assert.ok(body.includes('targets.standaloneIssueIds'));
-      assert.deepEqual(item.helpers, []);
-    }
     assert.doesNotMatch(source, /\{\{|mcp__claude_ai_Linear__/);
     if (stages.includes(id)) {
       for (const scoutName of PLUGIN_SCOUTS) assert.ok(body.includes(scoutName), id + ' references ' + scoutName);
@@ -103,8 +99,7 @@ for (const [profile, connectors] of profileCases) test(profile + ' maps plugin r
   };
   for (const id of stages) check(id, 'stage-' + id);
   check('qa', 'qa');
-  check('issue', 'stage-handoff');
-  assert.equal(selectWorkbenchRole(bundle, 'issue').id, 'issue');
+  assert.throws(() => selectWorkbenchRole(bundle, 'issue'), /неизвестная роль/);
   assert.throws(() => selectWorkbenchRole(bundle, 'handoff-check'), /неизвестная роль/);
 });
 
@@ -210,7 +205,6 @@ test('unsafe profile names, unsafe paths, unsupported modes and non-native route
   const withGpt = buildWorkbenchRoles(options);
   assert.equal(withGpt.warnings, undefined, 'MONO-1220: a stage on another program opens as its own session');
   assert.equal(selectWorkbenchRole(withGpt, 'handoff').role.model, defaults['stage-handoff'].gpt.model);
-  assert.equal(selectWorkbenchRole(withGpt, 'issue').role.model, defaults['stage-handoff'].gpt.model);
   assert.equal(selectWorkbenchRole(withGpt, 'idea').id, 'idea');
 });
 
@@ -365,10 +359,10 @@ test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-i
   const read = rel => fs.readFileSync(path.join(packRoot, rel), 'utf8');
   // Project-session short package path (MONO-1145), opt-in Second Voice/Review/Check, owner explicit stop kept.
   assert.doesNotMatch(read('skills/orchestrator/SKILL.md'), /короткий пакет прямо в этой сессии/i);
-  assert.match(read('skills/orchestrator/SKILL.md'), /отдельную сессию проекта/i);
+  assert.match(read('skills/orchestrator/SKILL.md'), /сесси\S+ (?:идеи|проекта)/i);
   assert.match(read('skills/orchestrator/SKILL.md'), /явный стоп владельца/i);
   assert.match(read('skills/orchestrator/references/stages.md'), /Сессия проекта и короткий пакет/);
-  assert.match(read('skills/orchestrator/references/stages.md'), /Ведёт оркестратор\./);
+  assert.match(read('skills/orchestrator/references/stages.md'), /Ведёт сессия проекта\./);
   assert.match(read('skills/orchestrator/references/stages.md'), /Ведёт владелец\./);
   assert.match(read('references/second-voice.md'), /добровольн|opt-in/i);
   assert.match(read('skills/handoff/references/review.md'), /добровольн/i);
@@ -532,7 +526,6 @@ test('MONO-1170 #2: non-native Claude route emits warning without breaking other
   assert.equal(selectWorkbenchRole(bundle, 'idea').id, 'idea');
   assert.equal(selectWorkbenchRole(bundle, 'qa').id, 'qa');
   assert.throws(() => selectWorkbenchRole(bundle, 'handoff'), /stage-handoff.*native/);
-  assert.throws(() => selectWorkbenchRole(bundle, 'issue'), /stage-handoff.*native/);
 });
 
 test('MONO-1403: renamed linearTeam in settings passes buildWorkbenchRoles with warning while wrong product or invalid teamId still fails', t => {

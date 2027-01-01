@@ -10,9 +10,10 @@ single source for presentation shape.
 
 ## PC-001 — Project routing
 
-Use this contract for Linear Project mutations. Owner intake routes one
-projectless PR to `mono:issue`, and an idea for one Project or a multi-stage
-Initiative to `mono:idea` (`skills/idea/references/initiative.md`). Under
+Use this contract for Linear Project mutations. Owner intake routes any new
+thought — one projectless PR (`skills/idea/references/task.md`), one Project,
+or a multi-stage Initiative (`skills/idea/references/initiative.md`) — through
+`mono:idea`. Under
 one-consent Initiative approval covering the five-part bet with stop date,
 stages, and chosen leader, the first stage Project receives its five-section
 Idea description (unpacked from the already-shown bet and first stage without

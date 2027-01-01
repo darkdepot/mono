@@ -141,11 +141,11 @@ export function isDirectIdeaApproval(body) {
 
 export function checkResearch({ ideaVerdict, issueContext, project, document, approval, approvalBody,
   comments = [], since = RESEARCH_GATE_DEFAULT_SINCE } = {}) {
-  const result = code => ({ ok: ['pass', 'not-required', 'issue-only', 'legacy-before-cutoff'].includes(code),
+  const result = code => ({ ok: ['pass', 'not-required', 'legacy-before-cutoff'].includes(code),
     code, documentId: document?.id ?? null });
   if (!ideaVerdict?.ok) return result('read-failed');
   if (ideaVerdict.code === 'issue-only')
-    return result(!project && !issueContext?.projectId ? 'issue-only' : 'research-other-project');
+    return result(project || issueContext?.projectId ? 'research-other-project' : 'read-failed');
   if (!Number.isFinite(date(since, true))) return result('bad-since');
   if (!uuid(project?.id) || issueContext?.projectId !== project.id || !Number.isFinite(date(approval?.createdAt)))
     return result('read-failed');
@@ -219,9 +219,9 @@ export function checkResearchSnapshot(snapshot, config = {}, ideaVerdict) {
     const records = project ? optionalJson(path.join(snapshot, 'idea/idea-records.json')) : undefined;
     let approvalBody;
     if (!ideaVerdict) {
-      const lane = optionalJson(path.join(snapshot, 'issue-only.json'));
+      const issueOnlyMarker = fs.existsSync(path.join(snapshot, 'issue-only.json'));
       approvalBody = approval ? fs.readFileSync(path.join(snapshot, 'approval.md'), 'utf8') : undefined;
-      ideaVerdict = checkIdea({ mode: 'approved', project, issueContext, issueOnlySeam: lane?.seam,
+      ideaVerdict = checkIdea({ mode: 'approved', project, issueContext, issueOnlyMarker,
         approval: approval ? { ...approval, body: approvalBody } : undefined,
         records: project ? (records ?? readJson(path.join(snapshot, 'idea/idea-records.json'))) : undefined,
         references: project ? readSnapshotReferences(snapshot) : undefined,
@@ -507,7 +507,7 @@ export function ideaFingerprint(markdown, headings = 'ru', fallbackLanguage) {
 }
 
 function verdict(code, projectId = null, recordId = null, fingerprint = null) {
-  return { ok: ['pass', 'legacy-before-cutoff', 'legacy-migrate', 'issue-only'].includes(code), code,
+  return { ok: ['pass', 'legacy-before-cutoff', 'legacy-migrate'].includes(code), code,
     projectId, recordId, fingerprint, digest: digest({ projectId, recordId, fingerprint, code }) };
 }
 
@@ -711,16 +711,14 @@ export function evaluateIdeaConsent({
   return out(true, 'pass', { restrictionCode: null });
 }
 
-export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_DEFAULT_SINCE, headings, issueOnlySeam, issueContext, references } = {}) {
+export function checkIdea({ mode, project, records, approval, since = IDEA_GATE_DEFAULT_SINCE, headings, issueOnlyMarker = false, issueOnlySeam, issueContext, references } = {}) {
   const projectId = typeof project?.id === 'string' ? project.id : null;
   if (!Number.isFinite(date(since, true))) return verdict('bad-since', projectId);
   try {
     if (!['fresh', 'approved'].includes(mode)) fail('read-failed');
-    if (issueOnlySeam !== undefined) {
+    if (issueOnlyMarker || issueOnlySeam !== undefined) {
       if (project || (issueContext && issueContext.projectId !== null)) fail('other-project');
-      if (references !== undefined) fail('reference-read-failed');
-      return verdict(issueOnlySeam?.package_kind === 'issue-only' && issueOnlySeam?.lifecycle_state_entity === 'issue' &&
-        issueOnlySeam?.approval_status === 'approved-fresh' ? 'issue-only' : 'no-record');
+      return verdict('no-record');
     }
     if (!object(project) || !uuid(project.id) || !Number.isFinite(date(project.createdAt)) ||
         typeof project.body !== 'string' || typeof project.status !== 'string' || typeof project.language !== 'string' ||
@@ -863,7 +861,7 @@ const ideaLead = (config, withQuestions = false) =>
   IDEA_LEAD[[undefined, 'Russian', 'ru'].includes(config.languages?.linear) ? 'ru' : 'en'][withQuestions ? 'withQuestions' : 'plain'];
 const AGENT_FOLD = '>>> **Для агента**';
 // The owner's visible lines of an Idea record: «Решение владельца: …» first, then optional «Поправка: …» and
-// «Ведёт оркестратор: …». Nothing here may open a fence or a fold, or pose as a machine or brief line.
+// «Ведёт сессия проекта.» / «Ведёт владелец.» (legacy «Ведёт оркестратор.» stays readable). Nothing here may open a fence or a fold, or pose as a machine or brief line.
 function ownerLines(text) {
   const lines = text.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n');
   if (!/^Решение владельца: \S/.test(lines[0]) || lines.slice(1).some(line => line.startsWith('Решение владельца')) ||
@@ -1882,13 +1880,12 @@ only a missing, misplaced, invalid or foreign mono-research block (or read-faile
         config.ideaGate?.headings ? headingDictionary(config.ideaGate.headings, config.languages?.linear) : language));
     } else if (command === 'check') {
       const since = config.ideaGate?.since ?? IDEA_GATE_DEFAULT_SINCE;
-      // Before release a configured cutoff is required even on the projectless lane.
       if (!Number.isFinite(date(since, true))) fail('bad-since');
       if (options['--dump']) {
         const input = readDump(options['--dump'], raw, config);
         result = checkIdea({ ...input, mode: 'fresh', since, references: readReferenceFiles(options['--reference-read']) });
       } else {
-        const lane = optionalJson(path.join(snapshot, 'issue-only.json'));
+        const issueOnlyMarker = fs.existsSync(path.join(snapshot, 'issue-only.json'));
         const approval = optionalJson(path.join(snapshot, 'approval.json'));
         if (approval !== undefined) approval.body = fs.readFileSync(path.join(snapshot, 'approval.md'), 'utf8');
         const references = project ? readSnapshotReferences(snapshot, options['--reference-read'])
@@ -1897,7 +1894,7 @@ only a missing, misplaced, invalid or foreign mono-research block (or read-faile
           records: project ? readJson(path.join(snapshot, 'idea/idea-records.json')) : undefined,
           approval, headings: config.ideaGate?.headings
             ? headingDictionary(config.ideaGate.headings, config.languages?.linear ?? project?.language)
-            : (config.languages?.linear ? configuredHeadings(config) : undefined), issueOnlySeam: lane?.seam,
+            : (config.languages?.linear ? configuredHeadings(config) : undefined), issueOnlyMarker,
           issueContext: optionalJson(path.join(snapshot, 'issue-context.json')) });
       }
     } else fail('read-failed');

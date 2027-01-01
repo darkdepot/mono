@@ -225,18 +225,6 @@ export function protectedLocation(file, label, grants, { platform = process.plat
   return real;
 }
 
-export function evidenceStorage(root, grants, transport, options = {}) {
-  const platform = options.platform ?? process.platform;
-  const cache = options.cache ?? createPathCache(platform);
-  const effectiveGrants = [...grants, ...implicitWorkerGrants(transport, { ...options, cache })];
-  const grantIndex = createGrantIndex(effectiveGrants, { platform, cache });
-  const checkOpts = { ...options, platform, cache, grantIndex };
-  const real = protectedLocation(root, 'evidenceRoot', effectiveGrants, checkOpts);
-  for (const child of ['history', 'verification', 'review-groups', 'remark-checks'])
-    protectedLocation(path.join(real, child), 'evidenceRoot/' + child, effectiveGrants, checkOpts);
-  return real;
-}
-
 export function protectedInput(file, label, grants, directory = false, options = {}) {
   const platform = options.platform ?? process.platform;
   const cache = options.cache ?? options.grantIndex?.cache ?? createPathCache(platform);
@@ -519,21 +507,4 @@ export function decisionScratch(prefix, grants = [], options = {}) {
     return mkdtempNoIndex(parent, prefix);
   }
   return fs.mkdtempSync(path.join(parent, prefix));
-}
-
-// Require a fresh, direct, single-link file. The same boundary applies to the
-// standalone resolver, initial Workbench identity read and saved spawn retry.
-export function commentsPath(file, flag, grants = [], { ownerCopy = false, home = os.homedir(), platform = process.platform } = {}) {
-  file = currentName(file);
-  const hint = `${flag}: save a fresh RetrieveEntities comments JSON directly in ${path.join(monoHome(home), 'decisions')} outside worker and verification writes`;
-  try {
-    const { service } = decisionRoots(grants, { home, platform });
-    const parent = path.dirname(file);
-    const internal = ownerCopy && path.dirname(parent) === service && /^mono-owner-[\w-]+$/.test(path.basename(parent));
-    if (!path.isAbsolute(file) || (!internal && parent !== service) || fs.realpathSync(file) !== file)
-      throw new Error('unexpected path');
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.nlink !== 1) throw new Error('expected a regular file without links');
-    return file;
-  } catch (cause) { throw new Error(`${hint} (${cause.message})`, { cause }); }
 }

@@ -6,7 +6,6 @@ export const RUSSIAN_STAGES = [
   "design",
   "tech-evaluation",
   "handoff",
-  "issue",
   "delivery",
   "implementation",
   "ship",

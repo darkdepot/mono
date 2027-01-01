@@ -411,19 +411,19 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
 }
 
 const STAGE_LABELS = { 'stage-idea': 'Идея', 'stage-research': 'Исследование', 'stage-discovery': 'Требования',
-  'stage-design': 'Дизайн', 'stage-tech-evaluation': 'Техрешение', 'stage-handoff': 'Нарезка' };
-const LEADS = { owner: 'Ведёт владелец.', orchestrator: 'Ведёт оркестратор.' };
+  'stage-design': 'Дизайн', 'stage-tech-evaluation': 'Техрешение', 'stage-handoff': 'Пакет задач' };
+const LEADS = { owner: 'Ведёт владелец.', orchestrator: 'Ведёт сессия проекта.', project: 'Ведёт сессия проекта.' };
 
-// MONO-1220: whether a stage stays in the open Workbench session or needs its own, with the ready spawn_agent
-// parameters. The orchestrator opens the session; this only answers. Another effort alone never splits a chat.
+// MONO-1220 / MONO-1494: whether a stage stays in the open Workbench session or needs its own, with the ready spawn_agent
+// parameters. A new idea opens as a top-level (`sibling`) session; stages of a project open as its `child` sessions.
 // `task` is a file with the owner's own words; a new idea has no project or lead yet and cannot go without it.
 // With `log` the stage runs outside the Workbench: the answer carries the route and task for runStage.
-export function stageSession({ role, file, project, title, lead, task, openTarget, openModel, log, resume, running, pack = packRoot }) {
+export function stageSession({ role, file, project, title, lead, task, openTarget, openModel, orchestratorId, log, resume, running, pack = packRoot }) {
   if (!Object.hasOwn(STAGE_LABELS, role)) throw new Error('укажите роль этапа: ' + Object.keys(STAGE_LABELS).join(', '));
   const newIdea = role === 'stage-idea' && !project;
-  if (![file, project || (newIdea && task), title, openTarget, openModel].every(Boolean) || !(Object.hasOwn(LEADS, lead) || (role === 'stage-idea' && !lead)))
-    throw new Error('stage: нужны --config, --project, --title, --lead owner|orchestrator, --open-target и --open-model; ' +
-      'для новой идеи вместо --project и --lead файл со словами владельца в --task');
+  if (![file, project || (newIdea && task), project || title, openTarget, openModel].every(Boolean) || !(Object.hasOwn(LEADS, lead) || (role === 'stage-idea' && !lead)))
+    throw new Error('stage: нужны --config, --project, --lead owner|project|orchestrator, --open-target и --open-model; ' +
+      'для новой идеи вместо --project и --lead нужны --title и файл со словами владельца в --task');
   const host = 'claude-code';
   const defaults = packDefaults(packRoot).models;
   let config, route, sources, merged;
@@ -458,7 +458,8 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     ? modelMatchesLatestOrLive(openBase, stageModelName)
     : openBase === session.model || (!sources.model && modelMatchesLatestOrLive(openBase, session.model));
   const answer = { role, engine, model, effort, chosen, effortSource };
-  // A new idea in Workbench always gets its own clean child session; existing project stages and CLI --log keep model splitting.
+  // A new idea in Workbench always gets its own top-level (sibling) session; existing project stages and CLI --log keep model splitting.
+  // Next initiative projects and repair sessions without an existing session open directly via spawn_agent (relation: "sibling").
   const alwaysSplit = newIdea && !log;
   if (!alwaysSplit && !running && (!chosen || (sameProgram && sameModel))) return { ...answer, spawnAgent: null };
   // A resumed session keeps its model and effort; a latest/live next role may continue a pre-upgrade session of the same family/line.
@@ -481,7 +482,8 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     : chosen
       ? { ...session, ...(sameProgram ? { target: openTarget } : {}) }
       : { target: openTarget, ...(openSession.model ? { model: openSession.model } : {}), ...(openSession.effort ? { effort: openSession.effort } : {}) };
-  const label = STAGE_LABELS[role], name = sessionName(`${label}: ${title}`);
+  const label = STAGE_LABELS[role], name = sessionName(newIdea ? title : label);
+  const relation = newIdea ? 'sibling' : 'child';
   const effectiveEngine = running ? running.engine : (chosen ? engine : openEngine);
   const openBaseForPicked = openEngine === 'antigravity' ? agyExpected(resolvedOpenModel).model : resolvedOpenModel;
   const effectiveModel = running
@@ -495,21 +497,41 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     merged.linearTeam && `команда Linear: ${merged.linearTeam}`,
   ].filter(Boolean);
   const configLine = `Настройки продукта: ${path.resolve(file)}${productBits.length ? ` (${productBits.join(', ')})` : ''}`;
-  const text = [...(log ? [] : [`Владелец просит: назови эту сессию «${name}» инструментом \`rename_session\`.`]),
+  const orchRef = orchestratorId
+    ? `сессии оркестратора (${orchestratorId})`
+    : 'сессии оркестратора (найди её через `list_agents` со `scope: "workbench"`)';
+  const text = log
+    ? [
       newIdea
-        ? `Ты ведёшь этап «${label}» новой идеи в отдельной чистой сессии (ещё одну сессию «Идеи» внутри не открывай, продуктовый код на этом этапе не правь): масштаб определится в разговоре (отказ, задача, проект или инициатива).${lead ? ' ' + LEADS[lead] : ''}`
+        ? `Ты ведёшь этап «${label}» новой идеи (продуктовый код на этом этапе не правь): масштаб определится в разговоре (отказ, задача, проект или инициатива).${lead ? ' ' + LEADS[lead] : ''}`
         : `Ты ведёшь этап «${label}» проекта ${project}.${lead ? ' ' + LEADS[lead] : ''}`,
       ...(task ? [`Слова владельца:\n${fs.readFileSync(task, 'utf8').trim()}`] : []),
       `Прочитай целиком и выполни скилл этапа: ${path.join(pack, 'skills', role.slice('stage-'.length), 'SKILL.md')}. Корень Mono: ${pack}, файлы Mono бери только оттуда.`,
       configLine,
-      (newIdea ? '' : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. ') + 'Делай только этот этап: следующий откроет оркестратор.',
+      (newIdea ? '' : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. ') + 'Делай только этот этап.',
       newIdea
-        ? 'Верни оркестратору итог одним из четырёх исходов (отказ с причиной и условием смены мнения; задача — ключ, ссылка, UUID, подтверждённое согласие и стартовать ли сразу; проект — ссылка, кто ведёт и бриф при наличии; инициатива — ссылка, кто ведёт и готовый к старту первый проект карты, утверждённые одним согласием с картой) либо вопрос владельцу.'
-        : 'Верни ссылку на записанный в Linear результат этапа или вопрос владельцу.',
-      `Только в итоговом возврате оркестратору (не в репликах владельцу и не в комментарии проекта) добавь последней строкой: «${modelLine}». Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`,
+        ? 'Верни открывшей сессии итог одним из четырёх исходов (отказ с причиной и условием смены мнения; задача — ключ, ссылка, UUID, подтверждённое согласие и стартовать ли сразу; проект — ссылка, кто ведёт и бриф при наличии; инициатива — ссылка, кто ведёт и готовый к старту первый проект) либо вопрос владельцу.'
+        : 'Верни открывшей сессии ссылку на записанный в Linear результат этапа или вопрос владельцу.',
+      `Только в итоговом возврате открывшей сессии (не в репликах владельцу и не в комментарии проекта) добавь последней строкой: «${modelLine}». Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`,
+    ].join('\n\n')
+    : [
+      `Владелец просит: назови эту сессию «${name}» инструментом \`rename_session\`.`,
+      newIdea
+        ? `Ты ведёшь новую работу от мысли до готового пакета задач и записи старта в отдельной сессии верхнего уровня (до выбора масштаба это сессия идеи, после — сессия проекта, задачи или инициативы; вторую сессию после согласия не открывай; исполнителей кода не запускай — это делает только сессия оркестратора; продуктовый код здесь не правь).${lead ? ' ' + LEADS[lead] : ''}`
+        : `Ты ведёшь этап «${label}» проекта ${project}.${lead ? ' ' + LEADS[lead] : ''}`,
+      ...(task ? [`Слова владельца:\n${fs.readFileSync(task, 'utf8').trim()}`] : []),
+      `Прочитай целиком и выполни скилл этапа: ${path.join(pack, 'skills', role.slice('stage-'.length), 'SKILL.md')}. Корень Mono: ${pack}, файлы Mono бери только оттуда.`,
+      configLine,
+      newIdea
+        ? `С владельцем говоришь только ты: дочерние этапы открывай через \`spawn_agent\` (\`relation: "child"\`), их результат и вопросы показывай владельцу сама, а после итога архивируй (сессию по просьбе владельца или где он общается напрямую не архивируй, пока он не закроет тему). Перед нарезкой задач сверь пересечения: прочитай начатые и ближайшие задачи продукта в Linear, одним сообщением спроси у ${orchRef} (молчание не блокирует) и передай итог сверки дочернему Handoff, если он вынесен отдельно.`
+        : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта (для Handoff опирайся на итог сверки пересечений от сессии проекта). Делай только этот этап: с владельцем напрямую не пиши (если он сам написал сюда, ответь как обычно), в сессию оркестратора не пиши, дочерние сессии и второе мнение не открывай — верни результат, вопросы владельцу или запрос на второе мнение сессии проекта.',
+      newIdea
+        ? `Готовый пакет и запись старта (а если итог — одна задача, то ссылку на неё и запись согласия; либо отказ / инициативу с первым проектом) передай ${orchRef} через \`message_agent\`.`
+        : 'Верни сессии проекта ссылку на записанный в Linear результат этапа (для Handoff — пакет и запись старта) или вопросы владельцу.',
+      `Только в итоговом возврате ${newIdea ? 'сессии оркестратора' : 'сессии проекта'} (не в репликах владельцу и не в комментарии проекта) добавь последней строкой: «${modelLine}». Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`,
     ].join('\n\n');
   if (log) return { route: { ...(running ?? route), role }, task: text };
-  return { ...answer, spawnAgent: { relation: 'child', worktree: 'new', name, ...spawnFields, task: text } };
+  return { ...answer, spawnAgent: { relation, worktree: 'new', name, ...spawnFields, task: text } };
 }
 
 function modelMatchesLatestOrLive(actual, requested) {
@@ -1289,7 +1311,7 @@ async function main(argv) {
   const [command, ...args] = argv;
   const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'personal-roles'];
   flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue',
-    'project', 'title', 'lead', 'open-target', 'open-model', 'resume');
+    'project', 'title', 'lead', 'open-target', 'open-model', 'orchestrator-id', 'resume');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };
@@ -1315,7 +1337,7 @@ async function main(argv) {
       console.log(JSON.stringify(await prepareAgentLaunch(options)));
       break;
     case 'stage': {
-      const stage = { ...options, openTarget: options['open-target'], openModel: options['open-model'] };
+      const stage = { ...options, openTarget: options['open-target'], openModel: options['open-model'], orchestratorId: options['orchestrator-id'] };
       if (stage.resume && !stage.log) throw new Error('stage --resume: укажите в --log журнал начатого этапа');
       console.log(JSON.stringify(stage.log ? await runStage(stage) : stageSession(stage)));
       break;

@@ -8,11 +8,11 @@ passing `git diff --check`. Decoded bytes were compared with the approved handof
 fixtures. The zero-hash comment intentionally probes serialization;
 tests substitute the actual fingerprint to exercise record validation.
 
-`project/`, `legacy/` and `issue-only/` are synthetic complete snapshot examples
+`project/` and `legacy/` are synthetic complete snapshot examples
 for U1 and its U2 consumer. Each includes a test-only `config.json` with a cutoff.
 Run `node scripts/idea-gate.mjs check --mode approved --snapshot
 scripts/fixtures/idea-gate/NAME --config scripts/fixtures/idea-gate/NAME/config.json`:
-the respective codes are `pass`, `legacy-before-cutoff`, `issue-only`.
+the respective codes are `pass` and `legacy-before-cutoff`.
 Project examples keep Unknowns only in the comment snapshot. `approval.json`
 contains metadata; its `bodySha256` binds the exact bytes in `approval.md` to a
 comment from the complete project comment list. The API receives those metadata
