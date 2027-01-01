@@ -310,7 +310,7 @@ export function hostKind(_role, budget = processBudget()) {
   const inWorker = inside(workerDir, cwd);
   const hasSessionEnv = !chat && Boolean(
     process.env.MONO_WORKBENCH_CLIENT ||
-    claudeSessionEnv(process.env, { confirmedClaude: owner?.client === 'claude' }) ||
+    process.env.CLAUDE_SESSION_ID ||
     process.env.ANTIGRAVITY_AGENT ||
     process.env.ANTIGRAVITY_CONVERSATION_ID,
   );
@@ -321,6 +321,9 @@ export function hostKind(_role, budget = processBudget()) {
   if (process.env.CLAUDE_DESKTOP || process.env.ELECTRON_RUN_AS_NODE) return 'desktop';
   if (process.env.TERM_PROGRAM || process.env.TMUX || process.env.SSH_TTY) return 'cli';
   if (chat) return 'legacy';
+  if (claudeSessionEnv(process.env, { confirmedClaude: owner?.client === 'claude' }) && (inWorker || isWorkbenchWorkspace(cwd, readies()))) {
+    return 'workbench';
+  }
   const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
   if (findSessionInDir(configDir, cwd)) return 'workbench';
   if (process.env.CLAUDE_CONFIG_DIR && isWorkbenchWorkspace(cwd, readies()) && isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR, readies())) {

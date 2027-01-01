@@ -2349,7 +2349,7 @@ A worker and its code reviewer of one family are allowed; the launch result, its
 
 Model identifiers are passed directly to the selected host without Mono-side
 model allowlists or pre-launch login refusals (`scripts/login-preflight.mjs`);
-short Claude names (`opus`, `sonnet`, `haiku`, `fable`) are passed as is to Claude and rejected uniformly across all roles on Antigravity (existing pinned attempts keep working on their recorded pins) and Codex. If the
+short Claude names (`opus`, `sonnet`, `haiku`, `fable`) are passed as is to Claude and rejected uniformly across all roles at launch and in `settings-show.mjs` on Antigravity (`project-config.mjs --check` catches review roles; existing pinned attempts keep working on their recorded pins) and Codex. If the
 installed host refuses an unknown model at runtime, the worker's death records
 `cause=model` (for example Claude Code's `[claude-code:unrecognized_model]`
 stderr line or provider 404 / `not_found_error`), the next attempt does not

@@ -649,6 +649,46 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
     ['ps denied for Codex with CLAUDECODE=1 and CLAUDE_CODE_SESSION_ID in worker folder without Claude session file', chain([]), { ...thread, CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: session, CLAUDE_CONFIG_DIR: '' }, ['legacy', null], otherWorkerDir],
   ]) assert.deepEqual(read(stub, extra, cwd), expected, name);
 
+  // MONO-1471: Claude with CLAUDE_CODE_SESSION_ID in terminal, tmux, ssh, desktop, and Workbench across worker, registered, and outside folders.
+  const fReg = fixture(t, 'claude', 'handoff', 'work', false, 'demo', undefined, { outside: true });
+  delete fReg.env.CLAUDE_SESSION_ID;
+  const regSessionsDir = path.join(fReg.env.CLAUDE_CONFIG_DIR, 'sessions');
+  for (const entry of fs.readdirSync(regSessionsDir)) fs.unlinkSync(path.join(regSessionsDir, entry));
+  const regWorkerDir = path.join(fReg.env.HOME, '.linear/local-coding-worker/other-worktree');
+  const regOutside = path.join(fReg.env.HOME, 'elsewhere');
+  fs.mkdirSync(regWorkerDir, { recursive: true });
+  fs.mkdirSync(regOutside, { recursive: true });
+  const regStub = chainStub(fReg.env.HOME, ['/bin/zsh']);
+  const readReg = (extra, cwd) => {
+    const out = spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import { hostKind, workbenchClient } from ${JSON.stringify(hostModule)}; console.log(JSON.stringify([hostKind(), workbenchClient()]));`],
+    {
+      cwd,
+      env: {
+        ...fReg.env,
+        TERM_PROGRAM: '', TMUX: '', SSH_TTY: '', CLAUDE_DESKTOP: '', ELECTRON_RUN_AS_NODE: '',
+        CLAUDE_CONFIG_DIR: '', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: session,
+        ...extra,
+        NODE_OPTIONS: '--import=' + pathToFileURL(regStub).href,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+  for (const [label, extra, expectedByDir] of [
+    ['Claude with CLAUDE_CODE_SESSION_ID in terminal', { TERM_PROGRAM: 'ghostty' }, [['cli', 'claude'], ['cli', 'claude'], ['cli', 'claude']]],
+    ['Claude with CLAUDE_CODE_SESSION_ID in tmux', { TMUX: '/tmp/tmux-1000/default,1,0' }, [['cli', 'claude'], ['cli', 'claude'], ['cli', 'claude']]],
+    ['Claude with CLAUDE_CODE_SESSION_ID in ssh', { SSH_TTY: '/dev/ttys001' }, [['cli', 'claude'], ['cli', 'claude'], ['cli', 'claude']]],
+    ['Claude with CLAUDE_CODE_SESSION_ID in Claude Desktop', { CLAUDE_DESKTOP: '1' }, [['desktop', 'claude'], ['desktop', 'claude'], ['desktop', 'claude']]],
+    ['Claude with CLAUDE_CODE_SESSION_ID in Electron Desktop', { ELECTRON_RUN_AS_NODE: '1' }, [['desktop', 'claude'], ['desktop', 'claude'], ['desktop', 'claude']]],
+    ['Claude with CLAUDE_CODE_SESSION_ID in Workbench without terminal vars', {}, [['workbench', 'claude'], ['workbench', 'claude'], ['legacy', 'claude']]],
+  ]) {
+    for (const [index, [place, dir]] of [['worker folder', regWorkerDir], ['registered folder', fReg.cwd], ['outside', regOutside]].entries()) {
+      assert.deepEqual(readReg(extra, dir), expectedByDir[index], `${label} (${place})`);
+    }
+  }
+
   // An ordinary Codex chat gets the same product as the Workbench one.
   Object.assign(f.env, thread, { CLAUDECODE: '', TERM_PROGRAM: 'ghostty', NODE_OPTIONS: '--import=' + pathToFileURL(chain([cli, '/bin/zsh'])).href });
   assert.equal(f.run([wb, 'host']).stdout.trim(), 'cli');
