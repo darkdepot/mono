@@ -22,7 +22,7 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 - Добавлен тонкий POSIX-скрипт запуска `bin/mono` с кэшированием по версии, проверкой SHA-256 и поддержкой локальной сборки (MONO-1473)
 
 <!-- fragment: MONO-1474 sha256:54b38d0893336066fd9813eef6d70568f24f4b5cc3bf3c5b96717b7dcc72dcd1 -->
-- Added native `mono docs-check` implementation in Blood with unit tests and Node parity suite (MONO-1474)
+- Перенесена проверка `docs-check` в нативный бинарник Mono на Blood с юнит-тестами и паритетными тестами против скрипта Node.js (MONO-1474)
 
 <!-- fragment: MONO-1475 sha256:47d1f716499694ff2a2f3d84a75d1e6b0eb8582e100dcc444fd7c76295969602 -->
 - Перенесены проверки `read-budget` и `validate-plugin` в нативный бинарник Mono на Blood с побайтным паритетом против скриптов Node.js, юнит-тестами и паритетными тестами (MONO-1475).

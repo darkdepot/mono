@@ -80,7 +80,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
     правила `skills/deploy/SKILL.md`: после `ship-pr.mjs body` идёт команда
     `deploy.mjs merge --request <файл>` с полями `pr` и `risk`. Живой прогон, сверка экранов и
     снимок дизайна без старой попытки работают по `--root` и `--issue` (`qa.mjs live-run`,
-    `screen-items`, `screen-check`, `design-snapshot.mjs`).
+    `qa.mjs screen-items`, `qa.mjs screen-check`, `qa.mjs design-snapshot`).
 - **Инициатива перенесена в «Идею»:** отдельной команды и скилла инициативы больше нет
   (`skills/initiative/` удалён). Большая цель на несколько этапов начинается, согласуется с датой
   остановки, пересматривается после каждого этапа и закрывается прямо в «Идее» (`mono:idea`).
@@ -127,11 +127,18 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
     (`no-risk`).
   - **Старые записи исполнителей и настройки:** `workers.json` и `dispatch/<KEY>-aN/pins.json`
     читаются `v0.110.0` штатно (`recordedRisk` и `testerMode` сохраняют `risky` и `gate`). При
-    оставшемся `pendingSpawn` и постороннем процессе-зомби `v0.110.0` снова возвращает
-    `unverified-process` вместо пропуска (`verified-absent` в `0.111.0`). Для составного имени
-    `opus-x-low` в Antigravity `v0.110.0/scripts/settings-show.mjs` снова показывает ошибку
-    `модель другой семьи, выбран Antigravity`. Повторный `codex-entry.mjs install` из `v0.110.0`
-    поверх `1.3.1` штатно возвращает точку входа к `1.3.0` (`outcome: "updated"`, код `0`).
+    оставшемся `pendingSpawn` `v0.110.0` снова возвращает `unverified-process` вместо пропуска
+    (`verified-absent` в `0.111.0`), если посторонний процесс успел завершиться или стать зомби во
+    время проверки (уже существующий зомби в таблице процессов `v0.110.0` пропускает). Для составного
+    имени `opus-x-low` в Antigravity `v0.110.0/scripts/settings-show.mjs` снова показывает ошибку
+    `модель другой семьи, выбран Antigravity`. После отката командой из копии `v0.111.0` точка входа
+    Codex остаётся новой (`1.3.1`). Работе на `v0.110.0` это не мешает, потому что она читает
+    активный выпуск из `~/.mono/releases/current.json`. Чтобы вернуть точку входа к `1.3.0`,
+    выполните из копии тега `v0.110.0` (или из его папки
+    `~/.mono/releases/8a5b1b042afacdedd361e7a1b89ef8870041ab52`):
+    `node scripts/codex-entry.mjs install` (для другого профиля добавьте
+    `--codex-home "$CODEX_HOME"`). Команда штатно обновит точку входа до `1.3.0`
+    (`outcome: "updated"`, код `0`).
 
 ## Обновление до 0.110.0
 
