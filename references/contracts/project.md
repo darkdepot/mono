@@ -80,11 +80,12 @@ In Idea, structure the body in five second-level sections: `Что`, `Зачем
 approved body unchanged). Agent questions, when present, stay outside the
 description and snapshot in the approval comment (`**До начала работы выясню:** …`).
 Exception: a deferred stage Project (a future initiative stage or legacy
-unstarted map Project К2+) created under `mono:idea` stays in Idea before its
-own Idea stage with no Brief and a one-to-two-line body describing its value and
-order (or legacy initiative link, item number and «Зависит от» line). Legacy
-Projects with three sections (`Что`, `Зачем`, `Образ результата`) and snapshot
-`Неизвестные` remain valid without rewriting.
+unstarted map Project К2+) or a named-idea card created for a permanent theme
+under `mono:idea` stays in Idea before its own Idea stage with no Brief and a
+one-to-two-line body describing its value (and stage order, or legacy initiative
+link, item number and «Зависит от» line). Legacy Projects with three sections
+(`Что`, `Зачем`, `Образ результата`) and snapshot `Неизвестные` remain valid
+without rewriting.
 
 ## PC-006 — No workflow dashboard
 
@@ -135,9 +136,10 @@ five sections, when replacing an existing body (including replacing a deferred
 map Project's two-line body), or for a newly created recognized map item;
 otherwise a short package or an unreplaced map item without separate shaping
 omits the Brief (`skills/orchestrator/references/stages.md`, `references/brief.md`).
-A deferred map Project (PC-005) stays without a Brief until its own Idea stage or
-body replacement; the first map Project (К1) created with its approved Idea body
-under one-consent Initiative approval includes a Brief when rich context exists.
+A deferred stage Project or permanent-theme card (PC-005) stays without a Brief
+until its own Idea stage or body replacement; the first map Project (К1) created
+with its approved Idea body under one-consent Initiative approval includes a
+Brief when rich context exists.
 Before replacing any body, archive the replaced text in the Brief’s «Выбранная
 рамка и что отбросили» (legacy Briefs keep «Отброшено» without rewriting; map
 lookups check both sections) with source and reason, verbatim except harsh
@@ -213,11 +215,13 @@ to the strict `mono-idea` record. Initiative autopilot exceptions (PC-001,
 the first stage (or legacy К1) under Initiative approval covering the bet,
 stages, and leader, the owner approved the shown bet and stages together and the
 five sections of the first stage are unpacked from that shown meaning without
-adding unseen scope; (2) for a subsequent stage (or legacy К2+) under an
-orchestrator-led Initiative whose bet still holds, the orchestrator writes the
-narrowest five-section description from the stage line and prior stage facts and
-records `mono-idea: approved` citing the Initiative approval link and confirming
-facts without attributing unstated words or decisions to the owner. Through an
+adding unseen scope; (2) for a subsequent stage under an orchestrator-led Initiative whose bet still
+holds (for a legacy «К1, К2…» map: when its approval recorded transition
+conditions satisfied by prior stage facts; without recorded conditions, the next
+stage starts with the owner's word), the orchestrator writes the narrowest
+five-section description from the stage line and prior stage facts and records
+`mono-idea: approved` citing the Initiative approval link and confirming facts
+without attributing unstated words or decisions to the owner. Through an
 orchestrator, the exact Idea description is shown verbatim as its final message,
 and the shown text, question and verbatim owner reply are relayed to the stage. A
 `stale` or `legacy-migrate` Idea record stops autonomous start until the owner

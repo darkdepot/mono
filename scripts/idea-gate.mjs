@@ -1439,12 +1439,18 @@ function checkInitiativeDump(root) {
         typeof initiative.status !== 'string' || !initiative.status ||
         (!isNewInit && typeof rawInit?.status !== 'string')) fail('bad-record');
     const approval = latestApproval(readCommentDump(root, { entityType: 'Initiative', entityId: initiativeId }), 'mono-initiative: approved',
-      ['initiative', 'brief-sha256', 'decision', 'decision-sha256', 'by']);
+      ['initiative', 'by'], ['brief-sha256', 'decision', 'decision-sha256']);
     if (!approval) return { ok: false, code: 'no-record', initiativeId };
     const a = approval.fields;
-    if (a.by !== 'owner' || a.initiative !== initiativeId || !uuid(a.decision) ||
-        !/^[a-f0-9]{64}$/.test(a['brief-sha256']) || !/^[a-f0-9]{64}$/.test(a['decision-sha256']) ||
+    if (a.by !== 'owner' || a.initiative !== initiativeId ||
         !approval.record.content.split(/\r?\n/)[0].trim().startsWith('mono-initiative: approved ')) fail('bad-record');
+    const hashFields = ['brief-sha256', 'decision', 'decision-sha256'];
+    const presentHashFields = hashFields.filter(key => Object.hasOwn(a, key));
+    if (presentHashFields.length === 0) {
+      return { ok: true, code: 'pass', initiativeId, recordId: approval.comment.id };
+    }
+    if (presentHashFields.length !== hashFields.length || !uuid(a.decision) ||
+        !/^[a-f0-9]{64}$/.test(a['brief-sha256']) || !/^[a-f0-9]{64}$/.test(a['decision-sha256'])) fail('bad-record');
     const raw = readJson(path.join(root, 'decision.json'));
     const documents = Array.isArray(raw?.documents) ? raw.documents
       : Array.isArray(raw?.entities) ? raw.entities.filter(d => entityTypeOf(d) === 'Document')
@@ -1539,9 +1545,9 @@ function approvalMain(command, argv) {
       ...(error.detail ? { detail: error.detail } : {}),
       [command === 'initiative' ? 'initiativeId' : 'projectId']: null };
   }
-  const reasons = { 'no-record': `нет записи mono-${command}; нужен этап ${command === 'initiative' ? 'Инициатива' : command === 'design' ? 'Design' : 'Tech Evaluation'}`,
-    'stale-brief': 'описание инициативы изменилось; нужен новый показ и согласие владельца',
-    'stale-decision': 'решение инициативы изменилось; нужен новый показ и согласие владельца',
+  const reasons = { 'no-record': `нет записи mono-${command}; нужен этап ${command === 'initiative' ? '«Идея»' : command === 'design' ? 'Design' : 'Tech Evaluation'}`,
+    'stale-brief': 'описание инициативы изменилось с момента прежней записи; нужно ли новое согласие, решает «Апдейт инициативы»',
+    'stale-decision': 'решение инициативы изменилось с момента прежней записи; нужно ли новое согласие, решает «Апдейт инициативы»',
     'stale-prd': 'PRD изменился; нужна новая запись этапа', 'stale-spec': 'тело Tech Spec изменилось; нужен Tech Evaluation',
     'stale-images': result.detail + '. Нужен Design', 'stale-design': 'запись дизайна сменилась; нужен Tech Evaluation',
     'stale': 'описание идеи изменилось; нужно новое утверждение в Idea',

@@ -763,7 +763,7 @@ function validateArtifactContractParity() {
       prefix: "PC",
       contractPath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "a9bc4462d1ee5d3864e7ecd9f622517fd305c32585bb58a303e707ee8942fd8e",
+      contractFingerprint: "21082954ba6bb794f01627f7743012e40d502aa2df2d5645fcbe21cc008661f6",
       contractConsumers: [
         "skills/idea/SKILL.md",
         "skills/handoff/SKILL.md",
