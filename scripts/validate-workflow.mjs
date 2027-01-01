@@ -769,7 +769,7 @@ function validateArtifactContractParity() {
       prefix: "IS",
       contractPath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "6eac7c1252ab2e458cb0b0024f6b67525af86da70ff8f143e879541ed5084fd8",
+      contractFingerprint: "185ec903d8a8ae3f4a65818655bc446988f371a111fb7dae2e18ac21bf0b2fb0",
       contractConsumers: ["skills/handoff/SKILL.md"],
     },
   };
@@ -2422,18 +2422,10 @@ const REQUIRED_HEADINGS = [
   ["templates/prd.md","Допущения"],
   ["templates/prd.md","Открытые вопросы"],
   ["templates/prd.md","Связи"],
-  ["templates/issue.md","Прочитать сначала"],
-  ["templates/issue.md","Готовность агента"],
-  ["templates/issue.md","Зависимости"],
-  ["templates/issue.md","Ключевые контракты"],
-  ["templates/issue.md","Текущее поведение"],
-  ["templates/issue.md","Желаемое поведение"],
-  ["templates/issue.md","Шаги воспроизведения"],
-  ["templates/issue.md","Ревью-гейт"],
-  ["templates/issue.md","Снимок контекста"],
-  ["templates/issue.md","Как проверить"],
-  ["templates/issue.md","Критерии приемки"],
-  ["templates/issue.md","Что не входит"],
+  ["templates/issue.md","Зачем и что изменится"],
+  ["templates/issue.md","Что делаем"],
+  ["templates/issue.md","Готово, когда"],
+  ["templates/issue.md","Не входит"],
   ["templates/project.md","Что"],
   ["templates/project.md","Зачем"],
   ["templates/project.md","Образ результата"],
@@ -2674,6 +2666,10 @@ const MACHINE_TOKENS = new Set([
   "scripts/wave-cost.mjs",
   ".agents/mono.config.json",
   ".orchestrator/",
+  "Риск:",
+  "tiny|standard|deep|risky",
+  "Зависимости:",
+  ">>> **Для агента**",
   "Допустимые вердикты ревью:",
   "Доказательство правки/скорости:",
   "Доказательство правки/скорости: <не требуется или исходный симптом/база + доказательство правки + проверка регрессии/пробел>",
@@ -2900,6 +2896,18 @@ function validateDocumentSkeleton() {
   for (const [file, token] of STRING_PINS) assertIncludes(file, token);
   for (const [file, heading] of REQUIRED_HEADINGS) {
     if (!read(file).split("\n").some((line) => /^#{1,6}\s+/.test(line) && line.replace(/^#{1,6}\s+/, "").trim() === heading)) fail(`${file}: missing required heading ${heading}`);
+  }
+  // MONO-1499: check risk, size, dependencies and folded agent block inside the first markdown block of templates/issue.md.
+  const issueFence = /^```markdown\r?\n([\s\S]*?)^```[ \t]*$/m.exec(read("templates/issue.md"))?.[1] ?? "";
+  if (!issueFence) fail("templates/issue.md: missing markdown template block");
+  else {
+    for (const token of ["Риск:", "tiny|standard|deep|risky", "Размер:", "Зависимости:", ">>> **Для агента**"]) {
+      if (requireMachineToken(token) && !issueFence.includes(token))
+        fail(`templates/issue.md: markdown template block missing ${token}`);
+    }
+    const foldStart = issueFence.indexOf(">>> **Для агента**");
+    const hasClose = foldStart >= 0 && issueFence.slice(foldStart).split(/\r?\n/).some((line) => line.trim() === ">>>");
+    if (!hasClose) fail("templates/issue.md: markdown template block missing closing >>>");
   }
   // MONO-481: the screen check section names the pin and the host result it waits for.
   const screenSection = documentSection(read("skills/orchestrator/references/delivery.md"), "Сверка экранов до ревью");
@@ -3287,6 +3295,8 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     negative("arbitrary sentence pin", () => change("scripts/validate-workflow.mjs", (text) => text.replace(
       "\n    validateDocumentSkeleton();", '\n    assertIncludes("README.md", "This arbitrary sentence must never become a pin.");\n    validateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
     negative("contract edited without fingerprint refresh", () => change("references/contracts/issue.md", (text) => text + "\nFixture edit.\n"), "fingerprint");
+    negative("issue template risk line and closing agent fold removed", () => change("templates/issue.md", (text) => text
+      .replace(/^Риск:[^\n]*\n/m, "").replace(/\n>>>\n```/m, "\n```")), "markdown template block missing");
     negative("forbidden template heading", () => change("templates/project.md", (text) => text.replace(
       "# Что\n", "# Lifecycle\n\n# Что\n")), "forbidden workflow heading Lifecycle");
     negative("report field removed", () => change("references/worker-contract.md", (text) => text.replace(
