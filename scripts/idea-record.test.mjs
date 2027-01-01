@@ -1340,11 +1340,19 @@ test('MONO-1469: link angle brackets pass freshness without changing fingerprint
     ['link-title-swallowed', '[x](https://a.test/a "help")', '[x](<https://a.test/a "help">)', 'stale'],
     ['bare-closing-bracket', 'literal ](foo)', 'literal ](<foo>)', 'stale'],
     ['indented-4-space-code', '    [x](https://a.test/a)', '    [x](<https://a.test/a>)', 'stale'],
+    ['blockquote-link', '> [x](https://a.test/a)', '> [x](<https://a.test/a>)', 'stale'],
+    ['blockquote-link-rev', '> [x](<https://a.test/a>)', '> [x](https://a.test/a)', 'stale'],
     ['blockquote-4-space-code', '>     [x](https://a.test/a)', '>     [x](<https://a.test/a>)', 'stale'],
+    ['blockquote-tilde-fence', '> ~~~\n> [x](https://a.test/a)\n> ~~~', '> ~~~\n> [x](<https://a.test/a>)\n> ~~~', 'stale'],
     ['nested-in-angled-url', '[doc](<https://a.test/path/[x](v2)>)', '[doc](<https://a.test/path/[x](<v2>)>)', 'stale'],
     ['nested-in-bare-url', '[doc](https://a.test/path/[x](v2))', '[doc](https://a.test/path/[x](<v2>))', 'stale'],
     ['nested-http-in-url', '[doc](<https://a.test/path/[x](https://b.test)>)', '[doc](<https://a.test/path/[x](<https://b.test>)>)', 'stale'],
+    ['pipe-in-url', '[doc](https://a.test/path/|[x](https://a.test/a))', '[doc](https://a.test/path/|[x](<https://a.test/a>))', 'stale'],
+    ['pipe-in-url-rev', '[doc](https://a.test/path/|[x](<https://a.test/a>))', '[doc](https://a.test/path/|[x](https://a.test/a))', 'stale'],
     ['escaped-brackets-to-link', '\\[x\\](https://a.test/a)', '[x](<https://a.test/a>)', 'stale'],
+    ['link-to-escaped-brackets', '[x](<https://a.test/a>)', '\\[x\\](https://a.test/a)', 'stale'],
+    ['escaped-angle-to-link', '\\[x\\](<https://a.test/a>)', '[x](https://a.test/a)', 'stale'],
+    ['link-to-escaped-angle', '[x](https://a.test/a)', '\\[x\\](<https://a.test/a>)', 'stale'],
   ]) {
     const mk = line => `## Что\n\n${line}\n\n## Зачем\n\nПричина.\n\n## Образ результата\n\nИтог.\n`;
     const snap = mk(origLine), fp = ideaFingerprint(snap, 'ru');
