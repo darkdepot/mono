@@ -1419,7 +1419,7 @@ test("MONO-1485 R1: P1 #8 dead group:null marker is safely cleaned while live gr
   // 2. A live process's group: null marker is NOT touched by openHostRun (same or other process) or recoverHostRun (other live process).
   const nextId = `release-verify:${"c".repeat(40)}:next`;
   assert.throws(() => openHostRun(releaseEvidence, nextId, pinsA), err => err.code === "EHOSTRUN", "live group:null run must stay busy");
-  const { processStart } = await import("./runtime.mjs");
+  const { processStart, processStartEpoch } = await import("./runtime.mjs");
   const otherOwner = childProcess.spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
   t.after(() => { try { process.kill(-otherOwner.pid, "SIGKILL"); } catch {} });
   await new Promise(resolve => otherOwner.once("spawn", resolve));
@@ -1428,8 +1428,15 @@ test("MONO-1485 R1: P1 #8 dead group:null marker is safely cleaned while live gr
     otherStart = processStart(otherOwner.pid);
     if (!otherStart) await new Promise(resolve => setTimeout(resolve, 20));
   }
+  const otherEpoch = processStartEpoch(otherOwner.pid);
   const savedLive = JSON.parse(fs.readFileSync(liveMarker, "utf8"));
-  fs.writeFileSync(liveMarker, JSON.stringify({ ...savedLive, ownerPid: otherOwner.pid, ownerProcStart: otherStart }));
+  const { ownerProcStartEpoch: _oldEpoch, ...savedBase } = savedLive;
+  fs.writeFileSync(liveMarker, JSON.stringify({
+    ...savedBase,
+    ownerPid: otherOwner.pid,
+    ownerProcStart: otherStart,
+    ...(Number.isFinite(otherEpoch) ? { ownerProcStartEpoch: otherEpoch } : {}),
+  }));
   assert.throws(() => openHostRun(releaseEvidence, nextId, pinsA), err => err.code === "EHOSTRUN", "another live process group:null run must stay busy");
   await assert.rejects(() => recoverHostRun(releaseEvidence, liveId, pinsB), err => err.code === "EHOSTRUN", "recoverHostRun must not clobber another live process group:null run");
   assert.equal(fs.existsSync(liveMarker), true);
