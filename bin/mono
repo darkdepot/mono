@@ -126,15 +126,16 @@ find_blood() {
 }
 
 native_list_files() {
-  (cd "$pack_root/native" && find . \( -name '.blood' -o -name 'target' -o -name '.git' \) -prune -o \
-    -type f \( -name 'workspace.blood' -o -name 'package.lock' -o -name '*.blood' -o -name '*.c' -o -name '*.h' \) "$@" -print)
+  (cd -- "$1" && find . \( -name '.blood' -o -name 'target' -o -name '.git' \) -prune -o \
+    -type f \( -name 'workspace.blood' -o -name 'package.lock' -o -name '*.blood' -o -name '*.c' -o -name '*.h' \) -print)
 }
 
 native_fingerprint() {
-  fp_raw="$(native_list_files)" || return 1
+  fp_root="$1"
+  fp_raw="$(native_list_files "$fp_root")" || return 1
   fp_files="$(printf '%s\n' "$fp_raw" | LC_ALL=C sort)" || return 1
   fp_body="$(
-    cd "$pack_root/native" || exit 1
+    cd -- "$fp_root" || exit 1
     printf 'platform=%s\n' "$platform"
     while IFS= read -r rel_file; do
       [ -n "$rel_file" ] || continue
@@ -145,6 +146,19 @@ $fp_files
 EOF
   )" || return 1
   printf '%s\n' "$fp_body" | sha256_of
+}
+
+copy_native_sources() {
+  cp_src="$1"; cp_dst="$2"
+  cp_files="$(native_list_files "$cp_src")" || return 1
+  while IFS= read -r rel_file; do
+    [ -n "$rel_file" ] || continue
+    rel_dir="$(dirname -- "$rel_file")"
+    mkdir -p -- "$cp_dst/$rel_dir" || return 1
+    cp -- "$cp_src/$rel_file" "$cp_dst/$rel_file" || return 1
+  done <<EOF
+$cp_files
+EOF
 }
 
 read_version() {
@@ -190,7 +204,7 @@ extract_expected_sha256() {
         if (count == 1) found = h; else if (found != h) conflict = 1
       }
     }
-    END { if (bad || conflict || count == 0) exit 1; print found }
+    END { if (bad) exit 2; if (conflict) exit 3; if (count == 0) exit 4; print found }
   ' "$1"
 }
 
@@ -198,19 +212,18 @@ download_file() {
   dl_url="$1"; dl_dest="$2"; dl_strict="$3"
   if command -v curl >/dev/null 2>&1; then
     if [ "$dl_strict" = "1" ]; then
-      run_interruptible curl -fsSL --connect-timeout 30 --proto '=https' --proto-redir '=https' -o "$dl_dest" -- "$dl_url"
+      run_interruptible curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 30 --proto '=https' --proto-redir '=https' -o "$dl_dest" -- "$dl_url"
     else
-      run_interruptible curl -fsSL --connect-timeout 30 -o "$dl_dest" -- "$dl_url"
+      run_interruptible curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 30 -o "$dl_dest" -- "$dl_url"
     fi
   elif command -v wget >/dev/null 2>&1; then
+    wget_help="$(wget --help 2>&1 || :)"
+    set -- -q --timeout=30
+    case "$wget_help" in *--tries*) set -- "$@" --tries=1 ;; esac
     if [ "$dl_strict" = "1" ]; then
-      case "$(wget --help 2>&1 || :)" in
-        *--https-only*) run_interruptible wget -q --timeout=30 --https-only -O "$dl_dest" -- "$dl_url" ;;
-        *) run_interruptible wget -q --timeout=30 -O "$dl_dest" -- "$dl_url" ;;
-      esac
-    else
-      run_interruptible wget -q --timeout=30 -O "$dl_dest" -- "$dl_url"
+      case "$wget_help" in *--https-only*) set -- "$@" --https-only ;; esac
     fi
+    run_interruptible wget "$@" -O "$dl_dest" -- "$dl_url"
   else
     fail "neither curl nor wget found in PATH"
   fi
@@ -225,24 +238,27 @@ if [ "${MONO_RELEASE_ONLY:-0}" != "1" ] && [ -f "$pack_root/native/workspace.blo
     if [ -n "${XDG_CACHE_HOME:-}" ]; then dev_cache_base="$XDG_CACHE_HOME"
     elif [ -n "${HOME:-}" ]; then dev_cache_base="$HOME/.cache"
     else fail "HOME or XDG_CACHE_HOME must be set for local build cache"; fi
-    dev_hash="$(native_fingerprint)" || fail "failed to hash native/ sources"
+    dev_hash="$(native_fingerprint "$pack_root/native")" || fail "failed to hash native/ sources"
     is_sha256 "$dev_hash" || fail "invalid native/ fingerprint"
-    dev_dir="$dev_cache_base/mono/dev/$dev_hash"; dev_bin="$dev_dir/mono"
+    dev_root="$dev_cache_base/mono/dev"
+    dev_bin="$dev_root/$dev_hash/mono"
     [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
-    mkdir -p -- "$dev_dir" || fail "cannot create dev cache directory: $dev_dir"
-    make_work_dir "$dev_dir"
-    build_mark="$work_dir/.mark"
-    : > "$build_mark" || fail "cannot create build marker: $build_mark"
+    mkdir -p -- "$dev_root" || fail "cannot create dev cache directory: $dev_root"
+    dev_root="$(cd -P -- "$dev_root" && pwd -P)"
+    make_work_dir "$dev_root"
+    snap_dir="$work_dir/src"
+    mkdir -- "$snap_dir" || fail "cannot create source snapshot directory"
+    copy_native_sources "$pack_root/native" "$snap_dir" || fail "failed to snapshot native/ sources"
+    snap_hash="$(native_fingerprint "$snap_dir")" || fail "failed to hash native/ snapshot"
+    is_sha256 "$snap_hash" || fail "invalid native/ snapshot fingerprint"
+    dev_dir="$dev_root/$snap_hash"; dev_bin="$dev_dir/mono"
+    [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
     tmp_bin="$work_dir/mono"
-    (cd "$pack_root/native" && exec "$blood_bin" build --release --opt 3 -o "$tmp_bin" mono_cli.main >&2) &
+    (cd -- "$snap_dir" && exec "$blood_bin" build --release --opt 3 -o "$tmp_bin" mono_cli.main >&2) &
     child_pid=$!; if wait "$child_pid"; then build_rc=0; else build_rc=$?; fi; child_pid=""
     [ "$build_rc" -eq 0 ] || fail "local blood build failed (exit $build_rc)"
     [ -s "$tmp_bin" ] || fail "local blood build produced an empty binary"
-    dev_hash_after="$(native_fingerprint)" || fail "failed to re-hash native/ sources"
-    newer_files="$(native_list_files -newer "$build_mark")" || fail "failed to check native/ source mtimes"
-    if [ "$dev_hash_after" != "$dev_hash" ] || [ -n "$newer_files" ]; then
-      fail "native/ sources changed during build; please retry"
-    fi
+    mkdir -p -- "$dev_dir" || fail "cannot create dev cache directory: $dev_dir"
     chmod 0755 "$tmp_bin" && mv -f -- "$tmp_bin" "$dev_bin" || fail "cannot install built binary into cache"
     exec_target "$dev_bin" "$@"
   fi
@@ -273,8 +289,14 @@ tmp_sums="$work_dir/SHA256SUMS.txt"
 download_file "$base_url/v$version/SHA256SUMS.txt" "$tmp_sums" "$strict_https" || fail "failed to download SHA256SUMS.txt"
 [ -s "$tmp_sums" ] || fail "downloaded SHA256SUMS.txt is empty"
 
-expected_sha="$(extract_expected_sha256 "$tmp_sums" "$asset_name")" || fail "valid SHA-256 entry for $asset_name not found in SHA256SUMS.txt"
-is_sha256 "$expected_sha" || fail "invalid SHA-256 format for $asset_name"
+if expected_sha="$(extract_expected_sha256 "$tmp_sums" "$asset_name")"; then sha_rc=0; else sha_rc=$?; fi
+case "$sha_rc" in
+  0) ;;
+  2) fail "malformed SHA-256 entry for $asset_name in SHA256SUMS.txt" ;;
+  3) fail "conflicting SHA-256 entries for $asset_name in SHA256SUMS.txt" ;;
+  *) fail "SHA-256 entry for $asset_name not found in SHA256SUMS.txt" ;;
+esac
+is_sha256 "$expected_sha" || fail "malformed SHA-256 entry for $asset_name in SHA256SUMS.txt"
 
 tmp_bin="$work_dir/$asset_name"
 download_file "$base_url/v$version/$asset_name" "$tmp_bin" "$strict_https" || fail "failed to download $asset_name"

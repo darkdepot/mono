@@ -33,7 +33,7 @@ function findTool(name) {
 function createMinimalPath(baseDir, overrides = {}) {
   const binDir = path.join(baseDir, "min-bin");
   fs.mkdirSync(binDir, { recursive: true });
-  const tools = ["sh", "uname", "tr", "awk", "curl", "shasum", "sha256sum", "date", "mv", "chmod", "mkdir", "rm", "dirname", "readlink", "find", "sort", "cat", "sleep", "printf"];
+  const tools = ["sh", "uname", "tr", "awk", "curl", "shasum", "sha256sum", "date", "cp", "mv", "chmod", "mkdir", "rm", "dirname", "readlink", "find", "sort", "cat", "sleep", "printf"];
   for (const tool of tools) {
     if (Object.hasOwn(overrides, tool)) continue;
     const resolved = findTool(tool);
@@ -154,7 +154,16 @@ test("bin/mono syntax, permissions, no node/bash/python/locks, default HTTPS fla
   const args = fs.readFileSync(path.join(fx.homeDir, "curl.log"), "utf8");
   assert.match(args, /--proto\n=https/);
   assert.match(args, /--proto-redir\n=https/);
+  assert.match(args, /--speed-limit\n1\n--speed-time\n30/);
+  assert.doesNotMatch(args, /--max-time/);
   assert.match(args, new RegExp(`https://github\\.com/darkdepot/mono/releases/download/v${fx.version.replaceAll(".", "\\.")}/SHA256SUMS\\.txt`));
+
+  // Explicit MONO_RELEASE_BASE_URL also passes stall speed-limit without --max-time
+  const resCustom = await runAsync(fx.launcher, ["check"], { env: fx.env({ MONO_RELEASE_BASE_URL: "http://127.0.0.1:9" }) });
+  assert.notEqual(resCustom.status, 0);
+  const customArgs = fs.readFileSync(path.join(fx.homeDir, "curl.log"), "utf8");
+  assert.match(customArgs, /--speed-limit\n1\n--speed-time\n30/);
+  assert.doesNotMatch(customArgs, /--max-time/);
 });
 
 test("MONO_BIN priority (even with native/ + blood), exact args, stdin, exit code, and fail-fast", async (t) => {
@@ -258,15 +267,16 @@ test("rejects unverified, mismatched, conflicting, truncated, empty, and unwrita
   const payload = Buffer.from(fakeBinary("evil", 0, { markerFile: sentinel }));
   const goodSum = sha256(payload);
   const cases = [
-    { name: "hash-mismatch", sums: `${"a".repeat(64)}  ${asset}\n`, bin: payload },
-    { name: "missing-entry", sums: `${goodSum}  other-asset\n`, bin: payload },
-    { name: "regex-dot-spoof", sums: `${goodSum}  ${asset.replace(".", "x")}\n`, bin: payload },
-    { name: "suffix-spoof", sums: `${goodSum}  ${asset}.sig\n`, bin: payload },
-    { name: "conflicting-sums", sums: `${goodSum}  ${asset}\n${"b".repeat(64)}  ${asset}\n`, bin: payload },
-    { name: "short-hash", sums: `${goodSum.slice(0, 63)}  ${asset}\n`, bin: payload },
-    { name: "long-hash", sums: `${goodSum}0  ${asset}\n`, bin: payload },
-    { name: "empty-sums", sums: "", bin: payload },
-    { name: "empty-binary", sums: `${sha256(Buffer.alloc(0))}  ${asset}\n`, bin: Buffer.alloc(0) },
+    { name: "hash-mismatch", sums: `${"a".repeat(64)}  ${asset}\n`, bin: payload, errRe: /SHA-256 mismatch/i },
+    { name: "missing-entry", sums: `${goodSum}  other-asset\n`, bin: payload, errRe: /not found in SHA256SUMS\.txt/i },
+    { name: "regex-dot-spoof", sums: `${goodSum}  ${asset.replace(".", "x")}\n`, bin: payload, errRe: /not found in SHA256SUMS\.txt/i },
+    { name: "suffix-spoof", sums: `${goodSum}  ${asset}.sig\n`, bin: payload, errRe: /not found in SHA256SUMS\.txt/i },
+    { name: "conflicting-sums", sums: `${goodSum}  ${asset}\n${"b".repeat(64)}  ${asset}\n`, bin: payload, errRe: /conflicting SHA-256/i },
+    { name: "short-hash", sums: `${goodSum.slice(0, 63)}  ${asset}\n`, bin: payload, errRe: /malformed SHA-256/i },
+    { name: "long-hash", sums: `${goodSum}0  ${asset}\n`, bin: payload, errRe: /malformed SHA-256/i },
+    { name: "non-hex-hash", sums: `${"g".repeat(64)}  ${asset}\n`, bin: payload, errRe: /malformed SHA-256/i },
+    { name: "empty-sums", sums: "", bin: payload, errRe: /SHA256SUMS\.txt is empty/i },
+    { name: "empty-binary", sums: `${sha256(Buffer.alloc(0))}  ${asset}\n`, bin: Buffer.alloc(0), errRe: /downloaded binary is empty/i },
     { name: "truncated-download", sums: `${goodSum}  ${asset}\n`, truncate: true },
   ];
   let active = cases[0];
@@ -282,6 +292,7 @@ test("rejects unverified, mismatched, conflicting, truncated, empty, and unwrita
     const caseHome = path.join(fx.tmp, `case-${c.name}`);
     const res = await runAsync(fx.launcher, [], { env: fx.env({ MONO_HOME: caseHome, MONO_RELEASE_BASE_URL: srv.url }) });
     assert.notEqual(res.status, 0, `${c.name} must fail`);
+    if (c.errRe) assert.match(res.stderr, c.errRe, `${c.name} stderr: ${res.stderr}`);
     assert.equal(fs.existsSync(sentinel), false, `${c.name} must never execute`);
     const dir = path.join(caseHome, "bin", fx.version);
     assert.deepEqual(fs.existsSync(dir) ? fs.readdirSync(dir) : [], [], `${c.name} must leave cache clean`);
@@ -446,35 +457,63 @@ test("unreadable native/ file or directory (find error) aborts local build befor
   assert.equal(fs.existsSync(path.join(fxDir.xdgCache, "mono", "dev")), false);
 });
 
-test("source mutated or edited-and-reverted during local build is rejected and never cached", async (t) => {
+test("snapshot build isolates live edits (cp -p revert and permanent edit) and supports spaces/leading dash", async (t) => {
   const bloodStub = `#!/bin/sh
 set -eu
 out=""
 while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
-target="$(cat "$HOME/mutate-file")"
-sleep 0.05
-if [ -f "$HOME/revert-back" ]; then
-  orig="$(cat "$target")"
-  printf 'fn main() { /* transient */ }\\n' > "$target"
-  printf '%s\\n' "$orig" > "$target"
-else
-  printf 'fn main() { /* mutated */ }\\n' > "$target"
+printf 'build\\n' >> "$HOME/builds.log"
+if [ -f "$HOME/mutate-file" ]; then
+  target="$(cat "$HOME/mutate-file")"
+  if [ -f "$HOME/revert-bak" ]; then
+    printf 'fn main() { /* poisoned */ }\\n' > "$target"
+    cp -p "$(cat "$HOME/revert-bak")" "$target"
+  else
+    printf 'fn main() { /* v2 */ }\\n' > "$target"
+  fi
+  rm -f "$HOME/mutate-file"
 fi
-printf '#!/bin/sh\\nexit 0\\n' > "$out"
+ver="$(cat mono_cli/main.blood)"
+printf '#!/bin/sh\\nprintf "src=%%s\\\\n" "%s"\\n' "$ver" > "$out"
 chmod 0755 "$out"
 `;
-  for (const revert of [true, false]) {
-    const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
-    fs.writeFileSync(path.join(fx.homeDir, "mutate-file"), path.join(fx.packDir, "native", "mono_cli", "main.blood"));
-    if (revert) fs.writeFileSync(path.join(fx.homeDir, "revert-back"), "1");
-    const res = await runAsync(fx.launcher, [], { env: fx.env() });
-    assert.notEqual(res.status, 0, `mid-build change (revert=${revert}) must fail`);
-    assert.match(res.stderr, /changed during build/i);
-    const devRoot = path.join(fx.xdgCache, "mono", "dev");
-    for (const h of fs.existsSync(devRoot) ? fs.readdirSync(devRoot) : []) {
-      assert.deepEqual(fs.readdirSync(path.join(devRoot, h)), [], `dev cache must stay clean (revert=${revert})`);
-    }
-  }
+  // Case A: live source mutated and restored with original mtime (cp -p) during build; also include space and leading '-' paths
+  const fxRev = createEnv(t, { withSpaces: true, withNative: true, overrides: { blood: bloodStub } });
+  const dashDir = path.join(fxRev.packDir, "native", "-sub dir");
+  fs.mkdirSync(dashDir, { recursive: true });
+  fs.writeFileSync(path.join(dashDir, "-extra.blood"), "// ok\n");
+  const liveSrcA = path.join(fxRev.packDir, "native", "mono_cli", "main.blood");
+  const bakFile = path.join(fxRev.tmp, "main.blood.bak");
+  spawnSync("/bin/cp", ["-p", liveSrcA, bakFile], { timeout: 5000 });
+  fs.writeFileSync(path.join(fxRev.homeDir, "mutate-file"), liveSrcA);
+  fs.writeFileSync(path.join(fxRev.homeDir, "revert-bak"), bakFile);
+  const a1 = await runAsync(fxRev.launcher, [], { env: fxRev.env() });
+  assert.equal(a1.status, 0, a1.stderr);
+  assert.equal(a1.stdout, "src=fn main() {}\n");
+  const a2 = await runAsync(fxRev.launcher, [], { env: fxRev.env() });
+  assert.equal(a2.status, 0, a2.stderr);
+  assert.equal(a2.stdout, "src=fn main() {}\n");
+  const devRootA = path.join(fxRev.xdgCache, "mono", "dev");
+  const entriesA = fs.readdirSync(devRootA);
+  assert.equal(entriesA.length, 1);
+  assert.deepEqual(fs.readdirSync(path.join(devRootA, entriesA[0])), ["mono"]);
+  assert.equal(fs.readFileSync(path.join(fxRev.homeDir, "builds.log"), "utf8").trim().split("\n").length, 1);
+
+  // Case B: live source edited permanently during build -> run 1 builds start version, run 2 rebuilds new version
+  const fxPerm = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const liveSrcB = path.join(fxPerm.packDir, "native", "mono_cli", "main.blood");
+  fs.writeFileSync(path.join(fxPerm.homeDir, "mutate-file"), liveSrcB);
+  const b1 = await runAsync(fxPerm.launcher, [], { env: fxPerm.env() });
+  assert.equal(b1.status, 0, b1.stderr);
+  assert.equal(b1.stdout, "src=fn main() {}\n");
+  const b2 = await runAsync(fxPerm.launcher, [], { env: fxPerm.env() });
+  assert.equal(b2.status, 0, b2.stderr);
+  assert.equal(b2.stdout, "src=fn main() { /* v2 */ }\n");
+  const devRootB = path.join(fxPerm.xdgCache, "mono", "dev");
+  const entriesB = fs.readdirSync(devRootB);
+  assert.equal(entriesB.length, 2);
+  for (const h of entriesB) assert.deepEqual(fs.readdirSync(path.join(devRootB, h)), ["mono"]);
+  assert.equal(fs.readFileSync(path.join(fxPerm.homeDir, "builds.log"), "utf8").trim().split("\n").length, 2);
 });
 
 test("relative PATH entry for blood works after cd native", async (t) => {
