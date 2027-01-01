@@ -46,7 +46,7 @@ test "validate-plugin rejects invalid semver, broken manifests, root plugin.json
         write_mem("/pack/.claude-plugin/plugin.json", "{broken")?
         write_mem("/pack/.codex-plugin/plugin.json", "{\"name\":\"other\",\"version\":\"nope\",\"skills\":[\"./absent/\"]}")?
         write_mem("/pack/plugin.json", "{}")?
-        write_mem("/pack/skills/fixture/SKILL.md", "Read references/../../outside.md and scripts/absent.mjs")?
+        write_mem("/pack/skills/fixture/SKILL.md", "Read references/../../outside.md, Яreferences/cyrillic-adjacent.md and scripts/absent.mjs")?
         write_mem("/outside.md", "outside")?
 
         assert dispatch(["validate-plugin", "--root", "/pack"]) == 1u8
@@ -58,6 +58,7 @@ test "validate-plugin rejects invalid semver, broken manifests, root plugin.json
         assert err.contains(".codex-plugin/plugin.json: skills must resolve to the pack skills directory")
         assert err.contains("root plugin.json is forbidden")
         assert err.contains("skills/fixture/SKILL.md: missing pack file references/../../outside.md")
+        assert err.contains("skills/fixture/SKILL.md: missing pack file references/cyrillic-adjacent.md")
         assert err.contains("skills/fixture/SKILL.md: missing pack file scripts/absent.mjs")
     }
 }

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { DELIVERY_SKILLS, DEPLOY_READ_BUDGET_MAX_BYTES, READ_BUDGET_MAX_BYTES } from './read-budget.mjs';
 import { checkPlugin } from './validate-plugin.mjs';
 
+// System OS/JSON parser error texts (e.g. ENOENT, JSON.parse) are host-specific; parity compares exit code, stream, our prefix, and target path.
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const READ_BUDGET_SCRIPT = path.join(REPO_ROOT, 'scripts/read-budget.mjs');
 const VALIDATE_PLUGIN_SCRIPT = path.join(REPO_ROOT, 'scripts/validate-plugin.mjs');
@@ -61,7 +62,7 @@ function assertReadBudgetParity(args, root = REPO_ROOT) {
 test('native read-budget ceilings stay synchronized with scripts/read-budget.mjs', () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, 'native/mono_cli/read_budget.blood'), 'utf8');
   const parseConst = (name) => {
-    const m = src.match(new RegExp(`pub const ${name}: u64 = ([0-9_]+)u64`));
+    const m = src.match(new RegExp(`pub\\s+const\\s+${name}\\s*:\\s*u64\\s*=\\s*([0-9_]+)u64`));
     assert.ok(m, `missing ${name} constant in native/mono_cli/read_budget.blood`);
     return Number(m[1].replaceAll('_', ''));
   };
@@ -83,7 +84,7 @@ test('read-budget and validate-plugin match Node byte-for-byte on the current re
   assert.equal(binVp.stderr, nodeVp.stderr);
 });
 
-test('read-budget parity on ceiling boundaries, ledger.md, missing inputs, symlink escape, and bad args', (t) => {
+test('read-budget parity on ceiling boundaries, ledger.md, missing inputs, symlink escape, and errors', (t) => {
   if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rb-parity-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -96,7 +97,6 @@ test('read-budget parity on ceiling boundaries, ledger.md, missing inputs, symli
   const skillBytes = DELIVERY_SKILLS.reduce((n, s) => n + fs.statSync(path.join(pack, `skills/${s}/SKILL.md`)).size, 0);
   const deploySkillBytes = fs.statSync(path.join(pack, 'skills/deploy/SKILL.md')).size;
 
-  // Exact ceiling (PASS) then ceiling + 1 (WARNING) for both delivery and deploy ceilings
   write(pack, 'AGENTS.md', 'a'.repeat(READ_BUDGET_MAX_BYTES - skillBytes));
   write(pack, 'references/deploy-pad.md', 'd'.repeat(DEPLOY_READ_BUDGET_MAX_BYTES - deploySkillBytes));
   assertReadBudgetParity(['--advisory'], pack);
@@ -117,9 +117,37 @@ test('read-budget parity on ceiling boundaries, ledger.md, missing inputs, symli
   assertReadBudgetParity(['--mandatory'], pack);
   assertReadBudgetParity(['--skill', 'deploy', '--mandatory', '--json'], pack);
   for (const bad of [['--skill', 'INVALID'], ['--root'], ['--unknown']]) assertReadBudgetParity(bad, pack);
+
+  // Missing deploy skill must preserve primary stdout report before reporting deploy error with exit 1
+  fs.unlinkSync(path.join(pack, 'skills/deploy/SKILL.md'));
+  for (const args of [['--advisory'], ['--json']]) {
+    const nodeRes = run(process.execPath, [READ_BUDGET_SCRIPT, '--root', pack, ...args]);
+    const binRes = run(nativeEnv.bin, ['read-budget', '--root', pack, ...args]);
+    assert.equal(binRes.status, 1);
+    assert.equal(nodeRes.status, 1);
+    assert.equal(binRes.stdout, nodeRes.stdout, `primary report stdout mismatch for ${args.join(' ')}`);
+    assert.ok(binRes.stdout.length > 0, `primary report lost for ${args.join(' ')}`);
+    assert.match(binRes.stderr, /^Read budget: .*skills\/deploy\/SKILL\.md/m);
+    assert.match(nodeRes.stderr, /^Read budget: .*skills\/deploy\/SKILL\.md/m);
+  }
+
+  // Missing skill and missing --root (host error text differs; check exit, stream, prefix, target path)
+  for (const [args, root, target] of [
+    [['--skill', 'absent'], pack, 'skills/absent/SKILL.md'],
+    [['--advisory'], path.join(dir, 'no-such-root'), 'no-such-root'],
+  ]) {
+    const nodeRes = run(process.execPath, [READ_BUDGET_SCRIPT, '--root', root, ...args]);
+    const binRes = run(nativeEnv.bin, ['read-budget', '--root', root, ...args]);
+    assert.equal(binRes.status, 1);
+    assert.equal(nodeRes.status, 1);
+    assert.equal(binRes.stdout, '');
+    assert.equal(nodeRes.stdout, '');
+    assert.ok(binRes.stderr.startsWith('Read budget: ') && binRes.stderr.includes(target), binRes.stderr);
+    assert.ok(nodeRes.stderr.startsWith('Read budget: ') && nodeRes.stderr.includes(target), nodeRes.stderr);
+  }
 });
 
-test('validate-plugin parity on manifests, decoupled semver, root plugin.json, local vs <корень>/ paths', (t) => {
+test('validate-plugin parity on manifests, decoupled semver, root plugin.json, local vs <корень>/ paths, and errors', (t) => {
   if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-vp-parity-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -152,7 +180,27 @@ test('validate-plugin parity on manifests, decoupled semver, root plugin.json, l
   write(pack, 'VERSION', 'bad-semver\n');
   write(pack, '.claude-plugin/plugin.json', JSON.stringify({ name: 'other', version: 'nope', skills: './absent/' }));
   write(pack, 'plugin.json', '{}');
-  write(pack, 'skills/fixture/SKILL.md', 'Read references/../../outside.md and scripts/absent.mjs');
+  write(pack, 'skills/fixture/SKILL.md', 'Read references/../../outside.md, Яreferences/cyrillic-adjacent.md and scripts/absent.mjs');
   write(dir, 'outside.md', 'outside');
   checkBoth();
+
+  // Broken plugin.json and missing --root (host parser/OS wording differs; check exit, stream, prefix, file)
+  write(pack, 'VERSION', '0.32.0\n');
+  fs.unlinkSync(path.join(pack, 'plugin.json'));
+  fs.rmSync(path.join(pack, 'skills/fixture'), { recursive: true, force: true });
+  write(pack, '.claude-plugin/plugin.json', '{broken');
+  const brokenNode = checkPlugin(pack);
+  const brokenBin = run(nativeEnv.bin, ['validate-plugin', '--root', pack]);
+  assert.equal(brokenNode.length, 1);
+  assert.equal(brokenBin.status, 1);
+  assert.equal(brokenBin.stdout, '');
+  assert.ok(brokenNode[0].startsWith('.claude-plugin/plugin.json: '));
+  assert.ok(brokenBin.stderr.startsWith('.claude-plugin/plugin.json: '), brokenBin.stderr);
+
+  const missingRoot = path.join(dir, 'no-such-root');
+  assert.throws(() => checkPlugin(missingRoot), /VERSION/);
+  const missingBin = run(nativeEnv.bin, ['validate-plugin', '--root', missingRoot]);
+  assert.equal(missingBin.status, 1);
+  assert.equal(missingBin.stdout, '');
+  assert.ok(missingBin.stderr.startsWith('validate-plugin: ') && missingBin.stderr.includes('VERSION'), missingBin.stderr);
 });

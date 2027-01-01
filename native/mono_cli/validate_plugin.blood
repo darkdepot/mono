@@ -6,6 +6,7 @@ priv const RUSSIAN_STAGES: [str; 15] = [
     "ship", "qa", "deploy", "orchestrator", "review",
 ]
 priv const SEMVER_PATTERN: str = "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
+priv const PLUGIN_PATH_PATTERN: str = "(?<![A-Za-z0-9_/.-])((?:<(?:корень|pack-root)>/)?(?:skills|references|templates|scripts|evals)/[A-Za-z0-9_./-]+\\.(?:md|mjs|json))(?![A-Za-z0-9_.-])"
 pub const KORE_PREFIX: str = "<корень>/"
 pub const PACK_ROOT_PREFIX: str = "<pack-root>/"
 
@@ -27,18 +28,6 @@ pub fn resolve_lexical(base: str, rel: str) -> str { std.path.normalize(std.path
 pub fn resolve_abs_input(raw: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if raw.starts_with("/") { return std.path.normalize(raw) }
     std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, raw))
-}
-
-pub fn is_ascii_alnum(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-}
-
-pub fn is_ascii_word(b: u8) -> bool { is_ascii_alnum(b) || b == 95u8 }
-
-pub fn match_bytes_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
-    if pos + needle.len() > hay.len() { return false }
-    for i in 0u64..needle.len() { if hay[pos + i] != needle[i] { return false } }
-    true
 }
 
 pub fn skill_prefix_of(file: str) -> Option<str> {
@@ -70,46 +59,17 @@ pub fn resolve_skill_path(root: str, file: str, named: str) -> str needs { std.s
     resolve_lexical(root, named)
 }
 
-pub fn extract_plugin_paths(text: str) -> Vec<str> {
-    let bytes: [u8] = text
-    let n = bytes.len()
-    let kb: [u8] = KORE_PREFIX
-    let pb: [u8] = PACK_ROOT_PREFIX
-    let dirs: [str; 5] = ["skills/", "references/", "templates/", "scripts/", "evals/"]
-    let exts: [str; 3] = [".md", ".mjs", ".json"]
+pub fn extract_plugin_paths(text: str, matcher: regex.PcreMatcher) -> Vec<str> fails { regex.MatchLimitExceeded } {
+    let hay: [u8] = text
+    let sc = matcher.scratch()
     let seen = Set.new<str>()
     let out: Vec<str> = []
-    let pos: u64 = 0u64
-    while pos < n {
-        if pos > 0u64 && (is_ascii_word(bytes[pos - 1u64]) || bytes[pos - 1u64] == 47u8 || bytes[pos - 1u64] == 46u8 || bytes[pos - 1u64] == 45u8) {
-            pos = pos + 1u64; continue
-        }
-        let after = if match_bytes_at(bytes, pos, kb) { pos + kb.len() } else if match_bytes_at(bytes, pos, pb) { pos + pb.len() } else { pos }
-        let body_start: Option<u64> = .None
-        for i in 0u64..5u64 {
-            let db: [u8] = dirs[i]
-            if match_bytes_at(bytes, after, db) { body_start = .Some(after + db.len()); break }
-        }
-        let .Some(bs) = body_start else { pos = pos + 1u64; continue }
-        let end = bs
-        while end < n && (is_ascii_word(bytes[end]) || bytes[end] == 46u8 || bytes[end] == 47u8 || bytes[end] == 45u8) { end = end + 1u64 }
-        let found: Option<u64> = .None
-        let cand = end
-        while cand > bs + 3u64 {
-            if cand == n || !(is_ascii_word(bytes[cand]) || bytes[cand] == 46u8 || bytes[cand] == 45u8) {
-                let ext_ok = for ei in 0u64..3u64 {
-                    let eb: [u8] = exts[ei]
-                    if cand > bs + eb.len() && match_bytes_at(bytes, cand - eb.len(), eb) { break true }
-                } else { false }
-                if ext_ok { found = .Some(cand); break }
-            }
-            cand = cand - 1u64
-        }
-        if found is .Some(hi) {
-            let item = text[pos..hi].clone()
-            if seen.insert(item.clone()) { out.push(move item) }
-            pos = hi
-        } else { pos = pos + 1u64 }
+    let at: u64 = 0u64
+    while at <= hay.len() {
+        let .Some(span) = matcher.try_find_at_scratch(hay, at, mut sc)? else { break }
+        let item = text[span.lo..span.hi].clone()
+        if seen.insert(item.clone()) { out.push(move item) }
+        at = if span.hi > span.lo { span.hi } else { span.hi + 1u64 }
     }
     out
 }
@@ -158,9 +118,10 @@ priv fn check_manifest(root: str, skills_dir: str, file: str, semver: regex.Matc
     if !skills_ok { failures.push("$file: skills must resolve to the pack skills directory") }
 }
 
-pub fn check_plugin(root_in: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, regex.Refused } {
+pub fn check_plugin(root_in: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, regex.Refused, regex.MatchLimitExceeded } {
     let root = resolve_abs_input(root_in)?
     let semver = regex.Matcher.compile(SEMVER_PATTERN, regex.CompileOptions {})?
+    let path_re = regex.compile_pcre(PLUGIN_PATH_PATTERN)?
     let failures: Vec<str> = []
     let version = std.sys.Fs.read_text(std.path.join(root, "VERSION"))?.trim()
     if !regex.is_match(semver, version) { failures.push("VERSION: invalid semver ($version)") }
@@ -173,7 +134,7 @@ pub fn check_plugin(root_in: str) -> Vec<str> needs { std.sys.Fs } fails { std.s
         if entry.kind != std.sys.FileKind.Dir { continue }
         let file = "skills/${entry.name}/SKILL.md"
         let text = std.sys.Fs.read_text(std.path.join(root, file))?
-        for named in extract_plugin_paths(text) {
+        for named in extract_plugin_paths(text, path_re)? {
             let resolved = resolve_skill_path(root, file, named)
             let is_file = match fs_stat_follow(resolved) { .Some(st) => st.kind == std.sys.FileKind.File, .None => false }
             if !resolved.starts_with(root_prefix) || !is_file { failures.push("$file: missing pack file $named") }
@@ -195,6 +156,7 @@ pub fn run_validate_plugin(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("validate-plugin: ${kind.message()}: $path"); return 1u8 },
         std.Malformed { .. } => { std.sys.Stdio.eprintln("validate-plugin: invalid UTF-8"); return 1u8 },
         regex.Refused { .. } => { std.sys.Stdio.eprintln("validate-plugin: regex compile error"); return 1u8 },
+        regex.MatchLimitExceeded { .. } => { std.sys.Stdio.eprintln("validate-plugin: regex match limit exceeded"); return 1u8 },
     }
     if !failures.is_empty() { std.sys.Stdio.eprintln(std.text.join(failures, "\n")); return 1u8 }
     write_out_text("Plugin manifests and skill paths verified.\n")
