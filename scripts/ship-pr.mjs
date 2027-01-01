@@ -296,10 +296,10 @@ const checkIsFailed = check => check.__typename === 'StatusContext'
 
 const isBlockingCheck = (check, snapshot, policy = {}, requiredSet = new Set()) => {
   const name = checkName(check);
+  if (isBotCheck(check, snapshot, policy)) return false;
   if (requiredSet.has(name)) return true;
   if (greptileAppCheck(check) || ignoresGreptileCheck(name, snapshot, policy)) return false;
   if (requiredSet.size) return false;
-  if (isBotCheck(check, snapshot, policy)) return false;
   if ((policy.nonBlockingChecks ?? []).some(item => item?.name === name)) return false;
   return true;
 };
@@ -318,7 +318,7 @@ export function requiredReadyState({ snapshot, head, policy = {}, ciCheck }) {
     else if (!checkIsPassing(check)) failed.add(name);
   }
   for (const name of required) {
-    const matches = onHead.filter(check => checkName(check) === name);
+    const matches = onHead.filter(check => checkName(check) === name && !isBotCheck(check, snapshot, policy));
     if (!matches.length) { deferred.add(name); continue; }
     if (matches.some(checkIsFailed)) { failed.add(name); continue; }
     if (matches.some(checkIsPending)) { pending.add(name); continue; }

@@ -253,6 +253,11 @@ function solelyGreptile(name, snapshot) {
   return matching.length > 0 && matching.every(greptileAppCheck);
 }
 
+function hasNonGreptileCheckOnHead(name, snapshot) {
+  return latestChecksForHead(snapshot.checks ?? [], snapshot.head)
+    .some(check => checkName(check) === name && !greptileAppCheck(check));
+}
+
 export function requiredShipChecks(snapshot, policy = {}) {
   return [...new Set([...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])])];
 }
@@ -261,8 +266,10 @@ export function isBotCheck(checkOrName, snapshot, policy = {}) {
   const required = requiredShipChecks(snapshot, policy);
   if (checkOrName && typeof checkOrName === "object") {
     const name = checkName(checkOrName);
+    if (greptileAppCheck(checkOrName)) {
+      return !required.includes(name) || hasNonGreptileCheckOnHead(name, snapshot);
+    }
     if (required.includes(name)) return false;
-    if (greptileAppCheck(checkOrName)) return true;
     return [...(policy.botChecks ?? []), ...BOTS.recognized].includes(name);
   }
   if (required.includes(checkOrName)) return false;
@@ -296,7 +303,7 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
   const headNames = new Set(onHead.map(checkName));
   const required = requiredShipChecks(s, policy);
   const isExcludedBot = (check, name) =>
-    !required.includes(name) && (greptileAppCheck(check) || ignoresGreptileCheck(name, s, policy) || isBotCheck(check, s, policy));
+    isBotCheck(check, s, policy) || (!required.includes(name) && ignoresGreptileCheck(name, s, policy));
   let pendingReason = onHead.length || !required.length ? null : "checks not created on head";
   if (!s.checks.length) pendingReason = "checks not created on head";
   const pending = reason => { pendingReason ??= reason; };
@@ -328,7 +335,7 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
     if (pass) successful.add(name);
   }
   for (const name of required) {
-    const present = onHead.some(c => checkName(c) === name);
+    const present = onHead.some(c => checkName(c) === name && !isExcludedBot(c, name));
     if (!present || pendingChecks.has(name)) {
       const ciPending = [...pendingChecks].some(check => !isBotCheck(check, s, policy));
       pending(!present && onHead.length > 0 && !ciPending

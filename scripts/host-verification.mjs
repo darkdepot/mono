@@ -354,7 +354,7 @@ function reconcileEvidenceSnapshot(evidenceRoot, snapshot = {}) {
   return touched.length ? `evidence changed during host verification: ${touched.join("; ")}` : null;
 }
 
-function hostRunMarkerState(state, rows) {
+function hostRunMarkerState(state, rows, { allowOwnPid = false } = {}) {
   if (!state || typeof state !== "object" || Array.isArray(state)) return "unconfirmed";
   if (state.group !== null && state.group !== undefined) {
     return hostGroupState(rows, state.group, {
@@ -363,6 +363,7 @@ function hostRunMarkerState(state, rows) {
     });
   }
   if (Number.isSafeInteger(state.ownerPid) && state.ownerPid > 1) {
+    if (allowOwnPid && state.ownerPid === process.pid) return "stopped";
     const owner = rows.find(row => row.pid === state.ownerPid && !row.state.startsWith("Z"));
     if (!owner) return "stopped";
     if (state.ownerProcStart || Number.isFinite(state.ownerProcStartEpoch)) {
@@ -439,7 +440,7 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
     if (failure) throw new Error(`host verification group of ${collectionId} not confirmed stopped: ${failure}`);
   } else {
     let disposition = "unconfirmed";
-    try { disposition = hostRunMarkerState(state, processTable({ commands: false })); } catch {}
+    try { disposition = hostRunMarkerState(state, processTable({ commands: false }), { allowOwnPid: true }); } catch {}
     if (disposition !== "stopped") {
       throw new HostRunBusy(`host verification ${collectionId} is still starting or owner status unconfirmed`);
     }

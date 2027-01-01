@@ -1416,16 +1416,27 @@ test("MONO-1485 R1: P1 #8 dead group:null marker is safely cleaned while live gr
   assert.equal(fs.existsSync(deadCheckout), false, "dead group:null checkout must be removed");
   assert.equal(fs.existsSync(liveMarker), true);
 
-  // 2. A live process's group: null marker is NOT touched by openHostRun or recoverHostRun.
+  // 2. A live process's group: null marker is NOT touched by openHostRun (same or other process) or recoverHostRun (other live process).
   const nextId = `release-verify:${"c".repeat(40)}:next`;
   assert.throws(() => openHostRun(releaseEvidence, nextId, pinsA), err => err.code === "EHOSTRUN", "live group:null run must stay busy");
-  await assert.rejects(() => recoverHostRun(releaseEvidence, liveId, pinsB), err => err.code === "EHOSTRUN", "recoverHostRun must not clobber live group:null run");
+  const { processStart } = await import("./runtime.mjs");
+  const otherOwner = childProcess.spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-otherOwner.pid, "SIGKILL"); } catch {} });
+  await new Promise(resolve => otherOwner.once("spawn", resolve));
+  let otherStart = null;
+  for (let i = 0; i < 100 && !otherStart; i++) {
+    otherStart = processStart(otherOwner.pid);
+    if (!otherStart) await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const savedLive = JSON.parse(fs.readFileSync(liveMarker, "utf8"));
+  fs.writeFileSync(liveMarker, JSON.stringify({ ...savedLive, ownerPid: otherOwner.pid, ownerProcStart: otherStart }));
+  assert.throws(() => openHostRun(releaseEvidence, nextId, pinsA), err => err.code === "EHOSTRUN", "another live process group:null run must stay busy");
+  await assert.rejects(() => recoverHostRun(releaseEvidence, liveId, pinsB), err => err.code === "EHOSTRUN", "recoverHostRun must not clobber another live process group:null run");
   assert.equal(fs.existsSync(liveMarker), true);
 
   // 3. A marker whose ownerPid belongs to a dead child process IS safely settled.
   const deadOwner = spawnSync(process.execPath, ["-e", "process.exit(0)"], { encoding: "utf8" });
   const deadPid = deadOwner.pid;
-  const savedLive = JSON.parse(fs.readFileSync(liveMarker, "utf8"));
   fs.writeFileSync(liveMarker, JSON.stringify({ ...savedLive, ownerPid: deadPid }));
   const openedAfterDeadOwner = openHostRun(releaseEvidence, nextId, pinsA);
   assert.equal(fs.existsSync(liveMarker), false, "dead ownerPid group:null marker must be settled");
