@@ -6161,6 +6161,14 @@ test('MONO-1484: upgrade over live old watcher, no watcher, and live old worker 
     );
     subT.after(() => bystanderImport.stop({ signal: 'SIGKILL' }));
 
+    const bystanderStdin = await spawnManagedChild(
+      process.execPath,
+      ['-', '--watcher', '/old/scripts/watch-workers.mjs', '--root', f.root],
+      { stdio: ['pipe', 'ignore', 'ignore'] },
+    );
+    bystanderStdin.child.stdin.end('setInterval(() => {}, 1000);\n');
+    subT.after(() => bystanderStdin.stop({ signal: 'SIGKILL' }));
+
     const stubScript = path.join(f.tmp, 'old-pack/scripts/watch-workers.mjs');
     fs.mkdirSync(path.dirname(stubScript), { recursive: true });
     fs.writeFileSync(stubScript, `
@@ -6185,7 +6193,7 @@ test('MONO-1484: upgrade over live old watcher, no watcher, and live old worker 
       try { return JSON.parse(fs.readFileSync(file, 'utf8')).pid === flaggedWatcher.pid; } catch { return false; }
     }, { child: flaggedWatcher.child, timeoutMs: 10_000 });
 
-    const trackedPids = new Set([bystanderDirect.pid, bystanderImport.pid, flaggedWatcher.pid]);
+    const trackedPids = new Set([bystanderDirect.pid, bystanderImport.pid, bystanderStdin.pid, flaggedWatcher.pid]);
     const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
       processes: () => processTable().filter(row => trackedPids.has(row.pid)),
       readArgv: readSystemArgv,
@@ -6202,6 +6210,7 @@ test('MONO-1484: upgrade over live old watcher, no watcher, and live old worker 
     assert.throws(() => process.kill(flaggedWatcher.pid, 0), { code: 'ESRCH' }, 'flagged watcher must be stopped');
     assert.doesNotThrow(() => process.kill(bystanderDirect.pid, 0), 'direct bystander process must stay alive');
     assert.doesNotThrow(() => process.kill(bystanderImport.pid, 0), '--import bystander process must stay alive');
+    assert.doesNotThrow(() => process.kill(bystanderStdin.pid, 0), 'stdin bystander process must stay alive');
   });
 
   // 5. P1.2: two watchers for the same product root are BOTH stopped regardless of process-table row order.

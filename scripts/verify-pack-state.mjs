@@ -218,6 +218,7 @@ export function watcherScriptIndex(argv, { requireNode = true } = {}) {
   for (let i = 1; i < argv.length; i++) {
     const token = String(argv[i] ?? "");
     if (!token) return -1;
+    if (token === "-") return -1;
     if (token === "--") {
       scriptIdx = i + 1;
       break;
