@@ -620,6 +620,8 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       if (args.report?.includes('://')) {
         need(sameIssueUrl(args.report, binding.workspace, match[1]), 'другое пространство или задача отчёта QA');
       }
+    } else if (args.report?.includes('://') && args.issue) {
+      need(sameIssueUrl(args.report, binding.workspace, args.issue), 'другое пространство или задача отчёта QA');
     }
   } catch (error) { throw diagnostic(role, error, ctx?.bundle.product); }
 }

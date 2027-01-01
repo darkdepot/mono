@@ -7,12 +7,11 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { atomicJson, findMonoStateRoot, isMain, isOwnedCanonicalDir, runtimePackRoot, withLock } from "./runtime.mjs";
 import { currentName } from "./mono-home.mjs";
-import { checkBusy, checkTreeClean, classifyIgnored, cleanAttempt, deleteKnownFolder, listWorktrees, measureTree, readBusySnapshot,
-  readPlainJson, removeTempDir, removeWorktree, runGit, safeTrimTarget } from "./cleanup.mjs";
-import { retireFiles } from "./orchestrator/command-state.mjs";
+import { checkBusy, checkTreeClean, classifyIgnored, cleanAttempt, deleteKnownFolder, dropCodexSessions, listWorktrees, measureTree, readBusySnapshot,
+  readPlainJson, removeTempDir, removeWorktree, reviewSessionsDirectory, runGit, safeTrimTarget } from "./cleanup.mjs";
+import { retireFiles } from "./legacy-workers.mjs";
 import { bindingsDirPath, listStagedReleases, readCurrentRelease, withPointerLock } from "./pack-releases.mjs";
 import { cleanQaWorkspace, finishedWorkspaceIds, WORKSPACE_FILE_RE } from "./qa-workspace.mjs";
-import { dropCodexSessions, reviewSessionsDirectory } from "./review-rounds.mjs";
 
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u, ATTEMPT_RE = /^([A-Z][A-Z0-9]*-\d+)-a([1-9]\d*)$/u, HEX40_RE = /^[0-9a-f]{40}$/u;
 const QA_DEPTH = 5, GITHUB_BATCH = 50, SCOPES = ["task", "project"];

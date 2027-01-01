@@ -179,6 +179,6 @@ test('humanLines blanks machine parts but keeps line numbers', () => {
 
 test('no readiness check and no Ship command reads the hint', () => {
   const root = new URL('..', import.meta.url).pathname;
-  for (const file of ['scripts/ship-pr.mjs', 'scripts/gate.mjs', 'scripts/idea-gate.mjs', 'scripts/resolve-issue-context.mjs', 'scripts/lint-mono-artifacts.mjs', 'scripts/implementation-comment.mjs'])
+  for (const file of ['scripts/ship-pr.mjs', 'scripts/pr-checks.mjs', 'scripts/idea-gate.mjs', 'scripts/resolve-issue-context.mjs', 'scripts/lint-mono-artifacts.mjs'])
     assert.doesNotMatch(fs.readFileSync(path.join(root, file), 'utf8'), /prose-check/, file);
 });

@@ -867,12 +867,11 @@ function kindGate(t, name) {
   const cli = (script, args) => spawnSync(process.execPath, [path.resolve(script), ...args], { encoding: 'utf8' });
   const prepare = () => cli('scripts/orchestrator/qa.mjs', ['prepare', '--root', f.root, '--config', configFile,
     '--issue', f.issue, '--head', f.head, '--ship-report', shipFile]);
-  const status = () => cli('scripts/delivery-state.mjs', ['qa-status', '--root', f.root, '--config', configFile, '--report', shipFile]);
-  return { ...f, expected, cert, save, abs, prepare, status };
+  return { ...f, expected, cert, save, abs, prepare };
 }
 const items = rows => rows.map(row => row.item);
 
-test('MONO-520 pass 5 with kind fails the gate and the lists reach prepare, qa-status and the error', t => {
+test('MONO-520 pass 5 with kind fails the gate and the lists reach prepare and the error', t => {
   const f = kindGate(t, 'pass5-kind');
   const qa = qaDeliveryState(f.input);
   assert.equal(qa.state, 'failed'); assert.match(qa.reason, /task QA failed/);
@@ -883,13 +882,11 @@ test('MONO-520 pass 5 with kind fails the gate and the lists reach prepare, qa-s
     assert.match(error.message, /^QA: failed: task QA failed$/);
     assert.deepEqual(items(error.lists.holding), ['S04']); assert.equal(error.qa.state, 'failed'); return true;
   });
-  for (const run of [f.prepare, f.status]) {
-    const result = run();
-    assert.notEqual(result.status, 0, result.stderr);
-    const printed = JSON.parse(result.stdout);
-    assert.equal(printed.state, 'failed');
-    assert.deepEqual([items(printed.lists.polish), items(printed.lists.holding)], [['L04'], ['S04']]);
-  }
+  const result = f.prepare();
+  assert.notEqual(result.status, 0, result.stderr);
+  const printed = JSON.parse(result.stdout);
+  assert.equal(printed.state, 'failed');
+  assert.deepEqual([items(printed.lists.polish), items(printed.lists.holding)], [['L04'], ['S04']]);
 });
 
 test('MONO-520 AE4 gate: the look stand gap alone passes with a mark, unverified balance and top-up hold', t => {
@@ -998,14 +995,9 @@ test('MONO-521 another key (recipe, expectations) starts the current list from n
 });
 
 test('MONO-1199: a risky task without host QA state says it waits for the tester', t => {
-  const f = fixture(t), configFile = path.join(f.root, 'config.json'), report = path.join(f.root, 'ship.json');
-  fs.writeFileSync(configFile, JSON.stringify(f.config));
-  fs.writeFileSync(report, JSON.stringify({ issue: f.issue, head: f.head, certificate: f.input.shipCertificate }));
-  const status = spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status', '--root', f.root,
-    '--config', configFile, '--report', report], { encoding: 'utf8' });
-  assert.equal(status.status, 2, status.stderr);
-  const { state, reason, waitingOn } = JSON.parse(status.stdout);
-  assert.deepEqual({ state, reason, waitingOn }, { state: 'waiting', reason: 'QA: ждёт проверки тестировщиком', waitingOn: 'other' });
+  const f = fixture(t);
+  const { state, reason } = qaDeliveryState(f.input);
+  assert.deepEqual({ state, reason }, { state: 'waiting', reason: 'QA: ждёт проверки тестировщиком' });
 });
 
 test('MONO-1199: progress step names evidence outside the pass folder at once', t => {
@@ -2374,10 +2366,6 @@ test('MONO-1132 canonical Ship binding without manual certificate passes QA gate
     '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', f.head, '--ship-report', shipFile], { encoding: 'utf8' });
   assert.equal(prepare.status, 0, prepare.stdout + prepare.stderr);
   assert.equal(JSON.parse(prepare.stdout).state, 'passed');
-  const status = spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
-    '--root', f.root, '--config', configFile, '--report', shipFile], { encoding: 'utf8' });
-  assert.equal(status.status, 0, status.stdout + status.stderr);
-  assert.equal(JSON.parse(status.stdout).state, 'passed');
 });
 
 test('MONO-1135 only risky non-release tasks wait before merge; ordinary, release, missing-risk and beforeMerge:false do not; ungatedTester and main-final keep working', t => {
@@ -2397,11 +2385,11 @@ test('MONO-1135 only risky non-release tasks wait before merge; ordinary, releas
     assert.equal(mode(), 'release', risk);
     assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES.release }, risk);
   }
-  // Pack release (pins.release === true) never waits, even with risk: risky and critical.
+  // Recorded risky beats saved pins.release === true (MONO-1485 R1).
   writeJson(pinsFile, { risk: 'risky', critical: 'pack', release: true });
   f.setRisk(f.issue, 'risky', { pins: { file: pinsFile } });
-  assert.equal(mode(), 'release');
-  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES.release });
+  assert.equal(mode(), 'gate');
+  assert.equal(gate().state, 'waiting');
 
   // Risky with unreadable or missing pins file still waits.
   fs.writeFileSync(pinsFile, '{ broken');
@@ -2691,7 +2679,7 @@ test('MONO-1480: risk from orchestrator request gates risky tasks without worker
     encoding: 'utf8',
     env: { ...process.env, MONO_HOST: 'cli' },
   });
-  const otherHead = 'c'.repeat(40);
+  const otherHead = 'c'.repeat(40), stdHead = 'd'.repeat(40), relHead = 'e'.repeat(40), missingHead = 'f'.repeat(40);
   const passed = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', f.head, '--pr', '1', '--risk', 'risky');
   assert.equal(passed.status, 0, passed.stderr);
   assert.equal(JSON.parse(passed.stdout).state, 'passed');
@@ -2699,13 +2687,13 @@ test('MONO-1480: risk from orchestrator request gates risky tasks without worker
   const blocked = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'risky');
   assert.notEqual(blocked.status, 0);
   assert.equal(JSON.parse(blocked.stdout).state, 'waiting');
-  const std = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'standard');
+  const std = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', 'EXAMPLE-2', '--head', stdHead, '--pr', '1', '--risk', 'standard');
   assert.equal(std.status, 0, std.stderr);
   assert.deepEqual(JSON.parse(std.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
-  const rel = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'risky', '--release');
+  const rel = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', 'EXAMPLE-3', '--head', relHead, '--pr', '1', '--risk', 'risky', '--release');
   assert.equal(rel.status, 0, rel.stderr);
   assert.deepEqual(JSON.parse(rel.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
-  const missing = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1');
+  const missing = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', 'EXAMPLE-4', '--head', missingHead, '--pr', '1');
   assert.equal(missing.status, 0, missing.stderr);
   assert.deepEqual(JSON.parse(missing.stdout), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
 });
@@ -2809,13 +2797,12 @@ test('MONO-1480 R1-1: strictest valid risk wins across request, workers.json and
   f.setRisk(f.issue, 'standard', { pins: { file: pinsFile } });
   assert.equal(mode(), 'gate');
 
-  // workers.json has invalid value, pins.json has risky -> invalid skipped, risky wins.
+  // Invalid saved risk on disk throws a clear error instead of silently falling back (MONO-1485 R2 P2 #12).
   f.setRisk(f.issue, 'bogus', { pins: { file: pinsFile } });
-  assert.equal(mode(), 'gate');
+  assert.throws(() => mode(), /invalid .*risk.*bogus/i);
 
-  // workers.json has invalid value, no pins, no request -> behaves like no risk anywhere.
   fs.rmSync(pinsFile);
-  assert.equal(mode(), 'no-risk');
+  assert.throws(() => mode(), /invalid .*risk.*bogus/i);
 });
 
 test('MONO-1480 R1-4 & R1-5: direct screen-check binds saved design, serializes 6 concurrent writers, and protects --outcome with --replace', async t => {
@@ -3032,4 +3019,64 @@ test('MONO-1480 R3-1: 0.110.0 sorted progress key without pr resumes with comple
   f.save();
   const swapped = settlePass({ ...noShip, config: serialConfig, now: at(5) });
   assert.equal(swapped.action, 'waiting', JSON.stringify(swapped));
+});
+
+test('MONO-1485: QA gate closes MONO-1480 findings (false release, missing pins, closed PR swap, hints)', t => {
+  // 1. False release: true cannot strip recorded risk: 'risky'.
+  const f1 = fixture(t);
+  f1.setRisk(f1.issue, 'risky');
+  assert.equal(testerMode(f1.config, { root: f1.root, issue: f1.issue, release: true }), 'gate');
+  const gatePath = path.join(f1.root, 'qa', f1.issue, f1.head, 'gate.json');
+  fs.mkdirSync(path.dirname(gatePath), { recursive: true });
+  fs.writeFileSync(gatePath, JSON.stringify({ issue: f1.issue, head: f1.head, risk: 'risky', release: true }));
+  assert.equal(testerMode(f1.config, { root: f1.root, issue: f1.issue, head: f1.head, release: true }), 'gate');
+
+  // 2. Missing or tampered pinned pins.json (with 64-hex digest) fails closed instead of silently losing risk.
+  const f2 = fixture(t);
+  const pinsFile = path.join(f2.root, 'dispatch', `${f2.issue}-a1`, 'pins.json');
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  fs.writeFileSync(pinsFile, JSON.stringify({ risk: 'risky', release: false }));
+  const badDigest = '0'.repeat(64);
+  f2.setRisk(f2.issue, null, { attempt: 1, pins: { file: pinsFile, digest: badDigest } });
+  assert.throws(() => testerMode(f2.config, { root: f2.root, issue: f2.issue }), /pins\.json/i);
+  fs.rmSync(pinsFile);
+  assert.throws(() => testerMode(f2.config, { root: f2.root, issue: f2.issue }), /pins\.json/i);
+
+  // 3. Closed pass for PR #99 refuses merge of PR #1 on the same head SHA.
+  const f3 = passGate(t);
+  const serialConfig = { ...f3.config, qa: { ...f3.config.qa, earlyStart: false } };
+  delete f3.expected.shipCertificate;
+  f3.expected.pr = 99;
+  f3.save();
+  f3.cert.pass = 1;
+  f3.cert.gateEligible = true;
+  f3.save();
+  assert.equal(startPass({ ...f3.base, config: serialConfig, now: at(1) }).pass, 1);
+  const { shipCertificate: _omitted, ...noShip3 } = f3.base;
+  assert.equal(settlePass({ ...noShip3, config: serialConfig, now: at(2) }).action, 'closed');
+  f3.expected.pr = 1;
+  f3.save();
+  const state3 = qaDeliveryState({ ...noShip3, config: serialConfig, ship: { pr: 1, head: f3.head } });
+  assert.equal(state3.state, 'failed');
+  assert.match(state3.reason, /PR number mismatch.*#99.*#1/);
+
+  // 4a. Open pass without task-report.json returns clean message without raw ENOENT.
+  const f4 = passGate(t);
+  assert.equal(startPass({ ...f4.base, config: f4.config, now: at(1) }).pass, 1);
+  fs.rmSync(path.join(f4.root, 'qa', f4.issue, f4.head, 'task-report.json'));
+  const openState = qaDeliveryState({ ...f4.base, config: f4.config });
+  assert.equal(openState.state, 'waiting');
+  assert.doesNotMatch(openState.reason, /ENOENT/);
+
+  // 4b. Closed pass without qa/state.json names qa.mjs state-write.
+  const f5 = passGate(t);
+  f5.cert.pass = 1;
+  f5.cert.gateEligible = true;
+  f5.save();
+  assert.equal(startPass({ ...f5.base, config: f5.config, now: at(1) }).pass, 1);
+  assert.equal(settlePass({ ...f5.base, config: f5.config, now: at(2) }).action, 'closed');
+  fs.rmSync(path.join(f5.root, 'qa', 'state.json'));
+  const missingState = qaDeliveryState({ ...f5.base, config: f5.config });
+  assert.equal(missingState.state, 'waiting');
+  assert.match(missingState.reason, /qa\.mjs state-write/);
 });

@@ -8,16 +8,24 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { resolveModelRoutes, resolveWorkerRole, attemptModelConfig, digest, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE, WORKER_ROLES, REVIEW_ROUND_ROLES } from './runtime.mjs';
-import { verifyModelPins } from './gate.mjs';
-import { resolveReviewRoles, roleInvocation, roleFailureCause, ENVIRONMENT_CAUSES } from './code-review.mjs';
-import { uncountedReason } from './orchestrator/command-state.mjs';
+import { resolveModelRoutes, resolveWorkerRole, resolveRole, attemptModelConfig, digest, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE, WORKER_ROLES, REVIEW_ROUND_ROLES } from './runtime.mjs';
 import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
 import { activeProfile, attemptPersonalRoles, takesProfile } from './model-profiles.mjs';
 import { selectWorkerAttempt, sessionModel } from './model-routing.mjs';
 import { agentRoute, launchView, prepareAgentLaunch } from './agent-launch.mjs';
 import { ROLE_LABELS, settingsView } from './settings-show.mjs';
 import { modelMismatch } from './login-preflight.mjs';
+
+const resolveReviewRoles = (config, packRoot = OWN) => {
+  const out = {};
+  for (const role of REVIEW_ROUND_ROLES) {
+    const route = resolveRole(role, config, { packRoot });
+    const mismatch = modelMismatch(role, route);
+    if (mismatch) throw new Error(mismatch);
+    out[role] = route;
+  }
+  return out;
+};
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
@@ -56,9 +64,7 @@ function product(root) {
     },
   };
 }
-const verify = (repo, modelRoutes, packRoot, base) => verifyModelPins({ worktree: repo, modelRoutes, packRoot, risk: 'risky', critical: null }, base);
-
-test('С3: an alias launches as the pack model, the pin holds the name, and the attempt keeps it after the pack moves', t => {
+test('С3: an alias launches as the pack model and manual pins stay pinned after the pack moves', t => {
   const root = scratch(t), before = pack(root, 'pack-before');
   const after = pack(root, 'pack-after', settings => {
     settings.models.roles['worker-default'].gpt.model = 'gpt-fixture-next';
@@ -71,16 +77,9 @@ test('С3: an alias launches as the pack model, the pin holds the name, and the 
   assert.equal(pins.roles['worker-default'].model, packModel('worker-default', 'gpt'), 'the pin holds the name, not the alias');
   assert.equal(pins.roles['code-review'].model, packModel('code-review', 'gpt'), 'the reviewer follows its own role');
   assert.equal(pins.configDigest, digest(config), 'configDigest is the main file');
-  // A new attempt under the newer pack follows it; the running attempt verifies against its own pack.
   const next = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: after });
   assert.equal(next.roles['worker-default'].model, 'gpt-fixture-next');
   assert.equal(next.roles['code-review'].model, 'gpt-fixture-review-next');
-  assert.doesNotThrow(() => verify(p.repo, pins, before, base));
-  assert.throws(() => verify(p.repo, pins, after, base), /model route fingerprint mismatch/);
-  // The review round runs the pinned roles, whatever the newer pack would resolve.
-  assert.equal(resolveReviewRoles(config, after, pins.roles)['code-review'].model, packModel('code-review', 'gpt'));
-  // A manual pin stays pinned by the product: the newer pack does not move it,
-  // including a pin that matched the previous pack's default.
   const pinnedGpt = 'gpt-fixture-pinned';
   const named = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: pinnedGpt } } } } });
   assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: after }).roles['worker-default'].model, pinnedGpt);
@@ -89,11 +88,6 @@ test('С3: an alias launches as the pack model, the pin holds the name, and the 
   });
   assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: olderPack }).roles['worker-default'].model, pinnedGpt);
   assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: after }).roles['worker-default'].model, pinnedGpt);
-  // Old pins with the legacy reviewer stay valid across a newer base commit; a missing attempt pack folder refuses with «start a new attempt».
-  const legacy = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: before, legacyReviewer: true });
-  assert.deepEqual(Object.keys(legacy.roles).sort(), ['autoreview', 'worker-default']);
-  assert.doesNotThrow(() => verify(p.repo, legacy, before, named));
-  assert.throws(() => verify(p.repo, pins, path.join(root, 'gone'), base), /pack folder missing: .*; start a new attempt/);
 });
 
 test('the choices file joins routes and pins from the same base; configDigest stays the main file\'s', t => {
@@ -101,32 +95,18 @@ test('the choices file joins routes and pins from the same base; configDigest st
   const main = { models: { roles: { 'worker-default': { model: packModel('worker-default', 'gpt'), effort: 'high' } } } };
   const first = p.commit({ [CONFIG_FILE]: main });
   const early = resolveModelRoutes(p.repo, first, 'worker-default', { packRoot: own });
-  // The pack writes a choice into the choices file (the main file stays byte for byte); the reviewer moves to another model.
   const second = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: REVIEWER } } } } });
   const chosen = resolveModelRoutes(p.repo, second, 'worker-default', { packRoot: own });
   assert.equal(chosen.roles['code-review'].model, REVIEWER);
   assert.equal(chosen.configDigest, early.configDigest, 'producer and verifier bind the main file only');
   assert.equal(chosen.configDigest, attemptModelConfig(p.repo, second).configDigest);
   assert.equal(chosen.choices, true, 'new pins say they were built with the choices file');
-  // Pins from before this change were built from the main file alone (no `choices` field), even on a base that already
-  // carried a choices file: they keep verifying by that rule. The same pins marked as new-shape would not.
   const old = resolveModelRoutes(p.repo, second, 'worker-default', { packRoot: own, choices: false });
   assert.equal(Object.hasOwn(old, 'choices'), false);
   assert.equal(old.roles['code-review'].model, packModel('code-review', 'claude'), 'the old rule ignores the choices file');
-  assert.doesNotThrow(() => verify(p.repo, old, own, second));
-  assert.throws(() => verify(p.repo, { ...old, choices: true }, own, second), /model route fingerprint mismatch: code-review/);
-  const { choices: _flag, ...unmarked } = chosen;
-  assert.throws(() => verify(p.repo, unmarked, own, second), /model route fingerprint mismatch: code-review/);
-  // The attempt started before the choice and the new one both pass the pin check on the later base.
-  assert.doesNotThrow(() => verify(p.repo, early, own, second));
-  assert.doesNotThrow(() => verify(p.repo, chosen, own, second));
-  // The choice changes again after the launch: the pins still hold and the review runs the attempt's model.
   const third = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: OPUS } } } } });
-  assert.doesNotThrow(() => verify(p.repo, chosen, own, third));
   const now = attemptModelConfig(p.repo, third).config;
-  assert.equal(resolveReviewRoles(now, own)['code-review'].model, OPUS, 'a new attempt would take the new choice');
-  assert.equal(resolveReviewRoles(now, own, chosen.roles)['code-review'].model, REVIEWER, 'the attempt reviews on its own model');
-  // An alias in the choices file resolves like one in the main file.
+  assert.equal(resolveReviewRoles(now, own)['code-review'].model, OPUS, 'a new run takes the new choice');
   const fourth = p.commit({ [CHOICES_FILE]: { models: { roles: { 'worker-default': { model: 'gpt-latest' } } } } });
   assert.equal(resolveModelRoutes(p.repo, fourth, 'worker-default', { packRoot: own }).roles['worker-default'].model, packModel('worker-default', 'gpt'));
 });
@@ -138,11 +118,9 @@ test('U3: launch pins accept both review roles on Claude; pair records change no
   const pinned = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own });
   assert.equal(pinned.roles['code-review'].engine, 'claude');
   assert.equal(pinned.roles['code-review-checker'].engine, 'claude');
-  assert.doesNotThrow(() => verify(p.repo, pinned, own, base));
   const withRecords = { models: { ...same.models, pairingAccepted: [{ producer: { role: 'worker-default' }, reviewer: {}, riskClasses: [], linearDecision: 'x', by: 'x', date: 'x' }] } };
   const current = resolveModelRoutes(p.repo, p.commit({ [CONFIG_FILE]: withRecords }), 'worker-default', { packRoot: own });
   assert.equal(current.roles['code-review'].model, pinned.roles['code-review'].model);
-  // A worker and its code reviewer of one family launch (U4 shows it in the launch record).
   const sameWorker = p.commit({ [CONFIG_FILE]: { models: { roles: { 'code-review': { model: 'gpt-latest' } } } } });
   const routes = resolveModelRoutes(p.repo, sameWorker, 'worker-default', { packRoot: own });
   assert.equal(routes.roles['worker-default'].engine, routes.roles['code-review'].engine);
@@ -200,26 +178,19 @@ test('MONO-822: an attempt keeps the profile it started with, whatever happens t
   for (const [name, [value, next]] of Object.entries(later)) {
     live(value && typeof value === 'object' ? JSON.stringify(value) : value);
     for (const pins of [started, plain]) {
-      assert.doesNotThrow(() => verify(p.repo, pins, own, base), name);
-      const { config } = attemptModelConfig(p.repo, base, { personalRoles: pins.personalRoles, packRoot: own });
-      assert.equal(resolveReviewRoles(config, own, pins.roles)['code-review'].model, pins.roles['code-review'].model, name);
+      assert.deepEqual(resolveWorkerPins({ worktree: p.repo, base, packRoot: own, modelRoutes: pins }), pins, name);
     }
     const fresh = newAttempt(p.repo, base, own);
     if (next) assert.deepEqual([fresh.roles[fresh.workerTransport === 'claude-cli' ? 'worker-claude' : 'worker-default'].model, fresh.workerTransport], [next, 'claude-cli'], name);
     else assert.deepEqual(fresh, plain, name);
   }
-  // Pins written before this change carry neither the profile nor the transport.
-  const { workerTransport: _transport, ...old } = plain;
-  assert.doesNotThrow(() => verify(p.repo, old, own, base));
-  const { personalRoles: _roles, ...stripped } = started;
-  assert.throws(() => verify(p.repo, stripped, own, base), /fingerprint mismatch/, 'the record itself is what the check answers to');
 });
 
 test('MONO-822: a profile that names the worker family outranks the product role, effort alone does not', t => {
   const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
   const base = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });
   const worker = entry => { live({ a: { roles: { 'worker-default': entry } } }); const pins = newAttempt(p.repo, base, own);
-    live(null); assert.doesNotThrow(() => verify(p.repo, pins, own, base)); return [pins.workerTransport, Object.values(pins.roles)[0].model, Object.values(pins.roles)[0].effort]; };
+    live(null); return [pins.workerTransport, Object.values(pins.roles)[0].model, Object.values(pins.roles)[0].effort]; };
   const gpt = defaults.models.roles['worker-default'].gpt;
   assert.deepEqual(worker({ model: 'claude-fixture-own', effort: 'max' }), ['claude-cli', 'claude-fixture-own', 'max']);
   assert.deepEqual(worker({ effort: 'low' }), ['codex-cli', gpt.model, 'low']);
@@ -245,7 +216,7 @@ test('MONO-822: the old role names follow the profile family, and the complex wo
   const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
   const onCodex = p.commit({ [CONFIG_FILE]: {} });
   const onClaude = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: 'claude-latest' } } } } });
-  const started = (base, role) => { const pins = newAttempt(p.repo, base, own, role); assert.doesNotThrow(() => verify(p.repo, pins, own, base)); return [pins.workerTransport, Object.keys(pins.roles)[0]]; };
+  const started = (base, role) => { const pins = newAttempt(p.repo, base, own, role); return [pins.workerTransport, Object.keys(pins.roles)[0]]; };
   live({ a: { roles: { 'worker-default': { model: 'claude-latest' }, 'worker-complex': { model: 'claude-latest' } } } });
   assert.deepEqual(started(onCodex, 'worker-default'), ['claude-cli', 'worker-claude']);
   assert.deepEqual(started(onCodex, 'worker-complex'), ['claude-cli', 'worker-complex']);
@@ -320,11 +291,6 @@ test('MONO-1484: legacy orchestration.transport is inert for visible worker rout
       assert.deepEqual(actual, baseline, `${label} with orchestration.transport=${legacyTransport} must match without it`);
     }
   }
-  // Legacy attempt pin written before MONO-1484 (explicit workerTransport) still verifies via verifyModelPins.
-  live(null);
-  const legacyBase = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'claude-cli' }, models: { roles: { 'worker-claude': { model: 'sonnet', effort: 'low' } } } } });
-  const legacyPins = resolveModelRoutes(p.repo, legacyBase, 'worker-claude', { packRoot: OWN, workerTransport: 'claude-cli' });
-  assert.doesNotThrow(() => verify(p.repo, legacyPins, OWN, legacyBase));
 });
 
 test('MONO-1224: Workbench opens QA and a scout on GPT', async t => {
@@ -367,8 +333,6 @@ test('U5: Claude Code refusing a known name at first run keeps its model failure
   assert.equal(streamFailureCause(JSON.stringify({ ...result, error: { type: 'not_found_error' } })), MODEL_CAUSE);
   // Claude Code's own stderr line (captured live 02.12.2026 with an unknown --model).
   assert.equal(stderrInfraCause('[claude-code:unrecognized_model] {"model":"claude-fixture-unknown","query_source":"sdk"}'), MODEL_CAUSE);
-  assert.equal(roleFailureCause({ processFailure: true, infra: MODEL_CAUSE }), MODEL_CAUSE);
-  assert.ok(ENVIRONMENT_CAUSES.includes(MODEL_CAUSE), 'a review role refused this way does not spend the round');
   // A worker log ending on an error result with that stderr line beside it.
   const logs = path.join(root, 'logs'); fs.mkdirSync(logs);
   const log = path.join(logs, 'MONO-1-mono-deliver-a1.jsonl');
@@ -376,26 +340,6 @@ test('U5: Claude Code refusing a known name at first run keeps its model failure
   assert.equal(workerDeathCause(log), 'other', 'without the stderr line the cause stays with the work');
   fs.writeFileSync(log.replace(/\.jsonl$/, '.stderr.log'), '[claude-code:unrecognized_model] {"model":"claude-fixture-unknown","query_source":"sdk"}\n');
   assert.equal(workerDeathCause(log), MODEL_CAUSE);
-  assert.equal(uncountedReason(root, 'MONO-1', 1), 'attempt 1: cause=model');
-});
-
-test('the review round runs the reviewer the attempt pinned, not the one a later base chooses', async t => {
-  const { runReviewRound } = await import('./code-review.mjs');
-  const root = scratch(t), own = pack(root, 'pack'), p = product(root);
-  const base = p.commit({ [CONFIG_FILE]: {} });
-  const pins = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own });
-  // A later main moves the reviewer; the attempt keeps its own.
-  fs.writeFileSync(path.join(p.repo, 'change.mjs'), 'export const value = 1;\n');
-  const head = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: 'claude-fixture-later' } } } } });
-  const later = attemptModelConfig(p.repo, head).config;
-  const seenWith = async roles => {
-    const seen = new Set();
-    await runReviewRound({ worktree: p.repo, base, head, contract: 'Export value.', config: later, packRoot: OWN, ...(roles ? { roles } : {}) },
-      { ensureLogin: async () => ({ status: 'fresh' }), runRole: async ({ route }) => { seen.add(route.model); throw new Error('fixture stop'); } });
-    return [...seen];
-  };
-  assert.deepEqual(await seenWith(pins.roles), [pins.roles['code-review'].model]);
-  assert.deepEqual(await seenWith(null), ['claude-fixture-later']);
 });
 
 test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and settings-show (text and --json)', async t => {
@@ -529,8 +473,6 @@ test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout,
 
     const wbModel = sessionModel('antigravity', worker.model, worker.effort);
     assert.equal(wbModel.effort, 'low', `${model}: Workbench sessionModel effort`);
-    const revInv = roleInvocation('code-review', review['code-review'], { scratch: root, worktree: p.repo, schemaFile: 's.json' });
-    assert.equal(argVal(revInv.args, '--effort'), 'low', `${model}: reviewer --effort`);
 
     const view = settingsView({ file, packRoot: OWN });
     assert.deepEqual(view.roles['worker-default'].codex.effort, { value: null, resolved: 'low', source: 'product' });
@@ -552,16 +494,12 @@ test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout,
     assert.equal(resolveReviewRoles(explicitCfg, OWN)['code-review'].effort, 'high');
 
     // Started attempts (pins) preserve their model & effort:
-    // 1) A pin created on the new rule survives later product config changes.
     const newPins = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: OWN, workerTransport: 'agy-cli' });
     assert.equal(newPins.roles['worker-default'].effort, 'low');
     assert.equal(newPins.roles['code-review'].effort, 'low');
-    const changed = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { engine: 'antigravity', model, effort: 'high' } } } } });
-    assert.doesNotThrow(() => verify(p.repo, newPins, OWN, changed));
-    assert.equal(resolveReviewRoles(explicitCfg, OWN, newPins.roles)['code-review'].effort, 'low');
 
-    // 2) A full historical pin set recorded by the base version (all Antigravity roles at effort='high') stays valid,
-    //    while mixed old/new efforts (high/low/low or low/high/high) and tampered routes are rejected.
+    // Full historical pin set recorded by the base version (all Antigravity roles at effort='high') stays valid,
+    // while mixed old/new efforts are rejected.
     const legacyRoute = route => {
       const bare = { ...route, effort: 'high' };
       delete bare.fingerprint;
@@ -571,7 +509,6 @@ test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout,
       ...newPins,
       roles: Object.fromEntries(Object.entries(newPins.roles).map(([name, route]) => [name, legacyRoute(route)])),
     };
-    assert.doesNotThrow(() => verify(p.repo, historicalAll, OWN, changed));
     assert.deepEqual(
       resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: historicalAll }),
       historicalAll,
@@ -589,24 +526,15 @@ test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout,
       },
     };
     for (const mixed of [mixedWorkerHigh, mixedReviewHigh]) {
-      assert.throws(() => verify(p.repo, mixed, OWN, changed), /fingerprint mismatch/);
       assert.throws(
         () => resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: mixed }),
         /fingerprint mismatch/,
       );
     }
-    const tampered = {
-      ...newPins,
-      roles: {
-        ...newPins.roles,
-        'worker-default': { ...newPins.roles['worker-default'], effort: 'medium' },
-      },
-    };
-    assert.throws(() => verify(p.repo, tampered, OWN, changed), /fingerprint mismatch/);
   }
 });
 
-test('MONO-1467 r1: historical pins (3-role spawn --pins, second-voice, Antigravity short-Claude reviewers) and fable-custom-low', async t => {
+test('MONO-1467 r1: historical pins and fable-custom-low', async t => {
   const root = scratch(t), p = product(root), file = path.join(p.repo, CONFIG_FILE);
   const prevHost = process.env.MONO_HOST;
   process.env.MONO_HOST = 'cli';
@@ -618,8 +546,7 @@ test('MONO-1467 r1: historical pins (3-role spawn --pins, second-voice, Antigrav
   const openai = { id: 'openai', endpoint: null };
   const anthropic = { id: 'anthropic', endpoint: null };
 
-  // Defect 2 + mixture guard: full 3-role Antigravity pin set from base passes resolveModelRoutes, resolveWorkerPins, and spawn.mjs --pins.
-  await t.test('defect 2: full 3-role base pin set passes resolveModelRoutes and spawn --pins; mixed high/low/low and tampering fail', () => {
+  await t.test('defect 2: full 3-role base pin set passes resolveModelRoutes', () => {
     const agy3Cfg = {
       models: {
         roles: {
@@ -632,7 +559,6 @@ test('MONO-1467 r1: historical pins (3-role spawn --pins, second-voice, Antigrav
     const agy3Base = p.commit({ [CONFIG_FILE]: agy3Cfg });
     const agy3Digest = digest(agy3Cfg);
     const agy3High = pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: google, credentialEnv: null }, agy3Digest);
-    const agy3Low = pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'low', provider: google, credentialEnv: null }, agy3Digest);
     const base3Pins = {
       base: agy3Base, configDigest: agy3Digest, choices: true, workerTransport: 'agy-cli',
       roles: { 'worker-default': agy3High, 'code-review': agy3High, 'code-review-checker': agy3High },
@@ -641,46 +567,9 @@ test('MONO-1467 r1: historical pins (3-role spawn --pins, second-voice, Antigrav
       resolveModelRoutes(p.repo, agy3Base, 'worker-default', { packRoot: OWN, workerTransport: 'agy-cli', pinnedRoles: base3Pins.roles }),
       base3Pins,
     );
-    const mixedPins = { ...base3Pins, roles: { 'worker-default': agy3High, 'code-review': agy3Low, 'code-review-checker': agy3Low } };
-    assert.throws(() => verify(p.repo, mixedPins, OWN, agy3Base), /fingerprint mismatch/);
-
-    // Tampering model, engine, provider, or settings still fails.
-    for (const [label, mutated] of [
-      ['tampered model', pinRoute({ engine: 'antigravity', model: 'gemini-4-carbon-low', effort: 'high', provider: google, credentialEnv: null }, agy3Digest)],
-      ['tampered engine', pinRoute({ engine: 'codex', model: 'gemini-4-neon-low', effort: 'high', provider: openai, credentialEnv: null }, agy3Digest)],
-      ['tampered provider', pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: { id: 'custom', endpoint: 'https://api.example.invalid' }, credentialEnv: 'CUSTOM_KEY' }, agy3Digest)],
-    ]) {
-      const bad = { ...base3Pins, roles: { ...base3Pins.roles, 'code-review': mutated } };
-      assert.throws(() => verify(p.repo, bad, OWN, agy3Base), /fingerprint mismatch/, label);
-    }
   });
 
-  // Defect 3: historical second-voice pin on Antigravity (effort='high' from base) passes verifyModelPins on both hosts.
-  await t.test('defect 3: historical second-voice pin passes verifyModelPins on both hosts and rejects tampering', () => {
-    const voiceCfg = { models: { roles: { 'second-voice': { engine: 'antigravity', model: 'gemini-4-neon-low' } } } };
-    const voiceBase = p.commit({ [CONFIG_FILE]: voiceCfg });
-    const voiceDigest = digest(voiceCfg);
-    const voicePins = {
-      base: voiceBase, configDigest: voiceDigest, choices: true,
-      roles: {
-        'second-voice': pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: google, credentialEnv: null }, voiceDigest),
-        'code-review': pinRoute({ engine: 'claude', model: 'opus', effort: 'high', provider: anthropic, credentialEnv: null }, voiceDigest),
-        'code-review-checker': pinRoute({ engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null }, voiceDigest),
-      },
-    };
-    assert.doesNotThrow(() => verify(p.repo, voicePins, OWN, voiceBase));
-    const voiceBad = {
-      ...voicePins,
-      roles: {
-        ...voicePins.roles,
-        'second-voice': pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'medium', provider: google, credentialEnv: null }, voiceDigest),
-      },
-    };
-    assert.throws(() => verify(p.repo, voiceBad, OWN, voiceBase), /fingerprint mismatch/);
-  });
-
-  // Defect 1: historical pins with short Claude names on Antigravity reviewers pass verifyModelPins and resolveWorkerPins, while new selections still reject.
-  await t.test('defect 1: historical Antigravity short-Claude reviewer pins pass verifyModelPins and resolveWorkerPins', () => {
+  await t.test('defect 1: historical Antigravity short-Claude reviewer pins pass resolveWorkerPins', () => {
     for (const [revRole, shortModel] of [['code-review', 'opus'], ['code-review-checker', 'fable']]) {
       const cfg = { models: { roles: { [revRole]: { engine: 'antigravity', model: shortModel } } } };
       const base = p.commit({ [CONFIG_FILE]: cfg });
@@ -698,21 +587,14 @@ test('MONO-1467 r1: historical pins (3-role spawn --pins, second-voice, Antigrav
         },
       };
       assert.throws(() => resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN }), new RegExp(`${revRole} \\(${shortModel}\\): модель другой семьи, выбран Antigravity`));
-      assert.doesNotThrow(() => verify(p.repo, oldPins, OWN, base), `${revRole}=${shortModel}: verifyModelPins`);
       assert.deepEqual(
         resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: oldPins }),
         oldPins,
         `${revRole}=${shortModel}: resolveWorkerPins`,
       );
-      const tamperedEffort = {
-        ...oldPins,
-        roles: { ...oldPins.roles, [revRole]: pinRoute({ engine: 'antigravity', model: shortModel, effort: 'low', provider: google, credentialEnv: null }, cfgDigest) },
-      };
-      assert.throws(() => verify(p.repo, tamperedEffort, OWN, base), /fingerprint mismatch|модель другой семьи/, `${revRole}=${shortModel}: tampered effort`);
     }
   });
 
-  // Round 2 defect 3: impossible combination (old short Claude reviewer + new fused low worker) is rejected everywhere.
   await t.test('r2 defect 3: mixed short-Claude reviewer and new fused worker effort is rejected', () => {
     const mixCfg = {
       models: {
@@ -732,12 +614,10 @@ test('MONO-1467 r1: historical pins (3-role spawn --pins, second-voice, Antigrav
       base: mixBase, configDigest: mixDigest, choices: true, workerTransport: 'agy-cli',
       roles: { 'worker-default': workerLow, 'code-review': reviewOpus, 'code-review-checker': checkerDefault },
     };
-    assert.throws(() => verify(p.repo, impossible, OWN, mixBase), /модель другой семьи|fingerprint mismatch/);
     assert.throws(() => resolveWorkerPins({ worktree: p.repo, base: mixBase, packRoot: OWN, role: 'worker-default', modelRoutes: impossible }), /модель другой семьи|fingerprint mismatch/);
     assert.throws(() => resolveModelRoutes(p.repo, mixBase, 'worker-default', { packRoot: OWN, workerTransport: 'agy-cli', pinnedRoles: impossible.roles }), /модель другой семьи|fingerprint mismatch/);
 
     const authenticOld = { ...impossible, roles: { ...impossible.roles, 'worker-default': workerHigh } };
-    assert.doesNotThrow(() => verify(p.repo, authenticOld, OWN, mixBase));
     assert.deepEqual(
       resolveWorkerPins({ worktree: p.repo, base: mixBase, packRoot: OWN, role: 'worker-default', modelRoutes: authenticOld }),
       authenticOld,

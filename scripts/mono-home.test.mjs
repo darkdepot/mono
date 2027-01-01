@@ -10,7 +10,7 @@ import { installCodexStableEntry } from './codex-entry.mjs';
 import { commentsPath, decisionRoots, evidenceStorage, readProductCatalogs, recordProductCatalog, workerGrants } from './decision-storage.mjs';
 import { installAgyStableEntry, installClaudeStableEntry } from './host-entry.mjs';
 import { currentName, currentNames, folderProduct, formerName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder, settleMonoHome } from './mono-home.mjs';
-import { liveRunRequestHeads, openHostRun, readCiFallback, readLiveRun, readScreenCheck, readScreenItems, recoverHostRun, writeCiFallback, writeLiveRun, writeLiveRunRequest, writeScreenFindings, writeScreenItems } from './review-rounds.mjs';
+import { openHostRun, recoverHostRun } from './host-verification.mjs';
 import { installBindings, workbenchLocation } from './workbench-install.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { fixtureGitEnv, fixtureProduct } from './fixtures/workbench.mjs';
@@ -161,37 +161,18 @@ test('state saved with old paths works by both names after the move, and Codex g
   assert.throws(() => evidenceStorage(at(NEW, 'linked', PRODUCT), [], 'codex-cli', { home, env }), /without symlinks/);
 });
 
-// A saved record and a fresh one name the same attempt by different paths; both directions must meet.
-test('checks recorded on either side of the move are read on the other', async t => {
+// A saved host run survives a home folder move.
+test('host run recorded on either side of the move recovers cleanly on the other', async t => {
   const home = makeHome(t), at = (...names) => path.join(home, ...names), head = 'a'.repeat(40), later = 'b'.repeat(40);
   const root = at(OLD, 'orchestrator/demo'), evidence = at(OLD, 'evidence/demo'), file = path.join(root, 'dispatch/M-1-a1/pins.json');
   atomicJson(file, { screenCheck: true, evidenceRoot: evidence });
-  atomicJson(path.join(path.dirname(file), 'snapshot/design.json'), { images: 'v1' });
   atomicJson(path.join(root, 'workers.json'), { 'M-1': { issue: 'M-1', attempt: 1 } });
   atomicJson(path.join(evidence, 'history/earlier.json'), { receipt: { producer: 'gate-review-v3', pins: { file }, collectionId: `preflight-collect:${later}:1` } });
-  const before = { file, digest: 'd'.repeat(64) }, id = `preflight-collect:${head}:1`;
-  const write = (sha, pins) => {
-    writeScreenItems(sha, [{ id: 'L', kind: 'look', artboard: 'settings', mode: 'default', source: 'design', expectation: 'Same.' }], pins);
-    writeScreenFindings(sha, [{ id: 'L', outcome: 'passed', evidence: [pins.file] }], 'report', pins);
-    writeLiveRunRequest(sha, pins, id);
-    assert.deepEqual(liveRunRequestHeads(pins), [sha]);
-    writeCiFallback(sha, 'CI is down', pins);
-  };
-  const read = (sha, pins) => {
-    assert.ok(readScreenItems(sha, pins)); assert.ok(readScreenCheck(sha, pins)); assert.ok(readCiFallback(sha, pins));
-    assert.deepEqual(liveRunRequestHeads(pins), [sha]);
-    writeLiveRun({ head: sha, outcome: 'passed', report: 'https://linear.app/demo/issue/M-1/task#comment-1' }, pins);
-    for (const known of [before, pins]) assert.ok(readLiveRun(sha, known));
-    fs.rmSync(path.join(path.dirname(path.dirname(path.dirname(pins.file))), 'consumed/M-1-a1/live-run-request'), { recursive: true, force: true });
-  };
-  write(head, before);
+  const id = `preflight-collect:${head}:1`;
   openHostRun(evidence, id, file);
   move(home);
-  const after = { ...before, file: at(NEW, 'orchestrator/demo/dispatch/M-1-a1/pins.json') };
-  read(head, after);
-  write(later, after);
-  read(later, before);
-  assert.equal(await recoverHostRun(at(NEW, 'evidence/demo'), id, after.file), 'host run interrupted', 'an interrupted full check finds its evidence untouched');
+  const afterFile = at(NEW, 'orchestrator/demo/dispatch/M-1-a1/pins.json');
+  assert.equal(await recoverHostRun(at(NEW, 'evidence/demo'), id, afterFile), 'host run interrupted', 'an interrupted full check finds its evidence untouched');
   assert.deepEqual(fs.readdirSync(at(NEW, 'evidence/demo/history')), ['earlier.json']);
   assert.equal(fs.existsSync(at(NEW, 'evidence/demo/quarantine')), false);
 });

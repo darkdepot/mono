@@ -12,7 +12,6 @@ import { after, test } from './test-fixtures/shard.mjs';
 import { createHash } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { awaitSweeps, guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
-import { collectorLock } from './review-rounds.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub, chainStub } from './fixtures/workbench.mjs';
@@ -1056,16 +1055,11 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   }
   const head = '1'.repeat(40);
   const sibling = path.join(path.dirname(f.root), 'sibling');
-  const pins = dir => write(path.join(dir, 'dispatch/Q-1-a1/pins.json'), { product: 'demo', root: dir + '/',
-    shipRepo: 'sample-0/app', liveRun: true, screenCheck: true });
-  const foreign = pins(sibling);
   for (const op of ['live-run', 'screen-check', 'screen-items'])
-    refused(command('qa', op, '--pins', foreign, '--head', head), /папка попытки/, 1);
-  for (const gpt of ['launch-gpt', 'publish-gpt'])
-    refused(command('qa', gpt, '--root', f.root, '--issue', task.id, '--head', head, '--config', f.file), /launch-claude/, 1);
+    refused(command('qa', op, '--root', sibling, '--issue', 'Q-1', '--head', head), /состояние QA/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', task.id,
     '--head', head, '--repo', 'another/app'), /состояние QA/, 1);
-  const live = space => command('qa', 'live-run', '--pins', pins(f.root), '--head', head, '--outcome', 'passed',
+  const live = space => command('qa', 'live-run', '--root', f.root, '--issue', 'Q-1', '--head', head, '--outcome', 'passed',
     '--report', 'https://linear.app/' + space + '/issue/Q-1#comment-test');
   refused(live('other'), /пространство/, 1);
   ok(live('test-space'));
@@ -1971,7 +1965,7 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatch
       evidenceRoot: path.join(f.root, 'qa', key, head),
     });
     ok(command('qa', 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', key, '--head', head, '--part', 'expected', '--file', expectedFile));
-    ok(command('qa', 'live-run', '--pins', pinsFile, '--head', head, '--outcome', 'passed',
+    ok(command('qa', 'live-run', '--root', f.root, '--issue', key, '--head', head, '--outcome', 'passed',
       '--report', `https://linear.app/test-space/issue/${key}#comment-ok`));
   }
 
@@ -1984,19 +1978,17 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatch
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'REN-1', '--head', head, '--repo', 'other/app'), /состояние QA/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'bad-1', '--head', head, '--repo', 'sample-0/app'), /состояние QA/, 1);
 
-  // Old-key attempt (Q-1) accepts new-key Linear URLs (REN-1) for closeout, taskChange and report,
-  // and refuses another issue number, another workspace, or non-canonical href.
-  const q1Pins = path.join(f.root, 'dispatch/Q-1-a1/pins.json');
-  ok(command('qa', 'live-run', '--pins', q1Pins, '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck',
+  // Direct live-run accepts canonical Linear URLs for the issue and refuses another issue number, workspace, or non-canonical href.
+  ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck',
     '--report', 'https://linear.app/test-space/issue/REN-1#comment-new'));
-  ok(command('qa', 'live-run', '--pins', q1Pins, '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck-slug',
+  ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck-slug',
     '--report', 'https://linear.app/test-space/issue/REN-1/slug#comment-new'));
   for (const badUrl of [
     'https://linear.app/test-space/issue/REN-2#comment-new',
     'https://linear.app/other/issue/REN-1#comment-new',
     'https://linear.app/test-space/issue/REN-1/../REN-2',
   ]) {
-    refused(command('qa', 'live-run', '--pins', q1Pins, '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl), /пространство или задача/, 1);
+    refused(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl), /пространство или задача/, 1);
   }
   const checkState = (args, role) => f.run(['--input-type=module', '-e',
     'import fs from "node:fs"; import { checkWorkbenchState } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/workbench.mjs')).href) + ';' +

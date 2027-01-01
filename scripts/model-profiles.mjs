@@ -230,7 +230,6 @@ function roleSource(view) {
 
 function problemFromProfile(entry, problem) {
   if (!entry) return false;
-  if (/противоречит orchestration\.transport/u.test(problem)) return false;
   if (/только по подписке|native subscription|native .* route|\bprovider\b/u.test(problem)) return entry.provider !== undefined;
   if (/unsupported effort/u.test(problem)) return entry.effort !== undefined;
   if (/unsupported engine\/transport/u.test(problem)) return entry.engine !== undefined || entry.transport !== undefined;
@@ -260,12 +259,6 @@ function problemHint(role, route, problem, entry) {
     return fromProfile
       ? `уберите поле \`provider\` для \`${role}\` в личном профиле (${profilesFile()}) или сбросьте роль (\`${unset}\`)`
       : `уберите поле \`provider\` для \`${role}\` в настройках продукта${/только по подписке/u.test(problem) ? ' или запускайте вне Workbench' : ''}`;
-  }
-  if (/противоречит orchestration\.transport/u.test(problem)) {
-    return `в настройках продукта согласуйте \`orchestration.transport\` с семьёй \`${role}\` или уберите \`orchestration.transport\`, чтобы транспорт выбирался по роли`;
-  }
-  if (/unsupported managed worker role\/transport/u.test(problem)) {
-    return 'в настройках продукта укажите для `orchestration.transport` один из поддерживаемых транспортов (`codex-cli`, `claude-cli`, `agy-cli`) или уберите это поле';
   }
   if (/unsupported engine\/transport/u.test(problem)) {
     if (/engine: "codex"/u.test(problem)) {

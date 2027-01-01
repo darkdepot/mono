@@ -26,7 +26,7 @@ function workspace(t) {
   return { dir, write };
 }
 
-test('MONO-1455: public MCP config covers keyless, EXA_API_KEY, and NIA_API_KEY variants', () => {
+test('MONO-1455 / MONO-1497: public MCP config covers keyless, EXA_API_KEY, and GITHITS_API_TOKEN variants', () => {
   const base = buildPublicMcpConfig({});
   assert.deepEqual(base.mcpServers, {
     exa: { type: 'http', url: 'https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa,web_search_advanced_exa' },
@@ -34,6 +34,7 @@ test('MONO-1455: public MCP config covers keyless, EXA_API_KEY, and NIA_API_KEY 
     grep: { type: 'http', url: 'https://mcp.grep.app' },
     context7: { type: 'http', url: 'https://mcp.context7.com/mcp' },
   });
+  assert.deepEqual(Object.keys(buildPublicMcpConfig({ GITHITS_API_TOKEN: '  \n\t ' }).mcpServers), ['exa', 'deepwiki', 'grep', 'context7']);
   const withExa = buildPublicMcpConfig({ EXA_API_KEY: 'exa-fake-key-1234' });
   assert.deepEqual(Object.keys(withExa.mcpServers), ['exa', 'deepwiki', 'grep', 'context7']);
   assert.deepEqual(withExa.mcpServers.exa, {
@@ -41,10 +42,10 @@ test('MONO-1455: public MCP config covers keyless, EXA_API_KEY, and NIA_API_KEY 
     url: 'https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa,web_search_advanced_exa,agent_tools',
     headers: { 'x-api-key': 'exa-fake-key-1234' },
   });
-  const withBoth = buildPublicMcpConfig({ EXA_API_KEY: 'exa-fake-1', NIA_API_KEY: 'nia-fake-2' });
-  assert.deepEqual(Object.keys(withBoth.mcpServers), ['exa', 'deepwiki', 'grep', 'context7', 'nia']);
-  assert.deepEqual(withBoth.mcpServers.nia, {
-    type: 'http', url: 'https://apigcp.trynia.ai/mcp', headers: { Authorization: 'Bearer nia-fake-2' },
+  const withBoth = buildPublicMcpConfig({ EXA_API_KEY: 'exa-fake-1', GITHITS_API_TOKEN: ' sk-githits-fake-2\n' });
+  assert.deepEqual(Object.keys(withBoth.mcpServers), ['exa', 'deepwiki', 'grep', 'context7', 'githits']);
+  assert.deepEqual(withBoth.mcpServers.githits, {
+    type: 'http', url: 'https://mcp.githits.com', headers: { Authorization: 'Bearer sk-githits-fake-2' },
   });
 });
 
@@ -58,7 +59,7 @@ test('MONO-1455: quarantine environment keeps Claude auth, provider mapping, pro
     NO_PROXY: 'localhost,127.0.0.1', no_proxy: '.local',
     GITHUB_TOKEN: 'ghp_secret1234567890123456', GH_TOKEN: 'ghp_secret9876543210987654',
     GH_CONFIG_DIR: '/Users/example/.config/gh', LINEAR_API_KEY: 'lin_api_secret1234567890',
-    OPENAI_API_KEY: 'sk-openai-secret123456', EXA_API_KEY: 'exa-fake-key-9999', NIA_API_KEY: 'nia-fake-key-8888',
+    OPENAI_API_KEY: 'sk-openai-secret123456', EXA_API_KEY: 'exa-fake-key-9999', GITHITS_API_TOKEN: 'sk-githits-fake-key-8888',
     MONO_ATTEMPT: '1', MONO_BOUND_PACK_ROOT: '/private/pack', CUSTOM_TOKEN: 'custom-secret',
   };
   assert.deepEqual(quarantineEnvironment(null, source, { tmpDir: '/tmp/q-tmp' }), {
@@ -110,16 +111,20 @@ test('MONO-1455: system.init whitelist rejects extra tools or servers and allows
   assert.equal(partial.ok, true);
   assert.deepEqual(partial.unavailableMcp, [{ name: 'exa', status: 'failed' }, { name: 'deepwiki', status: 'needs-auth' }, { name: 'context7', status: 'missing' }]);
 
-  for (const badTool of ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Agent', 'ToolSearch', 'mcp__linear__RetrieveEntities', 'mcp__nia__search']) {
+  for (const badTool of ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Agent', 'ToolSearch', 'mcp__linear__RetrieveEntities', 'mcp__githits__read']) {
     const res = validateQuarantineInit({ ...okInit, tools: [...okInit.tools, badTool] }, baseServers);
     assert.ok(!res.ok && res.reason.includes(badTool), badTool);
   }
-  for (const badServer of [{ name: 'linear', status: 'connected' }, { name: 'github', status: 'failed' }, { name: 'nia', status: 'connected' }]) {
+  for (const badServer of [{ name: 'linear', status: 'connected' }, { name: 'github', status: 'failed' }, { name: 'githits', status: 'connected' }]) {
     const res = validateQuarantineInit({ ...okInit, mcp_servers: [...okInit.mcp_servers, badServer] }, baseServers);
     assert.ok(!res.ok && res.reason.includes(badServer.name), badServer.name);
   }
-  assert.equal(validateQuarantineInit({ ...okInit, tools: [...okInit.tools, 'mcp__nia__search'], mcp_servers: [...okInit.mcp_servers, { name: 'nia', status: 'connected' }] },
-    new Set([...baseServers, 'nia'])).ok, true);
+  assert.equal(validateQuarantineInit({ ...okInit, tools: [...okInit.tools, 'mcp__githits__read'], mcp_servers: [...okInit.mcp_servers, { name: 'githits', status: 'connected' }] },
+    new Set([...baseServers, 'githits'])).ok, true);
+  const githitsFailed = validateQuarantineInit({ ...okInit, mcp_servers: [...okInit.mcp_servers, { name: 'githits', status: 'needs-auth' }] },
+    new Set([...baseServers, 'githits']));
+  assert.equal(githitsFailed.ok, true);
+  assert.deepEqual(githitsFailed.unavailableMcp, [{ name: 'githits', status: 'needs-auth' }]);
   assert.equal(validateQuarantineInit({ type: 'system', subtype: 'init' }, baseServers).ok, false);
 });
 
@@ -219,9 +224,9 @@ test('MONO-1467 p5: modelFallback omits requestedEffort unless given explicitly 
 
 test('MONO-1455 r1: trimmed key redaction, proxy credentials redaction, and runtime modelFallback', async t => {
   const f = workspace(t);
-  const exaTrim = 'exa_trim_secret_1234', niaTrim = 'nia_trim_secret_5678', proxyPass = 'proxyPass9876';
+  const exaTrim = 'exa_trim_secret_1234', githitsTrim = 'sk-githits-trim-5678', proxyPass = 'proxyPass9876';
   const proxyUrl = `http://alice:${proxyPass}@proxy.example.invalid:8080`;
-  assert.equal(redactSecrets(`k=${exaTrim} p=${proxyUrl}`, { EXA_API_KEY: `${exaTrim}\n`, HTTPS_PROXY: proxyUrl }), 'k=[REDACTED] p=http://[REDACTED]@proxy.example.invalid:8080');
+  assert.equal(redactSecrets(`k=${exaTrim} g=${githitsTrim} p=${proxyUrl}`, { EXA_API_KEY: `${exaTrim}\n`, GITHITS_API_TOKEN: ` ${githitsTrim}\n`, HTTPS_PROXY: proxyUrl }), 'k=[REDACTED] g=[REDACTED] p=http://[REDACTED]@proxy.example.invalid:8080');
   const encodedProxyPass = 'p%40ss%2F9876', decodedProxyPass = 'p@ss/9876';
   assert.equal(
     redactSecrets(`raw=${encodedProxyPass} decoded=${decodedProxyPass}`, { HTTPS_PROXY: `http://alice:${encodedProxyPass}@proxy.example.invalid:8080` }),
@@ -242,7 +247,7 @@ const value = flag => args.includes(flag) ? args[args.indexOf(flag) + 1] : null,
 const mcp = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
 fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, proxy: process.env.HTTPS_PROXY ?? null, oauth: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null }));
 const session = value('--session-id'), model = 'claude-opus-fixture';
-const leak = [mcp.mcpServers.exa.headers['x-api-key'], mcp.mcpServers.nia.headers.Authorization.replace(/^Bearer /, ''), process.env.HTTPS_PROXY].filter(Boolean).join(' ');
+const leak = [mcp.mcpServers.exa.headers['x-api-key'], mcp.mcpServers.githits.headers.Authorization.replace(/^Bearer /, ''), process.env.HTTPS_PROXY].filter(Boolean).join(' ');
 console.error('err ' + leak);
 if (mode === 'fail') {
   console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, tools: ['WebFetch', 'WebSearch', 'BadTool_' + mcp.mcpServers.exa.headers['x-api-key']], mcp_servers: [] }));
@@ -255,7 +260,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok ' + le
 
   const prompt = f.write('prompt.md', 'Найди дату выхода RFC 9110.');
   const bareGptCfg = f.write(CONFIG_FILE, { models: { roles: { scout: { model: 'gpt-fixture-only', effort: 'low' } } } });
-  const env = { ...process.env, PATH: binDir + path.delimiter + process.env.PATH, EXA_API_KEY: `${exaTrim}\n`, NIA_API_KEY: ` ${niaTrim}\n`,
+  const env = { ...process.env, PATH: binDir + path.delimiter + process.env.PATH, EXA_API_KEY: `${exaTrim}\n`, GITHITS_API_TOKEN: ` ${githitsTrim}\n`,
     HTTPS_PROXY: proxyUrl, CLAUDE_CODE_OAUTH_TOKEN: 'oauth-tok-5555' };
   const okLog = path.join(f.dir, 'trim-ok.jsonl');
   const okRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'web', '--host', 'claude-code', '--config', bareGptCfg, '--prompt', prompt, '--log', okLog],
@@ -265,7 +270,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok ' + le
   assert.deepEqual([okOut.requestedModel, okOut.requestedEffort, okOut.modelFallback?.requestedModel, okOut.modelFallback?.requestedEffort], ['opus', 'high', 'gpt-fixture-only', 'low']);
   const obs = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.deepEqual([obs.args[obs.args.indexOf('--model') + 1], obs.proxy, obs.oauth], ['opus', proxyUrl, 'oauth-tok-5555']);
-  for (const leak of [exaTrim, niaTrim, proxyPass]) {
+  for (const leak of [exaTrim, githitsTrim, proxyPass]) {
     assert.equal(okOut.result.includes(leak), false, `result leaked ${leak}`);
     assert.equal(fs.readFileSync(okLog, 'utf8').includes(leak), false, `log leaked ${leak}`);
   }
@@ -275,7 +280,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok ' + le
   const failRes = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'web', '--host', 'claude-code', '--prompt', prompt, '--log', failLog],
     { env, encoding: 'utf8', timeout: 30_000 });
   assert.equal(failRes.status, 1);
-  for (const leak of [exaTrim, niaTrim, proxyPass]) {
+  for (const leak of [exaTrim, githitsTrim, proxyPass]) {
     assert.equal(failRes.stderr.includes(leak), false, `error stderr leaked ${leak}`);
     assert.equal(fs.readFileSync(failLog, 'utf8').includes(leak), false, `fail log leaked ${leak}`);
     assert.equal(fs.readFileSync(failLog + '.stderr.log', 'utf8').includes(leak), false, `.stderr.log leaked ${leak}`);
@@ -527,21 +532,21 @@ if (mode === 'bad-tool' || mode === 'bad-server' || mode === 'hang') {
   fs.writeFileSync(${JSON.stringify(grandPidFile)}, String(g.pid)); g.unref(); fs.writeFileSync(${JSON.stringify(readyFile)}, 'ready');
   setInterval(() => {}, 1000); return;
 }
-const leak = [mcpJson?.mcpServers?.exa?.headers?.['x-api-key'], mcpJson?.mcpServers?.nia?.headers?.Authorization?.replace(/^Bearer /, '')]
+const leak = [mcpJson?.mcpServers?.exa?.headers?.['x-api-key'], mcpJson?.mcpServers?.githits?.headers?.Authorization?.replace(/^Bearer /, '')]
   .filter(Boolean).flatMap(s => [s, Buffer.from(s).toString('base64'), encodeURIComponent(s)]).join(' ');
 console.error('mcp debug ' + leak);
 console.log(JSON.stringify({ type: 'assistant', session_id: session, message: { model } }));
 console.log(JSON.stringify({ type: 'result', is_error: false, result: 'public fact ' + leak }));
 `, { mode: 0o700 });
 
-  const exaKey = 'exa_fake_key_ABC+123/=', niaKey = 'nia_fake_key_XYZ+456/=';
+  const exaKey = 'exa_fake_key_ABC+123/=', githitsToken = 'sk-githits-fake_XYZ+456/=';
   const prompt = f.write('prompt.md', 'Найди дату выхода RFC 9110.');
   const { DISABLE_AUTOUPDATER: _droppedAutoupdater, ...outerEnv } = process.env;
   const baseEnv = {
     ...outerEnv, PATH: binDir + path.delimiter + process.env.PATH,
     CLAUDE_CONFIG_DIR: path.join(f.dir, 'profile-2'),
     GITHUB_TOKEN: 'ghp_privateTokenDoNotLeak12345', GH_TOKEN: 'ghp_privateTokenDoNotLeak67890',
-    EXA_API_KEY: exaKey, NIA_API_KEY: niaKey,
+    EXA_API_KEY: exaKey, GITHITS_API_TOKEN: githitsToken,
   };
   let seq = 0;
   const runCli = (host = 'codex', env = baseEnv) => {
@@ -563,22 +568,22 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'public fa
   assert.deepEqual([seen.cwdEntries, seen.mcpMode, path.dirname(seen.mcpPath), seen.configDir, seen.disableAutoupdater],
     [[], 0o600, path.dirname(seen.cwd), baseEnv.CLAUDE_CONFIG_DIR, '1']);
   assertTempGone(seen);
-  for (const dropped of ['GITHUB_TOKEN', 'GH_TOKEN', 'EXA_API_KEY', 'NIA_API_KEY', 'MONO_BOUND_PACK_ROOT']) assert.equal(seen.envKeys.includes(dropped), false, dropped);
+  for (const dropped of ['GITHUB_TOKEN', 'GH_TOKEN', 'EXA_API_KEY', 'GITHITS_API_TOKEN', 'MONO_BOUND_PACK_ROOT']) assert.equal(seen.envKeys.includes(dropped), false, dropped);
   const logText = fs.readFileSync(okRun.log, 'utf8');
-  for (const secret of [exaKey, niaKey]) {
+  for (const secret of [exaKey, githitsToken]) {
     assert.equal(seen.args.join(' ').includes(secret), false);
     for (const form of [secret, Buffer.from(secret).toString('base64'), encodeURIComponent(secret)]) {
       assert.equal(logText.includes(form), false);
       assert.equal(parsed.result.includes(form), false);
     }
   }
-  assert.equal(redactSecrets(`x-api-key=${exaKey}`, { EXA_API_KEY: exaKey }), 'x-api-key=[REDACTED]');
-  const prevExa = process.env.EXA_API_KEY, prevNia = process.env.NIA_API_KEY;
-  process.env.EXA_API_KEY = exaKey; process.env.NIA_API_KEY = niaKey;
-  try { assert.equal(redactError(`err ${exaKey} ${niaKey}`), 'err [REDACTED] [REDACTED]'); }
+  assert.equal(redactSecrets(`x-api-key=${exaKey} bearer=${githitsToken}`, { EXA_API_KEY: exaKey, GITHITS_API_TOKEN: githitsToken }), 'x-api-key=[REDACTED] bearer=[REDACTED]');
+  const prevExa = process.env.EXA_API_KEY, prevGithits = process.env.GITHITS_API_TOKEN;
+  process.env.EXA_API_KEY = exaKey; process.env.GITHITS_API_TOKEN = githitsToken;
+  try { assert.equal(redactError(`err ${exaKey} ${githitsToken}`), 'err [REDACTED] [REDACTED]'); }
   finally {
     if (prevExa === undefined) delete process.env.EXA_API_KEY; else process.env.EXA_API_KEY = prevExa;
-    if (prevNia === undefined) delete process.env.NIA_API_KEY; else process.env.NIA_API_KEY = prevNia;
+    if (prevGithits === undefined) delete process.env.GITHITS_API_TOKEN; else process.env.GITHITS_API_TOKEN = prevGithits;
   }
 
   // 2. Partial public MCP unavailability succeeds and reports unavailableMcp.

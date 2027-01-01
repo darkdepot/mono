@@ -1,13 +1,11 @@
 #!/usr/bin/env node
-import { atomicJson, canonical, digest, readJson, isMain, withLockSync } from '../runtime.mjs';
+import { atomicJson, canonical, digest, readJson, isMain, withLockSync, commandFlags, allowedFlags } from '../runtime.mjs';
 import path from 'node:path';
-import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
-import { parseRisk, stricterRisk, recordedRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
+import { parseRisk, stricterRisk, recordedRisk, recordIssueRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
 import { launchProfile } from '../model-profiles.mjs';
 import { acceptScreenRemark, acceptedScreenRemarks, addRemarks, polishRemarks, readRemarks, screenRoundStatus } from '../qa-remarks.mjs';
 import { normalizeShipBinding } from '../ship-certificate.mjs';
-import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPassFolder, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
 import { checkWorkbenchState } from '../workbench.mjs';
@@ -17,7 +15,6 @@ import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition, compareScreens, readScreenDesign, screenCaptureDigest, screenRemarkIssues, selectedScreenFiles } from '../qa-screen.mjs';
-import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
 import { extractIssueKeys } from '../speed-report.mjs';
 import { RECORDINGS, convertQaVideo, recordingBeside, requireVideoTools } from '../qa-video.mjs';
 import { createQaCopy, spawnQaWorkspaceCleanup } from '../qa-workspace.mjs';
@@ -63,11 +60,54 @@ function ensureDirectDir(root, issue, folder) {
   return dir;
 }
 
-// Read-only deploy preparation; the caller supplies the freshly read PR head.
-// MONO-532 (R9), MONO-1480: accepts --risk / --pr from the orchestrator's request without requiring workers.json.
-export function prepareQa({ root, config, issue, head, shipReport, pr, repo, risk, release }) {
+function persistPreparedRisk({ root, issue, head, risk, qa, release, pr = null }) {
+  const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : null;
+  if (!risk || !resolvedRoot || !ISSUE_KEY_RE.test(issue ?? '') || !SHA40_RE.test(head ?? '')) return;
   const parsedRisk = parseRisk(risk);
-  if (!qaRecipeSource(config)) return qaDeliveryState({ root, config, issue, head, risk: parsedRisk, release });
+  const file = path.join(resolvedRoot, 'qa', issue, head, 'gate.json');
+  withTaskMutex(resolvedRoot, issue, () => {
+    let prior = null;
+    try { prior = readJson(file); } catch (error) {
+      if (error.code !== 'ENOENT') throw new Error(`QA: gate.json unreadable (${file}): ${error.message}`);
+    }
+    if (prior !== null && (typeof prior !== 'object' || Array.isArray(prior))) {
+      throw new Error(`QA: gate.json invalid (${file})`);
+    }
+    const priorRisk = parseRisk(prior?.risk, `saved risk in ${file}`);
+    const nextRisk = stricterRisk(priorRisk, parsedRisk);
+    if (prior) {
+      const next = { ...prior, risk: nextRisk };
+      if (release === true) next.release = true;
+      if (prior.risk === next.risk && prior.release === next.release) return;
+      atomicJson(file, next);
+      return;
+    }
+    atomicJson(file, {
+      issue,
+      head,
+      risk: nextRisk,
+      ...(release === true ? { release: true } : {}),
+      state: qa?.state ?? 'waiting',
+      reason: qa?.reason ?? null,
+      lists: qa?.lists ?? null,
+      at: Date.now(),
+    });
+  });
+  recordIssueRisk({ root: resolvedRoot, issue, risk: parsedRisk, pr, release: release === true });
+}
+
+// Read-only deploy preparation; the caller supplies the freshly read PR head.
+// MONO-532 (R9), MONO-1480, MONO-1495: accepts --risk / --pr from the orchestrator's request without requiring workers.json,
+// and records risk in gate.json + issue risk.json so deploy.mjs merge sees the prepared risk across head changes.
+export function prepareQa({ root, config, issue, head, shipReport, pr, repo, risk, release }) {
+  const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : root;
+  const parsedRisk = parseRisk(risk);
+  const prNumber = pr !== undefined && Number.isInteger(Number(pr)) && Number(pr) > 0 ? Number(pr) : null;
+  if (!qaRecipeSource(config)) {
+    const qa = qaDeliveryState({ root: resolvedRoot, config, issue, head, risk: parsedRisk, release });
+    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa, release, pr: prNumber });
+    return qa;
+  }
   let ship;
   if (shipReport) {
     const report = readJson(shipReport);
@@ -78,7 +118,14 @@ export function prepareQa({ root, config, issue, head, shipReport, pr, repo, ris
   } else {
     throw new Error('QA: --ship-report or --pr required');
   }
-  return requireQaPassed({ root, config, issue, head, ship, risk: parsedRisk, release });
+  try {
+    const qa = requireQaPassed({ root: resolvedRoot, config, issue, head, ship, risk: parsedRisk, release });
+    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa, release, pr: ship.pr ?? prNumber });
+    return qa;
+  } catch (error) {
+    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa: error?.qa, release, pr: ship.pr ?? prNumber });
+    throw error;
+  }
 }
 
 // MONO-1135, MONO-1480: what a release check starts from: every task and every commit without a task since the previous release.
@@ -358,23 +405,6 @@ export function recordDirectScreenCheck({ root, issue, head, outcome, findings, 
   return result;
 }
 
-function launchPins(pins) {
-  const file = path.resolve(pins), launch = readJson(file);
-  if (launch.screenCheck !== true) throw new Error('screen check: the attempt is not pinned with screenCheck');
-  return { file, digest: sha256File(file) };
-}
-// MONO-481: the host records its screen check of one committed head for an attempt pinned with screenCheck.
-// MONO-521: with a saved list of screen items (screen-items) the check is recorded by items with --findings.
-export function recordScreenCheck({ pins, head, outcome, findings, report }) {
-  const binding = launchPins(pins);
-  if (findings !== undefined) return writeScreenFindings(head, readJson(findings), report, binding);
-  return writeScreenCheck(head, outcome, report, binding);
-}
-export const recordScreenItems = ({ pins, head, items }) => {
-  const list = readJson(items);
-  return writeScreenItems(head, Array.isArray(list) ? list : list?.items, launchPins(pins), { recheck: list?.recheck ?? [], files: list?.files });
-};
-
 // MONO-529 (finding 12): before a rollback to 0.58, which reads no progress file, every pass that would hold the 0.59
 // gate over a report on its build: an open pass, or a closed one whose report is not the certificate it closed with.
 export function rollbackCheck(root) {
@@ -507,16 +537,16 @@ function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
 export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
     const [command, ...argv] = argvInput;
-    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, ['live-run', 'screen-check', 'open', 'launch-claude', 'launch-gpt', 'publish'].includes(command) ? ['replace'] : command === 'prepare' ? ['release'] : []);
+    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, ['live-run', 'screen-check', 'open', 'launch-claude', 'publish'].includes(command) ? ['replace'] : command === 'prepare' ? ['release'] : []);
     const budget = processBudget();
     // release-scope only reads git and the host's own records.
-    const workbench = command !== 'release-scope' && (wbName(args.name) || Boolean(args.session) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench');
+    const workbench = command !== 'release-scope' && (wbName(args.name) || Boolean(args.session) || (args.root || args.config) && hostKind('QA', budget) === 'workbench');
     const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command, budget) : undefined;
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> (--ship-report <file> | --pr <N> [--repo <owner/name>]) [--risk tiny|standard|deep|risky] [--release]] | digest --config <file>' +
       ' | release-scope --root <root> --repo <checkout> --from <previous release tag|SHA> --to <release SHA> [--risks <json|file>]' +
-      ' | screen-check (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY> [--design <file>]) --head <SHA> (--outcome passed|mismatches [--replace --reason <text>] | --findings <file>) --report <link>' +
-      ' | live-run (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY>) --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
-      ' | screen-items (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY> [--design <file>]) --head <SHA> --items <file>' +
+      ' | screen-check --root <root> --issue <KEY> [--design <file>] --head <SHA> (--outcome passed|mismatches [--replace --reason <text>] | --findings <file>) --report <link>' +
+      ' | live-run --root <root> --issue <KEY> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
+      ' | screen-items --root <root> --issue <KEY> [--design <file>] --head <SHA> --items <file>' +
       ' | design-snapshot --root <root> --issue <KEY> --config <file> --issue-file <markdown> --dump <dir> (--project-id <uuid> | --polish-of <KEY>)' +
       ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma|page]' +
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
@@ -529,10 +559,8 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | copy --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --source <checkout> [--name <name>] [--version <SHA>]' +
       ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> [--name <agent>] [--definition <file> --session-started <ISO>] (--recording cast|webm|mp4 | --video-omission-reason <text>) [--replace]' +
       ' | video --from <recording.cast|webm> --to <main video.mp4>' +
-      ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>] [--replace]' +
       ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +
-      ' | publish-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +
       ' | publication-claude-begin --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-claude-active --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-claude-end --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --token <token>' +
@@ -553,43 +581,23 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       const risks = parseJsonObjectFlag(args.risks, '--risks');
       console.log(JSON.stringify(releaseScope({ ...args, root: path.resolve(args.root), ...(risks ? { risks } : {}) }), null, 2));
     } else if (command === 'screen-check') {
-      allowedFlags(args, ['pins', 'root', 'issue', 'design', 'head', 'outcome', 'findings', 'report', 'replace', 'reason']);
-      for (const key of ['head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      allowedFlags(args, ['root', 'issue', 'design', 'head', 'outcome', 'findings', 'report', 'replace', 'reason']);
+      for (const key of ['root', 'issue', 'head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if ((args.outcome === undefined) === (args.findings === undefined)) throw new Error(`${usage}\nexactly one of --outcome and --findings`);
-      let recorded;
-      if (args.pins) {
-        if (args.root || args.issue || args.design || args.replace || args.reason !== undefined) throw new Error(`${usage}\nuse either --pins or --root --issue, not both`);
-        recorded = recordScreenCheck(args);
-      } else {
-        if (!args.root || !args.issue) throw new Error(`${usage}\nmissing --pins or --root --issue`);
-        recorded = recordDirectScreenCheck(args);
-      }
+      const recorded = recordDirectScreenCheck(args);
       if (recorded?.unmatchedAccepted?.length) {
         const list = recorded.unmatchedAccepted.map(row => `${row.screen}/${row.point}`).join(', ');
         console.error(`screen-check: принятые записи не совпали с расхождениями снимка: ${list}`);
       }
       console.log(JSON.stringify(typeof recorded === 'string' ? { file: recorded } : recorded));
     } else if (command === 'live-run') {
-      allowedFlags(args, ['pins', 'root', 'issue', 'head', 'outcome', 'report', 'reason', 'replace']);
-      if (args.pins) {
-        if (args.root || args.issue) throw new Error(`${usage}\nuse either --pins or --root --issue, not both`);
-        const file = path.resolve(args.pins), digestVal = sha256File(file);
-        if (readJson(file).liveRun !== true) throw new Error('live-run: the attempt has no liveRun pin');
-        console.log(JSON.stringify({ file: writeLiveRun(args, { file, digest: digestVal }) }));
-      } else {
-        if (!args.root || !args.issue) throw new Error(`${usage}\nmissing --pins or --root --issue`);
-        console.log(JSON.stringify({ file: recordDirectLiveRun(args) }));
-      }
+      allowedFlags(args, ['root', 'issue', 'head', 'outcome', 'report', 'reason', 'replace']);
+      for (const key of ['root', 'issue']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      console.log(JSON.stringify({ file: recordDirectLiveRun(args) }));
     } else if (command === 'screen-items') {
-      allowedFlags(args, ['pins', 'root', 'issue', 'design', 'head', 'items']);
-      for (const key of ['head', 'items']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      if (args.pins) {
-        if (args.root || args.issue || args.design) throw new Error(`${usage}\nuse either --pins or --root --issue, not both`);
-        console.log(JSON.stringify({ file: recordScreenItems(args) }));
-      } else {
-        if (!args.root || !args.issue) throw new Error(`${usage}\nmissing --pins or --root --issue`);
-        console.log(JSON.stringify({ file: recordDirectScreenItems(args) }));
-      }
+      allowedFlags(args, ['root', 'issue', 'design', 'head', 'items']);
+      for (const key of ['root', 'issue', 'head', 'items']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      console.log(JSON.stringify({ file: recordDirectScreenItems(args) }));
     } else if (command === 'design-snapshot') {
       allowedFlags(args, ['root', 'issue', 'config', 'issue-file', 'dump', 'project-id', 'polish-of']);
       for (const key of ['root', 'issue', 'config', 'issue-file', 'dump']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
@@ -615,17 +623,15 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       if (missing.length) throw new Error(`progress ${argv[0]}: missing ${missing.map(key => `--${key}`).join(', ')}` +
         (missing.includes('config') ? ' (--config <product>/.agents/mono.config.json)' : ''));
       console.log(JSON.stringify(progress(argv[0], args, checkedState)));
-    } else if (['open', 'copy', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
-      'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {
+    } else if (['open', 'copy', 'check-owner', 'launch-claude', 'verify-claude', 'publication-body',
+      'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {
       const flags = {
         open: ['session', 'target', 'config', 'family', 'model', 'effort', 'personal-roles', 'main-video', 'video-omission-reason', 'replace'],
         copy: ['launch-id', 'source', 'name', 'version'],
         'check-owner': ['session', 'target', 'config', 'family', 'model', 'effort', 'personal-roles', 'launch-id'],
         'launch-claude': ['session', 'target', 'read', 'config', 'definition', 'name', 'session-started', 'personal-roles', 'recording', 'video-omission-reason', 'replace'],
-        'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'personal-roles', 'video-omission-reason', 'replace'],
         'verify-claude': ['launch-id', 'agent-id', 'log'],
         'publication-body': ['launch-id'],
-        'publish-gpt': ['launch-id'],
         'publication-claude-begin': ['launch-id', 'agent-id', 'log'],
         'publication-claude-active': ['launch-id', 'agent-id', 'log'],
         'publication-claude-end': ['launch-id', 'token'],
@@ -638,11 +644,6 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       if (command === 'publication-body') {
         if (!publication.launchId) throw new Error('missing --launch-id');
         process.stdout.write(formatQaPublication(publication));
-      } else if (command === 'publish-gpt') {
-        if (!publication.launchId) throw new Error('missing --launch-id');
-        const result = await publishGptQa(publication);
-        console.log(JSON.stringify(result));
-        if (result.reason) process.exitCode = 1;
       } else if (['publication-claude-begin', 'publication-claude-active', 'publication-claude-end'].includes(command)) {
         for (const key of flags[command]) if (!args[key]) throw new Error(`missing --${key}`);
         try {
@@ -673,14 +674,6 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       } else if (command === 'launch-claude') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
         console.log(JSON.stringify(await launchClaudeQa(identity, args, checkedState, budget)));
-      } else if (command === 'launch-gpt') {
-        for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-        // A pass that fails after opening has replaced the previous launch all the same.
-        let cleanup = true;
-        const personalRoles = parseJsonObjectFlag(args['personal-roles'], '--personal-roles');
-        try { console.log(JSON.stringify(await launchGptQa(identity, { ...args, profile: qaProfile({ ...identity, personalRoles }) }, budget))); }
-        catch (error) { if (error.code === 'QA_PASS_EXISTS' || error.cause?.code === 'QA_PASS_EXISTS') cleanup = false; throw error; }
-        finally { if (cleanup) spawnQaWorkspaceCleanup(identity); }
       } else if (command === 'verify-claude') {
         const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
         if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);

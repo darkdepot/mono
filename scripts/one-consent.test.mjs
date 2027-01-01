@@ -8,8 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { checkIdea, checkResearch, checkResearchSnapshot, ideaFingerprint } from './idea-gate.mjs';
-import { dispatchIdea, ideaBinding, verifyIdeaArtifact } from './orchestrator/command-state.mjs';
-import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
+import { dispatchIdea, ideaBinding, ideaDispatchFixture, ideaProjectId, verifyIdeaArtifact } from './fixtures/idea-dispatch.mjs';
 import { compositionFixture } from './test-fixtures/design-gate.mjs';
 
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;

@@ -22,9 +22,9 @@ test('plugin layout shares the repository paths and reads VERSION identity', () 
     assert.deepEqual(layout.identity(), { packVersion: '0.22.0', surfaceRevision: currentProtocol });
     assert.equal(layout.skill('delivery'), path.join(root, 'skills/delivery/SKILL.md'));
     assert.equal(layout.template('pr-body.md'), path.join(root, 'templates/pr-body.md'));
-    assert.equal(layout.file('skills/orchestrator/templates/orchestrator-dispatch.md'), path.join(root, 'skills/orchestrator/templates/orchestrator-dispatch.md'));
+    assert.equal(layout.file('skills/orchestrator/templates/orchestrator-report.md'), path.join(root, 'skills/orchestrator/templates/orchestrator-report.md'));
     assert.equal(layout.policyDirectory, path.join(root, 'references'));
-    assert.equal(layout.script('gate.mjs'), path.join(root, 'scripts/gate.mjs'));
+    assert.equal(layout.script('pr-checks.mjs'), path.join(root, 'scripts/pr-checks.mjs'));
     assert.equal(identity(layout.identity()), true);
     assert.equal(identity({ ...layout.identity(), sourceCommit: null }), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -56,8 +56,10 @@ test('incompatible-update quiescence requires idle control and an empty registry
     fs.writeFileSync(path.join(root, 'control.json'), JSON.stringify({ state: 'idle' }));
     fs.writeFileSync(path.join(root, 'workers.json'), '{}');
     assert.equal(run().status, 0);
-    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ 'MONO-999': {} }));
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ 'MONO-999': { pid: process.pid } }));
     assert.match(run().stderr, /workers.json has 1 active worker/);
+    fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ 'MONO-999': { pid: 99999999 } }));
+    assert.equal(run().status, 0, 'dead legacy worker must not fail quiescence');
     fs.writeFileSync(path.join(root, 'workers.json'), '{}');
     for (const state of ['active', 'draining', 'paused']) {
       fs.writeFileSync(path.join(root, 'control.json'), JSON.stringify({ state }));
@@ -157,88 +159,35 @@ test('MONO-1133: compatibility with pinned 0.81.0 packs and delivery records cre
     assert.equal(layout081.skill('implementation'), path.join(pack081, 'skills/implement/SKILL.md'));
     assert.equal(layout081.skill('orchestrator'), path.join(pack081, 'skills/orchestrate/SKILL.md'));
 
-    // Current pack resolves legacy skill aliases forward too, and reviewRoleAsset supports both layouts.
+    // Current pack resolves legacy skill aliases forward too.
     const currentLayout = packLayout(checkout);
     assert.equal(currentLayout.skill('deliver'), path.join(checkout, 'skills/delivery/SKILL.md'));
     assert.equal(currentLayout.skill('implement'), path.join(checkout, 'skills/implementation/SKILL.md'));
     assert.equal(currentLayout.skill('orchestrate'), path.join(checkout, 'skills/orchestrator/SKILL.md'));
-
-    const { reviewRoleAsset } = await import('./code-review.mjs');
-    assert.equal(reviewRoleAsset(pack081, 'reviewer.md'), path.join(pack081, 'skills/code-review/reviewer.md'));
-    assert.equal(reviewRoleAsset(pack081, 'reviewer.schema.json'), path.join(pack081, 'skills/code-review/reviewer.schema.json'));
-    assert.equal(reviewRoleAsset(checkout, 'reviewer.md'), path.join(checkout, 'scripts/code-review/reviewer.md'));
-
-    // 2. Saved 0.81.0 workers.json + phase report (packVersion 0.81.0, stage mono-deliver, next mono:preflight) stay valid and publishable.
-    const stateRoot = path.join(scratch, 'state');
-    const worktree = path.join(scratch, 'worktree');
-    fs.mkdirSync(worktree, { recursive: true });
-    const head = 'a'.repeat(40);
-    const sourceCommit = 'b'.repeat(40);
-    const workerEntry = {
-      issue: 'MONO-900',
-      transport: 'codex-cli',
-      stage: 'mono-deliver',
-      attempt: 1,
-      packRoot: pack081,
-      packVersion: '0.81.0',
-      sourceCommit,
-      surfaceRevision: currentProtocol,
-      worktree,
-      branch: 'owner/MONO-900-legacy',
-      delivery_skill: path.join(pack081, 'skills/deliver/SKILL.md'),
-      log: path.join(stateRoot, 'logs/MONO-900-mono-deliver-a1.jsonl'),
-      pid: null,
-    };
-    write(path.join(stateRoot, 'workers.json'), { 'MONO-900': workerEntry });
-    write(path.join(stateRoot, 'reports/MONO-900-criteria-a1.json'), {
-      schemaVersion: 1,
-      issue: 'MONO-900',
-      attempt: 1,
-      source: path.join(stateRoot, 'snapshots/MONO-900/issue.md'),
-      source_digest: 'd'.repeat(64),
-      captured_at: '2026-12-23T12:00:00.000Z',
-      criteria: ['Критерий задачи'],
-    });
-    const legacyCodeReport = path.join(scratch, 'legacy-code-report.json');
-    const publishedReport = path.join(stateRoot, 'reports/MONO-900-phase-code.json');
-    write(legacyCodeReport, {
-      issue: 'MONO-900',
-      stage: 'mono-deliver',
-      attempt: 1,
-      packVersion: '0.81.0',
-      sourceCommit,
-      surfaceRevision: currentProtocol,
-      kind: 'phase',
-      phase: 'code',
-      sequence: 1,
-      head,
-      phase_result: 'implemented-needs-preflight',
-      status: 'green',
-      next: 'mono:preflight',
-      summary: 'Реализация готова на 0.81.0.',
-      criteria: [{
-        criterion: 'Критерий задачи',
-        done: true,
-        outcome: 'confirmed',
-        proof: 'node --test scripts/plugin-layout.test.mjs',
-        result: 'exit 0, тест прошёл',
-        head,
-        worktree_fingerprint: 'c'.repeat(64),
-      }],
-      not_built: [],
-      not_verified: [],
-      capsule: { phase: 'code', head, decisions: [], writable_roots: [worktree] },
-    });
-    const publish = spawnSync(process.execPath, [
-      path.join(checkout, 'scripts/delivery-state.mjs'),
-      'publish', '--report', legacyCodeReport, '--output', publishedReport, '--root', stateRoot,
-    ], { encoding: 'utf8' });
-    assert.equal(publish.status, 0, publish.stderr + publish.stdout);
-    const saved = JSON.parse(fs.readFileSync(publishedReport, 'utf8'));
-    assert.equal(saved.packVersion, '0.81.0');
-    assert.equal(saved.stage, 'mono-deliver');
-    assert.equal(saved.phase_result, 'implemented-needs-preflight');
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test('MONO-1485 R2: P2 #14 dead legacy attempt is not active and does not block update or cache cleanup', async t => {
+  const { updateBlockers, verifyQuiescence } = await import('./verify-pack-state.mjs');
+  const { attemptState } = await import('./legacy-workers.mjs');
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r2-dead-legacy-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const folder = path.join(scratch, 'plugin'), product = path.join(scratch, 'demo');
+  fs.mkdirSync(folder, { recursive: true });
+  fs.mkdirSync(product, { recursive: true });
+  const deadEntry = { issue: 'MONO-999', attempt: 1, stage: 'mono-deliver', pid: 99999999, procStart: 'Mon Jan  1 00:00:00 2001', packRoot: folder };
+  fs.writeFileSync(path.join(product, 'workers.json'), JSON.stringify({ 'MONO-999': deadEntry }));
+  fs.writeFileSync(path.join(product, 'control.json'), JSON.stringify({ state: 'idle' }));
+
+  assert.notEqual(attemptState(product, deadEntry).state, 'active', 'dead legacy process must not be classified as active');
+  assert.deepEqual(updateBlockers(folder, scratch).blockers, [], 'dead legacy process must not block update or cache cleanup');
+  assert.doesNotThrow(() => verifyQuiescence({ state: 'idle' }, { 'MONO-999': deadEntry }), 'dead legacy process must not fail quiescence');
+
+  // Live worker still blocks.
+  const liveEntry = { ...deadEntry, pid: process.pid, procStart: null };
+  fs.writeFileSync(path.join(product, 'workers.json'), JSON.stringify({ 'MONO-999': liveEntry }));
+  assert.equal(updateBlockers(folder, scratch).blockers.length, 1, 'live worker must still block update');
+  assert.throws(() => verifyQuiescence({ state: 'idle' }, { 'MONO-999': liveEntry }), /not quiescent/);
 });

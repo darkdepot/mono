@@ -6,9 +6,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs";
 import { productCatalogsFile, recordProductCatalog } from "./decision-storage.mjs";
 import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
-import { MAC_TESTS, missingMacTest, runHostVerification } from "./gate.mjs";
-import { directoryEntries, recoverHostRun, settleHostRun } from "./review-rounds.mjs";
-import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
+import { MAC_TESTS, missingMacTest, runHostVerification, directoryEntries, recoverHostRun, settleHostRun } from "./host-verification.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
 import { enqueueReleaseUpdate } from "./linear-sync.mjs";
 import { extractIssueKey } from "./speed-report.mjs";
@@ -283,13 +281,6 @@ export function releaseVerificationRequired({ repo, tag, commit, root = null, gi
   }
   if (tagCiEnabled) {
     return { required: true, reason: `ciVerification включена на ${tag}: проверка выпуска остаётся обязательной`, tagConfig, previous: null };
-  }
-  if (root) {
-    const activeCi = unfinishedCiPinnedAttempts(root);
-    if (activeCi.length) {
-      const names = activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ""}`).join(", ");
-      return { required: true, reason: `есть незавершённые попытки с пином CI (${names}): проверка выпуска остаётся обязательной`, tagConfig, previous: null };
-    }
   }
   const ghRepo = parseGithubRepo(repo, { env, githubRepo });
   if (!ghRepo) {
@@ -663,7 +654,8 @@ export async function verifyPackRelease({
   const pinsFile = path.join(evidenceRoot, "pins.json");
   fs.mkdirSync(evidenceRoot, { recursive: true });
   return withLock(path.join(evidenceRoot, `verify-${tree}.lock`), async () => {
-    await recoverReleaseHostRuns(evidenceRoot, tree);
+    // Recover only dead/interrupted markers for this tree under verify-${tree}.lock; never touch foreign trees.
+  await recoverReleaseHostRuns(evidenceRoot, tree);
     const collectionId = `release-verify:${tree}:${Date.now()}-${process.pid}`;
     const totalStart = Date.now();
     const startedAt = new Date(totalStart).toISOString();

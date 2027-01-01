@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { dispatchIdea } from './orchestrator/command-state.mjs';
+import { dispatchIdea } from './fixtures/idea-dispatch.mjs';
 
 const samples = new URL('./fixtures/initiative-gate/', import.meta.url);
 const hash = text => createHash('sha256').update(text).digest('hex');

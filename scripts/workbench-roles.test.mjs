@@ -9,7 +9,6 @@ import './workbench-linear.fixtures.mjs';
 import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { section } from './orchestrator/design-snapshot.mjs';
-import { acceptanceCriteria } from './delivery-criteria.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, PLUGIN_ROLES, PLUGIN_SCOUTS, selectWorkbenchRole } from './workbench-roles.mjs';
 import { agentFilesLedgerPath, archiveLegacyAgentFiles } from './workbench-install.mjs';
@@ -423,8 +422,7 @@ test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-i
     ].join('\n');
     assert.match(section(issueBody, 'Цель PR', true), new RegExp(task.goal));
     assert.match(section(issueBody, 'Зависимости', true), new RegExp(task.dep));
-    const criteria = acceptanceCriteria(issueBody);
-    assert.deepEqual(criteria, [`${task.goal} проверено тестом без повторного пересказа этапов.`]);
+    assert.match(section(issueBody, 'Критерии приемки', true), new RegExp(`Готово, когда:\\n- ${task.goal} проверено тестом без повторного пересказа этапов\\.`));
   }
 });
 

@@ -97,10 +97,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 ## Что Mono делает на вашем компьютере
 
 - **Запуск без вопросов о разрешениях.** Исполнители работают в прямых видимых сессиях вашего хоста. Вспомогательные неинтерактивные запуски (ревьюеры, разведчики, проверка QA) в **Claude Code** и **Antigravity** запускаются без диалогов подтверждения (в Claude Code — с флагом `--dangerously-skip-permissions`), а в **Codex** — через `codex exec --json` с наследованием настроек вашего Codex CLI. В Claude Code плагин также регистрирует хук `SessionStart` на сжатие чата (`scripts/compact-hint.mjs`), чтобы напоминать оркестратору путь к установленной версии.
-- **Автослияние зелёных PR.** По умолчанию оркестратор сам вливает PR после зелёного ревью, проверок и CI (`orchestration.delivery.autoMerge: true`). Чтобы вливать вручную, добавьте в `.agents/mono.config.json`:
-  ```json
-  "orchestration": { "delivery": { "autoMerge": false } }
-  ```
+- **Слияние и выкладка зелёных PR.** Управляющая сессия вливает зелёный PR явно через `mono:deploy` (`deploy.mjs merge --request <файл>`, внутри вызывающий `gh pr merge --match-head-commit`) после ревью в отдельной видимой сессии на модели другого семейства, зелёных проверок GitHub и (для рискованных задач) проверки `mono:qa`. Фоновое автослияние удалено; старый ключ `orchestration.delivery.autoMerge` в `.agents/mono.config.json` принимается схемой без ошибок и ни на что не влияет.
 - **Папки и файлы на диске.**
   - `~/.mono/` (в старых установках `~/.mono-agent-workflow/`): выпуски для Codex (`releases/`), состояние оркестратора, журналы и отчёты (`orchestrator/`), доказательства проверок (`evidence/`), снимки дизайна (`design/`) и записи решений (`decisions/`).
   - В каталоге профиля Claude Code (по умолчанию `~/.claude/plugins/`): кэш маркетплейса и плагина `mono@mono-marketplace`.
@@ -131,7 +128,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 
 ```text
 Подготовка   Idea → Research → Discovery → Design* → Tech Evaluation* → Handoff
-Доставка     Implementation → Ship (через круг ревью в Delivery) → QA* → Deploy
+Доставка     Implementation (в Delivery) → Code Review → Ship → QA* → Deploy
 
 * только когда это нужно работе
 ```
@@ -154,11 +151,11 @@ node scripts/project-config.mjs --repo /path/to/product --check
 | Скилл | Что делает |
 | --- | --- |
 | [mono:implementation](skills/implementation/SKILL.md) | Пишет код одной задачи в отдельной рабочей копии и доказывает каждый критерий готовности. |
-| [mono:ship](skills/ship/SKILL.md) | После обязательного круга ревью внутри `mono:delivery` открывает и доводит PR, отвечает на замечания и ждёт CI. |
+| [mono:ship](skills/ship/SKILL.md) | Обновляет описание PR, проверяет статусы и защиту ветки на HEAD и выводит PR из черновика к слиянию. |
 | [mono:qa](skills/qa/SKILL.md) | Независимый тестировщик проверяет задачу или проект на отдельной копии; до слияния его ждут рискованные задачи. |
 | [mono:deploy](skills/deploy/SKILL.md) | Вливает зелёный PR, подтверждает версию у пользователей, проверяет и при поломке откатывает. |
 | [mono:issue](skills/issue/SKILL.md) | Короткий путь для правки на один PR без проекта: создаёт одну задачу и просит её утвердить. |
-| [mono:delivery](skills/delivery/SKILL.md) | Одна сессия исполнителя, которая подряд проходит Implementation, локальные проверки с кругом ревью и Ship. |
+| [mono:delivery](skills/delivery/SKILL.md) | Одна видимая сессия исполнителя, которая проходит Implementation, проверки и открывает черновой PR с зелёным CI. |
 | [mono:orchestrator](skills/orchestrator/SKILL.md) | Управляющая сессия продукта: запускает исполнителей, следит за ними и ведёт выкладку. |
 | [mono:review](skills/review/SKILL.md) | Проверка готовности входов, качества документов Linear и ручное ревью ветки. Ничего не меняет. |
 
@@ -172,7 +169,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 | `workflows` | Команды документации; Ship и ответы на ревью встроены |
 | `deploy.targets` | Утверждённые цели `vercel`, `local`, `command`, `pack`, `none`; старые настройки выкладки игнорируются |
 | `orchestration.transport` | Устаревшее поле старого фонового запуска: принимается схемой без ошибок и не влияет на видимые сессии (агент и модель задаются в `models.roles`) |
-| `orchestration.delivery.autoMerge` | Включено ли автослияние зелёных PR (`true` по умолчанию; `false` выключает его) |
+| `orchestration.delivery.autoMerge` | Устаревшее поле фонового автослияния: принимается схемой без ошибок и не влияет на работу (слияние ведёт `mono:deploy`) |
 | `design.tool` | `paper`, `wonder` или `figma` для этапа Design; если не задан, этап один раз спросит и запомнит ответ |
 | `qa` | Как независимый тестировщик запускает и проверяет продукт; `"qa": {"beforeMerge": false}` выключает проверку до слияния |
 | `models.roles.<роль>.model` | Модель роли: имя закрепляет её за продуктом, `gpt-latest`, `claude-latest` или `gemini-latest` следует за актуальной моделью семейства |

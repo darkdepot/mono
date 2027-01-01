@@ -47,7 +47,7 @@ node <корень>/scripts/agent-launch.mjs scout --role <scout|idea-helper> [-
 Для `web-scout` (`--role scout --kind web`) на любом хосте запуск всегда идёт в карантинном `claude-cli`:
 пустая временная папка `cwd`, очищенное окружение без приватных токенов (сохраняется вход Claude, включая `CLAUDE_CONFIG_DIR`, провайдера из настроек и прокси),
 флаги `--tools WebSearch,WebFetch --strict-mcp-config --mcp-config <tmp> --setting-sources "" --disable-slash-commands --no-session-persistence`
-и временный `public-mcp.json` (`0o600`, удаляется в `finally`, в логи не попадает) с публичными HTTP MCP (`exa`, `deepwiki`, `grep`, `context7`; при `EXA_API_KEY` добавляются `agent_tools` и `x-api-key`, при `NIA_API_KEY` добавляется `nia`).
+и временный `public-mcp.json` (`0o600`, удаляется в `finally`, в логи не попадает) с публичными HTTP MCP (`exa`, `deepwiki`, `grep`, `context7`; при `EXA_API_KEY` добавляются `agent_tools` и `x-api-key`, при `GITHITS_API_TOKEN` добавляется публичный `githits` для открытого кода: `list`, `grep`, `read` по точному SHA или символу, `code_diff`, `research`, `get_example`, строго без приватных данных).
 В задание `web-scout` передавай только обезличенный вопрос и общие рамки (без приватного названия продукта, ключа команды Linear, локальных путей, личных данных и полного брифа).
 По событию `system.init` проверяется белый список инструментов и MCP-серверов: любой лишний инструмент или сервер сразу останавливает запуск.
 Недоступность отдельного публичного MCP не срывает карантин: разведчик работает с оставшимися и отмечает, чего не было (список возвращается в `unavailableMcp`).

@@ -6,14 +6,14 @@
 
 - **Возврат и ожидание**: исполнитель доводит проверки GitHub до зелёных на `HEAD` и возвращает PR сообщением. Отдельного наблюдателя взамен сторожа нет: состояние живёт в Linear, PR и `ledger.md`. После сна, обрыва или конца лимита напиши той же сессии; если не отвечает — открой новую в той же ветке (`<корень>/references/workbench.md#видимые-сессии-ролей-основной-путь`). Дрейф объёма уводи через `scope-drift-needs-handoff` в `mono:handoff`.
 - **Ревью на другой модели**: на открытый PR с зелёными проверками открой отдельную видимую сессию ревьюера (`mono:review code`) на модели другого семейства (`<корень>/references/workbench.md`). Только чтение, проверяет точный `HEAD`. Лимит прежний: 2 строгих круга и 1 `recheck-only` без новых блокеров, остаток — одной задачей в Triage. Блокируют только достижимые поломки (видимый сбой, неверный результат, потеря/порча данных, уязвимость); советы и новые ограничения не блокируют. Замечания возвращай в сессию исполнителя.
-- **Живой прогон**: если основной сценарий проверяет управляющая сессия, прогони его на `HEAD`, опубликуй и перечитай «Живой прогон: ...» в задаче и запиши исход: `node '<корень>/scripts/orchestrator/qa.mjs' live-run --root <DIR> --issue <KEY> --head <SHA> --outcome passed|failed --report <comment URL> [--reason <текст>] [--replace]` (`--reason` обязателен при `failed` и `--replace`; для старых попыток по-прежнему `--pins`).
+- **Живой прогон**: если основной сценарий проверяет управляющая сессия, прогони его на `HEAD`, опубликуй и перечитай «Живой прогон: ...» в задаче и запиши исход: `node '<корень>/scripts/orchestrator/qa.mjs' live-run --root <DIR> --issue <KEY> --head <SHA> --outcome passed|failed --report <comment URL> [--reason <текст>] [--replace]` (`--reason` обязателен при `failed` и `--replace`).
 
 ## Сверка экранов до ревью
 
 Для задачи с утверждённым макетом и рецептом QA (кроме `qa.screenCheck: false` и `hostVerification: true`) запусти `mono:qa` в `given-version` на проверяемом `HEAD` (для мобильного стенда прямой задачи займи место без номера попытки: `sim-seats.mjs hold --config <конфиг> --kind pinned --issue <KEY> --head <SHA> --expectations <digest> --repo <копия> --continuation auto`, либо `--kind stand --issue <KEY> --launch <id>` без списка ожиданий):
 
-1. Сохрани пункты: `qa.mjs screen-items --root <DIR> --issue <KEY> --head <SHA> --items <file> [--design <design.json>]` (привязка `--design` сохраняется вместе со списком; для уже начатых фоновых попыток — `--pins <pins>`, результат в `consumed/KEY-aN/screen-check/<head>.json`).
-2. Запиши итог: `qa.mjs screen-check --root <DIR> --issue <KEY> --head <SHA> (--findings <file> | --outcome passed|mismatches [--replace --reason <текст>]) --report <link>` (сохранённый в `screen-items` макет подхватывается автоматически; повторный `--outcome` на том же `HEAD` требует `--replace --reason`).
+1. Сохрани пункты: `qa.mjs screen-items --root <DIR> --issue <KEY> --head <SHA> --items <file> [--design <design.json>]` (привязка `--design` сохраняется вместе со списком).
+2. Запиши итог в `qa/<KEY>/screen-check/<head>.json`: `qa.mjs screen-check --root <DIR> --issue <KEY> --head <SHA> (--findings <file> | --outcome passed|mismatches [--replace --reason <текст>]) --report <link>` (сохранённый в `screen-items` макет подхватывается автоматически; повторный `--outcome` на том же `HEAD` требует `--replace --reason`).
 3. Расхождения (`holds`/`blocked`) оформи комментарием «Изменение задачи» и верни исполнителю; при `passed` комментарий не пишется.
 4. После двух неудачных кругов по одному экрану выбери исход (правка кода, обновление макета или допустимое отличие; при смене продукта или в проекте владельца спроси владельца). Принятие отличия или обновление макета запиши через `qa.mjs screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <URL>]`.
 
@@ -42,7 +42,7 @@
 ### Публикация QA
 
 Через `scripts/orchestrator/qa.mjs` (`--root <state> --issue <KEY> --head <SHA> [--scope task|project]`):
-1. Основной запуск — [отдельная сессия QA](<корень>/references/workbench.md#отдельная-сессия-qa) через `open` (вне Workbench: `launch-gpt` или помощник Claude).
+1. Основной запуск — [отдельная сессия QA](<корень>/references/workbench.md#отдельная-сессия-qa) через `open` (вне Workbench в чате Claude — `launch-claude`).
 2. Сохранение и закрытие: `publish --part report`, затем `progress settle` (для `no-behavior` проход закрывает сам отчёт).
 3. Публикация любого вердикта: тело из `publication-body --launch-id <id>` и главное видео в задаче Linear, обратное чтение, скачивание видео и `confirm-publication --launch-id <id> --comment-id <id> --body-file <file> [--attachment-id <id> --downloaded-file <path>]`. Для закрытого прохода с видео неподтверждённая публикация остаётся долгом и слияние не держит (для `no-behavior` подтверждение нужно до слияния).
 

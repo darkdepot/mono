@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежит <!-- count:references -->36<!-- /count --> файлов с правилами для скиллов и требованиями к документам.
+summary: В папке references/ лежит <!-- count:references -->34<!-- /count --> файлов с правилами для скиллов и требованиями к документам.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -71,7 +71,6 @@ sources:
 | --- | --- |
 | [`execution-quality.md`](../../references/execution-quality.md) | Как доказать результат изменения |
 | [`readiness-gates.md`](../../references/readiness-gates.md) | Риски и условия перехода между этапами |
-| [`review-admission.md`](../../references/review-admission.md) | Условия допуска к проверке кода |
 
 ## Тестирование
 
@@ -82,4 +81,3 @@ sources:
 | [`qa-recipes.md`](../../references/qa-recipes.md) | Как подготовить копию продукта и собрать записи |
 | [`cloud-mac.md`](../../references/cloud-mac.md) | Запасной облачный Mac для проверок `mobile`/`macos` и macOS-выпусков, когда свой Mac недоступен |
 | [`qa-claude-launch.md`](../../references/qa-claude-launch.md) | Запуск тестировщика на Claude |
-| [`qa-gpt-launch.md`](../../references/qa-gpt-launch.md) | Запуск тестировщика на GPT |
