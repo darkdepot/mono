@@ -272,6 +272,85 @@ export async function reapHostTempProcesses(tempRoot, {
   return found.matches;
 }
 
+function snapshotEvidenceDir(dir) {
+  const entries = {};
+  if (!fs.existsSync(dir)) return entries;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    const file = path.join(dir, name);
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isFile()) {
+        const content = fs.readFileSync(file);
+        entries[file] = { hash: crypto.createHash("sha256").update(content).digest("hex"), content: content.toString("base64") };
+      } else {
+        entries[file] = { nonFile: true };
+      }
+    } catch {}
+  }
+  return entries;
+}
+
+function captureEvidenceSnapshot(evidenceRoot) {
+  return {
+    ...snapshotEvidenceDir(evidenceRoot),
+    ...snapshotEvidenceDir(path.join(evidenceRoot, "history")),
+  };
+}
+
+function reconcileEvidenceSnapshot(evidenceRoot, snapshot = {}) {
+  const touched = [];
+  const quarantineDir = path.join(evidenceRoot, "quarantine");
+  const quarantine = (file) => {
+    try {
+      fs.mkdirSync(quarantineDir, { recursive: true });
+      fs.renameSync(file, path.join(quarantineDir, `${Date.now()}-${path.basename(file)}`));
+    } catch {
+      try { fs.rmSync(file, { force: true }); } catch {}
+    }
+  };
+  for (const [file, before] of Object.entries(snapshot)) {
+    let stat = null;
+    try { stat = fs.lstatSync(file); } catch {}
+    if (!stat) {
+      touched.push(`missing ${path.basename(file)}`);
+      if (before.content !== undefined) {
+        try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, Buffer.from(before.content, "base64")); } catch {}
+      }
+      continue;
+    }
+    if (!stat.isFile()) {
+      if (!before.nonFile) {
+        touched.push(`replaced ${path.basename(file)}`);
+        quarantine(file);
+        if (before.content !== undefined) {
+          try { fs.writeFileSync(file, Buffer.from(before.content, "base64")); } catch {}
+        }
+      }
+      continue;
+    }
+    const content = fs.readFileSync(file);
+    const hash = crypto.createHash("sha256").update(content).digest("hex");
+    if (hash !== before.hash) {
+      touched.push(`modified ${path.basename(file)}`);
+      if (before.content !== undefined) {
+        try { fs.writeFileSync(file, Buffer.from(before.content, "base64")); } catch {}
+      }
+    }
+  }
+  for (const dir of [evidenceRoot, path.join(evidenceRoot, "history")]) {
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".json")) continue;
+      const file = path.join(dir, name);
+      if (Object.hasOwn(snapshot, file)) continue;
+      touched.push(`unexpected ${name}`);
+      quarantine(file);
+    }
+  }
+  return touched.length ? `evidence changed during host verification: ${touched.join("; ")}` : null;
+}
+
 export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
   const marker = hostRunMarker(evidenceRoot, collectionId);
   const root = hostRunRoot(pinsFile);
@@ -289,6 +368,7 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
       startedAt: new Date().toISOString(),
       headDirectories: [snapshotRoot],
       historyDirectories: [path.join(snapshotRoot, "history")],
+      evidenceSnapshot: captureEvidenceSnapshot(snapshotRoot),
     };
     atomicJson(marker, state);
     options?.onOpen?.(state);
@@ -310,9 +390,10 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
   afterStop?.();
   const root = hostRunRoot(pinsFile);
   const settle = () => {
+    const touched = state.evidenceSnapshot ? reconcileEvidenceSnapshot(evidenceRoot, state.evidenceSnapshot) : null;
     removeHostCheckout(evidenceRoot, collectionId);
     fs.rmSync(marker, { force: true });
-    return "host run interrupted";
+    return touched ?? "host run interrupted";
   };
   if (markerState) return withLockSync(path.join(root, "launch.lock"), settle);
   return withLockSync(path.join(root, "launch.lock"), () => {
@@ -337,8 +418,10 @@ export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker
       inaccessible = true;
     }
     const state = markerState ?? current;
-    if (!state) return inaccessible ? { touched: `marker unavailable: ${markerError}` } : { gone: true };
+    if (!state) return inaccessible ? { touched: `evidence changed during host verification: marker unavailable: ${markerError}` } : { gone: true };
     if (state.collectionId !== collectionId || !samePath(state.pinsFile, pinsFile)) return null;
+    const snapshotRoot = resolvedLocation(evidenceRoot);
+    const touched = state.evidenceSnapshot ? reconcileEvidenceSnapshot(snapshotRoot, state.evidenceSnapshot) : null;
     if (!keepMarker) removeHostCheckout(evidenceRoot, collectionId);
     const pending = keepMarker || inaccessible;
     try {
@@ -346,10 +429,10 @@ export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker
       else if (markerError) atomicJson(marker, state);
     } catch (error) {
       markerError = [markerError, error.message].filter(Boolean).join("; ");
-      return { touched: `marker unavailable: ${markerError}`, pending: true };
+      return { touched: `evidence changed during host verification: marker unavailable: ${markerError}`, pending: true };
     }
-    if (markerError) return { touched: `marker unavailable: ${markerError}`, pending };
-    return { touched: null, pending };
+    if (markerError) return { touched: touched ? `${touched}; marker unavailable: ${markerError}` : `evidence changed during host verification: marker unavailable: ${markerError}`, pending };
+    return { touched, pending };
   }) ?? { gone: true };
 }
 
