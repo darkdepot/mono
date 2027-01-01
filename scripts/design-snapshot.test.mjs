@@ -225,7 +225,7 @@ test('MONO-1483: legacy tool=page design fails stale-images without local archiv
   fs.writeFileSync(issueFile, f.body);
   const dumpDir = path.join(f.source, 'design-input');
   const commentsFile = path.join(dumpDir, 'comments-1.json');
-  const stableCommentUrl = `https://linear.app/darkdepot/project/demo#comment-${recordId}`;
+  const stableCommentUrl = `https://linear.app/example/project/demo#comment-${recordId}`;
   fs.writeFileSync(commentsFile, fs.readFileSync(commentsFile, 'utf8')
     .replace('paper=https://app.paper.design/file/demo', `canvas=${stableCommentUrl} tool=page`));
 
