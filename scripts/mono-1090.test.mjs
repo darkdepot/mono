@@ -17,7 +17,6 @@ import { HOST_ENTRY_VERSION, claudeEntryDir, claudeEntryResolverPath, entryFileD
 import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { createOperation, readOperation } from './workbench-operation.mjs';
-import { checkCodexCompatibility, guard } from './orchestrator/launch.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -197,16 +196,6 @@ test('MONO-1090: install runs without global product locks, installer halt, hold
   assert.equal(readJson(path.join(f.claude, 'settings.json')).hooks, undefined, 'no U3 PreToolUse hook injected');
   assert.equal(readOperation(f.root), null, 'operation closed immediately without collecting wait');
 
-  // Astra #1: halt: true ALWAYS wins regardless of any leftover operationId (both start and resume)!
-  assert.throws(() => guard(f.root, false), /остановлено|halt/i, 'explicit owner halt must block start');
-  assert.throws(() => guard(f.root, true), /остановлено|halt/i, 'explicit owner halt must block resume');
-  atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: 'op-stale-installer' });
-  assert.throws(() => guard(f.root, false), /остановлено|halt/i, 'halt: true with operationId must STILL block start');
-  assert.throws(() => guard(f.root, true), /остановлено|halt/i, 'halt: true with operationId must STILL block resume');
-
-  // Verify removed runtime gates always allow:
-  assert.equal(checkCodexCompatibility({ root: f.root, home: f.home }).allowed, true);
-
   // Verify upgrade 1.1.0 -> 1.2.0 also succeeds with live holder & leaves old 1.1.0 cache intact!
   const r2 = await runInst(f.v12.tag, f.v12.sha);
   assert.equal(r2.code, 0, JSON.stringify(r2));
@@ -267,7 +256,6 @@ test('MONO-1090: stale unfinished v0.75.1.progress.json never blocks --check-adm
   assert.equal(oldProg.pauseActive, false);
   // Astra #1: installer MUST NEVER clear control.json.halt even when operationId is present!
   assert.deepEqual(readJson(path.join(f.root, 'control.json')), { state: 'active', halt: true, operationId: 'op-old-0751' }, 'halt: true with operationId must remain untouched across install');
-  assert.throws(() => guard(f.root, false), /halt:/u);
   assert.equal(readOperation(f.root), null);
 
   // 3. When owner halt (NO operationId) is set alongside an unfinished old journal, owner halt is preserved!

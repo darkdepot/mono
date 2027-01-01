@@ -17,7 +17,6 @@ import { settingsCheck, settingsApply, settingsChoose, settingsRefuse, readersSt
 import { probeLoginStatus } from './login-preflight.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { latestDesignApproval } from './idea-gate.mjs';
-import { resolveWorkerPins, spawnWorker } from './orchestrator/launch.mjs';
 import { chainStub } from './fixtures/workbench.mjs';
 import { QA_REGISTRY } from './qa-recipe.mjs';
 
@@ -704,20 +703,6 @@ test('MONO-645: saving QA, startup and a new launch agree about the worker confl
         assert.deepEqual(startup.errors, []);
         assert.deepEqual(scoped.errors, []);
       }
-
-      const git = (...args) => {
-        const result = spawnSync('git', ['-C', f.repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-          '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8' });
-        assert.equal(result.status, 0, result.stderr);
-        return result.stdout.trim();
-      };
-      git('init', '-b', 'main');
-      git('add', CONFIG_FILE);
-      git('commit', '-m', 'saved worker settings');
-      const request = { root: f.options.root, worktree: f.repo, base: git('rev-parse', 'HEAD'),
-        issue: 'MONO-645', role: callable };
-      if (explicit) await assert.rejects(spawnWorker(request), conflict);
-      else assert.equal(resolveWorkerPins(request).roles[callable].engine, 'claude');
     }
   }
 });

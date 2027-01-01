@@ -782,8 +782,7 @@ test('MONO-978: linearEstimates.scale defaults to tshirt, validates all 4 scales
   assert.deepEqual([row.resolved, row.source], ['exponential', 'product']);
 });
 
-test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defaults to false, validates boolean, and pins on dispatch', async () => {
-  const { dispatchDeliveryPins } = await import('./orchestrator/dispatch.mjs');
+test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defaults to false and validates boolean', async () => {
   assert.equal(defaults.delivery.hostVerificationDarwinUserTemp, false);
   assert.equal(runtime.deliveryConfig().hostVerificationDarwinUserTemp, false);
   assert.equal(runtime.deliveryConfig({ orchestration: { delivery: { hostVerificationDarwinUserTemp: true } } }).hostVerificationDarwinUserTemp, true);
@@ -794,11 +793,6 @@ test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defa
       /orchestration\.delivery\.hostVerificationDarwinUserTemp must be true or false/,
     );
   }
-  assert.deepEqual(dispatchDeliveryPins({ orchestration: { delivery: { hostVerification: true } } }), { hostVerification: true });
-  assert.deepEqual(
-    dispatchDeliveryPins({ orchestration: { delivery: { hostVerification: true, hostVerificationDarwinUserTemp: true } } }),
-    { hostVerification: true, hostVerificationDarwinUserTemp: true },
-  );
 });
 
 const OLD_CONFIG = '.agents/mono-workflow.config.json', OLD_CHOICES = '.agents/mono-workflow.choices.json';

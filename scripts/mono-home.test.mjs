@@ -478,9 +478,6 @@ test('MONO-1284: unmounted disk prints one clear message without stack trace and
   const show = spawnSync(process.execPath, ['scripts/settings-show.mjs', '--config', cfg], { env, encoding: 'utf8' });
   assert.notEqual(show.status, 0);
   assert.match(show.stderr, singleLine);
-  const watch = spawnSync(process.execPath, ['scripts/watch-workers.mjs', '--root', path.join(home, NEW, 'orchestrator/demo'), '--once'], { env, encoding: 'utf8' });
-  assert.notEqual(watch.status, 0);
-  assert.match(watch.stderr, singleLine);
   const pack = spawnSync(process.execPath, ['scripts/pack-install.mjs', '--tag', 'v1.0.0'], { env, encoding: 'utf8' });
   assert.equal(pack.status, 1);
   assert.equal(pack.stderr, '');
@@ -533,68 +530,6 @@ test('MONO-1254: a checkout and its git worktree inside the folder work by both 
     assert.match(git(at(name, 'copy'), 'worktree', 'list'), /tree/);
   }
   assert.equal(git(at(NEW, 'copy'), 'rev-list', '--count', 'side'), '3');
-});
-
-test('MONO-1295: watcher refuses symlinked product folder without writing outside, while symlinked ~/.mono still works', async t => {
-  const home = makeHome(t), at = (...names) => path.join(home, ...names);
-  const external = at('disk/MonoData'), outside = at('outside');
-  folder(home, 'disk/MonoData/orchestrator/demo');
-  folder(home, 'outside');
-  link(home, NEW, external);
-  const env = { HOME: home, PATH: process.env.PATH };
-
-  // 1. Legitimate case: ~/.mono is a symlink to another disk, real orchestrator/demo inside it works.
-  atomicJson(path.join(external, 'orchestrator/demo/control.json'), { state: 'active', halt: true });
-  atomicJson(path.join(external, 'orchestrator/demo/workers.json'), {});
-  const okOnce = spawnSync(process.execPath, ['scripts/watch-workers.mjs', '--root', at(NEW, 'orchestrator/demo'), '--once'], { env, encoding: 'utf8' });
-  assert.equal(okOnce.status, 0, okOnce.stderr);
-  assert.equal(fs.existsSync(path.join(external, 'orchestrator/demo/events.jsonl')), true);
-
-  // 2. Product folder replaced by a symlink pointing outside: watcher refuses and writes nothing outside.
-  const swapped = path.join(external, 'orchestrator/swapped');
-  fs.symlinkSync(outside, swapped);
-  atomicJson(path.join(outside, 'control.json'), { state: 'active', halt: true });
-  atomicJson(path.join(outside, 'workers.json'), {});
-  const badOnce = spawnSync(process.execPath, ['scripts/watch-workers.mjs', '--root', at(NEW, 'orchestrator/swapped'), '--once'], { env, encoding: 'utf8' });
-  assert.notEqual(badOnce.status, 0, 'watcher must refuse symlinked product folder');
-  assert.equal(fs.existsSync(path.join(outside, 'events.jsonl')), false, 'must not write events.jsonl outside');
-  assert.equal(fs.existsSync(path.join(outside, 'watcher.json')), false, 'must not write watcher.json outside');
-
-  // 3. Running watcher whose product folder is swapped mid-run stops without writing into the symlink target.
-  const liveDir = path.join(external, 'orchestrator/live');
-  const liveOutside = at('outside-live');
-  folder(home, 'disk/MonoData/orchestrator/live');
-  folder(home, 'outside-live');
-  atomicJson(path.join(liveDir, 'control.json'), { state: 'active', halt: true });
-  atomicJson(path.join(liveDir, 'workers.json'), {});
-  atomicJson(path.join(liveOutside, 'control.json'), { state: 'active', halt: true });
-  atomicJson(path.join(liveOutside, 'workers.json'), {});
-
-  const child = spawn(process.execPath, ['scripts/watch-workers.mjs', '--root', at(NEW, 'orchestrator/live'), '--interval-sec', '1'], {
-    env, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  try {
-    // The pulse opens a scan and the halt event follows it: swapping between them would test a scan already running.
-    const deadline = Date.now() + 10_000;
-    while (!fs.existsSync(path.join(liveDir, 'events.jsonl')) && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
-    assert.equal(fs.existsSync(path.join(liveDir, 'watcher.json')), true, 'legitimate watcher writes watcher.json on symlinked ~/.mono');
-
-    // Swap product folder with a symlink pointing outside while watcher is alive.
-    fs.renameSync(liveDir, path.join(external, 'orchestrator/live-backup'));
-    fs.symlinkSync(liveOutside, liveDir);
-
-    const exitCode = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('watcher did not exit after product folder was swapped with symlink')), 5_000);
-      child.once('exit', code => { clearTimeout(timer); resolve(code); });
-    });
-    assert.notEqual(exitCode, 0);
-    assert.equal(fs.existsSync(path.join(liveOutside, 'watcher.json')), false, 'must not write watcher.json into swapped target');
-    assert.equal(fs.existsSync(path.join(liveOutside, 'events.jsonl')), false, 'must not write events.jsonl into swapped target');
-  } finally {
-    if (child.exitCode === null) child.kill('SIGKILL');
-  }
 });
 
 test('MONO-1314: moved ~/.mono-agent-workflow link and ~/.mono count as one place in checkWatcher and reservations; foreign symlinks still fail', t => {

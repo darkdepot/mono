@@ -8,7 +8,7 @@ import { test } from './test-fixtures/shard.mjs';
 import './workbench-linear.fixtures.mjs';
 import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
-import { extractSnapshot, section } from './orchestrator/snapshot.mjs';
+import { section } from './orchestrator/design-snapshot.mjs';
 import { acceptanceCriteria } from './delivery-criteria.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, PLUGIN_ROLES, PLUGIN_SCOUTS, selectWorkbenchRole } from './workbench-roles.mjs';
@@ -421,9 +421,6 @@ test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-i
       'Готово, когда:',
       `- ${task.goal} проверено тестом без повторного пересказа этапов.`,
     ].join('\n');
-    const extracted = extractSnapshot(issueBody, shortGoals, shortDecision);
-    assert.equal(extracted.full, false, `${task.id} extracts cleanly from short decision`);
-    assert.ok(extracted.ids.includes(task.req) && extracted.ids.includes('U1'));
     assert.match(section(issueBody, 'Цель PR', true), new RegExp(task.goal));
     assert.match(section(issueBody, 'Зависимости', true), new RegExp(task.dep));
     const criteria = acceptanceCriteria(issueBody);

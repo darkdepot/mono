@@ -32,7 +32,6 @@ import {
   readPublication,
 } from './workbench-publication.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
-import { checkCodexCompatibility } from './orchestrator/launch.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -581,15 +580,6 @@ test('T7.4: Live Codex П4 = «да» (Probe 42) — live Codex deferred on forw
   assert.equal(relCheck.status, 0, 'П4: verifyWorkbenchRelease must accept deferred Codex: ' + relCheck.stdout + relCheck.stderr);
 
   // MONO-1090: П5 incompatibility refusal is removed; side-by-side Codex workers continue on their bound version.
-  assert.equal(
-    checkCodexCompatibility({ root: f.prodB, monoRoot: f.root, home: f.home, transport: 'codex-cli', packVersion: '1.1.0' }).allowed,
-    true,
-  );
-  assert.equal(
-    checkCodexCompatibility({ root: f.prodB, monoRoot: f.root, home: f.home, transport: 'claude-cli', packVersion: '1.2.0' }).allowed,
-    true,
-  );
-
   // 2. Probe 42 rollback with live Codex under П4 = «да»:
   f.setFault({ failRef: 'v1.3.0', failProfile: '.claude-second' });
   const r3Rb = await f.runInstall('v1.3.0', { codexOutsideWorkbench: true, disableReleaseStore: true });

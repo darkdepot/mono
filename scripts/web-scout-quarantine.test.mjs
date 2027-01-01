@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { cleanupStaleWebScoutDirs, prepareAgentLaunch, runHelper } from './agent-launch.mjs';
-import { buildPublicMcpConfig, claudeCli, quarantineEnvironment, validateQuarantineInit } from './transports/claude-cli.mjs';
+import { buildPublicMcpConfig, cliProgramSpecs, quarantineEnvironment, validateQuarantineInit } from './web-scout-quarantine.mjs';
+const claudeCli = cliProgramSpecs.claude;
 import { processStart, processStartEpoch, redactError, redactSecrets } from './runtime.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 

@@ -2,7 +2,6 @@
 import { helperTiming } from './timing.mjs';
 import { deliveryTiming } from './orchestrator/command-state.mjs';
 import fs from 'node:fs';
-import { decisionRoots, decisionScratch, protectedInput, protectedLocation, workerGrants } from './decision-storage.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -10,14 +9,14 @@ import { once } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { CHAT_HOSTS, choicesFileOf, packDefaults, readMergedConfig, roleRoute, roleScope, settingsFile } from './settings.mjs';
+import { parseArgs } from 'node:util';
+import { CHAT_HOSTS, packDefaults, readMergedConfig, roleRoute, roleScope } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
 import { codexRollout, namedModelEffort, resolveAgyModel, resolveWebScoutRoute, sessionModel, sessionName, workerLaunch } from './model-routing.mjs';
 import { buildPublicMcpConfig, cliProgramSpecs, validateQuarantineInit } from './web-scout-quarantine.mjs';
 import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
-import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
@@ -30,17 +29,17 @@ const kinds = ['code', 'linear', 'web'];
 const NATIVE = { 'claude-code': ['claude', 'claude-agent'], codex: ['codex', 'codex-agent'], antigravity: [] };
 const PROCESSES = { claude: 'claude-cli', codex: 'codex-cli', antigravity: 'agy-cli' };
 const isHelper = role => ['scout', 'idea-helper'].includes(role);
-export const SECOND_VOICE_STALL_NOTIFY_SEC = 1800;
-const SECOND_VOICE_STALL_NOTIFY_MS = SECOND_VOICE_STALL_NOTIFY_SEC * 1000;
+export const CLI_STALL_NOTIFY_SEC = 1800;
+const CLI_STALL_NOTIFY_MS = CLI_STALL_NOTIFY_SEC * 1000;
 
-export function runSecondVoiceProcess(
+export function runCliProcess(
   command,
   args,
   {
     cwd,
     env,
     input = '',
-    stallNotifyMs = SECOND_VOICE_STALL_NOTIFY_MS,
+    stallNotifyMs = CLI_STALL_NOTIFY_MS,
     stallSec = stallNotifyMs / 1000,
     maxBuffer = 16 * 1024 * 1024,
     onStall = info => console.error(`warning: ${command} silent for ${info.silentSec} s (no progress); still running`),
@@ -240,7 +239,7 @@ function webScoutRoute(options) {
 
 function launchMode({ role, kind, host, delegated, definition, name }, route, workbench, otherChat) {
   const [engine, agent] = NATIVE[host];
-  if (role === 'second-voice') return PROCESSES[route.engine];
+  if (role === 'second-voice') return 'workbench-session';
   if (isQuarantinedWebScout({ role, kind })) return 'claude-cli';
   if (role === 'qa') {
     if (route.engine !== 'claude') return PROCESSES[route.engine];
@@ -335,7 +334,8 @@ export async function prepareAgentLaunch(options, _probes = {}, budget = process
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
   const mode = launchMode(options, route, workbench, otherChat);
-  const started = ['claude-agent', 'workbench-session'].includes(mode) ||
+  const started = mode === 'claude-agent' ||
+    (mode === 'workbench-session' && (options.role !== 'second-voice' || voice)) ||
     isHelper(options.role) && (mode.endsWith('-cli') || otherChat);
   if (workbench && !voice && !started) reject(options.role, route, 'Workbench требует установленную роль Claude');
   let agentParams;
@@ -770,17 +770,6 @@ export function verifyClaudeQaLog(log, agentId, launch, reconcile = false, budge
   return { ...verified, effort };
 }
 
-const conclusionSchema = {
-  type: 'object', additionalProperties: false, required: ['verdict', 'conclusion'],
-  properties: { verdict: { enum: ['approve', 'block'], type: 'string' }, conclusion: { type: 'string' } },
-};
-const conclusionInstructions = [
-  'Ты проверяешь черновик в отдельной сессии.',
-  'Дай заключение по заданию. Вердикт block при любом оставшемся блокере, approve при их отсутствии.',
-  'Код выхода 1 у diff означает «есть различия» (обычный результат, не ошибка инструмента); ошибкой сравнения считай только код больше 1 или сбой запуска.',
-  'В conclusion запиши вывод, возражения и их основания. Если проверку завершить нельзя, укажи причину и verdict block.',
-].join('\n') + '\n\n';
-
 function redactJournal(text, env = process.env, route = null) {
   return redactEnvSecrets(text, env, route);
 }
@@ -970,7 +959,7 @@ async function runTurn({ route, cwd, packRoot: pack }, { prompt, resume, schema,
   try {
     if (quarantine) await flushPendingSignals();
     quarantine?.onChildState?.(true);
-    result = await runSecondVoiceProcess(command, args, { ...watch, ...(controller ? { signal: controller.signal } : {}), cwd, env, input: stdin, maxBuffer: Infinity,
+    result = await runCliProcess(command, args, { ...watch, ...(controller ? { signal: controller.signal } : {}), cwd, env, input: stdin, maxBuffer: Infinity,
       onStdout: data => {
         const lines = (rest + decoder.write(data)).split('\n');
         rest = lines.pop();
@@ -1247,50 +1236,11 @@ export async function runHelper(options, { timeoutMs, sourceEnv = process.env } 
   }
 }
 
-async function runSecondVoice(options) {
-  if (!options.file) throw new Error('second-voice: укажите конфиг продукта через --config');
-  const grants = workerGrants(options.root, { productsRoot: options['products-root'], deliveryRoot: options['delivery-root'] });
-  const verifySettings = () => {
-    const file = protectedInput(settingsFile(path.resolve(options.file)), 'second-voice --config', grants), choices = choicesFileOf(file);
-    if (choices && fs.lstatSync(choices, { throwIfNoEntry: false })) protectedInput(choices, 'second-voice choices', grants);
-  };
-  verifySettings();
-  const launch = { ...options, role: 'second-voice' };
-  const { role, mode: _mode, ...selected } = await prepareAgentLaunch(launch);
-  const route = { role, ...selected };
-  const authorFamily = options['author-family'];
-  if (!['gpt', 'claude', 'antigravity'].includes(authorFamily)) reject(route.role, route, 'укажите семью автора содержания: gpt, claude или antigravity');
-  if (!options.log || !options.prompt) reject(route.role, route, 'укажите новый файл журнала и файл задания');
-  const log = path.resolve(options.log), prompt = path.resolve(options.prompt);
-  const { service } = decisionRoots(grants);
-  if (path.dirname(log) !== service) throw new Error('second-voice --log: use a new file in ' + service);
-  protectedLocation(log, 'second-voice --log', grants);
-  if (path.dirname(prompt) !== service || fs.realpathSync(prompt) !== prompt)
-    throw new Error('second-voice --prompt: save the draft in ' + service);
-  protectedInput(prompt, 'second-voice --prompt', grants);
-  const cwd = decisionScratch('mono-second-voice-', grants);
-  try {
-    const { result, ...proof } = await askOnce(route, { ...options, log, prompt }, { cwd, schema: conclusionSchema,
-      prefix: conclusionInstructions, budget: { stallSeconds: SECOND_VOICE_STALL_NOTIFY_SEC } });
-    if (!['approve', 'block'].includes(result?.verdict) || typeof result.conclusion !== 'string' || !result.conclusion.trim()) {
-      reject(route.role, route, 'заключение отсутствует или не содержит вердикт и вывод');
-    }
-    verifySettings();
-    if (!isDeepStrictEqual(agentRoute(launch), selected)) reject(role, route, 'маршрут изменился во время проверки. Проверьте заново');
-    return { ...proof, verdict: result.verdict, conclusion: result.conclusion.trim(),
-      ...(authorFamily === modelFamily(route, packRoot) ? { recordNote: 'противовес той же семьи' } : {}) };
-  } catch (error) {
-    if (error.message.startsWith(route.role + ' (')) throw error;
-    reject(route.role, route, error.message);
-  } finally { fs.rmSync(cwd, { recursive: true, force: true }); }
-}
-
 async function main(argv) {
   const [command, ...args] = argv;
-  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'author-family'];
+  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task'];
   flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue',
     'project', 'title', 'lead', 'open-target', 'open-model', 'resume');
-  if (command === 'second-voice') flags.push('root', 'products-root');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };
@@ -1316,15 +1266,6 @@ async function main(argv) {
     case 'scout':
       console.log(JSON.stringify(await runHelper(options)));
       break;
-    case 'second-voice': {
-      const result = await runSecondVoice(options);
-      console.log(JSON.stringify(result));
-      if (result.verdict === 'block') {
-        console.error(`${result.role} (${result.requestedModel}): блокер: ${result.conclusion}`);
-        process.exitCode = 1;
-      }
-      break;
-    }
     case 'verify': {
       const route = { role: options.role, ...agentRoute(options) };
       const transcript = options.transcript ? parseLog(fs.readFileSync(options.transcript, 'utf8')) : undefined;
@@ -1333,7 +1274,7 @@ async function main(argv) {
       break;
     }
     default:
-      throw new Error('Usage: agent-launch.mjs render|check|stage|recorded|scout|second-voice|verify --host <host>');
+      throw new Error('Usage: agent-launch.mjs render|check|stage|recorded|scout|verify --host <host>');
   }
 }
 

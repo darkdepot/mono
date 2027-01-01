@@ -917,12 +917,8 @@ test('MONO-1127: retired attempt after retire --mode retry still protects existi
     },
   });
 
-  const retired = spawnSync(
-    process.execPath,
-    [path.resolve('scripts/orchestrator/retire.mjs'), '--root', prodA, '--issue', 'A-1', '--attempt', '1', '--mode', 'retry'],
-    { encoding: 'utf8', env: { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '0' }, timeout: 15000 },
-  );
-  assert.equal(retired.status, 0, retired.stdout + retired.stderr);
+  // Simulate a retired attempt: removed from workers.json while pins.json and evidenceRoot remain on disk.
+  atomicJson(path.join(prodA, 'workers.json'), {});
   assert.equal(JSON.parse(fs.readFileSync(path.join(prodA, 'workers.json'), 'utf8'))['A-1'], undefined);
   assert.equal(fs.existsSync(pinsFile), true);
 

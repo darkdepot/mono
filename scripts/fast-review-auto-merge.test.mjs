@@ -35,8 +35,7 @@ import {
   tryAutoMergeAttempt,
   verifyQaForAutoMerge,
 } from './orchestrator/auto-merge.mjs';
-import { collectOnce, collectorStart, collectorStop } from './orchestrator/collector.mjs';
-import { REVIEW_PRODUCER, digest, lockTreeDead, redactSecrets, resolveModelRoutes } from './runtime.mjs';
+import { REVIEW_PRODUCER, digest, redactSecrets, resolveModelRoutes } from './runtime.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { deliveryConfig } from './settings.mjs';
 
@@ -637,16 +636,16 @@ test('MONO-1101: auto-merge merges green Ship via collector without watcher, sup
 
   phase = 'waiting-val';
   clockMs += 30_000;
-  await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: io });
+  await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
   assert.equal(seenDeploy.at(-1).cmd, 'merge');
   assert.equal(seenDeploy.at(-1).waitLanding, false);
   assert.equal(seenDeploy.at(-1).afk, true);
   assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).status, 'awaiting-validation');
 
-  // Main validation turns green -> next collector tick marks closed directly from MONO-1103 merged.closed without extra outcome call or duplicate ledger line.
+  // Main validation turns green -> next tick marks closed directly from MONO-1103 merged.closed without extra outcome call or duplicate ledger line.
   phase = 'green';
   clockMs += 20_000;
-  await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: io });
+  await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
   assert.equal(seenDeploy.at(-1).cmd, 'merge');
   assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).status, 'closed');
   const ledgerLines = fs.readFileSync(path.join(env.root, 'ledger.md'), 'utf8').trim().split('\n').filter(l => l.includes('AUTO-MERGED'));
@@ -654,7 +653,7 @@ test('MONO-1101: auto-merge merges green Ship via collector without watcher, sup
 
   // Subsequent tick is a fast no-op.
   const callsBefore = seenDeploy.length;
-  await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: io });
+  await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, io);
   assert.equal(seenDeploy.length, callsBefore);
 
   // Verify deploy.mjs --no-wait-landing CLI flag parses cleanly.
@@ -877,53 +876,6 @@ test('MONO-1101 step 2: single-pass risky review (no checker pass), 700 KB / 8 c
   assert.equal(receiptRed.review.outcome, 'refused');
   assert.equal(receiptRed.review.spent, false, 'red CI refusal still spends 0 review rounds');
   assert.equal(receiptRed.review.record.findings[0].title, 'Wrong 500 constant', 'review findings are preserved in receipt for one-turn fix');
-});
-
-test('MONO-1101 regression: live foreground collector dynamically imports auto-merge.mjs on ship report without ESM top-level-await deadlock', async t => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-col-tla-')));
-  const worktree = path.join(root, 'wt');
-  fs.mkdirSync(worktree, { recursive: true });
-  const issue = 'MONO-1109';
-  let holder = null;
-  const waitCollectorExit = async (identity, timeoutMs = 15_000) => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (lockTreeDead(identity)) return true;
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
-    return lockTreeDead(identity);
-  };
-  t.after(async () => {
-    if (holder && !lockTreeDead(holder)) {
-      try { collectorStop({ root, issue, attempt: 1 }, 'SIGKILL'); } catch {}
-      try { if (!lockTreeDead(holder)) process.kill(holder.pid, 'SIGKILL'); } catch {}
-      await waitCollectorExit(holder, 15_000);
-    }
-    fs.rmSync(root, { recursive: true, force: true });
-  });
-  atomicJson(path.join(root, 'workers.json'), {
-    [issue]: {
-      issue,
-      attempt: 1,
-      worktree,
-      stage: 'mono-deliver',
-      packRoot: PACK_ROOT,
-      skillsRoot: PACK_ROOT,
-      ...FIXTURE_IDENTITY,
-      workerWritableRoots: [worktree, path.join(root, 'reports')],
-    },
-  });
-  // Presence of a ship phase report forces the very first collectOnce() tick to dynamically import auto-merge.mjs
-  // (which statically imports deploy.mjs -> retire.mjs -> collector.mjs).
-  atomicJson(path.join(root, 'reports', `${issue}-phase-ship.json`), { phase: 'ship', result: 'not-green' });
-  holder = await collectorStart({ root, issue, attempt: 1 });
-  assert.equal(holder.ready, true);
-  // Wait long enough for the first collectOnce() tick (including dynamic import of auto-merge.mjs) to finish.
-  await new Promise(resolve => setTimeout(resolve, 250));
-  assert.doesNotThrow(() => process.kill(holder.pid, 0), 'collector must stay alive after importing auto-merge.mjs');
-  const stop = collectorStop({ root, issue, attempt: 1 }, 'SIGTERM');
-  assert.equal(stop.status, 'stopping');
-  assert.equal(await waitCollectorExit(holder, 15_000), true, 'collector must exit before temp directory cleanup');
 });
 
 test('Astra #768 blocker 1: autoMergePr refuses stale approval for SHA A after SHA B is pushed and passes --match-head-commit <approved head>', async () => {
@@ -1347,51 +1299,6 @@ test('Astra #768 blocker 5: red CI finding titles/triggers and collector gate lo
     assert.equal(caughtMessage.includes(leaked), false, `thrown red-CI message must not leak ${leaked}`);
     assert.equal(receiptReason.includes(leaked), false, `saved receipt reason must not leak ${leaked}`);
   }
-
-  // 3. collector.mjs gate child stream logging redacts tokens even when split across stdout chunks.
-  const stubPack = path.join(env.scratch, 'stub-pack');
-  cloneTree(PACK_ROOT, stubPack);
-  const splitA = ghToken.slice(0, 12);
-  const splitB = ghToken.slice(12);
-  fs.writeFileSync(path.join(stubPack, 'scripts/gate.mjs'), `
-process.stdout.write('gate preflight: fail: review findings leaked ' + ${JSON.stringify(splitA)});
-setTimeout(() => {
-  process.stdout.write(${JSON.stringify(splitB)} + ' and ' + ${JSON.stringify(envSecret)} + '\\n');
-  process.exit(1);
-}, 20);
-`);
-  const issue2 = 'ACME-96';
-  const head2 = env.commit({ 'b.mjs': 'export const b = 2;\n' }, 'collector log test');
-  const dispatchDir2 = path.join(env.root, 'dispatch', `${issue2}-a1`);
-  fs.mkdirSync(path.join(dispatchDir2, 'snapshot'), { recursive: true });
-  fs.writeFileSync(path.join(dispatchDir2, 'snapshot', `issue-${issue2}.md`), contract);
-  const pinsFile2 = path.join(dispatchDir2, 'pins.json');
-  atomicJson(pinsFile2, {
-    product: 'redact-fixture', root: env.root, worktree: env.repo, branch: 'mono/test', baseRef: 'review-base', base: base2,
-    packRoot: stubPack, skillsRoot: stubPack, evidenceRoot: env.evidenceRoot, workerWritableRoots: [env.repo],
-    verification: FAIL_CMD, hostVerification: false, shipRepo: 'acme/redact', risk: 'standard', critical: null, release: false, modelRoutes,
-    snapshot: { file: path.join(dispatchDir2, 'snapshot', `issue-${issue2}.md`), digest: digest(contract) },
-  });
-  const binding2 = { file: pinsFile2, digest: sha256File(pinsFile2) };
-  const req2 = {
-    product: 'redact-fixture', collectionId: `preflight-collect:${head2}:1`, root: env.root, worktree: env.repo, head: head2,
-    packRoot: stubPack, skillsRoot: stubPack, ...FIXTURE_IDENTITY, baseRef: 'review-base', evidenceRoot: env.evidenceRoot,
-    verification: FAIL_CMD, risk: 'standard', critical: null, modelRoutes, workerWritableRoots: [env.repo], pins: binding2, collect: false,
-  };
-  atomicJson(path.join(env.root, 'workers.json'), {
-    [issue2]: {
-      issue: issue2, attempt: 1, stage: 'mono-deliver', worktree: env.repo, branch: 'mono/test',
-      packRoot: stubPack, skillsRoot: stubPack, ...FIXTURE_IDENTITY, workerWritableRoots: [env.repo],
-      pins: binding2, pinsVersion: 0,
-    },
-  });
-  const stubCollector = await import(pathToFileURL(path.join(stubPack, 'scripts/orchestrator/collector.mjs')));
-  admitRound(env.root, issue2, 1, req2);
-  await stubCollector.collectOnce({ root: env.root, issue: issue2, attempt: 1 });
-  const collectorLog = fs.readFileSync(path.join(env.root, 'reports', `${issue2}-collector-a1.log`), 'utf8');
-  assert.match(collectorLog, /\[REDACTED\]/);
-  assert.equal(collectorLog.includes(ghToken), false, 'split GitHub token must be redacted in collector log');
-  assert.equal(collectorLog.includes(envSecret), false, 'env secret must be redacted in collector log');
 });
 
 test('MONO-1101 solo-owner flow: zero GitHub reviews + passing Mono receipt merges exact head, stale receipt for older head blocks, empty threads pass', async t => {
@@ -1770,26 +1677,7 @@ if (process.argv[2] === 'preflight') {
   assert.equal(recoveredRes.action, 'merged');
   assert.equal(failDeployCalls, 1);
 
-  // 5. End-to-end collectOnce with missing receipt: triggers review round, executes gate, writes passing receipt, and merges in one cycle.
-  const headC = env.commit({ 'a.mjs': 'export const a = 30;\n' }, 'commit C');
-  const issueE2e = 'MONO-1114';
-  setupAttempt(issueE2e, headC, { withPins: true, packRoot: stubPack });
-  let e2eDeployCalls = 0;
-  const stubCollector = await import(pathToFileURL(path.join(stubPack, 'scripts/orchestrator/collector.mjs')));
-  await stubCollector.collectOnce(
-    { root: env.root, issue: issueE2e, attempt: 1 },
-    {
-      autoMergeIo: {
-        recordGreenShip: () => {},
-        runDeploy: async () => { e2eDeployCalls += 1; return { state: 'merged', closed: true, merge: mergeSha, outcome: 'влито, ждёт выпуска' }; },
-      },
-    },
-  );
-  assert.equal(e2eDeployCalls, 1, 'collectOnce triggers missing review round and auto-merges immediately after passing receipt');
-  assert.equal(fs.existsSync(path.join(env.evidenceRoot, `${headC}.json`)), true, 'review receipt written for headC');
-  assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issueE2e, 1), 'utf8')).status, 'closed');
-
-  // 6. Delivery skill requires the review round (not optional).
+  // 5. Delivery skill requires the review round (not optional).
   const deliverSkill = fs.readFileSync(path.join(PACK_SRC, 'skills/delivery/SKILL.md'), 'utf8');
   assert.doesNotMatch(deliverSkill, /Optional Preflight|optional preflight|добровольный круг ревью/i);
   assert.match(deliverSkill, /\*\*Круг ревью\*\* \(обязателен перед `mono:ship` и автослиянием\)/);
@@ -2614,19 +2502,17 @@ test('MONO-1423: stopped retries after 300s with stable dedup keys, legacy stopp
         return { state: 'merged', closed: true, merge: '4'.repeat(40) };
       },
     };
-    const logPath = path.join(env.root, 'reports', `${issue}-collector-a1.log`);
-    const readAttention = () => (fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '')
-      .split('\n').filter(line => line.includes('attention:'));
-
     const expectedAttention = [1, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8];
+    let attentionCount = 0;
     for (let i = 0; i < errors.length; i += 1) {
-      await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo });
-      assert.equal(readAttention().length, expectedAttention[i], `step ${i}: ${errors[i]}`);
+      const res = await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, autoMergeIo);
+      if (res.action === 'stopped' && res.notify !== false) attentionCount += 1;
+      assert.equal(attentionCount, expectedAttention[i], `step ${i}: ${errors[i]}`);
       const st = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
       assert.match(st.reason, new RegExp(errors[i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'full reason text must remain stored');
       clockMs = st.nextAt + 1_000;
     }
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo });
+    await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, autoMergeIo);
     const finalSt = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
     assert.equal(finalSt.status, 'closed');
     assert.equal(finalSt.notifiedStops, undefined);
@@ -2803,7 +2689,7 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     const rev = [{ id: 1, state: 'CHANGES_REQUESTED', commit_id: head, submitted_at: beforeShip, user: { login: 'reviewer' } }];
     writeGh({ pr: 2001, mergeState: 'BLOCKED', checks: [checkRun('FAILURE')], reviews: rev, threads: [] });
     resetCalls();
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs });
     const redCalls = readCalls();
     const rollupReads = redCalls.filter(a => a[0] === 'api' && a[1] === 'graphql' && a.some(x => x.includes('statusCheckRollup'))).length;
     const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
@@ -2812,7 +2698,7 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     clockMs = st1.nextAt + 1_000;
     writeGh({ pr: 2001, nowMs: clockMs, mergeState: 'CLEAN', checks: [checkRun('SUCCESS')], reviews: rev, threads: [] });
     resetCalls();
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs });
     assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), false, 'must NOT gh pr merge with active pre-Ship CHANGES_REQUESTED');
     const st2 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
     assert.equal(st2.status, 'stopped');
@@ -2827,13 +2713,13 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     const oldThread = [{ id: 'T-old-2002', isResolved: false, comments: { nodes: [{ id: 'C-old', body: 'Fix this', author: { login: 'reviewer' }, publishedAt: beforeShip, lastEditedAt: beforeShip, pullRequestReview: { state: 'COMMENTED' } }], pageInfo: { hasNextPage: false, endCursor: null } } }];
     const reqRev = [{ id: 2, state: 'CHANGES_REQUESTED', commit_id: head, submitted_at: beforeShip, user: { login: 'reviewer' } }];
     writeGh({ pr: 2002, nowMs: clockMs, mergeState: 'BLOCKED', checks: [checkRun('FAILURE')], reviews: reqRev, threads: oldThread });
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs });
     const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
     clockMs = st1.nextAt + 1_000;
     const dismissed = [{ id: 3, state: 'DISMISSED', commit_id: head, submitted_at: beforeShip, user: { login: 'reviewer' } }];
     writeGh({ pr: 2002, nowMs: clockMs, mergeState: 'CLEAN', checks: [checkRun('SUCCESS')], reviews: dismissed, threads: oldThread });
     resetCalls();
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs });
     assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), false, 'must NOT gh pr merge with old unresolved review thread');
     assert.equal(JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8')).threadsBlocked, true);
   });
@@ -2842,19 +2728,19 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     const issue = 'MAYA-203';
     setupManaged(issue, 2003);
     writeGh({ pr: 2003, nowMs: clockMs, mergeState: 'BLOCKED', checks: [checkRun('FAILURE')], reviews: [], threads: [] });
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs });
     const st1 = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
     clockMs = st1.nextAt + 1_000;
     writeGh({ pr: 2003, nowMs: clockMs, mergeState: 'CLEAN', checks: [], reviews: [], threads: [] });
     resetCalls();
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs });
     assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), false, 'must NOT merge on empty checks when Ship saw checks');
     const stEmpty = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
     assert.deepEqual([stEmpty.status, stEmpty.nextAt], ['stopped', clockMs + 300_000], 'missing checks after Ship must stop for 300s');
 
     clockMs = stEmpty.nextAt + 1_000;
     writeGh({ pr: 2003, nowMs: clockMs, mergeState: 'BLOCKED', checks: [{ ...checkRun(null), status: 'IN_PROGRESS', conclusion: null }], reviews: [], threads: [] });
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs });
     const stRun = JSON.parse(fs.readFileSync(autoMergeStateFile(env.root, issue, 1), 'utf8'));
     assert.deepEqual([stRun.status, stRun.nextAt], ['waiting-ci', clockMs + 15_000], 'running required CI must still wait 15s');
 
@@ -2866,7 +2752,7 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     atomicJson(shipPath, shipData);
     writeGh({ pr: 2004, nowMs: clockMs, mergeState: 'CLEAN', checks: [], reviews: [], threads: [] });
     resetCalls();
-    await collectOnce({ root: env.root, issue: issueNoCi, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    await tryAutoMergeAttempt({ root: env.root, issue: issueNoCi, attempt: 1 }, { now: () => clockMs });
     assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), true, 'repo with no CI checks must still merge');
   });
 
@@ -2880,7 +2766,7 @@ if (args[0] === 'pr' && args[1] === 'merge') {
     };
     writeGh({ pr: 2005, nowMs: clockMs, mergeState: 'UNSTABLE', checks: [checkRun('SUCCESS'), pendingBot], reviews: [], threads: [] });
     resetCalls();
-    await collectOnce({ root: env.root, issue, attempt: 1 }, { autoMergeIo: { now: () => clockMs } });
+    await tryAutoMergeAttempt({ root: env.root, issue, attempt: 1 }, { now: () => clockMs });
     assert.equal(readCalls().some(a => a[0] === 'pr' && a[1] === 'merge'), true, 'UNSTABLE with pending Greptile Review must merge like base');
   });
 });

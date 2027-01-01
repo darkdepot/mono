@@ -11,7 +11,7 @@ import { reviewSessionStore } from './review-rounds.mjs';
 import { digest, infraCause, modelFamily, stderrInfraCause } from './runtime.mjs';
 import { packDefaults, roleRoute } from './settings.mjs';
 import { modelMismatch } from './login-preflight.mjs';
-import { resolveAgyModel } from './transports/agy-cli.mjs';
+import { resolveAgyModel } from './model-routing.mjs';
 
 // MONO-1222: the reviewer runs on Antigravity inside the ordinary round. `agy` here is always a stub.
 const packRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

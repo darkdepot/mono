@@ -7,16 +7,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { checkIdea, checkResearch, checkResearchSnapshot, ideaFingerprint } from './idea-gate.mjs';
-import { dispatchIdea, verifyIdeaArtifact } from './orchestrator/command-state.mjs';
-import { prepareSnapshot } from './orchestrator/prepare-snapshot.mjs';
-import { copyChainSnapshot } from './orchestrator/chain-snapshot.mjs';
+import { dispatchIdea, ideaBinding, verifyIdeaArtifact } from './orchestrator/command-state.mjs';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { compositionFixture } from './test-fixtures/design-gate.mjs';
-import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
-import { copyPluginFixture } from './plugin-fixture.mjs';
-import { fixtureGitEnv } from './fixtures/workbench.mjs';
-import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
-import { DEFAULT_CHILD_EMERGENCY_MS, waitForPidExit } from './test-fixtures/ready-barrier.mjs';
 
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname;
@@ -37,8 +30,8 @@ const write = (file, value) => {
 const cli = args => spawnSync(process.execPath, [IDEA_GATE, ...args], { encoding: 'utf8' });
 const cfgRu = { languages: { linear: 'Russian' } };
 
-const writeSnap = (dir, { id = projectId, createdAt = '2026-12-23T00:00:00.000Z', status = 'Ready', body, comments, approvalComment, issueKey = 'MONO-901', blockedBy = [], packageIssues, research = null }) => {
-  write(path.join(dir, 'idea/project.json'), { id, createdAt, status, body, language: 'ru' });
+const writeSnap = (dir, { id = projectId, createdAt = '2026-12-23T00:00:00.000Z', status = 'Ready', language = 'ru', body, comments, approvalComment, issueKey = 'MONO-901', blockedBy = [], packageIssues, research = null }) => {
+  write(path.join(dir, 'idea/project.json'), { id, createdAt, status, body, language });
   write(path.join(dir, 'idea/idea-records.json'), { complete: true, comments });
   write(path.join(dir, 'approval.md'), approvalComment.body);
   write(path.join(dir, 'approval.json'), { commentId: approvalComment.id, createdAt: approvalComment.createdAt, bodySha256: sha256(approvalComment.body) });
@@ -79,66 +72,7 @@ function recordIdeaComment(root, { id = projectId, consent, decision = 'Реше
   return { config, body: fs.readFileSync(path.join(out, 'body.md'), 'utf8'), comment: fs.readFileSync(path.join(out, 'comment.md'), 'utf8'), commentFile: path.join(out, 'comment.md') };
 }
 
-function createDispatchFixture(issueKey = 'MONO-901') {
-  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-dispatch-')));
-  guardScratch(scratch);
-  const catalog = registerFixtureCatalog(scratch);
-  const root = path.join(scratch, 'root'), pack = path.join(scratch, 'pack'), repo = path.join(scratch, 'repo');
-  const bin = path.join(scratch, 'bin'), snapshot = path.join(scratch, 'snapshot');
-  const evidence = path.join(scratch, 'evidence'), config = path.join(repo, '.agents/mono-workflow.config.json');
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const env = { ...clean, ...fixtureGitEnv, PATH: `${bin}:${process.env.PATH}`, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
-  const run = (command, args, cwd = repo, extra = {}) => spawnSync(command, args, { cwd, env: { ...env, ...extra }, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
-  const pass = r => { assert.equal(r.status, 0, r.stderr + r.stdout); return r.stdout.trim(); };
-  for (const dir of [repo, bin, path.join(root, 'reports')]) fs.mkdirSync(dir, { recursive: true });
-  copyPluginFixture(pack);
-  write(path.join(bin, 'codex'), `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === 'debug') process.exit(1);\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"one-consent-fixture"}));setInterval(()=>{},1000);\n`);
-  fs.chmodSync(path.join(bin, 'codex'), 0o700);
-  write(path.join(bin, 'ps'), '#!/bin/sh\necho fixture-start\n');
-  fs.chmodSync(path.join(bin, 'ps'), 0o700);
-  const policy = JSON.parse(fs.readFileSync(path.join(checkout, '.agents/mono.config.json'), 'utf8'));
-  policy.orchestration.transport = 'codex-cli';
-  policy.models = { ...policy.models, roles: { ...policy.models?.roles, 'worker-default': { engine: 'codex' }, 'worker-complex': { engine: 'codex' } } };
-  policy.ideaGate = { since: '2026-10-17' };
-  policy.orchestration.dispatch = { product: 'one-consent-fixture', evidenceRoot: evidence, openDecisions: 0, lifecycle_moves: [], verification: { command: 'node', args: ['scripts/verify.mjs'] } };
-  atomicJson(config, policy);
-  write(path.join(repo, '.gitignore'), '.worktrees/\n.orchestrator/\n');
-  pass(run('git', ['init', '-b', 'main']));
-  pass(run('git', ['add', '.']));
-  pass(run('git', ['commit', '-m', 'base']));
-  const base = pass(run('git', ['rev-parse', 'HEAD']));
-  const origin = path.join(scratch, 'origin.git');
-  pass(run('git', ['init', '--bare', origin]));
-  pass(run('git', ['remote', 'add', 'origin', origin]));
-  pass(run('git', ['push', 'origin', 'main']));
-  atomicJson(path.join(root, 'control.json'), { state: 'active' });
-  atomicJson(path.join(root, 'workers.json'), {});
-  const writable = path.join(scratch, 'writable.json');
-  atomicJson(writable, []);
-  const writeIssue = key => write(path.join(snapshot, `issue-${key}.md`), `# ${key}\n# Что сделать\nOne consent.\n# Готовность агента\nAFK\n# Покрытие PRD/Spec\nR1, U1\n# Как проверить\nUnit test.\n# Ключевые контракты\nOne consent.\nРиск: standard\n`);
-  writeIssue(issueKey);
-  const dispatch = (key = issueKey, extra = {}) => run(process.execPath, [
-    path.join(pack, 'scripts/orchestrator/dispatch.mjs'),
-    '--issue', key, '--root', root, '--config', config, '--snapshot', snapshot,
-    '--skills-root', pack, '--worker-writable-roots', writable,
-  ], repo, extra);
-  const retire = async () => {
-    const workers = JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'));
-    for (const entry of Object.values(workers)) {
-      if (entry?.pid) await waitForPidExit(entry.pid, { signal: 'SIGTERM', graceMs: 10_000, timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
-    }
-    atomicJson(path.join(root, 'workers.json'), {});
-  };
-  const cleanup = async () => {
-    await retire();
-    await reapScratch(scratch, { graceMs: 0 });
-    catalog.unregister();
-    fs.rmSync(scratch, { recursive: true, force: true });
-  };
-  return { scratch, root, repo, base, snapshot, writeIssue, dispatch, retire, cleanup };
-}
-
-test('MONO-1124 e2e: one Idea consent passes every gate from Idea through Research, PRD, Design, Tech, Handoff and real dispatch/launch', async t => {
+test('MONO-1124 e2e: one Idea consent passes every gate from Idea through Research, PRD, Design, Tech, Handoff and dispatchIdea', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-e2e-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, 'product');
@@ -227,44 +161,21 @@ test('MONO-1124 e2e: one Idea consent passes every gate from Idea through Resear
   const startComment = { id: 'start-c6', createdAt: '2026-12-23T05:01:00.000Z', body: startBody };
   const allComments = [ideaComment, prdComment, designComment, techComment, pkgComment, startComment];
 
-  const f = createDispatchFixture('MONO-901');
-  try {
-    writeSnap(f.snapshot, { body: recorded.body, comments: allComments, approvalComment: startComment, issueKey: 'MONO-901', research: researchId });
-    write(path.join(f.snapshot, 'project-brief.md'), 'Бриф.\n');
-    write(path.join(f.snapshot, 'prd.md'), prdBody);
-    write(path.join(f.snapshot, 'tech-spec.md'), specBody);
-    const res = f.dispatch('MONO-901', { MONO_HOUSEKEEP_BACKGROUND: '1' });
-    assert.equal(res.status, 0, res.stderr + res.stdout);
-    // MONO-1180: a real dispatch also starts the background sweep (the fixture's fake ps makes it stop right away).
-    const sweepLog = () => fs.readFileSync(path.join(f.root, 'cleanup.log'), 'utf8');
-    for (let i = 0; i < 200 && !sweepLog(); i += 1) await new Promise(resolve => setTimeout(resolve, 100));
-    assert.match(sweepLog(), /process list unavailable/);
-    const launched = JSON.parse(res.stdout.trim());
-    const pins = JSON.parse(fs.readFileSync(launched.pins.file, 'utf8'));
-    assert.equal(pins.idea.verdict, 'pass');
-    assert.equal(pins.idea.recordId, 'idea-c1');
-    assert.doesNotThrow(() => verifyIdeaArtifact(pins.idea, 'MONO-901'));
-    await f.retire();
+  const snapshot = path.join(root, 'snapshot');
+  writeSnap(snapshot, { body: recorded.body, comments: allComments, approvalComment: startComment, issueKey: 'MONO-901', research: researchId });
+  const ideaFull = dispatchIdea(snapshot, cfgRu, 'MONO-901');
+  assert.equal(ideaFull.code, 'pass');
+  assert.equal(ideaFull.recordId, 'idea-c1');
 
-    // 6. Short-path real dispatch: mode=short by=idea idea=idea-c1 AND direct mono-idea consent=start pass without Research.
-    const shortStartComment = { id: 'short-c7', createdAt: '2026-12-23T05:02:00.000Z', body: `Старт короткого пакета.\n\n\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-903 by=idea idea=idea-c1\napproval_status=approved\n\`\`\`` };
-    fs.rmSync(path.join(f.snapshot, 'research'), { recursive: true, force: true });
-    fs.rmSync(path.join(f.snapshot, 'prd.md'), { force: true });
-    fs.rmSync(path.join(f.snapshot, 'tech-spec.md'), { force: true });
-    fs.rmSync(path.join(f.snapshot, 'project-brief.md'), { force: true });
-    f.writeIssue('MONO-903');
-    writeSnap(f.snapshot, { body: recorded.body, comments: [ideaComment, shortStartComment], approvalComment: shortStartComment, issueKey: 'MONO-903' });
-    const shortRes = f.dispatch('MONO-903');
-    assert.equal(shortRes.status, 0, shortRes.stderr + shortRes.stdout);
-    assert.doesNotThrow(() => verifyIdeaArtifact(JSON.parse(fs.readFileSync(JSON.parse(shortRes.stdout.trim()).pins.file, 'utf8')).idea, 'MONO-903'));
-    await f.retire();
+  // 6. Short-path dispatchIdea: mode=short by=idea idea=idea-c1 AND direct mono-idea consent=start pass without Research.
+  const shortStartComment = { id: 'short-c7', createdAt: '2026-12-23T05:02:00.000Z', body: `Старт короткого пакета.\n\n\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-903 by=idea idea=idea-c1\napproval_status=approved\n\`\`\`` };
+  const shortSnap = path.join(root, 'snapshot-short');
+  writeSnap(shortSnap, { body: recorded.body, comments: [ideaComment, shortStartComment], approvalComment: shortStartComment, issueKey: 'MONO-903' });
+  assert.equal(dispatchIdea(shortSnap, cfgRu, 'MONO-903').code, 'pass');
 
-    f.writeIssue('MONO-904');
-    writeSnap(f.snapshot, { body: recorded.body, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-904' });
-    const directRes = f.dispatch('MONO-904');
-    assert.equal(directRes.status, 0, directRes.stderr + directRes.stdout);
-    assert.doesNotThrow(() => verifyIdeaArtifact(JSON.parse(fs.readFileSync(JSON.parse(directRes.stdout.trim()).pins.file, 'utf8')).idea, 'MONO-904'));
-  } finally { await f.cleanup(); }
+  const directSnap = path.join(root, 'snapshot-direct');
+  writeSnap(directSnap, { body: recorded.body, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-904' });
+  assert.equal(dispatchIdea(directSnap, cfgRu, 'MONO-904').code, 'pass');
 });
 
 test('MONO-1124 blocker 1: mode=short by=idea without mono-idea fails checkIdea and dispatchIdea', t => {
@@ -449,40 +360,6 @@ test('MONO-1124 blocker 4: legacy owner-only start restriction and revoked forwa
   // Newer explicit by=owner start after revocation succeeds.
   const ownerAfterRevoke = writeSnap(path.join(root, 'fwd-revoked-owner-ok'), { createdAt: '2026-11-15T09:00:00.000Z', body: ideaDraft, comments: [legacyIdea, grant, revoke, explicitOwner], approvalComment: explicitOwner, issueKey: 'MONO-901' });
   assert.equal(dispatchIdea(ownerAfterRevoke, cfgRu, 'MONO-901').ok, true);
-});
-
-test('MONO-1124 blocker 5: direct Idea start and short package enforce Blocked by dependencies in real dispatch', async t => {
-  const f = createDispatchFixture('MONO-902');
-  try {
-    const recorded = recordIdeaComment(f.scratch);
-    const ideaComment = { id: 'idea-c1', createdAt: '2026-12-23T01:00:00.000Z', body: recorded.comment };
-
-    // 1. Direct Idea start on blocked task WITHOUT packageIssues fails closed (never silently drops Blocked by).
-    writeSnap(f.snapshot, { body: recorded.body, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-902', blockedBy: ['MONO-901'] });
-    const noMembers = f.dispatch('MONO-902');
-    assert.notEqual(noMembers.status, 0);
-    assert.match(noMembers.stderr, /Blocked by requires issues= in mono-package: start or packageIssues/);
-
-    // 2. Direct Idea start WITH packageIssues blocks while predecessor MONO-901 has no merged report, passes once merged.
-    writeSnap(f.snapshot, { body: recorded.body, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-902', blockedBy: ['MONO-901'], packageIssues: ['MONO-901', 'MONO-902'] });
-    const unmerged = f.dispatch('MONO-902');
-    assert.notEqual(unmerged.status, 0);
-    assert.match(unmerged.stderr, /blocked: нет отчёта предшественницы MONO-901/);
-
-    write(path.join(f.snapshot, 'predecessors/MONO-901/merge.json'), { issue: 'MONO-901', mergeCommit: f.base, head: 'a'.repeat(40) });
-    write(path.join(f.snapshot, 'predecessors/MONO-901/code-report.json'), { issue: 'MONO-901', phase: 'code', phase_result: 'implemented-needs-preflight', head: 'a'.repeat(40), criteria: [{ criterion: 'OK' }] });
-    const mergedDirect = f.dispatch('MONO-902');
-    assert.equal(mergedDirect.status, 0, mergedDirect.stderr + mergedDirect.stdout);
-    const directOut = JSON.parse(mergedDirect.stdout.trim());
-    assert.equal(JSON.parse(fs.readFileSync(path.join(directOut.snapshot, 'chain.json'), 'utf8')).predecessors[0].issue, 'MONO-901');
-    await f.retire();
-
-    // 3. Automatic mode=short by=idea idea=idea-c1 with issues= enforces Blocked by and launches once merged.
-    const shortStart = { id: 'short-chain', createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901,T2:MONO-902 by=idea idea=idea-c1\napproval_status=approved\n\`\`\`` };
-    writeSnap(f.snapshot, { body: recorded.body, comments: [ideaComment, shortStart], approvalComment: shortStart, issueKey: 'MONO-902', blockedBy: ['MONO-901'] });
-    const chainResult = copyChainSnapshot(f.snapshot, fs.mkdtempSync(path.join(f.scratch, 'chain-out-')), 'MONO-902', shortStart.body, f.repo, f.base);
-    assert.equal(chainResult.predecessors[0].issue, 'MONO-901');
-  } finally { await f.cleanup(); }
 });
 
 test('MONO-1124 r2-5: Research gates only on outcome=hold and passes ready with scope-deferral prose', t => {
@@ -687,79 +564,78 @@ test('MONO-1124 r2-2: rule B blocks granted -> defer -> start citing pre-pause c
   assert.equal(dispatchIdea(writeSnap(path.join(root, 'fresh-owner-ok'), { body: recorded.body, comments: [idea1, grant, defer, freshOwner], approvalComment: freshOwner }), cfgRu, 'MONO-901').code, 'pass');
 });
 
-test('MONO-1124 r2-3: rule D checks freshness once on recording or direct Idea start, while recorded start survives later edits', async t => {
-  const f = createDispatchFixture('MONO-901');
-  try {
-    const recorded = recordIdeaComment(f.scratch);
-    const ideaComment = { id: 'idea-c1', createdAt: '2026-12-23T01:00:00.000Z', body: recorded.comment };
-    const startComment = { id: 'start-pkg', createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901,T2:MONO-902 by=idea idea=idea-c1\napproval_status=approved\n\`\`\`` };
-    const editedBody = recorded.body.replace('Упростить запуск задач', 'Поздняя правка описания после старта пакета');
+test('MONO-1124 r2-3: rule D checks freshness once on recording or direct Idea start, while recorded start survives later edits', t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-r2-3-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const snapshot = path.join(scratch, 'snapshot');
+  const recorded = recordIdeaComment(scratch);
+  const ideaComment = { id: 'idea-c1', createdAt: '2026-12-23T01:00:00.000Z', body: recorded.comment };
+  const startComment = { id: 'start-pkg', createdAt: '2026-12-23T02:00:00.000Z', body: `\`\`\`text\nmono-package: start project=${projectId} mode=short issues=T1:MONO-901,T2:MONO-902 by=idea idea=idea-c1\napproval_status=approved\n\`\`\`` };
+  const editedBody = recorded.body.replace('Упростить запуск задач', 'Поздняя правка описания после старта пакета');
 
-    // Negative: direct Idea start (no package start record) fails with stale when description changed.
-    writeSnap(f.snapshot, { body: editedBody, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-901' });
-    assert.throws(() => dispatchIdea(f.snapshot, cfgRu, 'MONO-901'), /idea-gate: fail: stale/);
+  // Negative: direct Idea start (no package start record) fails with stale when description changed.
+  writeSnap(snapshot, { body: editedBody, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-901' });
+  assert.throws(() => dispatchIdea(snapshot, cfgRu, 'MONO-901'), /idea-gate: fail: stale/);
 
-    // Positive: once valid mono-package: start exists, later description edits do NOT stop retries OR remaining tasks.
-    f.writeIssue('MONO-902');
-    for (const key of ['MONO-901', 'MONO-902']) {
-      writeSnap(f.snapshot, { body: editedBody, comments: [ideaComment, startComment], approvalComment: startComment, issueKey: key });
-      const res = f.dispatch(key);
-      assert.equal(res.status, 0, `${key}: ${res.stderr}${res.stdout}`);
-      assert.doesNotThrow(() => verifyIdeaArtifact(JSON.parse(fs.readFileSync(JSON.parse(res.stdout.trim()).pins.file, 'utf8')).idea, key));
-      await f.retire();
-    }
-  } finally { await f.cleanup(); }
+  // Positive: once valid mono-package: start exists, later description edits do NOT stop retries OR remaining tasks.
+  for (const key of ['MONO-901', 'MONO-902']) {
+    const dir = path.join(scratch, `snap-${key}`);
+    writeSnap(dir, { body: editedBody, comments: [ideaComment, startComment], approvalComment: startComment, issueKey: key });
+    assert.equal(dispatchIdea(dir, cfgRu, key).code, 'pass');
+  }
 });
 
-test('MONO-1124 r2-4: verified Linear project cards pass identically across fresh, route, dispatch and verifyIdeaArtifact', async t => {
-  const f = createDispatchFixture('MONO-901');
-  try {
-    const refUuid = '55555555-5555-4555-8555-555555555555';
-    const refUrl = 'https://linear.app/monotest/project/neighbor-abcdef123456';
-    const refEntity = { entities: [{ id: refUuid, entityName: 'Project', identifier: 'P-TEST-17', name: 'Соседний проект', url: refUrl, trashed: false }] };
-    const refCard = `<project id="${refUuid}" label="Соседний проект" href="${refUrl}" />`;
-    const draftWithKey = ideaDraft.replace('Упростить запуск задач по одному согласию на идею.', 'Упростить запуск задач вместе с P-TEST-17.');
-    const bodyWithCard = draftWithKey.split('## Неизвестные')[0].replace('P-TEST-17', refCard);
-    const ideaComment = {
-      id: 'idea-card', createdAt: '2026-12-23T01:00:00.000Z',
-      body: `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${ideaFingerprint(draftWithKey)} consent=start\n\`\`\`\n\n\`\`\`mono-idea-snapshot\n${draftWithKey}\n\`\`\``,
-    };
-    const prdComment = {
-      id: 'prd-card', createdAt: '2026-12-23T02:00:00.000Z',
-      body: `\`\`\`text\nmono-prd: approved project=${projectId} document=${prdId} updatedAt=2026-12-23T01:30:00.000Z design=not-needed next=handoff by=idea idea=idea-card\n\`\`\``,
-    };
-    const refFile = write(path.join(f.scratch, 'P-TEST-17.json'), refEntity);
-    const dump = path.join(f.scratch, 'dump');
-    const cfg = write(path.join(f.scratch, 'cfg.json'), cfgRu);
-    write(path.join(dump, 'project.json'), {
-      entities: [{ id: projectId, entityName: 'Project', identifier: 'P-MONO-900', name: 'Demo', createdAt: '2026-12-23T00:00:00.000Z', status: { name: 'Discovery' }, content: bodyWithCard, url: 'https://linear.app/monotest/project/demo', trashed: false }],
-    });
-    write(path.join(dump, 'comments-1.request.json'), {});
-    write(path.join(dump, 'comments-1.json'), { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [ideaComment, prdComment] }] });
+test('MONO-1124 r2-4: verified Linear project cards pass identically across fresh, route, dispatchIdea and verifyIdeaArtifact', t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-one-consent-r2-4-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const snapshot = path.join(scratch, 'snapshot');
+  const refUuid = '55555555-5555-4555-8555-555555555555';
+  const refUrl = 'https://linear.app/monotest/project/neighbor-abcdef123456';
+  const refEntity = { entities: [{ id: refUuid, entityName: 'Project', identifier: 'P-TEST-17', name: 'Соседний проект', url: refUrl, trashed: false }] };
+  const refCard = `<project id="${refUuid}" label="Соседний проект" href="${refUrl}" />`;
+  const draftWithKey = ideaDraft.replace('Упростить запуск задач по одному согласию на идею.', 'Упростить запуск задач вместе с P-TEST-17.');
+  const bodyWithCard = draftWithKey.split('## Неизвестные')[0].replace('P-TEST-17', refCard);
+  const ideaComment = {
+    id: 'idea-card', createdAt: '2026-12-23T01:00:00.000Z',
+    body: `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${ideaFingerprint(draftWithKey)} consent=start\n\`\`\`\n\n\`\`\`mono-idea-snapshot\n${draftWithKey}\n\`\`\``,
+  };
+  const prdComment = {
+    id: 'prd-card', createdAt: '2026-12-23T02:00:00.000Z',
+    body: `\`\`\`text\nmono-prd: approved project=${projectId} document=${prdId} updatedAt=2026-12-23T01:30:00.000Z design=not-needed next=handoff by=idea idea=idea-card\n\`\`\``,
+  };
+  const refFile = write(path.join(scratch, 'P-TEST-17.json'), refEntity);
+  const dump = path.join(scratch, 'dump');
+  const cfg = write(path.join(scratch, 'cfg.json'), cfgRu);
+  write(path.join(dump, 'project.json'), {
+    entities: [{ id: projectId, entityName: 'Project', identifier: 'P-MONO-900', name: 'Demo', createdAt: '2026-12-23T00:00:00.000Z', status: { name: 'Discovery' }, content: bodyWithCard, url: 'https://linear.app/monotest/project/demo', trashed: false }],
+  });
+  write(path.join(dump, 'comments-1.request.json'), {});
+  write(path.join(dump, 'comments-1.json'), { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [ideaComment, prdComment] }] });
 
-    // Without reference read: fresh, route, standalone check --mode approved, and dispatchIdea ALL return stale.
-    assert.match(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]).stdout, /fail: stale/);
-    assert.equal(JSON.parse(cli(['route', '--mode', 'fresh', '--dump', dump, '--config', cfg]).stdout.trim().split('\n')[1]).code, 'stale');
-    writeSnap(f.snapshot, { body: bodyWithCard, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-901' });
-    assert.match(cli(['check', '--mode', 'approved', '--snapshot', f.snapshot, '--config', cfg]).stdout, /fail: stale/);
-    assert.throws(() => dispatchIdea(f.snapshot, cfgRu, 'MONO-901'), /idea-gate: fail: stale/);
+  // Without reference read: fresh, route, standalone check --mode approved, and dispatchIdea ALL return stale.
+  assert.match(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]).stdout, /fail: stale/);
+  assert.equal(JSON.parse(cli(['route', '--mode', 'fresh', '--dump', dump, '--config', cfg]).stdout.trim().split('\n')[1]).code, 'stale');
+  writeSnap(snapshot, { body: bodyWithCard, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-901' });
+  assert.match(cli(['check', '--mode', 'approved', '--snapshot', snapshot, '--config', cfg]).stdout, /fail: stale/);
+  assert.throws(() => dispatchIdea(snapshot, cfgRu, 'MONO-901'), /idea-gate: fail: stale/);
 
-    // With verified reference read: fresh, route, standalone check --mode approved, real dispatch.mjs and verifyIdeaArtifact ALL pass!
-    assert.match(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg, '--reference-read', refFile]).stdout, /pass: pass/);
-    const routeOk = cli(['route', '--mode', 'fresh', '--dump', dump, '--config', cfg, '--reference-read', refFile]);
-    assert.equal(routeOk.status, 0, routeOk.stdout + routeOk.stderr);
-    assert.equal(JSON.parse(routeOk.stdout.trim().split('\n')[1]).next, 'handoff');
+  // With verified reference read: fresh, route, standalone check --mode approved, dispatchIdea and verifyIdeaArtifact ALL pass!
+  assert.match(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg, '--reference-read', refFile]).stdout, /pass: pass/);
+  const routeOk = cli(['route', '--mode', 'fresh', '--dump', dump, '--config', cfg, '--reference-read', refFile]);
+  assert.equal(routeOk.status, 0, routeOk.stdout + routeOk.stderr);
+  assert.equal(JSON.parse(routeOk.stdout.trim().split('\n')[1]).next, 'handoff');
 
-    write(path.join(f.snapshot, 'idea/references/P-TEST-17.json'), refEntity);
-    assert.match(cli(['check', '--mode', 'approved', '--snapshot', f.snapshot, '--config', cfg]).stdout, /pass: pass/);
-    const launched = f.dispatch('MONO-901');
-    assert.equal(launched.status, 0, launched.stderr + launched.stdout);
-    const pins = JSON.parse(fs.readFileSync(JSON.parse(launched.stdout.trim()).pins.file, 'utf8'));
-    assert.doesNotThrow(() => verifyIdeaArtifact(pins.idea, 'MONO-901'));
-    // Tampering with pinned reference read fails verifyIdeaArtifact.
-    write(path.join(pins.idea.path, 'idea/references/P-TEST-17.json'), { entities: [{ ...refEntity.entities[0], identifier: 'P-TEST-99' }] });
-    assert.throws(() => verifyIdeaArtifact(pins.idea, 'MONO-901'));
-  } finally { await f.cleanup(); }
+  write(path.join(snapshot, 'idea/references/P-TEST-17.json'), refEntity);
+  assert.match(cli(['check', '--mode', 'approved', '--snapshot', snapshot, '--config', cfg]).stdout, /pass: pass/);
+  const result = dispatchIdea(snapshot, cfgRu, 'MONO-901');
+  assert.equal(result.code, 'pass');
+  write(path.join(snapshot, 'idea/gate-config.json'), cfgRu);
+  write(path.join(snapshot, 'idea/selected-record.json'), ideaComment);
+  const artifact = ideaBinding(snapshot, result);
+  assert.doesNotThrow(() => verifyIdeaArtifact(artifact, 'MONO-901'));
+  // Tampering with pinned reference read fails verifyIdeaArtifact.
+  write(path.join(artifact.path, 'idea/references/P-TEST-17.json'), { entities: [{ ...refEntity.entities[0], identifier: 'P-TEST-99' }] });
+  assert.throws(() => verifyIdeaArtifact(artifact, 'MONO-901'));
 });
 
 test('MONO-1124 r2-6: standalone check --mode approved enforces the same evaluateIdeaConsent rules', t => {
@@ -948,30 +824,15 @@ test('MONO-1441 AC1: 5-section idea without unknowns passes record, verify, prep
     const ver = cli(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg]);
     assert.equal(ver.status, 0, `${tag} verify: ${ver.stdout}${ver.stderr}`);
 
-    // Short package via prepareSnapshot -> dispatchIdea (both mode=short start and direct Idea start).
-    const rawShort = write(path.join(sub, 'raw-short.json'), {
-      entities: [
-        { id: projectId, type: 'Project', entityName: 'Project', createdAt: '2026-12-31T00:00:00.000Z', status: 'Ready', content: body,
-          comments: { page: { offset: 0, count: 2, totalCount: 2, hasMore: false }, items: [ideaComment, startComment] } },
-        { id: '55555555-5555-4555-8555-555555555555', type: 'Issue', entityName: 'Issue', identifier: 'MONO-901', project: { id: projectId }, description: '# Коротко\nПервая задача.' },
-      ],
-    });
-    const prepShort = prepareSnapshot({ issue: 'MONO-901', out: path.join(sub, 'snap-short'), approvalComment: startComment.id, config: cfg, inputs: [rawShort] });
-    assert.equal(prepShort.ok, true, `${tag} prepareSnapshot(short): ${JSON.stringify(prepShort)}`);
-    assert.equal(dispatchIdea(path.join(sub, 'snap-short'), cfgObj, 'MONO-901').recordId, ideaComment.id);
+    // Short package via dispatchIdea (both mode=short start and direct Idea start).
+    const snapShort = writeSnap(path.join(sub, 'snap-short'), { createdAt: '2026-12-31T00:00:00.000Z', language: lang, body, comments: [ideaComment, startComment], approvalComment: startComment, issueKey: 'MONO-901' });
+    assert.equal(dispatchIdea(snapShort, cfgObj, 'MONO-901').recordId, ideaComment.id);
 
-    const prepDirect = prepareSnapshot({ issue: 'MONO-901', out: path.join(sub, 'snap-direct'), approvalComment: ideaComment.id, config: cfg, inputs: [rawShort] });
-    assert.equal(prepDirect.ok, true, `${tag} prepareSnapshot(direct): ${JSON.stringify(prepDirect)}`);
-    assert.equal(dispatchIdea(path.join(sub, 'snap-direct'), cfgObj, 'MONO-901').recordId, ideaComment.id);
+    const snapDirect = writeSnap(path.join(sub, 'snap-direct'), { createdAt: '2026-12-31T00:00:00.000Z', language: lang, body, comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-901' });
+    assert.equal(dispatchIdea(snapDirect, cfgObj, 'MONO-901').recordId, ideaComment.id);
 
     // Direct Idea start fails closed as stale if a scope section is edited in the project body.
-    const rawStale = write(path.join(sub, 'raw-stale.json'), {
-      entities: [
-        { id: projectId, type: 'Project', entityName: 'Project', createdAt: '2026-12-31T00:00:00.000Z', status: 'Ready', content: body.replace(/\* (Новые разделы|Scope sections)/, '* Изменено'),
-          comments: { page: { offset: 0, count: 1, totalCount: 1, hasMore: false }, items: [ideaComment] } },
-        { id: '55555555-5555-4555-8555-555555555555', type: 'Issue', entityName: 'Issue', identifier: 'MONO-901', project: { id: projectId }, description: '# Коротко\nПервая задача.' },
-      ],
-    });
-    assert.equal(prepareSnapshot({ issue: 'MONO-901', out: path.join(sub, 'snap-stale'), approvalComment: ideaComment.id, config: cfg, inputs: [rawStale] }).code, 'stale');
+    const snapStale = writeSnap(path.join(sub, 'snap-stale'), { createdAt: '2026-12-31T00:00:00.000Z', language: lang, body: body.replace(/\* (Новые разделы|Scope sections)/, '* Изменено'), comments: [ideaComment], approvalComment: ideaComment, issueKey: 'MONO-901' });
+    assert.throws(() => dispatchIdea(snapStale, cfgObj, 'MONO-901'), /idea-gate: fail: stale/);
   }
 });

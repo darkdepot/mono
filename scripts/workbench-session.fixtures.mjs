@@ -838,7 +838,7 @@ test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and secon
       const { mode: one, agentParams: oneParams, ...left } = check(claude, 'claude-code', role, '--kind', 'code');
       const { mode: two, agentParams: twoParams, ...right } = check(codex, 'codex', role, '--kind', 'code');
       assert.deepEqual(right, left, role);
-      assert.deepEqual([one, two], [fromClaude, role === 'second-voice' ? fromClaude : fromCodex], role);
+      assert.deepEqual([one, two], role === 'second-voice' ? ['workbench-session', 'workbench-session'] : [fromClaude, fromCodex], role);
       assert.deepEqual(oneParams, undefined, role);
       assert.deepEqual(twoParams, two === 'codex-agent' ? { model, effort: 'high' } : undefined, role);
     }
@@ -892,7 +892,8 @@ test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the mode
       for (const role of ['scout', 'idea-helper', 'second-voice', 'stage-research']) {
         const { mode: started, role: _role, ...route } = check(role, '--kind', 'code');
         assert.deepEqual(route, agentRoute({ role, host: 'claude-code', file: f.file }), `${role} ${model}`);
-        assert.equal(started, role === 'stage-research' && !outside ? 'workbench-session' : mode, `${role} ${model}`);
+        const expectedMode = role === 'second-voice' || (role === 'stage-research' && !outside) ? 'workbench-session' : mode;
+        assert.equal(started, expectedMode, `${role} ${model}`);
       }
       const { engine: opened, model: named, spawnAgent } = stage();
       assert.deepEqual([opened, named, Boolean(spawnAgent)], [engine, model, true]);
@@ -1037,14 +1038,15 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   assert.equal(path.resolve(alias), f.file);
   refused(voice(alias), /настройки зарегистрированного/, 1);
   const selected = ok(voice(f.file));
-  assert.deepEqual([selected.mode, selected.model, selected.effort], ['codex-cli', model, effort]);
+  assert.deepEqual([selected.mode, selected.model, selected.effort], ['workbench-session', model, effort]);
   refused(voice(write(path.join(f.cwd, 'other.json'), {})), /demo.*second-voice/, 1);
-  // Another program for a short helper is a process of that program, not a refusal.
+  // Another program for a short helper is a process of that program, not a refusal; second-voice stays a visible session.
   const product = JSON.parse(fs.readFileSync(f.file, 'utf8'));
   for (const [engine, mode] of [['codex', 'codex-cli'], ['antigravity', 'agy-cli']]) {
     write(f.file, { ...product, models: { roles: { scout: { engine }, 'idea-helper': { engine }, 'second-voice': { engine } } } });
     for (const role of ['scout', 'idea-helper', 'second-voice'])
-      assert.equal(ok(f.run([agents, 'check', '--host', 'claude-code', '--role', role, '--kind', 'code', '--config', f.file])).mode, mode);
+      assert.equal(ok(f.run([agents, 'check', '--host', 'claude-code', '--role', role, '--kind', 'code', '--config', f.file])).mode,
+        role === 'second-voice' ? 'workbench-session' : mode);
   }
   write(f.file, product);
   for (const role of ['scout', 'second-voice', 'stage-research']) {
@@ -1056,58 +1058,9 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   const sibling = path.join(path.dirname(f.root), 'sibling');
   const pins = dir => write(path.join(dir, 'dispatch/Q-1-a1/pins.json'), { product: 'demo', root: dir + '/',
     shipRepo: 'sample-0/app', liveRun: true, screenCheck: true });
-  const file = pins(f.root);
-  const saved = { issue: task.id, config: f.file, product_name: 'demo', root: f.root, attempt: 1,
-    worktree: path.join(f.cwd, '.worktrees', task.id), pins: { file }, workbenchDispatch: digest('job prompt'),
-    dispatchFile: write(path.join(path.dirname(file), 'dispatch.md'), 'job prompt') };
-  write(path.join(path.dirname(file), 'spawn.json'), { ...saved, root: f.root + '/' });
-  const verifySpawn = (request, resume = false) => f.run(['--input-type=module', '-e',
-    'import { checkWorkerRequest } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/orchestrator/launch.mjs')).href) + ';' +
-    "import fs from 'node:fs'; const entry = { ...JSON.parse(fs.readFileSync(0)), sourceCommit: undefined };" +
-    (resume ? "(await checkWorkerRequest({ root: entry.root, issue: entry.issue }, 'resume'))(entry)"
-      : "await checkWorkerRequest(entry, 'spawn')")], request);
-  const target = { issue: task.id, issueId: issue, projectId: project, project: record.id };
-  const order = { binding: ok(f.run([wb, 'product'])).workbench, target, description: digest('job'), body: digest('job') };
-  const snapshot = path.join(path.dirname(file), 'snapshot');
-  const source = write(path.join(snapshot, 'issue-Q-1.md'), 'job');
-  const length = f.parent.length;
-  f.parent.push(delta([linear + 'RetrieveEntities']), use('worker-issue', linear + 'RetrieveEntities', reIssue(task.id)),
-    answer('worker-issue', { entities: [{ ...taskEnt, description: 'job' }] }));
-  f.sync();
-  refused(verifySpawn(saved), /dispatch/, 1);
-  refused(verifySpawn(saved, true), /retire/, 1);
-  write(file, { ...JSON.parse(fs.readFileSync(file)), workbench: order, idea: { path: snapshot, projectId: project } });
-  ok(verifySpawn({ ...saved, root: f.root + '/' }));
-  ok(verifySpawn(saved, true));
-  refused(verifySpawn({ ...saved, product_name: 'other' }, true), /другой запуск/, 1);
-  refused(verifySpawn({ ...saved, config: alias }, true), /другой запуск/, 1);
-  write(saved.dispatchFile, 'old prompt');
-  refused(verifySpawn(saved), /dispatch.md/, 1);
-  refused(verifySpawn(saved, true), /dispatch.md/, 1);
-  write(saved.dispatchFile, 'job prompt');
-  write(source, 'another job');
-  refused(verifySpawn(saved), /не совпадает/, 1);
-  write(source, 'job');
-  refused(verifySpawn({ ...saved, attempt: 2 }), /другое поручение/, 1);
-  refused(verifySpawn({ ...saved, worktree: sibling }), /другой запуск/, 1);
   const foreign = pins(sibling);
-  const prior = fs.readdirSync(sibling, { recursive: true });
   for (const op of ['live-run', 'screen-check', 'screen-items'])
     refused(command('qa', op, '--pins', foreign, '--head', head), /папка попытки/, 1);
-  refused(command('dispatch', '--root', sibling, '--issue', task.id, '--config', f.file), /состояние dispatch/, 1);
-  refused(command('dispatch', '--root', f.root, '--issue', task.id, '--config', alias), /состояние dispatch/, 1);
-  for (const name of ['spawn', 'resume']) {
-    const request = data => command(name, '--request', write(path.join(f.env.HOME, 'request.json'), { issue: task.id, ...data }));
-    refused(request({ root: sibling }), /состояние/, 1);
-    refused(request({ root: f.root, config: alias }), /состояние/, 1);
-    f.env.GIT_WORK_TREE = sibling;
-    refused(request({ root: f.root }), /копия Git/, 1);
-    delete f.env.GIT_WORK_TREE;
-  }
-  const retirement = command('retire', '--root', sibling, '--issue', task.id, '--attempt', '1', '--mode', 'retry', '--inner');
-  assert.equal(retirement.status, 2);
-  assert.match(retirement.stdout, /состояние retire/);
-  assert.deepEqual(fs.readdirSync(sibling, { recursive: true }), prior);
   for (const gpt of ['launch-gpt', 'publish-gpt'])
     refused(command('qa', gpt, '--root', f.root, '--issue', task.id, '--head', head, '--config', f.file), /launch-claude/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', task.id,
@@ -1118,93 +1071,7 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   ok(live('test-space'));
 });
 
-test('full dispatch, spawn and resume use the signed .old worker before changing state', async t => {
-  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', undefined, { dispatch: true });
-  const home = f.env.HOME;
-  const snapshot = path.join(home, 'snapshot');
-  const body = '# Fixture\n# Что сделать\nLaunch fixture.\n# Как проверить\nFixture only.\n# Ключевые контракты\nNo live model.\n# Готовность агента\nHITL\nРиск: standard\n';
-  write(path.join(snapshot, 'issue-Q-1.md'), body);
-  for (const name of ['project-brief.md', 'prd.md', 'tech-spec.md']) write(path.join(snapshot, name), 'Fixture');
-  ideaDispatchFixture(snapshot, task.id, input => {
-    input.project.id = input.context.projectId = project;
-    input.context.issueId = issue;
-    input.records.comments[0].body = input.records.comments[0].body.replace(ideaProjectId, project);
-  });
-  f.parent.push(use('task', linear + 'RetrieveEntities', reIssue(task.id)), answer('task', { entities: [{ ...taskEnt, description: body }] }));
-  f.sync();
-  const bin = path.join(home, 'bin');
-  const executable = (name, script) => fs.chmodSync(write(path.join(bin, name), '#!/bin/bash\n' + script + '\n'), 0o700);
-  const git = (...args) => {
-    const result = spawnSync('git', args, { cwd: f.cwd, env: fixtureGitEnv, encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-  };
-  git('config', 'user.name', 'Fixture');
-  git('config', 'user.email', 'test@example.invalid');
-  git('add', CONFIG_FILE);
-  git('commit', '-qm', 'Fixture');
-  git('branch', '-M', 'main');
-  // Keep the registered remote intact, but fetch only from the local fixture.
-  executable('git', 'for arg do case "$arg" in fetch) exec /usr/bin/git fetch . +refs/heads/main:refs/remotes/origin/main;; ls-remote) exit 0;; esac; done\nexec /usr/bin/git "$@"');
-  const lock = collectorLock(f.root, task.id, 1);
-  // The detached collector remains visible to the next command's lock check.
-  fs.chmodSync(write(path.join(bin, 'ps'), '#!' + process.execPath + '\n' + `
-const fs = require('node:fs');
-const lock = ${JSON.stringify(lock)};
-if (!process.argv.includes('-axo')) console.log('fixture-start');
-else {
-  const pids = new Set([process.ppid]);
-  if (fs.existsSync(lock)) {
-    const { pid } = JSON.parse(fs.readFileSync(lock));
-    try { process.kill(pid, 0); pids.add(pid); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-  }
-  for (const pid of pids) console.log(pid + ' 1 ' + pid + ' S ' + process.getuid() + ' fixture-start');
-}
-`), 0o700);
-  executable('codex', 'echo \'{"type":"thread.started","thread_id":"fixture-thread"}\'');
-  Object.assign(f.env, { PATH: bin + path.delimiter + f.env.PATH, GIT_ALLOW_PROTOCOL: 'file',
-    MONO_CODEX_PROBE_BIN: path.join(import.meta.dirname, 'test-fixtures/fake-codex-linear.mjs'),
-    MONO_LOGIN_PROBE_BIN: path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs') });
-  writeWatcherFixture(f.root, f.env);
-  write(path.join(f.root, 'control.json'), { state: 'active' });
-  const registry = write(path.join(f.root, 'workers.json'), {});
-  const command = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator', name + '.mjs'), ...args]);
-  const extras = path.join(home, 'tmp');
-  fs.mkdirSync(extras);
-  const dispatch = () => command('dispatch', '--issue', task.id, '--config', f.file, '--root', f.root, '--snapshot', snapshot,
-    '--worker-writable-roots', write(path.join(home, 'extras.json'), [extras]), '--skills-root', pack, ...f.before);
-  try {
-    const launched = ok(dispatch());
-    assert.equal(launched.attempt, 1);
-    assert.equal(launched.collector.status, 'running', launched.collector.reason);
-    const before = fs.readFileSync(registry);
-    const entry = JSON.parse(before)[task.id];
-    assert.equal(entry.thread_id, 'fixture-thread');
-    const request = write(path.join(home, 'resume.json'), { root: f.root, issue: task.id,
-      resumeFile: write(path.join(home, 'resume.md'), 'Fixture resume') });
-    const resume = () => command('resume', '--request', request);
-    const continued = ok(resume());
-    assert.equal(continued.collector.pid, launched.collector.pid);
-    const resumed = JSON.parse(fs.readFileSync(registry))[task.id];
-    assert.equal(resumed.thread_id, entry.thread_id);
-    assert.equal(resumed.attempt, 1);
-    assert.notEqual(resumed.pid, entry.pid);
-  } finally {
-    if (fs.existsSync(lock)) {
-      const stopped = ok(command('collector', 'stop', '--issue', task.id, '--attempt', '1', '--root', f.root));
-      assert.equal(stopped.status, 'stopping');
-      const until = Date.now() + 60_000;
-      while (Date.now() < until) {
-        try { process.kill(stopped.pid, 0); }
-        catch (error) { if (error.code === 'ESRCH') break; throw error; }
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      assert.throws(() => process.kill(stopped.pid, 0), { code: 'ESRCH' });
-      assert.equal(fs.existsSync(lock), false);
-    }
-  }
-});
-
-test('Workbench binds dispatch and QA refresh to the current issue even with a shared team key', t => {
+test('Workbench binds QA refresh to the current issue even with a shared team key', t => {
   const f = fixture(t, 'claude', 'qa');
   // The fixture's HOME contains the protected snapshot. Only its dedicated
   // temporary directory belongs to the synthetic worker.
@@ -1212,21 +1079,6 @@ test('Workbench binds dispatch and QA refresh to the current issue even with a s
   const product = ok(f.run([wb, 'product']));
   const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
   const snapshot = path.join(f.env.HOME, 'snapshot');
-  const description = 'Synthetic assignment';
-  write(path.join(snapshot, 'approval.md'), 'approved');
-  write(path.join(snapshot, 'issue-Q-1.md'), description);
-  const context = (issueId, projectId) => write(path.join(snapshot, 'issue-context.json'), { issueId, issueKey: task.id, projectId });
-  const dispatch = () => command('dispatch', '--root', f.root + '/', '--config', f.file,
-    '--issue', task.id, '--snapshot', snapshot, ...f.before);
-  context(other, project);
-  refused(dispatch(), /снимок/, 1);
-  context(issue, other);
-  refused(dispatch(), /снимок/, 1);
-  context(issue, project);
-  f.env.GIT_DIR = path.join(f.cwd, '.git');
-  refused(dispatch(), /копия Git/, 1);
-  delete f.env.GIT_DIR;
-  assert.match(dispatch().stderr, /prd\.md/); // the next required input, before any fetch
   const head = '1'.repeat(40);
   const refresh = (data, revision = 0) => command('qa', 'state-write', '--root', f.root + '/',
     '--file', write(path.join(snapshot, 'state.json'), data), '--expect', String(revision));
@@ -1665,288 +1517,6 @@ test('MONO-860 Workbench rejects stale held member commit before state-write, pu
   assert.equal(fs.existsSync(launchPath), true);
 });
 
-for (const [product, saved, name] of [['demo', 'demo', 'mono.config.json'], ['mono', 'mono-agent-workflow', 'mono-workflow.config.json']])
-test(`Workbench retirement checks the actual legacy worker, saved plan and fallback paths under lock: ${saved}`, t => {
-  const f = fixture(t, 'claude', 'handoff', 'work', false, product);
-  const dir = path.join(f.root, 'dispatch/Q-1-a1');
-  const worktree = path.join(f.cwd, '.worktrees', task.id);
-  const file = write(path.join(dir, 'pins.json'), { worktree, product: saved, root: f.root, shipRepo: 'sample-0/app' });
-  const entry = { stage: 'mono-deliver', issue: task.id, attempt: 1, product_name: saved, config: path.join(path.dirname(f.file), name),
-    worktree, dispatchFile: path.join(dir, 'dispatch.md'), pins: { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') } };
-  const registry = path.join(f.root, 'workers.json');
-  f.env.WB_FIXTURE_RETIRE = '1';
-  const retire = () => f.run([path.join(pack, 'scripts/orchestrator/retire.mjs'), '--root', f.root, '--issue', task.id,
-    '--attempt', '1', '--mode', 'retry', '--inner']);
-  const source = write(path.join(f.root, 'reports/Q-1-a1.json'), {});
-  const wrong = { ...entry, config: path.join(f.root, 'other'), worktree: path.join(f.root, 'other') };
-  const reject = () => {
-    const result = retire();
-    assert.equal(result.status, 2, result.stderr + result.stdout);
-    assert.match(result.stdout, /другая попытка/);
-    assert.ok(fs.existsSync(source));
-  };
-  write(registry, { [task.id]: wrong });
-  reject();
-  write(registry, { [task.id]: entry });
-  const plan = { issue: task.id, attempt: 1, mode: 'retry', entry, verdict: { head: null, run: null, rolledBack: [] },
-    stopped: [], left: [], moves: [] };
-  const planFile = write(path.join(f.root, 'consumed/Q-1-a1/retire-plan.json'), { ...plan, entry: wrong });
-  reject();
-  write(planFile, { ...plan, moves: [{ from: source, to: path.join(f.root, 'other/Q-1-a1.json') }] });
-  reject();
-  write(planFile, { ...plan, moves: [{ from: source, to: path.join(f.root, 'consumed/Q-1-a1/retired/reports/Q-1-a1.json') }] });
-  const result = retire();
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.equal(fs.existsSync(source), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(registry)), {});
-});
-
-test('MONO-862 Workbench retirement checks worktree Git ownership before reading fallback reports', t => {
-  const f = fixture(t, 'claude');
-  const worktree = path.join(f.cwd, '.worktrees', task.id);
-  const registry = path.join(f.root, 'workers.json');
-  f.env.WB_FIXTURE_RETIRE = '1';
-  const git = (cwd, ...args) => {
-    const out = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-C', cwd, ...args], { env: fixtureGitEnv, encoding: 'utf8' });
-    assert.equal(out.status, 0, out.stderr + out.stdout);
-    return out.stdout.trim();
-  };
-  const prepareAttempt = attempt => {
-    const dir = path.join(f.root, `dispatch/${task.id}-a${attempt}`);
-    const file = write(path.join(dir, 'pins.json'), { worktree, product: 'demo', root: f.root, shipRepo: 'sample-0/app' });
-    const entry = { stage: 'mono-deliver', issue: task.id, attempt, product_name: 'demo', config: f.file,
-      worktree, dispatchFile: path.join(dir, 'dispatch.md'),
-      pins: { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') } };
-    write(registry, { [task.id]: entry });
-    const report = write(path.join(f.root, `reports/${task.id}-a${attempt}.json`), { attempt });
-    const run = () => f.run([path.join(pack, 'scripts/orchestrator/retire.mjs'), '--root', f.root, '--issue', task.id,
-      '--attempt', String(attempt), '--mode', 'retry', '--inner']);
-    return { entry, report, run };
-  };
-
-  // 1. Independent repository B placed at the same physical path as A's worktree: refused, B's fallback file untouched.
-  const a1 = prepareAttempt(1);
-  fixtureProduct(worktree, 'foreign', 1);
-  const foreignFile = write(path.join(worktree, '.orchestrator', `${task.id}-a1.json`), { foreign: true });
-  const assertRefused = (file, expected) => {
-    const res = a1.run();
-    assert.equal(res.status, 2, res.stderr + res.stdout);
-    assert.match(res.stdout, /другая попытка/);
-    assert.equal(fs.existsSync(file), true);
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), expected);
-    assert.equal(fs.existsSync(a1.report), true);
-    assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 1);
-  };
-  assertRefused(foreignFile, { foreign: true });
-
-  // Crash-recovery plan replay referencing the replaced worktree is also refused before touching repo B.
-  const planFile = write(path.join(f.root, `consumed/${task.id}-a1/retire-plan.json`), {
-    issue: task.id, attempt: 1, mode: 'retry', entry: a1.entry, verdict: { head: null, run: null, rolledBack: [] },
-    stopped: [], left: [], moves: [
-      { from: foreignFile, to: path.join(f.root, `consumed/${task.id}-a1/retired/fallback/${task.id}-a1.json`),
-        digest: createHash('sha256').update(fs.readFileSync(foreignFile)).digest('hex') },
-    ],
-  });
-  assertRefused(foreignFile, { foreign: true });
-  fs.rmSync(planFile, { force: true });
-
-  // 2. Plain non-git directory at the worktree path: refused, file untouched.
-  fs.rmSync(worktree, { recursive: true, force: true });
-  const plainFile = write(path.join(worktree, '.orchestrator', `${task.id}-a1.json`), { plain: true });
-  assertRefused(plainFile, { plain: true });
-
-  // 3. Forged .git file pointing straight to repo A's .git or another worktree's admin dir: refused.
-  fs.writeFileSync(path.join(worktree, '.git'), 'gitdir: ../../.git\n');
-  assertRefused(plainFile, { plain: true });
-  const sibling = path.join(f.cwd, '.worktrees', 'Q-2');
-  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-2', sibling);
-  const siblingAdmin = fs.readFileSync(path.join(sibling, '.git'), 'utf8');
-  fs.writeFileSync(path.join(worktree, '.git'), siblingAdmin);
-  assertRefused(plainFile, { plain: true });
-  git(f.cwd, 'worktree', 'remove', '--force', sibling);
-
-  // 3b. Dangling symlink at worktree path is refused cleanly.
-  fs.rmSync(worktree, { recursive: true, force: true });
-  fs.symlinkSync(path.join(f.root, 'missing-target'), worktree);
-  const danglingRes = a1.run();
-  assert.equal(danglingRes.status, 2, danglingRes.stderr + danglingRes.stdout);
-  assert.match(danglingRes.stdout, /другая попытка/);
-  assert.equal(fs.existsSync(a1.report), true);
-  fs.rmSync(worktree, { force: true });
-
-  // 4. Genuine linked worktree of repo A: normal archiving from own worktree succeeds.
-  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-1', worktree);
-  // Symlinked .orchestrator inside a genuine worktree is refused before moving target files.
-  const externalFallback = write(path.join(f.root, 'outside-fallback', `${task.id}-a1.json`), { outside: true });
-  fs.symlinkSync(path.dirname(externalFallback), path.join(worktree, '.orchestrator'));
-  assertRefused(externalFallback, { outside: true });
-  fs.rmSync(path.join(worktree, '.orchestrator'), { force: true });
-
-  const ownFile = write(path.join(worktree, '.orchestrator', `${task.id}-a1.json`), { own: true });
-  const ok1 = a1.run();
-  assert.equal(ok1.status, 0, ok1.stderr + ok1.stdout);
-  assert.equal(fs.existsSync(ownFile), false);
-  assert.equal(fs.existsSync(a1.report), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a1/retired/fallback/${task.id}-a1.json`), 'utf8')), { own: true });
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a1/retired/reports/${task.id}-a1.json`), 'utf8')), { attempt: 1 });
-  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
-
-  // 5. Missing worktree folder: retirement succeeds cleanly without fallback moves.
-  git(f.cwd, 'worktree', 'remove', '--force', worktree);
-  assert.equal(fs.existsSync(worktree), false);
-  const a2 = prepareAttempt(2);
-  const ok2 = a2.run();
-  assert.equal(ok2.status, 0, ok2.stderr + ok2.stdout);
-  assert.equal(fs.existsSync(a2.report), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a2/retired/reports/${task.id}-a2.json`), 'utf8')), { attempt: 2 });
-  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
-});
-
-test('MONO-1264 Workbench retirement follows a symlink to the task own worktree and refuses foreign or other-task targets', t => {
-  const f = fixture(t, 'claude');
-  const worktreesDir = path.join(f.cwd, '.worktrees');
-  const worktree = path.join(worktreesDir, task.id);
-  const registry = path.join(f.root, 'workers.json');
-  f.env.WB_FIXTURE_RETIRE = '1';
-  const git = (cwd, ...args) => {
-    const out = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', '-C', cwd, ...args], { env: fixtureGitEnv, encoding: 'utf8' });
-    assert.equal(out.status, 0, out.stderr + out.stdout);
-    return out.stdout.trim();
-  };
-  const prepareAttempt = (attempt, { wt = worktree, cfg = f.file } = {}) => {
-    const dir = path.join(f.root, `dispatch/${task.id}-a${attempt}`);
-    const file = write(path.join(dir, 'pins.json'), { worktree: wt, product: 'demo', root: f.root, shipRepo: 'sample-0/app' });
-    const entry = { stage: 'mono-deliver', issue: task.id, attempt, product_name: 'demo', config: cfg,
-      worktree: wt, dispatchFile: path.join(dir, 'dispatch.md'),
-      pins: { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') } };
-    write(registry, { [task.id]: entry });
-    const report = write(path.join(f.root, `reports/${task.id}-a${attempt}.json`), { attempt });
-    const run = () => f.run([path.join(pack, 'scripts/orchestrator/retire.mjs'), '--root', f.root, '--issue', task.id,
-      '--attempt', String(attempt), '--mode', 'retry', '--inner']);
-    return { entry, report, run };
-  };
-
-  // 1. Symlinked .worktrees leading to the task's own linked worktree: retires cleanly (both present and already removed).
-  const extWorktrees = path.join(f.root, 'ext-worktrees');
-  fs.mkdirSync(extWorktrees, { recursive: true });
-  fs.symlinkSync(extWorktrees, worktreesDir);
-  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-1-link', worktree);
-  const ownFallback1 = write(path.join(worktree, '.orchestrator', `${task.id}-a1.json`), { own: 1 });
-  const a1 = prepareAttempt(1);
-  const ok1 = a1.run();
-  assert.equal(ok1.status, 0, ok1.stderr + ok1.stdout);
-  assert.equal(fs.existsSync(ownFallback1), false);
-  assert.equal(fs.existsSync(a1.report), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a1/retired/fallback/${task.id}-a1.json`), 'utf8')), { own: 1 });
-  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
-
-  // Absent worktree under symlinked .worktrees also retires cleanly.
-  git(f.cwd, 'worktree', 'remove', '--force', worktree);
-  const a2 = prepareAttempt(2);
-  const ok2 = a2.run();
-  assert.equal(ok2.status, 0, ok2.stderr + ok2.stdout);
-  assert.equal(fs.existsSync(a2.report), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
-
-  // 2. Saved entry/pins referencing the task's own worktree through a symlinked repo path: retires cleanly.
-  fs.rmSync(worktreesDir, { force: true });
-  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-1-real', worktree);
-  const linkRepo = path.join(f.root, 'repo-link');
-  fs.symlinkSync(f.cwd, linkRepo);
-  const linkedWorktree = path.join(linkRepo, '.worktrees', task.id);
-  const linkedOldConfig = path.join(linkRepo, '.agents', 'mono-workflow.config.json');
-  const ownFallback3 = write(path.join(worktree, '.orchestrator', `${task.id}-a3.json`), { own: 3 });
-  const a3 = prepareAttempt(3, { wt: linkedWorktree, cfg: linkedOldConfig });
-  const ok3 = a3.run();
-  assert.equal(ok3.status, 0, ok3.stderr + ok3.stdout);
-  assert.equal(fs.existsSync(ownFallback3), false);
-  assert.equal(fs.existsSync(a3.report), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a3/retired/fallback/${task.id}-a3.json`), 'utf8')), { own: 3 });
-  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
-
-  // 2b. Crash-recovery retire-plan.json referencing the same symlinked own worktree also finishes cleanly.
-  const ownFallback3b = write(path.join(worktree, '.orchestrator', `${task.id}-a8.json`), { own: 'replay' });
-  const a8 = prepareAttempt(8, { wt: linkedWorktree, cfg: linkedOldConfig });
-  write(path.join(f.root, `consumed/${task.id}-a8/retire-plan.json`), {
-    issue: task.id, attempt: 8, mode: 'retry', entry: a8.entry, verdict: { head: null, run: null, rolledBack: [] },
-    stopped: [], left: [], moves: [
-      { from: path.join(linkedWorktree, '.orchestrator', `${task.id}-a8.json`),
-        to: path.join(f.root, `consumed/${task.id}-a8/retired/fallback/${task.id}-a8.json`),
-        digest: createHash('sha256').update(fs.readFileSync(ownFallback3b)).digest('hex') },
-    ],
-  });
-  const ok8 = a8.run();
-  assert.equal(ok8.status, 0, ok8.stderr + ok8.stdout);
-  assert.equal(fs.existsSync(ownFallback3b), false);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, `consumed/${task.id}-a8/retired/fallback/${task.id}-a8.json`), 'utf8')), { own: 'replay' });
-  assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), {});
-
-  // 3. Symlinked .worktrees pointing to a foreign directory: refused and foreign files remain untouched.
-  git(f.cwd, 'worktree', 'remove', '--force', worktree);
-  fs.rmSync(worktreesDir, { recursive: true, force: true });
-  const foreignParent = path.join(f.root, 'foreign-parent');
-  const foreignTarget = path.join(foreignParent, task.id);
-  const foreignKeep = write(path.join(foreignTarget, 'keep.txt'), 'foreign-data');
-  const foreignFallback = write(path.join(foreignTarget, '.orchestrator', `${task.id}-a4.json`), { foreign: true });
-  fs.symlinkSync(foreignParent, worktreesDir);
-  const a4 = prepareAttempt(4);
-  let res = a4.run();
-  assert.equal(res.status, 2, res.stderr + res.stdout);
-  assert.match(res.stdout, /другая попытка/);
-  assert.equal(fs.readFileSync(foreignKeep, 'utf8'), 'foreign-data');
-  assert.deepEqual(JSON.parse(fs.readFileSync(foreignFallback, 'utf8')), { foreign: true });
-  assert.equal(fs.existsSync(a4.report), true);
-  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 4);
-
-  // 4. Symlink at .worktrees/Q-1 pointing to another task's worktree (Q-2): refused and Q-2 remains untouched.
-  fs.rmSync(worktreesDir, { force: true });
-  const otherTask = path.join(worktreesDir, 'Q-2');
-  git(f.cwd, 'worktree', 'add', '-q', '-b', 'mono/q-2-keep', otherTask);
-  const otherKeep = write(path.join(otherTask, 'work.txt'), 'q2-work');
-  const otherFallback = write(path.join(otherTask, '.orchestrator', `${task.id}-a4.json`), { other: 'Q-2' });
-  fs.symlinkSync(otherTask, worktree);
-  res = a4.run();
-  assert.equal(res.status, 2, res.stderr + res.stdout);
-  assert.match(res.stdout, /другая попытка/);
-  assert.equal(fs.readFileSync(otherKeep, 'utf8'), 'q2-work');
-  assert.deepEqual(JSON.parse(fs.readFileSync(otherFallback, 'utf8')), { other: 'Q-2' });
-  assert.equal(fs.existsSync(a4.report), true);
-  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 4);
-
-  // 5. Saved entry/pins pointing via symlink to a foreign folder or another task: refused, target untouched.
-  fs.rmSync(worktree, { force: true });
-  const linkForeign = path.join(f.root, 'foreign-link');
-  fs.symlinkSync(foreignTarget, linkForeign);
-  const a5 = prepareAttempt(5, { wt: linkForeign });
-  res = a5.run();
-  assert.equal(res.status, 2, res.stderr + res.stdout);
-  assert.match(res.stdout, /другая попытка/);
-  assert.equal(fs.readFileSync(foreignKeep, 'utf8'), 'foreign-data');
-  assert.deepEqual(JSON.parse(fs.readFileSync(foreignFallback, 'utf8')), { foreign: true });
-  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 5);
-
-  const a6 = prepareAttempt(6, { wt: path.join(linkRepo, '.worktrees', 'Q-2') });
-  res = a6.run();
-  assert.equal(res.status, 2, res.stderr + res.stdout);
-  assert.match(res.stdout, /другая попытка/);
-  assert.equal(fs.readFileSync(otherKeep, 'utf8'), 'q2-work');
-  assert.deepEqual(JSON.parse(fs.readFileSync(otherFallback, 'utf8')), { other: 'Q-2' });
-  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 6);
-
-  // 6. Symlink inside state root (retired archive pointing outside): refused and target untouched.
-  const outsideArchive = path.join(f.root, 'outside-archive');
-  const archiveKeep = write(path.join(outsideArchive, 'keep.txt'), 'archive-keep');
-  fs.mkdirSync(path.join(f.root, `consumed/${task.id}-a7`), { recursive: true });
-  fs.symlinkSync(outsideArchive, path.join(f.root, `consumed/${task.id}-a7/retired`));
-  const a7 = prepareAttempt(7);
-  res = a7.run();
-  assert.equal(res.status, 2, res.stderr + res.stdout);
-  assert.match(res.stdout, /другая попытка/);
-  assert.equal(fs.readFileSync(archiveKeep, 'utf8'), 'archive-keep');
-  assert.equal(fs.existsSync(a7.report), true);
-  assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8'))[task.id]?.attempt, 7);
-});
-
 function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, includeAgyInReady = true, outside = false, codex: inCodex = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-agy-wb-')));
   if (dispatch) guardScratch(home);
@@ -2008,7 +1578,7 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
   const stub = agyWorkerProcessStub(home, { comm, parentComm, unsigned });
   const watchdog = write(path.join(home, 'collector-watch.cjs'), ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    !key.startsWith('GIT_') && !key.startsWith('CLAUDE_') && !key.startsWith('ANTIGRAVITY_') && key !== 'CODEX_THREAD_ID'));
+    !key.startsWith('GIT_') && !key.startsWith('CLAUDE_') && !key.startsWith('ANTIGRAVITY_') && key !== 'MONO_HOST' && key !== 'MONO_WORKBENCH_CLIENT' && key !== 'CODEX_THREAD_ID'));
   const env = { ...clean, HOME: home, TMPDIR: fs.mkdtempSync(path.join(home, 'tmp-')),
     ...(inCodex ? { CODEX_THREAD_ID: session } : { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session }),
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href + ' --require=' + JSON.stringify(watchdog) };
@@ -2017,8 +1587,7 @@ function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, 
   return { home, cwd, root, shared, file, binding: bound, agyPack, metaFile, pointer, ready, env, run, version, sha };
 }
 
-test('Antigravity and Codex Workbench sessions pass host, workbench-install, product, dispatch, spawn, resume, retire and QA checks without ~/.claude', async t => {
-  const routes = [];
+test('Antigravity and Codex Workbench sessions pass host, workbench-install, product and QA checks without ~/.claude', async t => {
   for (const comm of [
     '/Users/operator/.linear/local-coding-worker/agent-packages/fixture/release/antigravity',
     '/Users/operator/.local/bin/agy',
@@ -2043,202 +1612,19 @@ test('Antigravity and Codex Workbench sessions pass host, workbench-install, pro
     const command = (name, ...args) => f.run([path.join(f.agyPack, 'scripts/orchestrator', name + '.mjs'), ...args]);
     assert.equal(ok(command('qa', 'state-write', '--root', f.root,
       '--file', write(path.join(f.home, 'state.json'), state), '--expect', '0')).revision, 1);
-    const snapshot = path.join(f.home, 'snapshot');
-    const body = '# Fixture\n# Что сделать\nLaunch fixture.\n# Как проверить\nFixture only.\n# Ключевые контракты\nNo live model.\n# Готовность агента\nHITL\nРиск: standard\n';
-    write(path.join(snapshot, 'issue-Q-1.md'), body);
-    for (const name of ['project-brief.md', 'prd.md', 'tech-spec.md']) write(path.join(snapshot, name), 'Fixture');
-    ideaDispatchFixture(snapshot, task.id, input => {
-      input.project.id = input.context.projectId = project;
-      input.context.issueId = issue;
-      input.records.comments[0].body = input.records.comments[0].body.replace(ideaProjectId, project);
-    });
-    const bin = path.join(f.home, 'bin');
-    const makeBin = (name, script) => fs.chmodSync(write(path.join(bin, name), '#!/bin/bash\n' + script + '\n'), 0o700);
-    const git = (...args) => {
-      const result = spawnSync('git', args, { cwd: f.cwd, env: fixtureGitEnv, encoding: 'utf8' });
-      assert.equal(result.status, 0, result.stderr);
-    };
-    git('config', 'user.name', 'Fixture');
-    git('config', 'user.email', 'test@example.invalid');
-    git('add', CONFIG_FILE);
-    git('commit', '-qm', 'Fixture');
-    git('branch', '-M', 'main');
-    makeBin('git', 'for arg do case "$arg" in fetch) exec /usr/bin/git fetch . +refs/heads/main:refs/remotes/origin/main;; ls-remote) exit 0;; esac; done\nexec /usr/bin/git "$@"');
-    const lock = collectorLock(f.root, task.id, 1);
-    fs.chmodSync(write(path.join(bin, 'ps'), '#!' + process.execPath + '\n' + `
-const fs = require('node:fs');
-const lock = ${JSON.stringify(lock)};
-if (!process.argv.includes('-axo')) console.log('fixture-start');
-else {
-  const pids = new Set([process.ppid]);
-  if (fs.existsSync(lock)) {
-    const { pid } = JSON.parse(fs.readFileSync(lock));
-    try { process.kill(pid, 0); pids.add(pid); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-  }
-  for (const pid of pids) console.log(pid + ' 1 ' + pid + ' S ' + process.getuid() + ' fixture-start');
-}
-`), 0o700);
-    makeBin('codex', 'echo \'{"type":"thread.started","thread_id":"fixture-thread"}\'');
-    Object.assign(f.env, { PATH: bin + path.delimiter + f.env.PATH, GIT_ALLOW_PROTOCOL: 'file',
-      MONO_CODEX_PROBE_BIN: path.join(import.meta.dirname, 'test-fixtures/fake-codex-linear.mjs'),
-      MONO_LOGIN_PROBE_BIN: path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs') });
-    writeWatcherFixture(f.root, f.env);
-    write(path.join(f.root, 'control.json'), { state: 'active' });
-    write(path.join(f.root, 'workers.json'), {});
-    const extras = path.join(f.home, 'tmp');
-    fs.mkdirSync(extras);
-    try {
-      const launched = ok(command('dispatch', '--issue', task.id, '--config', f.file, '--root', f.root, '--snapshot', snapshot,
-        '--worker-writable-roots', write(path.join(f.home, 'extras.json'), [extras]), '--skills-root', f.agyPack));
-      assert.equal(launched.attempt, 1);
-      const pins = JSON.parse(fs.readFileSync(launched.pins.file, 'utf8'));
-      routes.push(Object.entries(JSON.parse(fs.readFileSync(path.join(f.root, 'workers.json'), 'utf8'))[task.id].modelRoutes.roles)
-        .map(([role, { engine, model, effort }]) => [role, engine, model, effort]));
-      if (!codex) assert.deepEqual([pins.workbench.client, pins.workbench.session], ['antigravity', session]);
-      assert.deepEqual(pins.workbench.binding, prod.workbench);
-      assert.equal(pins.workbench.target.issue, task.id);
-      assert.equal(pins.workbench.target.issueId, issue);
-      const resumeRequest = write(path.join(f.home, 'resume.json'), { root: f.root, issue: task.id,
-        resumeFile: write(path.join(f.home, 'resume.md'), 'Fixture resume') });
-      const continued = ok(command('resume', '--request', resumeRequest));
-      assert.equal(continued.collector.pid, launched.collector.pid);
-      const retired = command('retire', '--root', f.root, '--issue', task.id, '--attempt', '1', '--mode', 'retry', '--inner');
-      assert.equal(retired.status, 0, retired.stderr + retired.stdout);
-      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, 'workers.json'), 'utf8')), {});
-    } finally {
-      if (fs.existsSync(lock)) {
-        const stopped = ok(command('collector', 'stop', '--issue', task.id, '--attempt', '1', '--root', f.root));
-        assert.equal(stopped.status, 'stopping');
-        const until = Date.now() + 60_000;
-        while (Date.now() < until) {
-          try { process.kill(stopped.pid, 0); }
-          catch (error) { if (error.code === 'ESRCH') break; throw error; }
-          await new Promise(resolve => setTimeout(resolve, 25));
-        }
-      }
-    }
     assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'neither client may touch ~/.claude');
   }
-  assert.ok(routes[0].length);
-  assert.deepEqual(routes[2], routes[0], 'the worker model does not depend on the client of the lead');
 });
 
-test('Antigravity Workbench fails closed on missing/tampered evidence, enforces targets, refuses Claude-only commands, and leaves Claude+agy child on Claude path', t => {
+test('Antigravity Workbench fails closed on missing/tampered evidence, refuses Claude-only commands, and leaves Claude+agy child on Claude path', t => {
   const f = agyFixture(t, { targets: { projectIds: [project], standaloneIssueIds: [issue, other], initiativeIds: [] } });
   const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
   const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
-  const agyDispatch = path.join(f.agyPack, 'scripts/orchestrator/dispatch.mjs');
-  const agySpawn = path.join(f.agyPack, 'scripts/orchestrator/spawn.mjs');
   const agyQa = path.join(f.agyPack, 'scripts/orchestrator/qa.mjs');
-  const snapshot = path.join(f.home, 'snapshot');
-  write(path.join(snapshot, 'approval.md'), 'approved');
-  write(path.join(snapshot, 'issue-Q-1.md'), 'Synthetic assignment');
-  write(path.join(snapshot, 'issue-context.json'), { issueId: issue, issueKey: task.id, projectId: project });
 
   // Baseline passes.
   assert.equal(f.run([agyInstall]).stdout.trim(), f.agyPack);
   assert.equal(ok(f.run([agyWb, 'product'])).product, 'demo');
-
-  // Shared-team targets enforcement: foreign projectId in snapshot, wrong issueKey, or mismatched --target fails closed.
-  write(path.join(snapshot, 'issue-context.json'), { issueId: issue, issueKey: task.id, projectId: other });
-  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /targets/, 1);
-  write(path.join(snapshot, 'issue-context.json'), { issueId: other, issueKey: 'Q-2', projectId: project });
-  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /снимок не совпадает с задачей Q-1/, 1);
-  write(path.join(snapshot, 'issue-context.json'), { issueId: issue, issueKey: task.id, projectId: project });
-  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot,
-    '--target', JSON.stringify({ issue: task.id, issueId: other, projectId: project })]), /снимок не совпадает/, 1);
-
-  // Issue-only Antigravity dispatch without --target must refuse --owner-comments from another issue (Q-2),
-  // missing issueKey, or comments pointing to another issue, even when Q-2's UUID is in standaloneIssueIds.
-  const laneSnap = path.join(f.home, 'lane-snapshot');
-  const laneBody = 'Synthetic standalone assignment';
-  const laneDigest = createHash('sha256').update(laneBody).digest('hex');
-  write(path.join(laneSnap, 'approval.md'), 'approved');
-  write(path.join(laneSnap, 'issue-Q-1.md'), laneBody);
-  write(path.join(laneSnap, 'issue-only.json'), {
-    marker: 'mono-issue-approval', label: 'issue-only', fingerprint: laneDigest,
-    config: 'enabled=true', ownerApproval: { id: 'c2', body: 'Старт: сейчас' },
-    seam: { package_kind: 'issue-only', lifecycle_state_entity: 'issue', behavioral_oracle: 'fixture',
-      risk_class: 'standard', approval_status: 'approved-fresh' },
-  });
-  const decisionsDir = path.join(f.home, '.mono-agent-workflow', 'decisions');
-  const foreignCommentsKey = write(path.join(decisionsDir, 'q2-comments-key.json'), {
-    issueId: other, issueKey: 'Q-2', comments: [{ id: 'c2', body: 'Старт: сейчас ' + laneDigest }],
-  });
-  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
-    '--owner-comments', foreignCommentsKey]), /снимок не совпадает с задачей Q-1/, 1);
-  const foreignCommentsNoKey = write(path.join(decisionsDir, 'q2-comments-nokey.json'), {
-    issueId: other, comments: [{ id: 'c2', body: 'Старт: сейчас ' + laneDigest }],
-  });
-  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
-    '--owner-comments', foreignCommentsNoKey]), /снимок не совпадает с задачей Q-1/, 1);
-  const foreignCommentsUrl = write(path.join(decisionsDir, 'q2-comments-url.json'), {
-    issueId: issue, issueKey: task.id,
-    comments: [{ id: 'c2', url: 'https://linear.app/sample/issue/Q-2#comment-c2', body: 'Старт: сейчас ' + laneDigest }],
-  });
-  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
-    '--owner-comments', foreignCommentsUrl]), /комментарии не принадлежат задаче Q-1/, 1);
-  const foreignCommentsField = write(path.join(decisionsDir, 'q2-comments-field.json'), {
-    issueId: issue, issueKey: task.id,
-    comments: [{ id: 'c2', issueKey: 'Q-2', body: 'Старт: сейчас ' + laneDigest }],
-  });
-  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
-    '--owner-comments', foreignCommentsField]), /комментарии не принадлежат задаче Q-1/, 1);
-  const matchingComments = write(path.join(decisionsDir, 'q1-comments.json'), {
-    issueId: issue, issueKey: task.id,
-    comments: [{ id: 'c2', url: 'https://linear.app/sample/issue/Q-1#comment-c2', body: 'Старт: сейчас ' + laneDigest }],
-  });
-  // Matching Q-1 --owner-comments passes workbench checkSnapshot and proceeds to downstream dispatch validation.
-  const matchingLane = f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', laneSnap,
-    '--owner-comments', matchingComments]);
-  assert.equal(matchingLane.status, 1);
-  assert.doesNotMatch(matchingLane.stderr, /Workbench, dispatch/);
-
-  // Saved spawn.json retry of an issue-only Antigravity attempt also refuses Q-2's --owner-comments.
-  const prod = ok(f.run([agyWb, 'product']));
-  const attemptDir = path.join(f.root, 'dispatch/Q-1-a1');
-  const attemptSnap = path.join(attemptDir, 'snapshot');
-  write(path.join(attemptSnap, 'issue-Q-1.md'), laneBody);
-  const dispatchFile = write(path.join(attemptDir, 'dispatch.md'), 'fixture dispatch');
-  const pinsFile = write(path.join(attemptDir, 'pins.json'), {
-    root: f.root, product: prod.product, shipRepo: 'sample-0/demo',
-    idea: { path: attemptSnap, projectId: null },
-    workbench: {
-      binding: prod.workbench,
-      target: { issue: task.id, issueId: issue, projectId: null },
-      description: digest(laneBody),
-      body: digest(laneBody),
-      client: 'antigravity',
-      session,
-    },
-  });
-  const spawnFile = write(path.join(attemptDir, 'spawn.json'), {
-    root: f.root, issue: task.id, attempt: 1, config: f.file, product_name: prod.product,
-    worktree: path.join(f.cwd, '.worktrees', task.id), dispatchFile,
-    workbenchDispatch: digest('fixture dispatch'),
-    pins: { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') },
-  });
-  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', foreignCommentsKey]), /снимок не совпадает с поручением/, 1);
-  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', foreignCommentsUrl]), /комментарии не принадлежат задаче Q-1/, 1);
-
-  // MONO-1403: saved Q-1 attempt accepts fresh comments arriving under REN-1 with the same UUID, and refuses another UUID or key number.
-  const renamedComments = write(path.join(decisionsDir, 'ren1-comments.json'), {
-    issueId: issue, issueKey: 'REN-1',
-    comments: [{ id: 'c2', issueKey: 'REN-1', issueId: issue, issue: { id: issue, identifier: 'REN-1' },
-      url: `https://linear.app/${prod.workbench.workspace}/issue/REN-1#comment-c2`, body: 'Старт: сейчас ' + laneDigest }],
-  });
-  const renamedSpawn = f.run([agySpawn, '--request', spawnFile, '--owner-comments', renamedComments]);
-  assert.doesNotMatch(renamedSpawn.stderr, /Workbench, spawn/);
-  const renamedOtherRootUuid = write(path.join(decisionsDir, 'ren1-bad-uuid.json'), {
-    issueId: other, issueKey: 'REN-1',
-    comments: [{ id: 'c2', issueKey: 'REN-1', issueId: other, url: `https://linear.app/${prod.workbench.workspace}/issue/REN-1#comment-c2`, body: 'Старт: сейчас ' + laneDigest }],
-  });
-  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', renamedOtherRootUuid]), /снимок не совпадает с поручением/, 1);
-  const renamedOtherCommentUuid = write(path.join(decisionsDir, 'ren1-bad-comment-uuid.json'), {
-    issueId: issue, issueKey: 'REN-1',
-    comments: [{ id: 'c2', issueKey: 'REN-1', issueId: other, url: `https://linear.app/${prod.workbench.workspace}/issue/REN-1#comment-c2`, body: 'Старт: сейчас ' + laneDigest }],
-  });
-  refused(f.run([agySpawn, '--request', spawnFile, '--owner-comments', renamedOtherCommentUuid]), /комментарии не принадлежат задаче Q-1/, 1);
 
   // Claude-only commands fail closed cleanly in Antigravity Workbench.
   refused(f.run([agyWb, 'before', '--role', 'handoff', '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
@@ -2255,18 +1641,16 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, enforces 
   delete f.env.ANTIGRAVITY_CONVERSATION_ID;
   refused(f.run([agyInstall]), /ANTIGRAVITY_CONVERSATION_ID/, 1);
   refused(f.run([agyWb, 'product']), /ANTIGRAVITY_CONVERSATION_ID/, 1);
-  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /ANTIGRAVITY_CONVERSATION_ID/, 1);
   f.env.ANTIGRAVITY_CONVERSATION_ID = '../bad';
   refused(f.run([agyWb, 'product']), /ANTIGRAVITY_CONVERSATION_ID/, 1);
   f.env.ANTIGRAVITY_CONVERSATION_ID = savedCid;
   refused(f.run([agyWb, 'product', '--session', other]), /другая сессия Workbench/, 1);
 
-  // Missing .mono-agy-install.json fails closed across workbench-install, product and dispatch.
+  // Missing .mono-agy-install.json fails closed across workbench-install and product.
   const savedMeta = fs.readFileSync(f.metaFile, 'utf8');
   fs.unlinkSync(f.metaFile);
   refused(f.run([agyInstall]), /метаданных установки Antigravity/, 1);
   refused(f.run([agyWb, 'product']), /метаданных установки Antigravity/, 1);
-  refused(f.run([agyDispatch, '--root', f.root, '--config', f.file, '--issue', task.id, '--snapshot', snapshot]), /метаданных установки Antigravity/, 1);
 
   // Tampered metadata revision fails closed.
   write(f.metaFile, { ...JSON.parse(savedMeta), revision: '2'.repeat(40) });
@@ -2557,7 +1941,7 @@ test('MONO-1354: pack mismatch refusal names the working pack path for both boun
   assert.ok(codexBound.stderr.includes(`не совпадает пакет: запускайте команду из ${depot}`), codexBound.stderr);
 });
 
-test('MONO-1403: renamed linearTeam and old/new team keys pass spawn, retire, QA and checkWatcher while foreign UUID, product and repo still fail', t => {
+test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatcher while foreign UUID, product and repo still fail', t => {
   const f = fixture(t, 'claude');
   const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
   const currentConfig = JSON.parse(fs.readFileSync(f.file, 'utf8'));
@@ -2570,11 +1954,6 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass spawn, retire, QA
   const prod = ok(f.run([wb, 'product']));
   assert.equal(prod.teamKey, 'Q');
   const head = '1'.repeat(40);
-  const verifySpawn = request => f.run(['--input-type=module', '-e',
-    'import { checkWorkerRequest } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/orchestrator/launch.mjs')).href) + ';' +
-    "import fs from 'node:fs'; const entry = { ...JSON.parse(fs.readFileSync(0)), sourceCommit: undefined };" +
-    "await checkWorkerRequest(entry, 'spawn')"], request);
-  f.env.WB_FIXTURE_RETIRE = '1';
 
   for (const key of ['Q-1', 'REN-1']) {
     const dir = path.join(f.root, `dispatch/${key}-a1`);
@@ -2586,14 +1965,6 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass spawn, retire, QA
     const pinsFile = write(path.join(dir, 'pins.json'), {
       worktree, product: 'demo', root: f.root, shipRepo: 'sample-0/app', liveRun: true, workbench: order, idea: { path: snapshot, projectId: project },
     });
-    const dispatchFile = write(path.join(dir, 'dispatch.md'), 'job prompt');
-    const saved = {
-      issue: key, config: f.file, product_name: 'demo', root: f.root, attempt: 1,
-      worktree, pins: { file: pinsFile },
-      workbenchDispatch: digest('job prompt'), dispatchFile,
-    };
-    write(path.join(dir, 'spawn.json'), saved);
-    ok(verifySpawn(saved));
 
     const expectedFile = write(path.join(f.root, `expected-${key}.json`), {
       workbench: prod.workbench, issue: key, issueId: issue, projectId: project, head, scope: 'task',
@@ -2602,15 +1973,6 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass spawn, retire, QA
     ok(command('qa', 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', key, '--head', head, '--part', 'expected', '--file', expectedFile));
     ok(command('qa', 'live-run', '--pins', pinsFile, '--head', head, '--outcome', 'passed',
       '--report', `https://linear.app/test-space/issue/${key}#comment-ok`));
-
-    const entry = {
-      stage: 'mono-deliver', issue: key, attempt: 1, product_name: 'demo', config: f.file,
-      worktree: saved.worktree, dispatchFile,
-      pins: { file: pinsFile, digest: createHash('sha256').update(fs.readFileSync(pinsFile)).digest('hex') },
-    };
-    write(path.join(f.root, 'workers.json'), { [key]: entry });
-    const ret = command('retire', '--root', f.root, '--issue', key, '--attempt', '1', '--mode', 'retry', '--repair', 'REN-99', '--inner');
-    assert.equal(ret.status, 0, ret.stderr + ret.stdout);
   }
 
   // Foreign team UUID, wrong product, wrong repository, and malformed issue key remain refused.
@@ -2621,8 +1983,6 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass spawn, retire, QA
   refused(command('qa', 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', 'REN-1', '--head', head, '--part', 'expected', '--file', badTeamExpected), /ожидания QA/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'REN-1', '--head', head, '--repo', 'other/app'), /состояние QA/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'bad-1', '--head', head, '--repo', 'sample-0/app'), /состояние QA/, 1);
-  const badRet = command('retire', '--root', f.root, '--issue', 'REN-1', '--attempt', '1', '--mode', 'retry', '--repair', 'bad-9', '--inner');
-  assert.notEqual(badRet.status, 0);
 
   // Old-key attempt (Q-1) accepts new-key Linear URLs (REN-1) for closeout, taskChange and report,
   // and refuses another issue number, another workspace, or non-canonical href.

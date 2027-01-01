@@ -8,10 +8,9 @@ import path from "node:path";
 import { test } from "node:test";
 import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { cleanAttempt, parseLsofCwds, parsePsCommands, readBusySnapshot, removeReviewSessions, removeWorktree, spawnWorktreeCleanup, worktreeVerdict } from "./cleanup.mjs";
-import { retireFiles } from "./orchestrator/command-state.mjs";
-import { attemptLockFile } from "./orchestrator/launch.mjs";
+import { attemptLockFile, retireFiles } from "./orchestrator/command-state.mjs";
 import { reviewSessionsDirectory, reviewSessionStore } from "./review-rounds.mjs";
-import { SURFACE_REVISION, withLock } from "./runtime.mjs";
+import { SURFACE_REVISION, TEMP_DIR_RE, withLock } from "./runtime.mjs";
 
 const BASE = "a".repeat(40), CONTRACT = "c".repeat(64);
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
@@ -105,7 +104,6 @@ test("MONO-1182 Mono deletes its own Codex conversations when it forgets them", 
 });
 
 const CLEANUP_SCRIPT = path.resolve("scripts/cleanup.mjs");
-const RETIRE_SCRIPT = path.resolve("scripts/orchestrator/retire.mjs");
 const git = (cwd, ...args) => {
   const res = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
   if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
@@ -546,49 +544,11 @@ test("MONO-1177 detects open file descriptors and Cyrillic paths under LC_ALL=C"
   assert.equal(fs.existsSync(fCyr.worktree), true);
 });
 
-test("MONO-1177 retire closeout starts background cleanup and never fails if cleanup cannot run", async t => {
-  const setupRetire = (issue, mode = "closeout") => {
-    const f = makeWorktreeFixture(t, { issue });
-    fs.rmSync(path.join(f.root, "consumed"), { recursive: true, force: true });
-    for (const d of ["reports", "logs"]) fs.mkdirSync(path.join(f.root, d), { recursive: true });
-    const id = { packVersion: "fixture", surfaceRevision: SURFACE_REVISION };
-    writeJson(path.join(f.root, "workers.json"), { [issue]: { issue, attempt: 1, stage: "mono-deliver", worktree: f.worktree, pid: null, spawned_at: "2026-12-01T00:00:00Z", ...id } });
-    writeJson(path.join(f.root, "attempts.json"), { [issue]: 1 });
-    const base = { ...id, issue, attempt: 1, stage: "mono-deliver", sequence: 1, kind: "phase", head: f.head, publishedAt: "2026-12-01T00:01:00Z" };
-    const cap = phase => ({ phase, head: f.head, decisions: [], writable_roots: [f.worktree] });
-    for (const phase of ["code", "preflight"]) writeJson(path.join(f.root, "reports", `${issue}-phase-${phase}.json`), { ...base, phase, capsule: cap(phase) });
-    const cert = `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${f.head}\nPR: https://github.com/test/product/pull/1`;
-    writeJson(path.join(f.root, "reports", `${issue}-phase-ship.json`), { ...base, phase: "ship", status: "green", certificate: cert, capsule: cap("ship") });
-    if (mode === "closeout") writeJson(path.join(f.root, "landing/deploy", `${f.head}.json`), { issue, repo: "test/product", pr: 1, head: f.head, merge: "b".repeat(40), closedAt: "2026-12-01T00:02:00Z", outcome: { outcome: "без выкладки", targets: [] }, targets: [] });
-    const args = [RETIRE_SCRIPT, "--root", f.root, "--issue", issue, "--attempt", "1", "--mode", mode, ...(mode === "closeout" ? ["--closeout", `https://linear.app/example/issue/${issue}#comment-1`] : [])];
-    return { ...f, run: (env = {}) => spawnSync(process.execPath, args, { cwd: f.scratch, encoding: "utf8", env: { ...process.env, MONO_HOUSEKEEP_BACKGROUND: "1", ...env } }) };
-  };
-  // The sweep prints its result last, so after that nothing writes into the folder this test deletes.
-  const sweepDone = async f => {
-    const log = path.join(f.root, "cleanup.log"), done = () => fs.existsSync(log) && fs.readFileSync(log, "utf8").includes('"unownedReviews"');
-    for (let i = 0; i < 200 && !done(); i += 1) await new Promise(r => setTimeout(r, 100));
-    assert.equal(done(), true, "background sweep should finish");
-  };
-  const f1 = setupRetire("MONO-81", "closeout");
-  writeFile(path.join(f1.worktree, "node_modules/a/index.js"), "x\n");
-  const r1 = f1.run(); assert.equal(r1.status, 0, r1.stdout + r1.stderr);
-  const deadline = Date.now() + 20_000;
-  while ((fs.existsSync(f1.worktree) || !f1.jsonl().length) && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
-  assert.equal(fs.existsSync(f1.worktree), false); assert.equal(f1.jsonl().at(-1)?.action, "remove");
-  await sweepDone(f1);
-
-  for (const mode of ["retry", "cancel"]) {
-    const f = setupRetire(mode === "retry" ? "MONO-82" : "MONO-83", mode);
-    const r = f.run(); assert.equal(r.status, 0, r.stdout + r.stderr);
-    await sweepDone(f);
-    assert.equal(fs.existsSync(f.worktree), true, mode); assert.equal(fs.existsSync(path.join(f.root, "cleanup.jsonl")), false, mode);
-  }
-  const f4 = setupRetire("MONO-84", "closeout");
-  fs.mkdirSync(path.join(f4.root, "cleanup.log"));
-  const r4 = f4.run(); assert.equal(r4.status, 0, r4.stdout + r4.stderr); assert.equal(fs.existsSync(f4.worktree), true);
-  assert.equal(spawnWorktreeCleanup({ root: f4.root, issue: "MONO-84", attempt: 1, env: { MONO_HOUSEKEEP_BACKGROUND: "1" }, spawnFn: () => { throw new Error("boom"); } }).spawned, false);
+test("MONO-1177 spawnWorktreeCleanup handles spawn failure and invalid worktree safely", async t => {
+  const f = makeWorktreeFixture(t, { issue: "MONO-84" });
+  assert.equal(spawnWorktreeCleanup({ root: f.root, issue: "MONO-84", attempt: 1, env: { MONO_HOUSEKEEP_BACKGROUND: "1" }, spawnFn: () => { throw new Error("boom"); } }).spawned, false);
   const em = new EventEmitter(); em.unref = () => {};
-  assert.equal(spawnWorktreeCleanup({ root: f1.root, issue: "MONO-84", attempt: 1, env: { MONO_HOUSEKEEP_BACKGROUND: "1" }, spawnFn: () => em }).spawned, true);
+  assert.equal(spawnWorktreeCleanup({ root: f.root, issue: "MONO-84", attempt: 1, env: { MONO_HOUSEKEEP_BACKGROUND: "1" }, spawnFn: () => em }).spawned, true);
   em.emit("error", new Error("ENOENT"));
   assert.ok(readBusySnapshot() !== null);
   assert.equal((await removeWorktree({ worktree: "relative" })).action, "keep");
@@ -715,7 +675,6 @@ process.exit(spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" }).s
 });
 
 test("MONO-1178 temp folder fits Python multiprocessing AF_UNIX 103-byte limit under 56-char macOS tmpdir", async t => {
-  const { TEMP_DIR_RE } = await import("./orchestrator/launch.mjs");
   const macTmp56 = "/private/var/folders/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T";
   assert.equal(macTmp56.length, 56);
   const name = path.basename(fs.mkdtempSync(path.join(makeScratch(t), "mono-")));
