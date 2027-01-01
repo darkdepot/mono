@@ -719,7 +719,8 @@ if (options.machine === undefined && process.platform === "darwin") {
 }
 
 const isNativeStep = (step) => step.cmd === "bin/mono";
-const needsNativeWarmup = (step) => isNativeStep(step) || step.id === "docs-check-test" || step.id === "mono-checks-parity";
+const isNativeParityStep = (step) => step.id === "docs-check-test" || step.id === "mono-checks-parity";
+const needsNativeWarmup = (step) => isNativeStep(step) || isNativeParityStep(step);
 const isCiRun = Boolean(verificationEnv.CI && verificationEnv.CI !== "0" && verificationEnv.CI !== "false") || options.machine !== undefined;
 
 function findBlood(env) {
@@ -734,6 +735,9 @@ function findBlood(env) {
   }
   return null;
 }
+
+if (isCiRun) stepEnv.MONO_REQUIRE_NATIVE_PARITY = "1";
+let missingNativeToolchain = false;
 
 if (!stepEnv.MONO_BIN && queue.some(needsNativeWarmup)) {
   const bloodCompiler = findBlood(stepEnv);
@@ -756,7 +760,8 @@ if (!stepEnv.MONO_BIN && queue.some(needsNativeWarmup)) {
         failures.push(step.label);
       }
     }
-  } else if (queue.some(isNativeStep)) {
+  } else {
+    missingNativeToolchain = true;
     const reason = isCiRun
       ? "blood compiler not found and MONO_BIN is not set (required in CI)"
       : "skipped: blood compiler not found and MONO_BIN is not set";
@@ -782,6 +787,14 @@ async function worker() {
   while (queue.length) {
     const step = queue.shift();
     const result = await runStep(step);
+    // When Blood and MONO_BIN are absent locally, parity suites still execute their ordinary Node tests,
+    // but skipped native parity comparisons must not record ok: true and must re-enter --rerun-failed.
+    if (result.ok && missingNativeToolchain && !isCiRun && isNativeParityStep(step)) {
+      results.push({ id: step.id, ok: false, skipped: true, ms: result.ms, ...(result.shards ? { shards: result.shards } : {}) });
+      console.log(`SKIP ${step.label} (${(result.ms / 1000).toFixed(1)}s; ordinary tests passed, native parity skipped: blood compiler not found and MONO_BIN is not set)`);
+      skipped.push(step.label);
+      continue;
+    }
     results.push({ id: step.id, ok: result.ok, ms: result.ms, ...(result.shards ? { shards: result.shards } : {}) });
     console.log(`${result.ok ? "PASS" : "FAIL"} ${step.label} (${(result.ms / 1000).toFixed(1)}s)`);
     if (result.ok) {

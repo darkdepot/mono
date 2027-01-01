@@ -233,7 +233,7 @@ test("the final job waits for every part and stops on the first red, cancelled, 
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2).state, "failed");
 });
 
-test("validate.yml keeps scope and build-mono fail-closed, parts use explicit --scope and MONO_BIN, and release.yml builds all 4 platforms", () => {
+test("validate.yml keeps scope and build-mono fail-closed, parts use explicit --scope and MONO_BIN, and release.yml builds tag refs via publish-release.mjs", () => {
   const workflow = fs.readFileSync(fileURLToPath(new URL("../.github/workflows/validate.yml", import.meta.url)), "utf8");
   const buildSection = workflow.slice(workflow.indexOf("\n  build-mono:\n"), workflow.indexOf("\n  part:\n"));
   const partSection = workflow.slice(workflow.indexOf("\n  part:\n"), workflow.indexOf("\n  validate:\n"));
@@ -242,8 +242,7 @@ test("validate.yml keeps scope and build-mono fail-closed, parts use explicit --
   assert.match(buildSection, /name:\s*build-mono-macos\b/);
   assert.match(buildSection, /name:\s*build-mono-linux-x64\b/);
   assert.doesNotMatch(buildSection, /^\s*name:\s*verify\s/m, "build jobs must never use the 'verify ' prefix tracked by ci-wait-parts.mjs");
-  assert.match(buildSection, /BLOOD_CPU=generic blood build --release --opt 3/);
-  assert.match(buildSection, /--target x86_64-apple-darwin/);
+  assert.match(buildSection, /~\/\.cache\/blood\/archives\/v0\.0\.30/);
   assert.match(partSection, /needs:\s*\[scope,\s*build-mono\]/);
   assert.match(partSection, /needs\.build-mono\.result == 'success'/);
   assert.match(partSection, /needs\.scope\.result != 'success' \|\| needs\.scope\.outputs\.scope != 'docs-only'/);
@@ -263,39 +262,217 @@ test("validate.yml keeps scope and build-mono fail-closed, parts use explicit --
   assert.match(validateSection, /--scope full/);
   assert.doesNotMatch(validateSection, /--pr-scope/, "validate must consume the single scope decision via --scope");
 
-  const installScript = fileURLToPath(new URL("../.github/scripts/install-blood.sh", import.meta.url));
-  assert.equal(fs.statSync(installScript).mode & 0o111, 0o111);
-  assert.equal(spawnSync("/bin/sh", ["-n", installScript], { timeout: 5000 }).status, 0);
-  const installSrc = fs.readFileSync(installScript, "utf8");
-  for (const sha of [
-    "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed",
-    "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab",
-    "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387",
-  ]) {
-    assert.ok(installSrc.includes(sha), `install-blood.sh must pin SHA-256 ${sha}`);
+  // Execute the actual Require build-mono success shell block from validate.yml.
+  const buildCheckMatch = validateSection.match(/- name: Require build-mono success[\s\S]*?run:\s*\|\n((?: {10}.*\n)+)/);
+  assert.ok(buildCheckMatch, "Require build-mono success block must exist");
+  const buildCheckScript = buildCheckMatch[1].replace(/^ {10}/gm, "");
+  assert.equal(spawnSync("bash", ["-euo", "pipefail", "-c", buildCheckScript], { env: { ...process.env, BUILD_MONO_RESULT: "success" } }).status, 0);
+  for (const bad of ["failure", "cancelled", "skipped", ""]) {
+    assert.notEqual(spawnSync("bash", ["-euo", "pipefail", "-c", buildCheckScript], { env: { ...process.env, BUILD_MONO_RESULT: bad } }).status, 0, `BUILD_MONO_RESULT=${bad} must fail`);
   }
 
   const releaseWorkflow = fs.readFileSync(fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)), "utf8");
-  assert.match(releaseWorkflow, /\n  build-binaries:\n/);
-  assert.match(releaseWorkflow, /needs:\s*\[build-binaries\]/);
-  for (const token of [
-    "macos-15",
-    "ubuntu-24.04",
-    "ubuntu-24.04-arm",
-    "BLOOD_CPU=generic blood build --release --opt 3",
-    "mono-${ver}-macos-arm64",
-    "mono-${ver}-macos-x64",
-    "mono-${ver}-linux-x64",
-    "mono-${ver}-linux-arm64",
-    "SHA256SUMS.txt",
-    "gh release upload",
-    "--clobber",
-  ]) {
-    assert.ok(releaseWorkflow.includes(token), `release.yml must include ${token}`);
-  }
+  assert.match(releaseWorkflow, /ref:\s*refs\/tags\/\$\{\{\s*inputs\.tag \|\| github\.ref_name\s*\}\}/, "release build must check out refs/tags/<tag>, never a short ref that can match a branch");
+  assert.match(releaseWorkflow, /~\/\.cache\/blood\/archives\/v0\.0\.30/);
+  assert.match(releaseWorkflow, /node \.github\/scripts\/publish-release\.mjs/);
+  assert.doesNotMatch(releaseWorkflow, /--clobber/, "release.yml must never pass --clobber inline on published releases");
 });
 
-test("MONO-1476: verify.mjs skips bin/mono steps explicitly without Blood locally (never passing), fails in CI, and warms once before parallel checks", (t) => {
+test("MONO-1476: install-blood.sh caches archive, verifies SHA-256 before every install, and never trusts unpacked cache", (t) => {
+  const installScript = fileURLToPath(new URL("../.github/scripts/install-blood.sh", import.meta.url));
+  assert.equal(fs.statSync(installScript).mode & 0o111, 0o111);
+  assert.equal(spawnSync("/bin/sh", ["-n", installScript], { timeout: 5000 }).status, 0);
+
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-install-blood-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const target = process.platform === "darwin"
+    ? "macos-arm64"
+    : process.arch === "arm64" ? "linux-arm64" : "linux-x86_64";
+  const pinnedByTarget = {
+    "macos-arm64": "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed",
+    "linux-x86_64": "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab",
+    "linux-arm64": "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387",
+  };
+  const pinnedSha = pinnedByTarget[target];
+  const archiveName = `blood-0.0.30-${target}.tar.gz`;
+
+  // Build a real tar.gz containing a genuine stub blood binary.
+  const payloadDir = path.join(scratch, "payload");
+  fs.mkdirSync(payloadDir, { recursive: true });
+  fs.writeFileSync(path.join(payloadDir, "blood"), "#!/bin/sh\necho 'genuine-blood'\n", { mode: 0o755 });
+  const goodTar = path.join(scratch, archiveName);
+  assert.equal(spawnSync("tar", ["-czf", goodTar, "-C", payloadDir, "blood"]).status, 0);
+
+  // 1. Tampered unpacked toolchain + forged .archive-sha256 without a verified archive MUST fail (offline).
+  const home1 = path.join(scratch, "home1");
+  const tc1 = path.join(home1, ".blood", "toolchains", "v0.0.30");
+  fs.mkdirSync(tc1, { recursive: true });
+  fs.writeFileSync(path.join(tc1, "blood"), "#!/bin/sh\necho 'broken'\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(tc1, ".archive-sha256"), `${pinnedSha}\n`);
+  const r1 = spawnSync("/bin/sh", [installScript], {
+    env: { ...process.env, HOME: home1, XDG_CACHE_HOME: path.join(home1, ".cache"), BLOOD_RELEASE_BASE_URL: "http://127.0.0.1:1" },
+    encoding: "utf8",
+  });
+  assert.notEqual(r1.status, 0, "unpacked cache with forged marker must never be trusted without verified archive");
+
+  // 2. Tampered cached archive MUST be rejected by SHA-256 mismatch (never extracted).
+  const cacheDir2 = path.join(home1, ".cache", "blood", "archives", "v0.0.30");
+  fs.mkdirSync(cacheDir2, { recursive: true });
+  fs.writeFileSync(path.join(cacheDir2, archiveName), "corrupted-archive-bytes\n");
+  const localRepo = path.join(scratch, "local-rel", "v0.0.30");
+  fs.mkdirSync(localRepo, { recursive: true });
+  fs.writeFileSync(path.join(localRepo, archiveName), "also-wrong-bytes\n");
+  const r2 = spawnSync("/bin/sh", [installScript], {
+    env: { ...process.env, HOME: home1, XDG_CACHE_HOME: path.join(home1, ".cache"), BLOOD_RELEASE_BASE_URL: `file://${path.join(scratch, "local-rel")}` },
+    encoding: "utf8",
+  });
+  assert.notEqual(r2.status, 0, "tampered cached + downloaded archive must fail SHA-256 check");
+  assert.match(r2.stderr, /SHA-256 mismatch/);
+
+  // 3. Verified cached archive replaces a tampered unpacked binary offline without network access.
+  const stubBin = path.join(scratch, "stub-bin");
+  fs.mkdirSync(stubBin, { recursive: true });
+  const goodTarBytes = fs.readFileSync(goodTar);
+  fs.writeFileSync(path.join(cacheDir2, archiveName), goodTarBytes);
+  // Stub sha256sum/shasum returns pinnedSha ONLY for the exact byte length of goodTar; any other file fails.
+  const hashStub = `#!/bin/sh
+f=""
+for a in "$@"; do f="$a"; done
+sz=$(wc -c < "$f" | tr -d ' ')
+if [ "$sz" = "${goodTarBytes.length}" ]; then printf '%s  %s\\n' "${pinnedSha}" "$f"; exit 0; fi
+printf '%s  %s\\n' "0000000000000000000000000000000000000000000000000000000000000000" "$f"
+`;
+  fs.writeFileSync(path.join(stubBin, "sha256sum"), hashStub, { mode: 0o755 });
+  const ghPath = path.join(scratch, "github-path");
+  const r3 = spawnSync("/bin/sh", [installScript], {
+    env: {
+      ...process.env,
+      PATH: `${stubBin}${path.delimiter}${process.env.PATH}`,
+      HOME: home1,
+      XDG_CACHE_HOME: path.join(home1, ".cache"),
+      GITHUB_PATH: ghPath,
+      BLOOD_RELEASE_BASE_URL: "http://127.0.0.1:1",
+    },
+    encoding: "utf8",
+  });
+  assert.equal(r3.status, 0, r3.stderr);
+  assert.equal(spawnSync(path.join(tc1, "blood"), [], { encoding: "utf8" }).stdout.trim(), "genuine-blood", "verified cached archive must replace forged unpacked binary");
+  assert.equal(fs.readFileSync(ghPath, "utf8").trim(), tc1);
+});
+
+test("MONO-1476: publish-release.mjs handles all five release states safely without --clobber on published assets", async (t) => {
+  const crypto = await import("node:crypto");
+  const publishScript = fileURLToPath(new URL("../.github/scripts/publish-release.mjs", import.meta.url));
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-publish-rel-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+  const tag = "v0.110.0";
+  const ver = "0.110.0";
+  const notesFile = path.join(scratch, "notes.md");
+  fs.writeFileSync(notesFile, "## Notes\n- item\n");
+  const assetsDir = path.join(scratch, "assets");
+  fs.mkdirSync(assetsDir, { recursive: true });
+  const names = [`mono-${ver}-linux-arm64`, `mono-${ver}-linux-x64`, `mono-${ver}-macos-arm64`, `mono-${ver}-macos-x64`];
+  const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+  const sumsLines = [];
+  const contents = new Map();
+  for (const name of names) {
+    const buf = Buffer.from(`binary-payload-${name}\n`);
+    fs.writeFileSync(path.join(assetsDir, name), buf);
+    contents.set(name, buf);
+    sumsLines.push(`${sha(buf)}  ${name}`);
+  }
+  const sumsBuf = Buffer.from(`${sumsLines.join("\n")}\n`);
+  fs.writeFileSync(path.join(assetsDir, "SHA256SUMS.txt"), sumsBuf);
+  contents.set("SHA256SUMS.txt", sumsBuf);
+  const allNames = [...names, "SHA256SUMS.txt"];
+
+  function runCase(name, stateObj) {
+    const caseDir = path.join(scratch, name);
+    const binDir = path.join(caseDir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const logFile = path.join(caseDir, "gh-calls.jsonl");
+    const stateFile = path.join(caseDir, "state.json");
+    fs.writeFileSync(stateFile, JSON.stringify(stateObj));
+    const ghStub = path.join(binDir, "gh");
+    fs.writeFileSync(ghStub, `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+if (args[0] === "release" && args[1] === "view") {
+  if (!state.exists) { process.stderr.write("release not found\\n"); process.exit(1); }
+  process.stdout.write(JSON.stringify({ isDraft: state.isDraft, assets: state.assets }));
+  process.exit(0);
+}
+if (args[0] === "release" && args[1] === "download") {
+  const pat = args[args.indexOf("--pattern") + 1];
+  const out = args[args.indexOf("--output") + 1];
+  const data = state.downloads?.[pat];
+  if (data === undefined) { process.stderr.write("asset not found\\n"); process.exit(1); }
+  fs.writeFileSync(out, Buffer.from(data, "base64"));
+  process.exit(0);
+}
+process.exit(0);
+`, { mode: 0o755 });
+    const res = spawnSync(process.execPath, [publishScript, "--tag", tag, "--notes-file", notesFile, "--assets-dir", assetsDir], {
+      env: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}` },
+      encoding: "utf8",
+    });
+    const calls = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+    return { res, calls };
+  }
+
+  // 1. No release: creates draft with all 5 assets, then publishes (--draft=false).
+  const c1 = runCase("no-release", { exists: false });
+  assert.equal(c1.res.status, 0, c1.res.stderr);
+  assert.ok(c1.calls.some((a) => a[1] === "create" && a.includes("--draft") && a.includes("--verify-tag") && allNames.every((n) => a.some((x) => x.endsWith(n)))));
+  assert.ok(c1.calls.some((a) => a[1] === "edit" && a.includes("--draft=false")));
+
+  // 2. Draft exists: uploads all 5 assets and publishes (--draft=false).
+  const c2 = runCase("draft", { exists: true, isDraft: true, assets: [{ name: names[0], digest: `sha256:${"0".repeat(64)}` }] });
+  assert.equal(c2.res.status, 0, c2.res.stderr);
+  assert.ok(c2.calls.some((a) => a[1] === "upload" && a.includes("--clobber") && allNames.every((n) => a.some((x) => x.endsWith(n)))));
+  assert.ok(c2.calls.some((a) => a[1] === "edit" && a.includes("--draft=false")));
+
+  // 3. Published completely with matching SHA-256 (mixing digest + download fallback): no upload, no edit.
+  const c3 = runCase("published-complete", {
+    exists: true,
+    isDraft: false,
+    assets: allNames.map((n, idx) => (idx === 0 ? { name: n } : { name: n, digest: `sha256:${sha(contents.get(n))}` })),
+    downloads: { [allNames[0]]: contents.get(allNames[0]).toString("base64") },
+  });
+  assert.equal(c3.res.status, 0, c3.res.stderr);
+  assert.equal(c3.calls.some((a) => a[1] === "upload" || a[1] === "create" || a[1] === "edit"), false, "complete published release must never be overwritten");
+  assert.ok(c3.calls.some((a) => a[1] === "download" && a.includes(allNames[0])), "missing digest must fall back to downloading and hashing asset");
+
+  // 4. Published partially: verifies present assets, uploads ONLY missing ones WITHOUT --clobber.
+  const presentNames = allNames.slice(0, 3);
+  const missingNames = allNames.slice(3);
+  const c4 = runCase("published-partial", {
+    exists: true,
+    isDraft: false,
+    assets: presentNames.map((n) => ({ name: n, digest: `sha256:${sha(contents.get(n))}` })),
+  });
+  assert.equal(c4.res.status, 0, c4.res.stderr);
+  const uploadCall = c4.calls.find((a) => a[1] === "upload");
+  assert.ok(uploadCall, "must upload missing assets");
+  assert.equal(uploadCall.includes("--clobber"), false, "must NEVER pass --clobber on a published release");
+  for (const m of missingNames) assert.ok(uploadCall.some((x) => x.endsWith(m)), `must upload missing ${m}`);
+  for (const p of presentNames) assert.equal(uploadCall.some((x) => x.endsWith(p)), false, `must not re-upload present ${p}`);
+
+  // 5. Published with SHA-256 mismatch: fails with error and never uploads or edits.
+  const c5 = runCase("published-mismatch", {
+    exists: true,
+    isDraft: false,
+    assets: [{ name: names[0], digest: `sha256:${"f".repeat(64)}` }],
+  });
+  assert.notEqual(c5.res.status, 0, "mismatched published asset must fail");
+  assert.match(c5.res.stderr, /SHA-256 mismatch/);
+  assert.equal(c5.calls.some((a) => a[1] === "upload" || a[1] === "edit"), false);
+});
+
+test("MONO-1476: verify.mjs skips bin/mono and native parity explicitly without Blood locally (re-entering --rerun-failed), runs ordinary docs tests, fails in CI, and warms once", (t) => {
   const { scratch, env } = fixture(t);
   const noBloodHome = path.join(scratch, "no-blood-home");
   fs.mkdirSync(noBloodHome, { recursive: true });
@@ -307,27 +484,74 @@ test("MONO-1476: verify.mjs skips bin/mono steps explicitly without Blood locall
     try { return !fs.existsSync(path.join(dir, "blood")); } catch { return true; }
   }).join(path.delimiter);
 
-  // 1. Local without Blood and without MONO_BIN: explicit SKIP, Verification incomplete, exit 1 (never Verification passed).
-  const localNoBlood = spawnSync(process.execPath, [verify, "--scope", "docs-only"], { cwd: scratch, env: baseEnv, encoding: "utf8" });
+  // Instrument stub node to log invocations and observe MONO_REQUIRE_NATIVE_PARITY.
+  const nodeCallsLog = path.join(scratch, "node-calls.log");
+  const nodeBin = path.join(scratch, "bin", "node");
+  fs.writeFileSync(nodeBin, `#!/bin/sh
+printf 'req=%s args=%s\\n' "\${MONO_REQUIRE_NATIVE_PARITY:-0}" "$*" >> ${JSON.stringify(nodeCallsLog)}
+if [ "\${MONO_REQUIRE_NATIVE_PARITY:-0}" = "1" ]; then
+  case "$*" in *mono-docs-check-parity.test.mjs*) echo "parity failed in CI" >&2; exit 1;; esac
+fi
+if [ -n "\${FAIL_ORDINARY_DOCS:-}" ]; then
+  case "$*" in *docs-check.test.mjs*) echo "ordinary docs test failed" >&2; exit 1;; esac
+fi
+exit 0
+`, { mode: 0o700 });
+
+  // 1. Local without Blood and without MONO_BIN: runs ordinary docs tests, marks bin/mono AND docs-check-test SKIP + ok:false, and --rerun-failed re-runs all three.
+  const localReport = path.join(scratch, "local-no-blood.json");
+  const localNoBlood = spawnSync(process.execPath, [verify, "--scope", "docs-only", "--report", localReport], { cwd: scratch, env: baseEnv, encoding: "utf8" });
   assert.equal(localNoBlood.status, 1, localNoBlood.stdout + localNoBlood.stderr);
   assert.match(localNoBlood.stdout, /SKIP bin\/mono docs-check \(skipped: blood compiler not found and MONO_BIN is not set\)/);
   assert.match(localNoBlood.stdout, /SKIP bin\/mono read-budget \(skipped: blood compiler not found and MONO_BIN is not set\)/);
-  assert.match(localNoBlood.stdout, /Verification incomplete:.*skipped because blood compiler is not installed/);
+  assert.match(localNoBlood.stdout, /SKIP node --test docs check \(.*ordinary tests passed, native parity skipped/);
+  assert.match(localNoBlood.stdout, /Verification incomplete:.*3 skipped/);
   assert.doesNotMatch(localNoBlood.stdout, /Verification passed/);
+  assert.match(fs.readFileSync(nodeCallsLog, "utf8"), /docs-check\.test\.mjs/, "ordinary docs tests must still execute when Blood is missing");
 
-  // 2. CI without Blood and without MONO_BIN: explicit FAIL and failing report.
+  const parsedLocal = JSON.parse(fs.readFileSync(localReport, "utf8"));
+  for (const id of ["docs-check", "read-budget", "docs-check-test"]) {
+    const u = parsedLocal.units.find((entry) => entry.id === id);
+    assert.equal(u.ok, false, `${id} must not be ok:true when native checks are skipped`);
+  }
+
+  // Ordinary Node test failure in docs-check-test must still report FAIL (never masked by SKIP).
+  const ordFail = spawnSync(process.execPath, [verify, "--scope", "docs-only"], {
+    cwd: scratch,
+    env: { ...baseEnv, FAIL_ORDINARY_DOCS: "1" },
+    encoding: "utf8",
+  });
+  assert.equal(ordFail.status, 1);
+  assert.match(ordFail.stdout, /FAIL node --test docs check/);
+  assert.match(ordFail.stdout, /ordinary docs test failed/);
+
+  // Adding MONO_BIN and running --rerun-failed must re-run all 3 skipped checks (docs-check, read-budget, docs-check-test).
+  const rerun = spawnSync(process.execPath, [verify, "--scope", "docs-only", "--rerun-failed", localReport], {
+    cwd: scratch,
+    env: { ...baseEnv, MONO_BIN: env.MONO_BIN },
+    encoding: "utf8",
+  });
+  assert.equal(rerun.status, 0, rerun.stdout + rerun.stderr);
+  assert.match(rerun.stdout, /PASS bin\/mono docs-check/);
+  assert.match(rerun.stdout, /PASS bin\/mono read-budget/);
+  assert.match(rerun.stdout, /PASS node --test docs check/);
+  assert.match(rerun.stdout, /Verification passed \(3 checks, failed checks only\)\./);
+
+  // 2. CI / --machine without Blood and without MONO_BIN (even without CI=true): fails bin/mono AND requires native parity.
   const ciReport = path.join(scratch, "ci-no-blood.json");
   const ciNoBlood = spawnSync(process.execPath, [verify, "--machine", "1/1", "--report", ciReport, "--scope", "docs-only"], {
     cwd: scratch,
-    env: { ...baseEnv, CI: "true" },
+    env: baseEnv,
     encoding: "utf8",
   });
   assert.equal(ciNoBlood.status, 1, ciNoBlood.stdout + ciNoBlood.stderr);
   assert.match(ciNoBlood.stdout, /FAIL bin\/mono docs-check \(blood compiler not found and MONO_BIN is not set \(required in CI\)\)/);
   assert.match(ciNoBlood.stdout, /FAIL bin\/mono read-budget \(blood compiler not found and MONO_BIN is not set \(required in CI\)\)/);
+  assert.match(ciNoBlood.stdout, /FAIL node --test docs check/);
   const parsedReport = JSON.parse(fs.readFileSync(ciReport, "utf8"));
-  assert.equal(parsedReport.units.find((u) => u.id === "docs-check").ok, false);
-  assert.equal(parsedReport.units.find((u) => u.id === "read-budget").ok, false);
+  for (const id of ["docs-check", "read-budget", "docs-check-test"]) {
+    assert.equal(parsedReport.units.find((u) => u.id === id).ok, false, `CI must mark ${id} failed`);
+  }
 
   // 3. Local with Blood available and MONO_BIN unset: pre-warms bin/mono ONCE before parallel workers start.
   const fakeBloodDir = path.join(scratch, "fake-blood-bin");

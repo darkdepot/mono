@@ -27,8 +27,11 @@ function resolveMonoBin() {
   }
   const blood = findBlood();
   if (!blood) {
-    const isCi = Boolean(process.env.CI && process.env.CI !== "0" && process.env.CI !== "false");
-    if (isCi) {
+    const requireNative = Boolean(
+      (process.env.CI && process.env.CI !== "0" && process.env.CI !== "false") ||
+      process.env.MONO_REQUIRE_NATIVE_PARITY === "1",
+    );
+    if (requireNative) {
       throw new Error("live parity cannot be skipped in CI: MONO_BIN is unset and blood compiler is unavailable");
     }
     return {

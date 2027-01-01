@@ -3,7 +3,7 @@ set -eu
 unset CDPATH
 
 # Install Blood 0.0.30 from official release archives with pinned SHA-256 verification.
-# Never pipes remote scripts to a shell. Skips download on a verified cache hit.
+# Caches the archive itself and verifies its SHA-256 against the pinned hash before every install.
 
 BLOOD_VERSION="0.0.30"
 BLOOD_BASE_URL="${BLOOD_RELEASE_BASE_URL:-https://github.com/anomalyco/blood/releases/download}"
@@ -61,27 +61,28 @@ sha256_of() {
 
 target="$(detect_target)"
 expected_sha="$(expected_sha_for "$target")"
+archive="blood-${BLOOD_VERSION}-${target}.tar.gz"
+cache_base="${XDG_CACHE_HOME:-$HOME/.cache}"
+archive_dir="$cache_base/blood/archives/v${BLOOD_VERSION}"
+cached_archive="$archive_dir/$archive"
 toolchains_dir="$HOME/.blood/toolchains"
 install_dir="$toolchains_dir/v$BLOOD_VERSION"
 
-cache_hit=0
-if [ -x "$install_dir/blood" ] && [ -f "$install_dir/.archive-sha256" ]; then
-  cached_sha="$(tr -d '\r\n' < "$install_dir/.archive-sha256" 2>/dev/null || :)"
+work_dir="$(mktemp -d "${TMPDIR:-/tmp}/install-blood.XXXXXX")"
+verified_archive=""
+
+if [ -f "$cached_archive" ] && [ ! -L "$cached_archive" ]; then
+  cached_sha="$(sha256_of "$cached_archive" 2>/dev/null || :)"
   if [ "$cached_sha" = "$expected_sha" ]; then
-    cache_hit=1
+    verified_archive="$cached_archive"
   fi
 fi
 
-if [ "$cache_hit" = "0" ]; then
-  archive="blood-${BLOOD_VERSION}-${target}.tar.gz"
+if [ -z "$verified_archive" ]; then
   base_url="$BLOOD_BASE_URL"
   while :; do case "$base_url" in */) base_url="${base_url%/}" ;; *) break ;; esac; done
   url="$base_url/v${BLOOD_VERSION}/${archive}"
-
-  work_dir="$(mktemp -d "${TMPDIR:-/tmp}/install-blood.XXXXXX")"
   tmp_tar="$work_dir/$archive"
-  extract_dir="$work_dir/extract"
-  mkdir -- "$extract_dir"
 
   if [ -n "${BLOOD_RELEASE_BASE_URL:-}" ]; then
     curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 30 --speed-limit 1 --speed-time 60 -o "$tmp_tar" -- "$url" \
@@ -95,31 +96,39 @@ if [ "$cache_hit" = "0" ]; then
   [ "$actual_sha" = "$expected_sha" ] \
     || fail "SHA-256 mismatch for $archive: expected $expected_sha, got $actual_sha"
 
-  tar -xzf "$tmp_tar" -C "$extract_dir" || fail "failed to extract $archive"
-
-  src_root=""
-  if [ -f "$extract_dir/blood" ]; then
-    src_root="$extract_dir"
-  else
-    for candidate in "$extract_dir"/*; do
-      if [ -d "$candidate" ] && [ -f "$candidate/blood" ]; then
-        src_root="$candidate"
-        break
-      fi
-    done
-  fi
-  [ -n "$src_root" ] || fail "extracted archive missing blood binary"
-  chmod 0755 "$src_root/blood"
-  [ ! -f "$src_root/blood-dev" ] || chmod 0755 "$src_root/blood-dev"
-  printf '%s\n' "$expected_sha" > "$src_root/.archive-sha256"
-
-  mkdir -p -- "$toolchains_dir"
-  stage_dir="$toolchains_dir/.install.$$"
-  rm -rf -- "$stage_dir"
-  mv -- "$src_root" "$stage_dir"
-  rm -rf -- "$install_dir"
-  mv -- "$stage_dir" "$install_dir"
+  mkdir -p -- "$archive_dir"
+  tmp_cache="$archive_dir/.${archive}.$$"
+  cp -- "$tmp_tar" "$tmp_cache"
+  mv -f -- "$tmp_cache" "$cached_archive"
+  verified_archive="$tmp_tar"
 fi
+
+# Always extract fresh from the SHA-256-verified archive; never trust pre-existing unpacked files.
+extract_dir="$work_dir/extract"
+mkdir -- "$extract_dir"
+tar -xzf "$verified_archive" -C "$extract_dir" || fail "failed to extract $archive"
+
+src_root=""
+if [ -f "$extract_dir/blood" ]; then
+  src_root="$extract_dir"
+else
+  for candidate in "$extract_dir"/*; do
+    if [ -d "$candidate" ] && [ -f "$candidate/blood" ]; then
+      src_root="$candidate"
+      break
+    fi
+  done
+fi
+[ -n "$src_root" ] || fail "extracted archive missing blood binary"
+chmod 0755 "$src_root/blood"
+[ ! -f "$src_root/blood-dev" ] || chmod 0755 "$src_root/blood-dev"
+
+mkdir -p -- "$toolchains_dir"
+stage_dir="$toolchains_dir/.install.$$"
+rm -rf -- "$stage_dir"
+mv -- "$src_root" "$stage_dir"
+rm -rf -- "$install_dir"
+mv -- "$stage_dir" "$install_dir"
 
 mkdir -p -- "$HOME/.blood/bin"
 ln -sfn "../toolchains/v${BLOOD_VERSION}/blood" "$HOME/.blood/bin/blood"

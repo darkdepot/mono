@@ -106,7 +106,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.blood/toolchains/v0.0.30
+            ~/.cache/blood/archives/v0.0.30
             ~/.cache/blood/v1/pkgs
           key: blood-v0.0.30-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/package.lock') }}
           restore-keys: |
@@ -136,9 +136,12 @@ jobs:
           file "$RUNNER_TEMP/mono-bin/mono"
           ldd "$RUNNER_TEMP/mono-bin/mono"
           expected_ver="$(tr -d '\r\n' < VERSION)"
-          actual_ver="$("$RUNNER_TEMP/mono-bin/mono" --version)"
-          echo "Smoke --version: $actual_ver"
+          actual_ver="$(MONO_VERSION="$expected_ver" "$RUNNER_TEMP/mono-bin/mono" --version)"
+          echo "Smoke --version (explicit): $actual_ver"
           test "$actual_ver" = "mono $expected_ver"
+          launcher_ver="$(MONO_VERSION=wrong MONO_BIN="$RUNNER_TEMP/mono-bin/mono" ./bin/mono --version)"
+          echo "Smoke --version (bin/mono): $launcher_ver"
+          test "$launcher_ver" = "mono $expected_ver"
           "$RUNNER_TEMP/mono-bin/mono" validate-plugin
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -163,7 +166,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.blood/toolchains/v0.0.30
+            ~/.cache/blood/archives/v0.0.30
             ~/.cache/blood/v1/pkgs
           key: blood-v0.0.30-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/package.lock') }}
           restore-keys: |
@@ -186,37 +189,37 @@ jobs:
           expected_ver="$(tr -d '\r\n' < VERSION)"
 
           start_arm=$(date +%s)
-          (cd native && BLOOD_CPU=generic blood build --release --opt 3 mono_cli.main -o "$RUNNER_TEMP/mono-macos/mono-macos-arm64")
+          (cd native && BLOOD_CPU=generic blood build --release --opt 3 mono_cli.main -o "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64")
           end_arm=$(date +%s)
-          chmod 0755 "$RUNNER_TEMP/mono-macos/mono-macos-arm64"
+          chmod 0755 "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64"
           echo "Build time (macos-arm64): $((end_arm - start_arm))s"
-          ls -lh "$RUNNER_TEMP/mono-macos/mono-macos-arm64"
-          wc -c "$RUNNER_TEMP/mono-macos/mono-macos-arm64"
-          file_arm="$(file "$RUNNER_TEMP/mono-macos/mono-macos-arm64")"
+          ls -lh "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64"
+          wc -c "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64"
+          file_arm="$(file "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64")"
           echo "$file_arm"
           printf '%s\n' "$file_arm" | grep -q 'Mach-O 64-bit executable arm64'
-          otool -L "$RUNNER_TEMP/mono-macos/mono-macos-arm64"
-          if otool -L "$RUNNER_TEMP/mono-macos/mono-macos-arm64" | tail -n +2 | awk '{print $1}' | grep -vqE '^(/usr/lib/|/System/Library/)'; then
+          otool -L "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64"
+          if otool -L "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64" | tail -n +2 | awk '{print $1}' | grep -vqE '^(/usr/lib/|/System/Library/)'; then
             echo "Unexpected non-system dylib in macos-arm64 binary" >&2
             exit 1
           fi
-          actual_ver="$("$RUNNER_TEMP/mono-macos/mono-macos-arm64" --version)"
+          actual_ver="$(cd "$RUNNER_TEMP" && "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64" --version)"
           echo "Smoke --version: $actual_ver"
           test "$actual_ver" = "mono $expected_ver"
-          "$RUNNER_TEMP/mono-macos/mono-macos-arm64" validate-plugin
+          "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64" validate-plugin
 
           start_x64=$(date +%s)
-          (cd native && BLOOD_CPU=generic blood build --release --opt 3 --target x86_64-apple-darwin mono_cli.main -o "$RUNNER_TEMP/mono-macos/mono-macos-x64")
+          (cd native && BLOOD_CPU=generic blood build --release --opt 3 --target x86_64-apple-darwin mono_cli.main -o "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-x64")
           end_x64=$(date +%s)
-          chmod 0755 "$RUNNER_TEMP/mono-macos/mono-macos-x64"
+          chmod 0755 "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-x64"
           echo "Build time (macos-x64): $((end_x64 - start_x64))s"
-          ls -lh "$RUNNER_TEMP/mono-macos/mono-macos-x64"
-          wc -c "$RUNNER_TEMP/mono-macos/mono-macos-x64"
-          file_x64="$(file "$RUNNER_TEMP/mono-macos/mono-macos-x64")"
+          ls -lh "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-x64"
+          wc -c "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-x64"
+          file_x64="$(file "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-x64")"
           echo "$file_x64"
           printf '%s\n' "$file_x64" | grep -q 'Mach-O 64-bit executable x86_64'
-          otool -L "$RUNNER_TEMP/mono-macos/mono-macos-x64"
-          if otool -L "$RUNNER_TEMP/mono-macos/mono-macos-x64" | tail -n +2 | awk '{print $1}' | grep -vqE '^(/usr/lib/|/System/Library/)'; then
+          otool -L "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-x64"
+          if otool -L "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-x64" | tail -n +2 | awk '{print $1}' | grep -vqE '^(/usr/lib/|/System/Library/)'; then
             echo "Unexpected non-system dylib in macos-x64 binary" >&2
             exit 1
           fi
@@ -237,7 +240,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.blood/toolchains/v0.0.30
+            ~/.cache/blood/archives/v0.0.30
             ~/.cache/blood/v1/pkgs
           key: blood-v0.0.30-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/package.lock') }}
           restore-keys: |
@@ -257,22 +260,22 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/mono-linux-x64"
+          expected_ver="$(tr -d '\r\n' < VERSION)"
           start_sec=$(date +%s)
-          (cd native && BLOOD_CPU=generic blood build --release --opt 3 mono_cli.main -o "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64")
+          (cd native && BLOOD_CPU=generic blood build --release --opt 3 mono_cli.main -o "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64")
           end_sec=$(date +%s)
-          chmod 0755 "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64"
+          chmod 0755 "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64"
           echo "Build time (linux-x64): $((end_sec - start_sec))s"
-          ls -lh "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64"
-          wc -c "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64"
-          file_x64="$(file "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64")"
+          ls -lh "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64"
+          wc -c "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64"
+          file_x64="$(file "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64")"
           echo "$file_x64"
           printf '%s\n' "$file_x64" | grep -q 'ELF 64-bit.*x86-64'
-          ldd "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64"
-          expected_ver="$(tr -d '\r\n' < VERSION)"
-          actual_ver="$("$RUNNER_TEMP/mono-linux-x64/mono-linux-x64" --version)"
+          ldd "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64"
+          actual_ver="$(cd "$RUNNER_TEMP" && "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64" --version)"
           echo "Smoke --version: $actual_ver"
           test "$actual_ver" = "mono $expected_ver"
-          "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64" validate-plugin
+          "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64" validate-plugin
 
   part:
     name: verify ${{ matrix.machine }}/24

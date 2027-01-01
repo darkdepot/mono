@@ -33,7 +33,7 @@ function findTool(name) {
 function createMinimalPath(baseDir, overrides = {}) {
   const binDir = path.join(baseDir, "min-bin");
   fs.mkdirSync(binDir, { recursive: true });
-  const tools = ["sh", "uname", "tr", "awk", "curl", "shasum", "sha256sum", "date", "cp", "mv", "chmod", "mkdir", "rm", "dirname", "readlink", "find", "sort", "cat", "sleep", "printf"];
+  const tools = ["sh", "uname", "tr", "awk", "curl", "shasum", "sha256sum", "date", "cp", "mv", "chmod", "mkdir", "rm", "dirname", "readlink", "find", "sort", "cat", "sleep", "printf", "ps"];
   for (const tool of tools) {
     if (Object.hasOwn(overrides, tool)) continue;
     const resolved = findTool(tool);
@@ -568,4 +568,234 @@ chmod 0755 "$out"
   assert.match(pwds[0], /dev-work\/slot-0\/src$/);
   const devWork = path.join(fx.xdgCache, "mono", "dev-work");
   assert.equal(fs.readdirSync(devWork).some((n) => n.endsWith(".busy")), false, "slot claim must be released after build");
+});
+
+test("interrupted losing contender never deletes winner slot or poisons cache", async (t) => {
+  const realMkdir = findTool("mkdir");
+  assert.ok(realMkdir);
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+src_txt="$(cat mono_cli/main.blood)"
+case "$src_txt" in
+  *marker=A*)
+    printf 'started\\n' > "$HOME/a.started"
+    while [ ! -f "$HOME/a.release" ]; do sleep 0.02; done
+    ;;
+esac
+# Re-read after pause to prove whether slot was overwritten mid-build
+final_txt="$(cat mono_cli/main.blood)"
+printf '#!/bin/sh\\nprintf "built=%%s\\\\n" %s\\n' "'$final_txt'" > "$out"
+chmod 0755 "$out"
+`;
+  const fxA = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const sharedXdg = fxA.xdgCache;
+  fs.writeFileSync(path.join(fxA.packDir, "native", "mono_cli", "main.blood"), "marker=A\n");
+
+  // Contender B wraps mkdir: when slot-0.busy mkdir fails, sends SIGTERM to its own parent launcher.
+  const fxB = createEnv(t, {
+    withNative: true,
+    overrides: {
+      blood: bloodStub,
+      mkdir: `#!/bin/sh\n${realMkdir} "$@"\nrc=$?\nif [ "$rc" -ne 0 ]; then\n  case "$*" in *slot-0.busy*) kill -TERM "$PPID" 2>/dev/null || : ;; esac\nfi\nexit "$rc"\n`,
+    },
+  });
+  fs.writeFileSync(path.join(fxB.packDir, "native", "mono_cli", "main.blood"), "marker=B\n");
+
+  const fxC = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  fs.writeFileSync(path.join(fxC.packDir, "native", "mono_cli", "main.blood"), "marker=C\n");
+
+  const aChild = spawn(fxA.launcher, [], { stdio: ["ignore", "pipe", "pipe"], env: fxA.env({ XDG_CACHE_HOME: sharedXdg }) });
+  t.after(() => { try { process.kill(aChild.pid, "SIGKILL"); } catch {} });
+  let aOut = "", aErr = "";
+  aChild.stdout.on("data", (d) => { aOut += d; });
+  aChild.stderr.on("data", (d) => { aErr += d; });
+  const aExitP = new Promise((resolve) => aChild.on("close", (status, signal) => resolve({ status, signal })));
+
+  assert.ok(await waitFor(() => fs.existsSync(path.join(fxA.homeDir, "a.started"))), "expected A to enter blood build");
+  const busy0 = path.join(sharedXdg, "mono", "dev-work", "slot-0.busy");
+  assert.ok(fs.existsSync(busy0), "A must hold slot-0.busy");
+
+  // B loses slot-0.busy and gets SIGTERM immediately.
+  const bRes = await runAsync(fxB.launcher, [], { env: fxB.env({ XDG_CACHE_HOME: sharedXdg }) });
+  assert.ok(bRes.signal === "SIGTERM" || bRes.status !== 0, "B must terminate on SIGTERM");
+  assert.ok(fs.existsSync(busy0), "interrupted loser B must NOT remove winner A's slot-0.busy");
+
+  // C runs while A is still paused -> must use slot-1, never touching A's slot-0.
+  const cRes = await runAsync(fxC.launcher, [], { env: fxC.env({ XDG_CACHE_HOME: sharedXdg }) });
+  assert.equal(cRes.status, 0, cRes.stderr);
+  assert.equal(cRes.stdout, "built=marker=C\n");
+
+  // Release A -> A must output marker=A both now and on subsequent cache hit.
+  fs.writeFileSync(path.join(fxA.homeDir, "a.release"), "go\n");
+  const aExit = await aExitP;
+  assert.equal(aExit.status, 0, aErr);
+  assert.equal(aOut, "built=marker=A\n");
+
+  const aHit = await runAsync(fxA.launcher, [], { env: fxA.env({ XDG_CACHE_HOME: sharedXdg }) });
+  assert.equal(aHit.status, 0, aHit.stderr);
+  assert.equal(aHit.stdout, "built=marker=A\n");
+});
+
+test("SIGKILLed slot is safely reclaimed by racing recoverers and reused", async (t) => {
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+pwd -P >> "$HOME/pwds.log"
+if [ -f "$HOME/hang-file" ]; then
+  printf 'ready\\n' > "$(cat "$HOME/hang-file")"
+  exec sleep 30
+fi
+sleep 0.1
+txt="$(cat mono_cli/main.blood)"
+printf '#!/bin/sh\\nprintf "ok=%%s\\\\n" %s\\n' "'$txt'" > "$out"
+chmod 0755 "$out"
+`;
+  const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const ready = path.join(fx.tmp, "kill-ready");
+  fs.writeFileSync(path.join(fx.homeDir, "hang-file"), ready);
+
+  const doomed = spawn(fx.launcher, [], { stdio: "ignore", env: fx.env() });
+  t.after(() => { try { process.kill(doomed.pid, "SIGKILL"); } catch {} });
+  assert.ok(await waitFor(() => fs.existsSync(ready)), "expected launcher to reach blood stub");
+  await killAndWait(doomed, "SIGKILL");
+  fs.unlinkSync(path.join(fx.homeDir, "hang-file"));
+
+  const devWork = path.join(fx.xdgCache, "mono", "dev-work");
+  assert.ok(fs.existsSync(path.join(devWork, "slot-0.busy")), "SIGKILL leaves slot-0.busy behind");
+
+  // Two concurrent builds race to recover stale slot-0.busy.
+  const fx2 = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  fs.writeFileSync(path.join(fx2.packDir, "native", "mono_cli", "main.blood"), "fn main() { /* b2 */ }\n");
+  fs.writeFileSync(path.join(fx.packDir, "native", "mono_cli", "main.blood"), "fn main() { /* b1 */ }\n");
+  const [r1, r2] = await Promise.all([
+    runAsync(fx.launcher, [], { env: fx.env() }),
+    runAsync(fx2.launcher, [], { env: fx2.env({ XDG_CACHE_HOME: fx.xdgCache, HOME: fx.homeDir }) }),
+  ]);
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(r1.stdout, "ok=fn main() { /* b1 */ }\n");
+  assert.equal(r2.stdout, "ok=fn main() { /* b2 */ }\n");
+
+  const pwds = fs.readFileSync(path.join(fx.homeDir, "pwds.log"), "utf8").trim().split("\n");
+  assert.ok(pwds.slice(1).some((p) => p.endsWith("dev-work/slot-0/src")), `expected slot-0 to be reclaimed and reused, got ${JSON.stringify(pwds)}`);
+  assert.equal(fs.readdirSync(devWork).some((n) => n.endsWith(".busy") || n.endsWith(".reclaim")), false, "no busy/reclaim dirs left after recovery");
+});
+
+test("snapshot mutated mid-build is rejected by post-build fingerprint and rebuilt cleanly in temp dir", async (t) => {
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+pwd -P >> "$HOME/pwds.log"
+if [ -f "$HOME/corrupt-once" ]; then
+  rm -f "$HOME/corrupt-once"
+  printf 'POISONED\\n' > mono_cli/main.blood
+fi
+txt="$(cat mono_cli/main.blood)"
+printf '#!/bin/sh\\nprintf "src=%%s\\\\n" %s\\n' "'$txt'" > "$out"
+chmod 0755 "$out"
+`;
+  const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  fs.writeFileSync(path.join(fx.homeDir, "corrupt-once"), "1");
+  const res = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, "src=fn main() {}\n", "tainted slot build must be discarded and rebuilt cleanly");
+  const pwds = fs.readFileSync(path.join(fx.homeDir, "pwds.log"), "utf8").trim().split("\n");
+  assert.equal(pwds.length, 2, "must build once in slot and fall back once to temp dir");
+  assert.match(pwds[0], /dev-work\/slot-0\/src$/);
+  assert.match(pwds[1], /\/\.tmp\./);
+
+  // Cache hit must return clean source, never POISONED.
+  const hit = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.equal(hit.status, 0, hit.stderr);
+  assert.equal(hit.stdout, "src=fn main() {}\n");
+});
+
+test("mixed snapshot during copy is detected and retried to build consistent sources", async (t) => {
+  const realCp = findTool("cp");
+  assert.ok(realCp);
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+a="$(cat mono_cli/a.blood)"
+b="$(cat mono_cli/b.blood)"
+printf '#!/bin/sh\\nprintf "pair=%%s %%s\\\\n" %s %s\\n' "'$a'" "'$b'" > "$out"
+chmod 0755 "$out"
+`;
+  const fx = createEnv(t, {
+    withNative: true,
+    overrides: {
+      blood: bloodStub,
+      cp: `#!/bin/sh
+${realCp} "$@"
+rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$HOME/flip-after-a" ]; then
+  case "$*" in
+    *a.blood*)
+      target_dir="$(cat "$HOME/flip-after-a")"
+      rm -f "$HOME/flip-after-a"
+      printf 'newA\\n' > "$target_dir/a.blood"
+      printf 'newB\\n' > "$target_dir/b.blood"
+      ;;
+  esac
+fi
+exit "$rc"
+`,
+    },
+  });
+  const cliDir = path.join(fx.packDir, "native", "mono_cli");
+  fs.writeFileSync(path.join(cliDir, "a.blood"), "oldA\n");
+  fs.writeFileSync(path.join(cliDir, "b.blood"), "oldB\n");
+  fs.writeFileSync(path.join(fx.homeDir, "flip-after-a"), cliDir);
+
+  const res = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, "pair=newA newB\n", "must never execute mixed oldA newB snapshot");
+});
+
+test("symlink at slot-N or slot-N/src is never traversed or cleaned and falls back safely", async (t) => {
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+printf '#!/bin/sh\\nprintf "safe-ok\\\\n"\\n' > "$out"
+chmod 0755 "$out"
+`;
+  const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const probe = path.join(fx.tmp, "probe-outside");
+  fs.mkdirSync(probe, { recursive: true });
+  fs.writeFileSync(path.join(probe, "previous"), "keep-me\n");
+
+  const devWork = path.join(fx.xdgCache, "mono", "dev-work");
+  fs.mkdirSync(path.join(devWork, "slot-0"), { recursive: true });
+  fs.symlinkSync(probe, path.join(devWork, "slot-0", "src"));
+  for (const idx of [1, 2, 3]) {
+    fs.symlinkSync(probe, path.join(devWork, `slot-${idx}`));
+  }
+
+  const res = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, "safe-ok\n");
+  assert.deepEqual(fs.readdirSync(probe), ["previous"], "symlinked probe directory must remain completely untouched");
+  assert.equal(fs.readFileSync(path.join(probe, "previous"), "utf8"), "keep-me\n");
+});
+
+test("bin/mono overrides inherited MONO_VERSION with its own pack VERSION even inside a foreign repo", async (t) => {
+  const fx = createEnv(t, { version: "1.9.3" });
+  const foreign = path.join(fx.tmp, "foreign-repo");
+  fs.mkdirSync(path.join(foreign, "skills"), { recursive: true });
+  fs.writeFileSync(path.join(foreign, "VERSION"), "8.7.6\n");
+  const binPath = path.join(fx.tmp, "echo-ver");
+  fs.writeFileSync(binPath, "#!/bin/sh\nprintf 'MONO_VERSION=%s\\n' \"${MONO_VERSION:-<unset>}\"\n", { mode: 0o755 });
+
+  const res = await runAsync(fx.launcher, ["--version"], {
+    cwd: foreign,
+    env: fx.env({ MONO_BIN: binPath, MONO_VERSION: "oops" }),
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, "MONO_VERSION=1.9.3\n", "launcher must always export its own pack VERSION, ignoring inherited MONO_VERSION and foreign cwd VERSION");
 });
