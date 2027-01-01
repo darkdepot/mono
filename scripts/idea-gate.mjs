@@ -863,7 +863,7 @@ const ideaLead = (config, withQuestions = false) =>
   IDEA_LEAD[[undefined, 'Russian', 'ru'].includes(config.languages?.linear) ? 'ru' : 'en'][withQuestions ? 'withQuestions' : 'plain'];
 const AGENT_FOLD = '>>> **Для агента**';
 // The owner's visible lines of an Idea record: «Решение владельца: …» first, then optional «Поправка: …» and
-// «Ведёт оркестратор: …». Nothing here may open a fence or a fold, or pose as a machine or brief line.
+// «Ведёт сессия проекта.» / «Ведёт владелец.» (legacy «Ведёт оркестратор.» stays readable). Nothing here may open a fence or a fold, or pose as a machine or brief line.
 function ownerLines(text) {
   const lines = text.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n');
   if (!/^Решение владельца: \S/.test(lines[0]) || lines.slice(1).some(line => line.startsWith('Решение владельца')) ||

@@ -20,7 +20,7 @@
 
 ### Linear Workbench
 
-Основное место работы Mono на Mac. Дочернему исполнителю и ревьюеру в видимой сессии `references/workbench.md` читать не нужно: `workbench.mjs host`, `workbench-install.mjs` и `workbench.mjs product` они не запускают (их один раз делает управляющая сессия), в `~/.claude*/agents` не пишут и работают только через встроенный сервер Linear без сторонних дублей (в Claude `mcp__linear__`, в Antigravity `linear`). Управляющая сессия, сессии этапов и QA берут команды, названия инструментов Workbench и ограничения (помощник этапа, `before`/`after` и помощник QA только в Claude) из `references/workbench.md`. Правила этапов инструменты Workbench не называют.
+Основное место работы Mono на Mac. Исполнителю и ревьюеру в видимой сессии `references/workbench.md` читать не нужно: `workbench.mjs host`, `workbench-install.mjs` и `workbench.mjs product` они не запускают (их один раз делает сессия оркестратора), в `~/.claude*/agents` не пишут и работают только через встроенный сервер Linear без дублей (в Claude `mcp__linear__`, в Antigravity `linear`). Сессия оркестратора, сессии проектов, этапов и QA берут команды и названия инструментов Workbench из `references/workbench.md`. Правила этапов инструменты Workbench не называют.
 
 ## Как добавить новое место
 

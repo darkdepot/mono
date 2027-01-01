@@ -663,7 +663,7 @@ QA в новом продукте включает только владелец
 ## Сверка состава и вида экрана
 
 И ранняя сверка, и итоговый QA берут утверждённый `design.json` и соседнюю папку
-`design/`: в прямом пути управляющая сессия один раз собирает их в папку
+`design/`: в прямом пути сессия оркестратора один раз собирает их в папку
 доказательств задачи командой `node '<корень>/scripts/orchestrator/qa.mjs' design-snapshot --root <root> --issue <KEY> --config <конфиг> --issue-file <файл задачи> --dump <папка дампа> --project-id <uuid проекта>`
 (для доводки без проекта — `--polish-of <KEY>`) и передаёт путь
 `<root>/qa/<KEY>/design-snapshot/design.json` рядом с `<root>/qa/<KEY>/design-snapshot/design/`;
