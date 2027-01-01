@@ -14,7 +14,7 @@ import { applyGreptileObservations } from './greptile-ship.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, QA_PUBLICATION_PENDING_LINE, qaPublicationFields, qaPublicationPending, testerMode, withQaGateBasis } from './qa-gate.mjs';
+import { RISK_LEVELS, stricterRisk, requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, QA_PUBLICATION_PENDING_LINE, qaPublicationFields, qaPublicationPending, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
@@ -448,11 +448,10 @@ export async function runDeploy(command, request, clock = {}) {
   need(/^[\w.-]+\/[\w.-]+$/.test(request.repo ?? '') && SHA.test(request.head ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue ?? ''), 'repo, head and issue required');
   need(request.alreadyMerged === undefined || typeof request.alreadyMerged === 'boolean', 'alreadyMerged must be boolean');
   need(request.packRelease === undefined || typeof request.packRelease === 'boolean', 'packRelease must be boolean');
+  need(request.risk === undefined || RISK_LEVELS.includes(request.risk), 'risk must be tiny, standard, deep or risky');
   // MONO-532 (U9): the tester switch and a recipe the pack wrote come from the choices file too; the rest is the main file's.
   let config = readGateConfig(request.config);
   const started = now(); // No block: merge after the same gates, honest «не проверено».
-  // MONO-532 (R9): an attempt the host listed green before the tester default or the recipe setup keeps the earlier order.
-  const tester = () => { try { return testerMode(config, { root: request.root, issue: request.issue, head: request.head }); } catch { return 'gate'; } };
   // A recipe or switch written meanwhile (another delivery's recipe setup) is read again under the locks before a merge;
   // the settings lock (the one every settings write takes) is held from that last read through `gh pr merge`.
   const refreshQa = () => { const { qa, ...rest } = config, fresh = readGateConfig(request.config).qa; config = fresh === undefined ? rest : { ...rest, qa: fresh }; };
@@ -555,15 +554,39 @@ export async function runDeploy(command, request, clock = {}) {
       const certBinding = shipBinding({ issue: request.issue, head: bindingHead, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
       need(run.pr === certBinding.pr, `run belongs to another PR (#${run.pr}, ${request.certificate !== undefined ? 'Ship certificate' : 'Ship report'} is PR #${certBinding.pr})`);
     }
+    const readWorkerEntry = () => {
+      const registryFile = path.join(request.root, 'workers.json');
+      if (!fs.existsSync(registryFile)) return null;
+      let workers;
+      try { workers = readJson(registryFile); }
+      catch (error) {
+        if (request.workerAttempt !== undefined) throw error;
+        return null;
+      }
+      if (!workers || typeof workers !== 'object' || Array.isArray(workers)) return null;
+      return workers[request.issue] ?? null;
+    };
     const isPackRelease = () => {
       if (request.packRelease === true || run?.release === true) return true;
-      const registryFile = path.join(request.root, 'workers.json');
-      const worker = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+      const worker = readWorkerEntry();
       if (worker?.pins && (request.workerAttempt === undefined || worker.attempt === request.workerAttempt)) {
-        return effectivePins(worker).release === true;
+        try { return effectivePins(worker).release === true; }
+        catch (error) {
+          if (request.workerAttempt !== undefined) throw error;
+          return false;
+        }
       }
       return false;
     };
+    // null: no gate.json yet; undefined: one that cannot be read, never replaced (MONO-529 review 4).
+    const gateOf = () => { try { return readJson(gateFile(request.root, request.issue, runHead)); } catch (error) { return error.code === 'ENOENT' ? null : undefined; } };
+    const gateRisk = () => {
+      const prior = gateOf();
+      return prior && typeof prior === 'object' ? stricterRisk(prior.risk) : null;
+    };
+    const effectiveRisk = () => stricterRisk(request.risk, run?.risk, gateRisk());
+    const requestRelease = () => request.packRelease === true || run?.release === true;
+    const tester = () => { try { return testerMode(config, { root: request.root, issue: request.issue, head: request.head, risk: effectiveRisk(), release: requestRelease() }); } catch { return 'gate'; } };
     // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
     const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
     const gated = () => Boolean(qaSource()) && tester() === 'gate';
@@ -581,8 +604,6 @@ export async function runDeploy(command, request, clock = {}) {
       try { return locked(); }
       catch (error) { if (entered || error.code === 'QA_MUTEX_BUSY') throw error; return underSettings(() => gate(undefined) ?? action()); }
     };
-    // null: no gate.json yet; undefined: one that cannot be read, never replaced (MONO-529 review 4).
-    const gateOf = () => { try { return readJson(gateFile(request.root, request.issue, runHead)); } catch (error) { return error.code === 'ENOENT' ? null : undefined; } };
     // MONO-529 (review 4): an ungated record is read again at outcome, so a pass finished after the merge reaches it.
     const resolveDeployShip = ({ preferAdmission = true, expectedPr } = {}) => {
       const targetRun = run;
@@ -795,8 +816,7 @@ export async function runDeploy(command, request, clock = {}) {
           if (size) { run.size = size; run.sizeLine = formatSizeLine(size); persist(); }
         }
         if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
-          const registryFile = path.join(request.root, 'workers.json');
-          const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+          const entry = readWorkerEntry();
           if (entry?.attempt) cli(process.execPath, [path.join(scripts, 'orchestrator/landing-drain.mjs'), 'record', '--root', request.root, '--issue', request.issue, '--attempt', String(entry.attempt), '--pr', String(binding.pr), '--repo', request.repo, '--config', request.config]);
         }
         let corrected = null;
@@ -872,8 +892,11 @@ export async function runDeploy(command, request, clock = {}) {
         if (owed) return { state: 'blocked', outcome: null, qa: 'waiting', reason: `QA: merge of ${owed.issue} (${owed.head}) is not recorded in qa/state.json; repeat its deploy merge`,
           lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
         const mergeShip = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
+        const risk = effectiveRisk();
         let qa;
-        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: runHead, ...(mergeShip ? { ship: mergeShip } : {}),
+        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: runHead,
+          ...(risk ? { risk } : {}), ...(requestRelease() ? { release: true } : {}),
+          ...(mergeShip ? { ship: mergeShip } : {}),
           ...(snapshot ? { state: snapshot } : {}) }); }
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
         testerLine = qa.state === 'not-connected' ? qa.reason : null;
@@ -881,7 +904,7 @@ export async function runDeploy(command, request, clock = {}) {
         const file = gateFile(request.root, request.issue, runHead);
         // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, so the
         // polish input can tell «merged without the tester» from a missing record.
-        const value = () => ({ issue: request.issue, head: runHead, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
+        const value = () => ({ issue: request.issue, head: runHead, ...(risk ? { risk } : {}), state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
           ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}),
           ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
           ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
@@ -914,12 +937,17 @@ export async function runDeploy(command, request, clock = {}) {
           // (`expectations`). A failed one reaches the closeout with its lists but is not finished: a red task verdict
           // stops the read before an open project pass. A pass open or an unclosed/unauthenticated report is not finished.
           if (seen) { qa = { ...qa, ...seen }; try { record(); } catch { /* an unwritable qa/ never stops the merge */ } }
-        } else if (qa.lists || fs.existsSync(file)) record();
+        } else if (qa.lists || fs.existsSync(file) || risk) record();
         if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
           lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };
         return null;
       };
-      if (!pr.merged) { const refusal = qaRefusal(); if (refusal) return refusal; }
+      const elevateRunRisk = () => {
+        if (!run || run.closedAt) return;
+        const nextRisk = effectiveRisk();
+        if (nextRisk && run.risk !== nextRisk) { run.risk = nextRisk; persist(); }
+      };
+      if (!pr.merged) { elevateRunRisk(); const refusal = qaRefusal(); if (refusal) return refusal; }
       // MONO-529 (finding 10): a PR Deploy first sees already merged still gets the gate.json of its head (the lists of
       // that build for the polish task); nothing is refused, the merge already happened.
       // A gate.json left unfinished by such a backfill (waiting, failed: no host state or report yet) is read again.
@@ -938,7 +966,8 @@ export async function runDeploy(command, request, clock = {}) {
         row.closedAt = now(); row.supersededBy = runHead; save(file, row);
       }
       if (!run) {
-        run = { head: runHead, ...(shipHead ? { shipHead } : {}), ...(request.alreadyMerged ? { alreadyMerged: true } : {}), repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
+        const risk = effectiveRisk();
+        run = { head: runHead, ...(shipHead ? { shipHead } : {}), ...(request.alreadyMerged ? { alreadyMerged: true } : {}), ...(risk ? { risk } : {}), repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
         if (productId(config) === 'mono') run.workbenchRequired = true;
         if (isPackRelease()) run.release = true;
         for (const target of run.targets) if (target.recipe.kind === 'vercel') {
@@ -967,6 +996,8 @@ export async function runDeploy(command, request, clock = {}) {
       if (shipHead && !run.shipHead) run.shipHead = shipHead;
       if (request.alreadyMerged && !run.alreadyMerged) run.alreadyMerged = true;
       if (!run.release && isPackRelease()) run.release = true;
+      const mergedRisk = effectiveRisk();
+      if (mergedRisk && run.risk !== mergedRisk) run.risk = mergedRisk;
       delete run.prValidationCheck;
       const keepQaAdmission = snapshot => {
         const ship = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
@@ -1217,7 +1248,10 @@ export async function runDeploy(command, request, clock = {}) {
         const qa = { state: 'failed', reason: `QA: ${error.message}` };
         throw Object.assign(new Error(`QA: failed: ${error.message}`), { qa });
       }
-      return requireQaPassed({ root: request.root, config, issue: run.issue, head: run.head, ...(ship ? { ship } : {}), state });
+      const risk = effectiveRisk();
+      return requireQaPassed({ root: request.root, config, issue: run.issue, head: run.head,
+        ...(risk ? { risk } : {}), ...(requestRelease() ? { release: true } : {}),
+        ...(ship ? { ship } : {}), state });
     };
     const withReleaseAdmission = writeIntent => {
       if (!gated() && underSettings(() => {

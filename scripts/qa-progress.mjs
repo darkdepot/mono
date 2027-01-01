@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, digest, syncDir } from "./runtime.mjs";
 import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
 import { qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
-import { hasShipEvidence } from "./ship-certificate.mjs";
+import { hasShipEvidence, normalizeShipBinding } from "./ship-certificate.mjs";
 import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, transferCertificateRemarks } from "./qa-remarks.mjs";
 import { buildScreenCaptureDigest } from "./qa-screen.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
@@ -100,14 +100,20 @@ function expectationsDigest(expected, { sorted = true } = {}) {
   });
 }
 
+function expectedShipPr(expected, issue, head) {
+  if (!hasShipEvidence(expected)) return null;
+  try { return normalizeShipBinding(expected, { issue, head }).pr; } catch { return null; }
+}
+
 function progressKeyPair({ config, issue, head, scope, expected }) {
   const build = scope === "project" ? [...(expected.build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue))
     : [{ issue, head }];
   const recipe = expected.recipeSource === "file"
     ? publicationDigest(readQaRecipeFile(expected.recipeFile)) : qaRecipeDigest(config);
+  const pr = expectedShipPr(expected, issue, head);
   const common = { pass: `${scope}:${expected.mode ?? "ship"}`, head, project: expected.project ?? null, build, recipe };
   return {
-    key: { ...common, expectations: expectationsDigest(expected, { sorted: true }) },
+    key: { ...common, pr, expectations: expectationsDigest(expected, { sorted: true }) },
     legacyKey: { ...common, expectations: expectationsDigest(expected, { sorted: false }) },
   };
 }
@@ -117,7 +123,12 @@ export function progressKey(input) {
   return progressKeyPair(input).key;
 }
 const sameKey = (a, b) => digest(a) === digest(b);
-const matchesKey = (saved, key, legacyKey) => sameKey(saved, key) || sameKey(saved, legacyKey);
+const matchesKey = (saved, key, legacyKey) => {
+  const { pr, ...sortedBeforePr } = key;
+  return sameKey(saved, key)
+    || sameKey(saved, legacyKey)
+    || (Boolean(saved) && typeof saved === "object" && !Object.hasOwn(saved, "pr") && sameKey(saved, sortedBeforePr));
+};
 const buildOf = build => JSON.stringify([...(build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue)));
 
 // One host step at a time per task (MONO-529): start, step, pause and settle of every pass of qa/<KEY>/ and the remark
@@ -445,12 +456,13 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
     const recipeSource = expected.recipeSource === "file" ? "file" : qaRecipeSource(config);
     const callerShip = ship !== undefined ? ship : shipCertificate !== undefined ? { issue, head, certificate: shipCertificate } : null;
     const hasShip = hasShipEvidence(callerShip);
+    const savedShip = hasShipEvidence(expected);
     validated = validateQaCertificate(reportBytes === undefined ? reportWithQaCaptures(value, reportFile) : value, { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource }, {
       taskDir: path.join(root, "qa", issue),
       acceptedScreenRemarks: accepted,
       ship: callerShip,
-      requireShip: true,
-      earlyShip: !hasShip && qaEarlyStart(config),
+      requireShip: hasShip || !savedShip,
+      earlyShip: !hasShip && !savedShip && qaEarlyStart(config),
     });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
   // Every result the pass recorded is the one its certificate states.

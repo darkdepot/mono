@@ -1,6 +1,8 @@
 # Вход и старт
 
-Читай конфиг, Git и базу; диспатч задаёт ветку и контекст, иначе бери свежие Linear и комментарии. Допуск, Context seam и PC-016/PC-019 описаны в `worker-contract.md`; находки Handoff должны быть закрыты, приняты или отложены.
+**Прямая видимая сессия (путь по умолчанию)**: читай задачу, пакет и комментарии напрямую в Linear и бери свежий `origin/main` в своей ветке. Проверки `idea-gate.mjs check --snapshot`, `delivery-state.mjs capture-criteria`, файл `reports/<KEY>-criteria-a<N>.json` и отчёт с `phase_result` не нужны; статус и записи в Linear ведёт управляющая сессия.
+
+**Уже начатый фоновый путь и старт по снимку**: читай конфиг, Git и базу; диспатч задаёт ветку и контекст, иначе бери свежие Linear и комментарии. Допуск, Context seam и PC-016/PC-019 описаны в `worker-contract.md`; находки Handoff должны быть закрыты, приняты или отложены.
 
 До `capture-criteria` и любой записи кода выполни одну проверку старта:
 - без диспатча: `node <корень>/scripts/idea-gate.mjs check --mode approved --snapshot <dir> --config <path>`;

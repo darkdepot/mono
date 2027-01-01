@@ -2640,3 +2640,396 @@ test('MONO-1425 gate and publicationPending ignore forged gateEligible and alway
   saved.cert.mode = saved.expected.mode = 'main-final'; saved.cert.gateEligible = true; saved.flush();
   assert.equal(qaDeliveryState({ ...f.input, mode: 'main-final' }).state, 'failed');
 });
+
+test('MONO-1480: risk from orchestrator request gates risky tasks without worker registry, prefers stricter over legacy record, and keeps missing-risk open', t => {
+  const f = fixture(t);
+  const workersFile = path.join(f.root, 'workers.json');
+  fs.rmSync(workersFile, { force: true });
+  const mode = (extra = {}) => testerMode(f.config, { root: f.root, issue: f.issue, ...extra });
+  const gate = (extra = {}) => qaDeliveryState({ ...f.input, ...extra });
+
+  // No workers.json, no dispatch/: risky waits until QA passes.
+  assert.equal(mode({ risk: 'risky' }), 'gate');
+  assert.equal(gate({ risk: 'risky' }).state, 'waiting');
+  f.save('task');
+  f.saveState();
+  // Remove auto-created workers.json if any so registry stays absent.
+  fs.rmSync(workersFile, { force: true });
+  assert.equal(gate({ risk: 'risky' }).state, 'passed');
+
+  // Ordinary risk without registry -> release (no wait).
+  for (const risk of ['tiny', 'standard', 'deep']) {
+    assert.equal(mode({ risk }), 'release', risk);
+    assert.deepEqual(gate({ risk }), { state: 'not-connected', reason: TESTER_LINES.release }, risk);
+  }
+
+  // Risky release task without pins -> release (no wait).
+  assert.equal(mode({ risk: 'risky', release: true }), 'release');
+  assert.deepEqual(gate({ risk: 'risky', release: true }), { state: 'not-connected', reason: TESTER_LINES.release });
+
+  // Missing risk and no legacy record -> explicit no-risk line, no new stop.
+  assert.equal(mode(), 'no-risk');
+  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
+
+  // Conflict between request and legacy workers.json -> stricter wins.
+  f.setRisk(f.issue, 'standard');
+  assert.equal(mode({ risk: 'risky' }), 'gate');
+  f.setRisk(f.issue, 'risky');
+  assert.equal(mode({ risk: 'standard' }), 'gate');
+  f.setRisk(f.issue, 'tiny');
+  assert.equal(mode({ risk: 'deep' }), 'release');
+
+  // Invalid risk is refused cleanly.
+  assert.throws(() => mode({ risk: 'medium' }), /invalid risk/i);
+  assert.equal(gate({ risk: 'medium' }).state, 'failed');
+
+  // CLI qa.mjs prepare without workers.json using --pr and --risk.
+  fs.rmSync(workersFile, { force: true });
+  const configFile = path.join(f.root, 'mono.config.json');
+  fs.writeFileSync(configFile, JSON.stringify(f.config));
+  const runQa = (...args) => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_HOST: 'cli' },
+  });
+  const otherHead = 'c'.repeat(40);
+  const passed = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', f.head, '--pr', '1', '--risk', 'risky');
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.equal(JSON.parse(passed.stdout).state, 'passed');
+  fs.rmSync(path.join(f.root, 'qa/state.json'), { force: true });
+  const blocked = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'risky');
+  assert.notEqual(blocked.status, 0);
+  assert.equal(JSON.parse(blocked.stdout).state, 'waiting');
+  const std = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'standard');
+  assert.equal(std.status, 0, std.stderr);
+  assert.deepEqual(JSON.parse(std.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
+  const rel = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'risky', '--release');
+  assert.equal(rel.status, 0, rel.stderr);
+  assert.deepEqual(JSON.parse(rel.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
+  const missing = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1');
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.deepEqual(JSON.parse(missing.stdout), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
+});
+
+test('MONO-1480: qa.mjs live-run, screen-items and screen-check work without --pins via --root and --issue', t => {
+  const f = fixture(t);
+  const root = fs.realpathSync(f.root);
+  const runQa = (...args) => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_HOST: 'cli' },
+  });
+  const reportUrl = `https://linear.app/darkdepot/issue/${f.issue}/slug#comment-live-1`;
+
+  // Direct live-run without pins.
+  const lr = runQa('live-run', '--root', root, '--issue', f.issue, '--head', f.head, '--outcome', 'passed', '--report', reportUrl);
+  assert.equal(lr.status, 0, lr.stderr);
+  const lrOut = JSON.parse(lr.stdout);
+  assert.equal(lrOut.file, path.join(root, 'qa', f.issue, 'live-run', `${f.head}.json`));
+  assert.equal(JSON.parse(fs.readFileSync(lrOut.file, 'utf8')).outcome, 'passed');
+
+  // Repeat without --replace fails; with --replace and --reason keeps history.
+  assert.notEqual(runQa('live-run', '--root', root, '--issue', f.issue, '--head', f.head, '--outcome', 'failed', '--report', reportUrl, '--reason', 'recheck').status, 0);
+  const lr2 = runQa('live-run', '--root', root, '--issue', f.issue, '--head', f.head, '--outcome', 'failed', '--report', reportUrl, '--reason', 'broken flow', '--replace');
+  assert.equal(lr2.status, 0, lr2.stderr);
+  const savedLr = JSON.parse(fs.readFileSync(lrOut.file, 'utf8'));
+  assert.equal(savedLr.outcome, 'failed');
+  assert.equal(savedLr.history.length, 1);
+
+  // Direct screen-items + screen-check without pins.
+  const proof = path.join(root, 'proof.png');
+  fs.writeFileSync(proof, 'png');
+  const itemsFile = path.join(root, 'items.json');
+  fs.writeFileSync(itemsFile, JSON.stringify({ items: [
+    { id: 'S1', source: 'design', kind: 'action', artboard: 'Home', mode: 'light', expectation: 'Opens menu' },
+  ] }));
+  const si = runQa('screen-items', '--root', root, '--issue', f.issue, '--head', f.head, '--items', itemsFile);
+  assert.equal(si.status, 0, si.stderr);
+  const findingsFile = path.join(root, 'findings.json');
+  fs.writeFileSync(findingsFile, JSON.stringify({ items: [
+    { id: 'S1', outcome: 'passed', evidence: [proof] },
+  ] }));
+  const sc = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', f.head, '--findings', findingsFile, '--report', reportUrl);
+  assert.equal(sc.status, 0, sc.stderr);
+  const scOut = JSON.parse(sc.stdout);
+  assert.equal(scOut.outcome, 'passed');
+  assert.equal(scOut.file, path.join(root, 'qa', f.issue, 'screen-check', `${f.head}.json`));
+
+  // Direct screen-check with --outcome on another head (without items).
+  const head2 = 'e'.repeat(40);
+  const sc2 = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', head2, '--outcome', 'passed', '--report', reportUrl);
+  assert.equal(sc2.status, 0, sc2.stderr);
+  assert.equal(JSON.parse(sc2.stdout).file, path.join(root, 'qa', f.issue, 'screen-check', `${head2}.json`));
+
+  // Direct screen-items + screen-check with approved --design manifest (no pins).
+  const head3 = 'f'.repeat(40);
+  const design = screenDesignFixture(path.join(root, 'approved'), f.issue, { legacy: true });
+  const img1 = '01-settings-default.png';
+  const designItemsFile = path.join(root, 'design-items.json');
+  fs.writeFileSync(designItemsFile, JSON.stringify({
+    files: [img1],
+    items: [{ id: 'D1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'light', expectation: 'Matches mockup', image: img1 }],
+  }));
+  const dsi = runQa('screen-items', '--root', root, '--issue', f.issue, '--head', head3, '--items', designItemsFile, '--design', design.manifest);
+  assert.equal(dsi.status, 0, dsi.stderr);
+  const cap = design.capture(root, head3);
+  const designFindingsFile = path.join(root, 'design-findings.json');
+  fs.writeFileSync(designFindingsFile, JSON.stringify({
+    items: [{ id: 'D1', outcome: 'passed', evidence: [proof] }],
+    comparison: cap,
+  }));
+  const dsc = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', head3, '--findings', designFindingsFile, '--report', reportUrl, '--design', design.manifest);
+  assert.equal(dsc.status, 0, dsc.stderr);
+  const dscOut = JSON.parse(dsc.stdout);
+  assert.equal(dscOut.outcome, 'passed');
+  assert.ok(dscOut.screenComparison);
+
+  // releaseScope accepts risks map from orchestrator without workers.json and merges stricter over legacy records.
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rs-1480-')));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 't@example.test', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 't@example.test' } }).trim();
+  git('init', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '0\n'); git('add', '.'); git('commit', '-m', 'base');
+  const fromSha = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1\n'); git('add', '.'); git('commit', '-m', 'APP-10: direct risky');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '2\n'); git('add', '.'); git('commit', '-m', 'APP-11: direct standard');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '3\n'); git('add', '.'); git('commit', '-m', 'APP-12: legacy risky');
+  const toSha = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ 'APP-12': { risk: 'risky' } }));
+  const scoped = releaseScope({ root, repo, from: fromSha, to: toSha, risks: { 'APP-10': 'risky', 'APP-11': 'standard', 'APP-12': 'tiny' } });
+  assert.deepEqual(scoped.changes.map(c => [c.issue, c.risk]), [['APP-10', 'risky'], ['APP-12', 'risky'], ['APP-11', 'standard']]);
+});
+
+test('MONO-1480 R1-1: strictest valid risk wins across request, workers.json and pins.json, skipping invalid disk values', t => {
+  const f = fixture(t);
+  const pinsFile = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'pins.json');
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  const mode = (extra = {}) => testerMode(f.config, { root: f.root, issue: f.issue, ...extra });
+
+  // workers.json has standard, pins.json has risky -> risky wins.
+  fs.writeFileSync(pinsFile, JSON.stringify({ risk: 'risky', release: false }));
+  f.setRisk(f.issue, 'standard', { pins: { file: pinsFile } });
+  assert.equal(mode(), 'gate');
+
+  // workers.json has invalid value, pins.json has risky -> invalid skipped, risky wins.
+  f.setRisk(f.issue, 'bogus', { pins: { file: pinsFile } });
+  assert.equal(mode(), 'gate');
+
+  // workers.json has invalid value, no pins, no request -> behaves like no risk anywhere.
+  fs.rmSync(pinsFile);
+  assert.equal(mode(), 'no-risk');
+});
+
+test('MONO-1480 R1-4 & R1-5: direct screen-check binds saved design, serializes 6 concurrent writers, and protects --outcome with --replace', async t => {
+  const f = fixture(t);
+  const root = fs.realpathSync(f.root);
+  const env = { ...process.env, MONO_HOST: 'cli' };
+  const qaScript = path.resolve('scripts/orchestrator/qa.mjs');
+  const runQa = (...args) => spawnSync(process.execPath, [qaScript, ...args], { encoding: 'utf8', env });
+  const reportUrl = `https://linear.app/darkdepot/issue/${f.issue}/slug#comment-r1`;
+  const proof = path.join(root, 'proof.png');
+  fs.writeFileSync(proof, 'png');
+
+  // R1-4: screen-items saved with --design must still enforce design comparison when screen-check omits --design.
+  const headDesign = '1'.repeat(40);
+  const design = screenDesignFixture(path.join(root, 'approved-r1'), f.issue, { legacy: true });
+  const img1 = '01-settings-default.png';
+  const dItemsFile = path.join(root, 'd-items.json');
+  fs.writeFileSync(dItemsFile, JSON.stringify({
+    files: [img1],
+    items: [{ id: 'D1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'light', expectation: 'Matches mockup', image: img1 }],
+  }));
+  assert.equal(runQa('screen-items', '--root', root, '--issue', f.issue, '--head', headDesign, '--items', dItemsFile, '--design', design.manifest).status, 0);
+
+  // Without --design and without comparison -> must stay continue, never passed.
+  const noCompFile = path.join(root, 'no-comp.json');
+  fs.writeFileSync(noCompFile, JSON.stringify({ items: [{ id: 'D1', outcome: 'passed', evidence: [proof] }] }));
+  const withoutComp = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', headDesign, '--findings', noCompFile, '--report', reportUrl);
+  assert.equal(withoutComp.status, 0, withoutComp.stderr);
+  assert.equal(JSON.parse(withoutComp.stdout).outcome, 'continue');
+
+  // Next call without --design but with comparison uses the saved design binding and passes.
+  const withCompFile = path.join(root, 'with-comp.json');
+  fs.writeFileSync(withCompFile, JSON.stringify({ items: [], comparison: design.capture(root, headDesign) }));
+  const withComp = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', headDesign, '--findings', withCompFile, '--report', reportUrl);
+  assert.equal(withComp.status, 0, withComp.stderr);
+  assert.equal(JSON.parse(withComp.stdout).outcome, 'passed');
+
+  // R1-5a: 6 concurrent screen-check writes on the same head keep all 6 results.
+  const headConc = '2'.repeat(40);
+  const sixItems = Array.from({ length: 6 }, (_, i) => ({
+    id: `C${i + 1}`, source: 'design', kind: 'action', artboard: 'Home', mode: 'light', expectation: `Action ${i + 1}`,
+  }));
+  const sixItemsFile = path.join(root, 'six-items.json');
+  fs.writeFileSync(sixItemsFile, JSON.stringify({ items: sixItems }));
+  assert.equal(runQa('screen-items', '--root', root, '--issue', f.issue, '--head', headConc, '--items', sixItemsFile).status, 0);
+
+  const procs = sixItems.map((item, i) => {
+    const fFile = path.join(root, `finding-${i + 1}.json`);
+    fs.writeFileSync(fFile, JSON.stringify({ items: [{ id: item.id, outcome: 'passed', evidence: [proof] }] }));
+    return new Promise((resolve, reject) => {
+      const p = spawn(process.execPath, [qaScript, 'screen-check', '--root', root, '--issue', f.issue, '--head', headConc, '--findings', fFile, '--report', reportUrl], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let err = '';
+      p.stderr.on('data', d => { err += d; });
+      p.on('error', reject);
+      p.on('exit', code => resolve({ code, err }));
+    });
+  });
+  const outcomes = await Promise.all(procs);
+  for (const res of outcomes) assert.equal(res.code, 0, res.err);
+  const savedConc = JSON.parse(fs.readFileSync(path.join(root, 'qa', f.issue, 'screen-check', `${headConc}.json`), 'utf8'));
+  assert.equal(savedConc.results.length, 6);
+  assert.equal(savedConc.outcome, 'passed');
+
+  // R1-5b: second --outcome on same head refuses without --replace, succeeds with --replace + --reason and records history.
+  const headOut = '3'.repeat(40);
+  assert.equal(runQa('screen-check', '--root', root, '--issue', f.issue, '--head', headOut, '--outcome', 'passed', '--report', reportUrl).status, 0);
+  assert.notEqual(runQa('screen-check', '--root', root, '--issue', f.issue, '--head', headOut, '--outcome', 'mismatches', '--report', reportUrl).status, 0);
+  const replaced = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', headOut, '--outcome', 'mismatches', '--report', reportUrl, '--replace', '--reason', 'rechecked after layout fix');
+  assert.equal(replaced.status, 0, replaced.stderr);
+  const savedOut = JSON.parse(fs.readFileSync(path.join(root, 'qa', f.issue, 'screen-check', `${headOut}.json`), 'utf8'));
+  assert.equal(savedOut.outcome, 'mismatches');
+  assert.equal(savedOut.history.length, 1);
+  assert.equal(savedOut.history[0].outcome, 'passed');
+});
+
+test('MONO-1480 R1-7: settlePass closes with earlyStart:false when expected already carries a PR number without --ship-report', t => {
+  const f = passGate(t);
+  delete f.expected.shipCertificate;
+  f.expected.pr = 42;
+  f.save();
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  f.cert.pass = 1; f.cert.gateEligible = true; f.save();
+  const serialConfig = { ...f.config, qa: { ...f.config.qa, earlyStart: false } };
+  const { shipCertificate: _omitted, ...noShip } = f.base;
+  const settled = settlePass({ ...noShip, config: serialConfig, now: at(5) });
+  assert.equal(settled.action, 'closed', JSON.stringify(settled));
+});
+
+test('MONO-1480 R2-1: re-saving screen-items without --design keeps existing design binding on the same SHA', t => {
+  const f = fixture(t);
+  const root = fs.realpathSync(f.root);
+  const env = { ...process.env, MONO_HOST: 'cli' };
+  const qaScript = path.resolve('scripts/orchestrator/qa.mjs');
+  const runQa = (...args) => spawnSync(process.execPath, [qaScript, ...args], { encoding: 'utf8', env });
+  const reportUrl = `https://linear.app/darkdepot/issue/${f.issue}/slug#comment-r2-1`;
+  const proof = path.join(root, 'proof-r2.png');
+  fs.writeFileSync(proof, 'png');
+  const head = '4'.repeat(40);
+  const design = screenDesignFixture(path.join(root, 'approved-r2'), f.issue, { legacy: true });
+  const img1 = '01-settings-default.png';
+
+  const firstItems = path.join(root, 'r2-items-1.json');
+  fs.writeFileSync(firstItems, JSON.stringify({
+    files: [img1],
+    items: [{ id: 'D1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'light', expectation: 'Matches mockup', image: img1 }],
+  }));
+  assert.equal(runQa('screen-items', '--root', root, '--issue', f.issue, '--head', head, '--items', firstItems, '--design', design.manifest).status, 0);
+
+  // Re-save screen-items on the same SHA without --design.
+  const secondItems = path.join(root, 'r2-items-2.json');
+  fs.writeFileSync(secondItems, JSON.stringify({
+    items: [{ id: 'D1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'light', expectation: 'Updated wording', image: img1 }],
+  }));
+  const resaved = runQa('screen-items', '--root', root, '--issue', f.issue, '--head', head, '--items', secondItems);
+  assert.equal(resaved.status, 0, resaved.stderr);
+
+  const findingsFile = path.join(root, 'r2-findings.json');
+  fs.writeFileSync(findingsFile, JSON.stringify({ items: [{ id: 'D1', outcome: 'passed', evidence: [proof] }] }));
+  const checked = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', head, '--findings', findingsFile, '--report', reportUrl);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(checked.stdout).outcome, 'continue');
+});
+
+test('MONO-1480 R2-3: started QA pass stays bound to its original PR when expected is republished for another PR', t => {
+  const f = passGate(t);
+  delete f.expected.shipCertificate;
+  f.expected.pr = 99;
+  f.save();
+  const started = startPass({ ...f.base, config: f.config, now: at(0) });
+  assert.equal(started.pass, 1);
+
+  // Republish expected with a different PR number on the same head.
+  f.expected.pr = 1;
+  f.save();
+  f.cert.pass = 1; f.cert.gateEligible = true; f.save();
+  const serialConfig = { ...f.config, qa: { ...f.config.qa, earlyStart: false } };
+  const { shipCertificate: _omitted, ...noShip } = f.base;
+  const settled = settlePass({ ...noShip, config: serialConfig, now: at(5) });
+  assert.equal(settled.action, 'waiting', JSON.stringify(settled));
+  assert.match(settled.reason, /pass key changed/i);
+
+  // Starting a pass for PR #1 starts a fresh pass rather than continuing pass 1 of PR #99.
+  const next = startPass({ ...f.base, config: f.config, now: at(6) });
+  assert.equal(next.pass, 2);
+});
+
+test('MONO-1480 R2-4: incomplete workers.json entry with empty or missing pins.file still reads attempt pins.json', t => {
+  const f = fixture(t);
+  const pinsFile = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'pins.json');
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  fs.writeFileSync(pinsFile, JSON.stringify({ risk: 'risky', release: false }));
+  const mode = () => testerMode(f.config, { root: f.root, issue: f.issue });
+
+  // Empty pins.file string in workers.json.
+  f.setRisk(f.issue, null, { attempt: 1, pins: { file: '' } });
+  assert.equal(mode(), 'gate');
+
+  // Whitespace-only pins.file without attempt number.
+  f.setRisk(f.issue, null, { pins: { file: '   ' } });
+  assert.equal(mode(), 'gate');
+
+  // Missing pins.file with attempt number pointing to a1.
+  f.setRisk(f.issue, null, { attempt: 1, pins: {} });
+  assert.equal(mode(), 'gate');
+});
+
+test('MONO-1480 R3-1: 0.110.0 sorted progress key without pr resumes with completed A1 and settles, while PR swap still refuses', t => {
+  const f = passGate(t);
+  delete f.expected.shipCertificate;
+  f.expected.pr = 42;
+  const itemV2 = { id: 'V2', source: 'task', expectation: 'Value check', kind: 'value', artboard: '02', mode: 'light' };
+  const itemA1 = { id: 'A1', source: 'task', expectation: 'Action check', kind: 'action', artboard: '01', mode: 'light' };
+  const itemL1 = { id: 'L1', source: 'design', expectation: 'Look check', kind: 'look', artboard: '01', mode: 'light' };
+  f.expected.expectedItems = [itemV2, itemA1, itemL1];
+  f.expected.taskCriteria = ['V2', 'A1'];
+  f.cert.pass = 1;
+  f.cert.gateEligible = true;
+  f.cert.items = [
+    { id: 'V2', source: 'task', expectation: 'Value check', outcome: 'passed', evidence: [f.proof] },
+    { id: 'A1', source: 'task', expectation: 'Action check', outcome: 'passed', evidence: [f.proof] },
+    { id: 'L1', source: 'design', expectation: 'Look check', outcome: 'passed', evidence: [f.proof] },
+  ];
+  f.save();
+
+  const { pr: _omittedPr, ...key0110 } = progressKey({ ...f.base, config: f.config, expected: f.expected });
+  const progPath = progressFile(f.root, f.issue, f.head, 'task');
+  const write0110Progress = () => fs.writeFileSync(progPath, JSON.stringify({
+    issue: f.issue, head: f.head, scope: 'task', pass: 1, key: key0110,
+    startedAt: at(0), results: { A1: { result: 'passed', evidence: [f.proof], at: at(1) } },
+    steps: [{ at: at(1), item: 'A1', result: 'passed', stand: 'ok' }], pauses: [], resumes: [], closedAt: null,
+  }, null, 2));
+
+  // 1. Resume of 0.110.0 pass keeps pass 1 and already-passed A1.
+  write0110Progress();
+  const resumed = startPass({ ...f.base, config: f.config, now: at(2) });
+  assert.equal(resumed.action, 'resume');
+  assert.equal(resumed.pass, 1);
+  assert.deepEqual(resumed.pending, ['V2', 'L1']);
+
+  // 2. Direct settle of 0.110.0 pass closes pass 1 cleanly.
+  write0110Progress();
+  const serialConfig = { ...f.config, qa: { ...f.config.qa, earlyStart: false } };
+  const { shipCertificate: _omittedCert, ...noShip } = f.base;
+  const settled = settlePass({ ...noShip, config: serialConfig, now: at(3) });
+  assert.equal(settled.action, 'closed', JSON.stringify(settled));
+  assert.equal(settled.pass, 1);
+
+  // 3. New pass bound to PR #99 still refuses settle when expected is swapped to PR #1.
+  fs.rmSync(progPath);
+  f.expected.pr = 99;
+  f.save();
+  assert.equal(startPass({ ...f.base, config: f.config, now: at(4) }).pass, 1);
+  f.expected.pr = 1;
+  f.save();
+  const swapped = settlePass({ ...noShip, config: serialConfig, now: at(5) });
+  assert.equal(swapped.action, 'waiting', JSON.stringify(swapped));
+});

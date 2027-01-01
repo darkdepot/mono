@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -132,3 +133,83 @@ test('explicit screenCheck with hostVerification refuses dispatch; the default s
   assert.equal(screenCheckPinned({ qa: { ...recipe, screenCheck: true } }, design), true, 'screenCheck alone is pinned');
   for (const qa of [recipe, { ...recipe, screenCheck: false }]) assert.equal(screenCheckPinned({ ...host, qa }, design), false, 'hostVerification: the default steps aside, no error');
 }));
+
+test('MONO-1480 R3-3: qa.mjs design-snapshot builds direct manifest accepted by screen-items and screen-check and rejects tampered PNG', () => fixture(f => {
+  const stateRoot = fs.realpathSync(path.join(f.target, '..'));
+  const qaScript = path.resolve('scripts/orchestrator/qa.mjs');
+  const env = { ...process.env, MONO_HOST: 'cli' };
+  const runQa = (...args) => spawnSync(process.execPath, [qaScript, ...args], { encoding: 'utf8', env });
+  const issueFile = path.join(stateRoot, 'issue-MONO-999.md');
+  fs.writeFileSync(issueFile, f.body);
+  const dumpDir = path.join(f.source, 'design-input');
+  const commentsFile = path.join(dumpDir, 'comments-1.json');
+  fs.writeFileSync(commentsFile, fs.readFileSync(commentsFile, 'utf8').replace('paper=https://app.paper.design/file/demo', 'canvas=https://wonder.app/file/demo tool=wonder'));
+
+  // 1. Run exact CLI command documented for direct visible sessions.
+  const snap = runQa(
+    'design-snapshot',
+    '--root', stateRoot,
+    '--issue', 'MONO-999',
+    '--config', f.config,
+    '--issue-file', issueFile,
+    '--dump', dumpDir,
+    '--project-id', project,
+  );
+  assert.equal(snap.status, 0, snap.stderr);
+  const parsedSnap = JSON.parse(snap.stdout);
+  const expectedManifest = path.join(stateRoot, 'qa', 'MONO-999', 'design-snapshot', 'design.json');
+  assert.equal(parsedSnap.manifest, expectedManifest);
+  assert.ok(fs.existsSync(expectedManifest));
+  assert.ok(fs.existsSync(path.join(stateRoot, 'qa', 'MONO-999', 'design-snapshot', 'design', '01-settings-default.png')));
+  assert.equal(fs.existsSync(path.join(stateRoot, 'workers.json')), false);
+  assert.equal(fs.existsSync(path.join(stateRoot, 'dispatch')), false);
+
+  // 2. screen-items --design and screen-check accept the manifest and pass.
+  const head = '5'.repeat(40);
+  const img1 = '01-settings-default.png';
+  const itemsFile = path.join(stateRoot, 'items.json');
+  fs.writeFileSync(itemsFile, JSON.stringify({
+    files: [img1],
+    items: [{ id: 'D1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'default', expectation: 'Matches mockup', image: img1 }],
+  }));
+  const itemsRes = runQa('screen-items', '--root', stateRoot, '--issue', 'MONO-999', '--head', head, '--items', itemsFile, '--design', expectedManifest);
+  assert.equal(itemsRes.status, 0, itemsRes.stderr);
+
+  const evidenceDir = path.join(stateRoot, 'qa', 'MONO-999', head);
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const shot = path.join(evidenceDir, 'build.png');
+  const buildComp = path.join(evidenceDir, 'build.json');
+  fs.writeFileSync(shot, 'build png');
+  const approvedComp = JSON.parse(fs.readFileSync(path.join(stateRoot, 'qa', 'MONO-999', 'design-snapshot', 'design', '01-settings-default.json'), 'utf8'));
+  const actualComp = structuredClone(approvedComp);
+  if (actualComp.children?.[1]?.props?.tone) actualComp.children[1].props.tone = 'primary';
+  fs.writeFileSync(buildComp, JSON.stringify(actualComp));
+  const findingsFile = path.join(stateRoot, 'findings.json');
+  fs.writeFileSync(findingsFile, JSON.stringify({
+    items: [{ id: 'D1', outcome: 'passed', evidence: [shot] }],
+    comparison: {
+      head,
+      images: parsedSnap.images,
+      screens: [{
+        image: img1,
+        screen: approvedComp.screen,
+        state: approvedComp.state,
+        screenshot: shot,
+        composition: buildComp,
+        environment: { platform: 'browser', engine: 'Chromium', theme: 'light', fonts: ['Inter'], frozenTime: '2026-12-05T12:00:00Z', width: 375, height: 812 },
+        differences: [],
+      }],
+    },
+  }));
+  const checkRes = runQa('screen-check', '--root', stateRoot, '--issue', 'MONO-999', '--head', head, '--findings', findingsFile, '--report', 'https://linear.app/darkdepot/issue/MONO-999#comment-r3');
+  assert.equal(checkRes.status, 0, checkRes.stderr);
+  assert.equal(JSON.parse(checkRes.stdout).outcome, 'passed');
+
+  // 3. Tampering with a PNG inside design/ is rejected.
+  const pngPath = path.join(stateRoot, 'qa', 'MONO-999', 'design-snapshot', 'design', img1);
+  fs.appendFileSync(pngPath, 'tampered');
+  const head2 = '6'.repeat(40);
+  const tampered = runQa('screen-items', '--root', stateRoot, '--issue', 'MONO-999', '--head', head2, '--items', itemsFile, '--design', expectedManifest);
+  assert.notEqual(tampered.status, 0);
+  assert.match(tampered.stderr, /approved design files changed/i);
+}, true));

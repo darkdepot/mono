@@ -6600,3 +6600,176 @@ test('MONO-1418: closed green pass merges with live debt in merge and outcome, n
   assert.match((await deploy.call('merge')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
   assert.match((await deploy.call('outcome')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
 });
+
+test('MONO-1480: deploy merge uses risk from orchestrator request without workers.json, enforces stricter risk, and keeps legacy and missing-risk behavior', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+
+  // 1. Risky task WITHOUT workers.json or dispatch/ blocks merge until QA passes, then merges and closes cleanly.
+  const risky = fixture(t); enableQa(risky);
+  assert.equal(fs.existsSync(path.join(risky.root, 'workers.json')), false);
+  const blocked = await risky.call('merge', { risk: 'risky' });
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.qa, 'waiting');
+  assert.equal(risky.read().merged, false);
+
+  qaGate(risky, 'MONO-423', H, { green: true });
+  // qaGate writes workers.json by default; remove it so the direct merge genuinely runs with no workers.json.
+  fs.rmSync(path.join(risky.root, 'workers.json'), { force: true });
+  assert.equal(fs.existsSync(path.join(risky.root, 'workers.json')), false);
+  const merged = await risky.call('merge', { risk: 'risky' });
+  assert.equal(merged.state, 'merged');
+  assert.equal(merged.tester, undefined);
+  await risky.call('prove');
+  assert.equal(fs.existsSync(path.join(risky.root, 'workers.json')), false);
+  // Even if outcome omits risk, saved run.risk keeps the QA gate consistent.
+  const out = await risky.call('outcome');
+  assert.equal(out.state, 'closed');
+  assert.equal(out.qa.state, 'passed');
+
+  // 2. Ordinary risk without workers.json merges without QA with release line.
+  for (const risk of ['tiny', 'standard', 'deep']) {
+    const f = fixture(t); enableQa(f);
+    const res = await f.call('merge', { risk });
+    assert.equal(res.state, 'merged', risk);
+    assert.equal(res.tester, 'тестировщик проверит выпуск целиком', risk);
+  }
+
+  // 3. Risk omitted without workers.json keeps existing behavior with explicit no-risk line.
+  const noRisk = fixture(t); enableQa(noRisk);
+  const noRiskRes = await noRisk.call('merge');
+  assert.equal(noRiskRes.state, 'merged');
+  assert.equal(noRiskRes.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
+
+  // 4. Conflict between request risk and legacy workers.json -> stricter wins.
+  const conflict1 = fixture(t); enableQa(conflict1);
+  registerRisk(conflict1.root, 'MONO-423', 'standard');
+  assert.equal((await conflict1.call('merge', { risk: 'risky' })).state, 'blocked');
+
+  const conflict2 = fixture(t); enableQa(conflict2);
+  registerRisk(conflict2.root, 'MONO-423', 'risky');
+  assert.equal((await conflict2.call('merge', { risk: 'standard' })).state, 'blocked');
+
+  // 5. Risky pack release (packRelease: true) without pins does not wait for QA.
+  const rel = fixture(t, [{ kind: 'pack' }]); enableQa(rel);
+  const relRes = await rel.call('merge', { risk: 'risky', packRelease: true });
+  assert.equal(relRes.state, 'merged');
+  assert.equal(relRes.tester, 'тестировщик проверит выпуск целиком');
+
+  // 6. Invalid risk fails fast before touching GitHub.
+  const bad = fixture(t); enableQa(bad);
+  await assert.rejects(bad.call('merge', { risk: 'medium' }), /risk must be/);
+  assert.equal(bad.read().calls.length, 0);
+});
+
+test('MONO-1480 R1-2 & R1-3: elevated risk persists across blocked merge retries and corrupt workers.json does not crash direct merge', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+
+  // R1-2: existing unmerged run with risk:'tiny' elevated to 'risky' persists 'risky' before returning QA refusal;
+  // a 3rd merge without risk (or with 'tiny') still blocks and never downgrades saved risk.
+  const f = fixture(t); enableQa(f);
+  // First merge fails at gh pr merge after persisting the unmerged run with risk:'tiny'.
+  f.mutate(s => { s.mergeFail = true; });
+  await assert.rejects(f.call('merge', { risk: 'tiny' }));
+  assert.equal(f.savedRun().risk, 'tiny');
+
+  const elevated = await f.call('merge', { risk: 'risky' });
+  assert.equal(elevated.state, 'blocked');
+  assert.equal(elevated.qa, 'waiting');
+  assert.equal(f.savedRun().risk, 'risky');
+
+  const thirdNoRisk = await f.call('merge');
+  assert.equal(thirdNoRisk.state, 'blocked');
+  assert.equal(thirdNoRisk.qa, 'waiting');
+  assert.equal(f.read().merged, false);
+
+  const fourthLower = await f.call('merge', { risk: 'tiny' });
+  assert.equal(fourthLower.state, 'blocked');
+  assert.equal(f.savedRun().risk, 'risky');
+
+  // R1-3: direct task with passed QA merges and closes cleanly even when a corrupt workers.json sits on disk
+  // (including a pack target with landing configured).
+  const corrupt = fixture(t, [{ kind: 'pack' }]); enableQa(corrupt);
+  const cfg = JSON.parse(fs.readFileSync(corrupt.config, 'utf8'));
+  cfg.landing = { guard: false };
+  fs.writeFileSync(corrupt.config, JSON.stringify(cfg));
+  qaGate(corrupt, 'MONO-423', H, { green: true });
+  fs.writeFileSync(path.join(corrupt.root, 'workers.json'), '{ corrupt');
+  const mergedCorrupt = await corrupt.call('merge', { risk: 'risky' });
+  assert.equal(mergedCorrupt.state, 'merged');
+  const outCorrupt = await corrupt.call('outcome');
+  assert.equal(outCorrupt.state, 'closed');
+  assert.equal(outCorrupt.qa.state, 'passed');
+});
+
+test('MONO-1480 R2-2: first risky merge refusal remembers risk for this PR and SHA without creating a run file', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const f = fixture(t); enableQa(f);
+
+  // 1. First merge with risk:'risky' is blocked by QA and leaves no run file (MONO-520).
+  const first = await f.call('merge', { risk: 'risky' });
+  assert.equal(first.state, 'blocked');
+  assert.equal(first.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+  assert.equal(f.read().merged, false);
+
+  // 2. Retry without risk still blocks and does not merge.
+  const retryNoRisk = await f.call('merge');
+  assert.equal(retryNoRisk.state, 'blocked');
+  assert.equal(retryNoRisk.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+  assert.equal(f.read().merged, false);
+
+  // 3. Retry with lower risk:'tiny' still blocks and does not downgrade saved risk.
+  const retryTiny = await f.call('merge', { risk: 'tiny' });
+  assert.equal(retryTiny.state, 'blocked');
+  assert.equal(retryTiny.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+  assert.equal(f.read().merged, false);
+
+  // 4. Separate PR with truly unknown risk keeps existing no-risk behavior.
+  const fresh = fixture(t); enableQa(fresh);
+  const freshRes = await fresh.call('merge');
+  assert.equal(freshRes.state, 'merged');
+  assert.equal(freshRes.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
+});
+
+test('MONO-1480 R3-2: saved risky refusal applies to issue+SHA across PRs without leaking to other issues or SHAs', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const prCert = (head, pr, issue = 'MONO-423') => `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/${pr}`;
+  const f = fixture(t); enableQa(f);
+
+  // 1. PR #1 risky refusal -> blocked, no run file.
+  const r1 = await f.call('merge', { risk: 'risky', certificate: prCert(H, 1) });
+  assert.equal(r1.state, 'blocked');
+  assert.equal(r1.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+
+  // 2. PR #2 on the same issue + SHA risky refusal -> blocked, overwrites gate.json.
+  const r2 = await f.call('merge', { risk: 'risky', certificate: prCert(H, 2) });
+  assert.equal(r2.state, 'blocked');
+  assert.equal(r2.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+
+  // 3. PR #1 retry without risk must still block (not merge).
+  const r3 = await f.call('merge', { certificate: prCert(H, 1) });
+  assert.equal(r3.state, 'blocked');
+  assert.equal(r3.qa, 'waiting');
+  assert.equal(f.read().merged, false);
+
+  // 4. Another SHA of the same issue does not inherit the saved risk -> no-risk merges.
+  f.mutate(s => {
+    s.head = F;
+    s.checks[0].checkSuite.commit.oid = F;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+  });
+  const otherSha = await f.call('merge', { head: F, certificate: prCert(F, 1) });
+  assert.equal(otherSha.state, 'merged');
+  assert.equal(otherSha.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
+
+  // 5. Another issue on the same SHA H does not inherit the saved risk -> no-risk merges.
+  const f2 = fixture(t); enableQa(f2);
+  fs.cpSync(path.join(f.root, 'qa', 'MONO-423', H), path.join(f2.root, 'qa', 'MONO-423', H), { recursive: true });
+  const otherIssue = await f2.call('merge', { issue: 'MONO-424', certificate: prCert(H, 1, 'MONO-424') });
+  assert.equal(otherIssue.state, 'merged');
+  assert.equal(otherIssue.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
+});
