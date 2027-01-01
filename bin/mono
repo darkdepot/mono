@@ -10,7 +10,7 @@ fail() { printf 'mono: %s\n' "$1" >&2; exit 1; }
 
 release_lock() {
   [ -n "$active_lock" ] || return 0
-  rm -f -- "$active_lock/pid" "$active_lock/.pid.$$" 2>/dev/null || :
+  rm -f -- "$active_lock/pid" "$active_lock/.pid.$$" "$active_lock"/sums.tmp.* "$active_lock"/bin.tmp.* 2>/dev/null || :
   rmdir -- "$active_lock" 2>/dev/null || :
   active_lock=""
 }
@@ -241,7 +241,7 @@ if [ "${MONO_RELEASE_ONLY:-0}" != "1" ] && [ -f "$pack_root/native/workspace.blo
     mkdir -p -- "$dev_dir" || fail "cannot create dev cache directory: $dev_dir"
     acquire_lock "$dev_dir/.lock" 1800
     [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
-    tmp_bin="$(mktemp "$dev_dir/.mono.tmp.XXXXXX")" || fail "cannot create temporary file in $dev_dir"
+    tmp_bin="$(mktemp "$active_lock/bin.tmp.XXXXXX")" || fail "cannot create temporary file in $dev_dir"
     (cd "$pack_root/native" && exec "$blood_bin" build --release --opt 3 -o "$tmp_bin" mono_cli.main >&2) &
     child_pid=$!; if wait "$child_pid"; then build_rc=0; else build_rc=$?; fi; child_pid=""
     [ "$build_rc" -eq 0 ] || fail "local blood build failed (exit $build_rc)"
@@ -274,14 +274,14 @@ acquire_lock "$release_dir/.mono-$platform.lock" 1800
 [ -f "$release_bin" ] && [ -x "$release_bin" ] && [ -s "$release_bin" ] && exec_target "$release_bin" "$@"
 
 asset_name="mono-$version-$platform"
-tmp_sums="$(mktemp "$release_dir/.SHA256SUMS.tmp.XXXXXX")" || fail "cannot create temporary sums file"
+tmp_sums="$(mktemp "$active_lock/sums.tmp.XXXXXX")" || fail "cannot create temporary sums file"
 download_file "$base_url/v$version/SHA256SUMS.txt" "$tmp_sums" "$strict_https" || fail "failed to download SHA256SUMS.txt"
 [ -s "$tmp_sums" ] || fail "downloaded SHA256SUMS.txt is empty"
 
 expected_sha="$(extract_expected_sha256 "$tmp_sums" "$asset_name")" || fail "valid SHA-256 entry for $asset_name not found in SHA256SUMS.txt"
 is_sha256 "$expected_sha" || fail "invalid SHA-256 format for $asset_name"
 
-tmp_bin="$(mktemp "$release_dir/.mono-$platform.tmp.XXXXXX")" || fail "cannot create temporary binary file"
+tmp_bin="$(mktemp "$active_lock/bin.tmp.XXXXXX")" || fail "cannot create temporary binary file"
 download_file "$base_url/v$version/$asset_name" "$tmp_bin" "$strict_https" || fail "failed to download $asset_name"
 [ -s "$tmp_bin" ] || fail "downloaded binary is empty: $asset_name"
 
