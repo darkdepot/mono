@@ -159,36 +159,44 @@ export function verifyModelPins(request, base) {
     requireThat(pins.configDigest === configDigest && reviewer, 'model route config fingerprint mismatch');
     const workerRoles = Object.keys(pins.roles).filter(role => WORKER_ROLES.includes(role));
     if (pins.workerTransport !== undefined) requireThat(workerRoles.length === 1, 'model route worker transport requires one worker role');
-    for (const [role, route] of Object.entries(pins.roles)) {
-      const options = { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest };
-      if (pins.workerTransport !== undefined && workerRoles.includes(role)) {
-        const selected = selectWorkerAttempt(config, role, { packRoot: options.packRoot ?? options.skillsRoot,
-          transport, allowPinnedConflict: true });
-        requireThat(selected.role === role && selected.transport.transport === pins.workerTransport, 'model route transport mismatch');
-        requireThat(canonical(route) === canonical(resolveWorkerRole(role, config, pins.workerTransport, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
-        continue;
+    const verifyAll = legacyPins => {
+      for (const [role, route] of Object.entries(pins.roles)) {
+        const options = { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest, legacyPins };
+        if (pins.workerTransport !== undefined && workerRoles.includes(role)) {
+          const selected = selectWorkerAttempt(config, role, { packRoot: options.packRoot ?? options.skillsRoot,
+            transport, allowPinnedConflict: true });
+          requireThat(selected.role === role && selected.transport.transport === pins.workerTransport, 'model route transport mismatch');
+          requireThat(canonical(route) === canonical(resolveWorkerRole(role, config, pins.workerTransport, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
+          continue;
+        }
+        const expected = canonical(route);
+        // Second Voice can be pinned on either host. The legacy envelope does not carry the host.
+        if (role === 'second-voice') {
+          const detail = error => error instanceof Error ? error.message : String(error);
+          const checkHost = host => {
+            try { return { matched: expected === canonical(resolveRole(role, config, { ...options, host, pinnedRoute: route })), error: null }; }
+            catch (error) { return { matched: false, error }; }
+          };
+          const first = checkHost();
+          if (first.matched) continue;
+          const second = checkHost('codex');
+          if (second.matched) continue;
+          if (first.error && second.error)
+            throw new Error(`model route verification failed: ${role} (host claude-code: ${detail(first.error)}; host codex: ${detail(second.error)})`, { cause: first.error });
+          if (first.error)
+            throw new Error(`model route fingerprint mismatch: ${role} (host claude-code: ${detail(first.error)})`, { cause: first.error });
+          if (second.error)
+            throw new Error(`model route fingerprint mismatch: ${role} (host codex: ${detail(second.error)})`, { cause: second.error });
+          requireThat(false, `model route fingerprint mismatch: ${role}`);
+        }
+        requireThat(expected === canonical(resolveRole(role, config, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
       }
-      const expected = canonical(route);
-      // Second Voice can be pinned on either host. The legacy envelope does not carry the host.
-      if (role === 'second-voice') {
-        const detail = error => error instanceof Error ? error.message : String(error);
-        const checkHost = host => {
-          try { return { matched: expected === canonical(resolveRole(role, config, { ...options, host })), error: null }; }
-          catch (error) { return { matched: false, error }; }
-        };
-        const first = checkHost();
-        if (first.matched) continue;
-        const second = checkHost('codex');
-        if (second.matched) continue;
-        if (first.error && second.error)
-          throw new Error(`model route verification failed: ${role} (host claude-code: ${detail(first.error)}; host codex: ${detail(second.error)})`, { cause: first.error });
-        if (first.error)
-          throw new Error(`model route fingerprint mismatch: ${role} (host claude-code: ${detail(first.error)})`, { cause: first.error });
-        if (second.error)
-          throw new Error(`model route fingerprint mismatch: ${role} (host codex: ${detail(second.error)})`, { cause: second.error });
-        requireThat(false, `model route fingerprint mismatch: ${role}`);
-      }
-      requireThat(expected === canonical(resolveRole(role, config, options)), `model route fingerprint mismatch: ${role}`);
+    };
+    try {
+      verifyAll(false);
+    } catch (error) {
+      if (!Object.values(pins.roles).some(route => route?.engine === 'antigravity')) throw error;
+      try { verifyAll(true); } catch { throw error; }
     }
   } else requireThat(config.models === undefined, 'modelRoutes launch pins required for product model overrides');
   requireThat(['tiny', 'standard', 'deep', 'risky'].includes(request.risk) && (!request.critical || request.risk === 'risky'), 'unresolved final risk route');
@@ -2429,8 +2437,13 @@ async function verifyPreflightBound(request, pins, live, allowPending, io = {}) 
           ? dropGreenCiRemarks(request.prRemarks, greenCiChecks, head)
           : hasOpenCi(null, request.prRemarks) ? dropGreenCiRemarks(request.prRemarks, loadHeadChecks(), head) : request.prRemarks)
         : undefined;
+      const attemptPackRoot = request.packRoot ?? request.skillsRoot;
+      const attemptConfig = attemptModelConfig(repo, request.modelRoutes?.base ?? base, {
+        choices: request.modelRoutes?.choices === true, personalRoles: request.modelRoutes?.personalRoles, packRoot: attemptPackRoot,
+      });
       const record = await (io.runReviewRound ?? runReviewRound)({ root: request.root, worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
-        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true, personalRoles: request.modelRoutes?.personalRoles }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
+        config: attemptConfig.config, ...(request.modelRoutes?.configDigest ? { configDigest: request.modelRoutes.configDigest } : {}), ...(attemptPackRoot ? { rolesPackRoot: attemptPackRoot } : {}),
+        packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, roundNumber,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(reviewPriorRecord ? { stageRecord: reviewPriorRecord } : {}),
         ...(roundRemarks?.length ? { remarks: roundRemarks } : {}), ...(checkBotRemarks ? { checkBotRemarks: true } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore, sessionStore, ...(signal ? { signal } : {}) });

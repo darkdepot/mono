@@ -210,8 +210,9 @@ export function agentRoute({ role, host, file, profile }, settings) {
     const model = config?.models?.roles?.[role]?.model ?? 'модель не разрешена';
     reject(role, { model }, error.message);
   }
-  const named = namedModelEffort(route, config.models?.roles?.[role]?.effort);
-  return named ? { ...route, effort: named } : route;
+  const mismatch = modelMismatch(role, route);
+  if (mismatch) throw new Error(redactError(mismatch));
+  return route;
 }
 
 const reject = (role, route, reason) => { throw new Error(redactError(`${role} (${route.model}): ${reason}`)); };

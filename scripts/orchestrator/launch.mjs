@@ -267,7 +267,7 @@ export function resolveWorkerPins(request) {
   // Read-only validation of an existing attempt must reproduce its recorded route.
   return workerPins(request, selectedTransport(request, Boolean(request.modelRoutes)), request.modelRoutes?.roles);
 }
-function workerPins(request, { transport, role }, pinnedRoles) {
+function workerPins(request, { transport, role }, pinnedRoles = request.modelRoutes?.roles) {
   // A dispatch prepared before the review roles were pinned keeps its legacy reviewer pin.
   const legacyReviewer = Object.hasOwn(request.modelRoutes?.roles ?? {}, 'autoreview');
   // A dispatch prepared before the choices file joined the pins keeps the main-file rule it was prepared with.
@@ -275,7 +275,7 @@ function workerPins(request, { transport, role }, pinnedRoles) {
   const workerTransport = request.modelRoutes ? request.modelRoutes.workerTransport : transport.transport;
   if (workerTransport !== undefined && workerTransport !== transport.transport) throw new Error('dispatch model route transport mismatch');
   const modelRoutes = resolveModelRoutes(request.worktree, request.base, role, {
-    packRoot: request.packRoot, legacyReviewer, choices, workerTransport, personalRoles: personalRoles(request), pinnedRoute: pinnedRoles?.[role],
+    packRoot: request.packRoot, legacyReviewer, choices, workerTransport, personalRoles: personalRoles(request), pinnedRoles,
   });
   const route = modelRoutes.roles[role];
   if (!request.modelRoutes) for (const [name, chosen] of Object.entries(modelRoutes.roles)) {

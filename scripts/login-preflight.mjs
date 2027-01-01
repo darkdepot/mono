@@ -3,6 +3,7 @@
 // Mono passes the configured model identifier to the host and lets the host surface login/model errors directly.
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import { SHORT_CLAUDE_MODEL } from './runtime.mjs';
 
 const HOST_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
 const PROBE_ARGS = {
@@ -64,9 +65,10 @@ export function probeLoginStatus(engine, source, { timeoutMs = PROBE_TIMEOUT_MS 
 export function modelMismatch(role, route) {
   if (!['claude', 'codex', 'antigravity'].includes(route?.engine)) return null;
   const engine = route.engine, model = String(route.model ?? ''), name = HOST_NAMES[engine];
+  const shortClaude = SHORT_CLAUDE_MODEL.test(model) || /^(opus|sonnet|haiku)/u.test(model);
   if ((engine === 'claude' && (/^gpt-/u.test(model) || /^gemini-/u.test(model))) ||
-      (engine === 'codex' && (/^(claude-|opus|sonnet|haiku)/u.test(model) || /^gemini-/u.test(model))) ||
-      (engine === 'antigravity' && (/^gpt-/u.test(model) || /^(opus|sonnet|haiku)/u.test(model)))) {
+      (engine === 'codex' && (/^claude-/u.test(model) || shortClaude || /^gemini-/u.test(model))) ||
+      (engine === 'antigravity' && (/^gpt-/u.test(model) || shortClaude))) {
     return `${role} (${model}): модель другой семьи, выбран ${name}`;
   }
   return null;

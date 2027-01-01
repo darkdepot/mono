@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runReviewRound, resolveReviewRoles, roleInvocation } from './code-review.mjs';
 import { reviewSessionStore } from './review-rounds.mjs';
@@ -191,4 +191,99 @@ test('MONO-1449: roleInvocation omits --model for gpt-latest and gemini-latest a
   assert.doesNotThrow(() => resolveReviewRoles({}, packRoot, latestPinned));
   assert.equal(modelFamily(latestPinned['code-review'], packRoot), 'antigravity');
   assert.equal(modelFamily(latestPinned['code-review-checker'], packRoot), 'gpt');
+});
+
+test('MONO-1467: Antigravity review honors embedded effort in model name without separate effort and lets explicit effort win', t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-fused-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const invoke = route => roleInvocation('code-review', route, { scratch, worktree: scratch, schemaFile: 'schema.json' }).args;
+  const val = (args, flag) => args[args.indexOf(flag) + 1];
+  const claudeLow = `${CLAUDE_PIN}-low`;
+
+  for (const [override, expectedEffort] of [
+    [{ model: 'gemini-4-neon-low' }, 'low'],
+    [{ engine: 'antigravity', model: claudeLow }, 'low'],
+    [{ model: 'gemini-4-neon-low', effort: 'high' }, 'high'],
+    [{ engine: 'antigravity', model: claudeLow, effort: 'high' }, 'high'],
+  ]) {
+    const resolved = resolveReviewRoles({ models: { roles: { 'code-review': override } } }, packRoot)['code-review'];
+    assert.equal(resolved.effort, expectedEffort, JSON.stringify(override));
+    const args = invoke(resolved);
+    assert.equal(val(args, '--model'), override.model);
+    assert.equal(val(args, '--effort'), expectedEffort);
+  }
+});
+
+test('MONO-1467 r1/r2: runReviewRound accepts only fingerprint-verified legacy short Claude reviewer pins and rejects unverified or manual tampered routes', async t => {
+  const f = fixture(t, []), head = f.commit(2);
+  const native = id => ({ id, endpoint: null });
+  const pinRoute = (route, configDigest) => ({ ...route, fingerprint: digest({ route, configDigest }) });
+  for (const [revRole, shortModel] of [['code-review', 'opus'], ['code-review-checker', 'fable']]) {
+    const cfg = { models: { roles: { [revRole]: { engine: 'antigravity', model: shortModel } } } };
+    const cfgDigest = digest(cfg);
+    assert.throws(
+      () => resolveReviewRoles(cfg, packRoot),
+      new RegExp(`${revRole} \\(${shortModel}\\): модель другой семьи, выбран Antigravity`),
+    );
+    const bareRoles = {
+      'code-review': revRole === 'code-review'
+        ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: native('google'), credentialEnv: null }
+        : { engine: 'claude', model: 'opus', effort: 'high', provider: native('anthropic'), credentialEnv: null },
+      'code-review-checker': revRole === 'code-review-checker'
+        ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: native('google'), credentialEnv: null }
+        : { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: native('openai'), credentialEnv: null },
+    };
+    const pinnedRoles = Object.fromEntries(Object.entries(bareRoles).map(([r, route]) => [r, pinRoute(route, cfgDigest)]));
+
+    // Genuine legacy pins with matching config + configDigest pass runReviewRound.
+    const verified = await runReviewRound(
+      { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', packRoot, config: cfg, configDigest: cfgDigest, roles: pinnedRoles },
+      { runRole: async () => ({ response: answer([]) }) },
+    );
+    assert.equal(verified.outcome, 'clean', `${revRole}=${shortModel}: ${JSON.stringify(verified.failures)}`);
+
+    // Unfingerprinted objects or tampered models with an old fingerprint are rejected (not-reviewed).
+    const unpinned = await runReviewRound(
+      { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', packRoot, config: cfg, configDigest: cfgDigest, roles: bareRoles },
+      { runRole: async () => ({ response: answer([]) }) },
+    );
+    assert.equal(unpinned.outcome, 'not-reviewed', `${revRole}=${shortModel}: bare roles without fingerprints must fail`);
+
+    const tampered = {
+      ...pinnedRoles,
+      [revRole]: { ...pinnedRoles[revRole], model: shortModel === 'opus' ? 'sonnet' : 'opus' },
+    };
+    const tamperedRound = await runReviewRound(
+      { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', packRoot, config: cfg, configDigest: cfgDigest, roles: tampered },
+      { runRole: async () => ({ response: answer([]) }) },
+    );
+    assert.equal(tamperedRound.outcome, 'not-reviewed', `${revRole}=${shortModel}: tampered model with old fingerprint must fail`);
+  }
+
+  // Manual CLI `code-review.mjs --request` rejects both unprinted and old-fingerprinted tampered/short-Claude routes.
+  const cfg = { models: { roles: { 'code-review': { engine: 'antigravity', model: 'opus' } } } };
+  const cfgDigest = digest(cfg);
+  const bareManual = {
+    'code-review': { engine: 'antigravity', model: 'opus', effort: 'high', provider: native('google'), credentialEnv: null },
+    'code-review-checker': { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: native('openai'), credentialEnv: null },
+  };
+  const oldFingerprintedTampered = {
+    'code-review': { ...pinRoute(bareManual['code-review'], cfgDigest), model: 'sonnet' },
+    'code-review-checker': pinRoute(bareManual['code-review-checker'], cfgDigest),
+  };
+  const manualCases = [
+    ['manual without fingerprints', { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', config: cfg, roles: bareManual }],
+    ['manual tampered model with old fingerprint', { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', config: cfg, configDigest: cfgDigest, roles: oldFingerprintedTampered }],
+    ['manual old fingerprint without trusted configDigest', {
+      worktree: f.worktree, head, base: f.base, contract, risk: 'risky', config: cfg,
+      roles: Object.fromEntries(Object.entries(bareManual).map(([r, route]) => [r, pinRoute(route, cfgDigest)])),
+    }],
+  ];
+  for (const [label, payload] of manualCases) {
+    const reqFile = path.join(path.dirname(f.worktree), `${label.replace(/\s+/g, '-')}.json`);
+    fs.writeFileSync(reqFile, JSON.stringify(payload));
+    const res = spawnSync(process.execPath, [path.join(packRoot, 'scripts/code-review.mjs'), '--request', reqFile, '--json'], { encoding: 'utf8' });
+    assert.equal(res.status, 2, `${label}: expected exit 2, got ${res.status} (${res.stderr})`);
+    assert.equal(JSON.parse(res.stdout).outcome, 'not-reviewed', label);
+  }
 });
