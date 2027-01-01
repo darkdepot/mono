@@ -1327,13 +1327,24 @@ test('MONO-1469: link angle brackets pass freshness without changing fingerprint
     assert.equal(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]).status, 1, label);
   }
 
-  // Review round 1: only simple real links `[label](<dest>)` unwrap; trailing text, titles, bare `](...)`, and 4-space code stay stale.
+  // Review rounds 1-2: narrow rule accepts simple http(s) links in prose/lists/bold/parens/punctuation,
+  // and keeps nested links inside URLs, escaped brackets, titles, bare `](...)`, and indented code stale.
   for (const [label, origLine, mutatedLine, expectedCode] of [
+    ['simple-in-paragraph-dot', 'См. [документ](https://a.test/a).', 'См. [документ](<https://a.test/a>).', 'pass'],
+    ['simple-in-list', '* [пункт](https://a.test/a)', '* [пункт](<https://a.test/a>)', 'pass'],
+    ['simple-bold', '**[жирный](https://a.test/a)**', '**[жирный](<https://a.test/a>)**', 'pass'],
+    ['simple-in-parens', 'Смотри ([скобки](https://a.test/a)).', 'Смотри ([скобки](<https://a.test/a>)).', 'pass'],
+    ['simple-http', 'Адрес [http](http://a.test/a).', 'Адрес [http](<http://a.test/a>).', 'pass'],
     ['simple-with-trailing', '[x](https://a.test/a) (v2)', '[x](<https://a.test/a>) (v2)', 'pass'],
     ['trailing-swallowed', '[x](https://a.test/a) (v2)', '[x](<https://a.test/a) (v2>)', 'stale'],
     ['link-title-swallowed', '[x](https://a.test/a "help")', '[x](<https://a.test/a "help">)', 'stale'],
     ['bare-closing-bracket', 'literal ](foo)', 'literal ](<foo>)', 'stale'],
     ['indented-4-space-code', '    [x](https://a.test/a)', '    [x](<https://a.test/a>)', 'stale'],
+    ['blockquote-4-space-code', '>     [x](https://a.test/a)', '>     [x](<https://a.test/a>)', 'stale'],
+    ['nested-in-angled-url', '[doc](<https://a.test/path/[x](v2)>)', '[doc](<https://a.test/path/[x](<v2>)>)', 'stale'],
+    ['nested-in-bare-url', '[doc](https://a.test/path/[x](v2))', '[doc](https://a.test/path/[x](<v2>))', 'stale'],
+    ['nested-http-in-url', '[doc](<https://a.test/path/[x](https://b.test)>)', '[doc](<https://a.test/path/[x](<https://b.test>)>)', 'stale'],
+    ['escaped-brackets-to-link', '\\[x\\](https://a.test/a)', '[x](<https://a.test/a>)', 'stale'],
   ]) {
     const mk = line => `## Что\n\n${line}\n\n## Зачем\n\nПричина.\n\n## Образ результата\n\nИтог.\n`;
     const snap = mk(origLine), fp = ideaFingerprint(snap, 'ru');

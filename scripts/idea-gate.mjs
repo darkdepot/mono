@@ -298,39 +298,74 @@ function resolveCard(attrs, cards) {
 }
 
 const unwrapLinkAngles = value => value.replace(/\]\(<([^<>\n]+)>\)/g, ']($1)');
-const SIMPLE_LINK_DEST = /^[^\s"'<>()]+$/;
+const SIMPLE_HTTP_URL = /^https?:\/\/[^\s"'<>()[\]\\]+$/;
+const LINK_SUFFIX_CHAR = /^[ \t.,;:!?)"'»”’*_–—\-|]/u;
+const isIndentedCodeLine = raw => /^(?: {4,}|\t)/.test(raw.replace(/^(?: {0,3}> ?)+/, ''));
 
-// Unwrap Linear's `[label](<url>)` only for real links with a simple destination.
-function unwrapIdeaLinkAngles(parts) {
+function validLinkPrefix(parts, i) {
+  let k = i - 1;
+  while (k >= 0 && !parts[k].literal && !parts[k].escaped && (parts[k].text === '' || parts[k].text === '*' || parts[k].text === '_')) k--;
+  if (k < 0) return true;
+  const prev = parts[k];
+  if (prev.literal || prev.escaped) return false;
+  if (/[ \t]$/.test(prev.text) || prev.text === '|' || prev.text === '>') return true;
+  if (prev.text === '(') {
+    let m = k - 1;
+    while (m >= 0 && !parts[m].literal && !parts[m].escaped && parts[m].text === '') m--;
+    if (m < 0) return true;
+    const before = parts[m];
+    return !before.literal && !before.escaped && /[ \t]$/.test(before.text);
+  }
+  return false;
+}
+
+function validLinkSuffix(parts, end) {
+  let n = end + 1;
+  while (n < parts.length && !parts[n].literal && parts[n].text === '') n++;
+  if (n >= parts.length) return true;
+  const next = parts[n];
+  return !next.literal && LINK_SUFFIX_CHAR.test(next.text);
+}
+
+// Canonicalize simple `[label](url)` and `[label](<url>)` identically for freshness only.
+// Emitting `[label](<url>)` keeps escaped `\[label\](url)` distinct from a real link.
+function normalizeIdeaLinks(parts) {
   let out = '', i = 0;
   while (i < parts.length) {
     const part = parts[i];
-    if (part.literal || part.escaped || part.text !== '[') { out += part.text; i++; continue; }
-    let close = -1;
-    for (let j = i + 1; j < parts.length; j++) {
-      if (parts[j].literal || parts[j].escaped) continue;
-      if (parts[j].text === '[') break;
-      if (parts[j].text === ']') { close = j; break; }
-    }
-    const p1 = close > i + 1 ? parts[close + 1] : null;
-    const p2 = close > i + 1 ? parts[close + 2] : null;
-    if (!p1 || !p2 || p1.literal || p2.literal || p1.escaped || p2.escaped || p1.text !== '(' || p2.text !== '<') {
+    if (part.literal || part.escaped || part.text !== '[' || !validLinkPrefix(parts, i)) {
       out += part.text; i++; continue;
     }
-    let dest = '', end = -1;
-    for (let j = close + 3; j < parts.length; j++) {
+    let close = -1;
+    for (let j = i + 1; j < parts.length; j++) {
       const cur = parts[j];
-      if (cur.literal || (cur.escaped && cur.text === '>')) break;
-      if (!cur.escaped && cur.text === '>') {
-        const next = parts[j + 1];
-        if (next && !next.literal && !next.escaped && next.text === ')') end = j + 1;
+      if (!cur.literal && !cur.escaped && cur.text === ']') { close = j; break; }
+      if (cur.escaped || /[\[\]\\]/.test(cur.text)) break;
+    }
+    const openParen = close > i + 1 ? parts[close + 1] : null;
+    if (!openParen || openParen.literal || openParen.escaped || openParen.text !== '(') {
+      out += part.text; i++; continue;
+    }
+    const angled = parts[close + 2] && !parts[close + 2].literal && !parts[close + 2].escaped && parts[close + 2].text === '<';
+    let dest = '', end = -1;
+    for (let j = close + (angled ? 3 : 2); j < parts.length; j++) {
+      const cur = parts[j];
+      if (cur.literal || cur.escaped) break;
+      if (angled) {
+        if (cur.text === '>') {
+          const next = parts[j + 1];
+          if (next && !next.literal && !next.escaped && next.text === ')') end = j + 1;
+          break;
+        }
+      } else if (cur.text === ')') {
+        end = j;
         break;
       }
       dest += cur.text;
     }
-    if (end !== -1 && SIMPLE_LINK_DEST.test(dest)) {
+    if (end !== -1 && SIMPLE_HTTP_URL.test(dest) && validLinkSuffix(parts, end)) {
       for (let j = i; j <= close; j++) out += parts[j].text;
-      out += `(${dest})`;
+      out += `(<${dest}>)`;
       i = end + 1;
       continue;
     }
@@ -400,8 +435,8 @@ function ordinary(text, cards = null, { unwrapLinks = false } = {}) {
       if (last.text) break;
       line.parts.pop();
     }
-    let value = unwrapLinks && !/^(?: {4,}|\t)/.test(raw)
-      ? unwrapIdeaLinkAngles(line.parts)
+    let value = unwrapLinks && !isIndentedCodeLine(raw)
+      ? normalizeIdeaLinks(line.parts)
       : line.parts.map(part => part.text).join('');
     const list = /^(?:[*+-]|\d+[.)])[ \t]+/.test(raw) ||
       (inList && /^(?: {2,}|\t)\S/.test(raw) && !line.parts[0]?.literal);
