@@ -616,3 +616,34 @@ test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses c
     assert.equal(otherLaunch.mode, expectedMode, engine);
   }
 });
+
+test('MONO-1480: qaProfile and qa.mjs open accept personalRoles from orchestrator request without workers.json while honoring legacy attempt records', t => {
+  const f = workspace(t);
+  const file = f.product('direct-qa');
+  const state = path.join(f.dir, 'state');
+  f.profile({ qa: { model: 'gpt-fixture' } });
+
+  // Without workers.json, explicit personalRoles from orchestrator overrides live profile (including empty {}).
+  const explicit = qaProfile({ root: state, issue: 'TEST-10', scope: 'task', personalRoles: { qa: { model: claude(1) } } });
+  assert.equal(agentRoute({ role: 'qa', host, file, profile: explicit }).model, claude(1));
+  const emptyExplicit = qaProfile({ root: state, issue: 'TEST-10', scope: 'task', personalRoles: {} });
+  assert.equal(agentRoute({ role: 'qa', host, file, profile: emptyExplicit }).engine, roleRoute('qa', {}, { host }).engine);
+
+  // Without personalRoles and without workers.json, falls back to live profile.
+  const live = qaProfile({ root: state, issue: 'TEST-10', scope: 'task' });
+  assert.equal(agentRoute({ role: 'qa', host, file, profile: live }).engine, 'codex');
+
+  // Legacy workers.json attempt record still takes precedence as before.
+  f.write(path.join(state, 'workers.json'), { 'TEST-11': { risk: 'standard', modelRoutes: { roles: {}, personalRoles: { qa: { model: claude(1) } } } } });
+  const legacy = qaProfile({ root: state, issue: 'TEST-11', scope: 'task', personalRoles: { qa: { model: 'gpt-fixture' } } });
+  assert.equal(agentRoute({ role: 'qa', host, file, profile: legacy }).model, claude(1));
+
+  // CLI qa.mjs open accepts --personal-roles JSON.
+  const qaHead = 'd'.repeat(40);
+  const passDir = path.join(state, 'qa', 'TEST-10', qaHead);
+  f.write(path.join(passDir, 'task-expected.json'), { kind: 'no-behavior', expectedItems: [] });
+  const opened = JSON.parse(ok(f.node('orchestrator/qa.mjs', 'open', '--root', state, '--issue', 'TEST-10', '--head', qaHead,
+    '--config', file, '--family', 'claude', '--model', claude(1), '--effort', defaults.qa.claude.effort,
+    '--personal-roles', JSON.stringify({ qa: { model: claude(1) } }), '--video-omission-reason', 'Text only')));
+  assert.equal(opened.launch.model, claude(1));
+});

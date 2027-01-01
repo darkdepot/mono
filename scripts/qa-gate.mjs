@@ -26,20 +26,38 @@ export const TESTER_LINES = {
   release: 'тестировщик проверит выпуск целиком',
   'no-risk': 'риск задачи не записан, тестировщик проверит её в выпуске',
 };
+export const RISK_LEVELS = ['tiny', 'standard', 'deep', 'risky'];
 const ORDINARY_RISKS = ['tiny', 'standard', 'deep'];
 
-// MONO-1135: the risk the host recorded at launch, never a worker report. Retire removes the registry entry but keeps
-// the launch pins, so a risky task merged after its worker was retired still waits.
+export function parseRisk(value, label = 'risk') {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string' && RISK_LEVELS.includes(value)) return value;
+  throw new Error(`QA: invalid ${label}: ${value} (expected ${RISK_LEVELS.join(', ')})`);
+}
+export function stricterRisk(...values) {
+  let best = -1;
+  for (const value of values) {
+    const idx = RISK_LEVELS.indexOf(value);
+    if (idx > best) best = idx;
+  }
+  return best >= 0 ? RISK_LEVELS[best] : null;
+}
+
+// MONO-1135, MONO-1480: the risk the host recorded at launch (never a worker report) and/or passed by the
+// orchestrator from the task's «Ревью-гейт». Retire removes the registry entry but keeps the launch pins, so a risky
+// task merged after its worker was retired still waits. When both sources exist and disagree, the stricter wins.
 export function recordedRisk(root, issue) {
   let entry, pins;
   try { entry = read(path.join(root, 'workers.json'))[issue]; } catch { /* the launch pins may still answer */ }
   try { pins = read(entry?.pins?.file ?? lastPinsFile(root, issue)); } catch { /* an entry marked risky still waits */ }
   return { risk: entry?.risk ?? pins?.risk ?? null, release: pins?.release === true, modelRoutes: entry?.modelRoutes ?? pins?.modelRoutes ?? null };
 }
-function taskTesterMode(root, issue) {
-  const { risk, release } = recordedRisk(root, issue);
-  if (release) return 'release';
-  return risk === 'risky' ? 'gate' : ORDINARY_RISKS.includes(risk) ? 'release' : 'no-risk';
+function taskTesterMode(root, issue, { risk, release } = {}) {
+  const requested = parseRisk(risk);
+  const recorded = recordedRisk(root, issue);
+  if (recorded.release || release === true) return 'release';
+  const effective = stricterRisk(requested, recorded.risk);
+  return effective === 'risky' ? 'gate' : ORDINARY_RISKS.includes(effective) ? 'release' : 'no-risk';
 }
 function lastPinsFile(root, issue) {
   const attempts = fs.readdirSync(path.join(root, 'dispatch')).filter(name => name.startsWith(`${issue}-a`))
@@ -52,12 +70,13 @@ function lastPinsFile(root, issue) {
 // `release` (ordinary risk or pack release: checked at release), `no-risk` (no host-recorded risk: checked at release),
 // `on-request` (switched off before merge), `off` (the owner declined QA), `ask` (no recipe and no answer yet) or
 // `setup` (the owner agreed, the agent composes the recipe). A product with a recipe already has the owner's consent.
-export function testerMode(config, { root, issue } = {}) {
+export function testerMode(config, { root, issue, risk, release } = {}) {
+  const parsedRisk = parseRisk(risk);
   const recipe = qaRecipeSource(config);
   if (config.qa?.enabled === false) return 'off';
   if (!qaBeforeMerge(config)) return 'on-request';
   if (!recipe) return config.qa?.enabled === true ? 'setup' : 'ask';
-  return taskTesterMode(root, issue);
+  return taskTesterMode(root, issue, { risk: parsedRisk, release });
 }
 
 // MONO-484: a pass is bound to the effective recipe, not only to its source category.
@@ -169,17 +188,17 @@ export function visualAfterPolish(root, rows, issue, closedNow = []) {
 // MONO-529 (review 3, P1 7): `scopes: true` (Deploy's read of an ungated merge) reads the task and project passes each on
 // its own and returns `scopes` ({ task, project }: state passed, failed, waiting or none, and finished): a scope with no
 // expectations saved or still waiting never hides the finished rows of the other. The aggregate answer stays as without it.
-export function qaDeliveryState({ root, config, issue, head, ship, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false, forceGate = false, legacyPublications }) {
+export function qaDeliveryState({ root, config, issue, head, ship, shipCertificate, risk, release, mode = 'ship', state: snapshot, scopes: each = false, forceGate = false, legacyPublications }) {
   let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
   const scopes = {}, scopeErrors = [];
   try {
     const recipeSource = qaRecipeSource(config);
-    // MONO-532 (R9), MONO-1135: the merge goes on without the tester, with its line: switched off (on request and
-    // before a release), ordinary/release or unrecorded risk (checked at release), declined, not agreed or no recipe yet.
+    // MONO-532 (R9), MONO-1135, MONO-1480: the merge goes on without the tester, with its line: switched off (on request
+    // and before a release), ordinary/release or unrecorded risk (checked at release), declined, not agreed or no recipe yet.
     // The polish closure on main (`main-final`) and `ungatedTester` (`forceGate`) read passes for any risk.
-    const tester = forceGate ? 'gate' : testerMode(config, { root, issue });
+    const tester = forceGate ? 'gate' : testerMode(config, { root, issue, risk, release });
     if (!recipeSource || (tester !== 'gate' && mode === 'ship'))
       return { state: 'not-connected', reason: TESTER_LINES[tester === 'gate' ? 'setup' : tester], ...(tester === 'setup' ? { setup: 'recipe' } : {}) };
     connected = true;

@@ -11,7 +11,17 @@ Canonical repository: [darkdepot/mono](https://github.com/darkdepot/mono).
 
 This handbook is the complete rule reference and owner-rule index. Follow its links for executable instructions, artifact contracts, templates, and runtime commands. Keep it current in the same PR whenever described behavior changes, as required by [Change Discipline](AGENTS.md#change-discipline).
 
-Code review before the PR is a read-only round inside the orchestrator's
+## Прямые видимые сессии Workbench (путь по умолчанию)
+
+Основной путь доставки в Mono — прямые видимые сессии Linear Workbench (без реестра `workers.json`, снимков контекста, сторожа и сборщика):
+
+- Управляющая сессия открывает видимую сессию исполнителя с коротким человеческим заданием (ссылка на задачу в Linear, границы, что вернуть); задачу исполнитель читает в Linear и возвращает PR с зелёными проверками GitHub сообщением.
+- Ревью кода ведёт отдельная видимая сессия на модели другого семейства (лимит прежний: 2 строгих круга + 1 `recheck-only`, остаток одной задачей в Triage); проверку (`mono:qa`) и добровольное второе мнение тоже ведут отдельные видимые сессии. Названия инструментов Workbench живут только в тонком слое `references/places.md` и `references/workbench.md`.
+- Возобновление после сна или обрыва: сообщение той же сессии; если не отвечает — новая сессия в той же ветке. Состояние живёт в Linear, PR и `ledger.md`.
+- Слияние и выкладка идут командой `deploy.mjs merge --request <файл>` с `pr` и `risk` (без `workerAttempt`) после `ship-pr.mjs body`. Риск берётся словом из строки «Риск:» раздела «Ревью-гейт» задачи (при расхождении со старой записью действует более строгий; без риска и старой записи слияние идёт как раньше с явным сообщением, что риск не записан). Личный выбор моделей для QA передаётся через `--personal-roles`, а живой прогон и сверка экранов без старой попытки работают с `--root` и `--issue` (`qa.mjs live-run|screen-items|screen-check`).
+- Старый фоновый путь (реестр, сторож, сборщик и `dispatch.mjs`) помечен как путь для уже начатых работ и остаётся рабочим до завершения переноса продуктов.
+
+Code review before the PR (для уже начатых фоновых работ) is a read-only round inside the orchestrator's
 collection: a reviewer reads the pinned diff of the committed head and one
 receipt is written. By
 default the collection does not verify: the worker runs the full product

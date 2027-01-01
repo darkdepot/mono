@@ -2640,3 +2640,160 @@ test('MONO-1425 gate and publicationPending ignore forged gateEligible and alway
   saved.cert.mode = saved.expected.mode = 'main-final'; saved.cert.gateEligible = true; saved.flush();
   assert.equal(qaDeliveryState({ ...f.input, mode: 'main-final' }).state, 'failed');
 });
+
+test('MONO-1480: risk from orchestrator request gates risky tasks without worker registry, prefers stricter over legacy record, and keeps missing-risk open', t => {
+  const f = fixture(t);
+  const workersFile = path.join(f.root, 'workers.json');
+  fs.rmSync(workersFile, { force: true });
+  const mode = (extra = {}) => testerMode(f.config, { root: f.root, issue: f.issue, ...extra });
+  const gate = (extra = {}) => qaDeliveryState({ ...f.input, ...extra });
+
+  // No workers.json, no dispatch/: risky waits until QA passes.
+  assert.equal(mode({ risk: 'risky' }), 'gate');
+  assert.equal(gate({ risk: 'risky' }).state, 'waiting');
+  f.save('task');
+  f.saveState();
+  // Remove auto-created workers.json if any so registry stays absent.
+  fs.rmSync(workersFile, { force: true });
+  assert.equal(gate({ risk: 'risky' }).state, 'passed');
+
+  // Ordinary risk without registry -> release (no wait).
+  for (const risk of ['tiny', 'standard', 'deep']) {
+    assert.equal(mode({ risk }), 'release', risk);
+    assert.deepEqual(gate({ risk }), { state: 'not-connected', reason: TESTER_LINES.release }, risk);
+  }
+
+  // Risky release task without pins -> release (no wait).
+  assert.equal(mode({ risk: 'risky', release: true }), 'release');
+  assert.deepEqual(gate({ risk: 'risky', release: true }), { state: 'not-connected', reason: TESTER_LINES.release });
+
+  // Missing risk and no legacy record -> explicit no-risk line, no new stop.
+  assert.equal(mode(), 'no-risk');
+  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
+
+  // Conflict between request and legacy workers.json -> stricter wins.
+  f.setRisk(f.issue, 'standard');
+  assert.equal(mode({ risk: 'risky' }), 'gate');
+  f.setRisk(f.issue, 'risky');
+  assert.equal(mode({ risk: 'standard' }), 'gate');
+  f.setRisk(f.issue, 'tiny');
+  assert.equal(mode({ risk: 'deep' }), 'release');
+
+  // Invalid risk is refused cleanly.
+  assert.throws(() => mode({ risk: 'medium' }), /invalid risk/i);
+  assert.equal(gate({ risk: 'medium' }).state, 'failed');
+
+  // CLI qa.mjs prepare without workers.json using --pr and --risk.
+  fs.rmSync(workersFile, { force: true });
+  const configFile = path.join(f.root, 'mono.config.json');
+  fs.writeFileSync(configFile, JSON.stringify(f.config));
+  const runQa = (...args) => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_HOST: 'cli' },
+  });
+  const otherHead = 'c'.repeat(40);
+  const passed = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', f.head, '--pr', '1', '--risk', 'risky');
+  assert.equal(passed.status, 0, passed.stderr);
+  assert.equal(JSON.parse(passed.stdout).state, 'passed');
+  fs.rmSync(path.join(f.root, 'qa/state.json'), { force: true });
+  const blocked = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'risky');
+  assert.notEqual(blocked.status, 0);
+  assert.equal(JSON.parse(blocked.stdout).state, 'waiting');
+  const std = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'standard');
+  assert.equal(std.status, 0, std.stderr);
+  assert.deepEqual(JSON.parse(std.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
+  const rel = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'risky', '--release');
+  assert.equal(rel.status, 0, rel.stderr);
+  assert.deepEqual(JSON.parse(rel.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
+  const missing = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1');
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.deepEqual(JSON.parse(missing.stdout), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
+});
+
+test('MONO-1480: qa.mjs live-run, screen-items and screen-check work without --pins via --root and --issue', t => {
+  const f = fixture(t);
+  const root = fs.realpathSync(f.root);
+  const runQa = (...args) => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_HOST: 'cli' },
+  });
+  const reportUrl = `https://linear.app/darkdepot/issue/${f.issue}/slug#comment-live-1`;
+
+  // Direct live-run without pins.
+  const lr = runQa('live-run', '--root', root, '--issue', f.issue, '--head', f.head, '--outcome', 'passed', '--report', reportUrl);
+  assert.equal(lr.status, 0, lr.stderr);
+  const lrOut = JSON.parse(lr.stdout);
+  assert.equal(lrOut.file, path.join(root, 'qa', f.issue, 'live-run', `${f.head}.json`));
+  assert.equal(JSON.parse(fs.readFileSync(lrOut.file, 'utf8')).outcome, 'passed');
+
+  // Repeat without --replace fails; with --replace and --reason keeps history.
+  assert.notEqual(runQa('live-run', '--root', root, '--issue', f.issue, '--head', f.head, '--outcome', 'failed', '--report', reportUrl, '--reason', 'recheck').status, 0);
+  const lr2 = runQa('live-run', '--root', root, '--issue', f.issue, '--head', f.head, '--outcome', 'failed', '--report', reportUrl, '--reason', 'broken flow', '--replace');
+  assert.equal(lr2.status, 0, lr2.stderr);
+  const savedLr = JSON.parse(fs.readFileSync(lrOut.file, 'utf8'));
+  assert.equal(savedLr.outcome, 'failed');
+  assert.equal(savedLr.history.length, 1);
+
+  // Direct screen-items + screen-check without pins.
+  const proof = path.join(root, 'proof.png');
+  fs.writeFileSync(proof, 'png');
+  const itemsFile = path.join(root, 'items.json');
+  fs.writeFileSync(itemsFile, JSON.stringify({ items: [
+    { id: 'S1', source: 'design', kind: 'action', artboard: 'Home', mode: 'light', expectation: 'Opens menu' },
+  ] }));
+  const si = runQa('screen-items', '--root', root, '--issue', f.issue, '--head', f.head, '--items', itemsFile);
+  assert.equal(si.status, 0, si.stderr);
+  const findingsFile = path.join(root, 'findings.json');
+  fs.writeFileSync(findingsFile, JSON.stringify({ items: [
+    { id: 'S1', outcome: 'passed', evidence: [proof] },
+  ] }));
+  const sc = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', f.head, '--findings', findingsFile, '--report', reportUrl);
+  assert.equal(sc.status, 0, sc.stderr);
+  const scOut = JSON.parse(sc.stdout);
+  assert.equal(scOut.outcome, 'passed');
+  assert.equal(scOut.file, path.join(root, 'qa', f.issue, 'screen-check', `${f.head}.json`));
+
+  // Direct screen-check with --outcome on another head (without items).
+  const head2 = 'e'.repeat(40);
+  const sc2 = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', head2, '--outcome', 'passed', '--report', reportUrl);
+  assert.equal(sc2.status, 0, sc2.stderr);
+  assert.equal(JSON.parse(sc2.stdout).file, path.join(root, 'qa', f.issue, 'screen-check', `${head2}.json`));
+
+  // Direct screen-items + screen-check with approved --design manifest (no pins).
+  const head3 = 'f'.repeat(40);
+  const design = screenDesignFixture(path.join(root, 'approved'), f.issue, { legacy: true });
+  const img1 = '01-settings-default.png';
+  const designItemsFile = path.join(root, 'design-items.json');
+  fs.writeFileSync(designItemsFile, JSON.stringify({
+    files: [img1],
+    items: [{ id: 'D1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'light', expectation: 'Matches mockup', image: img1 }],
+  }));
+  const dsi = runQa('screen-items', '--root', root, '--issue', f.issue, '--head', head3, '--items', designItemsFile, '--design', design.manifest);
+  assert.equal(dsi.status, 0, dsi.stderr);
+  const cap = design.capture(root, head3);
+  const designFindingsFile = path.join(root, 'design-findings.json');
+  fs.writeFileSync(designFindingsFile, JSON.stringify({
+    items: [{ id: 'D1', outcome: 'passed', evidence: [proof] }],
+    comparison: cap,
+  }));
+  const dsc = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', head3, '--findings', designFindingsFile, '--report', reportUrl, '--design', design.manifest);
+  assert.equal(dsc.status, 0, dsc.stderr);
+  const dscOut = JSON.parse(dsc.stdout);
+  assert.equal(dscOut.outcome, 'passed');
+  assert.ok(dscOut.screenComparison);
+
+  // releaseScope accepts risks map from orchestrator without workers.json and merges stricter over legacy records.
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rs-1480-')));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 't@example.test', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 't@example.test' } }).trim();
+  git('init', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '0\n'); git('add', '.'); git('commit', '-m', 'base');
+  const fromSha = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1\n'); git('add', '.'); git('commit', '-m', 'APP-10: direct risky');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '2\n'); git('add', '.'); git('commit', '-m', 'APP-11: direct standard');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '3\n'); git('add', '.'); git('commit', '-m', 'APP-12: legacy risky');
+  const toSha = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(root, 'workers.json'), JSON.stringify({ 'APP-12': { risk: 'risky' } }));
+  const scoped = releaseScope({ root, repo, from: fromSha, to: toSha, risks: { 'APP-10': 'risky', 'APP-11': 'standard', 'APP-12': 'tiny' } });
+  assert.deepEqual(scoped.changes.map(c => [c.issue, c.risk]), [['APP-10', 'risky'], ['APP-12', 'risky'], ['APP-11', 'standard']]);
+});

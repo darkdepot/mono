@@ -6600,3 +6600,59 @@ test('MONO-1418: closed green pass merges with live debt in merge and outcome, n
   assert.match((await deploy.call('merge')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
   assert.match((await deploy.call('outcome')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
 });
+
+test('MONO-1480: deploy merge uses risk from orchestrator request without workers.json, enforces stricter risk, and keeps legacy and missing-risk behavior', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+
+  // 1. Risky task WITHOUT workers.json or dispatch/ blocks merge until QA passes, then merges and closes cleanly.
+  const risky = fixture(t); enableQa(risky);
+  assert.equal(fs.existsSync(path.join(risky.root, 'workers.json')), false);
+  const blocked = await risky.call('merge', { risk: 'risky' });
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.qa, 'waiting');
+  assert.equal(risky.read().merged, false);
+
+  qaGate(risky, 'MONO-423', H, { green: true });
+  const merged = await risky.call('merge', { risk: 'risky' });
+  assert.equal(merged.state, 'merged');
+  assert.equal(merged.tester, undefined);
+  await risky.call('prove');
+  // Even if outcome omits risk, saved run.risk keeps the QA gate consistent.
+  const out = await risky.call('outcome');
+  assert.equal(out.state, 'closed');
+  assert.equal(out.qa.state, 'passed');
+
+  // 2. Ordinary risk without workers.json merges without QA with release line.
+  for (const risk of ['tiny', 'standard', 'deep']) {
+    const f = fixture(t); enableQa(f);
+    const res = await f.call('merge', { risk });
+    assert.equal(res.state, 'merged', risk);
+    assert.equal(res.tester, 'тестировщик проверит выпуск целиком', risk);
+  }
+
+  // 3. Risk omitted without workers.json keeps existing behavior with explicit no-risk line.
+  const noRisk = fixture(t); enableQa(noRisk);
+  const noRiskRes = await noRisk.call('merge');
+  assert.equal(noRiskRes.state, 'merged');
+  assert.equal(noRiskRes.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
+
+  // 4. Conflict between request risk and legacy workers.json -> stricter wins.
+  const conflict1 = fixture(t); enableQa(conflict1);
+  registerRisk(conflict1.root, 'MONO-423', 'standard');
+  assert.equal((await conflict1.call('merge', { risk: 'risky' })).state, 'blocked');
+
+  const conflict2 = fixture(t); enableQa(conflict2);
+  registerRisk(conflict2.root, 'MONO-423', 'risky');
+  assert.equal((await conflict2.call('merge', { risk: 'standard' })).state, 'blocked');
+
+  // 5. Risky pack release (packRelease: true) without pins does not wait for QA.
+  const rel = fixture(t, [{ kind: 'pack' }]); enableQa(rel);
+  const relRes = await rel.call('merge', { risk: 'risky', packRelease: true });
+  assert.equal(relRes.state, 'merged');
+  assert.equal(relRes.tester, 'тестировщик проверит выпуск целиком');
+
+  // 6. Invalid risk fails fast before touching GitHub.
+  const bad = fixture(t); enableQa(bad);
+  await assert.rejects(bad.call('merge', { risk: 'medium' }), /risk must be/);
+  assert.equal(bad.read().calls.length, 0);
+});

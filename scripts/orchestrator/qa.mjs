@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import { readJson, isMain } from '../runtime.mjs';
+import { atomicJson, canonical, digest, readJson, isMain, withLockSync } from '../runtime.mjs';
 import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
-import { recordedRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
+import { parseRisk, stricterRisk, recordedRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
 import { launchProfile } from '../model-profiles.mjs';
-import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mjs';
+import { acceptScreenRemark, acceptedScreenRemarks, addRemarks, polishRemarks, readRemarks, screenRoundStatus } from '../qa-remarks.mjs';
 import { normalizeShipBinding } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
@@ -16,26 +16,73 @@ import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../a
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
-import { compareScreenComposition } from '../qa-screen.mjs';
+import { compareScreenComposition, compareScreens, readScreenDesign, screenCaptureDigest, screenRemarkIssues, selectedScreenFiles } from '../qa-screen.mjs';
 import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
 import { extractIssueKeys } from '../speed-report.mjs';
 import { RECORDINGS, convertQaVideo, recordingBeside, requireVideoTools } from '../qa-video.mjs';
 import { createQaCopy, spawnQaWorkspaceCleanup } from '../qa-workspace.mjs';
-import { withTaskMutex, withStateMutex } from '../qa-mutex.mjs';
+import { withTaskMutex, withTaskMutexes, withStateMutex } from '../qa-mutex.mjs';
 
-// Read-only deploy preparation; the caller supplies the freshly read PR head.
-// MONO-532 (R9): the attempt (issue and head) decides the earlier order, against the host's own records.
-export function prepareQa({ root, config, issue, head, shipReport }) {
-  if (!qaRecipeSource(config)) return qaDeliveryState({ root, config, issue, head });
-  const report = readJson(shipReport);
-  if (report.issue !== issue || report.head !== head) throw new Error('QA: current issue/PR head differs from ship');
-  const ship = normalizeShipBinding(report, { issue, head });
-  return requireQaPassed({ root, config, issue, head, ship });
+const ISSUE_KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;
+const SHA40_RE = /^[a-f0-9]{40}$/u;
+const LINEAR_COMMENT_RE = /^https:\/\/linear\.app\/[^/\s]+\/issue\/([^/#\s]+)(?:\/[^/#\s]+)?#comment-[\w-]+$/u;
+const SCREEN_OUTCOMES = ['passed', 'mismatches'];
+const SCREEN_ITEM_OUTCOMES = ['passed', 'holds', 'blocked', 'remark', 'transient', 'stand-gap'];
+const SCREEN_FINAL = ['passed', 'holds', 'blocked', 'remark', 'stand-gap'];
+const SCREEN_KINDS = ['look', 'action', 'value', 'state'];
+const nonEmpty = value => typeof value === 'string' && value.trim().length > 0;
+const oneLine = value => { if (!nonEmpty(value) || /[\r\n]/u.test(value)) throw new Error('screen check: report must be a single line'); };
+
+function parseJsonObjectFlag(raw, name) {
+  if (raw === undefined) return undefined;
+  const parsed = typeof raw === 'string'
+    ? (raw.trim().startsWith('{') ? JSON.parse(raw) : readJson(raw))
+    : raw;
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`QA: ${name} must be a JSON object or file`);
+  }
+  return parsed;
+}
+function ensureNoSymlinkPath(base, segments) {
+  let cur = base;
+  for (const segment of segments) {
+    cur = path.join(cur, segment);
+    const stat = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) throw new Error(`QA: symlink in path: ${cur}`);
+  }
+  return cur;
+}
+function ensureDirectDir(root, issue, folder) {
+  if (!path.isAbsolute(root ?? '')) throw new Error('QA: absolute --root required');
+  if (!ISSUE_KEY_RE.test(issue ?? '')) throw new Error('QA: valid --issue KEY required');
+  const resolved = path.resolve(root);
+  ensureNoSymlinkPath(resolved, ['qa', issue, folder]);
+  const dir = path.join(resolved, 'qa', issue, folder);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
 }
 
-// MONO-1135: what a release check starts from: every task and every commit without a task since the previous release.
-// A task is risky when any of its attempts was. Risky ones come first, then those whose risk nobody recorded.
-export function releaseScope({ root, repo, from, to }) {
+// Read-only deploy preparation; the caller supplies the freshly read PR head.
+// MONO-532 (R9), MONO-1480: accepts --risk / --pr from the orchestrator's request without requiring workers.json.
+export function prepareQa({ root, config, issue, head, shipReport, pr, repo, risk, release }) {
+  const parsedRisk = parseRisk(risk);
+  if (!qaRecipeSource(config)) return qaDeliveryState({ root, config, issue, head, risk: parsedRisk, release });
+  let ship;
+  if (shipReport) {
+    const report = readJson(shipReport);
+    if (report.issue !== issue || report.head !== head) throw new Error('QA: current issue/PR head differs from ship');
+    ship = normalizeShipBinding(report, { issue, head });
+  } else if (pr !== undefined) {
+    ship = normalizeShipBinding({ issue, head, pr, ...(repo ? { repo } : {}) }, { issue, head });
+  } else {
+    throw new Error('QA: --ship-report or --pr required');
+  }
+  return requireQaPassed({ root, config, issue, head, ship, risk: parsedRisk, release });
+}
+
+// MONO-1135, MONO-1480: what a release check starts from: every task and every commit without a task since the previous release.
+// A task is risky when any of its attempts or the caller's risk map marks it so. Risky ones come first, then unrecorded.
+export function releaseScope({ root, repo, from, to, risks }) {
   const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
   const sha = name => git('rev-parse', '--verify', '--end-of-options', `${name}^{commit}`);
   const base = sha(from), head = sha(to);
@@ -45,17 +92,198 @@ export function releaseScope({ root, repo, from, to }) {
     const commit = line.slice(0, 40), title = line.slice(41), keys = extractIssueKeys(title);
     for (const issue of keys.length ? keys : [null]) {
       const id = issue ?? commit;
-      if (!changes.has(id)) changes.set(id, { issue, risk: issue && highestRisk(root, issue), commits: [] });
+      if (!changes.has(id)) changes.set(id, { issue, risk: issue && highestRisk(root, issue, risks), commits: [] });
       changes.get(id).commits.push({ commit, title });
     }
   }
   const order = change => change.risk === 'risky' ? 0 : change.risk === null ? 1 : 2;
   return { base, head, changes: [...changes.values()].sort((a, b) => order(a) - order(b)) };
 }
-function highestRisk(root, issue) {
+function highestRisk(root, issue, risks) {
+  const requested = parseRisk(risks?.[issue], `risks[${issue}]`);
   const { risk } = recordedRisk(root, issue), dir = path.join(root, 'dispatch');
   const attempts = fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => name.startsWith(`${issue}-a`)) : [];
-  return attempts.some(name => { try { return readJson(path.join(dir, name, 'pins.json')).risk === 'risky'; } catch { return false; } }) ? 'risky' : risk;
+  const recorded = attempts.some(name => { try { return readJson(path.join(dir, name, 'pins.json')).risk === 'risky'; } catch { return false; } }) ? 'risky' : risk;
+  return stricterRisk(requested, recorded);
+}
+
+// MONO-1480: direct-session live-run recorded under qa/<KEY>/live-run/<head>.json without dispatch pins.
+export function recordDirectLiveRun({ root, issue, head, outcome, report, reason, replace }) {
+  if (!SHA40_RE.test(head ?? '')) throw new Error('live-run: head must be a full commit SHA');
+  if (!['passed', 'failed'].includes(outcome)) throw new Error('live-run: outcome must be passed or failed');
+  const dir = ensureDirectDir(root, issue, 'live-run');
+  const reportIssue = LINEAR_COMMENT_RE.exec(report ?? '')?.[1];
+  if (!reportIssue || reportIssue.toUpperCase() !== issue.toUpperCase())
+    throw new Error('live-run: report must link to the Linear issue comment for this task');
+  if ((outcome === 'failed' || replace) && !nonEmpty(reason))
+    throw new Error('live-run: --reason required for failed or --replace');
+  const file = path.join(dir, `${head}.json`);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) throw new Error(`live-run: symlink in result path: ${file}`);
+  return withLockSync(`${file}.lock`, () => {
+    const prior = fs.existsSync(file) ? readJson(file) : null;
+    if (Boolean(prior) !== Boolean(replace)) throw new Error(prior
+      ? 'live-run: result already recorded; use --replace with a reason'
+      : 'live-run: no result on this head to replace');
+    const { history = [], ...previous } = prior ?? {};
+    atomicJson(file, {
+      head, issue, outcome, report, reason: reason?.trim() ?? null, recordedAt: new Date().toISOString(),
+      history: prior ? [...history, previous] : [],
+    });
+    return file;
+  });
+}
+
+function validDirectScreenItems(items) {
+  if (!Array.isArray(items) || !items.length) throw new Error('screen check: the list needs items');
+  const ids = new Set();
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || !nonEmpty(item.id) || ids.has(item.id)) throw new Error('screen check: each item needs a unique id');
+    ids.add(item.id);
+    if (!nonEmpty(item.artboard) || !nonEmpty(item.mode) || !nonEmpty(item.expectation)) throw new Error(`screen check: item ${item.id} needs artboard, mode and expectation`);
+    if (item.source === 'design') { if (!SCREEN_KINDS.includes(item.kind)) throw new Error(`screen check: design item ${item.id} needs kind look, action, value or state`); }
+    else if (item.source !== 'task' || item.kind !== undefined) throw new Error(`screen check: item ${item.id} must be a design item with kind or a task item without kind`);
+  }
+  return items.map(({ id, source, kind, artboard, mode, expectation, image }) => ({
+    id, source, ...(kind ? { kind } : {}), artboard, mode, expectation, ...(image !== undefined ? { image } : {}),
+  }));
+}
+const directItemIdentity = item => digest({ id: item.id, source: item.source, kind: item.kind ?? null, artboard: item.artboard, mode: item.mode, expectation: item.expectation, ...(item.image !== undefined ? { image: item.image } : {}) });
+const directItemsDigest = (items, files) => digest(files === undefined ? items : { items, files });
+
+// MONO-1480: direct-session screen-items and screen-check recorded under qa/<KEY>/screen-check/ without dispatch pins.
+export function recordDirectScreenItems({ root, issue, head, items, design: designPath }) {
+  if (!SHA40_RE.test(head ?? '')) throw new Error('screen check: head must be a full commit SHA');
+  const dir = ensureDirectDir(root, issue, 'screen-check');
+  const raw = readJson(items);
+  const list = validDirectScreenItems(Array.isArray(raw) ? raw : raw?.items);
+  let files = raw?.files;
+  const design = designPath ? readScreenDesign(path.resolve(designPath), issue) : null;
+  if (design) {
+    files = selectedScreenFiles(design, files, { explicit: true });
+    if (list.some(item => item.image !== undefined && !files.includes(item.image)))
+      throw new Error('screen check: item image must name a selected PNG');
+  } else if (files !== undefined) throw new Error('screen check: selected files need --design');
+  const recheck = Array.isArray(raw?.recheck) ? raw.recheck : [];
+  const ids = new Map(list.map(item => [item.id, item]));
+  if (!recheck.every(id => ids.has(id))) throw new Error('screen check: recheck must name items of the list');
+  const file = path.join(dir, `${head}.items.json`);
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`screen check: symlink in path: ${file}`);
+  if (fs.existsSync(path.join(dir, `${head}.json`))) throw new Error('screen check: this head already has a result; its list is fixed');
+  atomicJson(file, {
+    head, issue, items: list, ...(files ? { files } : {}), digest: directItemsDigest(list, files),
+    recheck: [...new Set(recheck)], savedAt: new Date().toISOString(),
+  });
+  return file;
+}
+
+export function recordDirectScreenCheck({ root, issue, head, outcome, findings, report, design: designPath }) {
+  if (!SHA40_RE.test(head ?? '')) throw new Error('screen check: head must be a full commit SHA');
+  oneLine(report);
+  const dir = ensureDirectDir(root, issue, 'screen-check');
+  const resolvedRoot = path.resolve(root);
+  const file = path.join(dir, `${head}.json`);
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`screen check: symlink in path: ${file}`);
+  const design = designPath ? readScreenDesign(path.resolve(designPath), issue) : null;
+  if (findings === undefined) {
+    if (!SCREEN_OUTCOMES.includes(outcome)) throw new Error(`screen check: outcome must be ${SCREEN_OUTCOMES.join(' or ')}`);
+    if (fs.existsSync(path.join(dir, `${head}.items.json`))) throw new Error('screen check: this head has a saved list of screen items; record the check with --findings');
+    if (design) throw new Error('screen check: approved design requires --findings with a screen comparison');
+    atomicJson(file, { head, issue, outcome, report, recordedAt: new Date().toISOString() });
+    return file;
+  }
+  const runWrite = () => {
+    const itemsPath = path.join(dir, `${head}.items.json`);
+    if (!fs.existsSync(itemsPath)) throw new Error('screen check: no saved list of screen items for this head; save it with screen-items, or use --outcome');
+    const list = readJson(itemsPath);
+    const byId = new Map(list.items.map(item => [item.id, item]));
+    const parsedFindings = readJson(findings);
+    const entries = Array.isArray(parsedFindings) ? parsedFindings : parsedFindings?.items;
+    if (!Array.isArray(entries)) throw new Error('screen check: findings need an items list');
+    const seen = new Set();
+    for (const entry of entries) {
+      const item = byId.get(entry?.id);
+      if (!item) throw new Error(`screen check: finding ${entry?.id} is not on the saved list`);
+      if (seen.has(entry.id)) throw new Error(`screen check: finding ${entry.id} is given twice`);
+      seen.add(entry.id);
+      if (!SCREEN_ITEM_OUTCOMES.includes(entry.outcome)) throw new Error(`screen check: finding ${entry.id} needs outcome ${SCREEN_ITEM_OUTCOMES.join(', ')}`);
+      if (entry.outcome === 'remark' && item.kind !== 'look') throw new Error(`screen check: ${entry.id} is not a look item; a difference there holds`);
+      if (design && entry.outcome === 'remark') throw new Error('screen check: put look findings in the screen comparison with visible or a named noise kind');
+      if (!design && entry.outcome === 'holds' && item.kind === 'look') throw new Error(`screen check: look item ${entry.id} never holds; it is a remark`);
+      if (entry.outcome === 'stand-gap' && !['look', 'state'].includes(item.kind)) throw new Error(`screen check: stand-gap only on a look or state item (${entry.id})`);
+      const evidence = entry.evidence ?? [];
+      if (!Array.isArray(evidence) || !evidence.every(f => nonEmpty(f) && path.isAbsolute(f) && fs.statSync(f, { throwIfNoEntry: false })?.isFile()))
+        throw new Error(`screen check: finding ${entry.id} evidence must be existing absolute files`);
+      if (['passed', 'holds', 'remark', 'stand-gap'].includes(entry.outcome) && !evidence.length) throw new Error(`screen check: ${entry.outcome} ${entry.id} needs evidence`);
+      if (['holds', 'remark'].includes(entry.outcome) && !nonEmpty(entry.actual)) throw new Error(`screen check: ${entry.outcome} ${entry.id} needs what was seen (actual)`);
+      if (['blocked', 'transient', 'stand-gap'].includes(entry.outcome) && !nonEmpty(entry.reason)) throw new Error(`screen check: ${entry.outcome} ${entry.id} needs a reason`);
+    }
+    const now = new Date().toISOString();
+    const same = fs.existsSync(file) ? readJson(file) : null;
+    if (same && (!Array.isArray(same.results) || same.items !== list.digest)) throw new Error('screen check: this head already has a result of another list');
+    const results = new Map((same?.results ?? []).map(row => [row.id, row]));
+    for (const entry of entries) if (SCREEN_FINAL.includes(results.get(entry.id)?.outcome))
+      throw new Error(`screen check: ${entry.id} already has a result on this head; a check of the same head covers only items without one`);
+    const fresh = [];
+    for (const entry of entries) {
+      const item = byId.get(entry.id);
+      const result = { id: item.id, source: item.source, ...(item.kind ? { kind: item.kind } : {}), artboard: item.artboard, mode: item.mode,
+        expectation: item.expectation, identity: directItemIdentity(item), outcome: entry.outcome, ...(entry.actual ? { actual: entry.actual } : {}),
+        ...(entry.reason ? { reason: entry.reason } : {}), evidence: entry.evidence ?? [], head, checkedAt: now };
+      results.set(item.id, result); fresh.push(result);
+    }
+    const ordered = list.items.map(item => results.get(item.id)).filter(Boolean);
+    if (!design && parsedFindings.comparison !== undefined) throw new Error('screen check: comparison has no approved design');
+    if (same?.comparison && parsedFindings.comparison && canonical(same.comparison) !== canonical(parsedFindings.comparison))
+      throw new Error('screen check: the comparison is already recorded on this head');
+    const comparisonInput = same?.comparison ?? parsedFindings.comparison;
+    const accepted = design && comparisonInput ? screenRemarkIssues(design).flatMap(key => acceptedScreenRemarks(resolvedRoot, key).map(row => key !== issue ? { ...row, issue: key } : row)) : [];
+    let comparison;
+    if (design) {
+      if (comparisonInput) {
+        const selected = selectedScreenFiles(design, list.files, { explicit: true });
+        const gaps = new Set(ordered.filter(row => row.outcome === 'stand-gap' && nonEmpty(row.reason) && row.evidence?.length > 0).map(row => row.id));
+        comparison = compareScreens(design, comparisonInput, {
+          head, files: selected, standGaps: list.items.filter(row => ['look', 'state'].includes(row.kind) && gaps.has(row.id)),
+          accepted, evidenceRoot: path.join(resolvedRoot, 'qa', issue, head),
+        });
+      } else comparison = null;
+    }
+    const captureDigest = comparison ? screenCaptureDigest(comparison) : null;
+    if (same?.comparison && same.captureDigest !== captureDigest) throw new Error('screen check: the recorded screen evidence changed');
+    const byResult = new Map(ordered.map(row => [row.id, row]));
+    const unfinished = list.items.filter(item => !SCREEN_FINAL.includes(byResult.get(item.id)?.outcome)).map(item => item.id);
+    const holding = list.items.filter(item => {
+      const row = byResult.get(item.id);
+      if (row?.outcome !== 'holds') return row?.outcome === 'blocked';
+      return item.kind !== 'look' || !comparison?.accepted.some(acc =>
+        (item.image ?? (list.files?.length === 1 ? list.files[0] : undefined)) === acc.image
+        && acc.sources.some(src => src.description === row.actual));
+    }).map(item => item.id);
+    const blocked = holding.length > 0 || comparison?.holding.length > 0;
+    const verdict = blocked ? 'mismatches' : unfinished.length || comparison === null ? 'continue' : 'passed';
+    const missingModes = [...new Set(list.items.map(item => `${item.artboard} ${item.mode}`))]
+      .filter(pair => !ordered.some(row => `${row.artboard} ${row.mode}` === pair && SCREEN_FINAL.includes(row.outcome)));
+    const decisions = comparison ? screenRoundStatus(resolvedRoot, issue, head, comparison, { record: true, accepted }) : [];
+    const added = addRemarks(resolvedRoot, issue, head, fresh.filter(row => row.outcome === 'remark').map(row => ({
+      id: `SC-${row.id}`, source: 'screen-check', item: row.id, artboard: row.artboard, mode: row.mode, kind: row.kind,
+      expected: row.expectation, actual: row.actual, evidence: row.evidence,
+    })), now);
+    atomicJson(file, {
+      head, issue, outcome: verdict, report, items: list.digest, results: ordered, unfinished, holding, missingModes,
+      ...(comparisonInput ? { comparison: comparisonInput, captureDigest } : {}),
+      checks: [...(same?.checks ?? []), { recordedAt: now, report, findings: entries.length }], recordedAt: now,
+    });
+    return {
+      file, outcome: verdict, unfinished, holding, missingModes, remarks: added,
+      ...(comparison ? {
+        screenComparison: comparison,
+        screenDecisions: decisions,
+        ...(comparison.unmatchedAccepted?.length ? { unmatchedAccepted: comparison.unmatchedAccepted } : {}),
+      } : {}),
+    };
+  };
+  return design ? withTaskMutexes(resolvedRoot, screenRemarkIssues(design), runWrite) : runWrite();
 }
 
 function launchPins(pins) {
@@ -149,17 +377,26 @@ function progress(action, args, resumeLaunch) {
   throw new Error('progress: action must be start, step, pause or settle');
 }
 
-// MONO-822: the personal profile of one QA launch, read once. A task's attempt answers with its own record, an empty one
-// included; a check without an attempt or of a whole project takes the live profile.
-export function qaProfile({ root, issue, scope }) {
+// MONO-822, MONO-1480: the personal profile of one QA launch, read once. A legacy attempt answers with its own record,
+// an empty one included; without a legacy attempt, explicit personalRoles from the orchestrator's request take effect,
+// otherwise the live profile applies.
+export function qaProfile({ root, issue, scope, personalRoles }) {
   const routes = scope === 'task' ? recordedRisk(root, issue).modelRoutes : null;
-  return routes ? { roles: routes.personalRoles ?? {} } : launchProfile();
+  if (routes) return { roles: routes.personalRoles ?? {} };
+  if (personalRoles !== undefined) {
+    if (personalRoles !== null && (typeof personalRoles !== 'object' || Array.isArray(personalRoles))) {
+      throw new Error('QA: personalRoles must be an object');
+    }
+    return { roles: personalRoles ?? {} };
+  }
+  return launchProfile();
 }
 
 async function launchClaudeQa(identity, args, checkExpected, budget) {
   const name = args.name ?? 'mono:qa';
   const isWorkbench = Boolean(checkExpected) || wbName(name);
-  const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config, profile: qaProfile(identity),
+  const personalRoles = parseJsonObjectFlag(args['personal-roles'], '--personal-roles');
+  const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config, profile: qaProfile({ ...identity, personalRoles }),
     expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
     definition: args.definition, name, 'session-started': args['session-started'] }, {}, budget);
   if (route.mode !== 'claude-agent') {
@@ -198,16 +435,16 @@ function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
 export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
     const [command, ...argv] = argvInput;
-    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, ['live-run', 'open', 'launch-claude', 'launch-gpt', 'publish'].includes(command) ? ['replace'] : []);
+    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, ['live-run', 'open', 'launch-claude', 'launch-gpt', 'publish'].includes(command) ? ['replace'] : command === 'prepare' ? ['release'] : []);
     const budget = processBudget();
     // release-scope only reads git and the host's own records.
     const workbench = command !== 'release-scope' && (wbName(args.name) || Boolean(args.session) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench');
     const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command, budget) : undefined;
-    const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
-      ' | release-scope --root <root> --repo <checkout> --from <previous release tag|SHA> --to <release SHA>' +
-      ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
-      ' | live-run --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
-      ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
+    const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> (--ship-report <file> | --pr <N> [--repo <owner/name>]) [--risk tiny|standard|deep|risky] [--release]] | digest --config <file>' +
+      ' | release-scope --root <root> --repo <checkout> --from <previous release tag|SHA> --to <release SHA> [--risks <json|file>]' +
+      ' | screen-check (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY> [--design <file>]) --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
+      ' | live-run (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY>) --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
+      ' | screen-items (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY> [--design <file>]) --head <SHA> --items <file>' +
       ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma|page]' +
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
@@ -238,29 +475,48 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       if (!args.from || !args.to) throw new Error(`${usage}\nmissing --from or --to`);
       console.log(JSON.stringify({ mainVideo: convertQaVideo(args) }));
     } else if (command === 'release-scope') {
-      allowedFlags(args, ['root', 'repo', 'from', 'to']);
+      allowedFlags(args, ['root', 'repo', 'from', 'to', 'risks']);
       for (const key of ['root', 'repo', 'from', 'to']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      console.log(JSON.stringify(releaseScope({ ...args, root: path.resolve(args.root) }), null, 2));
+      const risks = parseJsonObjectFlag(args.risks, '--risks');
+      console.log(JSON.stringify(releaseScope({ ...args, root: path.resolve(args.root), ...(risks ? { risks } : {}) }), null, 2));
     } else if (command === 'screen-check') {
-      allowedFlags(args, ['pins', 'head', 'outcome', 'findings', 'report']);
-      for (const key of ['pins', 'head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      allowedFlags(args, ['pins', 'root', 'issue', 'design', 'head', 'outcome', 'findings', 'report']);
+      for (const key of ['head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if ((args.outcome === undefined) === (args.findings === undefined)) throw new Error(`${usage}\nexactly one of --outcome and --findings`);
-      const recorded = recordScreenCheck(args);
+      let recorded;
+      if (args.pins) {
+        if (args.root || args.issue || args.design) throw new Error(`${usage}\nuse either --pins or --root --issue, not both`);
+        recorded = recordScreenCheck(args);
+      } else {
+        if (!args.root || !args.issue) throw new Error(`${usage}\nmissing --pins or --root --issue`);
+        recorded = recordDirectScreenCheck(args);
+      }
       if (recorded?.unmatchedAccepted?.length) {
         const list = recorded.unmatchedAccepted.map(row => `${row.screen}/${row.point}`).join(', ');
         console.error(`screen-check: принятые записи не совпали с расхождениями снимка: ${list}`);
       }
       console.log(JSON.stringify(typeof recorded === 'string' ? { file: recorded } : recorded));
     } else if (command === 'live-run') {
-      allowedFlags(args, ['pins', 'head', 'outcome', 'report', 'reason', 'replace']);
-      if (!args.pins) throw new Error(`${usage}\nmissing --pins`);
-      const file = path.resolve(args.pins), digest = sha256File(file);
-      if (readJson(file).liveRun !== true) throw new Error('live-run: the attempt has no liveRun pin');
-      console.log(JSON.stringify({ file: writeLiveRun(args, { file, digest }) }));
+      allowedFlags(args, ['pins', 'root', 'issue', 'head', 'outcome', 'report', 'reason', 'replace']);
+      if (args.pins) {
+        if (args.root || args.issue) throw new Error(`${usage}\nuse either --pins or --root --issue, not both`);
+        const file = path.resolve(args.pins), digestVal = sha256File(file);
+        if (readJson(file).liveRun !== true) throw new Error('live-run: the attempt has no liveRun pin');
+        console.log(JSON.stringify({ file: writeLiveRun(args, { file, digest: digestVal }) }));
+      } else {
+        if (!args.root || !args.issue) throw new Error(`${usage}\nmissing --pins or --root --issue`);
+        console.log(JSON.stringify({ file: recordDirectLiveRun(args) }));
+      }
     } else if (command === 'screen-items') {
-      allowedFlags(args, ['pins', 'head', 'items']);
-      for (const key of ['pins', 'head', 'items']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      console.log(JSON.stringify({ file: recordScreenItems(args) }));
+      allowedFlags(args, ['pins', 'root', 'issue', 'design', 'head', 'items']);
+      for (const key of ['head', 'items']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      if (args.pins) {
+        if (args.root || args.issue || args.design) throw new Error(`${usage}\nuse either --pins or --root --issue, not both`);
+        console.log(JSON.stringify({ file: recordScreenItems(args) }));
+      } else {
+        if (!args.root || !args.issue) throw new Error(`${usage}\nmissing --pins or --root --issue`);
+        console.log(JSON.stringify({ file: recordDirectScreenItems(args) }));
+      }
     } else if (command === 'screen-compare') {
       allowedFlags(args, ['approved', 'build', 'tool']);
       if (!args.approved || !args.build || ![undefined, 'paper', 'wonder', 'figma', 'page'].includes(args.tool))
@@ -281,11 +537,11 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
     } else if (['open', 'copy', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
       'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {
       const flags = {
-        open: ['session', 'target', 'config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason', 'replace'],
+        open: ['session', 'target', 'config', 'family', 'model', 'effort', 'personal-roles', 'main-video', 'video-omission-reason', 'replace'],
         copy: ['launch-id', 'source', 'name', 'version'],
-        'check-owner': ['session', 'target', 'config', 'family', 'model', 'effort', 'launch-id'],
-        'launch-claude': ['session', 'target', 'read', 'config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason', 'replace'],
-        'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'video-omission-reason', 'replace'],
+        'check-owner': ['session', 'target', 'config', 'family', 'model', 'effort', 'personal-roles', 'launch-id'],
+        'launch-claude': ['session', 'target', 'read', 'config', 'definition', 'name', 'session-started', 'personal-roles', 'recording', 'video-omission-reason', 'replace'],
+        'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'personal-roles', 'video-omission-reason', 'replace'],
         'verify-claude': ['launch-id', 'agent-id', 'log'],
         'publication-body': ['launch-id'],
         'publish-gpt': ['launch-id'],
@@ -324,7 +580,8 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
         const launch = command === 'check-owner' ? readQaLaunch({ ...identity, launchId: args['launch-id'] }) : undefined;
         const session = { family: args.family, model: args.model, effort: args.effort };
-        const verified = checkOwnerQaSession({ ...session, file: args.config, launch, profile: launch ? undefined : qaProfile(identity) });
+        const personalRoles = parseJsonObjectFlag(args['personal-roles'], '--personal-roles');
+        const verified = checkOwnerQaSession({ ...session, file: args.config, launch, profile: launch ? undefined : qaProfile({ ...identity, personalRoles }) });
         const config = readGateConfig(args.config);
         if (!launch && args['main-video']) requireVideoTools({ web: 'webm', mobile: 'mp4' }[config.qa?.mode] ?? 'cast');
         if (launch) checkedState?.(readJson(path.join(qaPassFolder(identity.root, identity.issue, identity.head), `${identity.scope}-expected.json`)));
@@ -339,7 +596,8 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
         // A pass that fails after opening has replaced the previous launch all the same.
         let cleanup = true;
-        try { console.log(JSON.stringify(await launchGptQa(identity, { ...args, profile: qaProfile(identity) }, budget))); }
+        const personalRoles = parseJsonObjectFlag(args['personal-roles'], '--personal-roles');
+        try { console.log(JSON.stringify(await launchGptQa(identity, { ...args, profile: qaProfile({ ...identity, personalRoles }) }, budget))); }
         catch (error) { if (error.code === 'QA_PASS_EXISTS' || error.cause?.code === 'QA_PASS_EXISTS') cleanup = false; throw error; }
         finally { if (cleanup) spawnQaWorkspaceCleanup(identity); }
       } else if (command === 'verify-claude') {
@@ -403,7 +661,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       console.log(JSON.stringify(sleepCheck({ ...args, to: args.to ?? new Date().toISOString() })));
     } else {
       if (command !== 'prepare') throw new Error(usage);
-      allowedFlags(args, ['root', 'config', 'issue', 'head', 'ship-report']);
+      allowedFlags(args, ['root', 'config', 'issue', 'head', 'ship-report', 'pr', 'repo', 'risk', 'release']);
       if (!args.config) throw new Error(`${usage}\nmissing --config`);
       let config;
       try { config = readGateConfig(args.config); }
@@ -411,9 +669,12 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         if (error.code === 'ENOENT') throw new Error(`QA: config file not found: ${args.config}`);
         throw error;
       }
-      if (qaRecipeSource(config)) for (const key of ['root', 'issue', 'head', 'ship-report'])
-        if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      const qa = prepareQa({ ...args, config, shipReport: args['ship-report'] });
+      if (qaRecipeSource(config)) {
+        for (const key of ['root', 'issue', 'head'])
+          if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+        if (!args['ship-report'] && !args.pr) throw new Error(`${usage}\nmissing --ship-report or --pr`);
+      }
+      const qa = prepareQa({ ...args, config, shipReport: args['ship-report'], release: Boolean(args.release) });
       console.log(JSON.stringify(qa));
     }
   } catch (error) {
