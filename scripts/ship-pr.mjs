@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicJson, canonical, digest, readJson, isMain, shipBotMode, shipBotChecks, commandFlags } from './runtime.mjs';
-import { ShipPending, checkMatchesRequired, directShipGateResult, ignoresGreptileCheck, isBotCheck, latestChecksForHead, readShipSnapshot, requiredShipCheckSpecs, requiredShipChecks } from './pr-checks.mjs';
+import { ShipPending, checkMatchesRequired, directShipGateResult, ignoresGreptileCheck, isBotCheck, latestChecksForHead, readShipSnapshot, requiredShipCheckSpecs } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { configFile, configName } from './settings.mjs';
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark, clipRemark, commentId } from './pr-publications.mjs';

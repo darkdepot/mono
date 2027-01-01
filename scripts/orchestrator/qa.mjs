@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { atomicJson, canonical, digest, readJson, isMain, withLockSync, commandFlags, allowedFlags, sha256File } from '../runtime.mjs';
+import { atomicJson, canonical, digest, readJson, isMain, withLockSync, commandFlags, allowedFlags } from '../runtime.mjs';
 import path from 'node:path';
 import { parseRisk, stricterRisk, recordedRisk, recordIssueRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';

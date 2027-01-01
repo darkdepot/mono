@@ -1652,7 +1652,7 @@ test("MONO-1485 R2: P1 #4/#5 foreign-tree markers and live owners are never touc
     collectionId: deadTreeAId, pinsFile: pinsA, group: null, startedAt: new Date(0).toISOString(),
   }));
   const idB = `release-verify:${"b".repeat(40)}:run`;
-  const markerB = openHostRun(evidence, idB, pinsB);
+  openHostRun(evidence, idB, pinsB);
   assert.equal(fs.existsSync(deadTreeAMarker), true, "foreign tree marker must NOT be deleted by treeB");
   assert.equal(fs.existsSync(deadTreeACheckout), true, "foreign tree checkout must NOT be deleted by treeB");
   settleHostRun(evidence, idB, pinsB);

@@ -1,6 +1,5 @@
 // Shared GitHub PR snapshot, required check evaluation, and direct Ship readiness checks.
 import { execFileSync, spawnSync } from "node:child_process";
-import fs from "node:fs";
 import { atomicJson, baseModelConfig, canonical, digest, readJson, shipBotChecks, shipBotMode } from "./runtime.mjs";
 import { packDefaults, readBaseConfig } from "./settings.mjs";
 import { isShipReply, readPrIssueComments, urgentRemark } from "./pr-publications.mjs";
@@ -37,9 +36,6 @@ export const RULES_UNAVAILABLE_NO_CHECKS_REASON = "branch rules unavailable and 
 const checkTerminal = check => check.__typename === "CheckRun"
   ? check.status === "COMPLETED"
   : check.__typename === "StatusContext" && ["SUCCESS", "FAILURE", "ERROR"].includes(check.state);
-const checkPassing = check => check.__typename === "CheckRun"
-  ? check.status === "COMPLETED" && ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(check.conclusion)
-  : check.__typename === "StatusContext" && check.state === "SUCCESS";
 const checkAppId = check => {
   const id = check?.checkSuite?.app?.databaseId ?? check?.app?.databaseId ?? check?.app?.id;
   return Number.isSafeInteger(id) ? id : null;
@@ -404,7 +400,6 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
   const onHead = latestChecksForHead(s.checks, s.head);
   const headNames = new Set(onHead.map(checkName));
   const requiredSpecs = requiredShipCheckSpecs(s, policy);
-  const required = [...new Set(requiredSpecs.map(spec => spec.context))];
   const isExcludedBot = (check, name) =>
     isBotCheck(check, s, policy) || (!requiredSpecs.some(spec => checkMatchesRequired(check, spec)) && ignoresGreptileCheck(name, s, policy));
   const blockingOnHead = onHead.filter(check => !isExcludedBot(check, checkName(check)));

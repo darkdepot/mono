@@ -19,7 +19,6 @@ import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs'
 import { packDefaults } from './settings.mjs';
 import { evaluateShip, readShipSnapshot } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
-import { openHostRun, settleHostRun } from './host-verification.mjs';
 import { releaseVerificationFile } from './pack-release.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);

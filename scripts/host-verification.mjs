@@ -17,7 +17,7 @@ import {
   verificationEnvironment,
   withLockSync,
 } from "./runtime.mjs";
-import { currentName, monoHome, samePath } from "./mono-home.mjs";
+import { monoHome, samePath } from "./mono-home.mjs";
 import {
   decisionRoots,
   productCatalogsFile,
