@@ -1,0 +1,189 @@
+namespace mono_cli
+
+priv fn put_file(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join_in(.Posix, root, rel)
+    if std.path.parent_view(full) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir.to_owned())?
+    }
+    std.sys.write_text(full, text)?
+}
+
+priv fn make_page(section: str, order: str, sources: Vec<str>, body: str) -> str {
+    let lines: Vec<str> = ["---", "title: Страница"]
+    if !section.is_empty() { lines.push("section: $section") }
+    lines.push("order: $order")
+    lines.push("summary: Одно предложение.")
+    lines.push("sources:")
+    for s in sources { lines.push("  - $s") }
+    lines.push("---")
+    lines.push("")
+    lines.push(body.clone())
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+priv fn seed_wiki(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_file(root, "VERSION", "1.2.3\n")?
+    put_file(root, "README.md", "readme\n")?
+    put_file(root, "skills/idea/SKILL.md", "idea\n")?
+    put_file(root, "skills/research/SKILL.md", "research\n")?
+    put_file(root, "references/lifecycle.md", "lifecycle\n")?
+    put_file(root, "references/contracts/prd.md", "prd\n")?
+    put_file(root, "templates/prd.md", "prd\n")?
+    put_file(root, "templates/hook.sh", "hook\n")?
+    put_file(root, "docs/README.md", make_page("", "0", ["README.md"], "В Mono <!-- count:skills -->2<!-- /count --> скилла. [Скиллы](reference/skills.md)"))?
+    put_file(root, "docs/reference/skills.md", make_page("Справка", "1", ["README.md"], "[`idea`](../../skills/idea/SKILL.md) [`research`](../../skills/research/SKILL.md)"))?
+    put_file(root, "docs/reference/references.md", make_page("Справка", "2", ["README.md"], "[`lifecycle.md`](../../references/lifecycle.md) [`contracts/prd.md`](../../references/contracts/prd.md)"))?
+    put_file(root, "docs/reference/templates.md", make_page("Справка", "3", ["README.md"], "[`prd.md`](../../templates/prd.md) [`hook.sh`](../../templates/hook.sh)"))?
+    let _ = stamp(root, [])?
+}
+
+test "parse_page and heading_slug handle frontmatter comments, quotes, and Cyrillic" {
+    let p = compile_patterns()?
+    let parsed = parse_page_with(p, "---\ntitle: \"Ресёрч\"\norder: 4   # sidebar\nsources:\n  - a.md\n  - b/c.md\n---\n\nТекст\n")
+    assert parsed.has_meta
+    assert parsed.meta.lookup("title") == .Some(MetaValue.Scalar { val: "Ресёрч" })
+    assert parsed.meta.lookup("order") == .Some(MetaValue.Scalar { val: "4" })
+    assert parsed.meta.lookup("sources") == .Some(MetaValue.List { items: ["a.md", "b/c.md"] })
+    assert parsed.body.trim() == "Текст"
+    assert !parse_page_with(p, "## Без шапки\n").has_meta
+
+    assert heading_slug_with(p, "QA перед вливанием") == "qa-перед-вливанием"
+    assert heading_slug_with(p, "Roles and Decisions") == "roles-and-decisions"
+    assert heading_slug_with(p, "  Шаг 1: Проверка_2!  ") == "шаг-1-проверка_2"
+}
+
+test "markup_errors accepts allowed prose and fenced code, rejects forbidden constructs" {
+    let p = compile_patterns()?
+    let ok_body = std.text.join([
+        "## Раздел", "",
+        "* Пункт со звёздочкой, **жирным** и ещё **жирным\n  на две строки**.",
+        "- Имя snake_case_name.mjs, русское_слово_тут, 2 * 3 * 4, `a < b > c`, `*код*`, `_код_`, `<br>`.", "",
+        "| Скилл | Что делает |",
+        "| :--- | ---: |",
+        "| [`mono:review`](../skills/review/SKILL.md) | `a | b` и \\| в ячейке. |", "",
+        "````md", "```", "# заголовок внутри кода", "*курсив* и _курсив_ и <br>", "````",
+        "~~~text", "> цитата внутри кода", "~~~",
+    ], "\n")
+    assert markup_errors_with(p, "docs/sample.md", ok_body, 1u64).is_empty()
+
+    let bad_cases: Vec<(str, u64, str)> = [
+        ("# Заголовок", 10u64, "heading of level 1"),
+        ("#### Глубоко", 10u64, "heading of level 4"),
+        ("Заголовок\n===", 11u64, "setext heading"),
+        ("Текст\n\n---", 12u64, "horizontal rule"),
+        ("> Цитата", 10u64, "block quote"),
+        ("- пункт\n  - вложенный", 11u64, "nested list"),
+        ("\tindented", 10u64, "indented code block"),
+        ("- [x] Готово", 10u64, "task list item"),
+        ("- # Внутри", 10u64, "inside a list item"),
+        ("a | b\n--- | ---", 11u64, "must start with |"),
+        ("~~старое~~", 10u64, "strikethrough"),
+        ("Сноска[^1]", 10u64, "footnote"),
+        ("[r]: workflow.md", 10u64, "link definition"),
+        ("[путь][r]", 10u64, "reference-style"),
+        ("![alt](x.png)", 10u64, "image"),
+        ("[x](workflow.md \"t\")", 10u64, "does not parse"),
+        ("[x](#sec)", 10u64, "section of this page"),
+        ("[x](workflow.md#sec)", 10u64, "section of a wiki page"),
+        ("[x](http://example.com)", 10u64, "start with https://"),
+        ("[x](/README.md)", 10u64, "relative to the page"),
+        ("[x](../../out.md)", 10u64, "outside the repository"),
+        ("Текст <span\nclass=\"x\">!", 10u64, "HTML outside code"),
+        ("Это *важное\nслово*.", 10u64, "italic with *"),
+        ("Это __подчёркнутое__\nслово.", 10u64, "emphasis with _"),
+        ("| a | b |\n| c | d |", 10u64, "no delimiter row"),
+        ("| a | b |\n| --- | --- |\n| 1 | 2 | 3 |", 12u64, "row has 3 cell(s)"),
+        ("```md\nкод", 10u64, "never closed"),
+        ("<!-- count:skills -->2", 10u64, "count mark"),
+    ]
+    for (body, exp_line, needle) in bad_cases {
+        let errs = markup_errors_with(p, "docs/sample.md", body, 10u64)
+        assert errs.len() == 1u64
+        assert errs[0].starts_with("docs/sample.md:$exp_line: ")
+        assert errs[0].contains(needle)
+    }
+}
+
+test "MemFs check_docs, --write, --stamp, section sources, and validation rules" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let root = "/repo"
+        seed_wiki(root)?
+        let clean = check_docs(root)
+        assert clean.errors.is_empty()
+        assert clean.stale.is_empty()
+
+        // New skill + UTF-8 inline code before count mark + frontmatter count mark
+        put_file(root, "skills/deploy/SKILL.md", "deploy\n")?
+        put_file(root, "docs/workflow.md", "---\ntitle: Путь\nsection: Начало\norder: 5\nsummary: Есть <!-- count:skills -->2<!-- /count --> скилла.\nsources:\n  - README.md\n---\n\nКод `кириллица` и <!-- count:skills -->2<!-- /count -->.\n")?
+        let _ = stamp(root, ["docs/workflow.md"])?
+        let before = check_docs(root).errors
+        assert before.len() == 4u64
+        let updated = write_counts(root)?
+        assert updated == ["docs/README.md", "docs/workflow.md"]
+        let wf_text = std.sys.Fs.read_text("/repo/docs/workflow.md")?
+        assert wf_text.contains("Есть <!-- count:skills -->3<!-- /count --> скилла.")
+        assert wf_text.contains("Код `кириллица` и <!-- count:skills -->3<!-- /count -->.")
+
+        // Section source (#anchor) ignores edits outside its section
+        put_file(root, "HANDBOOK.md", "# Книга\n\n## QA перед вливанием\n\nТекст.\n\n## Прочее\n\nОдин.\n")?
+        put_file(root, "docs/qa.md", make_page("Этапы", "6", ["HANDBOOK.md#qa-перед-вливанием"], "Ок."))?
+        let _ = stamp(root, ["docs/qa.md"])?
+        put_file(root, "HANDBOOK.md", "# Книга\n\n## QA перед вливанием\n\nТекст.\n\n## Прочее\n\nДва.\n")?
+        assert check_docs(root).stale.is_empty()
+        put_file(root, "HANDBOOK.md", "# Книга\n\n## QA перед вливанием\n\nНовый.\n\n## Прочее\n\nДва.\n")?
+        assert check_docs(root).stale.len() == 1u64
+        assert check_docs(root).stale[0].changed == ["HANDBOOK.md#qa-перед-вливанием"]
+
+        // CLI dispatch: --help, unknown arg, missing --root arg
+        assert dispatch(["docs-check", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--stamp")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["docs-check", "--root"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--root needs a directory")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["docs-check", "--unknown"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Unknown argument: --unknown")
+    }
+}
+
+test "MemFs catches frontmatter, order, duplicate name, link escape, and lock errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let root = "/bad"
+        seed_wiki(root)?
+        put_file(root, "docs/README.md", make_page("", "00", ["README.md"], "<!-- count:skills -->2<!-- /count -->"))?
+        put_file(root, "docs/stages/Workflow.md", make_page("Этапы", "0", ["README.md"], "Ок."))?
+        put_file(root, "docs/workflow.md", "---\ntitle: W\nsection: Чужая\norder: 1\nsummary: С.\ntagline:\nsources:\n  - gone.md\n---\n\n[x](bad%ZZ.md) <!-- count:unknown -->1<!-- /count -->\n")?
+        let errs = check_docs(root).errors
+        let joined = std.text.join(errs, "\n")
+        assert joined.contains("file name \"workflow\" is already used by docs/stages/Workflow.md")
+        assert joined.contains("the start page must have order 0, it has 00")
+        assert joined.contains("order 0 belongs to the start page docs/README.md alone")
+        assert joined.contains("frontmatter needs tagline")
+        assert joined.contains("section must be one of")
+        assert joined.contains("order 1 is already used by docs/reference/skills.md")
+        assert joined.contains("source gone.md does not exist")
+        assert joined.contains("unknown count \"unknown\"")
+        assert joined.contains("has a malformed % escape")
+        assert joined.contains("sources are not recorded in docs/sources.lock.json")
+    }
+}
+
+test "live filesystem TempDir verifies check_docs, --write, and --stamp safely" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-docs-check-live-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        assert root.starts_with("/")
+        let sample = dir.join("docs/README.md")?
+        assert sample.starts_with("$root/")
+
+        seed_wiki(root)?
+        assert check_docs(root).errors.is_empty()
+        put_file(root, "skills/qa/SKILL.md", "qa\n")?
+        assert write_counts(root)? == ["docs/README.md"]
+        let lock_text = std.sys.Fs.read_text(dir.join(LOCK_FILE)?)?
+        assert lock_text.starts_with("{\n  \"pages\": {")
+        assert lock_text.ends_with("\n")
+    }
+}

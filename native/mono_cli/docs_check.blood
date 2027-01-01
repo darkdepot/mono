@@ -1,13 +1,841 @@
 namespace mono_cli
 
-pub fn run_docs_check(_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    std.sys.Stdio.eprintln("mono: docs-check is not implemented yet")
-    1u8
+pub const LOCK_FILE: str = "docs/sources.lock.json"
+const MALFORMED_COUNT: str = "count mark must sit on one line around a number: <!-- count:name -->N<!-- /count -->"
+
+pub fn sections_list() -> Vec<str> { ["Начало", "Этапы", "Устройство", "Справка"] }
+pub fn stage_skills_list() -> Vec<str> {
+    ["idea", "research", "discovery", "design", "tech-evaluation", "handoff", "implementation", "ship", "qa", "deploy"]
 }
 
-test "docs-check stub reports unimplemented to stderr with non-zero code" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
-        assert dispatch(["docs-check"]) != 0u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("docs-check is not implemented yet")
+@derive(std.Eq, std.Show)
+pub enum MetaValue { Scalar { val: str }, List { items: Vec<str> } }
+
+@derive(std.Eq, std.Show)
+pub struct ParsedPage { pub has_meta: bool, pub meta: Map<str, MetaValue>, pub body: str }
+
+@derive(std.Eq, std.Show)
+pub struct RepoFacts { pub skills: Vec<str>, pub references: Vec<str>, pub templates: Vec<str>, pub counts: Map<str, u64> }
+
+@derive(std.Eq, std.Show)
+pub struct StaleEntry { pub page: str, pub version: str, pub changed: Vec<str> }
+
+@derive(std.Eq, std.Show)
+pub struct CheckResult { pub errors: Vec<str>, pub stale: Vec<StaleEntry>, pub pages: Vec<str>, pub facts: RepoFacts }
+
+priv struct CountMark { index: u64, key: str, value: str, start: u64, end: u64 }
+
+@derive(std.Json)
+priv struct LockPage { version: str, sources: Map<str, str> }
+
+@derive(std.Json)
+priv struct LockDoc { pages: Map<str, LockPage> }
+
+priv struct Patterns {
+    fm_block: regex.PcreMatcher, fm_comment: regex.Matcher, fm_item: regex.Matcher, fm_pair: regex.Matcher,
+    fence_any: regex.Matcher, fence_body: regex.Matcher, inline_code: regex.PcreMatcher,
+    count_mark: regex.Matcher, count_piece: regex.Matcher, heading_full: regex.Matcher, heading_lvl: regex.Matcher,
+    slug_drop: regex.Matcher, slug_ws: regex.Matcher, link: regex.Matcher, table_delim_cell: regex.Matcher,
+    list_marker: regex.Matcher, external: regex.Matcher, setext: regex.Matcher, hr: regex.PcreMatcher,
+    body_heading: regex.Matcher, blockquote: regex.Matcher, indent2: regex.Matcher, indent4: regex.Matcher,
+    task_item: regex.Matcher, list_block: regex.Matcher, table_no_pipe: regex.Matcher, footnote: regex.Matcher,
+    link_def: regex.Matcher, ref_link: regex.Matcher, image: regex.Matcher, block_stop: regex.Matcher,
+    html_tag: regex.Matcher, bold: regex.PcreMatcher, italic_star: regex.PcreMatcher, emph_under: regex.PcreMatcher,
+    digits: regex.Matcher,
+}
+
+priv fn re(pat: str) -> regex.Matcher fails { regex.Refused } { regex.Matcher.compile(pat, regex.CompileOptions {})? }
+
+priv fn compile_patterns() -> Patterns fails { regex.Refused } {
+    Patterns {
+        fm_block: regex.compile_pcre(r#"^---\r?\n([\s\S]*?)\r?\n---\r?\n?"#)?,
+        fm_comment: re(r#"\s+#.*$"#)?,
+        fm_item: re(r#"^\s+-\s+(.*)$"#)?,
+        fm_pair: re(r#"^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$"#)?,
+        fence_any: re(r#"^\s*(`{3,}|~{3,})"#)?,
+        fence_body: re(r#"^\s{0,3}(`{3,}|~{3,})(.*)$"#)?,
+        inline_code: regex.compile_pcre(r#"(`+)(.+?)\1(?!`)"#)?,
+        count_mark: re(r#"<!--\s*count:([a-z-]+)\s*-->([0-9]+)<!--\s*/count\s*-->"#)?,
+        count_piece: re(r#"(?i)<!--\s*/?\s*count\b"#)?,
+        heading_full: re(r#"^(#{1,6})\s+(.*)$"#)?,
+        heading_lvl: re(r#"^(#{1,6})\s"#)?,
+        slug_drop: re(r#"[^\p{L}\p{N}\s_-]+"#)?,
+        slug_ws: re(r#"\s"#)?,
+        link: re(r#"(!?)\[([^\[\]]*)\]\(([^()\s<>]+)\)"#)?,
+        table_delim_cell: re(r#"^\s*:?-+:?\s*$"#)?,
+        list_marker: re(r#"^\s*(?:[-*+]|[0-9]+[.)])\s+"#)?,
+        external: re(r#"(?i)^(?:[a-z][a-z0-9+.-]*:|//)"#)?,
+        setext: re(r#"^\s{0,3}(?:=+|-+)\s*$"#)?,
+        hr: regex.compile_pcre(r#"^\s{0,3}([-*_])(?:\s*\1){2,}\s*$"#)?,
+        body_heading: re(r#"^\s{0,3}(#{1,6})(?:\s|$)"#)?,
+        blockquote: re(r#"^\s{0,3}>"#)?,
+        indent2: re(r#"^(?:\t| {2,})"#)?,
+        indent4: re(r#"^(?:\t| {4,})"#)?,
+        task_item: re(r#"^\[[ xX]\]\s"#)?,
+        list_block: re(r#"^(?:#{1,6}(?:\s|$)|>|`{3,}|~{3,})"#)?,
+        table_no_pipe: re(r#"^\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$"#)?,
+        footnote: re(r#"\[\^[^\]]*\]"#)?,
+        link_def: re(r#"^\s{0,3}\[[^\]]+\]:(?:\s|$)"#)?,
+        ref_link: re(r#"\]\[[^\]]*\]"#)?,
+        image: re(r#"!\[[^\]]*\]\("#)?,
+        block_stop: re(r#"^\s*(?:\||#{1,6}(?:\s|$))"#)?,
+        html_tag: re(r#"<!--|</?[A-Za-z][^<>]*>"#)?,
+        bold: regex.compile_pcre(r#"\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*"#)?,
+        italic_star: regex.compile_pcre(r#"(?<![\\*])\*(?=[^\s*])[^*]*?(?<=[^\s*])\*(?!\*)"#)?,
+        emph_under: regex.compile_pcre(r#"(?<![\p{L}\p{N}\\_])_{1,2}(?=[^\s_])[^_]*?(?<=[^\s_])_{1,2}(?![\p{L}\p{N}_])"#)?,
+        digits: re(r#"^[0-9]+$"#)?,
     }
+}
+
+priv fn split_crlf(text: str) -> Vec<str> { text.replace("\r\n", "\n").split("\n") }
+
+priv fn newlines_before(text: str, pos: u64) -> u64 {
+    let limit = if pos < text.len() { pos } else { text.len() }
+    let n: u64 = 0
+    for i in 0..limit { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+priv fn replace_all_re(m: regex.Matcher, text: str, repl: str) -> str {
+    let spans = regex.find_all(m, text)
+    if spans.len() == 0 { return text.clone() }
+    let out = std.text.Builder.new()
+    let pos: u64 = 0
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        if sp.lo > pos { out.push_str(text[pos..sp.lo]) }
+        out.push_str(repl)
+        pos = sp.hi
+    }
+    if pos < text.len() { out.push_str(text[pos..text.len()]) }
+    out.finish()
+}
+
+priv fn replace_all_tpl(m: regex.Matcher, text: str, tpl: str) -> str {
+    let all = m.captures_all(text)
+    if all.is_empty() { return text.clone() }
+    let hay: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    for caps in all {
+        if caps.get(0) is .Some(sp) {
+            if sp.lo > pos { out.push_bytes(hay[pos..sp.lo]) }
+            regex.expand_template_into(tpl, hay, caps, mut out)
+            pos = sp.hi
+        }
+    }
+    if pos < hay.len() { out.push_bytes(hay[pos..hay.len()]) }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn replace_first_re(m: regex.Matcher, text: str, repl: str) -> str {
+    let .Some(sp) = regex.find(m, text) else { return text.clone() }
+    let out = std.text.Builder.new()
+    if sp.lo > 0 { out.push_str(text[0..sp.lo]) }
+    out.push_str(repl)
+    if sp.hi < text.len() { out.push_str(text[sp.hi..text.len()]) }
+    out.finish()
+}
+
+priv fn mask_inline_code(p: Patterns, line: str) -> str {
+    let bytes: [u8] = line
+    let out = std.text.Builder.new()
+    let pos: u64 = 0
+    while pos < line.len() {
+        let .Some(sp) = p.inline_code.find_at(bytes, pos) else { break }
+        if sp.lo > pos { out.push_str(line[pos..sp.lo]) }
+        for _ in 0..(sp.hi - sp.lo) { out.push_byte('c') }
+        pos = sp.hi
+    }
+    if pos == 0 { return line.clone() }
+    if pos < line.len() { out.push_str(line[pos..line.len()]) }
+    out.finish()
+}
+
+priv fn parse_page_with(p: Patterns, text: str) -> ParsedPage {
+    let bytes: [u8] = text
+    let .Some(caps) = p.fm_block.captures_at(bytes, 0) else {
+        return ParsedPage { has_meta: false, meta: Map.new(), body: text.clone() }
+    }
+    let .Some(full_sp) = caps[0] else { return ParsedPage { has_meta: false, meta: Map.new(), body: text.clone() } }
+    let .Some(inner_sp) = caps[1] else { return ParsedPage { has_meta: false, meta: Map.new(), body: text.clone() } }
+    let meta: Map<str, MetaValue> = Map.new()
+    let list_key: Option<str> = .None
+    for raw in split_crlf(text[inner_sp.lo..inner_sp.hi].clone()) {
+        let line = replace_first_re(p.fm_comment, raw, "")
+        if line.trim().is_empty() { continue }
+        if p.fm_item.captures(line) is .Some(icaps) {
+            if list_key is .Some(lk) {
+                let items: Vec<str> = match meta.lookup(lk) {
+                    .Some(MetaValue.List { items }) => move items,
+                    _ => [],
+                }
+                items.push((icaps.text(line, 1) ?? "").trim().clone())
+                meta.insert(lk.clone(), MetaValue.List { items: move items })
+                continue
+            }
+        }
+        let .Some(pcaps) = p.fm_pair.captures(line) else { continue }
+        let key = pcaps.text(line, 1) ?? ""
+        let rv = (pcaps.text(line, 2) ?? "").trim().clone()
+        let val = if rv.len() >= 2 && ((rv.byte(0) == '"' && rv.byte(rv.len() - 1) == '"')
+            || (rv.byte(0) == '\'' && rv.byte(rv.len() - 1) == '\'')) {
+            rv[1..(rv.len() - 1)].clone()
+        } else { move rv }
+        if val.is_empty() {
+            meta.insert(key.clone(), MetaValue.List { items: [] })
+            list_key = .Some(move key)
+        } else {
+            meta.insert(move key, MetaValue.Scalar { val: move val })
+            list_key = .None
+        }
+    }
+    ParsedPage { has_meta: true, meta: move meta, body: text[full_sp.hi..text.len()].clone() }
+}
+
+priv fn without_code(p: Patterns, text: str) -> Vec<str> {
+    let fence: Option<u8> = .None
+    let out: Vec<str> = []
+    for line in split_crlf(text) {
+        if p.fence_any.captures(line) is .Some(caps) {
+            let ch = (caps.text(line, 1) ?? "").byte(0)
+            if fence is .Some(fch) { if fch == ch { fence = .None } } else { fence = .Some(ch) }
+            out.push("")
+        } else {
+            out.push(if fence.is_some() { "" } else { line.clone() })
+        }
+    }
+    out
+}
+
+priv fn mask_code(p: Patterns, body: str) -> (Vec<str>, Vec<bool>, Option<u64>) {
+    let has_fence = false
+    let fence_char: u8 = 0u8
+    let fence_len: u64 = 0
+    let fence_idx: u64 = 0
+    let lines: Vec<str> = []
+    let fenced: Vec<bool> = []
+    let raw_lines = split_crlf(body)
+    for idx in 0..raw_lines.len() {
+        let line = raw_lines[idx]
+        let delim = p.fence_body.captures(line)
+        fenced.push(has_fence || delim.is_some())
+        if has_fence {
+            if delim is .Some(caps) {
+                let d1 = caps.text(line, 1) ?? ""
+                let d2 = caps.text(line, 2) ?? ""
+                if d1.byte(0) == fence_char && d1.len() >= fence_len && d2.trim().is_empty() { has_fence = false }
+            }
+            lines.push("")
+        } else if delim is .Some(caps) {
+            let d1 = caps.text(line, 1) ?? ""
+            has_fence = true
+            fence_char = d1.byte(0)
+            fence_len = d1.len()
+            fence_idx = idx
+            lines.push("")
+        } else {
+            lines.push(mask_inline_code(p, line))
+        }
+    }
+    (move lines, move fenced, if has_fence { .Some(fence_idx) } else { .None })
+}
+
+priv fn mask_page(p: Patterns, text: str) -> (str, u64, Vec<str>) {
+    let parsed = parse_page_with(p, text)
+    let head_raw = split_crlf(text[0..(text.len() - parsed.body.len())].clone())
+    let lines: Vec<str> = []
+    if head_raw.len() > 1 {
+        for i in 0..(head_raw.len() - 1) { lines.push(mask_inline_code(p, head_raw[i])) }
+    }
+    let first_line = lines.len() + 1
+    let (body_lines, _, _) = mask_code(p, parsed.body)
+    for l in body_lines { lines.push(l.clone()) }
+    (move parsed.body, first_line, move lines)
+}
+
+priv fn count_marks(p: Patterns, masked_lines: Vec<str>) -> (Vec<CountMark>, Vec<u64>) {
+    let marks: Vec<CountMark> = []
+    let malformed: Vec<u64> = []
+    for idx in 0..masked_lines.len() {
+        let line = masked_lines[idx]
+        for caps in p.count_mark.captures_all(line) {
+            if caps.get(1) is .Some(ksp) {
+                if caps.get(2) is .Some(vsp) {
+                    marks.push(CountMark {
+                        index: idx,
+                        key: line[ksp.lo..ksp.hi].clone(),
+                        value: line[vsp.lo..vsp.hi].clone(),
+                        start: vsp.lo,
+                        end: vsp.hi,
+                    })
+                }
+            }
+        }
+        if regex.is_match(p.count_piece, replace_all_re(p.count_mark, line, "")) { malformed.push(idx) }
+    }
+    (move marks, move malformed)
+}
+
+priv fn collect_links(p: Patterns, masked_lines: Vec<str>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for idx in 0..masked_lines.len() {
+        let line = masked_lines[idx]
+        for caps in p.link.captures_all(line) {
+            if (caps.text(line, 1) ?? "").is_empty() {
+                out.push((idx, caps.text(line, 3) ?? ""))
+            }
+        }
+    }
+    out
+}
+
+priv fn heading_slug_with(p: Patterns, heading: str) -> str {
+    let dropped = replace_all_re(p.slug_drop, std.text.lower(heading.trim()), "")
+    replace_all_re(p.slug_ws, dropped, "-")
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(move text)
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    match st.kind {
+        .File => true,
+        .Symlink => {
+            let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+            let rst = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+            rst.kind == .File
+        },
+        _ => false,
+    }
+}
+
+priv fn source_text_with(p: Patterns, root: str, source: str) -> Option<str> needs { std.sys.Fs } {
+    let parts = source.split("#")
+    let full = std.path.join_in(.Posix, root, parts[0])
+    if !is_regular_file(full) { return .None }
+    let .Some(text) = read_text_opt(full) else { return .None }
+    let anchor = if parts.len() > 1 { parts[1] } else { "" }
+    if anchor.is_empty() { return .Some(move text) }
+    let lines = without_code(p, text)
+    let original = split_crlf(text)
+    let start_opt: Option<(u64, u64)> = .None
+    for idx in 0..lines.len() {
+        if p.heading_full.captures(lines[idx]) is .Some(caps) {
+            if heading_slug_with(p, caps.text(lines[idx], 2) ?? "") == anchor {
+                start_opt = .Some((idx, (caps.text(lines[idx], 1) ?? "").len()))
+                break
+            }
+        }
+    }
+    let .Some((start, level)) = start_opt else { return .None }
+    let end_idx = lines.len()
+    for idx in (start + 1)..lines.len() {
+        if p.heading_lvl.captures(lines[idx]) is .Some(caps) {
+            if (caps.text(lines[idx], 1) ?? "").len() <= level { end_idx = idx; break }
+        }
+    }
+    let slice: Vec<str> = []
+    for idx in start..end_idx { slice.push(original[idx].clone()) }
+    .Some(std.text.join(slice, "\n"))
+}
+
+priv fn sha256_str(text: str) -> str {
+    let bytes: [u8] = text
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+priv fn landing(page: str, target: str) -> Option<str> {
+    let dir = std.path.parent_in(.Posix, page) catch { NotFound {} => "." }
+    let file = std.path.normalize_in(.Posix, std.path.join_in(.Posix, dir, target.split("#")[0]))
+    if file == ".." || file.starts_with("../") { .None } else { .Some(move file) }
+}
+
+priv fn table_cells(line: str) -> Vec<str> {
+    let s = line.trim().replace("\\|", "c")
+    let lo: u64 = if s.starts_with("|") { 1 } else { 0 }
+    let hi: u64 = if s.len() > lo && s.ends_with("|") { s.len() - 1 } else { s.len() }
+    let inner = s[lo..hi].clone()
+    inner.split("|")
+}
+
+priv fn strip_bold(p: Patterns, prose: str) -> str {
+    let bytes: [u8] = prose
+    let out = std.text.Builder.new()
+    let pos: u64 = 0
+    while pos < prose.len() {
+        let .Some(caps) = p.bold.captures_at(bytes, pos) else { break }
+        let .Some(fsp) = caps[0] else { break }
+        let .Some(isp) = caps[1] else { break }
+        if fsp.lo > pos { out.push_str(prose[pos..fsp.lo]) }
+        out.push_str(prose[isp.lo..isp.hi])
+        pos = fsp.hi
+    }
+    if pos == 0 { return prose.clone() }
+    if pos < prose.len() { out.push_str(prose[pos..prose.len()]) }
+    out.finish()
+}
+
+priv fn markup_errors_with(p: Patterns, page: str, body: str, first_line: u64) -> Vec<str> {
+    let errors: Vec<str> = []
+    let (lines, fenced, unclosed) = mask_code(p, body)
+    if unclosed is .Some(u) { errors.push("$page:${first_line + u}: code block is never closed") }
+    let (_, bad_list) = count_marks(p, lines)
+    let bad_count: Set<u64> = Set.new()
+    for idx in bad_list {
+        let _ = bad_count.insert(idx)
+        errors.push("$page:${first_line + idx}: $MALFORMED_COUNT")
+    }
+
+    for idx in 0..lines.len() {
+        if fenced[idx] || lines[idx].trim().is_empty() { continue }
+        let line = lines[idx]
+        let prev_text = idx > 0 && !fenced[idx - 1] && !lines[idx - 1].trim().is_empty()
+        let rest: Option<str> = match regex.find(p.list_marker, line) {
+            .Some(sp) => .Some(line[sp.hi..line.len()].clone()),
+            .None => .None,
+        }
+        if regex.is_match(p.setext, line) && prev_text && !lines[idx - 1].trim().starts_with("|") {
+            errors.push("$page:${first_line + idx}: setext heading (text underlined with = or -); write ## or ### before the text")
+            continue
+        }
+        let line_bytes: [u8] = line
+        if p.hr.is_match(line_bytes) {
+            errors.push("$page:${first_line + idx}: horizontal rule is not in the wiki markup set")
+            continue
+        }
+        if p.body_heading.captures(line) is .Some(hcaps) {
+            let lvl = (hcaps.text(line, 1) ?? "").len()
+            if lvl != 2 && lvl != 3 { errors.push("$page:${first_line + idx}: heading of level $lvl; the site shows levels 2 and 3 only") }
+        }
+        if regex.is_match(p.blockquote, line) { errors.push("$page:${first_line + idx}: block quote is not in the wiki markup set") }
+        if rest is .Some(r) {
+            if regex.is_match(p.indent2, line) || regex.is_match(p.list_marker, r) { errors.push("$page:${first_line + idx}: nested list; lists must be flat") }
+            if regex.is_match(p.task_item, r) { errors.push("$page:${first_line + idx}: task list item is not in the wiki markup set") }
+            if regex.is_match(p.list_block, r) { errors.push("$page:${first_line + idx}: heading, quote or code block inside a list item; a list item holds text only") }
+        } else if regex.is_match(p.indent4, line) && !prev_text {
+            errors.push("$page:${first_line + idx}: indented code block; fence code with ``` and a language")
+        }
+        if !line.trim().starts_with("|") && regex.is_match(p.table_no_pipe, line) { errors.push("$page:${first_line + idx}: table rows must start with |") }
+        if line.contains("~~") { errors.push("$page:${first_line + idx}: strikethrough is not in the wiki markup set") }
+        if regex.is_match(p.footnote, line) { errors.push("$page:${first_line + idx}: footnote is not in the wiki markup set") }
+        else if regex.is_match(p.link_def, line) { errors.push("$page:${first_line + idx}: link definition; reference-style links are not in the wiki markup set") }
+        else if regex.is_match(p.ref_link, line) { errors.push("$page:${first_line + idx}: reference-style link or image; write the address in the link itself") }
+        if regex.is_match(p.image, line) { errors.push("$page:${first_line + idx}: image is not in the wiki markup set") }
+        else if replace_all_re(p.link, line, "").contains("](") {
+            errors.push("$page:${first_line + idx}: link does not parse; keep [text](address) on one line, without brackets in the text and without spaces, a title, <> or parentheses in the address")
+        }
+    }
+
+    for (lidx, target) in collect_links(p, lines) {
+        let ln = first_line + lidx
+        if target.starts_with("#") { errors.push("$page:$ln: link $target points to a section of this page; the site has no section addresses") }
+        else if regex.is_match(p.external, target) {
+            if !target.starts_with("https://") { errors.push("$page:$ln: link $target must be relative or start with https://") }
+        } else if target.starts_with("/") { errors.push("$page:$ln: link $target must be relative to the page") }
+        else {
+            match landing(page, target) {
+                .None => errors.push("$page:$ln: link $target points outside the repository"),
+                .Some(file) => if target.contains("#") && file.starts_with("docs/") && file.ends_with(".md") {
+                    errors.push("$page:$ln: link $target points to a section of a wiki page; link to the page itself")
+                },
+            }
+        }
+    }
+
+    let idx: u64 = 0
+    while idx < lines.len() {
+        if fenced[idx] || lines[idx].trim().is_empty() { idx += 1; continue }
+        let start = idx
+        while idx + 1 < lines.len() && !fenced[idx + 1] && !lines[idx + 1].trim().is_empty()
+            && !regex.is_match(p.list_marker, lines[idx + 1]) && !regex.is_match(p.block_stop, lines[idx + 1]) {
+            idx += 1
+        }
+        let block: Vec<str> = []
+        for k in start..(idx + 1) {
+            block.push(if bad_count.contains(k) { "" } else { replace_all_tpl(p.count_mark, lines[k], "$2") })
+        }
+        let html = std.text.join(block, "\n")
+        if regex.find(p.html_tag, html) is .Some(sp) {
+            errors.push("$page:${first_line + start + newlines_before(html, sp.lo)}: HTML outside code; only the count mark <!-- count:name -->N<!-- /count --> is allowed")
+        }
+        block[0] = replace_first_re(p.list_marker, block[0], "")
+        let prose_lines: Vec<str> = []
+        for bl in block { prose_lines.push(replace_all_tpl(p.link, bl, "$1[$2]()")) }
+        let prose = std.text.join(prose_lines, "\n")
+        let no_bold = strip_bold(p, prose)
+        let nb_bytes: [u8] = no_bold
+        if p.italic_star.find(nb_bytes) is .Some(sp) {
+            errors.push("$page:${first_line + start + newlines_before(no_bold, sp.lo)}: italic with * is not in the wiki markup set; bold is **text**")
+        }
+        let p_bytes: [u8] = prose
+        if p.emph_under.find(p_bytes) is .Some(sp) {
+            errors.push("$page:${first_line + start + newlines_before(prose, sp.lo)}: emphasis with _ is not in the wiki markup set; bold is **text**")
+        }
+        idx += 1
+    }
+
+    let tidx: u64 = 0
+    while tidx < lines.len() {
+        if !lines[tidx].trim().starts_with("|") { tidx += 1; continue }
+        let start = tidx
+        while tidx + 1 < lines.len() && lines[tidx + 1].trim().starts_with("|") { tidx += 1 }
+        let rows: Vec<Vec<str>> = []
+        for k in start..(tidx + 1) { rows.push(table_cells(lines[k])) }
+        let has_delim = if rows.len() >= 2 {
+            for cell in rows[1] { if !regex.is_match(p.table_delim_cell, cell) { break false } } else { true }
+        } else { false }
+        if !has_delim {
+            errors.push("$page:${first_line + start}: table has no delimiter row (| --- | --- |) under its first row")
+            tidx += 1
+            continue
+        }
+        let cols = rows[0].len()
+        for r in 1..rows.len() {
+            if rows[r].len() != cols { errors.push("$page:${first_line + start + r}: table row has ${rows[r].len()} cell(s), the first row has $cols") }
+        }
+        tidx += 1
+    }
+    errors
+}
+
+priv fn walk_files(dir: str, rel_prefix: str, md_only: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let full = std.path.join_in(.Posix, dir, entry.name)
+        let rel = if rel_prefix.is_empty() { entry.name.clone() } else { "$rel_prefix/${entry.name}" }
+        if entry.kind == .Dir { walk_files(full, rel, md_only, mut out) }
+        else if !md_only || entry.name.ends_with(".md") { out.push(move rel) }
+    }
+}
+
+priv fn page_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk_files(std.path.join_in(.Posix, root, "docs"), "docs", true, mut out)
+    out.sort()
+    out
+}
+
+pub fn repo_facts(root: str) -> RepoFacts needs { std.sys.Fs } {
+    let skills: Vec<str> = []
+    for entry in (std.sys.Fs.list(std.path.join_in(.Posix, root, "skills")) catch { std.sys.IoError { .. } => [] }) {
+        if entry.kind == .Dir && !entry.name.starts_with(".") { skills.push("skills/${entry.name}/SKILL.md") }
+    }
+    skills.sort()
+    let references: Vec<str> = []
+    walk_files(std.path.join_in(.Posix, root, "references"), "references", true, mut references)
+    references.sort()
+    let templates: Vec<str> = []
+    walk_files(std.path.join_in(.Posix, root, "templates"), "templates", false, mut templates)
+    templates.sort()
+
+    let template_docs: u64 = 0
+    for f in templates { if f.ends_with(".md") { template_docs += 1 } }
+    let stages: u64 = 0
+    for s in stage_skills_list() { if skills.contains("skills/$s/SKILL.md") { stages += 1 } }
+    let counts: Map<str, u64> = Map.new()
+    counts.insert("skills", skills.len())
+    counts.insert("references", references.len())
+    counts.insert("templates", templates.len())
+    counts.insert("template-docs", template_docs)
+    counts.insert("stages", stages)
+    RepoFacts { skills: move skills, references: move references, templates: move templates, counts: move counts }
+}
+
+priv fn read_lock(root: str) -> Map<str, LockPage> needs { std.sys.Fs } {
+    let out: Map<str, LockPage> = Map.new()
+    let .Some(raw) = read_text_opt(std.path.join_in(.Posix, root, LOCK_FILE)) else { return out }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return out }
+    if doc.get_view("pages") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let ver = match values[i].get_view("version") { .Some(vv) => vv.as_str() ?? "", .None => "" }
+            let src_map: Map<str, str> = Map.new()
+            if values[i].get_view("sources") is .Some(std.json.Value.Object { keys: sk, values: svs }) {
+                for j in 0..sk.len() { src_map.insert(sk[j].clone(), svs[j].as_str() ?? "") }
+            }
+            out.insert(keys[i].clone(), LockPage { version: move ver, sources: move src_map })
+        }
+    }
+    out
+}
+
+priv fn page_basename_lower(page: str) -> str {
+    let base = std.path.file_name_in(.Posix, page) catch { NotFound {} => page.clone() }
+    std.text.lower(if base.ends_with(".md") { base[0..(base.len() - 3)].clone() } else { move base })
+}
+
+priv fn is_all_zeros(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if s.byte(i) != '0' { return false } }
+    true
+}
+
+priv fn same_vec(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn check_coverage(page: str, expected: Vec<str>, prefix: str, resolved: Vec<str>, mut errors: Vec<str>) {
+    for exp in expected {
+        let times: u64 = 0
+        for entry in resolved { if entry.starts_with(prefix) && entry == exp { times += 1 } }
+        if times == 0 { errors.push("$page: $exp has no row; add one with a short description") }
+        else if times > 1 { errors.push("$page: $exp is listed $times times") }
+    }
+}
+
+pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } {
+    let p = compile_patterns() catch {
+        regex.Refused { .. } => return CheckResult { errors: ["internal error: regex compilation failed"], stale: [], pages: [], facts: repo_facts(root) },
+    }
+    let errors: Vec<str> = []
+    let stale: Vec<StaleEntry> = []
+    let facts = repo_facts(root)
+    let lock = read_lock(root)
+    let pages = page_files(root)
+    if pages.is_empty() { errors.push("docs/: no pages found") }
+    let orders: Map<str, str> = Map.new()
+    let names: Map<str, str> = Map.new()
+    for page in pages {
+        let name = page_basename_lower(page)
+        if names.lookup(name) is .Some(prev) { errors.push("$page: file name \"$name\" is already used by $prev; the site address is the file name") }
+        else { names.insert(move name, page.clone()) }
+    }
+
+    let valid_sections = sections_list()
+    for page in pages {
+        let text = read_text_opt(std.path.join_in(.Posix, root, page)) ?? ""
+        let parsed = parse_page_with(p, text)
+        if !parsed.has_meta { errors.push("$page: no frontmatter"); continue }
+        for key in ["title", "order", "summary"] {
+            let ok = match parsed.meta.get_view(key) { .Some(MetaValue.Scalar { val }) => !val.is_empty(), _ => false }
+            if !ok { errors.push("$page: frontmatter needs $key") }
+        }
+        match parsed.meta.get_view("tagline") {
+            .Some(MetaValue.Scalar { val }) => if val.is_empty() { errors.push("$page: frontmatter needs tagline") },
+            .Some(_) => errors.push("$page: frontmatter needs tagline"),
+            .None => (),
+        }
+        if page != "docs/README.md" {
+            let sec_ok = match parsed.meta.get_view("section") { .Some(MetaValue.Scalar { val }) => valid_sections.contains(val), _ => false }
+            if !sec_ok { errors.push("$page: section must be one of ${std.text.join(valid_sections, ", ")}") }
+        }
+        if parsed.meta.lookup("order") is .Some(MetaValue.Scalar { val }) {
+            if !val.is_empty() {
+                if !regex.is_match(p.digits, val) { errors.push("$page: order must be a whole number") }
+                else if page == "docs/README.md" && val != "0" { errors.push("$page: the start page must have order 0, it has $val") }
+                else if page != "docs/README.md" && is_all_zeros(val) { errors.push("$page: order 0 belongs to the start page docs/README.md alone") }
+                else if orders.lookup(val) is .Some(prev) { errors.push("$page: order $val is already used by $prev") }
+                else { orders.insert(val.clone(), page.clone()) }
+            }
+        }
+        let sources: Vec<str> = match parsed.meta.lookup("sources") { .Some(MetaValue.List { items }) => move items, _ => [] }
+        if sources.is_empty() { errors.push("$page: frontmatter needs at least one entry in sources") }
+        let existing: Vec<str> = []
+        let source_texts: Map<str, str> = Map.new()
+        for src in sources {
+            if source_text_with(p, root, src) is .Some(stxt) {
+                existing.push(src.clone())
+                source_texts.insert(src.clone(), move stxt)
+            } else { errors.push("$page: source $src does not exist") }
+        }
+
+        let (_, first_line, masked_lines) = mask_page(p, text)
+        let (marks, malformed) = count_marks(p, masked_lines)
+        for mark in marks {
+            if facts.counts.lookup(mark.key) is .Some(actual) {
+                let actual_s = std.text.show(actual)
+                if mark.value != actual_s {
+                    errors.push("$page:${mark.index + 1}: count ${mark.key} says ${mark.value}, the repository has $actual_s; run node scripts/docs-check.mjs --write")
+                }
+            } else { errors.push("$page:${mark.index + 1}: unknown count \"${mark.key}\"") }
+        }
+        for idx in malformed { if idx + 1 < first_line { errors.push("$page:${idx + 1}: $MALFORMED_COUNT") } }
+        for err in markup_errors_with(p, page, parsed.body, first_line) { errors.push(err.clone()) }
+
+        let body_masked: Vec<str> = []
+        for i in (first_line - 1)..masked_lines.len() { body_masked.push(masked_lines[i].clone()) }
+        let resolved: Vec<str> = []
+        for (lidx, target) in collect_links(p, body_masked) {
+            if target.starts_with("#") || target.starts_with("/") || regex.is_match(p.external, target) || landing(page, target).is_none() { continue }
+            let decoded = ""
+            let dec_ok = try { std.url.decode_segment(target, mut decoded)?; true } catch { std.Malformed { .. } => false }
+            if !dec_ok { errors.push("$page:${first_line + lidx}: link $target has a malformed % escape"); continue }
+            let landed = landing(page, decoded)
+            let exists = match landed {
+                .Some(rf) => std.sys.Fs.exists(std.path.join_in(.Posix, root, rf)) catch { std.sys.IoError { .. } => false },
+                .None => false,
+            }
+            if !exists { errors.push("$page:${first_line + lidx}: link $target points to a missing file") }
+            else if landed is .Some(rf) { resolved.push(move rf) }
+        }
+
+        match page {
+            "docs/reference/skills.md" => check_coverage(page, facts.skills, "skills/", resolved, mut errors),
+            "docs/reference/references.md" => check_coverage(page, facts.references, "references/", resolved, mut errors),
+            "docs/reference/templates.md" => check_coverage(page, facts.templates, "templates/", resolved, mut errors),
+            _ => (),
+        }
+
+        let rec_opt = lock.lookup(page)
+        let sorted_existing = existing.clone()
+        sorted_existing.sort()
+        let rec_matches = if rec_opt is .Some(rec) {
+            let rec_keys: Vec<str> = []
+            for k in rec.sources.keys_view() { rec_keys.push(k.clone()) }
+            rec_keys.sort()
+            same_vec(rec_keys, sorted_existing)
+        } else { false }
+        if !rec_matches {
+            errors.push("$page: sources are not recorded in $LOCK_FILE; after reading the page against them run node scripts/docs-check.mjs --stamp $page")
+        } else if rec_opt is .Some(rec) {
+            let changed: Vec<str> = []
+            for src in existing {
+                if (rec.sources.lookup(src) ?? "") != sha256_str(source_texts.lookup(src) ?? "") { changed.push(src.clone()) }
+            }
+            if !changed.is_empty() { stale.push(StaleEntry { page: page.clone(), version: rec.version, changed: move changed }) }
+        }
+    }
+
+    for lock_page in lock.keys_view() {
+        if !pages.contains(lock_page) { errors.push("$LOCK_FILE: $lock_page is recorded but the page is gone; run node scripts/docs-check.mjs --stamp") }
+    }
+    for cp in ["docs/reference/skills.md", "docs/reference/references.md", "docs/reference/templates.md"] {
+        if !pages.contains(cp) { errors.push("$cp: reference page is missing") }
+    }
+    CheckResult { errors: move errors, stale: move stale, pages: move pages, facts: move facts }
+}
+
+pub fn write_counts(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = compile_patterns() catch { regex.Refused { .. } => return [] }
+    let facts = repo_facts(root)
+    let changed: Vec<str> = []
+    for page in page_files(root) {
+        let file = std.path.join_in(.Posix, root, page)
+        let .Some(text) = read_text_opt(file) else { continue }
+        let lines = text.split("\n")
+        let (_, _, masked_lines) = mask_page(p, text)
+        let (all_marks, _) = count_marks(p, masked_lines)
+        let valid_marks: Vec<CountMark> = []
+        for m in all_marks { if facts.counts.contains(m.key) { valid_marks.push(m.clone()) } }
+        let i = valid_marks.len()
+        while i > 0 {
+            i -= 1
+            let m = valid_marks[i]
+            let count_val = facts.counts.lookup(m.key) ?? 0u64
+            let line = lines[m.index]
+            lines[m.index] = "${line[0..m.start]}$count_val${line[m.end..line.len()]}"
+        }
+        let next = std.text.join(lines, "\n")
+        if next != text { std.sys.write_text(file, next)?; changed.push(page.clone()) }
+    }
+    changed
+}
+
+pub fn stamp(root: str, only: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = compile_patterns() catch { regex.Refused { .. } => return [] }
+    let lock = read_lock(root)
+    let pages = page_files(root)
+    let norm_root = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => std.path.normalize_in(.Posix, root) }
+    let targets: Vec<str> = if only.is_empty() { pages.clone() } else {
+        let t: Vec<str> = []
+        for arg in only {
+            let abs = if std.path.is_abs_in(.Posix, arg) { std.path.normalize_in(.Posix, arg) }
+                else { std.path.normalize_in(.Posix, std.path.join_in(.Posix, norm_root, arg)) }
+            t.push(std.path.relative_in(.Posix, norm_root, abs))
+        }
+        move t
+    }
+    let ver = (read_text_opt(std.path.join_in(.Posix, root, "VERSION")) ?? "").trim().clone()
+    let next_pages: Map<str, LockPage> = Map.new()
+    for page in pages {
+        if !targets.contains(page) {
+            if lock.lookup(page) is .Some(prev) { next_pages.insert(page.clone(), move prev) }
+            continue
+        }
+        let parsed = parse_page_with(p, read_text_opt(std.path.join_in(.Posix, root, page)) ?? "")
+        let srcs: Vec<str> = match parsed.meta.lookup("sources") { .Some(MetaValue.List { items }) => move items, _ => [] }
+        srcs.sort()
+        let src_map: Map<str, str> = Map.new()
+        for src in srcs { if source_text_with(p, root, src) is .Some(stxt) { src_map.insert(src.clone(), sha256_str(stxt)) } }
+        next_pages.insert(page.clone(), LockPage { version: ver.clone(), sources: move src_map })
+    }
+    let pretty = std.json.encode_pretty_with(LockDoc { pages: move next_pages }, std.json.PrettyOptions { indent: 2 })
+    pretty.push("\n")
+    std.sys.Fs.make_dir_all(std.path.join_in(.Posix, root, "docs"))?
+    std.sys.write_text(std.path.join_in(.Posix, root, LOCK_FILE), pretty)?
+    let done: Vec<str> = []
+    for t in targets { if pages.contains(t) { done.push(t.clone()) } }
+    done
+}
+
+priv fn write_out_line(line: str) needs { std.sys.Stdio } {
+    let text = "$line\n"
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("mono: stdout write failed: ${kind.message()}"),
+    }
+}
+
+pub fn run_docs_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = "."
+    let rest: Vec<str> = []
+    let found_root = false
+    let i: u64 = 0
+    while i < args.len() {
+        if !found_root && args[i] == "--root" {
+            found_root = true
+            if i + 1 >= args.len() || args[i + 1].is_empty() {
+                std.sys.Stdio.eprintln("--root needs a directory")
+                return 2u8
+            }
+            root = args[i + 1].clone()
+            i += 2
+        } else { rest.push(args[i].clone()); i += 1 }
+    }
+    if !rest.is_empty() {
+        let mode = rest[0]
+        if mode == "--help" || mode == "-h" {
+            write_out_line("Usage: node scripts/docs-check.mjs [--root <dir>] [--write | --stamp [page ...]]")
+            write_out_line("  (no option)  check docs/ against the repository")
+            write_out_line("  --write      rewrite repo counts in the pages")
+            write_out_line("  --stamp      record that pages were read against their current sources")
+            write_out_line("  --root <dir> work on the repository in <dir>, not on the one this script is in")
+            return 0u8
+        }
+        if mode == "--write" {
+            let changed = write_counts(root) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Docs: failed to write counts"); return 1u8 } }
+            write_out_line(if changed.is_empty() { "Docs: counts already match" } else { "Docs: counts updated in ${std.text.join(changed, ", ")}" })
+            return 0u8
+        }
+        if mode == "--stamp" {
+            let only: Vec<str> = []
+            for k in 1..rest.len() { only.push(rest[k].clone()) }
+            let done = stamp(root, only) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Docs: failed to stamp lockfile"); return 1u8 } }
+            write_out_line("Docs: recorded sources for ${done.len()} page(s)")
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("Unknown argument: $mode")
+        return 2u8
+    }
+    let result = check_docs(root)
+    for entry in result.stale {
+        let ver = if entry.version.is_empty() { "last check" } else { entry.version }
+        write_out_line("Docs: ${entry.page} may be out of date, changed since $ver: ${std.text.join(entry.changed, ", ")}")
+    }
+    if !result.errors.is_empty() {
+        for err in result.errors { std.sys.Stdio.eprintln(err) }
+        std.sys.Stdio.eprintln("Docs: ${result.errors.len()} problem(s) in ${result.pages.len()} page(s); FAIL")
+        return 1u8
+    }
+    write_out_line("Docs: ${result.pages.len()} pages; ${result.stale.len()} to re-read; PASS")
+    0u8
 }
