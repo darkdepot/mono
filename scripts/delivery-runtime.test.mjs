@@ -1,4 +1,5 @@
 import './test-fixtures/host-slots-isolation.mjs';
+import './test-fixtures/decision-home.mjs';
 import { DELIVERY_SKILLS, READ_BUDGET_MAX_BYTES } from './read-budget.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";

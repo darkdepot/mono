@@ -1,4 +1,5 @@
 import './test-fixtures/orphan-guard.mjs';
+import './test-fixtures/decision-home.mjs';
 // MONO-548: models by name or alias, the choices file in routes and pins, availability before launch, no pair records.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
