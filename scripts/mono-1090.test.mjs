@@ -820,8 +820,8 @@ test('MONO-1230: a started task keeps its pack through another case of CODEX_HOM
     fs.writeFileSync(chat, '');
     assert.deepEqual([remove(codexHome)].map(({ reason, calls }) => [/задача chat-9$/.test(reason), calls]), [[true, []]], `${label}: chat`);
     fs.rmSync(chat);
-    atomicJson(workers, { 'MONO-7': { issue: 'MONO-7', attempt: 1, packRoot: pack } });
-    assert.deepEqual([remove(codexHome)].map(({ reason, calls }) => [/задача MONO-7$/.test(reason), calls]), [[true, []]], `${label}: worker`);
+    atomicJson(workers, { 'MONO-7': { issue: 'MONO-7', attempt: 1, pid: process.pid, packRoot: pack } });
+    assert.deepEqual([remove(codexHome)].map(({ reason, calls }) => [/задача MONO-7$/.test(reason), calls]), [[true, []]], `${label}: live worker`);
     fs.rmSync(workers);
   };
   seed('[plugins."mono@mono-marketplace"]\nenabled = true\n');
@@ -932,12 +932,13 @@ test('MONO-1221: a started task or a broken codex keeps the old plugin until the
   assert.notEqual(resolve('chat-2').packRoot, old.cache, 'a new task takes the active release');
 
   fs.rmSync(chat);
-  // Registered after the catalog check: a worker may write to the temporary folder that holds this fixture.
-  const onAfterDecision = () => atomicJson(path.join(f.root, 'workers.json'), { 'MONO-7': { issue: 'MONO-7', attempt: 1, packRoot: old.cache } });
+  // Registered after the catalog check: a live worker may write to the temporary folder that holds this fixture.
+  const onAfterDecision = () => atomicJson(path.join(f.root, 'workers.json'), { 'MONO-7': { issue: 'MONO-7', attempt: 1, pid: process.pid, packRoot: old.cache } });
   await kept(f.v12, 200, /его использует задача MONO-7$/, { onAfterDecision });
   assert.deepEqual(old.calls(), []);
 
-  atomicJson(path.join(f.root, 'workers.json'), {});
+  // Dead legacy worker entry (P2 #14) no longer holds the old Codex plugin cache.
+  atomicJson(path.join(f.root, 'workers.json'), { 'MONO-7': { issue: 'MONO-7', attempt: 1, pid: 99999999, packRoot: old.cache } });
   fs.writeFileSync(path.join(f.tmp, 'codex-broken'), '');
   await kept(f.v12, 300, /не удалён, повтор при следующем обновлении: Error: codex is broken$/);
   fs.rmSync(path.join(f.tmp, 'codex-broken'));

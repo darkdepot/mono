@@ -520,7 +520,6 @@ export async function runDeploy(command, request, clock = {}) {
       need(prior !== undefined, `QA: gate.json unreadable for ${request.issue} on ${runHead}; cannot verify risk`);
       if (prior) parseRisk(prior.risk, `saved gate.json risk for ${request.issue}`);
       if (run) parseRisk(run.risk, `saved deploy run risk for ${request.issue}`);
-      recordedRisk(request.root, request.issue, runHead);
       return prior;
     };
     const gateRisk = () => {
@@ -971,16 +970,27 @@ export async function runDeploy(command, request, clock = {}) {
         }
         if (changed) persist();
       };
-      if (!pr.merged) { requireReadableGate(); elevateRunRisk(); const refusal = qaRefusal(); if (refusal) return refusal; }
+      if (!pr.merged) {
+        requireReadableGate();
+        try { elevateRunRisk(); }
+        catch (error) {
+          if (/pinned launch settings/i.test(error?.message ?? '')) {
+            return { state: 'blocked', outcome: null, qa: 'failed', reason: error.message, lines: ['Не вливаю: тестировщик держит задачу.'] };
+          }
+          throw error;
+        }
+        const refusal = qaRefusal();
+        if (refusal) return refusal;
+      }
       // MONO-529 (finding 10): a PR Deploy first sees already merged still gets the gate.json of its head (the lists of
       // that build for the polish task); nothing is refused, the merge already happened.
       // A gate.json left unfinished by such a backfill (waiting, failed: no host state or report yet) is read again.
       else {
-        let recorded = null; try { recorded = readJson(gateFile(request.root, request.issue, runHead)); } catch {}
+        const recorded = gateOf();
         // A record Deploy wrote before a merge it never confirmed (gh refused, the PR merged elsewhere) is provisional.
         // An ungated record (not-connected) is read again on every call: a tester pass run on request later on this head
-        // still brings its lists (Greptile, MONO-529).
-        if (!run?.merge || recorded?.state !== 'passed') qaRefusal(undefined, true);
+        // still brings its lists (Greptile, MONO-529). An unreadable gate.json on an already-merged PR stays untouched.
+        if (recorded !== undefined && (!run?.merge || recorded?.state !== 'passed')) qaRefusal(undefined, true);
       }
       // MONO-529 (finding 6): a run of an earlier head of this PR that never merged (gh refused it, or the host stopped
       // before) is superseded by the current head of the same PR instead of blocking it.
@@ -990,7 +1000,7 @@ export async function runDeploy(command, request, clock = {}) {
         row.closedAt = now(); row.supersededBy = runHead; save(file, row);
       }
       if (!run) {
-        const risk = effectiveRisk();
+        const risk = pr.merged ? (() => { try { return effectiveRisk(); } catch { return request.risk ?? null; } })() : effectiveRisk();
         const release = isPackRelease();
         run = { head: runHead, ...(shipHead ? { shipHead } : {}), ...(request.alreadyMerged ? { alreadyMerged: true } : {}), ...(risk ? { risk } : {}), ...(release ? { release: true } : {}), repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
         if (productId(config) === 'mono') run.workbenchRequired = true;
@@ -1025,7 +1035,7 @@ export async function runDeploy(command, request, clock = {}) {
       } else if (!run.release && isPackRelease()) {
         run.release = true;
       }
-      const mergedRisk = effectiveRisk();
+      const mergedRisk = pr.merged ? (() => { try { return effectiveRisk(); } catch { return run?.risk ?? request.risk ?? null; } })() : effectiveRisk();
       if (mergedRisk && run.risk !== mergedRisk) run.risk = mergedRisk;
       delete run.prValidationCheck;
       const keepQaAdmission = snapshot => {
