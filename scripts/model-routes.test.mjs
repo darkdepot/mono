@@ -17,7 +17,7 @@ import { activeProfile, takesProfile } from './model-profiles.mjs';
 import { resolveWorkerPins, withLiveProfile } from './orchestrator/launch.mjs';
 import { agentRoute, launchView, prepareAgentLaunch } from './agent-launch.mjs';
 import { ROLE_LABELS, settingsView } from './settings-show.mjs';
-import { spawnAgentParams, workerLaunch, workerTransport } from './worker-transport.mjs';
+import { spawnAgentParams, workerTransport } from './worker-transport.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
