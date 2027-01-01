@@ -6445,3 +6445,53 @@ test('MONO-1480 R3-2: saved risky refusal applies to issue+SHA across PRs withou
   assert.equal(otherIssue.state, 'merged');
   assert.equal(otherIssue.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
 });
+
+test('MONO-1495 & MONO-1485: qa.mjs prepare risk reaches deploy merge; false packRelease and missing pins fail closed', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const qaCli = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
+
+  // 1. MONO-1495 #1: qa.mjs prepare --risk risky records risk in gate.json so deploy.mjs merge without --risk still blocks.
+  const f1 = fixture(t); enableQa(f1);
+  const prep = spawnSync(process.execPath, [
+    qaCli, 'prepare', '--root', f1.root, '--config', f1.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky',
+  ], { encoding: 'utf8' });
+  assert.equal(prep.status, 1, prep.stderr);
+  const preparedGate = JSON.parse(fs.readFileSync(path.join(f1.root, 'qa', 'MONO-423', H, 'gate.json'), 'utf8'));
+  assert.equal(preparedGate.risk, 'risky');
+  const blockedAfterPrepare = await f1.call('merge');
+  assert.equal(blockedAfterPrepare.state, 'blocked');
+  assert.equal(blockedAfterPrepare.qa, 'waiting');
+  assert.equal(f1.read().merged, false);
+
+  // 2. MONO-1480 #1: false packRelease: true cannot bypass risky QA on a non-pack product or after a non-release risky refusal.
+  const nonPack = fixture(t); enableQa(nonPack);
+  const nonPackRes = await nonPack.call('merge', { risk: 'risky', packRelease: true });
+  assert.equal(nonPackRes.state, 'blocked');
+  assert.equal(nonPackRes.qa, 'waiting');
+
+  const packAfterRisky = fixture(t, [{ kind: 'pack' }]); enableQa(packAfterRisky);
+  assert.equal((await packAfterRisky.call('merge', { risk: 'risky' })).state, 'blocked');
+  const afterFalseRelease = await packAfterRisky.call('merge', { risk: 'risky', packRelease: true });
+  assert.equal(afterFalseRelease.state, 'blocked');
+  assert.equal(afterFalseRelease.qa, 'waiting');
+
+  // 3. MONO-1480 #2: missing or tampered pins.json (with digest) fails closed in deploy merge (blocks instead of losing risk).
+  const pinned = fixture(t); enableQa(pinned);
+  const pinsFile = path.join(pinned.root, 'dispatch', 'MONO-423-a1', 'pins.json');
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  fs.writeFileSync(pinsFile, JSON.stringify({ risk: 'risky', release: false }));
+  fs.writeFileSync(path.join(pinned.root, 'workers.json'), JSON.stringify({
+    'MONO-423': { attempt: 1, pins: { file: pinsFile, digest: '1'.repeat(64) } },
+  }));
+  const tamperedRes = await pinned.call('merge');
+  assert.equal(tamperedRes.state, 'blocked');
+  assert.equal(tamperedRes.qa, 'failed');
+  assert.match(tamperedRes.reason, /pins\.json/i);
+  assert.equal(pinned.read().merged, false);
+  fs.rmSync(pinsFile);
+  const missingRes = await pinned.call('merge');
+  assert.equal(missingRes.state, 'blocked');
+  assert.equal(missingRes.qa, 'failed');
+  assert.match(missingRes.reason, /pins\.json/i);
+  assert.equal(pinned.read().merged, false);
+});

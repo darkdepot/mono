@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-import { atomicJson, canonical, digest, readJson, isMain, withLockSync } from '../runtime.mjs';
+import { atomicJson, canonical, digest, readJson, isMain, withLockSync, commandFlags, allowedFlags, sha256File } from '../runtime.mjs';
 import path from 'node:path';
-import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
 import { parseRisk, stricterRisk, recordedRisk, qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
 import { launchProfile } from '../model-profiles.mjs';
@@ -63,11 +62,41 @@ function ensureDirectDir(root, issue, folder) {
   return dir;
 }
 
+function persistPreparedRisk({ root, issue, head, risk, qa, release }) {
+  if (!risk || !path.isAbsolute(root ?? '') || !ISSUE_KEY_RE.test(issue ?? '') || !SHA40_RE.test(head ?? '')) return;
+  const file = path.join(root, 'qa', issue, head, 'gate.json');
+  withTaskMutex(root, issue, () => {
+    let prior = null;
+    try { prior = readJson(file); } catch (error) { if (error.code !== 'ENOENT') return; }
+    const nextRisk = stricterRisk(prior?.risk, risk);
+    if (prior && typeof prior === 'object' && !Array.isArray(prior)) {
+      if (prior.risk === nextRisk) return;
+      atomicJson(file, { ...prior, risk: nextRisk });
+      return;
+    }
+    atomicJson(file, {
+      issue,
+      head,
+      risk: nextRisk,
+      ...(release === true ? { release: true } : {}),
+      state: qa?.state ?? 'waiting',
+      reason: qa?.reason ?? null,
+      lists: qa?.lists ?? null,
+      at: Date.now(),
+    });
+  });
+}
+
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
-// MONO-532 (R9), MONO-1480: accepts --risk / --pr from the orchestrator's request without requiring workers.json.
+// MONO-532 (R9), MONO-1480, MONO-1495: accepts --risk / --pr from the orchestrator's request without requiring workers.json,
+// and records risk in gate.json so deploy.mjs merge sees the prepared risk.
 export function prepareQa({ root, config, issue, head, shipReport, pr, repo, risk, release }) {
   const parsedRisk = parseRisk(risk);
-  if (!qaRecipeSource(config)) return qaDeliveryState({ root, config, issue, head, risk: parsedRisk, release });
+  if (!qaRecipeSource(config)) {
+    const qa = qaDeliveryState({ root, config, issue, head, risk: parsedRisk, release });
+    persistPreparedRisk({ root, issue, head, risk: parsedRisk, qa, release });
+    return qa;
+  }
   let ship;
   if (shipReport) {
     const report = readJson(shipReport);
@@ -78,7 +107,14 @@ export function prepareQa({ root, config, issue, head, shipReport, pr, repo, ris
   } else {
     throw new Error('QA: --ship-report or --pr required');
   }
-  return requireQaPassed({ root, config, issue, head, ship, risk: parsedRisk, release });
+  try {
+    const qa = requireQaPassed({ root, config, issue, head, ship, risk: parsedRisk, release });
+    persistPreparedRisk({ root, issue, head, risk: parsedRisk, qa, release });
+    return qa;
+  } catch (error) {
+    persistPreparedRisk({ root, issue, head, risk: parsedRisk, qa: error?.qa, release });
+    throw error;
+  }
 }
 
 // MONO-1135, MONO-1480: what a release check starts from: every task and every commit without a task since the previous release.

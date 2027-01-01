@@ -6,17 +6,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation, commandFlags } from './runtime.mjs';
 import { protectedInput, protectedLocation, workerGrants } from './decision-storage.mjs';
 import { decisions, withRemarkLock, readRegularJson } from './remark-check.mjs';
-import { ShipPending, verifyPreflight, ignoresGreptileCheck, isBotCheck, lateFixReceipt, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipGateResult, shipPolicyAtBase } from './gate.mjs';
+import { ShipPending, ignoresGreptileCheck, isBotCheck, latestChecksForHead, readShipSnapshot, requiredShipChecks, shipPolicyAtBase } from './pr-checks.mjs';
+import { verifyPreflight, lateFixReceipt, shipGateResult } from './gate.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
-import { effectivePins, pinnedShipPolicy, commandFlags } from './orchestrator/command-state.mjs';
+import { effectivePins, pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { configFile, configName } from './settings.mjs';
 import { remarkDigest, prRemarkFindings } from './code-review.mjs';
 
-import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
-import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
+import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark, clipRemark, commentId } from './pr-publications.mjs';
+import { remarkBody, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
   greptileAuthor, urgentBotReplies, threadEvidence, greptileRefusal, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 import { enqueueIssueInReview } from './linear-sync.mjs';

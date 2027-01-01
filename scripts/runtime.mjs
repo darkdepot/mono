@@ -47,6 +47,23 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+export const sha256File = file => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+export function commandFlags(argv, booleans = [], repeat = []) {
+  const args = {};
+  for (let n = 0; n < argv.length; n++) {
+    const token = argv[n];
+    if (!token.startsWith("--")) throw new Error(`invalid argument ${token}`);
+    const key = token.slice(2);
+    if (Object.hasOwn(args, key) && !repeat.includes(key)) throw new Error(`duplicate argument ${token}`);
+    const value = booleans.includes(key) || key === "help" ? true : argv[++n];
+    if (value === undefined || (typeof value === "string" && value.startsWith("--"))) throw new Error(`missing value ${token}`);
+    if (repeat.includes(key)) (args[key] ??= []).push(value); else args[key] = value;
+  }
+  return args;
+}
+export function allowedFlags(args, names) {
+  for (const key of Object.keys(args)) if (![...names, "help"].includes(key)) throw new Error(`unknown argument --${key}`);
+}
 export const SURFACE_REVISION = 6;
 // Collection receipts: the review round on the head; the worker runs the verification (exitCode null).
 export const REVIEW_PRODUCER = "gate-review-v3";

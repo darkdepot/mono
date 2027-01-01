@@ -5,7 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
-import { attemptState } from "./orchestrator/command-state.mjs";
+import { attemptState } from "./legacy-workers.mjs";
 import { readReleaseTree, verifyTree } from "./pack-tree.mjs";
 import { requireCompatiblePack, packLayout, isMain, isSameOrAncestorPath, resolvedLocation, processTable, processStart } from "./runtime.mjs";
 import { monoHome } from './mono-home.mjs';

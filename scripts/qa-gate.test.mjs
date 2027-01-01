@@ -3033,3 +3033,63 @@ test('MONO-1480 R3-1: 0.110.0 sorted progress key without pr resumes with comple
   const swapped = settlePass({ ...noShip, config: serialConfig, now: at(5) });
   assert.equal(swapped.action, 'waiting', JSON.stringify(swapped));
 });
+
+test('MONO-1485: QA gate closes MONO-1480 findings (false release, missing pins, closed PR swap, hints)', t => {
+  // 1. False release: true cannot strip recorded risk: 'risky'.
+  const f1 = fixture(t);
+  f1.setRisk(f1.issue, 'risky');
+  assert.equal(testerMode(f1.config, { root: f1.root, issue: f1.issue, release: true }), 'gate');
+  const gatePath = path.join(f1.root, 'qa', f1.issue, f1.head, 'gate.json');
+  fs.mkdirSync(path.dirname(gatePath), { recursive: true });
+  fs.writeFileSync(gatePath, JSON.stringify({ issue: f1.issue, head: f1.head, risk: 'risky', release: true }));
+  assert.equal(testerMode(f1.config, { root: f1.root, issue: f1.issue, head: f1.head, release: true }), 'gate');
+
+  // 2. Missing or tampered pinned pins.json (with 64-hex digest) fails closed instead of silently losing risk.
+  const f2 = fixture(t);
+  const pinsFile = path.join(f2.root, 'dispatch', `${f2.issue}-a1`, 'pins.json');
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  fs.writeFileSync(pinsFile, JSON.stringify({ risk: 'risky', release: false }));
+  const badDigest = '0'.repeat(64);
+  f2.setRisk(f2.issue, null, { attempt: 1, pins: { file: pinsFile, digest: badDigest } });
+  assert.throws(() => testerMode(f2.config, { root: f2.root, issue: f2.issue }), /pins\.json/i);
+  fs.rmSync(pinsFile);
+  assert.throws(() => testerMode(f2.config, { root: f2.root, issue: f2.issue }), /pins\.json/i);
+
+  // 3. Closed pass for PR #99 refuses merge of PR #1 on the same head SHA.
+  const f3 = passGate(t);
+  const serialConfig = { ...f3.config, qa: { ...f3.config.qa, earlyStart: false } };
+  delete f3.expected.shipCertificate;
+  f3.expected.pr = 99;
+  f3.save();
+  f3.cert.pass = 1;
+  f3.cert.gateEligible = true;
+  f3.save();
+  assert.equal(startPass({ ...f3.base, config: serialConfig, now: at(1) }).pass, 1);
+  const { shipCertificate: _omitted, ...noShip3 } = f3.base;
+  assert.equal(settlePass({ ...noShip3, config: serialConfig, now: at(2) }).action, 'closed');
+  f3.expected.pr = 1;
+  f3.save();
+  const state3 = qaDeliveryState({ ...noShip3, config: serialConfig, ship: { pr: 1, head: f3.head } });
+  assert.equal(state3.state, 'failed');
+  assert.match(state3.reason, /PR number mismatch.*#99.*#1/);
+
+  // 4a. Open pass without task-report.json returns clean message without raw ENOENT.
+  const f4 = passGate(t);
+  assert.equal(startPass({ ...f4.base, config: f4.config, now: at(1) }).pass, 1);
+  fs.rmSync(path.join(f4.root, 'qa', f4.issue, f4.head, 'task-report.json'));
+  const openState = qaDeliveryState({ ...f4.base, config: f4.config });
+  assert.equal(openState.state, 'waiting');
+  assert.doesNotMatch(openState.reason, /ENOENT/);
+
+  // 4b. Closed pass without qa/state.json names qa.mjs state-write.
+  const f5 = passGate(t);
+  f5.cert.pass = 1;
+  f5.cert.gateEligible = true;
+  f5.save();
+  assert.equal(startPass({ ...f5.base, config: f5.config, now: at(1) }).pass, 1);
+  assert.equal(settlePass({ ...f5.base, config: f5.config, now: at(2) }).action, 'closed');
+  fs.rmSync(path.join(f5.root, 'qa', 'state.json'));
+  const missingState = qaDeliveryState({ ...f5.base, config: f5.config });
+  assert.equal(missingState.state, 'waiting');
+  assert.match(missingState.reason, /qa\.mjs state-write/);
+});

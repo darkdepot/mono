@@ -100,7 +100,8 @@ const git = (cwd, ...args) => {
   }
 };
 const requireThat = (truth, reason) => { if (!truth) throw new Error(reason); };
-export class ShipPending extends Error {}
+import { ShipPending } from './pr-checks.mjs';
+export { ShipPending };
 // Shared by the start gate and the launch merge (MONO-543).
 export const cleanTree = cwd => git(cwd, "status", "--porcelain", "--untracked-files=all") === "";
 export const requireCleanTree = cwd => requireThat(cleanTree(cwd), "working tree is dirty");

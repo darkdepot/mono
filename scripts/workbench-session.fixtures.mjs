@@ -12,7 +12,6 @@ import { after, test } from './test-fixtures/shard.mjs';
 import { createHash } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { awaitSweeps, guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
-import { collectorLock } from './review-rounds.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub, chainStub } from './fixtures/workbench.mjs';

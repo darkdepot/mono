@@ -9,8 +9,8 @@ import { spawnSync, spawn } from "node:child_process";
 import { after, test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { digest, processStart, withLock } from "./runtime.mjs";
-import * as state from "./orchestrator/command-state.mjs";
-import { isLiveRegisteredWorker } from "./legacy-workers.mjs";
+import * as state from "./legacy-workers.mjs";
+const { isLiveRegisteredWorker } = state;
 import { updateBlockers } from './verify-pack-state.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 

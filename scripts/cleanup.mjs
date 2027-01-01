@@ -6,8 +6,18 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain, isOwnedCanonicalDir, TEMP_DIR_RE, withLock } from "./runtime.mjs";
 import { currentName } from "./mono-home.mjs";
-import { attemptLockFile, retireFiles } from "./orchestrator/command-state.mjs";
-import { dropCodexSessions, reviewSessionsDirectory } from "./review-rounds.mjs";
+import { attemptLockFile, retireFiles } from "./legacy-workers.mjs";
+
+function dropCodexSession(entry) {
+  if (entry?.engine !== "codex" || entry.codexHome || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(entry.sessionId ?? "")) return;
+  try {
+    const child = spawn("codex", ["delete", "--force", entry.sessionId], { cwd: os.tmpdir(), detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+  } catch {}
+}
+export const dropCodexSessions = saved => Object.values(saved?.roles ?? {}).forEach(dropCodexSession);
+export const reviewSessionsDirectory = evidenceRoot => path.join(evidenceRoot, "review-sessions");
 
 const SWEEP_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "cleanup-sweep.mjs");
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;

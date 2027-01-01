@@ -6,6 +6,12 @@ import { atomicJson, canonical, digest, flags, isMain, readJson, validateEvidenc
 
 export const SHIP_MARKER = '<!-- mono:ship -->';
 export const urgentRemark = body => /\bP[01]\b|badges\/p[01]\.svg/i.test(body);
+export const commentId = comment => comment?.node_id ?? comment?.id;
+export const isShipReply = (comment, viewer) => !!viewer && (comment?.user ?? comment?.author)?.login === viewer && comment.body?.includes(SHIP_MARKER);
+export const clipRemark = (value, limit) => {
+  const body = String(value ?? '').trim();
+  return body.length > limit ? `${body.slice(0, limit - 90)}…\n[full text sha256 ${digest(body)}]` : body;
+};
 export const namesRemark = (text, id) => (String(text ?? '').match(/[A-Za-z0-9_.:/-]+/g) ?? [])
   .some(token => token === id || token.replace(/\.+$/, '') === id);
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };

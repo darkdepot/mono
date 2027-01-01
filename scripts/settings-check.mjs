@@ -23,7 +23,8 @@ import { CHOICES_FILE, choicesFileOf, configFile, duplicateConfigWarning, GREPTI
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, codexInstalledFromEntries, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { agyPlaceDir, CODEX_LIST_TIMEOUT_MS, codexEntriesWithMeta, isTimeoutError } from './pack-catalog.mjs';
-import { attemptState, unfinishedCiPinnedAttempts } from './orchestrator/command-state.mjs';
+import { attemptState } from './legacy-workers.mjs';
+import { unfinishedCiPinnedAttempts } from './orchestrator/command-state.mjs';
 import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';

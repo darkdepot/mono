@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { monoHome } from "./mono-home.mjs";
 import { test } from "./test-fixtures/shard.mjs";
-import { runHostVerification } from "./gate.mjs";
+import { runHostVerification, hostRunCheckout, removeHostCheckout, settleHostRun } from "./host-verification.mjs";
 import {
   MIN_VOLUME_FREE_BYTES,
   createVerificationMount,
@@ -23,7 +23,6 @@ import {
 } from "./host-verification-sandbox.mjs";
 import { verificationMount, verificationTemp } from "./decision-storage.mjs";
 import { guardVerificationRoot, registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
-import { hostRunCheckout, removeHostCheckout, settleHostRun } from "./review-rounds.mjs";
 import { tryDescriptorLock } from "./runtime.mjs";
 import { checkVolumeProbe, usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
 

@@ -1971,3 +1971,27 @@ test('MONO-1450: full Claude pins use claude-cli, Antigravity stageSession check
       running: { engine: 'claude', model: 'opus', effort: 'low' } }), /откройте этап без --resume/);
   });
 });
+
+test('MONO-1485: agentRoute and CLI route support worker, reviewer, QA, and stage roles', t => {
+  const f = workspace(t);
+  const file = f.write(CONFIG_FILE, config({}));
+  for (const role of ['worker-default', 'worker-complex', 'worker-claude', 'code-review', 'code-review-checker', 'qa', 'stage-research']) {
+    const route = agentRoute({ role, host: claudeHost, file });
+    assert.ok(route.model && route.effort && route.engine, `${role}: ${JSON.stringify(route)}`);
+    const cli = spawnSync(process.execPath, ['--import', terminal, launcher, 'route', '--role', role, '--host', claudeHost, '--config', file], { encoding: 'utf8' });
+    assert.equal(cli.status, 0, `${role}: ${cli.stderr}`);
+    const out = JSON.parse(cli.stdout);
+    assert.equal(out.role, role);
+    assert.equal(out.model, route.model);
+    assert.equal(out.effort, route.effort);
+    assert.ok(out.family, `${role}: missing family`);
+    assert.equal(out.engine, route.engine);
+  }
+  const overridden = spawnSync(process.execPath, [
+    '--import', terminal, launcher, 'route', '--role', 'code-review', '--host', claudeHost, '--config', file,
+    '--personal-roles', JSON.stringify({ 'code-review': { model: other, effort: 'low' } }),
+  ], { encoding: 'utf8' });
+  assert.equal(overridden.status, 0, overridden.stderr);
+  assert.equal(JSON.parse(overridden.stdout).model, other);
+  assert.equal(JSON.parse(overridden.stdout).effort, 'low');
+});

@@ -17,7 +17,7 @@ import { buildPublicMcpConfig, cliProgramSpecs, validateQuarantineInit } from '.
 import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
 import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
-import { hostGroupState, stopHostGroup } from './review-rounds.mjs';
+import { hostGroupState, stopHostGroup } from './host-verification.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
 import { isPluginRole, PLUGIN_ROLES } from './workbench-roles.mjs';
@@ -192,6 +192,14 @@ export function renderAgentDefinition(text, route) {
 
 // `profile` is the personal profile a started attempt recorded; without it the live one applies.
 export function agentRoute({ role, host, file, profile }, settings) {
+  if (wholeConfigRole(role)) {
+    if (host !== undefined && !CHAT_HOSTS.includes(host)) throw new Error('укажите хост claude-code, codex или antigravity');
+    const loaded = settings
+      ? { raw: settings, merged: settings }
+      : (file ? readMergedConfig(file) : { raw: {}, merged: {} });
+    const active = settings ? { roles: {} } : (profile ?? launchProfile());
+    return workerLaunch(loaded, role, active, packRoot).route;
+  }
   if (!CHAT_HOSTS.includes(host)) throw new Error('укажите хост claude-code, codex или antigravity');
   const defaults = packDefaults(packRoot).models;
   if (!isHelper(role) && !['second-voice', 'qa'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
@@ -210,6 +218,44 @@ export function agentRoute({ role, host, file, profile }, settings) {
   const mismatch = modelMismatch(role, route);
   if (mismatch) throw new Error(redactError(mismatch));
   return route;
+}
+
+export function roleRouteSummary({ role, host = 'claude-code', file, profile }) {
+  if (wholeConfigRole(role)) {
+    const loaded = file ? readMergedConfig(file) : { raw: {}, merged: {} };
+    const { config, route } = workerLaunch(loaded, role, profile ?? launchProfile(), packRoot);
+    const entry = config.models?.roles?.[role] ?? (role === 'worker-default' ? config.models?.roles?.['worker-claude'] : undefined) ?? {};
+    const chosen = ['engine', 'transport', 'model'].some(field => entry[field] !== undefined);
+    const explicitEffort = entry.effort;
+    const effortSource = explicitEffort !== undefined || (chosen && namedModelEffort(route, explicitEffort) !== null) ? 'explicit' : 'default';
+    return {
+      role,
+      engine: route.engine,
+      family: route.family ?? engineFamily(route.engine),
+      model: route.model,
+      effort: route.effort,
+      effortSource,
+      session: sessionModel(route.engine, route.model, route.effort),
+    };
+  }
+  const defaults = packDefaults(packRoot).models;
+  const base = file ? readMergedConfig(file).merged : {};
+  const scoped = roleScope(base, role, defaults);
+  const config = launchConfig(scoped, role, { host, packRoot, active: profile });
+  const route = agentRoute({ role, host, file, profile });
+  const entry = config.models?.roles?.[role] ?? {};
+  const chosen = ['engine', 'transport', 'model'].some(field => entry[field] !== undefined);
+  const explicitEffort = entry.effort;
+  const effortSource = explicitEffort !== undefined || (chosen && namedModelEffort(route, explicitEffort) !== null) ? 'explicit' : 'default';
+  return {
+    role,
+    engine: route.engine,
+    family: route.family ?? engineFamily(route.engine),
+    model: route.model,
+    effort: route.effort,
+    effortSource,
+    session: sessionModel(route.engine, route.model, route.effort),
+  };
 }
 
 const reject = (role, route, reason) => { throw new Error(redactError(`${role} (${route.model}): ${reason}`)); };
@@ -1238,13 +1284,24 @@ export async function runHelper(options, { timeoutMs, sourceEnv = process.env } 
 
 async function main(argv) {
   const [command, ...args] = argv;
-  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task'];
+  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'personal-roles'];
   flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue',
     'project', 'title', 'lead', 'open-target', 'open-model', 'resume');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };
   switch (command) {
+    case 'route': {
+      let profile;
+      if (values['personal-roles'] !== undefined) {
+        const raw = values['personal-roles'].trim();
+        const parsed = raw.startsWith('{') ? JSON.parse(raw) : JSON.parse(fs.readFileSync(raw, 'utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('route: --personal-roles must be a JSON object or file');
+        profile = { roles: parsed };
+      }
+      console.log(JSON.stringify(roleRouteSummary({ role: options.role, host: options.host ?? 'claude-code', file: options.file, profile })));
+      break;
+    }
     case 'render': {
       const route = agentRoute(options);
       const source = fs.readFileSync(options.definition, 'utf8');
@@ -1274,7 +1331,7 @@ async function main(argv) {
       break;
     }
     default:
-      throw new Error('Usage: agent-launch.mjs render|check|stage|recorded|scout|verify --host <host>');
+      throw new Error('Usage: agent-launch.mjs route|render|check|stage|recorded|scout|verify --host <host>');
   }
 }
 

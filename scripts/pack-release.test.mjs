@@ -24,7 +24,7 @@ import {
   releaseVerificationRequired,
   verifyPackRelease,
 } from "./pack-release.mjs";
-import { MAC_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS } from "./gate.mjs";
+import { MAC_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS } from "./host-verification.mjs";
 
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
 
