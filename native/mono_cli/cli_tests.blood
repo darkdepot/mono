@@ -1,0 +1,45 @@
+namespace mono_cli
+
+test "cli help and version print to stdout and return 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        assert dispatch(["--help"]) == 0u8
+        let help_out = std.sys.Stdio.Capture.stdout_text()?
+        assert help_out.contains("docs-check")
+        assert help_out.contains("read-budget")
+        assert help_out.contains("validate-plugin")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["-h"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["--version"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "mono $CLI_VERSION\n"
+    }
+}
+
+test "cli rejects missing and unknown commands with code 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        assert dispatch([]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing command")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["unknown-cmd"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown command 'unknown-cmd'")
+    }
+}
+
+test "cli consumes regex and mono_posix without ffi or std.Unsafe" {
+    let m = regex.Matcher.compile("^[0-9]+\\.[0-9]+\\.[0-9]+$", regex.CompileOptions {})?
+    assert regex.is_match(m, CLI_VERSION)
+    assert !regex.is_match(m, "not-semver")
+
+    provide { mono_posix.MockPosixOps } {
+        mono_posix.MockPosixControl.set_euid(42u32)
+        assert mono_posix.PosixOps.euid() == 42u32
+    }
+
+    provide { mono_posix.LivePosixOps } {
+        let _ = mono_posix.PosixOps.euid()
+    }
+}

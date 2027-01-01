@@ -1,0 +1,116 @@
+namespace mono_posix
+
+// POSIX F_GETFD is 1 on both macOS and Linux.
+priv const F_GETFD: i32 = 1i32
+
+priv fn assert_abs_in_temp(temp_root: str, target: str) {
+    assert temp_root.starts_with("/")
+    assert target.starts_with("/")
+    let prefix = if temp_root.ends_with("/") { temp_root.clone() } else { "$temp_root/" }
+    assert target.starts_with(prefix)
+}
+
+test "mock posix ops cover all five primitives and errors" {
+    provide { MockPosixOps } {
+        MockPosixControl.set_euid(501u32)
+        MockPosixControl.set_stat_uid("/virtual/file", 501u32)
+        MockPosixControl.set_statfs_avail("/virtual", 1_048_576u64)
+
+        assert PosixOps.euid() == 501u32
+        assert PosixOps.stat_uid("/virtual/file", true)? == 501u32
+        assert PosixOps.stat_uid("/virtual/file", false)? == 501u32
+        assert PosixOps.statfs_avail("/virtual")? == 1_048_576u64
+
+        PosixOps.chmod("/virtual/file", 448u32)?
+        PosixOps.set_cloexec(7i32, false)?
+        PosixOps.set_cloexec(7i32, true)?
+
+        let chmods = MockPosixControl.chmod_calls()
+        assert chmods.len() == 1u64
+        assert chmods[0].path == "/virtual/file"
+        assert chmods[0].mode == 448u32
+
+        let cloexecs = MockPosixControl.cloexec_calls()
+        assert cloexecs.len() == 2u64
+        assert cloexecs[0] == CloexecCall { fd: 7i32, enabled: false }
+        assert cloexecs[1] == CloexecCall { fd: 7i32, enabled: true }
+
+        let missing_uid = try PosixOps.stat_uid("/virtual/missing", true)
+        assert missing_uid.is_err()
+        let missing_fs = try PosixOps.statfs_avail("/virtual/missing")
+        assert missing_fs.is_err()
+
+        MockPosixControl.set_chmod_error(.Some(13i32))
+        let chmod_err = try PosixOps.chmod("/virtual/file", 384u32)
+        assert chmod_err.is_err()
+
+        MockPosixControl.set_cloexec_error(.Some(9i32))
+        let cloexec_err = try PosixOps.set_cloexec(7i32, true)
+        assert cloexec_err.is_err()
+    }
+}
+
+test "live posix ops work in an isolated temp directory" {
+    provide { std.sys.Host, LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-posix-test-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let root = std.sys.Fs.resolve(dir.path())?
+        let file = dir.join("sample.txt")?
+        let link = dir.join("sample.link")?
+        let broken = dir.join("broken.link")?
+        let missing = dir.join("does-not-exist")?
+        assert_abs_in_temp(dir.path(), file)
+        assert_abs_in_temp(dir.path(), link)
+        assert_abs_in_temp(dir.path(), broken)
+        assert_abs_in_temp(dir.path(), missing)
+        assert root.starts_with("/")
+
+        std.sys.write_text(file, "hello")?
+        std.sys.Fs.symlink(file, link)?
+        std.sys.Fs.symlink(missing, broken)?
+
+        let me = PosixOps.euid()
+        assert PosixOps.stat_uid(file, true)? == me
+        assert PosixOps.stat_uid(link, false)? == me
+        assert PosixOps.stat_uid(link, true)? == me
+        assert PosixOps.stat_uid(broken, false)? == me
+        let broken_follow = try PosixOps.stat_uid(broken, true)
+        assert broken_follow.is_err()
+
+        PosixOps.chmod(file, 384u32)?
+        let st_ro = std.sys.Fs.stat(file)?
+        assert (st_ro.mode.to_u32() & 511u32) == 384u32
+        PosixOps.chmod(file, 420u32)?
+        let st_rw = std.sys.Fs.stat(file)?
+        assert (st_rw.mode.to_u32() & 511u32) == 420u32
+
+        let avail = PosixOps.statfs_avail(root)?
+        assert avail > 0u64
+
+        let fd = std.sys.Fs.open(file, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        provide { std.os.Libc } {
+            PosixOps.set_cloexec(raw, false)?
+            assert (std.os.Libc.fcntl(raw, F_GETFD, 0i32)? & std.os.FD_CLOEXEC) == 0i32
+            PosixOps.set_cloexec(raw, true)?
+            assert (std.os.Libc.fcntl(raw, F_GETFD, 0i32)? & std.os.FD_CLOEXEC) == std.os.FD_CLOEXEC
+            PosixOps.set_cloexec(raw, false)?
+            assert (std.os.Libc.fcntl(raw, F_GETFD, 0i32)? & std.os.FD_CLOEXEC) == 0i32
+        }
+
+        let bad_fd = try PosixOps.set_cloexec(-1i32, true)
+        assert bad_fd.is_err()
+
+        let nul_path = "$file\u{0}bad"
+        let nul_uid = try PosixOps.stat_uid(nul_path, true)
+        assert nul_uid.is_err()
+        let missing_uid = try PosixOps.stat_uid(missing, true)
+        assert missing_uid.is_err()
+        let missing_chmod = try PosixOps.chmod(missing, 384u32)
+        assert missing_chmod.is_err()
+        let missing_fs = try PosixOps.statfs_avail(missing)
+        assert missing_fs.is_err()
+    }
+}

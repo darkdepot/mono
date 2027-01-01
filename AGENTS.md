@@ -47,3 +47,4 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 ## Deeper Docs
 
 [HANDBOOK.md](HANDBOOK.md) ([Skills](HANDBOOK.md#skills), [Documentation Map](HANDBOOK.md#documentation-map)), `references/contracts/`, `templates/`, `skills/<name>/SKILL.md`.
+Blood `0.0.30` binary (`native/`): `native/AGENTS.md` (rules, UTF-8, FFI in `mono_posix`, `blood check`/`test`/`lint`).

@@ -1,0 +1,16 @@
+Package {
+    name: "mono_posix"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "mono_posix_euid",
+            "mono_posix_stat_uid",
+            "mono_posix_chmod",
+            "mono_posix_statfs_avail",
+            "mono_posix_set_cloexec",
+        ]
+        common: Link {
+            c_sources: ["shim.c"]
+        }
+    }
+}

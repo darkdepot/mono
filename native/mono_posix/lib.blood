@@ -1,0 +1,185 @@
+namespace mono_posix
+
+priv const EINVAL_CODE: i32 = 22i32
+priv const ENOENT_CODE: i32 = 2i32
+
+priv extern service NativePosix {
+    fn euid() -> u32 = "mono_posix_euid"
+    fn stat_uid(path: std.ffi.CStr, follow: i32, mut out_uid: u32) -> i32 fails { std.os.Errno } = "mono_posix_stat_uid"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mono_posix_chmod"
+    fn statfs_avail(path: std.ffi.CStr, mut out_bytes: u64) -> i32 fails { std.os.Errno } = "mono_posix_statfs_avail"
+    fn set_cloexec(fd: i32, enabled: i32) -> i32 fails { std.os.Errno } = "mono_posix_set_cloexec"
+}
+
+pub service PosixOps {
+    fn euid() -> u32
+    fn stat_uid(path: str, follow: bool) -> u32 fails { std.os.Errno }
+    // Expects POSIX permission bits in 0..=07777 (higher bits are truncated on macOS).
+    fn chmod(path: str, mode: u32) fails { std.os.Errno }
+    fn statfs_avail(path: str) -> u64 fails { std.os.Errno }
+    fn set_cloexec(fd: i32, enabled: bool) fails { std.os.Errno }
+}
+
+priv layer LivePosixOpsImpl: PosixOps needs { NativePosix } {
+    fn euid() -> u32 {
+        NativePosix.euid()
+    }
+
+    fn stat_uid(path: str, follow: bool) -> u32 fails { std.os.Errno } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch {
+                std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE },
+            }
+            let uid: u32 = 0u32
+            let _ = NativePosix.stat_uid(cpath, if follow { 1i32 } else { 0i32 }, mut uid)?
+            uid
+        }
+    }
+
+    fn chmod(path: str, mode: u32) fails { std.os.Errno } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch {
+                std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE },
+            }
+            let _ = NativePosix.chmod(cpath, mode)?
+        }
+    }
+
+    fn statfs_avail(path: str) -> u64 fails { std.os.Errno } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch {
+                std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE },
+            }
+            let avail: u64 = 0u64
+            let _ = NativePosix.statfs_avail(cpath, mut avail)?
+            avail
+        }
+    }
+
+    fn set_cloexec(fd: i32, enabled: bool) fails { std.os.Errno } {
+        let _ = NativePosix.set_cloexec(fd, if enabled { 1i32 } else { 0i32 })?
+    }
+}
+
+pub layer LivePosixOps = { NativePosix, LivePosixOpsImpl }
+
+@derive(std.Eq, std.Show)
+pub struct ChmodCall {
+    pub path: str,
+    pub mode: u32,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct CloexecCall {
+    pub fd: i32,
+    pub enabled: bool,
+}
+
+priv struct MockState {
+    euid: u32,
+    uids: Map<str, u32>,
+    avail: Map<str, u64>,
+    chmod_err: Option<i32>,
+    cloexec_err: Option<i32>,
+    chmod_calls: Vec<ChmodCall>,
+    cloexec_calls: Vec<CloexecCall>,
+}
+
+pub service MockPosixControl {
+    fn set_euid(uid: u32)
+    fn set_stat_uid(path: str, uid: u32)
+    fn set_statfs_avail(path: str, bytes: u64)
+    fn set_chmod_error(code: Option<i32>)
+    fn set_cloexec_error(code: Option<i32>)
+    fn chmod_calls() -> Vec<ChmodCall>
+    fn cloexec_calls() -> Vec<CloexecCall>
+}
+
+priv fn release_mock_state(move s: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+pub layer MockPosixOps: PosixOps, MockPosixControl {
+    let state: std.sync.Shared<std.sync.Mutex<MockState>> = std.sync.Shared.new_mutex<MockState>(MockState {
+        euid: 1000u32,
+        uids: Map.new<str, u32>(),
+        avail: Map.new<str, u64>(),
+        chmod_err: .None,
+        cloexec_err: .None,
+        chmod_calls: [],
+        cloexec_calls: [],
+    })
+    defer release_mock_state(move state)
+
+    fn euid() -> u32 {
+        std.sync.Shared.with_mutex(state) { mut st => st.euid }
+    }
+
+    fn stat_uid(path: str, _follow: bool) -> u32 fails { std.os.Errno } {
+        let found: Option<u32> = std.sync.Shared.with_mutex(state) { mut st =>
+            st.uids.lookup(path)
+        }
+        match found {
+            .Some(uid) => uid,
+            .None => fail std.os.Errno { code: ENOENT_CODE },
+        }
+    }
+
+    fn chmod(path: str, mode: u32) fails { std.os.Errno } {
+        let err_code: Option<i32> = std.sync.Shared.with_mutex(state) { mut st =>
+            st.chmod_calls.push(ChmodCall { path: path.clone(), mode })
+            st.chmod_err
+        }
+        if err_code is .Some(code) {
+            fail std.os.Errno { code }
+        }
+    }
+
+    fn statfs_avail(path: str) -> u64 fails { std.os.Errno } {
+        let found: Option<u64> = std.sync.Shared.with_mutex(state) { mut st =>
+            st.avail.lookup(path)
+        }
+        match found {
+            .Some(bytes) => bytes,
+            .None => fail std.os.Errno { code: ENOENT_CODE },
+        }
+    }
+
+    fn set_cloexec(fd: i32, enabled: bool) fails { std.os.Errno } {
+        let err_code: Option<i32> = std.sync.Shared.with_mutex(state) { mut st =>
+            st.cloexec_calls.push(CloexecCall { fd, enabled })
+            st.cloexec_err
+        }
+        if err_code is .Some(code) {
+            fail std.os.Errno { code }
+        }
+    }
+
+    fn set_euid(uid: u32) {
+        std.sync.Shared.with_mutex(state) { mut st => st.euid = uid }
+    }
+
+    fn set_stat_uid(path: str, uid: u32) {
+        std.sync.Shared.with_mutex(state) { mut st => st.uids.insert(path.clone(), uid) }
+    }
+
+    fn set_statfs_avail(path: str, bytes: u64) {
+        std.sync.Shared.with_mutex(state) { mut st => st.avail.insert(path.clone(), bytes) }
+    }
+
+    fn set_chmod_error(code: Option<i32>) {
+        std.sync.Shared.with_mutex(state) { mut st => st.chmod_err = code }
+    }
+
+    fn set_cloexec_error(code: Option<i32>) {
+        std.sync.Shared.with_mutex(state) { mut st => st.cloexec_err = code }
+    }
+
+    fn chmod_calls() -> Vec<ChmodCall> {
+        std.sync.Shared.with_mutex(state) { mut st => st.chmod_calls.clone() }
+    }
+
+    fn cloexec_calls() -> Vec<CloexecCall> {
+        std.sync.Shared.with_mutex(state) { mut st => st.cloexec_calls.clone() }
+    }
+}
