@@ -13,7 +13,7 @@ description: >-
 - `templates/ship-output.md`
 
 Прочитай, когда:
-- `<корень>/references/places.md`: правила чата назвали место работы; найди его в списке и следуй справке.
+- `<корень>/references/places.md`: правила чата назвали среду работы; следуй справке.
 - `AGENTS.md`: на входе в репозиторий.
 - `<корень>/references/worker-contract.md`: для уже начатых фоновых работ.
 - `<корень>/references/contracts/prd.md`: дрейф PRD.

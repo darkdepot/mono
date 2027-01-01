@@ -213,3 +213,57 @@ test('MONO-1480 R3-3: qa.mjs design-snapshot builds direct manifest accepted by 
   assert.notEqual(tampered.status, 0);
   assert.match(tampered.stderr, /approved design files changed/i);
 }, true));
+
+test('MONO-1483: legacy tool=page design fails stale-images without local archive and passes after restoring PNG and JSON from Linear comment', () => fixture(f => {
+  const stateRoot = fs.realpathSync(path.join(f.target, '..'));
+  const env = { ...process.env, MONO_HOST: 'cli' };
+  const ideaGate = path.resolve('scripts/idea-gate.mjs');
+  const qaScript = path.resolve('scripts/orchestrator/qa.mjs');
+  const runNode = (script, ...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+
+  const issueFile = path.join(stateRoot, 'issue-MONO-999.md');
+  fs.writeFileSync(issueFile, f.body);
+  const dumpDir = path.join(f.source, 'design-input');
+  const commentsFile = path.join(dumpDir, 'comments-1.json');
+  const stableCommentUrl = `https://linear.app/darkdepot/project/demo#comment-${recordId}`;
+  fs.writeFileSync(commentsFile, fs.readFileSync(commentsFile, 'utf8')
+    .replace('paper=https://app.paper.design/file/demo', `canvas=${stableCommentUrl} tool=page`));
+
+  // Copy approved files out as downloaded attachments, then wipe the local design archive on clean temp HOME.
+  const downloaded = path.join(stateRoot, 'downloaded-from-linear');
+  fs.cpSync(f.composition.version, downloaded, { recursive: true });
+  fs.rmSync(path.join(process.env.HOME, '.mono-agent-workflow'), { recursive: true, force: true });
+  fs.rmSync(path.join(process.env.HOME, '.mono'), { recursive: true, force: true });
+
+  // Without local archive: route passes, design returns stale-images, design-snapshot exits 1.
+  const routeRes = runNode(ideaGate, 'route', '--mode', 'fresh', '--dump', dumpDir, '--config', f.config);
+  assert.equal(routeRes.status, 0, routeRes.stdout + routeRes.stderr);
+  assert.equal(JSON.parse(routeRes.stdout.trim().split('\n').at(-1)).code, 'pass');
+
+  const missingDesign = runNode(ideaGate, 'design', '--mode', 'fresh', '--dump', dumpDir, '--config', f.config);
+  assert.equal(missingDesign.status, 1, missingDesign.stdout + missingDesign.stderr);
+  assert.equal(JSON.parse(missingDesign.stdout.trim().split('\n').at(-1)).code, 'stale-images');
+
+  const missingSnap = runNode(qaScript, 'design-snapshot',
+    '--root', stateRoot, '--issue', 'MONO-999', '--config', f.config,
+    '--issue-file', issueFile, '--dump', dumpDir, '--project-id', project);
+  assert.equal(missingSnap.status, 1);
+
+  // Restore PNG and JSON into ~/.mono/design/<slug>/approved/<project>/<images[:12]>/ and re-check.
+  const localArchive = path.join(process.env.HOME, '.mono', 'design', 'demo-product', 'approved', project, f.composition.images.slice(0, 12));
+  fs.cpSync(downloaded, localArchive, { recursive: true });
+
+  const restoredDesign = runNode(ideaGate, 'design', '--mode', 'fresh', '--dump', dumpDir, '--config', f.config);
+  assert.equal(restoredDesign.status, 0, restoredDesign.stdout + restoredDesign.stderr);
+  const parsedDesign = JSON.parse(restoredDesign.stdout.trim().split('\n').at(-1));
+  assert.equal(parsedDesign.code, 'pass');
+  assert.equal(parsedDesign.tool, 'page');
+
+  const restoredSnap = runNode(qaScript, 'design-snapshot',
+    '--root', stateRoot, '--issue', 'MONO-999', '--config', f.config,
+    '--issue-file', issueFile, '--dump', dumpDir, '--project-id', project);
+  assert.equal(restoredSnap.status, 0, restoredSnap.stderr);
+  const parsedSnap = JSON.parse(restoredSnap.stdout);
+  assert.equal(parsedSnap.tool, 'page');
+  assert.equal(parsedSnap.images, f.composition.images);
+}, true));
