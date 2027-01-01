@@ -157,8 +157,12 @@ test("bin/mono syntax, permissions, no node/bash/python/locks, default HTTPS fla
   assert.match(args, new RegExp(`https://github\\.com/darkdepot/mono/releases/download/v${fx.version.replaceAll(".", "\\.")}/SHA256SUMS\\.txt`));
 });
 
-test("MONO_BIN priority, exact args ($#, empty, spaces, *), stdin, exit code, and fail-fast", async (t) => {
-  const fx = createEnv(t, { withSpaces: true });
+test("MONO_BIN priority (even with native/ + blood), exact args, stdin, exit code, and fail-fast", async (t) => {
+  const fx = createEnv(t, {
+    withSpaces: true,
+    withNative: true,
+    overrides: { blood: `#!/bin/sh\nprintf 'ran\\n' >> "$HOME/blood.log"\nexit 1\n` },
+  });
   const binPath = path.join(fx.tmp, "custom mono");
   fs.writeFileSync(binPath, fakeBinary("explicit", 42, { echoStdin: true }), { mode: 0o755 });
   const ok = await runAsync(fx.launcher, ["", "a  b", "*"], {
@@ -168,6 +172,7 @@ test("MONO_BIN priority, exact args ($#, empty, spaces, *), stdin, exit code, an
   });
   assert.equal(ok.status, 42);
   assert.equal(ok.stdout, "tag=explicit\nargc=3\narg=<<>>\narg=<<a  b>>\narg=<<*>>\nstdin=<<hello stdin\n>>\n");
+  assert.equal(fs.existsSync(path.join(fx.homeDir, "blood.log")), false, "MONO_BIN must win over native/ build");
 
   const nonExec = path.join(fx.tmp, "noexec");
   fs.writeFileSync(nonExec, "#!/bin/sh\nexit 0\n", { mode: 0o644 });
@@ -346,26 +351,20 @@ test("parallel release downloads and SIGTERM during download leave no temp dirs"
   assert.deepEqual(fs.readdirSync(sigDir), [], "SIGTERM must remove work dir and leave cache empty");
 });
 
-test("local dev build: parallel runs, cache hit, SIGTERM cleanup, MONO_RELEASE_ONLY", async (t) => {
+test("local dev build: parallel runs, cache hit, rebuild on edit, SIGTERM cleanup, MONO_RELEASE_ONLY", async (t) => {
   const bloodStub = `#!/bin/sh
 set -eu
 out=""
 while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
 printf 'build\\n' >> "$HOME/builds.log"
 printf 'noisy compiler stdout\\n'
-if [ -f "$HOME/mutate-file" ]; then
-  printf 'fn main() { /* mutated */ }\\n' > "$(cat "$HOME/mutate-file")"
-fi
 if [ -f "$HOME/hang-marker" ]; then
   printf 'ready\\n' > "$(cat "$HOME/hang-marker")"
   exec sleep 30
 fi
 sleep 0.12
-cat > "$out" <<'EOF'
-#!/bin/sh
-printf 'tag=dev\\nargc=%s\\n' "$#"
-for a in "$@"; do printf 'arg=<<%s>>\\n' "$a"; done
-EOF
+ver="$(cat mono_cli/main.blood)"
+printf '#!/bin/sh\\nprintf "tag=dev\\\\nsrc=%%s\\\\nargc=%%s\\\\n" "%s" "$#"\\nfor a in "$@"; do printf "arg=<<%%s>>\\\\n" "$a"; done\\n' "$ver" > "$out"
 chmod 0755 "$out"
 `;
   const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
@@ -378,8 +377,8 @@ chmod 0755 "$out"
   ]);
   assert.equal(b1.status, 0, b1.stderr);
   assert.equal(b2.status, 0, b2.stderr);
-  assert.equal(b1.stdout, "tag=dev\nargc=3\narg=<<>>\narg=<<one  two>>\narg=<<*>>\n");
-  assert.equal(b2.stdout, "tag=dev\nargc=1\narg=<<three>>\n");
+  assert.equal(b1.stdout, "tag=dev\nsrc=fn main() {}\nargc=3\narg=<<>>\narg=<<one  two>>\narg=<<*>>\n");
+  assert.equal(b2.stdout, "tag=dev\nsrc=fn main() {}\nargc=1\narg=<<three>>\n");
   const hashDirs = fs.readdirSync(devRoot);
   assert.equal(hashDirs.length, 1);
   assert.deepEqual(fs.readdirSync(path.join(devRoot, hashDirs[0])), ["mono"]);
@@ -391,6 +390,14 @@ chmod 0755 "$out"
   assert.equal(hit.status, 0, hit.stderr);
   assert.equal(fs.readFileSync(buildLog, "utf8").trim().split("\n").length, countBeforeHit);
 
+  // Editing source between two successful builds rebuilds and runs the new binary
+  fs.writeFileSync(path.join(fx.packDir, "native", "mono_cli", "main.blood"), "fn main() { /* v2 */ }\n");
+  const rebuilt = await runAsync(fx.launcher, ["v2"], { env: fx.env() });
+  assert.equal(rebuilt.status, 0, rebuilt.stderr);
+  assert.equal(rebuilt.stdout, "tag=dev\nsrc=fn main() { /* v2 */ }\nargc=1\narg=<<v2>>\n");
+  assert.equal(fs.readFileSync(buildLog, "utf8").trim().split("\n").length, countBeforeHit + 1);
+  assert.equal(fs.readdirSync(devRoot).length, 2);
+
   // MONO_RELEASE_ONLY=1 bypasses local build and uses release cache
   const relBin = path.join(fx.monoHome, "bin", fx.version, `mono-${HOST_PLATFORM}`);
   fs.mkdirSync(path.dirname(relBin), { recursive: true });
@@ -398,7 +405,7 @@ chmod 0755 "$out"
   const relOnly = await runAsync(fx.launcher, ["skip-dev"], { env: fx.env({ MONO_RELEASE_ONLY: "1" }) });
   assert.equal(relOnly.status, 0, relOnly.stderr);
   assert.equal(relOnly.stdout, "tag=release-only\nargc=1\narg=<<skip-dev>>\n");
-  assert.equal(fs.readFileSync(buildLog, "utf8").trim().split("\n").length, countBeforeHit);
+  assert.equal(fs.readFileSync(buildLog, "utf8").trim().split("\n").length, countBeforeHit + 1);
 
   // SIGTERM during local build leaves no temp dirs or binary in dev cache
   const fxSig = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
@@ -415,8 +422,9 @@ chmod 0755 "$out"
   }
 });
 
-test("unreadable native/ source aborts local build before invoking blood", async (t) => {
+test("unreadable native/ file or directory (find error) aborts local build before invoking blood", async (t) => {
   const bloodStub = `#!/bin/sh\nprintf 'ran\\n' >> "$HOME/builds.log"\nexit 0\n`;
+  // Unreadable source file
   const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
   const srcFile = path.join(fx.packDir, "native", "mono_cli", "main.blood");
   fs.chmodSync(srcFile, 0o000);
@@ -425,24 +433,66 @@ test("unreadable native/ source aborts local build before invoking blood", async
   assert.notEqual(res.status, 0, "unreadable native/ source must fail");
   assert.equal(fs.existsSync(path.join(fx.homeDir, "builds.log")), false, "blood must not run on hash error");
   assert.equal(fs.existsSync(path.join(fx.xdgCache, "mono", "dev")), false);
+
+  // Unreadable subdirectory causes find error
+  const fxDir = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const badSub = path.join(fxDir.packDir, "native", "locked");
+  fs.mkdirSync(badSub, { recursive: true });
+  fs.chmodSync(badSub, 0o000);
+  fxDir.trackChmod(badSub, 0o755);
+  const dirRes = await runAsync(fxDir.launcher, [], { env: fxDir.env() });
+  assert.notEqual(dirRes.status, 0, "find error in native/ must abort build");
+  assert.equal(fs.existsSync(path.join(fxDir.homeDir, "builds.log")), false, "blood must not run on find error");
+  assert.equal(fs.existsSync(path.join(fxDir.xdgCache, "mono", "dev")), false);
 });
 
-test("source mutated during local build is rejected and never cached", async (t) => {
+test("source mutated or edited-and-reverted during local build is rejected and never cached", async (t) => {
   const bloodStub = `#!/bin/sh
 set -eu
 out=""
 while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
-printf 'fn main() { /* mutated */ }\\n' > "$(cat "$HOME/mutate-file")"
+target="$(cat "$HOME/mutate-file")"
+sleep 0.05
+if [ -f "$HOME/revert-back" ]; then
+  orig="$(cat "$target")"
+  printf 'fn main() { /* transient */ }\\n' > "$target"
+  printf '%s\\n' "$orig" > "$target"
+else
+  printf 'fn main() { /* mutated */ }\\n' > "$target"
+fi
 printf '#!/bin/sh\\nexit 0\\n' > "$out"
 chmod 0755 "$out"
 `;
-  const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
-  fs.writeFileSync(path.join(fx.homeDir, "mutate-file"), path.join(fx.packDir, "native", "mono_cli", "main.blood"));
-  const res = await runAsync(fx.launcher, [], { env: fx.env() });
-  assert.notEqual(res.status, 0, "mid-build source change must fail");
-  assert.match(res.stderr, /исходники изменились во время сборки/i);
-  const devRoot = path.join(fx.xdgCache, "mono", "dev");
-  for (const h of fs.existsSync(devRoot) ? fs.readdirSync(devRoot) : []) {
-    assert.deepEqual(fs.readdirSync(path.join(devRoot, h)), [], "mutated build must leave dev cache clean");
+  for (const revert of [true, false]) {
+    const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+    fs.writeFileSync(path.join(fx.homeDir, "mutate-file"), path.join(fx.packDir, "native", "mono_cli", "main.blood"));
+    if (revert) fs.writeFileSync(path.join(fx.homeDir, "revert-back"), "1");
+    const res = await runAsync(fx.launcher, [], { env: fx.env() });
+    assert.notEqual(res.status, 0, `mid-build change (revert=${revert}) must fail`);
+    assert.match(res.stderr, /changed during build/i);
+    const devRoot = path.join(fx.xdgCache, "mono", "dev");
+    for (const h of fs.existsSync(devRoot) ? fs.readdirSync(devRoot) : []) {
+      assert.deepEqual(fs.readdirSync(path.join(devRoot, h)), [], `dev cache must stay clean (revert=${revert})`);
+    }
   }
+});
+
+test("relative PATH entry for blood works after cd native", async (t) => {
+  const fx = createEnv(t, { withNative: true });
+  const toolsDir = path.join(fx.tmp, "tools");
+  fs.mkdirSync(toolsDir, { recursive: true });
+  fs.writeFileSync(path.join(toolsDir, "blood"), `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+printf '#!/bin/sh\\nprintf "rel-blood:%%s\\\\n" "$*"\\n' > "$out"
+chmod 0755 "$out"
+`, { mode: 0o755 });
+  const shellBin = fs.existsSync("/bin/dash") ? "/bin/dash" : "/bin/sh";
+  const res = await runAsync(shellBin, [path.relative(fx.tmp, fx.launcher), "ok"], {
+    cwd: fx.tmp,
+    env: fx.env({ PATH: `./tools:${fx.minPath}` }),
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, "rel-blood:ok\n");
 });

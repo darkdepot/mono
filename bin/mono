@@ -39,10 +39,8 @@ exec_target() {
 
 # 1. Explicit MONO_BIN (highest priority, no fallback).
 if [ -n "${MONO_BIN:-}" ]; then
-  mono_bin="$MONO_BIN"
-  case "$mono_bin" in */*) ;; *) mono_bin="./$mono_bin" ;; esac
-  [ -f "$mono_bin" ] && [ -x "$mono_bin" ] || fail "MONO_BIN is missing or not executable: $MONO_BIN"
-  exec_target "$mono_bin" "$@"
+  [ -f "$MONO_BIN" ] && [ -x "$MONO_BIN" ] || fail "MONO_BIN is missing or not executable: $MONO_BIN"
+  exec_target "$MONO_BIN" "$@"
 fi
 
 resolve_pack_root() {
@@ -94,8 +92,10 @@ sha256_of() {
 
 make_work_dir() {
   wd_parent="$1"; wd_ts="$(date +%s 2>/dev/null || printf 0)"; wd_i=0
+  wd_host="$(uname -n 2>/dev/null | LC_ALL=C tr -cd '0-9A-Za-z_-' || :)"
+  [ -n "$wd_host" ] || wd_host="host"
   while :; do
-    wd_try="$wd_parent/.tmp.$$.$wd_ts.$wd_i"
+    wd_try="$wd_parent/.tmp.$wd_host.$$.$wd_ts.$wd_i"
     work_dir="$wd_try"
     if mkdir -- "$wd_try" 2>/dev/null; then return 0; fi
     work_dir=""
@@ -111,15 +111,27 @@ run_interruptible() {
   return "$rc"
 }
 
+abs_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    */*) printf '%s/%s\n' "$(cd -P -- "${1%/*}" && pwd -P)" "${1##*/}" ;;
+    *) printf '%s/%s\n' "$(pwd -P)" "$1" ;;
+  esac
+}
+
 find_blood() {
-  if fb="$(command -v blood 2>/dev/null || :)" && [ -n "$fb" ] && [ -f "$fb" ] && [ -x "$fb" ]; then printf '%s\n' "$fb"; return 0; fi
-  if [ -n "${HOME:-}" ] && [ -f "$HOME/.blood/bin/blood" ] && [ -x "$HOME/.blood/bin/blood" ]; then printf '%s\n' "$HOME/.blood/bin/blood"; return 0; fi
+  if fb="$(command -v blood 2>/dev/null || :)" && [ -n "$fb" ] && [ -f "$fb" ] && [ -x "$fb" ]; then abs_path "$fb"; return 0; fi
+  if [ -n "${HOME:-}" ] && [ -f "$HOME/.blood/bin/blood" ] && [ -x "$HOME/.blood/bin/blood" ]; then abs_path "$HOME/.blood/bin/blood"; return 0; fi
   return 1
 }
 
+native_list_files() {
+  (cd "$pack_root/native" && find . \( -name '.blood' -o -name 'target' -o -name '.git' \) -prune -o \
+    -type f \( -name 'workspace.blood' -o -name 'package.lock' -o -name '*.blood' -o -name '*.c' -o -name '*.h' \) "$@" -print)
+}
+
 native_fingerprint() {
-  fp_raw="$(cd "$pack_root/native" && find . \( -name '.blood' -o -name 'target' -o -name '.git' \) -prune -o \
-    -type f \( -name 'workspace.blood' -o -name 'package.lock' -o -name '*.blood' -o -name '*.c' -o -name '*.h' \) -print)" || return 1
+  fp_raw="$(native_list_files)" || return 1
   fp_files="$(printf '%s\n' "$fp_raw" | LC_ALL=C sort)" || return 1
   fp_body="$(
     cd "$pack_root/native" || exit 1
@@ -219,13 +231,18 @@ if [ "${MONO_RELEASE_ONLY:-0}" != "1" ] && [ -f "$pack_root/native/workspace.blo
     [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
     mkdir -p -- "$dev_dir" || fail "cannot create dev cache directory: $dev_dir"
     make_work_dir "$dev_dir"
+    build_mark="$work_dir/.mark"
+    : > "$build_mark" || fail "cannot create build marker: $build_mark"
     tmp_bin="$work_dir/mono"
     (cd "$pack_root/native" && exec "$blood_bin" build --release --opt 3 -o "$tmp_bin" mono_cli.main >&2) &
     child_pid=$!; if wait "$child_pid"; then build_rc=0; else build_rc=$?; fi; child_pid=""
     [ "$build_rc" -eq 0 ] || fail "local blood build failed (exit $build_rc)"
     [ -s "$tmp_bin" ] || fail "local blood build produced an empty binary"
     dev_hash_after="$(native_fingerprint)" || fail "failed to re-hash native/ sources"
-    [ "$dev_hash_after" = "$dev_hash" ] || fail "исходники изменились во время сборки, запусти ещё раз"
+    newer_files="$(native_list_files -newer "$build_mark")" || fail "failed to check native/ source mtimes"
+    if [ "$dev_hash_after" != "$dev_hash" ] || [ -n "$newer_files" ]; then
+      fail "native/ sources changed during build; please retry"
+    fi
     chmod 0755 "$tmp_bin" && mv -f -- "$tmp_bin" "$dev_bin" || fail "cannot install built binary into cache"
     exec_target "$dev_bin" "$@"
   fi
