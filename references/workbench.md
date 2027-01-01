@@ -27,7 +27,7 @@ node "$pack/scripts/workbench.mjs" product
 - **Ревьюер (`mono:review code`)**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, имя `<КЛЮЧ> · ревью`, модель другого семейства). Только чтение, проверяет открытый PR на точном `HEAD` и возвращает вердикт и замечания сообщением.
 - **Второе мнение (`references/second-voice.md`)**: по запросу или при споре — `spawn_agent` (`relation: "child"`, `worktree: "shared"`, имя `Второе мнение: <тема>`, модель другого семейства).
 - **Идея, проект и этапы на другой модели**:
-  - Новая идея (`stage-idea` без `--project`): `agent-launch.mjs stage ...` всегда возвращает `spawnAgent` (`relation: "child"`, `worktree: "new"`, понятное имя без внутренних кодов); открывай свежую сессию через `spawn_agent`, прошлую не переиспользуй. Внутри уже отдельной сессии идеи вторую не открывай. Очевидную мелочь на один PR оформи на месте (`mono:issue`, без помощника и `before/after`) и после одного согласия запусти исполнителя (исключение общей команды Linear — ниже).
+  - Новая идея (`stage-idea` без `--project`): `agent-launch.mjs stage ...` всегда возвращает `spawnAgent` (`relation: "child"`, `worktree: "new"`, понятное имя без внутренних кодов); открывай свежую сессию через `spawn_agent`, прошлую не переиспользуй. Внутри уже отдельной сессии идеи вторую не открывай. Очевидную мелочь на один PR и находки агента веди на месте по `skills/idea/references/task.md` (без помощника и `before/after`) и после одного согласия запускай исполнителя (исключение общей команды Linear — ниже).
   - Сессия проекта: после утверждения проекта (и для `К1` инициативы по правилу ведущего) открой `spawn_agent` (`relation: "child"`, `worktree: "new"`, имя по проекту) с ссылкой на проект, строкой ведущего, границей и тем, что вернуть, и скажи владельцу, где она.
   - Этап существующего проекта на другой модели (`agent-launch.mjs stage` с `--open-target` и `--open-model` из `list_agent_models`): если сессия прошлого этапа этого проекта уже открыта с теми же `target` и `model`, передай `task` через `message_agent`, иначе открой `spawn_agent` (с разовым выбором владельца в `task`) и назови сессию владельцу.
 - **Возобновление после сна, обрыва или лимита**: найди сессию в `list_agents` (`scope: "tree"` и `scope: "workbench"`, включая архивные) и напиши ей через `message_agent` (сообщение возвращает архивную сессию; конец лимита: Claude показывает `status: error`, Antigravity отвечает текстом о квоте). Если сессия не отвечает или кончился лимит, открой новую сессию на доступной модели в той же ветке и PR.
@@ -38,7 +38,7 @@ node "$pack/scripts/workbench.mjs" product
 
 Запись родителя в Linear не требует `before --tool` (оставайся в пределах цели и перечитывай объекты по UUID).
 
-Общие плагинные роли: `mono:idea`, `mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`, `mono:qa`, `mono:{linear,code,web}-scout`. Перед запуском или продолжением помощника этапа в чате Claude (для очевидной мелочи на месте по `mono:issue` не вызывают):
+Общие плагинные роли: `mono:idea`, `mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:qa`, `mono:{linear,code,web}-scout`. Перед запуском или продолжением помощника этапа в чате Claude (для очевидной мелочи на месте по `skills/idea/references/task.md` не вызывают):
 
 ```sh
 target='{"project":"P-Q-23","projectId":"<UUID>"}'
@@ -48,7 +48,7 @@ node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$st
 ```
 
 - `$read_id` (необязательный `--read "$read_id"`): ID вызова `RetrieveEntities` родителя в Linear. Продукт, конфиг, корень пака и цель передавай в тексте задания; отличающиеся параметры `model`/`effort` бери из `agentParams` (совпадающие с шапкой роли не передавай).
-- Для создания проекта (`idea`): `target='{"create":true}'` (с `initiativeId` при привязке). Для новой самостоятельной задачи (`--role issue`, проверка `--role stage-handoff`): `target='{"create":true,"projectId":null}'`. Для зарегистрированной самостоятельной задачи: `{"issue":"Q-1","issueId":"<UUID>","projectId":null}`. Для `design` инструмент (Paper, Wonder, Figma) передавай в задании.
+- Для создания проекта (`idea`): `target='{"create":true}'` (с `initiativeId` при привязке). Для новой самостоятельной задачи (`--role idea`, проверка `--role stage-idea`): `target='{"create":true,"projectId":null}'`. Для зарегистрированной самостоятельной задачи: `{"issue":"Q-1","issueId":"<UUID>","projectId":null}`. Для `design` инструмент (Paper, Wonder, Figma) передавай в задании.
 - Вложи `order` из `before` в задание субагенту; продолжай через `SendMessage`. Внутренние разведчики `mono:linear-scout`/`mono:code-scout` запускаются напрямую; `mono:web-scout` — только карантинной командой `claude-cli` ([scout-launch.md](scout-launch.md)).
 - После возврата помощника при необходимости проверь завершение через `workbench.mjs after --agent "$agent_id" --name "$name" --session "$session" --target "$target"`.
 

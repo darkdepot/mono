@@ -58,19 +58,19 @@ test('standalone issue targets: creation, roles and registration after creation'
   const newUuid = '00000000-0000-4000-a000-000000000099';
   const createTarget = { create: true, projectId: null };
   const scoped = { ...binding, targets: { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] } };
-  for (const denied of ['idea', 'idea-linear-scout', 'handoff', 'qa', 'research', 'discovery', 'tech-evaluation']) {
+  for (const denied of ['issue', 'idea-linear-scout', 'handoff', 'qa', 'research', 'discovery', 'tech-evaluation']) {
     assert.throws(() => checkLinearTarget(scoped, createTarget, denied), mismatch, `creating an issue is denied for ${denied}`);
   }
-  for (const wrong of [{ ...createTarget, initiativeId: issue }, { ...createTarget, issue: 'Q-99' }, { create: true }, target]) {
-    assert.throws(() => checkLinearTarget(scoped, wrong, 'issue'), mismatch, JSON.stringify(wrong));
+  for (const wrong of [{ ...createTarget, initiativeId: issue }, { ...createTarget, issue: 'Q-99' }]) {
+    assert.throws(() => checkLinearTarget(scoped, wrong, 'idea'), mismatch, JSON.stringify(wrong));
   }
-  for (const role of ['issue', 'orchestrator']) checkLinearTarget(scoped, createTarget, role);
+  for (const role of ['idea', 'orchestrator']) checkLinearTarget(scoped, createTarget, role);
 
   // An unregistered standalone issue is refused by all roles. After registration, handoff stays refused.
   const created = { issue: 'Q-99', issueId: newUuid, projectId: null };
-  for (const role of ['orchestrator', 'qa', 'issue']) assert.throws(() => checkLinearTarget(scoped, created, role), unregistered, role);
+  for (const role of ['orchestrator', 'qa', 'idea']) assert.throws(() => checkLinearTarget(scoped, created, role), unregistered, role);
   const registered = { ...binding, targets: { projectIds: [project], standaloneIssueIds: [newUuid], initiativeIds: [] } };
-  for (const role of ['orchestrator', 'qa', 'issue']) checkLinearTarget(registered, created, role);
+  for (const role of ['orchestrator', 'qa', 'idea']) checkLinearTarget(registered, created, role);
   for (const row of [scoped, registered]) assert.throws(() => checkLinearTarget(row, created, 'handoff'), mismatch);
   assert.throws(() => checkLinearTarget(registered, { ...created, project: 'P-Q-23' }, 'orchestrator'), mismatch);
 });
@@ -99,6 +99,6 @@ test('MONO-1082 / MONO-1076: rejected tool calls, arbitrary schema/read order, a
     errRes('c-fail', 'validation error'),
     call('c-ok', linear + 'CreateIssue', { team: { id: team }, title: 'second try' }),
     okRes('c-ok', { id: issue, entityName: 'Issue', identifier: task.id, url: task.url, team: { id: team }, project: null }),
-  ], { target: { create: true, projectId: null }, id: 'issue', complete: true });
+  ], { target: { create: true, projectId: null }, id: 'idea', complete: true });
   assert.deepEqual(created, { issue: task.id, issueId: issue, projectId: null });
 });

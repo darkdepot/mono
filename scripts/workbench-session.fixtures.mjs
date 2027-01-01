@@ -30,6 +30,7 @@ import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { qaPublicationTask } from './qa-publication.mjs';
 import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
+import { computeManifestDigest, RELEASE_MANIFEST_FILE, RELEASE_STORE_SCHEMA } from './pack-releases.mjs';
 
 const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
 // Use separate release trees so that every hook checks the real package
@@ -1816,7 +1817,7 @@ test('MONO-1082 / MONO-1076: stage recovers after a rejected call, new tool, mis
   f.env.CLAUDE_CONFIG_DIR = origConfig;
 
   // 3. Failed CreateIssue followed by successful CreateIssue still extracts `created` in workbench.mjs after.
-  const iss = fixture(t, 'claude', 'issue', 'work', true, 'demo');
+  const iss = fixture(t, 'claude', 'idea', 'work', true, 'demo');
   ok(iss.launch());
   iss.parent.push(iss.call);
   iss.child.push(
@@ -2009,4 +2010,59 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatch
 
   write(f.file, { ...currentConfig, projectName: 'other', linearTeam: 'Renamed Team' });
   refused(f.run([wb, 'product']), /изменён продукт/, 1);
+});
+
+test('MONO-1491: Claude session accepts workbench.mjs product and qa.mjs from verified same-version release dir while refusing stale or foreign dirs', t => {
+  const f = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo');
+  const sha = '1'.repeat(40);
+  const version = f.ready.version;
+  const releasesRoot = path.join(path.dirname(path.dirname(f.shared)), 'releases');
+  const makeRelease = (dir, commit, ver = version) => {
+    cloneTree(pack, dir);
+    fs.writeFileSync(path.join(dir, 'VERSION'), ver + '\n');
+    const core = {
+      schema: RELEASE_STORE_SCHEMA,
+      tag: 'v' + ver,
+      version: ver,
+      commit,
+      tree: 'a'.repeat(40),
+      algorithm: 'sha1',
+      surfaceRevision: 1,
+      entryPaths: { skills: 'skills', references: 'references', templates: 'templates', scripts: 'scripts', agents: 'agents', versionFile: 'VERSION' },
+      files: { VERSION: { mode: '100644', hash: 'a'.repeat(40) } },
+    };
+    const manifest = { ...core, manifestSha256: computeManifestDigest(core), publishedAt: '2027-01-01T00:00:00.000Z' };
+    write(path.join(dir, RELEASE_MANIFEST_FILE), manifest);
+  };
+
+  const releaseDir = path.join(releasesRoot, sha);
+  makeRelease(releaseDir, sha);
+  const releaseWb = path.join(releaseDir, 'scripts/workbench.mjs');
+  const releaseQa = path.join(releaseDir, 'scripts/orchestrator/qa.mjs');
+
+  // 1. Unbound Claude session: workbench.mjs product and qa.mjs both succeed from verified same-version release dir.
+  delete f.env.MONO_BOUND_PACK_ROOT;
+  const prod = ok(f.run([releaseWb, 'product']));
+  assert.equal(prod.product, 'demo');
+  const head = 'a'.repeat(40);
+  const expectedFile = write(path.join(f.root, 'expected-rel.json'), {
+    workbench: prod.workbench, issue: 'Q-1', issueId: issue, projectId: project, head, scope: 'task',
+    evidenceRoot: path.join(f.root, 'qa', 'Q-1', head),
+  });
+  ok(f.run([releaseQa, 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', 'Q-1', '--head', head, '--part', 'expected', '--file', expectedFile]));
+
+  // 2. Bound to the same active profile pack root: verified same-version release dir also succeeds.
+  f.env.MONO_BOUND_PACK_ROOT = pack;
+  assert.equal(ok(f.run([releaseWb, 'product'])).product, 'demo');
+  delete f.env.MONO_BOUND_PACK_ROOT;
+
+  // 3. Stale/wrong-commit release dir under releases/ is refused.
+  const staleDir = path.join(releasesRoot, '2'.repeat(40));
+  makeRelease(staleDir, '2'.repeat(40));
+  refused(f.run([path.join(staleDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
+
+  // 4. Directory outside releases/ with matching manifest is refused.
+  const foreignDir = path.join(f.env.HOME, 'foreign-release');
+  makeRelease(foreignDir, sha);
+  refused(f.run([path.join(foreignDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
 });

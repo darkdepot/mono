@@ -47,7 +47,6 @@ const EXPECTED_SKILLS = [
   "handoff",
   "idea",
   "implementation",
-  "issue",
   "orchestrator",
   "qa",
   "research",
@@ -214,14 +213,6 @@ function validateReadBudgetFixtures() {
       "Handoff examples reference must remain a discoverable conditional input");
     const total = expected.reduce((sum, file) => sum + fs.statSync(path.join(root, file)).size, 0);
     require(budget.bytes === total, "Handoff actual mandatory byte total differs");
-  });
-  fixture("Issue actual mandatory inputs and byte total", () => {
-    const expected = ["skills/issue/SKILL.md", "skills/issue/references/run.md"].sort();
-    const budget = measureReadBudget(root, { skills: ["issue"], includeConditional: false });
-    require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
-      "Issue mandatory file set differs from the stage and its entry reference");
-    const total = expected.reduce((sum, file) => sum + Buffer.byteLength(read(file)), 0);
-    require(budget.bytes === total, "Issue actual mandatory byte total differs");
   });
   fixture("Implement actual mandatory inputs and byte total", () => {
     const expected = ["skills/implementation/SKILL.md", "skills/implementation/references/start.md", "references/execution-quality.md"].sort();
@@ -440,7 +431,6 @@ const PLUGIN_AGENTS = [
   ["design", "stage-design"],
   ["tech-evaluation", "stage-tech-evaluation"],
   ["handoff", "stage-handoff"],
-  ["issue", "stage-handoff"],
   ["qa", "qa"],
 ];
 function pluginAgentFaults(text, name, role) {
@@ -763,7 +753,7 @@ function validateArtifactContractParity() {
       prefix: "PC",
       contractPath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "21082954ba6bb794f01627f7743012e40d502aa2df2d5645fcbe21cc008661f6",
+      contractFingerprint: "2c363817ec02d8ed3a2548cfcf8d2b3c149de62bd530a88d472f634bc3a0054f",
       contractConsumers: [
         "skills/idea/SKILL.md",
         "skills/handoff/SKILL.md",
@@ -794,8 +784,8 @@ function validateArtifactContractParity() {
       prefix: "IS",
       contractPath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "08234cab3c34e6ac2de4ac1d39d5a8419de54b2986e7572ba7b21fb87d737ca9",
-      contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
+      contractFingerprint: "9b4d41a17860e2bb988095ca8f5211b1d36e0b02b09729731f82b47a20e00e9d",
+      contractConsumers: ["skills/handoff/SKILL.md"],
     },
   };
 
@@ -893,7 +883,7 @@ function validateRepairAndRoutingContract() {
 
   const routingOverlapFixtures = [
     ["existing-project-pre-ship-drift", "mono:ship"],
-    ["issue-only-body-edit", "mono:issue"],
+    ["issue-only-body-edit", "mono:idea"],
     ["existing-project-targeted-repair", "mono:handoff repair"],
     ["prd-before-package-approval", "mono:discovery"],
   ];
@@ -1107,111 +1097,6 @@ function validateProjectConfigBehavior() {
 }
 
 // Agent rules stay prose; only ordered step identities and their machine inputs
-// are pinned. Live execution is checked by review and the orchestrator's S5 run.
-const ISSUE_DECISION_STEPS = {
-  start: ["label", "approval-comment", "linear-readback", "owner-author", "live-fingerprint", "permit-marker", "handoff"],
-  edit: ["body-write", "linear-readback", "live-fingerprint", "superseded-marker"],
-};
-const ISSUE_STEP_INPUTS = {
-  "issue-start:label": ["issue-only"],
-  "issue-start:linear-readback": ["RetrieveEntities", "<start-issue-response.json>"],
-  "issue-start:approval-comment": ["Отпечаток:", "Owner principal:", "--owner-principal"],
-  "issue-start:owner-author": ["--verify-owner"],
-  "issue-start:live-fingerprint": ["--emit-fingerprint"],
-  "issue-edit:linear-readback": ["RetrieveEntities", "<edit-issue-response.json>"],
-  "issue-edit:live-fingerprint": ["--emit-fingerprint"],
-};
-
-
-const ISSUE_DESCRIPTION_EXTRACTOR = 'const fs=require("node:fs"); const raw=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const issue=raw.entities?.[0]??raw; if(typeof issue.description!=="string") throw new Error("Issue description missing"); fs.writeFileSync(process.argv[2],issue.description);';
-const ISSUE_STEP_COMMANDS = Object.fromEntries(["start", "edit"].map(lane => [
-  `issue-${lane}:live-fingerprint`, [
-    `node -e '${ISSUE_DESCRIPTION_EXTRACTOR}' '<${lane}-issue-response.json>' '<${lane}-live-issue.md>'`,
-    `node '<pack-root>/scripts/resolve-issue-context.mjs' --issue '<${lane}-live-issue.md>' --emit-fingerprint`,
-  ],
-]));
-
-function issueDecisionStepErrors(source) {
-  const errors = [];
-  const steps = [...source.matchAll(/^(\d+)\. `(issue-(start|edit):[^`]+)`([^]*?)(?=^\d+\. `issue-|^## |$(?![^]))/gm)];
-  for (const [lane, names] of Object.entries(ISSUE_DECISION_STEPS)) {
-    const expected = names.map(name => `issue-${lane}:${name}`);
-    const actual = steps.filter(step => step[3] === lane);
-    if (JSON.stringify(actual.map(step => step[2])) !== JSON.stringify(expected) || actual.some((step, index) => Number(step[1]) !== index + 1)) {
-      errors.push(`issue decision steps ${lane}: missing, duplicate or out-of-order step`);
-    }
-    for (const id of expected) {
-      requireMachineToken(id);
-      const step = actual.find(step => step[2] === id);
-      for (const token of ISSUE_STEP_INPUTS[id] ?? []) {
-        requireMachineToken(token);
-        if (!step?.[4].includes(`\`${token}\``)) errors.push(`issue decision steps ${id}: missing ${token}`);
-      }
-      let previous = -1;
-      for (const command of ISSUE_STEP_COMMANDS[id] ?? []) {
-        requireMachineToken(command);
-        const at = step?.[4].indexOf(command) ?? -1;
-        if (at < 0 || at <= previous) errors.push(`issue decision commands ${id}: missing or out-of-order ${command}`);
-        previous = at;
-      }
-    }
-  }
-  return errors;
-}
-
-function validateIssueDecisionSteps() {
-  const source = read("skills/issue/references/decisions.md");
-  failures.push(...issueDecisionStepErrors(source));
-  for (const [lane, names] of Object.entries(ISSUE_DECISION_STEPS)) {
-    for (const name of names) {
-      const id = `issue-${lane}:${name}`;
-      const missing = source.replace(new RegExp(`^\\d+\\. \x60${id}\x60`, "m"), "Removed step");
-      if (!issueDecisionStepErrors(missing).some(error => error.startsWith(`issue decision steps ${lane}:`))) fail(`issue decision fixture missing ${id}: accepted`);
-    }
-    const first = `issue-${lane}:${names[0]}`, last = `issue-${lane}:${names.at(-1)}`;
-    const swapped = source.replace(`\`${first}\``, "SWAP_STEP").replace(`\`${last}\``, `\`${first}\``).replace("SWAP_STEP", `\`${last}\``);
-    if (!issueDecisionStepErrors(swapped).some(error => error.startsWith(`issue decision steps ${lane}:`))) fail(`issue decision fixture reordered ${lane}: accepted`);
-  }
-  for (const [id, tokens] of Object.entries(ISSUE_STEP_INPUTS)) {
-    for (const token of tokens) {
-      const changed = source.replace(new RegExp(`(^\\d+\\. \x60${id}\x60[^]*?)(?=^\\d+\\. \x60issue-|^## |$(?![^]))`, "m"), step => step.replaceAll(`\`${token}\``, "omitted input"));
-      if (!issueDecisionStepErrors(changed).some(error => error.startsWith(`issue decision steps ${id}:`))) fail(`issue decision fixture ${id} without ${token}: accepted`);
-    }
-  }
-  for (const [id, commands] of Object.entries(ISSUE_STEP_COMMANDS)) {
-    for (const command of commands) {
-      const missing = source.replace(command, "omitted command");
-      if (!issueDecisionStepErrors(missing).some(error => error.startsWith(`issue decision commands ${id}:`))) fail(`issue decision fixture ${id} missing command: accepted`);
-      const wrongFile = source.replace(command, command.replace(/<(?:start|edit)-(?:issue-response\.json|live-issue\.md)>/g, "<old-local-file>"));
-      if (!issueDecisionStepErrors(wrongFile).some(error => error.startsWith(`issue decision commands ${id}:`))) fail(`issue decision fixture ${id} stale file: accepted`);
-    }
-    const reversed = source.replace(commands[0], "SWAP_COMMAND").replace(commands[1], commands[0]).replace("SWAP_COMMAND", commands[1]);
-    if (!issueDecisionStepErrors(reversed).some(error => error.startsWith(`issue decision commands ${id}:`))) fail(`issue decision fixture ${id} reversed commands: accepted`);
-  }
-  // Execute the documented extractor on JSON: preserve every byte of the body,
-  // including escapes/newlines; a missing description must not reuse an old file.
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-issue-live-body-"));
-  try {
-    const response = path.join(scratch, "response.json"), bodyFile = path.join(scratch, "body.md");
-    const body = JSON.parse(read("scripts/fixtures/issue-recovery.json"))[0].body;
-    fs.writeFileSync(response, JSON.stringify({ description: body }));
-    const result = spawnSync(process.execPath, ["-e", ISSUE_DESCRIPTION_EXTRACTOR, response, bodyFile], { encoding: "utf8" });
-    if (result.status !== 0 || fs.readFileSync(bodyFile, "utf8") !== body) fail("issue live description extractor: body changed");
-    const fingerprint = runNode(["scripts/resolve-issue-context.mjs", "--issue", bodyFile, "--emit-fingerprint"]).trim();
-    if (!/^[a-f0-9]{64}$/.test(fingerprint)) fail("issue live description extractor: resolver rejected body");
-    for (const invalid of [{}, { description: null }]) {
-      fs.writeFileSync(response, JSON.stringify(invalid));
-      const rejected = spawnSync(process.execPath, ["-e", ISSUE_DESCRIPTION_EXTRACTOR, response, bodyFile], { encoding: "utf8" });
-      if (rejected.status !== 1 || !rejected.stderr.includes("Issue description missing")) fail("issue live description extractor: missing body accepted");
-    }
-  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
-  // Semantic wording remains review-owned, not a literal pin.
-  const reworded = source.replace(/^(\d+\. `issue-(?:start|edit):[^`]+`)[^]*?(?=^\d+\. `issue-|^## |$(?![^]))/gm,
-    (_, heading) => `${heading} — reworded. ${Object.values(ISSUE_STEP_INPUTS).flat().map(token => `\`${token}\``).join(" ")}\n${Object.values(ISSUE_STEP_COMMANDS).flat().join("\n")}\n`);
-  if (issueDecisionStepErrors(reworded).length) fail("issue decision fixture free prose: rejected");
-  console.log("PASS issue decision step fixtures: required order, missing steps, machine inputs and free prose");
-}
-
 // State copies exercise the unchanged resolver, not an agent/recovery implementation.
 // Caller-authenticated inputs are explicit in each copy; time/author assertions
 // prevent accidentally passing an older, revoked or deferred approval to it.
@@ -4136,7 +4021,7 @@ const STRING_PINS = [
   // MONO-259: entity-format consumers share a path; prose remains unpinned.
   ...["skills/handoff/references/record.md", "templates/issue.md", "references/lifecycle.md",
     "skills/review/references/review-rubric.md", "references/artifact-rules.md",
-    "skills/review/references/inputs-delivery.md", "skills/issue/references/run.md", "HANDBOOK.md"]
+    "skills/review/references/inputs-delivery.md", "HANDBOOK.md"]
     .map(file => [file, "references/linear-links.md"]),
   ["skills/review/references/inputs-before-work.md", "mono-package: recorded"],
   ["skills/handoff/SKILL.md", "цель"],
@@ -4159,7 +4044,6 @@ const STRING_PINS = [
   ["skills/ship/templates/ship-output.md","Статус ревью:"],
   ["skills/ship/templates/ship-status-ux.md","Хронология ревью:"],
   ["skills/orchestrator/references/dispatch.md","orchestration.workerAudience"],
-  ["skills/issue/SKILL.md","Тематический проект:"],
   ["templates/issue.md","Тематический проект:"],
   ["templates/project-update.md","Тематический проект:"],
   ["skills/review/templates/review-output.md","Ревью Linear:"],
@@ -4212,39 +4096,10 @@ const STRING_PINS = [
   ["skills/ship/SKILL.md","blocked"],
   ["skills/orchestrator/SKILL.md","active"],
   ["skills/orchestrator/SKILL.md","idle"],
-  ["references/issue-only-lane.md","mono-issue-only marker"],
-  ["references/issue-only-lane.md","Marker version: 1"],
-  ["references/issue-only-lane.md","Scope fingerprint"],
-  ["references/issue-only-lane.md","Acceptance IDs"],
-  ["references/issue-only-lane.md","Risk class"],
-  ["references/issue-only-lane.md","Approval"],
-  ["references/issue-only-lane.md","route_revision"],
-  ["references/issue-only-lane.md","assurance_vector"],
-  ["references/issue-only-lane.md","required_artifacts"],
-  ["references/issue-only-lane.md","package_kind"],
-  ["references/issue-only-lane.md","lifecycle_state_entity"],
-  ["references/issue-only-lane.md","behavioral_oracle"],
-  ["references/issue-only-lane.md","issue-verification"],
-  ["references/issue-only-lane.md","risk_class"],
-  ["references/issue-only-lane.md","approval_status"],
-  ["references/issue-only-lane.md","scripts/resolve-issue-context.mjs"],
-  ["references/issue-only-lane.md","--verify-owner"],
-  ["references/issue-only-lane.md","ownerPrincipal"],
-  ["skills/implementation/SKILL.md","lifecycle_state_entity=issue"],
   ["references/worker-contract.md","approval_status=approved-fresh"],
-  ["references/issue-only-lane.md","Approval: superseded"],
-  ["skills/issue/SKILL.md","scripts/resolve-issue-context.mjs"],
-  ["skills/issue/SKILL.md","--emit-fingerprint"],
-  ["skills/issue/references/decisions.md","--issue <issue-body> --emit-fingerprint"],
-  ["skills/issue/references/decisions.md","--issue <live-issue-body> --emit-fingerprint"],
-  ["skills/issue/references/decisions.md","Находка:"],
-  ["references/issue-only-lane.md","receipt.review.successors"],
   ["skills/review/references/inputs-delivery.md","--source-comments"],
-  ["skills/issue/SKILL.md","--approval-verified"],
-  ["skills/issue/SKILL.md","issueOnlyLane.ownerPrincipal"],
-  ["skills/issue/SKILL.md","route_revision"],
-  ["skills/idea/SKILL.md","mono:issue"],
-  ["skills/issue/SKILL.md","references/contracts/issue.md"],
+  ["skills/idea/SKILL.md","references/task.md"],
+  ["skills/orchestrator/SKILL.md","skills/idea/references/task.md"],
   ["skills/review/templates/review-output.md","issue-only"],
   ["HANDBOOK.md","mono:implementation"],
   ["HANDBOOK.md","mono:delivery"],
@@ -4315,9 +4170,7 @@ const STRING_PINS = [
   ["skills/ship/templates/ship-output.md","Доказательство правки/скорости: <не требуется или исходный симптом/база + доказательство правки + проверка регрессии/пробел>"],
   ["skills/handoff/SKILL.md","`mono:review artifact`"],
   ["skills/review/SKILL.md","`repair`"],
-  ["skills/implementation/SKILL.md","`lifecycle_state_entity=issue`"],
   ["references/worker-contract.md","`approval_status=approved-fresh`"],
-  ["skills/idea/SKILL.md","`mono:issue`"],
   ["references/artifact-intake.md","`read`"],
   ["references/artifact-intake.md","`unavailable`"],
   ["references/artifact-intake.md","`stale_or_ignored`"],
@@ -4444,8 +4297,11 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/templates/orchestrator-report.md","Запись журнала (ledger.md)"],
   ["skills/orchestrator/templates/orchestrator-report.md","Реестр исполнителей (workers.json)"],
   ["references/lifecycle.md","Ремонт артефактов"],
-  ["references/issue-only-lane.md","Выход до кода"],
-  ["references/issue-only-lane.md","Выход после `ready`"],
+  ["skills/idea/references/task.md","Одна задача"],
+  ["skills/idea/references/task.md","Просьба владельца"],
+  ["skills/idea/references/task.md","После согласия"],
+  ["skills/idea/references/task.md","Находка агента"],
+  ["skills/idea/references/task.md","Прежние задачи"],
   ["references/contracts/issue.md","IS-005 — Issue-only branch"],
   ["references/contracts/issue.md","IS-008 — Project-first sources"],
   ["references/contracts/issue.md","IS-019 — Project-first chips"],
@@ -4478,7 +4334,6 @@ const REQUIRED_HEADINGS = [
   ["skills/deploy/SKILL.md","mono:deploy"],
   ["skills/delivery/SKILL.md","mono:delivery"],
   ["skills/handoff/SKILL.md","mono:handoff"],
-  ["skills/issue/SKILL.md","mono:issue"],
   ["skills/orchestrator/SKILL.md","mono:orchestrator"],
   ["skills/review/SKILL.md","mono:review"],
   ["skills/ship/SKILL.md","mono:ship"],
@@ -4493,18 +4348,7 @@ const REQUIRED_HEADINGS = [
   ["skills/review/references/review-rubric.md","Проверки"],
   ["AGENTS.md","Source Of Truth"],
 
-  ["references/issue-only-lane.md","Маркер ≠ route-record"],
-  ["references/issue-only-lane.md","Контекстный контракт (шов)"],
-  ["references/issue-only-lane.md","Резолвер"],
-  ["references/issue-only-lane.md","Граница доверия"],
-  ["references/issue-only-lane.md","Переход на путь проекта"],
-  ["skills/issue/references/decisions.md","Ответы по порядку"],
   ["references/artifact-rules.md","Правила артефактов Linear"],
-  ["skills/issue/references/run.md","Девять условий"],
-  ["skills/issue/SKILL.md","Вход и границы"],
-  ["skills/issue/references/decisions.md","Запись и доверие"],
-  ["skills/issue/references/decisions.md","Повторный вход"],
-  ["skills/issue/SKILL.md","Порядок работы"],
   ["references/contracts/issue.md","IS-001 — Issue routing"],
   ["references/contracts/issue.md","IS-003 — Internal helper boundary"],
   ["references/contracts/issue.md","IS-004 — Targeted-use eligibility"],
@@ -4527,7 +4371,6 @@ const REQUIRED_HEADINGS = [
   ["skills/review/references/review-rubric.md","Рубрика ревью Mono"],
   ["references/lifecycle.md","Жизненный цикл в Linear"],
   ["AGENTS.md","AGENTS.md"],
-  ["references/issue-only-lane.md","Путь задачи без проекта (issue-only)"],
   ["skills/orchestrator/references/orchestration.md","Политика оркестрации"],
   ["references/contracts/issue.md","Issue artifact contract"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Шаблоны оркестратора: бриф и статус"],
@@ -4613,9 +4456,6 @@ const MACHINE_TOKENS = new Set([
   "scripts/pack-install.mjs", "scripts/pack-install.test.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave",
   // MONO-881/883/884/888/1085: pack release verification, CI verification pin, and single-read ready checks.
   "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "checkReadyChecks", "ship-pr.mjs ready", "Круг ревью: <ready | not run | requested review>", "<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}", "mono/release-verification", "landing/release-verification/<tree>.json",
-  ...Object.values(ISSUE_STEP_INPUTS).flat(),
-  ...Object.values(ISSUE_STEP_COMMANDS).flat(),
-  ...Object.entries(ISSUE_DECISION_STEPS).flatMap(([lane, names]) => names.map(name => `issue-${lane}:${name}`)),
   // Readiness invocation and closed verdict, not prose.
   ...ISSUE_RECOVERY_CASES, "дописать", "ждать", "старта нет",
   "references/qa-skills.md",
@@ -4857,6 +4697,8 @@ const MACHINE_TOKENS = new Set([
   "references/artifact-intake.md",
   "references/contracts/issue.md",
   "references/orchestration.md",
+  "references/task.md",
+  "skills/idea/references/task.md",
   "skills/orchestrator/references/dispatch.md",
   "references/worker-contract.md",
   "references/repair-machine.md",
@@ -4971,26 +4813,6 @@ function documentSection(text, title) {
   }
   return matches === 1 ? lines : null;
 }
-// The four lane fields are the explicit, bounded dictionary exception.
-const LANE_FIELDS = [
-  ["Переход на путь проекта", "Promotion mode:", "forbidden"],
-  ["Выход до кода", "Exit disposition:", "park-and-restart-project-first"],
-  ["Выход после `ready`", "Expansion destination:", "separate-follow-up-project"],
-  ["Выход после `ready`", "Frozen slice disposition:", "ship-unchanged-or-cancel"],
-];
-function laneFieldFaults(text) {
-  const faults = [];
-  for (const [section, field, expected] of LANE_FIELDS) {
-    requireMachineToken(field); requireMachineToken(expected);
-    const lines = documentSection(text, section);
-    if (lines === null) { faults.push(`${section}: missing or duplicate section`); continue; }
-    const values = lines.map((line) => line.trim()).filter((line) => line.startsWith(field))
-      .map((line) => line.slice(field.length).trim());
-    if (values.length !== 1) faults.push(`${field} missing or duplicate field`);
-    else if (values[0] !== expected) faults.push(`${field} dictionary mismatch`);
-  }
-  return faults;
-}
 function validateDocumentSkeleton() {
   // Agent rules remain prose/review; verify only changed section step skeletons.
   for (const [file, section, count] of [
@@ -5015,7 +4837,6 @@ function validateDocumentSkeleton() {
   const screenSection = documentSection(read("skills/orchestrator/references/delivery.md"), "Сверка экранов до ревью");
   for (const token of ["screenCheck", "screen-check/<head>.json"])
     if (requireMachineToken(token) && !(screenSection ?? []).join("\n").includes(token)) fail(`skills/orchestrator/references/delivery.md: Сверка экранов до ревью missing ${token}`);
-  failures.push(...laneFieldFaults(read("references/issue-only-lane.md")));
   validateSettingsCheckEntries();
   console.log(`Prose-pin counter = ${rejectedStringPins}; machine-token list self-check ${rejectedStringPins ? "red" : "green"}.`);
 }
@@ -5030,7 +4851,7 @@ function validateSettingsCheckEntries() {
   for (const token of ["orchestration.ship.greptile", "--greptile", "--branch-consent", "autoReview: []", "orchestration.delivery.ciVerification"])
     assertIncludes("references/settings-check.md", token);
   assertIncludes("scripts/verify.mjs", "scripts/settings-check.test.mjs");
-  for (const skill of ["orchestrator", "idea", "research", "discovery", "design", "tech-evaluation", "handoff", "issue"])
+  for (const skill of ["orchestrator", "idea", "research", "discovery", "design", "tech-evaluation", "handoff"])
     assertIncludes(`skills/${skill}/SKILL.md`, "references/settings-check.md");
   assertIncludes("skills/implementation/SKILL.md", "scripts/settings-check.mjs");
 }
@@ -5133,7 +4954,7 @@ function validateReadFirstTierContract() {
       !ideaText.slice(ideaTier.start, ideaTier.end).split("\n").some(line =>
         conditionalReadPaths(line, ideaFile)?.some(named => named.replace(/^<корень>\//, "") === "references/brief.md")))
     fail("Idea must keep the Brief reference conditional, outside mandatory reading");
-  const tiered = ["Read first:", "Read now:", "1. `AGENTS.md`", "2. `references/lifecycle.md`", "Read when:", "- `references/issue-only-lane.md` — fixture `lifecycle_state_entity=issue`", "", "End."].join("\n");
+  const tiered = ["Read first:", "Read now:", "1. `AGENTS.md`", "2. `references/lifecycle.md`", "Read when:", "- `skills/idea/references/task.md` — fixture `lifecycle_state_entity=issue`", "", "End."].join("\n");
   if (extractReadFirstEntries(tiered).paths.join("|") !== "AGENTS.md|references/lifecycle.md") fail("read-tier fixture: conditional path leaked into eager reads");
   const misplaced = tiered.replace("2. `references/lifecycle.md`", "2. `references/lifecycle.md` — fixture `lifecycle_state_entity=issue`");
   if (!extractReadFirstEntries(misplaced).paths.includes("lifecycle_state_entity=issue") || validateReadFirstPath("lifecycle_state_entity=issue")) fail("read-tier fixture: eager condition must fail path validation");
@@ -5359,7 +5180,7 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     // editorial rewrite too; no baseline sentence is required by the fixture.
     for (const [name, heading] of [
       ["skills/implementation/SKILL.md", "mono:implementation"],
-      ["references/issue-only-lane.md", "Выход после `ready`"],
+      ["skills/idea/references/task.md", "Прежние задачи"],
       ["skills/orchestrator/references/orchestration.md", "Учёт цены"],
     ]) change(name, (text) => {
       const paragraph = documentSection(text, heading)?.join("\n").split(/\n\s*\n/)
@@ -5395,26 +5216,9 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     negative("Handoff conditional Issue contract removed", () => change("skills/handoff/SKILL.md", text => text.replace(/^- `<корень>\/references\/contracts\/issue\.md`:[^\n]+\n/m, "")), "must read references/contracts/issue.md as its normative artifact source");
     negative("Discovery conditional PRD contract removed", () => change("skills/discovery/SKILL.md", text => text.replace(/^- `<корень>\/references\/contracts\/prd\.md`:[^\n]+\n/m, "")), "must read references/contracts/prd.md as its normative artifact source");
     negative("Idea conditional Project contract removed", () => change("skills/idea/SKILL.md", text => text.replace(/^- `<корень>\/references\/contracts\/project\.md`:[^\n]+\n/m, "")), "must read references/contracts/project.md as its normative artifact source");
-    negative("required section removed", () => change("references/issue-only-lane.md", (text) => text.replace("### Выход после `ready`\n", "")), "missing or duplicate section");
-    for (const [, field, value] of LANE_FIELDS) {
-      negative(`required lane field removed: ${field}`, () => change("references/issue-only-lane.md", (text) => text.replace(`${field} ${value}\n`, "")), `${field} missing or duplicate field`);
-    }
-    negative("protected destination weakened with headings and identifiers intact", () => {
-      change("references/issue-only-lane.md", (text) => {
-        const weakened = text.replace("Expansion destination: separate-follow-up-project", "Expansion destination: current-project");
-        const structure = (body) => body.split("\n").filter((line) => /^#{1,6} /.test(line)).join("\n") + "\n" +
-          [...body.matchAll(/^([A-Za-z][A-Za-z -]+):/gm)].map((match) => match[1]).join("\n");
-        if (structure(text) !== structure(weakened)) throw new Error("AE6 weakening changed a heading or field identifier");
-        return weakened;
-      });
-    }, "Expansion destination: dictionary mismatch");
     negative("arbitrary sentence pin", () => change("scripts/validate-workflow.mjs", (text) => text.replace(
       "\n    validateDocumentSkeleton();", '\n    assertIncludes("README.md", "This arbitrary sentence must never become a pin.");\n    validateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
     negative("contract edited without fingerprint refresh", () => change("references/contracts/issue.md", (text) => text + "\nFixture edit.\n"), "fingerprint");
-    negative("field donated by nested section", () => change("references/issue-only-lane.md", (text) => text.replace(
-      "Expansion destination: separate-follow-up-project", "#### Nested fixture\n\nExpansion destination: separate-follow-up-project")), "Expansion destination: missing or duplicate field");
-    negative("duplicate field", () => change("references/issue-only-lane.md", (text) => text.replace(
-      "Promotion mode: forbidden", "Promotion mode: forbidden\nPromotion mode: forbidden")), "Promotion mode: missing or duplicate field");
     negative("forbidden template heading", () => change("templates/project.md", (text) => text.replace(
       "# Что\n", "# Lifecycle\n\n# Что\n")), "forbidden workflow heading Lifecycle");
     negative("report field removed", () => change("references/worker-contract.md", (text) => text.replace(
@@ -5436,7 +5240,6 @@ if (process.argv.includes("--handbook-only")) {
 }
 
 if (process.argv.includes("--issue-recovery-only")) {
-  validateIssueDecisionSteps();
   validateIssueRecoveryStates();
   if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
   console.log("Issue recovery validation passed."); process.exit(0);
@@ -5498,7 +5301,6 @@ const SECTIONS = [
   ["project-config-behavior", 2, validateProjectConfigBehavior],
   ["issue-only-lane", 13, validateIssueOnlyLaneBehavior],
   ["issue-owner", 4, validateIssueOwnerFixtures],
-  ["issue-decision", 0.2, validateIssueDecisionSteps],
   ["issue-recovery", 4, validateIssueRecoveryStates],
   ["cost-template", 0.1, validateCostTemplateFields],
   ["wave-cost", 0.5, validateWaveCostBehavior],
@@ -5527,7 +5329,6 @@ const FAST_SECTION_NAMES = new Set([
   "retired-adapters",
   "artifact-parity",
   "repair-routing",
-  "issue-decision",
   "cost-template",
   "status-template",
 ]);

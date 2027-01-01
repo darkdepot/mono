@@ -18,7 +18,6 @@ description: >-
 - `<корень>/references/contracts/prd.md`: дрейф PRD.
 - `<корень>/references/contracts/tech-spec.md`: дрейф Tech Spec.
 - `<корень>/templates/pr-body.md`: сборка тела PR.
-- `<корень>/references/issue-only-lane.md`: задача без проекта (`lifecycle_state_entity=issue`).
 - `<корень>/skills/delivery/SKILL.md`: порядок доставки.
 - `templates/ship-status-ux.md`: статус человеку.
 
@@ -30,7 +29,7 @@ description: >-
 
 ## Порядок работы
 
-1. Сверь diff, проверку, текст PR (`prose-check.mjs --kind pr`) и проверки GitHub на `HEAD` (лимит ревью: 2 строгих круга + 1 перепроверка, остаток в Triage).
+1. Сверь diff, проверку, текст PR (`prose-check.mjs --kind pr`) и проверки GitHub на `HEAD` (лимит ревью: 2 строгих круга + 1 перепроверка, остаток оркестратор разбирает как находки по `<корень>/skills/idea/references/task.md#находка-агента`).
 2. Обнови описание PR последним действием: `node <корень>/scripts/ship-pr.mjs body --repo <R> --pr <N> --head <SHA> --issue <KEY> --file <файл>` (ссылку на задачу пиши в файле по `<корень>/templates/pr-body.md`; отдельного флага ссылки у команды нет).
 3. После чистого ревью выведи PR из черновика: `scripts/ship-pr.mjs ready --repo <R> --pr <N> --head <SHA>` (обычно это делает управляющая сессия; при необходимости Greptile вызывается вручную через `scripts/ship-pr.mjs decide` / `mention`).
 
