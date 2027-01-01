@@ -1,0 +1,1 @@
+- В `README.md` добавлена ссылка на сайт вики Mono: [runmono.ai](https://runmono.ai) (MONO-802).
