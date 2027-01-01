@@ -165,7 +165,15 @@ host_tag() {
   printf '%s\n' "$ht"
 }
 
-proc_lstart() {
+proc_instance_id() {
+  if [ -r "/proc/$1/stat" ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+    pi_boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || :)"
+    pi_start="$(LC_ALL=C awk '{ sub(/^.*\) /, ""); print $20; exit }' "/proc/$1/stat" 2>/dev/null || :)"
+    if [ -n "$pi_boot" ] && [ -n "$pi_start" ]; then
+      printf '%s:%s\n' "$pi_boot" "$pi_start"
+      return 0
+    fi
+  fi
   command -v ps >/dev/null 2>&1 || return 0
   LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | LC_ALL=C awk 'NR==1 { $1=$1; print }'
 }
@@ -233,8 +241,8 @@ native_fingerprint() {
 }
 
 write_slot_owner() {
-  ws_dir="$1"; ws_tok="$2"; ws_host="$3"; ws_lstart="$4"; ws_ts="$5"
-  printf '%s\t%s\t%s\t%s\t%s\n' "$ws_tok" "$ws_host" "$$" "$ws_lstart" "$ws_ts" > "$ws_dir/owner.tmp" \
+  ws_dir="$1"; ws_tok="$2"; ws_host="$3"; ws_id="$4"; ws_ts="$5"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$ws_tok" "$ws_host" "$$" "$ws_id" "$ws_ts" > "$ws_dir/owner.tmp" \
     && mv -f -- "$ws_dir/owner.tmp" "$ws_dir/owner"
 }
 
@@ -251,12 +259,13 @@ slot_is_stale() {
   fi
   si_ohost="$(printf '%s\n' "$si_line" | LC_ALL=C awk -F '\t' '{ print $2 }')"
   si_opid="$(printf '%s\n' "$si_line" | LC_ALL=C awk -F '\t' '{ print $3 }')"
-  si_olstart="$(printf '%s\n' "$si_line" | LC_ALL=C awk -F '\t' '{ print $4 }')"
+  si_oid="$(printf '%s\n' "$si_line" | LC_ALL=C awk -F '\t' '{ print $4 }')"
   si_ots="$(printf '%s\n' "$si_line" | LC_ALL=C awk -F '\t' '{ print $5 }')"
-  if [ "$si_ohost" = "$si_host" ] && [ -n "$si_opid" ] && [ -n "$si_olstart" ] && command -v ps >/dev/null 2>&1; then
-    si_cur="$(proc_lstart "$si_opid")"
+  if [ "$si_ohost" = "$si_host" ] && [ -n "$si_opid" ] && [ -n "$si_oid" ] \
+    && { [ -r /proc/sys/kernel/random/boot_id ] || command -v ps >/dev/null 2>&1; }; then
+    si_cur="$(proc_instance_id "$si_opid")"
     if [ -n "$si_cur" ]; then
-      [ "$si_cur" != "$si_olstart" ]
+      [ "$si_cur" != "$si_oid" ]
       return $?
     fi
     ! kill -0 "$si_opid" 2>/dev/null
@@ -287,7 +296,7 @@ use_ephemeral_build_dir() {
 claim_build_slot() {
   cb_root="$1"; cb_i=0; using_slot=0
   cb_host="$(host_tag)"
-  cb_lstart="$(proc_lstart "$$")"
+  cb_id="$(proc_instance_id "$$")"
   cb_now="$(date +%s 2>/dev/null || printf 0)"
   while [ "$cb_i" -lt 4 ]; do
     cb_try="$cb_root/slot-$cb_i.busy"
@@ -301,7 +310,7 @@ claim_build_slot() {
     while [ "$cb_attempts" -lt 2 ]; do
       cb_tok="${cb_host}.$$.${cb_now}.${cb_i}.${cb_attempts}"
       if mkdir -- "$cb_try" 2>/dev/null; then
-        if write_slot_owner "$cb_try" "$cb_tok" "$cb_host" "$cb_lstart" "$cb_now" && slot_paths_safe "$cb_slot" "$cb_src"; then
+        if write_slot_owner "$cb_try" "$cb_tok" "$cb_host" "$cb_id" "$cb_now" && slot_paths_safe "$cb_slot" "$cb_src"; then
           slot_claim="$cb_try"
           slot_owner="$cb_tok"
           snap_dir="$cb_src"
@@ -321,28 +330,24 @@ claim_build_slot() {
       fi
       [ -d "$cb_try" ] && [ ! -L "$cb_try" ] || break
       if [ "$cb_attempts" -eq 0 ] && slot_is_stale "$cb_try" "$cb_host" "$cb_now"; then
-        cb_stale_tok="$(LC_ALL=C awk -F '\t' 'NR==1 { print $1 }' "$cb_try/owner" 2>/dev/null || :)"
         cb_rc="$cb_root/slot-$cb_i.reclaim"
         if mkdir -- "$cb_rc" 2>/dev/null; then
           reclaim_dir="$cb_rc"
-          cb_recheck="$(LC_ALL=C awk -F '\t' 'NR==1 { print $1 }' "$cb_try/owner" 2>/dev/null || :)"
-          if [ "$cb_recheck" = "$cb_stale_tok" ]; then
-            if [ -n "$cb_stale_tok" ] || [ -n "$(find "$cb_try" -prune -mmin +1 2>/dev/null || :)" ]; then
-              rm -rf -- "$cb_try" 2>/dev/null || :
-              cb_tok="${cb_host}.$$.${cb_now}.${cb_i}.1"
-              if mkdir -- "$cb_try" 2>/dev/null; then
-                if write_slot_owner "$cb_try" "$cb_tok" "$cb_host" "$cb_lstart" "$cb_now" && slot_paths_safe "$cb_slot" "$cb_src"; then
-                  slot_claim="$cb_try"
-                  slot_owner="$cb_tok"
-                  snap_dir="$cb_src"
-                  tmp_bin="$cb_try/mono"
-                  list_dir="$cb_try"
-                  using_slot=1
-                  release_reclaim_dir
-                  return 0
-                fi
-                rm -rf -- "$cb_try" 2>/dev/null || :
+          if [ -d "$cb_try" ] && [ ! -L "$cb_try" ] && slot_is_stale "$cb_try" "$cb_host" "$cb_now"; then
+            rm -rf -- "$cb_try" 2>/dev/null || :
+            cb_tok="${cb_host}.$$.${cb_now}.${cb_i}.1"
+            if mkdir -- "$cb_try" 2>/dev/null; then
+              if write_slot_owner "$cb_try" "$cb_tok" "$cb_host" "$cb_id" "$cb_now" && slot_paths_safe "$cb_slot" "$cb_src"; then
+                slot_claim="$cb_try"
+                slot_owner="$cb_tok"
+                snap_dir="$cb_src"
+                tmp_bin="$cb_try/mono"
+                list_dir="$cb_try"
+                using_slot=1
+                release_reclaim_dir
+                return 0
               fi
+              rm -rf -- "$cb_try" 2>/dev/null || :
             fi
           fi
           release_reclaim_dir
@@ -396,12 +401,12 @@ EOF
     fi
     kept_dst_files="$(cd -- "$cp_dst" && find . -type f -print | LC_ALL=C sort)" || return 1
     if [ -n "$kept_dst_files" ]; then
-      native_hash_files "$cp_dst" "$kept_dst_files" > "$dst_sums_file" 2>/dev/null || : > "$dst_sums_file"
+      native_hash_files "$cp_dst" "$kept_dst_files" > "$dst_sums_file" 2>/dev/null || printf '' > "$dst_sums_file" || return 1
     else
-      : > "$dst_sums_file"
+      printf '' > "$dst_sums_file" || return 1
     fi
   else
-    : > "$dst_sums_file"
+    printf '' > "$dst_sums_file" || return 1
   fi
   if [ -s "$dst_sums_file" ]; then
     changed_files="$(LC_ALL=C awk '

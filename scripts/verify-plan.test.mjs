@@ -36,6 +36,7 @@ fi
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, TMPDIR: scratch, MONO_VERIFY_JOBS: "2", MONO_BIN: monoStub };
   delete env.GITHUB_BASE_REF;
   delete env.CI;
+  delete env.MONO_REQUIRE_NATIVE_PARITY;
   const run = (...args) => spawnSync(process.execPath, [verify, ...args], { cwd: scratch, env, encoding: "utf8" });
   return { scratch, env, run };
 }

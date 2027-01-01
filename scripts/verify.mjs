@@ -737,6 +737,7 @@ function findBlood(env) {
 }
 
 if (isCiRun) stepEnv.MONO_REQUIRE_NATIVE_PARITY = "1";
+else delete stepEnv.MONO_REQUIRE_NATIVE_PARITY;
 let missingNativeToolchain = false;
 
 if (!stepEnv.MONO_BIN && queue.some(needsNativeWarmup)) {
