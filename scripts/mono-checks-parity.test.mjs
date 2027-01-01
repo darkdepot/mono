@@ -43,7 +43,7 @@ function resolveNativeBin() {
 const nativeEnv = resolveNativeBin();
 after(() => { if (tempBuildDir) fs.rmSync(tempBuildDir, { recursive: true, force: true }); });
 
-const run = (cmd, args) => spawnSync(cmd, args, { cwd: REPO_ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+const run = (cmd, args, cwd = REPO_ROOT) => spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
 const write = (root, rel, content) => {
   const full = path.join(root, rel);
   fs.mkdirSync(path.dirname(full), { recursive: true });
@@ -82,6 +82,22 @@ test('read-budget and validate-plugin match Node byte-for-byte on the current re
   assert.equal(binVp.status, nodeVp.status);
   assert.equal(binVp.stdout, nodeVp.stdout);
   assert.equal(binVp.stderr, nodeVp.stderr);
+
+  // Without --root, both commands find the repo root from the root itself and from a subdirectory
+  for (const cwd of [REPO_ROOT, path.join(REPO_ROOT, 'native')]) {
+    for (const args of [['--advisory'], ['--json']]) {
+      const n = run(process.execPath, [READ_BUDGET_SCRIPT, ...args], cwd);
+      const b = run(nativeEnv.bin, ['read-budget', ...args], cwd);
+      assert.equal(b.status, n.status, `no-root exit mismatch in ${cwd}`);
+      assert.equal(b.stdout, n.stdout, `no-root stdout mismatch in ${cwd}`);
+      assert.equal(b.stderr, n.stderr, `no-root stderr mismatch in ${cwd}`);
+    }
+    const nv = run(process.execPath, [VALIDATE_PLUGIN_SCRIPT], cwd);
+    const bv = run(nativeEnv.bin, ['validate-plugin'], cwd);
+    assert.equal(bv.status, nv.status, `no-root validate-plugin exit mismatch in ${cwd}`);
+    assert.equal(bv.stdout, nv.stdout, `no-root validate-plugin stdout mismatch in ${cwd}`);
+    assert.equal(bv.stderr, nv.stderr, `no-root validate-plugin stderr mismatch in ${cwd}`);
+  }
 });
 
 test('read-budget parity on ceiling boundaries, ledger.md, missing inputs, symlink escape, and errors', (t) => {

@@ -283,12 +283,13 @@ pub fn run_read_budget(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     let skill_re = regex.Matcher.compile("^[a-z][a-z-]*$", regex.CompileOptions {}) catch {
         regex.Refused { .. } => { std.sys.Stdio.eprintln("Read budget: regex compile error"); return 1u8 },
     }
-    let root = "."; let json = false; let is_default_skills = true; let include_conditional = true
+    let explicit_root: Option<str> = .None
+    let json = false; let is_default_skills = true; let include_conditional = true
     let skills: Vec<str> = ["delivery", "implementation", "ship"]
     let i: u64 = 0u64
     while i < args.len() {
         let arg = args[i]
-        if arg == "--root" && i + 1u64 < args.len() && !args[i + 1u64].is_empty() { root = args[i + 1u64].clone(); i = i + 2u64 }
+        if arg == "--root" && i + 1u64 < args.len() && !args[i + 1u64].is_empty() { explicit_root = .Some(args[i + 1u64].clone()); i = i + 2u64 }
         else if arg == "--json" { json = true; i = i + 1u64 }
         else if arg == "--advisory" { i = i + 1u64 }
         else if arg == "--skill" && i + 1u64 < args.len() && regex.is_match(skill_re, args[i + 1u64]) {
@@ -297,6 +298,10 @@ pub fn run_read_budget(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
         else if arg == "--help" || arg == "-h" {
             return write_out_text("Usage: mono read-budget [--root <pack-root>] [--skill <name>] [--mandatory] [--json] [--advisory]\n")
         } else { std.sys.Stdio.eprintln("Read budget: Unknown or incomplete argument: $arg"); return 1u8 }
+    }
+    let .Some(root) = find_repo_root(explicit_root) else {
+        std.sys.Stdio.eprintln("Read budget: repository root not found from current directory (expected VERSION and skills/); pass --root <dir>")
+        return 2u8
     }
     let .Some(result) = measure_or_err(root, skills, include_conditional) else { return 1u8 }
     if json {

@@ -77,6 +77,10 @@ test "read-budget warns without failing on overrun, missing input, corpus escape
         std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["read-budget", "--skill", "INVALID"]) == 1u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("Read budget: Unknown or incomplete argument: --skill")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["read-budget"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("repository root not found")
     }
 }
 

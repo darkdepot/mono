@@ -72,6 +72,10 @@ test "validate-plugin supports help, omitted skills default, and rejects unknown
         assert dispatch(["validate-plugin", "--unknown"]) == 1u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("Unknown or incomplete argument: --unknown")
 
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["validate-plugin"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("repository root not found")
+
         setup_valid_pack("/pack")?
         write_mem("/pack/.claude-plugin/plugin.json", "{\"name\":\"mono\",\"version\":\"0.32.0\"}")?
         std.sys.Stdio.Capture.clear_stdout()

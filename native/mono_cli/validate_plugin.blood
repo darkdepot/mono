@@ -144,13 +144,17 @@ pub fn check_plugin(root_in: str) -> Vec<str> needs { std.sys.Fs } fails { std.s
 }
 
 pub fn run_validate_plugin(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let root = "."
+    let explicit_root: Option<str> = .None
     let i: u64 = 0u64
     while i < args.len() {
         let arg = args[i]
-        if arg == "--root" && i + 1u64 < args.len() && !args[i + 1u64].is_empty() { root = args[i + 1u64].clone(); i = i + 2u64 }
+        if arg == "--root" && i + 1u64 < args.len() && !args[i + 1u64].is_empty() { explicit_root = .Some(args[i + 1u64].clone()); i = i + 2u64 }
         else if arg == "--help" || arg == "-h" { return write_out_text("Usage: mono validate-plugin [--root <pack-root>]\n") }
         else { std.sys.Stdio.eprintln("validate-plugin: Unknown or incomplete argument: $arg"); return 1u8 }
+    }
+    let .Some(root) = find_repo_root(explicit_root) else {
+        std.sys.Stdio.eprintln("validate-plugin: repository root not found from current directory (expected VERSION and skills/); pass --root <dir>")
+        return 2u8
     }
     let failures = check_plugin(root) catch {
         std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("validate-plugin: ${kind.message()}: $path"); return 1u8 },
