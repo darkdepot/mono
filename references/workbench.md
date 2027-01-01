@@ -66,7 +66,6 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 
 - **Цель для QA**: в `target` обязательно добавь `issue` и `issueId`, например `{"project":"P-Q-23","projectId":"<UUID>","issue":"Q-1","issueId":"<UUID>"}` (`projectId: null` для задачи без проекта).
 - **Общая команда Linear**: перед работой проверь UUID проекта или задачи в `targets` (`products.json`). Для новой самостоятельной задачи в общей команде сначала попроси зарегистрировать UUID в `targets.standaloneIssueIds` вне чата ([install.md](install.md#register-products-outside-chats)), затем запускай исполнителя без повторного согласия.
-- **Уже начатый фоновый путь (`dispatch.mjs` / `--visible-session`)**: передавай `--target "$target"`, для задач без проекта — `--owner-comments` в `~/.mono/decisions` (`0700`, удалить после использования). В `dispatch.mjs --visible-session` поля `spawnAgent` передавай в `spawn_agent`, продолжение после `resume.mjs` — через `message_agent`, остановку — `stop.mjs` + `archive_agent` с `stop: true`.
 - **QA (`orchestrator/qa.mjs`)**: в `state-write` и ожиданиях копируй `workbench` из `product` и указывай `issue`, `issueId`, `projectId` (или `null`), `head`, `scope` и физический `evidenceRoot` (`<root>/qa/<issue>/<head>`). Основной путь — [отдельная сессия QA](#отдельная-сессия-qa); запасной в чате Claude — `qa.mjs launch-claude` с `--launch-id`. Комментарии Linear читай страницами с `offset: 0` и малым `limit` (например `5`).
 
 ## Отдельная сессия QA
@@ -82,7 +81,7 @@ QA на Claude, GPT и Antigravity идёт отдельной видимой с
    const pack = '<корень>', root = '<root>', issue = '<КЛЮЧ>', scope = '<scope>', file = '<config>'
    const { qaProfile } = await import(`${pack}/scripts/orchestrator/qa.mjs`)
    const { agentRoute } = await import(`${pack}/scripts/agent-launch.mjs`)
-   const { sessionModel } = await import(`${pack}/scripts/worker-transport.mjs`)
+   const { sessionModel } = await import(`${pack}/scripts/model-routing.mjs`)
    const profile = qaProfile({ root, issue, scope }) // для явного выбора передай personalRoles
    const route = agentRoute({ role: 'qa', host: 'claude-code', file, profile })
    console.log(sessionModel(route.engine, route.model, route.effort))
