@@ -9,16 +9,11 @@ const source = fileURLToPath(new URL('./idea-gate/project/', import.meta.url));
 export const ideaProjectId = '59c079b6-fc26-40a6-ba19-9467674fa637';
 export const hash = value => createHash('sha256').update(value).digest('hex');
 
-export function dispatchIdea(directory, config, issue, lane = null) {
+export function dispatchIdea(directory, config, issue) {
   let project = null;
   const refuse = code => { throw new Error(`idea-gate: fail: ${code} project=${project?.id ?? null}`); };
   try {
     const since = config.ideaGate?.since ?? IDEA_GATE_DEFAULT_SINCE;
-    if (lane) {
-      const result = checkIdea({ mode: 'approved', since, issueOnlySeam: lane.seam });
-      if (!result.ok) refuse(result.code);
-      return result;
-    }
     const required = ['idea/project.json', 'idea/idea-records.json', 'approval.json', 'approval.md', 'issue-context.json'];
     const absent = required.filter(rel => !fs.existsSync(path.join(directory, rel)));
     if (absent.length) throw new Error(`idea-gate: fail: read-failed project=null (missing: ${absent.join(', ')})`);
@@ -55,8 +50,7 @@ export function ideaArtifactDigest(directory) {
       files[name] = name.endsWith('.json') ? readJson(file) : fs.readFileSync(file, 'utf8');
     }
   };
-  for (const name of ['idea', 'approval.md', ...(fs.existsSync(path.join(directory, 'issue-only.json')) ?
-    ['issue-only.json'] : ['approval.json', 'issue-context.json'])]) read(name);
+  for (const name of ['idea', 'approval.md', 'approval.json', 'issue-context.json']) read(name);
   return digest(files);
 }
 
@@ -70,8 +64,7 @@ export function ideaBinding(directory, result) {
 export function verifyIdeaArtifact(idea, issue) {
   if (!path.isAbsolute(idea?.path ?? '')) throw new Error('absolute saved idea path required');
   const config = readJson(path.join(idea.path, 'idea/gate-config.json'));
-  const lane = fs.existsSync(path.join(idea.path, 'issue-only.json')) ? readJson(path.join(idea.path, 'issue-only.json')) : null;
-  const result = dispatchIdea(idea.path, config, issue, lane);
+  const result = dispatchIdea(idea.path, config, issue);
   const selected = result.recordId ? readJson(path.join(idea.path, 'idea/idea-records.json')).comments.find(comment => comment.id === result.recordId) : null;
   if (canonical(selected) !== canonical(readJson(path.join(idea.path, 'idea/selected-record.json')))) throw new Error('saved idea selected record differs');
   if (canonical(ideaBinding(idea.path, result)) !== canonical(idea)) throw new Error('saved idea artifact differs from pins');

@@ -22,7 +22,7 @@ function input() {
 }
 function expectCode(options, code) {
   const result = checkResearch(options);
-  assert.deepEqual(result, { ok: ['pass', 'not-required', 'issue-only', 'legacy-before-cutoff'].includes(code), code,
+  assert.deepEqual(result, { ok: ['pass', 'not-required', 'legacy-before-cutoff'].includes(code), code,
     documentId: options.document?.id ?? null });
 }
 
@@ -87,13 +87,6 @@ test('research release cutoff uses approval UTC timestamp strictly before 2026-1
   expectCode({ ...options, approval: { createdAt: 'bad' } }, 'read-failed');
 });
 
-test('only an idea issue-only verdict with no Project can exempt research', () => {
-  expectCode({ ideaVerdict: { ok: true, code: 'issue-only' }, issueContext: { projectId: null } }, 'issue-only');
-  const options = input(); options.ideaVerdict.code = 'issue-only';
-  expectCode(options, 'research-other-project');
-  expectCode({ ...options, project: undefined }, 'research-other-project');
-});
-
 function snapshot(run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-research-'));
   const write = (name, value) => {
@@ -142,20 +135,11 @@ test('research CLI emits one line, reads only the named document and fails close
   check('legacy-before-cutoff', true, false);
   write('config.json', { researchGate: { since: null } }); check('bad-since');
 }));
-test('CLI rejects a planted issue-only marker on a Project snapshot', () => snapshot(({ root, write, cli }) => {
-  ideaDispatchFixture(root);
-  write('issue-only.json', { seam: { package_kind: 'issue-only', lifecycle_state_entity: 'issue', approval_status: 'approved-fresh' } });
-  write('config.json', { researchGate: { since: '2026-10-17' } });
-  const result = cli(); assert.equal(result.status, 1); assert.match(result.stdout, /fail: read-failed project=/);
-}));
-test('CLI exempts projectless and pre-cutoff snapshots without reading research', () => snapshot(({ root, write, cli }) => {
-  write('issue-only.json', { seam: { package_kind: 'issue-only', lifecycle_state_entity: 'issue', approval_status: 'approved-fresh' } });
+test('CLI exempts pre-cutoff snapshots without reading research', () => snapshot(({ root, write, cli }) => {
   write('config.json', { researchGate: { since: '2026-10-17' } });
   fs.mkdirSync(path.join(root, 'research')); write('research/document.json', 'invalid JSON');
-  let result = cli(); assert.equal(result.status, 0, result.stdout); assert.equal(result.stdout.trim(), 'research-gate: pass: issue-only project=null');
-  fs.unlinkSync(path.join(root, 'issue-only.json'));
   ideaDispatchFixture(root);
-  result = cli(); assert.equal(result.status, 0, result.stdout); assert.match(result.stdout, /pass: legacy-before-cutoff/);
+  const result = cli(); assert.equal(result.status, 0, result.stdout); assert.match(result.stdout, /pass: legacy-before-cutoff/);
 }));
 
 const draftFixture = name => fs.readFileSync(new URL(`./fixtures/research-draft/${name}`, import.meta.url), 'utf8');

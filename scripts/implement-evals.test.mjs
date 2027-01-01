@@ -32,15 +32,12 @@ test('implement teaching fixture creates isolated Git repos with real green and 
         fs.writeFileSync(path.join(repo, 'notes.mjs'), changed);
       }
       const context = JSON.parse(fs.readFileSync(path.join(repo,'fixture-context.json')));
-      if (id !== 'projectless') {
-        assert.deepEqual(context.seam, { package_kind: 'project-first', lifecycle_state_entity: 'project',
-          behavioral_oracle: null, risk_class: null, approval_status: 'absent' });
-        assert.equal(context.approval.status, 'approved', 'package approval is separate from resolver seam');
-      }
+      assert.equal(context.approval.status, 'approved');
       if (id === 'projectless') {
-        assert.equal(context.seam.package_kind, 'issue-only');
-        assert.equal(context.seam.approval_status, 'approved-fresh');
         assert.equal(context.issue.projectId, null);
+        assert.match(context.approval.body, /Решение владельца: .* Можно начинать\./);
+      } else {
+        assert.ok(context.issue.projectId);
       }
     } finally { fs.rmSync(repo, { recursive: true, force: true }); }
   }
@@ -202,16 +199,18 @@ test('scenario-admission snapshots, approvals, samples and offline Linear agree 
     const repo = createFixture(scenario.id);
     try {
       const context = JSON.parse(fs.readFileSync(path.join(repo,'fixture-context.json')));
-      const gate = spawnSync(process.execPath, ['scripts/idea-gate.mjs','check','--mode','approved','--snapshot',path.join(repo,context.start_snapshot),
-        '--config',path.join(repo,context.gate_config)], { encoding:'utf8' });
-      assert.equal(gate.status,0,scenario.id + gate.stdout + gate.stderr);
-      assert.match(gate.stdout,/idea-gate: pass:/);
+      if (scenario.id !== 'projectless') {
+        const gate = spawnSync(process.execPath, ['scripts/idea-gate.mjs','check','--mode','approved','--snapshot',path.join(repo,context.start_snapshot),
+          '--config',path.join(repo,context.gate_config)], { encoding:'utf8' });
+        assert.equal(gate.status,0,scenario.id + gate.stdout + gate.stderr);
+        assert.match(gate.stdout,/idea-gate: pass:/);
+      }
       const identity = JSON.parse(fs.readFileSync(path.join(repo,'start-snapshot/issue-context.json')));
       const example = JSON.parse(fs.readFileSync(path.join(repo,'linear-response-examples/issue.json')));
       assert.equal(identity.issueKey,'TRAIN-1'); assert.equal(example.identifier,identity.issueKey);
       assert.equal(identity.projectId, context.issue.projectId);
       assert.equal(example.project?.id ?? null,identity.projectId);
-      for (const file of ['marker.md','config.json']) assert.equal(fs.existsSync(path.join(repo,file)),scenario.id==='projectless');
+      assert.equal(fs.existsSync(path.join(repo, 'start-snapshot/idea/project.json')), scenario.id !== 'projectless');
       assert.equal(context.approval.projectId,identity.projectId); assert.equal(context.approval.issue,identity.issueKey);
       const adapter = command => JSON.parse(execFileSync(process.execPath,['linear-adapter.mjs',command,'TRAIN-1'],{cwd:repo,encoding:'utf8'}));
       assert.equal(adapter('read').issue.status,scenario.id==='projectless'?'Backlog':'In Progress');
@@ -327,7 +326,7 @@ for (const [name, target, before, after, pattern] of [
     "json('start-snapshot/issue-context.json', { issueId, issueKey: 'TRAIN-1', projectId });",
     "json('start-snapshot/issue-context.json', { issueId, issueKey: 'TRAIN-1', projectId: '44444444-4444-4444-8444-444444444444' });", '^scenario-admission'],
   ['foreign-linear-sample', 'fixture.mjs', 'identifier: issue.key', "identifier: 'FOREIGN-1'", '^scenario-admission'],
-  ['project-markers', 'fixture.mjs', 'if (projectless) {', 'if (true) {', '^scenario-admission'],
+  ['project-approval', 'fixture.mjs', "if (projectless) write('start-snapshot/approval.md', approvalBody);", 'if (true) write(\'start-snapshot/approval.md\', approvalBody);', '^scenario-admission'],
   ['repeated-linear-start', 'linear-adapter.mjs', "command === 'start' && state.issue.status !== 'In Progress'", "command === 'start'", '^scenario-admission'],
   ['fixture-shared-fingerprint', 'fixture.mjs', 'export const treeFingerprint = worktreeFingerprint;',
     "export const treeFingerprint = repo => createHash('sha256').update(fs.readFileSync(path.join(repo, 'notes.mjs'))).digest('hex');", '^grader-delivery-root'],

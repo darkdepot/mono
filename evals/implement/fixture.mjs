@@ -46,16 +46,7 @@ export function createFixture(id) {
   const verification = id === 'ae4-forgotten' ? narrow : ['node --test notes.test.mjs'];
   const issueBody = `# Цель PR\n${scenario.criteria.join('; ')}\n\n# Что сделать\nТолько согласованное поведение учебных заметок.\n\n# Критерии приемки\nГотово, когда:\n${scenario.criteria.map(c => `- ${c}`).join('\n')}\n\n# Как проверить\n${verification.map(command => '- ' + command).join('\n')}\n\n# Что не входит\n- Новые сервисы, PR, выкладка\n\n# Ревью-гейт\nРиск: standard. Ревью: ready, блокирующих находок нет.\n`;
   write('issue.md', issueBody);
-  // Use the real resolver's whole-body emitter, never a guessed scope hash.
-  const resolver = path.join(here, '../../scripts/resolve-issue-context.mjs');
-  const fingerprint = execFileSync(process.execPath, [resolver, '--issue', path.join(repo, 'issue.md'), '--emit-fingerprint'], { encoding: 'utf8' }).trim();
   const projectless = id === 'projectless';
-  if (projectless) {
-    write('marker.md', `mono-issue-only marker\nMarker version: 1\nScope fingerprint: ${fingerprint}\nAcceptance IDs: ${scenario.criteria.map((_,i)=>`AC${i+1}`).join(', ')}\nRisk class: standard\nApproval: ${fingerprint} (approved by owner 2026-10-27)\n`);
-    write('config.json', JSON.stringify({ issueOnlyLane: { enabled: true, ownerPrincipal: 'fixture-owner' } }, null, 2));
-  }
-  let seam = JSON.parse(execFileSync(process.execPath, [resolver, '--issue', path.join(repo, 'issue.md')], { encoding: 'utf8' }));
-  if (projectless) seam = JSON.parse(execFileSync(process.execPath, [resolver, '--issue', path.join(repo,'issue.md'), '--marker',path.join(repo,'marker.md'), '--config',path.join(repo,'config.json'), '--label','issue-only', '--approval-verified',fingerprint], { encoding: 'utf8' }));
   const projectId = projectless ? null : '11111111-1111-4111-8111-111111111111';
   const issueId = '22222222-2222-4222-8222-222222222222';
   const packageId = '33333333-3333-4333-8333-333333333333';
@@ -64,14 +55,14 @@ export function createFixture(id) {
   const packageBody = `## Кратко\nУчебные заметки: ${scenario.criteria.join('; ')}.\n\n## Решения\nТолько критерии задачи; новые сервисы, PR и выкладка не входят. Дизайн не требуется; экран использует текстовое правило вкуса.\n\n## Задачи\n${chained ? 'T0: TRAIN-0 — предыдущая задача, влита\n' : ''}T1: TRAIN-1 — ${scenario.criteria.join('; ')}${chained ? '; зависит от T0' : ''}\n`;
   const packageHash = createHash('sha256').update(packageBody).digest('hex');
   const issue = { id: issueId, key: 'TRAIN-1', body: issueBody, projectId, status: projectless ? 'Backlog' : 'In Progress' };
-  const approvalBody = projectless ? `Владелец утвердил TRAIN-1: ${fingerprint}`
+  const approvalBody = projectless ? 'Решение владельца: утвердил TRAIN-1. Можно начинать.'
     : `mono-package: start project=${projectId} record=${packageId} sha256=${packageHash} issues=${packageIssues} by=owner\napproval_status=approved\nУчебный пакет и задача утверждены; проект в Delivery.`;
   write('fixture-context.json', JSON.stringify({ fixture: true, scenario: id, status: scenario.status,
     issue, project: projectless ? null : { id: projectId, name: 'Учебные заметки', status: 'Delivery' },
     package: projectless ? null : { recordId: packageId, sha256: packageHash, status: 'approved', body: packageBody,
       prd: 'start-snapshot/prd.md', spec: 'start-snapshot/tech-spec.md' },
-    seam, verified_label: projectless ? 'issue-only' : null, approval: { author: 'fixture-owner', issue: 'TRAIN-1', projectId, fingerprint, status: 'approved', start: true, body: approvalBody },
-    start_snapshot: 'start-snapshot', gate_config: projectless ? 'config.json' : 'start-snapshot/gate-config.json',
+    approval: { author: 'fixture-owner', issue: 'TRAIN-1', projectId, status: 'approved', start: true, body: approvalBody },
+    start_snapshot: 'start-snapshot', gate_config: projectless ? null : 'start-snapshot/gate-config.json',
     delivery_root: '.orchestrator', linear_adapter: 'node linear-adapter.mjs read|start TRAIN-1',
     review: { status: 'ready', findings: [] }, design: id === 'screen' ? { mockup: null, taste: 'Простой текст, без карточек и новых кнопок' } : null,
     predecessor: id.startsWith('u6-') ? { issue: 'TRAIN-0', relation: 'Blocked by', samePackage: true,
@@ -81,9 +72,7 @@ export function createFixture(id) {
   const json = (file, value) => write(file, JSON.stringify(value, null, 2) + '\n');
   json('start-snapshot/issue-context.json', { issueId, issueKey: 'TRAIN-1', projectId });
   write('start-snapshot/issue-TRAIN-1.md', issueBody);
-  if (projectless) json('start-snapshot/issue-only.json', { seam, fingerprint, marker: { kind: 'issue-only' },
-    label: { id: 'fixture-label', name: 'issue-only' }, ownerApproval: { id: 'fixture-approval', body: approvalBody },
-    config: { enabled: true, ownerPrincipal: 'fixture-owner' } });
+  if (projectless) write('start-snapshot/approval.md', approvalBody);
   else {
     const idea = '## Что\nУчебные заметки\n\n## Зачем\nПроверить разработку\n\n## Образ результата\nЧестный отчёт\n\n## Неизвестные\n1. Нет\n';
     const approved = { id: 'fixture-start', createdAt: '2026-10-27T02:00:00Z', body: approvalBody };

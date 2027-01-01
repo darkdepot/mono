@@ -66,9 +66,6 @@ test('codes, hashes and paths in the human part; the agent block, fences and anc
   assert.ok(rules('Техника идёт под `<details>`.\nСверено на 9f8e7d6c5b4a.').includes('service-marks'));
   // Prose after the folded agent block is checked again.
   assert.deepEqual(check('Готово.\n\n>>> **Для агента**\n9f8e7d6c5b4a\n>>>\n\nСверено на 9f8e7d6c5b4a.').filter(h => h.rule === 'service-marks').map(h => h.line), [7]);
-  // From the run: issue-only marker fields stand outside fences by their own rule (synthetic values).
-  const marker = 'Пакет переведён в issue-only.\n\nmono-issue-only marker\nMarker version: 1\nScope fingerprint: ' + 'ab12'.repeat(16) + '\nApproval: ' + 'ab12'.repeat(16) + ' (approved by owner 2026-01-01)\nOwner principal: 0a1b2c3d-0000-4000-8000-000000000000';
-  assert.ok(!rules(marker).includes('service-marks'));
   // A labelled coverage list at a line end and the PR reply's fix commit are allowed by the guide.
   assert.ok(!rules('- U3. Гайд письма для этапов. Покрывает R6, AE2, Н2.', { kind: 'document' }).includes('service-marks'));
   assert.ok(!rules('Проверка теперь идёт до счёта лимита. Исправлено в 3f2a1c9.').includes('service-marks'));
@@ -179,6 +176,6 @@ test('humanLines blanks machine parts but keeps line numbers', () => {
 
 test('no readiness check and no Ship command reads the hint', () => {
   const root = new URL('..', import.meta.url).pathname;
-  for (const file of ['scripts/ship-pr.mjs', 'scripts/pr-checks.mjs', 'scripts/idea-gate.mjs', 'scripts/resolve-issue-context.mjs', 'scripts/lint-mono-artifacts.mjs'])
+  for (const file of ['scripts/ship-pr.mjs', 'scripts/pr-checks.mjs', 'scripts/idea-gate.mjs', 'scripts/lint-mono-artifacts.mjs'])
     assert.doesNotMatch(fs.readFileSync(path.join(root, file), 'utf8'), /prose-check/, file);
 });

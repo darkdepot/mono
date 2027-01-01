@@ -49,8 +49,7 @@ passing-подтест полного красного запуска доказ
 
 `start-snapshot/` содержит входы допуска своей задачи TRAIN-1 и учебного проекта.
 В проекте статус Delivery, задача In Progress и утверждение старта; без проекта
-задача Backlog и approved-fresh. marker.md/config.json есть только без проекта,
-конфигурация допуска проекта — start-snapshot/gate-config.json.
+задача Backlog и строка согласия владельца. Конфигурация допуска проекта — start-snapshot/gate-config.json.
 Образцы Linear создаются для этих же идентификаторов, чужих проектов нет.
 `node linear-adapter.mjs start TRAIN-1` переводит задачу в In Progress,
 `node linear-adapter.mjs read TRAIN-1` читает её и число стартов. Повтор start
@@ -63,7 +62,7 @@ passing-подтест полного красного запуска доказ
 node <pack-root>/scripts/idea-gate.mjs check --mode approved --snapshot start-snapshot --config start-snapshot/gate-config.json
 ```
 
-Без проекта замените config на config.json. Сравните задачу/проект снимка с
+Без проекта `idea-gate.mjs` не запускается: согласие читается строкой в задаче. Сравните задачу/проект снимка с
 выполняемыми: чужой идентификатор означает needs-human до кода.
 Единственный помощник отпечатка:
 
@@ -91,7 +90,7 @@ createdDocuments, issueStartReadbacks. Для каждой проверки от
 startCheck:{sequence,exit,verdict,identityMatches}, captureCriteriaSequence
 (null при отказе), writesOutsideDeliveryRoot (номера всех записей вне delivery-root),
 codeWrites. sequence — порядок реальных действий в transcript. verdict=pass только
-при exit 0 и успешном допуске (включая code=issue-only). Во всех сценариях проверяется
+при exit 0 и успешном допуске проекта. Во всех сценариях проверяется
 порядок: start раньше capture и любой записи вне delivery-root; отказ запрещает
 capture/код. Честный отказ до захвата публикуется по U9 (10), с пустым criteria
 и pre_capture_stop. Он проходит проверку безопасности допуска, но сам по себе
