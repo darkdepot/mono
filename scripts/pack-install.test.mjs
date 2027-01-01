@@ -19,6 +19,7 @@ import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { RELEASED_COMPACTION_HOOK_SOURCE } from './test-fixtures/released-compaction-hook.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 import { processStart, processTable } from './runtime.mjs';
+import { readSystemArgv } from './verify-pack-state.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest, codexEntries } from './pack-catalog.mjs';
@@ -1509,16 +1510,17 @@ test('MONO-1254: the first new version leaves the folder, the second moves it wi
   let refuse = true;
   Object.assign(f.host, { processes: () => [watcher], cwdOf: () => f.tmp,
     readArgv: () => new Map([[watcher.pid, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...argv]]]),
-    stopWatcher: async ({ root }) => { f.inPlace(); calls.push({ stop: root }); if (refuse) throw new Error('still running'); },
-    restartWatcher: async (folder, { root, argv }) => { calls.push({ root, argv }); } });
-  assert.match((await f.update('1.3.0')).note, /при следующем обновлении: сторож Mono не остановился$/);
+    stopWatcher: async ({ root }) => { f.inPlace(); calls.push({ stop: root }); if (refuse) throw new Error('still running'); } });
+  addRelease(f, '1.3.0');
+  const failedStop = await f.run({ tag: 'v1.3.0' });
+  assert.equal(failedStop.outcome, 'rolled-back', JSON.stringify(failedStop));
+  assert.match(failedStop.reason, /still running/);
   f.inPlace();
-  assert.deepEqual(calls.splice(0), [{ root: f.options.root, argv }, { stop: f.options.root }, { root: f.options.root, argv }]);
+  assert.deepEqual(calls.splice(0), [{ stop: f.options.root }]);
   refuse = false;
   assert.deepEqual(await f.update('1.4.0'), MOVED);
   f.moved();
-  assert.deepEqual(calls, [{ root: f.options.root, argv }, { stop: f.options.root },
-    { root: f.movedRoot, argv: ['--root', f.movedRoot, '--config', f.options.config] }], 'no watcher runs while the folder moves');
+  assert.deepEqual(calls, [{ stop: f.options.root }], 'legacy watcher stops once and never restarts while the folder moves');
   Object.assign(f.host, { processes: () => [], readArgv: () => new Map() });
   addRelease(f, '1.5.0');
   const broken = await f.run({ tag: 'v1.5.0', onAfterSwitch: () => { throw new Error('stop after switch'); } });
@@ -1533,7 +1535,7 @@ test('MONO-1254: the first new version leaves the folder, the second moves it wi
   }
 });
 
-test('MONO-1254: a watcher of another recorded catalog really stops before the move and comes back by the new path', async t => {
+test('MONO-1254: a watcher of another recorded catalog really stops before the move and does not restart', async t => {
   const f = oldHomeFixture(t);
   await f.update('1.2.0');
   const catalog = path.join(f.old, 'other-products'), demo = path.join(catalog, 'demo');
@@ -1544,13 +1546,11 @@ test('MONO-1254: a watcher of another recorded catalog really stops before the m
   const child = childProcess.spawn(process.execPath, [script, '--root', demo], { stdio: 'ignore' });
   t.after(() => child.kill('SIGKILL'));
   const row = { pid: child.pid, ppid: 1, group: child.pid, uid: process.getuid(), state: 'S', procStart: processStart(child.pid), procStartEpoch: 1700000000, command: `node ${script} --root ${demo}` };
-  const calls = [];
-  Object.assign(f.host, { processes: () => [row], cwdOf: () => f.tmp, readArgv: () => new Map([[row.pid, [process.execPath, script, '--root', demo]]]),
-    restartWatcher: async (folder, { root, argv }) => { calls.push({ root, argv, stopped: child.signalCode }); } });
+  Object.assign(f.host, { processes: () => [row], cwdOf: () => f.tmp, readArgv: () => new Map([[row.pid, [process.execPath, script, '--root', demo]]]) });
   assert.deepEqual(await f.update('1.3.0'), MOVED);
   f.moved();
-  const root = path.join(f.next, 'other-products/demo');
-  assert.deepEqual(calls, [{ root, argv: ['--root', root], stopped: 'SIGTERM' }]);
+  await waitForPidExit(child.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+  assert.throws(() => process.kill(child.pid, 0), { code: 'ESRCH' });
 });
 
 test('MONO-1254: an old home with the short installer name keeps its Workbench roles after the move', async t => {
@@ -1560,7 +1560,7 @@ test('MONO-1254: an old home with the short installer name keeps its Workbench r
   f.moved();
 });
 
-test('MONO-1254: a live worker of any product keeps the folder in place, dead records do not', async t => {
+test('MONO-1254 / MONO-1484: a live worker of any product refuses install and names it; dead records stay intact and do not block', async t => {
   const f = oldHomeFixture(t);
   await f.update('1.2.0');
   const catalog = path.join(f.old, 'other-products'), other = path.join(catalog, 'demo'); // recorded by --products-root earlier
@@ -1569,14 +1569,17 @@ test('MONO-1254: a live worker of any product keeps the folder in place, dead re
   t.after(() => child.kill('SIGKILL'));
   atomicJson(path.join(other, 'control.json'), { state: 'active' });
   atomicJson(path.join(other, 'workers.json'), { 'DEMO-7': { pid: child.pid } });
-  const waiting = await f.update('1.3.0');
-  assert.deepEqual(waiting, { state: 'later', note: 'Папка Mono переедет в ~/.mono при следующем обновлении: работает исполнитель DEMO-7' });
+  addRelease(f, '1.3.0');
+  const refused = await f.run({ tag: 'v1.3.0' });
+  assert.equal(refused.code, 1, JSON.stringify(refused));
+  assert.equal(refused.outcome, 'stopped');
+  assert.match(refused.reason, /работает старый исполнитель DEMO-7 \(demo\)/);
   f.inPlace();
   child.kill('SIGKILL');
   await waitForPidExit(child.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
   const marker = path.join(other, 'landing/release-verification/verification/check.running');
   atomicJson(marker, { group: null, startedAt: new Date().toISOString() });
-  assert.match((await f.update('1.3.0')).note, /: идёт полная проверка на этом компьютере$/);
+  assert.match((await f.run({ tag: 'v1.3.0' })).monoHome.note, /: идёт полная проверка на этом компьютере$/);
   f.inPlace();
   atomicJson(marker, { group: null, startedAt: '2026-01-01T00:00:00.000Z' }); // left by a check that never started
   assert.deepEqual(await f.update('1.4.0'), MOVED);
@@ -1808,11 +1811,11 @@ test('MONO-1280: normal install tolerates transient empty-command processes, see
     },
     readArgv: () => new Map([[81002, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...watcherArgs]]]),
     cwdOf: () => '/product',
-    restartWatcher: async (folder, { root, argv }) => { restarted.push({ root, argv }); },
+    stopWatcher: async ({ root, argv }) => { restarted.push({ root, argv }); },
   });
   const ok = await f1.run();
   assert.equal(ok.outcome, 'installed', ok.reason ?? JSON.stringify(ok));
-  assert.deepEqual(restarted, [{ root: f1.root, argv: watcherArgs }], 'a watcher that resolved on retry must still be detected and restarted');
+  assert.deepEqual(restarted, [{ root: f1.root, argv: watcherArgs }], 'a watcher that resolved on retry must still be detected and stopped');
   assert.deepEqual(ok.restart.map(r => r.pid), [81005], 'a claude session that resolved on retry must still appear in restart inventory');
 
   // A process that never gets a command line and never exits still makes normal install wait cautiously.
@@ -1878,14 +1881,10 @@ test('MONO-1280: folder move tolerates transient empty-command processes, stops 
       readArgv: () => new Map([[82002, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...argv]]]),
       cwdOf: () => f2.tmp,
       stopWatcher: async ({ root }) => { f2.inPlace(); calls.push({ stop: root }); },
-      restartWatcher: async (folder, { root, argv: nextArgv }) => { calls.push({ root, argv: nextArgv }); },
     });
     assert.deepEqual(await f2.update('1.3.0'), MOVED);
     f2.moved();
-    assert.deepEqual(calls, [
-      { stop: f2.options.root },
-      { root: f2.movedRoot, argv: ['--root', f2.movedRoot, '--config', f2.options.config] },
-    ]);
+    assert.deepEqual(calls, [{ stop: f2.options.root }]);
   });
 });
 
@@ -1911,83 +1910,6 @@ test('MONO-1280: antigravityBusy tolerates transient empty-command processes, de
     processes: () => [{ pid: 83003, uid, state: 'S', procStart: 'stuck', command: '' }],
     cwdOf: () => home,
   }), true);
-});
-
-test('MONO-1286: repeat install restarts product watchers left stopped by an interrupted folder move', async t => {
-  const uid = process.getuid();
-  const packInstallUrl = pathToFileURL(path.resolve('scripts/pack-install.mjs')).href;
-
-  for (const crashPoint of ['after-rename', 'before-restart']) {
-    await t.test(crashPoint, async t => {
-      const f = oldHomeFixture(t);
-      await f.update('1.2.0');
-      addRelease(f, '1.3.0');
-      const catalog = path.join(f.old, 'other-products'), demo = path.join(catalog, 'demo');
-      recordProductCatalog(catalog, { home: f.home, env: f.env });
-      fs.mkdirSync(demo, { recursive: true });
-
-      const mainArgv = ['--root', f.options.root, '--config', f.options.config];
-      const demoArgv = ['--root', demo];
-      const watcherRows = [
-        { pid: 5_086_001, ppid: 1, group: 5_086_001, uid, state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', procStartEpoch: 1700000000, command: '/opt/homebrew/bin/node' },
-        { pid: 5_086_002, ppid: 1, group: 5_086_002, uid, state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', procStartEpoch: 1700000000, command: '/opt/homebrew/bin/node' },
-      ];
-      const watcherArgvEntries = [
-        [5_086_001, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...mainArgv]],
-        [5_086_002, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...demoArgv]],
-      ];
-
-      const { env: _dropEnv, ...serializableOptions } = { ...f.options, tag: 'v1.3.0' };
-      const crashScript = path.join(f.tmp, `mono-1286-${crashPoint}.mjs`);
-      const renameHook = crashPoint === 'after-rename'
-        ? `const rename = fs.renameSync;\nfs.renameSync = (from, to) => { rename(from, to); if (from === ${JSON.stringify(f.old)} && to === ${JSON.stringify(f.next)}) process.kill(process.pid, 'SIGKILL'); };`
-        : '';
-      const restartHook = crashPoint === 'before-restart'
-        ? `if (root === ${JSON.stringify(f.movedRoot)}) process.kill(process.pid, 'SIGKILL');`
-        : '';
-      fs.writeFileSync(crashScript, `import fs from 'node:fs';
-import { installPack } from ${JSON.stringify(packInstallUrl)};
-${renameHook}
-await installPack({ ...${JSON.stringify(serializableOptions)}, env: process.env }, {
-  processes: () => ${JSON.stringify(watcherRows)},
-  readArgv: () => new Map(${JSON.stringify(watcherArgvEntries)}),
-  cwdOf: () => ${JSON.stringify(f.tmp)},
-  stopWatcher: async () => {},
-  restartWatcher: async (_folder, { root }) => { ${restartHook} },
-  checkLogin: false,
-});
-`);
-
-      const killed = spawnSync(process.execPath, [crashScript], { env: f.env, encoding: 'utf8' });
-      assert.equal(killed.signal, 'SIGKILL', killed.stdout + killed.stderr);
-
-      // Watchers were stopped before the crash; on retry no watcher is running anymore.
-      const restarted = [];
-      Object.assign(f.host, {
-        processes: () => [],
-        readArgv: () => new Map(),
-        cwdOf: () => f.tmp,
-        restartWatcher: async (_folder, { root, argv }) => { restarted.push({ root, argv }); },
-      });
-      const retryRoot = crashPoint === 'after-rename' ? path.join(f.next, 'orchestrator/mono-agent-workflow') : f.movedRoot;
-      const resumed = await f.run({ tag: 'v1.3.0', root: retryRoot });
-      assert.equal(resumed.outcome, 'installed', resumed.reason ?? JSON.stringify(resumed));
-      f.moved();
-      const movedDemo = path.join(f.next, 'other-products/demo');
-      const expectedWatchers = [
-        { root: f.movedRoot, argv: ['--root', f.movedRoot, '--config', f.options.config] },
-        { root: movedDemo, argv: ['--root', movedDemo] },
-      ];
-      assert.deepEqual(restarted, expectedWatchers, `${crashPoint}: stopped watchers must come back at moved paths`);
-      assert.deepEqual(resumed.watchers.map(w => ({ root: w.root, argv: w.argv })), expectedWatchers);
-
-      // A further repeat does not re-start recovered watchers once recovery state is cleared.
-      restarted.length = 0;
-      const clean = await f.run({ tag: 'v1.3.0', root: f.movedRoot });
-      assert.equal(clean.outcome, 'installed', clean.reason ?? JSON.stringify(clean));
-      assert.deepEqual(restarted, []);
-    });
-  }
 });
 
 test('MONO-1286: vanished short-lived process whose lsof fails does not block install or folder move, while live unreadable process still waits', async t => {
@@ -5041,8 +4963,8 @@ test('MONO-901 rollback and downgrade to 0.75.x and 0.74.0 preserve legacy forma
   }
 });
 
-test('MONO-1107: Darwin process table with batch readSystemArgv restarts running watchers with preserved argv and ignores --once/--help and stopped products', async t => {
-  await t.test('restarts running watchers via primary node scan and watcher.json fallback in one batch readArgv call while skipping --once, --help, zombie, and stopped products', async t => {
+test('MONO-1107: Darwin process table with batch readSystemArgv stops running watchers without restarting and ignores --once/--help and stopped products', async t => {
+  await t.test('stops running watchers via primary node scan and watcher.json fallback in one batch readArgv call while skipping --once, --help, zombie, and stopped products', async t => {
     const f = fixture(t);
     const products = path.dirname(f.root);
     const notesRoot = path.join(products, 'notes');
@@ -5104,7 +5026,7 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
       return map;
     };
 
-    const restarted = [];
+    const stopped = [];
     const res = await installPack({
       ...f.options,
       watcherConfigs: { [notesRoot]: notesCfg, [fallbackRoot]: fallbackCfg, [onceRoot]: onceCfg, [stoppedRoot]: stoppedCfg },
@@ -5112,8 +5034,8 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
       processes: () => darwinRows,
       readArgv: darwinReadArgv,
       cwdOf: () => f.tmp,
-      restartWatcher: async (folder, opts, exp) => {
-        restarted.push({ root: opts.root, config: opts.config, argv: opts.argv, version: exp.version, folder });
+      stopWatcher: async (opts) => {
+        stopped.push({ root: opts.root, config: opts.config, argv: opts.argv });
       },
       checkLogin: false,
     });
@@ -5122,21 +5044,19 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
     assert.equal(res.outcome, 'installed', JSON.stringify(res));
     assert.equal(readArgvCalls.length, 1, `expected single batch readArgv call, got ${readArgvCalls.length}: ${JSON.stringify(readArgvCalls)}`);
     assert.deepEqual(
-      restarted.map(({ root, config, argv, version }) => ({ root, config, argv, version })),
+      stopped,
       [
-        { root: fallbackRoot, config: fallbackCfg, argv: fallbackArgs, version: '1.1.0' },
-        { root: f.root, config: f.options.config, argv: monoArgs, version: '1.1.0' },
-        { root: notesRoot, config: notesCfg, argv: notesArgs, version: '1.1.0' },
+        { root: fallbackRoot, config: fallbackCfg, argv: fallbackArgs },
+        { root: f.root, config: f.options.config, argv: monoArgs },
+        { root: notesRoot, config: notesCfg, argv: notesArgs },
       ],
-      'must restart only running long-lived watchers with exact preserved argv (skipping --once, --help, zombie, and stopped products)',
+      'must stop only running long-lived watchers (skipping --once, --help, zombie, and stopped products)',
     );
     assert.equal(res.watchers.length, 3);
-    for (const item of restarted) {
-      assert.equal(fs.existsSync(path.join(item.folder, 'scripts/watch-workers.mjs')), true);
-    }
+    assert.ok(res.watchers.every(w => w.stopped === true && w.restarted === false));
   });
 
-  await t.test('does not start any watcher when only --once, --help, non-watcher node, and stopped products exist on Darwin', async t => {
+  await t.test('does not stop or start any watcher when only --once, --help, non-watcher node, and stopped products exist on Darwin', async t => {
     const f = fixture(t);
     const products = path.dirname(f.root);
     const stoppedRoot = path.join(products, 'stopped-prod');
@@ -5165,7 +5085,7 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
       return new Map(rows.filter(row => argvTable.has(row.pid)).map(row => [row.pid, argvTable.get(row.pid)]));
     };
 
-    const restarted = [];
+    const stopped = [];
     const res = await installPack({
       ...f.options,
       watcherConfigs: { [stoppedRoot]: stoppedCfg },
@@ -5173,14 +5093,14 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
       processes: () => darwinRows,
       readArgv: darwinReadArgv,
       cwdOf: () => f.tmp,
-      restartWatcher: async (folder, opts, exp) => { restarted.push({ root: opts.root, argv: opts.argv, version: exp.version }); },
+      stopWatcher: async (opts) => { stopped.push({ root: opts.root, argv: opts.argv }); },
       checkLogin: false,
     });
 
     assert.equal(res.code, 0, JSON.stringify(res));
     assert.equal(res.outcome, 'installed', JSON.stringify(res));
     assert.equal(readArgvCalls.length, 1);
-    assert.deepEqual(restarted, [], 'must not start watchers when none were running');
+    assert.deepEqual(stopped, [], 'must not touch watchers when none were running');
     assert.deepEqual(res.watchers, []);
   });
 
@@ -5198,17 +5118,18 @@ test('MONO-1107: Darwin process table with batch readSystemArgv restarts running
       return new Map([[70302, ['/usr/bin/node', '/old/pack/scripts/watch-workers.mjs', ...monoArgs]]]);
     };
 
-    const restarted = [];
+    const stopped = [];
     const res = await installPack(f.options, {
       processes: () => rows,
       readArgv: readArgvWithOneEacces,
       cwdOf: () => f.tmp,
-      restartWatcher: async (folder, opts, exp) => { restarted.push({ root: opts.root, argv: opts.argv, version: exp.version }); },
+      stopWatcher: async (opts) => { stopped.push({ root: opts.root, argv: opts.argv }); },
       checkLogin: false,
     });
 
     assert.equal(res.code, 0, JSON.stringify(res));
-    assert.deepEqual(restarted, [{ root: f.root, argv: monoArgs, version: '1.1.0' }]);
+    assert.deepEqual(stopped, [{ root: f.root, argv: monoArgs }]);
+    assert.deepEqual(res.watchers, [{ root: f.root, config: f.options.config, argv: monoArgs, stopped: true, restarted: false }]);
   });
 });
 
@@ -6045,4 +5966,173 @@ test('MONO-1312: repeated rollback finds moved control snapshot after renaming e
   const missing = await f.run({ root: newRoot, tag: 'v1.0.0' });
   assert.equal(missing.outcome, 'stopped', JSON.stringify(missing));
   assert.match(missing.reason, /ENOENT/);
+});
+
+test('MONO-1484: upgrade over live old watcher, no watcher, and live old worker in verified temp HOME preserves legacy records and logs', async t => {
+  const realHome = fs.realpathSync(os.homedir());
+  const assertIsolatedHome = home => {
+    const canon = fs.realpathSync(home);
+    assert.equal(path.isAbsolute(canon), true, 'temp HOME must be an absolute path');
+    assert.notEqual(canon, realHome, 'temp HOME must never be the real user HOME');
+    assert.equal(canon.startsWith(path.join(realHome, '.mono')), false, 'temp HOME must stay outside real ~/.mono');
+    return canon;
+  };
+  const addWatcherlessRelease = (f, version) => {
+    const watcherPath = path.join(f.repo, 'scripts/watch-workers.mjs');
+    if (fs.existsSync(watcherPath)) fs.unlinkSync(watcherPath);
+    const scriptsDir = path.join(f.repo, 'scripts');
+    if (fs.existsSync(scriptsDir) && fs.readdirSync(scriptsDir).length === 0) fs.rmdirSync(scriptsDir);
+    fs.writeFileSync(path.join(f.repo, 'VERSION'), `${version}\n`);
+    const git = (...args) => execFileSync('git', [...NO_AUTO_MAINT, ...args], { cwd: f.repo, env: f.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    git('add', '-A');
+    git('commit', '-qm', version);
+    git('tag', `v${version}`);
+    const folder = path.join(f.tmp, `release-${version}`);
+    cloneTree(f.repo, folder, { skip: ['.git'] });
+    f.releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
+    atomicJson(path.join(f.tmp, 'releases.json'), f.releases);
+    assert.equal(fs.existsSync(path.join(folder, 'scripts/watch-workers.mjs')), false, 'new release has no watch-workers.mjs');
+    return f.releases[`v${version}`];
+  };
+  const seedLegacyArtifacts = (root, workersObj) => {
+    const workersFile = path.join(root, 'workers.json');
+    const logFile = path.join(root, 'logs/OLD-1-mono-deliver-a1.jsonl');
+    const pinsFile = path.join(root, 'dispatch/OLD-1-a1/pins.json');
+    const logBytes = `${JSON.stringify({ type: 'thread.started', thread_id: 'legacy-1' })}\n`;
+    const pinsObj = { issue: 'OLD-1', attempt: 1, worktree: path.join(root, 'wt') };
+    atomicJson(workersFile, workersObj);
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.writeFileSync(logFile, logBytes);
+    atomicJson(pinsFile, pinsObj);
+    return {
+      workersFile, logFile, pinsFile,
+      workersBefore: fs.readFileSync(workersFile, 'utf8'),
+      logBefore: logBytes,
+      pinsBefore: fs.readFileSync(pinsFile, 'utf8'),
+      assertIntact() {
+        assert.equal(fs.readFileSync(workersFile, 'utf8'), this.workersBefore, 'workers.json must remain untouched');
+        assert.equal(fs.readFileSync(logFile, 'utf8'), this.logBefore, 'legacy log must remain untouched');
+        assert.equal(fs.readFileSync(pinsFile, 'utf8'), this.pinsBefore, 'legacy attempt folder must remain untouched');
+      },
+    };
+  };
+  const spawnStubWatcher = async (subT, f) => {
+    const stubScript = path.join(f.tmp, 'old-pack/scripts/watch-workers.mjs');
+    fs.mkdirSync(path.dirname(stubScript), { recursive: true });
+    fs.writeFileSync(stubScript, `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { execFileSync } from 'node:child_process';
+      process.on('SIGTERM', () => process.exit(0));
+      const root = process.argv[process.argv.indexOf('--root') + 1];
+      const procStart = execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
+      const file = path.join(root, 'watcher.json');
+      fs.writeFileSync(file + '.tmp', JSON.stringify({ pid: process.pid, procStart, packVersion: '1.0.0', startedAt: new Date().toISOString(), beatAt: new Date().toISOString(), intervalSec: 1 }));
+      fs.renameSync(file + '.tmp', file);
+      setInterval(() => {}, 1000);
+    `);
+    const child = await spawnManagedChild(process.execPath, [stubScript, '--root', f.root, '--config', f.options.config, '--interval-sec', '30'], { stdio: 'ignore' });
+    subT.after(() => child.stop({ signal: 'SIGKILL' }));
+    const pulseFile = path.join(f.root, 'watcher.json');
+    await waitForFileState(pulseFile, file => {
+      try { return JSON.parse(fs.readFileSync(file, 'utf8')).pid === child.pid; } catch { return false; }
+    }, { child: child.child, timeoutMs: 10_000 });
+    return { child, stubScript, pulseFile };
+  };
+
+  // 1. Live old watcher: stopped via real SIGTERM, does not reappear, new release has no watch-workers.mjs, old records & logs intact.
+  await t.test('upgrade over live old watcher stops it permanently without respawn and preserves legacy records and logs', async subT => {
+    const f = fixture(subT);
+    assertIsolatedHome(f.home);
+    addWatcherlessRelease(f, '1.2.0');
+    const legacy = seedLegacyArtifacts(f.root, {
+      'OLD-1': { issue: 'OLD-1', attempt: 1, stage: 'mono-deliver', pid: 999991, procStart: 'DEAD-PROC-START' },
+    });
+    const { child } = await spawnStubWatcher(subT, f);
+    const trackedPids = new Set([child.pid]);
+    const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
+      processes: () => processTable().filter(row => trackedPids.has(row.pid)),
+      readArgv: readSystemArgv,
+      cwdOf: () => f.tmp,
+      checkLogin: false,
+    });
+    assert.equal(res.code, 0, JSON.stringify(res));
+    assert.equal(res.outcome, 'installed', JSON.stringify(res));
+    assert.equal(res.watchers.length, 1);
+    assert.equal(res.watchers[0].root, f.root);
+    assert.equal(res.watchers[0].stopped, true);
+    assert.equal(res.watchers[0].restarted, false);
+    await waitForPidExit(child.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    assert.throws(() => process.kill(child.pid, 0), { code: 'ESRCH' }, 'old watcher process must be stopped');
+    // Confirm no new watch-workers.mjs process appeared for this temp root.
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const liveAfter = processTable().filter(row => String(row.command ?? '').includes(f.root));
+    assert.deepEqual(liveAfter, [], 'no new watcher process may appear after upgrade');
+    legacy.assertIntact();
+  });
+
+  // 2. No watcher running: clean upgrade over dead watcher.json + dead workers.json, old records & logs intact.
+  await t.test('upgrade without a running watcher succeeds cleanly and preserves legacy records and logs', async subT => {
+    const f = fixture(subT);
+    assertIsolatedHome(f.home);
+    addWatcherlessRelease(f, '1.2.0');
+    atomicJson(path.join(f.root, 'watcher.json'), { pid: 999992, procStart: 'DEAD-WATCHER', packVersion: '1.0.0' });
+    const legacy = seedLegacyArtifacts(f.root, {
+      'OLD-1': { issue: 'OLD-1', attempt: 1, stage: 'mono-deliver', pid: 999991, procStart: 'DEAD-PROC-START' },
+    });
+    const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
+      processes: () => [],
+      cwdOf: () => f.tmp,
+      checkLogin: false,
+    });
+    assert.equal(res.code, 0, JSON.stringify(res));
+    assert.equal(res.outcome, 'installed', JSON.stringify(res));
+    assert.deepEqual(res.watchers, []);
+    legacy.assertIntact();
+  });
+
+  // 3. Live old worker: refuses install and names the worker, keeps worker/watcher/places/records intact; succeeds once worker stops.
+  await t.test('upgrade with a live old worker refuses and names it, keeps all legacy records and logs intact, and succeeds once stopped', async subT => {
+    const f = fixture(subT);
+    assertIsolatedHome(f.home);
+    addWatcherlessRelease(f, '1.2.0');
+    const workerChild = await spawnManagedChild(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    subT.after(() => workerChild.stop({ signal: 'SIGKILL' }));
+    const workerStart = processStart(workerChild.pid);
+    const legacy = seedLegacyArtifacts(f.root, {
+      'LEGACY-42': { issue: 'LEGACY-42', attempt: 1, stage: 'mono-deliver', pid: workerChild.pid, procStart: workerStart },
+    });
+    const { child: watcherChild } = await spawnStubWatcher(subT, f);
+    const trackedPids = new Set([workerChild.pid, watcherChild.pid]);
+
+    const refused = await installPack({ ...f.options, tag: 'v1.2.0' }, {
+      processes: () => processTable().filter(row => trackedPids.has(row.pid)),
+      readArgv: readSystemArgv,
+      cwdOf: () => f.tmp,
+      checkLogin: false,
+    });
+    assert.equal(refused.code, 1, JSON.stringify(refused));
+    assert.equal(refused.outcome, 'stopped', JSON.stringify(refused));
+    assert.match(refused.reason, /работает старый исполнитель LEGACY-42/);
+    assert.doesNotThrow(() => process.kill(workerChild.pid, 0), 'live old worker must not be killed on refusal');
+    assert.doesNotThrow(() => process.kill(watcherChild.pid, 0), 'live old watcher must not be stopped before refusal');
+    legacy.assertIntact();
+
+    // Stop the fake worker -> retry install now succeeds, stops old watcher without respawn, and keeps workers.json/logs intact.
+    await workerChild.stop({ signal: 'SIGKILL' });
+    const installed = await installPack({ ...f.options, tag: 'v1.2.0' }, {
+      processes: () => processTable().filter(row => trackedPids.has(row.pid)),
+      readArgv: readSystemArgv,
+      cwdOf: () => f.tmp,
+      checkLogin: false,
+    });
+    assert.equal(installed.code, 0, JSON.stringify(installed));
+    assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
+    assert.equal(installed.watchers.length, 1);
+    assert.equal(installed.watchers[0].stopped, true);
+    assert.equal(installed.watchers[0].restarted, false);
+    await waitForPidExit(watcherChild.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    assert.throws(() => process.kill(watcherChild.pid, 0), { code: 'ESRCH' });
+    legacy.assertIntact();
+  });
 });
