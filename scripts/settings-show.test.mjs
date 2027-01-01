@@ -695,8 +695,8 @@ test('MONO-1478: settings-show matches launch acceptance for worker and review a
   const models = [
     'opus', 'sonnet', 'haiku', 'fable',
     'opus-x-low', 'sonnet-x-low', 'haiku-x-low', 'fable-x-low',
-    'claude-opus-5', 'claude-opus-5-low',
-    'gpt-5', 'gemini-4-neon', 'gemini-4-neon-low', 'custom-x-low',
+    pinnedOldClaude, `${pinnedOldClaude}-low`,
+    'gpt-fixture-model', 'gemini-4-neon', 'gemini-4-neon-low', 'custom-x-low',
   ];
   try {
     for (const role of ['worker-default', 'worker-complex', 'code-review', 'code-review-checker']) {
