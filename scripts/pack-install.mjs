@@ -10,7 +10,7 @@ import { readProductCatalogs, recordProductCatalog } from './decision-storage.mj
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
-import { isBenchRoot, inspectBenchRoot, isProcessStillLive, isWatcherScriptArgv, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
+import { isBenchRoot, inspectBenchRoot, isProcessStillLive, watcherScriptIndex, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { isLiveRegisteredWorker, readRegistrySafe } from './legacy-workers.mjs';
@@ -858,8 +858,9 @@ function parseWatcherCommandFlags(argv, command, { requireNode = true } = {}) {
   const tokens = Array.isArray(argv) && argv.length
     ? argv
     : String(command ?? '').trim().split(/\s+/).filter(Boolean);
-  if (!isWatcherScriptArgv(tokens, { requireNode })) return null;
-  const watcherArgs = tokens.slice(2);
+  const scriptIdx = watcherScriptIndex(tokens, { requireNode });
+  if (scriptIdx < 0) return null;
+  const watcherArgs = tokens.slice(scriptIdx + 1);
   // Never treat one-shot invocations (`--once`, `--help`, etc.) as persistent watchers!
   if (watcherArgs.some(tok => ONE_SHOT_WATCHER_FLAGS.has(tok) || tok.startsWith('--once='))) {
     return null;

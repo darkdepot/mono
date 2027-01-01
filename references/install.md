@@ -157,6 +157,8 @@ node "$TAG_COPY/scripts/pack-install.mjs" --background --tag "v$RELEASE_VERSION"
   --config "$PRODUCT_CONFIG" [--antigravity]
 ```
 
+First upgrade from `0.111.0`: wait for any active `0.111.0` background update to finish and run `scripts/pack-install.mjs` directly from the new tag checkout instead of the `0.111.0` queue (which otherwise fails with `fresh new-version watcher pulse unavailable` and rolls back).
+
 `pack-update.mjs enqueue` writes a structured request under
 `<root>/workbench/updates/requests/<requestId>/request.json` (no shell
 commands, no secrets; from the environment only a `CODEX_HOME` other than

@@ -226,7 +226,11 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 
 ### Главный сценарий Mono (видимые сессии)
 
-1. Собери изолированную копию проверяемого `head` командой `qa.mjs copy --launch-id <id> --source <checkout>` и убедись, что `git -C <qa-copy> rev-parse HEAD` совпадает с целевым SHA.
+1. Собери изолированную копию проверяемого `head` полной командой из раздела [«Копия и данные»](#копия-и-данные) с явным `--version <head>`:
+   ```bash
+   node <корень>/scripts/orchestrator/qa.mjs copy --root <корень оркестратора> --issue <KEY> --head <head> --launch-id <launch.id> --source <исходная копия> --version <head>
+   ```
+   Убедись, что `git -C <qa-copy> rev-parse HEAD` совпадает с целевым SHA.
 2. Запиши терминальную сессию (`asciinema rec`) и выполни из `<qa-copy>` с `MONO_HOST=cli`:
    ```bash
    node scripts/validate-workflow.mjs --fast

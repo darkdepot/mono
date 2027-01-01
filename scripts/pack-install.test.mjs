@@ -6136,20 +6136,56 @@ test('MONO-1484: upgrade over live old watcher, no watcher, and live old worker 
     legacy.assertIntact();
   });
 
-  // 4. P1.1: unrelated Node script mentioning watch-workers.mjs in a flag value must NEVER be treated as a watcher or killed.
-  await t.test('unrelated node process passing --watcher /old/scripts/watch-workers.mjs --root <product> is never signalled', async subT => {
+  // 4. P1.1 / P2-7: unrelated Node scripts (including with --import / -r value flags) must NEVER be signalled,
+  //    while a real watcher launched with Node flags (e.g. `node --no-warnings <old>/scripts/watch-workers.mjs`) IS stopped.
+  await t.test('Node flags before watch-workers.mjs are detected and stopped, while --import/-r runner with watcher path in args stays alive', async subT => {
     const f = fixture(subT);
     assertIsolatedHome(f.home);
     addWatcherlessRelease(f, '1.2.0');
     const runnerScript = path.join(f.tmp, 'runner-noop.mjs');
+    const preloadScript = path.join(f.tmp, 'preload-noop.mjs');
     fs.writeFileSync(runnerScript, 'setInterval(() => {}, 1000);\n');
-    const bystander = await spawnManagedChild(
+    fs.writeFileSync(preloadScript, 'export const loaded = true;\n');
+
+    const bystanderDirect = await spawnManagedChild(
       process.execPath,
       [runnerScript, '--watcher', '/old/scripts/watch-workers.mjs', '--root', f.root],
       { stdio: 'ignore' },
     );
-    subT.after(() => bystander.stop({ signal: 'SIGKILL' }));
-    const trackedPids = new Set([bystander.pid]);
+    subT.after(() => bystanderDirect.stop({ signal: 'SIGKILL' }));
+
+    const bystanderImport = await spawnManagedChild(
+      process.execPath,
+      ['--import', preloadScript, runnerScript, '--watcher', '/old/scripts/watch-workers.mjs', '--root', f.root],
+      { stdio: 'ignore' },
+    );
+    subT.after(() => bystanderImport.stop({ signal: 'SIGKILL' }));
+
+    const stubScript = path.join(f.tmp, 'old-pack/scripts/watch-workers.mjs');
+    fs.mkdirSync(path.dirname(stubScript), { recursive: true });
+    fs.writeFileSync(stubScript, `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { execFileSync } from 'node:child_process';
+      process.on('SIGTERM', () => process.exit(0));
+      const root = process.argv[process.argv.indexOf('--root') + 1];
+      const procStart = execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
+      const file = path.join(root, 'watcher.json');
+      fs.writeFileSync(file + '.tmp', JSON.stringify({ pid: process.pid, procStart, packVersion: '1.0.0', startedAt: new Date().toISOString(), beatAt: new Date().toISOString(), intervalSec: 1 }));
+      fs.renameSync(file + '.tmp', file);
+      setInterval(() => {}, 1000);
+    `);
+    const flaggedWatcher = await spawnManagedChild(
+      process.execPath,
+      ['--no-warnings', '--import', preloadScript, stubScript, '--root', f.root, '--config', f.options.config, '--interval-sec', '30'],
+      { stdio: 'ignore' },
+    );
+    subT.after(() => flaggedWatcher.stop({ signal: 'SIGKILL' }));
+    await waitForFileState(path.join(f.root, 'watcher.json'), file => {
+      try { return JSON.parse(fs.readFileSync(file, 'utf8')).pid === flaggedWatcher.pid; } catch { return false; }
+    }, { child: flaggedWatcher.child, timeoutMs: 10_000 });
+
+    const trackedPids = new Set([bystanderDirect.pid, bystanderImport.pid, flaggedWatcher.pid]);
     const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
       processes: () => processTable().filter(row => trackedPids.has(row.pid)),
       readArgv: readSystemArgv,
@@ -6158,8 +6194,14 @@ test('MONO-1484: upgrade over live old watcher, no watcher, and live old worker 
     });
     assert.equal(res.code, 0, JSON.stringify(res));
     assert.equal(res.outcome, 'installed', JSON.stringify(res));
-    assert.deepEqual(res.watchers, [], 'bystander process must not be classified as a watcher');
-    assert.doesNotThrow(() => process.kill(bystander.pid, 0), 'bystander process must stay alive');
+    assert.equal(res.watchers.length, 1, JSON.stringify(res.watchers));
+    assert.equal(res.watchers[0].root, f.root);
+    assert.equal(res.watchers[0].stopped, true);
+    assert.equal(res.watchers[0].restarted, false);
+    await waitForPidExit(flaggedWatcher.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    assert.throws(() => process.kill(flaggedWatcher.pid, 0), { code: 'ESRCH' }, 'flagged watcher must be stopped');
+    assert.doesNotThrow(() => process.kill(bystanderDirect.pid, 0), 'direct bystander process must stay alive');
+    assert.doesNotThrow(() => process.kill(bystanderImport.pid, 0), '--import bystander process must stay alive');
   });
 
   // 5. P1.2: two watchers for the same product root are BOTH stopped regardless of process-table row order.

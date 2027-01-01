@@ -355,13 +355,11 @@ function reviewWarnings(config, packRoot, hosts = HOSTS) {
 const SCOUT_KINDS = ['code', 'linear', 'web'];
 const MODEL_SELECTION_FIELDS = ['model', 'engine', 'transport'];
 function workerAssignments(config, packRoot) {
-  const explicitTransport = config.orchestration?.transport != null;
   return ['worker-default', 'worker-complex'].map(policyRole => {
-    const name = workerTransportName(config, policyRole, { packRoot });
+    const name = workerTransportName(config, policyRole, { packRoot, transport: null });
     const transport = workerRoleSpec(name);
-    const fallback = !explicitTransport && !explicitWorkerRoute(policyRole, config, packRoot);
-    const source = explicitTransport ? 'orchestration.transport'
-      : fallback ? `по умолчанию для ${policyRole}` : `семья роли ${policyRole}`;
+    const fallback = !explicitWorkerRoute(policyRole, config, packRoot);
+    const source = fallback ? `по умолчанию для ${policyRole}` : `семья роли ${policyRole}`;
     return { name, role: policyRole === 'worker-complex' ? transport?.complexRole : transport?.workerRoles[0], source, fallback };
   });
 }
@@ -410,7 +408,7 @@ async function startupModels(config, { sessionHost, roles, packRoot, workers }) 
   for (const role of new Set(roles ?? callableRoles(config, sessionHost, defaults, workers))) {
     try {
       if (WORKER_ROLES.includes(role)) {
-        const conflict = workerTransportConflict(config, role, { packRoot });
+        const conflict = workerTransportConflict(config, role, { packRoot, transport: null });
         if (conflict) {
           errors.add(conflict + '. Запуск исполнителя остановится до исправления настроек.');
           continue;
@@ -705,10 +703,8 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
     const input = settingsSnapshot(repo);
     const saved = await checkedSettingsWrite(input, async () => {
       const { file, current, before, after } = choicePlan(input, values, { unless, packRoot });
-      const beforeTransport = input.main.orchestration?.transport;
-      const transport = file === input.mainFile ? current.orchestration?.transport : beforeTransport;
-      const warnings = await checkChangedModels(before, after, { ...options, beforeTransport, transport, selectedRoles: modelRolesInChoice(values) });
-      // Dispatch reads only the main-file transport. Keep the MONO-572 Linear probe outside the lock.
+      const warnings = await checkChangedModels(before, after, { ...options, beforeTransport: null, transport: null, selectedRoles: modelRolesInChoice(values) });
+      // Legacy orchestration.transport is inert for visible sessions, kept only in the main settings file schema.
       if (Object.hasOwn(values, 'orchestration.transport') || Object.hasOwn(values, 'orchestration')) {
         if (file !== input.mainFile) throw choiceRefusal('orchestration.transport is read from the main settings file; rewrite the file to the new shape first (settings-check.mjs)');
         const transports = new Set(workerAssignments(current, packRoot).map(({ name }) => name));
@@ -824,8 +820,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   }
   const refused = readRefusals(env)[productKey(input.main, repo)]?.[input.version] ?? {};
   if (refused.rewrite) throw refusedChange('владелец отказался от переписи в этом выпуске пака');
-  const beforeTransport = input.main.orchestration?.transport;
-  const options = { repo, packRoot, home, env, root, host, beforeTransport, transport: beforeTransport };
+  const options = { repo, packRoot, home, env, root, host, beforeTransport: null, transport: null };
   if (!isOldShape(input.main) && input.choicesBytes === null) throw refusedChange('файл уже нового вида: переписывать нечего');
   const plan = rewritePlan(input.main, input.choices, packRoot, choicesName(repo));
   for (const role of follow) {
@@ -835,7 +830,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   await verifyPlan(plan.merged, plan.after, packRoot, input);
   const output = serialize(plan.after);
   const saved = await checkedSettingsWrite(input, async () => {
-    const warnings = await checkChangedModels(plan.merged, plan.after, { ...options, rewrite: true, transport: plan.after.orchestration?.transport });
+    const warnings = await checkChangedModels(plan.merged, plan.after, { ...options, rewrite: true, transport: null });
     const inventory = collectReadersInventory({ repo, config: input.main, home, env, root, host });
     const readers = evaluateReaders(inventory);
     if (!readers.ok) throw waitError('переписать', readers);

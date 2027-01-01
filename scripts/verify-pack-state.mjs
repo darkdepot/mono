@@ -199,17 +199,52 @@ function argReferencesPath(arg, targetPath) {
   return new RegExp(`(?:^|[\\s="'(,])${escaped}(?:$|[\\s/"':),])`).test(arg);
 }
 
+const NODE_EVAL_FLAGS = new Set(["-e", "--eval", "-p", "--print"]);
+const NODE_VALUE_FLAGS = new Set([
+  "-r", "--require", "--import", "--loader", "--experimental-loader",
+  "-C", "--conditions", "--env-file", "--env-file-if-exists",
+  "--diagnostic-dir", "--redirect-warnings", "--heapsnapshot-signal",
+  "--title", "--input-type", "--openssl-config", "--icu-data-dir",
+  "--dns-result-order", "--max-old-space-size", "--max-semi-space-size",
+  "--v8-pool-size", "--stack-trace-limit", "--cpu-prof-dir", "--cpu-prof-name",
+  "--cpu-prof-interval", "--heap-prof-dir", "--heap-prof-name", "--heap-prof-interval",
+  "--inspect-port", "--allow-fs-read", "--allow-fs-write",
+]);
+
+export function watcherScriptIndex(argv, { requireNode = true } = {}) {
+  if (!Array.isArray(argv) || argv.length < 2) return -1;
+  if (requireNode && !/^node(?:\.exe)?$/i.test(path.basename(String(argv[0] ?? "")))) return -1;
+  let scriptIdx = -1;
+  for (let i = 1; i < argv.length; i++) {
+    const token = String(argv[i] ?? "");
+    if (!token) return -1;
+    if (token === "--") {
+      scriptIdx = i + 1;
+      break;
+    }
+    if (!token.startsWith("-")) {
+      scriptIdx = i;
+      break;
+    }
+    const eq = token.indexOf("=");
+    const flag = eq > 0 ? token.slice(0, eq) : token;
+    if (NODE_EVAL_FLAGS.has(flag)) return -1;
+    if (eq < 0 && NODE_VALUE_FLAGS.has(flag)) i++;
+  }
+  if (scriptIdx < 1 || scriptIdx >= argv.length) return -1;
+  const script = String(argv[scriptIdx] ?? "");
+  return script && !script.startsWith("-") && path.basename(script) === "watch-workers.mjs" ? scriptIdx : -1;
+}
+
 export function isWatcherScriptArgv(argv, { requireNode = true } = {}) {
-  if (!Array.isArray(argv) || argv.length < 2) return false;
-  if (requireNode && !/^node(?:\.exe)?$/i.test(path.basename(String(argv[0] ?? "")))) return false;
-  const script = String(argv[1] ?? "");
-  return Boolean(script && !script.startsWith("-") && path.basename(script) === "watch-workers.mjs");
+  return watcherScriptIndex(argv, { requireNode }) >= 0;
 }
 
 export function isBenchWatcherArgv(argv, targets) {
-  if (!Array.isArray(argv) || argv.length < 4 || !isWatcherScriptArgv(argv, { requireNode: true })) return false;
+  const scriptIdx = watcherScriptIndex(argv, { requireNode: true });
+  if (scriptIdx < 0 || argv.length < scriptIdx + 3) return false;
   let rootValue = null;
-  for (let i = 2; i < argv.length; i++) {
+  for (let i = scriptIdx + 1; i < argv.length; i++) {
     const token = String(argv[i] ?? "");
     if (WATCHER_BOOL_FLAGS.has(token)) continue;
     const eq = token.indexOf("=");
