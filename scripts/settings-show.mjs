@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, roleScope, sectionLabel, settingsFile, settingsHosts } from './settings.mjs';
-import { redactError, REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
+import { layPersonalRoles, redactError, resolveRole, REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
 import { activeProfile, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 import { namedModelEffort, resolveWebScoutRoute, workerLaunch } from './worker-transport.mjs';
@@ -34,12 +34,16 @@ const getPath = (value, dotted) => dotted.split('.').reduce((at, key) => object(
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const version = root => { try { return fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(); } catch { return null; } };
 
+const LAUNCH_CHECKED_ROLES = ['worker-default', 'worker-complex', ...REVIEW_ROUND_ROLES];
+
 function roleView(role, host, settings, defaults) {
   const route = settings.effective.models?.[host]?.[role];
   if (!route) return { error: 'not resolved' };
   if (route.error) return { error: route.error };
-  const mismatch = modelMismatch(role, route);
-  if (mismatch) return { error: mismatch };
+  if (!LAUNCH_CHECKED_ROLES.includes(role)) {
+    const mismatch = modelMismatch(role, route);
+    if (mismatch) return { error: mismatch };
+  }
   const override = object(settings.merged.models?.roles?.[role]) ? settings.merged.models.roles[role] : {};
   const family = Object.entries(defaults.models.families).find(([, engine]) => engine === route.engine)?.[0] ?? route.engine;
   const choiceRole = modelChoiceRole(defaults.models, settings.merged.models?.roles, role, route.engine);
@@ -74,7 +78,20 @@ function profileSettings(settings, role, host, packRoot, active) {
     sources: { ...settings.sources, ...Object.fromEntries(Object.entries(sources).map(([field, source]) => [`models.${host}.${role}.${field}`, source])) } };
 }
 
-// A worker or review role as a new attempt runs it: the whole product config counts, then the profile.
+// A review role as a review round resolves it: the product config plus review's own personal roles,
+// without failing on a broken worker-default model or worker transport.
+function reviewLaunch(settings, role, active, packRoot) {
+  const personalRoles = Object.fromEntries(
+    REVIEW_ROUND_ROLES.filter(name => Object.hasOwn(active.roles, name)).map(name => [name, active.roles[name]]),
+  );
+  const { config, sources } = layPersonalRoles(settings, personalRoles, packRoot);
+  const route = resolveRole(role, config, { packRoot });
+  const mismatch = Object.hasOwn(personalRoles, role) && modelMismatch(role, route);
+  if (mismatch) throw new Error(mismatch);
+  return { config, sources: sources[role] ?? {}, route };
+}
+
+// A worker or review role as its launch resolves it: the whole product config counts, then the profile.
 function workerSettings(settings, role, host, packRoot, active) {
   const transport = settings.raw.orchestration?.transport;
   const isWorker = WORKER_ROLES.includes(role);
@@ -84,7 +101,7 @@ function workerSettings(settings, role, host, packRoot, active) {
   // The pinned transport of another family brought its engine and the legacy fields.
   const inherited = isWorker && product.engine !== own.engine, personal = Object.hasOwn(active.roles, role);
   let launch;
-  try { launch = workerLaunch(settings, role, active, packRoot); }
+  try { launch = isWorker ? workerLaunch(settings, role, active, packRoot) : reviewLaunch(settings, role, active, packRoot); }
   catch (error) { launch = { config: settings.merged, sources: {}, route: { error: error.message } }; }
   const { models } = launch.config;
   const merged = personal || !inherited ? launch.config : { ...launch.config, models: { ...models, roles: { ...models?.roles, [role]: product } } };
@@ -211,7 +228,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
   for (const role of Object.keys(defaults.models.roles)) {
     roles[role] = {};
     for (const host of hosts) {
-      const resolved = ['worker-default', 'worker-complex', ...REVIEW_ROUND_ROLES].includes(role)
+      const resolved = LAUNCH_CHECKED_ROLES.includes(role)
         ? workerSettings(settings, role, host, packRoot, active)
         : profile ? profileSettings(settings, role, host, packRoot, profile) : settings;
       const view = roleView(role, host, resolved, defaults);

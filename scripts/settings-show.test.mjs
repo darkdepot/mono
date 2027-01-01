@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
+import { resolveReviewRoles } from './code-review.mjs';
 import { agentRoute, launchView } from './agent-launch.mjs';
 import { packDefaults } from './settings.mjs';
 import { settingsView, renderText } from './settings-show.mjs';
@@ -612,4 +613,142 @@ test('MONO-1457 r1: settings-show webScout matches agent-launch check across pro
       if (caseName === 'codex fallback') assert.match(cmpLine, /в карантине не используется/, cmpLine);
     }
   });
+});
+
+test('MONO-1478: broken worker-default stays out of review lines, while review errors remain visible', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-1478-iso-'));
+  const home = path.join(dir, 'home');
+  const profileFile = path.join(dir, 'model-profiles.json');
+  fs.mkdirSync(home, { recursive: true });
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile };
+  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, env, encoding: 'utf8' });
+  const base = { schemaVersion: 1, projectName: 'Fixture 1478', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+  try {
+    // 1. Product config: invalid short Claude model only on worker-default in Antigravity.
+    for (const shortName of ['opus', 'sonnet', 'haiku', 'fable']) {
+      const file = scratchFile(dir, {
+        ...base,
+        models: { roles: { 'worker-default': { engine: 'antigravity', model: shortName } } },
+      });
+      const text = run('--config', file);
+      const json = run('--config', file, '--json');
+      assert.equal(text.status, 0, `${shortName}: ${text.stderr}`);
+      assert.equal(json.status, 0, `${shortName}: ${json.stderr}`);
+      const view = JSON.parse(json.stdout);
+      const expectedErr = `worker-default (${shortName}): модель другой семьи, выбран Antigravity`;
+      for (const host of ['claude-code', 'codex', 'antigravity']) {
+        assert.equal(view.roles['worker-default'][host].error, expectedErr, `${shortName}/${host}: worker-default error`);
+        assert.equal(view.roles['code-review'][host].error, undefined, `${shortName}/${host}: code-review must not fail`);
+        assert.equal(view.roles['code-review'][host].model.resolved, model('code-review', 'claude'));
+        assert.equal(view.roles['code-review-checker'][host].error, undefined, `${shortName}/${host}: checker must not fail`);
+      }
+      assert.ok(text.stdout.includes(`Основной исполнитель: ошибка: ${expectedErr}`), text.stdout);
+      assert.ok(text.stdout.includes(`Ревьюер кода: ${model('code-review', 'claude')}, глубина ${effort('code-review', 'claude')}, следует за паком`), text.stdout);
+      assert.doesNotMatch(text.stdout, /^Ревьюер кода: ошибка:/m);
+    }
+
+    // 2. Personal profile: invalid model only on worker-default; custom valid code-review still shows its model.
+    const cleanFile = scratchFile(dir, base);
+    for (const badWorker of [{ engine: 'codex', model: 'sonnet' }, { engine: 'antigravity', model: 'opus' }]) {
+      fs.writeFileSync(profileFile, JSON.stringify({
+        active: 'p', previous: null,
+        profiles: { p: { roles: { 'worker-default': badWorker, 'code-review': { engine: 'codex', model: 'gpt-latest' } } } },
+      }));
+      const text = run('--config', cleanFile);
+      const view = JSON.parse(run('--config', cleanFile, '--json').stdout);
+      assert.match(view.roles['worker-default'].codex.error ?? '', /worker-default .*модель другой семьи/);
+      assert.equal(view.roles['code-review'].codex.error, undefined);
+      assert.equal(view.roles['code-review'].codex.model.resolved, model('code-review', 'gpt'));
+      assert.equal(view.roles['code-review-checker'].codex.error, undefined);
+      assert.match(text.stdout, /^Основной исполнитель: ошибка: worker-default /m);
+      assert.doesNotMatch(text.stdout, /^Ревьюер кода: ошибка:/m);
+      assert.ok(text.stdout.includes('Ревьюер кода: семья GPT из личного профиля'), text.stdout);
+    }
+    fs.rmSync(profileFile, { force: true });
+
+    // 3. Invalid model on code-review itself: review error is shown, worker-default line keeps its existing behavior.
+    const revFile = scratchFile(dir, {
+      ...base,
+      models: { roles: { 'code-review': { engine: 'antigravity', model: 'opus' } } },
+    });
+    const revText = run('--config', revFile);
+    const revJson = JSON.parse(run('--config', revFile, '--json').stdout);
+    const revErr = 'code-review (opus): модель другой семьи, выбран Antigravity';
+    assert.equal(revText.status, 1);
+    assert.equal(revJson.roles['code-review'].codex.error, revErr);
+    assert.ok(revText.stdout.includes(`Ревьюер кода: ошибка: ${revErr}`), revText.stdout);
+    assert.equal(revJson.roles['worker-default'].codex.error, revErr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MONO-1478: settings-show matches launch acceptance for worker and review across Claude, Codex, and Antigravity (including opus-x-low)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-1478-parity-'));
+  const home = path.join(dir, 'home');
+  const profileFile = path.join(dir, 'model-profiles.json');
+  fs.mkdirSync(home, { recursive: true });
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile };
+  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, env, encoding: 'utf8' });
+  const base = { schemaVersion: 1, projectName: 'Fixture 1478 Parity', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+  const transports = { claude: 'claude-cli', codex: 'codex-cli', antigravity: 'agy-cli' };
+  const models = [
+    'opus', 'sonnet', 'haiku', 'fable',
+    'opus-x-low', 'sonnet-x-low', 'haiku-x-low', 'fable-x-low',
+    'claude-opus-5', 'claude-opus-5-low',
+    'gpt-5', 'gemini-4-neon', 'gemini-4-neon-low', 'custom-x-low',
+  ];
+  try {
+    for (const role of ['worker-default', 'worker-complex', 'code-review', 'code-review-checker']) {
+      for (const engine of ['claude', 'codex', 'antigravity']) {
+        for (const candidate of models) {
+          const cfg = { ...base, models: { roles: { [role]: { engine, model: candidate } } } };
+          const file = scratchFile(dir, cfg);
+          let launchOk = true, launchRoute = null;
+          try {
+            if (role === 'worker-default' || role === 'worker-complex') {
+              launchRoute = runtime.resolveWorkerRole(role, cfg, transports[engine], { packRoot: own });
+            } else {
+              launchRoute = resolveReviewRoles(cfg, own)[role];
+            }
+          } catch {
+            launchOk = false;
+          }
+          const view = settingsView({ file, packRoot: own });
+          const shown = view.roles[role].codex;
+          const tag = `${role} ${engine}/${candidate}`;
+          assert.equal(!shown.error, launchOk, `${tag}: settings-show ok=${!shown.error} (${shown.error}) vs launch ok=${launchOk}`);
+          if (launchOk) {
+            assert.equal(shown.model.resolved, launchRoute.model, `${tag}: model`);
+            assert.equal(shown.effort.resolved, launchRoute.effort, `${tag}: effort`);
+          }
+        }
+      }
+    }
+
+    // Explicit CLI check for opus-x-low in Antigravity on both worker and review (fused low effort, no error).
+    const fusedFile = scratchFile(dir, {
+      ...base,
+      models: {
+        roles: {
+          'worker-default': { engine: 'antigravity', model: 'opus-x-low' },
+          'code-review': { engine: 'antigravity', model: 'opus-x-low' },
+        },
+      },
+    });
+    const text = run('--config', fusedFile);
+    const json = run('--config', fusedFile, '--json');
+    assert.equal(text.status, 0, text.stderr);
+    assert.equal(json.status, 0, json.stderr);
+    const parsed = JSON.parse(json.stdout);
+    for (const role of ['worker-default', 'code-review']) {
+      assert.equal(parsed.roles[role].codex.error, undefined, role);
+      assert.equal(parsed.roles[role].codex.model.resolved, 'opus-x-low', role);
+      assert.equal(parsed.roles[role].codex.effort.resolved, 'low', role);
+    }
+    assert.ok(text.stdout.includes('Основной исполнитель: семья Antigravity закреплена продуктом, модель opus-x-low закреплена продуктом, глубина low закреплена продуктом'), text.stdout);
+    assert.ok(text.stdout.includes('Ревьюер кода: семья Antigravity закреплена продуктом, модель opus-x-low закреплена продуктом, глубина low закреплена продуктом'), text.stdout);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
