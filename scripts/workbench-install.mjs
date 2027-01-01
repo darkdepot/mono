@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { atomicJson, boundPackRoot, canonical, durableDirectory, inheritedPack, isMain, readJson, syncDir, withLock } from './runtime.mjs';
-import { defaultReleasesRoot, RELEASE_MANIFEST_FILE, verifyReleaseDir } from './pack-releases.mjs';
+import { defaultReleasesRoot, RELEASE_MANIFEST_FILE, releaseDirFor, verifyReleaseDir } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest, readAgyMetadata, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { choicesBeside, choicesFileOf, configFile, productId, settingsFile } from './settings.mjs';
@@ -1090,7 +1090,10 @@ export function isCurrentReleasePack(root, home, ready, candidatePack) {
   try { meta = readJson(metaFile); } catch { return false; }
   if (!meta?.sha || meta.version !== ready.version) return false;
   const releasesDir = defaultReleasesRoot(home);
-  if (!stat(releasesDir)?.isDirectory() || path.dirname(realCandidate) !== fs.realpathSync(releasesDir)) return false;
+  if (!stat(releasesDir)?.isDirectory()) return false;
+  let expectedDir;
+  try { expectedDir = releaseDirFor(fs.realpathSync(releasesDir), meta.sha); } catch { return false; }
+  if (realCandidate !== expectedDir) return false;
   const check = verifyReleaseDir(realCandidate, { expectedCommit: meta.sha, fullHash: false });
   return Boolean(check.ok && check.manifest.version === ready.version && check.releaseDir === realCandidate);
 }

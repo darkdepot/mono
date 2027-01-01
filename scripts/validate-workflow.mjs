@@ -784,7 +784,7 @@ function validateArtifactContractParity() {
       prefix: "IS",
       contractPath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "9b4d41a17860e2bb988095ca8f5211b1d36e0b02b09729731f82b47a20e00e9d",
+      contractFingerprint: "6eac7c1252ab2e458cb0b0024f6b67525af86da70ff8f143e879541ed5084fd8",
       contractConsumers: ["skills/handoff/SKILL.md"],
     },
   };
@@ -1255,12 +1255,12 @@ function validateIssueOwnerFixtures() {
     ]) expectRefused(`owner decision line ${label}`, verify(approval(`decision-${label.replace(/\W+/g, "-")}`, owner, owner, { words: false, extra }), noLane));
     expectVerified("owner decision line, legacy approval without the owner line", verify(approval("decision-legacy", owner, undefined, decision), pinned));
 
-    // 4. End to end without issueOnlyLane: Idea routes one-PR work to mono:issue
-    // (skeleton check of its entry rule), the approval records the owner line,
-    // another session's check passes and another author fails; then the resolver
-    // and the Idea gate see issue-only.
-    if (!/путь открыт у любого продукта без настройки/.test(read("skills/idea/SKILL.md"))) {
-      fail("issue owner end to end: Idea must route one-PR work to mono:issue without a config switch");
+    // 4. End to end without issueOnlyLane: Idea routes one-PR work through
+    // skills/idea/references/task.md without a config switch, while legacy
+    // approvals still record and verify the owner line through the resolver and Idea gate.
+    const ideaSkill = read("skills/idea/SKILL.md");
+    if (!ideaSkill.includes("references/task.md") || !exists("skills/idea/references/task.md") || ideaSkill.includes("issueOnlyLane")) {
+      fail("issue owner end to end: Idea must route one-PR work through skills/idea/references/task.md without a config switch");
     }
     const recorded = principal(noLane, owner).stdout.trim();
     const comment = approval("end-to-end", owner, recorded);

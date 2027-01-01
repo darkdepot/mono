@@ -41,14 +41,19 @@ eligible.
 ## IS-005 — Issue-only branch
 
 For a one-PR task without a Project, apply
-[skills/idea/references/task.md](../../skills/idea/references/task.md): owner
-request with a short summary (up to 120 words), one launch question, and one
-comment line (`Решение владельца: … Можно начинать.` or `Старт за владельцем.`);
-clarification without changing outcome, scope, or risk needs no second approval,
-while changing any of those does; agent findings follow the four outcomes, with
-autonomous launch of small reversible technical improvements allowed under
-`orchestration.smallFixes.permission` (`Решил сам: … Можно начинать.`).
-Releases under `orchestration.releases.permission` proceed as before.
+[skills/idea/references/task.md](../../skills/idea/references/task.md): classify
+risk via [references/readiness-gates.md](../readiness-gates.md) before showing
+(`deep` and `risky` route to a Project); owner request with a short summary (up
+to 120 words), one launch question, and one comment line (`Решение владельца: …
+Можно начинать.` or `Старт за владельцем.`); clarification without changing
+outcome, scope, or risk needs no second approval, while changing any of those
+does; agent findings follow the four outcomes, with autonomous launch of small
+reversible technical improvements allowed only when the change falls within an
+active `orchestration.smallFixes.permission` at launch (`Решил сам: … Можно
+начинать.`). Releases under `orchestration.releases.permission` follow
+[references/landing.md#задача-выпуска](../landing.md#задача-выпуска) (actual
+git/changelog composition verified; autonomous small fixes included only when
+`orchestration.releases.includeSmallFixes` is `true`).
 Legacy tasks carrying the `issue-only` label, marker, and fingerprint remain
 readable per the «Прежние задачи» section of `skills/idea/references/task.md`.
 A later owner stop or revocation always controls start and merge.

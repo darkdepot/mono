@@ -2065,4 +2065,9 @@ test('MONO-1491: Claude session accepts workbench.mjs product and qa.mjs from ve
   const foreignDir = path.join(f.env.HOME, 'foreign-release');
   makeRelease(foreignDir, sha);
   refused(f.run([path.join(foreignDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
+
+  // 5. Copy of the same release under another name inside releases/ (e.g. releases/backup) is refused.
+  const backupDir = path.join(releasesRoot, 'backup');
+  makeRelease(backupDir, sha);
+  refused(f.run([path.join(backupDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
 });
