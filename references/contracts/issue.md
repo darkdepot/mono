@@ -2,7 +2,7 @@
 
 This bounded contract is the normative source for the Issue lifecycle writers:
 Project-first package creation and repair owned by `mono:handoff`, projectless
-issue-only intake and renewal owned by `mono:issue`, and accepted pre-ship drift
+one-PR task intake owned by `mono:idea` (`skills/idea/references/task.md`), and accepted pre-ship drift
 owned by `mono:ship`. Use the shared
 [artifact rules](../artifact-rules.md), [artifact quality](../artifact-quality.md),
 [readiness gates](../readiness-gates.md), and
@@ -15,7 +15,7 @@ duplicate the template here.
 Use this contract to create or update a one-PR Linear Issue. `mono:handoff`
 owns the Project-first branch from Project, Research, approved PRD, and package
 record context (a legacy package: its approved set, IS-008);
-`mono:issue` owns only unmistakable projectless issue-only intake and renewal;
+`mono:idea` (`skills/idea/references/task.md`) owns projectless one-PR tasks and agent findings;
 `mono:ship` owns accepted pre-ship drift sync.
 
 ## IS-002 — Execution contract
@@ -25,37 +25,38 @@ The Issue is the one-PR execution contract.
 ## IS-003 — Internal helper boundary
 
 Issue writing stays behind its lifecycle owner. `mono:handoff` writes and
-repairs the Project-first package before pre-ship; `mono:issue` is the issue-only
-front door and must refuse Project relations or Project, PRD, or Tech Spec
+repairs the Project-first package before pre-ship; `mono:idea` (`skills/idea/references/task.md`)
+owns projectless one-PR tasks without Project relations or Project, PRD, or Tech Spec
 chips; `mono:ship` applies accepted pre-ship drift.
 
 ## IS-004 — Targeted-use eligibility
 
 Route Project-first Issue creation and repair before pre-ship through
 `mono:handoff`, including reviewer-feedback updates or maintenance. Accepted
-pre-ship drift is the terminal override and belongs to `mono:ship`. An existing
-issue-only Issue body may change only through `mono:issue` renewal using the
-full create-then-approve transaction. No other direct Issue mutation route is
+pre-ship drift is the terminal override and belongs to `mono:ship`. A projectless
+one-PR Issue is created, clarified, or canceled under `mono:idea`
+(`skills/idea/references/task.md`). No other direct Issue mutation route is
 eligible.
 
 ## IS-005 — Issue-only branch
 
-In the `mono:issue` branch, apply the
-[issue-only lane contract](../issue-only-lane.md) in full for its authoring
-modes, mutation limits, renewal path, routing exception, absent Project
-artifacts, and project-first fallback. The owner approves ordinary work.
-Under `orchestration.smallFixes.permission`, the orchestrator may approve a tiny
-or standard fix within the approved scope and criterion, with no new access,
-irreversible action or product decision. The source is a confirmed QA publication
-or a finding with `dangerMaximum` strictly `false` among the successors in the
-host review receipt for the named attempt. A review approval names the finding's
-title and file for verification against that receipt.
-Under `orchestration.releases.permission`, the orchestrator may approve a tiny
-or standard release Issue (`--release true`) whose actual git composition since
-the latest release tag contains only previously owner-approved tasks (plus
-delegated small fixes only when `orchestration.releases.includeSmallFixes` is
-`true`).
-A later owner stop or revocation controls start.
+For a one-PR task without a Project, apply
+[skills/idea/references/task.md](../../skills/idea/references/task.md): classify
+risk via [references/readiness-gates.md](../readiness-gates.md) before showing
+(`deep` and `risky` route to a Project); owner request with a short summary (up
+to 120 words), one launch question, and one comment line (`Решение владельца: …
+Можно начинать.` or `Старт за владельцем.`); clarification without changing
+outcome, scope, or risk needs no second approval, while changing any of those
+does; agent findings follow the four outcomes, with autonomous launch of small
+reversible technical improvements allowed only when the change falls within an
+active `orchestration.smallFixes.permission` at launch (`Решил сам: … Можно
+начинать.`). Releases under `orchestration.releases.permission` follow
+[references/landing.md#задача-выпуска](../landing.md#задача-выпуска) (actual
+git/changelog composition verified; autonomous small fixes included only when
+`orchestration.releases.includeSmallFixes` is `true`).
+Legacy tasks carrying the `issue-only` label, marker, and fingerprint remain
+readable per the «Прежние задачи» section of `skills/idea/references/task.md`.
+A later owner stop or revocation always controls start and merge.
 
 ## IS-006 — Linear-facing language
 
@@ -74,7 +75,7 @@ In the `mono:handoff` branch, build a project-first Issue from Project,
 Research, approved PRD, and the package record; Tech Spec and design when they
 exist. A legacy package keeps its approved set: Project, PRD, Tech Spec or an
 explicit no-spec exception, Research or its allowed exception; repair never
-forces migration. These sources make the package ineligible for `mono:issue`.
+forces migration. These sources keep the package on the Project-first route.
 
 ## IS-009 — Read-first context
 
@@ -137,7 +138,7 @@ the relevant failure modes, validation, rollout and rollback.
 ## IS-019 — Project-first chips
 
 Use Project, PRD, and Tech Spec chips only in the `mono:handoff` Project-first
-branch. Their presence makes `mono:issue` refuse the request.
+branch. Projectless tasks omit them.
 
 ## IS-020 — Document resources
 
@@ -164,7 +165,8 @@ forecast (`XS`–`XL`) by the shared counting categories (tests included;
 lockfiles, snapshots, generated and binary files excluded); an indivisible goal
 over 1000 lines stays `XL` with a recorded indivisibility reason. The Issue count
 is not capped. Legacy package records with `одна` and `too-big` and without size
-fields remain valid. A request for slicing is ineligible for `mono:issue`. A legacy
+fields remain valid. A request for slicing routes to a Project through `mono:handoff`
+rather than a single projectless task. A legacy
 `доводка` Issue (label `Доводка`) stays valid without a size.
 
 ## IS-024 — Ready before coding
@@ -183,8 +185,8 @@ set, IS-008) are current.
 
 ## IS-027 — No Delivery transition
 
-`mono:issue` never moves the Project to Delivery. `mono:implementation` owns Delivery
-Start after approval to execute from the Issue.
+Projectless task intake under `mono:idea` never moves a Project to Delivery.
+`mono:implementation` owns Delivery Start after approval to execute from the Issue.
 
 ## IS-028 — Durable instructions
 
@@ -215,8 +217,8 @@ Verify acceptance criteria are concrete enough to check after the PR.
 If a Project-first Issue introduces scope absent from PRD, the package record or
 Tech Spec before pre-ship, return to `mono:handoff` repair. At pre-ship, `mono:ship`
 applies accepted drift and routes unaccepted scope change back through handoff repair. If
-issue-only scope grows beyond its approved one-PR envelope, fail closed to
-Project-first instead of renewing it in place.
+a projectless task grows beyond one PR, ask the owner or move to a Project
+instead of silently expanding it.
 
 ## IS-034 — Issue check
 

@@ -23,7 +23,6 @@ export const PLUGIN_WORKBENCH_ROLES = Object.freeze({
   design: 'stage-design',
   'tech-evaluation': 'stage-tech-evaluation',
   handoff: 'stage-handoff',
-  issue: 'stage-handoff',
   qa: 'qa',
 });
 export const PLUGIN_ROLES = Object.freeze({
@@ -47,8 +46,7 @@ export function normalizeRevokedRights(revokedRights = []) {
 
 export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' + fingerprint.slice(0, 20) + '-';
 
-// A stage on another program opens as its own Workbench session (agent-launch.mjs stage). A standalone issue borrows
-// the handoff role and follows the same native-subscription rule. A scout runs as a process of its program.
+// A stage on another program opens as its own Workbench session (agent-launch.mjs stage). A scout runs as a process of its program.
 const notNative = (role, route, stage = role.startsWith('stage-') || role === 'scout') => isNativeRoute(route) && (route.engine === 'claude' || stage) ? null
   : `${role}: Workbench requires a native ${stage ? '' : 'Claude '}route. Select a subscription without a custom endpoint or key.`;
 // The role's model now, from the live settings and the personal profile, not the one recorded at install.

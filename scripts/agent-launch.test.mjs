@@ -569,7 +569,7 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
 
   // The Workbench check no longer refuses these stages, and outside it a stage is a process of its program.
   const check = (engine, name, agent = 'mono:design') => {
-    const role = agent === 'mono:issue' ? 'stage-handoff' : 'stage-design', file = f.write(CONFIG_FILE, config({ [role]: { engine } }));
+    const role = agent === 'mono:handoff' ? 'stage-handoff' : 'stage-design', file = f.write(CONFIG_FILE, config({ [role]: { engine } }));
     return spawnSync(process.execPath, [launcher, 'check', '--role', role, '--host', claudeHost, '--config', file, '--name', agent],
       { env: { ...process.env, MONO_HOST: name }, encoding: 'utf8' });
   };
@@ -577,14 +577,14 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
     const result = check(engine, 'workbench');
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).mode, 'workbench-session');
-    const issueCheck = check(engine, 'workbench', 'mono:issue');
-    assert.equal(issueCheck.status, 0, issueCheck.stderr);
-    assert.equal(JSON.parse(issueCheck.stdout).mode, 'workbench-session');
+    const handoffCheck = check(engine, 'workbench', 'mono:handoff');
+    assert.equal(handoffCheck.status, 0, handoffCheck.stderr);
+    assert.equal(JSON.parse(handoffCheck.stdout).mode, 'workbench-session');
   }
   assert.equal(JSON.parse(check('antigravity', 'cli').stdout).mode, 'agy-cli');
-  const agyIssue = check('antigravity', 'cli', 'mono:issue');
-  assert.equal(agyIssue.status, 0, agyIssue.stderr);
-  assert.equal(JSON.parse(agyIssue.stdout).mode, 'agy-cli');
+  const agyHandoff = check('antigravity', 'cli', 'mono:handoff');
+  assert.equal(agyHandoff.status, 0, agyHandoff.stderr);
+  assert.equal(JSON.parse(agyHandoff.stdout).mode, 'agy-cli');
 });
 
 test('MONO-1445: new idea always opens a clean Workbench session, mono:issue refusals are removed, and existing stages keep model splitting', t => {

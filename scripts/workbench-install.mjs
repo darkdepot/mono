@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { atomicJson, boundPackRoot, canonical, durableDirectory, inheritedPack, isMain, readJson, syncDir, withLock } from './runtime.mjs';
-import { RELEASE_MANIFEST_FILE, verifyReleaseDir } from './pack-releases.mjs';
+import { defaultReleasesRoot, RELEASE_MANIFEST_FILE, releaseDirFor, verifyReleaseDir } from './pack-releases.mjs';
 import { AGY_INSTALL_METADATA, agyTreeDigest, readAgyMetadata, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { choicesBeside, choicesFileOf, configFile, productId, settingsFile } from './settings.mjs';
@@ -1080,6 +1080,24 @@ export function verifyRestoredWorkbench(location, journal, places, target, progr
   }
 }
 
+export function isCurrentReleasePack(root, home, ready, candidatePack) {
+  if (ready?.mode !== 'work' || !candidatePack) return false;
+  const realCandidate = stat(candidatePack)?.isDirectory() ? fs.realpathSync(candidatePack) : null;
+  if (!realCandidate || !stat(path.join(realCandidate, RELEASE_MANIFEST_FILE))?.isFile()) return false;
+  const metaFile = path.join(root, 'landing/install', 'v' + ready.version + '.json');
+  if (!stat(metaFile)?.isFile()) return false;
+  let meta;
+  try { meta = readJson(metaFile); } catch { return false; }
+  if (!meta?.sha || meta.version !== ready.version) return false;
+  const releasesDir = defaultReleasesRoot(home);
+  if (!stat(releasesDir)?.isDirectory()) return false;
+  let expectedDir;
+  try { expectedDir = releaseDirFor(fs.realpathSync(releasesDir), meta.sha); } catch { return false; }
+  if (realCandidate !== expectedDir) return false;
+  const check = verifyReleaseDir(realCandidate, { expectedCommit: meta.sha, fullHash: false });
+  return Boolean(check.ok && check.manifest.version === ready.version && check.releaseDir === realCandidate);
+}
+
 // Run from the verified release. The host's marketplace check alone does
 // not prove that the installer ever reached the common pointer.
 export function verifyWorkbenchRelease(options, installed, version, sha) {
@@ -1120,7 +1138,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
       canonical(comparePlaces(progress.places)) === canonical(comparePlaces(installed.places)) && installed.workbench &&
       canonical(withoutAntigravity(ready)) === canonical(withoutAntigravity(installed.workbench)),
       'не совпадают выпуск, отчёт и установленный комплект');
-  } else if (!Object.values(ready.packRoots).includes(currentPack)) {
+  } else if (!Object.values(ready.packRoots).includes(currentPack) && !isCurrentReleasePack(root, home, ready, currentPack)) {
     requireState(allowVersionSelection && !process.env.MONO_WB_NO_REEXEC,
       'проверка запущена из другой версии плагина');
     delegatedTarget = ready.packRoots;

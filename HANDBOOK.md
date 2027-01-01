@@ -16,12 +16,12 @@ This handbook is the complete rule reference and owner-rule index. Follow its li
 Основной путь доставки в Mono — прямые видимые сессии Linear Workbench (без реестра `workers.json`, снимков контекста, сторожа и сборщика):
 
 - Управляющая сессия открывает видимую сессию исполнителя с коротким человеческим заданием (ссылка на задачу в Linear, границы, что вернуть); задачу исполнитель читает в Linear и возвращает PR с зелёными проверками GitHub сообщением.
-- Ревью кода ведёт отдельная видимая сессия на модели другого семейства (лимит прежний: 2 строгих круга + 1 `recheck-only`, остаток одной задачей в Triage); проверку (`mono:qa`) и добровольное второе мнение тоже ведут отдельные видимые сессии. Названия инструментов Workbench живут только в тонком слое `references/places.md` и `references/workbench.md`.
+- Ревью кода ведёт отдельная видимая сессия на модели другого семейства (лимит прежний: 2 строгих круга + 1 `recheck-only`, остаток оркестратор разбирает как находки по `skills/idea/references/task.md#находка-агента`); проверку (`mono:qa`) и добровольное второе мнение тоже ведут отдельные видимые сессии. Названия инструментов Workbench живут только в тонком слое `references/places.md` и `references/workbench.md`.
 - Возобновление после сна или обрыва: сообщение той же сессии; если не отвечает — новая сессия в той же ветке. Состояние живёт в Linear, PR и `ledger.md`.
 - Слияние и выкладка идут командой `deploy.mjs merge --request <файл>` с `pr` и `risk` после `ship-pr.mjs body`. Риск берётся словом из строки «Риск:» раздела «Ревью-гейт» задачи (также сохраняется в `gate.json` при `qa.mjs prepare --risk`, и при расхождении действует более строгий; без риска слияние идёт как раньше с явным сообщением, что риск не записан). Личный выбор моделей для QA передаётся через `--personal-roles`, а живой прогон и сверка экранов работают с `--root` и `--issue` (`qa.mjs live-run|screen-items|screen-check`).
 - Фоновый запуск исполнителей, сторож, сборщик (MONO-1484), а также фоновое ревью кода, ворота попыток (`gate.mjs`, `delivery-state.mjs`, `review-rounds.mjs`), автослияние (`auto-merge.mjs`), CLI-запуск GPT QA (`launch-gpt`) и пул слотов (`host-slots`) удалены (MONO-1485); старые записи (`workers.json`, журналы и папки попыток) остаются на диске только для чтения.
 
-Ревью кода перед слиянием ведёт отдельная видимая сессия на модели другого семейства (`agent-launch.mjs route --role code-review --config "$config"`). Жёсткий лимит закреплён правилами без учёта в файлах: 2 строгих круга, затем 1 `recheck-only` (не открывает новых блокеров), затем слияние; остаток и неблокирующие замечания идут одной задачей в Triage на PR. Блокируют только достижимые поломки в обычной работе (видимый пользователю сбой, потеря/порча данных, дыра безопасности); «можно строже», недостающие тесты крайних случаев и предложения новых ограничений/проверок не блокируют. Для правок поведения перед ревью прогоняется главный сценарий; живые прогоны пака записываются через `qa.mjs live-run` и [идут параллельно без задержки слияния](skills/orchestrator/references/delivery.md#основной-путь-видимые-сессии-ревью-и-ожидание).
+Ревью кода перед слиянием ведёт отдельная видимая сессия на модели другого семейства (`agent-launch.mjs route --role code-review --config "$config"`). Жёсткий лимит закреплён правилами без учёта в файлах: 2 строгих круга, затем 1 `recheck-only` (не открывает новых блокеров), затем слияние; остаток и неблокирующие замечания после слияния оркестратор разбирает как находки (`skills/idea/references/task.md#находка-агента`), без сборной задачи в Triage. Блокируют только достижимые поломки в обычной работе (видимый пользователю сбой, потеря/порча данных, дыра безопасности); «можно строже», недостающие тесты крайних случаев и предложения новых ограничений/проверок не блокируют. Для правок поведения перед ревью прогоняется главный сценарий; живые прогоны пака записываются через `qa.mjs live-run` и [идут параллельно без задержки слияния](skills/orchestrator/references/delivery.md#основной-путь-видимые-сессии-ревью-и-ожидание).
 
 См. [правила доставки](skills/orchestrator/references/delivery.md#основной-путь-видимые-сессии-ревью-и-ожидание) и [Workbench](references/workbench.md).
 
@@ -41,7 +41,7 @@ PRD без `next=`: Handoff принимает годную по текущем�
 Handoff идёт дальше с одной строкой причины пропуска.
 
 Все роли Mono (6 этапов `mono:idea`, `mono:research`, `mono:discovery`, `mono:design`,
-`mono:tech-evaluation`, `mono:handoff`, самостоятельная `mono:issue`, тестировщик `mono:qa`
+`mono:tech-evaluation`, `mono:handoff`, тестировщик `mono:qa`
 и разведчики `mono:{linear,code,web}-scout`) лежат общим набором в `agents/` плагина
 без генерации файлов в `~/.claude*/agents/`; все роли, кроме карантинного `web-scout`
 (в `agents/web-scout.md` закреплены `tools: WebSearch, WebFetch` и `disallowedTools`,
@@ -129,7 +129,7 @@ Codex и Antigravity перечитывание в открытой сессии
 самопроверка писателя). Исполнителю это одно предложение в `human-friendly-output.md`.
 Подсказку о тексте даёт `scripts/prose-check.mjs` (`writing.md`, «Перед публикацией»).
 Человеческую часть до сборки итогового тела проверяют Idea, Research, Discovery,
-Tech Evaluation, Design, Handoff, mono:issue, выкладка, апдейты проекта и Ship
+Tech Evaluation, Design, Handoff, выкладка, апдейты проекта и Ship
 (`--file` до `ship-pr.mjs body`).
 Скрипт подсказывает о превью уведомления, предложениях длиннее 30 слов, кодах,
 хэшах и путях в части для людей, пустых разделах, резкой речи и канцелярите и
@@ -376,7 +376,7 @@ Design рисует в песочнице на одной странице за�
 опубликованного компонента. Сборка во втором файле и порядок страниц ждут живой задачи.
 UI-задача получает строку дизайна и пути к памяти/картинкам, применимые правила
 обоих слоёв текстом в снимке контекста; правило с резким источником Handoff и
-mono:issue пересказывают по-деловому с тем же смыслом, «верно / неверно» и весом. Задачи без макета, включая без проекта,
+«Идея» пересказывают по-деловому с тем же смыслом, «верно / неверно» и весом. Задачи без макета, включая без проекта,
 применяют правила. Диспатч кладёт PNG и JSON состава конкретной записи в снимок
 задачи вне рабочего дерева и коммита; исполнитель и QA получают файлы оттуда.
 Live QA Deploy в браузере
@@ -542,7 +542,7 @@ Handoff новых таких задач не заводит. Поле `polishGa
 `gate.json` (Deploy пишет его при вливании, для PR, влитого до него, и для вливания без
 тестировщика), а не отдаёт пустой вход. Проект закрывается со списками строкой
 «мобильный выпуск решает владелец», без подтверждённого мобильного выпуска. Без
-проекта доводку после вливания заводит `mono:issue` одну на исходную задачу; снова
+проекта решение о доводке после вливания принимает оркестратор по правилам находок (`skills/idea/references/task.md#находка-агента`, `skills/orchestrator/references/delivery.md#итоговый-проход-проекта-и-доводка`), не более одной на исходную задачу; снова
 «не проверено стендом» — закрыта с пометкой, новой нет. После отката на 0.58
 валидатор отклоняет `main-final`: начатая доводка без PR ждёт нового выпуска,
 закрытая остаётся закрытой по своему `gate.json`.
@@ -634,7 +634,7 @@ raw idea → recorded owner approval → Project in Idea → owner or delegated 
 → mono:deploy → verification → Linear closeout and project update
 ```
 
-1. **Capture.** `mono:idea` shapes the raw idea on product facts, cancelled-project history and targeted external experience (questions one at a time, no hollow praise, honest "not worth it" with a reversal condition allowed; obvious one-PR tweaks go straight to `mono:issue`), chooses the smallest scale in the same conversation (decline, issue, project or initiative) and shows a phone-scannable summary, position and question on who leads as its final message. The owner agrees in words. Only the named small correction is added; markup-only `idea-gate.mjs record` errors with unchanged words and meaning are fixed silently without a second approval (nested list items merged with their parent, one-line note in the final reply, never a fabricated UUID); record and verify before any authorized Research start. Orchestrated Idea requires the exact shown text, question and verbatim owner reply.
+1. **Capture.** `mono:idea` shapes the raw idea on product facts, cancelled-project history and targeted external experience (questions one at a time, no hollow praise, honest "not worth it" with a reversal condition allowed; obvious one-PR tweaks and agent findings follow `skills/idea/references/task.md`), chooses the smallest scale in the same conversation (decline, issue, project or initiative) and shows a phone-scannable summary, position and question on who leads as its final message. The owner agrees in words. Only the named small correction is added; markup-only `idea-gate.mjs record` errors with unchanged words and meaning are fixed silently without a second approval (nested list items merged with their parent, one-line note in the final reply, never a fabricated UUID); record and verify before any authorized Research start. Orchestrated Idea requires the exact shown text, question and verbatim owner reply.
 2. **Research.** `mono:research` checks Idea and reads the project Brief (when present; legacy sections are read by meaning) before moving to Discovery, chooses adaptive depth (skip / 10-15 min short pass / deep pass with a second round on contradictions, uncovered complaints, or unverified licenses/limits) and a coverage stop rule, tests whether the work is needed and its riskiest assumption, sends neutral questions to scouts without leaking owner doubts (running dependent external search after internal facts, and following `references/scout-launch.md` for quarantined anonymized `web-scout` and refusal handling, including the Capy exception for public docs), and records sourced findings (with tables on deep passes, strongest counterargument against the advice, and any `modelFallback`/`unavailableMcp`) in its Research document without appending to the Brief. It reads back the document and closes any legacy stage task before the final result. It then moves on without asking; only a `hold` outcome needs the owner.
 3. **Discover.** `mono:discovery` starts from the project Brief and studies the product and Research, autonomously runs cheap reversible checks advised by Research (`outcome: "ready"`, «сначала проверить») without pausing for the owner, starts from the narrow slice or measurement advised by Research (expanding only with a recorded reason), asks unknown meaning questions one at a time in text, compares outcomes and prepares the PRD before its final summary, position and question. Record the corrected document version, design route and the owner's decision line («Решение владельца: …», a business paraphrase) before closing and checking the stage.
 4. **Design.** `mono:design` reads the project Brief and uses product memory and exemplars and shows checked mockup images before its final text summary, position and approval question. An image correction needs a new show. Record immutable PNGs, verify and return to the parent; Design does not start the next stage.
@@ -887,81 +887,12 @@ When the section is absent, the orchestrator offers a scheme once: it reads the 
 
 ### Issue-only work and repair
 
-`mono:issue` ведёт маленькую самостоятельную задачу без проекта по-русски:
-один PR, риск tiny/standard, нет продуктовых вопросов и связей с Project/PRD/Spec.
-Иначе причина и Idea или Handoff, без создания задачи. Все
-[девять условий](skills/issue/references/run.md#девять-условий) сохраняются.
-Ревью до показа добровольно (по запросу или при споре).
-До показа владельцу перечитанное живое тело проверяется резолвером с черновым маркером из пяти полей; «Ревью-гейт» называет ровно один класс.
-Владелец видит до 120 слов: изменение, проверка, исключения и ссылка, затем
-позиция и один вопрос. «Да» утверждает и запускает, «да, но позже» ждёт «запускай».
-Отпечаток и прежние пять полей остаются внутри. Путь открыт у любого продукта
-без настройки: `issueOnlyLane.enabled` ничего не выключает. Владелец — заданный
-`issueOnlyLane.ownerPrincipal`, иначе пользователь Linear сессии, где он отвечает
-(`GetCurrentUser`). Комментарий одобрения несёт строку `Owner principal: <id>` вне
-маркера (`resolve-issue-context.mjs --owner-principal`); любая сессия, включая
-`mono:review issue` и `mono:implementation`, проверяет его `--verify-owner`: автор равен
-строке и заданному `ownerPrincipal`, прежнее одобрение без строки проходит только
-от заданного `ownerPrincipal`. Без установленного пака (нет `~/.mono`) `--verify-owner` читает
-комментарий там, где его сохранили, а без настроек продукта под обоими именами заданного владельца нет. Оркестратор утверждает только
-[мелкую починку](references/issue-only-lane.md#делегированная-мелкая-починка) по
-`orchestration.smallFixes.permission` или [выпуск по постоянному разрешению](references/issue-only-lane.md#делегированный-выпуск)
-по `orchestration.releases.permission`. Мелкая починка восстанавливает утверждённый критерий
-без расширения объёма, новых доступов, необратимого действия или нового
-продуктового решения. Для отчёта тестировщика при запуске сверяются свежий
-комментарий исходной задачи и подтверждение публикации. Для неблокирующего замечания
-ревью, перенесённого в отдельную задачу, сверяется ссылка на находку в одобрении.
-Выпуск по постоянному разрешению запускается с `--release true` без лишнего
-запроса слов владельца, если фактический состав коммитов и фрагментов `changelog.d`
-от прошлого тега до неизменного кандидата `origin/main` содержит только ранее
-утверждённые владельцем задачи (мелкие починки — только при явном
-`orchestration.releases.includeSmallFixes: true`; без этого смешанный выпуск
-идёт владельцу); ворота `releaseVerification` остаются без изменений. Такие
-выпуски оркестратор называет в утреннем отчёте в блоке «Выпуски по постоянному
-разрешению».
-Одобрение со строкой несёт решение владельца: строку «Решение владельца: …» с начала
-строки вне заборов и цитат или прежнюю «Владелец: ответил «…»»; обе действительны и
-для проверки старта перед диспатчем, обычная фраза о владельце решением не считается.
-Правка требует «Было / Стало» и нового согласия, отзыв блокирует старт;
-[порядок и таблица восстановления](skills/issue/references/decisions.md) задают
-шаги записи и сбои. После одобрения обязательны новое чтение задачи и комментариев
-из Linear, сверка автора и отпечаток перечитанного живого тела; отдельная
-проверка `mono:review issue` добровольна (по запросу или при сомнении). После правки новый отпечаток также берётся
-только из перечитанного тела. Скилл исполнения читается после записи старта,
-даты и «вчера»/«сегодня» владельцу по его часовому поясу, в итогах нет служебных слов. Справка даёт команды от сохранённого JSON `RetrieveEntities` до извлечения description и отпечатка
-именно этого тела; каждый разрешающий ответ, включая второй в сессии, проходит
-полный цикл свежего чтения, сверки автора и отпечатка. Для обычной задачи оркестратор
-передаёт вопрос и ответ владельца. Мелкие починки с последнего утреннего отчёта
-он перечисляет в первом отчёте за день по часовому поясу владельца. После
-перезапуска возвращает в этап не начатые
-кандидаты с меткой issue-only без approved-fresh. Отложенные и отозванные не
-запускаются. Для approved-fresh после Resume перед стартом перечитай живую задачу
-и сверь отпечаток; отдельная `mono:review issue` добровольна. Если после снятия метки ответ потерян,
-до нового показа этап закрывает оставшийся разрешающий маркер через superseded;
-без подтверждённой записи новый показ не проводится. Заморозка начинается после
-готовности к выходу из черновика, а `ready` ревью до показа ей не равен.
-В сессии владельца mono:implementation идёт здесь, в оркестраторе он
-запускает исполнителя после подтверждения. Начатые по старым правилам задачи
-продолжаются без нового согласия. Формат и резолвер прежние. Окно перед стартом
-и неизвестный после перезапуска незаписанный отзыв остаются принятыми ограничениями.
+Одна задача на один PR без проекта и без продуктового вопроса, слова владельца о начатой задаче и находки агента ведутся внутри «Идеи» по коротким правилам [skills/idea/references/task.md](skills/idea/references/task.md) (отдельный скилл `mono:issue`, роль `agents/issue.md` и справка `references/issue-only-lane.md` удалены).
 
-The [issue-only lane](references/issue-only-lane.md) background: the `issue-only`
-label is the filterable human signal, the marker the machine receipt. Every product
-has the lane without a config switch; the owner is the configured principal or the
-Linear user of the approving session. The assurance vector,
-route-record and reducer stay outside the lane; deep/risky fall back until later
-safety modules exist, and live QA may later add per-step acceptance-ID tracing.
-`scripts/resolve-issue-context.mjs` follows the config-script shape of
-`scripts/project-config.mjs`. Its fingerprint is SHA-256 over the whole body with
-every marker block removed, trailing whitespace stripped, blank-line runs collapsed
-and leading indentation kept; no section-derived fingerprint exists, and
-oracle/risk/completeness parsing never narrows hash coverage (fences, nesting,
-duplicates or delimiters cannot carry unbound scope). `broken marker` covers an
-unknown version, missing/extra/duplicate fields, unparseable machine lines,
-invalid or mismatched risk, an empty oracle, incomplete self-contained
-scope/behavior or non-goals, mismatched Acceptance IDs and forbidden route-record
-fields; `stale marker` covers a stale body; `invalid config` a malformed lane (a
-non-object lane or an empty `ownerPrincipal`; `enabled` is ignored). Installation: [install](references/install.md).
+- **Просьба владельца:** поиск по коду и Linear, оценка риска по `references/readiness-gates.md` (`deep` и `risky` идут проектом), задача без проекта («Коротко», «Что сделать», «Критерии приемки», «Как проверить», «Что не входит», «Риск: tiny|standard»), показ до 120 слов и один вопрос только о том, что просили (соседнее улучшение названо отдельной строкой и без «да» в задачу не входит). «Да» записывается комментарием `Решение владельца: <пересказ>. Можно начинать.` и запускает работу тем же ходом; «да, но позже» — `Решение владельца: <пересказ>. Старт за владельцем.`.
+- **После согласия:** уточнение без изменения результата, объёма и риска нового согласия не требует; изменение любого из них требует нового вопроса и согласия. «Стоп»/«отменяю» сразу останавливает работу и слияние (`Решение владельца: отменил, <причина>.`, статус `Canceled`). Действует последнее слово владельца.
+- **Находка агента:** четыре исхода — не делать (нет реального случая), добавить к идущей работе, запустить самому (`Решил сам: <причина>. Можно начинать.` для небольшого обратимого технического улучшения в рамках действующего в момент запуска `orchestration.smallFixes.permission`) или предложить владельцу (заметное пользователю, крупное, рискованное). Сборных задач «мелочи после проверки» и сборных задач Triage после ревью больше нет.
+- **Прежние задачи и выпуски:** начатые задачи с меткой `issue-only`, маркером и отпечатком читаются по разделу «Прежние задачи» (`Approval` с отпечатком при наличии метки `issue-only` — согласие; без метки, при `Approval: superseded` или отзыве — старта нет) и доводятся как есть без переоформления; выпуски по `orchestration.releases.permission` идут по `references/landing.md#задача-выпуска`. Разборщик `scripts/resolve-issue-context.mjs` остаётся в коде для совместимости до отдельной чистки.
 
 Use `mono:handoff` for [Project-first repair](references/repair-machine.md#таблица-классификации): classify the exact proposed change, obtain report-only review, apply the class-specific worker, snapshot, approval and lifecycle effects, then check readiness. Risk growth or ambiguity raises the class. `mono:review` never repairs or mutates. Accepted pre-ship drift belongs to `mono:ship`.
 
@@ -973,7 +904,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | --- | --- |
 | Package review and approval | Pre-write `mono:review` (artifact quality and readiness modes) and Second Voice are opt-in at every risk and task count (no mandatory repeat rounds to write); when run, capped in rules at 2 rounds (after round 2 lead decides and records reason/disagreement); short packages are assembled directly in the project's own session. Implementation needs start authorization |
 | Start / delivery check | The worker checked approved package/Issue, branch from fresh `origin/main`, and boundaries before coding |
-| Code review (visible session) | Separate visible session on another model family reviewed the committed diff (hard cap in rules: 2 strict rounds + 1 `recheck-only`, remaining items in one Triage issue) |
+| Code review (visible session) | Separate visible session on another model family reviewed the committed diff (hard cap in rules: 2 strict rounds + 1 `recheck-only`, remaining items triaged as findings via `skills/idea/references/task.md`) |
 | PR checks (`pr-checks.mjs`, `ship-pr.mjs ready`) | PR is open on `HEAD`, required GitHub branch-protection/ruleset checks cover `HEAD` (`checkReadyChecks`), unresolved review threads and change requests are settled, and mergeability is acceptable under policy |
 | Independent QA before merge | On by default (`qa.beforeMerge`). In connected products only `risky` tasks wait; ordinary tasks, tasks with no recorded risk and pack releases merge with a line and are checked at release. A waiting task requires current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Without a recipe QA starts only after the owner agrees (`qa.enabled`, `scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
 | Deploy verification and live QA | Certified change was merged (`--match-head-commit`) and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
@@ -1468,8 +1399,7 @@ landing tip remain merge gates; when PR CI already verified the identical merge 
 Deploy marks `landing` green without waiting for a duplicate post-merge `main` push run (and subsequent merges reuse that verified tip). Ordinary `kind: "pack"` (non-release) and `kind: "none"` runs close immediately on merge (`closedAt` and `outcome` recorded; optional `check --surface none` can still upgrade a `none` run). When the merge tree differs, Deploy waits up to 4 minutes outside
 the lock for the main check on the merge commit (`waiting-validation` means repeat
 the same call, or pass `--no-wait-landing`); a red main tip yields to the corrective Issue authorized by `landing-guard.mjs corrective` for that red SHA and closes via `correctedBy`. The ledger gets a DEPLOY line only when run state changes. Background auto-merge (`auto-merge.mjs`) has been removed (MONO-1485): merging runs explicitly through `deploy.mjs merge --request <file>`, and `deploy.mjs` no longer invokes `landing-drain.mjs record`. CLI calls are bounded at 120 seconds.
-Before an issue-only merge, Deploy rereads the current body, marker, label and
-approved whole-body fingerprint; changed or revoked approval stops the merge (K-21).
+Before merging a projectless task, Deploy rereads the task and its comments; owner revocation stops the merge (K-21).
 Review body edit times come from GraphQL. Before rollback or a final outcome,
 the live build/process must still match the recorded checks; a mismatch stops.
 
@@ -1819,7 +1749,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-09.** Write an update as short prose without lists, so the result stays visible — [Инварианты](templates/project-update.md#инварианты).
 - **K-10.** Use the State form when no shipment occurred, report factual Project health, make the link optional and end with the owner's needed action, so progress cannot look like delivery — [Апдейт состояния](templates/project-update.md#апдейт-состояния).
 - **K-11.** Complete a Project only through the shipment of its last open Issue and begin its final update with the configured “Project completed” prefix, so the feed has a delivered conclusion — [Deploy project update](skills/deploy/references/project-update.md#апдейт-проекта) and [Инварианты](templates/project-update.md#инварианты).
-- **K-12.** Name the theme Project in an issue-only Issue and send its shipment update there, so a projectless result still has a visible home — [Тематический проект](references/issue-only-lane.md#тематический-проект).
+- **K-12.** When a projectless Issue carries an optional `Тематический проект:` line, send its shipment update there without closing that Project — [Тематический проект](templates/project-update.md#тематический-проект).
 - **K-13.** Assign new agent-created Project leads and Issue assignees to the acting owner while preserving existing assignments, so created work reaches the owner's lists — [Правила артефактов Linear](references/artifact-rules.md#правила-артефактов-linear).
 - **K-14.** Treat project updates as informational closeout results whose absence or failure cannot block delivery or change its verdict, so reporting cannot stop shipment — [Правила артефактов Linear](references/artifact-rules.md#правила-артефактов-linear).
 - **K-15.** Clarify and sharpen ideas with the owner before approval, then run each project in its own session (short package when clear, extra stages only on a gap) with the owner choosing who leads — [Порядок и статусы](references/lifecycle.md#порядок-и-статусы).
@@ -1827,8 +1757,8 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-17.** Keep Second Voice and independent counterchecks opt-in (on explicit request or for contested decisions), never mandatory before writing or starting work — [Встречная проверка и второе мнение](skills/orchestrator/references/stages.md#встречная-проверка-и-второе-мнение).
 - **K-18.** Decide repository-, Linear- and config-derived implementation details, document structure and risk classification autonomously, but ask about the items on the owner list, so routine questions do not consume owner time or seize owner authority — [Одно согласие и список владельца](references/owner-dialog.md#одно-согласие-и-список-владельца).
 - **K-19.** Require a green Ship report (or legacy green Ship certificate) bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
-- **K-20.** Grant issue-only delivery only when all nine conditions hold and the exact Issue fingerprint has a verified approval, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Граница доверия](references/issue-only-lane.md#граница-доверия).
-- **K-21.** Invalidate approval whenever an approved issue-only body changes and obtain new review and fingerprint approval, so the approved text remains the executed contract — [Renewal recovery](skills/issue/references/decisions.md#повторный-вход).
+- **K-20.** Start a projectless one-PR task only on an explicit owner decision line or an allowed autonomous technical improvement (`Решил сам:`), keeping neighboring improvements separate from the launch question — [Просьба владельца](skills/idea/references/task.md#просьба-владельца) and [Находка агента](skills/idea/references/task.md#находка-агента).
+- **K-21.** Clarify a projectless task without re-asking when outcome, scope, and risk stay unchanged; ask again if any of those change, and stop work and merge immediately on owner revocation — [После согласия](skills/idea/references/task.md#после-согласия).
 - **K-22.** Run single-pass code review in a separate visible session at every risk class with the reviewer resolved by the role policy (`agent-launch.mjs route --role code-review`); the two roles default to different model families. A same-family pair is allowed. Saving it triggers a warning and the review report marks it «одна семья». See [Roles](references/model-policy.md#roles) and [Основной путь доставки](skills/orchestrator/references/delivery.md#основной-путь-видимые-сессии-ревью-и-ожидание).
 - **K-23.** Classify work as tiny, standard, deep or risky by named risk signals (not doubt alone) to set artifact requirements and review depth, treating money, data, access, production and public interfaces as risky domains, so dangerous work cannot pass through a light process — [Классификация риска](references/readiness-gates.md#классификация-риска).
 - **K-24.** Treat pre-write `mono:review` (artifact quality and readiness modes) before start as opt-in diagnostics at every risk class (including single-Issue and tiny/standard/deep/risky), capped in rules at 2 rounds when run (after round 2 the stage lead decides and records reason/disagreement), while keeping the owner's explicit stop intact — [Политика проверок до записи](references/readiness-gates.md#политика-проверок-до-записи).
@@ -1846,7 +1776,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 ## Разработка и отчёт
 
 `mono:implementation` написан на русском и работает в Claude Code и Codex, с оркестратором
-и без него, по утверждённой задаче пакета или mono:issue без проекта. До правки
+и без него, по утверждённой задаче пакета или одной задаче без проекта (`skills/idea/references/task.md`). До правки
 выбирает доказательство по последствиям; тесты называют поломку и проверяют настоящее
 поведение. Итог: две-три строки для владельца, затем «Не проверено», «Найдена поломка»
 и доказательства по каждому «Готово, когда», включая несделанное. Для экрана сверху
@@ -1878,12 +1808,11 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 
 | Skill | Use it for |
 | --- | --- |
-| [mono:idea](skills/idea/SKILL.md) | Idea intake for one Project or a multi-stage Initiative (five-part bet with stop date, stages, one owner approval, stage review/closeout, and permanent-theme cards); Research starts by owner or delegated orchestrator |
+| [mono:idea](skills/idea/SKILL.md) | Single entry point for one projectless task (`skills/idea/references/task.md`), one Project, or a multi-stage Initiative (five-part bet with stop date, stages, one owner approval, stage review/closeout, and permanent-theme cards), plus agent-finding triage |
 | [mono:research](skills/research/SKILL.md) | Adaptive facts before a solution (skip / 10-15 min short / deep with anonymized quarantined `web-scout`), Research document with strongest counterargument and next-step advice without owner questions |
 | [mono:discovery](skills/discovery/SKILL.md) | Solution found with the owner in conversation, explicit choice and version-approved PRD; same stage for owner or delegated orchestrator |
 | [mono:design](skills/design/SKILL.md) | Designer stage after PRD routing, consented taste memory and immutable Paper/Wonder/Figma PNG approval; orchestrator chooses with reasons |
 | [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) | One checked technical solution, one version-approved plain-language page, then a short Tech Spec; same stage for owner or delegated orchestrator |
-| [mono:issue](skills/issue/SKILL.md) | Одна задача без проекта: короткий итог, согласие со стартом или на потом, отзыв и восстановление; доводка вида после вливания такой задачи |
 | [mono:handoff](skills/handoff/SKILL.md) | Team lead: reconciles approved inputs, slices by verifiable goal with T-shirt sizes (`XS`–`XL`, target up to 600 lines with tests, occasionally 1000, plus the last unsized polish Issue of a mockup package on the polish rules), one reviewed package record, Ready; work starts by owner or delegated orchestrator; repair by the record |
 | [mono:review](skills/review/SKILL.md) | Единый отчёт без правки артефактов: готовность входов перед этапом (`idea`..`ship`), качество документов Linear (`artifact`) и ручное ревью кода на ветке (`code`, с перепроверкой P0/P1 второй моделью на `risky`) |
 | [mono:delivery](skills/delivery/SKILL.md) | Одна видимая сессия исполнителя от кода до чернового PR с зелёными проверками GitHub (`mono:implementation`, проверки и `gh pr create --draft`) без слияния |
@@ -1933,7 +1862,8 @@ review runner (`scripts/code-review.mjs`) and its evaluation dataset
 
 Review rules remain prose-governed without machine round counters (`skills/review/references/code.md`,
 `skills/orchestrator/references/delivery.md`): hard cap of 2 strict rounds + 1 `recheck-only`
-pass, then merge, with remaining non-blocking items collected into one Triage issue per PR.
+pass, then merge, with remaining non-blocking items triaged by the orchestrator as agent
+findings (`skills/idea/references/task.md#находка-агента`) without a catch-all Triage issue.
 Only reachable breakage in normal operation (user-visible failure, data loss/corruption, or
 security hole) blocks; "could be stricter", missing edge-case tests, and new restriction
 proposals go to follow-up notes. Roles [code-review](references/model-policy.md#roles) resolve
@@ -1975,8 +1905,8 @@ Never issue live writes during the check.
 In Claude Workbench a stage runs on any native subscription route (Claude, Codex or Antigravity), scouts run on any program and QA runs as its own session on Claude or Codex; a role configured otherwise emits an install warning (product, role, reason) without blocking installation or other roles, and refuses only when launching that specific role in Workbench. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
-The default `work` build maps 8 shared plugin roles (`mono:idea`, `mono:research`,
-`mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:issue`,
+The default `work` build maps 7 shared plugin roles (`mono:idea`, `mono:research`,
+`mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`,
 `mono:qa`; stages use native plugin scouts `mono:linear-scout` and `mono:code-scout`, while
 `web-scout` (`--kind web`) runs on every host through the quarantined `claude-cli`
 command in [references/scout-launch.md](references/scout-launch.md) (defaulting to the internal pack default `models.roles.scout.web`, `opus` / `high` — not a product config field; overrides go in `models.roles.scout`), never via native `Agent`
@@ -2101,7 +2031,7 @@ and `connectors` keyed by profile, `mode`, `version`, `owners` and `products`.
 The first profile in name order supplies `packRoot`. Each product has a pinned
 `binding` and `profiles` mapping every profile name to its full fingerprint. QA lives
 under the selected product’s own state root even for identical issue keys.
-The parent checks the assigned issue before QA can open a pass. All Mono roles (scouts, stages, QA, and standalone `issue`) live in `agents/*.md` of the plugin without writing files to `~/.claude*/agents` and without role-based Linear entity or field allowlists (MONO-1080, MONO-720, MONO-1121); every role except quarantined `web-scout` (which pins `tools: WebSearch, WebFetch` and `disallowedTools` in `agents/web-scout.md` and runs only via quarantined `claude-cli`) inherits the host's tools directly without Mono `tools` or `disallowedTools` lists; response normalization remains intact. Standalone `mono:issue` (routed via `stage-handoff`) with `target='{"create":true,"projectId":null}'` confirms the registered team, creates at most one projectless Issue in that team, reads it back by returned UUID, may finish its own stage comments/record on that Issue in the same session, and returns the key and UUID (also surfaced by `workbench.mjs after` under `created`) so the operator can register the UUID in `targets.standaloneIssueIds` before Delivery or any other role admits the Issue. Follow the
+The parent checks the assigned issue before QA can open a pass. All Mono roles (scouts, stages, and QA) live in `agents/*.md` of the plugin without writing files to `~/.claude*/agents` and without role-based Linear entity or field allowlists (MONO-1080, MONO-720, MONO-1121); every role except quarantined `web-scout` (which pins `tools: WebSearch, WebFetch` and `disallowedTools` in `agents/web-scout.md` and runs only via quarantined `claude-cli`) inherits the host's tools directly without Mono `tools` or `disallowedTools` lists; response normalization remains intact. `mono:idea` with `target='{"create":true,"projectId":null}'` confirms the registered team, creates at most one projectless Issue in that team, reads it back by returned UUID, may finish its own stage comments/record on that Issue in the same session, and returns the key and UUID (also surfaced by `workbench.mjs after` under `created`) so the operator can register the UUID in `targets.standaloneIssueIds` before Delivery or any other role admits the Issue. Follow the
 [Workbench assignment checks](references/workbench.md#worker-and-qa-assignments)
 for dispatch and state refresh. They bind the snapshot and QA membership
 to the parent's Linear reads. Worker retries and resumes recheck product
