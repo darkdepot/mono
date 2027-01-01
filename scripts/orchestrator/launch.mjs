@@ -187,7 +187,7 @@ export function resolveWorkerPins(request) {
   // Read-only validation of an existing attempt must reproduce its recorded route.
   return workerPins(request, selectedTransport(request, Boolean(request.modelRoutes)), request.modelRoutes?.roles);
 }
-function workerPins(request, { transport, role }, pinnedRoles) {
+function workerPins(request, { transport, role }, pinnedRoles = request.modelRoutes?.roles) {
   // A dispatch prepared before the review roles were pinned keeps its legacy reviewer pin.
   const legacyReviewer = Object.hasOwn(request.modelRoutes?.roles ?? {}, 'autoreview');
   // A dispatch prepared before the choices file joined the pins keeps the main-file rule it was prepared with.

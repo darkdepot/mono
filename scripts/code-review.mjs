@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, atomicJson, readJson, mkdtempNoIndex, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, modelFamily, modelProvider, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, USAGE_LIMIT, cliFailure, codexTurnFailed } from './runtime.mjs';
+import { canonical, digest, atomicJson, readJson, mkdtempNoIndex, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, REVIEW_ROUND_ROLES, modelFamily, modelProvider, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, USAGE_LIMIT, cliFailure, codexTurnFailed } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 function decodeChildBytes(value) {
@@ -374,11 +374,24 @@ export function parseChecker(value, findings, { separateContradictoryMerges = fa
 }
 
 // MONO-548: `pinned` are the attempt's launch pins (the round runs on the models the attempt started with); without
-// them the roles resolve from the config. Either way the family rule below holds.
-export function resolveReviewRoles(config = {}, packRoot = runtimePackRoot(), pinned = null) {
-  const roles = Object.fromEntries(['code-review', 'code-review-checker'].map(role => [role, pinned ? pinned[role] : resolveRole(role, config, { packRoot })]));
+// them the roles resolve from the config. Legacy short Claude names in Antigravity pass only when every pinned review
+// route matches the pre-fix route and fingerprint recomputed from config + configDigest.
+export function resolveReviewRoles(config = {}, packRoot = runtimePackRoot(), pinned = null, { configDigest = null, rolesPackRoot = packRoot } = {}) {
+  const roles = Object.fromEntries(REVIEW_ROUND_ROLES.map(role => [role, pinned ? pinned[role] : resolveRole(role, config, { packRoot })]));
   requireValue(Object.values(roles).every(route => object(route) && object(route.provider)), 'pinned review roles incomplete');
-  reviewFamilies(roles, packRoot, { allowShortClaude: Boolean(pinned) });
+  try {
+    reviewFamilies(roles, packRoot);
+  } catch (error) {
+    if (!pinned || typeof configDigest !== 'string' || !/^[a-f0-9]{64}$/.test(configDigest)) throw error;
+    const legacyMatch = REVIEW_ROUND_ROLES.every(role => {
+      try {
+        const expected = resolveRole(role, config, { packRoot: rolesPackRoot, configDigest, legacyPins: true });
+        return typeof roles[role]?.fingerprint === 'string' && canonical(roles[role]) === canonical(expected);
+      } catch { return false; }
+    });
+    if (!legacyMatch) throw error;
+    reviewFamilies(roles, packRoot, { legacyPins: true });
+  }
   return roles;
 }
 function gitTopLevel(dir, policy) {
@@ -1097,7 +1110,10 @@ export async function runReviewRound(input, { runRole = executeRole, promptLimit
     requireValue(setupGit(['rev-parse', 'HEAD']).trim() === head && !setupGit(['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'review requires the clean pinned HEAD');
     requireValue(setupGit(['merge-base', base, head]).trim() === base, 'base must be an ancestor of the reviewed head');
     const identity = treeIdentity(worktree);
-    const roles = resolveReviewRoles(config, packRoot, input.roles);
+    const roles = resolveReviewRoles(config, packRoot, input.roles, {
+      configDigest: input.configDigest ?? null,
+      rolesPackRoot: input.rolesPackRoot ?? packRoot,
+    });
     reviewPair = modelFamily(roles['code-review'], packRoot) === modelFamily(roles['code-review-checker'], packRoot) ? 'одна семья' : null;
     const stall = roleStall(secondMs);
     requireValue(!setupGit(['diff', '--raw', '--no-renames', base, head, '--'], {}, false, { checkIndex: false }).split('\n')
@@ -1617,7 +1633,7 @@ export function formatReviewReport(record, passed = record.outcome === 'clean') 
 }
 // MONO-518: the own release fragment comes only from the base config and the issue key, as in delivery, never from the request.
 export function manualReviewInput(request) {
-  const { ownFragment: _ignored, ...manual } = request;
+  const { ownFragment: _ignored, configDigest: _ignoredDigest, rolesPackRoot: _ignoredPackRoot, ...manual } = request;
   const fragment = typeof manual.issue === 'string' && typeof manual.worktree === 'string' && /^[a-f0-9]{40}$/.test(manual.base ?? '')
     ? fragmentOf(validateLanding(baseModelConfig(manual.worktree, manual.base)), manual.issue) : null;
   return { ...manual, ...(fragment ? { ownFragment: fragment } : {}) };

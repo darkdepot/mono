@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runReviewRound, resolveReviewRoles, roleInvocation } from './code-review.mjs';
 import { reviewSessionStore } from './review-rounds.mjs';
@@ -214,15 +214,18 @@ test('MONO-1467: Antigravity review honors embedded effort in model name without
   }
 });
 
-test('MONO-1467 r1: runReviewRound accepts pinned Antigravity short Claude names (code-review=opus, code-review-checker=fable) while new configs reject', async t => {
+test('MONO-1467 r1/r2: runReviewRound accepts only fingerprint-verified legacy short Claude reviewer pins and rejects unverified or manual tampered routes', async t => {
   const f = fixture(t, []), head = f.commit(2);
   const native = id => ({ id, endpoint: null });
+  const pinRoute = (route, configDigest) => ({ ...route, fingerprint: digest({ route, configDigest }) });
   for (const [revRole, shortModel] of [['code-review', 'opus'], ['code-review-checker', 'fable']]) {
+    const cfg = { models: { roles: { [revRole]: { engine: 'antigravity', model: shortModel } } } };
+    const cfgDigest = digest(cfg);
     assert.throws(
-      () => resolveReviewRoles({ models: { roles: { [revRole]: { engine: 'antigravity', model: shortModel } } } }, packRoot),
+      () => resolveReviewRoles(cfg, packRoot),
       new RegExp(`${revRole} \\(${shortModel}\\): модель другой семьи, выбран Antigravity`),
     );
-    const pinnedRoles = {
+    const bareRoles = {
       'code-review': revRole === 'code-review'
         ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: native('google'), credentialEnv: null }
         : { engine: 'claude', model: 'opus', effort: 'high', provider: native('anthropic'), credentialEnv: null },
@@ -230,10 +233,57 @@ test('MONO-1467 r1: runReviewRound accepts pinned Antigravity short Claude names
         ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: native('google'), credentialEnv: null }
         : { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: native('openai'), credentialEnv: null },
     };
-    const round = await runReviewRound(
-      { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', packRoot, roles: pinnedRoles },
+    const pinnedRoles = Object.fromEntries(Object.entries(bareRoles).map(([r, route]) => [r, pinRoute(route, cfgDigest)]));
+
+    // Genuine legacy pins with matching config + configDigest pass runReviewRound.
+    const verified = await runReviewRound(
+      { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', packRoot, config: cfg, configDigest: cfgDigest, roles: pinnedRoles },
       { runRole: async () => ({ response: answer([]) }) },
     );
-    assert.equal(round.outcome, 'clean', `${revRole}=${shortModel}: ${JSON.stringify(round.failures)}`);
+    assert.equal(verified.outcome, 'clean', `${revRole}=${shortModel}: ${JSON.stringify(verified.failures)}`);
+
+    // Unfingerprinted objects or tampered models with an old fingerprint are rejected (not-reviewed).
+    const unpinned = await runReviewRound(
+      { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', packRoot, config: cfg, configDigest: cfgDigest, roles: bareRoles },
+      { runRole: async () => ({ response: answer([]) }) },
+    );
+    assert.equal(unpinned.outcome, 'not-reviewed', `${revRole}=${shortModel}: bare roles without fingerprints must fail`);
+
+    const tampered = {
+      ...pinnedRoles,
+      [revRole]: { ...pinnedRoles[revRole], model: shortModel === 'opus' ? 'sonnet' : 'opus' },
+    };
+    const tamperedRound = await runReviewRound(
+      { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', packRoot, config: cfg, configDigest: cfgDigest, roles: tampered },
+      { runRole: async () => ({ response: answer([]) }) },
+    );
+    assert.equal(tamperedRound.outcome, 'not-reviewed', `${revRole}=${shortModel}: tampered model with old fingerprint must fail`);
+  }
+
+  // Manual CLI `code-review.mjs --request` rejects both unprinted and old-fingerprinted tampered/short-Claude routes.
+  const cfg = { models: { roles: { 'code-review': { engine: 'antigravity', model: 'opus' } } } };
+  const cfgDigest = digest(cfg);
+  const bareManual = {
+    'code-review': { engine: 'antigravity', model: 'opus', effort: 'high', provider: native('google'), credentialEnv: null },
+    'code-review-checker': { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: native('openai'), credentialEnv: null },
+  };
+  const oldFingerprintedTampered = {
+    'code-review': { ...pinRoute(bareManual['code-review'], cfgDigest), model: 'sonnet' },
+    'code-review-checker': pinRoute(bareManual['code-review-checker'], cfgDigest),
+  };
+  const manualCases = [
+    ['manual without fingerprints', { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', config: cfg, roles: bareManual }],
+    ['manual tampered model with old fingerprint', { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', config: cfg, configDigest: cfgDigest, roles: oldFingerprintedTampered }],
+    ['manual old fingerprint without trusted configDigest', {
+      worktree: f.worktree, head, base: f.base, contract, risk: 'risky', config: cfg,
+      roles: Object.fromEntries(Object.entries(bareManual).map(([r, route]) => [r, pinRoute(route, cfgDigest)])),
+    }],
+  ];
+  for (const [label, payload] of manualCases) {
+    const reqFile = path.join(path.dirname(f.worktree), `${label.replace(/\s+/g, '-')}.json`);
+    fs.writeFileSync(reqFile, JSON.stringify(payload));
+    const res = spawnSync(process.execPath, [path.join(packRoot, 'scripts/code-review.mjs'), '--request', reqFile, '--json'], { encoding: 'utf8' });
+    assert.equal(res.status, 2, `${label}: expected exit 2, got ${res.status} (${res.stderr})`);
+    assert.equal(JSON.parse(res.stdout).outcome, 'not-reviewed', label);
   }
 });
