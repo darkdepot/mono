@@ -46,9 +46,10 @@ export function stricterRisk(...values) {
 // MONO-1135, MONO-1480: the risk the host recorded at launch (never a worker report) and/or passed by the
 // orchestrator from the task's «Ревью-гейт». Retire removes the registry entry but keeps the launch pins, so a risky
 // task merged after its worker was retired still waits. When both sources exist and disagree, the stricter wins.
-export function recordedRisk(root, issue) {
-  let entry = null, pins = null;
-  try { entry = read(path.join(root, 'workers.json'))?.[issue] ?? null; } catch { /* corrupt/missing workers.json falls back to dispatch pins */ }
+export function recordedRisk(root, issue, head = null) {
+  const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : root;
+  let entry = null, pins = null, gate = null;
+  try { entry = read(path.join(resolvedRoot, 'workers.json'))?.[issue] ?? null; } catch { /* corrupt/missing workers.json falls back to dispatch pins */ }
   const explicitPins = typeof entry?.pins?.file === 'string' && entry.pins.file.trim() ? entry.pins.file.trim() : null;
   const expectedDigest = typeof entry?.pins?.digest === 'string' && /^[a-f0-9]{64}$/i.test(entry.pins.digest) ? entry.pins.digest.toLowerCase() : null;
   if (explicitPins && expectedDigest) {
@@ -60,9 +61,19 @@ export function recordedRisk(root, issue) {
     try { pins = JSON.parse(bytes.toString('utf8')); }
     catch (error) { throw new Error(`QA: pinned launch settings invalid JSON for ${issue} (${explicitPins}): ${error.message}`); }
   } else {
-    try { pins = read(recordedPinsFile(root, issue, entry)); } catch { /* an entry marked risky still waits */ }
+    try { pins = read(recordedPinsFile(resolvedRoot, issue, entry)); } catch { /* an entry marked risky still waits */ }
   }
-  return { risk: stricterRisk(entry?.risk, pins?.risk), release: pins?.release === true, modelRoutes: entry?.modelRoutes ?? pins?.modelRoutes ?? null };
+  if (resolvedRoot && issue && sha(head)) {
+    const gf = gateFile(resolvedRoot, issue, head);
+    try { gate = read(gf); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw new Error(`QA: gate.json unreadable for ${issue} (${gf}): ${error.message}`);
+    }
+    if (gate !== null && (typeof gate !== 'object' || Array.isArray(gate))) {
+      throw new Error(`QA: gate.json invalid for ${issue} (${gf})`);
+    }
+  }
+  return { risk: stricterRisk(entry?.risk, pins?.risk, gate?.risk), release: pins?.release === true, modelRoutes: entry?.modelRoutes ?? pins?.modelRoutes ?? null };
 }
 function recordedPinsFile(root, issue, entry) {
   if (typeof entry?.pins?.file === 'string' && entry.pins.file.trim()) return entry.pins.file;
@@ -72,11 +83,12 @@ function recordedPinsFile(root, issue, entry) {
   }
   return lastPinsFile(root, issue);
 }
-function taskTesterMode(root, issue, { risk, release } = {}) {
+function taskTesterMode(root, issue, { head, risk, release } = {}) {
   const requested = parseRisk(risk);
-  const recorded = recordedRisk(root, issue);
-  if (recorded.release) return 'release';
-  if (release === true && recorded.risk !== 'risky') return 'release';
+  const recorded = recordedRisk(root, issue, head);
+  if (recorded.risk === 'risky') return 'gate';
+  if (release === true) return 'release';
+  if (recorded.release && requested !== 'risky') return 'release';
   const effective = stricterRisk(requested, recorded.risk);
   return effective === 'risky' ? 'gate' : ORDINARY_RISKS.includes(effective) ? 'release' : 'no-risk';
 }
@@ -91,13 +103,13 @@ function lastPinsFile(root, issue) {
 // `release` (ordinary risk or pack release: checked at release), `no-risk` (no host-recorded risk: checked at release),
 // `on-request` (switched off before merge), `off` (the owner declined QA), `ask` (no recipe and no answer yet) or
 // `setup` (the owner agreed, the agent composes the recipe). A product with a recipe already has the owner's consent.
-export function testerMode(config, { root, issue, risk, release } = {}) {
+export function testerMode(config, { root, issue, head, risk, release } = {}) {
   const parsedRisk = parseRisk(risk);
   const recipe = qaRecipeSource(config);
   if (config.qa?.enabled === false) return 'off';
   if (!qaBeforeMerge(config)) return 'on-request';
   if (!recipe) return config.qa?.enabled === true ? 'setup' : 'ask';
-  return taskTesterMode(root, issue, { risk: parsedRisk, release });
+  return taskTesterMode(root, issue, { head, risk: parsedRisk, release });
 }
 
 // MONO-484: a pass is bound to the effective recipe, not only to its source category.
@@ -219,7 +231,7 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
     // MONO-532 (R9), MONO-1135, MONO-1480: the merge goes on without the tester, with its line: switched off (on request
     // and before a release), ordinary/release or unrecorded risk (checked at release), declined, not agreed or no recipe yet.
     // The polish closure on main (`main-final`) and `ungatedTester` (`forceGate`) read passes for any risk.
-    const tester = forceGate ? 'gate' : testerMode(config, { root, issue, risk, release });
+    const tester = forceGate ? 'gate' : testerMode(config, { root, issue, head, risk, release });
     if (!recipeSource || (tester !== 'gate' && mode === 'ship'))
       return { state: 'not-connected', reason: TESTER_LINES[tester === 'gate' ? 'setup' : tester], ...(tester === 'setup' ? { setup: 'recipe' } : {}) };
     connected = true;

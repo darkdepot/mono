@@ -237,11 +237,6 @@ worker holds it. An incompatible release instead needs [Quiescence](#quiescence)
 in every product. Work installs through `pack-install.mjs` serialize only via
 `pack-install.lock` without holder polling or installer pauses (see below).
 
-For orchestrated Greptile in on-demand mode, install `flock` from util-linux
-on Linux or make `python3` with `fcntl` available on macOS before launch. This
-also applies to products that kept their own Greptile settings and disabled
-automatic review. The start gate checks that the tool can lock a directory.
-
 For Workbench follow [the full installation step](#mono-in-linear-workbench).
 For manual plugin updates outside that path follow these steps.
 

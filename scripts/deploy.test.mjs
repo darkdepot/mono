@@ -191,7 +191,7 @@ for(const fact of ['occurred','not-executed','unknown'])test(`U7 actual local pe
  const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');f.editRun(run=>{run.targets[0].baseline={...f.read().local,id:OLD};run.intents[`${run.targets[0].key}:install`]={action:'install',target:M,at:T};});f.mutate(s=>{if(fact==='occurred')s.local={copyCommit:M,processCommit:M,startedAt:T,installing:false,restoring:false};if(fact==='unknown'){s.local.installing=true;s.localUnknown=true;}});const r=await f.call('local');assert.equal(r.state,fact==='unknown'?'stopped':'proven');assert.equal(f.read().calls.filter(c=>c[0]==='local'&&c[1]==='install').length,fact==='not-executed'?1:0);
 });
 for(const installed of ['installed','rolled-back','waiting','stopped'])test(`pack result ${installed} translates without inventing outcome`,async t=>{
- const f=fixture(t,[{kind:'pack'}]);await f.call('merge',{packRelease:true});f.mutate(s=>s.tags={'v0.2.0':M});const r=await f.call('outcome',{packResult:{outcome:installed,places:[{place:'test-profile',verified:true,expected:'0.2.0',actual:'0.2.0'}],holders:installed==='waiting'?[{pid:123,reason:'active'}]:[]}});assert.equal(r.outcome,installed==='installed'?'выкатили и проверили':installed==='rolled-back'?'откатили':null);assert.equal(!!f.savedRun().closedAt,!['waiting','stopped'].includes(installed));
+ const f=fixture(t,[{kind:'pack'}]);f.mutate(s=>{s.files=[{filename:'VERSION',patch:'+0.2.0'}];});await f.call('merge',{packRelease:true});f.mutate(s=>s.tags={'v0.2.0':M});const r=await f.call('outcome',{packResult:{outcome:installed,places:[{place:'test-profile',verified:true,expected:'0.2.0',actual:'0.2.0'}],holders:installed==='waiting'?[{pid:123,reason:'active'}]:[]}});assert.equal(r.outcome,installed==='installed'?'выкатили и проверили':installed==='rolled-back'?'откатили':null);assert.equal(!!f.savedRun().closedAt,!['waiting','stopped'].includes(installed));
 });
 test('CLI request surface returns JSON and does not merge when block is invalid', t=>{
  const f=fixture(t);fs.writeFileSync(f.config,JSON.stringify({projectName:'test',deploy:{}}));const input=path.join(f.root,'request.json');fs.writeFileSync(input,JSON.stringify(f.request));const result=spawnSync(process.execPath,['scripts/deploy.mjs','merge','--request',input],{encoding:'utf8'});assert.equal(result.status,1);assert.match(result.stderr,/deploy:/);assert.equal(f.read().calls.length,0);
@@ -231,7 +231,7 @@ test('review: normal browser scenario and quick check complete proven web delive
  const f=fixture(t);await f.prove();await f.check('quick');await f.check('scenario');assert.equal((await f.call('outcome')).outcome,'выкатили и проверили');
 });
 test('review: an installed old pack release cannot prove the current merge',async t=>{
- const f=fixture(t,[{kind:'pack'}]);await f.call('merge',{packRelease:true});await assert.rejects(f.call('outcome',{packResult:{outcome:'installed',sha:OLD,tag:'v0.1.0',places:[{verified:true,expected:'0.1.0',actual:'0.1.0'}]}}),/contain|merge|release/);assert.equal(f.savedRun().closedAt,undefined);
+ const f=fixture(t,[{kind:'pack'}]);f.mutate(s=>{s.files=[{filename:'VERSION',patch:'+0.2.0'}];});await f.call('merge',{packRelease:true});await assert.rejects(f.call('outcome',{packResult:{outcome:'installed',sha:OLD,tag:'v0.1.0',places:[{verified:true,expected:'0.1.0',actual:'0.1.0'}]}}),/contain|merge|release/);assert.equal(f.savedRun().closedAt,undefined);
 });
 test('review: fix parameter cannot impersonate the recorded repair Issue',async t=>{
  const f=fixture(t);await f.badNew();await f.call('rollback',{repairIssue:'MONO-424'});await f.call('outcome');f.request.issue='MONO-425';f.request.head=F;f.request.certificate=cert(F,'MONO-425');f.mutate(s=>{s.head=F;s.merge=FM;s.main=FM;s.merged=false;s.checks[0].checkSuite.commit.oid=F;s.comments=[{user:{login:'owner'},body:`<!-- mono:ship --> ${F}`,created_at:new Date(s.clock).toISOString()}];});await assert.rejects(f.call('merge',{fix:'MONO-424'}),/recorded repair|repair Issue/);
@@ -1746,6 +1746,7 @@ test('deploy CLI fixtures preserve raw arguments, status and both output streams
 
 test('Mono release stays open when Plugin Updates only reports verified plugin versions without full Workbench installation', async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
+  f.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }]; });
   atomicJson(f.config, { ...readJson(f.config), projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
   await f.call('merge', { packRelease: true });
   f.mutate(s => s.tags = { 'v0.2.0': M });
@@ -3384,9 +3385,10 @@ test('MONO-1103 Astra blocker 5: manual release with targets pack+none stays ope
     assert.equal(f.savedRun().closedAt, undefined, 'manual pack+none release with waiting packResult must stay open');
   }
 
-  // 5b. Merged with explicit packRelease:true on pack+none -> never auto-closes on merge, and bare outcome stops without closing.
+  // 5b. Merged with explicit packRelease:true on pack+none (confirmed release PR touching VERSION) -> never auto-closes on merge, and bare outcome stops without closing.
   {
     const f = fixture(t, [{ kind: 'pack' }, none]);
+    f.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }, { filename: 'src/a.js', patch: '+a' }]; });
     const merged = await f.call('merge', { packRelease: true });
     assert.equal(merged.state, 'merged');
     assert.equal(merged.closed, undefined);
@@ -3898,14 +3900,15 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
     assert.equal(merged.tester, 'риск задачи не записан, тестировщик проверит её в выпуске', kind);
   }
 
-  // Risky release task (pins.release === true) does not wait for QA in deploy merge.
+  // Recorded risky beats saved pins.release === true even on a pack release PR.
   const rel = fixture(t, [{ kind: 'pack' }]); enableQa(rel);
+  rel.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }]; });
   const pinsFile = path.join(rel.root, 'dispatch/MONO-423-a1/pins.json');
   atomicJson(pinsFile, { risk: 'risky', release: true });
   registerRisk(rel.root, 'MONO-423', 'risky', { pins: { file: pinsFile } });
   const relMerged = await rel.call('merge', { packRelease: true });
-  assert.equal(relMerged.state, 'merged');
-  assert.equal(relMerged.tester, 'тестировщик проверит выпуск целиком');
+  assert.equal(relMerged.state, 'blocked');
+  assert.equal(relMerged.qa, 'waiting');
 
   // Risky task with unreadable pins still waits; once passed, disappearing workers.json between merge and closeout does not strand the run.
   const risky = fixture(t); enableQa(risky);
@@ -5391,8 +5394,9 @@ test('MONO-1480: deploy merge uses risk from orchestrator request without worker
   registerRisk(conflict2.root, 'MONO-423', 'risky');
   assert.equal((await conflict2.call('merge', { risk: 'standard' })).state, 'blocked');
 
-  // 5. Risky pack release (packRelease: true) without pins does not wait for QA.
+  // 5. Risky pack release (packRelease: true on PR touching VERSION) without recorded risky does not wait for QA.
   const rel = fixture(t, [{ kind: 'pack' }]); enableQa(rel);
+  rel.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }]; });
   const relRes = await rel.call('merge', { risk: 'risky', packRelease: true });
   assert.equal(relRes.state, 'merged');
   assert.equal(relRes.tester, 'тестировщик проверит выпуск целиком');
@@ -5564,4 +5568,185 @@ test('MONO-1495 & MONO-1485: qa.mjs prepare risk reaches deploy merge; false pac
   assert.equal(missingRes.qa, 'failed');
   assert.match(missingRes.reason, /pins\.json/i);
   assert.equal(pinned.read().merged, false);
+});
+
+test('MONO-1485 R1: P1 #1 relative prepare --root . reaches deploy merge and corrupt gate.json fails closed', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const qaCli = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
+
+  // Relative --root . in qa.mjs prepare must still persist risk in gate.json for deploy merge with absolute root.
+  const f1 = fixture(t); enableQa(f1);
+  const prep = spawnSync(process.execPath, [
+    qaCli, 'prepare', '--root', '.', '--config', f1.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky',
+  ], { cwd: f1.root, encoding: 'utf8' });
+  assert.equal(prep.status, 1, prep.stderr);
+  const gatePath = path.join(f1.root, 'qa', 'MONO-423', H, 'gate.json');
+  assert.equal(fs.existsSync(gatePath), true, 'relative --root . must still write gate.json');
+  assert.equal(JSON.parse(fs.readFileSync(gatePath, 'utf8')).risk, 'risky');
+  const blocked = await f1.call('merge');
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.qa, 'waiting');
+  assert.equal(f1.read().merged, false);
+
+  // Corrupt gate.json must fail closed in both qa.mjs prepare and deploy.mjs merge (never treated as no-risk).
+  const f2 = fixture(t); enableQa(f2);
+  const badGate = path.join(f2.root, 'qa', 'MONO-423', H, 'gate.json');
+  fs.mkdirSync(path.dirname(badGate), { recursive: true });
+  fs.writeFileSync(badGate, '{ corrupt json');
+  const prepBad = spawnSync(process.execPath, [
+    qaCli, 'prepare', '--root', f2.root, '--config', f2.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky',
+  ], { encoding: 'utf8' });
+  assert.equal(prepBad.status, 1);
+  assert.match(prepBad.stderr, /gate\.json|unreadable/i);
+  await assert.rejects(f2.call('merge'), /gate\.json|unreadable/i);
+  assert.equal(f2.read().merged, false);
+});
+
+test('MONO-1485 R1: P1 #2 stale run.release does not survive retries, recorded risky beats saved release, and release is confirmed on PR', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+
+  // 1. PR without VERSION change cannot bypass risky QA even with packRelease: true.
+  const fakeRel = fixture(t, [{ kind: 'pack' }]); enableQa(fakeRel);
+  const fakeRes = await fakeRel.call('merge', { risk: 'risky', packRelease: true });
+  assert.equal(fakeRes.state, 'blocked');
+  assert.equal(fakeRes.qa, 'waiting');
+  assert.equal(fakeRel.read().merged, false);
+
+  // 2. Stale run.release saved on failed merge attempt does not survive a retry without packRelease or with risk: risky.
+  const retry = fixture(t, [{ kind: 'pack' }]); enableQa(retry);
+  retry.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }]; s.mergeFail = true; });
+  await assert.rejects(retry.call('merge', { packRelease: true }), /merge refused/);
+  assert.equal(retry.savedRun().release, true);
+  // Retry without packRelease and with risk: risky must block (not reuse run.release) and clear run.release.
+  const retryBlocked = await retry.call('merge', { risk: 'risky' });
+  assert.equal(retryBlocked.state, 'blocked');
+  assert.equal(retryBlocked.qa, 'waiting');
+  assert.equal(retry.read().merged, false);
+  assert.equal(retry.savedRun().release, undefined);
+
+  // 3. Recorded risky in gate.json beats saved pins.release and packRelease: true.
+  const rec = fixture(t, [{ kind: 'pack' }]); enableQa(rec);
+  rec.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }]; });
+  const gatePath = path.join(rec.root, 'qa', 'MONO-423', H, 'gate.json');
+  fs.mkdirSync(path.dirname(gatePath), { recursive: true });
+  fs.writeFileSync(gatePath, JSON.stringify({ issue: 'MONO-423', head: H, risk: 'risky', state: 'waiting' }));
+  const recBlocked = await rec.call('merge', { packRelease: true });
+  assert.equal(recBlocked.state, 'blocked');
+  assert.equal(recBlocked.qa, 'waiting');
+  assert.equal(rec.read().merged, false);
+});
+
+test('MONO-1485 R1: P1 #3 incomplete GitHub checks refuse merge while readable empty rules still merge', async t => {
+  // 1. Missing required check from an active ruleset refuses merge even when mergeState is CLEAN.
+  const missingReq = fixture(t);
+  missingReq.mutate(s => {
+    s.requiredRules = [{ type: 'required_status_checks', ruleset_id: 10, parameters: { required_status_checks: [{ context: 'Verify' }] } }];
+    s.rulesets = { 10: { id: 10, enforcement: 'active' } };
+  });
+  await assert.rejects(missingReq.call('merge'), /checks/);
+  assert.equal(missingReq.read().merged, false);
+
+  // 2. New QUEUED check without startedAt/completedAt over an earlier SUCCESS run of the same name refuses merge.
+  const rerunQueued = fixture(t);
+  rerunQueued.mutate(s => {
+    s.checks = [
+      { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: new Date(T - 5000).toISOString(), checkSuite: { commit: { oid: H }, app: { slug: 'github-actions' } } },
+      { __typename: 'CheckRun', name: 'validate', status: 'QUEUED', conclusion: null, startedAt: null, completedAt: null, checkSuite: { commit: { oid: H }, app: { slug: 'github-actions' } } },
+    ];
+  });
+  await assert.rejects(rerunQueued.call('merge'), /checks/);
+  assert.equal(rerunQueued.read().merged, false);
+
+  // 3. Empty checks when rules cannot be read (HTTP 403) refuses merge.
+  const unreadableRules = fixture(t);
+  unreadableRules.mutate(s => { s.checks = []; s.rulesStatus = 403; });
+  await assert.rejects(unreadableRules.call('merge'), /rules|checks/);
+  assert.equal(unreadableRules.read().merged, false);
+
+  // 4. Repo with readable empty rules and no checks merges as before.
+  const emptyRulesOk = fixture(t);
+  emptyRulesOk.mutate(s => { s.checks = []; s.requiredRules = []; });
+  await emptyRulesOk.call('merge');
+  assert.equal(emptyRulesOk.read().merged, true);
+});
+
+test('MONO-1485 R1: P1 #4 active CHANGES_REQUESTED and bot-started unresolved thread with human last word refuse merge', async t => {
+  // 1. Active CHANGES_REQUESTED submitted before Ship boundary still holds merge.
+  const cr = fixture(t);
+  cr.mutate(s => {
+    s.reviews = [{ id: 101, state: 'CHANGES_REQUESTED', user: { login: 'reviewer' }, body: 'Fix this', submitted_at: new Date(T - 5000).toISOString(), commit_id: H }];
+  });
+  await assert.rejects(cr.call('merge'), /changes requested by reviewer/i);
+  assert.equal(cr.read().merged, false);
+
+  // 2. Unresolved thread started by bot where a human replied last (even before Ship boundary) holds merge.
+  const botHuman = fixture(t);
+  botHuman.mutate(s => {
+    s.threads = [{
+      id: 'T-bot-human',
+      isResolved: false,
+      comments: [
+        { id: 'B1', author: { login: 'greptile-apps[bot]' }, body: 'Minor suggestion', publishedAt: new Date(T - 6000).toISOString(), pullRequestReview: { state: 'COMMENTED' } },
+        { id: 'H1', author: { login: 'reviewer' }, body: 'Good catch, please address this before merge', publishedAt: new Date(T - 4000).toISOString(), pullRequestReview: { state: 'COMMENTED' } },
+      ],
+    }];
+  });
+  await assert.rejects(botHuman.call('merge'), /unresolved review thread/);
+  assert.equal(botHuman.read().merged, false);
+});
+
+test('MONO-1485 R1: P1 #5 greptile-status marker with extra non-status text blocks merge', async t => {
+  const mixed = fixture(t, [{ kind: 'pack' }]);
+  mixed.request.certificate += '\nБот: молчал';
+  mixed.mutate(s => {
+    s.comments.push({
+      id: 9010,
+      user: { login: 'greptile-apps[bot]', type: 'Bot' },
+      body: '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository.\nAlso check null handling in scripts/deploy.mjs.',
+      created_at: new Date(T + 5000).toISOString(),
+      updated_at: new Date(T + 5000).toISOString(),
+    });
+  });
+  await assert.rejects(mixed.call('merge'), /new remarks after Ship: 9010/);
+  assert.equal(mixed.read().merged, false);
+});
+
+test('MONO-1485 R1: P1 #7 legacy worker entry with amended pinsVersion and no old delivery report does not break deploy', async t => {
+  const { createHash } = await import('node:crypto');
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const cfg = JSON.parse(fs.readFileSync(f.config, 'utf8'));
+  cfg.landing = { guard: false };
+  fs.writeFileSync(f.config, JSON.stringify(cfg));
+  const pinsFile = path.join(f.root, 'dispatch', 'MONO-423-a1', 'pins.json');
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  const pinsBytes = JSON.stringify({ risk: 'standard', release: false });
+  fs.writeFileSync(pinsFile, pinsBytes);
+  const digestHex = createHash('sha256').update(pinsBytes).digest('hex');
+  registerRisk(f.root, 'MONO-423', 'standard', {
+    attempt: 1,
+    stage: 'mono-deliver',
+    pinsVersion: 1,
+    pins: { file: pinsFile, digest: digestHex },
+  });
+  const res = await f.call('merge');
+  assert.equal(res.state, 'merged');
+  assert.equal(f.read().merged, true);
+  assert.equal(f.read().calls.some(c => c.includes('record')), false);
+});
+
+test('MONO-1485 R1: P2 required Greptile Review with app slug and draft PR both refuse merge', async t => {
+  // 1. Required Greptile Review with real greptile-apps slug must not be excluded.
+  const reqBot = fixture(t, [{ kind: 'pack' }]);
+  reqBot.mutate(s => {
+    s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Greptile Review' }] } }];
+    s.checks.push({ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: H }, app: { slug: 'greptile-apps' } } });
+  });
+  await assert.rejects(reqBot.call('merge'), /checks/);
+  assert.equal(reqBot.read().merged, false);
+
+  // 2. Draft PR is explicitly refused in deploy merge even if mergeStateStatus is CLEAN.
+  const draft = fixture(t);
+  draft.mutate(s => { s.draft = true; });
+  await assert.rejects(draft.call('merge'), /draft/i);
+  assert.equal(draft.read().merged, false);
 });

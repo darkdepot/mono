@@ -34,11 +34,12 @@ export function deployReply(file, cwd, name, a) {
     if(q.includes('reviews(')) return send({data:{repository:{pullRequest:{reviews:s.reviewPages?s.reviewPages[a.some(v=>v.startsWith('after='))?1:0]:conn(s.reviewBodies||s.reviews.map(r=>({...r,commit:{oid:r.commit_id},submittedAt:r.submitted_at,updatedAt:r.updated_at||r.submitted_at})))}}}});
     if(q.includes('node(id:')) {const id=a.find(x=>x.startsWith('id=')).slice(3); return send({data:{node:{comments:conn(s.threads.find(t=>t.id===id).comments)}}});}
     if(q.includes('statusCheckRollup')) { const head=a.find(x=>x.startsWith('head=')).slice(5); return send({data:{repository:{object:{committedDate:s.headStartedAt,statusCheckRollup:{contexts:conn(s.historicalChecks?.[head]||s.checks)}}}}}); }
-    return send({data:{repository:{pullRequest:{headRefOid:s.head,state:s.merged?'MERGED':'OPEN',mergeStateStatus:s.mergeState||'CLEAN',mergeable:'MERGEABLE',baseRefName:'main',baseRefOid:s.main,baseRef:null}}}});
+    return send({data:{repository:{pullRequest:{headRefOid:s.head,state:s.merged?'MERGED':'OPEN',isDraft:Boolean(s.draft),mergeStateStatus:s.mergeState||'CLEAN',mergeable:'MERGEABLE',baseRefName:'main',baseRefOid:s.main,baseRef:null}}}});
    }
    if(a[1]==='user') return send({login:'owner',id:1});
    if(endpoint?.includes('/collaborators/')) return send({permission:endpoint.includes('/owner/')?'write':'read'});
-   if(endpoint?.includes('/rules/')) return send(s.requiredRules || []);
+   if(endpoint?.includes('/rulesets/')) { const id = endpoint.split('/').at(-1); const entry = (s.rulesets || {})[id]; if (!entry) return fail('gh: Not Found (HTTP 404)', JSON.stringify({ status: '404', message: 'Not Found' })); return send(entry); }
+   if(endpoint?.includes('/rules/')) { if (s.rulesStatus) return fail(`gh: rules unavailable (HTTP ${s.rulesStatus})`, JSON.stringify({ status: String(s.rulesStatus), message: 'rules unavailable' })); return send(s.requiredRules || []); }
    if(endpoint?.endsWith('/reviews')) return send([s.reviews]);
    if(endpoint?.includes('/issues/')&&endpoint.endsWith('/comments')&&a.includes('POST')) {
     if(s.replyFailure){
@@ -99,7 +100,7 @@ export function deployReply(file, cwd, name, a) {
    if(prMatch){
     const num=Number(prMatch[1]),p=s.prs?.[num]||s;
     if(num===1&&p.merged&&s.probeOnConfirm&&!s.confirmProbe){ try{ execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeOnConfirm)],{cwd,stdio:'ignore'}); s.confirmProbe='free'; }catch{ s.confirmProbe='held'; } }
-    return send({number:num,changed_files:Object.hasOwn(p,'changedFiles')?p.changedFiles:(p.files||s.files).length,user:{login:'owner'},head:{sha:p.head},base:{ref:'main',repo:{full_name:'test/product'}},state:p.merged?'closed':'open',merged:p.merged,mergeable_state:(p.mergeState||'CLEAN').toLowerCase(),merged_at:p.merged?new Date(s.clock-(p.mergeAge||0)).toISOString():null,merge_commit_sha:p.merge});
+    return send({number:num,changed_files:Object.hasOwn(p,'changedFiles')?p.changedFiles:(p.files||s.files).length,user:{login:'owner'},head:{sha:p.head},base:{ref:'main',repo:{full_name:'test/product'}},state:p.merged?'closed':'open',draft:Boolean(p.draft),merged:p.merged,mergeable_state:(p.mergeState||'CLEAN').toLowerCase(),merged_at:p.merged?new Date(s.clock-(p.mergeAge||0)).toISOString():null,merge_commit_sha:p.merge});
    }
    return fail('unexpected gh '+JSON.stringify(a));
   }

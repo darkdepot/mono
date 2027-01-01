@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { atomicJson, baseModelConfig, canonical, digest, readJson, shipBotChecks, shipBotMode } from "./runtime.mjs";
 import { packDefaults, readBaseConfig } from "./settings.mjs";
-import { readPrIssueComments, urgentRemark } from "./pr-publications.mjs";
+import { isShipReply, readPrIssueComments, urgentRemark } from "./pr-publications.mjs";
 import { GREPTILE_CHECK, checkName, greptileAppCheck, greptileAuthor, greptileModeAtBase, greptilePublications, urgentBotReplies } from "./greptile-ship.mjs";
 import { shipReportFromPr } from "./ship-certificate.mjs";
 
@@ -48,27 +48,30 @@ export function latestChecksForHead(checks = [], head) {
     if (check.head !== head) continue;
     const key = `${checkName(check)}\0${checkAppKey(check)}`;
     const at = Date.parse(check.completedAt ?? check.startedAt ?? check.createdAt ?? "");
+    const pending = !checkTerminal(check);
     const prev = byKey.get(key);
-    if (!prev || (Number.isFinite(at) && (!Number.isFinite(prev.at) || at >= prev.at)) || (!Number.isFinite(at) && !Number.isFinite(prev.at))) {
-      byKey.set(key, { check, at });
+    if (!prev) {
+      byKey.set(key, { check, at, pending });
+      continue;
+    }
+    // A live non-terminal check without timestamps (e.g. QUEUED before startedAt) never loses to an older terminal run.
+    if (pending && !Number.isFinite(at)) {
+      byKey.set(key, { check, at, pending });
+      continue;
+    }
+    if (prev.pending && !Number.isFinite(prev.at)) continue;
+    if ((Number.isFinite(at) && (!Number.isFinite(prev.at) || at >= prev.at)) || (!Number.isFinite(at) && !Number.isFinite(prev.at))) {
+      byKey.set(key, { check, at, pending });
     }
   }
   return [...byKey.values()].map(item => item.check);
 }
 
-function hasCompletedNonBotChecks(checks, head, botChecks = []) {
-  const bots = new Set([...BOTS.recognized, ...(BOTS.ship ?? []), ...(botChecks ?? [])]);
-  const nonBotChecks = latestChecksForHead(checks, head).filter(check => !greptileAppCheck(check) && !bots.has(checkName(check)));
-  return nonBotChecks.length > 0 &&
-    nonBotChecks.every(check => checkTerminal(check)) &&
-    nonBotChecks.some(checkPassing);
-}
-
-// Resolve required status checks from branch protection and rulesets while dropping checks
-// from inactive rulesets (evaluate/disabled) or rulesets GitHub is not enforcing on this PR.
-export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = () => null, pr, final = pr, checks = [], head = pr?.headRefOid, branchProtectionChecks = [], botChecks = [] }) {
+// Resolve required status checks from branch protection and active rulesets while dropping checks
+// from inactive rulesets (evaluate/disabled).
+export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = () => null, branchProtectionChecks = [] }) {
   requireThat(branchProtectionChecks.every(name => typeof name === "string" && name.trim()), "invalid required checks");
-  const activeChecks = [], inactiveIgnored = [], prUnenforced = [];
+  const activeChecks = [], inactiveIgnored = [];
   for (const rule of rules.filter(item => item?.type === "required_status_checks")) {
     requireThat(Array.isArray(rule.parameters?.required_status_checks), "required status rule incomplete");
     const contexts = rule.parameters.required_status_checks.map(check => check?.context);
@@ -83,28 +86,10 @@ export function filterEnforcedRulesetChecks({ rules = [], rulesetEnforcement = (
     }
     activeChecks.push(...contexts);
   }
-  const uniqueActive = [...new Set(activeChecks)];
-  const protectedSet = new Set(branchProtectionChecks);
-  const prNotBlockedByRuleset =
-    pr?.state === "OPEN" && final?.state === "OPEN" &&
-    pr?.isDraft !== true && final?.isDraft !== true &&
-    pr?.mergeable === "MERGEABLE" && final?.mergeable === "MERGEABLE" &&
-    ["CLEAN", "UNSTABLE"].includes(pr?.mergeStateStatus) &&
-    ["CLEAN", "UNSTABLE"].includes(final?.mergeStateStatus) &&
-    hasCompletedNonBotChecks(checks, head, botChecks);
-  const present = new Set(checks.map(checkName));
-  const enforced = [];
-  for (const name of uniqueActive) {
-    if (prNotBlockedByRuleset && !protectedSet.has(name) && !present.has(name)) {
-      prUnenforced.push({ name, kind: "pr-unenforced", reason: `not enforced by GitHub on this PR (${final.mergeStateStatus}) and absent from CI checks` });
-    } else {
-      enforced.push(name);
-    }
-  }
-  const requiredChecks = [...new Set([...branchProtectionChecks, ...enforced])];
+  const requiredChecks = [...new Set([...branchProtectionChecks, ...activeChecks])];
   const requiredSet = new Set(requiredChecks);
   const seenIgnored = new Set();
-  const effectiveIgnored = [...prUnenforced, ...inactiveIgnored].filter(item => {
+  const effectiveIgnored = inactiveIgnored.filter(item => {
     if (requiredSet.has(item.name) || seenIgnored.has(item.name)) return false;
     seenIgnored.add(item.name);
     return true;
@@ -183,7 +168,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   }
   function checksFor(commitHead) {
     let headStartedAt;
-    const checks = pages('query($owner:String!,$name:String!,$head:GitObjectID!,$after:String){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{committedDate statusCheckRollup{contexts(first:100,after:$after){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt checkSuite{commit{oid} app{slug}}} ... on StatusContext{context state createdAt targetUrl creator{__typename login}}} pageInfo{hasNextPage endCursor}}}}}}}',
+    const checks = pages('query($owner:String!,$name:String!,$head:GitObjectID!,$after:String){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{committedDate statusCheckRollup{contexts(first:100,after:$after){nodes{__typename ... on CheckRun{name status conclusion createdAt startedAt completedAt checkSuite{commit{oid} app{slug}}} ... on StatusContext{context state createdAt targetUrl creator{__typename login}}} pageInfo{hasNextPage endCursor}}}}}}}',
       { owner, name, head: commitHead }, d => { headStartedAt = d.repository.object?.committedDate; return d.repository.object?.statusCheckRollup?.contexts ?? { nodes: [], pageInfo: { hasNextPage: false } }; })
       .map(check => ({ ...check, head: check.__typename === "CheckRun" ? check.checkSuite?.commit?.oid : commitHead }));
     return { head: commitHead, headStartedAt, checks };
@@ -269,31 +254,27 @@ function solelyGreptile(name, snapshot) {
 }
 
 export function requiredShipChecks(snapshot, policy = {}) {
-  const extraBots = policy.botChecks ?? [];
-  const restored = [];
-  if (extraBots.length && Array.isArray(snapshot.rules?.unenforcedChecks) && Array.isArray(snapshot.checks) &&
-      !hasCompletedNonBotChecks(snapshot.checks, snapshot.head, extraBots)) {
-    for (const item of snapshot.rules.unenforcedChecks)
-      if (item?.kind === "pr-unenforced" && typeof item.name === "string") restored.push(item.name);
-  }
-  return [...new Set([...(snapshot.requiredChecks ?? []), ...restored, ...(policy.requiredChecks ?? [])])]
-    .filter(name => !solelyGreptile(name, snapshot));
+  return [...new Set([...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])])];
 }
 
 export function isBotCheck(checkOrName, snapshot, policy = {}) {
+  const required = requiredShipChecks(snapshot, policy);
   if (checkOrName && typeof checkOrName === "object") {
-    if (greptileAppCheck(checkOrName)) return true;
     const name = checkName(checkOrName);
-    return [...(policy.botChecks ?? []), ...BOTS.recognized].includes(name) &&
-      !requiredShipChecks(snapshot, policy).includes(name);
+    if (required.includes(name)) return false;
+    if (greptileAppCheck(checkOrName)) return true;
+    return [...(policy.botChecks ?? []), ...BOTS.recognized].includes(name);
   }
+  if (required.includes(checkOrName)) return false;
   return solelyGreptile(checkOrName, snapshot) ||
-    ([...(policy.botChecks ?? []), ...BOTS.recognized].includes(checkOrName) &&
-      !requiredShipChecks(snapshot, policy).includes(checkOrName));
+    [...(policy.botChecks ?? []), ...BOTS.recognized].includes(checkOrName);
 }
 
-export const ignoresGreptileCheck = (name, snapshot, policy) =>
-  solelyGreptile(name, snapshot) || (["none", "on-demand"].includes(policy.shipBotMode) && name === GREPTILE_CHECK && isBotCheck(name, snapshot, policy));
+export const ignoresGreptileCheck = (name, snapshot, policy = {}) =>
+  !requiredShipChecks(snapshot, policy).includes(name) && (
+    solelyGreptile(name, snapshot) ||
+    (["none", "on-demand"].includes(policy.shipBotMode) && name === GREPTILE_CHECK && isBotCheck(name, snapshot, policy))
+  );
 
 const greenCheck = check => check.__typename === "CheckRun"
   ? check.status === "COMPLETED" && check.conclusion === "SUCCESS"
@@ -304,6 +285,7 @@ export function botRemarkDigest(comment) { return digest({ body: comment.body, u
 export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBotFix = null) {
   const s = snapshot;
   requireThat(s.state === "OPEN", "PR is not open");
+  requireThat(s.isDraft !== true, "PR is still a draft");
   if (judgment) {
     requireThat(judgment.head === s.head, "judgment missing or stale");
     if (judgment.documentation === "намеренно недоступен")
@@ -313,6 +295,8 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
   const onHead = latestChecksForHead(s.checks, s.head);
   const headNames = new Set(onHead.map(checkName));
   const required = requiredShipChecks(s, policy);
+  const isExcludedBot = (check, name) =>
+    !required.includes(name) && (greptileAppCheck(check) || ignoresGreptileCheck(name, s, policy) || isBotCheck(check, s, policy));
   let pendingReason = onHead.length || !required.length ? null : "checks not created on head";
   if (!s.checks.length) pendingReason = "checks not created on head";
   const pending = reason => { pendingReason ??= reason; };
@@ -321,12 +305,12 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
   for (const check of s.checks) {
     if (check.head === s.head) continue;
     const name = checkName(check);
-    if (greptileAppCheck(check) || ignoresGreptileCheck(name, s, policy) || isBotCheck(check, s, policy) || headNames.has(name)) continue;
+    if (isExcludedBot(check, name) || headNames.has(name)) continue;
     requireThat(false, `check ${name} belongs to an old head`);
   }
   for (const check of onHead) {
     const name = checkName(check);
-    if (greptileAppCheck(check) || ignoresGreptileCheck(name, s, policy) || isBotCheck(check, s, policy)) {
+    if (isExcludedBot(check, name)) {
       excludedBotFailure ||= !greenCheck(check); continue;
     }
     const pass = check.__typename === "CheckRun"
@@ -344,7 +328,7 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
     if (pass) successful.add(name);
   }
   for (const name of required) {
-    const present = onHead.some(c => checkName(c) === name && !greptileAppCheck(c));
+    const present = onHead.some(c => checkName(c) === name);
     if (!present || pendingChecks.has(name)) {
       const ciPending = [...pendingChecks].some(check => !isBotCheck(check, s, policy));
       pending(!present && onHead.length > 0 && !ciPending
@@ -389,6 +373,20 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
           requireThat(disposition.outcome === "fixed" && verifiedBotFix(comment.id, comment.body, comment.updatedAt ?? comment.createdAt, comment.head, comment.observedHeads),
             `urgent Greptile remark ${comment.id} needs a reviewed fix`);
       }
+    }
+  } else if (Array.isArray(s.threads)) {
+    const botNames = [...new Set([...(policy.botChecks ?? []), ...BOTS.recognized])];
+    const allChecks = [...(s.checks ?? []), ...(s.ciHistory ?? []).flatMap(item => item.checks ?? [])];
+    const isBotAuthor = user => !user || user.type === "Bot" || /\[bot\]$/i.test(user.login ?? "") || isReviewBot(user, botNames, allChecks);
+    for (const thread of s.threads) {
+      if (thread.isResolved === true) continue;
+      const published = (thread.comments ?? []).filter(comment => comment.pullRequestReview?.state !== "PENDING");
+      const first = thread.comments?.[0];
+      const last = published.at(-1);
+      const startedByHuman = !first || !isBotAuthor(first.author ?? first.user);
+      const humanLastWord = Boolean(last && !isBotAuthor(last.author ?? last.user) && !isShipReply(last, s.viewer));
+      const urgentBot = published.some(comment => !isShipReply(comment, s.viewer) && urgentRemark(comment.body ?? ""));
+      requireThat(!startedByHuman && !humanLastWord && !urgentBot, `unresolved thread ${thread.id}`);
     }
   }
   requireThat(s.mergeable !== "CONFLICTING" && !["DIRTY", "BEHIND", "DRAFT", "HAS_HOOKS"].includes(s.mergeStateStatus), "merge state is not clean");

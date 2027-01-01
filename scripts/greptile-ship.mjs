@@ -115,19 +115,30 @@ function api(repo, number, head, { json = ghJson, beforeWrite } = {}) {
 
 export async function publishGreptileDecision({ repo, number, head, action, reason }, io) {
   const github = api(repo, number, head, io);
-  const run = () => {
+  const run = async () => {
     const pr = github.pr();
+    const decision = greptileDecisionInput(action, reason);
+    if (decision.action === 'call') need(pr.draft === false, 'Greptile call requires leaving draft first');
     const viewer = github.viewer();
     const publications = github.publications(pr.user?.login, viewer.login);
     const existing = publications.decisions.filter(item => item.head === head && item.scope === 'manual' && item.byViewer);
     need(!publications.calls.some(call => call.head === head), 'Greptile already called on this head');
-    need(existing.length === 0, 'Greptile decision already published on this head');
-    const decision = greptileDecisionInput(action, reason);
-    const body = decisionBody({ head, scope: 'manual', ...decision });
-    github.pr();
-    const comment = github.post(body);
-    need(Number.isSafeInteger(comment?.id) && comment.body === body, 'Greptile decision publication unconfirmed');
-    return { ...decision, head, commentId: comment.id, url: comment.html_url };
+    let comment;
+    if (existing.length > 0 && decision.action === 'call' && existing.some(item => item.action === 'call')) {
+      comment = existing.find(item => item.action === 'call').comment;
+    } else {
+      need(existing.length === 0, 'Greptile decision already published on this head');
+      const body = decisionBody({ head, scope: 'manual', ...decision });
+      github.pr();
+      comment = github.post(body);
+      need(Number.isSafeInteger(comment?.id) && comment.body === body, 'Greptile decision publication unconfirmed');
+    }
+    if (decision.action === 'call') {
+      const call = await publishGreptileCall({ repo, number, head, reason: decision.reason }, io);
+      need(call.posted, 'Greptile already called on this head');
+      return { ...decision, head, commentId: comment.id, url: comment.html_url, called: true, call };
+    }
+    return { ...decision, head, commentId: comment.id, url: comment.html_url, called: false };
   };
   return io?.guard ? io.guard(run) : run();
 }

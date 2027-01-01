@@ -654,7 +654,9 @@ export async function verifyPackRelease({
   const pinsFile = path.join(evidenceRoot, "pins.json");
   fs.mkdirSync(evidenceRoot, { recursive: true });
   return withLock(path.join(evidenceRoot, `verify-${tree}.lock`), async () => {
-    await recoverReleaseHostRuns(evidenceRoot, tree);
+    // Before starting a new release verification, recover any dead release markers across trees
+  // (live markers stay untouched and raise HostRunBusy).
+  await recoverReleaseHostRuns(evidenceRoot);
     const collectionId = `release-verify:${tree}:${Date.now()}-${process.pid}`;
     const totalStart = Date.now();
     const startedAt = new Date(totalStart).toISOString();

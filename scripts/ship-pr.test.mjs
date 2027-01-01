@@ -497,3 +497,210 @@ test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGE
   assert.equal(gateRes.prReport.pr, 820);
   assert.equal(gateRes.prReport.checks.passed, 1);
 });
+
+test('MONO-1485 R1: P1 #3/#4/#6 and P2 #1/#2/#3 in pr-checks, ship-pr, and greptile-ship', async () => {
+  const { evaluateShip, filterEnforcedRulesetChecks, latestChecksForHead, ShipPending } = await import('./pr-checks.mjs');
+  const { publishGreptileDecision } = await import('./greptile-ship.mjs');
+
+  const greenCi = { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2026-12-23T10:00:00Z', head, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } };
+  const baseSnap = (extra = {}) => ({
+    head, headRefOid: head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    viewer: 'owner', requiredChecks: ['validate'], rules: { available: true, reason: null },
+    checks: [greenCi], reviews: [], threads: [], botComments: [], ...extra,
+  });
+
+  // P1 #3a: new QUEUED check without timestamps supersedes older COMPLETED SUCCESS of same name.
+  const queued = { __typename: 'CheckRun', name: 'validate', status: 'QUEUED', conclusion: null, startedAt: null, completedAt: null, head, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } };
+  assert.equal(latestChecksForHead([greenCi, queued], head)[0].status, 'QUEUED');
+  assert.throws(() => evaluateShip(baseSnap({ checks: [greenCi, queued] })), ShipPending);
+
+  // P1 #3b: active ruleset check missing on head stays required even when mergeStateStatus is CLEAN; inactive rulesets are ignored.
+  const activeRes = filterEnforcedRulesetChecks({
+    rules: [
+      { type: 'required_status_checks', ruleset_id: 1, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+      { type: 'required_status_checks', ruleset_id: 2, parameters: { required_status_checks: [{ context: 'EvalOnly' }] } },
+    ],
+    rulesetEnforcement: id => (id === 1 ? 'active' : 'evaluate'),
+    pr: baseSnap(),
+    final: baseSnap(),
+    checks: [greenCi],
+    head,
+  });
+  assert.deepEqual(activeRes.requiredChecks, ['Verify']);
+  assert.deepEqual(activeRes.ignored.map(item => item.name), ['EvalOnly']);
+
+  // P1 #4: evaluateShip without judgment refuses unresolved human-started thread and bot-started thread with human last word.
+  const humanThread = { id: 'TH1', isResolved: false, comments: [{ id: 'C1', author: { login: 'reviewer' }, body: 'Please fix', publishedAt: '2026-12-23T10:01:00Z', pullRequestReview: { state: 'COMMENTED' } }] };
+  assert.throws(() => evaluateShip(baseSnap({ threads: [humanThread] })), /unresolved thread TH1/);
+  const botThenHuman = {
+    id: 'TB1', isResolved: false,
+    comments: [
+      { id: 'B1', author: { login: 'greptile-apps[bot]' }, body: 'Nit', publishedAt: '2026-12-23T10:01:00Z', pullRequestReview: { state: 'COMMENTED' } },
+      { id: 'H1', author: { login: 'reviewer' }, body: 'Actually this is a real bug', publishedAt: '2026-12-23T10:02:00Z', pullRequestReview: { state: 'COMMENTED' } },
+    ],
+  };
+  assert.throws(() => evaluateShip(baseSnap({ threads: [botThenHuman] })), /unresolved thread TB1/);
+
+  // P1 #6: publishGreptileDecision with action=call refuses draft PR before posting, and on non-draft posts decision + @greptileai call.
+  const postedDraft = [];
+  await assert.rejects(
+    publishGreptileDecision({ repo: 'darkdepot/mono', number: 12, head, action: 'call', reason: 'Risky auth change' }, {
+      json: (...args) => {
+        if (args.includes('POST')) { postedDraft.push(args); return { id: 1, body: '' }; }
+        if (args[1] === 'user') return { login: 'owner' };
+        if (args.some(a => typeof a === 'string' && a.endsWith('/comments'))) return [[]];
+        return { state: 'open', draft: true, head: { sha: head }, user: { login: 'owner' } };
+      },
+    }),
+    /draft/i,
+  );
+  assert.equal(postedDraft.length, 0, 'draft PR must fail before posting decision');
+
+  const postedBodies = [];
+  const comments = [];
+  const decided = await publishGreptileDecision({ repo: 'darkdepot/mono', number: 12, head, action: 'call', reason: 'Risky auth change' }, {
+    json: (...args) => {
+      if (args.includes('POST')) {
+        const body = args.find(a => a.startsWith('body=')).slice('body='.length);
+        const comment = { id: 100 + postedBodies.length, body, html_url: 'https://github.com/darkdepot/mono/pull/12#issuecomment-1', user: { login: 'owner' }, created_at: '2026-12-23T10:05:00Z' };
+        postedBodies.push(body);
+        comments.push(comment);
+        return comment;
+      }
+      if (args[1] === 'user') return { login: 'owner' };
+      if (args.some(a => typeof a === 'string' && a.endsWith('/comments'))) return [comments];
+      return { state: 'open', draft: false, head: { sha: head }, user: { login: 'owner' } };
+    },
+  });
+  assert.equal(decided.called, true);
+  assert.equal(postedBodies.length, 2);
+  assert.match(postedBodies[0], /mono:greptile decision/);
+  assert.match(postedBodies[1], new RegExp(`@greptileai review ${head}`));
+
+  // P2 #1: GitHub-required Greptile Review with app slug greptile-apps is not excluded in evaluateShip or requiredReadyState.
+  const reqGreptileRun = { __typename: 'CheckRun', name: 'Greptile Review', status: 'COMPLETED', conclusion: 'FAILURE', head, checkSuite: { commit: { oid: head }, app: { slug: 'greptile-apps' } } };
+  const reqGreptileSnap = baseSnap({ requiredChecks: ['validate', 'Greptile Review'], checks: [greenCi, reqGreptileRun] });
+  assert.throws(() => evaluateShip(reqGreptileSnap, null, { shipBotMode: 'on-demand' }), /Greptile Review/);
+  assert.deepEqual(requiredReadyState({ snapshot: reqGreptileSnap, head, policy: { shipBotMode: 'on-demand' } }).failed, ['Greptile Review']);
+
+  // P2 #2: evaluateShip explicitly refuses isDraft: true even if mergeStateStatus is CLEAN.
+  assert.throws(() => evaluateShip(baseSnap({ isDraft: true, mergeStateStatus: 'CLEAN' })), /draft/i);
+
+  // P2 #3: resolved owner thread does not emit an owner remark or hold Ready.
+  const resolvedOwner = { id: 'TO1', isResolved: true, comments: [{ id: 'CO1', author: { login: 'owner' }, body: 'Please rename', publishedAt: '2026-12-23T11:00:00Z' }] };
+  const shipStart = [{ node_id: 'I0', body: `${SHIP_MARKER}\nDraft`, user: { login: 'owner' }, created_at: '2026-12-23T09:00:00Z' }];
+  const ownerRemarks = collectRemarks({ snapshot: baseSnap({ threads: [resolvedOwner] }), issueComments: shipStart }).filter(r => r.source === 'owner');
+  assert.deepEqual(ownerRemarks, []);
+});
+
+test('MONO-1485 P3: evaluateShip refuses own PENDING review, missing required checks, and UNKNOWN mergeability', async () => {
+  const { evaluateShip, ShipPending } = await import('./pr-checks.mjs');
+  const greenCi = { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2026-12-23T10:00:00Z', head, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } };
+  const baseSnap = (extra = {}) => ({
+    head, headRefOid: head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    viewer: 'owner', requiredChecks: ['validate'], rules: { available: true, reason: null },
+    checks: [greenCi], reviews: [], threads: [], botComments: [], ...extra,
+  });
+
+  // 1. Unpublished own PENDING review is a terminal refusal.
+  assert.throws(
+    () => evaluateShip(baseSnap({ reviews: [{ id: 1, state: 'PENDING', user: { login: 'owner' } }] })),
+    /unpublished own PENDING review/,
+  );
+
+  // 2. Missing required check raises ShipPending (and never passes).
+  assert.throws(
+    () => evaluateShip(baseSnap({ requiredChecks: ['validate', 'delayed-required-check'] })),
+    err => err instanceof ShipPending && /required check delayed-required-check absent or pending/.test(err.message),
+  );
+  assert.throws(
+    () => evaluateShip(baseSnap({ requiredChecks: ['validate'], checks: [{ ...greenCi, conclusion: 'FAILURE' }] }), null, { nonBlockingChecks: [{ name: 'validate', reason: 'override attempt' }] }),
+    /required check validate not successful/,
+  );
+
+  // 3. UNKNOWN mergeability or UNKNOWN mergeStateStatus always raises ShipPending.
+  for (const unknown of [
+    { mergeable: 'UNKNOWN' },
+    { mergeStateStatus: 'UNKNOWN' },
+    { mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' },
+  ]) {
+    assert.throws(() => evaluateShip(baseSnap(unknown)), ShipPending, JSON.stringify(unknown));
+  }
+});
+
+test('MONO-1485 P3: readShipSnapshot selects active ruleset checks, ignores evaluate/disabled rulesets, and handles 403/404 vs 500', async t => {
+  const { readShipSnapshot, evaluateShip, ShipPending } = await import('./pr-checks.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-p3-rulesets-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const scenarioFile = path.join(dir, 'scenario.json');
+  fs.writeFileSync(path.join(dir, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const s = JSON.parse(fs.readFileSync(${JSON.stringify(scenarioFile)}, 'utf8'));
+const args = process.argv.slice(2);
+const send = v => { process.stdout.write(JSON.stringify(v) + '\\n'); process.exit(0); };
+const fail = (status, msg) => { process.stdout.write(JSON.stringify({ status: String(status), message: msg }) + '\\n'); process.stderr.write('gh: ' + msg + ' (HTTP ' + status + ')\\n'); process.exit(1); };
+const query = args.find(a => a.startsWith('query=')) || '';
+if (args.includes('user')) send({ login: 'owner' });
+if (args.includes('--slurp')) send([[]]);
+const rulesetArg = args.find(a => /\\/rulesets\\/\\d+$/.test(a));
+if (rulesetArg) {
+  const id = rulesetArg.split('/').at(-1);
+  const entry = (s.rulesets || {})[id];
+  if (!entry) fail(404, 'Not Found');
+  if (entry.status) fail(entry.status, 'ruleset error');
+  send(entry);
+}
+if (args.some(a => a.includes('/rules/branches/'))) send(s.rules || []);
+if (query.includes('statusCheckRollup')) send({ data: { repository: { object: { committedDate: '2026-12-23T00:00:00Z', statusCheckRollup: { contexts: { nodes: s.checks || [], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+send({ data: { repository: { pullRequest: s.pr } } });
+`, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const basePr = (overrides = {}) => ({
+    headRefOid: head, createdAt: '2026-12-23T00:00:00Z', updatedAt: '2026-12-23T00:01:00Z', state: 'OPEN', isDraft: false,
+    author: { login: 'owner' }, mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE',
+    baseRefName: 'main', baseRefOid: 'b'.repeat(40), baseRef: { branchProtectionRule: null }, ...overrides,
+  });
+  const rules = [{ type: 'required_status_checks', ruleset_id: 19, parameters: { required_status_checks: [{ context: 'Verify' }] } }];
+  const checks = [{ __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2026-12-23T00:01:00Z', checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } }];
+
+  // 1. Inactive rulesets (evaluate / disabled) are ignored even when BLOCKED.
+  for (const enforcement of ['evaluate', 'disabled']) {
+    fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr({ mergeStateStatus: 'BLOCKED' }), rules, rulesets: { 19: { id: 19, enforcement } }, checks }));
+    const snap = readShipSnapshot('owner/repo', 42);
+    assert.deepEqual(snap.requiredChecks, [], enforcement);
+    assert.ok(snap.rules.unenforcedChecks.every(item => item.reason.includes(enforcement)));
+  }
+
+  // 2. Active ruleset keeps missing check required even when mergeStateStatus is CLEAN.
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules, rulesets: { 19: { id: 19, enforcement: 'active' } }, checks }));
+  const activeSnap = readShipSnapshot('owner/repo', 42);
+  assert.deepEqual(activeSnap.requiredChecks, ['Verify']);
+  assert.throws(() => evaluateShip(activeSnap), ShipPending);
+
+  // 3. Mixed evaluate + active naming the same check keeps it required and excludes it from unenforcedChecks.
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    pr: basePr({ mergeStateStatus: 'BLOCKED' }),
+    rules: [
+      { type: 'required_status_checks', ruleset_id: 1, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+      { type: 'required_status_checks', ruleset_id: 2, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+    ],
+    rulesets: { 1: { id: 1, enforcement: 'evaluate' }, 2: { id: 2, enforcement: 'active' } },
+    checks,
+  }));
+  const mixedSnap = readShipSnapshot('owner/repo', 42);
+  assert.deepEqual(mixedSnap.requiredChecks, ['Verify']);
+  assert.equal(mixedSnap.rules.unenforcedChecks, undefined);
+
+  // 4. Ruleset metadata 403/404 fails closed (keeps check required); 500 throws retryable ShipPending.
+  for (const status of [403, 404]) {
+    fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules, rulesets: { 19: { status } }, checks }));
+    assert.deepEqual(readShipSnapshot('owner/repo', 42).requiredChecks, ['Verify'], `HTTP ${status}`);
+  }
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules, rulesets: { 19: { status: 500 } }, checks }));
+  assert.throws(() => readShipSnapshot('owner/repo', 42), err => err instanceof ShipPending && /HTTP 500/.test(err.message));
+});

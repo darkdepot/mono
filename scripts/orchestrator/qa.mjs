@@ -61,13 +61,19 @@ function ensureDirectDir(root, issue, folder) {
 }
 
 function persistPreparedRisk({ root, issue, head, risk, qa, release }) {
-  if (!risk || !path.isAbsolute(root ?? '') || !ISSUE_KEY_RE.test(issue ?? '') || !SHA40_RE.test(head ?? '')) return;
-  const file = path.join(root, 'qa', issue, head, 'gate.json');
-  withTaskMutex(root, issue, () => {
+  const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : null;
+  if (!risk || !resolvedRoot || !ISSUE_KEY_RE.test(issue ?? '') || !SHA40_RE.test(head ?? '')) return;
+  const file = path.join(resolvedRoot, 'qa', issue, head, 'gate.json');
+  withTaskMutex(resolvedRoot, issue, () => {
     let prior = null;
-    try { prior = readJson(file); } catch (error) { if (error.code !== 'ENOENT') return; }
+    try { prior = readJson(file); } catch (error) {
+      if (error.code !== 'ENOENT') throw new Error(`QA: gate.json unreadable (${file}): ${error.message}`);
+    }
+    if (prior !== null && (typeof prior !== 'object' || Array.isArray(prior))) {
+      throw new Error(`QA: gate.json invalid (${file})`);
+    }
     const nextRisk = stricterRisk(prior?.risk, risk);
-    if (prior && typeof prior === 'object' && !Array.isArray(prior)) {
+    if (prior) {
       if (prior.risk === nextRisk) return;
       atomicJson(file, { ...prior, risk: nextRisk });
       return;
@@ -76,7 +82,7 @@ function persistPreparedRisk({ root, issue, head, risk, qa, release }) {
       issue,
       head,
       risk: nextRisk,
-      ...(release === true ? { release: true } : {}),
+      ...(release === true && nextRisk !== 'risky' ? { release: true } : {}),
       state: qa?.state ?? 'waiting',
       reason: qa?.reason ?? null,
       lists: qa?.lists ?? null,
@@ -89,10 +95,11 @@ function persistPreparedRisk({ root, issue, head, risk, qa, release }) {
 // MONO-532 (R9), MONO-1480, MONO-1495: accepts --risk / --pr from the orchestrator's request without requiring workers.json,
 // and records risk in gate.json so deploy.mjs merge sees the prepared risk.
 export function prepareQa({ root, config, issue, head, shipReport, pr, repo, risk, release }) {
+  const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : root;
   const parsedRisk = parseRisk(risk);
   if (!qaRecipeSource(config)) {
-    const qa = qaDeliveryState({ root, config, issue, head, risk: parsedRisk, release });
-    persistPreparedRisk({ root, issue, head, risk: parsedRisk, qa, release });
+    const qa = qaDeliveryState({ root: resolvedRoot, config, issue, head, risk: parsedRisk, release });
+    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa, release });
     return qa;
   }
   let ship;
@@ -106,11 +113,11 @@ export function prepareQa({ root, config, issue, head, shipReport, pr, repo, ris
     throw new Error('QA: --ship-report or --pr required');
   }
   try {
-    const qa = requireQaPassed({ root, config, issue, head, ship, risk: parsedRisk, release });
-    persistPreparedRisk({ root, issue, head, risk: parsedRisk, qa, release });
+    const qa = requireQaPassed({ root: resolvedRoot, config, issue, head, ship, risk: parsedRisk, release });
+    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa, release });
     return qa;
   } catch (error) {
-    persistPreparedRisk({ root, issue, head, risk: parsedRisk, qa: error?.qa, release });
+    persistPreparedRisk({ root: resolvedRoot, issue, head, risk: parsedRisk, qa: error?.qa, release });
     throw error;
   }
 }

@@ -15,7 +15,7 @@ import { codexRollout, namedModelEffort, resolveAgyModel, resolveWebScoutRoute, 
 import { buildPublicMcpConfig, cliProgramSpecs, validateQuarantineInit } from './web-scout-quarantine.mjs';
 import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
-import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './host-verification.mjs';
 import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
@@ -197,7 +197,10 @@ export function agentRoute({ role, host, file, profile }, settings) {
       ? { raw: settings, merged: settings }
       : (file ? readMergedConfig(file) : { raw: {}, merged: {} });
     const active = settings ? { roles: {} } : (profile ?? launchProfile());
-    return workerLaunch(loaded, role, active, packRoot).route;
+    const route = workerLaunch(loaded, role, active, packRoot).route;
+    const mismatch = modelMismatch(role, route);
+    if (mismatch) throw new Error(redactError(mismatch));
+    return route;
   }
   if (!CHAT_HOSTS.includes(host)) throw new Error('укажите хост claude-code, codex или antigravity');
   const defaults = packDefaults(packRoot).models;
@@ -223,6 +226,8 @@ export function roleRouteSummary({ role, host = 'claude-code', file, profile }) 
   if (wholeConfigRole(role)) {
     const loaded = file ? readMergedConfig(file) : { raw: {}, merged: {} };
     const { config, route } = workerLaunch(loaded, role, profile ?? launchProfile(), packRoot);
+    const mismatch = modelMismatch(role, route);
+    if (mismatch) throw new Error(redactError(mismatch));
     const entry = config.models?.roles?.[role] ?? (role === 'worker-default' ? config.models?.roles?.['worker-claude'] : undefined) ?? {};
     const chosen = ['engine', 'transport', 'model'].some(field => entry[field] !== undefined);
     const explicitEffort = entry.effort;
@@ -230,7 +235,7 @@ export function roleRouteSummary({ role, host = 'claude-code', file, profile }) 
     return {
       role,
       engine: route.engine,
-      family: route.family ?? engineFamily(route.engine),
+      family: modelFamily(route, packRoot) ?? engineFamily(route.engine),
       model: route.model,
       effort: route.effort,
       effortSource,
@@ -249,7 +254,7 @@ export function roleRouteSummary({ role, host = 'claude-code', file, profile }) 
   return {
     role,
     engine: route.engine,
-    family: route.family ?? engineFamily(route.engine),
+    family: modelFamily(route, packRoot) ?? engineFamily(route.engine),
     model: route.model,
     effort: route.effort,
     effortSource,

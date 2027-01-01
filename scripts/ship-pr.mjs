@@ -188,10 +188,12 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
     if (!first) continue;
     const urgent = urgentBotReplies({ ...thread, rootCommentId, comments }, byNode, comment => BOT(comment.author?.login));
     const rest = byNode.get(first.id);
-    for (const comment of comments) if (owner({ user: { login: comment.author?.login }, body: comment.body, created_at: comment.publishedAt })) {
-      const at = byNode.get(comment.id) ?? rest;
-      remarks.push({ id: remarkId(comment.id), source: 'owner', file: at?.path ?? '(pr)', line: at?.line ?? at?.original_line ?? 1, title: firstLine(comment.body),
-        body: clip(comment.body, 4000), urgent: false, head });
+    if (thread.isResolved !== true) {
+      for (const comment of comments) if (owner({ user: { login: comment.author?.login }, body: comment.body, created_at: comment.publishedAt })) {
+        const at = byNode.get(comment.id) ?? rest;
+        remarks.push({ id: remarkId(comment.id), source: 'owner', file: at?.path ?? '(pr)', line: at?.line ?? at?.original_line ?? 1, title: firstLine(comment.body),
+          body: clip(comment.body, 4000), urgent: false, head });
+      }
     }
     for (const reply of urgent) {
       const { body } = reply.comment;
@@ -294,8 +296,9 @@ const checkIsFailed = check => check.__typename === 'StatusContext'
 
 const isBlockingCheck = (check, snapshot, policy = {}, requiredSet = new Set()) => {
   const name = checkName(check);
+  if (requiredSet.has(name)) return true;
   if (greptileAppCheck(check) || ignoresGreptileCheck(name, snapshot, policy)) return false;
-  if (requiredSet.size) return requiredSet.has(name);
+  if (requiredSet.size) return false;
   if (isBotCheck(check, snapshot, policy)) return false;
   if ((policy.nonBlockingChecks ?? []).some(item => item?.name === name)) return false;
   return true;
@@ -315,7 +318,7 @@ export function requiredReadyState({ snapshot, head, policy = {}, ciCheck }) {
     else if (!checkIsPassing(check)) failed.add(name);
   }
   for (const name of required) {
-    const matches = onHead.filter(check => checkName(check) === name && !greptileAppCheck(check));
+    const matches = onHead.filter(check => checkName(check) === name);
     if (!matches.length) { deferred.add(name); continue; }
     if (matches.some(checkIsFailed)) { failed.add(name); continue; }
     if (matches.some(checkIsPending)) { pending.add(name); continue; }

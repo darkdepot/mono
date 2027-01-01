@@ -1107,3 +1107,75 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   assert.equal(pub7.ok, true);
   assert.match(pub7.status.description, /Owner override \(owner\)/);
 });
+
+test("MONO-1485 P3: release macOS test suite covers every test skipped outside macOS and requireMacTests enforces completeness", async () => {
+  const {
+    MAC_TESTS,
+    RELEASE_MAC_PATTERNS,
+    RELEASE_MAC_RUNS,
+    LINUX_ONLY_TESTS,
+    declaredTests,
+    missingMacTest,
+    requireMacTests,
+  } = await import("./host-verification.mjs");
+
+  const macOnlyTitles = source => {
+    const platform = `process\\.platform(?!\\s*!==\\s*["']linux["'])`;
+    const names = [...source.matchAll(new RegExp(`^const (\\w+) = [^\\n]*${platform}`, "gm"))].map(match => match[1]);
+    const only = new RegExp([
+      `\\bskip\\b[^\\n]*(?:${[platform, ...names.map(name => `\\b${name}\\b`)].join("|")})`,
+      `process\\.platform\\s*!==\\s*["']darwin["']`,
+      `^[^\\n]*process\\.platform\\s*===\\s*["']darwin["']\\s*\\)\\s*test\\(`,
+    ].join("|"));
+    return declaredTests(source).filter(item => only.test(item.block)).map(item => item.title);
+  };
+
+  // 1. Every declared pattern in MAC_TESTS and RELEASE_MAC_PATTERNS exists in its selected file.
+  const macTitles = MAC_TESTS.filter(arg => arg.endsWith(".test.mjs")).flatMap(file =>
+    [...fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8").matchAll(/^\s*test\((["'`])(.+?)\1/gm)].map(match => match[2]));
+  const macNames = MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|");
+  assert.deepEqual(macNames.filter(name => !macTitles.some(title => title.startsWith(name))), []);
+  const releaseSources = RELEASE_MAC_RUNS.flat().filter(arg => arg.endsWith(".test.mjs"))
+    .map(file => fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8"));
+  const releaseTitles = releaseSources.flatMap(macOnlyTitles);
+  assert.deepEqual(RELEASE_MAC_PATTERNS.filter(name => !name.startsWith("AE8 teardown ") && !releaseTitles.some(title => title?.startsWith(name))), []);
+  assert.ok(LINUX_ONLY_TESTS.every(name => releaseSources.some(source => declaredTests(source).some(item => item.title === name))));
+
+  // 2. Every test skipped outside macOS across scripts/*.test.mjs runs in MAC_TESTS or RELEASE_MAC_RUNS.
+  const selected = [MAC_TESTS, ...RELEASE_MAC_RUNS].map(run => ({
+    files: run.filter(arg => arg.endsWith(".test.mjs")),
+    pattern: new RegExp(run.find(arg => arg.startsWith("--test-name-pattern="))?.split("=")[1] ?? ""),
+  }));
+  const missing = (file, source) => macOnlyTitles(source).filter(title =>
+    !selected.some(run => run.files.includes(file) && (run.pattern.source === "(?:)" || (title !== null && run.pattern.test(title)))));
+  const dir = new URL("./", import.meta.url);
+  const found = [];
+  for (const name of fs.readdirSync(dir, { recursive: true }).filter(name => name.endsWith(".test.mjs"))) {
+    const source = fs.readFileSync(new URL(name, dir), "utf8");
+    const file = `scripts/${name}`;
+    assert.deepEqual(missing(file, source), [], `${file}: add these macOS tests to RELEASE_MAC_RUNS in scripts/host-verification.mjs`);
+    if (macOnlyTitles(source).length) found.push(name);
+  }
+  for (const name of ["host-verification-sandbox.test.mjs", "orphan-guard.test.mjs"]) {
+    assert.ok(found.includes(name), `${name}: its macOS tests are no longer detected`);
+  }
+
+  // 3. requireMacTests fails on any skipped, failed, or missing test (except LINUX_ONLY_TESTS).
+  const sources = {
+    "scripts/host-verification-sandbox.test.mjs": `test("SwiftPM builds", () => {});\n]) test("refuses: " + label, () => {});\ntest("${LINUX_ONLY_TESTS[0]}", () => {});\n`,
+  };
+  const read = file => sources[file] ?? "";
+  const names = [...macNames, ...RELEASE_MAC_PATTERNS, "SwiftPM builds", "refuses: a"];
+  const tap = (change = {}) => names.filter(name => change[name] !== null)
+    .map((name, i) => `${change[name] === "not ok" ? "not ok" : "ok"} ${i + 1} - ${name.replaceAll("#", "\\#")}${change[name]?.startsWith("#") ? ` ${change[name]}` : ""}\n`).join("");
+  requireMacTests(tap() + `ok 99 - ${LINUX_ONLY_TESTS[0]} # SKIP Linux required\n`, read, true);
+  for (const name of ["SwiftPM builds", "refuses: a"]) {
+    assert.throws(() => requireMacTests(tap({ [name]: "# SKIP reason" }), read, true), err => err.message.includes(`macOS test skipped: ${name}`), name);
+    assert.throws(() => requireMacTests(tap({ [name]: "not ok" }), read, true), /macOS test failed: /, name);
+    assert.throws(() => requireMacTests(tap({ [name]: null }), read, true), /no passing macOS test for /, name);
+    assert.ok(missingMacTest(names.filter(item => item !== name), read, true), name);
+  }
+  assert.throws(() => requireMacTests(tap() + "    ok 1 - inner # SKIP\n", read, true), /macOS test skipped: inner/);
+  assert.throws(() => requireMacTests(tap() + `not ok 99 - ${LINUX_ONLY_TESTS[0]}\n`, read, true), /macOS test failed: Linux/);
+  assert.equal(missingMacTest(names, read, true), null);
+});

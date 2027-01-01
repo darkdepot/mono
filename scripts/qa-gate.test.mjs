@@ -2385,11 +2385,11 @@ test('MONO-1135 only risky non-release tasks wait before merge; ordinary, releas
     assert.equal(mode(), 'release', risk);
     assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES.release }, risk);
   }
-  // Pack release (pins.release === true) never waits, even with risk: risky and critical.
+  // Recorded risky beats saved pins.release === true (MONO-1485 R1).
   writeJson(pinsFile, { risk: 'risky', critical: 'pack', release: true });
   f.setRisk(f.issue, 'risky', { pins: { file: pinsFile } });
-  assert.equal(mode(), 'release');
-  assert.deepEqual(gate(), { state: 'not-connected', reason: TESTER_LINES.release });
+  assert.equal(mode(), 'gate');
+  assert.equal(gate().state, 'waiting');
 
   // Risky with unreadable or missing pins file still waits.
   fs.writeFileSync(pinsFile, '{ broken');
@@ -2679,7 +2679,7 @@ test('MONO-1480: risk from orchestrator request gates risky tasks without worker
     encoding: 'utf8',
     env: { ...process.env, MONO_HOST: 'cli' },
   });
-  const otherHead = 'c'.repeat(40);
+  const otherHead = 'c'.repeat(40), stdHead = 'd'.repeat(40), relHead = 'e'.repeat(40), missingHead = 'f'.repeat(40);
   const passed = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', f.head, '--pr', '1', '--risk', 'risky');
   assert.equal(passed.status, 0, passed.stderr);
   assert.equal(JSON.parse(passed.stdout).state, 'passed');
@@ -2687,13 +2687,13 @@ test('MONO-1480: risk from orchestrator request gates risky tasks without worker
   const blocked = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'risky');
   assert.notEqual(blocked.status, 0);
   assert.equal(JSON.parse(blocked.stdout).state, 'waiting');
-  const std = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'standard');
+  const std = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', stdHead, '--pr', '1', '--risk', 'standard');
   assert.equal(std.status, 0, std.stderr);
   assert.deepEqual(JSON.parse(std.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
-  const rel = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1', '--risk', 'risky', '--release');
+  const rel = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', relHead, '--pr', '1', '--risk', 'risky', '--release');
   assert.equal(rel.status, 0, rel.stderr);
   assert.deepEqual(JSON.parse(rel.stdout), { state: 'not-connected', reason: TESTER_LINES.release });
-  const missing = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', otherHead, '--pr', '1');
+  const missing = runQa('prepare', '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', missingHead, '--pr', '1');
   assert.equal(missing.status, 0, missing.stderr);
   assert.deepEqual(JSON.parse(missing.stdout), { state: 'not-connected', reason: TESTER_LINES['no-risk'] });
 });

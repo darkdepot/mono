@@ -354,19 +354,67 @@ function reconcileEvidenceSnapshot(evidenceRoot, snapshot = {}) {
   return touched.length ? `evidence changed during host verification: ${touched.join("; ")}` : null;
 }
 
+function hostRunMarkerState(state, rows) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) return "unconfirmed";
+  if (state.group !== null && state.group !== undefined) {
+    return hostGroupState(rows, state.group, {
+      procStart: state.procStart ?? null,
+      procStartEpoch: state.procStartEpoch ?? null,
+    });
+  }
+  if (Number.isSafeInteger(state.ownerPid) && state.ownerPid > 1) {
+    const owner = rows.find(row => row.pid === state.ownerPid && !row.state.startsWith("Z"));
+    if (!owner) return "stopped";
+    if (state.ownerProcStart || Number.isFinite(state.ownerProcStartEpoch)) {
+      return sameLeader(owner, state.ownerProcStart ?? null, state.ownerProcStartEpoch ?? null) ? "live" : "stopped";
+    }
+    return "live";
+  }
+  // Legacy marker written before ownerPid existed, with no spawned group.
+  return state.ownerPid === undefined ? "stopped" : "unconfirmed";
+}
+
+function trySettleDeadHostRunsSync(openMarkers) {
+  let rows;
+  try { rows = processTable({ commands: false }); }
+  catch { return openMarkers; }
+  const stillOpen = [];
+  for (const marker of openMarkers) {
+    let state;
+    try { state = readRunRecord(marker); }
+    catch { stillOpen.push(marker); continue; }
+    if (!state) continue;
+    if (typeof state.collectionId !== "string" || !state.collectionId || hostRunMarkerState(state, rows) !== "stopped") {
+      stillOpen.push(marker);
+      continue;
+    }
+    const evidenceRoot = resolvedLocation(path.dirname(path.dirname(marker)));
+    if (state.evidenceSnapshot) reconcileEvidenceSnapshot(evidenceRoot, state.evidenceSnapshot);
+    removeHostCheckout(evidenceRoot, state.collectionId);
+    fs.rmSync(marker, { force: true });
+  }
+  return stillOpen;
+}
+
 export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
   const marker = hostRunMarker(evidenceRoot, collectionId);
   const root = hostRunRoot(pinsFile);
   return withLockSync(path.join(root, "launch.lock"), () => {
-    const open = hostRunsInProgress(root);
+    const open = trySettleDeadHostRunsSync(hostRunsInProgress(root));
     if (open.length) {
       throw new HostRunBusy(`host verification ${path.basename(open[0], ".running")} is running or unrecovered in this orchestrator root; repeat after it ends`);
     }
     const snapshotRoot = resolvedLocation(evidenceRoot);
     fs.mkdirSync(path.dirname(marker), { recursive: true });
+    const ownerPid = process.pid;
+    const ownerProcStart = processStart(ownerPid);
+    const ownerProcStartEpoch = processStartEpoch(ownerPid);
     const state = {
       collectionId,
       pinsFile,
+      ownerPid,
+      ...(ownerProcStart ? { ownerProcStart } : {}),
+      ...(Number.isFinite(ownerProcStartEpoch) ? { ownerProcStartEpoch } : {}),
       group: null,
       startedAt: new Date().toISOString(),
       headDirectories: [snapshotRoot],
@@ -389,6 +437,12 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
       ? await stopHostGroup(state.group, state.procStart, { procStartEpoch: state.procStartEpoch ?? null })
       : "verification group without a start identity";
     if (failure) throw new Error(`host verification group of ${collectionId} not confirmed stopped: ${failure}`);
+  } else {
+    let disposition = "unconfirmed";
+    try { disposition = hostRunMarkerState(state, processTable({ commands: false })); } catch {}
+    if (disposition !== "stopped") {
+      throw new HostRunBusy(`host verification ${collectionId} is still starting or owner status unconfirmed`);
+    }
   }
   afterStop?.();
   const root = hostRunRoot(pinsFile);
@@ -440,7 +494,7 @@ export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker
 }
 
 const SANDBOX_TEST = "macOS sandbox permits";
-const MAC_PATTERNS = ["cleanup after parent exit", "MONO-585: recipe leaves"];
+const MAC_PATTERNS = ["cleanup after parent exit"];
 export const MAC_TESTS = [
   "--test", "--test-reporter=tap", "--test-concurrency=2",
   `--test-name-pattern=^(${MAC_PATTERNS.join("|")})`,
