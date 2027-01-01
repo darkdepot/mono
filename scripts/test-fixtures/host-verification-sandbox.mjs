@@ -6,16 +6,9 @@ import { verificationMount } from "../decision-storage.mjs";
 import { registerFixtureCatalog } from "./decision-home.mjs";
 
 export async function checkVolumeProbe(root = createHostVerificationTemp()) {
-  const workerTempName = 't';
-  const { spawnWorker } = await import('../orchestrator/launch.mjs');
   const mount = verificationMount(root);
   assert.ok(mount);
   assert.equal(path.dirname(root), path.join(mount, 't'));
-  for (const child of ['', 'j']) {
-    const candidate = path.join(root, child, workerTempName);
-    await assert.rejects(spawnWorker({ root, issue: 'MONO-908', writable_roots: [candidate] }),
-      /overlaps private host verification volumes/);
-  }
   return root;
 }
 

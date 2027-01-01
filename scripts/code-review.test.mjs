@@ -14,7 +14,6 @@ import { runReviewRound, manualReviewInput, prRemarkFindings, parseReviewer, par
 import { processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome, validatePreflight } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
-import { stopAttempt } from './orchestrator/retire.mjs';
 import { ownerWatchdog, processTableAvailable } from './test-fixtures/fixture-processes.mjs';
 const packRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 let catalogBin, originalPath;
@@ -42,8 +41,8 @@ function reviewerFile(t) {
  return { root, issue, file, role: script => ({ command: process.execPath, args: ['-e', script], cwd: root, env: process.env }) };
 }
 
-test('MONO-660 real reviewer stop stamps its emptied group and retire accepts later reuse without a signal', { skip: hostOnly }, async t => {
- const { root, issue, file, role } = reviewerFile(t);
+test('MONO-660 real reviewer stop stamps its emptied group', { skip: hostOnly }, async t => {
+ const { file, role } = reviewerFile(t);
  const invocation = role(`
 const { spawn } = require('node:child_process');
 const worker = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000); process.send("ready")'],
@@ -60,14 +59,6 @@ worker.once('message', () => process.stdout.write(String(worker.pid), () => proc
  assert.ok(reviewer.stoppedEpoch >= Date.parse(reviewer.at));
  assert.equal(reviewer.stoppedAt, new Date(reviewer.stoppedEpoch).toISOString());
  assert.equal(saved.launches, 1);
-
- const kill = t.mock.method(process, 'kill', () => true);
- const procStartEpoch = Math.floor(reviewer.stoppedEpoch / 1000) * 1000 + 3_600_000;
- const foreign = { pid: descendant, group: reviewer.group, state: 'S', procStartEpoch,
-  procStart: new Date(procStartEpoch).toISOString(), command: 'unrelated app' };
- assert.deepEqual(await stopAttempt(root, issue, 1, {}, { readProcessTable: () => [foreign] }),
-  [`reviewer round ${reviewer.pid}`]);
- assert.equal(kill.mock.callCount(), 0);
 });
 
 test('MONO-660 a live or unreadable reviewer group never acquires a stop stamp', { skip: hostOnly }, async t => {

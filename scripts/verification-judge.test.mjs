@@ -18,9 +18,7 @@ import {
 } from "./gate.mjs";
 import { verifiesGreptileFix } from "./late-pr-remarks.mjs";
 import { prRemarkFindings } from "./code-review.mjs";
-import { isCleanCollectedReceipt } from "./orchestrator/collector.mjs";
 import { acceptedReceipt } from "./orchestrator/task-change.mjs";
-import { renderDispatch } from "./orchestrator/dispatch.mjs";
 
 const PACK_ROOT = fixturePack();
 const FIXTURE_IDENTITY = { packVersion: "fixture", sourceCommit: "b".repeat(40), surfaceRevision: 6 };
@@ -200,8 +198,6 @@ async function readAllU10Verdicts(env, receipt, request) {
     gateValidateOk = true;
   } catch { gateValidateOk = false; }
 
-  const collectorOk = await isCleanCollectedReceipt(receipt, request, pins);
-
   env.writeReceipt(receipt);
   const lateFixOk = lateFixReceipt(pins, binding, head) !== null;
 
@@ -212,7 +208,7 @@ async function readAllU10Verdicts(env, receipt, request) {
     taskChangeOk = true;
   } catch { taskChangeOk = false; }
 
-  return { judgeOk, gateValidateOk, collectorOk, lateFixOk, taskChangeOk };
+  return { judgeOk, gateValidateOk, lateFixOk, taskChangeOk };
 }
 
 test("MONO-884 U10: every reader agrees on CI-pinned receipts across source=ci, host, worker, and invalid cases", async t => {
@@ -507,30 +503,6 @@ test("MONO-884 U10: CI-pinned without hostVerification rejects workerVerificatio
   assert.equal(fastReceipt.verification.source, "worker");
   assert.equal(fastReceipt.review.spent, false);
   assert.deepEqual({ command: fastReceipt.verification.command, args: fastReceipt.verification.args }, VERIFY_CMD);
-});
-
-test("MONO-884: dispatch template and worker instructions agree on CI-pinned verification rules", () => {
-  const dispatchTemplate = fs.readFileSync(path.join(PACK_ROOT, "skills/orchestrator/templates/orchestrator-dispatch.md"), "utf8");
-  const stripped = renderDispatch("a\n<!-- ci-verification:start -->\nCI {{ci_verification_check}}\n<!-- ci-verification:end -->\nb", {});
-  assert.equal(stripped, "a\nb");
-  const rendered = renderDispatch("a\n<!-- ci-verification:start -->\nCI {{ci_verification_check}}\n<!-- ci-verification:end -->\nb", {
-    ci_verification: true,
-    ci_verification_check: "validate",
-  });
-  assert.match(rendered, /CI validate/);
-
-  for (const rel of [
-    "references/worker-contract.md",
-    "skills/delivery/SKILL.md",
-    "references/review-admission.md",
-    "skills/orchestrator/templates/orchestrator-dispatch.md",
-  ]) {
-    const text = fs.readFileSync(path.join(PACK_ROOT, rel), "utf8");
-    assert.match(text, /ciVerification/, `${rel} must mention ciVerification`);
-    assert.match(text, /workerVerification/, `${rel} must mention workerVerification`);
-    assert.match(text, /fallback/, `${rel} must describe the CI fallback protocol`);
-  }
-  assert.match(dispatchTemplate, /<!-- ci-verification:start -->[\s\S]*\{\{ci_verification_check\}\}[\s\S]*<!-- ci-verification:end -->/);
 });
 
 test("MONO-884 regression(1): non-CI clean round without workerVerification still freezes new commits so fast path cannot skip review", async t => {
@@ -843,69 +815,4 @@ test('MONO-1209: confirmation follows the merge base and task on the same head',
   admitRound(env.root, 'MONO-884', 1, request);
   await assert.rejects(verifyPreflight({ ...request, collect: true }, null, false, { fixScope: updated }), /stale fix confirmation/);
   assert.equal(fs.existsSync(path.join(env.evidenceRoot, request.head + '.json')), false);
-});
-
-test('MONO-1209: the collector preserves launch pins after conflict resolution and the pinned copy reads the result after main advances', async t => {
-  const { collectorStop, collectorScript } = await import('./orchestrator/collector.mjs');
-  const { recordTaskChange } = await import('./orchestrator/command-state.mjs');
-  const { readLedger } = await import('./review-rounds.mjs');
-  const { lockTreeDead } = await import('./runtime.mjs');
-  const env = afterRecheck(t);
-  const git = (...args) => execFileSync('git', args, { cwd: env.repo, encoding: 'utf8' }).trim();
-  const options = { root: env.root, issue: 'MONO-884', attempt: 1 };
-  const branch = git('branch', '--show-current');
-  git('checkout', '-q', 'review-base');
-  const base = env.commit('edit.txt', 'main');
-  git('checkout', '-q', branch);
-  assert.throws(() => git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'merge', '--no-edit', 'review-base'));
-  assert.equal(git('diff', '--name-only', '--diff-filter=U'), 'edit.txt');
-  const head = env.commit('edit.txt', 'main + fix');
-  const url = 'https://linear.app/example/issue/MONO-884/test#comment-1';
-  recordTaskChange(path.dirname(env.binding.file), url, 'Изменение задачи. ' + url + '\nFix stale edit.');
-  const request = env.request(head);
-  const before = fs.readFileSync(env.binding.file);
-  const pathToReport = path.join(env.root, 'reports', options.issue + '-mono-deliver.json');
-  atomicJson(pathToReport, {
-    ...priorLaunch, issue: options.issue, attempt: 1, stage: 'mono-deliver', kind: 'phase',
-    phase: 'preflight', status: 'parked', sequence: 2, head,
-    capsule: { phase: 'preflight', head, decisions: [], writable_roots: [env.repo] },
-  });
-  const input = path.join(env.scratch, 'confirmed.json');
-  atomicJson(input, request);
-  const current = packLayout().script('orchestrator/collector.mjs');
-  assert.notEqual(current, collectorScript(options));
-  const holder = JSON.parse(execFileSync(process.execPath, [current, 'start', '--root', env.root, '--issue',
-    options.issue, '--attempt', '1', '--confirmed-fix', input], { encoding: 'utf8' }));
-  try {
-    const until = Date.now() + 90_000;
-    const result = () => readLedger(env.root, options.issue, 1).at(-1)?.result;
-    while (!result() && Date.now() < until && !lockTreeDead(holder)) await new Promise(resolve => setTimeout(resolve, 100));
-    assert.equal(result()?.status, 'done', JSON.stringify(result()));
-    assert.match(result().gate, /^gate preflight: pass:/);
-    git('checkout', '-q', 'review-base');
-    env.commit('elsewhere.txt', 'unrelated change after collection');
-    git('checkout', '-q', branch);
-    assert.equal(git('merge-base', 'review-base', head), base);
-    const readback = execFileSync(process.execPath, [packLayout(env.pins.packRoot).script('gate.mjs'),
-      'preflight', '--request', input], { encoding: 'utf8' });
-    assert.match(readback, /^gate preflight: pass:/);
-    const file = (await verifyPreflight(request)).receipt.path;
-    const { receipt } = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.equal(receipt.head, head);
-    assert.equal(receipt.base, base);
-    assert.equal(receipt.packRoot, env.pins.packRoot);
-    assert.deepEqual(fs.readFileSync(env.binding.file), before);
-    assert.equal(receipt.review.fixOf, env.source.runId);
-    assert.equal(receipt.review.taskChanges[0].url, url);
-    assert.notEqual(receipt.review.contractDigest, env.contractDigest);
-    assert.deepEqual(receipt.review.successors, env.source.review.successors);
-    assert.equal(receipt.review.spent, false);
-    assert.equal(fs.readdirSync(path.join(env.evidenceRoot, 'history')).length, 4);
-    assert.ok(await isCleanCollectedReceipt(receipt, request, env.pins));
-  } finally {
-    if (!lockTreeDead(holder)) collectorStop(options, 'SIGTERM', { expect: holder });
-    const until = Date.now() + 15_000;
-    while (!lockTreeDead(holder) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 100));
-    assert.ok(lockTreeDead(holder));
-  }
 });

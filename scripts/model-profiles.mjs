@@ -83,7 +83,7 @@ function entryEngine({ engine, transport, model } = {}) {
 
 // The product's own settings of a worker role as its launch uses them: a pinned transport of another family than the
 // role's default runs that family, and the ordinary Claude worker takes the legacy `worker-claude` fields.
-export function productWorker(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+export function productWorker(config, role, { packRoot, transport = null } = {}) {
   const own = config.models?.roles?.[role] ?? {}, engine = TRANSPORT_ENGINES[transport];
   if (!engine || ['model', 'engine', 'transport'].some(field => own[field] !== undefined)) return own;
   try { if (roleRoute(role, roleScope(config, role, packDefaults(packRoot).models), { packRoot }).engine === engine) return own; } catch { return own; }
@@ -93,7 +93,7 @@ export function productWorker(config, role, { packRoot, transport = config.orche
 
 // Lays one role of the profile over the product's config. `sources` names only the fields the profile decided;
 // every other field keeps the product's own source. Nothing to lay returns the same config object.
-export function withProfile(config, role, { host, packRoot, active = activeProfile(), transport = config.orchestration?.transport }) {
+export function withProfile(config, role, { host, packRoot, active = activeProfile(), transport = null }) {
   if (!takesProfile(role) || !Object.hasOwn(active.roles, role)) return { config, sources: {} };
   const { transport: _transport, ...entry } = active.roles[role];
   const engine = entryEngine(active.roles[role]);
@@ -138,7 +138,7 @@ export function attemptPersonalRoles(role, active = launchProfile()) {
   return used.length ? Object.fromEntries(used.map(name => [name, roles[name]])) : undefined;
 }
 
-// MONO-1246: engines whose subscription limit is spent, as `dispatch.mjs --exhausted` names them, in the order a spare is taken.
+// MONO-1246: engines whose subscription limit is spent, in the order a spare is taken.
 // MONO-1259: `codex@<ISO time>` names the reset too, and after it the engine is free again; the ready commands carry it.
 const SPARE_ORDER = ['claude', 'codex', 'antigravity'];
 export function exhaustedEngines(value, now = Date.now()) {

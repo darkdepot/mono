@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from './test-fixtures/shard.mjs';
-import { canonical } from './runtime.mjs';
+import { claudeLogReader, readWorkerLog } from './legacy-worker-logs.mjs';
 
 function measure(events) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-127-cost-'));
@@ -289,4 +290,91 @@ test('MONO-1168 r1: DISPATCHED lines with merged main or ship green tail never c
     assert.equal(afterMerge.intervals.sources.merge, 'ledger.md:4');
     assert.equal(afterMerge.intervals.dispatch_to_merge.seconds, 1500);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('legacy-worker-logs parses real captured agy-cli stream-json fixture (usage, metadata, reads, command output)', () => {
+  const fixtureLog = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures/agy-stream-json.jsonl');
+  const parsed = readWorkerLog(fixtureLog);
+  assert.equal(parsed.transport.transport, 'agy-cli');
+  assert.deepEqual(parsed.errors, []);
+
+  const measured = parsed.transport.attemptUsage(parsed, 'agy-stream-json.jsonl');
+  assert.equal(measured.status, 'measured');
+  assert.equal(measured.complete, true);
+  assert.equal(measured.turns, 2);
+  assert.equal(measured.counting, 'thread-total');
+  assert.deepEqual(measured.usage, {
+    input_tokens: 28302 + 58065,
+    cached_input_tokens: 58065,
+    cache_write_input_tokens: 0,
+    output_tokens: 792,
+    reasoning_output_tokens: 596,
+    uncached_input_tokens: 28302,
+    non_overlapping_total_tokens: 28302 + 58065 + 792,
+  });
+
+  const metadata = parsed.events.map(({ value }) => parsed.transport.modelMetadata(value, 'agy.jsonl')).filter(Boolean);
+  assert.deepEqual(metadata[0], { model: 'gemini-4-neon', effort: 'high', source: 'agy.jsonl' });
+  assert.deepEqual(metadata[1], { model: 'gemini-4-neon-high', effort: 'high', source: 'agy.jsonl' });
+  assert.deepEqual(
+    parsed.transport.modelMetadata({ event: 'init', conversation_id: 'cid-1', init: { model: 'gemini-4-neon' } }, 'agy.jsonl'),
+    { model: 'gemini-4-neon', effort: 'unavailable: effort is requested, not observed', source: 'agy.jsonl' },
+  );
+
+  const reads = parsed.events.map(({ value }) => parsed.transport.readingInputs(value)).filter(Boolean);
+  assert.deepEqual(reads, [['/tmp/agy-fixture/sample.txt']]);
+  const outputs = parsed.events.map(({ value }) => parsed.transport.commandOutput(value)).filter(Boolean);
+  assert.deepEqual(outputs, ['Command exited with code 0.\n\nCommand output:\nhi-from-shell\r\n']);
+});
+
+test('legacy-worker-logs sums resumed Claude turns, normalizes caches, and keeps missing/interrupted data incomplete', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-claude-log-cost-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'logs'));
+  const log = path.join(root, 'logs/MONO-999-mono-deliver-a1.jsonl');
+  const threadId = '11111111-1111-4111-8111-111111111111';
+  const instance = { type: 'mono.worker-instance', pid: 41, procStart: 'Mon Jan 1 00:00:00 2026' };
+  const init = { type: 'system', subtype: 'init', session_id: threadId, model: 'claude-fixture' };
+  const events = [instance, init];
+  const result = {
+    type: 'result', session_id: threadId, is_error: false,
+    usage: { input_tokens: 10, cache_creation_input_tokens: 3, cache_read_input_tokens: 7, output_tokens: 5 },
+  };
+  const measureLog = values => {
+    fs.writeFileSync(log, values.map(v => JSON.stringify(v)).join('\n') + '\n');
+    return claudeLogReader.attemptUsage(claudeLogReader.readLog(log), 'fixture');
+  };
+
+  const complete = measureLog([...events, result, { ...instance, pid: 42 }, init, result]);
+  assert.equal(complete.status, 'measured');
+  assert.equal(complete.turns, 2);
+  assert.equal(complete.counting, 'per-turn');
+  assert.equal(complete.usage.input_tokens, 40);
+  assert.equal(complete.usage.cached_input_tokens, 14);
+  assert.equal(complete.usage.cache_write_input_tokens, 6);
+  assert.equal(complete.usage.non_overlapping_total_tokens, 50);
+  assert.match(measureLog([]).status, /^unavailable:/);
+  assert.match(measureLog(events).status, /^incomplete:/);
+  assert.match(measureLog([...events, result, { ...instance, pid: 42 }]).status, /^incomplete:/);
+  assert.match(measureLog([...events, { ...instance, pid: 42 }, init, result]).status, /^incomplete:/);
+  assert.match(measureLog([init, { ...result, usage: undefined }]).status, /^unavailable:/);
+
+  const crash = {
+    ...result, subtype: 'error_during_execution', is_error: true,
+    usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+  };
+  const crashed = measureLog([...events, crash]);
+  assert.match(crashed.status, /^incomplete:/);
+  assert.equal(crashed.usage, null);
+  const recovered = measureLog([...events, result, { ...instance, pid: 42 }, init, crash, { ...instance, pid: 43 }, init, result]);
+  assert.match(recovered.status, /^incomplete:/);
+  assert.equal(recovered.complete, false);
+  assert.equal(recovered.usage.input_tokens, 40);
+  assert.match(measureLog([...events, { ...result, subtype: 'error_max_budget_usd', is_error: true }]).status, /^incomplete:/);
+
+  fs.writeFileSync(log, [{ type: 'mono.launch', model_launch: { case: 'claude-cli' } }, ...events, result].map(v => JSON.stringify(v)).join('\n') + '\n');
+  const output = execFileSync(process.execPath, ['scripts/wave-cost.mjs', 'MONO-999', '--root', root], { encoding: 'utf8' });
+  const wave = JSON.parse(output.slice(0, output.lastIndexOf('\nЦена волны')));
+  assert.equal(wave.worker.usage.input_tokens, 20);
+  assert.equal(wave.worker.usage_status, 'measured');
 });

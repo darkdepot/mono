@@ -659,15 +659,12 @@ export function choicePlan(input, values, { unless, packRoot } = {}) {
   return { file: intoChoices ? choicesFile : mainFile, current, before, after };
 }
 
-// The main file supplies the transport and both files supply the role overrides.
-export function workerChoiceWarnings(before, after, { packRoot, beforeTransport, transport }) {
+// Legacy orchestration.transport is inert for visible roles; keep function export without raising transport conflicts.
+export function workerChoiceWarnings(before, after, { packRoot } = {}) {
   const conflicts = ['worker-default', 'worker-complex']
-    .map(role => workerTransportConflict(after, role, { packRoot, transport: transport ?? null }))
+    .map(role => workerTransportConflict(after, role, { packRoot, transport: null }))
     .filter(Boolean);
   if (!conflicts.length) return [];
-  const workerChanged = (beforeTransport ?? null) !== (transport ?? null) ||
-    WORKER_ROLES.some(role => !isDeepStrictEqual(before.models?.roles?.[role], after.models?.roles?.[role]));
-  if (workerChanged) throw new Error(conflicts.join('; '));
   return conflicts.map(conflict => conflict + '. Исполнитель не запустится до исправления настроек.');
 }
 

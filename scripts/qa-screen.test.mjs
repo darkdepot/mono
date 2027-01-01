@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { designArtifactFingerprint } from './design-artifacts.mjs';
 import { acceptedScreenRemarks, remarksFile } from './qa-remarks.mjs';
@@ -333,4 +335,64 @@ test('Paper continues to honor a persisted remark keyed by the original nested d
   const checked = compareScreens(design, input, { head, accepted: acceptedScreenRemarks(root, issue) });
   assert.deepEqual(checked.holding, []);
   assert.deepEqual(checked.accepted, holding);
+});
+
+test('MONO-1309 QA CLI help shows <state>/<point>, screen-accept warns without refusing, and screen-check mentions unmatched accept remarks only', t => {
+  const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1309-cli-')), issue = 'MONO-999';
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cli = (...args) => spawnSync(process.execPath, [path.join(checkout, 'scripts/orchestrator/qa.mjs'), ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_HOST: 'cli' },
+  });
+
+  // Usage/help names <state>/<point> for screen-accept.
+  const help = cli('unknown-command');
+  assert.match(help.stderr, /screen-accept[^\n]*--point <state>\/<point>/);
+
+  // Without any snapshot under root, screen-accept succeeds with a warning on stderr and in JSON.
+  const noSnap = cli('screen-accept', '--root', root, '--issue', 'MONO-998', '--screen', 'Settings', '--point', 'card/padding',
+    '--description', 'Padding differs.', '--decision', 'accept', '--reason', 'Before snapshot.');
+  assert.equal(noSnap.status, 0, noSnap.stderr);
+  assert.match(noSnap.stderr, /нет.*снимк/iu);
+  assert.match(JSON.parse(noSnap.stdout).warning ?? '', /<state>\/<point>/);
+
+  // With an approved snapshot, missing state still saves the record and warns with the matching <state>/<point>.
+  const attemptDir = path.join(root, 'dispatch', `${issue}-a1`), pinsFile = path.join(attemptDir, 'pins.json');
+  fs.mkdirSync(attemptDir, { recursive: true });
+  fs.writeFileSync(pinsFile, JSON.stringify({ screenCheck: true }));
+  const design = screenDesignFixture(path.join(attemptDir, 'snapshot'), issue);
+  const bad = cli('screen-accept', '--root', root, '--issue', issue, '--screen', 'Settings', '--point', 'children/2/props/label',
+    '--description', 'Ожидалось "Save changes". Получено "Save".', '--decision', 'accept', '--reason', 'Forgot state.');
+  assert.equal(bad.status, 0, bad.stderr);
+  assert.match(bad.stderr, /<state>\/<point>/);
+  assert.match(bad.stderr, /default\/children\/2\/props\/label/);
+  assert.equal(JSON.parse(bad.stdout).status, 'принято');
+  assert.match(JSON.parse(bad.stdout).warning ?? '', /default\/children\/2\/props\/label/);
+
+  // update-design entry does not appear in unmatchedAccepted.
+  const upd = cli('screen-accept', '--root', root, '--issue', issue, '--screen', 'Settings', '--point', 'default/screen/layout/padding',
+    '--description', 'Updated mockup.', '--decision', 'update-design', '--reason', 'Mockup updated.', '--link', 'https://example.test/design');
+  assert.equal(upd.status, 0, upd.stderr);
+  assert.equal(JSON.parse(upd.stdout).warning, undefined);
+
+  // Unmatched decision:"accept" remark is reported by screen-check in stdout JSON and stderr, while update-design is silent.
+  const head = 'a'.repeat(40);
+  const itemsFile = path.join(root, 'items.json'), findingsFile = path.join(root, 'findings.json'), shot = path.join(root, 'shot.png');
+  fs.writeFileSync(shot, 'png');
+  fs.writeFileSync(itemsFile, JSON.stringify([{ id: 'L', source: 'design', kind: 'look', artboard: 'settings', mode: 'default', expectation: 'Settings matches.' }]));
+  const itemsRes = cli('screen-items', '--pins', pinsFile, '--head', head, '--items', itemsFile);
+  assert.equal(itemsRes.status, 0, itemsRes.stderr + itemsRes.stdout);
+  const comparison = design.capture(root, head, actual => { actual.children[1].props.label = 'Save'; });
+  fs.writeFileSync(findingsFile, JSON.stringify({
+    items: [{ id: 'L', outcome: 'holds', actual: 'Ожидалось "Save changes". Получено "Save".', evidence: [shot] }],
+    comparison,
+  }));
+  const checked = cli('screen-check', '--pins', pinsFile, '--head', head, '--findings', findingsFile, '--report', 'https://linear.app/x#comment-1');
+  assert.equal(checked.status, 0, checked.stderr);
+  const payload = JSON.parse(checked.stdout);
+  assert.equal(payload.outcome, 'mismatches');
+  assert.deepEqual(payload.unmatchedAccepted.map(row => `${row.screen}/${row.point}`), ['Settings/children/2/props/label']);
+  assert.match(checked.stderr, /Settings\/children\/2\/props\/label/);
+  assert.doesNotMatch(checked.stderr, /screen\/layout\/padding/);
 });

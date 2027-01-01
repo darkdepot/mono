@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { workerTransport, workerLog } from "./worker-transport.mjs";
+import { legacyLogReader, readWorkerLog } from "./legacy-worker-logs.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "./token-usage.mjs";
 import { canonical, packLayout, REVIEW_PRODUCER } from "./runtime.mjs";
 import { folderProduct, monoHome, productFolder } from "./mono-home.mjs";
@@ -251,7 +251,7 @@ function collectWorker(root, logs) {
   const logResults = [];
 
   for (const log of logs) {
-    const parsed = workerLog(log.filename);
+    const parsed = readWorkerLog(log.filename);
     const transport = parsed.transport;
     const measured = transport.attemptUsage(parsed, log.name);
     if (measured.usage) addUsage(total, measured.usage);
@@ -435,7 +435,7 @@ function parseTranscriptUsage(filename, issue) {
   if (!filename) return unavailable("orchestrator session transcript path was not provided");
   const resolved = path.resolve(filename);
   if (!fs.existsSync(resolved)) return unavailable(`orchestrator transcript does not exist: ${resolved}`);
-  const transport = workerTransport("codex-cli");
+  const transport = legacyLogReader("codex-cli");
   return transport.transcriptUsage(transport.readLog(resolved), issue, resolved);
 }
 

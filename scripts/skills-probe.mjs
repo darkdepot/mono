@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { auditRows, parentTurns, completedTrace } from './skills-audit.mjs';
 import { MissingEvidence } from './skills-boundary.mjs';
-import { readJsonLines } from './transports/journal.mjs';
+import { readJsonLines } from './jsonl.mjs';
 
 import { validateReplies, validateClarifications, clarificationQuestion, textReply, isOwnerWindow, checkStageResponse, stageQuestion, progressOnly, asksOnce, inheritedTurn } from './skills-owner.mjs';
 

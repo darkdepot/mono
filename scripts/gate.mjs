@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFile, execFileSync, spawnSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, processStartEpoch, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, redactSecrets, DOCS_ONLY_PATH, isDocsOnlyDiff, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
-import { selectWorkerAttempt } from "./worker-transport.mjs";
+import { selectWorkerAttempt } from "./model-routing.mjs";
 import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
 import { runReviewRound, prRemarkFindings, isOwnerOrCiRemark, ROUND_LIMIT, RECHECK_ROUND } from './code-review.mjs';
@@ -151,22 +151,23 @@ export function startGate(request, { beforeSpawn = false } = {}) {
 export function verifyModelPins(request, base) {
   const pins = request.modelRoutes;
   // Pins built with the choices file say so; older pins keep the main-file rule they were built with.
-  const { config, configDigest, transport } = attemptModelConfig(request.worktree, pins?.base ?? base,
-    { choices: pins?.choices === true, personalRoles: pins?.personalRoles, packRoot: request.packRoot ?? request.skillsRoot });
+  const loadAttemptConfig = (legacyTransport = false) => attemptModelConfig(request.worktree, pins?.base ?? base,
+    { choices: pins?.choices === true, personalRoles: pins?.personalRoles, packRoot: request.packRoot ?? request.skillsRoot, legacyTransport });
+  const { raw, config, configDigest, transport } = loadAttemptConfig(false);
   if (pins) {
     requireThat(git(request.worktree, 'merge-base', base, pins.base) === pins.base, 'model route base is not an ancestor of the review base');
     const reviewer = REVIEW_ROUND_ROLES.every(role => pins.roles?.[role]) || pins.roles?.autoreview;
     requireThat(pins.configDigest === configDigest && reviewer, 'model route config fingerprint mismatch');
     const workerRoles = Object.keys(pins.roles).filter(role => WORKER_ROLES.includes(role));
     if (pins.workerTransport !== undefined) requireThat(workerRoles.length === 1, 'model route worker transport requires one worker role');
-    const verifyAll = legacyPins => {
+    const verifyAll = (legacyPins, { config: activeConfig = config, transport: activeTransport = transport } = {}) => {
       for (const [role, route] of Object.entries(pins.roles)) {
         const options = { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest, legacyPins };
         if (pins.workerTransport !== undefined && workerRoles.includes(role)) {
-          const selected = selectWorkerAttempt(config, role, { packRoot: options.packRoot ?? options.skillsRoot,
-            transport, allowPinnedConflict: true });
+          const selected = selectWorkerAttempt(activeConfig, role, { packRoot: options.packRoot ?? options.skillsRoot,
+            transport: activeTransport, allowPinnedConflict: true });
           requireThat(selected.role === role && selected.transport.transport === pins.workerTransport, 'model route transport mismatch');
-          requireThat(canonical(route) === canonical(resolveWorkerRole(role, config, pins.workerTransport, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
+          requireThat(canonical(route) === canonical(resolveWorkerRole(role, activeConfig, pins.workerTransport, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
           continue;
         }
         const expected = canonical(route);
@@ -174,7 +175,7 @@ export function verifyModelPins(request, base) {
         if (role === 'second-voice') {
           const detail = error => error instanceof Error ? error.message : String(error);
           const checkHost = host => {
-            try { return { matched: expected === canonical(resolveRole(role, config, { ...options, host, pinnedRoute: route })), error: null }; }
+            try { return { matched: expected === canonical(resolveRole(role, activeConfig, { ...options, host, pinnedRoute: route })), error: null }; }
             catch (error) { return { matched: false, error }; }
           };
           const first = checkHost();
@@ -189,14 +190,22 @@ export function verifyModelPins(request, base) {
             throw new Error(`model route fingerprint mismatch: ${role} (host codex: ${detail(second.error)})`, { cause: second.error });
           requireThat(false, `model route fingerprint mismatch: ${role}`);
         }
-        requireThat(expected === canonical(resolveRole(role, config, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
+        requireThat(expected === canonical(resolveRole(role, activeConfig, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
+      }
+    };
+    const verifyWithLegacyPins = cfg => {
+      try {
+        verifyAll(false, cfg);
+      } catch (error) {
+        if (!Object.values(pins.roles).some(route => route?.engine === 'antigravity')) throw error;
+        try { verifyAll(true, cfg); } catch { throw error; }
       }
     };
     try {
-      verifyAll(false);
+      verifyWithLegacyPins({ config, transport });
     } catch (error) {
-      if (!Object.values(pins.roles).some(route => route?.engine === 'antigravity')) throw error;
-      try { verifyAll(true); } catch { throw error; }
+      if (!(pins.workerTransport !== undefined && raw.orchestration?.transport != null)) throw error;
+      try { verifyWithLegacyPins(loadAttemptConfig(true)); } catch { throw error; }
     }
   } else requireThat(config.models === undefined, 'modelRoutes launch pins required for product model overrides');
   requireThat(['tiny', 'standard', 'deep', 'risky'].includes(request.risk) && (!request.critical || request.risk === 'risky'), 'unresolved final risk route');
@@ -513,16 +522,16 @@ const MONO_REPO = "darkdepot/mono";
 const VALIDATION_FILES = [".github/workflows/validate.yml", "scripts/verify.mjs", "scripts/ci-wait-parts.mjs",
   "scripts/host-verification-sandbox.mjs", "scripts/host-verification-sandbox.test.mjs"];
 const SANDBOX_TEST = "macOS sandbox permits";
-const MAC_PATTERNS = ["watcher shares configured clocks", "cleanup after parent exit", "MONO-585: recipe leaves", "MONO-666"];
+const MAC_PATTERNS = ["cleanup after parent exit", "MONO-585: recipe leaves", "MONO-666"];
 export const MAC_TESTS = ["--test", "--test-reporter=tap", "--test-concurrency=2",
   `--test-name-pattern=^(${MAC_PATTERNS.join("|")})`,
-  "scripts/delivery-runtime.test.mjs", "scripts/skills-process.test.mjs", "scripts/qa-gpt-launch.test.mjs"];
+  "scripts/skills-process.test.mjs", "scripts/qa-gpt-launch.test.mjs"];
 // Only the release check runs these, outside sandbox-exec: they start Seatbelt themselves or need the bare host.
 export const RELEASE_MAC_PATTERNS = ["AE8 teardown owned volume", "AE8 teardown gate volume", "MONO-1102: warm macOS APFS volume", "a real node --test file process stops once the shell",
-  "MONO-849: live macOS", "a detached verification child surviving the gate", "Mono review runs CI wait"];
+  "a detached verification child surviving the gate", "Mono review runs CI wait"];
 export const RELEASE_MAC_RUNS = [
   ["--test", "--test-reporter=tap", "--test-concurrency=2",
-    "scripts/host-verification-sandbox.test.mjs", "scripts/orphan-guard.test.mjs", "scripts/watcher-sleep.test.mjs"],
+    "scripts/host-verification-sandbox.test.mjs", "scripts/orphan-guard.test.mjs"],
   ["--test", "--test-reporter=tap", "--test-concurrency=2", `--test-name-pattern=^(${RELEASE_MAC_PATTERNS.slice(-2).join("|")})`,
     "scripts/code-review.test.mjs", "scripts/gate.test.mjs"],
 ];

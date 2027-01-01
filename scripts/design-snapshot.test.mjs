@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
-import { screenCheckPinned } from './orchestrator/dispatch.mjs';
 import { compositionFixture, legacyImages } from './test-fixtures/design-gate.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -109,30 +108,6 @@ for (const expectedProject of ['66666666-6666-6666-6666-666666666666', null])
     assert.throws(() => f.copy(f.source, f.target, expectedProject), /Project/);
     assert.deepEqual(fs.readdirSync(f.target), []);
   }));
-
-// MONO-481/506: dispatch pins screenCheck for a task whose snapshot holds an approved mockup and whose product has a QA
-// recipe (config or registry), unless the recipe says screenCheck: false; absent means on.
-const recipe = { mode: 'web', install: [], start: 'pnpm dev --port $QA_PORT', ready: { command: 'curl -s localhost:$QA_PORT', identity: 'copy id' },
-  data: { source: 'synthetic', description: 'synthetic data' }, forbiddenActions: ['no external sends'] };
-test('screenCheck is pinned by default for a task with a mockup; explicit false or no recipe keeps it off', () => fixture(f => {
-  const design = f.copy();
-  for (const config of [{ qa: recipe }, { qa: { ...recipe, screenCheck: true } }, { projectName: 'Mono' }])
-    assert.equal(screenCheckPinned(config, design), true, 'mockup task without the flag: pinned on');
-  assert.equal(screenCheckPinned({ qa: { ...recipe, screenCheck: false } }, design), false, 'explicit false: off');
-  assert.equal(screenCheckPinned({ projectName: 'Mono', qa: { enabled: false } }, design), false, 'the owner declined QA: off');
-  assert.equal(screenCheckPinned({}, design), false, 'no QA recipe: nobody can run the check, off');
-  for (const config of [{ qa: recipe }, { qa: { ...recipe, screenCheck: true } }]) assert.equal(screenCheckPinned(config, null), false, 'no mockup: no screen check before review');
-}));
-
-// Codex review round 3: host verification runs worker code with host rights and could forge the screen check.
-test('explicit screenCheck with hostVerification refuses dispatch; the default steps aside without an error', () => fixture(f => {
-  const design = f.copy(), host = { orchestration: { delivery: { hostVerification: true } } };
-  for (const snapshot of [design, null])
-    assert.throws(() => screenCheckPinned({ ...host, qa: { ...recipe, screenCheck: true } }, snapshot),
-      /^Error: screenCheck and hostVerification cannot both be on: host verification runs worker code with host rights and could forge the screen check$/);
-  assert.equal(screenCheckPinned({ qa: { ...recipe, screenCheck: true } }, design), true, 'screenCheck alone is pinned');
-  for (const qa of [recipe, { ...recipe, screenCheck: false }]) assert.equal(screenCheckPinned({ ...host, qa }, design), false, 'hostVerification: the default steps aside, no error');
-}));
 
 test('MONO-1480 R3-3: qa.mjs design-snapshot builds direct manifest accepted by screen-items and screen-check and rejects tampered PNG', () => fixture(f => {
   const stateRoot = fs.realpathSync(path.join(f.target, '..'));

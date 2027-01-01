@@ -1,7 +1,7 @@
 # Шаблон задания исполнителю
 
 <!-- generator:start -->
-Генератору: заполни плейсхолдеры по `skills/orchestrator/references/dispatch.md`, не смягчая правила скилла. Передавай точные факты, пути, хэши, критерии проверки и команду `scripts/verify-pack-state.mjs identity`. Для Codex прогони `scripts/orchestrator/spawn.mjs --pins {{spawn_request}}`; для Claude `scripts/runtime.mjs --role worker-claude --worktree {{worktree}} --base {{base}}`. Копируй `modelRoutes` из базового конфига без изменений. При `--preapply` добавь блок «Предприменённые изменения» с ревизией и таблицей путей/sha256.
+Генератору (устаревший фоновый шаблон, оставлен для совместимости до удаления кругов ревью): заполни плейсхолдеры по `skills/orchestrator/references/dispatch.md`, не смягчая правила скилла. Передавай точные факты, пути, хэши, критерии проверки и команду `scripts/verify-pack-state.mjs identity`. Копируй `modelRoutes` из базового конфига без изменений.
 <!-- generator:end -->
 
 ## Задание

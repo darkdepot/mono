@@ -19,7 +19,7 @@ const GIB = 1024 ** 3;
 const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
   ["pack-install", 14], ["delivery-runtime", 14], ["code-review", 14],
   ["deploy", 14], ["agent-launch", 14], ["validate-workflow", 14],
-  ["claude-worker", 14], ["skills", 14], ["fast-review-auto-merge", 14],
+  ["skills", 14], ["fast-review-auto-merge", 14],
   ["workbench-deploy-readiness", 14],
   ["workbench-agent", 14], ["workbench-rollback", 14],
 ]);
@@ -252,15 +252,13 @@ const steps = [
   { id: "skills", weight: [13, 15, 11, 13, 16], shards: 5, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-release.test.mjs", "scripts/skills-live.test.mjs"] },
   { id: "skills-continuation", weight: 2, label: "node --test skills continuation", cmd: "node", cmdArgs: ["--test", "scripts/skills-continuation.test.mjs"] },
   { id: "sim-seats", weight: [10, 7, 10], shards: 3, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
-  { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs", "scripts/qa-workspace.test.mjs"] },
-  { id: "qa-stand", weight: 12, label: "node --test QA stand", cmd: "node", cmdArgs: ["--test", "scripts/qa-stand.test.mjs"] },
+  { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-sleep.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs", "scripts/qa-workspace.test.mjs"] },
   { id: "qa-gpt-launch", weight: [5, 2, 6, 6], shards: 4, label: "node --test QA GPT launch", cmd: "node", cmdArgs: ["--test", "scripts/qa-gpt-launch.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
   { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
   { id: "check-lint-artifacts", weight: 1, label: "node --check scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["--check", "scripts/lint-mono-artifacts.mjs"] },
   { id: "check-validate-workflow", weight: 1, label: "node --check scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["--check", "scripts/validate-workflow.mjs"] },
   { id: "check-verify-pack-state", weight: 1, label: "node --check scripts/verify-pack-state.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify-pack-state.mjs"] },
-  { id: "check-watch-workers", weight: 1, label: "node --check scripts/watch-workers.mjs", cmd: "node", cmdArgs: ["--check", "scripts/watch-workers.mjs"] },
   { id: "check-late-pr-remarks", weight: 1, label: "node --check scripts/late-pr-remarks.mjs", cmd: "node", cmdArgs: ["--check", "scripts/late-pr-remarks.mjs"] },
   { id: "check-cleanup", weight: 1, label: "node --check scripts/cleanup.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup.mjs"] },
   { id: "check-cleanup-sweep", weight: 1, label: "node --check scripts/cleanup-sweep.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup-sweep.mjs"] },
@@ -268,7 +266,7 @@ const steps = [
   { id: "check-verify", weight: 1, label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
   { id: "lint-artifacts", weight: 1, label: "node scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["scripts/lint-mono-artifacts.mjs"] },
   { id: "release-notes", weight: 3, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
-  { id: "pack-release", weight: 8, label: "node --test pack release and CI verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "scripts/wait-round-quiet.test.mjs"] },
+  { id: "pack-release", weight: 8, label: "node --test pack release and CI verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/wait-round-quiet.test.mjs"] },
   { id: "pack-update", weight: 25, label: "node --test background pack update", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs", "scripts/mono-1090.test.mjs"] },
   { id: "pack-releases", weight: 2, label: "node --test side-by-side pack releases", cmd: "node", cmdArgs: ["--test", "scripts/pack-releases.test.mjs", "scripts/pack-machines.test.mjs", "scripts/compact-hint.test.mjs"] },
   { id: "decision-storage", weight: 3, label: "node --test decision storage and pack tree, Mono folder", cmd: "node", cmdArgs: ["--test", "scripts/decision-storage.test.mjs", "scripts/decision-home.test.mjs", "scripts/mono-home.test.mjs"] },
@@ -291,21 +289,12 @@ const steps = [
   { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
   { id: "web-scout-quarantine", weight: 3, label: "node --test web scout quarantine", cmd: "node", cmdArgs: ["--test", "scripts/web-scout-quarantine.test.mjs"] },
   { id: "idea-gates", weight: [16, 14, 18], shards: 3, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/one-consent.test.mjs"] },
-  { id: "watcher-launch", weight: [7, 8, 11, 12, 16], shards: 5, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs", "scripts/prepare-snapshot.test.mjs"] },
-  { id: "orchestrator-control", weight: 1, label: "node --test orchestrator control and project place", cmd: "node", cmdArgs: ["--test", "scripts/control.test.mjs", "scripts/project-place.test.mjs"] },
+  { id: "design-snapshot", weight: 4, label: "node --test design snapshot", cmd: "node", cmdArgs: ["--test", "scripts/design-snapshot.test.mjs"] },
+  { id: "orchestrator-control", weight: 1, label: "node --test project place", cmd: "node", cmdArgs: ["--test", "scripts/project-place.test.mjs"] },
   { id: "capy-chat", weight: 1, label: "node --test Capy Captain chat", cmd: "node", cmdArgs: ["--test", "scripts/capy-chat.test.mjs"] },
-  { id: "orchestrator-stop", weight: 4, label: "node --test watcher crash vs finished turn and stop", cmd: "node", cmdArgs: ["--test", "scripts/watcher-stop.test.mjs"] },
-  { id: "orchestrator-wait", weight: 13, label: "node --test orchestrator waits with deadline", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-wait.test.mjs"] },
-  { id: "watcher-sleep", weight: 2, label: "node --test sleep and battery handling", cmd: "node", cmdArgs: ["--test", "scripts/watcher-sleep.test.mjs"] },
-  { id: "watcher-late-remarks", weight: 9, label: "node --test watcher late merged-PR remarks", cmd: "node", cmdArgs: ["--test", "scripts/watcher-late-remarks.test.mjs"] },
   { id: "cleanup", weight: 1, label: "node --test attempt cleanup", cmd: "node", cmdArgs: ["--test", "scripts/cleanup.test.mjs"] },
   { id: "cleanup-sweep", weight: 1, label: "node --test leftover sweep", cmd: "node", cmdArgs: ["--test", "scripts/cleanup-sweep.test.mjs"] },
-  // Run the installed command scenarios immediately. In the delivery group
-  // Node queued this file behind shorter files even on an otherwise idle host.
-  { id: "orchestrator-commands", weight: [23, 10, 8, 5, 33, 3, 12, 6, 8, 28], shards: 10, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
-  { id: "delivery-runtime", weight: [37, 39, 24, 17, 19, 11, 11, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
-  { id: "claude-worker", weight: [6, 10, 7, 5], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs"] },
-  { id: "agy-worker", weight: 23, label: "node --test Antigravity worker fixtures", cmd: "node", cmdArgs: ["--test", "scripts/agy-worker.test.mjs"] },
+  { id: "delivery-runtime", weight: [37, 39, 24, 17, 19, 11, 11, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/worktree-ownership.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
   { id: "linear-tools", weight: 1, label: "node --test Linear tool registry", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs"] },
   { id: "workbench-deploy-readiness", weight: [7, 9, 22, 19, 10], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
   { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
@@ -377,7 +366,7 @@ const units = steps.flatMap((step) => step.shards === undefined
 // leave one of the three outer queues free there. The plan never depends on the
 // CPU count of the calculating host.
 const PLAN_QUEUES = 3;
-const busy = new Set(["orchestrator-commands-5", "delivery-runtime-2", "delivery-runtime-1", "pack-install-23", "pack-install-24", "pack-install-1", "pack-install-6", "pack-install-4"]);
+const busy = new Set(["delivery-runtime-2", "delivery-runtime-1", "pack-install-23", "pack-install-24", "pack-install-1", "pack-install-6", "pack-install-4"]);
 // Several files run concurrently inside one Node test step. When two runners
 // could both start it immediately, prefer the one launching fewer such groups.
 const nested = new Set(["delivery-runtime", "code-review", "skills", "idea-gates", "settings", "qa"]);

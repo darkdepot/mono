@@ -87,11 +87,11 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   assert.equal(listPlan(run, 6).digest, splits.get(6).digest, "same code and count give the same plan");
   assert.notEqual(splits.get(3).digest, splits.get(4).digest);
   const ci = splits.get(24);
-  const claude = ci.units.filter(unit => unit.step === "claude-worker");
-  assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
-  assert.ok(claude.every(unit => unit.files === 2));
+  const agentLaunch = ci.units.filter(unit => unit.step === "agent-launch");
+  assert.deepEqual(agentLaunch.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
+  assert.ok(agentLaunch.every(unit => unit.files === 2));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
-  const busy = ["orchestrator-commands-5", "delivery-runtime-2", "delivery-runtime-1", "pack-install-23", "pack-install-24", "pack-install-1", "pack-install-6", "pack-install-4"];
+  const busy = ["delivery-runtime-2", "delivery-runtime-1", "pack-install-23", "pack-install-24", "pack-install-1", "pack-install-6", "pack-install-4"];
   for (const machines of [12, 16, 20, 24]) {
     const split = splits.get(machines);
     const heavy = split.units.filter(unit => busy.includes(unit.id));
@@ -104,8 +104,8 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
       assert.doesNotMatch(second.id, /^(?:delivery-runtime|code-review|skills|idea-gates)-\d+$/);
     }
   }
-  for (const [step, count, files] of [["agent-launch", 4, 2], ["orchestrator-commands", 10, 1], ["delivery-runtime", 8, 21], ["code-review", 7, 9],
-    ["skills", 5, 11], ["idea-gates", 3, 8], ["watcher-launch", 5, 5], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1],
+  for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 19], ["code-review", 7, 9],
+    ["skills", 5, 11], ["idea-gates", 3, 8], ["pack-install", 25, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 4, 1],
     ["validate-workflow", 3, 1], ["fast-review-auto-merge", 2, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
@@ -848,15 +848,15 @@ test("local verification scales jobs with performance cores and memory and bound
   const log = path.join(scratch, "invocations.log");
   const nodeBin = path.join(scratch, "bin", "node");
   fs.writeFileSync(nodeBin, fs.readFileSync(nodeBin, "utf8").replace("exit 0", `printf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 0`), { mode: 0o700 });
-  const expectedClaude = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 2);
-  const expectedDelivery = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 21);
+  const expectedAgentLaunch = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 2);
+  const expectedDelivery = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 19);
   const result = run();
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const calls = fs.readFileSync(log, "utf8").trim().split("\n");
-  const claudeCall = calls.find((line) => line.includes("scripts/claude-worker.test.mjs"));
+  const agentLaunchCall = calls.find((line) => line.includes("scripts/agent-launch.test.mjs"));
   const deliveryCall = calls.find((line) => line.includes("scripts/delivery-runtime.test.mjs"));
   const packCall = calls.find((line) => line.includes("scripts/pack-install.test.mjs"));
-  assert.ok(claudeCall?.includes(`--test-concurrency=${expectedClaude}`), claudeCall);
+  assert.ok(agentLaunchCall?.includes(`--test-concurrency=${expectedAgentLaunch}`), agentLaunchCall);
   assert.ok(deliveryCall?.includes(`--test-concurrency=${expectedDelivery}`), deliveryCall);
   assert.ok(packCall && !packCall.includes("--test-concurrency="), packCall);
 });

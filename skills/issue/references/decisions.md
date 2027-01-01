@@ -46,7 +46,7 @@ node '<корень>/scripts/resolve-issue-context.mjs' --owner-principal --sess
   Источник: <KEY> a<N> квитанция <runId> находка <ключ находки>
   Находка: <заголовок> (<файл>)
   ```
-- Для выпуска по постоянному разрешению (`orchestration.releases.permission`, `dispatch.mjs --release true`; мелкие починки входят только при `orchestration.releases.includeSmallFixes: true`, иначе обычный запрос владельцу; ворота `releaseVerification` не меняются):
+- Для выпуска по постоянному разрешению (`orchestration.releases.permission`, прямая видимая сессия, проверка с `--release` через `--verify-owner`; мелкие починки входят только при `orchestration.releases.includeSmallFixes: true`, иначе обычный запрос владельцу; ворота `releaseVerification` не меняются):
   ```text
   Решение оркестратора: выпуск по постоянному разрешению владельца
   Разрешение: <полный URL записи разрешения>

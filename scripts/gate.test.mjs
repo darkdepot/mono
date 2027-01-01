@@ -12,7 +12,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { CI_EVENT_FAST_POLL_MS, MAC_TESTS, LINUX_ONLY_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS, declaredTests, missingMacTest, requireMacTests, evaluateShip, validatePreflight, verifyPreflight, shipGate, latestChecksForHead, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification, greenCiCheckNames, dropGreenCiFindings, readShipSnapshot } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
 import { collectionReceiptFiles, hostRunMarker, settleHostRun } from "./review-rounds.mjs";
-import { verifyReceipt } from "./orchestrator/collector.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
 import { ideaBinding } from './orchestrator/command-state.mjs';
@@ -1265,7 +1264,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         atomicJson(a2, pins);
         assert.equal(sourceReceipts(moved(evidence), a2, { worktree: pins.worktree, branch: pins.branch, risk: pins.risk, critical: null }).length, 1, "the next attempt counts the rounds from before the move");
         const [saved, ...more] = collectionReceiptFiles(moved(evidence), request.collectionId, { ...request.pins, file: moved(pinsFile) });
-        assert.equal(more.length, 0); assert.ok(verifyReceipt(saved, request), "the collector accepts the receipt written before the move");
+        assert.equal(more.length, 0); assert.ok(saved, "the receipt written before the move is found");
       }
       if (fixture.mode === "legacy") {
         const envelope = await collect(request); delete envelope.receipt.pins; delete envelope.receipt.idea; seal(envelope);
@@ -1759,7 +1758,6 @@ test("Mono review runs CI wait, focused macOS tests and model review concurrentl
     "scripts/host-verification-sandbox.mjs", "scripts/host-verification-sandbox.test.mjs"];
   for (const name of validationFiles) write(path.join(repo, name), name === "scripts/verify.mjs"
     ? 'console.log("FULL_VERIFY_RAN");\n' : "trusted\n");
-  write(path.join(repo, "scripts/delivery-runtime.test.mjs"), 'import test from "node:test"; test("watcher shares configured clocks", () => {});\n');
   write(path.join(repo, "scripts/skills-process.test.mjs"), 'import test from "node:test"; test("cleanup after parent exit", () => {}); test("MONO-585: recipe leaves", () => {});\n');
   write(path.join(repo, "scripts/qa-gpt-launch.test.mjs"), 'import test from "node:test"; test("MONO-666", () => {});\n');
   write(path.join(repo, "app.mjs"), "export const v = 0;\n");
@@ -2088,7 +2086,7 @@ test("every test skipped outside macOS runs in the macOS part of the release che
     assert.deepEqual(missing(file, source), [], `${file}: add these macOS tests to RELEASE_MAC_RUNS in scripts/gate.mjs`);
     if (macOnlyTitles(source).length) found.push(name);
   }
-  for (const name of ["code-review", "gate", "host-verification-sandbox", "orphan-guard", "watcher-sleep"])
+  for (const name of ["code-review", "gate", "host-verification-sandbox", "orphan-guard"])
     assert.ok(found.includes(`${name}.test.mjs`), `${name}: its macOS tests are no longer detected`);
   // A new macOS test outside the list fails, whichever way it skips.
   const platform = "process.platform";
@@ -2187,7 +2185,7 @@ test("macOS review fails when the selected files have no matching tests", async 
   try {
     const proof = await runHostVerification({ command: process.execPath, args: [], mono: true, ci: { head } }, repo, head, evidence, id, pins);
     assert.equal(proof.exitCode, 1, proof.tail);
-    assert.match(proof.error, /no passing macOS test for watcher shares configured clocks/);
+    assert.match(proof.error, /no passing macOS test for cleanup after parent exit/);
   } finally {
     settleHostRun(evidence, id, pins);
   }
@@ -2962,7 +2960,6 @@ test('MONO-889 round 1 regression: an urgent bot remark lifts postCleanFreeze wh
 
 test('MONO-977: unified change-size module handles exclusions, linguist-generated, binaries, renames, tests, zero lines, and thresholds', async t => {
   const { measureChangeSize, formatSizeLine, tshirtForLines, isTestPath, exclusionCategory } = await import('./change-size.mjs');
-  const { extractSizeForecast } = await import('./orchestrator/snapshot.mjs');
 
   // T-shirt thresholds inclusive: XS<=50, S<=200, M<=500, L<=800, XL<=1000, >1000 «больше XL».
   assert.deepEqual(
@@ -2985,13 +2982,6 @@ test('MONO-977: unified change-size module handles exclusions, linguist-generate
   assert.equal(exclusionCategory('src/__snapshots__/a.js.snap'), 'snapshot');
   assert.equal(exclusionCategory('src/a.snap'), 'snapshot');
   assert.equal(exclusionCategory('src/schema.generated.ts'), 'generated');
-
-  // Forecast parsing from Issue `Зависимости` (ignores fences and other sections).
-  assert.equal(extractSizeForecast('# Зависимости\n- Размер: M, около 350 строк, тесты около 40%\n'), 'M');
-  assert.equal(extractSizeForecast('# Зависимости\n* **Размер:** XL, неделимая\n'), 'XL');
-  assert.equal(extractSizeForecast('# Зависимости\n```text\nРазмер: L\n```\n'), null);
-  assert.equal(extractSizeForecast('# Коротко\nРазмер: S\n'), null);
-  assert.equal(extractSizeForecast('# Зависимости\n- Причина: доводка\n'), null);
 
   // Real git repo: exclusions, linguist-generated, binary, rename with small edit, fork-to-head when main advances, zero counted lines.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-change-size-'));
@@ -3573,160 +3563,6 @@ test('MONO-1102: host verification runs in parallel with review on non-Mono host
   assert.ok(Math.max(hostStart, revStart) < Math.min(hostEnd, revEnd),
     `host (${hostStart}-${hostEnd}) and review (${revStart}-${revEnd}) must overlap concurrently`);
   assert.match(passResult.reason, /review clean \(round 1 of 1\) and host verification verified on head/);
-});
-
-test('MONO-1424: end-to-end environment retry via real gate.mjs publishRequest and collector cooldown before admission', async t => {
-  const { resolveModelRoutes } = await import('./runtime.mjs');
-  const { sha256File, recordReviewRetry } = await import('./orchestrator/command-state.mjs');
-  const rounds = await import('./review-rounds.mjs');
-  const { collectOnce } = await import('./orchestrator/collector.mjs');
-  assert.equal(typeof rounds.environmentRetryDeadline, 'function', 'environmentRetryDeadline must be exported from review-rounds.mjs');
-  assert.equal(typeof rounds.environmentRetryAt, 'function', 'environmentRetryAt must be exported from review-rounds.mjs');
-
-  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1424-e2e-')));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  registerFixtureCatalog(scratch, { t });
-  const pack = fixturePack();
-  const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'control'), evidence = path.join(scratch, 'evidence'), bin = path.join(scratch, 'bin');
-  for (const dir of [repo, root, evidence, path.join(root, 'reports')]) fs.mkdirSync(dir, { recursive: true });
-  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
-  const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
-  git('init', '-q', '-b', 'main');
-  fs.writeFileSync(path.join(repo, 'app.mjs'), 'export const v = 0;\n');
-  git('add', '.'); git(...author, 'commit', '-q', '-m', 'base');
-  const base = git('rev-parse', 'HEAD');
-  git('switch', '-qc', 'mono/mayak-1424');
-  const commit = text => { fs.appendFileSync(path.join(repo, 'app.mjs'), text); git('add', 'app.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
-  const h1 = commit('export const a = 1;\n');
-
-  const modelRoutes = resolveModelRoutes(repo, base, 'worker-default', { packRoot: pack, skillsRoot: pack });
-  const verification = { command: process.execPath, args: ['-e', 'process.exit(0)'] };
-  const oldPath = process.env.PATH;
-  installReviewClis(bin, { packRoot: pack, failRole: 'network', findings: [], verdict: reviewVerdict() });
-  process.env.PATH = `${bin}:${oldPath}`;
-  t.after(() => { process.env.PATH = oldPath; });
-  const gateScript = path.join(pack, 'scripts/gate.mjs');
-  const workersFile = path.join(root, 'workers.json');
-  const setupIssue = (issue, tip) => {
-    const pinsDir = path.join(root, `dispatch/${issue}-a1`);
-    fs.mkdirSync(path.join(pinsDir, 'snapshot'), { recursive: true });
-    fs.writeFileSync(path.join(pinsDir, `snapshot/issue-${issue}.md`), `# ${issue}\n\nAuto retry.\n`);
-    const pinsFile = path.join(pinsDir, 'pins.json');
-    const pins = {
-      product: 'mayak-fixture', root, worktree: repo, branch: 'mono/mayak-1424', base, baseRef: 'main',
-      packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
-      evidenceRoot: evidence, risk: 'standard', critical: null, modelRoutes, shipRepo: 'owner/mayak',
-      verification, workerWritableRoots: [repo],
-    };
-    atomicJson(pinsFile, pins);
-    const binding = { file: pinsFile, digest: sha256File(pinsFile) };
-    const workers = fs.existsSync(workersFile) ? JSON.parse(fs.readFileSync(workersFile, 'utf8')) : {};
-    workers[issue] = {
-      issue, attempt: 1, stage: 'mono-deliver', worktree: repo, branch: pins.branch,
-      packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
-      workerWritableRoots: [repo], pins: binding, pinsVersion: 0,
-    };
-    atomicJson(workersFile, workers);
-    atomicJson(path.join(root, `reports/${issue}-mono-deliver.json`), {
-      issue, stage: 'mono-deliver', attempt: 1, sequence: 1, phase: 'code', kind: 'phase',
-      head: tip, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
-      phase_result: 'in-progress', capsule: { phase: 'code', head: tip, decisions: [], writable_roots: [repo] },
-    });
-    const roundFile = path.join(root, 'reports', rounds.roundRequestName(issue, 1));
-    const reqFor = (sha, n) => ({
-      product: pins.product, collectionId: `preflight-collect:${sha}:${n}`, root, worktree: repo, head: sha,
-      packRoot: pack, skillsRoot: pack, packVersion: 'fixture', sourceCommit: base, surfaceRevision: 6,
-      baseRef: 'main', evidenceRoot: evidence, verification, risk: 'standard', critical: null,
-      modelRoutes, workerWritableRoots: [repo], pins: binding, collect: false,
-      workerVerification: { head: sha, exitCode: 0 },
-    });
-    const callGate = req => {
-      const file = path.join(scratch, `${issue}-${req.collectionId.replace(/[^a-z0-9]+/gi, '-')}.json`);
-      atomicJson(file, req);
-      return spawnSync(process.execPath, [gateScript, 'preflight', '--request', file], { encoding: 'utf8', env: process.env });
-    };
-    const publishViaGate = req => {
-      const res = callGate(req);
-      assert.equal(res.status, 2, `expected exit 2 publishRequest: ${res.stdout}${res.stderr}`);
-      const parsed = JSON.parse(res.stdout.trim().split('\n').at(-1));
-      assert.ok(parsed.publishRequest, 'gate must return publishRequest');
-      atomicJson(roundFile, { issue, attempt: 1, request: parsed.publishRequest });
-      return parsed.publishRequest;
-    };
-    return { pinsDir, opts: { root, issue, attempt: 1 }, reqFor, callGate, publishViaGate, ledger: () => rounds.readLedger(root, issue, 1) };
-  };
-
-  // 1. Two environment failures -> 3rd publishRequest -> held without ledger entry -> runs at 5m -> clean round 1.
-  const a1 = setupIssue('MAYAK-1424', h1);
-  a1.publishViaGate(a1.reqFor(h1, 1));
-  await collectOnce(a1.opts);
-  assert.match(a1.ledger()[0].result.gate, /^gate preflight: fail: not-reviewed:/);
-  a1.publishViaGate(a1.reqFor(h1, 2));
-  await collectOnce(a1.opts);
-  const res2 = a1.ledger()[1].result;
-  assert.match(res2.gate, /^gate preflight: fail: not-reviewed:.*no round spent, request this head once more/);
-  const t2 = Date.parse(JSON.parse(fs.readFileSync(res2.receipt, 'utf8')).receipt.recordedAt);
-
-  setReview(bin, { failRole: null, findings: [], verdict: reviewVerdict() });
-  a1.publishViaGate(a1.reqFor(h1, 3));
-  const callsBeforeWait = reviewCalls(bin).length;
-  await collectOnce(a1.opts, { now: () => t2 + 4 * 60_000 });
-  assert.equal(a1.ledger().length, 2, 'held request must not create a ledger admission');
-  assert.equal(reviewCalls(bin).length, callsBeforeWait, 'reviewer must not run before cooldown');
-
-  await collectOnce(a1.opts, { now: () => t2 + 5 * 60_000 });
-  assert.equal(a1.ledger().length, 3);
-  assert.match(a1.ledger()[2].result.gate, /^gate preflight: pass: review clean \(round 1 of 1\)/);
-  const cleanReceipt = JSON.parse(fs.readFileSync(a1.ledger()[2].result.receipt, 'utf8')).receipt;
-  assert.deepEqual([cleanReceipt.review.outcome, cleanReceipt.review.spent, cleanReceipt.review.round], ['clean', true, 1]);
-  const confirmed = a1.callGate(a1.reqFor(h1, 3));
-  assert.equal(confirmed.status, 0, confirmed.stdout + confirmed.stderr);
-  assert.match(confirmed.stdout, /^gate preflight: pass: review clean \(round 1 of 1\)/);
-
-  // 2. reviewRetry during cooldown unblocks immediately (nothing in-flight in the ledger).
-  setReview(bin, { failRole: 'network' });
-  const h2 = commit('export const b = 2;\n');
-  const a2 = setupIssue('MAYAK-1425', h2);
-  a2.publishViaGate(a2.reqFor(h2, 1)); await collectOnce(a2.opts);
-  a2.publishViaGate(a2.reqFor(h2, 2)); await collectOnce(a2.opts);
-  const h2T2 = Date.parse(JSON.parse(fs.readFileSync(a2.ledger()[1].result.receipt, 'utf8')).receipt.recordedAt);
-  setReview(bin, { failRole: null, findings: [], verdict: reviewVerdict() });
-  a2.publishViaGate(a2.reqFor(h2, 3));
-  await collectOnce(a2.opts, { now: () => h2T2 + 60_000 });
-  assert.equal(a2.ledger().length, 2, 'held before reviewRetry');
-  recordReviewRetry(a2.pinsDir);
-  await collectOnce(a2.opts, { now: () => Date.now() + 1_000 });
-  assert.equal(a2.ledger().length, 3, 'reviewRetry unblocks cooldown immediately');
-  assert.match(a2.ledger()[2].result.gate, /^gate preflight: pass: review clean \(round 1 of 1\)/);
-
-  // 3. New commit during cooldown replaces the held request and runs immediately without waiting.
-  setReview(bin, { failRole: 'network' });
-  const h3 = commit('export const c = 3;\n');
-  const a3 = setupIssue('MAYAK-1426', h3);
-  a3.publishViaGate(a3.reqFor(h3, 1)); await collectOnce(a3.opts);
-  a3.publishViaGate(a3.reqFor(h3, 2)); await collectOnce(a3.opts);
-  const h3T2 = Date.parse(JSON.parse(fs.readFileSync(a3.ledger()[1].result.receipt, 'utf8')).receipt.recordedAt);
-  a3.publishViaGate(a3.reqFor(h3, 3));
-  await collectOnce(a3.opts, { now: () => h3T2 + 60_000 });
-  assert.equal(a3.ledger().length, 2, 'h3 held before cooldown');
-  setReview(bin, { failRole: null, findings: [], verdict: reviewVerdict() });
-  const h4 = commit('export const d = 4;\n');
-  a3.publishViaGate(a3.reqFor(h4, 1));
-  await collectOnce(a3.opts, { now: () => h3T2 + 61_000 });
-  assert.equal(a3.ledger().length, 3, 'new commit bypasses prior head cooldown immediately');
-  assert.match(a3.ledger()[2].result.gate, /^gate preflight: pass: review clean \(round 1 of 1\)/);
-
-  // 4. Work cause and mixed (environment + review) stay blocked in gate.mjs as in 0.104.0.
-  setReview(bin, { failRole: 'network' });
-  const hMix = commit('export const m = 5;\n');
-  const aMix = setupIssue('MAYAK-1427', hMix);
-  aMix.publishViaGate(aMix.reqFor(hMix, 1)); await collectOnce(aMix.opts);
-  setReview(bin, { failRole: 'malformed' });
-  aMix.publishViaGate(aMix.reqFor(hMix, 2)); await collectOnce(aMix.opts);
-  assert.match(aMix.ledger()[1].result.gate, /^gate preflight: fail: blocked: not-reviewed twice in a row on this head \(review:/);
-  const blockedMix = aMix.callGate(aMix.reqFor(hMix, 3));
-  assert.equal(blockedMix.status, 1);
-  assert.match(blockedMix.stdout, /^gate preflight: fail: blocked: not-reviewed twice in a row on this head \(review:/);
 });
 
 test('MONO-1424: deadline progression, invalid/future timestamps, recordedAt at completion, and wait-round excludes 60m cooldown from 1800s budget', async t => {

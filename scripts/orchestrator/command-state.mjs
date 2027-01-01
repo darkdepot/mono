@@ -1,4 +1,4 @@
-import { configFile as repoConfig, readBaseConfig, settingsFile } from '../settings.mjs';
+import { configFile as repoConfig, configRepo, readBaseConfig, settingsFile } from '../settings.mjs';
 import { greptileModeAtBase } from '../greptile-ship.mjs';
 import fs from "node:fs";
 import { normalizeShipBinding, shipBinding } from "../ship-certificate.mjs";
@@ -7,13 +7,11 @@ import path from "node:path";
 import { currentName, samePath, sameRecord } from "../mono-home.mjs";
 import crypto from "node:crypto";
 import { commentsPath, decisionScratch, protectedInput, workerGrants } from "../decision-storage.mjs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { extractCommentsPayload } from "../linear-tools.mjs";
 import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, syncDir, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES, resolvedLocation } from "../runtime.mjs";
-import { visibleState } from "../worker-transport.mjs";
-import { configParseDeath } from "../transports/codex-linear.mjs";
-import { workerDeaths } from "./worker-deaths.mjs";
+import { visibleState, readLegacyWorkerDeaths, configParseDeath } from "../legacy-workers.mjs";
 import { attemptReportFiles, findShipReportFile, readUniquePhaseReport, requirePredecessors } from "../delivery-state.mjs";
 import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, issueSpentRounds, TASK_CHANGES_LOCK, isValidPendingTaskChangeMeta, isConfirmedTaskChange, isPendingTaskChange, confirmedTaskChangeOf, pendingTaskChangeKey, taskChangeResolutionsFile, readTaskChangeResolutions } from "../review-rounds.mjs";
 import { checkIdea, isDirectIdeaApproval, readSnapshotReferences, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
@@ -631,7 +629,7 @@ export function uncountedAttempts(root, issue) {
 // Only a stated change of approach counts.
 export function uncountedReason(root, issue, used, approach) {
   if (approach?.changed === true) return null;
-  const death = used > 0 ? workerDeaths(root, issue, used).at(-1) : null;
+  const death = used > 0 ? readLegacyWorkerDeaths(root, issue, used).at(-1) : null;
   const { archive } = retireFiles(root, issue, used);
   const names = ["mono-deliver", "phase-ship", "phase-preflight", "phase-code"];
   const parked = [path.join(root, "reports"), path.join(archive, "reports"), path.join(archive, "fallback")]
@@ -807,4 +805,83 @@ export function dropPendingTaskChange(pinsDirectory, pendingChange, options) {
     }
     return true;
   }, options);
+}
+
+export const attemptLockFile = (root, issue) => path.join(root, "locks", `${issue}.lock`);
+
+const GIT_SAFE = ["--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
+const gitEnv = () => ({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "" });
+function gitRevParse(cwd, ...args) {
+  const result = spawnSync("git", [...GIT_SAFE, "-C", cwd, "rev-parse", "--path-format=absolute", ...args], {
+    encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "ignore"], timeout: 5000,
+  });
+  return result.status === 0 ? result.stdout.trimEnd().split("\n") : null;
+}
+function readGitFileLine(file) {
+  const before = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!before?.isFile() || before.nlink !== 1) return null;
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino ||
+        stat.size <= 0 || stat.size > 65536) return null;
+    const bytes = Buffer.alloc(stat.size + 1);
+    if (fs.readSync(fd, bytes) !== stat.size) return null;
+    const value = bytes.subarray(0, stat.size).toString("utf8").replace(/\r?\n$/u, "");
+    return value && !/[\0\r\n]/u.test(value) ? value : null;
+  } finally { fs.closeSync(fd); }
+}
+const pathPresent = file => { try { fs.lstatSync(file); return true; } catch { return false; } };
+export function isRepoWorktree(repo, worktree) {
+  try {
+    repo = path.resolve(repo);
+    worktree = path.resolve(worktree);
+    if (!fs.statSync(repo).isDirectory() || !fs.lstatSync(worktree).isDirectory()) return false;
+    const realRepo = fs.realpathSync(repo), realWorktree = fs.realpathSync(worktree);
+    const repoInfo = gitRevParse(realRepo, "--show-toplevel", "--absolute-git-dir", "--git-common-dir");
+    const wtInfo = gitRevParse(realWorktree, "--show-toplevel", "--absolute-git-dir", "--git-common-dir");
+    if (!repoInfo || repoInfo.length !== 3 || !wtInfo || wtInfo.length !== 3) return false;
+    const [repoTop, repoGitDir, repoCommon] = repoInfo.map(p => fs.realpathSync(p));
+    const [wtTop, wtGitDir, wtCommon] = wtInfo.map(p => fs.realpathSync(p));
+    if (repoTop !== realRepo || wtTop !== realWorktree || wtCommon !== repoCommon) return false;
+    if (realWorktree === realRepo) return wtGitDir === repoGitDir;
+    const dotGit = path.join(realWorktree, ".git");
+    const link = readGitFileLine(dotGit);
+    if (!link?.startsWith("gitdir: ") || link.length <= 8) return false;
+    const adminDir = path.resolve(realWorktree, link.slice(8));
+    if (!fs.lstatSync(adminDir).isDirectory()) return false;
+    const realAdmin = fs.realpathSync(adminDir);
+    const worktreesDir = path.join(repoCommon, "worktrees");
+    if (realAdmin !== wtGitDir || !fs.lstatSync(worktreesDir).isDirectory() || path.dirname(realAdmin) !== worktreesDir) return false;
+    const commonLine = readGitFileLine(path.join(realAdmin, "commondir"));
+    const reverseLine = readGitFileLine(path.join(realAdmin, "gitdir"));
+    if (!commonLine || !reverseLine) return false;
+    const linkedCommon = fs.realpathSync(path.resolve(realAdmin, commonLine));
+    const reverseTarget = path.resolve(realAdmin, reverseLine);
+    return linkedCommon === repoCommon &&
+      path.basename(reverseTarget) === ".git" &&
+      fs.realpathSync(path.dirname(reverseTarget)) === realWorktree &&
+      fs.realpathSync(reverseTarget) === dotGit;
+  } catch { return false; }
+}
+function expectedRepo(entry) {
+  if (typeof entry?.config === "string" && path.isAbsolute(entry.config)) {
+    const repo = configRepo(path.resolve(entry.config));
+    if (repo) return repo;
+  }
+  if (typeof entry?.worktree === "string" && path.isAbsolute(entry.worktree)) {
+    const wt = path.resolve(entry.worktree);
+    if (path.basename(path.dirname(wt)) === ".worktrees") return path.dirname(path.dirname(wt));
+  }
+  return null;
+}
+export function checkStandaloneWorktree(entry) {
+  const repo = expectedRepo(entry);
+  if (!repo || !path.isAbsolute(entry?.worktree ?? "")) return;
+  const worktree = path.resolve(entry.worktree);
+  if (!pathPresent(worktree)) return;
+  if (!isRepoWorktree(repo, worktree)) throw new Error(`${worktree} exists but is not a worktree of ${repo}`);
+  const fallback = path.join(worktree, ".orchestrator");
+  if (pathPresent(fallback) && !fs.lstatSync(fallback).isDirectory()) throw new Error(`${fallback} is not a directory`);
 }

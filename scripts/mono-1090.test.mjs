@@ -17,7 +17,6 @@ import { HOST_ENTRY_VERSION, claudeEntryDir, claudeEntryResolverPath, entryFileD
 import { cleanupSelfOneShotLaunchAgent } from './workbench-agent.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { createOperation, readOperation } from './workbench-operation.mjs';
-import { checkCodexCompatibility, guard } from './orchestrator/launch.mjs';
 import { fixtureGitEnv, fixtureProduct, registryPath } from './fixtures/workbench.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -197,16 +196,6 @@ test('MONO-1090: install runs without global product locks, installer halt, hold
   assert.equal(readJson(path.join(f.claude, 'settings.json')).hooks, undefined, 'no U3 PreToolUse hook injected');
   assert.equal(readOperation(f.root), null, 'operation closed immediately without collecting wait');
 
-  // Astra #1: halt: true ALWAYS wins regardless of any leftover operationId (both start and resume)!
-  assert.throws(() => guard(f.root, false), /остановлено|halt/i, 'explicit owner halt must block start');
-  assert.throws(() => guard(f.root, true), /остановлено|halt/i, 'explicit owner halt must block resume');
-  atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: 'op-stale-installer' });
-  assert.throws(() => guard(f.root, false), /остановлено|halt/i, 'halt: true with operationId must STILL block start');
-  assert.throws(() => guard(f.root, true), /остановлено|halt/i, 'halt: true with operationId must STILL block resume');
-
-  // Verify removed runtime gates always allow:
-  assert.equal(checkCodexCompatibility({ root: f.root, home: f.home }).allowed, true);
-
   // Verify upgrade 1.1.0 -> 1.2.0 also succeeds with live holder & leaves old 1.1.0 cache intact!
   const r2 = await runInst(f.v12.tag, f.v12.sha);
   assert.equal(r2.code, 0, JSON.stringify(r2));
@@ -267,7 +256,6 @@ test('MONO-1090: stale unfinished v0.75.1.progress.json never blocks --check-adm
   assert.equal(oldProg.pauseActive, false);
   // Astra #1: installer MUST NEVER clear control.json.halt even when operationId is present!
   assert.deepEqual(readJson(path.join(f.root, 'control.json')), { state: 'active', halt: true, operationId: 'op-old-0751' }, 'halt: true with operationId must remain untouched across install');
-  assert.throws(() => guard(f.root, false), /halt:/u);
   assert.equal(readOperation(f.root), null);
 
   // 3. When owner halt (NO operationId) is set alongside an unfinished old journal, owner halt is preserved!
@@ -435,8 +423,8 @@ test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right
   ], null, 2), { mode: 0o600 });
 
   // Case A: ZERO long-running watchers running (including a one-shot `watch-workers.mjs --once`, active notes,
-  // registered products, dead watcher.json, and --watcher-config) -> after install STILL zero watchers started!
-  const restartedA = [];
+  // registered products, dead watcher.json, and --watcher-config) -> after install STILL zero watchers touched!
+  const stoppedA = [];
   const resA = await installPack({
     root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
     watcherConfigs: { [notesRoot]: notesCfg, [prodCRoot]: prodCCfg },
@@ -448,19 +436,19 @@ test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right
       command: `node /old/pack/scripts/watch-workers.mjs --once --root ${f.root} --config ${f.config}`,
     }],
     cwdOf: () => f.tmp,
-    restartWatcher: async (folder, opts, exp) => { restartedA.push({ root: opts.root, argv: opts.argv, version: exp.version, folder }); },
+    stopWatcher: async (opts) => { stoppedA.push({ root: opts.root, argv: opts.argv }); },
     checkLogin: false,
   });
   assert.equal(resA.code, 0, JSON.stringify(resA));
-  assert.deepEqual(restartedA, [], 'with only a --once watcher and stopped products, install MUST NOT start any watcher');
+  assert.deepEqual(stoppedA, [], 'with only a --once watcher and stopped products, install MUST NOT stop or start any watcher');
   assert.deepEqual(resA.watchers, []);
 
   // Case B: ONE long-running watcher with custom flags (for mono-agent-workflow) alongside a one-shot --once watcher
-  // for prodC and stopped notes -> ONLY mono-agent-workflow is restarted with its EXACT captured argv!
+  // for prodC and stopped notes -> ONLY mono-agent-workflow is stopped without restarting!
   const liveWatcherPid = 55512;
   const liveWatcherStart = 'LIVE-WATCHER-1';
   atomicJson(path.join(f.root, 'watcher.json'), { pid: liveWatcherPid, procStart: liveWatcherStart, packVersion: '1.1.0' });
-  const restartedB = [];
+  const stoppedB = [];
   const resB = await installPack({
     root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
     watcherConfigs: { [notesRoot]: notesCfg, [prodCRoot]: prodCCfg },
@@ -479,20 +467,15 @@ test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right
       },
     ],
     cwdOf: () => f.tmp,
-    restartWatcher: async (folder, opts, exp) => { restartedB.push({ root: opts.root, config: opts.config, argv: opts.argv, version: exp.version, folder }); },
+    stopWatcher: async (opts) => { stoppedB.push({ root: opts.root, config: opts.config, argv: opts.argv }); },
     checkLogin: false,
   });
   assert.equal(resB.code, 0, JSON.stringify(resB));
-  // This second install also moves the Mono folder, so the same watcher stops and comes back by the new path (MONO-1254).
-  const movedRoot = fs.realpathSync(f.root);
-  assert.deepEqual(restartedB.map(row => row.root), [f.root, movedRoot], 'ONLY the 1 long-running watcher must be restarted (never --once): ' + JSON.stringify(restartedB));
-  assert.deepEqual(restartedB[1].argv, restartedB[0].argv.map(arg => arg === f.root ? movedRoot : arg));
-  assert.equal(restartedB[0].root, f.root);
-  assert.equal(restartedB[0].config, f.config);
-  assert.deepEqual(restartedB[0].argv, ['--root', f.root, '--config', f.config, '--interval-sec', '30', '--stall-sec', '180'],
-    'restarted watcher must preserve the exact argv it had');
-  assert.equal(restartedB[0].version, '1.2.0');
-  assert.equal(fs.existsSync(path.join(restartedB[0].folder, 'scripts/watch-workers.mjs')), true);
+  assert.deepEqual(stoppedB.map(row => row.root), [f.root], 'ONLY the 1 long-running watcher must be stopped (never --once): ' + JSON.stringify(stoppedB));
+  assert.equal(stoppedB[0].root, f.root);
+  assert.equal(stoppedB[0].config, f.config);
+  assert.deepEqual(stoppedB[0].argv, ['--root', f.root, '--config', f.config, '--interval-sec', '30', '--stall-sec', '180']);
+  assert.deepEqual(resB.watchers, [{ root: f.root, config: f.config, argv: stoppedB[0].argv, stopped: true, restarted: false }]);
 });
 
 test('MONO-1090 Install Finding #2: pack-install publishes to ~/.mono/releases/current.json so #735/#737 bind old tasks to 1.1.0 and new tasks to 1.2.0', async t => {

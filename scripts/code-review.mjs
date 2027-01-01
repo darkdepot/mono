@@ -17,7 +17,8 @@ function decodeChildBytes(value) {
 import { namesRemark } from './pr-publications.mjs';
 import { ROUND_LIMIT, RECHECK_ROUND, helperTiming } from './timing.mjs';
 import { dropCodexSession, hostGroupState, stopHostGroup } from './review-rounds.mjs';
-import { agyCli, resolveAgyModel, turnUsage } from './transports/agy-cli.mjs';
+import { resolveAgyModel } from './model-routing.mjs';
+import { agyAttemptUsage, turnUsage } from './legacy-worker-logs.mjs';
 
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
 const knownDangerCase = value => value !== 'unknown' && DANGER_CASES.includes(value) ? value : null;
@@ -493,7 +494,7 @@ function agyResponse(result) {
   requireValue(final?.status === 'SUCCESS', `Antigravity did not complete: ${text(final?.error) ? stderrReason(final.error) : final?.status ?? 'no result'}`);
   // The free-text `response` may carry words around the JSON; only the schema output is the answer.
   requireValue(object(final.structured_output), 'Antigravity structured output missing');
-  const { usage } = agyCli.attemptUsage({ events: events.map((value, index) => ({ value, line: index + 1 })), errors: [] }, 'review');
+  const { usage } = agyAttemptUsage({ events: events.map((value, index) => ({ value, line: index + 1 })), errors: [] }, 'review');
   return { response: final.structured_output, usage, sessionId: final.conversation_id ?? init?.conversation_id ?? null,
     observed: { tools: init?.init?.tools ?? [], mcpServers: [], source: 'CLI init' } };
 }

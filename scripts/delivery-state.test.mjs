@@ -9,16 +9,7 @@ import { createHash } from "node:crypto";
 import { publishPhase, validatePhase } from "./delivery-state.mjs";
 import { admitRound, recordResult } from "./review-rounds.mjs";
 import { atomicJson, currentBootUuid, processInfo, processStart, processStartEpoch, readJson, withLockSync } from "./runtime.mjs";
-import {
-  appendLedgerLine,
-  checkSpawnAvailability,
-  hasActivePreapplyLedger,
-  isLiveRegisteredWorker,
-  preapplyRollbackBody,
-  updateRegistryFiles,
-  workersLockFile,
-} from "./orchestrator/launch.mjs";
-import { finalize as finalizeRetire } from "./orchestrator/retire.mjs";
+import { isLiveRegisteredWorker } from "./legacy-workers.mjs";
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 test('no-write-queue: queued writes and confirmation-request reports are refused; reports never wait', async () => {
@@ -493,7 +484,6 @@ test('MONO-725: repeat Ship publication via fallback .orchestrator without --roo
 });
 
 test('MONO-1084 blocker 1: timezone change keeps live worker alive via UTC procStartEpoch while reused PID and prior boot are dead', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1084-tz-'));
   const savedTz = process.env.TZ;
   try {
     const epoch = processStartEpoch(process.pid);
@@ -514,170 +504,23 @@ test('MONO-1084 blocker 1: timezone change keeps live worker alive via UTC procS
       ...(bootUuid ? { bootUuid } : {}),
     };
     assert.equal(isLiveRegisteredWorker(entry), true, 'TZ shift must not turn a live worker into dead');
-    atomicJson(path.join(root, 'workers.json'), { 'MONO-901': entry });
-    assert.throws(
-      () => checkSpawnAvailability({ root, issue: 'MONO-901' }),
-      /live worker is still running/,
-      'second attempt must be refused after TZ shift while worker is still live',
-    );
 
-    // Same PID with a different UTC procStartEpoch means PID reuse -> dead -> next attempt admitted.
+    // Same PID with a different UTC procStartEpoch means PID reuse -> dead.
     const reused = { ...entry, procStartEpoch: epoch - 60_000 };
     assert.equal(isLiveRegisteredWorker(reused), false);
-    atomicJson(path.join(root, 'workers.json'), { 'MONO-901': reused });
-    assert.equal(checkSpawnAvailability({ root, issue: 'MONO-901' }).used, 1);
 
-    // Same PID and epoch from a different bootUuid -> dead -> next attempt admitted.
+    // Same PID and epoch from a different bootUuid -> dead.
     if (bootUuid) {
       const foreignBoot = bootUuid.toLowerCase() === '00000000-0000-4000-8000-000000000000'
         ? '11111111-1111-4111-8111-111111111111'
         : '00000000-0000-4000-8000-000000000000';
       const priorBoot = { ...entry, bootUuid: foreignBoot };
       assert.equal(isLiveRegisteredWorker(priorBoot), false);
-      atomicJson(path.join(root, 'workers.json'), { 'MONO-901': priorBoot });
-      assert.equal(checkSpawnAvailability({ root, issue: 'MONO-901' }).used, 1);
     }
   } finally {
     if (savedTz === undefined) delete process.env.TZ;
     else process.env.TZ = savedTz;
-    fs.rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('MONO-1084 blocker 3: retire finalize serializes workers.json through workers.lock without losing live worker B', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1084-registry-race-'));
-  try {
-    const epoch = processStartEpoch(process.pid);
-    const procStart = processStart(process.pid);
-    const bootUuid = currentBootUuid();
-    const workersFile = path.join(root, 'workers.json');
-    const lockFile = workersLockFile(root);
-    const liveLock = { pid: process.pid, procStart, procStartEpoch: epoch, bootUuid, lockId: 'concurrent-launcher-b', createdAt: new Date().toISOString() };
-    const workerB = { issue: 'MONO-902', stage: 'mono-deliver', attempt: 1, pid: process.pid, procStart, procStartEpoch: epoch };
-
-    // retire.mjs finalize(): while finalize waits on workers.lock, launcher B adds MONO-902 and releases the lock.
-    const workerA = { issue: 'MONO-901', stage: 'mono-deliver', attempt: 1, pid: 999999, procStart: 'dead-a' };
-    atomicJson(workersFile, { 'MONO-901': workerA });
-    atomicJson(lockFile, liveLock);
-    let injectedB = false;
-    finalizeRetire(
-      { root, issue: 'MONO-901', attempt: 1, mode: 'retry' },
-      { issue: 'MONO-901', attempt: 1, mode: 'retry', moved: [], left: [], stopped: [] },
-      {
-        registryLockOptions: {
-          onWait() {
-            if (!injectedB) {
-              injectedB = true;
-              const cur = readJson(workersFile);
-              cur['MONO-902'] = workerB;
-              atomicJson(workersFile, cur);
-              fs.unlinkSync(lockFile);
-            }
-            return true;
-          },
-        },
-      },
-    );
-    assert.equal(injectedB, true, 'retire finalize must acquire workers.lock before writing workers.json');
-    const afterRetire = readJson(workersFile);
-    assert.equal(afterRetire['MONO-901'], undefined, 'retired attempt A must be removed');
-    assert.deepEqual(afterRetire['MONO-902'], workerB, 'concurrent live worker B must not be lost by retire');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('MONO-1084 blocker 4: crashed workers.lock is reclaimed by pid/bootUuid/procStartEpoch while live holder is awaited', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1084-lock-reclaim-'));
-  try {
-    const lockFile = workersLockFile(root);
-    const realBoot = currentBootUuid();
-    const realEpoch = processStartEpoch(process.pid);
-    const realStart = processStart(process.pid);
-
-    // 1. Dead PID -> reclaimed immediately without ELOCKED.
-    atomicJson(lockFile, { pid: 999999999, bootUuid: realBoot, procStartEpoch: 1700000000000, lockId: 'dead-pid' });
-    assert.equal(updateRegistryFiles(root, holder => holder.pid), process.pid);
-    assert.equal(fs.existsSync(lockFile), false);
-
-    // 2. Reused live PID with different UTC procStartEpoch -> reclaimed immediately.
-    atomicJson(lockFile, { pid: process.pid, bootUuid: realBoot, procStartEpoch: realEpoch - 60_000, lockId: 'reused-pid' });
-    assert.equal(updateRegistryFiles(root, () => 'reclaimed-reused'), 'reclaimed-reused');
-    assert.equal(fs.existsSync(lockFile), false);
-
-    // 3. Prior boot UUID with same live PID & procStartEpoch -> reclaimed immediately.
-    if (realBoot) {
-      const foreignBoot = realBoot.toLowerCase() === '00000000-0000-4000-8000-000000000000'
-        ? '11111111-1111-4111-8111-111111111111'
-        : '00000000-0000-4000-8000-000000000000';
-      atomicJson(lockFile, { pid: process.pid, bootUuid: foreignBoot, procStartEpoch: realEpoch, lockId: 'prior-boot' });
-      assert.equal(updateRegistryFiles(root, () => 'reclaimed-boot'), 'reclaimed-boot');
-      assert.equal(fs.existsSync(lockFile), false);
-    }
-
-    // 4. Corrupt lock file + stale dead .reclaim marker -> both reclaimed cleanly.
-    fs.writeFileSync(lockFile, '{truncated');
-    atomicJson(`${lockFile}.reclaim`, { pid: 999999998, bootUuid: realBoot, procStartEpoch: 1700000000000, lockId: 'dead-reclaim' });
-    assert.equal(updateRegistryFiles(root, () => 'reclaimed-corrupt'), 'reclaimed-corrupt');
-    assert.equal(fs.existsSync(lockFile), false);
-    assert.equal(fs.existsSync(`${lockFile}.reclaim`), false);
-
-    // 5. Live holder (even with mismatched local procStart from TZ shift) is NOT stolen and is awaited until released.
-    const liveHolder = {
-      pid: process.pid, bootUuid: realBoot, procStart: 'Mon Jan  1 00:00:00 1970',
-      procStartEpoch: realEpoch, lockId: 'live-holder-stays', createdAt: new Date().toISOString(),
-    };
-    atomicJson(lockFile, liveHolder);
-    assert.throws(
-      () => updateRegistryFiles(root, () => 'should-not-run', { waitMs: 0 }),
-      error => error.code === 'ELOCKED',
-      'a live holder lock must never be stolen',
-    );
-    assert.equal(readJson(lockFile).lockId, 'live-holder-stays', 'live lock remains intact after timeout');
-
-    let waits = 0;
-    const waited = updateRegistryFiles(root, holder => {
-      assert.equal(holder.pid, process.pid);
-      assert.equal(holder.bootUuid, realBoot);
-      return 'acquired-after-release';
-    }, {
-      onWait({ attempt }) {
-        waits = attempt;
-        if (attempt === 2) fs.unlinkSync(lockFile);
-        return true;
-      },
-    });
-    assert.equal(waited, 'acquired-after-release');
-    assert.equal(waits, 2, 'must wait for live holder without stealing, then acquire immediately on release');
-    assert.equal(fs.existsSync(lockFile), false);
-    assert.ok(realStart !== null || realEpoch !== null);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('MONO-1084 blocker 5: append-only PREAPPLY rollback preserves concurrent DISPATCHED lines and invalidates active PREAPPLY', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1084-ledger-append-'));
-  try {
-    const ledger = path.join(root, 'ledger.md');
-    const preapplyA = 'PREAPPLY MONO-901 1111111111111111111111111111111111111111 per mandate https://linear.app/x/issue/MONO-901#comment-1';
-    const dispatchedB = 'DISPATCHED MONO-902 a1: /tmp/dispatch.md; pins deadbeef; profile full; snapshot extracts';
-
-    appendLedgerLine(ledger, preapplyA);
-    assert.equal(hasActivePreapplyLedger(ledger, preapplyA), true);
-
-    // Concurrent worker B appends its DISPATCHED line before A rolls back.
-    appendLedgerLine(ledger, dispatchedB);
-    const beforeRollback = fs.readFileSync(ledger, 'utf8');
-
-    // A rolls back by appending PREAPPLY_ROLLBACK, never rewriting ledger.md.
-    appendLedgerLine(ledger, preapplyRollbackBody(preapplyA));
-    const afterRollback = fs.readFileSync(ledger, 'utf8');
-    assert.ok(afterRollback.startsWith(beforeRollback), 'rollback must strictly append to ledger.md without rewriting');
-    assert.ok(afterRollback.includes(dispatchedB), 'concurrent B DISPATCHED line must remain intact');
-    assert.equal(hasActivePreapplyLedger(ledger, preapplyA), false, 'rolled-back PREAPPLY must no longer be active');
-
-    // A later successful retry appends a fresh PREAPPLY line and re-activates it while preserving history.
-    appendLedgerLine(ledger, preapplyA);
-    assert.equal(hasActivePreapplyLedger(ledger, preapplyA), true);
-    assert.ok(fs.readFileSync(ledger, 'utf8').includes(dispatchedB));
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('MONO-1119: atomicJson durable:false skips fsync; withLockSync fsyncs once across retries', async t => {
@@ -885,19 +728,16 @@ test('MONO-1168: delivery-state --help lists qa-status', () => {
   assert.match(res.stdout, /\bqa-status\b/);
 });
 
-test('MONO-1425: confirmedShip, retiredShip, watcher and history handle identical/deprecated/mixed-format ship copies', async () => {
+test('MONO-1425: confirmedShip, retiredShip and history handle identical/deprecated/mixed-format ship copies', async () => {
   const { attemptReportFiles, captureCriteria, requirePredecessors } = await import('./delivery-state.mjs');
   const { confirmedShip, retiredShip, retireFiles } = await import('./orchestrator/command-state.mjs');
-  const { recordWorkerDeath } = await import('./orchestrator/worker-deaths.mjs');
   const { shipReportFromPr } = await import('./ship-certificate.mjs');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1425-ship-copies-'));
   const reports = path.join(root, 'reports'), worktree = path.join(root, 'worktree'), fallback = path.join(worktree, '.orchestrator');
   const issue = 'MAYAK-12', head = 'a'.repeat(40), fp = 'f'.repeat(64), id = { packVersion: 'test', sourceCommit: 'c'.repeat(40), surfaceRevision: 6 };
   const reportFile = path.join(reports, `${issue}-mono-deliver.json`), fallbackFile = path.join(fallback, `${issue}-mono-deliver.json`);
   const rShip = path.join(reports, `${issue}-phase-ship.json`), fShip = path.join(fallback, `${issue}-phase-ship.json`);
-  const watcher = path.resolve('scripts/watch-workers.mjs');
   const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
-  const scan = () => spawnSync(process.execPath, [watcher, '--root', root, '--once'], { encoding: 'utf8' });
   try {
     fs.mkdirSync(fallback, { recursive: true });
     const issueFile = path.join(root, 'issue.md');
@@ -921,7 +761,7 @@ test('MONO-1425: confirmedShip, retiredShip, watcher and history handle identica
     const entry = mkEntry(1, { type: 'error', message: 'progress ended' });
     write(path.join(root, 'workers.json'), { [issue]: entry });
 
-    // Identical copy (reversed keys + deprecated checkpoint) passes confirmedShip, requirePredecessors, publishPhase+history, watcher, worker-deaths, retiredShip.
+    // Identical copy (reversed keys + deprecated checkpoint) passes confirmedShip, requirePredecessors, publishPhase+history, retiredShip.
     const withDeprecated = { ...Object.fromEntries(Object.entries(shipReport).reverse()), checkpoint: { step: 'old' } };
     write(fallbackFile, withDeprecated);
     assert.deepEqual([confirmedShip(root, entry).report.head, 'checkpoint' in confirmedShip(root, entry).report], [head, false]);
@@ -930,16 +770,6 @@ test('MONO-1425: confirmedShip, retiredShip, watcher and history handle identica
     write(path.join(reports, `${issue}-phase-ship-a1-s2.json`), withDeprecated);
     const fromHistory = publishPhase(shipDelta, reportFile, root);
     assert.deepEqual([fromHistory.phase, 'checkpoint' in fromHistory], ['ship', false]);
-    write(fallbackFile, withDeprecated);
-    const scanOk = scan();
-    assert.equal(scanOk.status, 0, scanOk.stderr);
-    assert.doesNotMatch(scanOk.stderr, /phase report in both locations/);
-    assert.equal(scanOk.stdout.split('\n').filter(line => line.includes('EVENT:phase ')).length, 1);
-    assert.equal(fs.existsSync(path.join(root, 'dispatch', `${issue}-a1`, 'green-ship.json')), true);
-    assert.equal(recordWorkerDeath(root, { ...entry, pid: 101, procStart: 'p1' }, 1000).repeat, 1);
-    write(fallbackFile, { ...withDeprecated, checkpoint: { step: 'changed' } });
-    const d2 = recordWorkerDeath(root, { ...entry, pid: 102, procStart: 'p2' }, 62_000);
-    assert.deepEqual([d2.repeat, d2.retryAt], [2, null]);
 
     const rf = retireFiles(root, issue, 1), aRep = path.join(rf.archive, 'reports'), aFb = path.join(rf.archive, 'fallback');
     write(path.join(aRep, `${issue}-mono-deliver.json`), shipReport); write(path.join(aFb, `${issue}-mono-deliver.json`), withDeprecated);
@@ -951,22 +781,10 @@ test('MONO-1425: confirmedShip, retiredShip, watcher and history handle identica
     const legacyGreen = { ...shipReport, sequence: 1, publishedAt: tNew };
     const parked = { ...shipReport, sequence: 3, status: 'parked', phase_result: 'blocked', reason: 'blocked', text: 'остановлено', publishedAt: tOld };
     for (const dir of [reports, fallback, aRep, aFb]) write(path.join(dir, `${issue}-phase-ship.json`), legacyGreen);
-    write(reportFile, parked); fs.rmSync(fallbackFile);
+    write(reportFile, parked); fs.rmSync(fallbackFile, { force: true });
     write(path.join(aRep, `${issue}-mono-deliver.json`), parked); fs.rmSync(path.join(aFb, `${issue}-mono-deliver.json`));
     assert.throws(() => confirmedShip(root, entry), /is not green for this attempt/);
     assert.throws(() => retiredShip(root, issue, 1), /is not green for this attempt/);
-    const parkedScan = scan();
-    assert.match(parkedScan.stdout, /EVENT:parked /); assert.doesNotMatch(parkedScan.stdout, /EVENT:green /);
-    // Opposite layout: mono-deliver green(seq 2) + phase-ship parked(seq 3) must also deliver EVENT:parked.
-    write(reportFile, { ...shipReport, sequence: 2, publishedAt: tNew });
-    write(rShip, { ...parked, sequence: 3, publishedAt: tOld }); fs.rmSync(fShip);
-    const parkedLegacyScan = scan();
-    assert.match(parkedLegacyScan.stdout, /EVENT:parked /); assert.doesNotMatch(parkedLegacyScan.stdout, /EVENT:green /);
-    write(path.join(reports, `${issue}-phase-code.json`), codeReport);
-    write(rShip, { ...shipReport, sequence: 2, publishedAt: tOld });
-    write(reportFile, { ...parked, sequence: 1, publishedAt: tNew });
-    const greenScan = scan();
-    assert.match(greenScan.stdout, /EVENT:green /); assert.doesNotMatch(greenScan.stdout, /EVENT:parked /);
     const noKind = { ...parked }, noAttempt = { ...parked }; delete noKind.kind; delete noAttempt.attempt;
     for (const bad of [noKind, {}, noAttempt, { ...parked, attempt: 0 }, { ...parked, sequence: 0 }]) {
       write(rShip, legacyGreen); write(reportFile, bad); assert.throws(() => confirmedShip(root, entry), /invalid phase identity/);
@@ -975,22 +793,16 @@ test('MONO-1425: confirmedShip, retiredShip, watcher and history handle identica
     write(rShip, legacyGreen); fs.rmSync(reportFile);
     assert.deepEqual(attemptReportFiles([reports, fallback], issue, 'ship', 2), []);
 
-    // Same-sequence cross-format conflict, real dual-location conflict (no EVENT:green), a2+stale-a1 alignment, and absent report.
+    // Same-sequence cross-format conflict, real dual-location conflict, and absent report.
     write(reportFile, { ...parked, sequence: 1 }); assert.throws(() => confirmedShip(root, entry), /differs between locations/);
     for (const file of [rShip, path.join(aRep, `${issue}-phase-ship.json`), path.join(aFb, `${issue}-phase-ship.json`), path.join(reports, `${issue}-phase-code.json`)]) fs.rmSync(file, { force: true });
     write(reportFile, shipReport); write(fallbackFile, { ...shipReport, text: 'другой отчёт' });
     assert.throws(() => confirmedShip(root, entry), /differs between locations/);
-    const conflictScan = scan();
-    assert.match(conflictScan.stderr, /phase report in both locations/); assert.doesNotMatch(conflictScan.stdout, /EVENT:green /);
     write(path.join(aRep, `${issue}-mono-deliver.json`), shipReport); write(path.join(aFb, `${issue}-mono-deliver.json`), { ...shipReport, text: 'другой отчёт' });
     assert.throws(() => retiredShip(root, issue, 1), /differs between locations/);
 
     const entry2 = mkEntry(2, { type: 'thread.started', thread_id: 't2' });
     write(path.join(root, 'workers.json'), { [issue]: entry2 });
-    write(reportFile, { ...shipReport, attempt: 2 }); write(fallbackFile, shipReport);
-    const a2Scan = scan();
-    assert.doesNotMatch(a2Scan.stderr, /phase report in both locations/); assert.match(a2Scan.stdout, /EVENT:green /);
-    assert.equal(fs.existsSync(path.join(root, 'dispatch', `${issue}-a2`, 'green-ship.json')), true);
     fs.rmSync(reportFile); fs.rmSync(fallbackFile);
     assert.throws(() => confirmedShip(root, entry2), /absent/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }

@@ -5,12 +5,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { atomicJson, findMonoStateRoot, isMain, runtimePackRoot, withLock } from "./runtime.mjs";
+import { atomicJson, findMonoStateRoot, isMain, isOwnedCanonicalDir, runtimePackRoot, withLock } from "./runtime.mjs";
 import { currentName } from "./mono-home.mjs";
 import { checkBusy, checkTreeClean, classifyIgnored, cleanAttempt, deleteKnownFolder, listWorktrees, measureTree, readBusySnapshot,
   readPlainJson, removeTempDir, removeWorktree, runGit, safeTrimTarget } from "./cleanup.mjs";
 import { retireFiles } from "./orchestrator/command-state.mjs";
-import { isOwnedCanonicalDir } from "./orchestrator/launch.mjs";
 import { bindingsDirPath, listStagedReleases, readCurrentRelease, withPointerLock } from "./pack-releases.mjs";
 import { cleanQaWorkspace, finishedWorkspaceIds, WORKSPACE_FILE_RE } from "./qa-workspace.mjs";
 import { dropCodexSessions, reviewSessionsDirectory } from "./review-rounds.mjs";

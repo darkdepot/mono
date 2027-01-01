@@ -1,5 +1,5 @@
 import './test-fixtures/orphan-guard.mjs';
-import { fixturePack, registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
+import './test-fixtures/decision-home.mjs';
 // MONO-548: models by name or alias, the choices file in routes and pins, availability before launch, no pair records.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,16 +8,15 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { resolveModelRoutes, resolveWorkerRole, attemptModelConfig, digest, packLayout, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE, WORKER_ROLES, REVIEW_ROUND_ROLES } from './runtime.mjs';
+import { resolveModelRoutes, resolveWorkerRole, attemptModelConfig, digest, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE, WORKER_ROLES, REVIEW_ROUND_ROLES } from './runtime.mjs';
 import { verifyModelPins } from './gate.mjs';
 import { resolveReviewRoles, roleInvocation, roleFailureCause, ENVIRONMENT_CAUSES } from './code-review.mjs';
 import { uncountedReason } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
 import { activeProfile, attemptPersonalRoles, takesProfile } from './model-profiles.mjs';
-import { resolveWorkerPins, withLiveProfile } from './orchestrator/launch.mjs';
+import { selectWorkerAttempt, sessionModel } from './model-routing.mjs';
 import { agentRoute, launchView, prepareAgentLaunch } from './agent-launch.mjs';
 import { ROLE_LABELS, settingsView } from './settings-show.mjs';
-import { spawnAgentParams, workerTransport } from './worker-transport.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -158,6 +157,29 @@ function liveProfile(t, root) {
     : fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify({ active: 'a', previous: null, profiles: { a: { roles: {} }, ...value } }));
 }
 // A new attempt: one read of the profile, then the transport and the pins from its record.
+function resolveWorkerPins(req) {
+  const saved = req.modelRoutes;
+  const personalRoles = saved ? saved.personalRoles : attemptPersonalRoles(req.role ?? 'worker-default', req.personalProfile);
+  const { config, ...modelOptions } = attemptModelConfig(req.worktree, req.base, { choices: saved ? Boolean(saved.choices) : true, personalRoles, packRoot: req.packRoot });
+  const attempt = selectWorkerAttempt(config, req.role, { ...modelOptions, packRoot: req.packRoot });
+  const resolved = resolveModelRoutes(req.worktree, req.base, attempt.role, {
+    packRoot: req.packRoot, choices: saved ? Boolean(saved.choices) : true, personalRoles,
+    workerTransport: attempt.transport.transport, ...(saved ? { pinnedRoles: saved.roles } : {}),
+  });
+  for (const [role, route] of Object.entries(resolved.roles)) {
+    const policyRole = role === 'worker-claude' ? 'worker-default' : role;
+    const mismatch = !saved && Object.hasOwn(personalRoles ?? {}, policyRole) && modelMismatch(policyRole, route);
+    if (mismatch) throw new Error(mismatch);
+  }
+  if (saved) {
+    for (const [role, route] of Object.entries(saved.roles)) {
+      if (resolved.roles[role]?.fingerprint !== route?.fingerprint) throw new Error(`model route fingerprint mismatch: ${role}`);
+    }
+    return saved;
+  }
+  return resolved;
+}
+const withLiveProfile = req => ({ ...req, personalProfile: activeProfile() });
 const newAttempt = (repo, base, packRoot, role) => resolveWorkerPins(withLiveProfile({ worktree: repo, base, packRoot, role }));
 
 test('MONO-822: an attempt keeps the profile it started with, whatever happens to the profile file', t => {
@@ -193,9 +215,9 @@ test('MONO-822: an attempt keeps the profile it started with, whatever happens t
   assert.throws(() => verify(p.repo, stripped, own, base), /fingerprint mismatch/, 'the record itself is what the check answers to');
 });
 
-test('MONO-822: a profile that names the worker family outranks the product transport, effort alone does not', t => {
+test('MONO-822: a profile that names the worker family outranks the product role, effort alone does not', t => {
   const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
-  const base = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'codex-cli' }, models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });
+  const base = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });
   const worker = entry => { live({ a: { roles: { 'worker-default': entry } } }); const pins = newAttempt(p.repo, base, own);
     live(null); assert.doesNotThrow(() => verify(p.repo, pins, own, base)); return [pins.workerTransport, Object.values(pins.roles)[0].model, Object.values(pins.roles)[0].effort]; };
   const gpt = defaults.models.roles['worker-default'].gpt;
@@ -213,7 +235,7 @@ test('MONO-822: a profile that names the worker family outranks the product tran
   }
   // An engine without a model is that family's standard model, not the product's legacy one.
   assert.deepEqual(worker({ engine: 'claude' }).slice(0, 2), ['claude-cli', defaults.models.roles['worker-default'].claude.model]);
-  const onClaude = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'claude-cli' }, models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });
+  const onClaude = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { engine: 'claude', model: 'claude-fixture-product' } } } } });
   live({ a: { roles: { 'worker-default': { effort: 'low' } } } });
   const { model, effort } = newAttempt(p.repo, onClaude, own).roles['worker-claude'];
   assert.deepEqual([model, effort], ['claude-fixture-product', 'low']);
@@ -221,8 +243,8 @@ test('MONO-822: a profile that names the worker family outranks the product tran
 
 test('MONO-822: the old role names follow the profile family, and the complex worker stays complex', t => {
   const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
-  const onCodex = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'codex-cli' } } });
-  const onClaude = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'claude-cli' } } });
+  const onCodex = p.commit({ [CONFIG_FILE]: {} });
+  const onClaude = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: 'claude-latest' } } } } });
   const started = (base, role) => { const pins = newAttempt(p.repo, base, own, role); assert.doesNotThrow(() => verify(p.repo, pins, own, base)); return [pins.workerTransport, Object.keys(pins.roles)[0]]; };
   live({ a: { roles: { 'worker-default': { model: 'claude-latest' }, 'worker-complex': { model: 'claude-latest' } } } });
   assert.deepEqual(started(onCodex, 'worker-default'), ['claude-cli', 'worker-claude']);
@@ -235,7 +257,7 @@ test('MONO-822: the old role names follow the profile family, and the complex wo
 
 test('MONO-822: the attempt, the command answer and settings-show name one worker model', async t => {
   const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
-  const legacy = { orchestration: { transport: 'claude-cli' }, models: { roles: { 'worker-claude': { model: 'sonnet', effort: 'low' } } } };
+  const onClaude = { models: { roles: { 'worker-default': { engine: 'claude', model: 'sonnet', effort: 'low' }, 'worker-complex': { engine: 'claude' } } } };
   const worker = entry => ({ 'worker-default': entry });
   const same = async (config, roles, expected, role = 'worker-default') => {
     const base = p.commit({ [CONFIG_FILE]: config, [CHOICES_FILE]: { orchestration: { transport: 'agy-cli' } } });
@@ -249,20 +271,60 @@ test('MONO-822: the attempt, the command answer and settings-show name one worke
     return shown;
   };
   const { claude, gpt } = defaults.models.roles['worker-default'];
-  // The same family keeps the effort the product's worker really has, the legacy Claude role included.
-  await same(legacy, worker({ model: 'claude-latest' }), [claude.model, 'low']);
-  await same(legacy, worker({ engine: 'claude' }), [claude.model, 'low']);
-  const shown = await same(legacy, worker({ effort: 'max' }), ['sonnet', 'max']);
+  await same(onClaude, worker({ model: 'claude-latest' }), [claude.model, 'low']);
+  await same(onClaude, worker({ engine: 'claude' }), [claude.model, 'low']);
+  const shown = await same(onClaude, worker({ effort: 'max' }), ['sonnet', 'max']);
   assert.deepEqual([shown.family.source, shown.model.source, shown.effort.source], ['product', 'product', 'profile']);
-  await same(legacy, worker({ model: 'gpt-latest' }), [gpt.model, gpt.effort]);
-  await same(legacy, { scout: { effort: 'low' } }, ['sonnet', 'low']);
+  await same(onClaude, worker({ model: 'gpt-latest' }), [gpt.model, gpt.effort]);
+  await same(onClaude, { scout: { effort: 'low' } }, ['sonnet', 'low']);
   const complex = defaults.models.roles['worker-complex'].claude;
-  await same(legacy, { 'worker-complex': { effort: 'low' } }, [complex.model, 'low'], 'worker-complex');
+  await same(onClaude, { 'worker-complex': { effort: 'low' } }, [complex.model, 'low'], 'worker-complex');
   await same({}, worker({ effort: 'low' }), [gpt.model, 'low']);
   const family = async (config, effort) => (await same(config, {}, [gpt.model, effort])).family.source;
   assert.equal(await family({}, gpt.effort), 'pack');
   assert.equal(await family({ models: { roles: worker({ effort: 'low' }) } }, 'low'), 'pack');
-  assert.equal(await family({ orchestration: { transport: 'codex-cli' }, models: { roles: worker({ effort: 'low' }) } }, 'low'), 'product');
+  assert.equal(await family({ orchestration: { transport: 'codex-cli' }, models: { roles: worker({ effort: 'low' }) } }, 'low'), 'pack');
+});
+
+test('MONO-1484: legacy orchestration.transport is inert for visible worker routing and display while legacy pins still verify', async t => {
+  const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
+  const runCli = (script, ...args) => spawnSync(process.execPath, [path.join(OWN, 'scripts', script), ...args],
+    { cwd: p.repo, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  const snapshot = async (config, profileRoles = null) => {
+    const base = p.commit({ [CONFIG_FILE]: { projectName: 'Fixture', ...config } });
+    live(profileRoles ? { a: { roles: profileRoles } } : null);
+    const out = {};
+    for (const role of ['worker-default', 'worker-complex']) {
+      const pins = newAttempt(p.repo, base, OWN, role === 'worker-complex' ? role : undefined);
+      const key = role === 'worker-default' && pins.workerTransport === 'claude-cli' ? 'worker-claude' : role;
+      const lv = await launchView({ role, host: 'codex', file });
+      out[role] = {
+        pin: { engine: pins.roles[key].engine, model: pins.roles[key].model, effort: pins.roles[key].effort },
+        launch: { engine: lv.route?.engine, model: lv.route?.model, effort: lv.route?.effort, problem: lv.problem },
+        settings: settingsView({ file, profile: activeProfile() }).roles[role].codex,
+      };
+    }
+    const profShow = runCli('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', file);
+    assert.equal(profShow.status, 0, profShow.stderr);
+    out.profileShow = profShow.stdout;
+    return out;
+  };
+  for (const [label, baseCfg, profileRoles] of [
+    ['default config', {}, null],
+    ['claude worker-default', { models: { roles: { 'worker-default': { model: 'claude-latest' } } } }, null],
+    ['profile effort override', {}, { 'worker-default': { effort: 'low' } }],
+  ]) {
+    const baseline = await snapshot(baseCfg, profileRoles);
+    for (const legacyTransport of ['fallback', 'claude-code-desktop', 'claude-cli', 'codex-cli', 'agy-cli', 'codex']) {
+      const actual = await snapshot({ ...baseCfg, orchestration: { transport: legacyTransport } }, profileRoles);
+      assert.deepEqual(actual, baseline, `${label} with orchestration.transport=${legacyTransport} must match without it`);
+    }
+  }
+  // Legacy attempt pin written before MONO-1484 (explicit workerTransport) still verifies via verifyModelPins.
+  live(null);
+  const legacyBase = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'claude-cli' }, models: { roles: { 'worker-claude': { model: 'sonnet', effort: 'low' } } } } });
+  const legacyPins = resolveModelRoutes(p.repo, legacyBase, 'worker-claude', { packRoot: OWN, workerTransport: 'claude-cli' });
+  assert.doesNotThrow(() => verify(p.repo, legacyPins, OWN, legacyBase));
 });
 
 test('MONO-1224: Workbench opens QA and a scout on GPT', async t => {
@@ -390,11 +452,7 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
     ['clean settings, profile breaks code-review', { models: { roles: { qa: { effort: 'low' } } } }, { 'code-review': { engine: 'claude', model: 'gpt-fixture' }, 'stage-idea': { effort: 'low' } }, 'code-review', 'profile'],
     ['clean settings, profile has incompatible worker-default', { models: { roles: { qa: { effort: 'low' } } } }, { 'worker-default': { engine: 'codex', model: 'sonnet' } }, 'worker-default', 'profile'],
     ['clean settings, profile has incompatible worker-complex', { models: { roles: { qa: { effort: 'low' } } } }, { 'worker-complex': { engine: 'codex', model: 'sonnet' } }, 'worker-complex', 'profile'],
-    ['orchestration.transport conflict with worker-default', { orchestration: { transport: 'codex-cli' }, models: { roles: { 'worker-default': { model: 'claude-latest' } } } }, null, 'worker-default', 'product'],
     ['typo in product role name with healthy worker profile', { models: { roles: { 'stage-reseach': { engine: 'codex' } } } }, { 'worker-default': { model: 'opus' } }, 'stage-reseach', 'product'],
-    ['MONO-1342: legacy transport fallback', { orchestration: { transport: 'fallback' } }, null, 'orchestration.transport', 'product', 'unsupported managed worker role/transport'],
-    ['MONO-1342: legacy transport claude-code-desktop', { orchestration: { transport: 'claude-code-desktop' } }, null, 'orchestration.transport', 'product', 'unsupported managed worker role/transport'],
-    ['MONO-1342: legacy transport codex with Claude worker', { orchestration: { transport: 'codex' }, models: { roles: { 'worker-default': { model: 'claude-latest' } } } }, null, 'orchestration.transport', 'product', 'unsupported managed worker role/transport'],
     ['MONO-1342: typo in product role name with model alias', { models: { roles: { 'stage-reseach': { model: 'gpt-latest' } } } }, null, 'stage-reseach', 'product'],
     ['MONO-1342: typo in product role name with trailing dot and model alias', { models: { roles: { 'stage-research.': { model: 'gpt-latest' } } } }, null, 'stage-research.', 'product'],
     ['MONO-1342: typo in product role name with model alias and healthy worker profile', { models: { roles: { 'stage-reseach': { model: 'gpt-latest' } } } }, { 'worker-default': { model: 'opus' } }, 'stage-reseach', 'product'],
@@ -444,7 +502,6 @@ test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout,
   const root = scratch(t), p = product(root), file = path.join(p.repo, CONFIG_FILE);
   liveProfile(t, root)(null);
   const claudeLow = ['claude', 'opus', '5', '5', 'low'].join('-');
-  const agy = workerTransport('agy-cli');
   const argVal = (args, flag) => args[args.indexOf(flag) + 1];
 
   for (const model of ['gemini-4-neon-low', claudeLow]) {
@@ -470,16 +527,8 @@ test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout,
       `${model}: fused effort must apply to every role`,
     );
 
-    const cliInv = agy.invocation(
-      { worktree: p.repo, model_launch: { model_parameter: worker.model, effort_parameter: worker.effort } },
-      { reportsDir: p.repo, prompt: 'go', resume: false },
-    );
-    assert.equal(argVal(cliInv.args, '--effort'), 'low', `${model}: agy-cli worker --effort`);
-    const wbParams = spawnAgentParams(
-      { issue: 'MONO-1', worktree: p.repo, dispatchFile: '/tmp/d.md', transport: 'agy-cli', model: worker.model, effort: worker.effort },
-      { title: 'Demo', timing: 't' },
-    );
-    assert.equal(wbParams.effort, 'low', `${model}: Workbench spawn effort`);
+    const wbModel = sessionModel('antigravity', worker.model, worker.effort);
+    assert.equal(wbModel.effort, 'low', `${model}: Workbench sessionModel effort`);
     const revInv = roleInvocation('code-review', review['code-review'], { scratch: root, worktree: p.repo, schemaFile: 's.json' });
     assert.equal(argVal(revInv.args, '--effort'), 'low', `${model}: reviewer --effort`);
 
@@ -592,20 +641,8 @@ test('MONO-1467 r1: historical pins (3-role spawn --pins, second-voice, Antigrav
       resolveModelRoutes(p.repo, agy3Base, 'worker-default', { packRoot: OWN, workerTransport: 'agy-cli', pinnedRoles: base3Pins.roles }),
       base3Pins,
     );
-    const pinsReqFile = path.join(root, 'spawn-pins-req.json');
-    fs.writeFileSync(pinsReqFile, JSON.stringify({ worktree: p.repo, base: agy3Base, packRoot: OWN, role: 'worker-default', modelRoutes: base3Pins }));
-    const spawnOk = spawnSync(process.execPath, [path.join(OWN, 'scripts/orchestrator/spawn.mjs'), '--pins', pinsReqFile], { encoding: 'utf8' });
-    assert.equal(spawnOk.status, 0, spawnOk.stderr);
-    assert.deepEqual(JSON.parse(spawnOk.stdout), base3Pins);
-
-    const mixedReqFile = path.join(root, 'spawn-pins-mixed.json');
-    fs.writeFileSync(mixedReqFile, JSON.stringify({
-      worktree: p.repo, base: agy3Base, packRoot: OWN, role: 'worker-default',
-      modelRoutes: { ...base3Pins, roles: { 'worker-default': agy3High, 'code-review': agy3Low, 'code-review-checker': agy3Low } },
-    }));
-    const spawnMixed = spawnSync(process.execPath, [path.join(OWN, 'scripts/orchestrator/spawn.mjs'), '--pins', mixedReqFile], { encoding: 'utf8' });
-    assert.notEqual(spawnMixed.status, 0, 'mixed high/low/low pins must fail spawn --pins');
-    assert.match(spawnMixed.stderr, /fingerprint mismatch/);
+    const mixedPins = { ...base3Pins, roles: { 'worker-default': agy3High, 'code-review': agy3Low, 'code-review-checker': agy3Low } };
+    assert.throws(() => verify(p.repo, mixedPins, OWN, agy3Base), /fingerprint mismatch/);
 
     // Tampering model, engine, provider, or settings still fails.
     for (const [label, mutated] of [
@@ -705,96 +742,6 @@ test('MONO-1467 r1: historical pins (3-role spawn --pins, second-voice, Antigrav
       resolveWorkerPins({ worktree: p.repo, base: mixBase, packRoot: OWN, role: 'worker-default', modelRoutes: authenticOld }),
       authenticOld,
     );
-  });
-
-  // Round 2 defect 1: retrying a saved spawn.json via `spawn.mjs --request` preserves legacy pins for worker suffix, reviewer suffix, and code-review=opus.
-  await t.test('r2 defect 1: spawn.mjs --request retry of saved spawn.json keeps legacy pins across worker suffix, reviewer suffix, and code-review=opus', () => {
-    const binDir = path.join(root, 'stub-bin');
-    const modeFile = path.join(root, 'stub-mode');
-    fs.mkdirSync(binDir, { recursive: true });
-    const makeStub = (name, initLine) => {
-      const target = path.join(binDir, name);
-      fs.writeFileSync(target, `#!${process.execPath}
-const fs = require('node:fs');
-if (fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim() === 'fail') {
-  console.error('transient launch failure');
-  process.exit(1);
-}
-console.log(${JSON.stringify(initLine)});
-`, { mode: 0o700 });
-    };
-    makeStub('agy', JSON.stringify({ event: 'init', conversation_id: '11111111-2222-4333-8444-555555555555', init: { model: 'gemini-4-neon-high' } }));
-    makeStub('codex', JSON.stringify({ type: 'thread.started', thread_id: '22222222-3333-4444-8555-666666666666' }));
-    const packDir = fixturePack();
-    const installed = packLayout(packDir).identity();
-    const gitDir = fs.realpathSync(git(p.repo, 'rev-parse', '--absolute-git-dir'));
-    const spawnEnv = { ...process.env, HOME: path.join(root, 'fake-home'), MONO_HOST: 'cli', PATH: `${binDir}${path.delimiter}${process.env.PATH}` };
-    fs.mkdirSync(spawnEnv.HOME, { recursive: true });
-    registerFixtureCatalog(root, { t, home: spawnEnv.HOME });
-
-    const cases = [
-      ['worker-suffix', 'AGY-1', 'agy-cli', { 'worker-default': { engine: 'antigravity', model: 'gemini-4-neon-low' } }, {
-        'worker-default': { engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: google, credentialEnv: null },
-        'code-review': { engine: 'claude', model: 'opus', effort: 'high', provider: anthropic, credentialEnv: null },
-        'code-review-checker': { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null },
-      }],
-      ['reviewer-suffix', 'AGY-2', 'codex-cli', { 'code-review': { engine: 'antigravity', model: 'gemini-4-neon-low' } }, {
-        'worker-default': { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null },
-        'code-review': { engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: google, credentialEnv: null },
-        'code-review-checker': { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null },
-      }],
-      ['reviewer-opus', 'AGY-3', 'codex-cli', { 'code-review': { engine: 'antigravity', model: 'opus' } }, {
-        'worker-default': { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null },
-        'code-review': { engine: 'antigravity', model: 'opus', effort: 'high', provider: google, credentialEnv: null },
-        'code-review-checker': { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null },
-      }],
-    ];
-    for (const [label, issue, workerTransport, roleOverrides, rawRoles] of cases) {
-      const cfg = { models: { roles: roleOverrides } };
-      const base = p.commit({ [CONFIG_FILE]: cfg });
-      const cfgDigest = digest(cfg);
-      const modelRoutes = {
-        base, configDigest: cfgDigest, choices: true, workerTransport,
-        roles: Object.fromEntries(Object.entries(rawRoles).map(([r, route]) => [r, pinRoute(route, cfgDigest)])),
-      };
-      const stateDir = path.join(root, `spawn-${label}`);
-      const reportsDir = path.join(stateDir, 'reports'), evidenceDir = path.join(root, `evidence-${label}`), tempDir = path.join(root, `tmp-${label}`);
-      for (const dir of [reportsDir, evidenceDir, tempDir]) fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(stateDir, 'control.json'), JSON.stringify({ state: 'active', halt: false }));
-      fs.writeFileSync(path.join(stateDir, 'workers.json'), '{}');
-      const dispatchFile = path.join(stateDir, 'dispatch.md');
-      fs.writeFileSync(dispatchFile, '# Fixture dispatch\n');
-      const spawnJson = path.join(stateDir, 'spawn.json');
-      const branch = `sasha/${label}`;
-      git(p.repo, 'checkout', '-q', '-B', branch);
-      const req = {
-        root: stateDir, issue, worktree: p.repo, branch, base, packRoot: packDir, skillsRoot: path.join(packDir, 'skills'),
-        ...installed, role: 'worker-default', transport: workerTransport, modelRoutes,
-        dispatchFile, evidenceRoot: evidenceDir, writable_roots: [tempDir],
-        workerWritableRoots: [...new Set([p.repo, reportsDir, gitDir, tempDir].map(d => fs.realpathSync(d)))].sort(),
-        lifecycle_moves: [], config: file, product_name: `fixture-${label}`,
-        profile: 'full', risk: 'standard', critical: null, afk: true, openDecisions: 0,
-      };
-      fs.writeFileSync(spawnJson, JSON.stringify(req));
-
-      // First attempt fails at launch (transient CLI failure, NOT pin mismatch).
-      fs.writeFileSync(modeFile, 'fail');
-      const first = spawnSync(process.execPath, [path.join(packDir, 'scripts/orchestrator/spawn.mjs'), '--request', spawnJson], { env: spawnEnv, encoding: 'utf8' });
-      assert.notEqual(first.status, 0, `${label}: first failed attempt exits non-zero`);
-      assert.doesNotMatch(first.stderr, /fingerprint mismatch|модель другой семьи/, `${label}: first failure must not be pin rejection (${first.stderr})`);
-
-      // Retry of the exact saved spawn.json succeeds and preserves the recorded pins.
-      fs.writeFileSync(modeFile, 'ok');
-      const retry = spawnSync(process.execPath, [path.join(packDir, 'scripts/orchestrator/spawn.mjs'), '--request', spawnJson], { env: spawnEnv, encoding: 'utf8' });
-      assert.equal(retry.status, 0, `${label}: retry failed: ${retry.stderr}`);
-      const spawned = JSON.parse(retry.stdout);
-      const saved = JSON.parse(fs.readFileSync(path.join(stateDir, 'workers.json'), 'utf8'))[issue];
-      assert.deepEqual(saved.modelRoutes, modelRoutes, `${label}: saved pins preserved`);
-      assert.equal(saved.effort, modelRoutes.roles['worker-default'].effort, `${label}: worker effort preserved`);
-      for (const pid of [spawned.pid, spawned.collector?.pid]) {
-        if (pid) try { process.kill(pid, 'SIGTERM'); } catch {}
-      }
-    }
   });
 
   // Defect 4: fable-custom-low is accepted consistently across all roles (Antigravity and Codex); exact fable and opus/sonnet/haiku prefixes still reject.

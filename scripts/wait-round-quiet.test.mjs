@@ -6,9 +6,6 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { lockTreeDead, packLayout, processStart, resolveRole, digest, REVIEW_PRODUCER } from "./runtime.mjs";
-import { workerTransport } from "./worker-transport.mjs";
-import { codexCli, CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS } from "./transports/codex-cli.mjs";
-import { collectorStart, collectorStop } from "./orchestrator/collector.mjs";
 import { checkReadyChecks } from "./ship-pr.mjs";
 import {
   admitRound,
@@ -60,131 +57,6 @@ function makeFakeCodexEntry(worktree) {
     model_launch: { model_parameter: codexRole.model, effort_parameter: codexRole.effort },
   };
 }
-
-test("MONO-888: codex-cli launches and resumes with 30m background_terminal_max_timeout window", () => {
-  assert.equal(CODEX_BACKGROUND_TERMINAL_MAX_TIMEOUT_MS, 1800000);
-  const entry = makeFakeCodexEntry("/fixture/worktree");
-  for (const resume of [false, true]) {
-    const inv = codexCli.invocation(entry, {
-      reportsDir: "/fixture/reports",
-      roots: ["/fixture/worktree", "/fixture/reports"],
-      prompt: "deliver",
-      resume,
-    });
-    assert.equal(inv.command, "codex");
-    const index = inv.args.indexOf("background_terminal_max_timeout=1800000");
-    assert.ok(index > 0 && inv.args[index - 1] === "-c", `resume=${resume} missing -c background_terminal_max_timeout=1800000: ${inv.args.join(" ")}`);
-  }
-});
-
-test("MONO-888: claude-cli keeps ~2h Bash timeout and strict foreground wait-round recognition", t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-888-claude-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const transport = workerTransport("claude-cli");
-  const route = { engine: "claude", model: claudeRole.model, effort: claudeRole.effort, provider: { id: "anthropic", endpoint: null }, credentialEnv: null };
-  const env = transport.environment(route, { HOME: dir, PATH: process.env.PATH }, { tempDir: dir });
-  assert.equal(Number(env.BASH_MAX_TIMEOUT_MS), 6_900_000);
-  assert.equal(env.BASH_DEFAULT_TIMEOUT_MS, env.BASH_MAX_TIMEOUT_MS);
-
-  const log = path.join(dir, "MONO-888-mono-deliver-a1.jsonl");
-  const roundFile = path.join(dir, "reports", roundRequestName("MONO-888", 1));
-  const entry = {
-    issue: "MONO-888",
-    attempt: 1,
-    log,
-    packRoot: "/fixture/pack",
-    thread_id: "session-888",
-    pid: process.pid,
-    procStart: "start-888",
-  };
-  const baseEvents = [
-    { type: "mono.worker-instance", issue: "MONO-888", attempt: 1, thread_id: entry.thread_id, pid: entry.pid, procStart: entry.procStart },
-    { type: "system", subtype: "init", session_id: entry.thread_id, model: claudeRole.model },
-  ];
-  const plainCmd = `node '/fixture/pack/scripts/delivery-state.mjs' wait-round --request '${roundFile}'`;
-  const writeBash = (input) => {
-    fs.writeFileSync(log, [...baseEvents, {
-      type: "assistant",
-      session_id: entry.thread_id,
-      message: { content: [{ type: "tool_use", id: "call-1", name: "Bash", input }] },
-    }].map(row => JSON.stringify(row)).join("\n") + "\n");
-  };
-  writeBash({ command: plainCmd });
-  assert.equal(transport.waitingPhase(entry, roundFile)?.callId, "call-1");
-  for (const bad of [
-    { command: plainCmd, run_in_background: true },
-    { command: `${plainCmd} && echo done` },
-    { command: `${plainCmd}; true` },
-    { command: `timeout 600 ${plainCmd}` },
-    { command: `${plainCmd} --extra 1` },
-  ]) {
-    writeBash(bad);
-    assert.equal(transport.waitingPhase(entry, roundFile), null, `must reject non-plain wait-round: ${JSON.stringify(bad)}`);
-  }
-});
-
-test("MONO-888: agy-cli keeps unlimited print timeout and reports wait-round and ready outcomes with reason", t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-888-agy-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const transport = workerTransport("agy-cli");
-  const entry = {
-    worktree: path.join(dir, "worktree"),
-    thread_id: "agy-888-cid",
-    model_launch: { model_parameter: "gemini-4-neon", effort_parameter: "xhigh" },
-  };
-  for (const resume of [false, true]) {
-    const inv = transport.invocation(entry, { reportsDir: path.join(dir, "reports"), prompt: "deliver", resume });
-    assert.equal(inv.command, "agy");
-    assert.equal(inv.args.includes("--print-timeout"), false, "default 0s print timeout stays unbounded");
-  }
-
-  const log = path.join(dir, "MONO-888-mono-deliver-a1.jsonl");
-  const roundCmd = `node '/fixture/pack/scripts/delivery-state.mjs' wait-round --request '${dir}/reports/MONO-888-round-a1.json'`;
-  const readyCmd = `node '/fixture/pack/scripts/ship-pr.mjs' ready --repo darkdepot/mono --pr 1 --head ${head} --state-file '${dir}/u6.json' --preflight '${dir}/req.json'`;
-  const init = { event: "init", conversation_id: entry.thread_id, init: { model: "gemini-4-neon-xhigh" } };
-  const roundFail = {
-    event: "step_update",
-    step_update: {
-      conversation_id: entry.thread_id,
-      step_index: 2,
-      state: "DONE",
-      step_type: "tool",
-      tool_name: "run_command",
-      tool_info: {
-        name: "run_command",
-        parameters: { CommandLine: roundCmd },
-        output: "delivery-state: timed-out: wait-round exceeded 6300s",
-      },
-    },
-  };
-  const readyFail = {
-    event: "step_update",
-    step_update: {
-      conversation_id: entry.thread_id,
-      step_index: 3,
-      state: "DONE",
-      step_type: "tool",
-      tool_name: "run_command",
-      tool_info: {
-        name: "run_command",
-        parameters: { CommandLine: readyCmd },
-        output: "stays draft: required CI checks not green after 10m (missing: validate)",
-      },
-    },
-  };
-  const doneResult = {
-    event: "result",
-    result: {
-      conversation_id: entry.thread_id,
-      status: "SUCCESS",
-      usage: { input_tokens: 100, cache_read_tokens: 50, output_tokens: 20, thinking_tokens: 5 },
-    },
-  };
-  fs.writeFileSync(log, [init, roundFail, readyFail, doneResult].map(r => JSON.stringify(r)).join("\n") + "\n");
-  assert.match(transport.commandOutput(roundFail) ?? "", /timed-out: wait-round exceeded 6300s/);
-  assert.match(transport.commandOutput(readyFail) ?? "", /stays draft: required CI checks not green after 10m/);
-  assert.deepEqual(transport.turnState({ ...entry, log }), { status: "completed", session: entry.thread_id });
-});
 
 test("MONO-888: wait-round fails when collector is dead >60s after last heartbeat and respects sleep", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-888-heartbeat-"));
@@ -396,55 +268,14 @@ test("MONO-888: wait-round timeout equals evidenceLimitSec + waitSec (with and w
   assert.match(cli.stderr, /timed-out:.*420s/);
 });
 
-test("MONO-888: collector foreground loop publishes collector-heartbeat.json and wait-round CLI exits with refused reason", async t => {
+test("MONO-888: wait-round CLI exits with refused reason", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-888-collector-beat-"));
-  let holder = null;
-  const waitCollectorExit = async (identity, timeoutMs = 15_000) => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (lockTreeDead(identity)) return true;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    return lockTreeDead(identity);
-  };
-  t.after(async () => {
-    if (holder) {
-      try { collectorStop({ root, issue: "MONO-888", attempt: 1 }, "SIGKILL"); } catch {}
-      await waitCollectorExit(holder, 15_000);
-    }
-    fs.rmSync(root, { recursive: true, force: true });
-  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const worktree = path.join(root, "worktree");
   fs.mkdirSync(worktree, { recursive: true });
-  atomicJson(path.join(root, "workers.json"), {
-    "MONO-888": {
-      issue: "MONO-888",
-      attempt: 1,
-      worktree,
-      stage: "mono-deliver",
-      ...packLayout(repoRoot).identity(),
-      workerWritableRoots: [worktree, path.join(root, "reports")],
-    },
-  });
-  holder = await collectorStart({ root, issue: "MONO-888", attempt: 1 });
-  assert.ok(fs.existsSync(collectorHeartbeatFile(root, "MONO-888", 1)), "collector writes collector-heartbeat.json before ready");
-  const first = readCollectorHeartbeat(root, "MONO-888", 1);
-  assert.ok(first, "collector heartbeat is readable immediately after collectorStart");
-  assert.equal(first.pid, holder.pid);
-  assert.equal(first.procStart, holder.procStart);
-  assert.equal(first.issue, "MONO-888");
-  assert.equal(first.attempt, 1);
-
-  // Stop the live collector and wait for it to exit before seeding a synthetic
-  // ledger entry; otherwise its background loop can pick up the in-flight
-  // admission between admitRound and recordResult and fail it on missing pins.
-  collectorStop({ root, issue: "MONO-888", attempt: 1 }, "SIGTERM");
-  assert.equal(await waitCollectorExit(holder), true, "collector exits after SIGTERM before seeding synthetic round");
-  holder = null;
-
-  // Also check wait-round returns refused/failed reason cleanly via CLI.
   const roundFile = path.join(root, "reports", roundRequestName("MONO-888", 1));
   const req = roundRequest(root, 1, { worktree });
+  fs.mkdirSync(path.dirname(roundFile), { recursive: true });
   fs.writeFileSync(roundFile, JSON.stringify({ issue: "MONO-888", attempt: 1, request: req }));
   const adm = admitRound(root, "MONO-888", 1, req);
   recordResult(root, "MONO-888", 1, adm, { status: "refused", reason: "CI failed on head: validate" });
@@ -486,30 +317,6 @@ test("MONO-1085 / MONO-888: draft-exit check (checkReadyChecks) evaluates latest
   });
   assert.equal(deferred.ok, true);
   assert.deepEqual(deferred.deferred, ["validate"]);
-});
-
-test("MONO-888: worker contract, deliver skill, dispatch template and HANDBOOK align on quiet wait for all 3 transports", () => {
-  const contract = fs.readFileSync(path.join(repoRoot, "references/worker-contract.md"), "utf8");
-  const deliver = fs.readFileSync(path.join(repoRoot, "skills/delivery/SKILL.md"), "utf8");
-  const dispatch = fs.readFileSync(path.join(repoRoot, "skills/orchestrator/templates/orchestrator-dispatch.md"), "utf8");
-  const handbook = fs.readFileSync(path.join(repoRoot, "HANDBOOK.md"), "utf8");
-
-  assert.match(contract, /wait-round/);
-  assert.match(contract, /ship-pr\.mjs ready/);
-  assert.match(contract, /evidenceLimitSec/);
-  assert.match(contract, /Codex/i);
-  assert.match(contract, /Claude/i);
-  assert.match(contract, /agy/i);
-
-  assert.match(deliver, /wait-round/);
-  assert.match(deliver, /ship-pr\.mjs ready/);
-
-  assert.match(dispatch, /background_terminal_max_timeout|30m|empty stdin/i);
-  assert.match(dispatch, /ship-pr\.mjs ready/);
-
-  assert.match(handbook, /background_terminal_max_timeout=1800000/);
-  assert.match(handbook, /collector-heartbeat\.json/);
-  assert.match(handbook, /evidenceLimitSec/);
 });
 
 test("MONO-1437: wait-round waiting line prints environmentRetryAt during cooldown and stays unchanged without pause", t => {
