@@ -1775,6 +1775,38 @@ test('PR 591 regression 2: Deploy refuses unresolved urgent Greptile P1 thread p
   assert.equal(m.read().merged, false);
 });
 
+test('MONO-1485: Deploy ignores Greptile greptile-status auto-comment after Ship, while real bot remarks still hold merge', async t => {
+  // 1. Automatic greptile-status comment when PR leaves draft does not block merge.
+  const ok = fixture(t, [{ kind: 'pack' }]);
+  ok.request.certificate += '\nБот: молчал';
+  ok.mutate(s => {
+    s.comments.push({
+      id: 9001,
+      user: { login: 'greptile-apps[bot]', type: 'Bot' },
+      body: '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. Mention `@greptileai` to trigger a review.',
+      created_at: new Date(T + 5000).toISOString(),
+      updated_at: new Date(T + 5000).toISOString(),
+    });
+  });
+  await ok.call('merge');
+  assert.equal(ok.read().merged, true);
+
+  // 2. Real Greptile remark after Ship still holds merge.
+  const blocked = fixture(t, [{ kind: 'pack' }]);
+  blocked.request.certificate += '\nБот: молчал';
+  blocked.mutate(s => {
+    s.comments.push({
+      id: 9002,
+      user: { login: 'greptile-apps[bot]', type: 'Bot' },
+      body: 'Found a real bug in merge handling after Ship.',
+      created_at: new Date(T + 5000).toISOString(),
+      updated_at: new Date(T + 5000).toISOString(),
+    });
+  });
+  await assert.rejects(blocked.call('merge'), /new remarks after Ship: 9002/);
+  assert.equal(blocked.read().merged, false);
+});
+
 function setupLocalReleaseGit(f, { releaseVerification = true, command = 'node', args = ['verify-local.mjs'] } = {}) {
   const gitEnv = {
     ...process.env,

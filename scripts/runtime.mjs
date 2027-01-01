@@ -1986,14 +1986,14 @@ export function explicitWorkerRoute(role, config, packRoot) {
   return resolveRole(role, { models: { roles } }, { packRoot });
 }
 
-export function workerTransportName(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+export function workerTransportName(config, role, { packRoot, transport = null } = {}) {
   if (transport != null) return transport;
   const policyRole = role === 'worker-complex' ? role : 'worker-default';
   const engine = explicitWorkerRoute(policyRole, config, packRoot)?.engine;
   return engine === 'claude' ? 'claude-cli' : engine === 'antigravity' ? 'agy-cli' : 'codex-cli';
 }
 
-export function workerTransportConflict(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+export function workerTransportConflict(config, role, { packRoot, transport = null } = {}) {
   if (!['codex-cli', 'claude-cli', 'agy-cli'].includes(transport)) return null;
   const policyRole = role === 'worker-complex' ? role : 'worker-default';
   const selected = explicitWorkerRoute(policyRole, config, packRoot);
@@ -2032,11 +2032,10 @@ export function baseModelConfig(worktree, base) {
 // that rule (`choices: false`) until their attempt ends.
 // MONO-822: `personalRoles` are the personal profile's entries the attempt started with, laid over last; the live profile
 // file is never read here.
-export function attemptModelConfig(worktree, base, { choices = true, personalRoles = {}, packRoot, legacyTransport = false } = {}) {
+export function attemptModelConfig(worktree, base, { choices = true, personalRoles = {}, packRoot } = {}) {
   const raw = readBaseConfig(worktree, base);
   const merged = choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw;
-  const transport = legacyTransport ? (raw.orchestration?.transport ?? null) : null;
-  return { raw, configDigest: digest(raw), ...layPersonalRoles({ raw, merged }, personalRoles, packRoot && packLayout(packRoot).root, { transport }) };
+  return { raw, configDigest: digest(raw), ...layPersonalRoles({ raw, merged }, personalRoles, packRoot && packLayout(packRoot).root, { transport: null }) };
 }
 // Legacy `orchestration.transport` is inert for visible roles; only an explicit caller-supplied `transport` applies.
 export function layPersonalRoles({ raw, merged }, personalRoles, packRoot, { transport = null } = {}) {

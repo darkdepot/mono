@@ -139,10 +139,13 @@ export function checksLine({ checks = [], head, deferred = [], language = 'ru' }
 }
 // Ship writes the checks line itself from the head's checks; an author's line in either language is dropped.
 const CHECKS_LINE = /^[ \t]*(?:[-*+>][ \t]*)*(?:Проверки|Checks):.*$/gm;
-// The author part of `body`: the author's text, then the checks line and the issue key, in the product's Linear language.
+const ISSUE_LINE = /^[ \t]*(?:[-*+>][ \t]*)*(?:Задача|Issue):(.*)$/gm;
+// The author part of `body`: the author's text, then the checks line and (if not already present) the issue key.
 export function bodyAuthor({ text, checks = [], head, deferred = [], issue, language = 'ru' }) {
   const line = checksLine({ checks, head, deferred, language });
-  return { line, author: `${String(text).replace(CHECKS_LINE, '').trim()}\n\n${line} · ${WORDS[language].issue}: ${issue}` };
+  const cleaned = String(text).replace(CHECKS_LINE, '').trim();
+  const hasIssue = Boolean(issue) && [...cleaned.matchAll(ISSUE_LINE)].some(match => (match[1].match(/[A-Za-z0-9-]+/g) ?? []).includes(String(issue)));
+  return { line, author: `${cleaned}\n\n${line}${hasIssue ? '' : ` · ${WORDS[language].issue}: ${issue}`}` };
 }
 // U1: push and open the draft once; a second entry finds the open PR of the branch.
 export function openDraft({ worktree, repo, remote, branch, base, title, issue, issueUrl, protection = null }) {

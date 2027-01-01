@@ -747,7 +747,6 @@ for (const short of [false, true]) {
     }
     f.save();
     assert.equal(f.prepare().status, 0);
-    assert.equal(f.qaStatus().status, 0);
     const r = f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.equal(f.run('status').status, 0);

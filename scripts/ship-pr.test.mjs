@@ -214,6 +214,10 @@ test('MONO-562: the lines the body command writes follow languages.linear of the
   assert.doesNotMatch(en.author, /Проверки|Задача|прошли/);
   const ru = bodyAuthor({ text: 'Напоминание приходит один раз.\n\nПроверки: всё зелёное', checks, head, issue: 'PLANT-57', language: prLanguage(product(t, 'Russian')) });
   assert.equal(ru.author, 'Напоминание приходит один раз.\n\nПроверки: 1 из 2 прошли; упало: lint · Задача: PLANT-57');
+  const withIssueRu = bodyAuthor({ text: 'Напоминание.\n\nЗадача: [PLANT-57](https://linear.app/example/issue/PLANT-57)', checks, head, issue: 'PLANT-57', language: 'ru' });
+  assert.equal(withIssueRu.author, 'Напоминание.\n\nЗадача: [PLANT-57](https://linear.app/example/issue/PLANT-57)\n\nПроверки: 1 из 2 прошли; упало: lint', 'do not duplicate Задача: KEY when already present');
+  const withIssueEn = bodyAuthor({ text: 'Reminder.\n\nIssue: [PLANT-57](https://linear.app/example/issue/PLANT-57)', checks, head, issue: 'PLANT-57', language: 'en' });
+  assert.equal(withIssueEn.author, 'Reminder.\n\nIssue: [PLANT-57](https://linear.app/example/issue/PLANT-57)\n\nChecks: 1 of 2 passed; failed: lint', 'do not duplicate Issue: KEY when already present');
   assert.match(draftBody({ issue: 'PLANT-57', issueUrl: 'https://l/PLANT-57', title: 'One reminder', language: 'en' }), /\nIssue: \[PLANT-57\]/);
   assert.match(draftBody({ issue: 'PLANT-57', issueUrl: 'https://l/PLANT-57', title: 'Одно напоминание' }), /\nЗадача: \[PLANT-57\]/);
 });

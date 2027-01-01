@@ -12,7 +12,7 @@ import { productId } from './settings.mjs';
 import { writeHostState, advanceHostState } from './qa-gate.mjs';
 import { progressFile } from './qa-progress.mjs';
 
-const screenCheckRequestFile = (root, issue, attempt) => path.join(root, 'reports', `${issue}-screen-check-a${attempt}.json`);
+const screenCheckRequestFile = (root, issue, attempt) => path.join(root, 'consumed', `${issue}-a${attempt}`, 'screen-check-request.json');
 function writeScreenCheckRequest(root, issue, attempt, { head, collectionId, pins, now = new Date().toISOString() }) {
   const file = screenCheckRequestFile(root, issue, attempt);
   const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;

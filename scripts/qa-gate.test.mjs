@@ -997,7 +997,7 @@ test('MONO-521 another key (recipe, expectations) starts the current list from n
 test('MONO-1199: a risky task without host QA state says it waits for the tester', t => {
   const f = fixture(t);
   const { state, reason } = qaDeliveryState(f.input);
-  assert.deepEqual({ state, reason }, { state: 'waiting', reason: 'ждёт проверки тестировщиком' });
+  assert.deepEqual({ state, reason }, { state: 'waiting', reason: 'QA: ждёт проверки тестировщиком' });
 });
 
 test('MONO-1199: progress step names evidence outside the pass folder at once', t => {

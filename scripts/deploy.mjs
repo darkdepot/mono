@@ -191,6 +191,14 @@ const filesIn = directory => fs.existsSync(directory) ? fs.readdirSync(directory
 // and Ship's own publications are deliberately excluded from new remarks.
 // MONO-532: the review bots Deploy recognizes are the pack's (settings-defaults.json), never a list of its own.
 const recognizedBots = () => packDefaults().reviewBots.recognized;
+const GREPTILE_BOT_LOGIN = /^(greptile-apps|greptile)(?:\[bot\])?$/i;
+const GREPTILE_STATUS_MARKER = /^\s*<!--\s*greptile-status\s*-->/i;
+function isGreptileStatusOnly(comment) {
+  const login = comment.user?.login ?? comment.author?.login ?? '';
+  if (!GREPTILE_BOT_LOGIN.test(login)) return false;
+  const body = String(comment.body ?? '');
+  return GREPTILE_STATUS_MARKER.test(body) && !urgentRemark(body);
+}
 function manualShipRemarks({ snapshot, issueComments, reviewComments, pr, reviewBodies = snapshot.reviews }, head, ignoreBots = false, botChecks = recognizedBots()) {
   const ship = comment => !!snapshot.viewer && (comment.user?.login ?? comment.author?.login) === snapshot.viewer && comment.body?.includes(SHIP_MARKER);
   const body = authorPart(pr.body);
@@ -208,7 +216,7 @@ function manualShipRemarks({ snapshot, issueComments, reviewComments, pr, review
   if (openThread) return { unresolved: true, unresolvedThread: openThread, open: [] };
   const threadComments = new Set(threads.flatMap(thread => thread.comments.map(comment => comment.id)));
   const inline = reviewComments.filter(comment => !threadComments.has(comment.node_id) || comment.user?.type === 'Bot' || reviewBot(comment.user));
-  const comments = [...issueComments, ...reviewBodies, ...inline];
+  const comments = [...issueComments.filter(comment => !isGreptileStatusOnly(comment)), ...reviewBodies, ...inline];
   if (pr.body && !ship(pr)) comments.push(pr);
   const open = comments.filter(comment => comment.body?.trim() && !ship(comment) && time(comment) > boundary);
   if (!open.length && ignoreBots) {
