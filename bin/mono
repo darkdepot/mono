@@ -12,7 +12,10 @@ fail() { printf 'mono: %s\n' "$1" >&2; exit 1; }
 rm_dir_safe() { [ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && rm -rf -- "$1" 2>/dev/null || :; }
 
 release_busy() {
-  if [ -n "$busy_mark" ] && [ -f "$busy_mark" ] && [ ! -L "$busy_mark" ]; then rm_dir_safe "$busy_dir"; fi
+  if [ -n "$busy_mark" ]; then
+    rm -f -- "$busy_mark" 2>/dev/null || :
+    rmdir -- "$busy_dir" 2>/dev/null || :
+  fi
   busy_dir=""; busy_mark=""
 }
 
@@ -180,24 +183,33 @@ EOF
   printf 'platform=%s\n%s\n' "$platform" "$fp_hashes" | sha256_of
 }
 
+busy_owner_alive() {
+  for bo_f in "$1"/pid.*; do
+    [ -f "$bo_f" ] || continue
+    bo_pid="${bo_f##*/pid.}"; bo_pid="${bo_pid%%.*}"
+    case "$bo_pid" in ''|*[!0-9]*) ;; *) kill -0 "$bo_pid" 2>/dev/null && return 0 ;; esac
+  done
+  return 1
+}
+
 claim_shared_src() {
   cs_root="$1"; using_shared=0; snap_dir="$work_dir/src"
   [ ! -L "$cs_root" ] && { [ ! -e "$cs_root" ] || [ -d "$cs_root" ]; } || return 0
   mkdir -p -- "$cs_root" 2>/dev/null || return 0
   [ ! -L "$cs_root" ] && [ -d "$cs_root" ] || return 0
   cs_root="$(cd -P -- "$cs_root" && pwd -P)" || return 0
-  cs_busy="$cs_root/busy"; cs_mark="$cs_busy/own-${work_dir##*/}"
+  cs_busy="$cs_root/busy"; cs_mark="$cs_busy/pid.$$.${work_dir##*/}"
   if mkdir -- "$cs_busy" 2>/dev/null; then
     if printf '' > "$cs_mark" 2>/dev/null; then busy_dir="$cs_busy"; busy_mark="$cs_mark"; snap_dir="$cs_root/src"; using_shared=1; return 0; fi
-    rm_dir_safe "$cs_busy"; return 0
+    rmdir -- "$cs_busy" 2>/dev/null || :; return 0
   fi
-  if [ -d "$cs_busy" ] && [ ! -L "$cs_busy" ] && [ -n "$(find "$cs_busy" -prune -mmin +10 2>/dev/null || :)" ]; then
+  if [ -d "$cs_busy" ] && [ ! -L "$cs_busy" ] && [ -n "$(find "$cs_busy" -prune -mmin +10 2>/dev/null || :)" ] && ! busy_owner_alive "$cs_busy"; then
     cs_stale="$cs_root/.stale.$$.$(date +%s 2>/dev/null || printf 0)"
     if mv -- "$cs_busy" "$cs_stale" 2>/dev/null; then
       rm -rf -- "$cs_stale" 2>/dev/null || :
       if mkdir -- "$cs_busy" 2>/dev/null; then
         if printf '' > "$cs_mark" 2>/dev/null; then busy_dir="$cs_busy"; busy_mark="$cs_mark"; snap_dir="$cs_root/src"; using_shared=1
-        else rm_dir_safe "$cs_busy"; fi
+        else rmdir -- "$cs_busy" 2>/dev/null || :; fi
       fi
     fi
   fi

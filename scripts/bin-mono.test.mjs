@@ -33,7 +33,7 @@ function findTool(name) {
 function createMinimalPath(baseDir, overrides = {}) {
   const binDir = path.join(baseDir, "min-bin");
   fs.mkdirSync(binDir, { recursive: true });
-  const tools = ["sh", "uname", "tr", "awk", "curl", "shasum", "sha256sum", "date", "cp", "mv", "chmod", "mkdir", "rm", "dirname", "readlink", "find", "sort", "cat", "sleep", "printf"];
+  const tools = ["sh", "uname", "tr", "awk", "curl", "shasum", "sha256sum", "date", "cp", "mv", "chmod", "mkdir", "rmdir", "rm", "dirname", "readlink", "find", "sort", "cat", "sleep", "printf"];
   for (const tool of tools) {
     if (Object.hasOwn(overrides, tool)) continue;
     const resolved = findTool(tool);
@@ -936,8 +936,10 @@ fi
 
   assert.ok(await waitFor(() => fs.existsSync(beforeReady)), "expected A1 to reach blood wrapper");
 
-  // 2. Age dev-work/busy past 10 minutes so B takes over the shared folder.
+  // 2. Simulate dead stale owner (>10m, non-existent PID) while A1 is paused -> B takes over dev-work/busy.
   const busyDir = path.join(sharedXdg, "mono", "dev-work", "busy");
+  for (const f of fs.readdirSync(busyDir)) fs.unlinkSync(path.join(busyDir, f));
+  fs.writeFileSync(path.join(busyDir, "pid.999999.dead"), "");
   const staleTime = new Date(Date.now() - 12 * 60 * 1000);
   fs.utimesSync(busyDir, staleTime, staleTime);
 
@@ -965,6 +967,112 @@ fi
   const aCache = await runAsync(fxA.launcher, [], { env: fxA.env({ XDG_CACHE_HOME: sharedXdg }) });
   assert.equal(aCache.status, 0, aCache.stderr);
   assert.equal(aCache.stdout, "built=code=A\n", "cache for A must contain A, never B");
+});
+
+test("stale busy lock (>10m) with a live owner PID is never taken over during copy; contender uses temp dir", async (t) => {
+  const realCp = findTool("cp");
+  assert.ok(realCp);
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+pwd -P >> "$HOME/pwds.log"
+txt="$(cat mono_cli/main.blood)"
+printf '#!/bin/sh\\nprintf "built=%%s\\\\n" %s\\n' "'$txt'" > "$out"
+chmod 0755 "$out"
+`;
+  const fxA = createEnv(t, {
+    withNative: true,
+    overrides: {
+      blood: bloodStub,
+      cp: `#!/bin/sh
+if [ -n "\${HOLD_CP_READY:-}" ] && [ ! -f "$HOLD_CP_READY" ]; then
+  case "$*" in
+    *main.blood*)
+      printf 'ready\\n' > "$HOLD_CP_READY"
+      while [ ! -f "$HOLD_CP_GO" ]; do sleep 0.02; done
+      ;;
+  esac
+fi
+exec ${realCp} "$@"
+`,
+    },
+  });
+  const fxB = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const sharedXdg = fxA.xdgCache;
+  fs.writeFileSync(path.join(fxA.packDir, "native", "mono_cli", "main.blood"), "code=A\n");
+  fs.writeFileSync(path.join(fxB.packDir, "native", "mono_cli", "main.blood"), "code=B\n");
+
+  const cpReady = path.join(fxA.tmp, "cp.ready");
+  const cpGo = path.join(fxA.tmp, "cp.go");
+  const aChild = spawn(fxA.launcher, [], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: fxA.env({ XDG_CACHE_HOME: sharedXdg, HOLD_CP_READY: cpReady, HOLD_CP_GO: cpGo }),
+  });
+  t.after(() => { try { process.kill(aChild.pid, "SIGKILL"); } catch {} });
+  let aOut = "", aErr = "";
+  aChild.stdout.on("data", (d) => { aOut += d; });
+  aChild.stderr.on("data", (d) => { aErr += d; });
+  const aExitP = new Promise((resolve) => aChild.on("close", (status, signal) => resolve({ status, signal })));
+
+  assert.ok(await waitFor(() => fs.existsSync(cpReady)), "expected A to pause right before cp -p");
+  const busyDir = path.join(sharedXdg, "mono", "dev-work", "busy");
+  const staleTime = new Date(Date.now() - 12 * 60 * 1000);
+  fs.utimesSync(busyDir, staleTime, staleTime);
+  const aMarkers = fs.readdirSync(busyDir);
+  assert.equal(aMarkers.length, 1);
+
+  // B sees >10m busy dir, but A's PID is still alive -> B must NOT steal busy and must build in temp dir.
+  const bRes = await runAsync(fxB.launcher, [], { env: fxB.env({ XDG_CACHE_HOME: sharedXdg }) });
+  assert.equal(bRes.status, 0, bRes.stderr);
+  assert.equal(bRes.stdout, "built=code=B\n");
+  assert.match(fs.readFileSync(path.join(fxB.homeDir, "pwds.log"), "utf8").trim(), /\/\.tmp\.[^/]+\/src$/);
+  assert.deepEqual(fs.readdirSync(busyDir), aMarkers, "live owner's busy lock and marker must remain untouched");
+
+  // Release A -> A finishes cleanly in dev-work/src and caches A.
+  fs.writeFileSync(cpGo, "go\n");
+  const aExit = await aExitP;
+  assert.equal(aExit.status, 0, aErr);
+  assert.equal(aOut, "built=code=A\n");
+  assert.match(fs.readFileSync(path.join(fxA.homeDir, "pwds.log"), "utf8").trim(), /dev-work\/src$/);
+  assert.equal(fs.existsSync(busyDir), false);
+});
+
+test("release_busy removes only its own marker and uses rmdir so a new owner's busy lock is never deleted", async (t) => {
+  const realRm = findTool("rm");
+  assert.ok(realRm);
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+printf '#!/bin/sh\\nprintf "done-ok\\\\n"\\n' > "$out"
+chmod 0755 "$out"
+`;
+  // Wrap rm: when release_busy deletes A's marker inside dev-work/busy, simulate a new owner's marker arriving before rmdir.
+  const fx = createEnv(t, {
+    withNative: true,
+    overrides: {
+      blood: bloodStub,
+      rm: `#!/bin/sh
+${realRm} "$@"
+rc=$?
+for arg in "$@"; do
+  case "$arg" in
+    */dev-work/busy/pid.*)
+      printf '' > "$(dirname -- "$arg")/pid.999999.other"
+      ;;
+  esac
+done
+exit "$rc"
+`,
+    },
+  });
+  const res = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, "done-ok\n");
+  const busyDir = path.join(fx.xdgCache, "mono", "dev-work", "busy");
+  assert.ok(fs.existsSync(busyDir), "rmdir must refuse to remove busy dir when another owner's marker is present");
+  assert.deepEqual(fs.readdirSync(busyDir), ["pid.999999.other"], "other owner's marker must remain intact");
 });
 
 test("bin/mono overrides inherited MONO_VERSION with its own pack VERSION even inside a foreign repo", async (t) => {
