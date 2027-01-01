@@ -15,7 +15,7 @@ import { preapplyManifest, preapplyMandate, applyPreapply, validatePreapplyDeliv
 import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, fetchTaskBranch, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
-import { spawnWorker, finishSpawn, approachChange, attemptLockFile, checkWorkerVolumes, guard, isLiveRegisteredWorker, readRegistrySafe, recordLaunchRefusal, resolveWorkerPins, unresolvedStartup, hasActivePreapplyLedger, appendLedgerLine, preapplyRollbackBody } from "./launch.mjs";
+import { spawnWorker, finishSpawn, approachChange, attemptLockFile, checkWorkerVolumes, guard, isLiveRegisteredWorker, assertNoLivePendingSpawn, readRegistrySafe, recordLaunchRefusal, resolveWorkerPins, unresolvedStartup, hasActivePreapplyLedger, appendLedgerLine, preapplyRollbackBody } from "./launch.mjs";
 import { spawnWorktreeCleanup } from "../cleanup.mjs";
 import { settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot, isDirectIdeaApproval, parsePackageStart } from '../idea-gate.mjs';
@@ -368,6 +368,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       const lockedGrants = dispatchGrants(args, preGrants);
       const attemptsFile = path.join(args.root, "attempts.json");
       const existing = readRegistrySafe(args.root)[issue];
+      assertNoLivePendingSpawn(existing);
       if (isLiveRegisteredWorker(existing)) throw new Error("Issue already registered; live worker is still running");
       const attemptsUsed = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
       const attempt = Math.max(attemptsUsed, Number.isInteger(existing?.attempt) ? existing.attempt : 0) + 1;

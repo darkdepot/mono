@@ -8,7 +8,7 @@ import { ghJson as defaultGhJson, githubRepo } from '../pr-publications.mjs';
 
 export const PREDECESSOR_BODY_LIMIT = 16_000;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const NOT_FOUND_RE = /\b404\b|Not Found|No common ancestor|No commit found/i;
+const NOT_FOUND_RE = /(?:HTTP(?:\/[\d.]+)?\s+404\b|\bstatus(?: code)?[:=]?\s*404\b|"status"\s*:\s*"?404"?\b|\bNot Found\b|\bNo common ancestor\b|\bNo commit found\b)/i;
 
 function validRepoSlug(value) {
   return typeof value === 'string' && REPO_SLUG_RE.test(value) && !value.split('/').some(part => part === '.' || part === '..');
@@ -151,10 +151,11 @@ function resolveChainEntries(source, issue, approval) {
     const markdown = directory && path.join(directory, 'code-report.md');
     const reportFile = json && fs.existsSync(json) ? json : markdown;
     if (!directory || !fs.existsSync(reportFile) || !fs.existsSync(mergeFile)) throw new Error(`blocked: нет отчёта предшественницы ${key}`);
-    const merge = readJson(mergeFile);
+    const mergeRaw = fs.readFileSync(mergeFile, 'utf8');
+    const merge = JSON.parse(mergeRaw);
     if (!sameIssueNumber(merge.issue, key) || !/^[a-f0-9]{40}$/.test(merge.mergeCommit ?? '')) throw new Error(`invalid predecessor ${key}`);
     if (merge.repo !== undefined && !validRepoSlug(merge.repo)) throw new Error(`${key}: invalid predecessor repo ${JSON.stringify(merge.repo)}`);
-    return { key, directory, mergeFile, reportFile, json, merge };
+    return { key, directory, mergeFile, reportFile, json, merge, mergeRaw };
   });
 }
 
@@ -188,7 +189,7 @@ export function copyChainSnapshot(source, target, issue, approval, worktree, bas
   const currentRepo = hasRepoField ? resolveCurrentRepo(worktree, options.currentRepo) : null;
   const readGhJson = options.ghJson ?? defaultGhJson;
   const verified = options.verifiedRemoteCommits;
-  const predecessors = entries.map(({ key, directory, mergeFile, reportFile, json, merge }) => {
+  const predecessors = entries.map(({ key, directory, mergeFile, reportFile, json, merge, mergeRaw }) => {
     const rawBody = fs.readFileSync(reportFile, 'utf8');
     const isOtherRepo = merge.repo !== undefined && (!currentRepo || merge.repo.toLowerCase() !== currentRepo.toLowerCase());
     if (isOtherRepo) {
@@ -214,12 +215,12 @@ export function copyChainSnapshot(source, target, issue, approval, worktree, bas
     if (report && (!sameIssueNumber(report.issue, key) || !okPhase)) throw new Error(`invalid final code report ${key}`);
     const meta = { issue: key, mergeCommit: merge.mergeCommit, ...(merge.repo ? { repo: merge.repo } : {}), legacy: !Array.isArray(report?.criteria),
       report: `predecessors/${key}/${path.basename(reportFile)}`, reportDigest: digest(rawBody) };
-    return { meta, rawBody, parsed: report, directory, reportFile, mergeFile };
+    return { meta, rawBody, parsed: report, directory, reportFile, mergeFile, mergeRaw };
   });
   for (const entry of predecessors) {
     const directory = path.join(target, 'predecessors', entry.meta.issue); fs.mkdirSync(directory, { recursive: true });
-    fs.copyFileSync(entry.reportFile, path.join(directory, path.basename(entry.reportFile)));
-    fs.copyFileSync(entry.mergeFile, path.join(directory, 'merge.json'));
+    fs.writeFileSync(path.join(directory, path.basename(entry.reportFile)), entry.rawBody);
+    fs.writeFileSync(path.join(directory, 'merge.json'), entry.mergeRaw);
   }
   const saved = { issue, base, predecessors: predecessors.map(entry => entry.meta) };
   atomicJson(path.join(target, 'chain.json'), saved);

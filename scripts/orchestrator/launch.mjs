@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, modelFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, modelFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot, hasOpenDescriptors, processTable, readProcessTempRootMarker } from "../runtime.mjs";
 import { resolvePackSkillPath } from "../host-entry-core.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
@@ -134,6 +134,103 @@ export function isLiveRegisteredWorker(entry, {
     if (currentStart && currentStart !== entry.procStart) return false;
   }
   return true;
+}
+
+function tempDirReferences(tempDir) {
+  if (typeof tempDir !== "string" || !path.isAbsolute(tempDir)) return [];
+  const names = new Set([path.resolve(tempDir)]);
+  try { names.add(fs.realpathSync(tempDir)); } catch {}
+  for (const name of [...names]) {
+    if (name.startsWith("/private/")) names.add(name.slice("/private".length));
+    else if (name.startsWith("/var/") || name.startsWith("/tmp/")) names.add("/private" + name);
+    if (name.startsWith("/System/Volumes/Data/")) names.add(name.slice("/System/Volumes/Data".length));
+  }
+  return [...names].map(name => name.replace(/\/+$/u, "")).filter(Boolean);
+}
+
+export function pendingSpawnStatus(entry, {
+  readBootUuid = currentBootUuid,
+  readProcessTable = () => processTable({ commands: false, epochs: true }),
+  checkOpenDescriptors = hasOpenDescriptors,
+  checkTempRoot = readProcessTempRootMarker,
+  kill = process.kill,
+  ownPid = process.pid,
+  ownUid = process.getuid?.() ?? null,
+} = {}) {
+  const pending = entry?.pendingSpawn;
+  if (!pending || typeof pending !== "object" || Array.isArray(pending)) return { pending: false, dead: true };
+  if (typeof pending.bootUuid === "string" && BOOT_UUID_RE.test(pending.bootUuid)) {
+    const currentBoot = readBootUuid();
+    if (typeof currentBoot === "string" && BOOT_UUID_RE.test(currentBoot) && pending.bootUuid !== currentBoot) {
+      return { pending: true, dead: true, reason: "prior-boot" };
+    }
+  }
+  const logFile = typeof pending.log === "string" && path.isAbsolute(pending.log)
+    ? pending.log
+    : (typeof entry.log === "string" && path.isAbsolute(entry.log) ? entry.log : null);
+  const tempRefs = tempDirReferences(pending.tempDir ?? entry.tempDir);
+  if (!logFile && !tempRefs.length) return { pending: true, dead: false, reason: "missing-probe-identity" };
+
+  let rows;
+  try { rows = readProcessTable(); }
+  catch (error) { return { pending: true, dead: false, reason: "ps-unavailable", detail: error?.message ?? String(error), log: logFile }; }
+  if (!Array.isArray(rows)) return { pending: true, dead: false, reason: "ps-unavailable", log: logFile };
+
+  if (logFile) {
+    const openRes = checkOpenDescriptors(logFile);
+    if (!openRes?.ok) return { pending: true, dead: false, reason: "lsof-unavailable", log: logFile, detail: openRes?.error };
+    if (openRes.open) return { pending: true, dead: false, reason: "log-open", log: logFile, pids: openRes.pids ?? [] };
+  }
+
+  if (tempRefs.length) {
+    const byPid = new Map(rows.map(row => [row.pid, row]));
+    const ancestors = new Set([ownPid]);
+    for (let cursor = byPid.get(ownPid); cursor && cursor.ppid > 1 && !ancestors.has(cursor.ppid); cursor = byPid.get(cursor.ppid)) {
+      ancestors.add(cursor.ppid);
+    }
+    const startedMs = Date.parse(pending.startedAt ?? "");
+    const startThreshold = Number.isFinite(startedMs) ? Math.floor(startedMs / 1000) * 1000 - 2000 : null;
+    for (const row of rows) {
+      if (row.state?.startsWith("Z") || !Number.isSafeInteger(row.pid) || row.pid <= 1 || ancestors.has(row.pid)) continue;
+      if (ownUid !== null && Number.isInteger(row.uid) && row.uid !== ownUid) continue;
+      if (startThreshold !== null && Number.isFinite(row.procStartEpoch) && row.procStartEpoch < startThreshold) continue;
+      const verdict = checkTempRoot(row, tempRefs);
+      if (verdict === "matched") return { pending: true, dead: false, reason: "live-process", pid: row.pid, log: logFile };
+      if (verdict === "unavailable") {
+        let stillAlive = false;
+        try { kill(row.pid, 0); stillAlive = true; }
+        catch (error) { stillAlive = error?.code === "EPERM"; }
+        if (stillAlive) return { pending: true, dead: false, reason: "unverified-process", pid: row.pid, log: logFile };
+      }
+    }
+  }
+  return { pending: true, dead: true, reason: "verified-absent" };
+}
+
+export function assertNoLivePendingSpawn(entry, options = {}) {
+  const status = pendingSpawnStatus(entry, options);
+  if (!status.pending || status.dead) return status;
+  const attempt = entry?.pendingSpawn?.attempt ?? entry?.attempt ?? "?";
+  const log = status.log ?? entry?.pendingSpawn?.log ?? entry?.log ?? "the attempt log";
+  const prefix = `previous launch of ${entry?.issue ?? "issue"} a${attempt} was interrupted before the worker PID was recorded`;
+  const hint = "wait for it to exit or stop that process, then retry dispatch, resume or retire";
+  if (status.reason === "log-open") {
+    const pids = status.pids?.length ? ` (PID ${status.pids.join(", ")})` : "";
+    throw new Error(`${prefix}; live process${pids} still holds ${log} open — inspect the process and ${log}, ${hint}`);
+  }
+  if (status.reason === "live-process") {
+    throw new Error(`${prefix}; live worker process PID ${status.pid} is still running — inspect PID ${status.pid} and ${log}, ${hint}`);
+  }
+  if (status.reason === "ps-unavailable") {
+    throw new Error(`${prefix}; process table (ps) is unavailable (${status.detail ?? "error"}), so a live worker cannot be ruled out — restore ps, inspect ${log}, and ${hint}`);
+  }
+  if (status.reason === "lsof-unavailable") {
+    throw new Error(`${prefix}; open-file check (lsof) failed for ${log} (${status.detail ?? "error"}), so a live worker cannot be ruled out — inspect running processes and ${log}, ${hint}`);
+  }
+  if (status.reason === "unverified-process") {
+    throw new Error(`${prefix}; process PID ${status.pid} could not be verified — inspect PID ${status.pid} and ${log}, ${hint}`);
+  }
+  throw new Error(`${prefix}; pending launch record lacks log/tempDir identity to prove no worker is running — inspect running processes and ${log}, ${hint}`);
 }
 
 export function guard(root, resume = false, options = {}) {
@@ -304,6 +401,20 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
     ({ tempDir, created: createdTempDir } = prepareAttemptTempDir(entry));
     if (tempDir) entry.tempDir = tempDir;
     else delete entry.tempDir;
+    const preSpawnBootUuid = currentBootUuid();
+    entry.pendingSpawn = {
+      attempt: entry.attempt,
+      kind: resume ? "resume" : "spawn",
+      startedAt: new Date().toISOString(),
+      ...(preSpawnBootUuid ? { bootUuid: preSpawnBootUuid } : {}),
+      ...(tempDir ? { tempDir } : {}),
+      ...(entry.log ? { log: entry.log } : {}),
+    };
+    if (resume) {
+      entry.pid = null;
+      delete entry.procStart;
+      delete entry.procStartEpoch;
+    }
     const options = { cwd: entry.worktree, detached: true,
       stdio: piped ? ["pipe", "ignore", "ignore"] : ["ignore", stdout, stderr],
       env: { ...env,
@@ -339,6 +450,7 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
     registry[entry.issue].procStart = procStart;
     registry[entry.issue].procStartEpoch = procStartEpoch;
     if (bootUuid) registry[entry.issue].bootUuid = bootUuid;
+    delete registry[entry.issue].pendingSpawn;
     Object.assign(registry[entry.issue], { logOffset, stderrOffset });
     const pending = resume && entry.thread_id
       ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, logOffset }
@@ -355,6 +467,7 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
     appendLedgerLine(path.join(root, "ledger.md"),
       `HALT_AFTER_SPAWN ${entry.issue} a${entry.attempt} pid=${child.pid}: ${haltedAfterSpawn}; worker registered and kept running`);
   }
+  delete entry.pendingSpawn;
   return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset,
     ...(pendingResume && transport.verifyIdentity ? { pendingResume } : {}) };
 }
@@ -510,6 +623,7 @@ export function checkSpawnAvailability(request) {
   guard(request.root);
   const file = path.join(request.root, "workers.json"), registry = readRegistrySafe(request.root);
   const existing = registry[request.issue];
+  assertNoLivePendingSpawn(existing);
   if (isLiveRegisteredWorker(existing))
     throw new Error("Issue already registered; live worker is still running");
   if (releasePin(request)) checkReleaseAvailability(request.root, registry, request.issue);
@@ -683,6 +797,7 @@ export async function spawnWorker(request, preparation = {}) {
             guard(request.root);
           }
           const curRegistry = readRegistrySafe(request.root);
+          if (!spawned) assertNoLivePendingSpawn(curRegistry[request.issue]);
           if (!spawned && isLiveRegisteredWorker(curRegistry[request.issue]))
             throw new Error("Issue already registered; live worker is still running");
           hadAttemptsFile = fs.existsSync(attemptsFile);
@@ -838,6 +953,7 @@ export async function resumeWorker(request, options = {}) {
     // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.
     const retiring = retireState(request.root, entry.issue, entry.attempt);
     if (retiring.unfinished || retiring.retired) throw new Error(`retire plan of ${entry.issue} a${entry.attempt} is unfinished; run the same retire.mjs command to finish it`);
+    if (!visible) assertNoLivePendingSpawn(entry);
     if (!visible && isLiveRegisteredWorker(entry)) throw new Error("worker process is still live; resume refused");
     const stranded = strandedByMove(request.root, entry, { newRound: request.reviewRetry === true || request.taskChange !== undefined });
     if (stranded) throw new Error(stranded);

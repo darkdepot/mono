@@ -1015,3 +1015,140 @@ if (args.includes('repos/example/other-repo')) {
     assert.equal(copied.repo, 'example/other-repo');
   } finally { await f.cleanup(); }
 });
+
+test('MONO-1468 R1: pendingSpawn blocks duplicate worker after SIGKILL between beforeSpawn and PID write, clears on normal launch, and fails closed without ps', async () => {
+  const f = fixture();
+  const lockFile = attemptLockFile(f.root, f.issue);
+  const workersFile = path.join(f.root, 'workers.json');
+  const binDir = path.join(f.scratch, 'bin');
+  fs.rmSync(path.join(binDir, 'ps'), { force: true });
+  const realPs = pass(f.run('which', ['ps']));
+  const trapDir = path.join(f.scratch, 'trap-ps');
+  const brokenPsDir = path.join(f.scratch, 'broken-ps');
+  const spawnedMarker = path.join(f.scratch, 'spawned-before-pid.json');
+  fs.mkdirSync(trapDir, { recursive: true });
+  fs.mkdirSync(brokenPsDir, { recursive: true });
+  // Trap ps when launchTransport calls processStart(child.pid) right after spawn() and BEFORE post-spawn workers.json write.
+  put(path.join(trapDir, 'ps'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const workersFile = ${JSON.stringify(workersFile)};
+const lockFile = ${JSON.stringify(lockFile)};
+const marker = ${JSON.stringify(spawnedMarker)};
+const issue = ${JSON.stringify(f.issue)};
+const args = process.argv.slice(2);
+const pIdx = args.indexOf('-p');
+const targetPid = pIdx >= 0 ? Number(args[pIdx + 1]) : null;
+if (targetPid && fs.existsSync(workersFile) && fs.existsSync(lockFile) && !fs.existsSync(marker)) {
+  const reg = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
+  const holder = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+  if (reg[issue] && reg[issue].pid === null && targetPid !== holder.pid) {
+    fs.writeFileSync(marker, JSON.stringify({ dispatchPid: holder.pid, workerPid: targetPid, shimPid: process.pid }));
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      try { process.kill(holder.pid, 0); } catch { process.exit(1); }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+}
+const res = spawnSync(${JSON.stringify(realPs)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+`);
+  fs.chmodSync(path.join(trapDir, 'ps'), 0o700);
+  put(path.join(brokenPsDir, 'ps'), '#!/bin/sh\nexit 1\n');
+  fs.chmodSync(path.join(brokenPsDir, 'ps'), 0o700);
+  const dispatchArgs = [
+    path.join(f.pack, 'scripts/orchestrator/dispatch.mjs'),
+    '--issue', f.issue, '--root', f.root, '--config', f.config,
+    '--snapshot', f.snapshot, '--skills-root', f.pack,
+    '--worker-writable-roots', path.join(f.scratch, 'writable.json'),
+  ];
+  const resumeFile = path.join(f.scratch, 'resume-pending.md');
+  put(resumeFile, 'Continue after interrupted launch.\n');
+  const resumeReq = path.join(f.scratch, 'resume-pending.json');
+  atomicJson(resumeReq, { root: f.root, issue: f.issue, resumeFile });
+  let dispatchChild = null, shimPid = null, orphanWorkerPid = null;
+  try {
+    // (b) Parent killed AFTER spawn() and BEFORE PID is written to workers.json, while detached worker stays alive.
+    dispatchChild = spawn(process.execPath, dispatchArgs, {
+      cwd: f.repo,
+      env: { ...f.env, PATH: `${trapDir}:${f.env.PATH}` },
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await waitForFileState(spawnedMarker, file => fs.existsSync(file) && fs.statSync(file).size > 0, {
+      timeoutMs: DEFAULT_CHILD_EMERGENCY_MS, child: dispatchChild, label: 'dispatch spawned worker before PID write',
+    });
+    const info = read(spawnedMarker);
+    shimPid = info.shimPid;
+    orphanWorkerPid = info.workerPid;
+    process.kill(dispatchChild.pid, 'SIGKILL');
+    await waitForPidExit(dispatchChild.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    await waitForPidExit(shimPid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    dispatchChild = null; shimPid = null;
+
+    const entryAfterKill = read(workersFile)[f.issue];
+    assert.equal(entryAfterKill.pid, null);
+    assert.ok(entryAfterKill.pendingSpawn, 'pendingSpawn intent must be recorded before spawn');
+
+    // While the detached worker is alive, resume, dispatch and retire --mode retry must all refuse (no second worker!).
+    const resumeWhileLive = f.call('orchestrator/resume.mjs', '--request', resumeReq);
+    assert.notEqual(resumeWhileLive.status, 0, 'resume must not start a second worker while unrecorded worker is live');
+    assert.match(resumeWhileLive.stderr, /interrupted before the worker PID was recorded/u);
+
+    const dispatchWhileLive = f.dispatch();
+    assert.notEqual(dispatchWhileLive.status, 0, 'dispatch must not start a second worker while unrecorded worker is live');
+    assert.match(dispatchWhileLive.stderr, /interrupted before the worker PID was recorded/u);
+
+    const retireWhileLive = f.call('orchestrator/retire.mjs', '--root', f.root, '--issue', f.issue, '--attempt', '1', '--mode', 'retry');
+    assert.notEqual(retireWhileLive.status, 0, 'retire --mode retry must not drop an active unrecorded worker');
+    assert.match(retireWhileLive.stdout + retireWhileLive.stderr, /interrupted before the worker PID was recorded/u);
+
+    // (c) Worker exits -> resume proves no live process and succeeds; (d) normal resume clears pendingSpawn.
+    await stopped(orphanWorkerPid);
+    orphanWorkerPid = null;
+    const savedPending = read(workersFile);
+    const resumeAfterExit = f.run(process.execPath, [path.join(f.pack, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq], f.repo);
+    assert.equal(resumeAfterExit.status, 0, resumeAfterExit.stderr + resumeAfterExit.stdout);
+    const resumedAfterExit = JSON.parse(resumeAfterExit.stdout.trim());
+    assert.equal(Object.hasOwn(read(workersFile)[f.issue], 'pendingSpawn'), false, 'normal resume must clear pendingSpawn');
+    assert.equal(read(workersFile)[f.issue].pid, resumedAfterExit.pid);
+    await stopped(resumedAfterExit.pid);
+
+    // (a) Parent killed after recording pendingSpawn and BEFORE spawn (no worker spawned):
+    // unavailable ps fails closed (never guesses); working ps proves absent and dispatch succeeds; prior bootUuid also recovers.
+    atomicJson(workersFile, savedPending);
+    const refusedNoPs = spawnSync(process.execPath, dispatchArgs, {
+      cwd: f.repo,
+      env: { ...f.env, PATH: `${brokenPsDir}:${f.env.PATH}` },
+      encoding: 'utf8',
+    });
+    assert.notEqual(refusedNoPs.status, 0, 'unavailable ps must fail closed on pendingSpawn');
+    assert.match(refusedNoPs.stderr, /ps.*unavailable|interrupted before the worker PID was recorded/iu);
+
+    const priorBootPending = {
+      ...savedPending,
+      [f.issue]: {
+        ...savedPending[f.issue],
+        pendingSpawn: { ...savedPending[f.issue].pendingSpawn, bootUuid: '00000000-0000-4000-8000-000000000000' },
+      },
+    };
+    atomicJson(workersFile, priorBootPending);
+    const recoveredPriorBoot = JSON.parse(pass(f.dispatch()));
+    assert.equal(Object.hasOwn(read(workersFile)[f.issue], 'pendingSpawn'), false, 'normal dispatch must clear pendingSpawn');
+    assert.equal(read(workersFile)[f.issue].pid, recoveredPriorBoot.pid);
+    await stopped(recoveredPriorBoot.pid);
+
+    // Same-boot case (a) with working ps: proves absent and dispatch succeeds.
+    atomicJson(workersFile, savedPending);
+    const freshAfterNoSpawn = JSON.parse(pass(f.dispatch()));
+    assert.equal(Object.hasOwn(read(workersFile)[f.issue], 'pendingSpawn'), false, 'normal dispatch must clear pendingSpawn');
+    assert.equal(read(workersFile)[f.issue].pid, freshAfterNoSpawn.pid);
+    await stopped(freshAfterNoSpawn.pid);
+  } finally {
+    if (dispatchChild?.pid) { try { process.kill(dispatchChild.pid, 'SIGKILL'); } catch {} }
+    if (shimPid) { try { process.kill(shimPid, 'SIGKILL'); } catch {} }
+    if (orphanWorkerPid) { try { await stopped(orphanWorkerPid); } catch {} }
+    await f.cleanup();
+  }
+});

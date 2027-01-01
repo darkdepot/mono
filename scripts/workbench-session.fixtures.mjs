@@ -598,6 +598,8 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
   const agy = { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: session };
   const outside = path.join(home, 'elsewhere');
   fs.mkdirSync(outside);
+  const otherWorkerDir = path.join(home, '.linear/local-coding-worker/other-worktree');
+  fs.mkdirSync(otherWorkerDir, { recursive: true });
   for (const [name, stub, extra, expected, cwd] of [
     ['Codex in Workbench', chain(['/bin/zsh', codexApp, worker]), thread, ['workbench', 'codex']],
     ['Codex in Workbench started from a terminal', chain([codexApp, worker]), { ...thread, TERM_PROGRAM: 'ghostty' }, ['workbench', 'codex']],
@@ -640,7 +642,11 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
     ['the same with a Codex thread', chain([cli, 'claude', worker]), { ...thread, ...agy, CLAUDECODE: '1' }, ['workbench', 'claude']],
     ['agy started by a Claude chat', chain([agyCli, 'claude', worker]), { ...agy, CLAUDE_SESSION_ID: session }, ['workbench', 'claude']],
     ['agy started by a Claude chat with CLAUDE_CODE_SESSION_ID', chain([agyCli, 'claude', worker]), { ...agy, CLAUDE_CODE_SESSION_ID: session }, ['workbench', 'claude']],
-    ['ps denied for agy beside CLAUDE_CODE_SESSION_ID', chain([]), { ...agy, CLAUDE_CODE_SESSION_ID: session }, ['workbench', 'claude']],
+    ['ps denied for agy beside CLAUDE_CODE_SESSION_ID in worker folder', chain([]), { ...agy, CLAUDE_CODE_SESSION_ID: session }, ['workbench', 'antigravity']],
+    ['ps denied for agy beside CLAUDE_CODE_SESSION_ID outside worker folder', chain([]), { ...agy, CLAUDE_CODE_SESSION_ID: session }, ['legacy', 'antigravity'], outside],
+    ['ps denied for agy in terminal beside CLAUDE_CODE_SESSION_ID outside worker folder', chain([]), { ...agy, CLAUDE_CODE_SESSION_ID: session, TERM_PROGRAM: 'ghostty' }, ['cli', 'antigravity'], outside],
+    ['ps denied for Codex with CLAUDECODE=1 and CLAUDE_CODE_SESSION_ID outside worker folder', chain([]), { ...thread, CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: session, CLAUDE_CONFIG_DIR: '' }, ['legacy', null], outside],
+    ['ps denied for Codex with CLAUDECODE=1 and CLAUDE_CODE_SESSION_ID in worker folder without Claude session file', chain([]), { ...thread, CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: session, CLAUDE_CONFIG_DIR: '' }, ['legacy', null], otherWorkerDir],
   ]) assert.deepEqual(read(stub, extra, cwd), expected, name);
 
   // An ordinary Codex chat gets the same product as the Workbench one.
@@ -700,6 +706,37 @@ test('MONO-1468: Claude chat opened in another folder uses CLAUDE_CODE_SESSION_I
   assert.equal(okPrimary.root, f.root);
   refused(spawnSync(process.execPath, [wb, 'product', '--session', 'secondary-code-session'], { cwd: f.cwd, env: bothEnv, encoding: 'utf8' }),
     /другая сессия Workbench/, 1);
+
+  // 3. Antigravity with ps denied and inherited CLAUDE_CODE_SESSION_ID stays Antigravity and passes product --session <own>.
+  const af = agyFixture(t);
+  const agyWb = path.join(af.agyPack, 'scripts/workbench.mjs');
+  const denyPs = chainStub(af.home, []);
+  const agySession = af.env.ANTIGRAVITY_CONVERSATION_ID;
+  const agyWithInheritedClaude = {
+    ...af.env,
+    CLAUDE_CODE_SESSION_ID: 'inherited-claude-session',
+    TERM_PROGRAM: '',
+    NODE_OPTIONS: '--import=' + pathToFileURL(denyPs).href,
+  };
+  delete agyWithInheritedClaude.CLAUDE_SESSION_ID;
+  const agyProd = ok(spawnSync(process.execPath, [agyWb, 'product', '--session', agySession], { cwd: af.cwd, env: agyWithInheritedClaude, encoding: 'utf8' }));
+  assert.equal(agyProd.root, af.root);
+
+  // 4. Codex with ps denied, CLAUDECODE=1 and inherited CLAUDE_CODE_SESSION_ID does not adopt CLAUDE_CODE_SESSION_ID in currentSession.
+  const denyPsClaude = chainStub(f.env.HOME, []);
+  const codexWithInherited = {
+    ...f.env,
+    CODEX_THREAD_ID: '019a0000-0000-7000-8000-000000000001',
+    CLAUDECODE: '1',
+    CLAUDE_CODE_SESSION_ID: 'inherited-claude-session',
+    NODE_OPTIONS: '--import=' + pathToFileURL(denyPsClaude).href,
+  };
+  delete codexWithInherited.CLAUDE_SESSION_ID;
+  const curCodex = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { currentSession } from ${JSON.stringify(hostModule)}; console.log(currentSession(process.env.CLAUDE_CONFIG_DIR));`],
+  { cwd: f.cwd, env: codexWithInherited, encoding: 'utf8' });
+  assert.equal(curCodex.status, 0, curCodex.stderr);
+  assert.equal(curCodex.stdout.trim(), 'folder-session-other');
 });
 
 test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and second voice as a Claude lead', t => {

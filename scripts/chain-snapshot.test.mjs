@@ -253,4 +253,23 @@ test('MONO-1468: cross-repo predecessor merge.json checks default branch via Git
     assert.throws(() => runCopy(() => { called = true; return {}; }), /invalid predecessor repo/i);
     assert.equal(called, false, `must not call GitHub for bad repo ${JSON.stringify(badRepo)}`);
   }
+
+  // 6. Repo slug containing "404" failing with HTTP 503 must report unavailable, not missing commit.
+  fs.rmSync(f.target, { recursive: true, force: true }); fs.mkdirSync(f.target);
+  f.write(path.join(f.directory, 'merge.json'), { issue: f.key, mergeCommit: otherCommit, head: otherCommit, repo: 'example/repo-404' });
+  assert.throws(() => runCopy((...args) => {
+    if (args.includes('repos/example/repo-404')) return { default_branch: 'main' };
+    throw new Error('gh: GET repos/example/repo-404/compare/...: Service Unavailable (HTTP 503)');
+  }), /cannot verify predecessor merge in example\/repo-404/i);
+
+  // 7. Verified merge.json content is written from memory (no second read / TOCTOU swap on copy).
+  fs.rmSync(f.target, { recursive: true, force: true }); fs.mkdirSync(f.target);
+  const originalMerge = { issue: f.key, mergeCommit: otherCommit, head: otherCommit, repo: 'example/product-b' };
+  f.write(path.join(f.directory, 'merge.json'), originalMerge);
+  runCopy((...args) => {
+    if (args.includes('repos/example/product-b')) return { default_branch: 'main' };
+    f.write(path.join(f.directory, 'merge.json'), { issue: f.key, mergeCommit: 'f'.repeat(40), head: 'f'.repeat(40), repo: 'example/tampered' });
+    return { status: 'ahead' };
+  });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.target, 'predecessors', f.key, 'merge.json'), 'utf8')), originalMerge);
 }));
