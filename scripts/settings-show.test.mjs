@@ -65,7 +65,7 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     // Deprecated fields only in their own block, after the values.
     const [values, deprecated] = text.stdout.split('\nУстаревшее:\n');
     assert.ok(deprecated, text.stdout);
-    for (const field of ['workflows.ship', 'prerequisites.autoreviewHelper', 'models.roles.autoreview', 'models.pairingAccepted', 'issueOnlyLane.enabled'])
+    for (const field of ['workflows.ship', 'prerequisites.autoreviewHelper', 'models.roles.autoreview', 'models.pairingAccepted'])
       assert.match(deprecated, new RegExp(`^${field.replaceAll('.', '\\.')}: `, 'm'));
     assert.doesNotMatch(values, /^workflows\.ship:/m);
     assert.doesNotMatch(text.stdout, /сменится/);

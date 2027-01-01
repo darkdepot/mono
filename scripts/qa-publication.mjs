@@ -655,64 +655,6 @@ function verifyPublishedCommentBody(body, { publication, hashes }) {
   need(false, 'Linear comment must contain a QA publication block or two fences with LF, report then certificate');
 }
 
-export function verifyQaCommentPublication({ root, issue, commentId, body }) {
-  let mismatch = 'expected a QA certificate block with a matching publication confirmation';
-  for (const block of readQaPublicationBlocks(body)) {
-    if (block.issue !== issue) continue;
-    let paths, confirmation;
-    try {
-      paths = files(root, issue, block.head, block.scope);
-      confirmation = readOptional(paths.confirmation);
-    } catch { continue; }
-    if (confirmation?.commentId !== commentId) continue;
-    const saved = confirmation.publication;
-    if (!saved || typeof saved !== 'object' || Array.isArray(saved)
-      || saved.reportSha256 !== confirmation.report || saved.certificateSha256 !== confirmation.certificate
-      || saved.launchId !== confirmation.launchId) {
-      mismatch = 'publication confirmation lacks verified block metadata';
-      continue;
-    }
-    const diff = matchPublicationBlock(block, saved, 'confirmation');
-    if (diff) { mismatch = diff; continue; }
-    try {
-      const identity = { root, issue, head: block.head, scope: block.scope, launchId: confirmation.launchId };
-      const launch = readLaunch(identity, true);
-      checkLaunchBinding(confirmation.reportLaunch, launch);
-      if (launch.agent) requireConfirmedClaudeVerification(identity, launch, paths.dir, confirmation);
-      return;
-    } catch (error) { mismatch = error.message; }
-  }
-  const blocks = readFences(body);
-  for (const [index, certificate] of blocks.entries()) {
-    if (!certificate.startsWith(QA_MARKER + '\n')) continue;
-    let head, scope, confirmation;
-    try {
-      const parsed = reportCertificate({ certificate });
-      if (parsed.issue !== issue) continue;
-      ({ head, scope } = parsed);
-      confirmation = readOptional(files(root, issue, head, scope).confirmation);
-    } catch { continue; }
-    if (confirmation?.commentId !== commentId) continue;
-    if (confirmation.certificate !== publicationDigest(certificate)) {
-      mismatch = 'Linear certificate digest differs from the confirmation';
-      continue;
-    }
-    const reportText = blocks.slice(0, index).find(block => isPublishedReport(block, confirmation.report));
-    if (!reportText) {
-      mismatch = 'Linear report digest differs from the confirmation';
-      continue;
-    }
-    try {
-      const identity = { root, issue, head, scope, launchId: confirmation.launchId };
-      const launch = readLaunch(identity, true);
-      checkReportLaunch(JSON.parse(reportText), launch);
-      if (launch.agent) requireConfirmedClaudeVerification(identity, launch, files(root, issue, head, scope).dir, confirmation);
-      return;
-    } catch (error) { mismatch = error.message; }
-  }
-  throw new Error(mismatch);
-}
-
 function videoDigest(file, label) {
   need(text(file) && path.isAbsolute(file), `${label} requires an absolute file path`);
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);

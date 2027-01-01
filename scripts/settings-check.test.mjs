@@ -117,7 +117,7 @@ test('«было / станет»: only listed deprecated fields and pair record
   for (const field of ['prerequisites', 'deployApproval']) assert.equal(Object.hasOwn(after, field), false);
   assert.deepEqual(after.workflows, { documentation: 'fixture docs workflow', deploy: 'fixture deploy text: run the fixture release by hand' });
   assert.deepEqual(after.artifactRoots, ['plans']);
-  assert.deepEqual(after.issueOnlyLane, { ownerPrincipal: owner });
+  assert.deepEqual(after.issueOnlyLane, { enabled: true, ownerPrincipal: owner });
   assert.deepEqual(after.orchestration, { delivery: { evidenceLimitSec: 6000 }, ship: { greptile: { mode: 'none' } } });
   assert.equal(Object.hasOwn(after.models, 'pairingAccepted'), false);
   assert.equal(Object.hasOwn(after.models.roles, 'autoreview'), false);
@@ -325,11 +325,35 @@ test('U17: a file rewritten by this release with a later design.tool figma and a
 });
 
 test('a file that already fails the config check shows that line; the rewrite does not add a failure', async t => {
-  const f = fixture(t, oldShape({ issueOnlyLane: { enabled: true, ownerPrincipal: '<set team name>' } }));
+  const f = fixture(t, oldShape({ linearTeam: '<set team name>', issueOnlyLane: { enabled: '<set team name>', ownerPrincipal: '<set owner>' } }));
   const result = await settingsCheck(f.options);
   assert.match(result.text, /файл и сейчас не проходит проверку \(Project config contains unresolved <\.\.\.> placeholder\)/);
   await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
-  assert.deepEqual(f.read().issueOnlyLane, { ownerPrincipal: '<set team name>' });
+  assert.deepEqual(f.read().issueOnlyLane, { enabled: '<set team name>', ownerPrincipal: '<set owner>' });
+});
+
+test('MONO-1492: issueOnlyLane in new-shape settings is accepted without errors or rewrite offers', async t => {
+  for (const lane of [
+    { enabled: true, ownerPrincipal: owner },
+    { enabled: false },
+    { enabled: '<set team name>' },
+    { ownerPrincipal: owner },
+    { enabled: true, ownerPrincipal: '  ' },
+    {},
+  ]) {
+    const f = fixture(t, {
+      schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture',
+      languages: { linear: 'Russian', repo: 'English' }, issueOnlyLane: lane,
+    });
+    assert.equal(isOldShape(f.read()), false, JSON.stringify(lane));
+    const result = await settingsCheck(f.options);
+    assert.equal(rewriteOffer(result), undefined, JSON.stringify(lane));
+    assert.deepEqual(result.errors, [], JSON.stringify(lane));
+    assert.equal(result.text, '', JSON.stringify(lane));
+    const check = spawnSync(process.execPath, [path.join(OWN, 'scripts/project-config.mjs'), '--repo', f.repo, '--check'], { encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stdout + check.stderr);
+    assert.doesNotMatch(check.stdout + check.stderr, /issueOnlyLane|Warning/);
+  }
 });
 
 test('the command never stops a stage entry and prints nothing for a new-shape file without offers', t => {

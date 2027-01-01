@@ -64,7 +64,7 @@ function input() {
 function expectCode(options, code) {
   const result = checkIdea(options);
   assert.equal(result.code, code, JSON.stringify(options));
-  assert.equal(result.ok, ['pass', 'legacy-before-cutoff', 'legacy-migrate', 'issue-only'].includes(code));
+  assert.equal(result.ok, ['pass', 'legacy-before-cutoff', 'legacy-migrate'].includes(code));
   assert.equal(result.digest, digest({ projectId: result.projectId, recordId: result.recordId, fingerprint: result.fingerprint, code }));
   assert.deepEqual(Object.keys(result).sort(), ['ok', 'code', 'projectId', 'recordId', 'fingerprint', 'digest'].sort());
   return result;
@@ -207,12 +207,17 @@ test('malformed input and incomplete pagination fail closed with closed codes', 
   for (const [mutate, code] of cases) { const options = input(); mutate(options); expectCode(options, code); }
 });
 
-test('issue-only accepts only the resolver seam with approved-fresh', () => {
-  const seam = { package_kind: 'issue-only', lifecycle_state_entity: 'issue', behavioral_oracle: {}, risk_class: 'standard', approval_status: 'approved-fresh' };
-  const result = expectCode({ mode: 'approved', since: '2026-10-17', issueOnlySeam: seam }, 'issue-only');
-  assert.equal(result.projectId, null); assert.equal(result.recordId, null); assert.equal(result.fingerprint, null);
-  for (const approval_status of ['approved', 'stale', 'pending', null]) expectCode({ ...input(), project: null, issueOnlySeam: { ...seam, approval_status } }, 'no-record');
-  expectCode({ ...input(), project: null, issueOnlySeam: { ...seam, package_kind: 'project-first' } }, 'no-record');
+test('planted issue-only.json on a Project snapshot fails closed with other-project', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-planted-'));
+  try {
+    fs.cpSync(path.join(import.meta.dirname, 'fixtures/idea-gate/project'), dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'issue-only.json'), JSON.stringify({ seam: { package_kind: 'issue-only', approval_status: 'approved-fresh' } }));
+    const res = cli(['check', '--mode', 'approved', '--snapshot', dir, '--config', path.join(dir, 'config.json')]);
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stdout, /^idea-gate: fail: other-project project=59c079b6-fc26-40a6-ba19-9467674fa637$/m);
+    expectCode({ ...input(), issueOnlyMarker: true }, 'other-project');
+    expectCode({ mode: 'approved', since: '2026-10-17', issueOnlyMarker: true }, 'no-record');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('section failures are closed codes; headings inside fences are literal; inline code is opaque', () => {
@@ -348,17 +353,19 @@ test('CLI config loading rejects empty or whitespace-padded heading names', () =
 }));
 
 test('complete snapshot examples pass through CLI and exported API with the same verdicts', () => {
-  for (const [name, code] of [['project', 'pass'], ['legacy', 'legacy-before-cutoff'], ['issue-only', 'issue-only']]) {
+  for (const [name, code] of [['project', 'pass'], ['legacy', 'legacy-before-cutoff']]) {
     const root = path.join(import.meta.dirname, 'fixtures/idea-gate', name);
     const result = cli(['check', '--mode', 'approved', '--snapshot', root, '--config', path.join(root, 'config.json')]);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     const actual = JSON.parse(result.stdout.trim().split('\n')[1]);
     assert.equal(actual.code, code);
     const json = name => JSON.parse(fs.readFileSync(path.join(root, name)));
-    const options = { mode: 'approved', since: '2026-10-17' };
-    if (name === 'issue-only') options.issueOnlySeam = json('issue-only.json').seam;
-    else Object.assign(options, { project: json('idea/project.json'), records: json('idea/idea-records.json'),
-      approval: { ...json('approval.json'), body: fs.readFileSync(path.join(root, 'approval.md'), 'utf8') }, issueContext: json('issue-context.json') });
+    const options = {
+      mode: 'approved', since: '2026-10-17',
+      project: json('idea/project.json'), records: json('idea/idea-records.json'),
+      approval: { ...json('approval.json'), body: fs.readFileSync(path.join(root, 'approval.md'), 'utf8') },
+      issueContext: json('issue-context.json'),
+    };
     assert.deepEqual(actual, expectCode(options, code));
   }
 });
