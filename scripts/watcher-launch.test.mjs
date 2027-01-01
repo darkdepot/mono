@@ -18,7 +18,8 @@ import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { verifyIdeaArtifact } from './orchestrator/command-state.mjs';
 import { checkIdea, ideaFingerprint } from './idea-gate.mjs';
-import { preapplyRollbackBody, attemptLockFile, recordLaunchRefusal, assertNoLivePendingSpawn } from './orchestrator/launch.mjs';
+import { preapplyRollbackBody, attemptLockFile, recordLaunchRefusal, assertNoLivePendingSpawn, pendingSpawnStatus } from './orchestrator/launch.mjs';
+import { processInfo } from './runtime.mjs';
 import { cleanAttempt } from './cleanup.mjs';
 import { monoHome } from './mono-home.mjs';
 import { createHash } from 'node:crypto';
@@ -1306,4 +1307,135 @@ process.exit(res.status ?? 1);
     if (newWorkerPid) { try { await stopped(newWorkerPid); } catch {} }
     await f.cleanup();
   }
+});
+
+test('MONO-1477: pendingSpawnStatus skips disappeared or zombie bystander processes on re-read and still refuses live unreadable processes or broken ps', async t => {
+  const uid = process.getuid?.() ?? 0;
+  const now = Date.now();
+  const baseEntry = {
+    issue: 'MONO-1477',
+    attempt: 1,
+    log: '/tmp/a1.jsonl',
+    pendingSpawn: { attempt: 1, kind: 'spawn', startedAt: new Date(now).toISOString(), tempDir: '/tmp/mono-147700' },
+  };
+  const bystander = { pid: 424243, ppid: 1, group: 424243, state: 'S', uid, procStart: 'Fri Jan  1 14:00:00 2027', procStartEpoch: now };
+
+  await t.test('bystander disappears between process list and env read (skipped via single re-read)', () => {
+    let infoReads = 0;
+    let tableReads = 0;
+    const status = pendingSpawnStatus(baseEntry, {
+      readBootUuid: () => null,
+      readProcessTable: () => (++tableReads === 1 ? [bystander] : []),
+      readProcessInfo: pid => { infoReads++; assert.equal(pid, bystander.pid); return null; },
+      checkTempRoot: () => 'unavailable',
+      kill: () => {},
+      ownPid: process.pid,
+      ownUid: uid,
+    });
+    assert.deepEqual(status, { pending: true, dead: true, reason: 'verified-absent' });
+    assert.equal(infoReads, 1);
+  });
+
+  await t.test('bystander becomes zombie after process list (kill(0) succeeds, re-read sees Z+ -> skipped)', () => {
+    let infoReads = 0;
+    const status = pendingSpawnStatus(baseEntry, {
+      readBootUuid: () => null,
+      readProcessTable: () => [bystander],
+      readProcessInfo: () => { infoReads++; return { ...bystander, state: 'Z+' }; },
+      checkTempRoot: () => 'unavailable',
+      kill: () => {},
+      ownPid: process.pid,
+      ownUid: uid,
+    });
+    assert.deepEqual(status, { pending: true, dead: true, reason: 'verified-absent' });
+    assert.equal(infoReads, 1);
+  });
+
+  await t.test('bystander exits and PID is reused with different procStart -> skipped', () => {
+    const status = pendingSpawnStatus(baseEntry, {
+      readBootUuid: () => null,
+      readProcessTable: () => [bystander],
+      readProcessInfo: () => ({ ...bystander, procStart: 'Fri Jan  1 14:00:05 2027' }),
+      checkTempRoot: () => 'unavailable',
+      kill: () => {},
+      ownPid: process.pid,
+      ownUid: uid,
+    });
+    assert.deepEqual(status, { pending: true, dead: true, reason: 'verified-absent' });
+  });
+
+  await t.test('real OS zombie child with live kill(0) is skipped by real processInfo re-read', async () => {
+    const helper = spawn('python3', ['-c', `
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+time.sleep(0.05)
+sys.stdout.write(str(pid) + "\\n")
+sys.stdout.flush()
+sys.stdin.read()
+os.waitpid(pid, 0)
+`], { stdio: ['pipe', 'pipe', 'ignore'] });
+    try {
+      const zombiePid = Number(await new Promise((resolve, reject) => {
+        let buf = '';
+        helper.stdout.on('data', chunk => {
+          buf += chunk.toString('utf8');
+          if (buf.includes('\n')) resolve(buf.trim());
+        });
+        helper.once('error', reject);
+        helper.once('exit', code => reject(new Error(`zombie helper exited ${code}`)));
+      }));
+      assert.ok(Number.isInteger(zombiePid) && zombiePid > 1);
+      // Confirm POSIX behavior: kill(zombiePid, 0) succeeds on a real zombie, and processInfo sees its Z state.
+      assert.doesNotThrow(() => process.kill(zombiePid, 0));
+      const realZombie = processInfo(zombiePid);
+      assert.ok(realZombie && /^Z/u.test(realZombie.state), `expected zombie state, got ${JSON.stringify(realZombie)}`);
+      const row = { ...realZombie, state: 'S', procStartEpoch: Date.now() };
+      const status = pendingSpawnStatus(baseEntry, {
+        readBootUuid: () => null,
+        readProcessTable: () => [row],
+        readProcessInfo: processInfo,
+        checkTempRoot: () => 'unavailable',
+        ownPid: process.pid,
+        ownUid: uid,
+      });
+      assert.deepEqual(status, { pending: true, dead: true, reason: 'verified-absent' });
+    } finally {
+      helper.stdin.end();
+      await waitForPidExit(helper.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS }).catch(() => {
+        try { process.kill(helper.pid, 'SIGKILL'); } catch {}
+      });
+    }
+  });
+
+  await t.test('live unreadable process still refuses as unverified-process', () => {
+    let infoReads = 0;
+    const status = pendingSpawnStatus(baseEntry, {
+      readBootUuid: () => null,
+      readProcessTable: () => [bystander],
+      readProcessInfo: () => { infoReads++; return { ...bystander, state: 'S' }; },
+      checkTempRoot: () => 'unavailable',
+      kill: () => {},
+      ownPid: process.pid,
+      ownUid: uid,
+    });
+    assert.deepEqual(status, { pending: true, dead: false, reason: 'unverified-process', pid: bystander.pid });
+    assert.equal(infoReads, 1);
+  });
+
+  await t.test('unavailable ps during state re-read still fails closed', () => {
+    const status = pendingSpawnStatus(baseEntry, {
+      readBootUuid: () => null,
+      readProcessTable: () => [bystander],
+      readProcessInfo: () => { throw new Error('ps failed'); },
+      checkTempRoot: () => 'unavailable',
+      kill: () => {},
+      ownPid: process.pid,
+      ownUid: uid,
+    });
+    assert.equal(status.pending, true);
+    assert.equal(status.dead, false);
+    assert.equal(status.reason, 'ps-unavailable');
+  });
 });

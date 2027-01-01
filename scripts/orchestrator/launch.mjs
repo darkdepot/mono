@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, modelFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot, processTable, readProcessTempRootMarker } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, modelFamily, MODEL_CAUSE, workerDeathCause, processInfo, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot, processTable, readProcessTempRootMarker } from "../runtime.mjs";
 import { resolvePackSkillPath } from "../host-entry-core.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
@@ -148,9 +148,13 @@ function tempDirReferences(tempDir) {
   return [...names].map(name => name.replace(/\/+$/u, "")).filter(Boolean);
 }
 
+const isExitedState = state => typeof state === "string" && /^[ZX]/u.test(state);
+const normalizeProcStart = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+
 export function pendingSpawnStatus(entry, {
   readBootUuid = currentBootUuid,
-  readProcessTable = () => processTable({ commands: false, epochs: true }),
+  readProcessTable = null,
+  readProcessInfo = null,
   checkTempRoot = readProcessTempRootMarker,
   kill = process.kill,
   ownPid = process.pid,
@@ -167,8 +171,17 @@ export function pendingSpawnStatus(entry, {
   const tempRefs = tempDirReferences(pending.tempDir);
   if (!tempRefs.length) return { pending: true, dead: false, reason: "missing-temp-dir" };
 
+  const loadTable = readProcessTable ?? (() => processTable({ commands: false, epochs: true }));
+  const loadProcess = readProcessInfo ?? (readProcessTable
+    ? pid => {
+      const refreshed = readProcessTable();
+      if (!Array.isArray(refreshed)) throw new Error("process table unavailable");
+      return refreshed.find(item => item.pid === pid) ?? null;
+    }
+    : pid => processInfo(pid));
+
   let rows;
-  try { rows = readProcessTable(); }
+  try { rows = loadTable(); }
   catch (error) { return { pending: true, dead: false, reason: "ps-unavailable", detail: error?.message ?? String(error) }; }
   if (!Array.isArray(rows)) return { pending: true, dead: false, reason: "ps-unavailable" };
 
@@ -180,12 +193,19 @@ export function pendingSpawnStatus(entry, {
   const startedMs = Date.parse(pending.startedAt ?? "");
   const startThreshold = Number.isFinite(startedMs) ? Math.floor(startedMs / 1000) * 1000 - 2000 : null;
   for (const row of rows) {
-    if (row.state?.startsWith("Z") || !Number.isSafeInteger(row.pid) || row.pid <= 1 || ancestors.has(row.pid)) continue;
+    if (isExitedState(row.state) || !Number.isSafeInteger(row.pid) || row.pid <= 1 || ancestors.has(row.pid)) continue;
     if (ownUid !== null && Number.isInteger(row.uid) && row.uid !== ownUid) continue;
     if (startThreshold !== null && Number.isFinite(row.procStartEpoch) && row.procStartEpoch < startThreshold) continue;
     const verdict = checkTempRoot(row, tempRefs);
     if (verdict === "matched") return { pending: true, dead: false, reason: "live-process", pid: row.pid };
     if (verdict === "unavailable") {
+      let fresh;
+      try { fresh = loadProcess(row.pid); }
+      catch (error) { return { pending: true, dead: false, reason: "ps-unavailable", detail: error?.message ?? String(error) }; }
+      if (!fresh || isExitedState(fresh.state)) continue;
+      const oldStart = normalizeProcStart(row.procStart);
+      const freshStart = normalizeProcStart(fresh.procStart);
+      if (oldStart && freshStart && oldStart !== freshStart) continue;
       let stillAlive = false;
       try { kill(row.pid, 0); stillAlive = true; }
       catch (error) { stillAlive = error?.code === "EPERM"; }
