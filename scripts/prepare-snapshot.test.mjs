@@ -119,6 +119,17 @@ test('Blocked by requires --package-issues and validates predecessors via copyCh
   const rRen = prepareSnapshot({ issue: 'REN-10', out: path.join(dir, 'b4'), approvalComment: 'c-idea', inputs: [renamedBlocked], packageIssues: ['TEST-9', 'TEST-10'], predecessorsRoot: preds, repo, base: head });
   assert.equal(rRen.ok, true, JSON.stringify(rRen));
   assert.equal(fs.existsSync(path.join(dir, 'b4/predecessors/REN-9/merge.json')), true);
+
+  // MONO-1468: cross-repo predecessor merge.json passes prepareSnapshot via GitHub API check.
+  const otherCommit = 'd'.repeat(40);
+  wj(path.join(preds, 'TEST-9/merge.json'), { issue: 'TEST-9', mergeCommit: otherCommit, head: otherCommit, repo: 'example/other-repo' });
+  const rCross = prepareSnapshot({
+    issue: 'TEST-10', out: path.join(dir, 'b5'), approvalComment: 'c-idea', inputs: [blocked],
+    packageIssues: ['TEST-9', 'TEST-10'], predecessorsRoot: preds, repo, base: head,
+    ghJson: (...args) => args.includes('repos/example/other-repo') ? { default_branch: 'main' } : { status: 'ahead' },
+  });
+  assert.equal(rCross.ok, true, JSON.stringify(rCross));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'b5/predecessors/TEST-9/merge.json'), 'utf8')).repo, 'example/other-repo');
 });
 
 test('dispatchIdea reports exact missing files alongside idea-gate: fail: read-failed project=null', t => {

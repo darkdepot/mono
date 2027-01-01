@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
@@ -18,7 +18,7 @@ import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { verifyIdeaArtifact } from './orchestrator/command-state.mjs';
 import { checkIdea, ideaFingerprint } from './idea-gate.mjs';
-import { preapplyRollbackBody } from './orchestrator/launch.mjs';
+import { preapplyRollbackBody, attemptLockFile, recordLaunchRefusal, assertNoLivePendingSpawn } from './orchestrator/launch.mjs';
 import { cleanAttempt } from './cleanup.mjs';
 import { monoHome } from './mono-home.mjs';
 import { createHash } from 'node:crypto';
@@ -851,4 +851,459 @@ test('MONO-1437: issue-only dispatch reads risk_class from marker before body, k
     assert.equal(read(projectRun.pins.file).risk, 'risky');
     await stopped(projectRun.pid);
   } finally { await f.cleanup(); }
+});
+
+test('MONO-1468: dispatch reclaims dead attempt lock after kill -9, refuses live holder, and still enforces unresolvedStartup', async () => {
+  const f = fixture();
+  const lockFile = attemptLockFile(f.root, f.issue);
+  const binDir = path.join(f.scratch, 'bin');
+  // Use real /bin/ps so withLock/reclaimLock records and verifies real pid, procStart, and processGroup.
+  fs.rmSync(path.join(binDir, 'ps'), { force: true });
+  const realGit = pass(f.run('which', ['git']));
+  const pauseDir = path.join(f.scratch, 'pause-bin');
+  const heldMarker = path.join(f.scratch, 'lock-held.json');
+  const releaseFlag = path.join(f.scratch, 'release-git');
+  fs.mkdirSync(pauseDir, { recursive: true });
+  // Shim git: when dispatch already holds the attempt lock, signal and pause until releaseFlag or lock holder death.
+  put(path.join(pauseDir, 'git'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const lockFile = ${JSON.stringify(lockFile)};
+const marker = ${JSON.stringify(heldMarker)};
+const release = ${JSON.stringify(releaseFlag)};
+if (fs.existsSync(lockFile) && !fs.existsSync(marker)) {
+  const holder = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+  fs.writeFileSync(marker, JSON.stringify({ holderPid: holder.pid, shimPid: process.pid }));
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(release)) break;
+    try { process.kill(holder.pid, 0); } catch { process.exit(1); }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+}
+const res = spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+`);
+  fs.chmodSync(path.join(pauseDir, 'git'), 0o700);
+  const dispatchArgs = [
+    path.join(f.pack, 'scripts/orchestrator/dispatch.mjs'),
+    '--issue', f.issue, '--root', f.root, '--config', f.config,
+    '--snapshot', f.snapshot, '--skills-root', f.pack,
+    '--worker-writable-roots', path.join(f.scratch, 'writable.json'),
+  ];
+  let firstChild = null, shimPid = null;
+  try {
+    // 1. Spawn dispatch.mjs in its own process group, wait until it holds attemptLockFile, then verify a second live dispatch fails.
+    firstChild = spawn(process.execPath, dispatchArgs, {
+      cwd: f.repo,
+      env: { ...f.env, PATH: `${pauseDir}:${f.env.PATH}` },
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await waitForFileState(heldMarker, file => fs.existsSync(file) && fs.statSync(file).size > 0, {
+      timeoutMs: DEFAULT_CHILD_EMERGENCY_MS, child: firstChild, label: 'first dispatch holds attempt lock',
+    });
+    const marker = read(heldMarker);
+    shimPid = marker.shimPid;
+    assert.equal(marker.holderPid, firstChild.pid);
+    assert.equal(fs.existsSync(lockFile), true);
+
+    const liveContention = f.dispatch();
+    assert.notEqual(liveContention.status, 0);
+    assert.match(liveContention.stderr, /operation locked/u);
+
+    // 2. Hard-kill (SIGKILL / kill -9) the first dispatch while it holds the lock, leaving a dead lock file.
+    process.kill(firstChild.pid, 'SIGKILL');
+    await waitForPidExit(firstChild.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    await waitForPidExit(shimPid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    firstChild = null; shimPid = null;
+    assert.equal(fs.existsSync(lockFile), true, 'SIGKILL must leave the stale attempt lock on disk');
+
+    // 3. Reclaiming a dead lock must NEVER bypass unresolvedStartup for an already-started attempt.
+    recordLaunchRefusal(f.root, f.issue, 1, new Error('simulated unstopped startup'), { pid: 999999, processGroup: 999999 });
+    const blockedByStartup = f.dispatch();
+    assert.notEqual(blockedByStartup.status, 0);
+    assert.match(blockedByStartup.stderr, /refused Claude startup group is unverified/u);
+    fs.rmSync(path.join(f.root, 'launch-refusals', `${f.issue}-a1.json`), { force: true });
+
+    // 4. Put the exact dead lock back (killed dispatch) and retry: now dispatch reclaims the dead lock and succeeds!
+    const deadChild = spawn(process.execPath, dispatchArgs, {
+      cwd: f.repo,
+      env: { ...f.env, PATH: `${pauseDir}:${f.env.PATH}` },
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    firstChild = deadChild;
+    fs.rmSync(heldMarker, { force: true });
+    await waitForFileState(heldMarker, file => fs.existsSync(file) && fs.statSync(file).size > 0, {
+      timeoutMs: DEFAULT_CHILD_EMERGENCY_MS, child: deadChild, label: 'second killed dispatch holds attempt lock',
+    });
+    shimPid = read(heldMarker).shimPid;
+    process.kill(deadChild.pid, 'SIGKILL');
+    await waitForPidExit(deadChild.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    await waitForPidExit(shimPid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    firstChild = null; shimPid = null;
+    assert.equal(fs.existsSync(lockFile), true);
+
+    const retry = JSON.parse(pass(f.dispatch()));
+    assert.equal(retry.attempt, 1);
+
+    // 5. Dead lock + live registered worker: lock is reclaimed, live worker check still refuses a duplicate launch.
+    atomicJson(lockFile, { pid: 99999999, procStart: 'dead-incarnation', processGroup: 99999999 });
+    const dupWhileLive = f.dispatch();
+    assert.notEqual(dupWhileLive.status, 0);
+    assert.match(dupWhileLive.stderr, /live worker is still running/u);
+
+    // 6. Stop worker, plant a dead lock, verify resume.mjs (launch.mjs) also reclaims it and succeeds.
+    await stopped(retry.pid);
+    atomicJson(lockFile, { pid: 99999999, procStart: 'dead-incarnation', processGroup: 99999999 });
+    const resumeFile = path.join(f.scratch, 'resume-after-dead-lock.md');
+    put(resumeFile, 'Continue after reclaimed lock.\n');
+    const resumeReq = path.join(f.scratch, 'resume-after-dead-lock.json');
+    atomicJson(resumeReq, { root: f.root, issue: f.issue, resumeFile });
+    const resumed = JSON.parse(pass(f.call('orchestrator/resume.mjs', '--request', resumeReq)));
+    assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
+    await stopped(resumed.pid);
+  } finally {
+    if (firstChild?.pid) { try { process.kill(firstChild.pid, 'SIGKILL'); } catch {} }
+    if (shimPid) { try { process.kill(shimPid, 'SIGKILL'); } catch {} }
+    await f.cleanup();
+  }
+});
+
+test('MONO-1468: dispatch verifies cross-repo predecessor via gh OUTSIDE attemptLockFile (zero network calls under lock)', async () => {
+  const f = fixture();
+  const lockFile = attemptLockFile(f.root, f.issue);
+  const binDir = path.join(f.scratch, 'bin');
+  const ghTrace = path.join(f.scratch, 'gh-trace.json');
+  const otherCommit = 'c'.repeat(40);
+  put(path.join(binDir, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const traceFile = ${JSON.stringify(ghTrace)};
+const entries = fs.existsSync(traceFile) ? JSON.parse(fs.readFileSync(traceFile, 'utf8')) : [];
+entries.push({ args, lockHeld: fs.existsSync(${JSON.stringify(lockFile)}) });
+fs.writeFileSync(traceFile, JSON.stringify(entries));
+if (args.includes('repos/example/other-repo')) {
+  console.log(JSON.stringify({ default_branch: 'main' }));
+} else if (args.includes(${JSON.stringify(`repos/example/other-repo/compare/${otherCommit}...main?per_page=1`)})) {
+  console.log(JSON.stringify({ status: 'identical' }));
+} else {
+  process.exit(1);
+}
+`);
+  fs.chmodSync(path.join(binDir, 'gh'), 0o700);
+  try {
+    // Configure predecessor MONO-998 merged in another repository.
+    ideaDispatchFixture(f.snapshot, f.issue, input => {
+      input.context.blockedBy = ['MONO-998'];
+      input.context.packageIssues = ['MONO-998', f.issue];
+    });
+    atomicJson(path.join(f.snapshot, 'predecessors/MONO-998/merge.json'), {
+      issue: 'MONO-998', mergeCommit: otherCommit, head: otherCommit, repo: 'example/other-repo',
+    });
+    atomicJson(path.join(f.snapshot, 'predecessors/MONO-998/code-report.json'), {
+      issue: 'MONO-998', phase: 'code', phase_result: 'implemented-needs-preflight', head: otherCommit,
+      criteria: [{ criterion: 'API ready' }],
+    });
+    const launched = JSON.parse(pass(f.dispatch()));
+    await stopped(launched.pid);
+    const trace = read(ghTrace);
+    assert.equal(trace.length, 2, 'gh should be called once for repo metadata and once for compare');
+    assert.equal(trace.every(entry => entry.lockHeld === false), true, 'gh must never run while attemptLockFile is held');
+    const copied = read(path.join(launched.snapshot, 'predecessors/MONO-998/merge.json'));
+    assert.equal(copied.repo, 'example/other-repo');
+  } finally { await f.cleanup(); }
+});
+
+test('MONO-1468 R1: pendingSpawn blocks duplicate worker after SIGKILL between beforeSpawn and PID write, clears on normal launch, and fails closed without ps', async () => {
+  const f = fixture();
+  const lockFile = attemptLockFile(f.root, f.issue);
+  const workersFile = path.join(f.root, 'workers.json');
+  const binDir = path.join(f.scratch, 'bin');
+  fs.rmSync(path.join(binDir, 'ps'), { force: true });
+  const realPs = pass(f.run('which', ['ps']));
+  const trapDir = path.join(f.scratch, 'trap-ps');
+  const brokenPsDir = path.join(f.scratch, 'broken-ps');
+  const spawnedMarker = path.join(f.scratch, 'spawned-before-pid.json');
+  fs.mkdirSync(trapDir, { recursive: true });
+  fs.mkdirSync(brokenPsDir, { recursive: true });
+  // Trap ps when launchTransport calls processStart(child.pid) right after spawn() and BEFORE post-spawn workers.json write.
+  put(path.join(trapDir, 'ps'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const workersFile = ${JSON.stringify(workersFile)};
+const lockFile = ${JSON.stringify(lockFile)};
+const marker = ${JSON.stringify(spawnedMarker)};
+const issue = ${JSON.stringify(f.issue)};
+const args = process.argv.slice(2);
+const pIdx = args.indexOf('-p');
+const targetPid = pIdx >= 0 ? Number(args[pIdx + 1]) : null;
+if (targetPid && fs.existsSync(workersFile) && fs.existsSync(lockFile) && !fs.existsSync(marker)) {
+  const reg = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
+  const holder = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+  if (reg[issue] && reg[issue].pid === null && targetPid !== holder.pid) {
+    fs.writeFileSync(marker, JSON.stringify({ dispatchPid: holder.pid, workerPid: targetPid, shimPid: process.pid }));
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      try { process.kill(holder.pid, 0); } catch { process.exit(1); }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+}
+const res = spawnSync(${JSON.stringify(realPs)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+`);
+  fs.chmodSync(path.join(trapDir, 'ps'), 0o700);
+  put(path.join(brokenPsDir, 'ps'), '#!/bin/sh\nexit 1\n');
+  fs.chmodSync(path.join(brokenPsDir, 'ps'), 0o700);
+  const dispatchArgs = [
+    path.join(f.pack, 'scripts/orchestrator/dispatch.mjs'),
+    '--issue', f.issue, '--root', f.root, '--config', f.config,
+    '--snapshot', f.snapshot, '--skills-root', f.pack,
+    '--worker-writable-roots', path.join(f.scratch, 'writable.json'),
+  ];
+  const resumeFile = path.join(f.scratch, 'resume-pending.md');
+  put(resumeFile, 'Continue after interrupted launch.\n');
+  const resumeReq = path.join(f.scratch, 'resume-pending.json');
+  atomicJson(resumeReq, { root: f.root, issue: f.issue, resumeFile });
+  let dispatchChild = null, shimPid = null, orphanWorkerPid = null;
+  try {
+    // (b) Parent killed AFTER spawn() and BEFORE PID is written to workers.json, while detached worker stays alive.
+    dispatchChild = spawn(process.execPath, dispatchArgs, {
+      cwd: f.repo,
+      env: { ...f.env, PATH: `${trapDir}:${f.env.PATH}` },
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await waitForFileState(spawnedMarker, file => fs.existsSync(file) && fs.statSync(file).size > 0, {
+      timeoutMs: DEFAULT_CHILD_EMERGENCY_MS, child: dispatchChild, label: 'dispatch spawned worker before PID write',
+    });
+    const info = read(spawnedMarker);
+    shimPid = info.shimPid;
+    orphanWorkerPid = info.workerPid;
+    process.kill(dispatchChild.pid, 'SIGKILL');
+    await waitForPidExit(dispatchChild.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    await waitForPidExit(shimPid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    dispatchChild = null; shimPid = null;
+
+    const entryAfterKill = read(workersFile)[f.issue];
+    assert.equal(entryAfterKill.pid, null);
+    assert.ok(entryAfterKill.pendingSpawn, 'pendingSpawn intent must be recorded before spawn');
+
+    // While the detached worker is alive, resume, dispatch and retire --mode retry must all refuse (no second worker!).
+    const resumeWhileLive = f.call('orchestrator/resume.mjs', '--request', resumeReq);
+    assert.notEqual(resumeWhileLive.status, 0, 'resume must not start a second worker while unrecorded worker is live');
+    assert.match(resumeWhileLive.stderr, /interrupted before the worker PID was recorded/u);
+
+    const dispatchWhileLive = f.dispatch();
+    assert.notEqual(dispatchWhileLive.status, 0, 'dispatch must not start a second worker while unrecorded worker is live');
+    assert.match(dispatchWhileLive.stderr, /interrupted before the worker PID was recorded/u);
+
+    const retireWhileLive = f.call('orchestrator/retire.mjs', '--root', f.root, '--issue', f.issue, '--attempt', '1', '--mode', 'retry');
+    assert.notEqual(retireWhileLive.status, 0, 'retire --mode retry must not drop an active unrecorded worker');
+    assert.match(retireWhileLive.stdout + retireWhileLive.stderr, /interrupted before the worker PID was recorded/u);
+
+    // R2-3: stop.mjs when parent died and unrecorded worker is live must refuse with PID, never stamp stopRequested or kill it.
+    const stopWhileLive = f.call('orchestrator/stop.mjs', f.issue, '--root', f.root, '--reason', 'stop during orphan', '--json');
+    assert.notEqual(stopWhileLive.status, 0, 'stop.mjs must refuse when parent died and unrecorded worker is live');
+    assert.match(stopWhileLive.stderr, new RegExp(`PID\\s+${orphanWorkerPid}`));
+    assert.equal(read(workersFile)[f.issue].stopRequested, undefined, 'stop.mjs must not stamp stopRequested while worker is live');
+    assert.doesNotThrow(() => process.kill(orphanWorkerPid, 0), 'stop.mjs must not kill unrecorded PID');
+
+    // (c) Worker exits -> R2-4: an open log reader (tail) must NOT block recovery; (d) normal resume clears pendingSpawn.
+    await stopped(orphanWorkerPid);
+    orphanWorkerPid = null;
+    const savedPending = read(workersFile);
+    const logPath = savedPending[f.issue].log;
+    const logReader = spawn(process.execPath, ['-e', `const fs=require('node:fs'); const fd=fs.openSync(${JSON.stringify(logPath)},'r'); console.log('open'); setInterval(()=>{},1000);`], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    await new Promise(resolve => logReader.stdout.once('data', resolve));
+    let resumeAfterExit;
+    try {
+      resumeAfterExit = f.run(process.execPath, [path.join(f.pack, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq], f.repo);
+    } finally {
+      try { process.kill(logReader.pid, 'SIGKILL'); } catch {}
+      await waitForPidExit(logReader.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+    }
+    assert.equal(resumeAfterExit.status, 0, resumeAfterExit.stderr + resumeAfterExit.stdout);
+    const resumedAfterExit = JSON.parse(resumeAfterExit.stdout.trim());
+    assert.equal(Object.hasOwn(read(workersFile)[f.issue], 'pendingSpawn'), false, 'normal resume must clear pendingSpawn');
+    assert.equal(read(workersFile)[f.issue].pid, resumedAfterExit.pid);
+    await stopped(resumedAfterExit.pid);
+
+    // (a) Parent killed after recording pendingSpawn and BEFORE spawn (no worker spawned):
+    // unavailable ps fails closed (never guesses); working ps proves absent and dispatch succeeds; prior bootUuid also recovers.
+    atomicJson(workersFile, savedPending);
+    const refusedNoPs = spawnSync(process.execPath, dispatchArgs, {
+      cwd: f.repo,
+      env: { ...f.env, PATH: `${brokenPsDir}:${f.env.PATH}` },
+      encoding: 'utf8',
+    });
+    assert.notEqual(refusedNoPs.status, 0, 'unavailable ps must fail closed on pendingSpawn');
+    assert.match(refusedNoPs.stderr, /ps|interrupted before the worker PID was recorded/iu);
+
+    const priorBootPending = {
+      ...savedPending,
+      [f.issue]: {
+        ...savedPending[f.issue],
+        pendingSpawn: { ...savedPending[f.issue].pendingSpawn, bootUuid: '00000000-0000-4000-8000-000000000000' },
+      },
+    };
+    atomicJson(workersFile, priorBootPending);
+    const recoveredPriorBoot = JSON.parse(pass(f.dispatch()));
+    assert.equal(Object.hasOwn(read(workersFile)[f.issue], 'pendingSpawn'), false, 'normal dispatch must clear pendingSpawn');
+    assert.equal(read(workersFile)[f.issue].pid, recoveredPriorBoot.pid);
+    await stopped(recoveredPriorBoot.pid);
+
+    // Same-boot case (a) with working ps: proves absent and dispatch succeeds.
+    atomicJson(workersFile, savedPending);
+    const freshAfterNoSpawn = JSON.parse(pass(f.dispatch()));
+    assert.equal(Object.hasOwn(read(workersFile)[f.issue], 'pendingSpawn'), false, 'normal dispatch must clear pendingSpawn');
+    assert.equal(read(workersFile)[f.issue].pid, freshAfterNoSpawn.pid);
+    await stopped(freshAfterNoSpawn.pid);
+  } finally {
+    if (dispatchChild?.pid) { try { process.kill(dispatchChild.pid, 'SIGKILL'); } catch {} }
+    if (shimPid) { try { process.kill(shimPid, 'SIGKILL'); } catch {} }
+    if (orphanWorkerPid) { try { await stopped(orphanWorkerPid); } catch {} }
+    await f.cleanup();
+  }
+});
+
+test('MONO-1468 R2: resume without tempDir fails closed, stop during resume keeps old PID so watcher emits EVENT:dead, and error hints match context', async () => {
+  const f = fixture();
+  const lockFile = attemptLockFile(f.root, f.issue);
+  const workersFile = path.join(f.root, 'workers.json');
+  const binDir = path.join(f.scratch, 'bin');
+  fs.rmSync(path.join(binDir, 'ps'), { force: true });
+  const realPs = pass(f.run('which', ['ps']));
+  const trapDir = path.join(f.scratch, 'trap-resume-ps');
+  const resumeMarker = path.join(f.scratch, 'resume-before-pid.json');
+  const resumeRelease = path.join(f.scratch, 'resume-release');
+  fs.mkdirSync(trapDir, { recursive: true });
+  // Trap resume.mjs right after spawn() (when processStart(newPid) runs) and BEFORE post-spawn workers.json write.
+  put(path.join(trapDir, 'ps'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const workersFile = ${JSON.stringify(workersFile)};
+const lockFile = ${JSON.stringify(lockFile)};
+const marker = ${JSON.stringify(resumeMarker)};
+const release = ${JSON.stringify(resumeRelease)};
+const issue = ${JSON.stringify(f.issue)};
+const args = process.argv.slice(2);
+const pIdx = args.indexOf('-p');
+const targetPid = pIdx >= 0 ? Number(args[pIdx + 1]) : null;
+if (targetPid && fs.existsSync(workersFile) && fs.existsSync(lockFile) && !fs.existsSync(marker)) {
+  const reg = JSON.parse(fs.readFileSync(workersFile, 'utf8'));
+  const holder = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+  if (reg[issue]?.pendingSpawn?.kind === 'resume' && targetPid !== holder.pid && targetPid !== reg[issue].pid) {
+    fs.writeFileSync(marker, JSON.stringify({ resumePid: holder.pid, workerPid: targetPid }));
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline && !fs.existsSync(release)) {
+      try { process.kill(holder.pid, 0); } catch { process.exit(1); }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+}
+const res = spawnSync(${JSON.stringify(realPs)}, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+`);
+  fs.chmodSync(path.join(trapDir, 'ps'), 0o700);
+  const resumeFile = path.join(f.scratch, 'resume-r2.md');
+  put(resumeFile, 'Continue R2.\n');
+  const resumeReq = path.join(f.scratch, 'resume-r2.json');
+  atomicJson(resumeReq, { root: f.root, issue: f.issue, resumeFile });
+  let resumeChild = null, newWorkerPid = null;
+  try {
+    // Launch initial attempt and stop its worker cleanly.
+    const first = JSON.parse(pass(f.dispatch()));
+    const oldPid = first.pid;
+    await stopped(oldPid);
+
+    // 1. R2 defect 1: resume without tempDir (e.g. tempDir unavailable while journal runner hasn't opened log yet) must refuse.
+    const regBefore = read(workersFile);
+    const noTempEntry = {
+      ...regBefore[f.issue],
+      pendingSpawn: { attempt: 1, kind: 'resume', startedAt: new Date().toISOString() },
+    };
+    delete noTempEntry.tempDir;
+    atomicJson(workersFile, { ...regBefore, [f.issue]: noTempEntry });
+    const resumeNoTemp = f.call('orchestrator/resume.mjs', '--request', resumeReq);
+    assert.notEqual(resumeNoTemp.status, 0, 'resume without tempDir in pendingSpawn must refuse instead of launching a duplicate');
+    assert.match(resumeNoTemp.stderr, /tempDir/u);
+    atomicJson(workersFile, regBefore);
+
+    // 2. R2 defect 2: stop during resume (before new PID is written) must NOT erase old PID or poison new PID with stopRequested.pid=null.
+    resumeChild = spawn(process.execPath, [path.join(f.pack, 'scripts/orchestrator/resume.mjs'), '--request', resumeReq], {
+      cwd: f.repo,
+      env: { ...f.env, PATH: `${trapDir}:${f.env.PATH}` },
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    await waitForFileState(resumeMarker, file => fs.existsSync(file) && fs.statSync(file).size > 0, {
+      timeoutMs: DEFAULT_CHILD_EMERGENCY_MS, child: resumeChild, label: 'resume spawned new worker before PID write',
+    });
+    newWorkerPid = read(resumeMarker).workerPid;
+    const midEntry = read(workersFile)[f.issue];
+    assert.equal(midEntry.pid, oldPid, 'resume must preserve old pid until atomic post-spawn update');
+    assert.equal(midEntry.pendingSpawn?.kind, 'resume');
+
+    const stopDuringResume = f.call('orchestrator/stop.mjs', f.issue, '--root', f.root, '--reason', 'stop mid-resume', '--json');
+    assert.notEqual(stopDuringResume.status, 0, 'stop.mjs during resume with live new worker must refuse');
+    assert.match(stopDuringResume.stderr, new RegExp(`PID\\s+${newWorkerPid}`));
+    assert.equal(read(workersFile)[f.issue].stopRequested, undefined, 'stop.mjs must not stamp stopRequested while resume worker is live');
+
+    // Release resume so it finishes writing newWorkerPid and clears pendingSpawn, then kill newWorkerPid -> watcher must emit EVENT:dead!
+    const resumeDone = new Promise(resolve => resumeChild.once('close', resolve));
+    put(resumeRelease, 'go');
+    assert.equal(await resumeDone, 0);
+    resumeChild = null;
+    const afterResume = read(workersFile)[f.issue];
+    assert.equal(afterResume.pid, newWorkerPid);
+    assert.equal(Object.hasOwn(afterResume, 'pendingSpawn'), false);
+    await stopped(newWorkerPid);
+    newWorkerPid = null;
+
+    // Also verify a stale stopRequested bound to oldPid does not hide death of newWorkerPid from watcher.
+    const aged = new Date(Date.now() - 400_000);
+    fs.utimesSync(afterResume.log, aged, aged);
+    atomicJson(workersFile, {
+      [f.issue]: {
+        ...afterResume,
+        stopRequested: { at: new Date().toISOString(), reason: 'old stop', by: 'orchestrator', pid: oldPid },
+      },
+    });
+    const watchOut = pass(f.call('watch-workers.mjs', '--root', f.root, '--once'));
+    assert.match(watchOut, new RegExp(`EVENT:dead\\s+${f.issue}\\b`));
+
+    // 3. Verify error wording for unverified process (no advice to kill foreign process) and initial Claude launch (hints dispatch, not resume).
+    assert.throws(
+      () => assertNoLivePendingSpawn(
+        { issue: f.issue, attempt: 1, log: '/tmp/a1.jsonl', pendingSpawn: { attempt: 1, kind: 'spawn', startedAt: new Date().toISOString(), tempDir: '/tmp/mono-123456' } },
+        {
+          readBootUuid: () => null,
+          readProcessTable: () => [{ pid: 424242, ppid: 1, group: 424242, state: 'S', uid: process.getuid?.() ?? 0, procStart: 'now', procStartEpoch: Date.now() }],
+          checkTempRoot: () => 'unavailable',
+          kill: () => {},
+          ownPid: process.pid,
+        },
+      ),
+      error => /связь с этой попыткой не установлена/u.test(error.message) &&
+        /424242/.test(error.message) &&
+        !/остановите/iu.test(error.message),
+    );
+    assert.throws(
+      () => assertNoLivePendingSpawn(
+        { issue: f.issue, attempt: 1, transport: 'claude-cli', log: '/tmp/a1.jsonl', pendingSpawn: { attempt: 1, kind: 'spawn', startedAt: new Date().toISOString() } },
+        { readBootUuid: () => null },
+      ),
+      error => /dispatch/u.test(error.message) && !/\bresume\b/u.test(error.message),
+    );
+  } finally {
+    put(resumeRelease, 'go');
+    if (resumeChild?.pid) { try { process.kill(resumeChild.pid, 'SIGKILL'); } catch {} }
+    if (newWorkerPid) { try { await stopped(newWorkerPid); } catch {} }
+    await f.cleanup();
+  }
 });

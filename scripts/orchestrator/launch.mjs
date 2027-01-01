@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, modelFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, modelFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot, processTable, readProcessTempRootMarker } from "../runtime.mjs";
 import { resolvePackSkillPath } from "../host-entry-core.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
@@ -52,6 +52,7 @@ export function checkCodexCompatibility() {
 
 const BOOT_UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
 export const attemptLockFile = (root, issue) => path.join(root, "locks", `${issue}.lock`);
+const isLockedError = error => error?.code === "ELOCKED" || /^operation locked:/u.test(error?.message ?? "");
 export const TEMP_DIR_RE = /^mono-[A-Za-z0-9]{6}$/u;
 export function isOwnedCanonicalDir(target) {
   if (typeof target !== "string" || !path.isAbsolute(target)) return false;
@@ -133,6 +134,85 @@ export function isLiveRegisteredWorker(entry, {
     if (currentStart && currentStart !== entry.procStart) return false;
   }
   return true;
+}
+
+function tempDirReferences(tempDir) {
+  if (typeof tempDir !== "string" || !path.isAbsolute(tempDir)) return [];
+  const names = new Set([path.resolve(tempDir)]);
+  try { names.add(fs.realpathSync(tempDir)); } catch {}
+  for (const name of [...names]) {
+    if (name.startsWith("/private/")) names.add(name.slice("/private".length));
+    else if (name.startsWith("/var/") || name.startsWith("/tmp/")) names.add("/private" + name);
+    if (name.startsWith("/System/Volumes/Data/")) names.add(name.slice("/System/Volumes/Data".length));
+  }
+  return [...names].map(name => name.replace(/\/+$/u, "")).filter(Boolean);
+}
+
+export function pendingSpawnStatus(entry, {
+  readBootUuid = currentBootUuid,
+  readProcessTable = () => processTable({ commands: false, epochs: true }),
+  checkTempRoot = readProcessTempRootMarker,
+  kill = process.kill,
+  ownPid = process.pid,
+  ownUid = process.getuid?.() ?? null,
+} = {}) {
+  const pending = entry?.pendingSpawn;
+  if (!pending || typeof pending !== "object" || Array.isArray(pending)) return { pending: false, dead: true };
+  if (typeof pending.bootUuid === "string" && BOOT_UUID_RE.test(pending.bootUuid)) {
+    const currentBoot = readBootUuid();
+    if (typeof currentBoot === "string" && BOOT_UUID_RE.test(currentBoot) && pending.bootUuid !== currentBoot) {
+      return { pending: true, dead: true, reason: "prior-boot" };
+    }
+  }
+  const tempRefs = tempDirReferences(pending.tempDir);
+  if (!tempRefs.length) return { pending: true, dead: false, reason: "missing-temp-dir" };
+
+  let rows;
+  try { rows = readProcessTable(); }
+  catch (error) { return { pending: true, dead: false, reason: "ps-unavailable", detail: error?.message ?? String(error) }; }
+  if (!Array.isArray(rows)) return { pending: true, dead: false, reason: "ps-unavailable" };
+
+  const byPid = new Map(rows.map(row => [row.pid, row]));
+  const ancestors = new Set([ownPid]);
+  for (let cursor = byPid.get(ownPid); cursor && cursor.ppid > 1 && !ancestors.has(cursor.ppid); cursor = byPid.get(cursor.ppid)) {
+    ancestors.add(cursor.ppid);
+  }
+  const startedMs = Date.parse(pending.startedAt ?? "");
+  const startThreshold = Number.isFinite(startedMs) ? Math.floor(startedMs / 1000) * 1000 - 2000 : null;
+  for (const row of rows) {
+    if (row.state?.startsWith("Z") || !Number.isSafeInteger(row.pid) || row.pid <= 1 || ancestors.has(row.pid)) continue;
+    if (ownUid !== null && Number.isInteger(row.uid) && row.uid !== ownUid) continue;
+    if (startThreshold !== null && Number.isFinite(row.procStartEpoch) && row.procStartEpoch < startThreshold) continue;
+    const verdict = checkTempRoot(row, tempRefs);
+    if (verdict === "matched") return { pending: true, dead: false, reason: "live-process", pid: row.pid };
+    if (verdict === "unavailable") {
+      let stillAlive = false;
+      try { kill(row.pid, 0); stillAlive = true; }
+      catch (error) { stillAlive = error?.code === "EPERM"; }
+      if (stillAlive) return { pending: true, dead: false, reason: "unverified-process", pid: row.pid };
+    }
+  }
+  return { pending: true, dead: true, reason: "verified-absent" };
+}
+
+export function assertNoLivePendingSpawn(entry, options = {}) {
+  const status = pendingSpawnStatus(entry, options);
+  if (!status.pending || status.dead) return status;
+  const attempt = entry?.pendingSpawn?.attempt ?? entry?.attempt ?? "?";
+  const log = entry?.log ?? "журнал попытки";
+  const prefix = `предыдущий запуск ${entry?.issue ?? "задачи"} a${attempt} оборвался до записи PID исполнителя (interrupted before the worker PID was recorded)`;
+  const claudeInitial = entry?.transport === "claude-cli" && !Number.isSafeInteger(entry?.processGroup);
+  const nextStep = claudeInitial ? "повторите dispatch" : "повторите dispatch, resume или retire";
+  if (status.reason === "live-process") {
+    throw new Error(`${prefix}; найден живой процесс исполнителя PID ${status.pid} — проверьте PID ${status.pid} и ${log}, дождитесь его завершения или остановите и ${nextStep}`);
+  }
+  if (status.reason === "unverified-process") {
+    throw new Error(`${prefix}; не удалось проверить процесс PID ${status.pid} (связь с этой попыткой не установлена) — проверьте ${log} и ${nextStep}`);
+  }
+  if (status.reason === "ps-unavailable") {
+    throw new Error(`${prefix}; недоступна таблица процессов ps (${status.detail ?? "ошибка"}), нельзя исключить живого исполнителя — восстановите ps, проверьте ${log} и ${nextStep}`);
+  }
+  throw new Error(`${prefix}; в отметке нет tempDir попытки, без перезагрузки нельзя доказать отсутствие процесса — проверьте процессы и ${log}, затем ${nextStep}`);
 }
 
 export function guard(root, resume = false, options = {}) {
@@ -303,6 +383,14 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
     ({ tempDir, created: createdTempDir } = prepareAttemptTempDir(entry));
     if (tempDir) entry.tempDir = tempDir;
     else delete entry.tempDir;
+    const preSpawnBootUuid = currentBootUuid();
+    entry.pendingSpawn = {
+      attempt: entry.attempt,
+      kind: resume ? "resume" : "spawn",
+      startedAt: new Date().toISOString(),
+      ...(preSpawnBootUuid ? { bootUuid: preSpawnBootUuid } : {}),
+      ...(tempDir ? { tempDir } : {}),
+    };
     const options = { cwd: entry.worktree, detached: true,
       stdio: piped ? ["pipe", "ignore", "ignore"] : ["ignore", stdout, stderr],
       env: { ...env,
@@ -338,6 +426,7 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
     registry[entry.issue].procStart = procStart;
     registry[entry.issue].procStartEpoch = procStartEpoch;
     if (bootUuid) registry[entry.issue].bootUuid = bootUuid;
+    delete registry[entry.issue].pendingSpawn;
     Object.assign(registry[entry.issue], { logOffset, stderrOffset });
     const pending = resume && entry.thread_id
       ? { pid: child.pid, thread_id: entry.thread_id, registeredAt: registry[entry.issue].last_activity_at, logOffset }
@@ -354,6 +443,7 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
     appendLedgerLine(path.join(root, "ledger.md"),
       `HALT_AFTER_SPAWN ${entry.issue} a${entry.attempt} pid=${child.pid}: ${haltedAfterSpawn}; worker registered and kept running`);
   }
+  delete entry.pendingSpawn;
   return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset,
     ...(pendingResume && transport.verifyIdentity ? { pendingResume } : {}) };
 }
@@ -433,8 +523,8 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
           onConfirmed?.();
           atomicJson(registryPath, current);
           return { pid, thread_id: threadId };
-        }));
-      } catch (error) { if (error.code !== "ELOCKED") throw error; }
+        }), { reclaim: true });
+      } catch (error) { if (!isLockedError(error)) throw error; }
     } else {
       if (exited) {
         if (transport.startupEvent) throw new Error(state.identity ? "Claude startup missing first successful response; inspect retained logs and retry"
@@ -479,12 +569,12 @@ async function confirmStartup(root, entry, launched, options) {
             throw wrapped;
           }
         }
-      }));
+      }), { reclaim: true });
       if (transport.verifyIdentity) {
         for (let attempt = 1; ; attempt++) {
           try { await recordRefusal(); break; }
           catch (lockError) {
-            if (lockError.refusalCleanup || lockError.code !== "ELOCKED" || attempt >= 20) throw lockError;
+            if (lockError.refusalCleanup || !isLockedError(lockError) || attempt >= 20) throw lockError;
             await new Promise(resolve => setTimeout(resolve, 50));
           }
         }
@@ -509,6 +599,7 @@ export function checkSpawnAvailability(request) {
   guard(request.root);
   const file = path.join(request.root, "workers.json"), registry = readRegistrySafe(request.root);
   const existing = registry[request.issue];
+  assertNoLivePendingSpawn(existing);
   if (isLiveRegisteredWorker(existing))
     throw new Error("Issue already registered; live worker is still running");
   if (releasePin(request)) checkReleaseAvailability(request.root, registry, request.issue);
@@ -587,7 +678,7 @@ export async function spawnWorker(request, preparation = {}) {
     const roots = effectiveGrants(grantRequest, request.root);
     precheckedGrants = { stamp, roots, resolvedRoot: resolvedLocation(request.root) };
   }
-  const runUnderLock = fn => preparation.holdsAttemptLock ? fn() : withLock(attemptLockFile(request.root, request.issue), fn);
+  const runUnderLock = fn => preparation.holdsAttemptLock ? fn() : withLock(attemptLockFile(request.root, request.issue), fn, { reclaim: true });
   const launched = await runUnderLock(async () => {
     guard(request.root);
     checkCodexCompatibility({ root: request.root, transport: transport.transport, packVersion: request.packVersion });
@@ -682,6 +773,7 @@ export async function spawnWorker(request, preparation = {}) {
             guard(request.root);
           }
           const curRegistry = readRegistrySafe(request.root);
+          if (!spawned) assertNoLivePendingSpawn(curRegistry[request.issue]);
           if (!spawned && isLiveRegisteredWorker(curRegistry[request.issue]))
             throw new Error("Issue already registered; live worker is still running");
           hadAttemptsFile = fs.existsSync(attemptsFile);
@@ -837,6 +929,7 @@ export async function resumeWorker(request, options = {}) {
     // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.
     const retiring = retireState(request.root, entry.issue, entry.attempt);
     if (retiring.unfinished || retiring.retired) throw new Error(`retire plan of ${entry.issue} a${entry.attempt} is unfinished; run the same retire.mjs command to finish it`);
+    if (!visible) assertNoLivePendingSpawn(entry);
     if (!visible && isLiveRegisteredWorker(entry)) throw new Error("worker process is still live; resume refused");
     const stranded = strandedByMove(request.root, entry, { newRound: request.reviewRetry === true || request.taskChange !== undefined });
     if (stranded) throw new Error(stranded);
@@ -957,7 +1050,7 @@ export async function resumeWorker(request, options = {}) {
       }
     }
     return { entry: updated, retry: () => retry, pendingChange, ...spawned };
-  });
+  }, { reclaim: true });
   if (launched.waiting) return launched;
   const collector = await startCollector(request.root, launched.entry);
   if (launched.entry.visible) return { attempt: launched.entry.attempt, message: launched.message, collector };

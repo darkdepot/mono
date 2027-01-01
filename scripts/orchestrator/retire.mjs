@@ -13,7 +13,7 @@ import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processGrou
 import { commandFlags, allowedFlags, confirmedShip, retireFiles, attemptDeployContext } from "./command-state.mjs";
 import { collectorStop, CollectorChanged } from "./collector.mjs";
 import { collectorLock, hostGroupState, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
-import { readRegistrySafe, updateRegistryFiles } from "./launch.mjs";
+import { readRegistrySafe, updateRegistryFiles, assertNoLivePendingSpawn } from "./launch.mjs";
 import { stampStopRequested } from "./stop.mjs";
 import { removeReviewSessions, spawnWorktreeCleanup } from "../cleanup.mjs";
 import { enqueueIssueCanceled } from "../linear-sync.mjs";
@@ -718,6 +718,8 @@ export async function retire(options, runtimeOptions = {}) {
     if (entry.stage !== "mono-deliver") refuse(`registry entry of ${issue} is not a delivery attempt`);
     if (!owner) checkStandaloneWorktree(entry);
     const verdict = checkMode(options, entry);
+    try { assertNoLivePendingSpawn(entry); }
+    catch (error) { refuse(error.message); }
     let currentEntry = entry;
     const stopped = await stopAttempt(root, issue, attempt, entry, {
       beforeSignal: () => {

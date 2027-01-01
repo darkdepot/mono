@@ -190,3 +190,86 @@ test('MONO-1403: chain snapshot matches renamed issue and blocker by number agai
   f.write(path.join(f.source, 'issue-context.json'), { issueKey: 'REN-993', blockedBy: ['TEST-993'] });
   assert.throws(() => copyChainSnapshot(f.source, f.target, 'REN-993', approval, f.root, f.base), /cannot depend on itself/);
 }));
+
+test('MONO-1468: cross-repo predecessor merge.json checks default branch via GitHub API and keeps same-repo local', () => fixture(f => {
+  const git = (...args) => execFileSync('git', ['-C', f.root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('remote', 'add', 'origin', 'https://github.com/example/product-a.git');
+  const otherCommit = 'b'.repeat(40);
+  const calls = [];
+  const runCopy = ghJson => copyChainSnapshot(f.source, f.target, 'MONO-993', 'mono-package: start issues=T1:MONO-991,T2:MONO-993', f.root, f.base, { ghJson });
+
+  // 1. Same repo (case-insensitive): stays local, zero GitHub API calls.
+  f.write(path.join(f.directory, 'merge.json'), { issue: f.key, mergeCommit: f.base, head: 'a'.repeat(40), repo: 'Example/Product-A' });
+  const sameRes = runCopy((...args) => { calls.push(args); throw new Error('must not call GitHub for same repo'); });
+  assert.equal(calls.length, 0);
+  assert.equal(sameRes.predecessors[0].mergeCommit, f.base);
+
+  // 2. Other repo with commit on its default branch: verifies via read-only GET and copies report.
+  fs.rmSync(f.target, { recursive: true, force: true }); fs.mkdirSync(f.target);
+  f.write(path.join(f.directory, 'merge.json'), { issue: f.key, mergeCommit: otherCommit, head: otherCommit, repo: 'example/product-b' });
+  const okCalls = [];
+  const otherOk = runCopy((...args) => {
+    okCalls.push(args);
+    if (args.includes('repos/example/product-b')) return { default_branch: 'main' };
+    if (args.includes(`repos/example/product-b/compare/${otherCommit}...main?per_page=1`)) return { status: 'ahead' };
+    throw new Error(`unexpected gh call: ${args.join(' ')}`);
+  });
+  assert.equal(okCalls.length, 2);
+  assert.equal(otherOk.predecessors[0].mergeCommit, otherCommit);
+  assert.equal(otherOk.predecessors[0].repo, 'example/product-b');
+  assert.ok(fs.existsSync(path.join(f.target, 'predecessors', f.key, 'code-report.json')));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.target, 'predecessors', f.key, 'merge.json'), 'utf8')).repo, 'example/product-b');
+
+  // 3. Other repo where commit is NOT on default branch (diverged / behind / 404 on compare): distinct error.
+  fs.rmSync(f.target, { recursive: true, force: true }); fs.mkdirSync(f.target);
+  for (const stub of [
+    (...args) => args.includes('repos/example/product-b') ? { default_branch: 'main' } : { status: 'diverged' },
+    (...args) => args.includes('repos/example/product-b') ? { default_branch: 'main' } : { status: 'behind' },
+    (...args) => {
+      if (args.includes('repos/example/product-b')) return { default_branch: 'main' };
+      throw new Error('gh: Not Found (HTTP 404)');
+    },
+  ]) {
+    assert.throws(() => runCopy(stub), /not on example\/product-b default branch/i);
+  }
+  assert.deepEqual(fs.readdirSync(f.target), []);
+
+  // 4. Unavailable repo (cannot reach/read repo or compare 500): distinct error from missing commit.
+  for (const stub of [
+    () => { throw new Error('gh: Could not resolve host: api.github.com'); },
+    (...args) => {
+      if (args.includes('repos/example/product-b')) return { default_branch: 'main' };
+      throw new Error('gh: HTTP 503 Service Unavailable');
+    },
+  ]) {
+    assert.throws(() => runCopy(stub), /cannot verify predecessor merge in example\/product-b/i);
+  }
+  assert.deepEqual(fs.readdirSync(f.target), []);
+
+  // 5. Invalid repo format: refused BEFORE any GitHub call.
+  for (const badRepo of ['', '   ', 'no-slash', 'a/b/c', '../evil', 'owner/..', './repo', 'https://github.com/a/b', 'owner/repo?x=1', 'owner/repo;id', 42, null]) {
+    let called = false;
+    f.write(path.join(f.directory, 'merge.json'), { issue: f.key, mergeCommit: otherCommit, head: otherCommit, repo: badRepo });
+    assert.throws(() => runCopy(() => { called = true; return {}; }), /invalid predecessor repo/i);
+    assert.equal(called, false, `must not call GitHub for bad repo ${JSON.stringify(badRepo)}`);
+  }
+
+  // 6. Repo slug containing "404" failing with HTTP 503 must report unavailable, not missing commit.
+  fs.rmSync(f.target, { recursive: true, force: true }); fs.mkdirSync(f.target);
+  f.write(path.join(f.directory, 'merge.json'), { issue: f.key, mergeCommit: otherCommit, head: otherCommit, repo: 'example/repo-404' });
+  assert.throws(() => runCopy((...args) => {
+    if (args.includes('repos/example/repo-404')) return { default_branch: 'main' };
+    throw new Error('gh: GET repos/example/repo-404/compare/...: Service Unavailable (HTTP 503)');
+  }), /cannot verify predecessor merge in example\/repo-404/i);
+
+  // 7. Verified merge.json content is written from memory (no second read / TOCTOU swap on copy).
+  fs.rmSync(f.target, { recursive: true, force: true }); fs.mkdirSync(f.target);
+  const originalMerge = { issue: f.key, mergeCommit: otherCommit, head: otherCommit, repo: 'example/product-b' };
+  f.write(path.join(f.directory, 'merge.json'), originalMerge);
+  runCopy((...args) => {
+    if (args.includes('repos/example/product-b')) return { default_branch: 'main' };
+    f.write(path.join(f.directory, 'merge.json'), { issue: f.key, mergeCommit: 'f'.repeat(40), head: 'f'.repeat(40), repo: 'example/tampered' });
+    return { status: 'ahead' };
+  });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.target, 'predecessors', f.key, 'merge.json'), 'utf8')), originalMerge);
+}));
