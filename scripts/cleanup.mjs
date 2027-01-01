@@ -4,10 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { isMain, withLock } from "./runtime.mjs";
+import { isMain, isOwnedCanonicalDir, TEMP_DIR_RE, withLock } from "./runtime.mjs";
 import { currentName } from "./mono-home.mjs";
-import { retireFiles } from "./orchestrator/command-state.mjs";
-import { attemptLockFile, isOwnedCanonicalDir, TEMP_DIR_RE } from "./orchestrator/launch.mjs";
+import { attemptLockFile, retireFiles } from "./orchestrator/command-state.mjs";
 import { dropCodexSessions, reviewSessionsDirectory } from "./review-rounds.mjs";
 
 const SWEEP_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "cleanup-sweep.mjs");

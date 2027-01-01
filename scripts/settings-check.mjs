@@ -31,7 +31,7 @@ import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
-import { deliveryReadiness, workerTransport } from './worker-transport.mjs';
+import { deliveryReadiness, workerRoleSpec } from './model-routing.mjs';
 import { chatHost } from './workbench-host.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -358,7 +358,7 @@ function workerAssignments(config, packRoot) {
   const explicitTransport = config.orchestration?.transport != null;
   return ['worker-default', 'worker-complex'].map(policyRole => {
     const name = workerTransportName(config, policyRole, { packRoot });
-    const transport = workerTransport(name);
+    const transport = workerRoleSpec(name);
     const fallback = !explicitTransport && !explicitWorkerRoute(policyRole, config, packRoot);
     const source = explicitTransport ? 'orchestration.transport'
       : fallback ? `по умолчанию для ${policyRole}` : `семья роли ${policyRole}`;

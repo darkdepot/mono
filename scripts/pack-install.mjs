@@ -13,7 +13,7 @@ import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanit
 import { isBenchRoot, inspectBenchRoot, isProcessStillLive, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
-import { isLiveRegisteredWorker, readRegistrySafe } from './orchestrator/launch.mjs';
+import { isLiveRegisteredWorker, readRegistrySafe } from './legacy-workers.mjs';
 import { hostGroupState, hostRunsInProgress } from './review-rounds.mjs';
 import { configFile, readConfigFile, readGateConfig, settingsFile, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';

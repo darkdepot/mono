@@ -19,8 +19,7 @@ import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, read
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
-import { commandFlags, allowedFlags, registryEntry, confirmedShip, retireState, effectivePins, attemptDeployContext } from './orchestrator/command-state.mjs';
-import { checkStandaloneWorktree } from './orchestrator/retire.mjs';
+import { commandFlags, allowedFlags, registryEntry, confirmedShip, retireState, effectivePins, attemptDeployContext, checkStandaloneWorktree } from './orchestrator/command-state.mjs';
 import { measureChangeSize, measureChangeSizeFromPrFiles, formatSizeLine, attributePathsFor, exclusionCategory } from './change-size.mjs';
 
 // MONO-542: a managed Issue (its key in attempts.json) merges only the request of its registered attempt

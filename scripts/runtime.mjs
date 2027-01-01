@@ -8,7 +8,36 @@ import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelCho
 import { withProfile } from "./model-profiles.mjs";
 import { resolvePackSkillPath } from "./host-entry-core.mjs";
 import { currentName, isMonoHomeName, monoHome } from "./mono-home.mjs";
-import { resolveAgyModel } from "./transports/agy-cli.mjs";
+
+const AGY_EFFORT_SUFFIX = /^(.+)-(none|low|medium|high|xhigh|max)$/u;
+// Passes manual pins directly with separate --model and --effort flags, omits --model
+// for gemini-latest, and still splits already-fused <model>-<effort> names.
+export function resolveAgyModel(model, effort) {
+  if (typeof model !== "string" || !model.trim()) {
+    throw new Error("agy-cli requires a model identifier");
+  }
+  if (model === "gemini-latest") {
+    return { requestedModel: model, baseModel: model, effort: effort ?? null, cliModel: null, cliEffort: effort ?? null, fused: false };
+  }
+  const fused = AGY_EFFORT_SUFFIX.exec(model);
+  if (fused) {
+    const [, baseModel, embedded] = fused;
+    const cliEffort = effort ?? embedded;
+    const cliModel = baseModel === "gemini-latest" ? null : model;
+    return { requestedModel: model, baseModel, effort: cliEffort, cliModel, cliEffort, fused: true };
+  }
+  return { requestedModel: model, baseModel: model, effort: effort ?? null, cliModel: model, cliEffort: effort ?? null, fused: false };
+}
+
+export const TEMP_DIR_RE = /^mono-[A-Za-z0-9]{6}$/u;
+export function isOwnedCanonicalDir(target) {
+  if (typeof target !== "string" || !path.isAbsolute(target)) return false;
+  let st;
+  try { st = fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return false; }
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return false;
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+  try { return fs.realpathSync(target) === target; } catch { return false; }
+}
 
 // Command arguments may spell the Mono folder through its own link (~/.mono or the old name). Every script reads them
 // after this module, so the checks below that require link-free paths see the real folder.

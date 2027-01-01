@@ -13,10 +13,8 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { CHAT_HOSTS, choicesFileOf, packDefaults, readMergedConfig, roleRoute, roleScope, settingsFile } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
-import { namedModelEffort, resolveWebScoutRoute, sessionModel, sessionName, workerLaunch, workerTransports } from './worker-transport.mjs';
-import { resolveAgyModel } from './transports/agy-cli.mjs';
-import { codexRollout } from './transports/codex-cli.mjs';
-import { buildPublicMcpConfig, validateQuarantineInit } from './transports/claude-cli.mjs';
+import { codexRollout, namedModelEffort, resolveAgyModel, resolveWebScoutRoute, sessionModel, sessionName, workerLaunch } from './model-routing.mjs';
+import { buildPublicMcpConfig, cliProgramSpecs, validateQuarantineInit } from './web-scout-quarantine.mjs';
 import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
 import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
@@ -885,14 +883,14 @@ const claudeResult = turn => turn.findLast(event => event.type === 'result');
 const codexAnswer = turn => turn.findLast(event => event.type === 'item.completed' && event.item?.type === 'agent_message')?.item.text;
 const agyResult = turn => turn.findLast(event => event.event === 'result')?.result;
 const PROGRAMS = {
-  claude: { ...workerTransports['claude-cli'], name: 'Claude Code', errors: claudeErrors,
+  claude: { ...cliProgramSpecs.claude, name: 'Claude Code', errors: claudeErrors,
     answer: turn => claudeResult(turn)?.result, structured: turn => claudeResult(turn)?.structured_output,
     failed: turn => claudeResult(turn)?.is_error !== false },
-  codex: { ...workerTransports['codex-cli'], name: 'Codex', errors: codexErrors,
+  codex: { ...cliProgramSpecs.codex, name: 'Codex', errors: codexErrors,
     answer: codexAnswer, structured: turn => parseJson(codexAnswer(turn)),
     failed: turn => codexTurnFailed(turn) || !turn.some(event => event.type === 'turn.completed') },
   // Antigravity may put words around the JSON in `response`: only the schema output is the answer.
-  antigravity: { ...workerTransports['agy-cli'], name: 'Antigravity', errors: programErrors('Antigravity'),
+  antigravity: { ...cliProgramSpecs.antigravity, name: 'Antigravity', errors: programErrors('Antigravity'),
     answer: turn => agyResult(turn)?.response, structured: turn => agyResult(turn)?.structured_output,
     failed: turn => agyResult(turn)?.status !== 'SUCCESS' },
 };

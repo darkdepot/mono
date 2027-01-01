@@ -13,7 +13,7 @@ import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelC
 import { layPersonalRoles, redactError, resolveRole, REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
 import { activeProfile, attemptPersonalRoles, productWorker, withProfile } from './model-profiles.mjs';
 import { modelMismatch } from './login-preflight.mjs';
-import { namedModelEffort, resolveWebScoutRoute, workerLaunch } from './worker-transport.mjs';
+import { namedModelEffort, resolveWebScoutRoute, workerLaunch } from './model-routing.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 

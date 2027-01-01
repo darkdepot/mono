@@ -10,7 +10,7 @@ import { atomicJson, canonical, readJson, identity, IDENTITY_FIELDS, isMain, fla
 import { admissionFor, environmentRetryAt, readLedger, waitForRound } from "./review-rounds.mjs";
 import { elapsed } from "./timing.mjs";
 
-import { workerTransport } from "./worker-transport.mjs";
+import { workerRoleSpec } from "./model-routing.mjs";
 
 import { captureCriteria, requireApprovedCriteria, preCaptureStop } from "./delivery-criteria.mjs";
 import { environmentProblemLines, implementationComment, implementationExit } from './implementation-comment.mjs';
@@ -70,7 +70,7 @@ export const PARKED_REASONS = ["blocked", "needs-decision", "needs-human", "drif
 export function correlatedDeliveryReport(report, stat, entry, logStat, stallSec = deliveryConfig({}).stallSec) {
   const terminal = (report.status === "green" && (report.kind !== "phase" || report.phase === "ship")) ||
     (report.status === "parked" && PARKED_REASONS.includes(report.reason) && typeof report.text === "string" && report.text.trim().length > 0);
-  return workerTransport(entry?.transport)?.correlatesReports === true && entry.stage === "mono-deliver" && identity(entry) && identity(report) &&
+  return workerRoleSpec(entry?.transport)?.correlatesReports === true && entry.stage === "mono-deliver" && identity(entry) && identity(report) &&
     report.issue === entry.issue && report.stage === entry.stage && report.attempt === entry.attempt &&
     IDENTITY_FIELDS.every(field => report[field] === entry[field]) && terminal &&
     stat.isFile() && logStat.isFile() && stat.mtimeMs >= logStat.birthtimeMs &&

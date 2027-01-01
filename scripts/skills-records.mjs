@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readJsonLines } from './transports/journal.mjs';
+import { readJsonLines } from './jsonl.mjs';
 import { traceRows } from './skills-probe.mjs';
 import { completedTrace, textExchanges, checkEndings, checkTraceSources, worstStatus } from './skills-trace.mjs';
 import { auditRows } from './skills-audit.mjs';
