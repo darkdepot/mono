@@ -1,5 +1,8 @@
 namespace mono_posix
 
+// POSIX F_GETFD is 1 on both macOS and Linux.
+priv const F_GETFD: i32 = 1i32
+
 priv fn assert_abs_in_temp(temp_root: str, target: str) {
     assert temp_root.starts_with("/")
     assert target.starts_with("/")
@@ -88,8 +91,14 @@ test "live posix ops work in an isolated temp directory" {
         let fd = std.sys.Fs.open(file, std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
         let raw = fd.borrow().raw_fd()
-        PosixOps.set_cloexec(raw, false)?
-        PosixOps.set_cloexec(raw, true)?
+        provide { std.os.Libc } {
+            PosixOps.set_cloexec(raw, false)?
+            assert (std.os.Libc.fcntl(raw, F_GETFD, 0i32)? & std.os.FD_CLOEXEC) == 0i32
+            PosixOps.set_cloexec(raw, true)?
+            assert (std.os.Libc.fcntl(raw, F_GETFD, 0i32)? & std.os.FD_CLOEXEC) == std.os.FD_CLOEXEC
+            PosixOps.set_cloexec(raw, false)?
+            assert (std.os.Libc.fcntl(raw, F_GETFD, 0i32)? & std.os.FD_CLOEXEC) == 0i32
+        }
 
         let bad_fd = try PosixOps.set_cloexec(-1i32, true)
         assert bad_fd.is_err()

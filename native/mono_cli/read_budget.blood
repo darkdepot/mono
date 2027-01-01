@@ -4,3 +4,10 @@ pub fn run_read_budget(_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
     std.sys.Stdio.eprintln("mono: read-budget is not implemented yet")
     1u8
 }
+
+test "read-budget stub reports unimplemented to stderr with non-zero code" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        assert dispatch(["read-budget"]) != 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("read-budget is not implemented yet")
+    }
+}

@@ -29,21 +29,6 @@ test "cli rejects missing and unknown commands with code 2" {
     }
 }
 
-test "cli stubs honestly report unimplemented to stderr with non-zero code" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
-        assert dispatch(["docs-check"]) != 0u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("docs-check is not implemented yet")
-
-        std.sys.Stdio.Capture.clear_stderr()
-        assert dispatch(["read-budget"]) != 0u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("read-budget is not implemented yet")
-
-        std.sys.Stdio.Capture.clear_stderr()
-        assert dispatch(["validate-plugin"]) != 0u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("validate-plugin is not implemented yet")
-    }
-}
-
 test "cli consumes regex and mono_posix without ffi or std.Unsafe" {
     let m = regex.Matcher.compile("^[0-9]+\\.[0-9]+\\.[0-9]+$", regex.CompileOptions {})?
     assert regex.is_match(m, CLI_VERSION)

@@ -14,6 +14,7 @@ priv extern service NativePosix {
 pub service PosixOps {
     fn euid() -> u32
     fn stat_uid(path: str, follow: bool) -> u32 fails { std.os.Errno }
+    // Expects POSIX permission bits in 0..=07777 (higher bits are truncated on macOS).
     fn chmod(path: str, mode: u32) fails { std.os.Errno }
     fn statfs_avail(path: str) -> u64 fails { std.os.Errno }
     fn set_cloexec(fd: i32, enabled: bool) fails { std.os.Errno }

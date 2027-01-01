@@ -26,6 +26,7 @@ int32_t mono_posix_stat_uid(const char *path, int32_t follow, uint32_t *out_uid)
     return 0;
 }
 
+// Expects mode in 0..=07777; higher bits are silently truncated on macOS (16-bit mode_t).
 int32_t mono_posix_chmod(const char *path, uint32_t mode) {
     if (path == NULL) {
         errno = EINVAL;

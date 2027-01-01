@@ -4,3 +4,10 @@ pub fn run_docs_check(_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     std.sys.Stdio.eprintln("mono: docs-check is not implemented yet")
     1u8
 }
+
+test "docs-check stub reports unimplemented to stderr with non-zero code" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        assert dispatch(["docs-check"]) != 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("docs-check is not implemented yet")
+    }
+}

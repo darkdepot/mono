@@ -4,3 +4,10 @@ pub fn run_validate_plugin(_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
     std.sys.Stdio.eprintln("mono: validate-plugin is not implemented yet")
     1u8
 }
+
+test "validate-plugin stub reports unimplemented to stderr with non-zero code" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        assert dispatch(["validate-plugin"]) != 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("validate-plugin is not implemented yet")
+    }
+}
