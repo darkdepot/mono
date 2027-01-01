@@ -1,6 +1,5 @@
 // All pack skills are written in Russian under «Mono как продукт».
 export const RUSSIAN_STAGES = [
-  "initiative",
   "idea",
   "research",
   "discovery",
