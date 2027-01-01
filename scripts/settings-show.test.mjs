@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
+import { resolveReviewRoles } from './code-review.mjs';
+import { resolveWorkerPins, withLiveProfile } from './orchestrator/launch.mjs';
 import { agentRoute, launchView } from './agent-launch.mjs';
 import { packDefaults } from './settings.mjs';
 import { settingsView, renderText } from './settings-show.mjs';
@@ -612,4 +614,321 @@ test('MONO-1457 r1: settings-show webScout matches agent-launch check across pro
       if (caseName === 'codex fallback') assert.match(cmpLine, /в карантине не используется/, cmpLine);
     }
   });
+});
+
+test('MONO-1478: broken worker-default stays out of review lines, while review errors remain visible', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-1478-iso-'));
+  const home = path.join(dir, 'home');
+  const profileFile = path.join(dir, 'model-profiles.json');
+  fs.mkdirSync(home, { recursive: true });
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile };
+  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, env, encoding: 'utf8' });
+  const base = { schemaVersion: 1, projectName: 'Fixture 1478', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+  try {
+    // 1. Product config: invalid short Claude model only on worker-default in Antigravity.
+    for (const shortName of ['opus', 'sonnet', 'haiku', 'fable']) {
+      const file = scratchFile(dir, {
+        ...base,
+        models: { roles: { 'worker-default': { engine: 'antigravity', model: shortName } } },
+      });
+      const text = run('--config', file);
+      const json = run('--config', file, '--json');
+      assert.equal(text.status, 0, `${shortName}: ${text.stderr}`);
+      assert.equal(json.status, 0, `${shortName}: ${json.stderr}`);
+      const view = JSON.parse(json.stdout);
+      const expectedErr = `worker-default (${shortName}): модель другой семьи, выбран Antigravity`;
+      for (const host of ['claude-code', 'codex', 'antigravity']) {
+        assert.equal(view.roles['worker-default'][host].error, expectedErr, `${shortName}/${host}: worker-default error`);
+        assert.equal(view.roles['code-review'][host].error, undefined, `${shortName}/${host}: code-review must not fail`);
+        assert.equal(view.roles['code-review'][host].model.resolved, model('code-review', 'claude'));
+        assert.equal(view.roles['code-review-checker'][host].error, undefined, `${shortName}/${host}: checker must not fail`);
+      }
+      assert.ok(text.stdout.includes(`Основной исполнитель: ошибка: ${expectedErr}`), text.stdout);
+      assert.ok(text.stdout.includes(`Ревьюер кода: ${model('code-review', 'claude')}, глубина ${effort('code-review', 'claude')}, следует за паком`), text.stdout);
+      assert.doesNotMatch(text.stdout, /^Ревьюер кода: ошибка:/m);
+    }
+
+    // 2. Personal profile: invalid model only on worker-default; custom valid code-review still shows its model.
+    const cleanFile = scratchFile(dir, base);
+    for (const badWorker of [{ engine: 'codex', model: 'sonnet' }, { engine: 'antigravity', model: 'opus' }]) {
+      fs.writeFileSync(profileFile, JSON.stringify({
+        active: 'p', previous: null,
+        profiles: { p: { roles: { 'worker-default': badWorker, 'code-review': { engine: 'codex', model: 'gpt-latest' } } } },
+      }));
+      const text = run('--config', cleanFile);
+      const view = JSON.parse(run('--config', cleanFile, '--json').stdout);
+      assert.match(view.roles['worker-default'].codex.error ?? '', /worker-default .*модель другой семьи/);
+      assert.equal(view.roles['code-review'].codex.error, undefined);
+      assert.equal(view.roles['code-review'].codex.model.resolved, model('code-review', 'gpt'));
+      assert.equal(view.roles['code-review-checker'].codex.error, undefined);
+      assert.match(text.stdout, /^Основной исполнитель: ошибка: worker-default /m);
+      assert.doesNotMatch(text.stdout, /^Ревьюер кода: ошибка:/m);
+      assert.ok(text.stdout.includes('Ревьюер кода: семья GPT из личного профиля'), text.stdout);
+    }
+    fs.rmSync(profileFile, { force: true });
+
+    // 3. Invalid model on code-review itself: review error is shown, worker-default line keeps its existing behavior.
+    const revFile = scratchFile(dir, {
+      ...base,
+      models: { roles: { 'code-review': { engine: 'antigravity', model: 'opus' } } },
+    });
+    const revText = run('--config', revFile);
+    const revJson = JSON.parse(run('--config', revFile, '--json').stdout);
+    const revErr = 'code-review (opus): модель другой семьи, выбран Antigravity';
+    assert.equal(revText.status, 1);
+    assert.equal(revJson.roles['code-review'].codex.error, revErr);
+    assert.ok(revText.stdout.includes(`Ревьюер кода: ошибка: ${revErr}`), revText.stdout);
+    assert.equal(revJson.roles['worker-default'].codex.error, revErr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MONO-1478: settings-show matches launch for own-family models, warns on foreign family in-row only, and accepts opus-x-low in Antigravity from config and profile', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-1478-parity-'));
+  const home = path.join(dir, 'home');
+  const repo = path.join(dir, 'repo');
+  const profileFile = path.join(dir, 'model-profiles.json');
+  const prevProfile = process.env.MONO_MODEL_PROFILES_FILE;
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+  const env = {
+    ...process.env, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile,
+    GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  };
+  const git = (...args) => spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }).stdout.trim();
+  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, env, encoding: 'utf8' });
+  const base = { schemaVersion: 1, projectName: 'Fixture 1478 Parity', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+  const transports = { claude: 'claude-cli', codex: 'codex-cli', antigravity: 'agy-cli' };
+  const hostName = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+  const isForeignFamily = (engine, candidate) =>
+    (engine === 'claude' && /^(gpt|gemini)-/u.test(candidate)) ||
+    (engine === 'codex' && (/^(claude-|gemini-)/u.test(candidate) || /^(opus|sonnet|haiku)/u.test(candidate) || candidate === 'fable')) ||
+    (engine === 'antigravity' && (/^gpt-/u.test(candidate) || /^(opus|sonnet|haiku|fable)$/u.test(candidate)));
+  const models = [
+    'opus', 'sonnet', 'haiku', 'fable',
+    'opus-x-low', 'sonnet-x-low', 'haiku-x-low', 'fable-x-low',
+    pinnedOldClaude, `${pinnedOldClaude}-low`,
+    'gpt-fixture-model', 'gemini-4-neon', 'gemini-4-neon-low', 'custom-x-low',
+  ];
+  try {
+    process.env.MONO_MODEL_PROFILES_FILE = profileFile;
+    for (const role of ['worker-default', 'worker-complex', 'code-review', 'code-review-checker']) {
+      for (const engine of ['claude', 'codex', 'antigravity']) {
+        for (const candidate of models) {
+          const cfg = { ...base, models: { roles: { [role]: { engine, model: candidate } } } };
+          const file = scratchFile(dir, cfg);
+          let launchOk = true, launchRoute = null;
+          try {
+            if (role === 'worker-default' || role === 'worker-complex') {
+              launchRoute = runtime.resolveWorkerRole(role, cfg, transports[engine], { packRoot: own });
+            } else {
+              launchRoute = resolveReviewRoles(cfg, own)[role];
+            }
+          } catch {
+            launchOk = false;
+          }
+          const view = settingsView({ file, packRoot: own });
+          const shown = view.roles[role].codex;
+          const foreign = isForeignFamily(engine, candidate);
+          const tag = `${role} ${engine}/${candidate}`;
+          if (foreign) {
+            assert.ok(shown.error, `${tag}: foreign family must show an error`);
+            if (launchOk) {
+              assert.equal(shown.error, `${role} (${candidate}): модель другой семьи, выбран ${hostName[engine]}`, `${tag}: foreign mismatch error`);
+            }
+            if (role === 'worker-default') {
+              assert.equal(view.roles['code-review'].codex.error, undefined, `${tag}: foreign worker-default must not leak to code-review`);
+              assert.equal(view.roles['code-review-checker'].codex.error, undefined, `${tag}: foreign worker-default must not leak to checker`);
+            }
+          } else {
+            assert.equal(!shown.error, launchOk, `${tag}: own-family settings-show ok=${!shown.error} (${shown.error}) vs launch ok=${launchOk}`);
+            if (launchOk) {
+              assert.equal(shown.model.resolved, launchRoute.model, `${tag}: model`);
+              assert.equal(shown.effort.resolved, launchRoute.effort, `${tag}: effort`);
+            }
+          }
+        }
+      }
+    }
+
+    // Explicit CLI check for opus-x-low in Antigravity from product config AND from personal profile (including launch pins).
+    const repoFile = path.join(repo, '.agents', 'mono.config.json');
+    git('init', '-q', '-b', 'main');
+    const commitCfg = cfg => {
+      fs.writeFileSync(repoFile, JSON.stringify(cfg, null, 2));
+      git('add', '-A');
+      git('commit', '-q', '--allow-empty', '-m', 'cfg');
+      return git('rev-parse', 'HEAD');
+    };
+    const fusedBase = commitCfg({
+      ...base,
+      models: {
+        roles: {
+          'worker-default': { engine: 'antigravity', model: 'opus-x-low' },
+          'code-review': { engine: 'antigravity', model: 'opus-x-low' },
+        },
+      },
+    });
+    const prodPins = resolveWorkerPins({ worktree: repo, base: fusedBase, packRoot: own });
+    assert.equal(prodPins.roles['worker-default'].model, 'opus-x-low');
+    assert.equal(prodPins.roles['worker-default'].effort, 'low');
+    assert.equal(prodPins.roles['code-review'].model, 'opus-x-low');
+    assert.equal(prodPins.roles['code-review'].effort, 'low');
+    const prodText = run('--config', repoFile);
+    const prodJson = JSON.parse(run('--config', repoFile, '--json').stdout);
+    assert.equal(prodText.status, 0, prodText.stderr);
+    for (const role of ['worker-default', 'code-review']) {
+      assert.equal(prodJson.roles[role].codex.error, undefined, `product ${role}`);
+      assert.equal(prodJson.roles[role].codex.model.resolved, 'opus-x-low', `product ${role}`);
+      assert.equal(prodJson.roles[role].codex.effort.resolved, 'low', `product ${role}`);
+    }
+    assert.ok(prodText.stdout.includes('Основной исполнитель: семья Antigravity закреплена продуктом, модель opus-x-low закреплена продуктом, глубина low закреплена продуктом'), prodText.stdout);
+    assert.ok(prodText.stdout.includes('Ревьюер кода: семья Antigravity закреплена продуктом, модель opus-x-low закреплена продуктом, глубина low закреплена продуктом'), prodText.stdout);
+
+    // Same opus-x-low in Antigravity from personal profile: both settings-show and resolveWorkerPins accept it identically, while exact opus still rejects.
+    const cleanBase = commitCfg(base);
+    fs.writeFileSync(profileFile, JSON.stringify({
+      active: 'p', previous: null,
+      profiles: { p: { roles: { 'worker-default': { engine: 'antigravity', model: 'opus-x-low' }, 'code-review': { engine: 'antigravity', model: 'opus-x-low' } } } },
+    }));
+    const profPins = resolveWorkerPins(withLiveProfile({ worktree: repo, base: cleanBase, packRoot: own }));
+    assert.equal(profPins.roles['worker-default'].model, 'opus-x-low');
+    assert.equal(profPins.roles['worker-default'].effort, 'low');
+    assert.equal(profPins.roles['code-review'].model, 'opus-x-low');
+    assert.equal(profPins.roles['code-review'].effort, 'low');
+    const profText = run('--config', repoFile);
+    const profJson = JSON.parse(run('--config', repoFile, '--json').stdout);
+    assert.equal(profText.status, 0, profText.stderr);
+    for (const role of ['worker-default', 'code-review']) {
+      assert.equal(profJson.roles[role].codex.error, undefined, `profile ${role}`);
+      assert.equal(profJson.roles[role].codex.model.resolved, 'opus-x-low', `profile ${role}`);
+      assert.equal(profJson.roles[role].codex.effort.resolved, 'low', `profile ${role}`);
+    }
+    assert.ok(profText.stdout.includes('Основной исполнитель: семья Antigravity из личного профиля, модель opus-x-low из личного профиля, глубина low из личного профиля'), profText.stdout);
+    assert.ok(profText.stdout.includes('Ревьюер кода: семья Antigravity из личного профиля, модель opus-x-low из личного профиля, глубина low из личного профиля'), profText.stdout);
+
+    // Exact opus in Antigravity from profile still rejects in both settings-show and launch pins; codex still rejects opus-x-low prefix.
+    fs.writeFileSync(profileFile, JSON.stringify({
+      active: 'p', previous: null,
+      profiles: { p: { roles: { 'worker-default': { engine: 'antigravity', model: 'opus' } } } },
+    }));
+    assert.throws(() => resolveWorkerPins(withLiveProfile({ worktree: repo, base: cleanBase, packRoot: own })), /worker-default \(opus\): модель другой семьи, выбран Antigravity/);
+    assert.equal(JSON.parse(run('--config', repoFile, '--json').stdout).roles['worker-default'].codex.error, 'worker-default (opus): модель другой семьи, выбран Antigravity');
+
+    fs.writeFileSync(profileFile, JSON.stringify({
+      active: 'p', previous: null,
+      profiles: { p: { roles: { 'worker-default': { engine: 'codex', model: 'opus-x-low' } } } },
+    }));
+    assert.throws(() => resolveWorkerPins(withLiveProfile({ worktree: repo, base: cleanBase, packRoot: own })), /worker-default \(opus-x-low\): модель другой семьи, выбран Codex/);
+    assert.equal(JSON.parse(run('--config', repoFile, '--json').stdout).roles['worker-default'].codex.error, 'worker-default (opus-x-low): модель другой семьи, выбран Codex');
+  } finally {
+    if (prevProfile === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
+    else process.env.MONO_MODEL_PROFILES_FILE = prevProfile;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MONO-1478 r1: broken product worker-default alias with profile fix, without profile, and with broken review', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-1478-r1-'));
+  const home = path.join(dir, 'home');
+  const repo = path.join(dir, 'repo');
+  const profileFile = path.join(dir, 'model-profiles.json');
+  const prevProfile = process.env.MONO_MODEL_PROFILES_FILE;
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+  const env = {
+    ...process.env, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile,
+    GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  };
+  const git = (...args) => spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }).stdout.trim();
+  const runScript = (script, ...args) => spawnSync(process.execPath, [path.join(own, 'scripts', script), ...args], { cwd: own, env, encoding: 'utf8' });
+  const base = { schemaVersion: 1, projectName: 'Fixture 1478 R1', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+  const file = path.join(repo, '.agents', 'mono.config.json');
+  const commitCfg = cfg => {
+    fs.writeFileSync(file, JSON.stringify(cfg, null, 2));
+    git('add', '-A');
+    git('commit', '-q', '--allow-empty', '-m', 'cfg');
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-q', '-b', 'main');
+  try {
+    process.env.MONO_MODEL_PROFILES_FILE = profileFile;
+
+    // Case 1: Product has worker-default = codex + claude-latest, personal profile fixes worker-default = codex + gpt-latest.
+    // Real resolveWorkerPins and resolveReviewRoles succeed; settings-show (text & --json) and model-profiles show must show both review models and their sources.
+    const brokenWorkerCfg = { ...base, models: { roles: { 'worker-default': { engine: 'codex', model: 'claude-latest' } } } };
+    const baseSha1 = commitCfg(brokenWorkerCfg);
+    fs.writeFileSync(profileFile, JSON.stringify({
+      active: 'fix', previous: null,
+      profiles: { fix: { roles: { 'worker-default': { engine: 'codex', model: 'gpt-latest' } } } },
+    }));
+    const pins1 = resolveWorkerPins(withLiveProfile({ worktree: repo, base: baseSha1, packRoot: own }));
+    const { config: reviewCfg1 } = runtime.attemptModelConfig(repo, baseSha1, { personalRoles: pins1.personalRoles, packRoot: own });
+    const rev1 = resolveReviewRoles(reviewCfg1, own);
+    assert.equal(rev1['code-review'].model, model('code-review', 'claude'));
+    assert.equal(rev1['code-review-checker'].model, model('code-review-checker', 'gpt'));
+
+    const text1 = runScript('settings-show.mjs', '--config', file);
+    const json1 = runScript('settings-show.mjs', '--config', file, '--json');
+    const view1 = JSON.parse(json1.stdout);
+    for (const role of ['worker-default', 'code-review', 'code-review-checker']) {
+      assert.equal(view1.roles[role].codex.error, undefined, `case1 ${role} json error`);
+    }
+    assert.equal(view1.roles['code-review'].codex.model.resolved, rev1['code-review'].model);
+    assert.equal(view1.roles['code-review'].codex.model.source, 'pack');
+    assert.equal(view1.roles['code-review-checker'].codex.model.resolved, rev1['code-review-checker'].model);
+    assert.equal(view1.roles['code-review-checker'].codex.model.source, 'pack');
+    assert.ok(text1.stdout.includes(`Ревьюер кода: ${rev1['code-review'].model}, глубина ${rev1['code-review'].effort}, следует за паком`), text1.stdout);
+    assert.ok(text1.stdout.includes(`Проверяющий находок ревью: ${rev1['code-review-checker'].model}, глубина ${rev1['code-review-checker'].effort}, следует за паком`), text1.stdout);
+    const prof1 = runScript('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', file);
+    assert.equal(prof1.status, 0, prof1.stderr);
+    assert.ok(prof1.stdout.includes(`- Ревьюер кода: ${rev1['code-review'].model}, глубина ${rev1['code-review'].effort}, следует за паком`), prof1.stdout);
+    assert.ok(prof1.stdout.includes(`- Проверяющий находок ревью: ${rev1['code-review-checker'].model}, глубина ${rev1['code-review-checker'].effort}, следует за паком`), prof1.stdout);
+
+    // Case 2: Same broken product worker-default without profile.
+    // Real resolveReviewRoles itself refuses because of worker-default's alias conflict; settings-show does not hide that refusal and names worker-default.
+    fs.rmSync(profileFile, { force: true });
+    let realRevErr2 = null;
+    try { resolveReviewRoles(brokenWorkerCfg, own); } catch (err) { realRevErr2 = err.message; }
+    assert.match(realRevErr2 ?? '', /worker-default: claude-latest names the claude family; engine codex is another family/);
+    assert.throws(() => resolveWorkerPins({ worktree: repo, base: baseSha1, packRoot: own }), /worker-default: claude-latest/);
+    const text2 = runScript('settings-show.mjs', '--config', file);
+    const view2 = JSON.parse(runScript('settings-show.mjs', '--config', file, '--json').stdout);
+    assert.equal(view2.roles['worker-default'].codex.error, realRevErr2);
+    assert.equal(view2.roles['code-review'].codex.error, realRevErr2);
+    assert.equal(view2.roles['code-review-checker'].codex.error, realRevErr2);
+    assert.match(text2.stdout, /^Основной исполнитель: ошибка: models: worker-default: claude-latest/m);
+    assert.match(text2.stdout, /^Ревьюер кода: ошибка: models: worker-default: claude-latest/m);
+
+    // Case 3: Broken product worker-default alias PLUS broken code-review (antigravity + opus), no profile.
+    // Review rows show review's own error (not masked by worker-default), while worker-default keeps its own error.
+    const bothBrokenCfg = {
+      ...base,
+      models: {
+        roles: {
+          'worker-default': { engine: 'codex', model: 'claude-latest' },
+          'code-review': { engine: 'antigravity', model: 'opus' },
+        },
+      },
+    };
+    commitCfg(bothBrokenCfg);
+    let ownRevErr3 = null;
+    try { resolveReviewRoles({ ...base, models: { roles: { 'code-review': { engine: 'antigravity', model: 'opus' } } } }, own); }
+    catch (err) { ownRevErr3 = err.message; }
+    assert.equal(ownRevErr3, 'code-review (opus): модель другой семьи, выбран Antigravity');
+    const text3 = runScript('settings-show.mjs', '--config', file);
+    const view3 = JSON.parse(runScript('settings-show.mjs', '--config', file, '--json').stdout);
+    assert.equal(view3.roles['code-review'].codex.error, ownRevErr3);
+    assert.equal(view3.roles['code-review-checker'].codex.error, ownRevErr3);
+    assert.match(view3.roles['worker-default'].codex.error ?? '', /worker-default: claude-latest/);
+    assert.ok(text3.stdout.includes(`Ревьюер кода: ошибка: ${ownRevErr3}`), text3.stdout);
+    assert.match(text3.stdout, /^Основной исполнитель: ошибка: models: worker-default: claude-latest/m);
+  } finally {
+    if (prevProfile === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
+    else process.env.MONO_MODEL_PROFILES_FILE = prevProfile;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

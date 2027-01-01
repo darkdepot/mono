@@ -65,10 +65,11 @@ export function probeLoginStatus(engine, source, { timeoutMs = PROBE_TIMEOUT_MS 
 export function modelMismatch(role, route) {
   if (!['claude', 'codex', 'antigravity'].includes(route?.engine)) return null;
   const engine = route.engine, model = String(route.model ?? ''), name = HOST_NAMES[engine];
-  const shortClaude = SHORT_CLAUDE_MODEL.test(model) || /^(opus|sonnet|haiku)/u.test(model);
+  const exactShortClaude = SHORT_CLAUDE_MODEL.test(model);
+  const shortClaude = exactShortClaude || /^(opus|sonnet|haiku)/u.test(model);
   if ((engine === 'claude' && (/^gpt-/u.test(model) || /^gemini-/u.test(model))) ||
       (engine === 'codex' && (/^claude-/u.test(model) || shortClaude || /^gemini-/u.test(model))) ||
-      (engine === 'antigravity' && (/^gpt-/u.test(model) || shortClaude))) {
+      (engine === 'antigravity' && (/^gpt-/u.test(model) || exactShortClaude))) {
     return `${role} (${model}): модель другой семьи, выбран ${name}`;
   }
   return null;

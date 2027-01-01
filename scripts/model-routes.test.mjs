@@ -13,7 +13,7 @@ import { verifyModelPins } from './gate.mjs';
 import { resolveReviewRoles, roleInvocation, roleFailureCause, ENVIRONMENT_CAUSES } from './code-review.mjs';
 import { uncountedReason } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
-import { activeProfile, takesProfile } from './model-profiles.mjs';
+import { activeProfile, attemptPersonalRoles, takesProfile } from './model-profiles.mjs';
 import { resolveWorkerPins, withLiveProfile } from './orchestrator/launch.mjs';
 import { agentRoute, launchView, prepareAgentLaunch } from './agent-launch.mjs';
 import { ROLE_LABELS, settingsView } from './settings-show.mjs';
@@ -353,6 +353,16 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
       return { ok: true, route: agentRoute({ role, host, file }) };
     } catch (error) { return { ok: false, error: error.message }; }
   };
+  const realReviewLaunch = (base, role) => {
+    try {
+      const personalRoles = attemptPersonalRoles(role, activeProfile()) ?? {};
+      const { config } = attemptModelConfig(p.repo, base, { personalRoles, packRoot: OWN });
+      const route = resolveReviewRoles(config, OWN)[role];
+      const mismatch = Object.hasOwn(personalRoles, role) && modelMismatch(role, route);
+      if (mismatch) throw new Error(mismatch);
+      return { ok: true, route };
+    } catch (error) { return { ok: false, error: error.message }; }
+  };
   const parseShow = stdout => {
     const out = new Map();
     let bucket = null;
@@ -372,6 +382,7 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
     ['broken stage-research, profile overrides stage-research', { models: { roles: { 'stage-research': { engine: 'gpt' } } } }, { 'stage-research': { engine: 'codex' }, 'worker-default': { model: 'opus' } }, 'stage-research', 'product'],
     ['broken worker-complex, no profile', { models: { roles: { 'worker-complex': { engine: 'gpt' } } } }, null, 'worker-complex', 'product'],
     ['broken worker-complex, profile fixes worker-complex', { models: { roles: { 'worker-complex': { engine: 'gpt' } } } }, { 'worker-complex': { engine: 'codex' } }, 'worker-complex', 'product'],
+    ['broken worker-default alias, profile fixes worker-default', { models: { roles: { 'worker-default': { engine: 'codex', model: 'claude-latest' } } } }, { 'worker-default': { engine: 'codex', model: 'gpt-latest' } }, 'worker-default', 'product'],
     ['broken code-review, no profile', { models: { roles: { 'code-review': { engine: 'claude', model: 'gpt-fixture' } } } }, null, 'code-review', 'product'],
     ['broken code-review, profile fixes code-review', { models: { roles: { 'code-review': { engine: 'claude', model: 'gpt-fixture' } } } }, { 'code-review': { engine: 'claude', model: OPUS } }, null, null],
     ['clean settings, no profile', { models: { roles: { qa: { effort: 'low' } } } }, null, null, null],
@@ -399,21 +410,27 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
       const settingsText = runCli('settings-show.mjs', '--config', file).stdout;
       for (const role of roles) {
         const tag = `${name} / ${role}`, label = ROLE_LABELS[role];
-        const real = realLaunch(base, role), row = shown.get(label), view = settingsJson.roles[role][host], textRow = showLine(settingsText, label);
+        const real = realLaunch(base, role);
+        // MONO-1478: settings-show isolates review rows from worker-default/transport errors and matches review launch.
+        const showExpected = REVIEW_ROUND_ROLES.includes(role) ? realReviewLaunch(base, role) : real;
+        const row = shown.get(label), view = settingsJson.roles[role][host], textRow = showLine(settingsText, label);
         assert.ok(row && textRow, `${tag}: missing output row`);
         assert.equal(row.ok, real.ok, `${tag}: show=${row.ok} vs real=${real.ok} (${real.error ?? row.detail})`);
-        assert.equal(!view.error, real.ok, `${tag}: settings-show --json=${!view.error} vs real=${real.ok}`);
-        assert.equal(!textRow.includes(': ошибка: '), real.ok, `${tag}: settings-show text vs real=${real.ok} (${textRow})`);
+        assert.equal(!view.error, showExpected.ok, `${tag}: settings-show --json=${!view.error} vs expected=${showExpected.ok}`);
+        assert.equal(!textRow.includes(': ошибка: '), showExpected.ok, `${tag}: settings-show text vs expected=${showExpected.ok} (${textRow})`);
         if (real.ok) {
-          assert.equal(view.model.resolved, real.route.model, `${tag}: settings-show model`);
           assert.ok(row.detail.includes(real.route.model), `${tag}: show model (${row.detail})`);
         } else {
           assert.ok(row.detail.includes(reasonText), `${tag}: show reason names ${reasonText} (${row.detail})`);
-          assert.ok(view.error.includes(reasonText), `${tag}: json error names ${reasonText} (${view.error})`);
-          assert.ok(textRow.includes(reasonText), `${tag}: text error names ${reasonText} (${textRow})`);
           const hint = row.detail.split('Что исправить: ')[1] ?? '';
           assert.ok(hint.includes(culprit), `${tag}: hint names ${culprit}, not ${role} (${hint})`);
           assert.match(hint, blame === 'profile' ? new RegExp(`--role ${culprit}`) : /в настройках продукта/, `${tag}: hint blames ${blame} (${hint})`);
+        }
+        if (showExpected.ok) {
+          assert.equal(view.model.resolved, showExpected.route.model, `${tag}: settings-show model`);
+        } else {
+          assert.ok(view.error.includes(reasonText), `${tag}: json error names ${reasonText} (${view.error})`);
+          assert.ok(textRow.includes(reasonText), `${tag}: text error names ${reasonText} (${textRow})`);
         }
       }
       if (name.includes('incompatible worker-complex')) {
@@ -785,9 +802,14 @@ console.log(${JSON.stringify(initLine)});
     const custom = 'fable-custom-low';
     assert.equal(modelMismatch('scout', { engine: 'antigravity', model: custom }), null);
     assert.equal(modelMismatch('scout', { engine: 'codex', model: custom }), null);
-    for (const rejected of ['fable', 'opus', 'sonnet', 'haiku', 'opus-custom', 'sonnet-custom', 'haiku-custom']) {
-      assert.ok(modelMismatch('scout', { engine: 'antigravity', model: rejected }), `antigravity rejects ${rejected}`);
-      assert.ok(modelMismatch('scout', { engine: 'codex', model: rejected }), `codex rejects ${rejected}`);
+    // MONO-1478: Antigravity rejects only exact short Claude names; Codex keeps rejecting opus/sonnet/haiku prefixes too.
+    for (const exactShort of ['fable', 'opus', 'sonnet', 'haiku']) {
+      assert.ok(modelMismatch('scout', { engine: 'antigravity', model: exactShort }), `antigravity rejects ${exactShort}`);
+      assert.ok(modelMismatch('scout', { engine: 'codex', model: exactShort }), `codex rejects ${exactShort}`);
+    }
+    for (const prefixed of ['opus-custom', 'sonnet-custom', 'haiku-custom']) {
+      assert.equal(modelMismatch('scout', { engine: 'antigravity', model: prefixed }), null, `antigravity accepts ${prefixed}`);
+      assert.ok(modelMismatch('scout', { engine: 'codex', model: prefixed }), `codex rejects ${prefixed}`);
     }
     const allAgyRoles = ['worker-default', 'worker-complex', 'code-review', 'code-review-checker', 'scout', 'idea-helper', 'second-voice', 'qa', 'stage-idea', 'stage-design'];
     const customAgyCfg = { models: { roles: Object.fromEntries(allAgyRoles.map(role => [role, { engine: 'antigravity', model: custom }])) } };
