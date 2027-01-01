@@ -5,9 +5,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
-import { prepareAgentLaunch, runHelper } from './agent-launch.mjs';
+import { cleanupStaleWebScoutDirs, prepareAgentLaunch, runHelper } from './agent-launch.mjs';
 import { buildPublicMcpConfig, claudeCli, quarantineEnvironment, validateQuarantineInit } from './transports/claude-cli.mjs';
-import { redactError, redactSecrets } from './runtime.mjs';
+import { processStart, processStartEpoch, redactError, redactSecrets } from './runtime.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 
 const terminal = new URL('./fixtures/terminal-ancestry.mjs', import.meta.url).href;
@@ -265,6 +265,11 @@ const names = Object.keys(JSON.parse(require('node:fs').readFileSync(value('--mc
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, tools: ['WebFetch', 'WebSearch'], mcp_servers: names.map(name => ({ name, status: 'connected' })) }));
 console.log(JSON.stringify({ type: 'assistant', session_id: session, message: { model } }));
 console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok' }));
+if (process.env.TEST_CLOSE_STDIO_FIRST === '1') {
+  process.stdout.end();
+  process.stderr.end();
+  setTimeout(() => process.exit(0), 30);
+}
 `, { mode: 0o700 });
   const prompt = f.write('prompt.md', 'Найди дату выхода RFC 9110.');
   const env = { ...process.env, PATH: binDir + path.delimiter + process.env.PATH, EXA_API_KEY: 'exa-early-sig-1234' };
@@ -296,17 +301,137 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok' }));
     };
     syncBuiltinESMExports();
   `);
-  for (const [phase, sig] of [['early', 'SIGINT'], ['early', 'SIGTERM'], ['post', 'SIGTERM']]) {
-    const sigLog = path.join(f.dir, `sig-${phase}-${sig}.jsonl`), rec = path.join(f.dir, `rec-${phase}-${sig}.json`);
+  for (const [phase, sig, closeFirst] of [['early', 'SIGINT', false], ['early', 'SIGTERM', false], ['post', 'SIGTERM', false], ['post', 'SIGTERM', true]]) {
+    const tag = `${phase}-${sig}${closeFirst ? '-poll' : ''}`;
+    const sigLog = path.join(f.dir, `sig-${tag}.jsonl`), rec = path.join(f.dir, `rec-${tag}.json`);
     const res = spawnSync(process.execPath, ['--import', terminal, '--import', hook, launcher, 'scout', '--role', 'scout', '--kind', 'web', '--host', 'claude-code', '--prompt', prompt, '--log', sigLog],
-      { env: { ...env, TEST_HOOK_LOG: sigLog, TEST_HOOK_PHASE: phase, TEST_HOOK_SIG: sig, TEST_HOOK_REC: rec }, encoding: 'utf8', timeout: 30_000 });
+      { env: { ...env, TEST_HOOK_LOG: sigLog, TEST_HOOK_PHASE: phase, TEST_HOOK_SIG: sig, TEST_HOOK_REC: rec, ...(closeFirst ? { TEST_CLOSE_STDIO_FIRST: '1' } : {}) }, encoding: 'utf8', timeout: 30_000 });
     const info = JSON.parse(fs.readFileSync(rec, 'utf8'));
     t.after(() => { try { fs.rmSync(path.dirname(info.mcpPath), { recursive: true, force: true }); } catch {} });
-    assert.ok(info.size > 0, `${phase} ${sig}: config was written`);
-    assert.notEqual(res.status, 0, `${phase} ${sig}: must exit non-zero`);
-    assert.match(res.stderr, new RegExp(`остановлен сигналом ${sig}`), `${phase} ${sig}: error must name received signal`);
-    assert.equal(fs.existsSync(info.mcpPath), false, `${phase} ${sig}: public-mcp.json must be removed`);
-    assert.equal(fs.existsSync(path.dirname(info.mcpPath)), false, `${phase} ${sig}: temp root must be removed`);
+    assert.ok(info.size > 0, `${tag}: config was written`);
+    assert.notEqual(res.status, 0, `${tag}: must exit non-zero`);
+    assert.match(res.stderr, new RegExp(`остановлен сигналом ${sig}`), `${tag}: error must name received signal`);
+    assert.equal(fs.existsSync(info.mcpPath), false, `${tag}: public-mcp.json must be removed`);
+    assert.equal(fs.existsSync(path.dirname(info.mcpPath)), false, `${tag}: temp root must be removed`);
+  }
+});
+
+test('MONO-1469: cleanupStaleWebScoutDirs removes dead orphans safely and next launch cleans kill -9 traces', async t => {
+  const f = workspace(t);
+  const isolatedTmp = path.join(f.dir, 'tmp');
+  fs.mkdirSync(isolatedTmp, { recursive: true });
+  const mkDir = (name, files = {}) => {
+    const d = path.join(isolatedTmp, name);
+    fs.mkdirSync(d, { recursive: true });
+    for (const [k, v] of Object.entries(files)) fs.writeFileSync(path.join(d, k), typeof v === 'string' ? v : JSON.stringify(v));
+    return d;
+  };
+  const deadChild = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+  const deadStart = processStart(deadChild.pid) ?? 'Mon Jan  1 00:00:00 2026';
+  const deadEpoch = processStartEpoch(deadChild.pid) ?? 1_700_000_000_000;
+  await new Promise(r => deadChild.once('exit', r));
+  const liveChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => { try { liveChild.kill('SIGKILL'); } catch {} });
+  const liveStart = processStart(liveChild.pid), liveEpoch = processStartEpoch(liveChild.pid);
+
+  const deadDir = mkDir('mono-web-scout-dead', { 'owner.json': { pid: deadChild.pid, procStart: deadStart, procStartEpoch: deadEpoch }, 'public-mcp.json': '{}' });
+  const reusedDir = mkDir('mono-web-scout-reused', { 'owner.json': { pid: liveChild.pid, procStart: 'Mon Jan  1 00:00:00 2020', procStartEpoch: 1_577_836_800_000 }, 'public-mcp.json': '{}' });
+  const liveDir = mkDir('mono-web-scout-live', { 'owner.json': { pid: liveChild.pid, procStart: liveStart, procStartEpoch: liveEpoch }, 'public-mcp.json': '{}' });
+  const youngUnknown = mkDir('mono-web-scout-young', { 'public-mcp.json': '{}' });
+  const oldUnknown = mkDir('mono-web-scout-old', { 'public-mcp.json': '{}' });
+  const oldTime = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  fs.utimesSync(path.join(oldUnknown, 'public-mcp.json'), oldTime, oldTime);
+  fs.utimesSync(oldUnknown, oldTime, oldTime);
+  const foreignTarget = mkDir('keep-target', { 'keep.txt': 'ok' });
+  const symlinkEntry = path.join(isolatedTmp, 'mono-web-scout-link');
+  fs.symlinkSync(foreignTarget, symlinkEntry);
+  const otherPrefix = mkDir('other-dir', { 'keep.txt': 'ok' });
+
+  // Different-uid owner directory must stay untouched.
+  assert.deepEqual(cleanupStaleWebScoutDirs(isolatedTmp, { uid: (process.getuid?.() ?? 0) + 1 }), []);
+  assert.equal(fs.existsSync(deadDir), true);
+
+  cleanupStaleWebScoutDirs(isolatedTmp);
+  assert.equal(fs.existsSync(deadDir), false, 'dead owner dir must be removed');
+  assert.equal(fs.existsSync(reusedDir), false, 'reused-PID dir must be removed');
+  assert.equal(fs.existsSync(oldUnknown), false, 'unknown dir older than 24h must be removed');
+  assert.equal(fs.existsSync(liveDir), true, 'live owner dir must stay');
+  assert.equal(fs.existsSync(youngUnknown), true, 'unknown dir younger than 24h must stay');
+  assert.equal(fs.lstatSync(symlinkEntry).isSymbolicLink(), true, 'symlink must stay');
+  assert.equal(fs.existsSync(path.join(foreignTarget, 'keep.txt')), true, 'symlink target must stay');
+  assert.equal(fs.existsSync(otherPrefix), true, 'unrelated dir must stay');
+  assert.deepEqual(cleanupStaleWebScoutDirs(path.join(f.dir, 'nonexistent')), []);
+
+  // End-to-end: kill -9 leaves mono-web-scout-* in isolated TMPDIR, and the next launch removes it.
+  const binDir = path.join(f.dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const readyFile = path.join(f.dir, 'kill9.ready'), modeFile = f.write('kill9.mode', 'hang');
+  fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
+const fs = require('node:fs'), args = process.argv.slice(2), value = fl => args.includes(fl) ? args[args.indexOf(fl) + 1] : null;
+const session = value('--session-id'), model = 'claude-opus-fixture';
+const names = Object.keys(JSON.parse(fs.readFileSync(value('--mcp-config'), 'utf8')).mcpServers);
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, tools: ['WebFetch', 'WebSearch'], mcp_servers: names.map(name => ({ name, status: 'connected' })) }));
+if (fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim() === 'hang') {
+  fs.writeFileSync(${JSON.stringify(readyFile)}, value('--mcp-config'));
+  setTimeout(() => process.exit(0), 5000);
+} else {
+  console.log(JSON.stringify({ type: 'assistant', session_id: session, message: { model } }));
+  console.log(JSON.stringify({ type: 'result', is_error: false, result: 'ok' }));
+}
+`, { mode: 0o700 });
+  const prompt = f.write('prompt.md', 'Найди дату выхода RFC 9110.');
+  const env = { ...process.env, TMPDIR: isolatedTmp, PATH: binDir + path.delimiter + process.env.PATH, EXA_API_KEY: 'exa_fake_kill9_1234' };
+  const victim = spawn(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'web', '--host', 'claude-code', '--prompt', prompt, '--log', path.join(f.dir, 'kill9.jsonl')],
+    { env, stdio: 'ignore' });
+  while (!fs.existsSync(readyFile)) await new Promise(r => setTimeout(r, 20));
+  const orphanMcp = fs.readFileSync(readyFile, 'utf8').trim();
+  const orphanDir = path.dirname(orphanMcp);
+  victim.kill('SIGKILL');
+  await new Promise(r => victim.once('exit', r));
+  assert.equal(fs.existsSync(orphanMcp), true, 'kill -9 leaves public-mcp.json');
+  assert.equal(fs.existsSync(path.join(orphanDir, 'owner.json')), true, 'owner.json recorded before kill -9');
+
+  f.write('kill9.mode', 'ok');
+  const next = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'web', '--host', 'claude-code', '--prompt', prompt, '--log', path.join(f.dir, 'after-kill9.jsonl')],
+    { env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(fs.existsSync(orphanDir), false, 'next web-scout launch must remove dead kill -9 dir');
+});
+
+test('MONO-1469: proxy password and user:pass base64 forms are redacted in runtime and web-scout logs', t => {
+  const b64 = s => Buffer.from(s).toString('base64');
+  const encUser = 'alice%40corp', decUser = 'alice@corp', encPass = 'p%40ss%2F9876', decPass = 'p@ss/9876';
+  for (const key of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']) {
+    const env = { [key]: `http://${encUser}:${encPass}@proxy.example.invalid:8080` };
+    for (const form of [b64(decPass), b64(encPass), b64(`${decUser}:${decPass}`), b64(`${encUser}:${encPass}`)]) {
+      assert.equal(redactSecrets(`leak=${form}`, env), 'leak=[REDACTED]', `${key}: ${form}`);
+    }
+  }
+  assert.equal(redactSecrets(`empty=${b64(':proxyPass9876')}`, { HTTPS_PROXY: 'http://:proxyPass9876@proxy.example.invalid:8080' }), 'empty=[REDACTED]');
+  assert.equal(redactSecrets(`short=${b64('abc')}`, { HTTPS_PROXY: 'http://alice:abc@proxy.example.invalid:8080' }), `short=${b64('abc')}`);
+
+  const f = workspace(t);
+  const binDir = path.join(f.dir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  const leakForms = [b64(decPass), b64(`${decUser}:${decPass}`), b64(`bob:${decPass}`)];
+  fs.writeFileSync(path.join(binDir, 'claude'), `#!${process.execPath}
+const args = process.argv.slice(2), value = fl => args.includes(fl) ? args[args.indexOf(fl) + 1] : null;
+const session = value('--session-id'), model = 'claude-opus-fixture';
+const names = Object.keys(JSON.parse(require('node:fs').readFileSync(value('--mcp-config'), 'utf8')).mcpServers);
+const leaked = ${JSON.stringify(leakForms.slice(0, 2).join(' '))};
+console.error('proxy debug ' + leaked);
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, tools: ['WebFetch', 'WebSearch'], mcp_servers: names.map(name => ({ name, status: 'connected' })) }));
+console.log(JSON.stringify({ type: 'assistant', session_id: session, message: { model } }));
+console.log(JSON.stringify({ type: 'result', is_error: false, result: 'fact ' + leaked }));
+`, { mode: 0o700 });
+  const log = path.join(f.dir, 'proxy-b64.jsonl');
+  const res = spawnSync(process.execPath, ['--import', terminal, launcher, 'scout', '--role', 'scout', '--kind', 'web', '--host', 'claude-code', '--prompt', f.write('prompt.md', 'Test.'), '--log', log],
+    { env: { ...process.env, TMPDIR: f.dir, PATH: binDir + path.delimiter + process.env.PATH, HTTPS_PROXY: `http://${encUser}:${encPass}@proxy.example.invalid:8080` }, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout), logText = fs.readFileSync(log, 'utf8');
+  for (const form of leakForms.slice(0, 2)) {
+    assert.equal(out.result.includes(form), false, `stdout leaked ${form}`);
+    assert.equal(logText.includes(form), false, `log leaked ${form}`);
   }
 });
 

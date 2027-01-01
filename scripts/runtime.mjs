@@ -2017,13 +2017,24 @@ function collectEnvSecrets(env = process.env, route = null) {
     if (typeof value !== 'string' || !value) continue;
     if (explicit.has(key)) {
       addSecret(value, 4);
-    } else if (/^(?:HTTPS?_PROXY|https?_proxy)$/u.test(key)) {
+    } else if (/^(?:(?:HTTPS?|ALL)_PROXY|(?:https?|all)_proxy)$/u.test(key)) {
       try {
-        const parsed = new URL(value.trim());
+        const raw = value.trim();
+        const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`);
         if (parsed.password) {
+          let decodedPass = parsed.password;
+          try { decodedPass = decodeURIComponent(parsed.password); } catch {}
           addSecret(parsed.password, 4);
-          try { addSecret(decodeURIComponent(parsed.password), 4); } catch {}
-          if (parsed.username) addSecret(`${parsed.username}:${parsed.password}`, 4);
+          addSecret(decodedPass, 4);
+          if (parsed.username) {
+            let decodedUser = parsed.username;
+            try { decodedUser = decodeURIComponent(parsed.username); } catch {}
+            addSecret(`${parsed.username}:${parsed.password}`, 4);
+            addSecret(`${decodedUser}:${decodedPass}`, 4);
+          } else {
+            if (parsed.password.length >= 4) addSecret(`:${parsed.password}`, 4);
+            if (decodedPass.length >= 4) addSecret(`:${decodedPass}`, 4);
+          }
         }
       } catch {}
     } else if (SECRET_ENV_PATTERN.test(key) && !/^(?:true|false|null|none|undefined|\d+)$/i.test(value.trim())) {

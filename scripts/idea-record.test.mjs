@@ -1259,3 +1259,95 @@ test('MONO-1444: record, verify and check accept both new 5-section product brie
     assert.match(chk.stdout, /^idea-gate: pass: pass /);
   }
 }));
+
+test('MONO-1469: link angle brackets pass freshness without changing fingerprints, and --consent defer omits nothing-needed lead', () => sandbox(root => {
+  const draft = [
+    '## Что',
+    '',
+    'Сделать [справочник](https://example.test/docs) и [`код`](https://example.test/code).',
+    'В коде `[x](https://example.test/inline)` остаётся буквальным.',
+    '',
+    '```markdown',
+    '[y](https://example.test/fenced)',
+    '```',
+    '',
+    '## Зачем',
+    '',
+    'Повторное согласие тратит время.',
+    '',
+    '## Образ результата',
+    '',
+    'Проверка проходит с первого раза.',
+    '',
+    '## Что входит',
+    '',
+    '* Ссылка [пример](https://example.test/item)',
+    '',
+    '## Что не входит',
+    '',
+    '* Изменение старых отпечатков',
+  ].join('\n');
+  // Legacy fingerprint on the exact text must stay identical (angle brackets stay unstripped in fingerprint).
+  const expectedFp = crypto.createHash('sha256').update(draft, 'utf8').digest('hex');
+  assert.equal(ideaFingerprint(draft, 'ru'), expectedFp);
+  assert.notEqual(ideaFingerprint(draft.replace('(https://example.test/docs)', '(<https://example.test/docs>)'), 'ru'), expectedFp);
+
+  const cfg = write(root, 'config.json', { languages: { linear: 'Russian' } });
+  const draftFile = write(root, 'draft.md', draft);
+  const dec = write(root, 'dec.md', 'Решение владельца: да.\nВедёт оркестратор.\n');
+  const out = path.join(root, 'out-links');
+  const rec = cli(['record', '--draft', draftFile, '--project', projectId, '--decision', dec, '--config', cfg, '--out', out]);
+  assert.equal(rec.status, 0, rec.stdout + rec.stderr);
+  const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
+  const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+
+  const dump = path.join(root, 'dump-links');
+  const angleBody = body
+    .replace('(https://example.test/docs)', '(<https://example.test/docs>)')
+    .replace('(https://example.test/code)', '(<https://example.test/code>)')
+    .replace('(https://example.test/item)', '(<https://example.test/item>)');
+  const writeDump = content => {
+    write(dump, 'project.json', { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content, trashed: false }] });
+    write(dump, 'comments-1.request.json', {});
+    write(dump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c1', createdAt: '2026-12-31T01:00:00Z', body: comment }] }] });
+  };
+  writeDump(angleBody);
+  verify(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg], 'pass');
+  assert.equal(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]).status, 0);
+
+  // Real changes to link text, link URL, inline backticks, or fenced code block must still be stale.
+  for (const [label, mutated] of [
+    ['link-text', angleBody.replace('[справочник](<https://example.test/docs>)', '[другое](<https://example.test/docs>)')],
+    ['link-url', angleBody.replace('[справочник](<https://example.test/docs>)', '[справочник](<https://example.test/other>)')],
+    ['inline-code', angleBody.replace('`[x](https://example.test/inline)`', '`[x](<https://example.test/inline>)`')],
+    ['fenced-code', angleBody.replace('[y](https://example.test/fenced)', '[y](<https://example.test/fenced>)')],
+  ]) {
+    writeDump(mutated);
+    verify(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg], 'stale');
+    assert.equal(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]).status, 1, label);
+  }
+
+  // Item 2: --consent defer omits "nothing is needed from the owner" (RU & EN), while legacy defer records still pass verify.
+  for (const [linear, lang, shortLead, legacyLead, text] of [
+    ['Russian', 'ru', 'Описание идеи утверждено и записано в проект.', 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.',
+      '## Что\n\nСуть\n\n## Зачем\n\nПричина\n\n## Образ результата\n\nИтог\n\n## Что входит\n\n* Одно\n\n## Что не входит\n\n* Другое'],
+    ['English', 'en', 'The idea description is approved and recorded in the project.', 'The idea description is approved and recorded in the project. Nothing is needed from the owner.',
+      '## What\n\nCore\n\n## Why\n\nReason\n\n## Target outcome\n\nOutcome\n\n## In scope\n\n* One\n\n## Out of scope\n\n* Two'],
+  ]) {
+    const sub = path.join(root, `defer-${lang}`);
+    const lcfg = write(sub, 'config.json', { languages: { linear } });
+    const lout = path.join(sub, 'out');
+    const lrec = cli(['record', '--draft', write(sub, 'd.md', text), '--project', projectId,
+      '--decision', write(sub, 'dec.md', 'Решение владельца: утверждено.\nВедёт владелец.\n'),
+      '--consent', 'defer', '--config', lcfg, '--out', lout]);
+    assert.equal(lrec.status, 0, `${lang}: ${lrec.stdout}${lrec.stderr}`);
+    const c = fs.readFileSync(path.join(lout, 'comment.md'), 'utf8');
+    assert.equal(c.split('\n')[0], shortLead, `${lang}: defer lead must omit nothing-needed`);
+    const legacyComment = c.replace(shortLead, legacyLead);
+    const ldump = path.join(sub, 'dump');
+    write(ldump, 'project.json', { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content: fs.readFileSync(path.join(lout, 'body.md'), 'utf8'), trashed: false }] });
+    write(ldump, 'comments-1.request.json', {});
+    write(ldump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c-old', createdAt: '2026-12-31T01:00:00Z', body: legacyComment }] }] });
+    verify(['verify', '--project', projectId, '--dump', ldump, '--expect', write(sub, 'legacy.md', legacyComment), '--config', lcfg], 'pass');
+  }
+}));

@@ -297,7 +297,9 @@ function resolveCard(attrs, cards) {
   return ref.id;
 }
 
-function ordinary(text, cards = null) {
+const unwrapLinkAngles = value => value.replace(/\]\(<([^<>\n]+)>\)/g, ']($1)');
+
+function ordinary(text, cards = null, { unwrapLinks = false } = {}) {
   const sourceLines = text.split('\n');
   // Block structure uses source lines, before inline spans can hide markers or
   // introduce synthetic whitespace. Fences and headings were handled by blocks/sections.
@@ -357,7 +359,21 @@ function ordinary(text, cards = null) {
       if (last.text) break;
       line.parts.pop();
     }
-    let value = line.parts.map(part => part.text).join('');
+    let value = '';
+    if (unwrapLinks) {
+      let chunk = '';
+      for (const part of line.parts) {
+        if (part.literal) {
+          if (chunk) { value += unwrapLinkAngles(chunk); chunk = ''; }
+          value += part.text;
+        } else {
+          chunk += part.text;
+        }
+      }
+      if (chunk) value += unwrapLinkAngles(chunk);
+    } else {
+      value = line.parts.map(part => part.text).join('');
+    }
     const list = /^(?:[*+-]|\d+[.)])[ \t]+/.test(raw) ||
       (inList && /^(?: {2,}|\t)\S/.test(raw) && !line.parts[0]?.literal);
     if (value) inList = list;
@@ -386,10 +402,10 @@ function sections(markdown, headings, rejectOutside = false) {
   return found;
 }
 
-function normalized(section, cards = null) {
+function normalized(section, cards = null, options = undefined) {
   const lines = [];
   let prose = [];
-  const flush = () => { if (prose.length) lines.push(...ordinary(prose.join('\n'), cards)); prose = []; };
+  const flush = () => { if (prose.length) lines.push(...ordinary(prose.join('\n'), cards, options)); prose = []; };
   for (const block of section) {
     if (block.fenced) { flush(); lines.push({ text: block.text, list: false, literal: true, fenced: true }); }
     else prose.push(block.text);
@@ -407,7 +423,7 @@ function normalized(section, cards = null) {
 }
 
 function freshnessText(section, cards = null) {
-  const lines = normalized(section, cards);
+  const lines = normalized(section, cards, { unwrapLinks: true });
   return lines.filter((line, index) => {
     const previous = lines[index - 1], next = lines[index + 1];
     return !(line.text === '' && previous?.text && !previous.fenced && !previous.list && next?.list);
@@ -959,7 +975,7 @@ function recordIdea(options, config) {
     // MONO-558: two zones. The human sentence and the owner's lines come first, the approved
     // snapshot and optional brief stay visible, the machine line sits last in the folded agent block.
     const briefLine = hasBrief ? `Бриф: ${brief}\n\n` : '';
-    comment = `${ideaLead(config, hasRecordQuestions(ownerText, found))}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\n${briefLine}` +
+    comment = `${ideaLead(config, consentMode === 'defer' || hasRecordQuestions(ownerText, found))}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\n${briefLine}` +
       `${AGENT_FOLD}\n\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint} consent=${consentMode}\n\`\`\`\n>>>`;
     // The brief link is outside the unchanged approval fingerprint.
     approvedRecord({ id: 'record', body: comment }, options['--project'], headings);
@@ -1343,10 +1359,8 @@ export function initiativeFingerprint(input) {
       const id = ids[0]?.[2] ?? ids[0]?.[3];
       if (ids.length !== 1 || !uuid(id)) fail('bad-record');
       return id;
-    })
-    .replace(/\]\(<([^<>\n]+)>\)/g, ']($1)')
-    .replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, '');
-  return sha256(normalized);
+    });
+  return sha256(unwrapLinkAngles(normalized).replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, ''));
 }
 
 function checkInitiativeDump(root) {
