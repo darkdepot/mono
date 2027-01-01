@@ -295,32 +295,51 @@ priv fn heading_slug_with(p: Patterns, heading: str) -> str {
     replace_all_re(p.slug_ws, dropped, "-")
 }
 
-priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return .None,
-        std.Malformed { .. } => return .None,
+priv fn read_text_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        err => fail err,
     }
-    .Some(move text)
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn list_optional_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        err => fail err,
+    }
+}
+
+priv fn write_file_trunc(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes: [u8] = text
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn path_exists_follow(full: str) -> bool needs { std.sys.Fs } {
+    let must_dir = full.ends_with("/")
+    let probe = if must_dir && full.len() > 1 { full[0..(full.len() - 1)].clone() } else { full.clone() }
+    match stat_follow_kind(probe) {
+        .Some(k) => !must_dir || k == .Dir,
+        .None => false,
+    }
 }
 
 priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
-    match st.kind {
-        .File => true,
-        .Symlink => {
-            let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
-            let rst = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
-            rst.kind == .File
-        },
-        _ => false,
-    }
+    stat_follow_kind(path) == .Some(.File)
 }
 
-priv fn source_text_with(p: Patterns, root: str, source: str) -> Option<str> needs { std.sys.Fs } {
+priv fn source_text_with(p: Patterns, root: str, source: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let parts = source.split("#")
     let full = std.path.join_in(.Posix, root, parts[0])
     if !is_regular_file(full) { return .None }
-    let .Some(text) = read_text_opt(full) else { return .None }
+    let text = read_text_lossy(full)?
     let anchor = if parts.len() > 1 { parts[1] } else { "" }
     if anchor.is_empty() { return .Some(move text) }
     let lines = without_code(p, text)
@@ -352,9 +371,15 @@ priv fn sha256_str(text: str) -> str {
 }
 
 priv fn landing(page: str, target: str) -> Option<str> {
+    let before_hash = target.split("#")[0]
     let dir = std.path.parent_in(.Posix, page) catch { NotFound {} => "." }
-    let file = std.path.normalize_in(.Posix, std.path.join_in(.Posix, dir, target.split("#")[0]))
-    if file == ".." || file.starts_with("../") { .None } else { .Some(move file) }
+    let file = std.path.normalize_in(.Posix, std.path.join_in(.Posix, dir, before_hash))
+    if file == ".." || file.starts_with("../") { return .None }
+    if before_hash.ends_with("/") && file != "." && file != "/" && !file.ends_with("/") {
+        .Some("$file/")
+    } else {
+        .Some(move file)
+    }
 }
 
 priv fn table_cells(line: str) -> Vec<str> {
@@ -505,35 +530,34 @@ priv fn markup_errors_with(p: Patterns, page: str, body: str, first_line: u64) -
     errors
 }
 
-priv fn walk_files(dir: str, rel_prefix: str, md_only: bool, mut out: Vec<str>) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
-    for entry in entries {
+priv fn walk_files(dir: str, rel_prefix: str, md_only: bool, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in list_optional_dir(dir)? {
         if entry.name.starts_with(".") { continue }
         let full = std.path.join_in(.Posix, dir, entry.name)
         let rel = if rel_prefix.is_empty() { entry.name.clone() } else { "$rel_prefix/${entry.name}" }
-        if entry.kind == .Dir { walk_files(full, rel, md_only, mut out) }
+        if entry.kind == .Dir { walk_files(full, rel, md_only, mut out)? }
         else if !md_only || entry.name.ends_with(".md") { out.push(move rel) }
     }
 }
 
-priv fn page_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn page_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<str> = []
-    walk_files(std.path.join_in(.Posix, root, "docs"), "docs", true, mut out)
+    walk_files(std.path.join_in(.Posix, root, "docs"), "docs", true, mut out)?
     out.sort()
     out
 }
 
-pub fn repo_facts(root: str) -> RepoFacts needs { std.sys.Fs } {
+pub fn repo_facts(root: str) -> RepoFacts needs { std.sys.Fs } fails { std.sys.IoError } {
     let skills: Vec<str> = []
-    for entry in (std.sys.Fs.list(std.path.join_in(.Posix, root, "skills")) catch { std.sys.IoError { .. } => [] }) {
+    for entry in list_optional_dir(std.path.join_in(.Posix, root, "skills"))? {
         if entry.kind == .Dir && !entry.name.starts_with(".") { skills.push("skills/${entry.name}/SKILL.md") }
     }
     skills.sort()
     let references: Vec<str> = []
-    walk_files(std.path.join_in(.Posix, root, "references"), "references", true, mut references)
+    walk_files(std.path.join_in(.Posix, root, "references"), "references", true, mut references)?
     references.sort()
     let templates: Vec<str> = []
-    walk_files(std.path.join_in(.Posix, root, "templates"), "templates", false, mut templates)
+    walk_files(std.path.join_in(.Posix, root, "templates"), "templates", false, mut templates)?
     templates.sort()
 
     let template_docs: u64 = 0
@@ -549,9 +573,9 @@ pub fn repo_facts(root: str) -> RepoFacts needs { std.sys.Fs } {
     RepoFacts { skills: move skills, references: move references, templates: move templates, counts: move counts }
 }
 
-priv fn read_lock(root: str) -> Map<str, LockPage> needs { std.sys.Fs } {
+priv fn read_lock(root: str) -> Map<str, LockPage> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Map<str, LockPage> = Map.new()
-    let .Some(raw) = read_text_opt(std.path.join_in(.Posix, root, LOCK_FILE)) else { return out }
+    let .Some(raw) = read_optional_text(std.path.join_in(.Posix, root, LOCK_FILE))? else { return out }
     let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return out }
     if doc.get_view("pages") is .Some(std.json.Value.Object { keys, values }) {
         for i in 0..keys.len() {
@@ -592,15 +616,15 @@ priv fn check_coverage(page: str, expected: Vec<str>, prefix: str, resolved: Vec
     }
 }
 
-pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } {
+pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let facts = repo_facts(root)?
     let p = compile_patterns() catch {
-        regex.Refused { .. } => return CheckResult { errors: ["internal error: regex compilation failed"], stale: [], pages: [], facts: repo_facts(root) },
+        regex.Refused { .. } => return CheckResult { errors: ["internal error: regex compilation failed"], stale: [], pages: [], facts: move facts },
     }
     let errors: Vec<str> = []
     let stale: Vec<StaleEntry> = []
-    let facts = repo_facts(root)
-    let lock = read_lock(root)
-    let pages = page_files(root)
+    let lock = read_lock(root)?
+    let pages = page_files(root)?
     if pages.is_empty() { errors.push("docs/: no pages found") }
     let orders: Map<str, str> = Map.new()
     let names: Map<str, str> = Map.new()
@@ -612,7 +636,7 @@ pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } {
 
     let valid_sections = sections_list()
     for page in pages {
-        let text = read_text_opt(std.path.join_in(.Posix, root, page)) ?? ""
+        let text = read_text_lossy(std.path.join_in(.Posix, root, page))?
         let parsed = parse_page_with(p, text)
         if !parsed.has_meta { errors.push("$page: no frontmatter"); continue }
         for key in ["title", "order", "summary"] {
@@ -642,7 +666,7 @@ pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } {
         let existing: Vec<str> = []
         let source_texts: Map<str, str> = Map.new()
         for src in sources {
-            if source_text_with(p, root, src) is .Some(stxt) {
+            if source_text_with(p, root, src)? is .Some(stxt) {
                 existing.push(src.clone())
                 source_texts.insert(src.clone(), move stxt)
             } else { errors.push("$page: source $src does not exist") }
@@ -671,7 +695,7 @@ pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } {
             if !dec_ok { errors.push("$page:${first_line + lidx}: link $target has a malformed % escape"); continue }
             let landed = landing(page, decoded)
             let exists = match landed {
-                .Some(rf) => std.sys.Fs.exists(std.path.join_in(.Posix, root, rf)) catch { std.sys.IoError { .. } => false },
+                .Some(rf) => path_exists_follow(std.path.join_in(.Posix, root, rf)),
                 .None => false,
             }
             if !exists { errors.push("$page:${first_line + lidx}: link $target points to a missing file") }
@@ -716,11 +740,12 @@ pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } {
 
 pub fn write_counts(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let p = compile_patterns() catch { regex.Refused { .. } => return [] }
-    let facts = repo_facts(root)
-    let changed: Vec<str> = []
-    for page in page_files(root) {
+    let facts = repo_facts(root)?
+    let pages = page_files(root)?
+    let pending: Vec<(str, str, str)> = []
+    for page in pages {
         let file = std.path.join_in(.Posix, root, page)
-        let .Some(text) = read_text_opt(file) else { continue }
+        let text = read_text_lossy(file)?
         let lines = text.split("\n")
         let (_, _, masked_lines) = mask_page(p, text)
         let (all_marks, _) = count_marks(p, masked_lines)
@@ -735,43 +760,53 @@ pub fn write_counts(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.
             lines[m.index] = "${line[0..m.start]}$count_val${line[m.end..line.len()]}"
         }
         let next = std.text.join(lines, "\n")
-        if next != text { std.sys.write_text(file, next)?; changed.push(page.clone()) }
+        if next != text { pending.push((move file, page.clone(), move next)) }
+    }
+    let changed: Vec<str> = []
+    for (file, page, next) in pending {
+        write_file_trunc(file, next)?
+        changed.push(page.clone())
     }
     changed
 }
 
 pub fn stamp(root: str, only: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let p = compile_patterns() catch { regex.Refused { .. } => return [] }
-    let lock = read_lock(root)
-    let pages = page_files(root)
-    let norm_root = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => std.path.normalize_in(.Posix, root) }
+    let lock = read_lock(root)?
+    let pages = page_files(root)?
+    let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "/" }
+    let abs_root = if std.path.is_abs_in(.Posix, root) {
+        std.path.normalize_in(.Posix, root)
+    } else {
+        std.path.normalize_in(.Posix, std.path.join_in(.Posix, cwd, root))
+    }
     let targets: Vec<str> = if only.is_empty() { pages.clone() } else {
         let t: Vec<str> = []
         for arg in only {
             let abs = if std.path.is_abs_in(.Posix, arg) { std.path.normalize_in(.Posix, arg) }
-                else { std.path.normalize_in(.Posix, std.path.join_in(.Posix, norm_root, arg)) }
-            t.push(std.path.relative_in(.Posix, norm_root, abs))
+                else { std.path.normalize_in(.Posix, std.path.join_in(.Posix, abs_root, arg)) }
+            t.push(std.path.relative_in(.Posix, abs_root, abs))
         }
         move t
     }
-    let ver = (read_text_opt(std.path.join_in(.Posix, root, "VERSION")) ?? "").trim().clone()
+    let ver = (read_optional_text(std.path.join_in(.Posix, root, "VERSION"))? ?? "").trim().clone()
     let next_pages: Map<str, LockPage> = Map.new()
     for page in pages {
         if !targets.contains(page) {
             if lock.lookup(page) is .Some(prev) { next_pages.insert(page.clone(), move prev) }
             continue
         }
-        let parsed = parse_page_with(p, read_text_opt(std.path.join_in(.Posix, root, page)) ?? "")
+        let parsed = parse_page_with(p, read_text_lossy(std.path.join_in(.Posix, root, page))?)
         let srcs: Vec<str> = match parsed.meta.lookup("sources") { .Some(MetaValue.List { items }) => move items, _ => [] }
         srcs.sort()
         let src_map: Map<str, str> = Map.new()
-        for src in srcs { if source_text_with(p, root, src) is .Some(stxt) { src_map.insert(src.clone(), sha256_str(stxt)) } }
+        for src in srcs { if source_text_with(p, root, src)? is .Some(stxt) { src_map.insert(src.clone(), sha256_str(stxt)) } }
         next_pages.insert(page.clone(), LockPage { version: ver.clone(), sources: move src_map })
     }
     let pretty = std.json.encode_pretty_with(LockDoc { pages: move next_pages }, std.json.PrettyOptions { indent: 2 })
     pretty.push("\n")
     std.sys.Fs.make_dir_all(std.path.join_in(.Posix, root, "docs"))?
-    std.sys.write_text(std.path.join_in(.Posix, root, LOCK_FILE), pretty)?
+    write_file_trunc(std.path.join_in(.Posix, root, LOCK_FILE), pretty)?
     let done: Vec<str> = []
     for t in targets { if pages.contains(t) { done.push(t.clone()) } }
     done
@@ -786,7 +821,7 @@ priv fn write_out_line(line: str) needs { std.sys.Stdio } {
 }
 
 pub fn run_docs_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let root = "."
+    let explicit_root: Option<str> = .None
     let rest: Vec<str> = []
     let found_root = false
     let i: u64 = 0
@@ -797,7 +832,7 @@ pub fn run_docs_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
                 std.sys.Stdio.eprintln("--root needs a directory")
                 return 2u8
             }
-            root = args[i + 1].clone()
+            explicit_root = .Some(args[i + 1].clone())
             i += 2
         } else { rest.push(args[i].clone()); i += 1 }
     }
@@ -811,22 +846,44 @@ pub fn run_docs_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             write_out_line("  --root <dir> work on the repository in <dir>, not on the one this script is in")
             return 0u8
         }
+        if mode != "--write" && mode != "--stamp" {
+            std.sys.Stdio.eprintln("Unknown argument: $mode")
+            return 2u8
+        }
+    }
+    let .Some(root) = find_repo_root(explicit_root) else {
+        std.sys.Stdio.eprintln("docs-check: repository root not found from current directory (expected VERSION and skills/); pass --root <dir>")
+        return 2u8
+    }
+    if !rest.is_empty() {
+        let mode = rest[0]
         if mode == "--write" {
-            let changed = write_counts(root) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Docs: failed to write counts"); return 1u8 } }
+            let changed = write_counts(root) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("Docs: failed to update counts (${kind.message()}): $path")
+                    return 1u8
+                },
+            }
             write_out_line(if changed.is_empty() { "Docs: counts already match" } else { "Docs: counts updated in ${std.text.join(changed, ", ")}" })
             return 0u8
         }
-        if mode == "--stamp" {
-            let only: Vec<str> = []
-            for k in 1..rest.len() { only.push(rest[k].clone()) }
-            let done = stamp(root, only) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Docs: failed to stamp lockfile"); return 1u8 } }
-            write_out_line("Docs: recorded sources for ${done.len()} page(s)")
-            return 0u8
+        let only: Vec<str> = []
+        for k in 1..rest.len() { only.push(rest[k].clone()) }
+        let done = stamp(root, only) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Docs: failed to stamp lockfile (${kind.message()}): $path")
+                return 1u8
+            },
         }
-        std.sys.Stdio.eprintln("Unknown argument: $mode")
-        return 2u8
+        write_out_line("Docs: recorded sources for ${done.len()} page(s)")
+        return 0u8
     }
-    let result = check_docs(root)
+    let result = check_docs(root) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("Docs: failed to read repository (${kind.message()}): $path")
+            return 1u8
+        },
+    }
     for entry in result.stale {
         let ver = if entry.version.is_empty() { "last check" } else { entry.version }
         write_out_line("Docs: ${entry.page} may be out of date, changed since $ver: ${std.text.join(entry.changed, ", ")}")

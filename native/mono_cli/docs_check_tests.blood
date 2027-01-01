@@ -109,7 +109,7 @@ test "MemFs check_docs, --write, --stamp, section sources, and validation rules"
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         let root = "/repo"
         seed_wiki(root)?
-        let clean = check_docs(root)
+        let clean = check_docs(root)?
         assert clean.errors.is_empty()
         assert clean.stale.is_empty()
 
@@ -117,7 +117,7 @@ test "MemFs check_docs, --write, --stamp, section sources, and validation rules"
         put_file(root, "skills/deploy/SKILL.md", "deploy\n")?
         put_file(root, "docs/workflow.md", "---\ntitle: Путь\nsection: Начало\norder: 5\nsummary: Есть <!-- count:skills -->2<!-- /count --> скилла.\nsources:\n  - README.md\n---\n\nКод `кириллица` и <!-- count:skills -->2<!-- /count -->.\n")?
         let _ = stamp(root, ["docs/workflow.md"])?
-        let before = check_docs(root).errors
+        let before = check_docs(root)?.errors
         assert before.len() == 4u64
         let updated = write_counts(root)?
         assert updated == ["docs/README.md", "docs/workflow.md"]
@@ -130,10 +130,10 @@ test "MemFs check_docs, --write, --stamp, section sources, and validation rules"
         put_file(root, "docs/qa.md", make_page("Этапы", "6", ["HANDBOOK.md#qa-перед-вливанием"], "Ок."))?
         let _ = stamp(root, ["docs/qa.md"])?
         put_file(root, "HANDBOOK.md", "# Книга\n\n## QA перед вливанием\n\nТекст.\n\n## Прочее\n\nДва.\n")?
-        assert check_docs(root).stale.is_empty()
+        assert check_docs(root)?.stale.is_empty()
         put_file(root, "HANDBOOK.md", "# Книга\n\n## QA перед вливанием\n\nНовый.\n\n## Прочее\n\nДва.\n")?
-        assert check_docs(root).stale.len() == 1u64
-        assert check_docs(root).stale[0].changed == ["HANDBOOK.md#qa-перед-вливанием"]
+        assert check_docs(root)?.stale.len() == 1u64
+        assert check_docs(root)?.stale[0].changed == ["HANDBOOK.md#qa-перед-вливанием"]
 
         // CLI dispatch: --help, unknown arg, missing --root arg
         assert dispatch(["docs-check", "--help"]) == 0u8
@@ -154,7 +154,7 @@ test "MemFs catches frontmatter, order, duplicate name, link escape, and lock er
         put_file(root, "docs/README.md", make_page("", "00", ["README.md"], "<!-- count:skills -->2<!-- /count -->"))?
         put_file(root, "docs/stages/Workflow.md", make_page("Этапы", "0", ["README.md"], "Ок."))?
         put_file(root, "docs/workflow.md", "---\ntitle: W\nsection: Чужая\norder: 1\nsummary: С.\ntagline:\nsources:\n  - gone.md\n---\n\n[x](bad%ZZ.md) <!-- count:unknown -->1<!-- /count -->\n")?
-        let errs = check_docs(root).errors
+        let errs = check_docs(root)?.errors
         let joined = std.text.join(errs, "\n")
         assert joined.contains("file name \"workflow\" is already used by docs/stages/Workflow.md")
         assert joined.contains("the start page must have order 0, it has 00")
@@ -179,7 +179,7 @@ test "live filesystem TempDir verifies check_docs, --write, and --stamp safely" 
         assert sample.starts_with("$root/")
 
         seed_wiki(root)?
-        assert check_docs(root).errors.is_empty()
+        assert check_docs(root)?.errors.is_empty()
         put_file(root, "skills/qa/SKILL.md", "qa\n")?
         assert write_counts(root)? == ["docs/README.md"]
         let lock_text = std.sys.Fs.read_text(dir.join(LOCK_FILE)?)?
