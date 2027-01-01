@@ -254,7 +254,9 @@ test("concurrent downloads, SIGTERM cleanup, dead lock reclaim, and live lock pr
   const body = Buffer.from(fakeBinary("conc", 0));
   const sum = sha256(body);
   let binFetches = 0; let stallMode = false; let releaseStall = null;
+  const reqLog = []; const t0 = Date.now();
   const srv = await startServer(t, (req, res) => {
+    reqLog.push(`${Date.now() - t0}ms ${req.method} ${req.url}`);
     if (req.url === `/v${fx.version}/SHA256SUMS.txt`) { res.writeHead(200); res.end(`${sum}  ${asset}\n`); }
     else if (req.url === `/v${fx.version}/${asset}`) {
       binFetches++;
@@ -269,7 +271,7 @@ test("concurrent downloads, SIGTERM cleanup, dead lock reclaim, and live lock pr
   ]);
   assert.equal(r1.status, 0, r1.stderr);
   assert.equal(r2.status, 0, r2.stderr);
-  assert.equal(binFetches, 1);
+  assert.equal(binFetches, 1, `reqs=${JSON.stringify(reqLog)} r1=${JSON.stringify(r1)} r2=${JSON.stringify(r2)}`);
   assert.deepEqual(fs.readdirSync(path.join(fx.monoHome, "bin", fx.version)), [`mono-${HOST_PLATFORM}`]);
 
   stallMode = true;
