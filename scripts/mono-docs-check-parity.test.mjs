@@ -12,9 +12,10 @@ const NODE_SCRIPT = path.join(REPO_ROOT, "scripts", "docs-check.mjs");
 const MARKUP_FIXTURES = path.join(REPO_ROOT, "scripts", "fixtures", "wiki-markup");
 
 function findBlood() {
-  for (const cmd of ["blood", path.join(os.homedir(), ".blood", "bin", "blood")]) {
+  const candidates = ["blood", process.env.HOME ? path.join(process.env.HOME, ".blood", "bin", "blood") : null].filter(Boolean);
+  for (const cmd of candidates) {
     const res = spawnSync(cmd, ["--version"], { encoding: "utf8" });
-    if (res.status === 0) return cmd;
+    if (!res.error && res.status === 0) return cmd;
   }
   return null;
 }
@@ -27,24 +28,25 @@ function resolveMonoBin() {
   }
   const blood = findBlood();
   if (!blood) {
+    const requireNative = Boolean(
+      (process.env.CI && process.env.CI !== "0" && process.env.CI !== "false") ||
+      process.env.MONO_REQUIRE_NATIVE_PARITY === "1",
+    );
+    if (requireNative) {
+      throw new Error("live parity cannot be skipped when MONO_REQUIRE_NATIVE_PARITY=1 or in CI: MONO_BIN is unset and blood compiler is unavailable");
+    }
     return {
       bin: null,
       tempDir: null,
       skipReason: "live parity skipped: neither MONO_BIN nor blood is available in this environment",
     };
   }
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-docs-parity-bin-"));
-  const outBin = path.join(tempDir, "mono");
-  const build = spawnSync(blood, ["build", "--release", "--opt", "3", "mono_cli.main", "-o", outBin], {
-    cwd: path.join(REPO_ROOT, "native"),
-    env: { ...process.env, BLOOD_CPU: "generic" },
-    encoding: "utf8",
-  });
-  if (build.status !== 0) {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    throw new Error(`failed to build native mono binary with ${blood}:\n${build.stdout}\n${build.stderr}`);
+  const launcher = path.join(REPO_ROOT, "bin", "mono");
+  const warm = spawnSync(launcher, ["--version"], { cwd: REPO_ROOT, encoding: "utf8" });
+  if (warm.status !== 0) {
+    throw new Error(`failed to warm native mono binary via ${launcher}:\n${warm.stdout}\n${warm.stderr}`);
   }
-  return { bin: outBin, tempDir, skipReason: null };
+  return { bin: launcher, tempDir: null, skipReason: null };
 }
 
 const resolved = resolveMonoBin();
