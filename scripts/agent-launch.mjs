@@ -969,7 +969,7 @@ async function runTurn({ route, cwd, packRoot: pack }, { prompt, resume, schema,
   };
   let result;
   try {
-    if (quarantine) await new Promise(resolve => setImmediate(resolve));
+    if (quarantine) await flushPendingSignals();
     quarantine?.onChildState?.(true);
     result = await runSecondVoiceProcess(command, args, { ...watch, ...(controller ? { signal: controller.signal } : {}), cwd, env, input: stdin, maxBuffer: Infinity,
       onStdout: data => {
@@ -1090,6 +1090,98 @@ async function askOnce(route, options, { cwd = process.cwd(), schema, prefix = '
 
 const QUARANTINE_MCP_NOTE = 'Если часть публичных MCP-серверов недоступна, продолжай работу с оставшимися и явно укажи в итоге, каких инструментов не было.';
 const QUARANTINE_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+const WEB_SCOUT_TEMP_PREFIX = 'mono-web-scout-';
+const WEB_SCOUT_TEMP_RE = /^mono-web-scout-[A-Za-z0-9]{6}$/;
+const WEB_SCOUT_OWNER_FILE = 'owner.json';
+const WEB_SCOUT_UNKNOWN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const flushPendingSignals = () => new Promise(resolve => setTimeout(() => setImmediate(resolve), 0));
+
+function webScoutOwnerDead(owner, {
+  selfPid = process.pid,
+  signalPid = pid => process.kill(pid, 0),
+  readStart = processStart,
+  readStartEpoch = processStartEpoch,
+} = {}) {
+  const pid = owner?.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (pid === selfPid) return false;
+  try {
+    signalPid(pid);
+  } catch (error) {
+    if (error?.code === 'ESRCH') return true;
+    if (error?.code !== 'EPERM') return false;
+  }
+  const hasStart = typeof owner?.procStart === 'string' && owner.procStart.trim().length > 0;
+  const hasEpoch = Number.isFinite(owner?.procStartEpoch);
+  if (!hasStart && !hasEpoch) return null;
+  if (hasEpoch) {
+    const liveEpoch = readStartEpoch(pid);
+    if (Number.isFinite(liveEpoch)) return liveEpoch !== owner.procStartEpoch;
+  }
+  if (hasStart) {
+    const liveStart = readStart(pid);
+    if (typeof liveStart === 'string' && liveStart.trim()) {
+      const norm = value => value.replace(/\s+/g, ' ').trim();
+      return norm(liveStart) !== norm(owner.procStart);
+    }
+  }
+  try { signalPid(pid); return false; }
+  catch (error) { return error?.code === 'ESRCH'; }
+}
+
+export function cleanupStaleWebScoutDirs(baseDir, {
+  now = () => Date.now(),
+  uid = typeof process.getuid === 'function' ? process.getuid() : null,
+  maxUnknownAgeMs = WEB_SCOUT_UNKNOWN_MAX_AGE_MS,
+  selfPid = process.pid,
+  signalPid = pid => process.kill(pid, 0),
+  readStart = processStart,
+  readStartEpoch = processStartEpoch,
+} = {}) {
+  try {
+    if (typeof baseDir !== 'string' || !path.isAbsolute(baseDir)) return [];
+    const baseStat = fs.lstatSync(baseDir, { throwIfNoEntry: false });
+    if (!baseStat) return [];
+    const resolvedBase = fs.realpathSync(baseDir);
+    if (!fs.statSync(resolvedBase).isDirectory()) return [];
+    const removed = [];
+    for (const name of fs.readdirSync(resolvedBase)) {
+      if (!WEB_SCOUT_TEMP_RE.test(name)) continue;
+      try {
+        const entry = path.join(resolvedBase, name);
+        const st = fs.lstatSync(entry, { bigint: true, throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
+        if (typeof uid === 'number' && typeof st.uid === 'bigint' && Number(st.uid) !== uid) continue;
+        const resolvedEntry = fs.realpathSync(entry);
+        if (!path.isAbsolute(resolvedEntry) || path.dirname(resolvedEntry) !== resolvedBase ||
+            !WEB_SCOUT_TEMP_RE.test(path.basename(resolvedEntry))) continue;
+        let ownerDead = null;
+        const ownerPath = path.join(resolvedEntry, WEB_SCOUT_OWNER_FILE);
+        const ownerStat = fs.lstatSync(ownerPath, { throwIfNoEntry: false });
+        if (ownerStat && !ownerStat.isSymbolicLink() && ownerStat.isFile() &&
+            (typeof uid !== 'number' || typeof ownerStat.uid !== 'number' || ownerStat.uid === uid)) {
+          try {
+            const owner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
+            ownerDead = webScoutOwnerDead(owner, { selfPid, signalPid, readStart, readStartEpoch });
+          } catch { ownerDead = null; }
+        }
+        if (ownerDead === false) continue;
+        if (ownerDead === null) {
+          let newestMtime = Number(st.mtimeMs);
+          const mcpStat = fs.lstatSync(path.join(resolvedEntry, 'public-mcp.json'), { throwIfNoEntry: false });
+          if (mcpStat && !mcpStat.isSymbolicLink()) newestMtime = Math.max(newestMtime, mcpStat.mtimeMs);
+          if (now() - newestMtime < maxUnknownAgeMs) continue;
+        }
+        const fresh = fs.lstatSync(resolvedEntry, { bigint: true, throwIfNoEntry: false });
+        if (!fresh || fresh.isSymbolicLink() || !fresh.isDirectory() ||
+            fresh.dev !== st.dev || fresh.ino !== st.ino) continue;
+        fs.rmSync(resolvedEntry, { recursive: true, force: true });
+        removed.push(resolvedEntry);
+      } catch {}
+    }
+    return removed;
+  } catch { return []; }
+}
 
 export async function runHelper(options, { timeoutMs, sourceEnv = process.env } = {}) {
   if (!isHelper(options.role)) throw new Error('scout: для запуска нужна роль scout или idea-helper');
@@ -1102,10 +1194,12 @@ export async function runHelper(options, { timeoutMs, sourceEnv = process.env } 
   const prefix = [body, isQuarantine ? QUARANTINE_MCP_NOTE : '', task].filter(Boolean).join('\n\n') + '\n\n';
   if (!isQuarantine) return askOnce(route, options, { prefix, budget: { seconds: 300 } });
   const tmpBase = fs.realpathSync(os.tmpdir());
+  cleanupStaleWebScoutDirs(tmpBase);
   const abort = new AbortController();
   let tempRoot = null, signalSeen = null, childActive = false;
   const removeTemp = () => {
-    if (tempRoot && path.isAbsolute(tempRoot) && tempRoot.startsWith(tmpBase + path.sep + 'mono-web-scout-')) {
+    if (tempRoot && path.isAbsolute(tempRoot) && path.dirname(tempRoot) === tmpBase &&
+        path.basename(tempRoot).startsWith(WEB_SCOUT_TEMP_PREFIX)) {
       try { fs.rmSync(tempRoot, { recursive: true, force: true }); } catch {}
     }
   };
@@ -1119,7 +1213,14 @@ export async function runHelper(options, { timeoutMs, sourceEnv = process.env } 
   for (const [sig, fn] of handlers) process.on(sig, fn);
   process.once('exit', removeTemp);
   try {
-    tempRoot = fs.mkdtempSync(path.join(tmpBase, 'mono-web-scout-'));
+    tempRoot = fs.mkdtempSync(path.join(tmpBase, WEB_SCOUT_TEMP_PREFIX));
+    const ownerProcStart = processStart(process.pid);
+    const ownerProcStartEpoch = processStartEpoch(process.pid);
+    fs.writeFileSync(path.join(tempRoot, WEB_SCOUT_OWNER_FILE), JSON.stringify({
+      pid: process.pid,
+      ...(ownerProcStart ? { procStart: ownerProcStart } : {}),
+      ...(Number.isFinite(ownerProcStartEpoch) ? { procStartEpoch: ownerProcStartEpoch } : {}),
+    }), { flag: 'wx', mode: 0o600 });
     const cwd = path.join(tempRoot, 'cwd');
     const tmpDir = path.join(tempRoot, 'tmp');
     fs.mkdirSync(cwd, { mode: 0o700 });
@@ -1137,7 +1238,7 @@ export async function runHelper(options, { timeoutMs, sourceEnv = process.env } 
         timeoutMs: timeoutMs ?? defaultTimeoutMs,
       },
     });
-    await new Promise(resolve => setImmediate(resolve));
+    await flushPendingSignals();
     if (signalSeen) reject(route.role, route, `Claude Code остановлен сигналом ${signalSeen}`);
     return { ...result, ...(modelFallback ? { modelFallback } : {}) };
   } finally {

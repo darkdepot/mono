@@ -2017,15 +2017,29 @@ function collectEnvSecrets(env = process.env, route = null) {
     if (typeof value !== 'string' || !value) continue;
     if (explicit.has(key)) {
       addSecret(value, 4);
-    } else if (/^(?:HTTPS?_PROXY|https?_proxy)$/u.test(key)) {
+    } else if (/^(?:(?:HTTPS?|ALL)_PROXY|(?:https?|all)_proxy)$/u.test(key)) {
+      const tryDecode = str => { try { return decodeURIComponent(str); } catch { return str; } };
+      const raw = value.trim();
+      const authority = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/, 1)[0];
+      const at = authority.lastIndexOf('@');
+      const rawUserInfo = at !== -1 ? authority.slice(0, at) : '';
+      const colon = rawUserInfo.indexOf(':');
+      const rawUser = colon !== -1 ? rawUserInfo.slice(0, colon) : '';
+      const rawPass = colon !== -1 ? rawUserInfo.slice(colon + 1) : '';
+      const pairs = [];
+      if (rawPass) pairs.push([rawUser, rawPass], [tryDecode(rawUser), tryDecode(rawPass)]);
       try {
-        const parsed = new URL(value.trim());
+        const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`);
         if (parsed.password) {
-          addSecret(parsed.password, 4);
-          try { addSecret(decodeURIComponent(parsed.password), 4); } catch {}
-          if (parsed.username) addSecret(`${parsed.username}:${parsed.password}`, 4);
+          pairs.push([parsed.username, parsed.password], [tryDecode(parsed.username), tryDecode(parsed.password)]);
         }
       } catch {}
+      for (const [u, p] of pairs) {
+        if (!p) continue;
+        addSecret(p, 4);
+        if (u) addSecret(`${u}:${p}`, 4);
+        else if (p.length >= 4) addSecret(`:${p}`, 4);
+      }
     } else if (SECRET_ENV_PATTERN.test(key) && !/^(?:true|false|null|none|undefined|\d+)$/i.test(value.trim())) {
       addSecret(value, 6);
     }
@@ -2037,18 +2051,25 @@ function collectEnvSecrets(env = process.env, route = null) {
       if (typeof candidate === 'string' && candidate.length >= 4) secrets.push(candidate);
     }
   } catch {}
-  return secrets;
+  return [...new Set(secrets)];
 }
 
 export function redactEnvSecrets(text, env = process.env, route = null) {
   let out = String(text ?? '');
   if (!out) return out;
-  const forms = [...new Set(collectEnvSecrets(env, route).flatMap(secret => [
-    secret,
-    JSON.stringify(secret).slice(1, -1),
-    Buffer.from(secret).toString('base64'),
-    encodeURIComponent(secret),
-  ]))].filter(value => value.length >= 4).sort((a, b) => b.length - a.length);
+  const forms = [...new Set(collectEnvSecrets(env, route).flatMap(secret => {
+    const b64 = Buffer.from(secret).toString('base64');
+    const b64Url = b64.replace(/\+/g, '-').replace(/\//g, '_');
+    return [
+      secret,
+      JSON.stringify(secret).slice(1, -1),
+      b64,
+      b64.replace(/=+$/u, ''),
+      b64Url,
+      b64Url.replace(/=+$/u, ''),
+      encodeURIComponent(secret),
+    ];
+  }))].filter(value => value.length >= 4).sort((a, b) => b.length - a.length);
   for (const value of forms) out = out.split(value).join('[REDACTED]');
   return out;
 }

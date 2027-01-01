@@ -1259,3 +1259,129 @@ test('MONO-1444: record, verify and check accept both new 5-section product brie
     assert.match(chk.stdout, /^idea-gate: pass: pass /);
   }
 }));
+
+test('MONO-1469: link angle brackets pass freshness without changing fingerprints, and --consent defer omits nothing-needed lead', () => sandbox(root => {
+  const draft = [
+    '## Что',
+    '',
+    'Сделать [справочник](https://example.test/docs) и [`код`](https://example.test/code).',
+    'В коде `[x](https://example.test/inline)` остаётся буквальным.',
+    '',
+    '```markdown',
+    '[y](https://example.test/fenced)',
+    '```',
+    '',
+    '## Зачем',
+    '',
+    'Повторное согласие тратит время.',
+    '',
+    '## Образ результата',
+    '',
+    'Проверка проходит с первого раза.',
+    '',
+    '## Что входит',
+    '',
+    '* Ссылка [пример](https://example.test/item)',
+    '',
+    '## Что не входит',
+    '',
+    '* Изменение старых отпечатков',
+  ].join('\n');
+  // Legacy fingerprint on the exact text must stay identical (angle brackets stay unstripped in fingerprint).
+  const expectedFp = crypto.createHash('sha256').update(draft, 'utf8').digest('hex');
+  assert.equal(ideaFingerprint(draft, 'ru'), expectedFp);
+  assert.notEqual(ideaFingerprint(draft.replace('(https://example.test/docs)', '(<https://example.test/docs>)'), 'ru'), expectedFp);
+
+  const cfg = write(root, 'config.json', { languages: { linear: 'Russian' } });
+  const draftFile = write(root, 'draft.md', draft);
+  const dec = write(root, 'dec.md', 'Решение владельца: да.\nВедёт оркестратор.\n');
+  const out = path.join(root, 'out-links');
+  const rec = cli(['record', '--draft', draftFile, '--project', projectId, '--decision', dec, '--config', cfg, '--out', out]);
+  assert.equal(rec.status, 0, rec.stdout + rec.stderr);
+  const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
+  const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+
+  const dump = path.join(root, 'dump-links');
+  const angleBody = body
+    .replace('(https://example.test/docs)', '(<https://example.test/docs>)')
+    .replace('(https://example.test/code)', '(<https://example.test/code>)')
+    .replace('(https://example.test/item)', '(<https://example.test/item>)');
+  const writeDump = content => {
+    write(dump, 'project.json', { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content, trashed: false }] });
+    write(dump, 'comments-1.request.json', {});
+    write(dump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c1', createdAt: '2026-12-31T01:00:00Z', body: comment }] }] });
+  };
+  writeDump(angleBody);
+  verify(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg], 'pass');
+  assert.equal(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]).status, 0);
+
+  // Real changes to link text, link URL, inline backticks, fenced code, or non-simple/non-link forms must still be stale.
+  for (const [label, mutated] of [
+    ['link-text', angleBody.replace('[справочник](<https://example.test/docs>)', '[другое](<https://example.test/docs>)')],
+    ['link-url', angleBody.replace('[справочник](<https://example.test/docs>)', '[справочник](<https://example.test/other>)')],
+    ['inline-code', angleBody.replace('`[x](https://example.test/inline)`', '`[x](<https://example.test/inline>)`')],
+    ['fenced-code', angleBody.replace('[y](https://example.test/fenced)', '[y](<https://example.test/fenced>)')],
+  ]) {
+    writeDump(mutated);
+    verify(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg], 'stale');
+    assert.equal(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]).status, 1, label);
+  }
+
+  // Review rounds 1-2: narrow rule accepts simple http(s) links in prose/lists/bold/parens/punctuation,
+  // and keeps nested links inside URLs, escaped brackets, titles, bare `](...)`, and indented code stale.
+  for (const [label, origLine, mutatedLine, expectedCode] of [
+    ['simple-in-paragraph-dot', 'См. [документ](https://a.test/a).', 'См. [документ](<https://a.test/a>).', 'pass'],
+    ['simple-in-list', '* [пункт](https://a.test/a)', '* [пункт](<https://a.test/a>)', 'pass'],
+    ['simple-bold', '**[жирный](https://a.test/a)**', '**[жирный](<https://a.test/a>)**', 'pass'],
+    ['simple-in-parens', 'Смотри ([скобки](https://a.test/a)).', 'Смотри ([скобки](<https://a.test/a>)).', 'pass'],
+    ['simple-http', 'Адрес [http](http://a.test/a).', 'Адрес [http](<http://a.test/a>).', 'pass'],
+    ['simple-with-trailing', '[x](https://a.test/a) (v2)', '[x](<https://a.test/a>) (v2)', 'pass'],
+    ['trailing-swallowed', '[x](https://a.test/a) (v2)', '[x](<https://a.test/a) (v2>)', 'stale'],
+    ['link-title-swallowed', '[x](https://a.test/a "help")', '[x](<https://a.test/a "help">)', 'stale'],
+    ['bare-closing-bracket', 'literal ](foo)', 'literal ](<foo>)', 'stale'],
+    ['indented-4-space-code', '    [x](https://a.test/a)', '    [x](<https://a.test/a>)', 'stale'],
+    ['blockquote-link', '> [x](https://a.test/a)', '> [x](<https://a.test/a>)', 'stale'],
+    ['blockquote-link-rev', '> [x](<https://a.test/a>)', '> [x](https://a.test/a)', 'stale'],
+    ['blockquote-4-space-code', '>     [x](https://a.test/a)', '>     [x](<https://a.test/a>)', 'stale'],
+    ['blockquote-tilde-fence', '> ~~~\n> [x](https://a.test/a)\n> ~~~', '> ~~~\n> [x](<https://a.test/a>)\n> ~~~', 'stale'],
+    ['nested-in-angled-url', '[doc](<https://a.test/path/[x](v2)>)', '[doc](<https://a.test/path/[x](<v2>)>)', 'stale'],
+    ['nested-in-bare-url', '[doc](https://a.test/path/[x](v2))', '[doc](https://a.test/path/[x](<v2>))', 'stale'],
+    ['nested-http-in-url', '[doc](<https://a.test/path/[x](https://b.test)>)', '[doc](<https://a.test/path/[x](<https://b.test>)>)', 'stale'],
+    ['pipe-in-url', '[doc](https://a.test/path/|[x](https://a.test/a))', '[doc](https://a.test/path/|[x](<https://a.test/a>))', 'stale'],
+    ['pipe-in-url-rev', '[doc](https://a.test/path/|[x](<https://a.test/a>))', '[doc](https://a.test/path/|[x](https://a.test/a))', 'stale'],
+    ['escaped-brackets-to-link', '\\[x\\](https://a.test/a)', '[x](<https://a.test/a>)', 'stale'],
+    ['link-to-escaped-brackets', '[x](<https://a.test/a>)', '\\[x\\](https://a.test/a)', 'stale'],
+    ['escaped-angle-to-link', '\\[x\\](<https://a.test/a>)', '[x](https://a.test/a)', 'stale'],
+    ['link-to-escaped-angle', '[x](https://a.test/a)', '\\[x\\](<https://a.test/a>)', 'stale'],
+  ]) {
+    const mk = line => `## Что\n\n${line}\n\n## Зачем\n\nПричина.\n\n## Образ результата\n\nИтог.\n`;
+    const snap = mk(origLine), fp = ideaFingerprint(snap, 'ru');
+    const cmt = { id: `c-${label}`, createdAt: '2026-12-31T01:00:00Z', body: `\`\`\`mono-idea-snapshot\n${snap}\`\`\`\n\n\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fp} consent=start\n\`\`\`` };
+    const got = checkIdea({ mode: 'fresh', since: '2026-10-18', project: { id: projectId, createdAt: '2026-12-31T00:00:00Z', status: 'Idea', body: mk(mutatedLine), language: 'ru' }, records: { complete: true, comments: [cmt] } });
+    assert.equal(got.code, expectedCode, label);
+  }
+
+  // Item 2: --consent defer omits "nothing is needed from the owner" (RU & EN), while legacy defer records still pass verify.
+  for (const [linear, lang, shortLead, legacyLead, text] of [
+    ['Russian', 'ru', 'Описание идеи утверждено и записано в проект.', 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.',
+      '## Что\n\nСуть\n\n## Зачем\n\nПричина\n\n## Образ результата\n\nИтог\n\n## Что входит\n\n* Одно\n\n## Что не входит\n\n* Другое'],
+    ['English', 'en', 'The idea description is approved and recorded in the project.', 'The idea description is approved and recorded in the project. Nothing is needed from the owner.',
+      '## What\n\nCore\n\n## Why\n\nReason\n\n## Target outcome\n\nOutcome\n\n## In scope\n\n* One\n\n## Out of scope\n\n* Two'],
+  ]) {
+    const sub = path.join(root, `defer-${lang}`);
+    const lcfg = write(sub, 'config.json', { languages: { linear } });
+    const lout = path.join(sub, 'out');
+    const lrec = cli(['record', '--draft', write(sub, 'd.md', text), '--project', projectId,
+      '--decision', write(sub, 'dec.md', 'Решение владельца: утверждено.\nВедёт владелец.\n'),
+      '--consent', 'defer', '--config', lcfg, '--out', lout]);
+    assert.equal(lrec.status, 0, `${lang}: ${lrec.stdout}${lrec.stderr}`);
+    const c = fs.readFileSync(path.join(lout, 'comment.md'), 'utf8');
+    assert.equal(c.split('\n')[0], shortLead, `${lang}: defer lead must omit nothing-needed`);
+    const legacyComment = c.replace(shortLead, legacyLead);
+    const ldump = path.join(sub, 'dump');
+    write(ldump, 'project.json', { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content: fs.readFileSync(path.join(lout, 'body.md'), 'utf8'), trashed: false }] });
+    write(ldump, 'comments-1.request.json', {});
+    write(ldump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c-old', createdAt: '2026-12-31T01:00:00Z', body: legacyComment }] }] });
+    verify(['verify', '--project', projectId, '--dump', ldump, '--expect', write(sub, 'legacy.md', legacyComment), '--config', lcfg], 'pass');
+  }
+}));

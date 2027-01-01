@@ -297,7 +297,86 @@ function resolveCard(attrs, cards) {
   return ref.id;
 }
 
-function ordinary(text, cards = null) {
+const unwrapLinkAngles = value => value.replace(/\]\(<([^<>\n]+)>\)/g, ']($1)');
+const SIMPLE_HTTP_URL = /^https?:\/\/[^\s"'<>()[\]\\\x00]+$/;
+const LINK_SUFFIX_CHAR = /^[ \t.,;:!?)"'»”’*_–—\-]/u;
+const skipLinkNormalization = raw => /^(?: {0,3}>| {4,}|\t)/.test(raw);
+
+function validLinkPrefix(parts, i) {
+  let k = i - 1;
+  while (k >= 0 && !parts[k].literal && !parts[k].escaped && (parts[k].text === '' || parts[k].text === '*' || parts[k].text === '_')) k--;
+  if (k < 0) return true;
+  const prev = parts[k];
+  if (prev.literal || prev.escaped) return false;
+  if (/[ \t]$/.test(prev.text)) return true;
+  if (prev.text === '(') {
+    let m = k - 1;
+    while (m >= 0 && !parts[m].literal && !parts[m].escaped && parts[m].text === '') m--;
+    if (m < 0) return true;
+    const before = parts[m];
+    return !before.literal && !before.escaped && /[ \t]$/.test(before.text);
+  }
+  return false;
+}
+
+function validLinkSuffix(parts, end) {
+  let n = end + 1;
+  while (n < parts.length && !parts[n].literal && parts[n].text === '') n++;
+  if (n >= parts.length) return true;
+  const next = parts[n];
+  return !next.literal && LINK_SUFFIX_CHAR.test(next.text);
+}
+
+// Canonicalize simple `[label](url)` and `[label](<url>)` to an internal-only form for freshness.
+// Escaping `\0` in plain text keeps escaped `\[label\](...)` distinct from a real link in both directions.
+function normalizeIdeaLinks(parts) {
+  const esc = s => s.replace(/\x00/g, '\x000');
+  let out = '', i = 0;
+  while (i < parts.length) {
+    const part = parts[i];
+    if (part.literal || part.escaped || part.text !== '[' || !validLinkPrefix(parts, i)) {
+      out += esc(part.text); i++; continue;
+    }
+    let close = -1;
+    for (let j = i + 1; j < parts.length; j++) {
+      const cur = parts[j];
+      if (!cur.literal && !cur.escaped && cur.text === ']') { close = j; break; }
+      if (cur.escaped || /[\[\]\\]/.test(cur.text)) break;
+    }
+    const openParen = close > i + 1 ? parts[close + 1] : null;
+    if (!openParen || openParen.literal || openParen.escaped || openParen.text !== '(') {
+      out += esc(part.text); i++; continue;
+    }
+    const angled = parts[close + 2] && !parts[close + 2].literal && !parts[close + 2].escaped && parts[close + 2].text === '<';
+    let dest = '', end = -1;
+    for (let j = close + (angled ? 3 : 2); j < parts.length; j++) {
+      const cur = parts[j];
+      if (cur.literal || cur.escaped) break;
+      if (angled) {
+        if (cur.text === '>') {
+          const next = parts[j + 1];
+          if (next && !next.literal && !next.escaped && next.text === ')') end = j + 1;
+          break;
+        }
+      } else if (cur.text === ')') {
+        end = j;
+        break;
+      }
+      dest += cur.text;
+    }
+    if (end !== -1 && SIMPLE_HTTP_URL.test(dest) && validLinkSuffix(parts, end)) {
+      for (let j = i; j <= close; j++) out += esc(parts[j].text);
+      out += `\x00L(${dest})`;
+      i = end + 1;
+      continue;
+    }
+    out += esc(part.text);
+    i++;
+  }
+  return out;
+}
+
+function ordinary(text, cards = null, { unwrapLinks = false } = {}) {
   const sourceLines = text.split('\n');
   // Block structure uses source lines, before inline spans can hide markers or
   // introduce synthetic whitespace. Fences and headings were handled by blocks/sections.
@@ -309,12 +388,12 @@ function ordinary(text, cards = null) {
     }
   }
   const lines = [{ parts: [], literal: false }];
-  function append(value, literal = false) {
+  function append(value, literal = false, escaped = false) {
     const pieces = value.split('\n');
     for (const [index, piece] of pieces.entries()) {
       if (index) lines.push({ parts: [], literal });
       const line = lines.at(-1);
-      line.parts.push({ text: piece, literal });
+      line.parts.push({ text: piece, literal, escaped });
       line.literal ||= literal;
     }
   }
@@ -345,7 +424,7 @@ function ordinary(text, cards = null) {
       append(text[i++]);
     } else if (text[i] === '\\' && text[i + 1] && /[\\`*\[\]_#>]/.test(text[i + 1])) {
       const next = text[i + 1];
-      append(/[*\[\]_#>]/.test(next) ? next : text.slice(i, i + 2)); i += 2;
+      append(/[*\[\]_#>]/.test(next) ? next : text.slice(i, i + 2), false, true); i += 2;
     } else { append(text[i++]); }
   }
   let inList = false;
@@ -357,7 +436,9 @@ function ordinary(text, cards = null) {
       if (last.text) break;
       line.parts.pop();
     }
-    let value = line.parts.map(part => part.text).join('');
+    let value = unwrapLinks && !skipLinkNormalization(raw)
+      ? normalizeIdeaLinks(line.parts)
+      : line.parts.map(part => part.text).join('');
     const list = /^(?:[*+-]|\d+[.)])[ \t]+/.test(raw) ||
       (inList && /^(?: {2,}|\t)\S/.test(raw) && !line.parts[0]?.literal);
     if (value) inList = list;
@@ -386,10 +467,10 @@ function sections(markdown, headings, rejectOutside = false) {
   return found;
 }
 
-function normalized(section, cards = null) {
+function normalized(section, cards = null, options = undefined) {
   const lines = [];
   let prose = [];
-  const flush = () => { if (prose.length) lines.push(...ordinary(prose.join('\n'), cards)); prose = []; };
+  const flush = () => { if (prose.length) lines.push(...ordinary(prose.join('\n'), cards, options)); prose = []; };
   for (const block of section) {
     if (block.fenced) { flush(); lines.push({ text: block.text, list: false, literal: true, fenced: true }); }
     else prose.push(block.text);
@@ -407,7 +488,7 @@ function normalized(section, cards = null) {
 }
 
 function freshnessText(section, cards = null) {
-  const lines = normalized(section, cards);
+  const lines = normalized(section, cards, { unwrapLinks: true });
   return lines.filter((line, index) => {
     const previous = lines[index - 1], next = lines[index + 1];
     return !(line.text === '' && previous?.text && !previous.fenced && !previous.list && next?.list);
@@ -959,7 +1040,7 @@ function recordIdea(options, config) {
     // MONO-558: two zones. The human sentence and the owner's lines come first, the approved
     // snapshot and optional brief stay visible, the machine line sits last in the folded agent block.
     const briefLine = hasBrief ? `Бриф: ${brief}\n\n` : '';
-    comment = `${ideaLead(config, hasRecordQuestions(ownerText, found))}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\n${briefLine}` +
+    comment = `${ideaLead(config, consentMode === 'defer' || hasRecordQuestions(ownerText, found))}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\n${briefLine}` +
       `${AGENT_FOLD}\n\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint} consent=${consentMode}\n\`\`\`\n>>>`;
     // The brief link is outside the unchanged approval fingerprint.
     approvedRecord({ id: 'record', body: comment }, options['--project'], headings);
@@ -1343,10 +1424,8 @@ export function initiativeFingerprint(input) {
       const id = ids[0]?.[2] ?? ids[0]?.[3];
       if (ids.length !== 1 || !uuid(id)) fail('bad-record');
       return id;
-    })
-    .replace(/\]\(<([^<>\n]+)>\)/g, ']($1)')
-    .replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, '');
-  return sha256(normalized);
+    });
+  return sha256(unwrapLinkAngles(normalized).replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, ''));
 }
 
 function checkInitiativeDump(root) {
