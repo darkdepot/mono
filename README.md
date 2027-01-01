@@ -94,7 +94,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 
 ## Что Mono делает на вашем компьютере
 
-- **Запуск без вопросов о разрешениях.** Исполнители и вспомогательные запуски **Claude Code** (`claude-cli`), а также **Antigravity** (`agy-cli`, если используете его) запускаются в неинтерактивном режиме с флагом `--dangerously-skip-permissions`: они выполняют команды, правки и вызовы инструментов без диалогов подтверждения. Исполнители и ревьюеры **Codex** (`codex-cli`) запускаются через `codex exec --json` без флагов обхода разрешений и песочницы и наследуют настройки вашего Codex CLI. В Claude Code плагин также регистрирует хук `SessionStart` на сжатие чата (`scripts/compact-hint.mjs`), чтобы напоминать оркестратору путь к установленной версии.
+- **Запуск без вопросов о разрешениях.** Исполнители работают в прямых видимых сессиях вашего хоста. Вспомогательные неинтерактивные запуски (ревьюеры, разведчики, проверка QA) в **Claude Code** и **Antigravity** запускаются без диалогов подтверждения (в Claude Code — с флагом `--dangerously-skip-permissions`), а в **Codex** — через `codex exec --json` с наследованием настроек вашего Codex CLI. В Claude Code плагин также регистрирует хук `SessionStart` на сжатие чата (`scripts/compact-hint.mjs`), чтобы напоминать оркестратору путь к установленной версии.
 - **Автослияние зелёных PR.** По умолчанию оркестратор сам вливает PR после зелёного ревью, проверок и CI (`orchestration.delivery.autoMerge: true`). Чтобы вливать вручную, добавьте в `.agents/mono.config.json`:
   ```json
   "orchestration": { "delivery": { "autoMerge": false } }
@@ -169,7 +169,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 | `linearTeam` | Команда Linear, где лежат проекты и задачи продукта |
 | `workflows` | Команды документации; Ship и ответы на ревью встроены |
 | `deploy.targets` | Утверждённые цели `vercel`, `local`, `command`, `pack`, `none`; старые настройки выкладки игнорируются |
-| `orchestration.transport` | Какой агент делает задачи: `codex-cli` или `claude-cli` |
+| `orchestration.transport` | Устаревшее поле старого фонового запуска: принимается схемой без ошибок и не влияет на видимые сессии (агент и модель задаются в `models.roles`) |
 | `orchestration.delivery.autoMerge` | Включено ли автослияние зелёных PR (`true` по умолчанию; `false` выключает его) |
 | `design.tool` | `paper`, `wonder` или `figma` для этапа Design; если не задан, этап один раз спросит и запомнит ответ |
 | `qa` | Как независимый тестировщик запускает и проверяет продукт; `"qa": {"beforeMerge": false}` выключает проверку до слияния |

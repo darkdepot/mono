@@ -1163,7 +1163,7 @@ default otherwise.
 An attempt keeps its recorded transport and pins when the product settings
 change. Configured model identifiers pass directly to the selected host without
 pre-launch login or catalog refusals.
-[Dispatch and launch](skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей).
+[Dispatch and launch](skills/orchestrator/references/dispatch.md#основной-путь-прямая-видимая-сессия).
 
 Both workers deliver one approved Issue to a green PR through the same gates,
 certificates, review rounds and Linear writes. Four differences are worth knowing

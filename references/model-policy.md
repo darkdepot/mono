@@ -35,7 +35,7 @@
 
 ## Переопределения продукта
 
-`models.roles` принимает имена моделей (ручной пин идёт в харнесс напрямую), `gpt-latest`, `claude-latest`, `gemini-latest` (актуальная модель семейства), `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; для GPT имя движка `codex`, не `gpt`; у ролей ревью движок без `engine` следует за моделью) и `antigravity`/`agy-cli` (`<id>-<effort>` разбирается). Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. См. [транспорты](../skills/orchestrator/references/dispatch.md#транспорты-и-модели-исполнителей), [настройки](settings-check.md#выбор-моделей).
+`models.roles` принимает имена моделей (ручной пин идёт в харнесс напрямую), `gpt-latest`, `claude-latest`, `gemini-latest` (актуальная модель семейства), `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; для GPT имя движка `codex`, не `gpt`; у ролей ревью движок без `engine` следует за моделью) и `antigravity`/`agy-cli` (`<id>-<effort>` разбирается). Старые `worker-claude`/`second-voice-alt` подставляют Claude. Конфликт транспортов отклоняется при запуске; отказ Claude пишет `cause=model`. `workerAudience` валидируется, но запуском не читается. См. [запуск исполнителей](../skills/orchestrator/references/dispatch.md#основной-путь-прямая-видимая-сессия), [настройки](settings-check.md#выбор-моделей).
 
 ## Личный профиль
 

@@ -606,14 +606,15 @@ workflows; without a deploy block merges close unverified. `workflows.deploy` ha
 
 The review round is mandatory. Each CLI used by a pinned review role needs
 a subscription login. The round runs
-[role:code-review](model-policy.md#roles), pinned at launch from BASE config. Optional
-`"orchestration"` selects transport/concurrency; model routes come from BASE config.
+[role:code-review](model-policy.md#roles), pinned at launch from BASE config. Workers
+run in direct visible sessions with model routes from `models.roles` in BASE config
+and the personal profile; optional `"orchestration"` still accepts legacy
+`orchestration.transport` for schema compatibility, with no effect on visible sessions.
 
-Transport `claude-cli` runs `claude --print` with `--dangerously-skip-permissions`
-and the pinned model/effort, inheriting normal host session settings, subscription
-login, and Linear MCP connectors without pre-launch login or MCP server refusals.
-If the Claude CLI, login, or Linear connector is unavailable, the host surfaces the
-error at launch or during worker execution.
+Auxiliary non-interactive Claude runs (`claude --print`) use `--dangerously-skip-permissions`
+with the pinned model/effort and inherit normal host session settings and subscription
+login. If the Claude CLI or login is unavailable, the host surfaces the error when the
+auxiliary run starts.
 
 ## Uninstall
 
