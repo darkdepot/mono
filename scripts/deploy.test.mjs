@@ -6732,3 +6732,44 @@ test('MONO-1480 R2-2: first risky merge refusal remembers risk for this PR and S
   assert.equal(freshRes.state, 'merged');
   assert.equal(freshRes.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
 });
+
+test('MONO-1480 R3-2: saved risky refusal applies to issue+SHA across PRs without leaking to other issues or SHAs', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const prCert = (head, pr, issue = 'MONO-423') => `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/${pr}`;
+  const f = fixture(t); enableQa(f);
+
+  // 1. PR #1 risky refusal -> blocked, no run file.
+  const r1 = await f.call('merge', { risk: 'risky', certificate: prCert(H, 1) });
+  assert.equal(r1.state, 'blocked');
+  assert.equal(r1.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+
+  // 2. PR #2 on the same issue + SHA risky refusal -> blocked, overwrites gate.json.
+  const r2 = await f.call('merge', { risk: 'risky', certificate: prCert(H, 2) });
+  assert.equal(r2.state, 'blocked');
+  assert.equal(r2.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+
+  // 3. PR #1 retry without risk must still block (not merge).
+  const r3 = await f.call('merge', { certificate: prCert(H, 1) });
+  assert.equal(r3.state, 'blocked');
+  assert.equal(r3.qa, 'waiting');
+  assert.equal(f.read().merged, false);
+
+  // 4. Another SHA of the same issue does not inherit the saved risk -> no-risk merges.
+  f.mutate(s => {
+    s.head = F;
+    s.checks[0].checkSuite.commit.oid = F;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+  });
+  const otherSha = await f.call('merge', { head: F, certificate: prCert(F, 1) });
+  assert.equal(otherSha.state, 'merged');
+  assert.equal(otherSha.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
+
+  // 5. Another issue on the same SHA H does not inherit the saved risk -> no-risk merges.
+  const f2 = fixture(t); enableQa(f2);
+  fs.cpSync(path.join(f.root, 'qa', 'MONO-423', H), path.join(f2.root, 'qa', 'MONO-423', H), { recursive: true });
+  const otherIssue = await f2.call('merge', { issue: 'MONO-424', certificate: prCert(H, 1, 'MONO-424') });
+  assert.equal(otherIssue.state, 'merged');
+  assert.equal(otherIssue.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
+});

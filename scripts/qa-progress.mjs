@@ -123,7 +123,12 @@ export function progressKey(input) {
   return progressKeyPair(input).key;
 }
 const sameKey = (a, b) => digest(a) === digest(b);
-const matchesKey = (saved, key, legacyKey) => sameKey(saved, key) || sameKey(saved, legacyKey);
+const matchesKey = (saved, key, legacyKey) => {
+  const { pr, ...sortedBeforePr } = key;
+  return sameKey(saved, key)
+    || sameKey(saved, legacyKey)
+    || (Boolean(saved) && typeof saved === "object" && !Object.hasOwn(saved, "pr") && sameKey(saved, sortedBeforePr));
+};
 const buildOf = build => JSON.stringify([...(build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue)));
 
 // One host step at a time per task (MONO-529): start, step, pause and settle of every pass of qa/<KEY>/ and the remark

@@ -22,6 +22,7 @@ import { extractIssueKeys } from '../speed-report.mjs';
 import { RECORDINGS, convertQaVideo, recordingBeside, requireVideoTools } from '../qa-video.mjs';
 import { createQaCopy, spawnQaWorkspaceCleanup } from '../qa-workspace.mjs';
 import { withTaskMutex, withTaskMutexes, withStateMutex } from '../qa-mutex.mjs';
+import { prepareDirectDesignSnapshot } from './design-snapshot.mjs';
 
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;
 const SHA40_RE = /^[a-f0-9]{40}$/u;
@@ -516,6 +517,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | screen-check (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY> [--design <file>]) --head <SHA> (--outcome passed|mismatches [--replace --reason <text>] | --findings <file>) --report <link>' +
       ' | live-run (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY>) --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
       ' | screen-items (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY> [--design <file>]) --head <SHA> --items <file>' +
+      ' | design-snapshot --root <root> --issue <KEY> --config <file> --issue-file <markdown> --dump <dir> (--project-id <uuid> | --polish-of <KEY>)' +
       ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma|page]' +
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
@@ -588,6 +590,14 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         if (!args.root || !args.issue) throw new Error(`${usage}\nmissing --pins or --root --issue`);
         console.log(JSON.stringify({ file: recordDirectScreenItems(args) }));
       }
+    } else if (command === 'design-snapshot') {
+      allowedFlags(args, ['root', 'issue', 'config', 'issue-file', 'dump', 'project-id', 'polish-of']);
+      for (const key of ['root', 'issue', 'config', 'issue-file', 'dump']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      if (!args['project-id'] && !args['polish-of']) throw new Error(`${usage}\nmissing --project-id or --polish-of`);
+      console.log(JSON.stringify(prepareDirectDesignSnapshot({
+        root: args.root, issue: args.issue, config: args.config, issueFile: args['issue-file'],
+        dump: args.dump, projectId: args['project-id'] ?? null, polishOf: args['polish-of'],
+      })));
     } else if (command === 'screen-compare') {
       allowedFlags(args, ['approved', 'build', 'tool']);
       if (!args.approved || !args.build || ![undefined, 'paper', 'wonder', 'figma', 'page'].includes(args.tool))

@@ -1,8 +1,10 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { designArtifactNames, designArtifactFingerprint } from '../design-artifacts.mjs';
+import { withTaskMutex } from '../qa-mutex.mjs';
 import { atomicJson, readJson } from '../runtime.mjs';
 import { section } from './snapshot.mjs';
 
@@ -45,4 +47,52 @@ export function copyDesignSnapshot(source, target, issue, body, config, projectI
     atomicJson(path.join(target, 'design.json'), result);
     return result;
   } finally { fs.rmSync(prepared, { recursive: true, force: true }); }
+}
+
+// MONO-1480: direct-session design snapshot under <root>/qa/<KEY>/design-snapshot/ reusing copyDesignSnapshot
+// without creating dispatch pins or workers.json.
+export function prepareDirectDesignSnapshot({ root, issue, config, issueFile, dump, projectId = null, polishOf }) {
+  if (!path.isAbsolute(root ?? '')) throw new Error('design-snapshot: absolute --root required');
+  if (!/^[A-Z][A-Z0-9]*-\d+$/u.test(issue ?? '')) throw new Error('design-snapshot: valid --issue KEY required');
+  if (!config || !issueFile || !dump) throw new Error('design-snapshot: --config, --issue-file and --dump required');
+  if (projectId == null && !polishOf) throw new Error('design-snapshot: --project-id or --polish-of required');
+  const resolvedRoot = path.resolve(root);
+  const body = fs.readFileSync(path.resolve(issueFile), 'utf8');
+  const readFirst = section(body, 'Прочитать сначала');
+  const designLine = readFirst.split('\n').find(row => row.includes('Дизайн: запись mono-design ')) ?? '';
+  const recordId = /Дизайн: запись mono-design ([^,\s]+),/.exec(designLine)?.[1] ?? '';
+  const images = /\b([a-f0-9]{64})\b/.exec(designLine)?.[1] ?? '';
+  if (!recordId || !images) throw new Error('UI task does not bind an approved design record');
+  const resolvedDump = path.resolve(dump);
+  const resolvedConfig = path.resolve(config);
+  return withTaskMutex(resolvedRoot, issue, () => {
+    let cur = resolvedRoot;
+    for (const seg of ['qa', issue, 'design-snapshot']) {
+      cur = path.join(cur, seg);
+      if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw new Error(`design-snapshot: symlink in path: ${cur}`);
+    }
+    const taskQaDir = path.join(resolvedRoot, 'qa', issue);
+    fs.mkdirSync(taskQaDir, { recursive: true });
+    const source = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-direct-design-src-'));
+    const staged = fs.mkdtempSync(path.join(taskQaDir, '.design-snapshot-'));
+    const target = path.join(taskQaDir, 'design-snapshot');
+    try {
+      atomicJson(path.join(source, 'design.json'), {
+        issue, recordId, images, dump: resolvedDump, ...(polishOf ? { polishOf } : {}),
+      });
+      const result = copyDesignSnapshot(source, staged, issue, body, resolvedConfig, projectId ?? null);
+      if (!result) throw new Error('UI task design snapshot is missing');
+      fs.rmSync(target, { recursive: true, force: true });
+      fs.renameSync(staged, target);
+      return {
+        ...result,
+        manifest: path.join(target, 'design.json'),
+        directory: path.join(target, 'design'),
+      };
+    } finally {
+      fs.rmSync(source, { recursive: true, force: true });
+      fs.rmSync(staged, { recursive: true, force: true });
+    }
+  });
 }

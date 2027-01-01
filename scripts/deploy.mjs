@@ -580,20 +580,11 @@ export async function runDeploy(command, request, clock = {}) {
     };
     // null: no gate.json yet; undefined: one that cannot be read, never replaced (MONO-529 review 4).
     const gateOf = () => { try { return readJson(gateFile(request.root, request.issue, runHead)); } catch (error) { return error.code === 'ENOENT' ? null : undefined; } };
-    const requestPr = () => {
-      if (run?.pr !== undefined) return run.pr;
-      if (hasShipEvidence(request)) {
-        try { return shipBinding({ ...request, head: runHead }, request.repo).pr; } catch {}
-      }
-      return undefined;
-    };
-    const gateRisk = (pr = requestPr()) => {
+    const gateRisk = () => {
       const prior = gateOf();
-      if (!prior || typeof prior !== 'object') return null;
-      if (pr !== undefined && prior.pr !== undefined && prior.pr !== pr) return null;
-      return stricterRisk(prior.risk);
+      return prior && typeof prior === 'object' ? stricterRisk(prior.risk) : null;
     };
-    const effectiveRisk = (pr = requestPr()) => stricterRisk(request.risk, run?.risk, gateRisk(pr));
+    const effectiveRisk = () => stricterRisk(request.risk, run?.risk, gateRisk());
     const requestRelease = () => request.packRelease === true || run?.release === true;
     const tester = () => { try { return testerMode(config, { root: request.root, issue: request.issue, head: request.head, risk: effectiveRisk(), release: requestRelease() }); } catch { return 'gate'; } };
     // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
@@ -901,7 +892,7 @@ export async function runDeploy(command, request, clock = {}) {
         if (owed) return { state: 'blocked', outcome: null, qa: 'waiting', reason: `QA: merge of ${owed.issue} (${owed.head}) is not recorded in qa/state.json; repeat its deploy merge`,
           lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
         const mergeShip = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
-        const risk = effectiveRisk(binding.pr);
+        const risk = effectiveRisk();
         let qa;
         try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: runHead,
           ...(risk ? { risk } : {}), ...(requestRelease() ? { release: true } : {}),
@@ -913,7 +904,7 @@ export async function runDeploy(command, request, clock = {}) {
         const file = gateFile(request.root, request.issue, runHead);
         // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, so the
         // polish input can tell «merged without the tester» from a missing record.
-        const value = () => ({ issue: request.issue, head: runHead, ...(binding?.pr !== undefined ? { pr: binding.pr } : {}), ...(risk ? { risk } : {}), state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
+        const value = () => ({ issue: request.issue, head: runHead, ...(risk ? { risk } : {}), state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
           ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}),
           ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
           ...(qa.tester ? { tester: qa.tester } : {}), at: now() });

@@ -2981,3 +2981,55 @@ test('MONO-1480 R2-4: incomplete workers.json entry with empty or missing pins.f
   f.setRisk(f.issue, null, { attempt: 1, pins: {} });
   assert.equal(mode(), 'gate');
 });
+
+test('MONO-1480 R3-1: 0.110.0 sorted progress key without pr resumes with completed A1 and settles, while PR swap still refuses', t => {
+  const f = passGate(t);
+  delete f.expected.shipCertificate;
+  f.expected.pr = 42;
+  const itemV2 = { id: 'V2', source: 'task', expectation: 'Value check', kind: 'value', artboard: '02', mode: 'light' };
+  const itemA1 = { id: 'A1', source: 'task', expectation: 'Action check', kind: 'action', artboard: '01', mode: 'light' };
+  const itemL1 = { id: 'L1', source: 'design', expectation: 'Look check', kind: 'look', artboard: '01', mode: 'light' };
+  f.expected.expectedItems = [itemV2, itemA1, itemL1];
+  f.expected.taskCriteria = ['V2', 'A1'];
+  f.cert.pass = 1;
+  f.cert.gateEligible = true;
+  f.cert.items = [
+    { id: 'V2', source: 'task', expectation: 'Value check', outcome: 'passed', evidence: [f.proof] },
+    { id: 'A1', source: 'task', expectation: 'Action check', outcome: 'passed', evidence: [f.proof] },
+    { id: 'L1', source: 'design', expectation: 'Look check', outcome: 'passed', evidence: [f.proof] },
+  ];
+  f.save();
+
+  const { pr: _omittedPr, ...key0110 } = progressKey({ ...f.base, config: f.config, expected: f.expected });
+  const progPath = progressFile(f.root, f.issue, f.head, 'task');
+  const write0110Progress = () => fs.writeFileSync(progPath, JSON.stringify({
+    issue: f.issue, head: f.head, scope: 'task', pass: 1, key: key0110,
+    startedAt: at(0), results: { A1: { result: 'passed', evidence: [f.proof], at: at(1) } },
+    steps: [{ at: at(1), item: 'A1', result: 'passed', stand: 'ok' }], pauses: [], resumes: [], closedAt: null,
+  }, null, 2));
+
+  // 1. Resume of 0.110.0 pass keeps pass 1 and already-passed A1.
+  write0110Progress();
+  const resumed = startPass({ ...f.base, config: f.config, now: at(2) });
+  assert.equal(resumed.action, 'resume');
+  assert.equal(resumed.pass, 1);
+  assert.deepEqual(resumed.pending, ['V2', 'L1']);
+
+  // 2. Direct settle of 0.110.0 pass closes pass 1 cleanly.
+  write0110Progress();
+  const serialConfig = { ...f.config, qa: { ...f.config.qa, earlyStart: false } };
+  const { shipCertificate: _omittedCert, ...noShip } = f.base;
+  const settled = settlePass({ ...noShip, config: serialConfig, now: at(3) });
+  assert.equal(settled.action, 'closed', JSON.stringify(settled));
+  assert.equal(settled.pass, 1);
+
+  // 3. New pass bound to PR #99 still refuses settle when expected is swapped to PR #1.
+  fs.rmSync(progPath);
+  f.expected.pr = 99;
+  f.save();
+  assert.equal(startPass({ ...f.base, config: f.config, now: at(4) }).pass, 1);
+  f.expected.pr = 1;
+  f.save();
+  const swapped = settlePass({ ...noShip, config: serialConfig, now: at(5) });
+  assert.equal(swapped.action, 'waiting', JSON.stringify(swapped));
+});
