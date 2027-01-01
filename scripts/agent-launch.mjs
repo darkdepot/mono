@@ -1091,6 +1091,7 @@ async function askOnce(route, options, { cwd = process.cwd(), schema, prefix = '
 const QUARANTINE_MCP_NOTE = 'Если часть публичных MCP-серверов недоступна, продолжай работу с оставшимися и явно укажи в итоге, каких инструментов не было.';
 const QUARANTINE_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 const WEB_SCOUT_TEMP_PREFIX = 'mono-web-scout-';
+const WEB_SCOUT_TEMP_RE = /^mono-web-scout-[A-Za-z0-9]{6}$/;
 const WEB_SCOUT_OWNER_FILE = 'owner.json';
 const WEB_SCOUT_UNKNOWN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const flushPendingSignals = () => new Promise(resolve => setTimeout(() => setImmediate(resolve), 0));
@@ -1102,9 +1103,7 @@ function webScoutOwnerDead(owner, {
   readStartEpoch = processStartEpoch,
 } = {}) {
   const pid = owner?.pid;
-  const hasStart = typeof owner?.procStart === 'string' && owner.procStart.trim().length > 0;
-  const hasEpoch = Number.isFinite(owner?.procStartEpoch);
-  if (!Number.isInteger(pid) || pid <= 0 || (!hasStart && !hasEpoch)) return null;
+  if (!Number.isInteger(pid) || pid <= 0) return null;
   if (pid === selfPid) return false;
   try {
     signalPid(pid);
@@ -1112,6 +1111,9 @@ function webScoutOwnerDead(owner, {
     if (error?.code === 'ESRCH') return true;
     if (error?.code !== 'EPERM') return false;
   }
+  const hasStart = typeof owner?.procStart === 'string' && owner.procStart.trim().length > 0;
+  const hasEpoch = Number.isFinite(owner?.procStartEpoch);
+  if (!hasStart && !hasEpoch) return null;
   if (hasEpoch) {
     const liveEpoch = readStartEpoch(pid);
     if (Number.isFinite(liveEpoch)) return liveEpoch !== owner.procStartEpoch;
@@ -1144,15 +1146,15 @@ export function cleanupStaleWebScoutDirs(baseDir, {
     if (!fs.statSync(resolvedBase).isDirectory()) return [];
     const removed = [];
     for (const name of fs.readdirSync(resolvedBase)) {
-      if (!name.startsWith(WEB_SCOUT_TEMP_PREFIX)) continue;
+      if (!WEB_SCOUT_TEMP_RE.test(name)) continue;
       try {
         const entry = path.join(resolvedBase, name);
-        const st = fs.lstatSync(entry, { throwIfNoEntry: false });
+        const st = fs.lstatSync(entry, { bigint: true, throwIfNoEntry: false });
         if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
-        if (typeof uid === 'number' && typeof st.uid === 'number' && st.uid !== uid) continue;
+        if (typeof uid === 'number' && typeof st.uid === 'bigint' && Number(st.uid) !== uid) continue;
         const resolvedEntry = fs.realpathSync(entry);
         if (!path.isAbsolute(resolvedEntry) || path.dirname(resolvedEntry) !== resolvedBase ||
-            !path.basename(resolvedEntry).startsWith(WEB_SCOUT_TEMP_PREFIX)) continue;
+            !WEB_SCOUT_TEMP_RE.test(path.basename(resolvedEntry))) continue;
         let ownerDead = null;
         const ownerPath = path.join(resolvedEntry, WEB_SCOUT_OWNER_FILE);
         const ownerStat = fs.lstatSync(ownerPath, { throwIfNoEntry: false });
@@ -1165,11 +1167,14 @@ export function cleanupStaleWebScoutDirs(baseDir, {
         }
         if (ownerDead === false) continue;
         if (ownerDead === null) {
-          let newestMtime = st.mtimeMs;
+          let newestMtime = Number(st.mtimeMs);
           const mcpStat = fs.lstatSync(path.join(resolvedEntry, 'public-mcp.json'), { throwIfNoEntry: false });
           if (mcpStat && !mcpStat.isSymbolicLink()) newestMtime = Math.max(newestMtime, mcpStat.mtimeMs);
           if (now() - newestMtime < maxUnknownAgeMs) continue;
         }
+        const fresh = fs.lstatSync(resolvedEntry, { bigint: true, throwIfNoEntry: false });
+        if (!fresh || fresh.isSymbolicLink() || !fresh.isDirectory() ||
+            fresh.dev !== st.dev || fresh.ino !== st.ino) continue;
         fs.rmSync(resolvedEntry, { recursive: true, force: true });
         removed.push(resolvedEntry);
       } catch {}

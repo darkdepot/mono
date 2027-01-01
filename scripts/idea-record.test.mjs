@@ -1315,7 +1315,7 @@ test('MONO-1469: link angle brackets pass freshness without changing fingerprint
   verify(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg], 'pass');
   assert.equal(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]).status, 0);
 
-  // Real changes to link text, link URL, inline backticks, or fenced code block must still be stale.
+  // Real changes to link text, link URL, inline backticks, fenced code, or non-simple/non-link forms must still be stale.
   for (const [label, mutated] of [
     ['link-text', angleBody.replace('[справочник](<https://example.test/docs>)', '[другое](<https://example.test/docs>)')],
     ['link-url', angleBody.replace('[справочник](<https://example.test/docs>)', '[справочник](<https://example.test/other>)')],
@@ -1325,6 +1325,21 @@ test('MONO-1469: link angle brackets pass freshness without changing fingerprint
     writeDump(mutated);
     verify(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg], 'stale');
     assert.equal(cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]).status, 1, label);
+  }
+
+  // Review round 1: only simple real links `[label](<dest>)` unwrap; trailing text, titles, bare `](...)`, and 4-space code stay stale.
+  for (const [label, origLine, mutatedLine, expectedCode] of [
+    ['simple-with-trailing', '[x](https://a.test/a) (v2)', '[x](<https://a.test/a>) (v2)', 'pass'],
+    ['trailing-swallowed', '[x](https://a.test/a) (v2)', '[x](<https://a.test/a) (v2>)', 'stale'],
+    ['link-title-swallowed', '[x](https://a.test/a "help")', '[x](<https://a.test/a "help">)', 'stale'],
+    ['bare-closing-bracket', 'literal ](foo)', 'literal ](<foo>)', 'stale'],
+    ['indented-4-space-code', '    [x](https://a.test/a)', '    [x](<https://a.test/a>)', 'stale'],
+  ]) {
+    const mk = line => `## Что\n\n${line}\n\n## Зачем\n\nПричина.\n\n## Образ результата\n\nИтог.\n`;
+    const snap = mk(origLine), fp = ideaFingerprint(snap, 'ru');
+    const cmt = { id: `c-${label}`, createdAt: '2026-12-31T01:00:00Z', body: `\`\`\`mono-idea-snapshot\n${snap}\`\`\`\n\n\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fp} consent=start\n\`\`\`` };
+    const got = checkIdea({ mode: 'fresh', since: '2026-10-18', project: { id: projectId, createdAt: '2026-12-31T00:00:00Z', status: 'Idea', body: mk(mutatedLine), language: 'ru' }, records: { complete: true, comments: [cmt] } });
+    assert.equal(got.code, expectedCode, label);
   }
 
   // Item 2: --consent defer omits "nothing is needed from the owner" (RU & EN), while legacy defer records still pass verify.

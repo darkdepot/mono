@@ -298,6 +298,47 @@ function resolveCard(attrs, cards) {
 }
 
 const unwrapLinkAngles = value => value.replace(/\]\(<([^<>\n]+)>\)/g, ']($1)');
+const SIMPLE_LINK_DEST = /^[^\s"'<>()]+$/;
+
+// Unwrap Linear's `[label](<url>)` only for real links with a simple destination.
+function unwrapIdeaLinkAngles(parts) {
+  let out = '', i = 0;
+  while (i < parts.length) {
+    const part = parts[i];
+    if (part.literal || part.escaped || part.text !== '[') { out += part.text; i++; continue; }
+    let close = -1;
+    for (let j = i + 1; j < parts.length; j++) {
+      if (parts[j].literal || parts[j].escaped) continue;
+      if (parts[j].text === '[') break;
+      if (parts[j].text === ']') { close = j; break; }
+    }
+    const p1 = close > i + 1 ? parts[close + 1] : null;
+    const p2 = close > i + 1 ? parts[close + 2] : null;
+    if (!p1 || !p2 || p1.literal || p2.literal || p1.escaped || p2.escaped || p1.text !== '(' || p2.text !== '<') {
+      out += part.text; i++; continue;
+    }
+    let dest = '', end = -1;
+    for (let j = close + 3; j < parts.length; j++) {
+      const cur = parts[j];
+      if (cur.literal || (cur.escaped && cur.text === '>')) break;
+      if (!cur.escaped && cur.text === '>') {
+        const next = parts[j + 1];
+        if (next && !next.literal && !next.escaped && next.text === ')') end = j + 1;
+        break;
+      }
+      dest += cur.text;
+    }
+    if (end !== -1 && SIMPLE_LINK_DEST.test(dest)) {
+      for (let j = i; j <= close; j++) out += parts[j].text;
+      out += `(${dest})`;
+      i = end + 1;
+      continue;
+    }
+    out += part.text;
+    i++;
+  }
+  return out;
+}
 
 function ordinary(text, cards = null, { unwrapLinks = false } = {}) {
   const sourceLines = text.split('\n');
@@ -311,12 +352,12 @@ function ordinary(text, cards = null, { unwrapLinks = false } = {}) {
     }
   }
   const lines = [{ parts: [], literal: false }];
-  function append(value, literal = false) {
+  function append(value, literal = false, escaped = false) {
     const pieces = value.split('\n');
     for (const [index, piece] of pieces.entries()) {
       if (index) lines.push({ parts: [], literal });
       const line = lines.at(-1);
-      line.parts.push({ text: piece, literal });
+      line.parts.push({ text: piece, literal, escaped });
       line.literal ||= literal;
     }
   }
@@ -347,7 +388,7 @@ function ordinary(text, cards = null, { unwrapLinks = false } = {}) {
       append(text[i++]);
     } else if (text[i] === '\\' && text[i + 1] && /[\\`*\[\]_#>]/.test(text[i + 1])) {
       const next = text[i + 1];
-      append(/[*\[\]_#>]/.test(next) ? next : text.slice(i, i + 2)); i += 2;
+      append(/[*\[\]_#>]/.test(next) ? next : text.slice(i, i + 2), false, true); i += 2;
     } else { append(text[i++]); }
   }
   let inList = false;
@@ -359,21 +400,9 @@ function ordinary(text, cards = null, { unwrapLinks = false } = {}) {
       if (last.text) break;
       line.parts.pop();
     }
-    let value = '';
-    if (unwrapLinks) {
-      let chunk = '';
-      for (const part of line.parts) {
-        if (part.literal) {
-          if (chunk) { value += unwrapLinkAngles(chunk); chunk = ''; }
-          value += part.text;
-        } else {
-          chunk += part.text;
-        }
-      }
-      if (chunk) value += unwrapLinkAngles(chunk);
-    } else {
-      value = line.parts.map(part => part.text).join('');
-    }
+    let value = unwrapLinks && !/^(?: {4,}|\t)/.test(raw)
+      ? unwrapIdeaLinkAngles(line.parts)
+      : line.parts.map(part => part.text).join('');
     const list = /^(?:[*+-]|\d+[.)])[ \t]+/.test(raw) ||
       (inList && /^(?: {2,}|\t)\S/.test(raw) && !line.parts[0]?.literal);
     if (value) inList = list;
