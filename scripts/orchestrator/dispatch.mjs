@@ -10,7 +10,7 @@ import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, veri
 import { extractSnapshot, section, extractSizeForecast, countOpenPrdQuestions } from "./snapshot.mjs";
 import { TSHIRT_SIZES } from "../change-size.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
-import { copyChainSnapshot, formatChainContext } from './chain-snapshot.mjs';
+import { copyChainSnapshot, formatChainContext, verifyExternalChainPredecessors } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply, validatePreapplyDelivery } from "./preapply.mjs";
 import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, fetchTaskBranch, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
@@ -359,6 +359,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
   const evidenceRoot = settings.evidenceRoot ?? productFolder(path.join(monoHome(), "evidence"), product);
+  const verifiedChainRepos = verifyExternalChainPredecessors(args.snapshot, issue, approval, repo, { currentRepo: shipRepo });
   // Lock ONLY local state writes for this single issue/attempt; zero network calls inside.
   const prepared = await withLock(attemptLockFile(args.root, issue), async () => {
     const cleanup = {};
@@ -407,7 +408,11 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       let designSnapshot, chainSnapshot;
       try {
         designSnapshot = copyDesignSnapshot(args.snapshot, preparedSnapshot, issue, body, args.config, ideaResult.projectId);
-        chainSnapshot = copyChainSnapshot(args.snapshot, preparedSnapshot, issue, approval, worktree, base);
+        chainSnapshot = copyChainSnapshot(args.snapshot, preparedSnapshot, issue, approval, worktree, base, {
+          currentRepo: shipRepo,
+          verifiedRemoteCommits: verifiedChainRepos,
+          allowNetwork: false,
+        });
         for (const name of [`issue-${issue}.md`, "approval.md", ...(issueOnly ? ["issue-only.json"] : ["project-brief.md", ...(profile === "full" ? ["prd.md", "tech-spec.md"] : [])])]) {
           if ((isShortPackage || name === "project-brief.md") && !fs.existsSync(path.join(args.snapshot, name))) continue;
           fs.copyFileSync(path.join(args.snapshot, name), path.join(preparedSnapshot, name));
@@ -562,7 +567,7 @@ async function prepareDispatch(args, checkSnapshot, budget, { approach, release,
       try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ }
       throw error;
     }
-  });
+  }, { reclaim: true });
   const launched = await finishSpawn(prepared.request, prepared.started.launched, prepared.started.sameFamily);
   spawnWorktreeCleanup({ root: args.root });
   appendLedgerLine(

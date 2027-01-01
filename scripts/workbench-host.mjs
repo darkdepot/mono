@@ -6,6 +6,9 @@ import path from 'node:path';
 import { registeredCheckout } from './workbench-products.mjs';
 import { resolvedLocation } from './runtime.mjs';
 import { installerFolder, monoHome } from './mono-home.mjs';
+import { CLAUDE_CODE_SESSION_ENV, CLAUDE_SESSION_ENV } from './host-entry-core.mjs';
+
+export const claudeSessionEnv = (env = process.env) => env[CLAUDE_SESSION_ENV] || env[CLAUDE_CODE_SESSION_ENV] || undefined;
 
 export const home = resolvedLocation(path.resolve(os.homedir()));
 export const installerRoot = () => installerFolder(home);
@@ -150,7 +153,7 @@ function ownChat() {
   if (isClaudeProcess(owner)) client = 'claude';
   else if (agy && isAgyProcess(owner)) client = 'antigravity';
   else if (codex && !hidden) client = 'codex';
-  else if (agy && !process.env.CLAUDE_SESSION_ID) client = 'antigravity';
+  else if (agy && !claudeSessionEnv()) client = 'antigravity';
   else return null;
   // A Workbench folder is enough for Antigravity: its commands were never required to run below the worker.
   const byFolder = (!complete || client === 'antigravity') && inside(workerDir, fs.realpathSync('.'));
@@ -229,7 +232,7 @@ function detectWorkbenchClient(cwd) {
   if (explicit === 'claude' || explicit === 'antigravity') return explicit;
   const chat = ownChat();
   if (chat) return chat.client;
-  if (process.env.CLAUDE_SESSION_ID) return 'claude';
+  if (claudeSessionEnv()) return 'claude';
   if (process.env.CLAUDE_CONFIG_DIR) {
     if (findSessionInDir(process.env.CLAUDE_CONFIG_DIR, cwd)) return 'claude';
     const child = detectWorkerChild();
@@ -287,7 +290,7 @@ export function hostKind(_role, budget = processBudget()) {
   const inWorker = inside(workerDir, cwd);
   const hasSessionEnv = !chat && Boolean(
     process.env.MONO_WORKBENCH_CLIENT ||
-    process.env.CLAUDE_SESSION_ID ||
+    claudeSessionEnv() ||
     process.env.ANTIGRAVITY_AGENT ||
     process.env.ANTIGRAVITY_CONVERSATION_ID,
   );
@@ -312,7 +315,7 @@ export function currentSession(configDir, cwd = fs.realpathSync('.'), budget = p
     checkSession?.(budget.session);
     return budget.session;
   }
-  const fromEnv = process.env.CLAUDE_SESSION_ID;
+  const fromEnv = claudeSessionEnv();
   let sessionId;
   if (fromEnv) {
     if (!validSessionId(fromEnv)) throw new Error('другая сессия Workbench');

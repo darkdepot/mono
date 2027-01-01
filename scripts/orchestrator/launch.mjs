@@ -52,6 +52,7 @@ export function checkCodexCompatibility() {
 
 const BOOT_UUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
 export const attemptLockFile = (root, issue) => path.join(root, "locks", `${issue}.lock`);
+const isLockedError = error => error?.code === "ELOCKED" || /^operation locked:/u.test(error?.message ?? "");
 export const TEMP_DIR_RE = /^mono-[A-Za-z0-9]{6}$/u;
 export function isOwnedCanonicalDir(target) {
   if (typeof target !== "string" || !path.isAbsolute(target)) return false;
@@ -433,8 +434,8 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0, reg
           onConfirmed?.();
           atomicJson(registryPath, current);
           return { pid, thread_id: threadId };
-        }));
-      } catch (error) { if (error.code !== "ELOCKED") throw error; }
+        }), { reclaim: true });
+      } catch (error) { if (!isLockedError(error)) throw error; }
     } else {
       if (exited) {
         if (transport.startupEvent) throw new Error(state.identity ? "Claude startup missing first successful response; inspect retained logs and retry"
@@ -479,12 +480,12 @@ async function confirmStartup(root, entry, launched, options) {
             throw wrapped;
           }
         }
-      }));
+      }), { reclaim: true });
       if (transport.verifyIdentity) {
         for (let attempt = 1; ; attempt++) {
           try { await recordRefusal(); break; }
           catch (lockError) {
-            if (lockError.refusalCleanup || lockError.code !== "ELOCKED" || attempt >= 20) throw lockError;
+            if (lockError.refusalCleanup || !isLockedError(lockError) || attempt >= 20) throw lockError;
             await new Promise(resolve => setTimeout(resolve, 50));
           }
         }
@@ -587,7 +588,7 @@ export async function spawnWorker(request, preparation = {}) {
     const roots = effectiveGrants(grantRequest, request.root);
     precheckedGrants = { stamp, roots, resolvedRoot: resolvedLocation(request.root) };
   }
-  const runUnderLock = fn => preparation.holdsAttemptLock ? fn() : withLock(attemptLockFile(request.root, request.issue), fn);
+  const runUnderLock = fn => preparation.holdsAttemptLock ? fn() : withLock(attemptLockFile(request.root, request.issue), fn, { reclaim: true });
   const launched = await runUnderLock(async () => {
     guard(request.root);
     checkCodexCompatibility({ root: request.root, transport: transport.transport, packVersion: request.packVersion });
@@ -957,7 +958,7 @@ export async function resumeWorker(request, options = {}) {
       }
     }
     return { entry: updated, retry: () => retry, pendingChange, ...spawned };
-  });
+  }, { reclaim: true });
   if (launched.waiting) return launched;
   const collector = await startCollector(request.root, launched.entry);
   if (launched.entry.visible) return { attempt: launched.entry.attempt, message: launched.message, collector };

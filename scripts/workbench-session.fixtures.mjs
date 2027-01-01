@@ -602,12 +602,15 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
     ['Codex in Workbench', chain(['/bin/zsh', codexApp, worker]), thread, ['workbench', 'codex']],
     ['Codex in Workbench started from a terminal', chain([codexApp, worker]), { ...thread, TERM_PROGRAM: 'ghostty' }, ['workbench', 'codex']],
     ['Codex in Workbench with variables of a Claude chat', chain([codexApp, worker]), { ...thread, CLAUDE_SESSION_ID: session, CLAUDECODE: '1' }, ['workbench', 'codex']],
+    ['Codex in Workbench with CLAUDE_CODE_SESSION_ID of a Claude chat', chain([codexApp, worker]), { ...thread, CLAUDE_CODE_SESSION_ID: session, CLAUDECODE: '1' }, ['workbench', 'codex']],
     ...['codex.js', 'codex.mjs', 'Codex', 'node', 'codex-aarch64-apple-darwin'].map(comm =>
       ['Codex in Workbench as ' + comm, chain(['/bin/zsh', '/opt/' + comm, worker]), thread, ['workbench', 'codex']]),
     ['Codex in Workbench behind a node wrapper', chain([codexApp, 'node', worker]), thread, ['workbench', 'codex']],
     ['Codex in a terminal', chain([cli, '/bin/zsh']), { ...thread, TERM_PROGRAM: 'ghostty' }, ['cli', 'codex']],
     ['Codex in a terminal that inherited CLAUDECODE', chain([cli, '/bin/zsh']), { ...thread, CLAUDECODE: '1', TERM_PROGRAM: 'ghostty' }, ['cli', 'codex']],
+    ['Codex in a terminal that inherited CLAUDE_CODE_SESSION_ID', chain([cli, '/bin/zsh']), { ...thread, CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: session, TERM_PROGRAM: 'ghostty' }, ['cli', 'codex']],
     ['Codex outside Workbench without a terminal', chain([cli]), { ...thread, CLAUDE_SESSION_ID: session }, ['legacy', 'codex']],
+    ['Codex outside Workbench without a terminal with CLAUDE_CODE_SESSION_ID', chain([cli]), { ...thread, CLAUDE_CODE_SESSION_ID: session }, ['legacy', 'codex']],
     ['ps denied in a worker folder', chain([]), thread, ['workbench', 'codex']],
     ['a cut chain in a worker folder', chain(['/bin/zsh', cli], true), thread, ['workbench', 'codex']],
     ['ps denied outside a worker folder', chain([]), thread, ['legacy', 'codex'], outside],
@@ -618,10 +621,13 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
     ['codex exec started by Claude Code in a terminal', chain([cli, '/bin/zsh', 'claude', '/bin/zsh']), { ...thread, CLAUDECODE: '1', TERM_PROGRAM: 'ghostty' }, ['cli', 'claude']],
     ['Claude in Workbench', chain(['claude', worker]), {}, ['workbench', 'claude']],
     ['Antigravity in Workbench', chain([agyCli, worker]), agy, ['workbench', 'antigravity']],
+    ['Antigravity in Workbench with inherited CLAUDE_CODE_SESSION_ID', chain([agyCli, worker]), { ...agy, CLAUDE_CODE_SESSION_ID: session }, ['workbench', 'antigravity']],
     ['Antigravity in Workbench outside the worker folder', chain([agyCli, worker]), agy, ['workbench', 'antigravity'], outside],
     ['Antigravity in a worker folder without the worker above it', chain([agyCli]), agy, ['workbench', 'antigravity']],
+    ['Antigravity in a worker folder without the worker above it with CLAUDE_CODE_SESSION_ID', chain([agyCli]), { ...agy, CLAUDE_CODE_SESSION_ID: session }, ['workbench', 'antigravity']],
     ['ps denied for Antigravity in a worker folder', chain([]), agy, ['workbench', 'antigravity']],
     ['agy in a terminal beside a Claude session id', chain([agyCli, '/bin/zsh']), { ...agy, CLAUDE_SESSION_ID: session, TERM_PROGRAM: 'ghostty' }, ['cli', 'antigravity'], outside],
+    ['agy in a terminal beside CLAUDE_CODE_SESSION_ID', chain([agyCli, '/bin/zsh']), { ...agy, CLAUDE_CODE_SESSION_ID: session, TERM_PROGRAM: 'ghostty' }, ['cli', 'antigravity'], outside],
     ['the Antigravity app', chain(['/Applications/Antigravity.app/Contents/Resources/bin/language_server', agyApp]), agy, ['legacy', 'antigravity'], outside],
     ['codex exec started by the Antigravity app', chain([cli, agyApp]), { ...thread, ...agy }, ['legacy', 'antigravity'], outside],
     ['Codex in the terminal of the Antigravity app', chain([cli, '/bin/zsh', agyApp]), { ...thread, TERM_PROGRAM: 'vscode' }, ['cli', 'codex'], outside],
@@ -633,6 +639,8 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
     ['the same in a terminal', chain(['/bin/zsh', 'claude', '/bin/zsh']), { ...agy, CLAUDECODE: '1', TERM_PROGRAM: 'ghostty' }, ['cli', 'claude'], outside],
     ['the same with a Codex thread', chain([cli, 'claude', worker]), { ...thread, ...agy, CLAUDECODE: '1' }, ['workbench', 'claude']],
     ['agy started by a Claude chat', chain([agyCli, 'claude', worker]), { ...agy, CLAUDE_SESSION_ID: session }, ['workbench', 'claude']],
+    ['agy started by a Claude chat with CLAUDE_CODE_SESSION_ID', chain([agyCli, 'claude', worker]), { ...agy, CLAUDE_CODE_SESSION_ID: session }, ['workbench', 'claude']],
+    ['ps denied for agy beside CLAUDE_CODE_SESSION_ID', chain([]), { ...agy, CLAUDE_CODE_SESSION_ID: session }, ['workbench', 'claude']],
   ]) assert.deepEqual(read(stub, extra, cwd), expected, name);
 
   // An ordinary Codex chat gets the same product as the Workbench one.
@@ -652,6 +660,46 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
     assert.equal(gone.status, 1);
     assert.match(gone.stderr, /привязанный каталог Mono отсутствует: .*releases\/gone/);
   }
+});
+
+test('MONO-1468: Claude chat opened in another folder uses CLAUDE_CODE_SESSION_ID before folder search, while CLAUDE_SESSION_ID wins when both are set', t => {
+  const f = fixture(t, 'claude');
+  const hostModule = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
+  const otherFolder = path.join(f.env.HOME, 'opened-elsewhere');
+  fs.mkdirSync(otherFolder, { recursive: true });
+  // Register the Claude session file for a DIFFERENT folder than f.cwd (simulating a chat opened elsewhere).
+  const sessionsDir = path.join(f.env.CLAUDE_CONFIG_DIR, 'sessions');
+  for (const entry of fs.readdirSync(sessionsDir)) fs.unlinkSync(path.join(sessionsDir, entry));
+  write(path.join(sessionsDir, '99999.json'), { pid: 99999, sessionId: session, cwd: otherFolder });
+
+  // 1. Only CLAUDE_CODE_SESSION_ID set (CLAUDE_SESSION_ID absent): Workbench recognizes Claude session from another folder.
+  const codeOnlyEnv = { ...f.env, CLAUDE_CODE_SESSION_ID: session, TERM_PROGRAM: '', CLAUDECODE: '1' };
+  delete codeOnlyEnv.CLAUDE_SESSION_ID;
+  const hostOut = spawnSync(process.execPath, [wb, 'host'], { cwd: f.cwd, env: codeOnlyEnv, encoding: 'utf8' });
+  assert.equal(hostOut.status, 0, hostOut.stderr);
+  assert.equal(hostOut.stdout.trim(), 'workbench');
+  const prod = ok(spawnSync(process.execPath, [wb, 'product'], { cwd: f.cwd, env: codeOnlyEnv, encoding: 'utf8' }));
+  assert.equal(prod.root, f.root);
+
+  // Also beats a different session file present in cwd (env checked BEFORE folder search).
+  write(path.join(sessionsDir, '88888.json'), { pid: 88888, sessionId: 'folder-session-other', cwd: f.cwd });
+  const curFromCode = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { currentSession } from ${JSON.stringify(hostModule)}; console.log(currentSession(process.env.CLAUDE_CONFIG_DIR));`],
+  { cwd: f.cwd, env: codeOnlyEnv, encoding: 'utf8' });
+  assert.equal(curFromCode.status, 0, curFromCode.stderr);
+  assert.equal(curFromCode.stdout.trim(), session);
+
+  // 2. When both CLAUDE_SESSION_ID and CLAUDE_CODE_SESSION_ID are set and different, CLAUDE_SESSION_ID wins.
+  const bothEnv = { ...f.env, CLAUDE_SESSION_ID: session, CLAUDE_CODE_SESSION_ID: 'secondary-code-session' };
+  const curFromBoth = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { currentSession } from ${JSON.stringify(hostModule)}; console.log(currentSession(process.env.CLAUDE_CONFIG_DIR));`],
+  { cwd: f.cwd, env: bothEnv, encoding: 'utf8' });
+  assert.equal(curFromBoth.status, 0, curFromBoth.stderr);
+  assert.equal(curFromBoth.stdout.trim(), session);
+  const okPrimary = ok(spawnSync(process.execPath, [wb, 'product', '--session', session], { cwd: f.cwd, env: bothEnv, encoding: 'utf8' }));
+  assert.equal(okPrimary.root, f.root);
+  refused(spawnSync(process.execPath, [wb, 'product', '--session', 'secondary-code-session'], { cwd: f.cwd, env: bothEnv, encoding: 'utf8' }),
+    /другая сессия Workbench/, 1);
 });
 
 test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and second voice as a Claude lead', t => {

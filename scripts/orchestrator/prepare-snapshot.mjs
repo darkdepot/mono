@@ -55,7 +55,7 @@ function loadCommentsViaDump(projectUuid, rawPages, inDir) {
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
-export function prepareSnapshot({ issue, out, approvalComment, config: configFile, inputs = [], inDir, predecessorsRoot, packageIssues, repo, base } = {}) {
+export function prepareSnapshot({ issue, out, approvalComment, config: configFile, inputs = [], inDir, predecessorsRoot, packageIssues, repo, base, ghJson } = {}) {
   if (!ISSUE_KEY.test(issue ?? '')) throw new Error('valid --issue required');
   if (!out) throw new Error('--out required');
   if (!approvalComment || typeof approvalComment !== 'string') throw new Error('--approval-comment <id> required');
@@ -155,7 +155,7 @@ export function prepareSnapshot({ issue, out, approvalComment, config: configFil
     const ideaVerdict = dispatchIdea(stage, cfg, issue);
     const resVerdict = checkResearchSnapshot(stage, cfg, ideaVerdict);
     if (!resVerdict.ok) return { ok: false, code: resVerdict.code, gate: 'research-gate', issue, out, approvalCommentId: selected.id, files: [], missing, notes };
-    copyChainSnapshot(stage, verifyTmp, issue, selected.body, repo ?? process.cwd(), base ?? 'HEAD');
+    copyChainSnapshot(stage, verifyTmp, issue, selected.body, repo ?? process.cwd(), base ?? 'HEAD', ghJson ? { ghJson } : {});
     fs.mkdirSync(out, { recursive: true });
     fs.cpSync(stage, out, { recursive: true });
   } catch (err) {
