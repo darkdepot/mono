@@ -62,5 +62,6 @@ description: >-
 - Пакетные PR вне Ship оформляй по `<корень>/templates/pr-body.md`, прогоняй через `scripts/prose-check.mjs --kind pr` и публикуй через `scripts/ship-pr.mjs body`.
 - Текст владельцу — на языке конфига в словах продукта (техника в «Техника (можно не читать):»); журнал на английском; секреты запрещены.
 - На вехах из `<корень>/templates/project-update.md` в том же ходе обнови статус проекта, `targetDate`, здоровье и апдейт (прогони `prose-check.mjs`). Старт первой задачи: проект в `Delivery`, `startDate`, `targetDate`; каждой задаче `In Progress` и `dueDate`.
+- Проект привязан к инициативе и завершён, отменён или поставлен на паузу: тем же ходом выполни раздел «Апдейт инициативы» из `<корень>/templates/project-update.md`. Выкладку это не задерживает.
 - «Статус» и «Итог волны» по `templates/orchestrator-brief.md`; для задач с логами выполни `node '<корень>/scripts/wave-cost.mjs' <ISSUE-KEY>` и скопируй строку после `Цена волны:` (или `unavailable: <reason>`).
 - Итоги сессии: `active`, `needs-human`, `blocked`, `idle`.

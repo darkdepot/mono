@@ -2,7 +2,7 @@
 title: Скиллы
 section: Справка
 order: 17
-summary: В Mono <!-- count:skills -->15<!-- /count --> скиллов, и у каждого есть файл SKILL.md с условиями запуска и описанием результата.
+summary: В Mono <!-- count:skills -->14<!-- /count --> скиллов, и у каждого есть файл SKILL.md с условиями запуска и описанием результата.
 sources:
   - HANDBOOK.md#skills
 ---
@@ -11,8 +11,7 @@ sources:
 
 | Скилл | Назначение | Когда нужен |
 | --- | --- | --- |
-| [`initiative`](../../skills/initiative/SKILL.md) | Делит замысел на проекты | Нужно несколько проектов |
-| [`idea`](../../skills/idea/SKILL.md) | Согласует цель проекта | Есть замысел |
+| [`idea`](../../skills/idea/SKILL.md) | Согласует цель проекта или инициативы | Есть замысел |
 | [`research`](../../skills/research/SKILL.md) | Собирает факты и даёт совет | Идея утверждена |
 | [`discovery`](../../skills/discovery/SKILL.md) | Сравнивает решения и пишет PRD | Исследование готово |
 | [`design`](../../skills/design/SKILL.md) | Готовит макеты и снимки | В требованиях указан дизайн |

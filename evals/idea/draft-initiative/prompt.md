@@ -2,7 +2,7 @@
 max_turns: 6
 timeout_seconds: 120
 allowed_tools: [Read, Glob, Grep, Skill]
-tags: [initiative, should-trigger]
+tags: [idea, should-trigger]
 ---
 
 Продолжим черновую инициативу «Повторные визиты» в Linear. В ней уже есть описание и документ с исследованием, но инициатива не утверждена и карты нет. Прочитай сделанное, разгони её и помоги нарезать на проекты.

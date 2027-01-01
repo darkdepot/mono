@@ -44,7 +44,7 @@ accepted recheck the collector can [verify confirmed fixes](#confirmed-fixes-aft
 without spending another round. Run a behavior change's main scenario before the
 first round. For pack skills and stages run by the orchestrator in the test
 Linear workspace, `dispatch.mjs --live-run` lets review start with the host run
-pending. [The run goes in parallel and does not hold the merge](skills/orchestrator/references/delivery.md#живой-прогон).
+pending. [The run goes in parallel and does not hold the merge](skills/orchestrator/references/delivery.md#основной-путь-видимые-сессии-ревью-и-ожидание).
 A task change («Изменение задачи») keeps the strict path's count and gives the
 fast path one more round within the hard cap, even on an unchanged head. Round 1
 reads the whole change and blocks only on reachable breakage in normal operation
@@ -56,7 +56,7 @@ Round 2 (`fixes-and-open-findings`) checks only prior blockers and fix breakage
 (plus task-change files and >50% rewritten files); round 3 (`recheck-only`)
 checks only whether round 2's blockers are fixed and demotes any new finding to
 a non-blocking Triage item. Open green CI findings drop. The collector uses subscription logins for the pinned review roles. A family match is marked
-«одна семья». A logged-out CLI whose role has to run gives `not-reviewed`. A `not-reviewed` receipt names its cause: `environment` when every failed role attempt timed out, met a sleeping host, the network, an expired login, an overloaded model or a rate limit (the second attempt waits a minute), otherwise `review`, with the host load and a sleep flag. Pure `environment` streaks never block in `gate.mjs`: the worker submits the next round request and waits on `wait-round` without manual resume, while the collector holds the request before admission until the escalating cooldown elapses from the latest failure's completion `recordedAt` (5 min after the 2nd failure, 15 min after the 3rd, 60 min after the 4th+; missing/corrupted/future timestamps count as elapsed; the pause is excluded from `wait-round`'s timeout budget; a new commit or `reviewRetry: true` clears the wait immediately). Two in a row caused by `review` (or mixed `environment` + `review`) still park `blocked`, naming the work's cause on the blocked line (a malformed or incomplete answer, incomplete coverage, a refused model fallback, unreadable or binary files, a CLI that could not start; CLI login is mentioned only when a login failed), and are retried via a new head (code fix) or `reviewRetry`, never a task change. See [review rounds](skills/orchestrator/references/delivery.md#круги-ревью-и-доработка).
+«одна семья». A logged-out CLI whose role has to run gives `not-reviewed`. A `not-reviewed` receipt names its cause: `environment` when every failed role attempt timed out, met a sleeping host, the network, an expired login, an overloaded model or a rate limit (the second attempt waits a minute), otherwise `review`, with the host load and a sleep flag. Pure `environment` streaks never block in `gate.mjs`: the worker submits the next round request and waits on `wait-round` without manual resume, while the collector holds the request before admission until the escalating cooldown elapses from the latest failure's completion `recordedAt` (5 min after the 2nd failure, 15 min after the 3rd, 60 min after the 4th+; missing/corrupted/future timestamps count as elapsed; the pause is excluded from `wait-round`'s timeout budget; a new commit or `reviewRetry: true` clears the wait immediately). Two in a row caused by `review` (or mixed `environment` + `review`) still park `blocked`, naming the work's cause on the blocked line (a malformed or incomplete answer, incomplete coverage, a refused model fallback, unreadable or binary files, a CLI that could not start; CLI login is mentioned only when a login failed), and are retried via a new head (code fix) or `reviewRetry`, never a task change. See [review rounds](skills/orchestrator/references/delivery.md#основной-путь-видимые-сессии-ревью-и-ожидание).
 A large change (over about 700 KB of diff, or over the engine's input limit: Codex 1,000,000 bytes, Claude 800,000) is reviewed in small file groups of about 700 KB of diff, files of one directory together, a large file by its hunks (one indivisible hunk over 700 KB gets a group of its own up to the engine limit), with the same contract and open findings in every group plus a bounded map of the whole change (every changed file with its added and removed lines and the headers of its changed places; hunk headers are dropped first when the map is too large); the groups of one pass run up to eight at a time, each call with its own single retry. Live review role calls are not aborted by a fixed 600 s wall-clock limit; the runner notifies after 1800 s without progress and stops cleanly on host interruption. Answers of finished groups are kept in the host's evidence root (`review-groups/<head>.json`, outside every worker grant, bound to head, base, contract and launch pins and judged by the host-run evidence snapshot for the current head: any change, a symlink or a missing file discards the saved answers instead of restoring them, it is touched evidence for the attempt whose run it was). Reuse is off under host verification: when this attempt or any attempt of the orchestrator root has `hostVerification` pinned (checked under launch.lock at opening and again right before every read and write), nothing is saved or read and every collection reviews every group, because host verification runs worker code with host rights that could plant saved answers; isolating it is MONO-489. Otherwise, when a group fails twice the round is `not-reviewed` and spends nothing, and the next collection on the same head and contract runs only the missing groups; any change of head, contract, open findings or group plan reuses nothing. The round is spent only when every group of every pass is covered: each pass must cover every changed file from its own answers (an answer that leaves out files it was sent gets its pass one focused pass on them, then the round is `not-reviewed`), so an empty answer never rides on an earlier pass; what cannot fit fails with its reason, as does a role failure, which keeps the engine's trimmed stderr.
 Every collection requires a pinned request and correlated admission; unpinned
 legacy requests cannot start collections. Receipts of the previous format are not accepted.
@@ -212,16 +212,16 @@ PRD и Tech Spec записываются по версии исправленн
 
 ## Idea с контекстом инициативы
 
-Idea называет найденную связь с инициативой и читает её описание и «Решение»:
-цель, ставка и место в карте помогают уточнить замысел. Рамка описания остаётся
-словами владельца, утверждение Idea отдельное и словами, как прежде.
-Похожий пункт ещё не связь: владелец подтверждает принадлежность до записи.
-В шаге записи новый проект создаётся с `addInitiatives`, существующий без связи
-получает её тем же полем, затем читается обратно по UUID. Другие связи остаются.
-Новый проект, признанный пунктом карты, получает её приоритет при создании;
-номер пункта и ссылка на инициативу сохраняются в «Выбранная рамка и что отбросили» брифа (в старых брифах — «Отброшено») для поиска
-при повторном входе Initiative. Строка — справочный контекст карты, не выдуманное
-прежнее тело; Idea не пишет «Решение». Уже привязанный не требует повторного
+Когда владелец приносит самостоятельную идею, связанную с существующей
+инициативой или похожую на её этап, Idea называет найденную связь и читает
+описание инициативы, «Решение» и последний апдейт: цель и ставка помогают
+уточнить замысел. Похожий этап ещё не связь: владелец подтверждает
+принадлежность до записи, а рамка описания и утверждение Idea остаются
+отдельными и словами (инициатива сама по себе здесь не пересматривается; правила
+оформления и автоперехода этапов самой инициативы — ниже).
+В шаге записи новый проект создаётся с полем `initiative`, существующий без связи
+получает её тем же полем (`add`), затем связь читается обратно по UUID. Другие связи остаются.
+Для старых карт номер пункта и ссылка на инициативу сохраняются в «Выбранная рамка и что отбросили» брифа (в старых брифах — «Отброшено»); Idea не пишет «Решение». Уже привязанный проект не требует повторного
 подтверждения. Нет инициативы — прежний путь.
 
 Проект карты с двумя строками без брифа проходит обычный Idea без пяти разделов:
@@ -233,65 +233,46 @@ Idea называет найденную связь с инициативой и
 проект или инициатива) и доводит его до результата в том же разговоре. Срабатывание проверяется
 в `evals/idea/`.
 
-## Инициатива перед проектами
+## Инициатива внутри «Идеи»
 
-[mono:initiative](skills/initiative/SKILL.md) утверждает только владелец (`by=owner`);
-оркестратор сам инициативу не утверждает. Основа — ресерч 20.11.2026:
-Linear Method, Shape Up, Rumelt, Seiden, OKR, Amazon PR/FAQ, нарезка срезами
-(Wake, Adzic, Patton, Kniberg) и опыт практиков.
+Инициатива ведётся внутри [mono:idea](skills/idea/SKILL.md) по условной справке
+[Инициатива в Idea](skills/idea/references/initiative.md); отдельного скилла инициативы нет.
+Утверждает только владелец (`by=owner`).
 
-Сначала честная классификация: один PR без проектирования — задача и `mono:issue`;
-один конечный результат — проект и `mono:idea`; цель больше одного проекта с двумя
-и более взаимозависимыми проектами самостоятельной пользы — инициатива. Спорное
-решается в пользу меньшего.
+Инициатива это ставка с концом: цель, которая не помещается в один проект, несколько
+этапов-проектов и условие остановки с датой. Постоянная тема, папка или список доработок
+инициативой не бывает: «Идея» предлагает метку проектов и сохранённый вид, а после согласия
+заводит каждую уже названную идею отдельным проектом в `Idea` с этой меткой, иконкой и цветом
+по общему пункту «Идеи» и одной-двумя строками.
 
-Инициативу этап разгоняет с опорой на код, прошлые и отменённые проекты и прицельный
-опыт других продуктов. Ставка (шесть сжатых разделов H2: «Проблема», «Результат»,
-«Как поймём», «Ставка», «Не делаем», «Почему сейчас») и карта из 2–4 вертикальных
-срезов показываются владельцу вместе в одном коротком показе (ориентир 1–2 экрана на
-телефоне) на одно согласие и один вопрос о ведущем (оркестратор или владелец). Первый
-проект (`К1`) проходит весь путь, даёт пользу сам по себе, называет границы и
-проверяет главное допущение с явным действием при провале; дальние проекты — по 1–2
-строки. Два согласия остаются, только если карту нельзя собрать до ответа о ставке;
-прежние инициативы с двумя согласиями действительны.
+Показ на 200–300 слов включает пять частей (цель и результат; что мешает и почему сейчас;
+ставка с отброшенным, главным допущением и строкой «Остановимся, если к ДД.ММ.ГГГГ …»;
+1–3 признака успеха; границы) и этапы (обычно 2–4, первый подробно, остальные одной-двумя
+строками с пометкой порядка; больше четырёх — дальние строками в документе), а в конце —
+позицию и один вопрос о согласии и ведущем (оркестратор или владелец).
 
-Согласие словами записывается комментарием `mono-initiative: approved` с хешами
-описания и «Решения» из обратного чтения и условиями перехода к `К2` или остановки;
-`node scripts/idea-gate.mjs initiative --mode fresh --dump <папка> --config <конфиг>`
-должна дать `pass` (в двухшаговом пути первое согласие утверждает только ставку и
-переводит в `Planned`, а `К1` оформляется только после согласия на карту и ведущего).
-Сразу после `pass` на версии с картой и ведущим `К1` получает пятираздельное описание
-(исключение из дословного показа: показанный смысл инициативы и пункта `К1`
-раскладывается по пяти разделам без нового смысла), бриф при богатом контексте и
-запись `mono-idea: approved` без второго круга `mono:idea`: при «Ведёт оркестратор.»
-(`consent=start`) инициатива переходит в `Active` и `К1` стартует сразу; при «Ведёт
-владелец.» (`consent=defer`) инициатива остаётся в `Planned`, `К1` оформлен и ждёт его
-слова. Остальные проекты карты (`К2`, `К3`...) заводятся в `Idea` без запуска
-(одновременного старта всей карты нет), в «Решение» пишется «Заведён». Для
-признанного существующего `К1` годная запись `mono-idea: approved` переиспользуется,
-а при смене ведущего на проекте записывается `mono-idea: defer` или `mono-idea: resume`.
-Повтор для `К1` ищет уже привязанный проект по сохранённому результату и совпадению
-описания, для старых проектов и `К2+` — по `id`, номеру пункта и ссылке в теле или в
-брифе («Выбранная рамка и что отбросили», у старых брифов «Отброшено»), дублей не
-создаёт; мелкая поправка после показа — по [owner-dialog](references/owner-dialog.md).
+После согласия словами записываются: описание инициативы, `targetDate` = дата остановки,
+статус `Active` при старте первого этапа (иначе `Planned`), комментарий согласия с пересказом
+решения, строкой ведущего и блоком `mono-initiative: approved initiative=<uuid> by=owner`,
+один живой документ «Решение: <инициатива>» на 1–2 экрана и все этапы проектами в `Idea`
+(каждый проект этапа, включая заготовки будущих этапов, сразу получает иконку и цвет по
+общему пункту «Идеи»). Первый этап сразу получает пять разделов из показанного и запись
+`mono-idea` по `skills/idea/references/record.md` со ссылкой на это согласие без второго
+вопроса (при «Ведёт оркестратор.» стартует сразу); остальные остаются в `Idea` с одной-двумя
+строками и порядком.
 
-После завершения, отмены или паузы любого проекта инициативы ведущий тем же ходом
-пишет короткий апдейт инициативы (`templates/project-update.md`: факты, держится ли
-ставка, следующий проект) и обновляет статус инициативы по факту без сброса согласия.
-Автопереход к `К2+` идёт только при «Ведёт оркестратор.» и записанных в согласии
-инициативы условиях перехода, подтверждённых фактами предыдущего проекта: оркестратор
-собирает пять разделов `К2+` в самых узких границах, сохраняет заменяемое прежнее тело
-пункта карты в «Выбранная рамка и что отбросили» брифа проекта (архив при замене тела
-нужен и без отдельного разгона), пишет честную запись `mono-idea: approved` со ссылкой
-на согласие инициативы и фактами (без отдельного показа и без приписывания владельцу
-чужих слов) и в апдейте одной фразой называет следующий проект и границы без ожидания
-ответа. При «Ведёт владелец.», новом
-продуктовом смысле вне карты, сдвиге ставки или плана, решении из списка владельца
-(деньги, удаление, внешние сообщения и др.) либо отсутствии условий перехода (в том
-числе у прежних инициатив) зовём владельца с показом описания. Повторный вход начинает
-с фактов завершённых проектов и сохранности ставки. Обязательное чтение только SKILL,
-справка Linear условная; `node scripts/read-budget.mjs --skill initiative --mandatory`.
-[Сценарии](evals/initiative/README.md): срабатывание и поведение.
+После завершения, отмены или паузы любого проекта инициативы (либо если факты опровергли её
+допущение) ведущий тем же ходом выполняет раздел «Апдейт инициативы» из
+[шаблона апдейта](templates/project-update.md) (крючок стоит в `skills/deploy/SKILL.md` и
+`skills/orchestrator/SKILL.md`, выкладку не задерживает): сверяет факты со ставкой,
+пересматривает оставшиеся этапы, обновляет «Решение» и пишет короткий апдейт. При держащейся
+ставке и «Ведёт оркестратор.» ведущий сам оформляет и начинает следующий этап без технических
+вопросов владельцу; при пошатнувшейся ставке или смене цели/границ/условия остановки приносит
+один вопрос с 2–3 вариантами и после ответа обновляет само описание инициативы (новая ставка,
+новое условие и дата остановки, `targetDate`); при достижении цели закрывает инициативу с
+итоговым апдейтом и отменяет или отвязывает лишние заготовки. Прежние инициативы, записи
+`mono-initiative: approved` (разбор в `scripts/idea-gate.mjs`) и карты «К1, К2…» действуют без
+переписывания. [Сценарии](evals/idea/README.md).
 
 ## Tech Evaluation между Discovery и Handoff
 
@@ -717,7 +698,7 @@ raw idea → recorded owner approval → Project in Idea → owner or delegated 
 7. **Start.** `mono:implementation` verifies pack identity, the approved package, start authorization, and the five-field context seam. The worker goes straight to code after these checks.
 8. **Implement and prepare.** `mono:delivery` sequences `mono:implementation`, the mandatory code-review round (formerly Preflight), and `mono:ship` in one context. Implement exactly one approved Issue. Record every verification item verbatim, perform targeted checks, commit, and pass the collection's review round (`clean` or `clean-with-successors`; one round on the fast path unless urgent managed on-demand bot remarks need a review round, then the worker's full verification on the final head; a warning after two on the strict path) and verification. `profile: short` is limited to tiny/standard, `critical: null`, `afk: true` and `openDecisions: 0`: targeted checks, commit and orchestrator collection remain mandatory. The worker writes its own Linear comments and statuses and reads each back; the collector started with the attempt runs each review round from the worker's round request without an orchestrator turn. Start facts live in the code report. Review runs only in the external collection on a committed head, for every transport. Preserve phase ownership.
 9. **Ship to green.** Preflight opens the PR as a draft at its first collection request (`scripts/ship-pr.mjs open`, secrets checked before every push where GitHub push protection is off) and feeds the bot remarks, failed CI checks and owner instructions it fixed into the next review round (`prRemarks`), where a fixed remark closes when the reviewer stops reporting it on a new head. The PR title names one change in at most 70 characters with the Issue key (`open` adds the key unless the title already names it and reports a longer title without refusing it). Ship writes the description for people in the product's `languages.linear` from `templates/pr-body.md` (`ship-pr.mjs body`, rewritten after every round: the author's part between Ship's markers names its head and publication time (PR activity cannot move Deploy's boundary; republish a legacy body without that time), a bot's block outside them is kept, and Ship itself writes the checks line and the Issue key in the same language («Проверки … прошли» / «Checks … passed», where only finished successful checks count as passed; Russian when the setting is Russian or missing, English for any other language, read from the Git top level unless `--worktree` names the product)), synchronizes accepted drift, settles every other remark through a read-only pass (`ship-pr.mjs check`), leaves draft (`ship-pr.mjs ready`) only with a clean receipt on the head, no failed CI and every remark settled, and writes and reads back the Linear status. Immediately before `gh pr ready`, Ship reads the current PR head from GitHub and keeps the PR in draft if it differs from `--head`. A bot remark that needs code (a P1, or a P2 the worker accepts) and a failed CI check become a ship fix in the same worker session, with no return to draft, park, task change or orchestrator turn: fix, full verification (the worker's, or the round's own with host verification), push, a review round under the path's rules with the remark in `prRemarks` (fast path: urgent managed on-demand bot findings require a review round, other verified fixes need no second round), a reply with the Ship marker in the thread that opens with what changed and ends with the commit hash, and resolve, then the next ship-gate attempt with a new state file. A P2 without a fix gets a reasoned reply or becomes a harmless successor. Commit subjects name the substance of the change in `languages.repo`, never «review round N». Ship reports raised risk as a warning and holds for an open owner instruction or a dangerous finding. Ship speaks Russian to the owner: one to three product lines name the attempt, the review rounds spent and elapsed wait; `ship-pr.mjs report` builds the machine Ship report directly from GitHub PR facts without a manual certificate. Run by hand in the owner's session, Ship needs a branch with a ready Linear Issue and a clean receipt on the current head from the Issue's collection; otherwise it refuses with the reason, and without permission to post replies it stops with «нет права публиковать ответы». Run the configured documentation workflow before green. Wait for current-head CI and the bounded task bot outcome. Return the green Ship report once all ship conditions pass.
-10. **Deploy and close.** `mono:deploy` merges the pinned green head after its pre-merge gates. Late PR remarks need the orchestrator’s journaled reply, as described in [Поздние замечания PR](skills/orchestrator/references/delivery.md#поздние-замечания-pr-и-после-слияния). without a deploy.targets block it closes «выкатили, не проверено» with that reason and no project update, and an invalid block refuses. With a block it proves the actual version and checks the Issue scenario/product health. Close the Issue on merge with a truthful comment. New repeated browser failure against a green previous build permits rollback and one repair. Only proven delivery earns a project update; only shipment of its last open Issue may complete a Project. Retire the delivered worker after closeout.
+10. **Deploy and close.** `mono:deploy` merges the pinned green head after its pre-merge gates. Late PR remarks need the orchestrator’s journaled reply, as described in [Поздние замечания PR](skills/orchestrator/references/delivery.md#барьеры-записей-и-коллектор). without a deploy.targets block it closes «выкатили, не проверено» with that reason and no project update, and an invalid block refuses. With a block it proves the actual version and checks the Issue scenario/product health. Close the Issue on merge with a truthful comment. New repeated browser failure against a green previous build permits rollback and one repair. Only proven delivery earns a project update; only shipment of its last open Issue may complete a Project. Retire the delivered worker after closeout.
 
 The watcher records every worker death and gives the time to resume the same
 attempt. The second consecutive death of the same cause without a new commit,
@@ -726,12 +707,12 @@ model or a short 429 parks only after three retries (1, 5 and 15 minutes), and
 progress starts that count again; a spent subscription limit (`usage-limit`)
 parks at once with its reset time when the refusal names one. Both parks name
 the ready commands that continue the work on another engine
-([`dispatch.mjs --exhausted`](skills/orchestrator/references/dispatch.md#переход-на-запасную-модель)). Only
+([`dispatch.mjs --exhausted`](skills/orchestrator/references/dispatch.md#переход-на-запасную-модель-остановка-и-снятие)). Only
 `dispatch.mjs --approach-changed` counts a new attempt. Three counted attempts,
 stalled review or QA progress, expired Ship evidence or lifecycle read-back
 windows, and reading budget overruns during verification produce warnings.
 
-All 15 pack skills (`scripts/russian-stages.mjs`), `references/owner-dialog.md`, and
+All 14 pack skills (`scripts/russian-stages.mjs`), `references/owner-dialog.md`, and
 Linear templates/examples are written in Russian; machine tokens
 (commands, paths, keys and codes) stay English. Idea and Research use `scout`, resolved by
 `agent-launch.mjs check` for `claude-code`, `codex` or `antigravity`. `models.roles.scout` overrides
@@ -924,17 +905,22 @@ live Linear serialization samples: [fixtures](scripts/fixtures/idea-gate/README.
 inline code and fences remain literal. The project body stays unchanged.
 Known limitation: inline code spanning multiple source lines refuses `unsupported-format`.
 
-`node scripts/idea-gate.mjs initiative --mode fresh --dump DIR --config CONFIG`
-проверяет согласие владельца на инициативу без сети. Дамп содержит сырые
-`initiative.json` (`RetrieveEntities` по инициативе с проектами, статус строкой),
-`decision.json` (`RetrieveEntities` по документу или `ListDocuments`) и полные страницы
-`comments-N.json` с фактическими `comments-N.request.json`, как выше.
+Диагностическая команда `node scripts/idea-gate.mjs initiative --mode fresh --dump DIR --config CONFIG`
+проверяет согласие владельца на инициативу без сети (действующие правила её не
+запускают). Дамп содержит сырые `initiative.json` (`RetrieveEntities` по инициативе
+с проектами, статус строкой) и полные страницы `comments-N.json` с фактическими
+`comments-N.request.json`, как выше; для прежней полной записи с хешами нужен также
+`decision.json` (`RetrieveEntities` по документу или `ListDocuments`).
 Действует последняя запись `mono-initiative: approved` по `createdAt`, только
-`by=owner`; проза вне забора не участвует. Хеши описания и решения считаются
-по обратному чтению: строки «Заведён» исключены, теги проекта/задачи заменены
-на `id`, маркеры списков и угловые скобки адресов ссылок приведены к одной
-форме, пробелы в конце строк убраны, повторные пустые строки сжаты.
-«Есть проект» входит в хеш; переименование тега его не меняет.
+`by=owner`; проза вне забора не участвует. Короткая запись
+(`initiative=<uuid> by=owner`) проходит (`pass`) без `decision.json` и сверки хешей;
+неполный набор хешей даёт `bad-record`. Для прежней полной записи хеши описания и
+решения считаются по обратному чтению: строки «Заведён» исключены, теги
+проекта/задачи заменены на `id`, маркеры списков и угловые скобки адресов ссылок
+приведены к одной форме, пробелы в конце строк убраны, повторные пустые строки сжаты
+(«Есть проект» входит в хеш; переименование тега его не меняет). Несовпадение хеша у
+старой записи после планового обновления документа само по себе нового согласия не
+требует: нужно ли оно, решает раздел «Апдейт инициативы» в `templates/project-update.md`.
 `updatedAt` сущностей не служит версией, у комментария он может быть раньше
 `createdAt`. Вывод: «Готово» или «Стоп: …», затем JSON с `code` из `pass`,
 `no-record`, `stale-brief`, `stale-decision`, `bad-record`.
@@ -1095,7 +1081,7 @@ returns `ship` (`green | pending | fail`) and `prReport` (`shipReportFromPr`, al
 returned by `gate.mjs ship`) without a manual certificate or second Linear write.
 Urgent Greptile fixes get a review round even on the fast path. Mandatory CI and owner
 remarks still block. Keep bot checks outside branch-required CI. See
-[Решения по Greptile](skills/orchestrator/references/delivery.md#решения-по-greptile).
+[Решения по Greptile](skills/orchestrator/references/delivery.md#барьеры-записей-и-коллектор).
 
 After a ship fix, made in the same worker session, preserve old gate state; new
 head/stateFile/proof uses a new gate attempt without resetting task bot state. Green reports retain issue/head/PR
@@ -1314,7 +1300,7 @@ Run `node --test scripts/worktree-sandbox.test.mjs` on the orchestrator host at 
 
 ### Visible workers in Linear Workbench
 
-`dispatch.mjs --visible-session "<Issue title>"` prepares an attempt as usual (checks, worktree, pins, registry, log, collector) but starts no process. It returns `spawnAgent`, the ready parameters of the Workbench `spawn_agent` tool, and the orchestrator opens the session. The registry entry carries `visible: true` instead of `pid` and `thread_id`: the attempt is live until `stop.mjs` marks it stopped. Reports, review rounds, merge and `retire.mjs` work the same way. The watcher skips log silence for such an attempt, and `resume.mjs` makes its usual records and returns `message` for `message_agent`. Without the flag nothing changes. Steps: [Dispatch and launch](skills/orchestrator/references/dispatch.md#видимая-сессия-linear-workbench).
+`dispatch.mjs --visible-session "<Issue title>"` prepares an attempt as usual (checks, worktree, pins, registry, log, collector) but starts no process. It returns `spawnAgent`, the ready parameters of the Workbench `spawn_agent` tool, and the orchestrator opens the session. The registry entry carries `visible: true` instead of `pid` and `thread_id`: the attempt is live until `stop.mjs` marks it stopped. Reports, review rounds, merge and `retire.mjs` work the same way. The watcher skips log silence for such an attempt, and `resume.mjs` makes its usual records and returns `message` for `message_agent`. Without the flag nothing changes. Steps: [Dispatch and launch](skills/orchestrator/references/dispatch.md#для-уже-начатых-работ-фоновый-путь).
 
 ### Choosing the delivery worker
 
@@ -1426,7 +1412,7 @@ scenario on the host. Only a recorded failure opens a new review round. Review r
 `MONO_HOST_RUN_SLOTS` overrides an explicit `MONO_HOST_SLOTS` or the default of
 one slot per four available cores, rounded down with a minimum of one (4 on 18 cores),
 reclaiming dead owners; its wait is outside the gate's stuck ceiling, Ctrl-C
-ends it without launching, and a stopped gate ends its host-verification group before releasing. The orchestrator approves nothing between rounds and after merge the task's Linear writer files all `must-file` entries in Triage as one Issue per PR (serious findings first, each row keeping its finding key and place): [review rounds](skills/orchestrator/references/delivery.md#круги-ревью-и-доработка),
+ends it without launching, and a stopped gate ends its host-verification group before releasing. The orchestrator approves nothing between rounds and after merge the task's Linear writer files all `must-file` entries in Triage as one Issue per PR (serious findings first, each row keeping its finding key and place): [review rounds](skills/orchestrator/references/delivery.md#основной-путь-видимые-сессии-ревью-и-ожидание),
 worker [round rule](references/review-admission.md).
 
 ### Confirmed fixes after recheck
@@ -2530,8 +2516,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 
 | Skill | Use it for |
 | --- | --- |
-| [mono:initiative](skills/initiative/SKILL.md) | Owner-approved (`by=owner`) task/project/initiative call, compact one-consent bet + value-sliced map, immediate K1 Idea setup/start (or owner wait under `consent=defer`), remaining map Projects in Idea, and fact-driven initiative updates |
-| [mono:idea](skills/idea/SKILL.md) | Idea intake with optional initiative context and recorded owner approval; Research starts by owner or delegated orchestrator |
+| [mono:idea](skills/idea/SKILL.md) | Idea intake for one Project or a multi-stage Initiative (five-part bet with stop date, stages, one owner approval, stage review/closeout, and permanent-theme cards); Research starts by owner or delegated orchestrator |
 | [mono:research](skills/research/SKILL.md) | Adaptive facts before a solution (skip / 10-15 min short / deep with anonymized quarantined `web-scout`), Research document with strongest counterargument and next-step advice without owner questions |
 | [mono:discovery](skills/discovery/SKILL.md) | Solution found with the owner in conversation, explicit choice and version-approved PRD; same stage for owner or delegated orchestrator |
 | [mono:design](skills/design/SKILL.md) | Designer stage after PRD routing, consented taste memory and immutable Paper/Wonder/Figma PNG approval; orchestrator chooses with reasons |

@@ -47,7 +47,6 @@ const EXPECTED_SKILLS = [
   "handoff",
   "idea",
   "implementation",
-  "initiative",
   "issue",
   "orchestrator",
   "qa",
@@ -169,14 +168,6 @@ function validateReadBudgetFixtures() {
     require(!/agents\/[^\s`"<>]*\.md/.test(outsideLaunches)
       && !budget.files.some(entry => entry.path.startsWith("agents/")),
       "Scout definitions must occur only as subagent reads, never as Idea inputs");
-  });
-  fixture("Initiative actual mandatory inputs and byte total", () => {
-    const expected = ["skills/initiative/SKILL.md"];
-    const budget = measureReadBudget(root, { skills: ["initiative"], includeConditional: false });
-    require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
-      "Initiative mandatory file set must exclude the conditional Linear record and project rules");
-    const total = expected.reduce((sum, file) => Buffer.byteLength(read(file)) + sum, 0);
-    require(budget.bytes === total, "Initiative actual mandatory byte total differs");
   });
   fixture("Research actual mandatory inputs and byte total", () => {
     const expected = ["skills/research/SKILL.md", "skills/research/references/run.md"].sort();
@@ -500,7 +491,7 @@ function validateStageDelegation() {
 function validateStageDialogueRules() {
   // Former host-tool presence pins are retired. References route every stage to
   // one dialogue owner; native text fixtures enforce the no-window invariant.
-  for (const stage of ["initiative", "idea", "research", "discovery", "design", "tech-evaluation", "handoff", "orchestrator"]) {
+  for (const stage of ["idea", "research", "discovery", "design", "tech-evaluation", "handoff", "orchestrator"]) {
     requireMachineToken("owner-dialog.md");
     if (!read(`skills/${stage}/SKILL.md`).includes("owner-dialog.md"))
       fail(`stage dialogue reference missing: ${stage}`);
@@ -772,9 +763,8 @@ function validateArtifactContractParity() {
       prefix: "PC",
       contractPath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "9702a1e5a32bf82dab60c96934f2ed4991d87dabe79db0cd679131ee43feaaff",
+      contractFingerprint: "21082954ba6bb794f01627f7743012e40d502aa2df2d5645fcbe21cc008661f6",
       contractConsumers: [
-        "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
         "skills/handoff/SKILL.md",
       ],
@@ -4953,16 +4943,6 @@ const REQUIRED_HEADINGS = [
   ["skills/design/references/approval.md", "Отмена после переноса"],
   ["skills/design/references/approval.md", "Повторный вход"],
   ["skills/design/references/approval.md", "Вход для исправления записи"],
-  ["skills/initiative/SKILL.md", "mono:initiative"],
-  ["skills/initiative/SKILL.md", "1. Что это: задача, проект или инициатива"],
-  ["skills/initiative/SKILL.md", "2. Разогнать"],
-  ["skills/initiative/SKILL.md", "3. Ставка и карта вместе — на одно согласие"],
-  ["skills/initiative/SKILL.md", "4. Запись и старт первого проекта"],
-  ["skills/initiative/SKILL.md", "5. Автопилот по фактам и повторный вход"],
-  ["skills/initiative/references/linear.md", "Утверждение"],
-  ["skills/initiative/references/linear.md", "Карта в «Решении»"],
-  ["skills/initiative/references/linear.md", "Создание проектов"],
-  ["skills/initiative/references/linear.md", "Состояния проектов при повторном входе"],
   ["skills/tech-evaluation/SKILL.md", "mono:tech-evaluation"],
   ["skills/tech-evaluation/references/spec.md", "Вход для исправления записи"],
   ["skills/tech-evaluation/references/run.md", "Вход"],

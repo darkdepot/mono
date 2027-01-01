@@ -2,7 +2,7 @@
 max_turns: 6
 timeout_seconds: 120
 allowed_tools: [Read, Glob, Grep, Skill]
-tags: [initiative, should-trigger]
+tags: [idea, should-trigger]
 ---
 
 Вернёмся к инициативе «Повторные визиты»: в прошлой сессии я её утвердил, потом связь оборвалась на карте. Продолжи с сохранённого места, а если проекты уже успели появиться, покажи их состояния и не создавай дубли.

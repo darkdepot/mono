@@ -574,3 +574,67 @@ test('MONO-1446 r2: existing K1 leader switch uses mono-idea defer/resume, and r
   assert.deepEqual(findMapItem([{ id: k2NewId, content: k2Draft, briefBody: k2NewBriefBody }], 'К2', initUrl).map(p => p.id), [k2NewId]);
   assert.deepEqual(findMapItem([{ id: k2OldId, content: k2Draft, briefBody: k2OldBriefBody }], 'К2', initUrl).map(p => p.id), [k2OldId]);
 });
+
+test('MONO-1487: short initiative approval passes without decision.json or hashes, rejects partial/foreign/non-owner, and respects createdAt against legacy full records', () => fixture(({ root, read, write, change, check }) => {
+  const initId = read('initiative.json').uuid;
+  const runRaw = () => spawnSync(process.execPath, ['scripts/idea-gate.mjs', 'initiative', '--mode', 'fresh', '--dump', root, '--config', path.join(root, 'config.json')], { encoding: 'utf8' });
+
+  // Verify no-record points to «Идея» and stale-* points to «Апдейт инициативы» while keeping codes.
+  change('initiative.json', d => { d.description += '\nОбновление.'; });
+  const staleBriefRun = runRaw();
+  assert.equal(staleBriefRun.status, 1);
+  assert.match(staleBriefRun.stdout.split('\n')[0], /Апдейт инициативы/);
+  assert.equal(JSON.parse(staleBriefRun.stdout.trim().split('\n')[1]).code, 'stale-brief');
+
+  // Newer short approval overrides stale legacy full record and passes even without decision.json and after edits.
+  change('comments-1.json', p => {
+    p.comments.unshift({
+      id: 'short-owner-approval',
+      createdAt: '2027-01-01T10:00:00Z',
+      updatedAt: '2027-01-01T10:00:00Z',
+      body: `Инициатива согласована.\n\n>>> **Для агента**\n\`\`\`text\nmono-initiative: approved initiative=${initId} by=owner\n\`\`\`\n>>>`,
+    });
+  });
+  fs.rmSync(path.join(root, 'decision.json'));
+  const shortRes = check('pass');
+  assert.equal(shortRes.recordId, 'short-owner-approval');
+  change('initiative.json', d => { d.description += '\nПлановая правка после этапа.'; });
+  assert.equal(check('pass').recordId, 'short-owner-approval');
+
+  // Partial hash sets, foreign initiative UUID, and non-owner on short records fail with bad-record.
+  const badBodies = [
+    `\`\`\`text\nmono-initiative: approved initiative=${initId} brief-sha256=${'a'.repeat(64)} by=owner\n\`\`\``,
+    `\`\`\`text\nmono-initiative: approved initiative=${initId} decision=3b07a9b4-9351-4bed-a2d3-ed9ce8ccd9e8 by=owner\n\`\`\``,
+    `\`\`\`text\nmono-initiative: approved initiative=${initId} brief-sha256=${'a'.repeat(64)} decision=3b07a9b4-9351-4bed-a2d3-ed9ce8ccd9e8 by=owner\n\`\`\``,
+    `\`\`\`text\nmono-initiative: approved initiative=aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa by=owner\n\`\`\``,
+    `\`\`\`text\nmono-initiative: approved initiative=${initId} by=orchestrator\n\`\`\``,
+  ];
+  for (const body of badBodies) {
+    change('comments-1.json', p => { p.comments[0].body = body; });
+    check('bad-record');
+  }
+
+  // Newer legacy full record overrides older short record and keeps hash checks (stale-decision).
+  write('initiative.json', raw('probe-u1/17-get-initiative-full.json'));
+  write('decision.json', raw('probe-u1/09-readback-document.json'));
+  change('comments-1.json', p => {
+    p.comments[0].body = `\`\`\`text\nmono-initiative: approved initiative=${initId} by=owner\n\`\`\``;
+    p.comments.unshift({
+      id: 'newer-full-approval',
+      createdAt: '2027-01-02T10:00:00Z',
+      updatedAt: '2027-01-02T10:00:00Z',
+      body: `\`\`\`text\nmono-initiative: approved initiative=${initId} brief-sha256=${hash(brief)} decision=3b07a9b4-9351-4bed-a2d3-ed9ce8ccd9e8 decision-sha256=${'0'.repeat(64)} by=owner\n\`\`\``,
+    });
+  });
+  const staleDecRun = runRaw();
+  assert.equal(staleDecRun.status, 1);
+  assert.match(staleDecRun.stdout.split('\n')[0], /Апдейт инициативы/);
+  assert.equal(JSON.parse(staleDecRun.stdout.trim().split('\n')[1]).code, 'stale-decision');
+
+  // Empty comments -> no-record points to «Идея».
+  change('comments-1.json', p => { p.comments = []; });
+  const noRecRun = runRaw();
+  assert.equal(noRecRun.status, 1);
+  assert.match(noRecRun.stdout.split('\n')[0], /«Идея»/);
+  assert.equal(JSON.parse(noRecRun.stdout.trim().split('\n')[1]).code, 'no-record');
+}));
