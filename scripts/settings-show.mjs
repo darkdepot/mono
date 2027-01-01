@@ -34,16 +34,12 @@ const getPath = (value, dotted) => dotted.split('.').reduce((at, key) => object(
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const version = root => { try { return fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(); } catch { return null; } };
 
-const LAUNCH_CHECKED_ROLES = ['worker-default', 'worker-complex', ...REVIEW_ROUND_ROLES];
-
 function roleView(role, host, settings, defaults) {
   const route = settings.effective.models?.[host]?.[role];
   if (!route) return { error: 'not resolved' };
   if (route.error) return { error: route.error };
-  if (!LAUNCH_CHECKED_ROLES.includes(role)) {
-    const mismatch = modelMismatch(role, route);
-    if (mismatch) return { error: mismatch };
-  }
+  const mismatch = modelMismatch(role, route);
+  if (mismatch) return { error: mismatch };
   const override = object(settings.merged.models?.roles?.[role]) ? settings.merged.models.roles[role] : {};
   const family = Object.entries(defaults.models.families).find(([, engine]) => engine === route.engine)?.[0] ?? route.engine;
   const choiceRole = modelChoiceRole(defaults.models, settings.merged.models?.roles, role, route.engine);
@@ -233,7 +229,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
   for (const role of Object.keys(defaults.models.roles)) {
     roles[role] = {};
     for (const host of hosts) {
-      const resolved = LAUNCH_CHECKED_ROLES.includes(role)
+      const resolved = ['worker-default', 'worker-complex', ...REVIEW_ROUND_ROLES].includes(role)
         ? workerSettings(settings, role, host, packRoot, active)
         : profile ? profileSettings(settings, role, host, packRoot, profile) : settings;
       const view = roleView(role, host, resolved, defaults);

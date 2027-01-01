@@ -802,9 +802,14 @@ console.log(${JSON.stringify(initLine)});
     const custom = 'fable-custom-low';
     assert.equal(modelMismatch('scout', { engine: 'antigravity', model: custom }), null);
     assert.equal(modelMismatch('scout', { engine: 'codex', model: custom }), null);
-    for (const rejected of ['fable', 'opus', 'sonnet', 'haiku', 'opus-custom', 'sonnet-custom', 'haiku-custom']) {
-      assert.ok(modelMismatch('scout', { engine: 'antigravity', model: rejected }), `antigravity rejects ${rejected}`);
-      assert.ok(modelMismatch('scout', { engine: 'codex', model: rejected }), `codex rejects ${rejected}`);
+    // MONO-1478: Antigravity rejects only exact short Claude names; Codex keeps rejecting opus/sonnet/haiku prefixes too.
+    for (const exactShort of ['fable', 'opus', 'sonnet', 'haiku']) {
+      assert.ok(modelMismatch('scout', { engine: 'antigravity', model: exactShort }), `antigravity rejects ${exactShort}`);
+      assert.ok(modelMismatch('scout', { engine: 'codex', model: exactShort }), `codex rejects ${exactShort}`);
+    }
+    for (const prefixed of ['opus-custom', 'sonnet-custom', 'haiku-custom']) {
+      assert.equal(modelMismatch('scout', { engine: 'antigravity', model: prefixed }), null, `antigravity accepts ${prefixed}`);
+      assert.ok(modelMismatch('scout', { engine: 'codex', model: prefixed }), `codex rejects ${prefixed}`);
     }
     const allAgyRoles = ['worker-default', 'worker-complex', 'code-review', 'code-review-checker', 'scout', 'idea-helper', 'second-voice', 'qa', 'stage-idea', 'stage-design'];
     const customAgyCfg = { models: { roles: Object.fromEntries(allAgyRoles.map(role => [role, { engine: 'antigravity', model: custom }])) } };
