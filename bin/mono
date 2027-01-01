@@ -6,7 +6,9 @@ unset CDPATH
 # Order: MONO_BIN -> local dev cache -> release cache -> verified release download.
 
 work_dir=""
+slot_claim=""
 child_pid=""
+pack_root=""
 
 fail() { printf 'mono: %s\n' "$1" >&2; exit 1; }
 
@@ -17,8 +19,16 @@ remove_work_dir() {
   work_dir=""
 }
 
+release_build_slot() {
+  if [ -n "$slot_claim" ] && [ -d "$slot_claim" ] && [ ! -L "$slot_claim" ]; then
+    rm -rf -- "$slot_claim" 2>/dev/null || :
+  fi
+  slot_claim=""
+}
+
 cleanup() {
   if [ -n "$child_pid" ]; then kill "$child_pid" 2>/dev/null || :; wait "$child_pid" 2>/dev/null || :; child_pid=""; fi
+  release_build_slot
   remove_work_dir
 }
 
@@ -29,19 +39,31 @@ trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 trap 'on_signal HUP' HUP
 
+try_read_version() {
+  [ -n "$pack_root" ] || return 1
+  version_file="$pack_root/VERSION"
+  [ -f "$version_file" ] && [ -r "$version_file" ] || return 1
+  ver="$(tr -d '\r' < "$version_file" 2>/dev/null || :)"
+  case "$ver" in ''|*[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._+-]*|*..*|.*|*.) return 1 ;; esac
+  printf '%s\n' "$ver" | LC_ALL=C awk '/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/ { ok=1 } END { exit(ok ? 0 : 1) }' || return 1
+  printf '%s\n' "$ver"
+}
+
 exec_target() {
   target_bin="$1"; shift
   case "$target_bin" in /*|./*|../*) ;; *) target_bin="./$target_bin" ;; esac
+  if [ -z "${MONO_VERSION:-}" ]; then
+    [ -n "$pack_root" ] || pack_root="$(resolve_pack_root "$0" 2>/dev/null || :)"
+    if pack_ver="$(try_read_version 2>/dev/null)"; then
+      MONO_VERSION="$pack_ver"
+      export MONO_VERSION
+    fi
+  fi
+  release_build_slot
   remove_work_dir
   trap - EXIT INT TERM HUP
   exec "$target_bin" "$@"
 }
-
-# 1. Explicit MONO_BIN (highest priority, no fallback).
-if [ -n "${MONO_BIN:-}" ]; then
-  [ -f "$MONO_BIN" ] && [ -x "$MONO_BIN" ] || fail "MONO_BIN is missing or not executable: $MONO_BIN"
-  exec_target "$MONO_BIN" "$@"
-fi
 
 resolve_pack_root() {
   sp="$1"; hops=0
@@ -60,6 +82,12 @@ resolve_pack_root() {
   case "$sp" in -*) sp="./$sp" ;; esac
   (cd -P -- "$(dirname -- "$sp")/.." && pwd -P)
 }
+
+# 1. Explicit MONO_BIN (highest priority, no fallback).
+if [ -n "${MONO_BIN:-}" ]; then
+  [ -f "$MONO_BIN" ] && [ -x "$MONO_BIN" ] || fail "MONO_BIN is missing or not executable: $MONO_BIN"
+  exec_target "$MONO_BIN" "$@"
+fi
 
 detect_platform() {
   os_name="$(uname -s 2>/dev/null || :)"; arch_name="$(uname -m 2>/dev/null || :)"
@@ -130,35 +158,136 @@ native_list_files() {
     -type f \( -name 'workspace.blood' -o -name 'package.lock' -o -name '*.blood' -o -name '*.c' -o -name '*.h' \) -print)
 }
 
+sha256_batch() {
+  [ "$#" -gt 0 ] || return 0
+  if command -v sha256sum >/dev/null 2>&1; then
+    raw_sums="$(sha256sum -- "$@")" || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    raw_sums="$(shasum -a 256 -- "$@")" || return 1
+  else
+    fail "neither sha256sum nor shasum found in PATH"
+  fi
+  printf '%s\n' "$raw_sums" | LC_ALL=C awk '
+    {
+      sub(/\r$/, "")
+      if ($0 == "") next
+      sp = index($0, " ")
+      if (sp <= 1) exit 2
+      h = substr($0, 1, sp - 1)
+      sub(/^\\/, "", h)
+      h = tolower(h)
+      if (length(h) != 64 || h ~ /[^0-9a-f]/) exit 2
+      rest = substr($0, sp + 1)
+      c = substr(rest, 1, 1)
+      if (c == " " || c == "*") rest = substr(rest, 2)
+      print h "  " rest
+    }
+  '
+}
+
+native_hash_files() {
+  nh_root="$1"; nh_list="$2"
+  (
+    cd -- "$nh_root" || exit 1
+    set --
+    while IFS= read -r rel_file; do
+      [ -n "$rel_file" ] || continue
+      set -- "$@" "$rel_file"
+    done <<EOF
+$nh_list
+EOF
+    sha256_batch "$@"
+  )
+}
+
 native_fingerprint() {
   fp_root="$1"
   fp_raw="$(native_list_files "$fp_root")" || return 1
   fp_files="$(printf '%s\n' "$fp_raw" | LC_ALL=C sort)" || return 1
-  fp_body="$(
-    cd -- "$fp_root" || exit 1
-    printf 'platform=%s\n' "$platform"
-    while IFS= read -r rel_file; do
-      [ -n "$rel_file" ] || continue
-      fsum="$(sha256_of "$rel_file")" || exit 1
-      printf '%s  %s\n' "$fsum" "$rel_file"
-    done <<EOF
-$fp_files
-EOF
-  )" || return 1
-  printf '%s\n' "$fp_body" | sha256_of
+  fp_hashes="$(native_hash_files "$fp_root" "$fp_files")" || return 1
+  printf 'platform=%s\n%s\n' "$platform" "$fp_hashes" | sha256_of
 }
 
-copy_native_sources() {
-  cp_src="$1"; cp_dst="$2"
-  cp_files="$(native_list_files "$cp_src")" || return 1
-  while IFS= read -r rel_file; do
-    [ -n "$rel_file" ] || continue
-    rel_dir="$(dirname -- "$rel_file")"
-    mkdir -p -- "$cp_dst/$rel_dir" || return 1
-    cp -- "$cp_src/$rel_file" "$cp_dst/$rel_file" || return 1
-  done <<EOF
-$cp_files
+claim_build_slot() {
+  cb_root="$1"; cb_i=0
+  while [ "$cb_i" -lt 16 ]; do
+    cb_try="$cb_root/slot-$cb_i.busy"
+    slot_claim="$cb_try"
+    if mkdir -- "$cb_try" 2>/dev/null; then
+      snap_dir="$cb_root/slot-$cb_i/src"
+      tmp_bin="$cb_try/mono"
+      list_dir="$cb_try"
+      return 0
+    fi
+    slot_claim=""
+    [ -e "$cb_try" ] || [ -L "$cb_try" ] || fail "cannot create build slot in $cb_root"
+    cb_i=$((cb_i + 1))
+  done
+  make_work_dir "$cb_root"
+  snap_dir="$work_dir/src"
+  tmp_bin="$work_dir/mono"
+  list_dir="$work_dir"
+}
+
+sync_native_sources() {
+  cp_src="$1"; cp_dst="$2"; cp_meta="$3"
+  cp_raw="$(native_list_files "$cp_src")" || return 1
+  cp_files="$(printf '%s\n' "$cp_raw" | LC_ALL=C sort)" || return 1
+  mkdir -p -- "$cp_dst" || return 1
+  wanted_file="$cp_meta/wanted.list"
+  src_sums_file="$cp_meta/src.sums"
+  dst_sums_file="$cp_meta/dst.sums"
+  printf '%s\n' "$cp_files" > "$wanted_file" || return 1
+  native_hash_files "$cp_src" "$cp_files" > "$src_sums_file" || return 1
+  existing_files="$(cd -- "$cp_dst" && find . \( -type f -o -type l \) -print)" || return 1
+  if [ -n "$existing_files" ]; then
+    stale_files="$(printf '%s\n' "$existing_files" | LC_ALL=C awk 'NR==FNR { keep[$0] = 1; next } $0 != "" && !($0 in keep) { print }' "$wanted_file" -)" || return 1
+    if [ -n "$stale_files" ]; then
+      while IFS= read -r stale_rel; do
+        [ -n "$stale_rel" ] || continue
+        rm -f -- "$cp_dst/$stale_rel" || return 1
+      done <<EOF
+$stale_files
 EOF
+    fi
+    kept_dst_files="$(cd -- "$cp_dst" && find . -type f -print | LC_ALL=C sort)" || return 1
+    if [ -n "$kept_dst_files" ]; then
+      native_hash_files "$cp_dst" "$kept_dst_files" > "$dst_sums_file" 2>/dev/null || : > "$dst_sums_file"
+    else
+      : > "$dst_sums_file"
+    fi
+  else
+    : > "$dst_sums_file"
+  fi
+  if [ -s "$dst_sums_file" ]; then
+    changed_files="$(LC_ALL=C awk '
+      NR==FNR {
+        if (length($0) > 66) dst[substr($0, 67)] = substr($0, 1, 64)
+        next
+      }
+      length($0) > 66 {
+        h = substr($0, 1, 64)
+        f = substr($0, 67)
+        if (!(f in dst) || dst[f] != h) print f
+      }
+    ' "$dst_sums_file" "$src_sums_file")" || return 1
+  else
+    changed_files="$cp_files"
+  fi
+  if [ -n "$changed_files" ]; then
+    while IFS= read -r rel_file; do
+      [ -n "$rel_file" ] || continue
+      if [ -d "$cp_dst/$rel_file" ]; then
+        rm -rf -- "$cp_dst/$rel_file" || return 1
+      fi
+      rel_dir="$(dirname -- "$rel_file")"
+      mkdir -p -- "$cp_dst/$rel_dir" || return 1
+      rm -f -- "$cp_dst/$rel_file" || return 1
+      cp -- "$cp_src/$rel_file" "$cp_dst/$rel_file" || return 1
+    done <<EOF
+$changed_files
+EOF
+  fi
 }
 
 read_version() {
@@ -245,15 +374,15 @@ if [ "${MONO_RELEASE_ONLY:-0}" != "1" ] && [ -f "$pack_root/native/workspace.blo
     [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
     mkdir -p -- "$dev_root" || fail "cannot create dev cache directory: $dev_root"
     dev_root="$(cd -P -- "$dev_root" && pwd -P)"
-    make_work_dir "$dev_root"
-    snap_dir="$work_dir/src"
-    mkdir -- "$snap_dir" || fail "cannot create source snapshot directory"
-    copy_native_sources "$pack_root/native" "$snap_dir" || fail "failed to snapshot native/ sources"
+    slots_root="$dev_cache_base/mono/dev-work"
+    mkdir -p -- "$slots_root" || fail "cannot create dev build workspace directory: $slots_root"
+    slots_root="$(cd -P -- "$slots_root" && pwd -P)"
+    claim_build_slot "$slots_root"
+    sync_native_sources "$pack_root/native" "$snap_dir" "$list_dir" || fail "failed to snapshot native/ sources"
     snap_hash="$(native_fingerprint "$snap_dir")" || fail "failed to hash native/ snapshot"
     is_sha256 "$snap_hash" || fail "invalid native/ snapshot fingerprint"
     dev_dir="$dev_root/$snap_hash"; dev_bin="$dev_dir/mono"
     [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
-    tmp_bin="$work_dir/mono"
     (cd -- "$snap_dir" && exec "$blood_bin" build --release --opt 3 -o "$tmp_bin" mono_cli.main >&2) &
     child_pid=$!; if wait "$child_pid"; then build_rc=0; else build_rc=$?; fi; child_pid=""
     [ "$build_rc" -eq 0 ] || fail "local blood build failed (exit $build_rc)"

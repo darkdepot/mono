@@ -29,6 +29,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       scope: ${{ steps.plan.outputs.scope }}
+      native_changed: ${{ steps.plan.outputs.native_changed }}
     steps:
       - name: Start checking the runner's Node cache
         id: probe
@@ -76,13 +77,207 @@ jobs:
             const plan = JSON.parse(execFileSync(process.execPath, ["scripts/verify.mjs", "--list", "--pr-scope"], { encoding: "utf8" }));
             process.stdout.write(plan.scope === "docs-only" ? "docs-only" : "full");
           ')
+          native_changed=$(node -e '
+            const { execFileSync } = require("node:child_process");
+            try {
+              const raw = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `origin/${process.env.GITHUB_BASE_REF}...HEAD`], { encoding: "utf8" });
+              const files = raw.split("\0").filter(Boolean);
+              const hit = files.some((f) => /^(?:native\/|bin\/|\.github\/)/.test(f));
+              process.stdout.write(hit ? "true" : "false");
+            } catch {
+              process.stdout.write("true");
+            }
+          ')
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
-          echo "PR verification scope: $scope"
+          echo "native_changed=$native_changed" >> "$GITHUB_OUTPUT"
+          echo "PR verification scope: $scope (native_changed=$native_changed)"
+
+  # Build and test the native Blood CLI binary for ubuntu-26.04-arm so all
+  # downstream verify parts and validate run against the exact HEAD binary.
+  build-mono:
+    name: build-mono
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.blood/toolchains/v0.0.30
+            ~/.cache/blood/v1/pkgs
+          key: blood-v0.0.30-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/package.lock') }}
+          restore-keys: |
+            blood-v0.0.30-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install Blood 0.0.30
+        shell: bash
+        run: .github/scripts/install-blood.sh
+      - name: Check, test and lint Blood workspace
+        shell: bash
+        run: |
+          cd native
+          blood --version
+          blood check
+          blood test
+          blood lint
+      - name: Build native mono binary (linux-arm64)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/mono-bin"
+          start_sec=$(date +%s)
+          (cd native && BLOOD_CPU=generic blood build --release --opt 3 mono_cli.main -o "$RUNNER_TEMP/mono-bin/mono")
+          end_sec=$(date +%s)
+          chmod 0755 "$RUNNER_TEMP/mono-bin/mono"
+          echo "Build time (linux-arm64): $((end_sec - start_sec))s"
+          ls -lh "$RUNNER_TEMP/mono-bin/mono"
+          wc -c "$RUNNER_TEMP/mono-bin/mono"
+          file "$RUNNER_TEMP/mono-bin/mono"
+          ldd "$RUNNER_TEMP/mono-bin/mono"
+          expected_ver="$(tr -d '\r\n' < VERSION)"
+          actual_ver="$("$RUNNER_TEMP/mono-bin/mono" --version)"
+          echo "Smoke --version: $actual_ver"
+          test "$actual_ver" = "mono $expected_ver"
+          "$RUNNER_TEMP/mono-bin/mono" validate-plugin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mono-linux-arm64
+          path: ${{ runner.temp }}/mono-bin/mono
+          retention-days: 1
+          overwrite: true
+
+  # Verify macOS native arm64 build and cross-compiled x86_64 build on push to
+  # main or when a PR changes native/, bin/ or .github/.
+  build-mono-macos:
+    name: build-mono-macos
+    needs: [scope]
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.native_changed == 'true') }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.blood/toolchains/v0.0.30
+            ~/.cache/blood/v1/pkgs
+          key: blood-v0.0.30-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/package.lock') }}
+          restore-keys: |
+            blood-v0.0.30-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install Blood 0.0.30
+        shell: bash
+        run: .github/scripts/install-blood.sh
+      - name: Test Blood workspace on macOS
+        shell: bash
+        run: |
+          cd native
+          blood --version
+          blood check
+          blood test
+          blood lint
+      - name: Build and verify macos-arm64 and macos-x64 binaries
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/mono-macos"
+          expected_ver="$(tr -d '\r\n' < VERSION)"
+
+          start_arm=$(date +%s)
+          (cd native && BLOOD_CPU=generic blood build --release --opt 3 mono_cli.main -o "$RUNNER_TEMP/mono-macos/mono-macos-arm64")
+          end_arm=$(date +%s)
+          chmod 0755 "$RUNNER_TEMP/mono-macos/mono-macos-arm64"
+          echo "Build time (macos-arm64): $((end_arm - start_arm))s"
+          ls -lh "$RUNNER_TEMP/mono-macos/mono-macos-arm64"
+          wc -c "$RUNNER_TEMP/mono-macos/mono-macos-arm64"
+          file_arm="$(file "$RUNNER_TEMP/mono-macos/mono-macos-arm64")"
+          echo "$file_arm"
+          printf '%s\n' "$file_arm" | grep -q 'Mach-O 64-bit executable arm64'
+          otool -L "$RUNNER_TEMP/mono-macos/mono-macos-arm64"
+          if otool -L "$RUNNER_TEMP/mono-macos/mono-macos-arm64" | tail -n +2 | awk '{print $1}' | grep -vqE '^(/usr/lib/|/System/Library/)'; then
+            echo "Unexpected non-system dylib in macos-arm64 binary" >&2
+            exit 1
+          fi
+          actual_ver="$("$RUNNER_TEMP/mono-macos/mono-macos-arm64" --version)"
+          echo "Smoke --version: $actual_ver"
+          test "$actual_ver" = "mono $expected_ver"
+          "$RUNNER_TEMP/mono-macos/mono-macos-arm64" validate-plugin
+
+          start_x64=$(date +%s)
+          (cd native && BLOOD_CPU=generic blood build --release --opt 3 --target x86_64-apple-darwin mono_cli.main -o "$RUNNER_TEMP/mono-macos/mono-macos-x64")
+          end_x64=$(date +%s)
+          chmod 0755 "$RUNNER_TEMP/mono-macos/mono-macos-x64"
+          echo "Build time (macos-x64): $((end_x64 - start_x64))s"
+          ls -lh "$RUNNER_TEMP/mono-macos/mono-macos-x64"
+          wc -c "$RUNNER_TEMP/mono-macos/mono-macos-x64"
+          file_x64="$(file "$RUNNER_TEMP/mono-macos/mono-macos-x64")"
+          echo "$file_x64"
+          printf '%s\n' "$file_x64" | grep -q 'Mach-O 64-bit executable x86_64'
+          otool -L "$RUNNER_TEMP/mono-macos/mono-macos-x64"
+          if otool -L "$RUNNER_TEMP/mono-macos/mono-macos-x64" | tail -n +2 | awk '{print $1}' | grep -vqE '^(/usr/lib/|/System/Library/)'; then
+            echo "Unexpected non-system dylib in macos-x64 binary" >&2
+            exit 1
+          fi
+
+  # Verify Linux x86_64 build (matching release.yml ubuntu-24.04) on push to
+  # main or when a PR changes native/, bin/ or .github/.
+  build-mono-linux-x64:
+    name: build-mono-linux-x64
+    needs: [scope]
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.native_changed == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.blood/toolchains/v0.0.30
+            ~/.cache/blood/v1/pkgs
+          key: blood-v0.0.30-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/package.lock') }}
+          restore-keys: |
+            blood-v0.0.30-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install Blood 0.0.30
+        shell: bash
+        run: .github/scripts/install-blood.sh
+      - name: Test Blood workspace on linux-x64
+        shell: bash
+        run: |
+          cd native
+          blood --version
+          blood check
+          blood test
+          blood lint
+      - name: Build and verify linux-x64 binary
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/mono-linux-x64"
+          start_sec=$(date +%s)
+          (cd native && BLOOD_CPU=generic blood build --release --opt 3 mono_cli.main -o "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64")
+          end_sec=$(date +%s)
+          chmod 0755 "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64"
+          echo "Build time (linux-x64): $((end_sec - start_sec))s"
+          ls -lh "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64"
+          wc -c "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64"
+          file_x64="$(file "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64")"
+          echo "$file_x64"
+          printf '%s\n' "$file_x64" | grep -q 'ELF 64-bit.*x86-64'
+          ldd "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64"
+          expected_ver="$(tr -d '\r\n' < VERSION)"
+          actual_ver="$("$RUNNER_TEMP/mono-linux-x64/mono-linux-x64" --version)"
+          echo "Smoke --version: $actual_ver"
+          test "$actual_ver" = "mono $expected_ver"
+          "$RUNNER_TEMP/mono-linux-x64/mono-linux-x64" validate-plugin
 
   part:
     name: verify ${{ matrix.machine }}/24
-    needs: [scope]
-    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs-only') }}
+    needs: [scope, build-mono]
+    if: ${{ always() && !cancelled() && needs.build-mono.result == 'success' && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.scope != 'docs-only') }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     strategy:
@@ -111,6 +306,10 @@ jobs:
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mono-linux-arm64
+          path: ${{ runner.temp }}/mono-bin
       - name: Use the verified Node 22 installation
         id: node
         shell: bash
@@ -133,6 +332,7 @@ jobs:
           IS_PR: ${{ github.event_name == 'pull_request' && '1' || '' }}
         shell: bash
         run: |
+          chmod +x "$RUNNER_TEMP/mono-bin/mono"
           if [[ "$IS_PR" == "1" ]] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
             git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
           fi
@@ -146,6 +346,7 @@ jobs:
             git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags --unshallow origin "$GITHUB_REF"
           fi
       - env:
+          MONO_BIN: ${{ runner.temp }}/mono-bin/mono
           MONO_REQUIRE_HOST_SANDBOX: "1"
           MATRIX_MACHINE: ${{ matrix.machine }}
         shell: bash
@@ -166,7 +367,7 @@ jobs:
   # planned check for this exact commit.
   validate:
     name: validate
-    needs: [scope]
+    needs: [scope, build-mono]
     if: ${{ always() }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
@@ -198,6 +399,16 @@ jobs:
               exit 1
             fi
           fi
+      - name: Require build-mono success
+        if: ${{ always() && !cancelled() }}
+        env:
+          BUILD_MONO_RESULT: ${{ needs.build-mono.result }}
+        shell: bash
+        run: |
+          if [[ "$BUILD_MONO_RESULT" != "success" ]]; then
+            echo "build-mono job did not succeed (result=$BUILD_MONO_RESULT); cannot pass validate." >&2
+            exit 1
+          fi
       - name: Start checking the runner's Node cache
         id: probe
         shell: bash
@@ -217,6 +428,11 @@ jobs:
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.scope == 'docs-only' }}
+        with:
+          name: mono-linux-arm64
+          path: ${{ runner.temp }}/mono-bin
       - name: Use the verified Node 22 installation
         id: node
         shell: bash
@@ -235,9 +451,11 @@ jobs:
       - name: Run docs-only checks and require green plan on this commit
         if: ${{ github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.scope == 'docs-only' }}
         env:
+          MONO_BIN: ${{ runner.temp }}/mono-bin/mono
           MONO_REQUIRE_HOST_SANDBOX: "1"
         shell: bash
         run: |
+          chmod +x "$RUNNER_TEMP/mono-bin/mono"
           if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
             git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
           fi

@@ -31,8 +31,11 @@ fi
 `;
   fs.writeFileSync(path.join(bin, "node"), `#!/bin/sh\n${failing ? `case "$*" in *${failing}*) echo "fixture failure" >&2; exit 1;; esac\n` : ""}${shardReport}exit 0\n`, { mode: 0o700 });
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "$1" = rev-parse ]; then echo ${sha}; fi\nexit 0\n`, { mode: 0o700 });
-  const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, TMPDIR: scratch, MONO_VERIFY_JOBS: "2" };
+  const monoStub = path.join(bin, "mono-stub");
+  fs.writeFileSync(monoStub, `#!/bin/sh\n${failing ? `case "$*" in *${failing}*) echo "fixture failure" >&2; exit 1;; esac\n` : ""}exit 0\n`, { mode: 0o700 });
+  const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, TMPDIR: scratch, MONO_VERIFY_JOBS: "2", MONO_BIN: monoStub };
   delete env.GITHUB_BASE_REF;
+  delete env.CI;
   const run = (...args) => spawnSync(process.execPath, [verify, ...args], { cwd: scratch, env, encoding: "utf8" });
   return { scratch, env, run };
 }
@@ -107,7 +110,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
   }
-  for (const id of ["code-review-real", "skills-continuation", "model-routes", "orphan-guard", "decision-storage"]) {
+  for (const id of ["code-review-real", "skills-continuation", "model-routes", "orphan-guard", "decision-storage", "validate-plugin"]) {
     assert.ok(ci.units.some((unit) => unit.id === id), `expected ${id} in plan`);
   }
   assert.equal(ci.units.some((unit) => unit.id === "other-tests"), false, "every repo script test is assigned explicitly or to workbench");
@@ -230,23 +233,128 @@ test("the final job waits for every part and stops on the first red, cancelled, 
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2).state, "failed");
 });
 
-test("validate.yml keeps scope fail-closed: failed/cancelled scope never yields green or skipped validate, and parts use explicit --scope", () => {
+test("validate.yml keeps scope and build-mono fail-closed, parts use explicit --scope and MONO_BIN, and release.yml builds all 4 platforms", () => {
   const workflow = fs.readFileSync(fileURLToPath(new URL("../.github/workflows/validate.yml", import.meta.url)), "utf8");
+  const buildSection = workflow.slice(workflow.indexOf("\n  build-mono:\n"), workflow.indexOf("\n  part:\n"));
   const partSection = workflow.slice(workflow.indexOf("\n  part:\n"), workflow.indexOf("\n  validate:\n"));
   const validateSection = workflow.slice(workflow.indexOf("\n  validate:\n"));
-  assert.match(partSection, /needs:\s*\[scope\]/);
+  assert.match(buildSection, /name:\s*build-mono\b/);
+  assert.match(buildSection, /name:\s*build-mono-macos\b/);
+  assert.match(buildSection, /name:\s*build-mono-linux-x64\b/);
+  assert.doesNotMatch(buildSection, /^\s*name:\s*verify\s/m, "build jobs must never use the 'verify ' prefix tracked by ci-wait-parts.mjs");
+  assert.match(buildSection, /BLOOD_CPU=generic blood build --release --opt 3/);
+  assert.match(buildSection, /--target x86_64-apple-darwin/);
+  assert.match(partSection, /needs:\s*\[scope,\s*build-mono\]/);
+  assert.match(partSection, /needs\.build-mono\.result == 'success'/);
   assert.match(partSection, /needs\.scope\.result != 'success' \|\| needs\.scope\.outputs\.scope != 'docs-only'/);
+  assert.match(partSection, /MONO_BIN:/);
   assert.match(partSection, /--scope full/);
   assert.doesNotMatch(partSection, /--pr-scope/, "part runners must not re-decide PR scope");
+  assert.match(validateSection, /needs:\s*\[scope,\s*build-mono\]/);
   assert.match(validateSection, /if:\s*\$\{\{\s*always\(\)\s*\}\}/, "validate must use always() without !cancelled() so cancellation fails instead of skipping");
   assert.match(validateSection, /if:\s*\$\{\{\s*cancelled\(\)\s*\}\}/, "validate must fail explicitly when the run is cancelled");
   assert.doesNotMatch(workflow, /^(?!\s*if:).*\$\{\{[^}]*\b(?:cancelled|always|success|failure)\(\)/m, "GitHub status functions are only valid inside if: expressions");
   assert.match(validateSection, /SCOPE_RESULT:\s*\$\{\{\s*needs\.scope\.result\s*\}\}/);
   assert.match(validateSection, /SCOPE_VALUE:\s*\$\{\{\s*needs\.scope\.outputs\.scope\s*\}\}/);
+  assert.match(validateSection, /BUILD_MONO_RESULT:\s*\$\{\{\s*needs\.build-mono\.result\s*\}\}/);
+  assert.match(validateSection, /MONO_BIN:/);
   assert.match(validateSection, /--require-scope/);
   assert.match(validateSection, /--scope docs-only/);
   assert.match(validateSection, /--scope full/);
   assert.doesNotMatch(validateSection, /--pr-scope/, "validate must consume the single scope decision via --scope");
+
+  const installScript = fileURLToPath(new URL("../.github/scripts/install-blood.sh", import.meta.url));
+  assert.equal(fs.statSync(installScript).mode & 0o111, 0o111);
+  assert.equal(spawnSync("/bin/sh", ["-n", installScript], { timeout: 5000 }).status, 0);
+  const installSrc = fs.readFileSync(installScript, "utf8");
+  for (const sha of [
+    "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed",
+    "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab",
+    "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387",
+  ]) {
+    assert.ok(installSrc.includes(sha), `install-blood.sh must pin SHA-256 ${sha}`);
+  }
+
+  const releaseWorkflow = fs.readFileSync(fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)), "utf8");
+  assert.match(releaseWorkflow, /\n  build-binaries:\n/);
+  assert.match(releaseWorkflow, /needs:\s*\[build-binaries\]/);
+  for (const token of [
+    "macos-15",
+    "ubuntu-24.04",
+    "ubuntu-24.04-arm",
+    "BLOOD_CPU=generic blood build --release --opt 3",
+    "mono-${ver}-macos-arm64",
+    "mono-${ver}-macos-x64",
+    "mono-${ver}-linux-x64",
+    "mono-${ver}-linux-arm64",
+    "SHA256SUMS.txt",
+    "gh release upload",
+    "--clobber",
+  ]) {
+    assert.ok(releaseWorkflow.includes(token), `release.yml must include ${token}`);
+  }
+});
+
+test("MONO-1476: verify.mjs skips bin/mono steps explicitly without Blood locally (never passing), fails in CI, and warms once before parallel checks", (t) => {
+  const { scratch, env } = fixture(t);
+  const noBloodHome = path.join(scratch, "no-blood-home");
+  fs.mkdirSync(noBloodHome, { recursive: true });
+  const baseEnv = { ...env, HOME: noBloodHome };
+  delete baseEnv.MONO_BIN;
+  delete baseEnv.CI;
+  // Strip any directory containing a real blood binary from PATH.
+  baseEnv.PATH = baseEnv.PATH.split(path.delimiter).filter((dir) => {
+    try { return !fs.existsSync(path.join(dir, "blood")); } catch { return true; }
+  }).join(path.delimiter);
+
+  // 1. Local without Blood and without MONO_BIN: explicit SKIP, Verification incomplete, exit 1 (never Verification passed).
+  const localNoBlood = spawnSync(process.execPath, [verify, "--scope", "docs-only"], { cwd: scratch, env: baseEnv, encoding: "utf8" });
+  assert.equal(localNoBlood.status, 1, localNoBlood.stdout + localNoBlood.stderr);
+  assert.match(localNoBlood.stdout, /SKIP bin\/mono docs-check \(skipped: blood compiler not found and MONO_BIN is not set\)/);
+  assert.match(localNoBlood.stdout, /SKIP bin\/mono read-budget \(skipped: blood compiler not found and MONO_BIN is not set\)/);
+  assert.match(localNoBlood.stdout, /Verification incomplete:.*skipped because blood compiler is not installed/);
+  assert.doesNotMatch(localNoBlood.stdout, /Verification passed/);
+
+  // 2. CI without Blood and without MONO_BIN: explicit FAIL and failing report.
+  const ciReport = path.join(scratch, "ci-no-blood.json");
+  const ciNoBlood = spawnSync(process.execPath, [verify, "--machine", "1/1", "--report", ciReport, "--scope", "docs-only"], {
+    cwd: scratch,
+    env: { ...baseEnv, CI: "true" },
+    encoding: "utf8",
+  });
+  assert.equal(ciNoBlood.status, 1, ciNoBlood.stdout + ciNoBlood.stderr);
+  assert.match(ciNoBlood.stdout, /FAIL bin\/mono docs-check \(blood compiler not found and MONO_BIN is not set \(required in CI\)\)/);
+  assert.match(ciNoBlood.stdout, /FAIL bin\/mono read-budget \(blood compiler not found and MONO_BIN is not set \(required in CI\)\)/);
+  const parsedReport = JSON.parse(fs.readFileSync(ciReport, "utf8"));
+  assert.equal(parsedReport.units.find((u) => u.id === "docs-check").ok, false);
+  assert.equal(parsedReport.units.find((u) => u.id === "read-budget").ok, false);
+
+  // 3. Local with Blood available and MONO_BIN unset: pre-warms bin/mono ONCE before parallel workers start.
+  const fakeBloodDir = path.join(scratch, "fake-blood-bin");
+  const xdgCache = path.join(scratch, "warm-xdg");
+  const buildLog = path.join(scratch, "warm-blood.log");
+  fs.mkdirSync(fakeBloodDir, { recursive: true });
+  fs.mkdirSync(xdgCache, { recursive: true });
+  fs.writeFileSync(path.join(fakeBloodDir, "blood"), `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+printf 'build\\n' >> ${JSON.stringify(buildLog)}
+printf '#!/bin/sh\\nexit 0\\n' > "$out"
+chmod 0755 "$out"
+`, { mode: 0o755 });
+  const warmEnv = {
+    ...baseEnv,
+    PATH: `${fakeBloodDir}${path.delimiter}${baseEnv.PATH}`,
+    XDG_CACHE_HOME: xdgCache,
+    MONO_VERIFY_JOBS: "4",
+  };
+  const warmRun = spawnSync(process.execPath, [verify, "--scope", "docs-only"], { cwd: scratch, env: warmEnv, encoding: "utf8" });
+  assert.equal(warmRun.status, 0, warmRun.stdout + warmRun.stderr);
+  assert.match(warmRun.stdout, /PASS bin\/mono docs-check/);
+  assert.match(warmRun.stdout, /PASS bin\/mono read-budget/);
+  const buildCount = fs.readFileSync(buildLog, "utf8").trim().split("\n").filter(Boolean).length;
+  assert.equal(buildCount, 1, `expected single pre-warm blood build before parallel steps, got ${buildCount}`);
 });
 
 test("the final job polls faster near completion within the original request budget", () => {
@@ -562,10 +670,13 @@ esac
 exit 0
 `, { mode: 0o700 });
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "$1" = rev-parse ]; then echo ${SHA}; fi\nexit 0\n`, { mode: 0o700 });
+  const monoStub = path.join(bin, "mono-stub");
+  fs.writeFileSync(monoStub, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   const env = {
     ...process.env,
     PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     TMPDIR: scratch,
+    MONO_BIN: monoStub,
     MONO_VERIFY_JOBS: "1",
     MONO_VERIFY_SLOW_SEC: "0.3",
   };

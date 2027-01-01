@@ -535,3 +535,37 @@ chmod 0755 "$out"
   assert.equal(res.status, 0, res.stderr);
   assert.equal(res.stdout, "rel-blood:ok\n");
 });
+
+test("reusable build slot preserves unchanged files, prunes deleted files, and exports MONO_VERSION", async (t) => {
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+pwd -P >> "$HOME/pwds.log"
+extra_present=0
+[ -f mono_cli/extra.blood ] && extra_present=1
+printf '#!/bin/sh\\nprintf "extra=%s version=%%s\\\\n" "$MONO_VERSION"\\n' "$extra_present" > "$out"
+chmod 0755 "$out"
+`;
+  const fx = createEnv(t, { version: "1.9.3", withNative: true, overrides: { blood: bloodStub } });
+  const extraFile = path.join(fx.packDir, "native", "mono_cli", "extra.blood");
+  fs.writeFileSync(extraFile, "// temp\n");
+
+  const r1 = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(r1.stdout, "extra=1 version=1.9.3\n");
+
+  // Delete extra.blood and edit main.blood -> slot-0 is reused and extra.blood is removed from snapshot.
+  fs.unlinkSync(extraFile);
+  fs.writeFileSync(path.join(fx.packDir, "native", "mono_cli", "main.blood"), "fn main() { /* v2 */ }\n");
+  const r2 = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(r2.stdout, "extra=0 version=1.9.3\n");
+
+  const pwds = fs.readFileSync(path.join(fx.homeDir, "pwds.log"), "utf8").trim().split("\n");
+  assert.equal(pwds.length, 2);
+  assert.equal(pwds[0], pwds[1], "sequential rebuilds must reuse the same build slot path");
+  assert.match(pwds[0], /dev-work\/slot-0\/src$/);
+  const devWork = path.join(fx.xdgCache, "mono", "dev-work");
+  assert.equal(fs.readdirSync(devWork).some((n) => n.endsWith(".busy")), false, "slot claim must be released after build");
+});
