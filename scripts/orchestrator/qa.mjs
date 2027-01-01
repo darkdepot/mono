@@ -103,7 +103,10 @@ function highestRisk(root, issue, risks) {
   const requested = parseRisk(risks?.[issue], `risks[${issue}]`);
   const { risk } = recordedRisk(root, issue), dir = path.join(root, 'dispatch');
   const attempts = fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => name.startsWith(`${issue}-a`)) : [];
-  const recorded = attempts.some(name => { try { return readJson(path.join(dir, name, 'pins.json')).risk === 'risky'; } catch { return false; } }) ? 'risky' : risk;
+  let recorded = risk;
+  for (const name of attempts) {
+    try { recorded = stricterRisk(recorded, readJson(path.join(dir, name, 'pins.json')).risk); } catch {}
+  }
   return stricterRisk(requested, recorded);
 }
 
@@ -155,10 +158,12 @@ const directItemsDigest = (items, files) => digest(files === undefined ? items :
 export function recordDirectScreenItems({ root, issue, head, items, design: designPath }) {
   if (!SHA40_RE.test(head ?? '')) throw new Error('screen check: head must be a full commit SHA');
   const dir = ensureDirectDir(root, issue, 'screen-check');
+  const resolvedRoot = path.resolve(root);
   const raw = readJson(items);
   const list = validDirectScreenItems(Array.isArray(raw) ? raw : raw?.items);
   let files = raw?.files;
-  const design = designPath ? readScreenDesign(path.resolve(designPath), issue) : null;
+  const resolvedDesign = designPath ? path.resolve(designPath) : null;
+  const design = resolvedDesign ? readScreenDesign(resolvedDesign, issue) : null;
   if (design) {
     files = selectedScreenFiles(design, files, { explicit: true });
     if (list.some(item => item.image !== undefined && !files.includes(item.image)))
@@ -169,33 +174,86 @@ export function recordDirectScreenItems({ root, issue, head, items, design: desi
   if (!recheck.every(id => ids.has(id))) throw new Error('screen check: recheck must name items of the list');
   const file = path.join(dir, `${head}.items.json`);
   if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`screen check: symlink in path: ${file}`);
-  if (fs.existsSync(path.join(dir, `${head}.json`))) throw new Error('screen check: this head already has a result; its list is fixed');
-  atomicJson(file, {
-    head, issue, items: list, ...(files ? { files } : {}), digest: directItemsDigest(list, files),
-    recheck: [...new Set(recheck)], savedAt: new Date().toISOString(),
+  return withTaskMutex(resolvedRoot, issue, () => {
+    if (fs.existsSync(path.join(dir, `${head}.json`))) throw new Error('screen check: this head already has a result; its list is fixed');
+    atomicJson(file, {
+      head, issue, items: list, ...(files ? { files } : {}),
+      ...(design ? { design: { manifest: resolvedDesign, recordId: design.recordId, images: design.images } } : {}),
+      digest: directItemsDigest(list, files),
+      recheck: [...new Set(recheck)], savedAt: new Date().toISOString(),
+    });
+    return file;
   });
-  return file;
 }
 
-export function recordDirectScreenCheck({ root, issue, head, outcome, findings, report, design: designPath }) {
+function resolveSavedScreenDesign(list, designPath, issue) {
+  const saved = list?.design;
+  const resolvedArg = designPath ? path.resolve(designPath) : null;
+  if (!saved) {
+    if (resolvedArg) throw new Error('screen check: screen-items was saved without --design; save screen-items with --design first');
+    return null;
+  }
+  if (!nonEmpty(saved.manifest) || !path.isAbsolute(saved.manifest)) {
+    throw new Error('screen check: saved design binding is missing a valid manifest path');
+  }
+  const savedManifest = path.resolve(saved.manifest);
+  if (resolvedArg && resolvedArg !== savedManifest) {
+    throw new Error('screen check: --design differs from the design saved with screen-items');
+  }
+  const design = readScreenDesign(savedManifest, issue);
+  if (saved.recordId !== undefined && design.recordId !== saved.recordId
+      || saved.images !== undefined && canonical(design.images) !== canonical(saved.images)) {
+    throw new Error('screen check: saved design manifest changed since screen-items');
+  }
+  return design;
+}
+
+export function recordDirectScreenCheck({ root, issue, head, outcome, findings, report, design: designPath, replace, reason }) {
   if (!SHA40_RE.test(head ?? '')) throw new Error('screen check: head must be a full commit SHA');
   oneLine(report);
   const dir = ensureDirectDir(root, issue, 'screen-check');
   const resolvedRoot = path.resolve(root);
   const file = path.join(dir, `${head}.json`);
   if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`screen check: symlink in path: ${file}`);
-  const design = designPath ? readScreenDesign(path.resolve(designPath), issue) : null;
   if (findings === undefined) {
     if (!SCREEN_OUTCOMES.includes(outcome)) throw new Error(`screen check: outcome must be ${SCREEN_OUTCOMES.join(' or ')}`);
-    if (fs.existsSync(path.join(dir, `${head}.items.json`))) throw new Error('screen check: this head has a saved list of screen items; record the check with --findings');
-    if (design) throw new Error('screen check: approved design requires --findings with a screen comparison');
-    atomicJson(file, { head, issue, outcome, report, recordedAt: new Date().toISOString() });
-    return file;
+    if (designPath) throw new Error('screen check: approved design requires --findings with a screen comparison');
+    if (replace && !nonEmpty(reason)) throw new Error('screen check: --reason required for --replace');
+    return withTaskMutex(resolvedRoot, issue, () => {
+      if (fs.existsSync(path.join(dir, `${head}.items.json`))) throw new Error('screen check: this head has a saved list of screen items; record the check with --findings');
+      const prior = fs.existsSync(file) ? readJson(file) : null;
+      if (Boolean(prior) !== Boolean(replace)) throw new Error(prior
+        ? 'screen check: result already recorded; use --replace with a reason'
+        : 'screen check: no result on this head to replace');
+      const { history = [], ...previous } = prior ?? {};
+      atomicJson(file, {
+        head, issue, outcome, report,
+        ...(replace ? { reason: reason.trim() } : {}),
+        recordedAt: new Date().toISOString(),
+        ...(prior ? { history: [...history, previous] } : {}),
+      });
+      return file;
+    });
   }
-  const runWrite = () => {
-    const itemsPath = path.join(dir, `${head}.items.json`);
+  if (replace || reason !== undefined) throw new Error('screen check: --replace and --reason apply only with --outcome');
+  const itemsPath = path.join(dir, `${head}.items.json`);
+  let lockIssues = [issue];
+  try {
+    const preList = fs.existsSync(itemsPath) ? readJson(itemsPath) : null;
+    const preManifest = preList?.design?.manifest ?? (designPath ? path.resolve(designPath) : null);
+    if (preManifest) {
+      const preDesign = readScreenDesign(path.resolve(preManifest), issue);
+      lockIssues = [...new Set([issue, ...screenRemarkIssues(preDesign)])];
+    }
+  } catch { /* validated inside mutex */ }
+  const runWrite = heldLocks => {
     if (!fs.existsSync(itemsPath)) throw new Error('screen check: no saved list of screen items for this head; save it with screen-items, or use --outcome');
     const list = readJson(itemsPath);
+    const design = resolveSavedScreenDesign(list, designPath, issue);
+    if (design) {
+      const needed = [...new Set([issue, ...screenRemarkIssues(design)])];
+      if (needed.some(key => !heldLocks.includes(key))) return { retryLocks: needed };
+    }
     const byId = new Map(list.items.map(item => [item.id, item]));
     const parsedFindings = readJson(findings);
     const entries = Array.isArray(parsedFindings) ? parsedFindings : parsedFindings?.items;
@@ -283,7 +341,11 @@ export function recordDirectScreenCheck({ root, issue, head, outcome, findings, 
       } : {}),
     };
   };
-  return design ? withTaskMutexes(resolvedRoot, screenRemarkIssues(design), runWrite) : runWrite();
+  let result = withTaskMutexes(resolvedRoot, lockIssues, () => runWrite(lockIssues));
+  if (result?.retryLocks) {
+    result = withTaskMutexes(resolvedRoot, result.retryLocks, () => runWrite(result.retryLocks));
+  }
+  return result;
 }
 
 function launchPins(pins) {
@@ -435,14 +497,14 @@ function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
 export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
     const [command, ...argv] = argvInput;
-    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, ['live-run', 'open', 'launch-claude', 'launch-gpt', 'publish'].includes(command) ? ['replace'] : command === 'prepare' ? ['release'] : []);
+    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, ['live-run', 'screen-check', 'open', 'launch-claude', 'launch-gpt', 'publish'].includes(command) ? ['replace'] : command === 'prepare' ? ['release'] : []);
     const budget = processBudget();
     // release-scope only reads git and the host's own records.
     const workbench = command !== 'release-scope' && (wbName(args.name) || Boolean(args.session) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench');
     const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command, budget) : undefined;
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> (--ship-report <file> | --pr <N> [--repo <owner/name>]) [--risk tiny|standard|deep|risky] [--release]] | digest --config <file>' +
       ' | release-scope --root <root> --repo <checkout> --from <previous release tag|SHA> --to <release SHA> [--risks <json|file>]' +
-      ' | screen-check (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY> [--design <file>]) --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
+      ' | screen-check (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY> [--design <file>]) --head <SHA> (--outcome passed|mismatches [--replace --reason <text>] | --findings <file>) --report <link>' +
       ' | live-run (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY>) --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
       ' | screen-items (--pins <dispatch/KEY-aN/pins.json> | --root <root> --issue <KEY> [--design <file>]) --head <SHA> --items <file>' +
       ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma|page]' +
@@ -480,12 +542,12 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       const risks = parseJsonObjectFlag(args.risks, '--risks');
       console.log(JSON.stringify(releaseScope({ ...args, root: path.resolve(args.root), ...(risks ? { risks } : {}) }), null, 2));
     } else if (command === 'screen-check') {
-      allowedFlags(args, ['pins', 'root', 'issue', 'design', 'head', 'outcome', 'findings', 'report']);
+      allowedFlags(args, ['pins', 'root', 'issue', 'design', 'head', 'outcome', 'findings', 'report', 'replace', 'reason']);
       for (const key of ['head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if ((args.outcome === undefined) === (args.findings === undefined)) throw new Error(`${usage}\nexactly one of --outcome and --findings`);
       let recorded;
       if (args.pins) {
-        if (args.root || args.issue || args.design) throw new Error(`${usage}\nuse either --pins or --root --issue, not both`);
+        if (args.root || args.issue || args.design || args.replace || args.reason !== undefined) throw new Error(`${usage}\nuse either --pins or --root --issue, not both`);
         recorded = recordScreenCheck(args);
       } else {
         if (!args.root || !args.issue) throw new Error(`${usage}\nmissing --pins or --root --issue`);

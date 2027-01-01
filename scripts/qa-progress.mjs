@@ -445,12 +445,13 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
     const recipeSource = expected.recipeSource === "file" ? "file" : qaRecipeSource(config);
     const callerShip = ship !== undefined ? ship : shipCertificate !== undefined ? { issue, head, certificate: shipCertificate } : null;
     const hasShip = hasShipEvidence(callerShip);
+    const savedShip = hasShipEvidence(expected);
     validated = validateQaCertificate(reportBytes === undefined ? reportWithQaCaptures(value, reportFile) : value, { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource }, {
       taskDir: path.join(root, "qa", issue),
       acceptedScreenRemarks: accepted,
       ship: callerShip,
-      requireShip: true,
-      earlyShip: !hasShip && qaEarlyStart(config),
+      requireShip: hasShip || !savedShip,
+      earlyShip: !hasShip && !savedShip && qaEarlyStart(config),
     });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
   // Every result the pass recorded is the one its certificate states.

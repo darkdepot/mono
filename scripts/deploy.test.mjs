@@ -6613,10 +6613,14 @@ test('MONO-1480: deploy merge uses risk from orchestrator request without worker
   assert.equal(risky.read().merged, false);
 
   qaGate(risky, 'MONO-423', H, { green: true });
+  // qaGate writes workers.json by default; remove it so the direct merge genuinely runs with no workers.json.
+  fs.rmSync(path.join(risky.root, 'workers.json'), { force: true });
+  assert.equal(fs.existsSync(path.join(risky.root, 'workers.json')), false);
   const merged = await risky.call('merge', { risk: 'risky' });
   assert.equal(merged.state, 'merged');
   assert.equal(merged.tester, undefined);
   await risky.call('prove');
+  assert.equal(fs.existsSync(path.join(risky.root, 'workers.json')), false);
   // Even if outcome omits risk, saved run.risk keeps the QA gate consistent.
   const out = await risky.call('outcome');
   assert.equal(out.state, 'closed');
@@ -6655,4 +6659,44 @@ test('MONO-1480: deploy merge uses risk from orchestrator request without worker
   const bad = fixture(t); enableQa(bad);
   await assert.rejects(bad.call('merge', { risk: 'medium' }), /risk must be/);
   assert.equal(bad.read().calls.length, 0);
+});
+
+test('MONO-1480 R1-2 & R1-3: elevated risk persists across blocked merge retries and corrupt workers.json does not crash direct merge', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+
+  // R1-2: existing unmerged run with risk:'tiny' elevated to 'risky' persists 'risky' before returning QA refusal;
+  // a 3rd merge without risk (or with 'tiny') still blocks and never downgrades saved risk.
+  const f = fixture(t); enableQa(f);
+  // First merge fails at gh pr merge after persisting the unmerged run with risk:'tiny'.
+  f.mutate(s => { s.mergeFail = true; });
+  await assert.rejects(f.call('merge', { risk: 'tiny' }));
+  assert.equal(f.savedRun().risk, 'tiny');
+
+  const elevated = await f.call('merge', { risk: 'risky' });
+  assert.equal(elevated.state, 'blocked');
+  assert.equal(elevated.qa, 'waiting');
+  assert.equal(f.savedRun().risk, 'risky');
+
+  const thirdNoRisk = await f.call('merge');
+  assert.equal(thirdNoRisk.state, 'blocked');
+  assert.equal(thirdNoRisk.qa, 'waiting');
+  assert.equal(f.read().merged, false);
+
+  const fourthLower = await f.call('merge', { risk: 'tiny' });
+  assert.equal(fourthLower.state, 'blocked');
+  assert.equal(f.savedRun().risk, 'risky');
+
+  // R1-3: direct task with passed QA merges and closes cleanly even when a corrupt workers.json sits on disk
+  // (including a pack target with landing configured).
+  const corrupt = fixture(t, [{ kind: 'pack' }]); enableQa(corrupt);
+  const cfg = JSON.parse(fs.readFileSync(corrupt.config, 'utf8'));
+  cfg.landing = { guard: false };
+  fs.writeFileSync(corrupt.config, JSON.stringify(cfg));
+  qaGate(corrupt, 'MONO-423', H, { green: true });
+  fs.writeFileSync(path.join(corrupt.root, 'workers.json'), '{ corrupt');
+  const mergedCorrupt = await corrupt.call('merge', { risk: 'risky' });
+  assert.equal(mergedCorrupt.state, 'merged');
+  const outCorrupt = await corrupt.call('outcome');
+  assert.equal(outCorrupt.state, 'closed');
+  assert.equal(outCorrupt.qa.state, 'passed');
 });

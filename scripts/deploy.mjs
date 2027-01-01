@@ -554,12 +554,27 @@ export async function runDeploy(command, request, clock = {}) {
       const certBinding = shipBinding({ issue: request.issue, head: bindingHead, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
       need(run.pr === certBinding.pr, `run belongs to another PR (#${run.pr}, ${request.certificate !== undefined ? 'Ship certificate' : 'Ship report'} is PR #${certBinding.pr})`);
     }
+    const readWorkerEntry = () => {
+      const registryFile = path.join(request.root, 'workers.json');
+      if (!fs.existsSync(registryFile)) return null;
+      let workers;
+      try { workers = readJson(registryFile); }
+      catch (error) {
+        if (request.workerAttempt !== undefined) throw error;
+        return null;
+      }
+      if (!workers || typeof workers !== 'object' || Array.isArray(workers)) return null;
+      return workers[request.issue] ?? null;
+    };
     const isPackRelease = () => {
       if (request.packRelease === true || run?.release === true) return true;
-      const registryFile = path.join(request.root, 'workers.json');
-      const worker = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+      const worker = readWorkerEntry();
       if (worker?.pins && (request.workerAttempt === undefined || worker.attempt === request.workerAttempt)) {
-        return effectivePins(worker).release === true;
+        try { return effectivePins(worker).release === true; }
+        catch (error) {
+          if (request.workerAttempt !== undefined) throw error;
+          return false;
+        }
       }
       return false;
     };
@@ -797,8 +812,7 @@ export async function runDeploy(command, request, clock = {}) {
           if (size) { run.size = size; run.sizeLine = formatSizeLine(size); persist(); }
         }
         if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
-          const registryFile = path.join(request.root, 'workers.json');
-          const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+          const entry = readWorkerEntry();
           if (entry?.attempt) cli(process.execPath, [path.join(scripts, 'orchestrator/landing-drain.mjs'), 'record', '--root', request.root, '--issue', request.issue, '--attempt', String(entry.attempt), '--pr', String(binding.pr), '--repo', request.repo, '--config', request.config]);
         }
         let corrected = null;
@@ -924,7 +938,12 @@ export async function runDeploy(command, request, clock = {}) {
           lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };
         return null;
       };
-      if (!pr.merged) { const refusal = qaRefusal(); if (refusal) return refusal; }
+      const elevateRunRisk = () => {
+        if (!run || run.closedAt) return;
+        const nextRisk = effectiveRisk();
+        if (nextRisk && run.risk !== nextRisk) { run.risk = nextRisk; persist(); }
+      };
+      if (!pr.merged) { elevateRunRisk(); const refusal = qaRefusal(); if (refusal) return refusal; }
       // MONO-529 (finding 10): a PR Deploy first sees already merged still gets the gate.json of its head (the lists of
       // that build for the polish task); nothing is refused, the merge already happened.
       // A gate.json left unfinished by such a backfill (waiting, failed: no host state or report yet) is read again.

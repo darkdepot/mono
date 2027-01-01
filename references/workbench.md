@@ -113,7 +113,7 @@ open --session "$session" --target "$target" --config <config> --family <claude|
 copy --launch-id <launch.id> --source <checkout продукта>
 progress step --launch-id <launch.id> --pass <progress.pass> --item <id> --result <исход> --evidence <файл,файл>
 publish --launch-id <launch.id> --part report --file <отчёт.json>
-progress settle --launch-id <launch.id> --config <config> [--ship-report <файл>]
+progress settle --launch-id <launch.id> --config <config> [--ship-report <файл>] # если pr уже указан в expected.json, --ship-report не нужен даже при qa.earlyStart: false
 publication-body --launch-id <launch.id> > <тело.md>
 confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <файл> --attachment-id <id> --downloaded-file <файл>
 ```

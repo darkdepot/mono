@@ -10,10 +10,10 @@
 
 ## Сверка экранов до ревью
 
-Для задачи с утверждённым макетом и рецептом QA (`screenCheck` не `false`) запусти `mono:qa` в `given-version` на проверяемом `HEAD` (на симуляторе сначала займи место):
+Для задачи с утверждённым макетом и рецептом QA (кроме `qa.screenCheck: false` и `hostVerification: true`) запусти `mono:qa` в `given-version` на проверяемом `HEAD` (для мобильного стенда прямой задачи займи место без номера попытки: `sim-seats.mjs hold --config <конфиг> --kind pinned --issue <KEY> --head <SHA> --expectations <digest> --repo <копия> --continuation auto`, либо `--kind stand --issue <KEY> --launch <id>` без списка ожиданий):
 
-1. Сохрани пункты: `qa.mjs screen-items --root <DIR> --issue <KEY> --head <SHA> --items <file> [--design <design.json>]` (для уже начатых фоновых попыток — `--pins <pins>`, результат в `consumed/KEY-aN/screen-check/<head>.json`).
-2. Запиши итог: `qa.mjs screen-check --root <DIR> --issue <KEY> --head <SHA> (--findings <file> | --outcome passed|mismatches) --report <link> [--design <design.json>]`.
+1. Сохрани пункты: `qa.mjs screen-items --root <DIR> --issue <KEY> --head <SHA> --items <file> [--design <design.json>]` (привязка `--design` сохраняется вместе со списком; для уже начатых фоновых попыток — `--pins <pins>`, результат в `consumed/KEY-aN/screen-check/<head>.json`).
+2. Запиши итог: `qa.mjs screen-check --root <DIR> --issue <KEY> --head <SHA> (--findings <file> | --outcome passed|mismatches [--replace --reason <текст>]) --report <link>` (сохранённый в `screen-items` макет подхватывается автоматически; повторный `--outcome` на том же `HEAD` требует `--replace --reason`).
 3. Расхождения (`holds`/`blocked`) оформи комментарием «Изменение задачи» и верни исполнителю; при `passed` комментарий не пишется.
 4. После двух неудачных кругов по одному экрану выбери исход (правка кода, обновление макета или допустимое отличие; при смене продукта или в проекте владельца спроси владельца). Принятие отличия или обновление макета запиши через `qa.mjs screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <URL>]`.
 
@@ -31,7 +31,7 @@
 
 Один раз перед выпуском проверь всё изменённое с прошлого выпуска и соседние сценарии (при наличии рецепта):
 
-1. **Состав**: `qa.mjs release-scope --root <root> --repo <копия> --from <прошлый тег> --to <SHA выпуска> [--risks <json|file>]` (рискованные и без записанного риска первыми). Свяжи задачи с задачей выпуска (`isRelatedTo`); видео лежит в ней.
+1. **Состав**: `qa.mjs release-scope --root <root> --repo <копия> --from <прошлый тег> --to <SHA выпуска> [--risks <json|file>]` (рискованные и без записанного риска первыми; карту `--risks` `{"KEY":"tiny|standard|deep|risky"}` собери из строки «Риск:» раздела «Ревью-гейт» задач выпуска). Свяжи задачи с задачей выпуска (`isRelatedTo`); видео лежит в ней.
 2. **Ожидания и проход**: 3–5 главных рисков, сквозной сценарий, «Готово, когда» и строки «QA пропустил» (`mode: given-version`, `purpose: release`, `scope: task`), первым пунктом готовность среды; затем обычный проход `mono:qa`.
 3. **Решение и отчёт**: ошибки чини/убирай и перепроверяй; непроверенное изменённое допроверяй; рискованное непроверенное выпускать нельзя. В отчёте — что работает/сломано/не проверено, время прохода и строка `Решение: выпускаем|проверяем дальше, потому что <причина>`. В задаче починки пропущенной ошибки: `QA пропустил: <что>, <почему>, <какой тест теперь ловит>`.
 
@@ -52,7 +52,7 @@
 
 ## Очередь на симулятор
 
-Мобильный стенд занимает место через `scripts/sim-seats.mjs hold ... --continuation auto` (веб и терминал без очереди). Запускай тестер только по `granted` (exit 0); в статусе печатай `sim-seats.mjs status` под «Очередь на симулятор:»; после завершения останови стенд и подтверди `sim-seats.mjs stopped --evidence ...`.
+Мобильный стенд занимает место через `scripts/sim-seats.mjs hold ... --continuation auto` (веб и терминал без очереди; для прямой проверки `given-version` без фоновой попытки используй `--kind pinned --issue <KEY> --head <SHA> --expectations <digest> --repo <копия>` или `--kind stand --issue <KEY> --launch <id>`). Запускай тестер только по `granted` (exit 0); в статусе печатай `sim-seats.mjs status` под «Очередь на симулятор:»; после завершения останови стенд и подтверди `sim-seats.mjs stopped --evidence ...`.
 
 ## Выкладка и закрытие
 
@@ -64,10 +64,10 @@
 
 ### Ожидания со сроком и события сторожа
 
-Открывай ожидания через `wait.mjs open agent` / `wait.mjs run` (сроки по `stallSec`, сон не засчитывается; проверяй PID + `procStart`; храни `lastSeq` в `ledger.md` и передавай `--since <seq>`). Фоновый сторож: `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono/orchestrator/<product> --config <конфиг>`. Формат событий:
+Открывай ожидания через `wait.mjs open agent <id> --root <root> --report <путь>` (укажи агенту финальную строку `<!-- mono:report-end -->`) или `wait.mjs run <kind> <id> --root <root> -- <команда>` (выход закрывает ожидание событием `wait-done`); сроки по `stallSec`, сон не засчитывается, проверяй PID + `procStart`, храни `lastSeq` в `ledger.md` и передавай `--since <seq>`. Фоновый сторож: `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono/orchestrator/<product> --config <конфиг>`. Формат событий:
 `<ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|halt|idle> <ISSUE-KEY|-> <detail>`
 
-- Реакции: `deadline`/`long-command` — проверь PID + `procStart` и свежесть лога, продли (`wait.mjs extend`) или восстанови; `wake`/`dead`/`failed`/`spawn-fail`/`completed-without-report` — продолжай `resume.mjs`, при `parked` (лимит/перегрузка) переходи на запасную модель (`dispatch.md`); `linear-sync` — `linear-sync.mjs pending`, примени в Linear и `ack`; `late-remark` — заведи задачу и `late-pr-remarks.mjs ack`; `green` — проверь Ship и иди к QA/выкладке; пустые пробуждения не пиши. Дрейф объёма уводи через `scope-drift-needs-handoff` в `mono:handoff`.
+- Реакции: `deadline`/`long-command` — проверь PID + `procStart` и свежесть лога, продли (`wait.mjs extend`) или восстанови; `wait-done` — проверь код выхода и отчёт (при обрыве опроса CI сверь GitHub); `wake`/`dead`/`failed`/`spawn-fail`/`completed-without-report` — продолжай `resume.mjs` (ответ `waiting: true` значит, что исполнитель не запущен — повтори в `retryAt`), при `parked` (лимит/перегрузка) переходи на запасную модель (`dispatch.md`); `linear-sync` — `linear-sync.mjs pending`, примени в Linear и `ack`; `late-remark` — заведи задачу и `late-pr-remarks.mjs ack`; `green` — проверь Ship и иди к QA/выкладке; пустые пробуждения не пиши. Дрейф объёма уводи через `scope-drift-needs-handoff` в `mono:handoff`.
 
 ### Барьеры записей и коллектор
 
