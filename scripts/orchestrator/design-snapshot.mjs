@@ -49,8 +49,40 @@ export function section(text, title, required = false) {
   return lines.slice(matches[0].start + 1, matches[0].end).join('\n').trim();
 }
 
+function agentFold(text) {
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  let fence = null;
+  let inside = false;
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw);
+    if (fence) {
+      if (delimiter && delimiter[1][0] === fence.character && delimiter[1].length >= fence.length && /^[ \t]*$/.test(delimiter[2])) {
+        fence = null;
+      }
+      continue;
+    }
+    if (delimiter && (delimiter[1][0] === '~' || !delimiter[2].includes('`'))) {
+      fence = { character: delimiter[1][0], length: delimiter[1].length };
+      continue;
+    }
+    if (!inside) {
+      if (/^>>>\s*\*\*(?:Для агента|For the agent)\*\*/u.test(trimmed)) inside = true;
+      continue;
+    }
+    if (trimmed === '>>>') { inside = false; continue; }
+    out.push(raw);
+  }
+  return out.join('\n').trim();
+}
+
+function designSurface(body) {
+  return [section(body, 'Прочитать сначала'), agentFold(body)].filter(Boolean).join('\n');
+}
+
 export function copyDesignSnapshot(source, target, issue, body, config, projectId) {
-  const readFirst = section(body, 'Прочитать сначала');
+  const readFirst = designSurface(body);
   const manifest = path.join(source, 'design.json');
   if (!fs.existsSync(manifest)) {
     if (readFirst.includes('Дизайн: запись mono-design ')) throw new Error('UI task design snapshot is missing');
@@ -99,7 +131,7 @@ export function prepareDirectDesignSnapshot({ root, issue, config, issueFile, du
   if (projectId == null && !polishOf) throw new Error('design-snapshot: --project-id or --polish-of required');
   const resolvedRoot = path.resolve(root);
   const body = fs.readFileSync(path.resolve(issueFile), 'utf8');
-  const readFirst = section(body, 'Прочитать сначала');
+  const readFirst = designSurface(body);
   const designLine = readFirst.split('\n').find(row => row.includes('Дизайн: запись mono-design ')) ?? '';
   const recordId = /Дизайн: запись mono-design ([^,\s]+),/.exec(designLine)?.[1] ?? '';
   const images = /\b([a-f0-9]{64})\b/.exec(designLine)?.[1] ?? '';
