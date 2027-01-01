@@ -713,9 +713,7 @@ function qaFixture(t) {
   saveState();
   const prepare = () => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',
     '--root', f.root, '--config', f.config, '--issue', f.issue, '--head', f.head, '--ship-report', f.reportFile], { env: f.env, encoding: 'utf8' });
-  const qaStatus = () => spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
-    '--root', f.root, '--config', f.config, '--report', f.reportFile], { env: f.env, encoding: 'utf8' });
-  return { ...f, dir, expected, certificate, current, save, saveState, prepare, qaStatus };
+  return { ...f, dir, expected, certificate, current, save, saveState, prepare };
 }
 
 for (const scenario of ['missing', 'foreign-head', 'foreign-issue', 'failed', 'unverified', 'given-version', 'file-recipe', 'short-without-reason']) {
@@ -734,8 +732,6 @@ for (const scenario of ['missing', 'foreign-head', 'foreign-issue', 'failed', 'u
     }
     const r = f.prepare(); assert.notEqual(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout + r.stderr, /QA|qa/);
     assertRecordRefused(f, [], /QA|qa/, '901');
-    const status = f.qaStatus(); assert.notEqual(status.status, 0, status.stdout + status.stderr);
-    assert.match(status.stdout, /waiting|failed/);
     atomicJson(f.pending, [f.record]);
     const shared = state.attemptState(f.root, f.entry);
     assert.equal(shared.state, 'active'); assert.match(shared.reason, /QA|qa/);
@@ -916,8 +912,6 @@ test('QA connected standalone preparation uses read-back ship and still requires
   atomicJson(recovered, { issue: f.issue, head: f.head, certificate: f.report.certificate });
   const run = head => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',
     '--root', f.root, '--config', f.config, '--issue', f.issue, '--head', head, '--ship-report', recovered], { env: f.env, encoding: 'utf8' });
-  const status = () => spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
-    '--root', f.root, '--config', f.config, '--report', recovered], { env: f.env, encoding: 'utf8' });
   // The launch pins keep the risk after the registry entry is gone; with neither, preparation proceeds with a line.
   assert.notEqual(run(f.head).status, 0, 'connected risky task cannot skip missing QA');
   fs.unlinkSync(f.entry.pins.file);
@@ -927,19 +921,12 @@ test('QA connected standalone preparation uses read-back ship and still requires
   // With host-recorded risky class, standalone read-back ship still requires QA without confirmFile.
   atomicJson(path.join(f.root, 'workers.json'), { [f.issue]: { issue: f.issue, risk: 'risky' } });
   assert.notEqual(run(f.head).status, 0, 'connected risky task cannot skip missing QA');
-  const waiting = status(); assert.match(waiting.stdout, /waiting/, waiting.stderr);
-  assert.equal(JSON.parse(waiting.stdout).state, 'waiting');
   f.save();
   const good = run(f.head); assert.equal(good.status, 0, good.stdout + good.stderr);
-  assert.deepEqual(JSON.parse(status().stdout), JSON.parse(good.stdout), 'one standalone record gives identical QA status');
+  assert.equal(JSON.parse(good.stdout).state, 'passed');
   f.certificate.head = 'f'.repeat(40); f.save();
-  assert.equal(JSON.parse(status().stdout).state, 'failed');
   assert.notEqual(run(f.head).status, 0);
   assert.notEqual(run('f'.repeat(40)).status, 0, 'read-back certificate is still bound to live head');
-  atomicJson(recovered, { issue: f.issue, head: f.head, certificate: f.report.certificate, stage: 'mono-deliver' });
-  const malformedWorker = status();
-  assert.notEqual(malformedWorker.status, 0);
-  assert.match(malformedWorker.stderr, /invalid phase identity/, 'worker-shaped records still require the full worker contract');
 });
 
 test('QA preparation names a missing config without raw ENOENT', t => {

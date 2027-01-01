@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { helperTiming } from './timing.mjs';
-import { deliveryTiming } from './orchestrator/command-state.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -833,9 +832,8 @@ export function codexArguments(route, resume) {
 }
 
 function launchTiming(options, budget) {
-  const { 'work-started': start, 'delivery-root': root, 'delivery-issue': issue } = options;
-  const delivery = root && issue ? deliveryTiming(root, issue) : undefined;
-  return helperTiming({ start, delivery, ...budget, round: Number(options.round), limit: Number(options['round-limit']) }) + '\n\n';
+  const { 'work-started': start } = options;
+  return helperTiming({ start, ...budget, round: Number(options.round), limit: Number(options['round-limit']) }) + '\n\n';
 }
 
 const UNCONFIRMED = 'не подтверждено';

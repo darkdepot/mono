@@ -8,7 +8,7 @@ import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs
 import { deliveryConfig, readJson } from "./runtime.mjs";
 import { productCatalogsFile, readProductCatalogs } from "./decision-storage.mjs";
 import { settingsCheck } from "./settings-check.mjs";
-import { openHostRun } from "./review-rounds.mjs";
+import { openHostRun } from "./host-verification.mjs";
 import { installAntigravity, installPack } from "./pack-install.mjs";
 import { usableHostVerificationSandbox } from "./test-fixtures/host-verification-sandbox.mjs";
 import {

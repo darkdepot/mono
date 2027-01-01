@@ -35,7 +35,6 @@ import {
   writeLinearSyncState,
 } from "./linear-sync.mjs";
 import * as speedReportModule from "./speed-report.mjs";
-import { autoMergePr, tryAutoMergeAttempt } from "./orchestrator/auto-merge.mjs";
 import { hasOpenReleaseDeploy, syncPackReleaseToLinear } from "./pack-release.mjs";
 import { runDeploy } from "./deploy.mjs";
 import { REVIEW_PRODUCER, atomicJson, digest, verificationEnvironment } from "./runtime.mjs";
@@ -436,103 +435,7 @@ test("Round 2 #6: corrupted JSON and invalid field types are skipped with warnin
 
 // ---- 8. Round 2 #4: single merge = single record + --preflight root + inline fallback -----
 
-test("Round 2 #4: tryAutoMergeAttempt delegates issue-merged to runDeploy without duplicating, autoMergePr resolves root from --preflight, and unknown root prints inline", async (t) => {
-  const scratch = makeVerifyDir(t, "ls-preflight-");
-  const root = path.join(scratch, "orch-root");
-  const attemptDir = path.join(root, "dispatch", "ACME-88-a1");
-  fs.mkdirSync(attemptDir, { recursive: true });
-  fs.mkdirSync(outboxDir(root), { recursive: true });
-
-  const head = "e".repeat(40);
-  const mergeSha = "f".repeat(40);
-  const pinsFile = path.join(attemptDir, "pins.json");
-  atomicJson(pinsFile, { root, issue: "ACME-88", attempt: 1 });
-  const preflightFile = path.join(scratch, "preflight.json");
-  atomicJson(preflightFile, { issue: "ACME-88", head, pins: { file: pinsFile } });
-
-  // A. Direct PR merge via autoMergePr writes exactly 1 issue-merged record resolving root from --preflight.
-  const res = await autoMergePr({ repo: "acme/app", pr: 88, head, root: null, preflightFile, judgment: { head } }, {
-    verifyPreflight: async () => ({ receipt: { head } }),
-    readShipSnapshot: async () => ({
-      state: "OPEN", isDraft: false, viewer: "owner", head,
-      mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
-      reviews: [{ id: 1, state: "APPROVED", commit_id: head, submitted_at: NOW_ISO, user: { login: "owner" } }],
-      threads: [], botComments: [],
-      checks: [{ __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "SUCCESS", head }],
-    }),
-    gh: () => "",
-    ghJson: () => ({
-      merge_commit_sha: mergeSha,
-      html_url: "https://github.com/acme/app/pull/88",
-      head: { ref: "owner/ACME-88-feature" },
-      title: "ACME-88: Ship feature",
-    }),
-  });
-  assert.equal(res.merged, true);
-  const pending = readPendingOutbox(root);
-  assert.equal(pending.length, 1);
-  assert.match(pending[0].id, /^issue-merged--ACME-88--[a-f0-9]{8}$/);
-  assert.equal(pending[0].pr, 88);
-
-  // B. tryAutoMergeAttempt delegates merge to runDeploy: auto-merge itself must NOT write a second issue-merged record!
-  const amScratch = makeVerifyDir(t, "ls-am-single-");
-  const amHome = path.join(amScratch, "home");
-  const amRoot = path.join(amScratch, "root");
-  const amRepo = path.join(amScratch, "repo");
-  const amEvidence = path.join(amScratch, "evidence");
-  const cfgPath = path.join(amRepo, ".agents", "mono-workflow.config.json");
-  fs.mkdirSync(amHome, { recursive: true });
-  fs.mkdirSync(path.join(amRoot, "reports", "linear-outbox"), { recursive: true });
-  fs.mkdirSync(amEvidence, { recursive: true });
-  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
-  recordProductCatalog(amScratch, { home: amHome, env: {} });
-  atomicJson(cfgPath, { projectName: "Test", deploy: { targets: [{ kind: "pack" }] }, orchestration: { delivery: { autoMerge: true } }, qa: { beforeMerge: false } });
-  const issue = "ACME-89";
-  const amGitEnv = envWithoutLinearKey({ GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@example.com" });
-  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: amRepo, env: amGitEnv });
-  execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/app.git"], { cwd: amRepo, env: amGitEnv });
-  const identity = { packVersion: "0.80.0", sourceCommit: "1".repeat(40), surfaceRevision: 6 };
-  const spawnedIso = new Date(NOW_MS - 120_000).toISOString();
-  const codeIso = new Date(NOW_MS - 60_000).toISOString();
-  const shipIso = new Date(NOW_MS - 10_000).toISOString();
-  const passingReceipt = { producer: REVIEW_PRODUCER, head, base: "3".repeat(40), review: { outcome: "clean", round: 1 }, consistency: { passed: true, error: null }, verification: { source: "ci", exitCode: 0 } };
-  atomicJson(path.join(amEvidence, `${head}.json`), { receipt: passingReceipt, checksum: digest(passingReceipt) });
-  atomicJson(path.join(amRoot, "workers.json"), {
-    [issue]: { issue, attempt: 1, stage: "mono-deliver", worktree: amRepo, config: cfgPath, evidenceRoot: amEvidence, spawned_at: spawnedIso, ...identity },
-  });
-  const phaseBase = { issue, attempt: 1, stage: "mono-deliver", kind: "phase", ...identity };
-  atomicJson(path.join(amRoot, "reports", `${issue}-phase-code.json`), {
-    ...phaseBase, phase: "code", sequence: 1, status: "done", head, publishedAt: codeIso,
-    capsule: { phase: "code", head, decisions: [], writable_roots: [amRepo] },
-  });
-  atomicJson(path.join(amRoot, "reports", `${issue}-phase-ship.json`), {
-    ...phaseBase, phase: "ship", sequence: 2, status: "green", head, publishedAt: shipIso,
-    capsule: { phase: "ship", head, decisions: [], writable_roots: [amRepo] },
-    pr: 89, prReport: { repo: "acme/app", number: 89, head, checks: { passed: 1, total: 1 }, mergeState: "CLEAN" },
-  });
-  const savedHome = process.env.HOME;
-  process.env.HOME = amHome;
-  let amRes;
-  try {
-    amRes = await tryAutoMergeAttempt({ root: amRoot, issue, attempt: 1 }, {
-      now: () => NOW_MS,
-      recordGreenShip: () => {},
-      runDeploy: async (cmd) => {
-        if (cmd === "merge") {
-          // Simulates runDeploy writing the single merge record.
-          enqueueIssueMerged({ issueKey: issue, root: amRoot, repo: "acme/app", pr: 89, mergeSha, deployState: "merged", projectUpdateAllowed: false, nowMs: NOW_MS });
-          return { state: "merged", closed: true, merge: mergeSha, outcome: "влито, ждёт выпуска" };
-        }
-        throw new Error(`unexpected ${cmd}`);
-      },
-    });
-  } finally {
-    process.env.HOME = savedHome;
-  }
-  assert.equal(amRes.action, "merged", JSON.stringify(amRes));
-  assert.equal(readPendingOutbox(amRoot).length, 1, "single merge must produce exactly one outbox record");
-
-  // C. Unknown root prints one ready instruction line without $HOME fallback.
+test("Round 2 #4: unknown root prints inline without $HOME fallback", async () => {
   const env = envWithoutLinearKey();
   assert.equal(resolveOutboxRoot({ root: null, env }), null);
   const inlineLines = [];

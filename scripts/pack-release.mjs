@@ -7,7 +7,6 @@ import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs
 import { productCatalogsFile, recordProductCatalog } from "./decision-storage.mjs";
 import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
 import { MAC_TESTS, missingMacTest, runHostVerification, directoryEntries, recoverHostRun, settleHostRun } from "./host-verification.mjs";
-import { unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
 import { enqueueReleaseUpdate } from "./linear-sync.mjs";
 import { extractIssueKey } from "./speed-report.mjs";
@@ -282,13 +281,6 @@ export function releaseVerificationRequired({ repo, tag, commit, root = null, gi
   }
   if (tagCiEnabled) {
     return { required: true, reason: `ciVerification включена на ${tag}: проверка выпуска остаётся обязательной`, tagConfig, previous: null };
-  }
-  if (root) {
-    const activeCi = unfinishedCiPinnedAttempts(root);
-    if (activeCi.length) {
-      const names = activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ""}`).join(", ");
-      return { required: true, reason: `есть незавершённые попытки с пином CI (${names}): проверка выпуска остаётся обязательной`, tagConfig, previous: null };
-    }
   }
   const ghRepo = parseGithubRepo(repo, { env, githubRepo });
   if (!ghRepo) {

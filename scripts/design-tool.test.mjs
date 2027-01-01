@@ -11,7 +11,6 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { CONFIG_FILE, CHOICES_FILE, readSettings } from './settings.mjs';
 import { resolveModelRoutes, attemptModelConfig } from './runtime.mjs';
-import { verifyModelPins } from './gate.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
@@ -135,8 +134,6 @@ test('AE4: an attempt launched before the choice keeps its pins; the main file a
   const after = git(repo, 'rev-parse', 'HEAD');
   assert.equal(git(repo, 'diff', '--name-only', before, after), CHOICES_FILE, 'only the choices file is new');
   assert.equal(attemptModelConfig(repo, after).configDigest, legacy.configDigest);
-  for (const pins of [legacy, current])
-    assert.doesNotThrow(() => verifyModelPins({ worktree: repo, modelRoutes: pins, packRoot: OWN, risk: 'risky', critical: null }, after));
   assert.equal(readSettings({ worktree: repo, base: after }).effective.design.tool, 'paper');
   assert.equal(readSettings({ worktree: repo, base: before }).effective.design.tool, null, 'the base before the choice has none');
 });

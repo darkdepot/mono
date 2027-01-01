@@ -1,4 +1,3 @@
-import "./test-fixtures/host-slots-isolation.mjs";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";

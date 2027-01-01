@@ -8,9 +8,9 @@ import path from "node:path";
 import { test } from "node:test";
 import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { cleanAttempt, parseLsofCwds, parsePsCommands, readBusySnapshot, removeReviewSessions, removeWorktree, spawnWorktreeCleanup, worktreeVerdict } from "./cleanup.mjs";
-import { attemptLockFile, retireFiles } from "./orchestrator/command-state.mjs";
-import { reviewSessionsDirectory, reviewSessionStore } from "./review-rounds.mjs";
+import { attemptLockFile, retireFiles } from "./legacy-workers.mjs";
 import { TEMP_DIR_RE, withLock } from "./runtime.mjs";
+const reviewSessionsDirectory = evidenceRoot => path.join(evidenceRoot, "review-sessions");
 
 const BASE = "a".repeat(40), CONTRACT = "c".repeat(64);
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
@@ -89,18 +89,19 @@ test("MONO-1182 Mono deletes its own Codex conversations when it forgets them", 
   process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
   t.after(() => { process.env.PATH = savedPath; });
   const id = n => `01a2a63b-3291-7420-9868-00000000000${n}`;
-  const store = reviewSessionStore(evidenceRoot, { pinsFile, base: BASE, contractDigest: CONTRACT });
-  const put = (n, role = "code-review", extra = {}) => store.put(role, { engine: "codex", sessionId: id(n), ...extra });
-  put(1); put(1); // the resumed conversation is kept
-  put(2); // replaced: 1 goes
-  store.delete("code-review"); // 2 goes
-  put(3); store.clear(); // 3 goes
-  put(4); put(5, "claude", { engine: "claude" }); put(6, "older", { codexHome: "/old/codex-home" });
+  makeScope(reviewSessionsDirectory(evidenceRoot), "scope-1", {
+    pinsFile, base: BASE, contractDigest: CONTRACT,
+    roles: {
+      "code-review": { engine: "codex", sessionId: id(4) },
+      claude: { engine: "claude", sessionId: id(5) },
+      older: { engine: "codex", sessionId: id(6), codexHome: "/old/codex-home" },
+    },
+  });
   assert.deepEqual(removeReviewSessions({ evidenceRoot, pinsFile }), { removed: 1, failed: [] }); // 4 goes, 5 and 6 are not ours to delete here
   const lines = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").sort() : []);
-  for (let n = 0; n < 100 && lines().length < 4; n += 1) await new Promise(done => setTimeout(done, 50));
+  for (let n = 0; n < 100 && lines().length < 1; n += 1) await new Promise(done => setTimeout(done, 50));
   await new Promise(done => setTimeout(done, 200));
-  assert.deepEqual(lines(), [1, 2, 3, 4].map(n => `delete --force ${id(n)}`));
+  assert.deepEqual(lines(), [`delete --force ${id(4)}`]);
 });
 
 const CLEANUP_SCRIPT = path.resolve("scripts/cleanup.mjs");

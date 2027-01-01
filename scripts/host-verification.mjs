@@ -354,22 +354,19 @@ export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker
 }
 
 const SANDBOX_TEST = "macOS sandbox permits";
-const MAC_PATTERNS = ["cleanup after parent exit", "MONO-585: recipe leaves", "MONO-666"];
+const MAC_PATTERNS = ["cleanup after parent exit", "MONO-585: recipe leaves"];
 export const MAC_TESTS = [
   "--test", "--test-reporter=tap", "--test-concurrency=2",
   `--test-name-pattern=^(${MAC_PATTERNS.join("|")})`,
-  "scripts/skills-process.test.mjs", "scripts/qa-gpt-launch.test.mjs",
+  "scripts/skills-process.test.mjs",
 ];
 export const RELEASE_MAC_PATTERNS = [
   "AE8 teardown owned volume", "AE8 teardown gate volume", "MONO-1102: warm macOS APFS volume",
   "a real node --test file process stops once the shell",
-  "a detached verification child surviving the gate", "Mono review runs CI wait",
 ];
 export const RELEASE_MAC_RUNS = [
   ["--test", "--test-reporter=tap", "--test-concurrency=2",
     "scripts/host-verification-sandbox.test.mjs", "scripts/orphan-guard.test.mjs"],
-  ["--test", "--test-reporter=tap", "--test-concurrency=2", `--test-name-pattern=^(${RELEASE_MAC_PATTERNS.slice(-2).join("|")})`,
-    "scripts/code-review.test.mjs", "scripts/gate.test.mjs"],
 ];
 export const LINUX_ONLY_TESTS = ["Linux bwrap allows the checkout and private temp, and denies a neighboring write"];
 

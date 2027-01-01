@@ -10,9 +10,6 @@ import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected, isCommandDeployKind } from './deploy-config.mjs';
 import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipChecks } from './pr-checks.mjs';
-import { lateFixReceipt } from './gate.mjs';
-import { applyGreptileObservations } from './greptile-ship.mjs';
-import { greenShipHistory, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { commentId, isShipReply, urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { RISK_LEVELS, stricterRisk, requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, QA_PUBLICATION_PENDING_LINE, qaPublicationFields, qaPublicationPending, testerMode, withQaGateBasis } from './qa-gate.mjs';
@@ -20,30 +17,8 @@ import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, read
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
-import { registryEntry, confirmedShip, retireState, effectivePins, attemptDeployContext, checkStandaloneWorktree } from './orchestrator/command-state.mjs';
+import { legacyEffectivePins } from './legacy-workers.mjs';
 import { measureChangeSize, measureChangeSizeFromPrFiles, formatSizeLine, attributePathsFor, exclusionCategory } from './change-size.mjs';
-
-// MONO-542: a managed Issue (its key in attempts.json) merges only the request of its registered attempt
-// (`workerAttempt`), with the certificate of that attempt's confirmed green Ship on this head. A retired attempt,
-// one with an unfinished retire plan, a missing or foreign number refuse; the PR stays open. Manual PRs as before.
-function requireCurrentAttempt(request) {
-  const attempts = path.join(request.root, 'attempts.json');
-  if (!fs.existsSync(attempts) || !Object.hasOwn(readJson(attempts), request.issue)) return;
-  const number = request.workerAttempt;
-  need(Number.isSafeInteger(number) && number > 0, 'managed Issue: workerAttempt (registered attempt number) required; PR stays open');
-  const retired = retireState(request.root, request.issue, number);
-  need(!retired.unfinished, `attempt ${number} has an unfinished retire plan; PR stays open`);
-  need(!retired.retired, `attempt ${number} is retired; PR stays open`);
-  const registry = path.join(request.root, 'workers.json');
-  const entry = fs.existsSync(registry) ? readJson(registry)[request.issue] : null;
-  need(entry?.attempt === number, `workerAttempt ${number} is not the registered attempt ${entry?.attempt ?? 'none'}; PR stays open`);
-  let report;
-  try { ({ report } = confirmedShip(request.root, entry)); }
-  catch (error) { need(false, `no confirmed green Ship of attempt ${number}: ${error.message}; PR stays open`); }
-  need(report.head === request.head, `confirmed Ship of attempt ${number} is on ${report.head}, not this head; PR stays open`);
-  need(shipBinding(report, request.repo).pr === shipBinding(request, request.repo).pr, `PR differs from the confirmed Ship of attempt ${number}; PR stays open`);
-  return entry;
-}
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const need = (ok, message) => { if (!ok) throw new Error(`deploy: ${message}`); };
@@ -151,7 +126,7 @@ function resolveMergeSize(request, entry, pr, files, head = request.head) {
   }
   let pins = null;
   if (worker?.pins) {
-    try { pins = effectivePins(worker); } catch {}
+    try { pins = legacyEffectivePins(worker); } catch {}
   }
   if (typeof pins?.evidenceRoot === 'string' && path.isAbsolute(pins.evidenceRoot)) {
     try {
@@ -185,37 +160,6 @@ function resolveMergeSize(request, entry, pr, files, head = request.head) {
     return measureChangeSizeFromPrFiles(files, { forecast: pins?.sizeForecast ?? null, gitattributes, baseGitattributes });
   }
   return null;
-}
-
-function verifyAlreadyMergedAttemptPr(request, binding, headChanged) {
-  const attemptsFile = path.join(request.root, 'attempts.json');
-  if (!fs.existsSync(attemptsFile) || !Object.hasOwn(readJson(attemptsFile), request.issue)) return;
-  const registryFile = path.join(request.root, 'workers.json');
-  const registry = fs.existsSync(registryFile) ? readJson(registryFile) : null;
-  if (request.workerAttempt !== undefined) {
-    const number = request.workerAttempt;
-    need(Number.isSafeInteger(number) && number > 0, 'managed Issue: workerAttempt (registered attempt number) required');
-    const retired = retireState(request.root, request.issue, number);
-    need(!retired.unfinished, `attempt ${number} has an unfinished retire plan`);
-    need(!retired.retired, `attempt ${number} is retired`);
-    const entry = registry?.[request.issue] ?? null;
-    need(entry?.attempt === number, `workerAttempt ${number} is not the registered attempt ${entry?.attempt ?? 'none'}`);
-    let report;
-    try { ({ report } = confirmedShip(request.root, entry)); }
-    catch (error) { need(false, `no confirmed green Ship of attempt ${number}: ${error.message}`); }
-    const shipPr = shipBinding(report, request.repo).pr;
-    need(report.head === request.head, `confirmed Ship of attempt ${number} is on ${report.head}, not ${request.head}; укажите коммит Ship задачи и повторите`);
-    need(shipPr === binding.pr, `PR #${binding.pr} does not belong to ${request.issue} (confirmed Ship of attempt ${number} is PR #${shipPr}); проверьте номер PR задачи и повторите с PR #${shipPr}`);
-    return;
-  }
-  if (!headChanged) return;
-  const entry = registry?.[request.issue] ?? null;
-  if (!entry) return;
-  let report = null;
-  try { ({ report } = confirmedShip(request.root, entry)); } catch {}
-  if (!report) return;
-  const shipPr = shipBinding(report, request.repo).pr;
-  need(shipPr === binding.pr, `PR #${binding.pr} does not belong to ${request.issue} (confirmed Ship of attempt ${entry.attempt} is PR #${shipPr}); проверьте номер PR задачи и повторите с PR #${shipPr}`);
 }
 
 function findDeployRunFile(deployDir, request) {
@@ -283,51 +227,13 @@ export function afterShip(...args) {
   return open;
 }
 
-function mergeRemarkRefusal(prData, request, binding, entry, bots) {
+function mergeRemarkRefusal(prData, request, binding, bots) {
   const prUrl = `https://github.com/${request.repo}/pull/${binding.pr}`;
-  if (!entry) {
-    const { unresolved, unresolvedThread, open } = manualShipRemarks(prData, request.head, true, bots);
-    if (unresolved) return `unresolved review thread${unresolvedThread?.id ? ` ${unresolvedThread.id}` : ''} (${prUrl})`;
-    if (!open.length) return null;
-    const ids = open.map(commentId).filter(Boolean);
-    return ids.length ? `new remarks after Ship: ${ids.join(', ')}` : 'new remarks after Ship';
-  }
-  const context = { root: request.root, issue: request.issue, worktree: entry.worktree, attempt: entry.attempt, repo: request.repo, pr: binding.pr };
-  const pins = entry.pins ? effectivePins(entry) : null;
-  const grants = pins?.workerWritableRoots ?? [entry.worktree, path.join(request.root, 'reports')];
-  const publications = greenShipHistory({ ...context, grants });
-  if (!publications.some(item => item.head === request.head))
-    return 'green Ship publication unconfirmed; run watch-workers.mjs --root ROOT --once after publishing the green Ship report';
-  const journal = replyJournal(context, grants);
-  const fixes = journal.some(row => row.reply.kind === 'fixed') && pins ? lateFixReceipt(pins, entry.pins, request.head) : null;
-  const hasWrite = writeAccess(request.repo);
-  if (pins && entry.pins) applyGreptileObservations(pins, entry.pins, request.repo, binding.pr, prData.snapshot);
-  const { remarks, danger } = lateRemarks(prData, { publications, journal, hasWrite,
-    fixed: remark => verifiesLateFix(fixes, remark, request.head) });
-  const { snapshot, reviewComments = [] } = prData;
-  const late = new Set(remarks.map(remark => remark.id));
-  const restById = new Map(reviewComments.map(item => [commentId(item), item]));
-  const reviewBot = user => isReviewBot(user, [...new Set([...bots, ...recognizedBots()])], [...(snapshot.checks ?? []), ...(snapshot.ciHistory ?? []).flatMap(item => item.checks)]);
-  const isBotActor = (comment, rest = restById.get(commentId(comment))) => {
-    const actor = rest?.user ?? comment.user ?? comment.author;
-    return Boolean(actor && (actor.type === 'Bot' || actor.__typename === 'Bot' || /\[bot\]$/i.test(actor.login ?? '') ||
-      /^(greptile-apps|greptile|devin-ai-integration|devin-ai)$/.test(actor.login ?? '') || reviewBot(actor)));
-  };
-  const urgentOrDangerousBot = comment => {
-    if (comment.pullRequestReview?.state === 'PENDING' || isShipReply(comment, snapshot.viewer)) return false;
-    const id = commentId(comment), rest = restById.get(id);
-    return isBotActor(comment, rest) && (danger.has(id) || urgentRemark(comment.body ?? rest?.body ?? ''));
-  };
-  const openOwnerThread = snapshot.threads.find(thread => !thread.isResolved && (thread.comments ?? []).some(comment =>
-    !late.has(commentId(comment)) && !isShipReply(comment, snapshot.viewer) && !isBotActor(comment) && hasWrite(comment.author?.login)));
-  if (openOwnerThread)
-    return `unresolved review thread ${openOwnerThread.id ?? 'unknown'} (${prUrl}); resolve the owner thread and run gate.mjs ship`;
-  const openUrgentBotThread = snapshot.threads.find(thread => !thread.isResolved && (thread.comments ?? []).some(comment =>
-    !late.has(commentId(comment)) && urgentOrDangerousBot(comment)));
-  if (openUrgentBotThread)
-    return `unresolved urgent bot review thread ${openUrgentBotThread.id ?? 'unknown'} (${prUrl}); fix or resolve the bot thread and run gate.mjs ship`;
-  const open = remarks.filter(remark => !remark.closed);
-  return open.length ? `new remarks after Ship: ${open.map(remark => remark.id ?? 'unknown id').join(', ')}; use pr-publications.mjs reply (dangerous: resume.mjs with «Изменение задачи», gate.mjs preflight and ship, then reply fixed)` : null;
+  const { unresolved, unresolvedThread, open } = manualShipRemarks(prData, request.head, true, bots);
+  if (unresolved) return `unresolved review thread${unresolvedThread?.id ? ` ${unresolvedThread.id}` : ''} (${prUrl})`;
+  if (!open.length) return null;
+  const ids = open.map(commentId).filter(Boolean);
+  return ids.length ? `new remarks after Ship: ${ids.join(', ')}` : 'new remarks after Ship';
 }
 
 const POLL_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000];
@@ -512,7 +418,6 @@ export async function runDeploy(command, request, clock = {}) {
         need(mergePr.merged === true, `PR #${mergeBinding.pr} is not merged yet; --already-merged only records an already-merged PR`);
         if (mergePr.number !== undefined) need(mergePr.number === mergeBinding.pr, `GitHub returned PR #${mergePr.number}, expected PR #${mergeBinding.pr}; проверьте номер PR задачи`);
         if (mergePr.base?.repo?.full_name) need(mergePr.base.repo.full_name.toLowerCase() === request.repo.toLowerCase(), `PR #${mergeBinding.pr} belongs to repository ${mergePr.base.repo.full_name}, not ${request.repo}; проверьте репозиторий и номер PR задачи`);
-        verifyAlreadyMergedAttemptPr(request, mergeBinding, mergePr.head?.sha !== request.head);
       }
       if (mergePr.head?.sha === request.head) {
         runHead = request.head;
@@ -559,10 +464,7 @@ export async function runDeploy(command, request, clock = {}) {
       if (!fs.existsSync(registryFile)) return null;
       let workers;
       try { workers = readJson(registryFile); }
-      catch (error) {
-        if (request.workerAttempt !== undefined) throw error;
-        return null;
-      }
+      catch { return null; }
       if (!workers || typeof workers !== 'object' || Array.isArray(workers)) return null;
       return workers[request.issue] ?? null;
     };
@@ -585,8 +487,8 @@ export async function runDeploy(command, request, clock = {}) {
       if (run?.release === true) return true;
       if (request.packRelease === true) return hasPackConfig && !priorNonReleaseRisky();
       const worker = readWorkerEntry();
-      if (worker?.pins && (request.workerAttempt === undefined || worker.attempt === request.workerAttempt)) {
-        return effectivePins(worker).release === true;
+      if (worker?.pins) {
+        return legacyEffectivePins(worker).release === true;
       }
       return false;
     };
@@ -775,7 +677,7 @@ export async function runDeploy(command, request, clock = {}) {
     if (command === 'merge') {
       const binding = mergeBinding;
       const pr = mergePr;
-      const entry = !pr.merged ? requireCurrentAttempt(request) : null;
+      const entry = null;
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
       if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
@@ -1117,7 +1019,7 @@ export async function runDeploy(command, request, clock = {}) {
         }
         need(publications.pr.head.sha === request.head && publications.pr.state === 'open', 'head changed or PR closed; back to Ship');
         const prData = { snapshot, ...publications };
-        const refusal = mergeRemarkRefusal(prData, request, binding, entry, bots);
+        const refusal = mergeRemarkRefusal(prData, request, binding, bots);
         need(!refusal, refusal);
         prValidationGreen = false;
         if (config.landing?.validation?.check) {
@@ -1146,15 +1048,10 @@ export async function runDeploy(command, request, clock = {}) {
           if (!refusal && lateGated) keepQaAdmission(snapshot);
           return refusal;
         }, () => {
-          const currentAttempt = requireCurrentAttempt(request);
           // MONO-532: the settings lock holds since the QA check; a change made without it (an edit by hand) still stops
           // the merge: the tester decision and the recipe fingerprint must be the checked ones.
           refreshQa();
           need(gated() === lateGated && recipeDigest() === lateDigest, 'the tester settings changed since the QA check; repeat deploy merge');
-          if (currentAttempt !== entry) {
-            const lateRefusal = mergeRemarkRefusal(prData, request, binding, currentAttempt, bots);
-            need(!lateRefusal, lateRefusal);
-          }
           if (request.afk) {
             let halted = false;
             try { halted = readJson(path.join(request.root, 'control.json'))?.halt === true; } catch {}
@@ -2142,43 +2039,6 @@ export async function runDeploy(command, request, clock = {}) {
   return landing?.code === 2 ? { ...state, reason: 'проверка main ещё идёт, повтори merge' } : state;
 }
 
-export function requestFromAttempt({ root, issue, attempt, config, repo, alreadyMerged = false }) {
-  need(path.isAbsolute(root ?? ''), 'absolute --root required');
-  const normalizedRoot = path.resolve(root);
-  need(/^[A-Z][A-Z0-9]*-\d+$/.test(issue ?? ''), 'valid --issue KEY required');
-  need(Number.isSafeInteger(attempt) && attempt >= 1, 'positive integer --attempt required');
-  const retired = retireState(normalizedRoot, issue, attempt);
-  need(!retired.unfinished, `attempt ${attempt} has an unfinished retire plan`);
-  need(!retired.retired, `attempt ${attempt} is retired`);
-  let entry;
-  try { entry = registryEntry(normalizedRoot, issue, attempt); }
-  catch (error) { need(false, error.message); }
-  need(path.isAbsolute(entry.worktree ?? ''), 'attempt worktree path required');
-  try { checkStandaloneWorktree(entry); }
-  catch (error) { need(false, error.message); }
-  let report;
-  try { ({ report } = confirmedShip(normalizedRoot, entry)); }
-  catch (error) { need(false, `no confirmed green Ship of attempt ${attempt}: ${error.message}`); }
-  let resolved;
-  try { resolved = attemptDeployContext(normalizedRoot, entry, report, { config, repo }); }
-  catch (error) { need(false, error.message.replace(/^deploy:\s*/u, '')); }
-  need(resolved.config, 'attempt config unavailable; pass --config FILE');
-  need(resolved.repo, 'attempt repository unavailable; pass --repo OWNER/REPO');
-  return {
-    root: normalizedRoot,
-    config: resolved.config,
-    worktree: entry.worktree,
-    repo: resolved.repo,
-    issue,
-    head: report.head,
-    pr: resolved.pr,
-    ...(report.prReport ? { prReport: report.prReport } : {}),
-    workerAttempt: attempt,
-    ...(resolved.release ? { packRelease: true } : {}),
-    ...(alreadyMerged ? { alreadyMerged: true } : {}),
-  };
-}
-
 export function parseDeployCli(argv) {
   const [command, ...rest] = argv;
   if (!command || command === '--help' || rest.includes('--help')) return { help: true };
@@ -2186,45 +2046,27 @@ export function parseDeployCli(argv) {
   let args;
   try {
     args = commandFlags(rest, ['already-merged', 'no-wait-landing']);
-    allowedFlags(args, ['request', 'root', 'issue', 'attempt', 'config', 'repo', 'already-merged', 'no-wait-landing']);
+    allowedFlags(args, ['request', 'already-merged', 'no-wait-landing']);
   } catch (error) {
     need(false, error.message);
   }
-  const attemptFlags = ['root', 'issue', 'attempt', 'config', 'repo'].filter(key => args[key] !== undefined);
   if (args['already-merged'] && command !== 'merge') need(false, '--already-merged is valid only with merge');
   if (args['no-wait-landing'] && command !== 'merge') need(false, '--no-wait-landing is valid only with merge');
-  if (args.request !== undefined) {
-    need(attemptFlags.length === 0, 'use either --request FILE or --root/--issue/--attempt, not both');
-    const request = readJson(args.request);
-    need(request && typeof request === 'object' && !Array.isArray(request), 'request JSON must be an object');
-    return {
-      help: false,
-      command,
-      request: {
-        ...request,
-        ...(args['already-merged'] ? { alreadyMerged: true } : {}),
-        ...(args['no-wait-landing'] ? { waitLanding: false } : {}),
-      },
-    };
-  }
-  need(attemptFlags.length > 0, '--request FILE (or --root --issue --attempt for merge --already-merged / outcome) required');
-  need(['merge', 'outcome'].includes(command), '--root/--issue/--attempt is supported only for merge --already-merged and outcome; use --request FILE');
-  if (command === 'merge') need(args['already-merged'] === true, 'merge without --request requires --already-merged; use --request FILE for a live merge');
-  need(/^[1-9]\d*$/u.test(args.attempt ?? ''), 'positive integer --attempt required');
-  const request = requestFromAttempt({
-    root: args.root,
-    issue: args.issue,
-    attempt: Number(args.attempt),
-    config: args.config,
-    repo: args.repo,
-    alreadyMerged: command === 'merge',
-  });
-  return { help: false, command, request };
+  need(args.request !== undefined, '--request FILE required');
+  const request = readJson(args.request);
+  need(request && typeof request === 'object' && !Array.isArray(request), 'request JSON must be an object');
+  return {
+    help: false,
+    command,
+    request: {
+      ...request,
+      ...(args['already-merged'] ? { alreadyMerged: true } : {}),
+      ...(args['no-wait-landing'] ? { waitLanding: false } : {}),
+    },
+  };
 }
 
-const DEPLOY_USAGE = 'deploy.mjs merge|prove|local|check|rollback|return|outcome --request FILE (see skills/deploy/references/)\n' +
-  '  backfill already-merged PR: deploy.mjs merge --root DIR --issue KEY --attempt N [--config FILE] [--repo OWNER/REPO] --already-merged\n' +
-  '  close backfilled run:       deploy.mjs outcome --root DIR --issue KEY --attempt N [--config FILE] [--repo OWNER/REPO]';
+const DEPLOY_USAGE = 'deploy.mjs merge|prove|local|check|rollback|return|outcome --request FILE (see skills/deploy/references/)';
 
 if (isMain(import.meta.url)) {
   try {

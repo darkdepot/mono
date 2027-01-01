@@ -1,19 +1,14 @@
 import './test-fixtures/decision-home.mjs';
 import { atomicJson, digest, readJson, runtimePackRoot } from './runtime.mjs';
-import { promisify } from 'node:util';
-import { withRemarkLock } from './remark-check.mjs';
-import { sha256File } from './orchestrator/command-state.mjs';
 import test from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, evaluateReadyShip, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
-import { evaluateShip, shipGateResult } from './gate.mjs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, evaluateReadyShip, matchesThreadReply, remarkDigest } from './ship-pr.mjs';
+import { evaluateShip, directShipGateResult } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
-import { prRemarkFindings, remarkDigest } from './code-review.mjs';
-import { greptilePublications, publishGreptileCall } from './greptile-ship.mjs';
 
 const head = 'a'.repeat(40), older = 'b'.repeat(40);
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -100,11 +95,8 @@ test('remarks: bot threads, bot comments, failed CI on the head and owner instru
     ['ci', 'ci:deploy', '(pr)', 1, false, false],
   ]);
   assert.match(readyBlockers({ head, remarks })[0], /T1/);
-  const [urgent] = prRemarkFindings(remarks.map(requestRemark));
-  assert.deepEqual([urgent.source, urgent.weight, urgent.firstSeenHead], ['bot', 'P1', older]);
   assert.doesNotMatch(remarks[0].body, /Fixed in abc/, 'Ship\'s own reply is not part of the remark');
   assert.equal(remarks[0].title, '**Gate lets stale work through**');
-  assert.doesNotThrow(() => prRemarkFindings(remarks.map(requestRemark)), 'every remark is a valid collection request remark');
   const followup = { id: 'urgent', author: { login: 'greptile-apps' }, body: 'P1 urgent quote <!-- mono:ship -->' };
   const reopened = { ...threads[1], comments: [...threads[1].comments, followup] };
   const [thread, review] = collectRemarks({ snapshot: snapshot({ threads: [reopened], botComments: [{ ...followup, head: older }] }),
@@ -129,7 +121,6 @@ test('an edit past the clipping limit still changes the remark', () => {
   const read = body => collectRemarks({ snapshot: snapshot({ botComments: [{ id: 'B1', body, updatedAt: 'u' }] }) })[0];
   const long = 'x'.repeat(5000), first = read(long), second = read(long + ' fix this too');
   assert.ok(first.body.length <= 4000); assert.notEqual(first.digest, second.digest); assert.notEqual(first.body, second.body);
-  assert.doesNotThrow(() => prRemarkFindings([requestRemark(first)]));
 });
 test('remark digest changes when the remark text changes', () => {
   const read = body => collectRemarks({ snapshot: snapshot({ botComments: [{ id: 'B1', body, updatedAt: 'u' }] }) })[0].digest;
@@ -165,9 +156,6 @@ test('mention: once per head and only while the bot has not reported on it', () 
   assert.equal(mentionNeeded({ snapshot: snapshot({ checks: [{ name: 'Greptile Review', head }] }) }), false);
   assert.equal(mentionNeeded({ snapshot: snapshot({ reviews: [{ user: { login: 'greptile-apps[bot]' }, commit_id: head }] }) }), false);
   assert.equal(mentionNeeded({ snapshot: snapshot({ reviews: [{ user: { login: 'greptile-apps[bot]' }, commit_id: older }] }) }), true);
-});
-test('the read-only pass result sits next to the attempt state file, per head', () => {
-  assert.equal(u6File('/s/ship.json', head), `/s/ship.json.u6-${head}.json`);
 });
 
 const author = (extra = '') => `Ship пишет описание для людей.\n\n## Что изменилось\n\n- описание на русском\n\n## Зачем\n\nТак его читают.\n\n## Как проверить\n\n1. Открой PR, увидишь разделы.${extra}\n\nЗадача: [MONO-324](https://linear.app/example/issue/MONO-324)`;
@@ -392,14 +380,6 @@ else process.exit(93);
   }
   assert.match(run('on-demand', 'decide', [...decision.slice(0, -1), ' ']).stdout, /nonempty reason/);
   assert.equal(fs.existsSync(comment), false);
-  for (const [command, flags] of [['decide', decision], ['mention', []]])
-    assert.match(run('on-demand', command, flags, { MONO_WORKER_JOURNAL_IDENTITY: 'managed fixture' }).stdout, /orchestrated attempt/);
-  const registry = path.join(work, 'workflow/orchestrator/product/workers.json');
-  fs.mkdirSync(path.dirname(registry), { recursive: true });
-  fs.writeFileSync(registry, JSON.stringify({ child: { stage: 'mono-deliver', repo: repoName, pr: 1 } }));
-  for (const [command, flags] of [['decide', decision], ['mention', []]])
-    assert.match(run('on-demand', command, flags).stdout, /orchestrated attempt/);
-  fs.unlinkSync(registry);
   const skipped = run('on-demand', 'decide', decision);
   assert.equal(skipped.status, 0, skipped.stdout + skipped.stderr);
   const saved = JSON.parse(fs.readFileSync(comment, 'utf8'));
@@ -434,16 +414,6 @@ test('MONO-792: a long P2 cannot hide either urgent reply or mix up their commit
   assert.deepEqual(remarks.map(r => r.body), comments.slice(1).map(c => c.body));
 });
 
-test('MONO-792: late bot remarks keep the original inline and observed issue heads', () => {
-  const user = { login: 'greptile-apps[bot]', type: 'Bot' }, body = 'P1 lost records', created_at = new Date(1000).toISOString();
-  const issue = { node_id: 'IC', user, body, created_at };
-  const reviewComments = [{ ...issue, node_id: 'RC', original_commit_id: older, commit_id: head }];
-  const botComments = [{ id: 'IC', body, user, head: older, observedHeads: [older, head] }];
-  const remarks = collectRemarks({ snapshot: snapshot({ botComments }), reviewComments, issueComments: [issue],
-    late: { publications: [{ head: 'c'.repeat(40), at: 0 }], journal: [] } });
-  assert.deepEqual(remarks.map(r => [r.id, r.head]), [['IC', older], ['RC', older]]);
-});
-
 test('a marked reply must publish the confirmed decision and rationale together', () => {
   const row = { decision: 'rejected', evidence: 'Already guarded.' };
   const reply = { body: [SHIP_MARKER, row.decision, row.evidence].join('\r\n') };
@@ -453,165 +423,7 @@ test('a marked reply must publish the confirmed decision and rationale together'
   assert.equal(matchesThreadReply(undefined, row), false);
 });
 
-test('recorded remark decisions bind ready to the current PR, reasoning and commits', async t => {
-  const { recordProductCatalog } = await import('./decision-storage.mjs');
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-')));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  recordProductCatalog(dir, { home: process.env.HOME, env: {} });
-  const root = path.join(dir, 'control'), worktree = path.join(dir, 'work');
-  const pinsFile = path.join(root, 'dispatch', 'TEST-1-a2', 'pins.json');
-  const input = path.join(worktree, 'proposal.json'), stateFile = path.join(worktree, 'state'), state = u6File(stateFile, head);
-  atomicJson(pinsFile, { root, worktree });
-  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
-  const remark = { id: 'bot-1', source: 'bot', title: 'remark', body: 'old text', urgent: false, head };
-  const live = [{ ...remark, digest: remarkDigest(remark) }];
-  const remarks = [{ ...remark, decision: 'rejected', evidence: 'line 1' }];
-  atomicJson(input, remarks);
-  const context = { request: { pins: binding, worktree, head }, base: older, live };
-  const ready = (extra = {}) => verdictFor({ ...context, ...extra }, state);
-  assert.equal(ready({ live: [] }), null, 'nothing recorded and nothing to settle');
-  assert.throws(() => ready(), /unreadable direct remark verdict/);
-  // MONO-1101: ship-pr.mjs check records dispositions directly, without a model call or a running collector.
-  const check = (...args) => spawnSync(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
-    'check', '--worktree', worktree, '--head', head, '--base', older, '--remarks', input, ...args],
-    { cwd: worktree, env: { ...process.env, PATH: worktree + ':/usr/bin:/bin' }, encoding: 'utf8', timeout: 15000 });
-  const recorded = check('--pins', pinsFile, '--state-file', stateFile);
-  assert.equal(recorded.status, 0, recorded.stderr + recorded.stdout);
-  assert.deepEqual(JSON.parse(recorded.stdout), { file: state, needsFix: [] });
-  assert.deepEqual(readyBlockers({ head, remarks: live, check: ready() }), []);
-  withRemarkLock(binding, () => assert.throws(() => withRemarkLock(binding, () => {}), /in progress/));
-  for (const change of [{ live: [] }, { live: [...live, live[0]] }, { live: [{ ...live[0], digest: 'edited' }] }])
-    assert.throws(() => ready(change), /live PR remarks differ/);
-  for (const change of [{ base: head }, { request: { ...context.request, head: older } }])
-    assert.throws(() => ready(change), /stale/);
-  for (const change of [{ evidence: 'different' }, { decision: 'deferred' }, { body: 'new text' }]) {
-    atomicJson(input, [{ ...remarks[0], ...change }]);
-    assert.throws(() => ready(), /changed decisions/);
-  }
-  atomicJson(input, remarks);
-  atomicJson(state, {});
-  assert.throws(() => ready(), /no recorded remark decisions/);
-  const manual = check('--state-file', path.join(dir, 'manual'));
-  assert.equal(manual.status, 1);
-  assert.match(manual.stdout, /must be outside|overlapping grants/);
-});
-
-test('MONO-908 round 1: carriedFix accepts reviewed SHA-less P1 comment from non-Greptile review bots (e.g. Devin) and rejects unreviewed/non-bot ones', () => {
-  const origin = '1'.repeat(40);
-  const fixedHead = '2'.repeat(40);
-  const commentAt = '2026-12-21T08:00:00Z';
-  const body = '**P1** Missing null guard in handler.';
-  const commentId = 'IC_devin_p1';
-  const item = { id: commentId, source: 'bot', file: '(pr)', line: 1, title: 'P1 Missing null guard', body, urgent: true, head: fixedHead, headless: true };
-  const input = { id: commentId, source: 'bot', file: '(pr)', line: 1, title: 'P1 Missing null guard', body, urgent: true, head: origin };
-  const [finding] = prRemarkFindings([input]);
-  const makeReceipt = (overrides = {}) => ({
-    head: fixedHead,
-    recordedAt: '2026-12-21T08:05:00Z',
-    prRemarks: [input],
-    review: {
-      outcome: 'clean',
-      spent: true,
-      round: 2,
-      contractDigest: 'c-digest',
-      record: {
-        findings: [{ ...finding, status: 'closed', unchecked: false, firstSeenHead: origin, lastCheckedHead: fixedHead }],
-        rounds: [{ head: fixedHead, number: 2, findingKeys: [finding.key] }],
-      },
-    },
-    ...overrides,
-  });
-  const previous = sha => sha === origin ? { head: origin, recordedAt: '2026-12-21T07:55:00Z', review: { contractDigest: 'c-digest' } } : null;
-  const devinSnap = { head: fixedHead, threads: [], botComments: [{ id: commentId, user: { login: 'devin-ai-integration[bot]', type: 'Bot' }, reviewBot: true, body, createdAt: commentAt, updatedAt: commentAt }] };
-  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous), true, 'reviewed Devin SHA-less P1 fix must be accepted');
-  const nonBotSnap = { head: fixedHead, threads: [], botComments: [{ id: commentId, user: { login: 'random[bot]', type: 'Bot' }, reviewBot: false, body, createdAt: commentAt, updatedAt: commentAt }] };
-  assert.equal(carriedFix(item, nonBotSnap, makeReceipt(), previous), false, 'non-review bot must be rejected');
-  // MONO-1101: single-pass review closes fixed remarks without a separate checker pass; open (unclosed) findings still reject.
-  const uncheckedReceipt = makeReceipt();
-  uncheckedReceipt.review.record.findings[0].unchecked = true;
-  assert.equal(carriedFix(item, devinSnap, uncheckedReceipt, previous), true, 'single-pass closed fix must be accepted');
-  const openReceipt = makeReceipt();
-  openReceipt.review.record.findings[0].status = 'confirmed';
-  assert.equal(carriedFix(item, devinSnap, openReceipt, previous), false, 'unclosed finding must be rejected');
-  // After rebase: follows(origin, fixedHead) is true while ancestor(origin, fixedHead) is false.
-  const follows = (from, to) => from === origin && to === fixedHead;
-  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows }), true, 'rebased Devin SHA-less P1 fix must be accepted');
-  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows: () => false }), false, 'non-following head must be rejected');
-});
-
-test('MONO-1112: DNS failure on Greptile call POST clears pending and lets retry post while post-send network error keeps pending', async t => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'greptile-dns-')));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const evidenceRoot = path.join(dir, 'evidence');
-  fs.mkdirSync(evidenceRoot, { recursive: true });
-
-  const makeHarness = (number, firstError) => {
-    const comments = [];
-    let postAttempts = 0;
-    let refused = 0;
-    const callsFile = path.join(evidenceRoot, `greptile-calls-${digest({ repo: 'o/r', number })}.json`);
-    const gh = (...args) => {
-      if (args.includes('POST')) {
-        postAttempts++;
-        if (postAttempts === 1) throw firstError;
-        const c = {
-          id: postAttempts,
-          user: { login: 'owner', id: 7 },
-          body: args.at(-1).slice('body='.length),
-          created_at: new Date().toISOString(),
-          html_url: `https://github.com/o/r/pull/${number}#issuecomment-${postAttempts}`,
-        };
-        comments.push(c);
-        return c;
-      }
-      if (args.includes('--slurp')) return [comments];
-      if (args.includes('user')) return { login: 'owner', id: 7 };
-      return { state: 'open', draft: false, user: { login: 'owner' }, head: { sha: head } };
-    };
-    const call = () => publishGreptileCall(
-      { repo: 'o/r', number, head, reason: 'Manual review', history: { evidenceRoot }, onRefused: () => { refused++; } },
-      { json: gh },
-    );
-    return { call, callsFile, comments, getRefused: () => refused, getPostAttempts: () => postAttempts };
-  };
-
-  // AC1: DNS resolution failures mean POST never left the host -> clear pending, invoke onRefused, rethrow, retry succeeds.
-  const dnsErrors = [
-    'error connecting to api.github.com: dial tcp: lookup api.github.com: no such host',
-    'Could not resolve host: api.github.com',
-    'Post "https://api.github.com/repos/o/r/issues/3/comments": dial tcp: lookup api.github.com on 127.0.0.53:53: server misbehaving',
-  ];
-  for (const [index, stderr] of dnsErrors.entries()) {
-    const err = Object.assign(new Error('Command failed: gh api'), { stdout: '', stderr, status: 1, pid: 12345 });
-    const h = makeHarness(index + 1, err);
-    await assert.rejects(h.call(), thrown => thrown === err, `DNS failure must rethrow (${stderr})`);
-    assert.equal(h.getRefused(), 1, `onRefused must run on DNS failure (${stderr})`);
-    assert.deepEqual(readJson(h.callsFile), { calls: [] }, `pending must be cleared on DNS failure (${stderr})`);
-    const retried = await h.call();
-    assert.equal(retried.posted, true, `retry must post after DNS failure (${stderr})`);
-    assert.equal(h.comments.length, 1);
-    assert.equal(readJson(h.callsFile).pending, undefined);
-    assert.equal(readJson(h.callsFile).calls.length, 1);
-  }
-
-  // AC2: network failures after send (or HTTP 5xx carrying DNS words) keep pending so retry does not double-spend.
-  const ambiguousErrors = [
-    'error connecting to api.github.com: read tcp 10.0.0.2:54321->140.82.121.6:443: read: connection reset by peer',
-    'Post "https://api.github.com/repos/o/r/issues/11/comments": context deadline exceeded (Client.Timeout exceeded while awaiting headers)',
-    'gh: upstream lookup api.github.com failed (HTTP 502)',
-  ];
-  for (const [index, stderr] of ambiguousErrors.entries()) {
-    const err = Object.assign(new Error('Command failed: gh api'), { stdout: '', stderr, status: 1, pid: 12345 });
-    const h = makeHarness(index + 10, err);
-    await assert.rejects(h.call(), thrown => thrown === err, `ambiguous failure must rethrow (${stderr})`);
-    assert.equal(h.getRefused(), 0, `onRefused must not run on ambiguous failure (${stderr})`);
-    assert.deepEqual(readJson(h.callsFile), { calls: [], pending: { head } }, `pending must remain on ambiguous failure (${stderr})`);
-    await assert.rejects(h.call(), /Greptile call awaiting read-back/, `retry must block without read-back (${stderr})`);
-    assert.equal(h.getPostAttempts(), 1, 'second call must not POST while pending awaits read-back');
-  }
-});
-
-test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGES_REQUESTED and null rollup, guards ready_for_review and preflight base', async () => {
+test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGES_REQUESTED and null rollup, and guards ready_for_review', async () => {
   const baseOid = '9'.repeat(40);
   const movedHead = '8'.repeat(40);
   const movedBaseOid = '7'.repeat(40);
@@ -668,26 +480,6 @@ test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGE
   assert.equal(p2.ship, 'pending');
   assert.match(p2.shipReason, /deploy-preview pending/);
 
-  // 5. Preflight proof is reused only when head and base match; moved head or moved base drops cached proof.
-  const seenProofs = [];
-  const fakeProof = { receipt: { path: '/tmp/r.json', digest: 'd' } };
-  await evaluateReadyShip(
-    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap(), proof: fakeProof },
-    {
-      readSnapshot: () => baseSnap(),
-      shipGateResult: async (_req, io) => { seenProofs.push(io.proof); return { line: 'ok', prReport: { pr: 820 } }; },
-    },
-  );
-  await evaluateReadyShip(
-    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap(), proof: fakeProof },
-    {
-      readSnapshot: () => baseSnap({ baseRefOid: movedBaseOid }),
-      shipGateResult: async (_req, io) => { seenProofs.push(io.proof); return { line: 'ok', prReport: { pr: 820 } }; },
-    },
-  );
-  assert.equal(seenProofs[0], fakeProof, 'same head and base reuses preflight proof');
-  assert.equal(seenProofs[1], null, 'changed baseRefOid must re-verify preflight');
-
   const moved = await evaluateReadyShip(
     { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap() },
     { readSnapshot: () => baseSnap({ head: movedHead, headRefOid: movedHead }) },
@@ -695,8 +487,8 @@ test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGE
   assert.equal(moved.ship, 'fail');
   assert.match(moved.shipReason, /PR head moved/);
 
-  // 6. gate.mjs ship returns structured prReport directly.
-  const gateRes = await shipGateResult({ repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125' }, { snapshot: baseSnap() });
+  // 5. directShipGateResult returns structured prReport directly.
+  const gateRes = await directShipGateResult({ repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125' }, { snapshot: baseSnap() });
   assert.match(gateRes.line, /PR darkdepot\/mono#820 ready on/);
   assert.equal(gateRes.prReport.pr, 820);
   assert.equal(gateRes.prReport.checks.passed, 1);

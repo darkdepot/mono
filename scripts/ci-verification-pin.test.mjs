@@ -5,12 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import test, { atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
-import { packLayout, readJson } from "./runtime.mjs";
+import { packLayout, readJson, sha256File } from "./runtime.mjs";
 import { deliveryConfig, validateCiVerification } from "./settings.mjs";
 import { ciVerificationTargetRefusal } from "./deploy-config.mjs";
 import { validateConfig } from "./project-config.mjs";
 import { settingsCheck, settingsChoose } from "./settings-check.mjs";
-import { effectivePins, sha256File, unfinishedCiPinnedAttempts } from "./orchestrator/command-state.mjs";
 import {
   publishPackRelease,
   releaseVerificationFile,
@@ -220,68 +219,17 @@ test("MONO-883 U6: Notes and Shop config shapes without new keys behave identica
   }
 });
 
-test("MONO-883 U6/U15 rollback end-to-end: disabling releaseVerification is refused while CI or CI-pinned attempt is active, then allowed once landed while next release still requires previous-release status", async t => {
+test("MONO-883 U6/U15 rollback end-to-end: next release still requires previous-release status after disabling releaseVerification", async t => {
   const f = makeGitRepo(t);
-  const head = "d".repeat(40);
   const cfgCiOff = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: true, ciVerification: null, extra: { qa: { beforeMerge: false } } });
   const cfgReleaseOff = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: false, ciVerification: null, extra: { qa: { beforeMerge: false } } });
 
   // 1. v1.0.0 released with releaseVerification: true (published on GitHub).
-  const r10 = f.commitConfig("1.0.0", cfgCiOff, { tag: true });
-  // An active attempt with ciVerification pin is still in flight.
-  writeAttemptFixture({ root: f.root, repo: f.repo, issue: "MONO-910", attempt: 1, head, ciVerification: CI_OPT, landed: false });
-  assert.equal(unfinishedCiPinnedAttempts(f.root).length, 1);
-
-  // 2. With CI off on BASE but unfinished CI-pinned attempt active:
-  //    (a) settingsCheck refuses config disabling releaseVerification;
+  f.commitConfig("1.0.0", cfgCiOff, { tag: true });
   const r11 = f.commitConfig("1.1.0", cfgReleaseOff, { tag: true });
-  const checkBlocked = await settingsCheck({
-    repo: f.repo, root: f.root, home: f.home, env: f.env, roles: [],
-    host: { delivery: () => ({ ok: true }) },
-  });
-  assert.ok(checkBlocked.errors.some(line => /незавершённые попытки с пином CI \(MONO-910 a1\)/.test(line)), checkBlocked.errors.join("; "));
 
-  //    (b) publishPackRelease & releaseVerificationRequired treat releaseVerification as enabled and state the reason (even with no prior published releases!).
-  const ghEmpty = args => {
-    if (args.some(arg => arg.startsWith("repos/example/mono/releases"))) return JSON.stringify([[]]);
-    throw new Error(`unexpected gh ${args.join(" ")}`);
-  };
-  const reqActive = releaseVerificationRequired({ repo: f.repo, tag: "v1.1.0", commit: r11.sha, root: f.root, githubRepo: "example/mono", gh: ghEmpty, env: f.env });
-  assert.equal(reqActive.required, true);
-  assert.match(reqActive.reason, /незавершённые попытки с пином CI \(MONO-910 a1\)/);
-  assert.throws(
-    () => publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.1.0", commit: r11.sha, githubRepo: "example/mono", push: false, gh: ghEmpty, env: f.env }),
-    /незавершённые попытки с пином CI \(MONO-910 a1\)/,
-  );
-
-  //    (c) pack-install.mjs also treats releaseVerification as enabled and names the unfinished CI-pinned attempt.
-  const binDir = path.join(f.dir, "bin");
-  fs.mkdirSync(binDir, { recursive: true });
-  fs.writeFileSync(path.join(binDir, "gh"), `#!/usr/bin/env node\nconst a=process.argv.slice(2);if(a.some(x=>x.includes('/releases')))console.log('[[]]');else if(a.some(x=>x.includes('/status')))console.log(JSON.stringify({statuses:[]}));else process.exit(1);\n`);
-  fs.chmodSync(path.join(binDir, "gh"), 0o755);
-  atomicJson(path.join(f.root, "control.json"), { state: "idle" });
-  const installAttempt = spawnSync(process.execPath, [
-    path.join(PACK_ROOT, "scripts/pack-install.mjs"),
-    "--repo", f.repo, "--tag", "v1.1.0", "--root", f.root,
-    "--config", path.join(f.repo, ".agents/mono-workflow.config.json"),
-    "--issue", "MONO-911", "--profile", path.join(f.home, ".claude"),
-  ], { env: { ...f.env, PATH: `${binDir}:${f.env.PATH}` }, encoding: "utf8" });
-  assert.notEqual(installAttempt.status, 0);
-  fs.writeFileSync(path.join(binDir, "agy"), `#!/usr/bin/env node\nconsole.log('[]');\n`);
-  fs.chmodSync(path.join(binDir, "agy"), 0o755);
-  const agyAttempt = spawnSync(process.execPath, [
-    path.join(PACK_ROOT, "scripts/pack-install.mjs"),
-    "--repo", f.repo, "--tag", "v1.1.0", "--root", f.root,
-    "--config", path.join(f.repo, ".agents/mono-workflow.config.json"),
-    "--antigravity-only",
-  ], { env: { ...f.env, PATH: `${binDir}:${f.env.PATH}` }, encoding: "utf8" });
-  assert.notEqual(agyAttempt.status, 0);
-  assert.match(agyAttempt.stdout + agyAttempt.stderr, /незавершённые попытки с пином CI \(MONO-910 a1\)/);
-
-  // 3. Once the CI-pinned attempt lands, disabling releaseVerification passes in settingsCheck,
+  // 2. Disabling releaseVerification passes in settingsCheck when ciVerification is off,
   //    AND the next release (v1.1.0) still requires release verification because v1.0.0 had it enabled.
-  writeAttemptFixture({ root: f.root, repo: f.repo, issue: "MONO-910", attempt: 1, head, ciVerification: CI_OPT, landed: true });
-  assert.deepEqual(unfinishedCiPinnedAttempts(f.root), []);
   const checkUnblocked = await settingsCheck({
     repo: f.repo, root: f.root, home: f.home, env: f.env, roles: [],
     host: { delivery: () => ({ ok: true }) },
@@ -312,13 +260,12 @@ test("MONO-883 U6/U15 rollback end-to-end: disabling releaseVerification is refu
   assert.equal(published.statusPosted, true);
 });
 
-test("MONO-883 regression(1): settingsChoose refuses disabling releaseVerification or switching to vercel while ciVerification is enabled or CI-pinned attempts are unfinished", async t => {
+test("MONO-883 regression(1): settingsChoose refuses disabling releaseVerification or switching to vercel while ciVerification is enabled", async t => {
   const f = makeGitRepo(t);
-  const head = "e".repeat(40);
   const cfgCiOn = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: true, ciVerification: CI_OPT, extra: { qa: { beforeMerge: false } } });
   f.commitConfig("1.0.0", cfgCiOn);
 
-  // Even with an empty worker registry, disabling ciVerification and releaseVerification in one settingsChoose write is refused.
+  // Disabling ciVerification and releaseVerification in one settingsChoose write is refused.
   await assert.rejects(
     () => settingsChoose({
       repo: f.repo, root: f.root, home: f.home, env: f.env,
@@ -348,27 +295,7 @@ test("MONO-883 regression(1): settingsChoose refuses disabling releaseVerificati
   assert.equal(afterStep1.orchestration.delivery.ciVerification, null);
   assert.equal(afterStep1.orchestration.delivery.releaseVerification, true);
 
-  // With an unfinished CI-pinned attempt, both disabling releaseVerification and switching deploy.targets to vercel are refused.
-  writeAttemptFixture({ root: f.root, repo: f.repo, issue: "MONO-920", attempt: 1, head, ciVerification: CI_OPT, landed: false });
-  await assert.rejects(
-    () => settingsChoose({
-      repo: f.repo, root: f.root, home: f.home, env: f.env,
-      values: { "orchestration.delivery.releaseVerification": false },
-      host: { delivery: () => ({ ok: true }) },
-    }),
-    /незавершённые попытки с пином CI \(MONO-920 a1\)/,
-  );
-  await assert.rejects(
-    () => settingsChoose({
-      repo: f.repo, root: f.root, home: f.home, env: f.env,
-      values: { "deploy.targets": [VERCEL_TARGET] },
-      host: { delivery: () => ({ ok: true }) },
-    }),
-    /нельзя менять deploy\.targets.*незавершённые попытки с пином CI \(MONO-920 a1\)/,
-  );
-
-  // Once the CI-pinned attempt lands, both changes succeed.
-  writeAttemptFixture({ root: f.root, repo: f.repo, issue: "MONO-920", attempt: 1, head, ciVerification: CI_OPT, landed: true });
+  // Step 2: once ciVerification is off, disabling releaseVerification and switching deploy.targets to vercel succeed.
   await settingsChoose({
     repo: f.repo, root: f.root, home: f.home, env: f.env,
     values: { "orchestration.delivery.releaseVerification": false, "deploy.targets": [VERCEL_TARGET] },
@@ -377,18 +304,4 @@ test("MONO-883 regression(1): settingsChoose refuses disabling releaseVerificati
   const afterStep2 = readJson(path.join(f.repo, ".agents/mono-workflow.config.json"));
   assert.equal(afterStep2.orchestration.delivery.releaseVerification, false);
   assert.deepEqual(afterStep2.deploy.targets, [VERCEL_TARGET]);
-});
-
-test("MONO-883 regression(2): settingsCheck refuses switching deploy.targets to vercel while CI-pinned attempts are unfinished", async t => {
-  const f = makeGitRepo(t);
-  const head = "f".repeat(40);
-  const cfgVercel = baseProductConfig({ targets: [VERCEL_TARGET], releaseVerification: true, ciVerification: null, extra: { qa: { beforeMerge: false } } });
-
-  writeAttemptFixture({ root: f.root, repo: f.repo, issue: "MONO-921", attempt: 1, head, ciVerification: CI_OPT, landed: false });
-  f.commitConfig("1.0.0", cfgVercel);
-  const check = await settingsCheck({
-    repo: f.repo, root: f.root, home: f.home, env: f.env, roles: [],
-    host: { delivery: () => ({ ok: true }) },
-  });
-  assert.ok(check.errors.some(line => /нельзя менять deploy\.targets.*MONO-921 a1/.test(line)), check.errors.join("; "));
 });

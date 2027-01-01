@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { checkIdea, isDirectIdeaApproval, readSnapshotReferences, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
-import { digest, readJson, sha256File } from '../runtime.mjs';
+import { canonical, digest, readJson, sha256File } from '../runtime.mjs';
 
 const source = fileURLToPath(new URL('./idea-gate/project/', import.meta.url));
 export const ideaProjectId = '59c079b6-fc26-40a6-ba19-9467674fa637';
@@ -65,6 +65,17 @@ export function ideaBinding(directory, result) {
     path: directory, projectId: result.projectId, recordId: result.recordId, fingerprint: result.fingerprint,
     digest: result.digest, artifactDigest: ideaArtifactDigest(directory), verdict: result.code,
   };
+}
+
+export function verifyIdeaArtifact(idea, issue) {
+  if (!path.isAbsolute(idea?.path ?? '')) throw new Error('absolute saved idea path required');
+  const config = readJson(path.join(idea.path, 'idea/gate-config.json'));
+  const lane = fs.existsSync(path.join(idea.path, 'issue-only.json')) ? readJson(path.join(idea.path, 'issue-only.json')) : null;
+  const result = dispatchIdea(idea.path, config, issue, lane);
+  const selected = result.recordId ? readJson(path.join(idea.path, 'idea/idea-records.json')).comments.find(comment => comment.id === result.recordId) : null;
+  if (canonical(selected) !== canonical(readJson(path.join(idea.path, 'idea/selected-record.json')))) throw new Error('saved idea selected record differs');
+  if (canonical(ideaBinding(idea.path, result)) !== canonical(idea)) throw new Error('saved idea artifact differs from pins');
+  return idea;
 }
 
 export function ideaDispatchFixture(directory, issueKey = 'MONO-999', change = () => {}) {

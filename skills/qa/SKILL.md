@@ -17,7 +17,6 @@ description: >-
 - `<корень>/references/qa-recipes.md`: «Копия и данные», «Общие условия» и своя платформа (`web`, `terminal`, `mobile` или `macos`; для `mobile` ещё «Установка и старт» и «Готовность» из `web`); по случаю — «Сверка состава и вида экрана», «Главное видео», «Linear: что проверено при загрузке», «Продукт из скиллов».
 - `<корень>/references/workbench.md`: отдельная видимая сессия QA (путь по умолчанию).
 - `<корень>/references/qa-claude-launch.md`: помощник Claude и сессия владельца.
-- `<корень>/references/qa-gpt-launch.md`: запуск через `qa.mjs launch-gpt` вне Workbench.
 - `references/qa-skills.md`: проверка скиллов.
 - `<корень>/references/capy.md`: работаешь в Capy.
 

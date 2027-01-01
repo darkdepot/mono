@@ -1312,8 +1312,8 @@ function validateIssueOwnerFixtures() {
     if (result.status !== 1 || !result.stderr.includes(text)) fail(`issue owner ${label}: expected exit 1 with "${text}", got ${result.status} ${result.stdout}${result.stderr}`);
   };
   const before = failures.length;
-  // MONO-567: both readers name the same decision line prefix.
-  for (const file of ["scripts/resolve-issue-context.mjs", "scripts/orchestrator/command-state.mjs"]) assertIncludes(file, "Решение владельца:");
+  // MONO-567: owner decision line prefix.
+  assertIncludes("scripts/resolve-issue-context.mjs", "Решение владельца:");
   try {
     const noLane = writeJson("no-lane", { schemaVersion: 1 });
     const pinned = writeJson("pinned", { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: owner } });
@@ -3786,7 +3786,7 @@ function checkModelPolicy(base) {
 async function validateModelPolicyFixtures() {
   const scratch = fs.mkdtempSync(path.join(fixtureScratchParent(), "mono-model-policy-"));
   try {
-    for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
+    for (const name of ["skills", "agents", "references", "templates", "scripts", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
       fs.cpSync(path.join(root, name), path.join(scratch, name), { recursive: true });
     }
     fs.mkdirSync(path.join(scratch, '.agents'), { recursive: true });
@@ -4347,7 +4347,6 @@ const STRING_PINS = [
   ["skills/orchestrator/templates/orchestrator-brief.md","Следующий контакт:"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Техника (можно не читать):"],
   ["skills/handoff/references/record.md","references/artifact-intake.md"],
-  ["skills/implementation/SKILL.md","implemented-needs-preflight"],
   ["skills/implementation/SKILL.md","scope-drift-needs-handoff"],
   ["skills/delivery/SKILL.md","mono:ship"],
   ["skills/ship/SKILL.md","ship-pr.mjs ready"],
@@ -4673,8 +4672,8 @@ const MACHINE_TOKENS = new Set([
   "requireQaPassed",
   // MONO-422: installer command/flags; installation behavior lives in its CLI fixtures.
   "scripts/pack-install.mjs", "scripts/pack-install.test.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave",
-  // MONO-881/883/884/888/1085: pack release verification, CI verification pin, unified head judge, and single-read ready checks.
-  "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "scripts/wait-round-quiet.test.mjs", "judgeHeadVerification", "ci wait start", "ci wait end", "checkReadyChecks", "ship-pr.mjs ready", "Круг ревью: <ready | not run | requested review>", "background_terminal_max_timeout=1800000", "collector-heartbeat.json", "waitRoundTimeoutSec", "<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}", "mono/release-verification", "landing/release-verification/<tree>.json",
+  // MONO-881/883/884/888/1085: pack release verification, CI verification pin, and single-read ready checks.
+  "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "checkReadyChecks", "ship-pr.mjs ready", "Круг ревью: <ready | not run | requested review>", "<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}", "mono/release-verification", "landing/release-verification/<tree>.json",
   ...Object.values(ISSUE_STEP_INPUTS).flat(),
   ...Object.values(ISSUE_STEP_COMMANDS).flat(),
   ...Object.entries(ISSUE_DECISION_STEPS).flatMap(([lane, names]) => names.map(name => `issue-${lane}:${name}`)),
@@ -5058,7 +5057,7 @@ function validateDocumentSkeleton() {
   // Agent rules remain prose/review; verify only changed section step skeletons.
   for (const [file, section, count] of [
     ["skills/implementation/SKILL.md", "Порядок работы", 3],
-    ["skills/delivery/SKILL.md", "Порядок работы", 7],
+    ["skills/delivery/SKILL.md", "Порядок работы", 4],
   ]) {
     const steps = (documentSection(read(file), section) ?? []).flatMap(line => {
       const step = /^(\d+)\. /.exec(line); return step ? [Number(step[1])] : [];
@@ -5110,14 +5109,7 @@ function validateLandingSurface() {
   assertIncludes("scripts/verify.mjs", "scripts/pack-install.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/pack-release.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/ci-verification-pin.test.mjs");
-  assertIncludes("scripts/verify.mjs", "scripts/verification-judge.test.mjs");
-  assertIncludes("scripts/verify.mjs", "scripts/wait-round-quiet.test.mjs");
-  assertIncludes("HANDBOOK.md", "judgeHeadVerification");
-  assertIncludes("HANDBOOK.md", "ci wait start");
-  assertIncludes("HANDBOOK.md", "ci wait end");
   assertIncludes("HANDBOOK.md", "checkReadyChecks");
-  assertIncludes("HANDBOOK.md", "collector-heartbeat.json");
-  assertIncludes("HANDBOOK.md", "waitRoundTimeoutSec");
   for (const token of ["<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}"])
     assertIncludes("skills/orchestrator/templates/orchestrator-dispatch.md", token);
   assertIncludes("scripts/settings-defaults.json", "\"releaseVerification\": false");
@@ -5429,7 +5421,7 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     if (failures.length === before) console.log(`PASS AE6 ${label}: red, restored green`);
   }
   try {
-    for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md", "examples", "VERSION", ".claude-plugin", ".codex-plugin"]) {
+    for (const name of ["skills", "agents", "references", "templates", "scripts", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md", "examples", "VERSION", ".claude-plugin", ".codex-plugin"]) {
       fs.cpSync(path.join(sourceRoot, name), file(name), { recursive: true });
     }
     check();

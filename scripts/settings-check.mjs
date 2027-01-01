@@ -24,7 +24,6 @@ import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs
 import { claudeProfiles, codexInstalledFromEntries, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { agyPlaceDir, CODEX_LIST_TIMEOUT_MS, codexEntriesWithMeta, isTimeoutError } from './pack-catalog.mjs';
 import { attemptState } from './legacy-workers.mjs';
-import { unfinishedCiPinnedAttempts } from './orchestrator/command-state.mjs';
 import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
@@ -607,22 +606,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   result.text = render(result, repo, root);
   const config = { ...merged, orchestration: input.main.orchestration };
   try {
-    const delivery = deliveryConfig(config, packRoot);
-    const targetRefusal = ciVerificationTargetRefusal(config.deploy);
-    if (!delivery.releaseVerification || targetRefusal) {
-      const productSlug = productId(input.main);
-      const registryRoot = root ?? (productSlug ? productFolder(path.join(stateRoot(env), 'orchestrator'), productSlug) : null);
-      const activeCi = registryRoot ? unfinishedCiPinnedAttempts(registryRoot, { attemptState: host?.attemptState }) : [];
-      if (activeCi.length) {
-        const names = activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ''}`).join(', ');
-        if (!delivery.releaseVerification) {
-          result.errors.push(`нельзя выключать orchestration.delivery.releaseVerification, пока есть незавершённые попытки с пином CI (${names})`);
-        }
-        if (targetRefusal) {
-          result.errors.push(`нельзя менять deploy.targets на несовместимые с CI, пока есть незавершённые попытки с пином CI (${names}): ${targetRefusal}`);
-        }
-      }
-    }
+    deliveryConfig(config, packRoot);
   } catch (error) { result.errors.push(error.message); }
   try { validateLinearEstimatesConfig(merged.linearEstimates); }
   catch (error) { result.errors.push(error.message); }
@@ -721,17 +705,8 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
         try { nextDelivery = deliveryConfig(after, packRoot); }
         catch (error) { throw choiceRefusal(error.message); }
         const beforeCi = before.orchestration?.delivery?.ciVerification != null || input.main.orchestration?.delivery?.ciVerification != null;
-        const productSlug = productId(after) ?? productId(input.main);
-        const registryRoot = root ?? (productSlug ? productFolder(path.join(stateRoot(env), 'orchestrator'), productSlug) : null);
-        let activeCi = [];
-        if (beforeCi || !nextDelivery.releaseVerification || Object.keys(values).some(key => key === 'deploy' || key.startsWith('deploy.'))) {
-          try { activeCi = registryRoot ? unfinishedCiPinnedAttempts(registryRoot, { attemptState: host?.attemptState }) : []; }
-          catch (error) { throw choiceRefusal(error.message); }
-        }
-        if (beforeCi || activeCi.length) {
-          const why = beforeCi
-            ? 'пока включён orchestration.delivery.ciVerification'
-            : `пока есть незавершённые попытки с пином CI (${activeCi.map(item => `${item.issue}${item.attempt ? ` a${item.attempt}` : ''}`).join(', ')})`;
+        if (beforeCi) {
+          const why = 'пока включён orchestration.delivery.ciVerification';
           if (!nextDelivery.releaseVerification) {
             throw choiceRefusal(`нельзя выключать orchestration.delivery.releaseVerification, ${why}`);
           }

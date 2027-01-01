@@ -867,12 +867,11 @@ function kindGate(t, name) {
   const cli = (script, args) => spawnSync(process.execPath, [path.resolve(script), ...args], { encoding: 'utf8' });
   const prepare = () => cli('scripts/orchestrator/qa.mjs', ['prepare', '--root', f.root, '--config', configFile,
     '--issue', f.issue, '--head', f.head, '--ship-report', shipFile]);
-  const status = () => cli('scripts/delivery-state.mjs', ['qa-status', '--root', f.root, '--config', configFile, '--report', shipFile]);
-  return { ...f, expected, cert, save, abs, prepare, status };
+  return { ...f, expected, cert, save, abs, prepare };
 }
 const items = rows => rows.map(row => row.item);
 
-test('MONO-520 pass 5 with kind fails the gate and the lists reach prepare, qa-status and the error', t => {
+test('MONO-520 pass 5 with kind fails the gate and the lists reach prepare and the error', t => {
   const f = kindGate(t, 'pass5-kind');
   const qa = qaDeliveryState(f.input);
   assert.equal(qa.state, 'failed'); assert.match(qa.reason, /task QA failed/);
@@ -883,13 +882,11 @@ test('MONO-520 pass 5 with kind fails the gate and the lists reach prepare, qa-s
     assert.match(error.message, /^QA: failed: task QA failed$/);
     assert.deepEqual(items(error.lists.holding), ['S04']); assert.equal(error.qa.state, 'failed'); return true;
   });
-  for (const run of [f.prepare, f.status]) {
-    const result = run();
-    assert.notEqual(result.status, 0, result.stderr);
-    const printed = JSON.parse(result.stdout);
-    assert.equal(printed.state, 'failed');
-    assert.deepEqual([items(printed.lists.polish), items(printed.lists.holding)], [['L04'], ['S04']]);
-  }
+  const result = f.prepare();
+  assert.notEqual(result.status, 0, result.stderr);
+  const printed = JSON.parse(result.stdout);
+  assert.equal(printed.state, 'failed');
+  assert.deepEqual([items(printed.lists.polish), items(printed.lists.holding)], [['L04'], ['S04']]);
 });
 
 test('MONO-520 AE4 gate: the look stand gap alone passes with a mark, unverified balance and top-up hold', t => {
@@ -998,14 +995,9 @@ test('MONO-521 another key (recipe, expectations) starts the current list from n
 });
 
 test('MONO-1199: a risky task without host QA state says it waits for the tester', t => {
-  const f = fixture(t), configFile = path.join(f.root, 'config.json'), report = path.join(f.root, 'ship.json');
-  fs.writeFileSync(configFile, JSON.stringify(f.config));
-  fs.writeFileSync(report, JSON.stringify({ issue: f.issue, head: f.head, certificate: f.input.shipCertificate }));
-  const status = spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status', '--root', f.root,
-    '--config', configFile, '--report', report], { encoding: 'utf8' });
-  assert.equal(status.status, 2, status.stderr);
-  const { state, reason, waitingOn } = JSON.parse(status.stdout);
-  assert.deepEqual({ state, reason, waitingOn }, { state: 'waiting', reason: 'QA: ждёт проверки тестировщиком', waitingOn: 'other' });
+  const f = fixture(t);
+  const { state, reason } = qaDeliveryState(f.input);
+  assert.deepEqual({ state, reason }, { state: 'waiting', reason: 'ждёт проверки тестировщиком' });
 });
 
 test('MONO-1199: progress step names evidence outside the pass folder at once', t => {
@@ -2374,10 +2366,6 @@ test('MONO-1132 canonical Ship binding without manual certificate passes QA gate
     '--root', f.root, '--config', configFile, '--issue', f.issue, '--head', f.head, '--ship-report', shipFile], { encoding: 'utf8' });
   assert.equal(prepare.status, 0, prepare.stdout + prepare.stderr);
   assert.equal(JSON.parse(prepare.stdout).state, 'passed');
-  const status = spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
-    '--root', f.root, '--config', configFile, '--report', shipFile], { encoding: 'utf8' });
-  assert.equal(status.status, 0, status.stdout + status.stderr);
-  assert.equal(JSON.parse(status.stdout).state, 'passed');
 });
 
 test('MONO-1135 only risky non-release tasks wait before merge; ordinary, release, missing-risk and beforeMerge:false do not; ungatedTester and main-final keep working', t => {

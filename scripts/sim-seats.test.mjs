@@ -7,11 +7,19 @@ import { monoHome } from './mono-home.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EXIT, configRequest, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
-import { processStartEpoch } from './runtime.mjs';
-import { screenCheckRequestFile, readLedger, writeScreenCheckRequest } from './review-rounds.mjs';
+import { atomicJson, processStartEpoch } from './runtime.mjs';
 import { productId } from './settings.mjs';
 import { writeHostState, advanceHostState } from './qa-gate.mjs';
 import { progressFile } from './qa-progress.mjs';
+
+const screenCheckRequestFile = (root, issue, attempt) => path.join(root, 'reports', `${issue}-screen-check-a${attempt}.json`);
+function writeScreenCheckRequest(root, issue, attempt, { head, collectionId, pins, now = new Date().toISOString() }) {
+  const file = screenCheckRequestFile(root, issue, attempt);
+  const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  if (existing && existing.head === head && existing.collectionId === collectionId) return file;
+  atomicJson(file, { issue, attempt, head, collectionId, pins, requestedAt: now });
+  return file;
+}
 
 // MONO-526: the machine's simulator seats. Tests never touch the real ~/.mono/sim-seats.
 const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-'));
@@ -836,7 +844,6 @@ test('MONO-528 AE3 and the rule: one seat without qa.seats; the second pass wait
   assert.deepEqual(statusLines({}, { dir }), [`\`APP-2\` ${LINE}: места Example Ledger 1 из 1 (\`APP-1\`), машина 1 из 2; первая в очереди`]);
   assert.deepEqual(tree(root), before, 'waiting writes nothing under the host root');
   assert.equal(fs.existsSync(progressFile(root, 'APP-2', head, 'task')), false, 'no pass started, no 60/120 minute limit running');
-  assert.deepEqual(readLedger(root, 'APP-2', 1), [], 'no review round');
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'attempts.json'), 'utf8'))['APP-2'], 1, 'no attempt');
   // The holder runs an old recipe: ready without a run id; the stop by group, port and simulator (one product seat).
   const id = ticketOf(first.stdout);
