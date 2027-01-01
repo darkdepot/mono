@@ -860,6 +860,113 @@ chmod 0755 "$out"
   assert.match(fs.readFileSync(path.join(fxC.homeDir, "pwds.log"), "utf8").trim(), /\/\.tmp\.[^/]+\/src$/);
 });
 
+test("hard link inside dev-work/src triggers clean reset so external file is never overwritten", async (t) => {
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+txt="$(cat mono_cli/main.blood)"
+printf '#!/bin/sh\\nprintf "src=%%s\\\\n" %s\\n' "'$txt'" > "$out"
+chmod 0755 "$out"
+`;
+  const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  fs.writeFileSync(path.join(fx.packDir, "native", "mono_cli", "main.blood"), "version=ONE\n");
+  const r1 = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(r1.stdout, "src=version=ONE\n");
+
+  const srcInCache = path.join(fx.xdgCache, "mono", "dev-work", "src", "mono_cli", "main.blood");
+  const backup = path.join(fx.tmp, "external-backup");
+  fs.linkSync(srcInCache, backup);
+  assert.equal(fs.statSync(srcInCache).nlink, 2);
+
+  fs.writeFileSync(path.join(fx.packDir, "native", "mono_cli", "main.blood"), "version=TWO\n");
+  const r2 = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(r2.stdout, "src=version=TWO\n");
+  assert.equal(fs.readFileSync(backup, "utf8"), "version=ONE\n", "hard-linked external file must remain untouched");
+  assert.equal(fs.statSync(backup).nlink, 1);
+  assert.equal(fs.statSync(srcInCache).nlink, 1);
+});
+
+test("ABA stale-lock takeover (A -> B -> A) discards stale owner artifact and keeps cache A clean", async (t) => {
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+if [ -n "\${A1_BEFORE_READY:-}" ] && [ ! -f "$A1_BEFORE_READY" ]; then
+  printf 'ready\\n' > "$A1_BEFORE_READY"
+  while [ ! -f "$A1_BEFORE_GO" ]; do sleep 0.02; done
+fi
+txt="$(cat mono_cli/main.blood)"
+printf '#!/bin/sh\\nprintf "built=%%s\\\\n" %s\\n' "'$txt'" > "$out"
+chmod 0755 "$out"
+if [ -n "\${A1_AFTER_READY:-}" ] && [ ! -f "$A1_AFTER_READY" ]; then
+  printf 'ready\\n' > "$A1_AFTER_READY"
+  while [ ! -f "$A1_AFTER_GO" ]; do sleep 0.02; done
+fi
+`;
+  const fxA = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const fxB = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const sharedXdg = fxA.xdgCache;
+  fs.writeFileSync(path.join(fxA.packDir, "native", "mono_cli", "main.blood"), "code=A\n");
+  fs.writeFileSync(path.join(fxB.packDir, "native", "mono_cli", "main.blood"), "code=B\n");
+
+  const beforeReady = path.join(fxA.tmp, "a1-before.ready");
+  const beforeGo = path.join(fxA.tmp, "a1-before.go");
+  const afterReady = path.join(fxA.tmp, "a1-after.ready");
+  const afterGo = path.join(fxA.tmp, "a1-after.go");
+
+  // 1. Start A1; pause right before reading sources inside blood (snap_hash = H(A) already computed).
+  const a1 = spawn(fxA.launcher, [], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: fxA.env({
+      XDG_CACHE_HOME: sharedXdg,
+      A1_BEFORE_READY: beforeReady,
+      A1_BEFORE_GO: beforeGo,
+      A1_AFTER_READY: afterReady,
+      A1_AFTER_GO: afterGo,
+    }),
+  });
+  t.after(() => { try { process.kill(a1.pid, "SIGKILL"); } catch {} });
+  let a1Out = "", a1Err = "";
+  a1.stdout.on("data", (d) => { a1Out += d; });
+  a1.stderr.on("data", (d) => { a1Err += d; });
+  const a1ExitP = new Promise((resolve) => a1.on("close", (status, signal) => resolve({ status, signal })));
+
+  assert.ok(await waitFor(() => fs.existsSync(beforeReady)), "expected A1 to reach blood wrapper");
+
+  // 2. Age dev-work/busy past 10 minutes so B takes over the shared folder.
+  const busyDir = path.join(sharedXdg, "mono", "dev-work", "busy");
+  const staleTime = new Date(Date.now() - 12 * 60 * 1000);
+  fs.utimesSync(busyDir, staleTime, staleTime);
+
+  // 3. B steals stale lock, overwrites dev-work/src with B, builds B, releases lock.
+  const bRes = await runAsync(fxB.launcher, [], { env: fxB.env({ XDG_CACHE_HOME: sharedXdg }) });
+  assert.equal(bRes.status, 0, bRes.stderr);
+  assert.equal(bRes.stdout, "built=code=B\n");
+
+  // 4. Resume A1's blood: it reads B from dev-work/src and writes binary B to A1's tmp_bin, then pauses before returning.
+  fs.writeFileSync(beforeGo, "go\n");
+  assert.ok(await waitFor(() => fs.existsSync(afterReady)), "expected A1 blood to finish writing binary B");
+
+  // 5. Fresh A2 restores A in dev-work/src, builds A, populates cache A, releases lock.
+  const a2Res = await runAsync(fxA.launcher, [], { env: fxA.env({ XDG_CACHE_HOME: sharedXdg }) });
+  assert.equal(a2Res.status, 0, a2Res.stderr);
+  assert.equal(a2Res.stdout, "built=code=A\n");
+
+  // 6. Resume A1: post_hash == H(A), but busy_mark is gone -> A1 must discard binary B and NOT poison cache A.
+  fs.writeFileSync(afterGo, "go\n");
+  const a1Exit = await a1ExitP;
+  assert.equal(a1Exit.status, 0, a1Err);
+  assert.equal(a1Out, "built=code=A\n", "A1 must discard tainted artifact and run A");
+
+  // 7. Subsequent cache hit in A must return A (never B).
+  const aCache = await runAsync(fxA.launcher, [], { env: fxA.env({ XDG_CACHE_HOME: sharedXdg }) });
+  assert.equal(aCache.status, 0, aCache.stderr);
+  assert.equal(aCache.stdout, "built=code=A\n", "cache for A must contain A, never B");
+});
+
 test("bin/mono overrides inherited MONO_VERSION with its own pack VERSION even inside a foreign repo", async (t) => {
   const fx = createEnv(t, { version: "1.9.3" });
   const foreign = path.join(fx.tmp, "foreign-repo");

@@ -724,25 +724,22 @@ const needsNativeWarmup = (step) => isNativeStep(step) || isNativeParityStep(ste
 const isCiRun = Boolean(verificationEnv.CI && verificationEnv.CI !== "0" && verificationEnv.CI !== "false") || options.machine !== undefined;
 
 function findBlood(env) {
-  const dirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean);
-  const candidates = dirs.map((dir) => path.join(dir, "blood"));
-  if (env.HOME) candidates.push(path.join(env.HOME, ".blood", "bin", "blood"));
+  const candidates = ["blood", env.HOME ? path.join(env.HOME, ".blood", "bin", "blood") : null].filter(Boolean);
   for (const candidate of candidates) {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) return candidate;
-    } catch {}
+    const probe = spawnSync(candidate, ["--version"], { env, encoding: "utf8" });
+    if (!probe.error && probe.status === 0) return candidate;
   }
   return null;
 }
 
-if (isCiRun) stepEnv.MONO_REQUIRE_NATIVE_PARITY = "1";
+if (isCiRun || stepEnv.MONO_BIN) stepEnv.MONO_REQUIRE_NATIVE_PARITY = "1";
 else delete stepEnv.MONO_REQUIRE_NATIVE_PARITY;
 let missingNativeToolchain = false;
 
 if (!stepEnv.MONO_BIN && queue.some(needsNativeWarmup)) {
   const bloodCompiler = findBlood(stepEnv);
   if (bloodCompiler) {
+    stepEnv.MONO_REQUIRE_NATIVE_PARITY = "1";
     // Pre-warm the local dev binary cache once before parallel workers start.
     const warmStart = Date.now();
     const warm = spawnSync(path.join(root, "bin/mono"), ["--version"], {

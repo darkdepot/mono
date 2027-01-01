@@ -490,8 +490,10 @@ test("MONO-1476: verify.mjs skips bin/mono and native parity explicitly without 
   const nodeBin = path.join(scratch, "bin", "node");
   fs.writeFileSync(nodeBin, `#!/bin/sh
 printf 'req=%s args=%s\\n' "\${MONO_REQUIRE_NATIVE_PARITY:-0}" "$*" >> ${JSON.stringify(nodeCallsLog)}
-if [ "\${MONO_REQUIRE_NATIVE_PARITY:-0}" = "1" ]; then
-  case "$*" in *mono-docs-check-parity.test.mjs*) echo "parity failed in CI" >&2; exit 1;; esac
+if [ "\${MONO_REQUIRE_NATIVE_PARITY:-0}" = "1" ] && [ -z "\${MONO_BIN:-}" ]; then
+  if ! command -v blood >/dev/null 2>&1 || ! blood --version >/dev/null 2>&1; then
+    case "$*" in *mono-docs-check-parity.test.mjs*) echo "parity failed: blood unavailable" >&2; exit 1;; esac
+  fi
 fi
 if [ -n "\${FAIL_ORDINARY_DOCS:-}" ]; then
   case "$*" in *docs-check.test.mjs*) echo "ordinary docs test failed" >&2; exit 1;; esac
@@ -554,7 +556,7 @@ exit 0
     assert.equal(parsedReport.units.find((u) => u.id === id).ok, false, `CI must mark ${id} failed`);
   }
 
-  // 3. Local with Blood available and MONO_BIN unset: pre-warms bin/mono ONCE before parallel workers start.
+  // 3. Local with Blood available and MONO_BIN unset: pre-warms bin/mono ONCE before parallel workers start and requires parity.
   const fakeBloodDir = path.join(scratch, "fake-blood-bin");
   const xdgCache = path.join(scratch, "warm-xdg");
   const buildLog = path.join(scratch, "warm-blood.log");
@@ -562,6 +564,7 @@ exit 0
   fs.mkdirSync(xdgCache, { recursive: true });
   fs.writeFileSync(path.join(fakeBloodDir, "blood"), `#!/bin/sh
 set -eu
+if [ "\${1:-}" = "--version" ]; then echo "blood 0.0.30"; exit 0; fi
 out=""
 while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
 printf 'build\\n' >> ${JSON.stringify(buildLog)}
@@ -574,12 +577,42 @@ chmod 0755 "$out"
     XDG_CACHE_HOME: xdgCache,
     MONO_VERIFY_JOBS: "4",
   };
+  fs.writeFileSync(nodeCallsLog, "");
   const warmRun = spawnSync(process.execPath, [verify, "--scope", "docs-only"], { cwd: scratch, env: warmEnv, encoding: "utf8" });
   assert.equal(warmRun.status, 0, warmRun.stdout + warmRun.stderr);
   assert.match(warmRun.stdout, /PASS bin\/mono docs-check/);
   assert.match(warmRun.stdout, /PASS bin\/mono read-budget/);
+  assert.match(fs.readFileSync(nodeCallsLog, "utf8"), /req=1 args=.*mono-docs-check-parity\.test\.mjs/, "verify must set MONO_REQUIRE_NATIVE_PARITY=1 when Blood is available");
   const buildCount = fs.readFileSync(buildLog, "utf8").trim().split("\n").filter(Boolean).length;
   assert.equal(buildCount, 1, `expected single pre-warm blood build before parallel steps, got ${buildCount}`);
+
+  // 4. Broken Blood (executable exists, --version exits 1) with an already-warmed dev cache:
+  // verify.mjs must NOT treat Blood as available (no false-green PASS); it must report SKIP + Verification incomplete.
+  const brokenBloodDir = path.join(scratch, "broken-blood-bin");
+  fs.mkdirSync(brokenBloodDir, { recursive: true });
+  fs.writeFileSync(path.join(brokenBloodDir, "blood"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const brokenReport = path.join(scratch, "broken-blood.json");
+  const brokenEnv = {
+    ...baseEnv,
+    PATH: `${brokenBloodDir}${path.delimiter}${baseEnv.PATH}`,
+    XDG_CACHE_HOME: xdgCache,
+    MONO_VERIFY_JOBS: "2",
+  };
+  const brokenRun = spawnSync(process.execPath, [verify, "--scope", "docs-only", "--report", brokenReport], {
+    cwd: scratch,
+    env: brokenEnv,
+    encoding: "utf8",
+  });
+  assert.equal(brokenRun.status, 1, brokenRun.stdout + brokenRun.stderr);
+  assert.match(brokenRun.stdout, /SKIP bin\/mono docs-check/);
+  assert.match(brokenRun.stdout, /SKIP bin\/mono read-budget/);
+  assert.match(brokenRun.stdout, /SKIP node --test docs check/);
+  assert.match(brokenRun.stdout, /Verification incomplete:.*3 skipped/);
+  assert.doesNotMatch(brokenRun.stdout, /Verification passed/);
+  const parsedBroken = JSON.parse(fs.readFileSync(brokenReport, "utf8"));
+  for (const id of ["docs-check", "read-budget", "docs-check-test"]) {
+    assert.equal(parsedBroken.units.find((entry) => entry.id === id).ok, false, `broken Blood must not mark ${id} ok:true`);
+  }
 });
 
 test("the final job polls faster near completion within the original request budget", () => {

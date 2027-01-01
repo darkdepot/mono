@@ -35,7 +35,7 @@ function resolveNativeBin() {
       process.env.MONO_REQUIRE_NATIVE_PARITY === '1',
     );
     if (requireNative) {
-      throw new Error('live native parity cannot be skipped in CI: MONO_BIN is unset and blood compiler is unavailable');
+      throw new Error('live native parity cannot be skipped when MONO_REQUIRE_NATIVE_PARITY=1 or in CI: MONO_BIN is unset and blood compiler is unavailable');
     }
     return { bin: null, skipReason: 'MONO_BIN is unset and blood compiler is unavailable; live native parity comparison skipped' };
   }

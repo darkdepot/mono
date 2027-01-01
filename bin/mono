@@ -5,15 +5,20 @@ unset CDPATH
 # Thin POSIX launcher for the native Mono binary.
 # Order: MONO_BIN -> local dev cache -> release cache -> verified release download.
 
-work_dir=""; busy_dir=""; child_pid=""; pack_root=""
+work_dir=""; busy_dir=""; busy_mark=""; child_pid=""; pack_root=""
 
 fail() { printf 'mono: %s\n' "$1" >&2; exit 1; }
 
 rm_dir_safe() { [ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && rm -rf -- "$1" 2>/dev/null || :; }
 
+release_busy() {
+  if [ -n "$busy_mark" ] && [ -f "$busy_mark" ] && [ ! -L "$busy_mark" ]; then rm_dir_safe "$busy_dir"; fi
+  busy_dir=""; busy_mark=""
+}
+
 cleanup() {
   if [ -n "$child_pid" ]; then kill "$child_pid" 2>/dev/null || :; wait "$child_pid" 2>/dev/null || :; child_pid=""; fi
-  rm_dir_safe "$busy_dir"; busy_dir=""
+  release_busy
   rm_dir_safe "$work_dir"; work_dir=""
 }
 
@@ -58,7 +63,7 @@ exec_target() {
   unset MONO_VERSION
   [ -n "$pack_root" ] || pack_root="$(resolve_pack_root "$0" 2>/dev/null || :)"
   if pack_ver="$(read_version)"; then MONO_VERSION="$pack_ver"; export MONO_VERSION; fi
-  rm_dir_safe "$busy_dir"; busy_dir=""
+  release_busy
   rm_dir_safe "$work_dir"; work_dir=""
   trap - EXIT INT TERM HUP
   exec "$target_bin" "$@"
@@ -181,16 +186,18 @@ claim_shared_src() {
   mkdir -p -- "$cs_root" 2>/dev/null || return 0
   [ ! -L "$cs_root" ] && [ -d "$cs_root" ] || return 0
   cs_root="$(cd -P -- "$cs_root" && pwd -P)" || return 0
-  cs_busy="$cs_root/busy"
+  cs_busy="$cs_root/busy"; cs_mark="$cs_busy/own-${work_dir##*/}"
   if mkdir -- "$cs_busy" 2>/dev/null; then
-    busy_dir="$cs_busy"; snap_dir="$cs_root/src"; using_shared=1; return 0
+    if printf '' > "$cs_mark" 2>/dev/null; then busy_dir="$cs_busy"; busy_mark="$cs_mark"; snap_dir="$cs_root/src"; using_shared=1; return 0; fi
+    rm_dir_safe "$cs_busy"; return 0
   fi
   if [ -d "$cs_busy" ] && [ ! -L "$cs_busy" ] && [ -n "$(find "$cs_busy" -prune -mmin +10 2>/dev/null || :)" ]; then
     cs_stale="$cs_root/.stale.$$.$(date +%s 2>/dev/null || printf 0)"
     if mv -- "$cs_busy" "$cs_stale" 2>/dev/null; then
       rm -rf -- "$cs_stale" 2>/dev/null || :
       if mkdir -- "$cs_busy" 2>/dev/null; then
-        busy_dir="$cs_busy"; snap_dir="$cs_root/src"; using_shared=1
+        if printf '' > "$cs_mark" 2>/dev/null; then busy_dir="$cs_busy"; busy_mark="$cs_mark"; snap_dir="$cs_root/src"; using_shared=1
+        else rm_dir_safe "$cs_busy"; fi
       fi
     fi
   fi
@@ -218,7 +225,7 @@ sync_native_sources() {
   need_reset=0
   if [ -L "$cp_dst" ] || { [ -e "$cp_dst" ] && [ ! -d "$cp_dst" ]; }; then
     need_reset=1
-  elif [ -d "$cp_dst" ] && [ -n "$(find "$cp_dst" -type l -print 2>/dev/null || :)" ]; then
+  elif [ -d "$cp_dst" ] && [ -n "$(find "$cp_dst" \( -type l -o \( -type f -links +1 \) \) -print 2>/dev/null || :)" ]; then
     need_reset=1
   elif [ -d "$cp_dst" ]; then
     dst_files="$(cd -- "$cp_dst" && find . -type f -print | LC_ALL=C sort)" || need_reset=1
@@ -250,7 +257,9 @@ snapshot_and_build() {
   (cd -- "$snap_dir" && exec "$blood_bin" build --release --opt 3 -o "$tmp_bin" mono_cli.main >&2) &
   child_pid=$!; if wait "$child_pid"; then build_rc=0; else build_rc=$?; fi; child_pid=""
   post_hash="$(native_fingerprint "$snap_dir" 2>/dev/null || :)"
-  if [ "$post_hash" != "$snap_hash" ]; then rm -f -- "$tmp_bin" 2>/dev/null || :; return 3; fi
+  if [ "$post_hash" != "$snap_hash" ] || { [ "$using_shared" -eq 1 ] && [ ! -f "$busy_mark" ]; }; then
+    rm -f -- "$tmp_bin" 2>/dev/null || :; return 3
+  fi
   [ "$build_rc" -eq 0 ] || fail "local blood build failed (exit $build_rc)"
   [ -s "$tmp_bin" ] || fail "local blood build produced an empty binary"
   mkdir -p -- "$dev_dir" || fail "cannot create dev cache directory: $dev_dir"
@@ -340,7 +349,7 @@ if [ "${MONO_RELEASE_ONLY:-0}" != "1" ] && [ -f "$pack_root/native/workspace.blo
     if [ "$sb_rc" -eq 0 ] || [ "$sb_rc" -eq 10 ]; then exec_target "$dev_bin" "$@"; fi
     # Shared snapshot changed or failed mid-build: fall back once to this process's temp dir.
     if [ "$using_shared" -eq 1 ] && { [ "$sb_rc" -eq 2 ] || [ "$sb_rc" -eq 3 ]; }; then
-      rm_dir_safe "$busy_dir"; busy_dir=""; using_shared=0; snap_dir="$work_dir/src"
+      release_busy; using_shared=0; snap_dir="$work_dir/src"
       fresh_hash="$(native_fingerprint "$pack_root/native")" || fail "failed to hash native/ sources"
       if snapshot_and_build "$fresh_hash"; then sb_rc=0; else sb_rc=$?; fi
       if [ "$sb_rc" -eq 0 ] || [ "$sb_rc" -eq 10 ]; then exec_target "$dev_bin" "$@"; fi

@@ -12,9 +12,10 @@ const NODE_SCRIPT = path.join(REPO_ROOT, "scripts", "docs-check.mjs");
 const MARKUP_FIXTURES = path.join(REPO_ROOT, "scripts", "fixtures", "wiki-markup");
 
 function findBlood() {
-  for (const cmd of ["blood", path.join(os.homedir(), ".blood", "bin", "blood")]) {
+  const candidates = ["blood", process.env.HOME ? path.join(process.env.HOME, ".blood", "bin", "blood") : null].filter(Boolean);
+  for (const cmd of candidates) {
     const res = spawnSync(cmd, ["--version"], { encoding: "utf8" });
-    if (res.status === 0) return cmd;
+    if (!res.error && res.status === 0) return cmd;
   }
   return null;
 }
@@ -32,7 +33,7 @@ function resolveMonoBin() {
       process.env.MONO_REQUIRE_NATIVE_PARITY === "1",
     );
     if (requireNative) {
-      throw new Error("live parity cannot be skipped in CI: MONO_BIN is unset and blood compiler is unavailable");
+      throw new Error("live parity cannot be skipped when MONO_REQUIRE_NATIVE_PARITY=1 or in CI: MONO_BIN is unset and blood compiler is unavailable");
     }
     return {
       bin: null,
