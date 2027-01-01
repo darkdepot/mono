@@ -207,6 +207,19 @@ test('malformed input and incomplete pagination fail closed with closed codes', 
   for (const [mutate, code] of cases) { const options = input(); mutate(options); expectCode(options, code); }
 });
 
+test('planted issue-only.json on a Project snapshot fails closed with other-project', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-planted-'));
+  try {
+    fs.cpSync(path.join(import.meta.dirname, 'fixtures/idea-gate/project'), dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'issue-only.json'), JSON.stringify({ seam: { package_kind: 'issue-only', approval_status: 'approved-fresh' } }));
+    const res = cli(['check', '--mode', 'approved', '--snapshot', dir, '--config', path.join(dir, 'config.json')]);
+    assert.equal(res.status, 1, res.stdout + res.stderr);
+    assert.match(res.stdout, /^idea-gate: fail: other-project project=59c079b6-fc26-40a6-ba19-9467674fa637$/m);
+    expectCode({ ...input(), issueOnlyMarker: true }, 'other-project');
+    expectCode({ mode: 'approved', since: '2026-10-17', issueOnlyMarker: true }, 'no-record');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('section failures are closed codes; headings inside fences are literal; inline code is opaque', () => {
   for (const [body, code] of [
     [idea().replace('## Зачем', '## Почему'), 'missing-heading'],

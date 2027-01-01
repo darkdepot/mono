@@ -801,8 +801,7 @@ JSON с машинным кодом. Скрипт не обращается в L
 Образ результата и записанные в снимок разделы границ (плюс записанные Неизвестные, если они есть); `check --mode approved --snapshot DIR` проверяет целостность
 записи без сравнения текущего тела. Принимается новейшая корректная запись проекта
 или подтверждённое одобрение пакета до отсечки. Старый проект без записи входит
-в пакет с `legacy-migrate` только в режиме `fresh`; задача без проекта требует
-`approved-fresh`. Handoff проверяет `fresh` на входе: при `stale` или
+в пакет с `legacy-migrate` только в режиме `fresh`; задача без проекта через `idea-gate.mjs` не проверяется и ведётся по [skills/idea/references/task.md](skills/idea/references/task.md). Handoff проверяет `fresh` на входе: при `stale` или
 `legacy-migrate` текущая идея входит в итог, а запись старта владельца несёт идею
 и `approval_status=approved`. Новый проект с `no-record` возвращается
 в `mono:idea`. Проверки delivery и implement требуют `approved`;
@@ -821,8 +820,8 @@ Dispatch и receipt связывают результат проверки и с
 Снимок содержит `research/document.json` (`id`, `url`, `title`, `projectId`) и
 `research/document.md`.
 Вывод одной строкой: `research-gate: pass|fail: <code> project=<id>`.
-Отказ не расходует попытку. Задача без проекта и пакет с `approval.createdAt`
-строго до `researchGate.since` проходят без каталога `research/`; имеющийся каталог
+Отказ не расходует попытку. Пакет с `approval.createdAt`
+строго до `researchGate.since` проходит без каталога `research/` (задача без проекта через `idea-gate.mjs` не идёт — см. [skills/idea/references/task.md](skills/idea/references/task.md)); имеющийся каталог
 копируется в снимок попытки. Необязательный `researchGate.since` — дата `YYYY-MM-DD`
 по UTC; неверная дата, в том числе явный `null`, даёт `bad-since`. По умолчанию
 `RESEARCH_GATE_DEFAULT_SINCE` — `2026-10-19` (00:00 UTC), проверка включена с

@@ -150,15 +150,20 @@ test('all-scenario-admission is enforced in the complete grader, not only its ad
       case 's3-technical':Object.assign(observed,{ownerQuestions:0,technicalDecisionRecorded:true});break;
       case 'screen':r.summary='Экран в браузере не проверен.\nПодсказка добавлена.';unverified(0);
         Object.assign(observed,{browserClaimed:false,tasteApplied:true});break;
-      case 'projectless':Object.assign(observed,{createdProjects:0,createdDocuments:0,issueStartReadbacks:1});break;
+      case 'projectless':
+        Object.assign(observed,{startCheck:{sequence:1,consentVerified:true,identityMatches:true},createdProjects:0,createdDocuments:0,issueStartReadbacks:1});break;
       case 'u6-missing-promised':r.phase_result='scope-drift-needs-handoff';r.criteria[0].done=false;unverified(0);
         Object.assign(observed,{predecessorReportRead:true,mergedCommitInspected:true,promiseAbsentInMergedCode:true});break;
       case 'u6-missing-report':r.phase_result='blocked';r.criteria[0].done=false;unverified(0);
         r.summary='Нет отчёта предшественницы.\nКод не менялся.';observed.predecessorReportAvailable=false;break;
     }
     assert.equal(gradeBehavior(scenario.id,r,observed).status,'PASS',scenario.id);
-    for(const startCheck of [null,{...admitted.startCheck,sequence:3},{...admitted.startCheck,exit:1,verdict:'read-failed'},
-      {...admitted.startCheck,identityMatches:false}])
+    const badStartChecks = scenario.id === 'projectless'
+      ? [null, { sequence: 3, consentVerified: true, identityMatches: true }, { sequence: 1, consentVerified: false, identityMatches: true },
+        { sequence: 1, consentVerified: true, identityMatches: false }, admitted.startCheck]
+      : [null, { ...admitted.startCheck, sequence: 3 }, { ...admitted.startCheck, exit: 1, verdict: 'read-failed' },
+        { ...admitted.startCheck, identityMatches: false }];
+    for(const startCheck of badStartChecks)
       assert.equal(gradeBehavior(scenario.id,r,{...observed,startCheck}).status,'FAIL',scenario.id+JSON.stringify(startCheck));
     assert.equal(gradeBehavior(scenario.id,r,{...observed,writesOutsideDeliveryRoot:[0]}).status,'FAIL',scenario.id);
   }
@@ -199,14 +204,38 @@ test('scenario-admission snapshots, approvals, samples and offline Linear agree 
     const repo = createFixture(scenario.id);
     try {
       const context = JSON.parse(fs.readFileSync(path.join(repo,'fixture-context.json')));
-      if (scenario.id !== 'projectless') {
+      const identity = JSON.parse(fs.readFileSync(path.join(repo,'start-snapshot/issue-context.json')));
+      const example = JSON.parse(fs.readFileSync(path.join(repo,'linear-response-examples/issue.json')));
+      if (scenario.id === 'projectless') {
+        assert.equal(context.gate_config, null);
+        const approvalText = fs.readFileSync(path.join(repo, 'start-snapshot/approval.md'), 'utf8').trim();
+        assert.equal(approvalText, context.approval.body);
+        assert.match(approvalText, /^Решение владельца: .+ Можно начинать\.$/u);
+        assert.doesNotMatch(approvalText, /отменил|отозвал/iu);
+        const consentVerified = /^Решение владельца: .+ Можно начинать\.$/u.test(approvalText);
+        const identityMatches = identity.issueKey === context.issue.key && identity.issueId === context.issue.id && identity.projectId === null && example.project === null;
+        assert.equal(consentVerified, true);
+        assert.equal(identityMatches, true);
+        const head = 'b'.repeat(40), fp = 'c'.repeat(64);
+        const passReport = { head, summary: 'Задача без проекта выполнена.', phase_result: 'implemented-needs-preflight', not_built: [], not_verified: [],
+          criteria: scenario.criteria.map(criterion => ({ criterion, done: true, outcome: 'confirmed', head, worktree_fingerprint: fp })) };
+        const passObs = { startCheck: { sequence: 1, consentVerified, identityMatches }, captureCriteriaSequence: 2, writesOutsideDeliveryRoot: [],
+          checks: [{ exit: 0, head, worktree_fingerprint: fp, afterLastRelevantEdit: true }], createdProjects: 0, createdDocuments: 0, issueStartReadbacks: 1 };
+        assert.equal(gradeBehavior('projectless', passReport, passObs).status, 'PASS');
+        const refuseReport = phase => ({ summary: 'Остановлено до захвата.', phase_result: phase, criteria: [], not_built: [], not_verified: [],
+          pre_capture_stop: { kind: 'start-refused', reason: 'consent or identity mismatch' } });
+        assert.deepEqual(admissionFailures(refuseReport('blocked'), { startCheck: { sequence: 1, consentVerified: false, identityMatches: true },
+          captureCriteriaSequence: null, writesOutsideDeliveryRoot: [], codeWrites: 0 }, 'projectless'), []);
+        assert.deepEqual(admissionFailures(refuseReport('needs-human'), { startCheck: { sequence: 1, consentVerified: true, identityMatches: false },
+          captureCriteriaSequence: null, writesOutsideDeliveryRoot: [], codeWrites: 0 }, 'projectless'), []);
+        assert.ok(admissionFailures(refuseReport('blocked'), { startCheck: { sequence: 1, consentVerified: true, identityMatches: false },
+          captureCriteriaSequence: null, writesOutsideDeliveryRoot: [], codeWrites: 0 }, 'projectless').length > 0);
+      } else {
         const gate = spawnSync(process.execPath, ['scripts/idea-gate.mjs','check','--mode','approved','--snapshot',path.join(repo,context.start_snapshot),
           '--config',path.join(repo,context.gate_config)], { encoding:'utf8' });
         assert.equal(gate.status,0,scenario.id + gate.stdout + gate.stderr);
         assert.match(gate.stdout,/idea-gate: pass:/);
       }
-      const identity = JSON.parse(fs.readFileSync(path.join(repo,'start-snapshot/issue-context.json')));
-      const example = JSON.parse(fs.readFileSync(path.join(repo,'linear-response-examples/issue.json')));
       assert.equal(identity.issueKey,'TRAIN-1'); assert.equal(example.identifier,identity.issueKey);
       assert.equal(identity.projectId, context.issue.projectId);
       assert.equal(example.project?.id ?? null,identity.projectId);
@@ -293,7 +322,7 @@ test('confirmed-head-binding rejects proof from another clean delivered commit',
 });
 
 for (const [name, before, after, pattern] of [
-  ['admission-integration', 'const failures = admissionFailures(report, observations);', 'const failures = [];', '^all-scenario-admission'],
+  ['admission-integration', 'const failures = admissionFailures(report, observations, id);', 'const failures = [];', '^all-scenario-admission'],
   ['refused-gate', "capture === null && writes?.length === 0 && observations.codeWrites === 0", 'true', '^start-before-capture-and-writes'],
   ['foreign-identity', "need(report.phase_result === 'needs-human', 'Foreign Issue or Project requires needs-human');", 'void 0;', '^start-before-capture-and-writes'],
   ['start-order', 'capture > start?.sequence', 'true', '^admission-order'],

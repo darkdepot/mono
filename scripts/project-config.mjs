@@ -332,12 +332,13 @@ export function validateConfig(config, failures) {
       try { shipBotMode(config); } catch (error) { failures.push(`Project config ${error.message}`); }
     }
   }
-  // Deprecated fields only warn (MONO-545): their old text is not scanned for placeholders.
+  // Deprecated fields only warn (MONO-545) and legacy issueOnlyLane is ignored: do not scan them for placeholders.
   const currentFields = structuredClone(config);
   for (const { field } of deprecatedFields(config)) {
     const keys = field.split("."), parent = keys.slice(0, -1).reduce((at, key) => at?.[key], currentFields);
     if (parent && typeof parent === "object") delete parent[keys.at(-1)];
   }
+  delete currentFields.issueOnlyLane;
   if (hasPlaceholder(currentFields)) {
     failures.push("Project config contains unresolved <...> placeholder");
   }

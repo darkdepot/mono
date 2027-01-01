@@ -325,17 +325,18 @@ test('U17: a file rewritten by this release with a later design.tool figma and a
 });
 
 test('a file that already fails the config check shows that line; the rewrite does not add a failure', async t => {
-  const f = fixture(t, oldShape({ issueOnlyLane: { enabled: true, ownerPrincipal: '<set team name>' } }));
+  const f = fixture(t, oldShape({ linearTeam: '<set team name>', issueOnlyLane: { enabled: '<set team name>', ownerPrincipal: '<set owner>' } }));
   const result = await settingsCheck(f.options);
   assert.match(result.text, /файл и сейчас не проходит проверку \(Project config contains unresolved <\.\.\.> placeholder\)/);
   await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
-  assert.deepEqual(f.read().issueOnlyLane, { enabled: true, ownerPrincipal: '<set team name>' });
+  assert.deepEqual(f.read().issueOnlyLane, { enabled: '<set team name>', ownerPrincipal: '<set owner>' });
 });
 
 test('MONO-1492: issueOnlyLane in new-shape settings is accepted without errors or rewrite offers', async t => {
   for (const lane of [
     { enabled: true, ownerPrincipal: owner },
     { enabled: false },
+    { enabled: '<set team name>' },
     { ownerPrincipal: owner },
     { enabled: true, ownerPrincipal: '  ' },
     {},
