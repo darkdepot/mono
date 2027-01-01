@@ -458,7 +458,8 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
     ? modelMatchesLatestOrLive(openBase, stageModelName)
     : openBase === session.model || (!sources.model && modelMatchesLatestOrLive(openBase, session.model));
   const answer = { role, engine, model, effort, chosen, effortSource };
-  // A new idea in Workbench always gets its own clean child session; existing project stages and CLI --log keep model splitting.
+  // A new idea in Workbench always gets its own top-level (sibling) session; existing project stages and CLI --log keep model splitting.
+  // Next initiative projects and repair sessions without an existing session open directly via spawn_agent (relation: "sibling").
   const alwaysSplit = newIdea && !log;
   if (!alwaysSplit && !running && (!chosen || (sameProgram && sameModel))) return { ...answer, spawnAgent: null };
   // A resumed session keeps its model and effort; a latest/live next role may continue a pre-upgrade session of the same family/line.
@@ -499,7 +500,22 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const orchRef = orchestratorId
     ? `сессии оркестратора (${orchestratorId})`
     : 'сессии оркестратора (найди её через `list_agents` со `scope: "workbench"`)';
-  const text = [...(log ? [] : [`Владелец просит: назови эту сессию «${name}» инструментом \`rename_session\`.`]),
+  const text = log
+    ? [
+      newIdea
+        ? `Ты ведёшь этап «${label}» новой идеи (продуктовый код на этом этапе не правь): масштаб определится в разговоре (отказ, задача, проект или инициатива).${lead ? ' ' + LEADS[lead] : ''}`
+        : `Ты ведёшь этап «${label}» проекта ${project}.${lead ? ' ' + LEADS[lead] : ''}`,
+      ...(task ? [`Слова владельца:\n${fs.readFileSync(task, 'utf8').trim()}`] : []),
+      `Прочитай целиком и выполни скилл этапа: ${path.join(pack, 'skills', role.slice('stage-'.length), 'SKILL.md')}. Корень Mono: ${pack}, файлы Mono бери только оттуда.`,
+      configLine,
+      (newIdea ? '' : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. ') + 'Делай только этот этап.',
+      newIdea
+        ? 'Верни открывшей сессии итог одним из четырёх исходов (отказ с причиной и условием смены мнения; задача — ключ, ссылка, UUID, подтверждённое согласие и стартовать ли сразу; проект — ссылка, кто ведёт и бриф при наличии; инициатива — ссылка, кто ведёт и готовый к старту первый проект) либо вопрос владельцу.'
+        : 'Верни открывшей сессии ссылку на записанный в Linear результат этапа или вопрос владельцу.',
+      `Только в итоговом возврате открывшей сессии (не в репликах владельцу и не в комментарии проекта) добавь последней строкой: «${modelLine}». Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`,
+    ].join('\n\n')
+    : [
+      `Владелец просит: назови эту сессию «${name}» инструментом \`rename_session\`.`,
       newIdea
         ? `Ты ведёшь новую работу от мысли до готового пакета задач и записи старта в отдельной сессии верхнего уровня (до выбора масштаба это сессия идеи, после — сессия проекта, задачи или инициативы; вторую сессию после согласия не открывай; исполнителей кода не запускай — это делает только сессия оркестратора; продуктовый код здесь не правь).${lead ? ' ' + LEADS[lead] : ''}`
         : `Ты ведёшь этап «${label}» проекта ${project}.${lead ? ' ' + LEADS[lead] : ''}`,
@@ -507,11 +523,11 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
       `Прочитай целиком и выполни скилл этапа: ${path.join(pack, 'skills', role.slice('stage-'.length), 'SKILL.md')}. Корень Mono: ${pack}, файлы Mono бери только оттуда.`,
       configLine,
       newIdea
-        ? `С владельцем говоришь только ты: дочерние этапы открывай через \`spawn_agent\` (\`relation: "child"\`), их результат и вопросы показывай владельцу сама, а после итога архивируй (сессию, открытую по просьбе владельца или где он общается напрямую, не архивируй, пока он не закроет тему). Перед нарезкой задач проверь пересечения: прочитай начатые и ближайшие задачи продукта в Linear и одним сообщением спроси ${orchRef}; молчание работу не останавливает.`
-        : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта. Делай только этот этап: с владельцем напрямую не пиши (если он сам написал сюда, ответь как обычно), результат и вопросы верни сессии проекта.',
+        ? `С владельцем говоришь только ты: дочерние этапы открывай через \`spawn_agent\` (\`relation: "child"\`), их результат и вопросы показывай владельцу сама, а после итога архивируй (сессию по просьбе владельца или где он общается напрямую не архивируй, пока он не закроет тему). Перед нарезкой задач сверь пересечения: прочитай начатые и ближайшие задачи продукта в Linear, одним сообщением спроси ${orchRef} (молчание не блокирует) и передай итог сверки дочернему Handoff, если он вынесен отдельно.`
+        : 'Документы, решения и согласия прошлых этапов читай в Linear по ссылке проекта (для Handoff опирайся на итог сверки пересечений от сессии проекта). Делай только этот этап: с владельцем напрямую не пиши (если он сам написал сюда, ответь как обычно), в сессию оркестратора не пиши, дочерние сессии и второе мнение не открывай — верни результат, вопросы владельцу или запрос на второе мнение сессии проекта.',
       newIdea
-        ? `Готовый пакет и запись старта (или согласованную задачу, отказ либо инициативу с первым проектом) передай ${orchRef} через \`message_agent\`.`
-        : 'Верни сессии проекта ссылку на записанный в Linear результат этапа или вопросы владельцу.',
+        ? `Готовый пакет и запись старта (а если итог — одна задача, то ссылку на неё и запись согласия; либо отказ / инициативу с первым проектом) передай ${orchRef} через \`message_agent\`.`
+        : 'Верни сессии проекта ссылку на записанный в Linear результат этапа (для Handoff — пакет и запись старта) или вопросы владельцу.',
       `Только в итоговом возврате ${newIdea ? 'сессии оркестратора' : 'сессии проекта'} (не в репликах владельцу и не в комментарии проекта) добавь последней строкой: «${modelLine}». Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`,
     ].join('\n\n');
   if (log) return { route: { ...(running ?? route), role }, task: text };

@@ -718,6 +718,13 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
     title: 'Фильтр', task: words, openTarget: 'claude', openModel: claude, log: path.join(f.dir, 'idea3.jsonl') });
   assert.equal(cliCross.route.engine, 'codex');
   assert.ok(cliCross.task.includes(path.join(root, 'skills/idea/SKILL.md')));
+  assert.match(cliCross.task, /Верни открывшей сессии итог/);
+  assert.match(cliCross.task, /Только в итоговом возврате открывшей сессии/);
+  assert.doesNotMatch(cliCross.task, /rename_session|spawn_agent|message_agent|list_agents|вторую сессию|архивируй|пересечения/);
+  const cliProjectStage = stageSession({ role: 'stage-handoff', file: makeCfg('cross-h.json', { 'stage-handoff': { engine: 'codex', model: 'gpt-fixture-pin', effort: 'low' } }),
+    project: 'https://linear.app/fixture/project/one', lead: 'project', openTarget: 'claude', openModel: claude, log: path.join(f.dir, 'handoff.jsonl') });
+  assert.match(cliProjectStage.task, /Верни открывшей сессии ссылку/);
+  assert.doesNotMatch(cliProjectStage.task, /rename_session|spawn_agent|message_agent|сессию оркестратора/);
 
   // 4. U1: existing project stages (including stage-idea with --project) keep previous model-splitting rule.
   const project = 'https://linear.app/fixture/project/one';
@@ -749,7 +756,8 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
   assert.equal(parsedIdea.name, 'Своя сессия до пакета');
   assert.match(parsedIdea.task, /^Владелец просит: назови эту сессию «Своя сессия до пакета» инструментом `rename_session`\./);
   assert.match(parsedIdea.task, /сессии оркестратора \(orch-session-42\)/);
-  assert.match(parsedIdea.task, /Перед нарезкой задач проверь пересечения/);
+  assert.match(parsedIdea.task, /Перед нарезкой задач сверь пересечения/);
+  assert.match(parsedIdea.task, /если итог — одна задача, то ссылку на неё и запись согласия/);
 
   const handoffCfg = makeCfg('handoff-codex.json', { 'stage-handoff': { engine: 'codex', model: 'gpt-fixture-pin', effort: 'high' } });
   for (const leadFlag of ['orchestrator', 'project']) {
@@ -762,6 +770,9 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
     assert.equal(parsedChild.name, 'Пакет задач');
     assert.match(parsedChild.task, /^Владелец просит: назови эту сессию «Пакет задач» инструментом `rename_session`\./);
     assert.match(parsedChild.task, /Ведёт сессия проекта\./);
+    assert.match(parsedChild.task, /в сессию оркестратора не пиши/);
+    assert.match(parsedChild.task, /дочерние сессии и второе мнение не открывай/);
+    assert.match(parsedChild.task, /итог сверки пересечений от сессии проекта/);
     assert.doesNotMatch(parsedChild.task, /Ведёт оркестратор\./);
   }
 });
