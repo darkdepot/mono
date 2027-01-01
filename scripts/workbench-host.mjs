@@ -321,7 +321,9 @@ export function hostKind(_role, budget = processBudget()) {
   if (process.env.CLAUDE_DESKTOP || process.env.ELECTRON_RUN_AS_NODE) return 'desktop';
   if (process.env.TERM_PROGRAM || process.env.TMUX || process.env.SSH_TTY) return 'cli';
   if (chat) return 'legacy';
-  if (claudeSessionEnv(process.env, { confirmedClaude: owner?.client === 'claude' }) && (inWorker || isWorkbenchWorkspace(cwd, readies()))) {
+  if (claudeSessionEnv(process.env, { confirmedClaude: owner?.client === 'claude' }) &&
+      (inWorker || isWorkbenchWorkspace(cwd, readies())) &&
+      detectWorkerChild() === 'claude') {
     return 'workbench';
   }
   const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
