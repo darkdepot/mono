@@ -755,7 +755,7 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
   assert.equal(parsedIdea.relation, 'sibling');
   assert.equal(parsedIdea.name, 'Своя сессия до пакета');
   assert.match(parsedIdea.task, /^Владелец просит: назови эту сессию «Своя сессия до пакета» инструментом `rename_session`\./);
-  assert.match(parsedIdea.task, /сессии оркестратора \(orch-session-42\)/);
+  assert.match(parsedIdea.task, /спроси у сессии оркестратора \(orch-session-42\)/);
   assert.match(parsedIdea.task, /Перед нарезкой задач сверь пересечения/);
   assert.match(parsedIdea.task, /если итог — одна задача, то ссылку на неё и запись согласия/);
 
