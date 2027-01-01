@@ -5,45 +5,16 @@ unset CDPATH
 # Thin POSIX launcher for the native Mono binary.
 # Order: MONO_BIN -> local dev cache -> release cache -> verified release download.
 
-work_dir=""
-slot_claim=""
-slot_owner=""
-reclaim_dir=""
-child_pid=""
-pack_root=""
+work_dir=""; busy_dir=""; child_pid=""; pack_root=""
 
 fail() { printf 'mono: %s\n' "$1" >&2; exit 1; }
 
-remove_work_dir() {
-  if [ -n "$work_dir" ] && [ -d "$work_dir" ] && [ ! -L "$work_dir" ]; then
-    rm -rf -- "$work_dir" 2>/dev/null || :
-  fi
-  work_dir=""
-}
-
-release_reclaim_dir() {
-  if [ -n "$reclaim_dir" ] && [ -d "$reclaim_dir" ] && [ ! -L "$reclaim_dir" ]; then
-    rm -rf -- "$reclaim_dir" 2>/dev/null || :
-  fi
-  reclaim_dir=""
-}
-
-release_build_slot() {
-  if [ -n "$slot_claim" ] && [ -n "$slot_owner" ] && [ -d "$slot_claim" ] && [ ! -L "$slot_claim" ]; then
-    cur_owner="$(LC_ALL=C awk -F '\t' 'NR==1 { print $1 }' "$slot_claim/owner" 2>/dev/null || :)"
-    if [ "$cur_owner" = "$slot_owner" ]; then
-      rm -rf -- "$slot_claim" 2>/dev/null || :
-    fi
-  fi
-  slot_claim=""
-  slot_owner=""
-}
+rm_dir_safe() { [ -n "$1" ] && [ -d "$1" ] && [ ! -L "$1" ] && rm -rf -- "$1" 2>/dev/null || :; }
 
 cleanup() {
   if [ -n "$child_pid" ]; then kill "$child_pid" 2>/dev/null || :; wait "$child_pid" 2>/dev/null || :; child_pid=""; fi
-  release_reclaim_dir
-  release_build_slot
-  remove_work_dir
+  rm_dir_safe "$busy_dir"; busy_dir=""
+  rm_dir_safe "$work_dir"; work_dir=""
 }
 
 on_signal() { sig="$1"; cleanup; trap - "$sig" EXIT; kill -s "$sig" "$$"; }
@@ -53,7 +24,7 @@ trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 trap 'on_signal HUP' HUP
 
-try_read_version() {
+read_version() {
   [ -n "$pack_root" ] || return 1
   version_file="$pack_root/VERSION"
   [ -f "$version_file" ] && [ -r "$version_file" ] || return 1
@@ -86,13 +57,9 @@ exec_target() {
   case "$target_bin" in /*|./*|../*) ;; *) target_bin="./$target_bin" ;; esac
   unset MONO_VERSION
   [ -n "$pack_root" ] || pack_root="$(resolve_pack_root "$0" 2>/dev/null || :)"
-  if pack_ver="$(try_read_version 2>/dev/null)"; then
-    MONO_VERSION="$pack_ver"
-    export MONO_VERSION
-  fi
-  release_reclaim_dir
-  release_build_slot
-  remove_work_dir
+  if pack_ver="$(read_version)"; then MONO_VERSION="$pack_ver"; export MONO_VERSION; fi
+  rm_dir_safe "$busy_dir"; busy_dir=""
+  rm_dir_safe "$work_dir"; work_dir=""
   trap - EXIT INT TERM HUP
   exec "$target_bin" "$@"
 }
@@ -119,14 +86,18 @@ is_sha256() {
   [ "${#1}" -eq 64 ]
 }
 
-sha256_of() {
+sha256_raw() {
   if command -v sha256sum >/dev/null 2>&1; then
-    if [ "$#" -gt 0 ]; then raw_sum="$(sha256sum -- "$1")" || return 1; else raw_sum="$(sha256sum)" || return 1; fi
+    if [ "$#" -gt 0 ]; then sha256sum -- "$@"; else sha256sum; fi
   elif command -v shasum >/dev/null 2>&1; then
-    if [ "$#" -gt 0 ]; then raw_sum="$(shasum -a 256 -- "$1")" || return 1; else raw_sum="$(shasum -a 256)" || return 1; fi
+    if [ "$#" -gt 0 ]; then shasum -a 256 -- "$@"; else shasum -a 256; fi
   else
     fail "neither sha256sum nor shasum found in PATH"
   fi
+}
+
+sha256_of() {
+  raw_sum="$(sha256_raw "$@")" || return 1
   parsed_sum="$(printf '%s\n' "$raw_sum" | LC_ALL=C awk '{ s = $1; sub(/^\\/, "", s); print tolower(s) }')"
   is_sha256 "$parsed_sum" || return 1
   printf '%s\n' "$parsed_sum"
@@ -134,53 +105,22 @@ sha256_of() {
 
 sha256_batch() {
   [ "$#" -gt 0 ] || return 0
-  if command -v sha256sum >/dev/null 2>&1; then
-    raw_sums="$(sha256sum -- "$@")" || return 1
-  elif command -v shasum >/dev/null 2>&1; then
-    raw_sums="$(shasum -a 256 -- "$@")" || return 1
-  else
-    fail "neither sha256sum nor shasum found in PATH"
-  fi
-  printf '%s\n' "$raw_sums" | LC_ALL=C awk '
-    {
-      sub(/\r$/, "")
-      if ($0 == "") next
-      sp = index($0, " ")
-      if (sp <= 1) exit 2
-      h = substr($0, 1, sp - 1)
-      sub(/^\\/, "", h)
-      h = tolower(h)
-      if (length(h) != 64 || h ~ /[^0-9a-f]/) exit 2
-      rest = substr($0, sp + 1)
-      c = substr(rest, 1, 1)
-      if (c == " " || c == "*") rest = substr(rest, 2)
-      print h "  " rest
-    }
-  '
-}
-
-host_tag() {
-  ht="$(uname -n 2>/dev/null | LC_ALL=C tr -cd '0-9A-Za-z_-' || :)"
-  [ -n "$ht" ] || ht="host"
-  printf '%s\n' "$ht"
-}
-
-proc_instance_id() {
-  if [ -r "/proc/$1/stat" ] && [ -r /proc/sys/kernel/random/boot_id ]; then
-    pi_boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || :)"
-    pi_start="$(LC_ALL=C awk '{ sub(/^.*\) /, ""); print $20; exit }' "/proc/$1/stat" 2>/dev/null || :)"
-    if [ -n "$pi_boot" ] && [ -n "$pi_start" ]; then
-      printf '%s:%s\n' "$pi_boot" "$pi_start"
-      return 0
-    fi
-  fi
-  command -v ps >/dev/null 2>&1 || return 0
-  LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | LC_ALL=C awk 'NR==1 { $1=$1; print }'
+  raw_sums="$(sha256_raw "$@")" || return 1
+  printf '%s\n' "$raw_sums" | LC_ALL=C awk '{
+    sub(/\r$/, ""); if ($0 == "") next
+    sp = index($0, " "); if (sp <= 1) exit 2
+    h = tolower(substr($0, 1, sp - 1)); sub(/^\\/, "", h)
+    if (length(h) != 64 || h ~ /[^0-9a-f]/) exit 2
+    rest = substr($0, sp + 1); c = substr(rest, 1, 1)
+    if (c == " " || c == "*") rest = substr(rest, 2)
+    print h "  " rest
+  }'
 }
 
 make_work_dir() {
   wd_parent="$1"; wd_ts="$(date +%s 2>/dev/null || printf 0)"; wd_i=0
-  wd_host="$(host_tag)"
+  wd_host="$(uname -n 2>/dev/null | LC_ALL=C tr -cd '0-9A-Za-z_-' || :)"
+  [ -n "$wd_host" ] || wd_host="host"
   while :; do
     wd_try="$wd_parent/.tmp.$wd_host.$$.$wd_ts.$wd_i"
     work_dir="$wd_try"
@@ -217,243 +157,91 @@ native_list_files() {
     -type f \( -name 'workspace.blood' -o -name 'package.lock' -o -name '*.blood' -o -name '*.c' -o -name '*.h' \) -print)
 }
 
-native_hash_files() {
-  nh_root="$1"; nh_list="$2"
-  (
-    cd -- "$nh_root" || exit 1
+native_fingerprint() {
+  fp_root="$1"
+  fp_raw="$(native_list_files "$fp_root")" || return 1
+  fp_files="$(printf '%s\n' "$fp_raw" | LC_ALL=C sort)" || return 1
+  fp_hashes="$(
+    cd -- "$fp_root" || exit 1
     set --
     while IFS= read -r rel_file; do
       [ -n "$rel_file" ] || continue
       set -- "$@" "$rel_file"
     done <<EOF
-$nh_list
+$fp_files
 EOF
     sha256_batch "$@"
-  )
-}
-
-native_fingerprint() {
-  fp_root="$1"
-  fp_raw="$(native_list_files "$fp_root")" || return 1
-  fp_files="$(printf '%s\n' "$fp_raw" | LC_ALL=C sort)" || return 1
-  fp_hashes="$(native_hash_files "$fp_root" "$fp_files")" || return 1
+  )" || return 1
   printf 'platform=%s\n%s\n' "$platform" "$fp_hashes" | sha256_of
 }
 
-write_slot_owner() {
-  ws_dir="$1"; ws_tok="$2"; ws_host="$3"; ws_id="$4"; ws_ts="$5"
-  printf '%s\t%s\t%s\t%s\t%s\n' "$ws_tok" "$ws_host" "$$" "$ws_id" "$ws_ts" > "$ws_dir/owner.tmp" \
-    && mv -f -- "$ws_dir/owner.tmp" "$ws_dir/owner"
-}
-
-slot_is_stale() {
-  si_dir="$1"; si_host="$2"; si_now="$3"
-  si_line=""
-  if [ -r "$si_dir/owner" ]; then
-    IFS= read -r si_line < "$si_dir/owner" 2>/dev/null || :
+claim_shared_src() {
+  cs_root="$1"; using_shared=0; snap_dir="$work_dir/src"
+  [ ! -L "$cs_root" ] && { [ ! -e "$cs_root" ] || [ -d "$cs_root" ]; } || return 0
+  mkdir -p -- "$cs_root" 2>/dev/null || return 0
+  [ ! -L "$cs_root" ] && [ -d "$cs_root" ] || return 0
+  cs_root="$(cd -P -- "$cs_root" && pwd -P)" || return 0
+  cs_busy="$cs_root/busy"
+  if mkdir -- "$cs_busy" 2>/dev/null; then
+    busy_dir="$cs_busy"; snap_dir="$cs_root/src"; using_shared=1; return 0
   fi
-  if [ -z "$si_line" ]; then
-    # Empty busy dir without owner file: only reclaim after 1 minute (never race a fresh winner).
-    [ -n "$(find "$si_dir" -prune -mmin +1 2>/dev/null || :)" ]
-    return $?
-  fi
-  si_ohost="$(printf '%s\n' "$si_line" | LC_ALL=C awk -F '\t' '{ print $2 }')"
-  si_opid="$(printf '%s\n' "$si_line" | LC_ALL=C awk -F '\t' '{ print $3 }')"
-  si_oid="$(printf '%s\n' "$si_line" | LC_ALL=C awk -F '\t' '{ print $4 }')"
-  si_ots="$(printf '%s\n' "$si_line" | LC_ALL=C awk -F '\t' '{ print $5 }')"
-  if [ "$si_ohost" = "$si_host" ] && [ -n "$si_opid" ] && [ -n "$si_oid" ] \
-    && { [ -r /proc/sys/kernel/random/boot_id ] || command -v ps >/dev/null 2>&1; }; then
-    si_cur="$(proc_instance_id "$si_opid")"
-    if [ -n "$si_cur" ]; then
-      [ "$si_cur" != "$si_oid" ]
-      return $?
+  if [ -d "$cs_busy" ] && [ ! -L "$cs_busy" ] && [ -n "$(find "$cs_busy" -prune -mmin +10 2>/dev/null || :)" ]; then
+    cs_stale="$cs_root/.stale.$$.$(date +%s 2>/dev/null || printf 0)"
+    if mv -- "$cs_busy" "$cs_stale" 2>/dev/null; then
+      rm -rf -- "$cs_stale" 2>/dev/null || :
+      if mkdir -- "$cs_busy" 2>/dev/null; then
+        busy_dir="$cs_busy"; snap_dir="$cs_root/src"; using_shared=1
+      fi
     fi
-    ! kill -0 "$si_opid" 2>/dev/null
-    return $?
   fi
-  case "$si_ots" in
-    ''|*[!0-9]*) return 1 ;;
-    *) [ $((si_now - si_ots)) -ge 600 ] ;;
-  esac
 }
 
-slot_paths_safe() {
-  sp_slot="$1"; sp_src="$2"
-  [ ! -L "$sp_slot" ] && [ ! -L "$sp_src" ] || return 1
-  if [ -e "$sp_slot" ] && [ ! -d "$sp_slot" ]; then return 1; fi
-  if [ -e "$sp_src" ] && [ ! -d "$sp_src" ]; then return 1; fi
-  return 0
+copy_files_cp_p() {
+  while IFS= read -r rel_file; do
+    [ -n "$rel_file" ] || continue
+    [ ! -e "$cp_dst/$rel_file" ] || [ -f "$cp_dst/$rel_file" ] || return 1
+    rel_dir="$(dirname -- "$rel_file")"
+    mkdir -p -- "$cp_dst/$rel_dir" 2>/dev/null || return 1
+    cp -p -- "$cp_src/$rel_file" "$cp_dst/$rel_file" 2>/dev/null \
+      || { rm -f -- "$cp_dst/$rel_file" 2>/dev/null && cp -p -- "$cp_src/$rel_file" "$cp_dst/$rel_file" 2>/dev/null; } \
+      || return 1
+  done <<EOF
+$cp_files
+EOF
 }
 
-use_ephemeral_build_dir() {
-  make_work_dir "$dev_root"
-  snap_dir="$work_dir/src"
-  tmp_bin="$work_dir/mono"
-  list_dir="$work_dir"
-  using_slot=0
-}
-
-claim_build_slot() {
-  cb_root="$1"; cb_i=0; using_slot=0
-  cb_host="$(host_tag)"
-  cb_id="$(proc_instance_id "$$")"
-  cb_now="$(date +%s 2>/dev/null || printf 0)"
-  while [ "$cb_i" -lt 4 ]; do
-    cb_try="$cb_root/slot-$cb_i.busy"
-    cb_slot="$cb_root/slot-$cb_i"
-    cb_src="$cb_slot/src"
-    if ! slot_paths_safe "$cb_slot" "$cb_src"; then
-      cb_i=$((cb_i + 1))
-      continue
-    fi
-    cb_attempts=0
-    while [ "$cb_attempts" -lt 2 ]; do
-      cb_tok="${cb_host}.$$.${cb_now}.${cb_i}.${cb_attempts}"
-      if mkdir -- "$cb_try" 2>/dev/null; then
-        if write_slot_owner "$cb_try" "$cb_tok" "$cb_host" "$cb_id" "$cb_now" && slot_paths_safe "$cb_slot" "$cb_src"; then
-          slot_claim="$cb_try"
-          slot_owner="$cb_tok"
-          snap_dir="$cb_src"
-          tmp_bin="$cb_try/mono"
-          list_dir="$cb_try"
-          using_slot=1
-          return 0
-        fi
-        rm -rf -- "$cb_try" 2>/dev/null || :
-        break
-      fi
-      # Disappeared between mkdir and check: retry once; if parent unwritable, fall back.
-      if [ ! -e "$cb_try" ] && [ ! -L "$cb_try" ]; then
-        [ -w "$cb_root" ] || break
-        cb_attempts=$((cb_attempts + 1))
-        continue
-      fi
-      [ -d "$cb_try" ] && [ ! -L "$cb_try" ] || break
-      if [ "$cb_attempts" -eq 0 ] && slot_is_stale "$cb_try" "$cb_host" "$cb_now"; then
-        cb_rc="$cb_root/slot-$cb_i.reclaim"
-        if mkdir -- "$cb_rc" 2>/dev/null; then
-          reclaim_dir="$cb_rc"
-          if [ -d "$cb_try" ] && [ ! -L "$cb_try" ] && slot_is_stale "$cb_try" "$cb_host" "$cb_now"; then
-            rm -rf -- "$cb_try" 2>/dev/null || :
-            cb_tok="${cb_host}.$$.${cb_now}.${cb_i}.1"
-            if mkdir -- "$cb_try" 2>/dev/null; then
-              if write_slot_owner "$cb_try" "$cb_tok" "$cb_host" "$cb_id" "$cb_now" && slot_paths_safe "$cb_slot" "$cb_src"; then
-                slot_claim="$cb_try"
-                slot_owner="$cb_tok"
-                snap_dir="$cb_src"
-                tmp_bin="$cb_try/mono"
-                list_dir="$cb_try"
-                using_slot=1
-                release_reclaim_dir
-                return 0
-              fi
-              rm -rf -- "$cb_try" 2>/dev/null || :
-            fi
-          fi
-          release_reclaim_dir
-        fi
-      fi
-      break
-    done
-    cb_i=$((cb_i + 1))
-  done
-  use_ephemeral_build_dir
-}
-
-no_symlink_ancestors() {
-  nsa_root="$1"; nsa_rel="$2"
-  nsa_cur="$nsa_root"
-  [ ! -L "$nsa_cur" ] || return 1
-  case "$nsa_rel" in .|./) return 0 ;; esac
-  nsa_rest="${nsa_rel#./}"
-  while [ -n "$nsa_rest" ]; do
-    nsa_part="${nsa_rest%%/*}"
-    if [ "$nsa_part" = "$nsa_rest" ]; then nsa_rest=""; else nsa_rest="${nsa_rest#*/}"; fi
-    [ -n "$nsa_part" ] && [ "$nsa_part" != "." ] || continue
-    nsa_cur="$nsa_cur/$nsa_part"
-    [ ! -L "$nsa_cur" ] || return 1
-  done
-  return 0
-}
-
+# Overwrite in place with cp -p to keep file inodes: Blood recompiles unchanged files if rm -rf recreates inodes.
 sync_native_sources() {
-  cp_src="$1"; cp_dst="$2"; cp_meta="$3"
+  cp_src="$1"; cp_dst="$2"
   cp_raw="$(native_list_files "$cp_src")" || return 1
   cp_files="$(printf '%s\n' "$cp_raw" | LC_ALL=C sort)" || return 1
-  [ ! -L "$cp_dst" ] || return 1
+  need_reset=0
+  if [ -L "$cp_dst" ] || { [ -e "$cp_dst" ] && [ ! -d "$cp_dst" ]; }; then
+    need_reset=1
+  elif [ -d "$cp_dst" ] && [ -n "$(find "$cp_dst" -type l -print 2>/dev/null || :)" ]; then
+    need_reset=1
+  elif [ -d "$cp_dst" ]; then
+    dst_files="$(cd -- "$cp_dst" && find . -type f -print | LC_ALL=C sort)" || need_reset=1
+    if [ "$need_reset" -eq 0 ] && [ -n "$dst_files" ]; then
+      has_extra="$(printf '%s\n\n%s\n' "$cp_files" "$dst_files" | LC_ALL=C awk '/^$/{s=1;next} !s{k[$0]=1;next} !($0 in k){print 1;exit}')" || need_reset=1
+      [ -z "$has_extra" ] || need_reset=1
+    fi
+  fi
+  [ "$need_reset" -eq 0 ] || rm -rf -- "$cp_dst" || return 1
   mkdir -p -- "$cp_dst" || return 1
-  [ ! -L "$cp_dst" ] && [ -d "$cp_dst" ] || return 1
-  wanted_file="$cp_meta/wanted.list"
-  src_sums_file="$cp_meta/src.sums"
-  dst_sums_file="$cp_meta/dst.sums"
-  printf '%s\n' "$cp_files" > "$wanted_file" || return 1
-  native_hash_files "$cp_src" "$cp_files" > "$src_sums_file" || return 1
-  existing_files="$(cd -- "$cp_dst" && find . \( -type f -o -type l \) -print)" || return 1
-  if [ -n "$existing_files" ]; then
-    stale_files="$(printf '%s\n' "$existing_files" | LC_ALL=C awk 'NR==FNR { keep[$0] = 1; next } $0 != "" && !($0 in keep) { print }' "$wanted_file" -)" || return 1
-    if [ -n "$stale_files" ]; then
-      while IFS= read -r stale_rel; do
-        [ -n "$stale_rel" ] || continue
-        rm -f -- "$cp_dst/$stale_rel" || return 1
-      done <<EOF
-$stale_files
-EOF
-    fi
-    kept_dst_files="$(cd -- "$cp_dst" && find . -type f -print | LC_ALL=C sort)" || return 1
-    if [ -n "$kept_dst_files" ]; then
-      native_hash_files "$cp_dst" "$kept_dst_files" > "$dst_sums_file" 2>/dev/null || printf '' > "$dst_sums_file" || return 1
-    else
-      printf '' > "$dst_sums_file" || return 1
-    fi
-  else
-    printf '' > "$dst_sums_file" || return 1
-  fi
-  if [ -s "$dst_sums_file" ]; then
-    changed_files="$(LC_ALL=C awk '
-      NR==FNR {
-        if (length($0) > 66) dst[substr($0, 67)] = substr($0, 1, 64)
-        next
-      }
-      length($0) > 66 {
-        h = substr($0, 1, 64)
-        f = substr($0, 67)
-        if (!(f in dst) || dst[f] != h) print f
-      }
-    ' "$dst_sums_file" "$src_sums_file")" || return 1
-  else
-    changed_files="$cp_files"
-  fi
-  if [ -n "$changed_files" ]; then
-    while IFS= read -r rel_file; do
-      [ -n "$rel_file" ] || continue
-      rel_dir="$(dirname -- "$rel_file")"
-      no_symlink_ancestors "$cp_dst" "$rel_dir" || return 1
-      if [ -d "$cp_dst/$rel_file" ] && [ ! -L "$cp_dst/$rel_file" ]; then
-        rm -rf -- "$cp_dst/$rel_file" || return 1
-      fi
-      mkdir -p -- "$cp_dst/$rel_dir" || return 1
-      rm -f -- "$cp_dst/$rel_file" || return 1
-      cp -- "$cp_src/$rel_file" "$cp_dst/$rel_file" || return 1
-    done <<EOF
-$changed_files
-EOF
+  if ! copy_files_cp_p; then
+    rm -rf -- "$cp_dst" && mkdir -p -- "$cp_dst" && copy_files_cp_p || return 1
   fi
 }
 
 snapshot_and_build() {
-  sb_pre_hash="$1"
-  sb_ok=0; sb_try=0
+  sb_pre_hash="$1"; sb_ok=0; sb_try=0
   while [ "$sb_try" -lt 4 ]; do
-    if [ "$sb_try" -gt 0 ]; then
-      sb_pre_hash="$(native_fingerprint "$pack_root/native")" || fail "failed to hash native/ sources"
-    fi
-    sync_native_sources "$pack_root/native" "$snap_dir" "$list_dir" || return 2
+    [ "$sb_try" -eq 0 ] || sb_pre_hash="$(native_fingerprint "$pack_root/native")" || fail "failed to hash native/ sources"
+    sync_native_sources "$pack_root/native" "$snap_dir" || return 2
     snap_hash="$(native_fingerprint "$snap_dir")" || return 2
     is_sha256 "$snap_hash" || return 2
-    if [ "$snap_hash" = "$sb_pre_hash" ]; then
-      sb_ok=1
-      break
-    fi
+    if [ "$snap_hash" = "$sb_pre_hash" ]; then sb_ok=1; break; fi
     sb_try=$((sb_try + 1))
   done
   [ "$sb_ok" -eq 1 ] || fail "native/ sources kept changing during snapshot"
@@ -461,25 +249,13 @@ snapshot_and_build() {
   [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && return 10
   (cd -- "$snap_dir" && exec "$blood_bin" build --release --opt 3 -o "$tmp_bin" mono_cli.main >&2) &
   child_pid=$!; if wait "$child_pid"; then build_rc=0; else build_rc=$?; fi; child_pid=""
+  post_hash="$(native_fingerprint "$snap_dir" 2>/dev/null || :)"
+  if [ "$post_hash" != "$snap_hash" ]; then rm -f -- "$tmp_bin" 2>/dev/null || :; return 3; fi
   [ "$build_rc" -eq 0 ] || fail "local blood build failed (exit $build_rc)"
   [ -s "$tmp_bin" ] || fail "local blood build produced an empty binary"
-  post_hash="$(native_fingerprint "$snap_dir" 2>/dev/null || :)"
-  if [ "$post_hash" != "$snap_hash" ]; then
-    rm -f -- "$tmp_bin" 2>/dev/null || :
-    return 3
-  fi
   mkdir -p -- "$dev_dir" || fail "cannot create dev cache directory: $dev_dir"
   chmod 0755 "$tmp_bin" && mv -f -- "$tmp_bin" "$dev_bin" || fail "cannot install built binary into cache"
   return 0
-}
-
-read_version() {
-  version_file="$pack_root/VERSION"
-  [ -f "$version_file" ] && [ -r "$version_file" ] || fail "VERSION file not found: $version_file"
-  ver="$(tr -d '\r' < "$version_file")"
-  case "$ver" in ''|*[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._+-]*|*..*|.*|*.) fail "invalid VERSION value: $ver" ;; esac
-  printf '%s\n' "$ver" | LC_ALL=C awk '/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/ { ok=1 } END { exit(ok ? 0 : 1) }' || fail "invalid VERSION format: $ver"
-  printf '%s\n' "$ver"
 }
 
 resolve_mono_home() {
@@ -557,34 +333,24 @@ if [ "${MONO_RELEASE_ONLY:-0}" != "1" ] && [ -f "$pack_root/native/workspace.blo
     [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
     mkdir -p -- "$dev_root" || fail "cannot create dev cache directory: $dev_root"
     dev_root="$(cd -P -- "$dev_root" && pwd -P)"
-    slots_root="$dev_cache_base/mono/dev-work"
-    using_slot=0
-    if [ ! -L "$slots_root" ] && { [ ! -e "$slots_root" ] || [ -d "$slots_root" ]; } && mkdir -p -- "$slots_root" 2>/dev/null; then
-      slots_root="$(cd -P -- "$slots_root" && pwd -P)"
-      claim_build_slot "$slots_root"
-    else
-      use_ephemeral_build_dir
-    fi
+    make_work_dir "$dev_root"
+    tmp_bin="$work_dir/mono"
+    claim_shared_src "$dev_cache_base/mono/dev-work"
     if snapshot_and_build "$dev_hash"; then sb_rc=0; else sb_rc=$?; fi
-    if [ "$sb_rc" -eq 0 ] || [ "$sb_rc" -eq 10 ]; then
-      exec_target "$dev_bin" "$@"
-    fi
-    # Slot snapshot changed mid-build or failed symlink check: fall back once to isolated temp dir.
-    if [ "$using_slot" -eq 1 ] && { [ "$sb_rc" -eq 2 ] || [ "$sb_rc" -eq 3 ]; }; then
-      release_build_slot
-      use_ephemeral_build_dir
+    if [ "$sb_rc" -eq 0 ] || [ "$sb_rc" -eq 10 ]; then exec_target "$dev_bin" "$@"; fi
+    # Shared snapshot changed or failed mid-build: fall back once to this process's temp dir.
+    if [ "$using_shared" -eq 1 ] && { [ "$sb_rc" -eq 2 ] || [ "$sb_rc" -eq 3 ]; }; then
+      rm_dir_safe "$busy_dir"; busy_dir=""; using_shared=0; snap_dir="$work_dir/src"
       fresh_hash="$(native_fingerprint "$pack_root/native")" || fail "failed to hash native/ sources"
       if snapshot_and_build "$fresh_hash"; then sb_rc=0; else sb_rc=$?; fi
-      if [ "$sb_rc" -eq 0 ] || [ "$sb_rc" -eq 10 ]; then
-        exec_target "$dev_bin" "$@"
-      fi
+      if [ "$sb_rc" -eq 0 ] || [ "$sb_rc" -eq 10 ]; then exec_target "$dev_bin" "$@"; fi
     fi
     fail "local build snapshot could not be verified"
   fi
 fi
 
 # 3. Release cache (<mono_home>/bin/<version>/mono-<platform>).
-version="$(read_version)"
+version="$(read_version)" || fail "invalid or missing VERSION file: $pack_root/VERSION"
 mono_home="$(resolve_mono_home)"
 release_dir="$mono_home/bin/$version"; release_bin="$release_dir/mono-$platform"
 [ -f "$release_bin" ] && [ -x "$release_bin" ] && [ -s "$release_bin" ] && exec_target "$release_bin" "$@"
