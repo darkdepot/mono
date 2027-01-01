@@ -48,9 +48,8 @@ sources:
 | [`settings-check.md`](../../references/settings-check.md) | Проверка настроек и переход на новую версию |
 | [`project-labels.md`](../../references/project-labels.md) | Как выбрать и поставить лейбл проекта по схеме продукта |
 | [`model-policy.md`](../../references/model-policy.md) | Как выбрать модель для каждой роли |
-| [`places.md`](../../references/places.md) | Список мест работы Mono, вопросы справки и как добавить новое место |
+| [`places.md`](../../references/places.md) | Среда работы Mono (Linear Workbench) и граница с правилами этапов |
 | [`workbench.md`](../../references/workbench.md) | Проверка помощника и цели записи в Linear Workbench |
-| [`capy.md`](../../references/capy.md) | Чем работа Mono в Capy отличается от Mac и какие скрипты не запускать |
 | [`scout-launch.md`](../../references/scout-launch.md) | Как запустить помощника для поиска фактов |
 | [`second-voice.md`](../../references/second-voice.md) | Как получить независимую оценку решения |
 
@@ -81,5 +80,6 @@ sources:
 | Файл | Назначение |
 | --- | --- |
 | [`qa-recipes.md`](../../references/qa-recipes.md) | Как подготовить копию продукта и собрать записи |
+| [`cloud-mac.md`](../../references/cloud-mac.md) | Запасной облачный Mac для проверок `mobile`/`macos` и macOS-выпусков, когда свой Mac недоступен |
 | [`qa-claude-launch.md`](../../references/qa-claude-launch.md) | Запуск тестировщика на Claude |
 | [`qa-gpt-launch.md`](../../references/qa-gpt-launch.md) | Запуск тестировщика на GPT |

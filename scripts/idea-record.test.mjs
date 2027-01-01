@@ -919,10 +919,10 @@ test('MONO-983: verify and check --mode fresh --dump accept --reference-read for
   assert.match(snapBad.stdout.trim(), /^idea-gate: fail: reference-read-failed project=/);
 }));
 
-test('MONO-958: a Capy thread records and checks consent and start without product settings, ~/.mono or the default temp folder', () => sandbox(root => {
+test('MONO-958: a standalone thread records and checks consent and start without product settings, ~/.mono or the default temp folder', () => sandbox(root => {
   const home = path.dirname(write(root, 'home/.keep', ''));
-  const work = path.join(root, 'capy work', 'mono-idea', 'idea');
-  const env = { ...process.env, HOME: home, TMPDIR: path.join(root, 'capy work') };
+  const work = path.join(root, 'custom work', 'mono-idea', 'idea');
+  const env = { ...process.env, HOME: home, TMPDIR: path.join(root, 'custom work') };
   delete env.MONO_HOME;
   const settings = ['--config', path.join(root, 'product/.agents/mono.config.json')];
   const run = args => spawnSync(process.execPath, [script, ...args, ...settings], { cwd: root, env, encoding: 'utf8' });
@@ -1384,4 +1384,43 @@ test('MONO-1469: link angle brackets pass freshness without changing fingerprint
     write(ldump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [{ id: 'c-old', createdAt: '2026-12-31T01:00:00Z', body: legacyComment }] }] });
     verify(['verify', '--project', projectId, '--dump', ldump, '--expect', write(sub, 'legacy.md', legacyComment), '--config', lcfg], 'pass');
   }
+}));
+
+test('MONO-1483: legacy project place comment line is read as ordinary text without affecting project checks or routing', () => sandbox(root => {
+  const sub = path.join(root, 'legacy-place');
+  const cfg = write(sub, 'config.json', { languages: { linear: 'Russian' } });
+  const out = path.join(sub, 'out');
+  const rec = cli(['record', '--draft', write(sub, 'd.md', ideaDraft), '--project', projectId,
+    '--decision', write(sub, 'dec.md', 'Решение владельца: утверждено.\nВедёт оркестратор.\n'),
+    '--config', cfg, '--out', out]);
+  assert.equal(rec.status, 0, rec.stdout + rec.stderr);
+  const consentBody = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+  const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');
+  const consent = { id: 'c-idea', createdAt: '2026-12-31T01:00:00Z', updatedAt: '2026-12-31T01:00:00Z', body: consentBody };
+  const legacyPlace = { id: 'c-place', createdAt: '2026-12-31T01:05:00Z', updatedAt: '2026-12-31T01:05:00Z', body: 'Проект идёт в Capy.' };
+  const startBody = ['Старт работ записан: можно начинать по порядку MONO-901. От владельца ничего не нужно.', '',
+    `По согласию на идею: ${consent.id}.`, '', '>>> **Для агента**', '```text',
+    `mono-package: start project=${projectId} mode=short issues=T1:MONO-901 by=idea idea=${consent.id}`,
+    'approval_status=approved', '```', '>>>'].join('\n');
+  const startComment = { id: 'c-start', createdAt: '2026-12-31T01:10:00Z', updatedAt: '2026-12-31T01:10:00Z', body: startBody };
+
+  const dump = path.join(sub, 'dump');
+  write(dump, 'project.json', { entities: [{ id: projectId, entityName: 'Project', createdAt: '2026-12-31T00:00:00Z', status: { name: 'Idea' }, content: body, trashed: false }] });
+  write(dump, 'comments-1.request.json', {});
+  write(dump, 'comments-1.json', { entities: [{ id: projectId, entityName: 'Project', trashed: false, comments: [consent, legacyPlace, startComment] }] });
+
+  const checked = cli(['check', '--mode', 'fresh', '--dump', dump, '--config', cfg]);
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+  assert.match(checked.stdout, /^idea-gate: pass: pass /);
+  verify(['verify', '--project', projectId, '--dump', dump, '--expect', path.join(out, 'comment.md'), '--config', cfg], 'pass');
+
+  const snapshot = path.join(sub, 'snapshot');
+  write(snapshot, 'idea/project.json', { id: projectId, createdAt: '2026-12-31T00:00:00Z', status: 'Ready', body, language: 'ru' });
+  write(snapshot, 'idea/idea-records.json', { complete: true, comments: [consent, legacyPlace, startComment] });
+  write(snapshot, 'approval.json', { commentId: startComment.id, createdAt: startComment.createdAt, bodySha256: crypto.createHash('sha256').update(startBody).digest('hex') });
+  write(snapshot, 'approval.md', startBody);
+  write(snapshot, 'issue-context.json', { issueKey: 'MONO-901', projectId });
+  const approved = cli(['check', '--mode', 'approved', '--snapshot', snapshot, '--config', cfg]);
+  assert.equal(approved.status, 0, approved.stdout + approved.stderr);
+  assert.equal(JSON.parse(approved.stdout.trim().split('\n')[1]).recordId, consent.id);
 }));

@@ -1,18 +1,10 @@
 {
   "pages": {
     "docs/README.md": {
-      "version": "0.72.0",
+      "version": "0.110.0",
       "sources": {
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
-      }
-    },
-    "docs/capy.md": {
-      "version": "0.100.0",
-      "sources": {
-        "references/capy.md": "a0c1a5038e17882f997366f7df7d8f7b844da1ff93bcd567b3e4c6b74af559f2",
-        "templates/capy/AGENTS.md": "0be04ff6df2affea9f7c60f0e5fd5125b1cb4a51996e37754229502069658e92",
-        "templates/capy/CREW.md": "1ebe5a7ae84a5e19c7f19cd94db20d504f6054054b08fa34cabca6b9b3916c0a"
+        "README.md": "0f8334c2e2f86722a40a9bb6a8f960e48feed81963e8edbecb2f2e5344dd07a1",
+        "references/lifecycle.md": "d5ffc2bac49a69889122dbae6bba76529e7102c0280a5b7ea6ca7b5952aadfa1"
       }
     },
     "docs/internals/checks.md": {
@@ -57,9 +49,9 @@
       }
     },
     "docs/reference/references.md": {
-      "version": "0.99.0",
+      "version": "0.110.0",
       "sources": {
-        "HANDBOOK.md#documentation-map": "57181f5e9b116008e84cdda5abf831dd5880d1faecc59906119d4902b1044f5d"
+        "HANDBOOK.md#documentation-map": "d8d46a71f0c978a35e03f03e41f18f9becb1ad54e5e1992c48ff5eec91bf5a7f"
       }
     },
     "docs/reference/skills.md": {
@@ -69,9 +61,9 @@
       }
     },
     "docs/reference/templates.md": {
-      "version": "0.81.0",
+      "version": "0.110.0",
       "sources": {
-        "HANDBOOK.md#documentation-map": "9202569a19277b90697058e87ee4c87608f8dcc2da211bb786c58d0239ac6e60"
+        "HANDBOOK.md#documentation-map": "d8d46a71f0c978a35e03f03e41f18f9becb1ad54e5e1992c48ff5eec91bf5a7f"
       }
     },
     "docs/stages/deploy.md": {
@@ -122,11 +114,11 @@
       }
     },
     "docs/stages/qa.md": {
-      "version": "0.98.1",
+      "version": "0.110.0",
       "sources": {
         "HANDBOOK.md#qa-перед-вливанием": "8955186df6a8915ba1d20d710f68bfc980fcc9086a7305886aa6025c25774bf2",
-        "skills/qa/SKILL.md": "b659f6e34579d275bf502af49bbaddbb911d901a21428fcc7d0b86545abf920e",
-        "skills/qa/templates/qa-output.md": "d2bca0334ef9a10e69363a7e7d8a0a188969064a2b64b34f94e32cae0e6965a6"
+        "skills/qa/SKILL.md": "170b4a5f9cd3a3660494766daeec484e522088ae3d87db0f99a3f4e24d5e8843",
+        "skills/qa/templates/qa-output.md": "0d25f2815a67c44752556ec9e1ce851f094e9ac76b736853db548cfc973d8d36"
       }
     },
     "docs/stages/research.md": {
