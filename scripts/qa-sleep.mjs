@@ -238,7 +238,7 @@ export function powerEvents(options = {}) {
   return events;
 }
 
-// Reusable throttle for awake-clock polling loops (wait.mjs, delivery-state.mjs, gate.mjs):
+// Reusable throttle for awake-clock polling loops (delivery-state.mjs, gate.mjs):
 // avoids calling power() on every poll after wake while awake time is still short of limitMs.
 // Only advances nextFetchAtMs after actually reading the journal so an open Sleep without Wake
 // is re-read at least every openSleepRefreshMs (15s) instead of drifting forever.

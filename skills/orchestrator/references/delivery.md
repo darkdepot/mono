@@ -1,10 +1,10 @@
 # Оркестрация: ревью, QA и выкладка
 
-Часть политики `mono:orchestrator`. Читай перед ревью, проверкой, слиянием и выкладкой, либо пока в `workers.json` есть уже начатые фоновые работы.
+Часть политики `mono:orchestrator`. Читай перед ревью, проверкой, слиянием и выкладкой.
 
 ## Основной путь: видимые сессии, ревью и ожидание
 
-- **Возврат и ожидание**: исполнитель доводит проверки GitHub до зелёных на `HEAD` и возвращает PR сообщением. Отдельного наблюдателя взамен сторожа нет: состояние живёт в Linear, PR и `ledger.md`. После сна, обрыва или конца лимита напиши той же сессии; если не отвечает — открой новую в той же ветке (`<корень>/references/workbench.md#видимые-сессии-ролей-основной-путь`).
+- **Возврат и ожидание**: исполнитель доводит проверки GitHub до зелёных на `HEAD` и возвращает PR сообщением. Отдельного наблюдателя взамен сторожа нет: состояние живёт в Linear, PR и `ledger.md`. После сна, обрыва или конца лимита напиши той же сессии; если не отвечает — открой новую в той же ветке (`<корень>/references/workbench.md#видимые-сессии-ролей-основной-путь`). Дрейф объёма уводи через `scope-drift-needs-handoff` в `mono:handoff`.
 - **Ревью на другой модели**: на открытый PR с зелёными проверками открой отдельную видимую сессию ревьюера (`mono:review code`) на модели другого семейства (`<корень>/references/workbench.md`). Только чтение, проверяет точный `HEAD`. Лимит прежний: 2 строгих круга и 1 `recheck-only` без новых блокеров, остаток — одной задачей в Triage. Блокируют только достижимые поломки (видимый сбой, неверный результат, потеря/порча данных, уязвимость); советы и новые ограничения не блокируют. Замечания возвращай в сессию исполнителя.
 - **Живой прогон**: если основной сценарий проверяет управляющая сессия, прогони его на `HEAD`, опубликуй и перечитай «Живой прогон: ...» в задаче и запиши исход: `node '<корень>/scripts/orchestrator/qa.mjs' live-run --root <DIR> --issue <KEY> --head <SHA> --outcome passed|failed --report <comment URL> [--reason <текст>] [--replace]` (`--reason` обязателен при `failed` и `--replace`; для старых попыток по-прежнему `--pins`).
 
@@ -56,21 +56,4 @@
 
 ## Выкладка и закрытие
 
-После чистого ревью другой моделью, зелёных проверок GitHub и пройденного QA на одном `head` (или `not-connected`) запускай `mono:deploy` в управляющей сессии (`<корень>/skills/deploy/SKILL.md`): опубликуй описание через `ship-pr.mjs body` (если ещё не обновлено последним действием), передай в `deploy.mjs merge --request <файл>` поля `pr` и `risk` без `workerAttempt`, пройди цели, выполни `outcome`, закрой задачу, архивируй сессии ролей и сообщи итог владельцу. Если PR уже слит мимо `mono:deploy`, запиши факт через `deploy.mjs merge --already-merged` и проведи `check`/`outcome` (если QA проверял прежний коммит Ship, скажи честно в итоге). Для уже начатых фоновых задач после закрытия сними попытку через `retire.mjs --mode closeout`.
-
-## Для уже начатых работ (фоновый путь)
-
-Разделы ниже относятся только к уже начатым попыткам в `workers.json`.
-
-### Ожидания со сроком и события сторожа
-
-Открывай ожидания через `wait.mjs open agent <id> --root <root> --report <путь>` (укажи агенту финальную строку `<!-- mono:report-end -->`) или `wait.mjs run <kind> <id> --root <root> -- <команда>` (выход закрывает ожидание событием `wait-done`); сроки по `stallSec`, сон не засчитывается, проверяй PID + `procStart`, храни `lastSeq` в `ledger.md` и передавай `--since <seq>`. Фоновый сторож: `node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono/orchestrator/<product> --config <конфиг>`. Формат событий:
-`<ISO time> EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|halt|idle> <ISSUE-KEY|-> <detail>`
-
-- Реакции: `deadline`/`long-command` — проверь PID + `procStart` и свежесть лога, продли (`wait.mjs extend`) или восстанови; `wait-done` — проверь код выхода и отчёт (при обрыве опроса CI сверь GitHub); `wake`/`dead`/`failed`/`spawn-fail`/`completed-without-report` — продолжай `resume.mjs` (ответ `waiting: true` значит, что исполнитель не запущен — повтори в `retryAt`), при `parked` (лимит/перегрузка) переходи на запасную модель (`dispatch.md`); `linear-sync` — `linear-sync.mjs pending`, примени в Linear и `ack`; `late-remark` — заведи задачу и `late-pr-remarks.mjs ack`; `green` — проверь Ship и иди к QA/выкладке; пустые пробуждения не пиши. Дрейф объёма уводи через `scope-drift-needs-handoff` в `mono:handoff`.
-
-### Барьеры записей и коллектор
-
-В уже начатых фоновых задачах исполнитель пишет свою задачу в Linear сам; оркестратор пишет старт (`In Progress` и `dueDate`), «Изменение задачи», «Живой прогон: ...», парковку за погибшего и свои публикации QA.
-
-- Коллектор перезапускай через `collector.mjs start`; при `taskChange` запиши «Изменение задачи» в Linear и передай в `resume.mjs` (редакционная пометка — `task-change.mjs mark`); сбои `not-reviewed` по `environment` ждут паузу коллектора сами, по `review` — `reviewRetry: true` без `taskChange`; обнуление сбоя самого Mono — `rounds.mjs void`; ручной Greptile — `collector.mjs decide --decision call`; ответы на поздние замечания PR до слияния — `pr-publications.mjs reply`. Автослияние (`auto-merge.mjs`) работает при `orchestration.delivery.autoMerge: true`. Лестница восстановления: `resume.mjs` -> `retire.mjs --mode retry` + `dispatch.mjs` -> эскалация.
+После чистого ревью другой моделью, зелёных проверок GitHub и пройденного QA на одном `head` (или `not-connected`) запускай `mono:deploy` в управляющей сессии (`<корень>/skills/deploy/SKILL.md`): опубликуй описание через `ship-pr.mjs body` (если ещё не обновлено последним действием), передай в `deploy.mjs merge --request <файл>` поля `pr` и `risk` без `workerAttempt`, пройди цели, выполни `outcome`, закрой задачу, архивируй сессии ролей и сообщи итог владельцу. Если PR уже слит мимо `mono:deploy`, запиши факт через `deploy.mjs merge --already-merged` и проведи `check`/`outcome` (если QA проверял прежний коммит Ship, скажи честно в итоге).

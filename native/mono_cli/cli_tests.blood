@@ -1,6 +1,6 @@
 namespace mono_cli
 
-test "cli help and version print to stdout and return 0" {
+test "cli help and version ignore foreign cwd VERSION and use MONO_VERSION or binary path" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         assert dispatch(["--help"]) == 0u8
         let help_out = std.sys.Stdio.Capture.stdout_text()?
@@ -12,9 +12,41 @@ test "cli help and version print to stdout and return 0" {
         assert dispatch(["-h"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono")
 
+        // Without MONO_VERSION or recognizable binary path, never reads cwd VERSION (even in a foreign repo)
+        std.sys.Fs.make_dir_all("skills")?
+        std.sys.write_text("VERSION", "8.7.6\n")?
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch(["--version"]) == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()? == "mono $CLI_VERSION\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "mono unknown\n"
+
+        // MONO_VERSION (set by launcher or CI) reports the explicit version
+        std.sys.Env.Test.set("MONO_VERSION", "2.4.0")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["-V"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "mono 2.4.0\n"
+    }
+}
+
+test "cli version prefers release asset name and cache dir over nearby VERSION" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert version_from_release_name("mono-0.110.0-macos-arm64") == .Some("0.110.0")
+        assert version_from_release_name("mono-0.110.0-rc.1-linux-x64") == .Some("0.110.0-rc.1")
+        assert version_from_release_name("mono-notsemver-linux-arm64") == .None
+
+        // Release asset name wins even if a foreign VERSION exists in the same folder
+        std.sys.Fs.make_dir_all("/foreign")?
+        std.sys.write_text("/foreign/VERSION", "8.7.6\n")?
+        assert version_from_exe_path("/foreign/mono-0.110.0-linux-arm64") == .Some("0.110.0")
+
+        // Cache directory name (<home>/bin/<semver>/mono-<platform>) wins over parent VERSION
+        std.sys.Fs.make_dir_all("/home/u/.mono/bin/0.110.0")?
+        std.sys.write_text("/home/u/.mono/bin/VERSION", "9.9.9\n")?
+        assert version_from_exe_path("/home/u/.mono/bin/0.110.0/mono-macos-arm64") == .Some("0.110.0")
+
+        // Bare binary next to VERSION (<pack>/bin/mono) reads its own pack VERSION
+        std.sys.Fs.make_dir_all("/pack/bin")?
+        std.sys.write_text("/pack/VERSION", "3.5.7\n")?
+        assert version_from_exe_path("/pack/bin/mono") == .Some("3.5.7")
     }
 }
 
@@ -31,7 +63,7 @@ test "cli rejects missing and unknown commands with code 2" {
 
 test "cli consumes regex and mono_posix without ffi or std.Unsafe" {
     let m = regex.Matcher.compile("^[0-9]+\\.[0-9]+\\.[0-9]+$", regex.CompileOptions {})?
-    assert regex.is_match(m, CLI_VERSION)
+    assert regex.is_match(m, "0.110.0")
     assert !regex.is_match(m, "not-semver")
 
     provide { mono_posix.MockPosixOps } {

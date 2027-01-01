@@ -53,7 +53,7 @@ description: >-
 - **Веб**: Playwright CLI без окна на порту копии (без чужого `webServer`), WebM/trace с привязкой пунктов.
 - **Симулятор и мобильное**: `sim-seats.mjs` (`mark --stand`, `mark --check`, `verdict`, `stopped --evidence`; exit 4 = стоп), свой симулятор, `simctl recordVideo` (`SIGINT`), снимки до/после; без записи мобильные пункты `unverified`.
 - **Приложения Mac (`macos`)**: по одной проверке на экран, без `sim-seats.mjs`/`$QA_PORT`; до сборки проверь `automationmodetool`, открытый экран (`ioreg`) и свободный экран (нет `xcodebuild .*platform=macOS` и чужих окон из `Build/Products`); чужие окна не закрывай (скрой через `NSRunningApplication.hide()`, верни через `unhide()`); XCUITest с `systemAttachmentLifetime="keepAlways"`, видео из `xcresulttool`, просмотр видео на личное до публикации.
-- **Терминал**: живые команды, `.cast`; сценарий Mono: `scripts/qa-stand.mjs`.
+- **Терминал**: живые команды, `.cast`.
 - **Главное видео**: MP4 со строкой версии и живым сценарием от начала до результата (3 с после шага, без секретов и личного). Переведи: `qa.mjs video --from <запись> --to <launch.mainVideo>`.
 - **Исходы и баги**: `passed`, `failed`, `unverified` (без доказательства `failed`, кроме мобильных без записи). Падает и на `main` -> отдельная задача и `excluded`. Запрещённые внешние действия передай строкой владельцу (`unverified` до подтверждения). Баги: шаги, ожидаемое/фактическое, пункт, доказательство, класс (`blocking`, `screenComparison`, `successor`).
 - **Сохранение**: после пункта сразу пиши `qa.mjs progress step --item <id> --result <исход> --evidence <файл,файл>`; неудавшийся повтори один раз. Процессы сверь до и после: оставшийся — ошибка.

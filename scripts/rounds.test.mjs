@@ -8,16 +8,15 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { COUNTERCHECK_ROUND_LIMIT, nextRound, showRound } from "./orchestrator/rounds.mjs";
 import { execFileSync } from "node:child_process";
-import { digest, REVIEW_PRODUCER } from "./runtime.mjs";
+import { digest, packLayout, resolveModelRoutes, REVIEW_PRODUCER } from "./runtime.mjs";
+import { sha256File } from "./orchestrator/command-state.mjs";
+import { fixturePack, registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import { workerTiming } from "./timing.mjs";
 import { reviewContext, reviewHistory, runHostVerification, verifyPreflight } from "./gate.mjs";
-import { evidenceSnapshot, evidenceTouched, settleHostRun, spentRounds } from "./review-rounds.mjs";
-import { copyPluginFixture } from "./plugin-fixture.mjs";
+import { evidenceSnapshot, evidenceTouched, issueSpentRounds, settleHostRun, spentRounds } from "./review-rounds.mjs";
 import { fixtureGitEnv } from "./fixtures/workbench.mjs";
-import { ideaDispatchFixture } from "./fixtures/idea-dispatch.mjs";
+import { ideaAttemptFixture } from "./fixtures/idea-dispatch.mjs";
 import { atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
-import { guardScratch, reapScratch } from "./test-fixtures/fixture-processes.mjs";
-import { registerFixtureCatalog } from "./test-fixtures/decision-home.mjs";
 import { usableHostVerificationSandbox } from "./test-fixtures/host-verification-sandbox.mjs";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -119,23 +118,19 @@ function writeFile(file, text) {
 
 function deliveryFixture(t, { risk = "risky" } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-void-round-")));
-  guardScratch(scratch);
   const catalog = registerFixtureCatalog(scratch);
-  t.after(async () => { await reapScratch(scratch, { graceMs: 0 }); catalog.unregister(); fs.rmSync(scratch, { recursive: true, force: true }); });
-  const root = path.join(scratch, "root"), pack = path.join(scratch, "pack"), repo = path.join(scratch, "repo");
-  const origin = path.join(scratch, "origin.git"), snapshot = path.join(scratch, "snapshot"), evidence = path.join(scratch, "evidence");
+  t.after(() => { catalog.unregister(); fs.rmSync(scratch, { recursive: true, force: true }); });
+  const root = path.join(scratch, "root"), repo = path.join(scratch, "repo");
+  const origin = path.join(scratch, "origin.git"), evidence = path.join(scratch, "evidence");
   const issue = "MONO-1263", config = path.join(repo, ".agents/mono-workflow.config.json");
   const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
   const env = {
     ...clean, ...fixtureGitEnv, MONO_HOST: "cli",
-    MONO_CODEX_PROBE_BIN: new URL("./test-fixtures/fake-codex-linear.mjs", import.meta.url).pathname,
-    MONO_LOGIN_PROBE_BIN: new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname,
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
     GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
   };
   const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   for (const dir of [repo, path.join(root, "reports"), path.join(evidence, "history")]) fs.mkdirSync(dir, { recursive: true });
-  copyPluginFixture(pack);
   const policy = JSON.parse(fs.readFileSync(path.join(repoRoot, ".agents/mono.config.json"), "utf8"));
   policy.orchestration.transport = "codex-cli";
   policy.orchestration.delivery = { hostVerification: false };
@@ -150,17 +145,38 @@ function deliveryFixture(t, { risk = "risky" } = {}) {
   git(repo, "init", "-b", "main"); git(repo, "add", "."); git(repo, "commit", "-m", "base");
   const base = git(repo, "rev-parse", "HEAD");
   git(repo, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin); git(repo, "push", "origin", "main");
-  atomicJson(path.join(root, "control.json"), { state: "active" }); atomicJson(path.join(root, "workers.json"), {});
+  const wt = path.join(repo, ".worktrees", issue);
+  git(repo, "worktree", "add", "-b", `fixture/${issue}`, wt, "origin/main");
   const issueBody = `# Void round fixture\n# Что сделать\nFix false round.\n# Готовность агента\nAFK\n# Как проверить\nTests pass.\n# Ключевые контракты\nKeep round cap.\nРиск: ${risk}\n`;
-  writeFile(path.join(snapshot, `issue-${issue}.md`), issueBody);
-  for (const name of ["approval", "project-brief", "prd", "tech-spec"]) writeFile(path.join(snapshot, `${name}.md`), "Approved fixture\n");
-  ideaDispatchFixture(snapshot, issue);
-  const writable = path.join(scratch, "writable.json");
-  atomicJson(writable, []);
-  const dispatch = (...extra) => spawnSync(process.execPath, [
-    path.join(pack, "scripts/orchestrator/dispatch.mjs"), "--issue", issue, "--root", root, "--config", config,
-    "--snapshot", snapshot, "--skills-root", pack, "--worker-writable-roots", writable, "--visible-session", `${issue} · fixture`, ...extra,
-  ], { cwd: repo, env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  let nextAttempt = 0;
+  const pack = fixturePack();
+  const installed = packLayout(pack).identity();
+  const seedAttempt = () => {
+    const attempt = ++nextAttempt;
+    const dir = path.join(root, "dispatch", `${issue}-a${attempt}`);
+    const snapDir = path.join(dir, "snapshot");
+    const issueFile = path.join(snapDir, `issue-${issue}.md`);
+    writeFile(issueFile, issueBody);
+    const idea = ideaAttemptFixture(dir, issue);
+    const pinsFile = path.join(dir, "pins.json");
+    const pinsData = {
+      product: "void-round-fixture", root, worktree: wt, branch: `fixture/${issue}`, base, baseRef: "origin/main", evidenceRoot: evidence, contractFile: issueFile,
+      risk, critical: null, verification: { command: "node", args: ["scripts/verify.mjs"] },
+      hostVerification: false, packRoot: pack, skillsRoot: pack, idea,
+      modelRoutes: resolveModelRoutes(wt, base, "worker-default", { packRoot: pack, workerTransport: "codex-cli" }),
+      workerWritableRoots: [wt, path.join(root, "reports")],
+    };
+    atomicJson(pinsFile, pinsData);
+    const binding = { file: pinsFile, digest: sha256File(pinsFile) };
+    atomicJson(path.join(root, "workers.json"), {
+      [issue]: {
+        issue, attempt, stage: "mono-deliver", worktree: wt, branch: `fixture/${issue}`,
+        packRoot: pack, skillsRoot: pack, ...installed,
+        workerWritableRoots: pinsData.workerWritableRoots, pins: binding, pinsVersion: 0,
+      },
+    });
+    return { attempt, pins: binding, pinsData };
+  };
   const sealSpent = (pins, { head, round, runId, recordedAt, findings = [] }) => {
     const receipt = {
       producer: REVIEW_PRODUCER, pins, head, base, risk, critical: null,
@@ -173,7 +189,7 @@ function deliveryFixture(t, { risk = "risky" } = {}) {
     atomicJson(path.join(evidence, "history", `${runId}.json`), { receipt });
     return receipt;
   };
-  return { root, repo, evidence, issue, base, git, dispatch, sealSpent };
+  return { root, repo, wt, evidence, issue, base, git, seedAttempt, sealSpent };
 }
 
 test("MONO-1263: workerTiming and reviewHistory report real spent rounds and exclude voided rounds", () => {
@@ -188,14 +204,11 @@ test("MONO-1263: workerTiming and reviewHistory report real spent rounds and exc
   assert.equal(reviewHistory([r1, r2], { pins, head, base, contractDigest: "c", voided: [{ runId: "r-1", round: 1 }] }).spent, 1);
 });
 
-test("MONO-1263: dispatch shows real spent rounds without refusing, and rounds.mjs void frees a false Mono-bug round across attempts", async (t) => {
+test("MONO-1263: rounds.mjs void frees a false Mono-bug round across attempts", async (t) => {
   const f = deliveryFixture(t, { risk: "risky" });
-  const first = f.dispatch();
-  assert.equal(first.status, 0, first.stderr + first.stdout);
-  const a1 = JSON.parse(first.stdout);
-  assert.match(a1.spawnAgent.task, /попытка 1 из 3, круг 1 из 2/u);
+  const a1 = f.seedAttempt();
 
-  const wt = path.join(f.repo, ".worktrees", f.issue), heads = [];
+  const wt = f.wt, heads = [];
   for (let i = 1; i <= 3; i++) {
     writeFile(path.join(wt, "work.txt"), `v${i}\n`);
     f.git(wt, "add", "work.txt"); f.git(wt, "commit", "-m", `round ${i}`);
@@ -207,24 +220,12 @@ test("MONO-1263: dispatch shows real spent rounds without refusing, and rounds.m
       findings: [{ key: `f-${i}`, status: "unresolved", title: i === 3 ? "false missing PNG" : `real ${i}` }],
     });
   }
-  // Launch attempt 2: no launch refusal, shows real spent count (3) instead of promising "круг 1 из 2".
-  atomicJson(path.join(f.root, "workers.json"), {});
-  const second = f.dispatch("--approach-changed", "Новый подход после сбоя");
-  assert.equal(second.status, 0, `dispatch must not add a launch refusal: ${second.stderr}`);
-  const a2 = JSON.parse(second.stdout);
-  assert.equal(a2.reviewRounds?.spent, 3);
-  assert.doesNotMatch(a2.spawnAgent.task, /круг 1 из 2/u);
-  assert.match(a2.spawnAgent.task, /круги ревью исчерпаны \(потрачено 3/u);
-
-  const a2Pins = JSON.parse(fs.readFileSync(a2.pins.file, "utf8"));
+  const a2 = f.seedAttempt();
+  const a2Pins = a2.pinsData;
   const preflightReq = {
     ...a2Pins, head: heads[2], collectionId: `preflight-collect:${heads[2]}:1`,
     pins: a2.pins, workerVerification: { head: heads[2], exitCode: 0 }, collect: false,
   };
-  delete preflightReq.branch; delete preflightReq.base; delete preflightReq.packVersion;
-  delete preflightReq.sourceCommit; delete preflightReq.surfaceRevision; delete preflightReq.shipRepo;
-  delete preflightReq.release; delete preflightReq.shipBotChecks; delete preflightReq.profile;
-  delete preflightReq.afk; delete preflightReq.openDecisions; delete preflightReq.packageKind; delete preflightReq.tools;
   // Before voiding: attempt 2 is blocked by closedRefusal (MONO-996 cross-attempt cap preserved).
   await assert.rejects(verifyPreflight(preflightReq, null, true), /review round limit reached \(2 strict rounds \+ 1 recheck\)/);
   assert.equal(spentRounds(f.evidence, a1.pins.file), 3);
@@ -247,11 +248,9 @@ test("MONO-1263: dispatch shows real spent rounds without refusing, and rounds.m
   assert.equal(a2Ctx.history.record.carried.head, heads[1], "carried record skips voided round 3");
   assert.ok((await verifyPreflight(preflightReq, null, true)).publishRequest);
 
-  // Attempt 3 launched now sees 2 spent rounds (recheck round 3 left).
-  atomicJson(path.join(f.root, "workers.json"), {});
-  const a3 = JSON.parse(f.dispatch("--approach-changed", "After voiding false round").stdout);
-  assert.equal(a3.reviewRounds?.spent, 2);
-  assert.match(a3.spawnAgent.task, /потрачено 2 из 2/u);
+  // Attempt 3 sees 2 spent rounds across earlier attempts (recheck round 3 left).
+  const a3 = f.seedAttempt();
+  assert.equal(issueSpentRounds({ evidenceRoot: f.evidence, pinsFile: a3.pins.file, worktree: wt, branch: `fixture/${f.issue}`, base: f.base, risk: "risky", critical: null }), 2);
 
   // Host verification evidenceSnapshot protects voided-rounds.json against tampering.
   const snap = evidenceSnapshot(f.evidence, a2.pins.file);
@@ -279,8 +278,8 @@ test("MONO-1285: repeat round on the same commit keeps the voided round's verifi
     else process.env.MONO_SANDBOX_PROBE_CACHE = prevCache;
   });
 
-  const a1 = JSON.parse(f.dispatch().stdout);
-  const wt = path.join(f.repo, ".worktrees", f.issue);
+  const a1 = f.seedAttempt();
+  const wt = f.wt;
   writeFile(path.join(wt, "work.txt"), "same-head\n");
   f.git(wt, "add", "work.txt");
   f.git(wt, "commit", "-m", "round 1 commit");
@@ -304,8 +303,7 @@ test("MONO-1285: repeat round on the same commit keeps the voided round's verifi
   assert.equal(voidRes.status, 0, voidRes.stderr + voidRes.stdout);
 
   // Repeat round on the exact same commit and collectionId in a new attempt.
-  atomicJson(path.join(f.root, "workers.json"), {});
-  const a2 = JSON.parse(f.dispatch("--approach-changed", "Повтор после void").stdout);
+  const a2 = f.seedAttempt();
   const r2 = await runHostVerification(
     { command: process.execPath, args: ["-e", "console.log('REPEAT_ROUND_OUTPUT')"], noSlot: true },
     wt, head, f.evidence, collectionId, a2.pins.file,

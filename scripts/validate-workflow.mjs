@@ -1312,8 +1312,8 @@ function validateIssueOwnerFixtures() {
     if (result.status !== 1 || !result.stderr.includes(text)) fail(`issue owner ${label}: expected exit 1 with "${text}", got ${result.status} ${result.stdout}${result.stderr}`);
   };
   const before = failures.length;
-  // MONO-567: both readers and the dispatch reference name the same decision line prefix.
-  for (const file of ["scripts/resolve-issue-context.mjs", "scripts/orchestrator/command-state.mjs", "skills/orchestrator/references/dispatch.md"]) assertIncludes(file, "Решение владельца:");
+  // MONO-567: both readers name the same decision line prefix.
+  for (const file of ["scripts/resolve-issue-context.mjs", "scripts/orchestrator/command-state.mjs"]) assertIncludes(file, "Решение владельца:");
   try {
     const noLane = writeJson("no-lane", { schemaVersion: 1 });
     const pinned = writeJson("pinned", { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: owner } });
@@ -3031,492 +3031,6 @@ function validateIssueOnlyLaneBehavior() {
   }
 }
 
-function validateWatcherContaminationBehavior() {
-  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mono-workflow-watcher-"));
-  try {
-    const logsDir = path.join(fixtureRoot, "logs");
-    fs.mkdirSync(logsDir);
-
-    const contaminated = [
-      "Reading additional input from stdin...",
-      JSON.stringify({ type: "thread.started", thread_id: "fixture-thread" }),
-      "",
-    ].join("\n");
-    const longEventPrefix = 'Reading additional input from stdin...\n{"type":"thread.started","payload":"';
-    const boundaryPadding = (4095 - Buffer.byteLength(longEventPrefix) % 4096 + 4096) % 4096;
-    const contaminatedWithBoundarySplit = `${longEventPrefix}${"x".repeat(boundaryPadding)}é"}\n`;
-    const fixtures = {
-      "MONO-101-mono-implement-a1.jsonl": contaminated,
-      "MONO-102-mono-implement-a1.jsonl": contaminatedWithBoundarySplit,
-      "MONO-103-mono-implement-a1.jsonl": "Reading additional input from stdin...\n",
-      "MONO-104-mono-implement-a1.jsonl": "\n\n",
-    };
-    const stale = new Date(Date.now() - 181_000);
-    for (const [name, body] of Object.entries(fixtures)) {
-      const logPath = path.join(logsDir, name);
-      fs.writeFileSync(logPath, body);
-      fs.utimesSync(logPath, stale, stale);
-    }
-    fs.writeFileSync(
-      path.join(fixtureRoot, "workers.json"),
-      JSON.stringify({
-        "MONO-101": { transport: "codex-cli", stage: "mono-implement", pid: process.pid, log: path.join(logsDir, "MONO-101-mono-implement-a1.jsonl") },
-        "MONO-102": { transport: "codex-cli", stage: "mono-implement", pid: 999_999_999, log: path.join(logsDir, "MONO-102-mono-implement-a1.jsonl") },
-        "MONO-103": { transport: "codex-cli", stage: "mono-implement", pid: 999_999_999, log: path.join(logsDir, "MONO-103-mono-implement-a1.jsonl") },
-        "MONO-104": { transport: "codex-cli", stage: "mono-implement", pid: 999_999_999, log: path.join(logsDir, "MONO-104-mono-implement-a1.jsonl") },
-      })
-    );
-
-    const result = spawnSync(
-      process.execPath,
-      [
-        "scripts/watch-workers.mjs",
-        "--root",
-        fixtureRoot,
-        "--stall-sec",
-        "90",
-        ...watcherClockFixture(fixtureRoot),
-        "--once",
-      ],
-      { cwd: root, encoding: "utf8" }
-    );
-    const stdout = result.stdout || "";
-    const stderr = result.stderr || "";
-    if (result.status !== 0) {
-      fail(`watcher contamination fixture failed to run: ${stderr || result.error?.message || `exit ${result.status}`}`);
-      return;
-    }
-
-    if (!stdout.includes("EVENT:deadline MONO-101")) {
-      fail("contaminated watcher log with a live writer must still emit deadline");
-    }
-    if (!stdout.includes("EVENT:dead MONO-102")) {
-      fail("contaminated watcher log with a gone writer must still emit dead");
-    }
-    if (/EVENT:spawn-fail MONO-10[12]\b/.test(stdout)) {
-      fail("contaminated watcher logs with valid JSON events must not emit spawn-fail");
-    }
-    if (!stdout.includes("EVENT:spawn-fail MONO-103") || !stdout.includes("EVENT:spawn-fail MONO-104")) {
-      fail("watcher logs without JSON events, including blank-only output, must emit spawn-fail");
-    }
-    const contaminationWarnings = stderr.match(/watch-workers: non-JSON contamination before valid JSON events in MONO-10[12]-mono-implement-a1\.jsonl/g) || [];
-    if (contaminationWarnings.length !== 2) {
-      fail("each contaminated watcher log must emit one diagnostic warning");
-    }
-  } finally {
-    fs.rmSync(fixtureRoot, { recursive: true, force: true });
-  }
-}
-
-function waitForWatcherFixture(predicate, timeoutMs = 60_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const result = predicate();
-    if (result) return result;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-  }
-  return null;
-}
-
-// The watcher stamps watcher.json at the start of every scan, so after `passes` + 1
-// new stamps that many whole scans have run since this call, however slow the Mac is.
-function waitForWatcherPasses(fixtureRoot, label, passes = 2) {
-  const beat = () => {
-    try { return JSON.parse(fs.readFileSync(path.join(fixtureRoot, "watcher.json"), "utf8")).beatAt; } catch { return null; }
-  };
-  let last = beat(), seen = 0;
-  const scanned = waitForWatcherFixture(() => {
-    const current = beat();
-    if (current !== last) { last = current; seen += 1; }
-    return seen > passes;
-  });
-  if (!scanned) fail(`watcher ${label} fixture did not complete ${passes} scan(s)`);
-}
-
-function watcherClockFixture(fixtureRoot) {
-  // A real sleep of this Mac during the run would hold the watcher's events back.
-  process.env.MONO_POWER_LOG_FILE = path.join(fixtureRoot, "no-sleep-pmset.log");
-  fs.writeFileSync(process.env.MONO_POWER_LOG_FILE, "2026-01-01 00:00:00 +0000 Start               \tpowerd process is started\n");
-  const file = path.join(fixtureRoot, "watcher-clocks.json");
-  fs.writeFileSync(file, JSON.stringify({ orchestration: { delivery: { stallSec: 90, pollSec: 10 } } }));
-  return ["--config", file];
-}
-
-function startWatcherFixture(fixtureRoot, extraArgs = []) {
-  const stdoutPath = path.join(fixtureRoot, "watcher.stdout");
-  const stderrPath = path.join(fixtureRoot, "watcher.stderr");
-  const stdoutFd = fs.openSync(stdoutPath, "w");
-  const stderrFd = fs.openSync(stderrPath, "w");
-  const child = spawn(
-    process.execPath,
-    [
-      "scripts/watch-workers.mjs",
-      "--root",
-      fixtureRoot,
-      "--stall-sec",
-      "90",
-      ...watcherClockFixture(fixtureRoot),
-      "--repeat-sec",
-      "1",
-      "--interval-sec",
-      "1",
-      ...extraArgs,
-    ],
-    { cwd: root, stdio: ["ignore", stdoutFd, stderrFd] }
-  );
-  return {
-    child,
-    stdoutPath,
-    stderrPath,
-    async stop() {
-      const exited = new Promise((resolve, reject) => {
-        if (child.exitCode !== null || child.signalCode !== null) {
-          resolve();
-          return;
-        }
-        const timeout = setTimeout(() => {
-          child.kill("SIGKILL");
-          reject(new Error(`watcher fixture did not exit after SIGTERM: ${fixtureRoot}`));
-        }, 60_000);
-        child.once("exit", () => {
-          clearTimeout(timeout);
-          resolve();
-        });
-        child.once("error", (error) => {
-          clearTimeout(timeout);
-          reject(error);
-        });
-      });
-      child.kill("SIGTERM");
-      try {
-        await exited;
-      } finally {
-        fs.closeSync(stdoutFd);
-        fs.closeSync(stderrFd);
-      }
-    },
-  };
-}
-
-function watcherOutput(pathname) {
-  try {
-    return fs.readFileSync(pathname, "utf8");
-  } catch {
-    return "";
-  }
-}
-
-async function validateWatcherV3Behavior() {
-  const identity = {
-    packVersion: "0.20.1",
-    sourceCommit: "a".repeat(40),
-    surfaceRevision: 1,
-  };
-  const reportFor = (issue, stage = "mono-implement", overrides = {}) => ({
-    issue,
-    stage,
-    status: "implemented-needs-preflight",
-    ...identity,
-    ...overrides,
-  });
-  const registryFor = (issue, log, overrides = {}) => ({
-    [issue]: {
-      transport: "codex-cli",
-      stage: "mono-implement",
-      log,
-      pid: process.pid,
-      ...identity,
-      ...overrides,
-    },
-  });
-  const writeJson = (pathname, value) =>
-    fs.writeFileSync(pathname, `${JSON.stringify(value, null, 2)}\n`);
-  const writeLog = (pathname) =>
-    fs.writeFileSync(pathname, `${JSON.stringify({ type: "thread.started", thread_id: "fixture" })}\n`);
-
-  // AC1 create/unchanged/update: one watcher process remembers report
-  // versions by mtime+size across scans, but a fresh process would emit the
-  // current version again (at-least-once across watcher restarts).
-  const reportCycleRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mono-watcher-report-cycle-"));
-  try {
-    const logsDir = path.join(reportCycleRoot, "logs");
-    const reportsDir = path.join(reportCycleRoot, "reports");
-    fs.mkdirSync(logsDir);
-    fs.mkdirSync(reportsDir);
-    const logPath = path.join(logsDir, "MONO-201-mono-implement-a1.jsonl");
-    const reportPath = path.join(reportsDir, "MONO-201-mono-implement.json");
-    writeLog(logPath);
-    writeJson(path.join(reportCycleRoot, "workers.json"), registryFor("MONO-201", logPath));
-    writeJson(path.join(reportCycleRoot, "control.json"), { state: "active" });
-    writeJson(reportPath, reportFor("MONO-201"));
-
-    const watcher = startWatcherFixture(reportCycleRoot, ["--idle-sec", "30"]);
-    const first = waitForWatcherFixture(() => {
-      const output = watcherOutput(watcher.stdoutPath);
-      return (output.match(/EVENT:report MONO-201\b/g) || []).length === 1 && output;
-    });
-    if (!first) fail("watcher report create fixture did not emit exactly once");
-
-    waitForWatcherPasses(reportCycleRoot, "unchanged report");
-    const unchanged = watcherOutput(watcher.stdoutPath);
-    if ((unchanged.match(/EVENT:report MONO-201\b/g) || []).length !== 1) {
-      fail("watcher unchanged report fixture must stay silent across scans");
-    }
-
-    writeJson(reportPath, reportFor("MONO-201", "mono-implement", { notes: "updated report version" }));
-    const updated = waitForWatcherFixture(() => {
-      const output = watcherOutput(watcher.stdoutPath);
-      return (output.match(/EVENT:report MONO-201\b/g) || []).length === 2 && output;
-    });
-    if (!updated) fail("watcher updated report fixture did not emit a second report event");
-    await watcher.stop();
-
-    const restart = spawnSync(
-      process.execPath,
-      ["scripts/watch-workers.mjs", "--root", reportCycleRoot, "--stall-sec", "90", ...watcherClockFixture(reportCycleRoot), "--idle-sec", "30", "--once"],
-      { cwd: root, encoding: "utf8" }
-    );
-    if (restart.status !== 0 || !restart.stdout.includes("EVENT:report MONO-201")) {
-      fail("watcher restart must re-emit the current report version once");
-    }
-  } finally {
-    fs.rmSync(reportCycleRoot, { recursive: true, force: true });
-  }
-
-  // AC1 lag/prior-attempt/foreign-identity/non-codex-silence in one scan.
-  const correlationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mono-watcher-report-correlation-"));
-  try {
-    const logsDir = path.join(correlationRoot, "logs");
-    const reportsDir = path.join(correlationRoot, "reports");
-    fs.mkdirSync(logsDir);
-    fs.mkdirSync(reportsDir);
-    const workers = {};
-
-    const addFixture = (issue, { reportFirst = false, registry = {}, report = {} } = {}) => {
-      const logPath = path.join(logsDir, `${issue}-mono-implement-a1.jsonl`);
-      const reportPath = path.join(reportsDir, `${issue}-mono-implement.json`);
-      if (reportFirst) writeJson(reportPath, reportFor(issue, "mono-implement", report));
-      writeLog(logPath);
-      workers[issue] = registryFor(issue, logPath, registry)[issue];
-      if (!reportFirst) writeJson(reportPath, reportFor(issue, "mono-implement", report));
-      return { logPath, reportPath };
-    };
-
-    const lag = addFixture("MONO-202");
-    const lagBirthMs = fs.statSync(lag.logPath).birthtimeMs;
-    fs.utimesSync(lag.logPath, new Date(lagBirthMs + 60_000), new Date(lagBirthMs + 60_000));
-    fs.utimesSync(lag.reportPath, new Date(lagBirthMs + 10), new Date(lagBirthMs + 10));
-
-    const prior = addFixture("MONO-203", { reportFirst: true });
-    const priorBirthMs = fs.statSync(prior.logPath).birthtimeMs;
-    fs.utimesSync(prior.reportPath, new Date(priorBirthMs - 1_000), new Date(priorBirthMs - 1_000));
-
-    addFixture("MONO-204", { report: { sourceCommit: "b".repeat(40) } });
-    addFixture("MONO-205", { registry: { transport: "claude-code-desktop", pid: null } });
-    addFixture("MONO-209", {
-      registry: { packVersion: undefined, sourceCommit: undefined, surfaceRevision: undefined },
-      report: { packVersion: undefined, sourceCommit: undefined, surfaceRevision: undefined },
-    });
-    writeJson(path.join(correlationRoot, "workers.json"), workers);
-    writeJson(path.join(correlationRoot, "control.json"), { state: "active" });
-
-    const result = spawnSync(
-      process.execPath,
-      ["scripts/watch-workers.mjs", "--root", correlationRoot, "--stall-sec", "90", ...watcherClockFixture(correlationRoot), "--idle-sec", "30", "--once"],
-      { cwd: root, encoding: "utf8" }
-    );
-    if (result.status !== 0) {
-      fail(`watcher report correlation fixtures failed to run: ${result.stderr || `exit ${result.status}`}`);
-    } else {
-      if (!result.stdout.includes("EVENT:report MONO-202")) {
-        fail("watcher report lag fixture must allow report mtime within the stall threshold");
-      }
-      for (const [issue, label] of [
-        ["MONO-203", "prior-attempt"],
-        ["MONO-204", "foreign-identity"],
-        ["MONO-205", "non-codex-silence"],
-        ["MONO-209", "missing-identity"],
-      ]) {
-        if (result.stdout.includes(`EVENT:report ${issue}`)) {
-          fail(`watcher ${label} report fixture must stay silent`);
-        }
-      }
-    }
-  } finally {
-    fs.rmSync(correlationRoot, { recursive: true, force: true });
-  }
-
-  // MONO-48: liveness suppression must consume the same correlated report
-  // snapshot as report delivery. A fresh pathname alone proves nothing: wrong
-  // issue/stage, missing identity, and foreign identity must each leave the
-  // named liveness branch armed. The log is aged BEFORE the report is written
-  // so report.mtime >= log.birthtime holds with macOS btime and Node's
-  // ctime-as-birthtime fallback alike.
-  const suppressionRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mono-watcher-report-suppression-"));
-  try {
-    const logsDir = path.join(suppressionRoot, "logs");
-    const reportsDir = path.join(suppressionRoot, "reports");
-    fs.mkdirSync(logsDir);
-    fs.mkdirSync(reportsDir);
-    const workers = {};
-    const staleLog = new Date(Date.now() - 200_000);
-
-    const addSuppressionFixture = (issue, { pid, report }) => {
-      const logPath = path.join(logsDir, `${issue}-mono-implement-a1.jsonl`);
-      const reportPath = path.join(reportsDir, `${issue}-mono-implement.json`);
-      writeLog(logPath);
-      fs.utimesSync(logPath, staleLog, staleLog);
-      writeJson(reportPath, report);
-      workers[issue] = registryFor(issue, logPath, { pid })[issue];
-    };
-
-    // Positive controls: a correlated fresh report still suppresses every
-    // non-live outcome exactly as before.
-    addSuppressionFixture("MONO-210", {
-      pid: process.pid,
-      report: reportFor("MONO-210"),
-    });
-    addSuppressionFixture("MONO-211", {
-      pid: 999_999_999,
-      report: reportFor("MONO-211"),
-    });
-    addSuppressionFixture("MONO-212", {
-      pid: null,
-      report: reportFor("MONO-212"),
-    });
-
-    // Negative controls name the exact branch that an uncorrelated report must
-    // not suppress.
-    addSuppressionFixture("MONO-213", {
-      pid: process.pid,
-      report: reportFor("MONO-999", "mono-preflight"),
-    });
-    addSuppressionFixture("MONO-214", {
-      pid: 999_999_999,
-      report: {},
-    });
-    addSuppressionFixture("MONO-215", {
-      pid: null,
-      report: reportFor("MONO-215", "mono-implement", { sourceCommit: "b".repeat(40) }),
-    });
-
-    writeJson(path.join(suppressionRoot, "workers.json"), workers);
-    writeJson(path.join(suppressionRoot, "control.json"), { state: "active" });
-
-    const result = spawnSync(
-      process.execPath,
-      ["scripts/watch-workers.mjs", "--root", suppressionRoot, "--stall-sec", "90", ...watcherClockFixture(suppressionRoot), "--idle-sec", "30", "--once"],
-      { cwd: root, encoding: "utf8" }
-    );
-    if (result.status !== 0) {
-      fail(`watcher report suppression fixtures failed to run: ${result.stderr || `exit ${result.status}`}`);
-    } else {
-      for (const issue of ["MONO-210", "MONO-211", "MONO-212"]) {
-        if (new RegExp(`EVENT:(deadline|dead) ${issue}\\b`).test(result.stdout)) {
-          fail(`watcher correlated fresh report must suppress every liveness branch (${issue})`);
-        }
-      }
-      if (!result.stdout.includes("EVENT:deadline MONO-213")) {
-        fail("watcher wrong issue/stage report must not suppress the named stall event");
-      }
-      if (!/EVENT:dead MONO-214\b.*writer pid .* is gone/.test(result.stdout)) {
-        fail("watcher report without pack identity must not suppress the named dead-writer event");
-      }
-      if (!/EVENT:dead MONO-215\b.*with no writer evidence/.test(result.stdout)) {
-        fail("watcher foreign-identity report must not suppress the named no-writer-evidence event");
-      }
-    }
-  } finally {
-    fs.rmSync(suppressionRoot, { recursive: true, force: true });
-  }
-
-  // AC2 threshold/no-spam plus live codex and pid-less non-codex blockers.
-  // Idle legitimately repeats once --idle-sec passes after its own event, so the
-  // no-spam case keeps that hour far away from the scans it waits for.
-  for (const [label, workers, expectIdle, idleSec] of [
-    ["empty registry threshold", {}, true, "3600"],
-    ["live codex worker", registryFor("MONO-206", "/missing-but-registered.jsonl"), false, "1"],
-    ["pid-less non-codex worker", registryFor("MONO-207", null, { transport: "fallback", pid: null, log: null }), false, "1"],
-  ]) {
-    const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mono-watcher-idle-basic-"));
-    try {
-      fs.mkdirSync(path.join(fixtureRoot, "logs"));
-      fs.mkdirSync(path.join(fixtureRoot, "reports"));
-      const workersPath = path.join(fixtureRoot, "workers.json");
-      writeJson(workersPath, workers);
-      writeJson(path.join(fixtureRoot, "control.json"), { state: Object.keys(workers).length === 0 ? "idle" : "active" });
-      const old = new Date(Date.now() - Number(idleSec) * 1000 - 10_000);
-      fs.utimesSync(workersPath, old, old);
-      const watcher = startWatcherFixture(fixtureRoot, ["--idle-sec", idleSec]);
-      if (expectIdle) waitForWatcherFixture(() => watcherOutput(watcher.stdoutPath).includes("EVENT:idle"));
-      waitForWatcherPasses(fixtureRoot, label);
-      await watcher.stop();
-      const idleEvents = watcherOutput(watcher.stdoutPath).match(/EVENT:idle\b/g) || [];
-      if (expectIdle && idleEvents.length !== 1) fail(`watcher ${label} fixture must emit once without spam`);
-      if (!expectIdle && idleEvents.length !== 0) fail(`watcher ${label} fixture must not emit idle`);
-    } finally {
-      fs.rmSync(fixtureRoot, { recursive: true, force: true });
-    }
-  }
-
-  // AC2 positive A5 retirement transition: active/draining entries block;
-  // after the entry is removed and control reaches idle, the latest emitted
-  // report event — not an artificially old registry mtime — starts the clock.
-  const retirementRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mono-watcher-idle-retirement-"));
-  try {
-    const logsDir = path.join(retirementRoot, "logs");
-    const reportsDir = path.join(retirementRoot, "reports");
-    fs.mkdirSync(logsDir);
-    fs.mkdirSync(reportsDir);
-    const logPath = path.join(logsDir, "MONO-208-mono-implement-a1.jsonl");
-    const reportPath = path.join(reportsDir, "MONO-208-mono-implement.json");
-    const workersPath = path.join(retirementRoot, "workers.json");
-    const controlPath = path.join(retirementRoot, "control.json");
-    writeLog(logPath);
-    writeJson(reportPath, reportFor("MONO-208"));
-    writeJson(workersPath, registryFor("MONO-208", logPath));
-    writeJson(controlPath, { state: "active" });
-
-    const watcher = startWatcherFixture(retirementRoot, ["--idle-sec", "1"]);
-    if (!waitForWatcherFixture(() => watcherOutput(watcher.stdoutPath).includes("EVENT:report MONO-208"))) {
-      fail("watcher retirement fixture did not emit its initial report event");
-    }
-    writeJson(controlPath, { state: "draining" });
-    const old = new Date(Date.now() - 10_000);
-    fs.utimesSync(workersPath, old, old);
-    waitForWatcherPasses(retirementRoot, "active/draining registry");
-    if (watcherOutput(watcher.stdoutPath).includes("EVENT:idle")) {
-      fail("watcher active/draining registry entries must block idle");
-    }
-
-    writeJson(reportPath, reportFor("MONO-208", "mono-implement", { notes: "event resets idle_since" }));
-    const secondReportLine = waitForWatcherFixture(() => {
-      const lines = watcherOutput(watcher.stdoutPath).split("\n").filter((line) => line.includes("EVENT:report MONO-208"));
-      return lines.length === 2 ? lines[1] : null;
-    });
-    if (!secondReportLine) fail("watcher retirement fixture did not emit the clock-resetting event");
-
-    writeJson(workersPath, {});
-    writeJson(controlPath, { state: "idle" });
-    fs.utimesSync(workersPath, old, old);
-    const idleLine = waitForWatcherFixture(() =>
-      watcherOutput(watcher.stdoutPath).split("\n").find((line) => line.includes("EVENT:idle"))
-    );
-    await watcher.stop();
-    if (!idleLine) {
-      fail("watcher retirement fixture must emit idle after all entries retire and idle-sec elapses");
-    } else if (secondReportLine) {
-      const reportAt = Date.parse(secondReportLine.split(" ")[0]);
-      const idleAt = Date.parse(idleLine.split(" ")[0]);
-      if (idleAt - reportAt < 1_000) {
-        fail("watcher idle_since must move forward when any event is emitted");
-      }
-    }
-  } finally {
-    fs.rmSync(retirementRoot, { recursive: true, force: true });
-  }
-}
-
 // MONO-43: the stage-report contract has one home per fact. The certificate
 // lives in `certificate` and is referenced, never copied, from a queued
 // mutation; the `verification_items` semantics and status enum are stated
@@ -4236,9 +3750,7 @@ function checkModelPolicy(base) {
   const dispatchPolicy = body(dispatchFile);
   const voiceFile = "references/second-voice.md";
   binding(voiceFile, body(voiceFile), ["second-voice"]);
-  const workers = modelSection(dispatchPolicy, "Выбор модели исполнителя");
-  binding(dispatchFile + " spawn", workers, ["worker-default", "worker-complex"]);
-  binding(dispatchFile + " Claude transport", modelSection(dispatchPolicy, "Транспорты Claude"), ["worker-claude", "worker-complex"]);
+  binding(dispatchFile, dispatchPolicy, ["worker-default", "worker-claude", "worker-complex"]);
   // Worker and Second Voice efforts cannot be copied into their consumers.
   for (const file of ["skills/orchestrator/references/orchestration.md", orchestrationFile, dispatchFile, "skills/orchestrator/references/delivery.md", "skills/orchestrator/SKILL.md", "skills/orchestrator/templates/orchestrator-brief.md", "skills/orchestrator/templates/orchestrator-report.md"]) {
     const literalEffort = /(?:model_reasoning_effort\s*=\s*["']?|--effort\s+|(?:at|both sides at)\s+)(?:low|medium|high|xhigh)\b/i;
@@ -4517,7 +4029,7 @@ async function validateModelPolicyFixtures() {
     check();
     console.log("PASS model-policy executable neighbor stays checked");
     for (const name of ["README.md", "references/execution-quality.md", "skills/orchestrator/templates/orchestrator-brief.md", "scripts/verify.mjs",
-      "scripts/fixtures/claude-pr-replies/README.md", "scripts/claude-delivery.test.mjs"]) {
+      "scripts/fixtures/claude-pr-replies/README.md"]) {
       negative(`active detector ${name}`, () => change(name, (text) => text + `\n${fabricated("claude", "stale")}\n`), `${name}: executable model id outside policy`);
     }
     change("README.md", (text) => text + `\n${[...MODEL_ENUM_ALLOWLIST].join(" ")}\n`);
@@ -4675,7 +4187,6 @@ const STRING_PINS = [
   ["skills/orchestrator/templates/orchestrator-dispatch.md","{{pack_root}}"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","{{snapshot_note}}"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","{{source_commit}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{spawn_request}}"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","{{spec}}"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","{{surface_revision}}"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","{{title}}"],
@@ -4742,12 +4253,8 @@ const STRING_PINS = [
   ["skills/implementation/SKILL.md","blocked"],
   ["skills/delivery/SKILL.md","blocked"],
   ["skills/ship/SKILL.md","blocked"],
-  ["skills/orchestrator/references/orchestration.md","control.json"],
-  ["skills/orchestrator/references/dispatch.md","verify-pack-state.mjs identity"],
-  ["skills/orchestrator/SKILL.md","control.json"],
   ["skills/orchestrator/SKILL.md","active"],
   ["skills/orchestrator/SKILL.md","idle"],
-  ["skills/orchestrator/SKILL.md","surfaceRevision"],
   ["references/issue-only-lane.md","mono-issue-only marker"],
   ["references/issue-only-lane.md","Marker version: 1"],
   ["references/issue-only-lane.md","Scope fingerprint"],
@@ -4784,7 +4291,6 @@ const STRING_PINS = [
   ["skills/issue/references/decisions.md","Находка:"],
   ["references/issue-only-lane.md","receipt.review.successors"],
   ["skills/review/references/inputs-delivery.md","--source-comments"],
-  ["skills/orchestrator/references/dispatch.md","--source-comments"],
   ["skills/issue/SKILL.md","--approval-verified"],
   ["skills/issue/SKILL.md","issueOnlyLane.ownerPrincipal"],
   ["skills/issue/SKILL.md","route_revision"],
@@ -4811,22 +4317,10 @@ const STRING_PINS = [
   ["skills/review/references/review-rubric.md","needs-fixes"],
   ["skills/review/references/review-rubric.md","blocked"],
   ["references/install.md",".agents/mono.config.json"],
-  ["skills/orchestrator/references/dispatch.md","claude-code-desktop"],
   ["skills/orchestrator/references/delivery.md","scope-drift-needs-handoff"],
-  ["skills/orchestrator/references/dispatch.md","codex-cli"],
-  ["skills/orchestrator/references/dispatch.md","--add-dir"],
   ["skills/orchestrator/references/orchestration.md","workers.json"],
-  ["skills/orchestrator/references/dispatch.md","git worktree add"],
   ["references/install.md","\"orchestration\""],
-  ["scripts/verify.mjs","watch-workers.mjs"],
-  ["skills/orchestrator/references/dispatch.md","thread.started"],
-  ["skills/orchestrator/references/delivery.md","watch-workers.mjs"],
-  ["skills/orchestrator/references/delivery.md","EVENT:"],
-  ["skills/orchestrator/SKILL.md","watch-workers.mjs"],
-  ["skills/orchestrator/SKILL.md","scripts/watch-workers.mjs"],
-  ["skills/orchestrator/references/delivery.md","node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono/orchestrator/<product>"],
   ["skills/orchestrator/references/orchestration.md","recorded-late"],
-  ["skills/orchestrator/references/dispatch.md","fallback"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Что пошло не так:"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Контекст: ~N%"],
   ["HANDBOOK.md","\"qa\""],
@@ -4864,11 +4358,9 @@ const STRING_PINS = [
   ["skills/review/SKILL.md","project-config"],
   ["skills/orchestrator/SKILL.md","scope-drift-needs-handoff"],
   ["skills/orchestrator/SKILL.md","references/orchestration.md"],
-  ["skills/orchestrator/SKILL.md","templates/orchestrator-dispatch.md"],
   ["skills/orchestrator/SKILL.md","templates/orchestrator-brief.md"],
   ["skills/orchestrator/SKILL.md","templates/orchestrator-report.md"],
   ["skills/orchestrator/SKILL.md","Итоги сессии:"],
-  ["skills/orchestrator/SKILL.md","codex-cli"],
   ["skills/orchestrator/SKILL.md","workers.json"],
   ["skills/orchestrator/SKILL.md","orchestration.transport"],
   ["skills/review/templates/review-output.md","Ревью Linear: <ready|advisory-ready|needs-fixes|blocked>"],
@@ -4893,7 +4385,6 @@ const STRING_PINS = [
   ["skills/review/references/review-rubric.md","`advisory-ready`"],
   ["skills/review/references/review-rubric.md","`needs-fixes`"],
   ["skills/review/references/review-rubric.md","`blocked`"],
-  ["skills/orchestrator/references/delivery.md","EVENT:<deadline|wait-done|wake|late-remark|linear-sync|dead|long-command|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|halt|idle>"],
   ["skills/orchestrator/references/orchestration.md","`recorded-late`"],
   ["skills/design/references/approval.md", "mono-design: approved"],
   ["skills/design/references/drawing.md", "«Утверждено»"],
@@ -4969,7 +4460,6 @@ const REQUIRED_HEADINGS = [
   ["references/repair-machine.md","Эффект класса 2: snapshot-sync"],
   ["references/repair-machine.md","Эффект класса 2: stale-preflight-cert"],
   ["references/repair-machine.md","Эффект класса 2: stale-worker-stop"],
-  ["skills/orchestrator/references/dispatch.md","Приоритет правил и адаптер аудитории"],
   ["skills/orchestrator/references/stages.md","Ревью пакета до записи"],
   ["templates/prd.md","Акторы"],
   ["templates/prd.md","Текущий процесс"],
@@ -5029,9 +4519,7 @@ const REQUIRED_HEADINGS = [
   ["references/execution-quality.md","Архитектурная проверка"],
   ["skills/orchestrator/references/orchestration.md","Роли и владение этапами"],
   ["skills/orchestrator/references/orchestration.md","Полномочия и решения"],
-  ["skills/orchestrator/references/dispatch.md","Транспорты и модели исполнителей"],
   ["skills/orchestrator/references/orchestration.md","Почтовый ящик и журнал"],
-  ["skills/orchestrator/references/delivery.md","Ожидания со сроком и события сторожа"],
   ["skills/orchestrator/references/orchestration.md","Брифы решений"],
   ["skills/orchestrator/references/orchestration.md","Возобновление сессии"],
   ["references/lifecycle.md","Оркестрация"],
@@ -5041,7 +4529,6 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/references/orchestration.md","Бюджет контекста"],
   ["references/contracts/tech-spec.md","TS-015 — Observed backend contracts"],
   ["references/contracts/tech-spec.md","TS-016 — Unreachable backend fallback"],
-  ["skills/orchestrator/references/dispatch.md","Песочница и проверка пака"],
   ["skills/orchestrator/templates/orchestrator-dispatch.md","Фаза старта"],
   ["skills/orchestrator/references/orchestration.md","Учёт цены"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Цена волны"],
@@ -5067,7 +4554,6 @@ const REQUIRED_HEADINGS = [
   ["skills/review/references/review-rubric.md","Проверки"],
   ["AGENTS.md","Source Of Truth"],
 
-  ["skills/orchestrator/references/dispatch.md","Транспорты Claude"],
   ["references/issue-only-lane.md","Маркер ≠ route-record"],
   ["references/issue-only-lane.md","Контекстный контракт (шов)"],
   ["references/issue-only-lane.md","Резолвер"],
@@ -5088,12 +4574,10 @@ const REQUIRED_HEADINGS = [
   ["references/artifact-intake.md","Configured Artifact Roots"],
   ["references/readiness-gates.md","Классификация риска"],
 
-  ["skills/orchestrator/references/dispatch.md","Выбор модели исполнителя"],
   ["references/install.md","Project Config Contract"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Эталоны первого продукта"],
   ["HANDBOOK.md","Skills"],
 
-  ["skills/orchestrator/references/dispatch.md","Прямой старт"],
   ["references/lifecycle.md","Выкладка"],
   ["references/install.md","Project Policy"],
   ["references/worker-contract.md","Отчёт исполнителя"],
@@ -5316,7 +4800,6 @@ const MACHINE_TOKENS = new Set([
   "--pack-version '<dispatch packVersion>'",
   "--source-commit",
   "--surface-revision '<dispatch surfaceRevision>'",
-  "scripts/watch-workers.mjs",
   "scripts/wave-cost.mjs",
   ".agents/mono.config.json",
   "scripts/resolve-issue-context.mjs",
@@ -5417,7 +4900,6 @@ const MACHINE_TOKENS = new Set([
   "needs-fixes",
   "needs-human",
   "next",
-  "node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono/orchestrator/<product>",
   "node '<pack-root>/scripts/verify-pack-state.mjs' identity",
   "node scripts/project-config.mjs",
   "notes",
@@ -5470,7 +4952,6 @@ const MACHINE_TOKENS = new Set([
   "verification_items",
   "verify-pack-state.mjs",
   "verify-pack-state.mjs identity",
-  "watch-workers.mjs",
   "workers.json",
   "Блокирующие замечания:",
   "В работе сейчас:",
@@ -5587,8 +5068,6 @@ function validateDocumentSkeleton() {
   }
   for (const [file, tokens] of [
     ["skills/orchestrator/templates/orchestrator-dispatch.md", ["profile", "wait-round"]],
-    ["skills/orchestrator/references/dispatch.md", ["profile", "procStart"]],
-    ["skills/orchestrator/references/delivery.md", ["procStart", "stallSec"]],
   ]) for (const token of tokens) assertIncludes(file, token);
   for (const [file, tokens] of [
     ["templates/issue.md", ["# Предприменение", "sha256 `", "```text"]],
@@ -5609,8 +5088,6 @@ function validateDocumentSkeleton() {
 // MONO-549 (U16): orchestrator start and every stage entry with a person run the settings check, through its
 // reference or (implement, inside the delivery read budget) the command itself; later releases keep the marker (U17).
 function validateSettingsCheckEntries() {
-  for (const token of ["orchestration.tools", "orchestration.codex.mcpServers", "addTool", "missingMcpServers"])
-    assertIncludes("skills/orchestrator/references/dispatch.md", token);
   assertIncludes("references/settings-check.md", "scripts/settings-check.mjs");
   assertIncludes("scripts/settings-defaults.json", "\"fullSet\": true");
   const modes = packDefaults().greptileModes;
@@ -5634,13 +5111,11 @@ function validateLandingSurface() {
   assertIncludes("scripts/verify.mjs", "scripts/pack-release.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/ci-verification-pin.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/verification-judge.test.mjs");
-  assertIncludes("scripts/verify.mjs", "scripts/ci-verification-collector.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/wait-round-quiet.test.mjs");
   assertIncludes("HANDBOOK.md", "judgeHeadVerification");
   assertIncludes("HANDBOOK.md", "ci wait start");
   assertIncludes("HANDBOOK.md", "ci wait end");
   assertIncludes("HANDBOOK.md", "checkReadyChecks");
-  assertIncludes("HANDBOOK.md", "background_terminal_max_timeout=1800000");
   assertIncludes("HANDBOOK.md", "collector-heartbeat.json");
   assertIncludes("HANDBOOK.md", "waitRoundTimeoutSec");
   for (const token of ["<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}"])
@@ -6104,8 +5579,6 @@ const SECTIONS = [
   ["issue-owner", 4, validateIssueOwnerFixtures],
   ["issue-decision", 0.2, validateIssueDecisionSteps],
   ["issue-recovery", 4, validateIssueRecoveryStates],
-  ["watcher-contamination", 0.2, validateWatcherContaminationBehavior],
-  ["watcher-v3", 10, validateWatcherV3Behavior],
   ["cost-template", 0.1, validateCostTemplateFields],
   ["wave-cost", 0.5, validateWaveCostBehavior],
   ["status-template", 0.1, validateStatusTemplateFields],

@@ -29,15 +29,20 @@ function resolveNativeBin() {
     return { bin: process.env.MONO_BIN, skipReason: null };
   }
   const blood = findBlood();
-  if (!blood) return { bin: null, skipReason: 'MONO_BIN is unset and blood compiler is unavailable; live native parity comparison skipped' };
-  tempBuildDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-parity-bin-'));
-  const out = path.join(tempBuildDir, 'mono');
-  const build = spawnSync(blood, ['build', '--release', '--opt', '3', 'mono_cli.main', '-o', out], {
-    cwd: path.join(REPO_ROOT, 'native'),
-    encoding: 'utf8',
-  });
-  assert.equal(build.status, 0, `blood build failed:\n${build.stdout}\n${build.stderr}`);
-  return { bin: out, skipReason: null };
+  if (!blood) {
+    const requireNative = Boolean(
+      (process.env.CI && process.env.CI !== '0' && process.env.CI !== 'false') ||
+      process.env.MONO_REQUIRE_NATIVE_PARITY === '1',
+    );
+    if (requireNative) {
+      throw new Error('live native parity cannot be skipped when MONO_REQUIRE_NATIVE_PARITY=1 or in CI: MONO_BIN is unset and blood compiler is unavailable');
+    }
+    return { bin: null, skipReason: 'MONO_BIN is unset and blood compiler is unavailable; live native parity comparison skipped' };
+  }
+  const launcher = path.join(REPO_ROOT, 'bin', 'mono');
+  const warm = spawnSync(launcher, ['--version'], { cwd: REPO_ROOT, encoding: 'utf8' });
+  assert.equal(warm.status, 0, `bin/mono warm-up failed:\n${warm.stdout}\n${warm.stderr}`);
+  return { bin: launcher, skipReason: null };
 }
 
 const nativeEnv = resolveNativeBin();

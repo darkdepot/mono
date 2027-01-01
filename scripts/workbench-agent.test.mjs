@@ -21,7 +21,6 @@ import {
   withLock,
 } from './runtime.mjs';
 import { probeLoginStatus } from './login-preflight.mjs';
-import { guard } from './orchestrator/launch.mjs';
 import { installPack, startDetachedInstall } from './pack-install.mjs';
 import { extractReleaseTree } from './pack-tree.mjs';
 import {
@@ -399,10 +398,8 @@ test('Owner halt enforcement, reboot closeout, detached cross-tag rollback recov
   }).operation;
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true, operationId: deadOp.id });
   const opBytesBefore = fs.readFileSync(operationPath(f.root), 'utf8');
-  assert.throws(() => guard(f.root, false, { home: f.home, monoRoot: f.root }), /halt:/u);
   assert.equal(fs.readFileSync(operationPath(f.root), 'utf8'), opBytesBefore);
   atomicJson(path.join(f.root, 'control.json'), { state: 'active', halt: true });
-  assert.throws(() => guard(f.root, false, { home: f.home, monoRoot: f.root }), /halt:/u);
 
   updateOperation(f.root, deadOp.id, d => {
     d.phase = 'collecting';

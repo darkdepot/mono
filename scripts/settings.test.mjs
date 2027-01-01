@@ -662,7 +662,7 @@ test('MONO-581 AE1: choose validates QA family/effort schema and preserves both 
   assert.deepEqual(JSON.parse(fs.readFileSync(choices)).models.roles.qa, { engine: 'codex', model: qa, effort: 'high' });
 });
 
-test('MONO-645: CLI choose uses the main transport, refuses a new conflict in either worker and permits repairs', t => {
+test('MONO-645: CLI choose ignores legacy orchestration.transport when saving worker and QA models', t => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-worker-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   fs.mkdirSync(path.join(repo, '.agents'));
@@ -671,7 +671,7 @@ test('MONO-645: CLI choose uses the main transport, refuses a new conflict in ei
     ['worker-default', 'worker-complex'].map(role => [role, { model: ['gpt', '6.2', 'sol'].join('-') }]),
   ) } }));
   fs.writeFileSync(choices, '{"design":{"tool":"figma"},"orchestration":{"transport":"claude-cli"}}\n');
-  const before = [fs.readFileSync(main), fs.readFileSync(choices)];
+  const beforeMain = fs.readFileSync(main);
   const catalog = path.join(repo, 'codex-catalog');
   const known = { models: ['worker-default', 'worker-complex'].map(role => ({
     slug: model(role, 'gpt'), supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }],
@@ -680,33 +680,21 @@ test('MONO-645: CLI choose uses the main transport, refuses a new conflict in ei
   const choose = (role, alias) => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo,
     '--set', `models.roles.${role}.model=${alias}`],
   { encoding: 'utf8', env: { ...process.env, MONO_MODEL_CATALOG_BIN: catalog, MONO_FAKE_LOGIN: '{}' } });
-  for (const role of ['worker-default', 'worker-complex']) {
-    const refused = choose(role, 'claude-latest');
-    assert.equal(refused.status, 3, refused.stderr);
-    assert.match(refused.stderr, new RegExp(`${role} .*orchestration\\.transport=codex-cli`));
-    assert.deepEqual([fs.readFileSync(main), fs.readFileSync(choices)], before);
+  for (const role of ['worker-default', 'worker-complex', 'qa']) {
+    const saved = choose(role, 'claude-latest');
+    assert.equal(saved.status, 0, saved.stderr);
+    assert.equal(saved.stdout.trim(), choices);
+    assert.doesNotMatch(saved.stderr, /orchestration\.transport/);
+    assert.equal(JSON.parse(fs.readFileSync(choices)).models.roles[role].model, 'claude-latest');
   }
-  const conflictingChoices = { ...JSON.parse(before[1]), models: { roles: { 'worker-complex': { model: 'claude-latest' } } } };
-  fs.writeFileSync(choices, JSON.stringify(conflictingChoices));
-  const savedQa = choose('qa', 'claude-latest');
-  assert.equal(savedQa.status, 0, savedQa.stderr);
-  assert.equal(savedQa.stdout.trim(), choices);
-  assert.match(savedQa.stderr, /Проверка настроек: worker-complex .*выбранная семья противоречит orchestration\.transport=codex-cli.*не запустится до исправления/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(choices)), {
-    ...conflictingChoices, models: { roles: { ...conflictingChoices.models.roles, qa: { model: 'claude-latest' } } },
-  });
-  const withQa = fs.readFileSync(choices);
-  const refused = choose('worker-default', 'gpt-latest');
-  assert.equal(refused.status, 3, refused.stderr);
-  assert.match(refused.stderr, /worker-complex .*orchestration\.transport=codex-cli/);
-  assert.deepEqual([fs.readFileSync(main), fs.readFileSync(choices)], [before[0], withQa]);
   for (const role of ['worker-complex', 'worker-default']) {
     const saved = choose(role, 'gpt-latest');
     assert.equal(saved.status, 0, saved.stderr);
     assert.equal(saved.stdout.trim(), choices);
+    assert.doesNotMatch(saved.stderr, /orchestration\.transport/);
     assert.equal(JSON.parse(fs.readFileSync(choices)).models.roles[role].model, 'gpt-latest');
   }
-  assert.deepEqual(fs.readFileSync(main), before[0]);
+  assert.deepEqual(fs.readFileSync(main), beforeMain);
 });
 
 test('MONO-978: linearEstimates.scale defaults to tshirt, validates all 4 scales, and keeps zero/extended values unreachable', async t => {
@@ -782,8 +770,7 @@ test('MONO-978: linearEstimates.scale defaults to tshirt, validates all 4 scales
   assert.deepEqual([row.resolved, row.source], ['exponential', 'product']);
 });
 
-test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defaults to false, validates boolean, and pins on dispatch', async () => {
-  const { dispatchDeliveryPins } = await import('./orchestrator/dispatch.mjs');
+test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defaults to false and validates boolean', async () => {
   assert.equal(defaults.delivery.hostVerificationDarwinUserTemp, false);
   assert.equal(runtime.deliveryConfig().hostVerificationDarwinUserTemp, false);
   assert.equal(runtime.deliveryConfig({ orchestration: { delivery: { hostVerificationDarwinUserTemp: true } } }).hostVerificationDarwinUserTemp, true);
@@ -794,11 +781,6 @@ test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defa
       /orchestration\.delivery\.hostVerificationDarwinUserTemp must be true or false/,
     );
   }
-  assert.deepEqual(dispatchDeliveryPins({ orchestration: { delivery: { hostVerification: true } } }), { hostVerification: true });
-  assert.deepEqual(
-    dispatchDeliveryPins({ orchestration: { delivery: { hostVerification: true, hostVerificationDarwinUserTemp: true } } }),
-    { hostVerification: true, hostVerificationDarwinUserTemp: true },
-  );
 });
 
 const OLD_CONFIG = '.agents/mono-workflow.config.json', OLD_CHOICES = '.agents/mono-workflow.choices.json';

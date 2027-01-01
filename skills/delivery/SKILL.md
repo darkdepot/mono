@@ -34,18 +34,18 @@ description: >-
 - Реализуй задачу от свежего `origin/main` в своей ветке, прогони проверки из `AGENTS.md` и открой черновой PR со связью с задачей через `gh pr create --draft` (или `scripts/ship-pr.mjs open`, проверив текст через `prose-check.mjs --kind pr`), затем доведи проверки GitHub на `HEAD` до зелёных.
 - Верни управляющей сессии сообщением ссылку на черновой PR, полный `HEAD`, таблицу «критерий: статус: чем доказано», решения и непроверенное. Ревью другой моделью, проверку, вывод PR из черновика (`mono:ship` / `scripts/ship-pr.mjs ready`) и слияние ведёт управляющая сессия; при замечаниях правь в той же ветке.
 
-**Для уже начатых фоновых работ (реестр и коллектор)**:
+**Совместимость со старыми кругами ревью** (до удаления кругов и квитанций в следующем шаге; новые задачи идут прямой видимой сессией выше без реестра и сборщика):
 
-1. **Реализация (`mono:implementation`)**: напиши код, прогони проверки, опубликуй отчёт в `reports/<ISSUE-KEY>-mono-deliver.json` (`delivery-state.mjs publish`, `phase: "code"`, `sequence: 1`) и комментарий в Linear.
+1. **Реализация (`mono:implementation`)**: напиши код, прогони проверки, опубликуй отчёт в `reports/<ISSUE-KEY>-mono-deliver.json` (`delivery-state.mjs publish`, `phase: "code"`, `sequence: 1`).
 
 **Круг ревью** (обязателен перед `mono:ship` и автослиянием):
 
 2. **Проверка и коммит**: прогони целевую проверку и закоммить изменения.
 3. **Черновик PR**: `scripts/ship-pr.mjs open` (или `push`); свои комментарии начинай с `<!-- mono:ship -->`.
-4. **Запрос круга ревью**: запиши `reports/<ISSUE>-round-a<N>.json` для [role:code-review](<корень>/references/model-policy.md#roles) (при `ciVerification` передавай `workerVerification` только на `fallback`).
-5. **Ожидание**: `delivery-state.mjs wait-round`.
-6. **Квитанция**: `gate.mjs preflight` (`collect: false`) на точном `HEAD`.
-7. **Выход PR (`mono:ship`)**: `ship-pr.mjs ready --preflight <file>` и `delivery-state.mjs publish` (`phase: "ship"`, `status: "green"`, `prReport`).
+4. **Запрос круга ревью**: [role:code-review](<корень>/references/model-policy.md#roles) на точном `HEAD` (в прямой видимой сессии ревьюер открывается отдельной сессией управляющей сессии; старый файл `reports/<ISSUE>-round-a<N>.json` не создаётся для новых задач).
+5. **Ожидание**: в прямой сессии возврат идёт сообщением управляющей сессии (`delivery-state.mjs wait-round` оставлен только для чтения незавершённых старых записей).
+6. **Квитанция**: `gate.mjs preflight` (`collect: false`) на точном `HEAD` (только при наличии старой квитанции).
+7. **Выход PR (`mono:ship`)**: `ship-pr.mjs ready` и публикация итога.
 
 ## Результат
 

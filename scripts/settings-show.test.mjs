@@ -9,7 +9,6 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
 import { resolveReviewRoles } from './code-review.mjs';
-import { resolveWorkerPins, withLiveProfile } from './orchestrator/launch.mjs';
 import { agentRoute, launchView } from './agent-launch.mjs';
 import { packDefaults } from './settings.mjs';
 import { settingsView, renderText } from './settings-show.mjs';
@@ -762,7 +761,7 @@ test('MONO-1478: settings-show matches launch for own-family models, warns on fo
       git('commit', '-q', '--allow-empty', '-m', 'cfg');
       return git('rev-parse', 'HEAD');
     };
-    const fusedBase = commitCfg({
+    commitCfg({
       ...base,
       models: {
         roles: {
@@ -771,11 +770,6 @@ test('MONO-1478: settings-show matches launch for own-family models, warns on fo
         },
       },
     });
-    const prodPins = resolveWorkerPins({ worktree: repo, base: fusedBase, packRoot: own });
-    assert.equal(prodPins.roles['worker-default'].model, 'opus-x-low');
-    assert.equal(prodPins.roles['worker-default'].effort, 'low');
-    assert.equal(prodPins.roles['code-review'].model, 'opus-x-low');
-    assert.equal(prodPins.roles['code-review'].effort, 'low');
     const prodText = run('--config', repoFile);
     const prodJson = JSON.parse(run('--config', repoFile, '--json').stdout);
     assert.equal(prodText.status, 0, prodText.stderr);
@@ -787,17 +781,12 @@ test('MONO-1478: settings-show matches launch for own-family models, warns on fo
     assert.ok(prodText.stdout.includes('Основной исполнитель: семья Antigravity закреплена продуктом, модель opus-x-low закреплена продуктом, глубина low закреплена продуктом'), prodText.stdout);
     assert.ok(prodText.stdout.includes('Ревьюер кода: семья Antigravity закреплена продуктом, модель opus-x-low закреплена продуктом, глубина low закреплена продуктом'), prodText.stdout);
 
-    // Same opus-x-low in Antigravity from personal profile: both settings-show and resolveWorkerPins accept it identically, while exact opus still rejects.
-    const cleanBase = commitCfg(base);
+    // Same opus-x-low in Antigravity from personal profile: settings-show accepts it, while exact opus still rejects.
+    commitCfg(base);
     fs.writeFileSync(profileFile, JSON.stringify({
       active: 'p', previous: null,
       profiles: { p: { roles: { 'worker-default': { engine: 'antigravity', model: 'opus-x-low' }, 'code-review': { engine: 'antigravity', model: 'opus-x-low' } } } },
     }));
-    const profPins = resolveWorkerPins(withLiveProfile({ worktree: repo, base: cleanBase, packRoot: own }));
-    assert.equal(profPins.roles['worker-default'].model, 'opus-x-low');
-    assert.equal(profPins.roles['worker-default'].effort, 'low');
-    assert.equal(profPins.roles['code-review'].model, 'opus-x-low');
-    assert.equal(profPins.roles['code-review'].effort, 'low');
     const profText = run('--config', repoFile);
     const profJson = JSON.parse(run('--config', repoFile, '--json').stdout);
     assert.equal(profText.status, 0, profText.stderr);
@@ -809,19 +798,17 @@ test('MONO-1478: settings-show matches launch for own-family models, warns on fo
     assert.ok(profText.stdout.includes('Основной исполнитель: семья Antigravity из личного профиля, модель opus-x-low из личного профиля, глубина low из личного профиля'), profText.stdout);
     assert.ok(profText.stdout.includes('Ревьюер кода: семья Antigravity из личного профиля, модель opus-x-low из личного профиля, глубина low из личного профиля'), profText.stdout);
 
-    // Exact opus in Antigravity from profile still rejects in both settings-show and launch pins; codex still rejects opus-x-low prefix.
+    // Exact opus in Antigravity from profile still rejects in settings-show; codex still rejects opus-x-low prefix.
     fs.writeFileSync(profileFile, JSON.stringify({
       active: 'p', previous: null,
       profiles: { p: { roles: { 'worker-default': { engine: 'antigravity', model: 'opus' } } } },
     }));
-    assert.throws(() => resolveWorkerPins(withLiveProfile({ worktree: repo, base: cleanBase, packRoot: own })), /worker-default \(opus\): модель другой семьи, выбран Antigravity/);
     assert.equal(JSON.parse(run('--config', repoFile, '--json').stdout).roles['worker-default'].codex.error, 'worker-default (opus): модель другой семьи, выбран Antigravity');
 
     fs.writeFileSync(profileFile, JSON.stringify({
       active: 'p', previous: null,
       profiles: { p: { roles: { 'worker-default': { engine: 'codex', model: 'opus-x-low' } } } },
     }));
-    assert.throws(() => resolveWorkerPins(withLiveProfile({ worktree: repo, base: cleanBase, packRoot: own })), /worker-default \(opus-x-low\): модель другой семьи, выбран Codex/);
     assert.equal(JSON.parse(run('--config', repoFile, '--json').stdout).roles['worker-default'].codex.error, 'worker-default (opus-x-low): модель другой семьи, выбран Codex');
   } finally {
     if (prevProfile === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
@@ -865,8 +852,7 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
       active: 'fix', previous: null,
       profiles: { fix: { roles: { 'worker-default': { engine: 'codex', model: 'gpt-latest' } } } },
     }));
-    const pins1 = resolveWorkerPins(withLiveProfile({ worktree: repo, base: baseSha1, packRoot: own }));
-    const { config: reviewCfg1 } = runtime.attemptModelConfig(repo, baseSha1, { personalRoles: pins1.personalRoles, packRoot: own });
+    const { config: reviewCfg1 } = runtime.attemptModelConfig(repo, baseSha1, { personalRoles: { 'worker-default': { engine: 'codex', model: 'gpt-latest' } }, packRoot: own });
     const rev1 = resolveReviewRoles(reviewCfg1, own);
     assert.equal(rev1['code-review'].model, model('code-review', 'claude'));
     assert.equal(rev1['code-review-checker'].model, model('code-review-checker', 'gpt'));
@@ -894,7 +880,6 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
     let realRevErr2 = null;
     try { resolveReviewRoles(brokenWorkerCfg, own); } catch (err) { realRevErr2 = err.message; }
     assert.match(realRevErr2 ?? '', /worker-default: claude-latest names the claude family; engine codex is another family/);
-    assert.throws(() => resolveWorkerPins({ worktree: repo, base: baseSha1, packRoot: own }), /worker-default: claude-latest/);
     const text2 = runScript('settings-show.mjs', '--config', file);
     const view2 = JSON.parse(runScript('settings-show.mjs', '--config', file, '--json').stdout);
     assert.equal(view2.roles['worker-default'].codex.error, realRevErr2);

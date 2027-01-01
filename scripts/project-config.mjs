@@ -7,14 +7,27 @@ import { deliveryConfig, shipBotMode, validateModels, validateLanding, isMain } 
 import { choicesFileOf, configFile, duplicateConfigWarning, orchestrationTools, toolConfigWarning, deprecatedFields, overlayChoices, releasePolicy, sectionLabel, smallFixPermission, unknownSections, validateDesignConfig } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
 import { activeProfile } from "./model-profiles.mjs";
-import { preapplyMandate } from "./orchestrator/preapply.mjs";
 import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
 
 import { validateQaConfig } from "./qa-recipe.mjs";
 import { validateDeployConfig } from './deploy-config.mjs';
 import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
-import { deliveryCapability, workerTransport } from "./worker-transport.mjs";
+import { deliveryCapability, workerRoleSpec } from "./model-routing.mjs";
+
+function preapplyMandate(config) {
+  const preapply = config.orchestration?.preapply;
+  if (preapply === undefined) return null;
+  if (!preapply || typeof preapply !== "object" || Array.isArray(preapply) || (preapply.mandate !== undefined && typeof preapply.mandate !== "string"))
+    throw new Error("orchestration.preapply.mandate must be a URL string");
+  const mandate = preapply.mandate?.trim();
+  if (!mandate) return null;
+  let url;
+  try { url = new URL(mandate); } catch { throw new Error("orchestration.preapply.mandate must be a comment URL"); }
+  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || /\s/u.test(mandate))
+    throw new Error("orchestration.preapply.mandate must be a comment URL");
+  return mandate;
+}
 
 const configPathIn = (repo) => path.relative(repo, configFile(repo));
 const LEGACY_CONFIG_RELATIVE_PATH = ".agents/mono-workflow.config.md";
@@ -310,7 +323,7 @@ export function validateConfig(config, failures) {
         failures.push(`Project config orchestration.transport must be one of: ${allowedTransports.join(", ")}`);
       }
       // MONO-572: a managed worker transport that declares it cannot deliver is refused when the settings are saved.
-      if (workerTransport(orchestration.transport) && !deliveryCapability(orchestration.transport).ok)
+      if (workerRoleSpec(orchestration.transport) && !deliveryCapability(orchestration.transport).ok)
         failures.push(`Project config orchestration.transport: ${deliveryCapability(orchestration.transport).reason}`);
       const allowedWorkerAudiences = ["gpt-worker", "claude-5"];
       if (

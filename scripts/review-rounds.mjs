@@ -2331,7 +2331,7 @@ export async function waitForRound(roundFile, pollMs = 2000, options = {}) {
         if (deadAwake) {
           const graceSec = Math.round(deadGraceMs / 1000);
           const since = heartbeat ? `after last heartbeat (${heartbeat.beatAt})` : "for this attempt";
-          throw new Error(`blocked: collector not running ${since} (>${graceSec}s); ${deadAwake.text}; the orchestrator restarts it with collector.mjs start`);
+          throw new Error(`blocked: collector not running ${since} (>${graceSec}s); ${deadAwake.text}; background collector was removed, run the task in a direct visible session`);
         }
       }
     }

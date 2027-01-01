@@ -6,7 +6,48 @@ import { fileURLToPath } from 'node:url';
 import { designArtifactNames, designArtifactFingerprint } from '../design-artifacts.mjs';
 import { withTaskMutex } from '../qa-mutex.mjs';
 import { atomicJson, readJson } from '../runtime.mjs';
-import { section } from './snapshot.mjs';
+
+export function section(text, title, required = false) {
+  const lines = text.split('\n');
+  const root = { type: 'document', start: 0, end: lines.length, children: [] };
+  const headings = [];
+  let fence = null;
+  const parent = () => headings.at(-1) ?? root;
+  for (let start = 0; start < lines.length; start++) {
+    const line = lines[start].replace(/\r$/, '');
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (delimiter && delimiter[1][0] === fence.character && delimiter[1].length >= fence.length && /^[ \t]*$/.test(delimiter[2])) {
+        fence = null;
+      }
+      continue;
+    }
+    if (delimiter && (delimiter[1][0] === '~' || !delimiter[2].includes('`'))) {
+      fence = { character: delimiter[1][0], length: delimiter[1].length };
+      continue;
+    }
+    const heading = /^ {0,3}(#{1,6})(?:[ \t]+(.*))?$/.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      while (headings.length && headings.at(-1).level >= level) headings.pop().end = start;
+      const headingTitle = (heading[2] ?? '').replace(/(?:^|[ \t]+)#+[ \t]*$/, '').trim();
+      const node = { type: 'heading', start, end: lines.length, level, title: headingTitle, children: [] };
+      parent().children.push(node);
+      headings.push(node);
+    }
+  }
+  const roots = root.children.filter(node => node.type === 'heading');
+  const titles = roots.filter(node => node.level === 1);
+  const sections = titles.length === 1
+    ? [...roots, ...titles[0].children.filter(node => node.type === 'heading')]
+    : roots;
+  const matches = sections.filter(node => node.title === title);
+  if (matches.length !== 1) {
+    if (required || matches.length > 1) throw new Error(`missing or duplicate section: ${title}`);
+    return '';
+  }
+  return lines.slice(matches[0].start + 1, matches[0].end).join('\n').trim();
+}
 
 export function copyDesignSnapshot(source, target, issue, body, config, projectId) {
   const readFirst = section(body, 'Прочитать сначала');

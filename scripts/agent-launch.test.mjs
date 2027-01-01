@@ -7,7 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
-import { agentRoute, antigravityTranscript, checkOwnerQaSession, codexArguments, prepareAgentLaunch, renderAgentDefinition, recordedModel, runSecondVoiceProcess, SECOND_VOICE_STALL_NOTIFY_SEC, stageSession, verifyAgentModel } from './agent-launch.mjs';
+import { agentRoute, antigravityTranscript, checkOwnerQaSession, codexArguments, prepareAgentLaunch, renderAgentDefinition, recordedModel, runCliProcess, CLI_STALL_NOTIFY_SEC, stageSession, verifyAgentModel } from './agent-launch.mjs';
 import { lintResearchDraft } from './idea-gate.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
@@ -932,282 +932,25 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.equal(missingEffortLaunch.args[missingEffortLaunch.args.indexOf('--effort') + 1], 'low');
 });
 
-test('second voice CLI reports SIGTERM for both engines and preserves ordinary exit codes', async t => {
-  for (const [engine, host, label] of [['claude', claudeHost, 'Claude Code'], ['codex', 'codex', 'Codex']]) {
-    await t.test(engine, t => {
-      const f = workspace(t);
-      const model = defaults.roles['second-voice'][engine === 'claude' ? 'claude' : 'gpt'].model;
-      const catalog = { models: [{ slug: model, supported_reasoning_levels: [{ effort: 'low' }] }] };
-      const binary = f.write('bin/' + engine, `#!${process.execPath}
-const args = process.argv.slice(2);
-if (args.includes('auth')) {
-  console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' }));
-} else if (args[0] === 'login') {
-  console.log('Logged in using ChatGPT');
-} else if (args[0] === 'debug') {
-  console.log(${JSON.stringify(JSON.stringify(catalog))});
-} else if (require('node:fs').readFileSync(0, 'utf8').includes('stop with SIGTERM')) {
-  process.kill(process.pid, 'SIGTERM');
-} else {
-  process.exit(1);
-}
-`);
-      fs.chmodSync(binary, 0o700);
-      const file = f.write(CONFIG_FILE, config({}));
-      f.write(CHOICES_FILE, config({ 'second-voice': { engine, model, effort: 'low' } }));
-      const auth = f.write('codex-home/auth.json', {});
-      for (const [promptText, reason] of [['stop with SIGTERM', 'остановлен сигналом SIGTERM'], ['exit with code 1', 'вернул код 1']]) {
-        const prompt = path.join(os.homedir(), '.mono/decisions/prompt.md');
-        fs.mkdirSync(path.dirname(prompt), { recursive: true });
-        fs.writeFileSync(prompt, promptText);
-        const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'second-voice', '--host', host,
-          '--author-family', engine === 'claude' ? 'gpt' : 'claude', '--config', file, '--prompt', prompt,
-          '--log', path.join(os.homedir(), '.mono/decisions', engine + promptText + '.jsonl')], {
-          cwd: f.dir, encoding: 'utf8', timeout: 120_000,
-          env: { ...process.env, PATH: path.dirname(binary) + path.delimiter + process.env.PATH,
-            CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
-        });
-        assert.equal(result.status, 1, result.stderr);
-        assert.equal(result.stdout, '');
-        assert.ok(result.stderr.includes(`${label} ${reason}. Журнал: `), result.stderr);
-      }
-    });
-  }
-});
-
-test('second voice CLI publishes verified blockers and clears them only on a fresh approved conclusion', t => {
+test('MONO-1484: second-voice uses visible workbench session only and rejects removed background CLI command', async t => {
   const f = workspace(t);
-  const auth = f.write('codex-home/auth.json', {});
-  const model = defaults.roles['second-voice'].gpt.model;
-  const opus = defaults.roles['second-voice'].claude.model;
-  const launches = path.join(f.dir, 'launches.jsonl');
-  const timeouts = path.join(f.dir, 'timeouts.jsonl');
-  const observeTimeout = f.write('observe-timeout.mjs', `
-    import fs from 'node:fs';
-    import childProcess from 'node:child_process';
-    import { syncBuiltinESMExports } from 'node:module';
-    const origSpawn = childProcess.spawn;
-    childProcess.spawn = (command, args, options) => {
-      const child = origSpawn(command, args, options);
-      if (args.includes('--print') || args[0] === 'exec') {
-        let written = '';
-        const origWrite = child.stdin.write.bind(child.stdin);
-        const origEnd = child.stdin.end.bind(child.stdin);
-        child.stdin.write = (chunk, ...rest) => { if (chunk != null) written += String(chunk); return origWrite(chunk, ...rest); };
-        child.stdin.end = (chunk, ...rest) => {
-          if (chunk != null) written += String(chunk);
-          fs.appendFileSync(${JSON.stringify(timeouts)}, JSON.stringify({ command, timeout: options?.timeout ?? null, line: written.split("\\n")[0], hasDiffExitRule: /Код выхода 1 у diff/u.test(written) }) + '\\n');
-          return origEnd(chunk, ...rest);
-        };
-      }
-      return child;
-    };
-    syncBuiltinESMExports();
-  `);
-  const mode = path.join(f.dir, 'mode');
-  const catalogSpec = path.join(f.dir, 'catalog-spec.json');
-  const catalogFixture = path.join(import.meta.dirname, 'test-fixtures/codex-model-catalog.cjs');
-  const bin = path.join(f.dir, 'bin');
-  const fake = engine => `#!${process.execPath}
-const fs = require('node:fs'), path = require('node:path');
-const args = process.argv.slice(2), engine = ${JSON.stringify(engine)};
-const mode = fs.readFileSync(${JSON.stringify(mode)}, 'utf8');
-const emit = event => console.log(JSON.stringify(event));
-if (args.includes('auth')) {
-  emit({ loggedIn: mode !== 'logout', authMethod: 'claude.ai' });
-  process.exit(mode === 'logout' ? 1 : 0);
-}
-if (args[0] === 'login') { console.log('Logged in using ChatGPT'); process.exit(0); }
-if (args[0] === 'debug') {
-  if (fs.existsSync(${JSON.stringify(catalogSpec)})) {
-    require(${JSON.stringify(catalogFixture)})(args, JSON.parse(fs.readFileSync(${JSON.stringify(catalogSpec)}, 'utf8')));
-    process.exit(0);
-  }
-  if (args.join(' ') !== 'debug models --bundled') process.exit(98);
-  emit({models:[{slug:${JSON.stringify(model)},supported_reasoning_levels:[{effort:'low'},{effort:'high'}],
-    apply_patch_tool_type:'freeform',experimental_supported_tools:['spawn_agent'],tool_mode:'code_mode_only',
-    multi_agent_version:'v2',node_repl_disabled:false,supports_search_tool:true}]});
-  process.exit(0);
-}
-const modelIndex = args.indexOf('--model');
-const requested = modelIndex >= 0 ? args[modelIndex + 1] : 'gpt-fixture-latest';
-const session = engine === 'claude' ? args[args.indexOf('--session-id') + 1] : require('node:crypto').randomUUID();
-const catalogArg = args.find(arg => arg.startsWith('model_catalog_json='));
-const catalog = catalogArg && JSON.parse(fs.readFileSync(JSON.parse(catalogArg.slice('model_catalog_json='.length)), 'utf8'));
-fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session,catalog,home:process.env.CODEX_HOME}) + '\\n');
-if (mode === 'model-unavailable') {
-  emit({type:'turn.failed',error:{message:'The selected model does not exist or you do not have access'}});
-  process.exit(0);
-}
-const answer = mode === 'empty' ? {} :
-  mode === 'block' ? {verdict:'block', conclusion:'Диапазон входных значений не указан.'}
-    : {verdict:'approve', conclusion:'Сверены договор и черновик. Упоминание spawn_agent в тексте.'};
-if (engine === 'claude') {
-  emit({type:'system',subtype:'init',model:requested,session_id:session,mcp_servers:[]});
-  if (mode === 'fallback') emit({type:'system',subtype:'model_refusal_fallback',fallback_model:'other'});
-  emit({type:'assistant',session_id:session,message:{model:requested}});
-  if (mode === 'read-failed') {
-    emit({type:'user',session_id:session,message:{content:[{type:'tool_result',is_error:true,content:'Read failed'}]}});
-  }
-  emit({type:'result',subtype:'success',is_error:false,result:JSON.stringify(answer),structured_output:answer,
-    permission_denials:mode === 'read-denied' ? [{tool_name:'Read'}] : []});
-} else {
-  const turn = 'turn-1';
-  const directory = path.join(process.env.CODEX_HOME,'sessions','2026','12','06');
-  fs.mkdirSync(directory,{recursive:true});
-  const effort = JSON.parse(args.find(arg => arg.startsWith('model_reasoning_effort=')).split('=')[1]);
-  const log = [
-    {type:'session_meta',payload:{id:session}},
-    {type:'event_msg',payload:{type:'task_started',turn_id:turn}},
-    {type:'turn_context',payload:{turn_id:turn,model:requested,effort}},
-  ];
-  if (mode === 'tool-failed') {
-    log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed'}}});
-  }
-  if (mode === 'search-empty' || mode === 'helper-stream-failed-command') {
-    log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed',exit_code:1}}});
-  }
-  if (mode.startsWith('helper-') && !mode.startsWith('helper-stream')) {
-    const call_id = 'helper-call';
-    const [namespace, name] = {
-      'helper-completed':['collaboration', 'spawn_agent'],
-      'helper-pending':[undefined, 'spawn_agent'],
-      'helper-namespace':['collaboration', 'send_message'],
-      'helper-qualified':[undefined, 'collaboration.spawn_agent'],
-    }[mode];
-    log.push({type:'response_item',payload:{type:'function_call',namespace,name,call_id}});
-    if (mode === 'helper-completed') {
-      log.push({type:'response_item',payload:{type:'function_call_output',call_id,output:'{"agent_id":"child"}'}});
-    }
-  }
-  log.push({type:'event_msg',payload:{type:'task_complete',turn_id:turn}});
-  fs.writeFileSync(path.join(directory,'rollout-fixture-'+session+'.jsonl'),log.map(event=>JSON.stringify(event)).join('\\n'));
-  emit({type:'thread.started',thread_id:session});
-  if (mode.startsWith('helper-stream')) emit({type:'item.started',item:{type:'collab_tool_call',tool:'wait',status:'in_progress'}});
-  emit({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(answer)}});
-  emit({type:'turn.completed'});
-}
-`;
-  for (const engine of ['claude', 'codex']) fs.chmodSync(f.write('bin/' + engine, fake(engine)), 0o700);
-  const prompt = path.join(os.homedir(), '.mono/decisions/prompt.md');
-  fs.mkdirSync(path.dirname(prompt), { recursive: true });
-  fs.writeFileSync(prompt, 'Сверь договор и черновик.');
   const file = f.write(CONFIG_FILE, config({}));
-  const choose = route => f.write(CHOICES_FILE, config({ 'second-voice': route }));
-  let runs = 0;
-  const run = (host, family, state, dir = path.join(os.homedir(), '.mono/decisions'), draft = prompt, roots = []) => {
-    f.write('mode', state);
-    return spawnSync(process.execPath, ['--import', terminal, '--import', observeTimeout, launcher, 'second-voice', '--host', host,
-      '--author-family', family, '--config', file, '--prompt', draft, '--log', path.join(dir, `run-${++runs}.jsonl`), ...roots,
-      ...(runs === 1 ? ['--work-started', '2026-01-01T00:00:00Z', '--round', '2', '--round-limit', '3'] : [])], {
-      cwd: f.dir, encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
-        CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
-    });
-  };
-
-  choose({ engine: 'claude', model: opus });
-  const first = run('claude-code', 'claude', 'block');
-  assert.equal(first.status, 1, first.stderr);
-  assert.match(first.stderr, /second-voice.*блокер/u);
-  const blocked = JSON.parse(first.stdout);
-  assert.equal(blocked.verdict, 'block');
-  assert.equal(blocked.conclusion, 'Диапазон входных значений не указан.');
-  assert.equal(blocked.requestedModel, opus);
-  assert.equal(blocked.recordNote, 'противовес той же семьи');
-
-  const second = run('claude-code', 'claude', 'approve');
-  assert.equal(second.status, 0, second.stderr);
-  const approved = JSON.parse(second.stdout);
-  assert.equal(approved.verdict, 'approve');
-  assert.equal(approved.recordNote, blocked.recordNote);
-  assert.notEqual(approved.session, blocked.session);
-  const claudeFromCodex = run('codex', 'gpt', 'approve');
-  assert.equal(claudeFromCodex.status, 0, claudeFromCodex.stderr);
-  assert.equal(JSON.parse(claudeFromCodex.stdout).recordNote, undefined);
-  const emptyResult = run('claude-code', 'claude', 'empty');
-  assert.equal(emptyResult.status, 1, emptyResult.stderr);
-  assert.equal(emptyResult.stdout, '');
-  assert.match(emptyResult.stderr, /second-voice/u);
-  assert.ok(emptyResult.stderr.includes(opus), emptyResult.stderr);
-  assert.match(emptyResult.stderr, /заключение/u);
-
-  choose({ engine: 'codex', model, effort: 'low' });
-  const tempDraft = run('codex', 'gpt', 'approve', undefined, f.write('untrusted.md', 'draft'));
-  assert.equal(tempDraft.status, 1);
-  assert.match(tempDraft.stderr, /--prompt.*decisions/);
-  const unsafe = run('codex', 'gpt', 'approve', os.tmpdir());
-  assert.equal(unsafe.status, 1);
-  assert.match(unsafe.stderr, /--log.*decisions/);
-  // S9 #3: unregistered --root / --products-root rejected immediately.
-  const unregRoot = run('codex', 'gpt', 'approve', undefined, undefined, ['--root', path.join(f.dir, 'unregistered/prod')]);
-  assert.equal(unregRoot.status, 1);
-  assert.match(unregRoot.stderr, /--root is not in product catalog list/);
-  // S9 #1: peer catalog with a grant overlapping decisions is rejected even without passing --root or --products-root.
-  const peerCatalog = path.join(f.dir, 'peer-catalog');
-  const peerProd = path.join(peerCatalog, 'peer-prod');
-  fs.mkdirSync(peerProd, { recursive: true });
-  const peerReg = registerFixtureCatalog(peerCatalog, { t });
-  fs.writeFileSync(path.join(peerProd, 'workers.json'), JSON.stringify({
-    'PEER-1': { issue: 'PEER-1', attempt: 1, transport: 'codex-cli', workerWritableRoots: [path.dirname(prompt)] },
-  }));
-  const peerBlocked = run('codex', 'gpt', 'approve');
-  assert.equal(peerBlocked.status, 1);
-  assert.match(peerBlocked.stderr, /no overlapping grants/);
-  peerReg.unregister();
-  fs.rmSync(peerCatalog, { recursive: true, force: true });
-  const gptBlock = run('codex', 'gpt', 'block');
-  assert.equal(gptBlock.status, 1, gptBlock.stderr);
-  assert.match(gptBlock.stderr, /second-voice.*блокер/u);
-  const gptBlocked = JSON.parse(gptBlock.stdout);
-  assert.equal(gptBlocked.verdict, 'block');
-  assert.equal(gptBlocked.conclusion, 'Диапазон входных значений не указан.');
-  assert.equal(gptBlocked.recordNote, 'противовес той же семьи');
-  const gpt = run('codex', 'gpt', 'approve');
-  assert.equal(gpt.status, 0, gpt.stderr);
-  const gptApproved = JSON.parse(gpt.stdout);
-  assert.equal(gptApproved.model, 'gpt-fixture-latest');
-  assert.equal(gptApproved.effort, 'low');
-  assert.equal(gptApproved.verdict, 'approve');
-  assert.equal(gptApproved.recordNote, gptBlocked.recordNote);
-  assert.notEqual(gptApproved.session, gptBlocked.session);
-  const draft = fs.readFileSync(new URL('./fixtures/research-draft/good.md', import.meta.url), 'utf8');
-  const record = draft.replace(/## Как искали\n[\s\S]*?(?=## Источники)/u,
-    `## Как искали\n\nВторая модель проверила исправленный черновик.\n\n${gptApproved.recordNote}\n\n`);
-  assert.match(record, /^## Как искали\n[^#]+\nпротивовес той же семьи$/mu);
-  assert.deepEqual(lintResearchDraft(record).findings, []);
-  const gptFromClaude = run('claude-code', 'claude', 'approve');
-  assert.equal(gptFromClaude.status, 0, gptFromClaude.stderr);
-  assert.equal(JSON.parse(gptFromClaude.stdout).recordNote, undefined);
-  const emptySearch = run('codex', 'gpt', 'search-empty');
-  assert.equal(emptySearch.status, 0, emptySearch.stderr);
-  assert.ok(JSON.parse(emptySearch.stdout));
-  const unavailable = run('codex', 'gpt', 'model-unavailable');
-  assert.equal(unavailable.status, 1);
-  assert.equal(unavailable.stdout, '');
-  assert.ok(unavailable.stderr.includes(model));
-  assert.match(unavailable.stderr, /second-voice.*модель недоступна/u);
-  const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(calls.map(call => call.engine), [
-    'claude', 'claude', 'claude', 'claude',
-    'codex', 'codex', 'codex', 'codex', 'codex',
-  ]);
-  const clocks = fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(clocks.map(({ line, hasDiffExitRule, ...call }) => call), calls.map(call => ({ command: call.engine, timeout: null })));
-  assert.ok(clocks.every(clock => clock.hasDiffExitRule === true));
-  assert.match(clocks[0].line, /начало .*Z, уведомление о тишине 1800 с.*2026-01-01T00:00:00.000Z, прошло [1-9]\d* мин, попытки нет, круг 2 из 3/u);
-  assert.match(clocks.at(-1).line, /уведомление о тишине 1800 с.*прошло 0 мин, попытки нет.*начало дела не передано/u);
-  for (const forbidden of ['--strict-mcp-config', '--tools', '--allowedTools', '--disallowedTools', '--permission-mode', 'dontAsk'])
-    assert.equal(calls[0].args.includes(forbidden), false, `MONO-1081: Claude second-voice must not inject ${forbidden}`);
-  const args = calls.at(-1).args;
-  for (const forbidden of ['--ignore-user-config', '--sandbox', 'read-only', 'web_search="disabled"', 'agents.enabled=false', 'features.multi_agent=false'])
-    assert.equal(args.includes(forbidden), false, `MONO-1081: Codex second-voice must not inject ${forbidden}`);
-  assert.equal(args.some(arg => arg.startsWith('model_catalog_json=')), false);
-  assert.equal(calls.at(-1).home, path.dirname(auth));
+  for (const [host, where] of [[claudeHost, 'cli'], ['codex', 'cli'], [claudeHost, 'workbench'], ['codex', 'workbench']]) {
+    const checked = spawnSync(process.execPath, ['--import', terminal, launcher, 'check', '--role', 'second-voice', '--host', host, '--config', file],
+      { cwd: f.dir, env: { ...process.env, MONO_HOST: where, MONO_LOGIN_PROBE_BIN: new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname }, encoding: 'utf8' });
+    assert.equal(checked.status, 0, `${host}/${where}: ${checked.stderr}`);
+    assert.equal(JSON.parse(checked.stdout).mode, 'workbench-session', `${host}/${where}`);
+  }
+  const removed = spawnSync(process.execPath, ['--import', terminal, launcher, 'second-voice', '--host', claudeHost, '--config', file],
+    { cwd: f.dir, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  assert.equal(removed.status, 1);
+  assert.match(removed.stderr, /Usage: agent-launch\.mjs/);
+  assert.doesNotMatch(removed.stderr, /second-voice/);
 });
 
-test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, notifies after 1800 s without progress, and stops on host interrupt (fake clock)', async t => {
-  assert.equal(SECOND_VOICE_STALL_NOTIFY_SEC, 1800);
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1087-second-voice-'));
+test('MONO-1087: runCliProcess progresses past 600 s and 1800 s without abort, notifies after 1800 s without progress, and stops on host interrupt (fake clock)', async t => {
+  assert.equal(CLI_STALL_NOTIFY_SEC, 1800);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1087-cli-process-'));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const createFakeClock = () => {
     let time = 0, nextId = 1, arms = 0;
@@ -1267,9 +1010,9 @@ test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, no
   {
     const clock = createFakeClock(), notices = [];
     const ctl = await startControlled('progress');
-    const running = runSecondVoiceProcess(process.execPath, ctl.args, {
+    const running = runCliProcess(process.execPath, ctl.args, {
       cwd: scratch, env: { PATH: process.env.PATH }, input: 'prompt',
-      stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_SEC * 1000, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
+      stallNotifyMs: CLI_STALL_NOTIFY_SEC * 1000, stallSec: CLI_STALL_NOTIFY_SEC,
       onStall: info => notices.push(info), now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     });
     await ctl.ready;
@@ -1295,9 +1038,9 @@ test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, no
   {
     const clock = createFakeClock(), notices = [];
     const ctl = await startControlled('silent');
-    const running = runSecondVoiceProcess(process.execPath, ctl.args, {
+    const running = runCliProcess(process.execPath, ctl.args, {
       cwd: scratch, env: { PATH: process.env.PATH }, input: 'prompt',
-      stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_SEC * 1000, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
+      stallNotifyMs: CLI_STALL_NOTIFY_SEC * 1000, stallSec: CLI_STALL_NOTIFY_SEC,
       onStall: info => notices.push(info), now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     });
     await ctl.ready;
@@ -1325,9 +1068,9 @@ test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, no
       require('node:fs').writeFileSync(${JSON.stringify(grandFile)}, String(g.pid));
       g.unref();
     `);
-    const running = runSecondVoiceProcess(process.execPath, ctl.args, {
+    const running = runCliProcess(process.execPath, ctl.args, {
       cwd: scratch, env: { PATH: process.env.PATH }, input: 'prompt',
-      stallNotifyMs: SECOND_VOICE_STALL_NOTIFY_SEC * 1000, stallSec: SECOND_VOICE_STALL_NOTIFY_SEC,
+      stallNotifyMs: CLI_STALL_NOTIFY_SEC * 1000, stallSec: CLI_STALL_NOTIFY_SEC,
       onStall: info => notices.push(info), signal: controller.signal,
       now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     });
@@ -1364,7 +1107,7 @@ test('MONO-1087: Second Voice progresses past 600 s and 1800 s without abort, no
       process.stdout.write('ok\\n');
       process.exit(0);
     `;
-    const res = await runSecondVoiceProcess(process.execPath, ['-e', script], {
+    const res = await runCliProcess(process.execPath, ['-e', script], {
       cwd: scratch, env: { PATH: process.env.PATH }, input: '',
     });
     assert.equal(res.status, 0);
@@ -1830,24 +1573,6 @@ test('MONO-1225: a scout and the idea helper answer from any chat on the chosen 
   }
 });
 
-test('MONO-1225: the second voice gives its verdict by schema on every program, and the family follows the model', async t => {
-  for (const [engine, choice] of Object.entries(helperChoices)) for (const host of [claudeHost, 'codex']) await t.test(`${engine}, ${host}`, t => {
-    const f = helperFixture(t), blocked = f.run('second-voice', 'second-voice', choice, { host });
-    assert.equal(blocked.status, 1, blocked.stderr);
-    const { verdict, conclusion, model, recordNote } = JSON.parse(blocked.stdout);
-    const expectedModel = choice.model === 'gpt-latest' ? 'gpt-fixture-latest' : choice.model;
-    assert.deepEqual([verdict, conclusion, model, recordNote], ['block', 'Нет срока, ключ [REDACTED]', expectedModel, engine === 'codex' ? 'противовес той же семьи' : undefined]);
-    assert.doesNotMatch(blocked.stderr + fs.readFileSync(blocked.log, 'utf8'), /lin_api_/);
-    f.write('mode', 'off-schema');
-    const off = f.run('second-voice', 'second-voice', choice, { host });
-    assert.deepEqual([off.status, off.stdout], [1, '']);
-    assert.match(off.stderr, /second-voice \(.*не вернул заключение по схеме/);
-  });
-  const f = helperFixture(t), inside = { engine: 'antigravity', model: other, effort: 'low' };
-  for (const [author, choice, note] of [['claude', inside, true], ['antigravity', inside, false], ['antigravity', helperChoices.antigravity, true]])
-    assert.equal(JSON.parse(f.run('second-voice', 'second-voice', choice, { author }).stdout).recordNote, note ? 'противовес той же семьи' : undefined);
-});
-
 test('MONO-1225: a helper names a missing login or another model and does not pass off an unknown one', async t => {
   for (const [engine, choice] of Object.entries(helperChoices)) await t.test(engine, t => {
     const f = helperFixture(t);
@@ -1864,7 +1589,7 @@ test('MONO-1225: a helper names a missing login or another model and does not pa
   });
   const f = helperFixture(t);
   f.write('mode', 'late-exit');
-  assert.match(f.run('second-voice', 'second-voice', helperChoices.codex).stderr, /Codex вернул код 4/, 'a verdict of a failed run is not published');
+  assert.match(f.run('scout', 'scout', helperChoices.codex).stderr, /Codex вернул код 4/, 'a verdict of a failed run is not published');
 });
 
 test('MONO-1449: codexArguments, Antigravity transcript reading, and latest family verification', t => {

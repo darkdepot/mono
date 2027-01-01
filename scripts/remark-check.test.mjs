@@ -11,7 +11,6 @@ import { atomicJson, runtimePackRoot } from './runtime.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { readRegularJson } from './remark-check.mjs';
-import { collectorScript } from './orchestrator/collector.mjs';
 import { runHostVerification } from './gate.mjs';
 import { settleHostRun, waitForRound, admitRound, recordResult, roundRequestName, writeCollectorHeartbeat } from './review-rounds.mjs';
 import { usableHostVerificationSandbox } from './test-fixtures/host-verification-sandbox.mjs';
@@ -56,7 +55,7 @@ test('worker inputs replaced by a symlink, hard link or FIFO are refused without
   }
 });
 
-test('waitForRound trusts the collector check and collectorScript resolves the pack the attempt saved', async t => {
+test('waitForRound trusts the collector check', async t => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-u16-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const root = path.join(dir, 'control'), worktree = path.join(dir, 'work'), evidenceRoot = path.join(dir, 'evidence');
@@ -80,15 +79,6 @@ test('waitForRound trusts the collector check and collectorScript resolves the p
   writeCollectorHeartbeat(f.root, 'TEST-1', 2, { pid: process.pid, procStart: 'hb' });
   const roundRes = await waitForRound(roundFile, 10, { collectorAlive: () => true });
   assert.equal(roundRes.status, 'done');
-
-  const packPinsFile = path.join(f.root, 'dispatch', 'PACK-1-a2', 'pins.json');
-  const packPins = { ...f.pins, issue: 'PACK-1', packRoot: fixturePack() };
-  atomicJson(packPinsFile, packPins);
-  const packBinding = { file: packPinsFile, digest: sha256File(packPinsFile) };
-  atomicJson(path.join(f.root, 'workers.json'), {
-    'PACK-1': { issue: 'PACK-1', attempt: 2, stage: 'mono-deliver', packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 6, packRoot: packPins.packRoot, pins: packBinding },
-  });
-  assert.equal(collectorScript({ root: f.root, issue: 'PACK-1', attempt: 2 }), path.join(fs.realpathSync(packPins.packRoot), 'scripts/orchestrator/collector.mjs'));
 });
 
 test('AE9 host verification sandbox: verification command cannot write, delete, rename, or hard-link saved receipts or collector files', async t => {

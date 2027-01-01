@@ -38,7 +38,6 @@ import * as speedReportModule from "./speed-report.mjs";
 import { autoMergePr, tryAutoMergeAttempt } from "./orchestrator/auto-merge.mjs";
 import { hasOpenReleaseDeploy, syncPackReleaseToLinear } from "./pack-release.mjs";
 import { runDeploy } from "./deploy.mjs";
-import { readEvents } from "./orchestrator/wait.mjs";
 import { REVIEW_PRODUCER, atomicJson, digest, verificationEnvironment } from "./runtime.mjs";
 import { startDeployCli } from "./test-fixtures/cli-worker.mjs";
 import { copyPluginFixture } from "./plugin-fixture.mjs";
@@ -50,8 +49,6 @@ delete process.env.MONO_WORKFLOW_STATE_ROOT; // the state of a test lives in its
 
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const linearSyncScript = path.join(checkout, "scripts", "linear-sync.mjs");
-const watchScript = path.join(checkout, "scripts", "watch-workers.mjs");
-const retireScript = path.join(checkout, "scripts", "orchestrator", "retire.mjs");
 
 const NOW_ISO = "2026-12-23T12:00:00.000Z";
 const NOW_MS = Date.parse(NOW_ISO);
@@ -361,83 +358,9 @@ test("Round 2 #3: start a1 -> review PR -> start a2 -> review PR without ack kee
   assert.equal(acked.remainingPending, 0);
 });
 
-// ---- 5. Round 2 #1 (blocker): launch outbox dir failure warns only and never blocks -------
-
-test("Round 2 #1 (blocker): launch outbox dir creation failure warns only and never blocks worker spawn", (t) => {
-  const scratch = makeVerifyDir(t, "ls-launch-warn-");
-  const home = path.join(scratch, "home");
-  const root = path.join(scratch, "root");
-  const pack = path.join(scratch, "pack");
-  const repo = path.join(scratch, "repo");
-  const bin = path.join(scratch, "bin");
-  const snapshot = path.join(scratch, "snapshot");
-  const evidence = path.join(scratch, "evidence");
-  const issue = "MONO-998";
-  const config = path.join(repo, ".agents/mono-workflow.config.json");
-  for (const d of [home, repo, bin, path.join(root, "reports")]) fs.mkdirSync(d, { recursive: true });
-  // Block <root>/reports/linear-outbox with a regular file so fs.mkdirSync fails!
-  fs.writeFileSync(path.join(root, "reports", "linear-outbox"), "blocked-not-a-directory");
-
-  copyPluginFixture(pack);
-  recordProductCatalog(scratch, { home, env: {} });
-  const put = (f, text) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); };
-  put(path.join(bin, "codex"), `#!/usr/bin/env node\n${ownerWatchdog()}\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"ls-launch"}));setInterval(()=>{},1000);\n`);
-  fs.chmodSync(path.join(bin, "codex"), 0o700);
-  put(path.join(bin, "ps"), "#!/bin/sh\necho fixture-start\n");
-  fs.chmodSync(path.join(bin, "ps"), 0o700);
-
-  const policy = JSON.parse(fs.readFileSync(path.join(checkout, ".agents/mono.config.json"), "utf8"));
-  policy.orchestration.transport = "codex-cli";
-  policy.models = { ...policy.models, roles: { ...policy.models?.roles, "worker-default": { engine: "codex" }, "worker-complex": { engine: "codex" } } };
-  policy.ideaGate = { since: "2026-10-17" };
-  policy.orchestration.dispatch = { product: "ls-launch-fixture", evidenceRoot: evidence, openDecisions: 0, lifecycle_moves: [], verification: { command: "node", args: ["scripts/verify.mjs"] } };
-  atomicJson(config, policy);
-  put(path.join(repo, ".gitignore"), ".worktrees/\n.orchestrator/\n");
-
-  const env = envWithoutLinearKey({
-    ...fixtureGitEnv,
-    HOME: home,
-    PATH: `${bin}:${process.env.PATH}`,
-    MONO_CODEX_PROBE_BIN: new URL("./test-fixtures/fake-codex-linear.mjs", import.meta.url).pathname,
-    MONO_LOGIN_PROBE_BIN: new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname,
-    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
-    GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
-  });
-  const git = (args) => assert.equal(spawnSync("git", args, { cwd: repo, env, encoding: "utf8" }).status, 0);
-  git(["init", "-b", "main"]);
-  git(["add", "."]);
-  git(["commit", "-m", "base"]);
-  const origin = path.join(scratch, "origin.git");
-  assert.equal(spawnSync("git", ["init", "--bare", origin], { env, encoding: "utf8" }).status, 0);
-  git(["remote", "add", "origin", origin]);
-  git(["push", "origin", "main"]);
-
-  atomicJson(path.join(root, "control.json"), { state: "active" });
-  atomicJson(path.join(root, "workers.json"), {});
-  put(path.join(snapshot, `issue-${issue}.md`), "# Fixture\n# Что сделать\nWork.\n# Готовность агента\nAFK\n# Как проверить\nTest.\n# Ключевые контракты\nSafe.\nРиск: risky\n");
-  for (const name of ["approval", "project-brief", "prd", "tech-spec"]) put(path.join(snapshot, `${name}.md`), "Approved\n");
-  ideaDispatchFixture(snapshot, issue);
-  const writable = path.join(scratch, "writable.json");
-  atomicJson(writable, []);
-
-  const disp = spawnSync(
-    process.execPath,
-    [path.join(pack, "scripts/orchestrator/dispatch.mjs"), "--issue", issue, "--root", root, "--config", config, "--snapshot", snapshot, "--skills-root", pack, "--worker-writable-roots", writable],
-    { cwd: repo, env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
-  );
-  // Read the pid now: the scratch folder is already gone when the after hooks reach the worker.
-  const pid = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"))[issue]?.pid;
-  t.after(() => { try { if (pid) process.kill(pid, "SIGKILL"); } catch {} });
-  assert.equal(disp.status, 0, `dispatch must succeed despite blocked linear-outbox: ${disp.stderr}\n${disp.stdout}`);
-  assert.match(disp.stderr, /linear-sync: warning: outbox dir\(MONO-998\) failed/);
-  assert.match(disp.stderr, /linear-sync: warning: outbox write failed/);
-  const workers = JSON.parse(fs.readFileSync(path.join(root, "workers.json"), "utf8"));
-  assert.equal(workers[issue]?.attempt, 1);
-});
-
 // ---- 6. End-to-end with worker permissions (only reports/ writable) -----------------------
 
-test("end-to-end with worker permissions: only reports/ is writable; watcher and retire ignore reports/linear-outbox/", (t) => {
+test("end-to-end with worker permissions: only reports/ is writable; outbox enqueue succeeds", (t) => {
   const scratch = makeVerifyDir(t, "ls-worker-perms-");
   const root = path.join(scratch, "root");
   const wt = path.join(scratch, "wt");
@@ -458,15 +381,7 @@ test("end-to-end with worker permissions: only reports/ is writable; watcher and
   assert.equal(queued.ok, true, queued.warning);
   assert.equal(queued.queued, true);
   assert.equal(fs.existsSync(outboxRecordFile(root, queued.id)), true);
-
-  const watchOnce = spawnSync(process.execPath, [watchScript, "--root", root, "--once"], { env, encoding: "utf8" });
-  assert.equal(watchOnce.status, 0, watchOnce.stderr);
-  assert.doesNotMatch(watchOnce.stdout, /EVENT:(report|phase|phase-rejected)/);
-
   fs.chmodSync(root, 0o700);
-  const ret = spawnSync(process.execPath, [retireScript, "--root", root, "--issue", "ACME-30", "--attempt", "1", "--mode", "retry"], { env, encoding: "utf8" });
-  assert.equal(ret.status, 0, ret.stdout + ret.stderr);
-  assert.equal(fs.existsSync(outboxRecordFile(root, queued.id)), true, "retire must not touch pending outbox records");
 });
 
 // ---- 7. Round 2 #6: Corrupted JSON & invalid field types skipped; unreadable dir errors ---
@@ -632,51 +547,7 @@ test("Round 2 #4: tryAutoMergeAttempt delegates issue-merged to runDeploy withou
   assert.match(inlineLines[0], /ревью ACME-99.*PR #99/);
 });
 
-// ---- 9. Wired callers: retire --mode cancel and Round 2 #5 pack-release -------------------
-
-test("wired callers: retire --mode cancel uses content-hash ID with attempt, ignores old attempt, and survives unwritable outbox", (t) => {
-  const scratch = makeVerifyDir(t, "ls-retire-");
-  const root = path.join(scratch, "root");
-  const wt = path.join(scratch, "wt");
-  fs.mkdirSync(path.join(root, "logs"), { recursive: true });
-  fs.mkdirSync(path.join(root, "reports", "linear-outbox"), { recursive: true });
-  fs.mkdirSync(wt, { recursive: true });
-
-  atomicJson(path.join(root, "attempts.json"), { "ACME-71": 2, "ACME-72": 2, "ACME-73": 1 });
-  atomicJson(path.join(root, "workers.json"), {
-    "ACME-71": { issue: "ACME-71", attempt: 1, stage: "mono-deliver", worktree: wt, pid: 999999, procStart: "Mon Jan  1 00:00:00 2020", procStartEpoch: 1577836800 },
-    "ACME-72": { issue: "ACME-72", attempt: 2, stage: "mono-deliver", worktree: wt, pid: 999998, procStart: "Mon Jan  1 00:00:00 2020", procStartEpoch: 1577836800 },
-  });
-
-  const env = envWithoutLinearKey();
-  const runRetire = (r, issueKey, attemptNum, reason) => spawnSync(
-    process.execPath,
-    [retireScript, "--root", r, "--issue", issueKey, "--attempt", String(attemptNum), "--mode", "cancel", "--reason", reason],
-    { env, encoding: "utf8" },
-  );
-
-  assert.equal(runRetire(root, "ACME-71", 1, "Старая").status, 0);
-  assert.equal(readPendingOutbox(root).length, 0);
-
-  assert.equal(runRetire(root, "ACME-72", 2, "Отменили фичу").status, 0);
-  const pending = readPendingOutbox(root);
-  assert.equal(pending.length, 1);
-  assert.match(pending[0].id, /^issue-canceled--ACME-72--[a-f0-9]{8}$/);
-  assert.equal(pending[0].attempt, 2);
-  assert.equal(pending[0].reason, "Отменили фичу");
-
-  const badRoot = path.join(scratch, "bad-root");
-  fs.mkdirSync(path.join(badRoot, "logs"), { recursive: true });
-  fs.mkdirSync(path.join(badRoot, "reports"), { recursive: true });
-  fs.writeFileSync(outboxDir(badRoot), "not-a-dir");
-  atomicJson(path.join(badRoot, "attempts.json"), { "ACME-73": 1 });
-  atomicJson(path.join(badRoot, "workers.json"), {
-    "ACME-73": { issue: "ACME-73", attempt: 1, stage: "mono-deliver", worktree: wt, pid: 999997, procStart: "Mon Jan  1 00:00:00 2020", procStartEpoch: 1577836800 },
-  });
-  const badRun = runRetire(badRoot, "ACME-73", 1, "Сбой очереди");
-  assert.equal(badRun.status, 0, badRun.stdout + badRun.stderr);
-  assert.match(badRun.stderr, /linear-sync: warning:/);
-});
+// ---- 9. Wired callers: Round 2 #5 pack-release -------------------
 
 test("Round 2 #5: one release = one record (pack-release skips when open release deploy exists so confirmed outcome writes it, and writes when no open deploy exists)", async (t) => {
   const scratch = makeVerifyDir(t, "ls-release-");
@@ -716,122 +587,6 @@ test("Round 2 #5: one release = one record (pack-release skips when open release
   assert.deepEqual(pushed.record.projects, ["Mono"]);
   assert.equal((await syncPackReleaseToLinear({ root, repo: repoDir, tag: "v2.4.0", commit: sha, githubRepo: "acme/app", projects: ["Mono"], pushed: true, env })).duplicate, true);
   assert.equal(readPendingOutbox(root).length, 1);
-});
-
-// ---- 10. Watcher: immediate emit, missed event + hourly awake reminder, 10m batch, 24h rec
-
-test("watch-workers emits immediately on pending records, reminds once per awake hour if missed, and stops after ack", async (t) => {
-  const root = makeWatcherRoot(t, "ls-watch-remind-");
-  const clock = writeMutableClockPreload(root, NOW_MS);
-  const sleepStart = NOW_MS + 25 * 60_000;
-  const sleepEnd = NOW_MS + 55 * 60_000; // 30 min asleep
-  const powerLogFile = path.join(root, "pmset.log");
-  fs.writeFileSync(
-    powerLogFile,
-    [
-      `${pmsetStamp(sleepStart)} Sleep               \tEntering Sleep state due to 'Idle Sleep'`,
-      `${pmsetStamp(sleepEnd)} Wake                \tWake from Normal Sleep`,
-    ].join("\n") + "\n",
-  );
-  const env = envWithoutLinearKey({ MONO_POWER_LOG_FILE: powerLogFile });
-
-  const s1 = enqueueIssueStarted({ issueKey: "ACME-101", attempt: 1, root, nowMs: NOW_MS, env });
-  const r1 = enqueueIssueInReview({ issueKey: "ACME-101", attempt: 1, pr: 5, root, nowMs: NOW_MS, env });
-
-  const child = spawn(
-    process.execPath,
-    [
-      "--import", clock.preloadUrl,
-      watchScript,
-      "--root", root,
-      "--interval-sec", "1",
-      "--linear-sync-interval-sec", String(DEFAULT_NOTIFY_INTERVAL_SEC),
-      "--linear-sync-remind-sec", String(DEFAULT_REMIND_INTERVAL_SEC),
-      "--idle-sec", "360000",
-    ],
-    { env, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", (c) => { stdout += c; });
-  child.stderr.on("data", (c) => { stderr += c; });
-  t.after(() => { try { child.kill("SIGTERM"); } catch {} });
-
-  assert.equal(await waitFor(() => /EVENT:linear-sync 2 pending/.test(stdout)), true, stderr);
-  assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 1);
-
-  clock.setNow(NOW_MS + 70 * 60_000);
-  await new Promise((r) => setTimeout(r, 1300));
-  assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 1, "must not remind before 60 awake minutes");
-
-  clock.setNow(NOW_MS + 91 * 60_000);
-  assert.equal(await waitFor(() => (stdout.match(/EVENT:linear-sync 2 pending/g) ?? []).length === 2), true, `expected hourly reminder; stdout=${stdout} stderr=${stderr}`);
-
-  ackOutbox({ root, ids: [s1.id, r1.id], env });
-  clock.setNow(NOW_MS + 160 * 60_000);
-  await new Promise((r) => setTimeout(r, 1300));
-  assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 2, "no reminder once outbox is empty");
-  assert.equal(readEvents(root).events.filter((e) => e.event === "linear-sync").length, 2);
-
-  child.kill("SIGTERM");
-  await new Promise((r) => child.once("exit", r));
-});
-
-test("watch-workers batches new records under 10-awake-minute throttle and enqueues daily reconcile after 24 awake hours", async (t) => {
-  const root = makeWatcherRoot(t, "ls-watch-batch-rec-");
-  const clock = writeMutableClockPreload(root, NOW_MS);
-  const sleepStart = NOW_MS + 3 * 60_000;
-  const sleepEnd = NOW_MS + 13 * 60_000; // 10 min sleep
-  const powerLogFile = path.join(root, "pmset.log");
-  fs.writeFileSync(
-    powerLogFile,
-    [
-      `${pmsetStamp(sleepStart)} Sleep               \tEntering Sleep state due to 'Idle Sleep'`,
-      `${pmsetStamp(sleepEnd)} Wake                \tWake from Normal Sleep`,
-    ].join("\n") + "\n",
-  );
-  const env = envWithoutLinearKey({ MONO_POWER_LOG_FILE: powerLogFile });
-  enqueueIssueStarted({ issueKey: "ACME-201", attempt: 1, root, nowMs: NOW_MS, env });
-
-  const child = spawn(
-    process.execPath,
-    [
-      "--import", clock.preloadUrl,
-      watchScript,
-      "--root", root,
-      "--repo", "acme/app",
-      "--interval-sec", "1",
-      "--linear-sync-interval-sec", String(DEFAULT_NOTIFY_INTERVAL_SEC),
-      "--reconcile-interval-sec", String(DEFAULT_RECONCILE_INTERVAL_SEC),
-      "--idle-sec", "360000",
-    ],
-    { env, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", (c) => { stdout += c; });
-  child.stderr.on("data", (c) => { stderr += c; });
-  t.after(() => { try { child.kill("SIGTERM"); } catch {} });
-
-  assert.equal(await waitFor(() => /EVENT:linear-sync 1 pending/.test(stdout)), true, stderr);
-
-  clock.setNow(NOW_MS + 2 * 60_000);
-  enqueueIssueInReview({ issueKey: "ACME-201", attempt: 1, pr: 9, root, nowMs: NOW_MS + 2 * 60_000, env });
-  enqueueIssueMerged({ issueKey: "ACME-201", pr: 9, root, nowMs: NOW_MS + 2 * 60_000, env });
-  clock.setNow(NOW_MS + 15 * 60_000);
-  await new Promise((r) => setTimeout(r, 1300));
-  assert.equal((stdout.match(/EVENT:linear-sync/g) ?? []).length, 1);
-
-  clock.setNow(NOW_MS + 21 * 60_000);
-  assert.equal(await waitFor(() => /EVENT:linear-sync 3 pending/.test(stdout)), true, stderr);
-
-  clock.setNow(NOW_MS + 86_400_000 + 15 * 60_000);
-  assert.equal(await waitFor(() => /EVENT:linear-sync 4 pending/.test(stdout)), true, `expected reconcile + 4 pending; stdout=${stdout} stderr=${stderr}`);
-  assert.ok(readPendingOutbox(root).some((r) => r.event === "reconcile" && r.repos?.includes("acme/app")));
-  assert.ok(readLinearSyncState(root).lastReconcileAt);
-
-  child.kill("SIGTERM");
-  await new Promise((r) => child.once("exit", r));
 });
 
 test("isNotifyDue, isRemindDue, and isReconcileDue compute awake intervals accurately", () => {

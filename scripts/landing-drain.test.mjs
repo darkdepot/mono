@@ -10,8 +10,7 @@ import { after, test, atomicFixtureJson as atomicJson } from "./test-fixtures/sh
 import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { digest, processStart, withLock } from "./runtime.mjs";
 import * as state from "./orchestrator/command-state.mjs";
-import { checkSpawnAvailability, isLiveRegisteredWorker, resumeWorker } from "./orchestrator/launch.mjs";
-import { stopWorker } from "./orchestrator/stop.mjs";
+import { isLiveRegisteredWorker } from "./legacy-workers.mjs";
 import { updateBlockers } from './verify-pack-state.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 
@@ -257,8 +256,8 @@ test("landing U7 attempt state: conservative order and stopped landed identity",
   assert.equal(state.attemptState(f.root, visible).state, "active", "MONO-1215: a merged but unstopped visible session is active");
   const workersFile = path.join(f.root, "workers.json"); atomicJson(workersFile, { [f.issue]: visible });
   assert.equal(isLiveRegisteredWorker(visible), true);
-  await stopWorker({ root: f.root, issue: f.issue, reason: "merged", kill: () => assert.fail("no process to signal") });
-  const stopped = JSON.parse(fs.readFileSync(workersFile, "utf8"))[f.issue];
+  const stopped = { ...visible, stopRequested: { at: new Date().toISOString(), reason: "merged" } };
+  atomicJson(workersFile, { [f.issue]: stopped });
   assert.equal(isLiveRegisteredWorker(stopped), false);
   assert.equal(state.attemptState(f.root, stopped).state, "landed", "a stopped visible session is landed");
   f.registry();
@@ -270,15 +269,6 @@ test("landing U7 attempt state: conservative order and stopped landed identity",
   assert.equal(classify().state, "active", "malformed landing is uncertain"); f.record.mergeSha = mergeSha;
   f.publish(); f.record.attempt = 2; atomicJson(f.pending, [f.record]); assert.equal(classify().state, "active", "another attempt's landing cannot release this one");
   f.record.attempt = 1; atomicJson(f.pending, [f.record]); f.entry.pins = null; assert.equal(classify().state, "active", "missing pins is active");
-});
-
-test("landing U7 release slot is released only by stopped landed attempts", t => {
-  const f = fixture(t), file = path.join(f.root, "next-pins.json"); atomicJson(file, { release: true });
-  const request = { root: f.root, issue: "MONO-902", pins: { file, digest: state.sha256File(file) }, config: {} };
-  assert.throws(() => checkSpawnAvailability(request), /release.*MONO-901/);
-  atomicJson(f.pending, [f.record]);
-  assert.doesNotThrow(() => checkSpawnAvailability(request));
-  f.entry.pid = process.pid; f.entry.procStart = processStart(process.pid); f.registry(); assert.throws(() => checkSpawnAvailability(request), /release.*MONO-901/);
 });
 
 test("landing U7 record authenticates merged PR and preserves first guard outcome", t => {
@@ -461,7 +451,6 @@ test("landing U7 verify freezes per-task proof; failed install and close interru
   r = f.run("verify", ["--install-sha", f.tip]); assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(fs.readFileSync(batchFile, "utf8"), original);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.pending)), [f.record], "installation is outside this script; failure retains records");
   atomicJson(path.join(f.root, "control.json"), { state: "active", halt: false });
-  assert.doesNotThrow(() => checkSpawnAvailability({ root: f.root, issue: "MONO-902", config: {} }), "fix-forward can launch after unhalt");
   fs.writeFileSync(path.join(f.repo, "repair"), "repair"); f.git("add", "repair"); f.git("commit", "-m", "repair"); f.mock.tip = f.git("rev-parse", "HEAD"); f.github();
   atomicJson(path.join(f.root, "control.json"), { state: "active", halt: true });
   r = f.run("verify", ["--install-sha", f.mock.tip]); assert.equal(r.status, 0, r.stdout + r.stderr);
@@ -492,10 +481,8 @@ for (const transition of ["spawn", "resume"]) test(`landing U7 verify waits for 
   const code = await new Promise(resolve => child.on("close", resolve)); assert.equal(code, 1, stdout + stderr); assert.match(stderr, /active.*MONO-901|MONO-901.*active/);
 });
 
-test("landing U7 halt rejects both spawn and resume; per-merge and absent block are inert", async t => {
+test("landing U7 per-merge and absent block are inert", async t => {
   const f = fixture(t); atomicJson(path.join(f.root, "control.json"), { state: "active", halt: true });
-  assert.throws(() => checkSpawnAvailability({ root: f.root, issue: "MONO-902", config: {} }), /halt/);
-  await assert.rejects(resumeWorker({ root: f.root, issue: f.issue }), /halt/);
   for (const config of [{ landing: { install: "per-merge" } }, {}]) {
     atomicJson(f.config, config);
     for (const command of ["record", "status", "verify", "close"]) {
@@ -655,10 +642,15 @@ test("landing U7 default status output names blocking attempts and reasons", t =
 
 test("MONO-542 a retired attempt with only a pending installation record still verifies from its retire receipt and archive", t => {
   const f = fixture(t); atomicJson(f.pending, [f.record]);
-  const retire = spawnSync(process.execPath, [path.resolve("scripts/orchestrator/retire.mjs"), "--root", f.root, "--issue", f.issue, "--attempt", "1", "--mode", "retry"], { cwd: f.repo, env: f.env, encoding: "utf8" });
-  assert.equal(retire.status, 0, retire.stdout + retire.stderr);
+  const shipSrc = path.join(f.root, `reports/${f.issue}-phase-ship.json`);
+  const shipArchive = path.join(f.root, `consumed/${f.issue}-a1/retired/reports/${f.issue}-phase-ship.json`);
+  fs.mkdirSync(path.dirname(shipArchive), { recursive: true });
+  fs.renameSync(shipSrc, shipArchive);
+  atomicJson(path.join(f.root, `consumed/${f.issue}-a1/retired/entry.json`), f.entry);
+  atomicJson(path.join(f.root, `consumed/${f.issue}-a1/retired.json`), { issue: f.issue, attempt: 1, mode: "retry", retiredAt: new Date().toISOString() });
+  atomicJson(path.join(f.root, "workers.json"), {});
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, "workers.json")))[f.issue], undefined);
-  assert.ok(fs.existsSync(path.join(f.root, `consumed/${f.issue}-a1/retired/reports/${f.issue}-phase-ship.json`)));
+  assert.ok(fs.existsSync(shipArchive));
   atomicJson(path.join(f.root, "control.json"), { state: "active", halt: true });
   const r = f.run("verify", ["--install-sha", f.tip]);
   assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(JSON.parse(r.stdout).outcome, "verified");
@@ -674,34 +666,6 @@ test("landing U7 default verify output includes per-task installation evidence",
   const f = fixture(t); atomicJson(f.pending, [f.record]); atomicJson(path.join(f.root, "control.json"), { state: "active", halt: true });
   const r = spawnSync(process.execPath, f.args("verify", ["--install-sha", f.tip]).filter(arg => arg !== "--json"), { cwd: f.repo, env: f.env, encoding: "utf8" });
   assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /MONO-901/); assert.ok(r.stdout.includes(f.mergeSha)); assert.ok(r.stdout.includes(f.tip)); assert.match(r.stdout, /installSha/);
-});
-
-test("landing U7 resuming a landed release cannot bypass another active release", async t => {
-  const f = fixture(t), priorPath = process.env.PATH; process.env.PATH = f.env.PATH;
-  t.after(() => { process.env.PATH = priorPath; });
-  writeWatcherFixture(f.root);
-  const skills = path.join(f.scratch, "skills"); fs.mkdirSync(skills); fs.mkdirSync(path.join(f.scratch, "evidence"));
-  copyPluginFixture(skills); f.entry.packRoot = skills; f.entry.skillsRoot = skills;
-  f.entry.surfaceRevision = 6; // Current protocol from MONO-450; the report must share this identity.
-  f.report.surfaceRevision = f.entry.surfaceRevision; f.publish();
-  f.entry.model_launch = { model_parameter: "fixture", effort_parameter: "high" }; f.entry.model_policy = { role: "worker-default" };
-  f.entry.log = path.join(f.root, "logs/fixture.jsonl"); fs.mkdirSync(path.dirname(f.entry.log)); fs.writeFileSync(f.entry.log, "");
-  f.entry.capsule = f.report.capsule;
-  f.entry.writable_roots = [f.repo, path.join(f.repo, ".git"), path.join(f.root, "reports")].sort(); f.entry.workerWritableRoots = f.entry.writable_roots;
-  f.entry.evidenceRoot = path.join(f.scratch, "evidence"); f.registry(); atomicJson(f.pending, [f.record]);
-  assert.equal(state.attemptState(f.root, f.entry).state, "landed");
-  f.workers["MONO-902"] = { ...f.entry, issue: "MONO-902", pid: process.pid, procStart: "fixture start" }; f.registry();
-  const prompt = path.join(f.scratch, "resume.md"); fs.writeFileSync(prompt, "fixture resume");
-  const bin = path.join(f.scratch, "bin/codex"); fs.writeFileSync(bin, `#!/usr/bin/env node\n${ownerWatchdog()}\nif (process.argv[2] === 'debug') process.exit(1);\nsetInterval(()=>{},1000);\n`); fs.chmodSync(bin, 0o755);
-  let launched; t.after(() => { if (launched?.pid) process.kill(launched.pid, "SIGTERM"); });
-  await assert.rejects(async () => { launched = await resumeWorker({ root: f.root, issue: f.issue, resumeFile: prompt }); }, /release.*MONO-902/);
-  delete f.workers["MONO-902"]; f.registry();
-  // MONO-542: an attempt with an unfinished retire plan is finished by retire.mjs, never resumed.
-  const plan = path.join(f.root, `consumed/${f.issue}-a1/retire-plan.json`);
-  atomicJson(plan, { issue: f.issue, attempt: 1 });
-  await assert.rejects(resumeWorker({ root: f.root, issue: f.issue, resumeFile: prompt }), /retire plan of MONO-901 a1 is unfinished/);
-  atomicJson(plan, { issue: f.issue, attempt: 1, completedAt: new Date().toISOString() });
-  launched = await resumeWorker({ root: f.root, issue: f.issue, resumeFile: prompt }); assert.ok(launched.pid > 0); process.kill(launched.pid, 0);
 });
 
 test("landing U7 plugin layout runs record, status, verify and close outside source checkout", t => {

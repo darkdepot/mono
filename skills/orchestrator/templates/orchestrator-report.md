@@ -51,11 +51,11 @@
 - `fallback`: псевдоним в `model_parameter`, `effort_parameter: null`, `effort_source: "runtime-default"`, `actual_model: null`.
 - `claude-code-desktop`: неизвестные параметры `null`, `effort_source: "unknown"`, `actual_model: null`, `evidence: "manually selected, actual model unverified"`.
 
-Старые записи не дозаполняй. `product_name` хранит имя задачи словами продукта для статусов. При намеренной остановке `stop.mjs` / `retire.mjs` пишут `stopRequested`.
+Старые записи не дозаполняй. `product_name` хранит имя задачи словами продукта для статусов. Новые запуски в `workers.json` не пишутся; реестр сохраняется только на чтение старых попыток.
 
 ## Управление продуктом (control.json)
 
-Путь: `~/.mono/orchestrator/<product>/control.json` (меняй через `scripts/orchestrator/control.mjs`):
+Путь: `~/.mono/orchestrator/<product>/control.json` (устаревший файл, оставлен только на чтение для совместимости):
 
 ```json
 {
@@ -79,4 +79,4 @@
 - <ISO time> blocker: <exact blocker and what is needed>
 ```
 
-Пишут оркестратор и его скрипты (`dispatch.mjs`, `auto-merge.mjs`), без рутинного опроса; исполнители не трогают. Фазы доставки сохраняют `stage: "mono-deliver"`. `attempts.json` сохраняет счётчик попыток после снятия.
+Пишут оркестратор и его скрипты (`auto-merge.mjs`), без рутинного опроса; исполнители не трогают. Фазы доставки сохраняют `stage: "mono-deliver"`. `attempts.json` сохраняет историю старых попыток.

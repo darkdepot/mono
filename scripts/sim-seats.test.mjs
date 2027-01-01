@@ -817,10 +817,6 @@ test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.se
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 0 } })), /seats must be a whole number/);
   assert.throws(() => configRequest(productConfig(t, { projectName: '!!!' })), /no product id/);
   assert.throws(() => configRequest(path.join(scratch(t), 'missing.json')), /unreadable: ENOENT/);
-  // Dispatch takes its pinned product from the same function.
-  const dispatch = fs.readFileSync(path.join(packRoot, 'scripts/orchestrator/dispatch.mjs'), 'utf8');
-  assert.match(dispatch, /const product = productId\(config\);/);
-  assert.doesNotMatch(dispatch, /projectName\?\.toLowerCase/);
 });
 
 test('MONO-528 AE3 and the rule: one seat without qa.seats; the second pass waits before it starts, spends nothing, and starts after the stop (old recipe, S12)', async t => {
