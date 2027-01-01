@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -239,7 +239,7 @@ function resolveScope(options) {
 const steps = [
   { id: "deploy", weight: [4, 20, 12, 7, 10, 11, 19, 13, 19, 19, 13, 19], shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
   // A green run still shows both budget lines: bytes, ceiling and what remains.
-  { id: "read-budget", weight: 1, label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
+  { id: "read-budget", weight: 1, label: "bin/mono read-budget", cmd: "bin/mono", cmdArgs: ["read-budget", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
   { id: "pack-install", weight: [31, 12, 22, 30, 12, 30, 13, 9, 16, 6, 11, 14, 9, 13, 10, 14, 7, 18, 15, 10, 10, 21, 31, 31, 17], shards: 25, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
   { id: "codex-entry", weight: 2, label: "node --test Codex stable entrypoint", cmd: "node", cmdArgs: ["--test", "scripts/codex-entry.test.mjs"] },
   { id: "host-entry", weight: 2, label: "node --test Claude and Antigravity stable entrypoints", cmd: "node", cmdArgs: ["--test", "scripts/host-entry.test.mjs"] },
@@ -279,7 +279,8 @@ const steps = [
   { id: "orphan-guard", weight: 2, label: "node --test orphan process guard", cmd: "node", cmdArgs: ["--test", "scripts/orphan-guard.test.mjs"] },
   { id: "verify-plan", weight: 13, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   // A green run still names the wiki pages whose sources changed since they were last read.
-  { id: "docs-check", weight: 1, label: "node scripts/docs-check.mjs", cmd: "node", cmdArgs: ["scripts/docs-check.mjs"], echo: /^Docs:/ },
+  { id: "docs-check", weight: 1, label: "bin/mono docs-check", cmd: "bin/mono", cmdArgs: ["docs-check"], echo: /^Docs:/ },
+  { id: "validate-plugin", weight: 1, label: "bin/mono validate-plugin", cmd: "bin/mono", cmdArgs: ["validate-plugin"] },
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs", "scripts/mono-docs-check-parity.test.mjs"] },
   { id: "mono-checks-parity", weight: 1, label: "node --test native read-budget and validate-plugin parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-checks-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },
@@ -664,8 +665,9 @@ function runStep(step) {
     delete env.NODE_TEST_CONTEXT;
     // A script that splits into named sections records their seconds next to the test timings.
     if (options.timings) env.MONO_SECTION_TIMINGS = path.join(options.timings, `${step.id}.sections.json`);
+    const cmd = step.cmd === "bin/mono" ? path.join(root, "bin/mono") : step.cmd;
     const child = spawn(
-      step.cmd,
+      cmd,
       stepCommandArgs(step, { machine: options.machine, timings: options.timings, cores, jobs, activeTracker: activeTrackerUrl }),
       { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] },
     );
@@ -698,10 +700,72 @@ function runStep(step) {
 }
 
 const failures = [];
+const skipped = [];
 const queue = selected.map((unit) => byId.get(unit.id));
 if (options.machine === undefined && process.platform === "darwin") {
   const rank = (step) => Math.max(step.weight, DARWIN_LOCAL_WEIGHT_FLOOR.get(step.step) ?? 0);
   queue.sort((left, right) => rank(right) - rank(left));
+}
+
+const isNativeStep = (step) => step.cmd === "bin/mono";
+const isNativeParityStep = (step) => step.id === "docs-check-test" || step.id === "mono-checks-parity";
+const needsNativeWarmup = (step) => isNativeStep(step) || isNativeParityStep(step);
+const isCiRun = Boolean(verificationEnv.CI && verificationEnv.CI !== "0" && verificationEnv.CI !== "false") || options.machine !== undefined;
+
+function findBlood(env) {
+  const candidates = ["blood", env.HOME ? path.join(env.HOME, ".blood", "bin", "blood") : null].filter(Boolean);
+  for (const candidate of candidates) {
+    const probe = spawnSync(candidate, ["--version"], { env, encoding: "utf8" });
+    if (!probe.error && probe.status === 0) return candidate;
+  }
+  return null;
+}
+
+if (isCiRun || stepEnv.MONO_BIN) stepEnv.MONO_REQUIRE_NATIVE_PARITY = "1";
+else delete stepEnv.MONO_REQUIRE_NATIVE_PARITY;
+let missingNativeToolchain = false;
+
+if (!stepEnv.MONO_BIN && queue.some(needsNativeWarmup)) {
+  const bloodCompiler = findBlood(stepEnv);
+  if (bloodCompiler) {
+    stepEnv.MONO_REQUIRE_NATIVE_PARITY = "1";
+    // Pre-warm the local dev binary cache once before parallel workers start.
+    const warmStart = Date.now();
+    const warm = spawnSync(path.join(root, "bin/mono"), ["--version"], {
+      cwd: root,
+      env: stepEnv,
+      encoding: "utf8",
+    });
+    if (warm.status !== 0) {
+      const detail = [warm.stdout?.trimEnd(), warm.stderr?.trimEnd(), warm.error ? String(warm.error) : ""].filter(Boolean).join("\n");
+      console.log(`FAIL warm up bin/mono (${((Date.now() - warmStart) / 1000).toFixed(1)}s)`);
+      if (detail) for (const line of detail.split("\n")) console.log(`  ${line}`);
+      for (let i = queue.length - 1; i >= 0; i -= 1) {
+        if (!isNativeStep(queue[i])) continue;
+        const step = queue.splice(i, 1)[0];
+        results.push({ id: step.id, ok: false, ms: 0 });
+        failures.push(step.label);
+      }
+    }
+  } else {
+    missingNativeToolchain = true;
+    const reason = isCiRun
+      ? "blood compiler not found and MONO_BIN is not set (required in CI)"
+      : "skipped: blood compiler not found and MONO_BIN is not set";
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      if (!isNativeStep(queue[i])) continue;
+      const step = queue.splice(i, 1)[0];
+      if (isCiRun) {
+        results.push({ id: step.id, ok: false, ms: 0 });
+        console.log(`FAIL ${step.label} (${reason})`);
+        failures.push(step.label);
+      } else {
+        results.push({ id: step.id, ok: false, skipped: true, ms: 0 });
+        console.log(`SKIP ${step.label} (${reason})`);
+        skipped.push(step.label);
+      }
+    }
+  }
 }
 
 // Each result prints as soon as its step ends, so a long step never hides a
@@ -710,6 +774,14 @@ async function worker() {
   while (queue.length) {
     const step = queue.shift();
     const result = await runStep(step);
+    // When Blood and MONO_BIN are absent locally, parity suites still execute their ordinary Node tests,
+    // but skipped native parity comparisons must not record ok: true and must re-enter --rerun-failed.
+    if (result.ok && missingNativeToolchain && !isCiRun && isNativeParityStep(step)) {
+      results.push({ id: step.id, ok: false, skipped: true, ms: result.ms, ...(result.shards ? { shards: result.shards } : {}) });
+      console.log(`SKIP ${step.label} (${(result.ms / 1000).toFixed(1)}s; ordinary tests passed, native parity skipped: blood compiler not found and MONO_BIN is not set)`);
+      skipped.push(step.label);
+      continue;
+    }
     results.push({ id: step.id, ok: result.ok, ms: result.ms, ...(result.shards ? { shards: result.shards } : {}) });
     console.log(`${result.ok ? "PASS" : "FAIL"} ${step.label} (${(result.ms / 1000).toFixed(1)}s)`);
     if (result.ok) {
@@ -721,7 +793,7 @@ async function worker() {
   }
 }
 
-await Promise.all(Array.from({ length: Math.min(jobs, selected.length) }, worker));
+await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, worker));
 
 // A local run of the whole plan proves the shard split the same way --collect does.
 if (options.machine === undefined) {
@@ -739,11 +811,15 @@ if (options.report) {
   }, null, 2)}\n`);
 }
 const total = selected.length;
-if (failures.length === 0) {
+if (failures.length === 0 && skipped.length === 0) {
   console.log(`Verification passed (${total} checks${where}).`);
   process.exit(0);
+} else if (failures.length === 0 && skipped.length > 0) {
+  console.log(`Verification incomplete: ${total - skipped.length} of ${total} checks passed, ${skipped.length} skipped because blood compiler is not installed and MONO_BIN is not set${where}.`);
+  process.exit(1);
 } else {
-  console.log(`Verification failed: ${failures.length} of ${total} checks failed${where}.`);
+  const skipNote = skipped.length ? `, ${skipped.length} skipped` : "";
+  console.log(`Verification failed: ${failures.length} of ${total} checks failed${skipNote}${where}.`);
   process.exit(1);
 }
 }

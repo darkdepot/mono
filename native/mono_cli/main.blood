@@ -1,7 +1,5 @@
 namespace mono_cli
 
-pub const CLI_VERSION: str = "0.109.0"
-
 priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
         std.sys.IoError { kind, .. } => {
@@ -10,6 +8,75 @@ priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
         },
     }
     0u8
+}
+
+priv fn read_version_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+}
+
+priv fn looks_like_semver(text: str) -> bool {
+    let re = regex.Matcher.compile("^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return false,
+    }
+    regex.is_match(re, text)
+}
+
+priv fn version_from_release_name(name: str) -> Option<str> {
+    if !name.starts_with("mono-") { return .None }
+    for suffix in ["-macos-arm64", "-macos-x64", "-linux-x64", "-linux-arm64"] {
+        if name.ends_with(suffix) && name.len() > 5u64 + suffix.len() {
+            let candidate = name[5u64..name.len() - suffix.len()].clone()
+            if looks_like_semver(candidate) { return .Some(move candidate) }
+        }
+    }
+    .None
+}
+
+priv fn version_from_exe_path(raw: str) -> Option<str> needs { std.sys.Fs } {
+    if raw.is_empty() { return .None }
+    if (try std.path.file_name_in(.Posix, raw)) is .Ok(base) {
+        if version_from_release_name(base) is .Some(ver) { return .Some(move ver) }
+    }
+    if !raw.contains("/") { return .None }
+    let resolved = std.sys.Fs.resolve(raw) catch {
+        std.sys.IoError { .. } => std.path.normalize_in(.Posix, raw),
+    }
+    if (try std.path.file_name_in(.Posix, resolved)) is .Ok(rbase) {
+        if version_from_release_name(rbase) is .Some(ver) { return .Some(move ver) }
+    }
+    let exe_dir = std.path.parent_in(.Posix, resolved) catch { NotFound {} => return .None }
+    if (try std.path.file_name_in(.Posix, exe_dir)) is .Ok(dir_name) {
+        if looks_like_semver(dir_name) { return .Some(move dir_name) }
+    }
+    if read_version_file(std.path.join_in(.Posix, exe_dir, "VERSION")) is .Some(ver) {
+        return .Some(move ver)
+    }
+    if (try std.path.parent_in(.Posix, exe_dir)) is .Ok(parent_dir) {
+        if read_version_file(std.path.join_in(.Posix, parent_dir, "VERSION")) is .Some(ver) {
+            return .Some(move ver)
+        }
+    }
+    .None
+}
+
+pub fn resolve_version() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("MONO_VERSION") is .Some(env_ver) {
+        let trimmed = env_ver.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    if std.os.argv0_bytes() is .Some(raw_bytes) {
+        if (try raw_bytes.to_str()) is .Ok(argv0) {
+            if version_from_exe_path(argv0) is .Some(ver) {
+                return ver
+            }
+        }
+    }
+    "unknown"
 }
 
 priv fn usage_text() -> str {
@@ -28,7 +95,10 @@ pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     }
     match cmd {
         "--help" | "-h" | "help" => write_stdout(usage_text()),
-        "--version" | "-V" => write_stdout("mono $CLI_VERSION\n"),
+        "--version" | "-V" => {
+            let ver = resolve_version()
+            write_stdout("mono $ver\n")
+        },
         "docs-check" => run_docs_check(sub),
         "read-budget" => run_read_budget(sub),
         "validate-plugin" => run_validate_plugin(sub),
