@@ -33,7 +33,7 @@ function findTool(name) {
 function createMinimalPath(baseDir, overrides = {}) {
   const binDir = path.join(baseDir, "min-bin");
   fs.mkdirSync(binDir, { recursive: true });
-  const tools = ["sh", "uname", "tr", "awk", "curl", "shasum", "sha256sum", "mktemp", "mv", "chmod", "mkdir", "rm", "rmdir", "dirname", "readlink", "find", "sort", "cat", "sleep", "ps", "printf"];
+  const tools = ["sh", "uname", "tr", "awk", "curl", "shasum", "sha256sum", "date", "mv", "chmod", "mkdir", "rm", "dirname", "readlink", "find", "sort", "cat", "sleep", "printf"];
   for (const tool of tools) {
     if (Object.hasOwn(overrides, tool)) continue;
     const resolved = findTool(tool);
@@ -48,10 +48,9 @@ function createMinimalPath(baseDir, overrides = {}) {
 
 function createEnv(t, { version = REAL_VERSION, withSpaces = false, overrides = {}, withNative = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(REAL_TMP, withSpaces ? "mono-bin-test-with space-" : "mono-bin-test-"));
+  const restoreModes = [];
   t.after(() => {
-    for (const sub of ["mono home", "mono-home", "ro-home"]) {
-      try { fs.chmodSync(path.join(tmp, sub, "bin", version), 0o755); } catch { /* ignore */ }
-    }
+    for (const [p, m] of restoreModes) { try { fs.chmodSync(p, m); } catch { /* ignore */ } }
     safeRmTmp(tmp);
   });
   const packDir = path.join(tmp, withSpaces ? "pack dir" : "pack");
@@ -73,6 +72,7 @@ function createEnv(t, { version = REAL_VERSION, withSpaces = false, overrides = 
   const minPath = createMinimalPath(tmp, overrides);
   return {
     tmp, packDir, launcher, homeDir, monoHome, xdgCache, minPath, version,
+    trackChmod(p, mode) { restoreModes.push([p, mode]); },
     env(extra = {}) {
       const base = { PATH: minPath, HOME: homeDir, MONO_HOME: monoHome, XDG_CACHE_HOME: xdgCache };
       for (const [k, v] of Object.entries(extra)) { if (v === undefined) delete base[k]; else base[k] = v; }
@@ -81,8 +81,11 @@ function createEnv(t, { version = REAL_VERSION, withSpaces = false, overrides = 
   };
 }
 
-const fakeBinary = (tag, exitCode = 0, markerFile = null) =>
-  `#!/bin/sh\n${markerFile ? `printf 'RAN\\n' >> "${markerFile}"\n` : ""}printf '%s:%s\\n' "${tag}" "$*"\nexit ${exitCode}\n`;
+function fakeBinary(tag, exitCode = 0, { markerFile = null, echoStdin = false } = {}) {
+  const touch = markerFile ? `printf 'RAN\\n' >> "${markerFile}"\n` : "";
+  const stdinBlock = echoStdin ? `printf 'stdin=<<'; cat; printf '>>\\n'\n` : "";
+  return `#!/bin/sh\n${touch}printf 'tag=%s\\nargc=%s\\n' "${tag}" "$#"\nfor a in "$@"; do printf 'arg=<<%s>>\\n' "$a"; done\n${stdinBlock}exit ${exitCode}\n`;
+}
 
 async function startServer(t, handler) {
   const server = http.createServer(handler);
@@ -94,26 +97,56 @@ async function startServer(t, handler) {
   return { url: `http://127.0.0.1:${server.address().port}`, close };
 }
 
-function runAsync(cmd, args, options) {
+function runAsync(cmd, args, { timeoutMs = 15000, input = null, ...options } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], ...options });
-    let stdout = ""; let stderr = "";
+    const child = spawn(cmd, args, { stdio: [input !== null ? "pipe" : "ignore", "pipe", "pipe"], ...options });
+    let stdout = ""; let stderr = ""; let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { process.kill(child.pid, "SIGKILL"); } catch { /* exited */ }
+      reject(new Error(`child timed out after ${timeoutMs}ms: ${cmd} ${args.join(" ")}`));
+    }, timeoutMs);
     child.stdout.on("data", (d) => { stdout += d; });
     child.stderr.on("data", (d) => { stderr += d; });
-    child.on("error", reject);
-    child.on("close", (status, signal) => resolve({ status, signal, stdout, stderr, pid: child.pid }));
+    child.on("error", (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } });
+    child.on("close", (status, signal) => {
+      if (!settled) { settled = true; clearTimeout(timer); resolve({ status, signal, stdout, stderr, pid: child.pid }); }
+    });
+    if (input !== null) { child.stdin.end(input); }
   });
 }
 
-test("bin/mono syntax, permissions, no node/bash/python, default HTTPS flags", async (t) => {
+async function waitFor(predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return false;
+}
+
+async function killAndWait(child, signal = "SIGTERM", timeoutMs = 5000) {
+  const exitP = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { process.kill(child.pid, "SIGKILL"); } catch { /* exited */ }
+      reject(new Error(`child ${child.pid} did not exit after ${signal} within ${timeoutMs}ms`));
+    }, timeoutMs);
+    child.on("close", (status, sig) => { clearTimeout(timer); resolve({ status, signal: sig }); });
+  });
+  process.kill(child.pid, signal);
+  return exitP;
+}
+
+test("bin/mono syntax, permissions, no node/bash/python/locks, default HTTPS flags", async (t) => {
   assert.equal(fs.statSync(LAUNCHER_SRC).mode & 0o111, 0o111);
   const src = fs.readFileSync(LAUNCHER_SRC, "utf8");
   assert.ok(src.startsWith("#!/bin/sh\nset -eu\n"));
-  for (const forbidden of ["node", "bash", "python", "--insecure", "--no-check-certificate"]) {
+  for (const forbidden of ["node", "bash", "python", "--insecure", "--no-check-certificate", "acquire_lock", "release_lock", "pid_is_dead"]) {
     assert.equal(new RegExp(`\\b${forbidden}\\b`, "i").test(src), false, `must not contain ${forbidden}`);
   }
-  assert.equal(spawnSync("/bin/sh", ["-n", LAUNCHER_SRC]).status, 0);
-  if (fs.existsSync("/bin/dash")) assert.equal(spawnSync("/bin/dash", ["-n", LAUNCHER_SRC]).status, 0);
+  assert.equal(spawnSync("/bin/sh", ["-n", LAUNCHER_SRC], { timeout: 5000 }).status, 0);
+  if (fs.existsSync("/bin/dash")) assert.equal(spawnSync("/bin/dash", ["-n", LAUNCHER_SRC], { timeout: 5000 }).status, 0);
 
   const fx = createEnv(t, { overrides: { curl: `#!/bin/sh\nprintf '%s\\n' "$@" > "$HOME/curl.log"\nexit 22\n` } });
   const res = await runAsync(fx.launcher, ["check"], { env: fx.env() });
@@ -124,13 +157,17 @@ test("bin/mono syntax, permissions, no node/bash/python, default HTTPS flags", a
   assert.match(args, new RegExp(`https://github\\.com/darkdepot/mono/releases/download/v${fx.version.replaceAll(".", "\\.")}/SHA256SUMS\\.txt`));
 });
 
-test("MONO_BIN priority, exit code passthrough, and fail-fast on bad MONO_BIN", async (t) => {
+test("MONO_BIN priority, exact args ($#, empty, spaces, *), stdin, exit code, and fail-fast", async (t) => {
   const fx = createEnv(t, { withSpaces: true });
   const binPath = path.join(fx.tmp, "custom mono");
-  fs.writeFileSync(binPath, fakeBinary("explicit", 42), { mode: 0o755 });
-  const ok = await runAsync(fx.launcher, ["--flag", "a b"], { env: fx.env({ MONO_BIN: binPath }) });
+  fs.writeFileSync(binPath, fakeBinary("explicit", 42, { echoStdin: true }), { mode: 0o755 });
+  const ok = await runAsync(fx.launcher, ["", "a  b", "*"], {
+    cwd: fx.packDir,
+    env: fx.env({ MONO_BIN: binPath }),
+    input: "hello stdin\n",
+  });
   assert.equal(ok.status, 42);
-  assert.equal(ok.stdout, "explicit:--flag a b\n");
+  assert.equal(ok.stdout, "tag=explicit\nargc=3\narg=<<>>\narg=<<a  b>>\narg=<<*>>\nstdin=<<hello stdin\n>>\n");
 
   const nonExec = path.join(fx.tmp, "noexec");
   fs.writeFileSync(nonExec, "#!/bin/sh\nexit 0\n", { mode: 0o644 });
@@ -141,10 +178,10 @@ test("MONO_BIN priority, exit code passthrough, and fail-fast on bad MONO_BIN", 
   }
 });
 
-test("release download, SHA-256 verification, offline cache, spaces, symlink, file://, dash, legacy home", async (t) => {
+test("release download, SHA-256, offline cache, spaces, symlink, file://, dash, legacy home", async (t) => {
   const fx = createEnv(t, { withSpaces: true });
   const asset = `mono-${fx.version}-${HOST_PLATFORM}`;
-  const body = Buffer.from(fakeBinary("rel-ok", 7));
+  const body = Buffer.from(fakeBinary("rel-ok", 7, { echoStdin: true }));
   const sum = sha256(body);
   let hits = 0;
   const srv = await startServer(t, (req, res) => {
@@ -158,17 +195,25 @@ test("release download, SHA-256 verification, offline cache, spaces, symlink, fi
   const symLauncher = path.join(linkDir, "mono-link");
   fs.symlinkSync(fx.launcher, symLauncher);
 
-  const first = await runAsync(symLauncher, ["docs-check", "hi there"], { env: fx.env({ MONO_RELEASE_BASE_URL: `${srv.url}/` }) });
+  const first = await runAsync(symLauncher, ["", "hi  there", "*"], {
+    cwd: fx.packDir,
+    env: fx.env({ MONO_RELEASE_BASE_URL: `${srv.url}/` }),
+    input: "pipe-in\n",
+  });
   assert.equal(first.status, 7, first.stderr);
-  assert.equal(first.stdout, "rel-ok:docs-check hi there\n");
+  assert.equal(first.stdout, "tag=rel-ok\nargc=3\narg=<<>>\narg=<<hi  there>>\narg=<<*>>\nstdin=<<pipe-in\n>>\n");
   assert.equal(hits, 2);
   assert.deepEqual(fs.readdirSync(path.join(fx.monoHome, "bin", fx.version)), [`mono-${HOST_PLATFORM}`]);
 
   await srv.close();
-  const offline = await runAsync(symLauncher, ["offline"], { env: fx.env({ MONO_RELEASE_BASE_URL: "http://127.0.0.1:1" }) });
+  const offline = await runAsync(symLauncher, ["offline"], {
+    env: fx.env({ MONO_RELEASE_BASE_URL: "http://127.0.0.1:1" }),
+    input: "",
+  });
   assert.equal(offline.status, 7, offline.stderr);
-  assert.equal(offline.stdout, "rel-ok:offline\n");
+  assert.equal(offline.stdout, "tag=rel-ok\nargc=1\narg=<<offline>>\nstdin=<<>>\n");
 
+  // dash + file:// + legacy ~/.mono-agent-workflow
   const fx2 = createEnv(t);
   const legacyHome = path.join(fx2.homeDir, ".mono-agent-workflow");
   fs.mkdirSync(legacyHome, { recursive: true });
@@ -179,17 +224,33 @@ test("release download, SHA-256 verification, offline cache, spaces, symlink, fi
   const shellBin = fs.existsSync("/bin/dash") ? "/bin/dash" : "/bin/sh";
   const dashRes = await runAsync(shellBin, [fx2.launcher, "via-file"], {
     env: fx2.env({ MONO_HOME: undefined, MONO_RELEASE_BASE_URL: pathToFileURL(path.join(fx2.tmp, "releases")).href }),
+    input: "",
   });
   assert.equal(dashRes.status, 7, dashRes.stderr);
-  assert.equal(dashRes.stdout, "rel-ok:via-file\n");
+  assert.equal(dashRes.stdout, "tag=rel-ok\nargc=1\narg=<<via-file>>\nstdin=<<>>\n");
   assert.ok(fs.existsSync(path.join(legacyHome, "bin", fx2.version, `mono-${HOST_PLATFORM}`)));
+});
+
+test("CDPATH=. does not break pack root or VERSION resolution", async (t) => {
+  const fx = createEnv(t);
+  const cached = path.join(fx.monoHome, "bin", fx.version, `mono-${HOST_PLATFORM}`);
+  fs.mkdirSync(path.dirname(cached), { recursive: true });
+  fs.writeFileSync(cached, fakeBinary("cdpath-ok", 0), { mode: 0o755 });
+  for (const shellBin of fs.existsSync("/bin/dash") ? ["/bin/sh", "/bin/dash"] : ["/bin/sh"]) {
+    const res = await runAsync(shellBin, ["bin/mono", "arg 1"], {
+      cwd: fx.packDir,
+      env: fx.env({ CDPATH: ".", MONO_RELEASE_BASE_URL: "http://127.0.0.1:1" }),
+    });
+    assert.equal(res.status, 0, `${shellBin}: ${res.stderr}`);
+    assert.equal(res.stdout, "tag=cdpath-ok\nargc=1\narg=<<arg 1>>\n");
+  }
 });
 
 test("rejects unverified, mismatched, conflicting, truncated, empty, and unwritable downloads", async (t) => {
   const fx = createEnv(t);
   const asset = `mono-${fx.version}-${HOST_PLATFORM}`;
   const sentinel = path.join(fx.tmp, "never-run");
-  const payload = Buffer.from(fakeBinary("evil", 0, sentinel));
+  const payload = Buffer.from(fakeBinary("evil", 0, { markerFile: sentinel }));
   const goodSum = sha256(payload);
   const cases = [
     { name: "hash-mismatch", sums: `${"a".repeat(64)}  ${asset}\n`, bin: payload },
@@ -224,6 +285,7 @@ test("rejects unverified, mismatched, conflicting, truncated, empty, and unwrita
   const roDir = path.join(roHome, "bin", fx.version);
   fs.mkdirSync(roDir, { recursive: true });
   fs.chmodSync(roDir, 0o555);
+  fx.trackChmod(roDir, 0o755);
   active = { name: "valid", sums: `${goodSum}  ${asset}\n`, bin: payload };
   const roRes = await runAsync(fx.launcher, [], { env: fx.env({ MONO_HOME: roHome, MONO_RELEASE_BASE_URL: srv.url }) });
   assert.notEqual(roRes.status, 0);
@@ -248,105 +310,139 @@ test("validates VERSION and platform before path/URL use", async (t) => {
   }
 });
 
-test("concurrent downloads, SIGTERM cleanup, dead lock reclaim, and live lock preservation", async (t) => {
+test("parallel release downloads and SIGTERM during download leave no temp dirs", async (t) => {
   const fx = createEnv(t);
   const asset = `mono-${fx.version}-${HOST_PLATFORM}`;
   const body = Buffer.from(fakeBinary("conc", 0));
   const sum = sha256(body);
-  let binFetches = 0; let stallMode = false; let releaseStall = null;
-  const reqLog = []; const t0 = Date.now();
+  let stallMode = false; let releaseStall = null;
   const srv = await startServer(t, (req, res) => {
-    reqLog.push(`${Date.now() - t0}ms ${req.method} ${req.url}`);
     if (req.url === `/v${fx.version}/SHA256SUMS.txt`) { res.writeHead(200); res.end(`${sum}  ${asset}\n`); }
     else if (req.url === `/v${fx.version}/${asset}`) {
-      binFetches++;
       if (stallMode) { res.writeHead(200, { "Content-Length": String(body.length + 100) }); res.write(body.subarray(0, 5)); releaseStall = () => res.destroy(); }
-      else { setTimeout(() => { res.writeHead(200); res.end(body); }, 150); }
+      else { setTimeout(() => { res.writeHead(200); res.end(body); }, 120); }
     } else { res.writeHead(404); res.end(); }
   });
 
   const [r1, r2] = await Promise.all([
-    runAsync(fx.launcher, ["a"], { env: fx.env({ MONO_RELEASE_BASE_URL: srv.url }) }),
-    runAsync(fx.launcher, ["b"], { env: fx.env({ MONO_RELEASE_BASE_URL: srv.url }) }),
+    runAsync(fx.launcher, ["a b"], { env: fx.env({ MONO_RELEASE_BASE_URL: srv.url }) }),
+    runAsync(fx.launcher, ["c d"], { env: fx.env({ MONO_RELEASE_BASE_URL: srv.url }) }),
   ]);
   assert.equal(r1.status, 0, r1.stderr);
   assert.equal(r2.status, 0, r2.stderr);
-  assert.equal(binFetches, 1, `reqs=${JSON.stringify(reqLog)} r1=${JSON.stringify(r1)} r2=${JSON.stringify(r2)}`);
+  assert.equal(r1.stdout, "tag=conc\nargc=1\narg=<<a b>>\n");
+  assert.equal(r2.stdout, "tag=conc\nargc=1\narg=<<c d>>\n");
   assert.deepEqual(fs.readdirSync(path.join(fx.monoHome, "bin", fx.version)), [`mono-${HOST_PLATFORM}`]);
 
   stallMode = true;
   const sigHome = path.join(fx.tmp, "sig-home");
   const sigDir = path.join(sigHome, "bin", fx.version);
-  const sigLock = path.join(sigDir, `.mono-${HOST_PLATFORM}.lock`);
   const sigChild = spawn(fx.launcher, [], { stdio: "ignore", env: fx.env({ MONO_HOME: sigHome, MONO_RELEASE_BASE_URL: srv.url }) });
   t.after(() => { try { process.kill(sigChild.pid, "SIGKILL"); } catch { /* exited */ } if (releaseStall) releaseStall(); });
-  for (let i = 0; i < 100 && !fs.existsSync(path.join(sigLock, "pid")); i++) await new Promise((r) => setTimeout(r, 25));
-  assert.ok(fs.existsSync(path.join(sigLock, "pid")));
-  process.kill(sigChild.pid, "SIGTERM");
-  const sigExit = await new Promise((resolve) => sigChild.on("close", (status, signal) => resolve({ status, signal })));
+  const sawTmp = await waitFor(() => fs.existsSync(sigDir) && fs.readdirSync(sigDir).some((n) => n.startsWith(".tmp.")));
+  assert.ok(sawTmp, "expected per-process .tmp.* directory during download");
+  const sigExit = await killAndWait(sigChild, "SIGTERM");
   assert.ok(sigExit.signal === "SIGTERM" || sigExit.status !== 0);
-  assert.deepEqual(fs.readdirSync(sigDir), []);
-  stallMode = false;
-
-  const deadPid = spawnSync("/bin/sh", ["-c", "echo $$"], { encoding: "utf8" }).stdout.trim();
-  const staleHome = path.join(fx.tmp, "stale-home");
-  const staleLock = path.join(staleHome, "bin", fx.version, `.mono-${HOST_PLATFORM}.lock`);
-  fs.mkdirSync(staleLock, { recursive: true });
-  fs.writeFileSync(path.join(staleLock, "pid"), `${deadPid}\n`);
-  const staleRes = await runAsync(fx.launcher, ["reclaimed"], { env: fx.env({ MONO_HOME: staleHome, MONO_RELEASE_BASE_URL: srv.url }) });
-  assert.equal(staleRes.status, 0, staleRes.stderr);
-  assert.equal(staleRes.stdout, "conc:reclaimed\n");
-
-  const liveHome = path.join(fx.tmp, "live-home");
-  const liveLock = path.join(liveHome, "bin", fx.version, `.mono-${HOST_PLATFORM}.lock`);
-  fs.mkdirSync(liveLock, { recursive: true });
-  const holder = spawn("/bin/sh", ["-c", "exec sleep 10"], { stdio: "ignore" });
-  t.after(() => { try { process.kill(holder.pid, "SIGKILL"); } catch { /* exited */ } });
-  fs.writeFileSync(path.join(liveLock, "pid"), `${holder.pid}\n`);
-  const waiterP = runAsync(fx.launcher, ["waited"], { env: fx.env({ MONO_HOME: liveHome, MONO_RELEASE_BASE_URL: srv.url }) });
-  await new Promise((r) => setTimeout(r, 300));
-  assert.equal(fs.readFileSync(path.join(liveLock, "pid"), "utf8").trim(), String(holder.pid));
-  process.kill(holder.pid, "SIGTERM");
-  await new Promise((r) => holder.on("close", r));
-  fs.rmSync(liveLock, { recursive: true, force: true });
-  const waited = await waiterP;
-  assert.equal(waited.status, 0, waited.stderr);
-  assert.equal(waited.stdout, "conc:waited\n");
+  assert.deepEqual(fs.readdirSync(sigDir), [], "SIGTERM must remove work dir and leave cache empty");
 });
 
-test("local dev build cache with stub blood, locking, source invalidation, and MONO_RELEASE_ONLY", async (t) => {
+test("local dev build: parallel runs, cache hit, SIGTERM cleanup, MONO_RELEASE_ONLY", async (t) => {
   const bloodStub = `#!/bin/sh
 set -eu
 out=""
 while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
 printf 'build\\n' >> "$HOME/builds.log"
 printf 'noisy compiler stdout\\n'
-sleep 0.15
-printf '#!/bin/sh\\nprintf "dev:%%s\\\\n" "$*"\\n' > "$out"
+if [ -f "$HOME/mutate-file" ]; then
+  printf 'fn main() { /* mutated */ }\\n' > "$(cat "$HOME/mutate-file")"
+fi
+if [ -f "$HOME/hang-marker" ]; then
+  printf 'ready\\n' > "$(cat "$HOME/hang-marker")"
+  exec sleep 30
+fi
+sleep 0.12
+cat > "$out" <<'EOF'
+#!/bin/sh
+printf 'tag=dev\\nargc=%s\\n' "$#"
+for a in "$@"; do printf 'arg=<<%s>>\\n' "$a"; done
+EOF
 chmod 0755 "$out"
 `;
   const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const devRoot = path.join(fx.xdgCache, "mono", "dev");
+
+  // Two parallel first local builds both succeed and leave no .tmp.* dirs
   const [b1, b2] = await Promise.all([
-    runAsync(fx.launcher, ["one"], { env: fx.env() }),
-    runAsync(fx.launcher, ["two"], { env: fx.env() }),
+    runAsync(fx.launcher, ["", "one  two", "*"], { cwd: fx.packDir, env: fx.env() }),
+    runAsync(fx.launcher, ["three"], { cwd: fx.packDir, env: fx.env() }),
   ]);
   assert.equal(b1.status, 0, b1.stderr);
   assert.equal(b2.status, 0, b2.stderr);
-  assert.equal(b1.stdout, "dev:one\n");
-  assert.equal(b2.stdout, "dev:two\n");
+  assert.equal(b1.stdout, "tag=dev\nargc=3\narg=<<>>\narg=<<one  two>>\narg=<<*>>\n");
+  assert.equal(b2.stdout, "tag=dev\nargc=1\narg=<<three>>\n");
+  const hashDirs = fs.readdirSync(devRoot);
+  assert.equal(hashDirs.length, 1);
+  assert.deepEqual(fs.readdirSync(path.join(devRoot, hashDirs[0])), ["mono"]);
+
+  // Cache hit does not invoke blood again
   const buildLog = path.join(fx.homeDir, "builds.log");
-  assert.equal(fs.readFileSync(buildLog, "utf8").trim().split("\n").length, 1);
+  const countBeforeHit = fs.readFileSync(buildLog, "utf8").trim().split("\n").length;
+  const hit = await runAsync(fx.launcher, ["cached"], { env: fx.env() });
+  assert.equal(hit.status, 0, hit.stderr);
+  assert.equal(fs.readFileSync(buildLog, "utf8").trim().split("\n").length, countBeforeHit);
 
-  fs.writeFileSync(path.join(fx.packDir, "native", "mono_cli", "main.blood"), "fn main() { /* v2 */ }\n");
-  const b3 = await runAsync(fx.launcher, ["three"], { env: fx.env() });
-  assert.equal(b3.status, 0, b3.stderr);
-  assert.equal(fs.readFileSync(buildLog, "utf8").trim().split("\n").length, 2);
-
+  // MONO_RELEASE_ONLY=1 bypasses local build and uses release cache
   const relBin = path.join(fx.monoHome, "bin", fx.version, `mono-${HOST_PLATFORM}`);
   fs.mkdirSync(path.dirname(relBin), { recursive: true });
   fs.writeFileSync(relBin, fakeBinary("release-only", 0), { mode: 0o755 });
   const relOnly = await runAsync(fx.launcher, ["skip-dev"], { env: fx.env({ MONO_RELEASE_ONLY: "1" }) });
   assert.equal(relOnly.status, 0, relOnly.stderr);
-  assert.equal(relOnly.stdout, "release-only:skip-dev\n");
-  assert.equal(fs.readFileSync(buildLog, "utf8").trim().split("\n").length, 2);
+  assert.equal(relOnly.stdout, "tag=release-only\nargc=1\narg=<<skip-dev>>\n");
+  assert.equal(fs.readFileSync(buildLog, "utf8").trim().split("\n").length, countBeforeHit);
+
+  // SIGTERM during local build leaves no temp dirs or binary in dev cache
+  const fxSig = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const readyFile = path.join(fxSig.tmp, "build-ready");
+  fs.writeFileSync(path.join(fxSig.homeDir, "hang-marker"), readyFile);
+  const buildChild = spawn(fxSig.launcher, [], { stdio: "ignore", env: fxSig.env() });
+  t.after(() => { try { process.kill(buildChild.pid, "SIGKILL"); } catch { /* exited */ } });
+  assert.ok(await waitFor(() => fs.existsSync(readyFile)), "expected blood stub to start");
+  const buildExit = await killAndWait(buildChild, "SIGTERM");
+  assert.ok(buildExit.signal === "SIGTERM" || buildExit.status !== 0);
+  const sigDev = path.join(fxSig.xdgCache, "mono", "dev");
+  for (const h of fs.existsSync(sigDev) ? fs.readdirSync(sigDev) : []) {
+    assert.deepEqual(fs.readdirSync(path.join(sigDev, h)), [], "SIGTERM during build must leave dev cache clean");
+  }
+});
+
+test("unreadable native/ source aborts local build before invoking blood", async (t) => {
+  const bloodStub = `#!/bin/sh\nprintf 'ran\\n' >> "$HOME/builds.log"\nexit 0\n`;
+  const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  const srcFile = path.join(fx.packDir, "native", "mono_cli", "main.blood");
+  fs.chmodSync(srcFile, 0o000);
+  fx.trackChmod(srcFile, 0o644);
+  const res = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.notEqual(res.status, 0, "unreadable native/ source must fail");
+  assert.equal(fs.existsSync(path.join(fx.homeDir, "builds.log")), false, "blood must not run on hash error");
+  assert.equal(fs.existsSync(path.join(fx.xdgCache, "mono", "dev")), false);
+});
+
+test("source mutated during local build is rejected and never cached", async (t) => {
+  const bloodStub = `#!/bin/sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done
+printf 'fn main() { /* mutated */ }\\n' > "$(cat "$HOME/mutate-file")"
+printf '#!/bin/sh\\nexit 0\\n' > "$out"
+chmod 0755 "$out"
+`;
+  const fx = createEnv(t, { withNative: true, overrides: { blood: bloodStub } });
+  fs.writeFileSync(path.join(fx.homeDir, "mutate-file"), path.join(fx.packDir, "native", "mono_cli", "main.blood"));
+  const res = await runAsync(fx.launcher, [], { env: fx.env() });
+  assert.notEqual(res.status, 0, "mid-build source change must fail");
+  assert.match(res.stderr, /исходники изменились во время сборки/i);
+  const devRoot = path.join(fx.xdgCache, "mono", "dev");
+  for (const h of fs.existsSync(devRoot) ? fs.readdirSync(devRoot) : []) {
+    assert.deepEqual(fs.readdirSync(path.join(devRoot, h)), [], "mutated build must leave dev cache clean");
+  }
 });

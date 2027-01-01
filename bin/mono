@@ -1,27 +1,25 @@
 #!/bin/sh
 set -eu
+unset CDPATH
 
 # Thin POSIX launcher for the native Mono binary.
 # Order: MONO_BIN -> local dev cache -> release cache -> verified release download.
 
-tmp_sums=""; tmp_bin=""; active_lock=""; reclaim_lock=""; child_pid=""
+work_dir=""
+child_pid=""
 
 fail() { printf 'mono: %s\n' "$1" >&2; exit 1; }
 
-release_lock() {
-  [ -n "$active_lock" ] || return 0
-  rm -f -- "$active_lock/pid" "$active_lock/.pid.$$" "$active_lock"/sums.tmp.* "$active_lock"/bin.tmp.* 2>/dev/null || :
-  rmdir -- "$active_lock" 2>/dev/null || :
-  active_lock=""
+remove_work_dir() {
+  if [ -n "$work_dir" ] && [ -d "$work_dir" ] && [ ! -L "$work_dir" ]; then
+    rm -rf -- "$work_dir" 2>/dev/null || :
+  fi
+  work_dir=""
 }
 
 cleanup() {
   if [ -n "$child_pid" ]; then kill "$child_pid" 2>/dev/null || :; wait "$child_pid" 2>/dev/null || :; child_pid=""; fi
-  [ -n "$tmp_bin" ] && rm -f -- "$tmp_bin" 2>/dev/null || :
-  [ -n "$tmp_sums" ] && rm -f -- "$tmp_sums" 2>/dev/null || :
-  tmp_bin=""; tmp_sums=""; release_lock
-  [ -n "$reclaim_lock" ] && rmdir -- "$reclaim_lock" 2>/dev/null || :
-  reclaim_lock=""
+  remove_work_dir
 }
 
 on_signal() { sig="$1"; cleanup; trap - "$sig" EXIT; kill -s "$sig" "$$"; }
@@ -34,9 +32,7 @@ trap 'on_signal HUP' HUP
 exec_target() {
   target_bin="$1"; shift
   case "$target_bin" in /*|./*|../*) ;; *) target_bin="./$target_bin" ;; esac
-  release_lock
-  [ -n "$tmp_sums" ] && rm -f -- "$tmp_sums" 2>/dev/null || :
-  tmp_sums=""; tmp_bin=""
+  remove_work_dir
   trap - EXIT INT TERM HUP
   exec "$target_bin" "$@"
 }
@@ -96,36 +92,17 @@ sha256_of() {
   printf '%s\n' "$parsed_sum"
 }
 
-pid_is_dead() {
-  case "$1" in ''|0|*[!0123456789]*) return 1 ;; esac
-  if kill_err="$(kill -0 "$1" 2>&1)"; then return 1; fi
-  if command -v ps >/dev/null 2>&1; then ps -p "$1" >/dev/null 2>&1 && return 1; return 0; fi
-  case "$kill_err" in *[Nn]o\ such\ process*|*ESRCH*) return 0 ;; *) return 1 ;; esac
-}
-
-acquire_lock() {
-  lock_path="$1"; limit_ds="${2:-1800}"; waited_ds=0
-  while ! mkdir -- "$lock_path" 2>/dev/null; do
-    [ -e "$lock_path" ] || [ -L "$lock_path" ] || fail "cannot create lock directory: $lock_path"
-    if [ -f "$lock_path/pid" ]; then
-      owner_pid="$(cat -- "$lock_path/pid" 2>/dev/null || :)"
-      if pid_is_dead "$owner_pid" && mkdir -- "$lock_path.reclaim" 2>/dev/null; then
-        reclaim_lock="$lock_path.reclaim"
-        owner_recheck="$(cat -- "$lock_path/pid" 2>/dev/null || :)"
-        if [ -n "$owner_recheck" ] && pid_is_dead "$owner_recheck" && [ -d "$lock_path" ] && [ ! -L "$lock_path" ]; then
-          rm -rf -- "$lock_path" 2>/dev/null || :
-        fi
-        rmdir -- "$reclaim_lock" 2>/dev/null || :
-        reclaim_lock=""
-        continue
-      fi
-    fi
-    [ "$waited_ds" -lt "$limit_ds" ] || fail "timed out waiting for lock: $lock_path"
-    if sleep 0.1 2>/dev/null; then waited_ds=$((waited_ds + 1)); else sleep 1; waited_ds=$((waited_ds + 10)); fi
+make_work_dir() {
+  wd_parent="$1"; wd_ts="$(date +%s 2>/dev/null || printf 0)"; wd_i=0
+  while :; do
+    wd_try="$wd_parent/.tmp.$$.$wd_ts.$wd_i"
+    work_dir="$wd_try"
+    if mkdir -- "$wd_try" 2>/dev/null; then return 0; fi
+    work_dir=""
+    [ -e "$wd_try" ] || [ -L "$wd_try" ] || fail "cannot create temporary directory: $wd_try"
+    wd_i=$((wd_i + 1))
+    [ "$wd_i" -lt 100 ] || fail "cannot allocate temporary directory in $wd_parent"
   done
-  active_lock="$lock_path"
-  printf '%s\n' "$$" > "$lock_path/.pid.$$" || fail "cannot write lock owner: $lock_path"
-  mv -f -- "$lock_path/.pid.$$" "$lock_path/pid" || fail "cannot commit lock owner: $lock_path"
 }
 
 run_interruptible() {
@@ -141,14 +118,16 @@ find_blood() {
 }
 
 native_fingerprint() {
-  fp_files="$(cd "$pack_root/native" && find . \( -name '.blood' -o -name 'target' -o -name '.git' \) -prune -o \
-    -type f \( -name 'workspace.blood' -o -name 'package.lock' -o -name '*.blood' -o -name '*.c' -o -name '*.h' \) -print | LC_ALL=C sort)" || return 1
+  fp_raw="$(cd "$pack_root/native" && find . \( -name '.blood' -o -name 'target' -o -name '.git' \) -prune -o \
+    -type f \( -name 'workspace.blood' -o -name 'package.lock' -o -name '*.blood' -o -name '*.c' -o -name '*.h' \) -print)" || return 1
+  fp_files="$(printf '%s\n' "$fp_raw" | LC_ALL=C sort)" || return 1
   fp_body="$(
     cd "$pack_root/native" || exit 1
     printf 'platform=%s\n' "$platform"
     while IFS= read -r rel_file; do
       [ -n "$rel_file" ] || continue
-      printf '%s  %s\n' "$(sha256_of "$rel_file")" "$rel_file" || exit 1
+      fsum="$(sha256_of "$rel_file")" || exit 1
+      printf '%s  %s\n' "$fsum" "$rel_file"
     done <<EOF
 $fp_files
 EOF
@@ -239,15 +218,15 @@ if [ "${MONO_RELEASE_ONLY:-0}" != "1" ] && [ -f "$pack_root/native/workspace.blo
     dev_dir="$dev_cache_base/mono/dev/$dev_hash"; dev_bin="$dev_dir/mono"
     [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
     mkdir -p -- "$dev_dir" || fail "cannot create dev cache directory: $dev_dir"
-    acquire_lock "$dev_dir/.lock" 1800
-    [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
-    tmp_bin="$(mktemp "$active_lock/bin.tmp.XXXXXX")" || fail "cannot create temporary file in $dev_dir"
+    make_work_dir "$dev_dir"
+    tmp_bin="$work_dir/mono"
     (cd "$pack_root/native" && exec "$blood_bin" build --release --opt 3 -o "$tmp_bin" mono_cli.main >&2) &
     child_pid=$!; if wait "$child_pid"; then build_rc=0; else build_rc=$?; fi; child_pid=""
     [ "$build_rc" -eq 0 ] || fail "local blood build failed (exit $build_rc)"
     [ -s "$tmp_bin" ] || fail "local blood build produced an empty binary"
+    dev_hash_after="$(native_fingerprint)" || fail "failed to re-hash native/ sources"
+    [ "$dev_hash_after" = "$dev_hash" ] || fail "исходники изменились во время сборки, запусти ещё раз"
     chmod 0755 "$tmp_bin" && mv -f -- "$tmp_bin" "$dev_bin" || fail "cannot install built binary into cache"
-    tmp_bin=""
     exec_target "$dev_bin" "$@"
   fi
 fi
@@ -270,18 +249,17 @@ else
 fi
 
 mkdir -p -- "$release_dir" || fail "cannot create release cache directory: $release_dir"
-acquire_lock "$release_dir/.mono-$platform.lock" 1800
-[ -f "$release_bin" ] && [ -x "$release_bin" ] && [ -s "$release_bin" ] && exec_target "$release_bin" "$@"
+make_work_dir "$release_dir"
 
 asset_name="mono-$version-$platform"
-tmp_sums="$(mktemp "$active_lock/sums.tmp.XXXXXX")" || fail "cannot create temporary sums file"
+tmp_sums="$work_dir/SHA256SUMS.txt"
 download_file "$base_url/v$version/SHA256SUMS.txt" "$tmp_sums" "$strict_https" || fail "failed to download SHA256SUMS.txt"
 [ -s "$tmp_sums" ] || fail "downloaded SHA256SUMS.txt is empty"
 
 expected_sha="$(extract_expected_sha256 "$tmp_sums" "$asset_name")" || fail "valid SHA-256 entry for $asset_name not found in SHA256SUMS.txt"
 is_sha256 "$expected_sha" || fail "invalid SHA-256 format for $asset_name"
 
-tmp_bin="$(mktemp "$active_lock/bin.tmp.XXXXXX")" || fail "cannot create temporary binary file"
+tmp_bin="$work_dir/$asset_name"
 download_file "$base_url/v$version/$asset_name" "$tmp_bin" "$strict_https" || fail "failed to download $asset_name"
 [ -s "$tmp_bin" ] || fail "downloaded binary is empty: $asset_name"
 
@@ -289,5 +267,4 @@ actual_sha="$(sha256_of "$tmp_bin")" || fail "failed to compute SHA-256 for $ass
 [ "$actual_sha" = "$expected_sha" ] || fail "SHA-256 mismatch for $asset_name: expected $expected_sha, got $actual_sha"
 
 chmod 0755 "$tmp_bin" && mv -f -- "$tmp_bin" "$release_bin" || fail "cannot install downloaded binary into cache"
-tmp_bin=""
 exec_target "$release_bin" "$@"
