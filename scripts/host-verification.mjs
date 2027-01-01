@@ -272,19 +272,20 @@ export async function reapHostTempProcesses(tempRoot, {
   return found.matches;
 }
 
-function snapshotEvidenceDir(dir) {
+function snapshotEvidenceDir(baseRoot, dir) {
   const entries = {};
   if (!fs.existsSync(dir)) return entries;
   for (const name of fs.readdirSync(dir)) {
     if (!name.endsWith(".json")) continue;
     const file = path.join(dir, name);
+    const rel = path.relative(baseRoot, file);
     try {
       const stat = fs.lstatSync(file);
       if (stat.isFile()) {
         const content = fs.readFileSync(file);
-        entries[file] = { hash: crypto.createHash("sha256").update(content).digest("hex"), content: content.toString("base64") };
+        entries[rel] = { hash: crypto.createHash("sha256").update(content).digest("hex"), content: content.toString("base64") };
       } else {
-        entries[file] = { nonFile: true };
+        entries[rel] = { nonFile: true };
       }
     } catch {}
   }
@@ -293,8 +294,8 @@ function snapshotEvidenceDir(dir) {
 
 function captureEvidenceSnapshot(evidenceRoot) {
   return {
-    ...snapshotEvidenceDir(evidenceRoot),
-    ...snapshotEvidenceDir(path.join(evidenceRoot, "history")),
+    ...snapshotEvidenceDir(evidenceRoot, evidenceRoot),
+    ...snapshotEvidenceDir(evidenceRoot, path.join(evidenceRoot, "history")),
   };
 }
 
@@ -309,7 +310,8 @@ function reconcileEvidenceSnapshot(evidenceRoot, snapshot = {}) {
       try { fs.rmSync(file, { force: true }); } catch {}
     }
   };
-  for (const [file, before] of Object.entries(snapshot)) {
+  for (const [rel, before] of Object.entries(snapshot)) {
+    const file = path.isAbsolute(rel) ? rel : path.join(evidenceRoot, rel);
     let stat = null;
     try { stat = fs.lstatSync(file); } catch {}
     if (!stat) {
@@ -343,7 +345,8 @@ function reconcileEvidenceSnapshot(evidenceRoot, snapshot = {}) {
     for (const name of fs.readdirSync(dir)) {
       if (!name.endsWith(".json")) continue;
       const file = path.join(dir, name);
-      if (Object.hasOwn(snapshot, file)) continue;
+      const rel = path.relative(evidenceRoot, file);
+      if (Object.hasOwn(snapshot, rel) || Object.hasOwn(snapshot, file)) continue;
       touched.push(`unexpected ${name}`);
       quarantine(file);
     }
