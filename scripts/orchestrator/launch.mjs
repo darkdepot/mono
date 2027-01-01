@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createInterface } from "node:readline";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, modelFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot, hasOpenDescriptors, processTable, readProcessTempRootMarker } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, withLockSync, deliveryConfig, canonical, resolvedLocation, isSameOrAncestorPath, pathsOverlap, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, workerTransportName, modelFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, currentBootUuid, packLayout, runtimePackRoot, processTable, readProcessTempRootMarker } from "../runtime.mjs";
 import { resolvePackSkillPath } from "../host-entry-core.mjs";
 import { decisionRoots, evidenceStorage, implicitWorkerGrants, localGrantStamp, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { startGate, issuePasses, progressStop } from "../gate.mjs";
@@ -151,7 +151,6 @@ function tempDirReferences(tempDir) {
 export function pendingSpawnStatus(entry, {
   readBootUuid = currentBootUuid,
   readProcessTable = () => processTable({ commands: false, epochs: true }),
-  checkOpenDescriptors = hasOpenDescriptors,
   checkTempRoot = readProcessTempRootMarker,
   kill = process.kill,
   ownPid = process.pid,
@@ -165,43 +164,32 @@ export function pendingSpawnStatus(entry, {
       return { pending: true, dead: true, reason: "prior-boot" };
     }
   }
-  const logFile = typeof pending.log === "string" && path.isAbsolute(pending.log)
-    ? pending.log
-    : (typeof entry.log === "string" && path.isAbsolute(entry.log) ? entry.log : null);
-  const tempRefs = tempDirReferences(pending.tempDir ?? entry.tempDir);
-  if (!logFile && !tempRefs.length) return { pending: true, dead: false, reason: "missing-probe-identity" };
+  const tempRefs = tempDirReferences(pending.tempDir);
+  if (!tempRefs.length) return { pending: true, dead: false, reason: "missing-temp-dir" };
 
   let rows;
   try { rows = readProcessTable(); }
-  catch (error) { return { pending: true, dead: false, reason: "ps-unavailable", detail: error?.message ?? String(error), log: logFile }; }
-  if (!Array.isArray(rows)) return { pending: true, dead: false, reason: "ps-unavailable", log: logFile };
+  catch (error) { return { pending: true, dead: false, reason: "ps-unavailable", detail: error?.message ?? String(error) }; }
+  if (!Array.isArray(rows)) return { pending: true, dead: false, reason: "ps-unavailable" };
 
-  if (logFile) {
-    const openRes = checkOpenDescriptors(logFile);
-    if (!openRes?.ok) return { pending: true, dead: false, reason: "lsof-unavailable", log: logFile, detail: openRes?.error };
-    if (openRes.open) return { pending: true, dead: false, reason: "log-open", log: logFile, pids: openRes.pids ?? [] };
+  const byPid = new Map(rows.map(row => [row.pid, row]));
+  const ancestors = new Set([ownPid]);
+  for (let cursor = byPid.get(ownPid); cursor && cursor.ppid > 1 && !ancestors.has(cursor.ppid); cursor = byPid.get(cursor.ppid)) {
+    ancestors.add(cursor.ppid);
   }
-
-  if (tempRefs.length) {
-    const byPid = new Map(rows.map(row => [row.pid, row]));
-    const ancestors = new Set([ownPid]);
-    for (let cursor = byPid.get(ownPid); cursor && cursor.ppid > 1 && !ancestors.has(cursor.ppid); cursor = byPid.get(cursor.ppid)) {
-      ancestors.add(cursor.ppid);
-    }
-    const startedMs = Date.parse(pending.startedAt ?? "");
-    const startThreshold = Number.isFinite(startedMs) ? Math.floor(startedMs / 1000) * 1000 - 2000 : null;
-    for (const row of rows) {
-      if (row.state?.startsWith("Z") || !Number.isSafeInteger(row.pid) || row.pid <= 1 || ancestors.has(row.pid)) continue;
-      if (ownUid !== null && Number.isInteger(row.uid) && row.uid !== ownUid) continue;
-      if (startThreshold !== null && Number.isFinite(row.procStartEpoch) && row.procStartEpoch < startThreshold) continue;
-      const verdict = checkTempRoot(row, tempRefs);
-      if (verdict === "matched") return { pending: true, dead: false, reason: "live-process", pid: row.pid, log: logFile };
-      if (verdict === "unavailable") {
-        let stillAlive = false;
-        try { kill(row.pid, 0); stillAlive = true; }
-        catch (error) { stillAlive = error?.code === "EPERM"; }
-        if (stillAlive) return { pending: true, dead: false, reason: "unverified-process", pid: row.pid, log: logFile };
-      }
+  const startedMs = Date.parse(pending.startedAt ?? "");
+  const startThreshold = Number.isFinite(startedMs) ? Math.floor(startedMs / 1000) * 1000 - 2000 : null;
+  for (const row of rows) {
+    if (row.state?.startsWith("Z") || !Number.isSafeInteger(row.pid) || row.pid <= 1 || ancestors.has(row.pid)) continue;
+    if (ownUid !== null && Number.isInteger(row.uid) && row.uid !== ownUid) continue;
+    if (startThreshold !== null && Number.isFinite(row.procStartEpoch) && row.procStartEpoch < startThreshold) continue;
+    const verdict = checkTempRoot(row, tempRefs);
+    if (verdict === "matched") return { pending: true, dead: false, reason: "live-process", pid: row.pid };
+    if (verdict === "unavailable") {
+      let stillAlive = false;
+      try { kill(row.pid, 0); stillAlive = true; }
+      catch (error) { stillAlive = error?.code === "EPERM"; }
+      if (stillAlive) return { pending: true, dead: false, reason: "unverified-process", pid: row.pid };
     }
   }
   return { pending: true, dead: true, reason: "verified-absent" };
@@ -211,26 +199,20 @@ export function assertNoLivePendingSpawn(entry, options = {}) {
   const status = pendingSpawnStatus(entry, options);
   if (!status.pending || status.dead) return status;
   const attempt = entry?.pendingSpawn?.attempt ?? entry?.attempt ?? "?";
-  const log = status.log ?? entry?.pendingSpawn?.log ?? entry?.log ?? "the attempt log";
-  const prefix = `previous launch of ${entry?.issue ?? "issue"} a${attempt} was interrupted before the worker PID was recorded`;
-  const hint = "wait for it to exit or stop that process, then retry dispatch, resume or retire";
-  if (status.reason === "log-open") {
-    const pids = status.pids?.length ? ` (PID ${status.pids.join(", ")})` : "";
-    throw new Error(`${prefix}; live process${pids} still holds ${log} open — inspect the process and ${log}, ${hint}`);
-  }
+  const log = entry?.log ?? "журнал попытки";
+  const prefix = `предыдущий запуск ${entry?.issue ?? "задачи"} a${attempt} оборвался до записи PID исполнителя (interrupted before the worker PID was recorded)`;
+  const claudeInitial = entry?.transport === "claude-cli" && !Number.isSafeInteger(entry?.processGroup);
+  const nextStep = claudeInitial ? "повторите dispatch" : "повторите dispatch, resume или retire";
   if (status.reason === "live-process") {
-    throw new Error(`${prefix}; live worker process PID ${status.pid} is still running — inspect PID ${status.pid} and ${log}, ${hint}`);
-  }
-  if (status.reason === "ps-unavailable") {
-    throw new Error(`${prefix}; process table (ps) is unavailable (${status.detail ?? "error"}), so a live worker cannot be ruled out — restore ps, inspect ${log}, and ${hint}`);
-  }
-  if (status.reason === "lsof-unavailable") {
-    throw new Error(`${prefix}; open-file check (lsof) failed for ${log} (${status.detail ?? "error"}), so a live worker cannot be ruled out — inspect running processes and ${log}, ${hint}`);
+    throw new Error(`${prefix}; найден живой процесс исполнителя PID ${status.pid} — проверьте PID ${status.pid} и ${log}, дождитесь его завершения или остановите и ${nextStep}`);
   }
   if (status.reason === "unverified-process") {
-    throw new Error(`${prefix}; process PID ${status.pid} could not be verified — inspect PID ${status.pid} and ${log}, ${hint}`);
+    throw new Error(`${prefix}; не удалось проверить процесс PID ${status.pid} (связь с этой попыткой не установлена) — проверьте ${log} и ${nextStep}`);
   }
-  throw new Error(`${prefix}; pending launch record lacks log/tempDir identity to prove no worker is running — inspect running processes and ${log}, ${hint}`);
+  if (status.reason === "ps-unavailable") {
+    throw new Error(`${prefix}; недоступна таблица процессов ps (${status.detail ?? "ошибка"}), нельзя исключить живого исполнителя — восстановите ps, проверьте ${log} и ${nextStep}`);
+  }
+  throw new Error(`${prefix}; в отметке нет tempDir попытки, без перезагрузки нельзя доказать отсутствие процесса — проверьте процессы и ${log}, затем ${nextStep}`);
 }
 
 export function guard(root, resume = false, options = {}) {
@@ -408,13 +390,7 @@ async function launchTransport(root, entry, prompt, resume, lifecycle = {}) {
       startedAt: new Date().toISOString(),
       ...(preSpawnBootUuid ? { bootUuid: preSpawnBootUuid } : {}),
       ...(tempDir ? { tempDir } : {}),
-      ...(entry.log ? { log: entry.log } : {}),
     };
-    if (resume) {
-      entry.pid = null;
-      delete entry.procStart;
-      delete entry.procStartEpoch;
-    }
     const options = { cwd: entry.worktree, detached: true,
       stdio: piped ? ["pipe", "ignore", "ignore"] : ["ignore", stdout, stderr],
       env: { ...env,

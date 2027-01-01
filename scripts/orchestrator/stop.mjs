@@ -7,7 +7,7 @@ import path from "node:path";
 import process from "node:process";
 import { atomicJson, isMain, processGroupOf, processTable, readJson, withLock } from "../runtime.mjs";
 import { commandFlags, allowedFlags } from "./command-state.mjs";
-import { updateRegistryFiles } from "./launch.mjs";
+import { assertNoLivePendingSpawn, updateRegistryFiles } from "./launch.mjs";
 import { groupState, probeGroupState } from "./retire.mjs";
 import { isStopRequested, sameStart } from "../worker-transport.mjs";
 
@@ -42,6 +42,7 @@ export function stampStopRequested(root, issue, {
   at = new Date().toISOString(),
   expectedAttempt = null,
   reuseExisting = false,
+  readProcessTable = null,
 } = {}) {
   if (!path.isAbsolute(root ?? "")) throw new StopError("absolute --root required");
   if (!KEY.test(issue ?? "")) throw new StopError("valid Issue key required");
@@ -59,6 +60,13 @@ export function stampStopRequested(root, issue, {
     const current = registry[issue];
     if (expectedAttempt !== null && current?.attempt !== expectedAttempt) {
       throw new StopError(`${issue} attempt mismatch (expected a${expectedAttempt}, found a${current?.attempt ?? "none"}); no signal sent`);
+    }
+    if (current?.pendingSpawn) {
+      try {
+        assertNoLivePendingSpawn(current, readProcessTable && readProcessTable !== processTable ? { readProcessTable } : {});
+      } catch (error) {
+        throw new StopError(error.message);
+      }
     }
     if (reuseExisting && isStopRequested(current)) {
       return { entry: current, stopRequested: current.stopRequested };
@@ -169,7 +177,7 @@ export async function stopWorker({
   if (typeof reason !== "string" || !reason.trim()) throw new StopError("non-empty --reason required");
   const lockFile = path.join(root, "launch.lock");
   return withLock(lockFile, async () => {
-    const { entry, stopRequested } = stampStopRequested(root, issue, { reason, by, at });
+    const { entry, stopRequested } = stampStopRequested(root, issue, { reason, by, at, readProcessTable });
     const outcome = await stopWorkerGroup(entry, { readProcessTable, kill, graceMs, killMs });
     return {
       issue,
