@@ -2015,14 +2015,15 @@ export function baseModelConfig(worktree, base) {
 // that rule (`choices: false`) until their attempt ends.
 // MONO-822: `personalRoles` are the personal profile's entries the attempt started with, laid over last; the live profile
 // file is never read here.
-export function attemptModelConfig(worktree, base, { choices = true, personalRoles = {}, packRoot } = {}) {
+export function attemptModelConfig(worktree, base, { choices = true, personalRoles = {}, packRoot, legacyTransport = false } = {}) {
   const raw = readBaseConfig(worktree, base);
   const merged = choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw;
-  return { raw, configDigest: digest(raw), ...layPersonalRoles({ raw, merged }, personalRoles, packRoot && packLayout(packRoot).root) };
+  const transport = legacyTransport ? (raw.orchestration?.transport ?? null) : null;
+  return { raw, configDigest: digest(raw), ...layPersonalRoles({ raw, merged }, personalRoles, packRoot && packLayout(packRoot).root, { transport }) };
 }
-// `transport` is the product's pinned one, or null when the profile names the worker's family (`personalWorker`).
-export function layPersonalRoles({ raw, merged }, personalRoles, packRoot) {
-  const pinned = raw.orchestration?.transport ?? null, sources = {};
+// Legacy `orchestration.transport` is inert for visible roles; only an explicit caller-supplied `transport` applies.
+export function layPersonalRoles({ raw, merged }, personalRoles, packRoot, { transport = null } = {}) {
+  const pinned = transport ?? null, sources = {};
   let config = merged, personalWorker = false;
   for (const role of Object.keys(personalRoles)) {
     if (role === 'qa') continue; // Recorded for the attempt's QA pass only.

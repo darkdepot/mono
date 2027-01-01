@@ -45,4 +45,4 @@
 
 `orchestration.delivery.ciVerification` (`{"check": "<имя>", "waitSec": <сек>}`, по умолчанию `null`) берёт полную проверку из CI на точном `head`. Допускается только при `orchestration.delivery.releaseVerification: true` и целях `deploy.targets` через шаг выпуска Mono (`pack`/`local`/`command`, опционально с `none`, минимум одна `pack`/`local`/`command`); `vercel` и только `none` отклоняются.
 
-Попытка закрепляет `ciVerification` при диспатче. Выключать `releaseVerification` или менять `deploy.targets` на несовместимые нельзя, пока включён `ciVerification` или есть незавершённая попытка с пином CI (отказ в `settings-check.mjs`, `settings.mjs choose`, `dispatch.mjs --preapply`).
+Выключать `releaseVerification` или менять `deploy.targets` на несовместимые нельзя, пока включён `ciVerification` или есть незавершённая попытка с пином CI (отказ в `settings-check.mjs`, `settings.mjs choose`).

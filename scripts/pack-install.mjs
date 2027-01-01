@@ -10,7 +10,7 @@ import { readProductCatalogs, recordProductCatalog } from './decision-storage.mj
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
-import { isBenchRoot, inspectBenchRoot, isProcessStillLive, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
+import { isBenchRoot, inspectBenchRoot, isProcessStillLive, isWatcherScriptArgv, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { isLiveRegisteredWorker, readRegistrySafe } from './legacy-workers.mjs';
@@ -854,13 +854,12 @@ function installCodexViaReleaseStore(codexPlaces, { options, expected, releaseSt
 
 const ONE_SHOT_WATCHER_FLAGS = new Set(['--once', '--help', '-h', '--version', '-v']);
 
-function parseWatcherCommandFlags(argv, command) {
+function parseWatcherCommandFlags(argv, command, { requireNode = true } = {}) {
   const tokens = Array.isArray(argv) && argv.length
     ? argv
     : String(command ?? '').trim().split(/\s+/).filter(Boolean);
-  const scriptIdx = tokens.findIndex(tok => /(?:^|[\\/])watch-workers\.mjs$/u.test(tok));
-  if (scriptIdx < 0) return null;
-  const watcherArgs = tokens.slice(scriptIdx + 1);
+  if (!isWatcherScriptArgv(tokens, { requireNode })) return null;
+  const watcherArgs = tokens.slice(2);
   // Never treat one-shot invocations (`--once`, `--help`, etc.) as persistent watchers!
   if (watcherArgs.some(tok => ONE_SHOT_WATCHER_FLAGS.has(tok) || tok.startsWith('--once='))) {
     return null;
@@ -943,13 +942,13 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
   const argvFor = row => argvByPid.get(row.pid) ?? (Array.isArray(row.argv) && row.argv.length ? row.argv : null);
 
   for (const { row, rawCmd } of primaryRows) {
-    const parsed = parseWatcherCommandFlags(argvFor(row), rawCmd);
+    const parsed = parseWatcherCommandFlags(argvFor(row), rawCmd, { requireNode: true });
     if (!parsed || !path.isAbsolute(parsed.watchRoot ?? '')) continue;
     const canon = resolvedLocation(path.resolve(parsed.watchRoot));
     const matchedRoot = rootByCanon.get(canon) ?? (path.dirname(canon) === productsCanon ? path.resolve(parsed.watchRoot) : null);
     if (!matchedRoot) continue;
-    if (!found.has(matchedRoot)) {
-      found.set(matchedRoot, {
+    if (!found.has(row.pid)) {
+      found.set(row.pid, {
         root: matchedRoot,
         pid: row.pid,
         procStart: row.procStart ?? null,
@@ -960,11 +959,15 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
   }
 
   for (const { dir, old, match } of watcherFallbacks) {
-    if (found.has(dir)) continue;
-    const parsed = parseWatcherCommandFlags(argvFor(match), match.command);
+    const existing = found.get(old.pid);
+    if (existing) {
+      if (!existing.procStart) existing.procStart = old.procStart;
+      continue;
+    }
+    const parsed = parseWatcherCommandFlags(argvFor(match), match.command, { requireNode: false });
     if (!parsed) continue;
     if (path.isAbsolute(parsed.watchRoot ?? '') && resolvedLocation(path.resolve(parsed.watchRoot)) !== resolvedLocation(dir)) continue;
-    found.set(dir, {
+    found.set(old.pid, {
       root: dir,
       pid: old.pid,
       procStart: old.procStart,
@@ -974,7 +977,7 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
   }
 
   const running = [];
-  for (const entry of [...found.values()].sort((a, b) => a.root.localeCompare(b.root))) {
+  for (const entry of [...found.values()].sort((a, b) => a.root.localeCompare(b.root) || a.pid - b.pid)) {
     const dir = entry.root;
     const configured = dir === root ? options.config : options.watcherConfigs?.[dir];
     const registered = watcherPaths.get(dir);
@@ -994,16 +997,17 @@ function detectRunningWatchers({ roots, products, root, options, host, watcherPa
 async function stopWatcher(options) {
   const old = optional(path.join(options.root, 'watcher.json'), null);
   const targets = [];
-  if (old) {
+  const livePid = options.runningWatcher?.pid;
+  if (Number.isSafeInteger(livePid) && livePid > 0) {
+    const liveStart = options.runningWatcher.procStart
+      || (old?.pid === livePid && typeof old.procStart === 'string' && old.procStart.trim() ? old.procStart : null)
+      || processStart(livePid);
+    if (typeof liveStart === 'string' && liveStart.trim()) targets.push({ pid: livePid, procStart: liveStart });
+  } else if (old) {
     if (!Number.isSafeInteger(old.pid) || old.pid <= 0 || typeof old.procStart !== 'string' || !old.procStart.trim()) {
       throw new Error('invalid watcher process identity');
     }
     targets.push({ pid: old.pid, procStart: old.procStart });
-  }
-  const livePid = options.runningWatcher?.pid;
-  if (Number.isSafeInteger(livePid) && livePid > 0 && !targets.some(t => t.pid === livePid)) {
-    const liveStart = options.runningWatcher.procStart || processStart(livePid);
-    if (typeof liveStart === 'string' && liveStart.trim()) targets.push({ pid: livePid, procStart: liveStart });
   }
   for (const targetProc of targets) {
     if (processStart(targetProc.pid) === targetProc.procStart) {
@@ -2140,6 +2144,8 @@ async function installMultiPlace(input, overrides = {}) {
       const runningWatchers = detectRunningWatchers({
         roots: [...new Set([...roots, ...recordedProducts(options)])], products, root, options, host, watcherPaths, readArgv: benchOptions.readArgv,
       });
+      const watcherProcessKey = w => `${w.pid}\0${w.procStart ?? ''}`;
+      const stoppedWatcherIdentities = new Set();
       const releasesRoot = options.releasesRoot
         ? path.resolve(options.releasesRoot)
         : defaultReleasesRoot(options.home);
@@ -2666,6 +2672,7 @@ async function installMultiPlace(input, overrides = {}) {
                 await host.stopWatcher({
                   ...options, root: w.root, config: w.config, argv: watcherArgs, runningWatcher: w,
                 });
+                stoppedWatcherIdentities.add(watcherProcessKey(w));
                 stoppedWatchers.push({ root: w.root, config: w.config, argv: watcherArgs, stopped: true, restarted: false });
               }
               result.watchers = stoppedWatchers;
@@ -3001,13 +3008,13 @@ async function installMultiPlace(input, overrides = {}) {
             let stopping = false;
             try {
               const inside = resolvedLocation(monoHome(options.home)) + path.sep;
-              const alreadyStopped = new Set((result.watchers ?? []).map(row => resolvedLocation(row.root)));
               const remaining = detectRunningWatchers({ roots: recordedProducts(options), products, root, options, host, watcherPaths, readArgv: benchOptions.readArgv })
-                .filter(w => resolvedLocation(w.root).startsWith(inside) && !alreadyStopped.has(resolvedLocation(w.root)));
+                .filter(w => resolvedLocation(w.root).startsWith(inside) && !stoppedWatcherIdentities.has(watcherProcessKey(w)));
               stopping = true;
               const extraStopped = [];
               for (const w of remaining) {
                 await host.stopWatcher({ root: w.root, config: w.config, argv: w.argv, runningWatcher: w });
+                stoppedWatcherIdentities.add(watcherProcessKey(w));
                 extraStopped.push({ root: w.root, config: w.config, argv: w.argv, stopped: true, restarted: false });
               }
               if (extraStopped.length) result.watchers = [...(result.watchers ?? []), ...extraStopped];

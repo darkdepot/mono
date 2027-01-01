@@ -199,11 +199,15 @@ function argReferencesPath(arg, targetPath) {
   return new RegExp(`(?:^|[\\s="'(,])${escaped}(?:$|[\\s/"':),])`).test(arg);
 }
 
-export function isBenchWatcherArgv(argv, targets) {
-  if (!Array.isArray(argv) || argv.length < 4) return false;
-  if (!/^node(?:\.exe)?$/i.test(path.basename(String(argv[0] ?? "")))) return false;
+export function isWatcherScriptArgv(argv, { requireNode = true } = {}) {
+  if (!Array.isArray(argv) || argv.length < 2) return false;
+  if (requireNode && !/^node(?:\.exe)?$/i.test(path.basename(String(argv[0] ?? "")))) return false;
   const script = String(argv[1] ?? "");
-  if (!script || script.startsWith("-") || path.basename(script) !== "watch-workers.mjs") return false;
+  return Boolean(script && !script.startsWith("-") && path.basename(script) === "watch-workers.mjs");
+}
+
+export function isBenchWatcherArgv(argv, targets) {
+  if (!Array.isArray(argv) || argv.length < 4 || !isWatcherScriptArgv(argv, { requireNode: true })) return false;
   let rootValue = null;
   for (let i = 2; i < argv.length; i++) {
     const token = String(argv[i] ?? "");

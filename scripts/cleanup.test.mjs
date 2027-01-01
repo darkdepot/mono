@@ -10,7 +10,7 @@ import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { cleanAttempt, parseLsofCwds, parsePsCommands, readBusySnapshot, removeReviewSessions, removeWorktree, spawnWorktreeCleanup, worktreeVerdict } from "./cleanup.mjs";
 import { attemptLockFile, retireFiles } from "./orchestrator/command-state.mjs";
 import { reviewSessionsDirectory, reviewSessionStore } from "./review-rounds.mjs";
-import { SURFACE_REVISION, TEMP_DIR_RE, withLock } from "./runtime.mjs";
+import { TEMP_DIR_RE, withLock } from "./runtime.mjs";
 
 const BASE = "a".repeat(40), CONTRACT = "c".repeat(64);
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;

@@ -94,7 +94,7 @@ function reviewLaunch(settings, role, active, packRoot) {
 
 // A worker or review role as its launch resolves it: the whole product config counts, then the profile.
 function workerSettings(settings, role, host, packRoot, active) {
-  const transport = settings.raw.orchestration?.transport;
+  const transport = null;
   const isWorker = WORKER_ROLES.includes(role);
   const defaults = packDefaults(packRoot);
   const own = settings.merged.models?.roles?.[role] ?? {};

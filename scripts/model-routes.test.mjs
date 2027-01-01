@@ -215,9 +215,9 @@ test('MONO-822: an attempt keeps the profile it started with, whatever happens t
   assert.throws(() => verify(p.repo, stripped, own, base), /fingerprint mismatch/, 'the record itself is what the check answers to');
 });
 
-test('MONO-822: a profile that names the worker family outranks the product transport, effort alone does not', t => {
+test('MONO-822: a profile that names the worker family outranks the product role, effort alone does not', t => {
   const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
-  const base = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'codex-cli' }, models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });
+  const base = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });
   const worker = entry => { live({ a: { roles: { 'worker-default': entry } } }); const pins = newAttempt(p.repo, base, own);
     live(null); assert.doesNotThrow(() => verify(p.repo, pins, own, base)); return [pins.workerTransport, Object.values(pins.roles)[0].model, Object.values(pins.roles)[0].effort]; };
   const gpt = defaults.models.roles['worker-default'].gpt;
@@ -235,7 +235,7 @@ test('MONO-822: a profile that names the worker family outranks the product tran
   }
   // An engine without a model is that family's standard model, not the product's legacy one.
   assert.deepEqual(worker({ engine: 'claude' }).slice(0, 2), ['claude-cli', defaults.models.roles['worker-default'].claude.model]);
-  const onClaude = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'claude-cli' }, models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });
+  const onClaude = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { engine: 'claude', model: 'claude-fixture-product' } } } } });
   live({ a: { roles: { 'worker-default': { effort: 'low' } } } });
   const { model, effort } = newAttempt(p.repo, onClaude, own).roles['worker-claude'];
   assert.deepEqual([model, effort], ['claude-fixture-product', 'low']);
@@ -243,8 +243,8 @@ test('MONO-822: a profile that names the worker family outranks the product tran
 
 test('MONO-822: the old role names follow the profile family, and the complex worker stays complex', t => {
   const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
-  const onCodex = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'codex-cli' } } });
-  const onClaude = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'claude-cli' } } });
+  const onCodex = p.commit({ [CONFIG_FILE]: {} });
+  const onClaude = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: 'claude-latest' } } } } });
   const started = (base, role) => { const pins = newAttempt(p.repo, base, own, role); assert.doesNotThrow(() => verify(p.repo, pins, own, base)); return [pins.workerTransport, Object.keys(pins.roles)[0]]; };
   live({ a: { roles: { 'worker-default': { model: 'claude-latest' }, 'worker-complex': { model: 'claude-latest' } } } });
   assert.deepEqual(started(onCodex, 'worker-default'), ['claude-cli', 'worker-claude']);
@@ -257,7 +257,7 @@ test('MONO-822: the old role names follow the profile family, and the complex wo
 
 test('MONO-822: the attempt, the command answer and settings-show name one worker model', async t => {
   const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
-  const legacy = { orchestration: { transport: 'claude-cli' }, models: { roles: { 'worker-claude': { model: 'sonnet', effort: 'low' } } } };
+  const onClaude = { models: { roles: { 'worker-default': { engine: 'claude', model: 'sonnet', effort: 'low' }, 'worker-complex': { engine: 'claude' } } } };
   const worker = entry => ({ 'worker-default': entry });
   const same = async (config, roles, expected, role = 'worker-default') => {
     const base = p.commit({ [CONFIG_FILE]: config, [CHOICES_FILE]: { orchestration: { transport: 'agy-cli' } } });
@@ -271,20 +271,60 @@ test('MONO-822: the attempt, the command answer and settings-show name one worke
     return shown;
   };
   const { claude, gpt } = defaults.models.roles['worker-default'];
-  // The same family keeps the effort the product's worker really has, the legacy Claude role included.
-  await same(legacy, worker({ model: 'claude-latest' }), [claude.model, 'low']);
-  await same(legacy, worker({ engine: 'claude' }), [claude.model, 'low']);
-  const shown = await same(legacy, worker({ effort: 'max' }), ['sonnet', 'max']);
+  await same(onClaude, worker({ model: 'claude-latest' }), [claude.model, 'low']);
+  await same(onClaude, worker({ engine: 'claude' }), [claude.model, 'low']);
+  const shown = await same(onClaude, worker({ effort: 'max' }), ['sonnet', 'max']);
   assert.deepEqual([shown.family.source, shown.model.source, shown.effort.source], ['product', 'product', 'profile']);
-  await same(legacy, worker({ model: 'gpt-latest' }), [gpt.model, gpt.effort]);
-  await same(legacy, { scout: { effort: 'low' } }, ['sonnet', 'low']);
+  await same(onClaude, worker({ model: 'gpt-latest' }), [gpt.model, gpt.effort]);
+  await same(onClaude, { scout: { effort: 'low' } }, ['sonnet', 'low']);
   const complex = defaults.models.roles['worker-complex'].claude;
-  await same(legacy, { 'worker-complex': { effort: 'low' } }, [complex.model, 'low'], 'worker-complex');
+  await same(onClaude, { 'worker-complex': { effort: 'low' } }, [complex.model, 'low'], 'worker-complex');
   await same({}, worker({ effort: 'low' }), [gpt.model, 'low']);
   const family = async (config, effort) => (await same(config, {}, [gpt.model, effort])).family.source;
   assert.equal(await family({}, gpt.effort), 'pack');
   assert.equal(await family({ models: { roles: worker({ effort: 'low' }) } }, 'low'), 'pack');
-  assert.equal(await family({ orchestration: { transport: 'codex-cli' }, models: { roles: worker({ effort: 'low' }) } }, 'low'), 'product');
+  assert.equal(await family({ orchestration: { transport: 'codex-cli' }, models: { roles: worker({ effort: 'low' }) } }, 'low'), 'pack');
+});
+
+test('MONO-1484: legacy orchestration.transport is inert for visible worker routing and display while legacy pins still verify', async t => {
+  const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
+  const runCli = (script, ...args) => spawnSync(process.execPath, [path.join(OWN, 'scripts', script), ...args],
+    { cwd: p.repo, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  const snapshot = async (config, profileRoles = null) => {
+    const base = p.commit({ [CONFIG_FILE]: { projectName: 'Fixture', ...config } });
+    live(profileRoles ? { a: { roles: profileRoles } } : null);
+    const out = {};
+    for (const role of ['worker-default', 'worker-complex']) {
+      const pins = newAttempt(p.repo, base, OWN, role === 'worker-complex' ? role : undefined);
+      const key = role === 'worker-default' && pins.workerTransport === 'claude-cli' ? 'worker-claude' : role;
+      const lv = await launchView({ role, host: 'codex', file });
+      out[role] = {
+        pin: { engine: pins.roles[key].engine, model: pins.roles[key].model, effort: pins.roles[key].effort },
+        launch: { engine: lv.route?.engine, model: lv.route?.model, effort: lv.route?.effort, problem: lv.problem },
+        settings: settingsView({ file, profile: activeProfile() }).roles[role].codex,
+      };
+    }
+    const profShow = runCli('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', file);
+    assert.equal(profShow.status, 0, profShow.stderr);
+    out.profileShow = profShow.stdout;
+    return out;
+  };
+  for (const [label, baseCfg, profileRoles] of [
+    ['default config', {}, null],
+    ['claude worker-default', { models: { roles: { 'worker-default': { model: 'claude-latest' } } } }, null],
+    ['profile effort override', {}, { 'worker-default': { effort: 'low' } }],
+  ]) {
+    const baseline = await snapshot(baseCfg, profileRoles);
+    for (const legacyTransport of ['fallback', 'claude-code-desktop', 'claude-cli', 'codex-cli', 'agy-cli', 'codex']) {
+      const actual = await snapshot({ ...baseCfg, orchestration: { transport: legacyTransport } }, profileRoles);
+      assert.deepEqual(actual, baseline, `${label} with orchestration.transport=${legacyTransport} must match without it`);
+    }
+  }
+  // Legacy attempt pin written before MONO-1484 (explicit workerTransport) still verifies via verifyModelPins.
+  live(null);
+  const legacyBase = p.commit({ [CONFIG_FILE]: { orchestration: { transport: 'claude-cli' }, models: { roles: { 'worker-claude': { model: 'sonnet', effort: 'low' } } } } });
+  const legacyPins = resolveModelRoutes(p.repo, legacyBase, 'worker-claude', { packRoot: OWN, workerTransport: 'claude-cli' });
+  assert.doesNotThrow(() => verify(p.repo, legacyPins, OWN, legacyBase));
 });
 
 test('MONO-1224: Workbench opens QA and a scout on GPT', async t => {
@@ -412,11 +452,7 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
     ['clean settings, profile breaks code-review', { models: { roles: { qa: { effort: 'low' } } } }, { 'code-review': { engine: 'claude', model: 'gpt-fixture' }, 'stage-idea': { effort: 'low' } }, 'code-review', 'profile'],
     ['clean settings, profile has incompatible worker-default', { models: { roles: { qa: { effort: 'low' } } } }, { 'worker-default': { engine: 'codex', model: 'sonnet' } }, 'worker-default', 'profile'],
     ['clean settings, profile has incompatible worker-complex', { models: { roles: { qa: { effort: 'low' } } } }, { 'worker-complex': { engine: 'codex', model: 'sonnet' } }, 'worker-complex', 'profile'],
-    ['orchestration.transport conflict with worker-default', { orchestration: { transport: 'codex-cli' }, models: { roles: { 'worker-default': { model: 'claude-latest' } } } }, null, 'worker-default', 'product'],
     ['typo in product role name with healthy worker profile', { models: { roles: { 'stage-reseach': { engine: 'codex' } } } }, { 'worker-default': { model: 'opus' } }, 'stage-reseach', 'product'],
-    ['MONO-1342: legacy transport fallback', { orchestration: { transport: 'fallback' } }, null, 'orchestration.transport', 'product', 'unsupported managed worker role/transport'],
-    ['MONO-1342: legacy transport claude-code-desktop', { orchestration: { transport: 'claude-code-desktop' } }, null, 'orchestration.transport', 'product', 'unsupported managed worker role/transport'],
-    ['MONO-1342: legacy transport codex with Claude worker', { orchestration: { transport: 'codex' }, models: { roles: { 'worker-default': { model: 'claude-latest' } } } }, null, 'orchestration.transport', 'product', 'unsupported managed worker role/transport'],
     ['MONO-1342: typo in product role name with model alias', { models: { roles: { 'stage-reseach': { model: 'gpt-latest' } } } }, null, 'stage-reseach', 'product'],
     ['MONO-1342: typo in product role name with trailing dot and model alias', { models: { roles: { 'stage-research.': { model: 'gpt-latest' } } } }, null, 'stage-research.', 'product'],
     ['MONO-1342: typo in product role name with model alias and healthy worker profile', { models: { roles: { 'stage-reseach': { model: 'gpt-latest' } } } }, { 'worker-default': { model: 'opus' } }, 'stage-reseach', 'product'],

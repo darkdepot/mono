@@ -6135,4 +6135,64 @@ test('MONO-1484: upgrade over live old watcher, no watcher, and live old worker 
     assert.throws(() => process.kill(watcherChild.pid, 0), { code: 'ESRCH' });
     legacy.assertIntact();
   });
+
+  // 4. P1.1: unrelated Node script mentioning watch-workers.mjs in a flag value must NEVER be treated as a watcher or killed.
+  await t.test('unrelated node process passing --watcher /old/scripts/watch-workers.mjs --root <product> is never signalled', async subT => {
+    const f = fixture(subT);
+    assertIsolatedHome(f.home);
+    addWatcherlessRelease(f, '1.2.0');
+    const runnerScript = path.join(f.tmp, 'runner-noop.mjs');
+    fs.writeFileSync(runnerScript, 'setInterval(() => {}, 1000);\n');
+    const bystander = await spawnManagedChild(
+      process.execPath,
+      [runnerScript, '--watcher', '/old/scripts/watch-workers.mjs', '--root', f.root],
+      { stdio: 'ignore' },
+    );
+    subT.after(() => bystander.stop({ signal: 'SIGKILL' }));
+    const trackedPids = new Set([bystander.pid]);
+    const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
+      processes: () => processTable().filter(row => trackedPids.has(row.pid)),
+      readArgv: readSystemArgv,
+      cwdOf: () => f.tmp,
+      checkLogin: false,
+    });
+    assert.equal(res.code, 0, JSON.stringify(res));
+    assert.equal(res.outcome, 'installed', JSON.stringify(res));
+    assert.deepEqual(res.watchers, [], 'bystander process must not be classified as a watcher');
+    assert.doesNotThrow(() => process.kill(bystander.pid, 0), 'bystander process must stay alive');
+  });
+
+  // 5. P1.2: two watchers for the same product root are BOTH stopped regardless of process-table row order.
+  for (const order of ['forward', 'reversed']) {
+    await t.test(`two live watchers for the same product root are both stopped (${order} process order)`, async subT => {
+      const f = fixture(subT);
+      assertIsolatedHome(f.home);
+      addWatcherlessRelease(f, '1.2.0');
+      const legacy = seedLegacyArtifacts(f.root, {});
+      const { child: first } = await spawnStubWatcher(subT, f);
+      const { child: second } = await spawnStubWatcher(subT, f);
+      // watcher.json now holds only `second.pid`; `first.pid` is a second live watcher for the same --root.
+      assert.equal(read(path.join(f.root, 'watcher.json')).pid, second.pid);
+      const trackedPids = new Set([first.pid, second.pid]);
+      const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
+        processes: () => {
+          const rows = processTable().filter(row => trackedPids.has(row.pid));
+          rows.sort((a, b) => (order === 'forward' ? a.pid - b.pid : b.pid - a.pid));
+          return rows;
+        },
+        readArgv: readSystemArgv,
+        cwdOf: () => f.tmp,
+        checkLogin: false,
+      });
+      assert.equal(res.code, 0, JSON.stringify(res));
+      assert.equal(res.outcome, 'installed', JSON.stringify(res));
+      assert.equal(res.watchers.length, 2, JSON.stringify(res.watchers));
+      assert.ok(res.watchers.every(w => w.root === f.root && w.stopped === true && w.restarted === false));
+      await waitForPidExit(first.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+      await waitForPidExit(second.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
+      assert.throws(() => process.kill(first.pid, 0), { code: 'ESRCH' }, 'first watcher must be stopped');
+      assert.throws(() => process.kill(second.pid, 0), { code: 'ESRCH' }, 'second watcher must be stopped');
+      legacy.assertIntact();
+    });
+  }
 });

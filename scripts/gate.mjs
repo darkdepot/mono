@@ -151,22 +151,23 @@ export function startGate(request, { beforeSpawn = false } = {}) {
 export function verifyModelPins(request, base) {
   const pins = request.modelRoutes;
   // Pins built with the choices file say so; older pins keep the main-file rule they were built with.
-  const { config, configDigest, transport } = attemptModelConfig(request.worktree, pins?.base ?? base,
-    { choices: pins?.choices === true, personalRoles: pins?.personalRoles, packRoot: request.packRoot ?? request.skillsRoot });
+  const loadAttemptConfig = (legacyTransport = false) => attemptModelConfig(request.worktree, pins?.base ?? base,
+    { choices: pins?.choices === true, personalRoles: pins?.personalRoles, packRoot: request.packRoot ?? request.skillsRoot, legacyTransport });
+  const { raw, config, configDigest, transport } = loadAttemptConfig(false);
   if (pins) {
     requireThat(git(request.worktree, 'merge-base', base, pins.base) === pins.base, 'model route base is not an ancestor of the review base');
     const reviewer = REVIEW_ROUND_ROLES.every(role => pins.roles?.[role]) || pins.roles?.autoreview;
     requireThat(pins.configDigest === configDigest && reviewer, 'model route config fingerprint mismatch');
     const workerRoles = Object.keys(pins.roles).filter(role => WORKER_ROLES.includes(role));
     if (pins.workerTransport !== undefined) requireThat(workerRoles.length === 1, 'model route worker transport requires one worker role');
-    const verifyAll = legacyPins => {
+    const verifyAll = (legacyPins, { config: activeConfig = config, transport: activeTransport = transport } = {}) => {
       for (const [role, route] of Object.entries(pins.roles)) {
         const options = { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest, legacyPins };
         if (pins.workerTransport !== undefined && workerRoles.includes(role)) {
-          const selected = selectWorkerAttempt(config, role, { packRoot: options.packRoot ?? options.skillsRoot,
-            transport, allowPinnedConflict: true });
+          const selected = selectWorkerAttempt(activeConfig, role, { packRoot: options.packRoot ?? options.skillsRoot,
+            transport: activeTransport, allowPinnedConflict: true });
           requireThat(selected.role === role && selected.transport.transport === pins.workerTransport, 'model route transport mismatch');
-          requireThat(canonical(route) === canonical(resolveWorkerRole(role, config, pins.workerTransport, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
+          requireThat(canonical(route) === canonical(resolveWorkerRole(role, activeConfig, pins.workerTransport, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
           continue;
         }
         const expected = canonical(route);
@@ -174,7 +175,7 @@ export function verifyModelPins(request, base) {
         if (role === 'second-voice') {
           const detail = error => error instanceof Error ? error.message : String(error);
           const checkHost = host => {
-            try { return { matched: expected === canonical(resolveRole(role, config, { ...options, host, pinnedRoute: route })), error: null }; }
+            try { return { matched: expected === canonical(resolveRole(role, activeConfig, { ...options, host, pinnedRoute: route })), error: null }; }
             catch (error) { return { matched: false, error }; }
           };
           const first = checkHost();
@@ -189,14 +190,22 @@ export function verifyModelPins(request, base) {
             throw new Error(`model route fingerprint mismatch: ${role} (host codex: ${detail(second.error)})`, { cause: second.error });
           requireThat(false, `model route fingerprint mismatch: ${role}`);
         }
-        requireThat(expected === canonical(resolveRole(role, config, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
+        requireThat(expected === canonical(resolveRole(role, activeConfig, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
+      }
+    };
+    const verifyWithLegacyPins = cfg => {
+      try {
+        verifyAll(false, cfg);
+      } catch (error) {
+        if (!Object.values(pins.roles).some(route => route?.engine === 'antigravity')) throw error;
+        try { verifyAll(true, cfg); } catch { throw error; }
       }
     };
     try {
-      verifyAll(false);
+      verifyWithLegacyPins({ config, transport });
     } catch (error) {
-      if (!Object.values(pins.roles).some(route => route?.engine === 'antigravity')) throw error;
-      try { verifyAll(true); } catch { throw error; }
+      if (!(pins.workerTransport !== undefined && raw.orchestration?.transport != null)) throw error;
+      try { verifyWithLegacyPins(loadAttemptConfig(true)); } catch { throw error; }
     }
   } else requireThat(config.models === undefined, 'modelRoutes launch pins required for product model overrides');
   requireThat(['tiny', 'standard', 'deep', 'risky'].includes(request.risk) && (!request.critical || request.risk === 'risky'), 'unresolved final risk route');

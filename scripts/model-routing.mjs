@@ -111,14 +111,14 @@ export function resolveWebScoutRoute(config, profileSources = {}, { packRoot } =
 
 export const sessionName = text => [...text].slice(0, 64).join("").trim();
 
-export function selectWorkerAttempt(config, requestedRole, { allowPinnedConflict = false, personalWorker = false, ...options } = {}) {
-  const conflict = !allowPinnedConflict && workerTransportConflict(config, requestedRole, options);
+export function selectWorkerAttempt(config, requestedRole, { allowPinnedConflict = false, personalWorker = false, transport = null, ...options } = {}) {
+  const conflict = !allowPinnedConflict && workerTransportConflict(config, requestedRole, { ...options, transport });
   if (conflict) throw new Error(conflict + ". Чтобы продолжить, исправь настройки исполнителя.");
-  const transport = workerRoleSpec(workerTransportName(config, requestedRole, options));
-  const ordinary = requestedRole === undefined || (personalWorker && requestedRole !== transport?.complexRole);
-  const role = ordinary ? transport?.workerRoles[0] : requestedRole;
-  if (!transport?.workerRoles.includes(role)) throw new Error("unsupported managed worker role/transport on BASE");
-  return { transport, role };
+  const spec = workerRoleSpec(workerTransportName(config, requestedRole, { ...options, transport }));
+  const ordinary = requestedRole === undefined || (personalWorker && requestedRole !== spec?.complexRole);
+  const role = ordinary ? spec?.workerRoles[0] : requestedRole;
+  if (!spec?.workerRoles.includes(role)) throw new Error("unsupported managed worker role/transport on BASE");
+  return { transport: spec, role };
 }
 
 // What a worker or review role resolves to, for the profile's answer and settings-show.

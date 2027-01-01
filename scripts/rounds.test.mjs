@@ -146,7 +146,7 @@ function deliveryFixture(t, { risk = "risky" } = {}) {
   const base = git(repo, "rev-parse", "HEAD");
   git(repo, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin); git(repo, "push", "origin", "main");
   const wt = path.join(repo, ".worktrees", issue);
-  git(repo, "worktree", "add", "-b", `sasha/${issue}`, wt, "origin/main");
+  git(repo, "worktree", "add", "-b", `fixture/${issue}`, wt, "origin/main");
   const issueBody = `# Void round fixture\n# Что сделать\nFix false round.\n# Готовность агента\nAFK\n# Как проверить\nTests pass.\n# Ключевые контракты\nKeep round cap.\nРиск: ${risk}\n`;
   let nextAttempt = 0;
   const pack = fixturePack();
@@ -160,7 +160,7 @@ function deliveryFixture(t, { risk = "risky" } = {}) {
     const idea = ideaAttemptFixture(dir, issue);
     const pinsFile = path.join(dir, "pins.json");
     const pinsData = {
-      product: "void-round-fixture", root, worktree: wt, branch: `sasha/${issue}`, base, baseRef: "origin/main", evidenceRoot: evidence, contractFile: issueFile,
+      product: "void-round-fixture", root, worktree: wt, branch: `fixture/${issue}`, base, baseRef: "origin/main", evidenceRoot: evidence, contractFile: issueFile,
       risk, critical: null, verification: { command: "node", args: ["scripts/verify.mjs"] },
       hostVerification: false, packRoot: pack, skillsRoot: pack, idea,
       modelRoutes: resolveModelRoutes(wt, base, "worker-default", { packRoot: pack, workerTransport: "codex-cli" }),
@@ -170,7 +170,7 @@ function deliveryFixture(t, { risk = "risky" } = {}) {
     const binding = { file: pinsFile, digest: sha256File(pinsFile) };
     atomicJson(path.join(root, "workers.json"), {
       [issue]: {
-        issue, attempt, stage: "mono-deliver", worktree: wt, branch: `sasha/${issue}`,
+        issue, attempt, stage: "mono-deliver", worktree: wt, branch: `fixture/${issue}`,
         packRoot: pack, skillsRoot: pack, ...installed,
         workerWritableRoots: pinsData.workerWritableRoots, pins: binding, pinsVersion: 0,
       },
@@ -250,7 +250,7 @@ test("MONO-1263: rounds.mjs void frees a false Mono-bug round across attempts", 
 
   // Attempt 3 sees 2 spent rounds across earlier attempts (recheck round 3 left).
   const a3 = f.seedAttempt();
-  assert.equal(issueSpentRounds({ evidenceRoot: f.evidence, pinsFile: a3.pins.file, worktree: wt, branch: `sasha/${f.issue}`, base: f.base, risk: "risky", critical: null }), 2);
+  assert.equal(issueSpentRounds({ evidenceRoot: f.evidence, pinsFile: a3.pins.file, worktree: wt, branch: `fixture/${f.issue}`, base: f.base, risk: "risky", critical: null }), 2);
 
   // Host verification evidenceSnapshot protects voided-rounds.json against tampering.
   const snap = evidenceSnapshot(f.evidence, a2.pins.file);
