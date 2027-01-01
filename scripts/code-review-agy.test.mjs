@@ -213,3 +213,27 @@ test('MONO-1467: Antigravity review honors embedded effort in model name without
     assert.equal(val(args, '--effort'), expectedEffort);
   }
 });
+
+test('MONO-1467 r1: runReviewRound accepts pinned Antigravity short Claude names (code-review=opus, code-review-checker=fable) while new configs reject', async t => {
+  const f = fixture(t, []), head = f.commit(2);
+  const native = id => ({ id, endpoint: null });
+  for (const [revRole, shortModel] of [['code-review', 'opus'], ['code-review-checker', 'fable']]) {
+    assert.throws(
+      () => resolveReviewRoles({ models: { roles: { [revRole]: { engine: 'antigravity', model: shortModel } } } }, packRoot),
+      new RegExp(`${revRole} \\(${shortModel}\\): модель другой семьи, выбран Antigravity`),
+    );
+    const pinnedRoles = {
+      'code-review': revRole === 'code-review'
+        ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: native('google'), credentialEnv: null }
+        : { engine: 'claude', model: 'opus', effort: 'high', provider: native('anthropic'), credentialEnv: null },
+      'code-review-checker': revRole === 'code-review-checker'
+        ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: native('google'), credentialEnv: null }
+        : { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: native('openai'), credentialEnv: null },
+    };
+    const round = await runReviewRound(
+      { worktree: f.worktree, head, base: f.base, contract, risk: 'risky', packRoot, roles: pinnedRoles },
+      { runRole: async () => ({ response: answer([]) }) },
+    );
+    assert.equal(round.outcome, 'clean', `${revRole}=${shortModel}: ${JSON.stringify(round.failures)}`);
+  }
+});

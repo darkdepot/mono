@@ -494,34 +494,41 @@ test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout,
     assert.doesNotThrow(() => verify(p.repo, newPins, OWN, changed));
     assert.equal(resolveReviewRoles(explicitCfg, OWN, newPins.roles)['code-review'].effort, 'low');
 
-    // 2) A historical pin recorded before this fix (with effort='high' from role default) stays valid,
-    //    while a tampered effort is still rejected.
+    // 2) A full historical pin set recorded by the base version (all Antigravity roles at effort='high') stays valid,
+    //    while mixed old/new efforts (high/low/low or low/high/high) and tampered routes are rejected.
     const legacyRoute = route => {
       const bare = { ...route, effort: 'high' };
       delete bare.fingerprint;
       return { ...bare, fingerprint: digest({ route: bare, configDigest: newPins.configDigest }) };
     };
-    const historicalWorkerOnly = {
+    const historicalAll = {
+      ...newPins,
+      roles: Object.fromEntries(Object.entries(newPins.roles).map(([name, route]) => [name, legacyRoute(route)])),
+    };
+    assert.doesNotThrow(() => verify(p.repo, historicalAll, OWN, changed));
+    assert.deepEqual(
+      resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: historicalAll }),
+      historicalAll,
+    );
+    const mixedWorkerHigh = {
+      ...newPins,
+      roles: { ...newPins.roles, 'worker-default': legacyRoute(newPins.roles['worker-default']) },
+    };
+    const mixedReviewHigh = {
       ...newPins,
       roles: {
         ...newPins.roles,
-        'worker-default': legacyRoute(newPins.roles['worker-default']),
-      },
-    };
-    assert.doesNotThrow(() => verify(p.repo, historicalWorkerOnly, OWN, changed));
-    assert.deepEqual(
-      resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: historicalWorkerOnly }),
-      historicalWorkerOnly,
-    );
-    const historicalBoth = {
-      ...historicalWorkerOnly,
-      roles: {
-        ...historicalWorkerOnly.roles,
         'code-review': legacyRoute(newPins.roles['code-review']),
         'code-review-checker': legacyRoute(newPins.roles['code-review-checker']),
       },
     };
-    assert.doesNotThrow(() => verify(p.repo, historicalBoth, OWN, changed));
+    for (const mixed of [mixedWorkerHigh, mixedReviewHigh]) {
+      assert.throws(() => verify(p.repo, mixed, OWN, changed), /fingerprint mismatch/);
+      assert.throws(
+        () => resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: mixed }),
+        /fingerprint mismatch/,
+      );
+    }
     const tampered = {
       ...newPins,
       roles: {
@@ -531,6 +538,159 @@ test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout,
     };
     assert.throws(() => verify(p.repo, tampered, OWN, changed), /fingerprint mismatch/);
   }
+});
+
+test('MONO-1467 r1: historical pins (3-role spawn --pins, second-voice, Antigravity short-Claude reviewers) and fable-custom-low', async t => {
+  const root = scratch(t), p = product(root), file = path.join(p.repo, CONFIG_FILE);
+  const prevHost = process.env.MONO_HOST;
+  process.env.MONO_HOST = 'cli';
+  t.after(() => { if (prevHost === undefined) delete process.env.MONO_HOST; else process.env.MONO_HOST = prevHost; });
+  liveProfile(t, root)(null);
+
+  const pinRoute = (route, configDigest) => ({ ...route, fingerprint: digest({ route, configDigest }) });
+  const google = { id: 'google', endpoint: null };
+  const openai = { id: 'openai', endpoint: null };
+  const anthropic = { id: 'anthropic', endpoint: null };
+
+  // Defect 2 + mixture guard: full 3-role Antigravity pin set from base passes resolveModelRoutes, resolveWorkerPins, and spawn.mjs --pins.
+  await t.test('defect 2: full 3-role base pin set passes resolveModelRoutes and spawn --pins; mixed high/low/low and tampering fail', () => {
+    const agy3Cfg = {
+      models: {
+        roles: {
+          'worker-default': { engine: 'antigravity', model: 'gemini-4-neon-low' },
+          'code-review': { engine: 'antigravity', model: 'gemini-4-neon-low' },
+          'code-review-checker': { engine: 'antigravity', model: 'gemini-4-neon-low' },
+        },
+      },
+    };
+    const agy3Base = p.commit({ [CONFIG_FILE]: agy3Cfg });
+    const agy3Digest = digest(agy3Cfg);
+    const agy3High = pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: google, credentialEnv: null }, agy3Digest);
+    const agy3Low = pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'low', provider: google, credentialEnv: null }, agy3Digest);
+    const base3Pins = {
+      base: agy3Base, configDigest: agy3Digest, choices: true, workerTransport: 'agy-cli',
+      roles: { 'worker-default': agy3High, 'code-review': agy3High, 'code-review-checker': agy3High },
+    };
+    assert.deepEqual(
+      resolveModelRoutes(p.repo, agy3Base, 'worker-default', { packRoot: OWN, workerTransport: 'agy-cli', pinnedRoles: base3Pins.roles }),
+      base3Pins,
+    );
+    const pinsReqFile = path.join(root, 'spawn-pins-req.json');
+    fs.writeFileSync(pinsReqFile, JSON.stringify({ worktree: p.repo, base: agy3Base, packRoot: OWN, role: 'worker-default', modelRoutes: base3Pins }));
+    const spawnOk = spawnSync(process.execPath, [path.join(OWN, 'scripts/orchestrator/spawn.mjs'), '--pins', pinsReqFile], { encoding: 'utf8' });
+    assert.equal(spawnOk.status, 0, spawnOk.stderr);
+    assert.deepEqual(JSON.parse(spawnOk.stdout), base3Pins);
+
+    const mixedReqFile = path.join(root, 'spawn-pins-mixed.json');
+    fs.writeFileSync(mixedReqFile, JSON.stringify({
+      worktree: p.repo, base: agy3Base, packRoot: OWN, role: 'worker-default',
+      modelRoutes: { ...base3Pins, roles: { 'worker-default': agy3High, 'code-review': agy3Low, 'code-review-checker': agy3Low } },
+    }));
+    const spawnMixed = spawnSync(process.execPath, [path.join(OWN, 'scripts/orchestrator/spawn.mjs'), '--pins', mixedReqFile], { encoding: 'utf8' });
+    assert.notEqual(spawnMixed.status, 0, 'mixed high/low/low pins must fail spawn --pins');
+    assert.match(spawnMixed.stderr, /fingerprint mismatch/);
+
+    // Tampering model, engine, provider, or settings still fails.
+    for (const [label, mutated] of [
+      ['tampered model', pinRoute({ engine: 'antigravity', model: 'gemini-4-carbon-low', effort: 'high', provider: google, credentialEnv: null }, agy3Digest)],
+      ['tampered engine', pinRoute({ engine: 'codex', model: 'gemini-4-neon-low', effort: 'high', provider: openai, credentialEnv: null }, agy3Digest)],
+      ['tampered provider', pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: { id: 'custom', endpoint: 'https://api.example.invalid' }, credentialEnv: 'CUSTOM_KEY' }, agy3Digest)],
+    ]) {
+      const bad = { ...base3Pins, roles: { ...base3Pins.roles, 'code-review': mutated } };
+      assert.throws(() => verify(p.repo, bad, OWN, agy3Base), /fingerprint mismatch/, label);
+    }
+  });
+
+  // Defect 3: historical second-voice pin on Antigravity (effort='high' from base) passes verifyModelPins on both hosts.
+  await t.test('defect 3: historical second-voice pin passes verifyModelPins on both hosts and rejects tampering', () => {
+    const voiceCfg = { models: { roles: { 'second-voice': { engine: 'antigravity', model: 'gemini-4-neon-low' } } } };
+    const voiceBase = p.commit({ [CONFIG_FILE]: voiceCfg });
+    const voiceDigest = digest(voiceCfg);
+    const voicePins = {
+      base: voiceBase, configDigest: voiceDigest, choices: true,
+      roles: {
+        'second-voice': pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: google, credentialEnv: null }, voiceDigest),
+        'code-review': pinRoute({ engine: 'claude', model: 'opus', effort: 'high', provider: anthropic, credentialEnv: null }, voiceDigest),
+        'code-review-checker': pinRoute({ engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null }, voiceDigest),
+      },
+    };
+    assert.doesNotThrow(() => verify(p.repo, voicePins, OWN, voiceBase));
+    const voiceBad = {
+      ...voicePins,
+      roles: {
+        ...voicePins.roles,
+        'second-voice': pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'medium', provider: google, credentialEnv: null }, voiceDigest),
+      },
+    };
+    assert.throws(() => verify(p.repo, voiceBad, OWN, voiceBase), /fingerprint mismatch/);
+  });
+
+  // Defect 1: historical pins with short Claude names on Antigravity reviewers pass verifyModelPins and resolveWorkerPins, while new selections still reject.
+  await t.test('defect 1: historical Antigravity short-Claude reviewer pins pass verifyModelPins and resolveWorkerPins', () => {
+    for (const [revRole, shortModel] of [['code-review', 'opus'], ['code-review-checker', 'fable']]) {
+      const cfg = { models: { roles: { [revRole]: { engine: 'antigravity', model: shortModel } } } };
+      const base = p.commit({ [CONFIG_FILE]: cfg });
+      const cfgDigest = digest(cfg);
+      const oldPins = {
+        base, configDigest: cfgDigest, choices: true, workerTransport: 'codex-cli',
+        roles: {
+          'worker-default': pinRoute({ engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null }, cfgDigest),
+          'code-review': pinRoute(revRole === 'code-review'
+            ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: google, credentialEnv: null }
+            : { engine: 'claude', model: 'opus', effort: 'high', provider: anthropic, credentialEnv: null }, cfgDigest),
+          'code-review-checker': pinRoute(revRole === 'code-review-checker'
+            ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: google, credentialEnv: null }
+            : { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null }, cfgDigest),
+        },
+      };
+      assert.throws(() => resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN }), new RegExp(`${revRole} \\(${shortModel}\\): модель другой семьи, выбран Antigravity`));
+      assert.doesNotThrow(() => verify(p.repo, oldPins, OWN, base), `${revRole}=${shortModel}: verifyModelPins`);
+      assert.deepEqual(
+        resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: oldPins }),
+        oldPins,
+        `${revRole}=${shortModel}: resolveWorkerPins`,
+      );
+      const tamperedEffort = {
+        ...oldPins,
+        roles: { ...oldPins.roles, [revRole]: pinRoute({ engine: 'antigravity', model: shortModel, effort: 'low', provider: google, credentialEnv: null }, cfgDigest) },
+      };
+      assert.throws(() => verify(p.repo, tamperedEffort, OWN, base), /fingerprint mismatch/, `${revRole}=${shortModel}: tampered effort`);
+    }
+  });
+
+  // Defect 4: fable-custom-low is accepted consistently across all roles (Antigravity and Codex); exact fable and opus/sonnet/haiku prefixes still reject.
+  await t.test('defect 4: fable-custom-low works consistently across all roles on Antigravity and Codex', () => {
+    const custom = 'fable-custom-low';
+    assert.equal(modelMismatch('scout', { engine: 'antigravity', model: custom }), null);
+    assert.equal(modelMismatch('scout', { engine: 'codex', model: custom }), null);
+    for (const rejected of ['fable', 'opus', 'sonnet', 'haiku', 'opus-custom', 'sonnet-custom', 'haiku-custom']) {
+      assert.ok(modelMismatch('scout', { engine: 'antigravity', model: rejected }), `antigravity rejects ${rejected}`);
+      assert.ok(modelMismatch('scout', { engine: 'codex', model: rejected }), `codex rejects ${rejected}`);
+    }
+    const allAgyRoles = ['worker-default', 'worker-complex', 'code-review', 'code-review-checker', 'scout', 'idea-helper', 'second-voice', 'qa', 'stage-idea', 'stage-design'];
+    const customAgyCfg = { models: { roles: Object.fromEntries(allAgyRoles.map(role => [role, { engine: 'antigravity', model: custom }])) } };
+    p.commit({ [CONFIG_FILE]: customAgyCfg });
+    assert.equal(resolveWorkerRole('worker-default', customAgyCfg, 'agy-cli', { packRoot: OWN }).effort, 'low');
+    assert.equal(resolveWorkerRole('worker-complex', customAgyCfg, 'agy-cli', { packRoot: OWN }).effort, 'low');
+    assert.equal(resolveReviewRoles(customAgyCfg, OWN)['code-review'].effort, 'low');
+    assert.equal(resolveReviewRoles(customAgyCfg, OWN)['code-review-checker'].effort, 'low');
+    const shownAgy = settingsView({ file, packRoot: OWN });
+    for (const role of allAgyRoles) {
+      assert.equal(shownAgy.roles[role]['claude-code'].error, undefined, `settingsView ${role} antigravity`);
+      assert.equal(shownAgy.roles[role]['claude-code'].effort.resolved, 'low', `settingsView ${role} effort`);
+    }
+    for (const role of ['scout', 'idea-helper', 'second-voice', 'qa', 'stage-idea', 'stage-design']) {
+      assert.equal(agentRoute({ role, host: 'claude-code', file }).effort, 'low', `agentRoute ${role} antigravity`);
+    }
+    const customCodexCfg = { models: { roles: { 'worker-default': { engine: 'codex', model: custom }, scout: { engine: 'codex', model: custom }, 'stage-idea': { engine: 'codex', model: custom } } } };
+    p.commit({ [CONFIG_FILE]: customCodexCfg });
+    const shownCodex = settingsView({ file, packRoot: OWN });
+    for (const role of ['worker-default', 'scout', 'stage-idea']) {
+      assert.equal(shownCodex.roles[role].codex.error, undefined, `settingsView ${role} codex`);
+    }
+    assert.equal(agentRoute({ role: 'scout', host: 'codex', file }).model, custom);
+    assert.equal(agentRoute({ role: 'stage-idea', host: 'codex', file }).model, custom);
+  });
 });
 
 test('MONO-1467 p2: short Claude names on Antigravity are rejected identically across all roles', async t => {

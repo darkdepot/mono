@@ -1884,10 +1884,10 @@ function reviewEngine(model) {
 const modelEngine = route => reviewEngine(route.model) ?? route.engine;
 export const modelFamily = (route, _packRoot = runtimePackRoot()) => route ? engineFamily(modelEngine(route)) : null;
 export const modelProvider = (route, _packRoot = runtimePackRoot()) => NATIVE_PROVIDERS[modelEngine(route)];
-export function reviewFamilies(roles, _packRoot) {
+export function reviewFamilies(roles, _packRoot, { allowShortClaude = false } = {}) {
   for (const role of REVIEW_ROUND_ROLES) {
     const { engine, model, provider, credentialEnv } = roles[role];
-    if (engine === 'antigravity' && SHORT_CLAUDE_MODEL.test(model)) {
+    if (!allowShortClaude && engine === 'antigravity' && SHORT_CLAUDE_MODEL.test(model)) {
       throw new Error(redactError(`${role} (${model}): модель другой семьи, выбран Antigravity`));
     }
     // Antigravity runs models of several families and names an unknown one itself.
@@ -1898,23 +1898,24 @@ export function reviewFamilies(roles, _packRoot) {
       `${role}: model ${model} on engine ${engine} requires the native subscription; remove provider`);
   }
 }
-export function validateModels(config, { packRoot, skillsRoot, host, reviewerRole = 'autoreview', useNamedEffort = true } = {}) {
+export function validateModels(config, { packRoot, skillsRoot, host, reviewerRole = 'autoreview', useNamedEffort = true, allowShortClaude = false } = {}) {
   need(['autoreview', 'code-review'].includes(reviewerRole), 'unsupported reviewer pairing role');
   const state = modelState(config, packRoot ?? skillsRoot, host, { useNamedEffort });
-  if (reviewerRole === 'code-review') reviewFamilies(state.roles, packRoot ?? skillsRoot);
+  if (reviewerRole === 'code-review') reviewFamilies(state.roles, packRoot ?? skillsRoot, { allowShortClaude });
   return state.roles;
 }
 // The fingerprint binds the route to the product's main file (`configDigest`, U9), not to the choices overlay.
-export function resolveRole(role, config = {}, { configDigest, pinnedRoute, ...options } = {}) {
+export function resolveRole(role, config = {}, { configDigest, pinnedRoute, useNamedEffort, ...options } = {}) {
   // The hostless Second Voice resolver is the original launch-pin entry point.
   const host = options.host ?? (role === 'second-voice' ? 'claude-code' : 'codex');
-  const validateOptions = { ...options, host, ...(['code-review', 'code-review-checker'].includes(role) ? { reviewerRole: 'code-review' } : {}) };
-  const roles = validateModels(config, validateOptions);
+  const allowShortClaude = Boolean(pinnedRoute?.fingerprint);
+  const validateOptions = { ...options, host, allowShortClaude, ...(['code-review', 'code-review-checker'].includes(role) ? { reviewerRole: 'code-review' } : {}) };
+  const roles = validateModels(config, { ...validateOptions, useNamedEffort: useNamedEffort ?? true });
   need(Object.hasOwn(roles, role), `unknown role ${role}`);
   const route = roles[role];
   const digestValue = configDigest ?? digest(config);
   const resolved = { ...route, fingerprint: digest({ route, configDigest: digestValue }) };
-  if (pinnedRoute?.fingerprint && pinnedRoute.fingerprint !== resolved.fingerprint && route.engine === 'antigravity') {
+  if (useNamedEffort === undefined && pinnedRoute?.fingerprint && pinnedRoute.fingerprint !== resolved.fingerprint && route.engine === 'antigravity') {
     const legacyRoute = validateModels(config, { ...validateOptions, useNamedEffort: false })[role];
     const legacy = { ...legacyRoute, fingerprint: digest({ route: legacyRoute, configDigest: digestValue }) };
     if (legacy.fingerprint === pinnedRoute.fingerprint) return legacy;
@@ -1948,8 +1949,8 @@ export function workerTransportConflict(config, role, { packRoot, transport = co
   return `${policyRole} (${selected.model}): выбранная семья противоречит orchestration.transport=${transport}`;
 }
 
-export function resolveWorkerRole(role, config, transport, { packRoot, skillsRoot, configDigest = digest(config), pinnedRoute } = {}) {
-  const options = { packRoot, skillsRoot, configDigest };
+export function resolveWorkerRole(role, config, transport, { packRoot, skillsRoot, configDigest = digest(config), pinnedRoute, useNamedEffort } = {}) {
+  const options = { packRoot, skillsRoot, configDigest, ...(useNamedEffort === undefined ? {} : { useNamedEffort }) };
   const policyRole = role === 'worker-claude' ? 'worker-default' : role;
   const engine = TRANSPORT_ENGINES[transport];
   const selected = resolveRole(policyRole, config, { ...options, pinnedRoute });
@@ -1998,15 +1999,26 @@ export function layPersonalRoles({ raw, merged }, personalRoles, packRoot) {
 // legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.
 export const REVIEW_ROUND_ROLES = ['code-review', 'code-review-checker'];
 export const wholeConfigRole = role => WORKER_ROLES.includes(role) || REVIEW_ROUND_ROLES.includes(role);
-export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, workerTransport, personalRoles, pinnedRoute, ...options } = {}) {
+export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, workerTransport, personalRoles, pinnedRoute, pinnedRoles, ...options } = {}) {
   const { config, configDigest } = attemptModelConfig(worktree, base, { choices, personalRoles, packRoot: options.packRoot ?? options.skillsRoot });
   need(['worker-default', 'worker-complex', 'worker-claude', 'second-voice'].includes(role), 'unsupported launch role');
   const pinned = [...new Set([role, ...(legacyReviewer ? ['autoreview'] : REVIEW_ROUND_ROLES)])];
-  const routeOptions = { ...options, configDigest };
-  return { base, configDigest, ...(choices ? { choices: true } : {}), ...(workerTransport ? { workerTransport } : {}), ...(personalRoles ? { personalRoles } : {}),
-    roles: Object.fromEntries(pinned.map(name => [name, workerTransport && name === role
-      ? resolveWorkerRole(name, config, workerTransport, { ...routeOptions, pinnedRoute })
-      : resolveRole(name, config, name === role ? { ...routeOptions, pinnedRoute } : routeOptions)])) };
+  const pinFor = name => pinnedRoles?.[name] ?? (name === role ? pinnedRoute : undefined);
+  const resolveAll = useNamedEffort => Object.fromEntries(pinned.map(name => {
+    const pin = pinFor(name);
+    const routeOptions = { ...options, configDigest, useNamedEffort, ...(pin ? { pinnedRoute: pin } : {}) };
+    return [name, workerTransport && name === role
+      ? resolveWorkerRole(name, config, workerTransport, routeOptions)
+      : resolveRole(name, config, routeOptions)];
+  }));
+  let roles = resolveAll(true);
+  const checkedPins = pinned.map(name => [name, pinFor(name)]).filter(([, pin]) => pin?.fingerprint);
+  const matches = candidate => checkedPins.every(([name, pin]) => candidate[name]?.fingerprint === pin.fingerprint);
+  if (checkedPins.length && !matches(roles) && Object.values(roles).some(route => route.engine === 'antigravity')) {
+    const legacy = resolveAll(false);
+    if (matches(legacy)) roles = legacy;
+  }
+  return { base, configDigest, ...(choices ? { choices: true } : {}), ...(workerTransport ? { workerTransport } : {}), ...(personalRoles ? { personalRoles } : {}), roles };
 }
 
 const EXPLICIT_SECRET_ENV = new Set([

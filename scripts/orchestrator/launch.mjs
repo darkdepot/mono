@@ -195,7 +195,7 @@ function workerPins(request, { transport, role }, pinnedRoles) {
   const workerTransport = request.modelRoutes ? request.modelRoutes.workerTransport : transport.transport;
   if (workerTransport !== undefined && workerTransport !== transport.transport) throw new Error('dispatch model route transport mismatch');
   const modelRoutes = resolveModelRoutes(request.worktree, request.base, role, {
-    packRoot: request.packRoot, legacyReviewer, choices, workerTransport, personalRoles: personalRoles(request), pinnedRoute: pinnedRoles?.[role],
+    packRoot: request.packRoot, legacyReviewer, choices, workerTransport, personalRoles: personalRoles(request), pinnedRoles,
   });
   const route = modelRoutes.roles[role];
   if (!request.modelRoutes) for (const [name, chosen] of Object.entries(modelRoutes.roles)) {

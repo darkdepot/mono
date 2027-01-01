@@ -378,7 +378,7 @@ export function parseChecker(value, findings, { separateContradictoryMerges = fa
 export function resolveReviewRoles(config = {}, packRoot = runtimePackRoot(), pinned = null) {
   const roles = Object.fromEntries(['code-review', 'code-review-checker'].map(role => [role, pinned ? pinned[role] : resolveRole(role, config, { packRoot })]));
   requireValue(Object.values(roles).every(route => object(route) && object(route.provider)), 'pinned review roles incomplete');
-  reviewFamilies(roles, packRoot);
+  reviewFamilies(roles, packRoot, { allowShortClaude: Boolean(pinned) });
   return roles;
 }
 function gitTopLevel(dir, policy) {
