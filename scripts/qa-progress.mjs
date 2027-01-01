@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, digest, syncDir } from "./runtime.mjs";
 import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
 import { qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
-import { hasShipEvidence } from "./ship-certificate.mjs";
+import { hasShipEvidence, normalizeShipBinding } from "./ship-certificate.mjs";
 import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, transferCertificateRemarks } from "./qa-remarks.mjs";
 import { buildScreenCaptureDigest } from "./qa-screen.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
@@ -100,14 +100,20 @@ function expectationsDigest(expected, { sorted = true } = {}) {
   });
 }
 
+function expectedShipPr(expected, issue, head) {
+  if (!hasShipEvidence(expected)) return null;
+  try { return normalizeShipBinding(expected, { issue, head }).pr; } catch { return null; }
+}
+
 function progressKeyPair({ config, issue, head, scope, expected }) {
   const build = scope === "project" ? [...(expected.build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue))
     : [{ issue, head }];
   const recipe = expected.recipeSource === "file"
     ? publicationDigest(readQaRecipeFile(expected.recipeFile)) : qaRecipeDigest(config);
+  const pr = expectedShipPr(expected, issue, head);
   const common = { pass: `${scope}:${expected.mode ?? "ship"}`, head, project: expected.project ?? null, build, recipe };
   return {
-    key: { ...common, expectations: expectationsDigest(expected, { sorted: true }) },
+    key: { ...common, pr, expectations: expectationsDigest(expected, { sorted: true }) },
     legacyKey: { ...common, expectations: expectationsDigest(expected, { sorted: false }) },
   };
 }

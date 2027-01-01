@@ -13,7 +13,7 @@ pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
 node "$pack/scripts/workbench.mjs" product
 ```
 
-- Дочернему исполнителю, ревьюеру и QA выполнять `workbench.mjs host`, `workbench-install.mjs` и `workbench.mjs product` не нужно — контекст задачи и пути передаёт управляющая сессия.
+- Дочернему исполнителю, ревьюеру и QA выполнять `workbench.mjs host`, `workbench-install.mjs` и `workbench.mjs product` не нужно — их один раз выполняет управляющая сессия и передаёт нужные пути (`root`, `config`, а для QA также объект `workbench` из вывода `product`) в задании.
 - Сохрани `product`, `config`, `root` и `teamKey` из вывода `product` на всю сессию. Смена имени или буквы команды в Linear не требует переустановки Mono.
 - Работай только со встроенным сервером Linear без сторонних дублей: в Claude это префикс `mcp__linear__`, в Antigravity инструменты приходят от сервера `linear` без префикса. Запущенные сессии остаются на привязанном релизе (`MONO_BOUND_PACK_ROOT`) без синхронных блокировок `PreToolUse`.
 - Чат Codex остаётся на версии Mono, из которой запущен, чат Antigravity работает по `packRoots.antigravity`; `~/.claude` им не нужен. Значение `--host`: `claude-code`, `codex` или `antigravity`. Помощник этапа, `before`/`after` и помощник QA бывают только в чате Claude.
@@ -94,7 +94,7 @@ QA на Claude, GPT и Antigravity идёт отдельной видимой с
 3. **Запуск**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target`, `model`, `effort`). Свою копию продукта QA создаст через `qa.mjs copy`. В `task`:
    - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;
    - прочитать целиком `<корень>/skills/qa/SKILL.md` и этот раздел, скрипты запускать только из `<корень>` (для Antigravity `packRoots.antigravity` из `workbench-install.mjs`);
-   - `root`, `config`, ссылка на задачу, `issueId`, `projectId`, `head`, `base`, `pr`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, список перепроверки (если идёт), для `mobile` id заявки `sim-seats.mjs hold`, тестовый адрес/аккаунт/пространство и строка «Никаких тестовых записей на боевом»;
+   - `root`, `config`, объект `workbench` (из вывода `workbench.mjs product` управляющей сессии), ссылка на задачу, `issueId`, `projectId`, `head`, `base`, `pr`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, утверждённый путь макетов (`~/.mono/design/<slug>/approved/...`, если есть), список перепроверки (если идёт), для `mobile` id заявки `sim-seats.mjs hold`, тестовый адрес/аккаунт/пространство и строка «Никаких тестовых записей на боевом»;
    - вернуть вердикт, ссылку на комментарий и результат `confirm-publication`.
 4. **Архив**: после ответа проверь `confirm-publication` и комментарий в Linear, затем вызови `archive_agent` с `stop: true`. Не опубликовано — напиши в ту же сессию через `message_agent`. Перепроверка новой сборки идёт новой сессией.
 
@@ -119,8 +119,8 @@ publication-body --launch-id <launch.id> > <тело.md>
 confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <файл> --attachment-id <id> --downloaded-file <файл>
 ```
 
-1. Назови сессию, войди по началу этого файла, сверь `root`/`config` и прочитай задачу через `RetrieveEntities`.
-2. Подготовь ожидания (`workbench` из `product`, `issue`, `issueId`, `projectId`) и сохрани их.
+1. Назови сессию, сверь переданные управляющей сессией `root`, `config` и объект `workbench` (входные `workbench.mjs host`/`product` повторно не запускай) и прочитай задачу через `RetrieveEntities`.
+2. Подготовь ожидания (подставь переданный `workbench`, `issue`, `issueId`, `projectId`) и сохрани их.
 3. Возьми свои модель и усилие из `agent-launch.mjs recorded` и открой проход (для Antigravity без транскрипта передавай `--family antigravity`; для `no-behavior` — `--video-omission-reason`). При отказе по модели/усилию рецепт не запускай и верни отказ.
 4. Проведи рецепт по [qa-recipes.md](qa-recipes.md), переведи видео: `qa.mjs video --from <запись> --to <launch.mainVideo>`.
 5. Сохрани отчёт, закрой проход (`action: closed`), выведи `publication-body` в файл, опубликуй комментарий и видео в задаче Linear, прочитай обратно, скачай видео и подтверди (для `no-behavior` без `progress` и вложения).

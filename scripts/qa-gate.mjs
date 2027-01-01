@@ -49,8 +49,16 @@ export function stricterRisk(...values) {
 export function recordedRisk(root, issue) {
   let entry, pins;
   try { entry = read(path.join(root, 'workers.json'))[issue]; } catch { /* the launch pins may still answer */ }
-  try { pins = read(entry?.pins?.file ?? lastPinsFile(root, issue)); } catch { /* an entry marked risky still waits */ }
+  try { pins = read(recordedPinsFile(root, issue, entry)); } catch { /* an entry marked risky still waits */ }
   return { risk: stricterRisk(entry?.risk, pins?.risk), release: pins?.release === true, modelRoutes: entry?.modelRoutes ?? pins?.modelRoutes ?? null };
+}
+function recordedPinsFile(root, issue, entry) {
+  if (typeof entry?.pins?.file === 'string' && entry.pins.file.trim()) return entry.pins.file;
+  if (Number.isSafeInteger(entry?.attempt) && entry.attempt > 0) {
+    const attemptPins = path.join(root, 'dispatch', `${issue}-a${entry.attempt}`, 'pins.json');
+    if (fs.existsSync(attemptPins)) return attemptPins;
+  }
+  return lastPinsFile(root, issue);
 }
 function taskTesterMode(root, issue, { risk, release } = {}) {
   const requested = parseRisk(risk);
@@ -63,7 +71,7 @@ function lastPinsFile(root, issue) {
   const attempts = fs.readdirSync(path.join(root, 'dispatch')).filter(name => name.startsWith(`${issue}-a`))
     .map(name => Number(name.slice(issue.length + 2)))
     // A dispatch that failed while being prepared leaves a folder without pins.
-    .filter(attempt => fs.existsSync(path.join(root, 'dispatch', `${issue}-a${attempt}`, 'pins.json')));
+    .filter(attempt => Number.isSafeInteger(attempt) && attempt > 0 && fs.existsSync(path.join(root, 'dispatch', `${issue}-a${attempt}`, 'pins.json')));
   return path.join(root, 'dispatch', `${issue}-a${Math.max(...attempts)}`, 'pins.json');
 }
 // How the tester stands before merge for this product and attempt: `gate` (recipe, switch on, risky and not a release),

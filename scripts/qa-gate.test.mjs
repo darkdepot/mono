@@ -2903,3 +2903,81 @@ test('MONO-1480 R1-7: settlePass closes with earlyStart:false when expected alre
   const settled = settlePass({ ...noShip, config: serialConfig, now: at(5) });
   assert.equal(settled.action, 'closed', JSON.stringify(settled));
 });
+
+test('MONO-1480 R2-1: re-saving screen-items without --design keeps existing design binding on the same SHA', t => {
+  const f = fixture(t);
+  const root = fs.realpathSync(f.root);
+  const env = { ...process.env, MONO_HOST: 'cli' };
+  const qaScript = path.resolve('scripts/orchestrator/qa.mjs');
+  const runQa = (...args) => spawnSync(process.execPath, [qaScript, ...args], { encoding: 'utf8', env });
+  const reportUrl = `https://linear.app/darkdepot/issue/${f.issue}/slug#comment-r2-1`;
+  const proof = path.join(root, 'proof-r2.png');
+  fs.writeFileSync(proof, 'png');
+  const head = '4'.repeat(40);
+  const design = screenDesignFixture(path.join(root, 'approved-r2'), f.issue, { legacy: true });
+  const img1 = '01-settings-default.png';
+
+  const firstItems = path.join(root, 'r2-items-1.json');
+  fs.writeFileSync(firstItems, JSON.stringify({
+    files: [img1],
+    items: [{ id: 'D1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'light', expectation: 'Matches mockup', image: img1 }],
+  }));
+  assert.equal(runQa('screen-items', '--root', root, '--issue', f.issue, '--head', head, '--items', firstItems, '--design', design.manifest).status, 0);
+
+  // Re-save screen-items on the same SHA without --design.
+  const secondItems = path.join(root, 'r2-items-2.json');
+  fs.writeFileSync(secondItems, JSON.stringify({
+    items: [{ id: 'D1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'light', expectation: 'Updated wording', image: img1 }],
+  }));
+  const resaved = runQa('screen-items', '--root', root, '--issue', f.issue, '--head', head, '--items', secondItems);
+  assert.equal(resaved.status, 0, resaved.stderr);
+
+  const findingsFile = path.join(root, 'r2-findings.json');
+  fs.writeFileSync(findingsFile, JSON.stringify({ items: [{ id: 'D1', outcome: 'passed', evidence: [proof] }] }));
+  const checked = runQa('screen-check', '--root', root, '--issue', f.issue, '--head', head, '--findings', findingsFile, '--report', reportUrl);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(checked.stdout).outcome, 'continue');
+});
+
+test('MONO-1480 R2-3: started QA pass stays bound to its original PR when expected is republished for another PR', t => {
+  const f = passGate(t);
+  delete f.expected.shipCertificate;
+  f.expected.pr = 99;
+  f.save();
+  const started = startPass({ ...f.base, config: f.config, now: at(0) });
+  assert.equal(started.pass, 1);
+
+  // Republish expected with a different PR number on the same head.
+  f.expected.pr = 1;
+  f.save();
+  f.cert.pass = 1; f.cert.gateEligible = true; f.save();
+  const serialConfig = { ...f.config, qa: { ...f.config.qa, earlyStart: false } };
+  const { shipCertificate: _omitted, ...noShip } = f.base;
+  const settled = settlePass({ ...noShip, config: serialConfig, now: at(5) });
+  assert.equal(settled.action, 'waiting', JSON.stringify(settled));
+  assert.match(settled.reason, /pass key changed/i);
+
+  // Starting a pass for PR #1 starts a fresh pass rather than continuing pass 1 of PR #99.
+  const next = startPass({ ...f.base, config: f.config, now: at(6) });
+  assert.equal(next.pass, 2);
+});
+
+test('MONO-1480 R2-4: incomplete workers.json entry with empty or missing pins.file still reads attempt pins.json', t => {
+  const f = fixture(t);
+  const pinsFile = path.join(f.root, 'dispatch', `${f.issue}-a1`, 'pins.json');
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  fs.writeFileSync(pinsFile, JSON.stringify({ risk: 'risky', release: false }));
+  const mode = () => testerMode(f.config, { root: f.root, issue: f.issue });
+
+  // Empty pins.file string in workers.json.
+  f.setRisk(f.issue, null, { attempt: 1, pins: { file: '' } });
+  assert.equal(mode(), 'gate');
+
+  // Whitespace-only pins.file without attempt number.
+  f.setRisk(f.issue, null, { pins: { file: '   ' } });
+  assert.equal(mode(), 'gate');
+
+  // Missing pins.file with attempt number pointing to a1.
+  f.setRisk(f.issue, null, { attempt: 1, pins: {} });
+  assert.equal(mode(), 'gate');
+});

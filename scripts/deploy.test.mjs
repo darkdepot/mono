@@ -6700,3 +6700,35 @@ test('MONO-1480 R1-2 & R1-3: elevated risk persists across blocked merge retries
   assert.equal(outCorrupt.state, 'closed');
   assert.equal(outCorrupt.qa.state, 'passed');
 });
+
+test('MONO-1480 R2-2: first risky merge refusal remembers risk for this PR and SHA without creating a run file', async t => {
+  const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const f = fixture(t); enableQa(f);
+
+  // 1. First merge with risk:'risky' is blocked by QA and leaves no run file (MONO-520).
+  const first = await f.call('merge', { risk: 'risky' });
+  assert.equal(first.state, 'blocked');
+  assert.equal(first.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+  assert.equal(f.read().merged, false);
+
+  // 2. Retry without risk still blocks and does not merge.
+  const retryNoRisk = await f.call('merge');
+  assert.equal(retryNoRisk.state, 'blocked');
+  assert.equal(retryNoRisk.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+  assert.equal(f.read().merged, false);
+
+  // 3. Retry with lower risk:'tiny' still blocks and does not downgrade saved risk.
+  const retryTiny = await f.call('merge', { risk: 'tiny' });
+  assert.equal(retryTiny.state, 'blocked');
+  assert.equal(retryTiny.qa, 'waiting');
+  assert.deepEqual(runFiles(f), []);
+  assert.equal(f.read().merged, false);
+
+  // 4. Separate PR with truly unknown risk keeps existing no-risk behavior.
+  const fresh = fixture(t); enableQa(fresh);
+  const freshRes = await fresh.call('merge');
+  assert.equal(freshRes.state, 'merged');
+  assert.equal(freshRes.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
+});

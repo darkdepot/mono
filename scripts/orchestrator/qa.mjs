@@ -161,14 +161,7 @@ export function recordDirectScreenItems({ root, issue, head, items, design: desi
   const resolvedRoot = path.resolve(root);
   const raw = readJson(items);
   const list = validDirectScreenItems(Array.isArray(raw) ? raw : raw?.items);
-  let files = raw?.files;
   const resolvedDesign = designPath ? path.resolve(designPath) : null;
-  const design = resolvedDesign ? readScreenDesign(resolvedDesign, issue) : null;
-  if (design) {
-    files = selectedScreenFiles(design, files, { explicit: true });
-    if (list.some(item => item.image !== undefined && !files.includes(item.image)))
-      throw new Error('screen check: item image must name a selected PNG');
-  } else if (files !== undefined) throw new Error('screen check: selected files need --design');
   const recheck = Array.isArray(raw?.recheck) ? raw.recheck : [];
   const ids = new Map(list.map(item => [item.id, item]));
   if (!recheck.every(id => ids.has(id))) throw new Error('screen check: recheck must name items of the list');
@@ -176,9 +169,25 @@ export function recordDirectScreenItems({ root, issue, head, items, design: desi
   if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`screen check: symlink in path: ${file}`);
   return withTaskMutex(resolvedRoot, issue, () => {
     if (fs.existsSync(path.join(dir, `${head}.json`))) throw new Error('screen check: this head already has a result; its list is fixed');
+    const prior = fs.existsSync(file) ? readJson(file) : null;
+    let design = null;
+    let savedDesign = null;
+    if (resolvedDesign) {
+      design = readScreenDesign(resolvedDesign, issue);
+      savedDesign = { manifest: resolvedDesign, recordId: design.recordId, images: design.images };
+    } else if (prior?.design) {
+      design = resolveSavedScreenDesign(prior, null, issue);
+      savedDesign = prior.design;
+    }
+    let files = raw?.files;
+    if (design) {
+      files = selectedScreenFiles(design, files !== undefined ? files : prior?.files, { explicit: true });
+      if (list.some(item => item.image !== undefined && !files.includes(item.image)))
+        throw new Error('screen check: item image must name a selected PNG');
+    } else if (files !== undefined) throw new Error('screen check: selected files need --design');
     atomicJson(file, {
       head, issue, items: list, ...(files ? { files } : {}),
-      ...(design ? { design: { manifest: resolvedDesign, recordId: design.recordId, images: design.images } } : {}),
+      ...(savedDesign ? { design: savedDesign } : {}),
       digest: directItemsDigest(list, files),
       recheck: [...new Set(recheck)], savedAt: new Date().toISOString(),
     });
