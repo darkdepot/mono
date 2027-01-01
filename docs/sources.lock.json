@@ -92,10 +92,10 @@
       }
     },
     "docs/stages/discovery.md": {
-      "version": "0.72.0",
+      "version": "0.111.0",
       "sources": {
-        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
-        "skills/discovery/SKILL.md": "f27102ff36d1ccba1bdf1d946dd0d75634c27bdfbf67a91a9ca842770dabf84c"
+        "references/lifecycle.md": "d5ffc2bac49a69889122dbae6bba76529e7102c0280a5b7ea6ca7b5952aadfa1",
+        "skills/discovery/SKILL.md": "8676c96a8ed0a5c8326427c881cef6c41f6648252e01373ffd9391a130881874"
       }
     },
     "docs/stages/handoff.md": {
