@@ -22,11 +22,11 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Прямой старт
 
-Начинай код сразу после проверки пака и `gate.mjs start`.
+Начинай код сразу после сверки задачи в Linear и проверки идентичности пака (если задана).
 
 ## Песочница и сеть
 
-Сеть включена; на запись открыты рабочая копия, каталог Git и `<root>/reports` (скопируй абсолютными путями в `capsule.writable_roots`). Временные сборки и копии складывай только в `$TMPDIR`, не напрямую в `/tmp`; доказательства туда не клади. До подготовки первого круга ревью не делай `push` и PR. После проверки секретов и коммита открой или обнови черновик через `scripts/ship-pr.mjs open|push`, затем отправь первый запрос круга. Коммиты и PR идут от имени владельца (автор из его настроек git), без подписей и соавторства агентов. При отказе записи в `<root>/reports` пиши тот же незакоммиченный JSON в `<worktree>/.orchestrator/`.
+Сеть включена; на запись открыты рабочая копия и каталог Git. Временные сборки и копии складывай только в `$TMPDIR`, не напрямую в `/tmp`; доказательства туда не клади. После проверки секретов и коммита открой черновой PR по `templates/pr-body.md` (`prose-check.mjs --kind pr`, затем `gh pr create --draft --body-file`). Коммиты и PR идут от имени владельца (автор из его настроек git), без подписей и соавторства агентов.
 
 ## Проба PR в Claude
 
@@ -40,24 +40,21 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Записи в Linear
 
-`In Progress` и `dueDate` при запуске ставит оркестратор; дальше исполнитель единственный пишет свою задачу в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`): статус подтверждай узким `RetrieveEntities` (`selectByType: {"Issue":{"status":true,"updatedAt":true}}`), комментарий по возвращённому `id` (или узкому окну), иначе `write-unconfirmed`. Оркестратор пишет старые старты, «Изменение задачи», «Живой прогон: …» и подтверждения QA. Сразу после старта сделай одно чтение Linear (сбой -> `blocked`); существующие записи проверяй только при возобновлении/повторе, не перед первой записью. Комментарий реализации бери из `delivery-state.mjs comment --report <файл>`, при парковке оставь комментарий. Машинный блок в `>>> **Для агента**` внизу; маркеры читай из последнего комментария с маркером.
+В прямой видимой сессии статус и записи задачи в Linear ведёт управляющая сессия; исполнитель в Linear ничего не пишет и возвращает итог сообщением. При самостоятельной работе без управляющей сессии исполнитель пишет свою задачу в Linear MCP (`PostComment`/`EditComment`/`UpdateIssue`) и читает обратно (`RetrieveEntities`, `selectByType: {"Issue":{"status":true,"updatedAt":true}}`), иначе `write-unconfirmed`. Оркестратор пишет старты, «Изменение задачи», «Живой прогон: …» и подтверждения QA. Машинный блок в `>>> **Для агента**` внизу; маркеры читай из последнего комментария с маркером.
 
 ## Отчёты доставки и капсула
 
-На попытку пишется один отчёт в `reports/<ISSUE-KEY>-mono-deliver.json` (запасной `<worktree>/.orchestrator/<ISSUE-KEY>-mono-deliver.json`; одинаковые копии в обоих местах принимаются как одна, разные отклоняются) через `delivery-state.mjs publish`. По фазам (`code` -> `preflight` -> `ship`) он пополняется с растущим `sequence` (>= 1), `kind: "phase"`, `head` (40 hex), `phase_result` и `capsule` (`phase`, `head`, `decisions: []`, непустые абсолютные `writable_roots`). При обновлении `publish` сам переносит прежние поля (`summary`, `criteria`, `not_built`, `not_verified`, `changed_files`, `tests`, `verification_items`, `branch`, `capsule`), так что на `preflight`/`ship` передавай только изменившиеся поля. Для `code` ставь `phase_result` (`implemented-needs-preflight`|`blocked`|`scope-drift-needs-handoff`|`needs-human`|`in-progress`), для `preflight`: `ready`, `drift-candidate`, `blocked` или `needs-human`, для зелёного `ship`: `status: "green"`, `phase_result: "green"` и `prReport` от `ship-pr.mjs ready` (или `gate.mjs ship`). `linear_mutations_pending` и `capsule.open_queue` всегда `[]`, старые поля `review_dispositions`, `behaviour_matrices`, `checkpoint`, `progress_claim` устарели и игнорируются с предупреждением. При возобновлении сохраняй сделанное и чужие правки без `git reset` и повтора записей; по «Изменению задачи» поправь и запроси круг. Принятый дрейф синхронизируй до `ready`, задачу переводи в `In Review` после `ready`.
-
-`evidenceRoot` (`~/.mono/evidence/<product>/`) вне прав записи исполнителя: коллектор запускает `collect:true`, исполнитель `collect:false`. При коде 2 запиши `{"issue","attempt","request":<publishRequest>}` в `reports/<ISSUE-KEY>-round-a<N>.json` (`preflight-collect:<head>:<n>`) и один раз запусти на переднем плане `delivery-state.mjs wait-round --request <файл>` (так же одиночно `ship-pr.mjs ready`: Codex с пустым stdin и 30m, Claude чистым Bash, agy ждёт уведомления; таймаут `evidenceLimitSec+waitSec` или смерть коллектора >60 с). В видимой сессии Workbench `wait-round` идёт в фоне по разделу задания «Видимая сессия». Затем подтверди `collect:false`. Прогоняй проверку сам, если нет `hostVerification`/`ciVerification` (при одном `ciVerification` передавай `workerVerification` только после отказа по `fallback`).
+В прямой видимой сессии исполнитель передаёт итог сообщением управляющей сессии (ссылка на черновой PR, полный `HEAD`, таблица критериев, решения и непроверенное); фоновый коллектор, `delivery-state.mjs` и `wait-round` удалены (MONO-1484, MONO-1485). При возобновлении сохраняй сделанное и чужие правки без `git reset` и повтора записей; по замечаниям ревью или QA правь в той же ветке. Принятый дрейф синхронизируй до вывода PR из черновика (`ship-pr.mjs ready` возвращает `prReport` и `status: "green"`). Старые файлы `reports/<ISSUE-KEY>-mono-deliver.json` остаются на диске только для чтения.
 
 ## Доказательства на выходе из реализации
 
-Любой выход из реализации включает `criteria`, `summary` (2–3 строки про продукт), `not_built`, `not_verified`, `phase_result`. После допуска `capture-criteria` замораживает «Готово, когда:» в `<root>/reports/<KEY>-criteria-a<N>.json` (автономно в незакоммиченный `.orchestrator/`, порядок и текст неизменны). Для каждого пункта: `done` (boolean), `outcome` (`confirmed`|`unverified`|`broken`), `proof`, `result`, `head` (40 hex), `worktree_fingerprint` (64 hex от `node <pack-root>/scripts/worktree-fingerprint.mjs --worktree <worktree> --delivery-root <delivery-root>`). Для `confirmed` обязательны `done: true` и `item.head === report.head`.
+Любой выход из реализации включает `criteria` по пунктам «Готово, когда:» из задачи Linear, `summary` (2–3 строки про продукт), `not_built`, `not_verified` и статус проверки. Для каждого пункта указывай: `done` (boolean), `outcome` (`confirmed`|`unverified`|`broken`), `proof`, `result`, `head` (40 hex) и при необходимости `worktree_fingerprint` (64 hex от `node <pack-root>/scripts/worktree-fingerprint.mjs --worktree <worktree>`). Для `confirmed` обязательны `done: true` и `item.head === report.head`.
 
 - `not_built: [{what, reason}]`.
 - `not_verified: [{what, why, risk}]`: для каждого `unverified` поле `what` дословно равно `criterion`. Реализовано без проверки: `done: true`, не закончено: `done: false`; `broken` никогда не `unverified`. Экран без браузера: «экран в браузере не проверен»; при `screenCheck` в `why` пиши «сверка экранов на хосте» (подтверждается только отчётом хоста на том же `head`).
 - Текстовая мелочь без смены поведения: 3 строки `summary` с дословным «поведение не меняется», причиной и границей проверки.
 - `environment_problems`: однострочные непустые `{what, impact, workaround}` (выводятся как «Среда: что случилось; чем мешало; как обошли»; битые записи предупреждают и не меняют вердикт).
-- `implemented-needs-preflight`: все `done: true` и нет `broken`; иначе `blocked`.
-- Пустой `criteria` допустим только при отказе до захвата критериев (`pre_capture_stop`): `pre_capture_stop` содержит `kind`, `command`, `exit`, `reason`. Для `capture-refused` добавь абсолютный `issue_file` и ставь `blocked`, для `start-refused` добавь `verdict` и ставь `blocked` или `needs-human` (`exit: 0` и `verdict: "pass"` отказом не считаются). Критерии не выдумывай.
+- Критерии не выдумывай; при поломке или невыполненном критерии возвращай честный `blocked` с причиной.
 
 ## Отчёт исполнителя
 

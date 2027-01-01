@@ -54,7 +54,7 @@ node scripts/orchestrator/landing-guard.mjs corrective --issue ISSUE_KEY --red-s
 
 ## Установка
 
-`landing.install: "wave-drain"` пишет слияние попыток в `landing/pending-install.json`. Волновой сбор сейчас не используется: релизы ставятся по [обновлению плагинов](install.md#plugin-updates). Команды `scripts/orchestrator/landing-drain.mjs` (`--root`, `--config`, `--json`; при `per-merge` код 0 без действий):
+`landing.install: "wave-drain"` оставлен для совместимости конфига: автозаписи слияний из `deploy.mjs` в `landing/pending-install.json` больше нет, а релизы ставятся по [обновлению плагинов](install.md#plugin-updates). Ручные команды старого волнового пути `scripts/orchestrator/landing-drain.mjs` (`--root`, `--config`, `--json`; при `per-merge` код 0 без действий):
 - `record --issue KEY --attempt N --pr P [--repo OWNER/NAME]`: фиксирует зелёный Ship и мердж (`LANDED` в `ledger.md`).
 - `status`: `0`, если нет активных попыток, иначе `2`.
 - `verify --install-sha T [--worktree MAIN_CHECKOUT]`: требует `halt: true` в `control.json`, проверяет вершину `T`, предков и зелёную проверку, сохраняет `landing/batch-<T>.json`.

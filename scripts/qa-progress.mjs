@@ -443,7 +443,7 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
   if (missing.length) return { action: "waiting", reason: `report of pass ${progress.pass} has no result for ${missing.join(", ")}` };
   // The certificate passes the validator the gate uses, on the gate's inputs, before anything is written: an invalid
   // report is never bound to the closed pass and its remark outcomes never reach remarks.json.
-  let validated, accepted;
+  let validated, accepted, closedPr = expectedShipPr(expected, issue, head);
   try {
     const value = JSON.parse(report);
     if (resumeLaunch) need(value.launchId === resumeLaunch, 'Workbench: отчёт другого запуска QA');
@@ -457,6 +457,7 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
     const callerShip = ship !== undefined ? ship : shipCertificate !== undefined ? { issue, head, certificate: shipCertificate } : null;
     const hasShip = hasShipEvidence(callerShip);
     const savedShip = hasShipEvidence(expected);
+    if (hasShip) closedPr = normalizeShipBinding(callerShip, { issue, head }).pr;
     validated = validateQaCertificate(reportBytes === undefined ? reportWithQaCaptures(value, reportFile) : value, { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource }, {
       taskDir: path.join(root, "qa", issue),
       acceptedScreenRemarks: accepted,
@@ -481,7 +482,13 @@ function settleLocked({ root, config, issue, head, scope, ship, shipCertificate,
   const marks = new Map(expected.expectedItems.map(item => [item.id, item]));
   const artboards = [...new Set((cert.items ?? [])
     .map(item => marks.get(item.id)?.artboard).filter(Boolean))].sort();
-  Object.assign(progress, { closedAt: now, closedBy: "certificate", certificate: crypto.createHash("sha256").update(report).digest("hex"), artboards });
+  Object.assign(progress, {
+    closedAt: now,
+    closedBy: "certificate",
+    ...(closedPr != null ? { closedPr } : {}),
+    certificate: crypto.createHash("sha256").update(report).digest("hex"),
+    artboards,
+  });
   atomicJson(file, progress);
   return { action: "closed", pass: progress.pass, artboards, ...(screenDecisions ? { screenDecisions } : {}) };
 }
@@ -495,7 +502,7 @@ export function passClosedAtInstall(root, issue, head, scope, report, cert) {
 // For the gate: an open progress file holds it. A closed one holds only a report that is not the certificate it was
 // closed with (an older report put back over it); the gate passes the very bytes it validates. Unreadable counts as
 // open. No progress file at all (every pass before this task, a tree the host never started one in) changes nothing.
-export function openPassReason(root, issue, head, scope, report) {
+export function openPassReason(root, issue, head, scope, report, { ship, expected } = {}) {
   if (!fs.existsSync(path.join(root, "qa", issue ?? "", head ?? "", `${scope}-progress.json`))
     && !fs.lstatSync(path.join(root, "qa", issue ?? "", head ?? "", `${scope}-progress.json`), { throwIfNoEntry: false })) return null;
   let progress;
@@ -504,7 +511,19 @@ export function openPassReason(root, issue, head, scope, report) {
   if (!progress) return null;
   if (typeof progress.closedAt === "string" && progress.closedAt) {
     if (progress.closedBy === "invalid") return `${scope} pass ${progress.pass} on ${head} was declared invalid; start a new pass`;
-    if (progress.closedBy !== "certificate" || report === undefined) return null;
+    if (progress.closedBy !== "certificate") return null;
+    const closedPr = progress.closedPr ?? progress.key?.pr ?? null;
+    if (closedPr != null) {
+      const incomingPr = ship && hasShipEvidence(ship) ? (() => { try { return normalizeShipBinding(ship, { issue, head }).pr; } catch { return null; } })() : null;
+      if (incomingPr != null && incomingPr !== closedPr) {
+        return `PR number mismatch: ${scope} pass ${progress.pass} on ${head} was closed for PR #${closedPr}, not PR #${incomingPr}; run a new QA pass for PR #${incomingPr}`;
+      }
+      const savedPr = expected ? expectedShipPr(expected, issue, head) : null;
+      if (savedPr != null && savedPr !== closedPr) {
+        return `PR number mismatch: ${scope} pass ${progress.pass} on ${head} was closed for PR #${closedPr}, not PR #${savedPr}; run a new QA pass for PR #${savedPr}`;
+      }
+    }
+    if (report === undefined) return null;
     return report && crypto.createHash("sha256").update(report).digest("hex") === progress.certificate ? null
       : `${scope}-report.json on ${head} is not the certificate pass ${progress.pass} was closed with`;
   }

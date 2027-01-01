@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "./test-fixtures/shard.mjs";
 import { fixtureGitEnv } from "./fixtures/workbench.mjs";
-import { checkStandaloneWorktree, isRepoWorktree } from "./orchestrator/command-state.mjs";
+import { checkStandaloneWorktree, isRepoWorktree } from "./legacy-workers.mjs";
 
 test("MONO-862 isRepoWorktree distinguishes own linked worktrees from foreign repos, plain dirs, symlinks and forged gitfiles", t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-iswt-")));

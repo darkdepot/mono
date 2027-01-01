@@ -2713,7 +2713,7 @@ test('MONO-485 approval readers keep their records next to the consent lines',as
  assert.equal(latestApproval([prd],'mono-prd: approved',['project','document','updatedAt','by'],['next','design']).fields.document,d);
  const start={id:'c-start',createdAt:date,body:'```text\nmono-package: start project='+p+' record=r sha256='+'b'.repeat(64)+' issues=T1:MON-1 by=owner\napproval_status=approved\n```\n\nВладелец: ответил «'+forwardWords+'»\nСогласие наперёд: c-design'};
  assert.equal(latestApproval([start],'mono-package: start',['project','record','sha256','issues','by'],['research']).fields.by,'owner');
- const {ideaDispatchFixture}=await import('./fixtures/idea-dispatch.mjs'),{dispatchIdea}=await import('./orchestrator/command-state.mjs');
+ const {ideaDispatchFixture,dispatchIdea}=await import('./fixtures/idea-dispatch.mjs');
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-forward-dispatch-'));
  try{
   ideaDispatchFixture(dir,'MONO-999',input=>{input.body='approval_status=approved\nApproved package and start; current project Delivery.\nВладелец: ответил «'+forwardWords+'»\nСогласие наперёд: c-design';});
@@ -2857,7 +2857,7 @@ for(const [label,options,reason] of [
 // The delivery start under a forward consent reads both forms (mono:check delivery, the dispatch reader).
 test('MONO-568 approval readers accept every old/new combination of consent and start',async()=>{
  const {latestApproval}=await import('./idea-gate.mjs'),p='00000000-0000-4000-8000-000000000001';
- const {ideaDispatchFixture}=await import('./fixtures/idea-dispatch.mjs'),{dispatchIdea}=await import('./orchestrator/command-state.mjs');
+ const {ideaDispatchFixture,dispatchIdea}=await import('./fixtures/idea-dispatch.mjs');
  const config=JSON.parse(fs.readFileSync(new URL('./fixtures/idea-gate/project/config.json',import.meta.url)));
  for(const owner of [forwardDecision,'Владелец: ответил «'+forwardWords+'»','Решение владельца: старт работ по согласию наперёд.']){
   const start={id:'c-start',createdAt:date,body:'```text\nmono-package: start project='+p+' record=r sha256='+'b'.repeat(64)+' issues=T1:MON-1 by=owner\napproval_status=approved\n```\n\n'+owner+'\nСогласие наперёд: c-design'};

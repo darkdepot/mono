@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { askMergedHeads, summaryLine, sweep } from "./cleanup-sweep.mjs";
 import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
-import { retireFiles } from "./orchestrator/command-state.mjs";
+import { retireFiles } from "./legacy-workers.mjs";
 import { activateRelease, computeManifestDigest, RELEASE_MANIFEST_FILE, RELEASE_STORE_SCHEMA } from "./pack-releases.mjs";
 
 const SWEEP = path.resolve("scripts/cleanup-sweep.mjs");

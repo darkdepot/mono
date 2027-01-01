@@ -1312,8 +1312,8 @@ function validateIssueOwnerFixtures() {
     if (result.status !== 1 || !result.stderr.includes(text)) fail(`issue owner ${label}: expected exit 1 with "${text}", got ${result.status} ${result.stdout}${result.stderr}`);
   };
   const before = failures.length;
-  // MONO-567: both readers name the same decision line prefix.
-  for (const file of ["scripts/resolve-issue-context.mjs", "scripts/orchestrator/command-state.mjs"]) assertIncludes(file, "Решение владельца:");
+  // MONO-567: owner decision line prefix.
+  assertIncludes("scripts/resolve-issue-context.mjs", "Решение владельца:");
   try {
     const noLane = writeJson("no-lane", { schemaVersion: 1 });
     const pinned = writeJson("pinned", { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: owner } });
@@ -3786,7 +3786,7 @@ function checkModelPolicy(base) {
 async function validateModelPolicyFixtures() {
   const scratch = fs.mkdtempSync(path.join(fixtureScratchParent(), "mono-model-policy-"));
   try {
-    for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
+    for (const name of ["skills", "agents", "references", "templates", "scripts", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
       fs.cpSync(path.join(root, name), path.join(scratch, name), { recursive: true });
     }
     fs.mkdirSync(path.join(scratch, '.agents'), { recursive: true });
@@ -4154,45 +4154,6 @@ const STRING_PINS = [
   ["skills/orchestrator/references/delivery.md", "close-polish"],
   ["skills/orchestrator/references/delivery.md", "мобильный выпуск решает владелец"],
   ["skills/implementation/references/start.md", "node <корень>/scripts/idea-gate.mjs check --mode approved --snapshot <dir> --config <path>"],
-  // MONO-95: render placeholders replace angle-substitution prose.
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{approval}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{attempt}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{base}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{branch}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{round_request}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{wait_round}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{context_seam}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{delivery_skill}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{evidence_root}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{fallback}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{fingerprint}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{gate_request}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{identity_command}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{issue_body}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{issue_only_config}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{issue}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{label}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{mailbox}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{marker}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{moves}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{owner_approval}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{pack_version}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{pins_digest}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{pins_file}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{prd}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{product}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{profile}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{project_brief}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{runtime_scripts}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{pack_root}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{snapshot_note}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{source_commit}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{spec}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{surface_revision}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{title}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{transport}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{worktree}}"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","{{writable_roots}}"],
 
   ["skills/ship/SKILL.md","templates/ship-status-ux.md"],
   ["skills/ship/templates/ship-output.md","Статус ревью:"],
@@ -4214,7 +4175,6 @@ const STRING_PINS = [
   ["skills/review/templates/check-output.md","Что разблокирует:"],
   ["skills/review/templates/check-output.md","Нарушение контракта:"],
   ["skills/review/templates/check-output.md","Как починить:"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md",".orchestrator/"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Что решаем:"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Почему сейчас:"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Что уже доказано:"],
@@ -4238,9 +4198,6 @@ const STRING_PINS = [
   ["skills/review/SKILL.md","references/repair-machine.md"],
   ["skills/review/SKILL.md","| `artifact` |"],
   ["skills/review/SKILL.md","| `repair` |"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","packVersion"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","sourceCommit"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","surfaceRevision"],
   ["skills/orchestrator/templates/orchestrator-report.md","packVersion"],
   ["skills/orchestrator/templates/orchestrator-report.md","sourceCommit"],
   ["skills/orchestrator/templates/orchestrator-report.md","surfaceRevision"],
@@ -4276,14 +4233,6 @@ const STRING_PINS = [
   ["skills/implementation/SKILL.md","lifecycle_state_entity=issue"],
   ["references/worker-contract.md","approval_status=approved-fresh"],
   ["references/issue-only-lane.md","Approval: superseded"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","PRD:"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Tech Spec:"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Issue-only marker:"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Verified label:"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Scope fingerprint:"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Issue-only config:"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Owner approval:"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Context seam:"],
   ["skills/issue/SKILL.md","scripts/resolve-issue-context.mjs"],
   ["skills/issue/SKILL.md","--emit-fingerprint"],
   ["skills/issue/references/decisions.md","--issue <issue-body> --emit-fingerprint"],
@@ -4328,7 +4277,6 @@ const STRING_PINS = [
   ["HANDBOOK.md","test-account"],
   ["HANDBOOK.md","owner-session"],
   ["references/worker-contract.md","pass | deferred | not-run"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","skills/orchestrator/references/dispatch.md"],
   ["skills/implementation/SKILL.md","references/worker-contract.md"],
   ["references/worker-contract.md","node '<pack-root>/scripts/verify-pack-state.mjs' identity"],
   ["references/worker-contract.md","--pack-root '<pack-root>'"],
@@ -4347,7 +4295,6 @@ const STRING_PINS = [
   ["skills/orchestrator/templates/orchestrator-brief.md","Следующий контакт:"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Техника (можно не читать):"],
   ["skills/handoff/references/record.md","references/artifact-intake.md"],
-  ["skills/implementation/SKILL.md","implemented-needs-preflight"],
   ["skills/implementation/SKILL.md","scope-drift-needs-handoff"],
   ["skills/delivery/SKILL.md","mono:ship"],
   ["skills/ship/SKILL.md","ship-pr.mjs ready"],
@@ -4494,13 +4441,6 @@ const REQUIRED_HEADINGS = [
   ["templates/project-update.md","Апдейт состояния"],
   ["templates/project-update.md","Примеры"],
   ["templates/project-update.md","Приёмочный набор"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Задание"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Договор цели"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Среда запуска"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Снимок контекста"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Договор AFK"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Почтовый ящик"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Права и восстановление"],
   ["skills/orchestrator/templates/orchestrator-report.md","Запись журнала (ledger.md)"],
   ["skills/orchestrator/templates/orchestrator-report.md","Реестр исполнителей (workers.json)"],
   ["references/lifecycle.md","Ремонт артефактов"],
@@ -4529,7 +4469,6 @@ const REQUIRED_HEADINGS = [
   ["skills/orchestrator/references/orchestration.md","Бюджет контекста"],
   ["references/contracts/tech-spec.md","TS-015 — Observed backend contracts"],
   ["references/contracts/tech-spec.md","TS-016 — Unreachable backend fallback"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Фаза старта"],
   ["skills/orchestrator/references/orchestration.md","Учёт цены"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Цена волны"],
   ["skills/orchestrator/templates/orchestrator-brief.md","Целостность брифа"],
@@ -4581,7 +4520,6 @@ const REQUIRED_HEADINGS = [
   ["references/lifecycle.md","Выкладка"],
   ["references/install.md","Project Policy"],
   ["references/worker-contract.md","Отчёт исполнителя"],
-  ["skills/orchestrator/templates/orchestrator-dispatch.md","Шаблон задания исполнителю"],
   ["skills/ship/references/ship-feedback-loop.md","Проверки ботов"],
   ["skills/ship/references/ship-feedback-loop.md","Опубликованные ответы"],
   ["skills/ship/references/ship-feedback-loop.md","Зелёный выход"],
@@ -4673,8 +4611,8 @@ const MACHINE_TOKENS = new Set([
   "requireQaPassed",
   // MONO-422: installer command/flags; installation behavior lives in its CLI fixtures.
   "scripts/pack-install.mjs", "scripts/pack-install.test.mjs", "--tag", "--profile", "--remove-place", "--watcher-config", "--breaking", "--wave",
-  // MONO-881/883/884/888/1085: pack release verification, CI verification pin, unified head judge, and single-read ready checks.
-  "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "scripts/verification-judge.test.mjs", "scripts/ci-verification-collector.test.mjs", "scripts/wait-round-quiet.test.mjs", "judgeHeadVerification", "ci wait start", "ci wait end", "checkReadyChecks", "ship-pr.mjs ready", "Круг ревью: <ready | not run | requested review>", "background_terminal_max_timeout=1800000", "collector-heartbeat.json", "waitRoundTimeoutSec", "<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}", "mono/release-verification", "landing/release-verification/<tree>.json",
+  // MONO-881/883/884/888/1085: pack release verification, CI verification pin, and single-read ready checks.
+  "releaseVerification", "\"releaseVerification\": false", "\"ciVerification\": null", "orchestration.delivery.ciVerification", "scripts/pack-release.mjs", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs", "checkReadyChecks", "ship-pr.mjs ready", "Круг ревью: <ready | not run | requested review>", "<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}", "mono/release-verification", "landing/release-verification/<tree>.json",
   ...Object.values(ISSUE_STEP_INPUTS).flat(),
   ...Object.values(ISSUE_STEP_COMMANDS).flat(),
   ...Object.entries(ISSUE_DECISION_STEPS).flatMap(([lane, names]) => names.map(name => `issue-${lane}:${name}`)),
@@ -4940,7 +4878,6 @@ const MACHINE_TOKENS = new Set([
   "status",
   "surfaceRevision",
   "templates/orchestrator-brief.md",
-  "templates/orchestrator-dispatch.md",
   "templates/orchestrator-report.md",
   "templates/ship-status-ux.md",
   "test-account",
@@ -5058,7 +4995,7 @@ function validateDocumentSkeleton() {
   // Agent rules remain prose/review; verify only changed section step skeletons.
   for (const [file, section, count] of [
     ["skills/implementation/SKILL.md", "Порядок работы", 3],
-    ["skills/delivery/SKILL.md", "Порядок работы", 7],
+    ["skills/delivery/SKILL.md", "Порядок работы", 4],
   ]) {
     const steps = (documentSection(read(file), section) ?? []).flatMap(line => {
       const step = /^(\d+)\. /.exec(line); return step ? [Number(step[1])] : [];
@@ -5066,9 +5003,6 @@ function validateDocumentSkeleton() {
     if (JSON.stringify(steps) !== JSON.stringify(Array.from({length: count}, (_, i) => i + 1)))
       fail(`${file}: changed section step skeleton ${section}`);
   }
-  for (const [file, tokens] of [
-    ["skills/orchestrator/templates/orchestrator-dispatch.md", ["profile", "wait-round"]],
-  ]) for (const token of tokens) assertIncludes(file, token);
   for (const [file, tokens] of [
     ["templates/issue.md", ["# Предприменение", "sha256 `", "```text"]],
     ["templates/tech-spec.md", ["Предприменение:", "sha256 `", "```text"]],
@@ -5110,16 +5044,7 @@ function validateLandingSurface() {
   assertIncludes("scripts/verify.mjs", "scripts/pack-install.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/pack-release.test.mjs");
   assertIncludes("scripts/verify.mjs", "scripts/ci-verification-pin.test.mjs");
-  assertIncludes("scripts/verify.mjs", "scripts/verification-judge.test.mjs");
-  assertIncludes("scripts/verify.mjs", "scripts/wait-round-quiet.test.mjs");
-  assertIncludes("HANDBOOK.md", "judgeHeadVerification");
-  assertIncludes("HANDBOOK.md", "ci wait start");
-  assertIncludes("HANDBOOK.md", "ci wait end");
   assertIncludes("HANDBOOK.md", "checkReadyChecks");
-  assertIncludes("HANDBOOK.md", "collector-heartbeat.json");
-  assertIncludes("HANDBOOK.md", "waitRoundTimeoutSec");
-  for (const token of ["<!-- ci-verification:start -->", "<!-- ci-verification:end -->", "{{ci_verification_check}}"])
-    assertIncludes("skills/orchestrator/templates/orchestrator-dispatch.md", token);
   assertIncludes("scripts/settings-defaults.json", "\"releaseVerification\": false");
   assertIncludes("scripts/settings-defaults.json", "\"ciVerification\": null");
   for (const file of ["references/worker-contract.md", "skills/delivery/SKILL.md", "skills/implementation/SKILL.md", "skills/ship/SKILL.md"]) {
@@ -5133,8 +5058,6 @@ function validateLandingSurface() {
   if (documentSection(read("HANDBOOK.md"), "Landing") === null) fail("HANDBOOK: missing Landing section");
   for (const token of ["landing", "serialPaths", "changelog", "fragmentDir", "target", "heading", "validation", "check", "timeoutSec", "install", "per-merge", "wave-drain", "release", "--release", "--no-renames", "landing.serialPaths", "serial path touched: <path>", "landing policy requires pinned dispatch"])
     assertIncludes("references/landing.md", token);
-  for (const token of ["<!-- landing:start -->", "<!-- landing:end -->", "{{landing_paths}}", "{{landing_fragments}}", "{{landing_release}}"])
-    assertIncludes("skills/orchestrator/templates/orchestrator-dispatch.md", token);
   for (const [file, targets] of [["skills/handoff/SKILL.md", ["references/landing.md#порядок-слияния"]], ["skills/orchestrator/SKILL.md", ["references/landing.md#порядок-слияния"]]])
     for (const target of targets) {
       requireMachineToken(target);
@@ -5148,7 +5071,7 @@ function validateLandingSurface() {
     assertIncludes("references/landing.md", token);
   for (const token of ["landing-drain.mjs", "LANDED", "DRAIN-CLOSE", "--install-sha", "--evidence", "--attempt", "--pr"])
     assertIncludes("references/landing.md", token);
-  for (const token of ["landing-guard.mjs", "landing-drain.mjs", "requireQaPassed"])
+  for (const token of ["landing-guard.mjs", "requireQaPassed"])
     assertIncludes("scripts/deploy.mjs", token);
   if (documentSection(read("skills/orchestrator/references/delivery.md"), "Выкладка и закрытие") === null) fail("orchestration: missing Выкладка и закрытие section");
   if (documentSection(read("AGENTS.md"), "Change Discipline") === null) fail("AGENTS: missing Change Discipline section");
@@ -5294,8 +5217,6 @@ function validateDocumentBoundaries() {
   }
   for (const file of ["skills/ship/SKILL.md", "skills/ship/templates/ship-output.md"]) if (read(file).includes("pr-created")) fail(`${file}: retired terminal status pr-created`);
   for (const file of ["skills/delivery/SKILL.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md"]) if (read(file).includes("`tiny` ->")) fail(`${file}: duplicate canonical review route`);
-  const dispatch = read("skills/orchestrator/templates/orchestrator-dispatch.md");
-  if (dispatch.includes("pass | deferred | not-run")) fail("dispatch duplicates the report's verification status dictionary");
   const report = read("skills/orchestrator/templates/orchestrator-report.md") + read("references/worker-contract.md");
   const records = fencedBlocks(report).filter((block) => block.trim().startsWith("{"));
   if (!records.length) fail("report must keep its JSON machine shapes");
@@ -5429,7 +5350,7 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     if (failures.length === before) console.log(`PASS AE6 ${label}: red, restored green`);
   }
   try {
-    for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md", "examples", "VERSION", ".claude-plugin", ".codex-plugin"]) {
+    for (const name of ["skills", "agents", "references", "templates", "scripts", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "CHANGELOG.md", "examples", "VERSION", ".claude-plugin", ".codex-plugin"]) {
       fs.cpSync(path.join(sourceRoot, name), file(name), { recursive: true });
     }
     check();

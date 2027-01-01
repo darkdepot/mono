@@ -894,24 +894,6 @@ test('MONO-711: a local terminal recipe allows GPT selection before origin/main 
   await settingsApply({ ...f.options, consent: check.consent, rewrite: true });
   assert.equal(f.read().qa.mode, 'terminal');
   assert.equal(fs.existsSync(choices), false);
-
-  const issue = 'TEST-711', expected = path.join(f.tmp, 'expected.json'), issueFile = path.join(f.tmp, 'issue.md');
-  fs.mkdirSync(f.options.root, { recursive: true });
-  fs.writeFileSync(expected, JSON.stringify({ issue, head, base: head, scope: 'task', mode: 'given-version',
-    kind: 'behavior', recipeSource: 'config', expectedItems: ['fixture expectation'] }));
-  fs.writeFileSync(issueFile, '# Fixture issue\n');
-  const bin = path.join(f.tmp, 'bin');
-  fs.mkdirSync(bin);
-  fs.symlinkSync(path.join(OWN, 'scripts/test-fixtures/fake-codex-linear.mjs'), path.join(bin, 'codex'));
-  const catalog = path.join(bin, 'catalog');
-  fs.writeFileSync(catalog, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(knownCodex))});\n`, { mode: 0o700 });
-  const result = spawnSync(process.execPath, ['scripts/orchestrator/qa.mjs', 'launch-gpt', '--root', f.options.root,
-    '--issue', issue, '--head', head, '--repo', f.repo, '--config', main, '--expected', expected, '--issue-file', issueFile],
-  { encoding: 'utf8', env: { ...process.env, ...f.env, PATH: bin + path.delimiter + process.env.PATH,
-    MONO_MODEL_CATALOG_BIN: catalog, MONO_LOGIN_PROBE_BIN: fakeLogin, MONO_FAKE_LOGIN: '{}' } });
-  assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /в origin\/main нужен конфиг qa/);
-  assert.equal(fs.existsSync(path.join(f.options.root, 'qa', issue, head, 'task-launch.json')), false);
 });
 
 test('MONO-978: settingsCheck rejects unknown linearEstimates.scale and rewrite moves valid choice into main config', async t => {

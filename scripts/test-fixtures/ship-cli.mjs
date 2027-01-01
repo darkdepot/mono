@@ -1,6 +1,7 @@
 // Fake GitHub used by the installed gate. Every request rereads the scenario,
 // including the counters advanced by previous requests.
 import fs from 'node:fs';
+import { assertValidGithubGraphql } from './graphql-schema.mjs';
 
 export function shipReply(file, args) {
   const data = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -9,6 +10,10 @@ export function shipReply(file, args) {
   const query = args.find(value => value.startsWith('query=')) || '';
   const ok = value => ({ status: 0, out: JSON.stringify(value) + '\n', err: '' });
   const fail = (message, out = '') => ({ status: 1, out, err: message + '\n' });
+  if (query) {
+    try { assertValidGithubGraphql(query.slice('query='.length)); }
+    catch (err) { return fail(err.message, JSON.stringify({ errors: [{ message: err.message }] })); }
+  }
   if (args.includes('user')) return ok({ login: 'worker' });
   if (args.includes('--slurp')) return ok([[]]);
   if (args.some(value => value.includes('/rules/branches/'))) {

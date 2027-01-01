@@ -22,7 +22,7 @@ node "$pack/scripts/workbench.mjs" product
 
 Каждая рабочая роль идёт отдельной видимой сессией Workbench; названия инструментов Workbench живут только здесь и в `references/places.md`.
 
-- **Выбор модели**: проверь маршрут роли и найди модель в `list_agent_models` (`target`: `claude`, `codex` или `antigravity`). Для latest-маршрута без `model` бери `defaultModelId` целевой программы, чтобы дочерняя сессия не наследовала модель родителя. Если выбранная модель не поддерживает `effort` по умолчанию (`effortSource: "default"`), пропусти `effort`; при `effortSource: "explicit"` или отказе `spawn_agent` назови владельцу роль, модель, усилие и причину — сам модель и явное усилие не меняй.
+- **Выбор модели**: проверь маршрут роли одной командой `node "$pack/scripts/agent-launch.mjs" route --role <роль> --config "$config"` (`worker-default`, `worker-complex`, `code-review`, `code-review-checker`, `second-voice`, `qa`, `scout`, `idea-helper`, `stage-*`; при личном переопределении добавь `--personal-roles <json|файл>`). Команда возвращает `engine`, `family`, `model`, `effort`, `effortSource` и `session` (`target`, `model`, `effort`). Найди модель в `list_agent_models` (`target`: `claude`, `codex` или `antigravity`). Для latest-маршрута без `model` бери `defaultModelId` целевой программы, чтобы дочерняя сессия не наследовала модель родителя. Если выбранная модель не поддерживает `effort` по умолчанию (`effortSource: "default"`), пропусти `effort`; при `effortSource: "explicit"` или отказе `spawn_agent` назови владельцу роль, модель, усилие и причину — сам модель и явное усилие не меняй.
 - **Исполнитель задачи**: `spawn_agent` (`relation: "child"`, `worktree: "new"`, имя `<КЛЮЧ>: <коротко>`, выбранные `target`, `model`, `effort`). В `task` — короткий человеческий текст: ссылка на задачу в Linear (тело и критерии он читает сам; в Linear ничего не пишет — статус и записи ведёт управляющая сессия), ветка и база (`origin/main`), черновой PR, границы (включая запрет тестовых записей на боевом) и что вернуть сообщением (ссылку на PR, полный `HEAD`, таблицу «критерий — статус — чем доказано», решения и непроверенное; проверки GitHub зелёные на `HEAD`).
 - **Ревьюер (`mono:review code`)**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, имя `<КЛЮЧ> · ревью`, модель другого семейства). Только чтение, проверяет открытый PR на точном `HEAD` и возвращает вердикт и замечания сообщением.
 - **Второе мнение (`references/second-voice.md`)**: по запросу или при споре — `spawn_agent` (`relation: "child"`, `worktree: "shared"`, имя `Второе мнение: <тема>`, модель другого семейства).
@@ -74,21 +74,7 @@ QA на Claude, GPT и Antigravity идёт отдельной видимой с
 
 Открывает оркестратор из главной сессии:
 
-1. **Модель**. Получи роль `qa` и найди модель в `list_agent_models`. Для `task` функция `qaProfile` читает `modelRoutes.personalRoles` из старой записи попытки (если есть), иначе принимает `personalRoles` из запроса оркестратора, иначе берёт живой профиль:
-
-   ```bash
-   node --input-type=module <<'JS'
-   const pack = '<корень>', root = '<root>', issue = '<КЛЮЧ>', scope = '<scope>', file = '<config>'
-   const { qaProfile } = await import(`${pack}/scripts/orchestrator/qa.mjs`)
-   const { agentRoute } = await import(`${pack}/scripts/agent-launch.mjs`)
-   const { sessionModel } = await import(`${pack}/scripts/model-routing.mjs`)
-   const profile = qaProfile({ root, issue, scope }) // для явного выбора передай personalRoles
-   const route = agentRoute({ role: 'qa', host: 'claude-code', file, profile })
-   console.log(sessionModel(route.engine, route.model, route.effort))
-   JS
-   ```
-
-   Для latest-маршрута подставляй `defaultModelId` целевой программы из `list_agent_models`.
+1. **Модель**. Узнай маршрут роли `qa` через `node "$pack/scripts/agent-launch.mjs" route --role qa --config "$config"` (при личном выборе передай `--personal-roles <json|файл>`) и найди модель в `list_agent_models`. Для latest-маршрута подставляй `defaultModelId` целевой программы из `list_agent_models`.
 2. **Если не открылась** (модели нет или `spawn_agent` отказал): скажи владельцу роль, модель и причину; в чате Claude можно запустить [помощником](qa-claude-launch.md). Модель сам не меняй.
 3. **Запуск**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target`, `model`, `effort`). Свою копию продукта QA создаст через `qa.mjs copy`. В `task`:
    - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;

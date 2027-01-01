@@ -2,8 +2,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain } from "../runtime.mjs";
-import { commandFlags, allowedFlags, registryEntry, landedShip, attemptState, retiredShip } from "./command-state.mjs";
+import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain, commandFlags, allowedFlags } from "../runtime.mjs";
+import { registryEntry, landedShip, attemptState, retiredShip } from "../legacy-workers.mjs";
 import { check } from "./landing-guard.mjs";
 import { readConfigFile } from "../settings.mjs";
 
