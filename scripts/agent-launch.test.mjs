@@ -510,7 +510,7 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   const run = (entry, options) => stageSession({ role: 'stage-design', ...open, ...options,
     file: f.write(CONFIG_FILE, config(entry ? { 'stage-design': entry } : {})) });
   const params = ({ spawnAgent: { task, ...rest } }) => rest;
-  const session = { relation: 'child', worktree: 'new', name: 'Дизайн: Проект' };
+  const session = { relation: 'child', worktree: 'new', name: 'Дизайн' };
   assert.deepEqual(params(run({ engine: 'codex', model: gpt, effort: 'xhigh' })), { ...session, target: 'codex', effort: 'xhigh' });
   assert.deepEqual(params(run({ engine: 'claude', model: other, effort: 'max' })), { ...session, target: 'claude', model: other, effort: 'max' });
   assert.deepEqual(params(run({ engine: 'antigravity' })), { ...session, target: 'antigravity', effort: 'high' });
@@ -518,7 +518,6 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.equal(params(run({ engine: 'antigravity', model: 'gemini-4-neon-low' })).effort, 'low', 'the name carries the effort');
   assert.deepEqual(params(run({ engine: 'antigravity', model: other })), { ...session, target: 'antigravity', model: other, effort: 'high' }, 'the same Claude model in another program');
   assert.equal(params(run({ model: other }, { openTarget: 'claude-second' })).target, 'claude-second', 'the open session keeps its account');
-  assert.equal([...params(run({ engine: 'codex' }, { title: 'я'.repeat(90) })).name].length, 64);
 
   // Nothing chosen, effort alone and the same model stay in the open session; so do six stages pinned to Claude Opus.
   assert.equal(run(null, { openTarget: 'codex', openModel: gpt }).spawnAgent, null);
@@ -541,18 +540,23 @@ test('MONO-1220: a stage gets its own Workbench session only for another program
   assert.equal(personal({ model: claude }, claude), null);
   assert.equal(personal({ effort: 'max' }, 'opus'), null);
 
-  // A new idea has no project or lead: the task carries the owner's own words.
+  // A new idea has no project or lead: the task carries the owner's own words and opens at top level (`sibling`) without prefix.
   const words = f.write('words.txt', 'Хочу напоминания о счетах');
-  const idea = (entry, task) => stageSession({ role: 'stage-idea', title: 'Счета', openTarget: 'claude', openModel: claude, task,
+  const idea = (entry, task, title = 'Счета') => stageSession({ role: 'stage-idea', title, openTarget: 'claude', openModel: claude, task,
     file: f.write(CONFIG_FILE, config(entry ? { 'stage-idea': entry } : {})) }).spawnAgent;
   const opened = idea({ engine: 'codex' }, words);
-  assert.equal(opened.name, 'Идея: Счета');
+  assert.equal(opened.relation, 'sibling');
+  assert.equal(opened.name, 'Счета');
+  assert.equal([...idea({ engine: 'codex' }, words, 'я'.repeat(90)).name].length, 64);
+  assert.match(opened.task, /^Владелец просит: назови эту сессию «Счета» инструментом `rename_session`\./);
   assert.match(opened.task, /Слова владельца:\nХочу напоминания о счетах/);
   assert.doesNotMatch(opened.task, /undefined|по ссылке проекта/);
-  const existing = stageSession({ role: 'stage-idea', ...open, task: words, file: f.write(CONFIG_FILE, config({ 'stage-idea': { engine: 'codex' } })) }).spawnAgent.task;
-  assert.ok(existing.includes(open.project) && existing.includes('Хочу напоминания о счетах'), 'an existing project keeps the new words');
+  const existing = stageSession({ role: 'stage-idea', ...open, task: words, file: f.write(CONFIG_FILE, config({ 'stage-idea': { engine: 'codex' } })) }).spawnAgent;
+  assert.equal(existing.relation, 'child');
+  assert.equal(existing.name, 'Идея');
+  assert.ok(existing.task.includes(open.project) && existing.task.includes('Хочу напоминания о счетах'), 'an existing project keeps the new words');
   const defaultIdea = idea(null, words);
-  assert.deepEqual([defaultIdea.relation, defaultIdea.worktree, defaultIdea.name, defaultIdea.target, defaultIdea.model], ['child', 'new', 'Идея: Счета', 'claude', claude]);
+  assert.deepEqual([defaultIdea.relation, defaultIdea.worktree, defaultIdea.name, defaultIdea.target, defaultIdea.model], ['sibling', 'new', 'Счета', 'claude', claude]);
   assert.throws(() => idea({ engine: 'codex' }), /--task/);
 
   // One task for every program; only the model line differs.
@@ -609,16 +613,17 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
     assert.ok(res.spawnAgent, `${openTarget} ${openModel}`);
     assert.deepEqual(
       [res.spawnAgent.relation, res.spawnAgent.worktree, res.spawnAgent.name, res.spawnAgent.target, res.spawnAgent.model, res.spawnAgent.effort],
-      ['child', 'new', 'Идея: Фильтр по сроку', openTarget, expectedModel, expectedEffort],
+      ['sibling', 'new', 'Фильтр по сроку', openTarget, expectedModel, expectedEffort],
     );
     assert.equal(Object.hasOwn(res.spawnAgent, 'effort'), expectedEffort !== undefined);
+    assert.match(res.spawnAgent.task, /^Владелец просит: назови эту сессию «Фильтр по сроку» инструментом `rename_session`\./);
     assert.ok(res.spawnAgent.task.includes(path.join(root, 'skills/idea/SKILL.md')));
     assert.ok(res.spawnAgent.task.includes('Слова владельца:\nХочу быстрый фильтр по сроку'));
     assert.ok(res.spawnAgent.task.includes('Учебный продукт'));
     assert.ok(res.spawnAgent.task.includes('DEMO'));
-    assert.match(res.spawnAgent.task, /ещё одну сессию «Идеи» внутри не открывай/);
-    assert.match(res.spawnAgent.task, /отказ.*задача.*проект.*инициатива/i);
-    assert.match(res.spawnAgent.task, /Только в итоговом возврате оркестратору \(не в репликах владельцу и не в комментарии проекта\)/);
+    assert.match(res.spawnAgent.task, /вторую сессию после согласия не открывай/);
+    assert.match(res.spawnAgent.task, /сессия проекта, задачи или инициативы/i);
+    assert.match(res.spawnAgent.task, /Только в итоговом возврате сессии оркестратора \(не в репликах владельцу и не в комментарии проекта\)/);
     assert.doesNotMatch(res.spawnAgent.task, /Для агента/);
     assert.match(res.spawnAgent.task, /agent-launch\.mjs recorded/);
     assert.doesNotMatch(res.spawnAgent.task, /не подтверждено/);
@@ -674,13 +679,13 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
   const sameClaudeCfg = makeCfg('same-claude.json', { 'stage-idea': { engine: 'claude', model: claude, effort: 'high' } });
   const sameClaude = stageSession({ role: 'stage-idea', file: sameClaudeCfg, title: 'Фильтр', task: words, openTarget: 'claude-second', openModel: claude });
   assert.deepEqual([sameClaude.spawnAgent.relation, sameClaude.spawnAgent.worktree, sameClaude.spawnAgent.target, sameClaude.spawnAgent.model, sameClaude.spawnAgent.effort],
-    ['child', 'new', 'claude-second', claude, 'high']);
+    ['sibling', 'new', 'claude-second', claude, 'high']);
 
   for (const [engine, pinModel] of [['codex', 'gpt-fixture-pin'], ['antigravity', 'gemini-fixture-pin']]) {
     const pinCfg = makeCfg(`same-pin-${engine}.json`, { 'stage-idea': { engine, model: pinModel, effort: 'low' } });
     const samePin = stageSession({ role: 'stage-idea', file: pinCfg, title: 'Фильтр', task: words, openTarget: engine, openModel: pinModel });
     assert.deepEqual([samePin.spawnAgent.relation, samePin.spawnAgent.worktree, samePin.spawnAgent.target, samePin.spawnAgent.model, samePin.spawnAgent.effort],
-      ['child', 'new', engine, pinModel, 'low']);
+      ['sibling', 'new', engine, pinModel, 'low']);
   }
 
   // Under a latest-default pack, same-program latest aliases still open spawnAgent for new idea while omitting literal latest model.
@@ -701,7 +706,7 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
     assert.ok(sameLatest.spawnAgent, engine);
     assert.equal(Object.hasOwn(sameLatest.spawnAgent, 'model'), false, `${engine} latest must still omit model`);
     assert.deepEqual([sameLatest.spawnAgent.relation, sameLatest.spawnAgent.worktree, sameLatest.spawnAgent.target, sameLatest.spawnAgent.effort],
-      ['child', 'new', engine, 'low']);
+      ['sibling', 'new', engine, 'low']);
   }
 
   // 3. Outside Workbench (--log): new idea without a different model stays null so pure CLI runs the full skill directly.
@@ -726,12 +731,39 @@ test('MONO-1445: new idea always opens a clean Workbench session, mono:issue ref
   // Existing project with explicit gemini-latest-low splits without literal model from Claude and stays in open Antigravity session.
   const projectAgyLatestCfg = makeCfg('proj-agy-latest.json', { 'stage-design': { engine: 'antigravity', model: 'gemini-latest-low' } });
   const projSplit = stageSession({ role: 'stage-design', file: projectAgyLatestCfg, project, title: 'Проект', lead: 'owner', openTarget: 'claude', openModel: claude });
-  assert.deepEqual([projSplit.spawnAgent.target, projSplit.spawnAgent.effort], ['antigravity', 'low']);
+  assert.deepEqual([projSplit.spawnAgent.relation, projSplit.spawnAgent.name, projSplit.spawnAgent.target, projSplit.spawnAgent.effort], ['child', 'Дизайн', 'antigravity', 'low']);
   assert.equal(Object.hasOwn(projSplit.spawnAgent, 'model'), false);
-  assert.match(projSplit.spawnAgent.task, /Только в итоговом возврате оркестратору \(не в репликах владельцу и не в комментарии проекта\)/);
+  assert.match(projSplit.spawnAgent.task, /^Владелец просит: назови эту сессию «Дизайн» инструментом `rename_session`\./);
+  assert.match(projSplit.spawnAgent.task, /Только в итоговом возврате сессии проекта \(не в репликах владельцу и не в комментарии проекта\)/);
   assert.doesNotMatch(projSplit.spawnAgent.task, /не подтверждено|Для агента/);
   const projStay = stageSession({ role: 'stage-design', file: projectAgyLatestCfg, project, title: 'Проект', lead: 'owner', openTarget: 'antigravity', openModel: 'gemini-latest-high' });
   assert.equal(projStay.spawnAgent, null);
+
+  // 5. MONO-1494: top-level idea with --orchestrator-id, child stages (1-2 word names without prefix), and new lead line.
+  const ideaWithOrch = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage', '--role', 'stage-idea', '--config', emptyCfg,
+    '--title', 'Своя сессия до пакета', '--task', words, '--open-target', 'claude', '--open-model', claude, '--orchestrator-id', 'orch-session-42'],
+    { encoding: 'utf8', env: { ...process.env, MONO_MODEL_PROFILES_FILE: path.join(f.dir, 'no-profiles.json') } });
+  assert.equal(ideaWithOrch.status, 0, ideaWithOrch.stderr);
+  const parsedIdea = JSON.parse(ideaWithOrch.stdout).spawnAgent;
+  assert.equal(parsedIdea.relation, 'sibling');
+  assert.equal(parsedIdea.name, 'Своя сессия до пакета');
+  assert.match(parsedIdea.task, /^Владелец просит: назови эту сессию «Своя сессия до пакета» инструментом `rename_session`\./);
+  assert.match(parsedIdea.task, /сессии оркестратора \(orch-session-42\)/);
+  assert.match(parsedIdea.task, /Перед нарезкой задач проверь пересечения/);
+
+  const handoffCfg = makeCfg('handoff-codex.json', { 'stage-handoff': { engine: 'codex', model: 'gpt-fixture-pin', effort: 'high' } });
+  for (const leadFlag of ['orchestrator', 'project']) {
+    const handoffChild = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage', '--role', 'stage-handoff', '--config', handoffCfg,
+      '--project', project, '--lead', leadFlag, '--open-target', 'claude', '--open-model', claude],
+      { encoding: 'utf8', env: { ...process.env, MONO_MODEL_PROFILES_FILE: path.join(f.dir, 'no-profiles.json') } });
+    assert.equal(handoffChild.status, 0, handoffChild.stderr);
+    const parsedChild = JSON.parse(handoffChild.stdout).spawnAgent;
+    assert.equal(parsedChild.relation, 'child');
+    assert.equal(parsedChild.name, 'Пакет задач');
+    assert.match(parsedChild.task, /^Владелец просит: назови эту сессию «Пакет задач» инструментом `rename_session`\./);
+    assert.match(parsedChild.task, /Ведёт сессия проекта\./);
+    assert.doesNotMatch(parsedChild.task, /Ведёт оркестратор\./);
+  }
 });
 
 test('MONO-1220: the CLI answers for a stage and reads the model of the current reply', t => {

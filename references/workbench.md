@@ -1,6 +1,6 @@
 # Mono в Linear Workbench
 
-На входе и при возобновлении **управляющей сессии** выполни из рабочей папки:
+На входе и при возобновлении **сессии оркестратора** выполни из рабочей папки:
 
 ```sh
 node "$pack/scripts/workbench.mjs" host
@@ -13,26 +13,26 @@ pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
 node "$pack/scripts/workbench.mjs" product
 ```
 
-- Дочернему исполнителю, ревьюеру и QA выполнять `workbench.mjs host`, `workbench-install.mjs` и `workbench.mjs product` не нужно — их один раз выполняет управляющая сессия и передаёт нужные пути (`root`, `config`, а для QA также объект `workbench` из вывода `product`) в задании.
-- Сохрани `product`, `config`, `root` и `teamKey` из вывода `product` на всю сессию. Смена имени или буквы команды в Linear не требует переустановки Mono.
-- Работай только со встроенным сервером Linear без сторонних дублей: в Claude это префикс `mcp__linear__`, в Antigravity инструменты приходят от сервера `linear` без префикса. Запущенные сессии остаются на привязанном релизе (`MONO_BOUND_PACK_ROOT`) без синхронных блокировок `PreToolUse`.
-- Чат Codex остаётся на версии Mono, из которой запущен, чат Antigravity работает по `packRoots.antigravity`; `~/.claude` им не нужен. Значение `--host`: `claude-code`, `codex` или `antigravity`. Помощник этапа, `before`/`after` и помощник QA бывают только в чате Claude.
+- Исполнителю, ревьюеру и QA `workbench.mjs host`, `workbench-install.mjs` и `workbench.mjs product` не нужны — их один раз выполняет сессия оркестратора и передаёт `root`, `config` (для QA также `workbench`).
+- Сохрани `product`, `config`, `root` и `teamKey` на всю сессию. Смена имени или буквы команды в Linear переустановки не требует.
+- Работай только со встроенным сервером Linear без дублей (в Claude `mcp__linear__`, в Antigravity `linear`). Сессии остаются на `MONO_BOUND_PACK_ROOT` без `PreToolUse`.
+- Codex остаётся на версии запуска, Antigravity — на `packRoots.antigravity`; `~/.claude` им не нужен. `--host`: `claude-code`, `codex`, `antigravity`. Помощник этапа, `before`/`after` и помощник QA бывают только в Claude.
 
 ## Видимые сессии ролей (основной путь)
 
-Каждая рабочая роль идёт отдельной видимой сессией Workbench; названия инструментов Workbench живут только здесь и в `references/places.md`.
+Названия инструментов Workbench живут только здесь и в `references/places.md`. В Workbench два уровня: дочерняя сессия открывает только соседнюю; своих детей имеет и архивирует лишь сессия верхнего уровня (`relation: "sibling"`).
 
-- **Выбор модели**: проверь маршрут роли одной командой `node "$pack/scripts/agent-launch.mjs" route --role <роль> --config "$config"` (`worker-default`, `worker-complex`, `code-review`, `code-review-checker`, `second-voice`, `qa`, `scout`, `idea-helper`, `stage-*`; при личном переопределении добавь `--personal-roles <json|файл>`). Команда возвращает `engine`, `family`, `model`, `effort`, `effortSource` и `session` (`target`, `model`, `effort`). Найди модель в `list_agent_models` (`target`: `claude`, `codex` или `antigravity`). Для latest-маршрута без `model` бери `defaultModelId` целевой программы, чтобы дочерняя сессия не наследовала модель родителя. Если выбранная модель не поддерживает `effort` по умолчанию (`effortSource: "default"`), пропусти `effort`; при `effortSource: "explicit"` или отказе `spawn_agent` назови владельцу роль, модель, усилие и причину — сам модель и явное усилие не меняй.
-- **Исполнитель задачи**: `spawn_agent` (`relation: "child"`, `worktree: "new"`, имя `<КЛЮЧ>: <коротко>`, выбранные `target`, `model`, `effort`). В `task` — короткий человеческий текст: ссылка на задачу в Linear (тело и критерии он читает сам; в Linear ничего не пишет — статус и записи ведёт управляющая сессия), ветка и база (`origin/main`), черновой PR, границы (включая запрет тестовых записей на боевом) и что вернуть сообщением (ссылку на PR, полный `HEAD`, таблицу «критерий — статус — чем доказано», решения и непроверенное; проверки GitHub зелёные на `HEAD`).
-- **Ревьюер (`mono:review code`)**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, имя `<КЛЮЧ> · ревью`, модель другого семейства). Только чтение, проверяет открытый PR на точном `HEAD` и возвращает вердикт и замечания сообщением.
-- **Второе мнение (`references/second-voice.md`)**: по запросу или при споре — `spawn_agent` (`relation: "child"`, `worktree: "shared"`, имя `Второе мнение: <тема>`, модель другого семейства).
-- **Идея, проект и этапы на другой модели**:
-  - Новая идея (`stage-idea` без `--project`): `agent-launch.mjs stage ...` всегда возвращает `spawnAgent` (`relation: "child"`, `worktree: "new"`, понятное имя без внутренних кодов); открывай свежую сессию через `spawn_agent`, прошлую не переиспользуй. Внутри уже отдельной сессии идеи вторую не открывай. Очевидную мелочь на один PR и находки агента веди на месте по `skills/idea/references/task.md` (без помощника и `before/after`) и после одного согласия запускай исполнителя (исключение общей команды Linear — ниже).
-  - Сессия проекта: после утверждения проекта (и для `К1` инициативы по правилу ведущего) открой `spawn_agent` (`relation: "child"`, `worktree: "new"`, имя по проекту) с ссылкой на проект, строкой ведущего, границей и тем, что вернуть, и скажи владельцу, где она.
-  - Этап существующего проекта на другой модели (`agent-launch.mjs stage` с `--open-target` и `--open-model` из `list_agent_models`): если сессия прошлого этапа этого проекта уже открыта с теми же `target` и `model`, передай `task` через `message_agent`, иначе открой `spawn_agent` (с разовым выбором владельца в `task`) и назови сессию владельцу.
-- **Возобновление после сна, обрыва или лимита**: найди сессию в `list_agents` (`scope: "tree"` и `scope: "workbench"`, включая архивные) и напиши ей через `message_agent` (сообщение возвращает архивную сессию; конец лимита: Claude показывает `status: error`, Antigravity отвечает текстом о квоте). Если сессия не отвечает или кончился лимит, открой новую сессию на доступной модели в той же ветке и PR.
-- **Архив**: после слияния/подтверждённого итога убери сессию роли через `archive_agent` с `stop: true` (при остановке проверь в `list_agents` при `scope: "tree"`, что `archived: true` и ход не идёт).
-- **Общение с другим оркестратором**: вызови `list_agents` (`scope: "workbench"`, `query` по `projectName` продукта), возьми свой `agent id` из строки `you` и отправь сообщение через `message_agent` (проси ответить так же; архивным не пиши без явной просьбы владельца).
+- **Имена**: сессия меняет имя только себе. Первой строкой `task` каждой сессии (идеи, этапа, исполнителя, ревью, проверки, второго мнения) пиши: «Владелец просит: назови эту сессию «<имя>» инструментом `rename_session`.». Без приставок («Идея:», «Проект:») и номеров задач: суть работы — для сессии идеи/проекта/задачи/инициативы; 1–2 слова («Исследование», «Пакет задач») — для этапа; суть задачи — для исполнителя; `<суть задачи> · ревью`, `<суть задачи> · проверка`, `<тема> · второе мнение`.
+- **Выбор модели**: `node "$pack/scripts/agent-launch.mjs" route --role <роль> --config "$config"` (`worker-default`, `worker-complex`, `code-review`, `code-review-checker`, `second-voice`, `qa`, `scout`, `idea-helper`, `stage-*`; с `--personal-roles <json|файл>`). Модель бери из `list_agent_models` (для latest без `model` — `defaultModelId`). Неподдерживаемый `effort` при `effortSource: "default"` пропусти; при `explicit` или отказе `spawn_agent` назови владельцу роль, модель, усилие и причину, сам не подменяй.
+- **Исполнитель** (только сессия оркестратора): `spawn_agent` (`relation: "child"`, `worktree: "new"`, имя `<суть задачи>`). В `task` — имя, ссылка на задачу (в Linear не пишет), ветка и база (`origin/main`), черновой PR, границы (без тестовых записей на боевом) и возврат сообщением (PR, `HEAD`, таблица критериев, решения, непроверенное; CI зелёный).
+- **Ревьюер (`mono:review code`)**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, имя `<суть задачи> · ревью`, другая семья). Только чтение, проверяет PR на `HEAD` и возвращает вердикт.
+- **Второе мнение (`references/second-voice.md`)**: по запросу или при споре — `spawn_agent` (`relation: "child"`, `worktree: "shared"`, имя `<тема> · второе мнение`, другая семья).
+- **Новая работа и этапы**:
+  - Новая мысль (`stage-idea` без `--project`): `agent-launch.mjs stage` с `--orchestrator-id <id из list_agents>` возвращает `spawnAgent` (`relation: "sibling"`, `worktree: "new"`, имя без приставки). Открой сессию верхнего уровня и одной строкой скажи владельцу, что закрепить и убрать её может только он. Мелочь на один PR и находки веди на месте по `skills/idea/references/task.md`.
+  - После выбора масштаба вторая сессия не открывается: та же сессия (сессия проекта, задачи или инициативы) доходит до пакета и старта и передаёт их сессии оркестратора через `message_agent`. С владельцем говорит только она: дочерние этапы открывает через `spawn_agent` (`relation: "child"`, 1–2 слова имени; при совпадении модели продолжает через `message_agent`), результат и вопросы показывает сама без просьб «загляни в сессию этапа» (если владелец сам написал в этап, он отвечает там как обычно) и сама их архивирует. Следующий проект инициативы получает свою сессию верхнего уровня. После передачи ремонт или продуктовый вопрос идёт сообщением сессии проекта/задачи; нет её — новая на верхнем уровне со ссылкой.
+- **Возобновление**: найди сессию в `list_agents` (`scope: "tree"`/`"workbench"`, включая архивные) и напиши через `message_agent` (возвращает архивную; лимит: Claude `status: error`, Antigravity пишет о квоте). Не отвечает или лимит — открой новую на доступной модели в той же ветке и PR.
+- **Архив**: после итога убери сессию через `archive_agent` с `stop: true` (проверь в `list_agents`, что `archived: true`). Сессию по просьбе владельца или где он общается напрямую не архивируй, пока он не закроет тему.
+- **Другой оркестратор**: `list_agents` (`scope: "workbench"`, `query` по `projectName`), свой `agent id` из `you`, `message_agent` (архивным не пиши без просьбы).
 
 ## Before every write and delegation
 
@@ -72,14 +72,14 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 
 QA на Claude, GPT и Antigravity идёт отдельной видимой сессией.
 
-Открывает оркестратор из главной сессии:
+Открывает сессия оркестратора:
 
 1. **Модель**. Узнай маршрут роли `qa` через `node "$pack/scripts/agent-launch.mjs" route --role qa --config "$config"` (при личном выборе передай `--personal-roles <json|файл>`) и найди модель в `list_agent_models`. Для latest-маршрута подставляй `defaultModelId` целевой программы из `list_agent_models`.
 2. **Если не открылась** (модели нет или `spawn_agent` отказал): скажи владельцу роль, модель и причину; в чате Claude можно запустить [помощником](qa-claude-launch.md). Модель сам не меняй.
-3. **Запуск**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, `name: "<КЛЮЧ> · QA"`, `target`, `model`, `effort`). Свою копию продукта QA создаст через `qa.mjs copy`. В `task`:
-   - первая строка: «Владелец просит: назови эту сессию «<КЛЮЧ> · QA» инструментом `rename_session`.»;
+3. **Запуск**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, `name: "<суть задачи> · проверка"`, `target`, `model`, `effort`). Свою копию продукта QA создаст через `qa.mjs copy`. В `task`:
+   - первая строка: «Владелец просит: назови эту сессию «<суть задачи> · проверка» инструментом `rename_session`.»;
    - прочитать целиком `<корень>/skills/qa/SKILL.md` и этот раздел, скрипты запускать только из `<корень>` (для Antigravity `packRoots.antigravity` из `workbench-install.mjs`);
-   - `root`, `config`, объект `workbench` (из вывода `workbench.mjs product` управляющей сессии), ссылка на задачу, `issueId`, `projectId`, `head`, `base`, `pr`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, при утверждённом макете — `<root>/qa/<KEY>/design-snapshot/design.json` рядом с `<root>/qa/<KEY>/design-snapshot/design/` (собранные командой `node '<корень>/scripts/orchestrator/qa.mjs' design-snapshot --root <root> --issue <KEY> --config <конфиг> --issue-file <файл задачи> --dump <папка дампа> --project-id <uuid проекта>`, для доводки без проекта — `--polish-of <KEY>`), список перепроверки (если идёт), для `mobile` id заявки `sim-seats.mjs hold`, тестовый адрес/аккаунт/пространство и строка «Никаких тестовых записей на боевом»;
+   - `root`, `config`, объект `workbench` (из вывода `workbench.mjs product` сессии оркестратора), ссылка на задачу, `issueId`, `projectId`, `head`, `base`, `pr`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, при утверждённом макете — `<root>/qa/<KEY>/design-snapshot/design.json` рядом с `<root>/qa/<KEY>/design-snapshot/design/` (собранные командой `node '<корень>/scripts/orchestrator/qa.mjs' design-snapshot --root <root> --issue <KEY> --config <конфиг> --issue-file <файл задачи> --dump <папка дампа> --project-id <uuid проекта>`, для доводки без проекта — `--polish-of <KEY>`), список перепроверки (если идёт), для `mobile` id заявки `sim-seats.mjs hold`, тестовый адрес/аккаунт/пространство и строка «Никаких тестовых записей на боевом»;
    - вернуть вердикт, ссылку на комментарий и результат `confirm-publication`.
 4. **Архив**: после ответа проверь `confirm-publication` и комментарий в Linear, затем вызови `archive_agent` с `stop: true`. Не опубликовано — напиши в ту же сессию через `message_agent`. Перепроверка новой сборки идёт новой сессией.
 
@@ -104,7 +104,7 @@ publication-body --launch-id <launch.id> > <тело.md>
 confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <файл> --attachment-id <id> --downloaded-file <файл>
 ```
 
-1. Назови сессию, сверь переданные управляющей сессией `root`, `config` и объект `workbench` (входные `workbench.mjs host`/`product` повторно не запускай) и прочитай задачу через `RetrieveEntities`.
+1. Назови сессию, сверь переданные сессией оркестратора `root`, `config` и объект `workbench` (входные `workbench.mjs host`/`product` повторно не запускай) и прочитай задачу через `RetrieveEntities`.
 2. Подготовь ожидания (подставь переданный `workbench`, `issue`, `issueId`, `projectId`) и сохрани их.
 3. Возьми свои модель и усилие из `agent-launch.mjs recorded` и открой проход (для Antigravity без транскрипта передавай `--family antigravity`; для `no-behavior` — `--video-omission-reason`). При отказе по модели/усилию рецепт не запускай и верни отказ.
 4. Проведи рецепт по [qa-recipes.md](qa-recipes.md), переведи видео: `qa.mjs video --from <запись> --to <launch.mainVideo>`.

@@ -68,11 +68,11 @@ test("preparation requires mono-idea consent, skips owner-led, and treats lone r
             { id: "c3", createdAt: "2026-12-23T17:43:25Z", body: "mono-package: start project=11111111-1111-4111-8111-111111111111 issues=T1:MONO-1143,T2:MONO-1144 by=idea" },
           ],
         },
-        // Ready via mono-package: ready (20m)
+        // Ready via mono-package: ready (20m) with new lead line «Ведёт сессия проекта.»
         {
           id: "66666666-6666-4666-8666-666666666666", entityName: "Project", identifier: "P-MONO-504", name: "Готов через ready",
           comments: [
-            { id: "l1", createdAt: "2026-12-23T13:00:00Z", body: "mono-idea: approved project=66666666-6666-4666-8666-666666666666 sha256=eee" },
+            { id: "l1", createdAt: "2026-12-23T13:00:00Z", body: "Ведёт сессия проекта.\nmono-idea: approved project=66666666-6666-4666-8666-666666666666 sha256=eee consent=start" },
             { id: "l2", createdAt: "2026-12-23T13:20:00Z", body: "mono-package: ready project=66666666-6666-4666-8666-666666666666 version=1" },
           ],
         },

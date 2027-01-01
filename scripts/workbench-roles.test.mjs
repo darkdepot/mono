@@ -359,10 +359,10 @@ test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-i
   const read = rel => fs.readFileSync(path.join(packRoot, rel), 'utf8');
   // Project-session short package path (MONO-1145), opt-in Second Voice/Review/Check, owner explicit stop kept.
   assert.doesNotMatch(read('skills/orchestrator/SKILL.md'), /короткий пакет прямо в этой сессии/i);
-  assert.match(read('skills/orchestrator/SKILL.md'), /отдельную сессию проекта/i);
+  assert.match(read('skills/orchestrator/SKILL.md'), /сесси\S+ (?:идеи|проекта)/i);
   assert.match(read('skills/orchestrator/SKILL.md'), /явный стоп владельца/i);
   assert.match(read('skills/orchestrator/references/stages.md'), /Сессия проекта и короткий пакет/);
-  assert.match(read('skills/orchestrator/references/stages.md'), /Ведёт оркестратор\./);
+  assert.match(read('skills/orchestrator/references/stages.md'), /Ведёт сессия проекта\./);
   assert.match(read('skills/orchestrator/references/stages.md'), /Ведёт владелец\./);
   assert.match(read('references/second-voice.md'), /добровольн|opt-in/i);
   assert.match(read('skills/handoff/references/review.md'), /добровольн/i);
