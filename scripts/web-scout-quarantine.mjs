@@ -41,7 +41,7 @@ export function quarantineEnvironment(route, source = process.env, { tmpDir } = 
 
 export function buildPublicMcpConfig(source = process.env) {
   const exaKey = typeof source?.EXA_API_KEY === "string" ? source.EXA_API_KEY.trim() : "";
-  const niaKey = typeof source?.NIA_API_KEY === "string" ? source.NIA_API_KEY.trim() : "";
+  const githitsToken = typeof source?.GITHITS_API_TOKEN === "string" ? source.GITHITS_API_TOKEN.trim() : "";
   const exaTools = exaKey
     ? "web_search_exa,web_fetch_exa,web_search_advanced_exa,agent_tools"
     : "web_search_exa,web_fetch_exa,web_search_advanced_exa";
@@ -55,11 +55,11 @@ export function buildPublicMcpConfig(source = process.env) {
     grep: { type: "http", url: "https://mcp.grep.app" },
     context7: { type: "http", url: "https://mcp.context7.com/mcp" },
   };
-  if (niaKey) {
-    mcpServers.nia = {
+  if (githitsToken) {
+    mcpServers.githits = {
       type: "http",
-      url: "https://apigcp.trynia.ai/mcp",
-      headers: { Authorization: `Bearer ${niaKey}` },
+      url: "https://mcp.githits.com",
+      headers: { Authorization: `Bearer ${githitsToken}` },
     };
   }
   return { mcpServers };
