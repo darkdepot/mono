@@ -668,6 +668,84 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
   }
 });
 
+test('MONO-1471: hostKind honors CLAUDE_CODE_SESSION_ID only after terminal/desktop and under a live Workbench Claude worker', async t => {
+  const hostModule = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
+  const fReg = fixture(t, 'claude', 'handoff', 'work', false, 'demo', undefined, { outside: true });
+  delete fReg.env.CLAUDE_SESSION_ID;
+  const regSessionsDir = path.join(fReg.env.CLAUDE_CONFIG_DIR, 'sessions');
+  for (const entry of fs.readdirSync(regSessionsDir)) fs.unlinkSync(path.join(regSessionsDir, entry));
+  const regWorkerDir = path.join(fReg.env.HOME, '.linear/local-coding-worker/other-worktree');
+  const regOutside = path.join(fReg.env.HOME, 'elsewhere');
+  fs.mkdirSync(regWorkerDir, { recursive: true });
+  fs.mkdirSync(regOutside, { recursive: true });
+  const worker = fReg.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
+  const claudeBin = fReg.env.HOME + '/.local/share/claude/release/claude';
+  const shellStub = chainStub(fReg.env.HOME, ['/bin/zsh']);
+  const claudeUnderWorkerStub = chainStub(fReg.env.HOME, ['/bin/zsh', claudeBin, worker]);
+  const denyPsStub = chainStub(fReg.env.HOME, []);
+
+  const readCase = (baseEnv, stub, extra, cwd) => {
+    const out = spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import { hostKind, workbenchClient } from ${JSON.stringify(hostModule)}; console.log(JSON.stringify([hostKind(), workbenchClient()]));`],
+    {
+      cwd,
+      env: {
+        ...baseEnv,
+        TERM_PROGRAM: '', TMUX: '', SSH_TTY: '', CLAUDE_DESKTOP: '', ELECTRON_RUN_AS_NODE: '',
+        CLAUDE_CONFIG_DIR: '', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: session,
+        ...extra,
+        NODE_OPTIONS: '--import=' + pathToFileURL(stub).href,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+
+  for (const [label, extra, expectedByDir] of [
+    ['terminal', { TERM_PROGRAM: 'ghostty' }, [['cli', 'claude'], ['cli', 'claude'], ['cli', 'claude']]],
+    ['tmux', { TMUX: '/tmp/tmux-1000/default,1,0' }, [['cli', 'claude'], ['cli', 'claude'], ['cli', 'claude']]],
+    ['ssh', { SSH_TTY: '/dev/ttys001' }, [['cli', 'claude'], ['cli', 'claude'], ['cli', 'claude']]],
+    ['Claude Desktop', { CLAUDE_DESKTOP: '1' }, [['desktop', 'claude'], ['desktop', 'claude'], ['desktop', 'claude']]],
+    ['Electron Desktop', { ELECTRON_RUN_AS_NODE: '1' }, [['desktop', 'claude'], ['desktop', 'claude'], ['desktop', 'claude']]],
+  ]) {
+    for (const [index, [place, dir]] of [['worker folder', regWorkerDir], ['registered folder', fReg.cwd], ['outside', regOutside]].entries()) {
+      await t.test(`CLAUDE_CODE_SESSION_ID in ${label} (${place})`, () => {
+        assert.deepEqual(readCase(fReg.env, claudeUnderWorkerStub, extra, dir), expectedByDir[index]);
+      });
+    }
+  }
+
+  await t.test('live Claude under Workbench worker in worker folder -> workbench', () => {
+    assert.deepEqual(readCase(fReg.env, claudeUnderWorkerStub, {}, regWorkerDir), ['workbench', 'claude']);
+  });
+  await t.test('live Claude under Workbench worker in registered folder -> workbench', () => {
+    assert.deepEqual(readCase(fReg.env, claudeUnderWorkerStub, {}, fReg.cwd), ['workbench', 'claude']);
+  });
+  await t.test('live Claude under Workbench worker outside both folders -> legacy', () => {
+    assert.deepEqual(readCase(fReg.env, claudeUnderWorkerStub, {}, regOutside), ['legacy', 'claude']);
+  });
+  await t.test('CLAUDE_CODE_SESSION_ID with only shell in process chain (registered folder) -> legacy', () => {
+    assert.deepEqual(readCase(fReg.env, shellStub, {}, fReg.cwd), ['legacy', 'claude']);
+  });
+  await t.test('malformed CLAUDE_CODE_SESSION_ID without Claude in process chain (registered folder) -> legacy', () => {
+    assert.deepEqual(readCase(fReg.env, shellStub, { CLAUDE_CODE_SESSION_ID: '../bad id!' }, fReg.cwd), ['legacy', 'claude']);
+  });
+  await t.test('CLAUDE_CODE_SESSION_ID when ps is unavailable (registered folder) -> legacy', () => {
+    assert.deepEqual(readCase(fReg.env, denyPsStub, {}, fReg.cwd), ['legacy', 'claude']);
+  });
+  await t.test('unreadable registration + foreign folder + live Claude not under worker -> legacy', () => {
+    const fBroken = fixture(t, 'claude', 'handoff', 'work', false, 'demo', undefined, { outside: true });
+    delete fBroken.env.CLAUDE_SESSION_ID;
+    const brokenOutside = path.join(fBroken.env.HOME, 'foreign');
+    fs.mkdirSync(brokenOutside, { recursive: true });
+    // Break the registered checkout path so registeredCheckout() fails closed and returns true.
+    fs.rmSync(path.join(fBroken.cwd, '.git'), { recursive: true, force: true });
+    const brokenStub = chainStub(fBroken.env.HOME, ['/bin/zsh', claudeBin]);
+    assert.deepEqual(readCase(fBroken.env, brokenStub, {}, brokenOutside), ['legacy', 'claude']);
+  });
+});
+
 test('MONO-1468: Claude chat opened in another folder uses CLAUDE_CODE_SESSION_ID before folder search, while CLAUDE_SESSION_ID wins when both are set', t => {
   const f = fixture(t, 'claude');
   const hostModule = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;

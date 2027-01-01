@@ -1143,7 +1143,7 @@ A worker death of any cause, including before Codex emits
 same attempt at the watcher time (1, 5 or 15 minutes, then every 15). A second
 identical failure without progress parks with the resume, retry and retire
 commands (an overload or a short 429 after its third retry, `usage-limit` at once). See [attempts and progress](skills/orchestrator/references/delivery.md#ожидания-со-сроком-и-события-сторожа). Dispatch and launch
-lock only per-attempt local writes (`locks/<ISSUE>.lock`, with brief `workers.lock` for registry updates and zero network calls under lock), start directly without watcher PID/pulse or `control.state` admission (explicit owner `control.halt: true` still stops launch, and dead/stale PIDs in `workers.json` do not block new attempts). Collector
+lock only per-attempt local writes (`locks/<ISSUE>.lock`, reclaimed from dead holders, with brief `workers.lock` for registry updates and zero network calls under lock; cross-repo predecessor `merge.json` `repo` checks run via read-only `gh api` before taking the lock), start directly without watcher PID/pulse or `control.state` admission (explicit owner `control.halt: true` still stops launch, dead/stale recorded PIDs in `workers.json` do not block new attempts, and a temporary `pendingSpawn` marker written before spawn blocks `dispatch`, `resume`, `retire`, and `stop` until no live process uses its `tempDir` or the Mac reboots). Collector
 admissions use `launch.lock`. The collector admits each round request into the
 host-owned ledger (`consumed/KEY-aN/rounds/`): a new collectionId only after every
 earlier round has a result, the same collectionId never with another request, and
@@ -2349,7 +2349,7 @@ A worker and its code reviewer of one family are allowed; the launch result, its
 
 Model identifiers are passed directly to the selected host without Mono-side
 model allowlists or pre-launch login refusals (`scripts/login-preflight.mjs`);
-short Claude names are passed to the host as is. If the
+short Claude names (`opus`, `sonnet`, `haiku`, `fable`) are passed as is to Claude and rejected uniformly across all roles at launch and in `settings-show.mjs` on Antigravity (`project-config.mjs --check` catches review roles; existing pinned attempts keep working on their recorded pins) and Codex. If the
 installed host refuses an unknown model at runtime, the worker's death records
 `cause=model` (for example Claude Code's `[claude-code:unrecognized_model]`
 stderr line or provider 404 / `not_found_error`), the next attempt does not
@@ -2770,7 +2770,7 @@ Workbench support must revoke readiness and preserve personal edits.
 ### Workbench session checks
 
 Host and adapter selection (`scripts/workbench-host.mjs`) reads passed context
-(`MONO_HOST`, `MONO_WORKBENCH_CLIENT`, `CLAUDE_SESSION_ID`, `CLAUDE_CONFIG_DIR`,
+(`MONO_HOST`, `MONO_WORKBENCH_CLIENT`, `CLAUDE_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CONFIG_DIR`,
 `ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, terminal/Desktop
 variables, registered checkouts and profile session files) without refusing commands by
 launch location. With `CODEX_THREAD_ID` or `ANTIGRAVITY_*`, the topmost client in the process
