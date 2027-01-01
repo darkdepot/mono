@@ -2186,8 +2186,6 @@ const STRING_PINS = [
   ["skills/handoff/references/record.md", "неделимая:"],
   ["skills/handoff/references/record.md", "Размер:"],
   ["templates/issue.md", "Размер:"],
-  ["templates/issue.md", "Риск:"],
-  ["templates/issue.md", ">>> **Для агента**"],
   ["skills/review/references/inputs-before-work.md", "цель"],
   // MONO-522: polish closure mode; behavior lives in qa-gate fixtures.
   ["skills/orchestrator/references/delivery.md", "main-final"],
@@ -2669,6 +2667,8 @@ const MACHINE_TOKENS = new Set([
   ".agents/mono.config.json",
   ".orchestrator/",
   "Риск:",
+  "tiny|standard|deep|risky",
+  "Зависимости:",
   ">>> **Для агента**",
   "Допустимые вердикты ревью:",
   "Доказательство правки/скорости:",
@@ -2896,6 +2896,18 @@ function validateDocumentSkeleton() {
   for (const [file, token] of STRING_PINS) assertIncludes(file, token);
   for (const [file, heading] of REQUIRED_HEADINGS) {
     if (!read(file).split("\n").some((line) => /^#{1,6}\s+/.test(line) && line.replace(/^#{1,6}\s+/, "").trim() === heading)) fail(`${file}: missing required heading ${heading}`);
+  }
+  // MONO-1499: check risk, size, dependencies and folded agent block inside the first markdown block of templates/issue.md.
+  const issueFence = /^```markdown\r?\n([\s\S]*?)^```[ \t]*$/m.exec(read("templates/issue.md"))?.[1] ?? "";
+  if (!issueFence) fail("templates/issue.md: missing markdown template block");
+  else {
+    for (const token of ["Риск:", "tiny|standard|deep|risky", "Размер:", "Зависимости:", ">>> **Для агента**"]) {
+      if (requireMachineToken(token) && !issueFence.includes(token))
+        fail(`templates/issue.md: markdown template block missing ${token}`);
+    }
+    const foldStart = issueFence.indexOf(">>> **Для агента**");
+    const hasClose = foldStart >= 0 && issueFence.slice(foldStart).split(/\r?\n/).some((line) => line.trim() === ">>>");
+    if (!hasClose) fail("templates/issue.md: markdown template block missing closing >>>");
   }
   // MONO-481: the screen check section names the pin and the host result it waits for.
   const screenSection = documentSection(read("skills/orchestrator/references/delivery.md"), "Сверка экранов до ревью");
@@ -3283,6 +3295,8 @@ function validateAe6Fixtures(mode = "all", sourceRoot = root) {
     negative("arbitrary sentence pin", () => change("scripts/validate-workflow.mjs", (text) => text.replace(
       "\n    validateDocumentSkeleton();", '\n    assertIncludes("README.md", "This arbitrary sentence must never become a pin.");\n    validateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
     negative("contract edited without fingerprint refresh", () => change("references/contracts/issue.md", (text) => text + "\nFixture edit.\n"), "fingerprint");
+    negative("issue template risk line and closing agent fold removed", () => change("templates/issue.md", (text) => text
+      .replace(/^Риск:[^\n]*\n/m, "").replace(/\n>>>\n```/m, "\n```")), "markdown template block missing");
     negative("forbidden template heading", () => change("templates/project.md", (text) => text.replace(
       "# Что\n", "# Lifecycle\n\n# Что\n")), "forbidden workflow heading Lifecycle");
     negative("report field removed", () => change("references/worker-contract.md", (text) => text.replace(
