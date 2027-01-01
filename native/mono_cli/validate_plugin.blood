@@ -1,13 +1,167 @@
 namespace mono_cli
 
-pub fn run_validate_plugin(_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
-    std.sys.Stdio.eprintln("mono: validate-plugin is not implemented yet")
-    1u8
+priv const RUSSIAN_STAGES: [str; 15] = [
+    "initiative", "idea", "research", "discovery", "design",
+    "tech-evaluation", "handoff", "issue", "delivery", "implementation",
+    "ship", "qa", "deploy", "orchestrator", "review",
+]
+priv const SEMVER_PATTERN: str = "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
+priv const PLUGIN_PATH_PATTERN: str = "(?<![A-Za-z0-9_/.-])((?:<(?:корень|pack-root)>/)?(?:skills|references|templates|scripts|evals)/[A-Za-z0-9_./-]+\\.(?:md|mjs|json))(?![A-Za-z0-9_.-])"
+pub const KORE_PREFIX: str = "<корень>/"
+pub const PACK_ROOT_PREFIX: str = "<pack-root>/"
+
+pub fn write_out_text(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("mono: stdout write failed: ${kind.message()}"); return 1u8 },
+    }
+    0u8
 }
 
-test "validate-plugin stub reports unimplemented to stderr with non-zero code" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
-        assert dispatch(["validate-plugin"]) != 0u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("validate-plugin is not implemented yet")
+pub fn fs_stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+pub fn fs_exists_follow(path: str) -> bool needs { std.sys.Fs } { fs_stat_follow(path).is_some() }
+
+pub fn resolve_lexical(base: str, rel: str) -> str { std.path.normalize(std.path.join(base, rel)) }
+
+pub fn resolve_abs_input(raw: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if raw.starts_with("/") { return std.path.normalize(raw) }
+    std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, raw))
+}
+
+pub fn skill_prefix_of(file: str) -> Option<str> {
+    if !file.starts_with("skills/") { return .None }
+    match (try file[7u64..file.len()].find("/")) {
+        .Ok(idx) => if idx == 0u64 { .None } else { .Some(file[0u64..8u64 + idx].clone()) },
+        .Err(_) => .None,
     }
+}
+
+pub fn is_russian_stage(file: str) -> bool {
+    let .Some(prefix) = skill_prefix_of(file) else { return false }
+    let name = prefix[7u64..prefix.len() - 1u64]
+    for i in 0u64..15u64 { if RUSSIAN_STAGES[i] == name { return true } }
+    false
+}
+
+pub fn resolve_skill_path(root: str, file: str, named: str) -> str needs { std.sys.Fs } {
+    if named.starts_with(KORE_PREFIX) { return resolve_lexical(root, named[KORE_PREFIX.len()..named.len()].clone()) }
+    if named.starts_with(PACK_ROOT_PREFIX) { return resolve_lexical(root, named[PACK_ROOT_PREFIX.len()..named.len()].clone()) }
+    if skill_prefix_of(file) is .Some(skill) {
+        if named.starts_with("references/") && (is_russian_stage(file) || fs_exists_follow(std.path.join(std.path.join(root, skill), "references"))) {
+            return resolve_lexical(root, std.path.join(skill, named))
+        }
+        if named.starts_with("templates/") && fs_exists_follow(std.path.join(std.path.join(root, skill), "templates")) {
+            return resolve_lexical(root, std.path.join(skill, named))
+        }
+    }
+    resolve_lexical(root, named)
+}
+
+pub fn extract_plugin_paths(text: str, matcher: regex.PcreMatcher) -> Vec<str> fails { regex.MatchLimitExceeded } {
+    let hay: [u8] = text
+    let sc = matcher.scratch()
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    let at: u64 = 0u64
+    while at <= hay.len() {
+        let .Some(span) = matcher.try_find_at_scratch(hay, at, mut sc)? else { break }
+        let item = text[span.lo..span.hi].clone()
+        if seen.insert(item.clone()) { out.push(move item) }
+        at = if span.hi > span.lo { span.hi } else { span.hi + 1u64 }
+    }
+    out
+}
+
+priv fn json_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) { .Some(v) => v.as_str(), .None => .None }
+}
+
+priv fn check_skills_dir_entry(root: str, skills_dir: str, value: view std.json.Value) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(dir) = value.as_str() else { return false }
+    if !dir.starts_with("./") || resolve_lexical(root, dir) != skills_dir { return false }
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(skills_dir))?.kind == std.sys.FileKind.Dir
+}
+
+priv fn check_manifest(root: str, skills_dir: str, file: str, semver: regex.Matcher, mut failures: Vec<str>) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(std.path.join(root, file)) catch {
+        std.sys.IoError { kind, .. } => { failures.push("$file: ${kind.message()}"); return },
+        std.Malformed { .. } => { failures.push("$file: invalid UTF-8"); return },
+    }
+    let manifest = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => { failures.push("$file: invalid JSON"); return },
+    }
+    if manifest.is_null() { failures.push("$file: manifest must be a JSON object"); return }
+    let ver_ok = match json_str_field(manifest, "version") { .Some(s) => regex.is_match(semver, s), .None => false }
+    if !ver_ok { failures.push("$file: version must be valid semver") }
+    let name_ok = match json_str_field(manifest, "name") { .Some(s) => s == "mono", .None => false }
+    if !name_ok { failures.push("$file: name must be mono") }
+    let default_skills = std.json.Value.Str { value: "./skills/" }
+    let skills_ok = match manifest.get_view("skills") {
+        .None => check_skills_dir_entry(root, skills_dir, default_skills) catch { std.sys.IoError { kind, .. } => { failures.push("$file: ${kind.message()}"); return } },
+        .Some(v) => if v.is_null() {
+            check_skills_dir_entry(root, skills_dir, default_skills) catch { std.sys.IoError { kind, .. } => { failures.push("$file: ${kind.message()}"); return } }
+        } else if v.is_array() {
+            let ok = v.len() > 0u64
+            for i in 0u64..v.len() {
+                if !ok { break }
+                if v.at_view(i) is .Some(item) {
+                    ok = check_skills_dir_entry(root, skills_dir, item) catch { std.sys.IoError { kind, .. } => { failures.push("$file: ${kind.message()}"); return } }
+                } else { ok = false }
+            }
+            ok
+        } else {
+            check_skills_dir_entry(root, skills_dir, v) catch { std.sys.IoError { kind, .. } => { failures.push("$file: ${kind.message()}"); return } }
+        },
+    }
+    if !skills_ok { failures.push("$file: skills must resolve to the pack skills directory") }
+}
+
+pub fn check_plugin(root_in: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, regex.Refused, regex.MatchLimitExceeded } {
+    let root = resolve_abs_input(root_in)?
+    let semver = regex.Matcher.compile(SEMVER_PATTERN, regex.CompileOptions {})?
+    let path_re = regex.compile_pcre(PLUGIN_PATH_PATTERN)?
+    let failures: Vec<str> = []
+    let version = std.sys.Fs.read_text(std.path.join(root, "VERSION"))?.trim()
+    if !regex.is_match(semver, version) { failures.push("VERSION: invalid semver ($version)") }
+    let skills_dir = resolve_lexical(root, "skills")
+    check_manifest(root, skills_dir, ".claude-plugin/plugin.json", semver, mut failures)
+    check_manifest(root, skills_dir, ".codex-plugin/plugin.json", semver, mut failures)
+    if fs_exists_follow(std.path.join(root, "plugin.json")) { failures.push("root plugin.json is forbidden") }
+    let root_prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    for entry in std.sys.Fs.list(std.path.join(root, "skills"))? {
+        if entry.kind != std.sys.FileKind.Dir { continue }
+        let file = "skills/${entry.name}/SKILL.md"
+        let text = std.sys.Fs.read_text(std.path.join(root, file))?
+        for named in extract_plugin_paths(text, path_re)? {
+            let resolved = resolve_skill_path(root, file, named)
+            let is_file = match fs_stat_follow(resolved) { .Some(st) => st.kind == std.sys.FileKind.File, .None => false }
+            if !resolved.starts_with(root_prefix) || !is_file { failures.push("$file: missing pack file $named") }
+        }
+    }
+    failures
+}
+
+pub fn run_validate_plugin(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let explicit_root: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--root" && i + 1u64 < args.len() && !args[i + 1u64].is_empty() { explicit_root = .Some(args[i + 1u64].clone()); i = i + 2u64 }
+        else if arg == "--help" || arg == "-h" { return write_out_text("Usage: mono validate-plugin [--root <pack-root>]\n") }
+        else { std.sys.Stdio.eprintln("validate-plugin: Unknown or incomplete argument: $arg"); return 1u8 }
+    }
+    let .Some(root) = find_repo_root(explicit_root) else {
+        std.sys.Stdio.eprintln("validate-plugin: repository root not found from current directory (expected VERSION and skills/); pass --root <dir>")
+        return 2u8
+    }
+    let failures = check_plugin(root) catch {
+        std.sys.IoError { kind, path, .. } => { std.sys.Stdio.eprintln("validate-plugin: ${kind.message()}: $path"); return 1u8 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("validate-plugin: invalid UTF-8"); return 1u8 },
+        regex.Refused { .. } => { std.sys.Stdio.eprintln("validate-plugin: regex compile error"); return 1u8 },
+        regex.MatchLimitExceeded { .. } => { std.sys.Stdio.eprintln("validate-plugin: regex match limit exceeded"); return 1u8 },
+    }
+    if !failures.is_empty() { std.sys.Stdio.eprintln(std.text.join(failures, "\n")); return 1u8 }
+    write_out_text("Plugin manifests and skill paths verified.\n")
 }

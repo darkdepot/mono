@@ -1,0 +1,146 @@
+namespace mono_cli
+
+priv fn write_rb_mem(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, content)?
+}
+
+priv fn assert_abs_in_temp_rb(temp_root: str, target: str) {
+    assert temp_root.starts_with("/")
+    assert target.starts_with("/")
+    let prefix = if temp_root.ends_with("/") { temp_root.clone() } else { "$temp_root/" }
+    assert target.starts_with(prefix)
+}
+
+test "read-budget formats quarter tokens and sorts paths with localeCompare order" {
+    assert format_quarter(0u64) == "0"
+    assert format_quarter(1u64) == "0.25"
+    assert format_quarter(2u64) == "0.5"
+    assert format_quarter(3u64) == "0.75"
+    assert format_quarter(1396u64) == "349"
+    assert format_quarter(2437u64) == "609.25"
+    assert format_quarter(5546u64) == "1386.5"
+    assert format_quarter(6295u64) == "1573.75"
+
+    assert locale_cmp_paths("skills/ship/references/a.md", "skills/ship/SKILL.md") == std.Ordering.Less
+    assert locale_cmp_paths("a_b", "a-b") == std.Ordering.Less
+    assert locale_cmp_paths("a-b", "a.b") == std.Ordering.Less
+    assert locale_cmp_paths("a.b", "a/b") == std.Ordering.Less
+    assert locale_cmp_paths("aB", "Ab") == std.Ordering.Less
+}
+
+test "read-budget parses fences, tiers, mandatory mode, inline verbs, and role links" {
+    let m = compile_budget_matchers()?
+    let md = "Прочитай сразу: `references/start.md`.\nПрочитай, когда:\n- `<корень>/references/cond.md` — условие.\n\n```md\nRead `references/fenced.md`.\n```\n\nResolve [role:code-review](model-policy.md#roles).\nSee `references/mention-only.md`.\nFollow `references/inline.md`.\n"
+    let all = reading_paths_with(md, true, m)?
+    assert all.contains("references/start.md")
+    assert all.contains("<корень>/references/cond.md")
+    assert all.contains("model-policy.md")
+    assert all.contains("references/inline.md")
+    assert !all.contains("references/fenced.md")
+    assert !all.contains("references/mention-only.md")
+
+    let mand = reading_paths_with(md, false, m)?
+    assert mand.contains("references/start.md")
+    assert !mand.contains("<корень>/references/cond.md")
+}
+
+test "read-budget warns without failing on overrun, missing input, corpus escape, and skips ledger.md" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let skill_text = "Read now:\n1. `AGENTS.md`\n\nRead when:\n- `missing.md` — optional.\n- `ledger.md` — state.\n- `../../../escape.md` — outside.\n"
+        write_rb_mem("/pack/skills/delivery/SKILL.md", skill_text)?
+        write_rb_mem("/pack/skills/implementation/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
+        write_rb_mem("/pack/skills/ship/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
+        write_rb_mem("/pack/skills/deploy/SKILL.md", "# Deploy\n")?
+        let big = std.bytes.Bytes.with_capacity(READ_BUDGET_MAX_BYTES)
+        for _ in 0u64..READ_BUDGET_MAX_BYTES { big.push_byte(120u8) }
+        write_rb_mem("/pack/AGENTS.md", big.to_str()?)?
+
+        assert dispatch(["read-budget", "--root", "/pack", "--advisory"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("Read budget: ")
+        assert out.contains("; remaining -")
+        assert out.contains("; WARNING\n")
+        assert out.contains("Deploy: ")
+        assert err.contains("warning: skills/delivery/SKILL.md: missing reading input missing.md")
+        assert err.contains("warning: skills/delivery/SKILL.md: reading input escapes corpus: ../../../escape.md")
+        assert !err.contains("ledger.md")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["read-budget", "--root", "/pack", "--skill", "deploy", "--json"]) == 0u8
+        let json_out = std.sys.Stdio.Capture.stdout_text()?
+        assert json_out.contains("\"ceiling_bytes\": 23000")
+        assert json_out.contains("\"within_ceiling\": true")
+        assert json_out.contains("\"warnings\": []")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["read-budget", "--skill", "INVALID"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Read budget: Unknown or incomplete argument: --skill")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["read-budget"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("repository root not found")
+    }
+}
+
+test "read-budget keeps primary report when deploy skill is missing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        write_rb_mem("/pack/skills/delivery/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
+        write_rb_mem("/pack/skills/implementation/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
+        write_rb_mem("/pack/skills/ship/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
+        write_rb_mem("/pack/AGENTS.md", "# agents\n")?
+
+        assert dispatch(["read-budget", "--root", "/pack", "--advisory"]) == 1u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("AGENTS.md")
+        assert out.contains("Read budget: ")
+        assert !out.contains("Deploy: ")
+        assert err.contains("Read budget: ")
+        assert err.contains("skills/deploy/SKILL.md")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["read-budget", "--root", "/pack", "--json"]) == 1u8
+        let jout = std.sys.Stdio.Capture.stdout_text()?
+        let jerr = std.sys.Stdio.Capture.stderr_text()?
+        assert jout.contains("\"ceiling_bytes\": 99882")
+        assert jerr.contains("Read budget: ")
+        assert jerr.contains("skills/deploy/SKILL.md")
+    }
+}
+
+test "read-budget catches symlink escape via realpath and deduplicates in-root symlinks in TempDir" {
+    provide { std.sys.Host } {
+      provide { std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("mono-rb-symlink-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let outside = dir.join("outside.md")?
+        let pack = dir.join("pack")?
+        let skill = "$pack/skills/delivery/SKILL.md"
+        let shared = "$pack/references/shared.md"
+        let alias = "$pack/references/alias.md"
+        let escape = "$pack/references/escape.md"
+        assert_abs_in_temp_rb(dir.path(), outside)
+        assert_abs_in_temp_rb(dir.path(), skill)
+        assert_abs_in_temp_rb(dir.path(), alias)
+        assert_abs_in_temp_rb(dir.path(), escape)
+
+        write_rb_mem(outside, "secret outside pack\n")?
+        write_rb_mem(shared, "shared content\n")?
+        write_rb_mem(skill, "Read now:\n1. `<pack-root>/references/shared.md`\n2. `<pack-root>/references/alias.md`\n3. `<pack-root>/references/escape.md`\n")?
+        std.sys.Fs.symlink(shared, alias)?
+        std.sys.Fs.symlink(outside, escape)?
+
+        assert dispatch(["read-budget", "--root", pack, "--skill", "delivery"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("warning: skills/delivery/SKILL.md: reading input escapes root: references/escape.md")
+        assert out.contains("references/shared.md")
+        assert !out.contains("references/alias.md")
+        assert !out.contains("outside.md")
+        assert out.contains("; 2 files; ")
+      }
+    }
+}
