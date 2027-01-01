@@ -1,0 +1,86 @@
+namespace mono_cli
+
+priv fn stat_follow_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    match st.kind {
+        .Symlink => {
+            let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+            let rst = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return .None }
+            .Some(rst.kind)
+        },
+        k => .Some(k),
+    }
+}
+
+// Resolves the repository root for native Mono subcommands (`docs-check`,
+// `read-budget`, `validate-plugin`). An explicit `--root` always wins.
+// Without `--root`, walks upward from `start_dir` (default `.`) to the first
+// ancestor containing both a `VERSION` file and a `skills/` directory.
+// Returns `.None` outside a repository so callers exit 2 without writing.
+pub fn find_repo_root(explicit_root: Option<str>, start_dir: str = ".") -> Option<str> needs { std.sys.Fs } {
+    if explicit_root is .Some(r) {
+        return .Some(r.clone())
+    }
+    let cur = std.sys.Fs.resolve(start_dir) catch {
+        std.sys.IoError { .. } => std.path.normalize_in(.Posix, start_dir),
+    }
+    loop {
+        if stat_follow_kind(std.path.join_in(.Posix, cur, "VERSION")) == .Some(.File)
+            && stat_follow_kind(std.path.join_in(.Posix, cur, "skills")) == .Some(.Dir) {
+            return .Some(move cur)
+        }
+        let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => return .None }
+        if parent == cur {
+            return .None
+        }
+        cur = move parent
+    }
+}
+
+test "find_repo_root prefers explicit --root and climbs to VERSION + skills/" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/repo/skills/idea")?
+        std.sys.Fs.make_dir_all("/work/repo/docs/stages")?
+        std.sys.write_text("/work/repo/VERSION", "1.0.0\n")?
+
+        assert find_repo_root(.Some("/custom"), "/work/repo/docs/stages") == .Some("/custom")
+        assert find_repo_root(.None, "/work/repo") == .Some("/work/repo")
+        assert find_repo_root(.None, "/work/repo/docs") == .Some("/work/repo")
+        assert find_repo_root(.None, "/work/repo/docs/stages") == .Some("/work/repo")
+
+        // Missing VERSION or wrong file kinds must not match
+        std.sys.Fs.make_dir_all("/only-skills/skills")?
+        assert find_repo_root(.None, "/only-skills") == .None
+
+        std.sys.Fs.make_dir_all("/only-version")?
+        std.sys.write_text("/only-version/VERSION", "1.0.0\n")?
+        assert find_repo_root(.None, "/only-version") == .None
+
+        std.sys.Fs.make_dir_all("/wrong-kinds/VERSION")?
+        std.sys.write_text("/wrong-kinds/skills", "not a dir\n")?
+        assert find_repo_root(.None, "/wrong-kinds") == .None
+    }
+}
+
+test "find_repo_root works on live filesystem TempDir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-repo-root-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let empty = dir.join("outside")?
+        assert empty.starts_with("${dir.path()}/")
+        std.sys.Fs.make_dir_all(empty)?
+        assert find_repo_root(.None, empty) == .None
+
+        let nested = dir.join("repo/docs/stages")?
+        let skills = dir.join("repo/skills")?
+        let version = dir.join("repo/VERSION")?
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.make_dir_all(skills)?
+        std.sys.write_text(version, "1.0.0\n")?
+
+        let repo = std.path.join_in(.Posix, root, "repo")
+        assert find_repo_root(.None, nested) == .Some(repo.clone())
+        assert find_repo_root(.Some("/explicit"), empty) == .Some("/explicit")
+    }
+}
