@@ -1,0 +1,603 @@
+namespace mono_sim_seats
+
+@derive(std.Eq, std.Show)
+pub struct GrantOutcome {
+    pub granted: Vec<str>,
+    pub abandoned: Vec<str>,
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn cmp_seq(a: std.json.Value, b: std.json.Value) -> std.Ordering { cmp_i64(j_i64(a, "seq"), j_i64(b, "seq")) }
+
+priv fn cmp_waiter(a: std.json.Value, b: std.json.Value) -> std.Ordering {
+    let by_time = std.text.cmp(j_str(a, "requestedAt"), j_str(b, "requestedAt"))
+    if by_time == std.Ordering.Equal { cmp_seq(a, b) } else { by_time }
+}
+
+priv fn of_product(tickets: Vec<std.json.Value>, product: str) -> Vec<std.json.Value> { tickets.filter(|t| j_str(t, "product") == product) }
+
+// The smallest declared seats among the product's live tickets.
+pub fn product_limit(tickets: Vec<std.json.Value>, product: str) -> Option<i64> {
+    let declared = of_product(tickets, product).filter(|t| is_live(j_str(t, "status"))).map(|t| j_i64(t, "seats", 1i64))
+    declared.sort()
+    if declared.is_empty() { .None } else { .Some(declared[0u64]) }
+}
+
+// Stale waiters are abandoned first: they neither take a seat nor lower a product limit. Each grant counts for the next.
+pub fn grant(tickets: Vec<std.json.Value>, seats: i64, stale_ids: Set<str>) -> GrantOutcome {
+    let waiting = tickets.filter(|t| j_str(t, "status") == "waiting")
+    waiting.sort_by(|a: std.json.Value, b: std.json.Value| cmp_waiter(a, b))
+    let ids = waiting.map(|t| j_str(t, "id"))
+    let live = tickets.filter(|t| is_live(j_str(t, "status")) && !stale_ids.contains(j_str(t, "id")))
+    let holders = live.filter(|t| is_holding(j_str(t, "status")))
+    let granted: Vec<str> = []
+    for t in waiting {
+        if stale_ids.contains(j_str(t, "id")) { continue }
+        if holders.len().to_i64() >= seats { break }
+        let product = j_str(t, "product")
+        if of_product(holders, product).len().to_i64() >= (product_limit(live, product) ?? seats) { continue }
+        granted.push(j_str(t, "id"))
+        holders.push(t.clone())
+    }
+    GrantOutcome { granted, abandoned: ids.filter(|id| stale_ids.contains(id)) }
+}
+
+priv fn close_ticket(move ticket: std.json.Value, status: str, at: str) -> std.json.Value fails { mono_kit.CmdError } {
+    jset_all(move ticket, [("status", jstr(status)), ("closedAt", jstr(at)), ("awaitingStop", std.json.Value.Null)])?
+}
+
+priv fn await_stop_ticket(move ticket: std.json.Value, at: str, reason: str) -> std.json.Value fails { mono_kit.CmdError } {
+    let stage = j_nonempty_str(ticket, "stage") ?? j_str(ticket, "status")
+    let waiting = std.json.object()
+    waiting.push("since", jstr(mono_settings.path_str(ticket, "awaitingStop.since") ?? at))
+    waiting.push("reason", jstr(reason))
+    jset_all(move ticket, [("stage", jstr(stage)), ("status", jstr("awaiting-stop")), ("awaitingStop", waiting.finish())])?
+}
+
+priv fn compact_ticket(ticket: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    for field in ["id", "generation", "key", "seq", "product", "productName", "seats", "kind", "issue", "label", "status", "requestedAt", "grantedAt", "closedAt", "verdicts"] {
+        if mono_settings.obj_get(ticket, field) is .Some(v) { b.push(field, v) }
+    }
+    b.push("compacted", std.json.Value.Bool { value: true })
+    b.push("session", std.json.Value.Null)
+    b.push("checks", mono_settings.empty_list())
+    b.finish()
+}
+
+priv fn has_stand_state(t: std.json.Value) -> bool {
+    is_truthy(t, "startingAt") || is_truthy(t, "readyAt") || is_truthy(t, "udid") || is_truthy(t, "run")
+}
+
+priv fn sweep_state(mut state: DbState, waiting_only: bool, at: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    for (id, t) in state.tickets.entries() {
+        let st = j_str(t, "status")
+        if !(if waiting_only { st == "waiting" } else { is_live(st) }) { continue }
+        let sess = parse_session_json(mono_settings.obj_get(t, "session"))
+        if sess.is_none() { fail seat_err("corrupt ticket session for $id") }
+        if session_alive(sess) { continue }
+        if st == "waiting" || st == "granted" {
+            if has_stand_state(t) { fail seat_err("corrupt ticket $id: $st ticket carries stand state") }
+            state.tickets.insert(id.clone(), close_ticket(t.clone(), "cancelled", at)?)
+        } else if st != "awaiting-stop" {
+            state.tickets.insert(id.clone(), await_stop_ticket(t.clone(), at, "session ended after stand starting")?)
+        }
+    }
+}
+
+// Grants free seats to fresh waiters and compacts tickets closed long ago; returns the machine's seats.
+priv fn settle(dir: str, mut state: DbState, at: str, mut ctx: StoreCtx) -> i64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    sweep_state(mut state, true, at)?
+    let stale_ids = Set.new<str>()
+    for (id, t) in state.tickets.entries() {
+        if j_str(t, "status") == "waiting" && stale_reason(t)?.is_some() { let _ = stale_ids.insert(id.clone()) }
+    }
+    let seats = machine_seats(dir, mut ctx)
+    let outcome = grant(state.tickets.values(), seats, stale_ids)
+    for (id, t) in state.tickets.entries() {
+        if outcome.abandoned.contains(id) { state.tickets.insert(id.clone(), close_ticket(t.clone(), "abandoned", at)?) }
+        else if outcome.granted.contains(id) { state.tickets.insert(id.clone(), jset_all(t.clone(), [("status", jstr("granted")), ("grantedAt", jstr(at))])?) }
+        else if !is_live(j_str(t, "status")) && !is_truthy(t, "compacted") && parse_iso_ms(j_str(t, "closedAt")) is .Some(closed) {
+            if (parse_iso_ms(at) ?? closed) - closed > KEEP_CLOSED_MS { state.tickets.insert(id.clone(), compact_ticket(t)) }
+        }
+    }
+    seats
+}
+
+// One BEGIN IMMEDIATE transaction: read, sweep dead sessions, the change, grant, write, COMMIT.
+pub fn transact<R>(
+    dir: str,
+    mut ctx: StoreCtx,
+    change: (mut DbState, str) -> R fails E,
+    post: (DbState, i64, R) -> R fails E,
+) -> R needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError, E } {
+    require_dir(dir, mut ctx)?
+    let db = open_database(dir, true)?
+    defer {
+        if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+        db.close()
+    }
+    let state = read_state(mut db, database_file(dir))?
+    let before = state.clone()
+    let at = format_iso_ms(now_ts(ctx))
+    sweep_state(mut state, false, at)?
+    let mid = change(mut state, at)?
+    let seats = settle(dir, mut state, at, mut ctx)?
+    write_state(mut db, mut state, before)?
+    let _ = db.exec("COMMIT") catch { e => fail seat_err(bsqlite.error_text(e)) }
+    post(state, seats, mid)?
+}
+
+priv fn ticket_of(state: DbState, id: str) -> std.json.Value fails { mono_kit.CmdError } {
+    let .Some(t) = state.tickets.lookup(id) else { fail seat_err("unknown ticket $id", EXIT_ERROR) }
+    t
+}
+
+// The current ticket of a key, else a live or finished qa-pass ticket saved under the earlier key form.
+priv fn ticket_of_key(state: DbState, key: std.json.Value) -> Option<std.json.Value> fails { mono_kit.CmdError } {
+    let base = ticket_id(key)?
+    if state.tickets.lookup(state.keys.lookup(base) ?? base) is .Some(t) { return .Some(t) }
+    if j_str(key, "kind") != "qa-pass" { return .None }
+    let target = mono_kit.canonical_json(key)?
+    let found: Option<std.json.Value> = .None
+    for cand in state.tickets.values() {
+        let .Some(ckey) = mono_settings.obj_get(cand, "key") else { continue }
+        if j_str(ckey, "kind") != "qa-pass" || !mono_settings.obj_has(ckey, "expectations") { continue }
+        if mono_settings.str_in(j_str(cand, "status"), ["cancelled", "abandoned"]) || mono_kit.canonical_json(without_expectations(ckey))? != target { continue }
+        let newer = match found { .Some(f) => j_i64(cand, "seq") > j_i64(f, "seq"), .None => true }
+        if newer { found = .Some(cand.clone()) }
+    }
+    found
+}
+
+priv fn items_of(ticket: std.json.Value, key: str) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
+    let .Some(std.json.Value.List { items }) = mono_settings.obj_get(ticket, key) else {
+        fail seat_err("corrupt ticket field $key: expected array")
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..items.len() {
+        if items[i].is_null() { fail seat_err("corrupt ticket field $key: null entry") }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+pub fn next_continuation(state: DbState, input: HoldInput) -> i64 fails { mono_kit.CmdError } {
+    let event = mono_kit.canonical_json(jset(ticket_key(input, 0i64), "continuation", std.json.Value.Null)?)?
+    let best: i64 = -1i64
+    for t in state.tickets.values() {
+        let .Some(key) = mono_settings.obj_get(t, "key") else { continue }
+        if !key.is_object() { continue }
+        let form = mono_kit.canonical_json(jset(normalize_ticket_key(key), "continuation", std.json.Value.Null)?)?
+        if form == event {
+            let cont = match mono_settings.obj_get(key, "continuation") {
+                .None => 0i64,
+                .Some(v) => match mono_settings.as_js_safe_int(v) {
+                    .Some(n) => if n >= 0i64 { n } else { fail seat_err("corrupt ticket key.continuation") },
+                    .None => fail seat_err("corrupt ticket key.continuation"),
+                },
+            }
+            best = std.num.max(best, cont)
+        }
+    }
+    if best < 0i64 { return 0i64 }
+    let .Some(latest) = ticket_of_key(state, ticket_key(input, best))? else { return best }
+    if j_str(latest, "status") != "stopped" { return best }
+    let final_verdict = items_of(latest, "verdicts")?.any(|v| mono_settings.str_in(j_str(v, "outcome"), ["passed", "failed"]))
+    if !final_verdict { best + 1i64 } else { best }
+}
+
+priv fn new_ticket_json(
+    id: str,
+    generation: i64,
+    key: std.json.Value,
+    seq: i64,
+    input: HoldInput,
+    session: Session,
+    at: str,
+) -> std.json.Value {
+    let pname = match input.product_name {
+        .Some(s) => if s.is_empty() { input.product.clone() } else { s },
+        .None => input.product.clone(),
+    }
+    let b = std.json.object()
+    b.push("id", jstr(id))
+    b.push("generation", std.json.Value.from_i64(generation))
+    b.push("key", key)
+    b.push("seq", std.json.Value.from_i64(seq))
+    b.push("product", jstr(input.product))
+    b.push("productName", jstr(pname))
+    b.push("seats", std.json.Value.from_i64(input.seats))
+    b.push("kind", jstr(input.kind))
+    b.push("issue", jopt_str(input.issue))
+    b.push("label", jopt_str(input.label))
+    b.push("root", jopt_str(input.root))
+    b.push("repo", jopt_str(input.repo))
+    b.push("session", session.to_json())
+    b.push("status", jstr("waiting"))
+    b.push("requestedAt", jstr(at))
+    b.push("grantedAt", std.json.Value.Null)
+    b.push("announced", std.json.Value.Bool { value: false })
+    b.push("attempt", std.json.Value.Null)
+    b.push("run", std.json.Value.Null)
+    b.push("udid", std.json.Value.Null)
+    b.push("awaitingStop", std.json.Value.Null)
+    b.push("checks", mono_settings.empty_list())
+    b.push("verdicts", mono_settings.empty_list())
+    b.push("closedAt", std.json.Value.Null)
+    b.finish()
+}
+
+pub fn request(
+    raw_input: HoldInput,
+    dir: str,
+    session_override: Option<Session>,
+    mut ctx: StoreCtx,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    validate_request(raw_input)?
+    ensure_dir(dir, mut ctx)?
+    let input = raw_input.clone()
+    if input.kind == "screen-check" && input.design.is_none() {
+        let root = input.root ?? ""
+        let issue = input.issue ?? ""
+        input.design = screen_design_digest(root, issue) catch { e => fail mono_kit.io_err(e) }
+    }
+    let recorded = match session_override {
+        .Some(s) => s,
+        .None => find_session(input.session)?,
+    }
+    transact<std.json.Value>(
+        dir,
+        mut ctx,
+        |mut state, at| {
+            let cont_num = match input.continuation {
+                Continuation.Auto => next_continuation(state, input)?,
+                Continuation.Num(n) => n,
+                Continuation.Invalid => fail seat_err("--continuation must be auto or an integer >= 0", EXIT_USAGE),
+            }
+            let key = ticket_key(input, cont_num)
+            let base = ticket_id(key)?
+            let id = state.keys.lookup(base) ?? base.clone()
+            let existing = state.tickets.lookup(id)
+            if existing.is_none() {
+                if ticket_of_key(state, key)? is .Some(old) {
+                    return jstr(j_str(old, "id"))
+                }
+            }
+            let need_new = match existing {
+                .None => true,
+                .Some(t) => {
+                    let st = j_str(t, "status")
+                    st == "cancelled" || st == "abandoned"
+                },
+            }
+            if need_new {
+                if state.keys.lookup(base).is_none() {
+                    let prefix = "$base-"
+                    for (other_id, _) in state.tickets.entries() {
+                        if other_id.starts_with(prefix) {
+                            fail seat_err("missing keys mapping for $base while $other_id exists; refusing to create duplicate or overwrite")
+                        }
+                    }
+                }
+                let generation = match existing {
+                    .Some(t) => {
+                        let gen_val = match mono_settings.obj_get(t, "generation") {
+                            .None => 1i64,
+                            .Some(v) => match mono_settings.as_js_safe_int(v) {
+                                .Some(g) => if g >= 1i64 { g } else { fail seat_err("corrupt ticket generation for $id") },
+                                .None => fail seat_err("corrupt ticket generation for $id"),
+                            },
+                        }
+                        gen_val + 1i64
+                    },
+                    .None => 1i64,
+                }
+                id = if generation == 1i64 { base.clone() } else { "$base-$generation" }
+                if state.tickets.lookup(id).is_some() {
+                    fail seat_err("ticket id $id already exists; refusing to overwrite")
+                }
+                state.keys.insert(base, id.clone())
+                state.seq = state.seq + 1i64
+                let t = new_ticket_json(id, generation, key, state.seq, input, recorded, at)
+                state.tickets.insert(id.clone(), move t)
+            }
+            jstr(id)
+        },
+        |state, _seats, id_val| {
+            let tid = id_val.as_str() ?? ""
+            ticket_view(ticket_of(state, tid)?)?
+        },
+    )?
+}
+
+// One change of one ticket: the ticket to store (none leaves it as it is), the exit code and the reason.
+priv struct Change {
+    ticket: Option<std.json.Value> = .None,
+    code: u8 = EXIT_OK,
+    problem: Option<str> = .None,
+}
+
+// The returned ticket shows its state after this transaction's grant.
+priv fn transition(
+    tid: str,
+    dir: str,
+    mut ctx: StoreCtx,
+    change: (std.json.Value, str) -> Change fails E,
+) -> TransitionResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError, E } {
+    transact<TransitionResult>(
+        dir,
+        mut ctx,
+        |mut state, at| {
+            let done = change(ticket_of(state, tid)?, at)?
+            if done.ticket is .Some(t) { state.tickets.insert(tid.clone(), t) }
+            TransitionResult { code: done.code, ticket: std.json.Value.Null, problem: done.problem }
+        },
+        |state, _seats, res| TransitionResult { code: res.code, ticket: ticket_view(ticket_of(state, tid)?)?, problem: res.problem.clone() },
+    )?
+}
+
+priv fn ticket_arg(ticket: Option<str>, dir: str, mut ctx: StoreCtx) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    require_dir(dir, mut ctx)?
+    (ticket ?? fail seat_err("--ticket required", EXIT_USAGE)).clone()
+}
+
+priv fn filled(value: Option<str>, message: str) -> str fails { mono_kit.CmdError } {
+    let text = (value ?? "").clone()
+    need(!text.trim().is_empty(), message)?
+    text
+}
+
+priv const STILL_WAITING: u8 = 255u8
+
+priv fn announce(dir: str, id: str, seq: i64, session: Session, mut ctx: StoreCtx) -> TransitionResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    transition(id, dir, mut ctx, |t, _at| {
+        let st = j_str(t, "status")
+        if j_i64(t, "seq") != seq { return Change { code: EXIT_CLOSED } }
+        if st == "granted" && !is_truthy(t, "announced") {
+            if !session_alive(.Some(session)) { return Change { code: EXIT_CLOSED, problem: .Some("the announcing session ended") } }
+            return Change { ticket: .Some(jset_all(t.clone(), [("announced", std.json.Value.Bool { value: true }), ("session", session.to_json())])?) }
+        }
+        if st == "granted" && same_session(parse_session_json(mono_settings.obj_get(t, "session")), session) { return Change {} }
+        if st == "waiting" { return Change { code: STILL_WAITING } }
+        Change { code: if is_holding(st) { EXIT_ALREADY_GRANTED } else if st == "abandoned" { EXIT_ABANDONED } else { EXIT_CLOSED } }
+    })?
+}
+
+pub fn hold(
+    input: HoldInput,
+    dir: str,
+    poll_ms: u64,
+    session_override: Option<Session>,
+    mut ctx: StoreCtx,
+) -> TransitionResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let recorded = match session_override {
+        .Some(s) => s,
+        .None => find_session(input.session)?,
+    }
+    let ticket = request(input, dir, .Some(recorded), mut ctx)?
+    loop {
+        let outcome = announce(dir, j_str(ticket, "id"), j_i64(ticket, "seq"), recorded, mut ctx)?
+        if outcome.code != STILL_WAITING { return outcome }
+        std.time.sleep(std.time.millis(poll_ms.to_i64()))
+    }
+}
+
+pub struct MarkInput {
+    pub ticket: Option<str> = .None,
+    pub stand: Option<str> = .None,
+    pub attempt: Option<str> = .None,
+    pub udid: Option<str> = .None,
+    pub run: Option<str> = .None,
+    pub check: Option<str> = .None,
+    pub evidence: Option<str> = .None,
+}
+
+pub fn mark(input: MarkInput, dir: str, mut ctx: StoreCtx) -> TransitionResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let tid = ticket_arg(input.ticket, dir, mut ctx)?
+    transition(tid, dir, mut ctx, |t, at| {
+        let st = j_str(t, "status")
+        if input.stand == .Some("starting") {
+            let attempt = filled(input.attempt, "mark --stand starting: --attempt <id> required")?
+            if is_started(st) { return Change { code: EXIT_ALREADY_STARTED } }
+            need(st == "granted", "ticket $tid is $st, not granted", EXIT_ERROR)?
+            return Change { ticket: .Some(jset_all(t.clone(), [("status", jstr("starting")), ("attempt", jstr(attempt)), ("startingAt", jstr(at))])?) }
+        }
+        if input.stand == .Some("ready") {
+            let udid = filled(input.udid, "mark --stand ready: --udid required")?
+            let run = jopt_str(input.run)
+            if st == "ready" && j_str(t, "udid") == udid && (mono_settings.obj_get(t, "run") ?? std.json.Value.Null) == run { return Change {} }
+            need(st == "starting", "ticket $tid is $st, not starting", EXIT_ERROR)?
+            return Change { ticket: .Some(jset_all(t.clone(), [("status", jstr("ready")), ("udid", jstr(udid)), ("run", run), ("readyAt", jstr(at))])?) }
+        }
+        let starts = input.check == .Some("started")
+        need(starts || input.check == .Some("ended"), "mark needs --stand starting|ready or --check started|ended", EXIT_ERROR)?
+        // A check interval is one evidence record: started once, then ended once; repeats change nothing.
+        let evidence = filled(input.evidence, "mark --check: --evidence <record> required")?
+        let checks = items_of(t, "checks")?
+        let found = checks.find_index(|c| j_str(c, "evidence") == evidence)
+        let ended = match found { .Some(i) => is_truthy(checks[i], "endedAt"), .None => false }
+        let same_udid = match found { .Some(i) => input.udid.is_some() && mono_kit.json_str(checks[i], "udid") == input.udid, .None => false }
+        if same_udid && (starts || ended) { return Change {} }
+        let udid_opt = mono_kit.json_str(t, "udid")
+        need(st == "ready", "ticket $tid is $st, not ready", EXIT_ERROR)?
+        need(input.udid.is_some() && udid_opt == input.udid, "mark --check: --udid must be the ticket's simulator ${j_display(t, "udid") ?? "null"}", EXIT_ERROR)?
+        let udid = udid_opt ?? ""
+        if found is .Some(i) {
+            if starts || ended { return Change {} }
+            checks[i] = jset(checks[i].clone(), "endedAt", jstr(at))?
+        } else {
+            need(starts, "mark --check ended: no check started with evidence $evidence", EXIT_ERROR)?
+            let record = std.json.object()
+            record.push("evidence", jstr(evidence))
+            record.push("udid", jstr(udid))
+            record.push("startedAt", jstr(at))
+            record.push("endedAt", std.json.Value.Null)
+            checks.push(record.finish())
+        }
+        Change { ticket: .Some(jset(t.clone(), "checks", mono_settings.json_list(move checks))?) }
+    })?
+}
+
+priv fn read_evidence(path: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: p } => fail seat_err("evidence unreadable: ${io_code(std.sys.IoError { kind, path: p })}"),
+        std.Malformed { .. } => fail seat_err("evidence unreadable: invalid UTF-8"),
+    }
+    std.json.Value.parse(raw) catch { b => fail seat_err("evidence unreadable: invalid JSON at ${b.offset()}") }
+}
+
+pub fn stopped(ticket_opt: Option<str>, evidence_opt: Option<str>, dir: str, mut ctx: StoreCtx) -> TransitionResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let tid = ticket_arg(ticket_opt, dir, mut ctx)?
+    let file = filled(evidence_opt, "stopped: --evidence <file> required")?
+    let evidence = try read_evidence(file)
+    transition(tid, dir, mut ctx, |t, at| {
+        let st = j_str(t, "status")
+        if st == "stopped" { return Change {} }
+        need(mono_settings.str_in(st, ["starting", "ready", "awaiting-stop"]), "ticket $tid is $st: before stand starting use end", EXIT_ERROR)?
+        let problem: Option<str> = match evidence { .Ok(v) => stop_problem(t, v), .Err(e) => .Some(e.message.clone()) }
+        if problem is .Some(p) { return Change { ticket: .Some(await_stop_ticket(t.clone(), at, p)?), code: EXIT_NOT_CONFIRMED, problem } }
+        let stage = if st == "awaiting-stop" { mono_settings.obj_get(t, "stage") ?? std.json.Value.Null } else { jstr(st) }
+        let closed = jset_all(t.clone(), [("status", jstr("stopped")), ("stage", stage), ("closedAt", jstr(at)), ("awaitingStop", std.json.Value.Null), ("evidence", jstr(file))])?
+        Change { ticket: .Some(closed) }
+    })?
+}
+
+pub fn end_ticket(ticket_opt: Option<str>, dir: str, mut ctx: StoreCtx) -> TransitionResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    transition(ticket_arg(ticket_opt, dir, mut ctx)?, dir, mut ctx, |t, at| {
+        let st = j_str(t, "status")
+        if st == "waiting" || st == "granted" {
+            if has_stand_state(t) { fail seat_err("corrupt ticket: $st ticket carries stand state") }
+            return Change { ticket: .Some(close_ticket(t.clone(), "cancelled", at)?) }
+        }
+        if !is_live(st) { return Change {} }
+        let kept = await_stop_ticket(t.clone(), at, "end after stand starting: confirm the stop of this run with stopped")?
+        Change { ticket: .Some(kept), code: EXIT_NOT_CONFIRMED, problem: .Some("end after stand starting does not return the seat") }
+    })?
+}
+
+pub fn verdict(ticket_opt: Option<str>, outcome_opt: Option<str>, id_opt: Option<str>, dir: str, mut ctx: StoreCtx) -> TransitionResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let tid = ticket_arg(ticket_opt, dir, mut ctx)?
+    let outcome = outcome_opt ?? ""
+    need(mono_settings.str_in(outcome, OUTCOMES), "--outcome must be passed, failed, paused, stand-failure")?
+    let id = id_opt ?? ""
+    let key = if id.is_empty() { "outcome:$outcome" } else { "id:$id" }
+    transition(tid, dir, mut ctx, |t, at| {
+        need(is_truthy(t, "grantedAt"), "ticket $tid was never granted", EXIT_ERROR)?
+        // A repeated verdict (same --id, or the same outcome without one) changes nothing.
+        let verdicts = items_of(t, "verdicts")?
+        let dup = verdicts.any(|v| {
+            let existing = match mono_settings.obj_get(v, "key") {
+                .None | .Some(std.json.Value.Null) => "outcome:${j_display(v, "outcome") ?? "undefined"}",
+                .Some(std.json.Value.Str { value }) => value.clone(),
+                _ => "",
+            }
+            existing == key
+        })
+        if dup { return Change {} }
+        let entry = std.json.object()
+        entry.push("outcome", jstr(outcome))
+        entry.push("key", jstr(key))
+        entry.push("at", jstr(at))
+        verdicts.push(entry.finish())
+        Change { ticket: .Some(jset(t.clone(), "verdicts", mono_settings.json_list(move verdicts))?) }
+    })?
+}
+
+pub fn show(ticket_opt: Option<str>, dir: str, mut ctx: StoreCtx) -> TransitionResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    transition(ticket_opt ?? "undefined", dir, mut ctx, |_t, _at| Change {})?
+}
+
+// Status rendering (Russian text for the owner).
+priv const ORDINALS: [str; 10] = ["первая", "вторая", "третья", "четвёртая", "пятая", "шестая", "седьмая", "восьмая", "девятая", "десятая"]
+
+priv fn ordinal(n: u64) -> str {
+    if n >= 1u64 && n <= 10u64 { ORDINALS[n - 1u64].clone() } else { "$n-я" }
+}
+
+priv fn collapse_ws(text: str) -> str {
+    let re = regex.Matcher.compile("\\s+", regex.CompileOptions {}) catch { regex.Refused { .. } => return text.clone() }
+    mono_kit.re_replace_all(re, text, " ")
+}
+
+priv fn quote_display(text: str) -> str { "`${std.text.join(collapse_ws(text).split("`"), "'")}`" }
+
+priv fn name_of(ticket: std.json.Value) -> str {
+    if j_display(ticket, "issue") is .Some(s) { return s }
+    if j_display(ticket, "label") is .Some(s) { return s }
+    if mono_settings.obj_get(ticket, "key") is .Some(k) {
+        if j_nonempty_str(k, "head") is .Some(h) {
+            return if h.len() > 12u64 { h[0u64..12u64].clone() } else { h }
+        }
+    }
+    j_display(ticket, "id") ?? ""
+}
+
+priv fn names_list(tickets: Vec<std.json.Value>) -> str {
+    if tickets.is_empty() { "" } else { " (${std.text.join(tickets.map(|t| quote_display(name_of(t))), ", ")})" }
+}
+
+priv fn display_product_name(ticket: std.json.Value) -> str {
+    let raw = j_display(ticket, "productName") ?? (j_display(ticket, "product") ?? "")
+    collapse_ws(raw)
+}
+
+priv fn mismatch_text(live: Vec<std.json.Value>, ticket: std.json.Value) -> Option<str> {
+    let prod = j_str(ticket, "product")
+    let seen = Set.new<i64>()
+    let nums = of_product(live, prod).map(|t| j_i64(t, "seats", 1i64)).filter(|n| seen.insert(n))
+    if nums.len() <= 1u64 { return .None }
+    nums.sort()
+    let parts = nums.map(|n| "$n")
+    let lim = nums[0u64]
+    .Some("места ${display_product_name(ticket)} объявлены по-разному (${std.text.join(parts, ", ")}), действует $lim")
+}
+
+priv fn shown(t: std.json.Value, product: Option<str>) -> bool { product.is_none() || product == .Some(j_str(t, "product")) }
+
+pub fn render_status(tickets: Vec<std.json.Value>, seats: i64, product_filter: Option<str> = .None) -> Vec<str> {
+    let live = tickets.filter(|t| is_live(j_str(t, "status")))
+    let holders = live.filter(|t| is_holding(j_str(t, "status")))
+    let waiting = live.filter(|t| j_str(t, "status") == "waiting")
+    holders.sort_by(|a: std.json.Value, b: std.json.Value| cmp_seq(a, b))
+    waiting.sort_by(|a: std.json.Value, b: std.json.Value| cmp_waiter(a, b))
+    let lines: Vec<str> = []
+    for idx in 0u64..waiting.len() {
+        let t = waiting[idx]
+        if !shown(t, product_filter) { continue }
+        let mine = of_product(holders, j_str(t, "product"))
+        let lim = product_limit(live, j_str(t, "product")) ?? 1i64
+        let full = mine.len().to_i64() >= lim
+        let p_names = if full { names_list(mine) } else { "" }
+        let m_names = if full { "" } else { names_list(holders) }
+        let text = "${quote_display(name_of(t))} ждёт места для проверки на симуляторе: места ${display_product_name(t)} ${mine.len()} из $lim$p_names, машина ${holders.len()} из $seats$m_names; ${ordinal(idx + 1u64)} в очереди"
+        lines.push(if mismatch_text(live, t) is .Some(m) { "$text; $m" } else { text })
+    }
+    let seen = Set.new<str>()
+    for t in holders {
+        let prod = j_str(t, "product")
+        if !shown(t, product_filter) || !seen.insert(prod.clone()) || !of_product(waiting, prod).is_empty() { continue }
+        if mismatch_text(live, t) is .Some(m) { lines.push("М${m["м".len()..m.len()]}") }
+    }
+    for t in holders {
+        if j_str(t, "status") != "awaiting-stop" || !shown(t, product_filter) { continue }
+        let attempt = if j_display(t, "attempt") is .Some(a) { " (попытка ${quote_display(a)})" } else { "" }
+        let run = if j_display(t, "run") is .Some(r) { "прогон ${quote_display(r)}" } else { "прогон не назван$attempt" }
+        let since = mono_settings.path_str(t, "awaitingStop.since") ?? j_str(t, "startingAt")
+        lines.push("${quote_display(name_of(t))} ждёт подтверждения остановки: $run, место ${display_product_name(t)} занято с ${format_utc_display(since)}")
+    }
+    lines
+}
+
+pub fn status_lines(product_filter: Option<str>, dir: str, mut ctx: StoreCtx) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    if !mono_kit.exists_follow(database_file(dir)) { return [] }
+    transact<Vec<str>>(
+        dir,
+        mut ctx,
+        |_state, _at| [],
+        |state, seats, _| render_status(state.tickets.values(), seats, product_filter),
+    )?
+}

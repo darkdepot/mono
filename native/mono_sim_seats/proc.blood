@@ -1,0 +1,172 @@
+namespace mono_sim_seats
+
+priv const PROBE_TIMEOUT_MS: u64 = 15_000u64
+priv const GIT_TIMEOUT_MS: u64 = 120_000u64
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Session {
+    pub pid: u32,
+    pub proc_start: Option<i64>,
+}
+
+pub fn Session.to_json(s: Session) -> std.json.Value {
+    let b = std.json.object()
+    b.push("pid", std.json.Value.from_u64(s.pid.to_u64()))
+    b.push("procStart", jopt_i64(s.proc_start))
+    b.finish()
+}
+
+pub fn parse_session_json(v: Option<std.json.Value>) -> Option<Session> {
+    let .Some(obj) = v else { return .None }
+    if !obj.is_object() { return .None }
+    let .Some(pid_v) = mono_settings.obj_get(obj, "pid") else { return .None }
+    let .Some(pid_i) = mono_settings.as_js_safe_int(pid_v) else { return .None }
+    if pid_i <= 0i64 || pid_i > 4_294_967_295i64 { return .None }
+    let proc_start: Option<i64> = match mono_settings.obj_get(obj, "procStart") {
+        .None | .Some(std.json.Value.Null) => .None,
+        .Some(ps) => match mono_settings.as_js_safe_int(ps) {
+            .Some(n) => .Some(n),
+            .None => return .None,
+        },
+    }
+    .Some(Session { pid: pid_i.to_u32(), proc_start })
+}
+
+pub fn same_session(a: Option<Session>, b: Session) -> bool {
+    match a {
+        .Some(sa) => sa.pid == b.pid && sa.proc_start == b.proc_start,
+        .None => false,
+    }
+}
+
+pub fn process_start_epoch(pid: u32) -> Option<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(info) = mono_kit.probe_process(pid) else { return .None }
+    info.start_epoch_ms
+}
+
+priv fn ps_field(pid: u32, args: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let ps_bin = mono_kit.resolve_in_path("ps") ?? "ps"
+    let full = args.clone()
+    full.push("-p")
+    full.push("$pid")
+    let out = mono_kit.run_cmd(ps_bin, full, mono_kit.RunOptions { timeout_ms: PROBE_TIMEOUT_MS }) catch {
+        mono_kit.CmdError { .. } => return .None,
+    }
+    if out.timed_out || out.exit_code != .Some(0u8) { return .None }
+    .Some(out.stdout.trim().clone())
+}
+
+priv fn base_name(text: str) -> str {
+    (try std.path.file_name_in(.Posix, text)).ok() ?? ""
+}
+
+priv fn is_session_name(text: str) -> bool {
+    let b = base_name(text)
+    b == "claude" || b == "codex"
+}
+
+pub fn session_alive(session_opt: Option<Session>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(s) = session_opt else { return false }
+    if s.pid == 0u32 { return false }
+    if s.pid == std.sys.Process.pid() { return true }
+    if (try std.sys.Process.kill(s.pid.to_u64(), 0i32)) is .Err(std.os.Errno { code }) {
+        if code == std.os.ESRCH { return false }
+    }
+    // A probe that fails keeps the session alive; an exited process its parent has not reaped (state Z) is not a session.
+    let .Some(info) = mono_kit.probe_process(s.pid) else { return true }
+    if info.state.starts_with("Z") { return false }
+    s.proc_start.is_none() || info.start_epoch_ms.is_none() || info.start_epoch_ms == s.proc_start
+}
+
+pub fn find_session(explicit: Option<i64>) -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    if explicit is .Some(pid_i) {
+        need(pid_i > 1i64 && pid_i <= 4_294_967_295i64, "--session must be a pid")?
+        let pid = pid_i.to_u32()
+        let s = Session { pid, proc_start: process_start_epoch(pid) }
+        need(session_alive(.Some(s)), "session $pid is not running", EXIT_ERROR)?
+        return s
+    }
+    let self_pid = std.sys.Process.pid()
+    let ppid_str = ps_field(self_pid, ["-o", "ppid="]) ?? ""
+    let pid_u64: u64 = (try std.text.parse_u64(ppid_str)).ok() ?? 0u64
+    let re_ppid_comm = mono_kit.compile_re("^([0-9]+)\\s+(.*)$")?
+    let re_ws = mono_kit.compile_re("\\s+")?
+    let depth: u64 = 0u64
+    while pid_u64 > 1u64 && pid_u64 <= 4_294_967_295u64 && depth < 64u64 {
+        depth = depth + 1u64
+        let pid = pid_u64.to_u32()
+        let .Some(line) = ps_field(pid, ["-o", "ppid=", "-o", "comm="]) else { break }
+        let .Some(caps) = re_ppid_comm.captures(line) else { break }
+        let .Some(next_s) = caps.text(line, 1u64) else { break }
+        let comm = caps.text(line, 2u64) ?? ""
+        let args = ps_field(pid, ["-o", "args="]) ?? ""
+        let words = mono_kit.re_replace_all(re_ws, args, " ").split(" ")
+        let w0 = words[0u64].clone()
+        let w1 = if words.len() > 1u64 { words[1u64].clone() } else { "" }
+        if is_session_name(comm) || is_session_name(w0) || (base_name(w0).ends_with("node") && is_session_name(w1)) {
+            return Session { pid, proc_start: process_start_epoch(pid) }
+        }
+        pid_u64 = (try std.text.parse_u64(next_s)).ok() ?? 0u64
+    }
+    fail seat_err("no orchestrator session found (claude or codex ancestor); pass --session <pid>", EXIT_ERROR)
+}
+
+pub fn screen_design_digest(root: str, issue: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let snapshot = std.path.join_in(.Posix, std.path.join_in(.Posix, std.path.join_in(.Posix, root, "qa"), issue), "design-snapshot")
+    let manifest = std.path.join_in(.Posix, snapshot, "design.json")
+    let images = std.path.join_in(.Posix, snapshot, "design")
+    let has_manifest = mono_kit.exists_follow(manifest)
+    let has_images = mono_kit.exists_follow(images)
+    if !has_manifest && !has_images { return .None }
+    let buf = std.bytes.Bytes.new()
+    if has_manifest {
+        let data = std.sys.Fs.read(manifest)?
+        buf.push_bytes(data.view_of())
+    } else {
+        buf.push_str("no design.json")
+    }
+    buf.push_byte(0u8)
+    if has_images {
+        let entries = std.sys.Fs.list(images)?
+        let names = entries.map(|e| e.name.clone())
+        names.sort_by(|a: str, b: str| mono_kit.cmp_utf16(a, b))
+        for name in names {
+            buf.push_str(name)
+            buf.push_byte(0u8)
+            let img = std.sys.Fs.read(std.path.join_in(.Posix, images, name))?
+            buf.push_bytes(img.view_of())
+            buf.push_byte(0u8)
+        }
+    }
+    let bytes = buf.into_vec()
+    .Some(mono_kit.sha256_bytes(bytes.view_of()))
+}
+
+pub fn stale_reason(ticket: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    let kind = j_str(ticket, "kind")
+    if kind == "screen-check" {
+        let .Some(key) = mono_settings.obj_get(ticket, "key") else { return .Some("request unreadable: missing ticket key") }
+        if !key.is_object() { return .Some("request unreadable: invalid ticket key") }
+        if !is_truthy(key, "design") { return .None }
+        let .Some(expected) = mono_kit.json_str(key, "design") else { return .Some("the approved design changed") }
+        let root = j_str(ticket, "root")
+        let issue = j_str(ticket, "issue")
+        let actual = screen_design_digest(root, issue) catch { e => return .Some("request unreadable: ${io_code(e)}") }
+        return if actual != .Some(expected) { .Some("the approved design changed") } else { .None }
+    }
+    if kind == "pinned" {
+        let git = mono_kit.require_working_git()?
+        let repo = j_str(ticket, "repo")
+        let head = mono_settings.path_str(ticket, "key.head") ?? ""
+        let out = mono_kit.run_cmd(
+            git,
+            ["-C", repo, "cat-file", "-e", "$head^{commit}"],
+            mono_kit.RunOptions { timeout_ms: GIT_TIMEOUT_MS },
+        ) catch { mono_kit.CmdError { .. } => return .Some("pinned commit not found") }
+        if out.timed_out { return .None }
+        if out.exit_code != .Some(0u8) {
+            return .Some("pinned commit not found")
+        }
+    }
+    .None
+}

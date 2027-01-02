@@ -81,7 +81,7 @@ pub fn write_atomic_json(path: str, value: std.json.Value, durable: bool = true)
 }
 
 // Compares strings by UTF-16 code units to match JavaScript Array.prototype.sort() on object keys.
-priv fn cmp_utf16(a: str, b: str) -> std.Ordering {
+pub fn cmp_utf16(a: str, b: str) -> std.Ordering {
     let au = std.utf16.utf8_to_utf16(a)
     let bu = std.utf16.utf8_to_utf16(b)
     let n = std.num.min(au.len(), bu.len())
