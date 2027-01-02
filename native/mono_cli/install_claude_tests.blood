@@ -418,6 +418,16 @@ test "profile failure rolls back each profile to its own prior version, catches 
     }
 }
 
+priv fn wait_pid_dead_inst(pid: u64, limit_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let limit_ns = limit_ms * 1_000_000u64
+    loop {
+        if !is_pid_alive(pid) { return true }
+        if std.sys.Clock.now() - start_ns >= limit_ns { return false }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
 test "run_cmd_interruptible captures stdout/stderr and kills child process group on timeout" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("mono-interruptible-")?
@@ -430,14 +440,18 @@ test "run_cmd_interruptible captures stdout/stderr and kills child process group
         // Child + background grandchild must be killed together on timeout (own_group)
         let timed = run_cmd_interruptible(
             "/bin/sh",
-            ["-c", "sleep 30 & echo $! > '$pid_file'; wait"],
-            mono_kit.RunOptions { timeout_ms: 150u64 },
+            ["-c", "sleep 30 & echo $! > \"$1\"; wait", "sh", pid_file.clone()],
+            mono_kit.RunOptions { timeout_ms: 400u64 },
         )?
         assert timed.timed_out
         if (try mono_kit.read_text(pid_file)) is .Ok(raw) {
             let pid_opt: Option<u64> = try std.text.parse_u64(raw.trim())
             if pid_opt is .Some(gpid) {
-                assert !is_pid_alive(gpid)
+                let dead = wait_pid_dead_inst(gpid, 2_000u64)
+                if !dead {
+                    let _ = try std.sys.Process.kill(gpid, std.sys.SIGKILL)
+                }
+                assert dead
             }
         }
     }
