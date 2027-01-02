@@ -34,7 +34,7 @@ export const home = resolvedLocation(path.resolve(os.homedir()));
 export const installerRoot = () => installerFolder(home);
 export const workerDir = path.join(home, '.linear/local-coding-worker');
 export const workbenchWorktreesDir = (userHome = os.homedir()) =>
-  path.join(resolvedLocation(path.resolve(userHome)), '.linear/local-coding-worker', 'worktrees');
+  resolvedLocation(path.join(path.resolve(userHome), '.linear/local-coding-worker', 'worktrees'));
 export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep);
 export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
 export const isAgyProcess = file => typeof file === 'string' && file.length > 0 && /^(?:agy|antigravity)(?:\.(?:js|mjs))?$/iu.test(path.basename(file));

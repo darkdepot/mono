@@ -6132,12 +6132,13 @@ function setupMergedWorktreesFixture(t) {
       : [];
   };
 
-  const prObj = (number, { state = 'closed', mergedAt = '2027-01-02T10:00:00Z', baseRef = 'main', headRef = 'feat' } = {}) => ({
+  const prObj = (number, { state = 'closed', mergedAt = '2027-01-02T10:00:00Z', mergeCommitSha = baseSha, baseRef = 'main', headRef = 'feat', headRepo = 'test/product' } = {}) => ({
     number,
     state,
     merged_at: mergedAt,
+    merge_commit_sha: mergedAt ? mergeCommitSha : null,
     base: { ref: baseRef, repo: { full_name: 'test/product' } },
-    head: { ref: headRef },
+    head: { ref: headRef, repo: { full_name: headRepo } },
   });
 
   const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
@@ -6206,8 +6207,8 @@ test('MONO-1535: deploy.mjs merge releases clean merged Workbench worktrees and 
 
   f.mutate(s => {
     s.commitPulls = {
-      [tipSha]: [prObj(100, { headRef: mergedBranch })],
-      [nonTipSha]: [prObj(100, { headRef: mergedBranch })],
+      [tipSha]: [prObj(100, { headRef: mergedBranch, mergeCommitSha: newMainSha })],
+      [nonTipSha]: [prObj(100, { headRef: mergedBranch, mergeCommitSha: newMainSha })],
       [siblingWt.sha]: [prObj(200, { state: 'open', mergedAt: null, headRef: 'sasha/mono-200' })],
     };
   });
@@ -6324,9 +6325,9 @@ test('MONO-1535: deploy.mjs merge preserves dirty worktrees, ignored config/key 
   const log = readCleanup();
   assert.ok(log.some(r => r.path === mergedWt.dir && r.action === 'keep' && /dirty/.test(r.reason)));
   assert.ok(log.some(r => r.path === untrackedWt.dir && r.action === 'keep' && /dirty/.test(r.reason)));
-  assert.ok(log.some(r => r.path === envWt.dir && r.action === 'keep' && /ignored config\/key file: \.env\.local/.test(r.reason)));
-  assert.ok(log.some(r => r.path === pemWt.dir && r.action === 'keep' && /ignored config\/key file: dev\.pem/.test(r.reason)));
-  assert.ok(log.some(r => r.path === localCfgWt.dir && r.action === 'keep' && /ignored config\/key file: \.claude\/settings\.local\.json/.test(r.reason)));
+  assert.ok(log.some(r => r.path === envWt.dir && r.action === 'keep' && /ignored file: \.env\.local/.test(r.reason)));
+  assert.ok(log.some(r => r.path === pemWt.dir && r.action === 'keep' && /ignored file: dev\.pem/.test(r.reason)));
+  assert.ok(log.some(r => r.path === localCfgWt.dir && r.action === 'keep' && /ignored file: \.claude/.test(r.reason)));
   assert.ok(log.some(r => r.path === wrongBranchWt.dir && r.action === 'keep' && /does not match merged PR/.test(r.reason)));
   assert.ok(log.some(r => r.path === extraCommitWt.dir && r.action === 'keep' && /no PR for commit/.test(r.reason)));
   assert.ok(log.some(r => r.path === nonMainWt.dir && r.action === 'keep' && /no merged PR to main/.test(r.reason)));
@@ -6463,5 +6464,22 @@ test('MONO-1535: cleanup failure leaves deploy.mjs merge exit code and JSON outp
   const okRes = mergeCli();
   assert.equal(okRes.status, 0, okRes.stderr);
   assert.equal(git(wt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD');
+  assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), baseSha);
+});
+
+test('MONO-1535 review B5: releaseMergedWorktrees runs after deploy.lock is released', t => {
+  const ctx = setupMergedWorktreesFixture(t);
+  const { f, root, wbWorktrees, baseSha, git, createWorktree, prObj, mergeCli } = ctx;
+  const wt = createWorktree(wbWorktrees, 'wt-outside-lock', { branch: 'sasha/outside-lock', commitFile: 'l.txt', commitText: 'l\n' });
+  f.mutate(s => {
+    s.recordLockStateAt = path.join(root, 'deploy.lock');
+    s.commitPulls = {
+      [wt.sha]: [{ ...prObj(155, { headRef: 'sasha/outside-lock' }), merge_commit_sha: baseSha, head: { ref: 'sasha/outside-lock', repo: { full_name: 'test/product' } } }],
+    };
+  });
+  const res = mergeCli();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).state, 'merged');
+  assert.equal(f.read().lockHeldDuringCleanup, false, 'deploy.lock must be released before releaseMergedWorktrees runs');
   assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), baseSha);
 });

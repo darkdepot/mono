@@ -6,8 +6,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import {
-  findSuspiciousIgnoredFile,
-  isSuspiciousIgnoredPath,
+  findBlockedIgnoredFile,
+  isRebuildableIgnoredPath,
   parseWorktreePorcelain,
   releaseMergedWorktrees,
   selectMergedPr,
@@ -95,15 +95,18 @@ test('parseWorktreePorcelain parses normal, detached, locked, bare, and spaced p
   assert.equal(rows[2].locked, true);
 });
 
-test('selectMergedPr enforces merged_at, default branch, no open PR, and matching branch or detached', () => {
-  const merged = { number: 10, state: 'closed', merged_at: '2027-01-02T10:00:00Z', base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'sasha/mono-1' } };
-  const open = { number: 11, state: 'open', merged_at: null, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'sasha/mono-2' } };
-  const closedUnmerged = { number: 12, state: 'closed', merged_at: null, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'sasha/mono-3' } };
-  const nonMain = { number: 13, state: 'closed', merged_at: '2027-01-02T10:00:00Z', base: { ref: 'release', repo: { full_name: 'test/product' } }, head: { ref: 'sasha/mono-4' } };
+test('selectMergedPr enforces merged_at, merge_commit_sha, default branch, same repo head, no open PR, and matching branch or detached', () => {
+  const mergeSha = '1'.repeat(40);
+  const merged = { number: 10, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: mergeSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'sasha/mono-1', repo: { full_name: 'test/product' } } };
+  const forkMerged = { number: 14, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: mergeSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'sasha/mono-1', repo: { full_name: 'forker/product' } } };
+  const open = { number: 11, state: 'open', merged_at: null, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'sasha/mono-2', repo: { full_name: 'test/product' } } };
+  const closedUnmerged = { number: 12, state: 'closed', merged_at: null, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'sasha/mono-3', repo: { full_name: 'test/product' } } };
+  const nonMain = { number: 13, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: mergeSha, base: { ref: 'release', repo: { full_name: 'test/product' } }, head: { ref: 'sasha/mono-4', repo: { full_name: 'test/product' } } };
 
   assert.equal(selectMergedPr([], { repo: 'test/product', defaultBranch: 'main', branch: null }).ok, false);
   assert.equal(selectMergedPr([merged], { repo: 'test/product', defaultBranch: 'main', branch: null }).ok, true);
   assert.equal(selectMergedPr([merged], { repo: 'test/product', defaultBranch: 'main', branch: 'sasha/mono-1' }).ok, true);
+  assert.equal(selectMergedPr([forkMerged], { repo: 'test/product', defaultBranch: 'main', branch: 'sasha/mono-1' }).ok, false);
   assert.equal(selectMergedPr([merged], { repo: 'test/product', defaultBranch: 'main', branch: 'other-branch' }).ok, false);
   assert.equal(selectMergedPr([merged, open], { repo: 'test/product', defaultBranch: 'main', branch: 'sasha/mono-1' }).ok, false);
   assert.equal(selectMergedPr([open], { repo: 'test/product', defaultBranch: 'main', branch: 'sasha/mono-2' }).ok, false);
@@ -111,16 +114,16 @@ test('selectMergedPr enforces merged_at, default branch, no open PR, and matchin
   assert.equal(selectMergedPr([nonMain], { repo: 'test/product', defaultBranch: 'main', branch: 'sasha/mono-4' }).ok, false);
 });
 
-test('isSuspiciousIgnoredPath flags env/keys/local configs and ignores build/dependency folders and OS noise', () => {
-  for (const keep of ['.env', '.env.local', 'apps/web/.env.production', '.envrc', 'certs/dev.pem', 'secrets/api.txt', '.claude/settings.local.json', '.agents/mono.choices.json', 'config/local.json', 'keys/id_rsa', 'service-account.json']) {
-    assert.equal(isSuspiciousIgnoredPath(keep), true, `expected suspicious: ${keep}`);
+test('isRebuildableIgnoredPath allows only known rebuildable dirs/caches and blocks everything else', () => {
+  for (const keep of ['.env', '.env.local', 'apps/web/.env.production', '.envrc', 'certs/dev.pem', 'secrets/', 'user.sqlite', 'output.csv', '.claude/settings.local.json', '.agents/mono.choices.json', 'config/local.json', 'keys/id_rsa', 'notes.txt']) {
+    assert.equal(isRebuildableIgnoredPath(keep), false, `expected non-rebuildable: ${keep}`);
   }
-  for (const allow of ['node_modules/pkg/.env', 'apps/web/node_modules/dotenv/.env', 'dist/config.json', 'build/settings.json', 'target/debug/app', '.next/cache/token.json', 'coverage/lcov.info', '.DS_Store', 'debug.log']) {
-    assert.equal(isSuspiciousIgnoredPath(allow), false, `expected allowed: ${allow}`);
+  for (const allow of ['node_modules/', 'apps/web/node_modules/', 'dist/', 'build/', 'target/', '.next/', '.venv/', 'DerivedData/', 'Pods/', 'coverage/', '.DS_Store', 'debug.log', 'tsconfig.tsbuildinfo']) {
+    assert.equal(isRebuildableIgnoredPath(allow), true, `expected rebuildable: ${allow}`);
   }
 });
 
-test('findSuspiciousIgnoredFile skips build/dep dirs and blocks ignored config/key files not in main', t => {
+test('findBlockedIgnoredFile skips rebuildable dirs/files and blocks any other ignored file or dir', t => {
   const f = makeTempGitFixture(t);
   const wt = f.addBranchCommit('feat-ignored', 'f.txt', 'hello\n');
   fs.mkdirSync(path.join(wt.dir, 'node_modules', 'dotenv'), { recursive: true });
@@ -129,19 +132,19 @@ test('findSuspiciousIgnoredFile skips build/dep dirs and blocks ignored config/k
   fs.writeFileSync(path.join(wt.dir, 'dist', 'config.json'), '{}\n');
   fs.writeFileSync(path.join(wt.dir, '.DS_Store'), 'junk');
   fs.writeFileSync(path.join(wt.dir, 'run.log'), 'log');
-  assert.equal(findSuspiciousIgnoredFile(wt.dir, 'refs/remotes/origin/main').ok, true);
+  assert.equal(findBlockedIgnoredFile(wt.dir).ok, true);
 
   fs.writeFileSync(path.join(wt.dir, '.env.local'), 'SECRET=1\n');
-  const blockedEnv = findSuspiciousIgnoredFile(wt.dir, 'refs/remotes/origin/main');
+  const blockedEnv = findBlockedIgnoredFile(wt.dir);
   assert.equal(blockedEnv.ok, false);
   assert.match(blockedEnv.reason, /\.env\.local/);
   fs.unlinkSync(path.join(wt.dir, '.env.local'));
 
   fs.mkdirSync(path.join(wt.dir, 'secrets'), { recursive: true });
   fs.writeFileSync(path.join(wt.dir, 'secrets', 'token.txt'), 'abc\n');
-  const blockedDir = findSuspiciousIgnoredFile(wt.dir, 'refs/remotes/origin/main');
+  const blockedDir = findBlockedIgnoredFile(wt.dir);
   assert.equal(blockedDir.ok, false);
-  assert.match(blockedDir.reason, /secrets\/token\.txt/);
+  assert.match(blockedDir.reason, /secrets/);
 });
 
 test('releaseMergedWorktrees enforces 1-minute budget and re-reads cleanliness/HEAD right before switch', t => {
@@ -151,9 +154,9 @@ test('releaseMergedWorktrees enforces 1-minute budget and re-reads cleanliness/H
   const wtC = f.addBranchCommit('task-c', 'c.txt', 'c\n');
 
   const pullsBySha = {
-    [wtA.sha]: [{ number: 1, state: 'closed', merged_at: '2027-01-02T10:00:00Z', base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'task-a' } }],
-    [wtB.sha]: [{ number: 2, state: 'closed', merged_at: '2027-01-02T10:00:00Z', base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'task-b' } }],
-    [wtC.sha]: [{ number: 3, state: 'closed', merged_at: '2027-01-02T10:00:00Z', base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'task-c' } }],
+    [wtA.sha]: [{ number: 1, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'task-a', repo: { full_name: 'test/product' } } }],
+    [wtB.sha]: [{ number: 2, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'task-b', repo: { full_name: 'test/product' } } }],
+    [wtC.sha]: [{ number: 3, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'task-c', repo: { full_name: 'test/product' } } }],
   };
 
   let clock = 1_000_000;
@@ -168,6 +171,7 @@ test('releaseMergedWorktrees enforces 1-minute budget and re-reads cleanliness/H
     budgetMs: 60_000,
     now: () => clock,
     worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
     readBusy: () => ({ cwds: [], commands: [] }),
     readPulls: sha => {
       if (sha === wtA.sha) {
@@ -199,6 +203,7 @@ test('releaseMergedWorktrees enforces 1-minute budget and re-reads cleanliness/H
     budgetMs: 60_000,
     now: () => clock,
     worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
     readBusy: () => ({ cwds: [], commands: [] }),
     readPulls: sha => {
       if (sha === wtB.sha) {
@@ -220,4 +225,294 @@ test('releaseMergedWorktrees enforces 1-minute budget and re-reads cleanliness/H
   assert.equal(git(f.repo, 'rev-parse', 'refs/heads/task-c'), wtC.sha);
   assert.ok(rows2.some(r => r.path === wtB.dir && r.action === 'keep' && /HEAD or branch changed/.test(r.reason)));
   assert.ok(readCleanup(f.stateRoot).some(r => r.path === wtC.dir && r.action === 'release'));
+});
+
+test('MONO-1535 review B1 & allowlist: preserves colliding ignored files/dirs via --no-overwrite-ignore and keeps non-rebuildable ignored files', t => {
+  const f = makeTempGitFixture(t);
+  fs.appendFileSync(path.join(f.repo, '.gitignore'), 'user.sqlite\noutput.csv\n');
+  git(f.repo, 'add', '.gitignore');
+  git(f.repo, 'commit', '-m', 'ignore sqlite and csv');
+  git(f.repo, 'push', 'origin', 'main');
+  const baseSha = git(f.repo, 'rev-parse', 'HEAD');
+
+  const wtEnvCollide = f.addBranchCommit('b1-env', 'e1.txt', '1\n', { from: baseSha });
+  const wtDistCollide = f.addBranchCommit('b1-dist', 'd1.txt', '1\n', { from: baseSha });
+  const wtSqlite = f.addBranchCommit('b1-sqlite', 's1.txt', '1\n', { from: baseSha });
+  const wtCsv = f.addBranchCommit('b1-csv', 'c1.txt', '1\n', { from: baseSha });
+
+  // Main now adds tracked .env.local AND tracked dist/out.txt (force-added).
+  fs.writeFileSync(path.join(f.repo, '.env.local'), 'MAIN_ENV=1\n');
+  fs.mkdirSync(path.join(f.repo, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(f.repo, 'dist', 'out.txt'), 'MAIN_DIST\n');
+  git(f.repo, 'add', '-f', '.env.local', 'dist/out.txt');
+  git(f.repo, 'commit', '-m', 'track env and dist in main');
+  git(f.repo, 'push', 'origin', 'main');
+  const mainSha = git(f.repo, 'rev-parse', 'HEAD');
+
+  fs.writeFileSync(path.join(wtEnvCollide.dir, '.env.local'), 'LOCAL_SECRET=keep\n');
+  fs.mkdirSync(path.join(wtDistCollide.dir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(wtDistCollide.dir, 'dist', 'out.txt'), 'LOCAL_DIST=keep\n');
+  fs.writeFileSync(path.join(wtSqlite.dir, 'user.sqlite'), 'sqlite-data');
+  fs.writeFileSync(path.join(wtCsv.dir, 'output.csv'), 'a,b\n1,2\n');
+
+  const mkPr = (n, headRef) => [{ number: n, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: headRef, repo: { full_name: 'test/product' } } }];
+  const pullsBySha = {
+    [wtEnvCollide.sha]: mkPr(1, 'b1-env'),
+    [wtDistCollide.sha]: mkPr(2, 'b1-dist'),
+    [wtSqlite.sha]: mkPr(3, 'b1-sqlite'),
+    [wtCsv.sha]: mkPr(4, 'b1-csv'),
+  };
+
+  const rows = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => ({ cwds: [], commands: [] }),
+    readPulls: sha => pullsBySha[sha] ?? [],
+  });
+
+  assert.equal(fs.readFileSync(path.join(wtEnvCollide.dir, '.env.local'), 'utf8'), 'LOCAL_SECRET=keep\n', '.env.local must not be overwritten');
+  assert.equal(git(wtEnvCollide.dir, 'rev-parse', 'HEAD'), wtEnvCollide.sha);
+  assert.equal(fs.readFileSync(path.join(wtDistCollide.dir, 'dist', 'out.txt'), 'utf8'), 'LOCAL_DIST=keep\n', 'colliding dist/out.txt must not be overwritten');
+  assert.equal(git(wtDistCollide.dir, 'rev-parse', 'HEAD'), wtDistCollide.sha);
+  assert.equal(git(wtSqlite.dir, 'rev-parse', 'HEAD'), wtSqlite.sha, 'ignored user.sqlite must keep worktree');
+  assert.equal(git(wtCsv.dir, 'rev-parse', 'HEAD'), wtCsv.sha, 'ignored output.csv must keep worktree');
+  assert.ok(rows.some(r => r.path === wtDistCollide.dir && r.action === 'keep' && /switch failed|overwrite/i.test(r.reason)));
+  assert.ok(rows.some(r => r.path === wtSqlite.dir && r.action === 'keep' && /user\.sqlite/.test(r.reason)));
+  assert.ok(rows.some(r => r.path === wtCsv.dir && r.action === 'keep' && /output\.csv/.test(r.reason)));
+});
+
+test('MONO-1535 review B2: restores worktree via reflog if HEAD advances right before git switch', t => {
+  const f = makeTempGitFixture(t);
+  const wt = f.addBranchCommit('b2-race', 'r.txt', '1\n');
+  const pulls = [{ number: 20, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'b2-race', repo: { full_name: 'test/product' } } }];
+
+  // Wrapper around real git: when `switch --detach` runs the FIRST time in wt.dir, sneak in a commit BEFORE forwarding switch!
+  const realGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  const wrapDir = path.join(f.base, 'wrap-git-race');
+  fs.mkdirSync(wrapDir);
+  const fired = path.join(f.base, 'race-fired');
+  const racedShaFile = path.join(f.base, 'raced-sha');
+  fs.writeFileSync(path.join(wrapDir, 'git'), `#!/bin/sh
+if [ "$PWD" = ${JSON.stringify(wt.dir)} ] && [ ! -f ${JSON.stringify(fired)} ]; then
+  case " $* " in
+    *" switch --detach "*)
+      : > ${JSON.stringify(fired)}
+      printf 'late\\n' > late.txt
+      ${JSON.stringify(realGit)} -c user.name=Race -c user.email=race@e.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null add late.txt
+      ${JSON.stringify(realGit)} -c user.name=Race -c user.email=race@e.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "raced commit"
+      ${JSON.stringify(realGit)} rev-parse HEAD > ${JSON.stringify(racedShaFile)}
+      ;;
+  esac
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
+
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${wrapDir}${path.delimiter}${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const rows = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => ({ cwds: [], commands: [] }),
+    readPulls: () => pulls,
+  });
+
+  const racedSha = fs.readFileSync(racedShaFile, 'utf8').trim();
+  assert.notEqual(racedSha, wt.sha);
+  assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), racedSha, 'worktree must be restored to raced commit');
+  assert.equal(git(wt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'b2-race', 'worktree branch must be restored');
+  assert.ok(rows.some(r => r.path === wt.dir && r.action === 'keep' && /reflog|changed during switch/i.test(r.reason)));
+});
+
+test('MONO-1535 review B3: refuses independent clone placed at registered worktree path (different git-common-dir)', t => {
+  const f = makeTempGitFixture(t);
+  const wt = f.addBranchCommit('b3-replaced', 'x.txt', '1\n');
+  const origSha = wt.sha;
+  // Replace registered worktree directory with an independent clone having its own .git dir and the same commit!
+  fs.rmSync(wt.dir, { recursive: true, force: true });
+  git(f.base, 'clone', f.bare, wt.dir);
+  git(wt.dir, 'fetch', f.repo, `refs/heads/b3-replaced:refs/heads/b3-replaced`);
+  git(wt.dir, 'checkout', 'b3-replaced');
+  assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), origSha);
+
+  const pulls = [{ number: 30, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'b3-replaced', repo: { full_name: 'test/product' } } }];
+  const rows = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => ({ cwds: [], commands: [] }),
+    readPulls: () => pulls,
+  });
+
+  assert.equal(git(wt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'b3-replaced', 'independent clone must stay untouched');
+  assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), origSha);
+  assert.ok(rows.some(r => r.path === wt.dir && r.action === 'keep' && /another repository|common-dir/i.test(r.reason)));
+});
+
+test('MONO-1535 review B4, fork PR & GitHub default_branch: fetch error aborts pass, missing merge_commit_sha keeps copy, fork PR rejected, GitHub default_branch wins', t => {
+  const f = makeTempGitFixture(t);
+  const wt = f.addBranchCommit('b4-feat', 'f4.txt', '1\n');
+  const wtFork = f.addBranchCommit('b4-fork', 'f5.txt', '1\n');
+
+  // 1. Fetch fails (broken origin URL) -> entire pass aborts without switching anything.
+  const origUrl = git(f.repo, 'remote', 'get-url', 'origin');
+  git(f.repo, 'remote', 'set-url', 'origin', path.join(f.base, 'missing-origin.git'));
+  const rowsFetchFail = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => ({ cwds: [], commands: [] }),
+    readPulls: () => [{ number: 40, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'b4-feat', repo: { full_name: 'test/product' } } }],
+  });
+  assert.equal(git(wt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'b4-feat', 'must not switch when fetch fails');
+  assert.ok(rowsFetchFail.some(r => r.action === 'keep' && /fetch/i.test(r.reason)));
+  git(f.repo, 'remote', 'set-url', 'origin', origUrl);
+
+  // 2. PR merge_commit_sha is NOT in origin/main + fork PR with same branch name -> both kept.
+  const unknownMergeSha = '9'.repeat(40);
+  const rowsBadPr = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => ({ cwds: [], commands: [] }),
+    readPulls: sha => sha === wt.sha
+      ? [{ number: 41, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: unknownMergeSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'b4-feat', repo: { full_name: 'test/product' } } }]
+      : [{ number: 42, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'b4-fork', repo: { full_name: 'forker/product' } } }],
+  });
+  assert.equal(git(wt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'b4-feat', 'must keep when merge_commit_sha not in origin/main');
+  assert.equal(git(wtFork.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'b4-fork', 'must keep fork PR with same branch name');
+  assert.ok(rowsBadPr.some(r => r.path === wt.dir && r.action === 'keep' && /merge commit/i.test(r.reason)));
+  assert.ok(rowsBadPr.some(r => r.path === wtFork.dir && r.action === 'keep' && /does not match merged PR|fork|repo/i.test(r.reason)));
+
+  // 3. GitHub default_branch is 'trunk' while local origin/HEAD is 'main' -> PR merged to 'main' is rejected.
+  git(f.repo, 'push', 'origin', 'HEAD:refs/heads/trunk');
+  const rowsTrunk = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'trunk',
+    readBusy: () => ({ cwds: [], commands: [] }),
+    readPulls: () => [{ number: 43, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'b4-feat', repo: { full_name: 'test/product' } } }],
+  });
+  assert.equal(git(wt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'b4-feat', 'must use GitHub default_branch trunk, not stale origin/HEAD main');
+  assert.ok(rowsTrunk.some(r => r.path === wt.dir && r.action === 'keep' && /no merged PR to trunk/.test(r.reason)));
+});
+
+test('MONO-1535 review B5: passes exact remaining timeout to readBusy and stops immediately at deadline before switch', t => {
+  const f = makeTempGitFixture(t);
+  const wt = f.addBranchCommit('b5-budget', 'b5.txt', '1\n');
+  const pulls = [{ number: 50, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'b5-budget', repo: { full_name: 'test/product' } } }];
+  let clock = 5_000_000;
+  let observedBusyTimeout = null;
+
+  const rows = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    budgetMs: 60_000,
+    now: () => clock,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readPulls: () => {
+      clock += 52_000; // 8s left
+      return pulls;
+    },
+    readBusy: opts => {
+      observedBusyTimeout = opts?.timeoutMs;
+      clock += 9_000; // deadline exceeded right before switch!
+      return { cwds: [], commands: [] };
+    },
+  });
+
+  assert.equal(observedBusyTimeout, 8_000, 'readBusy must receive exact remaining pass budget');
+  assert.equal(git(wt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'b5-budget', 'must not switch once deadline expired');
+  assert.ok(rows.some(r => r.path === wt.dir && r.action === 'keep' && /budget exceeded/.test(r.reason)));
+});
+
+test('MONO-1535 review extra: keeps assume-unchanged, skip-worktree, dirty/untracked submodule, and symlinked parent escaping worktrees', t => {
+  const f = makeTempGitFixture(t);
+  // Add a real local submodule with ignore = all in .gitmodules
+  const subRepo = path.join(f.base, 'sub-origin');
+  fs.mkdirSync(subRepo);
+  git(subRepo, 'init', '-b', 'main');
+  fs.writeFileSync(path.join(subRepo, 'sub.txt'), 's1\n');
+  git(subRepo, 'add', '.'); git(subRepo, 'commit', '-m', 'sub init');
+  git(f.repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', subRepo, 'submod');
+  git(f.repo, 'config', '-f', '.gitmodules', 'submodule.submod.ignore', 'all');
+  git(f.repo, 'add', '.'); git(f.repo, 'commit', '-m', 'add submodule');
+  git(f.repo, 'push', 'origin', 'main');
+  const mainWithSub = git(f.repo, 'rev-parse', 'HEAD');
+
+  const wtAssume = f.addBranchCommit('ex-assume', 'a1.txt', '1\n', { from: mainWithSub });
+  git(wtAssume.dir, 'update-index', '--assume-unchanged', 'a1.txt');
+
+  const wtSkip = f.addBranchCommit('ex-skip', 'k1.txt', '1\n', { from: mainWithSub });
+  git(wtSkip.dir, 'update-index', '--skip-worktree', 'k1.txt');
+
+  const wtSubDirty = f.addBranchCommit('ex-sub', 'u1.txt', '1\n', { from: mainWithSub });
+  git(wtSubDirty.dir, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init');
+  fs.writeFileSync(path.join(wtSubDirty.dir, 'submod', 'untracked-in-sub.txt'), 'hello\n');
+
+  // Symlink in parent directory inside worktrees/ pointing outside!
+  const outside = path.join(f.base, 'outside-parent');
+  fs.mkdirSync(outside);
+  const symOrg = path.join(f.home, '.linear', 'local-coding-worker', 'worktrees', 'sym-org');
+  fs.symlinkSync(outside, symOrg);
+  const symWtPath = path.join(symOrg, 'wt-outside-via-parent');
+  git(f.repo, 'worktree', 'add', '--detach', symWtPath, wtAssume.sha);
+
+  const mkPr = (n, headRef) => [{ number: n, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: mainWithSub, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: headRef, repo: { full_name: 'test/product' } } }];
+  const pullsBySha = {
+    [wtAssume.sha]: mkPr(61, 'ex-assume'),
+    [wtSkip.sha]: mkPr(62, 'ex-skip'),
+    [wtSubDirty.sha]: mkPr(63, 'ex-sub'),
+  };
+
+  const rows = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => ({ cwds: [], commands: [] }),
+    readPulls: sha => pullsBySha[sha] ?? [],
+  });
+
+  assert.equal(git(wtAssume.dir, 'rev-parse', 'HEAD'), wtAssume.sha, 'assume-unchanged must be kept');
+  assert.equal(git(wtSkip.dir, 'rev-parse', 'HEAD'), wtSkip.sha, 'skip-worktree must be kept');
+  assert.equal(git(wtSubDirty.dir, 'rev-parse', 'HEAD'), wtSubDirty.sha, 'dirty/untracked submodule must be kept');
+  assert.equal(git(symWtPath, 'rev-parse', 'HEAD'), wtAssume.sha, 'worktree via escaping parent symlink must be untouched');
+  assert.ok(rows.some(r => r.path === wtAssume.dir && r.action === 'keep' && /assume-unchanged|skip-worktree/i.test(r.reason)));
+  assert.ok(rows.some(r => r.path === wtSkip.dir && r.action === 'keep' && /assume-unchanged|skip-worktree/i.test(r.reason)));
+  assert.ok(rows.some(r => r.path === wtSubDirty.dir && r.action === 'keep' && /dirty/i.test(r.reason)));
 });
