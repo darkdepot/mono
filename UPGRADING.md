@@ -52,6 +52,63 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 Для отката в Claude Code и отдельного шага Antigravity см.
 [инструкцию](references/install.md#plugin-updates).
 
+## Обновление до 0.113.1
+
+Точечный выпуск после `0.113.0`: Mono на Mac работает без Xcode и Command Line Tools и не вызывает системное окно установки Apple, при отсутствии рабочего `git` сообщает об этом одной строкой, а отказ слияния PR называет конкретную причину. При переходе с версии старше `0.113.0` сначала выполните раздел `0.113.0`.
+
+- **Настройки и зависимости:** менять настройки (`.agents/mono.config.json`) не нужно. Для работы Mono нужен рабочий `git` любой установки (Homebrew, официальный установщик, Nix или Xcode Command Line Tools); Xcode нужен только для проверки своих приложений iPhone и Mac.
+- **В Linear Workbench:** обновление с `0.113.0` идёт штатно через очередь из копии тега `v0.113.1`:
+
+  ```bash
+  PRODUCT_STATE="$(node scripts/mono-home.mjs installer)"
+  node scripts/pack-update.mjs enqueue --tag v0.113.1 \
+    --repo "$PWD" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG"
+  node scripts/pack-update.mjs status --root "$PRODUCT_STATE"
+  ```
+
+  - **Одиночная машина с постоянной копией Mono (передаёте `--repo` или `--config`):** установщику нужна локальная запись проверки выпуска `$PRODUCT_STATE/landing/release-verification/<tree>.json`, иначе он откажет. Её создаёт `node scripts/pack-release.mjs verify --root "$PRODUCT_STATE" --repo "$PWD" --commit "$(git rev-parse 'v0.113.1^{commit}')"` (или скопируйте этот файл с основной машины).
+  - **Одиночная машина без локальной копии Mono / без локальной записи проверки:** опустите вместе `--config "$PRODUCT_CONFIG"` и `--repo "$PWD"` (`node scripts/pack-update.mjs enqueue --tag v0.113.1 --root "$PRODUCT_STATE"`) — установщик проверит зелёный статус `mono/release-verification` в GitHub без локального файла.
+  - **Рассылка на несколько машин (`~/.mono/machines.json`):** на основной машине обязательны `--repo "$PWD"` (без `--repo` рассылка падает с ошибкой «для других машин нужен --repo с тегом выпуска») и локальная запись `$PRODUCT_STATE/landing/release-verification/<tree>.json` — `pack-update.mjs enqueue` сам передаст запись на остальные машины вместе с тегом. Если пользуетесь Antigravity, добавьте `--antigravity`.
+- **Если на машине только CLI без Workbench:** в Claude Code выполните команды обновления маркетплейса и плагина из начала файла; в Codex — из копии тега `v0.113.1`:
+
+  ```bash
+  node scripts/pack-releases.mjs publish --repo "$PWD" --tag v0.113.1
+  node scripts/codex-entry.mjs install
+  ```
+
+### Как откатиться
+
+- **В Linear Workbench:** откатывайтесь через очередь `pack-update.mjs enqueue` (а не прямым `pack-install.mjs`): после прямого отката очередь оставляет `0.113.1` в `active.json` и на повторный `enqueue --tag v0.113.1` отвечает `active / installed`, хотя активной остаётся `0.113.0`. Через очередь и откат, и возврат работают штатно:
+
+  ```bash
+  PRODUCT_STATE="$(node scripts/mono-home.mjs installer)"
+  node scripts/pack-update.mjs enqueue --tag v0.113.0 \
+    --repo "$PWD" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG"
+  node scripts/pack-update.mjs status --root "$PRODUCT_STATE"
+  ```
+
+  На одиночной машине без постоянной копии Mono опустите вместе `--config "$PRODUCT_CONFIG"` и `--repo "$PWD"` (при рассылке на несколько машин `--repo "$PWD"` обязателен); если пользуетесь Antigravity, добавьте `--antigravity`.
+- **В Claude Code без Workbench:** команды из начала файла снимают `ref` и ставят последний выпуск, поэтому для отката на `0.113.0` закрепите `"ref": "v0.113.0"` в обоих файлах (`settings.json` и `plugins/known_marketplaces.json`, см. [инструкцию](references/install.md#plugin-updates)), обновите плагин и проверьте установленную версию (`0.113.0`):
+
+  ```bash
+  node -e '
+    const fs = require("fs"), dir = process.env.CLAUDE_CONFIG_DIR || `${process.env.HOME}/.claude`;
+    for (const [rel, pick] of [
+      ["settings.json", d => d.extraKnownMarketplaces?.["mono-marketplace"]],
+      ["plugins/known_marketplaces.json", d => d["mono-marketplace"]],
+    ]) {
+      const f = `${dir}/${rel}`; if (!fs.existsSync(f)) continue;
+      const d = JSON.parse(fs.readFileSync(f, "utf8"));
+      if (pick(d)?.source) { pick(d).source.ref = "v0.113.0"; fs.writeFileSync(f, JSON.stringify(d, null, 2) + "\n"); }
+    }
+  '
+  claude plugin marketplace update mono-marketplace
+  claude plugin update mono@mono-marketplace
+  claude plugin list
+  ```
+
+- **В Codex без Workbench:** из копии тега `v0.113.0` выполните `node scripts/pack-releases.mjs publish --repo "$PWD" --tag v0.113.0` и `node scripts/codex-entry.mjs install`. Настройки `.agents/mono.config.json` при обновлении не меняются и совместимы с `0.113.0`.
+
 ## Обновление до 0.113.0
 
 Это облегчённый выпуск Mono: один короткий скилл исполнителя `mono:delivery` вместо `mono:implementation` и `mono:ship`, сжатый `mono:deploy` со слиянием одной командой, два пути в `mono:discovery` с передачей реальных случаев до исполнителя и QA, прямая запись артефактов в Linear, тонкий `mono:qa` без протокола сертификатов и короткая структурная проверка репозитория. При переходе с версии старше `0.112.0` сначала выполните раздел `0.112.0`.
