@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { CHOICES_FILE, CONFIG_FILE, readSettings } from './settings.mjs';
 import { renderText, settingsView } from './settings-show.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { validateConfig } from './project-config.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
 
@@ -68,7 +69,7 @@ test('choose writes the scheme and refuses a broken one; settings-show gives it 
   fs.writeFileSync(file, JSON.stringify(base));
   const run = (script, ...args) => spawnSync(process.execPath, [`scripts/${script}`, ...args], { encoding: 'utf8' });
   const choose = (field, value) => run('settings.mjs', 'choose', '--repo', repo, '--set', `${field}=${JSON.stringify(value)}`);
-  const show = () => run('settings-show.mjs', '--repo', repo, '--json');
+  const show = () => spawnSync(MONO_LAUNCHER, ['settings', 'show', '--repo', repo, '--json'], { env: monoLauncherEnv(), encoding: 'utf8' });
 
   const before = fs.readFileSync(file);
   const refused = choose('projectLabels', { ...scheme, labels: [] });

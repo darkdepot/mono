@@ -89,6 +89,10 @@ pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
     }
 }
 
+pub fn read_text_lossy(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    std.text.from_utf8_lossy(read_bytes(path)?)
+}
+
 pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { CmdError } {
     let raw = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,

@@ -88,8 +88,8 @@ node mono/scripts/codex-entry.mjs install
 То же самое умеет генератор из копии репозитория `darkdepot/mono`:
 
 ```bash
-node scripts/project-config.mjs --repo /path/to/product --project-name "Product" --write
-node scripts/project-config.mjs --repo /path/to/product --check
+bin/mono project-config --repo /path/to/product --project-name "Product" --write
+bin/mono project-config --repo /path/to/product --check
 ```
 
 Укажите в `linearTeam` название своей команды Linear, при необходимости добавьте `deploy.targets` (без него PR вливается после проверок, но выкладка отмечается как «не проверено»). Команда `--check` проверяет только форму файла. Закоммитьте файл, а после этапа Handoff запустите оркестратора.
@@ -174,7 +174,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 Чего нет в файле, то берётся из умолчаний пака. Посмотреть итоговые настройки и их источники можно командой:
 
 ```bash
-node scripts/settings-show.mjs --repo /path/to/product
+bin/mono settings show --repo /path/to/product
 ```
 
 Все поля со значениями по умолчанию и примерами описаны в [справочнике настроек](HANDBOOK.md#project-config).

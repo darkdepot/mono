@@ -95,6 +95,7 @@ test "cli settings subcommand dispatcher and role errors" {
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("Usage: mono settings <subcommand>")
         assert out.contains("role")
+        assert out.contains("show")
 
         std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["settings"]) == 2u8
@@ -111,6 +112,30 @@ test "cli settings subcommand dispatcher and role errors" {
         std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["settings", "role", "--role", "worker-default", "--host", "invalid"]) == 1u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("role requires --role ROLE")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["settings", "show", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono settings show")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["settings", "show"]) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono settings show")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "show", "--repo", "/a", "--config", "/b"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("use --repo or --config, not both")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "show", "--repo", "--json"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--repo needs a value")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "show", "--to", "/pack"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown argument --to")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "show", "--config", "/missing.json"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("settings file missing: /missing.json")
     }
 }
 

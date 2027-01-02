@@ -10,6 +10,7 @@ import { agentRoute, launchView } from './agent-launch.mjs';
 import { activeProfile, profilesFile, withProfile } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { selectWorkbenchRole } from './workbench-roles.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -33,9 +34,10 @@ function workspace(t) {
   const profile = roles => write(file, { active: 'astra', previous: null, profiles: { astra: { roles } } });
   const env = { ...process.env, MONO_HOST: 'cli', HOME: path.join(dir, 'home') };
   const node = (script, ...args) => spawnSync(process.execPath, [path.join(root, 'scripts', script), ...args], { cwd: dir, env, encoding: 'utf8' });
+  const monoShow = (...args) => spawnSync(MONO_LAUNCHER, ['settings', 'show', ...args], { cwd: dir, env: monoLauncherEnv(env), encoding: 'utf8' });
   const cli = (...args) => node('model-profiles.mjs', ...args, '--host', host);
   const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
-  return { dir, file, write, product, profile, node, cli, saved };
+  return { dir, file, write, product, profile, node, monoShow, cli, saved };
 }
 const ok = result => { assert.equal(result.status, 0, result.stderr); return result.stdout; };
 
@@ -260,7 +262,7 @@ test('settings-show marks the personal profile, and the product check does not s
   const f = workspace(t);
   const file = f.product('one', { qa: { effort: 'low' } }), repo = path.join(f.dir, 'one');
   f.profile({ qa: { model: claude(3) }, 'stage-idea': { engine: 'antigravity' }, 'worker-default': { model: claude(3) } });
-  const text = ok(f.node('settings-show.mjs', '--repo', repo));
+  const text = ok(f.monoShow('--repo', repo));
   assert.match(text, /Личный профиль: «astra»\.$/m);
   assert.match(text, new RegExp(`Тестировщик \\(модель\\): семья Claude из личного профиля, модель ${claude(3)} из личного профиля, глубина low закреплена продуктом`));
   assert.match(text, /Этап Idea: семья Antigravity из личного профиля, модель gemini-latest/);

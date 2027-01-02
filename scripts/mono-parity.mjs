@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const MONO_LAUNCHER = path.join(REPO_ROOT, 'bin', 'mono');
+
+function realHome() {
+  try { return os.userInfo().homedir || os.homedir(); }
+  catch { return os.homedir(); }
+}
 
 export function findBlood() {
-  const candidates = ['blood', process.env.HOME ? path.join(process.env.HOME, '.blood', 'bin', 'blood') : null].filter(Boolean);
+  const homes = [...new Set([process.env.HOME, realHome()].filter(Boolean))];
+  const candidates = ['blood', ...homes.map(h => path.join(h, '.blood', 'bin', 'blood'))];
   for (const cmd of candidates) {
     const res = spawnSync(cmd, ['--version'], { encoding: 'utf8' });
     if (!res.error && res.status === 0) return cmd;
@@ -16,14 +24,36 @@ export function findBlood() {
   return null;
 }
 
+let warmedLauncher = false;
+export function monoLauncherEnv(env = process.env) {
+  if (env.MONO_BIN || process.env.MONO_BIN) {
+    return { ...env, MONO_BIN: env.MONO_BIN || process.env.MONO_BIN };
+  }
+  const blood = findBlood();
+  const extraPath = blood ? `${path.dirname(blood)}${path.delimiter}` : '';
+  const out = {
+    ...env,
+    XDG_CACHE_HOME: env.XDG_CACHE_HOME || process.env.XDG_CACHE_HOME || path.join(realHome(), '.cache'),
+    PATH: `${extraPath}${env.PATH ?? process.env.PATH ?? ''}`,
+  };
+  if (blood && !warmedLauncher) {
+    warmedLauncher = true;
+    spawnSync(MONO_LAUNCHER, ['--version'], { cwd: REPO_ROOT, env: out, encoding: 'utf8' });
+  }
+  return out;
+}
+
 let cachedNativeEnv = null;
-export function resolveNativeBin({ label = 'mono-parity' } = {}) {
-  if (cachedNativeEnv) return cachedNativeEnv;
+let cachedDirectEnv = null;
+export function resolveNativeBin({ label = 'mono-parity', direct = false } = {}) {
+  const cached = direct ? cachedDirectEnv : cachedNativeEnv;
+  if (cached) return cached;
   if (process.env.MONO_BIN) {
     const bin = path.resolve(process.env.MONO_BIN);
     assert.ok(fs.existsSync(bin), `MONO_BIN does not exist: ${bin}`);
-    cachedNativeEnv = { bin, skipReason: null };
-    return cachedNativeEnv;
+    const env = { bin, launcher: null, skipReason: null };
+    if (direct) cachedDirectEnv = env; else cachedNativeEnv = env;
+    return env;
   }
   const blood = findBlood();
   if (!blood) {
@@ -34,17 +64,31 @@ export function resolveNativeBin({ label = 'mono-parity' } = {}) {
     if (requireNative) {
       throw new Error('live native parity cannot be skipped when MONO_REQUIRE_NATIVE_PARITY=1 or in CI: MONO_BIN is unset and blood compiler is unavailable');
     }
-    cachedNativeEnv = {
+    const env = {
       bin: null,
+      launcher: null,
       skipReason: 'MONO_BIN is unset and blood compiler is unavailable; live native parity comparison skipped',
     };
-    console.warn(`[${label}] ${cachedNativeEnv.skipReason}`);
-    return cachedNativeEnv;
+    if (direct) cachedDirectEnv = env; else cachedNativeEnv = env;
+    console.warn(`[${label}] ${env.skipReason}`);
+    return env;
   }
   const launcher = path.join(REPO_ROOT, 'bin', 'mono');
+  if (direct) {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-parity-bin-'));
+    process.on('exit', () => fs.rmSync(tempDir, { recursive: true, force: true }));
+    const built = path.join(tempDir, 'mono');
+    const build = spawnSync(blood, ['build', 'mono_cli.main', '-o', built], {
+      cwd: path.join(REPO_ROOT, 'native'),
+      encoding: 'utf8',
+    });
+    assert.equal(build.status, 0, `blood build mono_cli.main failed:\n${build.stdout}\n${build.stderr}`);
+    cachedDirectEnv = { bin: built, launcher, skipReason: null };
+    return cachedDirectEnv;
+  }
   const warm = spawnSync(launcher, ['--version'], { cwd: REPO_ROOT, encoding: 'utf8' });
   assert.equal(warm.status, 0, `bin/mono warm-up failed:\n${warm.stdout}\n${warm.stderr}`);
-  cachedNativeEnv = { bin: launcher, skipReason: null };
+  cachedNativeEnv = { bin: launcher, launcher, skipReason: null };
   return cachedNativeEnv;
 }
 
