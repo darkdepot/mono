@@ -1,17 +1,11 @@
 # Цель pack
 
-Обычный PR пака даёт исход «влито, ждёт выпуска»; задача закрывается при слиянии.
+Обычный PR пака → «влито, ждёт выпуска»; задача закрывается при слиянии.
 
-Релизный PR при `releaseVerification`: `scripts/pack-release.mjs verify`, затем QA (`<корень>/references/workbench.md#отдельная-сессия-qa`) читает `landing/release-verification/<tree>.json` того же дерева, затем `publish`. В разделе новой версии `CHANGELOG.md` перед первой строкой `<!-- fragment: … -->` напиши краткий список изменений простыми словами — до 7 строк, без имён файлов, переменных и ключей задач. Его `scripts/release-notes.mjs` вынесет в «Коротко» на странице выпуска, а записи ниже оставит в «Полном списке». Полный набор не повторяй. Обновляй через `scripts/pack-update.mjs enqueue` по `<корень>/references/install.md` (в фоне через launchd; `waiting`: Antigravity занят и обновится сам, выпуск ещё не установлен). После проверок кэша и свежих сессий профилей Claude и Codex передай полный `packResult`. Mono сверяет профили Workbench, приватные проверки, Plugin Updates и слияние тега → «выкатили и проверили». При `waiting` (`open: true`) повторяй `outcome` и не закрывай. Если есть список других машин, выпуск не закрывай, пока `pack-update.mjs status` не вернёт `installedEverywhere: true`: нужная версия выбрана на всех машинах (при прямом переходе через `pack-install.mjs` без старой очереди сначала перенеси с основной машины на вторую запись `landing/release-verification/<tree>.json` в её каталог `PRODUCT_STATE`, если там есть постоянная копия Mono, затем обнови каждую машину напрямую и один раз поставь тот же тег в новую очередь `pack-update.mjs enqueue` для общего статуса). Отказ или расхождение → `stopped` (задача открыта); `rolled-back` → «откатили».
+**Релизный PR** (`releaseVerification`): `scripts/pack-release.mjs verify` → QA (`<корень>/references/workbench.md#отдельная-сессия-qa`) проверяет `landing/release-verification/<tree>.json` → `publish`. В `CHANGELOG.md` перед первой `<!-- fragment: … -->` дай ≤7 строк простыми словами («Коротко»).
+
+Обновляй через `scripts/pack-update.mjs enqueue` (`<корень>/references/install.md`; `waiting` — повторяй `outcome`, не закрывай). Передай полный `packResult`. При нескольких машинах жди `installedEverywhere: true` (`pack-update.mjs status`). Сбой → `stopped` (задача открыта); `rolled-back` → «откатили».
 
 ## Закрытие выпуска
 
-Если `outcome` релизного PR вернул `projectUpdateAllowed: true`, выполни в проверенной копии тега `v<VERSION>`:
-
-```bash
-node scripts/changelog-assemble.mjs --worktree . --config .agents/mono.config.json --issues <VERSION>
-```
-
-По правилам [апдейта проекта](project-update.md) сгруппируй ключи из `issues` (кроме задачи выпуска) по проектам и опубликуй по одному апдейту (уже есть для этой версии: «уже был»). Если у проекта не осталось открытых задач, сначала переведи его в `Completed` по `<корень>/references/linear-links.md#статус-проекта`, затем пиши итоговый апдейт (тематический проект не закрывай).
-
-На каждый прогон пиши новый комментарий закрытия в задаче выпуска: по каждой задаче укажи «опубликован» или «уже был» со ссылкой либо «не опубликован» с причиной. Ошибку команды тоже запиши туда, после частного сбоя продолжай, исход выпуска не меняй.
+При `projectUpdateAllowed: true` в копии `v<VERSION>` запусти `node scripts/changelog-assemble.mjs --worktree . --config .agents/mono.config.json --issues <VERSION>`, опубликуй по апдейту на проект (`project-update.md`; без открытых задач — сначала `Completed`, тематический не закрывай) и запиши статус по задачам в задачу выпуска.

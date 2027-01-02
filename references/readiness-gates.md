@@ -20,8 +20,8 @@
 
 ## Краткий формат вывода
 
-Для `tiny` и коротких `tiny`/`standard` хватит итога, ссылки, следующего шага и дельты проверки (квитанция ревью сохраняется). Для `mono:ship` и `mono:deploy` нужны полные `Проверено`/`Не проверено` и отчёт Ship.
+Для `tiny` и коротких `tiny`/`standard` хватит итога, ссылки, следующего шага и дельты проверки (квитанция ревью сохраняется). Для `mono:deploy` и QA нужны полные `Проверено`/`Не проверено`.
 
 ## Владельцы артефактов
 
-PRD: `mono:discovery`; новый Tech Spec: `mono:tech-evaluation`; пакет, старый Spec и задачи проекта: `mono:handoff`; задача без проекта: `mono:idea` (`skills/idea/references/task.md`); принятый дрейф до PR: `mono:ship`; `mono:review` только отчитывается.
+PRD: `mono:discovery`; новый Tech Spec: `mono:tech-evaluation`; пакет, старый Spec и задачи проекта: `mono:handoff`; задача без проекта: `mono:idea` (`skills/idea/references/task.md`); принятый дрейф до PR: `mono:delivery`; `mono:review` только отчитывается.

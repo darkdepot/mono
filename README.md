@@ -124,11 +124,11 @@ node scripts/project-config.mjs --repo /path/to/product --check
 
 ## Как это работает
 
-У проекта десять этапов; большая цель из нескольких этапов начинается и ведётся внутри «Идеи». В Claude Code скиллы вызываются с именем плагина (`/mono:idea`, `/mono:ship` и так далее), в Codex открываются через `/skills` и `mono-entry`.
+У проекта девять этапов; большая цель из нескольких этапов начинается и ведётся внутри «Идеи». В Claude Code скиллы вызываются с именем плагина (`/mono:idea`, `/mono:delivery` и так далее), в Codex открываются через `/skills` и `mono-entry`.
 
 ```text
 Подготовка   Idea → Research → Discovery → Design* → Tech Evaluation* → Handoff
-Доставка     Implementation (в Delivery) → Code Review → Ship → QA* → Deploy
+Доставка     Delivery → Code Review → QA* → Deploy
 
 * только когда это нужно работе
 ```
@@ -150,11 +150,9 @@ node scripts/project-config.mjs --repo /path/to/product --check
 
 | Скилл | Что делает |
 | --- | --- |
-| [mono:implementation](skills/implementation/SKILL.md) | Пишет код одной задачи в отдельной рабочей копии и доказывает каждый критерий готовности. |
-| [mono:ship](skills/ship/SKILL.md) | Обновляет описание PR, проверяет статусы и защиту ветки на HEAD и выводит PR из черновика к слиянию. |
+| [mono:delivery](skills/delivery/SKILL.md) | Единый скилл исполнителя: пишет код одной задачи в отдельной ветке, доказывает критерии и открывает черновой PR с зелёным CI. |
 | [mono:qa](skills/qa/SKILL.md) | Независимый тестировщик проверяет задачу или проект на отдельной копии; до слияния его ждут рискованные задачи. |
-| [mono:deploy](skills/deploy/SKILL.md) | Вливает зелёный PR, подтверждает версию у пользователей, проверяет и при поломке откатывает. |
-| [mono:delivery](skills/delivery/SKILL.md) | Одна видимая сессия исполнителя, которая проходит Implementation, проверки и открывает черновой PR с зелёным CI. |
+| [mono:deploy](skills/deploy/SKILL.md) | Вливает зелёный PR одной командой, подтверждает версию у пользователей, проверяет на чтение и при сбое немедленно откатывает с задачей починки. |
 | [mono:orchestrator](skills/orchestrator/SKILL.md) | Управляющая сессия продукта: запускает исполнителей, следит за ними и ведёт выкладку. |
 | [mono:review](skills/review/SKILL.md) | Независимое код-ревью PR на другой модели и добровольное второе мнение. Ничего не меняет. |
 
