@@ -184,17 +184,17 @@ test('enqueue fails on commit mismatch, non-zero installer exit, or failed remot
   assert.match(mismatch.reason, /коммит установленного выпуска/);
   assert.equal(fs.existsSync(ownCopy), true);
 
-  // Remote machine failure sets code=1 and installedEverywhere=false
+  // Remote machine failure (both native outcome:'stopped' and legacy ok:false) sets code=1 and installedEverywhere=false
   const remoteFail = await enqueueUpdateEverywhere({
     home: f.home,
     tag: 'v0.116.0',
     commit: COMMIT_A,
   }, {
     runInstaller: () => ({
-      status: 0,
+      status: 1,
       stdout: JSON.stringify({
         outcome: 'installed', version: '0.116.0', commit: COMMIT_A, places: [], reason: '',
-        machines: [{ machine: 'second', ok: false, state: 'failed', reason: 'unreachable' }],
+        machines: [{ name: 'second', outcome: 'stopped', version: '', places: [], reason: 'unreachable' }],
       }) + '\n',
       stderr: '',
     }),

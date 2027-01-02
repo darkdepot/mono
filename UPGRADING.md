@@ -5,52 +5,24 @@
 установки в [инструкции](references/install.md), действующие правила в
 [справочнике](HANDBOOK.md). Версии CLI покажут команды `codex --version` и `agy --version`.
 
-На машине, где Mono зарегистрирован в Linear Workbench
-(`~/.mono/orchestrator/mono/workbench/products.json`), обновляйтесь из копии тега `v<VERSION>`
-полной командой (`PRODUCT_CONFIG` — путь к `.agents/mono.config.json` постоянной копии Mono на этой
-машине; если её нет, опустите `--config`; добавьте `--antigravity`, если пользуетесь Antigravity,
-и `--commit <SHA>` при необходимости):
+Любая установка и обновление Mono (в том числе с `0.113.1`, `0.114.0` и `0.115.0`)
+выполняются одной командой без Node.js — она обновляет все профили Claude Code, Codex,
+Antigravity (при первом запуске спросит или по флагу `--antigravity`) и список других
+машин из `~/.mono/machines.json`:
 
 ```bash
-PRODUCT_STATE="$(node scripts/mono-home.mjs installer)"
-node scripts/pack-update.mjs enqueue --tag v<VERSION> \
-  --repo "$PWD" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG"
+curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
 ```
 
-Проверить ход обновления: `node scripts/pack-update.mjs status --root "$PRODUCT_STATE"`. Короткая
-запись `pack-update.mjs enqueue` в разделах ниже означает эту полную команду.
+- **Конкретная версия:** добавьте номер в конец (`… | sh -s -- install <VERSION>`) или
+  запустите `bin/mono install <VERSION>` из установленного пакета или копии тега.
+- **Откат (без сети, из сохранённых версий в `~/.mono/releases/`):**
+  `bin/mono rollback` (на прошлую версию) или `bin/mono rollback --version 0.114.0`.
+- **Прежняя команда из старых разделов ниже (`scripts/pack-update.mjs enqueue` / `status`):**
+  работает как прокладка к `bin/mono install` и возвращает итоговый JSON сразу;
+  `status` читает `~/.mono/releases/current.json` и установленные места.
 
-Если на машине только CLI без Workbench, обновляйтесь так:
-
-- **Claude Code** (для другого профиля сначала задайте `export CLAUDE_CONFIG_DIR=/путь/к/профилю`).
-  Шаг 0 снимает `ref`, который прошлый установщик закрепил в `settings.json` и
-  `plugins/known_marketplaces.json` — без него `claude plugin update` оставляет прежнюю версию:
-
-  ```bash
-  node -e '
-    const fs = require("fs"), dir = process.env.CLAUDE_CONFIG_DIR || `${process.env.HOME}/.claude`;
-    for (const [rel, pick] of [
-      ["settings.json", d => d.extraKnownMarketplaces?.["mono-marketplace"]],
-      ["plugins/known_marketplaces.json", d => d["mono-marketplace"]],
-    ]) {
-      const f = `${dir}/${rel}`; if (!fs.existsSync(f)) continue;
-      const d = JSON.parse(fs.readFileSync(f, "utf8"));
-      if (pick(d)?.source && "ref" in pick(d).source) { delete pick(d).source.ref; fs.writeFileSync(f, JSON.stringify(d, null, 2) + "\n"); }
-    }
-  '
-  claude plugin marketplace update mono-marketplace
-  claude plugin update mono@mono-marketplace
-  ```
-
-- **Codex** (из копии нужного тега `v<VERSION>`; та же команда подходит и для отката):
-
-  ```bash
-  node scripts/pack-releases.mjs publish --repo "$PWD" --tag v<VERSION>
-  node scripts/codex-entry.mjs install
-  ```
-
-Для отката в Claude Code и отдельного шага Antigravity см.
-[инструкцию](references/install.md#plugin-updates).
+Подробности про профили, откат и другие машины см. в [инструкции](references/install.md#plugin-updates).
 
 ## Обновление до 0.115.0
 

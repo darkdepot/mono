@@ -33,26 +33,13 @@ Mono это плагин для [Claude Code](https://code.claude.com/docs) и [
 
 ### 2. Установка
 
-Для установки достаточно одного агента — Claude Code или Codex. Выберите свою среду. Обновление, откат, знакомство без установки и настройка для Linear Workbench описаны в [инструкции установки](references/install.md).
-
-**В Claude Code:**
+Для установки достаточно одного агента — Claude Code или Codex (Antigravity подключается по желанию). Та же команда обновляет уже установленный Mono:
 
 ```bash
-claude plugin marketplace add darkdepot/mono
-claude plugin install mono@mono-marketplace
+curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
 ```
 
-**В Codex:**
-
-Номер последнего выпуска `<VERSION>` возьмите на странице [выпусков GitHub](https://github.com/darkdepot/mono/releases/latest) или в файле [VERSION](VERSION) (например, `0.99.0` для тега `v0.99.0`).
-
-```bash
-git clone --branch v<VERSION> https://github.com/darkdepot/mono.git mono
-node mono/scripts/pack-releases.mjs publish --repo "$PWD/mono" --tag v<VERSION>
-node mono/scripts/codex-entry.mjs install
-```
-
-Установщик кладёт выпуск в `~/.mono/releases/` и добавляет скилл `mono-entry`, который открывает активную версию Mono. После этого временную папку `mono` можно удалить.
+Установщик проверяет контрольную сумму выпуска, кладёт файлы в `~/.mono/releases/`, подключает все профили Claude Code и скилл `mono-entry` в Codex. Для отката используйте `bin/mono rollback`; подробности об обновлении, конкретных версиях, знакомстве без установки и других машинах описаны в [инструкции установки](references/install.md).
 
 ### 3. Подключение Linear
 
@@ -96,7 +83,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 
 ## Что Mono делает на вашем компьютере
 
-- **Запуск без вопросов о разрешениях.** Исполнители, ревью и QA работают в прямых видимых сессиях вашего хоста. Вспомогательные неинтерактивные запуски (разведчики и автономный помощник QA вне Workbench) в **Claude Code** и **Antigravity** запускаются без диалогов подтверждения (в Claude Code — с флагом `--dangerously-skip-permissions`), а в **Codex** — через `codex exec --json` с наследованием настроек вашего Codex CLI. В Claude Code плагин также регистрирует хук `SessionStart` на сжатие чата (`scripts/compact-hint.mjs`), чтобы напоминать оркестратору путь к установленной версии.
+- **Запуск без вопросов о разрешениях.** Исполнители, ревью и QA работают в прямых видимых сессиях вашего хоста. Вспомогательные неинтерактивные запуски (разведчики и автономный помощник QA вне Workbench) в **Claude Code** и **Antigravity** запускаются без диалогов подтверждения (в Claude Code — с флагом `--dangerously-skip-permissions`), а в **Codex** — через `codex exec --json` с наследованием настроек вашего Codex CLI. В Claude Code плагин также регистрирует хук `SessionStart` на сжатие чата (`bin/mono compact-hint`), чтобы напоминать оркестратору путь к установленной версии без Node.js.
 - **Слияние и выкладка зелёных PR.** Управляющая сессия вливает зелёный PR явно через `mono:deploy` (`deploy.mjs merge --request <файл>`, внутри вызывающий `gh pr merge --match-head-commit`) после независимого ревью в отдельной видимой сессии, зелёных проверок GitHub и (для рискованных задач) проверки `mono:qa`. Фоновое автослияние удалено; старый ключ `orchestration.delivery.autoMerge` в `.agents/mono.config.json` принимается схемой без ошибок и ни на что не влияет.
 - **Папки и файлы на диске.**
   - `~/.mono/` (в старых установках `~/.mono-agent-workflow/`): выпуски для Codex (`releases/`), состояние оркестратора, журналы и отчёты (`orchestrator/`), доказательства проверок (`evidence/`), снимки дизайна (`design/`) и записи решений (`decisions/`).

@@ -55,7 +55,7 @@ priv fn apply_place_target(target: PlaceTarget, ctx: PlaceContext, mut claude_sn
     match target.kind {
         "claude" => claude_apply_watched(target, ctx, mut claude_snaps, watcher)?,
         "codex" => codex_apply(target, ctx)?,
-        "antigravity" => agy_apply(target, ctx)?,
+        "antigravity" => agy_apply_watched(target, ctx, watcher)?,
         _ => fail mono_kit.err("неизвестный вид места установки: ${target.kind}"),
     }
 }
@@ -64,7 +64,7 @@ priv fn revert_place_target(target: PlaceTarget, ctx: PlaceContext, claude_snaps
     match target.kind {
         "claude" => claude_revert_watched(target, claude_snaps, watcher)?,
         "codex" => codex_revert(target, ctx)?,
-        "antigravity" => agy_revert(target, ctx)?,
+        "antigravity" => agy_revert_watched(target, ctx, watcher)?,
         _ => (),
     }
 }
@@ -89,8 +89,8 @@ priv fn verify_place_target(target: PlaceTarget, prior: PlaceOutcome, ctx: Place
     }
 }
 
-priv fn apply_remote_machines(ctx: PlaceContext, is_install: bool) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
-    run_remote_machines_with_timeout(ctx, is_install, REMOTE_SSH_TIMEOUT_MS)
+priv fn apply_remote_machines(ctx: PlaceContext, is_install: bool, watcher: std.sys.SignalWatcher) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    run_remote_machines_with_timeout_watched(ctx, is_install, REMOTE_SSH_TIMEOUT_MS, watcher)
 }
 
 // --- Progress, JSON report & small helpers ---
@@ -326,6 +326,7 @@ pub fn run_cmd_interruptible_watched(
         }
         if exited.is_some() {
             let rem = child.close() catch { e => fail mono_kit.io_err(e) }
+            check_interrupted(watcher)?
             if !rem.stdout.is_empty() { out_buf.push_str(rem.stdout) }
             if !rem.stderr.is_empty() { err_buf.push_str(rem.stderr) }
             let exit_code: Option<u8> = match rem.status { std.sys.Exit.Code { code } => .Some(code), _ => .None }
@@ -337,7 +338,7 @@ pub fn run_cmd_interruptible_watched(
     }
 }
 
-pub fn run_cmd_interruptible(
+priv fn run_cmd_interruptible(
     program: str,
     args: Vec<str>,
     opts: mono_kit.RunOptions = mono_kit.RunOptions {},
@@ -373,8 +374,8 @@ pub fn extract_tar_gz_safe_watched(archive_path: str, dest_dir: str, watcher: st
     check_interrupted(watcher)?
     let .Some(tar_bin) = find_executable_in_path("tar") else { fail mono_kit.err("не найден tar для распаковки архива") }
     let opts = mono_kit.RunOptions { timeout_ms: DOWNLOAD_TIMEOUT_MS }
-    let list_out = run_cmd_interruptible_watched(tar_bin, ["-tzf", archive_path.clone()], opts.clone(), .None, watcher)?
-    let verb_out = run_cmd_interruptible_watched(tar_bin, ["-tvzf", archive_path.clone()], opts.clone(), .None, watcher)?
+    let list_out = run_cmd_interruptible_watched(tar_bin, ["-tzf", archive_path.clone()], opts, .None, watcher)?
+    let verb_out = run_cmd_interruptible_watched(tar_bin, ["-tvzf", archive_path.clone()], opts, .None, watcher)?
     if list_out.timed_out || list_out.exit_code != .Some(0u8) || verb_out.timed_out || verb_out.exit_code != .Some(0u8) {
         fail mono_kit.err("не удалось проверить оглавление архива: ${list_out.stderr.trim()} ${verb_out.stderr.trim()}")
     }
@@ -401,7 +402,7 @@ pub fn extract_tar_gz_safe_watched(archive_path: str, dest_dir: str, watcher: st
     if ext.timed_out || ext.exit_code != .Some(0u8) { fail mono_kit.err("не удалось распаковать архив: ${ext.stderr.trim()}") }
 }
 
-pub fn extract_tar_gz_safe(archive_path: str, dest_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+priv fn extract_tar_gz_safe(archive_path: str, dest_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { e => fail mono_kit.io_err(e) }
     defer { let _ = try std.sys.Signals.close(move watcher) }
     extract_tar_gz_safe_watched(archive_path, dest_dir, watcher)?
@@ -956,6 +957,31 @@ priv fn fail_with_revert(cmd: str, err: mono_kit.CmdError, applied: Vec<PlaceTar
     fail err.clone()
 }
 
+priv fn fail_before_switch(
+    cmd: str,
+    err: mono_kit.CmdError,
+    applied: Vec<PlaceTarget>,
+    ctx: PlaceContext,
+    claude_snaps: Map<str, ClaudeProfileSnap>,
+    watcher: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    if err.code < 128u8 {
+        fail_with_revert(cmd, err, applied, ctx, claude_snaps, watcher)?
+    }
+    if applied.is_empty() {
+        fail err.clone()
+    }
+    let names: Vec<str> = []
+    for t in applied { names.push("${t.kind} (${t.place})") }
+    let places_str = std.text.join(names, ", ")
+    let retry_cmd = if ctx.is_rollback { "mono rollback --version ${ctx.version}" } else { "mono install ${ctx.version}" }
+    let msg = match ctx.prev_version {
+        .Some(pv) => "${err.message}; расхождение до переключения current.json: уже обновлены $places_str (указатель current.json остался на $pv) — повторите `$retry_cmd` или откатите `mono rollback --version $pv`",
+        .None => "${err.message}; расхождение до переключения current.json: уже обновлены $places_str (указатель current.json ещё не создан) — повторите `$retry_cmd`",
+    }
+    fail mono_kit.err_code(err.code, msg)
+}
+
 priv fn read_pointer_under_lock(releases_root: str) -> PointerSnap needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
     with_pointer_lock(releases_root, || {
         let .Some(cur) = read_regular_json_opt(std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE)) else {
@@ -1159,38 +1185,35 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     }
     let (applied, raw_outcomes, warnings): (Vec<PlaceTarget>, Vec<PlaceOutcome>, Vec<str>) = ([], [], [])
     let claude_snaps = Map.new<str, ClaudeProfileSnap>()
-    for target in plan.targets {
-        check_interrupted(watcher)?
-        log_step(cmd, "обновляем вход ${target.kind} (${target.place})…")
-        match (try apply_place_target(target, ctx, mut claude_snaps, watcher)) {
-            .Ok(out) => {
-                if out.warning is .Some(w) { log_step(cmd, "предупреждение (${target.kind}): $w"); warnings.push(w.clone()) }
-                else { applied.push(target.clone()) }
-                raw_outcomes.push(move out)
-            },
-            .Err(e) => { if e.code < 128u8 { fail_with_revert(cmd, e, applied, ctx, claude_snaps, watcher)? }; fail e },
+    let pre_switch = try {
+        for target in plan.targets {
+            check_interrupted(watcher)?
+            log_step(cmd, "обновляем вход ${target.kind} (${target.place})…")
+            let out = apply_place_target(target, ctx, mut claude_snaps, watcher)?
+            if out.warning is .Some(w) { log_step(cmd, "предупреждение (${target.kind}): $w"); warnings.push(w.clone()) }
+            else { applied.push(target.clone()) }
+            raw_outcomes.push(move out)
         }
-    }
-    // Verify all profiles BEFORE switching current.json; allow one retry per unverified profile, then revert and stop.
-    for i in 0u64..plan.targets.len() {
-        if raw_outcomes[i].warning.is_some() { continue }
-        let t = plan.targets[i]
-        let pre_v = verify_pre_switch_target(t, raw_outcomes[i].clone(), ctx, watcher)?
-        if !pre_v.verified {
-            log_step(cmd, "проверка ${describe_unverified_place(pre_v)}; повторяем попытку…")
-            match (try apply_place_target(t, ctx, mut claude_snaps, watcher)) {
-                .Ok(retry_out) => {
-                    raw_outcomes[i] = retry_out
-                    let re_v = verify_pre_switch_target(t, raw_outcomes[i].clone(), ctx, watcher)?
-                    if !re_v.verified {
-                        fail_with_revert(cmd, mono_kit.err("профиль не подтвердился после повторной попытки: ${describe_unverified_place(re_v)}"), applied, ctx, claude_snaps, watcher)?
-                    }
-                },
-                .Err(e) => { if e.code < 128u8 { fail_with_revert(cmd, e, applied, ctx, claude_snaps, watcher)? }; fail e },
+        // Verify all profiles BEFORE switching current.json; allow one retry per unverified profile, then revert and stop.
+        for i in 0u64..plan.targets.len() {
+            if raw_outcomes[i].warning.is_some() { continue }
+            let t = plan.targets[i]
+            let pre_v = verify_pre_switch_target(t, raw_outcomes[i].clone(), ctx, watcher)?
+            if !pre_v.verified {
+                log_step(cmd, "проверка ${describe_unverified_place(pre_v)}; повторяем попытку…")
+                let retry_out = apply_place_target(t, ctx, mut claude_snaps, watcher)?
+                raw_outcomes[i] = retry_out
+                let re_v = verify_pre_switch_target(t, raw_outcomes[i].clone(), ctx, watcher)?
+                if !re_v.verified {
+                    fail mono_kit.err("профиль не подтвердился после повторной попытки: ${describe_unverified_place(re_v)}")
+                }
             }
         }
+        check_interrupted(watcher)?
     }
-    check_interrupted(watcher)?
+    if pre_switch is .Err(e) {
+        fail_before_switch(cmd, e, applied, ctx, claude_snaps, watcher)?
+    }
     if applied.is_empty() {
         let stop_reason = if warnings.is_empty() { "ни одно место установки не подтвердило версию ${manifest.version}" } else { std.text.join(warnings, "; ") }
         log_step(cmd, "остановлено: $stop_reason")
@@ -1228,7 +1251,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
         log_step(cmd, "заметка: $note")
         warnings.push(note.clone())
     }
-    let remote = apply_remote_machines(ctx, is_install)
+    let remote = apply_remote_machines(ctx, is_install, watcher)
     for ms in remote.summaries { log_step(cmd, "компьютер $ms") }
     if !is_install && remote.exit_code != 0u8 {
         let retry_hint = "не все компьютеры получили откат; чтобы повторить на ту же версию, выполните `mono rollback --version ${manifest.version}`"

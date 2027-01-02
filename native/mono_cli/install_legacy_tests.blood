@@ -215,7 +215,7 @@ test "SIGINT stops extraction, verification, and full install at any step withou
         let real_tar = if mono_kit.is_file_follow("/usr/bin/tar") { "/usr/bin/tar" } else { "/bin/tar" }
         mono_kit.write_atomic_text(
             "$sig_bin/tar",
-            "#!/bin/sh\nif [ \"$1\" = \"-xzf\" ]; then\n  kill -INT $PPID\n  sleep 5\n  exit 0\nfi\nexec $real_tar \"$@\"\n",
+            "#!/bin/sh\nif [ \"$$1\" = \"-xzf\" ]; then\n  kill -INT $$PPID\n  sleep 5\n  exit 0\nfi\nexec $real_tar \"$$@\"\n",
             493u32,
             false,
         )?
@@ -234,6 +234,116 @@ test "SIGINT stops extraction, verification, and full install at any step withou
                 for e in entries {
                     assert !e.name.starts_with(".staging-") && !e.name.starts_with(".dl-")
                 }
+            }
+        }
+    }
+}
+
+test "SIGTERM during delegated SHA256SUMS download returns 143 and Ctrl-C between agy apply and current.json reports divergence" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-sig-edge-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        let mirror = dir.join("mirror")?
+        let c1 = "1111111111111111111111111111111111111111"
+        let c2 = "2222222222222222222222222222222222222222"
+        build_fixture_release(mirror, "0.116.0", c1, "# v116\n")?
+        build_fixture_release(mirror, "0.117.0", c2, "# v117\n")?
+
+        // Case A: SIGTERM during SHA256SUMS.txt download in delegate_to_version returns 143 (NOT 1).
+        let term_bin = dir.join("term-bin")?
+        std.sys.Fs.make_dir_all(term_bin)?
+        link_host_tool(term_bin, "uname")?
+        mono_kit.write_atomic_text(
+            "$term_bin/curl",
+            "#!/bin/sh\nkill -TERM $$PPID\nsleep 5\nexit 1\n",
+            493u32,
+            false,
+        )?
+        mono_posix.PosixOps.chmod("$term_bin/curl", 493u32)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", term_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+            let code = run_install(["0.117.0"])
+            assert code == 143u8
+            let err_text = std.sys.Stdio.Capture.stderr_text()?
+            assert err_text.contains("прервано сигналом (15)")
+            assert !err_text.contains("mono rollback")
+        }
+
+        // Case B: Ctrl-C (SIGINT) right after agy apply completes and BEFORE current.json switches -> code 130 + divergence & retry command!
+        let agy_home = dir.join("agy-home")?
+        let agy_bin = dir.join("agy-bin")?
+        std.sys.Fs.make_dir_all(agy_home)?
+        std.sys.Fs.make_dir_all(agy_bin)?
+        for t in ["curl", "tar", "gzip", "cp", "rm", "mkdir", "tr", "uname"] { link_host_tool(agy_bin, t)? }
+        let real_cp = if mono_kit.is_file_follow("/bin/cp") { "/bin/cp" } else { "/usr/bin/cp" }
+        // First seed 0.116.0 cleanly on agy_home
+        mono_kit.write_atomic_text(
+            "$agy_bin/agy",
+            "#!/bin/sh\nset -eu\nplug=\"$$HOME/.gemini/config/plugins/mono\"\ncase \"$$1 $$2\" in\n  'plugin install')\n    rm -rf \"$$plug\"; mkdir -p \"$$plug\"; $real_cp -R \"$$3/.\" \"$$plug/\"\n    exit 0 ;;\n  'plugin list')\n    ver=\"$$(tr -d '\\r\\n' < \"$$plug/VERSION\")\"\n    printf '[{\"name\":\"mono\",\"version\":\"%s\",\"enabled\":true,\"path\":\"%s\"}]\\n' \"$$ver\" \"$$plug\"\n    exit 0 ;;\nesac\nexit 2\n",
+            493u32,
+            false,
+        )?
+        mono_posix.PosixOps.chmod("$agy_bin/agy", 493u32)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", agy_home)
+            std.sys.Env.Test.set("PATH", agy_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+            assert run_install(["0.116.0", "--antigravity"]) == 0u8
+        }
+        // Now on upgrade to 0.117.0, agy plugin install succeeds AND plugin list sends SIGINT to parent right as it returns 0 ->
+        // simulates Ctrl-C arriving right between agy apply and current.json switch!
+        mono_kit.write_atomic_text(
+            "$agy_bin/agy",
+            "#!/bin/sh\nset -eu\nplug=\"$$HOME/.gemini/config/plugins/mono\"\ncase \"$$1 $$2\" in\n  'plugin install')\n    rm -rf \"$$plug\"; mkdir -p \"$$plug\"; $real_cp -R \"$$3/.\" \"$$plug/\"\n    exit 0 ;;\n  'plugin list')\n    ver=\"$$(tr -d '\\r\\n' < \"$$plug/VERSION\")\"\n    printf '[{\"name\":\"mono\",\"version\":\"%s\",\"enabled\":true,\"path\":\"%s\"}]\\n' \"$$ver\" \"$$plug\"\n    kill -INT $$PPID\n    exit 0 ;;\nesac\nexit 2\n",
+            493u32,
+            false,
+        )?
+        mono_posix.PosixOps.chmod("$agy_bin/agy", 493u32)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", agy_home)
+            std.sys.Env.Test.set("PATH", agy_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+            let code = run_install(["0.117.0"])
+            assert code == 130u8
+            let j = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j, "outcome") == .Some("stopped")
+            let reason = mono_kit.json_str(j, "reason") ?? ""
+            assert reason.contains("прервано сигналом (2)") && reason.contains("возвращён на 0.116.0")
+            assert mono_kit.json_str(mono_kit.read_json("$agy_home/.mono/releases/current.json")?, "version") == .Some("0.116.0")
+            assert mono_kit.read_text("${agy_plugin_dir(agy_home)}/VERSION")?.trim() == "0.116.0"
+        }
+
+        // Case C: Ctrl-C arriving strictly AFTER agy_apply succeeds and BEFORE switch_pointer_locked ->
+        // fail_before_switch preserves code 130 and explicitly names updated place, current.json version, and retry/rollback commands.
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test } {
+            let watcher = std.sys.Signals.open([std.sys.Signal.Int])?
+            defer { let _ = try std.sys.Signals.close(move watcher) }
+            let ctx = PlaceContext {
+                home: agy_home.clone(), mono_home: "$agy_home/.mono", releases_root: "$agy_home/.mono/releases",
+                pointer_path: "$agy_home/.mono/releases/current.json", pack_root: "$agy_home/.mono/releases/$c2",
+                version: "0.117.0", commit: c2.clone(), is_legacy_target: false, codex_home_override: .None,
+                prev_version: .Some("0.116.0"), prev_commit: .Some(c1.clone()), prev_pack_root: .Some("$agy_home/.mono/releases/$c1"),
+                prev_is_legacy: false, include_agy: true, skip_agy: false, base_url: .None, is_rollback: false,
+            }
+            let applied: Vec<PlaceTarget> = [PlaceTarget { kind: "antigravity", place: agy_plugin_dir(agy_home) }]
+            let snaps = Map.new<str, ClaudeProfileSnap>()
+            let res = try fail_before_switch("install", mono_kit.err_code(130u8, "прервано сигналом (2)"), applied, ctx, snaps, watcher)
+            match res {
+                .Err(mono_kit.CmdError { code, message }) => {
+                    assert code == 130u8
+                    assert message.contains("расхождение")
+                    assert message.contains("antigravity")
+                    assert message.contains("0.116.0")
+                    assert message.contains("mono install 0.117.0")
+                    assert message.contains("mono rollback --version 0.116.0")
+                },
+                .Ok(_) => assert false,
             }
         }
     }

@@ -378,21 +378,15 @@ pub fn kill_tracked_ssh_groups(releases_root: str) needs { std.sys.Fs, std.sys.E
     if (try mono_kit.remove_file_if_exists(file)) is .Err(_) { () }
 }
 
-priv fn run_remote_jobs_concurrent(
+priv fn run_remote_jobs_concurrent_watched(
     jobs: Vec<RemoteJob>,
     timeout_ms: u64,
     releases_root: str,
+    watcher: std.sys.SignalWatcher,
 ) -> ConcurrentRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let total = jobs.len()
     let results: Vec<Option<MachineReportRow>> = []
     for _ in 0u64..total { results.push(.None) }
-    let watcher_opt: Option<std.sys.SignalWatcher> = (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])).ok()
-    defer {
-        match move watcher_opt {
-            .Some(w) => if (try std.sys.Signals.close(move w)) is .Err(_) { () },
-            .None => (),
-        }
-    }
     let track_file = if releases_root.is_empty() { "" } else { std.path.join_in(.Posix, releases_root, INSTALL_SSH_GROUPS_FILE) }
     defer { if !track_file.is_empty() { if (try mono_kit.remove_file_if_exists(track_file)) is .Err(_) { () } } }
 
@@ -400,14 +394,12 @@ priv fn run_remote_jobs_concurrent(
     let tracked_groups: Vec<SshGroupEntry> = []
     let signal_exit: Option<u8> = .None
     for idx in 0u64..total {
-        if watcher_opt is .Some(w) {
-            if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(sig)) {
-                let code = 128u8 + sig.number().to_u8()
-                signal_exit = .Some(code)
-                abort_all_active(move active, mut results, "прервано сигналом ${sig.number()}")
-                active = []
-                break
-            }
+        if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) {
+            let code = 128u8 + sig.number().to_u8()
+            signal_exit = .Some(code)
+            abort_all_active(move active, mut results, "прервано сигналом ${sig.number()}")
+            active = []
+            break
         }
         let job = jobs[idx]
         let cmd = std.sys.command(job.ssh_bin)
@@ -442,14 +434,12 @@ priv fn run_remote_jobs_concurrent(
     }
     let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     while !active.is_empty() {
-        if watcher_opt is .Some(w) {
-            if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(sig)) {
-                let code = 128u8 + sig.number().to_u8()
-                signal_exit = .Some(code)
-                abort_all_active(move active, mut results, "прервано сигналом ${sig.number()}")
-                active = []
-                break
-            }
+        if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) {
+            let code = 128u8 + sig.number().to_u8()
+            signal_exit = .Some(code)
+            abort_all_active(move active, mut results, "прервано сигналом ${sig.number()}")
+            active = []
+            break
         }
         let made_progress = false
         let next_active: Vec<ActiveRemote> = []
@@ -552,10 +542,11 @@ priv fn fail_all_machines(specs: Vec<MachineSpec>, reason: str) -> RemoteMachine
     RemoteMachinesResult { machines: entries, summaries: sums, exit_code: 1u8 }
 }
 
-pub fn run_remote_machines_with_timeout(
+pub fn run_remote_machines_with_timeout_watched(
     ctx: PlaceContext,
     is_install: bool,
     timeout_ms: u64,
+    watcher: std.sys.SignalWatcher,
 ) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let specs = read_machines_file(ctx.mono_home) catch {
         mono_kit.CmdError { message, .. } => {
@@ -595,7 +586,7 @@ pub fn run_remote_machines_with_timeout(
             is_install,
         })
     }
-    let run_res = run_remote_jobs_concurrent(jobs, timeout_ms, ctx.releases_root)
+    let run_res = run_remote_jobs_concurrent_watched(jobs, timeout_ms, ctx.releases_root, watcher)
     let (entries, sums, exit_code): (Vec<str>, Vec<str>, u8) = ([], [], run_res.signal_exit ?? 0u8)
     for row in run_res.rows {
         entries.push(encode_machine_json(row))
@@ -603,4 +594,16 @@ pub fn run_remote_machines_with_timeout(
         if !row.ok && exit_code == 0u8 { exit_code = 1u8 }
     }
     RemoteMachinesResult { machines: entries, summaries: sums, exit_code }
+}
+
+priv fn run_remote_machines_with_timeout(
+    ctx: PlaceContext,
+    is_install: bool,
+    timeout_ms: u64,
+) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let .Ok(watcher) = (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])) else {
+        return RemoteMachinesResult { machines: [], summaries: [], exit_code: 1u8 }
+    }
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    run_remote_machines_with_timeout_watched(ctx, is_install, timeout_ms, watcher)
 }

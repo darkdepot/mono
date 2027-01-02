@@ -1,5 +1,17 @@
 # Plugin Installation and Compatibility
 
+## Quick Install and Update
+
+One command installs Mono from scratch or updates an existing installation (including transitions from `0.113.1`, `0.114.0`, and `0.115.0`) across all Claude Code profiles, Codex, Antigravity (prompted on first install or via `--antigravity`), and listed remote machines (`~/.mono/machines.json`), without requiring Node.js:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
+```
+
+- **Specific version:** append the version number (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install <VERSION>`), or run `bin/mono install <VERSION>` from an installed release or repository checkout.
+- **Rollback (offline, from saved releases under `~/.mono/releases/`):** `bin/mono rollback` (previous version) or `bin/mono rollback --version 0.114.0`.
+- **Legacy compatibility shim (`scripts/pack-update.mjs`):** `node "$TAG_COPY/scripts/pack-update.mjs" enqueue ...` delegates directly to `bin/mono install` and prints the final JSON result; `status` reads `~/.mono/releases/current.json` and installed places.
+
 ## System Requirements (macOS)
 
 Mono installs, updates, and runs on macOS using built-in OS tools and Node.js
@@ -169,56 +181,34 @@ Residual risk: manual host plugin update commands run directly outside
 `scripts/pack-install.mjs` are not stopped by code; keeping updates on
 `scripts/pack-install.mjs` is an operational rule of this instruction.
 
-### Background update via launchd (`scripts/pack-update.mjs`)
+### Transition shim (`scripts/pack-update.mjs`)
 
-Chats request a pack update without opening Terminal, without 20 s sleeps,
-without a shared `codex plugin list --json` warmup and without a separate
-`--check-admission` pass:
+For one transition release, `scripts/pack-update.mjs` acts as a thin shim to
+`bin/mono install` so the legacy update command from `UPGRADING.md` and `0.114.0`
+remote delivery keeps working with its existing flags and exit codes:
 
 ```bash
+# Preferred single command (no Node required):
+bin/mono install <VERSION> [--antigravity]
+
+# Legacy compatibility shim (runs bin/mono install synchronously and returns the final JSON):
 node "$TAG_COPY/scripts/pack-update.mjs" enqueue --tag "v$RELEASE_VERSION" \
   [--commit "$RELEASE_COMMIT"] --repo "$TAG_COPY" --root "$PRODUCT_STATE" \
   --config "$PRODUCT_CONFIG" [--antigravity]
-# Equivalent shorthand:
-node "$TAG_COPY/scripts/pack-install.mjs" --background --tag "v$RELEASE_VERSION" \
-  [--commit "$RELEASE_COMMIT"] --repo "$TAG_COPY" --root "$PRODUCT_STATE" \
-  --config "$PRODUCT_CONFIG" [--antigravity]
+node "$TAG_COPY/scripts/pack-update.mjs" status --root "$PRODUCT_STATE"
 ```
 
-First upgrade from `0.111.0`: wait for any active `0.111.0` background update to finish and run `scripts/pack-install.mjs` directly from the new tag checkout instead of the `0.111.0` queue (which otherwise fails with `fresh new-version watcher pulse unavailable` and rolls back).
+When an older background `launchd` update is still live, `bin/mono install`
+waits for it to finish before starting the new update, and only boots out dead
+Mono one-shot `launchd` jobs by exact label without touching `workbench/`,
+`operations/`, `op/`, `products.json`, `owners.json`, `landing/install/`, or
+`releases/bindings/`. Legacy installer helper records are cleaned up only after
+both the active release and the previous release were installed by the new
+installer.
 
-`pack-update.mjs enqueue` writes a structured request under
-`<root>/workbench/updates/requests/<requestId>/request.json` (no shell
-commands, no secrets; from the environment only a `CODEX_HOME` other than
-`~/.codex`), coalesces repeated
-requests for the same target onto the same `requestId`, registers a temporary
-user-domain `launchd` plist (`gui/<uid>`, mode `0600` in the request folder,
-never `~/Library/LaunchAgents`) with `RunAtLoad=false` and
-`KeepAlive.SuccessfulExit=false` via `launchctl bootstrap` + `kickstart`
-(without `-k`), then returns `requestId` immediately. Publication serialization
-and crash recovery stay in `pack-install.mjs` (no extra locks, no waiting on
-session acks, `--commit` verified for both `--repo` and `--source`), and a
-monotonic sequence prevents a late older request from overwriting a newer active
-status. Codex is updated in the same run through the release store and its
-`mono-entry` entrypoint, also on a first install and without closing ChatGPT
-or Codex: open tasks stay on their release, new ones read the new one. Then the
-old plugin leaves: `codex plugin remove mono@mono-marketplace` and
-`codex plugin marketplace remove mono-marketplace`, and the `plugin-install-*`
-folders Codex left in that plugin's cache are deleted. If a started task still reads
-the plugin folder, `config.toml` lists plugins as `plugins = {…}` (Codex breaks
-such a file) or the removal fails, the plugin stays until the next update, the
-update succeeds and its summary and `codexDeferredReason` name the cause. Codex
-is deferred (`codexDeferred: true` with the reason) only if the release store or
-its entrypoint cannot be installed; `pack-update.mjs status --root "$PRODUCT_STATE" --request-id <id>`
-reports it.
-
-With `--antigravity`, live Antigravity work can keep its plugin busy. The
-request then stays `waiting` with the reason, while Claude and Codex already use
-the new version. The same background job retries only Antigravity until the work
-ends and only then reports `active`; a newer version or a rollback replaces the
-wait. If the machine restarted meanwhile, repeat the same `enqueue` to continue.
-If that Antigravity step fails or its background job cannot start, the request is
-`failed` with the reason, never `active`; the same `enqueue` repeats only this step.
+`pack-update.mjs status` reads `~/.mono/releases/current.json` and the installed
+places directly and reports `code`, `state`, `requestId`, `selected`, `places`,
+`machines`, and `installedEverywhere`.
 
 ### QA admission before updating
 
@@ -315,7 +305,9 @@ For manual plugin updates outside that path follow these steps.
    Codex and Antigravity in-session reload is unverified, so running sessions keep
    old rules until restarted.
    After a compaction the orchestrator always rereads that file in full. In Claude
-   the plugin's `SessionStart` hook (`compact`, `scripts/compact-hint.mjs`) names the
+   the plugin's `SessionStart` hook (`compact`, `bin/mono compact-hint` with
+   `MONO_NO_DOWNLOAD=1`, reading the cached binary in `<mono_home>/bin/<version>/`
+   without Node and without downloading) names the
    installed version and the path; it stays silent for a session bound to a version.
    A chat opened on a plugin version without the hook gets it only after
    `/reload-plugins` or a restart (checked on Claude Code 2.1.355); later updates need

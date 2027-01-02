@@ -744,7 +744,7 @@ pub fn claude_verify_watched(target: PlaceTarget, ctx: PlaceContext, watcher: st
     measure_claude_outcome(target.place, ctx, watcher)
 }
 
-pub fn claude_verify(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+priv fn claude_verify(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let .Ok(watcher) = (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])) else {
         return PlaceOutcome { kind: "claude", place: target.place.clone(), expected: ctx.version.clone(), actual: "", verified: false, warning: .None, detail: .Some("не удалось открыть обработчик сигналов") }
     }

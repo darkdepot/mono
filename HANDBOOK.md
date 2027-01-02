@@ -52,19 +52,19 @@ Core owner policy is maintained in one place: [AGENTS.md](AGENTS.md#owner-policy
 
 ## Plugin Installation
 
-Mono installs as a GitHub marketplace plugin for Claude Code, Codex, and Antigravity; product repositories keep only `.agents/mono.config.json`.
+Mono installs and updates with one command across Claude Code, Codex, Antigravity, and listed remote machines; product repositories keep only `.agents/mono.config.json`.
 
 - **Install, update, rollback, and multi-host layout:** [references/install.md](references/install.md) (including [trying unreleased code](references/install.md#try-unreleased-code) and [Workbench role validation](references/install.md#workbench-role-validation))
 - **Upgrade steps between releases:** [UPGRADING.md](UPGRADING.md)
 - **Key commands:**
 
 ```bash
-# Inspect installed releases and check update queue status
-node scripts/pack-releases.mjs current
-node scripts/pack-update.mjs status --root "$(node scripts/mono-home.mjs installer)"
+# Install or update Mono (one copy-pasteable command, no Node required)
+curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
 
-# Publish / install Codex stable entrypoint
-node scripts/codex-entry.mjs install
+# Install a specific version or roll back offline from ~/.mono/releases/
+bin/mono install <VERSION>
+bin/mono rollback
 ```
 
 ## Project Config

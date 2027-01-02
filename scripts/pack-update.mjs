@@ -186,7 +186,9 @@ function inspectPlaces({ home, env, current, pointerPath, codexHome, profiles = 
   return places;
 }
 
-const machinesAllOk = machines => Array.isArray(machines) && machines.every(m => m && m.ok !== false && (m.state == null || m.state === 'active'));
+const machinesAllOk = machines => Array.isArray(machines) && machines.every(m => (
+  m && m.ok !== false && (!m.outcome || m.outcome === 'installed') && (!m.state || m.state === 'active')
+));
 
 export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
   const home = path.resolve(input.home ?? overrides.home ?? os.homedir());
