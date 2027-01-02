@@ -43,7 +43,7 @@ export function directToolPath(currentPath, { platform = process.platform, env =
   try {
     const gitPath = (resolveGit
       ? resolveGit()
-      : (resolveDarwinDeveloperGit(env) ?? "")).trim();
+      : (resolveDarwinDeveloperGit(env, { platform }) ?? "")).trim();
     const binDir = gitPath ? path.dirname(gitPath) : "";
     if (!binDir || binDir === "/usr/bin") return currentPath;
     const parts = currentPath.split(path.delimiter);

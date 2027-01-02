@@ -529,7 +529,7 @@ export const RELEASE_MAC_PATTERNS = [
 ];
 export const RELEASE_MAC_RUNS = [
   ["--test", "--test-reporter=tap", "--test-concurrency=2",
-    "scripts/host-verification-sandbox.test.mjs", "scripts/orphan-guard.test.mjs"],
+    "scripts/host-verification-sandbox.test.mjs", "scripts/orphan-guard.test.mjs", "scripts/os-tools.test.mjs"],
 ];
 export const LINUX_ONLY_TESTS = ["Linux bwrap allows the checkout and private temp, and denies a neighboring write"];
 
