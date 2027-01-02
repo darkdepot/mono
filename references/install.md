@@ -181,26 +181,6 @@ that runs the release, in `~/.mono/machines.json`. Without this file the step
 does not exist:
 
 ```json
-<<<<<<< HEAD
-[{ "ssh": "HOST", "args": ["--profile", "/absolute/path/on/that/machine"], "path": "/extra/bin" }]
-```
-
-`ssh` is a host that opens without a password prompt. Optional `args` are
-`bin/mono install` / `bin/mono rollback` options for that machine (for example
-`--profile` or `--codex-home`; legacy `--root`, `--config`, `--watcher-config`
-flags are ignored safely). Optional `path` is prepended to `PATH` there when a
-login shell does not find `git`, `claude`, `codex`, or `agy`.
-
-`bin/mono install` and `bin/mono rollback` send the executing version's
-`bin/mono` launcher over SSH to all listed machines concurrently (up to 15
-minutes, with `MONO_UPDATE_THIS_MACHINE_ONLY=1` so remote machines never loop).
-An unreachable machine does not roll back the others: the command exits with `1`
-and names the failed machine in `machines`; repeat the same `bin/mono install`
-or `bin/mono rollback --version <VERSION>` to bring all machines to the same
-version. The remote summary is saved in `~/.mono/releases/.machines-status.json`
-and cleared before the next dispatch so `pack-update.mjs status` never reports a
-stale success.
-=======
 [{ "ssh": "HOST", "args": ["--profile", "/absolute/path/to/extra/claude-profile"], "path": "/extra/bin" }]
 ```
 
@@ -223,11 +203,10 @@ machine does not affect the others: the command exits with 1 and names it in
 retry with the explicit target version (`bin/mono rollback --version 0.115.0`),
 because repeating bare `bin/mono rollback` without a version switches the local
 machine forward again. Set `MONO_UPDATE_THIS_MACHINE_ONLY=1` to update only the
-local machine. `pack-update.mjs status` reads
-`~/.mono/releases/.machines-status.json` from the last run and sets
-`installedEverywhere: true` only when every listed machine confirmed the active
-version.
->>>>>>> origin/main
+local machine. The remote summary is stored in
+`~/.mono/releases/.machines-status.json` (cleared before the next dispatch);
+`pack-update.mjs status` reads it and sets `installedEverywhere: true` only when
+every currently listed machine confirmed the active version.
 
 ### Mono in Linear Workbench
 
