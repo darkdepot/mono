@@ -12,7 +12,7 @@ import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MARKDOWN_DIRS = ["skills", "references", "templates", "agents"];
 const ROOT_MARKDOWN_FILES = ["AGENTS.md", "HANDBOOK.md", "README.md"];
-const MARKDOWN_LINK = /(!?)\[([^\[\]]*)\]\(([^()\s<>]+)\)/g;
+const MARKDOWN_LINK = /(!?)\[([^\[\]]*)\]\(((?:<(?:корень|pack-root)>\/)?[^()\s<>]+)\)/g;
 const PACK_PREFIX_PATH = /(?<![\w/.-])((?:<(?:корень|pack-root)>\/)(?:skills|references|templates|scripts|evals|agents)\/[\w./-]+\.(?:md|mjs|json|sh))(?![\w.-])/g;
 const EXTERNAL_URL = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const STATE_FILES = new Set(["ledger.md"]);
@@ -177,6 +177,7 @@ function validateLinks(root, failures) {
       const rawLine = lines[index];
       const maskedLine = maskInlineCode(rawLine);
 
+      const brokenLinksOnLine = new Set();
       for (const match of maskedLine.matchAll(MARKDOWN_LINK)) {
         if (match[1]) continue;
         const target = match[3];
@@ -195,12 +196,14 @@ function validateLinks(root, failures) {
           continue;
         }
         if (!isInsideRoot(realRoot, resolved.path)) {
+          brokenLinksOnLine.add(target.split("#")[0]);
           failures.push(`${relFile}:${index + 1}: broken link ${target}`);
         }
       }
 
       for (const match of rawLine.matchAll(PACK_PREFIX_PATH)) {
         const named = match[1];
+        if (brokenLinksOnLine.has(named)) continue;
         const resolved = resolveSkillPath(realRoot, relFile, named);
         if (!isInsideRoot(realRoot, resolved) || !fs.statSync(resolved).isFile()) {
           failures.push(`${relFile}:${index + 1}: broken pack path ${named}`);

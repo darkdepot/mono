@@ -94,6 +94,7 @@ test("validate-workflow fails on broken links between files and escapes outside 
     ["broken markdown link in HANDBOOK.md", (root) => write(root, "HANDBOOK.md", "# Handbook\n\nSee [missing](references/missing.md).\n"), /HANDBOOK\.md:3: broken link references\/missing\.md/],
     ["broken markdown link in references/", (root) => write(root, "references/guide.md", "# Guide\n\nSee [missing](../templates/missing.md).\n"), /references\/guide\.md:3: broken link \.\.\/templates\/missing\.md/],
     ["broken <корень>/ pack path in skill reference", (root) => write(root, "skills/idea/references/local.md", "See `<корень>/references/deleted.md`.\n"), /skills\/idea\/references\/local\.md:1: broken pack path <корень>\/references\/deleted\.md/],
+    ["broken <корень>/ markdown directory link", (root) => write(root, "skills/idea/references/local.md", "See [missing dir](<корень>/absent-dir/).\n"), /skills\/idea\/references\/local\.md:1: broken link <корень>\/absent-dir\//],
     ["broken reading path in skill reference", (root) => write(root, "skills/idea/references/local.md", "Прочитай, когда:\n- `missing-sibling.md`: нет файла.\n"), /skills\/idea\/references\/local\.md: broken reading path missing-sibling\.md/],
     ["broken link in README.md", (root) => write(root, "README.md", "# Mono\n\n[broken](references/gone.md)\n"), /README\.md:3: broken link references\/gone\.md/],
     ["absolute markdown link", (root) => write(root, "references/guide.md", "# Guide\n\n[abs](/etc/hosts)\n"), /references\/guide\.md:3: link \/etc\/hosts must be relative/],
