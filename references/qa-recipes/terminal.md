@@ -18,7 +18,7 @@
    ```bash
    cd <qa-copy>
    asciinema rec --headless --overwrite \
-     -c "bash -c 'echo worktree=\$PWD; git rev-parse --short HEAD; MONO_HOST=cli node scripts/validate-workflow.mjs --fast && node scripts/validate-plugin.mjs && node scripts/read-budget.mjs --skill qa; echo exit=\$?'" \
+     -c "bash -c 'echo worktree=\$PWD; git rev-parse --short HEAD; MONO_HOST=cli bin/mono validate-workflow --fast && bin/mono validate-plugin && bin/mono read-budget --skill qa; echo exit=\$?'" \
      <evidence>/mono-pack-session.cast
    ```
    Переведи запись в главное видео MP4 и проверь кадр:
@@ -26,7 +26,7 @@
    node <корень>/scripts/orchestrator/qa.mjs video --from <evidence>/mono-pack-session.cast --to <evidence>/main.mp4
    ffmpeg -ss 1 -i <evidence>/main.mp4 -frames:v 1 <evidence>/frame.png
    ```
-   При правке `docs/` дополнительно выполни `node scripts/docs-check.mjs`.
+   При правке `docs/` дополнительно выполни `bin/mono docs-check`.
 3. Проверь поведение изменённых команд из `<qa-copy>` на отдельном временном `HOME` (абсолютный путь из `mktemp -d`, реальный `~/.mono` не трогать) и профильных тестах.
    - Для выпуска полную матрицу заново не гоняй — сверь сохранённую запись проверки дерева:
      ```bash

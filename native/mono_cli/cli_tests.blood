@@ -10,6 +10,7 @@ test "cli help and version ignore foreign cwd VERSION and use MONO_VERSION or bi
         assert help_out.contains("settings")
         assert help_out.contains("sim-seats")
         assert help_out.contains("validate-plugin")
+        assert help_out.contains("validate-workflow")
 
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch(["-h"]) == 0u8
