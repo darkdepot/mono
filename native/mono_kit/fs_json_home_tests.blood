@@ -67,7 +67,7 @@ test "durable_dir and write_atomic_text handle relative paths with new parent fo
     }
 }
 
-test "canonical_json and digest_json match scripts/runtime.mjs and reject unsafe numbers" {
+test "canonical_json and digest_json match scripts/runtime.mjs including fractional numbers" {
     let raw = "{\"z\":1,\"a\":[true,null,{\"b\":\"привет\",\"a\":\"ok\"}],\"m\":{\"y\":2,\"x\":\"hi\\n\\\"q\\\"\"}}"
     let val = parse_json(raw)?
     assert canonical_json(val)? == "{\"a\":[true,null,{\"a\":\"ok\",\"b\":\"привет\"}],\"m\":{\"x\":\"hi\\n\\\"q\\\"\",\"y\":2},\"z\":1}"
@@ -77,12 +77,47 @@ test "canonical_json and digest_json match scripts/runtime.mjs and reject unsafe
     let dup = parse_json("{\"a\":1,\"b\":2,\"a\":3}")?
     assert canonical_json(dup)? == "{\"a\":3,\"b\":2}"
 
-    // Non-canonical / unsafe numbers fail clearly instead of diverging from JS
-    for bad in ["{\"n\":1.0}", "{\"n\":1e3}", "{\"n\":-0}", "{\"n\":9007199254740992}", "{\"n\":-9007199254740992}"] {
-        let parsed = parse_json(bad)?
-        assert (try canonical_json(parsed)) is .Err(CmdError { code: 1u8, .. })
-        assert (try digest_json(parsed)) is .Err(CmdError { code: 1u8, .. })
+    // Fractional, exponent, negative zero, and boundary f64 values match JS JSON.stringify
+    let cases: Vec<(str, str)> = [
+        ("0", "0"),
+        ("-0", "0"),
+        ("0.0", "0"),
+        ("-0.0", "0"),
+        ("1.0", "1"),
+        ("1.5", "1.5"),
+        ("-12.345", "-12.345"),
+        ("0.25", "0.25"),
+        ("1e3", "1000"),
+        ("1.5e2", "150"),
+        ("0.000001", "0.000001"),
+        ("0.0000001", "1e-7"),
+        ("1.5e-7", "1.5e-7"),
+        ("1e16", "10000000000000000"),
+        ("1e20", "100000000000000000000"),
+        ("1e21", "1e+21"),
+        ("1.25e21", "1.25e+21"),
+        ("9007199254740991", "9007199254740991"),
+        ("9007199254740992", "9007199254740992"),
+        ("9007199254740993", "9007199254740992"),
+        ("-9007199254740992", "-9007199254740992"),
+        ("0.1", "0.1"),
+        ("0.30000000000000004", "0.30000000000000004"),
+        ("1e-6", "0.000001"),
+        ("9.999999999999999e-7", "0.000001"),
+    ]
+    for i in 0u64..cases.len() {
+        let parsed = parse_json(cases[i].0)?
+        assert canonical_json(parsed)? == cases[i].1
     }
+
+    let sample = parse_json("{\"waitSec\":1.5,\"whole\":1.0,\"negZero\":-0.0,\"tiny\":1e-7,\"plain\":1e-6,\"big\":1e20,\"sci\":1e21}")?
+    assert canonical_json(sample)? == "{\"big\":100000000000000000000,\"negZero\":0,\"plain\":0.000001,\"sci\":1e+21,\"tiny\":1e-7,\"waitSec\":1.5,\"whole\":1}"
+    assert digest_json(sample)? == "5e54ac7d901f37448017fab55caafea396b33b3c7908b617d04a4542363cc780"
+
+    // Non-finite overflow rejects cleanly
+    let overflow = parse_json("{\"n\":1e309}")?
+    assert (try canonical_json(overflow)) is .Err(CmdError { code: 1u8, .. })
+    assert (try digest_json(overflow)) is .Err(CmdError { code: 1u8, .. })
 }
 
 test "mono_home matches scripts/mono-home.mjs rules including legacy dir, symlinks, and missing disk" {

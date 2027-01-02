@@ -1,0 +1,196 @@
+namespace mono_settings
+
+test "shared parity fixture matches JS readSettings byte-for-byte on all cases" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let fixture_path = std.path.join_in(.Posix, pack_root, "scripts/test-fixtures/settings-read-parity.json")
+        let fixture = read_json_file(fixture_path)?
+        let .Some(cases) = obj_get(fixture, "cases") else { fail mono_kit.err("missing cases") }
+        assert cases.is_array() && cases.len() >= 11u64
+        for i in 0u64..cases.len() {
+            let .Some(c) = list_at(cases, i) else { continue }
+            let name = mono_kit.json_str(c, "name") ?? ""
+            let cfg = obj_get(c, "config") ?? empty_obj()
+            let ch_val = obj_get(c, "choices") ?? std.json.Value.Null
+            let choices: Option<std.json.Value> = if ch_val.is_null() { .None } else { .Some(ch_val) }
+            let overlay = path_bool(c, "overlay") ?? true
+            let expected = obj_get(c, "expected") ?? empty_obj()
+            let actual = read_settings(ReadSettingsOptions {
+                config: .Some(cfg),
+                choices,
+                has_explicit_choices: true,
+                overlay,
+                pack_root: pack_root.clone(),
+            })?
+            let got_canon = mono_kit.canonical_json(actual.to_json())?
+            let exp_canon = mono_kit.canonical_json(expected)?
+            if got_canon != exp_canon {
+                fail mono_kit.err("parity mismatch in $name:\nGOT: $got_canon\nEXP: $exp_canon")
+            }
+        }
+    }
+}
+
+test "paths, choices pairing, overlay_choices, with_qa_choices, and broken JSON wording" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo-new/.agents")?
+        std.sys.write_text("/repo-new/.agents/mono.config.json", "{\"projectName\":\"New\"}")?
+        std.sys.write_text("/repo-new/.agents/mono.choices.json", "{\"design\":{\"tool\":\"figma\"}}")?
+        assert config_file("/repo-new") == "/repo-new/.agents/mono.config.json"
+        assert settings_file("/repo-new/.agents/mono-workflow.config.json") == "/repo-new/.agents/mono.config.json"
+        assert same_settings_file("/repo-new/.agents/mono.config.json", "/repo-new/.agents/mono-workflow.config.json")
+        assert config_repo("/repo-new/.agents/mono.config.json") == .Some("/repo-new")
+        assert config_repo("/tmp/copy.json") == .None
+        assert choices_file_of("/repo-new/.agents/mono.config.json") == .Some("/repo-new/.agents/mono.choices.json")
+        assert choices_file_of("/repo-new/.agents/mono-workflow.config.json") == .Some("/repo-new/.agents/mono-workflow.choices.json")
+        assert choices_file_of("/tmp/copy.json") == .None
+        let (_, ch, merged) = read_merged_config("/repo-new/.agents/mono.config.json")?
+        assert ch.is_some()
+        assert path_str(merged, "design.tool") == .Some("figma")
+
+        std.sys.Fs.make_dir_all("/repo-old/.agents")?
+        std.sys.write_text("/repo-old/.agents/mono-workflow.config.json", "{\"projectName\":\"Old\"}")?
+        std.sys.write_text("/repo-old/.agents/mono-workflow.choices.json", "{\"qa\":{\"seats\":4,\"beforeMerge\":false}}")?
+        assert config_file("/repo-old") == "/repo-old/.agents/mono-workflow.config.json"
+        let raw_old = read_config_file("/repo-old/.agents/mono.config.json")?
+        assert mono_kit.json_str(raw_old, "projectName") == .Some("Old")
+        let ch_old = choices_beside("/repo-old/.agents/mono.config.json")?
+        let qa_merged = with_qa_choices(std.json.Value.parse("{\"qa\":{\"seats\":2}}")?, ch_old)?
+        assert get_path(qa_merged, "qa.seats").map(|move v| v.as_i64()).unwrap_or(.None) == .Some(2i64)
+        assert path_bool(qa_merged, "qa.beforeMerge") == .Some(false)
+
+        // Broken JSON includes exact Russian prefix, file path, and line/column
+        std.sys.write_text("/repo-new/broken.json", "{\"a\":\n  bad}")?
+        let bad = try read_json_file("/repo-new/broken.json")
+        assert bad is .Err(mono_kit.CmdError { .. })
+        if bad is .Err(e) {
+            assert e.message.starts_with("сломан JSON в файле /repo-new/broken.json (строка 2, столбец 3)")
+        }
+
+        // Unsafe prototype keys in choices are refused
+        let unsafe_ch = std.json.Value.parse("{\"__proto__\":{\"x\":1}}")?
+        let bad_ov = try overlay_choices(empty_obj(), unsafe_ch)
+        assert bad_ov is .Err(mono_kit.CmdError { .. })
+        if bad_ov is .Err(e) { assert e.message.contains("invalid field") }
+    }
+}
+
+test "resolve_role matches MONO-580 fingerprint digest, provider_for validates URLs, and legacy policy table works" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        // Verify resolve_role fingerprint matches JS digest({route, configDigest})
+        let cfg = std.json.Value.parse("{\"models\":{\"roles\":{\"worker-default\":{\"model\":\"gpt-latest\"}}}}")?
+        let r = resolve_role("worker-default", cfg, ResolveRoleOptions { host: .Some("codex"), pack_root: pack_root.clone() })?
+        assert r.route.engine == "codex" && r.route.model == "gpt-latest" && r.route.effort == .Some("high")
+        assert r.fingerprint.len() == 64u64
+
+        // Antigravity short Claude refusal on code-review
+        let bad_agy = std.json.Value.parse("{\"models\":{\"roles\":{\"code-review\":{\"engine\":\"antigravity\",\"model\":\"opus\"}}}}")?
+        let r_agy = try role_route("code-review", bad_agy, pack_root, "antigravity")
+        if r_agy is .Err(e) { assert e.message.contains("модель другой семьи, выбран Antigravity") } else { assert false }
+
+        // Unknown role and orchestrator override
+        let r_unk = try role_route("no-such-role", empty_obj(), pack_root, "codex")
+        if r_unk is .Err(e) { assert e.message == "models: unknown role no-such-role" } else { assert false }
+        let bad_orch = std.json.Value.parse("{\"models\":{\"roles\":{\"orchestrator\":{\"model\":\"opus\"}}}}")?
+        let r_orch = try role_route("orchestrator", bad_orch, pack_root, "codex")
+        if r_orch is .Err(e) { assert e.message == "models: role orchestrator cannot be overridden" } else { assert false }
+
+        // provider_for checks
+        let ext_ok = std.json.Value.parse("{\"id\":\"custom-gw\",\"endpoint\":\"https://gw.example.invalid/v1\",\"credentialEnv\":\"CUSTOM_KEY\"}")?
+        let (prov, cred) = provider_for(ext_ok, "codex", "worker-default")?
+        assert prov.id == "custom-gw" && prov.endpoint == .Some("https://gw.example.invalid/v1") && cred == .Some("CUSTOM_KEY")
+
+        let bad_seg = std.text.join(["sk", "123456"], "-")
+        let ext_secret_seg = std.json.Value.parse("{\"id\":\"custom-gw\",\"endpoint\":\"https://gw.example.invalid/$bad_seg\",\"credentialEnv\":\"CUSTOM_KEY\"}")?
+        let r_seg = try provider_for(ext_secret_seg, "codex", "worker-default")
+        assert r_seg is .Err(mono_kit.CmdError { .. })
+
+        let ext_query = std.json.Value.parse("{\"id\":\"custom-gw\",\"endpoint\":\"https://gw.example.invalid/v1?k=1\",\"credentialEnv\":\"CUSTOM_KEY\"}")?
+        let r_q = try provider_for(ext_query, "codex", "worker-default")
+        assert r_q is .Err(mono_kit.CmdError { .. })
+
+        // Legacy pack without settings-defaults.json falls back to references/model-policy.md and reads nothing destructively
+        let tmp = std.r#test.TempDir.with_prefix("mono-settings-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ref_dir = tmp.join("references")?
+        assert ref_dir.starts_with("${tmp.path()}/")
+        std.sys.Fs.make_dir_all(ref_dir)?
+        let policy_src = mono_kit.read_text(std.path.join_in(.Posix, pack_root, "references/model-policy.md"))?
+        std.sys.write_text(tmp.join("references/model-policy.md")?, policy_src)?
+        let qa_r = resolve_role("qa", empty_obj(), ResolveRoleOptions { pack_root: tmp.path() })?
+        assert qa_r.route.engine == "claude"
+    }
+}
+
+test "deprecated_fields, is_old_shape, unknown_sections, suggest_section, and section_label" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let defs = pack_defaults(pack_root)?
+        let old_cfg = std.json.Value.parse("{\"workflows\":{\"ship\":\"x\",\"deploy\":\"y\"},\"modles\":{},\"deployApproval\":\"always\"}")?
+        assert is_old_shape(old_cfg, defs)
+        let new_cfg = std.json.Value.parse("{\"workflows\":{\"deploy\":\"y\"}}")?
+        assert !is_old_shape(new_cfg, defs)
+        let unk = unknown_sections(old_cfg, .None, defs)
+        assert unk.len() == 1u64 && unk[0u64].field == "modles" && unk[0u64].suggestion == .Some("models")
+        assert section_label("plain") == "plain"
+        assert section_label("a\nb") == "\"a\\nb\""
+    }
+}
+
+test "fractional numbers in settings and resolve_role fingerprint match JS" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let fp_cfg = std.json.Value.parse("{\"orchestration\":{\"delivery\":{\"ciVerification\":{\"check\":\"validate\",\"waitSec\":1.5}}},\"extra\":{\"whole\":1.0,\"negZero\":-0.0,\"tiny\":1e-7,\"sci\":1e21},\"models\":{\"roles\":{\"worker-default\":{\"model\":\"gpt-latest\"}}}}")?
+        let r = resolve_role("worker-default", fp_cfg, ResolveRoleOptions { host: .Some("codex"), pack_root: pack_root.clone() })?
+        assert r.fingerprint == "d540f086aeff3dbfdbcd2b332311e2d12305c128996c2a07533f762a2eea79c0"
+
+        // Whole floats (1800.0, 2.0) are valid integers like in JS; non-integers (1.5, 2.5) fail for integer fields
+        let ok_whole = std.json.Value.parse("{\"landing\":{\"validation\":{\"check\":\"v\",\"timeoutSec\":1800.0}},\"qa\":{\"mode\":\"mobile\",\"seats\":2.0,\"install\":[],\"start\":\"PORT=$$QA_PORT x\",\"ready\":{\"command\":\"a\",\"identity\":\"b\"},\"data\":{\"source\":\"synthetic\",\"description\":\"d\"},\"forbiddenActions\":[\"no\"]}}")?
+        let rep_ok = read_settings(ReadSettingsOptions { config: .Some(ok_whole), overlay: false, pack_root: pack_root.clone() })?
+        assert rep_ok.errors.is_empty()
+
+        let bad_frac = std.json.Value.parse("{\"landing\":{\"validation\":{\"check\":\"v\",\"timeoutSec\":1.5}},\"qa\":{\"mode\":\"mobile\",\"seats\":2.5,\"install\":[],\"start\":\"PORT=$$QA_PORT x\",\"ready\":{\"command\":\"a\",\"identity\":\"b\"},\"data\":{\"source\":\"synthetic\",\"description\":\"d\"},\"forbiddenActions\":[\"no\"]}}")?
+        let rep_bad = read_settings(ReadSettingsOptions { config: .Some(bad_frac), overlay: false, pack_root: pack_root.clone() })?
+        assert rep_bad.errors.len() == 2u64
+    }
+}
+
+test "review fixes: null pairingAccepted, effortByRisk key order, Cyrillic/UTF-16 labels, sources on error, BOM/empty/truncated JSON" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+
+        // 1. pairingAccepted: null is accepted as empty array, matching JS ?? []
+        let null_pa = std.json.Value.parse("{\"models\":{\"roles\":{\"worker-default\":{\"model\":\"gpt-latest\"}},\"pairingAccepted\":null}}")?
+        let wd = role_route("worker-default", null_pa, pack_root, "codex")?
+        assert wd.engine == "codex" && wd.model == "gpt-latest"
+
+        // 2. effortByRisk preserves input key order for overridden autoreview
+        let rev_cfg = std.json.Value.parse("{\"models\":{\"roles\":{\"autoreview\":{\"engine\":\"codex\",\"model\":\"gpt-fixture-rev\",\"effortByRisk\":{\"riskyCritical\":\"max\",\"risky\":\"high\",\"deep\":\"high\",\"standard\":\"medium\",\"tiny\":\"low\"}}}}}")?
+        let rev = role_route("autoreview", rev_cfg, pack_root, "codex")?
+        assert rev.to_json().encode().contains("\"effortByRisk\":{\"riskyCritical\":\"max\",\"risky\":\"high\",\"deep\":\"high\",\"standard\":\"medium\",\"tiny\":\"low\"}")
+
+        // 3. Cyrillic case-insensitive duplicate & UTF-16 length (40 emoji = 80 units ok, 41 emoji = 82 units rejected)
+        let ok_emoji = "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+        let ok_pl = std.json.Value.parse("{\"group\":{\"name\":\"$ok_emoji\"},\"labels\":[{\"name\":\"Фронт\",\"description\":\"ok\"}]}")?
+        let _ = validate_project_labels_config(ok_pl)?
+        let bad_emoji = "$ok_emoji😀"
+        let bad_pl_len = std.json.Value.parse("{\"group\":{\"name\":\"$bad_emoji\"},\"labels\":[{\"name\":\"Фронт\",\"description\":\"ok\"}]}")?
+        assert (try validate_project_labels_config(bad_pl_len)) is .Err(mono_kit.CmdError { .. })
+        let bad_pl_dup = std.json.Value.parse("{\"group\":{\"name\":\"G\"},\"labels\":[{\"name\":\"Бэкенд\",\"description\":\"a\"},{\"name\":\"бэкенд\",\"description\":\"b\"}]}")?
+        assert (try validate_project_labels_config(bad_pl_dup)) is .Err(mono_kit.CmdError { .. })
+
+        // 4. sources.reviewBots and sources.landing are kept even when section validation fails
+        let bad_src_cfg = std.json.Value.parse("{\"orchestration\":{\"ship\":{\"botChecks\":[\"A\",\"A\"]}},\"landing\":{\"install\":\"bad\"}}")?
+        let rep = read_settings(ReadSettingsOptions { config: .Some(bad_src_cfg), overlay: false, pack_root: pack_root.clone() })?
+        assert path_str(rep.sources, "reviewBots") == .Some("product")
+        assert path_str(rep.sources, "landing") == .Some("product")
+
+        // 5. BOM, empty, whitespace-only, and truncated JSON fail with clear message naming the file
+        for raw_text in ["\u{FEFF}{\"a\":1}", "", "   \n", "{\"a\":[1,2"] {
+            let res = try parse_json_file(raw_text, "/tmp/bad.json")
+            assert res is .Err(mono_kit.CmdError { code: 1u8, .. })
+            if res is .Err(e) { assert e.message.starts_with("сломан JSON в файле /tmp/bad.json") }
+        }
+    }
+}

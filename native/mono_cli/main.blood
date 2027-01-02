@@ -72,21 +72,34 @@ priv fn cmd_docs_check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails
     if code != 0u8 { fail mono_kit.err_code(code, "") }
 }
 
-priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
+priv fn cmd_install(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let code = run_install(args)
+    if code != 0u8 { fail mono_kit.err_code(code, "") }
+}
+
+priv fn cmd_rollback(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let code = run_rollback(args)
+    if code != 0u8 { fail mono_kit.err_code(code, "") }
+}
+
+priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let d = mono_kit.Dispatcher.new(args)
     d.cmd("changelog", "Assemble changelog fragments and list release issues", run_changelog)?
     d.cmd("docs-check", "Check docs/ against the repository", cmd_docs_check)?
     d.cmd("read-budget", "Measure skill read budget", run_read_budget)?
+    d.cmd("settings", "Read product settings and model routes", cmd_settings)?
     d.cmd("validate-plugin", "Verify plugin manifests and skill paths", run_validate_plugin)?
+    d.cmd("install", "Install or switch a Mono release", cmd_install)?
+    d.cmd("rollback", "Roll back Mono to the previous release", cmd_rollback)?
     d.finish(resolve_version())?
 }
 
-pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
     dispatch_inner(args) catch { e => mono_kit.report_error(e) }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
         dispatch(std.os.args())
     }
 }

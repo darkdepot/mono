@@ -10,6 +10,9 @@ import { test } from 'node:test';
 import { verificationEnvironment } from './runtime.mjs';
 import * as qaWorkspace from './qa-workspace.mjs';
 import { cleanQaWorkspace, ensureQaWorkspace, recordQaWorkspace, workspaceRecordFile } from './qa-workspace.mjs';
+import { SESSION_TEMP_MARKER_FILE, readSessionTempMarker, resolveUserTempRoot } from './session-temp.mjs';
+
+const SESSION_TEMP_CLI = path.join(import.meta.dirname, 'session-temp.mjs');
 
 const QA_CLI = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 const BG_ENV = { ...verificationEnvironment(process.env), MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
@@ -20,8 +23,8 @@ const readCleanup = root => { const f = path.join(root, 'cleanup.jsonl'); return
 function makeFixture(t, { mode = 'ship', conflict = false, extraCommits = false } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-ws-test-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const stateRoot = path.join(scratch, '.mono'), root = path.join(stateRoot, 'orchestrator', 'demo'), repo = path.join(scratch, 'repo'), home = path.join(scratch, 'test-home');
-  fs.mkdirSync(root, { recursive: true }); fs.mkdirSync(repo, { recursive: true }); fs.mkdirSync(home, { recursive: true });
+  const stateRoot = path.join(scratch, '.mono'), root = path.join(stateRoot, 'orchestrator', 'demo'), repo = path.join(scratch, 'repo'), home = path.join(scratch, 'test-home'), sessionTempRoot = path.join(scratch, 'session-temp-root');
+  fs.mkdirSync(root, { recursive: true }); fs.mkdirSync(repo, { recursive: true }); fs.mkdirSync(home, { recursive: true }); fs.mkdirSync(sessionTempRoot, { recursive: true });
   git(repo, 'init', '-b', 'main');
   const commit = (file, body, msg) => { fs.writeFileSync(path.join(repo, file), body); git(repo, 'add', '.'); git(repo, 'commit', '-m', msg); return git(repo, 'rev-parse', 'HEAD'); };
   const common = commit('file.txt', 'common\n', 'common');
@@ -34,7 +37,7 @@ function makeFixture(t, { mode = 'ship', conflict = false, extraCommits = false 
   const issue = 'TEST-1', dir = path.join(root, 'qa', issue, head), launchId = randomUUID();
   const modeArgs = mode === 'ship' ? ['--base', base, '--mode', 'ship'] : ['--mode', mode];
   const commonArgs = ['--root', root, '--issue', issue, '--head', head];
-  const env = { ...BG_ENV, HOME: home };
+  const env = { ...BG_ENV, HOME: home, MONO_SESSION_TEMP_ROOT: sessionTempRoot };
   return {
     scratch, stateRoot, root, repo, home, env, issue, dir, base, head, newer, side, launchId, commonArgs,
     cli: (args, opts = {}) => qaCli(args, { env, ...opts }),
@@ -646,4 +649,578 @@ fs.rmSync = (p, opts) => {
   assert.equal(fs.existsSync(out.workspace), false);
   assert.equal(fs.existsSync(workspaceRecordFile(f.root, f.issue, f.head, f.launchId)), false);
   assert.equal(fs.existsSync(out.evidence), true);
+});
+
+function makeSessionTempFixture(t) {
+  const f = makeFixture(t);
+  const tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(f.scratch, 'user-tmp-')));
+  const worktreesRoot = path.join(f.home, '.linear', 'local-coding-worker', 'worktrees');
+  fs.mkdirSync(worktreesRoot, { recursive: true });
+  const makeCopy = (owner, name) => {
+    const dir = path.join(worktreesRoot, owner, name);
+    fs.mkdirSync(dir, { recursive: true });
+    return fs.realpathSync(dir);
+  };
+  const baseEnv = { ...f.env, HOME: f.home, MONO_SESSION_TEMP_ROOT: tempRoot };
+  const tempCli = (cwd, env = baseEnv, extra = []) =>
+    spawnSync(process.execPath, [SESSION_TEMP_CLI, ...extra], { cwd, env, encoding: 'utf8' });
+  return { ...f, tempRoot, worktreesRoot, makeCopy, baseEnv, tempCli };
+}
+
+test('MONO-1536: session-temp.mjs creates 0700 marked folder for Workbench copy, reuses it across subdirs/TMPDIR, and returns unmarked fresh dir outside Workbench', t => {
+  const f = makeSessionTempFixture(t);
+  const copy = f.makeCopy('darkdepot', 'mono-alpha');
+  const sub = path.join(copy, 'packages', 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+
+  // 1. Inside Workbench copy -> <tempRoot>/mono/darkdepot-mono-alpha with mode 0700 and marker.
+  const r1 = f.tempCli(copy, { ...f.baseEnv, TMPDIR: path.join(f.scratch, 'agent-a-tmp') });
+  assert.equal(r1.status, 0, r1.stderr);
+  const dir1 = r1.stdout.trim();
+  assert.equal(dir1, path.join(f.tempRoot, 'mono', 'darkdepot-mono-alpha'));
+  assert.equal(fs.statSync(dir1).mode & 0o777, 0o700);
+  const marker = readSessionTempMarker(dir1);
+  assert.deepEqual(marker, { version: 1, worktree: copy, gitDir: null });
+  const payload = path.join(dir1, 'build.tar');
+  fs.writeFileSync(payload, 'big-artifact');
+
+  // 2. Repeat call from nested subdir with a different TMPDIR returns the exact same folder.
+  const r2 = f.tempCli(sub, { ...f.baseEnv, TMPDIR: path.join(f.scratch, 'agent-b-tmp') });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(r2.stdout.trim(), dir1);
+  assert.equal(fs.readFileSync(payload, 'utf8'), 'big-artifact');
+
+  // 3. Outside Workbench (normal repo, worktrees root, owner dir, .removing dir) -> fresh ordinary dir without marker.
+  const removingDir = path.join(f.worktreesRoot, 'darkdepot', '.removing', 'old-copy');
+  fs.mkdirSync(removingDir, { recursive: true });
+  const outsideDirs = [];
+  for (const cwd of [f.repo, f.worktreesRoot, path.join(f.worktreesRoot, 'darkdepot'), removingDir]) {
+    const out = f.tempCli(cwd);
+    assert.equal(out.status, 0, out.stderr);
+    const dir = out.stdout.trim();
+    assert.equal(path.dirname(dir), f.tempRoot, `outside cwd ${cwd} must not allocate inside mono/`);
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.equal(fs.existsSync(path.join(dir, SESSION_TEMP_MARKER_FILE)), false);
+    outsideDirs.push(dir);
+  }
+  assert.equal(new Set(outsideDirs).size, outsideDirs.length, 'each outside call must return a fresh temp folder');
+
+  // 4. Platform temp-root resolution ignores process TMPDIR on macOS and uses os.tmpdir() on Linux.
+  const poisonedEnv = { TMPDIR: path.join(f.scratch, 'poisoned-agent-tmpdir') };
+  if (process.platform === 'darwin') {
+    const darwinDir = resolveUserTempRoot({ env: poisonedEnv, platform: 'darwin' });
+    assert.notEqual(darwinDir, poisonedEnv.TMPDIR, 'macOS must use DARWIN_USER_TEMP_DIR, never process TMPDIR');
+  }
+  const fakeDarwinRoot = fs.realpathSync(fs.mkdtempSync(path.join(f.scratch, 'darwin-user-tmp-')));
+  assert.equal(resolveUserTempRoot({ env: poisonedEnv, platform: 'darwin', getUserTempDir: () => fakeDarwinRoot }), fakeDarwinRoot);
+  assert.equal(resolveUserTempRoot({ env: {}, platform: 'linux' }), fs.realpathSync(os.tmpdir()));
+});
+
+test('MONO-1536: colliding owner-copy name or foreign folder never hands out foreign dir or overwrites its marker', t => {
+  const f = makeSessionTempFixture(t);
+  const copyA = f.makeCopy('foo', 'bar-baz');
+  const copyB = f.makeCopy('foo-bar', 'baz');
+
+  const dirA = f.tempCli(copyA).stdout.trim();
+  assert.equal(dirA, path.join(f.tempRoot, 'mono', 'foo-bar-baz'));
+  assert.deepEqual(readSessionTempMarker(dirA), { version: 1, worktree: copyA, gitDir: null });
+
+  const dirB = f.tempCli(copyB).stdout.trim();
+  assert.notEqual(dirB, dirA, 'second worktree with colliding owner-copy must not receive first worktree folder');
+  assert.equal(path.dirname(dirB), path.join(f.tempRoot, 'mono'));
+  assert.deepEqual(readSessionTempMarker(dirA), { version: 1, worktree: copyA, gitDir: null }, 'first worktree marker must not be overwritten');
+  assert.deepEqual(readSessionTempMarker(dirB), { version: 1, worktree: copyB, gitDir: null });
+
+  // Repeat call for copyB returns the same disambiguated folder even after copyA and dirA disappear.
+  fs.rmSync(copyA, { recursive: true, force: true });
+  const swept = f.cli(['copy', '--root', f.root, '--issue', 'COL-1', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(swept.status, 0, swept.stderr);
+  assert.equal(fs.existsSync(dirA), false);
+  assert.equal(fs.existsSync(dirB), true);
+  assert.equal(f.tempCli(copyB).stdout.trim(), dirB);
+
+  // Foreign folder without marker at primary path is never adopted or overwritten.
+  const copyC = f.makeCopy('org', 'app-1');
+  const foreignAtPrimary = path.join(f.tempRoot, 'mono', 'org-app-1');
+  fs.mkdirSync(foreignAtPrimary, { recursive: true });
+  fs.writeFileSync(path.join(foreignAtPrimary, 'keep.txt'), 'foreign\n');
+  const dirC = f.tempCli(copyC).stdout.trim();
+  assert.notEqual(dirC, foreignAtPrimary);
+  assert.deepEqual(fs.readdirSync(foreignAtPrimary), ['keep.txt']);
+  assert.equal(fs.readFileSync(path.join(foreignAtPrimary, 'keep.txt'), 'utf8'), 'foreign\n');
+});
+
+test('MONO-1536: qa.mjs copy sweeps vanished copy session temp folder, keeps neighbor intact, and works with Codex-only environment', t => {
+  const f = makeSessionTempFixture(t);
+  const copyGone = f.makeCopy('darkdepot', 'mono-gone');
+  const copyLive = f.makeCopy('darkdepot', 'mono-live');
+
+  // Codex-only env: no Claude vars/profile, no Xcode, custom process TMPDIR.
+  const codexEnv = { ...f.baseEnv, CODEX_THREAD_ID: 'codex-only-thread', TMPDIR: path.join(f.scratch, 'codex-tmpdir') };
+  delete codexEnv.CLAUDECODE;
+  delete codexEnv.CLAUDE_SESSION_ID;
+  delete codexEnv.CLAUDE_CODE_SESSION_ID;
+  delete codexEnv.CLAUDE_CONFIG_DIR;
+  delete codexEnv.DEVELOPER_DIR;
+
+  const dirGone = f.tempCli(copyGone, codexEnv).stdout.trim();
+  const dirLive = f.tempCli(copyLive, codexEnv).stdout.trim();
+  fs.writeFileSync(path.join(dirGone, 'build.bin'), 'large-build');
+  fs.writeFileSync(path.join(dirLive, 'neighbor.bin'), 'keep-me');
+
+  // While both copies exist, qa.mjs copy leaves both temp folders untouched.
+  const before = f.cli(['copy', '--root', f.root, '--issue', 'TMP-1', '--head', f.head, '--base', f.base, '--source', f.repo], { env: codexEnv, cwd: f.repo });
+  assert.equal(before.status, 0, before.stderr);
+  assert.equal(fs.existsSync(dirGone), true);
+  assert.equal(fs.existsSync(dirLive), true);
+
+  // Remove only copyGone; next qa.mjs copy deletes dirGone and leaves dirLive intact.
+  fs.rmSync(copyGone, { recursive: true, force: true });
+  const after = f.cli(['copy', '--root', f.root, '--issue', 'TMP-2', '--head', f.head, '--base', f.base, '--source', f.repo], { env: codexEnv, cwd: f.repo });
+  assert.equal(after.status, 0, after.stderr);
+  assert.equal(fs.existsSync(dirGone), false, 'vanished copy temp folder must be removed on qa.mjs copy');
+  assert.equal(fs.existsSync(dirLive), true, 'neighbor copy temp folder must stay intact');
+  assert.equal(fs.readFileSync(path.join(dirLive, 'neighbor.bin'), 'utf8'), 'keep-me');
+  assert.ok(readCleanup(f.root).some(r => r.kind === 'session-temp' && r.path === dirGone && r.action === 'remove'));
+});
+
+test('MONO-1536: busy process or unknown busy state keeps session temp folder and next qa.mjs copy removes it', async t => {
+  const f = makeSessionTempFixture(t);
+  f.makeCopy('darkdepot', 'mono-anchor');
+  const copy = f.makeCopy('darkdepot', 'mono-busy');
+  const tempDir = f.tempCli(copy).stdout.trim();
+  const payload = path.join(tempDir, 'active.log');
+  fs.writeFileSync(payload, 'running');
+
+  const holder = spawn(process.execPath, ['-e', "console.log('ready'); setInterval(() => {}, 1000);"], { cwd: tempDir, stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { try { holder.kill('SIGKILL'); } catch {} });
+  await new Promise((resolve, reject) => { holder.once('error', reject); holder.stdout.once('data', resolve); });
+
+  fs.rmSync(copy, { recursive: true, force: true });
+
+  // 1. Live process inside tempDir -> kept on qa.mjs copy.
+  const rBusy = f.cli(['copy', '--root', f.root, '--issue', 'BUSY-1', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(rBusy.status, 0, rBusy.stderr);
+  assert.equal(fs.existsSync(tempDir), true, 'busy session temp folder must survive');
+  assert.equal(fs.readFileSync(payload, 'utf8'), 'running');
+  assert.ok(readCleanup(f.root).some(r => r.kind === 'session-temp' && r.path === tempDir && r.action === 'keep'));
+
+  // Stop holder process.
+  const stopped = once(holder, 'close');
+  holder.kill('SIGKILL');
+  await stopped;
+
+  // 2. Unknown busy state (ps fails) -> still kept on qa.mjs copy.
+  const badBin = path.join(f.scratch, 'bad-ps-bin');
+  fs.mkdirSync(badBin, { recursive: true });
+  fs.writeFileSync(path.join(badBin, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const badEnv = { ...f.baseEnv, PATH: `${badBin}${path.delimiter}${f.baseEnv.PATH}` };
+  const rUnknown = f.cli(['copy', '--root', f.root, '--issue', 'BUSY-2', '--head', f.head, '--base', f.base, '--source', f.repo], { env: badEnv, cwd: f.repo });
+  assert.equal(rUnknown.status, 0, rUnknown.stderr);
+  assert.equal(fs.existsSync(tempDir), true, 'unknown busy state must keep session temp folder');
+  assert.ok(readCleanup(f.root).some(r => r.kind === 'session-temp' && r.path === tempDir && r.action === 'keep' && /process list unavailable/.test(r.reason)));
+
+  // 3. Normal trigger after process exit -> removed.
+  const rFree = f.cli(['copy', '--root', f.root, '--issue', 'BUSY-3', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(rFree.status, 0, rFree.stderr);
+  assert.equal(fs.existsSync(tempDir), false, 'next trigger must remove idle session temp folder');
+});
+
+test('MONO-1536: foreign folders, symlinks, invalid/nested/out-of-root markers, and absent worktrees root are never deleted', t => {
+  const f = makeSessionTempFixture(t);
+  const monoDir = path.join(f.tempRoot, 'mono');
+  fs.mkdirSync(monoDir, { recursive: true, mode: 0o700 });
+  const liveCopy = f.makeCopy('darkdepot', 'mono-live');
+
+  const putMarker = (dir, payload) => {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, SESSION_TEMP_MARKER_FILE), typeof payload === 'string' ? payload : `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, 'keep.txt'), 'safe\n');
+  };
+
+  // Unmarked folder directly inside mono/
+  const unmarked = path.join(monoDir, 'darkdepot-unmarked');
+  fs.mkdirSync(unmarked, { recursive: true });
+  fs.writeFileSync(path.join(unmarked, 'keep.txt'), 'safe\n');
+
+  // Corrupt marker
+  const corrupt = path.join(monoDir, 'darkdepot-corrupt');
+  putMarker(corrupt, '{not-json');
+
+  // Marker pointing outside worktrees root
+  const outside = path.join(monoDir, 'darkdepot-outside');
+  putMarker(outside, { version: 1, worktree: path.join(f.scratch, 'not-in-worktrees', 'gone'), gitDir: null });
+
+  // Marker pointing to wrong depth (owner dir and subdir of live worktree)
+  const ownerDepth = path.join(monoDir, 'darkdepot-owner-only');
+  putMarker(ownerDepth, { version: 1, worktree: path.join(f.worktreesRoot, 'absent-owner'), gitDir: null });
+  const subDepth = path.join(monoDir, 'darkdepot-sub-depth');
+  putMarker(subDepth, { version: 1, worktree: path.join(liveCopy, 'missing-sub'), gitDir: null });
+
+  // Symlink directly inside mono/ pointing to an external dir that even has a valid vanished-worktree marker
+  const victim = path.join(f.scratch, 'symlink-victim');
+  putMarker(victim, { version: 1, worktree: path.join(f.worktreesRoot, 'darkdepot', 'vanished-target'), gitDir: null });
+  const symEntry = path.join(monoDir, 'darkdepot-symlink');
+  fs.symlinkSync(victim, symEntry);
+
+  // Nested marked directory (not directly inside mono/)
+  const nested = path.join(monoDir, 'outer', 'nested-marked');
+  putMarker(nested, { version: 1, worktree: path.join(f.worktreesRoot, 'darkdepot', 'vanished-nested'), gitDir: null });
+
+  // Symlinked marker file inside a real folder
+  const symMarkerDir = path.join(monoDir, 'darkdepot-sym-marker');
+  fs.mkdirSync(symMarkerDir, { recursive: true, mode: 0o700 });
+  const realMarkerFile = path.join(f.scratch, 'ext-marker.json');
+  fs.writeFileSync(realMarkerFile, JSON.stringify({ version: 1, worktree: path.join(f.worktreesRoot, 'darkdepot', 'vanished-sym-m'), gitDir: null }));
+  fs.symlinkSync(realMarkerFile, path.join(symMarkerDir, SESSION_TEMP_MARKER_FILE));
+  fs.writeFileSync(path.join(symMarkerDir, 'keep.txt'), 'safe\n');
+
+  const res = f.cli(['copy', '--root', f.root, '--issue', 'SAFE-1', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(res.status, 0, res.stderr);
+  for (const dir of [unmarked, corrupt, outside, ownerDepth, subDepth, victim, nested, symMarkerDir]) {
+    assert.equal(fs.readFileSync(path.join(dir, 'keep.txt'), 'utf8'), 'safe\n', `${dir} must remain untouched`);
+  }
+  assert.equal(fs.lstatSync(symEntry).isSymbolicLink(), true, 'symlink entry must remain untouched');
+
+  // When worktreesRoot itself is missing, even a genuine marked folder is untouched.
+  const validVanished = f.makeCopy('darkdepot', 'mono-root-gone');
+  const validDir = f.tempCli(validVanished).stdout.trim();
+  fs.writeFileSync(path.join(validDir, 'keep.txt'), 'safe\n');
+  fs.rmSync(f.worktreesRoot, { recursive: true, force: true });
+  const resMissingRoot = f.cli(['copy', '--root', f.root, '--issue', 'SAFE-2', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(resMissingRoot.status, 0, resMissingRoot.stderr);
+  assert.equal(fs.readFileSync(path.join(validDir, 'keep.txt'), 'utf8'), 'safe\n', 'missing worktrees root must prevent all deletions');
+
+  // When mono/ itself is a symlink, qa.mjs copy still succeeds and never follows it.
+  const symTempRoot = fs.realpathSync(fs.mkdtempSync(path.join(f.scratch, 'sym-mono-tmp-')));
+  fs.mkdirSync(f.worktreesRoot, { recursive: true });
+  fs.symlinkSync(victim, path.join(symTempRoot, 'mono'));
+  const resSymMono = f.cli(['copy', '--root', f.root, '--issue', 'SAFE-3', '--head', f.head, '--base', f.base, '--source', f.repo], {
+    env: { ...f.baseEnv, MONO_SESSION_TEMP_ROOT: symTempRoot }, cwd: f.repo,
+  });
+  assert.equal(resSymMono.status, 0, resSymMono.stderr);
+  assert.equal(fs.readFileSync(path.join(victim, 'keep.txt'), 'utf8'), 'safe\n');
+
+  // Folder owned by another user (different uid) is neither adopted nor deleted.
+  f.makeCopy('darkdepot', 'mono-live-uid');
+  const otherUidCopy = f.makeCopy('darkdepot', 'mono-other-uid');
+  const otherUidDir = f.tempCli(otherUidCopy).stdout.trim();
+  fs.writeFileSync(path.join(otherUidDir, 'keep.txt'), 'other-user\n');
+  fs.rmSync(otherUidCopy, { recursive: true, force: true });
+  const uidHook = path.join(f.scratch, 'other-uid-hook.mjs');
+  fs.writeFileSync(uidHook, `import fs from 'node:fs';
+const target = ${JSON.stringify(otherUidDir)};
+const origLstat = fs.lstatSync;
+fs.lstatSync = (p, opts) => {
+  const st = origLstat(p, opts);
+  if (st && p === target) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: st.uid + 1 });
+  return st;
+};
+`);
+  const resOtherUid = spawnSync(process.execPath, ['--import', uidHook, QA_CLI, 'copy', '--root', f.root, '--issue', 'SAFE-4', '--head', f.head, '--base', f.base, '--source', f.repo], {
+    encoding: 'utf8', env: f.baseEnv, cwd: f.repo,
+  });
+  assert.equal(resOtherUid.status, 0, resOtherUid.stderr);
+  assert.equal(fs.readFileSync(path.join(otherUidDir, 'keep.txt'), 'utf8'), 'other-user\n', 'folder owned by another uid must remain untouched');
+});
+
+test('MONO-1536 R1-B1: worktree reappearing mid-delete keeps new files, reappear right after rename restores folder, and interrupted sweep leftover is cleaned on next pass', t => {
+  const f = makeSessionTempFixture(t);
+  f.makeCopy('darkdepot', 'mono-anchor');
+  const copy = f.makeCopy('darkdepot', 'mono-race');
+  const tempDir = f.tempCli(copy).stdout.trim();
+  fs.writeFileSync(path.join(tempDir, 'a-old.txt'), 'stale\n');
+  fs.mkdirSync(path.join(tempDir, 'b-build'), { recursive: true });
+  fs.writeFileSync(path.join(tempDir, 'b-build', 'stale.o'), 'old\n');
+  fs.rmSync(copy, { recursive: true, force: true });
+
+  // Part A: worktree reappears while sweep is deleting files inside its temp dir -> new session gets a fresh dir and its file survives.
+  const outPathFile = path.join(f.scratch, 'recreated-temp-path.txt');
+  const reappearDeleteHook = path.join(f.scratch, 'reappear-during-delete.mjs');
+  fs.writeFileSync(reappearDeleteHook, `import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+const monoDir = ${JSON.stringify(path.join(f.tempRoot, 'mono'))};
+const copy = ${JSON.stringify(copy)};
+const cli = ${JSON.stringify(SESSION_TEMP_CLI)};
+const outPathFile = ${JSON.stringify(outPathFile)};
+let fired = false;
+const origRm = fs.rmSync;
+fs.rmSync = (p, opts) => {
+  if (!fired && typeof p === 'string' && p.startsWith(monoDir + path.sep) && path.basename(p) === 'a-old.txt') {
+    fired = true;
+    fs.mkdirSync(copy, { recursive: true });
+    const res = spawnSync(process.execPath, [cli], { cwd: copy, env: process.env, encoding: 'utf8' });
+    if (res.status !== 0) throw new Error(res.stderr);
+    const freshDir = res.stdout.trim();
+    fs.mkdirSync(path.join(freshDir, 'b-build'), { recursive: true });
+    fs.writeFileSync(path.join(freshDir, 'b-build', 'new.o'), 'fresh\\n');
+    fs.writeFileSync(outPathFile, freshDir);
+  }
+  return origRm(p, opts);
+};
+`);
+  const rA = spawnSync(process.execPath, ['--import', reappearDeleteHook, QA_CLI, 'copy', '--root', f.root, '--issue', 'RACE-1', '--head', f.head, '--base', f.base, '--source', f.repo], {
+    encoding: 'utf8', env: f.baseEnv, cwd: f.repo,
+  });
+  assert.equal(rA.status, 0, rA.stderr);
+  const freshDir = fs.readFileSync(outPathFile, 'utf8').trim();
+  assert.equal(fs.readFileSync(path.join(freshDir, 'b-build', 'new.o'), 'utf8'), 'fresh\n', 'file written by recreated worktree during sweep must survive');
+  assert.deepEqual(readSessionTempMarker(freshDir), { version: 1, worktree: copy, gitDir: null }, 'marker of recreated worktree folder must stay intact');
+
+  // Part B: worktree reappears right after atomic rename to sweep name -> sweep restores folder back to original path.
+  const copyB = f.makeCopy('darkdepot', 'mono-restore');
+  const tempDirB = f.tempCli(copyB).stdout.trim();
+  fs.writeFileSync(path.join(tempDirB, 'keep.txt'), 'restored\n');
+  fs.rmSync(copyB, { recursive: true, force: true });
+  const restoreHook = path.join(f.scratch, 'reappear-after-rename.mjs');
+  fs.writeFileSync(restoreHook, `import fs from 'node:fs';
+const target = ${JSON.stringify(tempDirB)};
+const copy = ${JSON.stringify(copyB)};
+let fired = false;
+const origRename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  const res = origRename(from, to);
+  if (!fired && from === target) {
+    fired = true;
+    fs.mkdirSync(copy, { recursive: true });
+  }
+  return res;
+};
+`);
+  const rB = spawnSync(process.execPath, ['--import', restoreHook, QA_CLI, 'copy', '--root', f.root, '--issue', 'RACE-2', '--head', f.head, '--base', f.base, '--source', f.repo], {
+    encoding: 'utf8', env: f.baseEnv, cwd: f.repo,
+  });
+  assert.equal(rB.status, 0, rB.stderr);
+  assert.equal(fs.readFileSync(path.join(tempDirB, 'keep.txt'), 'utf8'), 'restored\n', 'folder must be restored if worktree reappeared right after rename');
+
+  // Part C: leftover interrupted sweep folder (.mono-sweep-*) with intact marker is picked up on next sweep.
+  const leftover = path.join(f.tempRoot, 'mono', '.mono-sweep-interrupted-test');
+  fs.mkdirSync(leftover, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(leftover, SESSION_TEMP_MARKER_FILE), `${JSON.stringify({ version: 1, worktree: path.join(f.worktreesRoot, 'darkdepot', 'mono-already-gone'), gitDir: null })}\n`, { mode: 0o600 });
+  fs.writeFileSync(path.join(leftover, 'part.bin'), 'leftover');
+  const rC = f.cli(['copy', '--root', f.root, '--issue', 'RACE-3', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(rC.status, 0, rC.stderr);
+  assert.equal(fs.existsSync(leftover), false, 'interrupted sweep leftover must be removed on next pass');
+});
+
+test('MONO-1536 R1-B2: two concurrent first calls for one worktree allocate a single shared temp folder', async t => {
+  const f = makeSessionTempFixture(t);
+  const copy = f.makeCopy('darkdepot', 'mono-concurrent');
+  const monoDir = path.join(f.tempRoot, 'mono');
+  const peerOut = path.join(f.scratch, 'peer-dir.txt');
+
+  // Deterministic race: intercept before atomic publish (or after mkdir on legacy code) so Call B runs concurrently for the same worktree.
+  const raceHook = path.join(f.scratch, 'concurrent-create-hook.mjs');
+  fs.writeFileSync(raceHook, `import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+const monoDir = ${JSON.stringify(monoDir)};
+const copy = ${JSON.stringify(copy)};
+const cli = ${JSON.stringify(SESSION_TEMP_CLI)};
+const peerOut = ${JSON.stringify(peerOut)};
+let fired = false;
+const runPeer = () => {
+  fired = true;
+  const peer = spawnSync(process.execPath, [cli], { cwd: copy, env: process.env, encoding: 'utf8' });
+  if (peer.status !== 0) throw new Error(peer.stderr);
+  fs.writeFileSync(peerOut, peer.stdout.trim());
+};
+const origMkdir = fs.mkdirSync;
+fs.mkdirSync = (p, opts) => {
+  const res = origMkdir(p, opts);
+  if (!fired && typeof p === 'string' && path.dirname(p) === monoDir) runPeer();
+  return res;
+};
+const origRename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (!fired && typeof from === 'string' && path.dirname(from) === monoDir && path.basename(from).startsWith('.mono-create-')) runPeer();
+  return origRename(from, to);
+};
+`);
+  const callA = spawnSync(process.execPath, ['--import', raceHook, SESSION_TEMP_CLI], { cwd: copy, env: f.baseEnv, encoding: 'utf8' });
+  assert.equal(callA.status, 0, callA.stderr);
+  const dirA = callA.stdout.trim();
+  const dirB = fs.readFileSync(peerOut, 'utf8').trim();
+  assert.equal(dirA, dirB, 'concurrent first calls must return the exact same folder');
+  assert.deepEqual(fs.readdirSync(monoDir), ['darkdepot-mono-concurrent'], 'only one folder may exist for the worktree');
+
+  // Also test real parallel child processes on a fresh worktree.
+  const copy2 = f.makeCopy('darkdepot', 'mono-parallel');
+  const results = await Promise.all(Array.from({ length: 6 }, () => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [SESSION_TEMP_CLI], { cwd: copy2, env: f.baseEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    child.stdout.on('data', chunk => { out += chunk; });
+    child.stderr.on('data', chunk => { err += chunk; });
+    child.on('error', reject);
+    child.on('close', code => code === 0 ? resolve(out.trim()) : reject(new Error(err || `exit ${code}`)));
+  })));
+  assert.equal(new Set(results).size, 1, `parallel first calls must return one folder, got ${JSON.stringify(results)}`);
+  assert.equal(results[0], path.join(monoDir, 'darkdepot-mono-parallel'));
+});
+
+test('MONO-1536 R1-B3: empty Workbench worktrees folder (no live copies) deletes nothing', t => {
+  const f = makeSessionTempFixture(t);
+  const copy = f.makeCopy('darkdepot', 'mono-only');
+  const tempDir = f.tempCli(copy).stdout.trim();
+  fs.writeFileSync(path.join(tempDir, 'keep.txt'), 'safe\n');
+
+  // Remove the only copy while leaving worktrees/ and darkdepot/.removing/ present.
+  fs.rmSync(copy, { recursive: true, force: true });
+  fs.mkdirSync(path.join(f.worktreesRoot, 'darkdepot', '.removing'), { recursive: true });
+
+  const res = f.cli(['copy', '--root', f.root, '--issue', 'EMPTYWT-1', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(fs.readFileSync(path.join(tempDir, 'keep.txt'), 'utf8'), 'safe\n', 'nothing may be deleted when worktrees root contains no copies');
+});
+
+test('MONO-1536 R1-env: ordinary CLI ignores MONO_SESSION_TEMP_ROOT outside node --test', t => {
+  const f = makeSessionTempFixture(t);
+  const envNoTest = { ...f.baseEnv, MONO_SESSION_TEMP_ROOT: f.tempRoot };
+  delete envNoTest.NODE_TEST_CONTEXT;
+
+  assert.notEqual(resolveUserTempRoot({ env: envNoTest }), f.tempRoot, 'resolveUserTempRoot must ignore MONO_SESSION_TEMP_ROOT without NODE_TEST_CONTEXT');
+
+  const cliRes = spawnSync(process.execPath, [SESSION_TEMP_CLI], { cwd: f.repo, env: envNoTest, encoding: 'utf8' });
+  assert.equal(cliRes.status, 0, cliRes.stderr);
+  const dir = cliRes.stdout.trim();
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  assert.equal(dir.startsWith(f.tempRoot + path.sep), false, 'ordinary CLI must ignore MONO_SESSION_TEMP_ROOT');
+  assert.equal(fs.existsSync(path.join(dir, SESSION_TEMP_MARKER_FILE)), false);
+});
+
+test('MONO-1536 R1-perf: sweeping six vanished folders takes only one process snapshot per pass', t => {
+  const f = makeSessionTempFixture(t);
+  f.makeCopy('darkdepot', 'mono-anchor');
+  const dirs = [];
+  for (let i = 0; i < 6; i++) {
+    const copy = f.makeCopy('darkdepot', `mono-vanished-${i}`);
+    const dir = f.tempCli(copy).stdout.trim();
+    fs.writeFileSync(path.join(dir, 'data.bin'), `payload-${i}`);
+    dirs.push(dir);
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+
+  const realPs = spawnSync('which', ['ps'], { encoding: 'utf8' }).stdout.trim();
+  const wrapBin = path.join(f.scratch, 'count-ps-bin');
+  const countFile = path.join(f.scratch, 'ps-count.log');
+  fs.mkdirSync(wrapBin, { recursive: true });
+  fs.writeFileSync(path.join(wrapBin, 'ps'), `#!/bin/sh
+if [ "$1" = "-ww" ]; then echo 1 >> ${JSON.stringify(countFile)}; fi
+exec ${JSON.stringify(realPs)} "$@"
+`, { mode: 0o755 });
+
+  const res = f.cli(['copy', '--root', f.root, '--issue', 'PERF-1', '--head', f.head, '--base', f.base, '--source', f.repo], {
+    env: { ...f.baseEnv, PATH: `${wrapBin}${path.delimiter}${f.baseEnv.PATH}` }, cwd: f.repo,
+  });
+  assert.equal(res.status, 0, res.stderr);
+  for (const dir of dirs) assert.equal(fs.existsSync(dir), false, `${dir} must be removed`);
+  const calls = fs.existsSync(countFile) ? fs.readFileSync(countFile, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+  assert.equal(calls, 1, `expected 1 process snapshot for 6 vanished folders, got ${calls}`);
+});
+
+test('MONO-1536: failed session temp cleanup logs to cleanup.jsonl, preserves marker last, and does not affect qa.mjs copy', t => {
+  const f = makeSessionTempFixture(t);
+  f.makeCopy('darkdepot', 'mono-anchor');
+  const copy = f.makeCopy('darkdepot', 'mono-fail');
+  const tempDir = f.tempCli(copy).stdout.trim();
+  fs.writeFileSync(path.join(tempDir, 'artifact.bin'), 'bytes');
+  fs.rmSync(copy, { recursive: true, force: true });
+
+  // Inject ENOTEMPTY on child removal during real qa.mjs copy.
+  const monoDir = path.join(f.tempRoot, 'mono');
+  const hook = path.join(f.scratch, 'enotempty-session-temp.mjs');
+  fs.writeFileSync(hook, `import fs from 'node:fs';
+import path from 'node:path';
+const monoDir = ${JSON.stringify(monoDir)};
+const origRm = fs.rmSync;
+fs.rmSync = (p, opts) => {
+  if (typeof p === 'string' && p.startsWith(monoDir + path.sep) && path.basename(p) === 'artifact.bin') {
+    throw Object.assign(new Error('ENOTEMPTY: directory not empty'), { code: 'ENOTEMPTY' });
+  }
+  return origRm(p, opts);
+};
+`);
+  const failedRes = spawnSync(process.execPath, ['--import', hook, QA_CLI, 'copy', '--root', f.root, '--issue', 'FAIL-1', '--head', f.head, '--base', f.base, '--source', f.repo], {
+    encoding: 'utf8', env: f.baseEnv, cwd: f.repo,
+  });
+  assert.equal(failedRes.status, 0, failedRes.stderr);
+  assert.ok(JSON.parse(failedRes.stdout).workspace, 'qa.mjs copy output must remain unchanged on cleanup failure');
+  const stagedEntries = fs.readdirSync(monoDir).filter(name => name.startsWith('.mono-sweep-'));
+  assert.equal(stagedEntries.length, 1, 'failed removal must leave staged folder with intact marker');
+  const stagedDir = path.join(monoDir, stagedEntries[0]);
+  assert.deepEqual(readSessionTempMarker(stagedDir), { version: 1, worktree: copy, gitDir: null }, 'marker must survive failed child removal');
+  assert.ok(readCleanup(f.root).some(r => r.kind === 'session-temp' && r.path === tempDir && r.action === 'keep' && /ENOTEMPTY/.test(r.reason)));
+
+  // Next qa.mjs copy without the hook removes it completely.
+  const retryRes = f.cli(['copy', '--root', f.root, '--issue', 'FAIL-2', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(retryRes.status, 0, retryRes.stderr);
+  assert.equal(fs.existsSync(stagedDir), false, 'retry after ENOTEMPTY must remove staged folder because marker survived');
+  assert.equal(fs.existsSync(tempDir), false);
+
+  // Invalid MONO_SESSION_TEMP_ROOT logs error to cleanup.jsonl and does not break qa.mjs copy.
+  const badRootRes = f.cli(['copy', '--root', f.root, '--issue', 'FAIL-3', '--head', f.head, '--base', f.base, '--source', f.repo], {
+    env: { ...f.baseEnv, MONO_SESSION_TEMP_ROOT: path.join(f.scratch, 'does-not-exist') }, cwd: f.repo,
+  });
+  assert.equal(badRootRes.status, 0, badRootRes.stderr);
+  assert.ok(JSON.parse(badRootRes.stdout).workspace);
+  assert.ok(readCleanup(f.root).some(r => r.kind === 'session-temp' && r.action === 'keep' && /^error:/.test(r.reason)));
+});
+
+test('MONO-1536 R2: git worktree move keeps session temp folder alive until git worktree remove, unreadable gitdir keeps it, and empty scratch dirs without marker are rmdired', t => {
+  const f = makeSessionTempFixture(t);
+  f.makeCopy('darkdepot', 'mono-anchor');
+  const ownerDir = path.join(f.worktreesRoot, 'darkdepot');
+  const oldCopy = path.join(ownerDir, 'mono-movable');
+  const movedCopy = path.join(ownerDir, 'mono-moved');
+  git(f.repo, 'worktree', 'add', '--detach', oldCopy, f.head);
+  const realOldCopy = fs.realpathSync(oldCopy);
+  const expectedGitDir = fs.realpathSync(git(realOldCopy, 'rev-parse', '--absolute-git-dir'));
+
+  const alloc = f.tempCli(realOldCopy);
+  assert.equal(alloc.status, 0, alloc.stderr);
+  const tempDir = alloc.stdout.trim();
+  const payload = path.join(tempDir, 'live.bin');
+  fs.writeFileSync(payload, 'keep-after-move\n');
+
+  // Move worktree via real `git worktree move`.
+  git(f.repo, 'worktree', 'move', oldCopy, movedCopy);
+  assert.equal(fs.existsSync(realOldCopy), false);
+  assert.equal(fs.existsSync(movedCopy), true);
+
+  // Empty scratch dirs without marker should be removed by rmdir; non-empty scratch dir without marker must stay.
+  const monoDir = path.join(f.tempRoot, 'mono');
+  const emptyCreate = path.join(monoDir, '.mono-create-empty');
+  const emptySweep = path.join(monoDir, '.mono-sweep-empty');
+  const nonEmptyCreate = path.join(monoDir, '.mono-create-nonempty');
+  fs.mkdirSync(emptyCreate, { mode: 0o700 });
+  fs.mkdirSync(emptySweep, { mode: 0o700 });
+  fs.mkdirSync(nonEmptyCreate, { mode: 0o700 });
+  fs.writeFileSync(path.join(nonEmptyCreate, 'keep.txt'), 'nonempty\n');
+
+  // Another task runs qa.mjs copy: moved worktree's temp folder must survive!
+  const afterMove = f.cli(['copy', '--root', f.root, '--issue', 'MOVE-1', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(afterMove.status, 0, afterMove.stderr);
+  assert.equal(fs.readFileSync(payload, 'utf8'), 'keep-after-move\n', 'session temp folder of moved worktree must survive sweep');
+  assert.deepEqual(readSessionTempMarker(tempDir), { version: 1, worktree: realOldCopy, gitDir: expectedGitDir });
+  assert.equal(fs.existsSync(emptyCreate), false, 'empty .mono-create-* without marker must be removed');
+  assert.equal(fs.existsSync(emptySweep), false, 'empty .mono-sweep-* without marker must be removed');
+  assert.equal(fs.readFileSync(path.join(nonEmptyCreate, 'keep.txt'), 'utf8'), 'nonempty\n', 'non-empty .mono-create-* without marker must stay');
+
+  // Read error on gitdir (other than ENOENT) must also keep the temp folder.
+  if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+    const gitdirFile = path.join(expectedGitDir, 'gitdir');
+    t.after(() => { try { fs.chmodSync(gitdirFile, 0o644); } catch {} });
+    fs.chmodSync(gitdirFile, 0o000);
+    const onEacces = f.cli(['copy', '--root', f.root, '--issue', 'MOVE-2', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+    assert.equal(onEacces.status, 0, onEacces.stderr);
+    assert.equal(fs.readFileSync(payload, 'utf8'), 'keep-after-move\n', 'unreadable gitdir must keep session temp folder');
+    fs.chmodSync(gitdirFile, 0o644);
+  }
+
+  // Once the moved worktree is removed via real `git worktree remove`, next qa.mjs copy deletes the temp folder.
+  git(f.repo, 'worktree', 'remove', '--force', movedCopy);
+  const afterRemove = f.cli(['copy', '--root', f.root, '--issue', 'MOVE-3', '--head', f.head, '--base', f.base, '--source', f.repo], { env: f.baseEnv, cwd: f.repo });
+  assert.equal(afterRemove.status, 0, afterRemove.stderr);
+  assert.equal(fs.existsSync(tempDir), false, 'session temp folder must be removed after git worktree remove');
 });

@@ -5,7 +5,7 @@ unset CDPATH
 # Thin POSIX launcher for the native Mono binary.
 # Order: MONO_BIN -> local dev cache -> release cache -> verified release download.
 
-work_dir=""; busy_dir=""; busy_mark=""; child_pid=""; pack_root=""
+work_dir=""; busy_dir=""; busy_mark=""; child_pid=""; pack_root=""; env_version="${MONO_VERSION:-}"
 
 fail() { printf 'mono: %s\n' "$1" >&2; exit 1; }
 
@@ -32,14 +32,26 @@ trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 trap 'on_signal HUP' HUP
 
-read_version() {
-  [ -n "$pack_root" ] || return 1
-  version_file="$pack_root/VERSION"
-  [ -f "$version_file" ] && [ -r "$version_file" ] || return 1
-  ver="$(tr -d '\r' < "$version_file" 2>/dev/null || :)"
+validate_version() {
+  ver="$1"
   case "$ver" in ''|*[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._+-]*|*..*|.*|*.) return 1 ;; esac
   printf '%s\n' "$ver" | LC_ALL=C awk '/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/ { ok=1 } END { exit(ok ? 0 : 1) }' || return 1
   printf '%s\n' "$ver"
+}
+
+read_version() {
+  if [ -n "$pack_root" ] && { [ -e "$pack_root/VERSION" ] || [ -L "$pack_root/VERSION" ]; }; then
+    version_file="$pack_root/VERSION"
+    [ -f "$version_file" ] && [ -r "$version_file" ] || return 1
+    ver="$(tr -d '\r' < "$version_file" 2>/dev/null || :)"
+    validate_version "$ver"
+    return $?
+  fi
+  if [ -n "$env_version" ]; then
+    validate_version "$env_version"
+    return $?
+  fi
+  return 1
 }
 
 resolve_pack_root() {
@@ -63,8 +75,9 @@ resolve_pack_root() {
 exec_target() {
   target_bin="$1"; shift
   case "$target_bin" in /*|./*|../*) ;; *) target_bin="./$target_bin" ;; esac
-  unset MONO_VERSION
+  unset MONO_VERSION MONO_PACK_ROOT
   [ -n "$pack_root" ] || pack_root="$(resolve_pack_root "$0" 2>/dev/null || :)"
+  if [ -n "$pack_root" ]; then MONO_PACK_ROOT="$pack_root"; export MONO_PACK_ROOT; fi
   if pack_ver="$(read_version)"; then MONO_VERSION="$pack_ver"; export MONO_VERSION; fi
   release_busy
   rm_dir_safe "$work_dir"; work_dir=""
@@ -371,7 +384,7 @@ if [ "${MONO_RELEASE_ONLY:-0}" != "1" ] && [ -f "$pack_root/native/workspace.blo
 fi
 
 # 3. Release cache (<mono_home>/bin/<version>/mono-<platform>).
-version="$(read_version)" || fail "invalid or missing VERSION file: $pack_root/VERSION"
+version="$(read_version)" || fail "invalid or missing VERSION file (or MONO_VERSION): $pack_root/VERSION"
 mono_home="$(resolve_mono_home)"
 release_dir="$mono_home/bin/$version"; release_bin="$release_dir/mono-$platform"
 [ -f "$release_bin" ] && [ -x "$release_bin" ] && [ -s "$release_bin" ] && exec_target "$release_bin" "$@"

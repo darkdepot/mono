@@ -201,6 +201,13 @@ jobs:
           pattern: release-binaries-*
           path: ${{ runner.temp }}/release-assets
           merge-multiple: true
+      - name: Build release pack archive and manifest
+        shell: bash
+        run: |
+          node .github/scripts/build-release-pack.mjs \
+            --repo . \
+            --tag "$RELEASE_TAG" \
+            --out-dir "$RUNNER_TEMP/release-assets"
       - name: Verify release binaries and generate SHA256SUMS.txt
         shell: bash
         run: |
@@ -210,9 +217,11 @@ jobs:
             "mono-${ver}-linux-arm64" \
             "mono-${ver}-linux-x64" \
             "mono-${ver}-macos-arm64" \
-            "mono-${ver}-macos-x64"; do
+            "mono-${ver}-macos-x64" \
+            "mono-${ver}-pack.tar.gz" \
+            "mono-${ver}-manifest.json"; do
             if [ ! -s "$assets_dir/$name" ]; then
-              echo "Missing or empty release binary: $name" >&2
+              echo "Missing or empty release asset: $name" >&2
               exit 1
             fi
           done
@@ -222,7 +231,9 @@ jobs:
               "mono-${ver}-linux-arm64" \
               "mono-${ver}-linux-x64" \
               "mono-${ver}-macos-arm64" \
-              "mono-${ver}-macos-x64" > SHA256SUMS.txt
+              "mono-${ver}-macos-x64" \
+              "mono-${ver}-pack.tar.gz" \
+              "mono-${ver}-manifest.json" > SHA256SUMS.txt
           )
           cat "$assets_dir/SHA256SUMS.txt"
       - name: Publish once

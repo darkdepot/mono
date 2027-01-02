@@ -1,12 +1,13 @@
 namespace mono_cli
 
 test "cli help and version ignore foreign cwd VERSION and use MONO_VERSION or binary path" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         assert dispatch(["--help"]) == 0u8
         let help_out = std.sys.Stdio.Capture.stdout_text()?
         assert help_out.contains("changelog")
         assert help_out.contains("docs-check")
         assert help_out.contains("read-budget")
+        assert help_out.contains("settings")
         assert help_out.contains("validate-plugin")
 
         std.sys.Stdio.Capture.clear_stdout()
@@ -52,7 +53,7 @@ test "cli version prefers release asset name and cache dir over nearby VERSION" 
 }
 
 test "cli rejects missing and unknown commands with code 2" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         assert dispatch([]) == 2u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("missing command")
 
@@ -84,5 +85,30 @@ test "cli consumes regex and mono_posix without ffi or std.Unsafe" {
 
     provide { mono_posix.LivePosixOps } {
         let _ = mono_posix.PosixOps.euid()
+    }
+}
+
+test "cli settings subcommand dispatcher and role errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        assert dispatch(["settings", "--help"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Usage: mono settings <subcommand>")
+        assert out.contains("role")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing subcommand")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "bogus"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown subcommand 'bogus'")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "role"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("role requires --role ROLE")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "role", "--role", "worker-default", "--host", "invalid"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("role requires --role ROLE")
     }
 }

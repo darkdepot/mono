@@ -3,8 +3,36 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
-const safeRealpath = target => { try { return fs.realpathSync(target); } catch { return null; } };
+export const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
+export const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
+export const safeRealpath = target => { try { return fs.realpathSync(target); } catch { return null; } };
+export const hasEntry = target => {
+  try { return fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined; }
+  catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
+    throw error;
+  }
+};
+export const isPathAbsent = target => {
+  if (typeof target !== "string" || !path.isAbsolute(target)) return false;
+  try { return fs.lstatSync(target, { throwIfNoEntry: false }) === undefined; }
+  catch (error) { return error?.code === "ENOENT" || error?.code === "ENOTDIR"; }
+};
+export const appendCleanupLog = (root, row) => {
+  if (typeof root === "string" && path.isAbsolute(root) && safeLstat(root)?.isDirectory()) {
+    try { fs.appendFileSync(path.join(root, "cleanup.jsonl"), `${JSON.stringify(row)}\n`, { mode: 0o600 }); } catch {}
+  }
+  return row;
+};
+export function removeMarkedDir(target, markerName) {
+  for (const entry of fs.readdirSync(target)) {
+    if (entry === markerName) continue;
+    fs.rmSync(path.join(target, entry), { recursive: true, force: true });
+  }
+  const markerFile = path.join(target, markerName);
+  if (hasEntry(markerFile)) fs.unlinkSync(markerFile);
+  fs.rmdirSync(target);
+}
 const statBytes = st => (Number.isFinite(st.blocks) ? st.blocks * 512 : (st.size || 0));
 const procEnv = () => ({ ...process.env, LC_ALL: "en_US.UTF-8" });
 
@@ -33,7 +61,13 @@ export function parsePsCommands(stdout, selfPid = process.pid) {
   return seenSelf ? commands : null;
 }
 
-function readProcessPaths() {
+export function acceptLsofResult(res, selfPid = process.pid) {
+  if (!res || res.error || res.status !== 0) return null;
+  return parseLsofCwds(res.stdout, selfPid);
+}
+
+function readProcessPaths(timeoutMs = 60_000) {
+  if (timeoutMs <= 0) return null;
   if (process.platform === "linux") {
     try {
       const paths = new Set();
@@ -52,22 +86,27 @@ function readProcessPaths() {
       return seenSelf ? [...paths] : null;
     } catch { return null; }
   }
-  const opts = { cwd: "/", encoding: "utf8", env: procEnv(), stdio: ["ignore", "pipe", "pipe"], timeout: 60_000, maxBuffer: 128 * 1024 * 1024 };
+  const opts = { cwd: "/", encoding: "utf8", env: procEnv(), stdio: ["ignore", "pipe", "pipe"], timeout: Math.min(60_000, timeoutMs), maxBuffer: 128 * 1024 * 1024 };
   // -nP: without it lsof looks up a host name for every network connection, which takes seconds.
   let res = spawnSync("lsof", ["-nP", "-w", "-Fpfn"], opts);
   if (res.error?.code === "ENOENT" && process.platform === "darwin") res = spawnSync("/usr/sbin/lsof", ["-nP", "-w", "-Fpfn"], opts);
-  return res.error || (res.status !== 0 && !(res.stdout ?? "").includes("\nn/")) ? null : parseLsofCwds(res.stdout, process.pid);
+  return acceptLsofResult(res, process.pid);
 }
 
-function readProcessCommands() {
+function readProcessCommands(timeoutMs = 30_000) {
+  if (timeoutMs <= 0) return null;
   const res = spawnSync("ps", ["-ww", "-axo", "pid=,stat=,command="], {
-    cwd: "/", encoding: "utf8", env: procEnv(), stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, maxBuffer: 64 * 1024 * 1024,
+    cwd: "/", encoding: "utf8", env: procEnv(), stdio: ["ignore", "pipe", "pipe"], timeout: Math.min(30_000, timeoutMs), maxBuffer: 64 * 1024 * 1024,
   });
   return res.error || res.status !== 0 || typeof res.stdout !== "string" ? null : parsePsCommands(res.stdout, process.pid);
 }
 
-export function readBusySnapshot() {
-  const cwds = readProcessPaths(), commands = cwds === null ? null : readProcessCommands();
+export function readBusySnapshot({ timeoutMs } = {}) {
+  const hasLimit = Number.isFinite(timeoutMs);
+  const deadline = hasLimit ? Date.now() + timeoutMs : Infinity;
+  const left = cap => (hasLimit ? Math.min(cap, deadline - Date.now()) : cap);
+  const cwds = readProcessPaths(left(60_000));
+  const commands = cwds === null ? null : readProcessCommands(left(30_000));
   return cwds === null || commands === null ? null : { cwds, commands };
 }
 
@@ -90,16 +129,14 @@ function targetVariants(realPath) {
 
 export function checkBusy(realWorktree, busy, label = "worktree") {
   if (!busy || !Array.isArray(busy.cwds) || !Array.isArray(busy.commands)) return { ok: false, reason: "process list unavailable" };
-  const smallList = busy.cwds.length <= 64;
+  const target = safeRealpath(realWorktree) ?? realWorktree;
   for (const raw of busy.cwds) {
     if (typeof raw !== "string" || !raw.startsWith("/")) continue;
-    if (isSameOrInside(realWorktree, raw)) return { ok: false, reason: `process has cwd or open file inside ${label}` };
-    if (smallList || raw.startsWith("/tmp/") || raw.startsWith("/var/")) {
-      const resolved = safeRealpath(raw);
-      if (resolved && isSameOrInside(realWorktree, resolved)) return { ok: false, reason: `process has cwd or open file inside ${label}` };
-    }
+    if (isSameOrInside(target, raw)) return { ok: false, reason: `process has cwd or open file inside ${label}` };
+    const resolved = safeRealpath(raw);
+    if (resolved && isSameOrInside(target, resolved)) return { ok: false, reason: `process has cwd or open file inside ${label}` };
   }
-  const needles = targetVariants(realWorktree).map(v => (process.platform === "darwin" ? v.toLowerCase() : v));
+  const needles = targetVariants(target).map(v => (process.platform === "darwin" ? v.toLowerCase() : v));
   for (const rawCmd of busy.commands) {
     const cmd = Array.isArray(rawCmd) ? rawCmd.join(" ") : rawCmd;
     if (typeof cmd !== "string" || !cmd) continue;
