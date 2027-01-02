@@ -21,16 +21,28 @@ export function agyEnv(place, env, home) {
   return { ...env, HOME: agyHomeFor(place, home) };
 }
 
-export function findAgyBinary(env = process.env, home = env?.HOME ?? os.homedir()) {
-  const dirs = (env?.PATH ?? '').split(path.delimiter).filter(Boolean);
-  const candidates = [...dirs.map(dir => path.join(dir, 'agy')), ...(home ? [path.join(home, '.local/bin/agy')] : [])];
-  for (const candidate of candidates) {
+export function findExecutable(name, env = process.env, extraDirs = []) {
+  const dirs = [...String(env?.PATH ?? '').split(path.delimiter), ...extraDirs].filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, name);
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       if (fs.statSync(candidate).isFile()) return candidate;
     } catch { /* not executable */ }
   }
   return null;
+}
+
+export function findAgyBinary(env = process.env, home = env?.HOME ?? os.homedir()) {
+  return findExecutable('agy', env, home ? [path.join(home, '.local/bin')] : []);
+}
+
+export function detectInstalledAgents(env = process.env, home = env?.HOME ?? os.homedir()) {
+  return {
+    claude: Boolean(findExecutable('claude', env)),
+    codex: Boolean(findExecutable('codex', env)),
+    agy: Boolean(findAgyBinary(env, home)),
+  };
 }
 
 export const run = (command, args, options = {}) => {

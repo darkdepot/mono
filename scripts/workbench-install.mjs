@@ -19,7 +19,7 @@ import { atomicJson as atomicPubJson, claudeReadyDigest, defaultTransitionRules,
 import { publishRollbackPublication, restorePub0Pointer, swapReadyForwardFromPub0 } from './workbench-operation.mjs';
 import { currentName, currentProduct, samePath, sameProduct, installerFolder, monoHome, pastNames } from './mono-home.mjs';
 
-const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name];
+const firstPack = (ready, home = '/') => ready?.packRoots?.[readyProfiles(ready, home)[0]?.name] ?? null;
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const sha = data => createHash('sha256').update(data).digest('hex');
 const text = value => value == null ? null : JSON.stringify(value, null, 2) + '\n';
@@ -169,7 +169,7 @@ function verifyBundles(bundles) {
   for (const ctx of bundles) verifyWorkbenchBundle(ctx, snapshots);
 }
 
-export function workbenchLocation({ home, root, config = null, profiles: extra = [], removePlaces = [], env = {} }, installedReady) {
+export function workbenchLocation({ home, root, config = null, profiles: extra = [], removePlaces = [], env = {}, includeClaude = true }, installedReady) {
   root = currentName(root);
   const state = installerFolder(home);
   let productRoot = null;
@@ -194,10 +194,11 @@ export function workbenchLocation({ home, root, config = null, profiles: extra =
   directory(path.join(root, 'landing/install'));
   directory(path.join(root, 'workbench'));
   directory(path.join(root, 'hooks'));
-  const listed = installedReady ? [] : configuredProfiles(path.join(root, PROFILES_FILE));
-  const profiles = installedReady ? readyProfiles(installedReady, home) :
-    discoverProfiles(home, [...listed, ...extra, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])], removePlaces);
-  requireState(profiles.length, 'нет ни одного профиля Claude в ' + home);
+  const listed = installedReady || !includeClaude ? [] : configuredProfiles(path.join(root, PROFILES_FILE));
+  const profiles = installedReady ? readyProfiles(installedReady, home)
+    : includeClaude ? discoverProfiles(home, [...listed, ...extra, ...(env.CLAUDE_CONFIG_DIR ? [env.CLAUDE_CONFIG_DIR] : [])], removePlaces)
+      : [];
+  if (!installedReady && includeClaude) requireState(profiles.length, 'нет ни одного профиля Claude в ' + home);
   const allowedOwners = profiles.map(p => p.dir);
   for (const profile of profiles) {
     pinAgents(profile, { home, allowedOwners });
@@ -408,7 +409,7 @@ function build(location, places, version, expected, restoring, previous, initial
   const readyBase = { packRoots, ...(hasCustomDirs ? { profileDirs } : {}) };
   const primaryPack = firstPack(readyBase, home);
   if (named && restoring?.packRoots && Object.hasOwn(restoring.packRoots, ANTIGRAVITY_PROFILE) &&
-      releaseSupportsAntigravity(primaryPack, expected)) {
+      releaseSupportsAntigravity(primaryPack ?? restoring.packRoots[ANTIGRAVITY_PROFILE], expected)) {
     checkAntigravityPointer(restoring, home);
     packRoots[ANTIGRAVITY_PROFILE] = restoring.packRoots[ANTIGRAVITY_PROFILE];
   }
@@ -1156,7 +1157,7 @@ function checkReady(location, release, cwd, { antigravity = false, before: sessi
     requireState(place?.verified && place.folders.length === 1 && fs.realpathSync(place.folders[0]) === ready.packRoots[profile],
       'не подтверждён профиль ' + profile);
   }
-  if (!codexOutside || !codexDeferred) {
+  if (progress.workbench.codex && (!codexOutside || !codexDeferred)) {
     const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
     requireState(codex?.verified && codex.actual === version && codex.folders.length === 1,
       `нет подтверждения Codex в ${progress.workbench.codex}, ожидалась версия ${version}, найдена ${codex?.actual ?? 'неизвестна'}`);
