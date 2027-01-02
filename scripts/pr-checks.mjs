@@ -387,6 +387,90 @@ const greenCheck = check => check.__typename === "CheckRun"
 
 export function botRemarkDigest(comment) { return digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }); }
 
+const checkPassing = check => check.__typename === "StatusContext"
+  ? check.state === "SUCCESS"
+  : check.status === "COMPLETED" && ["SUCCESS", "SKIPPED", "NEUTRAL"].includes(check.conclusion);
+const checkPending = check => check.__typename === "StatusContext"
+  ? !["SUCCESS", "FAILURE", "ERROR"].includes(check.state)
+  : check.status !== "COMPLETED";
+
+function formatGitHubMergeState(snapshot, prMergeableState = null) {
+  const status = typeof snapshot?.mergeStateStatus === "string" && snapshot.mergeStateStatus.trim()
+    ? snapshot.mergeStateStatus.trim().toUpperCase()
+    : null;
+  const restState = typeof prMergeableState === "string" && prMergeableState.trim()
+    ? prMergeableState.trim().toUpperCase()
+    : null;
+  const mergeable = typeof snapshot?.mergeable === "string" && snapshot.mergeable.trim()
+    ? snapshot.mergeable.trim().toUpperCase()
+    : null;
+  const primary = (status && status !== "CLEAN")
+    ? status
+    : (restState && restState !== "CLEAN")
+      ? restState
+      : (mergeable && mergeable !== "MERGEABLE")
+        ? mergeable
+        : (status ?? restState ?? mergeable ?? "UNKNOWN");
+  const parts = [primary];
+  if (restState && restState !== "CLEAN" && restState !== primary) parts.push(restState);
+  if (mergeable && mergeable !== "MERGEABLE" && !parts.includes(mergeable)) parts.push(mergeable);
+  return parts.length === 1 ? parts[0] : `${parts[0]} (${parts.slice(1).join(", ")})`;
+}
+
+export function mergeStateNotCleanReason(snapshot, policy = {}, { head = snapshot?.head, prMergeableState = null } = {}) {
+  const onHead = latestChecksForHead(snapshot?.checks ?? [], head);
+  const requiredSpecs = requiredShipCheckSpecs(snapshot ?? {}, policy);
+  const isExcluded = check => {
+    const name = checkName(check);
+    if (isBotCheck(check, snapshot, policy)) return true;
+    if (requiredSpecs.length > 0) return !requiredSpecs.some(spec => checkMatchesRequired(check, spec));
+    if (ignoresGreptileCheck(name, snapshot, policy)) return true;
+    if (policy.nonBlockingChecks?.some(item => item?.name === name && item?.reason?.trim())) return true;
+    return false;
+  };
+  const issues = [];
+  const seen = new Set();
+  const addIssue = (name, state) => {
+    const key = `${name}\0${state}`;
+    if (!seen.has(key)) { seen.add(key); issues.push(`${name} — ${state}`); }
+  };
+  if (requiredSpecs.length > 0) {
+    for (const spec of requiredSpecs) {
+      const name = spec.context;
+      const matching = onHead.filter(c => checkMatchesRequired(c, spec) && !isExcluded(c));
+      if (!matching.length) {
+        addIssue(name, "не запускалась");
+      } else if (matching.some(c => !checkPending(c) && !checkPassing(c))) {
+        addIssue(name, "упала");
+      } else if (matching.some(checkPending)) {
+        addIssue(name, "ещё идёт");
+      }
+    }
+  } else {
+    const blockingOnHead = onHead.filter(c => !isExcluded(c));
+    const headBlockingNames = new Set(blockingOnHead.map(checkName));
+    for (const check of blockingOnHead) {
+      if (checkPassing(check)) continue;
+      addIssue(checkName(check), checkPending(check) ? "ещё идёт" : "упала");
+    }
+    for (const check of snapshot?.checks ?? []) {
+      if (check.head === head || isExcluded(check)) continue;
+      const name = checkName(check);
+      if (!headBlockingNames.has(name)) addIssue(name, "не запускалась");
+    }
+  }
+  const ghState = formatGitHubMergeState(snapshot, prMergeableState);
+  const structural = snapshot?.mergeable === "CONFLICTING" ||
+    ["DIRTY", "BEHIND", "DRAFT", "HAS_HOOKS"].includes(snapshot?.mergeStateStatus) ||
+    ["dirty", "behind", "draft", "has_hooks"].includes(String(prMergeableState ?? "").toLowerCase());
+  if (issues.length) {
+    return structural && ghState
+      ? `merge state is not clean: ${issues.join(", ")}; состояние GitHub: ${ghState}`
+      : `merge state is not clean: ${issues.join(", ")}`;
+  }
+  return `merge state is not clean: состояние GitHub ${ghState}`;
+}
+
 export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBotFix = null) {
   const s = snapshot;
   requireThat(s.state === "OPEN", "PR is not open");
@@ -505,12 +589,16 @@ export function evaluateShip(snapshot, judgment = null, policy = {}, verifiedBot
       requireThat(!startedByHuman && !humanLastWord && !urgentBot, `unresolved thread ${thread.id}`);
     }
   }
-  requireThat(s.mergeable !== "CONFLICTING" && !["DIRTY", "BEHIND", "DRAFT", "HAS_HOOKS"].includes(s.mergeStateStatus), "merge state is not clean");
+  if (!(s.mergeable !== "CONFLICTING" && !["DIRTY", "BEHIND", "DRAFT", "HAS_HOOKS"].includes(s.mergeStateStatus))) {
+    requireThat(false, mergeStateNotCleanReason(s, policy));
+  }
   if (pendingReason && ["CLEAN", "UNSTABLE", "BLOCKED", "UNKNOWN"].includes(s.mergeStateStatus) &&
     ["MERGEABLE", "UNKNOWN"].includes(s.mergeable)) throw new ShipPending(pendingReason);
   if (s.mergeable === "UNKNOWN" || s.mergeStateStatus === "UNKNOWN") throw new ShipPending("mergeability pending (UNKNOWN)");
-  requireThat(s.mergeable === "MERGEABLE" && (s.mergeStateStatus === "CLEAN" ||
-    (s.mergeStateStatus === "UNSTABLE" && (acceptedFailure || excludedBotFailure))), "merge state is not clean");
+  if (!(s.mergeable === "MERGEABLE" && (s.mergeStateStatus === "CLEAN" ||
+    (s.mergeStateStatus === "UNSTABLE" && (acceptedFailure || excludedBotFailure))))) {
+    requireThat(false, mergeStateNotCleanReason(s, policy));
+  }
   return "all ship conditions satisfied";
 }
 

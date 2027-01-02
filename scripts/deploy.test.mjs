@@ -5222,3 +5222,110 @@ test('MONO-1508: pendingQaRemarks survives retry without remarks file and closes
   assert.equal(f2.savedRun().pendingQaRemarks, undefined);
   assert.equal(f2.savedRun().pendingQaReport, undefined);
 });
+
+test('MONO-1517: deploy merge refusal names failed, pending, or missing required checks, or GitHub merge state', async t => {
+  // 1. Red required check -> names check and «упала».
+  {
+    const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+    f.mutate(s => {
+      s.mergeState = 'BLOCKED';
+      s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Verify' }] } }];
+      s.checks = [{ __typename: 'CheckRun', name: 'Verify', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: H } } }];
+    });
+    await assert.rejects(f.call('merge', { certificate: undefined, pr: 1 }), err => {
+      assert.match(err.message, /merge state is not clean/);
+      assert.match(err.message, /Verify/);
+      assert.match(err.message, /упала/);
+      return true;
+    });
+    assert.equal(f.read().merged, false);
+  }
+
+  // 2. Pending required check -> names check and «ещё идёт».
+  {
+    const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+    f.mutate(s => {
+      s.mergeState = 'BLOCKED';
+      s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'Verify' }] } }];
+      s.checks = [{ __typename: 'CheckRun', name: 'Verify', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: H } } }];
+    });
+    await assert.rejects(f.call('merge', { certificate: undefined, pr: 1 }), err => {
+      assert.match(err.message, /merge state is not clean/);
+      assert.match(err.message, /Verify/);
+      assert.match(err.message, /ещё идёт/);
+      return true;
+    });
+    assert.equal(f.read().merged, false);
+  }
+
+  // 3. Missing required check -> names check and «не запускалась».
+  {
+    const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+    f.mutate(s => {
+      s.mergeState = 'BLOCKED';
+      s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'validate' }, { context: 'required-e2e' }] } }];
+    });
+    await assert.rejects(f.call('merge', { certificate: undefined, pr: 1 }), err => {
+      assert.match(err.message, /merge state is not clean/);
+      assert.match(err.message, /required-e2e/);
+      assert.match(err.message, /не запускалась/);
+      assert.doesNotMatch(err.message, /validate/);
+      return true;
+    });
+    assert.equal(f.read().merged, false);
+  }
+
+  // 4. All required checks green, GitHub still holds PR -> names GitHub state (BLOCKED).
+  {
+    const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+    f.mutate(s => {
+      s.mergeState = 'BLOCKED';
+      s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'validate' }] } }];
+      s.checks.push({ __typename: 'CheckRun', name: 'optional-lint', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: H } } });
+    });
+    await assert.rejects(f.call('merge', { certificate: undefined, pr: 1 }), err => {
+      assert.match(err.message, /merge state is not clean/);
+      assert.match(err.message, /BLOCKED/);
+      assert.doesNotMatch(err.message, /optional-lint/);
+      return true;
+    });
+    assert.equal(f.read().merged, false);
+  }
+
+  // 5. Multiple required checks (red CheckRun + pending StatusContext + missing) and no-rules red check.
+  {
+    const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+    f.mutate(s => {
+      s.mergeState = 'BLOCKED';
+      s.requiredRules = [{
+        type: 'required_status_checks',
+        parameters: { required_status_checks: [{ context: 'Verify' }, { context: 'ci/status' }, { context: 'e2e' }] },
+      }];
+      s.checks = [
+        { __typename: 'CheckRun', name: 'Verify', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: H } } },
+        { __typename: 'StatusContext', context: 'ci/status', state: 'PENDING', createdAt: new Date(T - 1000).toISOString() },
+      ];
+    });
+    await assert.rejects(f.call('merge', { certificate: undefined, pr: 1 }), err => {
+      assert.match(err.message, /merge state is not clean/);
+      assert.match(err.message, /Verify — упала/);
+      assert.match(err.message, /ci\/status — ещё идёт/);
+      assert.match(err.message, /e2e — не запускалась/);
+      return true;
+    });
+    assert.equal(f.read().merged, false);
+  }
+  {
+    const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+    f.mutate(s => {
+      s.mergeState = 'BLOCKED';
+      s.checks = [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'FAILURE', checkSuite: { commit: { oid: H } } }];
+    });
+    await assert.rejects(f.call('merge', { certificate: undefined, pr: 1 }), err => {
+      assert.match(err.message, /merge state is not clean/);
+      assert.match(err.message, /validate — упала/);
+      return true;
+    });
+    assert.equal(f.read().merged, false);
+  }
+});
