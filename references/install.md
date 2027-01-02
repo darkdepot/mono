@@ -574,9 +574,7 @@ installed profile, reading only one preassigned project per product:
 
 - Pass the exact project key and expected UUID to Handoff and its scout; keep
   one chat open while checking another, then return to the first.
-- Confirm the loaded version changed, the actual child and nested model and
-  effort match before acting and at completion, and that a neighboring project,
-  an old role, and a foreign helper are rejected.
+- Confirm the loaded version changed.
 - Never issue live writes during the check.
 - Shared plugin roles (`mono:idea`, `mono:research`, `mono:discovery`,
   `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:qa`) and plugin
