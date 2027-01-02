@@ -115,5 +115,23 @@ test "cli project-config --write orders integer keys like JS and preserves symli
             }
             assert std.sys.Fs.lstat(link)?.kind == std.sys.FileKind.Symlink
         }
+
+        // Symlinked .agents directory + relative file symlink resolves through the real directory (shared/settings.json, not product/settings.json)
+        let prod = tmp.join("product")?
+        let shared = tmp.join("shared")?
+        let shared_agents = tmp.join("shared/.agents")?
+        assert prod.starts_with("${tmp.path()}/") && shared_agents.starts_with("${tmp.path()}/")
+        std.sys.Fs.make_dir_all(prod)?
+        std.sys.Fs.make_dir_all(shared_agents)?
+        let prod_sentinel = std.path.join_in(.Posix, prod, "settings.json")
+        let shared_settings = std.path.join_in(.Posix, shared, "settings.json")
+        std.sys.write_text(prod_sentinel, "KEEP\n")?
+        std.sys.Fs.symlink("../settings.json", std.path.join_in(.Posix, shared_agents, "mono.config.json"))?
+        std.sys.Fs.symlink("../shared/.agents", std.path.join_in(.Posix, prod, ".agents"))?
+        provide { std.sys.Stdio.Capture } {
+            assert dispatch(["project-config", "--repo", prod.clone(), "--project-name", "Shared", "--write"]) == 0u8
+        }
+        assert mono_kit.read_text(prod_sentinel)? == "KEEP\n"
+        assert mono_kit.read_text(shared_settings)?.contains("\"projectName\": \"Shared\"")
     }
 }

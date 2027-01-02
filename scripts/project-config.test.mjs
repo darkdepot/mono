@@ -879,6 +879,52 @@ test('MONO-1547: native mono project-config parity for --write, --print, --show 
   assert.equal(fs.statSync(path.join(symB, 'real-config.json')).mode & 0o777, 0o600);
   assert.deepEqual(fs.readFileSync(path.join(symB, 'real-config.json')), fs.readFileSync(path.join(symN, 'real-config.json')));
 
+  // Symlinked .agents dir (product/.agents -> shared/.agents) + relative file symlink (../settings.json):
+  // writes shared/settings.json and never touches product/settings.json (both existing and dangling target).
+  for (const existingTarget of [true, false]) {
+    const dsN = path.join(scratch, `dirsym-n-${existingTarget ? 'exist' : 'dangling'}`);
+    const dsB = path.join(scratch, `dirsym-b-${existingTarget ? 'exist' : 'dangling'}`);
+    for (const root of [dsN, dsB]) {
+      const prod = path.join(root, 'product');
+      const sharedAgents = path.join(root, 'shared/.agents');
+      fs.mkdirSync(prod, { recursive: true });
+      fs.mkdirSync(sharedAgents, { recursive: true });
+      fs.writeFileSync(path.join(prod, 'settings.json'), 'DO_NOT_TOUCH\n');
+      if (existingTarget) fs.writeFileSync(path.join(root, 'shared/settings.json'), baseCfgText);
+      fs.symlinkSync('../settings.json', path.join(sharedAgents, 'mono.config.json'));
+      fs.symlinkSync('../shared/.agents', path.join(prod, '.agents'));
+    }
+    const nRes = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', path.join(dsN, 'product'), '--project-name', 'Shared', '--write'], { encoding: 'utf8' });
+    const bRes = runNat(['--repo', path.join(dsB, 'product'), '--project-name', 'Shared', '--write']);
+    assert.equal(bRes.status, nRes.status, bRes.stderr);
+    assert.equal(bRes.stdout.replaceAll(dsB, dsN), nRes.stdout);
+    assert.equal(fs.readFileSync(path.join(dsB, 'product/settings.json'), 'utf8'), 'DO_NOT_TOUCH\n');
+    assert.equal(fs.readFileSync(path.join(dsN, 'product/settings.json'), 'utf8'), 'DO_NOT_TOUCH\n');
+    assert.deepEqual(fs.readFileSync(path.join(dsB, 'shared/settings.json')), fs.readFileSync(path.join(dsN, 'shared/settings.json')));
+    assert.equal(fs.lstatSync(path.join(dsB, 'product/.agents')).isSymbolicLink(), true);
+    assert.equal(fs.lstatSync(path.join(dsB, 'shared/.agents/mono.config.json')).isSymbolicLink(), true);
+  }
+
+  // Hard link: --write updates the shared inode in place (both links keep same inode and new content)
+  const hlN = path.join(scratch, 'hardlink-n');
+  const hlB = path.join(scratch, 'hardlink-b');
+  for (const r of [hlN, hlB]) {
+    fs.mkdirSync(path.join(r, '.agents'), { recursive: true });
+    const cfg = path.join(r, '.agents/mono.config.json');
+    fs.writeFileSync(cfg, baseCfgText);
+    fs.chmodSync(cfg, 0o600);
+    fs.linkSync(cfg, path.join(r, 'hard-peer.json'));
+  }
+  const hlInoBefore = fs.statSync(path.join(hlB, '.agents/mono.config.json')).ino;
+  const nHl = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', hlN, '--write'], { encoding: 'utf8' });
+  const bHl = runNat(['--repo', hlB, '--write']);
+  assert.equal(bHl.status, nHl.status, bHl.stderr);
+  assert.equal(bHl.stdout.replaceAll(hlB, hlN), nHl.stdout);
+  assert.equal(fs.statSync(path.join(hlB, '.agents/mono.config.json')).ino, hlInoBefore);
+  assert.equal(fs.statSync(path.join(hlB, 'hard-peer.json')).ino, hlInoBefore);
+  assert.equal(fs.statSync(path.join(hlB, 'hard-peer.json')).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readFileSync(path.join(hlB, 'hard-peer.json')), fs.readFileSync(path.join(hlN, 'hard-peer.json')));
+
   // Read-only (0444) file and symlink to 0444 target fail with exit 1 (skip when running as root)
   if (typeof process.getuid === 'function' && process.getuid() !== 0) {
     for (const kind of ['regular', 'symlink']) {
