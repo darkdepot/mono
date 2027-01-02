@@ -48,7 +48,7 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Доказательства на выходе из реализации
 
-Любой выход из реализации включает `criteria` по пунктам «Готово, когда:» из задачи Linear, `summary` (2–3 строки про продукт), `not_built`, `not_verified` и статус проверки. Для каждого пункта указывай: `done` (boolean), `outcome` (`confirmed`|`unverified`|`broken`), `proof`, `result`, `head` (40 hex) и при необходимости `worktree_fingerprint` (64 hex от `node <pack-root>/scripts/worktree-fingerprint.mjs --worktree <worktree>`). Для `confirmed` обязательны `done: true` и `item.head === report.head`.
+Любой выход из реализации включает `criteria` по пунктам «Готово, когда:» из задачи Linear, `summary` (2–3 строки про продукт), `not_built`, `not_verified` и статус проверки. Для каждого пункта указывай: `done` (boolean), `outcome` (`confirmed`|`unverified`|`broken`), `proof`, `result`, `head` (40 hex). Для `confirmed` обязательны `done: true` и `item.head === report.head`.
 
 - `not_built: [{what, reason}]`.
 - `not_verified: [{what, why, risk}]`: для каждого `unverified` поле `what` дословно равно `criterion`. Реализовано без проверки: `done: true`, не закончено: `done: false`; `broken` никогда не `unverified`. Экран без браузера: «экран в браузере не проверен»; при `screenCheck` в `why` пиши «сверка экранов на хосте» (подтверждается только отчётом хоста на том же `head`).

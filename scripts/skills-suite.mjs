@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { MissingGitError, requireWorkingGit } from './os-tools.mjs';
 import { designProductDirectory } from './design-artifacts.mjs';
-import { loadCatalog, catalogFile } from './skills-catalog.mjs';
+import { loadCatalog, catalogFile, sha256 } from './skills-catalog.mjs';
 import { scenarioExpectation } from './skills-select.mjs';
 import { checkEndings } from './skills-trace.mjs';
 import { runScenario } from './skills-run.mjs';
@@ -15,7 +15,6 @@ import { anchored } from './skills-owner.mjs';
 import { MissingEvidence } from './skills-boundary.mjs';
 import { permittedStages, stageDriverTool } from './skills-stage-driver.mjs';
 import { nativeRecords, resultFor } from './skills-record-data.mjs';
-import { rubricDigest } from './skills-rubric.mjs';
 import { MONOTEST_WORKSPACE_PROOFS, isPinnedMonoTestWorkspaceProof } from './linear-tools.mjs';
 import { isMonoHomeName } from './mono-home.mjs';
 import { configFile } from './settings.mjs';
@@ -90,6 +89,7 @@ function testDesignHome({designMemoryFile: file, cwd}) {
 }
 
 // latin1 keeps every byte apart: a damaged video must not read as the same text.
+const rubricDigest=input=>sha256(JSON.stringify(input));
 const fileDigest=file=>rubricDigest(fs.readFileSync(file,'latin1'));
 
 function traceStageStarts(host, trace, { stageStartLine = 0, endLine, projectId } = {}) {

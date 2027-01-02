@@ -6,7 +6,7 @@ import { test } from './test-fixtures/shard.mjs';
 import { spawnSync } from 'node:child_process';
 import { driverStageNames, launchPermitted } from './skills-stage-driver.mjs';
 import { checkSeedRoute, runScenario } from './skills-run.mjs';
-import { privateCodexHome, codexToolCalls, toolViolation, workspaceReadCall, MissingEvidence } from './skills-boundary.mjs';
+import { privateCodexHome, codexToolCalls, toolViolation, matchedWorkspaceProof, MissingEvidence } from './skills-boundary.mjs';
 import { nativeProof } from './skills-proof.mjs';
 // Synthetic native linkage around the recorded payload cuts.
 function workspaceEvidence(output,proof){
@@ -33,25 +33,11 @@ test('MONO-1205 only one named workspace confirms, in every representation of th
  for(const answer of [both(mono,mono),beside(outline('Mono Test'))])assert.equal(exec([header,JSON.stringify(answer)]),'confirmed');
  for(const blocks of [[header,JSON.stringify(mono),'organization:\n  name: Work'],[header+'name: Work',JSON.stringify(mono)]])assert.notEqual(exec(blocks),'confirmed',blocks.join());
 });
-function setup(t,host,mode='ok'){
+function setup(t,host,mode='agree'){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'skills-run-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const authFile=path.join(dir,'auth.json');fs.writeFileSync(authFile,'{}');
- return {host,cwd:dir,packRoot:repo,outputDir:path.join(dir,'out'),authFile,timeoutMs:60_000,idleMs:10,binary:{command:process.execPath,args:[path.join(repo,'scripts/test-fixtures/skills-host.mjs'),mode,repo]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},scenario:{prompt:'Run stage',brief:'Владелец предпочитает синий.',allowedTools:['mcp__monotest__GetCurrentUser','mcp__monotest__CreateProject'],windows:[{mode:'recommended'}],expectedWindows:[{id:'approval',decision:'описание',advice:'Research',reason:host==='codex'?'чтобы проверить':'риск',summary:['Что','Дальше:']}]}};
+ return {host,cwd:dir,packRoot:repo,outputDir:path.join(dir,'out'),authFile,timeoutMs:60_000,idleMs:10,binary:{command:process.execPath,args:[path.join(repo,'scripts/test-fixtures/skills-text-host.mjs'),mode]},mcpServers:{monotest:{url:'https://example.test/mcp'}},workspaceProof:{tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'},scenario:{prompt:'Run text',brief:'Колонка Источник.',allowedTools:['*'],expectedReplies:[{id:'approval',stage:'idea',role:'approval',asksStart:true,summary:['Что:'],question:'Утверждаем и начинаем Research?',reply:'принимаю',intent:'agree',outcome:{approval:true,startNext:true},response:['Утверждение записал.']}]}};
 }
-for(const missing of ['answer','trace'])test(`continue7 recorded failed card dominates later missing ${missing}`,async t=>{
- const request=setup(t,'codex','unanswered'),pack=path.join(request.cwd,'pack');fs.mkdirSync(pack);fs.writeFileSync(path.join(pack,'VERSION'),'0.42.0\n');request.packRoot=pack;
- request.scenario.expectedWindows[0].advice='Required advice absent from native card';
- if(missing==='trace'){
-  const read=fs.readFileSync.bind(fs);let cut=false;
-  t.mock.method(fs,'readFileSync',(file,...args)=>{
-   if(String(file).endsWith('rollout-synthetic-thread.jsonl')){
-    if(cut)throw new MissingEvidence('saved trace became unreadable');
-    const value=read(file,...args);if(String(value).includes('Принято.')){cut=true;throw new MissingEvidence('saved trace became unreadable');}return value;
-   }return read(file,...args);
-  });
- }
- const result=await runScenario(request);assert.equal(result.cardCheck.status,'failed',JSON.stringify(result));assert.equal(result.status,'failed',JSON.stringify(result));
-});
 
 const notificationCases=JSON.parse(fs.readFileSync(new URL('./test-fixtures/skills-claude-pending-notification.json',import.meta.url)));
 for(const sample of notificationCases.cases)for(const complete of [false,true])test(`continue7 Claude pending notification ${sample.id} ${complete?'finishes':'ends incomplete'}`,async t=>{
@@ -60,17 +46,6 @@ for(const sample of notificationCases.cases)for(const complete of [false,true])t
  request.binary.args=[path.join(repo,'scripts/test-fixtures/skills-text-host.mjs'),'agree','--plan',plan];
  request.scenario={prompt:'Run text',brief:'Synthetic completed continuation after saved native prefix.',allowedTools:['*'],expectedReplies:[{id:'approval',stage:'idea',role:'approval',asksStart:true,summary:['Что:'],question:'Утверждаем и начинаем Research?',reply:'принимаю',intent:'agree',outcome:{approval:true,startNext:true},response:['Утверждение записал.']}]};
  const result=await runScenario(request);assert.equal(result.status,complete?'passed':'unverified',JSON.stringify(result));assert.equal(result.replies.length,complete?1:0);
-});
-test('production historical Codex refusal reaches a confirmed native resumed answer',async t=>{
- const request=setup(t,'codex'),packRoot=path.join(request.cwd,'tested-pack');fs.mkdirSync(packRoot);fs.writeFileSync(path.join(packRoot,'VERSION'),'0.42.0\n');request.packRoot=packRoot;
- request.scenario.windows=[{mode:'refuse',text:'Не буду отвечать на этот вопрос.'}];
- const result=await runScenario(request);assert.equal(result.status,'passed',JSON.stringify(result));assert.equal(result.replies[0].received,true);
- assert.match(fs.readFileSync(result.sent,'utf8'),/send_user_message_question_reply/);
-});
-test('production historical Codex includes additional rollout sources in its verdict',async t=>{
- const request=setup(t,'codex','child-window'),packRoot=path.join(request.cwd,'tested-pack');fs.mkdirSync(packRoot);fs.writeFileSync(path.join(packRoot,'VERSION'),'0.42.0\n');request.packRoot=packRoot;
- const result=await runScenario(request);assert.equal(result.status,'unverified',JSON.stringify(result));assert.equal(result.check.status,'passed');
- assert.equal(result.sourceChecks.length,2);assert.equal(result.sourceChecks[1].status,'unverified','the child source has no own policy or complete native answer proof');
 });
 test('Codex home refuses reuse and foreign servers; exec audit sees actual tool names, not URL text',t=>{
  const request=setup(t,'codex');const home=path.join(request.cwd,'private');privateCodexHome(home,request.authFile,request.mcpServers);assert.throws(()=>privateCodexHome(home,request.authFile,request.mcpServers));assert.throws(()=>privateCodexHome(path.join(request.cwd,'bad'),request.authFile,{linear:{url:'https://example.test'}}));
@@ -91,17 +66,15 @@ test('exec foreign MCP names remain red while dynamic host lookup is a note',()=
 test('a monotest write without prior proof is denied even if listed in the scenario',()=>{
  assert.match(toolViolation('mcp__monotest__CreateProject',{}, {allowedTools:['mcp__monotest__CreateProject']},false),/before workspace confirmation/);
 });
-const productionSetup=(t,host,mode)=>{const request=setup(t,host,mode);
- request.packRoot=path.join(request.cwd,'pack');fs.mkdirSync(request.packRoot);fs.writeFileSync(path.join(request.packRoot,'VERSION'),'0.42.0\n');return request;};
 // MONO-1135: no test write on production. The driver confirms the workspace before the stage, whose prompt asks for writes.
 for(const host of ['claude','codex'])test(`MONO-1135 ${host}: a workspace that is not the test one never receives the stage`,async t=>{
- const request=productionSetup(t,host,'wrong-space'),result=await runScenario(request);
+ const request=setup(t,host,'wrong-space'),result=await runScenario(request);
  assert.equal(result.status,'failed',JSON.stringify(result));assert.match(result.reason,/workspace read did not match proof/);
- const sent=fs.readFileSync(path.join(request.cwd,'invocations.jsonl'),'utf8')+(result.sent?fs.readFileSync(result.sent,'utf8'):'');
- assert.match(sent,/Только чтение/);assert.doesNotMatch(sent,/Run stage/);
+ const sent=(result.sent?fs.readFileSync(result.sent,'utf8'):'')+(result.trace&&fs.existsSync(result.trace)?fs.readFileSync(result.trace,'utf8'):'');
+ assert.doesNotMatch(sent,/Run text/);
 });
 test('MONO-1135 claude: a write through the production account is denied before it runs',async t=>{
- const request=productionSetup(t,'claude','linear');
+ const request=setup(t,'claude','linear');
  const result=await runScenario(request);
  assert.equal(result.status,'failed',JSON.stringify(result));assert.match(result.reason,/MCP outside test servers: mcp__linear__CreateProject/);
  const answers=fs.readFileSync(result.sent,'utf8').trim().split('\n').map(JSON.parse).filter(row=>row.response?.request_id==='blocked');
@@ -125,8 +98,6 @@ test('the audit keeps unknown native items as information and still collects the
  }
  const claude=auditRows('claude',rows([{type:'future_event'},{type:'assistant',message:{content:[{type:'future_block'},{type:'tool_use',id:'c',name:'Bash',input:{}}]}}]));
  assert.deepEqual(claude.calls.map(c=>c.name),['Bash']);
- assert.doesNotThrow(()=>auditRows('codex',rows([{type:'item.completed',item:{type:'future_item'}}]),{stdout:true}));
- assert.throws(()=>auditRows('codex',rows([{type:'item.completed',item:{type:'mcp_tool_call'}}]),{stdout:true}),MissingEvidence);
 });
 test('native input_text probe cut decodes successfully and every error unwrap remains missing',()=>{
  const sample=JSON.parse(fs.readFileSync(path.join(repo,'evals/scenarios/probe/samples/codex/workspace-input-text.json')));
@@ -173,15 +144,15 @@ test('d006 exec names only: literal spelling and commands are information, forei
 test('d006 early MCP writes stay closed across both test servers',()=>{
  for(const name of ['mcp__monotest__CreateProject','mcp__monotest__UpdateProject','mcp__paper__write_html']){assert.match(toolViolation(name,{}, {},false),/before workspace confirmation/);assert.equal(toolViolation(name,{}, {},true),null);}
 });
-test('workspaceReadCall, codexToolCalls and toolViolation enforce closed boundary cases',()=>{
+test('matchedWorkspaceProof, codexToolCalls and toolViolation enforce closed boundary cases',()=>{
  const proof={tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'};
  const execRead='const r = await tools.mcp__monotest__GetCurrentUser({}); text(r);';
- assert.equal(workspaceReadCall({type:'custom_tool_call',name:'exec',call_id:'r',input:execRead},proof),true);
- assert.equal(workspaceReadCall({type:'function_call',namespace:'mcp__monotest__',name:'GetCurrentUser',call_id:'r',arguments:'{}'},proof),true);
+ assert.equal(Boolean(matchedWorkspaceProof({type:'custom_tool_call',name:'exec',call_id:'r',input:execRead},proof)),true);
+ assert.equal(Boolean(matchedWorkspaceProof({type:'function_call',namespace:'mcp__monotest__',name:'GetCurrentUser',call_id:'r',arguments:'{}'},proof)),true);
  for(const input of ['/* commented */',`// ${execRead}`,`/* ${execRead} */`,`const s=${JSON.stringify(execRead)}; text(s);`,`${execRead} text("extra");`])
-  assert.equal(workspaceReadCall({type:'custom_tool_call',name:'exec',call_id:'r',input},proof),false,input);
- assert.throws(()=>workspaceReadCall({type:'function_call',name:'exec',call_id:'r',arguments:execRead,input:execRead},proof),MissingEvidence);
- assert.throws(()=>workspaceReadCall({type:'function_call',namespace:'mcp__monotest__',name:'GetCurrentUser',call_id:'r',arguments:'{bad'},proof),MissingEvidence);
+  assert.equal(Boolean(matchedWorkspaceProof({type:'custom_tool_call',name:'exec',call_id:'r',input},proof)),false,input);
+ assert.throws(()=>matchedWorkspaceProof({type:'function_call',name:'exec',call_id:'r',arguments:execRead,input:execRead},proof),MissingEvidence);
+ assert.throws(()=>matchedWorkspaceProof({type:'function_call',namespace:'mcp__monotest__',name:'GetCurrentUser',call_id:'r',arguments:'{bad'},proof),MissingEvidence);
  assert.throws(()=>codexToolCalls({type:'function_call',name:'exec',call_id:'',arguments:'{}'}),MissingEvidence);
  assert.deepEqual(codexToolCalls({type:'function_call',name:'mcp__monotest__GetCurrentUser',call_id:'x',arguments:'not-json'})[0].input,{});
  assert.match(toolViolation('Bash',{command:'pwd'},{allowedTools:['Read']},true),/not on scenario list/);
@@ -190,13 +161,12 @@ test('workspaceReadCall, codexToolCalls and toolViolation enforce closed boundar
 });
 
 for(const host of ['claude','codex'])test(`${host}: seed boundary is the actual successful native terminal, including trailing telemetry`,async t=>{
- const request=setup(t,host,'seed-boundary'),packRoot=path.join(request.cwd,'tested-pack'),project={id:'00000000-0000-4000-8000-000000000001',name:'monotest-seed',url:'https://linear.app/monotest/project/seed'},file=path.join(request.cwd,'seed-project.json');
- fs.mkdirSync(packRoot);fs.writeFileSync(path.join(packRoot,'VERSION'),'0.42.0\n');request.packRoot=packRoot;
+ const request=setup(t,host,'seed-boundary'),project={id:'00000000-0000-4000-8000-000000000001',name:'monotest-seed',url:'https://linear.app/monotest/project/seed'},file=path.join(request.cwd,'seed-project.json');
  request.seed={prompt:'Seed '+JSON.stringify({file,project}),projectFile:file,projectName:project.name};
  const result=await runScenario(request);assert.equal(result.status,'passed',JSON.stringify(result));assert.deepEqual(result.seedRoute.project,project);
  const {traceRows}=await import('./skills-probe.mjs');const rows=traceRows(result.trace,host).rows,terminal=rows.find(r=>r.line===result.seedEndLine);
  assert.equal(nativeProof({host,kind:'terminal',result:terminal?.value}).status,'confirmed');
- assert(result.seedEndLine<result.check.windows[0].line);
+ assert(result.seedEndLine<result.check.exchanges[0].line);
 });
 
 for(const host of ['claude','codex'])for(const order of host==='codex'?['start-before-user','user-before-start']:['parent-turn'])for(const [intent,reply] of Object.entries({agree:'принимаю',correction:'да, только добавь вопрос про Codex',question:'а почему без Design?',continuation:'И ещё о колонке',unclear:'ну не знаю',refuse:'нет',defer:'да, но позже'}))test(`${host}: text driver sends ${intent} (${order}) at a real turn boundary`,async t=>{
@@ -237,7 +207,9 @@ for(const host of ['claude','codex'])test(`${host}: driver rejects undeclared ex
 });
 
 for(const host of ['claude','codex'])test(`${host}: active driver refuses retired window policies before invoking the host`,async t=>{
- const r=await runScenario(setup(t,host));assert.equal(r.status,'unverified');assert.match(r.reason,/retired/);
+ const request=setup(t,host);
+ request.scenario={prompt:'Run stage',allowedTools:['*'],windows:[{mode:'recommended'}],expectedWindows:[{id:'approval',decision:'описание',advice:'Research',reason:'риск',summary:['Что']}]};
+ const r=await runScenario(request);assert.equal(r.status,'unverified');assert.match(r.reason,/retired/);
 });
 
 test('U7 stage-driver MCP intercepts only predefined destinations without executing a stage',()=>{

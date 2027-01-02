@@ -22,7 +22,6 @@ import {
   withWorkingGitPath,
 } from "./os-tools.mjs";
 import { buildUpdateEnv } from "./pack-update.mjs";
-import { worktreeFingerprint } from "./worktree-fingerprint.mjs";
 import {
   processTable,
   readProcessAttemptReference,
@@ -849,42 +848,6 @@ esac
   assert.doesNotMatch(logText, /FAIL:|xcrun:/i);
 });
 
-test("worktreeFingerprint keeps relative-PATH git working across toplevel and nested repos", (t) => {
-  const realGit = findRealGitBinary(process.env);
-  if (!realGit) return t.skip("no working git on host");
-
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-fp-relpath-")));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const repo = path.join(tmp, "repo");
-  const sub = path.join(repo, "sub");
-  const relBin = path.join(sub, "rel-bin");
-  const nested = path.join(repo, "nested");
-  for (const d of [repo, sub, relBin, nested]) fs.mkdirSync(d, { recursive: true });
-  fs.symlinkSync(realGit, path.join(relBin, "git"));
-
-  const gitEnv = {
-    HOME: tmp,
-    PATH: `${path.dirname(realGit)}:/usr/bin:/bin`,
-    GIT_AUTHOR_NAME: "Test",
-    GIT_AUTHOR_EMAIL: "test@example.invalid",
-    GIT_COMMITTER_NAME: "Test",
-    GIT_COMMITTER_EMAIL: "test@example.invalid",
-  };
-  const runGit = (cwd, ...args) => execFileSync(realGit, args, { cwd, env: gitEnv, encoding: "utf8" });
-  runGit(repo, "init", "-q");
-  fs.writeFileSync(path.join(repo, "a.txt"), "hello\n");
-  runGit(repo, "add", "a.txt");
-  runGit(repo, "commit", "-qm", "init");
-  runGit(nested, "init", "-q");
-  fs.writeFileSync(path.join(nested, "n.txt"), "nested\n");
-  runGit(nested, "add", "n.txt");
-  runGit(nested, "commit", "-qm", "nested");
-
-  // Only ./rel-bin (inside `sub`, NOT in toplevel `repo` and NOT in process.cwd()) has git.
-  const fp = withEnv({ PATH: "./rel-bin:/bin", DEVELOPER_DIR: "/nonexistent" }, () => worktreeFingerprint(sub));
-  assert.match(fp, /^[a-f0-9]{64}$/);
-});
-
 test("parseDarwinCommandsOutput and parseDarwinArgvOutput reject malformed or truncated frames", () => {
   assert.throws(() => parseDarwinCommandsOutput(Buffer.from("123\0/bin/sh\0"), [123]), /incomplete/);
   assert.throws(() => parseDarwinCommandsOutput(Buffer.from("999\0/bin/sh\0OK\0"), [123]), /unexpected/);
@@ -1031,7 +994,7 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
   assert.equal(pub2.status, 0, pub2.stderr);
   assert.equal(JSON.parse(pub2.stdout).current.version, "1.1.0");
 
-  // 3. Ordinary commands (project-config, settings-show, worktree-fingerprint) under DEVELOPER_DIR=/nonexistent.
+  // 3. Ordinary commands (project-config, settings-show) under DEVELOPER_DIR=/nonexistent.
   const projCfg = spawnSync(process.execPath, [
     path.join(REPO_ROOT, "scripts/project-config.mjs"), "--repo", product, "--project-name", "Demo", "--write",
   ], { env: envWithGit, encoding: "utf8" });
@@ -1041,12 +1004,6 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
     path.join(REPO_ROOT, "scripts/settings-show.mjs"), "--repo", product,
   ], { env: envWithGit, encoding: "utf8" });
   assert.equal(settingsShow.status, 0, settingsShow.stderr);
-
-  const fp = spawnSync(process.execPath, [
-    path.join(REPO_ROOT, "scripts/worktree-fingerprint.mjs"), "--worktree", repo,
-  ], { env: envShimFirst, encoding: "utf8" });
-  assert.equal(fp.status, 0, fp.stderr);
-  assert.match(fp.stdout.trim(), /^[a-f0-9]{64}$/);
 
   // 4. On macOS without working git (only isolated node dir + unbacked /usr/bin shim):
   // commands fail with ONE clear line, no stack trace, no xcrun:, and no leaked mono-pack-repo-* dir.
@@ -1078,16 +1035,6 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
       [],
       "pack-install.mjs must remove mono-pack-repo-* when git is missing",
     );
-
-    // worktree-fingerprint.mjs prints ONE clear line without stack trace.
-    const fpNoGit = spawnSync(process.execPath, [
-      path.join(REPO_ROOT, "scripts/worktree-fingerprint.mjs"), "--worktree", repo,
-    ], { env: envNoGit, encoding: "utf8" });
-    assert.notEqual(fpNoGit.status, 0);
-    const fpLines = fpNoGit.stderr.trim().split(/\r?\n/).filter(Boolean);
-    assert.equal(fpLines.length, 1, `expected single-line error, got:\n${fpNoGit.stderr}`);
-    assert.equal(fpLines[0], `worktree-fingerprint: ${MISSING_GIT_MESSAGE}`);
-    assert.doesNotMatch(fpNoGit.stderr, /xcrun:/i);
 
     // verify.mjs --report prints ONE clear line without stack trace.
     const verifyNoGit = spawnSync(process.execPath, [

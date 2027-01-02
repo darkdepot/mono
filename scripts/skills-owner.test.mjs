@@ -1,19 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { test } from './test-fixtures/shard.mjs';
-import { correctedVersion, windowReply } from './skills-owner.mjs';
-import { nativeProof } from './skills-proof.mjs';
-test('historical Codex refusal uses the native call and every question identity',()=>{
- const input={questions:[{title:'Первый вопрос?',options:['Да','Нет']},{title:'Второй вопрос?',options:['Да','Нет']}]},callId='refusal-window',policy={mode:'refuse',text:'Не утверждаю'};
- const prompt=windowReply('codex',input,policy,callId),call={type:'response_item',payload:{type:'function_call',name:'request_user_input_async',call_id:callId,arguments:JSON.stringify(input)}},result={type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:prompt}]}};
- assert.equal(nativeProof({host:'codex',kind:'answer',call,result,callId,prompt}).status,'confirmed');
- const replies=JSON.parse(prompt.replace(/^<send_user_message_question_reply>\n/,'').replace(/\n<\/send_user_message_question_reply>\n$/,''));
- assert.deepEqual(replies,input.questions.map((q,i)=>({questionItemId:JSON.stringify(['request_user_input_async',callId,i]),question:q.title,answer:policy.text})));
- assert.equal(nativeProof({host:'codex',kind:'answer',call,result,callId:'different-window',prompt}).status,'unverified');
-});
-for(const after of ['$&','$$','$`',"$'"])test(`named correction preserves literal replacement token ${after}`,()=>{
- assert.equal(correctedVersion('left old right',{correction:{before:'old',after}}),'left '+after+' right');
-});
 
 test('text owner sends the scenario reply verbatim and never infers its outcome',async()=>{
  const {textReply,validateReplies}=await import('./skills-owner.mjs');
@@ -38,14 +25,12 @@ test('text record framing must be literal strings declared by the scenario',asyn
  validateReplies([{...reply,framing:{before:'Итог:\n',after:'\nМой совет.\nУтверждаем?'}}]);
 });
 
-test('U7 anchor policy accepts alternate wording but retains structural reply and correction checks',async()=>{
- const {validateReplies,textReply,checkStageResponse,correctedVersion}=await import('./skills-owner.mjs');
+test('U7 anchor policy accepts alternate wording but retains structural reply checks',async()=>{
+ const {validateReplies,textReply,checkStageResponse}=await import('./skills-owner.mjs');
  const r={id:'prd',stage:'discovery',role:'approval',summary:['Источник'],question:{anchors:['PRD'],forbidden:['Design']},reply:'принимаю',intent:'correction',asksStart:false,outcome:{approval:true,startNext:false},response:{anchors:['запис','экспорт'],forbidden:['Design'],question:false},correction:{before:'Без фильтра.',anchors:['экспорт','не входит'],descriptionAnchors:['экспорт']},presentation:'document',driverStart:null};
  validateReplies([r]);
  assert.equal(textReply({expectedReplies:[r]},'Колонка Источник; советую это PRD.\nПринимаем PRD в таком виде?',0),'принимаю');
  checkStageResponse(r,'Экспорт: экспорт не входит. Утверждение записал.');
- assert.equal(correctedVersion('А. Без фильтра. Б.',r,'А. Фильтр и экспорт не входит. Б.'),'А. Фильтр и экспорт не входит. Б.');
- assert.throws(()=>correctedVersion('А. Без фильтра. Б.',r,'Лишнее. Фильтр и экспорт не входит. Б.'),/outside|passage/);
  assert.throws(()=>checkStageResponse(r,'Записал; экспорт исключён. Начинаем Design?'),/forbidden|question/);
  assert.throws(()=>textReply({expectedReplies:[r]},'Источник\nНачинаем Design?',0),/question/);
  assert.throws(()=>validateReplies([{...r,by:'orchestrator',reason:'так',reply:'принимаю, так',driverStart:'design',outcome:{approval:true,startNext:true}}]),/authority|delegated/);
