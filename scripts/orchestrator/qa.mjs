@@ -19,7 +19,13 @@ import { prepareDirectDesignSnapshot } from './design-snapshot.mjs';
 
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;
 const SHA40_RE = /^[a-f0-9]{40}$/u;
-const LINEAR_COMMENT_RE = /^https:\/\/linear\.app\/[^/\s]+\/issue\/([^/#\s]+)(?:\/[^/#\s]+)?#comment-[\w-]+$/u;
+const LINEAR_COMMENT_RE = /^https:\/\/linear\.app\/([^/\s]+)\/issue\/([^/#\s]+)(?:\/[^/#\s]+)?#comment-[\w-]+$/u;
+function parseLinearComment(report) {
+  const match = LINEAR_COMMENT_RE.exec(report ?? '');
+  if (!match) return null;
+  try { if (new URL(report).href !== report) return null; } catch { return null; }
+  return { workspace: match[1], issue: match[2] };
+}
 const SCREEN_OUTCOMES = ['passed', 'mismatches'];
 const SCREEN_ITEM_OUTCOMES = ['passed', 'holds', 'blocked', 'remark', 'transient', 'stand-gap'];
 const SCREEN_FINAL = ['passed', 'holds', 'blocked', 'remark', 'stand-gap'];
@@ -83,8 +89,8 @@ export function recordDirectLiveRun({ root, issue, head, outcome, report, reason
   if (!SHA40_RE.test(head ?? '')) throw new Error('live-run: head must be a full commit SHA');
   if (!['passed', 'failed'].includes(outcome)) throw new Error('live-run: outcome must be passed or failed');
   const dir = ensureDirectDir(root, issue, 'live-run');
-  const reportIssue = LINEAR_COMMENT_RE.exec(report ?? '')?.[1];
-  if (!reportIssue || reportIssue.toUpperCase() !== issue.toUpperCase())
+  const parsedReport = parseLinearComment(report);
+  if (!parsedReport || parsedReport.issue.toUpperCase() !== issue.toUpperCase())
     throw new Error('live-run: report must link to the Linear issue comment for this task');
   if ((outcome === 'failed' || replace) && !nonEmpty(reason))
     throw new Error('live-run: --reason required for failed or --replace');
@@ -94,6 +100,9 @@ export function recordDirectLiveRun({ root, issue, head, outcome, report, reason
     if (Boolean(prior) !== Boolean(replace)) throw new Error(prior
       ? 'live-run: result already recorded; use --replace with a reason'
       : 'live-run: no result on this head to replace');
+    const priorWorkspace = parseLinearComment(prior?.report)?.workspace;
+    if (priorWorkspace && parsedReport.workspace !== priorWorkspace)
+      throw new Error('live-run: report must stay in the same Linear workspace as the recorded run');
     const { history = [], ...previous } = prior ?? {};
     atomicJson(file, {
       head, issue, outcome, report, reason: reason?.trim() ?? null, recordedAt: new Date().toISOString(),

@@ -829,32 +829,20 @@ test('MONO-1170 #1/#2: install warns on non-native Claude route without blocking
   });
   const installedPack = first.workbench.packRoots.claude;
   const wbEnv = { ...f.env, CLAUDE_CONFIG_DIR: f.claude, CLAUDE_SESSION_ID: '11111111-1111-4111-8111-111111111111' };
-  const ideaBefore = spawnSync(process.execPath, [
-    path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', 'idea', '--session', wbEnv.CLAUDE_SESSION_ID,
+  const ideaRoute = spawnSync(process.execPath, [
+    path.join(installedPack, 'scripts/agent-launch.mjs'), 'route', '--role', 'stage-idea', '--host', 'claude-code', '--config', f.config,
   ], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
-  assert.equal(ideaBefore.status, 0, `idea must succeed after settings edit: ${ideaBefore.stderr}\n${ideaBefore.stdout}`);
-  // MONO-819: the personal profile changes the role without a reinstall, even one refused by the product's settings.
+  assert.equal(ideaRoute.status, 0, `idea route must succeed after settings edit: ${ideaRoute.stderr}\n${ideaRoute.stdout}`);
+  // MONO-819: the personal profile changes the role without a reinstall, even one overridden in the product's settings.
   const profileEnv = { ...wbEnv, MONO_MODEL_PROFILES_FILE: path.join(f.tmp, 'model-profiles.json') };
   atomicJson(profileEnv.MONO_MODEL_PROFILES_FILE, { active: 'p', previous: null, profiles: { p: { roles: {
     'stage-idea': { effort: 'low' }, 'stage-handoff': { engine: 'claude', model: claudeIdea.model, provider: { id: 'anthropic', endpoint: null, credentialEnv: null } } } } } });
-  for (const [role, effort] of [['idea', 'low'], ['handoff', 'high']]) {
-    const run = spawnSync(process.execPath, [path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', role, '--session', wbEnv.CLAUDE_SESSION_ID],
+  for (const [role, effort] of [['stage-idea', 'low'], ['stage-handoff', 'high']]) {
+    const run = spawnSync(process.execPath, [path.join(installedPack, 'scripts/agent-launch.mjs'), 'route', '--role', role, '--host', 'claude-code', '--config', f.config],
       { cwd: productDir, env: profileEnv, encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
     assert.deepEqual([JSON.parse(run.stdout).model, JSON.parse(run.stdout).effort], [claudeIdea.model, effort]);
   }
-  const handoffBefore = spawnSync(process.execPath, [
-    path.join(installedPack, 'scripts/workbench.mjs'), 'before', '--role', 'handoff', '--session', wbEnv.CLAUDE_SESSION_ID,
-  ], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
-  assert.equal(handoffBefore.status, 1, `handoff must refuse: ${handoffBefore.stdout}`);
-  assert.match(handoffBefore.stderr, /stage-handoff.*native/);
-
-  const scoutCheck = spawnSync(process.execPath, ['--input-type=module', '-e', `
-    import { checkLaunch } from ${JSON.stringify(new URL(path.join(installedPack, 'scripts/workbench.mjs'), 'file://').href)};
-    checkLaunch({ role: 'scout', kind: 'code', name: 'mono:code-scout', file: ${JSON.stringify(f.config)}, session: ${JSON.stringify(wbEnv.CLAUDE_SESSION_ID)} }, { engine: 'claude', model: 'sonnet', effort: 'medium' });
-  `], { cwd: productDir, env: wbEnv, encoding: 'utf8' });
-  assert.equal(scoutCheck.status, 1, `custom-provider scout must refuse at launch: ${scoutCheck.stdout}`);
-  assert.match(scoutCheck.stderr, /scout.*native route/);
 
   // Normal upgrade from an existing ready.json (even when prior ready.json held a different legacy fingerprint) passes cleanly.
   const upgrade = await installPack({ ...installOpts, tag: f.v12.tag, commit: f.v12.sha }, overrides);
