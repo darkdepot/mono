@@ -52,7 +52,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 Для отката в Claude Code и отдельного шага Antigravity см.
 [инструкцию](references/install.md#plugin-updates).
 
-## В следующем выпуске
+## Обновление до 0.114.0
 
 - **Antigravity подключается по желанию:** `scripts/host-entry.mjs install` и `verify` без флагов больше не создают каталоги `~/.gemini` и не считают отсутствие Antigravity ошибкой. Точка входа Antigravity ставится и проверяется только при `--agy`, `--host agy` или если уже установлена; `--no-agy` продолжает действовать и побеждает. Установка и обновление через `pack-install.mjs --antigravity` работают как раньше.
 - **Greptile больше не ожидается по умолчанию:** в `scripts/settings-defaults.json` список `reviewBots.ship` теперь пуст (список узнаваемых ботов `reviewBots.recognized` не менялся — замечания бота, который всё же пришёл в PR, обрабатываются как раньше), а `settings-check.mjs` предлагает настроить Greptile только при наличии `.greptile/`, `greptile.json` или обязательной проверки Greptile в правилах ветки. Продукты с `orchestration.ship.greptile.mode` (`"own"` или `"on-demand"`) продолжают ждать `"Greptile Review"` без правок.
