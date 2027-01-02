@@ -50,9 +50,6 @@ const shellWord = value => /^[A-Za-z0-9_./:=,@+-]+$/.test(value) ? value : `'${S
 export function packVersion(root = OWN_ROOT) {
   try { return fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(); } catch { return null; }
 }
-export function hasFullSet(folder) {
-  try { return readJson(path.join(folder, SETTINGS_DEFAULTS_FILE))?.[FULL_SET_MARKER] === true; } catch { return false; }
-}
 
 const settingsPackDigest = (root, version = packVersion(root)) =>
   sha(`${version}\n${fs.readFileSync(path.join(root, SETTINGS_DEFAULTS_FILE), 'utf8')}`).slice(0, 12);

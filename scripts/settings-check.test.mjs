@@ -191,21 +191,42 @@ test('S8: a rewrite killed between main and choices finishes cleanly and reclaim
 
 test('non-object choices, foreign choice fields, qa.seats, design parts, linearEstimates, projectLabels and failing configs during rewrite', async t => {
   const f = fixture(t);
-  fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify([{ role: 'fixture' }]));
-  await assert.rejects(settingsCheck(f.options), /is not a JSON object/);
-  await assert.rejects(settingsApply({ ...f.options, rewrite: true }), /is not a JSON object/);
-  fs.writeFileSync(path.join(f.repo, CHOICES_FILE), 'null');
-  await assert.rejects(settingsCheck(f.options), /is not a JSON object/);
-  fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify({ issueOnlyLane: { ownerPrincipal: '00000000-0000-4000-8000-000000000002' } }));
+  const choices = path.join(f.repo, CHOICES_FILE);
+  for (const badChoices of [JSON.stringify([{ role: 'fixture' }]), 'null']) {
+    fs.writeFileSync(choices, badChoices);
+    await assert.rejects(settingsCheck(f.options), /is not a JSON object/);
+    await assert.rejects(settingsApply({ ...f.options, rewrite: true }), /is not a JSON object/);
+    assert.equal(fs.existsSync(choices), true, 'broken choices file stays on disk');
+  }
+  fs.writeFileSync(choices, JSON.stringify({ issueOnlyLane: { ownerPrincipal: '00000000-0000-4000-8000-000000000002' } }));
   const foreign = await settingsCheck(f.options);
   assert.equal(rewriteOffer(foreign), undefined);
   assert.match(foreign.errors.join('\n'), /поля, которые пак сам не пишет \(issueOnlyLane\.ownerPrincipal\)/);
+
+  fs.writeFileSync(choices, JSON.stringify({ design: { tool: 'wonder' } }));
+  assert.match((await settingsCheck(f.options)).text, /удалить его: design\.tool = "wonder"/);
 
   const plan = rewritePlan(f.read(), { qa: { seats: 3 }, design: { tool: 'wonder' } });
   assert.equal(plan.after.qa, undefined, 'seats stay the main file\'s');
   assert.equal(plan.after.design.tool, 'wonder');
 
-  // Rewrite preserves existing validation failures and moves design parts + linearEstimates + projectLabels
+  // Rewrite folds choose-saved design.parts into main file without losing path/tool
+  if (nativeEnv.bin) {
+    const web = { path: './web', tool: 'wonder', main: 'https://example.test/main', sandbox: 'https://example.test/sandbox' };
+    const fp = fixture(t, oldShape({ design: { parts: { web: { path: web.path, tool: web.tool } } } }));
+    const saved = monoChoose(fp.repo, { 'design.parts.web.main': web.main, 'design.parts.web.sandbox': web.sandbox }, { env: fp.env });
+    assert.equal(saved.status, 0, saved.stderr);
+    assert.equal(saved.stdout.trim(), path.join(fp.repo, CHOICES_FILE));
+    const shown = await settingsCheck(fp.options);
+    assert.equal(rewriteOffer(shown)?.waiting, false);
+    assert.match(shown.text, /design\.parts\.web\.main/);
+    await settingsApply({ ...fp.options, rewrite: true });
+    assert.equal(fs.existsSync(path.join(fp.repo, CHOICES_FILE)), false);
+    assert.deepEqual(fp.read().design.parts, { web });
+    assert.deepEqual(readSettings({ worktree: fp.repo }).effective.design.parts, { web });
+  }
+
+  // Rewrite preserves existing validation failures
   const f2 = fixture(t, oldShape({ linearTeam: '<set team name>', issueOnlyLane: { enabled: '<set team name>', ownerPrincipal: '<set owner>' } }));
   assert.match((await settingsCheck(f2.options)).text, /файл и сейчас не проходит проверку/);
   await settingsApply({ ...f2.options, rewrite: true });
@@ -307,21 +328,62 @@ test('mono settings check never stops a session and prints nothing for clean new
   assert.match(broken.stdout, /^Проверка настроек не удалась: /);
 });
 
-test('MONO-1450 / MONO-1492: manual pins of older versions and issueOnlyLane pass mono settings check with no errors', t => {
+test('MONO-1450 / MONO-1492: manual pins of older versions and all issueOnlyLane shapes pass check with no errors or offers', t => {
   if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
-  const f = fixture(t, {
-    schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
-    issueOnlyLane: { enabled: '<set team name>' },
-    models: { roles: {
-      'worker-default': { engine: 'codex', model: oldGpt, effort: 'high' },
-      qa: { engine: 'claude', model: oldClaude, effort: 'high' },
-      'stage-idea': { engine: 'antigravity', model: oldGemini, effort: 'high' },
-    } },
-  });
-  const checked = monoCheckJson(f.repo, [], { env: f.env });
-  assert.deepEqual(checked.offers, []);
-  assert.equal(checked.text, '');
-  assert.deepEqual(checked.errors, []);
+  for (const lane of [
+    { enabled: true, ownerPrincipal: owner },
+    { enabled: false },
+    { enabled: '<set team name>' },
+    { ownerPrincipal: owner },
+    { enabled: true, ownerPrincipal: '  ' },
+    {},
+  ]) {
+    const f = fixture(t, {
+      schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
+      issueOnlyLane: lane,
+      models: { roles: {
+        'worker-default': { engine: 'codex', model: oldGpt, effort: 'high' },
+        qa: { engine: 'claude', model: oldClaude, effort: 'high' },
+        'stage-idea': { engine: 'antigravity', model: oldGemini, effort: 'high' },
+      } },
+    });
+    assert.equal(isOldShape(f.read()), false, JSON.stringify(lane));
+    const checked = monoCheckJson(f.repo, [], { env: f.env });
+    assert.deepEqual(checked.offers, [], JSON.stringify(lane));
+    assert.equal(checked.text, '', JSON.stringify(lane));
+    assert.deepEqual(checked.errors, [], JSON.stringify(lane));
+    const pc = spawnSync(nativeEnv.bin, ['project-config', '--repo', f.repo, '--check'], { encoding: 'utf8', env: { ...process.env, MONO_PACK_ROOT: REPO_ROOT } });
+    assert.equal(pc.status, 0, pc.stdout + pc.stderr);
+    assert.doesNotMatch(pc.stdout + pc.stderr, /issueOnlyLane|Warning/);
+  }
+});
+
+test('MONO-1228 / MONO-572: host detection under inherited CLAUDECODE and worker unavailable -> available transition', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  // 1. Without --host, MONO_WORKBENCH_CLIENT wins even with inherited CLAUDECODE=1
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDE|CODEX_|ANTIGRAVITY_|MONO_)/u.test(k)));
+  const native = id => ({ provider: { id, endpoint: null, credentialEnv: null } });
+  const scoutRepos = [['antigravity', { effort: 'none' }], ['claude', native('anthropic')]].map(([chat, scout]) =>
+    [chat, fixture(t, { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', models: { roles: { scout } } })]);
+  for (const [client, expectedChat] of [['antigravity', 'antigravity'], ['claude', 'claude']]) {
+    for (const [chat, f] of scoutRepos) {
+      const res = spawnSync(nativeEnv.bin, ['settings', 'check', '--repo', f.repo, '--roles', 'scout', '--json'], {
+        encoding: 'utf8',
+        env: { ...clean, ...f.env, MONO_PACK_ROOT: REPO_ROOT, CLAUDECODE: '1', MONO_WORKBENCH_CLIENT: client },
+      });
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(JSON.parse(res.stdout).errors.length === 0, chat === expectedChat, `${client} vs ${chat}: ${res.stdout}`);
+    }
+  }
+
+  // 2. Worker unavailable under --available then available again
+  const fw = fixture(t, { ...oldShape(), models: { roles: { 'worker-default': { model: 'claude-latest' }, 'worker-complex': { model: 'claude-latest' } } } });
+  const unavail = monoCheckJson(fw.repo, ['--host', 'codex', '--available', 'codex'], { env: fw.env });
+  assert.ok(unavail.errors.some(e => /worker-(?:default|claude): выбран Claude Code, но он не подключён.*models\.roles\.worker-default/.test(e)), unavail.errors.join('\n'));
+  assert.ok(unavail.errors.some(e => /worker-complex: выбран Claude Code, но он не подключён/.test(e)), unavail.errors.join('\n'));
+  const ready = monoCheckJson(fw.repo, ['--host', 'codex', '--available', 'claude,codex'], { env: fw.env });
+  assert.deepEqual(ready.errors, []);
+  assert.deepEqual(ready.delivery, { transport: 'claude-cli', ok: true });
 });
 
 test('Greptile check and apply with fake gh: slash branch, none, own, on-demand, required checks, unreadable rules, and MONO-1519 trigger matrix', t => {
@@ -337,7 +399,18 @@ test('Greptile check and apply with fake gh: slash branch, none, own, on-demand,
   assert.ok(fSlash.gh.calls().some(args => args[3] === 'repos/darkdepot/mono/rules/branches/release%2Fmain'));
   assert.match(shownSlash.text, /settings greptile --repo .* --mode on-demand/);
 
-  // 2. none persists in main file despite existing choices file
+  // 2. Partial pack (missing on-demand in greptileModes) hides offer and refuses apply without touching file
+  const fPart = greptileProduct(t);
+  const partialPack = path.join(fPart.tmp, 'partial-pack');
+  fs.mkdirSync(path.join(partialPack, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(partialPack, 'VERSION'), '0.63.0\n');
+  fs.writeFileSync(path.join(partialPack, 'scripts/settings-defaults.json'), JSON.stringify({ ...defaults, greptileModes: ['none', 'own'] }));
+  const partBefore = fPart.bytes();
+  assert.equal(greptileOffer(monoCheckJson(fPart.repo, [], { env: fPart.env, packRoot: partialPack })), undefined);
+  assert.equal(runMono(['greptile', '--repo', fPart.repo, '--mode', 'none'], { env: fPart.env, packRoot: partialPack }).status, 1);
+  assert.equal(fPart.bytes(), partBefore);
+
+  // 3. none persists in main file despite existing choices file and stays silent after pack VERSION bump
   const fNone = greptileProduct(t, { withGreptileDir: false });
   fs.writeFileSync(path.join(fNone.repo, 'greptile.json'), '{}\n');
   const choices = path.join(fNone.repo, CHOICES_FILE), choicesBytes = '{ "design": { "tool": "none" } }\n';
@@ -348,101 +421,115 @@ test('Greptile check and apply with fake gh: slash branch, none, own, on-demand,
   assert.deepEqual(fNone.read().orchestration.ship.greptile, { mode: 'none' });
   assert.equal(fs.readFileSync(choices, 'utf8'), choicesBytes);
   assert.equal(fs.existsSync(path.join(fNone.repo, '.greptile')), false);
-  assert.equal(greptileOffer(monoCheckJson(fNone.repo, [], { env: fNone.env })), undefined);
+  const bumpedPack = path.join(fNone.tmp, 'bumped-pack');
+  fs.mkdirSync(path.join(bumpedPack, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(bumpedPack, 'VERSION'), '0.99.1\n');
+  fs.writeFileSync(path.join(bumpedPack, 'scripts/settings-defaults.json'), JSON.stringify(defaults));
+  assert.equal(greptileOffer(monoCheckJson(fNone.repo, [], { env: fNone.env, packRoot: bumpedPack })), undefined);
 
-  // 3. own works when branch rules are unreadable
+  // 4. own works when branch rules are unreadable and creates no .greptile/ directory
   const fOwn = greptileProduct(t, { withGreptileDir: false });
   fs.writeFileSync(path.join(fOwn.repo, 'greptile.json'), '{}\n');
   fOwn.ghState.unreadable = true;
   fOwn.gh.saveState();
   const shownOwn = monoCheckJson(fOwn.repo, [], { env: fOwn.env });
   assert.match(shownOwn.text, /открыт внешним пользователям.*настоятельно/i);
+  assert.match(shownOwn.text, /внутренн.*меньше/i);
   assert.match(shownOwn.text, /Security Review/);
   assert.match(shownOwn.text, /не удалось прочитать правила основной ветки GitHub \(HTTP 403\)/);
   assert.doesNotMatch(shownOwn.text, /--mode on-demand/);
   const rOwn = runMono(['greptile', '--repo', fOwn.repo, '--mode', 'own', '--audience', 'external', '--security-review', 'declined'], { env: fOwn.env });
   assert.equal(rOwn.status, 0, rOwn.stderr);
   assert.deepEqual(fOwn.read().orchestration.ship.greptile, { mode: 'own', audience: 'external', securityReview: 'declined' });
+  assert.equal(fs.existsSync(path.join(fOwn.repo, '.greptile')), false);
 
-  // 4. on-demand writes autoReview: [] and preserves all other keys in .greptile/config.json
+  // 5. on-demand writes autoReview: [], preserves other keys, and reads both protection & rulesets endpoints
   const fDemand = greptileProduct(t);
   const gFile = path.join(fDemand.repo, '.greptile', 'config.json');
   const greptileBefore = { autoReview: { opened: true }, rules: [{ path: 'scripts/', message: 'Keep' }], enabled: true };
   fs.writeFileSync(gFile, JSON.stringify(greptileBefore));
+  assert.equal(greptileOffer(monoCheckJson(fDemand.repo, [], { env: fDemand.env }))?.onDemandAvailable, true);
   const rDemand = runMono(['greptile', '--repo', fDemand.repo, '--mode', 'on-demand', '--audience', 'internal', '--security-review', 'on'], { env: fDemand.env });
   assert.equal(rDemand.status, 0, rDemand.stderr);
   assert.deepEqual(fDemand.read().orchestration.ship.greptile, { mode: 'on-demand', audience: 'internal', securityReview: 'on' });
   assert.deepEqual(JSON.parse(fs.readFileSync(gFile, 'utf8')), { ...greptileBefore, autoReview: [] });
+  assert.equal(fDemand.gh.calls().filter(args => args[3]?.endsWith('/protection')).length, 2);
+  assert.equal(fDemand.gh.calls().filter(args => args[3]?.includes('/rules/branches/')).length, 2);
 
-  // 5. on-demand rejects required classic checks, required ruleset checks, and unreadable rules with code 3
+  // 6. on-demand rejects required classic checks, required ruleset checks, and unreadable rules with code 3 and creates no .greptile/config.json
   const fRej = greptileProduct(t, { withGreptileDir: false });
-  const beforeBytes = fRej.bytes();
+  const beforeBytes = fRej.bytes(), rejGFile = path.join(fRej.repo, '.greptile', 'config.json');
   const applyDemand = () => runMono(['greptile', '--repo', fRej.repo, '--mode', 'on-demand', '--audience', 'internal', '--security-review', 'on'], { env: fRej.env });
-  fRej.ghState.classic = { url: 'https://api.github.com/repos/darkdepot/mono/branches/main/protection',
-    required_status_checks: { contexts: [], checks: [{ context: 'Greptile Review', app_id: 41 }] } };
-  fRej.gh.saveState();
-  assert.match(monoCheckJson(fRej.repo, [], { env: fRej.env }).text, /обязательн.*Greptile Review/);
-  assert.equal(applyDemand().status, 3);
-  assert.equal(fRej.bytes(), beforeBytes);
+  for (const mutate of [
+    () => { fRej.ghState.classic = { url: 'https://api.github.com/repos/darkdepot/mono/branches/main/protection', required_status_checks: { contexts: [], checks: [{ context: 'Greptile Review', app_id: 41 }] } }; },
+    () => { fRej.ghState.classic = structuredClone(liveRules.classic); fRej.ghState.rules.at(-1).parameters.required_status_checks.push({ context: 'Greptile Review', integration_id: 41 }); },
+    () => { fRej.ghState.unreadable = true; },
+  ]) {
+    mutate(); fRej.gh.saveState();
+    assert.equal(applyDemand().status, 3);
+    assert.equal(fRej.bytes(), beforeBytes);
+    assert.equal(fs.existsSync(rejGFile), false);
+  }
 
-  fRej.ghState.classic = structuredClone(liveRules.classic);
-  fRej.ghState.rules.at(-1).parameters.required_status_checks.push({ context: 'Greptile Review', integration_id: 41 });
-  fRej.gh.saveState();
-  assert.match(monoCheckJson(fRej.repo, [], { env: fRej.env }).text, /обязательн.*Greptile Review/);
-  assert.equal(applyDemand().status, 3);
-  assert.equal(fRej.bytes(), beforeBytes);
-
-  fRej.ghState.unreadable = true;
-  fRej.gh.saveState();
-  assert.equal(applyDemand().status, 3);
-  assert.equal(fRej.bytes(), beforeBytes);
-
-  // 6. Clean repo without .greptile/, greptile.json, or required check gets no offer, yet explicit greptile still works
+  // 7. MONO-1519 trigger matrix: clean (online & offline) -> no offer; explicit none/own/on-demand work; required rule without local files triggers offer
   const fClean = greptileProduct(t, { withGreptileDir: false });
-  assert.equal(greptileOffer(monoCheckJson(fClean.repo, [], { env: fClean.env })), undefined);
-  assert.equal(runMono(['greptile', '--repo', fClean.repo, '--mode', 'on-demand', '--audience', 'internal', '--security-review', 'on'], { env: fClean.env }).status, 0);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(fClean.repo, '.greptile/config.json'), 'utf8')), { autoReview: [] });
+  for (const unreadable of [false, true]) {
+    fClean.ghState.unreadable = unreadable; fClean.gh.saveState();
+    const res = monoCheckJson(fClean.repo, [], { env: fClean.env });
+    assert.equal(greptileOffer(res), undefined);
+    assert.equal(res.text, '');
+  }
+  fClean.ghState.unreadable = false; fClean.gh.saveState();
+  assert.equal(runMono(['greptile', '--repo', fClean.repo, '--mode', 'none'], { env: fClean.env }).status, 0);
+  const fCleanOwn = greptileProduct(t, { withGreptileDir: false });
+  assert.equal(runMono(['greptile', '--repo', fCleanOwn.repo, '--mode', 'own', '--audience', 'external', '--security-review', 'declined'], { env: fCleanOwn.env }).status, 0);
+  const fCleanDemand = greptileProduct(t, { withGreptileDir: false });
+  assert.equal(runMono(['greptile', '--repo', fCleanDemand.repo, '--mode', 'on-demand', '--audience', 'internal', '--security-review', 'on'], { env: fCleanDemand.env }).status, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(fCleanDemand.repo, '.greptile/config.json'), 'utf8')), { autoReview: [] });
+  const fRuleOnly = greptileProduct(t, { withGreptileDir: false });
+  fRuleOnly.ghState.rules.at(-1).parameters.required_status_checks.push({ context: 'Greptile Review', integration_id: 41 });
+  fRuleOnly.gh.saveState();
+  const ruleOffer = greptileOffer(monoCheckJson(fRuleOnly.repo, [], { env: fRuleOnly.env }));
+  assert.ok(ruleOffer);
+  assert.equal(ruleOffer.onDemandAvailable, false);
 });
 
-test('Greptile on-demand restores original .greptile/config.json bytes on second-write failure', t => {
+test('Greptile on-demand refuses with code 3 if main or .greptile/config.json changes during branch check', t => {
   if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
-  if (typeof process.getuid === 'function' && process.getuid() === 0) return t.skip('root bypasses directory write permissions');
-  const f = greptileProduct(t);
-  const gFile = path.join(f.repo, '.greptile', 'config.json');
-  const origBytes = '{\n  "autoReview": { "opened": true },\n  "keepMe": 42\n}\n';
-  fs.writeFileSync(gFile, origBytes);
-  // Make .agents/ non-writable so the lock succeeds? Wait: lock is inside .agents/!
-  // Make main file a symlink to a file inside a read-only directory? No, rename replaces the symlink in .agents/.
-  // Instead, make .agents/mono.config.json a directory? No, snapshot reads it.
-  // Use a separate read-only directory? Wait: AtomicFile.create writes temp in .agents/ and renames to .agents/mono.config.json.
-  // Trigger failure by chmodding .agents/ read-only during fake gh? No, lock is acquired after gh!
-  // What about testing the rollback when .greptile/config.json is initially absent vs present:
-  // If we use a fake gh that keeps working, and we test rollback directly in Blood or via chmod:
-  // Actually, let's verify rollback when .greptile/config.json is edited during gh call (code 3 refusal) AND test rollback on second-write failure!
-  const beforeMain = f.bytes();
-  // Create a gh wrapper that mutates .greptile/config.json right after returning rules -> triggers mid-write detection!
-  const mutGhDir = path.join(f.tmp, 'mut-gh');
-  fs.mkdirSync(mutGhDir, { recursive: true });
-  const realGh = path.join(f.gh.binDir, 'gh');
-  fs.writeFileSync(path.join(mutGhDir, 'gh'), `#!${process.execPath}
+  for (const target of ['main', 'greptile']) {
+    const f = greptileProduct(t);
+    const gFile = path.join(f.repo, '.greptile', 'config.json');
+    const origG = '{\n  "autoReview": { "opened": true },\n  "keepMe": 42\n}\n';
+    fs.writeFileSync(gFile, origG);
+    const mutGhDir = path.join(f.tmp, `mut-gh-${target}`);
+    fs.mkdirSync(mutGhDir, { recursive: true });
+    const realGh = path.join(f.gh.binDir, 'gh');
+    const mutTarget = target === 'main' ? path.join(f.repo, CONFIG_FILE) : gFile;
+    fs.writeFileSync(path.join(mutGhDir, 'gh'), `#!${process.execPath}
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 const r = spawnSync(${JSON.stringify(realGh)}, process.argv.slice(2), { encoding: 'utf8' });
 process.stdout.write(r.stdout);
 process.stderr.write(r.stderr);
 if (process.argv.slice(2)[3]?.includes('/rules/branches/')) {
-  fs.writeFileSync(${JSON.stringify(path.join(f.repo, CONFIG_FILE))}, JSON.stringify({ ...JSON.parse(fs.readFileSync(${JSON.stringify(path.join(f.repo, CONFIG_FILE))}, 'utf8')), editedConcurrently: true }, null, 2) + '\\n');
+  const cur = JSON.parse(fs.readFileSync(${JSON.stringify(mutTarget)}, 'utf8'));
+  fs.writeFileSync(${JSON.stringify(mutTarget)}, JSON.stringify({ ...cur, editedConcurrently: true }, null, 2) + '\\n');
 }
 process.exit(r.status ?? 1);
 `, { mode: 0o755 });
-  const raceRes = runMono(['greptile', '--repo', f.repo, '--mode', 'on-demand', '--audience', 'internal', '--security-review', 'on'], {
-    env: { ...f.env, PATH: `${mutGhDir}:${process.env.PATH}` },
-  });
-  assert.equal(raceRes.status, 3, raceRes.stderr);
-  assert.match(raceRes.stderr, /изменился во время записи/);
-  assert.equal(f.read().editedConcurrently, true, 'concurrent edit to main file must not be lost');
-  assert.equal(fs.readFileSync(gFile, 'utf8'), origBytes, '.greptile/config.json untouched');
-  assert.notEqual(f.bytes(), beforeMain);
+    const raceRes = runMono(['greptile', '--repo', f.repo, '--mode', 'on-demand', '--audience', 'internal', '--security-review', 'on'], {
+      env: { ...f.env, PATH: `${mutGhDir}:${process.env.PATH}` },
+    });
+    assert.equal(raceRes.status, 3, raceRes.stderr);
+    assert.match(raceRes.stderr, /изменился во время записи/);
+    if (target === 'main') {
+      assert.equal(f.read().editedConcurrently, true);
+      assert.equal(fs.readFileSync(gFile, 'utf8'), origG);
+    } else {
+      assert.equal(JSON.parse(fs.readFileSync(gFile, 'utf8')).editedConcurrently, true);
+      assert.equal(f.read().orchestration?.ship?.greptile, undefined);
+    }
+  }
 });
 
 test('MONO-581 / MONO-584 / MONO-645 / MONO-1484: choose and check handle model errors, warnings, stage roles without waiting, and legacy transport', async t => {
@@ -474,6 +561,7 @@ test('MONO-581 / MONO-584 / MONO-645 / MONO-1484: choose and check handle model 
   const c2 = monoCheckJson(f2.repo, ['--host', 'claude-code', '--roles', 'code-review,code-review-checker,second-voice'], { env: f2.env });
   assert.deepEqual(c2.errors, []);
   assert.match(c2.warnings.join('\n'), /code-review.*одна семья/u);
+  assert.deepEqual(monoCheckJson(f2.repo, ['--host', 'antigravity'], { env: f2.env }).errors, monoCheckJson(f2.repo, ['--host', 'claude-code'], { env: f2.env }).errors);
 
   const swapped = monoChoose(f2.repo, { 'models.roles.code-review.model': 'gpt-latest' }, { env: f2.env });
   assert.equal(swapped.status, 0, swapped.stderr);
@@ -489,21 +577,152 @@ test('MONO-581 / MONO-584 / MONO-645 / MONO-1484: choose and check handle model 
   const fBad = fixture(t, { models: { roles: {}, pairingAccepted: {} } });
   assert.ok(monoCheckJson(fBad.repo, ['--roles', 'qa'], { env: fBad.env }).errors.includes('models: pairingAccepted must be an array'));
 
-  // Legacy orchestration.transport is inert; implicit Codex complex warning fires when worker-default is claude/agy and worker-complex is fallback
-  const fImp = fixture(t, { models: { roles: { 'worker-default': { model: 'claude-latest' } } } });
-  const cImp = monoCheckJson(fImp.repo, ['--roles', 'qa'], { env: fImp.env });
-  assert.ok(cImp.warnings.includes('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude'));
+  // Legacy orchestration.transport combinations: GPT alias, QA save + startup, worker effort/transport edits, rewrite with conflicting transport
+  const gptQa = { engine: 'codex', model: model('qa', 'gpt'), effort: 'high' };
+  for (const legacyTransport of ['claude-cli', 'agy-cli']) {
+    const fAlias = fixture(t, { orchestration: { transport: legacyTransport }, models: { roles: { 'worker-default': { model: oldGpt } } } });
+    const rAlias = monoChoose(fAlias.repo, { 'models.roles.worker-default.model': 'gpt-latest' }, { env: fAlias.env });
+    assert.equal(rAlias.status, 0, rAlias.stderr);
+    assert.doesNotMatch(rAlias.stderr, /orchestration\.transport/);
+    assert.equal(fAlias.read().models.roles['worker-default'].model, 'gpt-latest');
 
-  // Rewrite folds choose-written design parts, QA model, linearEstimates, projectLabels
-  const fOld = fixture(t, oldShape());
-  assert.equal(monoChoose(fOld.repo, { 'linearEstimates.scale': 'custom' }, { env: fOld.env }).status, 3);
-  assert.equal(monoChoose(fOld.repo, { 'linearEstimates.scale': 'fibonacci' }, { env: fOld.env }).status, 0);
+    for (const role of ['worker-default', 'worker-complex']) {
+      for (const explicit of [true, false]) {
+        const ft = fixture(t, { orchestration: { transport: legacyTransport }, models: { roles: { [role]: explicit ? { model: 'gpt-latest' } : { effort: 'medium' } } } });
+        const rQa = monoChoose(ft.repo, { 'models.roles.qa': gptQa }, { env: ft.env });
+        assert.equal(rQa.status, 0, rQa.stderr);
+        assert.doesNotMatch(rQa.stderr, /выбранная семья противоречит orchestration\.transport/);
+        assert.deepEqual(monoCheckJson(ft.repo, [], { env: ft.env }).errors, []);
+        assert.deepEqual(monoCheckJson(ft.repo, ['--roles', role], { env: ft.env }).errors, []);
+      }
+    }
+  }
+  const fEdit = fixture(t, { orchestration: { transport: 'claude-cli' }, models: { roles: { 'worker-default': { model: 'gpt-latest' }, 'worker-complex': { model: 'claude-latest' } } } });
+  for (const vals of [
+    { 'models.roles.worker-default.effort': 'medium' },
+    { 'orchestration.transport': 'codex-cli' },
+    { 'orchestration.transport': 'codex-cli', 'models.roles.worker-complex.model': 'gpt-latest' },
+  ]) {
+    const r = monoChoose(fEdit.repo, vals, { env: fEdit.env });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  assert.equal(fEdit.read().orchestration.transport, 'codex-cli');
+  assert.equal(fEdit.read().models.roles['worker-complex'].model, 'gpt-latest');
+
+  // Both worker transport orders & legacy worker-claude does not change delivery.transport
+  const cli = { gpt: 'codex-cli', claude: 'claude-cli' };
+  for (const [f0, f1] of [['gpt', 'claude'], ['claude', 'gpt']]) {
+    const fo = fixture(t, { orchestration: { transport: null } });
+    assert.equal(monoChoose(fo.repo, { 'models.roles.worker-default.model': `${f0}-latest`, 'models.roles.worker-complex.model': `${f1}-latest` }, { env: fo.env }).status, 0);
+    const chk = monoCheckJson(fo.repo, ['--roles', 'qa'], { env: fo.env });
+    assert.equal(chk.delivery.transport, cli[f0]);
+    assert.equal(chk.complexDelivery.transport, cli[f1]);
+  }
+  const fLegacyW = fixture(t, { orchestration: { transport: 'codex-cli' }, models: { roles: { 'worker-claude': { model: 'sonnet' } } } });
+  assert.equal(monoCheckJson(fLegacyW.repo, ['--roles', 'qa'], { env: fLegacyW.env }).delivery.transport, 'codex-cli');
+
+  // Complex worker implicit Codex fallback table (Claude & Antigravity)
+  const claudeWarn = 'сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude';
+  for (const [orchestration, complex, expectWarn] of [
+    [{}, undefined, true],
+    [{}, { model: 'gpt-latest' }, false],
+    [{}, { model: 'claude-latest' }, false],
+    [{ transport: 'claude-cli' }, undefined, true],
+  ]) {
+    const fc = fixture(t, { orchestration, models: { roles: { 'worker-default': { model: 'claude-latest' }, ...(complex ? { 'worker-complex': complex } : {}) } } });
+    const chk = monoCheckJson(fc.repo, ['--roles', 'qa'], { env: fc.env });
+    assert.equal(chk.warnings.filter(l => l === claudeWarn).length, expectWarn ? 1 : 0);
+  }
+  const fAgy = fixture(t, { models: { roles: { 'worker-default': { model: 'gemini-latest' } } } });
+  assert.ok(monoCheckJson(fAgy.repo, ['--roles', 'qa'], { env: fAgy.env }).warnings.includes('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity'));
+
+  // Rewrite with conflicting legacy transport, QA model migration, Claude route errors, local terminal recipe, linearEstimates & projectLabels (scheme + false + bad)
+  const fConf = fixture(t, { ...oldShape(), orchestration: { transport: 'codex-cli' }, models: { roles: { 'worker-default': { engine: 'claude', model: 'opus' } } } });
+  fs.writeFileSync(path.join(fConf.repo, CHOICES_FILE), '{"design":{"tool":"figma"}}\n');
+  const repConf = await settingsApply({ ...fConf.options, rewrite: true });
+  assert.equal(repConf.removedChoices, true);
+  assert.doesNotMatch(repConf.warnings.join('\n'), /orchestration\.transport/);
+
+  const fErr = fixture(t, oldShape({ models: { roles: { qa: { model: 'claude-latest', effort: 'invalid' }, 'stage-research': { model: 'claude-latest', effort: 'invalid' }, scout: { model: 'claude-latest', effort: 'invalid' } } } }));
+  const errBefore = monoCheckJson(fErr.repo, ['--roles', 'qa,stage-research,scout'], { env: fErr.env }).errors;
+  assert.equal(errBefore.length, 3);
+  await settingsApply({ ...fErr.options, rewrite: true });
+  assert.deepEqual(monoCheckJson(fErr.repo, ['--roles', 'qa,stage-research,scout'], { env: fErr.env }).errors, errBefore);
+
+  const fRec = fixture(t, { ...oldShape(), projectName: 'Mono' });
+  fs.writeFileSync(path.join(fRec.repo, CHOICES_FILE), JSON.stringify({ qa: { mode: 'terminal', install: [], start: 'exit 99', ready: { command: 'pwd', identity: 'fixture checkout' }, data: { source: 'synthetic', description: 'fixture' }, forbiddenActions: ['No external writes'] } }));
+  const rRec = monoChoose(fRec.repo, { 'models.roles.qa': gptQa, 'models.roles.worker-default.model': 'gpt-latest', 'models.roles.code-review.model': 'gpt-latest' }, { env: fRec.env });
+  assert.equal(rRec.status, 0, rRec.stderr);
+  assert.equal(rRec.stdout.trim(), path.join(fRec.repo, CHOICES_FILE));
+  assert.deepEqual(monoCheckJson(fRec.repo, ['--roles', 'qa,worker-default,code-review'], { env: fRec.env }).errors, []);
+  await settingsApply({ ...fRec.options, rewrite: true });
+  assert.equal(fRec.read().qa.mode, 'terminal');
+  assert.deepEqual(fRec.read().models.roles.qa, gptQa);
+
+  // linearEstimates & projectLabels validation in check + choose + rewrite (scheme and false)
+  const fBadEst = fixture(t, { linearEstimates: { scale: 'points' } });
+  assert.ok(monoCheckJson(fBadEst.repo, [], { env: fBadEst.env }).errors.some(e => /linearEstimates\.scale/.test(e)));
   const scheme = { group: { name: 'Area' }, labels: [{ name: 'Infra', description: 'Сборка и выпуск' }] };
-  assert.equal(monoChoose(fOld.repo, { projectLabels: scheme }, { env: fOld.env }).status, 0);
-  await settingsApply({ ...fOld.options, rewrite: true });
-  assert.deepEqual(fOld.read().linearEstimates, { scale: 'fibonacci' });
-  assert.deepEqual(fOld.read().projectLabels, scheme);
-  assert.equal(fs.existsSync(path.join(fOld.repo, CHOICES_FILE)), false);
+  const fBadLbl = fixture(t, { projectLabels: { ...scheme, labels: [] } });
+  assert.ok(monoCheckJson(fBadLbl.repo, [], { env: fBadLbl.env }).errors.some(e => /projectLabels\.labels/.test(e)));
+  for (const projectLabels of [scheme, false]) {
+    const fOld = fixture(t, oldShape());
+    const beforeMain = fOld.bytes();
+    assert.equal(monoChoose(fOld.repo, { 'linearEstimates.scale': 'custom' }, { env: fOld.env }).status, 3);
+    assert.equal(fOld.bytes(), beforeMain);
+    assert.equal(monoChoose(fOld.repo, { 'linearEstimates.scale': 'fibonacci', projectLabels }, { env: fOld.env }).status, 0);
+    assert.deepEqual(monoCheckJson(fOld.repo, [], { env: fOld.env }).errors, []);
+    await settingsApply({ ...fOld.options, rewrite: true });
+    assert.deepEqual(fOld.read().linearEstimates, { scale: 'fibonacci' });
+    assert.deepEqual(fOld.read().projectLabels, projectLabels);
+    assert.equal(fs.existsSync(path.join(fOld.repo, CHOICES_FILE)), false);
+  }
+});
+
+test('MONO-1549 review r1: lossless refusal (1e999, >2^53 int, lone surrogates), corrupted deprecatedFields, and quoted missing-config hint via CLI', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  for (const [raw, cmdArgs] of [
+    ['{"design":1e999}\n', ['choose', '--set', 'design.tool=figma']],
+    ['{"a":1e999}\n', ['choose', '--set', 'a=1', '--if-unset']],
+    ['{"big":9007199254740993}\n', ['choose', '--set', 'design.tool=figma']],
+    ['{"note":"\\ud800"}\n', ['choose', '--set', 'design.tool=figma']],
+    ['{"\\ud800":"badkey"}\n', ['choose', '--set', 'design.tool=figma']],
+    ['{"orchestration":1e999}\n', ['greptile', '--mode', 'none']],
+  ]) {
+    const f = fixture(t, {}, { greptileUnanswered: true });
+    fs.writeFileSync(path.join(f.repo, CONFIG_FILE), raw);
+    const res = runMono([cmdArgs[0], '--repo', f.repo, ...cmdArgs.slice(1)], { env: f.env });
+    assert.equal(res.status, 1, `${raw}: ${res.stderr}`);
+    assert.match(res.stderr, /mono\.config\.json/);
+    assert.equal(f.bytes(), raw, `file must stay untouched for ${raw}`);
+  }
+  // --set with 1e999 or lone surrogate also fails with code 1
+  const fSet = fixture(t, { schemaVersion: 1, projectName: 'F', linearTeam: 'F' });
+  const beforeSet = fSet.bytes();
+  for (const badSet of ['a=1e999', 'a=9007199254740993', 'a="\\ud800"']) {
+    const r = runMono(['choose', '--repo', fSet.repo, '--set', badSet], { env: fSet.env });
+    assert.equal(r.status, 1, badSet);
+    assert.equal(fSet.bytes(), beforeSet);
+  }
+  // Corrupted deprecatedFields.warn in pack defaults refuses with code 1 and never writes into old main file
+  const fOld = fixture(t, oldShape());
+  const oldBytes = fOld.bytes();
+  for (const badWarn of [{}, null, 12, ['deployApproval', null]]) {
+    const badPack = path.join(fOld.tmp, `bad-pack-${Math.random().toString(36).slice(2)}`);
+    fs.mkdirSync(path.join(badPack, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(badPack, 'scripts/settings-defaults.json'), JSON.stringify({ ...defaults, deprecatedFields: { ...defaults.deprecatedFields, warn: badWarn } }));
+    const r = monoChoose(fOld.repo, { 'design.tool': 'figma' }, { env: fOld.env, packRoot: badPack });
+    assert.equal(r.status, 1, JSON.stringify(badWarn));
+    assert.equal(fOld.bytes(), oldBytes);
+  }
+  // Missing config hint uses bin/mono project-config --repo '...' --write with quoted spaced path
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-missing-hint-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const spaced = path.join(tmp, 'my product');
+  fs.mkdirSync(spaced, { recursive: true });
+  const miss = monoChoose(spaced, { 'design.tool': 'figma' });
+  assert.equal(miss.status, 1);
+  assert.match(miss.stderr, /bin\/mono project-config --repo '.*my product' --write/);
 });
 
 test('MONO-1266: mono settings check warns once when both config files exist', t => {
@@ -515,6 +734,12 @@ test('MONO-1266: mono settings check warns once when both config files exist', t
   fs.writeFileSync(path.join(dir, CONFIG_FILE), JSON.stringify(base, null, 2));
   const oldFile = path.join(dir, '.agents/mono-workflow.config.json');
   fs.writeFileSync(oldFile, JSON.stringify({ ...base, projectName: 'Ignored Old' }, null, 2));
+
+  const checked = monoCheckJson(dir, ['--roles', 'scout']);
+  assert.deepEqual(checked.errors, []);
+  const matching = checked.warnings.filter(line => line.includes('.agents/mono.config.json') && line.includes('.agents/mono-workflow.config.json'));
+  assert.equal(matching.length, 1, checked.warnings.join('\n'));
+  assert.match(matching[0], /не читается/);
 
   const cli = runMono(['check', '--repo', dir, '--roles', 'scout']);
   assert.equal(cli.status, 0, cli.stderr);

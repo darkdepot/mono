@@ -58,7 +58,7 @@ priv fn config_from_repo(repo: str, project_name: str) -> std.json.Value needs {
             b => fail mono_kit.err("Project config is not valid JSON: $rel (${b.format_in(std.bytes.of_str(text))})"),
         }
         if !mono_settings.is_json_truthy(parsed) { fail mono_kit.err_code(1u8, "") }
-        return mono_settings.normalize_json(parsed)
+        return mono_settings.normalize_json(parsed, .Some(json_path))?
     }
     mono_settings.default_config(project_name)
 }

@@ -143,24 +143,34 @@ pub fn obj_without(val: std.json.Value, drop_key: str) -> std.json.Value {
     b.finish()
 }
 
-pub fn normalize_json(val: std.json.Value) -> std.json.Value {
+pub fn normalize_json(val: std.json.Value, file: Option<str> = .None) -> std.json.Value fails { mono_kit.CmdError } {
+    mono_kit.check_lossless_json_value(val, file)?
     match val {
         std.json.Value.Object { .. } => {
             let b = std.json.object()
-            for (k, v) in js_obj_entries(val) { b.push(k, normalize_json(v)) }
+            for (k, v) in js_obj_entries(val) { b.push(k, normalize_json(v, file)?) }
             b.finish()
         },
         std.json.Value.List { items } => {
             let out: Vec<std.json.Value> = []
-            for i in 0u64..items.len() { out.push(normalize_json(items[i].clone())) }
+            for i in 0u64..items.len() { out.push(normalize_json(items[i].clone(), file)?) }
             json_list(move out)
         },
-        std.json.Value.Number { .. } => match (try mono_kit.canonical_json(val)) {
-            .Ok(s) => (try std.json.Value.parse(s)).ok() ?? std.json.Value.Null,
-            .Err(_) => std.json.Value.Null,
+        std.json.Value.Number { value } => {
+            let canon = mono_kit.canonical_json(val)?
+            std.json.Value.parse(canon) catch {
+                _ => {
+                    let where = match file { .Some(f) => " в файле $f", .None => "" }
+                    fail mono_kit.err("число вне диапазона JSON (${value.text})$where: нельзя переписать файл без потерь")
+                },
+            }
         },
         _ => val.clone(),
     }
+}
+
+pub fn parse_rewritable_json_bytes(bytes: [u8], file: str, custom_syntax_msg: Option<str> = .None) -> std.json.Value fails { mono_kit.CmdError } {
+    normalize_json(mono_kit.parse_lossless_json_bytes(bytes, file, custom_syntax_msg)?, .Some(file.clone()))?
 }
 
 pub fn json_deep_eq(a: std.json.Value, b: std.json.Value) -> bool {
@@ -196,38 +206,15 @@ pub fn set_path(target: std.json.Value, dotted: str, value: std.json.Value) -> s
 }
 
 pub fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    let bytes = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
-        e => fail mono_kit.io_err(e),
-    }
-    .Some(move bytes)
+    mono_kit.read_bytes_opt(path)?
 }
 
 pub fn write_atomic_bytes_preserve_mode(target: str, bytes: [u8]) needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    if (try std.path.parent_in(.Posix, target)) is .Ok(parent) {
-        if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent) catch { e => fail mono_kit.io_err(e) } }
-    }
-    let existing: Option<u32> = match mono_kit.stat_follow(target) {
-        .Some(st) => if st.mode != 0u16 { .Some((st.mode & 511u16).to_u32()) } else { .None },
-        .None => .None,
-    }
-    let af = std.sys.AtomicFile.create(target, existing ?? 438u32) catch { e => fail mono_kit.io_err(e) }
-    let (tmp, fd) = af.into_parts()
-    let out = try {
-        let step = try {
-            std.sys.Fs.write_all(fd, bytes)?
-            if existing is .Some(m) { std.sys.set_file_mode(fd, m)? }
-            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
-        }
-        let closed = try std.sys.Fs.close(move fd)
-        step?; closed?
-        std.sys.Fs.rename_os(tmp, std.path.OsPath.from_str(target))?
-    }
-    if out is .Err(e) { let _ = (try std.sys.Fs.remove_os(tmp)).is_ok(); fail mono_kit.io_err(e) }
+    mono_kit.prepare_atomic_bytes_preserve_mode(target, bytes)?.commit()?
 }
 
 pub fn write_atomic_json_preserve_mode(target: str, value: std.json.Value) needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    write_atomic_bytes_preserve_mode(target, std.bytes.of_str(mono_kit.format_json_pretty(normalize_json(value))))?
+    write_atomic_bytes_preserve_mode(target, std.bytes.of_str(mono_kit.format_json_pretty(normalize_json(value, .Some(target.clone()))?)))?
 }
 
 priv fn merge_values(left: std.json.Value, right: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {

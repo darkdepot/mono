@@ -30,7 +30,15 @@ pub fn cmd_settings_choose(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, st
                 if at < 1u64 { fail mono_kit.err("--set requires FIELD=VALUE") }
                 let field = val[0u64..at].clone()
                 let raw_v = val[(at + 1u64)..val.len()].clone()
-                let parsed = match (try std.json.Value.parse(raw_v)) { .Ok(v) => mono_settings.normalize_json(v), .Err(_) => mono_settings.jstr(raw_v) }
+                let parsed = match (try std.json.Value.parse(raw_v)) {
+                    .Ok(v) => {
+                        if mono_kit.has_lone_surrogate(raw_v) {
+                            fail mono_kit.err("одиночный суррогат в значении --set $field: нельзя записать без потерь")
+                        }
+                        mono_settings.normalize_json(v, .None)?
+                    },
+                    .Err(_) => mono_settings.jstr(raw_v),
+                }
                 if set_pos.lookup(field) is .Some(pos) { sets[pos] = (field, move parsed) }
                 else { set_pos.insert(field.clone(), sets.len()); sets.push((field, move parsed)) }
             },

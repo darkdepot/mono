@@ -107,20 +107,20 @@ pub fn settings_hosts(defaults: std.json.Value) -> Vec<str> {
     out
 }
 
-pub fn deprecated_fields(config: std.json.Value, defaults: std.json.Value) -> Vec<DeprecatedField> {
+pub fn deprecated_fields(config: std.json.Value, defaults: std.json.Value) -> Vec<DeprecatedField> fails { mono_kit.CmdError } {
+    let .Some(dep) = obj_get(defaults, "deprecatedFields") else { fail mono_kit.err("settings-defaults: deprecatedFields must be an object") }
+    if !dep.is_object() { fail mono_kit.err("settings-defaults: deprecatedFields must be an object") }
     let found: Vec<DeprecatedField> = []
     for kind in ["warn", "silent", "humanText"] {
-        if get_path(defaults, "deprecatedFields.$kind") is .Some(list) {
-            if arr_strs(list) is .Some(fields) {
-                for f in fields { if has_path(config, f) { found.push(DeprecatedField { field: f.clone(), kind: kind.clone() }) } }
-            }
-        }
+        let .Some(list) = obj_get(dep, kind) else { fail mono_kit.err("settings-defaults: deprecatedFields.$kind must be an array of strings") }
+        let .Some(fields) = arr_strs(list) else { fail mono_kit.err("settings-defaults: deprecatedFields.$kind must be an array of strings") }
+        for f in fields { if has_path(config, f) { found.push(DeprecatedField { field: f.clone(), kind: kind.clone() }) } }
     }
     found
 }
 
-pub fn is_old_shape(config: std.json.Value, defaults: std.json.Value) -> bool {
-    for entry in deprecated_fields(config, defaults) { if entry.kind != "humanText" { return true } }
+pub fn is_old_shape(config: std.json.Value, defaults: std.json.Value) -> bool fails { mono_kit.CmdError } {
+    for entry in deprecated_fields(config, defaults)? { if entry.kind != "humanText" { return true } }
     false
 }
 

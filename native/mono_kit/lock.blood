@@ -234,13 +234,15 @@ priv fn parse_holder_json(raw: str) -> Option<ParsedHolder> {
     })
 }
 
-priv fn make_lock_id(pid: u32, salt: str) -> str needs { std.sys.Clock } {
-    let h = sha256_str("$pid:${std.sys.Clock.now()}:${std.sys.Clock.wall().ns}:$salt")
-    "${h[0u64..8u64]}-${h[8u64..12u64]}-${h[12u64..16u64]}-${h[16u64..20u64]}-${h[20u64..32u64]}"
+priv fn make_lock_id(path: str, pid: u32) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (_, seed) = std.sys.Fs.temp_seed(path)
+    let h = sha256_str("$path:$pid:$seed:${std.sys.Clock.now()}:${std.sys.Clock.wall().ns}")
+    "${h[0u64..8u64]}-${h[8u64..12u64]}-4${h[13u64..16u64]}-8${h[17u64..20u64]}-${h[20u64..32u64]}"
 }
 
-priv fn build_holder(operation_id: Option<str>, boot_uuid: Option<str>, salt: str) -> LockHolder needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn build_holder(path: str, operation_id: Option<str>, boot_uuid: Option<str>) -> LockHolder needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let pid = std.sys.Process.pid()
+    let lock_id = make_lock_id(path, pid)
     let info = probe_process(pid)
     let proc_start: Option<str> = match info {
         .Some(p) => if p.lstart_utc.is_empty() { .None } else { .Some(p.lstart_utc.clone()) },
@@ -259,7 +261,7 @@ priv fn build_holder(operation_id: Option<str>, boot_uuid: Option<str>, salt: st
         proc_start,
         proc_start_epoch,
         process_group,
-        lock_id: make_lock_id(pid, salt),
+        lock_id,
         boot_uuid: boot_uuid.clone(),
         operation_id: operation_id.clone(),
         created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
@@ -399,7 +401,7 @@ priv fn try_reclaim_takeover(
     boot_epoch_ms: Option<i64>,
 ) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let marker = "$path.reclaim"
-    let marker_holder = build_holder(.None, boot_uuid, "$marker:reclaim")
+    let marker_holder = build_holder(marker, .None, boot_uuid)
     let marker_payload = std.json.Value.encode(holder_to_json(marker_holder))
     let .Some(marker_fd) = acquire_reclaim_marker(marker, marker_payload, marker_holder.pid, marker_holder.lock_id, boot_uuid, boot_epoch_ms) else {
         return .None
@@ -463,7 +465,7 @@ pub fn acquire_lock(path: str, opts: LockOptions = LockOptions {}) -> LockGuard 
     }
     let boot_uuid = current_boot_uuid()
     let boot_epoch_ms: Option<i64> = if opts.reclaim_dead { current_boot_epoch_ms() } else { .None }
-    let holder = build_holder(opts.operation_id, boot_uuid, path)
+    let holder = build_holder(path, opts.operation_id, boot_uuid)
     let payload = std.json.Value.encode(holder_to_json(holder))
     let marker = "$path.reclaim"
 

@@ -23,22 +23,24 @@ priv fn normalize_engine(raw: str) -> Option<str> {
     else { .None }
 }
 
-priv fn detect_available_engines() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let .Some(raw_path) = std.sys.Env.var("PATH") else { return [] }
-    if raw_path.is_empty() { return [] }
-    let dirs: Vec<str> = []
+pub fn find_bin_in_path(bin: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(raw_path) = std.sys.Env.var("PATH") else { return .None }
+    if raw_path.is_empty() { return .None }
     for d in raw_path.split(":") {
         let dir = if d.is_empty() { "." } else { d }
-        dirs.push(mono_kit.resolve_abs(dir) catch { mono_kit.CmdError { .. } => dir.clone() })
+        let abs = mono_kit.resolve_abs(dir) catch { mono_kit.CmdError { .. } => dir.clone() }
+        let full = std.path.join_in(.Posix, abs, bin)
+        if mono_kit.stat_follow(full) is .Some(st) {
+            if st.kind == std.sys.FileKind.File && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16) { return .Some(move full) }
+        }
     }
+    .None
+}
+
+priv fn detect_available_engines() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<str> = []
     for (eng, bin) in [("claude", "claude"), ("codex", "codex"), ("antigravity", "agy")] {
-        let ok = for d in dirs {
-            if mono_kit.stat_follow(std.path.join_in(.Posix, d, bin)) is .Some(st) {
-                if st.kind == std.sys.FileKind.File && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16) { break true }
-            }
-        } else { false }
-        if ok { out.push(eng.clone()) }
+        if find_bin_in_path(bin).is_some() { out.push(eng.clone()) }
     }
     out
 }
@@ -83,31 +85,9 @@ pub fn one_agent_notice(av: Option<Available>) -> Option<str> {
     .Some("Работаем с одним агентом ($label): все роли и проверка кода идут в $label отдельной сессией с пометкой «одна семья»$extra.")
 }
 
-pub fn check_model_shape(config: std.json.Value, pack_root: str) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
-    let .Some(m) = obj_get(config, "models") else { return }
-    let shape = if match obj_get(m, "roles") { .Some(r) => r.is_object(), .None => false } {
-        let sc = std.json.object(); sc.push("models", mono_kit.json_set_field(m, "roles", empty_obj())?); sc.finish()
-    } else { config.clone() }
-    let (res, _) = resolve_aliases(shape, pack_root)?
-    let _ = validate_models(res, pack_root, "codex", "autoreview", false)?
-}
-
-pub fn model_scope(config: std.json.Value, names: [str], def_models: std.json.Value) -> std.json.Value {
-    let .Some(overrides) = get_path(config, "models.roles") else { return config.clone() }
-    if !overrides.is_object() { return config.clone() }
-    let def_roles = obj_get(def_models, "roles") ?? empty_obj()
-    let scoped = std.json.object()
-    for (name, val) in obj_entries(overrides) {
-        let leg = path_str(def_roles, "$name.legacyFor") ?? ""
-        if str_in(name, names) || (!leg.is_empty() && str_in(leg, names)) { scoped.push(name, val) }
-    }
-    let m = std.json.object(); m.push("roles", scoped.finish())
-    let out = std.json.object(); out.push("models", m.finish()); out.finish()
-}
-
 pub fn route_for(role: str, config: std.json.Value, host: str, pack_root: str, def_models: std.json.Value, check_pair: bool) -> ModelRoute needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     if !obj_has(obj_get(def_models, "roles") ?? empty_obj(), role) { fail mono_kit.err("models: unknown role $role") }
-    let scoped = if check_pair { model_scope(config, REVIEW_ROUND_ROLES, def_models) } else { model_scope(config, [role.clone()], def_models) }
+    let scoped = if check_pair { roles_scope(config, REVIEW_ROUND_ROLES, def_models)? } else { role_scope(config, role, def_models)? }
     role_route(role, scoped, pack_root, host, if check_pair { .Some("code-review") } else { .None })?
 }
 
@@ -237,7 +217,7 @@ pub fn startup_models(config: std.json.Value, session_host: str, roles_opt: Opti
         let res = try {
             let worker_tr: Option<str> = for w in workers { if w.role == role { break .Some(w.name.clone()) } } else { .None }
             let base = match worker_tr {
-                .Some(tr) => resolve_worker_role(role, model_scope(config, [if role == "worker-claude" { "worker-default" } else { role.clone() }], def_models), tr, pack_root)?,
+                .Some(tr) => resolve_worker_role(role, role_scope(config, if role == "worker-claude" { "worker-default" } else { role.clone() }, def_models)?, tr, pack_root)?,
                 .None => route_for(role, config, session_host, pack_root, def_models, str_in(role, REVIEW_ROUND_ROLES))?,
             }
             adapt_route_for_available(base, role, session_host, config, av, pack_root, defaults)?
