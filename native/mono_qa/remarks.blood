@@ -43,7 +43,7 @@ priv fn read_ledger(root: str, issue: str) -> std.json.Value needs { std.sys.Fs 
     need_remarks(is_issue_key(issue), "issue key required")?
     let file = remarks_file(root, issue)?
     if !mono_kit.exists_follow(file) { return mono_kit.parse_json("{\"issue\":\"$issue\",\"remarks\":[]}")? }
-    let ledger = mono_kit.read_json(file)?
+    let ledger = mono_kit.read_json_no_surrogates(file)?
     need_remarks(mono_kit.json_str(ledger, "issue") == .Some(issue.clone()) && jget(ledger, "remarks").is_array(), "ledger of another task or without remarks: $file")?
     ledger
 }
@@ -381,7 +381,7 @@ pub fn polish_remarks(root: str, sources: std.json.Value, noise_only: bool = fal
 
         let gate_path = gate_file(resolved_root, issue, head)
         if !mono_kit.exists_follow(gate_path) { continue }
-        let gate = mono_kit.read_json(gate_path)?
+        let gate = mono_kit.read_json_no_surrogates(gate_path)?
         need_remarks(str_or(gate, "issue", "") == issue && str_or(gate, "head", "") == head, "gate.json of another task or build: $gate_path")?
         let lists = jget(gate, "lists")
         if noise_only {

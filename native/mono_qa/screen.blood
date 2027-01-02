@@ -487,8 +487,36 @@ priv fn is_ascii_digits(b: [u8], lo: u64, hi: u64) -> bool {
     true
 }
 
+priv const DATE_WDAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const DATE_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn valid_hms(b: [u8], pos: u64) -> bool {
+    if pos + 8u64 > b.len() || b[pos + 2u64] != 58u8 || b[pos + 5u64] != 58u8 { return false }
+    match (parse_2digits(b, pos), parse_2digits(b, pos + 3u64), parse_2digits(b, pos + 6u64)) {
+        (.Some(h), .Some(m), .Some(s)) => h <= 23u32 && m <= 59u32 && s <= 59u32,
+        _ => false,
+    }
+}
+
+priv fn is_js_date_string(t: str) -> bool {
+    let b: [u8] = t
+    let n = b.len()
+    if n == 29u64 && b[3u64] == 44u8 && b[4u64] == 32u8 && b[7u64] == 32u8 && b[11u64] == 32u8 && b[16u64] == 32u8 && b[25u64] == 32u8 && t[25u64..29u64] == " GMT" {
+        let day_ok = match parse_2digits(b, 5u64) { .Some(d) => d >= 1u32 && d <= 31u32, .None => false }
+        return mono_settings.str_in(t[0u64..3u64], DATE_WDAYS) && day_ok && mono_settings.str_in(t[8u64..11u64], DATE_MONTHS) && is_ascii_digits(b, 12u64, 16u64) && valid_hms(b, 17u64)
+    }
+    if n >= 33u64 && b[3u64] == 32u8 && b[7u64] == 32u8 && b[10u64] == 32u8 && b[15u64] == 32u8 && b[24u64] == 32u8 && (b[28u64] == 43u8 || b[28u64] == 45u8) && t[24u64..28u64] == " GMT" {
+        let day_ok = match parse_2digits(b, 8u64) { .Some(d) => d >= 1u32 && d <= 31u32, .None => false }
+        let tz_ok = match (parse_2digits(b, 29u64), parse_2digits(b, 31u64)) { (.Some(h), .Some(m)) => h <= 23u32 && m <= 59u32, _ => false }
+        let tail_ok = n == 33u64 || (n > 36u64 && b[33u64] == 32u8 && b[34u64] == 40u8 && b[n - 1u64] == 41u8)
+        return mono_settings.str_in(t[0u64..3u64], DATE_WDAYS) && mono_settings.str_in(t[4u64..7u64], DATE_MONTHS) && day_ok && is_ascii_digits(b, 11u64, 15u64) && valid_hms(b, 16u64) && tz_ok && tail_ok
+    }
+    false
+}
+
 priv fn is_valid_js_date(value: str) -> bool {
-    let t = mono_kit.trim_js(value)
+    if is_js_date_string(value) { return true }
+    let t = value
     let b: [u8] = t
     let n = b.len()
     if n < 4u64 { return false }

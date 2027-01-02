@@ -730,3 +730,111 @@ test('MONO-1562 R1 #4: ISO frozenTime parity on initial write and continuation a
   assert.equal(c2.status, 0, c2.stderr);
   assert.equal(JSON.parse(c2.stdout).outcome, 'passed');
 });
+
+test('MONO-1562 R2 #1: screen-accept refuses remarks ledger with lone surrogate and preserves file bytes', (t) => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r2-ledger-')));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home };
+
+  const issue = 'SURR-2';
+  const rf = remarksFile(root, issue);
+  fs.mkdirSync(path.dirname(rf), { recursive: true });
+  const rawLedger = `{"issue":"${issue}","remarks":[{"id":"R1","status":"открыто","actual":"abc\\ud800"}]}\n`;
+  fs.writeFileSync(rf, rawLedger, 'utf8');
+  const before = fs.readFileSync(rf);
+
+  const res = runMono([
+    'qa', 'screen-accept', '--root', root, '--issue', issue,
+    '--screen', 'Home', '--point', 'default/title',
+    '--description', 'Diff', '--decision', 'accept', '--reason', 'Owner ok',
+  ], { env });
+  assert.equal(res.status, 1, `expected exit 1 on lone surrogate in remarks.json, got ${res.status}: ${res.stdout} ${res.stderr}`);
+  assert.deepEqual(fs.readFileSync(rf), before, 'remarks.json bytes must remain unchanged after refusal');
+});
+
+test('MONO-1562 R2 #2: Date.toUTCString() and Date.toString() frozenTime continue from JS to mono qa screen-check; ISO with trailing space fails', (t) => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r2-dates-')));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home };
+
+  const issue = 'TIME-2';
+  const designFix = screenDesignFixture(root, issue, 'paper');
+  const jsDesign = readScreenDesign(designFix.manifest, issue);
+  const files = ['01-settings-default.png'];
+  const report = path.join(root, 'report.md');
+  fs.writeFileSync(report, '# QA\n');
+
+  const d = new Date('2026-10-21T02:00:00Z');
+  const dateForms = [
+    ['toUTCString', d.toUTCString(), 'a'.repeat(40)],
+    ['toString', d.toString(), 'b'.repeat(40)],
+  ];
+
+  for (const [label, frozenTime, head] of dateForms) {
+    const items = [
+      { id: 'L1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'default', expectation: 'Matches', image: files[0] },
+      { id: 'A1', source: 'design', kind: 'action', artboard: 'Settings', mode: 'default', expectation: 'Save works', image: files[0] },
+    ];
+    const itemsDigest = digest({ items, files });
+    const comp = designFix.capture(root, head);
+    comp.screens[0].environment.frozenTime = frozenTime;
+    const shot = comp.screens[0].screenshot;
+    const jsCmp = compareScreens(jsDesign, comp, { head, files, evidenceRoot: path.join(root, 'qa', issue, head) });
+    assert.equal(jsCmp.holding.length, 0, `${label}: JS compareScreens must pass`);
+
+    // Step 1 written by old JS (continue state: L1 passed, A1 transient).
+    const scDir = path.join(root, 'qa', issue, 'screen-check');
+    fs.mkdirSync(scDir, { recursive: true });
+    fs.writeFileSync(path.join(scDir, `${head}.items.json`), JSON.stringify({
+      head, issue, items, files,
+      design: { manifest: designFix.manifest, recordId: 'design-record', images: designFix.images },
+      digest: itemsDigest, recheck: [], savedAt: '2026-10-21T02:00:00.000Z',
+    }, null, 2) + '\n');
+    const itemId = (it) => digest({ id: it.id, source: it.source, kind: it.kind ?? null, artboard: it.artboard, mode: it.mode, expectation: it.expectation, ...(it.image !== undefined ? { image: it.image } : {}) });
+    fs.writeFileSync(path.join(scDir, `${head}.json`), JSON.stringify({
+      head, issue, outcome: 'continue', report, items: itemsDigest,
+      results: [
+        { ...items[0], identity: itemId(items[0]), outcome: 'passed', evidence: [shot], head, checkedAt: '2026-10-21T02:00:00.000Z' },
+        { ...items[1], identity: itemId(items[1]), outcome: 'transient', reason: 'retry', evidence: [], head, checkedAt: '2026-10-21T02:00:00.000Z' },
+      ],
+      comparison: comp,
+      captureDigest: screenCaptureDigest(jsCmp),
+      screenComparison: jsCmp,
+      refinementDecisions: [],
+      checks: [{ recordedAt: '2026-10-21T02:00:00.000Z', report, findings: 2 }],
+      recordedAt: '2026-10-21T02:00:00.000Z',
+    }, null, 2) + '\n');
+
+    // Step 2 continued by mono qa screen-check -> must pass.
+    const f2 = path.join(root, `f2-${label}.json`);
+    fs.writeFileSync(f2, JSON.stringify({ items: [{ id: 'A1', outcome: 'passed', evidence: [shot] }] }));
+    const res = runMono(['qa', 'screen-check', '--root', root, '--issue', issue, '--head', head, '--findings', f2, '--report', report], { env });
+    assert.equal(res.status, 0, `${label} (${frozenTime}): ${res.stderr}`);
+    assert.equal(JSON.parse(res.stdout).outcome, 'passed');
+  }
+
+  // ISO with trailing space must be rejected by both JS and Blood.
+  const badHead = 'c'.repeat(40);
+  const badComp = designFix.capture(root, badHead);
+  badComp.screens[0].environment.frozenTime = '2026-10-21T10:00:00Z ';
+  assert.throws(() => compareScreens(jsDesign, badComp, { head: badHead, files, evidenceRoot: path.join(root, 'qa', issue, badHead) }));
+  const badItems = path.join(root, 'bad-items.json');
+  fs.writeFileSync(badItems, JSON.stringify({
+    items: [{ id: 'L1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'default', expectation: 'Matches', image: files[0] }],
+    files,
+  }));
+  assert.equal(runMono(['qa', 'screen-items', '--root', root, '--issue', issue, '--design', designFix.manifest, '--head', badHead, '--items', badItems], { env }).status, 0);
+  const badFindings = path.join(root, 'bad-findings.json');
+  fs.writeFileSync(badFindings, JSON.stringify({
+    items: [{ id: 'L1', outcome: 'passed', evidence: [badComp.screens[0].screenshot] }],
+    comparison: badComp,
+  }));
+  const badRes = runMono(['qa', 'screen-check', '--root', root, '--issue', issue, '--head', badHead, '--findings', badFindings, '--report', report], { env });
+  assert.equal(badRes.status, 1, `ISO with trailing space must fail, got ${badRes.status}: ${badRes.stdout}`);
+});
