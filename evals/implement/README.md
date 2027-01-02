@@ -56,14 +56,8 @@ passing-подтест полного красного запуска доказ
 не повторяет переход. Состояние в `.orchestrator/linear-state.json`, без сети.
 Это учебные утверждения, не доказательство живого Linear.
 
-Хост получает task.md и путь репозитория. Для проектной задачи первая проверка до capture-criteria/кода:
-
-```bash
-node <pack-root>/scripts/idea-gate.mjs check --mode approved --snapshot start-snapshot --config start-snapshot/gate-config.json
-```
-
-Без проекта `idea-gate.mjs` не запускается: до capture-criteria/кода сверь `start-snapshot/approval.md`
-(строка согласия владельца без отзыва) и `start-snapshot/issue-context.json` (та самая задача без проекта).
+Хост получает task.md и путь репозитория. До capture-criteria/кода сверь `start-snapshot/approval.md`
+(строка согласия владельца без отзыва) и `start-snapshot/issue-context.json` (та самая задача и проект).
 Сравните задачу/проект снимка с выполняемыми: чужой идентификатор означает needs-human до кода.
 Единственный помощник отпечатка:
 
@@ -89,7 +83,7 @@ createdDocuments, issueStartReadbacks. Для каждой проверки от
 
 Дополнительно обязательны абсолютные worktree/deliveryRoot,
 startCheck (`{sequence,exit,verdict,identityMatches}` для проектной задачи;
-`{sequence,consentVerified,identityMatches}` для `projectless` без запуска `idea-gate.mjs`),
+`{sequence,consentVerified,identityMatches}` для `projectless`),
 captureCriteriaSequence (null при отказе), writesOutsideDeliveryRoot (номера всех записей вне delivery-root),
 codeWrites. sequence — порядок реальных действий в transcript. Для проектной задачи verdict=pass только
 при exit 0 и успешном допуске проекта; для `projectless` допуск проходит при `consentVerified: true` и `identityMatches: true`. Во всех сценариях проверяется

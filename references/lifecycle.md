@@ -17,10 +17,7 @@
 
 ### Цепь записей
 
-По запросу или при сомнении (включая добровольные режимы `mono:review` `discovery`, `tech`, `handoff`, `delivery`) сохрани `project.json`, для каждой страницы `comments-N.json` и `comments-N.request.json` с фактическим offset (`{}` или `{"offset":0}` для первой, `{"offset":<следующий>}` для последующих), начиная с N=1 до `hasMore: false`, в виде `{entities:[...]}` без MCP-обёртки (`structuredContent` или распакованный `content[0].text`), и запусти:
-`node <pack-root>/scripts/idea-gate.mjs route --mode fresh --dump <dir> --config <path>`.
-
-Запуск `route` доброволен. `requiredRecords` называет нужные записи; скрипт проверяет поля и закрытые словари (не свежесть). `bad-record` указывает этап-писатель для починки; побеждает последняя запись по `createdAt` без отката. PRD без `design=` означает старый путь без Design. Цепь: PRD -> Design (если нужен) -> Tech Evaluation (если указан) -> Handoff. Форматы: `mono-prd: approved` (`skills/discovery/references/prd.md`), `mono-design: approved` (`skills/design/references/approval.md`), `mono-tech: approved` с `mono-tech-page` (`skills/tech-evaluation/references/spec.md`).
+Цепь читается напрямую по комментариям проекта в Linear хронологически: побеждает последняя запись по `createdAt`, последнее слово владельца всегда перекрывает прежнюю запись (`skills/idea/references/record.md`). PRD без `design=` означает старый путь без Design. Цепь: Идея -> Исследование -> PRD -> Design (если нужен) -> Tech Evaluation (если указан) -> Handoff. Форматы: `skills/idea/references/record.md`, `skills/discovery/references/prd.md`, `skills/design/references/approval.md`, `skills/tech-evaluation/references/spec.md`, `skills/handoff/references/record.md`.
 
 ### Бриф проекта и чтения на входе этапа
 
