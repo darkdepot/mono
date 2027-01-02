@@ -18,7 +18,7 @@ Invoke pack skills with the plugin namespace (`/mono:<skill>`).
 | --- | --- |
 | [mono:idea](skills/idea/SKILL.md) | Single entry point: frames raw ideas, chooses scope (decline, single task via [task.md](skills/idea/references/task.md), Project, or Initiative), and records owner consent |
 | [mono:research](skills/research/SKILL.md) | Adaptive facts gathering (skip / short / deep with quarantined `web-scout`), Research document with recommendation |
-| [mono:discovery](skills/discovery/SKILL.md) | Product solution with live examples, `design=` routing, and version-approved PRD |
+| [mono:discovery](skills/discovery/SKILL.md) | Two-path product verification (clear short path ≤6k chars; full path with fresh code checks, 100% promise reconciliation, real cases, and blind critic with code), `design=` routing, and version-approved PRD |
 | [mono:design](skills/design/SKILL.md) | Mockups in Paper, Wonder, or Figma, consented design memory, and PNG approval snapshots |
 | [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) | Technical choice checked on real cases, one-page summary, and short Tech Spec |
 | [mono:handoff](skills/handoff/SKILL.md) | Reconciles approved inputs, slices goal-based Issues with T-shirt sizes (`XS`–`XL`), moves Project to `Ready`, records start, or repairs packages |
