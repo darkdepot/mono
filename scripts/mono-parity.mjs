@@ -9,6 +9,12 @@ import { fileURLToPath } from 'node:url';
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const MONO_LAUNCHER = path.join(REPO_ROOT, 'bin', 'mono');
 
+export function envWithoutPackRoot(env = process.env) {
+  const out = { ...env };
+  delete out.MONO_PACK_ROOT;
+  return out;
+}
+
 function realHome() {
   try { return os.userInfo().homedir || os.homedir(); }
   catch { return os.homedir(); }
