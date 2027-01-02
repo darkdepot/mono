@@ -1,0 +1,221 @@
+namespace mono_kit
+
+pub const MODE_FILE_PRIVATE: u32 = 384u32
+pub const MODE_DIR_PRIVATE: u32 = 448u32
+pub const MODE_FILE_PUBLIC: u32 = 420u32
+pub const NOINDEX_MARKER: str = ".metadata_never_index"
+
+pub fn write_out(text: str) needs { std.sys.Stdio } fails { CmdError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, .. } => fail err("mono: stdout write failed: ${kind.message()}"),
+    }
+}
+
+pub fn write_out_line(line: str) needs { std.sys.Stdio } fails { CmdError } {
+    write_out("$line\n")?
+}
+
+pub fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)).ok()
+}
+
+pub fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+pub fn exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    stat_follow(path).is_some()
+}
+
+pub fn is_file_follow(path: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(path) {
+        .Some(st) => st.kind == std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+pub fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(path) {
+        .Some(st) => st.kind == std.sys.FileKind.Dir,
+        .None => false,
+    }
+}
+
+pub fn resolve_lexical(base: str, rel: str) -> str {
+    std.path.normalize_in(.Posix, std.path.join_in(.Posix, base, rel))
+}
+
+pub fn resolve_abs(raw: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    if raw.starts_with("/") {
+        return std.path.normalize_in(.Posix, raw)
+    }
+    let cwd = std.sys.Fs.resolve(".") catch { e => fail io_err(e) }
+    std.path.normalize_in(.Posix, std.path.join_in(.Posix, cwd, raw))
+}
+
+pub fn realpath_existing(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => fail io_err(e) }
+    std.sys.Fs.resolve(path) catch { e => fail io_err(e) }
+}
+
+pub fn find_repo_root(explicit_root: Option<str>, start_dir: str = ".") -> Option<str> needs { std.sys.Fs } {
+    if explicit_root is .Some(r) {
+        return .Some(r.clone())
+    }
+    let cur = std.sys.Fs.resolve(start_dir) catch {
+        std.sys.IoError { .. } => std.path.normalize_in(.Posix, start_dir),
+    }
+    loop {
+        if is_file_follow(std.path.join_in(.Posix, cur, "VERSION"))
+            && is_dir_follow(std.path.join_in(.Posix, cur, "skills")) {
+            return .Some(move cur)
+        }
+        let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => return .None }
+        if parent == cur {
+            return .None
+        }
+        cur = move parent
+    }
+}
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CmdError } {
+    std.sys.Fs.read(path) catch { e => fail io_err(e) }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
+        std.Malformed { .. } => fail err("invalid UTF-8: $path"),
+    }
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { CmdError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
+        std.Malformed { .. } => fail err("invalid UTF-8: $path"),
+    }
+    .Some(move raw)
+}
+
+pub fn rename_path(from: str, to: str) needs { std.sys.Fs } fails { CmdError } {
+    std.sys.Fs.rename(from, to) catch { e => fail io_err(e) }
+}
+
+pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } fails { CmdError } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => (),
+        .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => (),
+        .Err(e) => fail io_err(e),
+    }
+}
+
+pub fn remove_tree(path: str) needs { std.sys.Fs } fails { CmdError } {
+    if lstat_opt(path).is_none() {
+        return
+    }
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => (),
+        .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => (),
+        .Err(e) => fail io_err(e),
+    }
+}
+
+pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { CmdError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io_err(e) }
+}
+
+pub fn ensure_noindex_marker(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return false
+    }
+    let .Some(st) = lstat_opt(dir) else { return false }
+    if st.kind != std.sys.FileKind.Dir {
+        return false
+    }
+    let marker = std.path.join_in(.Posix, dir, NOINDEX_MARKER)
+    if lstat_opt(marker) is .Some(mst) {
+        return mst.kind == std.sys.FileKind.File
+    }
+    let created = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(marker),
+        std.sys.OpenHow.CreateNew,
+        MODE_FILE_PUBLIC,
+    )
+    match created {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn make_dir_tree_private(dir: str, sync_parents: bool) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    if exists_follow(dir) {
+        if find_mono_state_root(dir) is .Some(state_root) {
+            let _ = ensure_noindex_marker(state_root)
+        }
+        return
+    }
+    let chain: Vec<str> = []
+    let cur = std.path.normalize_in(.Posix, dir)
+    while !exists_follow(cur) {
+        chain.push(cur.clone())
+        let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => break }
+        if parent == cur {
+            break
+        }
+        cur = move parent
+    }
+    let i = chain.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let step = chain[i]
+        match (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(step), MODE_DIR_PRIVATE)) {
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => (),
+            .Err(e) => fail io_err(e),
+        }
+        if sync_parents {
+            if (try std.path.parent_in(.Posix, step)) is .Ok(parent) {
+                sync_dir(parent)?
+            }
+        }
+        if (try std.path.file_name_in(.Posix, step)) is .Ok(base) {
+            if is_mono_home_name(base) {
+                let _ = ensure_noindex_marker(step)
+            }
+        }
+    }
+    if find_mono_state_root(dir) is .Some(state_root) {
+        let _ = ensure_noindex_marker(state_root)
+    }
+}
+
+pub fn durable_dir(dir: str) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    make_dir_tree_private(dir, true)?
+}
+
+pub fn write_atomic_bytes(path: str, bytes: [u8], mode: u32 = MODE_FILE_PRIVATE, durable: bool = true) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    if (try std.path.parent_in(.Posix, path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            make_dir_tree_private(parent, durable)?
+        }
+    }
+    let af = std.sys.AtomicFile.create(path, mode) catch { e => fail io_err(e) }
+    let wrote = try af.write_all(bytes)
+    if wrote is .Err(e) {
+        af.abort()
+        fail io_err(e)
+    }
+    if durable {
+        af.commit_durable(std.os.SyncMode.Ordered) catch { e => fail io_err(e) }
+    } else {
+        af.commit() catch { e => fail io_err(e) }
+    }
+}
+
+pub fn write_atomic_text(path: str, text: str, mode: u32 = MODE_FILE_PRIVATE, durable: bool = true) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    write_atomic_bytes(path, std.bytes.of_str(text), mode, durable)?
+}

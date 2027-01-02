@@ -1,0 +1,139 @@
+namespace mono_kit
+
+pub struct Dispatcher {
+    target: Option<str>,
+    sub_args: Vec<str>,
+    entries: Vec<(str, str)>,
+    matched: bool,
+}
+
+pub fn Dispatcher.new(args: Vec<str>) -> Dispatcher {
+    if args.is_empty() {
+        return Dispatcher { target: .None, sub_args: [], entries: [], matched: false }
+    }
+    let sub: Vec<str> = []
+    for i in 1u64..args.len() {
+        sub.push(args[i].clone())
+    }
+    Dispatcher { target: .Some(args[0].clone()), sub_args: move sub, entries: [], matched: false }
+}
+
+pub fn Dispatcher.cmd(mut d: Dispatcher, name: str, help: str, run: Vec<str> -> () fails E) fails E {
+    d.entries.push((name.clone(), help.clone()))
+    if !d.matched && d.target == .Some(name.clone()) {
+        d.matched = true
+        run(d.sub_args.clone())?
+    }
+}
+
+priv fn pad_right(label: str, width: u64) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(label)
+    let pad = if width > label.len() { width - label.len() } else { 2u64 }
+    for _ in 0u64..pad {
+        out.push_str(" ")
+    }
+    out.finish()
+}
+
+pub fn format_root_help(entries: Vec<(str, str)>) -> str {
+    let col: u64 = 15u64
+    for i in 0u64..entries.len() {
+        if entries[i].0.len() > col {
+            col = entries[i].0.len()
+        }
+    }
+    let width = col + 2u64
+    let out = std.text.Builder.new()
+    out.push_str("Usage: mono <command> [args...]\n\nCommands:\n")
+    for i in 0u64..entries.len() {
+        out.push_str("  ")
+        out.push_str(pad_right(entries[i].0, width))
+        out.push_str(entries[i].1)
+        out.push_str("\n")
+    }
+    out.push_str("\nOptions:\n  ")
+    out.push_str(pad_right("-h, --help", width))
+    out.push_str("Show this help message\n  ")
+    out.push_str(pad_right("-V, --version", width))
+    out.push_str("Show version\n")
+    out.finish()
+}
+
+pub fn Dispatcher.finish(d: Dispatcher, version: str) -> u8 needs { std.sys.Stdio } fails { CmdError } {
+    if d.matched {
+        return 0u8
+    }
+    let .Some(cmd) = d.target else {
+        fail usage_err("mono: missing command (run `mono --help` for usage)")
+    }
+    match cmd {
+        "--help" | "-h" | "help" => {
+            write_out(format_root_help(d.entries))?
+            0u8
+        },
+        "--version" | "-V" => {
+            write_out("mono $version\n")?
+            0u8
+        },
+        _ => fail usage_err("mono: unknown command '$cmd' (run `mono --help` for usage)"),
+    }
+}
+
+pub fn parse_args<T: cli.Command>(args: Vec<str>, usage_override: Option<str> = .None) -> Option<T> needs { std.sys.Stdio } fails { CmdError } {
+    match (try cli.parse<T>(args)) {
+        .Ok(parsed) => .Some(move parsed),
+        .Err(u) => match u.kind {
+            cli.UsageKind.Help { .. } => {
+                let text = match usage_override {
+                    .Some(custom) => custom,
+                    .None => if u.message.ends_with("\n") { u.message } else { "${u.message}\n" },
+                }
+                write_out(text)?
+                .None
+            },
+            cli.UsageKind.Version => {
+                let text = if u.message.ends_with("\n") { u.message } else { "${u.message}\n" }
+                write_out(text)?
+                .None
+            },
+            _ => fail err_code(u.code, u.message.trim().clone()),
+        },
+    }
+}
+
+priv fn compat_bad_token(pe: cli.ParseError) -> str {
+    match pe {
+        cli.ParseError.UnknownFlag { flag, .. } => flag.clone(),
+        cli.ParseError.UnknownSubcommand { name, .. } => name.clone(),
+        cli.ParseError.UnexpectedArgument { token, .. } => token.clone(),
+        cli.ParseError.UnexpectedValue { flag, .. } => flag.clone(),
+        cli.ParseError.MissingValue { flag, .. } => flag.clone(),
+        cli.ParseError.InvalidValue { flag, .. } => flag.clone(),
+        cli.ParseError.Duplicate { flag, .. } => flag.clone(),
+        cli.ParseError.Conflict { second_flag, .. } => second_flag.clone(),
+        cli.ParseError.MissingDependency { flag, .. } => flag.clone(),
+        cli.ParseError.Custom { message, .. } => message.clone(),
+        _ => "",
+    }
+}
+
+pub fn parse_args_compat<T: cli.Command>(args: Vec<str>, prefix: str, usage: str) -> Option<T> needs { std.sys.Stdio } fails { CmdError } {
+    match (try cli.parse<T>(args)) {
+        .Ok(parsed) => .Some(move parsed),
+        .Err(u) => match u.kind {
+            cli.UsageKind.Help { .. } => {
+                write_out(usage)?
+                .None
+            },
+            cli.UsageKind.Error { err: pe } => {
+                let tok = compat_bad_token(pe)
+                if tok.is_empty() {
+                    fail err("$prefix: ${u.message.trim()}")
+                }
+                fail err("$prefix: Unknown or incomplete argument: $tok")
+            },
+            _ => fail err("$prefix: ${u.message.trim()}"),
+        },
+    }
+}

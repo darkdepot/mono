@@ -1,0 +1,182 @@
+namespace mono_kit
+
+pub fn sha256_bytes(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+pub fn sha256_str(text: str) -> str {
+    sha256_bytes(std.bytes.of_str(text))
+}
+
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    let raw = read_bytes(path)?
+    sha256_bytes(raw)
+}
+
+pub fn parse_json(text: str) -> std.json.Value fails { CmdError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail err("invalid JSON"),
+    }
+}
+
+pub fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { CmdError } {
+    let text = read_text(path)?
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail err("$path: invalid JSON"),
+    }
+}
+
+pub fn json_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn json_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn json_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn json_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn json_set_field(move obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value fails { CmdError } {
+    match move obj {
+        std.json.Value.Object { keys, values } => {
+            let b = std.json.object()
+            let replaced = false
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == key {
+                    if !replaced {
+                        b.push(k, val)
+                        replaced = true
+                    }
+                } else {
+                    b.push(k, values[i])
+                }
+            }
+            if !replaced {
+                b.push(key, val)
+            }
+            b.finish()
+        },
+        _ => fail err("expected JSON object"),
+    }
+}
+
+pub fn json_remove_field(move obj: std.json.Value, key: str) -> std.json.Value fails { CmdError } {
+    match move obj {
+        std.json.Value.Object { keys, values } => {
+            let b = std.json.object()
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k != key {
+                    b.push(k, values[i])
+                }
+            }
+            b.finish()
+        },
+        _ => fail err("expected JSON object"),
+    }
+}
+
+pub fn format_json_pretty(value: std.json.Value) -> str {
+    let pretty = std.json.encode_pretty_with(value, std.json.PrettyOptions { indent: 2u64 })
+    "$pretty\n"
+}
+
+pub fn write_atomic_json(path: str, value: std.json.Value, durable: bool = true) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    write_atomic_text(path, format_json_pretty(value), MODE_FILE_PRIVATE, durable)?
+}
+
+// Compares strings by UTF-16 code units to match JavaScript Array.prototype.sort() on object keys.
+priv fn cmp_utf16(a: str, b: str) -> std.Ordering {
+    let au: Vec<u16> = []
+    for ch in a.chars() {
+        let cp: u32 = ch
+        if cp <= 0xFFFFu32 {
+            au.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x10000u32
+            au.push((0xD800u32 + (adj >> 10u32)).to_u16())
+            au.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+        }
+    }
+    let bu: Vec<u16> = []
+    for ch in b.chars() {
+        let cp: u32 = ch
+        if cp <= 0xFFFFu32 {
+            bu.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x10000u32
+            bu.push((0xD800u32 + (adj >> 10u32)).to_u16())
+            bu.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+        }
+    }
+    let n = std.num.min(au.len(), bu.len())
+    for i in 0u64..n {
+        if au[i] < bu[i] { return std.Ordering.Less }
+        if au[i] > bu[i] { return std.Ordering.Greater }
+    }
+    if au.len() < bu.len() { std.Ordering.Less }
+    else if au.len() > bu.len() { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn push_canonical(value: std.json.Value, mut out: std.text.Builder) {
+    match value {
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value: b } => out.push_str(if b { "true" } else { "false" }),
+        std.json.Value.Number { value: n } => out.push_str(n.text),
+        std.json.Value.Str { value: s } => out.push_str(std.json.encode(s)),
+        std.json.Value.List { items } => {
+            out.push_str("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_str(",") }
+                push_canonical(items[i].clone(), mut out)
+            }
+            out.push_str("]")
+        },
+        std.json.Value.Object { keys, values } => {
+            let indices: Vec<u64> = []
+            for i in 0u64..keys.len() {
+                indices.push(i)
+            }
+            indices.sort_by(|a: u64, b: u64| cmp_utf16(keys[a], keys[b]))
+            out.push_str("{")
+            for i in 0u64..indices.len() {
+                if i > 0u64 { out.push_str(",") }
+                let idx = indices[i]
+                out.push_str(std.json.encode(keys[idx]))
+                out.push_str(":")
+                push_canonical(values[idx].clone(), mut out)
+            }
+            out.push_str("}")
+        },
+    }
+}
+
+pub fn canonical_json(value: std.json.Value) -> str {
+    let out = std.text.Builder.new()
+    push_canonical(value, mut out)
+    out.finish()
+}
+
+pub fn digest_json(value: std.json.Value) -> str {
+    sha256_str(canonical_json(value))
+}
