@@ -1205,6 +1205,10 @@ test "ssh cancel owner isolation: B cancel leaves A ssh untouched and fallback c
             return
         }
         let ssh_groups_path = "$home_sig/.mono/releases/$INSTALL_SSH_GROUPS_FILE"
+        let sg_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while !mono_kit.exists_follow(ssh_groups_path) && std.sys.Clock.now() < sg_deadline {
+            pause_briefly_ms(25i64)
+        }
         assert mono_kit.exists_follow(ssh_groups_path)
 
         let b_ready = "$root/b-child.ready"
