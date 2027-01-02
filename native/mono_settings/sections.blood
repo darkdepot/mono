@@ -317,7 +317,7 @@ priv fn own_recipe(config: std.json.Value) -> Option<std.json.Value> fails { mon
     if has_qa_recipe(qa) { .Some(qa) } else { .None }
 }
 
-priv fn qa_recipe_source(config: std.json.Value, pack_root: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+pub fn qa_recipe_source(config: std.json.Value, pack_root: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
     if own_recipe(config)?.is_some() { return .Some("config") }
     if registry_heading(config, pack_root)?.is_some() { .Some("registry") } else { .None }
 }

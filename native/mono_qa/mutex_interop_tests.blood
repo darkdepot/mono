@@ -1,0 +1,145 @@
+namespace mono_qa
+
+priv fn assert_in_temp_qa(root: str, target: str) {
+    assert root.starts_with("/")
+    assert target.starts_with("/")
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    assert target.starts_with(prefix)
+}
+
+priv fn wait_for_marker(path: str, limit_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let limit_ns = limit_ms * 1_000_000u64
+    loop {
+        if mono_kit.exists_follow(path) { return true }
+        if std.sys.Clock.now() - start_ns >= limit_ns { return false }
+        std.time.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn pause_ms(ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv fn spawn_node(script: str, args: Vec<str>, temp_home: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, script)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env = mono_kit.env_with_overrides([("HOME", temp_home.clone())], ["MONO_WORKFLOW_STATE_ROOT"])
+    cmd.env = .Some(move env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    })?
+}
+
+test "sqlite mutex interop: Node holds & Blood waits, Blood holds & Node waits, kill -9 releases, and concurrent racing writes lose zero entries" {
+    provide { std.sys.Host, HeldMutexes.Live } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let qa_mutex_mjs = std.path.join_in(.Posix, pack_root, "scripts/qa-mutex.mjs")
+        let qa_remarks_mjs = std.path.join_in(.Posix, pack_root, "scripts/qa-remarks.mjs")
+        let qa_gate_mjs = std.path.join_in(.Posix, pack_root, "scripts/qa-gate.mjs")
+        assert mono_kit.is_file_follow(qa_mutex_mjs)
+
+        let dir = std.r#test.TempDir.with_prefix("mono-qa-interop-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let temp_home = "$root/home"
+        let state_root = "$root/state"
+        let helper = "$root/helper.mjs"
+        let evidence = "$root/shot.png"
+        assert_in_temp_qa(root, temp_home)
+        assert_in_temp_qa(root, state_root)
+        assert_in_temp_qa(root, helper)
+        mono_kit.durable_dir(temp_home)?
+        mono_kit.durable_dir(state_root)?
+        mono_kit.write_atomic_text(evidence, "png-bytes")?
+
+        let helper_src = "import fs from 'node:fs';\nimport { withTaskMutex } from '${qa_mutex_mjs}';\nimport { addRemarks, readRemarks } from '${qa_remarks_mjs}';\nimport { recordIssueRisk, recordedRisk } from '${qa_gate_mjs}';\nconst [mode, root, issue, argA, argB] = process.argv.slice(2);\nconst sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);\nif (mode === 'hold-release') {\n  withTaskMutex(root, issue, () => {\n    fs.writeFileSync(argA, 'held');\n    sleep(350);\n    fs.writeFileSync(argB, 'releasing');\n  }, { busyMs: 15000 });\n} else if (mode === 'wait-acquire') {\n  fs.writeFileSync(argA, 'started');\n  withTaskMutex(root, issue, () => {\n    fs.writeFileSync(argB, 'acquired');\n  }, { busyMs: 15000 });\n} else if (mode === 'hold-forever') {\n  withTaskMutex(root, issue, () => {\n    fs.writeFileSync(argA, 'held');\n    sleep(30000);\n  }, { busyMs: 15000 });\n} else if (mode === 'race-write') {\n  const head = argA;\n  const ev = argB;\n  for (let i = 0; i < 8; i++) {\n    addRemarks(root, issue, head, [{ id: `JS-R$${i}`, source: 'qa', item: `J$${i}`, evidence: [ev] }]);\n    recordIssueRisk({ root, issue, risk: i === 4 ? 'deep' : 'standard', pr: 7 });\n  }\n  const all = readRemarks(root, issue);\n  console.log(JSON.stringify({ count: all.length, risk: recordedRisk(root, issue).risk }));\n}\n"
+        mono_kit.write_atomic_text(helper, helper_src, mono_kit.MODE_FILE_PUBLIC, false)?
+
+        // 1. Node holds mutex -> Blood waits via 20ms retry loop until Node releases
+        let d1_held = "$root/d1-held"
+        let d1_done = "$root/d1-done"
+        {
+            let child = spawn_node(helper, ["hold-release", state_root.clone(), "RACE-1", d1_held.clone(), d1_done.clone()], temp_home)?
+            let ready = wait_for_marker(d1_held, 10_000u64)
+            let got_res = try with_task_mutex(state_root, "RACE-1", || mono_kit.exists_follow(d1_done), 15_000u64)
+            let out = child.close()?
+            assert ready && got_res == .Ok(true) && out.status == std.sys.Exit.Code { code: 0u8 }
+        }
+
+        // 2. Blood holds mutex (fresh issue, DB not yet created!) -> Node waits until Blood releases
+        let d2_started = "$root/d2-started"
+        let d2_acq = "$root/d2-acq"
+        {
+            let folder = real_folder(state_root, ["qa", "RACE-2"])?
+            let db_file = std.path.join_in(.Posix, folder, MUTEX_FILE)
+            let db = acquire_sqlite_mutex(db_file, "qa/RACE-2/", 15_000u64)?
+            let spawned = try spawn_node(helper, ["wait-acquire", state_root.clone(), "RACE-2", d2_started.clone(), d2_acq.clone()], temp_home)
+            match move spawned {
+                .Err(e) => { release_db(move db); fail e },
+                .Ok(child) => {
+                    let started = wait_for_marker(d2_started, 10_000u64)
+                    pause_ms(300i64)
+                    let premature = mono_kit.exists_follow(d2_acq)
+                    release_db(move db)
+                    let out = child.close()?
+                    assert started && !premature && out.status == std.sys.Exit.Code { code: 0u8 } && mono_kit.exists_follow(d2_acq)
+                },
+            }
+        }
+
+        // 3. Node holds mutex and is killed with kill -9 -> Blood acquires immediately after
+        let k9_held = "$root/k9-held"
+        {
+            let child = spawn_node(helper, ["hold-forever", state_root.clone(), "RACE-3", k9_held.clone(), "$root/unused"], temp_home)?
+            let pid = child.pid()
+            assert wait_for_marker(k9_held, 10_000u64)
+            // Confirm Blood sees Busy while Node is alive
+            let busy = try with_task_mutex(state_root, "RACE-3", || 1i64, 120u64)
+            assert busy is .Err(mono_kit.CmdError { .. })
+            let killed = try std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)
+            let _ = try child.wait()
+            assert killed.is_ok()
+        }
+        assert with_task_mutex(state_root, "RACE-3", || 99i64, 15_000u64)? == 99i64
+
+        // 4. Racing concurrent writes: Node writes JS-R0..7 & standard/deep while Blood writes BL-R0..7 & risky
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let child = spawn_node(helper, ["race-write", state_root.clone(), "RACE-4", head.clone(), evidence.clone()], temp_home)?
+        let write_res = try {
+            for i in 0u64..8u64 {
+                let eb = std.json.object()
+                eb.push("id", mono_settings.jstr("BL-R$i"))
+                eb.push("source", mono_settings.jstr("qa"))
+                eb.push("item", mono_settings.jstr("B$i"))
+                eb.push("evidence", mono_kit.parse_json("[\"$evidence\"]")?)
+                let _ = add_remarks(state_root, "RACE-4", head, [eb.finish()])?
+                if i == 3u64 {
+                    let _ = record_issue_risk(state_root, "RACE-4", .Some("risky"), .Some(7i64), false)?
+                }
+            }
+        }
+        let race_out = child.close()?
+        let _ = write_res?
+        assert race_out.status == std.sys.Exit.Code { code: 0u8 }
+
+        // All 16 remarks (8 JS + 8 Blood) must be present and strictest risk (risky) must win
+        let final_remarks = read_remarks(state_root, "RACE-4")?
+        assert final_remarks.len() == 16u64
+        let seen_ids = Set.new<str>()
+        for i in 0u64..final_remarks.len() {
+            if mono_kit.json_str(final_remarks[i], "id") is .Some(id) { let _ = seen_ids.insert(id) }
+        }
+        for i in 0u64..8u64 {
+            assert seen_ids.contains("JS-R$i")
+            assert seen_ids.contains("BL-R$i")
+        }
+        assert recorded_risk(state_root, "RACE-4")?.risk == .Some("risky")
+    }
+}
