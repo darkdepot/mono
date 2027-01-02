@@ -525,24 +525,28 @@ test('corrupt/mistyped DB fields, symlinks, and waiting hold single write-probe 
   assert.equal((await waiter).status, EXIT.ok);
   assert.deepEqual(fs.readdirSync(dProbe).filter(n => n.startsWith('.sim-seats-w-')), []);
 
-  // Round-2: cancelled -2 with generation:"2" refuses hold without overwriting -2
+  // Round-2: cancelled -2 with invalid generation ("2", "1", "x", 1.5) refuses hold without overwriting -2
   const dGen = seatsDir(t, 2);
   const g1 = ticketOf(runSeats(dGen, standArgs('APP-91'), { session: owner }).stdout);
   assert.equal(runSeats(dGen, ['end', '--ticket', g1]).status, EXIT.ok);
   const g2 = ticketOf(runSeats(dGen, standArgs('APP-91'), { session: owner }).stdout);
   assert.equal(g2, `${g1}-2`);
   assert.equal(runSeats(dGen, ['end', '--ticket', g2]).status, EXIT.ok);
-  {
-    const db = new DatabaseSync(path.join(dGen, 'seats.db'));
-    const row = JSON.parse(db.prepare('SELECT body FROM tickets WHERE id = ?').get(g2).body);
-    row.generation = '2';
-    row.keeper = { preserve: true };
-    db.prepare('UPDATE tickets SET body = ? WHERE id = ?').run(JSON.stringify(row), g2);
-    db.close();
+  for (const badGen of ['2', '1', 'x', 1.5]) {
+    {
+      const db = new DatabaseSync(path.join(dGen, 'seats.db'));
+      const row = JSON.parse(db.prepare('SELECT body FROM tickets WHERE id = ?').get(g2).body);
+      row.generation = badGen;
+      row.keeper = { preserve: true };
+      db.prepare('UPDATE tickets SET body = ? WHERE id = ?').run(JSON.stringify(row), g2);
+      db.close();
+    }
+    const genSnap = dumpRows(dGen);
+    const res = runSeats(dGen, standArgs('APP-91'), { session: owner });
+    assert.equal(res.status, EXIT.error, `generation=${JSON.stringify(badGen)}`);
+    assert.match(res.stderr, /corrupt ticket/, `generation=${JSON.stringify(badGen)}`);
+    assert.equal(dumpRows(dGen), genSnap, `generation=${JSON.stringify(badGen)}`);
   }
-  const genSnap = dumpRows(dGen);
-  assert.equal(runSeats(dGen, standArgs('APP-91'), { session: owner }).status, EXIT.error);
-  assert.equal(dumpRows(dGen), genSnap);
 
   // Round-2: missing keys row while base is cancelled and base-2 is ready never overwrites ready base-2
   const dMissingKey = seatsDir(t, 2);
@@ -561,13 +565,32 @@ test('corrupt/mistyped DB fields, symlinks, and waiting hold single write-probe 
   assert.equal(dumpRows(dMissingKey), mkSnap);
   assert.equal(showTicket(dMissingKey, k2).status, 'ready');
 
-  // Round-2: ready ticket and evidence both with run:{"id":"r"} keep awaiting-stop (code 7), never release seat
-  const dObjRun = seatsDir(t, 2);
-  seedDb(dObjRun, { tickets: [['t1', baseTicket({ run: { id: 'r' }, udid: 'UDID-1', seats: 1 })]] });
-  const evObjRun = path.join(dObjRun, 'ev-obj-run.json');
-  fs.writeFileSync(evObjRun, JSON.stringify({ ticket: 't1', udid: 'UDID-1', run: { id: 'r' }, checks: { runFinished: true, resourcesGone: true } }));
-  assert.equal(runSeats(dObjRun, ['stopped', '--ticket', 't1', '--evidence', evObjRun]).status, EXIT.notConfirmed);
-  assert.equal(showTicket(dObjRun, 't1').status, 'awaiting-stop');
+  // Round-2: ready ticket and evidence both with run:{"id":"r"} or run:["r"] keep awaiting-stop (code 7), never release seat
+  for (const badRun of [{ id: 'r' }, ['r']]) {
+    const dObjRun = seatsDir(t, 2);
+    seedDb(dObjRun, { tickets: [['t1', baseTicket({ run: badRun, udid: 'UDID-1', seats: 1 })]] });
+    const evObjRun = path.join(dObjRun, 'ev-obj-run.json');
+    fs.writeFileSync(evObjRun, JSON.stringify({ ticket: 't1', udid: 'UDID-1', run: badRun, checks: { runFinished: true, resourcesGone: true } }));
+    assert.equal(runSeats(dObjRun, ['stopped', '--ticket', 't1', '--evidence', evObjRun]).status, EXIT.notConfirmed);
+    assert.equal(showTicket(dObjRun, 't1').status, 'awaiting-stop');
+  }
+
+  // Round-2: corrupt status (non-string, missing, unknown word) refuses with code 1 and "corrupt ticket", never grants seat
+  for (const [label, patch] of [
+    ['non-string', tk => { tk.status = 123; }],
+    ['missing', tk => { delete tk.status; }],
+    ['unknown', tk => { tk.status = 'mystery'; }],
+  ]) {
+    const dSt = seatsDir(t, 1);
+    const tk = baseTicket({ status: 'ready', seats: 1 });
+    patch(tk);
+    seedDb(dSt, { tickets: [['t1', tk]] });
+    const stSnap = dumpRows(dSt);
+    const res = runSeats(dSt, standArgs('APP-93'), { session: owner });
+    assert.equal(res.status, EXIT.error, label);
+    assert.match(res.stderr, /corrupt ticket/, label);
+    assert.equal(dumpRows(dSt), stSnap, label);
+  }
 
   // Round-2: corrupt status / corrupt live session / granted with stand state / live ticket with closedAt never release or overwrite
   const dGuard = seatsDir(t, 2);

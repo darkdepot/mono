@@ -386,10 +386,13 @@ test "corrupt or mistyped ticket/meta fields refuse without modifying DB; dir pr
         assert lines.len() == 1u64
         assert lines[0u64].contains("`77`") && lines[0u64].contains("места 99") && lines[0u64].contains("(`42`)")
 
-        // 6. Round-2: stop_problem rejects object/non-string identifiers even when equal in ticket and evidence
+        // 6. Round-2: stop_problem rejects object/array/non-string identifiers even when equal in ticket and evidence
         let obj_run_t = std.json.Value.parse("{\"id\":\"t1\",\"status\":\"ready\",\"readyAt\":\"2026-01-01T00:00:03.000Z\",\"udid\":\"U1\",\"run\":{\"id\":\"r\"},\"seats\":1}")?
         let obj_run_ev = std.json.Value.parse("{\"ticket\":\"t1\",\"udid\":\"U1\",\"run\":{\"id\":\"r\"},\"checks\":{\"runFinished\":true,\"resourcesGone\":true}}")?
         assert stop_problem(obj_run_t, obj_run_ev).is_some()
+        let arr_run_t = std.json.Value.parse("{\"id\":\"t1\",\"status\":\"ready\",\"readyAt\":\"2026-01-01T00:00:03.000Z\",\"udid\":\"U1\",\"run\":[\"r\"],\"seats\":1}")?
+        let arr_run_ev = std.json.Value.parse("{\"ticket\":\"t1\",\"udid\":\"U1\",\"run\":[\"r\"],\"checks\":{\"runFinished\":true,\"resourcesGone\":true}}")?
+        assert stop_problem(arr_run_t, arr_run_ev).is_some()
         let obj_udid_t = std.json.Value.parse("{\"id\":\"t1\",\"status\":\"ready\",\"readyAt\":\"2026-01-01T00:00:03.000Z\",\"udid\":{\"u\":1},\"run\":null,\"seats\":1}")?
         let obj_udid_ev = std.json.Value.parse("{\"ticket\":\"t1\",\"udid\":{\"u\":1},\"run\":null,\"checks\":{\"groupStopped\":true,\"portSilent\":true,\"simulatorGone\":true}}")?
         assert stop_problem(obj_udid_t, obj_udid_ev).is_some()
@@ -413,21 +416,23 @@ test "corrupt or mistyped ticket/meta fields refuse without modifying DB; dir pr
         let id_g2 = j_str(t_g2, "id")
         assert id_g2 == "$base_id-2"
         assert end_ticket(.Some(id_g2.clone()), d5, mut ctx5)?.code == EXIT_OK
-        let saved_g2: str = ""
-        {
-            let db = open_database(d5)?
-            defer db.close()
-            let cur_body = match db.query("SELECT body FROM tickets WHERE id = '$id_g2'")?.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
-            let parsed = std.json.Value.parse(cur_body)?
-            let tampered = jset(move parsed, "generation", jstr("2"))?.encode()
-            saved_g2 = tampered.clone()
-            let _ = db.exec_params("UPDATE tickets SET body = ? WHERE id = ?", [bsqlite.OwnedVal.text(tampered), bsqlite.OwnedVal.text(id_g2.clone())])?
-        }
-        assert (try request(inp5, d5, .Some(me), mut ctx5)).is_err()
-        {
-            let db = open_database(d5)?
-            defer db.close()
-            assert match db.query("SELECT body FROM tickets WHERE id = '$id_g2'")?.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" } == saved_g2
+        for bad_gen in [jstr("2"), jstr("1"), jstr("x"), std.json.Value.parse("1.5")?] {
+            let saved_g2: str = ""
+            {
+                let db = open_database(d5)?
+                defer db.close()
+                let cur_body = match db.query("SELECT body FROM tickets WHERE id = '$id_g2'")?.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
+                let parsed = std.json.Value.parse(cur_body)?
+                let tampered = jset(move parsed, "generation", bad_gen.clone())?.encode()
+                saved_g2 = tampered.clone()
+                let _ = db.exec_params("UPDATE tickets SET body = ? WHERE id = ?", [bsqlite.OwnedVal.text(tampered), bsqlite.OwnedVal.text(id_g2.clone())])?
+            }
+            assert (try request(inp5, d5, .Some(me), mut ctx5)).is_err()
+            {
+                let db = open_database(d5)?
+                defer db.close()
+                assert match db.query("SELECT body FROM tickets WHERE id = '$id_g2'")?.cell(0u64, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" } == saved_g2
+            }
         }
 
         // Missing keys row while base is cancelled and base-2 is ready
