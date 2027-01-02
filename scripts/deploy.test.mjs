@@ -184,7 +184,9 @@ for(const fact of ['occurred','not-executed','unknown'])test(`U7 actual local pe
  const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');f.editRun(run=>{run.targets[0].baseline={...f.read().local,id:OLD};run.intents[`${run.targets[0].key}:install`]={action:'install',target:M,at:T};});f.mutate(s=>{if(fact==='occurred')s.local={copyCommit:M,processCommit:M,startedAt:T,installing:false,restoring:false};if(fact==='unknown'){s.local.installing=true;s.localUnknown=true;}});const r=await f.call('local');assert.equal(r.state,fact==='unknown'?'stopped':'proven');assert.equal(f.read().calls.filter(c=>c[0]==='local'&&c[1]==='install').length,fact==='not-executed'?1:0);
 });
 for(const installed of ['installed','rolled-back','waiting','stopped'])test(`pack result ${installed} translates without inventing outcome`,async t=>{
- const f=fixture(t,[{kind:'pack'}]);f.mutate(s=>{s.files=[{filename:'VERSION',patch:'+0.2.0'}];});await f.call('merge',{packRelease:true});f.mutate(s=>s.tags={'v0.2.0':M});const r=await f.call('outcome',{packResult:{outcome:installed,places:[{place:'test-profile',verified:true,expected:'0.2.0',actual:'0.2.0'}],holders:installed==='waiting'?[{pid:123,reason:'active'}]:[]}});assert.equal(r.outcome,installed==='installed'?'выкатили и проверили':installed==='rolled-back'?'откатили':null);assert.equal(!!f.savedRun().closedAt,!['waiting','stopped'].includes(installed));
+ const f=fixture(t,[{kind:'pack'}]);f.mutate(s=>{s.files=[{filename:'VERSION',patch:'+0.2.0'}];});await f.call('merge',{packRelease:true});f.mutate(s=>s.tags={'v0.2.0':M});
+ const prevHome=process.env.HOME;if(installed==='installed'){const tempHome=path.join(f.root,'home');fs.mkdirSync(tempHome,{recursive:true});writeFakeCurrentRelease(tempHome,{version:'0.2.0',commit:M});process.env.HOME=tempHome;t.after(()=>{if(prevHome===undefined)delete process.env.HOME;else process.env.HOME=prevHome;});}
+ const r=await f.call('outcome',{packResult:{outcome:installed,...(installed==='installed'?{version:'0.2.0',commit:M}:{}),places:[{place:'test-profile',verified:true,expected:'0.2.0',actual:'0.2.0'}],holders:installed==='waiting'?[{pid:123,reason:'active'}]:[]}});assert.equal(r.outcome,installed==='installed'?'выкатили и проверили':installed==='rolled-back'?'откатили':null);assert.equal(!!f.savedRun().closedAt,!['waiting','stopped'].includes(installed));
 });
 test('CLI request surface returns JSON and does not merge when block is invalid', t=>{
  const f=fixture(t);fs.writeFileSync(f.config,JSON.stringify({projectName:'test',deploy:{}}));const input=path.join(f.root,'request.json');fs.writeFileSync(input,JSON.stringify(f.request));const result=spawnSync(process.execPath,['scripts/deploy.mjs','merge','--request',input],{encoding:'utf8'});assert.equal(result.status,1);assert.match(result.stderr,/deploy:/);assert.equal(f.read().calls.length,0);
@@ -217,7 +219,7 @@ test('review: normal browser scenario and quick check complete proven web delive
  const f=fixture(t);await f.prove();await f.check('quick');await f.check('scenario');assert.equal((await f.call('outcome')).outcome,'выкатили и проверили');
 });
 test('review: an installed old pack release cannot prove the current merge',async t=>{
- const f=fixture(t,[{kind:'pack'}]);f.mutate(s=>{s.files=[{filename:'VERSION',patch:'+0.2.0'}];});await f.call('merge',{packRelease:true});await assert.rejects(f.call('outcome',{packResult:{outcome:'installed',sha:OLD,tag:'v0.1.0',places:[{verified:true,expected:'0.1.0',actual:'0.1.0'}]}}),/contain|merge|release/);assert.equal(f.savedRun().closedAt,undefined);
+ const f=fixture(t,[{kind:'pack'}]);f.mutate(s=>{s.files=[{filename:'VERSION',patch:'+0.2.0'}];});await f.call('merge',{packRelease:true});await assert.rejects(f.call('outcome',{packResult:{outcome:'installed',version:'0.1.0',commit:OLD,sha:OLD,tag:'v0.1.0',places:[{verified:true,expected:'0.1.0',actual:'0.1.0'}]}}),/contain|merge|release/);assert.equal(f.savedRun().closedAt,undefined);
 });
 test('review: fix parameter cannot impersonate the recorded repair Issue',async t=>{
  const f=fixture(t);await f.badNew();await f.call('rollback',{repairIssue:'MONO-424'});await f.call('outcome');f.request.issue='MONO-425';f.request.head=F;f.request.certificate=cert(F,'MONO-425');f.mutate(s=>{s.head=F;s.merge=FM;s.main=FM;s.merged=false;s.checks[0].checkSuite.commit.oid=F;s.comments=[{user:{login:'owner'},body:`<!-- mono:ship --> ${F}`,created_at:new Date(s.clock).toISOString()}];});await assert.rejects(f.call('merge',{fix:'MONO-424'}),/recorded repair|repair Issue/);
@@ -1114,7 +1116,7 @@ test('Mono release stays open when Plugin Updates only reports verified plugin v
   atomicJson(f.config, { ...readJson(f.config), projectName: 'Mono Agent Workflow' });
   const result = await f.call('outcome', { packResult: { outcome: 'installed', places } });
   assert.equal(result.state, 'stopped');
-  assert.match(result.reason, /Workbench/);
+  assert.match(result.reason, /версия|version/i);
   assert.equal(result.open, true);
   assert.equal(f.savedRun().closedAt, undefined);
 });
