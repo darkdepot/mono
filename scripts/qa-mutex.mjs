@@ -1,6 +1,6 @@
 // One host step at a time per task folder qa/<KEY>/. Task QA files (remarks.json, risk.json, workspace records) are
 // read and written under one mutex: an SQLite database qa/<KEY>/host-mutex.db held by a BEGIN IMMEDIATE transaction,
-// the primitive of the simulator seat queue (sim-seats.mjs). SQLite serializes the writers, and the system releases
+// the primitive of the simulator seat queue (mono sim-seats). SQLite serializes the writers, and the system releases
 // the lock when its process dies, so there is no lock file to judge dead or take over. The mutex is re-entrant within
 // one process. The database holds no data; its name never matches a build folder (40 hex characters).
 import fs from "node:fs";

@@ -255,6 +255,67 @@ test('S8: rewrite finishes an old-JS journal killed between main and choices and
   assert.equal(fAliasErr.bytes(), aliasMainBefore);
 });
 
+test('MONO-1552 r2: two concurrent rewrite retries under live lock never overwrite post-crash edit and return already-new after clean resume', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+  const spawnRewrite = (repo, env) => new Promise(resolve => {
+    const child = spawn(nativeEnv.bin, ['settings', 'rewrite', '--repo', repo], {
+      env: { ...process.env, ...env, MONO_PACK_ROOT: REPO_ROOT },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', d => { stdout += d; });
+    child.stderr.on('data', d => { stderr += d; });
+    child.on('close', status => resolve({ status, stdout, stderr }));
+  });
+
+  // Case A: crash + human edit to main; two concurrent retries wait on live lock -> BOTH exit 3 with drift message, neither touches main/choices
+  const fA = fixture(t);
+  writeChoice(fA.repo, { 'design.tool': 'wonder' });
+  const origMainA = fA.bytes(), chBytesA = fs.readFileSync(path.join(fA.repo, CHOICES_FILE));
+  const jA = path.join(fA.state, 'settings', `rewrite-${digest(path.resolve(fA.repo)).slice(0, 16)}.json`);
+  fs.mkdirSync(path.dirname(jA), { recursive: true });
+  fs.writeFileSync(jA, JSON.stringify({ repo: fA.repo, main: digest(origMainA), output: '0'.repeat(64), choices: digest(chBytesA) }));
+  const editedA = JSON.stringify({ ...fA.read(), design: { tool: 'figma' } }, null, 2) + '\n';
+  fs.writeFileSync(path.join(fA.repo, CONFIG_FILE), editedA);
+  const lockA = path.join(fA.repo, '.agents/mono-workflow.settings.lock');
+  fs.writeFileSync(lockA, JSON.stringify({ pid: process.pid, lockId: 'live-test-holder', createdAt: new Date().toISOString() }));
+  const pA1 = spawnRewrite(fA.repo, fA.env), pA2 = spawnRewrite(fA.repo, fA.env);
+  await new Promise(r => setTimeout(r, 200));
+  fs.rmSync(lockA);
+  const [rA1, rA2] = await Promise.all([pA1, pA2]);
+  assert.equal(rA1.status, 3, rA1.stderr);
+  assert.equal(rA2.status, 3, rA2.stderr);
+  assert.match(rA1.stderr, /файлы настроек менялись после прерванной переписи/);
+  assert.match(rA2.stderr, /файлы настроек менялись после прерванной переписи/);
+  assert.equal(fA.bytes(), editedA);
+  assert.deepEqual(fs.readFileSync(path.join(fA.repo, CHOICES_FILE)), chBytesA);
+  assert.equal(fs.existsSync(jA), false);
+
+  // Case B: valid resume race under live lock -> one finishes (0, resumed: true), second sees already-new (3, «уже нового вида»)
+  const fB = fixture(t);
+  writeChoice(fB.repo, { 'design.tool': 'wonder' });
+  const chBytesB = fs.readFileSync(path.join(fB.repo, CHOICES_FILE));
+  const outB = JSON.stringify(rewriteOffer(monoCheckJson(fB.repo, [], { env: fB.env })).plan.after, null, 2) + '\n';
+  const jB = path.join(fB.state, 'settings', `rewrite-${digest(path.resolve(fB.repo)).slice(0, 16)}.json`);
+  fs.mkdirSync(path.dirname(jB), { recursive: true });
+  fs.writeFileSync(jB, JSON.stringify({ repo: fB.repo, main: digest(fB.bytes()), output: digest(outB), choices: digest(chBytesB) }));
+  fs.writeFileSync(path.join(fB.repo, CONFIG_FILE), outB);
+  const lockB = path.join(fB.repo, '.agents/mono-workflow.settings.lock');
+  fs.writeFileSync(lockB, JSON.stringify({ pid: process.pid, lockId: 'live-test-holder-b', createdAt: new Date().toISOString() }));
+  const pB1 = spawnRewrite(fB.repo, fB.env), pB2 = spawnRewrite(fB.repo, fB.env);
+  await new Promise(r => setTimeout(r, 200));
+  fs.rmSync(lockB);
+  const [rB1, rB2] = await Promise.all([pB1, pB2]);
+  const resultsB = [rB1, rB2].sort((a, b) => a.status - b.status);
+  assert.equal(resultsB[0].status, 0, resultsB[0].stderr);
+  assert.equal(JSON.parse(resultsB[0].stdout).resumed, true);
+  assert.equal(resultsB[1].status, 3, resultsB[1].stderr);
+  assert.match(resultsB[1].stderr, /файл уже нового вида: переписывать нечего/);
+  assert.equal(fs.existsSync(path.join(fB.repo, CHOICES_FILE)), false);
+  assert.equal(fs.existsSync(jB), false);
+});
+
 test('non-object choices, foreign choice fields, qa.seats, design parts, legacy filename, and failing configs during rewrite', t => {
   if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const f = fixture(t);

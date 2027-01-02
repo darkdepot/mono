@@ -91,28 +91,6 @@ pub fn same_settings_bytes(snap: SettingsSnapshot, target_file: str) -> bool nee
     }
 }
 
-pub fn product_id(config: std.json.Value) -> Option<str> {
-    let raw = match get_path(config, "orchestration.dispatch.product") {
-        .Some(v) => if v.is_null() { "" } else { let .Some(s) = v.as_str() else { return .None }; s },
-        .None => "",
-    }
-    let candidate = if !raw.is_empty() { raw } else {
-        let .Some(name) = mono_kit.json_str(config, "projectName") else { return .None }
-        let out = std.text.Builder.new()
-        let prev_dash = true
-        for ch in std.text.lower(name).chars() {
-            let cp: u32 = ch
-            if (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32) { out.push_char(ch); prev_dash = false }
-            else if !prev_dash { out.push_str("-"); prev_dash = true }
-        }
-        let s = out.finish()
-        if s.ends_with("-") { s[0u64..(s.len() - 1u64)].clone() } else { s }
-    }
-    let re = mono_kit.compile_re("^[a-z0-9][a-z0-9-]*$") catch { mono_kit.CmdError { .. } => return .None }
-    if !regex.is_match(re, candidate) { return .None }
-    .Some(if candidate == "mono-agent-workflow" { "mono" } else { candidate })
-}
-
 priv fn model_roles_in_choice(values: Vec<(str, std.json.Value)>) -> Vec<str> {
     let out: Vec<str> = []
     for (field, value) in values {
@@ -571,7 +549,7 @@ pub fn settings_check(repo_raw: str, pack_root: str, host_opt: Option<str>, role
     let snap = settings_snapshot(repo, .Some(pack_root.clone()))?
     let defaults = pack_defaults(pack_root)?
     let merged = overlay_choices(snap.main, snap.choices ?? std.json.Value.Null)?
-    let product = product_id(snap.main) ?? ((try std.path.file_name_in(.Posix, repo)).ok() ?? "")
+    let product = product_id(snap.main)? ?? ((try std.path.file_name_in(.Posix, repo)).ok() ?? "")
     let project_name = mono_kit.json_str(snap.main, "projectName")
     let shape = if is_old_shape(snap.main, defaults)? { "old" } else { "new" }
     let errors: Vec<str> = []

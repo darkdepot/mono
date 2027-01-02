@@ -301,10 +301,12 @@ pub fn settings_rewrite_with_hooks(
     let pack_digest = settings_pack_digest(pack_root)?
     let journal = rewrite_journal_file(repo)?
     let lock_file = settings_lock_file(config_file(repo))
+    let defaults = pack_defaults(pack_root)?
     let snap_opt: Option<SettingsSnapshot> = .None
     if mono_kit.lstat_opt(journal).is_some() {
         let guard = mono_kit.acquire_lock(lock_file, lock_opts())?
         defer guard.release()
+        let drift_msg = "файлы настроек менялись после прерванной переписи: посмотри разницу заново (${shell_word(std.path.join_in(.Posix, pack_root, "bin/mono"))} settings check --repo ${shell_word(repo)}) и повтори"
         if read_journal(journal)? is .Some((j_main, j_out, j_ch)) {
             let live = settings_snapshot(repo, .Some(pack_root.clone()))?
             let main_h = mono_kit.sha256_bytes(live.main_bytes)
@@ -316,16 +318,15 @@ pub fn settings_rewrite_with_hooks(
                 mono_kit.remove_file_if_exists(journal)?
                 return RewriteResult { file: live.main_file, resumed: true, removed_choices: ch_same, follow: [], bytes: live.main_bytes.len() }
             }
-            if !(j_main == .Some(main_h) && ch_same) {
-                mono_kit.remove_file_if_exists(journal)?
-                let chk = "${shell_word(std.path.join_in(.Posix, pack_root, "bin/mono"))} settings check --repo ${shell_word(repo)}"
-                fail mono_kit.err_code(3u8, "файлы настроек менялись после прерванной переписи: посмотри разницу заново ($chk) и повтори")
-            }
+            if !(j_main == .Some(main_h) && ch_same) { mono_kit.remove_file_if_exists(journal)?; fail mono_kit.err_code(3u8, drift_msg) }
             snap_opt = .Some(move live)
+        } else {
+            let live = settings_snapshot(repo, .Some(pack_root.clone()))?
+            if !is_old_shape(live.main, defaults)? && live.choices_bytes.is_none() { fail mono_kit.err_code(3u8, "файл уже нового вида: переписывать нечего") }
+            fail mono_kit.err_code(3u8, drift_msg)
         }
     }
     let snap = match move snap_opt { .Some(s) => s, .None => settings_snapshot(repo, .Some(pack_root.clone()))? }
-    let defaults = pack_defaults(pack_root)?
     if !is_old_shape(snap.main, defaults)? && snap.choices_bytes.is_none() { fail mono_kit.err_code(3u8, "файл уже нового вида: переписывать нечего") }
     let plan = rewrite_plan(snap.main, snap.choices, pack_root, rel_agents(snap.choices_file))?
     let after = plan.after.clone()

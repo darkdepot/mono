@@ -12,6 +12,7 @@ import { qaRecipeMode, qaRecipeSource, validateQaConfig, qaBeforeMerge } from '.
 import { setupStatus, askOwner, recordAnswer, writeRecipe, recordFailure, SETUP_LOG } from './qa-setup.mjs';
 import { readGateConfig, readSettings, CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
+import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 
 const ISSUE = 'FIX-1', HEAD = 'a'.repeat(40);
 const recipe = { mode: 'terminal', install: [], start: 'node cli.mjs',
@@ -219,8 +220,21 @@ test('a recipe in the choices file is the one every tester reader sees: digest, 
   const mobile = { ...recipe, mode: 'mobile', start: 'run $QA_PORT' };
   writeRecipe({ ...f, recipe: mobile });
   assert.match(qaRecipeDigest(readGateConfig(f.main)), /^[a-f0-9]{64}$/);
-  const { configRequest } = await import('./sim-seats.mjs');
-  assert.equal(configRequest(f.main).seats, 1, 'the mobile recipe of the choices file takes a seat; seats stay the main file');
+  const nativeEnv = resolveNativeBin({ label: 'qa-setup' });
+  if (nativeEnv.bin) {
+    const seatsDir = path.join(f.root, 'sim-seats');
+    const runSeats = (...args) => spawnSync(nativeEnv.bin, ['sim-seats', ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, MONO_SIM_SEATS_DIR: seatsDir, MONO_PACK_ROOT: REPO_ROOT },
+    });
+    const held = runSeats('hold', '--config', f.main, '--kind', 'stand', '--issue', ISSUE, '--launch', 'l1', '--session', String(process.pid));
+    assert.equal(held.status, 0, held.stderr);
+    const tid = /ticket=(\S+)/.exec(held.stdout)?.[1];
+    assert.ok(tid, held.stdout);
+    const shown = JSON.parse(runSeats('show', '--ticket', tid).stdout);
+    assert.equal(shown.seats, 1, 'the mobile recipe of the choices file takes a seat; seats stay the main file');
+    assert.equal(runSeats('end', '--ticket', tid).status, 0);
+  }
   // A choice of one nested field keeps the rest of it, as in the settings reader.
   const g = product(t, oldShape({ qa: mobile }));
   fs.writeFileSync(path.join(g.repo, CHOICES_FILE), JSON.stringify({ qa: { ready: { command: 'true' } } }));

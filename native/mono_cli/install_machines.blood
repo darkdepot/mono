@@ -781,7 +781,7 @@ pub fn run_remote_machines_with_timeout_watched(
         return RemoteMachinesResult { machines: [], summaries: [], exit_code: 0u8 }
     }
     clear_machines_status_record(ctx.releases_root)
-    let .Some(ssh_bin) = find_executable_in_path("ssh") else {
+    let .Some(ssh_bin) = mono_kit.find_executable_in_path("ssh") else {
         let res = fail_all_machines(specs, "команда ssh не найдена в PATH")
         write_machines_status_record(ctx, is_install, res.exit_code, res.machines)
         return res
