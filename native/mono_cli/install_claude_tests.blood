@@ -6,84 +6,112 @@ priv fn write_fake_git(fake_bin: str) needs { std.sys.Fs, std.sys.Env, mono_posi
     mono_posix.PosixOps.chmod(p, 493u32) catch { std.os.Errno { code } => fail mono_kit.err("chmod git failed ($code)") }
 }
 
-// Fake claude CLI driven by CLAUDE_CONFIG_DIR and optional env hooks:
+// Fake claude CLI in pure POSIX /bin/sh driven by CLAUDE_CONFIG_DIR and optional env hooks:
 // - FAKE_CLAUDE_FAIL_PROFILE: profile path suffix where `plugin update`/`install` fails
 // - FAKE_CLAUDE_FAIL_MODE: "exit1" (default), "mutate_then_exit1", or "silent_wrong_version"
-// - FAKE_CLAUDE_LOG: optional file path to append each invocation line
+// - FAKE_CLAUDE_FAIL_VERSION: optional target version filter for simulated failure
 priv fn write_fake_claude(fake_bin: str) needs { std.sys.Fs, std.sys.Env, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let lines: Vec<str> = [
-        "#!/usr/bin/env python3",
-        "import json, os, pathlib, sys",
-        "cfg = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR', os.path.join(os.environ['HOME'], '.claude')))",
-        "args = sys.argv[1:]",
-        "log_file = os.environ.get('FAKE_CLAUDE_LOG', '')",
-        "if log_file:",
-        "    with open(log_file, 'a') as f:",
-        "        f.write(f'{cfg}|{\" \".join(args)}\\n')",
-        "plugins_dir = cfg / 'plugins'",
-        "known_path = plugins_dir / 'known_marketplaces.json'",
-        "settings_path = cfg / 'settings.json'",
-        "inst_path = plugins_dir / 'installed_plugins.json'",
-        "def read_j(p, default):",
-        "    return json.loads(p.read_text()) if p.exists() else default",
-        "def write_j(p, d):",
-        "    p.parent.mkdir(parents=True, exist_ok=True)",
-        "    p.write_text(json.dumps(d, indent=2) + '\\n')",
-        "def current_ref():",
-        "    km = read_j(known_path, {})",
-        "    ref = km.get('mono-marketplace', {}).get('source', {}).get('ref', '')",
-        "    return ref[1:] if ref.startswith('v') else ref",
-        "if args[:3] == ['plugin', 'marketplace', 'add']:",
-        "    km = read_j(known_path, {})",
-        "    km['mono-marketplace'] = {'source': {'source': 'github', 'repo': 'darkdepot/mono'}, 'installLocation': str(plugins_dir / 'marketplaces/mono-marketplace'), 'lastUpdated': '2027-01-02T00:00:00.000Z'}",
-        "    write_j(known_path, km)",
-        "    st = read_j(settings_path, {})",
-        "    ekm = st.setdefault('extraKnownMarketplaces', {})",
-        "    ekm.setdefault('mono-marketplace', {'source': {'source': 'github', 'repo': 'darkdepot/mono'}})",
-        "    write_j(settings_path, st)",
-        "    sys.exit(0)",
-        "if args[:3] == ['plugin', 'marketplace', 'update']:",
-        "    sys.exit(0)",
-        "if args[:2] == ['plugin', 'install'] or args[:2] == ['plugin', 'update']:",
-        "    ver = current_ref() or '0.0.0'",
-        "    fail_prof = os.environ.get('FAKE_CLAUDE_FAIL_PROFILE', '')",
-        "    fail_mode = os.environ.get('FAKE_CLAUDE_FAIL_MODE', 'exit1')",
-        "    fail_ver = os.environ.get('FAKE_CLAUDE_FAIL_VERSION', '')",
-        "    should_fail = bool(fail_prof and str(cfg).endswith(fail_prof) and (not fail_ver or ver == fail_ver))",
-        "    if should_fail and fail_mode == 'exit1':",
-        "        sys.stderr.write('simulated claude plugin failure\\n')",
-        "        sys.exit(1)",
-        "    if should_fail and fail_mode == 'silent_wrong_version':",
-        "        sys.exit(0)",
-        "    cache_dir = plugins_dir / 'cache' / 'mono-marketplace' / 'mono' / ver",
-        "    cache_dir.mkdir(parents=True, exist_ok=True)",
-        "    (cache_dir / 'VERSION').write_text(ver + '\\n')",
-        "    inst = read_j(inst_path, {'version': 2, 'plugins': {}})",
-        "    rows = [r for r in inst.setdefault('plugins', {}).get('mono@mono-marketplace', []) if r.get('projectPath')]",
-        "    rows.insert(0, {'scope': 'user', 'installPath': str(cache_dir), 'version': ver})",
-        "    inst['plugins']['mono@mono-marketplace'] = rows",
-        "    write_j(inst_path, inst)",
-        "    if should_fail and fail_mode == 'mutate_then_exit1':",
-        "        sys.stderr.write('simulated failure after partial plugin write\\n')",
-        "        sys.exit(1)",
-        "    sys.exit(0)",
-        "if args[:2] == ['plugin', 'uninstall']:",
-        "    inst = read_j(inst_path, {'version': 2, 'plugins': {}})",
-        "    rows = [r for r in inst.get('plugins', {}).get('mono@mono-marketplace', []) if r.get('projectPath')]",
-        "    if rows: inst['plugins']['mono@mono-marketplace'] = rows",
-        "    else: inst.get('plugins', {}).pop('mono@mono-marketplace', None)",
-        "    write_j(inst_path, inst)",
-        "    sys.exit(0)",
-        "if args[:3] == ['plugin', 'list', '--json']:",
-        "    inst = read_j(inst_path, {'version': 2, 'plugins': {}})",
-        "    out = []",
-        "    for pid, rows in inst.get('plugins', {}).items():",
-        "        for r in rows:",
-        "            out.append({'id': pid, 'version': r.get('version', ''), 'scope': r.get('scope', 'user'), 'installPath': r.get('installPath', ''), 'projectPath': r.get('projectPath', '')})",
-        "    print(json.dumps(out))",
-        "    sys.exit(0)",
-        "sys.stderr.write(f'unexpected args: {args}\\n')",
-        "sys.exit(2)",
+        "#!/bin/sh",
+        "set -eu",
+        "cfg=\"$${CLAUDE_CONFIG_DIR:-$$HOME/.claude}\"",
+        "pdir=\"$$cfg/plugins\"",
+        "known=\"$$pdir/known_marketplaces.json\"",
+        "settings=\"$$cfg/settings.json\"",
+        "inst=\"$$pdir/installed_plugins.json\"",
+        "if [ \"$${1:-}\" = \"plugin\" ] && [ \"$${2:-}\" = \"marketplace\" ] && [ \"$${3:-}\" = \"add\" ]; then",
+        "  mkdir -p \"$$pdir\"",
+        "  cat > \"$$known\" <<EOF",
+        "{",
+        "  \"mono-marketplace\": {",
+        "    \"source\": { \"source\": \"github\", \"repo\": \"darkdepot/mono\" },",
+        "    \"installLocation\": \"$$pdir/marketplaces/mono-marketplace\",",
+        "    \"lastUpdated\": \"2027-01-02T00:00:00.000Z\"",
+        "  }",
+        "}",
+        "EOF",
+        "  if [ ! -f \"$$settings\" ]; then",
+        "    cat > \"$$settings\" <<EOF",
+        "{",
+        "  \"extraKnownMarketplaces\": {",
+        "    \"mono-marketplace\": { \"source\": { \"source\": \"github\", \"repo\": \"darkdepot/mono\" } }",
+        "  }",
+        "}",
+        "EOF",
+        "  fi",
+        "  exit 0",
+        "fi",
+        "if [ \"$${1:-}\" = \"plugin\" ] && [ \"$${2:-}\" = \"marketplace\" ] && [ \"$${3:-}\" = \"update\" ]; then",
+        "  exit 0",
+        "fi",
+        "if [ \"$${1:-}\" = \"plugin\" ] && { [ \"$${2:-}\" = \"install\" ] || [ \"$${2:-}\" = \"update\" ]; }; then",
+        "  ver=\"$$(sed -n 's/.*\"ref\"[[:space:]]*:[[:space:]]*\"v\\([^\"]*\\)\".*/\\1/p' \"$$known\" 2>/dev/null | head -n 1)\"",
+        "  [ -n \"$$ver\" ] || ver=\"0.0.0\"",
+        "  should_fail=0",
+        "  if [ -n \"$${FAKE_CLAUDE_FAIL_PROFILE:-}\" ]; then",
+        "    case \"$$cfg\" in",
+        "      *\"$$FAKE_CLAUDE_FAIL_PROFILE\")",
+        "        if [ -z \"$${FAKE_CLAUDE_FAIL_VERSION:-}\" ] || [ \"$$ver\" = \"$$FAKE_CLAUDE_FAIL_VERSION\" ]; then",
+        "          should_fail=1",
+        "        fi",
+        "        ;;",
+        "    esac",
+        "  fi",
+        "  mode=\"$${FAKE_CLAUDE_FAIL_MODE:-exit1}\"",
+        "  if [ \"$$should_fail\" = \"1\" ] && [ \"$$mode\" = \"exit1\" ]; then",
+        "    echo 'simulated claude plugin failure' >&2",
+        "    exit 1",
+        "  fi",
+        "  if [ \"$$should_fail\" = \"1\" ] && [ \"$$mode\" = \"silent_wrong_version\" ]; then",
+        "    exit 0",
+        "  fi",
+        "  cdir=\"$$pdir/cache/mono-marketplace/mono/$$ver\"",
+        "  mkdir -p \"$$cdir\"",
+        "  printf '%s\\n' \"$$ver\" > \"$$cdir/VERSION\"",
+        "  if [ -f \"$$inst\" ] && grep -q 'example-project-app' \"$$inst\" 2>/dev/null; then",
+        "    cat > \"$$inst\" <<EOF",
+        "{",
+        "  \"version\": 2,",
+        "  \"plugins\": {",
+        "    \"mono@mono-marketplace\": [",
+        "      { \"scope\": \"user\", \"installPath\": \"$$cdir\", \"version\": \"$$ver\" },",
+        "      { \"scope\": \"project\", \"projectPath\": \"/tmp/example-project-app\", \"installPath\": \"$$pdir/cache/mono-marketplace/mono/0.114.0\", \"version\": \"0.114.0\" }",
+        "    ],",
+        "    \"mono@mono-dev\": [",
+        "      { \"scope\": \"local\", \"projectPath\": \"/tmp/example-dev-repo\", \"installPath\": \"/tmp/example-dev-repo\", \"version\": \"0.0.0-dev\" }",
+        "    ]",
+        "  }",
+        "}",
+        "EOF",
+        "  else",
+        "    cat > \"$$inst\" <<EOF",
+        "{",
+        "  \"version\": 2,",
+        "  \"plugins\": {",
+        "    \"mono@mono-marketplace\": [",
+        "      { \"scope\": \"user\", \"installPath\": \"$$cdir\", \"version\": \"$$ver\" }",
+        "    ]",
+        "  }",
+        "}",
+        "EOF",
+        "  fi",
+        "  if [ \"$$should_fail\" = \"1\" ] && [ \"$$mode\" = \"mutate_then_exit1\" ]; then",
+        "    echo 'simulated failure after partial plugin write' >&2",
+        "    exit 1",
+        "  fi",
+        "  exit 0",
+        "fi",
+        "if [ \"$${1:-}\" = \"plugin\" ] && [ \"$${2:-}\" = \"uninstall\" ]; then",
+        "  mkdir -p \"$$pdir\"",
+        "  printf '{\"version\":2,\"plugins\":{}}\\n' > \"$$inst\"",
+        "  exit 0",
+        "fi",
+        "if [ \"$${1:-}\" = \"plugin\" ] && [ \"$${2:-}\" = \"list\" ]; then",
+        "  printf '[]\\n'",
+        "  exit 0",
+        "fi",
+        "echo \"unexpected args: $$*\" >&2",
+        "exit 2",
         "",
     ]
     let script = std.text.join(lines, "\n")
@@ -123,17 +151,10 @@ priv fn read_claude_profile_ver(profile_dir: str) -> str needs { std.sys.Fs } fa
     }
 }
 
-priv fn link_python3(fake_bin: str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    for src in ["/usr/bin/python3", "/opt/homebrew/bin/python3"] {
-        if mono_kit.is_file_follow(src) {
-            let dst = "$fake_bin/python3"
-            if !mono_kit.exists_follow(dst) {
-                std.sys.Fs.symlink(src, dst) catch { e => fail mono_kit.io_err(e) }
-            }
-            return
-        }
+priv fn link_sh_tools(fake_bin: str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    for name in ["curl", "tar", "gzip", "mkdir", "cat", "sed", "head", "grep"] {
+        link_host_tool(fake_bin, name)?
     }
-    fail mono_kit.err("python3 not found")
 }
 
 test "claude-only, both Claude+Codex, multi-profile install, upgrade, rollback, and no-agents/no-git errors" {
@@ -148,11 +169,7 @@ test "claude-only, both Claude+Codex, multi-profile install, upgrade, rollback, 
 
         std.sys.Fs.make_dir_all(home)?
         std.sys.Fs.make_dir_all(fake_bin)?
-        link_host_tool(fake_bin, "curl")?
-        link_host_tool(fake_bin, "tar")?
-        link_host_tool(fake_bin, "gzip")?
-        link_host_tool(fake_bin, "env")?
-        link_python3(fake_bin)?
+        link_sh_tools(fake_bin)?
 
         let c1 = "1111111111111111111111111111111111111111"
         let c2 = "2222222222222222222222222222222222222222"
@@ -253,11 +270,7 @@ test "claude preserves key order, unknown fields, foreign entries, refuses broke
         assert_in_temp_inst(root, home)
 
         std.sys.Fs.make_dir_all(fake_bin)?
-        link_host_tool(fake_bin, "curl")?
-        link_host_tool(fake_bin, "tar")?
-        link_host_tool(fake_bin, "gzip")?
-        link_host_tool(fake_bin, "env")?
-        link_python3(fake_bin)?
+        link_sh_tools(fake_bin)?
         write_fake_git(fake_bin)?
         write_fake_claude(fake_bin)?
 
@@ -341,11 +354,7 @@ test "profile failure rolls back each profile to its own prior version, catches 
         assert_in_temp_inst(root, home)
 
         std.sys.Fs.make_dir_all(fake_bin)?
-        link_host_tool(fake_bin, "curl")?
-        link_host_tool(fake_bin, "tar")?
-        link_host_tool(fake_bin, "gzip")?
-        link_host_tool(fake_bin, "env")?
-        link_python3(fake_bin)?
+        link_sh_tools(fake_bin)?
         write_fake_git(fake_bin)?
         write_fake_claude(fake_bin)?
 
