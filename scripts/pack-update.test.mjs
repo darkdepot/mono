@@ -132,7 +132,7 @@ test('enqueue delegates to bin/mono install, preserves deploy/pack.md fields wit
   });
 
   assert.equal(seenCalls.length, 1);
-  assert.deepEqual(seenCalls[0].args, ['install', '0.116.0']);
+  assert.deepEqual(seenCalls[0].args, ['install', '0.116.0', '--antigravity']);
   assert.equal(seenCalls[0].legacyRoot, f.root);
   assert.equal(seenCalls[0].claudeDir, path.join(f.home, '.claude-work'));
 

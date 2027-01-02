@@ -354,13 +354,12 @@ test "flock contention names holder version and PID, and retention keeps current
     }
 }
 
-test "review fixes: legacy <=0.114.0 install hint, corrupted folder repair vs current/bound refusal, crash between SKILL.md and entry.json, and codex_revert" {
+test "review fixes: legacy release without archive install hint, corrupted folder repair vs current/bound refusal, crash between SKILL.md and entry.json, and codex_revert" {
     assert is_legacy_version_le_0_115("0.114.0")
     assert is_legacy_version_le_0_115("0.113.1")
     assert is_legacy_version_le_0_115("0.115.0")
     assert !is_legacy_version_le_0_115("0.115.1")
     assert !is_legacy_version_le_0_115("0.116.0")
-
     provide { std.sys.Host, mono_posix.LivePosixOps } {
         let dir = std.r#test.TempDir.with_prefix("mono-inst-r1-")?
         defer std.r#test.TempDir.close_quiet(move dir)

@@ -205,6 +205,7 @@ export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
   if (input.codexHome) args.push('--codex-home', path.resolve(input.codexHome));
   if (input.monoHome) args.push('--mono-home', path.resolve(input.monoHome));
   if (input.baseUrl) args.push('--base-url', String(input.baseUrl));
+  if (input.antigravity) args.push('--antigravity');
 
   const streamStderr = overrides.streamStderr ?? false;
   const run = overrides.runInstaller
