@@ -4,11 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { allowedFlags, commandFlags, isMain, isOwnedCanonicalDir } from './runtime.mjs';
+import { allowedFlags, commandFlags, isMain, isOwnedCanonicalDir, requireWorkingGit } from './runtime.mjs';
 import { appendCleanupLog, checkBusy, hasEntry, isPathAbsent, measureTree, oneLine, readBusySnapshot, removeMarkedDir, safeLstat, safeRealpath } from './cleanup.mjs';
 
 export const SESSION_TEMP_MARKER_FILE = '.mono-session-temp';
 export const SESSION_TEMP_ROOT_ENV = 'MONO_SESSION_TEMP_ROOT';
+const CREATE_PREFIX = '.mono-create-';
 const SWEEP_PREFIX = '.mono-sweep-';
 
 const need = (ok, message) => { if (!ok) throw new Error(message); };
@@ -96,6 +97,33 @@ function resolveWorkbenchWorktree(cwd, home) {
   return parsed && isOwnedCanonicalDir(copyPath) ? { ...parsed, worktreesRoot } : null;
 }
 
+function resolveWorktreeGitDir(copyPath, env = process.env) {
+  if (!hasEntry(path.join(copyPath, '.git'))) return null;
+  const cleanEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_')));
+  const gitBin = requireWorkingGit(cleanEnv, { cwd: copyPath });
+  const out = execFileSync(gitBin, ['-C', copyPath, 'rev-parse', '--absolute-git-dir'], {
+    cwd: copyPath, env: cleanEnv, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+  need(out && path.isAbsolute(out), `session-temp: invalid git dir for ${copyPath}`);
+  return fs.realpathSync(out);
+}
+
+function isMovedWorktreePresent(gitDir) {
+  if (gitDir === null) return false;
+  const gitdirFile = path.join(gitDir, 'gitdir');
+  let st;
+  try { st = fs.lstatSync(gitdirFile, { throwIfNoEntry: false }); }
+  catch (error) { return !(error?.code === 'ENOENT' || error?.code === 'ENOTDIR'); }
+  if (!st) return false;
+  if (st.isSymbolicLink() || !st.isFile()) return true;
+  let raw;
+  try { raw = fs.readFileSync(gitdirFile, 'utf8').trim(); }
+  catch (error) { return !(error?.code === 'ENOENT' || error?.code === 'ENOTDIR'); }
+  if (!raw || raw.includes('\0')) return true;
+  const target = path.isAbsolute(raw) ? raw : path.resolve(gitDir, raw);
+  return !isPathAbsent(target);
+}
+
 export function readSessionTempMarker(dir) {
   const markerFile = path.join(dir, SESSION_TEMP_MARKER_FILE);
   const st = safeLstat(markerFile);
@@ -103,17 +131,18 @@ export function readSessionTempMarker(dir) {
   if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return null;
   let data;
   try { data = JSON.parse(fs.readFileSync(markerFile, 'utf8')); } catch { return null; }
-  if (!data || typeof data !== 'object' || Array.isArray(data) || data.version !== 1) return null;
-  if (typeof data.worktree !== 'string' || !path.isAbsolute(data.worktree) || data.worktree.includes('\0')) return null;
-  return path.resolve(data.worktree) === data.worktree ? { version: 1, worktree: data.worktree } : null;
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.version !== 1 || !Object.hasOwn(data, 'gitDir')) return null;
+  const validAbs = value => typeof value === 'string' && path.isAbsolute(value) && !value.includes('\0') && path.resolve(value) === value;
+  if (!validAbs(data.worktree) || (data.gitDir !== null && !validAbs(data.gitDir))) return null;
+  return { version: 1, worktree: data.worktree, gitDir: data.gitDir };
 }
 
-function writeSessionTempMarker(dir, worktree) {
+function writeSessionTempMarker(dir, worktree, gitDir) {
   const markerFile = path.join(dir, SESSION_TEMP_MARKER_FILE);
   const st = safeLstat(markerFile);
   need(!st || (!st.isSymbolicLink() && st.isFile()), 'session-temp: marker path is not a regular file');
   const tmp = `${markerFile}.${process.pid}.${randomUUID()}`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, worktree })}\n`, { mode: 0o600, flag: 'wx' });
+  fs.writeFileSync(tmp, `${JSON.stringify({ version: 1, worktree, gitDir })}\n`, { mode: 0o600, flag: 'wx' });
   try { fs.renameSync(tmp, markerFile); }
   catch (error) { try { fs.unlinkSync(tmp); } catch {} throw error; }
 }
@@ -148,11 +177,11 @@ export function sessionTempDir({ cwd = process.cwd(), home, tempRoot, env = proc
     if (existing) return existing;
   }
 
-  const staging = fs.mkdtempSync(path.join(monoDir, '.mono-create-'));
+  const staging = fs.mkdtempSync(path.join(monoDir, CREATE_PREFIX));
   let published = false;
   try {
     fs.chmodSync(staging, 0o700);
-    writeSessionTempMarker(staging, wb.copyPath);
+    writeSessionTempMarker(staging, wb.copyPath, resolveWorktreeGitDir(wb.copyPath, env));
     for (const name of candidates) {
       const target = path.join(monoDir, name);
       if (hasEntry(target)) {
@@ -207,7 +236,7 @@ export function sweepSessionTempDirs({ root, home, tempRoot, env = process.env, 
       if (!marker) return null;
       const parsed = parseWorktreePath(marker.worktree, worktreesRoot);
       if (!parsed || !isOwnedCanonicalDir(worktreesRoot) || !hasAnyWorktree(worktreesRoot)) return null;
-      return isPathAbsent(parsed.copyPath) ? parsed : null;
+      return isPathAbsent(parsed.copyPath) && !isMovedWorktreePresent(marker.gitDir) ? parsed : null;
     };
 
     let busySnapshot;
@@ -217,6 +246,10 @@ export function sweepSessionTempDirs({ root, home, tempRoot, env = process.env, 
     for (const entry of entries) {
       const target = path.join(monoDir, entry);
       try {
+        if ((entry.startsWith(SWEEP_PREFIX) || entry.startsWith(CREATE_PREFIX)) && isOwnedCanonicalDir(target) && !hasEntry(path.join(target, SESSION_TEMP_MARKER_FILE))) {
+          try { fs.rmdirSync(target); } catch {}
+          continue;
+        }
         const candidate = checkCandidate(target);
         if (!candidate) continue;
         const busyCheck = checkBusy(target, getBusy(), 'session temp');
