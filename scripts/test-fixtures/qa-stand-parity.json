@@ -1,0 +1,60 @@
+{
+  "videoCheckCases": [
+    {
+      "name": "valid mp4",
+      "probeMode": "ok",
+      "decodeFail": false,
+      "expectOk": true
+    },
+    {
+      "name": "wrong container format",
+      "probeMode": "bad-format",
+      "decodeFail": false,
+      "expectOk": false,
+      "errorMatch": "главное видео не MP4"
+    },
+    {
+      "name": "truncated frames",
+      "probeMode": "truncated",
+      "decodeFail": false,
+      "expectOk": false,
+      "errorMatch": "нет изображения или оно обрезано"
+    },
+    {
+      "name": "zero packets",
+      "probeMode": "empty",
+      "decodeFail": false,
+      "expectOk": false,
+      "errorMatch": "нет изображения или оно обрезано"
+    },
+    {
+      "name": "ffprobe exit failure",
+      "probeMode": "fail",
+      "decodeFail": false,
+      "expectOk": false,
+      "errorMatch": "главное видео не читается, ffprobe"
+    },
+    {
+      "name": "ffmpeg decode failure",
+      "probeMode": "ok",
+      "decodeFail": true,
+      "expectOk": false,
+      "errorMatch": "главное видео не читается, ffmpeg"
+    }
+  ],
+  "badLiveRunUrls": [
+    { "url": "https://linear.app/space-a/issue/EX-9#comment-1", "pattern": "comment for this task" },
+    { "url": "https://linear.app/space-a/issue/EX-1/../EX-9#comment-1", "pattern": "comment for this task" },
+    { "url": "https://linear.app/space-a/issue/EX-1/..#comment-1", "pattern": "comment for this task" },
+    { "url": "https://linear.app/space-a/issue/EX-1?foo=1#comment-1", "pattern": "comment for this task" },
+    { "url": "https://linear.app/space-a/issue/EX-1", "pattern": "comment for this task" }
+  ],
+  "releaseScopeCommits": [
+    { "file": "f1.txt", "message": "ordinary fix (EX-1)" },
+    { "file": "f2.txt", "message": "chore without task key" },
+    { "file": "f3.txt", "message": "critical auth change (EX-2) P-EX-5 I-9" },
+    { "file": "f4.txt", "message": "second commit for EX-1" }
+  ],
+  "releaseScopeRisks": { "EX-1": "standard", "EX-2": "risky" },
+  "releaseScopeExpectedOrder": ["EX-2", null, "EX-1"]
+}

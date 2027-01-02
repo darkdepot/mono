@@ -65,3 +65,25 @@ int32_t mono_posix_set_cloexec(int32_t fd, int32_t enabled) {
     }
     return 0;
 }
+
+int32_t mono_posix_rmdir(const char *path) {
+    if (path == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    return rmdir(path) == 0 ? 0 : -1;
+}
+
+int32_t mono_posix_stat_blocks(const char *path, int32_t follow, uint64_t *out_blocks) {
+    if (path == NULL || out_blocks == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct stat st;
+    int rc = follow ? stat(path, &st) : lstat(path, &st);
+    if (rc != 0) {
+        return -1;
+    }
+    *out_blocks = st.st_blocks > 0 ? (uint64_t)st.st_blocks : 0;
+    return 0;
+}

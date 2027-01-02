@@ -1,0 +1,102 @@
+namespace mono_cli
+
+priv const QA_COPY_USAGE: str = "Usage: mono qa copy --root <root> --issue <KEY> --head <SHA> --source <checkout> [--base <SHA>] [--mode ship|given-version|main-final] [--scope task|project] [--name <name>] [--version <SHA>] [--launch-id <uuid>]"
+priv const QA_CLEAN_USAGE: str = "Usage: mono qa clean --root <root> --issue <KEY> [--head <SHA>] [--launch-id <uuid>] [--scope task|project]"
+priv const QA_VIDEO_USAGE: str = "Usage: mono qa video --from <recording.cast|webm> --to <main video.mp4>"
+priv const QA_RELEASE_SCOPE_USAGE: str = "Usage: mono qa release-scope --root <root> --repo <checkout> --from <previous release tag|SHA> --to <release SHA> [--risks <json|file>]"
+priv const QA_LIVE_RUN_USAGE: str = "Usage: mono qa live-run --root <root> --issue <KEY> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]"
+priv const SESSION_TEMP_USAGE: str = "Usage: mono session-temp [--cwd <dir>]"
+
+priv fn norm_path_arg(raw: str) -> str needs { std.sys.Fs } { if raw.starts_with("/") { mono_kit.current_name(raw) } else { raw.clone() } }
+
+priv struct ParsedFlags { values: Map<str, str>, bools: Set<str> }
+
+priv fn parse_stand_flags(args: Vec<str>, required: [str], optional: [str], booleans: [str], usage: str) -> Option<ParsedFlags> needs { std.sys.Stdio } fails { mono_kit.CmdError } {
+    let (values, bools, i) = (Map.new<str, str>(), Set.new<str>(), 0u64)
+    while i < args.len() {
+        let token = args[i]
+        if token == "--help" || token == "-h" { mono_kit.write_out_line(usage)?; return .None }
+        if !token.starts_with("--") { fail mono_kit.err("$usage\ninvalid argument $token") }
+        let name = token[2u64..token.len()].clone()
+        if values.lookup(name).is_some() || bools.contains(name) { fail mono_kit.err("$usage\nduplicate argument $token") }
+        if mono_settings.str_in(name, booleans) { let _ = bools.insert(move name); i = i + 1u64; continue }
+        if !mono_settings.str_in(name, required) && !mono_settings.str_in(name, optional) { fail mono_kit.err("$usage\nunknown argument $token") }
+        if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") { fail mono_kit.err("$usage\nmissing value $token") }
+        values.insert(move name, args[i + 1u64].clone())
+        i = i + 2u64
+    }
+    for j in 0u64..required.len() {
+        if (values.lookup(required[j]) ?? "").is_empty() { fail mono_kit.err("$usage\nmissing --${required[j]}") }
+    }
+    .Some(ParsedFlags { values, bools })
+}
+
+pub fn cmd_qa_copy(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps, mono_qa.HeldMutexes } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_stand_flags(args, ["root", "issue", "head", "source"], ["base", "mode", "scope", "launch-id", "name", "version", "session"], [], QA_COPY_USAGE)? else { return }
+    let res = mono_qa.create_qa_copy(mono_qa.CreateQaCopyInput {
+        root: mono_kit.resolve_abs(norm_path_arg(f.values.lookup("root") ?? ""))?,
+        issue: f.values.lookup("issue") ?? "", head: f.values.lookup("head") ?? "",
+        base: f.values.lookup("base"), mode: f.values.lookup("mode"), scope: f.values.lookup("scope") ?? "task",
+        launch_id: f.values.lookup("launch-id"), repo: norm_path_arg(f.values.lookup("source") ?? ""),
+        name: f.values.lookup("name") ?? "copy", version: f.values.lookup("version"),
+    })?
+    let out = std.json.object()
+    out.push("workspace", mono_settings.jstr(res.workspace)); out.push("copy", mono_settings.jstr(res.copy))
+    out.push("tmp", mono_settings.jstr(res.tmp)); out.push("home", mono_settings.jstr(res.home))
+    out.push("checkedHead", mono_settings.jstr(res.checked_head)); out.push("evidence", mono_settings.jstr(res.evidence)); out.push("launchId", mono_settings.jstr(res.launch_id))
+    mono_kit.write_out_line(out.finish().encode())?
+}
+
+pub fn cmd_qa_clean(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_stand_flags(args, ["root", "issue"], ["head", "launch-id", "scope", "session"], [], QA_CLEAN_USAGE)? else { return }
+    let root = mono_kit.resolve_abs(norm_path_arg(f.values.lookup("root") ?? ""))?
+    let out = mono_qa.clean_qa_workspaces(root, f.values.lookup("issue") ?? "", f.values.lookup("head"), f.values.lookup("scope"), f.values.lookup("launch-id"))?
+    mono_kit.write_out_line(out.encode())?
+}
+
+pub fn cmd_qa_video(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_stand_flags(args, ["from", "to"], ["session"], [], QA_VIDEO_USAGE)? else { return }
+    let (from, to) = (norm_path_arg(f.values.lookup("from") ?? ""), norm_path_arg(f.values.lookup("to") ?? ""))
+    let same = mono_kit.exists_follow(from) && mono_kit.exists_follow(to) && mono_qa.safe_realpath(from) == mono_qa.safe_realpath(to)
+    mono_qa.require_video_tools(if same { "mp4" } else { mono_qa.video_format_of_path(from) })?
+    let main_video = mono_qa.convert_qa_video(from, to)?
+    if (try mono_qa.check_qa_video(main_video)) is .Err(e) {
+        if !same { let _ = try mono_kit.remove_file_if_exists(main_video) }
+        fail e
+    }
+    let out = std.json.object()
+    out.push("mainVideo", mono_settings.jstr(main_video))
+    mono_kit.write_out_line(out.finish().encode())?
+}
+
+pub fn cmd_qa_release_scope(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_stand_flags(args, ["root", "repo", "from", "to"], ["risks", "session"], [], QA_RELEASE_SCOPE_USAGE)? else { return }
+    let risks: Option<std.json.Value> = match f.values.lookup("risks") {
+        .Some(raw) => {
+            let parsed = if mono_kit.trim_js(raw).starts_with("{") { mono_kit.parse_json(raw)? } else { mono_qa.read_json_lossy(mono_kit.resolve_abs(norm_path_arg(raw))?)? }
+            if !parsed.is_object() { fail mono_kit.err("QA: --risks must be a JSON object or file") }
+            .Some(move parsed)
+        },
+        .None => .None,
+    }
+    let res = mono_qa.release_scope(mono_kit.resolve_abs(norm_path_arg(f.values.lookup("root") ?? ""))?, norm_path_arg(f.values.lookup("repo") ?? ""), f.values.lookup("from") ?? "", f.values.lookup("to") ?? "", risks)?
+    mono_kit.write_out(mono_kit.format_json_pretty(res))?
+}
+
+pub fn cmd_qa_live_run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_stand_flags(args, ["root", "issue"], ["head", "outcome", "report", "reason", "session"], ["replace"], QA_LIVE_RUN_USAGE)? else { return }
+    let file = mono_qa.record_direct_live_run(
+        norm_path_arg(f.values.lookup("root") ?? ""), f.values.lookup("issue") ?? "",
+        f.values.lookup("head") ?? "", f.values.lookup("outcome") ?? "", f.values.lookup("report") ?? "",
+        f.values.lookup("reason"), f.bools.contains("replace"),
+    )?
+    let out = std.json.object()
+    out.push("file", mono_settings.jstr(file))
+    mono_kit.write_out_line(out.finish().encode())?
+}
+
+pub fn cmd_session_temp(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_stand_flags(args, [], ["cwd"], [], SESSION_TEMP_USAGE)? else { return }
+    let cwd = match f.values.lookup("cwd") { .Some(raw) => mono_kit.resolve_abs(norm_path_arg(raw))?, .None => "" }
+    mono_kit.write_out_line(mono_qa.session_temp_dir(mono_qa.SessionTempOptions { cwd })?)?
+}

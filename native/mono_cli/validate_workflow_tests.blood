@@ -25,7 +25,7 @@ priv fn wf_seed_minimal(root: str) needs { std.sys.Fs } fails { std.sys.IoError 
 }
 
 test "validate-workflow passes clean repo, supports --fast/--full/--serial/--help, and rejects bad args without spawning processes" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         let root = "/pack"
         wf_seed_minimal(root)?
         let res = validate_workflow(root)?
@@ -92,7 +92,7 @@ test "validate-workflow passes clean repo, supports --fast/--full/--serial/--hel
 }
 
 test "validate-workflow catches broken links, pack paths, reading paths, manifests, config, and frontmatter" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         let root = "/bad"
         wf_seed_minimal(root)?
         wf_put(root, "HANDBOOK.md", "# H\n\nSee [missing](references/missing.md) and [abs](/etc/hosts) and [esc](references/bad%ZZ.md).\n")?

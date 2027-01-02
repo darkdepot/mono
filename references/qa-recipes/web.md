@@ -4,7 +4,7 @@
 
 ## 1. Изолированная копия и сборка
 
-1. Собери чистую копию командой `qa.mjs copy` из [qa-recipes.md](../qa-recipes.md#копия-и-данные) (в `ship` — тестовое слияние `base` + `head`, для сравнения с `base` — второй вызов с `--name base --version <base>`).
+1. Собери чистую копию командой `bin/mono qa copy` из [qa-recipes.md](../qa-recipes.md#копия-и-данные) (в `ship` — тестовое слияние `base` + `head`, для сравнения с `base` — второй вызов с `--name base --version <base>`).
 2. **До первого скрипта** создай пустой обычный `.env` внутри копии, чтобы build/dev-скрипты не подтянули общие настройки с боевой БД. После смены версии снова проверь отсутствие remote и ссылок на боевые настройки.
 3. Установи зависимости и собери приложение из корня копии (пример):
    ```bash
@@ -51,7 +51,7 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 - После каждого ключевого шага выдерживай паузу ~3 с, чтобы результат читался на видео.
 - Переведи `video.webm` в MP4 системным `ffmpeg` (встроенный ffmpeg Playwright MP4 не пишет):
   ```bash
-  node <корень>/scripts/orchestrator/qa.mjs video --from <evidence>/playwright/.../video.webm --to <evidence>/main.mp4
+  <корень>/bin/mono qa video --from <evidence>/playwright/.../video.webm --to <evidence>/main.mp4
   ffmpeg -ss <секунда> -i <evidence>/main.mp4 -frames:v 1 <evidence>/frame.png
   ```
 - Останови стенд по сохранённому PID (`kill -INT <launcher-pid>`) и убедись, что твоих процессов, портов и контейнеров не осталось.

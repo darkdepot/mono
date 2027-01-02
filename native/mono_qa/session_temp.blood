@@ -1,0 +1,326 @@
+namespace mono_qa
+
+pub const SESSION_TEMP_MARKER_FILE: str = ".mono-session-temp"
+pub const SESSION_TEMP_ROOT_ENV: str = "MONO_SESSION_TEMP_ROOT"
+priv const CREATE_PREFIX: str = ".mono-create-"
+priv const SWEEP_PREFIX: str = ".mono-sweep-"
+
+@derive(std.Eq, std.Show)
+pub struct SessionTempMarker { pub version: i64, pub worktree: str, pub git_dir: Option<str> }
+
+@derive(std.Eq, std.Show)
+pub struct SessionTempOptions { pub cwd: str = "", pub home: Option<str> = .None, pub temp_root: Option<str> = .None }
+
+@derive(std.Eq, std.Show)
+pub struct SweepSessionTempOptions {
+    pub root: str,
+    pub home: Option<str> = .None,
+    pub temp_root: Option<str> = .None,
+    pub busy: Option<Option<BusySnapshot>> = .None,
+}
+
+priv struct WorktreeInfo { owner: str, copy_name: str, copy_path: str }
+priv struct StagedSessionTemp { target: str, staged: str, worktree: str }
+
+priv fn is_valid_segment(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.starts_with(".") && !name.contains("/") && !name.contains("\\") && !name.contains("\u{0}")
+}
+
+priv fn is_valid_canonical_abs(value: str) -> bool {
+    value.starts_with("/") && !value.contains("\u{0}") && !(value.len() > 1u64 && value.ends_with("/")) && std.path.normalize_in(.Posix, value) == value
+}
+
+priv fn read_darwin_user_temp_dir() -> str needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    for bin in ["/usr/bin/getconf", "getconf"] {
+        match (try run_cmd_interruptible(bin, ["DARWIN_USER_TEMP_DIR"], mono_kit.RunOptions { timeout_ms: 5_000u64 })) {
+            .Ok(res) => {
+                if res.timed_out { fail mono_kit.err("session-temp: getconf DARWIN_USER_TEMP_DIR timed out") }
+                if res.exit_code != .Some(0u8) { fail mono_kit.err("session-temp: getconf DARWIN_USER_TEMP_DIR failed: ${mono_kit.trim_js(res.stderr)}") }
+                let out = mono_kit.trim_js(res.stdout)
+                if !out.is_empty() { return out }
+            },
+            .Err(e) => if bin == "/usr/bin/getconf" && e.code == 1u8 && e.message.contains("No such file") { continue } else { fail e },
+        }
+    }
+    fail mono_kit.err("session-temp: getconf DARWIN_USER_TEMP_DIR returned empty path")
+}
+
+priv fn posix_tmpdir() -> str needs { std.sys.Env } {
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        if std.sys.Env.var(key) is .Some(v) {
+            if !v.is_empty() { return if v.len() > 1u64 && v.ends_with("/") { v[0u64..v.len() - 1u64].clone() } else { v } }
+        }
+    }
+    "/tmp"
+}
+
+pub fn resolve_user_temp_root(temp_root: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let raw = match temp_root {
+        .Some(r) => r.clone(),
+        .None => {
+            let allow = match std.sys.Env.var("NODE_TEST_CONTEXT") { .Some(v) => !v.is_empty(), .None => false }
+            let over = if allow { mono_kit.trim_js(std.sys.Env.var(SESSION_TEMP_ROOT_ENV) ?? "") } else { "" }
+            if !over.is_empty() { over } else if std.os.macos() { read_darwin_user_temp_dir()? } else { posix_tmpdir() }
+        },
+    }
+    if !raw.starts_with("/") { fail mono_kit.err("session-temp: absolute user temp directory required") }
+    if !mono_kit.is_dir_follow(raw) { fail mono_kit.err("session-temp: user temp directory does not exist: $raw") }
+    mono_kit.realpath_existing(raw)?
+}
+
+pub fn resolve_worktrees_root(home: str) -> Option<str> needs { std.sys.Fs, mono_posix.PosixOps } {
+    if home.is_empty() { return .None }
+    let .Some(real_home) = safe_realpath(home) else { return .None }
+    let .Some(real) = safe_realpath(std.path.join_in(.Posix, real_home, ".linear/local-coding-worker/worktrees")) else { return .None }
+    if is_owned_canonical_dir(real) { .Some(move real) } else { .None }
+}
+
+priv fn has_any_worktree(worktrees_root: str) -> bool needs { std.sys.Fs } {
+    let owners = (try std.sys.Fs.list(worktrees_root)).ok() ?? return false
+    for i in 0u64..owners.len() {
+        let owner = owners[i].name
+        if !is_valid_segment(owner) { continue }
+        let owner_dir = std.path.join_in(.Posix, worktrees_root, owner)
+        let .Some(ost) = mono_kit.lstat_opt(owner_dir) else { continue }
+        if ost.kind != std.sys.FileKind.Dir { continue }
+        let copies = (try std.sys.Fs.list(owner_dir)).ok() ?? continue
+        for j in 0u64..copies.len() {
+            if is_valid_segment(copies[j].name) {
+                if mono_kit.lstat_opt(std.path.join_in(.Posix, owner_dir, copies[j].name)) is .Some(cst) {
+                    if cst.kind == std.sys.FileKind.Dir { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_worktree_path(worktree_path: str, worktrees_root: str) -> Option<WorktreeInfo> needs { std.sys.Fs } {
+    if !is_valid_canonical_abs(worktree_path) { return .None }
+    let prefix = if worktrees_root.ends_with("/") { worktrees_root.clone() } else { "$worktrees_root/" }
+    if !worktree_path.starts_with(prefix) { return .None }
+    let rel = worktree_path[prefix.len()..worktree_path.len()].clone()
+    let parts = rel.split("/")
+    if parts.len() != 2u64 || !is_valid_segment(parts[0]) || !is_valid_segment(parts[1]) { return .None }
+    let owner_dir = std.path.join_in(.Posix, worktrees_root, parts[0])
+    if std.path.join_in(.Posix, owner_dir, parts[1]) != worktree_path { return .None }
+    if mono_kit.lstat_opt(owner_dir) is .Some(ost) { if ost.kind != std.sys.FileKind.Dir { return .None } }
+    .Some(WorktreeInfo { owner: parts[0].clone(), copy_name: parts[1].clone(), copy_path: worktree_path.clone() })
+}
+
+priv fn resolve_workbench_worktree(cwd: str, home: str) -> Option<WorktreeInfo> needs { std.sys.Fs, mono_posix.PosixOps } {
+    let .Some(wt_root) = resolve_worktrees_root(home) else { return .None }
+    let .Some(real_cwd) = safe_realpath(cwd) else { return .None }
+    let prefix = if wt_root.ends_with("/") { wt_root.clone() } else { "$wt_root/" }
+    if !real_cwd.starts_with(prefix) { return .None }
+    let rel = real_cwd[prefix.len()..real_cwd.len()].clone()
+    let parts = rel.split("/")
+    if parts.len() < 2u64 { return .None }
+    let copy_path = path_of(wt_root, [parts[0].clone(), parts[1].clone()])
+    let .Some(parsed) = parse_worktree_path(copy_path, wt_root) else { return .None }
+    if is_owned_canonical_dir(copy_path) { .Some(move parsed) } else { .None }
+}
+
+priv fn env_without_git(extra: Vec<(str, str)> = []) -> Vec<str> needs { std.sys.Env } {
+    let (skip, out): (Set<str>, Vec<str>) = (Set.new<str>(), [])
+    for i in 0u64..extra.len() { let _ = skip.insert(extra[i].0.clone()) }
+    for (k, v) in std.sys.Env.vars() { if !k.starts_with("GIT_") && !skip.contains(k) { out.push("$k=$v") } }
+    for i in 0u64..extra.len() { out.push("${extra[i].0}=${extra[i].1}") }
+    out
+}
+
+priv fn resolve_worktree_git_dir(copy_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    if !has_entry(std.path.join_in(.Posix, copy_path, ".git"))? { return .None }
+    let opts = mono_kit.RunOptions { cwd: copy_path.clone(), env: .Some(env_without_git()), timeout_ms: 5_000u64 }
+    let res = run_cmd_interruptible(mono_kit.require_working_git()?, ["-C", copy_path.clone(), "rev-parse", "--absolute-git-dir"], opts)?
+    if res.timed_out || res.exit_code != .Some(0u8) {
+        fail mono_kit.err("session-temp: git rev-parse failed for $copy_path: ${mono_kit.trim_js(res.stderr)}")
+    }
+    let out = mono_kit.trim_js(res.stdout)
+    if !out.starts_with("/") { fail mono_kit.err("session-temp: invalid git dir for $copy_path") }
+    .Some(mono_kit.realpath_existing(out)?)
+}
+
+priv fn is_moved_worktree_present(git_dir: Option<str>) -> bool needs { std.sys.Fs } {
+    let .Some(gd) = git_dir else { return false }
+    let gitdir_file = std.path.join_in(.Posix, gd, "gitdir")
+    let st = match (try std.sys.Fs.lstat(gitdir_file)) { .Ok(s) => s, .Err(e) => return !is_not_found_or_not_dir(e) }
+    if st.kind != std.sys.FileKind.File { return true }
+    let bytes = match (try std.sys.Fs.read(gitdir_file)) { .Ok(b) => b, .Err(e) => return !is_not_found_or_not_dir(e) }
+    let raw = mono_kit.trim_js(std.text.from_utf8_lossy(bytes))
+    if raw.is_empty() || raw.contains("\u{0}") { return true }
+    !is_path_absent(if raw.starts_with("/") { raw } else { mono_kit.resolve_lexical(gd, raw) })
+}
+
+pub fn read_session_temp_marker(dir: str) -> Option<SessionTempMarker> needs { std.sys.Fs, mono_posix.PosixOps } {
+    let mf = std.path.join_in(.Posix, dir, SESSION_TEMP_MARKER_FILE)
+    let .Some(st) = mono_kit.lstat_opt(mf) else { return .None }
+    if st.kind != std.sys.FileKind.File { return .None }
+    let uid = mono_posix.PosixOps.stat_uid(mf, false) catch { std.os.Errno { .. } => return .None }
+    if uid != mono_posix.PosixOps.euid() { return .None }
+    let data = (try read_json_lossy(mf)).ok() ?? return .None
+    if !data.is_object() { return .None }
+    if mono_settings.as_js_safe_int(jget(data, "version")) != .Some(1i64) { return .None }
+    let .Some(gd_val) = mono_settings.obj_get(data, "gitDir") else { return .None }
+    let git_dir: Option<str> = if gd_val.is_null() { .None } else {
+        let .Some(gs) = gd_val.as_str() else { return .None }
+        if !is_valid_canonical_abs(gs) { return .None }
+        .Some(move gs)
+    }
+    let .Some(wt) = mono_kit.json_str(data, "worktree") else { return .None }
+    if !is_valid_canonical_abs(wt) { return .None }
+    .Some(SessionTempMarker { version: 1i64, worktree: wt, git_dir })
+}
+
+priv fn write_session_temp_marker(dir: str, worktree: str, git_dir: Option<str>) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let mf = std.path.join_in(.Posix, dir, SESSION_TEMP_MARKER_FILE)
+    if mono_kit.lstat_opt(mf) is .Some(st) {
+        if st.kind != std.sys.FileKind.File { fail mono_kit.err("session-temp: marker path is not a regular file") }
+    }
+    let b = std.json.object()
+    b.push("version", std.json.Value.from_i64(1i64))
+    b.push("worktree", mono_settings.jstr(worktree))
+    b.push("gitDir", mono_settings.jopt_str(git_dir))
+    mono_kit.write_atomic_text(mf, "${b.finish().encode()}\n", mono_kit.MODE_FILE_PRIVATE, false)?
+}
+
+priv fn reuse_session_temp(target: str, expected_worktree: str) -> Option<str> needs { std.sys.Fs, mono_posix.PosixOps } {
+    if !is_owned_canonical_dir(target) { return .None }
+    let .Some(marker) = read_session_temp_marker(target) else { return .None }
+    if marker.worktree != expected_worktree { return .None }
+    let _ = try mono_posix.PosixOps.chmod(target, mono_kit.MODE_DIR_PRIVATE)
+    .Some(target.clone())
+}
+
+pub fn session_temp_dir(opts: SessionTempOptions = SessionTempOptions {}) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let base_temp = resolve_user_temp_root(opts.temp_root)?
+    let cwd = mono_kit.resolve_abs(if opts.cwd.is_empty() { "." } else { opts.cwd })?
+    let .Some(wb) = resolve_workbench_worktree(cwd, opts.home ?? (std.sys.Env.var("HOME") ?? "")) else {
+        return mono_kit.realpath_existing(mkdtemp_private(base_temp, "mono-tmp-", 6u64)?)?
+    }
+    let mono_dir = std.path.join_in(.Posix, base_temp, "mono")
+    if !has_entry(mono_dir)? {
+        match (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(mono_dir), mono_kit.MODE_DIR_PRIVATE)) {
+            .Ok(_) | .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => (),
+            .Err(e) => fail mono_kit.io_err(e),
+        }
+    }
+    if !is_owned_canonical_dir(mono_dir) { fail mono_kit.err("session-temp: container is not an owned canonical directory: $mono_dir") }
+    mono_posix.PosixOps.chmod(mono_dir, mono_kit.MODE_DIR_PRIVATE) catch {
+        std.os.Errno { code } => fail mono_kit.err("session-temp: chmod $mono_dir failed (errno $code)"),
+    }
+    let primary = "${wb.owner}-${wb.copy_name}"
+    let candidates: Vec<str> = [primary.clone(), "$primary-${mono_kit.sha256_str(wb.copy_path)[0u64..8u64]}"]
+    for i in 0u64..candidates.len() {
+        if reuse_session_temp(std.path.join_in(.Posix, mono_dir, candidates[i]), wb.copy_path) is .Some(ex) { return ex }
+    }
+    let (staging, published) = (mkdtemp_private(mono_dir, CREATE_PREFIX, 6u64)?, false)
+    defer { if !published { let _ = try mono_kit.remove_tree(staging) } }
+    write_session_temp_marker(staging, wb.copy_path, resolve_worktree_git_dir(wb.copy_path)?)?
+    for i in 0u64..candidates.len() {
+        let target = std.path.join_in(.Posix, mono_dir, candidates[i])
+        if has_entry(target)? {
+            if reuse_session_temp(target, wb.copy_path) is .Some(ex) { return ex }
+            continue
+        }
+        match (try std.sys.Fs.rename(staging, target)) {
+            .Ok(_) => { published = true; return mono_kit.realpath_existing(target)? },
+            .Err(std.sys.IoError { kind, .. }) => {
+                let is_conflict = match kind {
+                    std.sys.IoKind.Exists | std.sys.IoKind.NotEmpty => true,
+                    std.sys.IoKind.Other { code } => code == 20i32 || code == 17i32 || code == 39i32 || code == 66i32,
+                    _ => false,
+                }
+                if is_conflict { if reuse_session_temp(target, wb.copy_path) is .Some(ex) { return ex }; continue }
+                fail mono_kit.err("session-temp: rename failed: ${kind.message()}")
+            },
+        }
+    }
+    fail mono_kit.err("session-temp: cannot allocate temp directory for ${wb.copy_path}; existing entries conflict")
+}
+
+priv fn log_session_temp(root: str, target: Option<str>, worktree: Option<str>, action: str, reason: str, files: u64 = 0u64, bytes: u64 = 0u64) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let b = std.json.object()
+    b.push("at", mono_settings.jstr(now_iso_utc()))
+    b.push("kind", mono_settings.jstr("session-temp"))
+    b.push("issue", std.json.Value.Null); b.push("attempt", std.json.Value.Null); b.push("launchId", std.json.Value.Null)
+    b.push("path", mono_settings.jopt_str(target))
+    if worktree is .Some(wt) { b.push("worktree", mono_settings.jstr(wt)) }
+    b.push("action", mono_settings.jstr(action)); b.push("reason", mono_settings.jstr(reason))
+    b.push("files", std.json.Value.from_u64(files)); b.push("bytes", std.json.Value.from_u64(bytes))
+    append_cleanup_log(root, b.finish())
+}
+
+priv fn check_session_temp_candidate(target: str, mono_dir: str, worktrees_root: str) -> Option<WorktreeInfo> needs { std.sys.Fs, mono_posix.PosixOps } {
+    let parent = std.path.parent_in(.Posix, target) catch { NotFound {} => return .None }
+    if parent != mono_dir || !is_owned_canonical_dir(target) { return .None }
+    let .Some(marker) = read_session_temp_marker(target) else { return .None }
+    let .Some(parsed) = parse_worktree_path(marker.worktree, worktrees_root) else { return .None }
+    if !is_owned_canonical_dir(worktrees_root) || !has_any_worktree(worktrees_root) { return .None }
+    if is_path_absent(parsed.copy_path) && !is_moved_worktree_present(marker.git_dir) { .Some(move parsed) } else { .None }
+}
+
+pub fn sweep_session_temp_dirs(opts: SweepSessionTempOptions) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } {
+    let rows: Vec<std.json.Value> = []
+    let run = try {
+        let mono_dir = std.path.join_in(.Posix, resolve_user_temp_root(opts.temp_root)?, "mono")
+        if !has_entry(mono_dir)? { return rows }
+        if !is_owned_canonical_dir(mono_dir) {
+            rows.push(log_session_temp(opts.root, .Some(mono_dir), .None, "keep", "session temp container is not an owned canonical directory"))
+            return rows
+        }
+        let .Some(wt_root) = resolve_worktrees_root(opts.home ?? (std.sys.Env.var("HOME") ?? "")) else { return rows }
+        if !has_any_worktree(wt_root) { return rows }
+        let entries = read_dir_sorted(mono_dir)?
+        let (busy_loaded, busy_cache, staged_list): (bool, Option<BusySnapshot>, Vec<StagedSessionTemp>) = (opts.busy.is_some(), match opts.busy { .Some(s) => s.clone(), .None => .None }, [])
+        for i in 0u64..entries.len() {
+            let (entry, target) = (entries[i].clone(), std.path.join_in(.Posix, mono_dir, entries[i]))
+            let step = try {
+                if (entry.starts_with(SWEEP_PREFIX) || entry.starts_with(CREATE_PREFIX)) && is_owned_canonical_dir(target) && !has_entry(std.path.join_in(.Posix, target, SESSION_TEMP_MARKER_FILE))? {
+                    let _ = try mono_posix.PosixOps.rmdir(target); continue
+                }
+                let .Some(cand) = check_session_temp_candidate(target, mono_dir, wt_root) else { continue }
+                if !busy_loaded { busy_cache = read_busy_snapshot(); busy_loaded = true }
+                let bc = check_busy(target, busy_cache, "session temp")
+                if !bc.ok { rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", bc.reason)); continue }
+                if !is_owned_canonical_dir(mono_dir) {
+                    rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "session temp container changed before remove")); continue
+                }
+                let staged = target.clone()
+                if !entry.starts_with(SWEEP_PREFIX) {
+                    if !(match check_session_temp_candidate(target, mono_dir, wt_root) { .Some(r) => r.copy_path == cand.copy_path, .None => false }) {
+                        rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "session temp state changed before remove")); continue
+                    }
+                    let uuid = std.Uuid.v4() catch { std.os.Errno { code } => fail mono_kit.err("UUID failed (errno $code)") }
+                    staged = std.path.join_in(.Posix, mono_dir, "$SWEEP_PREFIX${uuid.text()}")
+                    match (try std.sys.Fs.rename(target, staged)) {
+                        .Ok(_) => (), .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => continue,
+                        .Err(e) => { rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "rename failed: ${one_line(e.kind.message())}")); continue },
+                    }
+                    if !(match check_session_temp_candidate(staged, mono_dir, wt_root) { .Some(r) => r.copy_path == cand.copy_path, .None => false }) {
+                        if !((try has_entry(target)).ok() ?? true) { let _ = try std.sys.Fs.rename(staged, target) }
+                        rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "session temp worktree reappeared before remove")); continue
+                    }
+                }
+                staged_list.push(StagedSessionTemp { target: target.clone(), staged, worktree: cand.copy_path })
+            }
+            if step is .Err(e) { rows.push(log_session_temp(opts.root, .Some(target), .None, "keep", "error: ${one_line(e.message)}")) }
+        }
+        for i in 0u64..staged_list.len() {
+            let it = staged_list[i]
+            let rm_step = try {
+                let stats = measure_tree(it.staged)
+                if (try remove_marked_dir(it.staged, SESSION_TEMP_MARKER_FILE)) is .Err(e) {
+                    rows.push(log_session_temp(opts.root, .Some(it.target.clone()), .Some(it.worktree.clone()), "keep", "remove failed: ${one_line(e.message)}")); continue
+                }
+                if has_entry(it.staged)? {
+                    rows.push(log_session_temp(opts.root, .Some(it.target.clone()), .Some(it.worktree.clone()), "keep", "session temp still exists after remove")); continue
+                }
+                rows.push(log_session_temp(opts.root, .Some(it.target.clone()), .Some(it.worktree.clone()), "remove", "session temp", stats.files, stats.bytes))
+            }
+            if rm_step is .Err(e) { rows.push(log_session_temp(opts.root, .Some(it.target.clone()), .Some(it.worktree.clone()), "keep", "error: ${one_line(e.message)}")) }
+        }
+    }
+    if run is .Err(e) { rows.push(log_session_temp(opts.root, .None, .None, "keep", "error: ${one_line(e.message)}")) }
+    rows
+}

@@ -20,6 +20,7 @@ import { checkWatcher, registeredCheckout, registrations, selectProduct } from '
 import { NEW_LINEAR_READ_TOOLS } from './linear-tools.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
 import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { CONFIG_FILE, packDefaults } from './settings.mjs';
@@ -1005,9 +1006,9 @@ test('Antigravity and Codex Workbench sessions pass host, workbench-install, pro
     assert.equal(prod.linearTeam, 'Cloud House');
     assert.equal(prod.workbench.repository, 'sample-0/app');
     const head = '1'.repeat(40);
-    const command = (name, ...args) => f.run([path.join(f.agyPack, 'scripts/orchestrator', name + '.mjs'), ...args]);
-    assert.ok(ok(command('qa', 'live-run', '--root', f.root, '--issue', task.id, '--head', head, '--outcome', 'passed',
-      '--report', `https://linear.app/test-space/issue/${task.id}#comment-ok`)).file);
+    const liveRun = spawnSync(MONO_LAUNCHER, ['qa', 'live-run', '--root', f.root, '--issue', task.id, '--head', head, '--outcome', 'passed',
+      '--report', `https://linear.app/test-space/issue/${task.id}#comment-ok`], { encoding: 'utf8', env: monoLauncherEnv(f.env) });
+    assert.ok(ok(liveRun).file);
     assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'neither client may touch ~/.claude');
   }
 });
@@ -1113,7 +1114,7 @@ test('MONO-901 AE6 custom profile outside ~/.claude* without Mono checkout passe
 
 test('MONO-1403: renamed linearTeam updates product output and passes QA and checkWatcher', t => {
   const f = fixture(t, 'claude');
-  const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
+  const monoQa = (...args) => spawnSync(MONO_LAUNCHER, ['qa', ...args], { encoding: 'utf8', env: monoLauncherEnv(f.env) });
   const currentConfig = JSON.parse(fs.readFileSync(f.file, 'utf8'));
   write(f.file, { ...currentConfig, linearTeam: 'Renamed Team' });
   const productBinding = f.ready.products[0].binding;
@@ -1126,15 +1127,15 @@ test('MONO-1403: renamed linearTeam updates product output and passes QA and che
   const head = '1'.repeat(40);
 
   for (const key of ['Q-1', 'REN-1']) {
-    ok(command('qa', 'live-run', '--root', f.root, '--issue', key, '--head', head, '--outcome', 'passed',
+    ok(monoQa('live-run', '--root', f.root, '--issue', key, '--head', head, '--outcome', 'passed',
       '--report', `https://linear.app/test-space/issue/${key}#comment-ok`));
   }
 
   // Direct live-run --replace accepts canonical Linear URLs in the same workspace and refuses
   // another issue key, another Linear workspace with the same issue key, or non-canonical hrefs.
-  ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck',
+  ok(monoQa('live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck',
     '--report', 'https://linear.app/test-space/issue/REN-1#comment-new'));
-  ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck-slug',
+  ok(monoQa('live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck-slug',
     '--report', 'https://linear.app/test-space/issue/REN-1/slug#comment-new'));
   for (const [badUrl, pattern] of [
     ['https://linear.app/test-space/issue/REN-2#comment-new', /comment for this task/],
@@ -1142,7 +1143,7 @@ test('MONO-1403: renamed linearTeam updates product output and passes QA and che
     ['https://linear.app/test-space/issue/REN-1/../REN-2', /comment for this task/],
     ['https://linear.app/test-space/issue/REN-1/..#comment-new', /comment for this task/],
   ]) {
-    const res = command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl);
+    const res = monoQa('live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl);
     assert.equal(res.status, 1, badUrl);
     assert.match(res.stderr, pattern, badUrl);
   }

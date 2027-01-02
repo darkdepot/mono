@@ -1,0 +1,390 @@
+namespace mono_qa
+
+priv const DATA_PREFIX: str = "/System/Volumes/Data"
+priv const ENOTDIR_CODE: i32 = 20i32
+priv const ALNUM: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+@derive(std.Eq, std.Show)
+pub struct BusySnapshot { pub cwds: Vec<str>, pub commands: Vec<str> }
+
+@derive(std.Eq, std.Show)
+pub struct BusyCheck { pub ok: bool, pub reason: str }
+
+@derive(std.Eq, std.Show, Copy)
+pub struct TreeStats { pub files: u64, pub bytes: u64 }
+
+pub fn is_not_found_or_not_dir(e: std.sys.IoError) -> bool {
+    match e.kind { std.sys.IoKind.NotFound => true, std.sys.IoKind.Other { code } => code == ENOTDIR_CODE, _ => false }
+}
+
+pub fn read_json_lossy(path: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    mono_kit.parse_json(mono_kit.read_text_lossy(path)?)?
+}
+
+pub fn one_line(text: str) -> str {
+    let (out, in_ws, started) = (std.text.Builder.new(), false, false)
+    for ch in text.chars() {
+        if mono_kit.is_js_whitespace(ch) { if started { in_ws = true } }
+        else { if in_ws { out.push_str(" "); in_ws = false }; out.push_char(ch); started = true }
+    }
+    out.finish()
+}
+
+pub fn has_entry(target: str) -> bool needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    match (try std.sys.Fs.lstat(target)) {
+        .Ok(_) => true,
+        .Err(e) => if is_not_found_or_not_dir(e) { false } else { fail mono_kit.io_err(e) },
+    }
+}
+
+pub fn is_path_absent(target: str) -> bool needs { std.sys.Fs } {
+    target.starts_with("/") && match (try std.sys.Fs.lstat(target)) { .Ok(_) => false, .Err(e) => is_not_found_or_not_dir(e) }
+}
+
+pub fn safe_realpath(target: str) -> Option<str> needs { std.sys.Fs } { (try mono_kit.realpath_existing(target)).ok() }
+
+pub fn is_owned_canonical_dir(target: str) -> bool needs { std.sys.Fs, mono_posix.PosixOps } {
+    if !target.starts_with("/") { return false }
+    let .Some(st) = mono_kit.lstat_opt(target) else { return false }
+    if st.kind != std.sys.FileKind.Dir { return false }
+    let uid = mono_posix.PosixOps.stat_uid(target, false) catch { std.os.Errno { .. } => return false }
+    uid == mono_posix.PosixOps.euid() && safe_realpath(target) == .Some(target.clone())
+}
+
+pub fn resolved_location(file: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if !file.starts_with("/") { fail mono_kit.err("absolute evidence/root/worktree paths required") }
+    if mono_kit.exists_follow(file) { if safe_realpath(file) is .Some(r) { return move r } }
+    let parent = std.path.parent_in(.Posix, file) catch { NotFound {} => return file.clone() }
+    if parent.is_empty() || parent == file { return file.clone() }
+    let base = std.path.file_name_in(.Posix, file) catch { NotFound {} => return file.clone() }
+    std.path.join_in(.Posix, resolved_location(parent)?, base)
+}
+
+priv fn strip_data(p: str) -> str {
+    if std.os.macos() && p.starts_with("$DATA_PREFIX/") { p[DATA_PREFIX.len()..p.len()].clone() } else { p.clone() }
+}
+
+priv fn norm_path_key(p: str) -> str { if std.os.macos() { std.text.lower(strip_data(p)) } else { p.clone() } }
+
+priv fn is_same_or_inside(parent: str, candidate: str) -> bool {
+    let (p, c) = (norm_path_key(parent), norm_path_key(candidate))
+    c == p || c.starts_with(if p.ends_with("/") { p } else { "$p/" })
+}
+
+priv struct PathAnchor { resolved: str, anchor: str, inode_key: Option<str>, tail: Vec<str> }
+
+priv fn path_anchor(target: str) -> PathAnchor needs { std.sys.Fs } {
+    let resolved = resolved_location(target) catch { mono_kit.CmdError { .. } => std.path.normalize_in(.Posix, target) }
+    let (tail_rev, cur, inode_key): (Vec<str>, str, Option<str>) = ([], resolved.clone(), .None)
+    loop {
+        if mono_kit.lstat_opt(cur) is .Some(st) { inode_key = .Some("${st.dev}:${st.inode}"); break }
+        let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => break }
+        if parent.is_empty() || parent == cur { break }
+        if (try std.path.file_name_in(.Posix, cur)) is .Ok(b) { tail_rev.push(move b) }
+        cur = move parent
+    }
+    let tail: Vec<str> = []
+    let i = tail_rev.len()
+    while i > 0u64 { i = i - 1u64; tail.push(norm_path_key(tail_rev[i])) }
+    PathAnchor { resolved, anchor: cur, inode_key, tail }
+}
+
+pub fn is_same_or_ancestor_path(ancestor: str, target: str) -> bool needs { std.sys.Fs } {
+    let (a, t) = (path_anchor(ancestor), path_anchor(target))
+    if a.inode_key is .Some(ak) {
+        if t.inode_key is .Some(tk) {
+            if !a.tail.is_empty() {
+                if ak == tk && a.tail.len() <= t.tail.len() {
+                    let ok = true
+                    for i in 0u64..a.tail.len() { if a.tail[i] != t.tail[i] { ok = false; break } }
+                    if ok { return true }
+                }
+            } else {
+                let cur = t.anchor.clone()
+                loop {
+                    if mono_kit.lstat_opt(cur) is .Some(st) { if "${st.dev}:${st.inode}" == ak { return true } }
+                    let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => break }
+                    if parent.is_empty() || parent == cur { break }
+                    cur = move parent
+                }
+            }
+        }
+    }
+    is_same_or_inside(a.resolved, t.resolved)
+}
+
+pub fn append_cleanup_log(root: str, row: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    if root.starts_with("/") {
+        if mono_kit.lstat_opt(root) is .Some(st) {
+            if st.kind == std.sys.FileKind.Dir {
+                let p = std.path.OsPath.from_str(std.path.join_in(.Posix, root, "cleanup.jsonl"))
+                if (try std.sys.Fs.open_mode_os(p, std.sys.OpenHow.Append, mono_kit.MODE_FILE_PRIVATE)) is .Ok(fd) {
+                    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str("${row.encode()}\n"))
+                    std.sys.Fs.close_quiet(move fd)
+                }
+            }
+        }
+    }
+    row.clone()
+}
+
+pub fn remove_marked_dir(target: str, marker_name: str) needs { std.sys.Fs, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let entries = std.sys.Fs.list(target) catch { e => fail mono_kit.io_err(e) }
+    for i in 0u64..entries.len() {
+        if entries[i].name != marker_name { mono_kit.remove_tree(std.path.join_in(.Posix, target, entries[i].name))? }
+    }
+    let marker_file = std.path.join_in(.Posix, target, marker_name)
+    if has_entry(marker_file)? { std.sys.Fs.remove(marker_file) catch { e => fail mono_kit.io_err(e) } }
+    mono_posix.PosixOps.rmdir(target) catch { std.os.Errno { code } => fail mono_kit.err("rmdir $target failed (errno $code)") }
+}
+
+pub fn measure_tree(root_path: str) -> TreeStats needs { std.sys.Fs, mono_posix.PosixOps } {
+    let (files, bytes, seen, stack): (u64, u64, Set<str>, Vec<str>) = (0u64, 0u64, Set.new<str>(), [root_path.clone()])
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound {} => break }
+        let .Some(st) = mono_kit.lstat_opt(cur) else { continue }
+        if st.kind != std.sys.FileKind.Dir {
+            files = files + 1u64
+            if st.nlink > 1u64 && !seen.insert("${st.dev}:${st.inode}") { continue }
+            bytes = bytes + match (try mono_posix.PosixOps.stat_blocks(cur, false)) { .Ok(bl) => bl * 512u64, .Err(_) => st.len }
+        } else if (try std.sys.Fs.list(cur)) is .Ok(entries) {
+            for i in 0u64..entries.len() { stack.push(std.path.join_in(.Posix, cur, entries[i].name)) }
+        }
+    }
+    TreeStats { files, bytes }
+}
+
+pub fn read_dir_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        e => if is_not_found_or_not_dir(e) { return [] } else { fail mono_kit.io_err(e) },
+    }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() { names.push(entries[i].name.clone()) }
+    names.sort()
+    names
+}
+
+pub fn mkdtemp_private(parent: str, prefix: str, rand_len: u64 = 6u64) -> str needs { std.sys.Fs, std.sys.Random, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let bytes: [u8] = ALNUM
+    for _ in 0u64..128u64 {
+        let raw = std.sys.Random.bytes(rand_len) catch { std.os.Errno { code } => fail mono_kit.err("random failed (errno $code)") }
+        let suffix = std.bytes.Bytes.with_capacity(rand_len)
+        for i in 0u64..rand_len { suffix.push_byte(bytes[raw[i].to_u64() % bytes.len()]) }
+        let cand = std.path.join_in(.Posix, parent, "$prefix${suffix.into_str_lossy()}")
+        match (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(cand), mono_kit.MODE_DIR_PRIVATE)) {
+            .Ok(_) => { let _ = try mono_posix.PosixOps.chmod(cand, mono_kit.MODE_DIR_PRIVATE); return cand },
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => continue,
+            .Err(e) => fail mono_kit.io_err(e),
+        }
+    }
+    fail mono_kit.err("cannot allocate temporary directory in $parent")
+}
+
+pub fn run_cmd_interruptible(
+    program: str,
+    args: Vec<str>,
+    opts: mono_kit.RunOptions = mono_kit.RunOptions {},
+) -> mono_kit.RunOutput needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { e => fail mono_kit.io_err(e) }
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) {
+        fail mono_kit.err_code(128u8 + sig.number().to_u8(), "interrupted by signal ${sig.number()}")
+    }
+    if !std.sys.allows_native_spawn() { return mono_kit.run_cmd(program, args, opts)? }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !opts.cwd.is_empty() { std.sys.in_dir(mut cmd, opts.cwd) }
+    cmd.env = opts.env.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
+    let (out_buf, err_buf, out_eof, err_eof) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), false, false)
+    let (start_ns, timeout_ns) = (std.sys.Clock.now(), if opts.timeout_ms > 0u64 { opts.timeout_ms * 1_000_000u64 } else { 0u64 })
+    loop {
+        if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) {
+            child.abort()
+            fail mono_kit.err_code(128u8 + sig.number().to_u8(), "interrupted by signal ${sig.number()}")
+        }
+        if timeout_ns > 0u64 && std.sys.Clock.now() - start_ns >= timeout_ns {
+            child.abort()
+            return mono_kit.RunOutput { status: std.sys.Exit.Unknown, exit_code: .None, stdout: out_buf.into_str_lossy(), stderr: err_buf.into_str_lossy(), timed_out: true }
+        }
+        let got_out = false
+        if !out_eof {
+            match (try child.read_stdout_within(mut out_buf, 20_000_000u64)) {
+                .Ok(0u64) => out_eof = true, .Ok(_) => got_out = true,
+                .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (), .Err(_) => out_eof = true,
+            }
+        }
+        if !err_eof {
+            match (try child.read_stderr_within(mut err_buf, if got_out { 1_000_000u64 } else { 20_000_000u64 })) {
+                .Ok(0u64) => err_eof = true, .Ok(_) => (),
+                .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (), .Err(_) => err_eof = true,
+            }
+        }
+        let exited = if out_eof && err_eof { (try child.wait_within(20_000_000u64)).ok() ?? .None } else { (try child.try_wait()).ok() ?? .None }
+        if exited.is_some() {
+            let rem = child.close() catch { e => fail mono_kit.io_err(e) }
+            if !rem.stdout.is_empty() { out_buf.push_str(rem.stdout) }
+            if !rem.stderr.is_empty() { err_buf.push_str(rem.stderr) }
+            let exit_code: Option<u8> = match rem.status { std.sys.Exit.Code { code } => .Some(code), _ => .None }
+            return mono_kit.RunOutput { status: rem.status, exit_code, stdout: out_buf.into_str_lossy(), stderr: err_buf.into_str_lossy(), timed_out: false }
+        }
+    }
+}
+
+pub fn parse_lsof_cwds(stdout: str, self_pid: u32) -> Option<Vec<str>> {
+    let (seen, paths, pid, fd, seen_self): (Set<str>, Vec<str>, Option<u32>, str, bool) = (Set.new<str>(), [], .None, "", false)
+    for raw in stdout.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0u64..raw.len() - 1u64] } else { raw }
+        if line.starts_with("p") {
+            let n: Option<u64> = try std.num.parse_u64(line[1u64..line.len()])
+            pid = match n { .Some(v) => if v <= 4_294_967_295u64 { .Some(v.to_u32()) } else { .None }, .None => .None }
+            fd = ""
+        } else if line.starts_with("f") {
+            fd = line[1u64..line.len()].clone()
+        } else if line.starts_with("n/") {
+            if pid is .Some(p) {
+                if p == self_pid { if fd == "cwd" { seen_self = true } }
+                else { let v = line[1u64..line.len()].clone(); if seen.insert(v.clone()) { paths.push(move v) } }
+            }
+        }
+    }
+    if seen_self { .Some(move paths) } else { .None }
+}
+
+pub fn parse_ps_commands(stdout: str, self_pid: u32) -> Option<Vec<str>> {
+    let re = mono_kit.compile_re("^\\s*([0-9]+)\\s+(\\S+)\\s+(.*)$") catch { mono_kit.CmdError { .. } => return .None }
+    let (commands, seen_self): (Vec<str>, bool) = ([], false)
+    for raw in stdout.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0u64..raw.len() - 1u64] } else { raw }
+        let .Some(caps) = re.captures(line) else { continue }
+        let (.Some(pid_s), .Some(stat_s)) = (caps.text(line, 1u64), caps.text(line, 2u64)) else { continue }
+        let pid_opt: Option<u64> = try std.num.parse_u64(pid_s)
+        let .Some(pid_u64) = pid_opt else { continue }
+        if pid_u64 == self_pid.to_u64() { seen_self = true; continue }
+        let cmd_s = mono_kit.trim_js(caps.text(line, 3u64) ?? "")
+        if !stat_s.starts_with("Z") && !cmd_s.is_empty() { commands.push(move cmd_s) }
+    }
+    if seen_self { .Some(move commands) } else { .None }
+}
+
+priv fn read_process_paths(timeout_ms: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if timeout_ms == 0u64 { return .None }
+    let self_pid = std.sys.Process.pid()
+    if std.os.target() is .Linux {
+        let entries = (try std.sys.Fs.list("/proc")).ok() ?? return .None
+        let (seen, paths, seen_self): (Set<str>, Vec<str>, bool) = (Set.new<str>(), [], false)
+        let num_re = mono_kit.compile_re("^[0-9]+$") catch { mono_kit.CmdError { .. } => return .None }
+        for i in 0u64..entries.len() {
+            let entry = entries[i].name
+            if !regex.is_match(num_re, entry) { continue }
+            let pid_opt: Option<u64> = try std.num.parse_u64(entry)
+            let .Some(pid_u64) = pid_opt else { continue }
+            if (try std.sys.Fs.read_link("/proc/$entry/cwd")) is .Ok(cwd) {
+                if cwd.starts_with("/") {
+                    if pid_u64 == self_pid.to_u64() { seen_self = true }
+                    else if seen.insert(cwd.clone()) { paths.push(move cwd) }
+                }
+            }
+            if pid_u64 == self_pid.to_u64() { continue }
+            if (try std.sys.Fs.list("/proc/$entry/fd")) is .Ok(fds) {
+                for j in 0u64..fds.len() {
+                    if (try std.sys.Fs.read_link("/proc/$entry/fd/${fds[j].name}")) is .Ok(link) {
+                        if link.starts_with("/") && seen.insert(link.clone()) { paths.push(move link) }
+                    }
+                }
+            }
+        }
+        return if seen_self { .Some(move paths) } else { .None }
+    }
+    let (env, cap) = (mono_kit.env_with_overrides([("LC_ALL", "en_US.UTF-8")]), std.num.min(60_000u64, timeout_ms))
+    let res = match (try mono_kit.run_cmd("lsof", ["-nP", "-w", "-Fpfn"], mono_kit.RunOptions { cwd: "/", env: .Some(env.clone()), timeout_ms: cap })) {
+        .Ok(r) => r,
+        .Err(_) => if std.os.macos() {
+            (try mono_kit.run_cmd("/usr/sbin/lsof", ["-nP", "-w", "-Fpfn"], mono_kit.RunOptions { cwd: "/", env: .Some(env), timeout_ms: cap })).ok() ?? return .None
+        } else { return .None },
+    }
+    if res.timed_out || res.exit_code != .Some(0u8) { .None } else { parse_lsof_cwds(res.stdout, self_pid) }
+}
+
+priv fn read_process_commands(timeout_ms: u64) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } {
+    if timeout_ms == 0u64 { return .None }
+    let env = mono_kit.env_with_overrides([("LC_ALL", "en_US.UTF-8")])
+    let opts = mono_kit.RunOptions { cwd: "/", env: .Some(env), timeout_ms: std.num.min(30_000u64, timeout_ms) }
+    let res = (try mono_kit.run_cmd("ps", ["-ww", "-axo", "pid=,stat=,command="], opts)).ok() ?? return .None
+    if res.timed_out || res.exit_code != .Some(0u8) { .None } else { parse_ps_commands(res.stdout, std.sys.Process.pid()) }
+}
+
+priv fn remaining_ms(start_ns: u64, timeout_ms: Option<u64>, cap: u64) -> u64 needs { std.sys.Clock } {
+    match timeout_ms {
+        .None => cap,
+        .Some(lim) => { let el = (std.sys.Clock.now() - start_ns) / 1_000_000u64; if el >= lim { 0u64 } else { std.num.min(cap, lim - el) } },
+    }
+}
+
+pub fn read_busy_snapshot(timeout_ms: Option<u64> = .None) -> Option<BusySnapshot> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let .Some(cwds) = read_process_paths(remaining_ms(start_ns, timeout_ms, 60_000u64)) else { return .None }
+    let .Some(commands) = read_process_commands(remaining_ms(start_ns, timeout_ms, 30_000u64)) else { return .None }
+    .Some(BusySnapshot { cwds, commands })
+}
+
+priv fn target_variants(real_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let (base, seen, out): (str, Set<str>, Vec<str>) = (strip_data(real_path), Set.new<str>(), [real_path.clone()])
+    let _ = seen.insert(real_path.clone())
+    if seen.insert(base.clone()) { out.push(base.clone()) }
+    if std.os.macos() {
+        if base.starts_with("/") && base != "/" {
+            let dv = "$DATA_PREFIX$base"
+            if seen.insert(dv.clone()) { out.push(move dv) }
+        }
+        for prefix in ["/private/tmp/", "/private/var/"] {
+            if base.starts_with(prefix) {
+                let alias = base[8u64..base.len()].clone()
+                if safe_realpath(alias) == .Some(real_path.clone()) && seen.insert(alias.clone()) { out.push(move alias) }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_ws_byte(b: u8) -> bool { b == 32u8 || (b >= 9u8 && b <= 13u8) }
+priv fn is_before_delim(b: u8) -> bool { is_ws_byte(b) || b == 61u8 || b == 58u8 || b == 39u8 || b == 34u8 || b == 40u8 || b == 44u8 || b == 59u8 || b == 96u8 }
+priv fn is_after_delim(b: u8) -> bool { is_ws_byte(b) || b == 47u8 || b == 58u8 || b == 39u8 || b == 34u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 96u8 }
+
+priv fn cmd_references_needle(hay: str, needle: str) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() { return false }
+    let hb: [u8] = hay
+    let pos: u64 = 0u64
+    while pos + needle.len() <= hay.len() {
+        let idx = hay.find_from(needle, pos) catch { NotFound {} => return false }
+        let before_ok = idx == 0u64 || is_before_delim(hb[idx - 1u64]) || (hb[idx - 1u64] == 47u8 && idx >= 4u64 && hay[0u64..idx].ends_with("://"))
+        let end_idx = idx + needle.len()
+        if before_ok && (end_idx >= hay.len() || is_after_delim(hb[end_idx])) { return true }
+        let next = idx + 1u64
+        while next < hay.len() && !hay.is_char_boundary(next) { next = next + 1u64 }
+        pos = next
+    }
+    false
+}
+
+pub fn check_busy(real_worktree: str, busy: Option<BusySnapshot>, label: str = "worktree") -> BusyCheck needs { std.sys.Fs } {
+    let .Some(snap) = busy else { return BusyCheck { ok: false, reason: "process list unavailable" } }
+    let target = safe_realpath(real_worktree) ?? real_worktree.clone()
+    for i in 0u64..snap.cwds.len() {
+        let raw = snap.cwds[i]
+        if !raw.starts_with("/") { continue }
+        if is_same_or_inside(target, raw) || (match safe_realpath(raw) { .Some(r) => is_same_or_inside(target, r), .None => false }) {
+            return BusyCheck { ok: false, reason: "process has cwd or open file inside $label" }
+        }
+    }
+    let (variants, needles): (Vec<str>, Vec<str>) = (target_variants(target), [])
+    for i in 0u64..variants.len() { needles.push(if std.os.macos() { std.text.lower(variants[i]) } else { variants[i].clone() }) }
+    for i in 0u64..snap.commands.len() {
+        if snap.commands[i].is_empty() { continue }
+        let hay = if std.os.macos() { std.text.lower(snap.commands[i]) } else { snap.commands[i].clone() }
+        for j in 0u64..needles.len() {
+            if cmd_references_needle(hay, needles[j]) { return BusyCheck { ok: false, reason: "process command line references $label" } }
+        }
+    }
+    BusyCheck { ok: true, reason: "" }
+}

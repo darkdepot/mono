@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "regex", source: .Blood }
+        Dep { name: "mono_posix", allow_ffi: true }
         Dep { name: "mono_kit" }
         Dep { name: "mono_settings" }
     ]

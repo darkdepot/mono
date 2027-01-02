@@ -15,15 +15,22 @@ test "mock posix ops cover all five primitives and errors" {
         MockPosixControl.set_euid(501u32)
         MockPosixControl.set_stat_uid("/virtual/file", 501u32)
         MockPosixControl.set_statfs_avail("/virtual", 1_048_576u64)
+        MockPosixControl.set_stat_blocks("/virtual/file", 8u64)
 
         assert PosixOps.euid() == 501u32
         assert PosixOps.stat_uid("/virtual/file", true)? == 501u32
         assert PosixOps.stat_uid("/virtual/file", false)? == 501u32
         assert PosixOps.statfs_avail("/virtual")? == 1_048_576u64
+        assert PosixOps.stat_blocks("/virtual/file", false)? == 8u64
 
         PosixOps.chmod("/virtual/file", 448u32)?
+        PosixOps.rmdir("/virtual/empty")?
         PosixOps.set_cloexec(7i32, false)?
         PosixOps.set_cloexec(7i32, true)?
+
+        let rmdirs = MockPosixControl.rmdir_calls()
+        assert rmdirs.len() == 1u64
+        assert rmdirs[0] == "/virtual/empty"
 
         let chmods = MockPosixControl.chmod_calls()
         assert chmods.len() == 1u64
@@ -87,6 +94,12 @@ test "live posix ops work in an isolated temp directory" {
 
         let avail = PosixOps.statfs_avail(root)?
         assert avail > 0u64
+        let _ = PosixOps.stat_blocks(file, false)?
+        let empty_dir = dir.join("empty-dir")?
+        assert_abs_in_temp(dir.path(), empty_dir)
+        std.sys.Fs.create_dir(empty_dir)?
+        PosixOps.rmdir(empty_dir)?
+        assert (try std.sys.Fs.lstat(empty_dir)).is_err()
 
         let fd = std.sys.Fs.open(file, std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)

@@ -1,0 +1,165 @@
+namespace mono_qa
+
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+
+pub fn extract_issue_keys(text: str) -> Vec<str> fails { mono_kit.CmdError } {
+    let cleaned = mono_kit.re_replace_all(mono_kit.compile_re("(?i)\\b(?:P-[A-Za-z][A-Za-z0-9]*-[1-9][0-9]*|I-[1-9][0-9]*)\\b")?, text, " ")
+    let bytes: [u8] = cleaned
+    let (seen, out, i): (Set<str>, Vec<str>, u64) = (Set.new<str>(), [], 0u64)
+    while i < bytes.len() {
+        if !is_ascii_alpha(bytes[i]) || (i > 0u64 && is_ascii_alnum(bytes[i - 1u64])) { i = i + 1u64; continue }
+        let j = i + 1u64
+        while j < bytes.len() && j - i < 10u64 && is_ascii_alnum(bytes[j]) { j = j + 1u64 }
+        if j + 1u64 < bytes.len() && bytes[j] == 45u8 && bytes[j + 1u64] >= 49u8 && bytes[j + 1u64] <= 57u8 {
+            let end = j + 2u64
+            while end < bytes.len() && is_ascii_digit(bytes[end]) { end = end + 1u64 }
+            if end == bytes.len() || !is_ascii_alnum(bytes[end]) {
+                let key = std.text.upper(cleaned[i..end])
+                if seen.insert(key.clone()) { out.push(move key) }
+                i = end; continue
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn highest_risk(root: str, issue: str, risks: Option<std.json.Value>) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let requested: Option<str> = match risks {
+        .Some(r) => match mono_settings.obj_get(r, issue) {
+            .Some(v) => if v.is_null() { .None } else { parse_risk(.Some(v.as_str() ?? v.encode()), "risks[$issue]")? },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let recorded = recorded_risk(root, issue)?.risk
+    let dir = std.path.join_in(.Posix, root, "dispatch")
+    if mono_kit.is_dir_follow(dir) {
+        if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+            let prefix = "$issue-a"
+            for i in 0u64..entries.len() {
+                if !entries[i].name.starts_with(prefix) { continue }
+                if (try read_json_lossy(path_of(dir, [entries[i].name.clone(), "pins.json"]))) is .Ok(pins) {
+                    if mono_kit.json_str(pins, "risk") is .Some(pr) { recorded = stricter_risk([recorded, .Some(pr)]) }
+                }
+            }
+        }
+    }
+    stricter_risk([requested, recorded])
+}
+
+priv fn run_scope_git(git_bin: str, repo: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let res = run_cmd_interruptible(git_bin, args, mono_kit.RunOptions { cwd: repo.clone(), timeout_ms: 120_000u64 })?
+    if res.timed_out { fail mono_kit.err("release-scope: git timed out") }
+    if res.exit_code != .Some(0u8) { fail mono_kit.err("release-scope: git failed: ${mono_kit.trim_js(res.stderr)}") }
+    mono_kit.trim_js(res.stdout)
+}
+
+priv struct ScopeChange { issue: Option<str>, risk: Option<str>, commits: Vec<(str, str)> }
+
+pub fn release_scope(root: str, repo: str, from: str, to: str, risks: Option<std.json.Value> = .None) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let (abs_root, git_bin) = (mono_kit.resolve_abs(root)?, mono_kit.require_working_git()?)
+    let base = run_scope_git(git_bin, repo, ["rev-parse", "--verify", "--end-of-options", "$from^{commit}"])?
+    let head = run_scope_git(git_bin, repo, ["rev-parse", "--verify", "--end-of-options", "$to^{commit}"])?
+    if (try run_scope_git(git_bin, repo, ["merge-base", "--is-ancestor", base.clone(), head.clone()])) is .Err(e) {
+        if e.code >= 128u8 { fail e }
+        fail mono_kit.err("release-scope: $from is not an ancestor of $to")
+    }
+    let log_out = run_scope_git(git_bin, repo, ["log", "--reverse", "--format=%H%x09%s", "$base..$head"])?
+    let (by_id, changes): (Map<str, u64>, Vec<ScopeChange>) = (Map.new<str, u64>(), [])
+    if !log_out.is_empty() {
+        for raw_line in log_out.split("\n") {
+            if raw_line.len() < 41u64 { continue }
+            let (commit, title) = (raw_line[0u64..40u64].clone(), raw_line[41u64..raw_line.len()].clone())
+            let keys = extract_issue_keys(title)?
+            let targets: Vec<Option<str>> = if keys.is_empty() { [.None] } else {
+                let t: Vec<Option<str>> = []; for i in 0u64..keys.len() { t.push(.Some(keys[i].clone())) }; t
+            }
+            for i in 0u64..targets.len() {
+                let issue_opt = targets[i].clone()
+                let id = match issue_opt { .Some(k) => k.clone(), .None => commit.clone() }
+                match by_id.lookup(id) {
+                    .Some(idx) => changes[idx].commits.push((commit.clone(), title.clone())),
+                    .None => {
+                        let risk: Option<str> = match issue_opt { .Some(k) => highest_risk(abs_root, k, risks)?, .None => .None }
+                        by_id.insert(id, changes.len())
+                        changes.push(ScopeChange { issue: issue_opt, risk, commits: [(commit.clone(), title.clone())] })
+                    },
+                }
+            }
+        }
+    }
+    let ordered: Vec<std.json.Value> = []
+    for bucket in 0u64..3u64 {
+        for i in 0u64..changes.len() {
+            let ch = changes[i]
+            let rank = if ch.risk == .Some("risky") { 0u64 } else if ch.risk.is_none() { 1u64 } else { 2u64 }
+            if rank != bucket { continue }
+            let c_list: Vec<std.json.Value> = []
+            for j in 0u64..ch.commits.len() {
+                let cb = std.json.object()
+                cb.push("commit", mono_settings.jstr(ch.commits[j].0)); cb.push("title", mono_settings.jstr(ch.commits[j].1))
+                c_list.push(cb.finish())
+            }
+            let ob = std.json.object()
+            ob.push("issue", mono_settings.jopt_str(ch.issue)); ob.push("risk", mono_settings.jopt_str(ch.risk)); ob.push("commits", mono_settings.json_list(move c_list))
+            ordered.push(ob.finish())
+        }
+    }
+    let out = std.json.object()
+    out.push("base", mono_settings.jstr(base)); out.push("head", mono_settings.jstr(head)); out.push("changes", mono_settings.json_list(move ordered))
+    out.finish()
+}
+
+pub fn parse_linear_comment(report: str) -> Option<(str, str)> fails { mono_kit.CmdError } {
+    let re = mono_kit.compile_re("^https://linear\\.app/([^/\\s]+)/issue/([^/#\\s]+)(?:/[^/#\\s]+)?#comment-[A-Za-z0-9_-]+$")?
+    let .Some(caps) = re.captures(report) else { return .None }
+    let (.Some(workspace), .Some(issue)) = (caps.text(report, 1u64), caps.text(report, 2u64)) else { return .None }
+    let parsed = std.url.parse(report) catch { std.Malformed { .. } => return .None }
+    if parsed.origin() != "https://linear.app" || parsed.query.is_some() { return .None }
+    let hash_pos = report.find("#") catch { NotFound {} => return .None }
+    let (raw_path, raw_frag) = (report[18u64..hash_pos].clone(), report[(hash_pos + 1u64)..report.len()].clone())
+    if raw_path.contains("?") || parsed.path != raw_path || parsed.fragment != .Some(raw_frag.clone()) { return .None }
+    for seg in raw_path.split("/") { if seg == "." || seg == ".." { return .None } }
+    .Some((workspace, issue))
+}
+
+pub fn record_direct_live_run(root: str, issue: str, head: str, outcome: str, report: str, reason: Option<str> = .None, replace: bool = false) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { mono_kit.CmdError } {
+    need(is_sha40(head), "live-run: head must be a full commit SHA")?
+    need(outcome == "passed" || outcome == "failed", "live-run: outcome must be passed or failed")?
+    need(root.starts_with("/"), "QA: absolute --root required")?
+    need(is_issue_key(issue), "QA: valid --issue KEY required")?
+    let dir = path_of(std.path.normalize_in(.Posix, root), ["qa", issue.clone(), "live-run"])
+    std.sys.Fs.make_dir_all(dir) catch { e => fail mono_kit.io_err(e) }
+    let .Some((ws, rep_issue)) = parse_linear_comment(report)? else { fail mono_kit.err("live-run: report must link to the Linear issue comment for this task") }
+    need(std.text.upper(rep_issue) == std.text.upper(issue), "live-run: report must link to the Linear issue comment for this task")?
+    let clean_reason: Option<str> = match reason { .Some(r) => { let t = mono_kit.trim_js(r); if t.is_empty() { .None } else { .Some(move t) } }, .None => .None }
+    need(!((outcome == "failed" || replace) && clean_reason.is_none()), "live-run: --reason required for failed or --replace")?
+    let file = std.path.join_in(.Posix, dir, "$head.json")
+    mono_kit.with_lock("$file.lock", mono_kit.LockOptions {}, |_| {
+        let prior: Option<std.json.Value> = if mono_kit.exists_follow(file) {
+            let p = read_json_lossy(file)?
+            need(p.is_object(), "live-run: existing record is not a JSON object")?
+            .Some(move p)
+        } else { .None }
+        if prior.is_some() != replace {
+            fail mono_kit.err(if prior.is_some() { "live-run: result already recorded; use --replace with a reason" } else { "live-run: no result on this head to replace" })
+        }
+        let history: Vec<std.json.Value> = []
+        if prior is .Some(p) {
+            if mono_kit.json_str(p, "report") is .Some(pr) {
+                if parse_linear_comment(pr)? is .Some((pws, _)) { need(ws == pws, "live-run: report must stay in the same Linear workspace as the recorded run")? }
+            }
+            for item in opt_rows(p, "history", "live-run")? { history.push(item.clone()) }
+            history.push(mono_settings.obj_without(p, "history"))
+        }
+        let b = std.json.object()
+        b.push("head", mono_settings.jstr(head)); b.push("issue", mono_settings.jstr(issue)); b.push("outcome", mono_settings.jstr(outcome))
+        b.push("report", mono_settings.jstr(report)); b.push("reason", mono_settings.jopt_str(clean_reason))
+        b.push("recordedAt", mono_settings.jstr(now_iso_utc())); b.push("history", mono_settings.json_list(move history))
+        mono_kit.write_atomic_json(file, b.finish())?
+        file.clone()
+    })?
+}

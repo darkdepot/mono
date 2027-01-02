@@ -82,13 +82,14 @@ priv fn cmd_rollback(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.
     if code != 0u8 { fail mono_kit.err_code(code, "") }
 }
 
-priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let d = mono_kit.Dispatcher.new(args)
     d.cmd("changelog", "Assemble changelog fragments and list release issues", run_changelog)?
     d.cmd("docs-check", "Check docs/ against the repository", cmd_docs_check)?
     d.cmd("project-config", "Create, print, or validate product settings", cmd_project_config)?
     d.cmd("qa", "QA state, remarks and polish closeout", cmd_qa)?
     d.cmd("read-budget", "Measure skill read budget", run_read_budget)?
+    d.cmd("session-temp", "Allocate or reuse a session temporary directory", cmd_session_temp)?
     d.cmd("settings", "Read product settings and model routes", cmd_settings)?
     d.cmd("ship", "Prepare PR descriptions, readiness, and Greptile review", cmd_ship)?
     d.cmd("validate-plugin", "Verify plugin manifests and skill paths", run_validate_plugin)?
@@ -98,7 +99,7 @@ priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     d.finish(resolve_version())?
 }
 
-pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
+pub fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } {
     dispatch_inner(args) catch { e => mono_kit.report_error(e) }
 }
 
