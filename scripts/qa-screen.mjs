@@ -360,25 +360,10 @@ export function compareScreens(design, input, { head, accepted = [], evidenceRoo
   return result;
 }
 
-export function screenHoldingDetails(rows) {
-  return rows.slice(0, 20).map(row => {
-    const [approved, build] = row.evidence;
-    return `${row.screen}/${row.point} [approved PNG ${JSON.stringify(approved)}, build PNG ${JSON.stringify(build)}]`;
-  });
-}
-
 // Acceptance can change the verdict on a previously captured result. The capture bytes cannot.
 export function screenCaptureDigest(comparison) {
   const hash = createHash('sha256');
   for (const screen of comparison.screens)
     for (const file of screen.evidence) hash.update(createHash('sha256').update(fs.readFileSync(file)).digest());
   return hash.digest('hex');
-}
-
-export function buildScreenCaptureDigest(input, root) {
-  need(Array.isArray(input?.screens), 'a capture needs screens');
-  const screens = input.screens.filter(screen => screen?.standGap === undefined).map(screen => ({
-    evidence: [screen.screenshot, ...(screen.composition === undefined ? [] : [screen.composition])].map(file => evidence(file, root)),
-  }));
-  return screenCaptureDigest({ screens });
 }

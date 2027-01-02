@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { atomicJson } from "./runtime.mjs";
 import { withTaskMutex } from "./qa-mutex.mjs";
-import { designScreenPoints, readScreenDesign, SCREEN_NOISE, screenFindingKey, screenRemarkIssues } from "./qa-screen.mjs";
+import { designScreenPoints, readScreenDesign, SCREEN_NOISE, screenFindingKey } from "./qa-screen.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const SHA = /^[a-f0-9]{40}$/;
@@ -25,22 +25,6 @@ function readLedger(root, issue) {
 }
 export const readRemarks = (root, issue) => readLedger(root, issue).remarks;
 export const acceptedScreenRemarks = (root, issue) => readRemarks(root, issue).filter(row => row.status === "принято");
-
-export function screenPassIssues(issue, scope, build = [], designs = []) {
-  if (scope === "task") return [...new Set([issue, ...designs.flatMap(entry => {
-    const design = readScreenDesign(entry.manifest, issue);
-    need(entry.images === design.images, "approved screen design version mismatch");
-    return screenRemarkIssues(design);
-  })])];
-  need(Array.isArray(build) && build.length > 0 && build.every(row => KEY.test(row?.issue ?? "")),
-    "project screen pass needs the member issue keys");
-  return [...new Set([issue, ...build.map(row => row.issue)])];
-}
-
-export function acceptedScreenPassRemarks(root, issue, scope, build, designs) {
-  return screenPassIssues(issue, scope, build, designs).flatMap(key => acceptedScreenRemarks(root, key).map(row =>
-    scope === "project" || key !== issue ? { ...row, issue: key } : row));
-}
 
 function ensureFolder(root, parts) {
   const dir = path.join(path.resolve(root), ...parts);
@@ -231,14 +215,6 @@ export function screenRoundStatus(root, issue, head, comparison, { record = fals
     });
   };
   return record ? withTaskMutex(root, issue, update) : update();
-}
-
-export function screenPassRoundStatus(root, head, comparison, options) {
-  const issues = new Set(comparison.screens.map(row => row.issue));
-  return [...issues].sort().flatMap(issue => screenRoundStatus(root, issue, head, {
-    screens: comparison.screens.filter(row => row.issue === issue),
-    holding: comparison.holding.filter(row => row.issue === issue),
-  }, options).map(row => ({ ...row, issue })));
 }
 
 export function addRemarks(root, issue, head, entries, now = new Date().toISOString()) {

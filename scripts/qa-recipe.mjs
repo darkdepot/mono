@@ -20,12 +20,6 @@ export function qaBeforeMerge(config) {
   if (typeof value === 'boolean') return value;
   try { return JSON.parse(fs.readFileSync(PACK_DEFAULTS, 'utf8')).qa?.beforeMerge !== false; } catch { return true; }
 }
-// Parallel pre-merge QA: starts with review from the confirmed code report unless explicitly turned off.
-export function qaEarlyStart(config) {
-  const value = config?.qa?.earlyStart;
-  if (typeof value === 'boolean') return value;
-  try { return JSON.parse(fs.readFileSync(PACK_DEFAULTS, 'utf8')).qa?.earlyStart !== false; } catch { return true; }
-}
 
 export function validateQaConfig(qa, config = {}) {
   const need = (ok, message) => { if (!ok) throw new Error(`qa: ${message}`); };
@@ -64,15 +58,6 @@ export function validateQaConfig(qa, config = {}) {
     need(typeof skills.perChange === 'boolean', 'skills.perChange must be boolean');
   }
   return qa;
-}
-
-// Assignment recipes may be prose from a host probe; never execute them here.
-export function readQaRecipeFile(file) {
-  const stat = fs.statSync(file);
-  if (!stat.isFile() || stat.size === 0) throw new Error('qa: recipe file must be a nonempty readable file');
-  const recipe = fs.readFileSync(file, 'utf8');
-  if (!recipe.trim()) throw new Error('qa: recipe file is empty');
-  return recipe;
 }
 
 // Where the product's recipe comes from: its config `qa` block, or its explicit record in references/qa-recipes.md;

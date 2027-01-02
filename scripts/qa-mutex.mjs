@@ -88,10 +88,3 @@ export const STATE_MUTEX_FILE = "state-mutex.db";
 export function withStateMutex(root, action, { busyMs = MUTEX_BUSY_MS } = {}) {
   return hold(path.join(realFolder(root, ["qa"]), STATE_MUTEX_FILE), "qa/setup.json", action, busyMs);
 }
-
-export async function withTerminalRecipeMutex(root, action) {
-  const dir = realFolder(root, ["qa"]);
-  const release = acquire(path.join(dir, "terminal-recipe-mutex.db"), "terminal QA recipe", 0);
-  try { return await action(); }
-  finally { release(); }
-}

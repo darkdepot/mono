@@ -1,8 +1,6 @@
 // Post-hoc Claude CLI authentication error classification.
 // Pre-launch login probes, paid refresh runs, and periodic keepalive checks were removed (MONO-1081).
 
-export const LOGIN_FAILURE_REASON = 'вход Claude истёк или не найден';
-
 // Signs of an expired or missing login in a failed Claude role: stderr, plain lines,
 // and the CLI's own error events. The model's answer text is never scanned, so a
 // reviewed diff about HTTP 401 does not count.
