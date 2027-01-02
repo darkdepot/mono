@@ -1,0 +1,500 @@
+namespace mono_qa
+
+pub const WORKSPACE_MARKER_FILE: str = ".mono-qa-workspace"
+priv const QA_SCOPES: [str; 2] = ["task", "project"]
+priv const QA_MODES: [str; 3] = ["ship", "given-version", "main-final"]
+
+pub fn is_run_id(value: str) -> bool {
+    let re = mono_kit.compile_re("^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$") catch { mono_kit.CmdError { .. } => return false }
+    regex.is_match(re, value)
+}
+
+pub fn is_copy_name(value: str) -> bool {
+    let re = mono_kit.compile_re("^[a-z0-9-]+$") catch { mono_kit.CmdError { .. } => return false }
+    regex.is_match(re, value)
+}
+
+priv fn need(ok: bool, message: str) fails { mono_kit.CmdError } { if !ok { fail mono_kit.err(message) } }
+priv fn new_uuid() -> str needs { std.sys.Random } fails { mono_kit.CmdError } {
+    (std.Uuid.v4() catch { std.os.Errno { code } => fail mono_kit.err("UUID failed (errno $code)") }).text()
+}
+priv fn qa_state_root(real_root: str) -> str needs { std.sys.Fs, std.sys.Env } { mono_kit.find_mono_state_root(real_root) ?? real_root.clone() }
+priv fn qa_pass_folder(root: str, issue: str, head: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } { path_of(mono_kit.resolve_abs(root)?, ["qa", issue.clone(), head.clone()]) }
+pub fn workspace_record_file(root: str, issue: str, head: str, launch_id: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    need(is_run_id(launch_id), "QA workspace: valid launchId required")?
+    std.path.join_in(.Posix, qa_pass_folder(root, issue, head)?, "workspace-$launch_id.json")
+}
+priv fn safe_unlink(file: str) -> Option<str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(file)) { .Ok(_) | .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => .None, .Err(e) => .Some(one_line(e.kind.message())) }
+}
+priv fn is_empty_dir(dir: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.list(dir)) { .Ok(entries) => entries.is_empty(), .Err(_) => false } }
+
+priv fn ensure_workspace_subdirs(workspace: str) -> (str, str) needs { std.sys.Fs, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let (tmp, home) = (std.path.join_in(.Posix, workspace, "tmp"), std.path.join_in(.Posix, workspace, "home"))
+    for (name, dir) in [("tmp", tmp.clone()), ("home", home.clone())] {
+        if !has_entry(dir)? { std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), mono_kit.MODE_DIR_PRIVATE) catch { e => fail mono_kit.io_err(e) } }
+        need(is_owned_canonical_dir(dir), "QA workspace: $name is not an owned canonical directory")?
+        mono_posix.PosixOps.chmod(dir, mono_kit.MODE_DIR_PRIVATE) catch { std.os.Errno { code } => fail mono_kit.err("QA workspace: chmod $name failed (errno $code)") }
+    }
+    (tmp, home)
+}
+
+priv fn read_workspace_marker(target: str) -> Option<str> needs { std.sys.Fs, mono_posix.PosixOps } {
+    let mf = std.path.join_in(.Posix, target, WORKSPACE_MARKER_FILE)
+    let .Some(st) = mono_kit.lstat_opt(mf) else { return .None }
+    if st.kind != std.sys.FileKind.File { return .None }
+    let uid = mono_posix.PosixOps.stat_uid(mf, false) catch { std.os.Errno { .. } => return .None }
+    if uid != mono_posix.PosixOps.euid() { return .None }
+    let v = mono_kit.trim_js((try mono_kit.read_text_lossy(mf)).ok() ?? return .None)
+    if is_run_id(v) { .Some(move v) } else { .None }
+}
+
+priv fn write_workspace_marker(workspace: str, marker: str) -> str needs { std.sys.Fs, std.sys.Env, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    need(is_run_id(marker), "QA workspace: valid marker required")?
+    let mf = std.path.join_in(.Posix, workspace, WORKSPACE_MARKER_FILE)
+    if mono_kit.lstat_opt(mf) is .Some(st) {
+        need(st.kind == std.sys.FileKind.File, "QA workspace: marker path is not a regular file")?
+        if read_workspace_marker(workspace) == .Some(marker.clone()) { return marker.clone() }
+    }
+    mono_kit.write_atomic_text(mf, "$marker\n", mono_kit.MODE_FILE_PRIVATE, false)?
+    marker.clone()
+}
+
+pub fn host_git(cwd: str, args: Vec<str>, temp: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let extra: Vec<(str, str)> = [
+        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_GRAFT_FILE", "/dev/null"), ("GIT_NO_LAZY_FETCH", "1"),
+    ]
+    if temp is .Some(t) { extra.push(("TMPDIR", t.clone())); extra.push(("TMP", t.clone())); extra.push(("TEMP", t.clone())) }
+    let full: Vec<str> = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=Mono QA", "-c", "user.email=qa@mono.invalid"]
+    for i in 0u64..args.len() { full.push(args[i].clone()) }
+    let res = run_cmd_interruptible(mono_kit.require_working_git()?, full, mono_kit.RunOptions { cwd: cwd.clone(), env: .Some(env_without_git(extra)), timeout_ms: 120_000u64 })?
+    let verb = if !args.is_empty() { args[0] } else { "" }
+    if res.timed_out { fail mono_kit.err("git $verb: ETIMEDOUT") }
+    if res.exit_code != .Some(0u8) { fail mono_kit.err("git $verb: ${mono_kit.trim_js(res.stderr)}") }
+    mono_kit.trim_js(res.stdout)
+}
+
+priv fn try_host_git(cwd: str, args: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    match (try host_git(cwd, args)) {
+        .Ok(v) => .Some(move v),
+        .Err(e) => if is_signal_err(e) { fail e } else { .None },
+    }
+}
+
+priv fn has_legacy_mono_proof(real_root: str, target: str, issue: str, head: str, launch_id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let pass_dir = qa_pass_folder(real_root, issue, head) catch { mono_kit.CmdError { .. } => return false }
+    let names = read_dir_sorted(pass_dir) catch { mono_kit.CmdError { .. } => return false }
+    let prefix = "copy-$launch_id-"
+    for i in 0u64..names.len() {
+        let name = names[i]
+        if !name.starts_with(prefix) || !name.ends_with(".json") { continue }
+        let ev = (try read_json_lossy(std.path.join_in(.Posix, pass_dir, name))).ok() ?? continue
+        if !ev.is_object() || mono_kit.json_str(ev, "launchId") != .Some(launch_id.clone()) || mono_kit.json_str(ev, "issue") != .Some(issue.clone()) || mono_kit.json_str(ev, "head") != .Some(head.clone()) { continue }
+        let (.Some(copy_name), .Some(checked_head)) = (mono_kit.json_str(ev, "name"), mono_kit.json_str(ev, "checkedHead")) else { continue }
+        if !is_copy_name(copy_name) || !is_sha40(checked_head) { continue }
+        let copy_dir = std.path.join_in(.Posix, target, copy_name)
+        if !is_owned_canonical_dir(copy_dir) { continue }
+        let .Some(gst) = mono_kit.lstat_opt(std.path.join_in(.Posix, copy_dir, ".git")) else { continue }
+        if gst.kind == std.sys.FileKind.Dir && try_host_git(copy_dir, ["rev-parse", "HEAD"])? == .Some(checked_head) && try_host_git(copy_dir, ["remote", "-v"])? == .Some("") { return true }
+    }
+    false
+}
+
+pub fn make_qa_copy(repo: str, copy: str, head: str, base: Option<str>, mode: str, temp: Option<str> = .None, version: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let target = version ?? head.clone()
+    let base_sha: Option<str> = match base { .Some(b) => if is_sha40(b) { .Some(b.clone()) } else { .None }, .None => .None }
+    let ship_merge = version.is_none() && mode == "ship" && base_sha.is_some()
+    if version is .Some(v) {
+        need(is_sha40(v), "version must be a full 40-char commit SHA")?
+        if mode == "given-version" { let _ = host_git(repo, ["merge-base", "--is-ancestor", v.clone(), head.clone()], temp)? }
+    }
+    std.sys.Fs.create_dir(copy) catch { e => fail mono_kit.io_err(e) }
+    let res = try {
+        let _ = host_git(copy, ["init", "--template="], temp)?
+        let fetch_args: Vec<str> = ["fetch", "--no-tags", "--", repo.clone()]
+        if ship_merge {
+            let b = base_sha ?? ""
+            if b != head { fetch_args.push(b.clone()); fetch_args.push(head.clone()) } else { fetch_args.push(target.clone()) }
+        } else { fetch_args.push(target.clone()) }
+        let _ = host_git(copy, fetch_args, temp)?
+        let _ = host_git(copy, ["checkout", "--detach", if ship_merge { (base_sha ?? "").clone() } else { target.clone() }], temp)?
+        if ship_merge { let _ = host_git(copy, ["merge", "--no-edit", "--", head.clone()], temp)? }
+        let checked_head = host_git(copy, ["rev-parse", "HEAD"], temp)?
+        if version is .Some(v) { need(checked_head == v, "QA copy HEAD differs from requested version")? }
+        else if ship_merge {
+            let _ = host_git(copy, ["merge-base", "--is-ancestor", base_sha ?? "", checked_head.clone()], temp)?
+            let _ = host_git(copy, ["merge-base", "--is-ancestor", head.clone(), checked_head.clone()], temp)?
+        } else { need(checked_head == head, "QA copy HEAD differs from requested head")? }
+        need(host_git(copy, ["remote", "-v"], temp)? == "", "QA copy has a remote")?
+        if version.is_some() || !ship_merge {
+            let all_hist = host_git(copy, ["rev-list", "--all", "--reflog"], temp)?.split("\n")
+            let tgt_hist = host_git(copy, ["rev-list", target.clone()], temp)?.split("\n")
+            all_hist.sort(); tgt_hist.sort()
+            need(all_hist == tgt_hist, "QA copy contains history beyond the allowed version")?
+        }
+        checked_head
+    }
+    match move res { .Ok(h) => move h, .Err(e) => { let _ = try mono_kit.remove_tree(copy); fail e } }
+}
+
+priv fn foreign_reason(target: str, real_root: str, issue: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let .Ok(base_name) = (try std.path.file_name_in(.Posix, target)) else { return .Some("path is not a QA workspace created by Mono") }
+    let .Ok(parent_dir) = (try std.path.parent_in(.Posix, target)) else { return .Some("path is not a QA workspace created by Mono") }
+    let container = resolved_location(std.path.join_in(.Posix, qa_state_root(real_root), "qa-copies.noindex"))?
+    let (prefix, suffix_re) = ("$issue-", mono_kit.compile_re("^[A-Za-z0-9]{6}$")?)
+    if parent_dir == container && base_name.starts_with(prefix) && regex.is_match(suffix_re, base_name[prefix.len()..base_name.len()]) && !is_same_or_ancestor_path(target, real_root) { .None }
+    else { .Some("path is not a QA workspace created by Mono") }
+}
+
+priv struct WorkspaceRecordData { path: str, marker: Option<str>, checkout: Option<str> }
+
+priv enum RecordCheck {
+    Missing,
+    Invalid { path: Option<str>, reason: str },
+    Skip { path: Option<str>, reason: str },
+    Foreign { path: str, reason: str },
+    Absent { path: str, data: WorkspaceRecordData },
+    Ok { path: str, data: WorkspaceRecordData, dev: u64, ino: u64 },
+}
+
+priv fn validate_record(file: str, real_root: str, issue: str, head: str, scope: Option<str>, launch_id: str) -> RecordCheck needs { std.sys.Fs, std.sys.Env } {
+    let .Some(st) = mono_kit.lstat_opt(file) else { return RecordCheck.Missing }
+    if st.kind != std.sys.FileKind.File { return RecordCheck.Invalid { path: .None, reason: "workspace record is not a regular file" } }
+    let data = (try read_json_lossy(file)).ok() ?? return RecordCheck.Invalid { path: .None, reason: "unreadable workspace record" }
+    if !data.is_object() { return RecordCheck.Invalid { path: .None, reason: "invalid workspace record" } }
+    let .Some(raw_path) = mono_kit.json_str(data, "path") else { return RecordCheck.Invalid { path: .None, reason: "invalid workspace path" } }
+    let target = mono_kit.current_name(raw_path)
+    if !target.starts_with("/") { return RecordCheck.Invalid { path: .Some(target), reason: "invalid workspace path" } }
+    let rec_scope = mono_kit.json_str(data, "scope") ?? ""
+    if mono_kit.json_str(data, "issue") != .Some(issue.clone()) || mono_kit.json_str(data, "head") != .Some(head.clone()) || mono_kit.json_str(data, "launchId") != .Some(launch_id.clone()) || !mono_settings.str_in(rec_scope, QA_SCOPES) || (scope.is_some() && scope != .Some(rec_scope)) {
+        return RecordCheck.Invalid { path: .Some(target), reason: "workspace record fields do not match file location" }
+    }
+    let marker: Option<str> = match mono_settings.obj_get(data, "marker") {
+        .None => .None,
+        .Some(mv) => match mv.as_str() {
+            .Some(ms) => if is_run_id(ms) { .Some(move ms) } else { return RecordCheck.Invalid { path: .Some(target), reason: "invalid workspace marker" } },
+            .None => return RecordCheck.Invalid { path: .Some(target), reason: "invalid workspace marker" },
+        },
+    }
+    let bad = foreign_reason(target, real_root, issue) catch { mono_kit.CmdError { .. } => .Some("path is not a QA workspace created by Mono") }
+    if bad is .Some(reason) { return RecordCheck.Invalid { path: .Some(target), reason } }
+    if (try resolved_location(target)).ok() != .Some(target.clone()) { return RecordCheck.Invalid { path: .Some(target), reason: "non-canonical workspace path" } }
+    let checkout: Option<str> = match mono_kit.json_str(data, "checkout") { .Some(c) => if c.starts_with("/") { .Some(move c) } else { .None }, .None => .None }
+    RecordCheck.Ok { path: target.clone(), data: WorkspaceRecordData { path: target, marker, checkout }, dev: 0u64, ino: 0u64 }
+}
+
+priv fn verify_workspace_state(file: str, real_root: str, issue: str, head: str, scope: Option<str>, launch_id: str, trigger_issue: Option<Option<str>> = .None) -> RecordCheck needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let (target, data) = match validate_record(file, real_root, issue, head, scope, launch_id) {
+        RecordCheck.Ok { path: p, data: d, .. } => (move p, move d),
+        other => return move other,
+    }
+    if trigger_issue is .Some(ti) {
+        let by_vanished = match data.checkout { .Some(co) => is_path_absent(co), .None => false }
+        if !(ti.is_some() && ti == .Some(issue.clone())) && !by_vanished {
+            return RecordCheck.Skip { path: .Some(target), reason: "cleanup reason no longer applies" }
+        }
+    }
+    if !((try has_entry(target)).ok() ?? true) { return RecordCheck.Absent { path: target, data } }
+    if !is_owned_canonical_dir(target) { return RecordCheck.Foreign { path: target, reason: "not a real canonical directory of current user" } }
+    let .Some(st) = mono_kit.lstat_opt(target) else { return RecordCheck.Absent { path: target, data } }
+    if data.marker is .Some(m) {
+        if read_workspace_marker(target) != .Some(m.clone()) && !is_empty_dir(target) { return RecordCheck.Foreign { path: target, reason: "workspace marker mismatch" } }
+    } else if !has_legacy_mono_proof(real_root, target, issue, head, launch_id)? && !is_empty_dir(target) {
+        return RecordCheck.Foreign { path: target, reason: "legacy workspace lacks Mono copy proof" }
+    }
+    RecordCheck.Ok { path: target, data, dev: st.dev, ino: st.inode }
+}
+
+priv fn git_checkout_info(dir: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    if dir.is_empty() || !mono_kit.is_dir_follow(dir) { return .None }
+    let .Some(out) = try_host_git(dir, ["rev-parse", "--show-toplevel", "--git-common-dir"])? else { return .None }
+    let lines = out.split("\n")
+    if lines.len() < 2u64 { return .None }
+    let (top, common) = (mono_kit.trim_js(lines[0]), mono_kit.trim_js(lines[1]))
+    if top.is_empty() || common.is_empty() { return .None }
+    let (.Some(rt), .Some(rc)) = (safe_realpath(top), safe_realpath(mono_kit.resolve_lexical(dir, common))) else { return .None }
+    .Some((rt, rc))
+}
+
+priv fn git_origin_url(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let .Some(raw) = try_host_git(dir, ["config", "--get", "remote.origin.url"])? else { return .None }
+    let s = mono_kit.trim_js(raw)
+    while s.ends_with("/") { s = s[0u64..s.len() - 1u64].clone() }
+    if s.ends_with(".git") { s = s[0u64..s.len() - 4u64].clone() }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+priv fn resolve_caller_checkout(cwd: str, real_repo: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let .Some((cwd_top, cwd_common)) = git_checkout_info(cwd)? else { return .None }
+    let repo_common: Option<str> = match git_checkout_info(real_repo)? {
+        .Some((_, rc)) => .Some(rc),
+        .None => if mono_kit.is_dir_follow(real_repo) {
+            match try_host_git(real_repo, ["rev-parse", "--git-common-dir"])? {
+                .Some(c) => if c.is_empty() { .None } else { safe_realpath(mono_kit.resolve_lexical(real_repo, c)) },
+                .None => .None,
+            }
+        } else { .None },
+    }
+    if repo_common == .Some(cwd_common) { return .Some(cwd_top) }
+    let cwd_origin = git_origin_url(cwd_top)?
+    if cwd_origin.is_some() && cwd_origin == git_origin_url(real_repo)? { .Some(cwd_top) } else { .None }
+}
+
+pub fn record_qa_workspace(root: str, issue: str, head: str, scope: str, launch_id: str, workspace: str, checkout: Option<str> = .None, marker: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    need(mono_settings.str_in(scope, QA_SCOPES) && workspace.starts_with("/") && is_owned_canonical_dir(workspace), "QA workspace: owned canonical directory required")?
+    let real_root = mono_kit.realpath_existing(root)?
+    if foreign_reason(workspace, real_root, issue)? is .Some(bad) { fail mono_kit.err("QA workspace: $bad") }
+    let mk_in = match marker { .Some(m) => m.clone(), .None => match read_workspace_marker(workspace) { .Some(m) => m, .None => new_uuid()? } }
+    let (value, file) = (write_workspace_marker(workspace, mk_in)?, workspace_record_file(real_root, issue, head, launch_id)?)
+    let b = std.json.object()
+    b.push("path", mono_settings.jstr(workspace)); b.push("issue", mono_settings.jstr(issue)); b.push("head", mono_settings.jstr(head))
+    b.push("scope", mono_settings.jstr(scope)); b.push("launchId", mono_settings.jstr(launch_id)); b.push("marker", mono_settings.jstr(value))
+    if checkout is .Some(co) { if co.starts_with("/") { b.push("checkout", mono_settings.jstr(co)) } }
+    mono_kit.write_atomic_json(file, b.finish())?
+    file
+}
+
+pub fn ensure_qa_workspace(root: str, issue: str, head: str, scope: str = "task", launch_id: Option<str> = .None, checkout: Option<Option<str>> = .None) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps, HeldMutexes } fails { mono_kit.CmdError } {
+    need(mono_settings.str_in(scope, QA_SCOPES) && is_issue_key(issue) && is_sha40(head), "QA workspace: valid scope, issue and head required")?
+    let (run_id, abs_root) = (match launch_id { .Some(id) => id.clone(), .None => new_uuid()? }, mono_kit.resolve_abs(root)?)
+    std.sys.Fs.make_dir_all(abs_root) catch { e => fail mono_kit.io_err(e) }
+    let (real_root, file) = (mono_kit.realpath_existing(abs_root)?, workspace_record_file(mono_kit.realpath_existing(abs_root)?, issue, head, run_id)?)
+    with_task_mutex(real_root, issue, || {
+        match verify_workspace_state(file, real_root, issue, head, .Some(scope.clone()), run_id)? {
+            RecordCheck.Invalid { reason, .. } => fail mono_kit.err("QA workspace: $reason"),
+            RecordCheck.Ok { path: ws, data, .. } => {
+                let _ = ensure_workspace_subdirs(ws)?
+                if data.marker is .Some(m) { if read_workspace_marker(ws) != .Some(m.clone()) { let _ = write_workspace_marker(ws, m)? } }
+                if checkout is .Some(co_opt) {
+                    let next_co: Option<str> = match co_opt { .Some(c) => if c.starts_with("/") { .Some(c.clone()) } else { .None }, .None => .None }
+                    if data.checkout != next_co { let _ = record_qa_workspace(real_root, issue, head, scope, run_id, ws, next_co, data.marker)? }
+                }
+                return ws
+            },
+            _ => (),
+        }
+        let state_root = qa_state_root(real_root)
+        let container = std.path.join_in(.Posix, state_root, "qa-copies.noindex")
+        if mono_kit.find_mono_state_root(real_root).is_some() { mono_kit.durable_dir(state_root)? }
+        mono_kit.durable_dir(container)?
+        let workspace = mono_kit.realpath_existing(mkdtemp_private(mono_kit.realpath_existing(container)?, "$issue-", 6u64)?)?
+        let setup = try {
+            let _ = ensure_workspace_subdirs(workspace)?
+            let _ = record_qa_workspace(real_root, issue, head, scope, run_id, workspace, match checkout { .Some(c) => c, .None => .None })?
+        }
+        if setup is .Err(e) { let _ = try mono_kit.remove_tree(workspace); fail e }
+        workspace
+    })?
+}
+
+@derive(std.Eq, std.Show)
+pub struct CreateQaCopyInput {
+    pub root: str, pub issue: str, pub head: str, pub base: Option<str> = .None, pub mode: Option<str> = .None,
+    pub scope: str = "task", pub launch_id: Option<str> = .None, pub repo: str, pub name: str = "copy",
+    pub version: Option<str> = .None, pub cwd: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct CreateQaCopyResult {
+    pub workspace: str, pub copy: str, pub tmp: str, pub home: str, pub checked_head: str, pub evidence: str, pub launch_id: str,
+}
+
+pub fn create_qa_copy(input: CreateQaCopyInput) -> CreateQaCopyResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps, HeldMutexes } fails { mono_kit.CmdError } {
+    need(mono_settings.str_in(input.scope, QA_SCOPES) && is_issue_key(input.issue) && is_sha40(input.head), "QA copy: valid issue, head and scope required")?
+    need(is_copy_name(input.name), "QA copy: valid --name [a-z0-9-]+ required")?
+    need(input.name != "tmp" && input.name != "home", "QA copy: --name cannot be tmp or home")?
+    need(!input.repo.is_empty() && mono_kit.is_dir_follow(input.repo), "QA copy: --source must be a directory")?
+    let abs_root = mono_kit.resolve_abs(input.root)?
+    std.sys.Fs.make_dir_all(abs_root) catch { e => fail mono_kit.io_err(e) }
+    let (real_root, real_repo) = (mono_kit.realpath_existing(abs_root)?, mono_kit.realpath_existing(input.repo)?)
+    let run_id = match input.launch_id { .Some(id) => id.clone(), .None => new_uuid()? }
+    need(is_run_id(run_id), "QA copy: valid --launch-id UUID required")?
+    let has_base_sha = match input.base { .Some(b) => is_sha40(b), .None => false }
+    let eff_mode = match input.mode { .Some(m) => m.clone(), .None => if has_base_sha { "ship" } else { "given-version" } }
+    need(mono_settings.str_in(eff_mode, QA_MODES), "QA copy: --mode must be ship, given-version or main-final")?
+    if eff_mode == "ship" && input.version.is_none() { need(has_base_sha, "QA copy: --base full 40-char SHA required for ship mode")? }
+    if input.base is .Some(b) { need(is_sha40(b), "QA copy: --base must be a full 40-char SHA")? }
+    if input.version is .Some(v) {
+        need(is_sha40(v), "QA copy: --version must be a full 40-char SHA")?
+        if eff_mode == "given-version" { let _ = host_git(real_repo, ["merge-base", "--is-ancestor", v.clone(), input.head.clone()])? }
+    }
+    let cwd = mono_kit.resolve_abs(if input.cwd.is_empty() { "." } else { input.cwd })?
+    let workspace = ensure_qa_workspace(real_root, input.issue, input.head, input.scope, .Some(run_id.clone()), .Some(resolve_caller_checkout(cwd, real_repo)?))?
+    let (tmp, home) = ensure_workspace_subdirs(workspace)?
+    let (copy, evidence) = (std.path.join_in(.Posix, workspace, input.name), std.path.join_in(.Posix, qa_pass_folder(real_root, input.issue, input.head)?, "copy-$run_id-${input.name}.json"))
+    need(mono_kit.lstat_opt(copy).is_none(), "QA copy: ${input.name} already exists")?
+    let partial = std.path.join_in(.Posix, workspace, ".${input.name}-${new_uuid()?}")
+    let checked_head = make_qa_copy(real_repo, partial, input.head, input.base, eff_mode, .None, input.version)?
+    let pub_res = try {
+        with_task_mutex(real_root, input.issue, || {
+            need(mono_kit.lstat_opt(copy).is_none(), "QA copy: ${input.name} already exists")?
+            let hb = std.json.object()
+            hb.push("ok", mono_settings.jbool(true)); hb.push("isolated", mono_settings.jbool(input.version.is_some() || eff_mode != "ship")); hb.push("target", mono_settings.jstr(input.version ?? input.head.clone()))
+            let eb = std.json.object()
+            eb.push("launchId", mono_settings.jstr(run_id)); eb.push("issue", mono_settings.jstr(input.issue)); eb.push("head", mono_settings.jstr(input.head))
+            eb.push("scope", mono_settings.jstr(input.scope)); eb.push("name", mono_settings.jstr(input.name)); eb.push("mode", mono_settings.jstr(eff_mode))
+            if input.base is .Some(b) { if !b.is_empty() { eb.push("base", mono_settings.jstr(b)) } }
+            if input.version is .Some(v) { eb.push("version", mono_settings.jstr(v)) }
+            eb.push("checkedHead", mono_settings.jstr(checked_head)); eb.push("remotes", mono_settings.empty_list()); eb.push("history", hb.finish())
+            mono_kit.write_atomic_json(evidence, eb.finish())?
+            mono_kit.rename_path(partial, copy)?
+        })?
+    }
+    if pub_res is .Err(e) { let _ = try mono_kit.remove_tree(partial); fail e }
+    let _ = sweep_qa_workspaces(real_root, .None, .Some(run_id.clone()))?
+    CreateQaCopyResult { workspace, copy, tmp, home, checked_head, evidence, launch_id: run_id }
+}
+
+priv struct WorkspaceRecRef { issue: str, head: str, launch_id: str, record_file: str }
+
+priv fn dir_or_log(dir: str, real_root: str, issue: Option<str>, collect_errors: bool, mut err_rows: Vec<std.json.Value>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { mono_kit.CmdError } {
+    match (try read_dir_sorted(dir)) {
+        .Ok(list) => list,
+        .Err(e) => if collect_errors { err_rows.push(log_ws_cleanup(real_root, issue, .None, .None, "keep", "error: ${one_line(e.message)}")); [] } else { fail e.clone() },
+    }
+}
+
+priv fn list_workspace_records(real_root: str, issue_filter: Option<str>, head_filter: Option<str>, launch_id_filter: Option<str>, collect_errors: bool, mut err_rows: Vec<std.json.Value>) -> Vec<WorkspaceRecRef> needs { std.sys.Fs, std.sys.Clock } fails { mono_kit.CmdError } {
+    let qa_root = std.path.join_in(.Posix, real_root, "qa")
+    let file_re = mono_kit.compile_re("^workspace-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\\.json$")?
+    let records: Vec<WorkspaceRecRef> = []
+    let issues: Vec<str> = match issue_filter { .Some(k) => [k.clone()], .None => dir_or_log(qa_root, real_root, .None, collect_errors, mut err_rows)?.filter(|n| is_issue_key(n)) }
+    for i in 0u64..issues.len() {
+        let (key, issue_dir) = (issues[i].clone(), std.path.join_in(.Posix, qa_root, issues[i]))
+        let heads: Vec<str> = match head_filter { .Some(h) => [h.clone()], .None => dir_or_log(issue_dir, real_root, .Some(key.clone()), collect_errors, mut err_rows)?.filter(|n| is_sha40(n)) }
+        for j in 0u64..heads.len() {
+            let (sha, head_dir) = (heads[j].clone(), std.path.join_in(.Posix, issue_dir, heads[j]))
+            let files: Vec<str> = match launch_id_filter {
+                .Some(lid) => match (try has_entry(std.path.join_in(.Posix, head_dir, "workspace-$lid.json"))) {
+                    .Ok(true) => ["workspace-$lid.json"], .Ok(false) => [],
+                    .Err(e) => if collect_errors { err_rows.push(log_ws_cleanup(real_root, .Some(key.clone()), .None, .None, "keep", "error: ${one_line(e.message)}")); [] } else { fail e.clone() },
+                },
+                .None => dir_or_log(head_dir, real_root, .Some(key.clone()), collect_errors, mut err_rows)?,
+            }
+            for k in 0u64..files.len() {
+                let name = files[k]
+                if file_re.captures(name) is .Some(caps) {
+                    if caps.text(name, 1u64) is .Some(lid) {
+                        records.push(WorkspaceRecRef { issue: key.clone(), head: sha.clone(), launch_id: lid, record_file: std.path.join_in(.Posix, head_dir, name) })
+                    }
+                }
+            }
+        }
+    }
+    records
+}
+
+priv fn log_ws_cleanup(root: str, issue: Option<str>, launch_id: Option<str>, target_path: Option<str>, action: str, reason: str, files: u64 = 0u64, bytes: u64 = 0u64) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let b = std.json.object()
+    b.push("at", mono_settings.jstr(now_iso_utc())); b.push("issue", mono_settings.jopt_str(issue)); b.push("attempt", std.json.Value.Null)
+    b.push("launchId", mono_settings.jopt_str(launch_id)); b.push("path", mono_settings.jopt_str(target_path))
+    b.push("action", mono_settings.jstr(action)); b.push("reason", mono_settings.jstr(reason))
+    b.push("files", std.json.Value.from_u64(files)); b.push("bytes", std.json.Value.from_u64(bytes))
+    append_cleanup_log(root, b.finish())
+}
+
+pub fn clean_qa_workspace(root: str, issue: str, head: str, launch_id: str, scope: Option<str> = .None, trigger_issue: Option<Option<str>> = .None, busy: Option<Option<BusySnapshot>> = .None) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let (iss, lid): (Option<str>, Option<str>) = (if issue.is_empty() { .None } else { .Some(issue.clone()) }, if launch_id.is_empty() { .None } else { .Some(launch_id.clone()) })
+    let run = try {
+        if !root.starts_with("/") || !is_issue_key(issue) || !is_sha40(head) || !is_run_id(launch_id) || (match scope { .Some(s) => !mono_settings.str_in(s, QA_SCOPES), .None => false }) {
+            return .Some(log_ws_cleanup(root, iss, lid, .None, "keep", "invalid arguments"))
+        }
+        let real_root = mono_kit.realpath_existing(root)?
+        let file = std.path.join_in(.Posix, qa_pass_folder(real_root, issue, head)?, "workspace-$launch_id.json")
+        let target = match verify_workspace_state(file, real_root, issue, head, scope, launch_id, trigger_issue)? {
+            RecordCheck.Missing => return .None,
+            RecordCheck.Invalid { path: p, reason } | RecordCheck.Skip { path: p, reason } => return .Some(log_ws_cleanup(root, iss, lid, p, "keep", reason)),
+            RecordCheck.Foreign { path: p, reason } => return .Some(log_ws_cleanup(root, iss, lid, .Some(p), "keep", reason)),
+            RecordCheck.Absent { path: p, .. } => return .Some(match safe_unlink(file) {
+                .Some(err) => log_ws_cleanup(root, iss, lid, .Some(p), "keep", "record unlink failed: $err"),
+                .None => log_ws_cleanup(root, iss, lid, .Some(p), "remove", "qa workspace absent; record removed"),
+            }),
+            RecordCheck.Ok { path: p, .. } => p,
+        }
+        let stats = measure_tree(target)
+        let snap = match busy { .Some(b) => b.clone(), .None => read_busy_snapshot()? }
+        let bc = check_busy(target, snap, "qa workspace")
+        if !bc.ok { return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", bc.reason)) }
+        let (final_data, final_dev, final_ino) = match verify_workspace_state(file, real_root, issue, head, scope, launch_id, trigger_issue)? {
+            RecordCheck.Missing => return .None,
+            RecordCheck.Ok { path: fp, data: fd, dev, ino } => if fp != target { return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "workspace changed before remove")) } else { (fd, dev, ino) },
+            RecordCheck.Invalid { reason, .. } | RecordCheck.Skip { reason, .. } | RecordCheck.Foreign { reason, .. } => return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", reason)),
+            RecordCheck.Absent { .. } => return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "workspace changed before remove")),
+        }
+        let rm_res = match final_data.marker {
+            .Some(m) => try remove_dir_anchored(target, final_dev, final_ino, WORKSPACE_MARKER_FILE, m, mono_posix.RM_CHECK_DEV_INO | mono_posix.RM_CHECK_MARKER | mono_posix.RM_TRIM_MARKER | mono_posix.RM_ALLOW_EMPTY),
+            .None => try remove_dir_anchored(target, final_dev, final_ino, "", "", mono_posix.RM_CHECK_DEV_INO),
+        }
+        if rm_res is .Err(e) {
+            return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "remove failed: ${one_line(e.message)}"))
+        }
+        if has_entry(target)? { return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "workspace still exists after remove")) }
+        if safe_unlink(file) is .Some(err) {
+            return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "record unlink failed: $err", stats.files, stats.bytes))
+        }
+        Option.Some(log_ws_cleanup(root, iss, lid, .Some(target), "remove", "qa workspace", stats.files, stats.bytes))
+    }
+    match move run {
+        .Ok(row) => move row,
+        .Err(e) => if is_signal_err(e) { fail e } else { .Some(log_ws_cleanup(root, iss, lid, .None, "keep", "error: ${one_line(e.message)}")) },
+    }
+}
+
+priv fn clean_result_json(issue: str, removed: u64, kept: u64, move results: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.json.object()
+    b.push("issue", mono_settings.jstr(issue)); b.push("removed", std.json.Value.from_u64(removed))
+    b.push("kept", std.json.Value.from_u64(kept)); b.push("results", mono_settings.json_list(move results))
+    b.finish()
+}
+
+pub fn clean_qa_workspaces(root: str, issue: str, head: Option<str> = .None, scope: Option<str> = .None, launch_id: Option<str> = .None, busy: Option<Option<BusySnapshot>> = .None) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    need(root.starts_with("/"), "QA clean: absolute --root required")?
+    need(is_issue_key(issue), "QA clean: valid --issue KEY required")?
+    if head is .Some(h) { need(is_sha40(h), "QA clean: --head must be a full 40-char SHA")? }
+    if launch_id is .Some(lid) { need(is_run_id(lid), "QA clean: --launch-id must be a valid UUID")? }
+    if scope is .Some(s) { need(mono_settings.str_in(s, QA_SCOPES), "QA clean: --scope must be task or project")? }
+    if mono_kit.lstat_opt(root).is_none() { return clean_result_json(issue, 0u64, 0u64, []) }
+    let (real_root, dummy_errs): (str, Vec<std.json.Value>) = (mono_kit.realpath_existing(root)?, [])
+    let records = list_workspace_records(real_root, .Some(issue.clone()), head, launch_id, false, mut dummy_errs)?
+    let (results, removed): (Vec<std.json.Value>, u64) = ([], 0u64)
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        if clean_qa_workspace(real_root, rec.issue, rec.head, rec.launch_id, scope, .None, busy)? is .Some(row) {
+            if mono_kit.json_str(row, "action") == .Some("remove") { removed = removed + 1u64 }
+            results.push(move row)
+        }
+    }
+    let kept = results.len() - removed
+    clean_result_json(issue, removed, kept, move results)
+}
+
+pub fn sweep_qa_workspaces(root: str, issue: Option<str> = .None, exclude_launch_id: Option<str> = .None, busy: Option<Option<BusySnapshot>> = .None) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let (rows, real_root_opt): (Vec<std.json.Value>, Option<str>) = ([], .None)
+    let ws_run = try {
+        if !root.starts_with("/") || (match issue { .Some(k) => !is_issue_key(k), .None => false }) || !has_entry(root)? { return rows }
+        let real_root = mono_kit.realpath_existing(root)?
+        real_root_opt = .Some(real_root.clone())
+        let (records, candidates): (Vec<WorkspaceRecRef>, Vec<WorkspaceRecRef>) = (list_workspace_records(real_root, .None, .None, .None, true, mut rows)?, [])
+        for i in 0u64..records.len() {
+            let rec = records[i]
+            if exclude_launch_id == .Some(rec.launch_id.clone()) { continue }
+            if issue == .Some(rec.issue.clone()) { candidates.push(rec.clone()); continue }
+            let data = match (try read_json_lossy(rec.record_file)) {
+                .Ok(d) => d,
+                .Err(e) => { rows.push(log_ws_cleanup(real_root, .Some(rec.issue.clone()), .Some(rec.launch_id.clone()), .Some(rec.record_file.clone()), "keep", "unreadable workspace record: ${one_line(e.message)}")); continue },
+            }
+            if mono_kit.json_str(data, "checkout") is .Some(co) { if co.starts_with("/") && is_path_absent(co) { candidates.push(rec.clone()) } }
+        }
+        for i in 0u64..candidates.len() {
+            let it = candidates[i]
+            if clean_qa_workspace(real_root, it.issue, it.head, it.launch_id, .None, .Some(issue.clone()), busy)? is .Some(row) { rows.push(move row) }
+        }
+    }
+    if ws_run is .Err(e) {
+        if is_signal_err(e) { fail e }
+        rows.push(log_ws_cleanup(root, issue.clone(), .None, .None, "keep", "error: ${one_line(e.message)}"))
+    }
+    for row in sweep_session_temp_dirs(SweepSessionTempOptions { root: real_root_opt ?? root.clone(), busy: busy.clone() })? { rows.push(row.clone()) }
+    rows
+}

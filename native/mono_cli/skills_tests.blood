@@ -1,7 +1,7 @@
 namespace mono_cli
 
 test "cli skills subcommand dispatcher, flags, trace, probe, catalog, and report" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         assert dispatch(["skills", "--help"]) == 0u8
         let help = std.sys.Stdio.Capture.stdout_text()?
         assert help.contains("Usage: mono skills <subcommand>")

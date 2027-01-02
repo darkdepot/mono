@@ -11,7 +11,7 @@ priv fn mk_check(name: str, status: str, conclusion: Option<str>, head: str) -> 
 }
 
 test "cli ship subcommand dispatcher help and errors" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         assert dispatch(["ship", "--help"]) == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("Usage: mono ship <subcommand>")

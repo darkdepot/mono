@@ -25,8 +25,8 @@ import {
   polishRemarks,
   readRemarks,
 } from './qa-remarks.mjs';
-import { releaseScope, recordDirectLiveRun, recordDirectScreenItems, recordDirectScreenCheck, sleepCheck } from './orchestrator/qa.mjs';
-import { resolveNativeBin } from './mono-parity.mjs';
+import { recordDirectScreenItems, recordDirectScreenCheck } from './orchestrator/qa.mjs';
+import { monoLauncherEnv, resolveNativeBin } from './mono-parity.mjs';
 
 const QA_CLI = path.resolve('scripts/orchestrator/qa.mjs');
 const NATIVE = resolveNativeBin({ label: 'qa-gate' });
@@ -469,20 +469,22 @@ test('orchestrator/qa.mjs surviving CLI utilities work on symlinked /tmp roots w
   fs.writeFileSync(path.join(repo, 'a.txt'), 'v2\n'); git('add', '.'); git('commit', '-m', 'Fix flow (EXAMPLE-2)');
   const to = git('rev-parse', 'HEAD');
 
-  // release-scope orders risky tasks first.
-  const scope = releaseScope({ root, repo, from, to, risks: { 'EXAMPLE-2': 'risky' } });
-  assert.equal(scope.changes.length, 1);
-  assert.equal(scope.changes[0].issue, 'EXAMPLE-2');
-  assert.equal(scope.changes[0].risk, 'risky');
+  // Native bin/mono release-scope orders risky tasks first.
+  if (NATIVE.bin) {
+    const scopeCli = spawnSync(NATIVE.bin, ['qa', 'release-scope', '--root', root, '--repo', repo, '--from', from, '--to', to, '--risks', '{"EXAMPLE-2":"risky"}'], {
+      encoding: 'utf8', env: monoLauncherEnv(process.env),
+    });
+    assert.equal(scopeCli.status, 0, scopeCli.stderr);
+    assert.equal(JSON.parse(scopeCli.stdout).changes[0].issue, 'EXAMPLE-2');
+    assert.equal(JSON.parse(scopeCli.stdout).changes[0].risk, 'risky');
 
-  // CLI release-scope
-  const scopeCli = runQa('release-scope', '--root', root, '--repo', repo, '--from', from, '--to', to, '--risks', '{"EXAMPLE-2":"risky"}');
-  assert.equal(scopeCli.status, 0, scopeCli.stderr);
-  assert.equal(JSON.parse(scopeCli.stdout).changes[0].issue, 'EXAMPLE-2');
-
-  // live-run on /tmp path works without symlink refusal.
-  const liveFile = recordDirectLiveRun({ root, issue: ISSUE, head: HEAD, outcome: 'passed', report: REPORT_URL });
-  assert.equal(fs.existsSync(liveFile), true);
+    // live-run on /tmp path works without symlink refusal.
+    const liveCli = spawnSync(NATIVE.bin, ['qa', 'live-run', '--root', root, '--issue', ISSUE, '--head', HEAD, '--outcome', 'passed', '--report', REPORT_URL], {
+      encoding: 'utf8', env: monoLauncherEnv(process.env),
+    });
+    assert.equal(liveCli.status, 0, liveCli.stderr);
+    assert.equal(fs.existsSync(JSON.parse(liveCli.stdout).file), true);
+  }
 
   // screen-items + screen-check work directly.
   const itemsFile = path.join(root, 'items.json');
@@ -495,15 +497,12 @@ test('orchestrator/qa.mjs surviving CLI utilities work on symlinked /tmp roots w
   const checked = recordDirectScreenCheck({ root, issue: ISSUE, head: HEAD, findings: findingsFile, report: REPORT_URL });
   assert.equal(checked.outcome, 'passed');
 
-  // sleep-check handles journal text and null journal cleanly.
-  assert.equal(sleepCheck({ from: '2026-01-01T00:00:00Z', to: '2026-01-01T01:00:00Z', journal: null }).sleep, null);
-
   // digest reads Mono registry recipe from references/qa-recipes.md.
   assert.match(qaRecipeDigest({ projectName: 'Mono' }), /^[a-f0-9]{64}$/);
   assert.match(qaRecipeDigest(RECIPE_CONFIG), /^[a-f0-9]{64}$/);
 
   // Removed ceremony and migrated commands return usage error.
-  for (const removed of ['open', 'publish', 'progress', 'publication-body', 'confirm-publication', 'state-write', 'rollback-check', 'polish-remarks', 'close-polish']) {
+  for (const removed of ['open', 'publish', 'progress', 'publication-body', 'confirm-publication', 'state-write', 'rollback-check', 'polish-remarks', 'close-polish', 'copy', 'clean', 'video', 'release-scope', 'live-run', 'sleep-check']) {
     const res = runQa(removed, '--root', root);
     assert.notEqual(res.status, 0, `${removed} must be removed`);
   }

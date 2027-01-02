@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { isDeepStrictEqual } from 'node:util';
 import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isOwnedCanonicalDir, isSameOrAncestorPath, requireWorkingGit, resolvedLocation } from './runtime.mjs';
 import { appendCleanupLog, checkBusy, hasEntry, isPathAbsent, measureTree, oneLine, readBusySnapshot, removeMarkedDir, safeLstat } from './cleanup.mjs';
 import { currentName } from './mono-home.mjs';
@@ -13,7 +12,7 @@ const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE 
 const RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const WORKSPACE_MARKER_FILE = '.mono-qa-workspace';
 export const WORKSPACE_FILE_RE = /^workspace-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
-const SCOPES = ['task', 'project'], MODES = ['ship', 'given-version', 'main-final'];
+const SCOPES = ['task', 'project'];
 
 const need = (ok, message) => { if (!ok) throw new Error(message); };
 const safeUnlink = file => { try { fs.unlinkSync(file); return null; } catch (e) { return e?.code === 'ENOENT' ? null : oneLine(e); } };
@@ -77,50 +76,19 @@ function hasLegacyMonoProof(realRoot, target, { issue, head, launchId }) {
     const gitDir = safeLstat(path.join(copyDir, '.git'));
     if (!gitDir || gitDir.isSymbolicLink() || !gitDir.isDirectory()) continue;
     try {
-      if (hostGit(copyDir, ['rev-parse', 'HEAD']) === ev.checkedHead && hostGit(copyDir, ['remote', '-v']) === '') return true;
+      if (legacyGit(copyDir, ['rev-parse', 'HEAD']) === ev.checkedHead && legacyGit(copyDir, ['remote', '-v']) === '') return true;
     } catch {}
   }
   return false;
 }
 
-export function hostGit(cwd, args, temp) {
+function legacyGit(cwd, args) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  Object.assign(env, temp ? { TMPDIR: temp, TMP: temp, TEMP: temp } : {}, {
-    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1',
-  });
-  const res = spawnSync(requireWorkingGit(env, { cwd }), ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
-    '-c', 'commit.gpgsign=false', '-c', 'user.name=Mono QA', '-c', 'user.email=qa@mono.invalid', ...args],
-  { cwd, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
+  Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
+  const res = spawnSync(requireWorkingGit(env, { cwd }), ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args],
+    { cwd, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
   need(res.status === 0, `git ${args[0]}: ${res.error?.code ?? res.stderr.trim()}`);
   return res.stdout.trim();
-}
-
-export function makeQaCopy({ repo, copy, expected, temp, version }) {
-  const { head, base, mode } = expected;
-  const target = version ?? head;
-  const shipMerge = version === undefined && mode === 'ship' && HEAD_RE.test(base ?? '');
-  if (version !== undefined) {
-    need(HEAD_RE.test(version), 'version must be a full 40-char commit SHA');
-    if (mode === 'given-version') hostGit(repo, ['merge-base', '--is-ancestor', version, head], temp);
-  }
-  fs.mkdirSync(copy);
-  try {
-    const git = (...args) => hostGit(copy, args, temp);
-    git('init', '--template=');
-    git('fetch', '--no-tags', '--', repo, ...(shipMerge && base !== head ? [base, head] : [target]));
-    git('checkout', '--detach', shipMerge ? base : target);
-    if (shipMerge) git('merge', '--no-edit', '--', head);
-    const checkedHead = git('rev-parse', 'HEAD');
-    if (version !== undefined) need(checkedHead === version, 'QA copy HEAD differs from requested version');
-    else if (shipMerge) { git('merge-base', '--is-ancestor', base, checkedHead); git('merge-base', '--is-ancestor', head, checkedHead); }
-    else need(checkedHead === head, 'QA copy HEAD differs from requested head');
-    need(git('remote', '-v') === '', 'QA copy has a remote');
-    if (version !== undefined || !shipMerge) {
-      const history = (...args) => git('rev-list', ...args).split('\n').sort();
-      need(isDeepStrictEqual(history('--all', '--reflog'), history(target)), 'QA copy contains history beyond the allowed version');
-    }
-    return checkedHead;
-  } catch (error) { try { fs.rmSync(copy, { recursive: true, force: true }); } catch {} throw error; }
 }
 
 export function workspaceRecordFile(root, issue, head, launchId) {
@@ -151,41 +119,6 @@ function validateRecord(file, { realRoot, issue, head, scope, launchId }) {
   const bad = foreignReason(target, realRoot, issue);
   if (bad) return { status: 'invalid', path: target, reason: bad };
   return resolvedLocation(target) === target ? { status: 'ok', path: target, data } : { status: 'invalid', path: target, reason: 'non-canonical workspace path' };
-}
-
-function gitCheckoutInfo(dir) {
-  if (typeof dir !== 'string' || !dir || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return null;
-  try {
-    const out = hostGit(dir, ['rev-parse', '--show-toplevel', '--git-common-dir']);
-    const [top, common] = out.split(/\r?\n/);
-    if (!top || !common) return null;
-    return { top: fs.realpathSync(top), common: fs.realpathSync(path.resolve(dir, common)) };
-  } catch { return null; }
-}
-
-function gitCommonDir(dir) {
-  if (typeof dir !== 'string' || !dir || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return null;
-  try {
-    const common = hostGit(dir, ['rev-parse', '--git-common-dir']);
-    return common ? fs.realpathSync(path.resolve(dir, common)) : null;
-  } catch { return null; }
-}
-
-function gitOriginUrl(dir) {
-  try {
-    const raw = hostGit(dir, ['config', '--get', 'remote.origin.url']);
-    return raw ? raw.trim().replace(/\/+$/, '').replace(/\.git$/, '') : null;
-  } catch { return null; }
-}
-
-function resolveCallerCheckout(cwd, realRepo) {
-  const cwdInfo = cwd ? gitCheckoutInfo(cwd) : null;
-  if (!cwdInfo) return null;
-  const repoCommon = gitCheckoutInfo(realRepo)?.common ?? gitCommonDir(realRepo);
-  if (repoCommon && cwdInfo.common === repoCommon) return cwdInfo.top;
-  const cwdOrigin = gitOriginUrl(cwdInfo.top), repoOrigin = gitOriginUrl(realRepo);
-  if (cwdOrigin && repoOrigin && cwdOrigin === repoOrigin) return cwdInfo.top;
-  return null;
 }
 
 export function recordQaWorkspace({ root, issue, head, scope = 'task', launchId, workspace, checkout, marker }) {
@@ -259,54 +192,6 @@ export function ensureQaWorkspace({ root, issue, head, scope = 'task', launchId 
   });
 }
 
-export function createQaCopy({ root, issue, head, base, mode, scope = 'task', launchId, repo, name = 'copy', version, cwd = process.cwd() }) {
-  need(SCOPES.includes(scope) && KEY_RE.test(issue ?? '') && HEAD_RE.test(head ?? ''), 'QA copy: valid issue, head and scope required');
-  need(typeof name === 'string' && COPY_NAME_RE.test(name), 'QA copy: valid --name [a-z0-9-]+ required');
-  need(name !== 'tmp' && name !== 'home', 'QA copy: --name cannot be tmp or home');
-  need(typeof repo === 'string' && repo.length > 0 && fs.statSync(repo, { throwIfNoEntry: false })?.isDirectory(), 'QA copy: --source must be a directory');
-  fs.mkdirSync(path.resolve(root), { recursive: true });
-  const realRoot = fs.realpathSync(root), realRepo = fs.realpathSync(repo);
-  const runId = launchId ?? randomUUID();
-  need(RUN_ID_RE.test(runId), 'QA copy: valid --launch-id UUID required');
-  const dir = qaPassFolder(realRoot, issue, head);
-  let effectiveMode = mode, effectiveBase = base;
-  if (effectiveMode === undefined) effectiveMode = HEAD_RE.test(effectiveBase ?? '') ? 'ship' : 'given-version';
-  need(MODES.includes(effectiveMode), 'QA copy: --mode must be ship, given-version or main-final');
-  if (effectiveMode === 'ship' && version === undefined) {
-    need(HEAD_RE.test(effectiveBase ?? ''), 'QA copy: --base full 40-char SHA required for ship mode');
-  }
-  if (effectiveBase !== undefined) need(HEAD_RE.test(effectiveBase), 'QA copy: --base must be a full 40-char SHA');
-  if (version !== undefined) {
-    need(HEAD_RE.test(version), 'QA copy: --version must be a full 40-char SHA');
-    if (effectiveMode === 'given-version') hostGit(realRepo, ['merge-base', '--is-ancestor', version, head]);
-  }
-  const checkout = resolveCallerCheckout(cwd, realRepo);
-  const workspace = ensureQaWorkspace({ root: realRoot, issue, head, scope, launchId: runId, checkout });
-  const { tmp, home } = ensureWorkspaceSubdirs(workspace);
-  const copy = path.join(workspace, name);
-  const evidence = path.join(dir, `copy-${runId}-${name}.json`);
-  const free = () => need(!safeLstat(copy), `QA copy: ${name} already exists`);
-  free();
-  const partial = path.join(workspace, `.${name}-${randomUUID()}`);
-  const checkedHead = makeQaCopy({ repo: realRepo, copy: partial, expected: { head, base: effectiveBase, mode: effectiveMode }, version });
-  try {
-    withTaskMutex(realRoot, issue, () => {
-      free();
-      fs.mkdirSync(dir, { recursive: true });
-      atomicJson(evidence, {
-        launchId: runId, issue, head, scope, name, mode: effectiveMode,
-        ...(effectiveBase ? { base: effectiveBase } : {}),
-        ...(version !== undefined ? { version } : {}),
-        checkedHead, remotes: [],
-        history: { ok: true, isolated: version !== undefined || effectiveMode !== 'ship', target: version ?? head },
-      });
-      fs.renameSync(partial, copy);
-    });
-  } catch (error) { try { fs.rmSync(partial, { recursive: true, force: true }); } catch {} throw error; }
-  sweepQaWorkspaces({ root: realRoot, excludeLaunchId: runId });
-  return { workspace, copy, tmp, home, checkedHead, evidence, launchId: runId };
-}
-
 function listWorkspaceRecords(realRoot, { issue, head, launchId, onError } = {}) {
   const qaRoot = path.join(realRoot, 'qa');
   const safeRead = (dir, issueKey) => {
@@ -342,32 +227,6 @@ function listWorkspaceRecords(realRoot, { issue, head, launchId, onError } = {})
     }
   }
   return records;
-}
-
-export function cleanQaWorkspaces({ root, issue, head, scope, launchId, busy } = {}) {
-  need(typeof root === 'string' && path.isAbsolute(root), 'QA clean: absolute --root required');
-  need(KEY_RE.test(issue ?? ''), 'QA clean: valid --issue KEY required');
-  if (head !== undefined) need(HEAD_RE.test(head), 'QA clean: --head must be a full 40-char SHA');
-  if (launchId !== undefined) need(RUN_ID_RE.test(launchId), 'QA clean: --launch-id must be a valid UUID');
-  if (scope !== undefined) need(SCOPES.includes(scope), 'QA clean: --scope must be task or project');
-  if (!safeLstat(root)) return { issue, removed: 0, kept: 0, results: [] };
-  const realRoot = fs.realpathSync(root);
-  const records = listWorkspaceRecords(realRoot, { issue, head, launchId });
-  if (!records.length) return { issue, removed: 0, kept: 0, results: [] };
-  const results = [];
-  for (const rec of records) {
-    const row = cleanQaWorkspace({
-      root: realRoot,
-      issue: rec.issue,
-      head: rec.head,
-      ...(scope !== undefined ? { scope } : {}),
-      launchId: rec.launchId,
-      ...(busy !== undefined ? { busy } : {}),
-    });
-    if (row) results.push(row);
-  }
-  const removed = results.filter(row => row.action === 'remove').length;
-  return { issue, removed, kept: results.length - removed, results };
 }
 
 export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {

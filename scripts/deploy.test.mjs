@@ -16,6 +16,7 @@ import { shipReportFromPr } from './ship-certificate.mjs';
 import { releaseVerificationFile } from './pack-release.mjs';
 import { computeManifestDigest } from './pack-releases.mjs';
 import { ensureQaWorkspace, workspaceRecordFile } from './qa-workspace.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -5384,10 +5385,9 @@ test('MONO-1534: deploy.mjs merge cleans merged task QA stands (including legacy
   git(repo, 'add', '.'); git(repo, 'commit', '-m', 'head');
   const headSha = git(repo, 'rev-parse', 'HEAD');
 
-  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
-  const cliEnv = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const cliEnv = monoLauncherEnv({ ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' });
   const qaCopy = (issue, cwd) => {
-    const res = spawnSync(process.execPath, [qaScript, 'copy', '--root', scratch, '--issue', issue, '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env: cliEnv, cwd });
+    const res = spawnSync(MONO_LAUNCHER, ['qa', 'copy', '--root', scratch, '--issue', issue, '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env: cliEnv, cwd });
     assert.equal(res.status, 0, res.stderr);
     return JSON.parse(res.stdout);
   };
@@ -5454,7 +5454,6 @@ test('MONO-1534: deploy.mjs merge keeps unknown-busy stand and retries on next m
     const headSha = git('rev-parse', 'HEAD');
     return { repo, baseSha, headSha };
   };
-  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
   const readCleanup = root => {
     const file = path.join(root, 'cleanup.jsonl');
     return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
@@ -5483,9 +5482,9 @@ test('MONO-1534: deploy.mjs merge keeps unknown-busy stand and retries on next m
   const root = fs.realpathSync(f.root);
   const home = path.join(root, 'home');
   fs.mkdirSync(home, { recursive: true });
-  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const env = monoLauncherEnv({ ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' });
   const { repo, baseSha, headSha } = setupRepo(root);
-  const standRes = spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: repo });
+  const standRes = spawnSync(MONO_LAUNCHER, ['qa', 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: repo });
   assert.equal(standRes.status, 0, standRes.stderr);
   const stand = JSON.parse(standRes.stdout);
   const reqFile = path.join(root, 'req.json');
@@ -5522,9 +5521,9 @@ test('MONO-1534: deploy.mjs merge keeps unknown-busy stand and retries on next m
     const failRoot = fs.realpathSync(fFail.root);
     const failHome = path.join(failRoot, 'home');
     fs.mkdirSync(failHome, { recursive: true });
-    const failEnv = { ...process.env, HOME: failHome, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+    const failEnv = monoLauncherEnv({ ...process.env, HOME: failHome, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' });
     const failRepo = setupRepo(failRoot);
-    const failStandRes = spawnSync(process.execPath, [qaScript, 'copy', '--root', failRoot, '--issue', 'MONO-423', '--head', failRepo.headSha, '--base', failRepo.baseSha, '--source', failRepo.repo], { encoding: 'utf8', env: failEnv, cwd: failRepo.repo });
+    const failStandRes = spawnSync(MONO_LAUNCHER, ['qa', 'copy', '--root', failRoot, '--issue', 'MONO-423', '--head', failRepo.headSha, '--base', failRepo.baseSha, '--source', failRepo.repo], { encoding: 'utf8', env: failEnv, cwd: failRepo.repo });
     assert.equal(failStandRes.status, 0, failStandRes.stderr);
     const failStand = JSON.parse(failStandRes.stdout);
     const failReq = path.join(failRoot, 'req.json');
@@ -5580,12 +5579,11 @@ test('MONO-1534: deploy.mjs merge re-checks busy per stand right before removal'
   fs.writeFileSync(path.join(repo, 'a.txt'), '2\n'); git('add', '.'); git('commit', '-m', '2');
   const headSha = git('rev-parse', 'HEAD');
 
-  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
-  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const env = monoLauncherEnv({ ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' });
   const idA = '11111111-1111-4111-8111-111111111111';
   const idB = '99999999-9999-4999-8999-999999999999';
-  const standA = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--launch-id', idA, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
-  const standB = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--launch-id', idB, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
+  const standA = JSON.parse(spawnSync(MONO_LAUNCHER, ['qa', 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--launch-id', idA, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
+  const standB = JSON.parse(spawnSync(MONO_LAUNCHER, ['qa', 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--launch-id', idB, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
 
   // Wrapper around real ps: on the 1st ps invocation (checking standA), capture real ps output FIRST,
   // then start a live process inside standB so standB becomes busy mid-sweep before standB is removed.
@@ -5700,21 +5698,20 @@ test('MONO-1534: deploy.mjs merge re-reads record and re-checks cleanup reason r
   fs.writeFileSync(path.join(repo, 'a.txt'), '2\n'); git(repo, 'add', '.'); git(repo, 'commit', '-m', '2');
   const headSha = git(repo, 'rev-parse', 'HEAD');
 
-  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
-  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const env = monoLauncherEnv({ ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' });
 
   // standA belongs to merged task MONO-423 (processed first because 'MONO-423' < 'OTHER-7').
-  const standA = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
+  const standA = JSON.parse(spawnSync(MONO_LAUNCHER, ['qa', 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
 
   // standB belongs to OTHER-7 whose old checkout vanished before the sweep started.
   const wtOld = path.join(root, 'wt-old'), wtNew = path.join(root, 'wt-new');
   git(repo, 'worktree', 'add', '--detach', wtOld, headSha);
   git(repo, 'worktree', 'add', '--detach', wtNew, headSha);
   const realWtOld = fs.realpathSync(wtOld), realWtNew = fs.realpathSync(wtNew);
-  const standB = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'OTHER-7', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: realWtOld }).stdout);
+  const standB = JSON.parse(spawnSync(MONO_LAUNCHER, ['qa', 'copy', '--root', root, '--issue', 'OTHER-7', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: realWtOld }).stdout);
   git(repo, 'worktree', 'remove', '--force', wtOld);
 
-  // While standA is checked during sweep (1st `ps -ww`), OTHER-7 resumes from wtNew via real `qa.mjs copy`
+  // While standA is checked during sweep (1st `ps -ww`), OTHER-7 resumes from wtNew via real `bin/mono qa copy`
   // (updating its record checkout to wtNew and exiting before standB is reached, so standB is idle).
   const realPs = spawnSync('which', ['ps'], { encoding: 'utf8' }).stdout.trim();
   const wrapBin = path.join(root, 'wrap-resume-bin');
@@ -5722,8 +5719,8 @@ test('MONO-1534: deploy.mjs merge re-reads record and re-checks cleanup reason r
   const marker = path.join(root, 'resumed-once');
   const resumeScript = path.join(root, 'resume-other.cjs');
   fs.writeFileSync(resumeScript, `const { spawnSync } = require('node:child_process');
-const res = spawnSync(process.execPath, [
-  ${JSON.stringify(qaScript)}, 'copy',
+const res = spawnSync(${JSON.stringify(MONO_LAUNCHER)}, [
+  'qa', 'copy',
   '--root', ${JSON.stringify(root)},
   '--issue', 'OTHER-7',
   '--head', ${JSON.stringify(headSha)},
@@ -5732,7 +5729,7 @@ const res = spawnSync(process.execPath, [
   '--name', 'resumed',
   '--version', ${JSON.stringify(baseSha)},
   '--source', ${JSON.stringify(repo)},
-], { cwd: ${JSON.stringify(realWtNew)}, env: { ...process.env, HOME: ${JSON.stringify(home)}, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' }, encoding: 'utf8' });
+], { cwd: ${JSON.stringify(realWtNew)}, env: ${JSON.stringify(env)}, encoding: 'utf8' });
 if (res.status !== 0) { process.stderr.write(res.stderr); process.exit(res.status ?? 1); }
 `);
   fs.writeFileSync(path.join(wrapBin, 'ps'), `#!/bin/sh
@@ -6500,8 +6497,7 @@ test('MONO-1536: deploy.mjs merge removes vanished copy session temp folder, kee
   fs.mkdirSync(copyNeighbor, { recursive: true });
   fs.mkdirSync(tempRoot, { recursive: true });
 
-  const sessionTempScript = fileURLToPath(new URL('./session-temp.mjs', import.meta.url));
-  const codexEnv = {
+  const codexEnv = monoLauncherEnv({
     ...process.env,
     HOME: home,
     MONO_SESSION_TEMP_ROOT: tempRoot,
@@ -6509,15 +6505,15 @@ test('MONO-1536: deploy.mjs merge removes vanished copy session temp folder, kee
     MONO_HOUSEKEEP_BACKGROUND: '1',
     CODEX_THREAD_ID: 'codex-only-merge',
     TMPDIR: path.join(root, 'codex-custom-tmp'),
-  };
+  });
   delete codexEnv.CLAUDECODE;
   delete codexEnv.CLAUDE_SESSION_ID;
   delete codexEnv.CLAUDE_CODE_SESSION_ID;
   delete codexEnv.CLAUDE_CONFIG_DIR;
   delete codexEnv.DEVELOPER_DIR;
 
-  const allocGone = spawnSync(process.execPath, [sessionTempScript], { cwd: copyGone, env: codexEnv, encoding: 'utf8' });
-  const allocNeighbor = spawnSync(process.execPath, [sessionTempScript], { cwd: copyNeighbor, env: codexEnv, encoding: 'utf8' });
+  const allocGone = spawnSync(MONO_LAUNCHER, ['session-temp'], { cwd: copyGone, env: codexEnv, encoding: 'utf8' });
+  const allocNeighbor = spawnSync(MONO_LAUNCHER, ['session-temp'], { cwd: copyNeighbor, env: codexEnv, encoding: 'utf8' });
   assert.equal(allocGone.status, 0, allocGone.stderr);
   assert.equal(allocNeighbor.status, 0, allocNeighbor.stderr);
   const dirGone = allocGone.stdout.trim();

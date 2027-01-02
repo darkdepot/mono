@@ -1,0 +1,124 @@
+namespace mono_qa
+
+priv fn video_tools_for(format: str) -> Vec<str> fails { mono_kit.CmdError } {
+    match format {
+        "cast" => ["agg", "ffmpeg", "ffprobe"],
+        "webm" | "mp4" => ["ffmpeg", "ffprobe"],
+        _ => fail mono_kit.err("QA: unsupported video format: $format"),
+    }
+}
+
+pub fn require_video_tools(format: str) needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let (tools, missing, seen_pkg, packages): (Vec<str>, Vec<str>, Set<str>, Vec<str>) = (video_tools_for(format)?, [], Set.new<str>(), [])
+    for i in 0u64..tools.len() {
+        let tool = tools[i]
+        let ok = match (try run_cmd_interruptible(tool, [if tool == "agg" { "--version" } else { "-version" }], mono_kit.RunOptions { timeout_ms: 15_000u64 })) {
+            .Ok(res) => !res.timed_out && res.exit_code == .Some(0u8),
+            .Err(e) => if e.code >= 128u8 { fail e } else { false },
+        }
+        if !ok {
+            missing.push(tool.clone())
+            let pkg = if tool == "ffprobe" { "ffmpeg" } else { tool.clone() }
+            if seen_pkg.insert(pkg.clone()) { packages.push(move pkg) }
+        }
+    }
+    if !missing.is_empty() {
+        fail mono_kit.err("QA не начата: для видео не запускается ${std.text.join(missing, " и ")}. Установите: brew install ${std.text.join(packages, " ")}")
+    }
+}
+
+priv fn video_fail_reason(res: mono_kit.RunOutput) -> str {
+    if res.timed_out { return "ETIMEDOUT" }
+    match res.status { std.sys.Exit.Code { .. } | std.sys.Exit.Unknown => (), _ => return std.text.show(res.status) }
+    let lines = mono_kit.trim_js(res.stderr).split("\n")
+    let (start, tail): (u64, Vec<str>) = (if lines.len() > 3u64 { lines.len() - 3u64 } else { 0u64 }, [])
+    for i in start..lines.len() { tail.push(lines[i].clone()) }
+    std.text.join(tail, " ")
+}
+
+priv fn positive_js_number(val: std.json.Value) -> bool {
+    if val.as_f64() is .Some(n) { return n > 0.0 }
+    if val.as_str() is .Some(s) {
+        let t = mono_kit.trim_js(s)
+        if !t.is_empty() { if (try std.num.parse_f64(t)) is .Ok(n) { return n > 0.0 } }
+    }
+    false
+}
+
+priv fn is_js_truthy(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Null => false,
+        std.json.Value.Bool { value: b } => b,
+        std.json.Value.Str { value: s } => !s.is_empty(),
+        std.json.Value.Number { .. } => match v.as_f64() { .Some(n) => n != 0.0, .None => false },
+        _ => true,
+    }
+}
+
+priv fn json_strict_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (std.json.Value.Str { value: sa }, std.json.Value.Str { value: sb }) => sa == sb,
+        (std.json.Value.Number { .. }, std.json.Value.Number { .. }) => a.as_f64() == b.as_f64(),
+        (std.json.Value.Bool { value: ba }, std.json.Value.Bool { value: bb }) => ba == bb,
+        (std.json.Value.Null, std.json.Value.Null) => true,
+        _ => false,
+    }
+}
+
+priv fn run_video_tool(tool: str, args: Vec<str>, prefix: str, timeout_ms: u64) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let res = run_cmd_interruptible(tool, args, mono_kit.RunOptions { timeout_ms }) catch {
+        e => if e.code >= 128u8 { fail e } else { fail mono_kit.err("$prefix, $tool: ${e.message}") },
+    }
+    if res.timed_out || res.exit_code != .Some(0u8) { fail mono_kit.err("$prefix, $tool: ${video_fail_reason(res)}") }
+    res.stdout
+}
+
+pub fn check_qa_video(file: str) needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let raw = run_video_tool("ffprobe", [
+        "-v", "error", "-count_packets", "-select_streams", "v:0",
+        "-show_entries", "stream=nb_frames,nb_read_packets:format=format_name", "-of", "json", file.clone(),
+    ], "главное видео не читается", 0u64)?
+    let parsed = mono_kit.parse_json(raw) catch { _ => fail mono_kit.err("главное видео не читается, ffprobe: invalid JSON") }
+    if !parsed.is_object() { fail mono_kit.err("главное видео не читается, ffprobe: expected object") }
+    let fmt_val = jget(parsed, "format")
+    if !fmt_val.is_null() && !fmt_val.is_object() { fail mono_kit.err("главное видео не читается, ffprobe: format must be object") }
+    let fn_val = if fmt_val.is_object() { jget(fmt_val, "format_name") } else { std.json.Value.Null }
+    let fmt_name = if fn_val.is_null() { "" } else {
+        let .Some(s) = fn_val.as_str() else { fail mono_kit.err("главное видео не читается, ffprobe: format_name must be string") }
+        s
+    }
+    if !fmt_name.contains("mp4") { fail mono_kit.err("главное видео не MP4, а ${if fmt_name.is_empty() { "неизвестно" } else { fmt_name }}") }
+    let streams = jget(parsed, "streams")
+    if !streams.is_null() && !streams.is_array() { fail mono_kit.err("главное видео не читается, ffprobe: streams must be array") }
+    let video = if streams.is_array() { mono_settings.list_at(streams, 0u64) ?? std.json.Value.Null } else { std.json.Value.Null }
+    if !video.is_null() && !video.is_object() { fail mono_kit.err("главное видео не читается, ffprobe: stream must be object") }
+    let pkt_val = if video.is_object() { jget(video, "nb_read_packets") } else { std.json.Value.Null }
+    let frm_val = if video.is_object() { jget(video, "nb_frames") } else { std.json.Value.Null }
+    if !positive_js_number(pkt_val) || (is_js_truthy(frm_val) && !json_strict_eq(pkt_val, frm_val)) {
+        fail mono_kit.err("в главном видео нет изображения или оно обрезано")
+    }
+    let _ = run_video_tool("ffmpeg", ["-v", "error", "-nostdin", "-xerror", "-i", file.clone(), "-map", "0:v:0", "-f", "null", "-"], "главное видео не читается", 0u64)?
+}
+
+pub fn video_format_of_path(file: str) -> str {
+    let base = std.path.file_name_in(.Posix, file) catch { NotFound {} => file.clone() }
+    match js_extname(base) { ".cast" => "cast", ".webm" => "webm", _ => "mp4" }
+}
+
+pub fn convert_qa_video(from: str, to: str, timeout_ms: u64 = 0u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    if mono_kit.exists_follow(from) && mono_kit.exists_follow(to) && safe_realpath(from) == safe_realpath(to) { return to.clone() }
+    let (pid, terminal) = (std.sys.Process.pid(), video_format_of_path(from) == "cast")
+    let (gif, part) = ("$to.$pid.gif", "$to.$pid.part")
+    if mono_kit.exists_follow(to) { mono_kit.rename_path(to, "$to.old")? }
+    defer { let _ = try mono_kit.remove_file_if_exists(gif); let _ = try mono_kit.remove_file_if_exists(part) }
+    if terminal {
+        let _ = run_video_tool("agg", ["-q", "--idle-time-limit", "3", "--font-size", "16", "--fps-cap", "10", "--last-frame-duration", "5", from.clone(), gif.clone()], "видео не переведено в MP4", timeout_ms)?
+    }
+    let vf = if terminal { "fps=10,scale=trunc(iw/2)*2:trunc(ih/2)*2" } else { "scale=trunc(iw/2)*2:trunc(ih/2)*2" }
+    let _ = run_video_tool("ffmpeg", [
+        "-nostdin", "-v", "error", "-y", "-i", if terminal { gif.clone() } else { from.clone() },
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-vf", vf, "-f", "mp4", part.clone(),
+    ], "видео не переведено в MP4", timeout_ms)?
+    mono_kit.rename_path(part, to)?
+    to.clone()
+}

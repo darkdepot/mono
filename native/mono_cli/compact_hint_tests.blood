@@ -31,7 +31,7 @@ priv fn setup_hint_release(home: str, ver: str, commit: str) -> (str, str, str) 
 }
 
 test "compact-hint prints installed version and orchestrator skill path" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         let home = "/tmp/hint-ok"
         std.sys.Fs.make_dir_all(home)?
         std.sys.Env.Test.set("HOME", home)
@@ -47,7 +47,7 @@ test "compact-hint prints installed version and orchestrator skill path" {
 }
 
 test "compact-hint is silent on missing mono, broken pointer, bad digest, missing skill, or bound session" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         let home = "/tmp/hint-silent"
         std.sys.Fs.make_dir_all(home)?
         std.sys.Env.Test.set("HOME", home)

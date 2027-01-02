@@ -3,11 +3,16 @@ namespace mono_cli
 priv const POLISH_REMARKS_USAGE: str = "Usage: mono qa polish-remarks --root <root> --sources <file> [--noise-only true]"
 priv const CLOSE_POLISH_USAGE: str = "Usage: mono qa close-polish --root <root> --config <file> --issue <KEY> --head <SHA> --repo <owner/name> [--qa <json|file>] [--remarks <json|file>]"
 
-pub fn cmd_qa(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+pub fn cmd_qa(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     provide { mono_qa.HeldMutexes.Live } {
         let d = mono_kit.Dispatcher.new(args)
+        d.cmd("clean", "Remove QA stand workspaces while keeping evidence", cmd_qa_clean)?
         d.cmd("close-polish", "Close a polish task on main without code changes", cmd_qa_close_polish)?
+        d.cmd("copy", "Create an isolated QA stand copy", cmd_qa_copy)?
+        d.cmd("live-run", "Record a direct-session live-run result", cmd_qa_live_run)?
         d.cmd("polish-remarks", "Collect open QA remarks for a polish pass", cmd_qa_polish_remarks)?
+        d.cmd("release-scope", "List release commits grouped by task and risk", cmd_qa_release_scope)?
+        d.cmd("video", "Convert and verify a QA recording as MP4", cmd_qa_video)?
         d.finish_sub("qa")?
     }
 }

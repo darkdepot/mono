@@ -257,7 +257,7 @@ const steps = [
   { id: "skills-continuation", weight: 2, label: "node --test skills continuation", cmd: "node", cmdArgs: ["--test", "scripts/skills-continuation.test.mjs"] },
   { id: "mono-skills-parity", weight: 2, label: "node --test native skills parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-skills-parity.test.mjs"] },
   { id: "sim-seats", weight: [10, 7, 10], shards: 3, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
-  { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-sleep.test.mjs", "scripts/qa-video.test.mjs", "scripts/qa-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-workspace.test.mjs"] },
+  { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-video.test.mjs", "scripts/qa-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-workspace.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
   { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
   { id: "check-verify-pack-state", weight: 1, label: "node --check scripts/verify-pack-state.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify-pack-state.mjs"] },
@@ -278,7 +278,7 @@ const steps = [
   // docs-check runs manually during wiki sync; keep its native tests in verify.
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs"] },
   { id: "mono-checks-parity", weight: 2, label: "node --test native settings parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-settings-parity.test.mjs"] },
-  { id: "mono-qa-parity", weight: 2, label: "node --test native QA gate, remarks and mutex parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-qa-parity.test.mjs"] },
+  { id: "mono-qa-parity", weight: 4, label: "node --test native QA parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-qa-parity.test.mjs", "scripts/mono-qa-stand-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },
   { id: "settings", weight: 8, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/project-labels.test.mjs", "scripts/design-tool.test.mjs"] },
   { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
@@ -707,8 +707,8 @@ if (options.machine === undefined && process.platform === "darwin") {
 }
 
 const NATIVE_TEST_STEPS = new Set([
-  "docs-check-test", "mono-checks-parity", "mono-skills-parity", "validate-workflow-test",
-  "wiki-sync", "codex-entry", "delivery-runtime", "verify-plan",
+  "docs-check-test", "mono-checks-parity", "mono-qa-parity", "mono-skills-parity",
+  "qa", "deploy", "validate-workflow-test", "wiki-sync", "codex-entry", "delivery-runtime", "verify-plan",
 ]);
 const isNativeStep = (step) => step.cmd === "bin/mono";
 const isNativeParityStep = (step) => NATIVE_TEST_STEPS.has(step.step ?? step.id);

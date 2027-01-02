@@ -3,12 +3,20 @@ namespace mono_posix
 priv const EINVAL_CODE: i32 = 22i32
 priv const ENOENT_CODE: i32 = 2i32
 
+pub const RM_CHECK_DEV_INO: u32 = 1u32
+pub const RM_CHECK_MARKER: u32 = 2u32
+pub const RM_TRIM_MARKER: u32 = 4u32
+pub const RM_ALLOW_EMPTY: u32 = 8u32
+pub const RM_EMPTY_ONLY: u32 = 16u32
+
 priv extern service NativePosix {
     fn euid() -> u32 = "mono_posix_euid"
     fn stat_uid(path: std.ffi.CStr, follow: i32, mut out_uid: u32) -> i32 fails { std.os.Errno } = "mono_posix_stat_uid"
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mono_posix_chmod"
     fn statfs_avail(path: std.ffi.CStr, mut out_bytes: u64) -> i32 fails { std.os.Errno } = "mono_posix_statfs_avail"
     fn set_cloexec(fd: i32, enabled: i32) -> i32 fails { std.os.Errno } = "mono_posix_set_cloexec"
+    fn remove_dir_fd(parent: std.ffi.CStr, name: std.ffi.CStr, dev: u64, ino: u64, marker_name: std.ffi.CStr, expected_marker: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "mono_posix_remove_dir_fd"
+    fn stat_blocks(path: std.ffi.CStr, follow: i32, mut out_blocks: u64) -> i32 fails { std.os.Errno } = "mono_posix_stat_blocks"
 }
 
 pub service PosixOps {
@@ -18,18 +26,16 @@ pub service PosixOps {
     fn chmod(path: str, mode: u32) fails { std.os.Errno }
     fn statfs_avail(path: str) -> u64 fails { std.os.Errno }
     fn set_cloexec(fd: i32, enabled: bool) fails { std.os.Errno }
+    fn remove_dir_fd(parent: str, name: str, dev: u64, ino: u64, marker_name: str, expected_marker: str, flags: u32) fails { std.os.Errno }
+    fn stat_blocks(path: str, follow: bool) -> u64 fails { std.os.Errno }
 }
 
 priv layer LivePosixOpsImpl: PosixOps needs { NativePosix } {
-    fn euid() -> u32 {
-        NativePosix.euid()
-    }
+    fn euid() -> u32 { NativePosix.euid() }
 
     fn stat_uid(path: str, follow: bool) -> u32 fails { std.os.Errno } {
         provide { std.mem.Arena } {
-            let cpath = std.ffi.CStr.from_str(path) catch {
-                std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE },
-            }
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE } }
             let uid: u32 = 0u32
             let _ = NativePosix.stat_uid(cpath, if follow { 1i32 } else { 0i32 }, mut uid)?
             uid
@@ -38,18 +44,14 @@ priv layer LivePosixOpsImpl: PosixOps needs { NativePosix } {
 
     fn chmod(path: str, mode: u32) fails { std.os.Errno } {
         provide { std.mem.Arena } {
-            let cpath = std.ffi.CStr.from_str(path) catch {
-                std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE },
-            }
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE } }
             let _ = NativePosix.chmod(cpath, mode)?
         }
     }
 
     fn statfs_avail(path: str) -> u64 fails { std.os.Errno } {
         provide { std.mem.Arena } {
-            let cpath = std.ffi.CStr.from_str(path) catch {
-                std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE },
-            }
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE } }
             let avail: u64 = 0u64
             let _ = NativePosix.statfs_avail(cpath, mut avail)?
             avail
@@ -59,40 +61,62 @@ priv layer LivePosixOpsImpl: PosixOps needs { NativePosix } {
     fn set_cloexec(fd: i32, enabled: bool) fails { std.os.Errno } {
         let _ = NativePosix.set_cloexec(fd, if enabled { 1i32 } else { 0i32 })?
     }
+
+    fn remove_dir_fd(parent: str, name: str, dev: u64, ino: u64, marker_name: str, expected_marker: str, flags: u32) fails { std.os.Errno } {
+        provide { std.mem.Arena } {
+            let cparent = std.ffi.CStr.from_str(parent) catch { std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE } }
+            let cname = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE } }
+            let cmn = std.ffi.CStr.from_str(marker_name) catch { std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE } }
+            let cem = std.ffi.CStr.from_str(expected_marker) catch { std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE } }
+            let _ = NativePosix.remove_dir_fd(cparent, cname, dev, ino, cmn, cem, flags)?
+        }
+    }
+
+    fn stat_blocks(path: str, follow: bool) -> u64 fails { std.os.Errno } {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail std.os.Errno { code: EINVAL_CODE } }
+            let blocks: u64 = 0u64
+            let _ = NativePosix.stat_blocks(cpath, if follow { 1i32 } else { 0i32 }, mut blocks)?
+            blocks
+        }
+    }
 }
 
 pub layer LivePosixOps = { NativePosix, LivePosixOpsImpl }
 
 @derive(std.Eq, std.Show)
-pub struct ChmodCall {
-    pub path: str,
-    pub mode: u32,
-}
+pub struct ChmodCall { pub path: str, pub mode: u32 }
 
 @derive(std.Eq, std.Show, Copy)
-pub struct CloexecCall {
-    pub fd: i32,
-    pub enabled: bool,
-}
+pub struct CloexecCall { pub fd: i32, pub enabled: bool }
+
+@derive(std.Eq, std.Show)
+pub struct RemoveDirFdCall { pub parent: str, pub name: str, pub dev: u64, pub ino: u64, pub marker_name: str, pub expected_marker: str, pub flags: u32 }
 
 priv struct MockState {
     euid: u32,
     uids: Map<str, u32>,
     avail: Map<str, u64>,
+    blocks: Map<str, u64>,
     chmod_err: Option<i32>,
     cloexec_err: Option<i32>,
+    remove_dir_fd_err: Option<i32>,
     chmod_calls: Vec<ChmodCall>,
     cloexec_calls: Vec<CloexecCall>,
+    remove_dir_fd_calls: Vec<RemoveDirFdCall>,
 }
 
 pub service MockPosixControl {
     fn set_euid(uid: u32)
     fn set_stat_uid(path: str, uid: u32)
     fn set_statfs_avail(path: str, bytes: u64)
+    fn set_stat_blocks(path: str, blocks: u64)
     fn set_chmod_error(code: Option<i32>)
     fn set_cloexec_error(code: Option<i32>)
+    fn set_remove_dir_fd_error(code: Option<i32>)
     fn chmod_calls() -> Vec<ChmodCall>
     fn cloexec_calls() -> Vec<CloexecCall>
+    fn remove_dir_fd_calls() -> Vec<RemoveDirFdCall>
 }
 
 priv fn release_mock_state(move s: std.sync.Shared<std.sync.Mutex<MockState>>) {
@@ -104,25 +128,21 @@ pub layer MockPosixOps: PosixOps, MockPosixControl {
         euid: 1000u32,
         uids: Map.new<str, u32>(),
         avail: Map.new<str, u64>(),
+        blocks: Map.new<str, u64>(),
         chmod_err: .None,
         cloexec_err: .None,
+        remove_dir_fd_err: .None,
         chmod_calls: [],
         cloexec_calls: [],
+        remove_dir_fd_calls: [],
     })
     defer release_mock_state(move state)
 
-    fn euid() -> u32 {
-        std.sync.Shared.with_mutex(state) { mut st => st.euid }
-    }
+    fn euid() -> u32 { std.sync.Shared.with_mutex(state) { mut st => st.euid } }
 
     fn stat_uid(path: str, _follow: bool) -> u32 fails { std.os.Errno } {
-        let found: Option<u32> = std.sync.Shared.with_mutex(state) { mut st =>
-            st.uids.lookup(path)
-        }
-        match found {
-            .Some(uid) => uid,
-            .None => fail std.os.Errno { code: ENOENT_CODE },
-        }
+        let found: Option<u32> = std.sync.Shared.with_mutex(state) { mut st => st.uids.lookup(path) }
+        match found { .Some(uid) => uid, .None => fail std.os.Errno { code: ENOENT_CODE } }
     }
 
     fn chmod(path: str, mode: u32) fails { std.os.Errno } {
@@ -130,19 +150,12 @@ pub layer MockPosixOps: PosixOps, MockPosixControl {
             st.chmod_calls.push(ChmodCall { path: path.clone(), mode })
             st.chmod_err
         }
-        if err_code is .Some(code) {
-            fail std.os.Errno { code }
-        }
+        if err_code is .Some(code) { fail std.os.Errno { code } }
     }
 
     fn statfs_avail(path: str) -> u64 fails { std.os.Errno } {
-        let found: Option<u64> = std.sync.Shared.with_mutex(state) { mut st =>
-            st.avail.lookup(path)
-        }
-        match found {
-            .Some(bytes) => bytes,
-            .None => fail std.os.Errno { code: ENOENT_CODE },
-        }
+        let found: Option<u64> = std.sync.Shared.with_mutex(state) { mut st => st.avail.lookup(path) }
+        match found { .Some(bytes) => bytes, .None => fail std.os.Errno { code: ENOENT_CODE } }
     }
 
     fn set_cloexec(fd: i32, enabled: bool) fails { std.os.Errno } {
@@ -150,36 +163,30 @@ pub layer MockPosixOps: PosixOps, MockPosixControl {
             st.cloexec_calls.push(CloexecCall { fd, enabled })
             st.cloexec_err
         }
-        if err_code is .Some(code) {
-            fail std.os.Errno { code }
+        if err_code is .Some(code) { fail std.os.Errno { code } }
+    }
+
+    fn remove_dir_fd(parent: str, name: str, dev: u64, ino: u64, marker_name: str, expected_marker: str, flags: u32) fails { std.os.Errno } {
+        let err_code: Option<i32> = std.sync.Shared.with_mutex(state) { mut st =>
+            st.remove_dir_fd_calls.push(RemoveDirFdCall { parent: parent.clone(), name: name.clone(), dev, ino, marker_name: marker_name.clone(), expected_marker: expected_marker.clone(), flags })
+            st.remove_dir_fd_err
         }
+        if err_code is .Some(code) { fail std.os.Errno { code } }
     }
 
-    fn set_euid(uid: u32) {
-        std.sync.Shared.with_mutex(state) { mut st => st.euid = uid }
+    fn stat_blocks(path: str, _follow: bool) -> u64 fails { std.os.Errno } {
+        let found: Option<u64> = std.sync.Shared.with_mutex(state) { mut st => st.blocks.lookup(path) }
+        match found { .Some(b) => b, .None => fail std.os.Errno { code: ENOENT_CODE } }
     }
 
-    fn set_stat_uid(path: str, uid: u32) {
-        std.sync.Shared.with_mutex(state) { mut st => st.uids.insert(path.clone(), uid) }
-    }
-
-    fn set_statfs_avail(path: str, bytes: u64) {
-        std.sync.Shared.with_mutex(state) { mut st => st.avail.insert(path.clone(), bytes) }
-    }
-
-    fn set_chmod_error(code: Option<i32>) {
-        std.sync.Shared.with_mutex(state) { mut st => st.chmod_err = code }
-    }
-
-    fn set_cloexec_error(code: Option<i32>) {
-        std.sync.Shared.with_mutex(state) { mut st => st.cloexec_err = code }
-    }
-
-    fn chmod_calls() -> Vec<ChmodCall> {
-        std.sync.Shared.with_mutex(state) { mut st => st.chmod_calls.clone() }
-    }
-
-    fn cloexec_calls() -> Vec<CloexecCall> {
-        std.sync.Shared.with_mutex(state) { mut st => st.cloexec_calls.clone() }
-    }
+    fn set_euid(uid: u32) { std.sync.Shared.with_mutex(state) { mut st => st.euid = uid } }
+    fn set_stat_uid(path: str, uid: u32) { std.sync.Shared.with_mutex(state) { mut st => st.uids.insert(path.clone(), uid) } }
+    fn set_statfs_avail(path: str, bytes: u64) { std.sync.Shared.with_mutex(state) { mut st => st.avail.insert(path.clone(), bytes) } }
+    fn set_stat_blocks(path: str, blocks: u64) { std.sync.Shared.with_mutex(state) { mut st => st.blocks.insert(path.clone(), blocks) } }
+    fn set_chmod_error(code: Option<i32>) { std.sync.Shared.with_mutex(state) { mut st => st.chmod_err = code } }
+    fn set_cloexec_error(code: Option<i32>) { std.sync.Shared.with_mutex(state) { mut st => st.cloexec_err = code } }
+    fn set_remove_dir_fd_error(code: Option<i32>) { std.sync.Shared.with_mutex(state) { mut st => st.remove_dir_fd_err = code } }
+    fn chmod_calls() -> Vec<ChmodCall> { std.sync.Shared.with_mutex(state) { mut st => st.chmod_calls.clone() } }
+    fn cloexec_calls() -> Vec<CloexecCall> { std.sync.Shared.with_mutex(state) { mut st => st.cloexec_calls.clone() } }
+    fn remove_dir_fd_calls() -> Vec<RemoveDirFdCall> { std.sync.Shared.with_mutex(state) { mut st => st.remove_dir_fd_calls.clone() } }
 }
