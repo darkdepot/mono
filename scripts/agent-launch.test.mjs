@@ -1908,3 +1908,65 @@ test('MONO-1521: single-agent routing, priority order, PATH detection, target pr
     error => /stage-discovery: выбран Claude Code, но он не подключён/.test(error.message) && !/Можно взять .* в Claude/.test(error.message),
   );
 });
+
+test('MONO-1521 R2: legacy roles resolve defaults.aliases via resolveAliases while keeping explicit model and effort in route and stage', t => {
+  const f = workspace(t);
+  const aliases = Object.entries(defaults.aliases);
+  const legacyCases = [
+    { legacyRole: 'worker-claude', role: 'worker-default', host: 'claude-code' },
+    { legacyRole: 'second-voice-alt', role: 'second-voice', host: 'claude-code' },
+  ];
+
+  for (const { legacyRole, role, host } of legacyCases) {
+    for (const [alias, family] of aliases) {
+      const cfg = f.write(`${legacyRole}-${alias}.json`, config({ [legacyRole]: { model: alias } }));
+      if (family === 'claude') {
+        const expectedModel = defaults.roles[legacyRole].claude.model;
+        const out = roleRouteSummary({ role, host, file: cfg, profile: { roles: {} }, available: 'claude' });
+        assert.equal(out.engine, 'claude', `${legacyRole}/${alias} engine`);
+        assert.equal(out.model, expectedModel, `${legacyRole}/${alias} model`);
+        assert.equal(out.session.model, expectedModel, `${legacyRole}/${alias} session.model`);
+        assert.equal(out.effort, defaults.roles[role].claude.effort, `${legacyRole}/${alias} effort`);
+        assert.equal(out.effortSource, 'default', `${legacyRole}/${alias} effortSource`);
+      } else {
+        assert.throws(
+          () => roleRouteSummary({ role, host, file: cfg, profile: { roles: {} }, available: 'claude' }),
+          new RegExp(`the pack has no ${family} model for this role`),
+          `${legacyRole}/${alias} rejects foreign alias`,
+        );
+      }
+    }
+
+    // Explicit sonnet and explicit effort on legacy role are preserved.
+    const explicitLegacy = f.write(`${legacyRole}-sonnet.json`, config({ [legacyRole]: { model: 'sonnet', effort: 'low' } }));
+    const out = roleRouteSummary({ role, host, file: explicitLegacy, profile: { roles: {} }, available: 'claude' });
+    assert.equal(out.model, 'sonnet', `${legacyRole} explicit sonnet`);
+    assert.equal(out.session.model, 'sonnet', `${legacyRole} explicit session.model`);
+    assert.equal(out.effort, 'low', `${legacyRole} explicit effort`);
+    assert.equal(out.effortSource, 'explicit', `${legacyRole} effortSource`);
+
+    // Explicit effort with claude-latest alias resolves model to opus and keeps explicit effort.
+    const aliasWithEffort = f.write(`${legacyRole}-alias-effort.json`, config({ [legacyRole]: { model: 'claude-latest', effort: 'medium' } }));
+    const withEffort = roleRouteSummary({ role, host, file: aliasWithEffort, profile: { roles: {} }, available: 'claude' });
+    assert.equal(withEffort.model, defaults.roles[legacyRole].claude.model, `${legacyRole} alias+effort model`);
+    assert.equal(withEffort.session.model, defaults.roles[legacyRole].claude.model, `${legacyRole} alias+effort session.model`);
+    assert.equal(withEffort.effort, 'medium', `${legacyRole} alias+effort effort`);
+    assert.equal(withEffort.effortSource, 'explicit', `${legacyRole} alias+effort effortSource`);
+  }
+
+  // Stage with every alias in defaults.aliases resolves to that family's pack model, and ignores unrelated legacy alias entries.
+  for (const [alias, family] of aliases) {
+    const engine = defaults.families[family];
+    const stageCfg = f.write(`stage-${alias}.json`, config({
+      'worker-claude': { model: 'claude-latest' },
+      'second-voice-alt': { model: 'claude-latest' },
+      'stage-discovery': { model: alias },
+    }));
+    const staged = stageSession({
+      role: 'stage-discovery', file: stageCfg, project: 'https://linear.app/fixture/project/one',
+      lead: 'owner', openTarget: engine, openModel: defaults.roles['stage-discovery'][family].model, available: engine,
+    });
+    assert.equal(staged.engine, engine, `stage/${alias} engine`);
+    assert.equal(staged.model, defaults.roles['stage-discovery'][family].model, `stage/${alias} model`);
+  }
+});

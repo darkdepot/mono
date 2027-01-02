@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { modelChoiceRole, packDefaults, roleRoute } from "./settings.mjs";
+import { modelChoiceRole, packDefaults, resolveAliases, roleRoute } from "./settings.mjs";
 import {
   layPersonalRoles,
   modelFamily,
@@ -104,9 +104,12 @@ export function adaptRouteForAvailable(route, { role, host = "claude-code", conf
   if (!spec) throw new Error(`${role}: нет штатной модели для ${ENGINE_LABELS[fallbackEngine] ?? fallbackEngine}; подключите ${chosenName}`);
   const fallbackRole = modelChoiceRole(defaults, config?.models?.roles, policyRole, fallbackEngine);
   const fallbackOverride = fallbackRole !== policyRole ? config?.models?.roles?.[fallbackRole] : undefined;
+  const resolvedFallback = fallbackOverride
+    ? resolveAliases({ models: { roles: { [fallbackRole]: fallbackOverride } } }, packRoot).config.models.roles[fallbackRole]
+    : undefined;
   const adaptedRoute = {
     engine: fallbackEngine,
-    model: fallbackOverride?.model ?? spec.model,
+    model: resolvedFallback?.model ?? spec.model,
     effort: explicitEffort ?? fallbackOverride?.effort ?? spec.effort,
     provider: { id: NATIVE_PROVIDERS[fallbackEngine], endpoint: null },
     credentialEnv: null,
