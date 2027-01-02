@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
-import { cleanupStaleWebScoutDirs, prepareAgentLaunch, runHelper } from './agent-launch.mjs';
+import { cleanupStaleWebScoutDirs, helperLaunch, runHelper } from './agent-launch.mjs';
 import { buildPublicMcpConfig, cliProgramSpecs, quarantineEnvironment, validateQuarantineInit } from './web-scout-quarantine.mjs';
 const claudeCli = cliProgramSpecs.claude;
 import { processStart, processStartEpoch, redactError, redactSecrets } from './runtime.mjs';
@@ -136,17 +136,17 @@ test('MONO-1455 / MONO-1457: web-scout defaults to opus/high in quarantined clau
   const gptCfg = f.write(CONFIG_FILE, { models: { roles: { scout: { engine: 'codex', model: 'gpt-latest', effort: 'low' } } } });
   for (const host of ['claude-code', 'codex', 'antigravity']) {
     for (const extra of [{}, { file: gptCfg }, { delegated: true, name: 'mono:web-scout' }]) {
-      const prep = await prepareAgentLaunch({ role: 'scout', kind: 'web', host, ...extra });
+      const prep = helperLaunch({ role: 'scout', kind: 'web', host, ...extra });
       assert.deepEqual([prep.engine, prep.model, prep.effort, prep.mode, prep.quarantine],
         ['claude', 'opus', 'high', 'claude-cli', true], `${host} ${JSON.stringify(extra)}`);
       if (!extra.file) assert.equal(Object.hasOwn(prep, 'modelFallback'), false, `${host} default has no modelFallback`);
     }
   }
-  const codeClaude = await prepareAgentLaunch({ role: 'scout', kind: 'code', host: 'claude-code', name: 'mono:code-scout' });
-  const linearClaude = await prepareAgentLaunch({ role: 'scout', kind: 'linear', host: 'claude-code', name: 'mono:linear-scout' });
+  const codeClaude = helperLaunch({ role: 'scout', kind: 'code', host: 'claude-code' });
+  const linearClaude = helperLaunch({ role: 'scout', kind: 'linear', host: 'claude-code' });
   assert.deepEqual([codeClaude.mode, codeClaude.model, codeClaude.effort], ['claude-agent', 'sonnet', 'medium']);
   assert.deepEqual([linearClaude.mode, linearClaude.model, linearClaude.effort], ['claude-agent', 'sonnet', 'medium']);
-  assert.equal((await prepareAgentLaunch({ role: 'scout', kind: 'linear', host: 'codex', file: gptCfg })).mode, 'codex-agent');
+  assert.equal(helperLaunch({ role: 'scout', kind: 'linear', host: 'codex', file: gptCfg }).mode, 'codex-agent');
 });
 
 test('MONO-1455 / MONO-1457: explicit Claude model or effort overrides scout.web; non-Claude falls back to opus/high with modelFallback', async t => {
@@ -160,38 +160,38 @@ test('MONO-1455 / MONO-1457: explicit Claude model or effort overrides scout.web
   t.after(() => { if (prevProfiles === undefined) delete process.env.MONO_MODEL_PROFILES_FILE; else process.env.MONO_MODEL_PROFILES_FILE = prevProfiles; });
   process.env.MONO_MODEL_PROFILES_FILE = path.join(f.dir, 'no-profiles.json');
 
-  const fromCodex = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: codexCfg });
+  const fromCodex = helperLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: codexCfg });
   assert.deepEqual([fromCodex.engine, fromCodex.model, fromCodex.effort], ['claude', 'opus', 'high']);
   assert.deepEqual([fromCodex.modelFallback?.requestedModel, fromCodex.modelFallback?.requestedEffort], ['gpt-latest', 'low']);
   assert.match(fromCodex.modelFallback?.reason ?? '', /Claude/);
 
-  const fromBareGpt = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: bareGptCfg });
+  const fromBareGpt = helperLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: bareGptCfg });
   assert.deepEqual([fromBareGpt.engine, fromBareGpt.model, fromBareGpt.effort], ['claude', 'opus', 'high']);
   assert.deepEqual([fromBareGpt.modelFallback?.requestedModel, fromBareGpt.modelFallback?.requestedEffort], ['gpt-fixture-only', 'low']);
 
-  const fromProductClaude = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'codex', file: claudeCfg });
+  const fromProductClaude = helperLaunch({ role: 'scout', kind: 'web', host: 'codex', file: claudeCfg });
   assert.deepEqual([fromProductClaude.engine, fromProductClaude.model, fromProductClaude.effort, Object.hasOwn(fromProductClaude, 'modelFallback')],
     ['claude', 'haiku', 'low', false]);
 
-  const fromEffortOnly = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'codex', file: effortOnlyCfg });
+  const fromEffortOnly = helperLaunch({ role: 'scout', kind: 'web', host: 'codex', file: effortOnlyCfg });
   assert.deepEqual([fromEffortOnly.engine, fromEffortOnly.model, fromEffortOnly.effort, Object.hasOwn(fromEffortOnly, 'modelFallback')],
     ['claude', 'opus', 'low', false]);
 
-  const fromClaudeLatest = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'codex', file: aliasCfg });
+  const fromClaudeLatest = helperLaunch({ role: 'scout', kind: 'web', host: 'codex', file: aliasCfg });
   assert.deepEqual([fromClaudeLatest.engine, fromClaudeLatest.model, fromClaudeLatest.effort, Object.hasOwn(fromClaudeLatest, 'modelFallback')],
     ['claude', 'opus', 'high', false]);
 
   process.env.MONO_MODEL_PROFILES_FILE = f.write('effort-profile.json', { active: 'p', previous: null, profiles: { p: { roles: { scout: { effort: 'xhigh' } } } } });
-  const fromEffortProfile = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'antigravity' });
+  const fromEffortProfile = helperLaunch({ role: 'scout', kind: 'web', host: 'antigravity' });
   assert.deepEqual([fromEffortProfile.model, fromEffortProfile.effort, Object.hasOwn(fromEffortProfile, 'modelFallback')], ['opus', 'xhigh', false]);
 
   process.env.MONO_MODEL_PROFILES_FILE = f.write('gpt-profile.json', { active: 'p', previous: null, profiles: { p: { roles: { scout: { model: 'gpt-latest', effort: 'high' } } } } });
-  const fromGptProfile = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: claudeCfg });
+  const fromGptProfile = helperLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file: claudeCfg });
   assert.deepEqual([fromGptProfile.model, fromGptProfile.effort, fromGptProfile.modelFallback?.requestedModel, fromGptProfile.modelFallback?.requestedEffort],
     ['opus', 'high', 'gpt-latest', 'high']);
 
   process.env.MONO_MODEL_PROFILES_FILE = f.write('claude-profile.json', { active: 'p', previous: null, profiles: { p: { roles: { scout: { model: 'sonnet', effort: 'medium' } } } } });
-  const fromClaudeProfile = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'codex', file: claudeCfg });
+  const fromClaudeProfile = helperLaunch({ role: 'scout', kind: 'web', host: 'codex', file: claudeCfg });
   assert.deepEqual([fromClaudeProfile.engine, fromClaudeProfile.model, fromClaudeProfile.effort, Object.hasOwn(fromClaudeProfile, 'modelFallback')], ['claude', 'sonnet', 'medium', false]);
 });
 
@@ -212,7 +212,7 @@ test('MONO-1467 p5: modelFallback omits requestedEffort unless given explicitly 
     ['explicit effort beats name', { model: 'gemini-4-neon-low', effort: 'high' }, 'high'],
   ]) {
     const file = f.write(`${label.replace(/[^a-z0-9]+/gi, '-')}/${CONFIG_FILE}`, { models: { roles: { scout } } });
-    const prep = await prepareAgentLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file });
+    const prep = helperLaunch({ role: 'scout', kind: 'web', host: 'claude-code', file });
     assert.equal(prep.modelFallback?.requestedModel, scout.model, label);
     if (expectedEffort === undefined) {
       assert.equal(Object.hasOwn(prep.modelFallback, 'requestedEffort'), false, `${label}: unexpected requestedEffort=${prep.modelFallback?.requestedEffort}`);

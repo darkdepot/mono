@@ -460,35 +460,17 @@ test('MONO-1121: archiveLegacyAgentFiles moves matched mono-*-wb-*.md, keeps mod
   assert.equal(repeat.archiveDir, null);
 });
 
-test('MONO-1121: checkWorkbenchState forwards budget (CheckedOrigin) to sessionContext and productContext drops dead second arg', t => {
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wb-budget-')));
+test('MONO-1537: checkWorkbenchState normalizes args.root via currentName without reading ready.json', async t => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wb-shim-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const cleanEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([k]) => !k.startsWith('ANTIGRAVITY_') && k !== 'CLAUDE_SESSION_ID' && k !== 'CLAUDE_CODE_SESSION_ID' && k !== 'CLAUDE_CONFIG_DIR' && k !== 'MONO_WORKBENCH_CLIENT'),
-  );
-  const wbUrl = new URL('./workbench.mjs', import.meta.url).href;
-  const hostUrl = new URL('./workbench-host.mjs', import.meta.url).href;
-  const profUrl = new URL('./workbench-profiles.mjs', import.meta.url).href;
-  const script = `
-    import assert from 'node:assert/strict';
-    import { checkWorkbenchState, productContext } from ${JSON.stringify(wbUrl)};
-    import { beforeStateChange } from ${JSON.stringify(hostUrl)};
-    import { NOT_INSTALLED } from ${JSON.stringify(profUrl)};
-    const sid = '11111111-1111-4111-8111-111111111111';
-    const other = '22222222-2222-4222-8222-222222222222';
-    process.env.ANTIGRAVITY_CONVERSATION_ID = sid;
-    const origin = beforeStateChange('dispatch', 'antigravity');
-    delete process.env.ANTIGRAVITY_CONVERSATION_ID;
-    assert.throws(() => checkWorkbenchState({ session: other }, 'dispatch', undefined, origin), /другая сессия Workbench/);
-    assert.throws(() => checkWorkbenchState({ session: sid }, 'dispatch', undefined, origin), err => err.message.includes(NOT_INSTALLED));
-    await assert.rejects(() => productContext(other, { budget: origin }), /другая сессия Workbench/);
-  `;
-  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-    cwd: home,
-    env: { ...cleanEnv, HOME: home },
-    encoding: 'utf8',
-  });
-  assert.equal(res.status, 0, `stderr:\n${res.stderr}\nstdout:\n${res.stdout}`);
+  const next = path.join(home, '.mono/orchestrator/demo');
+  fs.mkdirSync(next, { recursive: true });
+  fs.symlinkSync('.mono', path.join(home, '.mono-agent-workflow'));
+  const { checkWorkbenchState } = await import('./workbench.mjs');
+  const args = { root: path.join(home, '.mono-agent-workflow/orchestrator/demo/') };
+  checkWorkbenchState(args, 'QA');
+  assert.equal(args.root, next);
+  assert.doesNotThrow(() => checkWorkbenchState({}));
 });
 
 test('MONO-1170 #1: editing product settings and choices keeps fingerprint stable while live routes update', t => {
