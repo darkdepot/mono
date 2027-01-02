@@ -70,7 +70,7 @@ so late completion of an older operation never overwrites a newer selection),
 and rollback switches `current.json` back to the verified previous release
 without touching directories held by running tasks. Each task/session binds its
 resolved `packRoot` once (keyed by host, profile, product and session ID) and
-propagates it to children, helpers, reviewers, watchers and resumes via
+propagates it to children, helpers, reviewers and resumes via
 `MONO_BOUND_PACK_ROOT`; legacy installations without `current.json` continue
 reading their existing format during transition.
 
@@ -300,7 +300,7 @@ commands, or report it with the reason. Deploy's `packResult` lists each place
 The installer automates these steps with `pack-install.lock` serialization and rollback.
 Run the following from the verified tag copy:
 `node scripts/pack-install.mjs --root DIR --repo DIR --tag v<VERSION> --config FILE --issue KEY`
-(`--wave`, `--profile`, `--remove-place`, `--watcher-config`, `--breaking`, `--antigravity`, `--antigravity-only`; see `--help`).
+(`--wave`, `--profile`, `--remove-place`, `--breaking`, `--antigravity`, `--antigravity-only`; legacy `--watcher-config` is accepted only when stopping running pre-0.112.0 watchers on upgrade; see `--help`).
 
 ### Other machines
 
@@ -313,8 +313,7 @@ does not exist:
 ```
 
 `ssh` is a host that opens without a password prompt. Optional `args` are
-`enqueue` options for that machine (its own `--config`, `--root`, `--profile`,
-`--watcher-config`), with that machine's absolute paths. Optional `path` is added
+`enqueue` options for that machine (its own `--config`, `--root`, `--profile`), with that machine's absolute paths. Optional `path` is added
 to `PATH` there when a login shell does not find `node`, `git` or `gh`.
 
 `enqueue` (and `pack-install.mjs --background`) then sends the release to all
@@ -426,18 +425,13 @@ Git metadata, repository, commit, settings and all profiles. A new clone,
 a replacement at the same path, a changed binding or new choices need
 the full install again. Changes to the desired list take effect at publication.
 For another product append its entry, check and repeat the same command
-below, including on the same tag. Keep each product's state, pause and
-watcher configuration separate. Never clear a build pause to test roles.
+below, including on the same tag. Keep each product's state separate. Never clear a build pause to test roles.
 An ID stays reserved for the same permanent root, repository, workspace and
 team UUID even if removed from a later list. Its permanent root cannot
 become another product’s root or independent copy. Preserve `workbench/owners.json`
-beside the registry across downgrades. It also binds retired products’ watchers
-during recovery. Keep their original checkout and config available while
-their watchers are registered. The installer checks both before restart,
-including on rollback to a tag without a registry. Only the ready pointer admits roles. Use a fresh ID and
+beside the registry across downgrades (including on rollback to a tag without a registry). Only the ready pointer admits roles. Use a fresh ID and
 state for a new product.
-The installer’s own ID belongs only to its permanent checkout. The registered
-config also determines the watcher config. A conflicting project-scoped
+The installer’s own ID belongs only to its permanent checkout. A conflicting project-scoped
 plugin must be aligned explicitly before use. Check the effective fetch
 and push URLs with `git remote get-url --all origin` and
 `git remote get-url --push --all origin` in each clone. The ancestry
@@ -459,8 +453,7 @@ Mono copy, omit `--config` (and optionally `--root` and `--repo`, using
 `productRoot: null` and never requires a local Mono checkout for installation,
 verification or rollback.
 Use the same release inputs, profile flags, Ship PR binding (or legacy certificate) and breaking
-conditions as for admission. For actual replacements, supply
-`--watcher-config ROOT=FILE` for each neighbor whose config cannot be inferred.
+conditions as for admission.
 In a profile with a project installation for the persistent Mono checkout,
 verify both user and project scope, even if they share a cache. A mixed
 upgrade needs admission. The journal keeps both original versions and
@@ -482,7 +475,7 @@ installation of Mono gains its user copy during the full step. Keep the same
 open the verified release. After a rollback verify each profile's original
 marketplace settings, including any unpinned source and automatic updates. When all places
 already match, a compatible standalone run prepares roles without changing
-plugins, waiting for an open Codex client or restarting neighboring watchers.
+plugins or waiting for an open Codex client.
 
 ```bash
 PRODUCT_STATE="$(node "$TAG_COPY/scripts/mono-home.mjs" installer)"
@@ -550,28 +543,23 @@ Keep Desktop and terminal definitions in place.
 ## Compatibility
 
 Identity is `packVersion` from `VERSION`, positive integer `surfaceRevision` from
-`scripts/runtime.mjs`, and optional 40-hex `sourceCommit`. Revision 6 moves Linear writes to the worker; old attempts cannot resume on it.
-Start/resume accepts equal `surfaceRevision`; other version/commit values are
-descriptive. Report/task correlation remains strict for every present identity
-field. Resolve scripts and policy from the task's saved pack folder. If that
-folder is gone or the format differs, refuse with **start a new attempt**; never
-redirect the task to new files. Protect both roots from worker writes.
+`scripts/runtime.mjs`, and optional 40-hex `sourceCommit`.
+Each visible session binds its pack folder via `MONO_BOUND_PACK_ROOT`; legacy
+attempts on disk remain read-only.
 A product model alias (`gpt-latest`, `claude-latest` or `gemini-latest`) follows the latest model
-for new attempts only: an attempt keeps the model names it pinned and its own pack
-folder. Mono passes configured model identifiers directly to the host without
+for new launches; each open session stays on its bound pack folder and model.
+Mono passes configured model identifiers directly to the host without
 pre-launch catalog allowlist refusals; if the host rejects an unknown model, update
 the host/pack or pin an earlier model in `models.roles.<role>.model`.
 
 ## Quiescence
 
-An incompatible update requires stopped launches and each product's own
-orchestrator confirming `control.state=idle` and empty `workers.json` with
-`scripts/verify-pack-state.mjs quiescence --root /path/to/own/product-state`.
-Include paused attempts: retain their branches, pending writes and evidence, then
-retire them through their product orchestrator; continue only with a new attempt.
+An incompatible (`--breaking`) update requires each product's state to have no
+live legacy workers in `workers.json` and `control.state=idle` (checked via
+`scripts/verify-pack-state.mjs quiescence --root /path/to/own/product-state`).
 Each product confirms its own quiescence; never edit another product state.
-Rollback installs the previous version under this same incompatible-update rule.
-Missing/corrupt state, active/draining control or any attempt blocks. Model-benchmark roots (`mono-bench-*` under the products directory) count as active only when backed by a live non-watcher process, lock, or unreadable state; `pack-install.mjs` does not stop sibling watchers or delete benchmark roots during installation. Restart
+Rollback installs the previous version under the same installer checks.
+Model-benchmark roots (`mono-bench-*` under the products directory) count as active only when backed by a live non-watcher process, lock, or unreadable state; `pack-install.mjs` stops any live legacy `watch-workers.mjs` without restarting it and never deletes benchmark roots during installation. Restart
 sessions after cut-over. Ordinary compatible updates use the folder condition
 in [Plugin Updates](#plugin-updates); they do not require machine-wide quiescence.
 
@@ -599,12 +587,12 @@ workflows; without a deploy block merges close unverified. `workflows.deploy` ha
 
 ## Project Policy
 
-The review round is mandatory. Each CLI used by a pinned review role needs
-a subscription login. The round runs
-[role:code-review](model-policy.md#roles), pinned at launch from BASE config. Workers
-run in direct visible sessions with model routes from `models.roles` in BASE config
-and the personal profile; optional `"orchestration"` still accepts legacy
-`orchestration.transport` for schema compatibility, with no effect on visible sessions.
+Code review runs in a separate visible session via
+[role:code-review](model-policy.md#roles) using `models.roles` and the personal
+profile. Workers run in direct visible sessions with model routes from
+`models.roles` and the personal profile; optional `"orchestration"` still
+accepts legacy `orchestration.transport` for schema compatibility, with no
+effect on visible sessions.
 
 Auxiliary non-interactive Claude runs (`claude --print`) use `--dangerously-skip-permissions`
 with the pinned model/effort and inherit normal host session settings and subscription
