@@ -1757,22 +1757,26 @@ export async function runDeploy(command, request, clock = {}) {
               : effectivePlaces;
             const isNewInstaller = Boolean(
               rawResult &&
+              Object.hasOwn(rawResult, 'commit') &&
               rawResult.commit !== undefined &&
               rawResult.commit !== null &&
-              !rawResult.operationId &&
+              !Object.hasOwn(rawResult, 'operationId') &&
               !opRec &&
-              !rawResult.workbench &&
+              !Object.hasOwn(rawResult, 'workbench') &&
               !effectiveWorkbench
             );
             const versionRe = /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
-            const declaredVersion = rawResult?.version;
-            if (declaredVersion !== undefined && declaredVersion !== null && (typeof declaredVersion !== 'string' || !versionRe.test(declaredVersion))) {
-              return stopResult(`некорректная версия в ответе установщика: ${String(declaredVersion)}`);
+            const hasDeclaredVersion = Boolean(rawResult && Object.hasOwn(rawResult, 'version'));
+            const declaredVersion = hasDeclaredVersion ? rawResult.version : undefined;
+            if ((isNewInstaller || hasDeclaredVersion) && (typeof declaredVersion !== 'string' || !versionRe.test(declaredVersion))) {
+              return stopResult(hasDeclaredVersion
+                ? `некорректная версия в ответе установщика: ${String(declaredVersion)}`
+                : 'в ответе установщика не указана версия (version)');
             }
             if (!placesForCheck.length) {
               return stopResult('список мест установки (places) пуст');
             }
-            const version = declaredVersion ?? placesForCheck[0]?.expected;
+            const version = hasDeclaredVersion ? declaredVersion : placesForCheck[0]?.expected;
             if (!versionRe.test(version ?? '')) {
               return stopResult(`некорректная ожидаемая версия в ответе установщика: ${String(version ?? 'не указана')}`);
             }

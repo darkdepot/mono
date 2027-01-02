@@ -5401,17 +5401,42 @@ function makeNewInstallerFixture(t, { version = '0.115.0', tagSha = M } = {}) {
   const f = fixture(t, [{ kind: 'pack' }]);
   const tempHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1538-home-')));
   t.after(() => fs.rmSync(tempHome, { recursive: true, force: true }));
+  const productRoot = fs.realpathSync(f.root);
+  const monoRoot = path.join(tempHome, '.mono', 'orchestrator', 'mono');
+  const monoConfig = path.join(productRoot, '.agents', 'mono.config.json');
+  fs.mkdirSync(path.dirname(monoConfig), { recursive: true });
+  for (const dir of ['landing/install', 'workbench', 'hooks']) {
+    fs.mkdirSync(path.join(monoRoot, dir), { recursive: true });
+  }
+  // Standard Claude profile so workbenchLocation succeeds and checkReady actually reads ready.json.
+  const claudeDir = path.join(tempHome, '.claude');
+  fs.mkdirSync(path.join(claudeDir, 'plugins', 'marketplaces', 'mono-marketplace'), { recursive: true });
+  fs.mkdirSync(path.join(claudeDir, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(claudeDir, 'settings.json'), '{}\n');
+  fs.writeFileSync(path.join(claudeDir, 'plugins', 'known_marketplaces.json'), '{}\n');
+  fs.writeFileSync(path.join(claudeDir, 'plugins', 'installed_plugins.json'), '{"version":2,"plugins":{}}\n');
+  const stalePackRoot = path.join(claudeDir, 'plugins', 'cache', 'mono-marketplace', 'mono', '0.114.0');
+  fs.mkdirSync(stalePackRoot, { recursive: true });
   // Simulate a Mono release run started by 0.114.0 (projectName 'Mono Agent Workflow' -> workbenchRequired: true).
-  atomicJson(f.config, { ...readJson(f.config), projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
+  atomicJson(monoConfig, { ...readJson(f.config), projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
+  f.request.root = monoRoot;
+  f.request.config = monoConfig;
+  f.request.worktree = productRoot;
   f.mutate(s => {
     s.files = [{ filename: 'VERSION', patch: `+${version}` }];
     s.tags = { [`v${version}`]: tagSha };
   });
   // Write a stale 0.114.0 ready.json to prove the new installer path never touches or requires fresh ready.json.
-  const readyFile = path.join(tempHome, '.mono', 'orchestrator', 'mono', 'workbench', 'ready.json');
-  fs.mkdirSync(path.dirname(readyFile), { recursive: true });
-  const staleReady = JSON.stringify({ version: '0.114.0', mode: 'work' }, null, 2) + '\n';
+  const readyFile = path.join(monoRoot, 'workbench', 'ready.json');
+  const staleReady = JSON.stringify({
+    version: '0.114.0',
+    mode: 'work',
+    productRoot,
+    packRoot: stalePackRoot,
+    packRoots: { claude: stalePackRoot },
+  }, null, 2) + '\n';
   fs.writeFileSync(readyFile, staleReady);
+  const savedRun = () => JSON.parse(fs.readFileSync(path.join(monoRoot, 'landing/deploy', `${f.request.head}.json`), 'utf8'));
   const runOutcomeCli = packResult => {
     const reqFile = path.join(f.root, `outcome-req-${Math.random().toString(16).slice(2)}.json`);
     fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, target: 0, packResult }));
@@ -5421,13 +5446,13 @@ function makeNewInstallerFixture(t, { version = '0.115.0', tagSha = M } = {}) {
     });
     return { ...res, json: res.stdout.trim() ? JSON.parse(res.stdout) : null };
   };
-  return { f, tempHome, readyFile, staleReady, runOutcomeCli };
+  return { f, tempHome, monoRoot, readyFile, staleReady, savedRun, runOutcomeCli };
 }
 
 test('MONO-1538: new installer installed closes Mono release (even with workbenchRequired and stale ready.json)', async t => {
-  const { f, tempHome, readyFile, staleReady, runOutcomeCli } = makeNewInstallerFixture(t);
+  const { f, tempHome, readyFile, staleReady, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
   await f.call('merge', { packRelease: true });
-  assert.equal(f.savedRun().workbenchRequired, true);
+  assert.equal(savedRun().workbenchRequired, true);
   writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
   const places = [
     { kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true },
@@ -5439,12 +5464,12 @@ test('MONO-1538: new installer installed closes Mono release (even with workbenc
   assert.equal(res.json.outcome, 'выкатили и проверили');
   assert.equal(res.json.projectUpdateAllowed, true);
   assert.equal(res.json.targets[0].proof, M);
-  assert.ok(f.savedRun().closedAt);
+  assert.ok(savedRun().closedAt);
   assert.equal(fs.readFileSync(readyFile, 'utf8'), staleReady, 'stale 0.114.0 ready.json must remain untouched');
 });
 
 test('MONO-1538: mismatched place keeps release open and names that place in reason', async t => {
-  const { f, tempHome, runOutcomeCli } = makeNewInstallerFixture(t);
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
   await f.call('merge', { packRelease: true });
   writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
   const badPlace = path.join(tempHome, '.codex');
@@ -5463,14 +5488,14 @@ test('MONO-1538: mismatched place keeps release open and names that place in rea
   assert.equal(res.json.open, true);
   assert.match(res.json.reason, new RegExp(badPlace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(res.json.reason, /0\.114\.0/);
-  assert.equal(f.savedRun().closedAt, undefined);
+  assert.equal(savedRun().closedAt, undefined);
 
   // Empty places and unverified place also keep the release open.
   const emptyRes = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: M, places: [] });
   assert.equal(emptyRes.status, 0, emptyRes.stderr);
   assert.equal(emptyRes.json.state, 'stopped');
   assert.equal(emptyRes.json.open, true);
-  assert.equal(f.savedRun().closedAt, undefined);
+  assert.equal(savedRun().closedAt, undefined);
 
   const unverifiedRes = runOutcomeCli({
     outcome: 'installed',
@@ -5481,7 +5506,7 @@ test('MONO-1538: mismatched place keeps release open and names that place in rea
   assert.equal(unverifiedRes.status, 0, unverifiedRes.stderr);
   assert.equal(unverifiedRes.json.state, 'stopped');
   assert.match(unverifiedRes.json.reason, new RegExp(badPlace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  assert.equal(f.savedRun().closedAt, undefined);
+  assert.equal(savedRun().closedAt, undefined);
 
   // Place with verified=true for an older version still fails when version disagrees.
   const wrongVersionPlace = runOutcomeCli({
@@ -5493,11 +5518,11 @@ test('MONO-1538: mismatched place keeps release open and names that place in rea
   assert.equal(wrongVersionPlace.status, 0, wrongVersionPlace.stderr);
   assert.equal(wrongVersionPlace.json.state, 'stopped');
   assert.match(wrongVersionPlace.json.reason, new RegExp(badPlace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  assert.equal(f.savedRun().closedAt, undefined);
+  assert.equal(savedRun().closedAt, undefined);
 });
 
 test('MONO-1538: current.json mismatch, missing current.json, tag commit mismatch, or non-containing tag keep release open', async t => {
-  const { f, tempHome, runOutcomeCli } = makeNewInstallerFixture(t);
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
   await f.call('merge', { packRelease: true });
   const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
 
@@ -5507,7 +5532,7 @@ test('MONO-1538: current.json mismatch, missing current.json, tag commit mismatc
   assert.equal(missing.json.state, 'stopped');
   assert.equal(missing.json.open, true);
   assert.match(missing.json.reason, /current\.json/);
-  assert.equal(f.savedRun().closedAt, undefined);
+  assert.equal(savedRun().closedAt, undefined);
 
   // 2. Machine current.json points to another version/commit (0.114.0 / OLD)
   writeFakeCurrentRelease(tempHome, { version: '0.114.0', commit: OLD });
@@ -5516,7 +5541,7 @@ test('MONO-1538: current.json mismatch, missing current.json, tag commit mismatc
   assert.equal(mismatch.json.state, 'stopped');
   assert.equal(mismatch.json.open, true);
   assert.match(mismatch.json.reason, /0\.114\.0/);
-  assert.equal(f.savedRun().closedAt, undefined);
+  assert.equal(savedRun().closedAt, undefined);
 
   // 3. Installer commit does not match tag commit (tag is M, installer reports F)
   writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: F });
@@ -5525,7 +5550,7 @@ test('MONO-1538: current.json mismatch, missing current.json, tag commit mismatc
   assert.equal(wrongCommit.json.state, 'stopped');
   assert.equal(wrongCommit.json.open, true);
   assert.match(wrongCommit.json.reason, /тега v0\.115\.0/);
-  assert.equal(f.savedRun().closedAt, undefined);
+  assert.equal(savedRun().closedAt, undefined);
 
   // 4. Tag commit does not contain this merge (tag points to OLD)
   f.mutate(s => { s.tags = { 'v0.115.0': OLD }; });
@@ -5533,11 +5558,11 @@ test('MONO-1538: current.json mismatch, missing current.json, tag commit mismatc
   const oldTag = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: OLD, places });
   assert.notEqual(oldTag.status, 0);
   assert.match(oldTag.stderr, /contain this merge/);
-  assert.equal(f.savedRun().closedAt, undefined);
+  assert.equal(savedRun().closedAt, undefined);
 });
 
 test('MONO-1538: new installer rolled-back closes as rollback and stopped stays open with reason', async t => {
-  const { f, tempHome, runOutcomeCli } = makeNewInstallerFixture(t);
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
   await f.call('merge', { packRelease: true });
   const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.114.0', actual: '0.114.0', verified: true }];
 
@@ -5554,7 +5579,7 @@ test('MONO-1538: new installer rolled-back closes as rollback and stopped stays 
   assert.equal(stoppedRes.json.outcome, null);
   assert.equal(stoppedRes.json.open, true);
   assert.equal(stoppedRes.json.reason, 'не удалось обновить ~/.codex');
-  assert.equal(f.savedRun().closedAt, undefined);
+  assert.equal(savedRun().closedAt, undefined);
 
   // Rolled-back closes as откат
   const rbRes = runOutcomeCli({
@@ -5568,19 +5593,89 @@ test('MONO-1538: new installer rolled-back closes as rollback and stopped stays 
   assert.equal(rbRes.json.state, 'closed');
   assert.equal(rbRes.json.outcome, 'откатили');
   assert.equal(rbRes.json.projectUpdateAllowed, false);
-  assert.ok(f.savedRun().closedAt);
+  assert.ok(savedRun().closedAt);
 });
 
-test('MONO-1538: old installer response without commit still requires Workbench ready.json on Mono', async t => {
-  const { f, tempHome, runOutcomeCli } = makeNewInstallerFixture(t);
+test('MONO-1538: old installer response without commit reads ready.json on standard Mono layout', async t => {
+  const { f, tempHome, readyFile, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
   await f.call('merge', { packRelease: true });
   writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
   const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
-  // Old installer response has no commit -> must still go through verifyWorkbenchRelease and fail on stale ready.json
-  const res = runOutcomeCli({ outcome: 'installed', places });
-  assert.equal(res.status, 0, res.stderr);
-  assert.equal(res.json.state, 'stopped');
-  assert.equal(res.json.open, true);
-  assert.match(res.json.reason, /Workbench/);
-  assert.equal(f.savedRun().closedAt, undefined);
+
+  // 1. Standard layout passes workbenchLocation and reaches checkReady on stale ready.json (fails publication check, not folder layout).
+  const staleRes = runOutcomeCli({ outcome: 'installed', places });
+  assert.equal(staleRes.status, 0, staleRes.stderr);
+  assert.equal(staleRes.json.state, 'stopped');
+  assert.equal(staleRes.json.open, true);
+  assert.match(staleRes.json.reason, /публикац/i);
+  assert.doesNotMatch(staleRes.json.reason, /нужны постоянная папка|нет ни одного профиля/);
+  assert.equal(savedRun().closedAt, undefined);
+
+  // 2. Without ready.json, checkReady explicitly reports Workbench not installed.
+  fs.unlinkSync(readyFile);
+  const noReadyRes = runOutcomeCli({ outcome: 'installed', places });
+  assert.equal(noReadyRes.status, 0, noReadyRes.stderr);
+  assert.equal(noReadyRes.json.state, 'stopped');
+  assert.equal(noReadyRes.json.open, true);
+  assert.match(noReadyRes.json.reason, /Workbench не установлен|не установлен/i);
+  assert.equal(savedRun().closedAt, undefined);
+});
+
+test('MONO-1538 review: present empty operationId/workbench fields never bypass Workbench verification', async t => {
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
+  await f.call('merge', { packRelease: true });
+  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
+  const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
+
+  for (const extra of [{ operationId: null }, { operationId: '' }, { workbench: null }, { workbench: false }]) {
+    const res = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: M, places, ...extra });
+    assert.equal(res.status, 0, `${JSON.stringify(extra)}: ${res.stderr}`);
+    assert.equal(res.json.state, 'stopped', `${JSON.stringify(extra)} must not bypass Workbench`);
+    assert.equal(res.json.outcome, null);
+    assert.equal(res.json.open, true);
+    assert.match(res.json.reason, /публикац|Workbench/i);
+    assert.doesNotMatch(res.json.reason, /нужны постоянная папка|нет ни одного профиля/);
+    assert.equal(savedRun().closedAt, undefined);
+  }
+});
+
+test('MONO-1538 review: installed without version or with version: null stays open with reason', async t => {
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
+  await f.call('merge', { packRelease: true });
+  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
+  const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
+
+  for (const [label, payload] of [
+    ['new installer version: null', { outcome: 'installed', version: null, commit: M, places }],
+    ['new installer missing version', { outcome: 'installed', commit: M, places }],
+  ]) {
+    const res = runOutcomeCli(payload);
+    assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+    assert.equal(res.json.state, 'stopped', `${label} must stay open`);
+    assert.equal(res.json.outcome, null);
+    assert.equal(res.json.open, true);
+    assert.match(res.json.reason, /верси/i);
+    assert.equal(savedRun().closedAt, undefined);
+  }
+
+  // Non-mono old installer with explicit version: null must also stop instead of falling back to places[0].expected.
+  const fNonMono = fixture(t, [{ kind: 'pack' }]);
+  fNonMono.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }]; s.tags = { 'v0.2.0': M }; });
+  await fNonMono.call('merge', { packRelease: true });
+  const reqFile = path.join(fNonMono.root, 'outcome-null-ver.json');
+  fs.writeFileSync(reqFile, JSON.stringify({
+    ...fNonMono.request,
+    target: 0,
+    packResult: { outcome: 'installed', version: null, places: [{ place: 'p', verified: true, expected: '0.2.0', actual: '0.2.0' }] },
+  }));
+  const nonMonoRes = spawnSync(process.execPath, [path.resolve('scripts/deploy.mjs'), 'outcome', '--request', reqFile], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: fNonMono.root + path.delimiter + process.env.PATH, MONO_DEPLOY_FIXTURE: fNonMono.file },
+  });
+  assert.equal(nonMonoRes.status, 0, nonMonoRes.stderr);
+  const nonMonoJson = JSON.parse(nonMonoRes.stdout);
+  assert.equal(nonMonoJson.state, 'stopped');
+  assert.equal(nonMonoJson.open, true);
+  assert.match(nonMonoJson.reason, /верси/i);
+  assert.equal(fNonMono.savedRun().closedAt, undefined);
 });
