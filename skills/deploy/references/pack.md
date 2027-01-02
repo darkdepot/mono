@@ -8,4 +8,4 @@
 
 ## Закрытие выпуска
 
-При `projectUpdateAllowed: true` в копии `v<VERSION>` запусти `node scripts/changelog-assemble.mjs --worktree . --config .agents/mono.config.json --issues <VERSION>`, опубликуй по апдейту на проект (`project-update.md`; без открытых задач — сначала `Completed`, тематический не закрывай) и запиши статус по задачам в задачу выпуска.
+При `projectUpdateAllowed: true` в копии `v<VERSION>` запусти `bin/mono changelog --worktree . --config .agents/mono.config.json --issues <VERSION>`, опубликуй по апдейту на проект (`project-update.md`; без открытых задач — сначала `Completed`, тематический не закрывай) и запиши статус по задачам в задачу выпуска.

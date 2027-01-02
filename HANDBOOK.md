@@ -90,7 +90,7 @@ Schema and legacy-key compatibility live in [scripts/project-config.mjs](scripts
 Post-merge delivery is configured under `deploy.targets` in `.agents/mono.config.json` and executed by [mono:deploy](skills/deploy/SKILL.md) via `scripts/deploy.mjs`.
 
 - **Supported target kinds:** `pack`, `local`, `command`, `vercel`, `none` (validated by [scripts/deploy-config.mjs](scripts/deploy-config.mjs)).
-- **Merge & release rules:** guarded merge on exact `HEAD`, read-only post-deploy check, immediate rollback on production failure, and changelog assembly from `changelog.d/<ISSUE-KEY>.md` ([references/landing.md](references/landing.md), [scripts/changelog-assemble.mjs](scripts/changelog-assemble.mjs)).
+- **Merge & release rules:** guarded merge on exact `HEAD`, read-only post-deploy check, immediate rollback on production failure, and changelog assembly from `changelog.d/<ISSUE-KEY>.md` ([references/landing.md](references/landing.md), `bin/mono changelog`).
 
 ## QA перед вливанием
 
@@ -115,7 +115,7 @@ Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on 
 ### Key runtime scripts
 
 - **PR & merge:** `scripts/pr-checks.mjs`, `scripts/ship-pr.mjs`, `scripts/deploy.mjs`, `scripts/orchestrator/landing-guard.mjs`
-- **Releases & install:** `scripts/pack-install.mjs`, `scripts/pack-update.mjs`, `scripts/pack-release.mjs`, `scripts/pack-releases.mjs`, `scripts/host-verification.mjs`, `scripts/changelog-assemble.mjs`
+- **Releases & install:** `scripts/pack-install.mjs`, `scripts/pack-update.mjs`, `scripts/pack-release.mjs`, `scripts/pack-releases.mjs`, `scripts/host-verification.mjs`, `bin/mono changelog`
 - **Settings & routing:** `scripts/project-config.mjs`, `scripts/settings-show.mjs`, `scripts/model-profiles.mjs`, `scripts/agent-launch.mjs`, `scripts/verify-pack-state.mjs`
 - **Checks & diagnostics:** `scripts/validate-workflow.mjs`, `scripts/validate-plugin.mjs`, `scripts/read-budget.mjs`, `scripts/docs-check.mjs`, `scripts/verify.mjs` (native equivalents via `bin/mono`)
 

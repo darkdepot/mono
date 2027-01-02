@@ -31,12 +31,15 @@
 
 ## Сборка changelog
 
+В репозитории Mono при выпуске `bin/mono` собирает команду из исходников текущей копии через компилятор Blood `0.0.30` (без него и без `MONO_BIN` подхватится бинарник прошлого выпуска, где новой команды ещё нет):
+
 ```bash
-node scripts/changelog-assemble.mjs --worktree . --config .agents/mono.config.json --check
-node scripts/changelog-assemble.mjs --worktree . --config .agents/mono.config.json
+[ -n "${MONO_BIN:-}" ] || command -v blood >/dev/null 2>&1 || [ -x "$HOME/.blood/bin/blood" ] || { echo "Установи Blood 0.0.30: .github/scripts/install-blood.sh" >&2; exit 1; }
+bin/mono changelog --worktree . --config .agents/mono.config.json --check
+bin/mono changelog --worktree . --config .agents/mono.config.json
 ```
 
-В установленном паке путь `<pack-root>/scripts/changelog-assemble.mjs` (также `--issues <VERSION>` возвращает задачи версии; без `landing.changelog` выводит `not configured` с кодом 0). `--check` печатает итог без записи. Имена фрагментов: `<PREFIX>-<NUM>.md` (`MONO-107.md`); записи помечаются `<!-- fragment: <KEY> sha256:<digest> -->` под первым `heading`, файл заменяется атомарно до удаления фрагментов (повтор после сбоя безопасен). После сборки перенеси записи в раздел версии (оставив пустой `## [Unreleased]`) и обнови `VERSION`; тег публикует `mono:deploy`.
+В установленном паке после выпуска с этой командой путь `<pack-root>/bin/mono changelog` (также `--issues <VERSION>` возвращает задачи версии; без `landing.changelog` выводит `not configured` с кодом 0). `--check` печатает итог без записи. Имена фрагментов: `<PREFIX>-<NUM>.md` (`MONO-107.md`); записи помечаются `<!-- fragment: <KEY> sha256:<digest> -->` под первым `heading`, файл заменяется атомарно до удаления фрагментов (повтор после сбоя безопасен). После сборки перенеси записи в раздел версии (оставив пустой `## [Unreleased]`) и обнови `VERSION`; тег публикует `mono:deploy`.
 
 ## Проверка слияния
 
