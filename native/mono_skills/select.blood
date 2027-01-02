@@ -1,0 +1,163 @@
+namespace mono_skills
+
+priv const PURPOSES: [str; 3] = ["change", "release", "acceptance"]
+priv const HOSTS: [str; 2] = ["claude", "codex"]
+
+priv fn git_out(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { mono_kit.CmdError } {
+    let res = mono_kit.run_cmd("git", args, mono_kit.RunOptions { cwd: cwd.clone() })?
+    if res.exit_code != .Some(0u8) { let m = mono_kit.trim_js(res.stderr); fail mono_kit.err(if m.is_empty() { "git command failed" } else { m }) }
+    res.stdout
+}
+priv fn rule_matches(file: str, rule: str) -> bool { if rule.ends_with("/") { file.starts_with(rule) } else { file == rule } }
+
+priv fn opt_head(req: std.json.Value) -> str fails { mono_kit.CmdError } {
+    match mono_settings.obj_get(req, "head") { .None => "HEAD", .Some(v) => match v.as_str() { .Some(s) => move s, .None => fail mono_kit.err("expected string for head") } }
+}
+
+priv fn scenario_expectation(unit: str, scenario: str, host: str) -> std.json.Value {
+    jobj([("id", mono_settings.jstr("$unit:$scenario:$host")), ("source", mono_settings.jstr("scenario")), ("expectation", mono_settings.jstr("$scenario / $host / $unit: conversation, word replies and fresh monotest records")), ("unit", mono_settings.jstr(unit)), ("scenario", mono_settings.jstr(scenario)), ("host", mono_settings.jstr(host))])
+}
+
+pub fn write_exclusive_json(path: str, value: std.json.Value) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mono_kit.MODE_FILE_PUBLIC) catch { e => fail mono_kit.io_err(e) }
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(mono_kit.format_json_pretty(value)))
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(e) { fail mono_kit.io_err(e) }
+}
+
+pub fn select_scenarios(req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { mono_kit.CmdError } {
+    let _ = req_obj(req, "request")?
+    let purpose = match mono_settings.obj_get(req, "purpose") { .Some(v) => v.as_str() ?? "", .None => "change" }
+    if !mono_settings.str_in(purpose, PURPOSES) { fail mono_kit.err("invalid selection purpose") }
+    let worktree = mono_kit.realpath_existing(req_str(req, "worktree")?)?
+    let cat = load_catalog(req_str(req, "indexFile")?)?
+    let hosts: Vec<str> = match mono_settings.obj_get(req, "hosts") { .None => ["claude", "codex"], .Some(hv) => mono_settings.arr_strs(hv) ?? [] }
+    let hset = Set.new<str>()
+    if hosts.is_empty() || hosts.any(|h| !mono_settings.str_in(h, HOSTS) || !hset.insert(h.clone())) { fail mono_kit.err("invalid hosts") }
+    let (head_in, base_in) = (opt_head(req)?, req_str(req, "base")?)
+    let full = match mono_settings.obj_get(req, "full") { .Some(v) => mono_settings.is_json_truthy(v), .None => false }
+    let head = mono_kit.trim_js(git_out(worktree, ["rev-parse", "--verify", "$head_in^{commit}"])?)
+    let base = mono_kit.trim_js(git_out(worktree, ["merge-base", base_in, head.clone()])?)
+    let changed: Vec<str> = []
+    for part in git_out(worktree, ["diff", "--name-only", "--no-renames", "-z", "$base...$head"])?.split("\u{0}") { if !part.is_empty() { changed.push(part.clone()) } }
+    if rel_inside(worktree, cat.index_file) is .Some(rel_index) {
+        for fk in cat.files.keys_view() { let rel = rel_inside(worktree, fk) ?? fk; if cat.files.lookup(fk) is .Some(bytes) { if std.bytes.of_str(git_out(worktree, ["show", "$head:$rel"])?) != bytes.view_of() { fail mono_kit.err("catalog differs from committed head: $rel") } } }
+        if !mono_kit.trim_js(git_out(worktree, ["ls-tree", "--name-only", base.clone(), "--", rel_index.clone()])?).is_empty() {
+            let prev = req_obj(mono_kit.parse_json(git_out(worktree, ["show", "$base:$rel_index"])?)?, "previous catalog")?
+            let cur = Set.new<str>()
+            for sid in cat.stage_order { if cat.stages.lookup(sid) is .Some(st) { for s in st.scenarios { let _ = cur.insert(s.clone()) } } }
+            for ps in opt_list_or_null(prev, "stages")? { let _ = req_obj(ps, "previous stage")?; for scv in opt_list_or_null(ps, "scenarios")? { let sc = scv.as_str() ?? ""; if scv.as_str().is_none() || !cur.contains(sc) { fail mono_kit.err("removed scenario: ${js_to_string(scv)}; restore or explicitly repair the catalog contract") } } }
+        }
+    }
+    let (cat_paths, scen_paths) = (Set.new<str>(), Set.new<str>())
+    for fk in cat.files.keys_view() { if rel_inside(worktree, fk) is .Some(r) { let _ = cat_paths.insert(move r) } }
+    for key in cat.scenario_order {
+        if cat.scenarios.lookup(key) is .Some(sc) {
+            for p in [sc.file.clone(), std.path.join_in(.Posix, parent_dir(sc.file), "rubric.md")] { if rel_inside(worktree, p) is .Some(r) { let _ = scen_paths.insert(move r) } }
+        }
+    }
+    let shared = mono_settings.arr_strs(mono_settings.obj_get(cat.index, "sharedFiles") ?? mono_settings.empty_list()) ?? []
+    let all = purpose == "release" || purpose == "acceptance" || full || changed.any(|f| shared.contains(f) || (cat_paths.contains(f) && !scen_paths.contains(f)))
+    let affected = cat.stage_order.filter(|sid| {
+        let .Some(st) = cat.stages.lookup(sid) else { return false }
+        all || changed.any(|f| st.files.any(|rule| rule_matches(f, rule)) || st.scenarios.any(|rel| {
+            match rel_inside(worktree, mono_kit.resolve_lexical(cat.root, parent_dir(rel))) { .Some(p) => rule_matches(f, "$p/"), .None => false }
+        }))
+    })
+    let uncovered: Vec<str> = if affected.is_empty() { changed.filter(|f| f.starts_with("skills/") || f.starts_with("references/") || f.starts_with("templates/")) } else { [] }
+    let (wanted_order, wanted) = (Vec.new<str>(), Map.new<str, str>())
+    for sid in affected {
+        let .Some(st) = cat.stages.lookup(sid) else { continue }
+        for key in cat.scenario_order {
+            if cat.scenarios.lookup(key) is .Some(sc) { if sc.stage == sid { if !wanted.contains(key) { wanted_order.push(key.clone()) }; wanted.insert(key.clone(), "changed") } }
+        }
+        for nid in st.neighbors {
+            if cat.stages.lookup(nid) is .Some(nst) { let nk = "$nid/${nst.main}"; if !wanted.contains(nk) { wanted_order.push(nk.clone()); wanted.insert(move nk, "neighbor") } }
+        }
+    }
+    let (units, covered): (Vec<(str, str, Vec<str>, Option<str>)>, Set<str>) = ([], Set.new<str>())
+    for sid in affected {
+        let .Some(st) = cat.stages.lookup(sid) else { continue }
+        for key in cat.scenario_order {
+            let .Some(sc) = cat.scenarios.lookup(key) else { continue }
+            if sc.stage != sid { continue }
+            let chain: Vec<str> = if !sc.chain.is_empty() { let c = sc.chain.clone(); c.push(key.clone()); c }
+                else if sc.id == st.main { st.chain.map(|cid| "$cid/${match cat.stages.lookup(cid) { .Some(x) => x.main, .None => "" }}") }
+                else { [key.clone()] }
+            let u_seed: Option<str> = if sc.chain.is_empty() && sc.id == st.main { st.chain_seed.clone() } else { .None }
+            for ck in chain { let _ = covered.insert(ck.clone()) }
+            units.push(("$sid-${sc.id}", key.clone(), move chain, move u_seed))
+        }
+    }
+    for key in wanted_order {
+        if !covered.contains(key) {
+            let ch: Vec<str> = match cat.scenarios.lookup(key) { .Some(sc) => sc.chain.clone(), .None => [] }
+            ch.push(key.clone())
+            units.push((key.replace("/", "-"), key.clone(), move ch, .None))
+        }
+    }
+    let has_rel = purpose == "release" && mono_settings.obj_has(cat.index, "release")
+    if has_rel {
+        let rchain = (mono_settings.arr_strs(mono_settings.get_path(cat.index, "release.stages") ?? mono_settings.empty_list()) ?? [])
+            .map(|sid| "$sid/${match cat.stages.lookup(sid) { .Some(x) => x.main, .None => "" }}")
+        units = [("release", if !rchain.is_empty() { rchain[0u64].clone() } else { "" }, move rchain, .None)]
+    }
+    let (units_j, expected_items): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+    for u in units {
+        let ps: Vec<(str, std.json.Value)> = [("id", mono_settings.jstr(u.0)), ("target", mono_settings.jstr(u.1)), ("scenarios", jstrs(u.2))]
+        if u.3 is .Some(sd) { ps.push(("seed", mono_settings.jstr(sd))) }
+        units_j.push(jobj(ps))
+        for host in hosts { for sk in u.2 { expected_items.push(scenario_expectation(u.0, sk, host)) } }
+    }
+    let sel_j = if has_rel { units[0u64].2.map(|sk| jobj([("scenario", mono_settings.jstr(sk)), ("reason", mono_settings.jstr("release"))])) }
+        else { wanted_order.map(|k| jobj([("scenario", mono_settings.jstr(k)), ("reason", mono_settings.jstr(wanted.lookup(k) ?? "changed"))])) }
+    let status = if !uncovered.is_empty() { "uncovered" } else if !units.is_empty() { "selected" } else { "not-required" }
+    jobj([("schemaVersion", jnum(1u64)), ("purpose", mono_settings.jstr(purpose)), ("status", mono_settings.jstr(status)), ("uncovered", jstrs(uncovered)), ("indexFile", mono_settings.jstr(cat.index_file)), ("catalogDigest", mono_settings.jstr(cat.digest)), ("base", mono_settings.jstr(base)), ("head", mono_settings.jstr(head)), ("changed", jstrs(changed)), ("affected", jstrs(affected)), ("selected", mono_settings.json_list(move sel_j)), ("hosts", jstrs(hosts)), ("units", mono_settings.json_list(move units_j)), ("expectedItems", mono_settings.json_list(move expected_items))])
+}
+
+pub fn select_qa_scenarios(req: std.json.Value, config: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { mono_kit.CmdError } {
+    let _ = req_obj(req, "request")?
+    let purpose = match mono_settings.obj_get(req, "purpose") { .Some(v) => v.as_str() ?? "", .None => "change" }
+    if !mono_settings.str_in(purpose, PURPOSES) { fail mono_kit.err("invalid selection purpose") }
+    if mono_settings.obj_get(config, "qa") is .Some(qa) { mono_settings.validate_qa_config(qa, config)? }
+    let (worktree, base_in, head_in) = (req_str(req, "worktree")?, req_str(req, "base")?, opt_head(req)?)
+    let skills_opt = mono_settings.get_path(config, "qa.skills")
+    let per_change = match skills_opt { .Some(sk) => mono_settings.path_bool(sk, "perChange") == .Some(true), .None => false }
+    let selection = if skills_opt.is_none() || (purpose == "change" && !per_change) {
+        let rev = mono_kit.trim_js(git_out(worktree, ["rev-parse", "--verify", "$head_in^{commit}"])?)
+        let mb = mono_kit.trim_js(git_out(worktree, ["merge-base", base_in, rev.clone()])?)
+        let ps: Vec<(str, std.json.Value)> = []
+        if skills_opt is .Some(sk) {
+            let cat = load_catalog(mono_kit.resolve_lexical(worktree, mono_kit.json_str(sk, "indexFile") ?? ""))?
+            ps.push(("indexFile", mono_settings.jstr(cat.index_file))); ps.push(("catalogDigest", mono_settings.jstr(cat.digest)))
+        }
+        ps.push(("schemaVersion", jnum(1u64))); ps.push(("status", mono_settings.jstr("not-required"))); ps.push(("base", mono_settings.jstr(mb))); ps.push(("head", mono_settings.jstr(rev)))
+        ps.push(("hosts", match skills_opt { .Some(sk) => mono_settings.obj_get(sk, "hosts") ?? mono_settings.empty_list(), .None => mono_settings.empty_list() }))
+        ps.push(("units", mono_settings.empty_list())); ps.push(("expectedItems", mono_settings.empty_list())); ps.push(("uncovered", mono_settings.empty_list()))
+        jobj(ps)
+    } else {
+        let sk = skills_opt ?? mono_settings.empty_obj()
+        select_scenarios(jobj([("indexFile", mono_settings.jstr(mono_kit.resolve_lexical(worktree, mono_kit.json_str(sk, "indexFile") ?? ""))), ("worktree", mono_settings.jstr(worktree)), ("base", mono_settings.jstr(base_in)), ("head", mono_settings.jstr(head_in)), ("hosts", mono_settings.obj_get(sk, "hosts") ?? mono_settings.empty_list()), ("full", mono_settings.jbool(purpose != "change")), ("purpose", mono_settings.jstr(purpose))]))?
+    }
+    let exp = match opt_truthy_str(req, "expectedFile")? { .Some(ef) => mono_kit.parse_json(mono_kit.read_text_lossy(ef)?)?, .None => mono_settings.obj_get(req, "expected") ?? std.json.Value.Null }
+    if opt_truthy_str(req, "taskExpectedFile")? is .Some(tef) {
+        let eitems = mono_settings.obj_get(exp, "expectedItems") ?? std.json.Value.Null
+        if !exp.is_object() || !eitems.is_array() || jlist(eitems).any(|it| !it.is_object() || !mono_settings.is_json_truthy(mono_settings.obj_get(it, "id") ?? std.json.Value.Null) || !mono_settings.is_json_truthy(mono_settings.obj_get(it, "expectation") ?? std.json.Value.Null) || !mono_settings.is_json_truthy(mono_settings.obj_get(it, "source") ?? std.json.Value.Null)) {
+            fail mono_kit.err("independent expectedItems required")
+        }
+        let (sh, sb) = (mono_kit.json_str(selection, "head") ?? "", mono_kit.json_str(selection, "base") ?? "")
+        let head_bad = match mono_settings.obj_get(exp, "head") { .Some(v) => mono_settings.is_json_truthy(v) && v.as_str() != .Some(sh.clone()), .None => false }
+        let base_bad = match mono_settings.obj_get(exp, "base") { .Some(v) => mono_settings.is_json_truthy(v) && v.as_str() != .Some(sb.clone()), .None => false }
+        if head_bad || base_bad { fail mono_kit.err("task expectations head/base mismatch") }
+        let (combined, ids): (Vec<std.json.Value>, Set<str>) = ([], Set.new<str>())
+        for list in [jlist(eitems), jlist(mono_settings.obj_get(selection, "expectedItems") ?? mono_settings.empty_list())] {
+            for it in list { if js_set_key(mono_settings.obj_get(it, "id")) is .Some(k) { if !ids.insert(move k) { fail mono_kit.err("duplicate expected item") } }; combined.push(it.clone()) }
+        }
+        if !jlist(mono_settings.obj_get(selection, "uncovered") ?? mono_settings.empty_list()).is_empty() { fail mono_kit.err("uncovered scenario selection cannot save task expectations") }
+        let base_obj = jobj(mono_settings.js_obj_entries(exp))
+        let out_obj = mono_kit.json_set_field(move mono_kit.json_set_field(move mono_kit.json_set_field(move base_obj, "head", move mono_settings.jstr(sh))?, "base", move mono_settings.jstr(sb))?, "expectedItems", move mono_settings.json_list(move combined))?
+        write_exclusive_json(tef, out_obj)?
+    }
+    if opt_truthy_str(req, "output")? is .Some(out_path) { write_exclusive_json(out_path, selection)? }
+    selection
+}

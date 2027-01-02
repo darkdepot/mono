@@ -17,6 +17,7 @@ concurrency:
 # the part names below list the same count.
 env:
   MACHINES: 24
+  BLOOD_TEST_TIMEOUT_MS: 180000
 
 jobs:
   # On pull requests, decide once whether the diff stays strictly inside

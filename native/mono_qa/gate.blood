@@ -1,0 +1,575 @@
+namespace mono_qa
+
+pub const MOBILE_RELEASE_LINE: str = "мобильный выпуск решает владелец"
+pub const RISK_LEVELS: [str; 4] = ["tiny", "standard", "deep", "risky"]
+priv const QA_RECIPE_STRIP: [str; 5] = ["enabled", "beforeMerge", "earlyStart", "screenCheck", "seats"]
+
+pub fn tester_line(mode: str) -> Option<str> {
+    match mode {
+        "on-request" => .Some("тестировщик по запросу"),
+        "setup" => .Some("тестировщик ещё не настроен"),
+        "ask" => .Some("тестировщик не включён, нужен ответ владельца"),
+        "off" => .Some("владелец отключил тестировщика"),
+        "release" => .Some("тестировщик проверит выпуск целиком"),
+        "no-risk" => .Some("риск задачи не записан, тестировщик проверит её в выпуске"),
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct RecordedRisk {
+    pub risk: Option<str>,
+    pub release: bool,
+    pub non_release_risky: bool,
+    pub model_routes: Option<std.json.Value>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct QaClaim { pub head: str, pub report: str, pub kind: Option<str> }
+
+@derive(std.Eq, std.Show)
+pub struct LegacyQaReport { pub passed: bool, pub reason: str }
+
+@derive(std.Eq, std.Show)
+pub struct QaDeliveryInput {
+    pub root: Option<str> = .None,
+    pub config: std.json.Value,
+    pub pack_root: str,
+    pub issue: Option<str> = .None,
+    pub head: Option<str> = .None,
+    pub risk: Option<str> = .None,
+    pub release: bool = false,
+    pub qa: Option<std.json.Value> = .None,
+    pub mode: str = "ship",
+    pub force_gate: bool = false,
+    pub allow_legacy: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct QaDeliveryState {
+    pub state: str,
+    pub reason: str,
+    pub connected: Option<bool> = .None,
+    pub setup: Option<str> = .None,
+    pub head: Option<str> = .None,
+    pub report: Option<str> = .None,
+    pub kind: Option<str> = .None,
+    pub legacy: bool = false,
+}
+
+// Missing keys, missing files and JSON null all read as Null, like `?.` and `?? null` in the JavaScript version.
+priv fn jget(obj: std.json.Value, key: str) -> std.json.Value { mono_settings.obj_get(obj, key) ?? std.json.Value.Null }
+priv fn is_true(obj: std.json.Value, key: str) -> bool { mono_settings.path_bool(obj, key) == .Some(true) }
+priv fn str_or(obj: std.json.Value, key: str, fallback: str) -> str { mono_kit.json_str(obj, key) ?? fallback.clone() }
+
+// Missing or null -> empty; any other non-array fails so corrupted history is never silently dropped.
+priv fn opt_rows(obj: std.json.Value, key: str, prefix: str) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
+    let list = jget(obj, key)
+    let out: Vec<std.json.Value> = []
+    if list.is_null() { return out }
+    if !list.is_array() { fail mono_kit.err("$prefix: $key must be an array") }
+    for i in 0u64..list.len() { if mono_settings.list_at(list, i) is .Some(it) { out.push(move it) } }
+    out
+}
+
+priv fn path_of(root: str, parts: [str]) -> str {
+    let out = root.clone()
+    for i in 0u64..parts.len() { out = std.path.join_in(.Posix, out, parts[i]) }
+    out
+}
+
+priv fn need_qa(ok: bool, message: str) fails { mono_kit.CmdError } {
+    if !ok { fail mono_kit.err("QA: $message") }
+}
+
+pub fn parse_risk(value: Option<str>, label: str = "risk") -> Option<str> fails { mono_kit.CmdError } {
+    let .Some(v) = value else { return .None }
+    if mono_settings.str_in(v, RISK_LEVELS) { return .Some(v.clone()) }
+    fail mono_kit.err("QA: invalid $label: $v (expected tiny, standard, deep, risky)")
+}
+
+priv fn parse_risk_json(obj: std.json.Value, label: str) -> Option<str> fails { mono_kit.CmdError } {
+    let value = jget(obj, "risk")
+    if value.is_null() { return .None }
+    parse_risk(.Some(value.as_str() ?? value.encode()), label)?
+}
+
+pub fn stricter_risk(values: [Option<str>]) -> Option<str> {
+    let best: Option<str> = .None
+    for level in RISK_LEVELS {
+        for i in 0u64..values.len() { if values[i] == .Some(level.clone()) { best = .Some(level.clone()) } }
+    }
+    best
+}
+
+pub fn issue_risk_file(root: str, issue: str) -> str { path_of(root, ["qa", issue.clone(), "risk.json"]) }
+pub fn gate_file(root: str, issue: str, head: str) -> str { path_of(root, ["qa", issue.clone(), head.clone(), "gate.json"]) }
+
+pub fn read_gate_config(file: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let raw = mono_settings.read_config_file(file)?
+    let choices = mono_settings.choices_beside(file)?
+    mono_settings.with_qa_choices(raw, choices)?
+}
+
+pub fn qa_before_merge(config: std.json.Value, pack_root: str) -> bool needs { std.sys.Fs } {
+    if mono_settings.path_bool(config, "qa.beforeMerge") is .Some(b) { return b }
+    if (try mono_settings.pack_defaults(pack_root)) is .Ok(defs) {
+        return mono_settings.path_bool(defs, "qa.beforeMerge") != .Some(false)
+    }
+    true
+}
+
+// Null when the file is missing; an unreadable or non-object file is a refusal.
+priv fn read_json_object(file: str, kind: str, issue: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let raw = mono_kit.read_text_opt(file) catch {
+        e => fail mono_kit.err("QA: $kind unreadable for $issue ($file): ${e.message}"),
+    }
+    let .Some(text) = raw else { return std.json.Value.Null }
+    let parsed = std.json.Value.parse(text) catch {
+        _ => fail mono_kit.err("QA: $kind unreadable for $issue ($file): invalid JSON"),
+    }
+    if !parsed.is_object() { fail mono_kit.err("QA: $kind invalid for $issue ($file)") }
+    parsed
+}
+
+priv fn copy_unknown_fields(prior: std.json.Value, known: [str], mut out: std.json.ObjectBuilder) {
+    for (k, v) in mono_settings.obj_entries(prior) { if !mono_settings.str_in(k, known) { out.push(k, v) } }
+}
+
+pub fn record_issue_risk(
+    root: str,
+    issue: str,
+    risk: Option<str>,
+    pr: Option<i64> = .None,
+    release: bool = false,
+) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError } {
+    let parsed_risk = parse_risk(risk)?
+    let .Some(risk_s) = parsed_risk else { return .None }
+    if root.trim().is_empty() || issue.is_empty() { return .None }
+    let resolved_root = mono_kit.resolve_abs(root)?
+    let file = issue_risk_file(resolved_root, issue)
+    let saved = with_task_mutex(resolved_root, issue, || {
+        let prior = read_json_object(file, "risk.json", issue)?
+        let prior_risk = parse_risk_json(prior, "saved risk in $file")?
+        let prior_release = is_true(prior, "release")
+        let b = std.json.object()
+        b.push("issue", mono_settings.jstr(issue))
+        b.push("risk", mono_settings.jopt_str(stricter_risk([prior_risk.clone(), .Some(risk_s.clone())])))
+        let pr_val = if (pr ?? 0i64) > 0i64 { pr } else { mono_settings.as_js_safe_int(jget(prior, "pr")) }
+        if pr_val is .Some(n) { b.push("pr", std.json.Value.from_i64(n)) }
+        if release || prior_release { b.push("release", mono_settings.jbool(true)) }
+        if is_true(prior, "nonReleaseRisky")
+            || (prior_risk == .Some("risky") && !prior_release)
+            || (risk_s == "risky" && !release) {
+            b.push("nonReleaseRisky", mono_settings.jbool(true))
+        }
+        b.push("at", std.json.Value.from_i64(std.sys.Clock.wall().ns / 1_000_000i64))
+        copy_unknown_fields(prior, ["issue", "risk", "pr", "release", "nonReleaseRisky", "at"], mut b)
+        let next = b.finish()
+        mono_kit.write_atomic_json(file, next)?
+        next
+    })?
+    .Some(move saved)
+}
+
+priv fn pins_file(root: str, issue: str, attempt: i64) -> str { path_of(root, ["dispatch", "$issue-a$attempt", "pins.json"]) }
+
+priv fn recorded_pins_file(root: str, issue: str, entry: std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    if mono_settings.path_str(entry, "pins.file") is .Some(file) { if !file.trim().is_empty() { return .Some(move file) } }
+    let attempt = mono_settings.as_js_safe_int(jget(entry, "attempt")) ?? 0i64
+    if attempt > 0i64 && mono_kit.exists_follow(pins_file(root, issue, attempt)) { return .Some(pins_file(root, issue, attempt)) }
+    let entries = std.sys.Fs.list(path_of(root, ["dispatch"])) catch { std.sys.IoError { .. } => return .None }
+    let prefix = "$issue-a"
+    let best: i64 = 0i64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with(prefix) { continue }
+        let parsed: Option<i64> = try std.num.parse_i64(name[prefix.len()..name.len()])
+        let num = parsed ?? 0i64
+        if num > best && mono_kit.exists_follow(pins_file(root, issue, num)) { best = num }
+    }
+    if best > 0i64 { .Some(pins_file(root, issue, best)) } else { .None }
+}
+
+priv fn read_pinned(issue: str, file: str, digest: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let bytes = mono_kit.read_bytes(file) catch {
+        e => fail mono_kit.err("QA: закреплённые настройки запуска не читаются для $issue ($file): ${e.message}"),
+    }
+    if mono_kit.sha256_bytes(bytes.view_of()) != digest {
+        fail mono_kit.err("QA: не совпал отпечаток закреплённых настроек запуска для $issue ($file)")
+    }
+    std.json.Value.parse_bytes(bytes.view_of()) catch {
+        _ => fail mono_kit.err("QA: повреждён JSON закреплённых настроек запуска для $issue ($file): invalid JSON"),
+    }
+}
+
+// Reads recorded risk across legacy workers.json/pins.json, issue risk.json, and gate.json; strictest wins.
+pub fn recorded_risk(root: str, issue: str, head: Option<str> = .None) -> RecordedRisk needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let dir = if root.trim().is_empty() { root.clone() } else { mono_kit.resolve_abs(root)? }
+    let known = !dir.is_empty() && !issue.is_empty()
+    let workers = if known { (try mono_kit.read_json(path_of(dir, ["workers.json"]))).ok() ?? std.json.Value.Null } else { std.json.Value.Null }
+    let entry = jget(workers, issue)
+    let file = (mono_settings.path_str(entry, "pins.file") ?? "").trim()
+    let digest = std.text.lower(mono_settings.path_str(entry, "pins.digest") ?? "")
+    let digest_re = mono_kit.compile_re("^[a-f0-9]{64}$")?
+    let pins = if !file.is_empty() && regex.is_match(digest_re, digest) { read_pinned(issue, file, digest)? } else {
+        match recorded_pins_file(dir, issue, entry) {
+            .Some(pf) => (try mono_kit.read_json(pf)).ok() ?? std.json.Value.Null,
+            .None => std.json.Value.Null,
+        }
+    }
+    let saved = if known { read_json_object(issue_risk_file(dir, issue), "risk.json", issue)? } else { std.json.Value.Null }
+    let build = head ?? ""
+    let gate = if known && is_sha40(build) { read_json_object(gate_file(dir, issue, build), "gate.json", issue)? } else { std.json.Value.Null }
+
+    let entry_risk = parse_risk_json(entry, "saved workers.json risk for $issue")?
+    let pins_risk = parse_risk_json(pins, "saved pins.json risk for $issue")?
+    let saved_risk = parse_risk_json(saved, "saved risk.json risk for $issue")?
+    let gate_risk = parse_risk_json(gate, "saved gate.json risk for $issue")?
+    let risky: Option<str> = .Some("risky")
+    let routes = jget(entry, "modelRoutes")
+    if routes.is_null() { routes = jget(pins, "modelRoutes") }
+    RecordedRisk {
+        release: is_true(pins, "release") || is_true(saved, "release") || is_true(gate, "release"),
+        non_release_risky: ((entry_risk == risky || pins_risk == risky) && !is_true(pins, "release"))
+            || is_true(saved, "nonReleaseRisky")
+            || (saved_risk == risky && !is_true(saved, "release"))
+            || (gate_risk == risky && !is_true(gate, "release")),
+        risk: stricter_risk([entry_risk, pins_risk, saved_risk, gate_risk]),
+        model_routes: if routes.is_null() { .None } else { .Some(routes) },
+    }
+}
+
+priv fn task_tester_mode(root: str, issue: str, head: Option<str>, requested: Option<str>, release: bool) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let recorded = if root.is_empty() || issue.is_empty() {
+        RecordedRisk { risk: .None, release: false, non_release_risky: false, model_routes: .None }
+    } else { recorded_risk(root, issue, head)? }
+    if recorded.non_release_risky { return "gate" }
+    if release { return "release" }
+    if recorded.risk == .Some("risky") { return "gate" }
+    if recorded.release && requested != .Some("risky") { return "release" }
+    match stricter_risk([requested.clone(), recorded.risk.clone()]) { .Some("risky") => "gate", .Some(_) => "release", .None => "no-risk" }
+}
+
+pub fn tester_mode(
+    config: std.json.Value,
+    pack_root: str,
+    root: Option<str> = .None,
+    issue: Option<str> = .None,
+    head: Option<str> = .None,
+    risk: Option<str> = .None,
+    release: bool = false,
+) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let parsed_risk = parse_risk(risk)?
+    let recipe = mono_settings.qa_recipe_source(config, pack_root)?
+    if mono_settings.path_bool(config, "qa.enabled") == .Some(false) { return "off" }
+    if !qa_before_merge(config, pack_root) { return "on-request" }
+    if recipe.is_none() {
+        return if mono_settings.path_bool(config, "qa.enabled") == .Some(true) { "setup" } else { "ask" }
+    }
+    task_tester_mode(root ?? "", issue ?? "", head, parsed_risk, release)?
+}
+
+pub fn qa_recipe_digest(config: std.json.Value, pack_root: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let .Some(source) = mono_settings.qa_recipe_source(config, pack_root)? else { fail mono_kit.err("QA: no recipe to fingerprint") }
+    let recipe = if source == "config" {
+        let b = std.json.object()
+        copy_unknown_fields(jget(config, "qa"), QA_RECIPE_STRIP, mut b)
+        mono_kit.canonical_json(b.finish())?
+    } else {
+        let marker = "<!-- mono-qa product: ${str_or(config, "projectName", "")} -->"
+        let section: Vec<str> = []
+        for line in mono_kit.read_text(path_of(pack_root, ["references/qa-recipes.md"]))?.split("\n") {
+            if section.is_empty() && line != marker { continue }
+            if line.starts_with("## ") { break }
+            section.push(line.clone())
+        }
+        if section.is_empty() { fail mono_kit.err("QA: no recipe to fingerprint") }
+        std.text.join(section, "\n")
+    }
+    mono_kit.sha256_str("$source\n$recipe")
+}
+
+priv fn parse_linear_report_url(raw: str, issue: str) -> Option<str> fails { mono_kit.CmdError } {
+    let trimmed = raw.trim()
+    for c in trimmed.chars() { if mono_kit.is_js_whitespace(c) { return .None } }
+
+    let parsed = std.url.parse(trimmed) catch { std.Malformed { .. } => return .None }
+    if parsed.origin() != "https://linear.app" { return .None }
+    let path_re = mono_kit.compile_re("(?i)^/[^/]+/issue/([A-Z][A-Z0-9]*-[0-9]+)(?:/[^/]+)?/?$")?
+    let .Some(caps) = path_re.captures(parsed.path) else { return .None }
+    let .Some(key_raw) = caps.text(parsed.path, 1u64) else { return .None }
+    let key = std.text.upper(key_raw)
+    if is_issue_key(issue) && key != std.text.upper(issue) { return .None }
+    let .Some(frag) = parsed.fragment else { return .None }
+    let hash_re = mono_kit.compile_re("(?i)^#comment-[A-Za-z0-9_-]+$")?
+    if !regex.is_match(hash_re, "#$frag") { return .None }
+    .Some(move trimmed)
+}
+
+// The value as the JavaScript message shows it; empty for a missing or falsy one.
+priv fn shown(v: std.json.Value) -> str {
+    if v.is_null() || v.as_bool() == .Some(false) || v.as_i64() == .Some(0i64) || v.as_f64() == .Some(0.0) { return "" }
+    v.as_str() ?? v.encode()
+}
+
+// Validates the merge-request `qa` field: `{ verdict: "passed", head: "<40-char SHA>", report: "<Linear comment URL>", remarks?: [...] }`.
+pub fn validate_qa_claim(qa: std.json.Value, issue: str, head: str) -> QaClaim fails { mono_kit.CmdError } {
+    need_qa(qa.is_object(), "поле qa должно быть объектом { verdict, head, report }")?
+    let verdict = shown(jget(qa, "verdict"))
+    if verdict != "passed" {
+        let detail = if verdict.is_empty() { "вердикт не указан" } else { "вердикт \"$verdict\"" }
+        fail mono_kit.err("QA: проверка не пройдена — $detail (нужен \"passed\")")
+    }
+    let claimed = jget(qa, "head")
+    let claimed_s = if claimed.is_null() { "не указан" } else { claimed.as_str() ?? claimed.encode() }
+    need_qa(is_sha40(claimed_s) && claimed_s == head, "проверка относится к другому коммиту ($claimed_s), ожидается $head")?
+    let .Some(report) = parse_linear_report_url(str_or(qa, "report", ""), issue)? else {
+        fail mono_kit.err("QA: нужна ссылка на комментарий отчёта QA в Linear для задачи $issue (https://linear.app/.../issue/$issue#comment-...)")
+    }
+    let _ = parse_remark_outcomes(mono_settings.obj_get(qa, "remarks"), issue)?
+    QaClaim { head: claimed_s, report, kind: mono_kit.json_str(qa, "kind") }
+}
+
+// Read-only compatibility for legacy `mono-qa certificate` reports already stored on disk.
+pub fn parse_legacy_certificate(report: std.json.Value) -> Option<std.json.Value> {
+    if !report.is_object() { return .None }
+    if mono_kit.json_str(report, "certificate") is .Some(cert_raw) {
+        let norm = cert_raw.replace("\r\n", "\n").trim()
+        let prefix = "mono-qa certificate\n"
+        if !norm.starts_with(prefix) { return .None }
+        let body = norm[prefix.len()..norm.len()]
+        let parsed = std.json.Value.parse(body) catch { std.json.Bad { .. } => return .None }
+        return if parsed.is_object() { .Some(move parsed) } else { .None }
+    }
+    if mono_kit.json_str(report, "verdict").is_some() && mono_kit.json_str(report, "head").is_some() {
+        return .Some(report.clone())
+    }
+    .None
+}
+
+pub fn read_legacy_qa_report(root: str, issue: str, head: str, scope: str = "task") -> Option<LegacyQaReport> needs { std.sys.Fs } {
+    if root.is_empty() || !is_issue_key(issue) || !is_sha40(head) { return .None }
+    let resolved = mono_kit.resolve_abs(root) catch { mono_kit.CmdError { .. } => return .None }
+    let report = mono_kit.read_json(path_of(resolved, ["qa", issue.clone(), head.clone(), "$scope-report.json"])) catch { mono_kit.CmdError { .. } => return .None }
+    let .Some(cert) = parse_legacy_certificate(report) else { return .None }
+    let cert_head_v = jget(cert, "head")
+    let cert_head = if cert_head_v.is_null() { "undefined" } else { cert_head_v.as_str() ?? cert_head_v.encode() }
+    let cert_issue = shown(jget(cert, "issue"))
+    let verdict = mono_kit.json_str(cert, "verdict")
+    let reason = if cert_head != head {
+        "QA: прежний $scope-отчёт относится к другому коммиту ($cert_head !== $head)"
+    } else if scope == "task" && !cert_issue.is_empty() && cert_issue != issue {
+        "QA: прежний $scope-отчёт относится к другой задаче ($cert_issue !== $issue)"
+    } else if str_or(cert, "mode", "") == "given-version" || str_or(cert, "recipeSource", "") == "file"
+        || mono_settings.path_bool(cert, "gateEligible") == .Some(false) {
+        "QA: прежний $scope-сертификат не открывает слияние"
+    } else if verdict == .Some("passed") {
+        return .Some(LegacyQaReport { passed: true, reason: "прежняя $scope-проверка пройдена" })
+    } else if verdict is .Some(v) {
+        "QA: прежняя $scope-проверка завершилась со статусом \"$v\""
+    } else { return .None }
+    .Some(LegacyQaReport { passed: false, reason })
+}
+
+priv fn qa_failed(message: str, connected: bool, legacy: bool = false) -> QaDeliveryState {
+    let reason = if message.starts_with("QA: ") { message.clone() } else { "QA: $message" }
+    QaDeliveryState { state: "failed", reason, connected: .Some(connected), legacy }
+}
+
+pub fn qa_delivery_state(input: QaDeliveryInput) -> QaDeliveryState needs { std.sys.Fs } {
+    let connected = false
+    let res = try {
+        let recipe = mono_settings.qa_recipe_source(input.config, input.pack_root)?.is_some()
+        let tester = if input.force_gate { "gate" } else {
+            tester_mode(input.config, input.pack_root, input.root, input.issue, input.head, input.risk, input.release)?
+        }
+        let issue = input.issue ?? ""
+        let head = input.head ?? ""
+        let qa = input.qa ?? std.json.Value.Null
+        connected = recipe && (tester == "gate" || input.mode != "ship")
+        if connected || !qa.is_null() {
+            need_qa(is_issue_key(issue) && is_sha40(head), "нужны ключ задачи и полный 40-символьный SHA коммита")?
+        }
+        if !qa.is_null() {
+            let claim = validate_qa_claim(qa, issue, head) catch { e => return qa_failed(e.message, recipe) }
+            if connected {
+                return QaDeliveryState { state: "passed", reason: "QA passed", head: .Some(claim.head), report: .Some(claim.report), kind: claim.kind }
+            }
+        }
+        if !connected {
+            return QaDeliveryState {
+                state: "not-connected",
+                reason: tester_line(if tester == "gate" { "setup" } else { tester }) ?? "",
+                setup: if tester == "setup" { .Some("recipe") } else { .None },
+            }
+        }
+        if input.allow_legacy {
+            if read_legacy_qa_report(input.root ?? "", issue, head, "task") is .Some(task) {
+                if !task.passed { return qa_failed(task.reason, true, true) }
+                if read_legacy_qa_report(input.root ?? "", issue, head, "project") is .Some(project) {
+                    if !project.passed { return qa_failed(project.reason, true, true) }
+                }
+                return QaDeliveryState { state: "passed", reason: task.reason, legacy: true }
+            }
+        }
+        QaDeliveryState {
+            state: "waiting",
+            reason: "QA: передайте поле qa: { verdict: \"passed\", head: \"$head\", report: \"https://linear.app/.../issue/$issue#comment-...\" } в запросе слияния",
+            connected: .Some(true),
+        }
+    }
+    match move res { .Ok(st) => move st, .Err(e) => qa_failed(e.message, connected) }
+}
+
+pub fn require_qa_passed(input: QaDeliveryInput) -> QaDeliveryState needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let qa = qa_delivery_state(input)
+    if qa.state != "passed" && qa.state != "not-connected" {
+        let stripped = if qa.reason.starts_with("QA: ") { qa.reason[4u64..qa.reason.len()].clone() } else { qa.reason.clone() }
+        fail mono_kit.err("QA: ${qa.state}: $stripped")
+    }
+    qa
+}
+
+// Parses remark outcomes shared by `close-polish --remarks` and `deploy merge` `qa.remarks` into (issue, outcome) rows.
+pub fn parse_remark_outcomes(remarks: Option<std.json.Value>, default_issue: str) -> Vec<(str, RemarkOutcome)> fails { mono_kit.CmdError } {
+    let out: Vec<(str, RemarkOutcome)> = []
+    let list = remarks ?? std.json.Value.Null
+    if list.is_null() { return out }
+    need_qa(list.is_array(), "remarks must be a JSON array")?
+    let prefix_re = mono_kit.compile_re("^([A-Z][A-Z0-9]*-[0-9]+):(.+)$")?
+    for i in 0u64..list.len() {
+        let row = mono_settings.list_at(list, i) ?? std.json.Value.Null
+        need_qa(row.is_object(), "each remark outcome must be an object")?
+        let raw_id = str_or(row, "id", "")
+        let id = raw_id.trim()
+        need_qa(!id.is_empty(), "remark outcome needs id")?
+        let outcome = str_or(row, "outcome", "")
+        need_qa(mono_settings.str_in(outcome, ["closed", "open", "not-rechecked"]), "remark outcome must be closed, open or not-rechecked")?
+        let evidence: Option<Vec<str>> = .None
+        if mono_settings.obj_get(row, "evidence") is .Some(ev) {
+            need_qa(ev.is_str() || ev.is_array(), "remark $raw_id evidence must be a file path or array")?
+            // A non-string entry becomes an empty path, which validate_evidence refuses.
+            evidence = .Some(if ev.as_str() is .Some(s) { [s] } else { opt_rows(row, "evidence", "QA")?.map(|it| it.as_str() ?? "") })
+        }
+        let named = mono_settings.obj_get(row, "issue")
+        let named_s = match named { .Some(v) => v.as_str() ?? v.encode(), .None => "" }
+        let issue = if jget(row, "issue").is_null() { default_issue.clone() } else { named_s.clone() }
+        if prefix_re.captures(id) is .Some(caps) {
+            issue = caps.text(id, 1u64) ?? ""
+            need_qa(named.is_none() || named_s == issue, "remark issue $named_s conflicts with id prefix $issue")?
+            id = caps.text(id, 2u64) ?? ""
+        }
+        need_qa(is_issue_key(issue), "invalid remark issue $issue")?
+        out.push((issue, RemarkOutcome { id, outcome, evidence }))
+    }
+    out
+}
+
+priv fn by_issue(outcomes: Vec<(str, RemarkOutcome)>) -> Vec<(str, Vec<RemarkOutcome>)> {
+    let groups: Vec<(str, Vec<RemarkOutcome>)> = []
+    for (issue, entry) in outcomes {
+        match groups.find_index(|g| g.0 == issue) {
+            .Some(i) => groups[i].1.push(entry.clone()),
+            .None => groups.push((issue.clone(), [entry.clone()])),
+        }
+    }
+    groups
+}
+
+// Validates the entire remark outcomes list against ledgers and evidence files BEFORE any write.
+pub fn prepare_remark_outcomes(root: str, remarks: Option<std.json.Value>, default_issue: str, head: str) -> Vec<(str, RemarkOutcome)> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let parsed = parse_remark_outcomes(remarks, default_issue)?
+    for (issue, entries) in by_issue(parsed) { validate_remark_outcomes(root, issue, head, entries)? }
+    parsed
+}
+
+// Applies validated closed remark outcomes and returns only the remarks actually changed.
+pub fn commit_remark_outcomes(
+    root: str,
+    outcomes: Vec<(str, RemarkOutcome)>,
+    head: str,
+    at: Option<str> = .None,
+    opts: ApplyRemarksOptions = ApplyRemarksOptions {},
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError } {
+    let ts = at ?? now_iso_utc()
+    let closed: Vec<str> = []
+    for (issue, entries) in by_issue(outcomes.filter(|o| o.1.outcome == "closed")) {
+        for id in apply_remark_outcomes(root, issue, head, entries, .Some(ts.clone()), opts)? { closed.push("$issue:$id") }
+    }
+    closed
+}
+
+priv fn refusal(state: str, reason: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("state", mono_settings.jstr(state))
+    b.push("reason", mono_settings.jstr(reason))
+    b.finish()
+}
+
+priv fn closed_result(gate: std.json.Value, at: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("state", mono_settings.jstr("closed"))
+    for key in ["issue", "head"] { b.push(key, jget(gate, key)) }
+    let at_v = jget(gate, "at")
+    b.push("at", if at_v.is_null() { mono_settings.jstr(at) } else { at_v })
+    if mono_kit.json_str(gate, "report") is .Some(report) { b.push("report", mono_settings.jstr(report)) }
+    let cr = jget(gate, "closedRemarks")
+    if cr.is_array() && cr.len() > 0u64 { b.push("closedRemarks", cr) }
+    b.finish()
+}
+
+// Closes a polish task on the current `main` SHA without code changes once QA passed on that SHA.
+pub fn close_polish(
+    root: str,
+    config: std.json.Value,
+    pack_root: str,
+    issue: str,
+    head: str,
+    qa: Option<std.json.Value>,
+    remarks: Option<std.json.Value>,
+    main_tip: || -> str fails E,
+    at: Option<str> = .None,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError, E } {
+    need_qa(is_issue_key(issue) && is_sha40(head), "close-polish needs an issue key and a full main SHA")?
+    let resolved_root = mono_kit.resolve_abs(root)?
+    let ts = at ?? now_iso_utc()
+    with_task_mutex(resolved_root, issue, || {
+        let file = gate_file(resolved_root, issue, head)
+        let prior = read_json_object(file, "gate.json", issue) catch { e => return refusal("blocked", e.message) }
+        if is_true(prior, "closedWithoutChanges") && str_or(prior, "state", "") == "passed"
+            && str_or(prior, "issue", "") == issue && str_or(prior, "head", "") == head {
+            return closed_result(prior, ts)
+        }
+        let tip = main_tip()?
+        if tip != head {
+            return refusal("waiting", "QA: ветка main уже на $tip, а не на $head: прогоните QA на свежем коммите main и повторите")
+        }
+        if mono_settings.qa_recipe_source(config, pack_root)?.is_none() {
+            let blocked = refusal("blocked", "QA: закрытие без правок требует подключённого тестировщика")
+            return mono_kit.json_set_field(move blocked, "qa", mono_settings.jstr("not-connected"))?
+        }
+        let check = qa_delivery_state(QaDeliveryInput {
+            root: .Some(resolved_root.clone()), config: config.clone(), pack_root: pack_root.clone(),
+            issue: .Some(issue.clone()), head: .Some(head.clone()), qa: qa.clone(), mode: "main-final", force_gate: true,
+        })
+        if check.state != "passed" { return refusal(if check.state == "waiting" { "waiting" } else { "blocked" }, check.reason) }
+        let prepared = prepare_remark_outcomes(resolved_root, remarks.clone(), issue, head)?
+        let closed = commit_remark_outcomes(resolved_root, prepared, head, .Some(ts.clone()))?
+
+        let b = std.json.object()
+        b.push("issue", mono_settings.jstr(issue))
+        b.push("head", mono_settings.jstr(head))
+        b.push("state", mono_settings.jstr("passed"))
+        b.push("reason", mono_settings.jstr(check.reason))
+        b.push("mode", mono_settings.jstr("main-final"))
+        b.push("closedWithoutChanges", mono_settings.jbool(true))
+        if check.report is .Some(report) { b.push("report", mono_settings.jstr(report)) }
+        if !closed.is_empty() { b.push("closedRemarks", str_vec_to_json(closed)) }
+        b.push("at", mono_settings.jstr(ts))
+        copy_unknown_fields(prior, ["issue", "head", "state", "reason", "mode", "closedWithoutChanges", "report", "closedRemarks", "at"], mut b)
+        let gate = b.finish()
+        mono_kit.write_atomic_json(file, gate)?
+        closed_result(gate, ts)
+    })?
+}

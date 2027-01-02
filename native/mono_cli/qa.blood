@@ -1,0 +1,81 @@
+namespace mono_cli
+
+priv const POLISH_REMARKS_USAGE: str = "Usage: mono qa polish-remarks --root <root> --sources <file> [--noise-only true]"
+priv const CLOSE_POLISH_USAGE: str = "Usage: mono qa close-polish --root <root> --config <file> --issue <KEY> --head <SHA> --repo <owner/name> [--qa <json|file>] [--remarks <json|file>]"
+
+pub fn cmd_qa(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    provide { mono_qa.HeldMutexes.Live } {
+        let d = mono_kit.Dispatcher.new(args)
+        d.cmd("close-polish", "Close a polish task on main without code changes", cmd_qa_close_polish)?
+        d.cmd("polish-remarks", "Collect open QA remarks for a polish pass", cmd_qa_polish_remarks)?
+        d.finish_sub("qa")?
+    }
+}
+
+priv fn parse_flags(args: Vec<str>, required: [str], optional: [str], usage: str) -> Option<Map<str, str>> needs { std.sys.Stdio } fails { mono_kit.CmdError } {
+    let flags = Map.new<str, str>()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let key = args[i]
+        if key == "--help" || key == "-h" {
+            mono_kit.write_out_line(usage)?
+            return .None
+        }
+        if !key.starts_with("--") || i + 1u64 >= args.len() { fail mono_kit.err("$usage\ninvalid argument $key") }
+        let name = key[2u64..key.len()].clone()
+        if flags.lookup(name).is_some() { fail mono_kit.err("$usage\nduplicate argument $key") }
+        if !mono_settings.str_in(name, required) && !mono_settings.str_in(name, optional) { fail mono_kit.err("$usage\nunknown flag $key") }
+        flags.insert(move name, args[i + 1u64].clone())
+        i = i + 2u64
+    }
+    for j in 0u64..required.len() {
+        if (flags.lookup(required[j]) ?? "").is_empty() { fail mono_kit.err("$usage\nmissing --${required[j]}") }
+    }
+    .Some(move flags)
+}
+
+// A flag value that is either inline JSON starting with `open` or a file with it.
+priv fn json_flag(flags: Map<str, str>, name: str, open: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let .Some(raw) = flags.lookup(name) else { return .None }
+    .Some(if raw.trim().starts_with(open) { mono_kit.parse_json(raw)? } else { mono_kit.read_json(mono_kit.resolve_abs(raw)?)? })
+}
+
+priv fn fetch_main_tip(repo: str) -> str needs { std.sys.Process } fails { mono_kit.CmdError } {
+    let out = mono_kit.run_cmd("gh", ["api", "repos/$repo/commits/main"], mono_kit.RunOptions { timeout_ms: 60_000u64 })?
+    if out.timed_out { fail mono_kit.err("QA: gh api repos/$repo/commits/main timed out") }
+    if out.exit_code != .Some(0u8) { fail mono_kit.err("QA: gh api repos/$repo/commits/main failed: ${out.stderr.trim()}") }
+    mono_kit.json_str(mono_kit.parse_json(out.stdout)?, "sha") ?? "undefined"
+}
+
+priv fn cmd_qa_polish_remarks(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    let .Some(flags) = parse_flags(args, ["root", "sources"], ["noise-only", "session"], POLISH_REMARKS_USAGE)? else { return }
+    let noise = flags.lookup("noise-only")
+    if noise.is_some() && noise != .Some("true") { fail mono_kit.err(POLISH_REMARKS_USAGE) }
+    let sources = mono_kit.read_json(mono_kit.resolve_abs(flags.lookup("sources") ?? "")?)?
+    let remarks = mono_qa.polish_remarks(flags.lookup("root") ?? "", sources, noise.is_some())?
+    let out = std.json.object()
+    out.push("remarks", mono_settings.json_list(move remarks))
+    mono_kit.write_out_line(out.finish().encode())?
+}
+
+priv fn cmd_qa_close_polish(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_qa.HeldMutexes } fails { mono_kit.CmdError } {
+    let .Some(flags) = parse_flags(args, ["root", "config", "issue", "head", "repo"], ["qa", "remarks", "session"], CLOSE_POLISH_USAGE)? else { return }
+    let qa = json_flag(flags, "qa", "{")?
+    if qa is .Some(q) { if !q.is_object() { fail mono_kit.err("QA: --qa must be a JSON object or file") } }
+    let closed = mono_qa.close_polish(
+        flags.lookup("root") ?? "",
+        mono_qa.read_gate_config(mono_kit.resolve_abs(flags.lookup("config") ?? "")?)?,
+        mono_settings.resolve_pack_root()?,
+        flags.lookup("issue") ?? "",
+        flags.lookup("head") ?? "",
+        qa,
+        json_flag(flags, "remarks", "[")?,
+        || fetch_main_tip(flags.lookup("repo") ?? "")?,
+    )?
+    mono_kit.write_out_line(closed.encode())?
+    match mono_kit.json_str(closed, "state") {
+        .Some("closed") => (),
+        .Some("waiting") => fail mono_kit.err_code(2u8, ""),
+        _ => fail mono_kit.err_code(1u8, ""),
+    }
+}

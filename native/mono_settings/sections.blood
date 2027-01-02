@@ -298,7 +298,7 @@ pub fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { mo
     }
 }
 
-priv fn qa_recipe_source(config: std.json.Value, pack_root: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+pub fn qa_recipe_source(config: std.json.Value, pack_root: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
     if obj_get(config, "qa") is .Some(qa) { validate_qa_config(qa, config)?; if has_qa_recipe(qa) { return .Some("config") } }
     let .Some(name) = mono_kit.json_str(config, "projectName") else { return .None }
     if mono_kit.is_js_blank(name) || name.contains("\n") || name.contains("\r") || name.contains("<") || name.contains(">") { return .None }
