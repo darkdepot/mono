@@ -233,3 +233,70 @@ test("MONO-1528: live locks and reclaim markers survive across different process
   `, { env: { TZ: "Asia/Tokyo" } });
   assert.equal(strContender.stdout, "REFUSED");
 });
+
+test("MONO-1528: withLockSync reclaims immediately when holder dies while another process in its process group stays alive, and never steals a live lock", async t => {
+  const dir = makeDir(t, "mono-locks-sync-pgid-");
+  const lock = path.join(dir, "profiles.lock");
+  // Spawn a detached group leader that spawns a holder child in the SAME process group.
+  const leaderCode = `
+    import { spawn } from "node:child_process";
+    const child = spawn(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(`
+      import { withLockSync } from ${JSON.stringify(RUNTIME_URL)};
+      withLockSync(${JSON.stringify(lock)}, () => {
+        process.stdout.write("HELD:" + process.pid + "\\n");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
+      }, { reclaimDead: true });
+    `)}], { stdio: ["ignore", "pipe", "inherit"] });
+    child.stdout.on("data", chunk => process.stdout.write(chunk));
+    setInterval(() => {}, 1000);
+  `;
+  const leader = spawn(process.execPath, ["--input-type=module", "-e", leaderCode], {
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => { try { process.kill(-leader.pid, "SIGKILL"); } catch {} });
+  const holderPid = await new Promise((resolve, reject) => {
+    let out = "", err = "";
+    leader.stdout.on("data", d => {
+      out += d;
+      const m = /HELD:(\d+)/.exec(out);
+      if (m) resolve(Number(m[1]));
+    });
+    leader.stderr.on("data", d => { err += d; });
+    leader.on("exit", code => reject(new Error(`leader exited ${code}: ${err}`)));
+  });
+
+  // 1. While holder is alive, withLockSync must NOT steal the lock.
+  const liveAttempt = await runNode(`
+    import { withLockSync } from ${JSON.stringify(RUNTIME_URL)};
+    try { withLockSync(${JSON.stringify(lock)}, () => console.log("STOLE"), { reclaimDead: true, waitMs: 300 }); }
+    catch (e) { console.log(e.code || "ERR"); }
+  `);
+  assert.equal(liveAttempt.stdout, "ELOCKED", "live sync lock must never be stolen");
+
+  // 2. Kill ONLY the holder child; the group leader in the same PGID stays alive.
+  process.kill(holderPid, "SIGKILL");
+  for (let i = 0; i < 40; i++) {
+    try { process.kill(holderPid, 0); } catch { break; }
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.doesNotThrow(() => process.kill(leader.pid, 0), "group leader must still be alive");
+
+  // 3. Async withLock (tree-scoped) still refuses because the process group is live.
+  const asyncAttempt = await runNode(`
+    import { withLock } from ${JSON.stringify(RUNTIME_URL)};
+    try { await withLock(${JSON.stringify(lock)}, () => console.log("STOLE"), { reclaim: true }); }
+    catch { console.log("REFUSED"); }
+  `);
+  assert.equal(asyncAttempt.stdout, "REFUSED", "tree-scoped withLock must still respect live group members");
+
+  // 4. withLockSync({ reclaimDead: true }) reclaims immediately despite live process in same PGID.
+  const startedAt = Date.now();
+  const syncAttempt = await runNode(`
+    import { withLockSync } from ${JSON.stringify(RUNTIME_URL)};
+    withLockSync(${JSON.stringify(lock)}, () => console.log("RECLAIMED"), { reclaimDead: true, waitMs: 2000 });
+  `);
+  assert.equal(syncAttempt.code, 0, syncAttempt.stderr);
+  assert.equal(syncAttempt.stdout, "RECLAIMED");
+  assert.ok(Date.now() - startedAt < 2000, "reclaim must not stall until waitMs");
+});

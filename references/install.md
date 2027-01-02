@@ -328,7 +328,7 @@ commands, or report it with the reason. Deploy's `packResult` lists each place
 The installer automates these steps with `pack-install.lock` serialization and rollback.
 Run the following from the verified tag copy:
 `node scripts/pack-install.mjs --root DIR --repo DIR --tag v<VERSION> --config FILE --issue KEY`
-(`--wave`, `--profile`, `--remove-place`, `--breaking`, `--antigravity`, `--antigravity-only`; legacy `--watcher-config` is accepted only when stopping running pre-0.112.0 watchers on upgrade; see `--help`).
+(`--profile`, `--remove-place`, `--breaking`, `--antigravity`, `--antigravity-only`; see `--help`).
 
 ### Other machines
 

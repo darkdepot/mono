@@ -755,6 +755,24 @@ export function lockTreeDead(holder, { processes = null } = {}) {
   return Boolean(dead(holder));
 }
 
+function isLockHolderProcessDead(holder, { processes = null } = {}) {
+  if (!Number.isInteger(holder?.pid) || holder.pid <= 0) return false;
+  if (typeof holder.procStart !== "string" || !holder.procStart.trim()) return false;
+  if (processes === null) {
+    const probe = probeSingleProcess(holder.pid);
+    if (!probe.fallback) {
+      const info = probe.info;
+      if (!info || info.state.startsWith("Z")) return true;
+      return !sameLockProcStart(info, holder);
+    }
+  }
+  let rows;
+  try { rows = processes ?? processTable({ commands: false, epochs: false }); }
+  catch { return false; }
+  const row = rows.find(item => !item.state.startsWith("Z") && item.pid === holder.pid);
+  return !row || !sameLockProcStart(row, holder);
+}
+
 function holderCreatedBeforeCurrentBoot(holder, { bootUuid = null, bootEpochMs = null } = {}) {
   if (!holder || typeof holder !== "object") return false;
   if (typeof holder.bootUuid === "string" && BOOT_UUID_RE.test(holder.bootUuid) && bootUuid && BOOT_UUID_RE.test(bootUuid)) {
@@ -925,10 +943,13 @@ export function reclaimLock(file, options = {}) {
     }
 
     if (fullIdentity) {
-      if (!checkTreeDead(holder)) {
+      const dead = options.ownerProcessOnly
+        ? isLockHolderProcessDead(holder, { processes: options.processes ? options.processes() : null })
+        : checkTreeDead(holder);
+      if (!dead) {
         throw new Error(`operation locked: ${file}; holder or descendants live/unverified`);
       }
-      return { reclaimed: true, reason: isSettingsLock ? "settings-pack-install-dead" : "lock-tree-dead", ...(finishReclaim() ?? {}) };
+      return { reclaimed: true, reason: isSettingsLock ? "settings-pack-install-dead" : (options.ownerProcessOnly ? "lock-holder-dead" : "lock-tree-dead"), ...(finishReclaim() ?? {}) };
     }
 
     if (isLaunchLock) {
@@ -954,11 +975,11 @@ export function reclaimLock(file, options = {}) {
 
 // Fast read-only check before entering reclaimLock during contended withLockSync retries:
 // avoids creating/unlinking .reclaim while a live holder with full identity owns the lock.
-function isClearlyLiveLock(file) {
+function isClearlyLiveLock(file, { ownerProcessOnly = false } = {}) {
   let holder;
   try { holder = readJson(file); } catch { return false; }
   if (!hasFullLockIdentity(holder)) return false;
-  return !lockTreeDead(holder);
+  return ownerProcessOnly ? !isLockHolderProcessDead(holder) : !lockTreeDead(holder);
 }
 
 // A short synchronous critical section on a lock file of the same shape as withLock, retried with a bounded backoff
@@ -995,13 +1016,14 @@ export function withLockSync(file, action, {
       } catch (error) {
         if (error.code !== "EEXIST") throw error;
         if (reclaimDead) {
-          if (!isClearlyLiveLock(file)) {
+          if (!isClearlyLiveLock(file, { ownerProcessOnly: true })) {
             let taken = null;
             try {
               taken = reclaimLock(file, {
                 ...(operationId ? { callerOperationId: operationId } : {}),
                 currentBootUuid: holder.bootUuid,
                 currentBootEpochMs: effectiveBootEpochMs,
+                ownerProcessOnly: true,
                 replaceWith: holder,
               });
             } catch {}
