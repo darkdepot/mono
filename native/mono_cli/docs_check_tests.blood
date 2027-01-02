@@ -106,7 +106,7 @@ test "markup_errors accepts allowed prose and fenced code, rejects forbidden con
 }
 
 test "MemFs check_docs, --write, --stamp, section sources, and validation rules" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         let root = "/repo"
         seed_wiki(root)?
         let clean = check_docs(root)?
