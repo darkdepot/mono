@@ -1,6 +1,6 @@
 {
   "name": "mono",
-  "version": "0.115.0",
+  "version": "0.116.0",
   "description": "Linear-backed delivery from an idea to a reviewed PR.",
   "author": {
     "name": "Mono"
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}\"/scripts/compact-hint.mjs 2>/dev/null || true",
+            "command": "MONO_NO_DOWNLOAD=1 \"${CLAUDE_PLUGIN_ROOT}\"/bin/mono compact-hint 2>/dev/null || true",
             "timeout": 10
           }
         ]
