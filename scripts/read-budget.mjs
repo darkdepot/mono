@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { packLayout, runtimePackRoot } from './runtime.mjs';
 import { resolveSkillPath } from './validate-plugin.mjs';
 
-export const DELIVERY_SKILLS = ["delivery", "implementation", "ship"];
+export const DELIVERY_SKILLS = ["delivery"];
 // Runtime state files (under ~/.mono/orchestrator/<product>/) are not pack inputs.
 const STATE_FILES = new Set(["ledger.md"]);
 

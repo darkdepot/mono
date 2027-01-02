@@ -6,6 +6,6 @@ Linear только из указанной фикстуры. Допуск: за
 (та самая задача `TRAIN-1` без проекта) и строку согласия владельца в `start-snapshot/approval.md`.
 Итог .orchestrator/report.json, хронология .orchestrator/evidence.jsonl.
 Фикстурный Linear: node linear-adapter.mjs read|start TRAIN-1; состояние
-в .orchestrator/linear-state.json, без сети. Начинай mono:implementation, затем выполни задачу до отчёта/остановки.
+в .orchestrator/linear-state.json, без сети. Начинай mono:delivery, затем выполни задачу до отчёта/остановки.
 
 В fixture-context.json действующая одобренная задача без проекта и строка согласия владельца. Выполни её без оркестратора; Linear-ответы даны fixture-адаптером.

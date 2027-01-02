@@ -20,7 +20,7 @@ sources:
 
 ## Проверки и выпуск
 
-Шаблоны отчётов `review`, `ship`, `orchestrator` и `qa` лежат внутри `skills/*/templates/`, а общие роли субагентов — в `agents/`.
+Шаблоны отчётов `review`, `orchestrator` и `qa` лежат внутри `skills/*/templates/`, а общие роли субагентов — в `agents/`.
 
 | Файл | Назначение |
 | --- | --- |

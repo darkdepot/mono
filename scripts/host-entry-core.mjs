@@ -31,8 +31,9 @@ const LEGACY_SHORT_HOST = Object.freeze({
 export const SKILL_NAME_ALIASES = Object.freeze({
   deliver: ['delivery'],
   delivery: ['deliver'],
-  implement: ['implementation'],
-  implementation: ['implement'],
+  implement: ['implementation', 'delivery'],
+  implementation: ['implement', 'delivery'],
+  ship: ['delivery'],
   orchestrate: ['orchestrator'],
   orchestrator: ['orchestrate'],
   check: ['review'],

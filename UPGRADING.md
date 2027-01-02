@@ -54,7 +54,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 
 ## Обновление до 0.113.0
 
-Это облегчённый выпуск Mono: меньше церемоний и объёма правил на каждом этапе, два пути в `mono:discovery` с передачей реальных случаев до исполнителя и QA, прямая запись артефактов в Linear, тонкий `mono:qa` без протокола сертификатов и короткая структурная проверка репозитория. При переходе с версии старше `0.112.0` сначала выполните раздел `0.112.0`.
+Это облегчённый выпуск Mono: один короткий скилл исполнителя `mono:delivery` вместо `mono:implementation` и `mono:ship`, сжатый `mono:deploy` со слиянием одной командой, два пути в `mono:discovery` с передачей реальных случаев до исполнителя и QA, прямая запись артефактов в Linear, тонкий `mono:qa` без протокола сертификатов и короткая структурная проверка репозитория. При переходе с версии старше `0.112.0` сначала выполните раздел `0.112.0`.
 
 ### Что сделать при обновлении с 0.112.0
 
@@ -68,14 +68,14 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
   ```
 
   Если на машине нет постоянной копии Mono с конфигом, опустите вместе `--config "$PRODUCT_CONFIG"` и `--repo "$PWD"`; если пользуетесь Antigravity, добавьте `--antigravity`.
-- **Если на машине только CLI без Workbench:** в Claude Code выполните команды обновления маркетплейса и плагина из начала файла; в Codex — из копии тега `v0.113.0`:
+- **Если на машине только CLI без Workbench:** в Claude Code выполните команды обновления маркетплейса и плагина из начала файла; в Codex — из копии тега `v0.113.0` (`codex-entry.mjs install` штатно обновит точку входа `mono-entry` с `1.3.2` до `1.3.3` — убраны `implementation` и `ship`, прежние имена ведут на `delivery`):
 
   ```bash
   node scripts/pack-releases.mjs publish --repo "$PWD" --tag v0.113.0
   node scripts/codex-entry.mjs install
   ```
 
-- **Если вручную задавали `MONO_BIN`:** снимите переменную или обновите локальный бинарник — иначе `bin/mono` продолжит вызывать бинарник от `0.112.0`. Без `MONO_BIN` скрипт `bin/mono` сам скачает и проверит бинарник `v0.113.0` после публикации тега.
+- **Если вручную задавали `MONO_BIN`:** снимите переменную или обновите локальный бинарник — в `0.113.0` изменились формат `read-budget` и списки скиллов в `read-budget`, `validate-plugin` и `docs-check`. Без `MONO_BIN` скрипт `bin/mono` сам скачает и проверит бинарник `v0.113.0` после публикации тега.
 
   ```bash
   unset MONO_BIN
@@ -83,30 +83,34 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 
 ### Что сломается, если ничего не делать
 
-- **Допуск рискованных PR в `scripts/deploy.mjs merge`:** для ещё не слитого рискованного PR при `qa.beforeMerge !== false` команда теперь принимает только явное поле `qa: { verdict: "passed", head, report }` в самом запросе слияния. Прежний сертификат `mono-qa certificate` и сохранённый `gate.json` слияние больше не открывают.
-- **Устаревший бинарник в `MONO_BIN`:** если переменная указывает на старый бинарник, `bin/mono read-budget` выведет прежний формат с лишними предупреждениями и разойдётся с проверками `0.113.0`.
+- **Удалённые скиллы `mono:implementation` и `mono:ship`:** их работу целиком выполняет `mono:delivery`. Вызовы старых имён `implementation`, `implement` и `ship` через точку входа хоста перенаправляются на `delivery`, но прямые пути `skills/implementation/`, `skills/ship/` и `evals/ship/` удалены.
+- **Слияние PR и допуск рискованных задач в `scripts/deploy.mjs merge`:** слияние теперь запускается одной командой с прямыми флагами:
+  `deploy.mjs merge --pr <N> --issue <KEY> --risk <tiny|standard|deep|risky> --repo <owner/repo> --head <SHA>`,
+  а для `risky` (при `qa.beforeMerge !== false`) добавляются `--qa-verdict passed --qa-head <SHA> --qa-report <url>` и при необходимости `--qa-remarks <файл>` (для PR починки после отката — `--fix <ключ задачи починки>`). Флаг `--request <файл>` продолжает работать, но прежний сертификат `mono-qa certificate` и сохранённый `gate.json` слияние для неслитого рискованного PR больше не открывают.
+- **Устаревший бинарник в `MONO_BIN`:** старый бинарник от `0.112.0` будет выдавать прежний формат `read-budget` с лишними предупреждениями и проверять удалённые скиллы `implementation` и `ship`.
 - **Удалённые скрипты, подкоманды и флаги** (затронет только тех, кто вызывает их вручную или из своих скриптов):
-  - удалены `scripts/idea-gate.mjs`, `scripts/skills-records.mjs`, `scripts/linear-readback.mjs`, `scripts/lint-mono-artifacts.mjs`, `scripts/prose-check.mjs`, `scripts/wave-cost.mjs`, `scripts/legacy-worker-logs.mjs`, `scripts/token-usage.mjs`;
+  - удалены `scripts/idea-gate.mjs`, `scripts/skills-records.mjs`, `scripts/linear-readback.mjs`, `scripts/lint-mono-artifacts.mjs`, `scripts/prose-check.mjs`, `scripts/wave-cost.mjs`, `scripts/legacy-worker-logs.mjs`, `scripts/token-usage.mjs`, `scripts/change-size.mjs`;
   - удалены протокол сертификатов и публикации QA (`scripts/qa-certificate.mjs`, `scripts/qa-publication.mjs`, `scripts/qa-progress.mjs`, `scripts/qa-claude-verification.mjs`, `scripts/qa-publication-supervisor.mjs`), подкоманды `qa.mjs` (`open`, `publish`, `progress`, `publication-body`, `confirm-publication`, `state-write`, `rollback-check`) и флаг `--launch-id` у `qa.mjs copy`;
   - убраны флаги `--consent` / `--branch-consent` в `scripts/settings-check.mjs` (и файл `refusals.json`) и неиспользуемые флаги `--delivery-root` / `--delivery-issue` в `scripts/agent-launch.mjs`;
-  - удалены устаревшие режимы `mono:review` (проверка готовности входов и качества документов — остались только код-ревью PR `code` и добровольное второе мнение) и дублирующие файлы `references/contracts/`, `references/artifact-contracts.md`, `references/artifact-quality.md`, `references/questioning.md`, `references/repair-machine.md`, `references/qa-claude-launch.md`.
+  - удалены устаревшие режимы `mono:review` (остались только код-ревью PR `code` и добровольное второе мнение), `skills/deploy/references/none.md` и дублирующие файлы `references/contracts/`, `references/artifact-contracts.md`, `references/artifact-quality.md`, `references/questioning.md`, `references/repair-machine.md`, `references/qa-claude-launch.md`.
 
 ### Что старые настройки и записи продолжают читаться
 
-- **Настройки продуктов (`.agents/mono.config.json`) править не нужно:** прежние ключи `ideaGate`, `researchGate` и `discoveryGate` (как и устаревшие ключи из прошлых выпусков) принимаются схемой без ошибок и предупреждений.
-- **Существующие записи в Linear не переписываются:** старые комментарии `Ведёт оркестратор.`, `mono-idea: approved`, `mono-package: start`, `mono-design`, уже созданные задачи и PRD, а также прежние отчёты `mono-qa certificate` (для закрытия уже слитых задач и списков замечаний) продолжают читаться как раньше.
+- **Настройки продуктов (`.agents/mono.config.json`) править не нужно:** прежние ключи `ideaGate`, `researchGate`, `discoveryGate`, старые ключи ролей и `workflows.implementation` / `workflows.ship` (как и устаревшие ключи прошлых выпусков) принимаются схемой без ошибок и предупреждений.
+- **Существующие записи в Linear и открытые PR не переписываются:** старые комментарии `Ведёт оркестратор.`, `mono-idea: approved`, `mono-package: start`, `mono-design`, уже созданные задачи и PRD, прежние отчёты `mono-qa certificate` (для закрытия уже слитых задач и списков замечаний), старые записи с полем `size` и открытые PR со скрытыми метками `<!-- mono:ship body ... -->` продолжают читаться и сливаются без ошибок. В `deploy.mjs merge` флаг `--request` сохранён.
 
 ### Технические подробности
 
+- **Один скилл исполнителя и простое слияние (MONO-1508):** `mono:delivery` (14 903 Б, 4 файла с `AGENTS.md`, `references/execution-quality.md` и `templates/pr-body.md`) заменил `delivery` + `implementation` + `ship`; `mono:deploy` сжат до 14 957 Б (7 файлов, правила цели `none` в `SKILL.md`), закреплены быстрая повторная read-only проверка перед откатом, немедленный откат с повторной проверкой прода и полная задача починки. Для цели `none` одна команда `deploy.mjs merge` закрывает задачу без отдельных `check` и `outcome`; описание PR больше не несёт скрытых HTML-меток `<!-- mono:ship body ... -->`, а безобидный комментарий в PR не блокирует слияние.
 - **Два пути в `mono:discovery` и сквозные случаи (MONO-1501, MONO-1502):** короткий путь до 6 тыс. знаков для ясных проектов и полный до 15 тыс. со сверкой свежего кода, 100% проверкой обещаний владельца, коротким файлом реальных случаев и обязательным слепым критиком с кодом; нарезка переносит случаи и пороги в «Готово, когда» задач, QA берёт их в ожидания, а ремонт обновляет файл случаев и затронутые задачи.
-- **Структурная проверка и сжатый справочник (MONO-1504, MONO-1505):** `scripts/validate-workflow.mjs` проверяет только структуру (манифесты, живые ссылки, `.agents/mono.config.json`, frontmatter скиллов); `HANDBOOK.md` сжат до карты-индекса; `docs-check` переведён в запуск при правке `docs/` и синхронизации вики; `read-budget` (Node и `bin/mono`) стал диагностическим отчётом размеров; `skills/orchestrator/` больше не гоняет ежеходный `pack-releases.mjs current`, автоматический `settings-check.mjs` на входе и обход `icon: null` на `resume`.
+- **Структурная проверка и сжатый справочник (MONO-1504, MONO-1505):** `scripts/validate-workflow.mjs` проверяет только структуру (манифесты, живые ссылки, `.agents/mono.config.json`, frontmatter скиллов); `HANDBOOK.md` сжат до карты-индекса; `docs-check` переведён в запуск при правке `docs/` и синхронизации вики; `read-budget` (Node и `bin/mono`) стал диагностическим отчётом размеров (полный счёт `--skill`: `delivery` 14 903 Б, `deploy` 14 957 Б, `qa` 25 962 Б без платформенного рецепта, `orchestrator` 47 409 Б, `handoff` 56 448 Б, `idea` 90 628 Б); `skills/orchestrator/` больше не гоняет ежеходный `pack-releases.mjs current`, автоматический `settings-check.mjs` на входе и обход `icon: null` на `resume`.
 - **Прямая запись в Linear (MONO-1506):** запись идеи, согласия, пакета, дизайна и Tech Spec идёт напрямую без локальных JSON-дампов MCP, `sha256` текстовых записей, `mono-idea-snapshot` и обязательного обратного чтения (отпечаток `images` для архива макетов сохранён; `qa.mjs design-snapshot` отцеплен от `idea-gate.mjs`).
 - **Тонкий `mono:qa` (MONO-1507):** рецепты разделены на индекс `references/qa-recipes.md` и платформенные файлы `references/qa-recipes/{web,mobile,macos,terminal}.md`; `qa.mjs` сохраняет `copy`, `video`, `release-scope`, `design-snapshot`, `screen-*`, `live-run`, `polish-remarks`, `close-polish`, `sleep-check`, а также `sim-seats.mjs`, `qa-screen.mjs` и `qa-sleep.mjs`.
 - **Мелкие правки (MONO-1510, MONO-1511, MONO-1513):** убраны остатки фонового запуска из `references/owner-dialog.md` и `scripts/agent-launch.mjs`, уточнена инструкция `0.112.0` в `UPGRADING.md`, а в `wiki-sync` добавлены до трёх попыток чтения из GitHub с паузами 2 и 5 секунд.
 
 ### Как откатиться
 
-Запустите установщик из копии тега `v0.112.0` (для CLI без Workbench используйте команды из начала файла с `v0.112.0`):
+Запустите установщик из копии тега `v0.112.0` (для CLI без Workbench используйте команды из начала файла с `v0.112.0`; в Codex `codex-entry.mjs install` вернёт точку входа с `1.3.3` к `1.3.2`):
 
 ```bash
 PRODUCT_STATE="$(node scripts/mono-home.mjs installer)"

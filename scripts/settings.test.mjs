@@ -684,10 +684,9 @@ test('MONO-645: CLI choose ignores legacy orchestration.transport when saving wo
 
 test('MONO-978: linearEstimates.scale defaults to tshirt, validates all 4 scales, and keeps zero/extended values unreachable', async t => {
   const {
-    ESTIMATE_SCALES, ESTIMATE_TABLES, estimateForSize, resolveEstimateScale,
+    ESTIMATE_SCALES, ESTIMATE_TABLES, TSHIRT_SIZES, estimateForSize, resolveEstimateScale,
     validateLinearEstimatesConfig,
   } = await import('./linear-estimates.mjs');
-  const { TSHIRT_SIZES } = await import('./change-size.mjs');
 
   assert.deepEqual(ESTIMATE_SCALES, ['tshirt', 'fibonacci', 'exponential', 'linear']);
   assert.deepEqual(TSHIRT_SIZES.map(s => estimateForSize(s, 'tshirt')), [1, 2, 3, 5, 8]);

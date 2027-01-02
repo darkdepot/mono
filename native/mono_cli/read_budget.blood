@@ -280,7 +280,7 @@ pub fn run_read_budget(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     }
     let explicit_root: Option<str> = .None
     let json = false; let is_default_skills = true; let include_conditional = true
-    let skills: Vec<str> = ["delivery", "implementation", "ship"]
+    let skills: Vec<str> = ["delivery"]
     let i: u64 = 0u64
     while i < args.len() {
         let arg = args[i]

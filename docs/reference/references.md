@@ -51,7 +51,7 @@ sources:
 
 ## Код и ревью
 
-Собственные справки одного скилла лежат в его папке (`skills/review/references/`, `skills/ship/references/`).
+Собственные справки одного скилла лежат в его папке (`skills/review/references/`, `skills/deploy/references/`).
 
 | Файл | Назначение |
 | --- | --- |

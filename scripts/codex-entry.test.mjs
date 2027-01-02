@@ -720,3 +720,56 @@ test('MONO-1491: installing Codex entry over previous 1.3.1 refreshes SKILL.md d
   assert.equal(descLine.includes('issue'), false, `removed skill must not remain in description: ${descLine}`);
   assert.equal(descLine.includes('idea'), true);
 });
+
+test('MONO-1508: installing Codex entry over 1.3.2 drops retired implementation/ship skills and routes aliases to delivery', t => {
+  const f = makeIsolatedCodexHome(t, 'mono-codex-1508-');
+  const entryDir = codexEntryDir(f.codexHome);
+  const resolver = codexEntryResolverPath(f.codexHome);
+  const pointer = currentPointerPath(f.home);
+  const oldSkill = [
+    '---',
+    'name: mono-entry',
+    'description: "Mono for Codex and ChatGPT: opens the active release for idea, research, discovery, design, tech-evaluation, handoff, implementation, delivery, review, ship, qa, deploy and orchestrator."',
+    '---',
+    '',
+    '# Mono Stable Entrypoint',
+    '',
+    'Source: `darkdepot/mono`. Entrypoint version: `1.3.2` (independent of bundle `VERSION`).',
+    '',
+  ].join('\n');
+  const oldResolver = '#!/usr/bin/env node\n';
+  fs.mkdirSync(entryDir, { recursive: true });
+  fs.writeFileSync(path.join(entryDir, 'SKILL.md'), oldSkill);
+  fs.writeFileSync(resolver, oldResolver);
+  const sha = text => `sha256:${createHash('sha256').update(text).digest('hex')}`;
+  atomicJson(path.join(entryDir, 'entry.json'), {
+    schema: 1,
+    name: 'mono-entry',
+    source: 'darkdepot/mono',
+    entryVersion: '1.3.2',
+    pointerPath: pointer,
+    resolverScript: resolver,
+    files: { 'SKILL.md': sha(oldSkill), 'resolve.mjs': sha(oldResolver) },
+    installedAt: '2027-01-02T00:00:00.000Z',
+  });
+
+  const updated = installCodexStableEntry({ home: f.home, codexHome: f.codexHome, processes: () => [] });
+  assert.equal(updated.outcome, 'updated');
+  assert.equal(updated.entryVersion, CODEX_ENTRY_VERSION);
+  const nextSkill = fs.readFileSync(path.join(entryDir, 'SKILL.md'), 'utf8');
+  const descLine = nextSkill.match(/^description:.*$/m)?.[0] ?? '';
+  assert.equal(/\b(implementation|ship)\b/.test(descLine), false, `retired skills must not remain in description: ${descLine}`);
+  assert.equal(descLine.includes('delivery'), true);
+
+  const unifiedPack = path.join(f.tmp, 'unified-pack');
+  fs.mkdirSync(path.join(unifiedPack, 'skills/delivery'), { recursive: true });
+  fs.writeFileSync(path.join(unifiedPack, 'VERSION'), '0.113.0\n');
+  fs.writeFileSync(path.join(unifiedPack, 'skills/delivery/SKILL.md'), '# delivery\n');
+  for (const legacy of ['implementation', 'implement', 'ship']) {
+    const out = JSON.parse(spawnSync(process.execPath, [
+      resolver, 'resolve', '--home', f.home, '--codex-home', f.codexHome, '--surface', 'cli', '--no-bind', '--skill', legacy,
+    ], { env: { ...process.env, HOME: f.home, [BOUND_PACK_ENV]: unifiedPack }, encoding: 'utf8' }).stdout);
+    assert.equal(out.code, 0, legacy);
+    assert.equal(out.skillPath, path.join(unifiedPack, 'skills/delivery/SKILL.md'), legacy);
+  }
+});
