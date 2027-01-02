@@ -1,0 +1,494 @@
+{
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "older": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "baseTip": "cccccccccccccccccccccccccccccccccccccccc",
+  "mergeBase": "dddddddddddddddddddddddddddddddddddddddd",
+  "cases": [
+    {
+      "id": "01-body-ru-bot-block-and-legacy-markers",
+      "command": "body",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD", "--issue", "MONO-324", "--deferred", "браузер, мобильный экран; живой прогон"],
+      "config": { "file": ".agents/mono.config.json", "data": { "languages": { "linear": "Russian", "repo": "English" } } },
+      "authorText": "Ship пишет описание для людей.\n\nЗадача: [MONO-324](https://linear.app/example/issue/MONO-324)\n\nПроверки: старая строка автора\n",
+      "pr": {
+        "body": "<!-- mono:ship -->\nold draft claim\n\n<!-- greptile_comment -->\n## Greptile Summary\nBot text\n<!-- /greptile_comment -->"
+      },
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "head": "$HEAD" },
+        { "__typename": "CheckRun", "name": "docs", "status": "COMPLETED", "conclusion": "SKIPPED", "head": "$HEAD" },
+        { "__typename": "CheckRun", "name": "codeql", "status": "COMPLETED", "conclusion": "NEUTRAL", "head": "$HEAD" },
+        { "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "head": "$HEAD" },
+        { "__typename": "CheckRun", "name": "greptile", "status": "IN_PROGRESS", "conclusion": null, "head": "$HEAD" },
+        { "__typename": "CheckRun", "name": "old", "status": "COMPLETED", "conclusion": "SUCCESS", "head": "$OLDER" },
+        { "__typename": "StatusContext", "context": "deploy", "state": "SUCCESS", "head": "$HEAD" }
+      ],
+      "expect": {
+        "status": 0,
+        "json": {
+          "updated": true,
+          "head": "$HEAD",
+          "checks": "Проверки: 2 из 8 прошли; пропущено: docs; нейтрально: codeql; упало: lint; идёт: greptile; перенесено: браузер / мобильный экран, живой прогон"
+        },
+        "editedBodyContains": [
+          "Ship пишет описание для людей.",
+          "<!-- greptile_comment -->\n## Greptile Summary\nBot text\n<!-- /greptile_comment -->",
+          "Проверки: 2 из 8 прошли; пропущено: docs; нейтрально: codeql; упало: lint; идёт: greptile; перенесено: браузер / мобильный экран, живой прогон"
+        ],
+        "editedBodyExcludes": ["<!-- mono:ship", "old draft claim", "старая строка автора", "· Задача: MONO-324"]
+      }
+    },
+    {
+      "id": "02-body-en-replaces-checks-and-appends-issue",
+      "command": "body",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD", "--issue", "PLANT-57", "--deferred", "live run"],
+      "config": { "file": ".agents/mono.config.json", "data": { "languages": { "linear": "English", "repo": "English" } } },
+      "authorText": "Reminders arrive once.\n\nChecks: all green\n",
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "head": "$HEAD" },
+        { "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "head": "$HEAD" }
+      ],
+      "expect": {
+        "status": 0,
+        "json": {
+          "updated": true,
+          "head": "$HEAD",
+          "checks": "Checks: 1 of 3 passed; failed: lint; deferred: live run"
+        },
+        "editedBodyEquals": "Reminders arrive once.\n\nChecks: 1 of 3 passed; failed: lint; deferred: live run · Issue: PLANT-57\n"
+      }
+    },
+    {
+      "id": "03-body-ru-locale-tag",
+      "command": "body",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD", "--issue", "PLANT-57"],
+      "config": { "file": ".agents/mono.config.json", "data": { "languages": { "linear": "ru-RU" } } },
+      "authorText": "Напоминание приходит один раз.\n\nПроверки: всё зелёное",
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "head": "$HEAD" }
+      ],
+      "expect": {
+        "status": 0,
+        "json": { "updated": true, "head": "$HEAD", "checks": "Проверки: 1 из 1 прошли" },
+        "editedBodyEquals": "Напоминание приходит один раз.\n\nПроверки: 1 из 1 прошли · Задача: PLANT-57\n"
+      }
+    },
+    {
+      "id": "04-body-unknown-language-falls-back-en",
+      "command": "body",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD", "--issue", "PLANT-57"],
+      "config": { "file": ".agents/mono.config.json", "data": { "languages": { "linear": "French" } } },
+      "authorText": "Reminder.\n\nIssue: [PLANT-57](https://linear.app/example/issue/PLANT-57)",
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "head": "$HEAD" }
+      ],
+      "expect": {
+        "status": 0,
+        "json": { "updated": true, "head": "$HEAD", "checks": "Checks: 1 of 1 passed" },
+        "editedBodyEquals": "Reminder.\n\nIssue: [PLANT-57](https://linear.app/example/issue/PLANT-57)\n\nChecks: 1 of 1 passed\n"
+      }
+    },
+    {
+      "id": "05-body-no-config-defaults-ru-old-pr",
+      "command": "body",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD", "--issue", "MONO-1"],
+      "authorText": "Краткое описание без меток.",
+      "pr": { "body": "Старое описание без скрытых меток" },
+      "checks": [],
+      "expect": {
+        "status": 0,
+        "json": { "updated": true, "head": "$HEAD", "checks": "Проверки: 0 из 0 прошли" },
+        "editedBodyEquals": "Краткое описание без меток.\n\nПроверки: 0 из 0 прошли · Задача: MONO-1\n"
+      }
+    },
+    {
+      "id": "06-body-legacy-config-filename",
+      "command": "body",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD", "--issue", "MONO-2"],
+      "config": { "file": ".agents/mono-workflow.config.json", "data": { "languages": { "linear": "English" } } },
+      "authorText": "Legacy config file works.",
+      "checks": [],
+      "expect": {
+        "status": 0,
+        "json": { "updated": true, "head": "$HEAD", "checks": "Checks: 0 of 0 passed" },
+        "editedBodyEquals": "Legacy config file works.\n\nChecks: 0 of 0 passed · Issue: MONO-2\n"
+      }
+    },
+    {
+      "id": "07-body-head-moved-refused",
+      "command": "body",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$OLDER", "--issue", "MONO-3"],
+      "authorText": "Should not edit.",
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: PR head moved: $HEAD\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "08-body-stray-unclosed-marker-dropped",
+      "command": "body",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD", "--issue", "MONO-4"],
+      "authorText": "Clean rewrite.\n\nЗадача: MONO-4",
+      "pr": { "body": "<!-- mono:ship -->\n<!-- mono:ship body head=none -->\nunclosed" },
+      "checks": [],
+      "expect": {
+        "status": 0,
+        "editedBodyEquals": "Clean rewrite.\n\nЗадача: MONO-4\n\nПроверки: 0 из 0 прошли\n"
+      }
+    },
+    {
+      "id": "09-ready-clean-draft-exit-green",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "pr": { "ref": "sasha/mono-1556-ready", "title": "MONO-1556 test" },
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate", "integration_id": 15368 }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "databaseId": 1, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions", "databaseId": 15368 } } }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "green",
+        "issue": "MONO-1556"
+      }
+    },
+    {
+      "id": "10-ready-old-pr-ordinary-comments-after-marker",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "pr": { "ref": "feature/MONO-1508", "title": "MONO-1508 test", "body": "<!-- mono:ship -->\nOld body" },
+      "issueComments": [
+        { "id": 1, "node_id": "I1", "body": "<!-- mono:ship -->\nOld publication", "user": { "login": "owner" }, "created_at": "2026-12-23T09:00:00Z" },
+        { "id": 2, "node_id": "I2", "body": "Ordinary harmless comment after marker", "user": { "login": "owner" }, "created_at": "2026-12-23T10:00:00Z" }
+      ],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "databaseId": 1, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions", "databaseId": 15368 } } }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "green",
+        "issue": "MONO-1508"
+      }
+    },
+    {
+      "id": "11-ready-head-moved-before-ready",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$OLDER"],
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: PR head moved: $HEAD\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "12-ready-head-moved-during-leave-draft",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "restPrHead": "$OLDER",
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: stays draft: expected PR head $HEAD, found $OLDER\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "13-ready-red-ci-stays-draft",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: stays draft: failed CI on head: CI check failed: validate\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "14-ready-pending-required-ci-stays-draft",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "IN_PROGRESS", "conclusion": null, "startedAt": "2026-12-23T10:00:00Z", "completedAt": null, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: stays draft: required CI checks not green on head (pending: validate)\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "15-ready-rerun-latest-green-and-greptile-pending",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "databaseId": 10, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } },
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:05:00Z", "completedAt": "2026-12-23T10:06:00Z", "databaseId": 11, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } },
+        { "__typename": "CheckRun", "name": "Greptile Review", "status": "IN_PROGRESS", "conclusion": null, "startedAt": "2026-12-23T10:05:00Z", "completedAt": null, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "greptile-apps" } } }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "green"
+      }
+    },
+    {
+      "id": "16-ready-rerun-newer-failure-stays-draft",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "databaseId": 10, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } },
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T10:05:00Z", "completedAt": "2026-12-23T10:06:00Z", "databaseId": 11, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: stays draft: failed CI on head: CI check failed: validate\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "17-ready-rerun-unfinished-beats-completed-stays-draft",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:05:00Z", "completedAt": "2026-12-23T10:06:00Z", "databaseId": 11, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } },
+        { "__typename": "CheckRun", "name": "validate", "status": "IN_PROGRESS", "conclusion": null, "startedAt": "2026-12-23T10:00:00Z", "completedAt": null, "databaseId": 10, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: stays draft: required CI checks not green on head (pending: validate)\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "18-ready-rerun-tie-databaseId-higher-failure-stays-draft",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:02:00Z", "databaseId": 501, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } },
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:02:00Z", "databaseId": 500, "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: stays draft: failed CI on head: CI check failed: validate\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "19-ready-optional-bot-and-lint-failure-does-not-block",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "mergeStateAfterReady": "UNSTABLE",
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } },
+        { "__typename": "StatusContext", "context": "Devin Review", "state": "FAILURE", "createdAt": "2026-12-23T10:01:00Z" },
+        { "__typename": "CheckRun", "name": "Greptile Security Review", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "greptile-apps" } } },
+        { "__typename": "CheckRun", "name": "optional-lint", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "green"
+      }
+    },
+    {
+      "id": "20-ready-required-greptile-failure-stays-draft",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }, { "context": "Greptile Review" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } },
+        { "__typename": "CheckRun", "name": "Greptile Review", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "greptile-apps" } } }
+      ],
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: stays draft: failed CI on head: CI check failed: Greptile Review\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "21-ready-ci-matching-greptile-name-stays-draft",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "checks": [
+        { "__typename": "CheckRun", "name": "Greptile Security Review", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 1,
+        "stdout": "ship-pr: fail: stays draft: failed CI on head: CI check failed: Greptile Security Review\n",
+        "noMutations": true
+      }
+    },
+    {
+      "id": "22-ready-missing-required-check-deferred-then-pending",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": true,
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }, { "context": "ready-only-gate" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "pending",
+        "shipReason": "checks awaiting ready_for_review: ready-only-gate",
+        "awaitingAfterReady": ["ready-only-gate"]
+      }
+    },
+    {
+      "id": "23-ready-spoofed-required-check-app-id-pending",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": false,
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate", "integration_id": 15368 }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "other-app", "databaseId": 99999 } } }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "pending",
+        "shipReason": "required check validate absent or pending (not among current CI checks on head)"
+      }
+    },
+    {
+      "id": "24-ready-inactive-ruleset-evaluate-ignored",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": false,
+      "rules": [{ "type": "required_status_checks", "ruleset_id": 19, "parameters": { "required_status_checks": [{ "context": "EvalOnly" }] } }],
+      "rulesets": { "19": { "id": 19, "enforcement": "evaluate" } },
+      "checks": [
+        { "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "green"
+      }
+    },
+    {
+      "id": "25-ready-ruleset-403-fails-closed-and-500-pending",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": false,
+      "rules": [{ "type": "required_status_checks", "ruleset_id": 19, "parameters": { "required_status_checks": [{ "context": "Verify" }] } }],
+      "rulesets": { "19": { "status": 403 } },
+      "checks": [
+        { "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "pending",
+        "shipReason": "required check Verify absent or pending (not among current CI checks on head)"
+      }
+    },
+    {
+      "id": "26-ready-closed-rules-403-no-checks-refused",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": false,
+      "rulesStatus": 403,
+      "rollupNull": true,
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "fail",
+        "shipReason": "branch rules unavailable and no checks on head: добавь проверку или влей в GitHub вручную"
+      }
+    },
+    {
+      "id": "27-ready-readable-empty-repo-passes",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": false,
+      "rules": [],
+      "rollupNull": true,
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "green"
+      }
+    },
+    {
+      "id": "28-ready-changes-requested-and-unresolved-thread",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": false,
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "reviews": [
+        { "id": 1, "state": "CHANGES_REQUESTED", "user": { "login": "reviewer" }, "submitted_at": "2026-12-23T10:02:00Z" }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "fail",
+        "shipReason": "outstanding changes requested by reviewer"
+      }
+    },
+    {
+      "id": "29-ready-merge-state-blocked-names-github-state",
+      "command": "ready",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD"],
+      "draftBeforeReady": false,
+      "mergeStateAfterReady": "BLOCKED",
+      "rules": [{ "type": "required_status_checks", "enforcement": "active", "parameters": { "required_status_checks": [{ "context": "validate" }] } }],
+      "checks": [
+        { "__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T10:00:00Z", "completedAt": "2026-12-23T10:01:00Z", "checkSuite": { "commit": { "oid": "$HEAD" }, "app": { "slug": "github-actions" } } }
+      ],
+      "expect": {
+        "status": 0,
+        "readyCalled": true,
+        "ship": "fail",
+        "shipReason": "merge state is not clean: состояние GitHub BLOCKED"
+      }
+    },
+    {
+      "id": "30-mention-greptile-modes-own-none-ondemand-unconfigured",
+      "command": "mention",
+      "args": ["--repo", "owner/repo", "--pr", "12"],
+      "baseConfig": { "orchestration": { "ship": { "greptile": { "mode": "own", "audience": "internal", "securityReview": "declined" } } } },
+      "expect": {
+        "status": 0,
+        "json": { "mentioned": true, "head": "$HEAD" },
+        "postedBodyContains": ["@greptileai review $HEAD", "Ручной вызов при молчании Greptile"]
+      }
+    },
+    {
+      "id": "31-decide-on-demand-skip-and-call",
+      "command": "decide",
+      "args": ["--repo", "owner/repo", "--pr", "12", "--head", "$HEAD", "--decision", "skip", "--reason", "Только тексты"],
+      "baseConfig": { "orchestration": { "ship": { "greptile": { "mode": "on-demand", "audience": "internal", "securityReview": "declined" } } } },
+      "expect": {
+        "status": 0,
+        "postedBodyContains": ["mono:greptile decision head=$HEAD action=skip scope=manual", "Причина: Только тексты"]
+      }
+    }
+  ]
+}

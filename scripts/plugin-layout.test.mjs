@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { packLayout, identity } from './runtime.mjs';
-import { checkPlugin } from './validate-plugin.mjs';
+import { envWithoutPackRoot, resolveNativeBin } from './mono-parity.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
@@ -65,7 +65,14 @@ test('incompatible-update quiescence requires idle control', () => {
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('plugin checks reject version drift, a root manifest and any missing skill file', () => {
+const nativeEnv = resolveNativeBin({ label: 'plugin-layout' });
+const checkPlugin = (root) => {
+  const res = spawnSync(nativeEnv.bin, ['validate-plugin', '--root', root], { env: envWithoutPackRoot(), encoding: 'utf8' });
+  return res.status === 0 ? [] : res.stderr.trim().split('\n').filter(Boolean);
+};
+
+test('plugin checks reject version drift, a root manifest and any missing skill file', (t) => {
+  if (!nativeEnv.bin) { t.skip(nativeEnv.skipReason); return; }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-plugin-checks-'));
   const write = (file, value) => { fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); fs.writeFileSync(path.join(root, file), value); };
   try {
@@ -97,7 +104,8 @@ test('plugin checks reject version drift, a root manifest and any missing skill 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('plugin paths distinguish skill references from explicit pack-root references', () => {
+test('plugin paths distinguish skill references from explicit pack-root references', (t) => {
+  if (!nativeEnv.bin) { t.skip(nativeEnv.skipReason); return; }
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-plugin-local-paths-'));
   const write = (file, content) => {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
