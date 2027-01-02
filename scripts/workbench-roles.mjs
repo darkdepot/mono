@@ -29,7 +29,6 @@ export const PLUGIN_ROLES = Object.freeze({
   ...Object.fromEntries(Object.entries(PLUGIN_WORKBENCH_ROLES).map(([id, role]) => ['mono:' + id, { id, role, file: `agents/${id}.md` }])),
   ...Object.fromEntries(Object.entries(PLUGIN_SCOUT_KINDS).map(([name, kind]) => [name, { id: kind + '-scout', role: 'scout', kind, file: `agents/${kind}-scout.md` }])),
 });
-export const isPluginRole = name => typeof name === 'string' && Object.hasOwn(PLUGIN_ROLES, name);
 
 const routeRoles = ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff', 'scout', 'qa'];
 

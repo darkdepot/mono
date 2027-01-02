@@ -17,7 +17,7 @@ node <корень>/scripts/agent-launch.mjs route --role <scout|idea-helper> --
 | --- | --- |
 | `web-scout` (`--kind web`) на любом хосте | Карантинный процесс `agent-launch.mjs scout` командой ниже (нативный `Agent` не используется) |
 | Чат в Claude (`claude-code`), `engine: "claude"`, короткое имя модели (`opus`, `sonnet`, `haiku`, `fable`) | Вызов `Agent` с плагинной ролью `mono:code-scout` / `mono:linear-scout` (для `idea-helper` — обычный помощник хоста с `model` и `effort`). Для `mono:code-scout` и `mono:linear-scout` передавай `model` и `effort`, только если они отличаются от шапки `agents/*-scout.md` (`model: sonnet`, `effort: medium`) |
-| Чат в Codex (`codex`), `engine: "codex"` | Встроенный субагент с `fork_turns: "none"`, параметрами `model` и `effort` из `session` (если `model` там нет, не передавай её) и телом `agents/<вид>-scout.md` без шапки |
+| Чат в Codex (`codex`), `engine: "codex"` | Встроенный субагент с `fork_turns: "none"` и параметрами `model` и `effort` из `session` (если `model` там нет, не передавай её); для `scout` передай тело `agents/<вид>-scout.md` без шапки, для `idea-helper` — задание напрямую без файла из `agents/` |
 | Другой движок, точная версия модели Claude или чат в Antigravity | Один процесс с одним ответом командой `agent-launch.mjs scout` ниже |
 
 ```sh

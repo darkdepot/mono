@@ -201,7 +201,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const initialEnv = JSON.stringify(env);
   const initialCwdStat = fs.lstatSync(cwd, { bigint: true });
   const qaScript = path.join(pack, 'scripts/orchestrator/qa.mjs');
-  let realWbRan = false, realQaRan = false, realHookRan = false;
+  let realWbRan = false, realQaRan = false;
   const sameCwd = () => {
     const cur = fs.lstatSync(cwd, { throwIfNoEntry: false, bigint: true });
     return Boolean(cur && cur.dev === initialCwdStat.dev && cur.ino === initialCwdStat.ino);
@@ -231,7 +231,6 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const target = create ? { create: true } : { projectId: project, project: record.id,
     ...(id === 'qa' && mode === 'work' ? { issue: task.id, issueId: issue } : {}) };
   const order = { target, read: 'read' };
-  const before = ['--session', session, '--target', JSON.stringify(target), '--read', order.read];
   const role = roles[id];
   const tools = () => allLinearMcp;
   const parentTools = [...new Set([linear + 'RetrieveEntities', ...tools()])];
@@ -256,38 +255,8 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     write(base(agent) + '.jsonl', logs(child, agent));
   };
   sync();
-  const hookRun = (part, overrides = {}, name = role, agentId = agent) => {
-    assert.ok(name.name.startsWith('mono-' + product + '-wb-') || name.name.startsWith('mono:'));
-    // Synchronous PreToolUse admission hooks were removed (MONO-1082 / MONO-1121).
-    void part; void overrides; void agentId;
-    return { status: 0, stdout: '', stderr: '' };
-  };
-  const launch = () => run([wb, 'before', ...before, '--role', id]);
-  const finish = () => {
-    parent.push(answer(call.id, { agentId: agent }));
-    meta.finished = true;
-    child.push(use('done', 'SubagentHandback', { summary: 'ok' }), answer('done', { delivered: true }));
-    sync();
-  };
-  const after = (entry = role, agentId = agent, call = 'launch') => run([wb, 'after', ...before,
-    '--agent', agentId, '--name', entry.name, '--call', call]);
-  const stats = { writes: 0 };
-  function action(part, result, expected) {
-    child.push(part);
-    sync();
-    const executed = hookRun(part);
-    if (expected) {
-      refused(executed, expected);
-      child.pop();
-    } else {
-      ok(executed);
-      if (/__(Create|Update|Post|Edit|Prepare|Delete)/.test(part.name)) stats.writes++;
-      if (result) child.push(part.name === 'ToolSearch' ? schemaResult(part.id, part.input.query.slice(7)) : answer(part.id, result));
-    }
-    sync();
-  }
-  return { cwd, root, shared, binding, file, sessionFile, registration, definition, roles, role, started, run, restart: () => runner?.call({ kind: 'close' }, 5_000), parent, child, main, meta, sync, call, logs,
-    agent, base, before, launch, after, finish, hookRun, action, stats, installed, ready, pointer, env };
+  return { cwd, root, shared, binding, file, sessionFile, registration, definition, roles, role, started, run, restart: () => runner?.call({ kind: 'close' }, 5_000),
+    installed, ready, pointer, env };
 }
 
 test('any profile name: claude-third with agents linked to ~/.claude passes host, product and workbench-install', t => {
@@ -1160,4 +1129,23 @@ test('MONO-1403: renamed linearTeam updates product output and passes QA and che
     ok(command('qa', 'live-run', '--root', f.root, '--issue', key, '--head', head, '--outcome', 'passed',
       '--report', `https://linear.app/test-space/issue/${key}#comment-ok`));
   }
+
+  // Direct live-run --replace accepts canonical Linear URLs in the same workspace and refuses
+  // another issue key, another Linear workspace with the same issue key, or non-canonical hrefs.
+  ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck',
+    '--report', 'https://linear.app/test-space/issue/REN-1#comment-new'));
+  ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck-slug',
+    '--report', 'https://linear.app/test-space/issue/REN-1/slug#comment-new'));
+  for (const [badUrl, pattern] of [
+    ['https://linear.app/test-space/issue/REN-2#comment-new', /comment for this task/],
+    ['https://linear.app/other/issue/REN-1#comment-new', /same Linear workspace/],
+    ['https://linear.app/test-space/issue/REN-1/../REN-2', /comment for this task/],
+    ['https://linear.app/test-space/issue/REN-1/..#comment-new', /comment for this task/],
+  ]) {
+    const res = command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl);
+    assert.equal(res.status, 1, badUrl);
+    assert.match(res.stderr, pattern, badUrl);
+  }
+  const savedLiveRun = JSON.parse(fs.readFileSync(path.join(f.root, 'qa/REN-1/live-run', `${head}.json`), 'utf8'));
+  assert.equal(savedLiveRun.report, 'https://linear.app/test-space/issue/REN-1/slug#comment-new');
 });
