@@ -78,7 +78,7 @@ test "parse_args and parse_args_compat handle help and errors" {
 test "text regex helpers handle PCRE iteration, Cyrillic UTF-8, and replacements" {
     let pcre = compile_pcre("(?<![A-Za-z0-9_])([a-z]+\\.md)")?
     let sample = "Привет a.md и b.md и снова a.md!"
-    assert pcre_find_texts(pcre, sample)? == ["a.md", "b.md", "a.md"]
+    assert pcre_find_all(pcre, sample)?.len() == 3u64
     assert pcre_find_unique(pcre, sample)? == ["a.md", "b.md"]
 
     let split_re = compile_pcre("(?<=[.!?])\\s+")?

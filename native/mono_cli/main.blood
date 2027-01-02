@@ -1,17 +1,15 @@
 namespace mono_cli
 
 priv fn read_version_file(path: str) -> Option<str> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return .None,
-        std.Malformed { .. } => return .None,
-    }
+    let raw = mono_kit.read_text_opt(path) catch { mono_kit.CmdError { .. } => return .None }
+    let .Some(text) = raw else { return .None }
     let trimmed = text.trim()
     if trimmed.is_empty() { .None } else { .Some(move trimmed) }
 }
 
 priv fn looks_like_semver(text: str) -> bool {
-    let re = regex.Matcher.compile("^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$", regex.CompileOptions {}) catch {
-        regex.Refused { .. } => return false,
+    let re = mono_kit.compile_re("^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$") catch {
+        mono_kit.CmdError { .. } => return false,
     }
     regex.is_match(re, text)
 }
@@ -74,21 +72,11 @@ priv fn cmd_docs_check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails
     if code != 0u8 { fail mono_kit.err_code(code, "") }
 }
 
-priv fn cmd_read_budget(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
-    let code = run_read_budget(args)
-    if code != 0u8 { fail mono_kit.err_code(code, "") }
-}
-
-priv fn cmd_validate_plugin(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
-    let code = run_validate_plugin(args)
-    if code != 0u8 { fail mono_kit.err_code(code, "") }
-}
-
 priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
     let d = mono_kit.Dispatcher.new(args)
     d.cmd("docs-check", "Check docs/ against the repository", cmd_docs_check)?
-    d.cmd("read-budget", "Measure skill read budget", cmd_read_budget)?
-    d.cmd("validate-plugin", "Verify plugin manifests and skill paths", cmd_validate_plugin)?
+    d.cmd("read-budget", "Measure skill read budget", run_read_budget)?
+    d.cmd("validate-plugin", "Verify plugin manifests and skill paths", run_validate_plugin)?
     d.finish(resolve_version())?
 }
 

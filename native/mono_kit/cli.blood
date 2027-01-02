@@ -36,7 +36,7 @@ priv fn pad_right(label: str, width: u64) -> str {
     out.finish()
 }
 
-pub fn format_root_help(entries: Vec<(str, str)>) -> str {
+priv fn format_root_help(entries: Vec<(str, str)>) -> str {
     let col: u64 = 15u64
     for i in 0u64..entries.len() {
         if entries[i].0.len() > col {
