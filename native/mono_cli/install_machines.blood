@@ -1,0 +1,671 @@
+namespace mono_cli
+
+pub const LOCAL_ONLY_ENV: str = "MONO_UPDATE_THIS_MACHINE_ONLY"
+pub const REMOTE_SSH_TIMEOUT_MS: u64 = 900_000u64
+priv const MACHINES_FILE_NAME: str = "machines.json"
+priv const INSTALL_SSH_GROUPS_FILE: str = ".install-ssh-groups.json"
+priv const REMOTE_CONNECT_TIMEOUT_S: str = "30"
+priv const REMOTE_LOGIN_SHELL_CMD: str = "exec \"$$SHELL\" -lc 'exec /bin/sh -s'"
+
+@derive(std.Eq, std.Show)
+pub struct MachineSpec {
+    pub ssh: str,
+    pub args: Vec<str>,
+    pub path: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RemoteMachinesResult {
+    pub machines: Vec<str>,
+    pub summaries: Vec<str>,
+    pub exit_code: u8,
+    pub missing_release: bool = false,
+}
+
+priv struct RemoteJob {
+    name: str,
+    ssh_bin: str,
+    ssh_args: Vec<str>,
+    env: Vec<str>,
+    script: Vec<u8>,
+    timeout_ns: u64,
+    is_install: bool,
+}
+
+pub fn shell_quote(value: str) -> str {
+    let escaped = value.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn legacy_skip_step(arg: str) -> u64 {
+    for flag in ["--root", "--config", "--watcher-config"] {
+        if arg == flag { return 2u64 }
+        if arg.starts_with("$flag=") { return 1u64 }
+    }
+    0u64
+}
+
+pub fn filter_machine_args(raw_args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let step = legacy_skip_step(raw_args[i])
+        if step > 0u64 {
+            i = std.num.min(i + step, raw_args.len())
+            continue
+        }
+        out.push(raw_args[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn is_local_only_env() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(LOCAL_ONLY_ENV) {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+}
+
+pub fn read_machines_file(mono_home: str) -> Vec<MachineSpec> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if is_local_only_env() { return [] }
+    let file = std.path.join_in(.Posix, mono_home, MACHINES_FILE_NAME)
+    if mono_kit.lstat_opt(file).is_none() { return [] }
+    let val = mono_kit.read_json(file)?
+    let bad_msg = "$file: нужен список вида [{\"ssh\": \"имя хоста\", \"args\": [], \"path\": \"\"}]"
+    let items = match move val {
+        std.json.Value.List { items } => items,
+        _ => fail mono_kit.err(bad_msg),
+    }
+    let out: Vec<MachineSpec> = []
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if !item.is_object() { fail mono_kit.err(bad_msg) }
+        let .Some(ssh_raw) = mono_kit.json_str(item, "ssh") else { fail mono_kit.err(bad_msg) }
+        if ssh_raw.trim().is_empty() { fail mono_kit.err(bad_msg) }
+        let args: Vec<str> = []
+        if item.get_view("args") is .Some(av) {
+            match av.clone() {
+                std.json.Value.Null => (),
+                std.json.Value.List { items: aitems } => {
+                    for j in 0u64..aitems.len() {
+                        let .Some(s) = aitems[j].as_str() else { fail mono_kit.err(bad_msg) }
+                        args.push(move s)
+                    }
+                },
+                _ => fail mono_kit.err(bad_msg),
+            }
+        }
+        let path_val = match item.get_view("path") {
+            .None => "",
+            .Some(pv) => match pv.to_owned() {
+                std.json.Value.Null => "",
+                std.json.Value.Str { value } => value.clone(),
+                _ => fail mono_kit.err(bad_msg),
+            },
+        }
+        out.push(MachineSpec { ssh: ssh_raw, args, path: path_val })
+    }
+    out
+}
+
+priv fn has_nul_byte(text: str) -> bool {
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn try_read_launcher(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !mono_kit.is_file_follow(path) { return .None }
+    let text = mono_kit.read_text(path) catch { mono_kit.CmdError { .. } => return .None }
+    if text.is_empty() || has_nul_byte(text) { return .None }
+    .Some(move text)
+}
+
+priv fn locate_bin_mono(ctx: PlaceContext) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let from_pack = std.path.join_in(.Posix, std.path.join_in(.Posix, ctx.pack_root, "bin"), "mono")
+    if try_read_launcher(from_pack) is .Some(t) { return t }
+    if ctx.prev_pack_root is .Some(prev) {
+        let from_prev = std.path.join_in(.Posix, std.path.join_in(.Posix, prev, "bin"), "mono")
+        if try_read_launcher(from_prev) is .Some(t) { return t }
+    }
+    if std.os.argv0_bytes() is .Some(raw) {
+        if (try raw.to_str()) is .Ok(argv0) {
+            if argv0.contains("/") {
+                let resolved = std.sys.Fs.resolve(argv0) catch {
+                    std.sys.IoError { .. } => std.path.normalize_in(.Posix, argv0),
+                }
+                if (try std.path.parent_in(.Posix, resolved)) is .Ok(d1) {
+                    if try_read_launcher(std.path.join_in(.Posix, d1, "mono")) is .Some(t) { return t }
+                    if (try std.path.parent_in(.Posix, d1)) is .Ok(d2) {
+                        if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, d2, "bin"), "mono")) is .Some(t) { return t }
+                    }
+                }
+            }
+        }
+    }
+    if mono_kit.find_repo_root(.None) is .Some(repo) {
+        if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, repo, "bin"), "mono")) is .Some(t) { return t }
+    }
+    fail mono_kit.err("не найден файл bin/mono для отправки на другой компьютер")
+}
+
+pub fn build_remote_script(
+    machine: MachineSpec,
+    launcher_src: str,
+    ctx: PlaceContext,
+    is_install: bool,
+    launcher_ver: str,
+    nonce: str,
+) -> str {
+    let delim = "MONO_LAUNCHER_$nonce"
+    while launcher_src.contains(delim) { delim = "${delim}_X" }
+    let b = std.text.Builder.new()
+    b.push_str("set -eu\n")
+    b.push_str("unset MONO_BIN MONO_INSTALL_DELEGATED MONO_INSTALL_AGY_PROMPT || :\n")
+    b.push_str("export $LOCAL_ONLY_ENV=1\n")
+    b.push_str("export MONO_RELEASE_ONLY=1\n")
+    b.push_str("export MONO_VERSION=${shell_quote(launcher_ver)}\n")
+    if ctx.base_url is .Some(u) {
+        b.push_str("export MONO_RELEASE_BASE_URL=${shell_quote(u)}\n")
+    }
+    if !machine.path.is_empty() {
+        b.push_str("export PATH=${shell_quote(machine.path)}:\"$$PATH\"\n")
+    }
+    b.push_str("tmp=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/mono-remote.XXXXXX\")\"\n")
+    b.push_str("trap 'rm -rf -- \"$$tmp\"' EXIT\n")
+    b.push_str("mkdir -p \"$$tmp/bin\"\n")
+    b.push_str("cat <<'$delim' > \"$$tmp/bin/mono\"\n")
+    b.push_str(launcher_src)
+    if !launcher_src.ends_with("\n") { b.push_str("\n") }
+    b.push_str("$delim\n")
+    b.push_str("chmod 0700 \"$$tmp/bin/mono\"\n")
+    b.push_str("rc=0\n")
+    b.push_str("\"$$tmp/bin/mono\" ")
+    if is_install {
+        b.push_str("install --version ${shell_quote(ctx.version)}")
+        if ctx.remote_include_agy { b.push_str(" --antigravity") }
+        if ctx.skip_agy { b.push_str(" --no-antigravity") }
+        if ctx.base_url is .Some(u) { b.push_str(" --base-url ${shell_quote(u)}") }
+    } else {
+        b.push_str("rollback --commit ${shell_quote(ctx.commit)}")
+        if ctx.skip_agy { b.push_str(" --no-antigravity") }
+    }
+    for arg in filter_machine_args(machine.args) {
+        b.push_str(" ${shell_quote(arg)}")
+    }
+    b.push_str(" || rc=$$?\n")
+    b.push_str("rm -rf -- \"$$tmp\"\n")
+    b.push_str("trap - EXIT\n")
+    b.push_str("exit \"$$rc\"\n")
+    b.finish()
+}
+
+priv struct MachineReportRow {
+    name: str,
+    outcome: str,
+    version: str,
+    places_json: str,
+    reason: str,
+    ok: bool,
+}
+
+priv fn encode_machine_json(row: MachineReportRow) -> str needs { std.sys.Fs, std.sys.Env } {
+    let safe_reason = mono_kit.redact_error(row.reason)
+    "{\"name\":${std.json.encode(row.name)},\"outcome\":${std.json.encode(row.outcome)},\"version\":${std.json.encode(row.version)},\"places\":${row.places_json},\"reason\":${std.json.encode(safe_reason)}}"
+}
+
+priv fn format_machine_summary(row: MachineReportRow) -> str needs { std.sys.Fs, std.sys.Env } {
+    let label = if row.name.is_empty() { "machines.json" } else { row.name.clone() }
+    let ver_part = if row.version.is_empty() { "" } else { " ${row.version}" }
+    let reason_part = if row.reason.is_empty() { "" } else { " — ${mono_kit.redact_error(row.reason)}" }
+    "$label: ${row.outcome}$ver_part$reason_part"
+}
+
+priv fn failed_remote(name: str, reason: str) -> MachineReportRow {
+    MachineReportRow { name: name.clone(), outcome: "stopped", version: "", places_json: "[]", reason: reason.clone(), ok: false }
+}
+
+priv fn last_non_empty_line(text: str) -> str {
+    let lines = text.split("\n")
+    let i = lines.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let t = lines[i].trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn tail_stderr_lines(stderr: str) -> str {
+    let non_empty: Vec<str> = []
+    for raw in stderr.split("\n") {
+        let t = raw.trim()
+        if !t.is_empty() { non_empty.push(move t) }
+    }
+    if non_empty.is_empty() { return "" }
+    let start = if non_empty.len() > 3u64 { non_empty.len() - 3u64 } else { 0u64 }
+    let tail: Vec<str> = []
+    for i in start..non_empty.len() { tail.push(non_empty[i].clone()) }
+    std.text.join(tail, " ")
+}
+
+priv fn describe_exit(status: std.sys.Exit) -> str {
+    match status {
+        std.sys.Exit.Code { code } => "код $code",
+        std.sys.Exit.Signal { number } => "сигнал $number",
+        std.sys.Exit.Unknown => "неизвестный код",
+    }
+}
+
+priv linear struct ActiveRemote {
+    idx: u64,
+    name: str,
+    is_install: bool,
+    child: std.sys.IoChild,
+    script: Vec<u8>,
+    stdin_pos: u64,
+    stdin_closed: bool,
+    stdout_buf: std.bytes.Bytes,
+    stderr_buf: std.bytes.Bytes,
+    stdout_eof: bool,
+    stderr_eof: bool,
+}
+
+priv fn decode_buf_lossy(buf: std.bytes.Bytes) -> str {
+    let raw: Vec<u8> = []
+    for i in 0u64..buf.len() { raw.push(buf.byte(i)) }
+    std.Vec.into_str_lossy(move raw)
+}
+
+priv fn parse_remote_output(
+    name: str,
+    is_install: bool,
+    status: std.sys.Exit,
+    stdout: str,
+    stderr: str,
+) -> MachineReportRow {
+    let exited_ok = status == std.sys.Exit.Code { code: 0u8 }
+    let expected_outcome = if is_install { "installed" } else { "rolled-back" }
+    let last_line = last_non_empty_line(stdout)
+    if !last_line.is_empty() {
+        if (try mono_kit.parse_json(last_line)) is .Ok(val) {
+            if val.is_object() {
+                if mono_kit.json_str(val, "outcome") is .Some(outcome) {
+                    if !outcome.is_empty() {
+                        let version = mono_kit.json_str(val, "version") ?? ""
+                        let places_json = match val.get_view("places") {
+                            .Some(pv) => match pv.clone() {
+                                std.json.Value.List { .. } => std.json.encode(pv.clone()),
+                                _ => "[]",
+                            },
+                            .None => "[]",
+                        }
+                        let reason = mono_kit.json_str(val, "reason") ?? ""
+                        let ok = exited_ok && outcome == expected_outcome
+                        if !ok && reason.is_empty() {
+                            let st = tail_stderr_lines(stderr)
+                            reason = if !st.is_empty() { st } else { "ssh завершился (${describe_exit(status)})" }
+                        }
+                        return MachineReportRow { name: name.clone(), outcome, version, places_json, reason, ok }
+                    }
+                }
+            }
+        }
+    }
+    let st = tail_stderr_lines(stderr)
+    let reason = if !st.is_empty() { st } else { "ssh завершился без ответа (${describe_exit(status)})" }
+    failed_remote(name, reason)
+}
+
+priv struct ConcurrentRunResult {
+    rows: Vec<MachineReportRow>,
+    signal_exit: Option<u8>,
+}
+
+priv const INTERRUPTED_REMOTE_REASON: str = "отменено здесь; там установка могла начаться и закончится сама, повторите команду, чтобы свести версии"
+
+priv fn abort_all_active(
+    move active: Vec<ActiveRemote>,
+    mut results: Vec<Option<MachineReportRow>>,
+    reason: str,
+    from_signal: bool = false,
+) needs { std.sys.Process } {
+    std.Vec.drain_with(move active, |move item| {
+        let ActiveRemote { idx, name, child, stdin_pos, stdin_closed, .. } = move item
+        child.abort()
+        if from_signal && (stdin_pos > 0u64 || stdin_closed) {
+            results[idx] = .Some(MachineReportRow {
+                name: name.clone(),
+                outcome: "interrupted",
+                version: "",
+                places_json: "[]",
+                reason: INTERRUPTED_REMOTE_REASON,
+                ok: false,
+            })
+        } else {
+            results[idx] = .Some(failed_remote(name, reason))
+        }
+    })
+}
+
+priv struct SshGroupEntry {
+    pid: u64,
+    proc_start: str,
+}
+
+priv fn matches_ssh_group_owner(val: std.json.Value, owner_pid: u64, owner_start: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if owner_pid == 0u64 || owner_start.is_empty() { return false }
+    let same_boot = match (mono_kit.json_str(val, "bootUuid"), mono_kit.current_boot_uuid()) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => true,
+    }
+    same_boot
+        && mono_kit.json_u64(val, "ownerPid") == .Some(owner_pid)
+        && mono_kit.json_str(val, "ownerStart") == .Some(owner_start.clone())
+}
+
+priv fn write_tracked_ssh_groups(
+    releases_root: str,
+    owner_pid: u64,
+    owner_start: str,
+    entries: Vec<SshGroupEntry>,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if releases_root.is_empty() || owner_pid == 0u64 || owner_start.is_empty() { return false }
+    let file = std.path.join_in(.Posix, releases_root, INSTALL_SSH_GROUPS_FILE)
+    let bu = match mono_kit.current_boot_uuid() { .Some(u) => std.json.encode(u), .None => "null" }
+    let out = std.text.Builder.new()
+    out.push_str("{\"bootUuid\":$bu,\"ownerPid\":$owner_pid,\"ownerStart\":${std.json.encode(owner_start)},\"groups\":[")
+    for i in 0u64..entries.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"pid\":${entries[i].pid},\"procStart\":${std.json.encode(entries[i].proc_start)}}")
+    }
+    out.push_str("]}\n")
+    (try mono_kit.write_atomic_text(file, out.finish(), mono_kit.MODE_FILE_PRIVATE, false)).is_ok()
+}
+
+priv fn remove_tracked_ssh_groups_if_owner(releases_root: str, owner_pid: u64, owner_start: str) needs { std.sys.Fs, std.sys.Process } {
+    if releases_root.is_empty() || owner_pid == 0u64 || owner_start.is_empty() { return }
+    let file = std.path.join_in(.Posix, releases_root, INSTALL_SSH_GROUPS_FILE)
+    let .Some(val) = read_regular_json_opt(file) else { return }
+    if matches_ssh_group_owner(val, owner_pid, owner_start) {
+        if (try mono_kit.remove_file_if_exists(file)) is .Err(_) { () }
+    }
+}
+
+pub fn kill_tracked_ssh_groups(
+    releases_root: str,
+    owner_pid: u64,
+    owner_start: Option<str>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if releases_root.is_empty() || owner_pid == 0u64 { return }
+    let .Some(exp_start) = owner_start else { return }
+    if exp_start.is_empty() { return }
+    let file = std.path.join_in(.Posix, releases_root, INSTALL_SSH_GROUPS_FILE)
+    let .Some(val) = read_regular_json_opt(file) else { return }
+    if !matches_ssh_group_owner(val, owner_pid, exp_start) { return }
+    if val.get_view("groups") is .Some(gv) {
+        if gv.to_owned() is std.json.Value.List { items } {
+            for i in 0u64..items.len() {
+                let row = items[i]
+                let pid = mono_kit.json_u64(row, "pid") ?? 0u64
+                let rec_start = mono_kit.json_str(row, "procStart") ?? ""
+                if pid > 0u64 && !rec_start.is_empty() && is_pid_alive(pid) {
+                    if probe_pid_lstart(pid) == .Some(rec_start) {
+                        if (try mono_kit.run_cmd("/bin/sh", ["-c", "kill -9 -\"$$1\" \"$$1\" 2>/dev/null || :", "_", "$pid"], mono_kit.RunOptions { timeout_ms: 5_000u64 })) is .Err(_) { () }
+                    }
+                }
+            }
+        }
+    }
+    if (try mono_kit.remove_file_if_exists(file)) is .Err(_) { () }
+}
+
+priv fn check_remote_signal(watcher_opt: view Option<std.sys.SignalWatcher>) -> Option<i32> needs { std.sys.Signals } {
+    if watcher_opt is .Some(w) {
+        if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(sig)) {
+            return .Some(sig.number())
+        }
+    }
+    .None
+}
+
+priv fn run_remote_jobs_concurrent(
+    jobs: Vec<RemoteJob>,
+    timeout_ms: u64,
+    releases_root: str,
+) -> ConcurrentRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let total = jobs.len()
+    let results: Vec<Option<MachineReportRow>> = []
+    for _ in 0u64..total { results.push(.None) }
+    let watcher_opt: Option<std.sys.SignalWatcher> = (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])).ok()
+    defer {
+        match move watcher_opt {
+            .Some(w) => if (try std.sys.Signals.close(move w)) is .Err(_) { () },
+            .None => (),
+        }
+    }
+    let self_pid = std.sys.Process.pid().to_u64()
+    let self_start = if releases_root.is_empty() { "" } else { probe_pid_lstart(self_pid) ?? "" }
+    let wrote_track = false
+    defer { if wrote_track { remove_tracked_ssh_groups_if_owner(releases_root, self_pid, self_start) } }
+
+    let active: Vec<ActiveRemote> = []
+    let tracked_groups: Vec<SshGroupEntry> = []
+    let signal_exit: Option<u8> = .None
+    for idx in 0u64..total {
+        if check_remote_signal(watcher_opt) is .Some(sig_num) {
+            signal_exit = .Some(128u8 + sig_num.to_u8())
+            abort_all_active(move active, mut results, "прервано сигналом $sig_num", true)
+            active = []
+            break
+        }
+        let job = jobs[idx]
+        let cmd = std.sys.command(job.ssh_bin)
+        for a in job.ssh_args { std.sys.arg(mut cmd, a) }
+        cmd.env = .Some(job.env.clone())
+        std.sys.timeout(mut cmd, job.timeout_ns)
+        match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })) {
+            .Ok(child) => {
+                let cpid = child.pid().to_u64()
+                if cpid > 0u64 {
+                    if probe_pid_lstart(cpid) is .Some(lstart) {
+                        tracked_groups.push(SshGroupEntry { pid: cpid, proc_start: lstart })
+                        if write_tracked_ssh_groups(releases_root, self_pid, self_start, tracked_groups) {
+                            wrote_track = true
+                        }
+                    }
+                }
+                active.push(ActiveRemote {
+                    idx,
+                    name: job.name.clone(),
+                    is_install: job.is_install,
+                    child: move child,
+                    script: job.script.clone(),
+                    stdin_pos: 0u64,
+                    stdin_closed: false,
+                    stdout_buf: std.bytes.Bytes.new(),
+                    stderr_buf: std.bytes.Bytes.new(),
+                    stdout_eof: false,
+                    stderr_eof: false,
+                })
+            },
+            .Err(e) => results[idx] = .Some(failed_remote(job.name, "не удалось запустить ssh: ${e.kind.message()}")),
+        }
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while !active.is_empty() {
+        if check_remote_signal(watcher_opt) is .Some(sig_num) {
+            signal_exit = .Some(128u8 + sig_num.to_u8())
+            abort_all_active(move active, mut results, "прервано сигналом $sig_num", true)
+            active = []
+            break
+        }
+        let made_progress = false
+        let next_active: Vec<ActiveRemote> = []
+        let now = std.sys.Clock.now()
+        std.Vec.drain_with(move active, |move item| {
+            let ActiveRemote { idx, name, is_install, child, script, stdin_pos, stdin_closed, stdout_buf, stderr_buf, stdout_eof, stderr_eof } = move item
+            if now >= deadline_ns {
+                child.abort()
+                results[idx] = .Some(failed_remote(name, "превышено время ожидания ssh"))
+                made_progress = true
+                return
+            }
+            if !stdin_closed {
+                if stdin_pos < script.len() {
+                    match (try child.write_some(script[stdin_pos..script.len()])) {
+                        .Ok(n) => {
+                            stdin_pos = stdin_pos + n
+                            if n > 0u64 { made_progress = true }
+                            if stdin_pos >= script.len() { child.close_stdin(); stdin_closed = true }
+                        },
+                        .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => (),
+                        .Err(std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, .. }) => {
+                            child.close_stdin()
+                            stdin_closed = true
+                            made_progress = true
+                        },
+                        .Err(e) => {
+                            child.abort()
+                            results[idx] = .Some(failed_remote(name, "ошибка передачи команды по ssh: ${e.kind.message()}"))
+                            made_progress = true
+                            return
+                        },
+                    }
+                } else {
+                    child.close_stdin()
+                    stdin_closed = true
+                }
+            }
+            if !stdout_eof {
+                match (try child.read_stdout_within(mut stdout_buf, 0u64)) {
+                    .Ok(0u64) => { stdout_eof = true; made_progress = true },
+                    .Ok(_) => made_progress = true,
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (),
+                    .Err(_) => stdout_eof = true,
+                }
+            }
+            if !stderr_eof {
+                match (try child.read_stderr_within(mut stderr_buf, 0u64)) {
+                    .Ok(0u64) => { stderr_eof = true; made_progress = true },
+                    .Ok(_) => made_progress = true,
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (),
+                    .Err(_) => stderr_eof = true,
+                }
+            }
+            let exited = match (try child.try_wait()) {
+                .Ok(.Some(_)) => true,
+                _ => false,
+            }
+            if exited {
+                let row = match (try child.close()) {
+                    .Ok(out) => {
+                        let full_out = "${decode_buf_lossy(stdout_buf)}${out.stdout}"
+                        let full_err = "${decode_buf_lossy(stderr_buf)}${out.stderr}"
+                        parse_remote_output(name, is_install, out.status, full_out, full_err)
+                    },
+                    .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => failed_remote(name, "превышено время ожидания ssh"),
+                    .Err(e) => failed_remote(name, "ошибка ssh: ${e.kind.message()}"),
+                }
+                results[idx] = .Some(move row)
+                made_progress = true
+                return
+            }
+            next_active.push(ActiveRemote {
+                idx, name, is_install, child: move child, script, stdin_pos, stdin_closed, stdout_buf, stderr_buf, stdout_eof, stderr_eof,
+            })
+        })
+        active = move next_active
+        if !active.is_empty() && !made_progress {
+            std.time.sleep(std.time.millis(15i64))
+        }
+    }
+    abort_all_active(move active, mut results, "внутренняя ошибка ожидания ssh")
+    let out_rows: Vec<MachineReportRow> = []
+    let fallback_reason = match signal_exit {
+        .Some(code) => "прервано сигналом ${code - 128u8}",
+        .None => "внутренняя ошибка ожидания ssh",
+    }
+    for idx in 0u64..total {
+        match results[idx] {
+            .Some(r) => out_rows.push(r.clone()),
+            .None => out_rows.push(failed_remote(jobs[idx].name, fallback_reason)),
+        }
+    }
+    ConcurrentRunResult { rows: out_rows, signal_exit }
+}
+
+priv fn is_missing_release_reason(reason: str) -> bool {
+    reason.contains("каталог выпуска отсутствует")
+        || reason.contains("не найдена на диске")
+        || reason.contains("current.json отсутствует")
+        || reason.contains("нет предыдущей версии")
+}
+
+priv fn fail_all_machines(specs: Vec<MachineSpec>, reason: str) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env } {
+    let (entries, sums): (Vec<str>, Vec<str>) = ([], [])
+    for m in specs {
+        let row = failed_remote(m.ssh, reason)
+        entries.push(encode_machine_json(row))
+        sums.push(format_machine_summary(row))
+    }
+    RemoteMachinesResult { machines: entries, summaries: sums, exit_code: 1u8 }
+}
+
+pub fn run_remote_machines_with_timeout(
+    ctx: PlaceContext,
+    is_install: bool,
+    timeout_ms: u64,
+) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let specs = read_machines_file(ctx.mono_home) catch {
+        mono_kit.CmdError { message, .. } => {
+            let row = failed_remote("", message)
+            return RemoteMachinesResult { machines: [encode_machine_json(row)], summaries: [format_machine_summary(row)], exit_code: 1u8 }
+        },
+    }
+    if specs.is_empty() {
+        return RemoteMachinesResult { machines: [], summaries: [], exit_code: 0u8 }
+    }
+    let .Some(ssh_bin) = find_executable_in_path("ssh") else {
+        return fail_all_machines(specs, "команда ssh не найдена в PATH")
+    }
+    let launcher_src = locate_bin_mono(ctx) catch {
+        mono_kit.CmdError { message, .. } => return fail_all_machines(specs, message),
+    }
+    let launcher_ver = if is_install {
+        ctx.version.clone()
+    } else {
+        let sv = resolve_version()
+        if sv != "unknown" { sv } else { ctx.prev_version ?? ctx.version.clone() }
+    }
+    let env_snap = mono_kit.env_with_overrides([], ["MONO_BIN", "MONO_INSTALL_DELEGATED", "MONO_INSTALL_AGY_PROMPT"])
+    let nonce = nonce_hex()
+    let timeout_ns = timeout_ms * 1_000_000u64
+    let jobs: Vec<RemoteJob> = []
+    for m in specs {
+        let script_text = build_remote_script(m, launcher_src, ctx, is_install, launcher_ver, nonce)
+        let ssh_args: Vec<str> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=$REMOTE_CONNECT_TIMEOUT_S", "--", m.ssh.clone(), REMOTE_LOGIN_SHELL_CMD]
+        jobs.push(RemoteJob {
+            name: m.ssh.clone(),
+            ssh_bin: ssh_bin.clone(),
+            ssh_args,
+            env: env_snap.clone(),
+            script: std.bytes.of_str(script_text),
+            timeout_ns,
+            is_install,
+        })
+    }
+    let run_res = run_remote_jobs_concurrent(jobs, timeout_ms, ctx.releases_root)
+    let (entries, sums, exit_code, missing_release): (Vec<str>, Vec<str>, u8, bool) = ([], [], run_res.signal_exit ?? 0u8, false)
+    for row in run_res.rows {
+        entries.push(encode_machine_json(row))
+        sums.push(format_machine_summary(row))
+        if !row.ok {
+            if exit_code == 0u8 { exit_code = 1u8 }
+            if !is_install && is_missing_release_reason(row.reason) { missing_release = true }
+        }
+    }
+    RemoteMachinesResult { machines: entries, summaries: sums, exit_code, missing_release }
+}
