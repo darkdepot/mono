@@ -184,6 +184,19 @@ test('cross-version compatibility, unknown key preservation, and close-polish ex
   assert.equal(staleRes.status, 2, staleRes.stderr);
   assert.equal(JSON.parse(staleRes.stdout).state, 'waiting');
 
+  // Exit 2 when gh exits 0 with JSON missing sha (must wait, never close)
+  fs.writeFileSync(path.join(binDir, 'gh'), '#!/bin/sh\necho \'{}\'\n');
+  fs.chmodSync(path.join(binDir, 'gh'), 0o755);
+  const noShaRes = runMono(['qa', 'close-polish', '--root', root, '--config', cfgPath, '--repo', 'example/app', '--issue', polish, '--head', head, '--qa', JSON.stringify(polishQa)], { env: envWithGh });
+  assert.equal(noShaRes.status, 2, noShaRes.stderr);
+  assert.equal(JSON.parse(noShaRes.stdout).state, 'waiting');
+  assert.match(JSON.parse(noShaRes.stdout).reason, /уже на undefined/);
+
+  // Exit 1 with duplicate argument when a flag is repeated
+  const dupRes = runMono(['qa', 'polish-remarks', '--root', root, '--root', root, '--sources', sourcesFile], { env: envBase });
+  assert.equal(dupRes.status, 1);
+  assert.match(dupRes.stderr, /duplicate argument --root/);
+
   // Exit 2 on missing --qa
   writeGh(head);
   const noQaRes = runMono(['qa', 'close-polish', '--root', root, '--config', cfgPath, '--repo', 'example/app', '--issue', polish, '--head', head], { env: envWithGh });

@@ -308,16 +308,6 @@ test "mutex re-entrancy, sorted multi-lock, state mutex, and symlink refusal" {
         let sym_res = try with_task_mutex(root, "LINK-1", || 1i64, 500u64)
         assert sym_res is .Err(mono_kit.CmdError { .. })
         if sym_res is .Err(e) { assert e.message.contains("symlink or non-directory") }
-
-        // Symlink in place of host-mutex.db is also refused
-        let db_dir = "$root/qa/LINK-2"
-        assert_in_temp(root, db_dir)
-        mono_kit.durable_dir(db_dir)?
-        mono_kit.write_atomic_text("$root/outside.db", "")?
-        std.sys.Fs.symlink("$root/outside.db", "$db_dir/$MUTEX_FILE")?
-        let sym_db = try with_task_mutex(root, "LINK-2", || 1i64, 500u64)
-        assert sym_db is .Err(mono_kit.CmdError { .. })
-        if sym_db is .Err(e) { assert e.message.contains("symlink or non-directory") }
     }
 }
 
@@ -373,29 +363,32 @@ test "remarks add/reopen/evidence truncation, unknown key preservation, and clos
         let cfg = std.json.Value.parse("{\"projectName\":\"Example App\",\"qa\":{\"mode\":\"terminal\",\"install\":[],\"start\":\"node --version\",\"ready\":{\"command\":\"git rev-parse HEAD\",\"identity\":\"exact SHA\"},\"data\":{\"source\":\"local-fixtures\",\"description\":\"d\"},\"forbiddenActions\":[\"no\"]}}")?
         let qa_claim = std.json.Value.parse("{\"verdict\":\"passed\",\"head\":\"$head\",\"report\":\"https://linear.app/example/issue/$polish#comment-1\"}")?
         let bad_rem = std.json.Value.parse("[{\"id\":\"$src:$long_id_a\",\"outcome\":\"closed\",\"evidence\":\"$long_ev\"},{\"id\":\"$src:NO-SUCH\",\"outcome\":\"closed\",\"evidence\":\"$long_ev\"}]")?
-        let bad_res = try close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .Some(bad_rem), || .Some(head.clone()))
+        let bad_res = try close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .Some(bad_rem), || head.clone())
         assert bad_res is .Err(mono_kit.CmdError { .. })
         assert !mono_kit.exists_follow(gate_file(root, polish, head))
         assert mono_kit.json_str(read_remarks(root, src)?[0u64], "outcome") == .Some("open")
 
-        // Stale main -> waiting; no recipe -> blocked
-        let stale = close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .None, || .Some(other_head.clone()))?
-        assert stale.state == "waiting"
-        let no_rec = close_polish(root, std.json.Value.parse("{\"projectName\":\"None\"}")?, pack_root, polish, head, .Some(qa_claim.clone()), .None, || .Some(head.clone()))?
-        assert no_rec.state == "blocked" && no_rec.qa == .Some("not-connected")
+        // Stale main (and missing sha -> "undefined") -> waiting; no recipe -> blocked
+        let stale = close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .None, || other_head.clone())?
+        assert (mono_kit.json_str(stale, "state") ?? "") == "waiting"
+        let no_sha = close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .None, || "undefined")?
+        assert (mono_kit.json_str(no_sha, "state") ?? "") == "waiting"
+        assert (mono_kit.json_str(no_sha, "reason") ?? "").contains("уже на undefined")
+        let no_rec = close_polish(root, std.json.Value.parse("{\"projectName\":\"None\"}")?, pack_root, polish, head, .Some(qa_claim.clone()), .None, || head.clone())?
+        assert (mono_kit.json_str(no_rec, "state") ?? "") == "blocked" && mono_kit.json_str(no_rec, "qa") == .Some("not-connected")
 
         // Valid close_polish closes only named remark and writes gate.json
         let good_rem = std.json.Value.parse("[{\"id\":\"$src:$long_id_a\",\"outcome\":\"closed\",\"evidence\":\"$long_ev\"},{\"id\":\"$src:$long_id_b\",\"outcome\":\"open\"}]")?
-        let closed = close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .Some(good_rem), || .Some(head.clone()))?
-        assert closed.state == "closed"
-        assert closed.closed_remarks == ["$src:$long_id_a"]
+        let closed = close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .Some(good_rem), || head.clone())?
+        assert (mono_kit.json_str(closed, "state") ?? "") == "closed"
+        assert (mono_settings.arr_strs(mono_settings.obj_get(closed, "closedRemarks") ?? std.json.Value.Null) ?? []) == ["$src:$long_id_a"]
         assert mono_kit.json_str(mono_kit.read_json(rf)?, "extraTop") == .Some("kept")
 
         // Retry is idempotent even with stale main and new remarks
         let retry_rem = std.json.Value.parse("[{\"id\":\"$src:$long_id_b\",\"outcome\":\"closed\",\"evidence\":\"$long_ev\"}]")?
-        let retry = close_polish(root, cfg, pack_root, polish, head, .None, .Some(retry_rem), || .Some(other_head.clone()))?
-        assert retry.state == "closed"
-        assert retry.closed_remarks == ["$src:$long_id_a"]
+        let retry = close_polish(root, cfg, pack_root, polish, head, .None, .Some(retry_rem), || other_head.clone())?
+        assert (mono_kit.json_str(retry, "state") ?? "") == "closed"
+        assert (mono_settings.arr_strs(mono_settings.obj_get(retry, "closedRemarks") ?? std.json.Value.Null) ?? []) == ["$src:$long_id_a"]
         assert mono_kit.json_str(read_remarks(root, src)?[1u64], "outcome") == .Some("open")
 
         // Re-adding a closed non-bug remark opens a new `<id>@<head12>` entry

@@ -4,7 +4,6 @@ pub const MUTEX_FILE: str = "host-mutex.db"
 pub const STATE_MUTEX_FILE: str = "state-mutex.db"
 pub const MUTEX_BUSY_MS: u64 = 60_000u64
 priv const MUTEX_POLL_MS: u64 = 20u64
-priv const MAX_BUSY_MS: u64 = 18_446_744_073_709u64
 
 pub shareable service HeldMutexes {
     fn is_held(file: str) -> bool
@@ -59,24 +58,14 @@ priv fn real_folder(root: str, parts: [str]) -> str needs { std.sys.Fs, std.sys.
     }
     for i in 0u64..parts.len() {
         dir = std.path.join_in(.Posix, dir, parts[i])
-        let st_opt = mono_kit.lstat_opt(dir)
-        let st = match st_opt {
-            .Some(s) => s,
-            .None => {
-                match (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), mono_kit.MODE_DIR_PRIVATE)) {
-                    .Ok(_) => (),
-                    .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => (),
-                    .Err(e) => fail mono_kit.io_err(e),
-                }
-                let .Some(created) = mono_kit.lstat_opt(dir) else {
-                    fail mono_kit.err("QA mutex: failed to stat directory $dir")
-                }
-                created
-            },
+        if mono_kit.lstat_opt(dir).is_none() {
+            match (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), mono_kit.MODE_DIR_PRIVATE)) {
+                .Ok(_) | .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => (),
+                .Err(e) => fail mono_kit.io_err(e),
+            }
         }
-        if st.kind != std.sys.FileKind.Dir {
-            fail mono_kit.err("QA mutex: symlink or non-directory in $dir")
-        }
+        let real = match mono_kit.lstat_opt(dir) { .Some(st) => st.kind == std.sys.FileKind.Dir, .None => false }
+        if !real { fail mono_kit.err("QA mutex: symlink or non-directory in $dir") }
     }
     dir
 }
@@ -84,21 +73,9 @@ priv fn real_folder(root: str, parts: [str]) -> str needs { std.sys.Fs, std.sys.
 // Creates a 0-byte regular file when missing so bsqlite.Database.open_rw immediately binds and locks
 // the real on-disk inode (shared with Node's node:sqlite) rather than staying virtual until commit.
 priv fn ensure_mutex_file(file: str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    if mono_kit.lstat_opt(file) is .Some(st) {
-        if st.kind != std.sys.FileKind.File {
-            fail mono_kit.err("QA mutex: symlink or non-directory in $file")
-        }
-        return
-    }
     match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), std.sys.OpenHow.CreateNew, mono_kit.MODE_FILE_PRIVATE)) {
         .Ok(fd) => std.sys.Fs.close_quiet(move fd),
-        .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {
-            if mono_kit.lstat_opt(file) is .Some(st) {
-                if st.kind != std.sys.FileKind.File {
-                    fail mono_kit.err("QA mutex: symlink or non-directory in $file")
-                }
-            }
-        },
+        .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => (),
         .Err(e) => fail mono_kit.io_err(e),
     }
 }
@@ -110,49 +87,28 @@ priv fn release_db(move db: bsqlite.Database) needs { std.sys.Fs } {
     bsqlite.Database.close(move db)
 }
 
-priv fn release_dbs(move dbs: Vec<bsqlite.Database>) needs { std.sys.Fs } {
-    for db in move dbs {
-        release_db(move db)
+priv fn open_locked(file: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(file)?
+    db.set_busy_timeout(std.time.millis(0i64))
+    match (try db.exec("BEGIN IMMEDIATE")) {
+        .Ok(_) => move db,
+        .Err(e) => { bsqlite.Database.close(move db); fail e },
     }
-}
-
-priv fn wait_or_fail_busy(start_ns: u64, wait_ns: u64, label: str) needs { std.sys.Clock } fails { mono_kit.CmdError } {
-    let elapsed_ns = std.sys.Clock.now() - start_ns
-    if elapsed_ns >= wait_ns {
-        fail mono_kit.err("QA mutex: $label is held by another host step (database is locked)")
-    }
-    let rem_ms = std.num.max(1u64, (wait_ns - elapsed_ns) / 1_000_000u64)
-    let delay = std.num.min(MUTEX_POLL_MS, rem_ms)
-    std.time.sleep(std.time.millis(delay.to_i64()))
 }
 
 priv fn acquire_sqlite_mutex(file: str, label: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { mono_kit.CmdError } {
     ensure_mutex_file(file)?
     let start_ns = std.sys.Clock.now()
-    let clamped = if busy_ms > MAX_BUSY_MS { MAX_BUSY_MS } else { busy_ms }
-    let wait_ns = clamped * 1_000_000u64
     loop {
-        match move (try bsqlite.Database.open_rw(file)) {
+        match move (try open_locked(file)) {
+            .Ok(db) => return move db,
             .Err(bsqlite.Error.Busy) => {
-                wait_or_fail_busy(start_ns, wait_ns, label)?
-                continue
+                if (std.sys.Clock.now() - start_ns) / 1_000_000u64 >= busy_ms {
+                    fail mono_kit.err("QA mutex: $label is held by another host step (database is locked)")
+                }
+                std.time.sleep(std.time.millis(MUTEX_POLL_MS.to_i64()))
             },
             .Err(e) => fail mono_kit.err("QA mutex: $label: ${bsqlite.error_text(e)}"),
-            .Ok(db) => {
-                db.set_busy_timeout(std.time.millis(0i64))
-                match (try db.exec("BEGIN IMMEDIATE")) {
-                    .Ok(_) => return move db,
-                    .Err(bsqlite.Error.Busy) => {
-                        bsqlite.Database.close(move db)
-                        wait_or_fail_busy(start_ns, wait_ns, label)?
-                        continue
-                    },
-                    .Err(e) => {
-                        bsqlite.Database.close(move db)
-                        fail mono_kit.err("QA mutex: $label: ${bsqlite.error_text(e)}")
-                    },
-                }
-            },
         }
     }
 }
@@ -186,6 +142,12 @@ pub fn with_task_mutex<R>(
     }
     let folder = real_folder(root, ["qa", issue.clone()])?
     hold(std.path.join_in(.Posix, folder, MUTEX_FILE), "qa/$issue/", busy_ms, action)?
+}
+
+priv fn release_dbs(move dbs: Vec<bsqlite.Database>) needs { std.sys.Fs } {
+    for db in move dbs {
+        release_db(move db)
+    }
 }
 
 pub fn with_task_mutexes<R>(

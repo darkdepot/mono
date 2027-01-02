@@ -136,5 +136,9 @@ test "cli qa subcommand dispatcher help, errors, and polish-remarks usage" {
         std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["qa", "close-polish"]) == 1u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("missing --root")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["qa", "polish-remarks", "--root", "/a", "--root", "/b", "--sources", "/s"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("duplicate argument --root")
     }
 }
