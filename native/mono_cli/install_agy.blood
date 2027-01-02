@@ -3,6 +3,7 @@ namespace mono_cli
 pub const AGY_KIND: str = "antigravity"
 pub const AGY_PLUGIN_NAME: str = "mono"
 priv const AGY_CMD_TIMEOUT_MS: u64 = 120_000u64
+priv const AGY_REVERT_TIMEOUT_MS: u64 = 60_000u64
 
 pub fn agy_plugin_dir(home: str) -> str {
     std.path.join_in(.Posix, std.path.join_in(.Posix, std.path.join_in(.Posix, home, ".gemini"), "config"), "plugins/mono")
@@ -86,22 +87,8 @@ priv fn norm_path_for_cmp(p: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => std.path.normalize_in(.Posix, p) }
 }
 
-priv fn run_agy_list(bin: str, home: str) -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
-    let opts = mono_kit.RunOptions { env: .Some(agy_env(home)), timeout_ms: AGY_CMD_TIMEOUT_MS }
-    let out = mono_kit.run_cmd(bin, ["plugin", "list", "--json"], opts)?
-    if out.timed_out {
-        out = mono_kit.run_cmd(bin, ["plugin", "list", "--json"], opts)?
-    }
-    if out.timed_out { fail mono_kit.err("превышено время ожидания `agy plugin list --json`") }
-    if out.exit_code != .Some(0u8) {
-        let d = out.stderr.trim()
-        fail mono_kit.err(if d.is_empty() { "`agy plugin list --json` завершился с ошибкой" } else { "`agy plugin list --json`: $d" })
-    }
-    let val = mono_kit.parse_json(out.stdout.trim())?
-    match val {
-        std.json.Value.List { .. } => val,
-        _ => fail mono_kit.err("`agy plugin list --json` вернул не список"),
-    }
+priv fn agy_action(ctx: PlaceContext) -> str {
+    if ctx.is_rollback { "rollback" } else { "install" }
 }
 
 priv fn agy_failed_outcome(ctx: PlaceContext, place: str, actual: str, reason: str) -> PlaceOutcome {
@@ -115,25 +102,42 @@ priv fn agy_failed_outcome(ctx: PlaceContext, place: str, actual: str, reason: s
     }
 }
 
-priv fn inspect_agy_state(bin: str, plugin_dir: str, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let disk_ver = read_agy_disk_version(plugin_dir)
-    let list_val = run_agy_list(bin, ctx.home) catch {
-        mono_kit.CmdError { message, .. } => return agy_failed_outcome(ctx, plugin_dir, disk_ver, "Antigravity не подтверждён: $message"),
+priv enum AgyListProbe {
+    Confirmed { actual: str },
+    Mismatch { actual: str, reason: str },
+    Unavailable { reason: str },
+}
+
+priv fn probe_agy_list_once(bin: str, plugin_dir: str, ctx: PlaceContext) -> AgyListProbe needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let opts = mono_kit.RunOptions { env: .Some(agy_env(ctx.home)), timeout_ms: AGY_CMD_TIMEOUT_MS }
+    let out = run_cmd_interruptible(bin, ["plugin", "list", "--json"], opts) catch {
+        e => {
+            if e.code >= 128u8 { fail e }
+            return AgyListProbe.Unavailable { reason: e.message }
+        },
+    }
+    if out.timed_out {
+        return AgyListProbe.Unavailable { reason: "превышено время ожидания `agy plugin list --json`" }
+    }
+    if out.exit_code != .Some(0u8) {
+        let d = out.stderr.trim()
+        return AgyListProbe.Unavailable { reason: if d.is_empty() { "`agy plugin list --json` завершился с ошибкой" } else { "`agy plugin list --json`: $d" } }
+    }
+    let val = mono_kit.parse_json(out.stdout.trim()) catch {
+        mono_kit.CmdError { .. } => return AgyListProbe.Unavailable { reason: "некорректный JSON от `agy plugin list --json`" },
+    }
+    let items = match move val {
+        std.json.Value.List { items } => items,
+        _ => return AgyListProbe.Unavailable { reason: "`agy plugin list --json` вернул не список" },
     }
     let matched: Vec<std.json.Value> = []
-    match move list_val {
-        std.json.Value.List { items } => {
-            for i in 0u64..items.len() {
-                let item = items[i]
-                if mono_kit.json_str(item, "name") == .Some(AGY_PLUGIN_NAME) {
-                    matched.push(item.clone())
-                }
-            }
-        },
-        _ => return agy_failed_outcome(ctx, plugin_dir, disk_ver, "Antigravity не подтверждён: некорректный ответ `agy plugin list --json`"),
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if mono_kit.json_str(item, "name") == .Some(AGY_PLUGIN_NAME) { matched.push(item.clone()) }
     }
+    let disk_ver = read_agy_disk_version(plugin_dir)
     if matched.len() != 1u64 {
-        return agy_failed_outcome(ctx, plugin_dir, disk_ver, "Antigravity не обновлён: в `agy plugin list` найдено записей mono: ${matched.len()}")
+        return AgyListProbe.Mismatch { actual: disk_ver, reason: "в `agy plugin list` найдено записей mono: ${matched.len()}" }
     }
     let row = matched[0u64]
     let actual = mono_kit.json_str(row, "version") ?? disk_ver.clone()
@@ -142,75 +146,143 @@ priv fn inspect_agy_state(bin: str, plugin_dir: str, ctx: PlaceContext) -> Place
         .None => false,
     }
     if disabled {
-        return agy_failed_outcome(ctx, plugin_dir, actual, "Antigravity не обновлён: плагин mono выключен")
+        return AgyListProbe.Mismatch { actual, reason: "плагин mono выключен" }
     }
     if mono_kit.json_str(row, "path") is .Some(reported_path) {
         if !reported_path.starts_with("/") || norm_path_for_cmp(reported_path) != norm_path_for_cmp(plugin_dir) {
-            return agy_failed_outcome(ctx, plugin_dir, actual, "Antigravity не обновлён: неожиданный путь плагина ($reported_path)")
+            return AgyListProbe.Mismatch { actual, reason: "неожиданный путь плагина ($reported_path)" }
         }
     }
     if actual != ctx.version {
-        return agy_failed_outcome(ctx, plugin_dir, actual, "Antigravity не обновлён: ожидалась версия ${ctx.version}, стоит $actual")
+        return AgyListProbe.Mismatch { actual, reason: "ожидалась версия ${ctx.version}, стоит $actual" }
     }
     if !disk_ver.is_empty() && disk_ver != ctx.version {
-        return agy_failed_outcome(ctx, plugin_dir, disk_ver, "Antigravity не обновлён: VERSION на диске ($disk_ver) не совпадает с ${ctx.version}")
+        return AgyListProbe.Mismatch { actual: disk_ver, reason: "VERSION на диске ($disk_ver) не совпадает с ${ctx.version}" }
     }
-    PlaceOutcome {
-        kind: AGY_KIND,
-        place: plugin_dir.clone(),
-        expected: ctx.version.clone(),
-        actual,
-        verified: true,
-        warning: .None,
+    AgyListProbe.Confirmed { actual }
+}
+
+// Reverts a drifted Antigravity plugin back to its previous state and checks the resulting VERSION on disk.
+priv fn restore_agy_on_drift(bin: str, plugin_dir: str, ctx: PlaceContext, base_reason: str) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let actual_now = read_agy_disk_version(plugin_dir)
+    let opts = mono_kit.RunOptions { env: .Some(agy_env(ctx.home)), timeout_ms: AGY_REVERT_TIMEOUT_MS }
+    if ctx.prev_version is .Some(prev_ver) {
+        if actual_now == prev_ver {
+            return (actual_now, base_reason.clone())
+        }
+        if ctx.prev_pack_root is .Some(prev_root) {
+            if mono_kit.is_dir_follow(prev_root) {
+                let track = install_child_track(ctx.releases_root, prev_ver, "rollback")
+                let rb = run_cmd_interruptible(bin, ["plugin", "install", prev_root.clone()], opts, .Some(track)) catch {
+                    mono_kit.CmdError { .. } => mono_kit.RunOutput { status: std.sys.Exit.Unknown, exit_code: .None, stdout: "", stderr: "не удалось запустить agy", timed_out: false },
+                }
+                let after = read_agy_disk_version(plugin_dir)
+                if !rb.timed_out && rb.exit_code == .Some(0u8) && after == prev_ver {
+                    return (after, "$base_reason; плагин Antigravity возвращён на $prev_ver")
+                }
+                return (after.clone(), "$base_reason; расхождение: плагин Antigravity на '$after', а current.json на $prev_ver — повторите `mono install ${ctx.version}` или откатите `mono rollback --version $prev_ver`")
+            }
+        }
+        return (actual_now.clone(), "$base_reason; расхождение: плагин Antigravity на '$actual_now', а current.json на $prev_ver — повторите `mono install ${ctx.version}` или откатите `mono rollback --version $prev_ver`")
+    }
+    if mono_kit.is_dir_follow(plugin_dir) {
+        let track = install_child_track(ctx.releases_root, ctx.version, "rollback")
+        let rm = run_cmd_interruptible(bin, ["plugin", "uninstall", AGY_PLUGIN_NAME], opts, .Some(track)) catch {
+            mono_kit.CmdError { .. } => mono_kit.RunOutput { status: std.sys.Exit.Unknown, exit_code: .None, stdout: "", stderr: "не удалось запустить agy", timed_out: false },
+        }
+        if !rm.timed_out && rm.exit_code == .Some(0u8) && !mono_kit.is_dir_follow(plugin_dir) {
+            return ("", "$base_reason; незавершённая копия Antigravity убрана")
+        }
+        let after = read_agy_disk_version(plugin_dir)
+        return (after.clone(), "$base_reason; расхождение: плагин Antigravity остался на диске ('$after') без current.json — выполните `agy plugin uninstall mono` или повторите `mono install ${ctx.version} --antigravity`")
+    }
+    ("", base_reason.clone())
+}
+
+priv fn confirm_agy_after_install(bin: str, plugin_dir: str, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let first = probe_agy_list_once(bin, plugin_dir, ctx)?
+    let final_probe = match first {
+        AgyListProbe.Confirmed { actual } => AgyListProbe.Confirmed { actual },
+        _ => probe_agy_list_once(bin, plugin_dir, ctx)?,
+    }
+    match final_probe {
+        AgyListProbe.Confirmed { actual } => PlaceOutcome {
+            kind: AGY_KIND, place: plugin_dir.clone(), expected: ctx.version.clone(), actual, verified: true, warning: .None,
+        },
+        AgyListProbe.Unavailable { reason } => {
+            let disk_ver = read_agy_disk_version(plugin_dir)
+            if disk_ver == ctx.version {
+                return PlaceOutcome {
+                    kind: AGY_KIND, place: plugin_dir.clone(), expected: ctx.version.clone(), actual: disk_ver, verified: true, warning: .None,
+                }
+            }
+            let (actual, full_reason) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не подтверждён ($reason)")
+            agy_failed_outcome(ctx, plugin_dir, actual, full_reason)
+        },
+        AgyListProbe.Mismatch { reason, .. } => {
+            let (actual, full_reason) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: $reason")
+            agy_failed_outcome(ctx, plugin_dir, actual, full_reason)
+        },
     }
 }
 
-pub fn agy_apply(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn agy_apply(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let plugin_dir = target.place.clone()
     let disk_before = read_agy_disk_version(plugin_dir)
     let .Some(bin) = find_agy_binary(ctx.home) else {
         return agy_failed_outcome(ctx, plugin_dir, disk_before, "Antigravity не обновлён: команда agy не найдена в PATH и ~/.local/bin")
     }
     let opts = mono_kit.RunOptions { env: .Some(agy_env(ctx.home)), timeout_ms: AGY_CMD_TIMEOUT_MS }
-    let out = mono_kit.run_cmd(bin, ["plugin", "install", ctx.pack_root.clone()], opts) catch {
-        mono_kit.CmdError { message, .. } => return agy_failed_outcome(ctx, plugin_dir, read_agy_disk_version(plugin_dir), "Antigravity не обновлён: не удалось запустить agy ($message)"),
+    let track = install_child_track(ctx.releases_root, ctx.version, agy_action(ctx))
+    let out = run_cmd_interruptible(bin, ["plugin", "install", ctx.pack_root.clone()], opts, .Some(track)) catch {
+        e => {
+            if e.code >= 128u8 {
+                let (_, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, e.message)
+                fail mono_kit.err_code(e.code, msg)
+            }
+            let (actual, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: не удалось запустить agy (${e.message})")
+            return agy_failed_outcome(ctx, plugin_dir, actual, msg)
+        },
     }
     if out.timed_out {
-        return agy_failed_outcome(ctx, plugin_dir, read_agy_disk_version(plugin_dir), "Antigravity не обновлён: превышено время ожидания `agy plugin install`")
+        let (actual, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: превышено время ожидания `agy plugin install`")
+        return agy_failed_outcome(ctx, plugin_dir, actual, msg)
     }
     if out.exit_code != .Some(0u8) {
         let detail = out.stderr.trim()
-        let msg = if detail.is_empty() {
+        let raw_msg = if detail.is_empty() {
             let so = out.stdout.trim()
             if so.is_empty() { "`agy plugin install` завершился с ошибкой" } else { "`agy plugin install`: $so" }
         } else { "`agy plugin install`: $detail" }
-        return agy_failed_outcome(ctx, plugin_dir, read_agy_disk_version(plugin_dir), "Antigravity не обновлён: $msg")
+        let (actual, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: $raw_msg")
+        return agy_failed_outcome(ctx, plugin_dir, actual, msg)
     }
-    inspect_agy_state(bin, plugin_dir, ctx)
+    confirm_agy_after_install(bin, plugin_dir, ctx) catch {
+        e => {
+            if e.code >= 128u8 {
+                let (_, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, e.message)
+                fail mono_kit.err_code(e.code, msg)
+            }
+            fail e
+        },
+    }
 }
 
-pub fn agy_verify(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let plugin_dir = target.place.clone()
-    let .Some(bin) = find_agy_binary(ctx.home) else {
-        return agy_failed_outcome(ctx, plugin_dir, read_agy_disk_version(plugin_dir), "Antigravity не подтверждён: команда agy не найдена")
-    }
-    inspect_agy_state(bin, plugin_dir, ctx)
-}
-
-pub fn agy_revert(target: PlaceTarget, ctx: PlaceContext) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+pub fn agy_revert(target: PlaceTarget, ctx: PlaceContext) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let _ = target.place
     let .Some(bin) = find_agy_binary(ctx.home) else { return }
     let opts = mono_kit.RunOptions { env: .Some(agy_env(ctx.home)), timeout_ms: AGY_CMD_TIMEOUT_MS }
+    let track = install_child_track(ctx.releases_root, ctx.prev_version ?? ctx.version, "rollback")
     if ctx.prev_pack_root is .Some(prev_root) {
         if mono_kit.is_dir_follow(prev_root) {
-            let out = mono_kit.run_cmd(bin, ["plugin", "install", prev_root.clone()], opts)?
+            let out = run_cmd_interruptible(bin, ["plugin", "install", prev_root.clone()], opts, .Some(track))?
             if out.timed_out || out.exit_code != .Some(0u8) {
                 fail mono_kit.err("не удалось вернуть Antigravity на прошлую версию: ${out.stderr.trim()}")
             }
             return
         }
     }
-    let out = mono_kit.run_cmd(bin, ["plugin", "uninstall", AGY_PLUGIN_NAME], opts)?
+    let out = run_cmd_interruptible(bin, ["plugin", "uninstall", AGY_PLUGIN_NAME], opts, .Some(track))?
     if out.timed_out || out.exit_code != .Some(0u8) {
         fail mono_kit.err("не удалось убрать плагин Antigravity при откате: ${out.stderr.trim()}")
     }

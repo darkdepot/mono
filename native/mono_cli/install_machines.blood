@@ -3,6 +3,7 @@ namespace mono_cli
 pub const LOCAL_ONLY_ENV: str = "MONO_UPDATE_THIS_MACHINE_ONLY"
 pub const REMOTE_SSH_TIMEOUT_MS: u64 = 900_000u64
 priv const MACHINES_FILE_NAME: str = "machines.json"
+priv const INSTALL_SSH_GROUPS_FILE: str = ".install-ssh-groups.json"
 priv const REMOTE_CONNECT_TIMEOUT_S: str = "30"
 priv const REMOTE_LOGIN_SHELL_CMD: str = "exec \"$$SHELL\" -lc 'exec /bin/sh -s'"
 
@@ -184,9 +185,11 @@ pub fn build_remote_script(
     if is_install {
         b.push_str("install --version ${shell_quote(ctx.version)}")
         if ctx.include_agy { b.push_str(" --antigravity") }
+        if ctx.skip_agy { b.push_str(" --no-antigravity") }
         if ctx.base_url is .Some(u) { b.push_str(" --base-url ${shell_quote(u)}") }
     } else {
         b.push_str("rollback --commit ${shell_quote(ctx.commit)}")
+        if ctx.skip_agy { b.push_str(" --no-antigravity") }
     }
     for arg in filter_machine_args(machine.args) {
         b.push_str(" ${shell_quote(arg)}")
@@ -328,10 +331,58 @@ priv fn abort_all_active(move active: Vec<ActiveRemote>, mut results: Vec<Option
     })
 }
 
+priv struct SshGroupEntry {
+    pid: u64,
+    proc_start: str,
+}
+
+priv fn write_tracked_ssh_groups(releases_root: str, entries: Vec<SshGroupEntry>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if releases_root.is_empty() { return }
+    let file = std.path.join_in(.Posix, releases_root, INSTALL_SSH_GROUPS_FILE)
+    let bu = match mono_kit.current_boot_uuid() { .Some(u) => std.json.encode(u), .None => "null" }
+    let out = std.text.Builder.new()
+    out.push_str("{\"bootUuid\":$bu,\"groups\":[")
+    for i in 0u64..entries.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"pid\":${entries[i].pid},\"procStart\":${std.json.encode(entries[i].proc_start)}}")
+    }
+    out.push_str("]}\n")
+    if (try mono_kit.write_atomic_text(file, out.finish(), mono_kit.MODE_FILE_PRIVATE, false)) is .Err(_) { () }
+}
+
+pub fn kill_tracked_ssh_groups(releases_root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if releases_root.is_empty() { return }
+    let file = std.path.join_in(.Posix, releases_root, INSTALL_SSH_GROUPS_FILE)
+    let .Some(val) = read_regular_json_opt(file) else { return }
+    let same_boot = match (mono_kit.json_str(val, "bootUuid"), mono_kit.current_boot_uuid()) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => true,
+    }
+    if same_boot {
+        if val.get_view("groups") is .Some(gv) {
+            if gv.to_owned() is std.json.Value.List { items } {
+                for i in 0u64..items.len() {
+                    let row = items[i]
+                    let pid = mono_kit.json_u64(row, "pid") ?? 0u64
+                    let rec_start = mono_kit.json_str(row, "procStart") ?? ""
+                    if pid > 0u64 && is_pid_alive(pid) {
+                        let live_start = probe_pid_lstart(pid)
+                        if rec_start.is_empty() || live_start == .Some(rec_start) {
+                            if (try mono_kit.run_cmd("/bin/sh", ["-c", "kill -9 -- -\"$$1\" \"$$1\" 2>/dev/null || :", "_", "$pid"], mono_kit.RunOptions { timeout_ms: 5_000u64 })) is .Err(_) { () }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (try mono_kit.remove_file_if_exists(file)) is .Err(_) { () }
+}
+
 priv fn run_remote_jobs_concurrent(
     jobs: Vec<RemoteJob>,
     timeout_ms: u64,
-) -> ConcurrentRunResult needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    releases_root: str,
+) -> ConcurrentRunResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let total = jobs.len()
     let results: Vec<Option<MachineReportRow>> = []
     for _ in 0u64..total { results.push(.None) }
@@ -342,31 +393,51 @@ priv fn run_remote_jobs_concurrent(
             .None => (),
         }
     }
+    let track_file = if releases_root.is_empty() { "" } else { std.path.join_in(.Posix, releases_root, INSTALL_SSH_GROUPS_FILE) }
+    defer { if !track_file.is_empty() { if (try mono_kit.remove_file_if_exists(track_file)) is .Err(_) { () } } }
+
     let active: Vec<ActiveRemote> = []
+    let tracked_groups: Vec<SshGroupEntry> = []
+    let signal_exit: Option<u8> = .None
     for idx in 0u64..total {
+        if watcher_opt is .Some(w) {
+            if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(sig)) {
+                let code = 128u8 + sig.number().to_u8()
+                signal_exit = .Some(code)
+                abort_all_active(move active, mut results, "прервано сигналом ${sig.number()}")
+                active = []
+                break
+            }
+        }
         let job = jobs[idx]
         let cmd = std.sys.command(job.ssh_bin)
         for a in job.ssh_args { std.sys.arg(mut cmd, a) }
         cmd.env = .Some(job.env.clone())
         std.sys.timeout(mut cmd, job.timeout_ns)
-        match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
-            .Ok(child) => active.push(ActiveRemote {
-                idx,
-                name: job.name.clone(),
-                is_install: job.is_install,
-                child: move child,
-                script: job.script.clone(),
-                stdin_pos: 0u64,
-                stdin_closed: false,
-                stdout_buf: std.bytes.Bytes.new(),
-                stderr_buf: std.bytes.Bytes.new(),
-                stdout_eof: false,
-                stderr_eof: false,
-            }),
+        match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })) {
+            .Ok(child) => {
+                let cpid = child.pid().to_u64()
+                if cpid > 0u64 {
+                    tracked_groups.push(SshGroupEntry { pid: cpid, proc_start: probe_pid_lstart(cpid) ?? "" })
+                    write_tracked_ssh_groups(releases_root, tracked_groups)
+                }
+                active.push(ActiveRemote {
+                    idx,
+                    name: job.name.clone(),
+                    is_install: job.is_install,
+                    child: move child,
+                    script: job.script.clone(),
+                    stdin_pos: 0u64,
+                    stdin_closed: false,
+                    stdout_buf: std.bytes.Bytes.new(),
+                    stderr_buf: std.bytes.Bytes.new(),
+                    stdout_eof: false,
+                    stderr_eof: false,
+                })
+            },
             .Err(e) => results[idx] = .Some(failed_remote(job.name, "не удалось запустить ssh: ${e.kind.message()}")),
         }
     }
-    let signal_exit: Option<u8> = .None
     let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     while !active.is_empty() {
         if watcher_opt is .Some(w) {
@@ -522,7 +593,7 @@ pub fn run_remote_machines_with_timeout(
             is_install,
         })
     }
-    let run_res = run_remote_jobs_concurrent(jobs, timeout_ms)
+    let run_res = run_remote_jobs_concurrent(jobs, timeout_ms, ctx.releases_root)
     let (entries, sums, exit_code): (Vec<str>, Vec<str>, u8) = ([], [], run_res.signal_exit ?? 0u8)
     for row in run_res.rows {
         entries.push(encode_machine_json(row))

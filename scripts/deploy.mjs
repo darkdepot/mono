@@ -19,6 +19,7 @@ import { readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.
 import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 import { sweepQaWorkspaces } from './qa-workspace.mjs';
+import { releaseMergedWorktrees } from './merged-worktrees.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const need = (ok, message) => { if (!ok) throw new Error(`deploy: ${message}`); };
@@ -337,6 +338,7 @@ export async function runDeploy(command, request, clock = {}) {
       ...qaOutcome(request.root, targetRun),
     };
   };
+  let confirmedMergeIssue = null;
   const result = await underDeployLock(async () => {
     refreshQa();
     const isGitRepo = () => {
@@ -674,6 +676,7 @@ export async function runDeploy(command, request, clock = {}) {
       // The landing work after a confirmed merge (pack install record, main check) is done on every path to success.
       const finish = async () => {
         confirmMerge();
+        confirmedMergeIssue = run.issue;
         applyPendingQaRemarks();
         try {
           sweepQaWorkspaces({ root: request.root, issue: run.issue });
@@ -1967,6 +1970,27 @@ export async function runDeploy(command, request, clock = {}) {
     return run.landing;
   });
   const state = waited ? { ...result, state: landing.code ? 'waiting-validation' : 'merged', landing, ...(closedMeta ?? {}) } : result;
+  if (confirmedMergeIssue) {
+    try {
+      releaseMergedWorktrees({
+        root: request.root,
+        repo: request.repo,
+        worktree: request.worktree,
+        issue: confirmedMergeIssue,
+      });
+    } catch (error) {
+      try {
+        fs.appendFileSync(path.join(request.root, 'cleanup.jsonl'), `${JSON.stringify({
+          at: new Date().toISOString(),
+          kind: 'worktree',
+          issue: confirmedMergeIssue ?? null,
+          path: null,
+          action: 'keep',
+          reason: `error: ${String(error?.message ?? error).replace(/\s+/g, ' ').trim()}`,
+        })}\n`, { mode: 0o600 });
+      } catch {}
+    }
+  }
   return landing?.code === 2 ? { ...state, reason: 'проверка main ещё идёт, повтори merge' } : state;
 }
 
