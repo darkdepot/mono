@@ -120,32 +120,62 @@ function traceStageStarts(host, trace, { stageStartLine = 0, endLine, projectId 
 function loadReviewEntries(reviewFile) {
   if (!reviewFile) return null;
   const raw = json(reviewFile);
-  const list = Array.isArray(raw) ? raw : [raw];
-  return list.map((entry, idx) => {
-    const scenario = typeof entry?.scenario === 'string' ? entry.scenario.trim() : '';
-    const status = entry?.status;
-    const reason = typeof entry?.reason === 'string' ? entry.reason.trim() : '';
-    const url = typeof entry?.url === 'string' ? entry.url.trim() : '';
-    const host = entry?.host === undefined ? undefined : String(entry.host).trim();
-    if (!scenario || !['passed', 'failed'].includes(status) || !reason || /[\r\n]/.test(reason) || !/^https?:\/\/\S+$/.test(url)) {
-      throw new Error(`invalid review entry at index ${idx}: scenario, status (passed|failed), single-line reason and url required`);
+  return Array.isArray(raw) ? raw : [raw];
+}
+
+function reviewEntryMatchesScenario(entry, unitId, scenarioKey, host) {
+  const scenario = typeof entry?.scenario === 'string' ? entry.scenario.trim() : '';
+  if (!scenario) return false;
+  if (scenario === `${unitId}:${scenarioKey}:${host}`) return true;
+  const entryHost = entry?.host === undefined ? '' : String(entry.host).trim();
+  return scenario === scenarioKey && (!entryHost || entryHost === host);
+}
+
+function validateReviewEntry(entry) {
+  const projectId = typeof entry?.projectId === 'string' ? entry.projectId.trim() : '';
+  if (!uuid(projectId)) return { ok: false, reason: 'review entry missing valid projectId' };
+  const status = entry?.status;
+  if (status !== 'passed' && status !== 'failed') return { ok: false, reason: 'review entry status must be passed or failed' };
+  const reason = typeof entry?.reason === 'string' ? entry.reason.trim() : '';
+  if (!reason || /[\r\n]/.test(reason)) return { ok: false, reason: 'review entry requires a single-line reason' };
+  const url = typeof entry?.url === 'string' ? entry.url.trim() : '';
+  if (!/^https:\/\/linear\.app\/\S+$/.test(url)) return { ok: false, reason: 'review entry url must start with https://linear.app/' };
+  return { ok: true, value: { scenario: entry.scenario.trim(), projectId, status, reason, url } };
+}
+
+function resolveReviewForResult(entries, { unitId, scenarioKey, host, projectId, allTargets }) {
+  if (!entries) return { review: null, reason: null };
+  const candidates = entries.filter(e => reviewEntryMatchesScenario(e, unitId, scenarioKey, host));
+  if (!candidates.length) return { review: null, reason: null };
+  if (!uuid(projectId)) return { review: null, reason: 'run result has no projectId to match review entry' };
+  let firstError = null;
+  const valid = [];
+  for (const entry of candidates) {
+    const checked = validateReviewEntry(entry);
+    if (!checked.ok) {
+      firstError ??= checked.reason;
+      continue;
     }
-    return { scenario, status, reason, url, ...(host ? { host } : {}) };
-  });
+    if (checked.value.projectId === projectId) valid.push({ raw: entry, value: checked.value });
+  }
+  if (!valid.length) {
+    return { review: null, reason: firstError ?? 'review entry projectId does not match run project' };
+  }
+  if (valid.length > 1) {
+    return { review: null, reason: 'multiple review entries match this scenario and projectId' };
+  }
+  const chosen = valid[0];
+  const matchedTargets = allTargets.filter(t =>
+    reviewEntryMatchesScenario(chosen.raw, t.unitId, t.scenarioKey, t.host) &&
+    t.projectId === chosen.value.projectId
+  );
+  if (matchedTargets.length > 1) {
+    return { review: null, reason: 'review entry matches more than one run result' };
+  }
+  return { review: chosen.value, reason: null };
 }
 
-function findReviewEntry(entries, unitId, scenarioKey, host) {
-  if (!entries) return null;
-  const fullId = `${unitId}:${scenarioKey}:${host}`;
-  const exact = entries.filter(e => e.scenario === fullId);
-  if (exact.length > 1) throw new Error(`duplicate review entry for ${fullId}`);
-  if (exact.length === 1) return exact[0];
-  const short = entries.filter(e => e.scenario === scenarioKey && (!e.host || e.host === host));
-  if (short.length > 1) throw new Error(`ambiguous review entry for ${fullId}`);
-  return short[0] ?? null;
-}
-
-const defaultVerify = async ({ run, runRequest, project, outputDir, resumeEvidence, review }) => {
+const defaultVerify = async ({ run, runRequest, project, outputDir, resumeEvidence, review, reviewReason }) => {
   const projectId = project?.id ?? project?.uuid ?? null;
   const tracedStarts = traceStageStarts(runRequest.host, run?.trace, {
     stageStartLine: run?.stageStartLine ?? 0,
@@ -194,7 +224,7 @@ const defaultVerify = async ({ run, runRequest, project, outputDir, resumeEviden
   }
   return {
     status: 'unverified',
-    reason: 'Linear records require manual verification (skills-records removed)',
+    reason: reviewReason ?? 'Linear records require manual verification (skills-records removed)',
     starts,
     reviewEvidence,
     unverifiedRecordsOnly: run?.status === 'passed',
@@ -377,25 +407,39 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
       if(result && runRequest && scenario && !(live&&!prior&&!recording)){
         try{
           if(prior&&!prior.reviewEvidence)throw new Error('saved native review evidence missing; resume refused');
-          const review=findReviewEntry(reviewEntries,unit.id,key,host);
-          const records=await verify({run:result,runRequest,scenario,project:observedProject??project??seedProject,outputDir:outputDir+'-records',review,forwardEvidence:[...forwardEvidence],...(prior?{resumeEvidence:prior.reviewEvidence}: {})});
+          const activeProject=observedProject??project??seedProject;
+          const activeProjectId=activeProject?.id??activeProject?.uuid??null;
+          const targetProjectId=(uId,sKey,h)=>{
+            if(uId===unit.id&&sKey===key&&h===host)return activeProjectId;
+            const known=[...checkpoints,...saved.results].find(r=>r.unit===uId&&r.scenario===sKey&&r.host===h&&r.project);
+            if(known?.project)return known.project.id??known.project.uuid??null;
+            const chainKnown=[...checkpoints,...saved.results].find(r=>r.unit===uId&&r.host===h&&r.project);
+            return chainKnown?.project?.id??chainKnown?.project?.uuid??null;
+          };
+          const allTargets=selection.units.flatMap(u=>selection.hosts.flatMap(h=>u.scenarios.map(sKey=>({unitId:u.id,scenarioKey:sKey,host:h,projectId:targetProjectId(u.id,sKey,h)}))));
+          const {review,reason:reviewReason}=resolveReviewForResult(reviewEntries,{unitId:unit.id,scenarioKey:key,host,projectId:activeProjectId,allTargets});
+          const records=await verify({run:result,runRequest,scenario,project:activeProject,outputDir:outputDir+'-records',review,reviewReason,forwardEvidence:[...forwardEvidence],...(prior?{resumeEvidence:prior.reviewEvidence}: {})});
           if(!records.stop)checkPack(request.packRoot,selection.head);
           result={...result,records,status:result.status==='failed'||records.status==='failed'?'failed':result.status!=='passed'||records.status!=='passed'?'unverified':'passed'};
         }catch(error){result={...result,status:result.status==='failed'||prior?.records?.status==='failed'?'failed':'unverified',records:{...prior?.records,status:prior?.records?.status==='failed'?'failed':'unverified',reason:error.message}};}
       }
-      if(recording)try{
-        const evidencePath=result.records?.reviewEvidence;
-        let card;
+      const evidencePath=result.records?.reviewEvidence;
+      const buildCard=()=>{
         if(typeof evidencePath==='string'&&evidencePath){
-          try{card=resultCard(evidencePath,result.records?.review??null);}
-          catch(error){card=`Свежее чтение Mono Test не получено: ${error.message}`;}
-        }else{
-          card=`Итог прогона Mono Test\n\nПроект: ${observedProject?.name??project?.name??projectName}\nПроверка записей: ${result.status}`;
+          const cardVerdict=result.records?.review??(result.records?.reason?{status:result.status,reason:result.records.reason}:null);
+          try{return resultCard(evidencePath,cardVerdict);}
+          catch(error){return `Свежее чтение Mono Test не получено: ${error.message}`;}
         }
-        stageRun.video=await recorder.finish(recording,card);result={...result,video:stageRun.video};
+        return `Итог прогона Mono Test\n\nПроект: ${observedProject?.name??project?.name??projectName}\nПроверка записей: ${result.status}`;
+      };
+      if(recording)try{
+        const card=buildCard();
+        stageRun.video=await recorder.finish(recording,card);result={...result,card,video:stageRun.video};
       }catch(error){
         // A resume must see the same verdict, so the saved run carries it too.
         for(const run of [stageRun,result])if(run.status!=='failed')Object.assign(run,{status:'unverified',reason:`запись не готова: ${error.message}`});
+      }else if(prior&&reviewFile&&typeof evidencePath==='string'&&evidencePath){
+        result={...result,card:buildCard()};
       }
       if(result?.status==='passed'&&result.trace&&runRequest?.scenario.expectedReplies)forwardEvidence.push({host,trace:result.trace,stageStartLine:result.stageStartLine,idleContinuation:runRequest.scenario.idleContinuation,clarifications:runRequest.scenario.clarifications,expectedReplies:runRequest.scenario.expectedReplies});
       previousResult={...result,runStatus:stageRun?.status,stage:scenario?.stage,continuation:scenario?.continuation,anchored:runRequest?.scenario.expectedReplies?.some(anchored)};

@@ -108,7 +108,9 @@ export function resultCard(reviewEvidence, review = null){
     lines.push(`Проекта ${request.projectName??'без имени'} нет.`);
   }
   if(verdict){
-    lines.push('',`Проверка записей: ${verdict.status}`,`Причина: ${verdict.reason}`,`Запись: ${verdict.url}`);
+    lines.push('',`Проверка записей: ${verdict.status}`);
+    if(verdict.reason)lines.push(`Причина: ${verdict.reason}`);
+    if(verdict.url)lines.push(`Запись: ${verdict.url}`);
   }else{
     lines.push('','Проверка записей: не проверено (читается напрямую в Linear)');
   }
