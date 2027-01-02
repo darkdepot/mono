@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isOwnedCanonicalDir, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
+import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isOwnedCanonicalDir, isSameOrAncestorPath, requireWorkingGit, resolvedLocation } from './runtime.mjs';
 import { checkBusy, measureTree, readBusySnapshot } from './cleanup.mjs';
 import { currentName } from './mono-home.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
@@ -25,7 +25,7 @@ export function hostGit(cwd, args, temp) {
   Object.assign(env, temp ? { TMPDIR: temp, TMP: temp, TEMP: temp } : {}, {
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1',
   });
-  const res = spawnSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+  const res = spawnSync(requireWorkingGit(env, { cwd }), ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
     '-c', 'commit.gpgsign=false', '-c', 'user.name=Mono QA', '-c', 'user.email=qa@mono.invalid', ...args],
   { cwd, env, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
   need(res.status === 0, `git ${args[0]}: ${res.error?.code ?? res.stderr.trim()}`);

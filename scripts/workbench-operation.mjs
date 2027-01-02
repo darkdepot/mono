@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { currentName } from './mono-home.mjs';
+import { atomicSwapFilesDarwin } from './os-tools.mjs';
 import {
   atomicJson,
   canonical,
@@ -693,30 +694,28 @@ export function pub0ReservePath(root) {
 }
 
 // Atomically exchange two files in the same directory with ZERO gap and preserved dev/ino/mtime.
-// macOS: renamex_np(..., RENAME_SWAP = 0x2). Linux: renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE = 2).
+// macOS: renameatx_np(AT_FDCWD, a, AT_FDCWD, b, RENAME_SWAP = 0x2) via /usr/bin/perl.
+// Linux: renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE = 2).
 export function atomicSwapFiles(fileA, fileB) {
   const realDirA = fs.realpathSync(path.dirname(fileA));
   const realDirB = fs.realpathSync(path.dirname(fileB));
   if (realDirA !== realDirB) {
     throw new Error('атомарный обмен файлов возможен только в одном каталоге');
   }
-  const pyCode = process.platform === 'darwin'
-    ? [
-      'import ctypes, sys',
-      'libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)',
-      'rc = libc.renamex_np(sys.argv[1].encode(), sys.argv[2].encode(), 0x00000002)',
-      'if rc != 0: sys.exit(ctypes.get_errno() or 1)',
-    ].join('\n')
-    : [
-      'import ctypes, sys',
-      'libc = ctypes.CDLL("libc.so.6", use_errno=True)',
-      'AT_FDCWD = -100',
-      'RENAME_EXCHANGE = 2',
-      'rc = libc.renameat2(AT_FDCWD, sys.argv[1].encode(), AT_FDCWD, sys.argv[2].encode(), RENAME_EXCHANGE)',
-      'if rc != 0: sys.exit(ctypes.get_errno() or 1)',
-    ].join('\n');
-  const pythonBin = process.platform === 'darwin' ? '/usr/bin/python3' : 'python3';
-  const res = spawnSync(pythonBin, ['-c', pyCode, fileA, fileB], { encoding: 'utf8', timeout: 5000 });
+  if (process.platform === 'darwin') {
+    atomicSwapFilesDarwin(fileA, fileB);
+    syncDir(realDirA);
+    return;
+  }
+  const pyCode = [
+    'import ctypes, sys',
+    'libc = ctypes.CDLL("libc.so.6", use_errno=True)',
+    'AT_FDCWD = -100',
+    'RENAME_EXCHANGE = 2',
+    'rc = libc.renameat2(AT_FDCWD, sys.argv[1].encode(), AT_FDCWD, sys.argv[2].encode(), RENAME_EXCHANGE)',
+    'if rc != 0: sys.exit(ctypes.get_errno() or 1)',
+  ].join('\n');
+  const res = spawnSync('python3', ['-c', pyCode, fileA, fileB], { encoding: 'utf8', timeout: 5000 });
   if (res.error || res.status !== 0) {
     throw new Error(`ошибка атомарного обмена файлов (RENAME_SWAP): ${res.error?.message || res.stderr?.trim() || 'code ' + res.status}`);
   }

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { requireWorkingGit, withWorkingGitPath } from './os-tools.mjs';
 
 export const AGY_PLUGIN_NAME = 'mono';
 export const AGY_INSTALL_METADATA = '.mono-agy-install.json';
@@ -32,13 +33,18 @@ export function findAgyBinary(env = process.env, home = env?.HOME ?? os.homedir(
   return null;
 }
 
-export const run = (command, args, options = {}) => execFileSync(command, args, { encoding: 'utf8', timeout: 120_000,
-  maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
+export const run = (command, args, options = {}) => {
+  const env = withWorkingGitPath(options.env ?? process.env, { cwd: options.cwd ?? process.cwd() });
+  return execFileSync(command, args, {
+    encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options, env,
+  });
+};
 
 export function releaseGit(repo, env) {
   const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_')));
   Object.assign(gitEnv, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
-  return (...args) => run('git', ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', ...args], { env: gitEnv }).trim();
+  const gitBin = requireWorkingGit(gitEnv);
+  return (...args) => run(gitBin, ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', ...args], { env: gitEnv }).trim();
 }
 
 // Only null proves a missing revision. A read failure leaves it unknown.
@@ -271,7 +277,7 @@ export function stageRelease(repo, sha, env) {
   try {
     const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_')));
     Object.assign(gitEnv, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
-    execFileSync('git', ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', 'archive', '--output', archive, sha], {
+    execFileSync(requireWorkingGit(gitEnv), ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', 'archive', '--output', archive, sha], {
       env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'],
     });
     execFileSync('tar', ['-xf', archive, '-C', stage], {

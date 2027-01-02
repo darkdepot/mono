@@ -171,13 +171,14 @@ test('MONO-1306: reapScratch tolerates EPERM when the process exits, including a
 
   if (process.platform === 'darwin') {
     const zombieScratch = path.join(os.tmpdir(), 'mono-fixture-zombie-group');
-    const parent = spawn('python3', ['-c', [
-      'import subprocess, sys, time',
-      'p = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"], start_new_session=True)',
-      'time.sleep(0.2)',
-      'print(p.pid, flush=True)',
-      'time.sleep(5)',
-    ].join('\n')], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const parent = spawn('/usr/bin/perl', ['-MPOSIX=setsid', '-e', [
+      '$| = 1;',
+      'my $pid = fork(); die "fork: $!" unless defined $pid;',
+      'if ($pid == 0) { setsid() >= 0 or exit 1; exit 0; }',
+      'select(undef, undef, undef, 0.2);',
+      'print "$pid\\n";',
+      'sleep 5;',
+    ].join(' ')], { stdio: ['ignore', 'pipe', 'inherit'] });
     try {
       const zpid = await new Promise((resolve, reject) => {
         let out = '';

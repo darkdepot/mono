@@ -3,7 +3,7 @@
 // Mono passes the configured model identifier to the host and lets the host surface login/model errors directly.
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import { SHORT_CLAUDE_MODEL } from './runtime.mjs';
+import { SHORT_CLAUDE_MODEL, withWorkingGitPath } from './runtime.mjs';
 
 const HOST_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
 const PROBE_ARGS = {
@@ -20,7 +20,8 @@ export const isNativeRoute = route => route?.provider?.endpoint === null && rout
 
 export function probeLoginStatus(engine, source, { timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   return new Promise(resolve => {
-    const env = Object.fromEntries(PROBE_ENV.filter(name => source[name] !== undefined).map(name => [name, source[name]]));
+    const resolvedSource = withWorkingGitPath(source, { cwd: os.tmpdir() });
+    const env = Object.fromEntries(PROBE_ENV.filter(name => resolvedSource[name] !== undefined).map(name => [name, resolvedSource[name]]));
     if (source.MONO_LOGIN_PROBE_BIN && source.MONO_FAKE_LOGIN) env.MONO_FAKE_LOGIN = source.MONO_FAKE_LOGIN;
     let child, stdout = '', stderr = '', done = false;
     const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };

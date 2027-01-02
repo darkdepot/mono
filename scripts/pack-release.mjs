@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { atomicJson, canonical, isMain, readJson, withLock } from "./runtime.mjs";
+import { atomicJson, canonical, isMain, readJson, requireWorkingGit, withLock, withWorkingGitPath } from "./runtime.mjs";
 import { productCatalogsFile, recordProductCatalog } from "./decision-storage.mjs";
 import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
 import { MAC_TESTS, missingMacTest, runHostVerification, directoryEntries, recoverHostRun, settleHostRun } from "./host-verification.mjs";
@@ -62,15 +62,17 @@ export function pushGitEnv(env = process.env) {
 }
 
 function git(repo, args, env = process.env) {
-  return execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
-    { cwd: repo, env: cleanGitEnv(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const gitEnv = cleanGitEnv(env);
+  return execFileSync(requireWorkingGit(gitEnv, { cwd: repo }), ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
+    { cwd: repo, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 function gitPush(repo, args, env = process.env) {
+  const gitEnv = pushGitEnv(env);
   const result = spawnSync(
-    "git",
+    requireWorkingGit(gitEnv, { cwd: repo }),
     ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
-    { cwd: repo, env: pushGitEnv(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: PUSH_TIMEOUT_MS, detached: true }
+    { cwd: repo, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: PUSH_TIMEOUT_MS, detached: true }
   );
   if (result.error) {
     if (result.error.code === "ETIMEDOUT") throw new Error(`git push timed out after ${PUSH_TIMEOUT_MS / 1000}s`);
@@ -225,7 +227,7 @@ export function readReleaseRecordForQa({ root, repo, commit, env = process.env }
 }
 
 function defaultGh(args, env = process.env) {
-  return execFileSync("gh", args, { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024, timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
+  return execFileSync("gh", args, { encoding: "utf8", env: withWorkingGitPath(env), maxBuffer: 64 * 1024 * 1024, timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
 }
 
 export function readGithubReleases(githubRepo, { gh = defaultGh, env = process.env } = {}) {

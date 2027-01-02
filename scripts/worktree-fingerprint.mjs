@@ -3,10 +3,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { flags, isMain } from './runtime.mjs';
+import { flags, isMain, requireWorkingGit } from './runtime.mjs';
+
+function resolveRelativeGit(gitBin, env, cwd) {
+  if (gitBin !== 'git') return gitBin;
+  const dirs = String(env?.PATH ?? '').split(path.delimiter);
+  if (!dirs.some(dir => !path.isAbsolute(dir))) return gitBin;
+  for (const rawDir of dirs) {
+    const candidate = path.join(rawDir ? path.resolve(cwd, rawDir) : path.resolve(cwd), 'git');
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return gitBin;
+}
 
 export function worktreeFingerprint(repo = process.cwd(), deliveryRoot = path.join(repo, '.orchestrator')) {
-  const git = args => execFileSync('git', args, { cwd: repo, maxBuffer: 128 * 1024 * 1024 });
+  const gitBin = resolveRelativeGit(requireWorkingGit(process.env, { cwd: repo }), process.env, repo);
+  const git = args => execFileSync(gitBin, args, { cwd: repo, maxBuffer: 128 * 1024 * 1024 });
   repo = fs.realpathSync(git(['rev-parse', '--show-toplevel']).toString().trim());
   let ancestor = path.resolve(deliveryRoot);
   const missing = [];
@@ -24,7 +39,7 @@ export function worktreeFingerprint(repo = process.cwd(), deliveryRoot = path.jo
       const stat = fs.lstatSync(file);
       let value;
       if (stat.isDirectory()) {
-        const nested = args => spawnSync('git', ['--git-dir', path.join(file, '.git'), ...args], { encoding: 'utf8' });
+        const nested = args => spawnSync(gitBin, ['--git-dir', path.join(file, '.git'), ...args], { cwd: repo, encoding: 'utf8' });
         const head = nested(['rev-parse', '--verify', '--quiet', 'HEAD']);
         let sha;
         if (head.status === 0) sha = head.stdout.trim();

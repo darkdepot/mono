@@ -10,6 +10,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { currentProduct, folderProduct, productFolder, sameProduct } from "./mono-home.mjs";
+import { withWorkingGitPath } from "./os-tools.mjs";
 import { CONFIG_FILES } from "./settings.mjs";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -694,7 +695,7 @@ export function collectPreparation({ localProjectComments, linearProjects = [], 
 
 export function defaultGhJson(args, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const out = execFileSync("gh", args, {
-    env,
+    env: withWorkingGitPath(env),
     encoding: "utf8",
     timeout: timeoutMs,
     maxBuffer: 64 << 20,

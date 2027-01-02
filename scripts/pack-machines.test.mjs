@@ -9,6 +9,7 @@ import test from 'node:test';
 import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { defaultReleasesRoot } from './pack-releases.mjs';
 import { machinesFile } from './pack-machines.mjs';
+import { MISSING_GIT_MESSAGE, resolveDarwinDeveloperGit } from './os-tools.mjs';
 import { parsePackCliArgs } from './pack-install.mjs';
 import { enqueueUpdateEverywhere, normalizeUpdateRequest, readUpdateStatusEverywhere, runBackgroundUpdate, updateStatusPath } from './pack-update.mjs';
 import { atomicJson, readJson } from './runtime.mjs';
@@ -261,4 +262,52 @@ test('MONO-1314: status without --request-id reports latest failed request and s
   assert.equal(retry.alreadyActive, false);
   assert.notEqual(retry.requestId, second.requestId);
   assert.equal(readJson(updateStatusPath(f.root, retry.requestId)).state, 'queued');
+});
+
+test('MONO-1518: remote host skips unbacked /usr/bin/git shim on macOS and reports MISSING_GIT_MESSAGE when no working git exists', async t => {
+  const realGit = resolveDarwinDeveloperGit(process.env) || (() => {
+    for (const d of String(process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+      const c = path.join(d, 'git');
+      try { fs.accessSync(c, fs.constants.X_OK); if (fs.statSync(c).isFile() && (process.platform !== 'darwin' || fs.realpathSync(c) !== '/usr/bin/git')) return c; } catch {}
+    }
+    return null;
+  })();
+  assert.ok(realGit, 'expected a real git binary on host');
+
+  const f = fixture(t);
+  const tmp = path.dirname(f.nodeBin);
+  const extraGitBin = path.join(tmp, 'extra-git-bin');
+  const emptyBin = path.join(tmp, 'empty-bin');
+  fs.mkdirSync(extraGitBin, { recursive: true });
+  fs.mkdirSync(emptyBin, { recursive: true });
+  fs.symlinkSync(realGit, path.join(extraGitBin, 'git'));
+
+  const isDarwin = process.platform === 'darwin';
+  const altPath = isDarwin ? `/usr/bin:${extraGitBin}:/bin` : `${extraGitBin}:/bin`;
+  const noGitPath = isDarwin ? '/usr/bin:/bin' : emptyBin;
+
+  // Replace fake ssh so the remote host runs with DEVELOPER_DIR=/nonexistent without host /etc/profile noise.
+  const sshBin = path.join(tmp, 'bin', 'ssh');
+  fs.writeFileSync(sshBin, `#!/bin/sh
+export HOME=${JSON.stringify(f.remoteHome)} SHELL=/bin/sh DEVELOPER_DIR=/nonexistent
+case "$*" in
+  *has-alt-git*) export PATH=${JSON.stringify(altPath)} ;;
+  *) export PATH=${JSON.stringify(noGitPath)} ;;
+esac
+exec /bin/sh -s
+`, { mode: 0o755 });
+
+  // 1. Remote host has working git (after unbacked /usr/bin/git on macOS) -> skips shim and succeeds.
+  f.list([{ ssh: 'has-alt-git', path: f.nodeBin }]);
+  const ok = await f.enqueue();
+  assert.equal(ok.code, 0, JSON.stringify(ok));
+  assert.equal(ok.machines[0].ok, true, JSON.stringify(ok.machines[0]));
+
+  // 2. Remote host has no working git -> fails cleanly with MISSING_GIT_MESSAGE, no xcrun error.
+  f.list([{ ssh: 'no-git-mac', path: f.nodeBin }]);
+  const fail = await f.enqueue({ issue: 'MONO-2' });
+  assert.equal(fail.code, 1);
+  assert.equal(fail.machines[0].ok, false);
+  assert.equal(fail.machines[0].reason, MISSING_GIT_MESSAGE);
+  assert.doesNotMatch(fail.machines[0].reason, /xcrun:/i);
 });
