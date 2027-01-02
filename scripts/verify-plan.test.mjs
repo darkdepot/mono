@@ -105,13 +105,12 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     }
   }
   for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 13],
-    ["skills", 5, 11], ["idea-gates", 3, 8], ["pack-install", 25, 1], ["sim-seats", 3, 1],
-    ["validate-workflow", 3, 1]]) {
+    ["skills", 5, 11], ["idea-gates", 3, 8], ["pack-install", 25, 1], ["sim-seats", 3, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
   }
-  for (const id of ["login-preflight", "skills-continuation", "model-routes", "orphan-guard", "decision-storage", "validate-plugin"]) {
+  for (const id of ["login-preflight", "skills-continuation", "model-routes", "orphan-guard", "decision-storage", "validate-plugin", "validate-workflow", "validate-workflow-test"]) {
     assert.ok(ci.units.some((unit) => unit.id === id), `expected ${id} in plan`);
   }
   assert.equal(ci.units.some((unit) => unit.id === "other-tests"), false, "every repo script test is assigned explicitly or to workbench");
@@ -861,10 +860,9 @@ test("local verification scales jobs with performance cores and memory and bound
   assert.ok(packCall && !packCall.includes("--test-concurrency="), packCall);
 });
 
-test("a validate-workflow shard runs its own part and never starts more validators", (t) => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-validator-shard-"));
+test("validate-workflow runs directly without spawning child validators", (t) => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-validator-nospawn-"));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  // Replaces spawn, so a regression is reported instead of flooding the machine.
   const stub = path.join(scratch, "stub.mjs");
   fs.writeFileSync(stub, `import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -872,10 +870,7 @@ cp.spawn = (cmd, args) => { console.log("SPAWN " + args.join(" ")); process.exit
 syncBuiltinESMExports();
 `);
   const validator = fileURLToPath(new URL("./validate-workflow.mjs", import.meta.url));
-  // The last of 1000 parts holds no section, so the run ends at once.
-  const env = { ...process.env, MONO_TEST_SHARD: "1000/1000" };
-  for (const key of ["CI", "MONO_VERIFY_JOBS", "MONO_SECTION_TIMINGS", "MONO_TEST_SHARD_REPORT"]) delete env[key];
-  const result = spawnSync(process.execPath, ["--import", stub, validator, "--full"], { cwd: path.dirname(path.dirname(validator)), env, encoding: "utf8" });
+  const result = spawnSync(process.execPath, ["--import", stub, validator, "--full"], { cwd: path.dirname(path.dirname(validator)), encoding: "utf8" });
   assert.doesNotMatch(result.stdout, /SPAWN/);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });

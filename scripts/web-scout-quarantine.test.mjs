@@ -637,3 +637,22 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'public fa
   assertTempGone(sigSeen);
   assert.throws(() => process.kill(gpid, 0), { code: 'ESRCH' });
 });
+
+test('agents/web-scout.md frontmatter keeps tools inside the quarantine whitelist', () => {
+  const file = path.join(import.meta.dirname, '..', 'agents/web-scout.md');
+  const text = fs.readFileSync(file, 'utf8');
+  const header = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
+  assert.ok(header, 'agents/web-scout.md must start with YAML frontmatter');
+  const fields = Object.fromEntries(
+    header[1].split(/\r?\n/).map(line => {
+      const m = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.+)$/.exec(line);
+      return m ? [m[1], m[2].trim()] : null;
+    }).filter(Boolean),
+  );
+  assert.equal(fields.name, 'web-scout');
+  const list = value => (value ?? '').split(',').map(s => s.trim()).filter(Boolean);
+  const tools = list(fields.tools);
+  assert.ok(tools.length > 0, 'web-scout must declare quarantine tools');
+  assert.ok(tools.every(tool => ['WebSearch', 'WebFetch'].includes(tool)), `unexpected web-scout tools: ${fields.tools}`);
+  assert.equal(list(fields.disallowedTools).some(tool => ['WebSearch', 'WebFetch'].includes(tool)), false);
+});

@@ -18,7 +18,7 @@ const GIB = 1024 ** 3;
 // finish in the middle without bunching up at t=0 (CI plan and digest stay unchanged).
 const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
   ["pack-install", 14], ["delivery-runtime", 14],
-  ["deploy", 14], ["agent-launch", 14], ["validate-workflow", 14],
+  ["deploy", 14], ["agent-launch", 14],
   ["skills", 14],
   ["workbench-deploy-readiness", 14],
   ["workbench-agent", 14], ["workbench-rollback", 14],
@@ -290,7 +290,8 @@ const steps = [
   { id: "workbench-deploy-readiness", weight: [7, 9, 22, 19, 10], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
   { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
   { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
-  { id: "validate-workflow", weight: [24, 24, 24], shards: 3, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "validate-workflow", weight: 1, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "validate-workflow-test", weight: 1, label: "node --test structural workflow validator and read-budget", cmd: "node", cmdArgs: ["--test", "scripts/validate-workflow.test.mjs", "scripts/read-budget.test.mjs"] },
 ];
 
 // Host-only checks run separately outside the portable CI suite (HANDBOOK.md).
