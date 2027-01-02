@@ -868,9 +868,9 @@ test("guard: executable code outside tests and QA recipes has no unlisted python
     }],
     ["native/mono_cli/install_claude.blood", {
       tokens: new Set(["xcode-select"]),
-      reason: "read-only `/usr/bin/xcode-select -p` check (and install hint) mirroring scripts/os-tools.mjs to bypass unbacked macOS `/usr/bin/git` shim without triggering Apple's install UI",
+      reason: "user-facing install hint string mentioning `xcode-select --install`; actual read-only git shim detection lives in native/mono_kit/git.blood",
     }],
-    ["native/mono_sim_seats/proc.blood", {
+    ["native/mono_kit/git.blood", {
       tokens: new Set(["xcode-select"]),
       reason: "read-only `/usr/bin/xcode-select -p` check mirroring scripts/os-tools.mjs to bypass unbacked macOS `/usr/bin/git` shim without triggering Apple's install UI",
     }],

@@ -30,7 +30,6 @@ pub fn need(ok: bool, message: str, code: u8 = EXIT_USAGE) fails { mono_kit.CmdE
 pub fn is_holding(status: str) -> bool { mono_settings.str_in(status, HOLDING_STATUSES) }
 pub fn is_live(status: str) -> bool { mono_settings.str_in(status, LIVE_STATUSES) }
 pub fn is_started(status: str) -> bool { mono_settings.str_in(status, STARTED_STATUSES) }
-pub fn is_terminal(status: str) -> bool { !is_live(status) }
 
 pub fn io_code(e: std.sys.IoError) -> str {
     match e.kind {
@@ -64,13 +63,8 @@ pub fn database_file(dir: str) -> str {
 
 pub fn env_ms(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     let .Some(raw) = std.sys.Env.var(name) else { return fallback }
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return fallback }
-    let parsed: Option<u64> = try std.text.parse_u64(trimmed)
-    match parsed {
-        .Some(v) => if v > 0u64 && v <= 9_007_199_254_740_991u64 { v } else { fallback },
-        .None => fallback,
-    }
+    let value = (try std.text.parse_u64(raw.trim())).ok() ?? 0u64
+    if value > 0u64 && value <= 9_007_199_254_740_991u64 { value } else { fallback }
 }
 
 pub fn format_iso_ms(ts: std.time.Timestamp) -> str {
@@ -92,6 +86,11 @@ pub fn format_utc_display(iso: str) -> str {
 pub fn jset(move obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
     mono_kit.json_set_field(move obj, key, move val)?
 }
+pub fn jset_all(move obj: std.json.Value, fields: Vec<(str, std.json.Value)>) -> std.json.Value fails { mono_kit.CmdError } {
+    let out = move obj
+    for (key, val) in fields { out = jset(move out, key, val.clone())? }
+    out
+}
 
 pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
 pub fn jopt_str(o: Option<str>) -> std.json.Value { match o { .Some(s) => jstr(s), .None => std.json.Value.Null } }
@@ -99,15 +98,25 @@ pub fn jopt_i64(o: Option<i64>) -> std.json.Value { match o { .Some(n) => std.js
 
 pub fn j_str(obj: std.json.Value, key: str) -> str { mono_kit.json_str(obj, key) ?? "" }
 pub fn j_i64(obj: std.json.Value, key: str, fallback: i64 = 0i64) -> i64 {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return fallback }
+    mono_settings.as_js_safe_int(v) ?? fallback
+}
+pub fn j_bool(obj: std.json.Value, key: str) -> bool { mono_settings.path_bool(obj, key) ?? false }
+pub fn is_truthy(obj: std.json.Value, key: str) -> bool {
     match mono_settings.obj_get(obj, key) {
-        .Some(v) => mono_settings.as_js_safe_int(v) ?? fallback,
-        .None => fallback,
+        .None | .Some(std.json.Value.Null) => false,
+        .Some(std.json.Value.Bool { value }) => value,
+        .Some(std.json.Value.Str { value }) => !value.is_empty(),
+        .Some(std.json.Value.Number { value }) => mono_settings.as_js_safe_int(std.json.Value.Number { value }) != .Some(0i64),
+        _ => true,
     }
 }
-pub fn j_bool(obj: std.json.Value, key: str) -> bool {
+pub fn j_display(obj: std.json.Value, key: str) -> Option<str> {
     match mono_settings.obj_get(obj, key) {
-        .Some(v) => v.as_bool() ?? false,
-        .None => false,
+        .Some(std.json.Value.Str { value }) => if value.is_empty() { .None } else { .Some(value.clone()) },
+        .Some(std.json.Value.Number { value }) => .Some(value.text.clone()),
+        .Some(std.json.Value.Bool { value }) => .Some(if value { "true" } else { "false" }),
+        _ => .None,
     }
 }
 pub fn j_nonempty_str(obj: std.json.Value, key: str) -> Option<str> {
@@ -132,15 +141,12 @@ pub struct HoldInput {
     pub product: str = "",
     pub product_name: Option<str> = .None,
     pub seats: i64 = 1i64,
-    pub seats_valid: bool = true,
     pub kind: str = "",
     pub issue: Option<str> = .None,
     pub head: Option<str> = .None,
     pub attempt: Option<i64> = .None,
-    pub attempt_valid: bool = true,
     pub collection: Option<str> = .None,
     pub design: Option<str> = .None,
-    pub design_set: bool = false,
     pub scope: Option<str> = .None,
     pub expectations: Option<str> = .None,
     pub trial: Option<str> = .None,
@@ -150,7 +156,6 @@ pub struct HoldInput {
     pub root: Option<str> = .None,
     pub repo: Option<str> = .None,
     pub session: Option<i64> = .None,
-    pub session_valid: bool = true,
 }
 
 @derive(std.Eq, std.Show)
@@ -178,7 +183,7 @@ priv fn is_abs_path(o: Option<str>) -> bool {
 pub fn validate_request(input: HoldInput) fails { mono_kit.CmdError } {
     let prod_re = mono_kit.compile_re("^[a-z0-9][a-z0-9-]*$")?
     need(regex.is_match(prod_re, input.product), "--product must be a dispatch product slug")?
-    need(input.seats_valid && input.seats >= 1i64, "--seats must be an integer >= 1")?
+    need(input.seats >= 1i64, "--seats must be an integer >= 1")?
     need(mono_settings.str_in(input.kind, KINDS), "--kind must be ${std.text.join(["screen-check", "qa-pass", "pinned", "stand"], ", ")}")?
     let cont_ok = match input.continuation {
         Continuation.Auto => true,
@@ -198,7 +203,7 @@ pub fn validate_request(input: HoldInput) fails { mono_kit.CmdError } {
     need(issue_ok || (input.kind == "pinned" && input.issue.is_none()), "--issue <KEY> required")?
     need(head_ok, "--head <commit> required")?
     if input.kind == "screen-check" {
-        let att_ok = input.attempt_valid && match input.attempt { .Some(n) => n >= 1i64, .None => false }
+        let att_ok = match input.attempt { .Some(n) => n >= 1i64, .None => false }
         need(att_ok, "screen-check: --attempt <n> required")?
         need(is_nonempty_trimmed(input.collection), "screen-check: --collection <collectionId> required")?
         need(is_abs_path(input.root), "screen-check: absolute --root required")?
@@ -253,59 +258,28 @@ pub fn normalize_ticket_key(key: std.json.Value) -> std.json.Value {
     if j_str(key, "kind") == "qa-pass" { without_expectations(key) } else { key.clone() }
 }
 
+priv fn config_mode(raw: std.json.Value, file: str, pack_root: Option<str>) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    mono_settings.qa_recipe_mode(mono_settings.with_qa_choices(raw, mono_settings.choices_beside(file)?)?, pack_root)?
+}
+
 pub fn config_request(file: str, explicit_pack_root: Option<str> = .None) -> ConfigInfo needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     let target = mono_settings.settings_file(file)
     let raw_text = std.sys.Fs.read_text(target) catch {
         std.sys.IoError { kind, path } => fail seat_err("--config $file unreadable: ${io_code(std.sys.IoError { kind, path })}"),
         std.Malformed { .. } => fail seat_err("--config $file unreadable: invalid UTF-8"),
     }
-    let raw = mono_settings.parse_json_file(raw_text, target) catch {
-        e => fail seat_err("--config $file unreadable: ${e.message}"),
-    }
+    let raw = mono_settings.parse_json_file(raw_text, target) catch { e => fail seat_err("--config $file unreadable: ${e.message}") }
     need(raw.is_object(), "--config $file must hold a settings object")?
-
     let pack_root: Option<str> = (try mono_settings.resolve_pack_root(explicit_pack_root)).ok()
-    let choices = mono_settings.choices_beside(file) catch {
-        e => fail seat_err("--config $file: ${e.message}"),
-    }
-    let merged_qa = mono_settings.with_qa_choices(raw, choices) catch {
-        e => fail seat_err("--config $file: ${e.message}"),
-    }
-    let mode = mono_settings.qa_recipe_mode(merged_qa, pack_root) catch {
-        e => fail seat_err("--config $file: ${e.message}"),
-    }
-    let mode_ok = mode == .Some("mobile")
-    let mode_reason = match mode {
-        .Some(m) => "qa.mode $m takes no simulator seat",
-        .None => "no QA recipe with a mode",
-    }
-    need(mode_ok, "--config $file: $mode_reason; only mobile checks wait in this queue")?
-
-    let .Some(product) = mono_settings.product_id(raw) else {
+    let mode = config_mode(raw, file, pack_root) catch { e => fail seat_err("--config $file: ${e.message}") } ?? ""
+    let reason = if mode.is_empty() { "no QA recipe with a mode" } else { "qa.mode $mode takes no simulator seat" }
+    need(mode == "mobile", "--config $file: $reason; only mobile checks wait in this queue")?
+    let .Some(product) = mono_settings.product_id(raw)? else {
         fail seat_err("--config $file: no product id (orchestration.dispatch.product or projectName)", EXIT_USAGE)
     }
-    let product_name = match mono_kit.json_str(raw, "projectName") {
-        .Some(s) => {
-            let trimmed = s.trim()
-            if trimmed.is_empty() { product.clone() } else { move trimmed }
-        },
-        .None => product.clone(),
-    }
-    let default_seats: i64 = match pack_root {
-        .Some(pr) => match (try mono_settings.pack_defaults(pr)) {
-            .Ok(defs) => match mono_settings.get_path(defs, "qa.seats") {
-                .Some(v) => mono_settings.as_js_safe_int(v) ?? 1i64,
-                .None => 1i64,
-            },
-            .Err(_) => 1i64,
-        },
-        .None => 1i64,
-    }
-    let seats: i64 = match mono_settings.get_path(raw, "qa.seats") {
-        .Some(v) => if v.is_null() { default_seats } else { mono_settings.as_js_safe_int(v) ?? default_seats },
-        .None => default_seats,
-    }
-    ConfigInfo { product, product_name, seats }
+    let name = (mono_kit.json_str(raw, "projectName") ?? "").trim().clone()
+    let seats = if mono_settings.get_path(raw, "qa.seats") is .Some(v) { mono_settings.as_js_safe_int(v) ?? 1i64 } else { 1i64 }
+    ConfigInfo { product: product.clone(), product_name: if name.is_empty() { product } else { name }, seats }
 }
 
 priv fn fmt_js_val(v: Option<std.json.Value>) -> str {
@@ -320,79 +294,31 @@ priv fn fmt_js_val(v: Option<std.json.Value>) -> str {
 }
 
 priv fn lacking_checks(evidence: std.json.Value, names: [str]) -> Option<str> {
-    let checks = mono_settings.obj_get(evidence, "checks")
     let gone: Vec<str> = []
-    for i in 0u64..names.len() {
-        let name = names[i]
-        let ok = match checks {
-            .Some(c) => match mono_settings.obj_get(c, name) {
-                .Some(v) => v.as_bool() == .Some(true),
-                .None => false,
-            },
-            .None => false,
-        }
-        if !ok { gone.push(name.clone()) }
-    }
+    for name in names { if mono_settings.path_bool(evidence, "checks.$name") != .Some(true) { gone.push(name.clone()) } }
     if gone.is_empty() { .None } else { .Some("evidence lacks confirmed checks: ${std.text.join(gone, ", ")}") }
 }
 
 pub fn stop_problem(ticket: std.json.Value, evidence: std.json.Value) -> Option<str> {
     if !evidence.is_object() { return .Some("evidence must be a JSON object") }
-    let tid = j_str(ticket, "id")
-    let ev_ticket = mono_settings.obj_get(evidence, "ticket")
-    if (match ev_ticket { .Some(v) => v.as_str() == .Some(tid.clone()), .None => false }) == false {
-        return .Some("evidence names ticket ${fmt_js_val(ev_ticket)}, not $tid")
-    }
-    let ready_at = j_nonempty_str(ticket, "readyAt")
-    if ready_at.is_none() {
-        let ticket_attempt = mono_settings.obj_get(ticket, "attempt")
-        let ev_attempt = mono_settings.obj_get(evidence, "attempt")
-        let same_att = match (ev_attempt, ticket_attempt) {
-            (.Some(a), .Some(b)) => a == b,
-            (.None, .None) => true,
-            _ => false,
-        }
-        if !same_att {
-            return .Some("evidence must name the start attempt ${fmt_js_val(ticket_attempt)}")
-        }
-        let ev_run = mono_settings.obj_get(evidence, "run")
-        match ev_run {
-            .None | .Some(std.json.Value.Null) => return lacking_checks(evidence, ["noRunForAttempt", "portFree"]),
-            .Some(std.json.Value.Str { value }) => {
-                if value.trim().is_empty() { return .Some("evidence run must be a run id or null") }
-                return lacking_checks(evidence, ["runFinished", "resourcesGone"])
-            },
-            _ => return .Some("evidence run must be a run id or null"),
-        }
-    }
-    let ticket_udid = mono_settings.obj_get(ticket, "udid")
-    let ev_udid = mono_settings.obj_get(evidence, "udid")
-    let same_udid = match (ev_udid, ticket_udid) {
-        (.Some(a), .Some(b)) => a == b,
-        (.None, .None) => true,
-        _ => false,
-    }
-    if !same_udid {
-        return .Some("evidence names simulator ${fmt_js_val(ev_udid)}, not ${fmt_js_val(ticket_udid)}")
-    }
-    if j_nonempty_str(ticket, "run") is .Some(trun) {
-        let ev_run = mono_settings.obj_get(evidence, "run")
-        if (match ev_run { .Some(v) => v.as_str() == .Some(trun.clone()), .None => false }) == false {
-            return .Some("evidence names run ${fmt_js_val(ev_run)}, not $trun")
-        }
+    if mono_settings.obj_get(evidence, "ticket") != mono_settings.obj_get(ticket, "id") { return .Some("evidence names ticket ${fmt_js_val(mono_settings.obj_get(evidence, "ticket"))}, not ${fmt_js_val(mono_settings.obj_get(ticket, "id"))}") }
+    let run = mono_settings.obj_get(evidence, "run")
+    let run_id = match run { .Some(v) => v.as_str() ?? "", .None => "" }
+    let null_run = run == .Some(std.json.Value.Null)
+    if !is_truthy(ticket, "readyAt") {
+        if mono_settings.obj_get(evidence, "attempt") != mono_settings.obj_get(ticket, "attempt") { return .Some("evidence must name the start attempt ${fmt_js_val(mono_settings.obj_get(ticket, "attempt"))}") }
+        if run.is_none() || null_run { return lacking_checks(evidence, ["noRunForAttempt", "portFree"]) }
+        if run_id.trim().is_empty() { return .Some("evidence run must be a run id or null") }
         return lacking_checks(evidence, ["runFinished", "resourcesGone"])
     }
-    let ev_run = mono_settings.obj_get(evidence, "run")
-    match ev_run {
-        .Some(std.json.Value.Str { value }) => {
-            if !value.trim().is_empty() { return lacking_checks(evidence, ["runFinished", "resourcesGone"]) }
-            return .Some("evidence run must be the found run id or null")
-        },
-        .Some(std.json.Value.Null) => (),
-        _ => return .Some("evidence run must be the found run id or null"),
+    if mono_settings.obj_get(evidence, "udid") != mono_settings.obj_get(ticket, "udid") { return .Some("evidence names simulator ${fmt_js_val(mono_settings.obj_get(evidence, "udid"))}, not ${fmt_js_val(mono_settings.obj_get(ticket, "udid"))}") }
+    if is_truthy(ticket, "run") {
+        let ticket_run = mono_settings.obj_get(ticket, "run")
+        if run != ticket_run { return .Some("evidence names run ${fmt_js_val(run)}, not ${fmt_js_val(ticket_run)}") }
+        return lacking_checks(evidence, ["runFinished", "resourcesGone"])
     }
-    if j_i64(ticket, "seats", 1i64) != 1i64 {
-        return .Some("a product with several seats needs the run id to confirm the stop")
-    }
+    if !run_id.trim().is_empty() { return lacking_checks(evidence, ["runFinished", "resourcesGone"]) }
+    if !null_run { return .Some("evidence run must be the found run id or null") }
+    if j_i64(ticket, "seats", 0i64) != 1i64 { return .Some("a product with several seats needs the run id to confirm the stop") }
     lacking_checks(evidence, ["groupStopped", "portSilent", "simulatorGone"])
 }

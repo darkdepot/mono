@@ -10,7 +10,7 @@ pub fn agy_plugin_dir(home: str) -> str {
 }
 
 pub fn find_agy_binary(home: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if find_executable_in_path("agy") is .Some(p) { return .Some(move p) }
+    if mono_kit.find_executable_in_path("agy") is .Some(p) { return .Some(move p) }
     let local_bin = std.path.join_in(.Posix, std.path.join_in(.Posix, std.path.join_in(.Posix, home, ".local"), "bin"), "agy")
     if mono_kit.stat_follow(local_bin) is .Some(st) {
         if st.kind == std.sys.FileKind.File && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16) {

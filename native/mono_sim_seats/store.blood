@@ -7,9 +7,9 @@ pub struct DbState {
     pub tickets: Map<str, std.json.Value>,
 }
 
-@derive(Copy)
 pub struct StoreCtx {
     pub warned_machine: bool = false,
+    pub checked_dir: Option<str> = .None,
     pub now_override: Option<std.time.Timestamp> = .None,
 }
 
@@ -26,17 +26,19 @@ priv fn probe_dir_writable(dir: str) needs { std.sys.Fs, std.sys.Process, std.sy
     std.sys.Fs.remove(probe)?
 }
 
-pub fn require_dir(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+pub fn require_dir(dir: str, mut ctx: StoreCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) catch {
         e => fail seat_err("sim seats directory $dir unavailable (${io_code(e)}); hold creates it", EXIT_ERROR),
     }
     need(st.kind == std.sys.FileKind.Dir, "sim seats directory $dir is not a directory", EXIT_ERROR)?
+    if ctx.checked_dir == .Some(dir.clone()) { return }
     probe_dir_writable(dir) catch {
         e => fail seat_err("sim seats directory $dir cannot be written (${io_code(e)}); no seat is granted", EXIT_ERROR),
     }
+    ctx.checked_dir = .Some(dir.clone())
 }
 
-pub fn ensure_dir(dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+pub fn ensure_dir(dir: str, mut ctx: StoreCtx) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
     if !mono_kit.is_dir_follow(dir) {
         if mono_kit.exists_follow(dir) {
             fail seat_err("sim seats directory $dir cannot be created or written (EEXIST); no seat is granted", EXIT_ERROR)
@@ -45,23 +47,17 @@ pub fn ensure_dir(dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, st
             e => fail seat_err("sim seats directory $dir cannot be created or written (${e.message}); no seat is granted", EXIT_ERROR),
         }
     }
+    if ctx.checked_dir == .Some(dir.clone()) { return }
     probe_dir_writable(dir) catch {
         e => fail seat_err("sim seats directory $dir cannot be created or written (${io_code(e)}); no seat is granted", EXIT_ERROR),
     }
+    ctx.checked_dir = .Some(dir.clone())
 }
 
 pub fn machine_seats(dir: str, mut ctx: StoreCtx) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
     let path = std.path.join_in(.Posix, dir, "machine.json")
-    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
-    if raw_opt is .Some(raw) {
-        if (try std.json.Value.parse(raw)) is .Ok(val) {
-            if mono_settings.obj_get(val, "seats") is .Some(sv) {
-                if mono_settings.as_js_safe_int(sv) is .Some(n) {
-                    if n >= 1i64 { return n }
-                }
-            }
-        }
-    }
+    let seats = match (try mono_kit.read_json(path)) { .Ok(val) => j_i64(val, "seats"), .Err(_) => 0i64 }
+    if seats >= 1i64 { return seats }
     if !ctx.warned_machine {
         ctx.warned_machine = true
         std.sys.Stdio.eprintln("mono sim seats: $path missing or invalid; the machine has 1 seat")
@@ -69,140 +65,97 @@ pub fn machine_seats(dir: str, mut ctx: StoreCtx) -> i64 needs { std.sys.Fs, std
     1i64
 }
 
-priv fn db_err(dir: str, msg: str) -> mono_kit.CmdError {
-    seat_err("sim seats database ${database_file(dir)} cannot be opened or written ($msg); no seat is granted", EXIT_ERROR)
-}
-
-priv fn init_open_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let cur = db.query("PRAGMA journal_mode")?
-    let cur_mode = match cur.cell(0u64, 0u64) { .Some(v) => std.text.lower(v.as_str() ?? ""), .None => "" }
-    let mode = if cur_mode == "wal" {
-        "wal"
-    } else {
-        let set = db.query("PRAGMA journal_mode = WAL")?
-        match set.cell(0u64, 0u64) { .Some(v) => std.text.lower(v.as_str() ?? ""), .None => "" }
-    }
+// Switching to WAL or creating the schema on a stale handle can answer Busy: the handle is reopened until the deadline.
+priv fn open_ready(path: str, begin: bool) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer db.close()
+    let mode = std.text.lower(text_cell(db.query("PRAGMA journal_mode")?, 0u64, 0u64))
+    if mode != "wal" { mode = std.text.lower(text_cell(db.query("PRAGMA journal_mode = WAL")?, 0u64, 0u64)) }
     if mode != "wal" { fail bsqlite.Error.Unsupported }
-    let _ = db.exec("PRAGMA synchronous = FULL")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, body TEXT NOT NULL)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS keys (base TEXT PRIMARY KEY, id TEXT NOT NULL)")?
+    for sql in [
+        "PRAGMA synchronous = FULL",
+        "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS keys (base TEXT PRIMARY KEY, id TEXT NOT NULL)",
+    ] { let _ = db.exec(sql)? }
+    db.set_busy_timeout(std.time.millis(BUSY_MS.to_i64()))
+    if begin { let _ = db.exec("BEGIN IMMEDIATE")? }
+    db
 }
 
-pub fn open_database(dir: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { mono_kit.CmdError } {
+pub fn open_database(dir: str, begin: bool = false) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { mono_kit.CmdError } {
     let path = database_file(dir)
     let deadline_ns = std.sys.Clock.now() + (BUSY_MS * 1_000_000u64)
     loop {
-        let db = match (try bsqlite.Database.open_rw(path)) {
-            .Ok(opened) => opened,
-            .Err(bsqlite.Error.Busy) => {
-                if std.sys.Clock.now() >= deadline_ns { fail db_err(dir, bsqlite.error_text(bsqlite.Error.Busy)) }
-                std.time.sleep(std.time.millis(10i64))
-                continue
-            },
-            .Err(e) => fail db_err(dir, bsqlite.error_text(e)),
-        }
-        match (try init_open_db(mut db)) {
-            .Ok(_) => {
-                db.set_busy_timeout(std.time.millis(BUSY_MS.to_i64()))
-                return db
-            },
-            .Err(bsqlite.Error.Busy) => {
-                db.close()
-                if std.sys.Clock.now() >= deadline_ns { fail db_err(dir, bsqlite.error_text(bsqlite.Error.Busy)) }
-                std.time.sleep(std.time.millis(10i64))
-                continue
-            },
-            .Err(e) => {
-                db.close()
-                fail db_err(dir, bsqlite.error_text(e))
+        match (try open_ready(path, begin)) {
+            .Ok(db) => return db,
+            .Err(e) => if e != bsqlite.Error.Busy || std.sys.Clock.now() >= deadline_ns {
+                fail seat_err("sim seats database $path cannot be opened or written (${bsqlite.error_text(e)}); no seat is granted")
             },
         }
+        std.time.sleep(std.time.millis(10i64))
     }
+}
+
+priv fn text_cell(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    match rows.cell(r, c) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+priv fn rows_of(mut db: bsqlite.Database, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    db.query(sql) catch { e => fail seat_err(bsqlite.error_text(e)) }
+}
+
+priv fn req_text(rows: bsqlite.RowSet, r: u64, c: u64, what: str) -> str fails { mono_kit.CmdError } {
+    let .Some(v) = rows.cell(r, c) else { fail seat_err("corrupt $what: missing cell") }
+    let .Some(s) = v.as_str() else { fail seat_err("corrupt $what: expected text") }
+    s
 }
 
 pub fn read_state(mut db: bsqlite.Database) -> DbState needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    let seq: i64 = 0i64
-    let rev: i64 = 0i64
-    let meta_rows = db.query("SELECT k, v FROM meta") catch { e => fail seat_err(bsqlite.error_text(e), EXIT_ERROR) }
-    for r in 0u64..meta_rows.len() {
-        let k = match meta_rows.cell(r, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
-        let v = match meta_rows.cell(r, 1u64) { .Some(c) => c.as_i64() ?? 0i64, .None => 0i64 }
-        if k == "seq" { seq = v }
-        else if k == "rev" { rev = v }
+    let state = DbState { seq: 0i64, rev: 0i64, keys: Map.new<str, str>(), tickets: Map.new<str, std.json.Value>() }
+    let meta = rows_of(mut db, "SELECT k, v FROM meta")?
+    for r in 0u64..meta.len() {
+        let k = req_text(meta, r, 0u64, "meta.k")?
+        if k == "seq" || k == "rev" {
+            let v = match meta.cell(r, 1u64) {
+                .Some(c) => match c.as_i64() { .Some(n) => n, .None => fail seat_err("corrupt meta.$k: expected integer") },
+                .None => fail seat_err("corrupt meta.$k: missing value"),
+            }
+            if k == "seq" { state.seq = v } else { state.rev = v }
+        }
     }
-    let tickets = Map.new<str, std.json.Value>()
-    let t_rows = db.query("SELECT id, body FROM tickets") catch { e => fail seat_err(bsqlite.error_text(e), EXIT_ERROR) }
-    for r in 0u64..t_rows.len() {
-        let id = match t_rows.cell(r, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
-        let body = match t_rows.cell(r, 1u64) { .Some(v) => v.as_str() ?? "", .None => "" }
-        let parsed = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail seat_err("corrupt ticket JSON for $id", EXIT_ERROR) }
-        tickets.insert(move id, move parsed)
+    let tickets = rows_of(mut db, "SELECT id, body FROM tickets")?
+    for r in 0u64..tickets.len() {
+        let id = req_text(tickets, r, 0u64, "tickets.id")?
+        let raw = req_text(tickets, r, 1u64, "tickets.body for $id")?
+        let body = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail seat_err("corrupt ticket JSON for $id") }
+        if !body.is_object() { fail seat_err("corrupt ticket JSON for $id: expected object") }
+        state.tickets.insert(move id, move body)
     }
-    let keys = Map.new<str, str>()
-    let k_rows = db.query("SELECT base, id FROM keys") catch { e => fail seat_err(bsqlite.error_text(e), EXIT_ERROR) }
-    for r in 0u64..k_rows.len() {
-        let base = match k_rows.cell(r, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
-        let id = match k_rows.cell(r, 1u64) { .Some(v) => v.as_str() ?? "", .None => "" }
-        keys.insert(move base, move id)
+    let keys = rows_of(mut db, "SELECT base, id FROM keys")?
+    for r in 0u64..keys.len() {
+        state.keys.insert(req_text(keys, r, 0u64, "keys.base")?, req_text(keys, r, 1u64, "keys.id")?)
     }
-    DbState { seq, rev, keys, tickets }
+    state
 }
 
-pub fn write_state(
-    mut db: bsqlite.Database,
-    mut state: DbState,
-    before_tickets: Map<str, str>,
-    before_keys: Map<str, str>,
-) needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    let next_rev = state.rev + 1i64
-    let ticket_ids: Vec<str> = []
-    for k in state.tickets.keys_view() { ticket_ids.push(k.clone()) }
-    for id in ticket_ids {
-        let .Some(t) = state.tickets.lookup(id) else { continue }
-        let body = t.encode()
-        if before_tickets.lookup(id) != .Some(body.clone()) {
-            let _ = db.exec_params(
-                "INSERT INTO tickets (id, body) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET body = excluded.body",
-                [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(body)],
-            ) catch { e => fail seat_err(bsqlite.error_text(e), EXIT_ERROR) }
-        }
+// Writes the changed tickets and keys with a new revision; an unchanged state writes nothing.
+pub fn write_state(mut db: bsqlite.Database, mut state: DbState, before: DbState) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let puts: Vec<(str, bsqlite.OwnedVal, bsqlite.OwnedVal)> = []
+    for (id, ticket) in state.tickets.entries() {
+        let body = ticket.encode()
+        let same = match before.tickets.lookup(id) { .Some(old) => old.encode() == body, .None => false }
+        if !same { puts.push(("tickets (id, body) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET body = excluded.body", bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(body))) }
     }
-    let key_bases: Vec<str> = []
-    for k in state.keys.keys_view() { key_bases.push(k.clone()) }
-    for base in key_bases {
-        let .Some(id) = state.keys.lookup(base) else { continue }
-        if before_keys.lookup(base) != .Some(id.clone()) {
-            let _ = db.exec_params(
-                "INSERT INTO keys (base, id) VALUES (?, ?) ON CONFLICT (base) DO UPDATE SET id = excluded.id",
-                [bsqlite.OwnedVal.text(base), bsqlite.OwnedVal.text(id)],
-            ) catch { e => fail seat_err(bsqlite.error_text(e), EXIT_ERROR) }
-        }
+    for (base, id) in state.keys.entries() {
+        if before.keys.lookup(base) != .Some(id.clone()) { puts.push(("keys (base, id) VALUES (?, ?) ON CONFLICT (base) DO UPDATE SET id = excluded.id", bsqlite.OwnedVal.text(base), bsqlite.OwnedVal.text(id))) }
     }
-    let _ = db.exec_params(
-        "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
-        [bsqlite.OwnedVal.text("seq"), bsqlite.OwnedVal.Int(state.seq)],
-    ) catch { e => fail seat_err(bsqlite.error_text(e), EXIT_ERROR) }
-    let _ = db.exec_params(
-        "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
-        [bsqlite.OwnedVal.text("rev"), bsqlite.OwnedVal.Int(next_rev)],
-    ) catch { e => fail seat_err(bsqlite.error_text(e), EXIT_ERROR) }
-    state.rev = next_rev
-}
-
-pub fn list_tickets(dir: str) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Clock } fails { mono_kit.CmdError } {
-    if !mono_kit.exists_follow(database_file(dir)) { return [] }
-    let db = open_database(dir)?
-    let res = try {
-        let rows = db.query("SELECT body FROM tickets") catch { e => fail seat_err(bsqlite.error_text(e), EXIT_ERROR) }
-        let out: Vec<std.json.Value> = []
-        for r in 0u64..rows.len() {
-            let body = match rows.cell(r, 0u64) { .Some(v) => v.as_str() ?? "", .None => "" }
-            let parsed = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail seat_err("corrupt ticket JSON", EXIT_ERROR) }
-            out.push(move parsed)
-        }
-        out
+    if puts.is_empty() && state.seq == before.seq { return }
+    state.rev = state.rev + 1i64
+    for (k, v) in [("seq", state.seq), ("rev", state.rev)] {
+        puts.push(("meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", bsqlite.OwnedVal.text(k), bsqlite.OwnedVal.Int(v)))
     }
-    db.close()
-    res?
+    for (sql, a, b) in puts {
+        let _ = db.exec_params("INSERT INTO $sql", [a.clone(), b.clone()]) catch { e => fail seat_err(bsqlite.error_text(e)) }
+    }
 }

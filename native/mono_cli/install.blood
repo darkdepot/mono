@@ -226,7 +226,7 @@ pub fn probe_pid_lstart(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env
     if pid == 0u64 { return .None }
     let ps_bin = if mono_kit.is_file_follow("/bin/ps") { "/bin/ps" }
         else if mono_kit.is_file_follow("/usr/bin/ps") { "/usr/bin/ps" }
-        else { match find_executable_in_path("ps") { .Some(p) => p, .None => return .None } }
+        else { match mono_kit.find_executable_in_path("ps") { .Some(p) => p, .None => return .None } }
     let env = mono_kit.env_with_overrides([("LC_TIME", "C"), ("TZ", "UTC")], ["LC_ALL"])
     for attempt in 0u64..3u64 {
         let out = mono_kit.run_cmd(ps_bin, ["-p", "$pid", "-o", "lstart="], mono_kit.RunOptions { env: .Some(env.clone()), timeout_ms: 10_000u64 }) catch {
@@ -332,7 +332,7 @@ pub fn run_cmd_interruptible(
 }
 
 priv fn download_to_file(url: str, dest: str, strict_https: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
-    let .Some(curl_bin) = find_executable_in_path("curl") else { fail mono_kit.err("не найден curl для скачивания $url") }
+    let .Some(curl_bin) = mono_kit.find_executable_in_path("curl") else { fail mono_kit.err("не найден curl для скачивания $url") }
     let args: Vec<str> = ["-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "30"]
     if strict_https { for f in ["--proto", "=https", "--proto-redir", "=https"] { args.push(f.clone()) } }
     for x in ["-o", dest.clone(), "--", url.clone()] { args.push(x.clone()) }
@@ -351,7 +351,7 @@ priv fn download_verified(url: str, dest: str, expected_sha: str, label: str, st
 }
 
 pub fn extract_tar_gz_safe(archive_path: str, dest_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
-    let .Some(tar_bin) = find_executable_in_path("tar") else { fail mono_kit.err("не найден tar для распаковки архива") }
+    let .Some(tar_bin) = mono_kit.find_executable_in_path("tar") else { fail mono_kit.err("не найден tar для распаковки архива") }
     let opts = mono_kit.RunOptions { timeout_ms: DOWNLOAD_TIMEOUT_MS }
     let list_out = mono_kit.run_cmd(tar_bin, ["-tzf", archive_path.clone()], opts)?
     let verb_out = mono_kit.run_cmd(tar_bin, ["-tvzf", archive_path.clone()], opts)?

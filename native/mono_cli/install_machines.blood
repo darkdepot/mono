@@ -628,7 +628,7 @@ pub fn run_remote_machines_with_timeout(
     if specs.is_empty() {
         return RemoteMachinesResult { machines: [], summaries: [], exit_code: 0u8 }
     }
-    let .Some(ssh_bin) = find_executable_in_path("ssh") else {
+    let .Some(ssh_bin) = mono_kit.find_executable_in_path("ssh") else {
         return fail_all_machines(specs, "команда ssh не найдена в PATH")
     }
     let launcher_src = locate_bin_mono(ctx) catch {

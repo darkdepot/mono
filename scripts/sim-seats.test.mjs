@@ -412,3 +412,116 @@ test('crash (kill -9 mid-write) and legacy SQLite DB (trials/journal + unknown f
   assert.deepEqual(chkCrash.prepare('SELECT id FROM tickets').all().map(r => r.id), [heldId]);
   chkCrash.close();
 });
+
+test('corrupt/mistyped DB fields, symlinks, and waiting hold single write-probe leave disk intact on refusal', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const owner = session(t);
+  const baseTicket = (overrides = {}) => ({
+    id: 't1', generation: 1,
+    key: { product: 'app', kind: 'stand', continuation: 0, issue: 'APP-1', label: null, launch: 'l-APP-1' },
+    seq: 1, product: 'app', productName: 'App', seats: 1, kind: 'stand', issue: 'APP-1', label: null, root: null, repo: null,
+    session: { pid: owner.pid, procStart: null }, status: 'ready',
+    requestedAt: '2026-01-01T00:00:00.000Z', grantedAt: '2026-01-01T00:00:01.000Z', startingAt: '2026-01-01T00:00:02.000Z', readyAt: '2026-01-01T00:00:03.000Z',
+    announced: true, attempt: 'a1', run: null, udid: 'UDID-1', awaitingStop: null, checks: [], verdicts: [], closedAt: null,
+    ...overrides,
+  });
+  const seedDb = (dir, { tickets = [], keys = [], meta = [['seq', 1], ['rev', 1]] } = {}) => {
+    const db = new DatabaseSync(path.join(dir, 'seats.db'));
+    db.exec(`PRAGMA journal_mode = WAL;
+      CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+      CREATE TABLE tickets (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE keys (base TEXT PRIMARY KEY, id TEXT NOT NULL);`);
+    for (const [k, v] of meta) db.prepare('INSERT INTO meta (k, v) VALUES (?, ?)').run(k, v);
+    for (const [id, b] of tickets) db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?)').run(id, typeof b === 'string' ? b : JSON.stringify(b));
+    for (const [b, id] of keys) db.prepare('INSERT INTO keys (base, id) VALUES (?, ?)').run(b, id);
+    db.close();
+  };
+  const dumpRows = dir => {
+    const db = new DatabaseSync(path.join(dir, 'seats.db'), { readOnly: true });
+    try {
+      return JSON.stringify({
+        meta: db.prepare('SELECT k, v FROM meta ORDER BY k').all(),
+        tickets: db.prepare('SELECT id, body FROM tickets ORDER BY id').all(),
+        keys: db.prepare('SELECT base, id FROM keys ORDER BY base').all(),
+      });
+    } finally { db.close(); }
+  };
+
+  // checks={} refuses mark --check without modifying disk
+  const dChecks = seatsDir(t, 2);
+  seedDb(dChecks, { tickets: [['t1', baseTicket({ checks: {} })]] });
+  const beforeChecks = dumpRows(dChecks);
+  assert.equal(runSeats(dChecks, ['mark', '--ticket', 't1', '--check', 'started', '--udid', 'UDID-1', '--evidence', 'ev1']).status, EXIT.error);
+  assert.equal(dumpRows(dChecks), beforeChecks);
+
+  // verdicts={} refuses verdict and hold --continuation auto without modifying disk
+  const dVerdicts = seatsDir(t, 2);
+  const tid = ticketOf(runSeats(seatsDir(t, 2), standArgs('APP-1'), { session: owner }).stdout);
+  seedDb(dVerdicts, {
+    tickets: [[tid, baseTicket({ id: tid, status: 'stopped', closedAt: '2026-01-01T00:05:00.000Z', verdicts: {} })]],
+    keys: [[tid, tid]],
+  });
+  const beforeVerdicts = dumpRows(dVerdicts);
+  assert.equal(runSeats(dVerdicts, ['verdict', '--ticket', tid, '--outcome', 'passed']).status, EXIT.error);
+  assert.equal(runSeats(dVerdicts, [...standArgs('APP-1'), '--continuation', 'auto'], { session: owner }).status, EXIT.error);
+  assert.equal(dumpRows(dVerdicts), beforeVerdicts);
+
+  // seats="bad" fails closed on no-run stopped (exit 7 awaiting-stop)
+  const dSeats = seatsDir(t, 2);
+  seedDb(dSeats, { tickets: [['t1', baseTicket({ seats: 'bad', run: null })]] });
+  const evFile = path.join(dSeats, 'ev.json');
+  fs.writeFileSync(evFile, JSON.stringify({ ticket: 't1', udid: 'UDID-1', run: null, checks: { groupStopped: true, portSilent: true, simulatorGone: true } }));
+  assert.equal(runSeats(dSeats, ['stopped', '--ticket', 't1', '--evidence', evFile]).status, EXIT.notConfirmed);
+
+  // Non-object ticket body (null / []) and non-int meta.seq refuse cleanly without modifying disk
+  for (const [label, seed] of [
+    ['null-body', { tickets: [['t1', 'null']] }],
+    ['array-body', { tickets: [['t1', '[]']] }],
+    ['bad-seq', { meta: [['seq', 'bad'], ['rev', 1]] }],
+  ]) {
+    const d = seatsDir(t, 2);
+    seedDb(d, seed);
+    const snap = dumpRows(d);
+    assert.equal(runSeats(d, ['status']).status, EXIT.error, label);
+    assert.equal(dumpRows(d), snap, label);
+  }
+
+  // Numeric fields instead of strings render cleanly in status
+  const dNum = seatsDir(t, 1);
+  seedDb(dNum, {
+    tickets: [
+      ['t1', baseTicket({ id: 't1', status: 'ready', issue: 42, productName: 99, seats: 1 })],
+      ['t2', baseTicket({ id: 't2', seq: 2, status: 'waiting', issue: 77, productName: 99, seats: 1, requestedAt: '2026-01-01T00:01:00.000Z' })],
+    ],
+  });
+  const numStatus = runSeats(dNum, ['status']);
+  assert.equal(numStatus.status, EXIT.ok);
+  assert.match(numStatus.stdout, /`77` ждёт места для проверки на симуляторе: места 99 1 из 1 \(`42`\)/);
+
+  // Symlink instead of seats.db (pointing to real DB or dangling) refuses cleanly without touching target
+  const dReal = seatsDir(t, 2);
+  seedDb(dReal, { tickets: [['t1', baseTicket()]] });
+  const realSnap = dumpRows(dReal);
+  const dSym = seatsDir(t, 2);
+  fs.symlinkSync(path.join(dReal, 'seats.db'), path.join(dSym, 'seats.db'));
+  assert.equal(runSeats(dSym, ['show', '--ticket', 't1']).status, EXIT.error);
+  assert.equal(runSeats(dSym, ['status']).status, EXIT.error);
+  assert.equal(dumpRows(dReal), realSnap);
+
+  const dDang = seatsDir(t, 2);
+  const dangTarget = path.join(dDang, 'never-created.db');
+  fs.symlinkSync(dangTarget, path.join(dDang, 'seats.db'));
+  assert.equal(runSeats(dDang, standArgs('APP-1'), { session: owner }).status, EXIT.error);
+  assert.equal(fs.existsSync(dangTarget), false);
+
+  // Waiting hold probes dir writability once and leaves no .sim-seats-w-* files
+  const dProbe = seatsDir(t, 1);
+  const holder = ticketOf(runSeats(dProbe, standArgs('APP-1'), { session: owner }).stdout);
+  const waiter = startSeats(t, dProbe, standArgs('APP-2'), { session: owner });
+  await until(() => readTickets(dProbe).length === 2);
+  await new Promise(r => setTimeout(r, 150));
+  assert.deepEqual(fs.readdirSync(dProbe).filter(n => n.startsWith('.sim-seats-w-')), []);
+  assert.equal(runSeats(dProbe, ['end', '--ticket', holder]).status, EXIT.ok);
+  assert.equal((await waiter).status, EXIT.ok);
+  assert.deepEqual(fs.readdirSync(dProbe).filter(n => n.startsWith('.sim-seats-w-')), []);
+});

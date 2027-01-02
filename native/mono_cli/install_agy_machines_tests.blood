@@ -577,7 +577,7 @@ test "review #1162 fixes: missing archive in SHA256SUMS, keep corrupted dir unti
 }
 
 priv fn find_blood_bin() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if find_executable_in_path("blood") is .Some(b) { return .Some(move b) }
+    if mono_kit.find_executable_in_path("blood") is .Some(b) { return .Some(move b) }
     if std.sys.Env.var("HOME") is .Some(h) {
         let cand = std.path.join_in(.Posix, h, ".blood/bin/blood")
         if mono_kit.is_file_follow(cand) { return .Some(move cand) }
@@ -1056,7 +1056,7 @@ priv fn wait_exit_code_with_deadline(move child: std.sys.IoChild, timeout_ms: u6
 
 test "pty delegation prompt: parent asks once and forwards explicit flag without SIGTTIN hang" {
     provide { std.sys.Host, mono_posix.LivePosixOps } {
-        let .Some(script_bin) = find_executable_in_path("script") else { assert false; return }
+        let .Some(script_bin) = mono_kit.find_executable_in_path("script") else { assert false; return }
         let dir = std.r#test.TempDir.with_prefix("mono-pty-prompt-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -1096,7 +1096,7 @@ test "pty delegation prompt: parent asks once and forwards explicit flag without
 
 test "ssh cancel signals: all 3 signals direct+delegated on delayed ssh" {
     provide { std.sys.Host, mono_posix.LivePosixOps } {
-        let .Some(script_bin) = find_executable_in_path("script") else { assert false; return }
+        let .Some(script_bin) = mono_kit.find_executable_in_path("script") else { assert false; return }
         let dir = std.r#test.TempDir.with_prefix("mono-ssh-signals-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()

@@ -19,14 +19,11 @@ priv fn parse_flag_map(args: Vec<str>, start: u64) -> Map<str, str> fails { mono
     out
 }
 
-priv fn parse_strict_i64(raw: str) -> Option<i64> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return .None }
-    let parsed: Option<i64> = try std.num.parse_i64(trimmed)
-    match parsed {
-        .Some(v) => if v >= -9_007_199_254_740_991i64 && v <= 9_007_199_254_740_991i64 { .Some(v) } else { .None },
-        .None => .None,
-    }
+// A number flag; a value that is not a safe integer becomes -1, which every check refuses.
+priv fn int_flag(flags: Map<str, str>, name: str) -> Option<i64> {
+    let .Some(raw) = flags.lookup(name) else { return .None }
+    let value: i64 = (try std.num.parse_i64(raw.trim())).ok() ?? -1i64
+    .Some(if value > 9_007_199_254_740_991i64 { -1i64 } else { value })
 }
 
 priv fn exit_label(code: u8) -> str {
@@ -53,7 +50,7 @@ priv fn format_result_line(command: str, res: mono_sim_seats.TransitionResult) -
         "status=${mono_sim_seats.j_str(res.ticket, "status")}",
         "product=${mono_sim_seats.j_str(res.ticket, "product")}",
     ]
-    if mono_sim_seats.j_nonempty_str(res.ticket, "issue") is .Some(iss) {
+    if mono_sim_seats.j_display(res.ticket, "issue") is .Some(iss) {
         parts.push("issue=$iss")
     }
     if res.problem is .Some(prob) {
@@ -63,64 +60,33 @@ priv fn format_result_line(command: str, res: mono_sim_seats.TransitionResult) -
 }
 
 priv fn build_hold_input(flags: Map<str, str>) -> mono_sim_seats.HoldInput needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
-    let input = mono_sim_seats.HoldInput {}
-    if flags.lookup("config") is .Some(cfg_raw) {
-        mono_sim_seats.need(
-            flags.lookup("product").is_none() && flags.lookup("seats").is_none() && flags.lookup("product-name").is_none(),
-            "hold: --config replaces --product, --product-name and --seats",
-        )?
-        let cfg_path = mono_kit.resolve_abs(cfg_raw)?
-        let info = mono_sim_seats.config_request(cfg_path)?
+    let input = mono_sim_seats.HoldInput {
+        product: flags.lookup("product") ?? "",
+        product_name: flags.lookup("product-name"),
+        seats: int_flag(flags, "seats") ?? 1i64,
+        kind: flags.lookup("kind") ?? "",
+        issue: flags.lookup("issue"),
+        head: flags.lookup("head"),
+        attempt: int_flag(flags, "attempt"),
+        collection: flags.lookup("collection"),
+        design: flags.lookup("design"),
+        scope: flags.lookup("scope"),
+        expectations: flags.lookup("expectations"),
+        trial: flags.lookup("trial"),
+        label: flags.lookup("label"),
+        launch: flags.lookup("launch"),
+        continuation: if flags.lookup("continuation") == .Some("auto") { mono_sim_seats.Continuation.Auto } else { mono_sim_seats.Continuation.Num(int_flag(flags, "continuation") ?? 0i64) },
+        root: flags.lookup("root"),
+        repo: flags.lookup("repo"),
+        session: int_flag(flags, "session"),
+    }
+    if flags.lookup("config") is .Some(config) {
+        let clash = flags.lookup("product").is_some() || flags.lookup("seats").is_some() || flags.lookup("product-name").is_some()
+        mono_sim_seats.need(!clash, "hold: --config replaces --product, --product-name and --seats")?
+        let info = mono_sim_seats.config_request(mono_kit.resolve_abs(config)?)?
         input.product = info.product
         input.product_name = .Some(info.product_name)
         input.seats = info.seats
-        input.seats_valid = true
-    } else {
-        input.product = flags.lookup("product") ?? ""
-        input.product_name = flags.lookup("product-name")
-        if flags.lookup("seats") is .Some(sv) {
-            match parse_strict_i64(sv) {
-                .Some(n) => { input.seats = n; input.seats_valid = true },
-                .None => { input.seats = 0i64; input.seats_valid = false },
-            }
-        }
-    }
-    input.kind = flags.lookup("kind") ?? ""
-    input.issue = flags.lookup("issue")
-    input.head = flags.lookup("head")
-    if flags.lookup("attempt") is .Some(av) {
-        match parse_strict_i64(av) {
-            .Some(n) => { input.attempt = .Some(n); input.attempt_valid = true },
-            .None => { input.attempt = .None; input.attempt_valid = false },
-        }
-    }
-    input.collection = flags.lookup("collection")
-    if flags.lookup("design") is .Some(dv) {
-        input.design = .Some(dv)
-        input.design_set = true
-    }
-    input.scope = flags.lookup("scope")
-    input.expectations = flags.lookup("expectations")
-    input.trial = flags.lookup("trial")
-    input.label = flags.lookup("label")
-    input.launch = flags.lookup("launch")
-    if flags.lookup("continuation") is .Some(cv) {
-        if cv == "auto" {
-            input.continuation = mono_sim_seats.Continuation.Auto
-        } else {
-            match parse_strict_i64(cv) {
-                .Some(n) => { input.continuation = mono_sim_seats.Continuation.Num(n) },
-                .None => { input.continuation = mono_sim_seats.Continuation.Invalid },
-            }
-        }
-    }
-    input.root = flags.lookup("root")
-    input.repo = flags.lookup("repo")
-    if flags.lookup("session") is .Some(sv) {
-        match parse_strict_i64(sv) {
-            .Some(n) => { input.session = .Some(n); input.session_valid = true },
-            .None => { input.session = .None; input.session_valid = false },
-        }
     }
     input
 }

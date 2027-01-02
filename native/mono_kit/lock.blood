@@ -40,11 +40,11 @@ pub fn LockGuard.holder(g: LockGuard) -> view LockHolder {
     g.holder
 }
 
-priv struct ProcInfo {
-    pgid: u32,
-    state: str,
-    lstart_utc: str,
-    start_epoch_ms: Option<i64>,
+pub struct ProcInfo {
+    pub pgid: u32,
+    pub state: str,
+    pub lstart_utc: str,
+    pub start_epoch_ms: Option<i64>,
 }
 
 priv fn is_valid_boot_uuid(s: str) -> bool {
@@ -141,7 +141,7 @@ priv fn current_boot_epoch_ms() -> Option<i64> needs { std.sys.Fs, std.sys.Proce
     .None
 }
 
-priv fn resolve_in_path(bin: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn resolve_in_path(bin: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
     for dir in path_env.split(":") {
         if dir.is_empty() { continue }
@@ -155,7 +155,7 @@ priv fn resolve_in_path(bin: str) -> Option<str> needs { std.sys.Fs, std.sys.Env
 
 // Single fail-closed `ps` probe returning pgid, state, and UTC lstart in one invocation.
 // Returns `.None` on any probe failure (missing ps, spawn/EAGAIN error, timeout, empty/unparseable output).
-priv fn probe_process(pid: u32) -> Option<ProcInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn probe_process(pid: u32) -> Option<ProcInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if pid == 0u32 { return .None }
     let .Some(ps_bin) = resolve_in_path("ps") else { return .None }
     let ctype = if std.os.target() is .MacOs { "en_US.UTF-8" } else { "C.UTF-8" }
