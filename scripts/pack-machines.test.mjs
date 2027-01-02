@@ -13,6 +13,7 @@ import { MISSING_GIT_MESSAGE, resolveDarwinDeveloperGit } from './os-tools.mjs';
 import { parsePackCliArgs } from './pack-install.mjs';
 import { enqueueUpdateEverywhere, normalizeUpdateRequest, readUpdateStatusEverywhere, runBackgroundUpdate, updateStatusPath } from './pack-update.mjs';
 import { atomicJson, readJson } from './runtime.mjs';
+import { writeGitWrapper } from './test-fixtures/git-wrapper.mjs';
 
 const TAG = 'v1.2.0';
 
@@ -280,7 +281,8 @@ test('MONO-1518: remote host skips unbacked /usr/bin/git shim on macOS and repor
   const emptyBin = path.join(tmp, 'empty-bin');
   fs.mkdirSync(extraGitBin, { recursive: true });
   fs.mkdirSync(emptyBin, { recursive: true });
-  fs.symlinkSync(realGit, path.join(extraGitBin, 'git'));
+  const extraGit = writeGitWrapper(path.join(extraGitBin, 'git'), realGit);
+  assert.equal(fs.lstatSync(extraGit).isSymbolicLink(), false, 'extra-git-bin/git must be an exec wrapper, not a symlink');
 
   const isDarwin = process.platform === 'darwin';
   const altPath = isDarwin ? `/usr/bin:${extraGitBin}:/bin` : `${extraGitBin}:/bin`;

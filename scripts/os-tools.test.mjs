@@ -30,6 +30,7 @@ import {
 import { readSystemArgv } from "./verify-pack-state.mjs";
 import { atomicSwapFiles } from "./workbench-operation.mjs";
 import { directToolPath } from "./verify.mjs";
+import { writeGitWrapper } from "./test-fixtures/git-wrapper.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RUNTIME_URL = pathToFileURL(path.join(REPO_ROOT, "scripts/runtime.mjs")).href;
@@ -749,7 +750,7 @@ test("pack-install and buildUpdateEnv pass working git ahead of /usr/bin to clau
     fs.mkdirSync(d, { recursive: true });
   }
   fs.symlinkSync(process.execPath, path.join(toolBin, "node"));
-  fs.symlinkSync(realGit, path.join(gitBinDir, "git"));
+  writeGitWrapper(path.join(gitBinDir, "git"), realGit);
 
   const gitEnv = {
     HOME: home,
@@ -937,7 +938,7 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
   }
 
   // Working git NOT from /usr/bin, and a separate dir containing ONLY node (even when node & git share a prefix).
-  fs.symlinkSync(realGit, path.join(customBin, "git"));
+  writeGitWrapper(path.join(customBin, "git"), realGit);
   fs.symlinkSync(process.execPath, path.join(nodeOnlyBin, "node"));
   fs.writeFileSync(path.join(agentOnlyBin, "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const envWithGit = {
@@ -1053,4 +1054,146 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
     assert.equal(verifyLines[0], MISSING_GIT_MESSAGE);
     assert.doesNotMatch(verifyNoGit.stderr, /xcrun:/i);
   }
+});
+
+function extractSymlinkCalls(content) {
+  const calls = [];
+  const lines = content.split(/\r?\n/);
+  const lineStartOffsets = [];
+  let offset = 0;
+  for (const line of lines) {
+    lineStartOffsets.push(offset);
+    offset += line.length + 1;
+  }
+  const lineNumberAt = (index) => {
+    let lo = 0;
+    let hi = lineStartOffsets.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStartOffsets[mid] <= index) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const re = /\bsymlinkSync\s*\(/g;
+  for (const match of content.matchAll(re)) {
+    const start = match.index;
+    const lineNo = lineNumberAt(start);
+    const trimmedLine = lines[lineNo - 1].trim();
+    if (trimmedLine.startsWith("//") || trimmedLine.startsWith("*")) continue;
+    let i = start + match[0].length;
+    let depth = 1;
+    let quote = null;
+    while (i < content.length && depth > 0) {
+      const ch = content[i];
+      if (quote) {
+        if (ch === "\\") i += 1;
+        else if (ch === quote) quote = null;
+      } else if (ch === "'" || ch === '"' || ch === "`") {
+        quote = ch;
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+      }
+      i += 1;
+    }
+    const args = content.slice(start + match[0].length, Math.max(start + match[0].length, i - 1));
+    calls.push({ lineNo, line: trimmedLine, args });
+  }
+  return calls;
+}
+
+test("MONO-1554: writeGitWrapper creates a safe sh exec wrapper (never a symlink) and tests never symlink Apple git", (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-git-wrapper-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Safe POSIX sh quoting for paths with spaces, quotes, and shell metacharacters, plus verbatim arg forwarding.
+  const trickyDir = path.join(tmp, "dir with 'quote' $HOME `id`");
+  fs.mkdirSync(trickyDir, { recursive: true });
+  const target = path.join(trickyDir, "echo-args");
+  fs.writeFileSync(target, "#!/bin/sh\nfor arg in \"$@\"; do printf '[%s]\\n' \"$arg\"; done\n", { mode: 0o755 });
+  const trickyWrapper = writeGitWrapper(path.join(tmp, "extra-git-bin", "git"), target);
+  const trickyStat = fs.lstatSync(trickyWrapper);
+  assert.equal(trickyStat.isSymbolicLink(), false, "wrapper must be a regular file, not a symlink");
+  assert.equal(trickyStat.isFile(), true);
+  assert.match(fs.readFileSync(trickyWrapper, "utf8"), /^#!\/bin\/sh\nexec /);
+  const forwarded = execFileSync(trickyWrapper, ["hello world", "it's", "", "$HOME"], { encoding: "utf8" });
+  assert.equal(forwarded, "[hello world]\n[it's]\n[]\n[$HOME]\n");
+
+  // 2. Real git exec-path & file:// clone under DEVELOPER_DIR=/nonexistent:
+  // Even on a Mac with full Xcode, a symlink to Apple CLT git leaks --exec-path into /Applications/Xcode.app;
+  // the sh exec wrapper preserves git's own prefix and libexec/git-core (including git-upload-pack).
+  const cltGit = process.platform === "darwin"
+    ? resolveDarwinDeveloperGit({ DEVELOPER_DIR: "/Library/Developer/CommandLineTools" })
+    : null;
+  const realGit = cltGit || resolveDarwinDeveloperGit(process.env) || findRealGitBinary(process.env);
+  assert.ok(realGit, "need a real git binary on host");
+
+  const altGitDir = path.join(tmp, "alt-git-bin");
+  const gitWrapper = writeGitWrapper(path.join(altGitDir, "git"), realGit);
+  assert.equal(fs.lstatSync(gitWrapper).isSymbolicLink(), false, "substitute git must not be a symlink");
+
+  const isolatedHome = path.join(tmp, "home");
+  fs.mkdirSync(isolatedHome, { recursive: true });
+  const isolatedEnv = {
+    HOME: isolatedHome,
+    DEVELOPER_DIR: "/nonexistent",
+    PATH: `${altGitDir}:/usr/bin:/bin`,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+
+  const directExecPath = execFileSync(realGit, ["--exec-path"], { env: isolatedEnv, encoding: "utf8" }).trim();
+  const wrapperExecPath = execFileSync(gitWrapper, ["--exec-path"], { env: isolatedEnv, encoding: "utf8" }).trim();
+  assert.equal(wrapperExecPath, directExecPath, "wrapper must preserve git --exec-path");
+  if (cltGit) {
+    assert.ok(
+      wrapperExecPath.startsWith("/Library/Developer/CommandLineTools/"),
+      `CLT git wrapper must not fall back to Xcode.app, got ${wrapperExecPath}`,
+    );
+  }
+
+  const srcRepo = path.join(tmp, "src");
+  const dstRepo = path.join(tmp, "dst");
+  execFileSync(gitWrapper, ["init", "-q", srcRepo], { env: isolatedEnv });
+  fs.writeFileSync(path.join(srcRepo, "a.txt"), "ok\n");
+  execFileSync(gitWrapper, ["-C", srcRepo, "add", "a.txt"], { env: isolatedEnv });
+  execFileSync(gitWrapper, ["-C", srcRepo, "commit", "-qm", "init"], { env: isolatedEnv });
+  execFileSync(gitWrapper, ["clone", "-q", `file://${srcRepo}`, dstRepo], { env: isolatedEnv });
+  assert.equal(fs.readFileSync(path.join(dstRepo, "a.txt"), "utf8"), "ok\n");
+
+  // 3. Static guard across tests/fixtures: fails even on a Mac with full Xcode if substitute git becomes a symlink again.
+  // Only the intentional `/usr/bin/git` Apple shim hopLink test is exempted.
+  const GIT_SYMLINK_RE = /(?:(?:^|[\s(,/'"])git(?:$|[\s),'"`])|\b(?:real|dev|clt|xcode|apple|working)git\b)/i;
+  const symlinkViolations = [];
+  const walkTests = (relDir) => {
+    const absDir = path.join(REPO_ROOT, relDir);
+    if (!fs.existsSync(absDir)) return;
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      const rel = path.posix.join(relDir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === "node_modules" || entry.name === ".worktrees") continue;
+        walkTests(rel);
+      } else if (entry.isFile() && (rel.endsWith(".test.mjs") || rel.endsWith(".fixtures.mjs") || relDir.startsWith("scripts/test-fixtures"))) {
+        const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+        for (const call of extractSymlinkCalls(content)) {
+          const isAppleShimTest = /^\s*["']\/usr\/bin\/git["']\s*,/.test(call.args);
+          if (!isAppleShimTest && GIT_SYMLINK_RE.test(call.args)) {
+            symlinkViolations.push(`${rel}:${call.lineNo}: ${call.line}`);
+          }
+        }
+      }
+    }
+  };
+  walkTests("scripts");
+  assert.deepEqual(
+    symlinkViolations,
+    [],
+    `tests must use writeGitWrapper instead of symlinking git:\n${symlinkViolations.join("\n")}`,
+  );
 });
