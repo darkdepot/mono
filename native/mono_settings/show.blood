@@ -32,11 +32,11 @@ priv struct RouteViewParts {
     fallback: Option<std.json.Value> = .None,
 }
 
-priv fn host_label(host: str) -> str {
+pub fn host_label(host: str) -> str {
     match host { "claude-code" => "Claude Code", "codex" => "Codex", "antigravity" => "Antigravity", _ => host.clone() }
 }
 
-priv fn role_label(role: str) -> str {
+pub fn role_label(role: str) -> str {
     match role {
         "orchestrator" => "Оркестратор",
         "second-voice" => "Второй голос",
@@ -98,7 +98,7 @@ pub fn takes_profile(role: str) -> bool {
     ])
 }
 
-priv fn entry_engine(entry: std.json.Value, defaults: std.json.Value) -> Option<str> {
+pub fn entry_engine(entry: std.json.Value, defaults: std.json.Value) -> Option<str> {
     if obj_has(entry, "transport") {
         return match mono_kit.json_str(entry, "transport") { .Some(t) => transport_engine(t), .None => .None }
     }
@@ -113,13 +113,13 @@ priv fn entry_engine(entry: std.json.Value, defaults: std.json.Value) -> Option<
     .None
 }
 
-priv fn entry_problem(role: str, entry: std.json.Value, defaults: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn entry_problem(role: str, entry: std.json.Value, defaults: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if !entry.is_object() { return .Some("это не объект") }
-    for (k, v) in obj_entries(entry) {
+    for (k, v) in js_obj_entries(entry) {
         if !str_in(k, ["engine", "transport", "model", "effort", "provider"]) { return .Some("неизвестное поле $k") }
         if k == "provider" {
             if !v.is_object() { return .Some("неверное значение provider") }
-        } else if !(match v.as_str() { .Some(s) => !s.trim().is_empty(), .None => false }) {
+        } else if !(match v.as_str() { .Some(s) => !mono_kit.is_js_blank(s), .None => false }) {
             return .Some("неверное значение $k")
         }
         if k == "transport" {
@@ -153,7 +153,7 @@ pub fn active_profile(pack_root: str) -> ActiveProfile needs { std.sys.Fs, std.s
     let file = profiles_file()?
     let raw_text = std.sys.Fs.read_text(file) catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None },
-        std.sys.IoError { kind, .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл не читается (${kind.message()})"),
+        std.sys.IoError { kind, .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл не читается (${io_code(kind)})"),
         std.Malformed { .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл повреждён, это не JSON"),
     }
     let data = std.json.Value.parse(raw_text) catch { std.json.Bad { .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл повреждён, это не JSON") }
@@ -161,7 +161,9 @@ pub fn active_profile(pack_root: str) -> ActiveProfile needs { std.sys.Fs, std.s
     if !data.is_object() || !profiles.is_object() { return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "незнакомый формат файла") }
     let .Some(av) = obj_get(data, "active") else { return ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None } }
     if av.is_null() { return ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None } }
-    let aname = val_str(av)
+    let .Some(aname) = av.as_str() else {
+        return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "неверное значение active")
+    }
     let roles_obj_opt: Option<std.json.Value> = match obj_get(profiles, aname) {
         .Some(po) => if po.is_object() { obj_get(po, "roles") } else { .None },
         .None => .None,
@@ -172,7 +174,7 @@ pub fn active_profile(pack_root: str) -> ActiveProfile needs { std.sys.Fs, std.s
     if !roles_obj.is_object() { return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "профиля «$aname» нет в profiles или у него нет объекта roles") }
     let roles = Map.new<str, std.json.Value>()
     let bad: Vec<str> = []
-    for (rname, entry) in obj_entries(roles_obj) {
+    for (rname, entry) in js_obj_entries(roles_obj) {
         match entry_problem(rname, entry, defaults) {
             .None => roles.insert(rname.clone(), entry.clone()),
             .Some(prob) => bad.push("$rname ($prob)"),
@@ -193,7 +195,7 @@ priv fn set_model_role(config: std.json.Value, role: str, entry: std.json.Value)
     mono_kit.json_set_field(move root, "models", move next_models)?
 }
 
-priv fn with_profile(config: std.json.Value, role: str, host: str, pack_root: str, roles_in: Map<str, std.json.Value>, defaults: std.json.Value) -> (std.json.Value, Map<str, str>, bool) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+pub fn with_profile(config: std.json.Value, role: str, host: str, pack_root: str, roles_in: Map<str, std.json.Value>, defaults: std.json.Value) -> (std.json.Value, Map<str, str>, bool) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     if !takes_profile(role) { return (config.clone(), Map.new<str, str>(), false) }
     let .Some(raw_entry) = roles_in.lookup(role) else { return (config.clone(), Map.new<str, str>(), false) }
     let entry = obj_without(raw_entry, "transport")
@@ -237,7 +239,7 @@ priv fn with_profile(config: std.json.Value, role: str, host: str, pack_root: st
     (set_model_role(config, role, next)?, move srcs, true)
 }
 
-priv fn attempt_personal_roles(role: str, active: ActiveProfile) -> Map<str, std.json.Value> {
+pub fn attempt_personal_roles(role: str, active: ActiveProfile) -> Map<str, std.json.Value> {
     let first = if role == "worker-complex" { "worker-complex" } else { "worker-default" }
     let out = Map.new<str, std.json.Value>()
     for name in [first, "code-review", "code-review-checker", "qa"] {
@@ -317,8 +319,8 @@ pub fn resolve_worker_role(role: str, config: std.json.Value, transport: str, pa
     resolve_role(role, fb_cfg2.finish(), ResolveRoleOptions { pack_root: pack_root.clone() })?.route
 }
 
-// Worker launch for worker-default or worker-complex; preserves exact check order against review routes.
-priv fn worker_launch(merged: std.json.Value, role: str, active: ActiveProfile, pack_root: str, defaults: std.json.Value) -> (std.json.Value, Map<str, str>, ModelRoute) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+// Worker or review launch; preserves exact check order against review routes.
+pub fn worker_launch(merged: std.json.Value, role: str, active: ActiveProfile, pack_root: str, defaults: std.json.Value) -> (std.json.Value, Map<str, str>, ModelRoute) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     let personal_roles = attempt_personal_roles(role, active)
     let (config, sources_map) = lay_personal_roles(merged, personal_roles, pack_root, defaults)?
     let policy_role = if role == "worker-complex" { "worker-complex" } else { "worker-default" }
@@ -328,12 +330,13 @@ priv fn worker_launch(merged: std.json.Value, role: str, active: ActiveProfile, 
     let att_route = resolve_worker_role(att_role, config, tr, pack_root)?
     let cr_route = resolve_role("code-review", config, ResolveRoleOptions { pack_root: pack_root.clone() })?.route
     let crc_route = resolve_role("code-review-checker", config, ResolveRoleOptions { pack_root: pack_root.clone() })?.route
-    for check in [(policy_role, att_route.engine.clone(), att_route.model.clone()), ("code-review", cr_route.engine, cr_route.model), ("code-review-checker", crc_route.engine, crc_route.model)] {
+    for check in [(policy_role, att_route.engine.clone(), att_route.model.clone()), ("code-review", cr_route.engine.clone(), cr_route.model.clone()), ("code-review-checker", crc_route.engine.clone(), crc_route.model.clone())] {
         if personal_roles.contains(check.0) {
             if model_mismatch(check.0, check.1, check.2) is .Some(msg) { fail mono_kit.err(msg) }
         }
     }
-    (move config, sources_map.lookup(role) ?? Map.new<str, str>(), move att_route)
+    let chosen = if role == "code-review" { cr_route } else if role == "code-review-checker" { crc_route } else { att_route }
+    (move config, sources_map.lookup(role) ?? Map.new<str, str>(), move chosen)
 }
 
 priv fn review_launch(merged: std.json.Value, role: str, active: ActiveProfile, pack_root: str, defaults: std.json.Value) -> (std.json.Value, Map<str, str>, ModelRoute) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {

@@ -275,6 +275,7 @@ const steps = [
   { id: "verify-plan", weight: 13, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   { id: "validate-plugin", weight: 1, label: "bin/mono validate-plugin", cmd: "bin/mono", cmdArgs: ["validate-plugin"] },
   { id: "project-config", weight: 1, label: "bin/mono project-config --repo . --check", cmd: "bin/mono", cmdArgs: ["project-config", "--repo", ".", "--check"] },
+  { id: "models-show", weight: 1, label: "bin/mono models show --host codex", cmd: "bin/mono", cmdArgs: ["models", "show", "--host", "codex"] },
   // docs-check runs manually during wiki sync; keep its native tests in verify.
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs"] },
   { id: "mono-checks-parity", weight: 2, label: "node --test native settings parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-settings-parity.test.mjs"] },

@@ -1,0 +1,68 @@
+namespace mono_cli
+
+priv const MODELS_USAGE: str = "Usage: mono models show | set --role ROLE[,ROLE] [--model M] [--engine gpt|claude|antigravity] [--effort E] [--profile NAME]\n  | unset --role ROLE[,ROLE] [--profile NAME] | on --profile NAME | off | back   [--host claude-code|codex|antigravity] [--config FILE]"
+
+priv fn set_opt(mut opts: mono_settings.ProfileCommandOptions, flag: str, val: str) fails { mono_kit.CmdError } {
+    match flag {
+        "--profile" => { opts.profile = .Some(val.clone()) },
+        "--role" => { opts.role = .Some(val.clone()) },
+        "--model" => { opts.model = .Some(val.clone()) },
+        "--engine" => { opts.engine = .Some(val.clone()) },
+        "--effort" => { opts.effort = .Some(val.clone()) },
+        "--host" => { opts.host = .Some(val.clone()) },
+        "--config" => { opts.config = .Some(val.clone()) },
+        _ => fail mono_kit.err("Unknown option '$flag'"),
+    }
+}
+
+priv fn parse_models_flags(args: Vec<str>) -> mono_settings.ProfileCommandOptions fails { mono_kit.CmdError } {
+    let opts = mono_settings.ProfileCommandOptions {}
+    let after_dd = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if after_dd { fail mono_kit.err("Unexpected argument '$arg'. This command does not take positional arguments") }
+        if arg == "--" { after_dd = true; i = i + 1u64; continue }
+        if arg.starts_with("--") {
+            if (try arg.find("=")) is .Ok(eq) {
+                set_opt(mut opts, arg[0u64..eq].clone(), arg[(eq + 1u64)..arg.len()].clone())?
+                i = i + 1u64
+                continue
+            }
+            if !mono_settings.str_in(arg, ["--profile", "--role", "--model", "--engine", "--effort", "--host", "--config"]) {
+                fail mono_kit.err("Unknown option '$arg'")
+            }
+            if i + 1u64 >= args.len() { fail mono_kit.err("Option '$arg <value>' argument missing") }
+            let val = args[i + 1u64]
+            if val.len() > 1u64 && val.starts_with("-") {
+                fail mono_kit.err("Option '$arg' argument is ambiguous.\nDid you forget to specify the option argument for '$arg'?\nTo specify an option argument starting with a dash use '$arg=-XYZ'.")
+            }
+            set_opt(mut opts, arg, val)?
+            i = i + 2u64
+            continue
+        }
+        if arg.starts_with("-") && arg.len() > 1u64 {
+            let end = 2u64
+            while end < arg.len() && !arg.is_char_boundary(end) { end = end + 1u64 }
+            fail mono_kit.err("Unknown option '${arg[0u64..end]}'")
+        }
+        fail mono_kit.err("Unexpected argument '$arg'. This command does not take positional arguments")
+    }
+    opts
+}
+
+pub fn cmd_models(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let cmd = if args.is_empty() { "" } else { args[0u64].clone() }
+    if (cmd == "--help" || cmd == "-h") && args.len() == 1u64 {
+        mono_kit.write_out_line(MODELS_USAGE)?
+        return
+    }
+    let opts = parse_models_flags(args)?
+    if !mono_settings.str_in(cmd, ["show", "set", "unset", "on", "off", "back"]) {
+        fail mono_kit.err(MODELS_USAGE)
+    }
+    let pack_root = mono_settings.resolve_pack_root(.None)?
+    let (lines, deferred_err) = mono_settings.run_profile_command(cmd, opts, pack_root)?
+    for line in lines { mono_kit.write_out_line(line)? }
+    if deferred_err is .Some(e) { fail e }
+}

@@ -1,0 +1,756 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "name": "01-show-without-file-or-active-profile",
+      "hostKind": "cli",
+      "config": { "projectName": "one", "models": { "roles": { "qa": { "effort": "low" } } } },
+      "steps": [
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": [
+            "Личный профиль не включён, действуют обычные настройки",
+            "Профили: нет",
+            "Среда: Claude Code",
+            "- Тестировщик (модель): opus, глубина low, закреплено продуктом"
+          ],
+          "fileAbsent": true
+        }
+      ]
+    },
+    {
+      "name": "02-set-aliases-and-short-claude-names",
+      "hostKind": "cli",
+      "config": { "projectName": "one" },
+      "steps": [
+        {
+          "args": ["set", "--role", "stage-idea,code-review", "--model", "gemini-latest", "--effort", "low", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": ["Включён профиль «личный»", "Начатые задачи доживают на своих моделях"],
+          "stdoutNotContains": ["не запустятся"],
+          "saved": {
+            "active": "личный",
+            "previous": null,
+            "profiles": {
+              "личный": {
+                "roles": {
+                  "stage-idea": { "engine": "antigravity", "model": "gemini-latest", "effort": "low" },
+                  "code-review": { "engine": "antigravity", "model": "gemini-latest", "effort": "low" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "args": ["set", "--role", "scout,worker-default", "--model", "fable", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutNotContains": ["не запустятся"]
+        },
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": [
+            "- Этап Idea: gemini-latest, глубина low, из личного профиля",
+            "- Разведчик: fable, глубина medium, из личного профиля"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "03-engine-without-model-takes-pack-standard",
+      "hostKind": "cli",
+      "config": { "projectName": "one", "models": { "roles": { "qa": { "model": "claude-fixture-1" } } } },
+      "steps": [
+        {
+          "args": ["set", "--role", "qa", "--engine", "claude", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": ["- Тестировщик (модель): opus, глубина high, из личного профиля"]
+        }
+      ]
+    },
+    {
+      "name": "04-edit-keeps-fields-until-engine-changes",
+      "hostKind": "cli",
+      "initialProfile": { "active": "astra", "previous": null, "profiles": { "astra": { "roles": { "qa": { "transport": "codex-cli" } } } } },
+      "steps": [
+        {
+          "args": ["set", "--role", "qa", "--effort", "high", "--host", "claude-code"],
+          "status": 0,
+          "saved": { "active": "astra", "previous": null, "profiles": { "astra": { "roles": { "qa": { "transport": "codex-cli", "effort": "high" } } } } }
+        },
+        {
+          "args": ["set", "--role", "qa", "--model", "gpt-fixture", "--host", "claude-code"],
+          "status": 0,
+          "saved": { "active": "astra", "previous": null, "profiles": { "astra": { "roles": { "qa": { "transport": "codex-cli", "effort": "high", "model": "gpt-fixture" } } } } }
+        },
+        {
+          "args": ["set", "--role", "qa", "--engine", "claude", "--host", "claude-code"],
+          "status": 0,
+          "saved": { "active": "astra", "previous": null, "profiles": { "astra": { "roles": { "qa": { "effort": "high", "engine": "claude" } } } } }
+        }
+      ]
+    },
+    {
+      "name": "05-damaged-or-blank-values-refused-without-write",
+      "hostKind": "cli",
+      "initialProfile": { "active": "astra", "previous": null, "profiles": { "astra": { "roles": { "qa": { "effort": "low" } } } } },
+      "steps": [
+        {
+          "args": ["set", "--role", "qa", "--effort", "", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Роль qa: неверное значение effort", "Ничего не записано"],
+          "saved": { "active": "astra", "previous": null, "profiles": { "astra": { "roles": { "qa": { "effort": "low" } } } } }
+        },
+        {
+          "args": ["set", "--role", "qa", "--engine", "claude", "--model", " ", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Роль qa: неверное значение model", "Ничего не записано"],
+          "saved": { "active": "astra", "previous": null, "profiles": { "astra": { "roles": { "qa": { "effort": "low" } } } } }
+        },
+        {
+          "args": ["set", "--role", "qa", "--effort", "\u00a0\ufeff", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Роль qa: неверное значение effort", "Ничего не записано"],
+          "saved": { "active": "astra", "previous": null, "profiles": { "astra": { "roles": { "qa": { "effort": "low" } } } } }
+        },
+        {
+          "args": ["off", "--host", "claude-code"],
+          "status": 0,
+          "saved": { "active": null, "previous": "astra", "profiles": { "astra": { "roles": { "qa": { "effort": "low" } } } } }
+        }
+      ]
+    },
+    {
+      "name": "06-bad-provider-blocks-set",
+      "hostKind": "cli",
+      "initialProfile": {
+        "active": "astra",
+        "previous": null,
+        "profiles": {
+          "astra": {
+            "roles": {
+              "second-voice": { "engine": "codex", "provider": { "id": "openai" } },
+              "qa": { "effort": "max" }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "args": ["set", "--role", "second-voice", "--engine", "claude", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Исправьте в файле роль second-voice профиля «astra»", "Ничего не записано"]
+        }
+      ]
+    },
+    {
+      "name": "07-first-edit-lifecycle-on-off-back-unset-nfc",
+      "hostKind": "cli",
+      "steps": [
+        {
+          "args": ["set", "--role", "worker-default,stage-idea", "--model", "opus", "--effort", "xhigh", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": [
+            "Включён профиль «личный»",
+            "- Этап Idea: opus, глубина xhigh",
+            "- Основной исполнитель: opus, глубина xhigh",
+            "Начатые задачи доживают на своих моделях"
+          ],
+          "saved": {
+            "active": "личный",
+            "previous": null,
+            "profiles": {
+              "личный": {
+                "roles": {
+                  "worker-default": { "engine": "claude", "model": "opus", "effort": "xhigh" },
+                  "stage-idea": { "engine": "claude", "model": "opus", "effort": "xhigh" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "args": ["back", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Личный профиль не включён, действуют обычные настройки"],
+          "saved": {
+            "active": null,
+            "previous": "личный",
+            "profiles": {
+              "личный": {
+                "roles": {
+                  "worker-default": { "engine": "claude", "model": "opus", "effort": "xhigh" },
+                  "stage-idea": { "engine": "claude", "model": "opus", "effort": "xhigh" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "args": ["back", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Включён профиль «личный»"]
+        },
+        {
+          "args": ["set", "--profile", "astra", "--role", "qa", "--effort", "low", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Профиль «astra» сохранён, но не включён"]
+        },
+        {
+          "args": ["on", "--profile", "astra", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Включён профиль «astra»"]
+        },
+        {
+          "args": ["off", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Личный профиль не включён, действуют обычные настройки"]
+        },
+        {
+          "args": ["on", "--profile", "личныи\u0306", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Включён профиль «личный»"]
+        },
+        {
+          "args": ["unset", "--role", "worker-default", "--host", "claude-code"],
+          "status": 0
+        },
+        {
+          "args": ["set", "--role", "stage-idea", "--model", "gpt-latest", "--host", "claude-code"],
+          "status": 0,
+          "saved": {
+            "active": "личный",
+            "previous": null,
+            "profiles": {
+              "личный": {
+                "roles": {
+                  "stage-idea": { "effort": "xhigh", "engine": "codex", "model": "gpt-latest" }
+                }
+              },
+              "astra": {
+                "roles": {
+                  "qa": { "effort": "low" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "08-unclear-model-and-blocked-antigravity-short-claude",
+      "hostKind": "cli",
+      "steps": [
+        {
+          "args": ["set", "--role", "qa", "--model", "mystery-9", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Добавьте --engine"],
+          "fileAbsent": true
+        },
+        {
+          "args": ["set", "--role", "qa", "--model", "mystery-9", "--engine", "gpt", "--host", "claude-code"],
+          "status": 0
+        },
+        {
+          "args": ["set", "--role", "qa,second-voice", "--model", "claude-fixture-9", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": [
+            "Действует на новые запуски:\n- Тестировщик (модель): claude-fixture-9 в Claude, глубина high, из личного профиля\n- Второй голос: claude-fixture-9"
+          ],
+          "stdoutNotContains": ["не запустятся:"]
+        },
+        {
+          "args": ["set", "--role", "stage-design", "--engine", "antigravity", "--model", "sonnet", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["не запустятся:\n- Этап Design: stage-design (sonnet): модель другой семьи, выбран Antigravity"]
+        },
+        {
+          "args": ["set", "--role", "stage-idea", "--model", "claude-fixture-8", "--engine", "antigravity", "--host", "claude-code"],
+          "hostKind": "workbench",
+          "status": 0,
+          "stdoutContains": ["claude-fixture-8 в Antigravity, глубина"]
+        }
+      ]
+    },
+    {
+      "name": "09-workers-and-review-blocked-cross-family",
+      "hostKind": "cli",
+      "steps": [
+        {
+          "args": ["set", "--role", "worker-default,code-review", "--model", "claude-fixture-9", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Действует на новые запуски:", "- Основной исполнитель: claude-fixture-9", "- Ревьюер кода: claude-fixture-9"],
+          "stdoutNotContains": ["не запустятся", "не действует"]
+        },
+        {
+          "args": ["set", "--role", "code-review", "--model", "gemini-fixture", "--host", "claude-code"],
+          "status": 0,
+          "stdoutNotContains": ["не запустятся"]
+        },
+        {
+          "args": ["set", "--role", "code-review", "--model", "gemini-fixture", "--engine", "claude", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["не запустятся:", "gemini-fixture"]
+        }
+      ]
+    },
+    {
+      "name": "10-broken-json-file-never-overwritten",
+      "hostKind": "cli",
+      "initialProfileRaw": "{\"active\":",
+      "steps": [
+        {
+          "args": ["set", "--role", "qa", "--effort", "low", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["файл повреждён, это не JSON", "Ничего не записано"],
+          "savedRaw": "{\"active\":"
+        },
+        {
+          "args": ["off", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Ничего не записано"],
+          "savedRaw": "{\"active\":"
+        },
+        {
+          "args": ["back", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Ничего не записано"],
+          "savedRaw": "{\"active\":"
+        },
+        {
+          "args": ["unset", "--role", "qa", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Ничего не записано"],
+          "savedRaw": "{\"active\":"
+        },
+        {
+          "args": ["show", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Личный профиль моделей: файл повреждён, это не JSON", "Личный профиль не включён"],
+          "savedRaw": "{\"active\":"
+        }
+      ]
+    },
+    {
+      "name": "11-unknown-format-file-never-overwritten",
+      "hostKind": "cli",
+      "initialProfileRaw": "{\"version\":9}",
+      "steps": [
+        {
+          "args": ["off", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["незнакомый формат файла", "Ничего не записано"],
+          "savedRaw": "{\"version\":9}"
+        },
+        {
+          "args": ["show", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Личный профиль моделей: незнакомый формат файла"]
+        }
+      ]
+    },
+    {
+      "name": "12-missing-active-profile-entry-refused",
+      "hostKind": "cli",
+      "initialProfileRaw": "{\"active\":\"astra\",\"profiles\":{}}",
+      "steps": [
+        {
+          "args": ["off", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["профиля «astra» нет в profiles", "Ничего не записано"],
+          "savedRaw": "{\"active\":\"astra\",\"profiles\":{}}"
+        },
+        {
+          "args": ["show", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["профиля «astra» нет в profiles"]
+        }
+      ]
+    },
+    {
+      "name": "13-wrong-role-allows-off-back-unset-blocks-set",
+      "hostKind": "cli",
+      "initialProfile": {
+        "active": "astra",
+        "previous": "night",
+        "profiles": {
+          "astra": { "roles": { "qa": "BROKEN", "scout": { "effort": "low" } } },
+          "night": { "roles": { "qa": { "effort": 4 }, "stage-idea": { "extra": true } } }
+        }
+      },
+      "steps": [
+        {
+          "args": ["set", "--role", "qa", "--effort", "low", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Исправьте в файле роль qa профиля «astra»: это не объект", "Ничего не записано"]
+        },
+        {
+          "args": ["off", "--host", "claude-code"],
+          "status": 0,
+          "saved": {
+            "active": null,
+            "previous": "astra",
+            "profiles": {
+              "astra": { "roles": { "qa": "BROKEN", "scout": { "effort": "low" } } },
+              "night": { "roles": { "qa": { "effort": 4 }, "stage-idea": { "extra": true } } }
+            }
+          }
+        },
+        {
+          "args": ["back", "--host", "claude-code"],
+          "status": 0,
+          "saved": {
+            "active": "astra",
+            "previous": null,
+            "profiles": {
+              "astra": { "roles": { "qa": "BROKEN", "scout": { "effort": "low" } } },
+              "night": { "roles": { "qa": { "effort": 4 }, "stage-idea": { "extra": true } } }
+            }
+          }
+        },
+        {
+          "args": ["unset", "--role", "qa", "--host", "claude-code"],
+          "status": 0,
+          "saved": {
+            "active": "astra",
+            "previous": null,
+            "profiles": {
+              "astra": { "roles": { "scout": { "effort": "low" } } },
+              "night": { "roles": { "qa": { "effort": 4 }, "stage-idea": { "extra": true } } }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "14-show-all-14-roles-across-all-three-hosts-and-changed-only-mutations",
+      "hostKind": "cli",
+      "config": { "projectName": "one", "models": { "roles": { "qa": { "effort": "low" }, "worker-default": { "model": "gpt-latest" } } } },
+      "initialProfile": {
+        "active": "astra",
+        "previous": null,
+        "profiles": { "astra": { "roles": { "stage-idea": { "engine": "antigravity" }, "qa": { "model": "opus" } } } }
+      },
+      "steps": [
+        {
+          "args": ["show", "--host", "antigravity"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": [
+            "Среда: Antigravity",
+            "- Этап Idea: gemini-latest, глубина high, из личного профиля",
+            "- Тестировщик (модель): opus, глубина low, из личного профиля и настроек продукта",
+            "- Основной исполнитель: gpt-latest, глубина high, закреплено продуктом",
+            "- Этап Handoff: opus, глубина high, следует за паком"
+          ]
+        },
+        {
+          "args": ["show", "--host", "codex"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": ["Среда: Codex", "- Второй голос: opus, глубина high, следует за паком"]
+        },
+        {
+          "args": ["set", "--role", "scout", "--effort", "high", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": ["- Разведчик: sonnet, глубина high, из личного профиля"],
+          "stdoutNotContains": ["- Этап Handoff:"]
+        }
+      ]
+    },
+    {
+      "name": "15-incompatible-roles-profile-vs-product-hints-cli-and-workbench",
+      "hostKind": "cli",
+      "config": { "projectName": "clean" },
+      "initialProfile": {
+        "active": "astra",
+        "previous": null,
+        "profiles": {
+          "astra": {
+            "roles": {
+              "qa": { "engine": "claude", "model": "claude-fixture-9" },
+              "stage-design": { "engine": "antigravity", "model": "sonnet" },
+              "stage-idea": { "engine": "claude", "model": "claude-fixture-8", "provider": { "id": "anthropic", "endpoint": "https://proxy.example.invalid/v1", "credentialEnv": "PROXY_KEY" } },
+              "code-review": { "engine": "claude", "model": "gpt-fixture" },
+              "worker-default": { "engine": "codex", "model": "sonnet" }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": [
+            "- Тестировщик (модель): claude-fixture-9 в Claude, глубина high, из личного профиля",
+            "- Этап Design: stage-design (sonnet): модель другой семьи, выбран Antigravity. Что исправить: Antigravity не принимает короткие имена Claude",
+            "unset --role stage-design",
+            "set --role code-review",
+            "unset --role code-review",
+            "- Этап Idea: claude-fixture-8 в Claude, глубина high, из личного профиля"
+          ]
+        },
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "hostKind": "workbench",
+          "status": 0,
+          "stdoutContains": [
+            "Среда: Workbench (Claude Code)",
+            "- Этап Idea: claude-fixture-8: Workbench открывает этап только по подписке. Что исправить: уберите поле `provider` для `stage-idea` в личном профиле",
+            "unset --role stage-idea"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "16-product-incompatibilities-and-mixed-blame",
+      "hostKind": "cli",
+      "config": {
+        "projectName": "broken",
+        "orchestration": { "transport": "codex-cli", "ship": { "greptile": { "mode": "none" } } },
+        "models": {
+          "roles": {
+            "stage-idea": { "engine": "gpt" },
+            "worker-default": { "model": "claude-latest" },
+            "stage-design": { "engine": "antigravity", "model": "opus" },
+            "stage-research": { "engine": "claude", "model": "claude-fixture-7", "provider": { "id": "anthropic", "endpoint": "https://proxy.example.invalid/v1", "credentialEnv": "PROXY_KEY" } },
+            "qa": { "effort": "low" }
+          }
+        }
+      },
+      "initialProfile": { "active": "astra", "previous": null, "profiles": { "astra": { "roles": { "stage-idea": { "effort": "low" } } } } },
+      "steps": [
+        {
+          "args": ["show", "--host", "codex"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": [
+            "замените в настройках продукта `\"engine\": \"gpt\"` на `\"engine\": \"codex\"` для роли `stage-idea`",
+            "Antigravity не принимает короткие имена Claude; в настройках продукта",
+            "- Тестировщик (модель): opus, глубина low, закреплено продуктом",
+            "- Этап Handoff: opus, глубина high, следует за паком"
+          ]
+        },
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "hostKind": "workbench",
+          "status": 0,
+          "stdoutContains": [
+            "- Этап Research: claude-fixture-7: Workbench открывает этап только по подписке. Что исправить: уберите поле `provider` для `stage-research` в настройках продукта или запускайте вне Workbench"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "17-unreadable-missing-product-config-warns-on-write-fails-on-show",
+      "hostKind": "cli",
+      "configMissing": true,
+      "steps": [
+        {
+          "args": ["set", "--role", "stage-idea", "--effort", "low", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": ["Включён профиль «личный»", "показать модели не удалось", "ENOENT", "Начатые задачи доживают на своих моделях"]
+        },
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 1,
+          "stderrContains": ["ENOENT"]
+        }
+      ]
+    },
+    {
+      "name": "18-unreadable-broken-product-config-warns-on-mutations-fails-on-show",
+      "hostKind": "cli",
+      "configRaw": "{not valid json",
+      "initialProfile": { "active": "личный", "previous": null, "profiles": { "личный": { "roles": { "qa": { "effort": "high" } } } } },
+      "steps": [
+        {
+          "args": ["off", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": ["Личный профиль не включён", "показать модели не удалось"]
+        },
+        {
+          "args": ["back", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": ["Включён профиль «личный»", "показать модели не удалось"]
+        },
+        {
+          "args": ["unset", "--role", "qa", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": ["показать модели не удалось"]
+        },
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 1,
+          "stderrContains": ["сломан JSON"]
+        }
+      ]
+    },
+    {
+      "name": "19-full-claude-pin-on-qa-and-stage-design",
+      "hostKind": "cli",
+      "config": { "projectName": "prof-qa" },
+      "initialProfile": {
+        "active": "astra",
+        "previous": null,
+        "profiles": {
+          "astra": {
+            "roles": {
+              "qa": { "engine": "claude", "model": "claude-opus-5-5", "effort": "max" },
+              "stage-design": { "engine": "claude", "model": "claude-opus-5-5", "effort": "low" }
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": [
+            "- Тестировщик (модель): claude-opus-5-5 в Claude, глубина max, из личного профиля",
+            "- Этап Design: claude-opus-5-5 в Claude, глубина low, из личного профиля"
+          ],
+          "stdoutNotContains": ["не запустятся"]
+        },
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "hostKind": "workbench",
+          "status": 0,
+          "stdoutContains": ["- Тестировщик (модель): claude-opus-5-5 в Claude, глубина max, из личного профиля"]
+        }
+      ]
+    },
+    {
+      "name": "20-unknown-keys-preserved-and-numeric-profile-order",
+      "hostKind": "cli",
+      "initialProfile": {
+        "active": "z",
+        "previous": null,
+        "customTop": { "keep": 1 },
+        "profiles": {
+          "z": { "note": "keep-profile-meta", "roles": { "qa": { "effort": "low" } } },
+          "2": { "roles": {} },
+          "1": { "roles": {} }
+        }
+      },
+      "steps": [
+        {
+          "args": ["show", "--host", "claude-code"],
+          "status": 0,
+          "stdoutContains": ["Профили: 1, 2, z"]
+        },
+        {
+          "args": ["set", "--role", "scout", "--effort", "high", "--host", "claude-code"],
+          "status": 0,
+          "saved": {
+            "active": "z",
+            "previous": null,
+            "customTop": { "keep": 1 },
+            "profiles": {
+              "1": { "roles": {} },
+              "2": { "roles": {} },
+              "z": { "note": "keep-profile-meta", "roles": { "qa": { "effort": "low" }, "scout": { "effort": "high" } } }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "21-error-cases-back-empty-on-missing-bad-role-bad-name-and-flags",
+      "hostKind": "cli",
+      "steps": [
+        {
+          "args": ["back", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Возвращать нечего: профиль ещё не включали", "Ничего не записано"],
+          "fileAbsent": true
+        },
+        {
+          "args": ["on", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Укажите --profile", "Ничего не записано"],
+          "fileAbsent": true
+        },
+        {
+          "args": ["set", "--role", "orchestrator", "--effort", "low", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Укажите --role из списка:", "Ничего не записано"],
+          "fileAbsent": true
+        },
+        {
+          "args": ["set", "--role", "qa", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Укажите --model, --engine или --effort", "Ничего не записано"],
+          "fileAbsent": true
+        },
+        {
+          "args": ["set", "--role", "qa", "--effort", "low", "--profile", "../bad", "--host", "claude-code"],
+          "status": 1,
+          "stderrContains": ["Имя профиля: буквы, цифры, пробел, точка, дефис", "Ничего не записано"],
+          "fileAbsent": true
+        },
+        {
+          "args": ["show", "--unknown-flag"],
+          "status": 1,
+          "stderrContains": ["Unknown option '--unknown-flag'"],
+          "fileAbsent": true
+        },
+        {
+          "args": ["set", "--role"],
+          "status": 1,
+          "stderrContains": ["Option '--role <value>' argument missing"],
+          "fileAbsent": true
+        },
+        {
+          "args": ["show", "extra-pos"],
+          "status": 1,
+          "stderrContains": ["Unexpected argument 'extra-pos'"],
+          "fileAbsent": true
+        },
+        {
+          "args": ["set", "--role", "qa", "--role", "scout", "--effort", "high", "--host", "claude-code"],
+          "status": 0,
+          "saved": {
+            "active": "личный",
+            "previous": null,
+            "profiles": {
+              "личный": { "roles": { "scout": { "effort": "high" } } }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "22-product-hint-quotes-spaced-config-and-points-to-bin-mono-settings-show",
+      "hostKind": "cli",
+      "config": { "projectName": "bad-model", "models": { "roles": { "stage-idea": { "model": "bad model with space" } } } },
+      "steps": [
+        {
+          "args": ["show", "--host", "claude-code"],
+          "useConfig": true,
+          "status": 0,
+          "stdoutContains": ["bin/mono settings show --config "],
+          "stdoutNotContains": ["settings-show.mjs"]
+        }
+      ]
+    }
+  ]
+}
