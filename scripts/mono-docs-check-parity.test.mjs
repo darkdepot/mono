@@ -1,85 +1,17 @@
 import "./test-fixtures/orphan-guard.mjs";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { assertBufEq, createParitySuite, REPO_ROOT, writeFile } from "./mono-parity.mjs";
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const NODE_SCRIPT = path.join(REPO_ROOT, "scripts", "docs-check.mjs");
 const MARKUP_FIXTURES = path.join(REPO_ROOT, "scripts", "fixtures", "wiki-markup");
-
-function findBlood() {
-  const candidates = ["blood", process.env.HOME ? path.join(process.env.HOME, ".blood", "bin", "blood") : null].filter(Boolean);
-  for (const cmd of candidates) {
-    const res = spawnSync(cmd, ["--version"], { encoding: "utf8" });
-    if (!res.error && res.status === 0) return cmd;
-  }
-  return null;
-}
-
-function resolveMonoBin() {
-  if (process.env.MONO_BIN) {
-    const bin = path.resolve(process.env.MONO_BIN);
-    if (!fs.existsSync(bin)) throw new Error(`MONO_BIN points to missing file: ${bin}`);
-    return { bin, tempDir: null, skipReason: null };
-  }
-  const blood = findBlood();
-  if (!blood) {
-    const requireNative = Boolean(
-      (process.env.CI && process.env.CI !== "0" && process.env.CI !== "false") ||
-      process.env.MONO_REQUIRE_NATIVE_PARITY === "1",
-    );
-    if (requireNative) {
-      throw new Error("live parity cannot be skipped when MONO_REQUIRE_NATIVE_PARITY=1 or in CI: MONO_BIN is unset and blood compiler is unavailable");
-    }
-    return {
-      bin: null,
-      tempDir: null,
-      skipReason: "live parity skipped: neither MONO_BIN nor blood is available in this environment",
-    };
-  }
-  const launcher = path.join(REPO_ROOT, "bin", "mono");
-  const warm = spawnSync(launcher, ["--version"], { cwd: REPO_ROOT, encoding: "utf8" });
-  if (warm.status !== 0) {
-    throw new Error(`failed to warm native mono binary via ${launcher}:\n${warm.stdout}\n${warm.stderr}`);
-  }
-  return { bin: launcher, tempDir: null, skipReason: null };
-}
-
-const resolved = resolveMonoBin();
-if (resolved.skipReason) console.warn(`[mono-docs-check-parity] ${resolved.skipReason}`);
-if (resolved.tempDir) process.on("exit", () => fs.rmSync(resolved.tempDir, { recursive: true, force: true }));
-
-const runNode = (args, cwd = REPO_ROOT) => spawnSync(process.execPath, [NODE_SCRIPT, ...args], { cwd });
-const runNative = (args, cwd = REPO_ROOT) => spawnSync(resolved.bin, ["docs-check", ...args], { cwd });
-
-function assertBufEq(actual, expected, label) {
-  if (!actual.equals(expected)) {
-    assert.fail(`${label}\n--- native ---\n${actual.toString("utf8")}\n--- node ---\n${expected.toString("utf8")}`);
-  }
-}
-
-function assertParity(args, label, cwd = REPO_ROOT) {
-  const ref = runNode(args, cwd);
-  const nat = runNative(args, cwd);
-  assert.equal(
-    nat.status,
-    ref.status,
-    `${label}: exit mismatch (native=${nat.status}, node=${ref.status})\nnative stderr:\n${nat.stderr.toString("utf8")}\nnode stderr:\n${ref.stderr.toString("utf8")}`,
-  );
-  assertBufEq(nat.stdout, ref.stdout, `${label}: stdout mismatch`);
-  assertBufEq(nat.stderr, ref.stderr, `${label}: stderr mismatch`);
-  return { ref, nat };
-}
-
-function writeFile(root, rel, data) {
-  const full = path.join(root, rel);
-  fs.mkdirSync(path.dirname(full), { recursive: true });
-  fs.writeFileSync(full, data);
-}
+const suite = createParitySuite({
+  script: "scripts/docs-check.mjs",
+  subcommand: "docs-check",
+  label: "mono-docs-check-parity",
+});
+const { runNode, runNative, assertParity, parityTest } = suite;
 
 const page = ({ title = "Страница", section = "Начало", order, sources, body = "" }) => [
   "---",
@@ -114,16 +46,6 @@ function makeScratch(t, baseDir = os.tmpdir()) {
   const stamped = runNode(["--root", root, "--stamp"]);
   assert.equal(stamped.status, 0, stamped.stderr.toString("utf8"));
   return root;
-}
-
-function parityTest(name, fn) {
-  test(name, (t) => {
-    if (resolved.skipReason) {
-      t.skip(resolved.skipReason);
-      return;
-    }
-    return fn(t);
-  });
 }
 
 parityTest("parity on current repository (--root and cwd)", () => {

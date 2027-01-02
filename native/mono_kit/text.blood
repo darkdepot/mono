@@ -12,12 +12,6 @@ pub fn compile_pcre(pattern: str) -> regex.PcreMatcher fails { CmdError } {
     }
 }
 
-pub fn compile_pcre_with(pattern: str, opts: regex.PcreOptions) -> regex.PcreMatcher fails { CmdError } {
-    regex.compile_pcre_with(pattern, opts) catch {
-        regex.Refused { .. } => fail err("regex compile error"),
-    }
-}
-
 priv fn next_char_pos(text: str, pos: u64) -> u64 {
     if pos >= text.len() {
         return text.len() + 1u64
@@ -41,16 +35,6 @@ pub fn pcre_find_all(m: regex.PcreMatcher, text: str) -> Vec<regex.Span> fails {
         let .Some(span) = found else { break }
         out.push(span)
         at = if span.hi > span.lo { span.hi } else { next_char_pos(text, span.hi) }
-    }
-    out
-}
-
-pub fn pcre_find_texts(m: regex.PcreMatcher, text: str) -> Vec<str> fails { CmdError } {
-    let spans = pcre_find_all(m, text)?
-    let out: Vec<str> = []
-    for i in 0u64..spans.len() {
-        let sp = spans[i]
-        out.push(text[sp.lo..sp.hi].clone())
     }
     out
 }
