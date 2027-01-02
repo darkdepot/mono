@@ -1729,68 +1729,51 @@ test('MONO-1521 baseline: agent-launch route matches pre-change output byte-for-
   const roles = Object.keys(defaults.roles);
   const hosts = ['claude-code', 'codex', 'antigravity'];
   const env = { ...process.env, MONO_MODEL_PROFILES_FILE: '/nonexistent/mono-model-profiles.json' };
+  const cliRoles = ['worker-default', 'code-review', 'second-voice', 'qa', 'scout', 'stage-discovery', 'orchestrator'];
 
-  for (const available of [undefined, 'claude,codex,antigravity']) {
-    const tag = available ?? 'omitted';
-    for (const [mode, file] of [['none', undefined], ['product', cfgFile]]) {
-      for (const host of hosts) {
+  const matrix = [
+    { label: 'omitted', available: undefined, modes: [['none', undefined], ['product', cfgFile]], hosts, cli: true },
+    { label: 'all-three', available: 'claude,codex,antigravity', modes: [['none', undefined], ['product', cfgFile]], hosts, cli: true },
+    { label: 'claude+codex', available: 'claude,codex', modes: [['none', undefined]], hosts: ['claude-code', 'codex'], cli: false },
+  ];
+
+  for (const row of matrix) {
+    for (const [mode, file] of row.modes) {
+      for (const host of row.hosts) {
         for (const role of roles) {
           const expected = baseline[mode][host][role];
           assert.ok(expected, `baseline missing ${mode}/${host}/${role}`);
           if (expected.status === 0) {
-            const summary = roleRouteSummary({ role, host, file, profile: { roles: {} }, available });
-            assert.equal(JSON.stringify(summary) + '\n', expected.stdout, `${tag}/${mode}/${host}/${role} summary stdout`);
+            const summary = roleRouteSummary({ role, host, file, profile: { roles: {} }, available: row.available });
+            assert.equal(JSON.stringify(summary) + '\n', expected.stdout, `${row.label}/${mode}/${host}/${role}`);
           } else {
             assert.throws(
-              () => roleRouteSummary({ role, host, file, profile: { roles: {} }, available }),
+              () => roleRouteSummary({ role, host, file, profile: { roles: {} }, available: row.available }),
               error => error.message + '\n' === expected.stderr,
-              `${tag}/${mode}/${host}/${role} error`,
+              `${row.label}/${mode}/${host}/${role} error`,
             );
           }
-        }
-      }
-    }
-  }
-
-  // With Claude + Codex (no config), claude-code and codex hosts also match pre-change output byte-for-byte.
-  for (const host of ['claude-code', 'codex']) {
-    for (const role of roles) {
-      const expected = baseline.none[host][role];
-      if (expected.status === 0) {
-        const summary = roleRouteSummary({ role, host, profile: { roles: {} }, available: 'claude,codex' });
-        assert.equal(JSON.stringify(summary) + '\n', expected.stdout, `claude+codex/${host}/${role}`);
-      }
-    }
-  }
-
-  // Real CLI byte-for-byte check across all hosts, both config modes, omitted and all-three --available.
-  for (const extra of [[], ['--available', 'claude,codex,antigravity']]) {
-    for (const [mode, file] of [['none', null], ['product', cfgFile]]) {
-      for (const host of hosts) {
-        for (const role of ['worker-default', 'code-review', 'second-voice', 'qa', 'scout', 'stage-discovery', 'orchestrator']) {
-          const expected = baseline[mode][host][role];
-          const args = [launcher, 'route', '--role', role, '--host', host, ...(file ? ['--config', file] : []), ...extra];
+          if (!row.cli || !cliRoles.includes(role)) continue;
+          const args = [launcher, 'route', '--role', role, '--host', host, ...(file ? ['--config', file] : []), ...(row.available ? ['--available', row.available] : [])];
           const res = spawnSync(process.execPath, args, { env, encoding: 'utf8' });
-          assert.equal(res.status, expected.status, `CLI ${extra.join(' ')} ${mode}/${host}/${role} status`);
-          assert.equal(res.stdout, expected.stdout, `CLI ${extra.join(' ')} ${mode}/${host}/${role} stdout`);
-          assert.equal(res.stderr, expected.stderr, `CLI ${extra.join(' ')} ${mode}/${host}/${role} stderr`);
+          assert.deepEqual([res.status, res.stdout, res.stderr], [expected.status, expected.stdout, expected.stderr], `CLI ${row.label}/${mode}/${host}/${role}`);
         }
       }
     }
   }
 });
 
-test('MONO-1521: single-agent routing, priority order, PATH detection, notice, and explicit choice refusal', t => {
+test('MONO-1521: single-agent routing, priority order, PATH detection, target preservation, legacy overrides, and explicit choice refusal', t => {
   const f = workspace(t);
   const env = { ...process.env, MONO_MODEL_PROFILES_FILE: '/nonexistent/mono-model-profiles.json' };
   const launchable = Object.keys(defaults.roles).filter(role => !['orchestrator', 'second-voice-alt', 'autoreview'].includes(role));
 
   // 1. Only Claude (including extra profile claude-second), only Codex, only Antigravity.
-  for (const [label, available, host, expectedEngine, expectedFamily] of [
-    ['claude-only', 'claude', 'claude-code', 'claude', 'claude'],
-    ['claude-profile-only', 'claude-second', 'claude-code', 'claude', 'claude'],
-    ['codex-only', 'codex', 'codex', 'codex', 'gpt'],
-    ['antigravity-only', 'antigravity', 'antigravity', 'antigravity', 'antigravity'],
+  for (const [label, available, host, expectedEngine, expectedFamily, expectedTarget] of [
+    ['claude-only', 'claude', 'claude-code', 'claude', 'claude', 'claude'],
+    ['claude-profile-only', 'claude-second', 'claude-code', 'claude', 'claude', 'claude-second'],
+    ['codex-only', 'codex', 'codex', 'codex', 'gpt', 'codex'],
+    ['antigravity-only', 'antigravity', 'antigravity', 'antigravity', 'antigravity', 'antigravity'],
   ]) {
     for (const role of launchable) {
       const policyRole = role === 'worker-claude' ? 'worker-default' : role;
@@ -1801,19 +1784,21 @@ test('MONO-1521: single-agent routing, priority order, PATH detection, notice, a
       assert.equal(out.model, spec.model, `${label}/${role} model`);
       assert.equal(out.effort, spec.effort, `${label}/${role} effort`);
       assert.equal(out.effortSource, 'default', `${label}/${role} effortSource`);
-      assert.equal(out.session.target, expectedEngine, `${label}/${role} target`);
+      assert.equal(out.session.target, expectedTarget, `${label}/${role} target`);
       assert.match(out.notice, /Работаем с одним агентом/, `${label}/${role} notice`);
       if (expectedEngine === 'claude') assert.doesNotMatch(out.notice, /веб-разведка/);
       else assert.match(out.notice, /веб-разведка в исследовании недоступна без Claude/);
     }
   }
 
-  // 2. Priority order (U2): current session host first, then Claude, Codex, Antigravity.
-  //    Never auto-picks Antigravity when Claude or Codex is the session host.
+  // 2. Priority order (U2): current session host first, then Claude, Codex, Antigravity; catalog target preserved.
   assert.equal(roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude,antigravity' }).engine, 'claude');
   assert.equal(roleRouteSummary({ role: 'code-review', host: 'codex', profile: { roles: {} }, available: 'codex,antigravity' }).engine, 'codex');
   assert.equal(roleRouteSummary({ role: 'worker-default', host: 'antigravity', profile: { roles: {} }, available: 'claude,antigravity' }).engine, 'antigravity');
   assert.equal(roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude,antigravity' }).notice, undefined);
+  assert.equal(roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude-second,claude' }).session.target, 'claude');
+  assert.equal(roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude-a,claude-b' }).session.target, 'claude-a');
+  assert.equal(roleRouteSummary({ role: 'code-review', host: 'codex', profile: { roles: {} }, available: 'claude-second,codex' }).session.target, 'claude-second');
 
   // 3. Two agents (Claude + Codex): code-review stays different family from worker-default, no one-agent notice.
   const twoWorker = roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude,codex' });
@@ -1822,32 +1807,22 @@ test('MONO-1521: single-agent routing, priority order, PATH detection, notice, a
   assert.equal(twoWorker.notice, undefined);
   assert.equal(twoReview.notice, undefined);
 
-  // 4. Notice CLI: one line with 1 agent, empty with 2 or 3, error with 0.
-  for (const [available, expectLine] of [['claude', true], ['codex', true], ['antigravity', true], ['claude,codex', false], ['claude,codex,antigravity', false]]) {
-    const res = spawnSync(process.execPath, [launcher, 'notice', '--available', available], { env, encoding: 'utf8' });
-    assert.equal(res.status, 0, res.stderr);
-    if (expectLine) assert.match(res.stdout, /^Работаем с одним агентом[^\n]+\n$/u);
-    else assert.equal(res.stdout, '');
-  }
-  const noneNotice = spawnSync(process.execPath, [launcher, 'notice', '--available', 'none'], { env, encoding: 'utf8' });
-  assert.equal(noneNotice.status, 1);
-  assert.match(noneNotice.stderr, /ни один агент/);
-
-  // 5. None available refuses route clearly.
+  // 4. Removed notice subcommand and --available on check/scout fail cleanly; none refuses route.
+  assert.equal(spawnSync(process.execPath, [launcher, 'notice', '--available', 'claude'], { env, encoding: 'utf8' }).status, 1);
+  const badCheck = spawnSync(process.execPath, [launcher, 'check', '--role', 'scout', '--kind', 'web', '--host', 'codex', '--available', 'codex'], { env, encoding: 'utf8' });
+  assert.equal(badCheck.status, 1);
+  assert.match(badCheck.stderr, /--available поддерживается только для route и stage/);
   const noneRoute = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'none'], { env, encoding: 'utf8' });
   assert.equal(noneRoute.status, 1);
   assert.match(noneRoute.stderr, /worker-default: ни один агент/);
 
-  // 6. CLI PATH detection (--available path) with fake stubs in temp bin dir and temp HOME (never invokes real CLIs).
+  // 5. CLI PATH detection (--available path) with fake stubs in temp bin dir and temp HOME (never invokes real CLIs).
   const fakeHome = path.join(f.dir, 'home');
   fs.mkdirSync(fakeHome, { recursive: true });
   const makeFakeBin = (name, bins) => {
     const binDir = path.join(f.dir, `bin-${name}`);
     fs.mkdirSync(binDir, { recursive: true });
-    for (const bin of bins) {
-      const stub = path.join(binDir, bin);
-      fs.writeFileSync(stub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    }
+    for (const bin of bins) fs.writeFileSync(path.join(binDir, bin), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     return binDir;
   };
   for (const [name, bins, role, host, expectedEngine, expectNotice] of [
@@ -1856,23 +1831,20 @@ test('MONO-1521: single-agent routing, priority order, PATH detection, notice, a
     ['only-agy', ['agy'], 'qa', 'antigravity', 'antigravity', true],
     ['claude-and-codex', ['claude', 'codex'], 'code-review', 'claude-code', 'claude', false],
   ]) {
-    const fakeEnv = { ...env, HOME: fakeHome, PATH: makeFakeBin(name, bins) };
-    const r = spawnSync(process.execPath, [launcher, 'route', '--role', role, '--host', host, '--available', 'path'], { env: fakeEnv, encoding: 'utf8' });
+    const r = spawnSync(process.execPath, [launcher, 'route', '--role', role, '--host', host, '--available', 'path'],
+      { env: { ...env, HOME: fakeHome, PATH: makeFakeBin(name, bins) }, encoding: 'utf8' });
     assert.equal(r.status, 0, `${name}: ${r.stderr}`);
     const parsed = JSON.parse(r.stdout);
     assert.equal(parsed.engine, expectedEngine, `${name} engine`);
     assert.equal(Boolean(parsed.notice), expectNotice, `${name} notice`);
-    const n = spawnSync(process.execPath, [launcher, 'notice', '--available', 'path'], { env: fakeEnv, encoding: 'utf8' });
-    assert.equal(n.status, 0, n.stderr);
-    assert.equal(Boolean(n.stdout.trim()), expectNotice, `${name} CLI notice`);
   }
   const emptyPathRes = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'path'],
     { env: { ...env, HOME: fakeHome, PATH: makeFakeBin('empty', []) }, encoding: 'utf8' });
   assert.equal(emptyPathRes.status, 1);
   assert.match(emptyPathRes.stderr, /ни один агент/);
 
-  // 7. Explicit human choice is NEVER silently substituted (product config & personal profile),
-  //    while effort-only override still allows adapting the pack-default agent.
+  // 6. Explicit human choice (including legacy second-voice-alt) is NEVER silently substituted,
+  //    while legacy worker-claude applies when adapting to Claude and effort-only overrides stay adaptable.
   const explicitFile = f.write('explicit.json', config({
     'worker-default': { engine: 'codex', effort: 'high' },
     qa: { effort: 'medium' },
@@ -1889,13 +1861,26 @@ test('MONO-1521: single-agent routing, priority order, PATH detection, notice, a
   assert.equal(profileRefusal.status, 1);
   assert.match(profileRefusal.stderr, /code-review: выбран Claude Code, но он не подключён.*model-profiles\.mjs unset --role code-review/);
 
+  const legacyAlt = f.write('legacy-alt.json', config({ 'second-voice-alt': { model: 'sonnet' } }));
+  assert.throws(
+    () => roleRouteSummary({ role: 'second-voice', host: 'codex', file: legacyAlt, profile: { roles: {} }, available: 'codex' }),
+    /second-voice: выбран Claude Code, но он не подключён.*models\.roles\.second-voice-alt/,
+  );
+
+  const legacyWorker = f.write('legacy-worker.json', config({ 'worker-claude': { model: 'sonnet' } }));
+  for (const role of ['worker-default', 'worker-claude']) {
+    const out = roleRouteSummary({ role, host: 'claude-code', file: legacyWorker, profile: { roles: {} }, available: 'claude' });
+    assert.equal(out.engine, 'claude', `${role} engine`);
+    assert.equal(out.model, 'sonnet', `${role} model`);
+  }
+
   const effortOnlyAdapted = roleRouteSummary({ role: 'qa', host: 'codex', file: explicitFile, profile: { roles: {} }, available: 'codex' });
   assert.equal(effortOnlyAdapted.engine, 'codex');
   assert.equal(effortOnlyAdapted.model, 'gpt-latest');
   assert.equal(effortOnlyAdapted.effort, 'medium');
   assert.equal(effortOnlyAdapted.effortSource, 'explicit');
 
-  // 8. stageSession adapts default stages to connected agent and refuses explicit unavailable stage without suggesting Claude.
+  // 7. stageSession adapts default stages, preserves catalog target names, and refuses unavailable explicit stage without suggesting Claude.
   const defaultFile = f.write('default-stage.json', config({}));
   const stageAdapted = stageSession({
     role: 'stage-discovery', file: defaultFile, project: 'https://linear.app/fixture/project/one',
@@ -1904,6 +1889,11 @@ test('MONO-1521: single-agent routing, priority order, PATH detection, notice, a
   assert.equal(stageAdapted.engine, 'codex');
   assert.equal(stageAdapted.model, 'gpt-latest');
   assert.equal(stageAdapted.spawnAgent, null);
+  const stageProfileTarget = stageSession({
+    role: 'stage-discovery', file: explicitFile, project: 'https://linear.app/fixture/project/one',
+    lead: 'owner', openTarget: 'codex', openModel: 'gpt-5.4', available: 'claude-second,codex',
+  });
+  assert.equal(stageProfileTarget.spawnAgent?.target, 'claude-second');
   assert.throws(
     () => stageSession({
       role: 'stage-discovery', file: explicitFile, project: 'https://linear.app/fixture/project/one',

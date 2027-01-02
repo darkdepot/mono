@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { CHAT_HOSTS, packDefaults, readMergedConfig, roleRoute, roleScope } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
-import { adaptRouteForAvailable, codexRollout, namedModelEffort, oneAgentNotice, parseAvailableEngines, resolveAgyModel, resolveWebScoutRoute, sessionModel, sessionName, workerLaunch } from './model-routing.mjs';
+import { adaptRouteForAvailable, codexRollout, namedModelEffort, oneAgentNotice, parseAvailable, resolveAgyModel, resolveWebScoutRoute, sessionModel, sessionName, workerLaunch } from './model-routing.mjs';
 import { buildPublicMcpConfig, cliProgramSpecs, validateQuarantineInit } from './web-scout-quarantine.mjs';
 import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
@@ -190,7 +190,7 @@ export function renderAgentDefinition(text, route) {
 
 // `profile` is the personal profile a started attempt recorded; without it the live one applies.
 export function agentRoute({ role, host, file, profile, available }, settings) {
-  const engines = parseAvailableEngines(available);
+  const parsed = parseAvailable(available);
   if (wholeConfigRole(role)) {
     if (host !== undefined && !CHAT_HOSTS.includes(host)) throw new Error('укажите хост claude-code, codex или antigravity');
     const loaded = settings
@@ -200,7 +200,7 @@ export function agentRoute({ role, host, file, profile, available }, settings) {
     const route = workerLaunch(loaded, role, active, packRoot).route;
     const mismatch = modelMismatch(role, route);
     if (mismatch) throw new Error(redactError(mismatch));
-    return adaptRouteForAvailable(route, { role, host: host ?? 'claude-code', config: loaded.merged, profile: active, available: engines, packRoot }).route;
+    return adaptRouteForAvailable(route, { role, host: host ?? 'claude-code', config: loaded.merged, profile: active, available: parsed, packRoot }).route;
   }
   if (!CHAT_HOSTS.includes(host)) throw new Error('укажите хост claude-code, codex или antigravity');
   const defaults = packDefaults(packRoot).models;
@@ -220,49 +220,34 @@ export function agentRoute({ role, host, file, profile, available }, settings) {
   }
   const mismatch = modelMismatch(role, route);
   if (mismatch) throw new Error(redactError(mismatch));
-  return adaptRouteForAvailable(route, { role, host, config: base, profile: active, available: engines, packRoot }).route;
+  return adaptRouteForAvailable(route, { role, host, config: base, profile: active, available: parsed, packRoot }).route;
 }
 
 export function roleRouteSummary({ role, host = 'claude-code', file, profile, available }) {
-  const engines = parseAvailableEngines(available);
-  const notice = oneAgentNotice(engines);
+  const parsed = parseAvailable(available);
+  const active = profile ?? launchProfile();
+  let base, config, baseRoute, entry;
   if (wholeConfigRole(role)) {
     const loaded = file ? readMergedConfig(file) : { raw: {}, merged: {} };
-    const active = profile ?? launchProfile();
-    const { config, route: baseRoute } = workerLaunch(loaded, role, active, packRoot);
+    base = loaded.merged;
+    ({ config, route: baseRoute } = workerLaunch(loaded, role, active, packRoot));
     const mismatch = modelMismatch(role, baseRoute);
     if (mismatch) throw new Error(redactError(mismatch));
-    const { route, adapted, explicitEffort: adaptedEffort } = adaptRouteForAvailable(baseRoute, {
-      role, host, config: loaded.merged, profile: active, available: engines, packRoot,
-    });
-    const entry = config.models?.roles?.[role] ?? (role === 'worker-default' ? config.models?.roles?.['worker-claude'] : undefined) ?? {};
-    const chosen = ['engine', 'transport', 'model'].some(field => entry[field] !== undefined);
-    const explicitEffort = adapted ? adaptedEffort : entry.effort;
-    const effortSource = explicitEffort !== undefined || (!adapted && chosen && namedModelEffort(route, explicitEffort) !== null) ? 'explicit' : 'default';
-    return {
-      role,
-      engine: route.engine,
-      family: modelFamily(route, packRoot) ?? engineFamily(route.engine),
-      model: route.model,
-      effort: route.effort,
-      effortSource,
-      session: sessionModel(route.engine, route.model, route.effort),
-      ...(notice ? { notice } : {}),
-    };
+    entry = config.models?.roles?.[role] ?? (role === 'worker-default' ? config.models?.roles?.['worker-claude'] : undefined) ?? {};
+  } else {
+    const defaults = packDefaults(packRoot).models;
+    base = file ? readMergedConfig(file).merged : {};
+    config = launchConfig(roleScope(base, role, defaults), role, { host, packRoot, active });
+    baseRoute = agentRoute({ role, host, file, profile: active });
+    entry = config.models?.roles?.[role] ?? {};
   }
-  const defaults = packDefaults(packRoot).models;
-  const base = file ? readMergedConfig(file).merged : {};
-  const active = profile ?? launchProfile();
-  const scoped = roleScope(base, role, defaults);
-  const config = launchConfig(scoped, role, { host, packRoot, active });
-  const baseRoute = agentRoute({ role, host, file, profile: active });
-  const { route, adapted, explicitEffort: adaptedEffort } = adaptRouteForAvailable(baseRoute, {
-    role, host, config: base, profile: active, available: engines, packRoot,
+  const { route, adapted, target, explicitEffort: adaptedEffort } = adaptRouteForAvailable(baseRoute, {
+    role, host, config: base, profile: active, available: parsed, packRoot,
   });
-  const entry = config.models?.roles?.[role] ?? {};
   const chosen = ['engine', 'transport', 'model'].some(field => entry[field] !== undefined);
   const explicitEffort = adapted ? adaptedEffort : entry.effort;
   const effortSource = explicitEffort !== undefined || (!adapted && chosen && namedModelEffort(route, explicitEffort) !== null) ? 'explicit' : 'default';
+  const notice = oneAgentNotice(parsed);
   return {
     role,
     engine: route.engine,
@@ -270,7 +255,7 @@ export function roleRouteSummary({ role, host = 'claude-code', file, profile, av
     model: route.model,
     effort: route.effort,
     effortSource,
-    session: sessionModel(route.engine, route.model, route.effort),
+    session: { ...sessionModel(route.engine, route.model, route.effort), target },
     ...(notice ? { notice } : {}),
   };
 }
@@ -283,11 +268,6 @@ const isQuarantinedWebScout = ({ role, kind } = {}) => role === 'scout' && kind 
 function webScoutRoute(options) {
   if (!CHAT_HOSTS.includes(options.host)) throw new Error('укажите хост claude-code, codex или antigravity');
   const defaults = packDefaults(packRoot).models;
-  const engines = parseAvailableEngines(options.available);
-  if (engines !== null && !engines.includes('claude')) {
-    reject('scout', { model: defaults.roles.scout.web?.model ?? 'opus' },
-      'карантин web-scout недоступен: для веб-разведки нужен Claude Code, а он не подключён; откат в обычную сессию запрещён');
-  }
   let config, sources;
   try {
     const base = options.file ? readMergedConfig(options.file).merged : {};
@@ -442,32 +422,32 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   if (![file, project || (newIdea && task), project || title, openTarget, openModel].every(Boolean) || !(Object.hasOwn(LEADS, lead) || (role === 'stage-idea' && !lead)))
     throw new Error('stage: нужны --config, --project, --lead owner|project|orchestrator, --open-target и --open-model; ' +
       'для новой идеи вместо --project и --lead нужны --title и файл со словами владельца в --task');
-  const engines = parseAvailableEngines(available);
+  const parsed = parseAvailable(available);
   const openEngine = ['claude', 'codex', 'antigravity'].find(name => openTarget === name || openTarget.startsWith(name + '-')) ?? openTarget;
-  const host = engines !== null
+  const host = parsed
     ? (openEngine === 'codex' ? 'codex' : openEngine === 'antigravity' ? 'antigravity' : 'claude-code')
     : 'claude-code';
   const defaults = packDefaults(packRoot).models;
-  let config, route, sources, merged;
+  let config, route, target, sources, merged;
   try {
     merged = readMergedConfig(file).merged;
     const active = launchProfile();
     const scoped = roleScope(merged, role, defaults);
     ({ config, sources } = withProfile(scoped, role, { host, packRoot, active }));
     const baseRoute = agentRoute({ role, host }, config);
-    route = adaptRouteForAvailable(baseRoute, { role, host, config: merged, profile: active, available: engines, packRoot }).route;
+    ({ route, target } = adaptRouteForAvailable(baseRoute, { role, host, config: merged, profile: active, available: parsed, packRoot }));
     const mismatch = modelMismatch(role, route);
     if (mismatch) throw new Error(mismatch);
     if (!log && !isNativeRoute(route)) reject(role, route, 'Workbench открывает этап только по подписке');
   } catch (error) {
-    if (engines !== null && !engines.includes('claude')) throw error;
+    if (parsed && !parsed.engines.includes('claude')) throw error;
     throw new Error(`${error.message}. Можно взять ${defaults.roles[role].claude.model} в Claude`);
   }
   const { engine, model, effort } = route;
   const chosen = ['engine', 'transport', 'model'].some(field => config.models?.roles?.[role]?.[field] !== undefined);
   const explicitEffort = config.models?.roles?.[role]?.effort;
   const effortSource = explicitEffort !== undefined || (chosen && namedModelEffort(route, explicitEffort) !== null) ? 'explicit' : 'default';
-  const session = sessionModel(engine, model, effort);
+  const session = { ...sessionModel(engine, model, effort), target };
   const stageModelName = engine === 'antigravity' ? agyExpected(model, effort).model : model;
   const resolvedOpenModel = openModel === 'claude-latest'
     ? (defaults.roles[role]?.claude?.model ?? openModel)
@@ -1279,6 +1259,9 @@ async function main(argv) {
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };
+  if (options.available !== undefined && !['route', 'stage'].includes(command)) {
+    throw new Error(`${command ?? 'agent-launch'}: --available поддерживается только для route и stage`);
+  }
   switch (command) {
     case 'route': {
       let profile;
@@ -1289,13 +1272,6 @@ async function main(argv) {
         profile = { roles: parsed };
       }
       console.log(JSON.stringify(roleRouteSummary({ role: options.role, host: options.host ?? 'claude-code', file: options.file, profile, available: options.available })));
-      break;
-    }
-    case 'notice': {
-      const engines = parseAvailableEngines(options.available ?? 'path');
-      if (!engines.length) throw new Error('ни один агент (Claude Code, Codex, Antigravity) не подключён');
-      const line = oneAgentNotice(engines);
-      if (line) console.log(line);
       break;
     }
     case 'render': {
@@ -1327,7 +1303,7 @@ async function main(argv) {
       break;
     }
     default:
-      throw new Error('Usage: agent-launch.mjs route|notice|render|check|stage|recorded|scout|verify --host <host>');
+      throw new Error('Usage: agent-launch.mjs route|render|check|stage|recorded|scout|verify --host <host>');
   }
 }
 

@@ -29,7 +29,7 @@ import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
-import { adaptRouteForAvailable, deliveryReadiness, oneAgentNotice, parseAvailableEngines, workerRoleSpec } from './model-routing.mjs';
+import { adaptRouteForAvailable, deliveryReadiness, oneAgentNotice, parseAvailable, workerRoleSpec } from './model-routing.mjs';
 import { chatHost } from './workbench-host.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -327,7 +327,7 @@ function reviewWarnings(config, packRoot, hosts = HOSTS, { available = null } = 
   const models = packDefaults(packRoot).models;
   const warnings = new Set();
   // With a single connected agent, same-family review is automatic and not a configuration warning.
-  if (Array.isArray(available) && available.length === 1) return warnings;
+  if (available?.engines.length === 1) return warnings;
   for (const host of hosts) {
     const role = name => {
       try { return routeFor(name, config, host, packRoot, models); }
@@ -561,7 +561,7 @@ function render(result, repo, root) {
 // The check: read only. Returns what to propose and what to wait for.
 export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = process.env, root = null, host,
   sessionHost = chatHost() ?? 'claude-code', roles, available } = {}) {
-  const engines = parseAvailableEngines(available, { env });
+  const parsedAvailable = parseAvailable(available, env);
   repo = path.resolve(repo);
   if (!fs.existsSync(configFile(repo))) return { offers: [], waits: [], errors: [], text: '' };
   const input = inputs(repo, packRoot), defaults = packDefaults(packRoot);
@@ -620,7 +620,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     return `Исполнитель задач ${transport} (${sources.join(', ')}) не сможет вести задачи на этом компьютере: ${reason}.`;
   });
   result.text = [...unavailable, result.text].filter(Boolean).join('\n');
-  const models = await startupModels(config, { sessionHost, roles, workers, packRoot, env, host, available: engines });
+  const models = await startupModels(config, { sessionHost, roles, workers, packRoot, env, host, available: parsedAvailable });
   result.errors.push(...models.errors);
   result.warnings = [...(inventory?.warnings ?? []), ...models.warnings];
   const duplicateWarning = duplicateConfigWarning(repo);
@@ -628,13 +628,13 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   const toolsWarning = toolConfigWarning(merged);
   if (toolsWarning) result.warnings.push(toolsWarning);
   const [ordinary, complex] = workers;
-  if (!engines || engines.includes('codex')) {
+  if (!parsedAvailable || parsedAvailable.engines.includes('codex')) {
     if (ordinary?.name === 'claude-cli' && complex?.name === 'codex-cli' && complex.fallback)
       result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude');
     if (ordinary?.name === 'agy-cli' && complex?.name === 'codex-cli' && complex.fallback)
       result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity');
   }
-  const notice = oneAgentNotice(engines);
+  const notice = oneAgentNotice(parsedAvailable);
   if (notice) result.oneAgentNotice = notice;
   return result;
 }

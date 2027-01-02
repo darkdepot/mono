@@ -609,11 +609,6 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'public fa
   assert.equal(noClaude.status, 1);
   assert.match(noClaude.stderr, /карантин web-scout недоступен: для веб-разведки нужен Claude Code, но он не установлен на этом компьютере; откат в обычную сессию запрещён/);
   assert.doesNotMatch(noClaude.stderr, /\(ENOENT\)/);
-  for (const [host, available] of [['codex', 'codex'], ['antigravity', 'antigravity']]) {
-    const check = spawnSync(process.execPath, ['--import', terminal, launcher, 'check', '--role', 'scout', '--kind', 'web', '--host', host, '--available', available], { env: baseEnv, encoding: 'utf8' });
-    assert.equal(check.status, 1, `expected web-scout refusal for ${available}`);
-    assert.match(check.stderr, /карантин web-scout недоступен: для веб-разведки нужен Claude Code, а он не подключён; откат в обычную сессию запрещён/);
-  }
   f.write('mode', 'logout');
   const loggedOut = runCli('codex');
   assert.equal(loggedOut.status, 1);
