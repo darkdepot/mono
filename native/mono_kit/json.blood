@@ -214,23 +214,34 @@ pub fn digest_json(value: std.json.Value) -> str fails { CmdError } {
     sha256_str(canonical_json(value)?)
 }
 
-priv fn hex_nibble(b: u8) -> Option<u32> {
+priv fn hex_digit_val(b: u8) -> Option<u32> {
     if b >= 48u8 && b <= 57u8 { .Some((b - 48u8).to_u32()) }
     else if b >= 65u8 && b <= 70u8 { .Some((b - 55u8).to_u32()) }
-    else if b >= 97u8 && b <= 102u8 { .Some((b - 87u8).to_u32()) } else { .None }
+    else if b >= 97u8 && b <= 102u8 { .Some((b - 87u8).to_u32()) }
+    else { .None }
 }
 
 priv fn parse_hex4(bytes: [u8], pos: u64) -> Option<u32> {
     if pos + 4u64 > bytes.len() { return .None }
-    .Some((hex_nibble(bytes[pos])? << 12u32) | (hex_nibble(bytes[pos + 1u64])? << 8u32) | (hex_nibble(bytes[pos + 2u64])? << 4u32) | hex_nibble(bytes[pos + 3u64])?)
+    let d0 = hex_digit_val(bytes[pos])?
+    let d1 = hex_digit_val(bytes[pos + 1u64])?
+    let d2 = hex_digit_val(bytes[pos + 2u64])?
+    let d3 = hex_digit_val(bytes[pos + 3u64])?
+    .Some((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
 }
 
 pub fn has_lone_surrogate(text: str) -> bool {
     let b: [u8] = text
-    let (n, in_str, i): (u64, bool, u64) = (b.len(), false, 0u64)
+    let n = b.len()
+    let in_str = false
+    let i: u64 = 0u64
     while i < n {
         let c = b[i]
-        if !in_str { if c == 34u8 { in_str = true }; i = i + 1u64; continue }
+        if !in_str {
+            if c == 34u8 { in_str = true }
+            i = i + 1u64
+            continue
+        }
         if c == 34u8 { in_str = false; i = i + 1u64; continue }
         if c == 92u8 {
             if i + 1u64 < n && b[i + 1u64] == 117u8 {
@@ -239,13 +250,16 @@ pub fn has_lone_surrogate(text: str) -> bool {
                         let paired = i + 11u64 < n && b[i + 6u64] == 92u8 && b[i + 7u64] == 117u8
                             && match parse_hex4(b, i + 8u64) { .Some(lo) => lo >= 0xDC00u32 && lo <= 0xDFFFu32, .None => false }
                         if !paired { return true }
-                        i = i + 12u64; continue
+                        i = i + 12u64
+                        continue
                     }
                     if code >= 0xDC00u32 && code <= 0xDFFFu32 { return true }
-                    i = i + 6u64; continue
+                    i = i + 6u64
+                    continue
                 }
             }
-            i = i + 2u64; continue
+            i = i + 2u64
+            continue
         }
         i = i + 1u64
     }
@@ -256,4 +270,118 @@ pub fn read_json_no_surrogates(path: str) -> std.json.Value needs { std.sys.Fs }
     let text = read_text(path)?
     if has_lone_surrogate(text) { fail err("$path: invalid JSON: lone UTF-16 surrogate") }
     std.json.Value.parse(text) catch { std.json.Bad { .. } => fail err("$path: invalid JSON") }
+}
+
+priv fn check_lossless_number(val: std.json.Value, raw: str, where: str) fails { CmdError } {
+    let b: [u8] = raw
+    let n = b.len()
+    let start: u64 = if n > 0u64 && b[0u64] == 45u8 { 1u64 } else { 0u64 }
+    let exp_idx: u64 = n
+    let dot_idx: u64 = n
+    for i in start..n {
+        if b[i] == 46u8 && dot_idx == n { dot_idx = i }
+        if (b[i] == 101u8 || b[i] == 69u8) && exp_idx == n { exp_idx = i }
+    }
+    let mant: Vec<u8> = []
+    let frac_len: i64 = 0i64
+    for i in start..exp_idx {
+        if i != dot_idx {
+            mant.push(b[i])
+            if dot_idx < exp_idx && i > dot_idx { frac_len = frac_len + 1i64 }
+        }
+    }
+    let lo: u64 = 0u64
+    while lo < mant.len() && mant[lo] == 48u8 { lo = lo + 1u64 }
+    if lo == mant.len() {
+        // Exact zero (0, -0, 0.0, 0e5, 0e-999) is always lossless.
+        return
+    }
+    let hi: u64 = mant.len()
+    while hi > lo && mant[hi - 1u64] == 48u8 { hi = hi - 1u64 }
+    let trailing_zeros: i64 = (mant.len() - hi).to_i64()
+    let sig_bytes: Vec<u8> = []
+    for i in lo..hi { sig_bytes.push(mant[i]) }
+    let sig = std.text.from_utf8(sig_bytes) catch {
+        _ => fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь"),
+    }
+    let .Some(f) = val.as_f64() else {
+        fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь")
+    }
+    if f == 0.0 {
+        fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь")
+    }
+    let exp_val: i64 = if exp_idx < n {
+        let exp_str = raw[(exp_idx + 1u64)..n]
+        let exp_clean = if exp_str.starts_with("+") { exp_str[1u64..exp_str.len()] } else { exp_str }
+        let e_opt: Option<i64> = try std.text.parse_i64(exp_clean)
+        match e_opt {
+            .Some(e) => e,
+            .None => fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь"),
+        }
+    } else { 0i64 }
+    let shift = exp_val - frac_len + trailing_zeros
+    if shift >= 0i64 {
+        let total_digits = sig.len() + shift.to_u64()
+        if total_digits > 16u64 {
+            fail err("целое число вне безопасного диапазона JSON ($raw)$where: нельзя переписать файл без потерь")
+        }
+        let n_opt: Option<i64> = try std.text.parse_i64(sig)
+        let ok = match n_opt {
+            .Some(v0) => {
+                let v = v0
+                for _ in 0u64..shift.to_u64() { v = v * 10i64 }
+                v <= 9_007_199_254_740_991i64
+            },
+            .None => false,
+        }
+        if !ok {
+            fail err("целое число вне безопасного диапазона JSON ($raw)$where: нельзя переписать файл без потерь")
+        }
+    }
+    let _ = canonical_number(val, raw) catch {
+        _ => fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь"),
+    }
+}
+
+pub fn check_lossless_json_value(val: std.json.Value, file: Option<str> = .None) fails { CmdError } {
+    match val {
+        std.json.Value.Object { values, .. } => {
+            for i in 0u64..values.len() { check_lossless_json_value(values[i].clone(), file)? }
+        },
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() { check_lossless_json_value(items[i].clone(), file)? }
+        },
+        std.json.Value.Number { value } => {
+            let where = match file { .Some(f) => " в файле $f", .None => "" }
+            check_lossless_number(val, value.text, where)?
+        },
+        _ => (),
+    }
+}
+
+pub fn parse_lossless_json_bytes(bytes: [u8], file: str, custom_syntax_msg: Option<str> = .None) -> std.json.Value fails { CmdError } {
+    let text = std.text.from_utf8(bytes.to_vec()) catch {
+        _ => fail err("некорректная кодировка UTF-8 в файле $file: нельзя переписать файл без потерь"),
+    }
+    let parsed = match custom_syntax_msg {
+        .Some(msg) => std.json.Value.parse(text) catch { std.json.Bad { .. } => fail err(msg) },
+        .None => std.json.Value.parse(text) catch {
+            b => {
+                let loc = b.location(std.bytes.of_str(text))
+                let where = if loc.line > 0u64 && loc.column > 0u64 { " (строка ${loc.line}, столбец ${loc.column})" } else { " (позиция ${b.offset()})" }
+                fail err("сломан JSON в файле $file$where")
+            },
+        },
+    }
+    if has_lone_surrogate(text) {
+        fail err("одиночный суррогат в файле $file: нельзя переписать файл без потерь")
+    }
+    check_lossless_json_value(parsed, .Some(file.clone()))?
+    parsed
+}
+
+pub fn read_lossless_json(path: str) -> (Vec<u8>, std.json.Value) needs { std.sys.Fs } fails { CmdError } {
+    let bytes = read_bytes(path)?
+    let val = parse_lossless_json_bytes(bytes, path)?
+    (move bytes, move val)
 }

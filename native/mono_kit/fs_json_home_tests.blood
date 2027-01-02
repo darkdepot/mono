@@ -185,3 +185,80 @@ test "mono_home matches scripts/mono-home.mjs rules including legacy dir, symlin
         assert broken_old == .Err(CmdError { code: 1u8, message: "Диск с папкой Mono недоступен: папка по ссылке $h8/.mono-agent-workflow не найдена" })
     }
 }
+
+test "read_lossless_json refuses out-of-range numbers, >2^53 integers, lone surrogates in keys/values, and bad UTF-8" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-lossless-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let file = "$root/doc.json"
+
+        for bad in [
+            "{\"x\":1e999}\n",
+            "{\"x\":-1e999}\n",
+            "{\"custom\":1e-999}\n",
+            "{\"x\":-1e-999}\n",
+            "{\"x\":9007199254740993}\n",
+            "{\"x\":-9007199254740993}\n",
+            "{\"x\":9007199254740993e0}\n",
+            "{\"x\":9007199254740993.0}\n",
+            "{\"x\":1234567890123456789012e0}\n",
+            "{\"x\":99999999999999999999999}\n",
+            "{\"x\":\"\\ud800\"}\n",
+            "{\"\\ud800\":1}\n",
+            "{\"\\udc00\":1}\n",
+            "{\"x\":\"\\ud83d\\ud83d\"}\n",
+        ] {
+            std.sys.write_text(file, bad)?
+            match (try read_lossless_json(file)) {
+                .Ok(_) => assert false,
+                .Err(e) => { assert e.code == 1u8; assert e.message.contains("doc.json") },
+            }
+        }
+
+        // Valid safe integers, ordinary floats/exponents (1.0, 1e3, 0e5, 0.1, 1.5e-7), surrogate pairs, and escaped literal \ud800 pass
+        let ok_text = "{\"safe\":9007199254740991,\"neg\":-9007199254740991,\"a\":1.0,\"b\":1e3,\"c\":0e5,\"d\":0.1,\"e\":1.5e-7,\"z\":-0.0,\"emoji\":\"\\ud83d\\ude00\",\"lit\":\"\\\\ud800\",\"\\ud83d\\ude00\":1}\n"
+        std.sys.write_text(file, ok_text)?
+        let (bytes, parsed) = read_lossless_json(file)?
+        assert bytes == std.bytes.of_str(ok_text)
+        assert json_i64(parsed, "safe") == .Some(9_007_199_254_740_991i64)
+    }
+}
+
+test "write_atomic_bytes_if_unchanged preserves mode and reports Changed when modified before rename" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-atomic-cas-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let file = "$root/target.json"
+
+        // Create new file with default private mode 0600 when absent
+        let v1 = std.bytes.of_str("{\"v\":1}\n")
+        assert write_atomic_bytes_if_unchanged(file, v1, .None, MODE_FILE_PRIVATE)? == AtomicReplaceOutcome.Replaced
+        assert (std.sys.Fs.stat(file)?.mode & 511u16) == 384u16
+
+        // Matching bytes replace and preserve existing 0600 mode even if default_mode is 438
+        let v2 = std.bytes.of_str("{\"v\":2}\n")
+        assert write_atomic_bytes_if_unchanged(file, v2, .Some(v1.clone()), 438u32)? == AtomicReplaceOutcome.Replaced
+        assert (std.sys.Fs.stat(file)?.mode & 511u16) == 384u16
+        assert read_bytes(file)? == v2
+
+        // External write between temp-file prep and rename returns Changed and never clobbers external edit
+        let v3 = std.bytes.of_str("{\"v\":3}\n")
+        let external = std.bytes.of_str("{\"external\":true}\n")
+        let outcome = write_atomic_bytes_if_unchanged_with_hook(file, v3, .Some(v2.clone()), 438u32, || {
+            let _ = (try std.sys.Fs.write(file, external)).is_ok()
+        })?
+        assert outcome == AtomicReplaceOutcome.Changed
+        assert read_bytes(file)? == external
+
+        // Error inside before_commit() aborts the staged temp file so no temp files remain
+        let err_res = try write_atomic_bytes_if_unchanged_with_hook(file, v3, .Some(external.clone()), 438u32, || {
+            fail err("boom in hook")
+        })
+        assert err_res.is_err()
+        assert read_bytes(file)? == external
+        let entries = std.sys.Fs.list(root)?
+        assert entries.len() == 1u64
+    }
+}

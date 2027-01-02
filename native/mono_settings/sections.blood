@@ -107,7 +107,7 @@ pub fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError 
     }
 }
 
-priv fn ci_verification_refusal(deploy: Option<std.json.Value>) -> Option<str> fails { mono_kit.CmdError } {
+pub fn ci_verification_refusal(deploy: Option<std.json.Value>) -> Option<str> fails { mono_kit.CmdError } {
     let .Some(dep) = deploy else { return .Some("orchestration.delivery.ciVerification требует deploy.targets с хотя бы одной выпускающей целью через шаг Mono (pack, local или command)") }
     if dep.is_null() { return .Some("orchestration.delivery.ciVerification требует deploy.targets с хотя бы одной выпускающей целью через шаг Mono (pack, local или command)") }
     validate_deploy_config(dep)?
@@ -298,14 +298,48 @@ pub fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { mo
     }
 }
 
-pub fn qa_recipe_source(config: std.json.Value, pack_root: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    if obj_get(config, "qa") is .Some(qa) { validate_qa_config(qa, config)?; if has_qa_recipe(qa) { return .Some("config") } }
+// The `## ` heading above the product's record in references/qa-recipes.md; none when the product has no record.
+priv fn registry_heading(config: std.json.Value, pack_root: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
     let .Some(name) = mono_kit.json_str(config, "projectName") else { return .None }
     if mono_kit.is_js_blank(name) || name.contains("\n") || name.contains("\r") || name.contains("<") || name.contains(">") { return .None }
     let .Some(text) = mono_kit.read_text_opt(std.path.join_in(.Posix, pack_root, "references/qa-recipes.md"))? else { return .None }
-    let marker = "<!-- mono-qa product: $name -->"
-    for line in text.lines() { if line == marker { return .Some("registry") } }
+    let heading = ""
+    for line in text.lines() {
+        if line == "<!-- mono-qa product: $name -->" { return .Some(heading) }
+        if line.starts_with("## ") { heading = line.clone() }
+    }
     .None
+}
+
+priv fn own_recipe(config: std.json.Value) -> Option<std.json.Value> fails { mono_kit.CmdError } {
+    let .Some(qa) = obj_get(config, "qa") else { return .None }
+    validate_qa_config(qa, config)?
+    if has_qa_recipe(qa) { .Some(qa) } else { .None }
+}
+
+pub fn qa_recipe_source(config: std.json.Value, pack_root: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if own_recipe(config)?.is_some() { return .Some("config") }
+    if registry_heading(config, pack_root)?.is_some() { .Some("registry") } else { .None }
+}
+
+pub fn qa_recipe_mode(config: std.json.Value, pack_root: Option<str>) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if own_recipe(config)? is .Some(qa) { return mono_kit.json_str(qa, "mode") }
+    let .Some(root) = pack_root else { return .None }
+    let .Some(heading) = registry_heading(config, root)? else { return .None }
+    for mode in ["web", "terminal", "mobile", "macos"] { if heading.starts_with("## $mode:") { return .Some(mode.clone()) } }
+    .None
+}
+
+pub fn product_id(config: std.json.Value) -> Option<str> fails { mono_kit.CmdError } {
+    let product = ""
+    if has_non_null_path(config, "orchestration.dispatch.product") {
+        product = path_str(config, "orchestration.dispatch.product") ?? ""
+    } else if mono_kit.json_str(config, "projectName") is .Some(name) {
+        let dashed = mono_kit.re_replace_all(mono_kit.compile_re("[^a-z0-9]+")?, std.text.lower(name), "-")
+        product = mono_kit.re_replace_all(mono_kit.compile_re("^-|-$")?, dashed, "")
+    }
+    if !regex.is_match(mono_kit.compile_re("^[a-z0-9][a-z0-9-]*$")?, product) { return .None }
+    .Some(if product == "mono-agent-workflow" { "mono" } else { product })
 }
 
 pub fn validate_design_config(design: Option<std.json.Value>) fails { mono_kit.CmdError } {
@@ -390,9 +424,7 @@ priv fn read_models_section(merged: std.json.Value, defaults: std.json.Value, pa
     let def_models = obj_get(defaults, "models") ?? empty_obj()
     let def_roles = obj_get(def_models, "roles") ?? empty_obj()
     if obj_get(merged, "models") is .Some(m) {
-        let shape_m = if match obj_get(m, "roles") { .Some(r) => r.is_object(), .None => false } { mono_kit.json_set_field(m.clone(), "roles", empty_obj())? } else { m.clone() }
-        let sc = std.json.object(); sc.push("models", shape_m)
-        let _ = validate_models(sc.finish(), pack_root, if !hosts.is_empty() { hosts[0u64].clone() } else { "codex" }, "autoreview", false)?
+        check_model_shape(merged, pack_root, if !hosts.is_empty() { hosts[0u64].clone() } else { "codex" })?
         if obj_get(m, "roles") is .Some(mr) {
             if mr.is_object() { for name in obj_keys(mr) { if !obj_has(def_roles, name) { errors.push("models: unknown role $name") } } }
         }
@@ -504,7 +536,7 @@ pub fn read_settings(opts: ReadSettingsOptions) -> SettingsReport needs { std.sy
 
     SettingsReport {
         raw: raw.clone(), choices: chosen.clone(), merged, effective: eff.finish(), sources: srcs.finish(), aliases,
-        deprecated: deprecated_fields(raw, defaults), unknown: unknown_sections(raw, chosen, defaults),
-        shape: if is_old_shape(raw, defaults) { "old" } else { "new" }, errors,
+        deprecated: deprecated_fields(raw, defaults)?, unknown: unknown_sections(raw, chosen, defaults),
+        shape: if is_old_shape(raw, defaults)? { "old" } else { "new" }, errors,
     }
 }

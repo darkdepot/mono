@@ -9,13 +9,21 @@ import { packLayout, readJson, sha256File } from "./runtime.mjs";
 import { deliveryConfig, validateCiVerification } from "./settings.mjs";
 import { ciVerificationTargetRefusal } from "./deploy-config.mjs";
 import { validateConfig } from "./project-config.mjs";
-import { settingsCheck, settingsChoose } from "./settings-check.mjs";
+import { REPO_ROOT, resolveNativeBin } from "./mono-parity.mjs";
 import {
   publishPackRelease,
   releaseVerificationFile,
   releaseVerificationRequired,
   RELEASE_VERIFICATION_CONTEXT,
 } from "./pack-release.mjs";
+
+const nativeEnv = resolveNativeBin({ label: "ci-verification-pin", direct: true });
+function runMonoSettings(args, env = process.env) {
+  return spawnSync(nativeEnv.bin, ["settings", ...args], {
+    encoding: "utf8",
+    env: { ...env, MONO_PACK_ROOT: REPO_ROOT },
+  });
+}
 
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
 
@@ -211,11 +219,12 @@ test("MONO-883 U6: Notes and Shop config shapes without new keys behave identica
 
     const f = makeGitRepo(t);
     f.commitConfig("1.0.0", cfg);
-    const check = await settingsCheck({
-      repo: f.repo, root: f.root, home: f.home, env: f.env, roles: [],
-      host: { delivery: () => ({ ok: true }) },
-    });
-    assert.deepEqual(check.errors, [], `${name}: ${check.errors.join("; ")}`);
+    if (nativeEnv.bin) {
+      const checked = runMonoSettings(["check", "--repo", f.repo, "--json"], f.env);
+      assert.equal(checked.status, 0, checked.stderr);
+      const check = JSON.parse(checked.stdout);
+      assert.deepEqual(check.errors, [], `${name}: ${check.errors.join("; ")}`);
+    }
   }
 });
 
@@ -228,13 +237,14 @@ test("MONO-883 U6/U15 rollback end-to-end: next release still requires previous-
   f.commitConfig("1.0.0", cfgCiOff, { tag: true });
   const r11 = f.commitConfig("1.1.0", cfgReleaseOff, { tag: true });
 
-  // 2. Disabling releaseVerification passes in settingsCheck when ciVerification is off,
+  // 2. Disabling releaseVerification passes in settings check when ciVerification is off,
   //    AND the next release (v1.1.0) still requires release verification because v1.0.0 had it enabled.
-  const checkUnblocked = await settingsCheck({
-    repo: f.repo, root: f.root, home: f.home, env: f.env, roles: [],
-    host: { delivery: () => ({ ok: true }) },
-  });
-  assert.deepEqual(checkUnblocked.errors, [], checkUnblocked.errors.join("; "));
+  if (nativeEnv.bin) {
+    const checked = runMonoSettings(["check", "--repo", f.repo, "--json"], f.env);
+    assert.equal(checked.status, 0, checked.stderr);
+    const checkUnblocked = JSON.parse(checked.stdout);
+    assert.deepEqual(checkUnblocked.errors, [], checkUnblocked.errors.join("; "));
+  }
 
   const ghWithPrev10 = args => {
     if (args.some(arg => arg.startsWith("repos/example/mono/releases"))) return JSON.stringify([[{ tag_name: "v1.0.0", draft: false }]]);
@@ -260,47 +270,33 @@ test("MONO-883 U6/U15 rollback end-to-end: next release still requires previous-
   assert.equal(published.statusPosted, true);
 });
 
-test("MONO-883 regression(1): settingsChoose refuses disabling releaseVerification or switching to vercel while ciVerification is enabled", async t => {
+test("MONO-883 regression(1): settings choose refuses disabling releaseVerification or switching to vercel while ciVerification is enabled", t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const f = makeGitRepo(t);
   const cfgCiOn = baseProductConfig({ targets: [{ kind: "pack" }], releaseVerification: true, ciVerification: CI_OPT, extra: { qa: { beforeMerge: false } } });
   f.commitConfig("1.0.0", cfgCiOn);
+  const choose = (...sets) => runMonoSettings(["choose", "--repo", f.repo, ...sets.flatMap(s => ["--set", s])], f.env);
 
-  // Disabling ciVerification and releaseVerification in one settingsChoose write is refused.
-  await assert.rejects(
-    () => settingsChoose({
-      repo: f.repo, root: f.root, home: f.home, env: f.env,
-      values: { "orchestration.delivery.ciVerification": null, "orchestration.delivery.releaseVerification": false },
-      host: { delivery: () => ({ ok: true }) },
-    }),
-    /нельзя выключать orchestration\.delivery\.releaseVerification, пока включён orchestration\.delivery\.ciVerification/,
-  );
+  // Disabling ciVerification and releaseVerification in one write is refused.
+  const r1 = choose("orchestration.delivery.ciVerification=null", "orchestration.delivery.releaseVerification=false");
+  assert.equal(r1.status, 3, r1.stderr);
+  assert.match(r1.stderr, /нельзя выключать orchestration\.delivery\.releaseVerification, пока включён orchestration\.delivery\.ciVerification/);
 
   // Switching deploy.targets to vercel while disabling ciVerification in the same write is also refused.
-  await assert.rejects(
-    () => settingsChoose({
-      repo: f.repo, root: f.root, home: f.home, env: f.env,
-      values: { "orchestration.delivery.ciVerification": null, "deploy.targets": [VERCEL_TARGET] },
-      host: { delivery: () => ({ ok: true }) },
-    }),
-    /нельзя менять deploy\.targets на несовместимые с CI, пока включён orchestration\.delivery\.ciVerification/,
-  );
+  const r2 = choose("orchestration.delivery.ciVerification=null", `deploy.targets=${JSON.stringify([VERCEL_TARGET])}`);
+  assert.equal(r2.status, 3, r2.stderr);
+  assert.match(r2.stderr, /нельзя менять deploy\.targets на несовместимые с CI, пока включён orchestration\.delivery\.ciVerification/);
 
   // Rollback step 1: turning off ciVerification alone (keeping releaseVerification: true and pack target) succeeds.
-  await settingsChoose({
-    repo: f.repo, root: f.root, home: f.home, env: f.env,
-    values: { "orchestration.delivery.ciVerification": null },
-    host: { delivery: () => ({ ok: true }) },
-  });
+  const s1 = choose("orchestration.delivery.ciVerification=null");
+  assert.equal(s1.status, 0, s1.stderr);
   const afterStep1 = readJson(path.join(f.repo, ".agents/mono-workflow.config.json"));
   assert.equal(afterStep1.orchestration.delivery.ciVerification, null);
   assert.equal(afterStep1.orchestration.delivery.releaseVerification, true);
 
   // Step 2: once ciVerification is off, disabling releaseVerification and switching deploy.targets to vercel succeed.
-  await settingsChoose({
-    repo: f.repo, root: f.root, home: f.home, env: f.env,
-    values: { "orchestration.delivery.releaseVerification": false, "deploy.targets": [VERCEL_TARGET] },
-    host: { delivery: () => ({ ok: true }) },
-  });
+  const s2 = choose("orchestration.delivery.releaseVerification=false", `deploy.targets=${JSON.stringify([VERCEL_TARGET])}`);
+  assert.equal(s2.status, 0, s2.stderr);
   const afterStep2 = readJson(path.join(f.repo, ".agents/mono-workflow.config.json"));
   assert.equal(afterStep2.orchestration.delivery.releaseVerification, false);
   assert.deepEqual(afterStep2.deploy.targets, [VERCEL_TARGET]);

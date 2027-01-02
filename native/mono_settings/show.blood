@@ -73,7 +73,7 @@ priv fn deprecated_kind_label(kind: str) -> str {
     }
 }
 
-priv fn pack_version(root: str) -> Option<str> needs { std.sys.Fs } {
+pub fn pack_version(root: str) -> Option<str> needs { std.sys.Fs } {
     let raw = mono_kit.read_text_opt(std.path.join_in(.Posix, root, "VERSION")) catch { mono_kit.CmdError { .. } => return .None }
     match raw { .Some(t) => .Some(t.trim()), .None => .None }
 }
@@ -274,7 +274,7 @@ priv fn named_model_effort(engine: str, model: str, has_explicit_effort: bool) -
     (try resolve_agy_effort(model, .None)).ok().unwrap_or(.None)
 }
 
-priv fn explicit_worker_route(role: str, config: std.json.Value, pack_root: str) -> Option<ModelRoute> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+pub fn explicit_worker_route(role: str, config: std.json.Value, pack_root: str) -> Option<ModelRoute> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     let .Some(ov) = get_path(config, "models.roles.$role") else { return .None }
     if !ov.is_object() || !(obj_has(ov, "model") || obj_has(ov, "engine") || obj_has(ov, "transport")) { return .None }
     let rb = std.json.object()
@@ -289,7 +289,7 @@ priv fn explicit_worker_route(role: str, config: std.json.Value, pack_root: str)
     .Some(resolve_role(role, root.finish(), ResolveRoleOptions { pack_root: pack_root.clone() })?.route)
 }
 
-priv fn resolve_worker_role(role: str, config: std.json.Value, transport: str, pack_root: str) -> ModelRoute needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+pub fn resolve_worker_role(role: str, config: std.json.Value, transport: str, pack_root: str) -> ModelRoute needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     let policy_role = if role == "worker-claude" { "worker-default" } else { role.clone() }
     let eng = transport_engine(transport) ?? ""
     let selected = resolve_role(policy_role, config, ResolveRoleOptions { pack_root: pack_root.clone() })?.route

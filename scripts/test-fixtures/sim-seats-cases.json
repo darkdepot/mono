@@ -1,0 +1,68 @@
+{
+  "description": "Shared data-driven test cases for mono sim-seats (derived from all 31 scenarios of scripts/sim-seats.test.mjs)",
+  "exitCodes": {
+    "ok": 0,
+    "error": 1,
+    "usage": 2,
+    "alreadyGranted": 3,
+    "alreadyStarted": 4,
+    "abandoned": 5,
+    "closed": 6,
+    "notConfirmed": 7
+  },
+  "keyCases": [
+    {
+      "name": "stand-basic",
+      "args": ["--product", "app", "--seats", "2", "--kind", "stand", "--issue", "APP-9", "--launch", "launch-APP-9"],
+      "sameAs": ["--product", "app", "--seats", "3", "--kind", "stand", "--issue", "APP-9", "--launch", "launch-APP-9"]
+    },
+    {
+      "name": "qa-pass-task-vs-expectations",
+      "args": ["--product", "app", "--seats", "4", "--kind", "qa-pass", "--issue", "APP-9", "--head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--scope", "task"],
+      "sameAs": ["--product", "app", "--seats", "4", "--kind", "qa-pass", "--issue", "APP-9", "--head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--scope", "task", "--expectations", "e1"]
+    },
+    {
+      "name": "pinned-without-issue-matches-with-issue",
+      "args": ["--product", "app", "--seats", "2", "--kind", "pinned", "--issue", "APP-1", "--head", "dddddddddddddddddddddddddddddddddddddddd", "--expectations", "e", "--trial", "tr-1", "--repo", "/tmp"],
+      "sameAs": ["--product", "app", "--seats", "2", "--kind", "pinned", "--issue", "APP-2", "--head", "dddddddddddddddddddddddddddddddddddddddd", "--expectations", "e", "--trial", "tr-1", "--repo", "/tmp"]
+    },
+    {
+      "name": "screen-check-basic",
+      "args": ["--product", "app", "--seats", "2", "--kind", "screen-check", "--issue", "APP-3", "--attempt", "1", "--head", "dddddddddddddddddddddddddddddddddddddddd", "--collection", "preflight-collect:ddd:1", "--root", "/tmp"]
+    }
+  ],
+  "configCases": [
+    { "name": "default-seats-1", "config": { "projectName": "Example Ledger", "qa": "MOBILE" }, "expect": { "ok": true, "product": "example-ledger", "productName": "Example Ledger", "seats": 1 } },
+    { "name": "explicit-seats-and-dispatch", "config": { "projectName": "Example Ledger", "qa": "MOBILE_3", "orchestration": { "dispatch": { "product": "ledger" } } }, "expect": { "ok": true, "product": "ledger", "productName": "Example Ledger", "seats": 3 } },
+    { "name": "choices-cannot-override-seats", "config": { "projectName": "Example Ledger", "qa": "MOBILE_2" }, "choices": { "qa": "MOBILE_5" }, "expect": { "ok": true, "product": "example-ledger", "productName": "Example Ledger", "seats": 2 } },
+    { "name": "choices-provides-mobile-recipe", "config": { "projectName": "Example Ledger" }, "choices": { "qa": "MOBILE" }, "expect": { "ok": true, "product": "example-ledger", "productName": "Example Ledger", "seats": 1 } },
+    { "name": "registry-terminal-mono", "config": { "projectName": "Mono" }, "expect": { "ok": false, "code": 2, "match": "qa.mode terminal takes no simulator seat" } },
+    { "name": "no-recipe", "config": { "projectName": "Example Ledger" }, "expect": { "ok": false, "code": 2, "match": "no QA recipe with a mode" } },
+    { "name": "web-refused", "config": { "projectName": "Example Ledger", "qa": "WEB" }, "expect": { "ok": false, "code": 2, "match": "qa.mode web takes no simulator seat" } },
+    { "name": "terminal-refused", "config": { "projectName": "Example Ledger", "qa": "TERMINAL" }, "expect": { "ok": false, "code": 2, "match": "qa.mode terminal takes no simulator seat" } },
+    { "name": "macos-refused", "config": { "projectName": "Example Ledger", "qa": "MACOS" }, "expect": { "ok": false, "code": 2, "match": "qa.mode macos takes no simulator seat" } },
+    { "name": "seats-zero-refused", "config": { "projectName": "Example Ledger", "qa": "MOBILE_0" }, "expect": { "ok": false, "code": 1, "match": "seats must be a whole number" } },
+    { "name": "bad-project-name", "config": { "projectName": "!!!", "qa": "MOBILE" }, "expect": { "ok": false, "code": 2, "match": "no product id" } },
+    { "name": "bad-dispatch-slug", "config": { "projectName": "Example", "qa": "MOBILE", "orchestration": { "dispatch": { "product": "Bad Slug" } } }, "expect": { "ok": false, "code": 2, "match": "no product id" } }
+  ],
+  "badArgCases": [
+    { "name": "missing-subcommand", "args": [], "code": 1, "match": "Usage:" },
+    { "name": "unknown-subcommand", "args": ["bogus"], "code": 1, "match": "Usage:" },
+    { "name": "flag-without-value-before-flag", "args": ["mark", "--ticket", "s-0", "--stand", "ready", "--udid", "--run"], "code": 2, "match": "bad argument --udid" },
+    { "name": "flag-without-value-with-next-val", "args": ["mark", "--ticket", "s-0", "--stand", "ready", "--udid", "--run", "run-1"], "code": 2, "match": "bad argument --udid" },
+    { "name": "invalid-seats-zero", "args": ["hold", "--product", "app", "--seats", "0", "--kind", "stand", "--issue", "APP-1", "--launch", "l1"], "code": 2, "match": "--seats" },
+    { "name": "invalid-continuation", "args": ["hold", "--product", "app", "--kind", "stand", "--issue", "APP-1", "--launch", "l1", "--continuation", "later"], "code": 2, "match": "--continuation must be auto or an integer" },
+    { "name": "invalid-outcome", "args": ["verdict", "--ticket", "s-0", "--outcome", "nope"], "code": 2, "match": "--outcome" }
+  ],
+  "stopEvidenceCases": [
+    { "name": "before-ready-partial", "stage": "starting", "seats": 1, "evidence": { "attempt": "a1", "run": null, "checks": { "noRunForAttempt": true } }, "expectCode": 7, "match": "portFree" },
+    { "name": "before-ready-branch-a", "stage": "starting", "seats": 1, "evidence": { "attempt": "a1", "run": null, "checks": { "noRunForAttempt": true, "portFree": true } }, "expectCode": 0 },
+    { "name": "before-ready-wrong-attempt", "stage": "starting", "seats": 1, "evidence": { "attempt": "a-other", "run": "r1", "checks": { "runFinished": true, "resourcesGone": true } }, "expectCode": 7, "match": "start attempt" },
+    { "name": "before-ready-branch-b", "stage": "starting", "seats": 1, "evidence": { "attempt": "a1", "run": "r1", "checks": { "runFinished": true, "resourcesGone": true } }, "expectCode": 0 },
+    { "name": "ready-no-run-partial", "stage": "ready-no-run", "seats": 1, "evidence": { "run": null, "udid": "U-1", "checks": { "groupStopped": true } }, "expectCode": 7, "match": "portSilent, simulatorGone" },
+    { "name": "ready-no-run-full-one-seat", "stage": "ready-no-run", "seats": 1, "evidence": { "run": null, "udid": "U-1", "checks": { "groupStopped": true, "portSilent": true, "simulatorGone": true } }, "expectCode": 0 },
+    { "name": "ready-no-run-multi-seat-refused", "stage": "ready-no-run", "seats": 2, "evidence": { "run": null, "udid": "U-1", "checks": { "groupStopped": true, "portSilent": true, "simulatorGone": true } }, "expectCode": 7, "match": "several seats needs the run id" },
+    { "name": "ready-no-run-multi-seat-found-run", "stage": "ready-no-run", "seats": 2, "evidence": { "run": "run-found", "udid": "U-1", "checks": { "runFinished": true, "resourcesGone": true } }, "expectCode": 0 },
+    { "name": "ready-with-run-ok", "stage": "ready-with-run", "seats": 2, "evidence": { "run": "run-1", "udid": "U-1", "checks": { "runFinished": true, "resourcesGone": true } }, "expectCode": 0 }
+  ]
+}

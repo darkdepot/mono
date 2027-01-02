@@ -1,0 +1,9 @@
+Package {
+    name: "mono_sim_seats"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "mono_kit" }
+        Dep { name: "mono_settings" }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}
