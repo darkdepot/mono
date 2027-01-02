@@ -4,10 +4,11 @@ import path from 'node:path';
 import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { atomicJson, canonical } from './runtime.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
+import { applyRemarkOutcomes } from './qa-remarks.mjs';
 
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
 const ISSUE_RE = /^[A-Z][A-Z0-9]*-\d+$/;
-const LINEAR_REPORT_RE = /^https:\/\/linear\.app\/[^/\s]+\/issue\/([A-Z][A-Z0-9]*-\d+)(?:\/[^/#\s]+)?(?:#comment-[\w-]+)?$/i;
+const COMMENT_HASH_RE = /^#comment-[A-Za-z0-9_-]+$/i;
 const need = (ok, message) => { if (!ok) throw new Error(`QA: ${message}`); };
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 
@@ -108,11 +109,11 @@ export function recordedRisk(root, issue, head = null) {
   if (explicitPins && expectedDigest) {
     let bytes;
     try { bytes = fs.readFileSync(explicitPins); }
-    catch (error) { throw new Error(`QA: pinned launch settings unreadable for ${issue} (${explicitPins}): ${error.code ?? error.message}`); }
+    catch (error) { throw new Error(`QA: закреплённые настройки запуска не читаются для ${issue} (${explicitPins}): ${error.code ?? error.message}`); }
     const actual = crypto.createHash('sha256').update(bytes).digest('hex');
-    if (actual !== expectedDigest) throw new Error(`QA: pinned launch settings digest mismatch for ${issue} (${explicitPins})`);
+    if (actual !== expectedDigest) throw new Error(`QA: не совпал отпечаток закреплённых настроек запуска для ${issue} (${explicitPins})`);
     try { pins = JSON.parse(bytes.toString('utf8')); }
-    catch (error) { throw new Error(`QA: pinned launch settings invalid JSON for ${issue} (${explicitPins}): ${error.message}`); }
+    catch (error) { throw new Error(`QA: повреждён JSON закреплённых настроек запуска для ${issue} (${explicitPins}): ${error.message}`); }
   } else {
     try { pins = read(recordedPinsFile(resolvedRoot, issue, entry)); } catch {}
   }
@@ -191,7 +192,25 @@ export function qaRecipeDigest(config) {
   return crypto.createHash('sha256').update(`${source}\n${recipe}`).digest('hex');
 }
 
-// Validates the merge-request `qa` field: `{ verdict: "passed", head: "<40-char SHA>", report: "<Linear URL>" }`.
+function parseLinearReportUrl(raw, issue) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  let parsed;
+  try { parsed = new URL(trimmed); } catch { return null; }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'linear.app') return null;
+  // URL normalizes `.` and `..` in pathname; require an explicit `/issue/<KEY>` segment matching this issue.
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  const issueIndex = segments.indexOf('issue');
+  if (issueIndex === -1 || issueIndex + 1 >= segments.length) return null;
+  const key = segments[issueIndex + 1].toUpperCase();
+  if (!ISSUE_RE.test(key)) return null;
+  if (ISSUE_RE.test(issue ?? '') && key !== issue.toUpperCase()) return null;
+  if (!COMMENT_HASH_RE.test(parsed.hash)) return null;
+  return trimmed;
+}
+
+// Validates the merge-request `qa` field: `{ verdict: "passed", head: "<40-char SHA>", report: "<Linear comment URL>" }`.
 export function validateQaClaim(qa, { issue, head }) {
   if (!qa || typeof qa !== 'object' || Array.isArray(qa)) {
     return { ok: false, reason: 'QA: поле qa должно быть объектом { verdict, head, report }' };
@@ -203,10 +222,9 @@ export function validateQaClaim(qa, { issue, head }) {
   if (!sha(qa.head) || qa.head !== head) {
     return { ok: false, reason: `QA: проверка относится к другому коммиту (${qa.head ?? 'не указан'}), ожидается ${head}` };
   }
-  const report = typeof qa.report === 'string' ? qa.report.trim() : '';
-  const match = LINEAR_REPORT_RE.exec(report);
-  if (!match || (ISSUE_RE.test(issue ?? '') && match[1].toUpperCase() !== issue.toUpperCase())) {
-    return { ok: false, reason: `QA: нужна ссылка на отчёт QA в Linear для задачи ${issue} (qa.report)` };
+  const report = parseLinearReportUrl(qa.report, issue);
+  if (!report) {
+    return { ok: false, reason: `QA: нужна ссылка на комментарий отчёта QA в Linear для задачи ${issue} (https://linear.app/.../issue/${issue}#comment-...)` };
   }
   return { ok: true, head: qa.head, report, ...(typeof qa.kind === 'string' ? { kind: qa.kind } : {}) };
 }
@@ -236,41 +254,23 @@ export function readLegacyQaReport(root, issue, head, scope = 'task') {
   try { report = read(file); } catch { return null; }
   const cert = parseLegacyCertificate(report);
   if (!cert) return null;
-  if (cert.head !== head) return { state: 'failed', reason: `QA: legacy ${scope} report head mismatch (${cert.head} !== ${head})`, legacy: true };
+  if (cert.head !== head) return { state: 'failed', reason: `QA: прежний ${scope}-отчёт относится к другому коммиту (${cert.head} !== ${head})`, legacy: true };
   if (scope === 'task' && cert.issue && cert.issue !== issue) {
-    return { state: 'failed', reason: `QA: legacy ${scope} report issue mismatch (${cert.issue} !== ${issue})`, legacy: true };
+    return { state: 'failed', reason: `QA: прежний ${scope}-отчёт относится к другой задаче (${cert.issue} !== ${issue})`, legacy: true };
   }
   if (cert.mode === 'given-version' || cert.recipeSource === 'file' || cert.gateEligible === false) {
-    return { state: 'failed', reason: `QA: legacy ${scope} certificate is not gate-eligible`, legacy: true };
+    return { state: 'failed', reason: `QA: прежний ${scope}-сертификат не открывает слияние`, legacy: true };
   }
   if (cert.verdict === 'passed') {
-    return { state: 'passed', reason: `legacy ${scope} QA passed`, legacy: true, certificate: cert };
+    return { state: 'passed', reason: `прежняя ${scope}-проверка пройдена`, legacy: true, certificate: cert };
   }
   if (typeof cert.verdict === 'string') {
-    return { state: 'failed', reason: `QA: legacy ${scope} QA ${cert.verdict}`, legacy: true, certificate: cert };
+    return { state: 'failed', reason: `QA: прежняя ${scope}-проверка завершилась со статусом "${cert.verdict}"`, legacy: true, certificate: cert };
   }
   return null;
 }
 
-function readLegacyPassedGate(root, issue, head) {
-  if (!root || !ISSUE_RE.test(issue ?? '') || !sha(head)) return null;
-  const file = gateFile(path.resolve(root), issue, head);
-  if (!fs.existsSync(file)) return null;
-  try {
-    const gate = read(file);
-    if (gate?.state === 'passed' && gate.issue === issue && gate.head === head) {
-      return {
-        state: 'passed',
-        reason: gate.reason ?? 'QA passed',
-        legacy: true,
-        ...(gate.report ? { report: gate.report } : {}),
-      };
-    }
-  } catch {}
-  return null;
-}
-
-export function qaDeliveryState({ root, config, issue, head, risk, release, qa, mode = 'ship', forceGate = false }) {
+export function qaDeliveryState({ root, config, issue, head, risk, release, qa, mode = 'ship', forceGate = false, allowLegacy = false }) {
   let connected = false;
   try {
     const recipeSource = qaRecipeSource(config);
@@ -283,7 +283,7 @@ export function qaDeliveryState({ root, config, issue, head, risk, release, qa, 
       };
     }
     connected = true;
-    need(ISSUE_RE.test(issue ?? '') && sha(head), 'issue key and full 40-char head SHA required');
+    need(ISSUE_RE.test(issue ?? '') && sha(head), 'нужны ключ задачи и полный 40-символьный SHA коммита');
 
     if (qa !== undefined && qa !== null) {
       const checked = validateQaClaim(qa, { issue, head });
@@ -297,22 +297,21 @@ export function qaDeliveryState({ root, config, issue, head, risk, release, qa, 
       };
     }
 
-    const legacyTask = readLegacyQaReport(root, issue, head, 'task');
-    if (legacyTask) {
-      if (legacyTask.state !== 'passed') return { state: 'failed', reason: legacyTask.reason, connected: true, legacy: true };
-      const legacyProject = readLegacyQaReport(root, issue, head, 'project');
-      if (legacyProject && legacyProject.state !== 'passed') {
-        return { state: 'failed', reason: legacyProject.reason, connected: true, legacy: true };
+    if (allowLegacy) {
+      const legacyTask = readLegacyQaReport(root, issue, head, 'task');
+      if (legacyTask) {
+        if (legacyTask.state !== 'passed') return { state: 'failed', reason: legacyTask.reason, connected: true, legacy: true };
+        const legacyProject = readLegacyQaReport(root, issue, head, 'project');
+        if (legacyProject && legacyProject.state !== 'passed') {
+          return { state: 'failed', reason: legacyProject.reason, connected: true, legacy: true };
+        }
+        return { state: 'passed', reason: legacyTask.reason, legacy: true };
       }
-      return { state: 'passed', reason: legacyTask.reason, legacy: true };
     }
-
-    const legacyGate = readLegacyPassedGate(root, issue, head);
-    if (legacyGate) return legacyGate;
 
     return {
       state: 'waiting',
-      reason: 'QA: нет результата проверки в запросе (передайте поле qa: { verdict: "passed", head, report })',
+      reason: `QA: передайте поле qa: { verdict: "passed", head: "${head}", report: "https://linear.app/.../issue/${issue}#comment-..." } в запросе слияния`,
       connected: true,
     };
   } catch (error) {
@@ -332,29 +331,69 @@ export function requireQaPassed(input) {
   return qa;
 }
 
+// Parses close-polish remark outcomes: [{ id: "SRC-1:SC-L1" | "SC-L1", issue?, outcome: "closed"|"open"|"not-rechecked", evidence? }].
+function groupClosedRemarks(remarks, defaultIssue) {
+  if (remarks === undefined || remarks === null) return new Map();
+  need(Array.isArray(remarks), 'close-polish: --remarks must be a JSON array');
+  const byIssue = new Map();
+  for (const row of remarks) {
+    need(row && typeof row === 'object' && !Array.isArray(row), 'close-polish: each remark outcome must be an object');
+    need(typeof row.id === 'string' && row.id.trim().length > 0, 'close-polish: remark outcome needs id');
+    need(['closed', 'open', 'not-rechecked'].includes(row.outcome), 'close-polish: remark outcome must be closed, open or not-rechecked');
+    if (row.outcome !== 'closed') continue;
+    let targetIssue = row.issue ?? defaultIssue;
+    let remarkId = row.id.trim();
+    const prefixed = /^([A-Z][A-Z0-9]*-\d+):(.+)$/.exec(remarkId);
+    if (prefixed) {
+      targetIssue = row.issue ?? prefixed[1];
+      remarkId = prefixed[2];
+    }
+    need(ISSUE_RE.test(targetIssue ?? ''), `close-polish: invalid remark issue ${targetIssue}`);
+    const list = byIssue.get(targetIssue) ?? [];
+    list.push({ id: remarkId, outcome: 'closed', ...(Array.isArray(row.evidence) ? { evidence: row.evidence } : {}) });
+    byIssue.set(targetIssue, list);
+  }
+  return byIssue;
+}
+
 // Closes a polish task on the current `main` SHA without code changes once QA passed on that SHA.
-export function closePolish({ root, config, issue, head, qa, mainTip, at = new Date().toISOString() }) {
+export function closePolish({ root, config, issue, head, qa, remarks, mainTip, at = new Date().toISOString() }) {
   need(ISSUE_RE.test(issue ?? '') && sha(head), 'close-polish needs an issue key and a full main SHA');
   const resolvedRoot = path.resolve(root);
+  const closedByIssue = groupClosedRemarks(remarks, issue);
   return withTaskMutex(resolvedRoot, issue, () => {
     const file = gateFile(resolvedRoot, issue, head);
     let prior = null;
     try { prior = read(file); } catch {}
     if (prior?.closedWithoutChanges === true && prior.state === 'passed' && prior.issue === issue && prior.head === head) {
-      return { state: 'closed', issue, head, at: prior.at ?? at, ...(prior.report ? { report: prior.report } : {}) };
+      const closedRemarks = [];
+      for (const [targetIssue, entries] of closedByIssue) {
+        applyRemarkOutcomes(resolvedRoot, targetIssue, head, entries, at);
+        closedRemarks.push(...entries.map(e => `${targetIssue}:${e.id}`));
+      }
+      return {
+        state: 'closed', issue, head, at: prior.at ?? at,
+        ...(prior.report ? { report: prior.report } : {}),
+        ...(closedRemarks.length ? { closedRemarks } : {}),
+      };
     }
     if (mainTip) {
       const tip = mainTip();
       if (tip !== head) {
-        return { state: 'waiting', reason: `QA: main is at ${tip}, not ${head}: run QA on the fresh main SHA and repeat` };
+        return { state: 'waiting', reason: `QA: ветка main уже на ${tip}, а не на ${head}: прогоните QA на свежем коммите main и повторите` };
       }
     }
     if (!qaRecipeSource(config)) {
-      return { state: 'blocked', reason: 'QA: closing without changes needs the tester', qa: 'not-connected' };
+      return { state: 'blocked', reason: 'QA: закрытие без правок требует подключённого тестировщика', qa: 'not-connected' };
     }
     const check = qaDeliveryState({ root: resolvedRoot, config, issue, head, qa, mode: 'main-final', forceGate: true });
     if (check.state !== 'passed') {
       return { state: check.state === 'waiting' ? 'waiting' : 'blocked', reason: check.reason };
+    }
+    const closedRemarks = [];
+    for (const [targetIssue, entries] of closedByIssue) {
+      applyRemarkOutcomes(resolvedRoot, targetIssue, head, entries, at);
+      closedRemarks.push(...entries.map(e => `${targetIssue}:${e.id}`));
     }
     atomicJson(file, {
       issue,
@@ -366,6 +405,10 @@ export function closePolish({ root, config, issue, head, qa, mainTip, at = new D
       ...(check.report ? { report: check.report } : {}),
       at,
     });
-    return { state: 'closed', issue, head, at, ...(check.report ? { report: check.report } : {}) };
+    return {
+      state: 'closed', issue, head, at,
+      ...(check.report ? { report: check.report } : {}),
+      ...(closedRemarks.length ? { closedRemarks } : {}),
+    };
   });
 }

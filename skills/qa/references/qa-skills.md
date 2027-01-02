@@ -4,18 +4,17 @@
 
 ## Скрипты и команды
 
-- Выбор сценариев: `node scripts/skills-select.mjs <request.json>` (учитывает `perChange`; при `purpose: "release"` или `"acceptance"` выбирает все сценарии).
-- Одиночный сценарий: `node scripts/skills-run.mjs <request.json>`.
+- Выбор сценариев: `node scripts/skills-select.mjs <request.json>` (учитывает `perChange`; `purpose: "release"` выбирает одну выпускную цепочку из 6 сценариев этапов, `purpose: "acceptance"` — все 25 сценариев каталога).
+- Одиночный сценарий и свежий read-only дамп `monotest`: `node scripts/skills-run.mjs <request.json>` (дамп собирается модулем `scripts/skills-dump.mjs` внутри `skills-run.mjs` при `readOnlyDump: true` и `recordDump` → `<outputDir>/dump`, запускается автоматически из `skills-suite.mjs` после каждого этапа).
 - Набор и цепочки: `node scripts/skills-suite.mjs <request.json>`.
 - Оффлайн-проверка следа: `node scripts/skills-trace.mjs <request.json>` и `node scripts/skills-probe.mjs <request.json>`.
-- Свежий read-only дамп `monotest`: `node scripts/skills-dump.mjs <request.json>`.
 - Коды выхода всех CLI: `0` (`passed`), `1` (`failed`), `2` (`unverified`).
 
 ## Запрос и изоляция
 
 - **Одиночный прогон (`skills-run.mjs`):** `host` (`claude` | `codex`), абсолютные `cwd`/`packRoot`/`outputDir` (папка не должна существовать), `authFile` для Codex, `mcpServers.monotest`, `scenario: { prompt, brief, expectedReplies, allowedTools }`, `workspaceProof` (проба `mcp__monotest__GetCurrentUser` → `"Mono Test"`).
 - **Suite (`skills-suite.mjs`):** `selectionFile`, `indexFile` (совпадающий `catalogDigest`), `runId` (`^[a-z0-9][a-z0-9-]{0,63}$`), абсолютные `cwd`/`packRoot`/`outputDir` (`packRoot` — чистый Git-корень на `selection.head`), `live: true` для живого терминала (`tmux`, `asciinema`, `agg`, `ffmpeg`). Для Design передавай `paper: { fileIds, command, args }` (не `mcpServers.paper` напрямую) и `designMemoryFile` (`<home>/.mono/design/<product>/memory.md`, для Codex — в отдельном тестовом `HOME`).
-- **Изоляция хостов:** Codex получает новый временный `HOME` с `authFile` без рабочего Linear; Claude запускается со `strict-mcp-config`, `--plugin-dir` проверяемой копии, `DISABLE_AUTOUPDATER=1` и отключённым установленным Mono.
+- **Изоляция хостов:** Codex получает новый временный `HOME` с `authFile` без рабочего Linear; учебные чаты Claude запускаются с временным `HOME` (`mktemp -d`), `DISABLE_AUTOUPDATER=1`, `--strict-mcp-config`, `--plugin-dir` проверяемой копии и отключённым установленным Mono.
 - **Граница рабочего Linear:** допустимы только адреса `monotest`. Любая мутация в рабочем Linear немедленно останавливает все оставшиеся хосты и цепочки и попадает в `manualRemoval` владельцу (автоудаления нет).
 
 ## Ответы словами

@@ -12,7 +12,7 @@ import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certi
 import { RULES_UNAVAILABLE_NO_CHECKS_REASON, checkMatchesRequired, readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipCheckSpecs } from './pr-checks.mjs';
 import { commentId, isShipReply, urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, validateQaClaim, readLegacyQaReport, qaRecipeSource, qaRecipeDigest, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
+import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, validateQaClaim, qaRecipeSource, qaRecipeDigest, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
 import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
@@ -844,12 +844,14 @@ export async function runDeploy(command, request, clock = {}) {
       }
       if (request.afk && !pr.merged && files.some(file => /(^|\/)migrations\//.test(file.filename) &&
         (typeof file.patch !== 'string' || !file.patch.trim() || file.patch.split('\n').some(line => /^\+[^+]/.test(line) && /\b(drop|rename|truncate)\b/i.test(line))))) return { state: 'waiting-morning', outcome: null, reason: 'destructive migration' };
-      const qaRefusal = (merged = false) => {
+      const formatQaBlockLine = reason => `Не вливаю: ${String(reason ?? 'нет итога тестировщика').replace(/^QA:\s*/u, '')}.`;
+      const qaRefusal = (merged = false, { writePassed = true } = {}) => {
         const risk = effectiveRisk();
         let qa;
         try {
           qa = requireQaPassed({
             root: request.root, config, issue: request.issue, head: runHead,
+            allowLegacy: merged,
             ...(risk ? { risk } : {}),
             ...(requestRelease() ? { release: true } : {}),
             ...(request.qa !== undefined ? { qa: request.qa } : {}),
@@ -860,18 +862,19 @@ export async function runDeploy(command, request, clock = {}) {
         }
         testerLine = qa.state === 'not-connected' ? qa.reason : null;
         const file = gateFile(request.root, request.issue, runHead);
-        const preserveGateRelease = !merged && request.packRelease === true && gateOf()?.release === true && !priorNonReleaseRisky();
-        const prior = request.afk && !merged && config?.qa?.enabled !== false ? gateOf() : null;
+        const existingGate = gateOf();
+        const sameBuildLists = existingGate?.issue === request.issue && existingGate.head === runHead && existingGate.lists ? existingGate.lists : null;
+        const preserveGateRelease = !merged && request.packRelease === true && existingGate?.release === true && !priorNonReleaseRisky();
+        const prior = request.afk && !merged && config?.qa?.enabled !== false ? existingGate : null;
         if (prior?.state === 'failed' && !['passed', 'failed'].includes(qa.state)) {
           const passedClaim = request.qa !== undefined && validateQaClaim(request.qa, { issue: request.issue, head: runHead }).ok;
-          const passedLegacy = !request.qa && readLegacyQaReport(request.root, request.issue, runHead, 'task')?.state === 'passed';
-          if (!passedClaim && !passedLegacy) {
-            return { state: 'blocked', outcome: null, qa: 'failed', reason: prior.reason, lines: ['Не вливаю: тестировщик держит задачу.'] };
+          if (!passedClaim) {
+            return { state: 'blocked', outcome: null, qa: 'failed', reason: prior.reason, lines: [formatQaBlockLine(prior.reason)] };
           }
         }
-        if (qa.state === 'passed' || qa.state === 'failed' || qa.state === 'waiting' || (risk && fs.existsSync(file))) {
-          const prev = merged ? gateOf() : null;
-          if (prev !== undefined && !(merged && prev?.state === 'passed' && qa.state !== 'passed')) {
+        const shouldWrite = (qa.state === 'passed' && writePassed) || qa.state === 'failed' || qa.state === 'waiting' || (risk && fs.existsSync(file));
+        if (shouldWrite) {
+          if (existingGate !== undefined && !(merged && existingGate?.state === 'passed' && qa.state !== 'passed')) {
             try {
               save(file, {
                 issue: request.issue,
@@ -881,17 +884,17 @@ export async function runDeploy(command, request, clock = {}) {
                 state: qa.state,
                 reason: qa.reason,
                 ...(qa.report ? { report: qa.report } : {}),
-                ...(prev?.lists ? { lists: prev.lists } : {}),
+                ...(sameBuildLists ? { lists: sameBuildLists } : {}),
                 at: now(),
               });
             } catch { /* unwritable qa/ never blocks ungated merges */ }
           }
-          if (merged && prev?.state === 'passed') testerLine = null;
+          if (merged && existingGate?.state === 'passed') testerLine = null;
         }
         if (!['passed', 'not-connected'].includes(qa.state)) {
           return {
             state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason,
-            lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`],
+            lines: [formatQaBlockLine(qa.reason)],
           };
         }
         return null;
@@ -917,12 +920,12 @@ export async function runDeploy(command, request, clock = {}) {
         requireReadableGate();
         try { elevateRunRisk(); }
         catch (error) {
-          if (/pinned launch settings/i.test(error?.message ?? '')) {
-            return { state: 'blocked', outcome: null, qa: 'failed', reason: error.message, lines: ['Не вливаю: тестировщик держит задачу.'] };
+          if (/закреплённ[а-яё]+ настро[а-яё]+ запуска|pinned launch settings/iu.test(error?.message ?? '')) {
+            return { state: 'blocked', outcome: null, qa: 'failed', reason: error.message, lines: [formatQaBlockLine(error.message)] };
           }
           throw error;
         }
-        const refusal = qaRefusal();
+        const refusal = qaRefusal(false, { writePassed: false });
         if (refusal) return refusal;
       }
       // MONO-529 (finding 10): a PR Deploy first sees already merged still gets the gate.json of its head (the lists of
@@ -1211,7 +1214,7 @@ export async function runDeploy(command, request, clock = {}) {
       const risk = effectiveRisk();
       const qaClaim = run.qaAdmission?.qa ?? request.qa;
       return requireQaPassed({
-        root: request.root, config, issue: run.issue, head: run.head,
+        root: request.root, config, issue: run.issue, head: run.head, allowLegacy: true,
         ...(risk ? { risk } : {}), ...(requestRelease() ? { release: true } : {}),
         ...(qaClaim !== undefined ? { qa: qaClaim } : {}),
       });

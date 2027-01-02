@@ -344,7 +344,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | live-run --root <root> --issue <KEY> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}]> [--noise-only true]' +
-      ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA> --repo <owner/name> [--qa <json|file>]' +
+      ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA> --repo <owner/name> [--qa <json|file>] [--remarks <json|file>]' +
       ' | sleep-check --from <ISO> [--to <ISO>]' +
       ' | digest --config <file>';
 
@@ -419,12 +419,18 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       if (![undefined, 'true'].includes(args['noise-only'])) throw new Error(usage);
       console.log(JSON.stringify({ remarks: polishRemarks(path.resolve(args.root), readJson(args.sources), { noiseOnly: args['noise-only'] === 'true' }) }));
     } else if (command === 'close-polish') {
-      allowedFlags(args, ['root', 'config', 'issue', 'head', 'repo', 'qa', 'session']);
+      allowedFlags(args, ['root', 'config', 'issue', 'head', 'repo', 'qa', 'remarks', 'session']);
       for (const key of ['root', 'config', 'issue', 'head', 'repo']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       const qa = parseJsonObjectFlag(args.qa, '--qa');
+      let remarks;
+      if (args.remarks !== undefined) {
+        const text = String(args.remarks).trim();
+        const raw = text.startsWith('[') ? text : fs.readFileSync(path.resolve(args.remarks), 'utf8');
+        remarks = JSON.parse(raw);
+      }
       const mainTip = () => JSON.parse(execFileSync('gh', ['api', `repos/${args.repo}/commits/main`], { encoding: 'utf8', timeout: 60_000,
         stdio: ['ignore', 'pipe', 'pipe'] })).sha;
-      const closed = closePolish({ root: path.resolve(args.root), config: readGateConfig(args.config), issue: args.issue, head: args.head, qa, mainTip });
+      const closed = closePolish({ root: path.resolve(args.root), config: readGateConfig(args.config), issue: args.issue, head: args.head, qa, remarks, mainTip });
       console.log(JSON.stringify(closed));
       if (closed.state !== 'closed') process.exitCode = closed.state === 'waiting' ? 2 : 1;
     } else if (command === 'sleep-check') {

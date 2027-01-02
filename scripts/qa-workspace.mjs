@@ -135,16 +135,6 @@ export function createQaCopy({ root, issue, head, base, mode, scope = 'task', la
   need(RUN_ID_RE.test(runId), 'QA copy: valid --launch-id UUID required');
   const dir = qaPassFolder(realRoot, issue, head);
   let effectiveMode = mode, effectiveBase = base;
-  if (effectiveMode === undefined && effectiveBase === undefined) {
-    const legacyExpected = path.join(dir, `${scope}-expected.json`);
-    if (fs.existsSync(legacyExpected)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(legacyExpected, 'utf8'));
-        if (MODES.includes(parsed?.mode)) effectiveMode = parsed.mode;
-        if (HEAD_RE.test(parsed?.base ?? '')) effectiveBase = parsed.base;
-      } catch {}
-    }
-  }
   if (effectiveMode === undefined) effectiveMode = HEAD_RE.test(effectiveBase ?? '') ? 'ship' : 'given-version';
   need(MODES.includes(effectiveMode), 'QA copy: --mode must be ship, given-version or main-final');
   if (effectiveMode === 'ship' && version === undefined) {
@@ -219,8 +209,7 @@ export function finishedWorkspaceIds({ root, issue, head, scope, launchId }) {
     const id = WORKSPACE_FILE_RE.exec(name)?.[1];
     return id && read(name)?.scope === scope ? [id] : [];
   });
-  const current = read(`${scope}-launch.json`)?.id;
-  return records.filter(id => id === launchId || (current && id !== current));
+  return launchId ? records.filter(id => id === launchId) : records;
 }
 
 export const cleanQaWorkspaces = opts => finishedWorkspaceIds(opts).map(id => cleanQaWorkspace({ ...opts, launchId: id })).filter(Boolean);

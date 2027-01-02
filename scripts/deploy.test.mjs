@@ -768,7 +768,8 @@ test('none checks need observed version, merge id and a none target',async t=>{
  const g=fixture(t);await g.prove();await assert.rejects(noneCheck(g,{observed:M}),/mismatches target/);
 });
 
-// MONO-1507: thin QA merge gate — risky tasks require qa: { verdict: 'passed', head, report } or a legacy certificate on disk.
+// MONO-1507: thin QA merge gate — unmerged risky tasks require explicit qa: { verdict: 'passed', head, report };
+// legacy certificates on disk remain readable only for already-merged closeout and remark lists.
 const qaClaim = (issue, head, overrides = {}) => ({
   verdict: 'passed',
   head,
@@ -776,42 +777,49 @@ const qaClaim = (issue, head, overrides = {}) => ({
   ...overrides,
 });
 
-function qaGate(f, issue, head, { green = false } = {}) {
+function enableRiskyQa(f, issue, head) {
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
   registerRisk(f.root, issue, 'risky');
-  const dir = path.join(f.root, 'qa', issue, head);
+  return path.join(f.root, 'qa', issue, head, 'gate.json');
+}
+
+function qaGate(f, issue, head, { green = false } = {}) {
+  const gatePath = enableRiskyQa(f, issue, head);
+  const dir = path.dirname(gatePath);
   fs.mkdirSync(dir, { recursive: true });
   const qaCert = { scope: 'task', issue, head, base: OLD, mode: 'ship', recipeSource: 'config', gateEligible: true, kind: 'behavior', verdict: green ? 'passed' : 'failed' };
   fs.writeFileSync(path.join(dir, 'task-report.json'), JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(qaCert) }));
-  return path.join(dir, 'gate.json');
+  return gatePath;
 }
 const runFiles = f => fs.existsSync(path.join(f.root, 'landing/deploy')) ? fs.readdirSync(path.join(f.root, 'landing/deploy')).filter(name => name.endsWith('.json')) : [];
 const localRelease = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
 const merges = f => f.read().calls.filter(c => c[1] === 'pr' && c[2] === 'merge').length;
 const deployCliScript = fileURLToPath(new URL('./deploy.mjs', import.meta.url));
 
-test('MONO-1507 thin QA merge gate enforces { verdict, head, report } for risky tasks and keeps legacy certificates readable', async t => {
+test('MONO-1507 thin QA merge gate enforces { verdict, head, report } for unmerged risky PRs and keeps legacy certificates for merged closeout', async t => {
   const f = fixture(t);
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
   registerRisk(f.root, 'MONO-423', 'risky');
 
-  // 1. Missing qa blocks without creating a deploy run or reading Vercel baseline.
+  // 1. Missing qa blocks without creating a deploy run and shows the real refusal line telling what to pass.
   const waiting = await f.call('merge');
   assert.deepEqual([waiting.state, waiting.qa], ['blocked', 'waiting']);
+  assert.match(waiting.lines[0], /передайте поле qa:.*verdict: "passed".*head:.*report:/u);
   assert.deepEqual(runFiles(f), []);
   assert.equal(f.read().merged, false);
   assert.equal(f.read().calls.some(c => c[0] === 'vercel'), false);
 
-  // 2. Non-passed verdict, foreign head, or foreign/missing Linear report URL all block cleanly.
-  for (const [label, claim] of [
-    ['failed verdict', qaClaim('MONO-423', H, { verdict: 'failed' })],
-    ['unverified verdict', qaClaim('MONO-423', H, { verdict: 'unverified' })],
-    ['wrong head', qaClaim('MONO-423', F)],
-    ['foreign issue report', qaClaim('MONO-423', H, { report: 'https://linear.app/test/issue/MONO-999#comment-1' })],
-    ['non-Linear report', qaClaim('MONO-423', H, { report: 'https://example.com/report' })],
+  // 2. Non-passed verdict, foreign head, or foreign/missing Linear report URL all block with their real human reason in lines[0].
+  for (const [label, claim, pattern] of [
+    ['failed verdict', qaClaim('MONO-423', H, { verdict: 'failed' }), /проверка не пройдена.*failed/u],
+    ['unverified verdict', qaClaim('MONO-423', H, { verdict: 'unverified' }), /проверка не пройдена.*unverified/u],
+    ['wrong head', qaClaim('MONO-423', F), /другому коммиту/u],
+    ['foreign issue report', qaClaim('MONO-423', H, { report: 'https://linear.app/test/issue/MONO-999#comment-1' }), /ссылка на комментарий отчёта QA/u],
+    ['non-Linear report', qaClaim('MONO-423', H, { report: 'https://example.com/report' }), /ссылка на комментарий отчёта QA/u],
   ]) {
     const blocked = await f.call('merge', { qa: claim });
     assert.deepEqual([blocked.state, blocked.qa], ['blocked', 'failed'], label);
+    assert.match(blocked.lines[0], pattern, label);
     assert.deepEqual(runFiles(f), [], label);
     assert.equal(f.read().merged, false, label);
   }
@@ -828,11 +836,15 @@ test('MONO-1507 thin QA merge gate enforces { verdict, head, report } for risky 
   assert.equal(out.state, 'closed');
   assert.deepEqual(out.qa, { state: 'passed', report: validClaim.report });
 
-  // 4. Legacy mono-qa certificate on disk still merges without request.qa.
+  // 4. Legacy mono-qa certificate on disk NEVER unlocks an unmerged risky PR, but still closes an already-merged PR.
   const legacy = fixture(t);
-  qaGate(legacy, 'MONO-423', H, { green: false });
-  assert.deepEqual([(await legacy.call('merge')).state, (await legacy.call('merge')).qa], ['blocked', 'failed']);
   qaGate(legacy, 'MONO-423', H, { green: true });
+  const legacyUnmerged = await legacy.call('merge');
+  assert.deepEqual([legacyUnmerged.state, legacyUnmerged.qa], ['blocked', 'waiting']);
+  assert.match(legacyUnmerged.lines[0], /передайте поле qa:/u);
+  assert.equal(legacy.read().merged, false);
+  // Once already merged (legacy pre-MONO-1507 task), closeout still reads the legacy certificate cleanly.
+  legacy.mutate(s => { s.merged = true; s.merge = M; });
   assert.equal((await legacy.call('merge')).state, 'merged');
   await legacy.call('prove');
   assert.equal((await legacy.call('outcome')).qa.state, 'passed');
@@ -844,6 +856,44 @@ test('MONO-1507 thin QA merge gate enforces { verdict, head, report } for risky 
     registerRisk(g.root, 'MONO-423', 'risky');
     assert.equal((await g.call('merge')).state, 'merged');
   }
+
+  // 6. P1-1 regression: failed CI after valid qa OR spoofed gate.json NEVER unlocks a later merge without qa.
+  const retry = fixture(t);
+  const rc = readJson(retry.config); rc.qa.beforeMerge = true; atomicJson(retry.config, rc);
+  registerRisk(retry.root, 'MONO-423', 'risky');
+  retry.mutate(s => { s.checks[0].status = 'IN_PROGRESS'; });
+  await assert.rejects(retry.call('merge', { qa: qaClaim('MONO-423', H) }), /checks/);
+  retry.mutate(s => { s.checks[0].status = 'COMPLETED'; });
+  const noQaAfterFail = await retry.call('merge');
+  assert.deepEqual([noQaAfterFail.state, noQaAfterFail.qa], ['blocked', 'waiting']);
+  assert.equal(retry.read().merged, false);
+  // Even an explicitly forged { issue, head, state: 'passed' } gate.json on disk must NOT unlock merge.
+  atomicJson(path.join(retry.root, 'qa/MONO-423', H, 'gate.json'), { issue: 'MONO-423', head: H, state: 'passed', report: qaClaim('MONO-423', H).report });
+  const forgedBlocked = await retry.call('merge');
+  assert.deepEqual([forgedBlocked.state, forgedBlocked.qa], ['blocked', 'waiting']);
+  assert.equal(retry.read().merged, false);
+
+  // 7. P2-5 regression: real merge preserves existing legacy lists.polish and lists.screenNotes on the same issue+head.
+  const keepLists = fixture(t);
+  const kc = readJson(keepLists.config); kc.qa.beforeMerge = true; atomicJson(keepLists.config, kc);
+  registerRisk(keepLists.root, 'MONO-423', 'risky');
+  const gatePath = path.join(keepLists.root, 'qa/MONO-423', H, 'gate.json');
+  atomicJson(gatePath, {
+    issue: 'MONO-423', head: H, state: 'waiting',
+    lists: {
+      passed: [], holding: [], standGap: [], separate: [],
+      polish: [{ item: 'L1', remark: 'old-polish-1', expected: 'a', actual: 'b' }],
+      screenNotes: [{ item: 'N1', screen: 'Home', point: 'title/font', kind: 'font-1px' }],
+    },
+  });
+  assert.equal((await keepLists.call('merge', { qa: qaClaim('MONO-423', H) })).state, 'merged');
+  const afterMergeGate = readJson(gatePath);
+  assert.equal(afterMergeGate.state, 'passed');
+  assert.deepEqual(afterMergeGate.lists.polish.map(r => r.remark), ['old-polish-1']);
+  assert.deepEqual(afterMergeGate.lists.screenNotes.map(r => r.item), ['N1']);
+  const { polishRemarks } = await import('./qa-remarks.mjs');
+  assert.deepEqual(polishRemarks(keepLists.root, [{ issue: 'MONO-423', head: H }]).map(r => r.id), ['MONO-423:old-polish-1']);
+  assert.deepEqual(polishRemarks(keepLists.root, [{ issue: 'MONO-423', head: H }], { noiseOnly: true }).map(r => r.id), ['MONO-423:N1']);
 });
 
 test('MONO-520 waiting tester blocks merge without a run; turning beforeMerge off replaces stale gate.json', async t => {
@@ -866,13 +916,13 @@ test('MONO-520 a refused repair build never binds the repair; the next build of 
     f.mutate(s => { s.head = head; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = head;
       s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
   };
-  toHead(F); const gate = qaGate(f, 'MONO-424', F);
-  const r = await f.call('merge', { fix: 'MONO-424' });
+  toHead(F); const gate = enableRiskyQa(f, 'MONO-424', F);
+  const r = await f.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', F, { verdict: 'failed' }) });
   assert.equal(r.state, 'blocked'); assert.ok(fs.existsSync(gate));
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix ?? null, null);
   assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${F}.json`)), false);
-  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
-  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  const G = '9'.repeat(40); toHead(G); enableRiskyQa(f, 'MONO-424', G);
+  assert.equal((await f.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', G) })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
 });
 
@@ -884,13 +934,13 @@ test('MONO-529 finding 6: a repair head refused after green QA never binds; the 
     f.mutate(s => { s.head = head; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = head;
       s.checks[0].conclusion = 'SUCCESS'; s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
   };
-  toHead(F); qaGate(f, 'MONO-424', F, { green: true });
+  toHead(F); enableRiskyQa(f, 'MONO-424', F);
   f.mutate(s => { s.checks[0].conclusion = 'FAILURE'; });
-  await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /checks unfinished or red/);
+  await assert.rejects(f.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', F) }), /checks unfinished or red/);
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix ?? null, null, 'QA was green, Ship checks were not: no binding');
   const rb = JSON.parse(fs.readFileSync(f.rbFile())); rb.fix = { issue: 'MONO-424', pr: 1, head: F }; fs.writeFileSync(f.rbFile(), JSON.stringify(rb));
-  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
-  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  const G = '9'.repeat(40); toHead(G); enableRiskyQa(f, 'MONO-424', G);
+  assert.equal((await f.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', G) })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
 });
 
@@ -902,12 +952,12 @@ test('MONO-529 review: gh refusing the merge of a repair head leaves its run; th
     f.mutate(s => { s.head = head; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = head;
       s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
   };
-  toHead(F); qaGate(f, 'MONO-424', F, { green: true });
+  toHead(F); enableRiskyQa(f, 'MONO-424', F);
   f.mutate(s => { s.mergeFail = true; });
-  await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /merge refused/);
+  await assert.rejects(f.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', F) }), /merge refused/);
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, F, 'bound right before the refused merge');
-  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
-  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  const G = '9'.repeat(40); toHead(G); enableRiskyQa(f, 'MONO-424', G);
+  assert.equal((await f.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', G) })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
   const stale = JSON.parse(fs.readFileSync(path.join(f.root, 'landing/deploy', `${F}.json`)));
   assert.deepEqual([typeof stale.closedAt, stale.supersededBy, stale.merge ?? null], ['number', G, null]);
@@ -921,14 +971,14 @@ test('MONO-529 review 2: a superseded head that returns gets a fresh run; a next
     f.mutate(s => { s.head = head; s.merge = FM; s.main = FM; s.merged = merged; s.checks[0].checkSuite.commit.oid = head; s.checks[0].conclusion = 'SUCCESS';
       s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
   };
-  toHead(F); qaGate(f, 'MONO-424', F, { green: true });
+  toHead(F); enableRiskyQa(f, 'MONO-424', F);
   f.mutate(s => { s.mergeFail = true; });
-  await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /merge refused/);
-  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
+  await assert.rejects(f.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', F) }), /merge refused/);
+  const G = '9'.repeat(40); toHead(G); enableRiskyQa(f, 'MONO-424', G);
   f.mutate(s => { s.checks[0].conclusion = 'FAILURE'; });
-  await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /checks unfinished or red/);
-  toHead(F); qaGate(f, 'MONO-424', F, { green: true });
-  const back = await f.call('merge', { fix: 'MONO-424' });
+  await assert.rejects(f.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', G) }), /checks unfinished or red/);
+  toHead(F); enableRiskyQa(f, 'MONO-424', F);
+  const back = await f.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', F) });
   assert.equal(back.state, 'merged', back.reason);
   const fresh = JSON.parse(fs.readFileSync(path.join(f.root, 'landing/deploy', `${F}.json`)));
   assert.deepEqual([fresh.supersededBy, fresh.closedAt ?? null, fresh.merge], [undefined, null, FM]);
@@ -939,11 +989,11 @@ test('MONO-529 review 2: a superseded head that returns gets a fresh run; a next
     g.mutate(s => { s.head = head; s.merge = FM; s.main = FM; s.merged = merged; s.checks[0].checkSuite.commit.oid = head;
       s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
   };
-  move(F); qaGate(g, 'MONO-424', F, { green: true });
+  move(F); enableRiskyQa(g, 'MONO-424', F);
   g.mutate(s => { s.mergeFail = true; });
-  await assert.rejects(g.call('merge', { fix: 'MONO-424' }), /merge refused/);
+  await assert.rejects(g.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', F) }), /merge refused/);
   move(G, true);
-  assert.equal((await g.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  assert.equal((await g.call('merge', { fix: 'MONO-424', qa: qaClaim('MONO-424', G) })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(g.rbFile())).fix.head, G);
 });
 
@@ -3183,8 +3233,8 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
   registerRisk(risky.root, 'MONO-423', 'risky', { pins: { file: badPins } });
   assert.equal((await risky.call('merge')).state, 'blocked');
   fs.rmSync(path.dirname(badPins), { recursive: true });
-  const gate = qaGate(risky, 'MONO-423', H, { green: true });
-  assert.equal((await risky.call('merge')).state, 'merged');
+  const gate = enableRiskyQa(risky, 'MONO-423', H);
+  assert.equal((await risky.call('merge', { qa: qaClaim('MONO-423', H) })).state, 'merged');
   fs.rmSync(path.join(risky.root, 'workers.json'));
   const repeated = await risky.call('merge');
   assert.equal(repeated.state, 'merged');
@@ -3197,10 +3247,8 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
 
   // Unattended, a failure already recorded on this head holds an ordinary task and stays recorded; a green pass frees it.
   const failed = fixture(t);
-  const failedGate = qaGate(failed, 'MONO-423', H, { green: true });
+  const failedGate = enableRiskyQa(failed, 'MONO-423', H);
   registerRisk(failed.root, 'MONO-423', 'standard');
-  const certificate = path.join(path.dirname(failedGate), 'task-report.json'), aside = certificate + '.aside';
-  fs.renameSync(certificate, aside);
   atomicJson(failedGate, { issue: 'MONO-423', head: H, state: 'failed', reason: 'QA: crash', lists: null });
   const heldMerge = await failed.call('merge', { afk: true });
   assert.deepEqual([heldMerge.state, heldMerge.qa, heldMerge.reason], ['blocked', 'failed', 'QA: crash']);
@@ -3217,13 +3265,11 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
   }
   fs.writeFileSync(failed.config, kept);
   registerRisk(failed.root, 'MONO-423', 'standard');
-  fs.renameSync(aside, certificate);
-  assert.equal((await failed.call('merge', { afk: true })).state, 'merged');
+  assert.equal((await failed.call('merge', { afk: true, qa: qaClaim('MONO-423', H) })).state, 'merged');
 
   // The owner's refusal of QA does lift it.
   const declined = fixture(t);
-  const declinedGate = qaGate(declined, 'MONO-423', H, { green: true });
-  fs.unlinkSync(path.join(path.dirname(declinedGate), 'task-report.json'));
+  const declinedGate = enableRiskyQa(declined, 'MONO-423', H);
   atomicJson(declinedGate, { issue: 'MONO-423', head: H, state: 'failed', reason: 'QA: crash', lists: null });
   const own = JSON.parse(fs.readFileSync(declined.config, 'utf8'));
   fs.writeFileSync(declined.config, JSON.stringify({ ...own, qa: { ...own.qa, enabled: false } }));
@@ -4514,11 +4560,8 @@ test('MONO-1480: deploy merge uses risk from orchestrator request without worker
   assert.equal(blocked.qa, 'waiting');
   assert.equal(risky.read().merged, false);
 
-  qaGate(risky, 'MONO-423', H, { green: true });
-  // qaGate writes workers.json by default; remove it so the direct merge genuinely runs with no workers.json.
-  fs.rmSync(path.join(risky.root, 'workers.json'), { force: true });
   assert.equal(fs.existsSync(path.join(risky.root, 'workers.json')), false);
-  const merged = await risky.call('merge', { risk: 'risky' });
+  const merged = await risky.call('merge', { risk: 'risky', qa: qaClaim('MONO-423', H) });
   assert.equal(merged.state, 'merged');
   assert.equal(merged.tester, undefined);
   await risky.call('prove');
@@ -4601,9 +4644,8 @@ test('MONO-1480 R1-2 & R1-3: elevated risk persists across blocked merge retries
   const cfg = JSON.parse(fs.readFileSync(corrupt.config, 'utf8'));
   cfg.landing = { guard: false };
   fs.writeFileSync(corrupt.config, JSON.stringify(cfg));
-  qaGate(corrupt, 'MONO-423', H, { green: true });
   fs.writeFileSync(path.join(corrupt.root, 'workers.json'), '{ corrupt');
-  const mergedCorrupt = await corrupt.call('merge', { risk: 'risky' });
+  const mergedCorrupt = await corrupt.call('merge', { risk: 'risky', qa: qaClaim('MONO-423', H) });
   assert.equal(mergedCorrupt.state, 'merged');
   const outCorrupt = await corrupt.call('outcome');
   assert.equal(outCorrupt.state, 'closed');
@@ -4939,8 +4981,7 @@ test('MONO-1485 R2: P1 #3 risk survives new head commit while QA verdict stays b
   const first = await f.call('merge', { risk: 'risky' });
   assert.deepEqual([first.state, first.qa], ['blocked', 'waiting']);
 
-  // Pass QA on H, then move PR to a new head F: risk MUST survive onto F, and QA from H must NOT pass F.
-  qaGate(f, 'MONO-423', H, { green: true });
+  // Move PR to a new head F: risk MUST survive onto F, and QA from H must NOT pass F.
   f.mutate(s => {
     s.head = F;
     s.checks[0].checkSuite.commit.oid = F;

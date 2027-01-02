@@ -5776,7 +5776,7 @@ test('MONO-1507 pack-install --check-admission accepts valid qaAdmission.qa and 
   atomicJson(f.recordFile, { ...f.record, qaAdmission: { qa: { ...f.validQa, report: 'https://linear.app/fixture/issue/OTHER-1#comment-1' } } });
   const badReport = f.manual();
   assert.equal(badReport.outcome, 'stopped');
-  assert.match(badReport.reason, /ссылка на отчёт QA в Linear/);
+  assert.match(badReport.reason, /ссылка на комментарий отчёта QA в Linear/);
 });
 
 test('MONO-1121: verifyInstallQuiescence checks multiple roots and skips inactive mono-bench-* roots', t => {

@@ -4,13 +4,23 @@
 
 ## 1. Место на симуляторе (`sim-seats.mjs`)
 
-До подъёма мобильного стенда хост выдаёт заявку (`sim-seats.mjs hold --config <config>`) и передаёт её `<id>` в задании; без заявки мобильный стенд не поднимай. `<seats>` = `node <корень>/scripts/sim-seats.mjs`:
+До подъёма мобильного стенда займи место в очереди симуляторов (или возьми `<id>` заявки из задания оркестратора); без заявки мобильный стенд не поднимай. `<seats>` = `node <корень>/scripts/sim-seats.mjs`:
 
-1. До старта стенда: `<seats> mark --ticket <id> --stand starting --attempt <attempt-id>` (код выхода `4` — стенд уже поднят другой доставкой того же события, остановись без вердикта).
-2. После готовности стенда и симулятора: `<seats> mark --ticket <id> --stand ready --udid <udid> [--run <run-id>]`.
-3. Вокруг каждой проверки: `<seats> mark --ticket <id> --check started|ended --udid <udid> --evidence <запись>`.
-4. После прогона запиши исход: `<seats> verdict --ticket <id> --outcome passed|failed|paused|stand-failure`.
-5. После остановки своего стенда и удаления своего симулятора освободи место: `<seats> stopped --ticket <id> --evidence <файл.json>` (`{ticket, run, udid, attempt, checks}`; код `7` — остановка не подтверждена).
+1. Занять место (`--session <pid>` нужен только вне сессий `claude`/`codex`):
+   ```bash
+   <seats> hold --config <путь к .agents/mono.config.json> \
+     --kind qa-pass --issue <KEY> --head <SHA> --scope task --continuation auto
+   ```
+   Выход `0` печатает `granted ticket=<id> ...`. Если стенд не запускался, отмени заявку до старта: `<seats> end --ticket <id>`.
+2. До старта стенда: `<seats> mark --ticket <id> --stand starting --attempt <attempt-id>` (код выхода `4` — стенд уже поднят другой доставкой того же события, остановись без вердикта).
+3. После готовности стенда и симулятора: `<seats> mark --ticket <id> --stand ready --udid <udid> --run <run-id>`.
+4. Вокруг каждой проверки: `<seats> mark --ticket <id> --check started|ended --udid <udid> --evidence <запись>`.
+5. После прогона запиши исход: `<seats> verdict --ticket <id> --outcome passed|failed|paused|stand-failure`.
+6. После остановки своего стенда и удаления своего симулятора запиши JSON подтверждения остановки (`{"ticket":"<id>","run":"<run-id>","udid":"<udid>","checks":{"runFinished":true,"resourcesGone":true}}`) и освободи место:
+   ```bash
+   <seats> stopped --ticket <id> --evidence <файл.json>
+   ```
+   (код `7` — остановка не подтверждена; имена проверок: при `run-id` — `runFinished`, `resourcesGone`, без `run-id` при одном месте продукта — `"run": null` и `groupStopped`, `portSilent`, `simulatorGone`; при нескольких местах возврат требует `run-id`).
 
 При `qa.seats > 1` два прогона живут рядом со своими портом, данными, симулятором и `run-id`; отказ «места заняты» — временная пауза, а не провал.
 
@@ -45,7 +55,7 @@ Release-сборка содержит JS-бандл (Metro и порт `8081` н
   ```bash
   xcrun simctl io <udid> recordVideo --codec h264 --force <evidence>/mobile-sim.mp4
   ```
-- Выполни живой сценарий (инструмент iOS Simulator, Maestro или XCUITest), делая снимки до/после ключевых переходов и паузу ~3 с после каждого состояния. Без видео мобильные пункты остаются `unverified`.
+- Выполни живой сценарий (инструмент iOS Simulator, Maestro — требует Java в `PATH` — или XCUITest), делая снимки до/после ключевых переходов и паузу ~3 с после каждого состояния. Без видео мобильные пункты остаются `unverified`.
 - Останови запись строго **SIGINT** (`kill -INT <recording-pid>`) и дождись `Recording completed. Writing to disk.`.
 - Проверь кадры MP4 по номерам кадров (метки времени `simctl` бывают неровными):
   ```bash

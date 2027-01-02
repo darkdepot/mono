@@ -11,10 +11,14 @@ import { checkBusy, checkTreeClean, classifyIgnored, cleanAttempt, deleteKnownFo
   readPlainJson, removeTempDir, removeWorktree, reviewSessionsDirectory, runGit, safeTrimTarget } from "./cleanup.mjs";
 import { retireFiles } from "./legacy-workers.mjs";
 import { bindingsDirPath, listStagedReleases, readCurrentRelease, withPointerLock } from "./pack-releases.mjs";
-import { cleanQaWorkspace, finishedWorkspaceIds, WORKSPACE_FILE_RE } from "./qa-workspace.mjs";
+import { cleanQaWorkspace, WORKSPACE_FILE_RE } from "./qa-workspace.mjs";
 
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u, ATTEMPT_RE = /^([A-Z][A-Z0-9]*-\d+)-a([1-9]\d*)$/u, HEX40_RE = /^[0-9a-f]{40}$/u;
-const QA_DEPTH = 5, GITHUB_BATCH = 50, SCOPES = ["task", "project"];
+const QA_DEPTH = 5, GITHUB_BATCH = 50, SCOPES = ["task", "project"], QA_KEEP_MS = 3 * 24 * 60 * 60 * 1000;
+const isOlderThanQaKeep = (target, nowMs = Date.now()) => {
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  return Boolean(stat) && nowMs - stat.mtimeMs >= QA_KEEP_MS;
+};
 const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
 const entriesOf = dir => { try { return fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return []; } };
 const namesOf = dir => entriesOf(dir).map(entry => entry.name);
@@ -64,16 +68,13 @@ function findQaCopies(dir, depth = 0) {
   return depth >= QA_DEPTH ? [] : entries.filter(entry => entry.isDirectory() && entry.name !== "node_modules").flatMap(entry => findQaCopies(path.join(dir, entry.name), depth + 1));
 }
 
-// Until its report is published a pass may still use its copy, even when the task is already merged.
-const isPassOpen = (dir, scope) => ["launch", "progress"].some(name => exists(path.join(dir, `${scope}-${name}.json`))) && !exists(path.join(dir, `${scope}-publication.json`)) &&
-  !readPlainJson(path.join(dir, `${scope}-progress.json`)).data?.closedAt;
-
 // An independent clone a tester made next to the evidence. It goes only when the product repository has every commit
 // its refs and reflog point at and its HEAD is part of the merged history; a tester's own repository never qualifies.
-function cleanQaCopy(copy, main, mergedHeads, { snapshot, dryRun }) {
+function cleanQaCopy(copy, main, mergedHeads, { snapshot, dryRun, nowMs = Date.now() }) {
   const out = (action, reason, extra = {}) => ({ path: copy, action, reason, files: 0, bytes: 0, ...extra });
   const head = headOf(copy);
   if (!isOwnedCanonicalDir(copy) || !head) return out("keep", "not a readable git copy");
+  if (!isOlderThanQaKeep(copy, nowMs)) return out("keep", "qa copy younger than 3 days");
   if (listWorktrees(copy)?.length !== 1) return out("keep", "has linked worktrees");
   const tips = runGit(copy, ["rev-list", "--no-walk", "--all", "--reflog", "HEAD"]);
   if (tips.status !== 0) return out("keep", "not a readable git copy");
@@ -179,18 +180,20 @@ async function sweepLocked(root, { dryRun, askMerged }) {
     });
   }
 
+  const nowMs = Date.now();
   for (const { issue, main, found, heads: checked } of qaCopies) {
-    const mergedHeads = [...heads.get(issue) ?? [], ...checked.filter(sha => merged.has(sha))], folder = path.join(root, "qa", issue);
-    // Read again before every copy: a new pass can open while the sweep is running.
-    const isOpen = () => namesOf(folder).filter(name => HEX40_RE.test(name)).some(head => SCOPES.some(scope => isPassOpen(path.join(folder, head), scope)));
+    const mergedHeads = [...heads.get(issue) ?? [], ...checked.filter(sha => merged.has(sha))];
     if (mergedHeads.length && main) for (const copy of found) await step(copy, { issue }, () => {
-      if (!isOpen()) record(cleanQaCopy(copy, main, mergedHeads, { snapshot, dryRun }), { issue });
+      record(cleanQaCopy(copy, main, mergedHeads, { snapshot, dryRun, nowMs }), { issue });
     });
     for (const head of checked) for (const scope of SCOPES) await step(null, { issue }, () => {
       const dir = path.join(root, "qa", issue, head), own = name => readPlainJson(path.join(dir, name)).data;
       const all = namesOf(dir).filter(name => WORKSPACE_FILE_RE.test(name) && own(name)?.scope === scope).map(name => WORKSPACE_FILE_RE.exec(name)[1]);
-      for (const launchId of isPassOpen(dir, scope) ? finishedWorkspaceIds({ root, issue, head, scope }) : all) {
-        const row = dryRun ? { path: own(`workspace-${launchId}.json`)?.path, action: "remove", reason: "qa workspace" } : cleanQaWorkspace({ root, issue, head, scope, launchId });
+      for (const launchId of all) {
+        const recordFile = path.join(dir, `workspace-${launchId}.json`);
+        const target = own(`workspace-${launchId}.json`)?.path;
+        if (target && exists(target) && (!isOlderThanQaKeep(target, nowMs) || !isOlderThanQaKeep(recordFile, nowMs))) continue;
+        const row = dryRun ? { path: target, action: "remove", reason: "qa workspace" } : cleanQaWorkspace({ root, issue, head, scope, launchId });
         if (row) record(row, { issue, logged: true });
       }
     });

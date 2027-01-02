@@ -14,15 +14,6 @@ const need = (ok, message) => { if (!ok) throw new Error(`remarks: ${message}`);
 
 export const remarksFile = (root, issue) => path.join(path.resolve(root), "qa", issue, "remarks.json");
 
-function findingOf(remark) {
-  if (remark?.bug !== undefined && remark.bug !== null) {
-    return { bug: remark.bug, scope: remark.scope ?? "task", pass: Number.isInteger(remark.pass) ? remark.pass : null };
-  }
-  const parts = typeof remark?.id === "string" && (remark.source === undefined || remark.source === "qa")
-    ? /^V-[0-9a-f]{12}(-project)?(?:-p([1-9][0-9]*))?-(.+)$/.exec(remark.id) : null;
-  return parts ? { bug: parts[3], scope: parts[1] ? "project" : "task", pass: parts[2] ? Number(parts[2]) : null } : null;
-}
-
 // A missing ledger is empty; anything else unreadable is an error, never silently empty.
 function readLedger(root, issue) {
   need(KEY.test(issue ?? ""), "issue key required");
@@ -253,26 +244,25 @@ function applyLocked(root, issue, head, outcomes, now) {
 export function polishRemarks(root, sources, { noiseOnly = false } = {}) {
   need(Array.isArray(sources) && sources.length > 0 && sources.every(source => KEY.test(source?.issue ?? "") && SHA.test(source?.head ?? "")),
     "sources need at least one source task with issue and merged head");
-  const result = [], seen = new Set(), ledger = [];
+  const result = [], seen = new Set();
   const known = value => value !== undefined && value !== null;
-  const sameFinding = (issue, row, entry) => entry.issue === issue && known(row.bug) && row.bug === entry.bug && (row.head ?? null) === entry.head
-    && (row.scope ?? "task") === entry.scope && (!known(row.pass) || !known(entry.pass) || row.pass === entry.pass)
-    && (!known(entry.item) || row.item === entry.item);
-  const add = (issue, id, row, extra = {}, fromLedger = false) => {
+  const add = (issue, id, row, extra = {}) => {
     const key = `${issue}:${id}`;
-    if (seen.has(key) || (!fromLedger && !row.remark && extra.standGap !== true && ledger.some(entry => sameFinding(issue, row, entry)))) return;
+    if (seen.has(key)) return;
     seen.add(key);
-    const finding = fromLedger ? findingOf({ ...row, id }) : null;
-    if (finding) ledger.push({ issue, ...finding, head: row.head ?? null, item: row.item ?? null });
-    result.push({ id: key, source: issue, item: row.item ?? null, artboard: row.artboard ?? null, mode: row.mode ?? null, kind: row.kind ?? null,
-      expected: row.expected ?? null, actual: row.actual ?? null, head: row.head ?? null, evidence: row.evidence ?? [],
-      ...(known(row.bug) ? { bug: row.bug, scope: row.scope ?? "task", ...(known(row.pass) ? { pass: row.pass } : {}) } : {}), ...extra });
+    result.push({
+      id: key, source: issue, item: row.item ?? null, artboard: row.artboard ?? null, mode: row.mode ?? null,
+      kind: row.kind ?? null, expected: row.expected ?? null, actual: row.actual ?? null, head: row.head ?? null,
+      evidence: row.evidence ?? [],
+      ...(known(row.bug) ? { bug: row.bug, scope: row.scope ?? "task", ...(known(row.pass) ? { pass: row.pass } : {}) } : {}),
+      ...extra,
+    });
   };
   for (const { issue, head } of sources) {
-    if (!noiseOnly) {
-      for (const remark of readRemarks(root, issue)) {
-        if (remark.outcome === "open") add(issue, remark.id, remark, {}, true);
-      }
+    for (const remark of readRemarks(root, issue)) {
+      if (remark.outcome !== "open") continue;
+      if (noiseOnly && !SCREEN_NOISE.includes(remark.kind)) continue;
+      add(issue, remark.id, remark);
     }
     const file = path.join(path.resolve(root), "qa", issue, head, "gate.json");
     if (!fs.existsSync(file)) continue;

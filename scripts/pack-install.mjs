@@ -48,7 +48,6 @@ import {
   sanitizeHolder,
   verifyBeforeDecision,
 } from './workbench-holders.mjs';
-import { hasShipEvidence, normalizeShipBinding } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
@@ -326,7 +325,7 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
       verifyTree(checkout, expected, 'git', settingsLock && fs.realpathSync(settingsLock));
       const admission = record.qaAdmission;
       requireQaPassed({
-        root: options.root, config, issue: record.issue, head: record.head,
+        root: options.root, config, issue: record.issue, head: record.head, allowLegacy: true,
         ...(admission?.qa !== undefined ? { qa: admission.qa } : {}),
       });
     }
@@ -4044,7 +4043,7 @@ const PACK_BOOL_FLAGS = new Map([
 ]);
 const PACK_VALUE_FLAGS = new Map([
   ['--root', 'root'], ['--repo', 'repo'], ['--source', 'source'], ['--tag', 'tag'], ['--commit', 'commit'],
-  ['--config', 'config'], ['--issue', 'issue'], ['--ship-certificate', 'shipCertificate'],
+  ['--config', 'config'], ['--issue', 'issue'],
   ['--operation-id', 'operationId'], ['--operation-status', 'operationStatus'],
   ['--mode', 'mode'], ['--products-root', 'productsRoot'],
   ['--codex-home', 'codexHome'], ['--request-id', 'requestId'],
@@ -4083,7 +4082,7 @@ async function runPackInstallCli() {
   let resolvedRoot = null;
   let shouldCleanOneShot = false;
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
     else {
       options = parsePackCliArgs(args);
       resolvedRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());

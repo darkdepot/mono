@@ -98,7 +98,14 @@ test('validateQaClaim and qaDeliveryState accept valid passed QA claim and rejec
   const validQa = { verdict: 'passed', head: HEAD, report: REPORT_URL };
 
   assert.equal(validateQaClaim(validQa, { issue: ISSUE, head: HEAD }).ok, true);
-  assert.equal(validateQaClaim({ verdict: 'passed', head: HEAD, report: `https://linear.app/example/issue/${ISSUE}` }, { issue: ISSUE, head: HEAD }).ok, true);
+  assert.equal(validateQaClaim({ verdict: 'passed', head: HEAD, report: `https://linear.app/example/issue/${ISSUE}/slug#comment-42` }, { issue: ISSUE, head: HEAD }).ok, true);
+
+  // Saved gate.json without qa claim or legacy certificate must NEVER unlock QA.
+  const spoofedGate = path.join(root, 'qa', ISSUE, HEAD, 'gate.json');
+  fs.mkdirSync(path.dirname(spoofedGate), { recursive: true });
+  fs.writeFileSync(spoofedGate, JSON.stringify({ issue: ISSUE, head: HEAD, state: 'passed', report: REPORT_URL }));
+  assert.equal(qaDeliveryState({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky' }).state, 'waiting');
+  fs.rmSync(spoofedGate);
 
   const passed = requireQaPassed({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky', qa: validQa });
   assert.equal(passed.state, 'passed');
@@ -123,13 +130,20 @@ test('validateQaClaim and qaDeliveryState accept valid passed QA claim and rejec
   assert.equal(wrongHead.state, 'failed');
   assert.match(wrongHead.reason, /другому коммиту/);
 
-  // Foreign issue URL or non-Linear URL -> failed.
-  const wrongIssue = qaDeliveryState({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky', qa: { verdict: 'passed', head: HEAD, report: 'https://linear.app/example/issue/OTHER-9#comment-1' } });
-  assert.equal(wrongIssue.state, 'failed');
-  assert.match(wrongIssue.reason, /ссылка на отчёт QA в Linear/);
-
-  const badUrl = qaDeliveryState({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky', qa: { verdict: 'passed', head: HEAD, report: 'https://example.com/report' } });
-  assert.equal(badUrl.state, 'failed');
+  // Foreign issue URL, path traversal, hash-smuggling, missing #comment- anchor, or non-Linear URL -> failed.
+  for (const badReport of [
+    `https://linear.app/example/issue/${ISSUE}`,
+    `https://linear.app/example/issue/${ISSUE}#other`,
+    `https://linear.app/example/issue/${ISSUE}/..#comment-1`,
+    `https://linear.app/example#other/issue/${ISSUE}#comment-1`,
+    'https://linear.app/example/issue/OTHER-9#comment-1',
+    'https://example.com/report#comment-1',
+    'http://linear.app/example/issue/DEMO-1#comment-1',
+  ]) {
+    const res = qaDeliveryState({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky', qa: { verdict: 'passed', head: HEAD, report: badReport } });
+    assert.equal(res.state, 'failed', `must reject report URL: ${badReport}`);
+    assert.match(res.reason, /ссылка на комментарий отчёта QA в Linear/);
+  }
 
   // Non-risky task passes as not-connected without qa field.
   const ordinary = requireQaPassed({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'standard' });
@@ -137,7 +151,7 @@ test('validateQaClaim and qaDeliveryState accept valid passed QA claim and rejec
   assert.equal(ordinary.reason, TESTER_LINES.release);
 });
 
-test('legacy mono-qa certificate reports on disk remain readable and do not break closeout', t => {
+test('legacy mono-qa certificate reports on disk do not unlock unmerged PRs, but remain readable with allowLegacy: true', t => {
   const root = scratchRoot(t);
   const dir = path.join(root, 'qa', ISSUE, HEAD);
   fs.mkdirSync(dir, { recursive: true });
@@ -146,15 +160,20 @@ test('legacy mono-qa certificate reports on disk remain readable and do not brea
     JSON.stringify({ certificate: `mono-qa certificate\n${JSON.stringify(cert)}` }),
   );
 
-  // Passed legacy task certificate passes without request.qa.
+  // Without allowLegacy, even a passed legacy task certificate does NOT unlock an unmerged risky PR.
   writeLegacy('task', { scope: 'task', issue: ISSUE, head: HEAD, mode: 'ship', recipeSource: 'config', gateEligible: true, verdict: 'passed' });
-  const ok = requireQaPassed({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky' });
+  const unmerged = qaDeliveryState({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky' });
+  assert.equal(unmerged.state, 'waiting');
+  assert.match(unmerged.reason, /передайте поле qa/);
+
+  // With allowLegacy: true (already-merged closeout / pack-install / legacy-workers), legacy certificate is read.
+  const ok = requireQaPassed({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky', allowLegacy: true });
   assert.equal(ok.state, 'passed');
   assert.equal(ok.legacy, true);
 
   // Failed legacy project report holds even if task report passed.
   writeLegacy('project', { scope: 'project', issue: ISSUE, head: HEAD, mode: 'ship', recipeSource: 'config', gateEligible: true, verdict: 'failed' });
-  const projFailed = qaDeliveryState({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky' });
+  const projFailed = qaDeliveryState({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky', allowLegacy: true });
   assert.equal(projFailed.state, 'failed');
   fs.unlinkSync(path.join(dir, 'project-report.json'));
 
@@ -167,26 +186,27 @@ test('legacy mono-qa certificate reports on disk remain readable and do not brea
     { scope: 'task', issue: ISSUE, head: HEAD, mode: 'ship', recipeSource: 'config', gateEligible: true, verdict: 'failed' },
   ]) {
     writeLegacy('task', cert);
-    assert.equal(qaDeliveryState({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky' }).state, 'failed');
+    assert.equal(qaDeliveryState({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky', allowLegacy: true }).state, 'failed');
   }
 });
 
-test('closePolish closes polish task on current main SHA with qa claim or legacy report and rejects stale main', t => {
+test('closePolish closes polish task on current main SHA with qa claim and rejects stale main', t => {
   const root = scratchRoot(t);
   const qa = { verdict: 'passed', head: HEAD, report: REPORT_URL };
 
-  // Stale main returns waiting.
+  // Stale main returns waiting with a Russian reason.
   const stale = closePolish({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, qa, mainTip: () => OTHER_HEAD });
   assert.equal(stale.state, 'waiting');
-  assert.match(stale.reason, /main is at/);
+  assert.match(stale.reason, /ветка main уже на/);
 
   // Missing QA returns waiting.
   const noQa = closePolish({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, mainTip: () => HEAD });
   assert.equal(noQa.state, 'waiting');
 
-  // Missing recipe returns blocked.
+  // Missing recipe returns blocked with a Russian reason.
   const noRecipe = closePolish({ root, config: { projectName: 'No Recipe' }, issue: ISSUE, head: HEAD, qa, mainTip: () => HEAD });
   assert.equal(noRecipe.state, 'blocked');
+  assert.match(noRecipe.reason, /требует подключённого тестировщика/);
 
   // Valid QA closes cleanly and writes gate.json; retry is idempotent even without qa.
   const closed = closePolish({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, qa, mainTip: () => HEAD });
@@ -195,6 +215,70 @@ test('closePolish closes polish task on current main SHA with qa claim or legacy
   const retry = closePolish({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, mainTip: () => OTHER_HEAD });
   assert.equal(retry.state, 'closed');
   assert.equal(retry.head, HEAD);
+});
+
+test('screen-items -> screen-check -> polish-remarks -> close-polish -> polish-remarks closes only named fixed remarks', t => {
+  const root = scratchRoot(t);
+  const srcIssue = 'SRC-10', polishIssue = 'POL-20';
+  const ev = path.join(root, 'qa', srcIssue, HEAD, 'shot.png');
+  fs.mkdirSync(path.dirname(ev), { recursive: true });
+  fs.writeFileSync(ev, 'png-bytes');
+  const itemsFile = path.join(root, 'items.json');
+  fs.writeFileSync(itemsFile, JSON.stringify({
+    items: [
+      { id: 'L1', source: 'design', kind: 'look', artboard: 'Home', mode: 'light', expectation: '16px gap' },
+      { id: 'L2', source: 'design', kind: 'look', artboard: 'Home', mode: 'light', expectation: 'bold title' },
+    ],
+  }));
+  const findingsFile = path.join(root, 'findings.json');
+  fs.writeFileSync(findingsFile, JSON.stringify({
+    items: [
+      { id: 'L1', outcome: 'remark', actual: '24px gap', evidence: [ev] },
+      { id: 'L2', outcome: 'remark', actual: 'regular title', evidence: [ev] },
+    ],
+  }));
+  const rItems = runQa('screen-items', '--root', root, '--issue', srcIssue, '--head', HEAD, '--items', itemsFile);
+  assert.equal(rItems.status, 0, rItems.stderr);
+  const rCheck = runQa('screen-check', '--root', root, '--issue', srcIssue, '--head', HEAD, '--findings', findingsFile, '--report', `https://linear.app/example/issue/${srcIssue}#comment-1`);
+  assert.equal(rCheck.status, 0, rCheck.stderr);
+
+  const sourcesFile = path.join(root, 'sources.json');
+  fs.writeFileSync(sourcesFile, JSON.stringify([{ issue: srcIssue, head: HEAD }]));
+  const beforeRes = runQa('polish-remarks', '--root', root, '--sources', sourcesFile);
+  assert.equal(beforeRes.status, 0, beforeRes.stderr);
+  const beforeRemarks = JSON.parse(beforeRes.stdout).remarks;
+  assert.deepEqual(beforeRemarks.map(r => r.id).sort(), [`${srcIssue}:SC-L1`, `${srcIssue}:SC-L2`]);
+
+  // Run real CLI `qa.mjs close-polish --remarks <file>` with stubbed `gh` returning current main SHA.
+  const cfgPath = path.join(root, 'mono.config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify(RECIPE_CONFIG));
+  const remarksFile = path.join(root, 'remarks-outcomes.json');
+  fs.writeFileSync(remarksFile, JSON.stringify([
+    { id: `${srcIssue}:SC-L1`, outcome: 'closed', evidence: [ev] },
+    { id: `${srcIssue}:SC-L2`, outcome: 'open' },
+  ]));
+  const binDir = path.join(root, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, 'gh'), `#!/bin/sh\necho '{"sha":"${HEAD}"}'\n`);
+  fs.chmodSync(path.join(binDir, 'gh'), 0o755);
+  const polishQa = { verdict: 'passed', head: HEAD, report: `https://linear.app/example/issue/${polishIssue}#comment-2` };
+  const closeRes = spawnSync(process.execPath, [
+    QA_CLI, 'close-polish',
+    '--root', root, '--config', cfgPath, '--repo', 'example/app', '--issue', polishIssue, '--head', HEAD,
+    '--qa', JSON.stringify(polishQa), '--remarks', remarksFile,
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_HOST: 'cli', PATH: `${binDir}${path.delimiter}${process.env.PATH}` },
+  });
+  assert.equal(closeRes.status, 0, closeRes.stderr);
+  const closed = JSON.parse(closeRes.stdout);
+  assert.equal(closed.state, 'closed');
+  assert.deepEqual(closed.closedRemarks, [`${srcIssue}:SC-L1`]);
+
+  const afterRes = runQa('polish-remarks', '--root', root, '--sources', sourcesFile);
+  assert.equal(afterRes.status, 0, afterRes.stderr);
+  const afterRemarks = JSON.parse(afterRes.stdout).remarks;
+  assert.deepEqual(afterRemarks.map(r => r.id), [`${srcIssue}:SC-L2`]);
 });
 
 test('qa-remarks works with and without gate.json and allows /tmp symlinked roots', t => {
@@ -209,24 +293,24 @@ test('qa-remarks works with and without gate.json and allows /tmp symlinked root
   assert.deepEqual(added, ['SC-L1']);
   assert.equal(readRemarks(root, ISSUE).length, 1);
 
-  // polishRemarks works without gate.json (reads open remarks from remarks.json).
+  // polishRemarks reads open remarks from remarks.json and filters noise under --noise-only true.
   const open = polishRemarks(root, [{ issue: ISSUE, head: HEAD }]);
   assert.equal(open.length, 1);
   assert.equal(open[0].id, `${ISSUE}:SC-L1`);
 
-  // Legacy gate.json noise rows are read under --noise-only true.
-  const gatePath = path.join(root, 'qa', ISSUE, HEAD, 'gate.json');
-  fs.mkdirSync(path.dirname(gatePath), { recursive: true });
-  fs.writeFileSync(gatePath, JSON.stringify({
-    issue: ISSUE, head: HEAD, state: 'passed',
-    lists: { screenNotes: [{ item: 'N1', screen: 'Home', point: 'title/font', kind: 'font-1px' }] },
-  }));
+  addRemarks(root, ISSUE, HEAD, [{
+    id: 'SC-N1', source: 'screen-check', item: 'N1', artboard: 'Home', mode: 'light', kind: 'font-1px',
+    expected: '16px', actual: '15px', evidence: [evidence],
+  }]);
   const noise = polishRemarks(root, [{ issue: ISSUE, head: HEAD }], { noiseOnly: true });
   assert.equal(noise.length, 1);
   assert.equal(noise[0].kind, 'font-1px');
 
-  // Closing the remark clears it from polishRemarks.
-  applyRemarkOutcomes(root, ISSUE, HEAD, [{ id: 'SC-L1', outcome: 'closed', evidence: [evidence] }]);
+  // Closing the remarks clears them from polishRemarks.
+  applyRemarkOutcomes(root, ISSUE, HEAD, [
+    { id: 'SC-L1', outcome: 'closed', evidence: [evidence] },
+    { id: 'SC-N1', outcome: 'closed', evidence: [evidence] },
+  ]);
   assert.deepEqual(polishRemarks(root, [{ issue: ISSUE, head: HEAD }]), []);
 
   // acceptScreenRemark persists accepted exception.
