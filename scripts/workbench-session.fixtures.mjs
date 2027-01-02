@@ -22,11 +22,8 @@ import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
 import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
 import { cloneTree } from './test-fixtures/clone-tree.mjs';
-import { definitionParts } from './agent-launch.mjs';
-import { diagnostic, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, ProcessTimeout } from './workbench-host.mjs';
-import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
+import { CONFIG_FILE, packDefaults } from './settings.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
-import { computeManifestDigest, RELEASE_MANIFEST_FILE, RELEASE_STORE_SCHEMA } from './pack-releases.mjs';
 
 const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
 // Use separate release trees so that every hook checks the real package
@@ -204,7 +201,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const initialEnv = JSON.stringify(env);
   const initialCwdStat = fs.lstatSync(cwd, { bigint: true });
   const qaScript = path.join(pack, 'scripts/orchestrator/qa.mjs');
-  let realWbRan = false, realQaRan = false, realHookRan = false;
+  let realWbRan = false, realQaRan = false;
   const sameCwd = () => {
     const cur = fs.lstatSync(cwd, { throwIfNoEntry: false, bigint: true });
     return Boolean(cur && cur.dev === initialCwdStat.dev && cur.ino === initialCwdStat.ino);
@@ -234,7 +231,6 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const target = create ? { create: true } : { projectId: project, project: record.id,
     ...(id === 'qa' && mode === 'work' ? { issue: task.id, issueId: issue } : {}) };
   const order = { target, read: 'read' };
-  const before = ['--session', session, '--target', JSON.stringify(target), '--read', order.read];
   const role = roles[id];
   const tools = () => allLinearMcp;
   const parentTools = [...new Set([linear + 'RetrieveEntities', ...tools()])];
@@ -259,67 +255,27 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     write(base(agent) + '.jsonl', logs(child, agent));
   };
   sync();
-  const hookRun = (part, overrides = {}, name = role, agentId = agent) => {
-    assert.ok(name.name.startsWith('mono-' + product + '-wb-') || name.name.startsWith('mono:'));
-    // Synchronous PreToolUse admission hooks were removed (MONO-1082 / MONO-1121).
-    void part; void overrides; void agentId;
-    return { status: 0, stdout: '', stderr: '' };
-  };
-  const launch = () => run([wb, 'before', ...before, '--role', id]);
-  const finish = () => {
-    parent.push(answer(call.id, { agentId: agent }));
-    meta.finished = true;
-    child.push(use('done', 'SubagentHandback', { summary: 'ok' }), answer('done', { delivered: true }));
-    sync();
-  };
-  const after = (entry = role, agentId = agent, call = 'launch') => run([wb, 'after', ...before,
-    '--agent', agentId, '--name', entry.name, '--call', call]);
-  const stats = { writes: 0 };
-  function action(part, result, expected) {
-    child.push(part);
-    sync();
-    const executed = hookRun(part);
-    if (expected) {
-      refused(executed, expected);
-      child.pop();
-    } else {
-      ok(executed);
-      if (/__(Create|Update|Post|Edit|Prepare|Delete)/.test(part.name)) stats.writes++;
-      if (result) child.push(part.name === 'ToolSearch' ? schemaResult(part.id, part.input.query.slice(7)) : answer(part.id, result));
-    }
-    sync();
-  }
-  return { cwd, root, shared, binding, file, sessionFile, registration, definition, roles, role, started, run, restart: () => runner?.call({ kind: 'close' }, 5_000), parent, child, main, meta, sync, call, logs,
-    agent, base, before, launch, after, finish, hookRun, action, stats, installed, ready, pointer, env };
+  return { cwd, root, shared, binding, file, sessionFile, registration, definition, roles, role, started, run, restart: () => runner?.call({ kind: 'close' }, 5_000),
+    installed, ready, pointer, env };
 }
 
-test('any profile name: claude-third with agents linked to ~/.claude launches, a missing install is named plainly', t => {
+test('any profile name: claude-third with agents linked to ~/.claude passes host, product and workbench-install', t => {
   const f = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
   const alias = path.join(f.env.HOME, 'home-alias');
   fs.symlinkSync(f.env.HOME, alias);
   f.env.CLAUDE_CONFIG_DIR = path.join(alias, '.claude-third');
-  const started = ok(f.launch());
-  assert.equal(started.name, f.role.name);
   assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
   assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
   const resolver = path.join(pack, 'scripts/workbench-install.mjs');
   assert.equal(f.run([resolver]).stdout.trim(), pack);
-  refused(f.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
-  f.parent.push(f.call);
-  const own = use('own', linear + 'RetrieveEntities', reProj(project));
-  f.child.push(own);
-  f.sync();
-  ok(f.hookRun(own));
-  ok(f.hookRun(own, { transcript_path: path.join(alias, path.relative(f.env.HOME, f.main)) }));
   fs.rmSync(f.pointer);
   write(path.join(f.shared, 'landing/install/v1.progress.json'), { outcome: 'installing' });
-  ok(f.hookRun(own));
   refused(f.run([resolver]), /на этой машине не установлен/, 1);
-  refused(f.launch(), /на этой машине не установлен/, 1);
+  // product still resolves from git checkout + product config even without ready.json.
+  assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
   const g = fixture(t, 'claude-third');
   g.env.CLAUDE_CONFIG_DIR = path.join(g.env.HOME, '.claude-other');
   cloneTree(path.join(g.env.HOME, '.claude-third'), g.env.CLAUDE_CONFIG_DIR);
-  ok(g.launch());
   const extra = path.join(g.env.HOME, 'extra-cache');
   cloneTree(pack, extra);
   refused(g.run([path.join(extra, 'scripts/workbench-install.mjs')]), /не подготовлен для Workbench/, 1);
@@ -351,100 +307,74 @@ test('stale worktree entries and legacy gitfile productRoots do not mark unrelat
   assert.equal(registeredCheckout(f.ready, unrelated), true);
 });
 
-test('MONO-1036: 50 MB parent journal incremental check parses only appended lines in a fraction of a second', t => {
-  const f = fixture(t, 'claude');
-  f.parent.push(f.call);
-  f.sync();
-  const childLog = f.base(f.agent) + '.jsonl';
-  const childAction = (part, result, expected) => {
-    f.child.push(part);
-    write(childLog, f.logs(f.child, f.agent));
-    const executed = f.hookRun(part);
-    if (expected) {
-      refused(executed, expected);
-      f.child.pop();
-    } else {
-      ok(executed);
-      if (/__(Create|Update|Post|Edit|Prepare|Delete)/.test(part.name)) f.stats.writes++;
-      if (result) f.child.push(answer(part.id, result));
-    }
-    write(childLog, f.logs(f.child, f.agent));
+test('MONO-1537: workbench product resolves from main checkout, subdirectory, and worktree without installer records', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1537-prod-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const cleanHome = path.join(scratch, 'fresh-home');
+  fs.mkdirSync(cleanHome, { recursive: true });
+  const repo = path.join(scratch, 'repo');
+  const subdir = path.join(repo, 'nested/dir');
+  fs.mkdirSync(subdir, { recursive: true });
+  const git = (dir, ...args) => {
+    const out = spawnSync('git', ['-C', dir, ...args], { env: fixtureGitEnv, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr);
   };
+  git(repo, 'init', '-q');
+  write(path.join(repo, CONFIG_FILE), { projectName: 'My Cool App', linearTeam: 'Product Team' });
+  write(path.join(subdir, 'keep.txt'), 'ok\n');
+  git(repo, 'add', '.');
+  git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'init');
+  git(repo, 'remote', 'add', 'origin', 'git@github.com:ExampleOrg/Cool-App.git');
+  const worktree = path.join(scratch, 'wt-feature');
+  git(repo, 'worktree', 'add', '-q', '--detach', worktree, 'HEAD');
+  const wtSubdir = path.join(worktree, 'nested/dir');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  env.HOME = cleanHome;
 
-  // Pad f.main past 50 MiB with realistic non-Linear Read tool_use/tool_result history.
-  const padPayload = 'x'.repeat(20 * 1024);
-  const padChunks = [];
-  for (let i = 0; i < 2600; i++) {
-    const id = 'pad-' + i;
-    padChunks.push(
-      JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'assistant',
-        message: { model: 'parent', content: [use(id, 'Read', { file_path: '/tmp/file-' + i + '.txt' })] } }),
-      JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'user',
-        message: { content: [{ type: 'tool_result', tool_use_id: id, content: padPayload }] } }),
-    );
+  // Confirm no ~/.mono or ready.json exists on disk.
+  assert.equal(fs.existsSync(path.join(cleanHome, '.mono')), false);
+
+  const runProduct = dir => ok(spawnSync(process.execPath, [wb, 'product'], { cwd: dir, env, encoding: 'utf8' }));
+  const expectedRoot = path.join(cleanHome, '.mono/orchestrator/my-cool-app');
+
+  for (const [label, dir, expectedConfig] of [
+    ['main root', repo, path.join(repo, CONFIG_FILE)],
+    ['main subdir', subdir, path.join(repo, CONFIG_FILE)],
+    ['worktree root', worktree, path.join(worktree, CONFIG_FILE)],
+    ['worktree subdir', wtSubdir, path.join(worktree, CONFIG_FILE)],
+  ]) {
+    const info = runProduct(dir);
+    assert.deepEqual(info, {
+      product: 'my-cool-app',
+      config: expectedConfig,
+      root: expectedRoot,
+      linearTeam: 'Product Team',
+      workbench: { product: 'my-cool-app', repository: 'exampleorg/cool-app' },
+    }, label);
+    assert.equal(Object.hasOwn(info, 'teamKey'), false, label);
   }
-  fs.appendFileSync(f.main, padChunks.join('\n') + '\n');
-  const baseSize = fs.statSync(f.main).size;
-  assert.ok(baseSize > 50 * 1024 * 1024, 'expected >50 MiB journal, got ' + baseSize);
 
-  // 1. Cold check parses the full 50 MiB file and writes a host-private 0600 checkpoint.
-  ok(f.run([wb, 'product']));
-  const cacheDir = path.join(f.env.HOME, '.mono-agent-workflow', 'workbench-cache');
-  const cacheFile = path.join(cacheDir, 'journal-' + digest(f.main) + '.json');
-  const st = fs.lstatSync(cacheFile);
-  assert.equal(st.isFile() && !st.isSymbolicLink(), true);
-  assert.equal(st.mode & 0o077, 0);
-  const coldCache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-  assert.equal(coldCache.offset, baseSize);
+  // HTTPS and missing/non-GitHub origin remotes.
+  git(repo, 'remote', 'set-url', 'origin', 'https://github.com/ExampleOrg/Cool-App');
+  assert.equal(runProduct(repo).workbench.repository, 'exampleorg/cool-app');
+  git(repo, 'remote', 'set-url', 'origin', '/tmp/local-bare.git');
+  assert.equal(runProduct(repo).workbench.repository, null);
+  git(repo, 'remote', 'remove', 'origin');
+  assert.equal(runProduct(repo).workbench.repository, null);
 
-  // 2. Append 2 new lines and prove a fresh process parses ONLY those 2 lines (plus 1 checkpoint JSON) in <500 ms.
-  const extraLines = [
-    JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'assistant',
-      message: { model: 'parent', content: [use('tail-1', 'Read', { file_path: '/tmp/tail.txt' })] } }),
-    JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'user',
-      message: { content: [{ type: 'tool_result', tool_use_id: 'tail-1', content: 'tail-ok' }] } }),
-  ].join('\n') + '\n';
-  fs.appendFileSync(f.main, extraLines);
-  const afterAppendSize = fs.statSync(f.main).size;
-  const wbUrl = pathToFileURL(wb).href;
-  const probe = f.run(['--input-type=module', '-e', `
-import { readSessionTimeline } from ${JSON.stringify(wbUrl)};
-const origParse = JSON.parse;
-let parses = 0;
-JSON.parse = (...args) => { parses++; return origParse(...args); };
-const t0 = performance.now();
-const { started, main } = readSessionTimeline(${JSON.stringify(f.main)}, ${JSON.stringify(session)}, ${JSON.stringify(f.cwd)});
-const ms = performance.now() - t0;
-console.log(JSON.stringify({ parses, ms, started, events: main.events.length }));
-`]);
-  const measured = ok(probe);
-  assert.equal(measured.parses, 3, 'expected 1 checkpoint JSON + 2 appended JSONL lines, got ' + measured.parses);
-  assert.ok(measured.ms < 1500, 'expected incremental 50 MiB check under 1500 ms, got ' + measured.ms.toFixed(1) + ' ms');
-  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).offset, afterAppendSize);
-
-  // 3. Pass-through PreToolUse hook on the 50 MiB journal returns immediately without reparsing history.
-  childAction(use('save-fast', linear + 'CreateIssue', { team: { id: team }, project: { id: project }, title: 'incremental-50mb' }), taskEnt);
-  assert.equal(f.stats.writes, 1);
-  childAction(use('readback-fast', linear + 'RetrieveEntities', reIssue(issue)), { entities: [taskEnt] });
-
-  // 4. Appending new lines to the 50 MiB journal still parses only the newly appended lines incrementally.
-  const moreLines = [
-    JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'assistant',
-      message: { model: 'parent', content: [use('more-50m', linear + 'RetrieveEntities', reProj(record.id))] } }),
-    JSON.stringify({ sessionId: session, cwd: f.cwd, timestamp: f.started, type: 'user',
-      message: { content: [answer('more-50m', { entities: [projEnt] })] } }),
-  ].join('\n') + '\n';
-  fs.appendFileSync(f.main, moreLines);
-  const measured2 = ok(f.run(['--input-type=module', '-e', `
-import { readSessionTimeline } from ${JSON.stringify(wbUrl)};
-const origParse = JSON.parse;
-let parses = 0;
-JSON.parse = (...args) => { parses++; return origParse(...args); };
-const { main } = readSessionTimeline(${JSON.stringify(f.main)}, ${JSON.stringify(session)}, ${JSON.stringify(f.cwd)});
-console.log(JSON.stringify({ parses, events: main.events.length }));
-`]));
-  assert.equal(measured2.parses, 3);
-  assert.equal(f.stats.writes, 1);
+  // Removed subcommands and non-repo / missing config fail cleanly.
+  for (const bad of ['before', 'after']) {
+    const res = spawnSync(process.execPath, [wb, bad], { cwd: repo, env, encoding: 'utf8' });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /укажите host или product/);
+  }
+  const notGit = spawnSync(process.execPath, [wb, 'product'], {
+    cwd: cleanHome,
+    env: { ...env, GIT_CEILING_DIRECTORIES: scratch },
+    encoding: 'utf8',
+  });
+  assert.equal(notGit.status, 1);
+  assert.match(notGit.stderr, /git-репозитория/);
 });
 
 test('MONO-1079: host selection uses passed context without ps/lsof/codesign and never refuses unknown ancestors', t => {
@@ -480,34 +410,6 @@ test('MONO-1079: host selection uses passed context without ps/lsof/codesign and
   // Outside a registered/worker directory, session env does not force workbench.
   assert.equal(runHost({ CLAUDE_SESSION_ID: session }, f.env.HOME).stdout.trim(), 'legacy');
   assert.equal(runHost({ MONO_HOST: 'workbench' }, f.env.HOME).stdout.trim(), 'workbench');
-});
-
-test('MONO-1079 regression 1: two Claude chats in the same folder without CLAUDE_SESSION_ID respect explicit --session', t => {
-  const f = fixture(t, 'claude', 'handoff', 'work', false, 'demo');
-  delete f.env.CLAUDE_SESSION_ID;
-  delete f.env.CLAUDE_CODE_SESSION_ID;
-  // Write a second, newer live Claude chat registration in the exact same folder.
-  const newerSession = 'chat-newer-same-folder';
-  write(path.join(f.env.CLAUDE_CONFIG_DIR, 'sessions/98765099.json'), {
-    pid: 98765099,
-    sessionId: newerSession,
-    cwd: f.cwd,
-    procStart: 'Sun Dec 13 10:05:00 2026',
-  });
-  // Explicit --session of the first chat must succeed and never conflict with the newer chat.
-  const res = ok(f.run([wb, 'before', '--role', 'handoff', ...f.before]));
-  assert.equal(res.session, session);
-  assert.equal(res.name, f.role.name);
-  // Even without --session, ancestor PID disambiguates the caller's live chat from the newer chat.
-  const prod = ok(f.run([wb, 'product']));
-  assert.equal(prod.product, 'demo');
-  // Even without NODE_OPTIONS process stub (pure explicit --session without CLAUDE_SESSION_ID), explicit --session still wins.
-  const noStubEnv = { ...f.env };
-  delete noStubEnv.NODE_OPTIONS;
-  const noStub = spawnSync(process.execPath, [wb, 'before', '--role', 'handoff', ...f.before],
-    { cwd: f.cwd, env: noStubEnv, encoding: 'utf8' });
-  assert.equal(noStub.status, 0, noStub.stderr);
-  assert.equal(JSON.parse(noStub.stdout).session, session);
 });
 
 test('MONO-1079 regression 2: client detection is hermetic across agy, codex, and claude parents with inherited CLAUDE_CONFIG_DIR', t => {
@@ -557,8 +459,6 @@ test('MONO-1079 regression 2: client detection is hermetic across agy, codex, an
   const claudeStub = agyWorkerProcessStub(f.home, { comm: 'claude', parentComm: '/Users/operator/.local/bin/agy', file: 'stub-claude.mjs' });
   const claudeEnv = withStub(claudeStub);
   assert.equal(readClient(claudeEnv), 'claude');
-  refused(spawnSync(process.execPath, [path.join(depot, 'scripts/workbench.mjs'), 'product'],
-    { cwd: f.cwd, env: claudeEnv, encoding: 'utf8' }), /нет регистрации сессии процесса Claude/, 1);
 
   // 4. Bare non-worker process table (hermetic stub, never reads outer host ancestry) + ANTIGRAVITY_* + CLAUDE_CONFIG_DIR -> Antigravity.
   const bareStub = write(path.join(f.home, 'stub-bare.mjs'), `
@@ -647,8 +547,8 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
   // An ordinary Codex chat gets the same product as the Workbench one.
   Object.assign(f.env, thread, { CLAUDECODE: '', TERM_PROGRAM: 'ghostty', NODE_OPTIONS: '--import=' + pathToFileURL(chain([cli, '/bin/zsh'])).href });
   assert.equal(f.run([wb, 'host']).stdout.trim(), 'cli');
-  const { product, config, root, teamKey } = ok(f.run([wb, 'product']));
-  assert.deepEqual([product, config, root, teamKey], ['demo', f.file, f.root, 'Q']);
+  const { product, config, root, linearTeam } = ok(f.run([wb, 'product']));
+  assert.deepEqual([product, config, root, linearTeam], ['demo', f.file, f.root, 'Cloud House']);
 
   // A continued chat stays on its release. A release that is gone is named, never replaced by the running copy.
   const install = path.join(pack, 'scripts/workbench-install.mjs');
@@ -656,11 +556,9 @@ test('MONO-1227: the program under the worker decides whose chat it is, not the 
   assert.equal(f.run([install]).stdout.trim(), pack);
   assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
   f.env.MONO_BOUND_PACK_ROOT = path.join(home, '.mono-agent-workflow/releases/gone');
-  for (const script of [[install], [wb, 'product']]) {
-    const gone = f.run(script);
-    assert.equal(gone.status, 1);
-    assert.match(gone.stderr, /привязанный каталог Mono отсутствует: .*releases\/gone/);
-  }
+  const gone = f.run([install]);
+  assert.equal(gone.status, 1);
+  assert.match(gone.stderr, /привязанный каталог Mono отсутствует: .*releases\/gone/);
 });
 
 test('MONO-1471: hostKind honors CLAUDE_CODE_SESSION_ID only after terminal/desktop and under a live Workbench Claude worker', async t => {
@@ -777,8 +675,6 @@ test('MONO-1468: Claude chat opened in another folder uses CLAUDE_CODE_SESSION_I
   assert.equal(curFromBoth.stdout.trim(), session);
   const okPrimary = ok(spawnSync(process.execPath, [wb, 'product', '--session', session], { cwd: f.cwd, env: bothEnv, encoding: 'utf8' }));
   assert.equal(okPrimary.root, f.root);
-  refused(spawnSync(process.execPath, [wb, 'product', '--session', 'secondary-code-session'], { cwd: f.cwd, env: bothEnv, encoding: 'utf8' }),
-    /другая сессия Workbench/, 1);
 
   // 3. Antigravity with ps denied and inherited CLAUDE_CODE_SESSION_ID stays Antigravity and passes product --session <own>.
   const af = agyFixture(t);
@@ -820,24 +716,18 @@ test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and secon
     NODE_OPTIONS: '--import=' + pathToFileURL(agyWorkerProcessStub(f.env.HOME, { comm: codexApp, file: 'codex-process.mjs' })).href };
   delete codex.CLAUDE_SESSION_ID;
   const call = (env, ...args) => spawnSync(process.execPath, args, { cwd: f.cwd, env, encoding: 'utf8' });
-  const check = (env, host, role, ...args) => ok(call(env, agents, 'check', '--host', host, '--role', role, '--config', f.file, ...args));
+  const route = (env, host, role) => ok(call(env, agents, 'route', '--host', host, '--role', role, '--config', f.file));
   const product = JSON.parse(fs.readFileSync(f.file, 'utf8'));
-  for (const [engine, model, fromClaude, fromCodex] of [
-    ['codex', 'gpt-fixture', 'codex-cli', 'codex-agent'],
-    ['claude', 'claude-fixture', 'claude-cli', 'claude-cli'],
-    ['antigravity', 'gemini-4-neon-high', 'agy-cli', 'agy-cli'],
+  for (const [engine, model] of [
+    ['codex', 'gpt-fixture'],
+    ['claude', 'claude-fixture'],
+    ['antigravity', 'gemini-4-neon-high'],
   ]) {
     const choice = { engine, model, effort: 'high' };
     write(f.file, { ...product, models: { roles: { scout: choice, 'idea-helper': choice, 'second-voice': choice, 'stage-research': choice } } });
-    for (const role of ['scout', 'idea-helper', 'second-voice']) {
-      const { mode: one, agentParams: oneParams, ...left } = check(claude, 'claude-code', role, '--kind', 'code');
-      const { mode: two, agentParams: twoParams, ...right } = check(codex, 'codex', role, '--kind', 'code');
-      assert.deepEqual(right, left, role);
-      assert.deepEqual([one, two], role === 'second-voice' ? ['workbench-session', 'workbench-session'] : [fromClaude, fromCodex], role);
-      assert.deepEqual(oneParams, undefined, role);
-      assert.deepEqual(twoParams, two === 'codex-agent' ? { model, effort: 'high' } : undefined, role);
+    for (const role of ['scout', 'idea-helper', 'second-voice', 'stage-research']) {
+      assert.deepEqual(route(codex, 'codex', role), route(claude, 'claude-code', role), role);
     }
-    assert.equal(check(codex, 'codex', 'stage-research').mode, 'workbench-session');
     const stage = env => ok(call(env, agents, 'stage', '--role', 'stage-research', '--config', f.file, '--project', record.url,
       '--title', 'Demo', '--lead', 'orchestrator', '--open-target', 'other', '--open-model', 'other'));
     assert.ok(stage(claude).spawnAgent);
@@ -869,7 +759,7 @@ test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the mode
     const f = agyFixture(t, { outside });
     if (outside) Object.assign(f.env, { TERM_PROGRAM: terminal, NODE_OPTIONS: '--import=' + pathToFileURL(chainStub(f.home, comms)).href });
     const script = (name, ...args) => f.run([path.join(f.agyPack, 'scripts', name), ...args]);
-    const check = (role, ...args) => ok(script('agent-launch.mjs', 'check', '--host', 'antigravity', '--role', role, '--config', f.file, ...args));
+    const route = role => ok(script('agent-launch.mjs', 'route', '--host', 'antigravity', '--role', role, '--config', f.file));
     const stage = () => ok(script('agent-launch.mjs', 'stage', '--role', 'stage-research', '--config', f.file, '--project', record.url,
       '--title', 'Demo', '--lead', 'orchestrator', '--open-target', 'other', '--open-model', 'other'));
 
@@ -880,15 +770,14 @@ test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the mode
 
     const config = JSON.parse(fs.readFileSync(f.file, 'utf8'));
     const save = roles => write(f.file, { ...config, models: { roles } });
-    for (const [engine, model, mode] of [['codex', 'gpt-fixture', 'codex-cli'], ['claude', 'claude-fixture', 'claude-cli'],
-      ['claude', 'sonnet', 'claude-cli'], ['antigravity', 'gemini-4-neon-high', 'agy-cli']]) {
+    for (const [engine, model] of [['codex', 'gpt-fixture'], ['claude', 'claude-fixture'],
+      ['claude', 'sonnet'], ['antigravity', 'gemini-4-neon-high']]) {
       const choice = { engine, model, effort: 'high' };
       save(Object.fromEntries(['scout', 'idea-helper', 'second-voice', 'stage-research'].map(role => [role, choice])));
       for (const role of ['scout', 'idea-helper', 'second-voice', 'stage-research']) {
-        const { mode: started, role: _role, ...route } = check(role, '--kind', 'code');
-        assert.deepEqual(route, agentRoute({ role, host: 'claude-code', file: f.file }), `${role} ${model}`);
-        const expectedMode = role === 'second-voice' || (role === 'stage-research' && !outside) ? 'workbench-session' : mode;
-        assert.equal(started, expectedMode, `${role} ${model}`);
+        const expected = agentRoute({ role, host: 'claude-code', file: f.file });
+        const actual = route(role);
+        assert.deepEqual([actual.engine, actual.model, actual.effort], [expected.engine, expected.model, expected.effort], `${role} ${model}`);
       }
       const { engine: opened, model: named, spawnAgent } = stage();
       assert.deepEqual([opened, named, Boolean(spawnAgent)], [engine, model, true]);
@@ -896,23 +785,22 @@ test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the mode
       save(Object.fromEntries(roles.map(role => [role, choice])));
       for (const role of roles) {
         const view = host => launchView({ role, host, file: f.file, workbench: !outside });
-        const { route, problem } = await view('antigravity');
-        assert.deepEqual(route, (await view('claude-code')).route, `${role} ${model}`);
+        const { route: agyRoute, problem } = await view('antigravity');
+        assert.deepEqual(agyRoute, (await view('claude-code')).route, `${role} ${model}`);
         if (role === 'qa') assert.equal(problem, null, model);
       }
-      if (outside) assert.equal(check('qa').mode, mode);
     }
     // An old config names a model without its program: it still runs where a Claude lead runs it.
     for (const model of ['opus', 'haiku', 'fable', 'sonnet', 'claude-fixture']) for (const role of ['scout', 'idea-helper']) {
       save({ [role]: { model } });
-      const { mode, role: _role, ...route } = check(role, '--kind', 'code');
-      assert.deepEqual(route, agentRoute({ role, host: 'claude-code', file: f.file }), `${role} ${model}`);
-      assert.equal(mode, 'claude-cli', `${role} ${model}`);
+      const expected = agentRoute({ role, host: 'claude-code', file: f.file });
+      const actual = route(role);
+      assert.deepEqual([actual.engine, actual.model, actual.effort], [expected.engine, expected.model, expected.effort], `${role} ${model}`);
     }
     // Without a choice helpers follow the chat, the second voice takes another family, the rest is the pack's.
     write(f.file, config);
     for (const [role, family] of [['scout', 'antigravity'], ['idea-helper', 'antigravity'], ['second-voice', 'gpt'], ['stage-research', 'claude']])
-      assert.equal(check(role, '--kind', 'code').model, defaults[role][family].model, role);
+      assert.equal(route(role).model, defaults[role][family].model, role);
     // Settings recognize the chat by itself, whatever CLAUDECODE it inherited.
     Object.assign(f.env, { CLAUDECODE: '1', MONO_MODEL_PROFILES_FILE: path.join(f.home, 'model-profiles.json') });
     const shown = script('model-profiles.mjs', 'set', '--role', 'scout', '--effort', 'high', '--config', f.file);
@@ -930,7 +818,6 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   const personal = path.join(isolated, '.claude/settings.json');
   write(personal, { ...JSON.parse(fs.readFileSync(personal)), custom: 'unchanged' });
   const savedSettings = fs.readFileSync(personal);
-  ok(original.launch());
   const rows = [1, 2].map(index => {
     const dir = path.join(original.env.HOME, 'owner' + index, 'app');
     write(path.join(dir, CONFIG_FILE), { projectName: 'demo-' + index, linearTeam: 'Cloud House' });
@@ -985,7 +872,6 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   assert.throws(() => selectProduct(ready, forged), /обратной/);
   assert.deepEqual(fs.readFileSync(original.pointer), work);
   assert.deepEqual(fs.readFileSync(personal), savedSettings);
-  ok(original.launch());
   // MONO-1121: macOS APFS reboots reassign st_dev; stale dev/ino in ready.json must keep working
   // for both registered checkouts and worktrees while a clone with a wrong origin is still rejected.
   const staleReady = structuredClone(ready);
@@ -1009,56 +895,6 @@ test('new private chats select the pinned clone, reject a neighboring project, a
     write(registry, [{ ...rows[0], ...change }, rows[1]]);
     assert.throws(() => registrations(registry));
   }
-});
-
-test('Workbench preserves second voice and rejects scout host overrides, foreign QA pins, repository and dispatch before writes', t => {
-  const f = fixture(t, 'claude');
-  const agents = path.join(pack, 'scripts/agent-launch.mjs');
-  const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
-  // A real catalog here failed verify 9/12 on CI without Codex ("Codex не установлен",
-  // Actions 49228644217, job 151447074462). The synthetic catalog below keeps
-  // the model and effort assertions. On 7e968f4e all 12 shards, including
-  // job 151455765561, and validate (151455765691) passed in run 49231335417.
-  const { model, effort } = packDefaults().models.roles['second-voice'].gpt;
-  const catalog = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
-  f.env.CODEX_HOME = path.join(f.env.HOME, '.codex');
-  f.env.MONO_MODEL_CATALOG_BIN = write(path.join(f.env.HOME, 'catalog'),
-    '#!' + process.execPath + '\nconsole.log(JSON.stringify(' + JSON.stringify(catalog) + '));\n');
-  fs.chmodSync(f.env.MONO_MODEL_CATALOG_BIN, 0o700);
-  const voice = file => f.run([agents, 'check', '--host', 'claude-code', '--role', 'second-voice', '--config', file]);
-  const link = path.join(f.cwd, 'alias');
-  fs.mkdirSync(path.join(f.env.HOME, 'elsewhere/child'), { recursive: true });
-  fs.symlinkSync(path.join(f.env.HOME, 'elsewhere/child'), link);
-  const alias = link + '/../' + CONFIG_FILE;
-  assert.equal(path.resolve(alias), f.file);
-  refused(voice(alias), /настройки зарегистрированного/, 1);
-  const selected = ok(voice(f.file));
-  assert.deepEqual([selected.mode, selected.model, selected.effort], ['workbench-session', model, effort]);
-  refused(voice(write(path.join(f.cwd, 'other.json'), {})), /demo.*second-voice/, 1);
-  // Another program for a short helper is a process of that program, not a refusal; second-voice stays a visible session.
-  const product = JSON.parse(fs.readFileSync(f.file, 'utf8'));
-  for (const [engine, mode] of [['codex', 'codex-cli'], ['antigravity', 'agy-cli']]) {
-    write(f.file, { ...product, models: { roles: { scout: { engine }, 'idea-helper': { engine }, 'second-voice': { engine } } } });
-    for (const role of ['scout', 'idea-helper', 'second-voice'])
-      assert.equal(ok(f.run([agents, 'check', '--host', 'claude-code', '--role', role, '--kind', 'code', '--config', f.file])).mode,
-        role === 'second-voice' ? 'workbench-session' : mode);
-  }
-  write(f.file, product);
-  for (const role of ['scout', 'second-voice', 'stage-research']) {
-    const bypass = f.run([agents, 'check', '--host', 'codex', '--role', role, '--kind', 'linear', '--config', f.file]);
-    assert.notEqual(bypass.status, 0, role);
-    assert.match(bypass.stderr, /Workbench/);
-  }
-  const head = '1'.repeat(40);
-  const sibling = path.join(path.dirname(f.root), 'sibling');
-  for (const op of ['live-run', 'screen-check', 'screen-items'])
-    refused(command('qa', op, '--root', sibling, '--issue', 'Q-1', '--head', head), /состояние QA/, 1);
-  refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', task.id,
-    '--head', head, '--repo', 'another/app'), /состояние QA/, 1);
-  const live = space => command('qa', 'live-run', '--root', f.root, '--issue', 'Q-1', '--head', head, '--outcome', 'passed',
-    '--report', 'https://linear.app/' + space + '/issue/Q-1#comment-test');
-  refused(live('other'), /пространство/, 1);
-  ok(live('test-space'));
 });
 
 test('registration refuses origin rewrites and grafts even when local origin and the directory are unchanged', t => {
@@ -1166,8 +1002,8 @@ test('Antigravity and Codex Workbench sessions pass host, workbench-install, pro
     assert.equal(prod.product, 'demo');
     assert.equal(prod.config, f.file);
     assert.equal(prod.root, f.root);
-    assert.equal(prod.teamKey, 'Q');
-    assert.equal(prod.mode, 'work');
+    assert.equal(prod.linearTeam, 'Cloud House');
+    assert.equal(prod.workbench.repository, 'sample-0/app');
     const head = '1'.repeat(40);
     const command = (name, ...args) => f.run([path.join(f.agyPack, 'scripts/orchestrator', name + '.mjs'), ...args]);
     assert.ok(ok(command('qa', 'live-run', '--root', f.root, '--issue', task.id, '--head', head, '--outcome', 'passed',
@@ -1176,51 +1012,31 @@ test('Antigravity and Codex Workbench sessions pass host, workbench-install, pro
   }
 });
 
-test('Antigravity Workbench fails closed on missing/tampered evidence, refuses Claude-only commands, and leaves Claude+agy child on Claude path', t => {
+test('Antigravity workbench-install fails closed on missing/tampered evidence without touching ~/.claude', t => {
   const f = agyFixture(t, { targets: { projectIds: [project], standaloneIssueIds: [issue, other], initiativeIds: [] } });
   const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
   const agyInstall = path.join(f.agyPack, 'scripts/workbench-install.mjs');
-  const agyQa = path.join(f.agyPack, 'scripts/orchestrator/qa.mjs');
 
   // Baseline passes.
   assert.equal(f.run([agyInstall]).stdout.trim(), f.agyPack);
   assert.equal(ok(f.run([agyWb, 'product'])).product, 'demo');
 
-  // Claude-only commands fail closed cleanly in Antigravity Workbench.
-  refused(f.run([agyWb, 'before', '--role', 'handoff', '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
-  refused(f.run([agyWb, 'after', '--agent', 'a1', '--name', 'x', '--session', session, '--read', 'r',
-    '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
-
-  // Running workbench.mjs from a non-Antigravity pack fails closed.
-  refused(f.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
-
-  // Missing or invalid ANTIGRAVITY_CONVERSATION_ID fails closed.
+  // Missing ANTIGRAVITY_CONVERSATION_ID fails closed in workbench-install.
   const savedCid = f.env.ANTIGRAVITY_CONVERSATION_ID;
   delete f.env.ANTIGRAVITY_CONVERSATION_ID;
   refused(f.run([agyInstall]), /ANTIGRAVITY_CONVERSATION_ID/, 1);
-  refused(f.run([agyWb, 'product']), /ANTIGRAVITY_CONVERSATION_ID/, 1);
-  f.env.ANTIGRAVITY_CONVERSATION_ID = '../bad';
-  refused(f.run([agyWb, 'product']), /ANTIGRAVITY_CONVERSATION_ID/, 1);
   f.env.ANTIGRAVITY_CONVERSATION_ID = savedCid;
-  refused(f.run([agyWb, 'product', '--session', other]), /другая сессия Workbench/, 1);
 
-  // Missing .mono-agy-install.json fails closed across workbench-install and product.
+  // Missing .mono-agy-install.json fails closed in workbench-install.
   const savedMeta = fs.readFileSync(f.metaFile, 'utf8');
   fs.unlinkSync(f.metaFile);
   refused(f.run([agyInstall]), /метаданных установки Antigravity/, 1);
-  refused(f.run([agyWb, 'product']), /метаданных установки Antigravity/, 1);
 
   // Tampered metadata revision fails closed.
   write(f.metaFile, { ...JSON.parse(savedMeta), revision: '2'.repeat(40) });
   fs.utimesSync(f.metaFile, 1, 1);
   refused(f.run([agyInstall]), /версия или коммит Antigravity/, 1);
-  refused(f.run([agyWb, 'product']), /версия или коммит Antigravity/, 1);
-
-  // Metadata modified after session start fails closed for workbench.mjs product.
   write(f.metaFile, savedMeta);
-  const future = new Date(Date.now() + 60_000);
-  fs.utimesSync(f.metaFile, future, future);
-  refused(f.run([agyWb, 'product']), /обновлены после старта сессии/, 1);
   fs.utimesSync(f.metaFile, 1, 1);
 
   // File edited in installed Antigravity pack after installation fails closed.
@@ -1228,7 +1044,6 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, refuses C
   const savedVersion = fs.readFileSync(versionFile, 'utf8');
   fs.writeFileSync(versionFile, savedVersion + ' ');
   refused(f.run([agyInstall]), /tree differs|изменены файлы|устаревшая версия/, 1);
-  refused(f.run([agyWb, 'product']), /tree differs|изменены файлы|устаревшая версия/, 1);
   fs.writeFileSync(versionFile, savedVersion);
 
   // Missing packRoots.antigravity in ready.json fails closed without mentioning ~/.claude.
@@ -1236,12 +1051,6 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, refuses C
   const rInstall = noAgy.run([path.join(noAgy.agyPack, 'scripts/workbench-install.mjs')]);
   refused(rInstall, /Antigravity.*не подготовлен/, 1);
   assert.doesNotMatch(rInstall.stderr, /\.claude/);
-  refused(noAgy.run([path.join(noAgy.agyPack, 'scripts/workbench.mjs'), 'product']), /Antigravity.*не подготовлен/, 1);
-
-  // A Claude Workbench session that spawns an agy child stays on the Claude path (never misdetected as Antigravity).
-  const claudeWithAgyChild = agyFixture(t, { comm: 'claude', parentComm: '/Users/operator/.local/bin/agy' });
-  claudeWithAgyChild.env.CLAUDE_CONFIG_DIR = path.join(claudeWithAgyChild.home, '.claude-second');
-  refused(claudeWithAgyChild.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /нет регистрации сессии процесса Claude/, 1);
 
   assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'Antigravity refusals must never touch ~/.claude');
 });
@@ -1255,22 +1064,12 @@ test('MONO-906 Workbench session works when HOME itself is opened through a syml
   const f = fixture(t, 'claude', 'handoff', 'work');
   const realHome = f.env.HOME;
   const alias = path.join(linkDir, 'home-default');
-  const otherAlias = path.join(linkDir, 'other-home');
   fs.symlinkSync(realHome, alias);
-  fs.symlinkSync(realHome, otherAlias);
   f.env.HOME = alias;
   delete f.env.CLAUDE_CONFIG_DIR;
-  const started = ok(f.launch());
-  assert.equal(started.name, f.role.name);
   assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
   assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
   assert.equal(f.run([resolver]).stdout.trim(), pack);
-  f.parent.push(f.call);
-  const own = use('own', linear + 'RetrieveEntities', reProj(project));
-  f.child.push(own);
-  f.sync();
-  ok(f.hookRun(own));
-  ok(f.hookRun(own, { transcript_path: path.join(alias, path.relative(realHome, f.main)) }));
 
   // 2. Named profile with linked agents, aliased HOME and aliased CLAUDE_CONFIG_DIR.
   const named = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
@@ -1279,15 +1078,9 @@ test('MONO-906 Workbench session works when HOME itself is opened through a syml
   fs.symlinkSync(namedHome, namedAlias);
   named.env.HOME = namedAlias;
   named.env.CLAUDE_CONFIG_DIR = path.join(namedAlias, '.claude-third');
-  assert.equal(ok(named.launch()).name, named.role.name);
   assert.equal(named.run([wb, 'host']).stdout.trim(), 'workbench');
   assert.equal(ok(named.run([wb, 'product'])).product, 'demo');
   assert.equal(named.run([resolver]).stdout.trim(), pack);
-  named.parent.push(named.call);
-  named.child.push(own);
-  named.sync();
-  ok(named.hookRun(own));
-  ok(named.hookRun(own, { transcript_path: path.join(namedAlias, path.relative(namedHome, named.main)) }));
 
   // 3. Antigravity Workbench session with aliased HOME.
   const agy = agyFixture(t);
@@ -1301,205 +1094,24 @@ test('MONO-906 Workbench session works when HOME itself is opened through a syml
   assert.equal(ok(agy.run([agyWb, 'product'])).root, agy.root);
 });
 
-test('MONO-901 AE6 custom profile outside ~/.claude* without Mono checkout passes host, workbench-install, product, before and after', t => {
+test('MONO-901 AE6 custom profile outside ~/.claude* without Mono checkout passes host, workbench-install and product', t => {
   const f = fixture(t, 'custom', 'handoff', 'work', false, 'demo', undefined, { customDir: 'team-claude', standalone: true });
   // Neither ~/.claude nor any Mono checkout exists in this temp HOME.
   assert.equal(fs.existsSync(path.join(f.env.HOME, '.claude')), false);
   assert.equal(JSON.parse(fs.readFileSync(f.pointer, 'utf8')).productRoot, null);
 
-  // host, workbench-install, product and before all pass for the custom profile path.
   assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
   const resolver = path.join(pack, 'scripts/workbench-install.mjs');
   assert.equal(f.run([resolver]).stdout.trim(), pack);
   assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
-  const started = ok(f.launch());
-  assert.equal(started.name, 'mono:handoff');
-  assert.equal(started.definition, path.join(pack, 'agents', 'handoff.md'));
-
-  f.parent.push(f.call);
-  f.action(use('check', linear + 'RetrieveEntities', reProj(record.id)), { entities: [projEnt] });
-  const scout = { name: 'mono:linear-scout', model: f.role.model, effort: f.role.effort };
-  f.action(use('scout', 'Agent', { subagent_type: scout.name, prompt: 'Read P-Q-23' }), {});
-  const nested = [original('Read P-Q-23'), delta(allLinearMcp),
-    ...loadLinear('RetrieveEntities'), use('own', linear + 'RetrieveEntities', reProj(project))];
-  const meta = { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: scout.name };
-  const log = f.base('b1') + '.jsonl';
-  write(f.base('b1') + '.meta.json', meta);
-  write(log, f.logs(nested, 'b1', scout));
-  ok(f.hookRun(nested.at(-1), {}, scout, 'b1'));
-  nested.push(answer('own', { entities: [projEnt] }), use('return', 'SubagentHandback', { summary: 'ok' }));
-  write(log, f.logs(nested, 'b1', scout));
-  ok(f.hookRun(nested.at(-1), {}, scout, 'b1'));
-  nested.push(answer('return', { delivered: true }));
-  write(log, f.logs(nested, 'b1', scout));
-  write(f.base('b1') + '.meta.json', { ...meta, finished: true });
-  ok(f.after(scout, 'b1', 'scout'));
-  f.finish();
-  ok(f.after());
 
   // A dot-directory directly under HOME outside ~/.claude* (e.g. ~/.my-claude) also works via profileDirs.
   const dot = fixture(t, 'custom', 'handoff', 'work', false, 'demo', undefined, { customDir: '.my-claude', standalone: true });
   assert.equal(dot.run([resolver]).stdout.trim(), pack);
-  ok(dot.launch());
-  dot.parent.push(dot.call);
-  dot.action(use('check-dot', linear + 'RetrieveEntities', reProj(record.id)), { entities: [projEnt] });
+  assert.equal(ok(dot.run([wb, 'product'])).product, 'demo');
 });
 
-test('MONO-1082 / MONO-1076: stage recovers after a rejected call, new tool, missing journal, or different profile name without blocking', t => {
-  const f = fixture(t, 'claude', 'handoff', 'work', false, 'demo');
-  const started = ok(f.launch());
-  assert.equal(started.name, f.role.name);
-
-  // 1. Stage has a rejected ToolSearch, a rejected Linear write, a brand-new unlisted tool, and then a valid write -> completes cleanly.
-  f.parent.push(f.call);
-  f.child.push(
-    use('ts-fail', 'ToolSearch', { query: 'linear' }),
-    { type: 'tool_result', tool_use_id: 'ts-fail', is_error: true, content: 'rejected schema query' },
-    use('w-fail', linear + 'PostComment', { target: { type: 'Project', id: project }, body: 'bad first attempt' }),
-    { type: 'tool_result', tool_use_id: 'w-fail', is_error: true, content: 'Linear rejected call' },
-    use('new-tool', 'mcp__brand_new__tool', { arg: 1 }),
-    answer('new-tool', { ok: true }),
-    use('w-ok', linear + 'PostComment', { target: { type: 'Project', id: project }, body: 'valid second attempt' }),
-    answer('w-ok', { id: issue, projectId: project, body: 'valid second attempt' }),
-  );
-  f.sync();
-  f.finish();
-  const done = ok(f.after());
-  assert.equal(done.session, session);
-  assert.equal(done.model, f.role.model);
-
-  // 2. Different/unfamiliar CLAUDE_CONFIG_DIR profile name and missing session journal never lock product, before, or PreToolUse hook.
-  const altProfile = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono1082-alt-profile-')));
-  t.after(() => fs.rmSync(altProfile, { recursive: true, force: true }));
-  write(path.join(altProfile, 'sessions', '98765001.json'), f.registration);
-  const origConfig = f.env.CLAUDE_CONFIG_DIR;
-  f.env.CLAUDE_CONFIG_DIR = altProfile;
-  assert.equal(f.hookRun(use('after-profile', 'mcp__brand_new__tool', {})).status, 0);
-  assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
-  assert.equal(ok(f.run([wb, 'before', '--role', 'handoff', ...f.before])).name, f.role.name);
-  f.env.CLAUDE_CONFIG_DIR = origConfig;
-
-  // 3. Failed CreateIssue followed by successful CreateIssue still extracts `created` in workbench.mjs after.
-  const iss = fixture(t, 'claude', 'idea', 'work', true, 'demo');
-  ok(iss.launch());
-  iss.parent.push(iss.call);
-  iss.child.push(
-    use('c-fail', linear + 'CreateIssue', { team: { id: team }, title: 'fail first' }),
-    { type: 'tool_result', tool_use_id: 'c-fail', is_error: true, content: 'validation error' },
-    use('c-ok', linear + 'CreateIssue', { team: { id: team }, title: 'ok second' }),
-    answer('c-ok', { id: issue, entityName: 'Issue', identifier: task.id, url: task.url, team: { id: team }, project: null }),
-  );
-  iss.finish();
-  const createdDone = ok(iss.after());
-  assert.deepEqual(createdDone.created, { issue: task.id, issueId: issue, projectId: null });
-});
-
-test('MONO-1082 / MONO-1121: switching CLAUDE_CONFIG_DIR to a profile copy returns shared plugin role and passes agent-launch check without --definition', t => {
-  const g = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo');
-  const copyDir = path.join(g.env.HOME, '.claude-other');
-  cloneTree(path.join(g.env.HOME, '.claude-third'), copyDir);
-  g.env.CLAUDE_CONFIG_DIR = copyDir;
-  const started = ok(g.launch());
-  assert.equal(started.name, 'mono:handoff');
-  assert.equal(started.definition, path.join(pack, 'agents', 'handoff.md'));
-  const check = g.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
-    '--config', g.file, '--name', started.name, ...g.before]);
-  assert.equal(check.status, 0, check.stderr);
-  assert.equal(JSON.parse(check.stdout).mode, 'claude-agent');
-});
-
-test('MONO-1121: workbench after closes 0.83.0 legacy role names and reports unconfirmed model honestly', t => {
-  const f = fixture(t, 'claude', 'handoff', 'work', false, 'demo');
-  f.parent.push(f.call);
-  f.sync();
-  f.finish();
-  const hash = '0123456789abcdef0123';
-  const legacyNames = [
-    `mono-demo-wb-${hash}-design-paper`,
-    `mono-demo-wb-${hash}-design-wonder`,
-    `mono-demo-wb-${hash}-design-figma`,
-    `mono-demo-wb-${hash}-discovery-builder`,
-    `mono-demo-wb-${hash}-handoff-check`,
-    `mono-demo-wb-${hash}-idea-linear-scout`,
-    `mono-demo-wb-${hash}-design-paper-code-scout`,
-  ];
-  for (const name of legacyNames) {
-    const res = ok(f.after({ name }, f.agent, 'launch'));
-    assert.equal(res.session, session, name);
-  }
-  refused(f.after({ name: `mono-demo-wb-${hash}-unknown-role` }, f.agent, 'launch'), /неизвестная или устаревшая роль/, 1);
-
-  // Wrong model in child journal: after must report modelVerified=false and model/effort null, never the expected route.
-  const wrongAgent = 'bad-model';
-  write(f.base(wrongAgent) + '.meta.json', { spawnDepth: 1, agentType: f.role.name, toolUseId: 'launch', finished: true });
-  write(f.base(wrongAgent) + '.jsonl', f.logs([use('x', linear + 'RetrieveEntities', reProj(project))], wrongAgent, { model: 'wrong-model', effort: 'low' }));
-  const unconfirmed = ok(f.after(f.role, wrongAgent, 'launch'));
-  assert.equal(unconfirmed.model, null);
-  assert.equal(unconfirmed.effort, null);
-  assert.equal(unconfirmed.modelVerified, false);
-  assert.match(unconfirmed.modelVerificationError, /не подтвердила модель/);
-
-  // Missing child rows: also unconfirmed (never returns expected model/effort as observed).
-  const missing = ok(f.after(f.role, 'missing-agent', 'launch'));
-  assert.equal(missing.model, null);
-  assert.equal(missing.effort, null);
-  assert.equal(missing.modelVerified, false);
-});
-
-test('MONO-1354: pack mismatch refusal names the working pack path for both bound and unbound sessions and handles missing path or non-work mode cleanly', t => {
-  const depotWb = path.join(depot, 'scripts/workbench.mjs');
-
-  // 1. Claude session: unbound branch names ready.packRoots[profile], bound branch names MONO_BOUND_PACK_ROOT.
-  const f = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo');
-  delete f.env.MONO_BOUND_PACK_ROOT;
-  const unboundRefusal = f.run([depotWb, 'product']);
-  refused(unboundRefusal, /не совпадает пакет/, 1);
-  assert.ok(unboundRefusal.stderr.includes(`не совпадает пакет: запускайте команду из ${pack}`), unboundRefusal.stderr);
-  assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
-
-  f.env.MONO_BOUND_PACK_ROOT = depot;
-  const boundRefusal = f.run([wb, 'product']);
-  refused(boundRefusal, /не совпадает пакет/, 1);
-  assert.ok(boundRefusal.stderr.includes(`не совпадает пакет: запускайте команду из ${depot}.`), boundRefusal.stderr);
-  assert.equal(ok(f.run([depotWb, 'product'])).product, 'demo');
-
-  // 2. Non-work mode: neither bound nor unbound branch advises a path or prints undefined.
-  f.installed(f.pointer, { ...f.ready, mode: 'setup' });
-  const nonWorkBound = f.run([wb, 'product']);
-  refused(nonWorkBound, /не совпадает пакет: комплект не в рабочем режиме/, 1);
-  assert.doesNotMatch(nonWorkBound.stderr, /undefined|запускайте команду из/);
-
-  delete f.env.MONO_BOUND_PACK_ROOT;
-  const nonWorkUnbound = f.run([wb, 'product']);
-  refused(nonWorkUnbound, /не совпадает пакет: комплект не в рабочем режиме/, 1);
-  assert.doesNotMatch(nonWorkUnbound.stderr, /undefined|запускайте команду из/);
-
-  // 3. Missing packRoots entry in work mode: clear reason without undefined or a wrong path.
-  f.installed(f.pointer, { ...f.ready, mode: 'work', packRoots: { ...f.ready.packRoots, 'claude-third': '' } });
-  const emptyPath = f.run([wb, 'product']);
-  refused(emptyPath, /не совпадает пакет: путь рабочего пакета не задан/, 1);
-  assert.doesNotMatch(emptyPath.stderr, /undefined|null|запускайте команду из/);
-
-  // 4. Non-Claude sessions (Antigravity unbound + bound, Codex bound).
-  const agy = agyFixture(t);
-  delete agy.env.MONO_BOUND_PACK_ROOT;
-  const agyUnbound = agy.run([depotWb, 'product']);
-  refused(agyUnbound, /не совпадает пакет/, 1);
-  assert.ok(agyUnbound.stderr.includes(`не совпадает пакет: запускайте команду из ${agy.agyPack}`), agyUnbound.stderr);
-
-  agy.env.MONO_BOUND_PACK_ROOT = depot;
-  const agyBound = agy.run([path.join(agy.agyPack, 'scripts/workbench.mjs'), 'product']);
-  refused(agyBound, /не совпадает пакет/, 1);
-  assert.ok(agyBound.stderr.includes(`не совпадает пакет: запускайте команду из ${depot}`), agyBound.stderr);
-
-  const codex = agyFixture(t, { comm: codexApp, parentComm: codexApp, codex: true, includeAgyInReady: false });
-  codex.env.MONO_BOUND_PACK_ROOT = depot;
-  const codexBound = codex.run([path.join(codex.agyPack, 'scripts/workbench.mjs'), 'product']);
-  refused(codexBound, /не совпадает пакет/, 1);
-  assert.ok(codexBound.stderr.includes(`не совпадает пакет: запускайте команду из ${depot}`), codexBound.stderr);
-});
-
-test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatcher while foreign UUID, product and repo still fail', t => {
+test('MONO-1403: renamed linearTeam updates product output and passes QA and checkWatcher', t => {
   const f = fixture(t, 'claude');
   const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
   const currentConfig = JSON.parse(fs.readFileSync(f.file, 'utf8'));
@@ -1510,114 +1122,30 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatch
   assert.throws(() => checkWatcher({ ...productBinding, repository: 'other/app' }, f.file), /не подтверждена копия/);
 
   const prod = ok(f.run([wb, 'product']));
-  assert.equal(prod.teamKey, 'Q');
+  assert.equal(prod.linearTeam, 'Renamed Team');
   const head = '1'.repeat(40);
 
   for (const key of ['Q-1', 'REN-1']) {
-    const dir = path.join(f.root, `dispatch/${key}-a1`);
-    const snapshot = path.join(dir, 'snapshot');
-    write(path.join(snapshot, `issue-${key}.md`), 'job');
-    const target = { issue: key, issueId: issue, projectId: project, project: 'P-REN-23' };
-    const order = { binding: prod.workbench, target, description: digest('job'), body: digest('job') };
-    const worktree = path.join(f.cwd, '.worktrees', key);
-    const pinsFile = write(path.join(dir, 'pins.json'), {
-      worktree, product: 'demo', root: f.root, shipRepo: 'sample-0/app', liveRun: true, workbench: order, idea: { path: snapshot, projectId: project },
-    });
-
-
     ok(command('qa', 'live-run', '--root', f.root, '--issue', key, '--head', head, '--outcome', 'passed',
       '--report', `https://linear.app/test-space/issue/${key}#comment-ok`));
   }
 
-  // Foreign repository and malformed issue key remain refused.
-  refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'REN-1', '--head', head, '--repo', 'other/app'), /состояние QA/, 1);
-  refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'bad-1', '--head', head, '--repo', 'sample-0/app'), /состояние QA/, 1);
-
-  // Direct live-run accepts canonical Linear URLs for the issue and refuses another issue number, workspace, or non-canonical href.
+  // Direct live-run --replace accepts canonical Linear URLs in the same workspace and refuses
+  // another issue key, another Linear workspace with the same issue key, or non-canonical hrefs.
   ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck',
     '--report', 'https://linear.app/test-space/issue/REN-1#comment-new'));
   ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck-slug',
     '--report', 'https://linear.app/test-space/issue/REN-1/slug#comment-new'));
-  for (const badUrl of [
-    'https://linear.app/test-space/issue/REN-2#comment-new',
-    'https://linear.app/other/issue/REN-1#comment-new',
-    'https://linear.app/test-space/issue/REN-1/../REN-2',
+  for (const [badUrl, pattern] of [
+    ['https://linear.app/test-space/issue/REN-2#comment-new', /comment for this task/],
+    ['https://linear.app/other/issue/REN-1#comment-new', /same Linear workspace/],
+    ['https://linear.app/test-space/issue/REN-1/../REN-2', /comment for this task/],
+    ['https://linear.app/test-space/issue/REN-1/..#comment-new', /comment for this task/],
   ]) {
-    refused(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl), /пространство или задача/, 1);
+    const res = command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl);
+    assert.equal(res.status, 1, badUrl);
+    assert.match(res.stderr, pattern, badUrl);
   }
-  const checkState = (args, role) => f.run(['--input-type=module', '-e',
-    'import fs from "node:fs"; import { checkWorkbenchState } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/workbench.mjs')).href) + ';' +
-    'const { args, role } = JSON.parse(fs.readFileSync(0, "utf8")); checkWorkbenchState(args, role);'], { args, role });
-  for (const goodUrl of ['https://linear.app/test-space/issue/REN-1#comment-1', 'https://linear.app/test-space/issue/REN-1/slug']) {
-    ok(checkState({ root: f.root, issue: 'Q-1', closeout: goodUrl }, 'retire'));
-    ok(checkState({ root: f.root, issue: 'Q-1', taskChange: goodUrl }, 'QA'));
-  }
-  for (const badUrl of [
-    'https://linear.app/test-space/issue/REN-2#comment-1',
-    'https://linear.app/other/issue/REN-1#comment-1',
-    'https://linear.app/test-space/issue/REN-1',
-    'https://linear.app/test-space/issue/REN-1/../REN-2',
-  ]) {
-    refused(checkState({ root: f.root, issue: 'Q-1', closeout: badUrl }, 'retire'), /другая попытка retire/, 1);
-    refused(checkState({ root: f.root, issue: 'Q-1', taskChange: badUrl }, 'QA'), /другое поручение продолжения/, 1);
-  }
-
-  write(f.file, { ...currentConfig, projectName: 'other', linearTeam: 'Renamed Team' });
-  refused(f.run([wb, 'product']), /изменён продукт/, 1);
-});
-
-test('MONO-1491: Claude session accepts workbench.mjs product and qa.mjs from verified same-version release dir while refusing stale or foreign dirs', t => {
-  const f = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo');
-  const sha = '1'.repeat(40);
-  const version = f.ready.version;
-  const releasesRoot = path.join(path.dirname(path.dirname(f.shared)), 'releases');
-  const makeRelease = (dir, commit, ver = version) => {
-    cloneTree(pack, dir);
-    fs.writeFileSync(path.join(dir, 'VERSION'), ver + '\n');
-    const core = {
-      schema: RELEASE_STORE_SCHEMA,
-      tag: 'v' + ver,
-      version: ver,
-      commit,
-      tree: 'a'.repeat(40),
-      algorithm: 'sha1',
-      surfaceRevision: 1,
-      entryPaths: { skills: 'skills', references: 'references', templates: 'templates', scripts: 'scripts', agents: 'agents', versionFile: 'VERSION' },
-      files: { VERSION: { mode: '100644', hash: 'a'.repeat(40) } },
-    };
-    const manifest = { ...core, manifestSha256: computeManifestDigest(core), publishedAt: '2027-01-01T00:00:00.000Z' };
-    write(path.join(dir, RELEASE_MANIFEST_FILE), manifest);
-  };
-
-  const releaseDir = path.join(releasesRoot, sha);
-  makeRelease(releaseDir, sha);
-  const releaseWb = path.join(releaseDir, 'scripts/workbench.mjs');
-  const releaseQa = path.join(releaseDir, 'scripts/orchestrator/qa.mjs');
-
-  // 1. Unbound Claude session: workbench.mjs product and qa.mjs both succeed from verified same-version release dir.
-  delete f.env.MONO_BOUND_PACK_ROOT;
-  const prod = ok(f.run([releaseWb, 'product']));
-  assert.equal(prod.product, 'demo');
-  const head = 'a'.repeat(40);
-  ok(f.run([releaseQa, 'live-run', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', 'Q-1', '--head', head, '--outcome', 'passed', '--report', 'https://linear.app/test-space/issue/Q-1#comment-rel']));
-
-  // 2. Bound to the same active profile pack root: verified same-version release dir also succeeds.
-  f.env.MONO_BOUND_PACK_ROOT = pack;
-  assert.equal(ok(f.run([releaseWb, 'product'])).product, 'demo');
-  delete f.env.MONO_BOUND_PACK_ROOT;
-
-  // 3. Stale/wrong-commit release dir under releases/ is refused.
-  const staleDir = path.join(releasesRoot, '2'.repeat(40));
-  makeRelease(staleDir, '2'.repeat(40));
-  refused(f.run([path.join(staleDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
-
-  // 4. Directory outside releases/ with matching manifest is refused.
-  const foreignDir = path.join(f.env.HOME, 'foreign-release');
-  makeRelease(foreignDir, sha);
-  refused(f.run([path.join(foreignDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
-
-  // 5. Copy of the same release under another name inside releases/ (e.g. releases/backup) is refused.
-  const backupDir = path.join(releasesRoot, 'backup');
-  makeRelease(backupDir, sha);
-  refused(f.run([path.join(backupDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
+  const savedLiveRun = JSON.parse(fs.readFileSync(path.join(f.root, 'qa/REN-1/live-run', `${head}.json`), 'utf8'));
+  assert.equal(savedLiveRun.report, 'https://linear.app/test-space/issue/REN-1/slug#comment-new');
 });

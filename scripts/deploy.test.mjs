@@ -14,6 +14,8 @@ import { packDefaults } from './settings.mjs';
 import { evaluateShip, readShipSnapshot } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { releaseVerificationFile } from './pack-release.mjs';
+import { computeManifestDigest } from './pack-releases.mjs';
+import { ensureQaWorkspace, workspaceRecordFile } from './qa-workspace.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -5358,4 +5360,716 @@ test('MONO-1517: deploy merge refusal names failed, pending, or missing required
     });
     assert.equal(f.read().merged, false);
   }
+});
+
+test('MONO-1534: deploy.mjs merge cleans merged task QA stands (including legacy) and vanished-checkout stands, preserves sibling task and evidence, and never cleans before confirmed merge', t => {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const scratch = fs.realpathSync(f.root);
+  const home = path.join(scratch, 'test-home');
+  const repo = path.join(scratch, 'qa-source-repo');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (cwd, ...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=F', '-c', 'user.email=f@e.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git(repo, 'init', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'base\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-m', 'base');
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'head\n');
+  git(repo, 'add', '.'); git(repo, 'commit', '-m', 'head');
+  const headSha = git(repo, 'rev-parse', 'HEAD');
+
+  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
+  const cliEnv = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const qaCopy = (issue, cwd) => {
+    const res = spawnSync(process.execPath, [qaScript, 'copy', '--root', scratch, '--issue', issue, '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env: cliEnv, cwd });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout);
+  };
+
+  // 1. Aborted QA stand for merged task MONO-423 in shared checkout + evidence file.
+  const mergedStand = qaCopy('MONO-423', repo);
+  const evidenceVideo = path.join(scratch, 'qa', 'MONO-423', headSha, 'main.mp4');
+  fs.writeFileSync(evidenceVideo, 'video-bytes');
+
+  // 2. Legacy stand for MONO-423 without checkout field (must still be cleaned by issue key).
+  const legacyId = '22222222-2222-4222-8222-222222222222';
+  const legacyWs = ensureQaWorkspace({ root: scratch, issue: 'MONO-423', head: H, scope: 'task', launchId: legacyId });
+  const legacyRec = workspaceRecordFile(scratch, 'MONO-423', H, legacyId);
+
+  // 3. Sibling task MONO-999 stand in surviving checkout (Case 6: must stay untouched).
+  const siblingStand = qaCopy('MONO-999', repo);
+
+  // 4. Aborted/cancelled task MONO-777 stand whose tester worktree disappears (Case 10/14).
+  const vanishedWt = path.join(scratch, 'vanished-wt');
+  git(repo, 'worktree', 'add', '--detach', vanishedWt, headSha);
+  const vanishedStand = qaCopy('MONO-777', fs.realpathSync(vanishedWt));
+  git(repo, 'worktree', 'remove', '--force', vanishedWt);
+
+  const reqFile = path.join(scratch, 'merge-req.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root: scratch, worktree: scratch }));
+
+  // Before confirmed merge (red CI), nothing is deleted.
+  f.mutate(s => { s.checks[0].conclusion = 'FAILURE'; });
+  const refused = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], { encoding: 'utf8', env: cliEnv });
+  assert.equal(refused.status, 1);
+  assert.equal(fs.existsSync(mergedStand.workspace), true);
+  assert.equal(fs.existsSync(legacyWs), true);
+  assert.equal(fs.existsSync(siblingStand.workspace), true);
+  assert.equal(fs.existsSync(vanishedStand.workspace), true);
+
+  // Confirmed merge removes MONO-423 stands (current + legacy) and vanished-checkout MONO-777, keeping MONO-999 and evidence.
+  f.mutate(s => { s.checks[0].conclusion = 'SUCCESS'; });
+  const merged = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], { encoding: 'utf8', env: cliEnv });
+  assert.equal(merged.status, 0, merged.stderr);
+  assert.equal(JSON.parse(merged.stdout).state, 'merged');
+  assert.equal(fs.existsSync(mergedStand.workspace), false, 'merged task stand must be removed');
+  assert.equal(fs.existsSync(legacyWs), false, 'legacy stand of merged task must be removed');
+  assert.equal(fs.existsSync(legacyRec), false);
+  assert.equal(fs.existsSync(mergedStand.evidence), true, 'evidence must survive');
+  assert.equal(fs.existsSync(evidenceVideo), true, 'video evidence must survive');
+  assert.equal(fs.existsSync(vanishedStand.workspace), false, 'vanished-checkout stand must be swept on merge');
+  assert.equal(fs.existsSync(siblingStand.workspace), true, 'sibling task stand must remain untouched');
+  assert.equal(fs.existsSync(workspaceRecordFile(scratch, 'MONO-999', headSha, siblingStand.launchId)), true);
+});
+
+test('MONO-1534: deploy.mjs merge keeps unknown-busy stand and retries on next merge, and succeeds unchanged when cleanup fails', t => {
+  const setupRepo = dir => {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    const git = (...args) => {
+      const r = spawnSync('git', ['-c', 'user.name=F', '-c', 'user.email=f@e.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    git('init', '-b', 'main');
+    fs.writeFileSync(path.join(repo, 'a.txt'), '1\n'); git('add', '.'); git('commit', '-m', '1');
+    const baseSha = git('rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(repo, 'a.txt'), '2\n'); git('add', '.'); git('commit', '-m', '2');
+    const headSha = git('rev-parse', 'HEAD');
+    return { repo, baseSha, headSha };
+  };
+  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
+  const readCleanup = root => {
+    const file = path.join(root, 'cleanup.jsonl');
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
+  };
+
+  // Baseline merge output (no cleanup failure).
+  const fBase = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const baseRoot = fs.realpathSync(fBase.root);
+  const baseHome = path.join(baseRoot, 'home');
+  fs.mkdirSync(baseHome, { recursive: true });
+  const baseReq = path.join(baseRoot, 'req.json');
+  fs.writeFileSync(baseReq, JSON.stringify({ ...fBase.request, root: baseRoot, worktree: baseRoot }));
+  const baseRes = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', baseReq], {
+    encoding: 'utf8', env: { ...process.env, HOME: baseHome, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' },
+  });
+  assert.equal(baseRes.status, 0, baseRes.stderr);
+  const normalizeMergeOut = out => {
+    assert.equal(typeof out.closedAt, 'number');
+    const { closedAt: _ts, ...rest } = out;
+    return rest;
+  };
+  const baseOut = normalizeMergeOut(JSON.parse(baseRes.stdout));
+
+  // Case 11: unknown busy keeps stand; next merge retries; foreign folder at former path stays untouched.
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root = fs.realpathSync(f.root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const { repo, baseSha, headSha } = setupRepo(root);
+  const standRes = spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: repo });
+  assert.equal(standRes.status, 0, standRes.stderr);
+  const stand = JSON.parse(standRes.stdout);
+  const reqFile = path.join(root, 'req.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: root }));
+
+  // First merge with failing ps (unknown busy state) -> merge succeeds with exact baseOut, stand kept, logged.
+  const badBin = path.join(root, 'bad-bin');
+  fs.mkdirSync(badBin, { recursive: true });
+  fs.writeFileSync(path.join(badBin, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const merge1 = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], {
+    encoding: 'utf8', env: { ...env, PATH: `${badBin}${path.delimiter}${env.PATH}` },
+  });
+  assert.equal(merge1.status, 0, merge1.stderr);
+  assert.deepEqual(normalizeMergeOut(JSON.parse(merge1.stdout)), baseOut);
+  assert.equal(fs.existsSync(stand.workspace), true);
+  assert.ok(readCleanup(root).some(r => r.action === 'keep' && /process list unavailable/.test(r.reason)));
+
+  // Next merge with normal busy snapshot removes the stand.
+  const merge2 = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], { encoding: 'utf8', env });
+  assert.equal(merge2.status, 0, merge2.stderr);
+  assert.equal(JSON.parse(merge2.stdout).state, 'merged');
+  assert.equal(fs.existsSync(stand.workspace), false);
+
+  // Foreign folder placed at former stand path stays untouched on repeat merge.
+  fs.mkdirSync(stand.workspace, { recursive: true });
+  fs.writeFileSync(path.join(stand.workspace, 'keep.txt'), 'foreign');
+  const merge3 = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], { encoding: 'utf8', env });
+  assert.equal(merge3.status, 0, merge3.stderr);
+  assert.equal(fs.readFileSync(path.join(stand.workspace, 'keep.txt'), 'utf8'), 'foreign');
+
+  // Case 12: fresh merge where stand removal fails (unwritable container + unreadable qa/<KEY>) -> exit 0, identical response to baseOut, error in cleanup.jsonl.
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const fFail = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+    const failRoot = fs.realpathSync(fFail.root);
+    const failHome = path.join(failRoot, 'home');
+    fs.mkdirSync(failHome, { recursive: true });
+    const failEnv = { ...process.env, HOME: failHome, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+    const failRepo = setupRepo(failRoot);
+    const failStandRes = spawnSync(process.execPath, [qaScript, 'copy', '--root', failRoot, '--issue', 'MONO-423', '--head', failRepo.headSha, '--base', failRepo.baseSha, '--source', failRepo.repo], { encoding: 'utf8', env: failEnv, cwd: failRepo.repo });
+    assert.equal(failStandRes.status, 0, failStandRes.stderr);
+    const failStand = JSON.parse(failStandRes.stdout);
+    const failReq = path.join(failRoot, 'req.json');
+    fs.writeFileSync(failReq, JSON.stringify({ ...fFail.request, root: failRoot, worktree: failRoot }));
+    const lockedSub = path.join(failStand.workspace, 'locked');
+    fs.mkdirSync(lockedSub, { recursive: true });
+    fs.writeFileSync(path.join(lockedSub, 'file.txt'), 'locked');
+    const container = path.dirname(failStand.workspace);
+    const qaIssueDir = path.join(failRoot, 'qa', 'MONO-423');
+    const restorePerms = () => {
+      try { fs.chmodSync(qaIssueDir, 0o700); } catch {}
+      try { fs.chmodSync(container, 0o700); } catch {}
+      try { fs.chmodSync(failStand.workspace, 0o700); } catch {}
+      try { fs.chmodSync(lockedSub, 0o700); } catch {}
+    };
+    t.after(restorePerms);
+    fs.chmodSync(lockedSub, 0o500);
+    fs.chmodSync(failStand.workspace, 0o500);
+    fs.chmodSync(container, 0o500);
+    const mergeFailClean = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', failReq], { encoding: 'utf8', env: failEnv });
+    assert.equal(mergeFailClean.status, 0, mergeFailClean.stderr);
+    assert.deepEqual(normalizeMergeOut(JSON.parse(mergeFailClean.stdout)), baseOut);
+    assert.equal(fFail.read().merged, true);
+    assert.ok(readCleanup(failRoot).some(r => r.action === 'keep' && /(?:remove failed|error):/.test(r.reason)));
+    restorePerms();
+
+    // Unreadable qa/<KEY> directory during sweep also logs error and leaves merge unaffected.
+    const beforeCount = readCleanup(failRoot).length;
+    fs.chmodSync(qaIssueDir, 0o000);
+    const mergeUnreadableQa = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', failReq], { encoding: 'utf8', env: failEnv });
+    assert.equal(mergeUnreadableQa.status, 0, mergeUnreadableQa.stderr);
+    assert.equal(JSON.parse(mergeUnreadableQa.stdout).state, 'merged');
+    assert.ok(readCleanup(failRoot).slice(beforeCount).some(r => r.action === 'keep' && /^error:/.test(r.reason)));
+    restorePerms();
+  }
+});
+
+test('MONO-1534: deploy.mjs merge re-checks busy per stand right before removal', t => {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root = fs.realpathSync(f.root);
+  const home = path.join(root, 'home');
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=F', '-c', 'user.email=f@e.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git('init', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1\n'); git('add', '.'); git('commit', '-m', '1');
+  const baseSha = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '2\n'); git('add', '.'); git('commit', '-m', '2');
+  const headSha = git('rev-parse', 'HEAD');
+
+  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const idA = '11111111-1111-4111-8111-111111111111';
+  const idB = '99999999-9999-4999-8999-999999999999';
+  const standA = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--launch-id', idA, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
+  const standB = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--launch-id', idB, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
+
+  // Wrapper around real ps: on the 1st ps invocation (checking standA), capture real ps output FIRST,
+  // then start a live process inside standB so standB becomes busy mid-sweep before standB is removed.
+  const realPs = spawnSync('which', ['ps'], { encoding: 'utf8' }).stdout.trim();
+  const wrapBin = path.join(root, 'wrap-bin');
+  fs.mkdirSync(wrapBin, { recursive: true });
+  const marker = path.join(root, 'ps-once');
+  const pidFile = path.join(root, 'holder.pid');
+  const readyFile = path.join(root, 'holder.ready');
+  t.after(() => {
+    try {
+      const pid = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL');
+    } catch {}
+  });
+  const holderScript = path.join(root, 'holder.cjs');
+  fs.writeFileSync(holderScript, `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(readyFile)}, 'ok');
+setInterval(() => {}, 1000);
+`);
+  const launchScript = path.join(root, 'launch-holder.cjs');
+  fs.writeFileSync(launchScript, `const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const child = spawn(process.execPath, [${JSON.stringify(holderScript)}], {
+  cwd: ${JSON.stringify(standB.copy)}, detached: true, stdio: 'ignore',
+});
+child.unref();
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+const deadline = Date.now() + 5000;
+while (!fs.existsSync(${JSON.stringify(readyFile)}) && Date.now() < deadline) {}
+`);
+  fs.writeFileSync(path.join(wrapBin, 'ps'), `#!/bin/sh
+if [ "$1" = "-ww" ] && [ ! -f ${JSON.stringify(marker)} ]; then
+  : > ${JSON.stringify(marker)}
+  tmp=${JSON.stringify(path.join(root, 'ps.out'))}
+  ${JSON.stringify(realPs)} "$@" > "$tmp"
+  status=$?
+  ${JSON.stringify(process.execPath)} ${JSON.stringify(launchScript)}
+  cat "$tmp"
+  rm -f "$tmp"
+  exit $status
+fi
+exec ${JSON.stringify(realPs)} "$@"
+`, { mode: 0o755 });
+
+  const reqFile = path.join(root, 'req.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: root }));
+  const res = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], {
+    encoding: 'utf8', env: { ...env, PATH: `${wrapBin}${path.delimiter}${env.PATH}` },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).state, 'merged');
+  assert.equal(fs.existsSync(standA.workspace), false, 'idle first stand must be removed');
+  assert.equal(fs.existsSync(standB.workspace), true, 'stand occupied mid-sweep must be kept');
+
+  const log = fs.readFileSync(path.join(root, 'cleanup.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  assert.ok(log.some(r => r.issue === 'MONO-423' && r.launchId === idB && r.action === 'keep'), 'busy standB keep must be logged');
+
+  // Stop holder and verify next merge removes standB.
+  const pid = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+  try { process.kill(pid, 'SIGKILL'); } catch {}
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    try { process.kill(pid, 0); } catch { break; }
+  }
+  const res2 = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], { encoding: 'utf8', env });
+  assert.equal(res2.status, 0, res2.stderr);
+  assert.equal(fs.existsSync(standB.workspace), false, 'standB must be removed once process exits');
+});
+
+test('MONO-1534: deploy.mjs merge logs unreadable workspace record of another task to cleanup.jsonl without changing merge result', t => {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root = fs.realpathSync(f.root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+
+  const corruptId = '33333333-3333-4333-8333-333333333333';
+  const corruptRec = workspaceRecordFile(root, 'OTHER-9', H, corruptId);
+  fs.mkdirSync(path.dirname(corruptRec), { recursive: true });
+  fs.writeFileSync(corruptRec, '{broken-json');
+
+  const reqFile = path.join(root, 'req.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: root }));
+  const res = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], { encoding: 'utf8', env });
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.state, 'merged');
+  assert.equal(out.closed, true);
+
+  const logFile = path.join(root, 'cleanup.jsonl');
+  assert.equal(fs.existsSync(logFile), true, 'cleanup.jsonl must be written for unreadable record of another task');
+  const log = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  assert.ok(log.some(r => r.issue === 'OTHER-9' && r.launchId === corruptId && r.action === 'keep' && /unreadable workspace record/i.test(r.reason)));
+});
+
+test('MONO-1534: deploy.mjs merge re-reads record and re-checks cleanup reason right before removal so a stand resumed mid-sweep survives', t => {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root = fs.realpathSync(f.root);
+  const home = path.join(root, 'home');
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (cwd, ...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=F', '-c', 'user.email=f@e.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git(repo, 'init', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1\n'); git(repo, 'add', '.'); git(repo, 'commit', '-m', '1');
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '2\n'); git(repo, 'add', '.'); git(repo, 'commit', '-m', '2');
+  const headSha = git(repo, 'rev-parse', 'HEAD');
+
+  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+
+  // standA belongs to merged task MONO-423 (processed first because 'MONO-423' < 'OTHER-7').
+  const standA = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
+
+  // standB belongs to OTHER-7 whose old checkout vanished before the sweep started.
+  const wtOld = path.join(root, 'wt-old'), wtNew = path.join(root, 'wt-new');
+  git(repo, 'worktree', 'add', '--detach', wtOld, headSha);
+  git(repo, 'worktree', 'add', '--detach', wtNew, headSha);
+  const realWtOld = fs.realpathSync(wtOld), realWtNew = fs.realpathSync(wtNew);
+  const standB = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'OTHER-7', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: realWtOld }).stdout);
+  git(repo, 'worktree', 'remove', '--force', wtOld);
+
+  // While standA is checked during sweep (1st `ps -ww`), OTHER-7 resumes from wtNew via real `qa.mjs copy`
+  // (updating its record checkout to wtNew and exiting before standB is reached, so standB is idle).
+  const realPs = spawnSync('which', ['ps'], { encoding: 'utf8' }).stdout.trim();
+  const wrapBin = path.join(root, 'wrap-resume-bin');
+  fs.mkdirSync(wrapBin, { recursive: true });
+  const marker = path.join(root, 'resumed-once');
+  const resumeScript = path.join(root, 'resume-other.cjs');
+  fs.writeFileSync(resumeScript, `const { spawnSync } = require('node:child_process');
+const res = spawnSync(process.execPath, [
+  ${JSON.stringify(qaScript)}, 'copy',
+  '--root', ${JSON.stringify(root)},
+  '--issue', 'OTHER-7',
+  '--head', ${JSON.stringify(headSha)},
+  '--base', ${JSON.stringify(baseSha)},
+  '--launch-id', ${JSON.stringify(standB.launchId)},
+  '--name', 'resumed',
+  '--version', ${JSON.stringify(baseSha)},
+  '--source', ${JSON.stringify(repo)},
+], { cwd: ${JSON.stringify(realWtNew)}, env: { ...process.env, HOME: ${JSON.stringify(home)}, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' }, encoding: 'utf8' });
+if (res.status !== 0) { process.stderr.write(res.stderr); process.exit(res.status ?? 1); }
+`);
+  fs.writeFileSync(path.join(wrapBin, 'ps'), `#!/bin/sh
+if [ "$1" = "-ww" ] && [ ! -f ${JSON.stringify(marker)} ]; then
+  : > ${JSON.stringify(marker)}
+  ${JSON.stringify(process.execPath)} ${JSON.stringify(resumeScript)} || exit 1
+fi
+exec ${JSON.stringify(realPs)} "$@"
+`, { mode: 0o755 });
+
+  const reqFile = path.join(root, 'req.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: root }));
+  const res = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], {
+    encoding: 'utf8', env: { ...env, PATH: `${wrapBin}${path.delimiter}${env.PATH}` },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).state, 'merged');
+  assert.equal(fs.existsSync(standA.workspace), false, 'merged task standA must be removed');
+  assert.equal(fs.existsSync(standB.workspace), true, 'resumed standB must survive mid-sweep');
+  assert.equal(fs.existsSync(path.join(standB.workspace, 'resumed')), true, 'new copy inside resumed standB must survive');
+  const recB = JSON.parse(fs.readFileSync(workspaceRecordFile(root, 'OTHER-7', headSha, standB.launchId), 'utf8'));
+  assert.equal(recB.checkout, realWtNew);
+});
+
+function writeFakeCurrentRelease(home, { version, commit }) {
+  const releasesRoot = path.join(home, '.mono', 'releases');
+  const packRoot = path.join(releasesRoot, commit);
+  fs.mkdirSync(packRoot, { recursive: true });
+  fs.writeFileSync(path.join(packRoot, 'VERSION'), `${version}\n`);
+  const manifestCore = {
+    schema: 1,
+    tag: `v${version}`,
+    version,
+    commit,
+    tree: '1'.repeat(40),
+    algorithm: 'sha1',
+    surfaceRevision: 1,
+    entryPaths: { skills: 'skills', references: 'references', templates: 'templates', scripts: 'scripts', agents: 'agents', versionFile: 'VERSION' },
+    files: {},
+  };
+  const manifest = { ...manifestCore, manifestSha256: computeManifestDigest(manifestCore), publishedAt: new Date(T).toISOString() };
+  fs.writeFileSync(path.join(packRoot, 'release-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  const realPackRoot = fs.realpathSync(packRoot);
+  fs.writeFileSync(path.join(releasesRoot, 'current.json'), JSON.stringify({
+    schema: 1,
+    sequence: 1,
+    tag: `v${version}`,
+    version,
+    commit,
+    tree: manifest.tree,
+    surfaceRevision: 1,
+    packRoot: realPackRoot,
+    manifestFile: 'release-manifest.json',
+    manifestSha256: manifest.manifestSha256,
+    updatedAt: new Date(T).toISOString(),
+    previous: null,
+  }, null, 2) + '\n');
+  return { releasesRoot, packRoot: realPackRoot };
+}
+
+function makeNewInstallerFixture(t, { version = '0.115.0', tagSha = M } = {}) {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const tempHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1538-home-')));
+  t.after(() => fs.rmSync(tempHome, { recursive: true, force: true }));
+  const productRoot = fs.realpathSync(f.root);
+  const monoRoot = path.join(tempHome, '.mono', 'orchestrator', 'mono');
+  const monoConfig = path.join(productRoot, '.agents', 'mono.config.json');
+  fs.mkdirSync(path.dirname(monoConfig), { recursive: true });
+  for (const dir of ['landing/install', 'workbench', 'hooks']) {
+    fs.mkdirSync(path.join(monoRoot, dir), { recursive: true });
+  }
+  // Standard Claude profile so workbenchLocation succeeds and checkReady actually reads ready.json.
+  const claudeDir = path.join(tempHome, '.claude');
+  fs.mkdirSync(path.join(claudeDir, 'plugins', 'marketplaces', 'mono-marketplace'), { recursive: true });
+  fs.mkdirSync(path.join(claudeDir, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(claudeDir, 'settings.json'), '{}\n');
+  fs.writeFileSync(path.join(claudeDir, 'plugins', 'known_marketplaces.json'), '{}\n');
+  fs.writeFileSync(path.join(claudeDir, 'plugins', 'installed_plugins.json'), '{"version":2,"plugins":{}}\n');
+  const stalePackRoot = path.join(claudeDir, 'plugins', 'cache', 'mono-marketplace', 'mono', '0.114.0');
+  fs.mkdirSync(stalePackRoot, { recursive: true });
+  // Simulate a Mono release run started by 0.114.0 (projectName 'Mono Agent Workflow' -> workbenchRequired: true).
+  atomicJson(monoConfig, { ...readJson(f.config), projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
+  f.request.root = monoRoot;
+  f.request.config = monoConfig;
+  f.request.worktree = productRoot;
+  f.mutate(s => {
+    s.files = [{ filename: 'VERSION', patch: `+${version}` }];
+    s.tags = { [`v${version}`]: tagSha };
+  });
+  // Write a stale 0.114.0 ready.json to prove the new installer path never touches or requires fresh ready.json.
+  const readyFile = path.join(monoRoot, 'workbench', 'ready.json');
+  const staleReady = JSON.stringify({
+    version: '0.114.0',
+    mode: 'work',
+    productRoot,
+    packRoot: stalePackRoot,
+    packRoots: { claude: stalePackRoot },
+  }, null, 2) + '\n';
+  fs.writeFileSync(readyFile, staleReady);
+  const savedRun = () => JSON.parse(fs.readFileSync(path.join(monoRoot, 'landing/deploy', `${f.request.head}.json`), 'utf8'));
+  const runOutcomeCli = packResult => {
+    const reqFile = path.join(f.root, `outcome-req-${Math.random().toString(16).slice(2)}.json`);
+    fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, target: 0, packResult }));
+    const res = spawnSync(process.execPath, [path.resolve('scripts/deploy.mjs'), 'outcome', '--request', reqFile], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: tempHome, PATH: f.root + path.delimiter + process.env.PATH, MONO_DEPLOY_FIXTURE: f.file },
+    });
+    return { ...res, json: res.stdout.trim() ? JSON.parse(res.stdout) : null };
+  };
+  return { f, tempHome, monoRoot, readyFile, staleReady, savedRun, runOutcomeCli };
+}
+
+test('MONO-1538: new installer installed closes Mono release (even with workbenchRequired and stale ready.json)', async t => {
+  const { f, tempHome, readyFile, staleReady, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
+  await f.call('merge', { packRelease: true });
+  assert.equal(savedRun().workbenchRequired, true);
+  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
+  const places = [
+    { kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true },
+    { kind: 'codex', place: path.join(tempHome, '.codex'), expected: '0.115.0', actual: '0.115.0', verified: true },
+  ];
+  const res = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: M, places });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.json.state, 'closed');
+  assert.equal(res.json.outcome, 'выкатили и проверили');
+  assert.equal(res.json.projectUpdateAllowed, true);
+  assert.equal(res.json.targets[0].proof, M);
+  assert.ok(savedRun().closedAt);
+  assert.equal(fs.readFileSync(readyFile, 'utf8'), staleReady, 'stale 0.114.0 ready.json must remain untouched');
+});
+
+test('MONO-1538: mismatched place keeps release open and names that place in reason', async t => {
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
+  await f.call('merge', { packRelease: true });
+  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
+  const badPlace = path.join(tempHome, '.codex');
+  const res = runOutcomeCli({
+    outcome: 'installed',
+    version: '0.115.0',
+    commit: M,
+    places: [
+      { kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true },
+      { kind: 'codex', place: badPlace, expected: '0.115.0', actual: '0.114.0', verified: false },
+    ],
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.json.state, 'stopped');
+  assert.equal(res.json.outcome, null);
+  assert.equal(res.json.open, true);
+  assert.match(res.json.reason, new RegExp(badPlace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(res.json.reason, /0\.114\.0/);
+  assert.equal(savedRun().closedAt, undefined);
+
+  // Empty places and unverified place also keep the release open.
+  const emptyRes = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: M, places: [] });
+  assert.equal(emptyRes.status, 0, emptyRes.stderr);
+  assert.equal(emptyRes.json.state, 'stopped');
+  assert.equal(emptyRes.json.open, true);
+  assert.equal(savedRun().closedAt, undefined);
+
+  const unverifiedRes = runOutcomeCli({
+    outcome: 'installed',
+    version: '0.115.0',
+    commit: M,
+    places: [{ kind: 'codex', place: badPlace, expected: '0.115.0', actual: '0.115.0', verified: false }],
+  });
+  assert.equal(unverifiedRes.status, 0, unverifiedRes.stderr);
+  assert.equal(unverifiedRes.json.state, 'stopped');
+  assert.match(unverifiedRes.json.reason, new RegExp(badPlace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(savedRun().closedAt, undefined);
+
+  // Place with verified=true for an older version still fails when version disagrees.
+  const wrongVersionPlace = runOutcomeCli({
+    outcome: 'installed',
+    version: '0.115.0',
+    commit: M,
+    places: [{ kind: 'codex', place: badPlace, expected: '0.114.0', actual: '0.114.0', verified: true }],
+  });
+  assert.equal(wrongVersionPlace.status, 0, wrongVersionPlace.stderr);
+  assert.equal(wrongVersionPlace.json.state, 'stopped');
+  assert.match(wrongVersionPlace.json.reason, new RegExp(badPlace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(savedRun().closedAt, undefined);
+});
+
+test('MONO-1538: current.json mismatch, missing current.json, tag commit mismatch, or non-containing tag keep release open', async t => {
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
+  await f.call('merge', { packRelease: true });
+  const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
+
+  // 1. Missing current.json
+  const missing = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: M, places });
+  assert.equal(missing.status, 0, missing.stderr);
+  assert.equal(missing.json.state, 'stopped');
+  assert.equal(missing.json.open, true);
+  assert.match(missing.json.reason, /current\.json/);
+  assert.equal(savedRun().closedAt, undefined);
+
+  // 2. Machine current.json points to another version/commit (0.114.0 / OLD)
+  writeFakeCurrentRelease(tempHome, { version: '0.114.0', commit: OLD });
+  const mismatch = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: M, places });
+  assert.equal(mismatch.status, 0, mismatch.stderr);
+  assert.equal(mismatch.json.state, 'stopped');
+  assert.equal(mismatch.json.open, true);
+  assert.match(mismatch.json.reason, /0\.114\.0/);
+  assert.equal(savedRun().closedAt, undefined);
+
+  // 3. Installer commit does not match tag commit (tag is M, installer reports F)
+  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: F });
+  const wrongCommit = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: F, places });
+  assert.equal(wrongCommit.status, 0, wrongCommit.stderr);
+  assert.equal(wrongCommit.json.state, 'stopped');
+  assert.equal(wrongCommit.json.open, true);
+  assert.match(wrongCommit.json.reason, /тега v0\.115\.0/);
+  assert.equal(savedRun().closedAt, undefined);
+
+  // 4. Tag commit does not contain this merge (tag points to OLD)
+  f.mutate(s => { s.tags = { 'v0.115.0': OLD }; });
+  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: OLD });
+  const oldTag = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: OLD, places });
+  assert.notEqual(oldTag.status, 0);
+  assert.match(oldTag.stderr, /contain this merge/);
+  assert.equal(savedRun().closedAt, undefined);
+});
+
+test('MONO-1538: new installer rolled-back closes as rollback and stopped stays open with reason', async t => {
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
+  await f.call('merge', { packRelease: true });
+  const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.114.0', actual: '0.114.0', verified: true }];
+
+  // Stopped keeps run open with reason
+  const stoppedRes = runOutcomeCli({
+    outcome: 'stopped',
+    version: '0.115.0',
+    commit: M,
+    places,
+    reason: 'не удалось обновить ~/.codex',
+  });
+  assert.equal(stoppedRes.status, 0, stoppedRes.stderr);
+  assert.equal(stoppedRes.json.state, 'stopped');
+  assert.equal(stoppedRes.json.outcome, null);
+  assert.equal(stoppedRes.json.open, true);
+  assert.equal(stoppedRes.json.reason, 'не удалось обновить ~/.codex');
+  assert.equal(savedRun().closedAt, undefined);
+
+  // Rolled-back closes as откат
+  const rbRes = runOutcomeCli({
+    outcome: 'rolled-back',
+    version: '0.114.0',
+    commit: OLD,
+    places,
+    reason: 'вернули 0.114.0 после сбоя',
+  });
+  assert.equal(rbRes.status, 0, rbRes.stderr);
+  assert.equal(rbRes.json.state, 'closed');
+  assert.equal(rbRes.json.outcome, 'откатили');
+  assert.equal(rbRes.json.projectUpdateAllowed, false);
+  assert.ok(savedRun().closedAt);
+});
+
+test('MONO-1538: old installer response without commit reads ready.json on standard Mono layout', async t => {
+  const { f, tempHome, readyFile, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
+  await f.call('merge', { packRelease: true });
+  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
+  const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
+
+  // 1. Standard layout passes workbenchLocation and reaches checkReady on stale ready.json (fails publication check, not folder layout).
+  const staleRes = runOutcomeCli({ outcome: 'installed', places });
+  assert.equal(staleRes.status, 0, staleRes.stderr);
+  assert.equal(staleRes.json.state, 'stopped');
+  assert.equal(staleRes.json.open, true);
+  assert.match(staleRes.json.reason, /публикац/i);
+  assert.doesNotMatch(staleRes.json.reason, /нужны постоянная папка|нет ни одного профиля/);
+  assert.equal(savedRun().closedAt, undefined);
+
+  // 2. Without ready.json, checkReady explicitly reports Workbench not installed.
+  fs.unlinkSync(readyFile);
+  const noReadyRes = runOutcomeCli({ outcome: 'installed', places });
+  assert.equal(noReadyRes.status, 0, noReadyRes.stderr);
+  assert.equal(noReadyRes.json.state, 'stopped');
+  assert.equal(noReadyRes.json.open, true);
+  assert.match(noReadyRes.json.reason, /Workbench не установлен|не установлен/i);
+  assert.equal(savedRun().closedAt, undefined);
+});
+
+test('MONO-1538 review: present empty operationId/workbench fields never bypass Workbench verification', async t => {
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
+  await f.call('merge', { packRelease: true });
+  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
+  const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
+
+  for (const extra of [{ operationId: null }, { operationId: '' }, { workbench: null }, { workbench: false }]) {
+    const res = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: M, places, ...extra });
+    assert.equal(res.status, 0, `${JSON.stringify(extra)}: ${res.stderr}`);
+    assert.equal(res.json.state, 'stopped', `${JSON.stringify(extra)} must not bypass Workbench`);
+    assert.equal(res.json.outcome, null);
+    assert.equal(res.json.open, true);
+    assert.match(res.json.reason, /публикац|Workbench/i);
+    assert.doesNotMatch(res.json.reason, /нужны постоянная папка|нет ни одного профиля/);
+    assert.equal(savedRun().closedAt, undefined);
+  }
+});
+
+test('MONO-1538 review: installed without version or with version: null stays open with reason', async t => {
+  const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
+  await f.call('merge', { packRelease: true });
+  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
+  const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
+
+  for (const [label, payload] of [
+    ['new installer version: null', { outcome: 'installed', version: null, commit: M, places }],
+    ['new installer missing version', { outcome: 'installed', commit: M, places }],
+  ]) {
+    const res = runOutcomeCli(payload);
+    assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+    assert.equal(res.json.state, 'stopped', `${label} must stay open`);
+    assert.equal(res.json.outcome, null);
+    assert.equal(res.json.open, true);
+    assert.match(res.json.reason, /верси/i);
+    assert.equal(savedRun().closedAt, undefined);
+  }
+
+  // Non-mono old installer with explicit version: null must also stop instead of falling back to places[0].expected.
+  const fNonMono = fixture(t, [{ kind: 'pack' }]);
+  fNonMono.mutate(s => { s.files = [{ filename: 'VERSION', patch: '+0.2.0' }]; s.tags = { 'v0.2.0': M }; });
+  await fNonMono.call('merge', { packRelease: true });
+  const reqFile = path.join(fNonMono.root, 'outcome-null-ver.json');
+  fs.writeFileSync(reqFile, JSON.stringify({
+    ...fNonMono.request,
+    target: 0,
+    packResult: { outcome: 'installed', version: null, places: [{ place: 'p', verified: true, expected: '0.2.0', actual: '0.2.0' }] },
+  }));
+  const nonMonoRes = spawnSync(process.execPath, [path.resolve('scripts/deploy.mjs'), 'outcome', '--request', reqFile], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: fNonMono.root + path.delimiter + process.env.PATH, MONO_DEPLOY_FIXTURE: fNonMono.file },
+  });
+  assert.equal(nonMonoRes.status, 0, nonMonoRes.stderr);
+  const nonMonoJson = JSON.parse(nonMonoRes.stdout);
+  assert.equal(nonMonoJson.state, 'stopped');
+  assert.equal(nonMonoJson.open, true);
+  assert.match(nonMonoJson.reason, /верси/i);
+  assert.equal(fNonMono.savedRun().closedAt, undefined);
 });

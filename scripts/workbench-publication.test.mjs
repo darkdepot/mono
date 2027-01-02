@@ -23,7 +23,6 @@ import {
 import { diagnostic } from './workbench-host.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
 import { NOT_INSTALLED, antigravityPackDir } from './workbench-profiles.mjs';
-import { timeline } from './workbench-log.mjs';
 import { pathToFileURL } from 'node:url';
 import { RELEASED_COMPACTION_HOOK_SOURCE } from './test-fixtures/released-compaction-hook.mjs';
 import { installPack } from './pack-install.mjs';

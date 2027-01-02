@@ -45,45 +45,10 @@ async function runChild(pack) {
 
   process.on('message', async req => {
     try {
-      if (req.kind === 'guard') {
-        const res = await capture(async () => {
-          const { name, payload, pointer, missing } = req;
-          try {
-            if (missing && !fs.lstatSync(pointer, { throwIfNoEntry: false }))
-              throw new Error('Workbench, ' + name + ': ' + missing);
-            const home = fs.realpathSync(os.homedir());
-            const dir = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.resolve(home, '.claude'));
-            if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory())
-              throw new Error('Workbench, ' + name + ': профиль не подготовлен. Повторите установку Mono и откройте новый чат.');
-            const config = fs.realpathSync(dir);
-            const { packRoots, profileDirs } = JSON.parse(fs.readFileSync(pointer, 'utf8'));
-            const customMatches = profileDirs && typeof profileDirs === 'object' && !Array.isArray(profileDirs)
-              ? Object.entries(profileDirs).filter(([, saved]) => saved === config).map(([key]) => key) : [];
-            const base = path.basename(config);
-            const isStandard = /^\.claude(?:-[^/\0\r\n]+)?$/u.test(base) && config === path.resolve(home, base);
-            const custom = customMatches.length === 1 && !isStandard ? customMatches[0] : null;
-            const standard = customMatches.length === 0 && isStandard ? base.slice(1) : null;
-            const profile = custom || standard;
-            const packRoot = profile && profile !== 'antigravity' && Object.hasOwn(packRoots ?? {}, profile) ? packRoots[profile] : null;
-            if (!packRoot)
-              throw new Error('Workbench, ' + name + ': профиль не подготовлен. Повторите установку Mono и откройте новый чат.');
-            if (packRoot !== pack) return -1;
-            const { guard } = await loadWb();
-            await guard(name, payload, pointer);
-            return 0;
-          } catch (error) {
-            console.error(error.message?.startsWith('Workbench, ') ? error.message
-              : `Workbench, ${name}: защита недоступна. Восстановите установку и откройте новый чат.`);
-            return 2;
-          }
-        });
-        process.send(res.status === -1 ? { fallback: true } : res);
-        return;
-      }
       if (req.kind === 'wb') {
         const res = await capture(async () => {
           const { runWorkbenchCli } = await loadWb();
-          await runWorkbenchCli(req.args, req.stdinText);
+          runWorkbenchCli(req.args);
         });
         process.send(res);
         return;

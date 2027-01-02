@@ -541,16 +541,6 @@ keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in 
 
 Work installations serialize only via `pack-install.lock` (no global product `dispatch.lock`/`launch.lock`, no installer `halt` on `control.json` — explicit owner `halt` stays untouched — no holder polling, no direct-launch ban, no mass watcher stop/restart, no abandoned `mono-bench-*` cleanup, and no first-install QA task-directory locking). Run `pack-install.mjs --background` (or `pack-update.mjs enqueue`) for the background `launchd` publisher: if a newer update arrives while a live operation is running, it stays queued (`waiting`) without bootout and installs automatically once the running operation finishes; if an install is interrupted mid-switch, `launchd` restart or the next `pack-install.mjs` / `pack-update.mjs` run finishes recovery or rollback cleanly, restoring the previous verified copies and pointer. Codex always stays outside the Workbench transaction and its rollback, and is updated in the same run whether or not ChatGPT/Codex is open (`«Codex отложен»` only without the release store or if installing its entrypoint fails). `scripts/deploy.mjs` reads the operation record by `operationId` (`waiting` while open pre-`readyAt`, closed/ready `installed` -> «выкатили и проверили», closed `rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`) without waiting on open chats. Check outcome with `--operation-status <id>`.
 
-From each new Workbench chat run the [session checks](workbench.md) with the
-profile-specific verified pack path returned by `scripts/workbench-install.mjs`. Keep
-the chat's own profile. For Research, Discovery and Handoff, after reading
-the project and before creating the first Issue, load both schemas together
-with `ToolSearch({"query":"select:mcp__linear__RetrieveEntities,mcp__linear__CreateIssue"})`.
-Immediately read the new Issue by the returned UUID and compare its key.
-Even if the report is empty or the guard refused `SubagentHandback`, run
-`after` with the `agentId` returned by Agent to diagnose the refusal. Do not
-repeat the assignment or action for diagnosis.
-
 After an interruption repeat the full command for the same tag. A rollback
 resumes first using the recorded rollback intent and publication number `N+1`
 (restoring all places and fresh-session checks before switching `ready.json` last;
@@ -584,9 +574,7 @@ installed profile, reading only one preassigned project per product:
 
 - Pass the exact project key and expected UUID to Handoff and its scout; keep
   one chat open while checking another, then return to the first.
-- Confirm the loaded version changed, the actual child and nested model and
-  effort match before acting and at completion, and that a neighboring project,
-  an old role, and a foreign helper are rejected.
+- Confirm the loaded version changed.
 - Never issue live writes during the check.
 - Shared plugin roles (`mono:idea`, `mono:research`, `mono:discovery`,
   `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:qa`) and plugin

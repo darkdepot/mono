@@ -6,12 +6,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { agentRoute, checkOwnerQaSession, launchView, prepareAgentLaunch } from './agent-launch.mjs';
+import { agentRoute, launchView } from './agent-launch.mjs';
 import { activeProfile, profilesFile, withProfile } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
-import { currentRoute, selectWorkbenchRole } from './workbench-roles.mjs';
-import { inspect } from './workbench.mjs';
+import { selectWorkbenchRole } from './workbench-roles.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const defaults = packDefaults().models.roles;
@@ -111,16 +110,6 @@ test('editing one field keeps the others until the engine changes', t => {
   assert.deepEqual(qa('--engine', 'claude'), { effort: 'high', engine: 'claude' });
 });
 
-test('an open owner QA pass answers to its own record after a switch', t => {
-  const f = workspace(t);
-  const file = f.product('one'), session = { file, family: 'claude', model: claude(5), effort: 'low' };
-  f.profile({ qa: { engine: 'codex', model: 'gpt-fixture' } });
-  const launch = { family: 'claude', model: claude(5), effort: 'low' };
-  checkOwnerQaSession({ ...session, launch });
-  assert.throws(() => checkOwnerQaSession({ ...session, effort: 'high', launch }), /исходный запуск записан/);
-  assert.throws(() => checkOwnerQaSession(session), /семья сессии не совпадает/);
-});
-
 test('a value the command itself would call damaged is never written', t => {
   const f = workspace(t);
   f.profile({ qa: { effort: 'low' } });
@@ -163,16 +152,16 @@ test('one unsuitable or malformed role leaves the other roles running', t => {
   assert.equal(agentRoute({ role: 'stage-handoff', host, file }).model, defaults['stage-handoff'].claude.model);
 });
 
-test('a switch reaches the next check in two products and leaves their files alone', t => {
+test('a switch reaches the next route in two products and leaves their files alone', t => {
   const f = workspace(t);
   const files = [f.product('one'), f.product('two', { 'stage-idea': { model: claude(1), effort: 'low' } })];
   const bytes = files.map(file => fs.readFileSync(file, 'utf8'));
-  const check = file => JSON.parse(ok(f.node('agent-launch.mjs', 'check', '--role', 'stage-idea', '--host', 'codex', '--config', file)));
-  const before = files.map(check);
+  const route = file => JSON.parse(ok(f.node('agent-launch.mjs', 'route', '--role', 'stage-idea', '--host', 'codex', '--config', file)));
+  const before = files.map(route);
   ok(f.cli('set', '--role', 'stage-idea,scout', '--model', 'gpt-fixture'));
-  for (const file of files) assert.equal(check(file).model, 'gpt-fixture');
+  for (const file of files) assert.equal(route(file).model, 'gpt-fixture');
   ok(f.cli('back'));
-  assert.deepEqual(files.map(check), before);
+  assert.deepEqual(files.map(route), before);
   assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), bytes);
 });
 
@@ -239,7 +228,7 @@ test('a broken or unknown file prints one line, launches go on, and no command o
   const broken = '{"active":"astra","profiles":{"astra":{"roles":{"qa":"BROKEN"}}}}';
   for (const text of ['{"active":', '{"version":9}', '{"active":"astra","profiles":{}}', broken]) {
     f.write(f.file, text);
-    const run = f.node('agent-launch.mjs', 'check', '--role', 'second-voice', '--host', host, '--config', file);
+    const run = f.node('agent-launch.mjs', 'route', '--role', 'second-voice', '--host', host, '--config', file);
     assert.equal(JSON.parse(ok(run)).model, defaults['second-voice'].gpt.model);
     assert.equal(run.stderr.trim().split('\n').length, 1);
     assert.match(run.stderr, /Личный профиль моделей: .*обычные настройки/);
@@ -282,22 +271,14 @@ test('settings-show marks the personal profile, and the product check does not s
   assert.equal(settingsView({ file }).roles.qa[host].model.source, 'pack');
 });
 
-test('Workbench before and after take the current model without a reinstall', t => {
+test('Workbench role selection takes the current model without a reinstall', t => {
   const f = workspace(t);
   const productRoot = path.dirname(path.dirname(f.product('one')));
   const recorded = { name: 'mono:idea', role: 'stage-idea', model: defaults['stage-idea'].claude.model, effort: 'high', helpers: [] };
   const bundle = { productRoot, roles: { idea: recorded, qa: { ...recorded, name: 'mono:qa', role: 'qa' } } };
-  const agents = path.join(f.dir, 'agents');
-  f.write(path.join(agents, 'agent-a1.jsonl'), JSON.stringify({ type: 'assistant', agentId: 'a1', sessionId: 's1', effort: 'low',
-    message: { model: claude(4), content: [] } }) + '\n');
-  const after = launch => inspect({ bundle, agents, session: 's1', cwd: f.dir }, 'a1', 'mono:idea', null, null, launch);
-  assert.equal(after().modelVerified, false);
   f.profile({ 'stage-idea': { model: claude(4), effort: 'low' }, qa: { model: 'gpt-latest' } });
   const { role } = selectWorkbenchRole(bundle, 'idea');
   assert.deepEqual([role.model, role.effort], [claude(4), 'low']);
-  const seen = after();
-  assert.equal(seen.model, claude(4), seen.modelVerificationError);
-  assert.equal(after({ model: recorded.model, effort: 'high' }).modelVerified, false, 'a QA pass keeps its own model');
   assert.throws(() => selectWorkbenchRole(bundle, 'qa'), /qa.*native Claude/);
 });
 
@@ -491,11 +472,9 @@ test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses c
     }],
   ]) {
     const file = setup();
-    for (const [role, name, effort] of [['qa', 'mono:qa', 'max'], ['stage-design', 'mono:design', 'low']]) {
+    for (const [role] of [['qa'], ['stage-design']]) {
       const view = await launchView({ role, host: 'claude-code', file, workbench: false });
       assert.equal(view.problem, null, `${label} ${role}: ${view.problem}`);
-      const launch = await prepareAgentLaunch({ role, host: 'claude-code', delegated: true, file, name });
-      assert.deepEqual([launch.mode, launch.model, launch.effort], ['claude-cli', fullModel, effort], `${label} ${role}`);
     }
     const showOut = ok(f.cli('show', '--config', file));
     assert.match(showOut, new RegExp(`^- Тестировщик \\(модель\\): ${fullModel} в Claude, глубина max,`, 'm'), `${label}:\n${showOut}`);
@@ -509,26 +488,19 @@ test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses c
     assert.match(wbShow, new RegExp(`^- Тестировщик \\(модель\\): ${fullModel} в Claude, глубина max,`, 'm'), label);
   }
 
-  // Working cases pass in both launchView and prepareAgentLaunch:
+  // Working cases pass in launchView:
   // 1) frontmatter default (no model override), 2) short Claude names, 3) GPT, 4) Gemini.
   fs.rmSync(f.file, { force: true });
   const frontmatterFile = qaProduct('qa-default', { qa: { engine: 'claude', model: defaults.qa.claude.model } });
   assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: frontmatterFile, workbench: false })).problem, null);
-  const frontmatterLaunch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: frontmatterFile, name: 'mono:qa' });
-  assert.deepEqual([frontmatterLaunch.mode, frontmatterLaunch.agentParams], ['claude-agent', {}]);
 
   for (const shortName of ['opus', 'sonnet', 'haiku', 'fable']) {
     const shortFile = qaProduct(`qa-${shortName}`, { qa: { engine: 'claude', model: shortName } });
     assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: shortFile, workbench: false })).problem, null, shortName);
-    const shortLaunch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: shortFile, name: 'mono:qa' });
-    const expectedParams = shortName === defaults.qa.claude.model ? {} : { model: shortName };
-    assert.deepEqual([shortLaunch.mode, shortLaunch.agentParams], ['claude-agent', expectedParams], shortName);
   }
 
-  for (const [engine, expectedMode] of [['codex', 'codex-cli'], ['antigravity', 'agy-cli']]) {
+  for (const engine of ['codex', 'antigravity']) {
     const otherFile = qaProduct(`qa-${engine}`, { qa: { engine } });
     assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: otherFile, workbench: false })).problem, null, engine);
-    const otherLaunch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: otherFile, name: 'mono:qa' });
-    assert.equal(otherLaunch.mode, expectedMode, engine);
   }
 });
