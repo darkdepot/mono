@@ -10,20 +10,6 @@ pub fn opt_or<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
     match move a { .Some(v) => .Some(move v), .None => move b }
 }
 
-pub fn json_list_opt(val: Option<std.json.Value>) -> Option<Vec<std.json.Value>> {
-    let .Some(v) = val else { return .None }
-    if !v.is_array() { return .None }
-    let out: Vec<std.json.Value> = []
-    for i in 0u64..v.len() {
-        if mono_settings.list_at(v, i) is .Some(it) { out.push(move it) }
-    }
-    .Some(move out)
-}
-
-pub fn json_list_vec(val: Option<std.json.Value>) -> Vec<std.json.Value> {
-    json_list_opt(val) ?? []
-}
-
 pub fn vec_str_to_json(items: Vec<str>) -> std.json.Value {
     let out: Vec<std.json.Value> = []
     for s in items { out.push(mono_settings.jstr(s)) }
@@ -79,33 +65,14 @@ pub fn parse_iso_ms(ts: str) -> Option<i64> {
     }
 }
 
-pub fn flatten_one(val: std.json.Value) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    match val {
-        std.json.Value.List { items } => {
-            for i in 0u64..items.len() {
-                match items[i] {
-                    std.json.Value.List { items: inner } => {
-                        for j in 0u64..inner.len() { out.push(inner[j].clone()) }
-                    },
-                    _ => out.push(items[i].clone()),
-                }
-            }
-        },
-        _ => (),
-    }
-    out
-}
-
 pub fn urgent_remark(body: str) -> bool {
     let re = mono_kit.compile_re("(?i)\\bP[01]\\b|badges/p[01]\\.svg") catch { mono_kit.CmdError { .. } => return false }
     regex.is_match(re, body)
 }
 
-pub fn is_ship_reply(login: Option<str>, body: Option<str>, viewer: Option<str>) -> bool {
+pub fn is_ship_reply(login: Option<str>, body: str, viewer: Option<str>) -> bool {
     let .Some(v) = viewer else { return false }
-    if v.is_empty() || login != .Some(v.clone()) { return false }
-    match body { .Some(b) => b.contains(SHIP_MARKER), .None => false }
+    !v.is_empty() && login == .Some(v.clone()) && body.contains(SHIP_MARKER)
 }
 
 pub fn extract_issue_keys(text: str) -> Vec<str> {
@@ -133,19 +100,19 @@ pub fn extract_issue_key(text: str) -> Option<str> {
     if keys.is_empty() { .None } else { .Some(keys[0u64].clone()) }
 }
 
-pub fn read_pr_issue_comments_snap(repo: str, number: u64, deadline_ns: Option<u64>) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
-    flatten_one(run_gh_snapshot(["api", "--paginate", "--slurp", "repos/$repo/issues/$number/comments"], deadline_ns)?)
+pub fn read_pr_issue_comments_snap(repo: str, number: u64, deadline_ns: Option<u64>) -> Vec<IssueComment> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
+    decode_issue_comments(run_gh_snapshot(["api", "--paginate", "--slurp", "repos/$repo/issues/$number/comments"], deadline_ns)?)?
 }
 
 pub struct PrPublications {
-    pub issue_comments: Vec<std.json.Value>,
-    pub review_comments: Vec<std.json.Value>,
-    pub pr: std.json.Value,
+    pub issue_comments: Vec<IssueComment>,
+    pub review_comments: Vec<IssueComment>,
+    pub pr: RestPr,
 }
 
 pub fn read_pr_publications(repo: str, number: u64) -> PrPublications needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ShipErr } {
-    let issue_comments = flatten_one(run_gh_json(["api", "--paginate", "--slurp", "repos/$repo/issues/$number/comments"])?)
-    let review_comments = flatten_one(run_gh_json(["api", "--paginate", "--slurp", "repos/$repo/pulls/$number/comments"])?)
-    let pr = run_gh_json(["api", "repos/$repo/pulls/$number"])?
+    let issue_comments = decode_issue_comments(run_gh_json(["api", "--paginate", "--slurp", "repos/$repo/issues/$number/comments"])?, "issue comments")?
+    let review_comments = decode_issue_comments(run_gh_json(["api", "--paginate", "--slurp", "repos/$repo/pulls/$number/comments"])?, "PR review comments")?
+    let pr = decode_rest_pr(run_gh_json(["api", "repos/$repo/pulls/$number"])?)?
     PrPublications { issue_comments, review_comments, pr }
 }

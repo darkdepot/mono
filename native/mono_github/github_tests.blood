@@ -11,6 +11,19 @@ priv fn default_policy() -> ShipPolicy {
     ShipPolicy { recognized_bots: ["Greptile Review", "Devin Review"] }
 }
 
+priv fn green_check_run(name: str, head: str, app_id: Option<i64> = .Some(15368i64), app_slug: Option<str> = .Some("github-actions")) -> PrCheck {
+    PrCheck {
+        typename: "CheckRun",
+        name: name.clone(),
+        status: .Some("COMPLETED"),
+        conclusion: .Some("SUCCESS"),
+        completed_at: .Some("2026-12-23T10:00:00Z"),
+        head: .Some(head.clone()),
+        app_id,
+        app_slug: app_slug.clone(),
+    }
+}
+
 priv fn base_snapshot(head: str) -> ShipSnapshot {
     ShipSnapshot {
         head: head.clone(),
@@ -18,8 +31,8 @@ priv fn base_snapshot(head: str) -> ShipSnapshot {
         title: "Test PR",
         state: "OPEN",
         is_draft: false,
-        merge_state_status: "CLEAN",
-        mergeable: "MERGEABLE",
+        merge_state_status: .Some("CLEAN"),
+        mergeable: .Some("MERGEABLE"),
         base_ref_name: "main",
         base_ref_oid: "0000000000000000000000000000000000000000",
         viewer: "owner",
@@ -27,9 +40,7 @@ priv fn base_snapshot(head: str) -> ShipSnapshot {
         rules_reason: .None,
         required_checks: ["validate"],
         required_check_specs: [],
-        checks: [
-            must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"completedAt\":\"2026-12-23T10:00:00Z\",\"head\":\"$head\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}"),
-        ],
+        checks: [green_check_run("validate", head)],
         threads: [],
         reviews: [],
         bot_comments: [],
@@ -56,25 +67,47 @@ test "encode_uri_component and parse_iso_ms handle branch names and RFC3339 time
 test "latest_checks_for_head prefers unfinished run, then latest startedAt, then databaseId" {
     let h = sha_a()
     let old_h = sha_b()
-    let checks: Vec<std.json.Value> = [
-        must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-23T10:01:00Z\",\"completedAt\":\"2026-12-23T10:02:00Z\",\"databaseId\":11,\"head\":\"$h\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}"),
-        must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"IN_PROGRESS\",\"conclusion\":null,\"startedAt\":\"2026-12-23T10:00:00Z\",\"completedAt\":null,\"databaseId\":10,\"head\":\"$h\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}"),
-        must_json("{\"__typename\":\"CheckRun\",\"name\":\"old-head\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"head\":\"$old_h\"}"),
+    let checks: Vec<PrCheck> = [
+        decode_check(must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-23T10:01:00Z\",\"completedAt\":\"2026-12-23T10:02:00Z\",\"databaseId\":11,\"checkSuite\":{\"commit\":{\"oid\":\"$h\"},\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}"), h)?,
+        decode_check(must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"IN_PROGRESS\",\"conclusion\":null,\"startedAt\":\"2026-12-23T10:00:00Z\",\"completedAt\":null,\"databaseId\":10,\"checkSuite\":{\"commit\":{\"oid\":\"$h\"},\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}"), h)?,
+        decode_check(must_json("{\"__typename\":\"CheckRun\",\"name\":\"old-head\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"checkSuite\":{\"commit\":{\"oid\":\"$old_h\"}}}"), h)?,
     ]
     let latest = latest_checks_for_head(checks, h)
     assert latest.len() == 1u64
-    assert mono_kit.json_str(latest[0u64], "status") == .Some("IN_PROGRESS")
+    assert latest[0u64].status == .Some("IN_PROGRESS")
 
-    // Earlier start / late finish loses to later start / fast finish
-    let c1 = must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"startedAt\":\"2026-12-23T10:00:00Z\",\"completedAt\":\"2026-12-23T10:10:00Z\",\"databaseId\":20,\"head\":\"$h\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}")
-    let c2 = must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-23T10:02:00Z\",\"completedAt\":\"2026-12-23T10:03:00Z\",\"databaseId\":21,\"head\":\"$h\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}")
-    assert mono_kit.json_str(latest_checks_for_head([c2.clone(), c1.clone()], h)[0u64], "conclusion") == .Some("SUCCESS")
+    let c1 = decode_check(must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"startedAt\":\"2026-12-23T10:00:00Z\",\"completedAt\":\"2026-12-23T10:10:00Z\",\"databaseId\":20,\"checkSuite\":{\"commit\":{\"oid\":\"$h\"},\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}"), h)?
+    let c2 = decode_check(must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-23T10:02:00Z\",\"completedAt\":\"2026-12-23T10:03:00Z\",\"databaseId\":21,\"checkSuite\":{\"commit\":{\"oid\":\"$h\"},\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}"), h)?
+    assert latest_checks_for_head([c2.clone(), c1.clone()], h)[0u64].conclusion == .Some("SUCCESS")
 
-    // Tie on startedAt breaks by higher databaseId regardless of order
-    let t1 = must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-23T10:00:00Z\",\"completedAt\":\"2026-12-23T10:02:00Z\",\"databaseId\":500,\"head\":\"$h\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}")
-    let t2 = must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"startedAt\":\"2026-12-23T10:00:00Z\",\"completedAt\":\"2026-12-23T10:02:00Z\",\"databaseId\":501,\"head\":\"$h\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}")
-    assert mono_kit.json_i64(latest_checks_for_head([t2.clone(), t1.clone()], h)[0u64], "databaseId") == .Some(501i64)
-    assert mono_kit.json_i64(latest_checks_for_head([t1, t2], h)[0u64], "databaseId") == .Some(501i64)
+    let t1 = decode_check(must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-23T10:00:00Z\",\"completedAt\":\"2026-12-23T10:02:00Z\",\"databaseId\":500,\"checkSuite\":{\"commit\":{\"oid\":\"$h\"},\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}"), h)?
+    let t2 = decode_check(must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"startedAt\":\"2026-12-23T10:00:00Z\",\"completedAt\":\"2026-12-23T10:02:00Z\",\"databaseId\":501,\"checkSuite\":{\"commit\":{\"oid\":\"$h\"},\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}"), h)?
+    assert latest_checks_for_head([t2.clone(), t1.clone()], h)[0u64].database_id == .Some(501i64)
+    assert latest_checks_for_head([t1, t2], h)[0u64].database_id == .Some(501i64)
+}
+
+test "strict boundary decoders reject malformed types and null elements while allowing valid nulls" {
+    let h = sha_a()
+    // 1. Numeric CheckRun.name and StatusContext.creator.login must fail
+    assert (try decode_check(must_json("{\"__typename\":\"CheckRun\",\"name\":101,\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"checkSuite\":{\"commit\":{\"oid\":\"$h\"}}}"), h)).is_err()
+    assert (try decode_check(must_json("{\"__typename\":\"StatusContext\",\"context\":\"ci\",\"state\":\"SUCCESS\",\"creator\":{\"__typename\":\"Bot\",\"login\":101}}"), h)).is_err()
+    assert (try decode_check(must_json("{\"__typename\":\"StatusContext\",\"context\":\"ci\",\"state\":\"SUCCESS\",\"creator\":null}"), h)).is_ok()
+
+    // 3. [[null]] in reviews/comments and non-string comment body must fail
+    assert (try decode_reviews(must_json("[[null]]"))).is_err()
+    assert (try decode_issue_comments(must_json("[[null]]"))).is_err()
+    assert (try decode_issue_comments(must_json("[[{\"id\":1,\"body\":13,\"user\":{\"login\":\"greptile-apps[bot]\",\"type\":\"Bot\"}}]]"))).is_err()
+    assert (try decode_issue_comments(must_json("[[{\"id\":1,\"body\":null,\"user\":null}]]"))).is_ok()
+
+    // 4. Null thread comment fails; author: null remains allowed
+    assert (try decode_thread_comment(std.json.Value.Null)).is_err()
+    let ghost = decode_thread_comment(must_json("{\"id\":\"C1\",\"body\":\"hello\",\"author\":null,\"pullRequestReview\":null}"))?
+    assert ghost.author == .None
+
+    // 5. GET /pulls/12 = null fails; body: null allowed
+    assert (try decode_rest_pr(std.json.Value.Null)).is_err()
+    let pr_null_body = decode_rest_pr(must_json("{\"state\":\"open\",\"draft\":true,\"body\":null,\"head\":{\"sha\":\"$h\",\"ref\":\"b\"}}"))?
+    assert pr_null_body.body == ""
 }
 
 test "filter_enforced_ruleset_checks preserves app identity and drops evaluate/disabled rulesets" {
@@ -87,18 +120,17 @@ test "filter_enforced_ruleset_checks preserves app identity and drops evaluate/d
     assert res.required_check_specs.len() == 1u64
     assert res.required_check_specs[0u64].app_id == .Some(15368i64)
 
-    let spoofed = must_json("{\"__typename\":\"CheckRun\",\"name\":\"Verify\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"head\":\"${sha_a()}\",\"checkSuite\":{\"app\":{\"slug\":\"other\",\"databaseId\":99999}}}")
-    let genuine = must_json("{\"__typename\":\"CheckRun\",\"name\":\"Verify\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"head\":\"${sha_a()}\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\",\"databaseId\":15368}}}")
+    let spoofed = green_check_run("Verify", sha_a(), .Some(99999i64), .Some("other"))
+    let genuine = green_check_run("Verify", sha_a(), .Some(15368i64), .Some("github-actions"))
     assert !check_matches_required(spoofed, res.required_check_specs[0u64])
     assert check_matches_required(genuine, res.required_check_specs[0u64])
 }
 
-test "evaluate_ship enforces draft, rules unavailable, app identity, reviews, threads, and merge state" {
+test "evaluate_ship enforces draft, rules unavailable, app identity, reviews, threads, mergeable null, and merge state" {
     let h = sha_a()
     let pol = default_policy()
     assert evaluate_ship(base_snapshot(h), pol)? == "all ship conditions satisfied"
 
-    // Draft PR refused even if mergeStateStatus is CLEAN
     let draft_snap = base_snapshot(h)
     draft_snap.is_draft = true
     match (try evaluate_ship(draft_snap, pol)) {
@@ -106,7 +138,6 @@ test "evaluate_ship enforces draft, rules unavailable, app identity, reviews, th
         .Ok(_) => assert false,
     }
 
-    // Closed rules + no checks -> actionable Russian message
     let closed_empty = base_snapshot(h)
     closed_empty.rules_available = false
     closed_empty.rules_reason = .Some("403")
@@ -117,52 +148,56 @@ test "evaluate_ship enforces draft, rules unavailable, app identity, reviews, th
         .Ok(_) => assert false,
     }
 
-    // Readable empty repo with no required checks passes
     let open_empty = base_snapshot(h)
     open_empty.required_checks = []
     open_empty.checks = []
     assert evaluate_ship(open_empty, pol)? == "all ship conditions satisfied"
 
-    // Spoofed appId check fails as ShipPending (missing required check)
     let spoofed = base_snapshot(h)
     spoofed.required_check_specs = [RequiredSpec { context: "validate", app_id: .Some(15368i64), app_slug: .None }]
-    spoofed.checks = [
-        must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"head\":\"$h\",\"checkSuite\":{\"app\":{\"slug\":\"other\",\"databaseId\":99999}}}"),
-    ]
+    spoofed.checks = [green_check_run("validate", h, .Some(99999i64), .Some("other"))]
     match (try evaluate_ship(spoofed, pol)) {
         .Err(e) => { assert e.is_pending; assert e.message.contains("required check validate absent or pending") },
         .Ok(_) => assert false,
     }
 
-    // Unpublished own PENDING review refused
     let pending_rev = base_snapshot(h)
-    pending_rev.reviews = [must_json("{\"id\":1,\"state\":\"PENDING\",\"user\":{\"login\":\"owner\"}}")]
+    pending_rev.reviews = [PrReview { id: .Some(1i64), state: .Some("PENDING"), user: .Some(GhUser { login: .Some("owner") }) }]
     match (try evaluate_ship(pending_rev, pol)) {
         .Err(e) => { assert !e.is_pending; assert e.message == "unpublished own PENDING review" },
         .Ok(_) => assert false,
     }
 
-    // Unresolved human thread refused
     let human_thread = base_snapshot(h)
     human_thread.threads = [
-        must_json("{\"id\":\"TH1\",\"isResolved\":false,\"comments\":[{\"id\":\"C1\",\"author\":{\"login\":\"reviewer\"},\"body\":\"Please fix\",\"publishedAt\":\"2026-12-23T10:01:00Z\",\"pullRequestReview\":{\"state\":\"COMMENTED\"}}]}"),
+        PrThread {
+            id: "TH1",
+            is_resolved: false,
+            comments: [PrThreadComment { id: .Some("C1"), body: "Please fix", author: .Some(GhUser { login: .Some("reviewer") }), review_state: .Some("COMMENTED") }],
+        },
     ]
     match (try evaluate_ship(human_thread, pol)) {
         .Err(e) => { assert !e.is_pending; assert e.message == "unresolved thread TH1" },
         .Ok(_) => assert false,
     }
 
-    // Merge state BLOCKED names GitHub state
     let blocked = base_snapshot(h)
-    blocked.merge_state_status = "BLOCKED"
+    blocked.merge_state_status = .Some("BLOCKED")
     match (try evaluate_ship(blocked, pol)) {
         .Err(e) => { assert !e.is_pending; assert e.message == "merge state is not clean: состояние GitHub BLOCKED" },
         .Ok(_) => assert false,
     }
 
-    // UNKNOWN mergeability raises ShipPending
+    // mergeable: null -> fail (not pending), matching JS evaluateShip
+    let null_mergeable = base_snapshot(h)
+    null_mergeable.mergeable = .None
+    match (try evaluate_ship(null_mergeable, pol)) {
+        .Err(e) => { assert !e.is_pending; assert e.message == "merge state is not clean: состояние GitHub CLEAN" },
+        .Ok(_) => assert false,
+    }
+
     let unk = base_snapshot(h)
-    unk.mergeable = "UNKNOWN"
+    unk.mergeable = .Some("UNKNOWN")
     match (try evaluate_ship(unk, pol)) {
         .Err(e) => { assert e.is_pending; assert e.message == "mergeability pending (UNKNOWN)" },
         .Ok(_) => assert false,
@@ -175,8 +210,8 @@ test "failed_ci_blockers skips optional bots and reports blocking CI failures" {
     let snap = base_snapshot(h)
     snap.required_checks = []
     snap.checks = [
-        must_json("{\"__typename\":\"CheckRun\",\"name\":\"Greptile Review\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"head\":\"$h\",\"checkSuite\":{\"app\":{\"slug\":\"greptile-apps\"}}}"),
-        must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"head\":\"$h\",\"checkSuite\":{\"app\":{\"slug\":\"github-actions\"}}}"),
+        PrCheck { typename: "CheckRun", name: "Greptile Review", status: .Some("COMPLETED"), conclusion: .Some("FAILURE"), head: .Some(h.clone()), app_slug: .Some("greptile-apps") },
+        PrCheck { typename: "CheckRun", name: "validate", status: .Some("COMPLETED"), conclusion: .Some("FAILURE"), head: .Some(h.clone()), app_slug: .Some("github-actions") },
     ]
     let blockers = failed_ci_blockers(snap, h, pol)
     assert blockers == ["failed CI on head: CI check failed: validate"]
@@ -185,12 +220,12 @@ test "failed_ci_blockers skips optional bots and reports blocking CI failures" {
 test "greptile_publications, publish_greptile_decision_with, and ship_report_from_pr" {
     let h = sha_a()
     let body = decision_body(h, "skip", "Только тексты & <test> @user", "manual")
-    let pubs = greptile_publications([must_json("{\"id\":1,\"body\":${std.json.encode(body)},\"user\":{\"login\":\"owner\"},\"created_at\":\"2026-12-23T10:00:00Z\"}")], .Some("owner"), .Some("owner"))
+    let comments = decode_issue_comments(must_json("[[{\"id\":1,\"body\":${std.json.encode(body)},\"user\":{\"login\":\"owner\"},\"created_at\":\"2026-12-23T10:00:00Z\"}]]"))?
+    let pubs = greptile_publications(comments, .Some("owner"), .Some("owner"))
     assert pubs.decisions.len() == 1u64
     assert pubs.decisions[0u64].reason == "Только тексты & <test> @user"
     assert pubs.decisions[0u64].by_viewer
 
-    // Draft PR refuses action=call before posting
     let draft_res = try publish_greptile_decision_with("darkdepot/mono", 12u64, h, "call", "Risky change", |args| {
         if args.contains("user") { return must_json("{\"login\":\"owner\"}") }
         must_json("{\"state\":\"open\",\"draft\":true,\"head\":{\"sha\":\"$h\"},\"user\":{\"login\":\"owner\"}}")
@@ -200,13 +235,12 @@ test "greptile_publications, publish_greptile_decision_with, and ship_report_fro
         .Ok(_) => assert false,
     }
 
-    // ship_report_from_pr builds expected summary
     let rep_snap = base_snapshot(h)
     rep_snap.checks = [
-        must_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"completedAt\":\"2026-12-23T10:05:00Z\",\"head\":\"$h\"}"),
-        must_json("{\"__typename\":\"CheckRun\",\"name\":\"Greptile Review\",\"status\":\"IN_PROGRESS\",\"conclusion\":null,\"head\":\"$h\"}"),
+        green_check_run("validate", h),
+        PrCheck { typename: "CheckRun", name: "Greptile Review", status: .Some("IN_PROGRESS"), conclusion: .None, head: .Some(h.clone()) },
     ]
-    rep_snap.bot_comments = [must_json("{\"id\":\"B1\",\"body\":\"note\"}")]
+    rep_snap.bot_comments = [BotComment { id: .Some("B1"), body: "note", user: .None }]
     let rep = ship_report_from_pr("test/product", 42u64, .Some("MONO-1556"), h, rep_snap)
     assert mono_settings.get_path(rep, "checks.passed") == .Some(std.json.Value.from_u64(1u64))
     assert mono_settings.get_path(rep, "checks.total") == .Some(std.json.Value.from_u64(2u64))

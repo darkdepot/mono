@@ -26,8 +26,8 @@ pub struct ShipSnapshot {
     pub title: str,
     pub state: str,
     pub is_draft: bool,
-    pub merge_state_status: str,
-    pub mergeable: str,
+    pub merge_state_status: Option<str>,
+    pub mergeable: Option<str>,
     pub base_ref_name: str,
     pub base_ref_oid: str,
     pub viewer: str,
@@ -35,84 +35,61 @@ pub struct ShipSnapshot {
     pub rules_reason: Option<str>,
     pub required_checks: Vec<str>,
     pub required_check_specs: Vec<RequiredSpec>,
-    pub checks: Vec<std.json.Value>,
-    pub threads: Vec<std.json.Value>,
-    pub reviews: Vec<std.json.Value>,
-    pub bot_comments: Vec<std.json.Value>,
+    pub checks: Vec<PrCheck>,
+    pub threads: Vec<PrThread>,
+    pub reviews: Vec<PrReview>,
+    pub bot_comments: Vec<BotComment>,
     pub greptile: GreptilePubs,
 }
 
-pub fn check_terminal(check: std.json.Value) -> bool {
-    let tn = mono_kit.json_str(check, "__typename") ?? ""
-    if tn == "CheckRun" { return mono_kit.json_str(check, "status") == .Some("COMPLETED") }
-    if tn == "StatusContext" {
-        let st = mono_kit.json_str(check, "state") ?? ""
-        return st == "SUCCESS" || st == "FAILURE" || st == "ERROR"
+pub fn check_terminal(check: PrCheck) -> bool {
+    if check.typename == "CheckRun" { return check.status == .Some("COMPLETED") }
+    if check.typename == "StatusContext" {
+        return check.state == .Some("SUCCESS") || check.state == .Some("FAILURE") || check.state == .Some("ERROR")
     }
     false
 }
 
-pub fn check_app_id(check: std.json.Value) -> Option<i64> {
-    for p in ["checkSuite.app.databaseId", "app.databaseId", "app.id"] {
-        if mono_settings.get_path(check, p) is .Some(v) {
-            if mono_settings.as_js_safe_int(v) is .Some(id) { return .Some(id) }
-        }
-    }
-    .None
+priv fn check_app_key(check: PrCheck) -> str {
+    if check.app_id is .Some(id) { return "$id" }
+    if check.app_slug is .Some(slug) { return slug.clone() }
+    check.creator_login.clone() ?? ""
 }
 
-pub fn check_app_slug(check: std.json.Value) -> Option<str> {
-    let raw = opt_or(mono_settings.path_str(check, "checkSuite.app.slug"), mono_settings.path_str(check, "app.slug"))
-    match raw { .Some(s) => { let t = s.trim(); if t.is_empty() { .None } else { .Some(move t) } }, .None => .None }
-}
-
-priv fn check_app_key(check: std.json.Value) -> str {
-    if check_app_id(check) is .Some(id) { return "$id" }
-    if check_app_slug(check) is .Some(slug) { return slug }
-    mono_settings.path_str(check, "creator.login") ?? ""
-}
-
-priv fn check_start_time(check: std.json.Value) -> Option<i64> {
-    let raw = opt_or(
-        opt_or(mono_kit.json_str(check, "startedAt"), mono_kit.json_str(check, "createdAt")),
-        mono_kit.json_str(check, "completedAt"),
-    )
+priv fn check_start_time(check: PrCheck) -> Option<i64> {
+    let raw = opt_or(opt_or(check.started_at.clone(), check.created_at.clone()), check.completed_at.clone())
     match raw { .Some(s) => parse_iso_ms(s), .None => .None }
-}
-
-priv fn check_run_number(check: std.json.Value) -> Option<i64> {
-    match mono_settings.obj_get(check, "databaseId") { .Some(v) => mono_settings.as_js_safe_int(v), .None => .None }
 }
 
 // Keep the effective check event per (check name, app) for `head`:
 // unfinished run wins; among completed runs pick latest start time, then higher databaseId.
-pub fn latest_checks_for_head(checks: Vec<std.json.Value>, head: str) -> Vec<std.json.Value> {
+pub fn latest_checks_for_head(checks: Vec<PrCheck>, head: str) -> Vec<PrCheck> {
     let group_idx = Map.new<str, u64>()
-    let groups: Vec<Vec<std.json.Value>> = []
+    let groups: Vec<Vec<PrCheck>> = []
     for i in 0u64..checks.len() {
         let check = checks[i]
-        if mono_kit.json_str(check, "head") != .Some(head.clone()) { continue }
-        let key = "${check_name(check)}\0${check_app_key(check)}"
+        if check.head != .Some(head.clone()) { continue }
+        let key = "${check.name}\0${check_app_key(check)}"
         match group_idx.lookup(key) {
             .Some(pos) => groups[pos].push(check.clone()),
             .None => { group_idx.insert(move key, groups.len()); groups.push([check.clone()]) },
         }
     }
-    let latest: Vec<std.json.Value> = []
+    let latest: Vec<PrCheck> = []
     for g in 0u64..groups.len() {
         let list = groups[g]
-        let last_unfinished: Option<std.json.Value> = .None
+        let last_unfinished: Option<PrCheck> = .None
         for i in 0u64..list.len() {
             if !check_terminal(list[i]) { last_unfinished = .Some(list[i].clone()) }
         }
         if last_unfinished is .Some(u) { latest.push(move u); continue }
         let best = list[0u64].clone()
         let best_at = check_start_time(best)
-        let best_id = check_run_number(best)
+        let best_id = best.database_id
         for i in 1u64..list.len() {
             let cand = list[i]
             let at = check_start_time(cand)
-            let id = check_run_number(cand)
+            let id = cand.database_id
             let wins = match (at, best_at) {
                 (.Some(a), .Some(b)) => if a > b { true } else if a == b {
                     match (id, best_id) {
@@ -132,86 +109,89 @@ pub fn latest_checks_for_head(checks: Vec<std.json.Value>, head: str) -> Vec<std
     latest
 }
 
-pub fn check_matches_required(check: std.json.Value, spec: RequiredSpec) -> bool {
-    if check_name(check) != spec.context { return false }
-    if spec.app_id is .Some(id) { return check_app_id(check) == .Some(id) }
-    if spec.app_slug is .Some(slug) { return check_app_slug(check) == .Some(slug.clone()) }
+pub fn check_matches_required(check: PrCheck, spec: RequiredSpec) -> bool {
+    if check.name != spec.context { return false }
+    if spec.app_id is .Some(id) { return check.app_id == .Some(id) }
+    if spec.app_slug is .Some(slug) { return check.app_slug == .Some(slug.clone()) }
     true
 }
 
 pub struct FilteredRulesetChecks {
     pub required_checks: Vec<str>,
     pub required_check_specs: Vec<RequiredSpec>,
-    pub ignored: Vec<std.json.Value>,
+}
+
+priv fn decode_bp_specs(bp_checks: Vec<str>, raw_specs: Vec<std.json.Value>) -> Vec<RequiredSpec> fails { ShipErr } {
+    for i in 0u64..bp_checks.len() {
+        if bp_checks[i].trim().is_empty() { fail ship_fail("invalid required checks") }
+    }
+    let bp_specs: Vec<RequiredSpec> = []
+    if !raw_specs.is_empty() {
+        for i in 0u64..raw_specs.len() {
+            let item = expect_obj(raw_specs[i], "branchProtectionRule.requiredStatusChecks[]")?
+            let ctx = match opt_null_str(item, "context", "requiredStatusChecks[].context")? {
+                .Some(s) => s,
+                .None => fail ship_fail("invalid required checks"),
+            }
+            if ctx.trim().is_empty() { fail ship_fail("invalid required checks") }
+            let app = opt_null_obj(item, "app", "requiredStatusChecks[].app")?
+            let app_db_id: Option<i64> = match app { .Some(a) => opt_null_i64(a, "databaseId", "requiredStatusChecks[].app.databaseId")?, .None => .None }
+            let app_id = opt_or(app_db_id, opt_null_i64(item, "appId", "requiredStatusChecks[].appId")?)
+            let app_slug_a: Option<str> = match app { .Some(a) => opt_null_str(a, "slug", "requiredStatusChecks[].app.slug")?, .None => .None }
+            let app_slug_raw = opt_or(app_slug_a, opt_null_str(item, "appSlug", "requiredStatusChecks[].appSlug")?)
+            let app_slug: Option<str> = match app_slug_raw {
+                .Some(s) => { let t = s.trim(); if t.is_empty() { .None } else { .Some(move t) } },
+                .None => .None,
+            }
+            bp_specs.push(RequiredSpec { context: ctx, app_id, app_slug })
+        }
+    } else {
+        for i in 0u64..bp_checks.len() {
+            bp_specs.push(RequiredSpec { context: bp_checks[i].clone(), app_id: .None, app_slug: .None })
+        }
+    }
+    bp_specs
 }
 
 pub fn filter_enforced_ruleset_checks(
     rules: Vec<std.json.Value>,
     ruleset_enforcement: (i64) -> Option<str>,
-    branch_protection_checks: Vec<std.json.Value>,
+    branch_protection_checks: Vec<str>,
     branch_protection_specs: Vec<std.json.Value>,
 ) -> FilteredRulesetChecks fails { ShipErr } {
-    let bp_names: Vec<str> = []
-    for i in 0u64..branch_protection_checks.len() {
-        let .Some(s) = branch_protection_checks[i].as_str() else { fail ship_fail("invalid required checks") }
-        if s.trim().is_empty() { fail ship_fail("invalid required checks") }
-        bp_names.push(move s)
-    }
-    let bp_specs: Vec<RequiredSpec> = []
-    if !branch_protection_specs.is_empty() {
-        for i in 0u64..branch_protection_specs.len() {
-            let item = branch_protection_specs[i]
-            let .Some(ctx) = mono_kit.json_str(item, "context") else { fail ship_fail("invalid required checks") }
-            if ctx.trim().is_empty() { fail ship_fail("invalid required checks") }
-            let app_id: Option<i64> = match mono_settings.get_path(item, "app.databaseId") {
-                .Some(v) => mono_settings.as_js_safe_int(v),
-                .None => match mono_settings.obj_get(item, "appId") { .Some(v) => mono_settings.as_js_safe_int(v), .None => Option.None },
-            }
-            let app_slug_raw = opt_or(mono_settings.path_str(item, "app.slug"), mono_kit.json_str(item, "appSlug"))
-            let app_slug: Option<str> = match app_slug_raw {
-                .Some(s) => { let t = s.trim(); if t.is_empty() { Option.None } else { Option.Some(move t) } },
-                .None => Option.None,
-            }
-            bp_specs.push(RequiredSpec { context: ctx, app_id, app_slug })
-        }
-    } else {
-        for i in 0u64..bp_names.len() { bp_specs.push(RequiredSpec { context: bp_names[i].clone(), app_id: .None, app_slug: .None }) }
-    }
+    let bp_specs = decode_bp_specs(branch_protection_checks, branch_protection_specs)?
     let active_specs: Vec<RequiredSpec> = []
-    let inactive_ignored: Vec<(str, std.json.Value)> = []
     for i in 0u64..rules.len() {
-        let rule = rules[i]
-        if mono_kit.json_str(rule, "type") != .Some("required_status_checks") { continue }
-        let .Some(entries) = json_list_opt(mono_settings.get_path(rule, "parameters.required_status_checks")) else {
-            fail ship_fail("required status rule incomplete")
+        let rule = expect_obj(rules[i], "branch rule")?
+        if opt_null_str(rule, "type", "branch rule.type")? != .Some("required_status_checks") { continue }
+        let params = match opt_null_obj(rule, "parameters", "branch rule.parameters")? {
+            .Some(p) => p,
+            .None => fail ship_fail("required status rule incomplete"),
         }
+        let entries = match opt_null_list(params, "required_status_checks", "branch rule.parameters.required_status_checks")? {
+            .Some(l) => move l,
+            .None => fail ship_fail("required status rule incomplete"),
+        }
+        let decoded_entries: Vec<(str, Option<i64>)> = []
         for j in 0u64..entries.len() {
-            let .Some(ctx) = mono_kit.json_str(entries[j], "context") else { fail ship_fail("invalid required checks") }
-            if ctx.trim().is_empty() { fail ship_fail("invalid required checks") }
-        }
-        let rid_opt: Option<i64> = match mono_settings.obj_get(rule, "ruleset_id") { .Some(v) => mono_settings.as_js_safe_int(v), .None => Option.None }
-        let enforcement: Option<str> = match mono_kit.json_str(rule, "enforcement") {
-            .Some(e) => Option.Some(move e),
-            .None => match rid_opt { .Some(rid) => if rid > 0i64 { ruleset_enforcement(rid) } else { Option.None }, .None => Option.None },
-        }
-        if enforcement == .Some("evaluate") || enforcement == .Some("disabled") {
-            let enf_str = enforcement ?? ""
-            for j in 0u64..entries.len() {
-                let ctx = mono_kit.json_str(entries[j], "context") ?? ""
-                let ib = std.json.object()
-                ib.push("name", mono_settings.jstr(ctx))
-                ib.push("kind", mono_settings.jstr("inactive-ruleset"))
-                ib.push("reason", mono_settings.jstr("ruleset enforcement is $enf_str"))
-                if rid_opt is .Some(rid) { ib.push("rulesetId", std.json.Value.from_i64(rid)) }
-                inactive_ignored.push((ctx, ib.finish()))
+            let entry = expect_obj(entries[j], "required_status_checks[]")?
+            let ctx = match opt_null_str(entry, "context", "required_status_checks[].context")? {
+                .Some(s) => s,
+                .None => fail ship_fail("invalid required checks"),
             }
-            continue
+            if ctx.trim().is_empty() { fail ship_fail("invalid required checks") }
+            let app_id = opt_null_i64(entry, "integration_id", "required_status_checks[].integration_id")?
+            decoded_entries.push((ctx, app_id))
         }
-        for j in 0u64..entries.len() {
-            let entry = entries[j]
-            let ctx = mono_kit.json_str(entry, "context") ?? ""
-            let app_id: Option<i64> = match mono_settings.obj_get(entry, "integration_id") { .Some(v) => mono_settings.as_js_safe_int(v), .None => Option.None }
-            active_specs.push(RequiredSpec { context: ctx, app_id, app_slug: .None })
+        let rid_opt = opt_null_i64(rule, "ruleset_id", "branch rule.ruleset_id")?
+        let enforcement: Option<str> = match opt_null_str(rule, "enforcement", "branch rule.enforcement")? {
+            .Some(e) => .Some(move e),
+            .None => match rid_opt { .Some(rid) => if rid > 0i64 { ruleset_enforcement(rid) } else { .None }, .None => .None },
+        }
+        if enforcement == .Some("evaluate") || enforcement == .Some("disabled") { continue }
+        for j in 0u64..decoded_entries.len() {
+            let (ctx, app_id) = decoded_entries[j]
+            active_specs.push(RequiredSpec { context: ctx.clone(), app_id, app_slug: .None })
         }
     }
     let seen_specs = Set.new<str>()
@@ -228,25 +208,100 @@ pub fn filter_enforced_ruleset_checks(
         let ctx = required_check_specs[i].context.clone()
         if required_set.insert(ctx.clone()) { required_checks.push(move ctx) }
     }
-    let seen_ignored = Set.new<str>()
-    let effective_ignored: Vec<std.json.Value> = []
-    for i in 0u64..inactive_ignored.len() {
-        let (name, item) = inactive_ignored[i]
-        if required_set.contains(name) || !seen_ignored.insert(name.clone()) { continue }
-        effective_ignored.push(item.clone())
+    FilteredRulesetChecks { required_checks, required_check_specs }
+}
+
+priv struct GqlPr {
+    head: str,
+    head_ref_name: str,
+    title: str,
+    updated_at: Option<str>,
+    state: str,
+    is_draft: bool,
+    author_login: Option<str>,
+    merge_state_status: Option<str>,
+    mergeable: Option<str>,
+    base_ref_name: str,
+    base_ref_oid: str,
+    base_ref_canon: str,
+    bp_checks: Vec<str>,
+    bp_specs: Vec<std.json.Value>,
+}
+
+priv fn decode_gql_pr(root: std.json.Value) -> GqlPr fails { ShipErr } {
+    let repo_obj = match opt_null_obj(root, "repository", "GraphQL.repository")? {
+        .Some(r) => r,
+        .None => fail ship_fail("PR not found"),
     }
-    FilteredRulesetChecks { required_checks, required_check_specs, ignored: effective_ignored }
+    let pr = match opt_null_obj(repo_obj, "pullRequest", "repository.pullRequest")? {
+        .Some(p) => p,
+        .None => fail ship_fail("PR not found"),
+    }
+    let head = match opt_null_str(pr, "headRefOid", "pullRequest.headRefOid")? {
+        .Some(h) => h,
+        .None => fail ship_fail("PR not found"),
+    }
+    if head.is_empty() { fail ship_fail("PR not found") }
+    let base_ref_name = match opt_null_str(pr, "baseRefName", "pullRequest.baseRefName")? {
+        .Some(b) => b,
+        .None => fail ship_fail("PR base branch unavailable"),
+    }
+    if base_ref_name.is_empty() { fail ship_fail("PR base branch unavailable") }
+    let author_obj = opt_null_obj(pr, "author", "pullRequest.author")?
+    let author_login: Option<str> = match author_obj {
+        .Some(a) => opt_null_str(a, "login", "pullRequest.author.login")?,
+        .None => .None,
+    }
+    let base_ref_obj = opt_null_obj(pr, "baseRef", "pullRequest.baseRef")?
+    let bpr_obj: Option<std.json.Value> = match base_ref_obj {
+        .Some(br) => opt_null_obj(br, "branchProtectionRule", "pullRequest.baseRef.branchProtectionRule")?,
+        .None => .None,
+    }
+    let bp_checks: Vec<str> = []
+    let bp_specs: Vec<std.json.Value> = []
+    if bpr_obj is .Some(bpr) {
+        if opt_null_list(bpr, "requiredStatusCheckContexts", "branchProtectionRule.requiredStatusCheckContexts")? is .Some(raw_ctx) {
+            for i in 0u64..raw_ctx.len() {
+                let .Some(s) = raw_ctx[i].as_str() else { fail ship_fail("invalid required checks") }
+                if s.trim().is_empty() { fail ship_fail("invalid required checks") }
+                bp_checks.push(move s)
+            }
+        }
+        if opt_null_list(bpr, "requiredStatusChecks", "branchProtectionRule.requiredStatusChecks")? is .Some(raw_sp) {
+            bp_specs = move raw_sp
+        }
+    }
+    let base_ref_canon = mono_kit.canonical_json(mono_settings.obj_get(pr, "baseRef") ?? std.json.Value.Null) catch { e => fail ship_from_cmd(e) }
+    GqlPr {
+        head,
+        head_ref_name: opt_null_str(pr, "headRefName", "pullRequest.headRefName")? ?? "",
+        title: opt_null_str(pr, "title", "pullRequest.title")? ?? "",
+        updated_at: opt_null_str(pr, "updatedAt", "pullRequest.updatedAt")?,
+        state: opt_null_str(pr, "state", "pullRequest.state")? ?? "",
+        is_draft: opt_null_bool(pr, "isDraft", "pullRequest.isDraft")? ?? false,
+        author_login,
+        merge_state_status: opt_null_str(pr, "mergeStateStatus", "pullRequest.mergeStateStatus")?,
+        mergeable: opt_null_str(pr, "mergeable", "pullRequest.mergeable")?,
+        base_ref_name,
+        base_ref_oid: opt_null_str(pr, "baseRefOid", "pullRequest.baseRefOid")? ?? "",
+        base_ref_canon,
+        bp_checks,
+        bp_specs,
+    }
 }
 
 priv fn gql_call(query: str, vars_str: Vec<(str, str)>, vars_int: Vec<(str, i64)>, deadline_ns: Option<u64>) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
     let args: Vec<str> = ["api", "graphql", "-f", "query=$query"]
     for i in 0u64..vars_str.len() { args.push("-f"); args.push("${vars_str[i].0}=${vars_str[i].1}") }
     for i in 0u64..vars_int.len() { args.push("-F"); args.push("${vars_int[i].0}=${vars_int[i].1}") }
-    let data = run_gh_snapshot(args, deadline_ns)?
+    let data = expect_obj(run_gh_snapshot(args, deadline_ns)?, "GraphQL response")?
     if mono_settings.obj_get(data, "errors") is .Some(errs) {
         if !errs.is_null() { fail ship_pending("GitHub GraphQL response incomplete") }
     }
-    mono_settings.obj_get(data, "data") ?? std.json.Value.Null
+    match opt_null_obj(data, "data", "GraphQL.data")? {
+        .Some(d) => move d,
+        .None => fail ship_fail("invalid GitHub response: missing GraphQL.data"),
+    }
 }
 
 priv fn gql_pages(
@@ -263,11 +318,23 @@ priv fn gql_pages(
         let cur_vars = vars_str.clone()
         if after is .Some(c) { cur_vars.push(("after", c.clone())) }
         let conn = select(gql_call(query, cur_vars, vars_int, deadline_ns)?)?
-        let .Some(items) = json_list_opt(mono_settings.obj_get(conn, "nodes")) else { fail ship_fail("incomplete GitHub pagination") }
-        let .Some(has_next) = mono_settings.path_bool(conn, "pageInfo.hasNextPage") else { fail ship_fail("incomplete GitHub pagination") }
+        if !conn.is_object() { fail ship_fail("incomplete GitHub pagination") }
+        let items = match opt_null_list(conn, "nodes", "pagination.nodes")? {
+            .Some(l) => move l,
+            .None => fail ship_fail("incomplete GitHub pagination"),
+        }
+        let pi = match opt_null_obj(conn, "pageInfo", "pagination.pageInfo")? {
+            .Some(p) => p,
+            .None => fail ship_fail("incomplete GitHub pagination"),
+        }
+        let has_next = match opt_null_bool(pi, "hasNextPage", "pagination.pageInfo.hasNextPage")? {
+            .Some(b) => b,
+            .None => fail ship_fail("incomplete GitHub pagination"),
+        }
+        let end_cursor = opt_null_str(pi, "endCursor", "pagination.pageInfo.endCursor")?
         for i in 0u64..items.len() { nodes.push(items[i].clone()) }
         if !has_next { break }
-        let .Some(next) = mono_settings.path_str(conn, "pageInfo.endCursor") else { fail ship_fail("invalid GitHub pagination cursor") }
+        let .Some(next) = end_cursor else { fail ship_fail("invalid GitHub pagination cursor") }
         if next.is_empty() || after == .Some(next.clone()) { fail ship_fail("invalid GitHub pagination cursor") }
         after = .Some(move next)
     }
@@ -275,9 +342,15 @@ priv fn gql_pages(
 }
 
 priv fn select_commit_contexts(d: std.json.Value, commit_head: str) -> std.json.Value fails { ShipErr } {
-    let obj = mono_settings.get_path(d, "repository.object") ?? std.json.Value.Null
-    if !obj.is_object() { fail ship_pending("GitHub check response incomplete: commit object $commit_head unavailable") }
-    match mono_settings.obj_get(obj, "statusCheckRollup") {
+    let repo = opt_null_obj(d, "repository", "GraphQL.repository")?
+    let obj: Option<std.json.Value> = match repo {
+        .Some(r) => opt_null_obj(r, "object", "repository.object")?,
+        .None => .None,
+    }
+    let .Some(commit) = obj else {
+        fail ship_pending("GitHub check response incomplete: commit object $commit_head unavailable")
+    }
+    match mono_settings.obj_get(commit, "statusCheckRollup") {
         .Some(std.json.Value.Null) => {
             let pi = std.json.object()
             pi.push("hasNextPage", mono_settings.jbool(false))
@@ -299,6 +372,17 @@ priv fn select_commit_contexts(d: std.json.Value, commit_head: str) -> std.json.
     }
 }
 
+priv fn select_review_threads(d: std.json.Value) -> std.json.Value fails { ShipErr } {
+    let repo = opt_null_obj(d, "repository", "GraphQL.repository")?
+    let pr: Option<std.json.Value> = match repo { .Some(r) => opt_null_obj(r, "pullRequest", "repository.pullRequest")?, .None => .None }
+    match pr { .Some(p) => opt_null_obj(p, "reviewThreads", "pullRequest.reviewThreads")? ?? std.json.Value.Null, .None => std.json.Value.Null }
+}
+
+priv fn select_node_comments(d: std.json.Value) -> std.json.Value fails { ShipErr } {
+    let node = opt_null_obj(d, "node", "GraphQL.node")?
+    match node { .Some(n) => opt_null_obj(n, "comments", "node.comments")? ?? std.json.Value.Null, .None => std.json.Value.Null }
+}
+
 pub fn read_ship_snapshot(
     repo: str,
     number: u64,
@@ -309,22 +393,19 @@ pub fn read_ship_snapshot(
     let (owner, name) = split_repo(repo)?
     let base_vars: Vec<(str, str)> = [("owner", owner.clone()), ("name", name.clone())]
     let num_vars: Vec<(str, i64)> = [("number", number.to_i64())]
-    let pr = mono_settings.get_path(gql_call(PR_GQL, base_vars, num_vars, deadline_ns)?, "repository.pullRequest") ?? std.json.Value.Null
-    let .Some(head) = mono_kit.json_str(pr, "headRefOid") else { fail ship_fail("PR not found") }
-    if head.is_empty() { fail ship_fail("PR not found") }
-    let .Some(base_ref_name) = mono_kit.json_str(pr, "baseRefName") else { fail ship_fail("PR base branch unavailable") }
-    if base_ref_name.is_empty() { fail ship_fail("PR base branch unavailable") }
+    let pr = decode_gql_pr(gql_call(PR_GQL, base_vars, num_vars, deadline_ns)?)?
+    let head = pr.head.clone()
 
     let enc_parts: Vec<str> = []
-    for seg in base_ref_name.split("/") { enc_parts.push(encode_uri_component(seg)) }
+    for seg in pr.base_ref_name.split("/") { enc_parts.push(encode_uri_component(seg)) }
     let enc_branch = std.text.join(enc_parts, "/")
     let rules: Vec<std.json.Value> = []
     let rules_available = true
     let rules_reason: Option<str> = .None
     match (try run_gh_snapshot(["api", "repos/$repo/rules/branches/$enc_branch"], deadline_ns)) {
         .Ok(rval) => {
-            let .Some(items) = json_list_opt(Option.Some(move rval)) else { fail ship_pending("branch rules response incomplete") }
-            rules = move items
+            if !rval.is_array() { fail ship_pending("branch rules response incomplete") }
+            rules = expect_list(rval, "branch rules")?
         },
         .Err(err) => {
             if err.http_status == .Some(403u16) || err.http_status == .Some(404u16) {
@@ -335,32 +416,35 @@ pub fn read_ship_snapshot(
         },
     }
 
-    let bp_checks = json_list_vec(mono_settings.get_path(pr, "baseRef.branchProtectionRule.requiredStatusCheckContexts"))
-    let bp_specs = json_list_vec(mono_settings.get_path(pr, "baseRef.branchProtectionRule.requiredStatusChecks"))
-    for i in 0u64..bp_checks.len() {
-        let .Some(s) = bp_checks[i].as_str() else { fail ship_fail("invalid required checks") }
-        if s.trim().is_empty() { fail ship_fail("invalid required checks") }
-    }
     let ruleset_enforcement_map = Map.new<i64, Option<str>>()
     for i in 0u64..rules.len() {
-        let rule = rules[i]
-        if mono_kit.json_str(rule, "type") != .Some("required_status_checks") { continue }
-        let .Some(entries) = json_list_opt(mono_settings.get_path(rule, "parameters.required_status_checks")) else {
-            fail ship_fail("required status rule incomplete")
+        let rule = expect_obj(rules[i], "branch rule")?
+        if opt_null_str(rule, "type", "branch rule.type")? != .Some("required_status_checks") { continue }
+        let params = match opt_null_obj(rule, "parameters", "branch rule.parameters")? {
+            .Some(p) => p,
+            .None => fail ship_fail("required status rule incomplete"),
+        }
+        let entries = match opt_null_list(params, "required_status_checks", "branch rule.parameters.required_status_checks")? {
+            .Some(l) => move l,
+            .None => fail ship_fail("required status rule incomplete"),
         }
         for j in 0u64..entries.len() {
-            let .Some(ctx) = mono_kit.json_str(entries[j], "context") else { fail ship_fail("invalid required checks") }
+            let entry = expect_obj(entries[j], "required_status_checks[]")?
+            let ctx = match opt_null_str(entry, "context", "required_status_checks[].context")? {
+                .Some(s) => s,
+                .None => fail ship_fail("invalid required checks"),
+            }
             if ctx.trim().is_empty() { fail ship_fail("invalid required checks") }
         }
-        let has_enf = mono_kit.json_str(rule, "enforcement").is_some()
-        let rid_opt: Option<i64> = match mono_settings.obj_get(rule, "ruleset_id") { .Some(v) => mono_settings.as_js_safe_int(v), .None => Option.None }
+        let has_enf = opt_null_str(rule, "enforcement", "branch rule.enforcement")?.is_some()
+        let rid_opt = opt_null_i64(rule, "ruleset_id", "branch rule.ruleset_id")?
         if !has_enf && rid_opt is .Some(rid) {
             if rid > 0i64 && !ruleset_enforcement_map.contains(rid) {
                 let enf: Option<str> = .None
                 match (try run_gh_snapshot(["api", "repos/$repo/rulesets/$rid"], deadline_ns)) {
                     .Ok(rs) => {
                         if !rs.is_object() { fail ship_pending("ruleset response incomplete") }
-                        enf = mono_kit.json_str(rs, "enforcement")
+                        enf = opt_null_str(rs, "enforcement", "ruleset.enforcement")?
                     },
                     .Err(err) => { if err.http_status != .Some(403u16) && err.http_status != .Some(404u16) { fail err } },
                 }
@@ -370,85 +454,93 @@ pub fn read_ship_snapshot(
     }
 
     let raw_checks = gql_pages(CHECKS_GQL, [("owner", owner.clone()), ("name", name.clone()), ("head", head.clone())], [], deadline_ns, .None, |d| select_commit_contexts(d, head)?)?
-    let checks: Vec<std.json.Value> = []
-    for i in 0u64..raw_checks.len() {
-        let item = raw_checks[i].clone()
-        let ch_head: std.json.Value = if mono_kit.json_str(item, "__typename") == .Some("CheckRun") {
-            mono_settings.jopt_str(mono_settings.path_str(item, "checkSuite.commit.oid"))
-        } else { mono_settings.jstr(head) }
-        checks.push(mono_kit.json_set_field(move item, "head", move ch_head) catch { e => fail ship_from_cmd(e) })
-    }
+    let checks: Vec<PrCheck> = []
+    for i in 0u64..raw_checks.len() { checks.push(decode_check(raw_checks[i], head)?) }
 
-    let viewer = mono_kit.json_str(run_gh_snapshot(["api", "user"], deadline_ns)?, "login") ?? ""
+    let viewer_obj = expect_obj(run_gh_snapshot(["api", "user"], deadline_ns)?, "user")?
+    let viewer = opt_null_str(viewer_obj, "login", "user.login")? ?? ""
     let comments = read_pr_issue_comments_snap(repo, number, deadline_ns)?
-    let greptile = greptile_publications(comments, if viewer.is_empty() { .None } else { .Some(viewer.clone()) }, mono_settings.path_str(pr, "author.login"))
+    let greptile = greptile_publications(comments, if viewer.is_empty() { .None } else { .Some(viewer.clone()) }, pr.author_login)
 
-    let raw_threads = gql_pages(THREADS_GQL, base_vars, num_vars, deadline_ns, .None, |d| {
-        mono_settings.get_path(d, "repository.pullRequest.reviewThreads") ?? std.json.Value.Null
-    })?
-    let threads: Vec<std.json.Value> = []
+    let raw_threads = gql_pages(THREADS_GQL, base_vars, num_vars, deadline_ns, .None, select_review_threads)?
+    let threads: Vec<PrThread> = []
     for i in 0u64..raw_threads.len() {
-        let thread = raw_threads[i].clone()
-        let tid = mono_kit.json_str(thread, "id") ?? ""
-        let inline_val = mono_settings.obj_get(thread, "comments") ?? std.json.Value.Null
-        let inline_nodes_opt = json_list_opt(mono_settings.obj_get(inline_val, "nodes"))
-        let has_next_opt = mono_settings.path_bool(inline_val, "pageInfo.hasNextPage")
-        let final_comments: Vec<std.json.Value> = if inline_nodes_opt is .Some(inodes) && has_next_opt == .Some(false) {
-            inodes.clone()
-        } else {
-            let existing = match inline_nodes_opt { .Some(v) => v.clone(), .None => [] }
-            let start_cursor: Option<str> = if has_next_opt == .Some(true) { mono_settings.path_str(inline_val, "pageInfo.endCursor") } else { Option.None }
-            let more = gql_pages(THREAD_COMMENTS_GQL, [("id", tid)], [], deadline_ns, start_cursor, |d| {
-                mono_settings.get_path(d, "node.comments") ?? std.json.Value.Null
-            })?
-            if start_cursor.is_some() {
-                for j in 0u64..more.len() { existing.push(more[j].clone()) }
-                existing
-            } else { more }
+        let th = expect_obj(raw_threads[i], "review thread")?
+        let tid = req_str(th, "id", "review thread.id")?
+        let is_resolved = opt_null_bool(th, "isResolved", "review thread.isResolved")? ?? false
+        let inline_opt = opt_null_obj(th, "comments", "review thread.comments")?
+        let thread_comments: Vec<PrThreadComment> = match inline_opt {
+            .Some(inline_val) => {
+                let inodes_opt = opt_null_list(inline_val, "nodes", "review thread.comments.nodes")?
+                let pi_opt = opt_null_obj(inline_val, "pageInfo", "review thread.comments.pageInfo")?
+                let has_next_opt: Option<bool> = match pi_opt { .Some(pi) => opt_null_bool(pi, "hasNextPage", "review thread.comments.pageInfo.hasNextPage")?, .None => .None }
+                let cursor_opt: Option<str> = match pi_opt { .Some(pi) => opt_null_str(pi, "endCursor", "review thread.comments.pageInfo.endCursor")?, .None => .None }
+                if inodes_opt is .Some(inodes) && has_next_opt == .Some(false) {
+                    let dec: Vec<PrThreadComment> = []
+                    for j in 0u64..inodes.len() { dec.push(decode_thread_comment(inodes[j])?) }
+                    move dec
+                } else {
+                    let start_cursor: Option<str> = if has_next_opt == .Some(true) {
+                        match cursor_opt { .Some(c) => if c.is_empty() { .None } else { .Some(move c) }, .None => .None }
+                    } else { .None }
+                    let more = gql_pages(THREAD_COMMENTS_GQL, [("id", tid.clone())], [], deadline_ns, start_cursor.clone(), select_node_comments)?
+                    let dec: Vec<PrThreadComment> = []
+                    if start_cursor.is_some() {
+                        if inodes_opt is .Some(inodes) {
+                            for j in 0u64..inodes.len() { dec.push(decode_thread_comment(inodes[j])?) }
+                        }
+                    }
+                    for j in 0u64..more.len() { dec.push(decode_thread_comment(more[j])?) }
+                    move dec
+                }
+            },
+            .None => {
+                let more = gql_pages(THREAD_COMMENTS_GQL, [("id", tid.clone())], [], deadline_ns, .None, select_node_comments)?
+                let dec: Vec<PrThreadComment> = []
+                for j in 0u64..more.len() { dec.push(decode_thread_comment(more[j])?) }
+                move dec
+            },
         }
-        threads.push(mono_kit.json_set_field(move thread, "comments", mono_settings.json_list(move final_comments)) catch { e => fail ship_from_cmd(e) })
+        threads.push(PrThread { id: tid, is_resolved, comments: move thread_comments })
     }
 
-    let reviews = flatten_one(run_gh_snapshot(["api", "--paginate", "--slurp", "repos/$repo/pulls/$number/reviews"], deadline_ns)?)
-    let bot_comments: Vec<std.json.Value> = []
-    let all_cr: Vec<std.json.Value> = []
-    for i in 0u64..comments.len() { all_cr.push(comments[i].clone()) }
-    for i in 0u64..reviews.len() { all_cr.push(reviews[i].clone()) }
-    for i in 0u64..all_cr.len() {
-        let item = all_cr[i]
-        let user = mono_settings.obj_get(item, "user")
-        let body = mono_kit.json_str(item, "body") ?? ""
-        if (mono_settings.path_str(item, "user.type") == .Some("Bot") || is_review_bot(user, recognized_bots, [])) && !body.trim().is_empty() {
-            let b = std.json.object()
-            b.push("id", mono_settings.jopt_str(mono_kit.json_str(item, "node_id")))
-            b.push("body", mono_settings.jstr(body))
-            b.push("user", user ?? std.json.Value.Null)
-            bot_comments.push(b.finish())
+    let reviews = decode_reviews(run_gh_snapshot(["api", "--paginate", "--slurp", "repos/$repo/pulls/$number/reviews"], deadline_ns)?)?
+    let bot_comments: Vec<BotComment> = []
+    for i in 0u64..comments.len() {
+        let c = comments[i]
+        let is_bot_type = match c.user { .Some(u) => u.user_type == .Some("Bot"), .None => false }
+        if (is_bot_type || is_review_bot(c.user, recognized_bots, [])) && !c.body.trim().is_empty() {
+            bot_comments.push(BotComment { id: c.node_id.clone(), body: c.body.clone(), user: c.user.clone() })
+        }
+    }
+    for i in 0u64..reviews.len() {
+        let r = reviews[i]
+        let is_bot_type = match r.user { .Some(u) => u.user_type == .Some("Bot"), .None => false }
+        if (is_bot_type || is_review_bot(r.user, recognized_bots, [])) && !r.body.trim().is_empty() {
+            bot_comments.push(BotComment { id: r.node_id.clone(), body: r.body.clone(), user: r.user.clone() })
         }
     }
 
-    let final_pr = mono_settings.get_path(gql_call(PR_GQL, base_vars, num_vars, deadline_ns)?, "repository.pullRequest") ?? std.json.Value.Null
-    let pr_base_canon = mono_kit.canonical_json(mono_settings.obj_get(pr, "baseRef") ?? std.json.Value.Null) catch { e => fail ship_from_cmd(e) }
-    let final_base_canon = mono_kit.canonical_json(mono_settings.obj_get(final_pr, "baseRef") ?? std.json.Value.Null) catch { e => fail ship_from_cmd(e) }
-    if mono_kit.json_str(final_pr, "headRefOid") != .Some(head.clone())
-        || mono_kit.json_str(final_pr, "updatedAt") != mono_kit.json_str(pr, "updatedAt")
-        || mono_kit.json_str(final_pr, "baseRefName") != mono_kit.json_str(pr, "baseRefName")
-        || mono_kit.json_str(final_pr, "baseRefOid") != mono_kit.json_str(pr, "baseRefOid")
-        || final_base_canon != pr_base_canon {
+    let final_pr = decode_gql_pr(gql_call(PR_GQL, base_vars, num_vars, deadline_ns)?)?
+    if final_pr.head != head
+        || final_pr.updated_at != pr.updated_at
+        || final_pr.base_ref_name != pr.base_ref_name
+        || final_pr.base_ref_oid != pr.base_ref_oid
+        || final_pr.base_ref_canon != pr.base_ref_canon {
         fail ship_fail("head/base policy changed during GitHub read")
     }
 
-    let filtered = filter_enforced_ruleset_checks(rules, |id| ruleset_enforcement_map.lookup(id) ?? Option.None, bp_checks, bp_specs)?
+    let filtered = filter_enforced_ruleset_checks(rules, |id| ruleset_enforcement_map.lookup(id) ?? Option.None, pr.bp_checks, pr.bp_specs)?
     ShipSnapshot {
         head,
-        head_ref_name: mono_kit.json_str(final_pr, "headRefName") ?? "",
-        title: mono_kit.json_str(final_pr, "title") ?? "",
-        state: mono_kit.json_str(final_pr, "state") ?? "",
-        is_draft: mono_settings.path_bool(final_pr, "isDraft") == .Some(true),
-        merge_state_status: mono_kit.json_str(final_pr, "mergeStateStatus") ?? "UNKNOWN",
-        mergeable: mono_kit.json_str(final_pr, "mergeable") ?? "UNKNOWN",
-        base_ref_name: mono_kit.json_str(final_pr, "baseRefName") ?? "",
-        base_ref_oid: mono_kit.json_str(final_pr, "baseRefOid") ?? "",
+        head_ref_name: final_pr.head_ref_name,
+        title: final_pr.title,
+        state: final_pr.state,
+        is_draft: final_pr.is_draft,
+        merge_state_status: final_pr.merge_state_status,
+        mergeable: final_pr.mergeable,
+        base_ref_name: final_pr.base_ref_name,
+        base_ref_oid: final_pr.base_ref_oid,
         viewer,
         rules_available,
         rules_reason,

@@ -13,11 +13,11 @@ pub struct ShipPolicy {
     pub recognized_bots: Vec<str> = [],
 }
 
-priv fn review_bot_login(check: std.json.Value) -> Option<str> {
-    let login: Option<str> = if mono_kit.json_str(check, "__typename") == .Some("StatusContext") {
-        if mono_settings.path_str(check, "creator.__typename") == .Some("Bot") { mono_settings.path_str(check, "creator.login") } else { Option.None }
+priv fn review_bot_login(check: PrCheck) -> Option<str> {
+    let login: Option<str> = if check.typename == "StatusContext" {
+        if check.creator_type == .Some("Bot") { check.creator_login.clone() } else { .None }
     } else {
-        mono_settings.path_str(check, "checkSuite.app.slug")
+        check.app_slug.clone()
     }
     match login {
         .Some(l) => if l.is_empty() { .None } else if l.ends_with("[bot]") { .Some(move l) } else { .Some("$l[bot]") },
@@ -25,8 +25,8 @@ priv fn review_bot_login(check: std.json.Value) -> Option<str> {
     }
 }
 
-pub fn is_review_bot(user: Option<std.json.Value>, names: Vec<str>, checks: Vec<std.json.Value>) -> bool {
-    let login: Option<str> = match user { .Some(u) => mono_kit.json_str(u, "login"), .None => Option.None }
+pub fn is_review_bot(user: Option<GhUser>, names: Vec<str>, checks: Vec<PrCheck>) -> bool {
+    let login: Option<str> = match user { .Some(u) => u.login.clone(), .None => .None }
     if mono_settings.str_in(GREPTILE_CHECK, names.view_of()) && greptile_author_login(login) { return true }
     if mono_settings.str_in("Devin Review", names.view_of()) {
         if login == .Some("devin-ai-integration[bot]") || login == .Some("devin-ai[bot]") { return true }
@@ -35,7 +35,7 @@ pub fn is_review_bot(user: Option<std.json.Value>, names: Vec<str>, checks: Vec<
     let .Some(ul) = login else { return false }
     for i in 0u64..checks.len() {
         let ch = checks[i]
-        if mono_settings.str_in(check_name(ch), names.view_of()) && review_bot_login(ch) == .Some(ul.clone()) { return true }
+        if mono_settings.str_in(ch.name, names.view_of()) && review_bot_login(ch) == .Some(ul.clone()) { return true }
     }
     false
 }
@@ -43,7 +43,7 @@ pub fn is_review_bot(user: Option<std.json.Value>, names: Vec<str>, checks: Vec<
 priv fn solely_greptile(name: str, snapshot: ShipSnapshot) -> bool {
     let matched = false
     for i in 0u64..snapshot.checks.len() {
-        if check_name(snapshot.checks[i]) != name { continue }
+        if snapshot.checks[i].name != name { continue }
         matched = true
         if !greptile_app_check(snapshot.checks[i]) { return false }
     }
@@ -53,7 +53,7 @@ priv fn solely_greptile(name: str, snapshot: ShipSnapshot) -> bool {
 priv fn has_non_greptile_check_on_head(name: str, snapshot: ShipSnapshot) -> bool {
     let on_head = latest_checks_for_head(snapshot.checks, snapshot.head)
     for i in 0u64..on_head.len() {
-        if check_name(on_head[i]) == name && !greptile_app_check(on_head[i]) { return true }
+        if on_head[i].name == name && !greptile_app_check(on_head[i]) { return true }
     }
     false
 }
@@ -91,9 +91,8 @@ priv fn in_bot_names(name: str, policy: ShipPolicy) -> bool {
     mono_settings.str_in(name, policy.bot_checks.view_of()) || mono_settings.str_in(name, policy.recognized_bots.view_of())
 }
 
-pub fn is_bot_check_obj(check: std.json.Value, snapshot: ShipSnapshot, policy: ShipPolicy) -> bool {
+pub fn is_bot_check_obj(check: PrCheck, snapshot: ShipSnapshot, policy: ShipPolicy) -> bool {
     let specs = required_ship_check_specs(snapshot, policy)
-    let name = check_name(check)
     let matched_required = false
     let app_bound = false
     for i in 0u64..specs.len() {
@@ -104,10 +103,10 @@ pub fn is_bot_check_obj(check: std.json.Value, snapshot: ShipSnapshot, policy: S
     }
     if greptile_app_check(check) {
         if !matched_required { return true }
-        return !app_bound && has_non_greptile_check_on_head(name, snapshot)
+        return !app_bound && has_non_greptile_check_on_head(check.name, snapshot)
     }
     if matched_required { return false }
-    in_bot_names(name, policy)
+    in_bot_names(check.name, policy)
 }
 
 pub fn is_bot_check_name(name: str, snapshot: ShipSnapshot, policy: ShipPolicy) -> bool {
@@ -124,37 +123,32 @@ pub fn ignores_greptile_check(name: str, snapshot: ShipSnapshot, policy: ShipPol
     mode_suppress && name == GREPTILE_CHECK && is_bot_check_name(name, snapshot, policy)
 }
 
-priv fn green_check(check: std.json.Value) -> bool {
-    let tn = mono_kit.json_str(check, "__typename") ?? ""
-    if tn == "CheckRun" {
-        return mono_kit.json_str(check, "status") == .Some("COMPLETED") && mono_kit.json_str(check, "conclusion") == .Some("SUCCESS")
+priv fn green_check(check: PrCheck) -> bool {
+    if check.typename == "CheckRun" {
+        return check.status == .Some("COMPLETED") && check.conclusion == .Some("SUCCESS")
     }
-    tn == "StatusContext" && mono_kit.json_str(check, "state") == .Some("SUCCESS")
+    check.typename == "StatusContext" && check.state == .Some("SUCCESS")
 }
 
-pub fn check_passing(check: std.json.Value) -> bool {
-    if mono_kit.json_str(check, "__typename") == .Some("StatusContext") { return mono_kit.json_str(check, "state") == .Some("SUCCESS") }
-    if mono_kit.json_str(check, "status") != .Some("COMPLETED") { return false }
-    let conc = mono_kit.json_str(check, "conclusion") ?? ""
-    conc == "SUCCESS" || conc == "SKIPPED" || conc == "NEUTRAL"
+pub fn check_passing(check: PrCheck) -> bool {
+    if check.typename == "StatusContext" { return check.state == .Some("SUCCESS") }
+    if check.status != .Some("COMPLETED") { return false }
+    check.conclusion == .Some("SUCCESS") || check.conclusion == .Some("SKIPPED") || check.conclusion == .Some("NEUTRAL")
 }
 
-pub fn check_pending(check: std.json.Value) -> bool {
-    if mono_kit.json_str(check, "__typename") == .Some("StatusContext") {
-        let st = mono_kit.json_str(check, "state") ?? ""
-        return st != "SUCCESS" && st != "FAILURE" && st != "ERROR"
+pub fn check_pending(check: PrCheck) -> bool {
+    if check.typename == "StatusContext" {
+        return check.state != .Some("SUCCESS") && check.state != .Some("FAILURE") && check.state != .Some("ERROR")
     }
-    mono_kit.json_str(check, "status") != .Some("COMPLETED")
+    check.status != .Some("COMPLETED")
 }
 
-pub fn check_failed(check: std.json.Value) -> bool {
-    if mono_kit.json_str(check, "__typename") == .Some("StatusContext") {
-        let st = mono_kit.json_str(check, "state") ?? ""
-        return st == "FAILURE" || st == "ERROR"
+pub fn check_failed(check: PrCheck) -> bool {
+    if check.typename == "StatusContext" {
+        return check.state == .Some("FAILURE") || check.state == .Some("ERROR")
     }
-    if mono_kit.json_str(check, "status") != .Some("COMPLETED") { return false }
-    let conc = mono_kit.json_str(check, "conclusion") ?? ""
-    conc != "SUCCESS" && conc != "SKIPPED" && conc != "NEUTRAL"
+    if check.status != .Some("COMPLETED") { return false }
+    check.conclusion != .Some("SUCCESS") && check.conclusion != .Some("SKIPPED") && check.conclusion != .Some("NEUTRAL")
 }
 
 priv fn is_non_blocking_with_reason(name: str, policy: ShipPolicy) -> bool {
@@ -164,40 +158,39 @@ priv fn is_non_blocking_with_reason(name: str, policy: ShipPolicy) -> bool {
     false
 }
 
-priv fn matches_any_spec(check: std.json.Value, specs: Vec<RequiredSpec>) -> bool {
+priv fn matches_any_spec(check: PrCheck, specs: Vec<RequiredSpec>) -> bool {
     for i in 0u64..specs.len() { if check_matches_required(check, specs[i]) { return true } }
     false
 }
 
-pub fn is_optional_ship_check(check: std.json.Value, snapshot: ShipSnapshot, policy: ShipPolicy, required_specs: Vec<RequiredSpec>) -> bool {
-    let name = check_name(check)
+pub fn is_optional_ship_check(check: PrCheck, snapshot: ShipSnapshot, policy: ShipPolicy, required_specs: Vec<RequiredSpec>) -> bool {
     if is_bot_check_obj(check, snapshot, policy) { return true }
     if !required_specs.is_empty() { return !matches_any_spec(check, required_specs) }
-    if ignores_greptile_check(name, snapshot, policy) { return true }
-    is_non_blocking_with_reason(name, policy)
+    if ignores_greptile_check(check.name, snapshot, policy) { return true }
+    is_non_blocking_with_reason(check.name, policy)
 }
 
-pub fn is_blocking_check(check: std.json.Value, snapshot: ShipSnapshot, policy: ShipPolicy, required_specs: Vec<RequiredSpec>) -> bool {
+pub fn is_blocking_check(check: PrCheck, snapshot: ShipSnapshot, policy: ShipPolicy, required_specs: Vec<RequiredSpec>) -> bool {
     if is_optional_ship_check(check, snapshot, policy, required_specs) { return false }
     if required_specs.is_empty() {
         if greptile_app_check(check) { return false }
-        let name = check_name(check)
         for i in 0u64..policy.non_blocking_checks.len() {
-            if policy.non_blocking_checks[i].name == name { return false }
+            if policy.non_blocking_checks[i].name == check.name { return false }
         }
     }
     true
 }
 
-priv fn upper_trimmed(s: str) -> Option<str> {
+priv fn upper_trimmed_opt(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
     let t = s.trim()
     if t.is_empty() { .None } else { .Some(std.text.upper(t)) }
 }
 
 pub fn format_github_merge_state(snapshot: ShipSnapshot, pr_mergeable_state: Option<str> = .None) -> str {
-    let status = upper_trimmed(snapshot.merge_state_status)
-    let rest_state: Option<str> = match pr_mergeable_state { .Some(s) => upper_trimmed(s), .None => Option.None }
-    let mergeable = upper_trimmed(snapshot.mergeable)
+    let status = upper_trimmed_opt(snapshot.merge_state_status)
+    let rest_state = upper_trimmed_opt(pr_mergeable_state)
+    let mergeable = upper_trimmed_opt(snapshot.mergeable)
     let primary = if status is .Some(s) && s != "CLEAN" { s.clone() }
         else if rest_state is .Some(r) && r != "CLEAN" { r.clone() }
         else if mergeable is .Some(m) && m != "MERGEABLE" { m.clone() }
@@ -218,7 +211,7 @@ pub fn merge_state_not_clean_reason(snapshot: ShipSnapshot, policy: ShipPolicy =
         for i in 0u64..required_specs.len() {
             let spec = required_specs[i]
             let name = spec.context
-            let matching: Vec<std.json.Value> = []
+            let matching: Vec<PrCheck> = []
             for j in 0u64..on_head.len() {
                 if check_matches_required(on_head[j], spec) && !is_optional_ship_check(on_head[j], snapshot, policy, required_specs) {
                     matching.push(on_head[j].clone())
@@ -240,24 +233,22 @@ pub fn merge_state_not_clean_reason(snapshot: ShipSnapshot, policy: ShipPolicy =
         for i in 0u64..on_head.len() {
             let c = on_head[i]
             if is_optional_ship_check(c, snapshot, policy, required_specs) { continue }
-            let name = check_name(c)
-            let _ = head_blocking.insert(name.clone())
+            let _ = head_blocking.insert(c.name.clone())
             if check_passing(c) { continue }
             let st = if check_pending(c) { "ещё идёт" } else { "упала" }
-            if seen.insert("$name\0$st") { issues.push("$name — $st") }
+            if seen.insert("${c.name}\0$st") { issues.push("${c.name} — $st") }
         }
         for i in 0u64..snapshot.checks.len() {
             let c = snapshot.checks[i]
-            if mono_kit.json_str(c, "head") == .Some(head.clone()) || is_optional_ship_check(c, snapshot, policy, required_specs) { continue }
-            let name = check_name(c)
-            if !head_blocking.contains(name) && seen.insert("$name\0не запускалась") { issues.push("$name — не запускалась") }
+            if c.head == .Some(head.clone()) || is_optional_ship_check(c, snapshot, policy, required_specs) { continue }
+            if !head_blocking.contains(c.name) && seen.insert("${c.name}\0не запускалась") { issues.push("${c.name} — не запускалась") }
         }
     }
     let gh_state = format_github_merge_state(snapshot, pr_mergeable_state)
     let mss = snapshot.merge_state_status
     let rest_low = std.text.ascii_lower_str(pr_mergeable_state ?? "")
-    let structural = snapshot.mergeable == "CONFLICTING"
-        || mss == "DIRTY" || mss == "BEHIND" || mss == "DRAFT" || mss == "HAS_HOOKS"
+    let structural = snapshot.mergeable == .Some("CONFLICTING")
+        || mss == .Some("DIRTY") || mss == .Some("BEHIND") || mss == .Some("DRAFT") || mss == .Some("HAS_HOOKS")
         || rest_low == "dirty" || rest_low == "behind" || rest_low == "draft" || rest_low == "has_hooks"
     if !issues.is_empty() {
         let list_s = std.text.join(issues, ", ")
@@ -266,10 +257,10 @@ pub fn merge_state_not_clean_reason(snapshot: ShipSnapshot, policy: ShipPolicy =
     "merge state is not clean: состояние GitHub $gh_state"
 }
 
-priv fn is_thread_bot_author(user: Option<std.json.Value>, bot_names: Vec<str>, all_checks: Vec<std.json.Value>) -> bool {
+priv fn is_thread_bot_author(user: Option<GhUser>, bot_names: Vec<str>, all_checks: Vec<PrCheck>) -> bool {
     let .Some(u) = user else { return true }
-    if u.is_null() || mono_kit.json_str(u, "type") == .Some("Bot") { return true }
-    if mono_kit.json_str(u, "login") is .Some(l) {
+    if u.user_type == .Some("Bot") { return true }
+    if u.login is .Some(l) {
         if std.text.ascii_lower_str(l).ends_with("[bot]") { return true }
     }
     is_review_bot(.Some(u.clone()), bot_names, all_checks)
@@ -281,13 +272,13 @@ pub fn evaluate_ship(snapshot: ShipSnapshot, policy: ShipPolicy = ShipPolicy {})
     let head = snapshot.head
     let on_head = latest_checks_for_head(snapshot.checks, head)
     let head_names = Set.new<str>()
-    for i in 0u64..on_head.len() { let _ = head_names.insert(check_name(on_head[i])) }
+    for i in 0u64..on_head.len() { let _ = head_names.insert(on_head[i].name.clone()) }
     let required_specs = required_ship_check_specs(snapshot, policy)
 
     let blocking_count: u64 = 0u64
     for i in 0u64..on_head.len() {
         let ch = on_head[i]
-        let excl = is_bot_check_obj(ch, snapshot, policy) || (!matches_any_spec(ch, required_specs) && ignores_greptile_check(check_name(ch), snapshot, policy))
+        let excl = is_bot_check_obj(ch, snapshot, policy) || (!matches_any_spec(ch, required_specs) && ignores_greptile_check(ch.name, snapshot, policy))
         if !excl { blocking_count = blocking_count + 1u64 }
     }
     if !snapshot.rules_available && blocking_count == 0u64 { fail ship_fail(RULES_UNAVAILABLE_NO_CHECKS_REASON) }
@@ -303,27 +294,23 @@ pub fn evaluate_ship(snapshot: ShipSnapshot, policy: ShipPolicy = ShipPolicy {})
 
     for i in 0u64..snapshot.checks.len() {
         let ch = snapshot.checks[i]
-        if mono_kit.json_str(ch, "head") == .Some(head.clone()) { continue }
-        let name = check_name(ch)
-        let excl = is_bot_check_obj(ch, snapshot, policy) || (!matches_any_spec(ch, required_specs) && ignores_greptile_check(name, snapshot, policy))
-        if !excl && !head_names.contains(name) { fail ship_fail("check $name belongs to an old head") }
+        if ch.head == .Some(head.clone()) { continue }
+        let excl = is_bot_check_obj(ch, snapshot, policy) || (!matches_any_spec(ch, required_specs) && ignores_greptile_check(ch.name, snapshot, policy))
+        if !excl && !head_names.contains(ch.name) { fail ship_fail("check ${ch.name} belongs to an old head") }
     }
 
     for i in 0u64..on_head.len() {
         let ch = on_head[i]
-        let name = check_name(ch)
+        let name = ch.name.clone()
         let excl = is_bot_check_obj(ch, snapshot, policy) || (!matches_any_spec(ch, required_specs) && ignores_greptile_check(name, snapshot, policy))
         if excl { if !green_check(ch) { excluded_bot_failure = true }; continue }
         let pass = check_passing(ch)
         let non_blocking = is_non_blocking_with_reason(name, policy) || (!required_specs.is_empty() && !matches_any_spec(ch, required_specs))
         let terminal = check_terminal(ch)
-        let tn = mono_kit.json_str(ch, "__typename") ?? ""
-        let awaiting = if tn == "CheckRun" {
-            let st = mono_kit.json_str(ch, "status") ?? ""
-            st == "QUEUED" || st == "IN_PROGRESS" || st == "WAITING" || st == "PENDING" || st == "REQUESTED"
-        } else if tn == "StatusContext" {
-            let st = mono_kit.json_str(ch, "state") ?? ""
-            st == "PENDING" || st == "EXPECTED"
+        let awaiting = if ch.typename == "CheckRun" {
+            ch.status == .Some("QUEUED") || ch.status == .Some("IN_PROGRESS") || ch.status == .Some("WAITING") || ch.status == .Some("PENDING") || ch.status == .Some("REQUESTED")
+        } else if ch.typename == "StatusContext" {
+            ch.state == .Some("PENDING") || ch.state == .Some("EXPECTED")
         } else { false }
         if !(pass || (non_blocking && terminal) || awaiting) { fail ship_fail("check $name not green or accepted non-blocking") }
         if awaiting {
@@ -364,29 +351,29 @@ pub fn evaluate_ship(snapshot: ShipSnapshot, policy: ShipPolicy = ShipPolicy {})
     if snapshot.viewer.is_empty() { fail ship_fail("own review state unavailable") }
     for i in 0u64..snapshot.reviews.len() {
         let r = snapshot.reviews[i]
-        if mono_kit.json_str(r, "state") == .Some("PENDING") && mono_settings.path_str(r, "user.login") == .Some(snapshot.viewer.clone()) {
+        let rlogin: Option<str> = match r.user { .Some(u) => u.login.clone(), .None => .None }
+        if r.state == .Some("PENDING") && rlogin == .Some(snapshot.viewer.clone()) {
             fail ship_fail("unpublished own PENDING review")
         }
     }
     let sorted_reviews = snapshot.reviews.clone()
-    sorted_reviews.sort_by(|a: std.json.Value, b: std.json.Value| {
-        let ta = match mono_kit.json_str(a, "submitted_at") { .Some(s) => parse_iso_ms(s) ?? 0i64, .None => 0i64 }
-        let tb = match mono_kit.json_str(b, "submitted_at") { .Some(s) => parse_iso_ms(s) ?? 0i64, .None => 0i64 }
+    sorted_reviews.sort_by(|a: PrReview, b: PrReview| {
+        let ta = match a.submitted_at { .Some(s) => parse_iso_ms(s) ?? 0i64, .None => 0i64 }
+        let tb = match b.submitted_at { .Some(s) => parse_iso_ms(s) ?? 0i64, .None => 0i64 }
         if ta < tb { return std.Ordering.Less }
         if ta > tb { return std.Ordering.Greater }
-        let ia = match mono_settings.obj_get(a, "id") { .Some(v) => mono_settings.as_js_safe_int(v) ?? 0i64, .None => 0i64 }
-        let ib = match mono_settings.obj_get(b, "id") { .Some(v) => mono_settings.as_js_safe_int(v) ?? 0i64, .None => 0i64 }
+        let ia = a.id ?? 0i64
+        let ib = b.id ?? 0i64
         if ia < ib { std.Ordering.Less } else if ia > ib { std.Ordering.Greater } else { std.Ordering.Equal }
     })
     let decisions = Map.new<str, str>()
     let dec_order: Vec<str> = []
     for i in 0u64..sorted_reviews.len() {
         let r = sorted_reviews[i]
-        let st = mono_kit.json_str(r, "state") ?? ""
+        let st = r.state.clone() ?? ""
         if st != "APPROVED" && st != "CHANGES_REQUESTED" && st != "DISMISSED" { continue }
-        let login = mono_settings.path_str(r, "user.login") ?? ""
-        let rid_ok = match mono_settings.obj_get(r, "id") { .Some(v) => mono_settings.as_js_safe_int(v).is_some(), .None => false }
-        if login.is_empty() || !rid_ok { fail ship_fail("review decision identity unavailable") }
+        let login = match r.user { .Some(u) => u.login.clone() ?? "", .None => "" }
+        if login.is_empty() || r.id.is_none() { fail ship_fail("review decision identity unavailable") }
         if !decisions.contains(login) { dec_order.push(login.clone()) }
         decisions.insert(move login, move st)
     }
@@ -400,46 +387,42 @@ pub fn evaluate_ship(snapshot: ShipSnapshot, policy: ShipPolicy = ShipPolicy {})
     for i in 0u64..policy.recognized_bots.len() { if bn_seen.insert(policy.recognized_bots[i].clone()) { bot_names.push(policy.recognized_bots[i].clone()) } }
     for i in 0u64..snapshot.threads.len() {
         let thread = snapshot.threads[i]
-        if mono_settings.path_bool(thread, "isResolved") == .Some(true) { continue }
-        let comments = json_list_vec(mono_settings.obj_get(thread, "comments"))
-        let published: Vec<std.json.Value> = []
-        for j in 0u64..comments.len() {
-            if mono_settings.path_str(comments[j], "pullRequestReview.state") != .Some("PENDING") { published.push(comments[j].clone()) }
+        if thread.is_resolved { continue }
+        let published: Vec<PrThreadComment> = []
+        for j in 0u64..thread.comments.len() {
+            if thread.comments[j].review_state != .Some("PENDING") { published.push(thread.comments[j].clone()) }
         }
-        let started_by_human = if comments.is_empty() { true } else {
-            let u = opt_or(mono_settings.obj_get(comments[0u64], "author"), mono_settings.obj_get(comments[0u64], "user"))
-            !is_thread_bot_author(u, bot_names, snapshot.checks)
+        let started_by_human = if thread.comments.is_empty() { true } else {
+            !is_thread_bot_author(thread.comments[0u64].author, bot_names, snapshot.checks)
         }
         let human_last_word = if published.is_empty() { false } else {
             let last = published[published.len() - 1u64]
-            let u = opt_or(mono_settings.obj_get(last, "author"), mono_settings.obj_get(last, "user"))
-            let ul: Option<str> = match u { .Some(uv) => mono_kit.json_str(uv, "login"), .None => Option.None }
-            !is_thread_bot_author(u, bot_names, snapshot.checks) && !is_ship_reply(ul, mono_kit.json_str(last, "body"), .Some(snapshot.viewer.clone()))
+            let ul: Option<str> = match last.author { .Some(u) => u.login.clone(), .None => .None }
+            !is_thread_bot_author(last.author, bot_names, snapshot.checks) && !is_ship_reply(ul, last.body, .Some(snapshot.viewer.clone()))
         }
         let urgent_bot = for j in 0u64..published.len() {
             let c = published[j]
-            let u = opt_or(mono_settings.obj_get(c, "author"), mono_settings.obj_get(c, "user"))
-            let ul: Option<str> = match u { .Some(uv) => mono_kit.json_str(uv, "login"), .None => Option.None }
-            let body = mono_kit.json_str(c, "body") ?? ""
-            if !is_ship_reply(ul, .Some(body.clone()), .Some(snapshot.viewer.clone())) && urgent_remark(body) { break true }
+            let ul: Option<str> = match c.author { .Some(u) => u.login.clone(), .None => .None }
+            if !is_ship_reply(ul, c.body, .Some(snapshot.viewer.clone())) && urgent_remark(c.body) { break true }
         } else { false }
         if started_by_human || human_last_word || urgent_bot {
-            fail ship_fail("unresolved thread ${mono_kit.json_str(thread, "id") ?? ""}")
+            fail ship_fail("unresolved thread ${thread.id}")
         }
     }
 
     let mergeable = snapshot.mergeable
     let mss = snapshot.merge_state_status
-    if mergeable == "CONFLICTING" || mss == "DIRTY" || mss == "BEHIND" || mss == "DRAFT" || mss == "HAS_HOOKS" {
+    if mergeable == .Some("CONFLICTING") || mss == .Some("DIRTY") || mss == .Some("BEHIND") || mss == .Some("DRAFT") || mss == .Some("HAS_HOOKS") {
         fail ship_fail(merge_state_not_clean_reason(snapshot, policy))
     }
     if pending_reason is .Some(pr_msg) {
-        if (mss == "CLEAN" || mss == "UNSTABLE" || mss == "BLOCKED" || mss == "UNKNOWN") && (mergeable == "MERGEABLE" || mergeable == "UNKNOWN") {
+        if (mss == .Some("CLEAN") || mss == .Some("UNSTABLE") || mss == .Some("BLOCKED") || mss == .Some("UNKNOWN"))
+            && (mergeable == .Some("MERGEABLE") || mergeable == .Some("UNKNOWN")) {
             fail ship_pending(pr_msg)
         }
     }
-    if mergeable == "UNKNOWN" || mss == "UNKNOWN" { fail ship_pending("mergeability pending (UNKNOWN)") }
-    if !(mergeable == "MERGEABLE" && (mss == "CLEAN" || (mss == "UNSTABLE" && (accepted_failure || excluded_bot_failure)))) {
+    if mergeable == .Some("UNKNOWN") || mss == .Some("UNKNOWN") { fail ship_pending("mergeability pending (UNKNOWN)") }
+    if !(mergeable == .Some("MERGEABLE") && (mss == .Some("CLEAN") || (mss == .Some("UNSTABLE") && (accepted_failure || excluded_bot_failure)))) {
         fail ship_fail(merge_state_not_clean_reason(snapshot, policy))
     }
     "all ship conditions satisfied"
@@ -450,15 +433,14 @@ pub fn ship_report_from_pr(repo: str, number: u64, issue: Option<str>, head: str
     let pr_url = "https://github.com/$repo/pull/$number"
     let latest_idx = Map.new<str, u64>()
     let latest_at: Vec<Option<i64>> = []
-    let latest_checks: Vec<std.json.Value> = []
+    let latest_checks: Vec<PrCheck> = []
     for i in 0u64..snapshot.checks.len() {
         let ch = snapshot.checks[i]
-        if !head.is_empty() && mono_kit.json_str(ch, "head") != .Some(head.clone()) { continue }
-        let name = check_name(ch)
-        let at_raw = opt_or(opt_or(mono_kit.json_str(ch, "completedAt"), mono_kit.json_str(ch, "startedAt")), mono_kit.json_str(ch, "createdAt"))
-        let at: Option<i64> = match at_raw { .Some(ts) => parse_iso_ms(ts), .None => Option.None }
-        match latest_idx.lookup(name) {
-            .None => { latest_idx.insert(move name, latest_checks.len()); latest_checks.push(ch.clone()); latest_at.push(at) },
+        if !head.is_empty() && ch.head != .Some(head.clone()) { continue }
+        let at_raw = opt_or(opt_or(ch.completed_at.clone(), ch.started_at.clone()), ch.created_at.clone())
+        let at: Option<i64> = match at_raw { .Some(ts) => parse_iso_ms(ts), .None => .None }
+        match latest_idx.lookup(ch.name) {
+            .None => { latest_idx.insert(ch.name.clone(), latest_checks.len()); latest_checks.push(ch.clone()); latest_at.push(at) },
             .Some(pos) => {
                 let replace = match (at, latest_at[pos]) { (.Some(a), .Some(b)) => a >= b, (.None, .Some(_)) => false, _ => true }
                 if replace { latest_checks[pos] = ch.clone(); latest_at[pos] = at }
@@ -470,30 +452,29 @@ pub fn ship_report_from_pr(repo: str, number: u64, issue: Option<str>, head: str
     let pending: Vec<str> = []
     for i in 0u64..latest_checks.len() {
         let c = latest_checks[i]
-        if mono_kit.json_str(c, "__typename") == .Some("StatusContext") {
-            let st = mono_kit.json_str(c, "state") ?? ""
-            if st == "SUCCESS" { passed = passed + 1u64 }
-            if st == "FAILURE" || st == "ERROR" { failed.push(check_name(c)) }
-            if st == "PENDING" || st == "EXPECTED" { pending.push(check_name(c)) }
+        if c.typename == "StatusContext" {
+            if c.state == .Some("SUCCESS") { passed = passed + 1u64 }
+            if c.state == .Some("FAILURE") || c.state == .Some("ERROR") { failed.push(c.name.clone()) }
+            if c.state == .Some("PENDING") || c.state == .Some("EXPECTED") { pending.push(c.name.clone()) }
         } else {
-            let st = mono_kit.json_str(c, "status") ?? ""
-            let conc = mono_kit.json_str(c, "conclusion") ?? ""
-            if st == "COMPLETED" && conc == "SUCCESS" { passed = passed + 1u64 }
-            if st == "COMPLETED" && conc != "SUCCESS" && conc != "SKIPPED" && conc != "NEUTRAL" { failed.push(check_name(c)) }
-            if st != "COMPLETED" { pending.push(check_name(c)) }
+            if c.status == .Some("COMPLETED") && c.conclusion == .Some("SUCCESS") { passed = passed + 1u64 }
+            if c.status == .Some("COMPLETED") && c.conclusion != .Some("SUCCESS") && c.conclusion != .Some("SKIPPED") && c.conclusion != .Some("NEUTRAL") { failed.push(c.name.clone()) }
+            if c.status != .Some("COMPLETED") { pending.push(c.name.clone()) }
         }
     }
     let unresolved: u64 = 0u64
     for i in 0u64..snapshot.threads.len() {
-        if mono_settings.path_bool(snapshot.threads[i], "isResolved") != .Some(true) { unresolved = unresolved + 1u64 }
+        if !snapshot.threads[i].is_resolved { unresolved = unresolved + 1u64 }
     }
+    let merge_state = snapshot.merge_state_status ?? "UNKNOWN"
+    let mergeable = snapshot.mergeable ?? "UNKNOWN"
     let lines: Vec<str> = ["PR: $pr_url"]
     if issue is .Some(iss) { lines.push("Задача: $iss") }
     if !head.is_empty() { lines.push("Head SHA: $head") }
     let fail_part = if !failed.is_empty() { "; упало: ${std.text.join(failed, ", ")}" } else { "" }
     let pend_part = if !pending.is_empty() { "; идёт: ${std.text.join(pending, ", ")}" } else { "" }
     lines.push("Проверки: $passed из ${latest_checks.len()} прошли$fail_part$pend_part")
-    lines.push("Слияние: ${snapshot.merge_state_status} (${snapshot.mergeable}); нерешённых обсуждений: $unresolved; комментариев ботов: ${snapshot.bot_comments.len()}")
+    lines.push("Слияние: $merge_state ($mergeable); нерешённых обсуждений: $unresolved; комментариев ботов: ${snapshot.bot_comments.len()}")
 
     let cb = std.json.object()
     cb.push("total", std.json.Value.from_u64(latest_checks.len()))
@@ -510,8 +491,8 @@ pub fn ship_report_from_pr(repo: str, number: u64, issue: Option<str>, head: str
     b.push("checks", cb.finish())
     b.push("unresolvedThreads", std.json.Value.from_u64(unresolved))
     b.push("botComments", std.json.Value.from_u64(snapshot.bot_comments.len()))
-    b.push("mergeState", mono_settings.jstr(snapshot.merge_state_status))
-    b.push("mergeable", mono_settings.jstr(snapshot.mergeable))
+    b.push("mergeState", mono_settings.jstr(merge_state))
+    b.push("mergeable", mono_settings.jstr(mergeable))
     b.push("targetVerification", std.json.Value.Null)
     b.push("preflight", std.json.Value.Null)
     b.push("summary", mono_settings.jstr(std.text.join(lines, "\n")))
@@ -532,9 +513,10 @@ pub fn direct_ship_gate_eval(repo: str, number: u64, head: str, issue: Option<st
         .Ok(_) => {
             let passed = match mono_settings.get_path(pr_report, "checks.passed") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
             let total = match mono_settings.get_path(pr_report, "checks.total") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let ms = snapshot.merge_state_status ?? "UNKNOWN"
             DirectGateOutcome {
                 ship: "green",
-                ship_reason: "PR $repo#$number ready on ${snapshot.head}; $passed/$total checks passed; merge=${snapshot.merge_state_status}",
+                ship_reason: "PR $repo#$number ready on ${snapshot.head}; $passed/$total checks passed; merge=$ms",
                 pr_report,
             }
         },
@@ -549,7 +531,7 @@ pub fn failed_ci_blockers(snapshot: ShipSnapshot, head: str, policy: ShipPolicy 
     for i in 0u64..on_head.len() {
         let ch = on_head[i]
         if is_blocking_check(ch, snapshot, policy, required_specs) && check_failed(ch) {
-            blockers.push("failed CI on head: CI check failed: ${check_name(ch)}")
+            blockers.push("failed CI on head: CI check failed: ${ch.name}")
         }
     }
     blockers
@@ -569,7 +551,7 @@ pub fn check_ready_checks(snapshot: ShipSnapshot, head: str, policy: ShipPolicy 
     for i in 0u64..on_head.len() {
         let ch = on_head[i]
         if !is_blocking_check(ch, snapshot, policy, required_specs) { continue }
-        let name = check_name(ch)
+        let name = ch.name.clone()
         if check_failed(ch) || (!check_pending(ch) && !check_passing(ch)) {
             if failed_set.insert(name.clone()) { failed.push(move name) }
         } else if check_pending(ch) {
@@ -589,22 +571,21 @@ pub fn check_ready_checks(snapshot: ShipSnapshot, head: str, policy: ShipPolicy 
     deferred
 }
 
-pub fn mention_needed(snapshot: ShipSnapshot, issue_comments: Vec<std.json.Value>, ship_bot_mode: Option<str>, mention: str = "@greptileai") -> bool {
+pub fn mention_needed(snapshot: ShipSnapshot, issue_comments: Vec<IssueComment>, ship_bot_mode: Option<str>, mention: str = "@greptileai") -> bool {
     if ship_bot_mode == .Some("none") && mentions_greptile(mention) { return false }
     for i in 0u64..snapshot.checks.len() {
-        if mono_kit.json_str(snapshot.checks[i], "head") == .Some(snapshot.head.clone()) && is_bot_login(.Some(check_name(snapshot.checks[i]))) {
+        if snapshot.checks[i].head == .Some(snapshot.head.clone()) && is_bot_login(.Some(snapshot.checks[i].name.clone())) {
             return false
         }
     }
     for i in 0u64..snapshot.reviews.len() {
-        if is_bot_login(mono_settings.path_str(snapshot.reviews[i], "user.login"))
-            && mono_kit.json_str(snapshot.reviews[i], "commit_id") == .Some(snapshot.head.clone()) {
+        let rlogin: Option<str> = match snapshot.reviews[i].user { .Some(u) => u.login.clone(), .None => .None }
+        if is_bot_login(rlogin) && snapshot.reviews[i].commit_id == .Some(snapshot.head.clone()) {
             return false
         }
     }
     for i in 0u64..issue_comments.len() {
-        let body = mono_kit.json_str(issue_comments[i], "body") ?? ""
-        if body.contains(SHIP_MARKER) && body.contains(snapshot.head) { return false }
+        if issue_comments[i].body.contains(SHIP_MARKER) && issue_comments[i].body.contains(snapshot.head) { return false }
     }
     true
 }

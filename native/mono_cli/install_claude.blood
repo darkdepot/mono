@@ -417,21 +417,7 @@ priv fn read_user_installed_from_registry(place: str) -> Option<ClaudeInstalledE
 
 priv fn claude_env_with_working_git(place: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let overrides: Vec<(str, str)> = [("CLAUDE_CONFIG_DIR", place.clone())]
-    let plan = mono_kit.inspect_working_git_path()
-    if plan.bypassed_shim && plan.first_shim_index >= 0i64 {
-        if plan.git_bin is .Some(gb) {
-            if (try std.path.parent_in(.Posix, gb)) is .Ok(git_dir) {
-                let next_dirs: Vec<str> = []
-                let insert_at = plan.first_shim_index.to_u64()
-                for i in 0u64..plan.dirs.len() {
-                    if i == insert_at { next_dirs.push(git_dir.clone()) }
-                    next_dirs.push(plan.dirs[i].clone())
-                }
-                overrides.push(("PATH", std.text.join(next_dirs, ":")))
-            }
-        }
-    }
-    mono_kit.env_with_overrides(overrides)
+    mono_kit.with_working_git_path(overrides) ?? mono_kit.env_with_overrides(overrides)
 }
 
 priv fn run_claude(place: str, args: Vec<str>, track: Option<ChildTrack> = .None) -> mono_kit.RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {

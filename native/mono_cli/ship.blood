@@ -79,17 +79,20 @@ pub fn product_root(worktree: Option<str>) -> str needs { std.sys.Fs, std.sys.En
     std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
 }
 
-priv fn check_line_state(check: std.json.Value) -> str {
-    if mono_kit.json_str(check, "__typename") == .Some("StatusContext") {
-        let st = mono_kit.json_str(check, "state") ?? ""
-        return if st == "SUCCESS" { "passed" } else if st == "PENDING" || st == "EXPECTED" { "running" } else { "failed" }
+priv fn check_line_state(check: mono_github.PrCheck) -> str {
+    if check.typename == "StatusContext" {
+        return if check.state == .Some("SUCCESS") { "passed" }
+            else if check.state == .Some("PENDING") || check.state == .Some("EXPECTED") { "running" }
+            else { "failed" }
     }
-    if mono_kit.json_str(check, "status") != .Some("COMPLETED") { return "running" }
-    let conc = mono_kit.json_str(check, "conclusion") ?? ""
-    if conc == "SUCCESS" { "passed" } else if conc == "SKIPPED" { "skipped" } else if conc == "NEUTRAL" { "neutral" } else { "failed" }
+    if check.status != .Some("COMPLETED") { return "running" }
+    if check.conclusion == .Some("SUCCESS") { "passed" }
+    else if check.conclusion == .Some("SKIPPED") { "skipped" }
+    else if check.conclusion == .Some("NEUTRAL") { "neutral" }
+    else { "failed" }
 }
 
-pub fn checks_line(checks: Vec<std.json.Value>, head: str, deferred: Vec<str> = [], language: str = "ru") -> str {
+pub fn checks_line(checks: Vec<mono_github.PrCheck>, head: str, deferred: Vec<str> = [], language: str = "ru") -> str {
     let on_head = mono_github.latest_checks_for_head(checks, head)
     let passed: Vec<str> = []
     let skipped: Vec<str> = []
@@ -98,13 +101,12 @@ pub fn checks_line(checks: Vec<std.json.Value>, head: str, deferred: Vec<str> = 
     let running: Vec<str> = []
     for i in 0u64..on_head.len() {
         let ch = on_head[i]
-        let name = mono_github.check_name(ch)
         match check_line_state(ch) {
-            "passed" => passed.push(move name),
-            "skipped" => skipped.push(move name),
-            "neutral" => neutral.push(move name),
-            "running" => running.push(move name),
-            _ => failed.push(move name),
+            "passed" => passed.push(ch.name.clone()),
+            "skipped" => skipped.push(ch.name.clone()),
+            "neutral" => neutral.push(ch.name.clone()),
+            "running" => running.push(ch.name.clone()),
+            _ => failed.push(ch.name.clone()),
         }
     }
     let is_en = language != "ru"
@@ -126,7 +128,7 @@ pub fn checks_line(checks: Vec<std.json.Value>, head: str, deferred: Vec<str> = 
 
 pub fn body_author(
     text: str,
-    checks: Vec<std.json.Value>,
+    checks: Vec<mono_github.PrCheck>,
     head: str,
     deferred: Vec<str> = [],
     issue: Option<str> = .None,
@@ -180,17 +182,19 @@ priv fn decode_base64_utf8(raw: str) -> str fails { mono_github.ShipErr } {
 }
 
 priv fn read_base_repo_json(repo: str, base: str, rel_path: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_github.ShipErr } {
-    let file = match (try mono_github.run_gh_json(["api", "--method", "GET", "repos/$repo/contents/$rel_path?ref=$base"])) {
+    let raw = match (try mono_github.run_gh_json(["api", "--method", "GET", "repos/$repo/contents/$rel_path?ref=$base"])) {
         .Ok(v) => v,
         .Err(err) => {
             if err.http_status == .Some(404u16) || err.stderr.contains("(HTTP 404)") { return .None }
             fail err
         },
     }
-    if mono_kit.json_str(file, "type") != .Some("file") || mono_kit.json_str(file, "encoding") != .Some("base64") {
+    let file = mono_github.expect_obj(raw, "repo contents")?
+    if mono_github.opt_null_str(file, "type", "contents.type")? != .Some("file")
+        || mono_github.opt_null_str(file, "encoding", "contents.encoding")? != .Some("base64") {
         fail mono_github.ship_fail("base settings unavailable")
     }
-    let .Some(content) = mono_kit.json_str(file, "content") else { fail mono_github.ship_fail("base settings unavailable") }
+    let .Some(content) = mono_github.opt_null_str(file, "content", "contents.content")? else { fail mono_github.ship_fail("base settings unavailable") }
     let decoded = decode_base64_utf8(content)?
     let cfg = mono_kit.parse_json(decoded) catch { e => fail mono_github.ship_from_cmd(e) }
     if !cfg.is_object() { fail mono_github.ship_fail("base settings must be a JSON object") }
@@ -201,8 +205,15 @@ priv fn standalone_policy(repo: str, snapshot: mono_github.ShipSnapshot, default
     if !mono_github.is_sha40(snapshot.base_ref_oid) || !mono_github.is_sha40(snapshot.head) {
         fail mono_github.ship_fail("PR base and head are required")
     }
-    let cmp = mono_github.run_gh_json(["api", "--method", "GET", "repos/$repo/compare/${snapshot.base_ref_oid}...${snapshot.head}?per_page=1"])?
-    let base = mono_settings.path_str(cmp, "merge_base_commit.sha") ?? ""
+    let cmp = mono_github.expect_obj(
+        mono_github.run_gh_json(["api", "--method", "GET", "repos/$repo/compare/${snapshot.base_ref_oid}...${snapshot.head}?per_page=1"])?,
+        "compare",
+    )?
+    let mb = mono_github.opt_null_obj(cmp, "merge_base_commit", "compare.merge_base_commit")?
+    let base = match mb {
+        .Some(m) => mono_github.opt_null_str(m, "sha", "compare.merge_base_commit.sha")? ?? "",
+        .None => "",
+    }
     if !mono_github.is_sha40(base) { fail mono_github.ship_fail("PR merge base unavailable") }
 
     let cfg_opt: Option<std.json.Value> = Option.None
@@ -232,9 +243,9 @@ priv fn read_pr_state(repo: str, number: u64, recognized_bots: Vec<str>) -> (mon
 }
 
 priv fn leave_draft(repo: str, number: u64, head: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_github.ShipErr } {
-    let live_head = mono_settings.path_str(mono_github.run_gh_json(["api", "repos/$repo/pulls/$number"])?, "head.sha")
-    if live_head != .Some(head.clone()) {
-        fail mono_github.ship_fail("stays draft: expected PR head $head, found ${live_head ?? "unavailable"}")
+    let pr = mono_github.decode_rest_pr(mono_github.run_gh_json(["api", "repos/$repo/pulls/$number"])?)?
+    if pr.head_sha != .Some(head.clone()) {
+        fail mono_github.ship_fail("stays draft: expected PR head $head, found ${pr.head_sha ?? "unavailable"}")
     }
     let _ = mono_github.run_gh_raw(["pr", "ready", "$number", "--repo", repo.clone()])?
 }
@@ -255,7 +266,7 @@ priv fn run_ship_body(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys
     let pr_num = parse_pr_number(flags.lookup("pr"))?
     let head = flags.lookup("head") ?? ""
     let recognized = mono_github.recognized_bots_from_defaults(load_pack_defaults()?)
-    let pr = mono_github.run_gh_json(["api", "repos/$repo/pulls/$pr_num"])?
+    let pr = mono_github.decode_rest_pr(mono_github.run_gh_json(["api", "repos/$repo/pulls/$pr_num"])?)?
     let snapshot = mono_github.read_ship_snapshot(repo, pr_num, recognized)?
     if snapshot.head != head { fail mono_github.ship_fail("PR head moved: ${snapshot.head}") }
     let text = mono_kit.read_text(flags.lookup("file") ?? "") catch { e => fail mono_github.ship_from_cmd(e) }
@@ -268,7 +279,7 @@ priv fn run_ship_body(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys
     }
     let lang = pr_language(product_root(flags.lookup("worktree"))?)
     let (line, author) = body_author(text, snapshot.checks, head, deferred, flags.lookup("issue"), lang)
-    let body = compose_body(author, mono_kit.json_str(pr, "body") ?? "")
+    let body = compose_body(author, pr.body)
     let (tmp_dir, body_file) = make_ship_temp_file("ship-pr-body-", "body.md", body)?
     let edit_res = try mono_github.run_gh_raw(["pr", "edit", "$pr_num", "--repo", repo, "--body-file", body_file])
     let _ = try mono_kit.remove_tree(tmp_dir)
@@ -306,7 +317,7 @@ priv fn evaluate_ready_ship(
                 pr_report: mono_github.ship_report_from_pr(repo, number, issue, ship_snap.head, ship_snap),
             }
         }
-        if ship_snap.is_draft || ship_snap.merge_state_status == "DRAFT" {
+        if ship_snap.is_draft || ship_snap.merge_state_status == .Some("DRAFT") {
             return mono_github.DirectGateOutcome {
                 ship: "pending",
                 ship_reason: "PR merge state still reflecting draft exit",
@@ -336,9 +347,9 @@ priv fn run_ship_ready(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sy
             mono_github.opt_or(
                 mono_github.opt_or(
                     flags.lookup("issue"),
-                    mono_github.extract_issue_key(mono_settings.path_str(pubs.pr, "head.ref") ?? ""),
+                    mono_github.extract_issue_key(pubs.pr.head_ref ?? ""),
                 ),
-                mono_github.extract_issue_key(mono_kit.json_str(pubs.pr, "title") ?? ""),
+                mono_github.extract_issue_key(pubs.pr.title ?? ""),
             ),
             mono_github.extract_issue_key(snapshot.head_ref_name),
         ),
@@ -387,10 +398,10 @@ priv fn run_ship_mention(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.
             mono_kit.write_out_line("{\"mentioned\":false}") catch { e => fail mono_github.ship_from_cmd(e) }
             return
         }
-        let current = mono_github.run_gh_json(["api", "repos/$repo/pulls/$pr_num"])?
-        if mono_settings.path_str(current, "head.sha") != .Some(snapshot.head.clone())
-            || mono_kit.json_str(current, "state") != .Some("open")
-            || mono_settings.path_bool(current, "draft") != .Some(false) {
+        let current = mono_github.decode_rest_pr(mono_github.run_gh_json(["api", "repos/$repo/pulls/$pr_num"])?)?
+        if current.head_sha != .Some(snapshot.head.clone())
+            || current.state != .Some("open")
+            || current.draft != .Some(false) {
             fail mono_github.ship_fail("PR must be open on this head and out of draft")
         }
         let _ = mono_github.run_gh_raw(["pr", "comment", "$pr_num", "--repo", repo, "--body", "${mono_github.SHIP_MARKER}\n$mention review ${snapshot.head}"])?

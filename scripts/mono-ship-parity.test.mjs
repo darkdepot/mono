@@ -153,15 +153,21 @@ function setupMockGh(dir, scenario) {
   if (args.some(a => a.includes('/issues/') && a.endsWith('/comments'))) {
     st.issueCommentsReads = (st.issueCommentsReads ?? 0) + 1;
     save();
+    if (s.rawIssueComments !== undefined) send(s.rawIssueComments);
     if (s.thirdIssueComments && st.issueCommentsReads >= 3) send([s.thirdIssueComments]);
     send([st.postedComments]);
   }
   if (args.some(a => a.includes('/pulls/') && a.endsWith('/comments'))) {
     if (s.reviewCommentsStatus) fail(s.reviewCommentsStatus, 'Bad Gateway');
+    if (s.rawReviewComments !== undefined) send(s.rawReviewComments);
     send([s.reviewComments || []]);
   }
-  if (args.some(a => a.includes('/pulls/') && a.endsWith('/reviews'))) send([s.reviews || []]);
+  if (args.some(a => a.includes('/pulls/') && a.endsWith('/reviews'))) {
+    if (s.rawReviews !== undefined) send(s.rawReviews);
+    send([s.reviews || []]);
+  }
   if (args.some(a => /repos\\/[^/]+\\/[^/]+\\/pulls\\/\\d+$/.test(a))) {
+    if (s.rawRestPr !== undefined) send(s.rawRestPr);
     send({
       number: 12,
       state: s.prState ?? 'open',
@@ -169,7 +175,7 @@ function setupMockGh(dir, scenario) {
       head: { sha: s.restPrHead ?? s.head, ref: s.pr?.ref ?? 'sasha/mono-1556' },
       title: s.pr?.title ?? 'MONO-1556 test',
       html_url: 'https://github.com/owner/repo/pull/12',
-      body: s.pr?.body ?? '',
+      body: s.pr && Object.prototype.hasOwnProperty.call(s.pr, 'body') ? s.pr.body : '',
       user: { login: 'owner' },
       created_at: '2026-12-23T08:00:00Z',
     });
@@ -192,12 +198,22 @@ function setupMockGh(dir, scenario) {
     });
     send({ data: { repository: { object: { committedDate: '2026-12-23T00:00:00Z', statusCheckRollup: { contexts: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
   }
+  if (query.includes('PullRequestReviewThread')) {
+    const idArg = args.find(a => a.startsWith('id=')) || '';
+    const tid = idArg.slice('id='.length);
+    const page = (s.threadCommentPages || {})[tid] ?? { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+    send({ data: { node: { comments: page } } });
+  }
   if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
   if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: s.threads || [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
   const isDraft = s.draftBeforeReady ? !st.ready : false;
   const mergeStateStatus = st.ready
     ? (s.mergeStateAfterReady ?? 'CLEAN')
     : (isDraft ? 'DRAFT' : (s.mergeStateAfterReady ?? 'CLEAN'));
+  const bpr = st.ready && Object.prototype.hasOwnProperty.call(s, 'branchProtectionRuleAfterReady')
+    ? s.branchProtectionRuleAfterReady
+    : (s.branchProtectionRule ?? null);
+  const mergeable = Object.prototype.hasOwnProperty.call(s, 'mergeable') ? s.mergeable : 'MERGEABLE';
   send({
     data: {
       repository: {
@@ -211,10 +227,10 @@ function setupMockGh(dir, scenario) {
           isDraft,
           author: { login: 'owner' },
           mergeStateStatus,
-          mergeable: s.mergeable ?? 'MERGEABLE',
+          mergeable,
           baseRefName: 'main',
           baseRefOid: s.baseTip,
-          baseRef: { branchProtectionRule: s.branchProtectionRule ?? null },
+          baseRef: { branchProtectionRule: bpr },
         },
       },
     },
@@ -412,6 +428,202 @@ test('body preserves CRLF blank line after stripping author Checks line', (t) =>
   }, scratch);
   assert.equal(nat.res.status, 0, `body-crlf failed: ${nat.res.stdout} ${nat.res.stderr}`);
   assert.ok(nat.state.editedBody.includes('🐱 ок\r\n\r\nЗадача: MONO-1'), `CRLF blank line lost in:\n${JSON.stringify(nat.state.editedBody)}`);
+});
+
+test('strict GitHub JSON boundary rejects malformed types/nulls across all 5 cases and preserves valid nulls', (t) => {
+  const nativeEnv = getNativeEnv();
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-strict-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const head = fixture.head;
+  const runNative = (cmd, args, opts) => spawnSync(nativeEnv.bin, ['ship', cmd, ...args], opts);
+  const readyArgs = ['--repo', 'owner/repo', '--pr', '12', '--head', head];
+
+  // Case 1a: Two CheckRuns of the same app with numeric name 101 (FAILURE) and 102 (SUCCESS) must fail, not collapse to ""
+  const c1a = runScenario(runNative, {
+    id: 'strict-1a-numeric-check-name',
+    command: 'ready',
+    args: readyArgs,
+    draftBeforeReady: true,
+    checks: [
+      { __typename: 'CheckRun', name: 101, status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2026-12-23T10:00:00Z', databaseId: 10 },
+      { __typename: 'CheckRun', name: 102, status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:01:00Z', databaseId: 11 },
+    ],
+  }, scratch);
+  assert.equal(c1a.res.status, 1, `1a expected exit 1: ${c1a.res.stdout}`);
+  assert.equal(c1a.state.ready, false);
+
+  // Case 1b: StatusContext with numeric creator.login must fail
+  const c1b = runScenario(runNative, {
+    id: 'strict-1b-numeric-creator-login',
+    command: 'ready',
+    args: readyArgs,
+    draftBeforeReady: true,
+    checks: [
+      { __typename: 'StatusContext', context: 'deploy', state: 'SUCCESS', creator: { __typename: 'Bot', login: 101 } },
+    ],
+  }, scratch);
+  assert.equal(c1b.res.status, 1, `1b expected exit 1: ${c1b.res.stdout}`);
+  assert.equal(c1b.state.ready, false);
+
+  // Case 2a/b: Non-array requiredStatusCheckContexts / requiredStatusChecks stops BEFORE ready
+  for (const [id, bpr] of [
+    ['strict-2a-bpr-contexts-obj', { requiredStatusCheckContexts: { context: 'build' } }],
+    ['strict-2b-bpr-checks-str', { requiredStatusChecks: 'build' }],
+  ]) {
+    const r = runScenario(runNative, {
+      id,
+      command: 'ready',
+      args: readyArgs,
+      draftBeforeReady: true,
+      rules: [],
+      rollupNull: true,
+      branchProtectionRule: bpr,
+    }, scratch);
+    assert.equal(r.res.status, 1, `${id} expected exit 1 before ready: ${r.res.stdout}`);
+    assert.equal(r.state.ready, false, `${id} must not leave draft`);
+  }
+
+  // Case 2c/d: Same malformed BPR only on second read AFTER ready -> ship: "fail" (not "green" or "pending")
+  for (const [id, bprAfter] of [
+    ['strict-2c-after-ready-contexts-obj', { requiredStatusCheckContexts: { context: 'build' } }],
+    ['strict-2d-after-ready-checks-str', { requiredStatusChecks: 'build' }],
+  ]) {
+    const r = runScenario(runNative, {
+      id,
+      command: 'ready',
+      args: readyArgs,
+      draftBeforeReady: true,
+      rules: [],
+      rollupNull: true,
+      branchProtectionRule: null,
+      branchProtectionRuleAfterReady: bprAfter,
+    }, scratch);
+    assert.equal(r.res.status, 0, `${id} expected JSON ship outcome: ${r.res.stdout} ${r.res.stderr}`);
+    assert.equal(r.state.ready, true);
+    const parsed = JSON.parse(r.res.stdout);
+    assert.equal(parsed.ship, 'fail', `${id} expected ship=fail, got ${r.res.stdout}`);
+  }
+
+  // Case 3a: /pulls/12/reviews = [[null]] fails before ready
+  const c3a = runScenario(runNative, {
+    id: 'strict-3a-reviews-null',
+    command: 'ready',
+    args: readyArgs,
+    draftBeforeReady: true,
+    checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    rawReviews: [[null]],
+  }, scratch);
+  assert.equal(c3a.res.status, 1, `3a expected exit 1: ${c3a.res.stdout}`);
+  assert.equal(c3a.state.ready, false);
+
+  // Case 3b: /issues/12/comments = [[null]] and /pulls/12/comments = [[null]] with --mention @devin must fail with 0 publications
+  for (const [id, extra] of [
+    ['strict-3b-issue-comments-null', { rawIssueComments: [[null]] }],
+    ['strict-3b-review-comments-null', { rawReviewComments: [[null]] }],
+  ]) {
+    const r = runScenario(runNative, {
+      id,
+      command: 'mention',
+      args: ['--repo', 'owner/repo', '--pr', '12', '--mention', '@devin'],
+      baseConfig: { orchestration: { ship: { greptile: { mode: 'none' } } } },
+      ...extra,
+    }, scratch);
+    assert.equal(r.res.status, 1, `${id} expected exit 1: ${r.res.stdout}`);
+    assert.equal(r.state.postedComments.length, 0, `${id} must not publish`);
+  }
+
+  // Case 3c: Bot comment with body: 13 must fail
+  const c3c = runScenario(runNative, {
+    id: 'strict-3c-bot-body-number',
+    command: 'ready',
+    args: readyArgs,
+    draftBeforeReady: true,
+    checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    rawIssueComments: [[{ id: 1, node_id: 'IC_1', body: 13, user: { login: 'greptile-apps[bot]', type: 'Bot' }, created_at: '2026-12-23T10:00:00Z' }]],
+  }, scratch);
+  assert.equal(c3c.res.status, 1, `3c expected exit 1: ${c3c.res.stdout}`);
+  assert.equal(c3c.state.ready, false);
+
+  // Case 4a/b/c: Unresolved reviewThread with [null], [greptile, null], or null on continuation page must fail
+  const greptileComment = {
+    id: 'C1',
+    body: 'Minor suggestion',
+    publishedAt: '2026-12-23T10:00:00Z',
+    author: { login: 'greptile-apps[bot]' },
+    pullRequestReview: { state: 'COMMENTED' },
+  };
+  for (const [id, threads, threadCommentPages] of [
+    ['strict-4a-thread-null', [{ id: 'TH1', isResolved: false, comments: { nodes: [null], pageInfo: { hasNextPage: false, endCursor: null } } }], {}],
+    ['strict-4b-thread-tail-null', [{ id: 'TH1', isResolved: false, comments: { nodes: [greptileComment, null], pageInfo: { hasNextPage: false, endCursor: null } } }], {}],
+    ['strict-4c-thread-page-null', [{ id: 'TH1', isResolved: false, comments: { nodes: [greptileComment], pageInfo: { hasNextPage: true, endCursor: 'CUR1' } } }], { TH1: { nodes: [null], pageInfo: { hasNextPage: false, endCursor: null } } }],
+  ]) {
+    const r = runScenario(runNative, {
+      id,
+      command: 'ready',
+      args: readyArgs,
+      draftBeforeReady: true,
+      checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+      threads,
+      threadCommentPages,
+    }, scratch);
+    assert.equal(r.res.status, 1, `${id} expected exit 1: ${r.res.stdout}`);
+    assert.equal(r.state.ready, false);
+  }
+
+  // Case 4d: author: null in reviewThread comment remains allowed (treated as bot/ghost author, same as JS)
+  const c4d = runScenario(runNative, {
+    id: 'strict-4d-author-null-allowed',
+    command: 'ready',
+    args: readyArgs,
+    draftBeforeReady: true,
+    checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    threads: [{
+      id: 'TH1',
+      isResolved: false,
+      comments: {
+        nodes: [{ id: 'C1', body: 'Minor note', publishedAt: '2026-12-23T10:00:00Z', author: null, pullRequestReview: { state: 'COMMENTED' } }],
+        pageInfo: { hasNextPage: false, endCursor: null },
+      },
+    }],
+  }, scratch);
+  assert.equal(c4d.res.status, 0, `4d expected exit 0: ${c4d.res.stdout} ${c4d.res.stderr}`);
+  assert.equal(JSON.parse(c4d.res.stdout).ship, 'green');
+
+  // Case 5a: GET /pulls/12 returns null -> mono ship body exits 1 and does not touch PR description
+  const c5a = runScenario(runNative, {
+    id: 'strict-5a-rest-pr-null',
+    command: 'body',
+    args: ['--repo', 'owner/repo', '--pr', '12', '--head', head],
+    authorText: 'Описание\nЗадача: MONO-1\n',
+    rawRestPr: null,
+  }, scratch);
+  assert.equal(c5a.res.status, 1, `5a expected exit 1: ${c5a.res.stdout}`);
+  assert.equal(c5a.state.editedBody, null, '5a must not edit PR body');
+
+  // Case 5b: GET /pulls/12 with body: null works as before
+  const c5b = runScenario(runNative, {
+    id: 'strict-5b-rest-pr-null-body',
+    command: 'body',
+    args: ['--repo', 'owner/repo', '--pr', '12', '--head', head],
+    authorText: 'Описание\nЗадача: MONO-1\n',
+    pr: { body: null },
+    checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+  }, scratch);
+  assert.equal(c5b.res.status, 0, `5b expected exit 0: ${c5b.res.stdout} ${c5b.res.stderr}`);
+  assert.ok((c5b.state.editedBody ?? '').includes('Описание'));
+
+  // Bonus: mergeable: null returns ship: "fail" (not "pending"), matching JS
+  const cm = runScenario(runNative, {
+    id: 'strict-mergeable-null-fail',
+    command: 'ready',
+    args: readyArgs,
+    draftBeforeReady: true,
+    mergeable: null,
+    checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+  }, scratch);
+  assert.equal(cm.res.status, 0, `mergeable-null expected JSON outcome: ${cm.res.stdout}`);
+  assert.equal(JSON.parse(cm.res.stdout).ship, 'fail', `mergeable: null must be fail, got ${cm.res.stdout}`);
 });
 
 test('remaining JS libraries (pr-checks, greptile-ship, ship-certificate, pr-publications) stay intact for deploy.mjs', async () => {

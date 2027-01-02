@@ -1,7 +1,13 @@
 namespace mono_cli
 
-priv fn ship_json(raw: str) -> std.json.Value {
-    std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null }
+priv fn mk_check(name: str, status: str, conclusion: Option<str>, head: str) -> mono_github.PrCheck {
+    mono_github.PrCheck {
+        typename: "CheckRun",
+        name: name.clone(),
+        status: .Some(status.clone()),
+        conclusion: conclusion.clone(),
+        head: .Some(head.clone()),
+    }
 }
 
 test "cli ship subcommand dispatcher help and errors" {
@@ -31,14 +37,14 @@ test "cli ship subcommand dispatcher help and errors" {
 test "checks_line formats ru and en states and sanitizes deferred items" {
     let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let old_h = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    let checks: Vec<std.json.Value> = [
-        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"head\":\"$h\"}"),
-        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"docs\",\"status\":\"COMPLETED\",\"conclusion\":\"SKIPPED\",\"head\":\"$h\"}"),
-        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"codeql\",\"status\":\"COMPLETED\",\"conclusion\":\"NEUTRAL\",\"head\":\"$h\"}"),
-        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"head\":\"$h\"}"),
-        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"greptile\",\"status\":\"IN_PROGRESS\",\"head\":\"$h\"}"),
-        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"old\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"head\":\"$old_h\"}"),
-        ship_json("{\"__typename\":\"StatusContext\",\"context\":\"deploy\",\"state\":\"SUCCESS\",\"head\":\"$h\"}"),
+    let checks: Vec<mono_github.PrCheck> = [
+        mk_check("validate", "COMPLETED", .Some("SUCCESS"), h),
+        mk_check("docs", "COMPLETED", .Some("SKIPPED"), h),
+        mk_check("codeql", "COMPLETED", .Some("NEUTRAL"), h),
+        mk_check("lint", "COMPLETED", .Some("FAILURE"), h),
+        mk_check("greptile", "IN_PROGRESS", .None, h),
+        mk_check("old", "COMPLETED", .Some("SUCCESS"), old_h),
+        mono_github.PrCheck { typename: "StatusContext", name: "deploy", state: .Some("SUCCESS"), head: .Some(h.clone()) },
     ]
     assert checks_line(checks, h, ["живой прогон"], "ru")
         == "Проверки: 2 из 7 прошли; пропущено: docs; нейтрально: codeql; упало: lint; идёт: greptile; перенесено: живой прогон"
@@ -58,11 +64,11 @@ test "compose_body keeps bot blocks and drops old author text and legacy ship ma
     assert compose_body("new", "<!-- mono:ship -->\n<!-- mono:ship body head=none -->\nunclosed") == "new\n"
 }
 
-test "body_author strips author checks line and avoids duplicating issue key" {
+test "body_author strips author checks line, preserves CRLF, and avoids duplicating issue key" {
     let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    let checks: Vec<std.json.Value> = [
-        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"head\":\"$h\"}"),
-        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"head\":\"$h\"}"),
+    let checks: Vec<mono_github.PrCheck> = [
+        mk_check("validate", "COMPLETED", .Some("SUCCESS"), h),
+        mk_check("lint", "COMPLETED", .Some("FAILURE"), h),
     ]
     let (en_line, en_author) = body_author("Reminders arrive once.\n\nChecks: all green\n", checks, h, ["live run"], .Some("PLANT-57"), "en")
     assert en_line == "Checks: 1 of 3 passed; failed: lint; deferred: live run"
