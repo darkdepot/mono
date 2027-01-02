@@ -21,7 +21,7 @@ import {
   tryDarwinDescriptorLock,
   withWorkingGitPath,
 } from "./os-tools.mjs";
-import { buildUpdateEnv } from "./pack-update.mjs";
+import { buildUpdateEnv } from "./workbench-agent.mjs";
 import {
   processTable,
   readProcessTempRootMarker,

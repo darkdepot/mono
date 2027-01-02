@@ -1,0 +1,240 @@
+namespace mono_cli
+
+test "legacy update wait waits for live publisher and interrupts immediately on SIGINT" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-legacy-wait-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        let mh = "$home/.mono"
+        let state_root = "$mh/orchestrator/mono"
+        let req_dir = "$state_root/workbench/updates/requests/upd-1-live"
+        std.sys.Fs.make_dir_all(req_dir)?
+
+        // Spawn a real short-lived child (~400ms) and record it as a live legacy publisher.
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 0.4")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer { let _ = try child.close_exit() }
+        let cpid = child.pid().to_u64()
+        let lstart = probe_pid_lstart(cpid) ?? ""
+        let bu = match mono_kit.current_boot_uuid() { .Some(u) => std.json.encode(u), .None => "null" }
+        let st_file = "$req_dir/status.json"
+        let st_payload = "{\"schema\":1,\"requestId\":\"upd-1-live\",\"state\":\"preparing\",\"publisher\":{\"pid\":$cpid,\"procStart\":${std.json.encode(lstart)},\"bootUuid\":$bu}}\n"
+        mono_kit.write_atomic_text(st_file, st_payload, 384u32, false)?
+
+        // 1. SIGINT during wait interrupts immediately without killing the live legacy process.
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+            defer { let _ = try std.sys.Signals.close(move watcher) }
+            std.sys.Signals.Test.inject(std.sys.Signal.Int)
+            let res = try wait_for_legacy_updates("install", mh, watcher)
+            assert res is .Err(mono_kit.CmdError { code: 130u8, .. })
+        }
+
+        // 2. Normal wait lets the live legacy process finish cleanly on its own.
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+            defer { let _ = try std.sys.Signals.close(move watcher) }
+            let start_ns = std.sys.Clock.now()
+            wait_for_legacy_updates("install", mh, watcher)?
+            assert std.sys.Clock.now() - start_ns >= 100_000_000u64
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("ждём завершения старого обновления")
+            // status.json inside workbench/ MUST stay untouched (read-only).
+            assert mono_kit.read_text(st_file)? == st_payload
+        }
+    }
+}
+
+test "dead legacy launchd cleanup boots out only own dead labels and never edits workbench files" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-legacy-launchd-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let launchctl_log = dir.join("launchctl.log")?
+        let mh = "$home/.mono"
+        let state_root = "$mh/orchestrator/mono"
+        std.sys.Fs.make_dir_all(fake_bin)?
+        std.sys.Fs.make_dir_all("$state_root/workbench/updates/requests/upd-dead")?
+        std.sys.Fs.make_dir_all("$state_root/workbench/updates/requests/upd-live")?
+        std.sys.Fs.make_dir_all("$state_root/workbench/updates/requests/upd-foreign")?
+        std.sys.Fs.make_dir_all("$state_root/workbench/updates/requests/upd-la")?
+
+        let real_root = std.sys.Fs.resolve(state_root)?
+        let digest = mono_kit.sha256_str(real_root)[0u64..8u64].clone()
+        let dead_label = "com.darkdepot.mono.update.$digest.upd-dead"
+        let live_label = "com.darkdepot.mono.update.$digest.upd-live"
+        let foreign_label = "com.other.vendor.job"
+        let la_label = "com.darkdepot.mono.update.$digest.upd-la"
+        let leftover_label = "com.darkdepot.mono.update.$digest.upd-leftover"
+
+        let dead_st = "{\"state\":\"preparing\",\"label\":\"$dead_label\",\"plistPath\":\"$real_root/workbench/updates/requests/upd-dead/update.plist\",\"publisher\":{\"pid\":9999999,\"procStart\":\"Thu Jan  1 00:00:00 1970\",\"bootUuid\":\"00000000-0000-0000-0000-000000000000\"}}\n"
+        mono_kit.write_atomic_text("$state_root/workbench/updates/requests/upd-dead/status.json", dead_st, 384u32, false)?
+        mono_kit.write_atomic_text("$state_root/workbench/updates/requests/upd-dead/update.plist", "<plist/>\n", 384u32, false)?
+
+        // Live publisher (current process): MUST NOT be booted out!
+        let self_pid = std.sys.Process.pid()
+        let self_lstart = probe_pid_lstart(self_pid.to_u64()) ?? ""
+        let bu = match mono_kit.current_boot_uuid() { .Some(u) => std.json.encode(u), .None => "null" }
+        mono_kit.write_atomic_text(
+            "$state_root/workbench/updates/requests/upd-live/status.json",
+            "{\"state\":\"preparing\",\"label\":\"$live_label\",\"plistPath\":\"$real_root/workbench/updates/requests/upd-live/update.plist\",\"publisher\":{\"pid\":$self_pid,\"procStart\":${std.json.encode(self_lstart)},\"bootUuid\":$bu}}\n",
+            384u32,
+            false,
+        )?
+        // Foreign label: MUST NOT be booted out!
+        mono_kit.write_atomic_text(
+            "$state_root/workbench/updates/requests/upd-foreign/status.json",
+            "{\"state\":\"failed\",\"label\":\"$foreign_label\",\"plistPath\":\"$real_root/workbench/updates/requests/upd-foreign/update.plist\",\"publisher\":null}\n",
+            384u32,
+            false,
+        )?
+        // ~/Library/LaunchAgents plistPath: MUST NOT be booted out!
+        mono_kit.write_atomic_text(
+            "$state_root/workbench/updates/requests/upd-la/status.json",
+            "{\"state\":\"failed\",\"label\":\"$la_label\",\"plistPath\":\"$home/Library/LaunchAgents/x.plist\",\"publisher\":null}\n",
+            384u32,
+            false,
+        )?
+        let leftovers = "[{\"label\":\"$leftover_label\",\"uid\":501},{\"label\":\"com.foreign.other\",\"uid\":501}]\n"
+        mono_kit.write_atomic_text("$state_root/workbench/agent-leftovers.json", leftovers, 384u32, false)?
+
+        mono_kit.write_atomic_text("$fake_bin/launchctl", "#!/bin/sh\necho \"$*\" >> \"$launchctl_log\"\nexit 0\n", 493u32, false)?
+        mono_posix.PosixOps.chmod("$fake_bin/launchctl", 493u32)?
+        link_host_tool(fake_bin, "ps")?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_TEST_LAUNCHCTL", "1")
+            let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+            defer { let _ = try std.sys.Signals.close(move watcher) }
+            cleanup_dead_legacy_launchd_jobs("install", mh, watcher)?
+        }
+
+        let log = mono_kit.read_text(launchctl_log)?
+        assert log.contains("bootout gui/") && log.contains(dead_label)
+        assert log.contains("bootout gui/501/$leftover_label")
+        assert !log.contains(live_label)
+        assert !log.contains(foreign_label)
+        assert !log.contains(la_label)
+        assert !log.contains("com.foreign.other")
+        // Nothing under workbench/ was deleted or overwritten.
+        assert mono_kit.read_text("$state_root/workbench/updates/requests/upd-dead/status.json")? == dead_st
+        assert mono_kit.is_file_follow("$state_root/workbench/updates/requests/upd-dead/update.plist")
+        assert mono_kit.read_text("$state_root/workbench/agent-leftovers.json")? == leftovers
+    }
+}
+
+test "legacy helper records are removed only when both current and previous releases are native" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let releases = "/tmp/rel-cleanup"
+        let leg_dir = "$releases/1111111111111111111111111111111111111111"
+        let nat1_dir = "$releases/2222222222222222222222222222222222222222"
+        let nat2_dir = "$releases/3333333333333333333333333333333333333333"
+        let backup = "$releases/.legacy-codex-entry/abc/entry.json"
+        mono_kit.write_atomic_text(backup, "{\"source\":\"darkdepot/mono\"}\n", 384u32, false)?
+        mono_kit.write_atomic_text("$leg_dir/release-manifest.json", "{\"schema\":1}\n", 420u32, false)?
+        mono_kit.write_atomic_text("$nat1_dir/release-manifest.json", "{\"schema\":1,\"installer\":\"mono\"}\n", 420u32, false)?
+        mono_kit.write_atomic_text("$nat2_dir/release-manifest.json", "{\"schema\":1,\"installer\":\"mono\"}\n", 420u32, false)?
+
+        // Transition 1: current=native, previous=legacy -> backup MUST remain!
+        mono_kit.write_atomic_text(
+            "$releases/current.json",
+            "{\"schema\":1,\"packRoot\":\"$nat1_dir\",\"previous\":{\"packRoot\":\"$leg_dir\"}}\n",
+            384u32,
+            false,
+        )?
+        cleanup_legacy_installer_records_if_both_native(releases)
+        assert mono_kit.is_file_follow(backup)
+
+        // Transition 2: current=native, previous=native -> backup is cleaned!
+        mono_kit.write_atomic_text(
+            "$releases/current.json",
+            "{\"schema\":1,\"packRoot\":\"$nat2_dir\",\"previous\":{\"packRoot\":\"$nat1_dir\"}}\n",
+            384u32,
+            false,
+        )?
+        cleanup_legacy_installer_records_if_both_native(releases)
+        assert !mono_kit.exists_follow("$releases/.legacy-codex-entry")
+    }
+}
+
+test "SIGINT stops extraction, verification, and full install at any step without leaving temp dirs" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ctrl-c-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let mirror = dir.join("mirror")?
+        let codex_home = "$home/.codex"
+        let releases = "$home/.mono/releases"
+        let c1 = "cccccccccccccccccccccccccccccccccccccccc"
+        std.sys.Fs.make_dir_all(fake_bin)?
+        link_host_tool(fake_bin, "curl")?
+        link_host_tool(fake_bin, "tar")?
+        link_host_tool(fake_bin, "gzip")?
+        mono_kit.write_atomic_text("$fake_bin/codex", "#!/bin/sh\necho codex\n", 493u32, false)?
+        mono_posix.PosixOps.chmod("$fake_bin/codex", 493u32)?
+        build_fixture_release(mirror, "0.116.0", c1, "# v116\n")?
+
+        // 1. SIGINT during verify_release_dir_watched stops with code 130
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test } {
+            let watcher = std.sys.Signals.open([std.sys.Signal.Int])?
+            defer { let _ = try std.sys.Signals.close(move watcher) }
+            std.sys.Signals.Test.inject(std.sys.Signal.Int)
+            let vr = try verify_release_dir_watched(mirror, .None, VerifyMode.FilesOnly, watcher)
+            assert vr is .Err(mono_kit.CmdError { code: 130u8, .. })
+        }
+
+        // 2. SIGINT during extract_tar_gz_safe_watched stops with code 130
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Signals.Test } {
+            std.sys.Env.Test.set("PATH", fake_bin)
+            let out_dir = dir.join("extract-out")?
+            std.sys.Fs.make_dir_all(out_dir)?
+            let watcher = std.sys.Signals.open([std.sys.Signal.Int])?
+            defer { let _ = try std.sys.Signals.close(move watcher) }
+            std.sys.Signals.Test.inject(std.sys.Signal.Int)
+            let er = try extract_tar_gz_safe_watched("$mirror/v0.116.0/mono-0.116.0-pack.tar.gz", out_dir, watcher)
+            assert er is .Err(mono_kit.CmdError { code: 130u8, .. })
+            assert std.sys.Fs.list(out_dir)?.is_empty()
+        }
+
+        // 3. Real SIGINT delivered while tar is unpacking stops run_install with code 130, removes temp dirs, and leaves no current.json
+        let sig_bin = dir.join("sig-bin")?
+        std.sys.Fs.make_dir_all(sig_bin)?
+        link_host_tool(sig_bin, "curl")?
+        link_host_tool(sig_bin, "gzip")?
+        mono_kit.write_atomic_text("$sig_bin/codex", "#!/bin/sh\necho codex\n", 493u32, false)?
+        mono_posix.PosixOps.chmod("$sig_bin/codex", 493u32)?
+        let real_tar = if mono_kit.is_file_follow("/usr/bin/tar") { "/usr/bin/tar" } else { "/bin/tar" }
+        mono_kit.write_atomic_text(
+            "$sig_bin/tar",
+            "#!/bin/sh\nif [ \"$1\" = \"-xzf\" ]; then\n  kill -INT $PPID\n  sleep 5\n  exit 0\nfi\nexec $real_tar \"$@\"\n",
+            493u32,
+            false,
+        )?
+        mono_posix.PosixOps.chmod("$sig_bin/tar", 493u32)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", sig_bin)
+            std.sys.Env.Test.set("CODEX_HOME", codex_home)
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+            let code = run_install([])
+            assert code == 130u8
+            assert !mono_kit.exists_follow("$releases/current.json")
+            // No lingering .staging-* or .dl-* directories
+            if (try std.sys.Fs.list(releases)) is .Ok(entries) {
+                for e in entries {
+                    assert !e.name.starts_with(".staging-") && !e.name.starts_with(".dl-")
+                }
+            }
+        }
+    }
+}

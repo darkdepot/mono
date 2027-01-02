@@ -24,10 +24,10 @@ import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest, codexEntries } from './pack-catalog.mjs';
 import { antigravityBusy, buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity, processPlaces } from './pack-install.mjs';
-import { buildUpdateEnv, formatUpdateSummary } from './pack-update.mjs';
+import { formatUpdateSummary } from './pack-update.mjs';
 import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import { readPublication } from './workbench-publication.mjs';
-import { agentLogPath } from './workbench-agent.mjs';
+import { agentLogPath, buildUpdateEnv } from './workbench-agent.mjs';
 import { createOperation, readOperation, readOperationById, updateOperation } from './workbench-operation.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
@@ -4843,7 +4843,12 @@ test('MONO-1131: pack-install CLI after handover, --mode rollback, and --backgro
   assert.equal(archivedRb?.rollbackIntent?.originalStep, 'pointer');
   assert.equal(read(f.ready).version, '1.2.0');
 
-  // 3. `--background --detached` CLI also exits cleanly with code 0 (no top-level await deadlock).
+  // 3. `--background --detached` CLI also exits cleanly with code 0 via the thin pack-update shim (no top-level await deadlock).
+  const monoStub = path.join(f.tmp, 'mono-bg-stub');
+  fs.writeFileSync(monoStub, `#!/bin/sh
+printf '%s\\n' '{"outcome":"installed","version":"1.3.0","commit":"${'a'.repeat(40)}","places":[],"reason":"","machines":[]}'
+exit 0
+`, { mode: 0o755 });
   const bgRun = spawnSync(process.execPath, [
     packInstallScript,
     '--background',
@@ -4852,16 +4857,12 @@ test('MONO-1131: pack-install CLI after handover, --mode rollback, and --backgro
     '--repo', f.repo,
     '--config', f.options.config,
     '--tag', 'v1.3.0',
-  ], { env: cliEnv, encoding: 'utf8', timeout: 30_000 });
+  ], { env: { ...cliEnv, MONO_BIN: monoStub }, encoding: 'utf8', timeout: 30_000 });
   assert.equal(bgRun.status, 0, `expected --background exit 0, got ${bgRun.status}\nstdout: ${bgRun.stdout}\nstderr: ${bgRun.stderr}`);
   assert.doesNotMatch(bgRun.stderr, /unsettled top-level await/i);
   const bgOut = JSON.parse(bgRun.stdout.trim());
   assert.equal(bgOut.code, 0);
-  assert.equal(bgOut.started, true);
-  if (Number.isSafeInteger(bgOut.pid) && bgOut.pid > 0) {
-    try { process.kill(-bgOut.pid, 'SIGTERM'); } catch {}
-    try { await waitForPidExit(bgOut.pid, { signal: 'SIGTERM', graceMs: 5_000, timeoutMs: DEFAULT_CHILD_EMERGENCY_MS }); } catch {}
-  }
+  assert.equal(bgOut.state, 'active');
 
   // 5. Astra r1 Blocker #2: `--mode rollback` WITHOUT `--operation-id` on a new tag (no open rollback op,
   //    no unfinished rollback in progress.json) installs NOTHING and returns exit 0 with «откатывать нечего».
