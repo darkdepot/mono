@@ -55,12 +55,15 @@ export function parseAvailable(value, env = process.env) {
     value = trimmed.split(/[,\s]+/u).filter(Boolean);
   }
   if (!Array.isArray(value)) throw new Error("available engines must be a string or list");
-  const targets = {};
+  const targets = {}, unknown = [];
   for (const raw of value) {
     const token = typeof raw === "string" ? raw.trim() : "";
+    if (!token) continue;
     const engine = normalizeEngine(token);
-    if (engine && (token === engine || !Object.hasOwn(targets, engine))) targets[engine] = token;
+    if (!engine) unknown.push(token);
+    else if (token === engine || !Object.hasOwn(targets, engine)) targets[engine] = token;
   }
+  if (unknown.length) throw new Error(`неизвестный агент в --available: ${unknown.join(", ")} (поддерживаются claude, codex, antigravity)`);
   return { engines: AGENT_ENGINES.filter(engine => Object.hasOwn(targets, engine)), targets };
 }
 

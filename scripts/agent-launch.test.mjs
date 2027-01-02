@@ -1815,6 +1815,12 @@ test('MONO-1521: single-agent routing, priority order, PATH detection, target pr
   const noneRoute = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'none'], { env, encoding: 'utf8' });
   assert.equal(noneRoute.status, 1);
   assert.match(noneRoute.stderr, /worker-default: ни один агент/);
+  const typoRoute = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'claud'], { env, encoding: 'utf8' });
+  assert.equal(typoRoute.status, 1);
+  assert.match(typoRoute.stderr, /неизвестный агент в --available: claud/);
+  const mixedTypo = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'claude,codx'], { env, encoding: 'utf8' });
+  assert.equal(mixedTypo.status, 1);
+  assert.match(mixedTypo.stderr, /неизвестный агент в --available: codx/);
 
   // 5. CLI PATH detection (--available path) with fake stubs in temp bin dir and temp HOME (never invokes real CLIs).
   const fakeHome = path.join(f.dir, 'home');
