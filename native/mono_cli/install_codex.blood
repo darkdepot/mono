@@ -137,6 +137,8 @@ pub fn codex_apply(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs
     out
 }
 
+pub fn codex_verify_pre_switch(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs } { measure_codex_outcome(target.place, ctx, false) }
+
 pub fn codex_verify(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs } { measure_codex_outcome(target.place, ctx, true) }
 
 pub fn codex_revert(target: PlaceTarget, ctx: PlaceContext) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError } {
