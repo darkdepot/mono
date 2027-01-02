@@ -9,7 +9,7 @@
   - границы, запрет тестовых записей на боевом (`AGENTS.md`), без личных путей, секретов и подписей ИИ;
   - вернуть сообщением: ссылку на PR, полный `HEAD`, таблицу «критерий: статус: чем доказано», решения и непроверенное.
 - **Открытый PR, возобновление и архив:** сверь открытые PR (`gh pr list --state open --limit 500 --json number,title,headRefName`) по ключу отдельным словом — если PR уже открыт, продолжай в его ветке (чужой PR публикуй и сливай под аккаунтом автора). После сна/обрыва пиши той же сессии; не отвечает или кончился лимит — новая в той же ветке. После слияния и закрытия заархивируй (`archive_agent`).
-- **Порядок и модели:** независимые параллельно, общие файлы по очереди (`<корень>/references/landing.md#порядок-слияния`). Маршрут: `node <корень>/scripts/agent-launch.mjs route --role <worker-default|worker-complex> --config <конфиг>` (старые `orchestration.transport`, `orchestration.delivery.*` принимаются схемой без ошибок и не влияют на запуск).
+- **Порядок и модели:** независимые параллельно, общие файлы по очереди (`<корень>/references/landing.md#порядок-слияния`). Маршрут: `node <корень>/scripts/agent-launch.mjs route --role <worker-default|worker-complex> --host <хост> --config <конфиг> --available <список из list_agent_models>` (старые `orchestration.transport`, `orchestration.delivery.*` принимаются схемой без ошибок и не влияют на запуск).
 
 ## Дамп для design-snapshot
 

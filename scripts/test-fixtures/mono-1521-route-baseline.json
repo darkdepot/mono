@@ -1,0 +1,558 @@
+{
+  "none": {
+    "claude-code": {
+      "orchestrator": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: orchestrator\n"
+      },
+      "second-voice": {
+        "status": 0,
+        "stdout": "{\"role\":\"second-voice\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "second-voice-alt": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: second-voice-alt\n"
+      },
+      "worker-default": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-default\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "worker-complex": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-complex\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"xhigh\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "worker-claude": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-claude\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "idea-helper": {
+        "status": 0,
+        "stdout": "{\"role\":\"idea-helper\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "scout": {
+        "status": 0,
+        "stdout": "{\"role\":\"scout\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"sonnet\",\"effort\":\"medium\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"sonnet\",\"effort\":\"medium\"}}\n",
+        "stderr": ""
+      },
+      "qa": {
+        "status": 0,
+        "stdout": "{\"role\":\"qa\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "code-review": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "code-review-checker": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review-checker\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "autoreview": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: autoreview\n"
+      },
+      "stage-idea": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-idea\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-research": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-research\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-discovery": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-discovery\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-design": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-design\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-tech-evaluation": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-tech-evaluation\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-handoff": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-handoff\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      }
+    },
+    "codex": {
+      "orchestrator": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: orchestrator\n"
+      },
+      "second-voice": {
+        "status": 0,
+        "stdout": "{\"role\":\"second-voice\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "second-voice-alt": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: second-voice-alt\n"
+      },
+      "worker-default": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-default\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "worker-complex": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-complex\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"xhigh\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "worker-claude": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-claude\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "idea-helper": {
+        "status": 0,
+        "stdout": "{\"role\":\"idea-helper\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "scout": {
+        "status": 0,
+        "stdout": "{\"role\":\"scout\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "qa": {
+        "status": 0,
+        "stdout": "{\"role\":\"qa\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "code-review": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "code-review-checker": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review-checker\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "autoreview": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: autoreview\n"
+      },
+      "stage-idea": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-idea\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-research": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-research\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-discovery": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-discovery\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-design": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-design\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-tech-evaluation": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-tech-evaluation\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-handoff": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-handoff\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      }
+    },
+    "antigravity": {
+      "orchestrator": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: orchestrator\n"
+      },
+      "second-voice": {
+        "status": 0,
+        "stdout": "{\"role\":\"second-voice\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "second-voice-alt": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: second-voice-alt\n"
+      },
+      "worker-default": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-default\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "worker-complex": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-complex\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"xhigh\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "worker-claude": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-claude\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "idea-helper": {
+        "status": 0,
+        "stdout": "{\"role\":\"idea-helper\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"antigravity\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "scout": {
+        "status": 0,
+        "stdout": "{\"role\":\"scout\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"antigravity\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "qa": {
+        "status": 0,
+        "stdout": "{\"role\":\"qa\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "code-review": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "code-review-checker": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review-checker\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "autoreview": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: autoreview\n"
+      },
+      "stage-idea": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-idea\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-research": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-research\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-discovery": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-discovery\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-design": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-design\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-tech-evaluation": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-tech-evaluation\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-handoff": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-handoff\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      }
+    }
+  },
+  "product": {
+    "claude-code": {
+      "orchestrator": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: orchestrator\n"
+      },
+      "second-voice": {
+        "status": 0,
+        "stdout": "{\"role\":\"second-voice\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "second-voice-alt": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: second-voice-alt\n"
+      },
+      "worker-default": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-default\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"xhigh\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"antigravity\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "worker-complex": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-complex\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"xhigh\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "worker-claude": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-claude\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"xhigh\",\"effortSource\":\"default\",\"session\":{\"target\":\"antigravity\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "idea-helper": {
+        "status": 0,
+        "stdout": "{\"role\":\"idea-helper\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "scout": {
+        "status": 0,
+        "stdout": "{\"role\":\"scout\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"sonnet\",\"effort\":\"medium\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"sonnet\",\"effort\":\"medium\"}}\n",
+        "stderr": ""
+      },
+      "qa": {
+        "status": 0,
+        "stdout": "{\"role\":\"qa\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"medium\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"medium\"}}\n",
+        "stderr": ""
+      },
+      "code-review": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "code-review-checker": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review-checker\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "autoreview": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: autoreview\n"
+      },
+      "stage-idea": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-idea\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-research": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-research\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-discovery": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-discovery\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-design": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-design\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-tech-evaluation": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-tech-evaluation\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-handoff": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-handoff\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      }
+    },
+    "codex": {
+      "orchestrator": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: orchestrator\n"
+      },
+      "second-voice": {
+        "status": 0,
+        "stdout": "{\"role\":\"second-voice\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "second-voice-alt": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: second-voice-alt\n"
+      },
+      "worker-default": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-default\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"xhigh\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"antigravity\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "worker-complex": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-complex\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"xhigh\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "worker-claude": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-claude\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"xhigh\",\"effortSource\":\"default\",\"session\":{\"target\":\"antigravity\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "idea-helper": {
+        "status": 0,
+        "stdout": "{\"role\":\"idea-helper\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "scout": {
+        "status": 0,
+        "stdout": "{\"role\":\"scout\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "qa": {
+        "status": 0,
+        "stdout": "{\"role\":\"qa\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"medium\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"medium\"}}\n",
+        "stderr": ""
+      },
+      "code-review": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "code-review-checker": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review-checker\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "autoreview": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: autoreview\n"
+      },
+      "stage-idea": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-idea\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-research": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-research\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-discovery": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-discovery\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-design": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-design\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-tech-evaluation": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-tech-evaluation\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-handoff": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-handoff\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      }
+    },
+    "antigravity": {
+      "orchestrator": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: orchestrator\n"
+      },
+      "second-voice": {
+        "status": 0,
+        "stdout": "{\"role\":\"second-voice\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "second-voice-alt": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: second-voice-alt\n"
+      },
+      "worker-default": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-default\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"xhigh\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"antigravity\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "worker-complex": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-complex\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"xhigh\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "worker-claude": {
+        "status": 0,
+        "stdout": "{\"role\":\"worker-claude\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"xhigh\",\"effortSource\":\"default\",\"session\":{\"target\":\"antigravity\",\"effort\":\"xhigh\"}}\n",
+        "stderr": ""
+      },
+      "idea-helper": {
+        "status": 0,
+        "stdout": "{\"role\":\"idea-helper\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"antigravity\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "scout": {
+        "status": 0,
+        "stdout": "{\"role\":\"scout\",\"engine\":\"antigravity\",\"family\":\"antigravity\",\"model\":\"gemini-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"antigravity\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "qa": {
+        "status": 0,
+        "stdout": "{\"role\":\"qa\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"medium\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"medium\"}}\n",
+        "stderr": ""
+      },
+      "code-review": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "code-review-checker": {
+        "status": 0,
+        "stdout": "{\"role\":\"code-review-checker\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "autoreview": {
+        "status": 1,
+        "stdout": "",
+        "stderr": "неизвестная роль запуска: autoreview\n"
+      },
+      "stage-idea": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-idea\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-research": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-research\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-discovery": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-discovery\",\"engine\":\"codex\",\"family\":\"gpt\",\"model\":\"gpt-latest\",\"effort\":\"high\",\"effortSource\":\"explicit\",\"session\":{\"target\":\"codex\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-design": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-design\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-tech-evaluation": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-tech-evaluation\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      },
+      "stage-handoff": {
+        "status": 0,
+        "stdout": "{\"role\":\"stage-handoff\",\"engine\":\"claude\",\"family\":\"claude\",\"model\":\"opus\",\"effort\":\"high\",\"effortSource\":\"default\",\"session\":{\"target\":\"claude\",\"model\":\"opus\",\"effort\":\"high\"}}\n",
+        "stderr": ""
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { packDefaults, roleRoute } from "./settings.mjs";
+import { modelChoiceRole, packDefaults, resolveAliases, roleRoute } from "./settings.mjs";
 import {
   layPersonalRoles,
   modelFamily,
@@ -16,6 +16,117 @@ import { attemptPersonalRoles } from "./model-profiles.mjs";
 import { modelMismatch } from "./login-preflight.mjs";
 
 export { resolveAgyModel };
+
+const AGENT_ENGINES = ["claude", "codex", "antigravity"];
+const ENGINE_LABELS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
+const ENGINE_BINS = { claude: "claude", codex: "codex", antigravity: "agy" };
+const HOST_ENGINES = { "claude-code": "claude", codex: "codex", antigravity: "antigravity" };
+const NATIVE_PROVIDERS = { claude: "anthropic", codex: "openai", antigravity: "google" };
+const ENGINE_CHOICE_FIELDS = ["engine", "transport", "model", "provider"];
+
+function normalizeEngine(raw) {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "claude" || value.startsWith("claude-")) return "claude";
+  if (value === "codex" || value.startsWith("codex-") || value === "gpt") return "codex";
+  if (value === "antigravity" || value.startsWith("antigravity-") || value === "agy" || value.startsWith("agy-")) return "antigravity";
+  return null;
+}
+
+function detectAvailableEngines(env = process.env) {
+  const rawPath = env?.PATH ? String(env.PATH) : "";
+  if (!rawPath) return [];
+  const dirs = rawPath.split(path.delimiter).map(dir => path.resolve(dir || "."));
+  const hasBin = bin => dirs.some(dir => {
+    const file = path.join(dir, bin);
+    try { return fs.statSync(file).isFile() && (fs.accessSync(file, fs.constants.X_OK), true); } catch { return false; }
+  });
+  return AGENT_ENGINES.filter(engine => hasBin(ENGINE_BINS[engine]));
+}
+
+export function parseAvailable(value, env = process.env) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") {
+    const trimmed = value.trim(), lower = trimmed.toLowerCase();
+    if (!trimmed || lower === "none") return { engines: [], targets: {}, unknown: [] };
+    if (lower === "path") {
+      const engines = detectAvailableEngines(env);
+      return { engines, targets: Object.fromEntries(engines.map(engine => [engine, engine])), unknown: [] };
+    }
+    value = trimmed.split(/[,\s]+/u).filter(Boolean);
+  }
+  if (!Array.isArray(value)) throw new Error("available engines must be a string or list");
+  const targets = {}, unknown = [];
+  for (const raw of value) {
+    const token = typeof raw === "string" ? raw.trim() : "";
+    if (!token) continue;
+    const engine = normalizeEngine(token);
+    if (!engine) unknown.push(token);
+    else if (token === engine || !Object.hasOwn(targets, engine)) targets[engine] = token;
+  }
+  const engines = AGENT_ENGINES.filter(engine => Object.hasOwn(targets, engine));
+  if (unknown.length && !engines.length) {
+    throw new Error(`неизвестный агент в --available: ${unknown.join(", ")} (поддерживаются claude, codex, antigravity)`);
+  }
+  return { engines, targets, unknown };
+}
+
+export function unknownAvailableWarning(available) {
+  return available?.unknown?.length
+    ? `неизвестные программы в --available пропущены: ${available.unknown.join(", ")}`
+    : null;
+}
+
+export function oneAgentNotice(available) {
+  if (available?.engines.length !== 1) return null;
+  const only = available.engines[0], label = ENGINE_LABELS[only] ?? only;
+  const extra = only === "claude" ? "" : "; веб-разведка в исследовании недоступна без Claude";
+  return `Работаем с одним агентом (${label}): все роли и проверка кода идут в ${label} отдельной сессией с пометкой «одна семья»${extra}.`;
+}
+
+const hasEngineChoice = entry => Boolean(entry && typeof entry === "object" && ENGINE_CHOICE_FIELDS.some(field => entry[field] !== undefined));
+
+// Single place where a pack-default role adapts to connected agents; explicit human choices are never substituted.
+export function adaptRouteForAvailable(route, { role, host = "claude-code", config = {}, profile = null, available = null, packRoot } = {}) {
+  if (!available) return { route, adapted: false, target: route.engine, explicitEffort: undefined };
+  const { engines, targets } = available;
+  const defaults = packDefaults(packRoot).models;
+  const policyRole = role === "worker-claude" ? "worker-default" : role === "second-voice-alt" ? "second-voice" : role;
+  const profileEntry = profile?.roles?.[role] ?? (policyRole !== role ? profile?.roles?.[policyRole] : undefined);
+  const baseProductRole = modelChoiceRole(defaults, config?.models?.roles, policyRole, route.engine);
+  const productRole = hasEngineChoice(config?.models?.roles?.[policyRole]) ? policyRole : baseProductRole;
+  const productEntry = config?.models?.roles?.[productRole];
+  const explicitEffort = profileEntry?.effort ?? productEntry?.effort;
+  if (engines.includes(route.engine)) return { route, adapted: false, target: targets[route.engine] ?? route.engine, explicitEffort };
+  const source = hasEngineChoice(profileEntry) ? "profile" : hasEngineChoice(productEntry) ? "product" : null;
+  const chosenName = ENGINE_LABELS[route.engine] ?? route.engine;
+  if (source) {
+    const connected = engines.length ? ` (подключены: ${engines.map(e => ENGINE_LABELS[e] ?? e).join(", ")})` : " (ни один агент не подключён)";
+    const fix = source === "profile"
+      ? `подключите ${chosenName} или уберите выбор в личном профиле (model-profiles.mjs unset --role ${policyRole})`
+      : `подключите ${chosenName} или измените/уберите models.roles.${productRole} в .agents/mono.config.json`;
+    throw new Error(`${role}: выбран ${chosenName}, но он не подключён${connected}. Чтобы исправить: ${fix}`);
+  }
+  if (!engines.length) throw new Error(`${role}: ни один агент (Claude Code, Codex, Antigravity) не подключён. Подключите хотя бы одного агента и повторите запуск`);
+  const fallbackEngine = [...new Set([HOST_ENGINES[host], ...AGENT_ENGINES].filter(Boolean))].find(engine => engines.includes(engine));
+  const fallbackFamily = Object.keys(defaults.families).find(name => defaults.families[name] === fallbackEngine);
+  const spec = fallbackFamily ? defaults.roles[policyRole]?.[fallbackFamily] : null;
+  if (!spec) throw new Error(`${role}: нет штатной модели для ${ENGINE_LABELS[fallbackEngine] ?? fallbackEngine}; подключите ${chosenName}`);
+  const fallbackRole = modelChoiceRole(defaults, config?.models?.roles, policyRole, fallbackEngine);
+  const fallbackOverride = fallbackRole !== policyRole ? config?.models?.roles?.[fallbackRole] : undefined;
+  const resolvedFallback = fallbackOverride
+    ? resolveAliases({ models: { roles: { [fallbackRole]: fallbackOverride } } }, packRoot).config.models.roles[fallbackRole]
+    : undefined;
+  const adaptedRoute = {
+    engine: fallbackEngine,
+    model: resolvedFallback?.model ?? spec.model,
+    effort: explicitEffort ?? fallbackOverride?.effort ?? spec.effort,
+    provider: { id: NATIVE_PROVIDERS[fallbackEngine], endpoint: null },
+    credentialEnv: null,
+  };
+  const mismatch = modelMismatch(role, adaptedRoute);
+  if (mismatch) throw new Error(mismatch);
+  return { route: adaptedRoute, adapted: true, target: targets[fallbackEngine] ?? fallbackEngine, explicitEffort: explicitEffort ?? fallbackOverride?.effort };
+}
 
 export const WORKER_ROLE_MAP = Object.freeze({
   "codex-cli": Object.freeze({
