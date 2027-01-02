@@ -148,8 +148,9 @@ test "lock interop: JS holds and Blood waits, Blood holds and JS waits, and kill
             detached: false,
         })?
         let spid = sleeper.pid()
-        let sstart = process_start(spid) ?? "now"
-        let sepoch = process_start_epoch(spid) ?? 0i64
+        let sinfo = probe_process(spid)
+        let sstart = match sinfo { .Some(p) => p.lstart_utc.clone(), .None => "now" }
+        let sepoch = match sinfo { .Some(p) => p.start_epoch_ms ?? 0i64, .None => 0i64 }
         let sboot = match current_boot_uuid() { .Some(u) => "\"$u\"", .None => "null" }
         let wrote = try write_atomic_text(
             lock_path,

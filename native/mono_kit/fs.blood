@@ -3,7 +3,7 @@ namespace mono_kit
 pub const MODE_FILE_PRIVATE: u32 = 384u32
 pub const MODE_DIR_PRIVATE: u32 = 448u32
 pub const MODE_FILE_PUBLIC: u32 = 420u32
-pub const NOINDEX_MARKER: str = ".metadata_never_index"
+priv const NOINDEX_MARKER: str = ".metadata_never_index"
 
 pub fn write_out(text: str) needs { std.sys.Stdio } fails { CmdError } {
     std.sys.Stdio.write_out(std.bytes.of_str(text)) catch {
@@ -71,7 +71,7 @@ pub fn find_repo_root(explicit_root: Option<str>, start_dir: str = ".") -> Optio
             return .Some(move cur)
         }
         let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => return .None }
-        if parent == cur {
+        if parent.is_empty() || parent == cur {
             return .None
         }
         cur = move parent
@@ -125,45 +125,35 @@ pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { CmdError } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io_err(e) }
 }
 
-pub fn ensure_noindex_marker(dir: str) -> bool needs { std.sys.Fs } {
-    if dir.is_empty() {
-        return false
-    }
+priv fn ensure_noindex_marker(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
     let .Some(st) = lstat_opt(dir) else { return false }
-    if st.kind != std.sys.FileKind.Dir {
-        return false
-    }
+    if st.kind != std.sys.FileKind.Dir { return false }
     let marker = std.path.join_in(.Posix, dir, NOINDEX_MARKER)
     if lstat_opt(marker) is .Some(mst) {
         return mst.kind == std.sys.FileKind.File
     }
-    let created = try std.sys.Fs.open_mode_os(
-        std.path.OsPath.from_str(marker),
-        std.sys.OpenHow.CreateNew,
-        MODE_FILE_PUBLIC,
-    )
-    match created {
-        .Ok(fd) => {
-            std.sys.Fs.close_quiet(move fd)
-            true
-        },
+    match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(marker), std.sys.OpenHow.CreateNew, MODE_FILE_PUBLIC)) {
+        .Ok(fd) => { std.sys.Fs.close_quiet(move fd); true },
         .Err(_) => false,
     }
 }
 
 priv fn make_dir_tree_private(dir: str, sync_parents: bool) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
-    if exists_follow(dir) {
-        if find_mono_state_root(dir) is .Some(state_root) {
+    let norm = std.path.normalize_in(.Posix, dir)
+    if norm.is_empty() || norm == "." { return }
+    if exists_follow(norm) {
+        if find_mono_state_root(norm) is .Some(state_root) {
             let _ = ensure_noindex_marker(state_root)
         }
         return
     }
     let chain: Vec<str> = []
-    let cur = std.path.normalize_in(.Posix, dir)
+    let cur = norm.clone()
     while !exists_follow(cur) {
         chain.push(cur.clone())
         let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => break }
-        if parent == cur {
+        if parent.is_empty() || parent == "." || parent == cur {
             break
         }
         cur = move parent
@@ -178,9 +168,8 @@ priv fn make_dir_tree_private(dir: str, sync_parents: bool) needs { std.sys.Fs, 
             .Err(e) => fail io_err(e),
         }
         if sync_parents {
-            if (try std.path.parent_in(.Posix, step)) is .Ok(parent) {
-                sync_dir(parent)?
-            }
+            let parent = std.path.parent_in(.Posix, step) catch { NotFound {} => "." }
+            sync_dir(if parent.is_empty() { "." } else { parent })?
         }
         if (try std.path.file_name_in(.Posix, step)) is .Ok(base) {
             if is_mono_home_name(base) {
@@ -188,7 +177,7 @@ priv fn make_dir_tree_private(dir: str, sync_parents: bool) needs { std.sys.Fs, 
             }
         }
     }
-    if find_mono_state_root(dir) is .Some(state_root) {
+    if find_mono_state_root(norm) is .Some(state_root) {
         let _ = ensure_noindex_marker(state_root)
     }
 }
@@ -199,7 +188,7 @@ pub fn durable_dir(dir: str) needs { std.sys.Fs, std.sys.Env } fails { CmdError 
 
 pub fn write_atomic_bytes(path: str, bytes: [u8], mode: u32 = MODE_FILE_PRIVATE, durable: bool = true) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
     if (try std.path.parent_in(.Posix, path)) is .Ok(parent) {
-        if !parent.is_empty() {
+        if !parent.is_empty() && parent != "." {
             make_dir_tree_private(parent, durable)?
         }
     }
