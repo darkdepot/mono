@@ -96,10 +96,10 @@ Post-merge delivery is configured under `deploy.targets` in `.agents/mono.config
 
 ## QA перед вливанием
 
-Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on a clean isolated copy of the exact commit before merge, producing live evidence and MP4 recordings without ever writing to production data.
+Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on a clean isolated copy of the exact commit before merge, producing live evidence and MP4 recordings without ever writing to production data. For `risky` merges with `qa.beforeMerge !== false`, `scripts/deploy.mjs` requires `qa: { verdict: "passed", head, report }` (legacy `mono-qa certificate` reports remain readable).
 
-- **Skill and platform recipes:** [skills/qa/SKILL.md](skills/qa/SKILL.md), [references/qa-recipes.md](references/qa-recipes.md), [references/cloud-mac.md](references/cloud-mac.md).
-- **Host utilities:** `scripts/orchestrator/qa.mjs` (`copy`, `video`, `release-scope`, `design-snapshot`), `scripts/sim-seats.mjs`, `scripts/qa-screen.mjs`, `scripts/qa-sleep.mjs`.
+- **Skill and platform recipes:** [skills/qa/SKILL.md](skills/qa/SKILL.md), [references/qa-recipes.md](references/qa-recipes.md) (`references/qa-recipes/{web,mobile,macos,terminal}.md`), [references/cloud-mac.md](references/cloud-mac.md).
+- **Host utilities:** `scripts/orchestrator/qa.mjs` (`copy`, `video`, `release-scope`, `design-snapshot`, `screen-compare`, `screen-items`, `screen-check`, `screen-accept`, `live-run`, `polish-remarks`, `close-polish`, `sleep-check`), `scripts/sim-seats.mjs`, `scripts/qa-screen.mjs`, `scripts/qa-sleep.mjs`.
 
 ## Documentation Map
 

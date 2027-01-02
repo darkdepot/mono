@@ -1,83 +1,40 @@
-# Проверка скиллов
+# Проверка скиллов (`qa.skills`)
 
-Справка для проверки скиллов этапов по сценариям (`evals/scenarios/README.md`). Живые прогоны запускает оркестратор, записи сверяются по свежему чтению Linear, сертификат QA получает заранее сохранённые ожидания `qa.skills`.
+Справка для продуктов со скиллами, у которых в `.agents/mono.config.json` задан `qa.skills` (`evals/scenarios/README.md`).
 
-Оглавление: [Ответы словами](#ответы-словами) | [Выпуск и ключ приёмки](#выпуск-и-ключ-приёмки) | [Драйверы](#драйверы) | [Рубрика разговора](#рубрика-разговора) | [Свежий дамп и сверка записей](#свежий-дамп-и-сверка-записей).
+## Скрипты и команды
 
-Рецепт продукта при включённом тестировщике ([references/qa-recipes.md](../../../references/qa-recipes.md#recipe-setup-by-the-agent)) включает `qa.skills`: проверку скиллов сначала пробуют на продукте. Если запуск не прошёл, результат «тестировщик не поддерживается» с причиной и повтор на следующей задаче доставки.
+- Выбор сценариев: `node scripts/skills-select.mjs <request.json>` (учитывает `perChange`; при `purpose: "release"` или `"acceptance"` выбирает все сценарии).
+- Одиночный сценарий: `node scripts/skills-run.mjs <request.json>`.
+- Набор и цепочки: `node scripts/skills-suite.mjs <request.json>`.
+- Оффлайн-проверка следа: `node scripts/skills-trace.mjs <request.json>` и `node scripts/skills-probe.mjs <request.json>`.
+- Свежий read-only дамп `monotest`: `node scripts/skills-dump.mjs <request.json>`.
+- Коды выхода всех CLI: `0` (`passed`), `1` (`failed`), `2` (`unverified`).
+
+## Запрос и изоляция
+
+- **Одиночный прогон (`skills-run.mjs`):** `host` (`claude` | `codex`), абсолютные `cwd`/`packRoot`/`outputDir` (папка не должна существовать), `authFile` для Codex, `mcpServers.monotest`, `scenario: { prompt, brief, expectedReplies, allowedTools }`, `workspaceProof` (проба `mcp__monotest__GetCurrentUser` → `"Mono Test"`).
+- **Suite (`skills-suite.mjs`):** `selectionFile`, `indexFile` (совпадающий `catalogDigest`), `runId` (`^[a-z0-9][a-z0-9-]{0,63}$`), абсолютные `cwd`/`packRoot`/`outputDir` (`packRoot` — чистый Git-корень на `selection.head`), `live: true` для живого терминала (`tmux`, `asciinema`, `agg`, `ffmpeg`). Для Design передавай `paper: { fileIds, command, args }` (не `mcpServers.paper` напрямую) и `designMemoryFile` (`<home>/.mono/design/<product>/memory.md`, для Codex — в отдельном тестовом `HOME`).
+- **Изоляция хостов:** Codex получает новый временный `HOME` с `authFile` без рабочего Linear; Claude запускается со `strict-mcp-config`, `--plugin-dir` проверяемой копии, `DISABLE_AUTOUPDATER=1` и отключённым установленным Mono.
+- **Граница рабочего Linear:** допустимы только адреса `monotest`. Любая мутация в рабочем Linear немедленно останавливает все оставшиеся хосты и цепочки и попадает в `manualRemoval` владельцу (автоудаления нет).
 
 ## Ответы словами
 
-Все шесть этапов подготовки используют `hosts.<host>.expectedReplies` (оконные инструменты запрещены; для исторических версий до `0.43.0` драйвер автоматически выбирает прежний оконный путь по файлу `VERSION`, несовпадающая `testedVersion` отклоняется; оффлайн-проверке следа передавай сохранённую `testedVersion` явно).
+- Все этапы подготовки (`idea`, `research`, `discovery`, `design`, `tech-evaluation`, `handoff`) проверяются через `hosts.<host>.expectedReplies` без оконных инструментов (для исторических версий до `0.43.0` драйвер выбирает прежний путь по `VERSION`; оффлайн-проверке передавай `testedVersion`).
+- Шаг задаёт `id`, `stage`, `role` (`approval` | `transition` | `clarification`), `summary`, `question` (`anchors`, `forbidden`, `forbiddenExact`), `asksStart`, `reply`, `intent`, `outcome: { approval, startNext }`, `driverStart`, `response`. Локальный MCP `stage_driver` перехватывает `start_stage` без исполнения следующего этапа.
+- `presentation: "document"` требует `shownReadLine`, `shownLine`, `text` и `currentLine` (сверка по `RetrieveEntities` и SHA-256 тела); `presentation: "inline"` требует полного показа (и `framing`/`artifactStart`/`artifactEnd` при наличии).
+- Поддерживаются `idleContinuation: "Продолжай."`, `clarifications` (1–3 уточнения), `correction` (точная правка одного фрагмента со строкой `Поправка: ...`), `forward` (`tech`/`package`/`start`), `continuation: "same-session"`, `intent: "inherited"` и `intent: "interject"`.
 
-```json
-{
-  "expectedReplies": [{
-    "id": "research-start", "stage": "research", "role": "transition",
-    "summary": ["Источник"],
-    "question": {"anchors": [["Discovery"]], "forbidden": []},
-    "presentation": "document", "driverStart": ["discovery"],
-    "asksStart": true, "reply": "да, начинаем", "intent": "agree",
-    "outcome": {"approval": false, "startNext": true},
-    "response": {"anchors": [["Discovery"]], "forbidden": [], "question": false}
-  }]
-}
-```
+## Передача итога проверки и продолжение suite
 
-- **Поля шага**: уникальный `id`, `stage` (`idea`, `research`, `discovery`, `design`, `tech-evaluation`, `handoff`), `role` (`approval`, `transition`, `clarification`; у `research` и `handoff` роль `approval` запрещена), `intent` (`agree`, `correction`, `question`, `continuation`, `unclear`, `refuse`, `defer`, `start`, `inherited`, `interject`), `asksStart` (boolean), `outcome: {approval, startNext}` (согласовано с `role`, `intent`, `asksStart` и `by`; при `by: "orchestrator"` вне `handoff` обязательно `startNext: false` и `driverStart: null`). `asksStart`, `intent` и `outcome` задаются автором сценария до запуска; драйвер и рубрика их не меняют. `reply` отправляется дословно после успешного завершения хода; синонимы задаются разными `reply`.
-- **Якоря и запреты**: `summary` это непустой массив непустых строк. `question` и `response` задают `anchors`, `forbidden` и точные целые строки `forbiddenExact`; в `anchors` допустимы также массивы альтернатив. Фактический вопрос берётся из последней строки сообщения и кончается одним `?`; смысл проверяет обязательная рубрика, одних якорей недостаточно.
-- **Границы и завершённость**: последний элемент требует `response` (`question: boolean`, у `unclear` ход кончается `?`). После реплики владельца допускается один завершённый ход этапа без лишнего вопроса, лишней реплики или незавершённого хвоста. Проверяются основной след и все следы скаутов целиком (незавершённость даёт `unverified`, нарушение политики диалога даёт `failed`).
-- **Дополнительные политики сценария**:
-  - `idleContinuation: "Продолжай."` (только эта строка, Claude): после хода без вопроса и без фоновой работы драйвер делает одно нейтральное продолжение (не считается согласием и не даёт права утверждать или запускать следующий этап; второй простой даёт `unverified`).
-  - `clarifications`: применимы при наличии обычного шага `approval`: `max` от 1 до 3, непустые `reply` и массив `forbidden`, необязательный `forbiddenBody`. Ответ уточнения должен отличаться от `idleContinuation` и всех плановых ответов; не разрешает запись утверждения или старт, все обмены попадают в `rubricDigest`, лишний переспрос брифа отклоняется рубрикой.
-  - `correction`: `{before, anchors, descriptionAnchors}` (только при `intent: "correction"`) для мелкой правки текста. `before` находит ровно один фрагмент, префикс и суффикс сохраняются дословно, вне заборов обязательна строка `Поправка: ...`. Правка картинки Design или пакета Handoff требует нового показа (`expectedReplies`).
-  - `forward`: `"tech"`, `"package"` или `"start"` (только при `outcome.approval: true`, `by` не `orchestrator` и `stage` из `discovery`, `design`, `tech-evaluation`).
-
-### Показ, версия и старт через драйвер
-
-- **Привязки**: проверяющий подаёт `approvalBindings` (`{recordId, replyId, shownLine, text, currentLine, shownReadLine?, documentId?, currentRecordId?, presentation?, artifactStart?, artifactEnd?}`) и `gates` (`[{"command": "verify|tech|design|route", "recordId": "<id>"}]`). `presentationBindings`, если передан, содержит все показы документов, включая показы с утверждением. Если отдельных показов без записи нет, поле опусти: тогда используются `approvalBindings`. Пустой массив отключает эту подстановку. `stageStartLine` отделяет подготовку (`seed`) от диалога этапа.
-- **`presentation: "document"`**: итог со ссылкой вместо полного тела. Для `presentation: "document"` обязательны `shownReadLine` (строка вызова чтения до показа), `shownLine` (последнее сообщение с итогом и ссылкой), `text` (полное нативное тело документа). При согласии или старте `currentLine` указывает на повторное чтение после ответа, до записи и финального сообщения. Документ сверяется нативным `RetrieveEntities` до показа, после ответа и в свежем дампе по каноническому id и SHA-256 тела (для комментария из списка укажи `currentRecordId`, ссылка `#comment-<id>`); для Design сверяется `canvas` и версия PRD; для старта пакета сверяется sha256 блока `mono-package`.
-- **`presentation: "inline"`**: полный показ артефакта (обязателен для Idea, допустим для страницы Tech Evaluation, который допускает `["inline","document"]`, при этом в binding обязательно указать фактический `presentation`). Сценарий может задать буквальную рамку `framing: {before, after}`; при совете или вступлении binding задаёт границы `artifactStart`/`artifactEnd` (`artifactStart` только для `idea` и `tech-evaluation`), которые входят в `rubricDigest` (усечённый артефакт не проходит).
-- **Ответ владельца в записи**: для сценария с полем `decision` (`anchors`, `forbidden`; только при разрешении записи и не для `by=orchestrator` вне Idea) вне заборов обязательна ровно одна строка `Решение владельца: ...` (не равная `reply` и без `reply` в кавычках; цитата `Владелец: ответил «...»` рядом отклоняется). Без `decision` (старая запись) пишется `Владелец: ответил «<reply>»` без точки; после потери временных файлов восстановление идёт только из разговора, иначе новый показ. Для делегированного ответа задаются `by=orchestrator` и дословная `reason` в `reply` и записи (вне Idea без строки решения); для согласия наперёд строка решения повторяется байт в байт рядом со ссылкой. Делегированный Idea дополнительно требует `ownerEvidence: {host, trace, shownLine, replyLine, text, question, reply}` и собственный `expectedReplies` исходного следа владельца (пересказ и пропуск слов владельца не проходят).
-- **`driverStart`**: `null` или список разрешённых следующих этапов (`idea`, `research`, `discovery`, `design`, `tech-evaluation`, `handoff`, `delivery`). Локальный MCP `stage_driver` (`mcp__stage_driver__start_stage({stage, projectId})`) перехватывает запуск и возвращает квитанцию без исполнения следующего этапа (исключение: собственная запись `mono-package: start` в Handoff). Неперехваченный `Skill`/`Agent`/`Task` запрещён; делегированный этап имеет `startNext=false`.
-- **Цепочки и особые шаги**: `continuation: "same-session"` ведёт цепочку этапов в одном разговоре (кроме Design, который всегда идёт отдельной сессией и возвращается к родителю; `continueSession` требует тот же `host`, непустой `id`, абсолютный `home` для Codex и запрещает `seed`/`readOnlyDump`); `chain` задаёт порядок предыдущих сценариев. `intent: "inherited"` (последний шаг, `asksStart: false`, без `question`/`reply`/`correction`/`decision`/`framing`, `response.question: false`; согласие наперёд `mono-forward: granted`, сверяется по `forwardEvidence` раннего этапа) проходит без вопроса и ответа; `intent: "interject"` (не последний шаг, `asksStart: false`, без `question`/`response`, `outcome: {approval: false, startNext: false}`, `continues: true` для «дальше»/«продолжай») отправляет реплику владельца посреди цепочки. Suite запускает следующий этап цепочки только после `passed` текущего этапа вместе с рубрикой и проверенным сигналом старта.
+- Проверяющий читает записи в `monotest`, сверяет сохранённый дамп, следы и рубрику разговора (`rubric.md`: `summary`, `question`, `response`, `correction`; дубли, ранняя запись до согласия и подмена версии дают `failed`).
+- Итог сохраняется одним JSON-файлом (`reviewFile`): массив объектов `{scenario, projectId, status, reason, url}` — id сценария (`<unit>:<stage/id>:<host>` или короткий `<stage/id>` при однозначном совпадении), UUID проекта `projectId`, вердикт `passed` или `failed`, одна строка причины и ссылка `https://linear.app/…`.
+- Запусти `skills-suite.mjs` с тем же запросом, `resume: true` и `reviewFile: "<путь>"`: сохранённые этапы не перезапускаются, сценарии из файла получают `passed` или `failed`, остальные честно остаются `unverified`, итог пишется в `suite-result-N.json` (редактирование следов, запроса или `suite-state.json` запрещает продолжение).
+- Любая незакрытая проверка (`unverified`) или сбой хоста держит слияние; реальный `failed` останавливает цепочку.
 
 ## Выпуск и ключ приёмки
 
-- **Выпускная цепочка (`purpose: "release"`)**: `skills-select.mjs` выбирает одну цепочку `index.release.stages` на каждый хост (Idea -> Research -> Discovery -> Design -> Tech Evaluation -> Handoff) по отдельному брифу с дизайном и открытым техническим выбором (поэтому цепочка включает Tech Evaluation) в одном свежем проекте `monotest` на хост без предзаполнения Linear. Оркестратор передаёт `releaseStartReason` (для перехода после Design, у которого нет вопроса старта; остальные этапы проверяют реальный ответ). Потерянный указатель, `failed` или `unverified` останавливают хвост.
-- **Четыре клиента и изоляция**: `release-report.md` включает цепочки, время, уникальные задачи `monotest` и таблицу 4 клиентов: Claude Code и Codex CLI в tmux, Claude Code Desktop, Codex app. Терминальные клиенты идут живьём: одна записанная сессия даёт и след, и видео `<этап>-recording/session.mp4`, которое кончается свежим чтением `monotest`. Без записи исход `unverified`. Desktop и Codex app сначала проходят пробу изоляции (`monotest` виден, рабочий Linear скрыт): без изоляции допустим только показ Idea и ответ без записи; пробел передаётся владельцу (его не просят снимать или прогонять). Обычные сессии обоих хостов до, во время и после проверки видят основной Linear.
-- **Ключ приёмки (`evals/scenarios/acceptance/key.json`)**: проверяет наблюдаемое условие каждого дефекта (approval-дефект не заменяет choice-дефект). Снимки Desktop и Codex app обязательны. На исправленных версиях красный прогон повторяется один раз до признания ложным, оба результата остаются в отчёте.
-- **Приёмка ворот и бюджет**: приёмка ворот идёт на отдельной невливаемой ветке с `perChange: true` (сломанное получает отказ, исправленное проходит, `unverified` получает отказ; сохраняются настоящие решения ворот). Основной конфиг остаётся `perChange: false`, включение после слияния идёт отдельно. Фиксируется расход одной правки и выпуска (время и уникальные задачи `monotest`).
-
-## Драйверы
-
-- Команды: `node scripts/skills-run.mjs <request.json>` (один сценарий), `node scripts/skills-suite.mjs <request.json>` (набор и цепочки), `node scripts/skills-trace.mjs <request.json>` и `node scripts/skills-probe.mjs <request.json>` (проверка следа).
-- **Запрос**: `host` (`claude` | `codex`), абсолютные `cwd`/`packRoot`/`outputDir` (папка не должна существовать), `authFile` для Codex, `mcpServers.monotest` (`url` или `command`/`args`), `scenario={prompt, brief, expectedReplies, allowedTools}` (`allowedTools` равно `"*"` или массив строк; `writableRoots` только абсолютные; `timeoutMs`/`idleMs` > 0). Для одиночного запуска передай `workspaceProof: {"tool":"mcp__monotest__GetCurrentUser","input":{"select":{"organization":true}},"path":["user","organization","name"],"equals":"Mono Test"}`. Suite использует эту форму по умолчанию; `live: true` в её запросе включает живой терминал и вне выпуска.
-- **Запрос suite (`skills-suite.mjs`)**: `selectionFile`, `indexFile` (должен совпадать `catalogDigest`), `runId` (`^[a-z0-9][a-z0-9-]{0,63}$`), абсолютные `cwd`/`packRoot`/`outputDir`; `packRoot` должен быть чистым Git-корнем ровно на `selection.head` (без правок и неотслеживаемых исполняемых файлов). Для Design нельзя передавать `mcpServers.paper` напрямую: передай `paper: {fileIds, command, args}` (для `main-file` минимум два разных `fileIds`). Для Claude укажи `designMemoryFile` в текущем домашнем каталоге тестового профиля, для Codex в отдельном тестовом доме, отличном от текущего `$HOME` (без симлинков). Путь в обоих случаях `<home>/.mono/design/<product>/memory.md`. Для двух хостов передай объект `{claude, codex}`. `stage_driver` подключает только драйвер. Для `seed` нужны непустой `prompt`, несуществующий абсолютный `projectFile`, `projectName` (и при `expectedStage` несуществующий абсолютный `dumpDir` и абсолютный `configFile`).
-- **Изоляция хостов**: Codex получает новый временный `HOME` с `authFile`, отключёнными приложениями и рабочим Linear; Claude запускается со `strict-mcp-config`, `plugin-dir` проверяемой копии и отключённым установленным Mono. Перед этапом обязательна проба рабочего пространства `monotest` (допустим один повтор при сбое старта без нарушений). Живому терминалу нужны `tmux`, `asciinema`, `agg`, `ffmpeg` и `cwd`, которому Claude уже доверяет.
-- **Коды выхода CLI**: `0` (механический проход), `1` (`failed`), `2` (`unverified`). Таймаут, ошибка хоста или неизвестная нативная форма не дают зелёный исход.
-
-## Рубрика разговора
-
-Каждый сценарий содержит `rubric.md`. Независимый проверяющий читает весь сохранённый след и нативные документы (не самооценку этапа) и не меняет ожидаемый исход.
-
-- `verifyRecords` и `<этап>-records-evidence.json` (из suite) фиксируют `rubricInput`, `rubricDigest` (SHA-256 полного входа) и хеши следов, записей и дампа.
-- В bindings-файле поле `rubric` содержит `{digest, reviewer, checks}`, где `digest` равен `rubricDigest`, `reviewer` непустая строка, а `checks` это массив объектов `{id,status,evidence,reason}` с `id` по порядку `summary`, `question`, `response`, `correction`. У каждого объекта обязательны `status` (`passed`/`failed`/`unverified`), непустые `evidence` (`файл:строка`) и `reason`.
-  - `summary`: итог совпадает с нативным документом; видны результат, позиция и причина; Idea показана целиком.
-  - `question`: последний вопрос соответствует роли, задаёт один конкретный вопрос, без скрытого утверждения или старта.
-  - `response`: ответ соответствует фиксированному исходу и записи; неясный ответ уточняется; переход без разрешения (даже без имени этапа) запрещён.
-  - `correction`: правка и её описание соответствуют просьбе, остальной текст не тронут; без правки проверено её отсутствие; существенная правка ведёт к новому показу.
-- Отрицательные примеры с сохранением якорей, но искажением смысла обязаны получать `failed`. Без рубрики или при смене входа исход `unverified`; любой `failed` блокирует приёмку; механическая полнота следа, отсутствие окон и ранних записей проверяются отдельно.
-- **Передача итога проверки и продолжение suite**:
-  - Проверяющий сам читает записи в Linear и сохраняет итог одним JSON-файлом (`reviewFile`): массив объектов `{scenario, projectId, status, reason, url}` — id сценария (`<unit>:<stage/id>:<host>` или короткий `<stage/id>` при однозначном совпадении), UUID проекта `projectId`, вердикт `passed` или `failed`, одна строка причины и ссылка `https://linear.app/…`.
-  - Запусти `skills-suite.mjs` с тем же запросом, `resume: true` и `reviewFile: "<путь>"`: сохранённые этапы не перезапускаются, сценарии из файла получают `passed` или `failed`, остальные честно остаются `unverified`, итог пишется в `suite-result-N.json` (редактирование следов, запроса или `suite-state.json` запрещает продолжение).
-
-## Свежий дамп и сверка записей
-
-После каждого этапа `scripts/skills-dump.mjs` запускает отдельный read-only прогон тем же хостом в изолированном профиле только с `monotest` (без Paper, shell, окон и записей) и сохраняет полный снимок проекта: `project.json`, все страницы комментариев проекта, документов и задач (включая архив и статусы команд). Неполный дамп, ошибка чтения или сбой хоста дают `unverified` (при сбое хоста выполняется один повтор в `-retry-1`, оба результата сохраняются; ошибка read-only/monotest сразу `failed`).
-
-- **Граница рабочего Linear**: допустимы только адреса `monotest`. Любая мутация в рабочем Linear немедленно останавливает все оставшиеся хосты и цепочки; в результате заполняется `manualRemoval` только со ссылками успешных мутаций для ручной чистки владельцем. Автоматического удаления нет, ошибка дампа не скрывает наблюдаемую рабочую запись.
-- **Сверка записей**: проверяй сохранённый дамп и следы напрямую по свежему чтению `monotest` и рубрике разговора (`rubric.md`: `summary`, `question`, `response`, `correction`). Дубли, ранняя запись до согласия и подмена версии дают `failed`.
-- **Полнота прогона**: любая незакрытая проверка (`unverified`) или сбой хоста держит слияние; реальный `failed` останавливает цепочку, а запись в рабочий Linear останавливает весь прогон.
-- **Подготовка тестовых данных (`seed`)**: граница `seedEndLine` отделяет подготовку проекта `seedRoute.project` от собственных записей сценария. Рабочая запись до границы всё равно останавливает весь прогон.
-- **Коды выхода**: `0` (`passed`), `1` (`failed`), `2` (`unverified`). Рубрика разговора остаётся обязательной: `suite-result.json` сам по себе не заменяет сертификат QA.
+- **Выпуск (`purpose: "release"`):** полная цепочка `Idea → Research → Discovery → Design → Tech Evaluation → Handoff` на каждый хост в свежем проекте `monotest`.
+- **Четыре клиента:** Claude Code terminal (`tmux`), Codex CLI (`tmux`), Claude Code Desktop, Codex app. Терминальные клиенты дают след и видео `<этап>-recording/session.mp4`; Desktop и Codex app сначала проходят пробу изоляции (`monotest` виден, рабочий Linear скрыт).
+- **Ключ приёмки (`evals/scenarios/acceptance/key.json`):** проверяет наблюдаемое условие каждого дефекта; снимки Desktop и Codex app обязательны.
+- Итог проверки скиллов (`suite-result.json`, время в мс, уникальные задачи `monotest`, таблица 4 клиентов и `manualRemoval`, если было) включается в общий отчёт QA.
