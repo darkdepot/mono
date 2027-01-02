@@ -1,8 +1,8 @@
 namespace mono_cli
 
 priv const CHANGELOG_USAGE: str = "Usage: mono changelog --worktree DIR --config FILE [--check | --issues VERSION]"
-priv const FRAGMENT_MARKER_RE: str = "(?m)^<!-- fragment: ([A-Z][A-Z0-9]*-[0-9]+) sha256:([a-f0-9]{64}) -->\\r?$"
-priv const NEXT_RELEASE_RE: str = "(?m)^## \\[[0-9]+\\.[0-9]+\\.[0-9]+\\] - [0-9]{4}-[0-9]{2}-[0-9]{2}\\r?$"
+priv const FRAGMENT_MARKER_RE: str = "^<!-- fragment: ([A-Z][A-Z0-9]*-[0-9]+) sha256:([a-f0-9]{64}) -->$"
+priv const NEXT_RELEASE_RE: str = "^## \\[[0-9]+\\.[0-9]+\\.[0-9]+\\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$"
 priv const FRAGMENT_KEY_RE: str = "^([A-Z][A-Z0-9]*)-([0-9]+)$"
 priv const RELEASE_DATE_RE: str = " - [0-9]{4}-[0-9]{2}-[0-9]{2}$"
 
@@ -19,6 +19,12 @@ priv fn req(ok: bool, msg: str) fails { mono_kit.CmdError } {
 
 priv fn str_field(obj: view std.json.Value, key: str) -> Option<str> {
     match obj.get_view(key) { .Some(v) => v.as_str(), .None => .None }
+}
+
+priv fn is_positive_js_int(v: view std.json.Value) -> bool {
+    if v.as_i64() is .Some(n) { return n > 0i64 }
+    if v.as_f64() is .Some(f) { return std.f64.is_finite(f) && f > 0.0f64 && std.f64.floor(f) == f }
+    false
 }
 
 priv fn parse_changelog_args(argv: Vec<str>) -> Option<ChangelogArgs> needs { std.sys.Stdio } fails { mono_kit.CmdError } {
@@ -76,7 +82,7 @@ priv fn check_rel_path(v: view std.json.Value, label: str, dir: bool) -> str fai
     let has_nul = for b in bytes { if b == 0u8 { break true } } else { false }
     let drive = bytes.len() >= 2u64 && bytes[1] == 58u8
         && ((bytes[0] >= 65u8 && bytes[0] <= 90u8) || (bytes[0] >= 97u8 && bytes[0] <= 122u8))
-    req(!s.trim().is_empty() && !s.contains("\\") && !has_nul && !s.starts_with("/") && !drive,
+    req(!mono_kit.is_js_blank(s) && !s.contains("\\") && !has_nul && !s.starts_with("/") && !drive,
         "landing: $label must be a repository-relative path")?
     let stripped = if dir && s.ends_with("/") { s[0u64..s.len() - 1u64].clone() } else { s.clone() }
     for part in stripped.split("/") {
@@ -104,9 +110,9 @@ priv fn validate_landing_changelog(cfg: std.json.Value) -> Option<ChangelogPolic
     if landing.get_view("validation") is .Some(val) {
         check_obj_keys(val, ["check", "timeoutSec"], "validation")?
         let chk = str_field(val, "check")
-        req(chk is .Some(s) && !s.trim().is_empty(), "landing: validation.check must be non-empty")?
-        let ts: Option<i64> = match val.get_view("timeoutSec") { .Some(v) => v.as_i64(), .None => .None }
-        req(ts is .Some(n) && n > 0i64, "landing: validation.timeoutSec must be a positive integer")?
+        req(chk is .Some(s) && !mono_kit.is_js_blank(s), "landing: validation.check must be non-empty")?
+        let ts_ok = match val.get_view("timeoutSec") { .Some(v) => is_positive_js_int(v), .None => false }
+        req(ts_ok, "landing: validation.timeoutSec must be a positive integer")?
     }
     if landing.get_view("install") is .Some(inst) {
         req(inst.as_str() is .Some(s) && (s == "per-merge" || s == "wave-drain"),
@@ -119,7 +125,7 @@ priv fn validate_landing_changelog(cfg: std.json.Value) -> Option<ChangelogPolic
     let fragment_dir = check_rel_path(fd_v, "changelog.fragmentDir", true)?
     let target = check_rel_path(tg_v, "changelog.target", false)?
     let .Some(h) = str_field(ch, "heading") else { fail mono_kit.err("landing: changelog.heading must be a non-empty line") }
-    req(!h.trim().is_empty() && !h.contains("\r") && !h.contains("\n"), "landing: changelog.heading must be a non-empty line")?
+    req(!mono_kit.is_js_blank(h) && !h.contains("\r") && !h.contains("\n"), "landing: changelog.heading must be a non-empty line")?
     .Some(ChangelogPolicy { fragment_dir, target, heading: h })
 }
 
@@ -131,12 +137,12 @@ priv fn resolved_location(file: str) -> str needs { std.sys.Fs } fails { mono_ki
     std.path.join_in(.Posix, resolved_location(parent)?, base)
 }
 
-priv fn inside_worktree(worktree: str, relative: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+priv fn inside_worktree(worktree: str, relative: str) -> (str, str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
     let file = mono_kit.resolve_lexical(worktree, relative)
     let real = resolved_location(file)?
     let prefix = if worktree.ends_with("/") { worktree.clone() } else { "$worktree/" }
     req(real.starts_with(prefix), "path outside worktree: $relative")?
-    file
+    (file, real)
 }
 
 priv fn regular_bytes(file: str) -> Vec<u8> needs { std.sys.Fs } fails { mono_kit.CmdError } {
@@ -173,48 +179,74 @@ priv fn replace_atomic(target: str, bytes: [u8]) needs { std.sys.Fs } fails { mo
     if (try std.path.parent_in(.Posix, target)) is .Ok(parent) { mono_kit.sync_dir(parent)? }
 }
 
-priv fn strip_cr(line: str) -> str {
-    if line.ends_with("\r") { line[0u64..line.len() - 1u64].clone() } else { line.clone() }
+// Matches JS `text.split(/\r?\n/)`: strips CR only before LF, never a bare CR at EOF.
+priv fn split_lf_lines(text: str) -> Vec<str> {
+    let parts = text.split("\n")
+    let out: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if i + 1u64 < parts.len() && p.ends_with("\r") {
+            out.push(p[0u64..p.len() - 1u64].clone())
+        } else {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+// Line byte ranges matching JS `/m` anchors across LF, CRLF, and bare CR.
+priv fn line_spans_cr_lf(text: str) -> Vec<(u64, u64)> {
+    let b: [u8] = text
+    let n = b.len()
+    let out: Vec<(u64, u64)> = []
+    let pos: u64 = 0u64
+    while pos <= n {
+        let end = pos
+        while end < n && b[end] != 10u8 && b[end] != 13u8 { end = end + 1u64 }
+        out.push((pos, end))
+        if end == n { break }
+        pos = if b[end] == 13u8 && end + 1u64 < n && b[end + 1u64] == 10u8 { end + 2u64 } else { end + 1u64 }
+    }
+    out
 }
 
 priv fn release_issues(text: str, version: str) -> Vec<str> fails { mono_kit.CmdError } {
     req(!version.contains("\r") && !version.contains("\n"), "version must be a single line")?
     let date_re = mono_kit.compile_re(RELEASE_DATE_RE)?
     let marker_re = mono_kit.compile_re(FRAGMENT_MARKER_RE)?
-    let lines = text.split("\n")
+    let lines = split_lf_lines(text)
     let heading = "## [$version]"
     let start: Option<u64> = for i in 0u64..lines.len() {
-        if mono_kit.re_replace_all(date_re, strip_cr(lines[i]), "") == heading { break .Some(i) }
+        if mono_kit.re_replace_all(date_re, lines[i], "") == heading { break .Some(i) }
     } else { .None }
     let .Some(s) = start else { fail mono_kit.err("missing changelog section: $version") }
     let seen = Set.new<str>()
     let out: Vec<str> = []
     for i in (s + 1u64)..lines.len() {
-        let line = strip_cr(lines[i])
+        let line = lines[i]
         if line.starts_with("## ") { break }
-        if marker_re.captures(line) is .Some(caps) {
-            if caps.text(line, 1u64) is .Some(key) {
-                if seen.insert(key.clone()) { out.push(move key) }
+        for (lo, hi) in line_spans_cr_lf(line) {
+            let seg = line[lo..hi]
+            if marker_re.captures(seg) is .Some(caps) {
+                if caps.text(seg, 1u64) is .Some(key) {
+                    if seen.insert(key.clone()) { out.push(move key) }
+                }
             }
         }
     }
     out
 }
 
+// Matches JS `new RegExp("^" + escaped + "(\\r?\\n|$)", "m")`: bare CR starts/ends lines without being consumed as EOL.
 priv fn find_heading(text: str, heading: str) -> Option<(u64, str)> {
     let b: [u8] = text
     let n = b.len()
-    let pos: u64 = 0u64
-    while pos <= n {
-        let end = pos
-        while end < n && b[end] != 10u8 { end = end + 1u64 }
-        let line_end = if end > pos && b[end - 1u64] == 13u8 { end - 1u64 } else { end }
-        if text[pos..line_end] == heading {
-            if end < n { return .Some((end + 1u64, if line_end < end { "\r\n" } else { "\n" })) }
+    for (pos, end) in line_spans_cr_lf(text) {
+        if text[pos..end] == heading {
+            if end < n && b[end] == 10u8 { return .Some((end + 1u64, "\n")) }
+            if end + 1u64 < n && b[end] == 13u8 && b[end + 1u64] == 10u8 { return .Some((end + 2u64, "\r\n")) }
             return .Some((end, ""))
         }
-        if end == n { break }
-        pos = end + 1u64
     }
     .None
 }
@@ -248,36 +280,39 @@ priv fn assemble_changelog(args: ChangelogArgs) needs { std.sys.Fs, std.sys.Stdi
         mono_kit.write_out_line("changelog: not configured")?; return
     }
     let worktree = mono_kit.realpath_existing(mono_kit.resolve_abs(args.worktree)?)?
-    let target = inside_worktree(worktree, policy.target)?
+    let (target, real_target) = inside_worktree(worktree, policy.target)?
     if args.issues is .Some(version) {
         let issues = release_issues(decode_utf8(regular_bytes(target)?)?, version)?
         mono_kit.write_out_line(std.json.encode(ReleaseIssuesOut { version: version.clone(), issues }))?; return
     }
-    let dir = inside_worktree(worktree, policy.fragment_dir)?
-    let real_target = resolved_location(target)?
-    let real_dir = resolved_location(dir)?
+    let (dir, real_dir) = inside_worktree(worktree, policy.fragment_dir)?
     req(!real_target.starts_with("$real_dir/") && real_target != real_dir, "changelog target must be outside fragmentDir")?
     let text = decode_utf8(regular_bytes(target)?)?
     let .Some((offset, heading_eol)) = find_heading(text, policy.heading) else {
         fail mono_kit.err("missing heading: ${policy.heading}")
     }
     let rest = text[offset..text.len()]
-    let target_section = match regex.find(mono_kit.compile_re(NEXT_RELEASE_RE)?, rest) {
-        .Some(sp) => rest[0u64..sp.lo],
+    let next_re = mono_kit.compile_re(NEXT_RELEASE_RE)?
+    let next_lo: Option<u64> = for (lo, hi) in line_spans_cr_lf(rest) {
+        if regex.is_match(next_re, rest[lo..hi]) { break .Some(lo) }
+    } else { .None }
+    let target_section = match next_lo {
+        .Some(lo) => rest[0u64..lo],
         .None => rest,
     }
     let marker_re = mono_kit.compile_re(FRAGMENT_MARKER_RE)?
     let markers = Map.new<str, str>()
     let first_marker: Option<u64> = .None
-    for caps in marker_re.captures_all(target_section) {
-        if first_marker.is_none() {
-            if caps.get(0u64) is .Some(sp) { first_marker = .Some(sp.lo) }
-        }
-        if caps.text(target_section, 1u64) is .Some(k) {
-            if caps.text(target_section, 2u64) is .Some(h) {
-                match markers.lookup(k) {
-                    .None => markers.insert(move k, move h),
-                    .Some(prev) => if prev != h { markers.insert(move k, "") },
+    for (lo, hi) in line_spans_cr_lf(target_section) {
+        let seg = target_section[lo..hi]
+        if marker_re.captures(seg) is .Some(caps) {
+            if first_marker.is_none() { first_marker = .Some(lo) }
+            if caps.text(seg, 1u64) is .Some(k) {
+                if caps.text(seg, 2u64) is .Some(h) {
+                    match markers.lookup(k) {
+                        .None => markers.insert(move k, move h),
+                        .Some(prev) => if prev != h { markers.insert(move k, "") },
+                    }
                 }
             }
         }
@@ -290,10 +325,10 @@ priv fn assemble_changelog(args: ChangelogArgs) needs { std.sys.Fs, std.sys.Stdi
             if !entry.name.ends_with(".md") { continue }
             let key = entry.name[0u64..entry.name.len() - 3u64].clone()
             let .Some(caps) = key_re.captures(key) else { fail mono_kit.err("invalid fragment key: ${entry.name}") }
-            let file = inside_worktree(worktree, std.path.join_in(.Posix, policy.fragment_dir, entry.name))?
+            let (file, _) = inside_worktree(worktree, std.path.join_in(.Posix, policy.fragment_dir, entry.name))?
             let bytes = regular_bytes(file)?
             let body = decode_utf8(bytes)?
-            req(!body.trim().is_empty(), "empty fragment: $key")?
+            req(!mono_kit.is_js_blank(body), "empty fragment: $key")?
             let digest = mono_kit.sha256_bytes(bytes)
             let collected = match markers.lookup(key) {
                 .None => false,

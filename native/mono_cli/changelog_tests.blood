@@ -317,3 +317,79 @@ test "changelog validates landing config, legacy config fallback, and CLI flags"
         assert c_dup == 1u8 && e_dup == "changelog: invalid argument: --check\n"
     }
 }
+
+test "changelog matches JS on Unicode blank fragments, float-integer timeoutSec, and bare CR" {
+    provide { std.sys.Host } {
+        // 1. Visually empty fragments (NBSP + LF, BOM + CRLF, U+3000 + U+2028) fail with code 1 and keep file intact
+        for blank in ["\u{00A0}\n", "\u{FEFF}\r\n", "\u{3000}\u{2028}\u{2029}\u{2000}\u{202F}\u{205F}\u{1680}"] {
+            let dir = std.r#test.TempDir.with_prefix("mono-ch-blank-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.sys.Fs.resolve(dir.path())?
+            seed_fixture(root)?
+            std.sys.write_text("$root/changelog.d/MONO-9.md", blank)?
+            let (code, out, err) = run_ch(root, [])?
+            assert code == 1u8 && out.is_empty() && err == "changelog: empty fragment: MONO-9\n"
+            assert std.sys.Fs.read_text("$root/changelog.d/MONO-9.md")? == blank
+            assert std.sys.Fs.read_text("$root/CHANGELOG.md")? == GOLDEN_INITIAL
+        }
+
+        // Non-empty fragment starting with BOM preserves its exact original bytes and digest
+        let dir_bom = std.r#test.TempDir.with_prefix("mono-ch-bom-")?
+        defer std.r#test.TempDir.close_quiet(move dir_bom)
+        let root_bom = std.sys.Fs.resolve(dir_bom.path())?
+        seed_fixture(root_bom)?
+        for e in std.sys.Fs.list("$root_bom/changelog.d")? { std.sys.Fs.remove("$root_bom/changelog.d/${e.name}")? }
+        let bom_frag = "\u{FEFF}- Kept with BOM.\n"
+        std.sys.write_text("$root_bom/changelog.d/MONO-2.md", bom_frag)?
+        let (cb, _, eb) = run_ch(root_bom, [])?
+        assert cb == 0u8 && eb.is_empty()
+        let expected_sha = mono_kit.sha256_str(bom_frag)
+        assert std.sys.Fs.read_text("$root_bom/CHANGELOG.md")?.contains("<!-- fragment: MONO-2 sha256:$expected_sha -->\n$bom_frag")
+
+        // 2. timeoutSec: 1800.0 accepted; 1800.5 / 0.0 / -1.0 rejected
+        let dir_ts = std.r#test.TempDir.with_prefix("mono-ch-ts-")?
+        defer std.r#test.TempDir.close_quiet(move dir_ts)
+        let root_ts = std.sys.Fs.resolve(dir_ts.path())?
+        seed_fixture(root_ts)?
+        std.sys.write_text("$root_ts/config.json", "{\"landing\":{\"validation\":{\"check\":\"validate\",\"timeoutSec\":1800.0},\"changelog\":{\"fragmentDir\":\"changelog.d\",\"target\":\"CHANGELOG.md\",\"heading\":\"## [Unreleased]\"}}}")?
+        let (ct_ok, out_ts, err_ts) = run_ch(root_ts, ["--check"])?
+        assert ct_ok == 0u8 && err_ts.is_empty() && out_ts == GOLDEN_EXPECTED
+        for bad_ts in ["1800.5", "0.0", "-1.0"] {
+            std.sys.write_text("$root_ts/config.json", "{\"landing\":{\"validation\":{\"check\":\"validate\",\"timeoutSec\":$bad_ts}}}")?
+            let (ct_bad, _, err_bad) = run_ch(root_ts, [])?
+            assert ct_bad == 1u8 && err_bad == "changelog: landing: validation.timeoutSec must be a positive integer\n"
+        }
+
+        // 3. Bare CR behavior in release_issues and assemble matches JS
+        let dir_cr = std.r#test.TempDir.with_prefix("mono-ch-cr-")?
+        defer std.r#test.TempDir.close_quiet(move dir_cr)
+        let root_cr = std.sys.Fs.resolve(dir_cr.path())?
+        seed_fixture(root_cr)?
+        for e in std.sys.Fs.list("$root_cr/changelog.d")? { std.sys.Fs.remove("$root_cr/changelog.d/${e.name}")? }
+        std.sys.write_text("$root_cr/changelog.d/MONO-1.md", "- Item.\n")?
+
+        // Bare CR at EOF after heading in --issues is NOT stripped by split(/\r?\n/) -> missing section
+        std.sys.write_text("$root_cr/CHANGELOG.md", "## [0.1.0]\r")?
+        let (ci1, _, ei1) = run_ch(root_cr, ["--issues", "0.1.0"])?
+        assert ci1 == 1u8 && ei1 == "changelog: missing changelog section: 0.1.0\n"
+
+        // Bare CR between markers in --issues yields both issues
+        std.sys.write_text("$root_cr/CHANGELOG.md", "## [0.1.0]\n${mk_marker("MONO-1", "a")}\r${mk_marker("MONO-2", "a")}\n")?
+        let (ci2, oi2, ei2) = run_ch(root_cr, ["--issues", "0.1.0"])?
+        assert ci2 == 0u8 && ei2.is_empty() && oi2 == "{\"version\":\"0.1.0\",\"issues\":[\"MONO-1\",\"MONO-2\"]}\n"
+
+        // Bare CR after heading in assemble: heading matches with empty EOL, bare CR stays in body
+        std.sys.write_text("$root_cr/CHANGELOG.md", "## [Unreleased]\rBody\n")?
+        let (ca1, oa1, ea1) = run_ch(root_cr, ["--check"])?
+        assert ca1 == 0u8 && ea1.is_empty()
+        assert oa1.starts_with("## [Unreleased]\n\n<!-- fragment: MONO-1 ")
+        assert oa1.ends_with("- Item.\n\rBody\n")
+
+        // Bare CR before heading in assemble: heading matches right after CR
+        std.sys.write_text("$root_cr/CHANGELOG.md", "Title\r## [Unreleased]\nBody\n")?
+        let (ca2, oa2, ea2) = run_ch(root_cr, ["--check"])?
+        assert ca2 == 0u8 && ea2.is_empty()
+        assert oa2.starts_with("Title\r## [Unreleased]\n\n<!-- fragment: MONO-1 ")
+        assert oa2.ends_with("- Item.\nBody\n")
+    }
+}
