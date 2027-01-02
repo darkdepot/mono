@@ -1,5 +1,6 @@
 // Shared GitHub PR snapshot, required check evaluation, and direct Ship readiness checks.
 import { execFileSync, spawnSync } from "node:child_process";
+import { requireWorkingGit } from "./os-tools.mjs";
 import { atomicJson, baseModelConfig, canonical, digest, readJson, shipBotChecks, shipBotMode } from "./runtime.mjs";
 import { packDefaults, readBaseConfig } from "./settings.mjs";
 import { isShipReply, readPrIssueComments, urgentRemark } from "./pr-publications.mjs";
@@ -19,7 +20,7 @@ function safeGitEnv() {
   return env;
 }
 function rejectExecutableFilters(cwd, env = safeGitEnv()) {
-  const result = spawnSync("git", [...safeGitArgs, "config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { cwd, env, encoding: "utf8" });
+  const result = spawnSync(requireWorkingGit(env), [...safeGitArgs, "config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { cwd, env, encoding: "utf8" });
   requireThat([0, 1].includes(result.status), "cannot inspect repository Git filter configuration");
   requireThat(!result.stdout.split("\0").some(item => item.slice(item.indexOf("\n") + 1).trim()),
     "repository Git filters require a trusted isolation policy before privileged reads");
@@ -27,7 +28,7 @@ function rejectExecutableFilters(cwd, env = safeGitEnv()) {
 function git(cwd, ...args) {
   const env = safeGitEnv();
   rejectExecutableFilters(cwd, env);
-  return execFileSync("git", [...safeGitArgs, ...args], { cwd, env, encoding: "utf8" }).trim();
+  return execFileSync(requireWorkingGit(env), [...safeGitArgs, ...args], { cwd, env, encoding: "utf8" }).trim();
 }
 
 export class ShipPending extends Error {}

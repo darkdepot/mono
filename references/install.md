@@ -1,5 +1,16 @@
 # Plugin Installation and Compatibility
 
+## System Requirements (macOS)
+
+Mono installs, updates, and runs on macOS using built-in OS tools and Node.js
+22.13+ — **Xcode and Apple Command Line Tools are not required**. A working
+`git` from any installation (for example Homebrew `brew install git`, MacPorts,
+or Command Line Tools) must be on `PATH`; if `/usr/bin/git` is only an unbacked
+Apple shim and no other `git` is available, Mono exits with a clear single-line
+message without opening Apple's developer-tools install dialog. Xcode is needed
+only when running iPhone or Mac app QA recipes (`references/qa-recipes/mobile.md`,
+`references/qa-recipes/macos.md`).
+
 ## Design tools (MONO-319)
 
 Connect Paper, Wonder and/or Figma (the owner's Figma connector, no new access)

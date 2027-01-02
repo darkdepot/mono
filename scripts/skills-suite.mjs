@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { MissingGitError, requireWorkingGit } from './os-tools.mjs';
 import { designProductDirectory } from './design-artifacts.mjs';
 import { loadCatalog, catalogFile } from './skills-catalog.mjs';
 import { scenarioExpectation } from './skills-select.mjs';
@@ -24,11 +25,12 @@ const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4})
 function checkPack(packRoot,head) {
   if(!/^[a-f0-9]{40}$/.test(head??''))throw new Error('pack revision: selected commit required');
   let checkout,revision,changed;
+  const gitBin = requireWorkingGit();
   try {
-    const git=(...args)=>execFileSync('git',['-C',packRoot,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+    const git=(...args)=>execFileSync(gitBin,['-C',packRoot,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
     checkout=git('rev-parse','--show-toplevel');revision=git('rev-parse','HEAD');
     changed=git('status','--porcelain','--untracked-files=no')||git('status','--porcelain','--untracked-files=all','--ignored=matching','--','skills','references','templates','scripts','agents','hooks','.claude-plugin','.codex-plugin','.mcp.json','package.json');
-  }catch{throw new Error('pack checkout: a versioned checkout is required');}
+  }catch(error){if(error instanceof MissingGitError)throw error;throw new Error('pack checkout: a versioned checkout is required');}
   if(fs.realpathSync(checkout)!==fs.realpathSync(packRoot))throw new Error('pack checkout: packRoot must be the checkout root');
   if(revision!==head)throw new Error('pack revision differs from selection.head');
   if(changed)throw new Error('pack execution files changed since selection.head');

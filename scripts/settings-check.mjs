@@ -10,6 +10,7 @@ import { productFolder } from './mono-home.mjs';
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
+import { MissingGitError, requireWorkingGit, resolveWorkingGit } from './os-tools.mjs';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, explicitWorkerRoute, isMain, modelFamily, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
   stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
@@ -82,12 +83,16 @@ function supportsGreptile(folder) {
 
 // The worktrees of the product checkout (none when it is not a repository).
 function productWorktrees(repo) {
+  const hasGitDir = fs.existsSync(path.join(repo, '.git'));
+  const gitBin = hasGitDir ? requireWorkingGit() : resolveWorkingGit();
+  if (!gitBin) return [];
   try {
-    return execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    return execFileSync(gitBin, ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
       .split('\n').filter(line => line.startsWith('worktree ')).map(line => path.resolve(line.slice(9)));
   } catch (error) {
+    if (error instanceof MissingGitError) throw error;
     // Not a repository: the folder alone. A repository whose worktrees cannot be listed hides possible readers.
-    if (fs.existsSync(path.join(repo, '.git'))) throw new Error(`рабочие копии продукта не прочитаны: ${String(error.message).split('\n')[0]}`);
+    if (hasGitDir) throw new Error(`рабочие копии продукта не прочитаны: ${String(error.message).split('\n')[0]}`);
     return [];
   }
 }

@@ -8,6 +8,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DOCS_ONLY_PATH, disableGitAutoMaintenance, isDocsOnlyDiff, isMain, verificationEnvironment } from "./runtime.mjs";
+import { requireWorkingGit, resolveDarwinDeveloperGit, resolveWorkingGit } from "./os-tools.mjs";
 export { DOCS_ONLY_PATH, isDocsOnlyDiff };
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -33,15 +34,16 @@ function macPerfCores() {
   }
 }
 
-// On macOS, /usr/bin/git and /usr/bin/python3 are xcrun shims that add an extra
-// exec and contend on xcrun_db. Insert Xcode's direct usr/bin right before
-// /usr/bin so fixture stubs and Homebrew binaries earlier in PATH still win.
-export function directToolPath(currentPath, { platform = process.platform, resolveGit } = {}) {
+// On macOS, /usr/bin/git is an xcrun shim that adds an extra exec and contends on
+// xcrun_db. When Apple developer tools are installed, insert their direct usr/bin
+// right before /usr/bin so fixture stubs and Homebrew binaries earlier in PATH win;
+// without developer tools, leave PATH untouched without calling xcrun.
+export function directToolPath(currentPath, { platform = process.platform, env = process.env, resolveGit } = {}) {
   if (platform !== "darwin" || !currentPath) return currentPath;
   try {
     const gitPath = (resolveGit
       ? resolveGit()
-      : execFileSync("/usr/bin/xcrun", ["-f", "git"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })).trim();
+      : (resolveDarwinDeveloperGit(env) ?? "")).trim();
     const binDir = gitPath ? path.dirname(gitPath) : "";
     if (!binDir || binDir === "/usr/bin") return currentPath;
     const parts = currentPath.split(path.delimiter);
@@ -196,7 +198,9 @@ function whitespaceCheckArgs() {
   const baseRef = process.env.GITHUB_BASE_REF;
   if (baseRef) {
     try {
-      execFileSync("git", ["rev-parse", "--verify", `origin/${baseRef}`], { cwd: root, env: verificationEnv, stdio: "ignore" });
+      const gitBin = resolveWorkingGit(verificationEnv);
+      if (!gitBin) return ["diff", "--check"];
+      execFileSync(gitBin, ["rev-parse", "--verify", `origin/${baseRef}`], { cwd: root, env: verificationEnv, stdio: "ignore" });
       return ["diff", "--check", `origin/${baseRef}...HEAD`];
     } catch {
       // base ref not fetched — fall back to the working-tree check
@@ -224,8 +228,10 @@ function resolveScope(options) {
   const baseRef = process.env.GITHUB_BASE_REF;
   if (!baseRef) return "full";
   try {
-    execFileSync("git", ["rev-parse", "--verify", `origin/${baseRef}`], { cwd: root, env: verificationEnv, stdio: "ignore" });
-    const raw = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `origin/${baseRef}...HEAD`], {
+    const gitBin = resolveWorkingGit(verificationEnv);
+    if (!gitBin) return "full";
+    execFileSync(gitBin, ["rev-parse", "--verify", `origin/${baseRef}`], { cwd: root, env: verificationEnv, stdio: "ignore" });
+    const raw = execFileSync(gitBin, ["diff", "--name-only", "--no-renames", "-z", `origin/${baseRef}...HEAD`], {
       cwd: root, env: verificationEnv, encoding: "utf8",
     });
     const files = raw.split("\0").filter(Boolean);
@@ -268,6 +274,7 @@ const steps = [
   { id: "linear-sync", weight: 5, label: "node --test Linear auto-sync and reconcile", cmd: "node", cmdArgs: ["--test", "scripts/linear-sync.test.mjs"] },
   { id: "model-routes", weight: 1, label: "node --test model routes and Codex warnings", cmd: "node", cmdArgs: ["--test", "scripts/model-routes.test.mjs", "scripts/model-profiles.test.mjs", "scripts/codex-warnings.test.mjs"] },
   { id: "orphan-guard", weight: 2, label: "node --test orphan process guard", cmd: "node", cmdArgs: ["--test", "scripts/orphan-guard.test.mjs"] },
+  { id: "os-tools", weight: 2, label: "node --test macOS/OS tools without Xcode", cmd: "node", cmdArgs: ["--test", "scripts/os-tools.test.mjs"] },
   { id: "verify-plan", weight: 13, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   { id: "validate-plugin", weight: 1, label: "bin/mono validate-plugin", cmd: "bin/mono", cmdArgs: ["validate-plugin"] },
   // docs-check runs manually during wiki sync; keep its unit and native parity tests in verify.
@@ -442,7 +449,9 @@ function shardProblems(plannedUnits, seenUnits, { strict = true } = {}) {
 
 function headSha() {
   try {
-    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, env: verificationEnv, encoding: "utf8" }).trim();
+    const gitBin = resolveWorkingGit(verificationEnv);
+    if (!gitBin) return null;
+    return execFileSync(gitBin, ["rev-parse", "HEAD"], { cwd: root, env: verificationEnv, encoding: "utf8" }).trim();
   } catch {
     return null;
   }
@@ -521,8 +530,9 @@ let selected = options.machine === undefined
 // Local retries are a diagnostic convenience, never input to CI or the gate.
 const localReport = !options.machine && (options.retry || options.report);
 function cleanHead() {
+  const gitBin = requireWorkingGit(verificationEnv);
   const sha = headSha();
-  if (!sha || execFileSync("git", ["status", "--porcelain"], { cwd: root, env: verificationEnv, encoding: "utf8" }))
+  if (!sha || execFileSync(gitBin, ["status", "--porcelain"], { cwd: root, env: verificationEnv, encoding: "utf8" }))
     throw new Error("local reports need a clean checkout; keep the report outside it");
   return sha;
 }
@@ -551,7 +561,7 @@ const jobs = Number.isInteger(requestedJobs) && requestedJobs > 0
   : options.machine !== undefined ? Math.min(currentPlan.parallelism[options.machine - 1], cores)
   : localJobs({ env: verificationEnv, cores });
 // Checks never run the real Claude login probe.
-const stepPath = directToolPath(verificationEnv.PATH);
+const stepPath = directToolPath(verificationEnv.PATH, { env: verificationEnv });
 const stepEnv = {
   ...verificationEnv,
   ...(stepPath ? { PATH: stepPath } : {}),
@@ -647,7 +657,15 @@ function runStep(step) {
     delete env.NODE_TEST_CONTEXT;
     // A script that splits into named sections records their seconds next to the test timings.
     if (options.timings) env.MONO_SECTION_TIMINGS = path.join(options.timings, `${step.id}.sections.json`);
-    const cmd = step.cmd === "bin/mono" ? path.join(root, "bin/mono") : step.cmd;
+    let cmd;
+    try {
+      cmd = step.cmd === "bin/mono" ? path.join(root, "bin/mono")
+        : step.cmd === "git" ? requireWorkingGit(env)
+        : step.cmd;
+    } catch (error) {
+      resolve({ ok: false, ms: Date.now() - started, output: error.message });
+      return;
+    }
     const child = spawn(
       cmd,
       stepCommandArgs(step, { machine: options.machine, timings: options.timings, cores, jobs, activeTracker: activeTrackerUrl }),

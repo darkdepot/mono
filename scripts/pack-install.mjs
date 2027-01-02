@@ -9,7 +9,7 @@ export { verifyTree };
 import { readProductCatalogs, recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
+import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, requireWorkingGit, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
 import { isBenchRoot, inspectBenchRoot, isProcessStillLive, watcherScriptIndex, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { isLiveRegisteredWorker, readRegistrySafe } from './legacy-workers.mjs';
@@ -91,8 +91,9 @@ function openReleaseRepo(options) {
       throw new Error('invalid --source: expected GitHub URL or absolute path');
     }
     const fetchSource = path.isAbsolute(sourceUrl) ? pathToFileURL(path.resolve(sourceUrl)).href : sourceUrl;
-    run('git', ['-C', repoDir, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false',
-      'fetch', '--depth=1', '--no-tags', fetchSource, `refs/tags/${tag}:refs/tags/${tag}`], { env: buildGitFetchEnv(fetchSource, options.env) });
+    const fetchEnv = buildGitFetchEnv(fetchSource, options.env);
+    run(requireWorkingGit(fetchEnv), ['-C', repoDir, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false',
+      'fetch', '--depth=1', '--no-tags', fetchSource, `refs/tags/${tag}:refs/tags/${tag}`], { env: fetchEnv });
   };
   if (options.repo) {
     if (!path.isAbsolute(options.repo)) throw new Error('absolute --repo required');

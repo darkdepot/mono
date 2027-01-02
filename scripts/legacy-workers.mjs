@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { canonical, currentBootUuid, identity, IDENTITY_FIELDS, processStart, processStartEpoch, readJson, sha256File } from "./runtime.mjs";
+import { canonical, currentBootUuid, identity, IDENTITY_FIELDS, processStart, processStartEpoch, readJson, resolveWorkingGit, sha256File } from "./runtime.mjs";
 export { sha256File };
 import { currentName } from "./mono-home.mjs";
 import { choicesBeside, configRepo, readConfigFile, validateCiVerification, withQaChoices } from "./settings.mjs";
@@ -309,10 +309,13 @@ export function attemptState(root, entry, config) {
 }
 
 const GIT_SAFE = ["--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
-const gitEnv = () => ({ PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "" });
+const gitEnv = () => ({ PATH: process.env.PATH, DEVELOPER_DIR: process.env.DEVELOPER_DIR, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "" });
 function gitRevParse(cwd, ...args) {
-  const result = spawnSync("git", [...GIT_SAFE, "-C", cwd, "rev-parse", "--path-format=absolute", ...args], {
-    encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "ignore"], timeout: 5000,
+  const env = gitEnv();
+  const gitBin = resolveWorkingGit(env);
+  if (!gitBin) return null;
+  const result = spawnSync(gitBin, [...GIT_SAFE, "-C", cwd, "rev-parse", "--path-format=absolute", ...args], {
+    encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"], timeout: 5000,
   });
   return result.status === 0 ? result.stdout.trimEnd().split("\n") : null;
 }

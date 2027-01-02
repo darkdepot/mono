@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, shipBotChecks, commandFlags, allowedFlags } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, shipBotChecks, commandFlags, allowedFlags, requireWorkingGit, resolveWorkingGit } from './runtime.mjs';
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected, isCommandDeployKind } from './deploy-config.mjs';
@@ -47,7 +47,10 @@ const formatTargetTimeout = (verb, elapsedMs, limitMs) => {
   return wrapped;
 };
 const makeCli = (defaultTimeout = CLI_TIMEOUT_MS) => {
-  const cli = (command, args, options = {}) => String(execFileSync(command, args, { encoding: 'utf8', timeout: defaultTimeout, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options }) ?? '').trim();
+  const cli = (command, args, options = {}) => {
+    const resolved = command === 'git' ? requireWorkingGit(options.env ?? process.env) : command;
+    return String(execFileSync(resolved, args, { encoding: 'utf8', timeout: defaultTimeout, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options }) ?? '').trim();
+  };
   const vercel = args => { try { return cli('vercel', args); } catch (error) { // Logout and timeouts get an actionable reason; the Stop stays.
     throw /ETIMEDOUT|not logged in|No existing credentials|\b40[13]\b/i.test(`${error.code} ${error.stderr}`) ? new Error('Vercel CLI не вошёл в аккаунт или не отвечает: войди (`vercel login`) и повтори') : error; } };
   const gh = (...args) => JSON.parse(cli('gh', ['api', ...args]));
@@ -2050,7 +2053,9 @@ export async function runDeploy(command, request, clock = {}) {
 
 function defaultWorktree(cwd = process.cwd()) {
   try {
-    return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || path.resolve(cwd);
+    const gitBin = resolveWorkingGit();
+    if (!gitBin) return path.resolve(cwd);
+    return execFileSync(gitBin, ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || path.resolve(cwd);
   } catch {
     return path.resolve(cwd);
   }

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { atomicJson, canonical, digest, readJson, isMain, shipBotMode, shipBotChecks, commandFlags } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, isMain, shipBotMode, shipBotChecks, commandFlags, requireWorkingGit } from './runtime.mjs';
 import { ShipPending, checkMatchesRequired, directShipGateResult, ignoresGreptileCheck, isBotCheck, latestChecksForHead, readShipSnapshot, requiredShipCheckSpecs } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { configFile, configName } from './settings.mjs';
@@ -28,7 +28,7 @@ export const SECRET_PATTERNS = [
   ['OpenAI key', /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/],
   ['Slack token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
 ];
-const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }).trim();
+const git = (cwd, ...args) => execFileSync(requireWorkingGit(), args, { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }).trim();
 // Commits that would leave the machine: everything on HEAD that no remote-tracking branch of this remote has.
 // Whole blobs of every added or changed file are read, so binary-looking files and diff attributes hide nothing.
 const MAX_BLOB = 20 * 1024 * 1024;
@@ -38,15 +38,16 @@ export function scanBlob(file, content) {
   return found;
 }
 export function unpushedSecrets(worktree, remote) {
+  const gitBin = requireWorkingGit();
   const commits = git(worktree, 'rev-list', 'HEAD', '--not', `--remotes=${remote}`).split('\n').filter(Boolean);
   return commits.flatMap(commit => {
     // Raw NUL-separated output: a path may start or end with whitespace.
-    const files = execFileSync('git', ['-c', 'core.quotePath=false', 'diff-tree', '--root', '-m', '--no-commit-id', '-r', '-z', '--name-only', '--diff-filter=AMCRT', commit],
+    const files = execFileSync(gitBin, ['-c', 'core.quotePath=false', 'diff-tree', '--root', '-m', '--no-commit-id', '-r', '-z', '--name-only', '--diff-filter=AMCRT', commit],
       { cwd: worktree, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\0').filter(Boolean);
     return [...new Set(files)].flatMap(file => {
       const size = Number(git(worktree, 'cat-file', '-s', `${commit}:${file}`));
       if (size > MAX_BLOB) return [{ file, line: 0, kind: 'file too large to scan', commit }];
-      const content = execFileSync('git', ['cat-file', 'blob', `${commit}:${file}`], { cwd: worktree, maxBuffer: MAX_BLOB + 1024 }).toString('latin1');
+      const content = execFileSync(gitBin, ['cat-file', 'blob', `${commit}:${file}`], { cwd: worktree, maxBuffer: MAX_BLOB + 1024 }).toString('latin1');
       return scanBlob(file, content).map(item => ({ ...item, commit }));
     });
   });
@@ -64,8 +65,9 @@ export function checkSecrets({ worktree, repo, remote, protection = null }) {
   return { scanned: true, protection: status, found };
 }
 function push({ worktree, repo, remote, branch, protection }) {
+  const gitBin = requireWorkingGit();
   const secrets = checkSecrets({ worktree, repo, remote, protection });
-  try { execFileSync('git', ['push', remote, `HEAD:refs/heads/${branch}`], { cwd: worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
+  try { execFileSync(gitBin, ['push', remote, `HEAD:refs/heads/${branch}`], { cwd: worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
   catch (error) { throw new Error(`push refused: ${String(error.stderr ?? error.message).trim().slice(0, 2000)}`); }
   return secrets;
 }

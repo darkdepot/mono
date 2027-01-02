@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { requireWorkingGit } from './os-tools.mjs';
 
 const RELEASE_TAG_RE = /^v\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
 
@@ -21,8 +22,9 @@ export function readReleaseTree(repo, tag, env = process.env) {
   if (typeof repo !== 'string' || !repo || !fs.existsSync(repo) || !fs.statSync(repo).isDirectory())
     throw new Error(`release repository missing: ${repo}`);
   const gitEnv = cleanGitEnv(env);
+  const gitBin = requireWorkingGit(gitEnv);
   const gitRaw = (...args) => execFileSync(
-    'git',
+    gitBin,
     ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', ...args],
     { env: gitEnv, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
   );
@@ -48,10 +50,11 @@ export function readReleaseTree(repo, tag, env = process.env) {
 }
 
 export function extractReleaseTree(repo, sha, destDir, archiveFile, env = process.env) {
+  const gitEnv = cleanGitEnv(env);
   execFileSync(
-    'git',
+    requireWorkingGit(gitEnv),
     ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', 'archive', '--output', archiveFile, sha],
-    { env: cleanGitEnv(env), stdio: ['ignore', 'pipe', 'pipe'] },
+    { env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   execFileSync('tar', ['-xf', archiveFile, '-C', destDir], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 }

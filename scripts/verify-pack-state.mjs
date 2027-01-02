@@ -9,6 +9,7 @@ import { isLiveRegisteredWorker } from "./legacy-workers.mjs";
 import { readReleaseTree, verifyTree } from "./pack-tree.mjs";
 import { requireCompatiblePack, packLayout, isMain, isSameOrAncestorPath, resolvedLocation, processTable, processStart } from "./runtime.mjs";
 import { monoHome } from './mono-home.mjs';
+import { readDarwinProcessArgv } from "./os-tools.mjs";
 const CONTROL_STATES = new Set(["active", "draining", "idle"]);
 const PACK_TREE_KINDS = new Set(["plain", "git", "claude", "codex", "agy"]);
 export const BENCH_ROOT_PREFIX = "mono-bench-";
@@ -19,45 +20,6 @@ export function isBenchRoot(dir) {
   return typeof dir === "string" && path.basename(dir).startsWith(BENCH_ROOT_PREFIX);
 }
 
-const darwinArgvProbe = String.raw`
-import ctypes, json, sys
-def decode(raw):
-    if len(raw) < 4:
-        return None
-    argc = int.from_bytes(raw[:4], sys.byteorder, signed=True)
-    if argc < 0 or argc > len(raw):
-        return None
-    end = raw.find(b"\0", 4)
-    if end < 0:
-        return None
-    pos = 4 + ((end + 1 - 4 + 7) // 8) * 8
-    if pos > len(raw) or any(raw[end + 1:pos]):
-        return None
-    argv = []
-    for _ in range(argc):
-        end = raw.find(b"\0", pos)
-        if end < 0:
-            return None
-        argv.append(raw[pos:end].decode("utf8", errors="replace"))
-        pos = end + 1
-    return argv
-libc = ctypes.CDLL(None, use_errno=True)
-argmax = ctypes.c_int()
-size_t = ctypes.c_size_t(ctypes.sizeof(argmax))
-if libc.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(argmax), ctypes.byref(size_t), None, 0) != 0 or argmax.value <= 4:
-    raise SystemExit(1)
-out = {}
-for pid in json.load(sys.stdin):
-    mib = (ctypes.c_int * 3)(1, 49, pid)
-    sz = ctypes.c_size_t(min(argmax.value, 1024 * 1024))
-    raw = ctypes.create_string_buffer(sz.value)
-    if libc.sysctl(mib, 3, raw, ctypes.byref(sz), None, 0) == 0:
-        argv = decode(raw.raw[:sz.value])
-        if argv is not None:
-            out[str(pid)] = argv
-print(json.dumps(out))
-`;
-
 export function readSystemArgv(rows) {
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
   const targetRows = rows.filter(row =>
@@ -67,17 +29,7 @@ export function readSystemArgv(rows) {
   const result = new Map();
   if (!targetRows.length) return result;
   if (process.platform === "darwin") {
-    const raw = execFileSync("python3", ["-I", "-S", "-c", darwinArgvProbe], {
-      input: JSON.stringify(targetRows.map(row => row.pid)),
-      encoding: "utf8",
-      maxBuffer: 32 * 1024 * 1024,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const decoded = JSON.parse(raw);
-    for (const [pid, argv] of Object.entries(decoded)) {
-      if (Array.isArray(argv)) result.set(Number(pid), argv);
-    }
-    return result;
+    return readDarwinProcessArgv(targetRows.map(row => row.pid));
   }
   if (process.platform === "linux") {
     for (const row of targetRows) {

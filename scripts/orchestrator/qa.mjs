@@ -8,6 +8,7 @@ import { checkWorkbenchState } from '../workbench.mjs';
 import { hostKind, wbName, processBudget } from '../workbench-host.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { requireWorkingGit } from '../os-tools.mjs';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition, compareScreens, readScreenDesign, screenCaptureDigest, screenRemarkIssues, selectedScreenFiles } from '../qa-screen.mjs';
 import { extractIssueKeys } from '../speed-report.mjs';
@@ -48,7 +49,8 @@ function ensureDirectDir(root, issue, folder) {
 // What a release check starts from: every task and every commit without a task since the previous release.
 // Risky tasks come first, then unrecorded, then ordinary.
 export function releaseScope({ root, repo, from, to, risks }) {
-  const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
+  const gitBin = requireWorkingGit();
+  const git = (...argv) => execFileSync(gitBin, argv, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
   const sha = name => git('rev-parse', '--verify', '--end-of-options', `${name}^{commit}`);
   const base = sha(from), head = sha(to);
   try { git('merge-base', '--is-ancestor', base, head); } catch { throw new Error(`release-scope: ${from} is not an ancestor of ${to}`); }
