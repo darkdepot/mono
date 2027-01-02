@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { CHAT_HOSTS, packDefaults, readMergedConfig, roleRoute, roleScope } from './settings.mjs';
 import { launchConfig, launchProfile, withProfile } from './model-profiles.mjs';
-import { adaptRouteForAvailable, codexRollout, namedModelEffort, oneAgentNotice, parseAvailable, resolveAgyModel, resolveWebScoutRoute, sessionModel, sessionName, workerLaunch } from './model-routing.mjs';
+import { adaptRouteForAvailable, codexRollout, namedModelEffort, oneAgentNotice, parseAvailable, resolveAgyModel, resolveWebScoutRoute, sessionModel, sessionName, unknownAvailableWarning, workerLaunch } from './model-routing.mjs';
 import { buildPublicMcpConfig, cliProgramSpecs, validateQuarantineInit } from './web-scout-quarantine.mjs';
 import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
@@ -248,6 +248,7 @@ export function roleRouteSummary({ role, host = 'claude-code', file, profile, av
   const explicitEffort = adapted ? adaptedEffort : entry.effort;
   const effortSource = explicitEffort !== undefined || (!adapted && chosen && namedModelEffort(route, explicitEffort) !== null) ? 'explicit' : 'default';
   const notice = oneAgentNotice(parsed);
+  const warning = unknownAvailableWarning(parsed);
   return {
     role,
     engine: route.engine,
@@ -257,6 +258,7 @@ export function roleRouteSummary({ role, host = 'claude-code', file, profile, av
     effortSource,
     session: { ...sessionModel(route.engine, route.model, route.effort), target },
     ...(notice ? { notice } : {}),
+    ...(warning ? { warning } : {}),
   };
 }
 
@@ -462,7 +464,8 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
   const sameModel = latest
     ? modelMatchesLatestOrLive(openBase, stageModelName)
     : openBase === session.model || (!sources.model && modelMatchesLatestOrLive(openBase, session.model));
-  const answer = { role, engine, model, effort, chosen, effortSource };
+  const warning = unknownAvailableWarning(parsed);
+  const answer = { role, engine, model, effort, chosen, effortSource, ...(warning ? { warning } : {}) };
   // A new idea in Workbench always gets its own top-level (sibling) session; existing project stages and CLI --log keep model splitting.
   // Next initiative projects and repair sessions without an existing session open directly via spawn_agent (relation: "sibling").
   const alwaysSplit = newIdea && !log;
@@ -534,7 +537,7 @@ export function stageSession({ role, file, project, title, lead, task, openTarge
         : 'Верни сессии проекта ссылку на записанный в Linear результат этапа (для Handoff — пакет и запись старта) или вопросы владельцу.',
       `Только в итоговом возврате ${newIdea ? 'сессии оркестратора' : 'сессии проекта'} (не в репликах владельцу и не в комментарии проекта) добавь последней строкой: «${modelLine}». Как узнать: ${path.join(pack, 'references/workbench.md')}, раздел «Модель этапа».`,
     ].join('\n\n');
-  if (log) return { route: { ...(running ?? route), role }, task: text };
+  if (log) return { route: { ...(running ?? route), role }, task: text, ...(warning ? { warning } : {}) };
   return { ...answer, spawnAgent: { relation, worktree: 'new', name, ...spawnFields, task: text } };
 }
 

@@ -29,7 +29,7 @@ import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
-import { adaptRouteForAvailable, deliveryReadiness, oneAgentNotice, parseAvailable, workerRoleSpec } from './model-routing.mjs';
+import { adaptRouteForAvailable, deliveryReadiness, oneAgentNotice, parseAvailable, unknownAvailableWarning, workerRoleSpec } from './model-routing.mjs';
 import { chatHost } from './workbench-host.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -634,6 +634,8 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     if (ordinary?.name === 'agy-cli' && complex?.name === 'codex-cli' && complex.fallback)
       result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity');
   }
+  const unknownWarning = unknownAvailableWarning(parsedAvailable);
+  if (unknownWarning) result.warnings.push(unknownWarning);
   const notice = oneAgentNotice(parsedAvailable);
   if (notice) result.oneAgentNotice = notice;
   return result;

@@ -47,10 +47,10 @@ export function parseAvailable(value, env = process.env) {
   if (value === undefined || value === null) return null;
   if (typeof value === "string") {
     const trimmed = value.trim(), lower = trimmed.toLowerCase();
-    if (!trimmed || lower === "none") return { engines: [], targets: {} };
+    if (!trimmed || lower === "none") return { engines: [], targets: {}, unknown: [] };
     if (lower === "path") {
       const engines = detectAvailableEngines(env);
-      return { engines, targets: Object.fromEntries(engines.map(engine => [engine, engine])) };
+      return { engines, targets: Object.fromEntries(engines.map(engine => [engine, engine])), unknown: [] };
     }
     value = trimmed.split(/[,\s]+/u).filter(Boolean);
   }
@@ -63,8 +63,17 @@ export function parseAvailable(value, env = process.env) {
     if (!engine) unknown.push(token);
     else if (token === engine || !Object.hasOwn(targets, engine)) targets[engine] = token;
   }
-  if (unknown.length) throw new Error(`неизвестный агент в --available: ${unknown.join(", ")} (поддерживаются claude, codex, antigravity)`);
-  return { engines: AGENT_ENGINES.filter(engine => Object.hasOwn(targets, engine)), targets };
+  const engines = AGENT_ENGINES.filter(engine => Object.hasOwn(targets, engine));
+  if (unknown.length && !engines.length) {
+    throw new Error(`неизвестный агент в --available: ${unknown.join(", ")} (поддерживаются claude, codex, antigravity)`);
+  }
+  return { engines, targets, unknown };
+}
+
+export function unknownAvailableWarning(available) {
+  return available?.unknown?.length
+    ? `неизвестные программы в --available пропущены: ${available.unknown.join(", ")}`
+    : null;
 }
 
 export function oneAgentNotice(available) {

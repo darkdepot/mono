@@ -1815,12 +1815,33 @@ test('MONO-1521: single-agent routing, priority order, PATH detection, target pr
   const noneRoute = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'none'], { env, encoding: 'utf8' });
   assert.equal(noneRoute.status, 1);
   assert.match(noneRoute.stderr, /worker-default: ни один агент/);
-  const typoRoute = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'claud'], { env, encoding: 'utf8' });
-  assert.equal(typoRoute.status, 1);
-  assert.match(typoRoute.stderr, /неизвестный агент в --available: claud/);
-  const mixedTypo = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'claude,codx'], { env, encoding: 'utf8' });
-  assert.equal(mixedTypo.status, 1);
-  assert.match(mixedTypo.stderr, /неизвестный агент в --available: codx/);
+  for (const bad of ['claud', 'opencode']) {
+    const res = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', bad], { env, encoding: 'utf8' });
+    assert.equal(res.status, 1, `expected error for ${bad}`);
+    assert.match(res.stderr, new RegExp(`неизвестный агент в --available: ${bad}`));
+  }
+  const onePlusUnknown = roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude,opencode' });
+  assert.equal(onePlusUnknown.engine, 'claude');
+  assert.match(onePlusUnknown.notice, /Работаем с одним агентом \(Claude Code\)/);
+  assert.match(onePlusUnknown.warning, /opencode/);
+  const allPlusUnknown = roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude,codex,antigravity,work' });
+  assert.equal(allPlusUnknown.engine, 'codex');
+  assert.equal(allPlusUnknown.notice, undefined);
+  assert.match(allPlusUnknown.warning, /work/);
+  const stageWithUnknown = stageSession({
+    role: 'stage-discovery', file: f.write('stage-unknown.json', config({})),
+    project: 'https://linear.app/fixture/project/one', lead: 'owner',
+    openTarget: 'claude', openModel: 'opus', available: 'claude,opencode',
+  });
+  assert.equal(stageWithUnknown.engine, 'claude');
+  assert.match(stageWithUnknown.warning, /opencode/);
+  const stageAllPlusUnknown = stageSession({
+    role: 'stage-discovery', file: f.write('stage-unknown-all.json', config({})),
+    project: 'https://linear.app/fixture/project/one', lead: 'owner',
+    openTarget: 'claude', openModel: 'opus', available: 'claude,codex,antigravity,work',
+  });
+  assert.equal(stageAllPlusUnknown.engine, 'claude');
+  assert.match(stageAllPlusUnknown.warning, /work/);
 
   // 5. CLI PATH detection (--available path) with fake stubs in temp bin dir and temp HOME (never invokes real CLIs).
   const fakeHome = path.join(f.dir, 'home');
