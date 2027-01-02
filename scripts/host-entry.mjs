@@ -391,19 +391,62 @@ export function installAgyStableEntry({
   };
 }
 
-export function hasAgyEntryInstalled(home = os.homedir()) {
+const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const nonEmptyString = value => typeof value === 'string' && value.trim().length > 0;
+const isAgyHostValue = value => {
+  if (!nonEmptyString(value)) return false;
+  try { return normalizeHostName(value) === 'antigravity'; } catch { return false; }
+};
+
+// Classify ~/.gemini/config/plugins/mono-entry into absent, foreign (readable non-Mono metadata),
+// own (valid Mono metadata), or corrupted (unreadable/incomplete metadata or non-directory).
+export function agyEntryState(home = os.homedir()) {
   const resolvedHome = resolvedLocation(path.resolve(home));
   const entryDir = agyEntryDir(resolvedHome);
-  if (!stat(entryDir)?.isDirectory()) return false;
-  const meta = readRegularJson(path.join(entryDir, 'entry.json'));
-  return isOwnEntryMeta(meta, 'agy');
+  const dirStat = stat(entryDir);
+  if (!dirStat) return 'absent';
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return 'corrupted';
+
+  const entryFile = path.join(entryDir, 'entry.json');
+  if (stat(entryFile)) {
+    const meta = readRegularJson(entryFile);
+    if (!isPlainObject(meta)) return 'corrupted';
+    if (isOwnEntryMeta(meta, 'agy')) return 'own';
+    const hasForeignSource = nonEmptyString(meta.source) && meta.source !== HOST_ENTRY_SOURCE;
+    const hasForeignName = nonEmptyString(meta.name) && meta.name !== HOST_ENTRY_NAME;
+    const hasForeignHost = nonEmptyString(meta.host) && !isAgyHostValue(meta.host);
+    if (hasForeignSource || (meta.source !== HOST_ENTRY_SOURCE && (hasForeignName || hasForeignHost))) {
+      return 'foreign';
+    }
+    return 'corrupted';
+  }
+
+  const pluginFile = path.join(entryDir, 'plugin.json');
+  if (stat(pluginFile)) {
+    const plugin = readRegularJson(pluginFile);
+    if (!isPlainObject(plugin)) return 'corrupted';
+    const looksOwn = plugin.name === HOST_ENTRY_NAME &&
+      plugin.description === 'Stable Mono entrypoint for Antigravity';
+    if (looksOwn) return 'corrupted';
+    if (nonEmptyString(plugin.name) || nonEmptyString(plugin.source)) return 'foreign';
+  }
+  return 'corrupted';
+}
+
+export function hasAgyEntryInstalled(home = os.homedir()) {
+  return agyEntryState(home) === 'own';
+}
+
+function agyEntryPresentForMono(home = os.homedir()) {
+  const state = agyEntryState(home);
+  return state === 'own' || state === 'corrupted';
 }
 
 export function shouldIncludeAgy({ home = os.homedir(), agy = false, noAgy = false, host = null } = {}) {
   if (noAgy) return false;
   const targetHost = host ? normalizeHostName(host) : null;
   if (targetHost === 'claude-code') return Boolean(agy);
-  return Boolean(agy || targetHost === 'antigravity' || hasAgyEntryInstalled(home));
+  return Boolean(agy || targetHost === 'antigravity' || agyEntryPresentForMono(home));
 }
 
 // Local verification for normal side-by-side updates: zero plugin rewrites, zero model `fresh` calls.
@@ -413,7 +456,7 @@ export function verifySideBySideHosts({ home = os.homedir(), profiles = [], incl
   if (!pointer.found || !pointer.valid) {
     return { code: 1, ok: false, reason: pointer.reason ?? 'указатель current.json отсутствует', pointer: null, claude: [], agy: null };
   }
-  const checkAgy = includeAgy ?? hasAgyEntryInstalled(resolvedHome);
+  const checkAgy = includeAgy ?? agyEntryPresentForMono(resolvedHome);
   const claudeDirs = discoverClaudeProfiles(resolvedHome, profiles, env);
   const claude = claudeDirs.map(dir => {
     const entryDir = claudeEntryDir(dir);
@@ -482,9 +525,6 @@ if (isMain(import.meta.url)) {
           res = includeAgy
             ? installAgyStableEntry({ home, updateEntrypoint: o['update-entrypoint'] })
             : { code: 0, ok: true };
-        } else if (targetHost === 'claude-code') {
-          const profiles = discoverClaudeProfiles(home, o.profile ?? []);
-          res = { code: 0, ok: true, claude: profiles.map(profileDir => installClaudeStableEntry({ home, profileDir, updateEntrypoint: o['update-entrypoint'] })) };
         } else {
           const profiles = discoverClaudeProfiles(home, o.profile ?? []);
           res = {
