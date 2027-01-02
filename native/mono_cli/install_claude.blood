@@ -75,6 +75,14 @@ pub fn claude_detect(ctx: PlaceContext) -> Vec<PlaceTarget> needs { std.sys.Fs, 
             out.push(PlaceTarget { kind: "claude", place: cfg.clone() })
         }
     }
+    for raw_prof in ctx.claude_profiles {
+        let t = raw_prof.trim()
+        if t.is_empty() { continue }
+        let canon = canon_dir_path(t)
+        if mono_kit.is_dir_follow(canon) && seen.insert(canon.clone()) {
+            out.push(PlaceTarget { kind: "claude", place: move canon })
+        }
+    }
     if out.is_empty() && mono_kit.find_executable_in_path("claude").is_some() {
         let clean = match env_cfg {
             .Some(cfg) => cfg.clone(),
@@ -420,12 +428,12 @@ priv fn claude_env_with_working_git(place: str) -> Vec<str> needs { std.sys.Fs, 
     mono_kit.with_working_git_path(overrides) ?? mono_kit.env_with_overrides(overrides)
 }
 
-priv fn run_claude(place: str, args: Vec<str>, track: Option<ChildTrack> = .None) -> mono_kit.RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+priv fn run_claude(place: str, args: Vec<str>, track: Option<ChildTrack>, watcher: std.sys.SignalWatcher) -> mono_kit.RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let .Some(claude_bin) = mono_kit.find_executable_in_path("claude") else {
         fail mono_kit.err("команда claude не найдена в PATH")
     }
     let env = claude_env_with_working_git(place)
-    let out = run_cmd_interruptible(claude_bin, args, mono_kit.RunOptions { env: .Some(env), timeout_ms: CLAUDE_CMD_TIMEOUT_MS }, track)?
+    let out = run_cmd_interruptible_watched(claude_bin, args, mono_kit.RunOptions { env: .Some(env), timeout_ms: CLAUDE_CMD_TIMEOUT_MS }, track, watcher)?
     if out.timed_out {
         fail mono_kit.err("превышено время ожидания claude ${std.text.join(args, " ")} в профиле $place")
     }
@@ -441,8 +449,13 @@ priv fn run_claude(place: str, args: Vec<str>, track: Option<ChildTrack> = .None
     out
 }
 
-priv fn read_user_installed_via_cli(place: str, track: Option<ChildTrack> = .None) -> Option<ClaudeInstalledEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
-    let .Ok(out) = (try run_claude(place, ["plugin", "list", "--json"], track)) else { return .None }
+priv fn read_user_installed_via_cli(place: str, track: Option<ChildTrack>, watcher: std.sys.SignalWatcher) -> Option<ClaudeInstalledEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let out = run_claude(place, ["plugin", "list", "--json"], track, watcher) catch {
+        e => {
+            if e.code >= 128u8 { fail e }
+            return .None
+        },
+    }
     let .Ok(val) = (try std.json.Value.parse(out.stdout.trim())) else { return .None }
     match val {
         std.json.Value.List { items } => {
@@ -455,10 +468,10 @@ priv fn read_user_installed_via_cli(place: str, track: Option<ChildTrack> = .Non
     }
 }
 
-priv fn read_user_installed(place: str, track: Option<ChildTrack> = .None) -> Option<ClaudeInstalledEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+priv fn read_user_installed(place: str, track: Option<ChildTrack>, watcher: std.sys.SignalWatcher) -> Option<ClaudeInstalledEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     match (try read_user_installed_from_registry(place)) {
         .Ok(.Some(e)) => .Some(move e),
-        _ => read_user_installed_via_cli(place, track),
+        _ => read_user_installed_via_cli(place, track, watcher)?,
     }
 }
 
@@ -503,13 +516,13 @@ priv fn snapshot_claude_profile(place: str, releases_root: str) -> ClaudeProfile
     ClaudeProfileSnap { place: place.clone(), releases_root: releases_root.clone(), settings: s_snap, known: k_snap, had_plugin, prev_version, prev_tag }
 }
 
-priv fn measure_claude_outcome(place: str, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+priv fn measure_claude_outcome(place: str, ctx: PlaceContext, watcher: std.sys.SignalWatcher) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let expected_tag = "v${ctx.version}"
     let settings_ok = check_pin_matches(settings_file_path(place), true, expected_tag)
     let known_ok = check_pin_matches(known_file_path(place), false, expected_tag)
     let pins_ok = settings_ok && known_ok
     let track: Option<ChildTrack> = .Some(install_child_track(ctx.releases_root, ctx.version, "verify"))
-    match read_user_installed(place, track) {
+    match read_user_installed(place, track, watcher)? {
         .Some(ent) => {
             let actual = if !ent.disk_version.is_empty() { ent.disk_version.clone() } else { ent.version.clone() }
             let ver_ok = ent.version == ctx.version && ent.disk_version == ctx.version && ent.install_path.starts_with("/")
@@ -545,22 +558,24 @@ priv fn known_has_mono_marketplace(place: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn apply_claude_steps(place: str, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+priv fn apply_claude_steps(place: str, ctx: PlaceContext, watcher: std.sys.SignalWatcher) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    check_interrupted(watcher)?
     let tag = "v${ctx.version}"
     let track: Option<ChildTrack> = .Some(install_child_track(ctx.releases_root, ctx.version, "install"))
     if !known_has_mono_marketplace(place) {
-        let _ = run_claude(place, ["plugin", "marketplace", "add", CLAUDE_REPO], track)?
+        let _ = run_claude(place, ["plugin", "marketplace", "add", CLAUDE_REPO], track, watcher)?
     }
+    check_interrupted(watcher)?
     pin_marketplace_file(settings_file_path(place), true, tag)?
     pin_marketplace_file(known_file_path(place), false, tag)?
-    let _ = run_claude(place, ["plugin", "marketplace", "update", CLAUDE_MARKETPLACE], track)?
+    let _ = run_claude(place, ["plugin", "marketplace", "update", CLAUDE_MARKETPLACE], track, watcher)?
     let already = read_user_installed_from_registry(place)?.is_some()
     let verb = if already { "update" } else { "install" }
-    let _ = run_claude(place, ["plugin", verb, CLAUDE_PLUGIN_ID, "--scope", "user"], track)?
-    measure_claude_outcome(place, ctx)
+    let _ = run_claude(place, ["plugin", verb, CLAUDE_PLUGIN_ID, "--scope", "user"], track, watcher)?
+    measure_claude_outcome(place, ctx, watcher)?
 }
 
-priv fn rollback_claude_profile(snap: ClaudeProfileSnap) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+priv fn rollback_claude_profile(snap: ClaudeProfileSnap, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let track: Option<ChildTrack> = .Some(install_child_track(snap.releases_root, snap.prev_version ?? "", "rollback"))
     let cur = (try read_user_installed_from_registry(snap.place)).ok() ?? .None
     if snap.had_plugin {
@@ -572,23 +587,23 @@ priv fn rollback_claude_profile(snap: ClaudeProfileSnap) needs { std.sys.Fs, std
         if needs_switch {
             if snap.prev_tag is .Some(pt) {
                 if !known_has_mono_marketplace(snap.place) {
-                    let _ = run_claude(snap.place, ["plugin", "marketplace", "add", CLAUDE_REPO], track)?
+                    let _ = run_claude(snap.place, ["plugin", "marketplace", "add", CLAUDE_REPO], track, watcher)?
                 }
                 pin_marketplace_file(settings_file_path(snap.place), true, pt)?
                 pin_marketplace_file(known_file_path(snap.place), false, pt)?
-                let _ = run_claude(snap.place, ["plugin", "marketplace", "update", CLAUDE_MARKETPLACE], track)?
+                let _ = run_claude(snap.place, ["plugin", "marketplace", "update", CLAUDE_MARKETPLACE], track, watcher)?
                 let verb = if cur.is_some() { "update" } else { "install" }
-                let _ = run_claude(snap.place, ["plugin", verb, CLAUDE_PLUGIN_ID, "--scope", "user"], track)?
+                let _ = run_claude(snap.place, ["plugin", verb, CLAUDE_PLUGIN_ID, "--scope", "user"], track, watcher)?
             }
         }
     } else if cur.is_some() {
-        let _ = run_claude(snap.place, ["plugin", "uninstall", CLAUDE_PLUGIN_ID, "--scope", "user"], track)?
+        let _ = run_claude(snap.place, ["plugin", "uninstall", CLAUDE_PLUGIN_ID, "--scope", "user"], track, watcher)?
     }
     restore_pin_snap(snap.settings)?
     restore_pin_snap(snap.known)?
 
     // Verify actual version on disk after revert instead of trusting CLI exit code.
-    let after = read_user_installed(snap.place, track)
+    let after = read_user_installed(snap.place, track, watcher)?
     if snap.had_plugin {
         if snap.prev_version is .Some(pv) {
             let ok = match after {
@@ -600,7 +615,7 @@ priv fn rollback_claude_profile(snap: ClaudeProfileSnap) needs { std.sys.Fs, std
                     .Some(ent) => if !ent.disk_version.is_empty() { ent.disk_version } else { ent.version },
                     .None => "не установлен",
                 }
-                let recovery = if is_legacy_version_le_0_114(pv) { "mono rollback --version $pv" } else { "mono install $pv" }
+                let recovery = if is_legacy_version_le_0_115(pv) { "mono rollback --version $pv" } else { "mono install $pv" }
                 fail mono_kit.err("профиль ${snap.place} не вернулся на $pv (осталась версия '$rem'); проверьте профиль и выполните `$recovery`")
             }
         }
@@ -610,7 +625,7 @@ priv fn rollback_claude_profile(snap: ClaudeProfileSnap) needs { std.sys.Fs, std
     }
 }
 
-pub fn claude_apply(target: PlaceTarget, ctx: PlaceContext, mut snaps: Map<str, ClaudeProfileSnap>) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+pub fn claude_apply(target: PlaceTarget, ctx: PlaceContext, mut snaps: Map<str, ClaudeProfileSnap>, watcher: std.sys.SignalWatcher) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let snap = match snaps.lookup(target.place) {
         .Some(existing) => existing,
         .None => {
@@ -619,11 +634,14 @@ pub fn claude_apply(target: PlaceTarget, ctx: PlaceContext, mut snaps: Map<str, 
             move fresh
         },
     }
-    match (try apply_claude_steps(target.place, ctx)) {
+    match (try apply_claude_steps(target.place, ctx, watcher)) {
         .Ok(out) => out,
         .Err(e) => {
             if e.code < 128u8 {
-                if (try rollback_claude_profile(snap)) is .Err(re) {
+                if (try rollback_claude_profile(snap, watcher)) is .Err(re) {
+                    if re.code >= 128u8 {
+                        fail mono_kit.err_code(re.code, "${e.message}; откат профиля ${target.place} прерван: ${re.message}")
+                    }
                     fail mono_kit.err("${e.message}; откат профиля ${target.place} не завершён: ${re.message}")
                 }
             }
@@ -632,14 +650,24 @@ pub fn claude_apply(target: PlaceTarget, ctx: PlaceContext, mut snaps: Map<str, 
     }
 }
 
-pub fn claude_revert(target: PlaceTarget, snaps: Map<str, ClaudeProfileSnap>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+pub fn claude_revert(target: PlaceTarget, snaps: Map<str, ClaudeProfileSnap>, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     if snaps.lookup(target.place) is .Some(snap) {
-        rollback_claude_profile(snap)?
+        rollback_claude_profile(snap, watcher)?
     }
 }
 
-pub fn claude_verify(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
-    measure_claude_outcome(target.place, ctx)
+pub fn claude_verify_watched(target: PlaceTarget, ctx: PlaceContext, watcher: std.sys.SignalWatcher) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    measure_claude_outcome(target.place, ctx, watcher)?
+}
+
+priv fn claude_verify(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let .Ok(watcher) = (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])) else {
+        return PlaceOutcome { kind: "claude", place: target.place.clone(), expected: ctx.version.clone(), actual: "", verified: false, warning: .None, detail: .Some("не удалось открыть обработчик сигналов") }
+    }
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    measure_claude_outcome(target.place, ctx, watcher) catch {
+        e => PlaceOutcome { kind: "claude", place: target.place.clone(), expected: ctx.version.clone(), actual: "", verified: false, warning: .None, detail: .Some(e.message) },
+    }
 }
 
 pub fn claude_project_copy_notes(targets: Vec<PlaceTarget>) -> Vec<str> needs { std.sys.Fs } {

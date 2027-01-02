@@ -1,0 +1,37 @@
+namespace mono_cli
+
+priv const BOUND_PACK_ENV: str = "MONO_BOUND_PACK_ROOT"
+
+priv fn try_compact_hint() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var(BOUND_PACK_ENV) is .Some(bound) {
+        if !bound.is_empty() { return .None }
+    }
+    let home = mono_kit.home_dir() catch { mono_kit.CmdError { .. } => return .None }
+    let mh = resolve_mono_home_dir(.None, home) catch { mono_kit.CmdError { .. } => return .None }
+    let releases_root = std.path.join_in(.Posix, mh, "releases")
+    let pointer_path = std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE)
+    let .Some(ptr) = read_regular_json_opt(pointer_path) else { return .None }
+    if mono_kit.json_u64(ptr, "schema") != .Some(RELEASE_STORE_SCHEMA) { return .None }
+    let commit = std.text.ascii_lower_str(mono_kit.json_str(ptr, "commit") ?? "")
+    if !is_commit_sha(commit) { return .None }
+    let pack_root = mono_kit.json_str(ptr, "packRoot") ?? ""
+    if !pack_root.starts_with("/") { return .None }
+    let version = mono_kit.json_str(ptr, "version") ?? ""
+    if version.is_empty() { return .None }
+    let parsed = verify_release_dir_header(pack_root, .Some(commit)) catch {
+        mono_kit.CmdError { .. } => return .None,
+    }
+    if mono_kit.json_str(ptr, "manifestSha256") is .Some(expected_sha) {
+        if std.text.ascii_lower_str(expected_sha) != parsed.manifest_sha256 { return .None }
+    }
+    let skill = std.path.join_in(.Posix, pack_root, "skills/orchestrator/SKILL.md")
+    if !mono_kit.is_file_follow(skill) { return .None }
+    .Some("Чат сжат. Установлена версия Mono $version.\nЕсли ты ведёшь проекты как mono:orchestrator, до продолжения работы прочитай целиком $skill: вернувшийся после сжатия текст скилла может быть старым и неполным. Скилл заново не вызывай.\nОстальным ролям ничего делать не надо.")
+}
+
+pub fn run_compact_hint(_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if try_compact_hint() is .Some(msg) {
+        let _ = try mono_kit.write_out_line(msg)
+    }
+    0u8
+}
