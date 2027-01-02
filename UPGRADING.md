@@ -69,10 +69,15 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
   }
   ```
 
-  Либо задаёт режим командой `node scripts/settings-check.mjs apply --repo <путь> --greptile own|on-demand ...`.
-- **Удалён флаг `--clean`:** у команды `node scripts/project-config.mjs` больше нет флага `--clean`. Для создания файла настроек используйте `node scripts/project-config.mjs --repo <путь> --write`, для проверки `node scripts/project-config.mjs --repo <путь> --check`, а для обновления структуры действующего файла `node scripts/settings-check.mjs`. Если в продукте остались старые скопированные скиллы (`.agents/skills/mono-*`, `.agents/skills/linear-*`, `.claude/skills/mono-*`, `.claude/skills/linear-*`), `--check` по-прежнему назовёт их пути; удалите их вручную.
-- **Настройки формата старше 0.20 больше не читаются:** `scripts/project-config.mjs` больше не читает и не переносит `.agents/mono-workflow.config.md`, `.agents/linear-workflow.config.json` и `.agents/linear-workflow.config.md`. Если в продукте остался такой файл, сначала обновитесь через промежуточную версию `0.113.1` (в копии тега `v0.113.1` запустите `node scripts/project-config.mjs --repo <путь> --write --clean`), а затем переходите на `0.114.0`. Действующие `.agents/mono.config.json` и `.agents/mono-workflow.config.json` работают как раньше.
-- **Удалённые поля доставки и обратная совместимость:** семь удалённых полей в `orchestration.delivery` (`collectionRetries`, `quietSec`, `evidenceLimitSec`, `pollSec`, `stallSec`, `hangSec`, `autoMerge`) и старые ключи `tools` принимаются молча и ни на что не влияют. Править действующие конфиги при обновлении или откате на `0.113.1` и `0.113.0` (при наличии обоих мест Claude и Codex) не нужно.
+  Либо записывает режим командой (допустимые значения: `--greptile own|on-demand`, `--audience internal|external`, `--security-review on|declined`):
+
+  ```bash
+  node scripts/settings-check.mjs apply --repo <путь> --greptile own --audience internal --security-review on
+  ```
+
+- **Удалён флаг `--clean`:** у команды `node scripts/project-config.mjs` больше нет флага `--clean`. Для создания файла настроек используйте `node scripts/project-config.mjs --repo <путь> --write`, для проверки `node scripts/project-config.mjs --repo <путь> --check`. Для обновления структуры действующего файла сначала проверьте его командой `node scripts/settings-check.mjs check --repo <путь>`, а затем перепишите через `node scripts/settings-check.mjs apply --repo <путь> --rewrite`. Если `--check` нашёл папки `.agents/skills/mono-*`, `.agents/skills/linear-*`, `.claude/skills/mono-*` или `.claude/skills/linear-*`, сначала посмотрите, что внутри, и удалите вручную только скиллы, скопированные из Mono.
+- **Настройки формата старше 0.20 больше не читаются:** `scripts/project-config.mjs` больше не читает и не переносит `.agents/mono-workflow.config.md`, `.agents/linear-workflow.config.json` и `.agents/linear-workflow.config.md`. Если в продукте остался такой файл, сначала перенесите его через промежуточную версию `0.113.1`: в копии тега `v0.113.1` запустите `node scripts/project-config.mjs --repo <путь> --write` (без `--clean`), проверьте созданный `.agents/mono.config.json`, удалите старый файл настроек вручную и переходите на `0.114.0`. Действующие `.agents/mono.config.json` и `.agents/mono-workflow.config.json` работают как раньше.
+- **Удалённые поля доставки и обратная совместимость:** семь удалённых полей в `orchestration.delivery` (`collectionRetries`, `quietSec`, `evidenceLimitSec`, `pollSec`, `stallSec`, `hangSec`, `autoMerge`) и `orchestration.tools` принимаются молча и ни на что не влияют; верхний ключ `tools` принимается с предупреждением и не ломает проверку. Править действующие конфиги при обновлении или откате на `0.113.1` и `0.113.0` (при наличии обоих мест Claude и Codex) не нужно.
 
 ## Обновление до 0.113.1
 
