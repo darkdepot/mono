@@ -33,7 +33,7 @@ pub fn extract_http_status(text: str) -> Option<u16> {
 }
 
 pub fn run_gh_raw(args: Vec<str>, timeout_ms: u64 = 120_000u64, cwd: str = "") -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ShipErr } {
-    let env = mono_kit.with_working_git_env([], cwd)
+    let env = mono_kit.with_working_git_path()
     let out = mono_kit.run_cmd("gh", args, mono_kit.RunOptions { cwd: cwd.clone(), env, timeout_ms }) catch {
         e => fail ship_fail(e.message),
     }
@@ -63,7 +63,7 @@ pub fn run_gh_snapshot(args: Vec<str>, deadline_ns: Option<u64>) -> std.json.Val
         let eff = if rem_ms == 0u64 { 1u64 } else { rem_ms }
         timeout_ms = if eff < 60_000u64 { eff } else { 60_000u64 }
     }
-    let env = mono_kit.with_working_git_env()
+    let env = mono_kit.with_working_git_path()
     let out = mono_kit.run_cmd("gh", args, mono_kit.RunOptions { cwd: "", env, timeout_ms }) catch {
         e => {
             if deadline_ns is .Some(dl) {

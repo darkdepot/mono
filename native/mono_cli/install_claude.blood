@@ -75,7 +75,7 @@ pub fn claude_detect(ctx: PlaceContext) -> Vec<PlaceTarget> needs { std.sys.Fs, 
             out.push(PlaceTarget { kind: "claude", place: cfg.clone() })
         }
     }
-    if out.is_empty() && find_executable_in_path("claude").is_some() {
+    if out.is_empty() && mono_kit.find_executable_in_path("claude").is_some() {
         let clean = match env_cfg {
             .Some(cfg) => cfg.clone(),
             .None => canon_dir_path(std.path.join_in(.Posix, ctx.home, ".claude")),
@@ -416,12 +416,26 @@ priv fn read_user_installed_from_registry(place: str) -> Option<ClaudeInstalledE
 }
 
 priv fn claude_env_with_working_git(place: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    mono_kit.with_working_git_env([("CLAUDE_CONFIG_DIR", place.clone())])
-        ?? mono_kit.env_with_overrides([("CLAUDE_CONFIG_DIR", place.clone())])
+    let overrides: Vec<(str, str)> = [("CLAUDE_CONFIG_DIR", place.clone())]
+    let plan = mono_kit.inspect_working_git_path()
+    if plan.bypassed_shim && plan.first_shim_index >= 0i64 {
+        if plan.git_bin is .Some(gb) {
+            if (try std.path.parent_in(.Posix, gb)) is .Ok(git_dir) {
+                let next_dirs: Vec<str> = []
+                let insert_at = plan.first_shim_index.to_u64()
+                for i in 0u64..plan.dirs.len() {
+                    if i == insert_at { next_dirs.push(git_dir.clone()) }
+                    next_dirs.push(plan.dirs[i].clone())
+                }
+                overrides.push(("PATH", std.text.join(next_dirs, ":")))
+            }
+        }
+    }
+    mono_kit.env_with_overrides(overrides)
 }
 
 priv fn run_claude(place: str, args: Vec<str>, track: Option<ChildTrack> = .None) -> mono_kit.RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
-    let .Some(claude_bin) = find_executable_in_path("claude") else {
+    let .Some(claude_bin) = mono_kit.find_executable_in_path("claude") else {
         fail mono_kit.err("команда claude не найдена в PATH")
     }
     let env = claude_env_with_working_git(place)
@@ -464,11 +478,11 @@ priv fn read_user_installed(place: str, track: Option<ChildTrack> = .None) -> Op
 
 pub fn claude_preflight(targets: Vec<PlaceTarget>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if targets.is_empty() { return .None }
-    if find_executable_in_path("claude").is_none() {
+    if mono_kit.find_executable_in_path("claude").is_none() {
         return .Some("обнаружены профили Claude Code, но команда claude не найдена в PATH")
     }
-    let git_plan = mono_kit.inspect_working_git()
-    if git_plan.resolved_path.is_none() {
+    let git_plan = mono_kit.inspect_working_git_path()
+    if git_plan.git_bin.is_none() {
         if git_plan.bypassed_shim {
             return .Some("для установки плагина Mono в Claude Code нужен рабочий git в PATH (/usr/bin/git — заглушка без инструментов разработчика; полный Xcode не требуется): установите git (`xcode-select --install` или `brew install git`) и повторите команду")
         }

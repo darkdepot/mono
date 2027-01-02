@@ -870,7 +870,7 @@ test("guard: executable code outside tests and QA recipes has no unlisted python
       tokens: new Set(["xcode-select"]),
       reason: "read-only `/usr/bin/xcode-select -p` check (and install hint) mirroring scripts/os-tools.mjs to bypass unbacked macOS `/usr/bin/git` shim without triggering Apple's install UI",
     }],
-    ["native/mono_kit/proc.blood", {
+    ["native/mono_kit/git.blood", {
       tokens: new Set(["xcode-select"]),
       reason: "read-only `/usr/bin/xcode-select -p` check to verify `/usr/bin/git` shim without triggering Apple's install UI (shared native port of os-tools.mjs)",
     }],

@@ -69,7 +69,7 @@ pub fn product_root(worktree: Option<str>) -> str needs { std.sys.Fs, std.sys.En
     if worktree is .Some(w) && !w.is_empty() {
         return mono_kit.resolve_abs(w) catch { e => fail mono_github.ship_from_cmd(e) }
     }
-    if mono_kit.resolve_working_git("") is .Some(git_bin) {
+    if mono_kit.inspect_working_git_path().git_bin is .Some(git_bin) {
         if (try mono_kit.run_cmd(git_bin, ["rev-parse", "--show-toplevel"])) is .Ok(out) {
             if !out.timed_out && out.exit_code == .Some(0u8) && !out.stdout.trim().is_empty() {
                 return out.stdout.trim()
