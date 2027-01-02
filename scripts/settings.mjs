@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { requireWorkingGit } from './os-tools.mjs';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { validateModels, validateLanding, withLockSync, workerTransportConflict, WORKER_ROLES, REVIEW_ROUND_ROLES, wholeConfigRole } from './runtime.mjs';
@@ -275,7 +276,8 @@ export function readBaseConfig(worktree, base, file = CONFIG_FILE, missing = {})
   if (!/^[a-f0-9]{40}$/.test(base)) throw new Error('models: immutable base commit required');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
-  const git = args => execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false', ...args], { cwd: worktree, env, encoding: 'utf8' });
+  const gitBin = requireWorkingGit(env, { cwd: worktree });
+  const git = args => execFileSync(gitBin, ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false', ...args], { cwd: worktree, env, encoding: 'utf8' });
   const pair = CONFIG_PAIRS[0].indexOf(file);
   if (pair >= 0) {
     const names = git(['ls-tree', '--name-only', '--full-tree', base, '--', ...CONFIG_FILES]).split('\n');

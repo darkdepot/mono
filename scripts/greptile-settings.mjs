@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { digest } from './runtime.mjs';
+import { digest, withWorkingGitPath } from './runtime.mjs';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const names = value => {
@@ -32,7 +32,7 @@ function classicProtection(read, endpoint) {
   return { response: classic, checks: contexts };
 }
 
-function readBranchRules(repo, github = (args, options) => execFileSync('gh', args, options)) {
+function readBranchRules(repo, github = (args, options) => execFileSync('gh', args, { ...options, env: withWorkingGitPath(options?.env ?? process.env, { cwd: options?.cwd ?? process.cwd() }) })) {
   const read = (...args) => JSON.parse(github(args, { cwd: repo, encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'] }));
   const { nameWithOwner, defaultBranchRef } = read('repo', 'view', '--json', 'nameWithOwner,defaultBranchRef');
   const branch = defaultBranchRef?.name;

@@ -8,6 +8,7 @@ import { checkWorkbenchState } from '../workbench.mjs';
 import { hostKind, wbName, processBudget } from '../workbench-host.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { requireWorkingGit, withWorkingGitPath } from '../os-tools.mjs';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition, compareScreens, readScreenDesign, screenCaptureDigest, screenRemarkIssues, selectedScreenFiles } from '../qa-screen.mjs';
 import { extractIssueKeys } from '../speed-report.mjs';
@@ -48,7 +49,8 @@ function ensureDirectDir(root, issue, folder) {
 // What a release check starts from: every task and every commit without a task since the previous release.
 // Risky tasks come first, then unrecorded, then ordinary.
 export function releaseScope({ root, repo, from, to, risks }) {
-  const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
+  const gitBin = requireWorkingGit(process.env, { cwd: repo });
+  const git = (...argv) => execFileSync(gitBin, argv, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
   const sha = name => git('rev-parse', '--verify', '--end-of-options', `${name}^{commit}`);
   const base = sha(from), head = sha(to);
   try { git('merge-base', '--is-ancestor', base, head); } catch { throw new Error(`release-scope: ${from} is not an ancestor of ${to}`); }
@@ -428,7 +430,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         const raw = text.startsWith('[') ? text : fs.readFileSync(path.resolve(args.remarks), 'utf8');
         remarks = JSON.parse(raw);
       }
-      const mainTip = () => JSON.parse(execFileSync('gh', ['api', `repos/${args.repo}/commits/main`], { encoding: 'utf8', timeout: 60_000,
+      const mainTip = () => JSON.parse(execFileSync('gh', ['api', `repos/${args.repo}/commits/main`], { encoding: 'utf8', env: withWorkingGitPath(process.env), timeout: 60_000,
         stdio: ['ignore', 'pipe', 'pipe'] })).sha;
       const closed = closePolish({ root: path.resolve(args.root), config: readGateConfig(args.config), issue: args.issue, head: args.head, qa, remarks, mainTip });
       console.log(JSON.stringify(closed));

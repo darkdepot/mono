@@ -9,7 +9,7 @@ export { verifyTree };
 import { readProductCatalogs, recordProductCatalog } from './decision-storage.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
+import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, requireWorkingGit, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation, withWorkingGitPath } from './runtime.mjs';
 import { isBenchRoot, inspectBenchRoot, isProcessStillLive, watcherScriptIndex, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { isLiveRegisteredWorker, readRegistrySafe } from './legacy-workers.mjs';
@@ -91,8 +91,9 @@ function openReleaseRepo(options) {
       throw new Error('invalid --source: expected GitHub URL or absolute path');
     }
     const fetchSource = path.isAbsolute(sourceUrl) ? pathToFileURL(path.resolve(sourceUrl)).href : sourceUrl;
-    run('git', ['-C', repoDir, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false',
-      'fetch', '--depth=1', '--no-tags', fetchSource, `refs/tags/${tag}:refs/tags/${tag}`], { env: buildGitFetchEnv(fetchSource, options.env) });
+    const fetchEnv = buildGitFetchEnv(fetchSource, options.env);
+    run(requireWorkingGit(fetchEnv), ['-C', repoDir, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false',
+      'fetch', '--depth=1', '--no-tags', fetchSource, `refs/tags/${tag}:refs/tags/${tag}`], { env: fetchEnv });
   };
   if (options.repo) {
     if (!path.isAbsolute(options.repo)) throw new Error('absolute --repo required');
@@ -112,8 +113,8 @@ function openReleaseRepo(options) {
   if (typeof source !== 'string' || /[\0\r\n]/u.test(source) || (!GITHUB_REMOTE_RE.test(source) && !path.isAbsolute(source)))
     throw new Error('invalid --source: expected GitHub URL or absolute path');
   const repo = fs.realpathSync(mkdtempNoIndex(os.tmpdir(), 'mono-pack-repo-'));
-  const git = releaseGit(repo, options.env);
   try {
+    const git = releaseGit(repo, options.env);
     git('init', '--bare', '-q');
     if (GITHUB_REMOTE_RE.test(source)) git('remote', 'add', 'origin', sanitizeUrlCredentials(source, options.env) ?? source);
   } catch (error) {
@@ -626,7 +627,7 @@ export function defaultCheckLogin({ place, kind, env = process.env, home = os.ho
       delete claudeEnv.CLAUDE_CONFIG_DIR;
     }
     const res = spawnSync('claude', ['--safe-mode', '--setting-sources', '', 'auth', 'status', '--json'], {
-      env: claudeEnv,
+      env: withWorkingGitPath(claudeEnv),
       encoding: 'utf8',
       timeout: 30_000,
     });

@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { resolveWorkingGit } from './os-tools.mjs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { extractReleaseTree } from './pack-tree.mjs';
 
@@ -68,7 +69,10 @@ export async function effectiveSummary(pack, raw, file = null) {
 function fileIdentity(file) {
   const bytes = fs.readFileSync(file);
   let commit = null;
-  try { commit = execFileSync('git', ['-C', path.dirname(file), 'log', '-1', '--format=%H', '--', path.basename(file)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null; } catch {}
+  const gitBin = resolveWorkingGit();
+  if (gitBin) {
+    try { commit = execFileSync(gitBin, ['-C', path.dirname(file), 'log', '-1', '--format=%H', '--', path.basename(file)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null; } catch {}
+  }
   return { file, commit, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
 }
 

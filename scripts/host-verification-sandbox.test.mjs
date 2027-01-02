@@ -1162,7 +1162,7 @@ test("MONO-1102: warm host verification reuses git checkout without fresh git in
   let gitInits = 0;
   const originalExec = childProcess.execFileSync;
   t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
-    if (bin === "git" && Array.isArray(args) && args.includes("init")) gitInits += 1;
+    if (path.basename(bin) === "git" && Array.isArray(args) && args.includes("init")) gitInits += 1;
     return originalExec(bin, args, options);
   });
   syncBuiltinESMExports();
@@ -1312,7 +1312,7 @@ test("MONO-1102: warm macOS APFS volume reuses mounted sparseimage with zero hdi
   const originalSpawn = childProcess.spawnSync;
   t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
     if (bin === "/usr/bin/hdiutil") hdiutilOps.push(args[0]);
-    if (bin === "git" && Array.isArray(args) && args.includes("init")) gitInits += 1;
+    if (path.basename(bin) === "git" && Array.isArray(args) && args.includes("init")) gitInits += 1;
     return originalExec(bin, args, options);
   });
   t.mock.method(childProcess, "spawnSync", (bin, args, options) => {

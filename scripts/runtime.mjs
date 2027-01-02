@@ -8,6 +8,20 @@ import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelCho
 import { withProfile } from "./model-profiles.mjs";
 import { resolvePackSkillPath } from "./host-entry-core.mjs";
 import { currentName, isMonoHomeName, monoHome } from "./mono-home.mjs";
+import {
+  DARWIN_PERL,
+  MISSING_GIT_MESSAGE,
+  MissingGitError,
+  probeDarwinProcessAttemptReference,
+  probeDarwinProcessTempRoot,
+  readDarwinProcessCommands,
+  requireWorkingGit,
+  resolveDarwinDeveloperGit,
+  resolveWorkingGit,
+  tryDarwinDescriptorLock,
+  withWorkingGitPath,
+} from "./os-tools.mjs";
+export { DARWIN_PERL, MISSING_GIT_MESSAGE, MissingGitError, requireWorkingGit, resolveDarwinDeveloperGit, resolveWorkingGit, withWorkingGitPath };
 
 const AGY_EFFORT_SUFFIX = /^(.+)-(none|low|medium|high|xhigh|max)$/u;
 // Passes manual pins directly with separate --model and --effort flags, omits --model
@@ -153,7 +167,7 @@ export function validateLanding(config) {
 export function changedPaths(worktree, base, head) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_NO_LAZY_FETCH: "1" });
-  return execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", "diff", "--no-renames", "--name-only", "-z", base, head, "--"],
+  return execFileSync(requireWorkingGit(env, { cwd: worktree }), ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", "diff", "--no-renames", "--name-only", "-z", base, head, "--"],
     { cwd: worktree, env, encoding: "utf8" }).split("\0").filter(Boolean);
 }
 export function resolvedLocation(file) {
@@ -569,7 +583,7 @@ function probeSingleProcess(pid, { epoch = false } = {}) {
     },
   };
 }
-// Lightweight single-PID probe (`ps -p <pid>`) avoiding full processTable() and python3 sysctl scans.
+// Lightweight single-PID probe (`ps -p <pid>`) avoiding full processTable() and Darwin sysctl scans.
 // Returns null when the PID does not exist; falls back to command-less processTable() if ps returns
 // a non-6-column test-stub format; throws when ps itself is unavailable.
 export function processInfo(pid, { epoch = false } = {}) {
@@ -649,22 +663,7 @@ export function atomicJson(file, value, { durable = true } = {}) {
   if (durable) syncDir(path.dirname(file));
 }
 function readDarwinCommands(pids) {
-  const input = JSON.stringify({ pids });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const result = JSON.parse(execFileSync("python3", ["-I", "-S", "-c", darwinProcessProbe], {
-        input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"]
-      }));
-      if (!Array.isArray(result) || (pids.includes(process.pid) && result.length === 0) ||
-        result.some(row => !Array.isArray(row) || row.length !== 2 ||
-          !pids.includes(row[0]) || typeof row[1] !== "string")) throw new Error("invalid process commands");
-      return new Map(result);
-    } catch {}
-  }
-  // Never fall back to Darwin ps command=/comm=/ucomm=: command=/comm= drop the
-  // kernel executable path on custom argv[0] and leak envp on empty argv[0],
-  // while ucomm= follows symlinks and drops paths. Fail closed instead.
-  return new Map();
+  return readDarwinProcessCommands(pids);
 }
 // A dedicated process group preserves descendants after their parent exits.
 export function processTable({ commands = true, epochs = true } = {}) {
@@ -704,96 +703,6 @@ export function processTable({ commands = true, epochs = true } = {}) {
       procStartEpoch: epochMap.get(Number(match[1])) ?? null, command: commandMap.get(Number(match[1])) ?? "", uid: Number(match[5]) };
   });
 }
-// Darwin ps can consume environment entries when initial arguments are empty.
-// Decode the kernel buffer once, retaining argv/environment boundaries.
-const darwinProcessProbe = String.raw`
-import ctypes, json, posixpath, sys
-def decode(raw):
-    if len(raw) < 4:
-        return None
-    argc = int.from_bytes(raw[:4], sys.byteorder, signed=True)
-    if argc < 0 or argc > len(raw):
-        return None
-    end = raw.find(b"\0", 4)
-    if end < 0:
-        return None
-    executable = raw[4:end]
-    # Darwin's path area is pointer-aligned; modern macOS processes are 64-bit.
-    # Skipping all NULs would consume empty argv entries and expose environment.
-    pos = 4 + ((end + 1 - 4 + 7) // 8) * 8
-    if pos > len(raw) or any(raw[end + 1:pos]):
-        return None
-    argv = []
-    for _ in range(argc):
-        end = raw.find(b"\0", pos)
-        if end < 0:
-            return None
-        argv.append(raw[pos:end])
-        pos = end + 1
-    entries = [entry for entry in raw[pos:].split(b"\0") if entry]
-    return executable, argv, entries
-def read(pid, libc, raw, buf_size):
-    mib = (ctypes.c_int * 3)(1, 49, pid)
-    size = ctypes.c_size_t(buf_size)
-    if libc.sysctl(mib, 3, raw, ctypes.byref(size), None, 0) != 0:
-        return None
-    return decode(ctypes.string_at(raw, size.value))
-try:
-    request = json.load(sys.stdin)
-    libc = ctypes.CDLL(None, use_errno=True)
-    argmax = ctypes.c_int()
-    max_size = ctypes.c_size_t(ctypes.sizeof(argmax))
-    max_mib = (ctypes.c_int * 2)(1, 8)
-    if libc.sysctl(max_mib, 2, ctypes.byref(argmax), ctypes.byref(max_size), None, 0) != 0 or argmax.value <= 4:
-        raise ValueError("unavailable")
-    buf_size = min(argmax.value, 1024 * 1024)
-    raw = ctypes.create_string_buffer(buf_size)
-    if "pids" in request:
-        commands = []
-        for pid in request["pids"]:
-            parts = read(pid, libc, raw, buf_size)
-            if parts is not None:
-                commands.append([pid, parts[0].decode("utf8", errors="replace")])
-        print(json.dumps(commands))
-    else:
-        parts = read(request["pid"], libc, raw, buf_size)
-        if parts is None:
-            print("unavailable")
-        elif "references" in request:
-            references = [path.encode("utf8") for path in request["references"]]
-            matched = False
-            for argument in parts[1]:
-                for reference in references:
-                    start = 0
-                    while True:
-                        index = argument.find(reference, start)
-                        if index < 0:
-                            break
-                        end = index + len(reference)
-                        if end == len(argument) or argument[end] == 47 or argument[end] not in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-":
-                            matched = True
-                            break
-                        start = end
-            print("matched" if matched else "absent")
-        elif "envRoots" in request:
-            roots = [posixpath.normpath(path.encode("utf8")).rstrip(b"/") for path in request["envRoots"]]
-            keys = (b"TMPDIR=", b"TMP=", b"TEMP=", b"CLAUDE_CODE_TMPDIR=")
-            matched = False
-            for entry in parts[2]:
-                for key in keys:
-                    if entry.startswith(key):
-                        raw = entry[len(key):]
-                        if raw.startswith(b"/"):
-                            value = posixpath.normpath(raw).rstrip(b"/")
-                            if any(value == root or value.startswith(root + b"/") for root in roots):
-                                matched = True
-                                break
-                if matched:
-                    break
-            print("matched" if matched else "absent")
-except Exception:
-    print("unavailable")
-`;
 export function matchesAttemptReference(command, references) {
   return references.filter(Boolean).some(reference => {
     let start = 0, index;
@@ -817,9 +726,7 @@ export function readProcessAttemptReference(row, references) {
       const command = fs.readFileSync(`/proc/${row.pid}/cmdline`, "utf8");
       verdict = command.split("\0").some(argument => matchesAttemptReference(argument, references)) ? "matched" : "absent";
     } else if (process.platform === "darwin") {
-      verdict = execFileSync("python3", ["-I", "-S", "-c", darwinProcessProbe], {
-        input: JSON.stringify({ pid: row.pid, references }), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"]
-      }).trim();
+      verdict = probeDarwinProcessAttemptReference(row.pid, references);
     } else return "unavailable";
     return ["matched", "absent", "unavailable"].includes(verdict) && sameStart() ? verdict : "unavailable";
   } catch { return "unavailable"; }
@@ -849,9 +756,7 @@ export function readProcessTempRootMarker(row, references) {
       });
       verdict = matched ? "matched" : "absent";
     } else if (process.platform === "darwin") {
-      verdict = execFileSync("python3", ["-I", "-S", "-c", darwinProcessProbe], {
-        input: JSON.stringify({ pid: row.pid, envRoots: references }), encoding: "utf8", stdio: ["pipe", "pipe", "pipe"]
-      }).trim();
+      verdict = probeDarwinProcessTempRoot(row.pid, references);
     } else return "unavailable";
     return ["matched", "absent", "unavailable"].includes(verdict) && sameStart() ? verdict : "unavailable";
   } catch { return "unavailable"; }
@@ -1413,25 +1318,18 @@ export function withLockSync(file, action, {
   }
 }
 
-const descriptorFlock = `import fcntl, sys
-try:
-    fcntl.flock(3, getattr(fcntl, sys.argv[1]) | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit(75)`;
-
 // An inherited descriptor names the same open file description. The lock is
 // released when its last copy closes, including on process exit.
 export function tryDescriptorLock(fd, { exclusive = false, label = "file lock" } = {}) {
-  const linux = process.platform === "linux";
-  const command = linux ? "flock" : "python3";
-  const args = linux ? [exclusive ? "-x" : "-s", "-n", "-E", "75", "3"]
-    : ["-I", "-S", "-c", descriptorFlock, exclusive ? "LOCK_EX" : "LOCK_SH"];
-  const lock = spawnSync(command, args, {
-    stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000,
-  });
-  if (lock.status === 75) return false;
-  if (lock.status !== 0) throw new Error(`${label} requires ${linux ? "util-linux flock" : "python3 with fcntl"}: ${lock.error?.message ?? (lock.stderr.trim() || lock.signal)}`);
-  return true;
+  if (process.platform === "linux") {
+    const lock = spawnSync("flock", [exclusive ? "-x" : "-s", "-n", "-E", "75", "3"], {
+      stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000,
+    });
+    if (lock.status === 75) return false;
+    if (lock.status !== 0) throw new Error(`${label} requires util-linux flock: ${lock.error?.message ?? (lock.stderr.trim() || lock.signal)}`);
+    return true;
+  }
+  return tryDarwinDescriptorLock(fd, { exclusive, label });
 }
 
 export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined } = {}) {

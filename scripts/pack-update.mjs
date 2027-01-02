@@ -22,6 +22,7 @@ import {
   processStartEpoch,
   resolvedLocation,
   syncDir,
+  withWorkingGitPath,
 } from './runtime.mjs';
 import { inspectCodexLocalState, isChatGptOrCodexProcess } from './pack-catalog.mjs';
 import { antigravityBusy, installAntigravity, installPack, parsePackCliArgs } from './pack-install.mjs';
@@ -107,8 +108,9 @@ function appendLog(logFile, message) {
 
 export function buildUpdateEnv({ home = os.homedir(), env = process.env, nodeBin = process.execPath, binDirs = [], basePath = '/usr/bin:/bin:/usr/sbin:/sbin' } = {}) {
   const resolvedHome = path.resolve(home);
+  const effectiveEnv = withWorkingGitPath(env);
   const found = [];
-  for (const dir of String(env?.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+  for (const dir of String(effectiveEnv?.PATH ?? '').split(path.delimiter).filter(Boolean)) {
     try { if (KNOWN_BIN_NAMES.some(bin => fs.existsSync(path.join(dir, bin)))) found.push(dir); } catch { /* ignore */ }
   }
   const localBin = path.join(resolvedHome, '.local/bin');

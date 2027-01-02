@@ -13,7 +13,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { canonical, processStartEpoch } from './runtime.mjs';
+import { canonical, MissingGitError, processStartEpoch, requireWorkingGit } from './runtime.mjs';
 function screenDesignDigest(root, issue) {
   const snapshot = path.join(root, 'qa', issue, 'design-snapshot');
   const manifest = path.join(snapshot, 'design.json'), images = path.join(snapshot, 'design');
@@ -167,9 +167,10 @@ export function staleReason(ticket) {
     if (ticket.kind === 'screen-check') {
       if (ticket.key.design && approvedDesign(ticket.root, ticket.issue) !== ticket.key.design) return 'the approved design changed';
     } else if (ticket.kind === 'pinned') {
-      execFileSync('git', ['-C', ticket.repo, 'cat-file', '-e', `${ticket.key.head}^{commit}`], { stdio: 'ignore' });
+      execFileSync(requireWorkingGit(), ['-C', ticket.repo, 'cat-file', '-e', `${ticket.key.head}^{commit}`], { stdio: 'ignore' });
     }
   } catch (error) {
+    if (error instanceof MissingGitError) throw error;
     return ticket.kind === 'pinned' ? 'pinned commit not found' : `request unreadable: ${error.code ?? error.message}`;
   }
   return null;

@@ -1,5 +1,6 @@
 // The operator supplies these facts outside the repos and chats. Installation
 // binds them to physical checkouts. Launch only reads the published binding.
+import { MissingGitError, requireWorkingGit, resolveWorkingGit } from './os-tools.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -44,8 +45,11 @@ export function localHistory(root, dir) {
       if (!fs.lstatSync(parent).isDirectory() ||
           fs.lstatSync(path.join(parent, '.git'), { throwIfNoEntry: false })) return false;
     }
-    return fs.realpathSync(dir) === dir && execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
-      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '' },
+    const gitEnv = { PATH: process.env.PATH, DEVELOPER_DIR: process.env.DEVELOPER_DIR, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '' };
+    const gitBin = resolveWorkingGit(gitEnv);
+    if (!gitBin) return false;
+    return fs.realpathSync(dir) === dir && execFileSync(gitBin, ['-C', dir, 'rev-parse', '--show-toplevel'], {
+      env: gitEnv,
       encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
     }).trimEnd() === root;
   } catch { return false; }
@@ -53,12 +57,14 @@ export function localHistory(root, dir) {
 
 function checkout(dir, { repository, anchor }) {
   const location = physical(dir);
-  const git = (...args) => execFileSync('git', ['--no-replace-objects', '-C', dir, ...args], {
+  const gitEnv = { PATH: process.env.PATH, DEVELOPER_DIR: process.env.DEVELOPER_DIR, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^GIT_CONFIG_(GLOBAL|SYSTEM|NOSYSTEM|COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(key))),
+    GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '' };
+  const gitBin = requireWorkingGit(gitEnv);
+  const git = (...args) => execFileSync(gitBin, ['--no-replace-objects', '-C', dir, ...args], {
     // Include the user's URL rewrites, but no environment override of the
     // physical checkout or commit graph. Never contact either endpoint.
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^GIT_CONFIG_(GLOBAL|SYSTEM|NOSYSTEM|COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(key))),
-      GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '' },
+    env: gitEnv,
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
   }).trimEnd();
   try {
@@ -70,7 +76,8 @@ function checkout(dir, { repository, anchor }) {
     requireProduct(top === dir && urls.every(url => repositoryOf(url) === repository), 'не совпал репозиторий');
     git('merge-base', '--is-ancestor', anchor, 'HEAD');
     return { ...location, git: physical(gitDir), common: physical(common) };
-  } catch {
+  } catch (error) {
+    if (error instanceof MissingGitError) throw error;
     throw new Error('Workbench: не подтверждена копия ' + repository + ' в ' + dir + '. Сверьте путь, origin и общий коммит.');
   }
 }
@@ -278,6 +285,11 @@ export function selectProduct(ready, cwd) {
 }
 
 if (isMain(import.meta.url)) {
-  const products = registrations(process.argv[2]);
-  console.log(JSON.stringify(products.map(({ product, checkouts }) => ({ product, copies: checkouts.length }))));
+  try {
+    const products = registrations(process.argv[2]);
+    console.log(JSON.stringify(products.map(({ product, checkouts }) => ({ product, copies: checkouts.length }))));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
 }

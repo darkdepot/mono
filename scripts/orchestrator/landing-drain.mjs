@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { requireWorkingGit, withWorkingGitPath } from "../os-tools.mjs";
 import { execFileSync } from "node:child_process";
 import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain, commandFlags, allowedFlags } from "../runtime.mjs";
 import { registryEntry, landedShip, attemptState, retiredShip } from "../legacy-workers.mjs";
@@ -32,7 +33,7 @@ async function locked(file, action) {
   }
 }
 function github(endpoint) {
-  return JSON.parse(execFileSync("gh", ["api", endpoint], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+  return JSON.parse(execFileSync("gh", ["api", endpoint], { encoding: "utf8", env: withWorkingGitPath(process.env), timeout: 10_000, killSignal: "SIGKILL",
     maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
 }
 function backfilledDescendantRun(root, ship, pr, data) {
@@ -83,7 +84,7 @@ async function record(args) {
     const entry = registryEntry(args.root, args.issue, attempt);
     let repo = args.repo;
     if (repo === undefined) {
-      const origin = execFileSync("git", ["-C", entry.worktree, "remote", "get-url", "origin"], { encoding: "utf8", timeout: 10_000,
+      const origin = execFileSync(requireWorkingGit(), ["-C", entry.worktree, "remote", "get-url", "origin"], { encoding: "utf8", timeout: 10_000,
         maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "pipe"] }).trim();
       repo = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/?$/.exec(origin)?.[1]?.replace(/\.git$/, "");
       if (!repo) throw new Error("GitHub record repository unavailable; provide --repo OWNER/NAME");
@@ -119,7 +120,7 @@ function requireHalt(root) {
 function git(worktree, ...args) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_NO_LAZY_FETCH: "1" });
-  return execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
+  return execFileSync(requireWorkingGit(env, { cwd: worktree }), ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
     { cwd: worktree, env, encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 const proofs = (records, installSha) => records.map(({ issue, attempt, pr, mergeSha }) => ({ issue, attempt, pr, mergeSha, installSha }));

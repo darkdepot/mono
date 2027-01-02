@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { atomicJson, findMonoStateRoot, isMain, isOwnedCanonicalDir, runtimePackRoot, withLock } from "./runtime.mjs";
+import { atomicJson, findMonoStateRoot, isMain, isOwnedCanonicalDir, runtimePackRoot, withLock, withWorkingGitPath } from "./runtime.mjs";
 import { currentName } from "./mono-home.mjs";
 import { checkBusy, checkTreeClean, classifyIgnored, cleanAttempt, deleteKnownFolder, dropCodexSessions, listWorktrees, measureTree, readBusySnapshot,
   readPlainJson, removeTempDir, removeWorktree, reviewSessionsDirectory, runGit, safeTrimTarget } from "./cleanup.mjs";
@@ -51,7 +51,7 @@ export function askMergedHeads(repoDir, heads) {
     const batch = heads.slice(at, at + GITHUB_BATCH);
     const query = `{repository(owner:"${match[1]}",name:"${match[2]}"){${batch.map((sha, i) =>
       `c${i}:object(oid:"${sha}"){...on Commit{associatedPullRequests(first:10){nodes{state headRefOid}}}}`).join(" ")}}}`;
-    const res = spawnSync("gh", ["api", "graphql", "-f", `query=${query}`], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "ignore"] });
+    const res = spawnSync("gh", ["api", "graphql", "-f", `query=${query}`], { encoding: "utf8", env: withWorkingGitPath(process.env), timeout: 60_000, stdio: ["ignore", "pipe", "ignore"] });
     let commits = {};
     try { commits = JSON.parse(res.stdout).data.repository ?? {}; } catch {}
     batch.forEach((sha, i) => {

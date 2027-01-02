@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { withWorkingGitPath } from './os-tools.mjs';
 const cleanupGraceMs=500;
 
 // Both adapters use this pipe boundary: raw stdout is durable before dispatch.
@@ -10,7 +11,7 @@ export function hostProcess({ binary, args, cwd, env, trace, stderr, sent, timeo
     const startedAt=new Date().toISOString();
     let failure = null, buffer = '', closed = false, leaderExited = false, exitedCode, exitedSignal, completed = false, driverStopped = false, lineNumber=0, idle, killTimer, exitTimer, completionTimer;
     const cleanupErrors=[];
-    const child = spawn(binary.command, [...(binary.args ?? []), ...args], {cwd,env,stdio:['pipe','pipe','pipe'],detached:process.platform!=='win32'});
+    const child = spawn(binary.command, [...(binary.args ?? []), ...args], {cwd,env:withWorkingGitPath(env ?? process.env, { cwd: cwd ?? process.cwd() }),stdio:['pipe','pipe','pipe'],detached:process.platform!=='win32'});
     const signalGroup = signal => {
       if(closed || !child.pid)return;
       try { if(process.platform!=='win32')process.kill(-child.pid,signal);else child.kill(signal);if(completed&&!failure&&!leaderExited)driverStopped=true; }

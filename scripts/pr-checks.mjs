@@ -1,5 +1,6 @@
 // Shared GitHub PR snapshot, required check evaluation, and direct Ship readiness checks.
 import { execFileSync, spawnSync } from "node:child_process";
+import { requireWorkingGit, withWorkingGitPath } from "./os-tools.mjs";
 import { atomicJson, baseModelConfig, canonical, digest, readJson, shipBotChecks, shipBotMode } from "./runtime.mjs";
 import { packDefaults, readBaseConfig } from "./settings.mjs";
 import { isShipReply, readPrIssueComments, urgentRemark } from "./pr-publications.mjs";
@@ -19,7 +20,7 @@ function safeGitEnv() {
   return env;
 }
 function rejectExecutableFilters(cwd, env = safeGitEnv()) {
-  const result = spawnSync("git", [...safeGitArgs, "config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { cwd, env, encoding: "utf8" });
+  const result = spawnSync(requireWorkingGit(env, { cwd }), [...safeGitArgs, "config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { cwd, env, encoding: "utf8" });
   requireThat([0, 1].includes(result.status), "cannot inspect repository Git filter configuration");
   requireThat(!result.stdout.split("\0").some(item => item.slice(item.indexOf("\n") + 1).trim()),
     "repository Git filters require a trusted isolation policy before privileged reads");
@@ -27,7 +28,7 @@ function rejectExecutableFilters(cwd, env = safeGitEnv()) {
 function git(cwd, ...args) {
   const env = safeGitEnv();
   rejectExecutableFilters(cwd, env);
-  return execFileSync("git", [...safeGitArgs, ...args], { cwd, env, encoding: "utf8" }).trim();
+  return execFileSync(requireWorkingGit(env, { cwd }), [...safeGitArgs, ...args], { cwd, env, encoding: "utf8" }).trim();
 }
 
 export class ShipPending extends Error {}
@@ -168,7 +169,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
     const remaining = deadline - Date.now();
     if (!(remaining > 0)) throw new ShipPending("GitHub evidence read timed out; repeat the PR check");
     try {
-      return JSON.parse(execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: Math.max(1, Math.min(60_000, remaining)) }));
+      return JSON.parse(execFileSync("gh", args, { encoding: "utf8", env: withWorkingGitPath(process.env), maxBuffer: 64 * 1024 * 1024, timeout: Math.max(1, Math.min(60_000, remaining)) }));
     } catch (error) {
       if (Date.now() >= deadline) throw new ShipPending("GitHub evidence read timed out; repeat the PR check");
       let response;

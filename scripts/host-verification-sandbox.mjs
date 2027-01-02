@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { atomicJson, canonical, readJson, samePhysicalPath, tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
+import { atomicJson, canonical, readJson, requireWorkingGit, samePhysicalPath, tryDescriptorLock, validateEvidenceGrants } from "./runtime.mjs";
 import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount, verificationTemp } from "./decision-storage.mjs";
 import { monoHome } from "./mono-home.mjs";
 
@@ -776,7 +776,8 @@ export function detectWarmCacheKeepPatterns(files) {
 }
 
 export function prepareWarmVerificationCheckout(checkout, objects, head, { gitArgs, gitEnv }) {
-  const runGit = (...args) => execFileSync("git", [...gitArgs, ...args], {
+  const gitBin = requireWorkingGit(gitEnv, { cwd: checkout });
+  const runGit = (...args) => execFileSync(gitBin, [...gitArgs, ...args], {
     cwd: checkout,
     env: gitEnv,
     encoding: "utf8",
@@ -807,7 +808,7 @@ export function prepareWarmVerificationCheckout(checkout, objects, head, { gitAr
 
   fs.mkdirSync(checkout, { recursive: true, mode: 0o700 });
   emptyDirectorySafe(checkout);
-  execFileSync("git", [...gitArgs, "init", "--quiet", "--template="], { cwd: checkout, env: gitEnv, stdio: "ignore" });
+  execFileSync(gitBin, [...gitArgs, "init", "--quiet", "--template="], { cwd: checkout, env: gitEnv, stdio: "ignore" });
   fs.writeFileSync(path.join(checkout, ".git/objects/info/alternates"), objects + "\n", { mode: 0o600 });
   runGit("-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head);
   if (!isCleanHead()) throw new Error("the checkout is not the clean head");

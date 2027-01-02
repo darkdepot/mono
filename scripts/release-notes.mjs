@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
+import { MissingGitError, requireWorkingGit } from "./os-tools.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -152,13 +153,15 @@ export function extractReleaseNotes(changelog, version) {
 }
 
 export function releaseNotes(repo, tag) {
-  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const gitBin = requireWorkingGit(process.env, { cwd: repo });
+  const git = (...args) => execFileSync(gitBin, args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const ref = `refs/tags/${tag}`;
   let commit;
   try {
     git("check-ref-format", ref);
     commit = git("rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`).trim();
-  } catch {
+  } catch (error) {
+    if (error instanceof MissingGitError) throw error;
     throw new Error(`not an existing version tag: ${tag}`);
   }
   const read = file => {

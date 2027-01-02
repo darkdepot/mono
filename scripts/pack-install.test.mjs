@@ -63,7 +63,7 @@ function pathWithoutAgy(bin) {
     try { fs.accessSync(candidate, fs.constants.X_OK); hasAgy = fs.statSync(candidate).isFile(); } catch { /* absent */ }
     if (hasAgy) omitted.push(dir); else kept.push(dir);
   }
-  for (const tool of [path.basename(process.execPath), 'git', 'tar', 'sh', 'bash', 'lsof', 'python3']) {
+  for (const tool of [path.basename(process.execPath), 'git', 'tar', 'sh', 'bash', 'lsof']) {
     const existsInKept = kept.some(dir => {
       try { fs.accessSync(path.join(dir, tool), fs.constants.X_OK); return fs.statSync(path.join(dir, tool)).isFile(); } catch { return false; }
     });
@@ -188,7 +188,7 @@ function fixture(t, { qaPublication = false, tagInstaller = false, workbench = f
 stamp='Mon Jan  1 00:00:00 2024'
 group=$PPID
 if [ -n "$PACK_REAL_GROUPS" ]; then
-  group=$(/usr/bin/python3 -I -S -c 'import os,sys; print(os.getpgid(int(sys.argv[1])))' "$PPID") || exit 1
+  group=$(/usr/bin/perl -e 'print getpgrp($ARGV[0]), "\n"' "$PPID") || exit 1
 fi
 args="$*"
 while [ $# -gt 0 ]; do
@@ -296,7 +296,7 @@ else console.log('  1 ' + start + '\\n  ${process.pid} ' + start);
   assert.deepEqual(JSON.parse(result.stdout), [[1, -2], [process.pid, process.getuid()]]);
 });
 
-function withDarwinProcessStub({ onProbe, stats = { python3Calls: 0, psCommandCalls: 0 } }, fn) {
+function withDarwinProcessStub({ onProbe, stats = { probeCalls: 0, psCommandCalls: 0 } }, fn) {
   const start = 'Mon Dec 21 00:00:00 2026';
   const uid = process.getuid();
   const originalExec = childProcess.execFileSync;
@@ -321,9 +321,10 @@ function withDarwinProcessStub({ onProbe, stats = { python3Calls: 0, psCommandCa
           throw new Error(`darwin processTable must not invoke ps ${format}`);
         }
       }
-      if (file === 'python3' && args[0] === '-I' && args[1] === '-S' && args[2] === '-c') {
-        stats.python3Calls++;
-        return onProbe(stats.python3Calls, JSON.parse(options.input));
+      if (file === '/usr/bin/perl' && args[0] === '-e' && args[2] === 'commands') {
+        stats.probeCalls++;
+        const pids = String(options.input ?? '').trim().split('\n').filter(Boolean).map(Number);
+        return onProbe(stats.probeCalls, { pids });
       }
       throw new Error(`unexpected execFileSync in darwin process stub: ${file} ${args.join(' ')}`);
     };
@@ -336,15 +337,17 @@ function withDarwinProcessStub({ onProbe, stats = { python3Calls: 0, psCommandCa
   }
 }
 
+const encodeDarwinCommands = rows => Buffer.from([...rows.flatMap(([pid, cmd]) => [String(pid), cmd]), 'OK', ''].join('\0'), 'utf8');
+
 test('processTable on darwin retries a failed probe once and fails closed without ps command fallback', async t => {
   await t.test('probe fails once then succeeds -> commands present', () => {
     const { value: rows, stats } = withDarwinProcessStub({
       onProbe: call => {
         if (call === 1) throw new Error('transient probe failure');
-        return JSON.stringify([[process.pid, '/usr/bin/node'], [42424, '/bin/codex']]);
+        return encodeDarwinCommands([[process.pid, '/usr/bin/node'], [42424, '/bin/codex']]);
       },
     }, () => processTable());
-    assert.equal(stats.python3Calls, 2);
+    assert.equal(stats.probeCalls, 2);
     assert.equal(stats.psCommandCalls, 0);
     assert.equal(rows.find(r => r.pid === process.pid)?.command, '/usr/bin/node');
     assert.equal(rows.find(r => r.pid === 42424)?.command, '/bin/codex');
@@ -353,19 +356,19 @@ test('processTable on darwin retries a failed probe once and fails closed withou
 
   await t.test('probe returns unavailable once then succeeds -> commands present', () => {
     const { value: rows, stats } = withDarwinProcessStub({
-      onProbe: call => call === 1 ? 'unavailable\n' : JSON.stringify([[process.pid, '/usr/bin/node'], [42424, '/bin/zsh']]),
+      onProbe: call => call === 1 ? Buffer.from('unavailable\n') : encodeDarwinCommands([[process.pid, '/usr/bin/node'], [42424, '/bin/zsh']]),
     }, () => processTable());
-    assert.equal(stats.python3Calls, 2);
+    assert.equal(stats.probeCalls, 2);
     assert.equal(stats.psCommandCalls, 0);
     assert.equal(rows.find(r => r.pid === process.pid)?.command, '/usr/bin/node');
     assert.equal(rows.find(r => r.pid === 42424)?.command, '/bin/zsh');
   });
 
-  await t.test('probe returns empty array once while current process is present -> retries and succeeds', () => {
+  await t.test('probe returns empty result once while current process is present -> retries and succeeds', () => {
     const { value: rows, stats } = withDarwinProcessStub({
-      onProbe: call => call === 1 ? '[]' : JSON.stringify([[process.pid, '/usr/bin/node'], [42424, '/bin/zsh']]),
+      onProbe: call => call === 1 ? encodeDarwinCommands([]) : encodeDarwinCommands([[process.pid, '/usr/bin/node'], [42424, '/bin/zsh']]),
     }, () => processTable());
-    assert.equal(stats.python3Calls, 2);
+    assert.equal(stats.probeCalls, 2);
     assert.equal(stats.psCommandCalls, 0);
     assert.equal(rows.find(r => r.pid === process.pid)?.command, '/usr/bin/node');
     assert.equal(rows.find(r => r.pid === 42424)?.command, '/bin/zsh');
@@ -375,19 +378,19 @@ test('processTable on darwin retries a failed probe once and fails closed withou
     const { value: rows, stats } = withDarwinProcessStub({
       onProbe: call => {
         if (call === 1) throw new Error('probe fail 1');
-        return 'not-json';
+        return Buffer.from('not-valid-output');
       },
     }, () => processTable());
-    assert.equal(stats.python3Calls, 2);
+    assert.equal(stats.probeCalls, 2);
     assert.equal(stats.psCommandCalls, 0);
     assert.deepEqual(rows.map(r => [r.pid, r.command]), [[1, ''], [process.pid, ''], [42424, '']]);
   });
 
   await t.test('specific process missing from probe stays empty without retry', () => {
     const { value: rows, stats } = withDarwinProcessStub({
-      onProbe: () => JSON.stringify([[process.pid, '/usr/bin/node']]),
+      onProbe: () => encodeDarwinCommands([[process.pid, '/usr/bin/node']]),
     }, () => processTable());
-    assert.equal(stats.python3Calls, 1);
+    assert.equal(stats.probeCalls, 1);
     assert.equal(stats.psCommandCalls, 0);
     assert.equal(rows.find(r => r.pid === process.pid)?.command, '/usr/bin/node');
     assert.equal(rows.find(r => r.pid === 42424)?.command, '');

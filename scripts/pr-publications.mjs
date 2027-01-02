@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { withWorkingGitPath } from './os-tools.mjs';
 import { digest } from './runtime.mjs';
 
 export const SHIP_MARKER = '<!-- mono:ship -->';
@@ -26,7 +27,7 @@ export function readPrIssueComments(repo, number, json = ghJson) {
   return json('api', '--paginate', '--slurp', `repos/${repo}/issues/${number}/comments`).flat();
 }
 
-export const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000 }).trim();
+export const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8', env: withWorkingGitPath(process.env), maxBuffer: 64 * 1024 * 1024, timeout: 120_000 }).trim();
 export const ghJson = (...args) => JSON.parse(gh(...args) || 'null');
 export function readPrPublications(repo, number, { includeReviews = false } = {}) {
   let reviewBodies;

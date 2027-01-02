@@ -4,14 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { isMain, isOwnedCanonicalDir, TEMP_DIR_RE, withLock } from "./runtime.mjs";
+import { isMain, isOwnedCanonicalDir, requireWorkingGit, TEMP_DIR_RE, withLock, withWorkingGitPath } from "./runtime.mjs";
 import { currentName } from "./mono-home.mjs";
 import { attemptLockFile, retireFiles } from "./legacy-workers.mjs";
 
 function dropCodexSession(entry) {
   if (entry?.engine !== "codex" || entry.codexHome || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(entry.sessionId ?? "")) return;
   try {
-    const child = spawn("codex", ["delete", "--force", entry.sessionId], { cwd: os.tmpdir(), detached: true, stdio: "ignore" });
+    const child = spawn("codex", ["delete", "--force", entry.sessionId], { cwd: os.tmpdir(), env: withWorkingGitPath(process.env, { cwd: os.tmpdir() }), detached: true, stdio: "ignore" });
     child.on("error", () => {});
     child.unref();
   } catch {}
@@ -92,9 +92,12 @@ export function removeReviewSessions(target) {
 
 const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_"))), GIT_TERMINAL_PROMPT: "0" });
 const procEnv = () => ({ ...process.env, LC_ALL: "en_US.UTF-8" });
-export const runGit = (cwd, args, timeout = 60_000, input = "", env = {}) => spawnSync("git", [...GIT_FLAGS, "-C", cwd, ...args], {
-  encoding: "utf8", env: { ...gitEnv(), ...env }, input, timeout, maxBuffer: 64 * 1024 * 1024,
-});
+export const runGit = (cwd, args, timeout = 60_000, input = "", env = {}) => {
+  const mergedEnv = { ...gitEnv(), ...env };
+  return spawnSync(requireWorkingGit(mergedEnv), [...GIT_FLAGS, "-C", cwd, ...args], {
+    encoding: "utf8", env: mergedEnv, input, timeout, maxBuffer: 64 * 1024 * 1024,
+  });
+};
 export function listWorktrees(cwd) {
   const res = runGit(cwd, ["worktree", "list", "--porcelain"]);
   if (res.error || res.status !== 0) return null;
