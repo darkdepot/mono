@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { deliveryConfig } from "./runtime.mjs";
-import { settingsCheck } from "./settings-check.mjs";
+import { REPO_ROOT, resolveNativeBin } from "./mono-parity.mjs";
 import { installAntigravity, installPack } from "./pack-install.mjs";
 import {
   RELEASE_VERIFICATION_CONTEXT,
@@ -151,8 +151,16 @@ test("MONO-881 settings: releaseVerification defaults to false and requires orch
   const cli = spawnSync(process.execPath, [path.resolve("scripts/project-config.mjs"), "--repo", f.repo, "--check"], { encoding: "utf8" });
   assert.equal(cli.status, 1);
   assert.match(cli.stderr, /releaseVerification requires orchestration\.dispatch\.verification/);
-  const checked = await settingsCheck({ repo: f.repo, root: f.root, home: f.tmp, env: f.env, roles: [], host: { modelProbes: { probe: async () => ({ ok: true }) }, delivery: () => ({ ok: true }) } });
-  assert.ok(checked.errors.some(line => /releaseVerification requires orchestration\.dispatch\.verification/.test(line)));
+  const nativeEnv = resolveNativeBin({ label: "pack-release" });
+  if (nativeEnv.bin) {
+    const res = spawnSync(nativeEnv.bin, ["settings", "check", "--repo", f.repo, "--json"], {
+      encoding: "utf8",
+      env: { ...f.env, MONO_PACK_ROOT: REPO_ROOT },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const checked = JSON.parse(res.stdout);
+    assert.ok(checked.errors.some(line => /releaseVerification requires orchestration\.dispatch\.verification/.test(line)));
+  }
 });
 
 test("MONO-881 U3: verify writes green/red records, preserves history, recovers interrupted runs, and refuses tampering", async t => {

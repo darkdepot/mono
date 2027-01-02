@@ -107,7 +107,7 @@ pub fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError 
     }
 }
 
-priv fn ci_verification_refusal(deploy: Option<std.json.Value>) -> Option<str> fails { mono_kit.CmdError } {
+pub fn ci_verification_refusal(deploy: Option<std.json.Value>) -> Option<str> fails { mono_kit.CmdError } {
     let .Some(dep) = deploy else { return .Some("orchestration.delivery.ciVerification требует deploy.targets с хотя бы одной выпускающей целью через шаг Mono (pack, local или command)") }
     if dep.is_null() { return .Some("orchestration.delivery.ciVerification требует deploy.targets с хотя бы одной выпускающей целью через шаг Mono (pack, local или command)") }
     validate_deploy_config(dep)?
@@ -390,9 +390,7 @@ priv fn read_models_section(merged: std.json.Value, defaults: std.json.Value, pa
     let def_models = obj_get(defaults, "models") ?? empty_obj()
     let def_roles = obj_get(def_models, "roles") ?? empty_obj()
     if obj_get(merged, "models") is .Some(m) {
-        let shape_m = if match obj_get(m, "roles") { .Some(r) => r.is_object(), .None => false } { mono_kit.json_set_field(m.clone(), "roles", empty_obj())? } else { m.clone() }
-        let sc = std.json.object(); sc.push("models", shape_m)
-        let _ = validate_models(sc.finish(), pack_root, if !hosts.is_empty() { hosts[0u64].clone() } else { "codex" }, "autoreview", false)?
+        check_model_shape(merged, pack_root, if !hosts.is_empty() { hosts[0u64].clone() } else { "codex" })?
         if obj_get(m, "roles") is .Some(mr) {
             if mr.is_object() { for name in obj_keys(mr) { if !obj_has(def_roles, name) { errors.push("models: unknown role $name") } } }
         }
@@ -504,7 +502,7 @@ pub fn read_settings(opts: ReadSettingsOptions) -> SettingsReport needs { std.sy
 
     SettingsReport {
         raw: raw.clone(), choices: chosen.clone(), merged, effective: eff.finish(), sources: srcs.finish(), aliases,
-        deprecated: deprecated_fields(raw, defaults), unknown: unknown_sections(raw, chosen, defaults),
-        shape: if is_old_shape(raw, defaults) { "old" } else { "new" }, errors,
+        deprecated: deprecated_fields(raw, defaults)?, unknown: unknown_sections(raw, chosen, defaults),
+        shape: if is_old_shape(raw, defaults)? { "old" } else { "new" }, errors,
     }
 }

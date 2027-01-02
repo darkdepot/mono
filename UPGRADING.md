@@ -52,6 +52,10 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 Для отката в Claude Code и отдельного шага Antigravity см.
 [инструкцию](references/install.md#plugin-updates).
 
+## Обновление до 0.116.0
+
+- **Запись и проверка настроек в программе Mono (`bin/mono settings`):** команды выбора настроек, проверки и выбора режима Greptile перенесены в `bin/mono settings choose`, `bin/mono settings check` и `bin/mono settings greptile` (CLI-ветка `choose` в `scripts/settings.mjs` и файл `scripts/greptile-settings.mjs` удалены; `scripts/settings.mjs` остаётся библиотекой для остальных скриптов). Поиск открытых сессий и старых установок при записи и код выхода `4` («ждём читателя») убраны. Чтение файла старой формы не изменилось, а предложение и перепись старой формы (`--rewrite`, `--follow`) пока остаются в `node scripts/settings-check.mjs`.
+
 ## Обновление до 0.115.0
 
 При переходе с `0.114.0` дополнительных действий и правок `.agents/mono.config.json` не требуется: обновляйтесь обычной командой `pack-update.mjs enqueue` (или командами CLI выше).

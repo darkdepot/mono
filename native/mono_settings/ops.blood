@@ -1,0 +1,597 @@
+namespace mono_settings
+
+priv const SETTINGS_LOCK_WAIT_MS: u64 = 10_000u64
+
+pub struct SettingsSnapshot {
+    pub main_file: str, pub choices_file: str,
+    pub main_bytes: Vec<u8>, pub choices_bytes: Option<Vec<u8>>,
+    pub main: std.json.Value, pub choices: Option<std.json.Value>,
+}
+pub struct ChooseResult { pub file: str, pub warnings: Vec<str> }
+pub struct GreptileFile { pub file: str, pub bytes: Option<Vec<u8>>, pub config: std.json.Value }
+pub struct GreptileOffer { pub required: Vec<str>, pub current: Option<GreptileFile>, pub reason: Option<str> }
+pub struct GreptileApplyResult { pub file: str, pub greptile: std.json.Value, pub greptile_file: Option<str> }
+pub struct CheckReport {
+    pub missing: bool, pub product: str, pub project_name: Option<str>, pub version: Option<str>,
+    pub shape: str, pub choices_file: bool, pub greptile_offer: Option<(bool, Option<str>)>,
+    pub delivery: Option<str>, pub complex_delivery: Option<str>,
+    pub errors: Vec<str>, pub warnings: Vec<str>, pub one_agent_notice: Option<str>, pub text: str,
+}
+
+priv fn str_list_json(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in items { out.push(jstr(s)) }
+    json_list(move out)
+}
+
+pub fn CheckReport.to_json(r: CheckReport) -> std.json.Value {
+    let b = std.json.object()
+    let offers: Vec<std.json.Value> = []
+    if r.greptile_offer is .Some((on_demand, reason)) {
+        let o = std.json.object(); o.push("kind", jstr("greptile")); o.push("onDemandAvailable", jbool(on_demand))
+        if reason is .Some(rs) { o.push("reason", jstr(rs)) }
+        offers.push(o.finish())
+    }
+    if r.missing {
+        b.push("offers", json_list(move offers)); b.push("waits", empty_list()); b.push("errors", str_list_json(r.errors)); b.push("text", jstr(r.text))
+        return b.finish()
+    }
+    b.push("product", jstr(r.product)); b.push("projectName", jopt_str(r.project_name)); b.push("version", jopt_str(r.version))
+    b.push("shape", jstr(r.shape)); b.push("choicesFile", jbool(r.choices_file))
+    b.push("offers", json_list(move offers)); b.push("waits", empty_list()); b.push("errors", str_list_json(r.errors)); b.push("text", jstr(r.text))
+    if r.delivery is .Some(t) { let d = std.json.object(); d.push("transport", jstr(t)); d.push("ok", jbool(true)); b.push("delivery", d.finish()) }
+    if r.complex_delivery is .Some(t) { let d = std.json.object(); d.push("transport", jstr(t)); d.push("ok", jbool(true)); b.push("complexDelivery", d.finish()) }
+    b.push("warnings", str_list_json(r.warnings))
+    if r.one_agent_notice is .Some(n) { b.push("oneAgentNotice", jstr(n)) }
+    b.finish()
+}
+
+pub fn GreptileApplyResult.to_json(r: GreptileApplyResult) -> std.json.Value {
+    let b = std.json.object()
+    b.push("file", jstr(r.file)); b.push("greptile", r.greptile)
+    if r.greptile_file is .Some(gf) { b.push("greptileFile", jstr(gf)) }
+    b.finish()
+}
+
+priv fn settings_lock_file(main_file: str) -> str { std.path.join_in(.Posix, (try std.path.parent_in(.Posix, main_file)).ok() ?? ".", "mono-workflow.settings.lock") }
+priv fn rel_agents(file: str) -> str { ".agents/${(try std.path.file_name_in(.Posix, file)).ok() ?? file.clone()}" }
+priv fn lock_opts() -> mono_kit.LockOptions { mono_kit.LockOptions { wait_ms: SETTINGS_LOCK_WAIT_MS, poll_ms: 20u64, max_poll_ms: 100u64, reclaim_dead: true } }
+
+pub fn settings_snapshot(repo: str) -> SettingsSnapshot needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let main_file = config_file(repo)
+    let choices_file = choices_file_of(main_file) ?? std.path.join_in(.Posix, repo, CHOICES_FILE)
+    let .Some(main_bytes) = read_bytes_opt(main_file)? else {
+        fail mono_kit.err("choice: $CONFIG_FILE missing; create it with bin/mono project-config --repo ${shell_word(repo)} --write")
+    }
+    let choices_bytes = read_bytes_opt(choices_file)?
+    let main = parse_rewritable_json_bytes(main_bytes, main_file)?
+    if !main.is_object() { fail mono_kit.err("${rel_agents(main_file)} is not a JSON object") }
+    let choices: Option<std.json.Value> = match choices_bytes {
+        .Some(cb) => {
+            let c = parse_rewritable_json_bytes(cb, choices_file)?
+            if !c.is_object() { fail mono_kit.err("${rel_agents(choices_file)} is not a JSON object; fix it by hand first") }
+            .Some(move c)
+        },
+        .None => .None,
+    }
+    SettingsSnapshot { main_file, choices_file, main_bytes, choices_bytes, main, choices }
+}
+
+priv fn same_settings_bytes(snap: SettingsSnapshot) -> bool needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    read_bytes_opt(snap.main_file)? == .Some(snap.main_bytes.clone()) && read_bytes_opt(snap.choices_file)? == snap.choices_bytes
+}
+
+pub fn product_id(config: std.json.Value) -> Option<str> {
+    let raw = match get_path(config, "orchestration.dispatch.product") {
+        .Some(v) => if v.is_null() { "" } else { let .Some(s) = v.as_str() else { return .None }; s },
+        .None => "",
+    }
+    let candidate = if !raw.is_empty() { raw } else {
+        let .Some(name) = mono_kit.json_str(config, "projectName") else { return .None }
+        let out = std.text.Builder.new()
+        let prev_dash = true
+        for ch in std.text.lower(name).chars() {
+            let cp: u32 = ch
+            if (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32) { out.push_char(ch); prev_dash = false }
+            else if !prev_dash { out.push_str("-"); prev_dash = true }
+        }
+        let s = out.finish()
+        if s.ends_with("-") { s[0u64..(s.len() - 1u64)].clone() } else { s }
+    }
+    let re = mono_kit.compile_re("^[a-z0-9][a-z0-9-]*$") catch { mono_kit.CmdError { .. } => return .None }
+    if !regex.is_match(re, candidate) { return .None }
+    .Some(if candidate == "mono-agent-workflow" { "mono" } else { candidate })
+}
+
+priv fn model_roles_in_choice(values: Vec<(str, std.json.Value)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (field, value) in values {
+        if field == "models" { if obj_get(value, "roles") is .Some(rs) { for k in obj_keys(rs) { out.push(k.clone()) } } }
+        else if field == "models.roles" { for k in obj_keys(value) { out.push(k.clone()) } }
+        else if field.starts_with("models.roles.") { let p = field.split("."); if p.len() >= 3u64 { out.push(p[2u64].clone()) } }
+    }
+    out
+}
+
+priv fn check_changed_models(before: std.json.Value, after: std.json.Value, defaults: std.json.Value, pack_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let warnings = review_warnings(after, defaults, pack_root, SETTINGS_HOSTS, .None)
+    if obj_has(before, "models") == obj_has(after, "models")
+        && (!obj_has(before, "models") || json_deep_eq(obj_get(before, "models") ?? std.json.Value.Null, obj_get(after, "models") ?? std.json.Value.Null)) {
+        return warnings
+    }
+    let def_models = obj_get(defaults, "models") ?? empty_obj()
+    let def_roles = obj_get(def_models, "roles") ?? empty_obj()
+    let errors: Vec<str> = []
+    let seen_err = Set.new<str>()
+    let check_res = try {
+        check_model_shape(after, pack_root)?
+        let prev = get_path(before, "models.roles") ?? empty_obj()
+        let next = get_path(after, "models.roles") ?? empty_obj()
+        let affected: Vec<str> = []
+        let seen_aff = Set.new<str>()
+        for list in [obj_keys(prev), obj_keys(next)] {
+            for r in list {
+                let same = obj_has(prev, r) == obj_has(next, r) && (!obj_has(prev, r) || json_deep_eq(obj_get(prev, r) ?? std.json.Value.Null, obj_get(next, r) ?? std.json.Value.Null))
+                if !same {
+                    if seen_aff.insert(r.clone()) { affected.push(r.clone()) }
+                    if path_str(def_roles, "$r.legacyFor") is .Some(leg) { if seen_aff.insert(leg.clone()) { affected.push(move leg) } }
+                }
+            }
+        }
+        for host in SETTINGS_HOSTS {
+            for role in affected {
+                if !obj_has(next, role) && (role == "autoreview" || !obj_has(def_roles, role)) { continue }
+                let rt = route_for(role, after, host, pack_root, def_models, str_in(role, REVIEW_ROUND_ROLES))?
+                if model_mismatch(role, rt.engine, rt.model) is .Some(mm) { if seen_err.insert(mm.clone()) { errors.push(move mm) } }
+            }
+        }
+    }
+    if check_res is .Err(e) { fail mono_kit.err_code(3u8, "choice: ${e.message}") }
+    if !errors.is_empty() { fail mono_kit.err_code(3u8, "choice: ${std.text.join(errors, "; ")}") }
+    warnings
+}
+
+priv fn has_field_prefix(values: Vec<(str, std.json.Value)>, prefix: str) -> bool {
+    for (f, _) in values { if f == prefix || f.starts_with("$prefix.") { return true } }
+    false
+}
+
+priv fn prepare_choose(snap: SettingsSnapshot, values: Vec<(str, std.json.Value)>, if_unset: bool, defaults: std.json.Value, pack_root: str) -> (str, std.json.Value, Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if values.is_empty() { fail mono_kit.err("choice: nothing to write") }
+    for (f, _) in values { let _ = field_path(f)? }
+    let part_choice = has_field_prefix(values, "design.parts") || (for (f, v) in values { if f == "design" && obj_has(v, "parts") { break true } } else { false })
+    let into_choices = part_choice || snap.choices.is_some() || is_old_shape(snap.main, defaults)?
+    let before = overlay_choices(snap.main, snap.choices ?? std.json.Value.Null)?
+    if if_unset {
+        let taken: Vec<str> = []
+        for (f, _) in values { if get_path(before, f) is .Some(v) { if !v.is_null() { taken.push("$f=${v.encode()}") } } }
+        if !taken.is_empty() { fail mono_kit.err_code(3u8, "choice: already set: ${std.text.join(taken, ", ")}") }
+    }
+    let current = if into_choices { match snap.choices { .Some(c) => c.clone(), .None => empty_obj() } } else { snap.main.clone() }
+    for (f, v) in values { current = set_path(current, f, v)? }
+    let after = if into_choices { overlay_choices(snap.main, current)? } else { current.clone() }
+    if part_choice { validate_design_config(obj_get(after, "design"))? }
+    if has_field_prefix(values, "linearEstimates") {
+        if (try resolve_estimate_scale(after, defaults)) is .Err(e) { fail mono_kit.err_code(3u8, "choice: ${e.message}") }
+    }
+    if has_field_prefix(values, "projectLabels") {
+        if obj_get(after, "projectLabels") is .Some(pl) { if (try validate_project_labels_config(pl)) is .Err(e) { fail mono_kit.err_code(3u8, "choice: ${e.message}") } }
+    }
+    let file = if into_choices { snap.choices_file.clone() } else { snap.main_file.clone() }
+    let warnings = check_changed_models(before, after, defaults, pack_root)?
+    let has_tr = for (f, _) in values { if f == "orchestration.transport" || f == "orchestration" { break true } } else { false }
+    if has_tr {
+        if file != snap.main_file { fail mono_kit.err_code(3u8, "choice: orchestration.transport is read from the main settings file; rewrite the file to the new shape first (settings-check.mjs)") }
+        let _ = worker_assignments(current, pack_root) catch { e => fail mono_kit.err_code(3u8, "choice: ${e.message}") }
+    }
+    if has_field_prefix(values, "orchestration.delivery") || has_field_prefix(values, "deploy") || (for (f, _) in values { if f == "orchestration" { break true } } else { false }) {
+        let next_del = delivery_config(after, defaults) catch { e => fail mono_kit.err_code(3u8, "choice: ${e.message}") }
+        if has_non_null_path(before, "orchestration.delivery.ciVerification") || has_non_null_path(snap.main, "orchestration.delivery.ciVerification") {
+            let why = "пока включён orchestration.delivery.ciVerification"
+            if path_bool(next_del, "releaseVerification") != .Some(true) { fail mono_kit.err_code(3u8, "choice: нельзя выключать orchestration.delivery.releaseVerification, $why") }
+            if ci_verification_refusal(obj_get(after, "deploy"))? is .Some(r) { fail mono_kit.err_code(3u8, "choice: нельзя менять deploy.targets на несовместимые с CI, $why: $r") }
+        }
+    }
+    (move file, move current, move warnings)
+}
+
+pub fn settings_choose_with_hook(
+    repo_raw: str,
+    values: Vec<(str, std.json.Value)>,
+    if_unset: bool,
+    pack_root: str,
+    before_commit: || fails E,
+) -> ChooseResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError, E } {
+    let repo = mono_kit.resolve_abs(repo_raw)?
+    let defaults = pack_defaults(pack_root)?
+    let def_roles = get_path(defaults, "models.roles") ?? empty_obj()
+    for role in model_roles_in_choice(values) {
+        if path_str(def_roles, "$role.legacyFor") is .Some(target) { fail mono_kit.err_code(3u8, "choice: $role is a legacy role; use $target") }
+    }
+    loop {
+        let snap = settings_snapshot(repo)?
+        let prep = try prepare_choose(snap, values, if_unset, defaults, pack_root)
+        let guard = mono_kit.acquire_lock(settings_lock_file(snap.main_file), lock_opts())?
+        defer guard.release()
+        if !same_settings_bytes(snap)? { continue }
+        let (file, current, warnings) = match move prep { .Ok(v) => v, .Err(e) => fail e }
+        let encoded = std.bytes.of_str(mono_kit.format_json_pretty(normalize_json(current, .Some(file.clone()))?))
+        let staged = mono_kit.prepare_atomic_bytes_preserve_mode(file, encoded)?
+        before_commit()?
+        let same = match (try same_settings_bytes(snap)) {
+            .Ok(b) => b,
+            .Err(e) => { staged.abort(); fail e },
+        }
+        if !same { staged.abort(); continue }
+        staged.commit()?
+        return ChooseResult { file, warnings }
+    }
+}
+
+pub fn settings_choose(repo_raw: str, values: Vec<(str, std.json.Value)>, if_unset: bool, pack_root: str) -> ChooseResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    settings_choose_with_hook(repo_raw, values, if_unset, pack_root, || {})?
+}
+
+pub fn supports_greptile(defaults: std.json.Value) -> bool {
+    if path_bool(defaults, "fullSet") != .Some(true) { return false }
+    let modes_opt: Option<Vec<str>> = match obj_get(defaults, "greptileModes") { .Some(v) => arr_strs(v), .None => .None }
+    let .Some(modes) = modes_opt else { return false }
+    for m in GREPTILE_MODES { if !str_in(m, modes.view_of()) { return false } }
+    true
+}
+
+pub fn read_greptile_config(repo: str) -> GreptileFile needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let folder = std.path.join_in(.Posix, repo, ".greptile")
+    let file = std.path.join_in(.Posix, folder, "config.json")
+    if mono_kit.lstat_opt(folder) is .Some(st) { if st.kind != std.sys.FileKind.Dir { fail mono_kit.err(".greptile должна быть обычной папкой") } }
+    let .Some(info) = mono_kit.lstat_opt(file) else { return GreptileFile { file, bytes: .None, config: empty_obj() } }
+    if info.kind != std.sys.FileKind.File { fail mono_kit.err(".greptile/config.json должен быть обычным файлом") }
+    let bytes = mono_kit.read_bytes(file)?
+    let parsed = parse_rewritable_json_bytes(bytes, file, .Some(".greptile/config.json содержит некорректный JSON"))?
+    if !parsed.is_object() { fail mono_kit.err(".greptile/config.json должен содержать объект JSON") }
+    GreptileFile { file, bytes: .Some(move bytes), config: move parsed }
+}
+
+priv fn push_context_list(val: std.json.Value, key: Option<str>, bad_msg: str, mut checks: Vec<str>) fails { mono_kit.CmdError } {
+    if !val.is_array() { fail mono_kit.err(bad_msg) }
+    for i in 0u64..val.len() {
+        let item = list_at(val, i) ?? std.json.Value.Null
+        let name = match key { .Some(k) => mono_kit.json_str(item, k) ?? "", .None => item.as_str() ?? "" }
+        if mono_kit.is_js_blank(name) { fail mono_kit.err("GitHub не вернул список обязательных проверок") }
+        checks.push(move name)
+    }
+}
+
+priv fn gh_read(repo: str, args: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    let gh = find_bin_in_path("gh") ?? "gh"
+    let out = mono_kit.run_cmd(gh, args, mono_kit.RunOptions { cwd: repo.clone(), timeout_ms: 15_000u64 })?
+    if out.timed_out || out.exit_code != .Some(0u8) { fail mono_kit.err(out.stderr) }
+    std.json.Value.parse(out.stdout) catch { std.json.Bad { .. } => fail mono_kit.err("invalid GitHub JSON") }
+}
+
+priv fn read_branch_required_greptile(repo: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    let gh = find_bin_in_path("gh") ?? "gh"
+    let view = gh_read(repo, ["repo", "view", "--json", "nameWithOwner,defaultBranchRef"])?
+    let nwo = mono_kit.json_str(view, "nameWithOwner") ?? ""
+    let branch = path_str(view, "defaultBranchRef.name") ?? ""
+    if !regex.is_match(mono_kit.compile_re("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")?, nwo) || mono_kit.is_js_blank(branch) {
+        fail mono_kit.err("репозиторий GitHub или основная ветка не найдены")
+    }
+    let ref = ""
+    std.url.encode_component(mut ref, branch)
+    let checks: Vec<str> = []
+    let prot = mono_kit.run_cmd(gh, ["api", "--method", "GET", "repos/$nwo/branches/$ref/protection"], mono_kit.RunOptions { cwd: repo.clone(), timeout_ms: 15_000u64 })?
+    if prot.timed_out || prot.exit_code != .Some(0u8) {
+        let not_prot = !prot.timed_out && prot.stderr.contains("(HTTP 404)")
+            && match (try std.json.Value.parse(prot.stdout)) { .Ok(v) => mono_kit.json_str(v, "message") == .Some("Branch not protected"), .Err(_) => false }
+        if !not_prot { fail mono_kit.err(prot.stderr) }
+    } else {
+        let classic = std.json.Value.parse(prot.stdout) catch { std.json.Bad { .. } => fail mono_kit.err("неполный ответ классической защиты") }
+        if !classic.is_object() || mono_kit.json_str(classic, "url").is_none() { fail mono_kit.err("неполный ответ классической защиты") }
+        if obj_get(classic, "required_status_checks") is .Some(req) {
+            if !req.is_null() {
+                let bad = "неполный ответ об обязательных проверках классической защиты"
+                if !req.is_object() || (!obj_has(req, "contexts") && !obj_has(req, "checks")) { fail mono_kit.err(bad) }
+                if obj_get(req, "contexts") is .Some(ctxs) { push_context_list(ctxs, .None, "GitHub не вернул список обязательных проверок", mut checks)? }
+                if obj_get(req, "checks") is .Some(chks) { push_context_list(chks, .Some("context"), bad, mut checks)? }
+            }
+        }
+    }
+    let pages = gh_read(repo, ["api", "--method", "GET", "repos/$nwo/rules/branches/$ref", "--paginate", "--slurp"])?
+    if !pages.is_array() || pages.len() == 0u64 { fail mono_kit.err("неполный ответ наборов правил GitHub") }
+    for p in 0u64..pages.len() {
+        let page = list_at(pages, p) ?? std.json.Value.Null
+        if !page.is_array() { fail mono_kit.err("неполный ответ наборов правил GitHub") }
+        for r in 0u64..page.len() {
+            let rule = list_at(page, r) ?? std.json.Value.Null
+            let rtype = mono_kit.json_str(rule, "type") ?? ""
+            if rtype.is_empty() { fail mono_kit.err("неполный ответ наборов правил GitHub") }
+            if rtype == "required_status_checks" {
+                push_context_list(get_path(rule, "parameters.required_status_checks") ?? std.json.Value.Null, .Some("context"), "неполный набор обязательных проверок GitHub", mut checks)?
+            }
+        }
+    }
+    let grep_re = mono_kit.compile_re("(?i)\\bgreptile\\b")?
+    let required: Vec<str> = []
+    let seen = Set.new<str>()
+    for name in checks { if regex.is_match(grep_re, name) && seen.insert(name.clone()) { required.push(name.clone()) } }
+    required
+}
+
+pub fn greptile_branch_offer(repo: str) -> GreptileOffer needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let required = read_branch_required_greptile(repo) catch {
+        e => {
+            let detail = match (try mono_kit.compile_re("\\(HTTP [0-9]{3}\\)")) {
+                .Ok(re) => match re.captures(e.message) { .Some(c) => match c.text(e.message, 0u64) { .Some(s) => " $s", .None => "" }, .None => "" },
+                .Err(_) => "",
+            }
+            return GreptileOffer { required: [], current: .None, reason: .Some("не удалось прочитать правила основной ветки GitHub$detail") }
+        },
+    }
+    if !required.is_empty() {
+        return GreptileOffer { required: required.clone(), current: .None, reason: .Some("основная ветка требует обязательные проверки: ${std.text.join(required, ", ")}") }
+    }
+    match (try read_greptile_config(repo)) {
+        .Ok(cur) => GreptileOffer { required: [], current: .Some(move cur), reason: .None },
+        .Err(_) => GreptileOffer { required: [], current: .None, reason: .Some("не удалось прочитать .greptile/config.json (некорректный файл)") },
+    }
+}
+
+pub fn rollback_greptile_file_with_hook(file: str, orig_bytes: Option<Vec<u8>>, written_bytes: [u8], before_commit: ||) needs { std.sys.Fs } {
+    if (try read_bytes_opt(file)) != .Ok(.Some(written_bytes.to_vec())) { return }
+    match orig_bytes {
+        .None => {
+            before_commit()
+            if (try read_bytes_opt(file)) == .Ok(.Some(written_bytes.to_vec())) {
+                let _ = (try mono_kit.remove_file_if_exists(file)).is_ok()
+            }
+        },
+        .Some(orig) => {
+            let _ = (try mono_kit.write_atomic_bytes_if_unchanged_with_hook(file, orig, .Some(written_bytes.to_vec()), 438u32, before_commit)).is_ok()
+        },
+    }
+}
+
+pub fn rollback_greptile_file(file: str, orig_bytes: Option<Vec<u8>>, written_bytes: [u8]) needs { std.sys.Fs } {
+    rollback_greptile_file_with_hook(file, orig_bytes, written_bytes, || {})
+}
+
+priv fn ensure_obj_child(parent: std.json.Value, key: str, err_msg: str) -> std.json.Value fails { mono_kit.CmdError } {
+    match obj_get(parent, key) { .Some(v) => if v.is_null() { empty_obj() } else if v.is_object() { v } else { fail mono_kit.err(err_msg) }, .None => empty_obj() }
+}
+
+pub fn settings_greptile_with_hook(
+    repo_raw: str,
+    mode: str,
+    audience: Option<str>,
+    security_review: Option<str>,
+    pack_root: str,
+    before_greptile_commit: ||,
+    before_main_commit: ||,
+) -> GreptileApplyResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let repo = mono_kit.resolve_abs(repo_raw)?
+    if !supports_greptile(pack_defaults(pack_root)?) { fail mono_kit.err("пак не поддерживает все три режима Greptile") }
+    let snap = settings_snapshot(repo)?
+    if has_path(snap.main, "orchestration.ship.greptile") { fail mono_kit.err_code(3u8, "выбор Greptile уже записан в файле настроек") }
+    let gb = std.json.object()
+    gb.push("mode", jstr(mode))
+    if audience is .Some(a) { gb.push("audience", jstr(a)) }
+    if security_review is .Some(s) { gb.push("securityReview", jstr(s)) }
+    let greptile = gb.finish()
+    let orch = ensure_obj_child(snap.main, "orchestration", "orchestration должна быть объектом")?
+    let ship = ensure_obj_child(orch, "ship", "orchestration.ship должна быть объектом")?
+    let next = mono_kit.json_set_field(snap.main.clone(), "orchestration", mono_kit.json_set_field(move orch, "ship", mono_kit.json_set_field(move ship, "greptile", greptile.clone())?)?)?
+    let .Some(valid_mode) = ship_bot_mode(next)? else { fail mono_kit.err("нужен ответ про Greptile") }
+    let main_bytes = std.bytes.of_str(mono_kit.format_json_pretty(normalize_json(next, .Some(snap.main_file.clone()))?))
+    let offer_res: Result<Option<GreptileFile>, mono_kit.CmdError> = if valid_mode == "on-demand" {
+        let initial_g: Option<GreptileFile> = match (try read_greptile_config(repo)) {
+            .Ok(g) => .Some(move g),
+            .Err(e) => {
+                if e.message.contains("нельзя переписать файл без потерь") { fail e }
+                .None
+            },
+        }
+        let offer = greptile_branch_offer(repo)
+        match offer.current {
+            .Some(cur) => match initial_g {
+                .Some(init) => if init.bytes != cur.bytes {
+                    .Err(mono_kit.err_code(3u8, ".greptile/config.json изменился во время записи: покажи вопрос заново"))
+                } else { .Ok(.Some(move cur)) },
+                .None => .Ok(.Some(move cur)),
+            },
+            .None => .Err(mono_kit.err_code(3u8, "режим «по вызову» недоступен: ${offer.reason ?? "правила ветки или .greptile/config.json недоступны"}")),
+        }
+    } else { .Ok(.None) }
+    let guard = mono_kit.acquire_lock(settings_lock_file(snap.main_file), lock_opts())?
+    defer guard.release()
+    if !same_settings_bytes(snap)? { fail mono_kit.err_code(3u8, "файл настроек изменился во время записи: повтори проверку") }
+    let current_opt = match move offer_res { .Ok(v) => v, .Err(e) => fail e }
+    let .Some(current) = current_opt else {
+        let staged_main = mono_kit.prepare_atomic_bytes_preserve_mode(snap.main_file, main_bytes)?
+        before_main_commit()
+        let same = match (try same_settings_bytes(snap)) {
+            .Ok(b) => b,
+            .Err(e) => { staged_main.abort(); fail e },
+        }
+        if !same {
+            staged_main.abort()
+            fail mono_kit.err_code(3u8, "файл настроек изменился во время записи: повтори проверку")
+        }
+        staged_main.commit()?
+        return GreptileApplyResult { file: snap.main_file, greptile, greptile_file: .None }
+    }
+    if read_greptile_config(repo)?.bytes != current.bytes { fail mono_kit.err_code(3u8, ".greptile/config.json изменился во время записи: покажи вопрос заново") }
+    let output_bytes = std.bytes.of_str(mono_kit.format_json_pretty(normalize_json(mono_kit.json_set_field(current.config, "autoReview", empty_list())?, .Some(current.file.clone()))?))
+    let staged_g = mono_kit.prepare_atomic_bytes_preserve_mode(current.file, output_bytes)?
+    let staged_main = match (try mono_kit.prepare_atomic_bytes_preserve_mode(snap.main_file, main_bytes)) {
+        .Ok(s) => s,
+        .Err(e) => { staged_g.abort(); fail e },
+    }
+    before_greptile_commit()
+    let same_pre = match (try same_settings_bytes(snap)) {
+        .Ok(b) => b,
+        .Err(e) => { staged_g.abort(); staged_main.abort(); fail e },
+    }
+    if !same_pre {
+        staged_g.abort(); staged_main.abort()
+        fail mono_kit.err_code(3u8, "файл настроек изменился во время записи: повтори проверку")
+    }
+    let g_now = match (try read_bytes_opt(current.file)) {
+        .Ok(b) => b,
+        .Err(e) => { staged_g.abort(); staged_main.abort(); fail e },
+    }
+    if g_now != current.bytes {
+        staged_g.abort(); staged_main.abort()
+        fail mono_kit.err_code(3u8, ".greptile/config.json изменился во время записи: покажи вопрос заново")
+    }
+    if (try staged_g.commit()) is .Err(e) {
+        staged_main.abort()
+        fail e
+    }
+    before_main_commit()
+    let same_post = match (try same_settings_bytes(snap)) {
+        .Ok(b) => b,
+        .Err(e) => {
+            staged_main.abort()
+            rollback_greptile_file(current.file, current.bytes, output_bytes)
+            fail e
+        },
+    }
+    if !same_post {
+        staged_main.abort()
+        rollback_greptile_file(current.file, current.bytes, output_bytes)
+        fail mono_kit.err_code(3u8, "файл настроек изменился во время записи: повтори проверку")
+    }
+    if (try staged_main.commit()) is .Err(e) {
+        rollback_greptile_file(current.file, current.bytes, output_bytes)
+        fail e
+    }
+    GreptileApplyResult { file: snap.main_file, greptile, greptile_file: .Some(current.file) }
+}
+
+pub fn settings_greptile(repo_raw: str, mode: str, audience: Option<str>, security_review: Option<str>, pack_root: str) -> GreptileApplyResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    settings_greptile_with_hook(repo_raw, mode, audience, security_review, pack_root, || {}, || {})?
+}
+
+priv fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } { match std.sys.Env.var(key) { .Some(v) => if v.is_empty() { .None } else { .Some(v) }, .None => .None } }
+
+priv fn proc_client(comm: str) -> Option<str> {
+    let base = std.text.ascii_lower_str((try std.path.file_name_in(.Posix, comm.trim())).ok() ?? comm.trim())
+    let stem = if base.ends_with(".mjs") { base[0u64..(base.len() - 4u64)].clone() } else if base.ends_with(".js") { base[0u64..(base.len() - 3u64)].clone() } else { base }
+    match stem { "claude" => .Some("claude"), "codex" => .Some("codex"), "agy" | "antigravity" => .Some("antigravity"), _ => .None }
+}
+
+pub fn pick_chat_host(rows: [str], truncated: bool) -> str needs { std.sys.Env } {
+    if env_nonempty("MONO_WORKBENCH_CLIENT") is .Some(e) { if e == "claude" { return "claude-code" } else if e == "antigravity" { return "antigravity" } }
+    let has_codex = env_nonempty("CODEX_THREAD_ID").is_some()
+    let has_agy = env_nonempty("ANTIGRAVITY_AGENT").is_some() || env_nonempty("ANTIGRAVITY_CONVERSATION_ID").is_some()
+    if !has_codex && !has_agy { return "claude-code" }
+    let limit = for i in 0u64..rows.len() {
+        let base = (try std.path.file_name_in(.Posix, rows[i])).ok() ?? rows[i].clone()
+        if base == "linear-local-coding-worker" || base == "Linear Coding Worker" || rows[i].contains("/Linear Coding Worker.app") { break i }
+    } else { rows.len() }
+    let owner: Option<str> = .None
+    for i in 0u64..limit { if proc_client(rows[i]) is .Some(c) { owner = .Some(c) } }
+    let hidden = limit == rows.len() && truncated && (env_nonempty("CLAUDECODE").is_some() || env_nonempty("ANTIGRAVITY_AGENT").is_some())
+    if owner == .Some("claude") { "claude-code" }
+    else if has_agy && owner == .Some("antigravity") { "antigravity" }
+    else if has_codex && !hidden { "codex" }
+    else if has_agy && env_nonempty("CLAUDE_SESSION_ID").is_none() { "antigravity" }
+    else { "claude-code" }
+}
+
+pub fn detect_chat_host() -> str needs { std.sys.Env, std.sys.Process } {
+    if env_nonempty("MONO_WORKBENCH_CLIENT") is .Some(e) { if e == "claude" { return "claude-code" } else if e == "antigravity" { return "antigravity" } }
+    let has_codex = env_nonempty("CODEX_THREAD_ID").is_some()
+    let has_agy = env_nonempty("ANTIGRAVITY_AGENT").is_some() || env_nonempty("ANTIGRAVITY_CONVERSATION_ID").is_some()
+    if !has_codex && !has_agy { return "claude-code" }
+    let self_pid = std.sys.Process.pid()
+    let cur: u64 = match (try mono_kit.run_cmd("/bin/ps", ["-p", "$self_pid", "-o", "ppid="], mono_kit.RunOptions { timeout_ms: 5_000u64 })) {
+        .Ok(o) => if o.exit_code == .Some(0u8) { (try std.text.parse_u64(o.stdout.trim())).ok() ?? 0u64 } else { 0u64 },
+        .Err(_) => 0u64,
+    }
+    let rows: Vec<str> = []
+    for _ in 0u64..32u64 {
+        if cur <= 1u64 { break }
+        let Ok(o) = (try mono_kit.run_cmd("/bin/ps", ["-p", "$cur", "-o", "ppid=,comm="], mono_kit.RunOptions { timeout_ms: 5_000u64 })) else { break }
+        if o.exit_code != .Some(0u8) { break }
+        let trimmed = o.stdout.trim()
+        let sp = trimmed.find(" ") catch { NotFound {} => break }
+        let parent = (try std.text.parse_u64(trimmed[0u64..sp])).ok() ?? 0u64
+        if parent == cur { break }
+        rows.push(trimmed[(sp + 1u64)..trimmed.len()].trim().clone())
+        cur = parent
+    }
+    pick_chat_host(rows.view_of(), cur > 1u64)
+}
+
+priv fn shell_word(value: str) -> str {
+    let re = mono_kit.compile_re("^[A-Za-z0-9_./:=,@+-]+$") catch { mono_kit.CmdError { .. } => return "'$value'" }
+    if regex.is_match(re, value) { value.clone() } else { "'${value.replace("'", "'\\''")}'" }
+}
+
+priv fn render_greptile_offer(name: str, on_demand: bool, reason: Option<str>, repo: str, pack_root: str) -> str {
+    let cmd = "${shell_word(std.path.join_in(.Posix, pack_root, "bin/mono"))} settings greptile --repo ${shell_word(repo)}"
+    let details = "--audience <external|internal> --security-review <on|declined>"
+    let lines: Vec<str> = [
+        "Пользуетесь Greptile в $name? Ответ «нет» сохраню в настройках продукта, и Ship перестанет ждать Greptile.",
+        if on_demand { "Если пользуетесь, предлагаю ревью только по вызову. Базовый прогон стоит один кредит Greptile, повтор расходует ещё один. Можно оставить свою настройку." }
+        else { "Если пользуетесь, можно оставить свою настройку. Режим «только по вызову» сейчас недоступен: ${reason ?? ""}." },
+        "Кому открыт сервис? Если он открыт внешним пользователям, настоятельно рекомендую включить Security Review в настройках репозитория в Greptile. Для внутреннего или закрытого сервиса рисков меньше, поэтому это рекомендация по желанию. Решение о Security Review любое, оно не влияет на выпуск.",
+        "Если файл читают на других компьютерах, сначала убедитесь, что там установлен пак с поддержкой всех трёх режимов.",
+        "",
+        "Для агента (владельцу не показывай): покажи текст выше владельцу как есть; ответ на каждый пункт даёт только он, ты за него не отвечаешь, оркестратор тоже.",
+        "- «нет» Greptile: $cmd --mode none",
+        "- «оставить свою»: $cmd --mode own $details",
+    ]
+    if on_demand { lines.push("- «по вызову»: $cmd --mode on-demand $details") }
+    lines.push("- Впиши ответы владельца про аудиторию и Security Review. Сделай обычный PR продукта с записанным выбором.")
+    lines.push("- без ответа владельца ничего не запускай.")
+    std.text.join(lines, "\n")
+}
+
+pub fn settings_check(repo_raw: str, pack_root: str, host_opt: Option<str>, roles_opt: Option<Vec<str>>, available_opt: Option<str>) -> CheckReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    let av = parse_available(available_opt)?
+    let repo = mono_kit.resolve_abs(repo_raw)?
+    if !mono_kit.exists_follow(config_file(repo)) {
+        return CheckReport { missing: true, product: "", project_name: .None, version: .None, shape: "new", choices_file: false, greptile_offer: .None, delivery: .None, complex_delivery: .None, errors: [], warnings: [], one_agent_notice: .None, text: "" }
+    }
+    let snap = settings_snapshot(repo)?
+    let defaults = pack_defaults(pack_root)?
+    let merged = overlay_choices(snap.main, snap.choices ?? std.json.Value.Null)?
+    let product = product_id(snap.main) ?? ((try std.path.file_name_in(.Posix, repo)).ok() ?? "")
+    let project_name = mono_kit.json_str(snap.main, "projectName")
+    let greptile_offer: Option<(bool, Option<str>)> = if !has_path(snap.main, "orchestration.ship.greptile") && supports_greptile(defaults) {
+        let has_local = mono_kit.is_dir_follow(std.path.join_in(.Posix, repo, ".greptile")) || mono_kit.is_file_follow(std.path.join_in(.Posix, repo, "greptile.json"))
+        let offer = greptile_branch_offer(repo)
+        if has_local || !offer.required.is_empty() { .Some((offer.current.is_some(), offer.reason)) } else { .None }
+    } else { .None }
+    let text = match greptile_offer { .Some((on_d, rs)) => render_greptile_offer(project_name ?? product, on_d, rs, repo, pack_root), .None => "" }
+    let config = match obj_get(snap.main, "orchestration") { .Some(o) => mono_kit.json_set_field(merged.clone(), "orchestration", move o)?, .None => obj_without(merged, "orchestration") }
+    let errors: Vec<str> = []
+    if (try delivery_config(config, defaults)) is .Err(e) { errors.push(e.message) }
+    if (try resolve_estimate_scale(merged, defaults)) is .Err(e) { errors.push(e.message) }
+    if obj_get(merged, "projectLabels") is .Some(pl) { if (try validate_project_labels_config(pl)) is .Err(e) { errors.push(e.message) } }
+    let workers: Vec<WorkerAssignment> = match (try worker_assignments(config, pack_root)) { .Ok(w) => w, .Err(e) => { errors.push(e.message); [] } }
+    let del: Vec<str> = []
+    let seen_d = Set.new<str>()
+    for w in workers { if seen_d.insert(w.name.clone()) { del.push(w.name.clone()) } }
+    let models = startup_models(config, host_opt ?? detect_chat_host(), roles_opt, pack_root, defaults, workers, av)
+    for e in models.errors { errors.push(e.clone()) }
+    let warnings = models.warnings
+    if duplicate_config_warning(repo) is .Some(w) { warnings.push(move w) }
+    if tool_config_warning(merged) is .Some(w) { warnings.push(move w) }
+    let codex_ok = match av { .None => true, .Some(a) => str_in("codex", a.engines.view_of()) }
+    if codex_ok && workers.len() >= 2u64 && workers[1u64].name == "codex-cli" && workers[1u64].fallback {
+        if workers[0u64].name == "claude-cli" { warnings.push("сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude") }
+        if workers[0u64].name == "agy-cli" { warnings.push("сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity") }
+    }
+    if unknown_available_warning(av) is .Some(w) { warnings.push(move w) }
+    CheckReport {
+        missing: false, product, project_name, version: pack_version(pack_root),
+        shape: if is_old_shape(snap.main, defaults)? { "old" } else { "new" }, choices_file: snap.choices_bytes.is_some(),
+        greptile_offer, delivery: if del.len() >= 1u64 { .Some(del[0u64].clone()) } else { .None },
+        complex_delivery: if del.len() >= 2u64 { .Some(del[1u64].clone()) } else { .None },
+        errors, warnings, one_agent_notice: one_agent_notice(av), text,
+    }
+}

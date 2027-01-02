@@ -82,6 +82,104 @@ pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CmdError } 
     std.sys.Fs.read(path) catch { e => fail io_err(e) }
 }
 
+pub fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { CmdError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        e => fail io_err(e),
+    }
+    .Some(move bytes)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum AtomicReplaceOutcome {
+    Replaced,
+    Changed,
+}
+
+pub struct PreparedAtomicFile {
+    pub target: str,
+    pub tmp: std.path.OsPath,
+}
+
+pub fn prepare_atomic_bytes_preserve_mode(target: str, bytes: [u8], default_mode: u32 = 438u32) -> PreparedAtomicFile needs { std.sys.Fs } fails { CmdError } {
+    if (try std.path.parent_in(.Posix, target)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent) catch { e => fail io_err(e) }
+        }
+    }
+    let existing: Option<u32> = match stat_follow(target) {
+        .Some(st) => if st.mode != 0u16 { .Some((st.mode & 511u16).to_u32()) } else { .None },
+        .None => .None,
+    }
+    let af = std.sys.AtomicFile.create(target, existing ?? default_mode) catch { e => fail io_err(e) }
+    let (tmp, fd) = af.into_parts()
+    let out = try {
+        let step = try {
+            std.sys.Fs.write_all(fd, bytes)?
+            if existing is .Some(m) { std.sys.set_file_mode(fd, m)? }
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        }
+        let closed = try std.sys.Fs.close(move fd)
+        step?; closed?
+    }
+    if out is .Err(e) {
+        let _ = (try std.sys.Fs.remove_os(tmp)).is_ok()
+        fail io_err(e)
+    }
+    PreparedAtomicFile { target: target.clone(), tmp: move tmp }
+}
+
+pub fn PreparedAtomicFile.commit(move p: PreparedAtomicFile) needs { std.sys.Fs } fails { CmdError } {
+    let PreparedAtomicFile { target, tmp } = move p
+    if (try std.sys.Fs.rename_os(tmp, std.path.OsPath.from_str(target))) is .Err(e) {
+        let _ = (try std.sys.Fs.remove_os(tmp)).is_ok()
+        fail io_err(e)
+    }
+}
+
+pub fn PreparedAtomicFile.abort(move p: PreparedAtomicFile) needs { std.sys.Fs } {
+    let PreparedAtomicFile { target: _, tmp } = move p
+    let _ = (try std.sys.Fs.remove_os(tmp)).is_ok()
+}
+
+pub fn commit_atomic_if_bytes_eq(
+    move staged: PreparedAtomicFile,
+    expected_bytes: Option<Vec<u8>>,
+    before_commit: || fails E,
+) -> AtomicReplaceOutcome needs { std.sys.Fs } fails { CmdError, E } {
+    before_commit()?
+    let actual = match (try read_bytes_opt(staged.target)) {
+        .Ok(b) => b,
+        .Err(e) => { staged.abort(); fail e },
+    }
+    if actual != expected_bytes {
+        staged.abort()
+        return AtomicReplaceOutcome.Changed
+    }
+    staged.commit()?
+    AtomicReplaceOutcome.Replaced
+}
+
+pub fn write_atomic_bytes_if_unchanged_with_hook(
+    target: str,
+    bytes: [u8],
+    expected_bytes: Option<Vec<u8>>,
+    default_mode: u32,
+    before_commit: || fails E,
+) -> AtomicReplaceOutcome needs { std.sys.Fs } fails { CmdError, E } {
+    let staged = prepare_atomic_bytes_preserve_mode(target, bytes, default_mode)?
+    commit_atomic_if_bytes_eq(move staged, expected_bytes, before_commit)?
+}
+
+pub fn write_atomic_bytes_if_unchanged(
+    target: str,
+    bytes: [u8],
+    expected_bytes: Option<Vec<u8>>,
+    default_mode: u32 = 438u32,
+) -> AtomicReplaceOutcome needs { std.sys.Fs } fails { CmdError } {
+    write_atomic_bytes_if_unchanged_with_hook(target, bytes, expected_bytes, default_mode, || {})?
+}
+
 pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
     std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),

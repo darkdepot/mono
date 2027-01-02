@@ -172,6 +172,80 @@ pub fn obj_without(val: std.json.Value, drop_key: str) -> std.json.Value {
     b.finish()
 }
 
+pub fn normalize_json(val: std.json.Value, file: Option<str> = .None) -> std.json.Value fails { mono_kit.CmdError } {
+    mono_kit.check_lossless_json_value(val, file)?
+    match val {
+        std.json.Value.Object { .. } => {
+            let b = std.json.object()
+            for (k, v) in js_obj_entries(val) { b.push(k, normalize_json(v, file)?) }
+            b.finish()
+        },
+        std.json.Value.List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() { out.push(normalize_json(items[i].clone(), file)?) }
+            json_list(move out)
+        },
+        std.json.Value.Number { value } => {
+            let canon = mono_kit.canonical_json(val)?
+            std.json.Value.parse(canon) catch {
+                _ => {
+                    let where = match file { .Some(f) => " в файле $f", .None => "" }
+                    fail mono_kit.err("число вне диапазона JSON (${value.text})$where: нельзя переписать файл без потерь")
+                },
+            }
+        },
+        _ => val.clone(),
+    }
+}
+
+pub fn parse_rewritable_json_bytes(bytes: [u8], file: str, custom_syntax_msg: Option<str> = .None) -> std.json.Value fails { mono_kit.CmdError } {
+    normalize_json(mono_kit.parse_lossless_json_bytes(bytes, file, custom_syntax_msg)?, .Some(file.clone()))?
+}
+
+pub fn json_deep_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (try mono_kit.canonical_json(a), try mono_kit.canonical_json(b)) { (.Ok(sa), .Ok(sb)) => sa == sb, _ => false }
+}
+
+pub fn field_path(dotted: str) -> Vec<str> fails { mono_kit.CmdError } {
+    if !regex.is_match(mono_kit.compile_re("^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$")?, dotted) {
+        fail mono_kit.err("choice: invalid field ${std.json.encode(dotted)}")
+    }
+    let keys: Vec<str> = []
+    for k in dotted.split(".") {
+        if is_unsafe_key(k) { fail mono_kit.err("choice: invalid field ${std.json.encode(dotted)}") }
+        keys.push(k.clone())
+    }
+    keys
+}
+
+priv fn set_keys(cur: std.json.Value, keys: [str], idx: u64, dotted: str, value: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    let key = keys[idx]
+    if idx + 1u64 == keys.len() { return mono_kit.json_set_field(cur.clone(), key, value.clone())? }
+    let child = match obj_get(cur, key) {
+        .Some(v) => if v.is_null() { empty_obj() } else if v.is_object() { v }
+            else { fail mono_kit.err("choice: $dotted goes inside a value that is not an object") },
+        .None => empty_obj(),
+    }
+    mono_kit.json_set_field(cur.clone(), key, set_keys(child, keys, idx + 1u64, dotted, value)?)?
+}
+
+pub fn set_path(target: std.json.Value, dotted: str, value: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    let keys = field_path(dotted)?
+    set_keys(target, keys.view_of(), 0u64, dotted, value)?
+}
+
+pub fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    mono_kit.read_bytes_opt(path)?
+}
+
+pub fn write_atomic_bytes_preserve_mode(target: str, bytes: [u8]) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    mono_kit.prepare_atomic_bytes_preserve_mode(target, bytes)?.commit()?
+}
+
+pub fn write_atomic_json_preserve_mode(target: str, value: std.json.Value) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    write_atomic_bytes_preserve_mode(target, std.bytes.of_str(mono_kit.format_json_pretty(normalize_json(value, .Some(target.clone()))?)))?
+}
+
 priv fn merge_values(left: std.json.Value, right: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
     if !left.is_object() || !right.is_object() { return right.clone() }
     let out = obj_entries(left)
