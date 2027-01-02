@@ -54,7 +54,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 
 ## Обновление до 0.116.0
 
-- **Запись и проверка настроек в программе Mono (`bin/mono settings`):** команды выбора настроек, проверки и выбора режима Greptile перенесены в `bin/mono settings choose`, `bin/mono settings check` и `bin/mono settings greptile` (CLI-ветка `choose` в `scripts/settings.mjs` и файл `scripts/greptile-settings.mjs` удалены; `scripts/settings.mjs` остаётся библиотекой для остальных скриптов). Поиск открытых сессий и старых установок при записи и код выхода `4` («ждём читателя») убраны. Чтение файла старой формы не изменилось, а предложение и перепись старой формы (`--rewrite`, `--follow`) пока остаются в `node scripts/settings-check.mjs`.
+- **Запись, проверка и перепись настроек в программе Mono (`bin/mono settings`):** команды выбора настроек, проверки, выбора режима Greptile и переписи старой формы перенесены в `bin/mono settings choose`, `bin/mono settings check`, `bin/mono settings greptile` и `bin/mono settings rewrite` (`scripts/settings-check.mjs`, `scripts/greptile-settings.mjs` и CLI-ветка `choose` в `scripts/settings.mjs` удалены; `scripts/settings.mjs` остаётся библиотекой для остальных скриптов). Поиск открытых сессий и старых установок при записи и код выхода `4` («ждём читателя») убраны. Чтение файла старой формы не изменилось, а прерванная перепись старым скриптом доводится до конца командой `bin/mono settings rewrite` по тому же журналу.
 
 ## Обновление до 0.115.0
 

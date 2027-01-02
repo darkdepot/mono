@@ -36,7 +36,7 @@ priv fn host_label(host: str) -> str {
     match host { "claude-code" => "Claude Code", "codex" => "Codex", "antigravity" => "Antigravity", _ => host.clone() }
 }
 
-priv fn role_label(role: str) -> str {
+pub fn role_label(role: str) -> str {
     match role {
         "orchestrator" => "Оркестратор",
         "second-voice" => "Второй голос",

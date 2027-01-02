@@ -10,7 +10,6 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import * as runtime from './runtime.mjs';
 import { packDefaults, readSettings, deprecatedFields, isOldShape, writeChoice, resolveAliases, CHOICES_FILE, CONFIG_FILE, configFile, configName, productId, readBaseConfig, readConfigFile, sameSettingsFile } from './settings.mjs';
-import { rewritePlan } from './settings-check.mjs';
 import { settingsView } from './settings-show.mjs';
 import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
@@ -184,7 +183,17 @@ test('legacy choices supply Claude models while Second Voice defaults to the opp
   roles['worker-default'] = { engine: 'claude' };
   assert.equal(runtime.resolveRole('worker-default', config).model, roles['worker-claude'].model);
   roles['worker-default'].model = roles['worker-claude'].model;
-  assert.equal(rewritePlan(config, null).standard.some(({ role }) => role === 'worker-default'), false);
+  if (nativeEnv.bin) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-legacy-std-'));
+    try {
+      fs.mkdirSync(path.join(tmp, '.agents'));
+      fs.writeFileSync(path.join(tmp, CONFIG_FILE), JSON.stringify({ deployApproval: 'risky-only', ...config }));
+      const chk = spawnSync(nativeEnv.bin, ['settings', 'check', '--repo', tmp, '--json'], { encoding: 'utf8', env: monoEnv });
+      assert.equal(chk.status, 0, chk.stderr);
+      const offer = JSON.parse(chk.stdout).offers.find(o => o.kind === 'rewrite');
+      assert.equal(offer.plan.standard.some(({ role }) => role === 'worker-default'), false);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  }
   delete roles['worker-default'].model;
   roles['worker-claude'].model = 'claude-latest';
   const view = settingsView({ config, choices: null }).roles['worker-default'].codex;
