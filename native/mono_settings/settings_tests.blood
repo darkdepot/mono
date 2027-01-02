@@ -6,7 +6,7 @@ test "shared parity fixture matches JS readSettings byte-for-byte on all cases" 
         let fixture_path = std.path.join_in(.Posix, pack_root, "scripts/test-fixtures/settings-read-parity.json")
         let fixture = read_json_file(fixture_path)?
         let .Some(cases) = obj_get(fixture, "cases") else { fail mono_kit.err("missing cases") }
-        assert cases.is_array() && cases.len() >= 8u64
+        assert cases.is_array() && cases.len() >= 11u64
         for i in 0u64..cases.len() {
             let .Some(c) = list_at(cases, i) else { continue }
             let name = mono_kit.json_str(c, "name") ?? ""
@@ -153,5 +153,44 @@ test "fractional numbers in settings and resolve_role fingerprint match JS" {
         let bad_frac = std.json.Value.parse("{\"landing\":{\"validation\":{\"check\":\"v\",\"timeoutSec\":1.5}},\"qa\":{\"mode\":\"mobile\",\"seats\":2.5,\"install\":[],\"start\":\"PORT=$$QA_PORT x\",\"ready\":{\"command\":\"a\",\"identity\":\"b\"},\"data\":{\"source\":\"synthetic\",\"description\":\"d\"},\"forbiddenActions\":[\"no\"]}}")?
         let rep_bad = read_settings(ReadSettingsOptions { config: .Some(bad_frac), overlay: false, pack_root: pack_root.clone() })?
         assert rep_bad.errors.len() == 2u64
+    }
+}
+
+test "review fixes: null pairingAccepted, effortByRisk key order, Cyrillic/UTF-16 labels, sources on error, BOM/empty/truncated JSON" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+
+        // 1. pairingAccepted: null is accepted as empty array, matching JS ?? []
+        let null_pa = std.json.Value.parse("{\"models\":{\"roles\":{\"worker-default\":{\"model\":\"gpt-latest\"}},\"pairingAccepted\":null}}")?
+        let wd = role_route("worker-default", null_pa, pack_root, "codex")?
+        assert wd.engine == "codex" && wd.model == "gpt-latest"
+
+        // 2. effortByRisk preserves input key order for overridden autoreview
+        let rev_cfg = std.json.Value.parse("{\"models\":{\"roles\":{\"autoreview\":{\"engine\":\"codex\",\"model\":\"gpt-fixture-rev\",\"effortByRisk\":{\"riskyCritical\":\"max\",\"risky\":\"high\",\"deep\":\"high\",\"standard\":\"medium\",\"tiny\":\"low\"}}}}}")?
+        let rev = role_route("autoreview", rev_cfg, pack_root, "codex")?
+        assert rev.to_json().encode().contains("\"effortByRisk\":{\"riskyCritical\":\"max\",\"risky\":\"high\",\"deep\":\"high\",\"standard\":\"medium\",\"tiny\":\"low\"}")
+
+        // 3. Cyrillic case-insensitive duplicate & UTF-16 length (40 emoji = 80 units ok, 41 emoji = 82 units rejected)
+        let ok_emoji = "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+        let ok_pl = std.json.Value.parse("{\"group\":{\"name\":\"$ok_emoji\"},\"labels\":[{\"name\":\"Фронт\",\"description\":\"ok\"}]}")?
+        let _ = validate_project_labels_config(ok_pl)?
+        let bad_emoji = "$ok_emoji😀"
+        let bad_pl_len = std.json.Value.parse("{\"group\":{\"name\":\"$bad_emoji\"},\"labels\":[{\"name\":\"Фронт\",\"description\":\"ok\"}]}")?
+        assert (try validate_project_labels_config(bad_pl_len)) is .Err(mono_kit.CmdError { .. })
+        let bad_pl_dup = std.json.Value.parse("{\"group\":{\"name\":\"G\"},\"labels\":[{\"name\":\"Бэкенд\",\"description\":\"a\"},{\"name\":\"бэкенд\",\"description\":\"b\"}]}")?
+        assert (try validate_project_labels_config(bad_pl_dup)) is .Err(mono_kit.CmdError { .. })
+
+        // 4. sources.reviewBots and sources.landing are kept even when section validation fails
+        let bad_src_cfg = std.json.Value.parse("{\"orchestration\":{\"ship\":{\"botChecks\":[\"A\",\"A\"]}},\"landing\":{\"install\":\"bad\"}}")?
+        let rep = read_settings(ReadSettingsOptions { config: .Some(bad_src_cfg), overlay: false, pack_root: pack_root.clone() })?
+        assert path_str(rep.sources, "reviewBots") == .Some("product")
+        assert path_str(rep.sources, "landing") == .Some("product")
+
+        // 5. BOM, empty, whitespace-only, and truncated JSON fail with clear message naming the file
+        for raw_text in ["\u{FEFF}{\"a\":1}", "", "   \n", "{\"a\":[1,2"] {
+            let res = try parse_json_file(raw_text, "/tmp/bad.json")
+            assert res is .Err(mono_kit.CmdError { code: 1u8, .. })
+            if res is .Err(e) { assert e.message.starts_with("сломан JSON в файле /tmp/bad.json") }
+        }
     }
 }

@@ -348,7 +348,7 @@ pub fn resolve_estimate_scale(config: std.json.Value, defaults: std.json.Value) 
 
 priv fn check_label_text(v: Option<std.json.Value>, field: str, max_len: u64) fails { mono_kit.CmdError } {
     let ok = match v {
-        .Some(x) => match x.as_str() { .Some(s) => { let n = 0u64; for _ in s.chars() { n = n + 1u64 }; !s.trim().is_empty() && n <= max_len }, .None => false },
+        .Some(x) => match x.as_str() { .Some(s) => !s.trim().is_empty() && std.utf16.utf8_to_utf16(s).len() <= max_len, .None => false },
         .None => false,
     }
     need(ok, "projectLabels", "$field must be a nonempty string up to $max_len characters")?
@@ -370,7 +370,7 @@ pub fn validate_project_labels_config(pl: std.json.Value) -> std.json.Value fail
         check_label_text(obj_get(item, "name"), "$f.name", 80u64)?
         check_label_text(obj_get(item, "description"), "$f.description", 255u64)?
         let name = mono_kit.json_str(item, "name") ?? ""
-        need(seen.insert(std.text.ascii_lower_str(name.trim())), "projectLabels", "$f.name repeats ${std.json.encode(name)}")?
+        need(seen.insert(std.text.lower(name.trim())), "projectLabels", "$f.name repeats ${std.json.encode(name)}")?
     }
     pl.clone()
 }
@@ -461,12 +461,14 @@ pub fn read_settings(opts: ReadSettingsOptions) -> SettingsReport needs { std.sy
         .Ok(v) => { for k in obj_keys(v) { srcs.push("delivery.$k", src_str(merged, "orchestration.delivery.$k")) }; eff.push("delivery", v) },
         .Err(e) => push_err(mut errors, "delivery", e.message),
     }
+    srcs.push("reviewBots", src_str(merged, "orchestration.ship.botChecks"))
     match (try ship_bot_checks(merged, defaults)) {
-        .Ok(v) => { srcs.push("reviewBots", src_str(merged, "orchestration.ship.botChecks")); eff.push("reviewBots", v) },
+        .Ok(v) => eff.push("reviewBots", v),
         .Err(e) => push_err(mut errors, "reviewBots", e.message),
     }
+    srcs.push("landing", src_str(merged, "landing"))
     match (try validate_landing(merged)) {
-        .Ok(v) => { srcs.push("landing", src_str(merged, "landing")); eff.push("landing", v) },
+        .Ok(v) => eff.push("landing", v),
         .Err(e) => push_err(mut errors, "landing", e.message),
     }
 

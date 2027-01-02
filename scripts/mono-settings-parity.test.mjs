@@ -4,34 +4,44 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
-import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
+import { after, test } from 'node:test';
+import { findBlood, REPO_ROOT } from './mono-parity.mjs';
 import { CHAT_HOSTS, CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, roleRoute } from './settings.mjs';
 
 const FIXTURE_FILE = path.join(REPO_ROOT, 'scripts/test-fixtures/settings-read-parity.json');
 const SETTINGS_SCRIPT = path.join(REPO_ROOT, 'scripts/settings.mjs');
 
-const resolved = resolveNativeBin({ label: 'mono-settings-parity' });
-function pickFastBin() {
-  if (!resolved.bin) return { bin: null, launcher: null, skipReason: resolved.skipReason };
-  const launcher = path.join(REPO_ROOT, 'bin/mono');
-  if (resolved.bin !== launcher) return { bin: resolved.bin, launcher: null, skipReason: null };
-  // Resolve the warmed dev binary directly for the large role x host matrix so local runs stay fast,
-  // while still exercising bin/mono itself on representative invocations.
-  const cacheBase = process.env.XDG_CACHE_HOME || path.join(process.env.HOME, '.cache');
-  const devRoot = path.join(cacheBase, 'mono', 'dev');
-  let fastBin = launcher;
-  if (fs.existsSync(devRoot)) {
-    const bins = fs.readdirSync(devRoot)
-      .map(d => path.join(devRoot, d, 'mono'))
-      .filter(f => fs.existsSync(f))
-      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    if (bins.length) fastBin = bins[0];
+let tempBinDir = null;
+function resolveExactBin() {
+  if (process.env.MONO_BIN) {
+    const bin = path.resolve(process.env.MONO_BIN);
+    assert.ok(fs.existsSync(bin), `MONO_BIN does not exist: ${bin}`);
+    return { bin, launcher: null, skipReason: null };
   }
-  return { bin: fastBin, launcher, skipReason: null };
+  const blood = findBlood();
+  if (!blood) {
+    const requireNative = Boolean(
+      (process.env.CI && process.env.CI !== '0' && process.env.CI !== 'false') ||
+      process.env.MONO_REQUIRE_NATIVE_PARITY === '1',
+    );
+    if (requireNative) {
+      throw new Error('live native parity cannot be skipped when MONO_REQUIRE_NATIVE_PARITY=1 or in CI: MONO_BIN is unset and blood compiler is unavailable');
+    }
+    return { bin: null, launcher: null, skipReason: 'MONO_BIN is unset and blood compiler is unavailable; live native settings parity skipped' };
+  }
+  // Build directly from THIS checkout's native/ into a dedicated temp dir so parallel worktrees can never collide.
+  tempBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-parity-bin-'));
+  const built = path.join(tempBinDir, 'mono');
+  const buildRes = spawnSync(blood, ['build', 'mono_cli.main', '-o', built], {
+    cwd: path.join(REPO_ROOT, 'native'),
+    encoding: 'utf8',
+  });
+  assert.equal(buildRes.status, 0, `blood build mono_cli.main failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
+  return { bin: built, launcher: path.join(REPO_ROOT, 'bin/mono'), skipReason: null };
 }
 
-const nativeEnv = pickFastBin();
+const nativeEnv = resolveExactBin();
+after(() => { if (tempBinDir) fs.rmSync(tempBinDir, { recursive: true, force: true }); });
 const defaults = packDefaults();
 const ALL_ROLES = Object.keys(defaults.models.roles);
 
@@ -44,7 +54,7 @@ function runMono(args, { cwd = REPO_ROOT, env = process.env, useLauncher = false
 
 test('shared settings-read-parity.json fixture matches JS readSettings byte-for-byte', () => {
   const { cases } = JSON.parse(fs.readFileSync(FIXTURE_FILE, 'utf8'));
-  assert.ok(cases.length >= 8);
+  assert.ok(cases.length >= 11);
   for (const c of cases) {
     const actual = readSettings({ config: c.config, choices: c.choices, overlay: c.overlay });
     assert.deepEqual(actual, c.expected, `fixture drift for case ${c.name}`);
@@ -56,6 +66,7 @@ test('settings.mjs removes role CLI branch while keeping library exports and cho
   assert.equal(help.status, 0);
   assert.doesNotMatch(help.stdout, /settings\.mjs role/);
   assert.match(help.stdout, /settings\.mjs choose/);
+  assert.ok(help.stdout.includes(`${path.join(REPO_ROOT, 'bin/mono')} settings role`), help.stdout);
 
   const removed = spawnSync(process.execPath, [SETTINGS_SCRIPT, 'role', '--role', 'worker-default'], { encoding: 'utf8' });
   assert.equal(removed.status, 2);
@@ -91,7 +102,7 @@ test('mono settings role matches JS roleRoute across full role x host matrix on 
     } else {
       assert.equal(nat.status, 0, `${label} ${host} ${role}: unexpected exit ${nat.status} stderr=${nat.stderr}`);
       assert.equal(nat.stderr, '', `${label} ${host} ${role}: unexpected stderr`);
-      assert.deepEqual(JSON.parse(nat.stdout), jsRoute, `${label} ${host} ${role}: route mismatch`);
+      assert.equal(nat.stdout.trim(), JSON.stringify(jsRoute), `${label} ${host} ${role}: route JSON/key-order mismatch`);
     }
   };
 
@@ -238,6 +249,37 @@ test('mono settings role preserves exact error messages and exit codes for bad r
   const rUnsafe = runMono(['settings', 'role', '--role', 'worker-default', '--config', unsafeMain]);
   assert.equal(rUnsafe.status, 1);
   assert.equal(rUnsafe.stderr.trim(), 'choices: invalid field "__proto__"');
+
+  // BOM, empty file, whitespace-only, and truncated JSON fail with exit 1 and name the file
+  for (const [fname, content] of [
+    ['bom.json', '\uFEFF{"projectName":"Fixture"}'],
+    ['empty.json', ''],
+    ['ws.json', '   \n\t '],
+    ['truncated.json', '{"models":{"roles":'],
+  ]) {
+    const f = writeCfg(fname, content);
+    const res = runMono(['settings', 'role', '--role', 'worker-default', '--config', f]);
+    assert.equal(res.status, 1, `${fname}: expected exit 1, got ${res.status}`);
+    assert.equal(res.stdout, '', `${fname}: expected empty stdout`);
+    assert.ok(res.stderr.trim().startsWith(`сломан JSON в файле ${f}`), `${fname}: unexpected stderr ${res.stderr}`);
+  }
+
+  // CLI flag parity with JS settings.mjs: --config "", --if-unset (0-arg), bad --set
+  const defRouteJson = JSON.stringify(roleRoute('worker-default', {}, { host: 'codex' }));
+  for (const okArgs of [
+    ['settings', 'role', '--role', 'worker-default', '--config', ''],
+    ['settings', 'role', '--role', 'worker-default', '--if-unset'],
+    ['settings', 'role', '--if-unset', '--role', 'worker-default'],
+  ]) {
+    const res = runMono(okArgs);
+    assert.equal(res.status, 0, `${okArgs.join(' ')}: stderr=${res.stderr}`);
+    assert.equal(res.stdout.trim(), defRouteJson);
+  }
+  for (const badSet of [['settings', 'role', '--role', 'worker-default', '--set', 'noequals'], ['settings', 'role', '--role', 'worker-default', '--set', '=val']]) {
+    const res = runMono(badSet);
+    assert.equal(res.status, 1, `${badSet.join(' ')}: expected exit 1`);
+    assert.equal(res.stderr.trim(), '--set requires FIELD=VALUE');
+  }
 
   // Missing --role / invalid --host / invalid arg
   for (const [args, want] of [

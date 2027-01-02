@@ -333,13 +333,23 @@ priv fn native_provider_obj(native: str) -> std.json.Value {
     pb.push("credentialEnv", std.json.Value.Null)
     pb.finish()
 }
-priv fn parse_effort_by_risk(val: std.json.Value, engine: str) -> Option<Vec<(str, str)>> {
+priv fn parse_effort_by_risk(val: std.json.Value, engine: str, preserve_order: bool) -> Option<Vec<(str, str)>> {
     if !val.is_object() || obj_keys(val).len() != 5u64 { return .None }
-    let ebr: Vec<(str, str)> = []
     for r in RISK_KEYS {
         let .Some(ef) = mono_kit.json_str(val, r) else { return .None }
         if !valid_effort(engine, ef) { return .None }
-        ebr.push((r.clone(), ef))
+    }
+    let ebr: Vec<(str, str)> = []
+    if preserve_order {
+        for (k, v) in obj_entries(val) {
+            let .Some(ef) = v.as_str() else { return .None }
+            ebr.push((k.clone(), ef))
+        }
+    } else {
+        for r in RISK_KEYS {
+            let .Some(ef) = mono_kit.json_str(val, r) else { return .None }
+            ebr.push((r.clone(), ef))
+        }
     }
     .Some(move ebr)
 }
@@ -361,7 +371,7 @@ priv fn default_routes(models: std.json.Value, host: str) -> Map<str, ModelRoute
         mneed(entry.is_object() && native_provider(engine).is_some() && !model.is_empty(), "policy role unavailable: $role")?
         let prov = Provider { id: native_provider(engine) ?? "", endpoint: .None }
         if role == "autoreview" {
-            let ebr_opt = parse_effort_by_risk(obj_get(entry, "effortByRisk") ?? std.json.Value.Null, engine)
+            let ebr_opt = parse_effort_by_risk(obj_get(entry, "effortByRisk") ?? std.json.Value.Null, engine, false)
             mneed(ebr_opt.is_some(), "policy autoreview route invalid")?
             defaults.insert(role.clone(), ModelRoute { engine, model, effort: .None, effort_by_risk: ebr_opt, provider: prov, credential_env: .None, overridden: false })
         } else {
@@ -410,7 +420,11 @@ priv fn resolve_override_route(role: str, spec: std.json.Value, ov: std.json.Val
     let engine = engine_opt ?? ""
     let family: Option<str> = for (fnm, fv) in obj_entries(fams) { if fv.as_str() == .Some(engine.clone()) { break .Some(fnm.clone()) } } else { .None }
     let pack_opt: Option<std.json.Value> = match family { .Some(f) => obj_get(spec, f), .None => .None }
-    let extra: Vec<str> = if obj_get(spec, "extraEngines") is .Some(ee) { arr_strs(ee) ?? [] }
+    let extra_opt: Option<std.json.Value> = match obj_get(spec, "extraEngines") {
+        .Some(ee) => if ee.is_null() { .None } else { .Some(ee) },
+        .None => .None,
+    }
+    let extra: Vec<str> = if extra_opt is .Some(ee) { arr_strs(ee) ?? [] }
         else if obj_has(spec, "defaultFamily") { [] }
         else if role == "autoreview" { ["codex"] }
         else if str_in(role, REVIEW_ROUND_ROLES) { let l: Vec<str> = []; for (_, v) in obj_entries(fams) { if v.as_str() is .Some(s) { l.push(s) } }; l }
@@ -437,7 +451,7 @@ priv fn resolve_override_route(role: str, spec: std.json.Value, ov: std.json.Val
                 b.finish()
             } else { std.json.Value.Null }
         check_fields(ebr_val, RISK_KEYS, "$role.effortByRisk")?
-        ebr_opt = parse_effort_by_risk(ebr_val, engine)
+        ebr_opt = parse_effort_by_risk(ebr_val, engine, true)
         mneed(ebr_opt.is_some(), "$role: unsupported effort or missing risk escalation")?
     } else {
         mneed(!obj_has(ov, "effortByRisk"), "$role: effortByRisk is reviewer-only")?
@@ -493,7 +507,9 @@ pub fn validate_models(config_in: std.json.Value, pack_root: str, host: str = "c
             roles.insert(role.clone(), route)
         }
     }
-    if obj_has(models_cfg, "pairingAccepted") { mneed((obj_get(models_cfg, "pairingAccepted") ?? std.json.Value.Null).is_array(), "pairingAccepted must be an array")? }
+    if obj_get(models_cfg, "pairingAccepted") is .Some(pa) {
+        if !pa.is_null() { mneed(pa.is_array(), "pairingAccepted must be an array")? }
+    }
     if reviewer_role == "code-review" { review_families(roles, legacy_pins)? }
     roles
 }

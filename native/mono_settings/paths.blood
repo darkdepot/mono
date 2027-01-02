@@ -126,7 +126,7 @@ pub fn is_old_shape(config: std.json.Value, defaults: std.json.Value) -> bool {
 
 priv fn char_codes_lower(s: str) -> Vec<u32> {
     let out: Vec<u32> = []
-    for ch in std.text.ascii_lower_str(s).chars() { let cp: u32 = ch; out.push(cp) }
+    for ch in std.text.lower(s).chars() { let cp: u32 = ch; out.push(cp) }
     out
 }
 

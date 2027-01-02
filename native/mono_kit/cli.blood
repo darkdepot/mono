@@ -80,6 +80,34 @@ pub fn Dispatcher.finish(d: Dispatcher, version: str) -> u8 needs { std.sys.Stdi
     }
 }
 
+priv fn format_sub_help(parent: str, entries: Vec<(str, str)>) -> str {
+    let col: u64 = 10u64
+    for i in 0u64..entries.len() {
+        if entries[i].0.len() > col { col = entries[i].0.len() }
+    }
+    let width = col + 2u64
+    let out = std.text.Builder.new()
+    out.push_str("Usage: mono $parent <subcommand> [args...]\n\nSubcommands:\n")
+    for i in 0u64..entries.len() {
+        out.push_str("  ")
+        out.push_str(pad_right(entries[i].0, width))
+        out.push_str(entries[i].1)
+        out.push_str("\n")
+    }
+    out.finish()
+}
+
+pub fn Dispatcher.finish_sub(d: Dispatcher, parent: str) needs { std.sys.Stdio } fails { CmdError } {
+    if d.matched { return }
+    let .Some(sub) = d.target else {
+        fail usage_err("mono $parent: missing subcommand (run `mono $parent --help` for usage)")
+    }
+    match sub {
+        "--help" | "-h" | "help" => write_out(format_sub_help(parent, d.entries))?,
+        _ => fail usage_err("mono $parent: unknown subcommand '$sub' (run `mono $parent --help` for usage)"),
+    }
+}
+
 pub fn parse_args<T: cli.Command>(args: Vec<str>, usage_override: Option<str> = .None) -> Option<T> needs { std.sys.Stdio } fails { CmdError } {
     match (try cli.parse<T>(args)) {
         .Ok(parsed) => .Some(move parsed),

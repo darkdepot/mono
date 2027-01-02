@@ -695,7 +695,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       for (const warning of warnings) console.error(`Проверка настроек: ${warning}`);
       console.log(file);
     } else {
-      console.log('Usage: settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (resolve model route: mono settings role; compare old and new effective settings: settings-compare.mjs)');
+      console.log(`Usage: settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (resolve model route: ${path.join(OWN_ROOT, 'bin/mono')} settings role; compare old and new effective settings: settings-compare.mjs)`);
       if (command !== '--help') process.exitCode = 2;
     }
   } catch (error) { console.error(error.message); process.exitCode = error.code === 'CHOICE_REFUSED' ? 3 : error.code === 'WAIT' ? 4 : 1; }
