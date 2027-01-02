@@ -894,31 +894,33 @@ test('MONO-1345: verificationEnvironment isolates personal model profiles from e
   assert.equal(liveFromHome.active.roles.qa.model, 'gpt-fixture');
 });
 
+function makeCleanHostHome(t, prefix) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, 'home'), claudeDir = path.join(home, '.claude');
+  const relDir = path.join(home, '.mono/releases', '1'.repeat(40));
+  fs.mkdirSync(claudeDir, { recursive: true });
+  fs.mkdirSync(path.join(relDir, 'skills/delivery'), { recursive: true });
+  fs.writeFileSync(path.join(relDir, 'VERSION'), '1.0.0\n');
+  fs.writeFileSync(path.join(relDir, 'skills/delivery/SKILL.md'), '# delivery\n');
+  atomicJson(path.join(claudeDir, 'settings.json'), {});
+  atomicJson(currentPointerPath(home), {
+    schema: 1, operationSequence: 1, version: '1.0.0', tag: 'v1.0.0',
+    commit: '1'.repeat(40), packRoot: relDir, updatedAt: new Date().toISOString(),
+  });
+  return { tmp, home, claudeDir };
+}
+function runHostEntryCli(home, args) {
+  const out = spawnSync(process.execPath, [HOST_ENTRY_CLI, ...args], {
+    env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '' },
+    encoding: 'utf8',
+  });
+  return { status: out.status, json: JSON.parse(out.stdout), stderr: out.stderr };
+}
+
 test('MONO-1519: host-entry install and verify keep Antigravity opt-in (--agy, --host agy, existing entry) and --no-agy always wins', t => {
-  const makeCleanHome = prefix => {
-    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-    const home = path.join(tmp, 'home');
-    const claudeDir = path.join(home, '.claude');
-    const relDir = path.join(home, '.mono/releases', '1'.repeat(40));
-    fs.mkdirSync(claudeDir, { recursive: true });
-    fs.mkdirSync(path.join(relDir, 'skills/delivery'), { recursive: true });
-    fs.writeFileSync(path.join(relDir, 'VERSION'), '1.0.0\n');
-    fs.writeFileSync(path.join(relDir, 'skills/delivery/SKILL.md'), '# delivery\n');
-    atomicJson(path.join(claudeDir, 'settings.json'), {});
-    atomicJson(currentPointerPath(home), {
-      schema: 1, operationSequence: 1, version: '1.0.0', tag: 'v1.0.0',
-      commit: '1'.repeat(40), packRoot: relDir, updatedAt: new Date().toISOString(),
-    });
-    return { tmp, home, claudeDir };
-  };
-  const runCli = (home, args) => {
-    const out = spawnSync(process.execPath, [HOST_ENTRY_CLI, ...args], {
-      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '' },
-      encoding: 'utf8',
-    });
-    return { status: out.status, json: JSON.parse(out.stdout), stderr: out.stderr };
-  };
+  const makeCleanHome = prefix => makeCleanHostHome(t, prefix);
+  const runCli = runHostEntryCli;
 
   // 1. Clean HOME without Antigravity: install creates no ~/.gemini, verify passes without error.
   const clean = makeCleanHome('mono-1519-clean-');
@@ -987,131 +989,94 @@ test('MONO-1519: host-entry install and verify keep Antigravity opt-in (--agy, -
 });
 
 test('MONO-1519 R1 #1: install --host claude --agy installs both Claude and Antigravity and matches verify, while --no-agy wins', t => {
-  const makeCleanHome = prefix => {
-    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-    const home = path.join(tmp, 'home');
-    const claudeDir = path.join(home, '.claude');
-    const relDir = path.join(home, '.mono/releases', '1'.repeat(40));
-    fs.mkdirSync(claudeDir, { recursive: true });
-    fs.mkdirSync(path.join(relDir, 'skills/delivery'), { recursive: true });
-    fs.writeFileSync(path.join(relDir, 'VERSION'), '1.0.0\n');
-    fs.writeFileSync(path.join(relDir, 'skills/delivery/SKILL.md'), '# delivery\n');
-    atomicJson(path.join(claudeDir, 'settings.json'), {});
-    atomicJson(currentPointerPath(home), {
-      schema: 1, operationSequence: 1, version: '1.0.0', tag: 'v1.0.0',
-      commit: '1'.repeat(40), packRoot: relDir, updatedAt: new Date().toISOString(),
-    });
-    return { tmp, home };
-  };
-  const runCli = (home, args) => {
-    const out = spawnSync(process.execPath, [HOST_ENTRY_CLI, ...args], {
-      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '' },
-      encoding: 'utf8',
-    });
-    return { status: out.status, json: JSON.parse(out.stdout), stderr: out.stderr };
-  };
-
-  const both = makeCleanHome('mono-1519-r1-claude-agy-');
-  const inst = runCli(both.home, ['install', '--home', both.home, '--host', 'claude', '--agy']);
+  const both = makeCleanHostHome(t, 'mono-1519-r1-claude-agy-');
+  const inst = runHostEntryCli(both.home, ['install', '--home', both.home, '--host', 'claude', '--agy']);
   assert.equal(inst.status, 0);
   assert.equal(inst.json.ok, true);
   assert.equal(inst.json.claude.length, 1);
   assert.equal(inst.json.agy?.outcome, 'installed');
   assert.equal(fs.existsSync(agyEntryResolverPath(both.home)), true);
 
-  const ver = runCli(both.home, ['verify', '--home', both.home, '--host', 'claude', '--agy']);
+  const ver = runHostEntryCli(both.home, ['verify', '--home', both.home, '--host', 'claude', '--agy']);
   assert.equal(ver.status, 0);
   assert.equal(ver.json.ok, true);
   assert.equal(ver.json.agy?.entryInstalled, true);
 
-  const suppressed = makeCleanHome('mono-1519-r1-claude-no-agy-');
-  const instNoAgy = runCli(suppressed.home, ['install', '--home', suppressed.home, '--host', 'claude', '--agy', '--no-agy']);
+  const suppressed = makeCleanHostHome(t, 'mono-1519-r1-claude-no-agy-');
+  const instNoAgy = runHostEntryCli(suppressed.home, ['install', '--home', suppressed.home, '--host', 'claude', '--agy', '--no-agy']);
   assert.equal(instNoAgy.status, 0);
   assert.equal(instNoAgy.json.claude.length, 1);
   assert.equal('agy' in instNoAgy.json, false);
   assert.equal(fs.existsSync(path.join(suppressed.home, '.gemini')), false);
-  assert.equal(runCli(suppressed.home, ['verify', '--home', suppressed.home, '--host', 'claude', '--agy', '--no-agy']).status, 0);
+  assert.equal(runHostEntryCli(suppressed.home, ['verify', '--home', suppressed.home, '--host', 'claude', '--agy', '--no-agy']).status, 0);
 });
 
-test('MONO-1519 R1 #2: mono-entry distinguishes absent, foreign, and own/corrupted states across verify and install', t => {
-  const makeCleanHome = prefix => {
-    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-    const home = path.join(tmp, 'home');
-    const claudeDir = path.join(home, '.claude');
-    const relDir = path.join(home, '.mono/releases', '1'.repeat(40));
-    fs.mkdirSync(claudeDir, { recursive: true });
-    fs.mkdirSync(path.join(relDir, 'skills/delivery'), { recursive: true });
-    fs.writeFileSync(path.join(relDir, 'VERSION'), '1.0.0\n');
-    fs.writeFileSync(path.join(relDir, 'skills/delivery/SKILL.md'), '# delivery\n');
-    atomicJson(path.join(claudeDir, 'settings.json'), {});
-    atomicJson(currentPointerPath(home), {
-      schema: 1, operationSequence: 1, version: '1.0.0', tag: 'v1.0.0',
-      commit: '1'.repeat(40), packRoot: relDir, updatedAt: new Date().toISOString(),
-    });
-    return { tmp, home };
-  };
-  const runCli = (home, args) => {
-    const out = spawnSync(process.execPath, [HOST_ENTRY_CLI, ...args], {
-      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '' },
-      encoding: 'utf8',
-    });
-    return { status: out.status, json: JSON.parse(out.stdout), stderr: out.stderr };
-  };
+test('MONO-1519 R2: mono-entry triggers without flags only for Mono-owned real dir (entry.json or plugin.json); unknown dirs and symlinks stay untouched', t => {
+  const makeHome = prefix => makeCleanHostHome(t, prefix);
+  const runCli = runHostEntryCli;
 
-  // 1. Corrupted entry.json ('{'): verify without flags fails (exit 1), install without flags backs up & reinstalls (0.113.0 behavior).
-  const corrupted = makeCleanHome('mono-1519-r1-corrupted-');
-  assert.equal(runCli(corrupted.home, ['install', '--home', corrupted.home, '--agy']).status, 0);
-  const entryDir = agyEntryDir(corrupted.home);
+  // 1. Mono-owned dir with broken/incomplete/missing entry.json beside Mono's plugin.json: verify fails (1), install backs up & repairs (0.113.0 behavior).
+  const own = makeHome('mono-1519-r2-own-');
+  assert.equal(runCli(own.home, ['install', '--home', own.home, '--agy']).status, 0);
+  const entryDir = agyEntryDir(own.home);
   fs.writeFileSync(path.join(entryDir, 'entry.json'), '{');
 
-  const verifyCorrupted = runCli(corrupted.home, ['verify', '--home', corrupted.home]);
-  assert.equal(verifyCorrupted.status, 1, 'corrupted entry.json must fail verify without flags');
-  assert.equal(verifyCorrupted.json.ok, false);
-  assert.equal(verifyCorrupted.json.agy?.entryInstalled, false);
-  assert.equal(runCli(corrupted.home, ['verify', '--home', corrupted.home, '--no-agy']).status, 0);
+  const verBroken = runCli(own.home, ['verify', '--home', own.home]);
+  assert.equal(verBroken.status, 1);
+  assert.equal(verBroken.json.agy?.entryInstalled, false);
+  assert.equal(runCli(own.home, ['verify', '--home', own.home, '--no-agy']).status, 0);
 
-  const installCorrupted = runCli(corrupted.home, ['install', '--home', corrupted.home]);
-  assert.equal(installCorrupted.status, 0);
-  assert.equal(installCorrupted.json.agy?.outcome, 'installed');
-  assert.ok(installCorrupted.json.agy?.backupDir, 'corrupted dir preserved as backup like 0.113.0');
-  assert.equal(fs.readFileSync(path.join(installCorrupted.json.agy.backupDir, 'entry.json'), 'utf8'), '{');
-  assert.equal(runCli(corrupted.home, ['verify', '--home', corrupted.home]).status, 0);
+  const instBroken = runCli(own.home, ['install', '--home', own.home]);
+  assert.equal(instBroken.status, 0);
+  assert.equal(instBroken.json.agy?.outcome, 'installed');
+  assert.equal(fs.readFileSync(path.join(instBroken.json.agy.backupDir, 'entry.json'), 'utf8'), '{');
+  assert.equal(runCli(own.home, ['verify', '--home', own.home]).status, 0);
 
-  // Incomplete metadata ({}) and missing entry.json beside Mono's plugin.json are also treated as corrupted.
   fs.writeFileSync(path.join(entryDir, 'entry.json'), '{}\n');
-  assert.equal(runCli(corrupted.home, ['verify', '--home', corrupted.home]).status, 1);
+  assert.equal(runCli(own.home, ['verify', '--home', own.home]).status, 1);
   fs.rmSync(path.join(entryDir, 'entry.json'));
-  assert.equal(runCli(corrupted.home, ['verify', '--home', corrupted.home]).status, 1);
+  assert.equal(runCli(own.home, ['verify', '--home', own.home]).status, 1);
 
-  // 2. Foreign entry.json: verify skips without error, install skips without modifying or backing up.
-  const foreignEntry = makeCleanHome('mono-1519-r1-foreign-entry-');
-  const foreignEntryDir = agyEntryDir(foreignEntry.home);
-  fs.mkdirSync(foreignEntryDir, { recursive: true });
-  fs.writeFileSync(path.join(foreignEntryDir, 'entry.json'), JSON.stringify({ source: 'other/plugin', name: 'mono-entry', host: 'agy' }));
-  fs.writeFileSync(path.join(foreignEntryDir, 'custom.txt'), 'keep\n');
-
-  const instForeign1 = runCli(foreignEntry.home, ['install', '--home', foreignEntry.home]);
-  assert.equal(instForeign1.status, 0);
-  assert.equal('agy' in instForeign1.json, false);
-  assert.equal(fs.readFileSync(path.join(foreignEntryDir, 'custom.txt'), 'utf8'), 'keep\n');
-  assert.equal(fs.readdirSync(path.dirname(foreignEntryDir)).filter(n => n.startsWith('mono-entry.backup-')).length, 0);
-  const verForeign1 = runCli(foreignEntry.home, ['verify', '--home', foreignEntry.home]);
-  assert.equal(verForeign1.status, 0);
-  assert.equal('agy' in verForeign1.json, false);
-
-  // 3. Foreign plugin.json without entry.json: verify skips without error, install skips without touching.
-  const foreignPlugin = makeCleanHome('mono-1519-r1-foreign-plugin-');
-  const foreignPluginDir = agyEntryDir(foreignPlugin.home);
-  fs.mkdirSync(foreignPluginDir, { recursive: true });
-  fs.writeFileSync(path.join(foreignPluginDir, 'plugin.json'), JSON.stringify({ name: 'other-plugin', version: '1.0.0', description: 'Third-party plugin' }));
-
-  const instForeign2 = runCli(foreignPlugin.home, ['install', '--home', foreignPlugin.home]);
-  assert.equal(instForeign2.status, 0);
-  assert.equal('agy' in instForeign2.json, false);
-  assert.equal(fs.existsSync(path.join(foreignPluginDir, 'entry.json')), false);
-  const verForeign2 = runCli(foreignPlugin.home, ['verify', '--home', foreignPlugin.home]);
-  assert.equal(verForeign2.status, 0);
-  assert.equal('agy' in verForeign2.json, false);
+  // 2. Non-Mono paths at mono-entry are silently skipped and never moved/modified without --agy.
+  const cases = [
+    ['foreign-plugin-broken-entry', (dir) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({ name: 'other-plugin', version: '1.0.0' }));
+      fs.writeFileSync(path.join(dir, 'entry.json'), '{');
+    }, (dir) => {
+      assert.equal(fs.readFileSync(path.join(dir, 'entry.json'), 'utf8'), '{');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'plugin.json'), 'utf8')).name, 'other-plugin');
+    }],
+    ['custom-txt-only', (dir) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'custom.txt'), 'keep\n');
+    }, (dir) => {
+      assert.deepEqual(fs.readdirSync(dir), ['custom.txt']);
+      assert.equal(fs.readFileSync(path.join(dir, 'custom.txt'), 'utf8'), 'keep\n');
+    }],
+    ['symlink-to-foreign', (dir, tmp) => {
+      const target = path.join(tmp, 'foreign-target');
+      fs.mkdirSync(target, { recursive: true });
+      fs.writeFileSync(path.join(target, 'note.txt'), 'foreign\n');
+      fs.mkdirSync(path.dirname(dir), { recursive: true });
+      fs.symlinkSync(target, dir);
+    }, (dir, tmp) => {
+      assert.equal(fs.lstatSync(dir).isSymbolicLink(), true);
+      assert.equal(fs.readlinkSync(dir), path.join(tmp, 'foreign-target'));
+      assert.equal(fs.readFileSync(path.join(tmp, 'foreign-target', 'note.txt'), 'utf8'), 'foreign\n');
+    }],
+  ];
+  for (const [label, seed, checkUnchanged] of cases) {
+    const f = makeHome(`mono-1519-r2-${label}-`);
+    const dir = agyEntryDir(f.home);
+    seed(dir, f.tmp);
+    const inst = runCli(f.home, ['install', '--home', f.home]);
+    assert.equal(inst.status, 0, label);
+    assert.equal('agy' in inst.json, false, label);
+    assert.equal(fs.readdirSync(path.dirname(dir)).filter(n => n.startsWith('mono-entry.backup-')).length, 0, label);
+    checkUnchanged(dir, f.tmp);
+    const ver = runCli(f.home, ['verify', '--home', f.home]);
+    assert.equal(ver.status, 0, label);
+    assert.equal('agy' in ver.json, false, label);
+  }
 });
