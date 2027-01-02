@@ -1,0 +1,91 @@
+namespace mono_cli
+
+priv fn setup_hint_release(home: str, ver: str, commit: str) -> (str, str, str) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let releases = "$home/.mono/releases"
+    let pack_root = "$releases/$commit"
+    let skill = "$pack_root/skills/orchestrator/SKILL.md"
+    mono_kit.write_atomic_text(skill, "# mono:orchestrator\n", 420u32, false)?
+    mono_kit.write_atomic_text("$pack_root/VERSION", "$ver\n", 420u32, false)?
+    let core = std.json.object()
+    core.push("schema", std.json.Value.from_u64(1u64))
+    core.push("tag", std.json.Value.Str { value: "v$ver" })
+    core.push("version", std.json.Value.Str { value: ver.clone() })
+    core.push("commit", std.json.Value.Str { value: commit.clone() })
+    core.push("tree", std.json.Value.Str { value: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" })
+    core.push("algorithm", std.json.Value.Str { value: "sha1" })
+    core.push("surfaceRevision", std.json.Value.from_u64(1u64))
+    core.push("entryPaths", std.json.object().finish())
+    core.push("files", std.json.object().finish())
+    let core_val = core.finish()
+    let digest = mono_kit.digest_json(core_val)?
+    let manifest = mono_kit.json_set_field(move core_val, "manifestSha256", std.json.Value.Str { value: digest.clone() })?
+    mono_kit.write_atomic_text("$pack_root/release-manifest.json", mono_kit.format_json_pretty(manifest), 420u32, false)?
+    let pointer = "$releases/current.json"
+    mono_kit.write_atomic_text(
+        pointer,
+        "{\"schema\":1,\"version\":\"$ver\",\"commit\":\"$commit\",\"packRoot\":\"$pack_root\",\"manifestSha256\":\"$digest\"}\n",
+        384u32,
+        false,
+    )?
+    (pack_root, skill, pointer)
+}
+
+test "compact-hint prints installed version and orchestrator skill path" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        let home = "/tmp/hint-ok"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let (_, skill, _) = setup_hint_release(home, "9.8.7", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+
+        assert dispatch(["compact-hint"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Чат сжат. Установлена версия Mono 9.8.7.")
+        assert out.contains(skill)
+        assert out.contains("Остальным ролям ничего делать не надо.")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "compact-hint is silent on missing mono, broken pointer, bad digest, missing skill, or bound session" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        let home = "/tmp/hint-silent"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home)
+
+        // No Mono installed at all: silent and creates nothing in HOME
+        assert dispatch(["compact-hint"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert std.sys.Fs.list(home)?.is_empty()
+
+        let (pack_root, skill, pointer) = setup_hint_release(home, "9.8.7", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+
+        // Bound session gets no hint
+        std.sys.Env.Test.set("MONO_BOUND_PACK_ROOT", pack_root)
+        assert dispatch(["compact-hint"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        std.sys.Env.Test.unset("MONO_BOUND_PACK_ROOT")
+
+        // Missing orchestrator SKILL.md -> silent
+        std.sys.Fs.remove(skill)?
+        assert dispatch(["compact-hint"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+
+        // Restore skill, corrupt manifestSha256 -> silent
+        mono_kit.write_atomic_text(skill, "# mono:orchestrator\n", 420u32, false)?
+        mono_kit.write_atomic_text(
+            pointer,
+            "{\"schema\":1,\"version\":\"9.8.7\",\"commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"packRoot\":\"$pack_root\",\"manifestSha256\":\"deadbeef\"}\n",
+            384u32,
+            false,
+        )?
+        assert dispatch(["compact-hint"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+
+        // Broken JSON pointer -> silent
+        mono_kit.write_atomic_text(pointer, "{broken", 384u32, false)?
+        assert dispatch(["compact-hint"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}

@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}\"/scripts/compact-hint.mjs 2>/dev/null || true",
+            "command": "MONO_NO_DOWNLOAD=1 \"${CLAUDE_PLUGIN_ROOT}\"/bin/mono compact-hint 2>/dev/null || true",
             "timeout": 10
           }
         ]
