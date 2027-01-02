@@ -139,8 +139,8 @@ test('MONO-822: the worker route, the command answer and settings-show name one 
 
 test('MONO-1484: legacy orchestration.transport is inert for visible worker routing and display', async t => {
   const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
-  const runCli = (script, ...args) => spawnSync(process.execPath, [path.join(OWN, 'scripts', script), ...args],
-    { cwd: p.repo, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  const runModels = (...args) => spawnSync(MONO_LAUNCHER, ['models', ...args],
+    { cwd: p.repo, env: monoLauncherEnv({ ...process.env, MONO_HOST: 'cli' }), encoding: 'utf8' });
   const snapshot = async (config, profileRoles = null) => {
     const base = p.commit({ [CONFIG_FILE]: { projectName: 'Fixture', ...config } });
     live(profileRoles ? { a: { roles: profileRoles } } : null);
@@ -154,7 +154,7 @@ test('MONO-1484: legacy orchestration.transport is inert for visible worker rout
         settings: settingsView({ file, profile: activeProfile() }).roles[role].codex,
       };
     }
-    const profShow = runCli('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', file);
+    const profShow = runModels('show', '--host', 'claude-code', '--config', file);
     assert.equal(profShow.status, 0, profShow.stderr);
     out.profileShow = profShow.stdout;
     return out;
@@ -215,8 +215,8 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
   const host = 'claude-code', roles = Object.keys(defaults.models.roles).filter(takesProfile);
   assert.equal(roles.length, 14);
   const whole = role => WORKER_ROLES.includes(role) || REVIEW_ROUND_ROLES.includes(role);
-  const runCli = (script, ...args) => spawnSync(process.execPath, [path.join(OWN, 'scripts', script), ...args],
-    { cwd: p.repo, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  const runModels = (...args) => spawnSync(MONO_LAUNCHER, ['models', ...args],
+    { cwd: p.repo, env: monoLauncherEnv({ ...process.env, MONO_HOST: 'cli' }), encoding: 'utf8' });
   const runShow = (...args) => spawnSync(MONO_LAUNCHER, ['settings', 'show', ...args],
     { cwd: p.repo, env: monoLauncherEnv({ ...process.env, MONO_HOST: 'cli' }), encoding: 'utf8' });
   const realLaunch = (base, role) => {
@@ -275,7 +275,7 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
     await t.test(name, () => {
       const base = p.commit({ [CONFIG_FILE]: { projectName: 'Fixture', ...extra } });
       live(profileRoles ? { a: { roles: profileRoles } } : null);
-      const profShow = runCli('model-profiles.mjs', 'show', '--host', host, '--config', file);
+      const profShow = runModels('show', '--host', host, '--config', file);
       assert.equal(profShow.status, 0, `${name}: ${profShow.stderr}`);
       const shown = parseShow(profShow.stdout);
       const settingsJson = JSON.parse(runShow('--config', file, '--json').stdout);

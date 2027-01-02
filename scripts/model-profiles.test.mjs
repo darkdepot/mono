@@ -1,7 +1,7 @@
 import './test-fixtures/orphan-guard.mjs';
 // MONO-819: personal model profiles. Every case keeps its profile file in a temporary folder.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,9 +10,8 @@ import { agentRoute, launchView } from './agent-launch.mjs';
 import { activeProfile, profilesFile, withProfile } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
-import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
+import { MONO_LAUNCHER, REPO_ROOT, monoLauncherEnv, resolveNativeBin } from './mono-parity.mjs';
 import { selectWorkbenchRole } from './workbench-roles.mjs';
-import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 
 const nativeEnv = resolveNativeBin({ label: 'model-profiles', direct: true });
 
@@ -38,9 +37,10 @@ function workspace(t) {
   const env = { ...process.env, MONO_HOST: 'cli', HOME: path.join(dir, 'home') };
   const node = (script, ...args) => spawnSync(process.execPath, [path.join(root, 'scripts', script), ...args], { cwd: dir, env, encoding: 'utf8' });
   const monoShow = (...args) => spawnSync(MONO_LAUNCHER, ['settings', 'show', ...args], { cwd: dir, env: monoLauncherEnv(env), encoding: 'utf8' });
-  const cli = (...args) => node('model-profiles.mjs', ...args, '--host', host);
+  const monoModels = (...args) => spawnSync(MONO_LAUNCHER, ['models', ...args], { cwd: dir, env: monoLauncherEnv(env), encoding: 'utf8' });
+  const cli = (...args) => monoModels(...args, '--host', host);
   const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
-  return { dir, file, write, product, profile, node, monoShow, cli, saved };
+  return { dir, file, write, product, profile, node, monoShow, monoModels, cli, saved };
 }
 const ok = result => { assert.equal(result.status, 0, result.stderr); return result.stdout; };
 
@@ -209,8 +209,8 @@ test('an unclear model asks for the engine, and the answer names roles that cann
   assert.doesNotMatch(out, /не запустятся:/);
   const badStage = ok(f.cli('set', '--role', 'stage-design', '--engine', 'antigravity', '--model', 'sonnet'));
   assert.match(badStage, /не запустятся:\n- Этап Design: .*модель другой семьи, выбран Antigravity/);
-  const stage = (hostKind, ...args) => ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'set', '--role', 'stage-idea', ...args, '--host', host],
-    { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
+  const stage = (hostKind, ...args) => ok(spawnSync(MONO_LAUNCHER, ['models', 'set', '--role', 'stage-idea', ...args, '--host', host],
+    { cwd: f.dir, env: monoLauncherEnv({ ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }), encoding: 'utf8' }));
   for (const model of ['gemini-fixture', claude(9)]) assert.doesNotMatch(stage('cli', '--model', model), /не запустятся/, 'a stage outside the Workbench is a process');
   for (const args of [['--effort', 'low'], ['--model', 'gpt-latest'], ['--model', claude(9)]])
     assert.doesNotMatch(stage('workbench', ...args), /не запустятся/);
@@ -308,7 +308,7 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
     ['codex', 'Codex', defaults.scout.gpt.model, defaults['idea-helper'].gpt.model, defaults['second-voice'].claude.model],
     ['antigravity', 'Antigravity', defaults.scout.antigravity.model, defaults['idea-helper'].antigravity.model, defaults['second-voice'].gpt.model],
   ]) {
-    const out = ok(f.node('model-profiles.mjs', 'show', '--host', target, '--config', file));
+    const out = ok(f.monoModels('show', '--host', target, '--config', file));
     assert.match(out, new RegExp(`^Среда: ${label}$`, 'm'));
     const lines = roleLines(out);
     assert.equal(lines.length, 14, `${target}:\n${out}`);
@@ -323,7 +323,7 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
 
   // With an active profile: show still lists all 14 roles with profile, mixed, product, and pack sources.
   f.profile({ 'stage-idea': { engine: 'antigravity' }, qa: { model: 'opus' } });
-  const withProf = ok(f.node('model-profiles.mjs', 'show', '--host', 'antigravity', '--config', file));
+  const withProf = ok(f.monoModels('show', '--host', 'antigravity', '--config', file));
   assert.equal(roleLines(withProf).length, 14, withProf);
   assert.match(withProf, /^- Этап Idea: gemini-latest, глубина high, из личного профиля$/m);
   assert.match(withProf, /^- Тестировщик \(модель\): opus, глубина low, из личного профиля и настроек продукта$/m);
@@ -344,9 +344,9 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
 test('MONO-1338: incompatible roles report cause and source-aware fix hint while isolating broken roles', t => {
   const f = workspace(t);
   const external = { id: 'anthropic', endpoint: 'https://proxy.example.invalid/v1', credentialEnv: 'PROXY_KEY' };
-  const run = (hostKind, target, file) => ok(spawnSync(process.execPath,
-    [path.join(root, 'scripts/model-profiles.mjs'), 'show', '--host', target, '--config', file],
-    { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
+  const run = (hostKind, target, file) => ok(spawnSync(MONO_LAUNCHER,
+    ['models', 'show', '--host', target, '--config', file],
+    { cwd: f.dir, env: monoLauncherEnv({ ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }), encoding: 'utf8' }));
 
   // Profile incompatibilities: full Claude name for qa in claude-code, short Claude in antigravity,
   // external provider in Workbench, cross-family review and worker.
@@ -430,8 +430,8 @@ test('MONO-1339: unreadable product settings warn with exit 0 after write (set/u
   assert.match(offRes.stdout, /показать модели не удалось/i);
 
   // back in cwd with damaged .agents/mono.config.json (without --config): saves switch, exits 0, warns.
-  const backRes = spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'back', '--host', host],
-    { cwd: brokenDir, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  const backRes = spawnSync(MONO_LAUNCHER, ['models', 'back', '--host', host],
+    { cwd: brokenDir, env: monoLauncherEnv({ ...process.env, MONO_HOST: 'cli' }), encoding: 'utf8' });
   assert.equal(backRes.status, 0, backRes.stderr);
   assert.equal(f.saved().active, 'личный');
   assert.match(backRes.stdout, /показать модели не удалось/i);
@@ -494,8 +494,8 @@ test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses c
     // Workbench still allows the full Claude model name for QA (separate session).
     const wbView = await launchView({ role: 'qa', host: 'claude-code', file, workbench: true });
     assert.equal(wbView.problem, null, `${label}: Workbench allows full Claude name for QA`);
-    const wbShow = ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'show', '--host', 'claude-code', '--config', file],
-      { cwd: f.dir, env: { ...process.env, MONO_HOST: 'workbench', HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
+    const wbShow = ok(spawnSync(MONO_LAUNCHER, ['models', 'show', '--host', 'claude-code', '--config', file],
+      { cwd: f.dir, env: monoLauncherEnv({ ...process.env, MONO_HOST: 'workbench', HOME: path.join(f.dir, 'home') }), encoding: 'utf8' }));
     assert.match(wbShow, new RegExp(`^- Тестировщик \\(модель\\): ${fullModel} в Claude, глубина max,`, 'm'), label);
   }
 
@@ -513,5 +513,297 @@ test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses c
   for (const engine of ['codex', 'antigravity']) {
     const otherFile = qaProduct(`qa-${engine}`, { qa: { engine } });
     assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: otherFile, workbench: false })).problem, null, engine);
+  }
+});
+
+test('MONO-1559: shared model-profiles-cases.json fixture passes via bin/mono models and stays readable by JS library', t => {
+  const { cases } = JSON.parse(fs.readFileSync(path.join(root, 'scripts/test-fixtures/model-profiles-cases.json'), 'utf8'));
+  assert.ok(cases.length >= 20);
+  const baseEnv = monoLauncherEnv(process.env);
+  const prevProfile = process.env.MONO_MODEL_PROFILES_FILE;
+  t.after(() => {
+    if (prevProfile === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
+    else process.env.MONO_MODEL_PROFILES_FILE = prevProfile;
+  });
+
+  for (const c of cases) {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-models-case-')));
+    try {
+      const home = path.join(dir, 'home');
+      const profFile = path.join(home, 'model-profiles.json');
+      fs.mkdirSync(home, { recursive: true });
+      let cfgPath = null;
+      if (c.configMissing) cfgPath = path.join(dir, 'no-such-config.json');
+      else if (c.configRaw !== undefined) {
+        cfgPath = path.join(dir, 'prod', CONFIG_FILE);
+        fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+        fs.writeFileSync(cfgPath, c.configRaw);
+      } else if (c.config !== undefined) {
+        cfgPath = path.join(dir, 'prod', CONFIG_FILE);
+        fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+        fs.writeFileSync(cfgPath, JSON.stringify(c.config));
+      }
+      if (c.initialProfileRaw !== undefined) fs.writeFileSync(profFile, c.initialProfileRaw);
+      else if (c.initialProfile !== undefined) fs.writeFileSync(profFile, JSON.stringify(c.initialProfile));
+
+      for (let i = 0; i < c.steps.length; i++) {
+        const st = c.steps[i];
+        const args = ['models', ...st.args, ...(st.useConfig ? ['--config', cfgPath] : [])];
+        const res = spawnSync(MONO_LAUNCHER, args, {
+          cwd: dir,
+          env: { ...baseEnv, HOME: home, MONO_HOST: st.hostKind ?? c.hostKind ?? 'cli', MONO_MODEL_PROFILES_FILE: profFile },
+          encoding: 'utf8',
+        });
+        assert.equal(res.status, st.status, `${c.name} step ${i}: stderr=${res.stderr}\nstdout=${res.stdout}`);
+        for (const s of st.stdoutContains ?? []) assert.ok(res.stdout.includes(s), `${c.name} step ${i}: stdout missing ${s}\n${res.stdout}`);
+        for (const s of st.stdoutNotContains ?? []) assert.ok(!res.stdout.includes(s), `${c.name} step ${i}: stdout unexpected ${s}\n${res.stdout}`);
+        for (const s of st.stderrContains ?? []) assert.ok(res.stderr.includes(s), `${c.name} step ${i}: stderr missing ${s}\n${res.stderr}`);
+        if (st.fileAbsent) assert.equal(fs.existsSync(profFile), false, `${c.name} step ${i}: file must stay absent`);
+        if (st.savedRaw !== undefined) assert.equal(fs.readFileSync(profFile, 'utf8'), st.savedRaw, `${c.name} step ${i}: raw file changed`);
+        if (st.saved !== undefined) {
+          assert.deepEqual(JSON.parse(fs.readFileSync(profFile, 'utf8')), st.saved, `${c.name} step ${i}: saved JSON`);
+          process.env.MONO_MODEL_PROFILES_FILE = profFile;
+          const jsActive = activeProfile();
+          assert.equal(jsActive.name, st.saved.active, `${c.name} step ${i}: JS activeProfile name mismatch`);
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('MONO-1559 r1: damaged profile types, host/workbench detection without MONO_HOST, --config=, invalid UTF-8 in settings show, and -xy', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-models-r1-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'home');
+  const workerCwd = path.join(home, '.linear', 'local-coding-worker', 'worktrees', 'demo');
+  const outsideCwd = path.join(dir, 'outside');
+  const claudeSessions = path.join(home, '.claude', 'sessions');
+  fs.mkdirSync(workerCwd, { recursive: true });
+  fs.mkdirSync(outsideCwd, { recursive: true });
+  fs.mkdirSync(claudeSessions, { recursive: true });
+  const cfgPath = path.join(outsideCwd, CONFIG_FILE);
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    schemaVersion: 1, projectName: 'R1', linearTeam: 'R1', languages: { linear: 'Russian', repo: 'English' },
+  }));
+
+  const cleanEnv = Object.fromEntries(Object.entries(monoLauncherEnv(process.env)).filter(([k]) =>
+    !k.startsWith('CLAUDE') && !k.startsWith('ANTIGRAVITY_') && !k.startsWith('MONO_HOST') &&
+    k !== 'MONO_WORKBENCH_CLIENT' && k !== 'CODEX_THREAD_ID' && k !== 'TERM_PROGRAM' && k !== 'TMUX' && k !== 'SSH_TTY' && k !== 'ELECTRON_RUN_AS_NODE'));
+  const runModels = (args, cwd, extraEnv = {}) => spawnSync(MONO_LAUNCHER, ['models', ...args], {
+    cwd, env: { ...cleanEnv, HOME: home, ...extraEnv }, encoding: 'utf8',
+  });
+
+  // Item 2: non-string active / previous are refused without rewriting the profile file.
+  const prof = path.join(dir, 'prof.json');
+  for (const raw of [
+    JSON.stringify({ active: 1, profiles: { '1': { roles: {} } } }),
+    JSON.stringify({ active: 'a', previous: {}, profiles: { a: { roles: {} } } }),
+  ]) {
+    fs.writeFileSync(prof, raw);
+    const res = runModels(['set', '--role', 'qa', '--effort', 'high', '--host', 'claude-code'], outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: prof });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /Ничего не записано/);
+    assert.equal(fs.readFileSync(prof, 'utf8'), raw);
+  }
+
+  // Item 4: host and Workbench detection without MONO_HOST or --host.
+  const absentProf = path.join(dir, 'absent.json');
+  // 4a: inside ~/.linear/local-coding-worker with CLAUDE_SESSION_ID and TERM_PROGRAM -> Workbench (Claude Code)
+  const wbWithTerm = runModels(['show'], workerCwd, { CLAUDE_SESSION_ID: 'sess-1', TERM_PROGRAM: 'Apple_Terminal', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(wbWithTerm.status, 0, wbWithTerm.stderr);
+  assert.match(wbWithTerm.stdout, /^Среда: Workbench \(Claude Code\)$/m);
+
+  // 4b: outside Workbench with only CLAUDE_SESSION_ID -> Claude Code (NOT Workbench)
+  const outWithSess = runModels(['show'], outsideCwd, { CLAUDE_SESSION_ID: 'sess-1', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(outWithSess.status, 0, outWithSess.stderr);
+  assert.match(outWithSess.stdout, /^Среда: Claude Code$/m);
+
+  // 4c: only .claude/sessions/*.json matching current folder -> Claude Code (not Codex)
+  fs.writeFileSync(path.join(claudeSessions, '42424.json'), JSON.stringify({ sessionId: 'sess-from-dir', cwd: outsideCwd }));
+  const fromSessionFile = runModels(['show'], outsideCwd, { MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(fromSessionFile.status, 0, fromSessionFile.stderr);
+  assert.match(fromSessionFile.stdout, /^Среда: Workbench \(Claude Code\)$/m);
+  const fromSessionFileCli = runModels(['show'], outsideCwd, { TERM_PROGRAM: 'Apple_Terminal', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(fromSessionFileCli.status, 0, fromSessionFileCli.stderr);
+  assert.match(fromSessionFileCli.stdout, /^Среда: Claude Code$/m);
+
+  // Item 6: explicit empty --config= prints show header and fails (exit 1); set warns and exits 0.
+  const emptyShow = runModels(['show', '--config=', '--host', 'claude-code'], outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(emptyShow.status, 1);
+  assert.match(emptyShow.stdout, /Среда: Claude Code/);
+  assert.match(emptyShow.stderr, /EISDIR/);
+
+  const emptySetProf = path.join(dir, 'empty-set.json');
+  const emptySet = runModels(['set', '--role', 'qa', '--effort', 'low', '--config=', '--host', 'claude-code'], outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: emptySetProf });
+  assert.equal(emptySet.status, 0, emptySet.stderr);
+  assert.match(emptySet.stdout, /показать модели не удалось.*EISDIR/);
+
+  // Item 7: invalid UTF-8 inside a JSON string in profile is skipped by `mono settings show` (not applied).
+  const badUtf8Prof = path.join(dir, 'bad-utf8.json');
+  fs.writeFileSync(badUtf8Prof, Buffer.concat([
+    Buffer.from('{"active":"astra","profiles":{"astra":{"roles":{"qa":{"effort":"low"}}}},"note":"'),
+    Buffer.from([0xff]),
+    Buffer.from('"}'),
+  ]));
+  const ss = spawnSync(MONO_LAUNCHER, ['settings', 'show', '--config', cfgPath], {
+    cwd: outsideCwd, env: { ...cleanEnv, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: badUtf8Prof }, encoding: 'utf8',
+  });
+  assert.equal(ss.status, 0, ss.stderr);
+  assert.match(ss.stdout, /Личный профиль моделей: файл повреждён, это не JSON/);
+  assert.doesNotMatch(ss.stdout, /Личный профиль: «astra»/);
+  assert.match(ss.stdout, /Тестировщик \(модель\): opus, глубина high, следует за паком/);
+
+  // Item 8: -xy names -x.
+  const shortFlag = runModels(['show', '-xy'], outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(shortFlag.status, 1);
+  assert.equal(shortFlag.stderr.trim(), "Unknown option '-x'");
+
+  // Item 1: foreign fields with lone surrogates, 1e500, or unsafe int 9007199254740993 are refused before write.
+  const lossProf = path.join(dir, 'lossless.json');
+  const lossCases = [
+    '{"active":"a","previous":null,"profiles":{"a":{"roles":{"qa":{"effort":"low"}}}},"extra":"\\uD800"}\n',
+    '{"active":"a","previous":null,"profiles":{"a":{"roles":{"qa":{"effort":"low"}}}},"extra":{"\\uD800":"k"}}\n',
+    '{"active":"a","previous":null,"profiles":{"a":{"roles":{"qa":{"effort":"low"}}}},"extra":1e500}\n',
+    '{"active":"a","previous":null,"profiles":{"a":{"roles":{"qa":{"effort":"low"}}}},"extra":9007199254740993}\n',
+  ];
+  for (const raw of lossCases) {
+    fs.writeFileSync(lossProf, raw);
+    for (const cmd of [['set', '--role', 'qa', '--effort', 'high', '--host', 'claude-code'], ['off', '--host', 'claude-code']]) {
+      const res = runModels(cmd, outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: lossProf });
+      assert.equal(res.status, 1, `${cmd.join(' ')} on ${raw}`);
+      assert.match(res.stderr, /нельзя переписать файл без потерь/);
+      assert.match(res.stderr, /Ничего не записано/);
+      assert.equal(fs.readFileSync(lossProf, 'utf8'), raw);
+    }
+  }
+
+  // Item 5: permissions 0660 and 0664 are preserved under both umask 022 and umask 077.
+  for (const mode of [0o660, 0o664]) {
+    for (const umask of ['022', '077']) {
+      const modeProf = path.join(dir, `mode-${mode.toString(8)}-${umask}.json`);
+      fs.writeFileSync(modeProf, JSON.stringify({ active: null, previous: null, profiles: {} }) + '\n');
+      fs.chmodSync(modeProf, mode);
+      assert.equal(fs.statSync(modeProf).mode & 0o777, mode);
+      const res = spawnSync('/bin/sh', ['-c', `umask ${umask} && "$1" models set --role qa --effort low --host claude-code`, '_', MONO_LAUNCHER], {
+        cwd: outsideCwd,
+        env: { ...cleanEnv, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: modeProf },
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(fs.statSync(modeProf).mode & 0o777, mode, `mode ${mode.toString(8)} under umask ${umask}`);
+    }
+  }
+});
+
+test('MONO-1559 r2: CLAUDE_SESSION_ID without MONO_HOST detects Workbench in linked Git worktree of registered checkout only', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-models-r2-wt-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'home');
+  const mainRepo = path.join(dir, 'registered-main');
+  const mainWt = path.join(dir, 'registered-wt');
+  const foreignRepo = path.join(dir, 'foreign-main');
+  const foreignWt = path.join(dir, 'foreign-wt');
+  const plainDir = path.join(dir, 'no-git');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(mainRepo, { recursive: true });
+  fs.mkdirSync(foreignRepo, { recursive: true });
+  fs.mkdirSync(plainDir, { recursive: true });
+
+  const cfgObj = {
+    schemaVersion: 1, projectName: 'R2', linearTeam: 'R2', languages: { linear: 'Russian', repo: 'English' },
+    models: {
+      roles: {
+        'stage-idea': {
+          engine: 'claude',
+          model: 'opus',
+          effort: 'high',
+          provider: { id: 'custom-gw', endpoint: 'https://gw.example.test', credentialEnv: 'MONO_TEST_TOKEN' },
+        },
+      },
+    },
+  };
+  for (const repo of [mainRepo, foreignRepo]) {
+    fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+    fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(cfgObj));
+    execFileSync('git', ['init', '-q', repo]);
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test']);
+    execFileSync('git', ['-C', repo, 'add', CONFIG_FILE]);
+    execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'init']);
+  }
+  execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '-q', '-b', 'wt-reg', mainWt]);
+  execFileSync('git', ['-C', foreignRepo, 'worktree', 'add', '-q', '-b', 'wt-foreign', foreignWt]);
+  const mainWtSub = path.join(mainWt, 'nested');
+  fs.mkdirSync(mainWtSub, { recursive: true });
+  const cfgFile = path.join(mainRepo, CONFIG_FILE);
+
+  const readyFile = path.join(home, '.mono', 'orchestrator', 'mono', 'workbench', 'ready.json');
+  fs.mkdirSync(path.dirname(readyFile), { recursive: true });
+  fs.writeFileSync(readyFile, JSON.stringify({
+    products: [{ binding: { checkouts: [{ dir: mainRepo, common: { dir: path.join(mainRepo, '.git') } }] } }],
+  }));
+
+  const absentProf = path.join(dir, 'absent.json');
+  const cleanEnv = Object.fromEntries(Object.entries(monoLauncherEnv(process.env)).filter(([k]) =>
+    !k.startsWith('CLAUDE') && !k.startsWith('ANTIGRAVITY_') && !k.startsWith('MONO_HOST') &&
+    k !== 'MONO_WORKBENCH_CLIENT' && k !== 'CODEX_THREAD_ID' && k !== 'TERM_PROGRAM' && k !== 'TMUX' && k !== 'SSH_TTY' && k !== 'ELECTRON_RUN_AS_NODE'));
+  const showAt = (cwd, extraEnv = {}) => spawnSync(MONO_LAUNCHER, ['models', 'show', '--config', cfgFile], {
+    cwd,
+    env: { ...cleanEnv, HOME: home, CLAUDE_SESSION_ID: 'sess-r2', MONO_MODEL_PROFILES_FILE: absentProf, ...extraEnv },
+    encoding: 'utf8',
+  });
+
+  // 1. Linked worktree of registered checkout (and subdir inside it): Workbench (Claude Code), non-subscription stage blocked.
+  for (const cwd of [mainWt, mainWtSub]) {
+    const res = showAt(cwd);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /^Среда: Workbench \(Claude Code\)$/m, `expected Workbench in ${cwd}:\n${res.stdout}`);
+    assert.match(res.stdout, /Здесь \(Workbench\) не запустятся:[\s\S]*Этап Idea: .*только по подписке/);
+  }
+
+  // 2. Registered regular checkout: Workbench (Claude Code), stage blocked.
+  const regMain = showAt(mainRepo);
+  assert.equal(regMain.status, 0, regMain.stderr);
+  assert.match(regMain.stdout, /^Среда: Workbench \(Claude Code\)$/m);
+  assert.match(regMain.stdout, /Здесь \(Workbench\) не запустятся:[\s\S]*Этап Idea: .*только по подписке/);
+
+  // 3. Linked worktree of foreign checkout, foreign regular checkout, and folder without git: Claude Code, stage available.
+  for (const cwd of [foreignWt, foreignRepo, plainDir]) {
+    const res = showAt(cwd);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /^Среда: Claude Code$/m, `expected non-Workbench in ${cwd}:\n${res.stdout}`);
+    assert.doesNotMatch(res.stdout, /Здесь \(Workbench\) не запустятся/);
+    assert.match(res.stdout, /Действует на новые запуски:[\s\S]*Этап Idea:/);
+  }
+
+  // 4. Works identically even when git in PATH fails (no dependency on spawning git).
+  const fakeBin = path.join(dir, 'fake-bin');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.writeFileSync(path.join(fakeBin, 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const noGitPath = `${fakeBin}:${cleanEnv.PATH ?? '/usr/bin:/bin'}`;
+  const regNoGit = showAt(mainWt, { PATH: noGitPath });
+  assert.equal(regNoGit.status, 0, regNoGit.stderr);
+  assert.match(regNoGit.stdout, /^Среда: Workbench \(Claude Code\)$/m);
+  const plainNoGit = showAt(plainDir, { PATH: noGitPath });
+  assert.equal(plainNoGit.status, 0, plainNoGit.stderr);
+  assert.match(plainNoGit.stdout, /^Среда: Claude Code$/m);
+
+  // 5. Damaged sibling entries in binding.checkouts (number dir, null, {}, []) are skipped; valid checkout still activates Workbench.
+  for (const badEntry of [{ dir: 12 }, null, {}, []]) {
+    fs.writeFileSync(readyFile, JSON.stringify({
+      products: [{ binding: { checkouts: [{ dir: mainRepo, common: { dir: path.join(mainRepo, '.git') } }, badEntry] } }],
+    }));
+    const atMain = showAt(mainRepo);
+    assert.equal(atMain.status, 0, atMain.stderr);
+    assert.match(atMain.stdout, /^Среда: Workbench \(Claude Code\)$/m, `damaged sibling ${JSON.stringify(badEntry)} in main`);
+    const atWt = showAt(mainWt);
+    assert.equal(atWt.status, 0, atWt.stderr);
+    assert.match(atWt.stdout, /^Среда: Workbench \(Claude Code\)$/m, `damaged sibling ${JSON.stringify(badEntry)} in worktree`);
+    const atPlain = showAt(plainDir);
+    assert.equal(atPlain.status, 0, atPlain.stderr);
+    assert.match(atPlain.stdout, /^Среда: Claude Code$/m, `damaged sibling ${JSON.stringify(badEntry)} in plain`);
   }
 });

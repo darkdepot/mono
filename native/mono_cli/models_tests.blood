@@ -1,0 +1,429 @@
+namespace mono_cli
+
+priv fn run_models_fixture_slice(pack_root: str, base_root: str, cases: std.json.Value, start: u64, end_excl: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError, std.sys.IoError, std.Malformed } {
+    let hi = if end_excl < cases.len() { end_excl } else { cases.len() }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+    for ci in start..hi {
+            let .Some(c) = mono_settings.list_at(cases, ci) else { continue }
+            let cname = mono_kit.json_str(c, "name") ?? ""
+            let case_dir = std.path.join_in(.Posix, base_root, cname)
+            assert case_dir.starts_with("$base_root/")
+            let home_dir = std.path.join_in(.Posix, case_dir, "home")
+            let prof_file = std.path.join_in(.Posix, home_dir, "model-profiles.json")
+            std.sys.Fs.make_dir_all(home_dir)?
+
+            let cfg_path: Option<str> = if mono_settings.path_bool(c, "configMissing") == .Some(true) {
+                .Some(std.path.join_in(.Posix, case_dir, "no-such-config.json"))
+            } else if mono_kit.json_str(c, "configRaw") is .Some(raw) {
+                let p = std.path.join_in(.Posix, case_dir, "prod/.agents/mono.config.json")
+                std.sys.Fs.make_dir_all(std.path.join_in(.Posix, case_dir, "prod/.agents"))?
+                std.sys.write_text(p, raw)?
+                .Some(move p)
+            } else if mono_settings.obj_get(c, "config") is .Some(cfg) {
+                let p = std.path.join_in(.Posix, case_dir, "prod/.agents/mono.config.json")
+                std.sys.Fs.make_dir_all(std.path.join_in(.Posix, case_dir, "prod/.agents"))?
+                std.sys.write_text(p, mono_kit.format_json_pretty(cfg))?
+                .Some(move p)
+            } else { .None }
+
+            if mono_kit.json_str(c, "initialProfileRaw") is .Some(raw) {
+                std.sys.write_text(prof_file, raw)?
+            } else if mono_settings.obj_get(c, "initialProfile") is .Some(init_p) {
+                std.sys.write_text(prof_file, mono_kit.format_json_pretty(init_p))?
+            }
+
+            let default_hk = mono_kit.json_str(c, "hostKind") ?? "cli"
+            let .Some(steps) = mono_settings.obj_get(c, "steps") else { continue }
+            for si in 0u64..steps.len() {
+                let .Some(st) = mono_settings.list_at(steps, si) else { continue }
+                let args: Vec<str> = ["models"]
+                if mono_settings.obj_get(st, "args") is .Some(sa) {
+                    if mono_settings.arr_strs(sa) is .Some(list) { for a in list { args.push(a.clone()) } }
+                }
+                if mono_settings.path_bool(st, "useConfig") == .Some(true) {
+                    if cfg_path is .Some(cp) { args.push("--config"); args.push(cp.clone()) }
+                }
+                std.sys.Env.Test.set("HOME", home_dir)
+                std.sys.Env.Test.set("MONO_PACK_ROOT", pack_root)
+                std.sys.Env.Test.set("MONO_HOST", mono_kit.json_str(st, "hostKind") ?? default_hk)
+                std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", prof_file)
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+
+                let code = dispatch(args)
+                let stdout = std.sys.Stdio.Capture.stdout_text()?
+                let stderr = std.sys.Stdio.Capture.stderr_text()?
+                let want_status = (mono_kit.json_u64(st, "status") ?? 0u64).to_u8()
+                if code != want_status {
+                    fail mono_kit.err("$cname step $si: status=$code want=$want_status\nstdout:\n$stdout\nstderr:\n$stderr")
+                }
+                if mono_settings.obj_get(st, "stdoutContains") is .Some(v) {
+                    for s in mono_settings.arr_strs(v) ?? [] {
+                        if !stdout.contains(s) { fail mono_kit.err("$cname step $si: stdout missing '$s'\ngot:\n$stdout") }
+                    }
+                }
+                if mono_settings.obj_get(st, "stdoutNotContains") is .Some(v) {
+                    for s in mono_settings.arr_strs(v) ?? [] {
+                        if stdout.contains(s) { fail mono_kit.err("$cname step $si: stdout unexpectedly has '$s'\ngot:\n$stdout") }
+                    }
+                }
+                if mono_settings.obj_get(st, "stderrContains") is .Some(v) {
+                    for s in mono_settings.arr_strs(v) ?? [] {
+                        if !stderr.contains(s) { fail mono_kit.err("$cname step $si: stderr missing '$s'\ngot:\n$stderr") }
+                    }
+                }
+                if mono_settings.path_bool(st, "fileAbsent") == .Some(true) {
+                    assert !mono_kit.exists_follow(prof_file)
+                }
+                if mono_kit.json_str(st, "savedRaw") is .Some(raw) {
+                    assert mono_kit.read_text(prof_file)? == raw
+                }
+                if mono_settings.obj_get(st, "saved") is .Some(exp_saved) {
+                    let got_saved = mono_settings.read_json_file(prof_file)?
+                    let got_c = mono_kit.canonical_json(got_saved)?
+                    let exp_c = mono_kit.canonical_json(exp_saved)?
+                    if got_c != exp_c { fail mono_kit.err("$cname step $si: saved JSON mismatch\ngot: $got_c\nexp: $exp_c") }
+                }
+            }
+        }
+    }
+}
+
+test "cli models passes shared data fixture cases 01-11 in isolated temp dirs" {
+    provide { std.sys.Host, mono_posix.MockPosixOps } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let fixture = mono_settings.read_json_file(std.path.join_in(.Posix, pack_root, "scripts/test-fixtures/model-profiles-cases.json"))?
+        let .Some(cases) = mono_settings.obj_get(fixture, "cases") else { fail mono_kit.err("missing cases") }
+        assert cases.is_array() && cases.len() >= 20u64
+        let tmp = std.r#test.TempDir.with_prefix("mono-models-fixture-a-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base_root = std.sys.Fs.resolve(tmp.path())?
+        run_models_fixture_slice(pack_root, base_root, cases, 0u64, 11u64)?
+    }
+}
+
+test "cli models passes shared data fixture cases 12-22 in isolated temp dirs" {
+    provide { std.sys.Host, mono_posix.MockPosixOps } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let fixture = mono_settings.read_json_file(std.path.join_in(.Posix, pack_root, "scripts/test-fixtures/model-profiles-cases.json"))?
+        let .Some(cases) = mono_settings.obj_get(fixture, "cases") else { fail mono_kit.err("missing cases") }
+        assert cases.is_array() && cases.len() >= 20u64
+        let tmp = std.r#test.TempDir.with_prefix("mono-models-fixture-b-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base_root = std.sys.Fs.resolve(tmp.path())?
+        run_models_fixture_slice(pack_root, base_root, cases, 11u64, 100u64)?
+    }
+}
+
+test "cli models help, flags, NFC, lossy UTF-8, empty env fallback, and mode preservation" {
+    assert mono_settings.nfc("личныи\u{0306}") == "личный"
+    assert mono_settings.nfc("e\u{0301}") == "é"
+    assert mono_settings.nfc("a\u{0323}\u{0302}") == mono_settings.nfc("a\u{0302}\u{0323}")
+
+    provide { std.sys.Host, mono_posix.MockPosixOps } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let tmp = std.r#test.TempDir.with_prefix("mono-models-edge-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let home_dir = std.path.join_in(.Posix, root, "home")
+        assert home_dir.starts_with("$root/")
+        std.sys.Fs.make_dir_all(home_dir)?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+
+        std.sys.Env.Test.set("HOME", home_dir)
+        std.sys.Env.Test.set("MONO_PACK_ROOT", pack_root)
+        std.sys.Env.Test.set("MONO_HOST", "cli")
+        // Empty MONO_MODEL_PROFILES_FILE behaves as unset and uses $HOME/.mono/model-profiles.json.
+        std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", "")
+        assert mono_settings.profiles_file()? == std.path.join_in(.Posix, home_dir, ".mono/model-profiles.json")
+
+        assert dispatch(["models", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono models")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Usage: mono models")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "set", "--role", "--model", "opus"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("argument is ambiguous")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "set", "--role=qa", "--effort=low", "--host=claude-code"]) == 0u8
+        let def_file = std.path.join_in(.Posix, home_dir, ".mono/model-profiles.json")
+        assert mono_kit.exists_follow(def_file)
+
+        // Invalid UTF-8 bytes inside a JSON string are rejected (not lossily accepted) by both models and settings show.
+        let bad_utf8 = std.path.join_in(.Posix, root, "bad-utf8.json")
+        assert bad_utf8.starts_with("$root/")
+        let bad_prefix = std.bytes.of_str("{\"active\":\"astra\",\"profiles\":{\"astra\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"note\":\"")
+        let bad_suffix = std.bytes.of_str("\"}")
+        let bad_bytes: Vec<u8> = []
+        for i in 0u64..bad_prefix.len() { bad_bytes.push(bad_prefix[i]) }
+        bad_bytes.push(255u8)
+        for i in 0u64..bad_suffix.len() { bad_bytes.push(bad_suffix[i]) }
+        std.sys.Fs.write(bad_utf8, bad_bytes)?
+        std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", bad_utf8)
+        let active_bad = mono_settings.active_profile(pack_root)?
+        assert active_bad.name.is_none()
+        assert (active_bad.problem ?? "").contains("файл повреждён, это не JSON")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["models", "show", "--host", "claude-code"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("файл повреждён, это не JSON")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "set", "--role", "qa", "--effort", "high", "--host", "claude-code"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Ничего не записано")
+        assert std.sys.Fs.read(bad_utf8)? == bad_bytes
+
+        // Item 2: non-string active / previous are refused before write without mutating the file.
+        for bad_doc in [
+            "{\"active\":1,\"profiles\":{\"1\":{\"roles\":{}}}}",
+            "{\"active\":true,\"profiles\":{\"true\":{\"roles\":{}}}}",
+            "{\"active\":\"a\",\"previous\":{},\"profiles\":{\"a\":{\"roles\":{}}}}",
+            "{\"active\":\"a\",\"previous\":[],\"profiles\":{\"a\":{\"roles\":{}}}}",
+        ] {
+            let p = std.path.join_in(.Posix, root, "bad-type.json")
+            assert p.starts_with("$root/")
+            std.sys.write_text(p, bad_doc)?
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", p)
+            std.sys.Stdio.Capture.clear_stderr()
+            assert dispatch(["models", "set", "--role", "qa", "--effort", "high", "--host", "claude-code"]) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Ничего не записано")
+            assert mono_kit.read_text(p)? == bad_doc
+        }
+
+        // Item 6: explicit empty --config= prints show header and exits 1; set writes with warning and exits 0.
+        let empty_cfg_prof = std.path.join_in(.Posix, root, "empty-cfg.json")
+        assert empty_cfg_prof.starts_with("$root/")
+        std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", empty_cfg_prof)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "show", "--config=", "--host", "claude-code"]) == 1u8
+        let ec_show_out = std.sys.Stdio.Capture.stdout_text()?
+        assert ec_show_out.contains("Личный профиль не включён")
+        assert ec_show_out.contains("Среда: Claude Code")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("EISDIR")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "set", "--role", "qa", "--effort", "low", "--config=", "--host", "claude-code"]) == 0u8
+        let ec_set_out = std.sys.Stdio.Capture.stdout_text()?
+        assert ec_set_out.contains("Включён профиль «личный»")
+        assert ec_set_out.contains("показать модели не удалось")
+        assert ec_set_out.contains("EISDIR")
+
+        // Item 8: short-flag cluster -xy names the first short flag -x (UTF-8 safe).
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "show", "-xy"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Unknown option '-x'\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "show", "-фб"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Unknown option '-ф'\n"
+
+        // Atomic write preserves existing file mode and follows POSIX rename semantics on symlinks.
+        let mode_file = std.path.join_in(.Posix, root, "mode-600.json")
+        assert mode_file.starts_with("$root/")
+        {
+            let mfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(mode_file), std.sys.OpenHow.CreateNew, 384u32)?
+            defer std.sys.Fs.close_quiet(move mfd)
+            std.sys.Fs.write_all(mfd, std.bytes.of_str("{\"active\":null,\"previous\":null,\"profiles\":{}}\n"))?
+        }
+        std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", mode_file)
+        assert dispatch(["models", "set", "--role", "qa", "--effort", "low", "--host", "claude-code"]) == 0u8
+        if mono_kit.stat_follow(mode_file) is .Some(st) { assert (st.mode & 511u16) == 384u16 } else { assert false }
+
+        let target_file = std.path.join_in(.Posix, root, "target.json")
+        let link_file = std.path.join_in(.Posix, root, "link.json")
+        assert target_file.starts_with("$root/") && link_file.starts_with("$root/")
+        std.sys.write_text(target_file, "{\"active\":null,\"previous\":null,\"profiles\":{}}\n")?
+        std.sys.Fs.symlink(target_file, link_file)?
+        std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", link_file)
+        assert dispatch(["models", "set", "--role", "scout", "--effort", "high", "--host", "claude-code"]) == 0u8
+        assert mono_settings.read_json_file(link_file)? != mono_settings.read_json_file(target_file)?
+        }
+    }
+}
+
+test "cli models lossless refusal, CAS retry against concurrent edits, and shared host defaults" {
+    provide { std.sys.Host, mono_posix.MockPosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-models-r1b-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let pack_root = mono_kit.find_repo_root(.None, ".") ?? "."
+        let home_dir = std.path.join_in(.Posix, root, "home")
+        std.sys.Fs.make_dir_all(home_dir)?
+        let defaults = mono_settings.pack_defaults(pack_root)?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home_dir)
+            std.sys.Env.Test.set("MONO_PACK_ROOT", pack_root)
+            std.sys.Env.Test.set("MONO_HOST", "cli")
+
+            // Item 1: lone surrogates (key & value), 1e500, and unsafe integer 9007199254740993 are refused before write.
+            let p = std.path.join_in(.Posix, root, "lossless.json")
+            assert p.starts_with("$root/")
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", p)
+            for bad_raw in [
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":\"\\ud800\"}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":\"\\udc00\"}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":{\"\\ud800\":1}}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":1e500}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":9007199254740993}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":-9007199254740993}\n",
+            ] {
+                std.sys.write_text(p, bad_raw)?
+                std.sys.Stdio.Capture.clear_stderr()
+                assert dispatch(["models", "set", "--role", "qa", "--effort", "high", "--host", "claude-code"]) == 1u8
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert err.contains("нельзя переписать файл без потерь")
+                assert err.contains("Ничего не записано")
+                assert mono_kit.read_text(p)? == bad_raw
+            }
+
+            // Valid surrogate pair, escaped literal, and safe integer 9007199254740991 are preserved.
+            let ok_raw = "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"emoji\":\"\\ud83d\\ude00\",\"lit\":\"\\\\ud800\",\"safe\":9007199254740991}\n"
+            std.sys.write_text(p, ok_raw)?
+            assert dispatch(["models", "set", "--role", "qa", "--effort", "high", "--host", "claude-code"]) == 0u8
+            let saved_ok = mono_settings.read_json_file(p)?
+            assert mono_settings.path_str(saved_ok, "profiles.a.roles.qa.effort") == .Some("high")
+            assert mono_settings.path_str(saved_ok, "lit") == .Some("\\ud800")
+
+            // Item 3a: concurrent external edit between prepare and rename is NOT clobbered (retry merges both edits).
+            let cas_file = std.path.join_in(.Posix, root, "cas.json")
+            assert cas_file.starts_with("$root/")
+            std.sys.write_text(cas_file, "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}}}\n")?
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", cas_file)
+            let injected = false
+            mono_settings.change_profiles_with_hook(
+                "set",
+                mono_settings.ProfileCommandOptions { role: .Some("qa"), effort: .Some("high") },
+                defaults,
+                || {
+                    if !injected {
+                        injected = true
+                        let cur = mono_settings.read_json_file(cas_file)?
+                        let upd = mono_kit.json_set_field(cur, "concurrentEdit", mono_settings.jbool(true))?
+                        mono_settings.write_atomic_json_preserve_mode(cas_file, upd)?
+                    }
+                },
+            )?
+            assert injected
+            let after_cas = mono_settings.read_json_file(cas_file)?
+            assert mono_settings.path_bool(after_cas, "concurrentEdit") == .Some(true)
+            assert mono_settings.path_str(after_cas, "profiles.a.roles.qa.effort") == .Some("high")
+
+            // Item 3b: missing file created externally before rename is merged rather than overwritten.
+            let cas_new = std.path.join_in(.Posix, root, "cas-new.json")
+            assert cas_new.starts_with("$root/")
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", cas_new)
+            let created_ext = false
+            mono_settings.change_profiles_with_hook(
+                "set",
+                mono_settings.ProfileCommandOptions { role: .Some("qa"), effort: .Some("low") },
+                defaults,
+                || {
+                    if !created_ext {
+                        created_ext = true
+                        std.sys.write_text(cas_new, "{\"active\":null,\"previous\":null,\"profiles\":{\"ext\":{\"roles\":{\"scout\":{\"effort\":\"high\"}}}}}\n") catch {
+                            e => fail mono_kit.io_err(e),
+                        }
+                    }
+                },
+            )?
+            assert created_ext
+            let after_new = mono_settings.read_json_file(cas_new)?
+            assert mono_settings.path_str(after_new, "profiles.ext.roles.scout.effort") == .Some("high")
+            assert mono_settings.path_str(after_new, "profiles.личный.roles.qa.effort") == .Some("low")
+
+            // Item 3c: persistent concurrent edits refuse cleanly without clobbering the latest external write.
+            let cas_race = std.path.join_in(.Posix, root, "cas-race.json")
+            assert cas_race.starts_with("$root/")
+            std.sys.write_text(cas_race, "{\"active\":null,\"previous\":null,\"profiles\":{}}\n")?
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", cas_race)
+            let seq: u64 = 0u64
+            match (try mono_settings.change_profiles_with_hook(
+                "set",
+                mono_settings.ProfileCommandOptions { role: .Some("qa"), effort: .Some("low") },
+                defaults,
+                || {
+                    seq = seq + 1u64
+                    std.sys.write_text(cas_race, "{\"active\":null,\"previous\":null,\"profiles\":{},\"winner\":$seq}\n") catch {
+                        e => fail mono_kit.io_err(e),
+                    }
+                },
+            )) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.code == 1u8
+                    assert e.message.contains("изменился во время записи")
+                    assert e.message.contains("Ничего не записано")
+                },
+            }
+            assert mono_kit.read_text(cas_race)?.contains("\"winner\":$seq")
+
+            // Item 4: unified host detection uses caller default ("claude-code" for settings check, "codex" for models).
+            assert mono_settings.pick_chat_host([], false, "claude-code") == "claude-code"
+            assert mono_settings.pick_chat_host([], false, "codex") == "codex"
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        assert mono_settings.detect_chat_host("claude-code") == "claude-code"
+        assert mono_settings.detect_host_and_workbench(.None, "codex") == ("codex", false)
+    }
+}
+
+test "cli models workbench workspace detects linked git worktree of registered checkout only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-models-wt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let wdir = "$root/worker"
+
+        // Registered checkout + linked worktree (plus subdirectory)
+        let main_repo = "$root/main"
+        let main_git = "$main_repo/.git"
+        let main_wt = "$root/main-wt"
+        let main_wt_sub = "$main_wt/sub"
+        let main_admin = "$main_git/worktrees/main-wt"
+        std.sys.Fs.make_dir_all(main_admin)?
+        std.sys.Fs.make_dir_all(main_wt_sub)?
+        std.sys.write_text("$main_wt/.git", "gitdir: $main_admin\n")?
+        std.sys.write_text("$main_admin/commondir", "../..\n")?
+        std.sys.write_text("$main_admin/gitdir", "$main_wt/.git\n")?
+
+        // Foreign checkout + linked worktree
+        let foreign_repo = "$root/foreign"
+        let foreign_git = "$foreign_repo/.git"
+        let foreign_wt = "$root/foreign-wt"
+        let foreign_admin = "$foreign_git/worktrees/foreign-wt"
+        std.sys.Fs.make_dir_all(foreign_admin)?
+        std.sys.Fs.make_dir_all(foreign_wt)?
+        std.sys.write_text("$foreign_wt/.git", "gitdir: $foreign_admin\n")?
+        std.sys.write_text("$foreign_admin/commondir", "../..\n")?
+        std.sys.write_text("$foreign_admin/gitdir", "$foreign_wt/.git\n")?
+
+        // Plain directory without git
+        let plain_dir = "$root/plain"
+        std.sys.Fs.make_dir_all(plain_dir)?
+
+        let ready = mono_kit.parse_json("{\"products\":[{\"binding\":{\"checkouts\":[{\"dir\":${std.json.encode(main_repo)},\"common\":{\"dir\":${std.json.encode(main_git)}}}]}}]}")?
+        assert mono_settings.is_workbench_workspace(main_wt, wdir, .Some(ready.clone()))
+        assert mono_settings.is_workbench_workspace(main_wt_sub, wdir, .Some(ready.clone()))
+        assert mono_settings.is_workbench_workspace(main_repo, wdir, .Some(ready.clone()))
+        assert !mono_settings.is_workbench_workspace(foreign_wt, wdir, .Some(ready.clone()))
+        assert !mono_settings.is_workbench_workspace(foreign_repo, wdir, .Some(ready.clone()))
+        assert !mono_settings.is_workbench_workspace(plain_dir, wdir, .Some(ready.clone()))
+
+        // Damaged sibling checkout entries (number dir, null, empty object, list) are skipped while valid entries still work.
+        let ready_mixed = mono_kit.parse_json("{\"products\":[{\"binding\":{\"checkouts\":[{\"dir\":${std.json.encode(main_repo)},\"common\":{\"dir\":${std.json.encode(main_git)}}},{\"dir\":12},null,{},[]]}}]}")?
+        assert mono_settings.is_workbench_workspace(main_repo, wdir, .Some(ready_mixed.clone()))
+        assert mono_settings.is_workbench_workspace(main_wt, wdir, .Some(ready_mixed.clone()))
+        assert !mono_settings.is_workbench_workspace(plain_dir, wdir, .Some(ready_mixed))
+
+        // Linked worktree whose .git file was deleted still matches via reverse worktrees/*/gitdir link
+        mono_kit.remove_file_if_exists("$main_wt/.git")?
+        assert mono_settings.is_workbench_workspace(main_wt, wdir, .Some(ready.clone()))
+        assert !mono_settings.is_workbench_workspace(plain_dir, wdir, .Some(ready))
+    }
+}

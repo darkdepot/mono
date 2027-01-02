@@ -463,58 +463,6 @@ pub fn settings_greptile(repo_raw: str, mode: str, audience: Option<str>, securi
     settings_greptile_with_hook(repo_raw, mode, audience, security_review, pack_root, || {}, || {})?
 }
 
-priv fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } { match std.sys.Env.var(key) { .Some(v) => if v.is_empty() { .None } else { .Some(v) }, .None => .None } }
-
-priv fn proc_client(comm: str) -> Option<str> {
-    let base = std.text.ascii_lower_str((try std.path.file_name_in(.Posix, comm.trim())).ok() ?? comm.trim())
-    let stem = if base.ends_with(".mjs") { base[0u64..(base.len() - 4u64)].clone() } else if base.ends_with(".js") { base[0u64..(base.len() - 3u64)].clone() } else { base }
-    match stem { "claude" => .Some("claude"), "codex" => .Some("codex"), "agy" | "antigravity" => .Some("antigravity"), _ => .None }
-}
-
-pub fn pick_chat_host(rows: [str], truncated: bool) -> str needs { std.sys.Env } {
-    if env_nonempty("MONO_WORKBENCH_CLIENT") is .Some(e) { if e == "claude" { return "claude-code" } else if e == "antigravity" { return "antigravity" } }
-    let has_codex = env_nonempty("CODEX_THREAD_ID").is_some()
-    let has_agy = env_nonempty("ANTIGRAVITY_AGENT").is_some() || env_nonempty("ANTIGRAVITY_CONVERSATION_ID").is_some()
-    if !has_codex && !has_agy { return "claude-code" }
-    let limit = for i in 0u64..rows.len() {
-        let base = (try std.path.file_name_in(.Posix, rows[i])).ok() ?? rows[i].clone()
-        if base == "linear-local-coding-worker" || base == "Linear Coding Worker" || rows[i].contains("/Linear Coding Worker.app") { break i }
-    } else { rows.len() }
-    let owner: Option<str> = .None
-    for i in 0u64..limit { if proc_client(rows[i]) is .Some(c) { owner = .Some(c) } }
-    let hidden = limit == rows.len() && truncated && (env_nonempty("CLAUDECODE").is_some() || env_nonempty("ANTIGRAVITY_AGENT").is_some())
-    if owner == .Some("claude") { "claude-code" }
-    else if has_agy && owner == .Some("antigravity") { "antigravity" }
-    else if has_codex && !hidden { "codex" }
-    else if has_agy && env_nonempty("CLAUDE_SESSION_ID").is_none() { "antigravity" }
-    else { "claude-code" }
-}
-
-pub fn detect_chat_host() -> str needs { std.sys.Env, std.sys.Process } {
-    if env_nonempty("MONO_WORKBENCH_CLIENT") is .Some(e) { if e == "claude" { return "claude-code" } else if e == "antigravity" { return "antigravity" } }
-    let has_codex = env_nonempty("CODEX_THREAD_ID").is_some()
-    let has_agy = env_nonempty("ANTIGRAVITY_AGENT").is_some() || env_nonempty("ANTIGRAVITY_CONVERSATION_ID").is_some()
-    if !has_codex && !has_agy { return "claude-code" }
-    let self_pid = std.sys.Process.pid()
-    let cur: u64 = match (try mono_kit.run_cmd("/bin/ps", ["-p", "$self_pid", "-o", "ppid="], mono_kit.RunOptions { timeout_ms: 5_000u64 })) {
-        .Ok(o) => if o.exit_code == .Some(0u8) { (try std.text.parse_u64(o.stdout.trim())).ok() ?? 0u64 } else { 0u64 },
-        .Err(_) => 0u64,
-    }
-    let rows: Vec<str> = []
-    for _ in 0u64..32u64 {
-        if cur <= 1u64 { break }
-        let Ok(o) = (try mono_kit.run_cmd("/bin/ps", ["-p", "$cur", "-o", "ppid=,comm="], mono_kit.RunOptions { timeout_ms: 5_000u64 })) else { break }
-        if o.exit_code != .Some(0u8) { break }
-        let trimmed = o.stdout.trim()
-        let sp = trimmed.find(" ") catch { NotFound {} => break }
-        let parent = (try std.text.parse_u64(trimmed[0u64..sp])).ok() ?? 0u64
-        if parent == cur { break }
-        rows.push(trimmed[(sp + 1u64)..trimmed.len()].trim().clone())
-        cur = parent
-    }
-    pick_chat_host(rows.view_of(), cur > 1u64)
-}
-
 pub fn shell_word(value: str) -> str {
     let re = mono_kit.compile_re("^[A-Za-z0-9_./:=,@+-]+$") catch { mono_kit.CmdError { .. } => return "'$value'" }
     if regex.is_match(re, value) { value.clone() } else { "'${value.replace("'", "'\\''")}'" }
@@ -580,7 +528,7 @@ pub fn settings_check(repo_raw: str, pack_root: str, host_opt: Option<str>, role
     let del: Vec<str> = []
     let seen_d = Set.new<str>()
     for w in workers { if seen_d.insert(w.name.clone()) { del.push(w.name.clone()) } }
-    let models = startup_models(config, host_opt ?? detect_chat_host(), roles_opt, pack_root, defaults, workers, av)
+    let models = startup_models(config, host_opt ?? detect_chat_host("claude-code"), roles_opt, pack_root, defaults, workers, av)
     for e in models.errors { errors.push(e.clone()) }
     let warnings = models.warnings
     if duplicate_config_warning(repo) is .Some(w) { warnings.push(move w) }

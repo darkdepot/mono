@@ -23,6 +23,7 @@ import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
 import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
 import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { CONFIG_FILE, packDefaults } from './settings.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 
 const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
@@ -738,7 +739,8 @@ test('MONO-1227: a Codex lead in Workbench gets the same stage, helper and secon
   const profiles = write(path.join(f.env.HOME, 'model-profiles.json'), {});
   fs.rmSync(profiles);
   const show = (env, marker, ...args) => {
-    const out = call({ ...env, CLAUDECODE: marker, MONO_MODEL_PROFILES_FILE: profiles }, path.join(pack, 'scripts/model-profiles.mjs'), ...args, '--config', f.file);
+    const out = spawnSync(MONO_LAUNCHER, ['models', ...args, '--config', f.file],
+      { cwd: f.cwd, env: monoLauncherEnv({ ...env, CLAUDECODE: marker, MONO_MODEL_PROFILES_FILE: profiles }), encoding: 'utf8' });
     assert.equal(out.status, 0, out.stderr);
     return out.stdout;
   };
@@ -803,7 +805,8 @@ test('MONO-1228: an Antigravity lead, in Workbench and outside it, gets the mode
       assert.equal(route(role).model, defaults[role][family].model, role);
     // Settings recognize the chat by itself, whatever CLAUDECODE it inherited.
     Object.assign(f.env, { CLAUDECODE: '1', MONO_MODEL_PROFILES_FILE: path.join(f.home, 'model-profiles.json') });
-    const shown = script('model-profiles.mjs', 'set', '--role', 'scout', '--effort', 'high', '--config', f.file);
+    const shown = spawnSync(MONO_LAUNCHER, ['models', 'set', '--role', 'scout', '--effort', 'high', '--config', f.file],
+      { cwd: f.cwd, env: monoLauncherEnv(f.env), encoding: 'utf8' });
     assert.equal(shown.status, 0, shown.stderr);
     assert.match(shown.stdout, new RegExp(`: ${defaults.scout.antigravity.model}, глубина high`));
     const host = f.run(['--input-type=module', '-e', `import { chatHost } from ${JSON.stringify(pathToFileURL(path.join(f.agyPack, 'scripts/workbench-host.mjs')).href)}; console.log(chatHost());`]);
