@@ -69,6 +69,8 @@ curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -
 | `node scripts/settings-show.mjs --repo <путь>` (CLI убран) | `bin/mono settings show --repo <путь>` |
 | `node scripts/settings.mjs role ...` (ветка `role` убрана; `choose` остаётся) | `bin/mono settings role ...` |
 | `node scripts/ship-pr.mjs body\|ready\|decide\|mention ...` (удалён) | `bin/mono ship body\|ready\|decide\|mention ...` |
+| `node scripts/orchestrator/qa.mjs polish-remarks\|close-polish ...` | `bin/mono qa polish-remarks\|close-polish ...` |
+| Выбор, разбор записей и отчёт проверок скиллов (`skills-*.mjs`) | `bin/mono skills catalog\|select\|trace\|probe\|report ...` (сам живой прогон скиллов пока прежний) |
 | `node scripts/validate-workflow.mjs` (удалён) | `bin/mono validate-workflow` |
 | `node scripts/validate-plugin.mjs` (удалён) | `bin/mono validate-plugin` |
 | `node scripts/read-budget.mjs` (удалён) | `bin/mono read-budget` |
@@ -84,7 +86,7 @@ curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -
 
 ### Что пока требует Node.js
 
-Установка, обновление, откат и все команды из таблицы выше работают без Node.js. Node.js 22.13+ пока по-прежнему нужен для остальных частей пакета: выкладки (`deploy.mjs`), проверки (`qa.mjs`), временной папки сессии (`session-temp.mjs`), выбора и проверки настроек (`settings-check.mjs`, `settings.mjs choose`), запуска и маршрутизации ролей (`agent-launch.mjs`, `workbench.mjs`) и переходной прокладки `pack-update.mjs`.
+Установка, обновление, откат и все команды из таблицы выше работают без Node.js. Node.js 22.13+ пока по-прежнему нужен для остальных частей пакета: выкладки (`deploy.mjs`), остальных команд проверки (`qa.mjs`), живого прогона проверок скиллов (`skills-suite.mjs`), временной папки сессии (`session-temp.mjs`), выбора и проверки настроек (`settings-check.mjs`, `settings.mjs choose`), запуска и маршрутизации ролей (`agent-launch.mjs`, `workbench.mjs`) и переходной прокладки `pack-update.mjs`.
 
 ## Обновление до 0.115.0
 
