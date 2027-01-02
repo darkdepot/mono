@@ -90,3 +90,26 @@ pub fn re_replace_with(m: regex.Matcher, text: str, repl: (regex.Captures, str) 
 pub fn re_replace_all(m: regex.Matcher, text: str, repl: str) -> str {
     re_replace_with(m, text, |_, _| repl.clone())
 }
+
+// Matches the ECMAScript String.prototype.trim() WhiteSpace + LineTerminator set.
+pub fn is_js_whitespace(ch: std.text.Char) -> bool {
+    let cp: u32 = ch
+    (cp >= 0x0009u32 && cp <= 0x000Du32)
+        || cp == 0x0020u32
+        || cp == 0x00A0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+        || cp == 0xFEFFu32
+}
+
+pub fn is_js_blank(text: str) -> bool {
+    for ch in text.chars() {
+        if !is_js_whitespace(ch) { return false }
+    }
+    true
+}

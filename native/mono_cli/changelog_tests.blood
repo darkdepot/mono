@@ -1,0 +1,395 @@
+namespace mono_cli
+
+priv const GOLDEN_INITIAL: str = "# Changelog\n\n## [Unreleased]\n\nExisting text stays here.\n\n## [0.1.0]\n\nOlder release.\n"
+priv const GOLDEN_EXPECTED: str = "# Changelog\n\n## [Unreleased]\n\n<!-- fragment: MONO-9 sha256:307fbced4bd3d5ec165c055b81f91348289910df40ac7c4839c87d9d7cd4d1d6 -->\n- Ninth change.\n\n<!-- fragment: MONO-10 sha256:8566378468f8805776586b5d47e9d6710ff15e8f1145fb25fcfe1ab9dddd26af -->\n- Tenth change.\n\n<!-- fragment: ZZ-1 sha256:ad330eacda55a4421932b424981ee89c02d381f7052af40eb9198c1d930ffd51 -->\n- Last prefix.\n\nExisting text stays here.\n\n## [0.1.0]\n\nOlder release.\n"
+priv const HEADING_FRAG_BODY: str = "- Ninth change.\n\n## [Unreleased]\n\nA heading in a task record.\n"
+priv const HEADING_EXPECTED: str = "# Changelog\n\n## [Unreleased]\n\n<!-- fragment: MONO-9 sha256:d7bdbe08a0c80b259cc160f8d4b0b1a4e79d22dd675a3fc6ab46143c2dd617d9 -->\n- Ninth change.\n\n## [Unreleased]\n\nA heading in a task record.\n\n<!-- fragment: MONO-10 sha256:8566378468f8805776586b5d47e9d6710ff15e8f1145fb25fcfe1ab9dddd26af -->\n- Tenth change.\n\n<!-- fragment: ZZ-1 sha256:ad330eacda55a4421932b424981ee89c02d381f7052af40eb9198c1d930ffd51 -->\n- Last prefix.\n\nExisting text stays here.\n\n## [0.1.0]\n\nOlder release.\n"
+priv const STANDARD_CONFIG: str = "{\"landing\":{\"changelog\":{\"fragmentDir\":\"changelog.d\",\"target\":\"CHANGELOG.md\",\"heading\":\"## [Unreleased]\"}}}"
+
+priv fn assert_under_temp(root: str, target: str) {
+    assert root.starts_with("/")
+    assert target.starts_with("/")
+    assert target.starts_with("$root/") || target == root
+}
+
+priv fn seed_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let frag_dir = "$root/changelog.d"
+    assert_under_temp(root, frag_dir)
+    std.sys.Fs.make_dir_all(frag_dir)?
+    std.sys.write_text("$root/config.json", STANDARD_CONFIG)?
+    std.sys.write_text("$root/CHANGELOG.md", GOLDEN_INITIAL)?
+    std.sys.write_text("$frag_dir/ZZ-1.md", "- Last prefix.\n")?
+    std.sys.write_text("$frag_dir/MONO-10.md", "- Tenth change.\n")?
+    std.sys.write_text("$frag_dir/MONO-9.md", "- Ninth change.\n")?
+}
+
+priv fn run_ch(root: str, extra: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let args: Vec<str> = ["changelog", "--worktree", root.clone(), "--config", "$root/config.json"]
+        for a in extra { args.push(a.clone()) }
+        let code = dispatch(args)
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+priv fn mk_marker(key: str, ch: str) -> str {
+    let hex = std.text.Builder.new()
+    for _ in 0u64..64u64 { hex.push_str(ch) }
+    "<!-- fragment: $key sha256:${hex.finish()} -->"
+}
+
+test "changelog golden: prefix and numeric order, preserve existing text, repeat, and --check" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ch-golden-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        seed_fixture(root)?
+
+        let (c0, out0, err0) = run_ch(root, ["--check"])?
+        assert c0 == 0u8 && err0.is_empty()
+        assert out0 == GOLDEN_EXPECTED
+        assert std.sys.Fs.read_text("$root/CHANGELOG.md")? == GOLDEN_INITIAL
+        assert std.sys.Fs.list("$root/changelog.d")?.len() == 3u64
+
+        let (c1, out1, err1) = run_ch(root, [])?
+        assert c1 == 0u8 && err1.is_empty()
+        assert out1 == "changelog: assembled 3; removed 3\n"
+        assert std.sys.Fs.read_text("$root/CHANGELOG.md")? == GOLDEN_EXPECTED
+        assert std.sys.Fs.list("$root/changelog.d")?.is_empty()
+
+        let (c2, out2, err2) = run_ch(root, [])?
+        assert c2 == 0u8 && err2.is_empty()
+        assert out2 == "changelog: assembled 0; removed 0\n"
+        assert std.sys.Fs.read_text("$root/CHANGELOG.md")? == GOLDEN_EXPECTED
+    }
+}
+
+test "changelog --issues: CRLF first appearance, empty vs missing section, unconfigured, multiline" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ch-issues-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        seed_fixture(root)?
+
+        let body = std.text.join([
+            "## [Unreleased]", mk_marker("MONO-1", "a"),
+            "## [0.66.0] - 2026-12-06", mk_marker("MONO-10", "a"), mk_marker("MONO-3", "a"),
+            mk_marker("MONO-10", "a"), mk_marker("OPS2-7", "a"),
+            "## Other notes", mk_marker("MONO-99", "a"),
+            "## [0.65.0]", mk_marker("MONO-2", "a"),
+        ], "\r\n")
+        std.sys.write_text("$root/CHANGELOG.md", body)?
+        let (c1, out1, err1) = run_ch(root, ["--issues", "0.66.0"])?
+        assert c1 == 0u8 && err1.is_empty()
+        assert out1 == "{\"version\":\"0.66.0\",\"issues\":[\"MONO-10\",\"MONO-3\",\"OPS2-7\"]}\n"
+        assert std.sys.Fs.list("$root/changelog.d")?.len() == 3u64
+
+        std.sys.write_text("$root/CHANGELOG.md", "## [0.66.0] - 2026-12-06\n\n## [0.65.0]\nNotes without fragments")?
+        let (c2, out2, _) = run_ch(root, ["--issues", "0.65.0"])?
+        assert c2 == 0u8 && out2 == "{\"version\":\"0.65.0\",\"issues\":[]}\n"
+
+        let (c3, out3, err3) = run_ch(root, ["--issues", "0.6.0"])?
+        assert c3 == 1u8 && out3.is_empty() && err3 == "changelog: missing changelog section: 0.6.0\n"
+
+        let (c4, _, err4) = run_ch(root, ["--issues", "0.66.0\n0.65.0"])?
+        assert c4 == 1u8 && err4 == "changelog: version must be a single line\n"
+
+        std.sys.write_text("$root/config.json", "{\"landing\":{}}")?
+        let (c5, out5, err5) = run_ch(root, ["--issues", "0.66.0"])?
+        assert c5 == 1u8 && out5.is_empty() && err5 == "changelog: landing.changelog is not configured\n"
+    }
+}
+
+test "changelog refusals leave files intact: empty, heading, mismatch, symlink, key, UTF-8, alias, outside" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        for scenario in ["empty", "missing-heading", "mismatch", "symlink", "bad-key", "bad-utf8", "alias", "outside"] {
+            let dir = std.r#test.TempDir.with_prefix("mono-ch-ref-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let base = std.sys.Fs.resolve(dir.path())?
+            let root = "$base/wt"
+            seed_fixture(root)?
+            let expected_err = match scenario {
+                "empty" => { std.sys.write_text("$root/changelog.d/MONO-9.md", " \n\t")?; "empty fragment: MONO-9" },
+                "missing-heading" => { std.sys.write_text("$root/CHANGELOG.md", GOLDEN_INITIAL.replace("## [Unreleased]", "## Other"))?; "missing heading" },
+                "mismatch" => {
+                    std.sys.write_text("$root/CHANGELOG.md", GOLDEN_EXPECTED)?
+                    std.sys.write_text("$root/changelog.d/MONO-9.md", "- Ninth change.\n- Changed.\n")?
+                    "fragment digest mismatch: MONO-9"
+                },
+                "symlink" => { std.sys.Fs.symlink("missing-file", "$root/changelog.d/MONO-11.md")?; "not a regular file" },
+                "bad-key" => { std.sys.write_text("$root/changelog.d/bad_key.md", "- Bad.\n")?; "invalid fragment key: bad_key.md" },
+                "bad-utf8" => { std.sys.Fs.write("$root/changelog.d/MONO-12.md", [45u8, 32u8, 255u8, 254u8, 10u8])?; "utf-8" },
+                "alias" => {
+                    std.sys.Fs.symlink("changelog.d", "$root/alias")?
+                    std.sys.write_text("$root/changelog.d/MONO-9.md", GOLDEN_INITIAL)?
+                    std.sys.write_text("$root/config.json", "{\"landing\":{\"changelog\":{\"fragmentDir\":\"changelog.d\",\"target\":\"alias/MONO-9.md\",\"heading\":\"## [Unreleased]\"}}}")?
+                    "target must be outside fragmentDir"
+                },
+                _ => {
+                    std.sys.write_text("$base/outside.md", GOLDEN_INITIAL)?
+                    std.sys.Fs.symlink("$base/outside.md", "$root/escape.md")?
+                    std.sys.write_text("$root/config.json", "{\"landing\":{\"changelog\":{\"fragmentDir\":\"changelog.d\",\"target\":\"escape.md\",\"heading\":\"## [Unreleased]\"}}}")?
+                    "path outside worktree: escape.md"
+                },
+            }
+            let before_target = std.sys.Fs.read_text("$root/CHANGELOG.md")?
+            let before_count = std.sys.Fs.list("$root/changelog.d")?.len()
+            let (code, out, err) = run_ch(root, [])?
+            assert code == 1u8 && out.is_empty()
+            assert err.starts_with("changelog: ") && err.contains(expected_err)
+            assert std.sys.Fs.read_text("$root/CHANGELOG.md")? == before_target
+            assert std.sys.Fs.list("$root/changelog.d")?.len() == before_count
+        }
+    }
+}
+
+test "changelog interruption after atomic replacement and replacement failure leave no duplicates or tmp files" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        // 1. Interruption between atomic replacement and fragment deletion (including heading inside fragment)
+        let dir = std.r#test.TempDir.with_prefix("mono-ch-int-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        seed_fixture(root)?
+        std.sys.write_text("$root/changelog.d/MONO-9.md", HEADING_FRAG_BODY)?
+        let frag_dir = "$root/changelog.d"
+        assert_under_temp(root, frag_dir)
+        mono_posix.PosixOps.chmod(frag_dir, 365u32)? // 0555: readable, cannot unlink
+        defer { let _ = (try mono_posix.PosixOps.chmod(frag_dir, 493u32)).is_ok() }
+
+        let (c1, _, err1) = run_ch(root, [])?
+        assert c1 == 1u8 && err1.starts_with("changelog: ")
+        assert std.sys.Fs.read_text("$root/CHANGELOG.md")? == HEADING_EXPECTED
+        assert std.sys.Fs.list(frag_dir)?.len() == 3u64
+
+        mono_posix.PosixOps.chmod(frag_dir, 493u32)? // 0755: restore writable dir
+        let (c2, out2, err2) = run_ch(root, [])?
+        assert c2 == 0u8 && err2.is_empty()
+        assert out2 == "changelog: assembled 0; removed 3\n"
+        assert std.sys.Fs.read_text("$root/CHANGELOG.md")? == HEADING_EXPECTED
+        assert std.sys.Fs.list(frag_dir)?.is_empty()
+
+        // 2. Replacement failure leaves target and fragments intact with no stray temp files
+        let dir2 = std.r#test.TempDir.with_prefix("mono-ch-ro-")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+        let root2 = std.sys.Fs.resolve(dir2.path())?
+        seed_fixture(root2)?
+        let ro_sub = "$root2/out"
+        assert_under_temp(root2, ro_sub)
+        std.sys.Fs.make_dir_all(ro_sub)?
+        std.sys.write_text("$ro_sub/CHANGELOG.md", GOLDEN_INITIAL)?
+        std.sys.write_text("$root2/config.json", "{\"landing\":{\"changelog\":{\"fragmentDir\":\"changelog.d\",\"target\":\"out/CHANGELOG.md\",\"heading\":\"## [Unreleased]\"}}}")?
+        mono_posix.PosixOps.chmod(ro_sub, 365u32)? // 0555: cannot create staging temp beside target
+        defer { let _ = (try mono_posix.PosixOps.chmod(ro_sub, 493u32)).is_ok() }
+
+        let (c3, _, err3) = run_ch(root2, [])?
+        assert c3 == 1u8 && err3.starts_with("changelog: ")
+        assert std.sys.Fs.read_text("$ro_sub/CHANGELOG.md")? == GOLDEN_INITIAL
+        assert std.sys.Fs.list("$root2/changelog.d")?.len() == 3u64
+        assert std.sys.Fs.list(ro_sub)?.len() == 1u64
+    }
+}
+
+test "changelog preserves permissions, handles >64-bit numbers, CRLF/BOM, EOF heading, prose, and absent policy" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ch-edge-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        seed_fixture(root)?
+
+        // Permissions 0666 survive umask (both 022 and 002 mask bits out of 0666)
+        let target = "$root/CHANGELOG.md"
+        assert_under_temp(root, target)
+        mono_posix.PosixOps.chmod(target, 438u32)? // 0666
+        let (c0, _, _) = run_ch(root, [])?
+        assert c0 == 0u8
+        assert (std.sys.Fs.stat(target)?.mode & 4095u16) == 438u16
+
+        // >64-bit numbers, leading zero tie-break, CRLF + BOM preserved, missing trailing newline in fragment
+        std.sys.write_text(target, "\u{FEFF}# Changelog\r\n\r\n## [Unreleased]\r\n\r\nMONO-1 prose.\r\n")?
+        std.sys.write_text("$root/changelog.d/MONO-100000000000000000000000000000.md", "- Huge B.")?
+        std.sys.write_text("$root/changelog.d/MONO-99999999999999999999999999999.md", "- Huge A.\n")?
+        std.sys.write_text("$root/changelog.d/MONO-1.md", "- Plain one.\n")?
+        std.sys.write_text("$root/changelog.d/MONO-01.md", "- Zero one.\n")?
+        let (c1, _, err1) = run_ch(root, [])?
+        assert c1 == 0u8 && err1.is_empty()
+        let out = std.sys.Fs.read_text(target)?
+        assert out.starts_with("\u{FEFF}# Changelog\r\n\r\n## [Unreleased]\r\n\r\n<!-- fragment: MONO-01 ")
+        let i01 = out.find("MONO-01")?
+        let i1 = out.find("MONO-1 ")?
+        let ia = out.find("MONO-99999999999999999999999999999")?
+        let ib = out.find("MONO-100000000000000000000000000000")?
+        assert i01 < i1 && i1 < ia && ia < ib
+        assert out.contains("- Huge B.\r\n\r\nMONO-1 prose.\r\n")
+
+        // Heading at EOF without trailing newline
+        std.sys.write_text(target, "# Changelog\n\n## [Unreleased]")?
+        std.sys.write_text("$root/changelog.d/MONO-5.md", "- EOF heading.\n")?
+        let (c2, _, _) = run_ch(root, [])?
+        assert c2 == 0u8
+        assert std.sys.Fs.read_text(target)?.starts_with("# Changelog\n\n## [Unreleased]\n\n<!-- fragment: MONO-5 ")
+
+        // Absent policy is a no-op
+        std.sys.write_text("$root/config.json", "{}")?
+        std.sys.write_text("$root/changelog.d/MONO-6.md", "- Ignored.\n")?
+        let (c3, out3, err3) = run_ch(root, [])?
+        assert c3 == 0u8 && err3.is_empty() && out3 == "changelog: not configured\n"
+        assert std.sys.Fs.list("$root/changelog.d")?.len() == 1u64
+    }
+}
+
+test "changelog scopes markers to Unreleased until dated release and keeps plain-language summary" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ch-scope-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        seed_fixture(root)?
+        for e in std.sys.Fs.list("$root/changelog.d")? { std.sys.Fs.remove("$root/changelog.d/${e.name}")? }
+
+        let text = std.text.join([
+            "# Changelog", "", "## [Unreleased]", "",
+            "- Короткий итог в черновике выпуска.", "",
+            mk_marker("MONO-10", "b"), "- Запись MONO-10.", "",
+            "## [1.2.3]", "",
+            mk_marker("MONO-11", "c"), "- Всё ещё внутри Unreleased.", "",
+            "## [0.80.0] - 2026-12-23", "",
+            mk_marker("MONO-1118", "a"), "- Выпущенная запись.", "",
+        ], "\n")
+        std.sys.write_text("$root/CHANGELOG.md", text)?
+
+        // MONO-11 after non-dated "## [1.2.3]" is still in Unreleased -> changed body MUST fail mismatch
+        std.sys.write_text("$root/changelog.d/MONO-11.md", "- Changed.\n")?
+        let (c1, _, err1) = run_ch(root, [])?
+        assert c1 == 1u8 && err1.contains("fragment digest mismatch: MONO-11")
+        std.sys.Fs.remove("$root/changelog.d/MONO-11.md")?
+
+        // Reopened MONO-1118 (after dated release) inserts after summary and before MONO-10
+        std.sys.write_text("$root/changelog.d/MONO-1118.md", "- Повторная запись (MONO-1118).\n")?
+        let (c2, _, err2) = run_ch(root, [])?
+        assert c2 == 0u8 && err2.is_empty()
+        let out = std.sys.Fs.read_text("$root/CHANGELOG.md")?
+        let sum_i = out.find("- Короткий итог в черновике выпуска.")?
+        let new_i = out.find("<!-- fragment: MONO-1118 ")?
+        let old_i = out.find("<!-- fragment: MONO-10 ")?
+        assert sum_i < new_i && new_i < old_i
+    }
+}
+
+test "changelog validates landing config, legacy config fallback, and CLI flags" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ch-cfg-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        seed_fixture(root)?
+
+        // Legacy .agents/mono-workflow.config.json fallback when .agents/mono.config.json is passed
+        std.sys.Fs.make_dir_all("$root/.agents")?
+        std.sys.write_text("$root/.agents/mono-workflow.config.json", STANDARD_CONFIG)?
+        let (cl, outl, _) = provide { std.sys.Stdio.Capture } {
+            let code = dispatch(["changelog", "--worktree", root.clone(), "--config", "$root/.agents/mono.config.json", "--check"])
+            (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+        }
+        assert cl == 0u8 && outl == GOLDEN_EXPECTED
+
+        for bad_cfg in [
+            "{\"landing\":1}",
+            "{\"landing\":{\"unknown\":1}}",
+            "{\"landing\":{\"changelog\":{\"fragmentDir\":\"../x\",\"target\":\"CHANGELOG.md\",\"heading\":\"h\"}}}",
+            "{\"landing\":{\"changelog\":{\"fragmentDir\":\"changelog.d\",\"target\":\"/abs\",\"heading\":\"h\"}}}",
+            "{\"landing\":{\"changelog\":{\"fragmentDir\":\"changelog.d\",\"target\":\"CHANGELOG.md\",\"heading\":\"a\\nb\"}}}",
+            "{\"landing\":{\"validation\":{\"check\":\"ci\",\"timeoutSec\":0}}}",
+            "{\"landing\":{\"install\":\"other\"}}",
+        ] {
+            std.sys.write_text("$root/config.json", bad_cfg)?
+            let (code, _, err) = run_ch(root, [])?
+            assert code == 1u8 && err.starts_with("changelog: landing: ")
+        }
+
+        let (ch, outh, _) = provide { std.sys.Stdio.Capture } {
+            let code = dispatch(["changelog", "--help"])
+            (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+        }
+        assert ch == 0u8 && outh.contains("Usage: mono changelog")
+
+        let (c_both, _, e_both) = run_ch(root, ["--check", "--issues", "1.0.0"])?
+        assert c_both == 1u8 && e_both.contains("Usage: mono changelog")
+
+        let (c_dup, _, e_dup) = run_ch(root, ["--check", "--check"])?
+        assert c_dup == 1u8 && e_dup == "changelog: invalid argument: --check\n"
+    }
+}
+
+test "changelog matches JS on Unicode blank fragments, float-integer timeoutSec, and bare CR" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        // 1. Visually empty fragments (NBSP + LF, BOM + CRLF, U+3000 + U+2028) fail with code 1 and keep file intact
+        for blank in ["\u{00A0}\n", "\u{FEFF}\r\n", "\u{3000}\u{2028}\u{2029}\u{2000}\u{202F}\u{205F}\u{1680}"] {
+            let dir = std.r#test.TempDir.with_prefix("mono-ch-blank-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.sys.Fs.resolve(dir.path())?
+            seed_fixture(root)?
+            std.sys.write_text("$root/changelog.d/MONO-9.md", blank)?
+            let (code, out, err) = run_ch(root, [])?
+            assert code == 1u8 && out.is_empty() && err == "changelog: empty fragment: MONO-9\n"
+            assert std.sys.Fs.read_text("$root/changelog.d/MONO-9.md")? == blank
+            assert std.sys.Fs.read_text("$root/CHANGELOG.md")? == GOLDEN_INITIAL
+        }
+
+        // Non-empty fragment starting with BOM preserves its exact original bytes and digest
+        let dir_bom = std.r#test.TempDir.with_prefix("mono-ch-bom-")?
+        defer std.r#test.TempDir.close_quiet(move dir_bom)
+        let root_bom = std.sys.Fs.resolve(dir_bom.path())?
+        seed_fixture(root_bom)?
+        for e in std.sys.Fs.list("$root_bom/changelog.d")? { std.sys.Fs.remove("$root_bom/changelog.d/${e.name}")? }
+        let bom_frag = "\u{FEFF}- Kept with BOM.\n"
+        std.sys.write_text("$root_bom/changelog.d/MONO-2.md", bom_frag)?
+        let (cb, _, eb) = run_ch(root_bom, [])?
+        assert cb == 0u8 && eb.is_empty()
+        let expected_sha = mono_kit.sha256_str(bom_frag)
+        assert std.sys.Fs.read_text("$root_bom/CHANGELOG.md")?.contains("<!-- fragment: MONO-2 sha256:$expected_sha -->\n$bom_frag")
+
+        // 2. timeoutSec: 1800.0 accepted; 1800.5 / 0.0 / -1.0 rejected
+        let dir_ts = std.r#test.TempDir.with_prefix("mono-ch-ts-")?
+        defer std.r#test.TempDir.close_quiet(move dir_ts)
+        let root_ts = std.sys.Fs.resolve(dir_ts.path())?
+        seed_fixture(root_ts)?
+        std.sys.write_text("$root_ts/config.json", "{\"landing\":{\"validation\":{\"check\":\"validate\",\"timeoutSec\":1800.0},\"changelog\":{\"fragmentDir\":\"changelog.d\",\"target\":\"CHANGELOG.md\",\"heading\":\"## [Unreleased]\"}}}")?
+        let (ct_ok, out_ts, err_ts) = run_ch(root_ts, ["--check"])?
+        assert ct_ok == 0u8 && err_ts.is_empty() && out_ts == GOLDEN_EXPECTED
+        for bad_ts in ["1800.5", "0.0", "-1.0"] {
+            std.sys.write_text("$root_ts/config.json", "{\"landing\":{\"validation\":{\"check\":\"validate\",\"timeoutSec\":$bad_ts}}}")?
+            let (ct_bad, _, err_bad) = run_ch(root_ts, [])?
+            assert ct_bad == 1u8 && err_bad == "changelog: landing: validation.timeoutSec must be a positive integer\n"
+        }
+
+        // 3. Bare CR behavior in release_issues and assemble matches JS
+        let dir_cr = std.r#test.TempDir.with_prefix("mono-ch-cr-")?
+        defer std.r#test.TempDir.close_quiet(move dir_cr)
+        let root_cr = std.sys.Fs.resolve(dir_cr.path())?
+        seed_fixture(root_cr)?
+        for e in std.sys.Fs.list("$root_cr/changelog.d")? { std.sys.Fs.remove("$root_cr/changelog.d/${e.name}")? }
+        std.sys.write_text("$root_cr/changelog.d/MONO-1.md", "- Item.\n")?
+
+        // Bare CR at EOF after heading in --issues is NOT stripped by split(/\r?\n/) -> missing section
+        std.sys.write_text("$root_cr/CHANGELOG.md", "## [0.1.0]\r")?
+        let (ci1, _, ei1) = run_ch(root_cr, ["--issues", "0.1.0"])?
+        assert ci1 == 1u8 && ei1 == "changelog: missing changelog section: 0.1.0\n"
+
+        // Bare CR between markers in --issues yields both issues
+        std.sys.write_text("$root_cr/CHANGELOG.md", "## [0.1.0]\n${mk_marker("MONO-1", "a")}\r${mk_marker("MONO-2", "a")}\n")?
+        let (ci2, oi2, ei2) = run_ch(root_cr, ["--issues", "0.1.0"])?
+        assert ci2 == 0u8 && ei2.is_empty() && oi2 == "{\"version\":\"0.1.0\",\"issues\":[\"MONO-1\",\"MONO-2\"]}\n"
+
+        // Bare CR after heading in assemble: heading matches with empty EOL, bare CR stays in body
+        std.sys.write_text("$root_cr/CHANGELOG.md", "## [Unreleased]\rBody\n")?
+        let (ca1, oa1, ea1) = run_ch(root_cr, ["--check"])?
+        assert ca1 == 0u8 && ea1.is_empty()
+        assert oa1.starts_with("## [Unreleased]\n\n<!-- fragment: MONO-1 ")
+        assert oa1.ends_with("- Item.\n\rBody\n")
+
+        // Bare CR before heading in assemble: heading matches right after CR
+        std.sys.write_text("$root_cr/CHANGELOG.md", "Title\r## [Unreleased]\nBody\n")?
+        let (ca2, oa2, ea2) = run_ch(root_cr, ["--check"])?
+        assert ca2 == 0u8 && ea2.is_empty()
+        assert oa2.starts_with("Title\r## [Unreleased]\n\n<!-- fragment: MONO-1 ")
+        assert oa2.ends_with("- Item.\nBody\n")
+    }
+}
