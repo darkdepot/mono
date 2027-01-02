@@ -319,31 +319,142 @@ priv fn read_ready_json(home: str) -> Option<std.json.Value> needs { std.sys.Fs 
     (try std.json.Value.parse(text)).ok()
 }
 
-priv fn is_workbench_workspace(cwd: str, wdir: str, ready: Option<std.json.Value>) -> bool needs { std.sys.Fs } {
+priv fn resolve_from(base: str, rel: str) -> str {
+    std.path.normalize_in(.Posix, if rel.starts_with("/") { rel.clone() } else { std.path.join_in(.Posix, base, rel) })
+}
+
+priv fn physical_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if !dir.starts_with("/") || dir.contains("\r") || dir.contains("\n") { return .None }
+    let resolved = (try std.sys.Fs.resolve(dir)).ok()?
+    if resolved != dir { return .None }
+    let st = mono_kit.lstat_opt(dir)?
+    if st.kind != std.sys.FileKind.Dir { return .None }
+    .Some(move resolved)
+}
+
+priv fn git_link_line(file: str) -> Option<str> needs { std.sys.Fs } {
+    let st = mono_kit.lstat_opt(file)?
+    if st.kind != std.sys.FileKind.File { return .None }
+    if (try std.sys.Fs.resolve(file)).ok() != .Some(file.clone()) { return .None }
+    let bytes = (try std.sys.Fs.read(file)).ok()?
+    if bytes.len() == 0u64 || bytes.len() > 65536u64 { return .None }
+    let raw = (try std.text.from_utf8(bytes)).ok()?
+    let n = raw.len()
+    if n > 0u64 && raw.byte(n - 1u64) == 10u8 {
+        n = n - 1u64
+        if n > 0u64 && raw.byte(n - 1u64) == 13u8 { n = n - 1u64 }
+    }
+    if n == 0u64 { return .None }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 { return .None }
+    }
+    .Some(raw[0u64..n].clone())
+}
+
+priv fn worktree_owner(dir: str, allow_standalone: bool) -> Option<str> needs { std.sys.Fs } {
+    let _ = physical_dir(dir)?
+    let file = std.path.join_in(.Posix, dir, ".git")
+    let link = git_link_line(file)?
+    if !link.starts_with("gitdir: ") { return .None }
+    let git_dir = physical_dir(resolve_from(dir, link[8u64..link.len()].clone()))?
+    let common_file = std.path.join_in(.Posix, git_dir, "commondir")
+    if allow_standalone && mono_kit.lstat_opt(common_file).is_none() {
+        if mono_kit.lstat_opt(std.path.join_in(.Posix, git_dir, "gitdir")).is_some() { return .None }
+        return .Some(move git_dir)
+    }
+    let common = physical_dir(resolve_from(git_dir, git_link_line(common_file)?))?
+    let git_parent = (try std.path.parent_in(.Posix, git_dir)).ok()?
+    let rev_target = resolve_from(git_dir, git_link_line(std.path.join_in(.Posix, git_dir, "gitdir"))?)
+    if git_parent != std.path.join_in(.Posix, common, "worktrees") || rev_target != file { return .None }
+    .Some(move common)
+}
+
+priv fn known_common(copies: Vec<(str, Option<str>)>, owner: str) -> bool needs { std.sys.Fs } {
+    let cur = owner.clone()
+    loop {
+        if copies.any(|c| (c.1 ?? std.path.join_in(.Posix, c.0, ".git")) == cur) { return true }
+        let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => return false }
+        if parent.is_empty() || parent == cur { return false }
+        let .Some(p) = physical_dir(parent) else { return false }
+        cur = move p
+    }
+}
+
+priv fn linked_checkout(copies: Vec<(str, Option<str>)>, locations: Vec<str>) -> Option<bool> needs { std.sys.Fs } {
+    let seen = Set.new<str>()
+    for (cdir, ccommon) in copies {
+        let git_dir = ccommon ?? std.path.join_in(.Posix, cdir, ".git")
+        let current = match ccommon {
+            .Some(cc) => {
+                let p = physical_dir(cc)?
+                if p != cc { return .Some(true) }
+                p
+            },
+            .None => {
+                let st = mono_kit.lstat_opt(git_dir)?
+                if st.kind == std.sys.FileKind.File { worktree_owner(cdir, true)? } else { physical_dir(git_dir)? }
+            },
+        }
+        if !seen.insert(current.clone()) { continue }
+        let trees = std.path.join_in(.Posix, current, "worktrees")
+        if mono_kit.lstat_opt(trees).is_none() { continue }
+        let _ = physical_dir(trees)?
+        let entries = (try std.sys.Fs.list(trees)).ok()?
+        for entry in entries {
+            let admin = physical_dir(std.path.join_in(.Posix, trees, entry.name))?
+            let link = git_link_line(std.path.join_in(.Posix, admin, "gitdir"))?
+            if !link.ends_with("/.git") { return .Some(true) }
+            let target = resolve_from(admin, link)
+            let target_parent = (try std.path.parent_in(.Posix, target)).ok()?
+            let resolved_parent = match (try std.sys.Fs.resolve(target_parent)) {
+                .Ok(rp) => physical_dir(rp)?,
+                .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => continue,
+                .Err(_) => return .None,
+            }
+            if locations.any(|loc| loc == resolved_parent) { return .Some(true) }
+        }
+    }
+    .Some(false)
+}
+
+pub fn is_workbench_workspace(cwd: str, wdir: str, ready: Option<std.json.Value>) -> bool needs { std.sys.Fs } {
     if path_inside(wdir, cwd) { return true }
     let .Some(r) = ready else { return false }
-    let roots: Vec<str> = []
+    let copies: Vec<(str, Option<str>)> = []
     if obj_get(r, "products") is .Some(prods) {
+        if !prods.is_array() { return false }
         for i in 0u64..prods.len() {
-            if list_at(prods, i) is .Some(row) {
-                if get_path(row, "binding.checkouts") is .Some(cks) {
-                    for j in 0u64..cks.len() {
-                        if list_at(cks, j) is .Some(ck) {
-                            if mono_kit.json_str(ck, "dir") is .Some(d) { roots.push(canonical_path(d)) }
-                        }
-                    }
-                }
+            let .Some(row) = list_at(prods, i) else { return false }
+            let .Some(cks) = get_path(row, "binding.checkouts") else { return false }
+            if !cks.is_array() { return false }
+            for j in 0u64..cks.len() {
+                let .Some(ck) = list_at(cks, j) else { return false }
+                let .Some(d) = mono_kit.json_str(ck, "dir") else { return false }
+                copies.push((d, path_str(ck, "common.dir")))
             }
         }
-    } else if mono_kit.json_str(r, "productRoot") is .Some(pr) { roots.push(canonical_path(pr)) }
+    } else if mono_kit.json_str(r, "productRoot") is .Some(pr) {
+        copies.push((pr, .None))
+    }
+    let locations: Vec<str> = []
     let cur = cwd.clone()
     loop {
-        if roots.any(|d| d == cur) { return true }
-        let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => break }
-        if parent.is_empty() || parent == cur { break }
+        let .Some(loc) = physical_dir(cur) else { return false }
+        locations.push(loc.clone())
+        if copies.any(|c| c.0 == loc) { return true }
+        let git_entry = std.path.join_in(.Posix, loc, ".git")
+        if mono_kit.lstat_opt(git_entry) is .Some(st) {
+            if st.kind != std.sys.FileKind.Dir && st.kind != std.sys.FileKind.File { return true }
+            let owner_opt = if st.kind == std.sys.FileKind.Dir { physical_dir(git_entry) } else { worktree_owner(loc, true) }
+            let .Some(owner) = owner_opt else { return false }
+            if known_common(copies, owner) { return true }
+        }
+        let parent = std.path.parent_in(.Posix, loc) catch { NotFound {} => break }
+        if parent.is_empty() || parent == loc { break }
         cur = move parent
     }
-    false
+    linked_checkout(copies, locations) ?? true
 }
 
 priv fn is_prepared_profile_dir(config_dir: str, home: str, ready: Option<std.json.Value>) -> bool needs { std.sys.Fs } {

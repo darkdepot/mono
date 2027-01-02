@@ -1,7 +1,7 @@
 import './test-fixtures/orphan-guard.mjs';
 // MONO-819: personal model profiles. Every case keeps its profile file in a temporary folder.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -696,4 +696,98 @@ test('MONO-1559 r1: damaged profile types, host/workbench detection without MONO
       assert.equal(fs.statSync(modeProf).mode & 0o777, mode, `mode ${mode.toString(8)} under umask ${umask}`);
     }
   }
+});
+
+test('MONO-1559 r2: CLAUDE_SESSION_ID without MONO_HOST detects Workbench in linked Git worktree of registered checkout only', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-models-r2-wt-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'home');
+  const mainRepo = path.join(dir, 'registered-main');
+  const mainWt = path.join(dir, 'registered-wt');
+  const foreignRepo = path.join(dir, 'foreign-main');
+  const foreignWt = path.join(dir, 'foreign-wt');
+  const plainDir = path.join(dir, 'no-git');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(mainRepo, { recursive: true });
+  fs.mkdirSync(foreignRepo, { recursive: true });
+  fs.mkdirSync(plainDir, { recursive: true });
+
+  const cfgObj = {
+    schemaVersion: 1, projectName: 'R2', linearTeam: 'R2', languages: { linear: 'Russian', repo: 'English' },
+    models: {
+      roles: {
+        'stage-idea': {
+          engine: 'claude',
+          model: 'opus',
+          effort: 'high',
+          provider: { id: 'custom-gw', endpoint: 'https://gw.example.test', credentialEnv: 'MONO_TEST_TOKEN' },
+        },
+      },
+    },
+  };
+  for (const repo of [mainRepo, foreignRepo]) {
+    fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+    fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(cfgObj));
+    execFileSync('git', ['init', '-q', repo]);
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Test']);
+    execFileSync('git', ['-C', repo, 'add', CONFIG_FILE]);
+    execFileSync('git', ['-C', repo, 'commit', '-q', '-m', 'init']);
+  }
+  execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '-q', '-b', 'wt-reg', mainWt]);
+  execFileSync('git', ['-C', foreignRepo, 'worktree', 'add', '-q', '-b', 'wt-foreign', foreignWt]);
+  const mainWtSub = path.join(mainWt, 'nested');
+  fs.mkdirSync(mainWtSub, { recursive: true });
+  const cfgFile = path.join(mainRepo, CONFIG_FILE);
+
+  const readyFile = path.join(home, '.mono', 'orchestrator', 'mono', 'workbench', 'ready.json');
+  fs.mkdirSync(path.dirname(readyFile), { recursive: true });
+  fs.writeFileSync(readyFile, JSON.stringify({
+    products: [{ binding: { checkouts: [{ dir: mainRepo, common: { dir: path.join(mainRepo, '.git') } }] } }],
+  }));
+
+  const absentProf = path.join(dir, 'absent.json');
+  const cleanEnv = Object.fromEntries(Object.entries(monoLauncherEnv(process.env)).filter(([k]) =>
+    !k.startsWith('CLAUDE') && !k.startsWith('ANTIGRAVITY_') && !k.startsWith('MONO_HOST') &&
+    k !== 'MONO_WORKBENCH_CLIENT' && k !== 'CODEX_THREAD_ID' && k !== 'TERM_PROGRAM' && k !== 'TMUX' && k !== 'SSH_TTY' && k !== 'ELECTRON_RUN_AS_NODE'));
+  const showAt = (cwd, extraEnv = {}) => spawnSync(MONO_LAUNCHER, ['models', 'show', '--config', cfgFile], {
+    cwd,
+    env: { ...cleanEnv, HOME: home, CLAUDE_SESSION_ID: 'sess-r2', MONO_MODEL_PROFILES_FILE: absentProf, ...extraEnv },
+    encoding: 'utf8',
+  });
+
+  // 1. Linked worktree of registered checkout (and subdir inside it): Workbench (Claude Code), non-subscription stage blocked.
+  for (const cwd of [mainWt, mainWtSub]) {
+    const res = showAt(cwd);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /^Среда: Workbench \(Claude Code\)$/m, `expected Workbench in ${cwd}:\n${res.stdout}`);
+    assert.match(res.stdout, /Здесь \(Workbench\) не запустятся:[\s\S]*Этап Idea: .*только по подписке/);
+  }
+
+  // 2. Registered regular checkout: Workbench (Claude Code), stage blocked.
+  const regMain = showAt(mainRepo);
+  assert.equal(regMain.status, 0, regMain.stderr);
+  assert.match(regMain.stdout, /^Среда: Workbench \(Claude Code\)$/m);
+  assert.match(regMain.stdout, /Здесь \(Workbench\) не запустятся:[\s\S]*Этап Idea: .*только по подписке/);
+
+  // 3. Linked worktree of foreign checkout, foreign regular checkout, and folder without git: Claude Code, stage available.
+  for (const cwd of [foreignWt, foreignRepo, plainDir]) {
+    const res = showAt(cwd);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /^Среда: Claude Code$/m, `expected non-Workbench in ${cwd}:\n${res.stdout}`);
+    assert.doesNotMatch(res.stdout, /Здесь \(Workbench\) не запустятся/);
+    assert.match(res.stdout, /Действует на новые запуски:[\s\S]*Этап Idea:/);
+  }
+
+  // 4. Works identically even when git in PATH fails (no dependency on spawning git).
+  const fakeBin = path.join(dir, 'fake-bin');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.writeFileSync(path.join(fakeBin, 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const noGitPath = `${fakeBin}:${cleanEnv.PATH ?? '/usr/bin:/bin'}`;
+  const regNoGit = showAt(mainWt, { PATH: noGitPath });
+  assert.equal(regNoGit.status, 0, regNoGit.stderr);
+  assert.match(regNoGit.stdout, /^Среда: Workbench \(Claude Code\)$/m);
+  const plainNoGit = showAt(plainDir, { PATH: noGitPath });
+  assert.equal(plainNoGit.status, 0, plainNoGit.stderr);
+  assert.match(plainNoGit.stdout, /^Среда: Claude Code$/m);
 });

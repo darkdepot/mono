@@ -372,3 +372,52 @@ test "cli models lossless refusal, CAS retry against concurrent edits, and share
         assert mono_settings.detect_host_and_workbench(.None, "codex") == ("codex", false)
     }
 }
+
+test "cli models workbench workspace detects linked git worktree of registered checkout only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-models-wt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let wdir = "$root/worker"
+
+        // Registered checkout + linked worktree (plus subdirectory)
+        let main_repo = "$root/main"
+        let main_git = "$main_repo/.git"
+        let main_wt = "$root/main-wt"
+        let main_wt_sub = "$main_wt/sub"
+        let main_admin = "$main_git/worktrees/main-wt"
+        std.sys.Fs.make_dir_all(main_admin)?
+        std.sys.Fs.make_dir_all(main_wt_sub)?
+        std.sys.write_text("$main_wt/.git", "gitdir: $main_admin\n")?
+        std.sys.write_text("$main_admin/commondir", "../..\n")?
+        std.sys.write_text("$main_admin/gitdir", "$main_wt/.git\n")?
+
+        // Foreign checkout + linked worktree
+        let foreign_repo = "$root/foreign"
+        let foreign_git = "$foreign_repo/.git"
+        let foreign_wt = "$root/foreign-wt"
+        let foreign_admin = "$foreign_git/worktrees/foreign-wt"
+        std.sys.Fs.make_dir_all(foreign_admin)?
+        std.sys.Fs.make_dir_all(foreign_wt)?
+        std.sys.write_text("$foreign_wt/.git", "gitdir: $foreign_admin\n")?
+        std.sys.write_text("$foreign_admin/commondir", "../..\n")?
+        std.sys.write_text("$foreign_admin/gitdir", "$foreign_wt/.git\n")?
+
+        // Plain directory without git
+        let plain_dir = "$root/plain"
+        std.sys.Fs.make_dir_all(plain_dir)?
+
+        let ready = mono_kit.parse_json("{\"products\":[{\"binding\":{\"checkouts\":[{\"dir\":${std.json.encode(main_repo)},\"common\":{\"dir\":${std.json.encode(main_git)}}}]}}]}")?
+        assert mono_settings.is_workbench_workspace(main_wt, wdir, .Some(ready.clone()))
+        assert mono_settings.is_workbench_workspace(main_wt_sub, wdir, .Some(ready.clone()))
+        assert mono_settings.is_workbench_workspace(main_repo, wdir, .Some(ready.clone()))
+        assert !mono_settings.is_workbench_workspace(foreign_wt, wdir, .Some(ready.clone()))
+        assert !mono_settings.is_workbench_workspace(foreign_repo, wdir, .Some(ready.clone()))
+        assert !mono_settings.is_workbench_workspace(plain_dir, wdir, .Some(ready.clone()))
+
+        // Linked worktree whose .git file was deleted still matches via reverse worktrees/*/gitdir link
+        mono_kit.remove_file_if_exists("$main_wt/.git")?
+        assert mono_settings.is_workbench_workspace(main_wt, wdir, .Some(ready.clone()))
+        assert !mono_settings.is_workbench_workspace(plain_dir, wdir, .Some(ready))
+    }
+}
