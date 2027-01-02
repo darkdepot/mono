@@ -14,6 +14,7 @@ import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
 
 const configPathIn = (repo) => path.relative(repo, configFile(repo));
+const shellWord = (value) => /^[A-Za-z0-9_./:=,@+-]+$/.test(value) ? value : `'${String(value).replaceAll("'", "'\\''")}'`;
 
 function usage() {
   console.error(
@@ -343,7 +344,7 @@ if (isMain(import.meta.url)) {
     try {
       console.log(JSON.stringify(configFromRepo(args.repo, projectName), null, 2));
       // --print shows the file as it is; the effective settings with the source of each value: --show.
-      console.error(`Effective settings with sources: bin/mono settings show --repo ${args.repo}`);
+      console.error(`Effective settings with sources: bin/mono settings show --repo ${shellWord(args.repo)}`);
     } catch (error) {
       console.error(error.message);
       process.exit(1);

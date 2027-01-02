@@ -301,7 +301,8 @@ async function report(roles, options, active, { show = false } = {}) {
         : wholeConfigRole(role)
           ? (target !== 'qa' ? attemptPersonalRoles(role, active)?.[target] : undefined)
           : (target === role ? active.roles[target] : undefined);
-      const showCmd = options.config ? `bin/mono settings show --config ${options.config}` : 'bin/mono settings show --repo .';
+      const shellWord = value => /^[A-Za-z0-9_./:=,@+-]+$/.test(value) ? value : `'${String(value).replaceAll("'", "'\\''")}'`;
+      const showCmd = options.config ? `bin/mono settings show --config ${shellWord(options.config)}` : 'bin/mono settings show --repo .';
       const hint = problemHint(target, route, problem, entry, showCmd);
       blocked.push(`- ${label(role)}: ${problem.replace(/\.+$/u, '')}. Что исправить: ${hint}`);
     } else {
