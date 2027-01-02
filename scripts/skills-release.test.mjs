@@ -7,11 +7,11 @@ import {checkTrace} from './skills-trace.mjs';
 import {runScenario} from './skills-run.mjs';
 import {textReply} from './skills-owner.mjs';
 import {parentTurns,completedTrace} from './skills-audit.mjs';
-const root=process.cwd(),samples='evals/scenarios/probe/samples';
+const root=process.cwd();
 const expected={id:'approval',decision:'описание',advice:'Research',reason:'риск',summary:['Дальше:','Что']};
 
 for(const version of ['0.43.0','0.45.0'])test(`production ${version} keeps the window ban even with a legacy scenario`,()=>{
- const result=checkTrace({host:'claude',trace:`${samples}/claude/trace-control-v0.41.0-approval.json`,testedVersion:version,expectedWindows:[expected],excerpt:true});
+ const result=checkTrace({host:'claude',trace:'synthetic-window-trace.jsonl',testedVersion:version,expectedWindows:[expected]});
  assert.equal(result.status,'failed');assert.match(result.reason,/window|окн/);
 });
 

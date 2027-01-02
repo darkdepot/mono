@@ -125,11 +125,6 @@ export function nativeProof({host, kind, call, result, proof, callId}) {
         }
         if(parsed.length!==1)absent();({value,raw}=parsed[0]);
       }else{value = unwrap(output);if(kind==='record')raw=typeof output==='string'?JSON.parse(output):output;}
-      if (kind === 'command') {
-        if (!['exec_command','exec'].includes(name)) absent();
-        if (value?.exit_code !== 0 || value.failure || value.signal) absent();
-        return {status:'confirmed'};
-      }
       if (kind === 'workspace' && ![proof?.tool,'exec'].includes(name)) absent();
     } else if (host === 'claude') {
       const id = callId;
@@ -137,10 +132,6 @@ export function nativeProof({host, kind, call, result, proof, callId}) {
       const c = claudeBlock(call,'tool_use',id);
       const r = claudeBlock(result,'tool_result',id);
       if (kind === 'workspace' && c.name !== proof?.tool) absent();
-      if (kind === 'command') {
-        if (c.name !== 'Bash' || typeof at(r,['content']) !== 'string') absent();
-        return {status:'confirmed'};
-      }
       const content=answer=at(r,['content']);value = unwrap(content);if(kind==='record')raw=typeof content==='string'?JSON.parse(content):content;
     } else absent();
     if (kind === 'record') {

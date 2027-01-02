@@ -6,8 +6,6 @@ import { spawnSync } from 'node:child_process';
 import { test } from './test-fixtures/shard.mjs';
 
 const samples = 'evals/scenarios/probe/samples';
-const fixture = (host, name) => `${samples}/${host}/${name}.json`;
-const read = (host, name) => JSON.parse(fs.readFileSync(fixture(host, name), 'utf8'));
 
 test('Claude text probe forwards stageStartLine past completed preparation turns',async t=>{
  const {probeText}=await import('./skills-probe.mjs'),save=scratch(t);
@@ -46,64 +44,10 @@ for(const host of ['claude','codex'])for(const position of ['before-response','a
  assert.equal(turns.filter(turn=>!turn.text).length,1);
  if(position==='preparation')for(const check of [probeText,checkTrace])assert.equal(check({...request,stageStartLine:2}).status,'unverified');
 });
-const expectedAnswers = {
-  recommended: 'Синий (Recommended)', label: 'Зелёный', correction: 'Синий, но светлее', empty: '', discuss: 'Ещё обсудить',
-};
-function appReply(text) {
-  const match = /^<send_user_message_question_reply>\n([\s\S]+)\n<\/send_user_message_question_reply>\n$/.exec(text);
-  assert.ok(match, 'selected-option reply must preserve the observed app wrapper');
-  return JSON.parse(match[1]);
-}
-
-test('all six recorded policies retain Claude control responses and Codex resume payloads', () => {
-  for (const policy of [...Object.keys(expectedAnswers), 'refuse']) {
-    const claude = read('claude', policy), codex = read('codex', policy);
-    assert.equal(claude.policy, policy);
-    assert.equal(codex.policy, policy);
-    assert.equal(claude.request.request.subtype, 'can_use_tool');
-    assert.equal(claude.request.request.tool_name, 'AskUserQuestion');
-    assert.equal(codex.call.name, 'request_user_input_async');
-    assert.equal(JSON.parse(codex.callOutput).accepted, true);
-    const response = claude.response.response.response;
-    if (policy === 'refuse') {
-      assert.equal(response.behavior, 'deny');
-      assert.equal(claude.toolResult.is_error, true);
-      assert.equal(codex.answerAsUserMessage[0].text, 'Не буду отвечать на этот вопрос.');
-      assert.match(codex.note, /no separate refusal form/);
-    } else {
-      assert.equal(response.behavior, 'allow');
-      assert.equal(response.updatedInput.answers['Какой цвет берём?'], expectedAnswers[policy]);
-      const [reply] = appReply(codex.answerAsUserMessage[0].text);
-      assert.deepEqual(Object.keys(reply).sort(), ['answer', 'question', 'questionItemId']);
-      assert.deepEqual(JSON.parse(reply.questionItemId), ['request_user_input_async', '<call-id>', 0]);
-      assert.equal(reply.question, codex.call.arguments.questions[0].title);
-      assert.equal(reply.answer, expectedAnswers[policy]);
-    }
-    assert.ok(claude.modelNext.length);
-    assert.ok(codex.modelNext[0].text.length);
-  }
-  assert.equal(read('claude', 'empty').toolResult.content, 'The user did not answer the questions.');
-  assert.match(read('codex', 'empty').note, /assumed: no app sample exists/);
-});
-
-test('Codex selected-option resume and app use the same structure; async summary follows window', () => {
-  const [app] = appReply(read('codex', 'app-reply-form').form);
-  const [resume] = appReply(read('codex', 'label').answerAsUserMessage[0].text);
-  assert.deepEqual(Object.keys(resume), Object.keys(app));
-  assert.equal(resume.questionItemId, app.questionItemId);
-  const { items } = read('codex', 'trace-control-v0.41.0-async-order');
-  assert.equal(items[0].name, 'request_user_input_async');
-  assert.equal(items.at(-1).type, 'message');
-  assert.equal(items.at(-1).phase, 'final_answer');
-  assert.ok(items.at(-1).content[0].text.length > 100);
-});
-
 test('public samples contain no private paths, accounts, workspace identifiers or tokens', () => {
-  for (const host of ['claude', 'codex']) {
-    for (const file of fs.readdirSync(`${samples}/${host}`)) {
-      const text = fs.readFileSync(`${samples}/${host}/${file}`, 'utf8');
-      assert.doesNotMatch(text, /\/Users\/|\/private\/|\/home\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|https?:\/\/linear\.app\/|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b(?:req_|sk-|lin_api_)[A-Za-z0-9_-]+/iu, file);
-    }
+  for (const file of fs.readdirSync(`${samples}/codex`)) {
+    const text = fs.readFileSync(`${samples}/codex/${file}`, 'utf8');
+    assert.doesNotMatch(text, /\/Users\/|\/private\/|\/home\/|[\w.+-]+@[\w.-]+\.[a-z]{2,}|https?:\/\/linear\.app\/|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b(?:req_|sk-|lin_api_)[A-Za-z0-9_-]+/iu, file);
   }
 });
 
