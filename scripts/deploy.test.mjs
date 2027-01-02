@@ -5558,3 +5558,123 @@ test('MONO-1534: deploy.mjs merge keeps unknown-busy stand and retries on next m
     restorePerms();
   }
 });
+
+test('MONO-1534: deploy.mjs merge re-checks busy per stand right before removal', t => {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root = fs.realpathSync(f.root);
+  const home = path.join(root, 'home');
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=F', '-c', 'user.email=f@e.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git('init', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1\n'); git('add', '.'); git('commit', '-m', '1');
+  const baseSha = git('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '2\n'); git('add', '.'); git('commit', '-m', '2');
+  const headSha = git('rev-parse', 'HEAD');
+
+  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const idA = '11111111-1111-4111-8111-111111111111';
+  const idB = '99999999-9999-4999-8999-999999999999';
+  const standA = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--launch-id', idA, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
+  const standB = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--launch-id', idB, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
+
+  // Wrapper around real ps: on the 1st ps invocation (checking standA), capture real ps output FIRST,
+  // then start a live process inside standB so standB becomes busy mid-sweep before standB is removed.
+  const realPs = spawnSync('which', ['ps'], { encoding: 'utf8' }).stdout.trim();
+  const wrapBin = path.join(root, 'wrap-bin');
+  fs.mkdirSync(wrapBin, { recursive: true });
+  const marker = path.join(root, 'ps-once');
+  const pidFile = path.join(root, 'holder.pid');
+  const readyFile = path.join(root, 'holder.ready');
+  t.after(() => {
+    try {
+      const pid = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL');
+    } catch {}
+  });
+  const holderScript = path.join(root, 'holder.cjs');
+  fs.writeFileSync(holderScript, `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(readyFile)}, 'ok');
+setInterval(() => {}, 1000);
+`);
+  const launchScript = path.join(root, 'launch-holder.cjs');
+  fs.writeFileSync(launchScript, `const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const child = spawn(process.execPath, [${JSON.stringify(holderScript)}], {
+  cwd: ${JSON.stringify(standB.copy)}, detached: true, stdio: 'ignore',
+});
+child.unref();
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+const deadline = Date.now() + 5000;
+while (!fs.existsSync(${JSON.stringify(readyFile)}) && Date.now() < deadline) {}
+`);
+  fs.writeFileSync(path.join(wrapBin, 'ps'), `#!/bin/sh
+if [ "$1" = "-ww" ] && [ ! -f ${JSON.stringify(marker)} ]; then
+  : > ${JSON.stringify(marker)}
+  tmp=${JSON.stringify(path.join(root, 'ps.out'))}
+  ${JSON.stringify(realPs)} "$@" > "$tmp"
+  status=$?
+  ${JSON.stringify(process.execPath)} ${JSON.stringify(launchScript)}
+  cat "$tmp"
+  rm -f "$tmp"
+  exit $status
+fi
+exec ${JSON.stringify(realPs)} "$@"
+`, { mode: 0o755 });
+
+  const reqFile = path.join(root, 'req.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: root }));
+  const res = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], {
+    encoding: 'utf8', env: { ...env, PATH: `${wrapBin}${path.delimiter}${env.PATH}` },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).state, 'merged');
+  assert.equal(fs.existsSync(standA.workspace), false, 'idle first stand must be removed');
+  assert.equal(fs.existsSync(standB.workspace), true, 'stand occupied mid-sweep must be kept');
+
+  const log = fs.readFileSync(path.join(root, 'cleanup.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  assert.ok(log.some(r => r.issue === 'MONO-423' && r.launchId === idB && r.action === 'keep'), 'busy standB keep must be logged');
+
+  // Stop holder and verify next merge removes standB.
+  const pid = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+  try { process.kill(pid, 'SIGKILL'); } catch {}
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    try { process.kill(pid, 0); } catch { break; }
+  }
+  const res2 = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], { encoding: 'utf8', env });
+  assert.equal(res2.status, 0, res2.stderr);
+  assert.equal(fs.existsSync(standB.workspace), false, 'standB must be removed once process exits');
+});
+
+test('MONO-1534: deploy.mjs merge logs unreadable workspace record of another task to cleanup.jsonl without changing merge result', t => {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root = fs.realpathSync(f.root);
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+
+  const corruptId = '33333333-3333-4333-8333-333333333333';
+  const corruptRec = workspaceRecordFile(root, 'OTHER-9', H, corruptId);
+  fs.mkdirSync(path.dirname(corruptRec), { recursive: true });
+  fs.writeFileSync(corruptRec, '{broken-json');
+
+  const reqFile = path.join(root, 'req.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: root }));
+  const res = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], { encoding: 'utf8', env });
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.state, 'merged');
+  assert.equal(out.closed, true);
+
+  const logFile = path.join(root, 'cleanup.jsonl');
+  assert.equal(fs.existsSync(logFile), true, 'cleanup.jsonl must be written for unreadable record of another task');
+  const log = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  assert.ok(log.some(r => r.issue === 'OTHER-9' && r.launchId === corruptId && r.action === 'keep' && /unreadable workspace record/i.test(r.reason)));
+});

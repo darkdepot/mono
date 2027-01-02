@@ -8,7 +8,7 @@ import { checkBusy, measureTree, readBusySnapshot } from './cleanup.mjs';
 import { currentName } from './mono-home.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 
-const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/;
+const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/, ID_RE = /^\d+$/;
 const RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const WORKSPACE_FILE_RE = /^workspace-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
 const SCOPES = ['task', 'project'], MODES = ['ship', 'given-version', 'main-final'];
@@ -55,6 +55,36 @@ const ensureWorkspaceSubdirs = workspace => {
   }
   return dirs;
 };
+
+function dirIdentity(target) {
+  if (typeof target !== 'string' || !path.isAbsolute(target)) return null;
+  try {
+    const st = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) return null;
+    if (typeof process.getuid === 'function' && st.uid !== BigInt(process.getuid())) return null;
+    return { dev: String(st.dev), ino: String(st.ino) };
+  } catch { return null; }
+}
+
+function hasLegacyMonoProof(realRoot, target, { issue, head, launchId }) {
+  const passDir = qaPassFolder(realRoot, issue, head);
+  const prefix = `copy-${launchId}-`;
+  for (const name of readDirSorted(passDir)) {
+    if (!name.startsWith(prefix) || !name.endsWith('.json')) continue;
+    let ev;
+    try { ev = JSON.parse(fs.readFileSync(path.join(passDir, name), 'utf8')); } catch { continue; }
+    if (!ev || ev.launchId !== launchId || ev.issue !== issue || ev.head !== head ||
+        typeof ev.name !== 'string' || !COPY_NAME_RE.test(ev.name) || !HEAD_RE.test(ev.checkedHead ?? '')) continue;
+    const copyDir = path.join(target, ev.name);
+    if (!isOwnedCanonicalDir(copyDir)) continue;
+    const gitDir = safeLstat(path.join(copyDir, '.git'));
+    if (!gitDir || gitDir.isSymbolicLink() || !gitDir.isDirectory()) continue;
+    try {
+      if (hostGit(copyDir, ['rev-parse', 'HEAD']) === ev.checkedHead && hostGit(copyDir, ['remote', '-v']) === '') return true;
+    } catch {}
+  }
+  return false;
+}
 
 export function hostGit(cwd, args, temp) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
@@ -119,6 +149,9 @@ function validateRecord(file, { realRoot, issue, head, scope, launchId }) {
   if (typeof target !== 'string' || !path.isAbsolute(target)) return { status: 'invalid', path: typeof target === 'string' ? target : null, reason: 'invalid workspace path' };
   if (data.issue !== issue || data.head !== head || data.launchId !== launchId || !SCOPES.includes(data.scope) || (scope !== undefined && data.scope !== scope))
     return { status: 'invalid', path: target, reason: 'workspace record fields do not match file location' };
+  if ((data.dev !== undefined || data.ino !== undefined) &&
+      (typeof data.dev !== 'string' || !ID_RE.test(data.dev) || typeof data.ino !== 'string' || !ID_RE.test(data.ino)))
+    return { status: 'invalid', path: target, reason: 'invalid workspace identity' };
   const bad = foreignReason(target, realRoot, issue);
   if (bad) return { status: 'invalid', path: target, reason: bad };
   return resolvedLocation(target) === target ? { status: 'ok', path: target, data } : { status: 'invalid', path: target, reason: 'non-canonical workspace path' };
@@ -142,22 +175,33 @@ function gitCommonDir(dir) {
   } catch { return null; }
 }
 
+function gitOriginUrl(dir) {
+  try {
+    const raw = hostGit(dir, ['config', '--get', 'remote.origin.url']);
+    return raw ? raw.trim().replace(/\/+$/, '').replace(/\.git$/, '') : null;
+  } catch { return null; }
+}
+
 function resolveCallerCheckout(cwd, realRepo) {
-  const repoInfo = gitCheckoutInfo(realRepo);
   const cwdInfo = cwd ? gitCheckoutInfo(cwd) : null;
-  const repoCommon = repoInfo?.common ?? gitCommonDir(realRepo);
-  if (cwdInfo && repoCommon && cwdInfo.common === repoCommon) return cwdInfo.top;
-  return repoInfo ? repoInfo.top : realRepo;
+  if (!cwdInfo) return null;
+  const repoCommon = gitCheckoutInfo(realRepo)?.common ?? gitCommonDir(realRepo);
+  if (repoCommon && cwdInfo.common === repoCommon) return cwdInfo.top;
+  const cwdOrigin = gitOriginUrl(cwdInfo.top), repoOrigin = gitOriginUrl(realRepo);
+  if (cwdOrigin && repoOrigin && cwdOrigin === repoOrigin) return cwdInfo.top;
+  return null;
 }
 
 export function recordQaWorkspace({ root, issue, head, scope = 'task', launchId, workspace, checkout }) {
   need(SCOPES.includes(scope) && typeof workspace === 'string' && path.isAbsolute(workspace) && isOwnedCanonicalDir(workspace), 'QA workspace: owned canonical directory required');
+  const id = dirIdentity(workspace);
+  need(Boolean(id), 'QA workspace: owned canonical directory required');
   const realRoot = fs.realpathSync(root), bad = foreignReason(workspace, realRoot, issue);
   need(!bad, `QA workspace: ${bad}`);
   const file = workspaceRecordFile(realRoot, issue, head, launchId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   atomicJson(file, {
-    path: workspace, issue, head, scope, launchId,
+    path: workspace, issue, head, scope, launchId, dev: id.dev, ino: id.ino,
     ...(typeof checkout === 'string' && path.isAbsolute(checkout) ? { checkout } : {}),
   });
   return file;
@@ -172,7 +216,15 @@ export function ensureQaWorkspace({ root, issue, head, scope = 'task', launchId 
     if (existing.status === 'invalid') throw new Error(`QA workspace: ${existing.reason}`);
     if (existing.status === 'ok') {
       if (isOwnedCanonicalDir(existing.path)) {
+        if (existing.data.dev !== undefined || existing.data.ino !== undefined) {
+          const id = dirIdentity(existing.path);
+          need(Boolean(id) && id.dev === existing.data.dev && id.ino === existing.data.ino, 'QA workspace: recorded path identity mismatch');
+        }
         ensureWorkspaceSubdirs(existing.path);
+        const nextCheckout = checkout === undefined ? undefined : (typeof checkout === 'string' && path.isAbsolute(checkout) ? checkout : null);
+        if (nextCheckout !== undefined && (existing.data.checkout ?? null) !== nextCheckout) {
+          recordQaWorkspace({ root: realRoot, issue, head, scope, launchId, workspace: existing.path, checkout: nextCheckout ?? undefined });
+        }
         return existing.path;
       }
       need(!safeLstat(existing.path), 'QA workspace: recorded path is not an owned canonical directory');
@@ -235,7 +287,7 @@ export function createQaCopy({ root, issue, head, base, mode, scope = 'task', la
       fs.renameSync(partial, copy);
     });
   } catch (error) { try { fs.rmSync(partial, { recursive: true, force: true }); } catch {} throw error; }
-  sweepQaWorkspaces({ root: realRoot });
+  sweepQaWorkspaces({ root: realRoot, excludeLaunchId: runId });
   return { workspace, copy, tmp, home, checkedHead, evidence, launchId: runId };
 }
 
@@ -286,7 +338,6 @@ export function cleanQaWorkspaces({ root, issue, head, scope, launchId, busy } =
   const realRoot = fs.realpathSync(root);
   const records = listWorkspaceRecords(realRoot, { issue, head, launchId });
   if (!records.length) return { issue, removed: 0, kept: 0, results: [] };
-  const snapshot = busy === undefined ? readBusySnapshot() : busy;
   const results = [];
   for (const rec of records) {
     const row = cleanQaWorkspace({
@@ -295,7 +346,7 @@ export function cleanQaWorkspaces({ root, issue, head, scope, launchId, busy } =
       head: rec.head,
       ...(scope !== undefined ? { scope } : {}),
       launchId: rec.launchId,
-      busy: snapshot,
+      ...(busy !== undefined ? { busy } : {}),
     });
     if (row) results.push(row);
   }
@@ -303,7 +354,7 @@ export function cleanQaWorkspaces({ root, issue, head, scope, launchId, busy } =
   return { issue, removed, kept: results.length - removed, results };
 }
 
-export function sweepQaWorkspaces({ root, issue, busy } = {}) {
+export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {
   const rows = [];
   const logError = (error, issueKey = issue ?? null) => {
     rows.push(appendCleanupLog(root, {
@@ -326,20 +377,40 @@ export function sweepQaWorkspaces({ root, issue, busy } = {}) {
     const records = listWorkspaceRecords(realRoot, { onError: logError });
     const candidates = [];
     for (const rec of records) {
+      if (excludeLaunchId && rec.launchId === excludeLaunchId) continue;
       if (issue !== undefined && rec.issue === issue) {
         candidates.push(rec);
         continue;
       }
       let data;
-      try { data = JSON.parse(fs.readFileSync(rec.recordFile, 'utf8')); } catch { continue; }
+      try { data = JSON.parse(fs.readFileSync(rec.recordFile, 'utf8')); }
+      catch (error) {
+        rows.push(appendCleanupLog(realRoot, {
+          at: new Date().toISOString(),
+          issue: rec.issue,
+          attempt: null,
+          launchId: rec.launchId,
+          path: rec.recordFile,
+          action: 'keep',
+          reason: `unreadable workspace record: ${oneLine(error)}`,
+          files: 0,
+          bytes: 0,
+        }));
+        continue;
+      }
       if (typeof data?.checkout === 'string' && path.isAbsolute(data.checkout) && isPathAbsent(data.checkout)) {
         candidates.push(rec);
       }
     }
     if (!candidates.length) return rows;
-    const snapshot = busy === undefined ? readBusySnapshot() : busy;
     for (const item of candidates) {
-      const row = cleanQaWorkspace({ root: realRoot, issue: item.issue, head: item.head, launchId: item.launchId, busy: snapshot });
+      const row = cleanQaWorkspace({
+        root: realRoot,
+        issue: item.issue,
+        head: item.head,
+        launchId: item.launchId,
+        ...(busy !== undefined ? { busy } : {}),
+      });
       if (row) rows.push(row);
     }
     return rows;
@@ -367,10 +438,21 @@ export function cleanQaWorkspace({ root, issue, head, scope, launchId, busy } = 
       return err ? keep(`record unlink failed: ${err}`, { path: target }) : record({ path: target, action: 'remove', reason: 'qa workspace absent; record removed' });
     }
     if (!isOwnedCanonicalDir(target)) return keep('not a real canonical directory of current user', { path: target });
+    const identityReason = () => {
+      if (checked.data.dev !== undefined || checked.data.ino !== undefined) {
+        const id = dirIdentity(target);
+        return id && id.dev === checked.data.dev && id.ino === checked.data.ino ? null : 'workspace identity mismatch';
+      }
+      return hasLegacyMonoProof(realRoot, target, { issue, head, launchId }) ? null : 'legacy workspace lacks Mono copy proof';
+    };
+    const badIdBefore = identityReason();
+    if (badIdBefore) return keep(badIdBefore, { path: target });
+    const stats = measureTree(target);
     const busyCheck = checkBusy(target, busy === undefined ? readBusySnapshot() : busy, 'qa workspace');
     if (!busyCheck.ok) return keep(busyCheck.reason, { path: target });
-    const stats = measureTree(target);
     if (!isOwnedCanonicalDir(target)) return keep('workspace changed before remove', { path: target });
+    const badIdFinal = identityReason();
+    if (badIdFinal) return keep(badIdFinal, { path: target });
     try { fs.rmSync(target, { recursive: true, force: true }); } catch (e) { return keep(`remove failed: ${oneLine(e)}`, { path: target }); }
     if (hasEntry(target)) return keep('workspace still exists after remove', { path: target });
     const err = safeUnlink(file);
