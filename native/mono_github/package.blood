@@ -1,0 +1,9 @@
+Package {
+    name: "mono_github"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "mono_kit" }
+        Dep { name: "mono_settings" }
+    ]
+}

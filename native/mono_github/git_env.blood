@@ -1,0 +1,108 @@
+namespace mono_github
+
+@derive(std.Eq, std.Show)
+pub struct ShipErr {
+    pub is_pending: bool,
+    pub message: str,
+    pub http_status: Option<u16>,
+    pub stderr: str,
+}
+
+pub fn ship_fail(message: str) -> ShipErr {
+    ShipErr { is_pending: false, message: message.clone(), http_status: .None, stderr: "" }
+}
+
+pub fn ship_pending(message: str) -> ShipErr {
+    ShipErr { is_pending: true, message: message.clone(), http_status: .None, stderr: "" }
+}
+
+pub fn ship_pending_http(message: str, status: Option<u16>, stderr: str = "") -> ShipErr {
+    ShipErr { is_pending: true, message: message.clone(), http_status: status, stderr: stderr.clone() }
+}
+
+pub fn ship_from_cmd(e: mono_kit.CmdError) -> ShipErr {
+    ship_fail(e.message)
+}
+
+pub fn extract_http_status(text: str) -> Option<u16> {
+    let m = mono_kit.compile_re("HTTP ([0-9]{3})") catch { mono_kit.CmdError { .. } => return .None }
+    let .Some(caps) = m.captures(text) else { return .None }
+    let .Some(sp) = caps.get(1u64) else { return .None }
+    let parsed = (try std.num.parse_u64(text[sp.lo..sp.hi])).ok() ?? 0u64
+    if parsed >= 100u64 && parsed <= 999u64 { .Some(parsed.to_u16()) } else { .None }
+}
+
+pub fn run_gh_raw(args: Vec<str>, timeout_ms: u64 = 120_000u64, cwd: str = "") -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ShipErr } {
+    let env = mono_kit.with_working_git_path()
+    let out = mono_kit.run_cmd("gh", args, mono_kit.RunOptions { cwd: cwd.clone(), env, timeout_ms }) catch {
+        e => fail ship_fail(e.message),
+    }
+    if out.timed_out {
+        fail ShipErr { is_pending: true, message: "gh command timed out", http_status: .None, stderr: out.stderr }
+    }
+    if out.exit_code != .Some(0u8) {
+        let status = extract_http_status(out.stderr)
+        let msg = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "gh command failed" }
+        fail ShipErr { is_pending: false, message: msg, http_status: status, stderr: out.stderr }
+    }
+    out.stdout.trim()
+}
+
+pub fn run_gh_json(args: Vec<str>, timeout_ms: u64 = 120_000u64, cwd: str = "") -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ShipErr } {
+    let raw = run_gh_raw(args, timeout_ms, cwd)?
+    let text = if raw.is_empty() { "null" } else { raw }
+    mono_kit.parse_json(text) catch { e => fail ship_fail(e.message) }
+}
+
+pub fn run_gh_snapshot(args: Vec<str>, deadline_ns: Option<u64>) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
+    let timeout_ms: u64 = 60_000u64
+    if deadline_ns is .Some(dl) {
+        let now = std.sys.Clock.now()
+        if now >= dl { fail ship_pending("GitHub evidence read timed out; repeat the PR check") }
+        let rem_ms = (dl - now) / 1_000_000u64
+        let eff = if rem_ms == 0u64 { 1u64 } else { rem_ms }
+        timeout_ms = if eff < 60_000u64 { eff } else { 60_000u64 }
+    }
+    let env = mono_kit.with_working_git_path()
+    let out = mono_kit.run_cmd("gh", args, mono_kit.RunOptions { cwd: "", env, timeout_ms }) catch {
+        e => {
+            if deadline_ns is .Some(dl) {
+                if std.sys.Clock.now() >= dl { fail ship_pending("GitHub evidence read timed out; repeat the PR check") }
+            }
+            fail ship_pending("GitHub read unavailable: ${e.message}")
+        },
+    }
+    if out.timed_out { fail ship_pending("GitHub evidence read timed out; repeat the PR check") }
+    if deadline_ns is .Some(dl) {
+        if std.sys.Clock.now() >= dl { fail ship_pending("GitHub evidence read timed out; repeat the PR check") }
+    }
+    if out.exit_code != .Some(0u8) {
+        let resp_opt = (try std.json.Value.parse(out.stdout)).ok()
+        let status: Option<u16> = match resp_opt {
+            .Some(resp) => {
+                let from_num: Option<u16> = match mono_settings.obj_get(resp, "status") {
+                    .Some(sv) => match mono_settings.as_js_safe_int(sv) {
+                        .Some(n) => if n >= 100i64 && n <= 999i64 { Option.Some(n.to_u16()) } else { Option.None },
+                        .None => match sv.as_str() {
+                            .Some(ss) => {
+                                let p = (try std.num.parse_u64(ss.trim())).ok() ?? 0u64
+                                if p >= 100u64 && p <= 999u64 { Option.Some(p.to_u16()) } else { Option.None }
+                            },
+                            .None => Option.None,
+                        },
+                    },
+                    .None => Option.None,
+                }
+                opt_or(move from_num, extract_http_status(out.stderr))
+            },
+            .None => extract_http_status(out.stderr),
+        }
+        let fallback = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "gh command failed" }
+        let detail = match resp_opt { .Some(resp) => mono_kit.json_str(resp, "message") ?? fallback, .None => fallback }
+        let status_part = match status { .Some(code) => " (HTTP $code)", .None => "" }
+        fail ship_pending_http("GitHub read unavailable$status_part: $detail", status, out.stderr)
+    }
+    std.json.Value.parse(out.stdout) catch {
+        std.json.Bad { .. } => fail ship_pending("GitHub read unavailable: invalid JSON"),
+    }
+}
