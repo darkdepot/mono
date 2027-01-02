@@ -52,28 +52,69 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 Для отката в Claude Code и отдельного шага Antigravity см.
 [инструкцию](references/install.md#plugin-updates).
 
-## В следующем выпуске
+## Обновление до 0.113.0
 
-- **Короткая структурная проверка правил, удаление `references/contracts/` и сжатый `HANDBOOK.md` (MONO-1504):**
-  - `scripts/validate-workflow.mjs` срезан до структурных проверок (манифесты плагина, живые ссылки между файлами, схема `.agents/mono.config.json` и frontmatter скиллов); пины на прозу, заголовки, лимиты слов, `MACHINE_TOKENS` и SHA-256 отпечатки контрактов убраны, а реальные поведенческие тесты перенесены в целевые тестовые файлы.
-  - Удалены дублирующие файлы `references/contracts/{project,prd,tech-spec,issue}.md`, индекс `references/artifact-contracts.md`, указатели совместимости `references/artifact-quality.md` и `references/questioning.md`, а также `scripts/lint-mono-artifacts.mjs`; единственный источник правды для каждого артефакта — его шаблон в `templates/` и скилл-владелец.
-  - `HANDBOOK.md` сжат до короткой карты-индекса со ссылками на скиллы, справки и команды; `docs-check` перенесён из обязательного шага каждого PR в запуск при правке `docs/` и синхронизации вики; `read-budget` (в Node и `bin/mono`) стал диагностическим отчётом размеров без хронических `WARNING` на устаревших потолках. Новый формат вывода `read-budget` требует обновлённого `bin/mono` или снятой переменной `MONO_BIN`, если она указывает на старый бинарник.
-  - Настройки продукта `.agents/mono.config.json` править не нужно; откат — установка предыдущего тега по инструкции выше.
-- **Удалены проверки прозы, `wave-cost`, `repair-machine` и лишние служебные запуски оркестратора (MONO-1505):**
-  - Удалены `scripts/prose-check.mjs`, `scripts/wave-cost.mjs`, неиспользуемые парсеры логов `scripts/legacy-worker-logs.mjs` и `scripts/token-usage.mjs`, `references/repair-machine.md` и устаревшие режимы `mono:review`; `skills/review/` сокращён до независимого код-ревью PR другой моделью (2 строгих круга + 1 `recheck-only`) и добровольного второго мнения.
-  - Сжаты `references/writing.md` (строка «От владельца: …» ставится в комментариях, апдейтах и статусах, но не в описании проекта), `references/owner-dialog.md` (убрана проверка отпечатка `OWNER_DIALOG_SHA256` в `scripts/skills-trace.mjs`) и `skills/orchestrator/` (без ежеходного `pack-releases.mjs current`, автоматического `settings-check.mjs` на входе и рутинного обхода `icon: null` на `resume`).
-  - `scripts/settings-check.mjs` упрощён для запуска только по явному запросу без токенов согласия (`--consent`, `--branch-consent`) и файла отказов `refusals.json`; `settings-show.mjs`, валидация конфигов и совместимость со старыми ключами `.agents/mono.config.json` сохранены.
-  - Настройки продукта `.agents/mono.config.json` и записи в Linear править не нужно; откат — установка предыдущего тега по инструкции выше.
-- **Прямая запись идеи, согласия, пакета и дизайна без `idea-gate` и `skills-records` (MONO-1506):**
-  - Удалены `scripts/idea-gate.mjs`, `scripts/skills-records.mjs`, `scripts/linear-readback.mjs`, их тесты и фикстуры. Запись идеи, согласия, пакета, дизайна и Tech Spec идёт напрямую в Linear без локальных JSON-дампов MCP, `sha256`-хэшей текстовых записей, дублирования тела в `mono-idea-snapshot` и обязательного обратного чтения при успехе MCP (отпечаток `images` для архива PNG/JSON макетов сохранён).
-  - Сжаты справки записи `skills/idea/references/record.md`, `skills/handoff/references/record.md`, `skills/design/references/approval.md` и `skills/tech-evaluation/references/spec.md`; закреплена дословная запись утверждённого описания (+ только названная мелкая поправка), актуальная строка ведущего «Ведёт сессия проекта.» / «Ведёт владелец.» и правило чтения старых записей (`Ведёт оркестратор.`, `mono-idea: approved`, `mono-package: start`, `mono-design`).
-  - Снимок макетов для QA (`qa.mjs design-snapshot`) работает без `idea-gate.mjs`. Прежние ключи `ideaGate`, `researchGate` и `discoveryGate` в `.agents/mono.config.json` других продуктов принимаются без ошибок и предупреждений; править конфиги продуктов не нужно.
-- **Тонкий `mono:qa` без сертификатов, пошагового прогресса и обратного скачивания видео (MONO-1507):**
-  - Удалены устаревший протокол недоверенного воркера QA (`scripts/qa-certificate.mjs`, `scripts/qa-publication.mjs`, `scripts/qa-progress.mjs`, `scripts/qa-claude-verification.mjs`, `scripts/qa-publication-supervisor.mjs`, `references/qa-claude-launch.md`), команды `qa.mjs open`/`publish`/`progress`/`publication-body`/`confirm-publication`/`state-write`/`rollback-check`, отказ на симлинках `/tmp` и обратное скачивание видео после загрузки.
-  - `skills/qa/SKILL.md`, `skills/qa/templates/qa-output.md` и `skills/qa/references/qa-skills.md` сжаты; `references/qa-recipes.md` разрезан на короткий индекс и отдельные рецепты платформ `references/qa-recipes/{web,mobile,macos,terminal}.md` (транзитивный read-budget `mono:qa` снижен с ~208 КБ до ≤35 КБ с рецептом одной платформы).
-  - `scripts/orchestrator/qa.mjs` сохраняет полезные утилиты (`copy` без `--launch-id`, `video`, `release-scope`, `design-snapshot`, `screen-*`, `live-run`, `polish-remarks`, `close-polish`, `sleep-check`); `sim-seats.mjs`, `qa-screen.mjs` и `qa-sleep.mjs` сохранены.
-  - Для ещё не слитого рискованного PR при `qa.beforeMerge !== false` `scripts/deploy.mjs` принимает только явное поле `qa: { verdict: "passed", head, report }` в самом запросе слияния (прежний сертификат `mono-qa certificate` и сохранённый `gate.json` слияние не открывают); чтение прежних сертификатов остаётся для закрытия уже слитых задач и списков замечаний.
-  - Настройки продукта `.agents/mono.config.json` и существующие записи в Linear править не нужно; откат — установка предыдущего тега по инструкции выше.
+Это облегчённый выпуск Mono: меньше церемоний и объёма правил на каждом этапе, два пути в `mono:discovery` с передачей реальных случаев до исполнителя и QA, прямая запись артефактов в Linear, тонкий `mono:qa` без протокола сертификатов и короткая структурная проверка репозитория. При переходе с версии старше `0.112.0` сначала выполните раздел `0.112.0`.
+
+### Что сделать при обновлении с 0.112.0
+
+- **В Linear Workbench:** с `0.112.0` обновление идёт штатно через очередь из копии тега `v0.113.0`:
+
+  ```bash
+  PRODUCT_STATE="$(node scripts/mono-home.mjs installer)"
+  node scripts/pack-update.mjs enqueue --tag v0.113.0 \
+    --repo "$PWD" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG"
+  node scripts/pack-update.mjs status --root "$PRODUCT_STATE"
+  ```
+
+  Если на машине нет постоянной копии Mono с конфигом, опустите вместе `--config "$PRODUCT_CONFIG"` и `--repo "$PWD"`; если пользуетесь Antigravity, добавьте `--antigravity`.
+- **Если на машине только CLI без Workbench:** в Claude Code выполните команды обновления маркетплейса и плагина из начала файла; в Codex — из копии тега `v0.113.0`:
+
+  ```bash
+  node scripts/pack-releases.mjs publish --repo "$PWD" --tag v0.113.0
+  node scripts/codex-entry.mjs install
+  ```
+
+- **Если вручную задавали `MONO_BIN`:** снимите переменную или обновите локальный бинарник — иначе `bin/mono` продолжит вызывать бинарник от `0.112.0`. Без `MONO_BIN` скрипт `bin/mono` сам скачает и проверит бинарник `v0.113.0` после публикации тега.
+
+  ```bash
+  unset MONO_BIN
+  ```
+
+### Что сломается, если ничего не делать
+
+- **Допуск рискованных PR в `scripts/deploy.mjs merge`:** для ещё не слитого рискованного PR при `qa.beforeMerge !== false` команда теперь принимает только явное поле `qa: { verdict: "passed", head, report }` в самом запросе слияния. Прежний сертификат `mono-qa certificate` и сохранённый `gate.json` слияние больше не открывают.
+- **Устаревший бинарник в `MONO_BIN`:** если переменная указывает на старый бинарник, `bin/mono read-budget` выведет прежний формат с лишними предупреждениями и разойдётся с проверками `0.113.0`.
+- **Удалённые скрипты, подкоманды и флаги** (затронет только тех, кто вызывает их вручную или из своих скриптов):
+  - удалены `scripts/idea-gate.mjs`, `scripts/skills-records.mjs`, `scripts/linear-readback.mjs`, `scripts/lint-mono-artifacts.mjs`, `scripts/prose-check.mjs`, `scripts/wave-cost.mjs`, `scripts/legacy-worker-logs.mjs`, `scripts/token-usage.mjs`;
+  - удалены протокол сертификатов и публикации QA (`scripts/qa-certificate.mjs`, `scripts/qa-publication.mjs`, `scripts/qa-progress.mjs`, `scripts/qa-claude-verification.mjs`, `scripts/qa-publication-supervisor.mjs`), подкоманды `qa.mjs` (`open`, `publish`, `progress`, `publication-body`, `confirm-publication`, `state-write`, `rollback-check`) и флаг `--launch-id` у `qa.mjs copy`;
+  - убраны флаги `--consent` / `--branch-consent` в `scripts/settings-check.mjs` (и файл `refusals.json`) и неиспользуемые флаги `--delivery-root` / `--delivery-issue` в `scripts/agent-launch.mjs`;
+  - удалены устаревшие режимы `mono:review` (проверка готовности входов и качества документов — остались только код-ревью PR `code` и добровольное второе мнение) и дублирующие файлы `references/contracts/`, `references/artifact-contracts.md`, `references/artifact-quality.md`, `references/questioning.md`, `references/repair-machine.md`, `references/qa-claude-launch.md`.
+
+### Что старые настройки и записи продолжают читаться
+
+- **Настройки продуктов (`.agents/mono.config.json`) править не нужно:** прежние ключи `ideaGate`, `researchGate` и `discoveryGate` (как и устаревшие ключи из прошлых выпусков) принимаются схемой без ошибок и предупреждений.
+- **Существующие записи в Linear не переписываются:** старые комментарии `Ведёт оркестратор.`, `mono-idea: approved`, `mono-package: start`, `mono-design`, уже созданные задачи и PRD, а также прежние отчёты `mono-qa certificate` (для закрытия уже слитых задач и списков замечаний) продолжают читаться как раньше.
+
+### Технические подробности
+
+- **Два пути в `mono:discovery` и сквозные случаи (MONO-1501, MONO-1502):** короткий путь до 6 тыс. знаков для ясных проектов и полный до 15 тыс. со сверкой свежего кода, 100% проверкой обещаний владельца, коротким файлом реальных случаев и обязательным слепым критиком с кодом; нарезка переносит случаи и пороги в «Готово, когда» задач, QA берёт их в ожидания, а ремонт обновляет файл случаев и затронутые задачи.
+- **Структурная проверка и сжатый справочник (MONO-1504, MONO-1505):** `scripts/validate-workflow.mjs` проверяет только структуру (манифесты, живые ссылки, `.agents/mono.config.json`, frontmatter скиллов); `HANDBOOK.md` сжат до карты-индекса; `docs-check` переведён в запуск при правке `docs/` и синхронизации вики; `read-budget` (Node и `bin/mono`) стал диагностическим отчётом размеров; `skills/orchestrator/` больше не гоняет ежеходный `pack-releases.mjs current`, автоматический `settings-check.mjs` на входе и обход `icon: null` на `resume`.
+- **Прямая запись в Linear (MONO-1506):** запись идеи, согласия, пакета, дизайна и Tech Spec идёт напрямую без локальных JSON-дампов MCP, `sha256` текстовых записей, `mono-idea-snapshot` и обязательного обратного чтения (отпечаток `images` для архива макетов сохранён; `qa.mjs design-snapshot` отцеплен от `idea-gate.mjs`).
+- **Тонкий `mono:qa` (MONO-1507):** рецепты разделены на индекс `references/qa-recipes.md` и платформенные файлы `references/qa-recipes/{web,mobile,macos,terminal}.md`; `qa.mjs` сохраняет `copy`, `video`, `release-scope`, `design-snapshot`, `screen-*`, `live-run`, `polish-remarks`, `close-polish`, `sleep-check`, а также `sim-seats.mjs`, `qa-screen.mjs` и `qa-sleep.mjs`.
+- **Мелкие правки (MONO-1510, MONO-1511, MONO-1513):** убраны остатки фонового запуска из `references/owner-dialog.md` и `scripts/agent-launch.mjs`, уточнена инструкция `0.112.0` в `UPGRADING.md`, а в `wiki-sync` добавлены до трёх попыток чтения из GitHub с паузами 2 и 5 секунд.
+
+### Как откатиться
+
+Запустите установщик из копии тега `v0.112.0` (для CLI без Workbench используйте команды из начала файла с `v0.112.0`):
+
+```bash
+PRODUCT_STATE="$(node scripts/mono-home.mjs installer)"
+node scripts/pack-install.mjs --tag v0.112.0 \
+  --repo "$PWD" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG"
+```
+
+Если на машине нет постоянной копии Mono с конфигом, опустите вместе `--config "$PRODUCT_CONFIG"` и `--repo "$PWD"`; если пользуетесь Antigravity, добавьте `--antigravity`. Настройки `.agents/mono.config.json` при обновлении не меняются и совместимы с `0.112.0`.
 
 ## Обновление до 0.112.0
 
