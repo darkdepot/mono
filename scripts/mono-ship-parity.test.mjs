@@ -1,0 +1,358 @@
+import test, { after } from './test-fixtures/shard.mjs';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { findBlood, REPO_ROOT } from './mono-parity.mjs';
+import { evaluateShip, filterEnforcedRulesetChecks, latestChecksForHead, readShipSnapshot, ShipPending } from './pr-checks.mjs';
+import { publishGreptileDecision } from './greptile-ship.mjs';
+import { shipReportFromPr } from './ship-certificate.mjs';
+import { pushesTo } from './pr-publications.mjs';
+
+const FIXTURE_FILE = path.join(REPO_ROOT, 'scripts/test-fixtures/ship-parity.json');
+const LEGACY_SCRIPT = path.join(REPO_ROOT, 'scripts/ship-pr.mjs');
+const SCHEMA_URL = new URL('./test-fixtures/graphql-schema.mjs', import.meta.url).href;
+
+let tempBinDir = null;
+function resolveExactBin() {
+  if (process.env.MONO_BIN) {
+    const bin = path.resolve(process.env.MONO_BIN);
+    assert.ok(fs.existsSync(bin), `MONO_BIN does not exist: ${bin}`);
+    return { bin, skipReason: null };
+  }
+  const blood = findBlood();
+  if (!blood) {
+    const requireNative = Boolean(
+      (process.env.CI && process.env.CI !== '0' && process.env.CI !== 'false') ||
+      process.env.MONO_REQUIRE_NATIVE_PARITY === '1',
+    );
+    if (requireNative) {
+      throw new Error('live native parity cannot be skipped in CI: MONO_BIN is unset and blood compiler is unavailable');
+    }
+    return { bin: null, skipReason: 'MONO_BIN is unset and blood compiler is unavailable; live native ship parity skipped' };
+  }
+  tempBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-parity-bin-'));
+  const built = path.join(tempBinDir, 'mono');
+  const buildRes = spawnSync(blood, ['build', 'mono_cli.main', '-o', built], {
+    cwd: path.join(REPO_ROOT, 'native'),
+    encoding: 'utf8',
+  });
+  assert.equal(buildRes.status, 0, `blood build mono_cli.main failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
+  return { bin: built, skipReason: null };
+}
+
+let cachedNativeEnv = null;
+function getNativeEnv() {
+  if (cachedNativeEnv) return cachedNativeEnv;
+  cachedNativeEnv = resolveExactBin();
+  return cachedNativeEnv;
+}
+after(() => { if (tempBinDir) fs.rmSync(tempBinDir, { recursive: true, force: true }); });
+
+const fixture = JSON.parse(fs.readFileSync(FIXTURE_FILE, 'utf8'));
+const expand = (val) => {
+  if (typeof val === 'string') {
+    return val
+      .replaceAll('$HEAD', fixture.head)
+      .replaceAll('$OLDER', fixture.older)
+      .replaceAll('$BASETIP', fixture.baseTip)
+      .replaceAll('$MERGEBASE', fixture.mergeBase);
+  }
+  if (Array.isArray(val)) return val.map(expand);
+  if (val && typeof val === 'object') {
+    return Object.fromEntries(Object.entries(val).map(([k, v]) => [k, expand(v)]));
+  }
+  return val;
+};
+
+function setupMockGh(dir, scenario) {
+  const stateFile = path.join(dir, 'gh-state.json');
+  const scenarioFile = path.join(dir, 'gh-scenario.json');
+  fs.writeFileSync(scenarioFile, JSON.stringify(scenario));
+  fs.writeFileSync(stateFile, JSON.stringify({ calls: [], ready: false, editedBody: null, postedComments: [...(scenario.issueComments ?? [])] }));
+  const ghPath = path.join(dir, 'gh');
+  fs.writeFileSync(ghPath, `#!${process.execPath}
+(async () => {
+  const fs = require('node:fs');
+  const s = JSON.parse(fs.readFileSync(${JSON.stringify(scenarioFile)}, 'utf8'));
+  const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
+  const save = () => fs.writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(st));
+  const args = process.argv.slice(2);
+  st.calls.push(args);
+  save();
+  const send = v => { process.stdout.write(JSON.stringify(v) + '\\n'); process.exit(0); };
+  const fail = (status, msg) => {
+    process.stdout.write(JSON.stringify({ status: String(status), message: msg }) + '\\n');
+    process.stderr.write('gh: ' + msg + ' (HTTP ' + status + ')\\n');
+    process.exit(1);
+  };
+  if (args[0] === 'pr' && args[1] === 'ready') {
+    st.ready = true;
+    save();
+    process.exit(0);
+  }
+  if (args[0] === 'pr' && args[1] === 'edit') {
+    const idx = args.indexOf('--body-file');
+    if (idx >= 0 && args[idx + 1]) st.editedBody = fs.readFileSync(args[idx + 1], 'utf8');
+    save();
+    process.exit(0);
+  }
+  if (args[0] === 'pr' && args[1] === 'comment') {
+    const idx = args.indexOf('--body');
+    const body = idx >= 0 ? args[idx + 1] : '';
+    const c = { id: st.postedComments.length + 1, node_id: 'IC_' + (st.postedComments.length + 1), body, html_url: 'https://github.com/owner/repo/pull/12#issuecomment-' + (st.postedComments.length + 1), created_at: '2026-12-23T10:05:00Z', user: { login: 'owner' } };
+    st.postedComments.push(c);
+    save();
+    process.exit(0);
+  }
+  const query = args.find(a => a.startsWith('query=')) || '';
+  if (query) {
+    const { assertValidGithubGraphql } = await import(${JSON.stringify(SCHEMA_URL)});
+    try { assertValidGithubGraphql(query.slice('query='.length)); }
+    catch (err) {
+      process.stdout.write(JSON.stringify({ errors: [{ message: err.message }] }) + '\\n');
+      process.stderr.write(err.message + '\\n');
+      process.exit(1);
+    }
+  }
+  if (args.includes('POST') && args.some(a => a.includes('/issues/') && a.endsWith('/comments'))) {
+    const bodyArg = args.find(a => a.startsWith('body=')) || '';
+    const body = bodyArg.slice('body='.length);
+    const c = { id: st.postedComments.length + 1, node_id: 'IC_' + (st.postedComments.length + 1), body, html_url: 'https://github.com/owner/repo/pull/12#issuecomment-' + (st.postedComments.length + 1), created_at: '2026-12-23T10:05:00Z', user: { login: 'owner' } };
+    st.postedComments.push(c);
+    save();
+    send(c);
+  }
+  if (args.includes('user')) send({ login: 'owner' });
+  if (args.some(a => a.includes('/compare/'))) send({ merge_base_commit: { sha: s.mergeBase } });
+  const contentsArg = args.find(a => a.includes('/contents/'));
+  if (contentsArg) {
+    const wantNames = s.baseConfigFiles ?? ['.agents/mono.config.json'];
+    const matched = wantNames.find(name => contentsArg.includes('/contents/' + name + '?ref=' + s.mergeBase));
+    if (matched && s.baseConfig !== undefined) {
+      send({ type: 'file', encoding: 'base64', content: Buffer.from(JSON.stringify(s.baseConfig)).toString('base64') });
+    }
+    if (contentsArg.includes('/contents/.greptile/config.json?ref=' + s.mergeBase) && s.baseGreptileConfig !== undefined) {
+      send({ type: 'file', encoding: 'base64', content: Buffer.from(JSON.stringify(s.baseGreptileConfig)).toString('base64') });
+    }
+    fail(404, 'Not Found');
+  }
+  const rulesetArg = args.find(a => /\\/rulesets\\/\\d+$/.test(a));
+  if (rulesetArg) {
+    const id = rulesetArg.split('/').at(-1);
+    const entry = (s.rulesets || {})[id];
+    if (!entry) fail(404, 'Not Found');
+    if (entry.status) fail(entry.status, 'ruleset error');
+    send(entry);
+  }
+  if (args.some(a => a.includes('/rules/branches/'))) {
+    if (s.rulesStatus) fail(s.rulesStatus, 'rules unavailable');
+    send(s.rules || []);
+  }
+  if (args.some(a => a.includes('/issues/') && a.endsWith('/comments'))) send([st.postedComments]);
+  if (args.some(a => a.includes('/pulls/') && a.endsWith('/comments'))) send([s.reviewComments || []]);
+  if (args.some(a => a.includes('/pulls/') && a.endsWith('/reviews'))) send([s.reviews || []]);
+  if (args.some(a => /repos\\/[^/]+\\/[^/]+\\/pulls\\/\\d+$/.test(a))) {
+    send({
+      number: 12,
+      state: s.prState ?? 'open',
+      draft: s.draftBeforeReady ? !st.ready : false,
+      head: { sha: s.restPrHead ?? s.head, ref: s.pr?.ref ?? 'sasha/mono-1556' },
+      title: s.pr?.title ?? 'MONO-1556 test',
+      html_url: 'https://github.com/owner/repo/pull/12',
+      body: s.pr?.body ?? '',
+      user: { login: 'owner' },
+      created_at: '2026-12-23T08:00:00Z',
+    });
+  }
+  if (query.includes('statusCheckRollup')) {
+    if (s.rollupNull) {
+      send({ data: { repository: { object: { committedDate: '2026-12-23T00:00:00Z', statusCheckRollup: null } } } });
+    }
+    const nodes = (s.checks || []).map(c => {
+      if (c.__typename === 'CheckRun') {
+        return {
+          startedAt: '2026-12-23T10:00:00Z',
+          completedAt: c.status === 'COMPLETED' ? '2026-12-23T10:01:00Z' : null,
+          databaseId: 1,
+          ...c,
+          checkSuite: { commit: { oid: c.head ?? s.head }, app: { slug: 'github-actions', databaseId: 15368 }, ...(c.checkSuite || {}) },
+        };
+      }
+      return { createdAt: '2026-12-23T10:00:00Z', ...c };
+    });
+    send({ data: { repository: { object: { committedDate: '2026-12-23T00:00:00Z', statusCheckRollup: { contexts: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+  }
+  if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+  if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: s.threads || [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+  const isDraft = s.draftBeforeReady ? !st.ready : false;
+  const mergeStateStatus = st.ready
+    ? (s.mergeStateAfterReady ?? 'CLEAN')
+    : (isDraft ? 'DRAFT' : (s.mergeStateAfterReady ?? 'CLEAN'));
+  send({
+    data: {
+      repository: {
+        pullRequest: {
+          headRefOid: s.head,
+          headRefName: s.pr?.ref ?? 'sasha/mono-1556',
+          title: s.pr?.title ?? 'MONO-1556 test',
+          createdAt: '2026-12-23T00:00:00Z',
+          updatedAt: '2026-12-23T10:01:00Z',
+          state: 'OPEN',
+          isDraft,
+          author: { login: 'owner' },
+          mergeStateStatus,
+          mergeable: s.mergeable ?? 'MERGEABLE',
+          baseRefName: 'main',
+          baseRefOid: s.baseTip,
+          baseRef: { branchProtectionRule: s.branchProtectionRule ?? null },
+        },
+      },
+    },
+  });
+})();
+`, { mode: 0o755 });
+  return () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+}
+
+function runScenario(runner, c, scratchRoot) {
+  const dir = fs.mkdtempSync(path.join(scratchRoot, `${c.id}-`));
+  const scenario = expand({
+    head: fixture.head,
+    older: fixture.older,
+    baseTip: fixture.baseTip,
+    mergeBase: fixture.mergeBase,
+    ...c,
+  });
+  const readState = setupMockGh(dir, scenario);
+  const workDir = path.join(dir, 'work');
+  fs.mkdirSync(workDir, { recursive: true });
+  if (scenario.config) {
+    const cfgPath = path.join(workDir, scenario.config.file);
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify(scenario.config.data));
+  }
+  const extraArgs = [...scenario.args];
+  if (scenario.command === 'body') {
+    const authorFile = path.join(dir, 'author.md');
+    fs.writeFileSync(authorFile, scenario.authorText ?? '');
+    extraArgs.push('--file', authorFile, '--worktree', workDir);
+  }
+  const env = { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}`, MONO_PACK_ROOT: REPO_ROOT };
+  const res = runner(scenario.command, extraArgs, { cwd: workDir, env, encoding: 'utf8' });
+  const state = readState();
+  return { res, state, scenario };
+}
+
+assert.equal(fixture.cases.length, 31, 'expected 31 scenarios in ship-parity.json');
+for (const c of fixture.cases) {
+  test(`ship-parity: ${c.id}`, (t) => {
+    const nativeEnv = getNativeEnv();
+    if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-parity-run-'));
+    t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+    const hasLegacy = fs.existsSync(LEGACY_SCRIPT);
+
+    const runNative = (cmd, args, opts) => spawnSync(nativeEnv.bin, ['ship', cmd, ...args], opts);
+    const runLegacy = (cmd, args, opts) => spawnSync(process.execPath, [LEGACY_SCRIPT, cmd, ...args], opts);
+
+    const nat = runScenario(runNative, c, scratch);
+    const exp = nat.scenario.expect;
+    assert.equal(nat.res.status, exp.status, `${c.id}: exit mismatch (got ${nat.res.status})\nstdout: ${nat.res.stdout}\nstderr: ${nat.res.stderr}`);
+    if (exp.stdout !== undefined) assert.equal(nat.res.stdout, exp.stdout, `${c.id}: stdout mismatch`);
+    if (exp.json !== undefined) assert.deepEqual(JSON.parse(nat.res.stdout), exp.json, `${c.id}: JSON output mismatch`);
+    if (exp.ship !== undefined) {
+      const parsed = JSON.parse(nat.res.stdout);
+      assert.equal(parsed.ship, exp.ship, `${c.id}: ship status mismatch (${nat.res.stdout})`);
+      if (exp.shipReason !== undefined) assert.equal(parsed.shipReason, exp.shipReason, `${c.id}: shipReason mismatch`);
+      if (exp.issue !== undefined) assert.equal(parsed.prReport.issue, exp.issue, `${c.id}: issue mismatch`);
+      if (exp.awaitingAfterReady !== undefined) assert.deepEqual(parsed.awaitingAfterReady, exp.awaitingAfterReady, `${c.id}: awaitingAfterReady mismatch`);
+    }
+    if (exp.readyCalled) assert.equal(nat.state.ready, true, `${c.id}: expected gh pr ready`);
+    if (exp.noMutations) {
+      assert.equal(nat.state.ready, false, `${c.id}: unexpected gh pr ready`);
+      assert.equal(nat.state.editedBody, null, `${c.id}: unexpected gh pr edit`);
+    }
+    if (exp.editedBodyEquals !== undefined) assert.equal(nat.state.editedBody, exp.editedBodyEquals, `${c.id}: edited body mismatch`);
+    for (const sub of exp.editedBodyContains ?? []) assert.ok((nat.state.editedBody ?? '').includes(sub), `${c.id}: edited body missing ${sub}`);
+    for (const sub of exp.editedBodyExcludes ?? []) assert.ok(!(nat.state.editedBody ?? '').includes(sub), `${c.id}: edited body unexpectedly contains ${sub}`);
+    for (const sub of exp.postedBodyContains ?? []) {
+      assert.ok(nat.state.postedComments.some((cm) => cm.body.includes(sub)), `${c.id}: posted comments missing ${sub}`);
+    }
+
+    if (hasLegacy) {
+      const leg = runScenario(runLegacy, c, scratch);
+      assert.equal(nat.res.status, leg.res.status, `${c.id}: native vs JS exit mismatch`);
+      assert.equal(nat.res.stdout, leg.res.stdout, `${c.id}: native vs JS stdout mismatch`);
+      assert.equal(nat.res.stderr, '', `${c.id}: native unexpectedly wrote stderr: ${nat.res.stderr}`);
+      assert.equal(nat.state.ready, leg.state.ready, `${c.id}: native vs JS ready call mismatch`);
+      assert.equal(nat.state.editedBody, leg.state.editedBody, `${c.id}: native vs JS editedBody mismatch`);
+      assert.deepEqual(
+        nat.state.postedComments.map((x) => x.body),
+        leg.state.postedComments.map((x) => x.body),
+        `${c.id}: native vs JS posted comments mismatch`,
+      );
+    }
+  });
+}
+
+test('manual Greptile matrix: none, unconfigured, explicit-bot, on-demand refusal, call-on-draft refusal, repeat refusal, and custom mention', (t) => {
+  const nativeEnv = getNativeEnv();
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-greptile-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const hasLegacy = fs.existsSync(LEGACY_SCRIPT);
+  const head = fixture.head;
+
+  const matrix = [
+    { id: 'mention-none', command: 'mention', args: ['--repo', 'owner/repo', '--pr', '12'], baseConfig: { orchestration: { ship: { greptile: { mode: 'none' } } } }, expectStatus: 0, expectStdout: '{"mentioned":false}\n' },
+    { id: 'mention-unconfigured', command: 'mention', args: ['--repo', 'owner/repo', '--pr', '12'], baseConfig: {}, expectStatus: 0, expectStdout: '{"mentioned":false}\n' },
+    { id: 'mention-explicit-bot', command: 'mention', args: ['--repo', 'owner/repo', '--pr', '12'], baseConfig: { orchestration: { ship: { botChecks: ['Greptile Review'] } } }, expectStatus: 0, expectStdout: `{"mentioned":true,"head":"${head}"}\n` },
+    { id: 'mention-on-demand-refused', command: 'mention', args: ['--repo', 'owner/repo', '--pr', '12'], baseConfig: { orchestration: { ship: { greptile: { mode: 'on-demand', audience: 'internal', securityReview: 'declined' } } } }, expectStatus: 1, expectStdout: 'ship-pr: fail: manual mention refused in Greptile on-demand; use decide\n' },
+    { id: 'mention-custom-devin', command: 'mention', args: ['--repo', 'owner/repo', '--pr', '12', '--mention', '@devin'], baseConfig: { orchestration: { ship: { greptile: { mode: 'none' } } } }, expectStatus: 0, expectStdout: `{"mentioned":true,"head":"${head}"}\n` },
+    { id: 'decide-empty-reason', command: 'decide', args: ['--repo', 'owner/repo', '--pr', '12', '--head', head, '--decision', 'skip', '--reason', '   '], baseConfig: { orchestration: { ship: { greptile: { mode: 'on-demand', audience: 'internal', securityReview: 'declined' } } } }, expectStatus: 1, expectStdout: 'ship-pr: fail: Greptile decision requires a nonempty reason\n' },
+    { id: 'decide-call-on-draft-refused', command: 'decide', args: ['--repo', 'owner/repo', '--pr', '12', '--head', head, '--decision', 'call', '--reason', 'Risky change'], draftBeforeReady: true, baseConfig: { orchestration: { ship: { greptile: { mode: 'on-demand', audience: 'internal', securityReview: 'declined' } } } }, expectStatus: 1, expectStdout: 'ship-pr: fail: Greptile call requires leaving draft first\n' },
+    { id: 'decide-call-on-ready-posts-both', command: 'decide', args: ['--repo', 'owner/repo', '--pr', '12', '--head', head, '--decision', 'call', '--reason', 'Risky change'], draftBeforeReady: false, baseConfig: { orchestration: { ship: { greptile: { mode: 'on-demand', audience: 'internal', securityReview: 'declined' } } } }, expectStatus: 0 },
+  ];
+
+  const runNative = (cmd, args, opts) => spawnSync(nativeEnv.bin, ['ship', cmd, ...args], opts);
+  const runLegacy = (cmd, args, opts) => spawnSync(process.execPath, [LEGACY_SCRIPT, cmd, ...args], opts);
+
+  for (const item of matrix) {
+    const nat = runScenario(runNative, item, scratch);
+    assert.equal(nat.res.status, item.expectStatus, `${item.id}: status=${nat.res.status} stdout=${nat.res.stdout} stderr=${nat.res.stderr}`);
+    if (item.expectStdout !== undefined) assert.equal(nat.res.stdout, item.expectStdout, `${item.id}: stdout mismatch`);
+    if (item.id === 'decide-call-on-ready-posts-both') {
+      assert.equal(nat.state.postedComments.length, 2);
+      assert.match(nat.state.postedComments[0].body, /mono:greptile decision/);
+      assert.match(nat.state.postedComments[1].body, new RegExp(`@greptileai review ${head}`));
+    }
+    if (hasLegacy) {
+      const leg = runScenario(runLegacy, item, scratch);
+      assert.equal(nat.res.status, leg.res.status, `${item.id}: native vs JS exit mismatch`);
+      assert.equal(nat.res.stdout, leg.res.stdout, `${item.id}: native vs JS stdout mismatch`);
+      assert.equal(nat.res.stderr, leg.res.stderr, `${item.id}: native vs JS stderr mismatch`);
+    }
+  }
+});
+
+test('remaining JS libraries (pr-checks, greptile-ship, ship-certificate, pr-publications) stay intact for deploy.mjs', async () => {
+  const head = fixture.head;
+  assert.equal(pushesTo('git@github.com:o/r.git', 'o/r'), true);
+  assert.equal(pushesTo('https://github.com/o/r-fork.git', 'o/r'), false);
+  const green = { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2026-12-23T10:00:00Z', head, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions', databaseId: 15368 } } };
+  const snap = { head, headRefOid: head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', viewer: 'owner', requiredChecks: ['validate'], rules: { available: true, reason: null }, checks: [green], reviews: [], threads: [], botComments: [] };
+  assert.equal(evaluateShip(snap), 'all ship conditions satisfied');
+  assert.throws(() => evaluateShip({ ...snap, mergeStateStatus: 'UNKNOWN' }), ShipPending);
+  assert.equal(latestChecksForHead([green], head).length, 1);
+  assert.deepEqual(filterEnforcedRulesetChecks({ rules: [], branchProtectionChecks: ['validate'] }).requiredChecks, ['validate']);
+  assert.equal(shipReportFromPr({ repo: 'o/r', number: 1, issue: 'MONO-1', head, snapshot: snap }).checks.passed, 1);
+  await assert.rejects(
+    publishGreptileDecision({ repo: 'o/r', number: 1, head, action: 'call', reason: 'test' }, {
+      json: () => ({ state: 'open', draft: true, head: { sha: head }, user: { login: 'owner' } }),
+    }),
+    /draft/i,
+  );
+  assert.equal(typeof readShipSnapshot, 'function');
+});

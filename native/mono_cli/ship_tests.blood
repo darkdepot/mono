@@ -1,0 +1,92 @@
+namespace mono_cli
+
+priv fn ship_json(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+test "cli ship subcommand dispatcher help and errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        assert dispatch(["ship", "--help"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Usage: mono ship <subcommand>")
+        assert out.contains("body")
+        assert out.contains("ready")
+        assert out.contains("decide")
+        assert out.contains("mention")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["ship", "body", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono ship body")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["ship"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing subcommand")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["ship", "open"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown subcommand 'open'")
+    }
+}
+
+test "checks_line formats ru and en states and sanitizes deferred items" {
+    let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let old_h = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let checks: Vec<std.json.Value> = [
+        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"head\":\"$h\"}"),
+        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"docs\",\"status\":\"COMPLETED\",\"conclusion\":\"SKIPPED\",\"head\":\"$h\"}"),
+        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"codeql\",\"status\":\"COMPLETED\",\"conclusion\":\"NEUTRAL\",\"head\":\"$h\"}"),
+        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"head\":\"$h\"}"),
+        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"greptile\",\"status\":\"IN_PROGRESS\",\"head\":\"$h\"}"),
+        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"old\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"head\":\"$old_h\"}"),
+        ship_json("{\"__typename\":\"StatusContext\",\"context\":\"deploy\",\"state\":\"SUCCESS\",\"head\":\"$h\"}"),
+    ]
+    assert checks_line(checks, h, ["живой прогон"], "ru")
+        == "Проверки: 2 из 7 прошли; пропущено: docs; нейтрально: codeql; упало: lint; идёт: greptile; перенесено: живой прогон"
+    assert checks_line([], h, [], "ru") == "Проверки: 0 из 0 прошли"
+    let commas = checks_line([checks[0u64].clone()], h, ["браузер, мобильный экран", "живой прогон"], "ru")
+    assert commas.ends_with("перенесено: браузер / мобильный экран, живой прогон")
+    let en = checks_line([checks[0u64].clone(), checks[3u64].clone()], h, ["live run"], "en")
+    assert en == "Checks: 1 of 3 passed; failed: lint; deferred: live run"
+}
+
+test "compose_body keeps bot blocks and drops old author text and legacy ship markers" {
+    let bot = "<!-- greptile_comment -->\n## Greptile Summary\nBot text\n<!-- /greptile_comment -->"
+    let body = compose_body("new author", "<!-- mono:ship -->\nold draft claim\n\n$bot")
+    assert body == "new author\n\n$bot\n"
+    assert !body.contains("<!-- mono:ship")
+    assert !body.contains("old draft claim")
+    assert compose_body("new", "<!-- mono:ship -->\n<!-- mono:ship body head=none -->\nunclosed") == "new\n"
+}
+
+test "body_author strips author checks line and avoids duplicating issue key" {
+    let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let checks: Vec<std.json.Value> = [
+        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"validate\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"head\":\"$h\"}"),
+        ship_json("{\"__typename\":\"CheckRun\",\"name\":\"lint\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"head\":\"$h\"}"),
+    ]
+    let (en_line, en_author) = body_author("Reminders arrive once.\n\nChecks: all green\n", checks, h, ["live run"], .Some("PLANT-57"), "en")
+    assert en_line == "Checks: 1 of 3 passed; failed: lint; deferred: live run"
+    assert en_author == "Reminders arrive once.\n\nChecks: 1 of 3 passed; failed: lint; deferred: live run · Issue: PLANT-57"
+
+    let (_, ru_author) = body_author("Напоминание.\n\nЗадача: [PLANT-57](https://linear.app/example/issue/PLANT-57)", checks, h, [], .Some("PLANT-57"), "ru")
+    assert ru_author == "Напоминание.\n\nЗадача: [PLANT-57](https://linear.app/example/issue/PLANT-57)\n\nПроверки: 1 из 2 прошли; упало: lint"
+}
+
+test "pr_language reads languages.linear from current or legacy config file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p_en/.agents")?
+        std.sys.write_text("/p_en/.agents/mono.config.json", "{\"languages\":{\"linear\":\"English\",\"repo\":\"English\"}}")?
+        assert pr_language("/p_en") == "en"
+
+        std.sys.Fs.make_dir_all("/p_ru/.agents")?
+        std.sys.write_text("/p_ru/.agents/mono-workflow.config.json", "{\"languages\":{\"linear\":\"ru-RU\"}}")?
+        assert pr_language("/p_ru") == "ru"
+
+        std.sys.Fs.make_dir_all("/p_fr/.agents")?
+        std.sys.write_text("/p_fr/.agents/mono.config.json", "{\"languages\":{\"linear\":\"French\"}}")?
+        assert pr_language("/p_fr") == "en"
+
+        std.sys.Fs.make_dir_all("/p_none")?
+        assert pr_language("/p_none") == "ru"
+    }
+}

@@ -88,6 +88,7 @@ priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     d.cmd("docs-check", "Check docs/ against the repository", cmd_docs_check)?
     d.cmd("read-budget", "Measure skill read budget", run_read_budget)?
     d.cmd("settings", "Read product settings and model routes", cmd_settings)?
+    d.cmd("ship", "Prepare PR descriptions, readiness, and Greptile review", cmd_ship)?
     d.cmd("validate-plugin", "Verify plugin manifests and skill paths", run_validate_plugin)?
     d.cmd("install", "Install or switch a Mono release", cmd_install)?
     d.cmd("rollback", "Roll back Mono to the previous release", cmd_rollback)?

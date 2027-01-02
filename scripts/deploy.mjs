@@ -11,7 +11,7 @@ import { validateDeployConfig, affected, isCommandDeployKind } from './deploy-co
 import { shipBinding } from './ship-certificate.mjs';
 import { RULES_UNAVAILABLE_NO_CHECKS_REASON, readShipSnapshot, isReviewBot, mergeStateNotCleanReason, summarizeHeadChecks } from './pr-checks.mjs';
 import { commentId, isShipReply, urgentRemark } from './pr-publications.mjs';
-import { readPrPublications } from './ship-pr.mjs';
+import { readPrPublications } from './pr-publications.mjs';
 import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, validateQaClaim, prepareRemarkOutcomes, commitRemarkOutcomes, qaRecipeSource, qaRecipeDigest, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
 import { CONFIG_FILES, configFile, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { monoHome, productFolder } from './mono-home.mjs';
