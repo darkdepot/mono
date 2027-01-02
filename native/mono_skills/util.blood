@@ -15,6 +15,56 @@ pub fn opt_truthy_str(obj: std.json.Value, key: str) -> Option<str> fails { mono
     if !mono_settings.is_json_truthy(v) { return .None }
     match v.as_str() { .Some(s) => .Some(move s), .None => fail mono_kit.err("expected string for $key") }
 }
+pub fn opt_null_str(obj: std.json.Value, key: str) -> Option<str> fails { mono_kit.CmdError } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return .None }
+    if v.is_null() { return .None }
+    match v.as_str() { .Some(s) => .Some(move s), .None => fail mono_kit.err("expected string for $key") }
+}
+pub fn opt_null_obj(obj: std.json.Value, key: str) -> Option<std.json.Value> fails { mono_kit.CmdError } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return .None }
+    if v.is_null() { return .None }
+    if !v.is_object() { fail mono_kit.err("expected object for $key") }
+    .Some(move v)
+}
+pub fn opt_pos_num(obj: std.json.Value, key: str) -> Option<u64> fails { mono_kit.CmdError } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return .None }
+    let .Some(f) = v.as_f64() else { fail mono_kit.err("invalid $key") }
+    if !(f > 0.0) { fail mono_kit.err("invalid $key") }
+    .Some(f.to_u64())
+}
+pub fn json_deep_eq(a: std.json.Value, b: std.json.Value) -> bool { match (try mono_kit.canonical_json(a), try mono_kit.canonical_json(b)) { (.Ok(ca), .Ok(cb)) => ca == cb, _ => false } }
+pub fn opt_str_or(a: Option<str>, b: Option<str>) -> Option<str> { match a { .Some(v) => .Some(v.clone()), .None => b.clone() } }
+pub fn opt_val_or(a: Option<std.json.Value>, b: Option<std.json.Value>) -> Option<std.json.Value> { match a { .Some(v) => .Some(v.clone()), .None => b.clone() } }
+pub fn gen_uuid(salt: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let h = mono_kit.sha256_str("${std.sys.Process.pid()}:${std.sys.Clock.wall().ns}:${std.sys.Clock.now()}:$salt")
+    "${h[0u64..8u64]}-${h[8u64..12u64]}-4${h[13u64..16u64]}-8${h[17u64..20u64]}-${h[20u64..32u64]}"
+}
+pub fn write_exclusive_text(path: str, text: str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mono_kit.MODE_FILE_PUBLIC) catch { e => fail mono_kit.io_err(e) }
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(e) { fail mono_kit.io_err(e) }
+}
+pub fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, mono_kit.MODE_FILE_PUBLIC) catch { e => fail mono_kit.io_err(e) }
+    let wrote = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(e) { fail mono_kit.io_err(e) }
+}
+pub fn append_text(path: str, text: str) needs { std.sys.Fs } fails { mono_kit.CmdError } { append_bytes(path, std.bytes.of_str(text))? }
+pub fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { mono_kit.CmdError } { std.sys.write_text(path, text) catch { e => fail mono_kit.io_err(e) } }
+pub fn current_mono_exe() -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if std.sys.Env.var("MONO_BIN") is .Some(b) { let t = mono_kit.trim_js(b); if !t.is_empty() { return mono_kit.resolve_abs(t)? } }
+    if std.os.argv0_bytes() is .Some(raw) { if (try raw.to_str()) is .Ok(a0) { if a0.contains("/") { return mono_kit.resolve_abs(a0)? }; if mono_kit.find_executable_in_path(a0) is .Some(p) { return p } } }
+    "mono"
+}
+pub fn make_trace_timing(path: str, started_at: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    if !mono_kit.exists_follow(path) { return .None }
+    match (try mono_kit.sha256_file(path)) {
+        .Ok(h) => .Some(jobj([("file", mono_settings.jstr((try std.path.file_name_in(.Posix, path)).ok() ?? path)), ("sha256", mono_settings.jstr(h)), ("startedAt", mono_settings.jstr(started_at)), ("finishedAt", mono_settings.jstr(std.time.format_rfc3339(std.sys.Clock.wall())))])),
+        .Err(_) => .None,
+    }
+}
 pub fn jlist(v: std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     if v.is_array() { for i in 0u64..v.len() { if mono_settings.list_at(v, i) is .Some(it) { out.push(move it) } } }
@@ -23,6 +73,9 @@ pub fn jlist(v: std.json.Value) -> Vec<std.json.Value> {
 pub fn jnum(n: u64) -> std.json.Value { std.json.Value.from_i64(n.to_i64()) }
 pub fn jobj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { let b = std.json.object(); for p in pairs { b.push(p.0, p.1) }; b.finish() }
 pub fn jstrs(items: Vec<str>) -> std.json.Value { mono_settings.json_list(move items.map(|s| mono_settings.jstr(s))) }
+pub fn og(v: std.json.Value, k: str) -> std.json.Value { mono_settings.obj_get(v, k) ?? std.json.Value.Null }
+pub fn is_tr(v: std.json.Value, k: str) -> bool { mono_settings.is_json_truthy(og(v, k)) }
+pub fn jset(v: std.json.Value, k: str, val: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } { mono_kit.json_set_field(jobj(mono_settings.js_obj_entries(v)), k, val.clone())? }
 pub fn nonempty_val(x: std.json.Value) -> bool { match x.as_str() { .Some(s) => !mono_kit.is_js_blank(s), .None => false } }
 pub fn nonempty(v: Option<std.json.Value>) -> bool { match v { .Some(x) => nonempty_val(x), .None => false } }
 pub fn strings_ok(v: std.json.Value) -> bool { v.is_array() && jlist(v).all(|x| nonempty_val(x)) }

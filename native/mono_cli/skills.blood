@@ -101,12 +101,43 @@ priv fn cmd_skills_report(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fa
     }
 }
 
-pub fn cmd_skills(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { mono_kit.CmdError } {
+priv fn read_json_code2(path: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    mono_kit.parse_json(mono_kit.read_text_lossy(path) catch { e => fail mono_kit.err_code(2u8, e.message) }) catch { e => fail mono_kit.err_code(2u8, e.message) }
+}
+priv fn cmd_skills_run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let .Some(file) = parse_one_file(args, "Usage: mono skills run <request.json>", false)? else { return }
+    let req = mono_skills.req_obj(read_json_code2(file)?, "run request") catch { e => fail mono_kit.err_code(2u8, e.message) }
+    let full = match mono_settings.obj_get(req, "scenario").and_then(|move v| v.as_str()) {
+        .Some(sp) => mono_kit.json_set_field(mono_skills.jobj(mono_settings.js_obj_entries(req)), "scenario", read_json_code2(sp)?) catch { e => fail mono_kit.err_code(2u8, e.message) },
+        .None => req,
+    }
+    emit_status_json(mono_skills.run_scenario(full))?
+}
+priv fn cmd_skills_suite(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let .Some(file) = parse_one_file(args, "Usage: mono skills suite <request.json>", false)? else { return }
+    let res = mono_skills.run_suite(read_json_code2(file)?) catch { e => fail mono_kit.err_code(2u8, e.message) }
+    mono_kit.write_out(mono_kit.format_json_pretty(res))?
+    let st = mono_kit.json_str(res, "status") ?? "unverified"
+    let code: u8 = if st == "passed" || st == "not-required" { 0u8 } else if st == "failed" { 1u8 } else { 2u8 }
+    if code != 0u8 { fail mono_kit.err_code(code, "") }
+}
+priv fn cmd_skills_stage_driver(args: Vec<str>) needs { std.sys.Stdio } fails { mono_kit.CmdError } {
+    if parse_one_file(args, "Usage: mono skills stage-driver <allowed-stages-json>", false)? is .Some(a) { mono_skills.run_stage_driver(a)? }
+}
+priv fn cmd_skills_live_gate(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    if parse_one_file(args, "Usage: mono skills live-gate <gate.json>", false)? is .Some(f) { mono_skills.run_live_gate(f)? }
+}
+
+pub fn cmd_skills(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let d = mono_kit.Dispatcher.new(args)
     d.cmd("catalog", "Validate a skills catalog and print its summary", cmd_skills_catalog)?
+    d.cmd("live-gate", "PreToolUse hook gate for live Claude terminal runs", cmd_skills_live_gate)?
     d.cmd("probe", "Probe completed parent turns in a recorded trace", cmd_skills_probe)?
     d.cmd("report", "Build release report, result card, or trace/review summary", cmd_skills_report)?
+    d.cmd("run", "Run one skill scenario on Claude or Codex", cmd_skills_run)?
     d.cmd("select", "Select skill scenarios for a git diff or QA config", cmd_skills_select)?
+    d.cmd("stage-driver", "Run the stdio MCP stage-driver helper", cmd_skills_stage_driver)?
+    d.cmd("suite", "Run or resume a selected suite of skill scenarios", cmd_skills_suite)?
     d.cmd("trace", "Check a recorded trace against scenario replies", cmd_skills_trace)?
     d.finish_sub("skills")?
 }

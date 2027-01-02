@@ -11,7 +11,7 @@
 
 ## Выбор до прохода
 
-`node scripts/skills-select.mjs <request.json>`:
+`bin/mono skills select <request.json>`:
 
 ```json
 {
@@ -55,7 +55,7 @@
 Обычный `purpose: "change"` сохраняет короткие цепочки и все свои сценарии;
 `purpose: "acceptance"` выбирает полный каталог.
 
-`node scripts/skills-suite.mjs <request.json>`:
+`bin/mono skills suite <request.json>`:
 
 ```json
 {
@@ -181,7 +181,7 @@ Design утверждает макет без старта следующего 
 
 ## Проверка
 
-`node --test scripts/skills-catalog.test.mjs`: форма всех сценариев, точные соседи,
+`node --test scripts/mono-skills.test.mjs` и `(cd native && blood test mono_skills)`: форма всех сценариев, точные соседи,
 локальный Git diff, общий файл, посторонний файл, удалённый сценарий, альтернативный
 индекс, ожидаемый список до вызова, короткая цепочка в обоих адаптерах, отрицательные
 проверки guard через поддельный MCP-процесс и остановка на несовпадении свежего маршрута. Синтетический драйвер доказывает

@@ -1,0 +1,135 @@
+namespace mono_skills
+
+priv const CLEANUP_GRACE_NS: u64 = 500_000_000u64
+priv const COMPLETE_GRACE_NS: u64 = 25_000_000u64
+
+pub struct HostBinary { pub command: str, pub args: Vec<str> }
+pub struct HostProcessConfig { pub binary: HostBinary, pub args: Vec<str>, pub cwd: str, pub env: Option<Vec<str>>, pub trace: str, pub stderr: str, pub sent: str, pub timeout_ms: u64, pub idle_ms: u64, pub input: Option<str> }
+pub struct HostControl { pub pending_sends: Vec<str>, pub stop_reason: Option<str>, pub do_complete: bool, pub do_end: bool, pub do_idle: bool }
+pub struct HostProcessResult { pub code: Option<i32>, pub signal: Option<str>, pub failure: Option<str>, pub trace_timing: Option<std.json.Value>, pub cleanup_errors: Vec<str>, pub completed: bool }
+
+pub fn HostControl.new() -> HostControl { HostControl { pending_sends: [], stop_reason: .None, do_complete: false, do_end: false, do_idle: false } }
+pub fn HostControl.send_json(mut c: HostControl, val: std.json.Value) { c.pending_sends.push("${val.encode()}\n") }
+pub fn HostControl.stop(mut c: HostControl, reason: str) { if c.stop_reason.is_none() { c.stop_reason = .Some(reason.clone()) } }
+pub fn HostControl.complete(mut c: HostControl) { c.do_complete = true }
+pub fn HostControl.end(mut c: HostControl) { c.do_end = true }
+pub fn HostControl.idle(mut c: HostControl) { c.do_idle = true }
+
+pub fn host_result_json(r: HostProcessResult) -> std.json.Value {
+    let ps: Vec<(str, std.json.Value)> = [("code", match r.code { .Some(c) => std.json.Value.from_i64(c.to_i64()), .None => std.json.Value.Null }), ("signal", mono_settings.jopt_str(r.signal)), ("failure", mono_settings.jopt_str(r.failure))]
+    if r.trace_timing is .Some(tt) { ps.push(("traceTiming", tt.clone())) }
+    if !r.cleanup_errors.is_empty() { ps.push(("cleanupErrors", jstrs(r.cleanup_errors))) }
+    if r.completed { ps.push(("completed", mono_settings.jbool(true))) }
+    jobj(ps)
+}
+
+pub fn env_with_working_git(base_env: Option<Vec<str>>) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let plan = mono_kit.inspect_working_git_path()
+    if !plan.bypassed_shim || plan.first_shim_index < 0i64 { return base_env.clone() }
+    let .Some(gb) = plan.git_bin else { return base_env.clone() }
+    let .Ok(git_dir) = (try std.path.parent_in(.Posix, gb)) else { return base_env.clone() }
+    let (list, out, found) = (match base_env { .Some(v) => v.clone(), .None => mono_kit.env_with_overrides([], []) }, Vec.new<str>(), false)
+    for entry in list {
+        if entry.starts_with("PATH=") {
+            found = true; let (dirs, idx, next) = (entry[5u64..entry.len()].clone().split(":"), plan.first_shim_index.to_u64(), Vec.new<str>())
+            for i in 0u64..dirs.len() { if i == idx { next.push(git_dir.clone()) }; next.push(dirs[i].clone()) }
+            if idx >= dirs.len() { next.push(git_dir.clone()) }
+            out.push("PATH=${std.text.join(next, ":")}")
+        } else { out.push(entry.clone()) }
+    }
+    if !found { out.push("PATH=$git_dir:/usr/bin:/bin") }
+    .Some(move out)
+}
+
+priv struct ProcState { pgid: u32, failure: Option<str>, leader_exited: bool, completed: bool, driver_stopped: bool, stdin_closed: bool, cleanup_errors: Vec<str>, idle_at: Option<u64>, complete_at: Option<u64>, kill_at: Option<u64> }
+
+priv fn proc_sig_group(mut ps: ProcState, sig: i32) needs { mono_posix.PosixOps } {
+    if ps.pgid == 0u32 { return }
+    match (try mono_posix.PosixOps.kill_group(ps.pgid, sig)) {
+        .Ok(_) => if ps.completed && ps.failure.is_none() && !ps.leader_exited { ps.driver_stopped = true },
+        .Err(std.os.Errno { code }) => if code != 3i32 && !(code == 1i32 && ps.leader_exited) { ps.cleanup_errors.push("kill(-${ps.pgid}, $sig) errno $code") },
+    }
+}
+
+priv fn proc_stop(mut ps: ProcState, reason: str) needs { std.sys.Clock, mono_posix.PosixOps } {
+    if ps.failure.is_some() && reason != "host timeout" { return }
+    ps.failure = match ps.failure { .Some(prev) => if reason == "host timeout" && !prev.starts_with("host timeout") { .Some("host timeout; $prev") } else { .Some(prev.clone()) }, .None => .Some(reason.clone()) }
+    ps.idle_at = .None; ps.complete_at = .None; proc_sig_group(mut ps, 15i32)
+    if ps.kill_at.is_none() { ps.kill_at = .Some(std.sys.Clock.now() + CLEANUP_GRACE_NS) }
+}
+
+priv fn proc_send(mut ps: ProcState, mut child: std.sys.IoChild, sent_path: str, data: str) needs { std.sys.Fs, std.sys.Clock, mono_posix.PosixOps } {
+    if ps.stdin_closed { proc_stop(mut ps, "host stdin closed before reply"); return }
+    if (try append_text(sent_path, data)) is .Err(e) { proc_stop(mut ps, e.message); return }
+    if (try child.write_all(std.bytes.of_str(data))) is .Err(e) { proc_stop(mut ps, "stdin: ${e.kind.message()}") }
+}
+
+priv fn proc_apply_ctrl(mut ps: ProcState, mut child: std.sys.IoChild, sent_path: str, idle_ns: u64, ctrl: HostControl) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } {
+    for msg in ctrl.pending_sends { proc_send(mut ps, mut child, sent_path, msg) }
+    if ctrl.stop_reason is .Some(r) { proc_stop(mut ps, r) }
+    if ctrl.do_complete && !ps.completed { ps.completed = true; ps.idle_at = .None; if !ps.stdin_closed { child.close_stdin(); ps.stdin_closed = true }; ps.complete_at = .Some(std.sys.Clock.now() + COMPLETE_GRACE_NS) }
+    else if ctrl.do_end && !ps.stdin_closed { child.close_stdin(); ps.stdin_closed = true }
+    if ctrl.do_idle && idle_ns > 0u64 && !ps.completed && ps.failure.is_none() { ps.idle_at = .Some(std.sys.Clock.now() + idle_ns) }
+}
+
+pub fn poll_signal(watcher_opt: Option<std.sys.SignalWatcher>) -> Option<u8> needs { std.sys.Signals } { match watcher_opt { .Some(w) => match (try std.sys.Signals.try_recv(w)) { .Ok(.Some(s)) => .Some(s.number().to_u8()), _ => .None }, .None => .None } }
+pub fn close_watcher(move watcher_opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } { match move watcher_opt { .Some(w) => if (try std.sys.Signals.close(move w)) is .Err(_) { () }, .None => () } }
+
+pub fn run_host_process(cfg: HostProcessConfig, on_msg: (Option<(std.json.Value, u64)>, mut HostControl) -> ()) -> HostProcessResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
+    let (started_at, watcher_opt) = (std.time.format_rfc3339(std.sys.Clock.wall()), (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])).ok())
+    defer { close_watcher(move watcher_opt) }
+    let cmd = std.sys.command(cfg.binary.command)
+    for a in cfg.binary.args { std.sys.arg(mut cmd, a) }
+    for a in cfg.args { std.sys.arg(mut cmd, a) }
+    if !cfg.cwd.is_empty() { std.sys.in_dir(mut cmd, cfg.cwd) }
+    cmd.env = env_with_working_git(cfg.env)
+    let child = match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })) { .Ok(c) => move c, .Err(e) => return HostProcessResult { code: .None, signal: .None, failure: .Some(e.kind.message()), trace_timing: .None, cleanup_errors: [], completed: false } }
+    let ps = ProcState { pgid: child.pid(), failure: .None, leader_exited: false, completed: false, driver_stopped: false, stdin_closed: false, cleanup_errors: [], idle_at: .None, complete_at: .None, kill_at: .None }
+    let (buffer, line_no, out_eof, err_eof) = ("", 0u64, false, false)
+    let (ex_code, ex_sig): (Option<i32>, Option<str>) = (.None, .None)
+    let (start_ns, timeout_ns, idle_ns) = (std.sys.Clock.now(), cfg.timeout_ms * 1_000_000u64, cfg.idle_ms * 1_000_000u64)
+    match cfg.input { .Some(inp) => proc_send(mut ps, mut child, cfg.sent, inp), .None => { child.close_stdin(); ps.stdin_closed = true } }
+    let (out_buf, err_buf) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    loop {
+        if poll_signal(watcher_opt) is .Some(sn) { proc_sig_group(mut ps, 15i32); std.sys.Clock.sleep(std.time.millis(200i64)); proc_sig_group(mut ps, 9i32); child.abort(); if ps.failure.is_none() { ps.failure = .Some("interrupted by signal $sn") }; break }
+        let now = std.sys.Clock.now()
+        if timeout_ns > 0u64 && now - start_ns >= timeout_ns && ps.kill_at.is_none() { proc_stop(mut ps, "host timeout") }
+        if ps.complete_at is .Some(ca) { if now >= ca { ps.complete_at = .None; proc_sig_group(mut ps, 15i32); if ps.kill_at.is_none() { ps.kill_at = .Some(now + CLEANUP_GRACE_NS) } } }
+        if ps.kill_at is .Some(ka) { if now >= ka { proc_sig_group(mut ps, 9i32); child.abort(); break } }
+        if ps.idle_at is .Some(ia) { if now >= ia { ps.idle_at = .None; let ctrl = HostControl.new(); on_msg(.None, mut ctrl); proc_apply_ctrl(mut ps, mut child, cfg.sent, idle_ns, ctrl) } }
+        let got_out = false
+        if !out_eof {
+            out_buf.clear()
+            match (try child.read_stdout_within(mut out_buf, 20_000_000u64)) {
+                .Ok(0u64) => out_eof = true,
+                .Ok(_) => {
+                    got_out = true; ps.idle_at = .None; if (try append_bytes(cfg.trace, out_buf.view_of())) is .Err(_) { () }
+                    buffer = "$buffer${std.text.from_utf8_lossy(out_buf.view_of())}"
+                    while (try buffer.find("\n")) is .Ok(nl) {
+                        let line = buffer[0u64..nl].clone(); buffer = buffer[(nl + 1u64)..buffer.len()].clone(); line_no = line_no + 1u64
+                        if mono_kit.is_js_blank(line) || ps.failure.is_some() || ps.completed { continue }
+                        match (try std.json.Value.parse(line)) { .Ok(ev) => { let ctrl = HostControl.new(); on_msg(.Some((ev, line_no)), mut ctrl); proc_apply_ctrl(mut ps, mut child, cfg.sent, idle_ns, ctrl) }, .Err(_) => proc_stop(mut ps, "invalid host event: invalid JSON") }
+                    }
+                },
+                .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (),
+                .Err(_) => out_eof = true,
+            }
+        }
+        if !err_eof {
+            err_buf.clear()
+            match (try child.read_stderr_within(mut err_buf, if got_out { 1_000_000u64 } else { 20_000_000u64 })) { .Ok(0u64) => err_eof = true, .Ok(_) => if (try append_bytes(cfg.stderr, err_buf.view_of())) is .Err(_) { () }, .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (), .Err(_) => err_eof = true }
+        }
+        if !ps.leader_exited {
+            let ex_opt = if out_eof && err_eof { (try child.wait_within(20_000_000u64)).ok() ?? .None } else { (try child.try_wait()).ok() ?? .None }
+            if ex_opt is .Some(ex) {
+                ps.leader_exited = true; ps.complete_at = .None
+                match ex { std.sys.Exit.Code { code } => ex_code = .Some(code.to_i32()), std.sys.Exit.Signal { number } => ex_sig = .Some(match number { 2u8 => "SIGINT", 9u8 => "SIGKILL", 15u8 => "SIGTERM", 1u8 => "SIGHUP", _ => "SIG$number" }), std.sys.Exit.Unknown => () }
+                proc_sig_group(mut ps, 15i32); if ps.kill_at.is_none() { ps.kill_at = .Some(std.sys.Clock.now() + CLEANUP_GRACE_NS) }
+            }
+        }
+        if ps.leader_exited && out_eof && err_eof { if (try child.close_exit()) is .Err(_) { () }; break }
+    }
+    if !ps.completed && !mono_kit.is_js_blank(buffer) && ps.failure.is_none() { ps.failure = .Some("cut JSONL event (missing newline)") }
+    let ok_done = ps.completed && ps.failure.is_none() && (ex_code == .Some(0i32) || ex_sig == .Some("SIGTERM") || ex_sig == .Some("SIGKILL") || (ps.driver_stopped && (ex_code == .Some(137i32) || ex_code == .Some(143i32))) || (ex_code.is_none() && ex_sig.is_none()))
+    HostProcessResult { code: if ok_done { .Some(0i32) } else { ex_code }, signal: ex_sig, failure: ps.failure, trace_timing: make_trace_timing(cfg.trace, started_at), cleanup_errors: ps.cleanup_errors, completed: ps.completed }
+}

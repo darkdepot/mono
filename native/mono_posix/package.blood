@@ -8,6 +8,7 @@ Package {
             "mono_posix_chmod",
             "mono_posix_statfs_avail",
             "mono_posix_set_cloexec",
+            "mono_posix_kill_group",
         ]
         common: Link {
             c_sources: ["shim.c"]

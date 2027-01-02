@@ -9,6 +9,7 @@ priv extern service NativePosix {
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mono_posix_chmod"
     fn statfs_avail(path: std.ffi.CStr, mut out_bytes: u64) -> i32 fails { std.os.Errno } = "mono_posix_statfs_avail"
     fn set_cloexec(fd: i32, enabled: i32) -> i32 fails { std.os.Errno } = "mono_posix_set_cloexec"
+    fn kill_group(pgid: u32, sig: i32) -> i32 fails { std.os.Errno } = "mono_posix_kill_group"
 }
 
 pub service PosixOps {
@@ -18,6 +19,7 @@ pub service PosixOps {
     fn chmod(path: str, mode: u32) fails { std.os.Errno }
     fn statfs_avail(path: str) -> u64 fails { std.os.Errno }
     fn set_cloexec(fd: i32, enabled: bool) fails { std.os.Errno }
+    fn kill_group(pgid: u32, sig: i32) fails { std.os.Errno }
 }
 
 priv layer LivePosixOpsImpl: PosixOps needs { NativePosix } {
@@ -59,6 +61,10 @@ priv layer LivePosixOpsImpl: PosixOps needs { NativePosix } {
     fn set_cloexec(fd: i32, enabled: bool) fails { std.os.Errno } {
         let _ = NativePosix.set_cloexec(fd, if enabled { 1i32 } else { 0i32 })?
     }
+
+    fn kill_group(pgid: u32, sig: i32) fails { std.os.Errno } {
+        let _ = NativePosix.kill_group(pgid, sig)?
+    }
 }
 
 pub layer LivePosixOps = { NativePosix, LivePosixOpsImpl }
@@ -75,14 +81,22 @@ pub struct CloexecCall {
     pub enabled: bool,
 }
 
+@derive(std.Eq, std.Show, Copy)
+pub struct KillGroupCall {
+    pub pgid: u32,
+    pub sig: i32,
+}
+
 priv struct MockState {
     euid: u32,
     uids: Map<str, u32>,
     avail: Map<str, u64>,
     chmod_err: Option<i32>,
     cloexec_err: Option<i32>,
+    kill_group_err: Option<i32>,
     chmod_calls: Vec<ChmodCall>,
     cloexec_calls: Vec<CloexecCall>,
+    kill_group_calls: Vec<KillGroupCall>,
 }
 
 pub service MockPosixControl {
@@ -91,8 +105,10 @@ pub service MockPosixControl {
     fn set_statfs_avail(path: str, bytes: u64)
     fn set_chmod_error(code: Option<i32>)
     fn set_cloexec_error(code: Option<i32>)
+    fn set_kill_group_error(code: Option<i32>)
     fn chmod_calls() -> Vec<ChmodCall>
     fn cloexec_calls() -> Vec<CloexecCall>
+    fn kill_group_calls() -> Vec<KillGroupCall>
 }
 
 priv fn release_mock_state(move s: std.sync.Shared<std.sync.Mutex<MockState>>) {
@@ -106,8 +122,10 @@ pub layer MockPosixOps: PosixOps, MockPosixControl {
         avail: Map.new<str, u64>(),
         chmod_err: .None,
         cloexec_err: .None,
+        kill_group_err: .None,
         chmod_calls: [],
         cloexec_calls: [],
+        kill_group_calls: [],
     })
     defer release_mock_state(move state)
 
@@ -155,6 +173,16 @@ pub layer MockPosixOps: PosixOps, MockPosixControl {
         }
     }
 
+    fn kill_group(pgid: u32, sig: i32) fails { std.os.Errno } {
+        let err_code: Option<i32> = std.sync.Shared.with_mutex(state) { mut st =>
+            st.kill_group_calls.push(KillGroupCall { pgid, sig })
+            st.kill_group_err
+        }
+        if err_code is .Some(code) {
+            fail std.os.Errno { code }
+        }
+    }
+
     fn set_euid(uid: u32) {
         std.sync.Shared.with_mutex(state) { mut st => st.euid = uid }
     }
@@ -175,11 +203,19 @@ pub layer MockPosixOps: PosixOps, MockPosixControl {
         std.sync.Shared.with_mutex(state) { mut st => st.cloexec_err = code }
     }
 
+    fn set_kill_group_error(code: Option<i32>) {
+        std.sync.Shared.with_mutex(state) { mut st => st.kill_group_err = code }
+    }
+
     fn chmod_calls() -> Vec<ChmodCall> {
         std.sync.Shared.with_mutex(state) { mut st => st.chmod_calls.clone() }
     }
 
     fn cloexec_calls() -> Vec<CloexecCall> {
         std.sync.Shared.with_mutex(state) { mut st => st.cloexec_calls.clone() }
+    }
+
+    fn kill_group_calls() -> Vec<KillGroupCall> {
+        std.sync.Shared.with_mutex(state) { mut st => st.kill_group_calls.clone() }
     }
 }

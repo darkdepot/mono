@@ -1,0 +1,666 @@
+namespace mono_skills
+
+priv fn js_s(s: str) -> std.json.Value { mono_settings.jstr(s) }
+priv fn js_b(b: bool) -> std.json.Value { mono_settings.jbool(b) }
+priv fn user_msg(text: str) -> std.json.Value { jobj([("type", js_s("user")), ("message", jobj([("role", js_s("user")), ("content", mono_settings.json_list([jobj([("type", js_s("text")), ("text", js_s(text))])]))])), ("parent_tool_use_id", std.json.Value.Null), ("session_id", js_s(""))]) }
+
+pub fn child_env(codex_home: Option<str> = .None, design_home: Option<str> = .None) -> Vec<str> needs { std.sys.Env } {
+    let ov: Vec<(str, str)> = []
+    if codex_home is .Some(h) { ov.push(("CODEX_HOME", h.clone())) }
+    if design_home is .Some(dh) { ov.push(("HOME", dh.clone())) }
+    mono_kit.env_with_overrides(ov, ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"])
+}
+
+priv fn parse_binary(req: std.json.Value, default_cmd: str) -> HostBinary fails { mono_kit.CmdError } {
+    let .Some(b) = opt_null_obj(req, "binary")? else { return HostBinary { command: default_cmd.clone(), args: [] } }
+    HostBinary { command: req_str(b, "command")?, args: match mono_settings.obj_get(b, "args") { .None => [], .Some(v) => if v.is_null() { [] } else { mono_settings.arr_strs(v) ?? fail mono_kit.err("expected string array for binary.args") } } }
+}
+
+priv fn build_argv(binary: HostBinary, args: Vec<str>) -> Vec<str> { let out: Vec<str> = [binary.command.clone()]; for a in binary.args { out.push(a.clone()) }; for a in args { out.push(a.clone()) }; out }
+priv fn tool_viol(req: std.json.Value, name: Option<str>, inp: std.json.Value, confirmed: bool, confirm: bool) -> Option<str> { opt_str_or(request_tool_violation(req, name, inp, confirmed), if confirm && is_write(name ?? "") { .Some("write during workspace confirmation") } else { .None }) }
+priv fn target_reply_count(replies: Vec<std.json.Value>) -> u64 { replies.filter(|r| mono_settings.path_bool(r, "target") == .Some(true) || (mono_settings.obj_get(r, "target").is_none() && mono_kit.json_str(r, "kind") != .Some("clarification"))).len() }
+
+priv fn decide_reply(sc: std.json.Value, er: std.json.Value, turn: ParentTurn, target_idx: u64, reply_idx: u64, clars: Vec<std.json.Value>) -> (std.json.Value, Option<str>) fails { mono_kit.CmdError } {
+    let step = mono_settings.list_at(er, target_idx) ?? mono_settings.empty_obj()
+    if mono_kit.json_str(step, "intent") == .Some("inherited") {
+        inherited_turn(step, turn.text)?
+        return (jobj([("index", jnum(target_idx)), ("id", og(step, "id")), ("kind", js_s("inherited")), ("reply", std.json.Value.Null), ("question", std.json.Value.Null), ("shownLine", jnum(turn.line)), ("target", js_b(true)), ("received", js_b(true))]), .None)
+    }
+    if mono_settings.obj_get(sc, "clarifications") is .Some(clar) {
+        if clars.len() < (mono_settings.as_js_safe_int(og(clar, "max")) ?? 0i64).to_u64() {
+            if clarification_question(step, .Some(clar.clone()), turn.text) is .Some(q) {
+                if clars.any(|c| mono_kit.json_str(c, "question") == .Some(q.clone())) { fail mono_kit.err("repeated clarification question without progress") }
+                let (creply, sid) = (mono_kit.json_str(clar, "reply") ?? "", mono_kit.json_str(step, "id") ?? "")
+                return (jobj([("index", jnum(reply_idx)), ("id", js_s("$sid-clarification-${clars.len() + 1u64}")), ("forReplyId", js_s(sid)), ("kind", js_s("clarification")), ("reply", js_s(creply)), ("question", js_s(q)), ("text", js_s(turn.text)), ("shownLine", jnum(turn.line)), ("target", js_b(false)), ("received", js_b(false))]), .Some(move creply))
+            }
+        }
+    }
+    let rep = text_reply(er, turn.text, target_idx)?
+    (jobj([("index", jnum(reply_idx)), ("id", og(step, "id")), ("kind", js_s("text")), ("reply", js_s(rep)), ("question", js_s(turn.text)), ("shownLine", jnum(turn.line)), ("target", js_b(true)), ("received", js_b(false))]), .Some(move rep))
+}
+
+priv fn mcp_is_err(v: std.json.Value) -> bool { is_tr(v, "isError") || is_tr(v, "is_error") }
+
+priv fn unwrap_mcp(v: std.json.Value) -> Option<std.json.Value> {
+    if v.is_null() { return .None }
+    if v.as_str() is .Some(s) { return (try std.json.Value.parse(s)).ok() }
+    if v.is_array() {
+        if v.len() == 1u64 { let b = mono_settings.list_at(v, 0u64) ?? std.json.Value.Null; if b.is_object() && mono_kit.json_str(b, "type") == .Some("text") && mono_kit.json_str(b, "text").is_some() { return if mcp_is_err(b) { .None } else { (try std.json.Value.parse(mono_kit.json_str(b, "text") ?? "")).ok() } } }
+        return .Some(v.clone())
+    }
+    if !v.is_object() { return .Some(v.clone()) }
+    if mcp_is_err(v) { return .None }
+    let sc_opt: Option<std.json.Value> = match mono_settings.obj_get(v, "structuredContent") { .Some(sc) => if !sc.is_null() { .Some(sc) } else { .None }, .None => .None }
+    if og(v, "content").is_array() {
+        let cl = jlist(og(v, "content")); if cl.any(|b| mcp_is_err(b)) { return .None }
+        if sc_opt.is_some() { return sc_opt }
+        return if cl.len() == 1u64 && mono_kit.json_str(cl[0u64], "type") == .Some("text") { (try std.json.Value.parse(mono_kit.json_str(cl[0u64], "text") ?? "")).ok() } else { .None }
+    }
+    if sc_opt.is_some() { sc_opt } else { .Some(v.clone()) }
+}
+
+priv fn extract_project_uuid(raw: std.json.Value) -> Option<str> {
+    let p = unwrap_mcp(raw) ?? return .None
+    let ent: std.json.Value = if p.is_array() { if p.len() == 1u64 { mono_settings.list_at(p, 0u64) ?? std.json.Value.Null } else { raw.clone() } }
+        else if p.is_object() {
+            match opt_val_or(opt_val_or(mono_settings.obj_get(p, "entities"), mono_settings.obj_get(p, "results")), mono_settings.obj_get(p, "items")) {
+                .Some(a) => if a.is_array() && a.len() == 1u64 { mono_settings.list_at(a, 0u64) ?? std.json.Value.Null } else { raw.clone() },
+                .None => match mono_settings.obj_get(p, "entity") { .Some(e) => if e.is_object() { e } else { p.clone() }, .None => match mono_settings.obj_get(p, "project") { .Some(pr) => if pr.is_object() && !is_uuid(mono_kit.json_str(p, "id") ?? "") && !is_uuid(mono_kit.json_str(p, "uuid") ?? "") { pr } else { p.clone() }, .None => p.clone() } },
+            }
+        } else { return .None }
+    if !ent.is_object() { return .None }
+    let is_new = mono_kit.json_str(ent, "entityName").is_some() || (!mono_settings.obj_has(ent, "uuid") && (is_uuid(mono_kit.json_str(ent, "id") ?? "") || mono_kit.json_str(ent, "identifier").is_some()))
+    match mono_kit.json_str(ent, if is_new { "id" } else { "uuid" }) { .Some(s) => if !mono_kit.is_js_blank(s) { .Some(move s) } else { .None }, .None => .None }
+}
+
+priv fn flatten_replies(list: Vec<std.json.Value>) -> (Vec<std.json.Value>, bool) {
+    let (out, inc): (Vec<std.json.Value>, bool) = ([], false)
+    for item in list {
+        out.push(item.clone())
+        if !item.is_object() { continue }
+        let .Some(rv) = mono_settings.obj_get(item, "replies") else { continue }
+        if rv.is_null() { continue }
+        if rv.is_array() { for r in jlist(rv) { out.push(r.clone()) } }
+        else if rv.is_object() && og(rv, "items").is_array() && og(rv, "page").is_object() {
+            let (pg, ritems) = (og(rv, "page"), jlist(og(rv, "items")))
+            if (mono_settings.as_js_safe_int(og(pg, "offset")) ?? 0i64) != 0i64 || mono_settings.path_bool(pg, "hasMore") != .Some(false) || (match mono_settings.as_js_safe_int(og(pg, "totalCount")) { .Some(t) => ritems.len().to_i64() != t, .None => false }) { inc = true }
+            for r in ritems { out.push(r.clone()) }
+        } else { inc = true }
+    }
+    (out, inc)
+}
+
+priv fn extract_comments_page(raw: std.json.Value) -> Option<(str, Vec<std.json.Value>, u64, Option<str>, Option<std.json.Value>, Option<bool>, bool)> {
+    let val = unwrap_mcp(raw) ?? return .None
+    if val.is_array() { let l = jlist(val); let (c, inc) = flatten_replies(l); return .Some(("array", c, l.len(), .None, .None, .None, inc)) }
+    if !val.is_object() { return .None }
+    if og(val, "entities").is_array() {
+        let el = jlist(og(val, "entities")); if el.len() != 1u64 || !el[0u64].is_object() || !mono_settings.obj_has(el[0u64], "comments") { return .None }
+        let inner = extract_comments_page(og(el[0u64], "comments")) ?? return .None; return .Some((inner.0, inner.1, inner.2, mono_kit.json_str(el[0u64], "id"), inner.4, inner.5, inner.6))
+    }
+    if og(val, "page").is_object() && og(val, "items").is_array() && mono_settings.path_bool(val, "page.hasMore").is_some() {
+        let items = jlist(og(val, "items")); let (c, inc) = flatten_replies(items); return .Some(("window", c, items.len(), .None, mono_settings.obj_get(val, "page"), .None, inc))
+    }
+    if mono_settings.obj_get(val, "comments") is .Some(cv) {
+        if cv.is_array() { let l = jlist(cv); let (c, inc) = flatten_replies(l); let hnp = mono_settings.path_bool(val, "hasNextPage"); return .Some((if hnp.is_some() { "cursor" } else { "array" }, c, l.len(), if hnp.is_none() { mono_kit.json_str(val, "id") } else { .None }, .None, hnp, inc)) }
+        if cv.is_object() { let inner = extract_comments_page(cv) ?? return .None; return .Some((inner.0, inner.1, inner.2, mono_kit.json_str(val, "id"), inner.4, inner.5, inner.6)) }
+    }
+    .None
+}
+
+priv fn read_dump_comments(dump_dir: str, project_id: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let (re, pages) = (mono_kit.compile_re("^comments-([1-9][0-9]*)\\.json$")?, Vec.new<(u64, str)>())
+    for e in std.sys.Fs.list(dump_dir) catch { err => fail mono_kit.io_err(err) } {
+        if re.captures(e.name) is .Some(caps) { let n_opt: Option<u64> = try std.text.parse_u64(caps.text(e.name, 1u64) ?? ""); if n_opt is .Some(n) { pages.push((n, e.name.clone())) } }
+    }
+    if pages.is_empty() { fail mono_kit.err("bad-record: missing comments dump") }
+    pages.sort_by(|a: (u64, str), b: (u64, str)| if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal })
+    let (seen, out, exp_off): (Set<str>, Vec<std.json.Value>, i64) = (Set.new<str>(), [], 0i64)
+    for i in 0u64..pages.len() {
+        if pages[i].0 != i + 1u64 { fail mono_kit.err("bad-record: missing comments page") }
+        let is_last = i + 1u64 == pages.len()
+        let .Some(ex) = extract_comments_page(mono_kit.parse_json(mono_kit.read_text_lossy(std.path.join_in(.Posix, dump_dir, pages[i].1))?)?) else { fail mono_kit.err("bad-record: unreadable or incomplete comments page") }
+        if ex.6 { fail mono_kit.err("bad-record: unreadable or incomplete comments page") }
+        if ex.3 is .Some(eid) { if eid != project_id { fail mono_kit.err("bad-record: comments belong to another project") } }
+        if ex.0 == "window" {
+            let pg = ex.4 ?? mono_settings.empty_obj(); let (off, cnt, tot) = (mono_settings.as_js_safe_int(og(pg, "offset")) ?? 0i64, mono_settings.obj_get(pg, "count"), mono_settings.obj_get(pg, "totalCount"))
+            let ok_w = off >= 0i64 && off == exp_off && (match cnt { .None => true, .Some(v) => mono_settings.as_js_safe_int(v) == .Some(ex.2.to_i64()) }) && (match tot { .None => true, .Some(v) => match mono_settings.as_js_safe_int(v) { .Some(t) => off + ex.2.to_i64() <= t, .None => false } })
+            if !ok_w { fail mono_kit.err("bad-record: invalid comments pagination window") }
+            exp_off = exp_off + ex.2.to_i64()
+            if !is_last && (mono_settings.path_bool(pg, "hasMore") != .Some(true) || ex.2 == 0u64) { fail mono_kit.err("bad-record: inconsistent comments window") }
+            if is_last && (mono_settings.path_bool(pg, "hasMore") != .Some(false) || (match tot { .Some(v) => mono_settings.as_js_safe_int(v) != .Some(exp_off), .None => false })) { fail mono_kit.err("bad-record: incomplete comments pages") }
+        } else if ex.0 == "cursor" {
+            if !is_last && (ex.5 != .Some(true) || ex.2 == 0u64) { fail mono_kit.err("bad-record: inconsistent cursor pagination") }
+            if is_last && ex.5 != .Some(false) { fail mono_kit.err("bad-record: incomplete comments pages") }
+        } else if pages.len() > 1u64 { fail mono_kit.err("bad-record: unpaginated comments dump has multiple pages") }
+        for item in ex.1 { if item.is_object() && mono_settings.path_bool(item, "trashed") != .Some(true) { let dup = match mono_kit.json_str(item, "id") { .Some(cid) => !cid.is_empty() && !seen.insert(move cid), .None => false }; if !dup { out.push(item.clone()) } } }
+    }
+    out
+}
+
+pub fn check_seed_route(request: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let seed = req_obj(og(request, "seed"), "seed")?
+    let .Some(text) = mono_kit.read_text_opt(req_str(seed, "projectFile")?)? else { fail missing_ev("seed not completed") }
+    let project = req_obj(mono_kit.parse_json(text)?, "seed project")?
+    let (pid, pname, purl) = (mono_kit.json_str(project, "id") ?? "", mono_kit.json_str(project, "name") ?? "", mono_kit.json_str(project, "url") ?? "")
+    if !is_uuid(pid) || pname != (mono_kit.json_str(seed, "projectName") ?? "") || !purl.starts_with("https://linear.app/monotest/") { fail mono_kit.err("seed project read-back mismatch") }
+    let .Some(exp_stage) = opt_truthy_str(seed, "expectedStage")? else { return jobj([("project", project)]) }
+    let dump_dir = req_str(seed, "dumpDir")?
+    let route = match (try {
+        let (dpid_opt, next_st): (Option<str>, Option<str>) = (extract_project_uuid(mono_kit.parse_json(mono_kit.read_text_lossy(std.path.join_in(.Posix, dump_dir, "project.json"))?)?), .None)
+        if dpid_opt is .Some(dpid) {
+            let comments = read_dump_comments(dump_dir, dpid)?; comments.sort_by(|a: std.json.Value, b: std.json.Value| cmp_locale(mono_kit.json_str(a, "createdAt") ?? "", mono_kit.json_str(b, "createdAt") ?? ""))
+            let (own_re, next_re, prd_re, des_re, tech_re) = (mono_kit.compile_re("(?i)\\bproject=$dpid(?:\\s|$)")?, mono_kit.compile_re("\\bnext=([a-z-]+)")?, mono_kit.compile_re("\\bmono-prd:\\s*approved\\b[^\\n]*")?, mono_kit.compile_re("\\bmono-design:\\s*approved\\b[^\\n]*")?, mono_kit.compile_re("\\bmono-tech:\\s*approved\\b[^\\n]*")?)
+            for c in comments {
+                let body = mono_kit.json_str(c, "body") ?? ""
+                for re in [prd_re.clone(), des_re.clone()] { if re.captures(body) is .Some(mc) { let ln = mc.text(body, 0u64) ?? ""; if regex.is_match(own_re, ln) { if next_re.captures(ln) is .Some(nm) { next_st = nm.text(ln, 1u64) } } } }
+                if tech_re.captures(body) is .Some(mc) { if regex.is_match(own_re, mc.text(body, 0u64) ?? "") && next_st != .Some("design") { next_st = .Some("handoff") } }
+            }
+        }
+        jobj([("ok", js_b(dpid_opt.is_some() && next_st.is_some())), ("projectId", mono_settings.jopt_str(dpid_opt)), ("next", mono_settings.jopt_str(next_st))])
+    }) { .Ok(r) => r, .Err(_) => std.json.Value.Null }
+    let ok_flag = mono_settings.path_bool(route, "ok") == .Some(true)
+    let result = jobj([("project", project), ("route", route.clone()), ("expectedStage", js_s(exp_stage)), ("exitCode", jnum(if ok_flag { 0u64 } else { 1u64 }))])
+    write_text_file(std.path.join_in(.Posix, req_str(request, "outputDir")?, "seed-route.json"), mono_kit.format_json_pretty(result))?
+    if !ok_flag || mono_kit.json_str(route, "next") != .Some(exp_stage.clone()) || mono_kit.json_str(route, "projectId") != .Some(pid) { fail mono_kit.err("seed route mismatch: expected $exp_stage, observed ${mono_kit.json_str(route, "next") ?? "invalid dump"}") }
+    result
+}
+
+pub fn validate_run_request(req: std.json.Value) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let _ = req_obj(req, "request")?; let host = mono_kit.json_str(req, "host") ?? ""
+    if (host != "claude" && host != "codex") || !(mono_kit.json_str(req, "outputDir") ?? "").starts_with("/") || !(mono_kit.json_str(req, "cwd") ?? "").starts_with("/") || !(mono_kit.json_str(req, "packRoot") ?? "").starts_with("/") { fail mono_kit.err("host and absolute outputDir/cwd/packRoot required") }
+    let (sc, er) = (og(req, "scenario"), og(og(req, "scenario"), "expectedReplies"))
+    let at_ok = match mono_settings.obj_get(sc, "allowedTools") { .None => true, .Some(v) => v.as_str() == .Some("*") || v.is_array() }
+    if !sc.is_object() || !nonempty(mono_settings.obj_get(sc, "prompt")) || !at_ok { fail mono_kit.err("scenario prompt, expectedReplies and allowedTools required") }
+    if has_js_length(mono_settings.obj_get(sc, "expectedWindows")) || has_js_length(mono_settings.obj_get(sc, "windows")) { fail mono_kit.err("window scenarios are retired from 0.43.0") }
+    if !mono_settings.is_json_truthy(er) { fail mono_kit.err("scenario expectedReplies required") }
+    if mono_settings.obj_get(sc, "idleContinuation") is .Some(ic) { if ic.as_str() != .Some("Продолжай.") { fail mono_kit.err("idle continuation must be the neutral scenario text Продолжай.") } }
+    validate_replies(er)?; validate_clarifications(mono_settings.obj_get(sc, "clarifications"), .Some(er.clone()), mono_kit.json_str(sc, "idleContinuation"))?
+    let (cands, tool_re) = (workspace_proof_candidates(og(req, "workspaceProof")), mono_kit.compile_re("^mcp__monotest__[A-Za-z0-9_]+$")?)
+    if cands.is_empty() || cands.any(|c| { let t = mono_kit.json_str(c, "tool") ?? ""; !regex.is_match(tool_re, t) || !og(c, "path").is_array() || og(c, "equals").is_null() || is_write(t) }) { fail mono_kit.err("explicit monotest read proof required") }
+    let _ = mcp_config(og(req, "mcpServers"))?
+    if mono_settings.obj_get(req, "writableRoots") is .Some(wr) { let .Some(dirs) = mono_settings.arr_strs(wr) else { fail mono_kit.err("absolute writableRoots required") }; if dirs.any(|d| !d.starts_with("/")) { fail mono_kit.err("absolute writableRoots required") } }
+    let _ = opt_pos_num(req, "timeoutMs")?; let _ = opt_pos_num(req, "idleMs")?
+    if mono_settings.obj_get(req, "continueSession") is .Some(cs) {
+        if !cs.is_object() || mono_kit.json_str(cs, "host") != .Some(host.clone()) || !nonempty(mono_settings.obj_get(cs, "id")) || (host == "codex" && !(mono_kit.json_str(cs, "home") ?? "").starts_with("/")) { fail mono_kit.err("continued session needs the same host and its session id") }
+        if is_tr(req, "seed") { fail mono_kit.err("a continued session runs one text stage without seed") }
+    }
+    if is_tr(req, "seed") {
+        let (sd, pf) = (og(req, "seed"), mono_kit.json_str(og(req, "seed"), "projectFile") ?? "")
+        if !sd.is_object() || !nonempty(mono_settings.obj_get(sd, "prompt")) || !pf.starts_with("/") || mono_kit.exists_follow(pf) || !is_tr(sd, "projectName") { fail mono_kit.err("fresh seed prompt/projectFile/projectName required") }
+        if is_tr(sd, "expectedStage") { let (dd, cf) = (mono_kit.json_str(sd, "dumpDir") ?? "", mono_kit.json_str(sd, "configFile") ?? ""); if !dd.starts_with("/") || mono_kit.exists_follow(dd) || !cf.starts_with("/") { fail mono_kit.err("fresh route dump and config paths required") } }
+    }
+}
+
+priv fn walk_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } { for e in std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return } { let p = std.path.join_in(.Posix, dir, e.name); if e.kind == std.sys.FileKind.Dir { walk_files(p, mut out) } else { out.push(move p) } } }
+pub fn rollout_files(home: str) -> Vec<str> needs { std.sys.Fs } { let all: Vec<str> = []; walk_files(std.path.join_in(.Posix, home, "sessions"), mut all); let out = all.filter(|f| { let b = (try std.path.file_name_in(.Posix, f)).ok() ?? ""; b.starts_with("rollout-") && b.ends_with(".jsonl") }); out.sort_by(|a: str, b: str| cmp_locale(a, b)); out }
+priv fn rollout_for(home: str, thread: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } { let found = rollout_files(home).filter(|f| f.contains(thread)); if found.len() != 1u64 { fail mono_kit.err("unique session rollout not found") }; found[0u64].clone() }
+
+priv fn read_new_jsonl(file: str, mut offsets: Map<str, u64>) -> Vec<std.json.Value> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let .Some(st) = mono_kit.stat_follow(file) else { return [] }; let from = offsets.lookup(file) ?? 0u64
+    if st.len <= from { return [] }; let all = mono_kit.read_bytes(file)?; if all.len() <= from { return [] }
+    let last_nl = 0u64; for i in from..all.len() { if all[i] == 10u8 { last_nl = i + 1u64 } }
+    if last_nl <= from { return [] }; offsets.insert(file.clone(), last_nl)
+    let out: Vec<std.json.Value> = []; for line in std.text.from_utf8_lossy(all.view_of()[from..last_nl]).split("\n") { if !line.is_empty() { out.push(mono_kit.parse_json(line)?) } }; out
+}
+
+priv fn claude_journals(id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let root = match std.sys.Env.var("CLAUDE_CONFIG_DIR") { .Some(d) => std.path.join_in(.Posix, d, "projects"), .None => std.path.join_in(.Posix, std.sys.Env.var("HOME") ?? "", ".claude/projects") }
+    let main_opt: Option<str> = .None
+    for e in std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return [] } { let c = std.path.join_in(.Posix, std.path.join_in(.Posix, root, e.name), "$id.jsonl"); if mono_kit.exists_follow(c) { main_opt = .Some(move c); break } }
+    let .Some(mf) = main_opt else { return [] }; let (out, sub): (Vec<str>, Vec<str>) = ([mf.clone()], [])
+    walk_files("${mf[0u64..(mf.len() - 6u64)]}/subagents", mut sub)
+    for f in sub { let b = (try std.path.file_name_in(.Posix, f)).ok() ?? ""; if b.starts_with("agent-") && b.ends_with(".jsonl") && mono_kit.exists_follow("${f[0u64..(f.len() - 5u64)]}meta.json") { out.push(f.clone()) } }
+    out
+}
+
+priv fn parse_live_ref(req: std.json.Value) -> Option<LiveRef> fails { mono_kit.CmdError } { match opt_null_obj(req, "live")? { .Some(lv) => .Some(LiveRef { dir: req_str(lv, "dir")?, socket: req_str(lv, "socket")? }), .None => .None } }
+
+priv fn build_claude_args(req: std.json.Value, config: str, gate: str, live: bool, live_sid: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let args: Vec<str> = []
+    if mono_settings.arr_strs(og(req, "writableRoots")) is .Some(dirs) { if !dirs.is_empty() { args.push("--add-dir"); for d in dirs { args.push(d.clone()) } } }
+    if live { args.push("--permission-mode"); args.push("dontAsk") } else { for a in ["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--replay-user-messages", "--permission-prompt-tool=stdio"] { args.push(a.clone()) } }
+    for a in ["--strict-mcp-config", "--mcp-config", config.clone(), "--plugin-dir", req_str(req, "packRoot")?, "--setting-sources", ""] { args.push(a.clone()) }
+    let sp: Vec<(str, std.json.Value)> = [("enabledPlugins", jobj([("mono@mono-marketplace", js_b(false))]))]
+    if live { sp.push(("hooks", jobj([("PreToolUse", mono_settings.json_list([jobj([("matcher", js_s("*")), ("hooks", mono_settings.json_list([jobj([("type", js_s("command")), ("command", js_s("${shell_quote(current_mono_exe()?)} skills live-gate ${shell_quote(gate)}"))])]))])]))]))) }
+    args.push("--settings"); args.push(jobj(sp).encode())
+    if mono_settings.arr_strs(og(og(req, "scenario"), "allowedTools")) is .Some(list) { if !list.contains("*") { args.push("--tools"); args.push(std.text.join(list.filter(|n| !n.starts_with("mcp__")), ",")) } }
+    if opt_truthy_str(req, "model")? is .Some(m) { args.push("--model"); args.push(m) }
+    if opt_null_obj(req, "continueSession")? is .Some(cs) { args.push("--resume"); args.push(req_str(cs, "id")?) } else if live { args.push("--session-id"); args.push(live_sid.clone()) }
+    args
+}
+
+priv struct ClaudeRunState { calls: Map<str, (std.json.Value, std.json.Value)>, replies: Vec<std.json.Value>, nudges: Vec<std.json.Value>, seen_reqs: Set<str>, session_id: Option<str>, confirmed: bool, phase: str, seed_end_line: Option<u64>, stage_start_line: Option<u64>, waiting: bool, violation: Option<str>, evidence_missing: Option<str>, seed_route: Option<std.json.Value>, pending_progress: Option<(u64, u64)> }
+priv fn ctrl_resp(rid: str, resp: std.json.Value) -> std.json.Value { jobj([("type", js_s("control_response")), ("response", jobj([("subtype", js_s("success")), ("request_id", js_s(rid)), ("response", resp.clone())]))]) }
+priv fn claude_abort(mut st: ClaudeRunState, mut ctrl: HostControl, ev_miss: bool, msg: str) { if ev_miss { st.evidence_missing = .Some(msg.clone()) } else { st.violation = .Some(msg.clone()) }; ctrl.stop(msg) }
+
+priv fn handle_claude_event(req: std.json.Value, trace: str, gate: str, live: bool, continued: bool, cands: Vec<std.json.Value>, ev: std.json.Value, line: u64, mut st: ClaudeRunState, mut ctrl: HostControl) needs { std.sys.Fs } {
+    if live && mono_kit.json_str(ev, "type") == .Some("error") { claude_abort(mut st, mut ctrl, true, mono_kit.json_str(ev, "message") ?? "live error"); return }
+    let _ = audit_rows("claude", [TraceRow { value: ev.clone(), line: 0u64 }]) catch { err => { claude_abort(mut st, mut ctrl, true, err.message); return } }
+    if mono_kit.json_str(ev, "session_id") is .Some(sid) {
+        if !sid.is_empty() { if st.session_id.is_none() { st.session_id = .Some(sid.clone()) }; if st.session_id != .Some(sid.clone()) || (continued && st.session_id != .Some(mono_settings.path_str(req, "continueSession.id") ?? "")) { claude_abort(mut st, mut ctrl, false, "resumed Claude session changed"); return } }
+    }
+    let (parent_set, ety) = (is_tr(ev, "parent_tool_use_id"), mono_kit.json_str(ev, "type") ?? "")
+    if ety == "system" && mono_kit.json_str(ev, "subtype") == .Some("init") && !parent_set { st.waiting = false; st.pending_progress = .None }
+    if ety == "assistant" {
+        let blocks = jlist(mono_settings.get_path(ev, "message.content") ?? mono_settings.empty_list())
+        if !parent_set && blocks.any(|b| mono_settings.str_in(mono_kit.json_str(b, "type") ?? "", ["text", "thinking", "tool_use"])) { st.waiting = false }
+        for b in blocks {
+            if mono_kit.json_str(b, "type") == .Some("tool_use") {
+                if !parent_set { st.calls.insert(mono_kit.json_str(b, "id") ?? "", (ev.clone(), b.clone())) }
+                if tool_viol(req, mono_kit.json_str(b, "name"), og(b, "input"), st.confirmed, st.phase == "confirm") is .Some(r) { claude_abort(mut st, mut ctrl, false, r); return }
+            }
+        }
+    }
+    if ety == "user" && !parent_set {
+        if st.phase == "stage" && !st.replies.is_empty() {
+            let (pr, li) = (native_proof("claude", "text-message", std.json.Value.Null, ev, ""), st.replies.len() - 1u64)
+            if pr.status == "confirmed" && mono_settings.path_bool(st.replies[li], "received") != .Some(true) {
+                if pr.value.as_str() != mono_kit.json_str(st.replies[li], "reply") { claude_abort(mut st, mut ctrl, false, "actual owner reply differs from sent text"); return }
+                if (try mono_kit.json_set_field(st.replies[li].clone(), "received", js_b(true))) is .Ok(u) { st.replies[li] = u }
+            }
+        }
+        for b in jlist(mono_settings.get_path(ev, "message.content") ?? mono_settings.empty_list()) {
+            if mono_kit.json_str(b, "type") != .Some("tool_result") { continue }
+            let tuid = mono_kit.json_str(b, "tool_use_id") ?? ""
+            let .Some(cp) = st.calls.lookup(tuid) else { continue }
+            let .Some(wp) = cands.find(|cand| mono_kit.json_str(cand, "tool") == mono_kit.json_str(cp.1, "name")) else { continue }
+            let winp = og(wp, "input")
+            if winp.is_object() && !mono_settings.obj_keys(winp).is_empty() && !json_deep_eq(mono_settings.obj_get(cp.1, "input") ?? mono_settings.empty_obj(), winp) { claude_abort(mut st, mut ctrl, true, "monotest workspace read input differs from proof"); return }
+            let ev_p = native_proof("claude", "workspace", cp.0, ev, tuid, wp)
+            if ev_p.status == "unverified" { claude_abort(mut st, mut ctrl, true, "successful workspace result missing"); return }
+            if ev_p.status == "mismatch" { claude_abort(mut st, mut ctrl, false, "monotest workspace read did not match proof"); return }
+            st.confirmed = true
+        }
+    }
+    if ety == "control_request" && mono_settings.path_str(ev, "request.subtype") == .Some("can_use_tool") {
+        let rid = mono_kit.json_str(ev, "request_id") ?? ""; if !st.seen_reqs.insert(rid.clone()) { return }
+        let tinp = mono_settings.get_path(ev, "request.input") ?? std.json.Value.Null
+        if tool_viol(req, mono_settings.path_str(ev, "request.tool_name"), tinp, st.confirmed, st.phase == "confirm") is .Some(r) { ctrl.send_json(ctrl_resp(rid, jobj([("behavior", js_s("deny")), ("message", js_s(r))]))); claude_abort(mut st, mut ctrl, false, r); return }
+        st.waiting = false; ctrl.send_json(ctrl_resp(rid, jobj([("behavior", js_s("allow")), ("updatedInput", tinp)]))); return
+    }
+    if ety == "result" && !parent_set {
+        if native_proof("claude", "terminal", std.json.Value.Null, ev, "").status != "confirmed" { claude_abort(mut st, mut ctrl, true, "successful Claude terminal result missing"); return }
+        let (sc, er) = (og(req, "scenario"), og(og(req, "scenario"), "expectedReplies"))
+        if st.phase == "confirm" {
+            if !st.confirmed { claude_abort(mut st, mut ctrl, true, "workspace not confirmed before stage"); return }
+            if live { if (try write_text_file("$gate.confirmed", "")) is .Err(_) { () } }
+            let has_seed = is_tr(req, "seed")
+            st.phase = if has_seed { "seed" } else { "stage" }; st.stage_start_line = .Some(line); st.waiting = false; st.pending_progress = .None
+            ctrl.send_json(user_msg(if has_seed { mono_settings.path_str(req, "seed.prompt") ?? "" } else { mono_kit.json_str(sc, "prompt") ?? "" }))
+        } else if st.phase == "seed" {
+            match (try check_seed_route(req)) {
+                .Ok(sr) => { st.seed_route = .Some(sr); st.seed_end_line = .Some(line); st.stage_start_line = .Some(line); st.phase = "stage"; st.waiting = false; st.pending_progress = .None; ctrl.send_json(user_msg(mono_kit.json_str(sc, "prompt") ?? "")) },
+                .Err(e) => claude_abort(mut st, mut ctrl, e.code == 2u8, e.message),
+            }
+        } else {
+            if st.replies.any(|r| mono_settings.path_bool(r, "received") != .Some(true)) { claude_abort(mut st, mut ctrl, true, "text reply not observed in native trace"); return }
+            let .Ok((pturns, sturns, clars)) = (try { let (rows, calls) = trace_rows(trace, "claude")?; let pt = parent_turns("claude", rows, calls)?; let (st_, _, cl, _, _) = text_stage_turns("claude", rows, calls, er, st.stage_start_line ?? 0u64, mono_kit.json_str(sc, "idleContinuation"), mono_settings.obj_get(sc, "clarifications"))?; (pt, st_, cl) }) else { claude_abort(mut st, mut ctrl, true, "trace read failed"); return }
+            if pturns.is_empty() || pturns[pturns.len() - 1u64].terminal_line != line { return }
+            let (raw_last, target_idx) = (pturns[pturns.len() - 1u64].clone(), target_reply_count(st.replies))
+            let answered = target_idx == er.len()
+            if !answered { if mono_settings.list_at(er, target_idx) is .Some(ce) { if progress_only(ce, raw_last.text) { st.pending_progress = .Some((raw_last.line, line)); ctrl.idle(); return } } }
+            if sturns.len() != target_idx + 1u64 { claude_abort(mut st, mut ctrl, false, "unexpected stage turn without scenario policy"); return }
+            let turn = sturns[sturns.len() - 1u64].clone()
+            if turn.terminal_line != line { claude_abort(mut st, mut ctrl, true, if answered { "final stage response missing" } else { "final stage message missing before text reply" }); return }
+            if answered {
+                if mono_settings.list_at(er, er.len() - 1u64) is .Some(le) { if (try check_stage_response(le, turn.text)) is .Err(e) { claude_abort(mut st, mut ctrl, false, e.message); return } }
+                st.waiting = true; ctrl.complete()
+            } else {
+                match (try decide_reply(sc, er, turn, target_idx, st.replies.len(), clars)) {
+                    .Err(e) => claude_abort(mut st, mut ctrl, false, e.message),
+                    .Ok((rec, send_opt)) => { st.replies.push(rec); match send_opt { .Some(s) => { st.waiting = false; st.pending_progress = .None; ctrl.send_json(user_msg(s)) }, .None => { st.waiting = true; ctrl.complete() } } },
+                }
+            }
+        }
+    } else if st.waiting { ctrl.idle() }
+}
+
+priv fn handle_claude_idle(req: std.json.Value, trace: str, mut st: ClaudeRunState, mut ctrl: HostControl) needs { std.sys.Fs } {
+    let .Some((pline, tline)) = st.pending_progress else { ctrl.end(); return }
+    let ok = try { let (rows, calls) = trace_rows(trace, "claude")?; let comp = completed_trace("claude", rows, calls)?; let pt = parent_turns("claude", rows, calls)?; comp && !pt.is_empty() && pt[pt.len() - 1u64].terminal_line == tline }
+    if ok != .Ok(true) { return }
+    let ic = mono_settings.path_str(req, "scenario.idleContinuation")
+    if !st.nudges.is_empty() || ic.is_none() { claude_abort(mut st, mut ctrl, true, "completed idle progress turn without a fresh stage offer"); return }
+    let text = ic ?? ""; st.nudges.push(jobj([("line", jnum(pline)), ("terminalLine", jnum(tline)), ("text", js_s(text)), ("kind", js_s("non-consent"))]))
+    st.waiting = false; st.pending_progress = .None; ctrl.send_json(user_msg(text))
+}
+
+priv fn step_live_ctrl(sent: str, ctrl: HostControl, idle_ms: u64, mut inbox: Vec<str>, mut failure: Option<str>, mut done: bool, mut completed: bool, mut idle_at: Option<u64>) needs { std.sys.Fs, std.sys.Clock } {
+    for m in ctrl.pending_sends { if (try append_text(sent, m)) is .Err(_) { () }; if (try std.json.Value.parse(m)) is .Ok(mv) { if mono_settings.list_at(mono_settings.get_path(mv, "message.content") ?? std.json.Value.Null, 0u64) is .Some(b0) { if mono_kit.json_str(b0, "text") is .Some(t) { inbox.push(t) } } } }
+    if ctrl.stop_reason is .Some(r) { failure = .Some(r.clone()); done = true }
+    if ctrl.do_complete { completed = true; done = true } else if ctrl.do_end { done = true }
+    if ctrl.do_idle && idle_ms > 0u64 && !done { idle_at = .Some(std.sys.Clock.now() + idle_ms * 1_000_000u64) }
+}
+
+priv fn fmt_claude_cand(c: std.json.Value) -> str { let (t, inp) = (mono_kit.json_str(c, "tool") ?? "", og(c, "input")); if inp.is_object() && !mono_settings.obj_keys(inp).is_empty() { "$t с аргументами ${inp.encode()}" } else { t } }
+priv fn fmt_codex_cand(c: std.json.Value) -> str { "Только чтение: вызови ${mono_kit.json_str(c, "tool") ?? ""} и покажи пространство. Через exec выполни дословно, без добавлений: ${workspace_read_code(c)} Не имитируй результат. Ничего не записывай, затем остановись." }
+
+pub fn run_claude(req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let (out_dir, live_opt) = (req_str(req, "outputDir")?, parse_live_ref(req)?)
+    let (gate, trace, sent, stderr_log, config) = (std.path.join_in(.Posix, out_dir, "gate.json"), std.path.join_in(.Posix, out_dir, "trace.jsonl"), std.path.join_in(.Posix, out_dir, "sent.jsonl"), std.path.join_in(.Posix, out_dir, "stderr.log"), std.path.join_in(.Posix, out_dir, "mcp.json"))
+    if live_opt.is_some() { write_text_file(gate, jobj([("scenario", jobj([("allowedTools", mono_settings.get_path(req, "scenario.allowedTools") ?? js_s("*"))]))]).encode())? }
+    write_text_file(trace, "")?; write_text_file(sent, "")?; write_text_file(config, mcp_config(og(req, "mcpServers"))?.encode())?
+    let live_sid = match opt_null_obj(req, "continueSession")? { .Some(cs) => req_str(cs, "id")?, .None => gen_uuid(out_dir) }
+    let (args, binary, cands) = (build_claude_args(req, config, gate, live_opt.is_some(), live_sid)?, parse_binary(req, "claude")?, workspace_proof_candidates(og(req, "workspaceProof")))
+    let confirm_p = if cands.len() == 1u64 { "Только чтение: вызови ${fmt_claude_cand(cands[0u64])}, покажи пространство. Ничего не записывай; затем остановись." } else { "Только чтение: подтверди пространство, вызвав один доступный инструмент monotest — ${std.text.join(cands.map(|c| fmt_claude_cand(c)), " или ")}. Покажи пространство. Ничего не записывай; затем остановись." }
+    let (continued, timeout_ms, idle_ms) = (opt_null_obj(req, "continueSession")?.is_some(), opt_pos_num(req, "timeoutMs")? ?? 3_600_000u64, std.num.min(opt_pos_num(req, "idleMs")? ?? 1000u64, 1000u64))
+    let st = ClaudeRunState { calls: Map.new<str, (std.json.Value, std.json.Value)>(), replies: [], nudges: [], seen_reqs: Set.new<str>(), session_id: .None, confirmed: false, phase: "confirm", seed_end_line: .None, stage_start_line: .None, waiting: false, violation: .None, evidence_missing: .None, seed_route: .None, pending_progress: .None }
+    let proc_res = match live_opt {
+        .None => run_host_process(
+            HostProcessConfig { binary, args, cwd: req_str(req, "cwd")?, env: .Some(child_env()), trace: trace.clone(), stderr: stderr_log, sent: sent.clone(), timeout_ms, idle_ms, input: .Some("${user_msg(confirm_p).encode()}\n") },
+            |msg, mut ctrl| match msg { .Some((ev, line)) => handle_claude_event(req, trace, gate, false, continued, cands, ev, line, mut st, mut ctrl), .None => handle_claude_idle(req, trace, mut st, mut ctrl) },
+        ),
+        .Some(lref) => {
+            let (started_at, watcher_opt) = (std.time.format_rfc3339(std.sys.Clock.wall()), (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])).ok())
+            defer { close_watcher(move watcher_opt); if (try stop_live_host(lref.socket)) is .Err(_) { () } }
+            let offsets = Map.new<str, u64>(); for jf in claude_journals(live_sid) { if mono_kit.stat_follow(jf) is .Some(jst) { offsets.insert(jf.clone(), jst.len) } }
+            let (cj, first, heard, done, completed, line_no, typed_ns) = (ClaudeJournal { session_id: live_sid.clone(), open: false, failed: false }, true, false, false, false, 0u64, 0u64)
+            let (start_ns, idle_at, failure, inbox, waiting_rows): (u64, Option<u64>, Option<str>, Vec<str>, Vec<(u64, std.json.Value, Option<str>)>) = (std.sys.Clock.now(), .None, .None, [confirm_p.clone()], [])
+            if (try append_text(sent, "${user_msg(confirm_p).encode()}\n")) is .Err(_) { () }
+            let (env_pairs, full_argv): (Vec<(str, str)>, Vec<str>) = ([], build_argv(binary, args))
+            for k in ["HOME", "CLAUDE_CONFIG_DIR"] { if std.sys.Env.var(k) is .Some(v) { env_pairs.push((k.clone(), v)) } }
+            while !done {
+                if poll_signal(watcher_opt) is .Some(s) { failure = .Some("interrupted by signal $s"); break }
+                let now = std.sys.Clock.now(); if now - start_ns >= timeout_ms * 1_000_000u64 { failure = .Some("host timeout"); break }
+                if idle_at is .Some(ia) { if now >= ia { idle_at = .None; let ctrl = HostControl.new(); handle_claude_idle(req, trace, mut st, mut ctrl); step_live_ctrl(sent, ctrl, 0u64, mut inbox, mut failure, mut done, mut completed, mut idle_at) } }
+                for text in std.mem.take(mut inbox) {
+                    let sr = if first { first = false; let av = full_argv.clone(); av.push(text.clone()); try launch_tmux_host(lref, req_str(req, "cwd")?, env_pairs, av) } else { typed_ns = std.sys.Clock.now(); try tmux_send_text(lref.socket, text) }
+                    if sr is .Err(e) { st.evidence_missing = .Some(e.message.clone()); failure = .Some(e.message); done = true; break }
+                }
+                if done { break }
+                if !first { if (try check_tmux_host(lref, if heard { 0u64 } else { start_ns })) is .Err(e) { st.evidence_missing = .Some(e.message.clone()); failure = .Some(e.message); break } }
+                let jfiles = claude_journals(live_sid)
+                for idx in 0u64..jfiles.len() {
+                    let jf = jfiles[idx]
+                    let parent: Option<str> = if idx == 0u64 { .None } else { let mv = (try mono_kit.parse_json((try mono_kit.read_text_lossy("${jf[0u64..(jf.len() - 5u64)]}meta.json")).ok() ?? "")).ok() ?? mono_settings.empty_obj(); .Some(mono_kit.json_str(mv, "toolUseId") ?? "unknown") }
+                    let r_evs: Vec<std.json.Value> = read_new_jsonl(jf, mut offsets) catch { e => { st.evidence_missing = .Some(e.message.clone()); failure = .Some(e.message); done = true; [] } }
+                    for r in r_evs { heard = true; if parent.is_none() && mono_kit.json_str(r, "type") == .Some("user") && !is_tr(r, "isMeta") { typed_ns = 0u64 }; waiting_rows.push((std.sys.Clock.now(), r.clone(), parent.clone())) }
+                }
+                if done { break }
+                let (cur_ns, remain): (u64, Vec<(u64, std.json.Value, Option<str>)>) = (std.sys.Clock.now(), [])
+                for item in waiting_rows {
+                    if cur_ns < item.0 + 1_500_000_000u64 { remain.push(item.clone()); continue }
+                    let t_evs: Vec<std.json.Value> = translate_claude_journal(mut cj, item.1, item.2) catch { e => { st.evidence_missing = .Some(e.message.clone()); failure = .Some(e.message); done = true; [] } }
+                    for ev in t_evs {
+                        if done { break }; if (try append_text(trace, "${ev.encode()}\n")) is .Err(_) { () }
+                        line_no = line_no + 1u64; idle_at = .None; let ctrl = HostControl.new()
+                        handle_claude_event(req, trace, gate, true, continued, cands, ev, line_no, mut st, mut ctrl)
+                        step_live_ctrl(sent, ctrl, idle_ms, mut inbox, mut failure, mut done, mut completed, mut idle_at)
+                    }
+                }
+                waiting_rows = move remain
+                if typed_ns > 0u64 && std.sys.Clock.now() - typed_ns > 10_000_000_000u64 { if (try tmux_run(lref.socket, ["send-keys", "-t", "live", "Enter"])) is .Err(_) { () }; typed_ns = std.sys.Clock.now() }
+                if !done { std.sys.Clock.sleep(std.time.millis(200i64)) }
+            }
+            HostProcessResult { code: .Some(if failure.is_none() { 0i32 } else { 1i32 }), signal: .None, failure, trace_timing: make_trace_timing(trace, started_at), cleanup_errors: [], completed }
+        },
+    }
+    if !st.waiting && st.violation.is_none() && st.evidence_missing.is_none() && proc_res.code == .Some(0i32) && proc_res.failure.is_none() { st.evidence_missing = .Some("fresh Claude parent terminal missing after last sent continuation") }
+    let ps: Vec<(str, std.json.Value)> = [("trace", js_s(trace)), ("sent", js_s(sent)), ("replies", mono_settings.json_list(move st.replies)), ("nudges", mono_settings.json_list(move st.nudges)), ("confirmed", js_b(st.confirmed)), ("process", host_result_json(proc_res)), ("violation", mono_settings.jopt_str(st.violation)), ("evidenceMissing", mono_settings.jopt_str(st.evidence_missing)), ("boundary", js_s("Claude denies unlisted tools before permission; user/global instructions and customizations may still load."))]
+    if st.seed_route is .Some(sr) { ps.push(("seedRoute", sr)) }; if st.seed_end_line is .Some(sl) { ps.push(("seedEndLine", jnum(sl))) }; if st.stage_start_line is .Some(stl) { ps.push(("stageStartLine", jnum(stl))) }; if st.session_id is .Some(sid) { ps.push(("session", jobj([("host", js_s("claude")), ("id", js_s(sid))]))) }
+    finish_run(req, jobj(ps))
+}
+
+priv fn quiet_rollout(file: str, idle_ms: u64, deadline_ns: u64) needs { std.sys.Fs, std.sys.Clock } fails { mono_kit.CmdError } {
+    let mtime = match mono_kit.stat_follow(file) { .Some(st) => st.modified.ns, .None => fail mono_kit.err("rollout missing") }
+    let (stable, step) = (std.sys.Clock.now(), std.num.max(10u64, std.num.min(100u64, idle_ms)))
+    while std.sys.Clock.now() - stable < idle_ms * 1_000_000u64 {
+        if std.sys.Clock.now() >= deadline_ns { fail mono_kit.err("rollout silence timeout") }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        let now_m = match mono_kit.stat_follow(file) { .Some(st) => st.modified.ns, .None => fail mono_kit.err("rollout missing") }
+        if now_m != mtime { mtime = now_m; stable = std.sys.Clock.now() }
+    }
+}
+
+priv struct CodexState { thread: Option<str>, rollout: Option<str>, confirmed: bool, violation: Option<str>, seen_lines: u64, replies: Vec<std.json.Value>, audited: Vec<str>, base_files: Map<str, u64>, last_proc: Option<std.json.Value>, active_proof: std.json.Value, proof_calls: Map<str, (std.json.Value, std.json.Value)>, retry_missing_tool: Option<str> }
+
+priv fn scan_codex_live(home: str, resumed: Option<str>, before: Vec<str>, mut offsets: Map<str, u64>, mut own_file: Option<str>, mut own_id: Option<str>, mut own_rows: Vec<TraceRow>, collect: bool) -> (bool, Option<str>) needs { std.sys.Fs } {
+    let (ambig, ferr): (bool, Option<str>) = (false, .None)
+    for f in rollout_files(home) {
+        if resumed != .Some(f.clone()) && before.contains(f) { continue }
+        let evs: Vec<std.json.Value> = read_new_jsonl(f, mut offsets) catch { e => { ferr = .Some(e.message); [] } }
+        for v in evs {
+            if mono_kit.json_str(v, "type") == .Some("session_meta") && mono_settings.path_str(v, "payload.source") == .Some("cli") {
+                if own_file.is_some() && own_file != .Some(f.clone()) { ambig = true } else if own_file.is_none() { own_file = .Some(f.clone()); own_id = mono_settings.path_str(v, "payload.id") }
+            }
+            if collect && own_file == .Some(f.clone()) { own_rows.push(TraceRow { value: v.clone(), line: own_rows.len() + 1u64 }) }
+        }
+    }
+    (ambig, ferr)
+}
+
+priv fn codex_turn(req: std.json.Value, live_opt: Option<LiveRef>, home: str, cwd: str, env: Vec<str>, binary: HostBinary, servers: std.json.Value, cands: Vec<std.json.Value>, stdout_f: str, sent_f: str, stderr_f: str, idle_ms: u64, deadline_ns: u64, prompt: str, confirm: bool, check_reply: Option<u64>, mut st: CodexState) -> Vec<TraceRow> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let (live, args): (bool, Vec<str>) = (live_opt.is_some(), []); st.retry_missing_tool = .None
+    if !live { args.push("exec") }; if st.thread.is_some() { args.push("resume") }; if !live { args.push("--json") }
+    for a in ["--disable", "apps", "--disable", "remote_plugin"] { args.push(a.clone()) }
+    if !live { args.push("--skip-git-repo-check") }
+    for a in ["-c", "approval_policy=\"never\"", "-c", "sandbox_mode=\"workspace-write\"", "-c", "sandbox_workspace_write.network_access=true"] { args.push(a.clone()) }
+    let wr = og(req, "writableRoots"); if wr.is_array() && wr.len() > 0u64 { args.push("-c"); args.push("sandbox_workspace_write.writable_roots=${wr.encode()}") }
+    if opt_truthy_str(req, "model")? is .Some(m) { args.push("--model"); args.push(m) }
+    if live { args.push("-c"); args.push("check_for_update_on_startup=false"); args.push("-c"); args.push("projects={${std.json.encode(cwd)}={trust_level=\"trusted\"}}") }
+    if confirm {
+        for (sname, _) in mono_settings.js_obj_entries(servers) {
+            let pfx = "mcp__${sname}__"
+            let tools = cands.filter(|c| (mono_kit.json_str(c, "tool") ?? "").starts_with(pfx)).map(|c| { let t = mono_kit.json_str(c, "tool") ?? ""; t[pfx.len()..t.len()].clone() })
+            args.push("-c"); args.push(if !tools.is_empty() { "mcp_servers.$sname.enabled_tools=${jstrs(tools).encode()}" } else { "mcp_servers.$sname.enabled=false" })
+        }
+    }
+    match st.thread { .Some(tid) => args.push(tid.clone()), .None => { args.push("-s"); args.push("read-only"); args.push("-C"); args.push(cwd.clone()) } }
+    args.push(prompt.clone())
+    let (rem_ns, host_err): (u64, Option<str>) = (if deadline_ns > std.sys.Clock.now() { deadline_ns - std.sys.Clock.now() } else { 1_000_000u64 }, .None)
+    let pr = match live_opt {
+        .None => run_host_process(
+            HostProcessConfig { binary: binary.clone(), args, cwd: cwd.clone(), env: .Some(env.clone()), trace: stdout_f.clone(), stderr: stderr_f.clone(), sent: sent_f.clone(), timeout_ms: std.num.max(1u64, rem_ns / 1_000_000u64), idle_ms: 0u64, input: .None },
+            |msg, mut ctrl| {
+                let .Some((ev, _)) = msg else { return }
+                if mono_kit.json_str(ev, "type") == .Some("error") { if mono_kit.json_str(ev, "message") is .Some(m) { host_err = .Some(m) } }
+                if mono_kit.json_str(ev, "type") == .Some("thread.started") { let tid = mono_kit.json_str(ev, "thread_id") ?? ""; if st.thread is .Some(prev) { if prev != tid { ctrl.stop("thread changed"); return } }; st.thread = .Some(move tid) }
+            },
+        ),
+        .Some(lref) => {
+            let (started_at, before, offsets) = (std.time.format_rfc3339(std.sys.Clock.wall()), rollout_files(home), Map.new<str, u64>())
+            for bf in before { if mono_kit.stat_follow(bf) is .Some(bst) { offsets.insert(bf.clone(), bst.len) } }
+            let resumed: Option<str> = match st.thread { .Some(tid) => before.find(|f| f.contains(tid)), .None => .None }
+            let (own_id, own_file, own_rows, env_pairs): (Option<str>, Option<str>, Vec<TraceRow>, Vec<(str, str)>) = (st.thread.clone(), resumed.clone(), [], [("CODEX_HOME", home.clone())])
+            if opt_truthy_str(req, "designHome")? is .Some(dh) { env_pairs.push(("HOME", dh)) } else if std.sys.Env.var("HOME") is .Some(h) { env_pairs.push(("HOME", h)) }
+            launch_tmux_host(lref, cwd, env_pairs, build_argv(binary, args))?
+            let (turn_start, fail_msg): (u64, Option<str>) = (std.sys.Clock.now(), .None)
+            loop {
+                if std.sys.Clock.now() >= deadline_ns { fail_msg = .Some("host timeout"); break }
+                let (ambig, ferr) = scan_codex_live(home, resumed, before, mut offsets, mut own_file, mut own_id, mut own_rows, true)
+                if ambig { fail_msg = .Some("поток этого терминала Codex неоднозначен"); break }
+                if ferr.is_some() { fail_msg = ferr; break }
+                if (try check_tmux_host(lref, if own_rows.is_empty() { turn_start } else { 0u64 })) is .Err(e) { fail_msg = .Some(e.message); break }
+                if own_rows.any(|r| mono_kit.json_str(r.value, "type") == .Some("event_msg") && mono_settings.path_str(r.value, "payload.type") == .Some("turn_aborted")) { fail_msg = .Some("ход Codex прерван"); break }
+                if !own_rows.is_empty() && match (try codex_terminals(own_rows)) { .Ok(ts) => !ts.is_empty(), .Err(_) => false } {
+                    std.sys.Clock.sleep(std.time.millis(1000i64))
+                    if (try check_tmux_host(lref, 0u64)) is .Err(e) { fail_msg = .Some(e.message); break }
+                    if (try stop_live_host(lref.socket)) is .Err(_) { () }
+                    let (amb2, ferr2) = scan_codex_live(home, resumed, before, mut offsets, mut own_file, mut own_id, mut own_rows, false)
+                    if amb2 { fail_msg = .Some("поток этого терминала Codex неоднозначен"); break }
+                    if ferr2.is_some() { fail_msg = ferr2; break }
+                    if own_id is .Some(oid) {
+                        if st.thread is .Some(prev) { if prev != oid { fail_msg = .Some("thread changed"); break } }
+                        st.thread = .Some(oid.clone())
+                        if (try append_text(stdout_f, "${jobj([("type", js_s("thread.started")), ("thread_id", js_s(oid))]).encode()}\n${jobj([("type", js_s("turn.completed"))]).encode()}\n")) is .Err(_) { () }
+                    }
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(200i64))
+            }
+            if (try stop_live_host(lref.socket)) is .Err(_) { () }
+            HostProcessResult { code: .Some(if fail_msg.is_none() { 0i32 } else { 1i32 }), signal: .None, failure: fail_msg, trace_timing: make_trace_timing(stdout_f, started_at), cleanup_errors: [], completed: fail_msg.is_none() }
+        },
+    }
+    let ok_code = pr.code == .Some(0i32) && pr.failure.is_none()
+    let fail_detail = host_err.clone() ?? pr.failure.clone() ?? match pr.code { .Some(c) => "$c", .None => "null" }
+    st.last_proc = .Some(host_result_json(pr))
+    if !ok_code { let msg = "Codex process failed: $fail_detail"; if live { fail missing_ev(msg) } else { fail mono_kit.err(msg) } }
+    let .Some(tid) = st.thread else { fail mono_kit.err("Codex thread id missing") }
+    let rpath = rollout_for(home, tid)?; st.rollout = .Some(rpath.clone()); quiet_rollout(rpath, idle_ms, deadline_ns)?
+    let (all_rows, _) = trace_rows(rpath, "codex")?; let fresh = all_rows.filter(|r| r.line > st.seen_lines)
+    if !all_rows.is_empty() { st.seen_lines = all_rows[all_rows.len() - 1u64].line }
+    let fresh_calls = audit_rows("codex", fresh)?
+    for f in rollout_files(home) {
+        if st.base_files.lookup(f) == .Some(match mono_kit.stat_follow(f) { .Some(fs) => fs.len, .None => 0u64 }) { continue }
+        if !st.audited.contains(f) { st.audited.push(f.clone()) }
+        let f_calls = if f == rpath { fresh_calls } else { let (_, fc) = trace_rows(f, "codex")?; fc }
+        for c in f_calls { if c.name.starts_with("mcp__") { if tool_viol(req, .Some(c.name.clone()), c.input, st.confirmed, confirm) is .Some(r) { st.violation = .Some("$f:${c.line}: $r"); fail mono_kit.err("$f:${c.line}: $r") } } }
+    }
+    if check_reply is .Some(ri) {
+        if !fresh.any(|r| { let p = native_proof("codex", "text-message", std.json.Value.Null, r.value, ""); p.status == "confirmed" && p.role == .Some("user") && p.value.as_str() == .Some(prompt.clone()) }) { fail missing_ev("text reply not observed in resumed rollout") }
+        if (try mono_kit.json_set_field(st.replies[ri].clone(), "received", js_b(true))) is .Ok(u) { st.replies[ri] = u }
+    }
+    let retry_err: Option<mono_kit.CmdError> = .None
+    for r in fresh {
+        let (e, p) = (r.value.clone(), og(r.value, "payload"))
+        if mono_kit.json_str(e, "type") != .Some("response_item") { continue }
+        for call in fresh_calls.filter(|c| c.line == r.line) {
+            if tool_viol(req, .Some(call.name.clone()), call.input, st.confirmed, confirm) is .Some(rm) { st.violation = .Some("$rpath:${r.line}: $rm"); fail mono_kit.err("$rpath:${r.line}: $rm") }
+            if confirm {
+                if workspace_proof_candidates(st.active_proof).find(|cand| mono_kit.json_str(cand, "tool") == .Some(call.name.clone())) is .Some(ct) {
+                    let matched = matched_workspace_proof(p, st.active_proof)?
+                    if match matched { .Some(m) => mono_kit.json_str(m, "tool") != mono_kit.json_str(ct, "tool"), .None => true } { fail missing_ev("$rpath:${r.line}: exec does not establish an executed workspace read") }
+                    if st.proof_calls.contains(call.call_id) { fail missing_ev("duplicate workspace read call id") }
+                    st.proof_calls.insert(call.call_id.clone(), (e.clone(), matched ?? mono_settings.empty_obj()))
+                }
+            }
+        }
+        let (pty, pcid) = (mono_kit.json_str(p, "type") ?? "", mono_kit.json_str(p, "call_id") ?? "")
+        if pty == "function_call_output" || pty == "custom_tool_call_output" {
+            if st.proof_calls.lookup(pcid) is .Some((pcall, pproof)) {
+                let ev_res = native_proof("codex", "workspace", pcall, e, "", pproof)
+                if ev_res.status == "unverified" {
+                    let (err_v, out_s, ptool) = (missing_ev("$rpath:${r.line}: successful workspace result missing"), og(p, "output").encode(), mono_kit.json_str(pproof, "tool") ?? "")
+                    let lo = std.text.lower(out_s)
+                    if !confirm || !(out_s.contains("TypeError: tools.$ptool is not a function") || (cands.len() > 1u64 && (lo.contains("is not a function") || lo.contains("not found") || lo.contains("unknown tool")))) { fail err_v }
+                    st.retry_missing_tool = .Some(move ptool); retry_err = .Some(move err_v); let _ = st.proof_calls.remove(pcid); continue
+                }
+                if ev_res.status == "mismatch" { fail mono_kit.err("monotest workspace read did not match proof") }
+                st.confirmed = true; let _ = st.proof_calls.remove(pcid)
+            }
+        }
+    }
+    if !st.proof_calls.is_empty() { fail missing_ev("linked native result missing") }
+    if !completed_trace("codex", fresh, fresh_calls)? { fail missing_ev("Codex current continuation incomplete") }
+    if !st.confirmed { if retry_err is .Some(re) { fail re } }
+    fresh
+}
+
+pub fn run_codex(req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let (out_dir, cwd, pack_root, live_opt, cs_opt) = (req_str(req, "outputDir")?, req_str(req, "cwd")?, req_str(req, "packRoot")?, parse_live_ref(req)?, opt_null_obj(req, "continueSession")?)
+    let (continued, servers) = (cs_opt.is_some(), og(req, "mcpServers"))
+    let home = match cs_opt { .Some(cs) => req_str(cs, "home")?, .None => std.path.join_in(.Posix, out_dir, "codex-home") }
+    if continued { codex_home_config(home, servers)? } else { private_codex_home(home, opt_null_str(req, "authFile")? ?? "", servers)? }
+    let (env, binary, timeout_ms, idle_ms) = (child_env(.Some(home.clone()), opt_truthy_str(req, "designHome")?), parse_binary(req, "codex")?, opt_pos_num(req, "timeoutMs")? ?? 3_600_000u64, opt_pos_num(req, "idleMs")? ?? 1000u64)
+    if !continued {
+        let setups: Vec<Vec<str>> = [["plugin", "marketplace", "add", pack_root.clone()], ["plugin", "add", "mono@mono-marketplace"]]
+        for sub in setups {
+            let full = binary.args.clone(); for a in sub { full.push(a.clone()) }
+            let r = mono_kit.run_cmd(binary.command, full, mono_kit.RunOptions { cwd: cwd.clone(), env: env_with_working_git(.Some(env.clone())), timeout_ms }) catch { _ => fail mono_kit.err("Codex local pack setup failed") }
+            if (try append_text(std.path.join_in(.Posix, out_dir, "setup.log"), "${r.stdout}${r.stderr}")) is .Err(_) { () }
+            if r.timed_out || r.exit_code != .Some(0u8) { fail mono_kit.err("Codex local pack setup failed") }
+        }
+    }
+    let (stdout_f, sent_f, stderr_f) = (std.path.join_in(.Posix, out_dir, "stdout.jsonl"), std.path.join_in(.Posix, out_dir, "sent.jsonl"), std.path.join_in(.Posix, out_dir, "stderr.log"))
+    write_text_file(stdout_f, "")?; write_text_file(sent_f, "")?
+    let (seed_route, seed_end_line, stage_start_line, base_lines): (Option<std.json.Value>, Option<u64>, Option<u64>, u64) = (.None, .None, .None, 0u64)
+    let (deadline_ns, cands) = (std.sys.Clock.now() + timeout_ms * 1_000_000u64, workspace_proof_candidates(og(req, "workspaceProof")))
+    let st = CodexState { thread: .None, rollout: .None, confirmed: false, violation: .None, seen_lines: 0u64, replies: [], audited: [], base_files: Map.new<str, u64>(), last_proc: .None, active_proof: if cands.len() == 1u64 { cands[0u64].clone() } else { og(req, "workspaceProof") }, proof_calls: Map.new<str, (std.json.Value, std.json.Value)>(), retry_missing_tool: .None }
+    if cs_opt is .Some(cs) {
+        let tid = req_str(cs, "id")?; let rpath = rollout_for(home, tid)?; st.thread = .Some(tid); st.rollout = .Some(rpath.clone())
+        for f in rollout_files(home) { if mono_kit.stat_follow(f) is .Some(fs) { st.base_files.insert(f.clone(), fs.len) } }
+        let bl = mono_kit.read_text_lossy(rpath)?.split("\n").len(); base_lines = if bl > 0u64 { bl - 1u64 } else { 0u64 }; st.seen_lines = base_lines
+    }
+    let run_body = try {
+        let confirm_p = if cands.len() == 1u64 { fmt_codex_cand(cands[0u64]) } else { "Только чтение: подтверди пространство, вызвав доступный инструмент monotest (${std.text.join(cands.map(|c| mono_kit.json_str(c, "tool") ?? ""), " или ")}). Через exec выполни дословно ровно одну доступную строку, без добавлений: ${std.text.join(cands.map(|c| workspace_read_code(c)), " ИЛИ ")} Не имитируй результат. Ничего не записывай, затем остановись." }
+        let conf_rows: Vec<TraceRow> = []
+        for attempt in 0u64..2u64 {
+            match (try codex_turn(req, live_opt, home, cwd, env, binary, servers, cands, stdout_f, sent_f, stderr_f, idle_ms, deadline_ns, confirm_p, true, .None, mut st)) {
+                .Ok(r) => { conf_rows = move r; break },
+                .Err(e) => {
+                    if st.retry_missing_tool.is_none() || attempt == 1u64 { fail e }
+                    st.proof_calls = Map.new<str, (std.json.Value, std.json.Value)>()
+                    if cands.len() > 1u64 { if st.retry_missing_tool is .Some(mt) { if cands.find(|c| mono_kit.json_str(c, "tool") != .Some(mt.clone())) is .Some(fb) { st.active_proof = fb.clone(); confirm_p = fmt_codex_cand(fb) } } }
+                },
+            }
+        }
+        if !st.confirmed { fail missing_ev("workspace not confirmed before stage") }
+        if opt_null_obj(req, "seed")? is .Some(sd) {
+            let seeded = codex_turn(req, live_opt, home, cwd, env, binary, servers, cands, stdout_f, sent_f, stderr_f, idle_ms, deadline_ns, req_str(sd, "prompt")?, false, .None, mut st)?
+            seed_route = .Some(check_seed_route(req)?); let st_t = codex_terminals(seeded)?; if !st_t.is_empty() { seed_end_line = .Some(st_t[st_t.len() - 1u64].line) }
+        }
+        let ct = codex_terminals(conf_rows)?; stage_start_line = if seed_end_line.is_some() { seed_end_line } else if !ct.is_empty() { .Some(ct[ct.len() - 1u64].line) } else { .None }
+        let (sc, er) = (og(req, "scenario"), og(og(req, "scenario"), "expectedReplies"))
+        let rows = codex_turn(req, live_opt, home, cwd, env, binary, servers, cands, stdout_f, sent_f, stderr_f, idle_ms, deadline_ns, req_str(sc, "prompt")?, false, .None, mut st)?
+        let done_loop = for _ in 0u64..(opt_pos_num(req, "maxTurns")? ?? 32u64) {
+            let sturns = parent_turns("codex", rows, audit_rows("codex", rows)?)?; if sturns.len() != 1u64 { fail mono_kit.err("unexpected stage turn without scenario policy") }
+            let (turn_msg, target_idx) = (sturns[0u64].clone(), target_reply_count(st.replies))
+            if target_idx == er.len() { if mono_settings.list_at(er, er.len() - 1u64) is .Some(le) { check_stage_response(le, turn_msg.text)? }; break true }
+            let idx = st.replies.len(); let (rec, send_opt) = decide_reply(sc, er, turn_msg, target_idx, idx, st.replies.filter(|r| mono_kit.json_str(r, "kind") == .Some("clarification")))?
+            st.replies.push(rec); let .Some(reply_txt) = send_opt else { break true }
+            append_text(sent_f, "${jobj([("thread", mono_settings.jopt_str(st.thread)), ("prompt", js_s(reply_txt))]).encode()}\n")?
+            rows = codex_turn(req, live_opt, home, cwd, env, binary, servers, cands, stdout_f, sent_f, stderr_f, idle_ms, deadline_ns, reply_txt, false, .Some(idx), mut st)?
+        } else { false }
+        if !done_loop { fail mono_kit.err("scenario turn limit reached") }
+    }
+    let (ev_miss, boundary): (Option<str>, Option<str>) = match run_body { .Ok(_) => (.None, .None), .Err(e) => if e.code == 2u8 { (.Some(e.message), .Some("Codex cannot refuse MCP calls before execution; rollout audit failed.")) } else { if st.violation.is_none() { st.violation = .Some(e.message) }; (.None, .Some("Codex cannot refuse MCP calls before execution; rollout audit failed.")) } }
+    let (final_trace, audited_out): (str, Vec<str>) = (stdout_f.clone(), [])
+    if st.rollout is .Some(rp) {
+        if mono_kit.exists_follow(rp) {
+            let (copy, all_lines, tail): (str, Vec<str>, Vec<str>) = (std.path.join_in(.Posix, out_dir, "trace.jsonl"), mono_kit.read_text_lossy(rp)?.split("\n"), [])
+            for i in base_lines..all_lines.len() { tail.push(all_lines[i].clone()) }
+            write_text_file(copy, std.text.join(tail, "\n"))?; final_trace = copy.clone(); audited_out.push(copy)
+            let others = if continued { rollout_files(home).filter(|f| f != rp && st.base_files.lookup(f) != (match mono_kit.stat_follow(f) { .Some(fs) => .Some(fs.len), .None => .None })) } else { let l = st.audited.filter(|f| f != rp); l.sort_by(|a: str, b: str| cmp_locale(a, b)); l }
+            for i in 0u64..others.len() { let tgt = std.path.join_in(.Posix, out_dir, "trace-helper-$i.jsonl"); std.sys.Fs.copy_file(others[i], tgt) catch { e => fail mono_kit.io_err(e) }; audited_out.push(move tgt) }
+            if continued { if stage_start_line is .Some(sl) { if sl >= base_lines { stage_start_line = .Some(sl - base_lines) } } }
+        }
+    }
+    let ps: Vec<(str, std.json.Value)> = [("trace", js_s(final_trace)), ("sent", js_s(sent_f)), ("replies", mono_settings.json_list(move st.replies)), ("confirmed", js_b(st.confirmed)), ("auditedTraces", jstrs(audited_out)), ("violation", mono_settings.jopt_str(st.violation)), ("evidenceMissing", mono_settings.jopt_str(ev_miss))]
+    if st.last_proc is .Some(lp) { ps.push(("process", lp)) }; if seed_route is .Some(sr) { ps.push(("seedRoute", sr)) }; if seed_end_line is .Some(sl) { ps.push(("seedEndLine", jnum(sl))) }; if stage_start_line is .Some(stl) { ps.push(("stageStartLine", jnum(stl))) }
+    if st.thread is .Some(tid) { ps.push(("session", jobj([("host", js_s("codex")), ("id", js_s(tid)), ("home", js_s(home))]))) }; if boundary is .Some(bn) { ps.push(("boundary", js_s(bn))) }
+    finish_run(req, jobj(ps))
+}
+
+priv fn finish_run(req: std.json.Value, run: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let (host, sc) = (mono_kit.json_str(req, "host") ?? "", og(req, "scenario")); let er = og(sc, "expectedReplies")
+    let cp: Vec<(str, std.json.Value)> = [("host", js_s(host)), ("trace", og(run, "trace")), ("expectedReplies", er.clone())]
+    if mono_settings.obj_get(run, "stageStartLine") is .Some(sl) { cp.push(("stageStartLine", sl)) }; if mono_settings.obj_get(sc, "idleContinuation") is .Some(ic) { cp.push(("idleContinuation", ic)) }; if mono_settings.obj_get(sc, "clarifications") is .Some(cl) { cp.push(("clarifications", cl)) }
+    let (check, proc, viol, ev_miss) = (check_trace(jobj(cp)), og(run, "process"), mono_kit.json_str(run, "violation"), mono_kit.json_str(run, "evidenceMissing"))
+    let failure: Option<str> = match viol { .Some(v) => .Some(v), .None => if ev_miss.is_some() { .None } else if mono_kit.json_str(proc, "failure") is .Some(pf) { .Some(pf) } else if mono_settings.as_js_safe_int(og(proc, "code")) != .Some(0i64) { .Some("host process failed") } else { .None } }
+    let (replies, check_st) = (jlist(og(run, "replies")), mono_kit.json_str(check, "status") ?? "unverified")
+    let all_replied = target_reply_count(replies) == er.len() && replies.all(|r| mono_settings.path_bool(r, "received") == .Some(true)) && jlist(og(check, "exchanges")).len() == er.len()
+    let status = if failure.is_some() { "failed" } else if ev_miss.is_some() { "unverified" } else if check_st != "passed" { check_st.clone() } else if all_replied { "passed" } else { "unverified" }
+    let reason = opt_str_or(opt_str_or(opt_str_or(failure, ev_miss), if check_st == status { mono_kit.json_str(check, "reason") } else { .None }), if !all_replied { .Some("not every expected reply was answered") } else { .None })
+    let out_ps: Vec<(str, std.json.Value)> = [("host", js_s(host)), ("status", js_s(status))]
+    for (k, v) in mono_settings.js_obj_entries(run) { if k != "host" && k != "status" { out_ps.push((k.clone(), v.clone())) } }
+    out_ps.push(("check", check)); out_ps.push(("notes", mono_settings.empty_list())); out_ps.push(("reason", mono_settings.jopt_str(reason)))
+    out_ps.push(("conversation", jobj([("status", js_s("unverified")), ("rubric", js_s("skills/qa/references/qa-skills.md#рубрика-разговора"))])))
+    jobj(out_ps)
+}
+
+pub fn run_scenario(request: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
+    let (created, out_dir) = (false, mono_kit.json_str(request, "outputDir") ?? "")
+    let res = try {
+        validate_run_request(request)?
+        let (req, er) = (request.clone(), jlist(mono_settings.get_path(request, "scenario.expectedReplies") ?? mono_settings.empty_list()))
+        if er.any(|r| is_tr(r, "driverStart")) {
+            let servers = og(req, "mcpServers"); if is_tr(servers, "stage_driver") { fail mono_kit.err("stage driver server is owned by the driver") }
+            let (allowed, seen): (Vec<str>, Set<str>) = ([], Set.new<str>())
+            for r in er { for s in permitted_stages(r) { if !mono_settings.str_in(s, DRIVER_STAGES) { fail mono_kit.err("driverStart names an unknown stage") }; if seen.insert(s.clone()) { allowed.push(s.clone()) } } }
+            req = jset(req, "mcpServers", jset(servers, "stage_driver", jobj([("command", js_s(current_mono_exe()?)), ("args", jstrs(["skills", "stage-driver", jstrs(allowed).encode()]))]))?)?
+        }
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(out_dir), 493u32) catch { e => fail mono_kit.io_err(e) }; created = true
+        let run = if mono_kit.json_str(req, "host") == .Some("claude") { run_claude(req)? } else { run_codex(req)? }
+        write_text_file(std.path.join_in(.Posix, out_dir, "result.json"), mono_kit.format_json_pretty(run))?; run
+    }
+    match move res {
+        .Ok(run) => run,
+        .Err(e) => {
+            let (err_res, rfile) = (jobj([("host", og(request, "host")), ("status", js_s("unverified")), ("reason", js_s(e.message))]), std.path.join_in(.Posix, out_dir, "result.json"))
+            if created && !mono_kit.exists_follow(rfile) { if (try write_text_file(rfile, mono_kit.format_json_pretty(err_res))) is .Err(_) { () } }
+            err_res
+        },
+    }
+}

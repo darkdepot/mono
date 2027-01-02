@@ -5,16 +5,16 @@
 ## Скрипты и команды
 
 - Выбор сценариев: `bin/mono skills select <request.json>` (учитывает `perChange`; `purpose: "release"` выбирает одну выпускную цепочку из 6 сценариев этапов, `purpose: "acceptance"` — все 25 сценариев каталога).
-- Одиночный сценарий: `node scripts/skills-run.mjs <request.json>`.
-- Набор и цепочки: `node scripts/skills-suite.mjs <request.json>`.
+- Одиночный сценарий: `bin/mono skills run <request.json>`.
+- Набор и цепочки: `bin/mono skills suite <request.json>`.
 - Оффлайн-проверка следа: `bin/mono skills trace <request.json>` и `bin/mono skills probe <request.json>`.
 - Проверка каталога и отчёты: `bin/mono skills catalog <index.json>` и `bin/mono skills report <request.json>`.
 - Коды выхода всех CLI: `0` (`passed`), `1` (`failed`), `2` (`unverified`).
 
 ## Запрос и изоляция
 
-- **Одиночный прогон (`skills-run.mjs`):** `host` (`claude` | `codex`), абсолютные `cwd`/`packRoot`/`outputDir` (папка не должна существовать), `authFile` для Codex, `mcpServers.monotest`, `scenario: { prompt, brief, expectedReplies, allowedTools }`, `workspaceProof` (проба `mcp__monotest__GetCurrentUser` → `"Mono Test"`).
-- **Suite (`skills-suite.mjs`):** `selectionFile`, `indexFile` (совпадающий `catalogDigest`), `runId` (`^[a-z0-9][a-z0-9-]{0,63}$`), абсолютные `cwd`/`packRoot`/`outputDir` (`packRoot` — чистый Git-корень на `selection.head`), `live: true` для живого терминала (`tmux`, `asciinema`, `agg`, `ffmpeg`). Для Design передавай `paper: { fileIds, command, args }` (не `mcpServers.paper` напрямую) и `designMemoryFile` (`<home>/.mono/design/<product>/memory.md`, для Codex — в отдельном тестовом `HOME`).
+- **Одиночный прогон (`bin/mono skills run`):** `host` (`claude` | `codex`), абсолютные `cwd`/`packRoot`/`outputDir` (папка не должна существовать), `authFile` для Codex, `mcpServers.monotest`, `scenario: { prompt, brief, expectedReplies, allowedTools }`, `workspaceProof` (проба `mcp__monotest__GetCurrentUser` → `"Mono Test"`).
+- **Suite (`bin/mono skills suite`):** `selectionFile`, `indexFile` (совпадающий `catalogDigest`), `runId` (`^[a-z0-9][a-z0-9-]{0,63}$`), абсолютные `cwd`/`packRoot`/`outputDir` (`packRoot` — чистый Git-корень на `selection.head`), `live: true` для живого терминала (`tmux`, `asciinema`, `agg`, `ffmpeg`). Для Design передавай `paper: { fileIds, command, args }` (не `mcpServers.paper` напрямую) и `designMemoryFile` (`<home>/.mono/design/<product>/memory.md`, для Codex — в отдельном тестовом `HOME`).
 - **Изоляция хостов:** Codex получает новый временный `HOME` с `authFile` без рабочего Linear; учебные чаты Claude запускаются с временным `HOME` (`mktemp -d`), `DISABLE_AUTOUPDATER=1`, `--strict-mcp-config`, `--plugin-dir` проверяемой копии и отключённым установленным Mono.
 - **Граница рабочего Linear:** допустимы только адреса `monotest`. Любая мутация в рабочем Linear немедленно останавливает все оставшиеся хосты и цепочки и попадает в `manualRemoval` владельцу (автоудаления нет).
 
@@ -29,7 +29,7 @@
 
 - Проверяющий читает записи в `monotest`, сверяет следы и рубрику разговора (`rubric.md`: `summary`, `question`, `response`, `correction`; дубли, ранняя запись до согласия и подмена версии дают `failed`).
 - Итог сохраняется одним JSON-файлом (`reviewFile`): массив объектов `{scenario, projectId, status, reason, url}` — id сценария (`<unit>:<stage/id>:<host>` или короткий `<stage/id>` при однозначном совпадении), UUID проекта `projectId`, вердикт `passed` или `failed`, одна строка причины и ссылка `https://linear.app/…`.
-- Запусти `skills-suite.mjs` с тем же запросом, `resume: true` и `reviewFile: "<путь>"`: сохранённые этапы не перезапускаются, сценарии из файла получают `passed` или `failed`, остальные честно остаются `unverified`, итог пишется в `suite-result-N.json` (редактирование следов, запроса или `suite-state.json` запрещает продолжение).
+- Запусти `bin/mono skills suite` с тем же запросом, `resume: true` и `reviewFile: "<путь>"`: сохранённые этапы не перезапускаются, сценарии из файла получают `passed` или `failed`, остальные честно остаются `unverified`, итог пишется в `suite-result-N.json` (редактирование следов, запроса или `suite-state.json` запрещает продолжение).
 - Любая незакрытая проверка (`unverified`) или сбой хоста держит слияние; реальный `failed` останавливает цепочку.
 
 ## Выпуск и ключ приёмки

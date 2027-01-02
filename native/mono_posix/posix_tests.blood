@@ -24,6 +24,7 @@ test "mock posix ops cover all five primitives and errors" {
         PosixOps.chmod("/virtual/file", 448u32)?
         PosixOps.set_cloexec(7i32, false)?
         PosixOps.set_cloexec(7i32, true)?
+        PosixOps.kill_group(4242u32, 15i32)?
 
         let chmods = MockPosixControl.chmod_calls()
         assert chmods.len() == 1u64
@@ -34,6 +35,10 @@ test "mock posix ops cover all five primitives and errors" {
         assert cloexecs.len() == 2u64
         assert cloexecs[0] == CloexecCall { fd: 7i32, enabled: false }
         assert cloexecs[1] == CloexecCall { fd: 7i32, enabled: true }
+
+        let kills = MockPosixControl.kill_group_calls()
+        assert kills.len() == 1u64
+        assert kills[0] == KillGroupCall { pgid: 4242u32, sig: 15i32 }
 
         let missing_uid = try PosixOps.stat_uid("/virtual/missing", true)
         assert missing_uid.is_err()
@@ -47,6 +52,10 @@ test "mock posix ops cover all five primitives and errors" {
         MockPosixControl.set_cloexec_error(.Some(9i32))
         let cloexec_err = try PosixOps.set_cloexec(7i32, true)
         assert cloexec_err.is_err()
+
+        MockPosixControl.set_kill_group_error(.Some(3i32))
+        let kg_err = try PosixOps.kill_group(4242u32, 9i32)
+        assert kg_err.is_err()
     }
 }
 
@@ -112,5 +121,7 @@ test "live posix ops work in an isolated temp directory" {
         assert missing_chmod.is_err()
         let missing_fs = try PosixOps.statfs_avail(missing)
         assert missing_fs.is_err()
+        let bad_pgid = try PosixOps.kill_group(0u32, 0i32)
+        assert bad_pgid.is_err()
     }
 }

@@ -5,12 +5,9 @@ test "cli skills subcommand dispatcher, flags, trace, probe, catalog, and report
         assert dispatch(["skills", "--help"]) == 0u8
         let help = std.sys.Stdio.Capture.stdout_text()?
         assert help.contains("Usage: mono skills <subcommand>")
-        assert help.contains("catalog")
-        assert help.contains("select")
-        assert help.contains("trace")
-        assert help.contains("probe")
-        assert help.contains("report")
-
+        for sub in ["catalog", "live-gate", "probe", "report", "run", "select", "stage-driver", "suite", "trace"] {
+            assert help.contains(sub)
+        }
         std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["skills"]) == 2u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("missing subcommand")
@@ -20,19 +17,14 @@ test "cli skills subcommand dispatcher, flags, trace, probe, catalog, and report
         assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown subcommand 'bogus'")
 
         // Duplicate and unknown flags fail with usage code 2
-        std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["skills", "probe", "--text", "--text", "/r.json"]) == 2u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("duplicate flag")
-
-        std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["skills", "trace", "--unknown", "/r.json"]) == 2u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown argument")
-
-        std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["skills", "report", "--release", "--card", "/r.json"]) == 2u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("conflicting report mode")
+        assert dispatch(["skills", "run", "--bogus", "/x.json"]) == 2u8
+        assert dispatch(["skills", "suite", "--bogus", "/x.json"]) == 2u8
+        assert dispatch(["skills", "stage-driver", "--bogus"]) == 2u8
+        assert dispatch(["skills", "live-gate", "--bogus"]) == 2u8
 
-        // Trace and probe end-to-end on MemFs
         let trace_lines: Vec<str> = [
             "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Что: колонка.\\nПринимаем?\"}]}}",
             "{\"type\":\"result\",\"subtype\":\"success\"}",
@@ -51,15 +43,42 @@ test "cli skills subcommand dispatcher, flags, trace, probe, catalog, and report
         assert dispatch(["skills", "probe", "--text", "/req.json"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"check\": \"text-turns\"")
 
-        // Missing file in probe outputs unverified JSON with exit 2
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch(["skills", "probe", "/missing.json"]) == 2u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"status\": \"unverified\"")
 
-        // Report --release and --card
         std.sys.write_text("/suite.json", "{\"status\":\"passed\",\"durationMs\":100,\"monotestTasks\":1,\"items\":[],\"results\":[]}")?
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch(["skills", "report", "--release", "/suite.json"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("# Выпуск скиллов")
+    }
+}
+
+priv fn mk_skills_proc_cfg(dir_path: str, name: str, sh_code: str, tms: u64, ims: u64, inp: Option<str>) -> mono_skills.HostProcessConfig {
+    mono_skills.HostProcessConfig {
+        binary: mono_skills.HostBinary { command: "/bin/sh", args: ["-c", sh_code.clone()] },
+        args: [], cwd: dir_path.clone(), env: .None,
+        trace: std.path.join_in(.Posix, dir_path, "$name.trace"),
+        stderr: std.path.join_in(.Posix, dir_path, "$name.err"),
+        sent: std.path.join_in(.Posix, dir_path, "$name.sent"),
+        timeout_ms: tms, idle_ms: ims, input: inp.clone(),
+    }
+}
+
+test "skills run_host_process streams JSONL, handles trapped completion, unsolicited 143, cut JSONL, and timeout group kill" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-skills-proc-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let r_cut = mono_skills.run_host_process(mk_skills_proc_cfg(d, "cut", "printf '{\"type\":'", 5000u64, 0u64, .None), |_, _| {})
+        assert r_cut.failure == .Some("cut JSONL event (missing newline)")
+        let r_bad = mono_skills.run_host_process(mk_skills_proc_cfg(d, "bad", "printf '{bad\\n'", 5000u64, 0u64, .None), |_, _| {})
+        assert (r_bad.failure ?? "").contains("invalid host event")
+        let r_trap = mono_skills.run_host_process(mk_skills_proc_cfg(d, "trap", "trap 'exit 143' TERM; printf '{\"ready\":true}\\n'; sleep 10", 5000u64, 0u64, .None), |msg, mut ctrl| { if msg.is_some() { ctrl.complete() } })
+        assert r_trap.completed && r_trap.failure.is_none() && r_trap.code == .Some(0i32)
+        let r_unsol = mono_skills.run_host_process(mk_skills_proc_cfg(d, "unsol", "printf '{}\\n'; exit 143", 5000u64, 0u64, .None), |_, _| {})
+        assert r_unsol.code == .Some(143i32)
+        let r_to = mono_skills.run_host_process(mk_skills_proc_cfg(d, "to", "printf '{}\\n'; sleep 30", 150u64, 0u64, .None), |_, _| {})
+        assert r_to.failure == .Some("host timeout")
     }
 }

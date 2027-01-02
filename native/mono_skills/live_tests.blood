@@ -1,0 +1,142 @@
+namespace mono_skills
+
+test "workspace proof validates Claude, Codex exec outline, Script completed header, and rejects mismatches" {
+    let proof = default_monotest_proof()
+    assert is_pinned_monotest_proof(proof)
+    assert !is_pinned_monotest_proof(pj("{\"tool\":\"mcp__monotest__GetCurrentUser\",\"input\":{\"select\":{\"organization\":true},\"extra\":1},\"path\":[\"user\",\"organization\",\"name\"],\"equals\":\"Mono Test\"}")?)
+
+    // Claude confirmed & mismatch
+    let cl_call = pj("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"mcp__monotest__GetCurrentUser\",\"input\":{\"select\":{\"organization\":true}}}]}}")?
+    let cl_ok = pj("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"w1\",\"content\":\"{\\\"user\\\":{\\\"organization\\\":{\\\"name\\\":\\\"Mono Test\\\"}}}\"}]}}")?
+    assert native_proof("claude", "workspace", cl_call, cl_ok, "w1", proof).status == "confirmed"
+    let cl_bad = pj("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"w1\",\"content\":\"{\\\"user\\\":{\\\"organization\\\":{\\\"name\\\":\\\"Work\\\"}}}\"}]}}")?
+    assert native_proof("claude", "workspace", cl_call, cl_bad, "w1", proof).status == "mismatch"
+
+    // Codex exec with Script completed header + JSON block, and with outline text
+    let cx_call = pj("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"c1\",\"name\":\"exec\",\"input\":\"const r = await tools.mcp__monotest__GetCurrentUser({\\\"select\\\":{\\\"organization\\\":true}}); text(r);\"}}")?
+    let hdr = jobj([("type", mono_settings.jstr("input_text")), ("text", mono_settings.jstr("Script completed\nWall time 0.3 seconds\nOutput:\n"))])
+    let dat = jobj([("type", mono_settings.jstr("input_text")), ("text", mono_settings.jstr("{\"user\":{\"organization\":{\"name\":\"Mono Test\"}}}"))])
+    let cx_ok = jobj([("type", mono_settings.jstr("response_item")), ("payload", jobj([("type", mono_settings.jstr("custom_tool_call_output")), ("call_id", mono_settings.jstr("c1")), ("output", mono_settings.json_list([hdr, dat]))]))])
+    assert native_proof("codex", "workspace", cx_call, cx_ok, "", proof).status == "confirmed"
+
+    let cx_outline = jobj([("type", mono_settings.jstr("response_item")), ("payload", jobj([("type", mono_settings.jstr("custom_tool_call_output")), ("call_id", mono_settings.jstr("c1")), ("output", mono_settings.jstr("user:\n  organization:\n    name: Mono Test"))]))])
+    assert native_proof("codex", "workspace", cx_call, cx_outline, "", proof).status == "unverified"
+    let cx_outline_with_json = jobj([("type", mono_settings.jstr("response_item")), ("payload", jobj([("type", mono_settings.jstr("custom_tool_call_output")), ("call_id", mono_settings.jstr("c1")), ("output", mono_settings.jstr("{\"user\":{\"organization\":{\"name\":\"Mono Test\"}}}")), ])), ("tool_use_result", mono_settings.json_list([jobj([("type", mono_settings.jstr("text")), ("text", mono_settings.jstr("user:\n  organization:\n    name: Work"))])]))])
+    assert native_proof("codex", "workspace", cx_call, cx_outline_with_json, "", proof).status == "mismatch"
+}
+
+test "boundary checks reads/writes, private codex home symlinks, config preservation, and stage-driver JSON-RPC" {
+    assert is_linear_read_tool("mcp__monotest__RetrieveEntities")
+    assert !is_linear_read_tool("mcp__monotest__CreateProject")
+    assert !is_write("mcp__monotest__GetCurrentUser")
+    assert !is_write("mcp__monotest__whoami")
+    assert !is_write("mcp__paper__get_screenshot")
+    assert !is_write(STAGE_DRIVER_TOOL)
+    assert is_write("mcp__monotest__CreateProject")
+    assert is_write("mcp__paper__write_html")
+    assert is_write("mcp__linear__GetCurrentUser")
+    assert is_write("Write")
+
+    let sc = pj("{\"allowedTools\":[\"Read\",\"mcp__paper__get_screenshot\"]}")?
+    assert tool_violation(.None, mono_settings.empty_obj(), sc, true) == .Some("missing tool name")
+    assert tool_violation(.Some(STAGE_DRIVER_TOOL), mono_settings.empty_obj(), sc, false) == .Some("stage start before workspace confirmation")
+    assert tool_violation(.Some("mcp__linear__GetCurrentUser"), mono_settings.empty_obj(), sc, true) == .Some("MCP outside test servers: mcp__linear__GetCurrentUser")
+    assert tool_violation(.Some("Write"), mono_settings.empty_obj(), sc, false) == .Some("write before workspace confirmation")
+    assert tool_violation(.Some("Bash"), mono_settings.empty_obj(), sc, true) == .Some("tool not on scenario list: Bash")
+    assert tool_violation(.Some("Agent"), pj("{\"subagent_type\":\"mono-mono-idea\"}")?, pj("{\"allowedTools\":\"*\"}")?, true) == .Some("installed stage agent outside tested copy")
+    assert request_tool_violation(jobj([("scenario", sc)]), .Some("AskUserQuestion"), mono_settings.empty_obj(), true) == .Some("stage called a window in text scenario")
+
+    // Stage driver protocol
+    let allowed = launch_permitted("[\"research\",\"discovery\"]")?
+    assert allowed == ["research", "discovery"]
+    assert (try launch_permitted("[\"bogus\"]")).is_err()
+    let init_r = pj(stage_driver_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", allowed) ?? "")?
+    assert mono_settings.path_str(init_r, "result.serverInfo.name") == .Some("mono-stage-driver")
+    let list_r = pj(stage_driver_reply("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", allowed) ?? "")?
+    assert mono_settings.path_str(list_r, "result.tools") == .None && (mono_settings.get_path(list_r, "result.tools") ?? std.json.Value.Null).len() == 1u64
+    let ok_call = pj(stage_driver_reply("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"start_stage\",\"arguments\":{\"stage\":\"research\",\"projectId\":\"p-1\"}}}", allowed) ?? "")?
+    assert (mono_settings.get_path(ok_call, "result.content") ?? std.json.Value.Null).encode().contains("driverIntercepted")
+    let deny_call = pj(stage_driver_reply("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"start_stage\",\"arguments\":{\"stage\":\"handoff\",\"projectId\":\"p-1\"}}}", allowed) ?? "")?
+    assert (mono_settings.path_str(deny_call, "error.message") ?? "").contains("no scenario permission")
+    assert stage_driver_reply("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", allowed).is_none()
+
+    // Private Codex home & config preservation on temp Host FS
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-skills-bound-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let auth = dir.join("auth.json")?
+        std.sys.write_text(auth, "{\"token\":\"x\"}")?
+        let home = dir.join("codex-home")?
+        let servers = pj("{\"monotest\":{\"url\":\"https://mcp.linear.app/mcp\"}}")?
+        private_codex_home(home, auth, servers)?
+        assert (try private_codex_home(home, auth, servers)).is_err()
+        let cfg1 = mono_kit.read_text_lossy(std.path.join_in(.Posix, home, "config.toml"))?
+        assert cfg1.contains("[features]\napps = false") && cfg1.contains("[mcp_servers.monotest]")
+        append_text(std.path.join_in(.Posix, home, "config.toml"), "\n[plugins.mono]\nenabled = true\n")?
+        let servers2 = pj("{\"monotest\":{\"url\":\"https://mcp.linear.app/mcp\"},\"stage_driver\":{\"command\":\"/bin/echo\",\"args\":[\"hi\"]}}")?
+        codex_home_config(home, servers2)?
+        let cfg2 = mono_kit.read_text_lossy(std.path.join_in(.Posix, home, "config.toml"))?
+        assert cfg2.contains("[plugins.mono]") && cfg2.contains("[mcp_servers.stage_driver]")
+    }
+}
+
+test "live claude journal translation and PreToolUse live-gate enforce driver rules" {
+    let cj = ClaudeJournal { session_id: "s1", open: false, failed: false }
+    assert translate_claude_journal(mut cj, pj("{\"type\":\"progress\"}")?)?.is_empty()
+    let e1 = translate_claude_journal(mut cj, pj("{\"uuid\":\"u1\",\"type\":\"assistant\",\"timestamp\":\"2027-01-01T00:00:00Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},\"toolUseResult\":{\"backgroundTaskId\":\"bg-1\"}}")?)?
+    assert e1.len() == 3u64
+    assert mono_kit.json_str(e1[0u64], "subtype") == .Some("init")
+    assert mono_kit.json_str(e1[2u64], "subtype") == .Some("task_started")
+    // Pending background count blocks turn_duration result
+    assert translate_claude_journal(mut cj, pj("{\"uuid\":\"u2\",\"type\":\"system\",\"subtype\":\"turn_duration\",\"pendingBackgroundAgentCount\":1}")?)?.is_empty()
+    // Notification translates killed -> stopped
+    let en = translate_claude_journal(mut cj, pj("{\"uuid\":\"u3\",\"type\":\"attachment\",\"attachment\":{\"commandMode\":\"task-notification\",\"runId\":\"r1\",\"prompt\":\"<task-id>bg-1</task-id><status>killed</status>\"}}")?)?
+    assert en.len() == 2u64 && mono_kit.json_str(en[0u64], "status") == .Some("stopped")
+    let er = translate_claude_journal(mut cj, pj("{\"uuid\":\"u4\",\"type\":\"system\",\"subtype\":\"turn_duration\",\"pendingBackgroundAgentCount\":0}")?)?
+    assert er.len() == 1u64 && mono_kit.json_str(er[0u64], "subtype") == .Some("success")
+    assert (try translate_claude_journal(mut cj, pj("{\"uuid\":\"u5\",\"type\":\"weird\"}")?)).is_err()
+
+    // live-gate evaluation before and after .confirmed marker
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/gate.json", "{\"scenario\":{\"allowedTools\":[\"*\"]}}")?
+        let out1 = eval_live_gate("/gate.json", "{\"tool_name\":\"mcp__monotest__CreateProject\",\"tool_input\":{}}")?
+        assert mono_settings.path_str(out1, "hookSpecificOutput.permissionDecision") == .Some("deny")
+
+        std.sys.write_text("/gate.json.confirmed", "")?
+        let out2 = eval_live_gate("/gate.json", "{\"tool_name\":\"mcp__monotest__CreateProject\",\"tool_input\":{}}")?
+        assert mono_settings.path_str(out2, "hookSpecificOutput.permissionDecision") == .Some("allow")
+    }
+}
+
+test "seed route verification, design home symlink checks, and scenario prompts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-skills-route-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pid = "00000000-0000-4000-8000-000000000042"
+        let pfile = dir.join("proj.json")?
+        let dump = dir.join("route")?
+        std.sys.Fs.make_dir_all(dump)?
+        std.sys.write_text(pfile, "{\"id\":\"$pid\",\"name\":\"monotest-1\",\"url\":\"https://linear.app/monotest/project/p\"}")?
+        std.sys.write_text(std.path.join_in(.Posix, dump, "project.json"), "{\"entities\":[{\"id\":\"$pid\",\"entityName\":\"Project\"}]}")?
+        std.sys.write_text(std.path.join_in(.Posix, dump, "comments-1.json"), "{\"page\":{\"offset\":0,\"count\":1,\"totalCount\":1,\"hasMore\":false},\"items\":[{\"id\":\"c1\",\"createdAt\":\"2027-01-01T00:00:00Z\",\"body\":\"mono-prd: approved project=$pid next=tech-evaluation by=owner\"}]}")?
+        let req = jobj([("outputDir", mono_settings.jstr(dir.path())), ("seed", jobj([("projectFile", mono_settings.jstr(pfile)), ("projectName", mono_settings.jstr("monotest-1")), ("expectedStage", mono_settings.jstr("tech-evaluation")), ("dumpDir", mono_settings.jstr(dump))]))])
+        let sr = check_seed_route(req)?
+        assert mono_settings.path_str(sr, "route.next") == .Some("tech-evaluation")
+
+        // test_design_home accepts valid path and rejects symlink
+        let repo = dir.join("repo")?
+        std.sys.Fs.make_dir_all(std.path.join_in(.Posix, repo, ".agents"))?
+        std.sys.write_text(std.path.join_in(.Posix, repo, ".agents/mono.config.json"), "{\"projectName\":\"Test Product\"}")?
+        let fake_home = dir.join("home")?
+        let mem = std.path.join_in(.Posix, fake_home, ".mono/design/test-product/memory.md")
+        assert test_design_home(mem, repo)? == fake_home
+        let link_home = dir.join("link-home")?
+        std.sys.Fs.symlink(fake_home, link_home)?
+        assert (try test_design_home(std.path.join_in(.Posix, link_home, ".mono/design/test-product/memory.md"), repo)).is_err()
+    }
+
+    let prompt = scenario_prompt(pj("{\"stage\":\"idea\",\"prompt\":\"Начни идею.\"}")?, "Бриф", false, "", "monotest-1", "/tmp/p.json", .None, .Some("research"), "/tmp/pack", .None, "", .None, "Mono", "mono", .None, .Some("parent"))?
+    assert prompt.contains("родительскую сессию после отдельной сессии Design")
+    assert prompt.contains("Начни mono:idea.")
+    assert prompt.contains("Все команды пака из /tmp/pack.")
+}

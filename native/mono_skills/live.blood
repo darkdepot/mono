@@ -1,0 +1,187 @@
+namespace mono_skills
+
+pub struct Recording { pub dir: str, pub cast: str, pub socket: str, pub recorder: std.sys.IoChild }
+pub struct LiveRef { pub dir: str, pub socket: str }
+pub struct ClaudeJournal { pub session_id: str, pub open: bool, pub failed: bool }
+
+pub fn tmux_run(socket: str, args: Vec<str>) -> str needs { std.sys.Process } fails { mono_kit.CmdError } {
+    let full: Vec<str> = ["-S", socket.clone()]; for a in args { full.push(a.clone()) }
+    let sub = if args.is_empty() { "" } else { args[0u64].clone() }
+    let res = mono_kit.run_cmd("tmux", full, mono_kit.RunOptions { timeout_ms: 30_000u64 }) catch { e => fail missing_ev("живой терминал недоступен, tmux $sub: ${e.message}") }
+    if res.timed_out || res.exit_code != .Some(0u8) { fail missing_ev("живой терминал недоступен, tmux $sub: ${mono_kit.trim_js(res.stderr)}") }
+    let out = res.stdout.clone(); while out.ends_with("\n") || out.ends_with("\r") || out.ends_with(" ") || out.ends_with("\t") { out = out[0u64..(out.len() - 1u64)].clone() }
+    out
+}
+
+priv fn video_err_tail(res: mono_kit.RunOutput) -> str {
+    let (lines, tail) = (mono_kit.trim_js(res.stderr).split("\n"), Vec.new<str>())
+    for i in (if lines.len() > 3u64 { lines.len() - 3u64 } else { 0u64 })..lines.len() { tail.push(lines[i].clone()) }
+    std.text.join(tail, " ")
+}
+
+priv fn json_as_i64(v: Option<std.json.Value>) -> Option<i64> {
+    let .Some(x) = v else { return .None }
+    if mono_settings.as_js_safe_int(x) is .Some(n) { .Some(n) } else if x.as_str() is .Some(s) { (try std.num.parse_i64(mono_kit.trim_js(s))).ok() } else { .None }
+}
+
+pub fn require_video_tools_cast() needs { std.sys.Process } fails { mono_kit.CmdError } {
+    let (missing, pkgs): (Vec<str>, Vec<str>) = ([], [])
+    for tool in ["agg", "ffmpeg", "ffprobe"] {
+        if !(match (try mono_kit.run_cmd(tool, [if tool == "agg" { "--version" } else { "-version" }], mono_kit.RunOptions { timeout_ms: 15_000u64 })) { .Ok(r) => !r.timed_out && r.exit_code == .Some(0u8), .Err(_) => false }) {
+            missing.push(tool.clone()); let pkg = if tool == "ffprobe" { "ffmpeg" } else { tool.clone() }; if !pkgs.contains(pkg) { pkgs.push(move pkg) }
+        }
+    }
+    if !missing.is_empty() { fail mono_kit.err("QA не начата: для видео не запускается ${std.text.join(missing, " и ")}. Установите: brew install ${std.text.join(pkgs, " ")}") }
+}
+
+priv fn run_video_cmd(tool: str, args: Vec<str>, timeout_ms: u64, prefix: str) -> str needs { std.sys.Process } fails { mono_kit.CmdError } {
+    let r = mono_kit.run_cmd(tool, args, mono_kit.RunOptions { timeout_ms }) catch { e => fail mono_kit.err("$prefix, $tool: ${e.message}") }
+    if r.timed_out || r.exit_code != .Some(0u8) { fail mono_kit.err("$prefix, $tool: ${video_err_tail(r)}") }
+    r.stdout
+}
+
+pub fn convert_and_check_video(from_cast: str, to_mp4: str, timeout_ms: u64 = 1_800_000u64) -> str needs { std.sys.Fs, std.sys.Process } fails { mono_kit.CmdError } {
+    let (gif, part) = ("$to_mp4.${std.sys.Process.pid()}.gif", "$to_mp4.${std.sys.Process.pid()}.part")
+    defer { if (try mono_kit.remove_file_if_exists(gif)) is .Err(_) { () }; if (try mono_kit.remove_file_if_exists(part)) is .Err(_) { () } }
+    if mono_kit.exists_follow(to_mp4) { mono_kit.rename_path(to_mp4, "$to_mp4.old")? }
+    let _ = run_video_cmd("agg", ["-q", "--idle-time-limit", "3", "--font-size", "16", "--fps-cap", "10", "--last-frame-duration", "5", from_cast.clone(), gif.clone()], timeout_ms, "видео не переведено в MP4")?
+    let _ = run_video_cmd("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", gif.clone(), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-vf", "fps=10,scale=trunc(iw/2)*2:trunc(ih/2)*2", "-f", "mp4", part.clone()], timeout_ms, "видео не переведено в MP4")?
+    mono_kit.rename_path(part, to_mp4)?
+    let info = req_obj(mono_kit.parse_json(run_video_cmd("ffprobe", ["-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_frames,nb_read_packets:format=format_name", "-of", "json", to_mp4.clone()], 120_000u64, "главное видео не читается")?)?, "ffprobe")?
+    let fmt = mono_settings.path_str(info, "format.format_name") ?? ""
+    if !fmt.contains("mp4") { fail mono_kit.err("главное видео не MP4, а $fmt") }
+    let streams = jlist(og(info, "streams"))
+    let vid = if !streams.is_empty() { streams[0u64].clone() } else { mono_settings.empty_obj() }
+    let pkts = json_as_i64(mono_settings.obj_get(vid, "nb_read_packets")) ?? 0i64
+    if pkts <= 0i64 || pkts != (json_as_i64(mono_settings.obj_get(vid, "nb_frames")) ?? pkts) { fail mono_kit.err("в главном видео нет изображения или оно обрезано") }
+    let _ = run_video_cmd("ffmpeg", ["-v", "error", "-nostdin", "-xerror", "-i", to_mp4.clone(), "-map", "0:v:0", "-f", "null", "-"], 300_000u64, "главное видео не читается")?
+    to_mp4.clone()
+}
+
+pub fn stop_live_host(socket: str) needs { std.sys.Process, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let pid = (try std.text.parse_u64(mono_kit.trim_js(tmux_run(socket, ["display", "-p", "-t", "live", "#{pane_pid}"])?))).ok() ?? 0u64
+    if pid > 1u64 { match (try mono_posix.PosixOps.kill_group(pid.to_u32(), 9i32)) { .Ok(_) => (), .Err(std.os.Errno { code }) => if code != 3i32 { fail mono_kit.err("kill_group(-$pid) errno $code") } } }
+}
+
+pub fn close_recording(move rec: Recording) needs { std.sys.Fs, std.sys.Process, mono_posix.PosixOps } {
+    if (try stop_live_host(rec.socket)) is .Err(_) { () }
+    if (try mono_kit.run_cmd("tmux", ["-S", rec.socket.clone(), "kill-server"], mono_kit.RunOptions { timeout_ms: 10_000u64 })) is .Err(_) { () }
+    if (try mono_kit.remove_file_if_exists(rec.socket)) is .Err(_) { () }
+    let pgid = rec.recorder.pid(); if pgid > 0u32 { if (try mono_posix.PosixOps.kill_group(pgid, 15i32)) is .Err(_) { () } }
+    rec.recorder.abort()
+}
+
+pub fn start_recording(dir: str) -> Recording needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    require_video_tools_cast()?
+    std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), 493u32) catch { e => fail mono_kit.io_err(e) }
+    let (cast, tmp) = (std.path.join_in(.Posix, dir, "session.cast"), std.sys.Env.var("TMPDIR") ?? "/tmp")
+    let socket = "${if tmp.ends_with("/") && tmp.len() > 1u64 { tmp[0u64..(tmp.len() - 1u64)].clone() } else { tmp }}/mono-live-${gen_uuid(dir)[0u64..8u64]}"
+    let env = mono_kit.env_with_overrides([("TERM", "xterm-256color"), ("IS_DEMO", "1")], ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "TMUX", "TMUX_PANE"])
+    let tmux_cmd = std.text.join(["tmux", "-u", "-S", socket.clone(), "-f", "/dev/null", "new-session", "-s", "live", "cat", ";", "set", "-g", "status", "off", ";", "set", "-g", "remain-on-exit", "on", ";", "set", "-g", "remain-on-exit-format", ""].map(|p| shell_quote(p)), " ")
+    let cmd = std.sys.command("asciinema"); for a in ["rec", "--headless", "--window-size", "120x40", "--quiet", "-c", tmux_cmd, cast.clone()] { std.sys.arg(mut cmd, a) }; cmd.env = .Some(move env)
+    let recorder = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
+    for _ in 0u64..100u64 {
+        if (try mono_kit.run_cmd("tmux", ["-S", socket.clone(), "has-session", "-t", "live"], mono_kit.RunOptions { timeout_ms: 5_000u64 })) is .Ok(r) { if r.exit_code == .Some(0u8) { return Recording { dir: dir.clone(), cast, socket, recorder: move recorder } } }
+        if (try recorder.try_wait()) is .Ok(.Some(_)) { break }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+    close_recording(Recording { dir: dir.clone(), cast, socket, recorder: move recorder })
+    fail mono_kit.err("запись терминала не началась: нужны asciinema и tmux")
+}
+
+pub fn finish_recording(move rec: Recording, card: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let (dir, cast, socket) = (rec.dir.clone(), rec.cast.clone(), rec.socket.clone())
+    let (end, file) = ("Конец записи ${if socket.len() >= 8u64 { socket[(socket.len() - 8u64)..socket.len()].clone() } else { socket.clone() }}.", std.path.join_in(.Posix, dir, "result.txt"))
+    let res = try {
+        let cb = std.text.Builder.new(); for ch in card.chars() { let c: u32 = ch; if c == 10u32 || (c >= 32u32 && !(c >= 127u32 && c <= 159u32)) { cb.push_char(ch) } }
+        write_text_file(file, "${cb.finish()}\n")?
+        let _ = tmux_run(socket, ["set", "-g", "remain-on-exit", "off"])?
+        let _ = tmux_run(socket, ["respawn-pane", "-k", "-t", "live", "clear; cat ${shell_quote(file)}; sleep 3; echo; echo ${shell_quote(end)}; sleep 3"])?
+        let (done, deadline): (Option<std.sys.Exit>, u64) = (.None, std.sys.Clock.now() + 60_000_000_000u64)
+        while std.sys.Clock.now() < deadline { if (try rec.recorder.wait_within(200_000_000u64)) is .Ok(.Some(ex)) { done = .Some(ex); break } }
+        match done { .Some(std.sys.Exit.Code { code: 0u8 }) => (), .Some(std.sys.Exit.Code { code }) => fail mono_kit.err("запись терминала не закрыта: $code"), .Some(std.sys.Exit.Signal { number }) => fail mono_kit.err("запись терминала не закрыта: signal $number"), _ => fail mono_kit.err("запись терминала не закрыта: timeout") }
+    }
+    close_recording(move rec); res?
+    let (shown, lines) = (std.text.Builder.new(), mono_kit.read_text_lossy(cast)?.split("\n"))
+    for i in 1u64..lines.len() {
+        if lines[i].is_empty() { continue }; let ev = mono_kit.parse_json(lines[i])?
+        if mono_settings.list_at(ev, 1u64).and_then(|move v| v.as_str()) == .Some("o") { if mono_settings.list_at(ev, 2u64).and_then(|move v| v.as_str()) is .Some(s) { shown.push_str(s) } }
+    }
+    if !shown.finish().contains(end) { fail mono_kit.err("запись оборвалась до карточки результата") }
+    convert_and_check_video(cast, std.path.join_in(.Posix, dir, "session.mp4"), 1_800_000u64)?
+}
+
+pub fn launch_tmux_host(live: LiveRef, cwd: str, env_vars: Vec<(str, str)>, argv: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { mono_kit.CmdError } {
+    let (file, b) = (std.path.join_in(.Posix, live.dir, "host.sh"), std.text.Builder.new())
+    b.push_str("cd ${shell_quote(cwd)}\nunset TMUX TMUX_PANE\n")
+    for (k, v) in env_vars { b.push_str("export $k=${shell_quote(v)}\n") }
+    b.push_str("exec ${std.text.join(argv.map(|a| shell_quote(a)), " ")}\n")
+    write_text_file(file, b.finish())?; let _ = tmux_run(live.socket, ["respawn-pane", "-k", "-t", "live", "bash ${shell_quote(file)}"])?
+}
+
+pub fn check_tmux_host(live: LiveRef, started_ns: u64) needs { std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    if tmux_run(live.socket, ["display", "-p", "-t", "live", "#{pane_dead}"])? == "1" { fail missing_ev("хост закрылся до конца хода") }
+    if started_ns > 0u64 && std.sys.Clock.now() - started_ns > 300_000_000_000u64 {
+        let (joined, cut) = (std.text.join(tmux_run(live.socket, ["capture-pane", "-p", "-t", "live"])?.split("\n").filter(|l| !mono_kit.is_js_blank(l)), " / "), 0u64)
+        for ch in joined.chars() { let cp: u32 = ch; let cl: u64 = if cp < 0x80u32 { 1u64 } else if cp < 0x800u32 { 2u64 } else if cp < 0x10000u32 { 3u64 } else { 4u64 }; if cut + cl > 600u64 { break }; cut = cut + cl }
+        fail missing_ev("хост не начал журнал сессии: ${joined[0u64..cut]}")
+    }
+}
+
+pub fn tmux_send_text(socket: str, text: str) needs { std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let (chunk, count) = (std.text.Builder.new(), 0u64)
+    for ch in text.chars() {
+        chunk.push_char(ch); count = count + 1u64
+        if count >= 1500u64 { let p = chunk.finish(); let _ = tmux_run(socket, ["send-keys", "-t", "live", "-l", "--", if p.ends_with(";") { "${p[0u64..(p.len() - 1u64)]}\\;" } else { move p }])?; chunk = std.text.Builder.new(); count = 0u64 }
+    }
+    if count > 0u64 { let p = chunk.finish(); let _ = tmux_run(socket, ["send-keys", "-t", "live", "-l", "--", if p.ends_with(";") { "${p[0u64..(p.len() - 1u64)]}\\;" } else { move p }])? }
+    std.sys.Clock.sleep(std.time.millis(1000i64)); let _ = tmux_run(socket, ["send-keys", "-t", "live", "Enter"])?
+}
+
+priv fn xml_tag(text: str, name: str) -> Option<str> {
+    let open = "<$name>"; let .Ok(i) = (try text.find(open)) else { return .None }
+    let rest = text[(i + open.len())..text.len()]; let .Ok(j) = (try rest.find("<")) else { return .None }
+    if j == 0u64 { .None } else { .Some(rest[0u64..j].clone()) }
+}
+priv fn cj_begin(mut st: ClaudeJournal, sid: std.json.Value, ts: std.json.Value, mut evs: Vec<std.json.Value>) { if !st.open { st.open = true; st.failed = false; evs.push(jobj([("type", mono_settings.jstr("system")), ("subtype", mono_settings.jstr("init")), ("session_id", sid.clone()), ("timestamp", ts.clone())])) } }
+priv fn cj_notify(mut st: ClaudeJournal, sid: std.json.Value, ts: std.json.Value, content: str, run_id: std.json.Value) -> Vec<std.json.Value> {
+    let evs: Vec<std.json.Value> = [jobj([("type", mono_settings.jstr("system")), ("subtype", mono_settings.jstr("task_notification")), ("task_id", mono_settings.jopt_str(xml_tag(content, "task-id"))), ("session_id", sid.clone()), ("run_id", run_id.clone()), ("status", mono_settings.jopt_str(match xml_tag(content, "status") { .Some("killed") => .Some("stopped"), other => other })), ("timestamp", ts.clone())])]
+    cj_begin(mut st, sid, ts, mut evs)
+    evs.push(jobj([("type", mono_settings.jstr("user")), ("message", jobj([("role", mono_settings.jstr("user")), ("content", mono_settings.jstr(content))])), ("origin", jobj([("kind", mono_settings.jstr("task-notification")), ("runId", run_id.clone())])), ("parent_tool_use_id", std.json.Value.Null), ("session_id", sid.clone()), ("timestamp", ts.clone())]))
+    evs
+}
+
+pub fn translate_claude_journal(mut st: ClaudeJournal, row: std.json.Value, parent: Option<str> = .None) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
+    if !is_tr(row, "uuid") { return [] }
+    let (ty, ts, sid) = (mono_kit.json_str(row, "type") ?? "", og(row, "timestamp"), mono_settings.jstr(st.session_id))
+    if ty == "attachment" { return if parent.is_none() && mono_settings.path_str(row, "attachment.commandMode") == .Some("task-notification") { cj_notify(mut st, sid, ts, mono_settings.path_str(row, "attachment.prompt") ?? "", mono_settings.get_path(row, "attachment.runId") ?? std.json.Value.Null) } else { [] } }
+    if ty == "system" {
+        if parent.is_some() || mono_kit.json_str(row, "subtype") != .Some("turn_duration") || !st.open || (mono_settings.as_js_safe_int(og(row, "pendingBackgroundAgentCount")) ?? 0i64) > 0i64 { return [] }
+        st.open = false; return [jobj([("type", mono_settings.jstr("result")), ("subtype", mono_settings.jstr(if st.failed { "error_during_execution" } else { "success" })), ("session_id", sid), ("timestamp", ts)])]
+    }
+    if ty != "user" && ty != "assistant" { fail missing_ev("неизвестная строка журнала Claude: $ty") }
+    let synth = is_tr(row, "isMeta") || is_tr(row, "isCompactSummary")
+    let ps: Vec<(str, std.json.Value)> = [("type", mono_settings.jstr(ty)), ("message", og(row, "message")), ("parent_tool_use_id", mono_settings.jopt_str(parent)), ("session_id", sid.clone()), ("timestamp", ts.clone())]
+    if synth { ps.push(("isSynthetic", mono_settings.jbool(true))) }
+    if parent.is_some() || synth { return [jobj(ps)] }
+    if mono_settings.path_str(row, "origin.kind") == .Some("task-notification") { return cj_notify(mut st, sid, ts, mono_settings.path_str(row, "message.content") ?? "", mono_settings.get_path(row, "origin.runId") ?? std.json.Value.Null) }
+    let evs: Vec<std.json.Value> = []; cj_begin(mut st, sid, ts, mut evs); evs.push(jobj(ps))
+    if ty == "assistant" { st.failed = is_tr(row, "isApiErrorMessage") }
+    let tur = og(row, "toolUseResult")
+    let started: std.json.Value = if !og(tur, "backgroundTaskId").is_null() { og(tur, "backgroundTaskId") } else if is_tr(tur, "isAsync") { og(tur, "agentId") } else { std.json.Value.Null }
+    if mono_settings.is_json_truthy(started) { evs.push(jobj([("type", mono_settings.jstr("system")), ("subtype", mono_settings.jstr("task_started")), ("task_id", started), ("session_id", sid.clone()), ("is_backgrounded", mono_settings.jbool(true)), ("timestamp", ts.clone())])) }
+    if is_tr(tur, "task_id") && is_tr(tur, "task_type") { evs.push(jobj([("type", mono_settings.jstr("system")), ("subtype", mono_settings.jstr("task_notification")), ("task_id", og(tur, "task_id")), ("session_id", sid.clone()), ("status", mono_settings.jstr("stopped")), ("timestamp", ts.clone())])) }
+    if is_tr(row, "interruptedMessageId") { st.open = false; evs.push(jobj([("type", mono_settings.jstr("result")), ("subtype", mono_settings.jstr("error_during_execution")), ("session_id", sid), ("timestamp", ts)])) }
+    evs
+}
+
+pub fn eval_live_gate(gate_file: str, stdin_text: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let (payload, req) = (req_obj(mono_kit.parse_json(stdin_text)?, "gate stdin")?, req_obj(mono_kit.parse_json(mono_kit.read_text_lossy(gate_file)?)?, "gate file")?)
+    let reason = request_tool_violation(req, mono_kit.json_str(payload, "tool_name"), og(payload, "tool_input"), mono_kit.exists_follow("$gate_file.confirmed"))
+    jobj([("hookSpecificOutput", jobj([("hookEventName", mono_settings.jstr("PreToolUse")), ("permissionDecision", mono_settings.jstr(if reason.is_some() { "deny" } else { "allow" })), ("permissionDecisionReason", mono_settings.jstr(reason ?? "allowed by the scenario driver"))]))])
+}
+
+pub fn run_live_gate(gate_file: str) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    let raw = std.sys.Stdio.read_all_bytes(4_194_304u64) catch { e => fail mono_kit.io_err(e) }
+    mono_kit.write_out("${eval_live_gate(gate_file, std.text.from_utf8_lossy(raw.view_of()))?.encode()}\n")?
+}
