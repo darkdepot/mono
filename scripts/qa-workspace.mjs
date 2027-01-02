@@ -207,27 +207,43 @@ export function recordQaWorkspace({ root, issue, head, scope = 'task', launchId,
   return file;
 }
 
+function verifyWorkspaceState(file, { realRoot, issue, head, scope, launchId, trigger }) {
+  const checked = validateRecord(file, { realRoot, issue, head, scope, launchId });
+  if (checked.status !== 'ok') return checked;
+  if (trigger) {
+    const byIssue = trigger.issue !== undefined && issue === trigger.issue;
+    const byVanishedCheckout = typeof checked.data.checkout === 'string' &&
+      path.isAbsolute(checked.data.checkout) && isPathAbsent(checked.data.checkout);
+    if (!byIssue && !byVanishedCheckout) return { status: 'skip', path: checked.path, reason: 'cleanup reason no longer applies' };
+  }
+  const target = checked.path;
+  if (!hasEntry(target)) return { status: 'absent', path: target, data: checked.data };
+  if (!isOwnedCanonicalDir(target)) return { status: 'foreign', path: target, reason: 'not a real canonical directory of current user' };
+  if (checked.data.dev !== undefined || checked.data.ino !== undefined) {
+    const id = dirIdentity(target);
+    if (!id || id.dev !== checked.data.dev || id.ino !== checked.data.ino) {
+      return { status: 'foreign', path: target, reason: 'workspace identity mismatch' };
+    }
+  } else if (!hasLegacyMonoProof(realRoot, target, { issue, head, launchId })) {
+    return { status: 'foreign', path: target, reason: 'legacy workspace lacks Mono copy proof' };
+  }
+  return { status: 'ok', path: target, data: checked.data };
+}
+
 export function ensureQaWorkspace({ root, issue, head, scope = 'task', launchId = randomUUID(), checkout }) {
   need(SCOPES.includes(scope) && KEY_RE.test(issue ?? '') && HEAD_RE.test(head ?? ''), 'QA workspace: valid scope, issue and head required');
   fs.mkdirSync(path.resolve(root), { recursive: true });
   const realRoot = fs.realpathSync(root), file = workspaceRecordFile(realRoot, issue, head, launchId);
   return withTaskMutex(realRoot, issue, () => {
-    const existing = validateRecord(file, { realRoot, issue, head, scope, launchId });
+    const existing = verifyWorkspaceState(file, { realRoot, issue, head, scope, launchId });
     if (existing.status === 'invalid') throw new Error(`QA workspace: ${existing.reason}`);
     if (existing.status === 'ok') {
-      if (isOwnedCanonicalDir(existing.path)) {
-        if (existing.data.dev !== undefined || existing.data.ino !== undefined) {
-          const id = dirIdentity(existing.path);
-          need(Boolean(id) && id.dev === existing.data.dev && id.ino === existing.data.ino, 'QA workspace: recorded path identity mismatch');
-        }
-        ensureWorkspaceSubdirs(existing.path);
-        const nextCheckout = checkout === undefined ? undefined : (typeof checkout === 'string' && path.isAbsolute(checkout) ? checkout : null);
-        if (nextCheckout !== undefined && (existing.data.checkout ?? null) !== nextCheckout) {
-          recordQaWorkspace({ root: realRoot, issue, head, scope, launchId, workspace: existing.path, checkout: nextCheckout ?? undefined });
-        }
-        return existing.path;
+      ensureWorkspaceSubdirs(existing.path);
+      const nextCheckout = checkout === undefined ? undefined : (typeof checkout === 'string' && path.isAbsolute(checkout) ? checkout : null);
+      if (nextCheckout !== undefined && (existing.data.checkout ?? null) !== nextCheckout) {
+        recordQaWorkspace({ root: realRoot, issue, head, scope, launchId, workspace: existing.path, checkout: nextCheckout ?? undefined });
       }
-      need(!safeLstat(existing.path), 'QA workspace: recorded path is not an owned canonical directory');
+      return existing.path;
     }
     const stateRoot = qaStateRoot(realRoot), container = path.join(stateRoot, 'qa-copies.noindex');
     if (findMonoStateRoot(realRoot)) ensureNoIndexMarker(stateRoot);
@@ -409,6 +425,7 @@ export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {
         issue: item.issue,
         head: item.head,
         launchId: item.launchId,
+        trigger: { issue },
         ...(busy !== undefined ? { busy } : {}),
       });
       if (row) rows.push(row);
@@ -420,7 +437,7 @@ export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {
   }
 }
 
-export function cleanQaWorkspace({ root, issue, head, scope, launchId, busy } = {}) {
+export function cleanQaWorkspace({ root, issue, head, scope, launchId, trigger, busy } = {}) {
   const record = ({ path: targetPath = null, action, reason, files = 0, bytes = 0 }) => appendCleanupLog(root, {
     at: new Date().toISOString(), issue: issue ?? null, attempt: null, launchId: launchId ?? null, path: targetPath, action, reason, files, bytes,
   });
@@ -429,30 +446,24 @@ export function cleanQaWorkspace({ root, issue, head, scope, launchId, busy } = 
     if (typeof root !== 'string' || !path.isAbsolute(root) || !KEY_RE.test(issue ?? '') || !HEAD_RE.test(head ?? '') ||
         !RUN_ID_RE.test(launchId ?? '') || (scope !== undefined && !SCOPES.includes(scope))) return keep('invalid arguments');
     const realRoot = fs.realpathSync(root), file = path.join(qaPassFolder(realRoot, issue, head), `workspace-${launchId}.json`);
-    const checked = validateRecord(file, { realRoot, issue, head, scope, launchId });
+    const checked = verifyWorkspaceState(file, { realRoot, issue, head, scope, launchId, trigger });
     if (checked.status === 'missing') return null;
-    if (checked.status === 'invalid') return keep(checked.reason, { path: checked.path ?? null });
+    if (checked.status === 'invalid' || checked.status === 'foreign' || checked.status === 'skip') {
+      return keep(checked.reason, { path: checked.path ?? null });
+    }
     const target = checked.path;
-    if (!hasEntry(target)) {
+    if (checked.status === 'absent') {
       const err = safeUnlink(file);
       return err ? keep(`record unlink failed: ${err}`, { path: target }) : record({ path: target, action: 'remove', reason: 'qa workspace absent; record removed' });
     }
-    if (!isOwnedCanonicalDir(target)) return keep('not a real canonical directory of current user', { path: target });
-    const identityReason = () => {
-      if (checked.data.dev !== undefined || checked.data.ino !== undefined) {
-        const id = dirIdentity(target);
-        return id && id.dev === checked.data.dev && id.ino === checked.data.ino ? null : 'workspace identity mismatch';
-      }
-      return hasLegacyMonoProof(realRoot, target, { issue, head, launchId }) ? null : 'legacy workspace lacks Mono copy proof';
-    };
-    const badIdBefore = identityReason();
-    if (badIdBefore) return keep(badIdBefore, { path: target });
     const stats = measureTree(target);
     const busyCheck = checkBusy(target, busy === undefined ? readBusySnapshot() : busy, 'qa workspace');
     if (!busyCheck.ok) return keep(busyCheck.reason, { path: target });
-    if (!isOwnedCanonicalDir(target)) return keep('workspace changed before remove', { path: target });
-    const badIdFinal = identityReason();
-    if (badIdFinal) return keep(badIdFinal, { path: target });
+    const finalCheck = verifyWorkspaceState(file, { realRoot, issue, head, scope, launchId, trigger });
+    if (finalCheck.status === 'missing') return null;
+    if (finalCheck.status !== 'ok' || finalCheck.path !== target) {
+      return keep(finalCheck.reason ?? 'workspace changed before remove', { path: target });
+    }
     try { fs.rmSync(target, { recursive: true, force: true }); } catch (e) { return keep(`remove failed: ${oneLine(e)}`, { path: target }); }
     if (hasEntry(target)) return keep('workspace still exists after remove', { path: target });
     const err = safeUnlink(file);

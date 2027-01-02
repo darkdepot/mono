@@ -5678,3 +5678,78 @@ test('MONO-1534: deploy.mjs merge logs unreadable workspace record of another ta
   const log = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
   assert.ok(log.some(r => r.issue === 'OTHER-9' && r.launchId === corruptId && r.action === 'keep' && /unreadable workspace record/i.test(r.reason)));
 });
+
+test('MONO-1534: deploy.mjs merge re-reads record and re-checks cleanup reason right before removal so a stand resumed mid-sweep survives', t => {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root = fs.realpathSync(f.root);
+  const home = path.join(root, 'home');
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (cwd, ...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=F', '-c', 'user.email=f@e.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git(repo, 'init', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '1\n'); git(repo, 'add', '.'); git(repo, 'commit', '-m', '1');
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(repo, 'a.txt'), '2\n'); git(repo, 'add', '.'); git(repo, 'commit', '-m', '2');
+  const headSha = git(repo, 'rev-parse', 'HEAD');
+
+  const qaScript = fileURLToPath(new URL('./orchestrator/qa.mjs', import.meta.url));
+  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+
+  // standA belongs to merged task MONO-423 (processed first because 'MONO-423' < 'OTHER-7').
+  const standA = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'MONO-423', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: repo }).stdout);
+
+  // standB belongs to OTHER-7 whose old checkout vanished before the sweep started.
+  const wtOld = path.join(root, 'wt-old'), wtNew = path.join(root, 'wt-new');
+  git(repo, 'worktree', 'add', '--detach', wtOld, headSha);
+  git(repo, 'worktree', 'add', '--detach', wtNew, headSha);
+  const realWtOld = fs.realpathSync(wtOld), realWtNew = fs.realpathSync(wtNew);
+  const standB = JSON.parse(spawnSync(process.execPath, [qaScript, 'copy', '--root', root, '--issue', 'OTHER-7', '--head', headSha, '--base', baseSha, '--source', repo], { encoding: 'utf8', env, cwd: realWtOld }).stdout);
+  git(repo, 'worktree', 'remove', '--force', wtOld);
+
+  // While standA is checked during sweep (1st `ps -ww`), OTHER-7 resumes from wtNew via real `qa.mjs copy`
+  // (updating its record checkout to wtNew and exiting before standB is reached, so standB is idle).
+  const realPs = spawnSync('which', ['ps'], { encoding: 'utf8' }).stdout.trim();
+  const wrapBin = path.join(root, 'wrap-resume-bin');
+  fs.mkdirSync(wrapBin, { recursive: true });
+  const marker = path.join(root, 'resumed-once');
+  const resumeScript = path.join(root, 'resume-other.cjs');
+  fs.writeFileSync(resumeScript, `const { spawnSync } = require('node:child_process');
+const res = spawnSync(process.execPath, [
+  ${JSON.stringify(qaScript)}, 'copy',
+  '--root', ${JSON.stringify(root)},
+  '--issue', 'OTHER-7',
+  '--head', ${JSON.stringify(headSha)},
+  '--base', ${JSON.stringify(baseSha)},
+  '--launch-id', ${JSON.stringify(standB.launchId)},
+  '--name', 'resumed',
+  '--version', ${JSON.stringify(baseSha)},
+  '--source', ${JSON.stringify(repo)},
+], { cwd: ${JSON.stringify(realWtNew)}, env: { ...process.env, HOME: ${JSON.stringify(home)}, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' }, encoding: 'utf8' });
+if (res.status !== 0) { process.stderr.write(res.stderr); process.exit(res.status ?? 1); }
+`);
+  fs.writeFileSync(path.join(wrapBin, 'ps'), `#!/bin/sh
+if [ "$1" = "-ww" ] && [ ! -f ${JSON.stringify(marker)} ]; then
+  : > ${JSON.stringify(marker)}
+  ${JSON.stringify(process.execPath)} ${JSON.stringify(resumeScript)} || exit 1
+fi
+exec ${JSON.stringify(realPs)} "$@"
+`, { mode: 0o755 });
+
+  const reqFile = path.join(root, 'req.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: root }));
+  const res = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], {
+    encoding: 'utf8', env: { ...env, PATH: `${wrapBin}${path.delimiter}${env.PATH}` },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).state, 'merged');
+  assert.equal(fs.existsSync(standA.workspace), false, 'merged task standA must be removed');
+  assert.equal(fs.existsSync(standB.workspace), true, 'resumed standB must survive mid-sweep');
+  assert.equal(fs.existsSync(path.join(standB.workspace, 'resumed')), true, 'new copy inside resumed standB must survive');
+  const recB = JSON.parse(fs.readFileSync(workspaceRecordFile(root, 'OTHER-7', headSha, standB.launchId), 'utf8'));
+  assert.equal(recB.checkout, realWtNew);
+});

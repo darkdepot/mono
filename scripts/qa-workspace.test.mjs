@@ -450,6 +450,50 @@ test('MONO-1534: repeat qa.mjs copy with same launch-id from a new checkout upda
   assert.equal(JSON.parse(fs.readFileSync(recFile, 'utf8')).checkout, undefined);
 });
 
+test('MONO-1534: repeat qa.mjs copy with same launch-id never adopts a foreign folder at the recorded path (legacy or dev/ino) and creates a new stand', t => {
+  const f = makeFixture(t);
+
+  // 1. Legacy record (no dev/ino): stand replaced by foreign folder -> repeat copy creates a new stand and leaves foreign folder untouched even after clean.
+  const legId = randomUUID();
+  const legFirst = JSON.parse(f.cli(['copy', '--root', f.root, '--issue', 'ADOPT-1', '--head', f.head, '--base', f.base, '--launch-id', legId, '--source', f.repo], { cwd: f.repo }).stdout);
+  const legRec = workspaceRecordFile(f.root, 'ADOPT-1', f.head, legId);
+  const legData = JSON.parse(fs.readFileSync(legRec, 'utf8'));
+  delete legData.dev; delete legData.ino;
+  fs.writeFileSync(legRec, JSON.stringify(legData));
+  fs.renameSync(legFirst.workspace, path.join(f.scratch, 'moved-adopt-legacy'));
+  fs.mkdirSync(legFirst.workspace, { recursive: true, mode: 0o700 });
+  const legForeign = path.join(legFirst.workspace, 'foreign.txt');
+  fs.writeFileSync(legForeign, 'keep-legacy-foreign\n');
+
+  const legRepeat = f.cli(['copy', '--root', f.root, '--issue', 'ADOPT-1', '--head', f.head, '--base', f.base, '--launch-id', legId, '--name', 'base', '--version', f.base, '--source', f.repo], { cwd: f.repo });
+  assert.equal(legRepeat.status, 0, legRepeat.stderr);
+  const legSecond = JSON.parse(legRepeat.stdout);
+  assert.notEqual(legSecond.workspace, legFirst.workspace, 'repeat copy must create a new workspace instead of adopting foreign folder');
+  assert.deepEqual(fs.readdirSync(legFirst.workspace), ['foreign.txt'], 'foreign folder must not be modified');
+
+  const legClean = f.cli(['clean', '--root', f.root, '--issue', 'ADOPT-1', '--head', f.head, '--launch-id', legId]);
+  assert.equal(legClean.status, 0, legClean.stderr);
+  assert.equal(fs.existsSync(legSecond.workspace), false);
+  assert.equal(fs.readFileSync(legForeign, 'utf8'), 'keep-legacy-foreign\n', 'clean must not delete foreign folder after repeat copy');
+
+  // 2. New record (with dev/ino): stand replaced by foreign folder -> repeat copy also creates a new stand and leaves foreign folder untouched.
+  const id2 = randomUUID();
+  const first2 = JSON.parse(f.cli(['copy', '--root', f.root, '--issue', 'ADOPT-2', '--head', f.head, '--base', f.base, '--launch-id', id2, '--source', f.repo], { cwd: f.repo }).stdout);
+  fs.renameSync(first2.workspace, path.join(f.scratch, 'moved-adopt-new'));
+  fs.mkdirSync(first2.workspace, { recursive: true, mode: 0o700 });
+  const foreign2 = path.join(first2.workspace, 'foreign2.txt');
+  fs.writeFileSync(foreign2, 'keep-new-foreign\n');
+
+  const repeat2 = f.cli(['copy', '--root', f.root, '--issue', 'ADOPT-2', '--head', f.head, '--base', f.base, '--launch-id', id2, '--name', 'base', '--version', f.base, '--source', f.repo], { cwd: f.repo });
+  assert.equal(repeat2.status, 0, repeat2.stderr);
+  const second2 = JSON.parse(repeat2.stdout);
+  assert.notEqual(second2.workspace, first2.workspace, 'repeat copy must create a new workspace on dev/ino mismatch');
+  assert.deepEqual(fs.readdirSync(first2.workspace), ['foreign2.txt']);
+  assert.equal(f.cli(['clean', '--root', f.root, '--issue', 'ADOPT-2', '--head', f.head, '--launch-id', id2]).status, 0);
+  assert.equal(fs.existsSync(second2.workspace), false);
+  assert.equal(fs.readFileSync(foreign2, 'utf8'), 'keep-new-foreign\n');
+});
+
 test('MONO-1534: qa.mjs copy records caller checkout only for same repo or matching origin, never falling back to --source', t => {
   const f = makeFixture(t);
   const bareOrigin = path.join(f.scratch, 'origin.git');
