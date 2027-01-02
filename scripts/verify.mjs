@@ -213,7 +213,7 @@ const whitespaceArgs = whitespaceCheckArgs();
 // scripts/runtime.mjs so scripts/gate.mjs enforces the exact same allowlist).
 const DOCS_ONLY_STEPS = new Set([
   "whitespace", "docs-check-test",
-  "prose-check", "wiki-sync", "read-budget", "release-notes",
+  "wiki-sync", "read-budget", "release-notes",
 ]);
 const docsOnlyExtraUnits = [
   { id: "validate-workflow-fast", step: "validate-workflow-fast", weight: 2, label: "node scripts/validate-workflow.mjs --fast", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs", "--fast"] },
@@ -274,7 +274,6 @@ const steps = [
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs", "scripts/mono-docs-check-parity.test.mjs"] },
   { id: "mono-checks-parity", weight: 1, label: "node --test native read-budget and validate-plugin parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-checks-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },
-  { id: "prose-check", weight: 1, label: "node --test prose check", cmd: "node", cmdArgs: ["--test", "scripts/prose-check.test.mjs"] },
   { id: "settings", weight: 8, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/project-labels.test.mjs", "scripts/design-tool.test.mjs"] },
   { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
   { id: "web-scout-quarantine", weight: 3, label: "node --test web scout quarantine", cmd: "node", cmdArgs: ["--test", "scripts/web-scout-quarantine.test.mjs"] },
@@ -282,7 +281,7 @@ const steps = [
   { id: "design-snapshot", weight: 4, label: "node --test design snapshot", cmd: "node", cmdArgs: ["--test", "scripts/design-snapshot.test.mjs"] },
   { id: "cleanup", weight: 1, label: "node --test attempt cleanup", cmd: "node", cmdArgs: ["--test", "scripts/cleanup.test.mjs"] },
   { id: "cleanup-sweep", weight: 1, label: "node --test leftover sweep", cmd: "node", cmdArgs: ["--test", "scripts/cleanup-sweep.test.mjs"] },
-  { id: "delivery-runtime", weight: [37, 39, 24, 17, 19, 11, 11, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/worktree-ownership.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs"] },
+  { id: "delivery-runtime", weight: [37, 39, 24, 17, 19, 11, 11, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/worktree-ownership.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/ship-pr.test.mjs"] },
   { id: "linear-tools", weight: 1, label: "node --test Linear tool registry", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs"] },
   { id: "workbench-deploy-readiness", weight: [7, 9, 22, 19, 10], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
   { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },

@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежит <!-- count:references -->26<!-- /count --> файлов с правилами для скиллов и требованиями к документам.
+summary: В папке references/ лежит <!-- count:references -->25<!-- /count --> файлов с правилами для скиллов и требованиями к документам.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -16,7 +16,6 @@ sources:
 | [`brief.md`](../../references/brief.md) | Как вести бриф проекта |
 | [`artifact-intake.md`](../../references/artifact-intake.md) | Какие исходные материалы учитывать |
 | [`artifact-rules.md`](../../references/artifact-rules.md) | Как оформлять записи в Linear |
-| [`repair-machine.md`](../../references/repair-machine.md) | Как исправить уже подготовленный набор задач |
 
 ## Разговор и текст
 

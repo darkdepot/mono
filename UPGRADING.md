@@ -59,6 +59,11 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
   - Удалены дублирующие файлы `references/contracts/{project,prd,tech-spec,issue}.md`, индекс `references/artifact-contracts.md`, указатели совместимости `references/artifact-quality.md` и `references/questioning.md`, а также `scripts/lint-mono-artifacts.mjs`; единственный источник правды для каждого артефакта — его шаблон в `templates/` и скилл-владелец.
   - `HANDBOOK.md` сжат до короткой карты-индекса со ссылками на скиллы, справки и команды; `docs-check` перенесён из обязательного шага каждого PR в запуск при правке `docs/` и синхронизации вики; `read-budget` (в Node и `bin/mono`) стал диагностическим отчётом размеров без хронических `WARNING` на устаревших потолках. Новый формат вывода `read-budget` требует обновлённого `bin/mono` или снятой переменной `MONO_BIN`, если она указывает на старый бинарник.
   - Настройки продукта `.agents/mono.config.json` править не нужно; откат — установка предыдущего тега по инструкции выше.
+- **Удалены проверки прозы, `wave-cost`, `repair-machine` и лишние служебные запуски оркестратора (MONO-1505):**
+  - Удалены `scripts/prose-check.mjs`, `scripts/wave-cost.mjs`, неиспользуемые парсеры логов `scripts/legacy-worker-logs.mjs` и `scripts/token-usage.mjs`, `references/repair-machine.md` и устаревшие режимы `mono:review`; `skills/review/` сокращён до независимого код-ревью PR другой моделью (2 строгих круга + 1 `recheck-only`) и добровольного второго мнения.
+  - Сжаты `references/writing.md` (строка «От владельца: …» ставится в комментариях, апдейтах и статусах, но не в описании проекта), `references/owner-dialog.md` (убрана проверка отпечатка `OWNER_DIALOG_SHA256` в `scripts/skills-trace.mjs`) и `skills/orchestrator/` (без ежеходного `pack-releases.mjs current`, автоматического `settings-check.mjs` на входе и рутинного обхода `icon: null` на `resume`).
+  - `scripts/settings-check.mjs` упрощён для запуска только по явному запросу без токенов согласия (`--consent`, `--branch-consent`) и файла отказов `refusals.json`; `settings-show.mjs`, валидация конфигов и совместимость со старыми ключами `.agents/mono.config.json` сохранены.
+  - Настройки продукта `.agents/mono.config.json` и записи в Linear править не нужно; откат — установка предыдущего тега по инструкции выше.
 
 ## Обновление до 0.112.0
 
