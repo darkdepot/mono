@@ -182,7 +182,7 @@ test("MONO-1252 review folders saved before the Mono folder moved still find the
 
 test("MONO-1180 QA copies of merged tasks go, evidence, .env, foreign repositories and unmerged passes stay", async t => {
   const f = makeFixture(t), task = f.task("MONO-1"), running = f.task("MONO-2", { mode: "retry" }), qa = path.join(f.root, "qa/MONO-1"), pass = path.join(qa, task.head);
-  const oldTime = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000);
+  const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
   const ageDir = dir => fs.utimesSync(dir, oldTime, oldTime);
   const clone = (target, head) => { fs.mkdirSync(path.dirname(target), { recursive: true }); git(f.repo, "clone", "-q", "--no-local", f.repo, target); git(target, "checkout", "-q", "--detach", head); ageDir(target); return target; };
   const plain = clone(path.join(pass, "copy"), task.head), env = clone(path.join(qa, "live/copy"), task.head), dirty = clone(path.join(qa, "dirty"), task.head);
@@ -214,7 +214,7 @@ test("MONO-1180 QA copies of merged tasks go, evidence, .env, foreign repositori
 
 test("MONO-1180 a QA copy stays when its commits are not in the merged history", async t => {
   const f = makeFixture(t), task = f.task("MONO-1"), other = f.task("MONO-3", { mode: "retry" }), qa = path.join(f.root, "qa/MONO-1");
-  const oldTime = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000);
+  const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
   const clone = (name, head) => { const target = path.join(qa, name); fs.mkdirSync(qa, { recursive: true }); git(f.repo, "clone", "-q", "--no-local", f.repo, target); git(target, "checkout", "-q", "--detach", head); fs.utimesSync(target, oldTime, oldTime); return target; };
   const plain = clone("plain", task.head), unmerged = clone("unmerged", other.head), reflog = clone("reflog", task.head), amended = clone("amended", task.head);
   git(reflog, "commit", "-q", "--allow-empty", "-m", "tester"); git(reflog, "checkout", "-q", "--detach", task.head);
@@ -224,7 +224,7 @@ test("MONO-1180 a QA copy stays when its commits are not in the merged history",
   assert.deepEqual([plain, unmerged, reflog, amended].map(dir => fs.existsSync(dir)), [false, true, true, true]);
 });
 
-test("MONO-1507 sweep keeps a fresh qa.mjs copy (< 3 days) and removes it once older than 3 days", async t => {
+test("MONO-1507 sweep keeps a qa.mjs copy younger than 7 days and removes it once older than 7 days", async t => {
   const f = makeFixture(t), task = f.task("MONO-1");
   const qaCli = path.resolve("scripts/orchestrator/qa.mjs");
   const res = spawnSync(process.execPath, [qaCli, "copy", "--root", f.root, "--issue", "MONO-1", "--head", task.head, "--source", task.worktree, "--mode", "given-version"], {
@@ -238,18 +238,20 @@ test("MONO-1507 sweep keeps a fresh qa.mjs copy (< 3 days) and removes it once o
   assert.equal(fs.existsSync(created.workspace), true);
   assert.equal(fs.existsSync(recordFile), true);
 
-  // Immediately after qa.mjs copy, sweep MUST keep the fresh copy even for a merged task.
+  // Immediately after qa.mjs copy AND at 4 days (< 7 days), sweep MUST keep the copy even for a merged task.
   await sweep(f.root, { askMerged: none });
   assert.equal(fs.existsSync(created.workspace), true, "fresh QA workspace stays during active pass");
   assert.equal(fs.existsSync(created.copy), true, "fresh QA copy stays during active pass");
-
-  // Once older than 3 days, sweep cleans the copy and workspace record.
   const fourDaysAgo = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000);
-  fs.utimesSync(created.copy, fourDaysAgo, fourDaysAgo);
-  fs.utimesSync(created.workspace, fourDaysAgo, fourDaysAgo);
-  fs.utimesSync(recordFile, fourDaysAgo, fourDaysAgo);
+  for (const target of [created.copy, created.workspace, recordFile]) fs.utimesSync(target, fourDaysAgo, fourDaysAgo);
   await sweep(f.root, { askMerged: none });
-  assert.equal(fs.existsSync(created.workspace), false, "QA workspace older than 3 days is removed");
+  assert.equal(fs.existsSync(created.workspace), true, "4-day QA workspace (< 7 days) still stays");
+
+  // Once older than 7 days, sweep cleans the copy and workspace record.
+  const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  for (const target of [created.copy, created.workspace, recordFile]) fs.utimesSync(target, eightDaysAgo, eightDaysAgo);
+  await sweep(f.root, { askMerged: none });
+  assert.equal(fs.existsSync(created.workspace), false, "QA workspace older than 7 days is removed");
   assert.equal(fs.existsSync(recordFile), false, "stale workspace record is removed");
 });
 

@@ -130,12 +130,15 @@ test('validateQaClaim and qaDeliveryState accept valid passed QA claim and rejec
   assert.equal(wrongHead.state, 'failed');
   assert.match(wrongHead.reason, /другому коммиту/);
 
-  // Foreign issue URL, path traversal, hash-smuggling, missing #comment- anchor, or non-Linear URL -> failed.
+  // Foreign issue URL, extra path segments, missing workspace, non-default port, path traversal, hash-smuggling, missing #comment- anchor, or non-Linear URL -> failed.
   for (const badReport of [
     `https://linear.app/example/issue/${ISSUE}`,
     `https://linear.app/example/issue/${ISSUE}#other`,
     `https://linear.app/example/issue/${ISSUE}/..#comment-1`,
     `https://linear.app/example#other/issue/${ISSUE}#comment-1`,
+    `https://linear.app/team/project/other/issue/${ISSUE}#comment-1`,
+    `https://linear.app/issue/${ISSUE}#comment-1`,
+    `https://linear.app:444/team/issue/${ISSUE}#comment-1`,
     'https://linear.app/example/issue/OTHER-9#comment-1',
     'https://example.com/report#comment-1',
     'http://linear.app/example/issue/DEMO-1#comment-1',
@@ -279,6 +282,106 @@ test('screen-items -> screen-check -> polish-remarks -> close-polish -> polish-r
   assert.equal(afterRes.status, 0, afterRes.stderr);
   const afterRemarks = JSON.parse(afterRes.stdout).remarks;
   assert.deepEqual(afterRemarks.map(r => r.id), [`${srcIssue}:SC-L2`]);
+
+  // R2 #2: repeating an already-closed close-polish returns the saved result and changes NOTHING (even if new --remarks are passed).
+  const retryClosed = closePolish({
+    root,
+    config: RECIPE_CONFIG,
+    issue: polishIssue,
+    head: HEAD,
+    remarks: [{ id: `${srcIssue}:SC-L2`, outcome: 'closed', evidence: [ev] }],
+    mainTip: () => OTHER_HEAD,
+  });
+  assert.equal(retryClosed.state, 'closed');
+  assert.deepEqual(retryClosed.closedRemarks, [`${srcIssue}:SC-L1`]);
+  assert.deepEqual(polishRemarks(root, [{ issue: srcIssue, head: HEAD }]).map(r => r.id), [`${srcIssue}:SC-L2`], 'retry did not close SC-L2');
+});
+
+test('MONO-1507 R2 #3 & #4: close-polish validates entire --remarks before any write; polishRemarks hides closed remarks and deduplicates legacy findings', t => {
+  const root = scratchRoot(t);
+  const srcA = 'SRC-1', srcB = 'SRC-2', polish = 'POL-30';
+  const ev = path.join(root, 'qa', srcA, HEAD, 'shot.png');
+  fs.mkdirSync(path.dirname(ev), { recursive: true });
+  fs.writeFileSync(ev, 'png-bytes');
+  addRemarks(root, srcA, HEAD, [
+    { id: 'SC-L1', source: 'screen-check', item: 'L1', kind: 'look', expected: 'a', actual: 'b', evidence: [ev] },
+    { id: `V-${HEAD.slice(0, 12)}-B1`, source: 'qa', bug: 'B1', scope: 'task', item: 'I1', expected: 'a', actual: 'b', evidence: [ev] },
+    { id: 'SC-N1', source: 'screen-check', item: 'N1', kind: 'font-1px', expected: '16px', actual: '15px', evidence: [ev] },
+  ]);
+  addRemarks(root, srcB, HEAD, [
+    { id: 'SC-L9', source: 'screen-check', item: 'L9', kind: 'look', expected: 'x', actual: 'y', evidence: [ev] },
+  ]);
+
+  const polishQa = { verdict: 'passed', head: HEAD, report: `https://linear.app/example/issue/${polish}#comment-1` };
+  const polishGateFile = path.join(root, 'qa', polish, HEAD, 'gate.json');
+
+  // R2 #3: prefix/issue mismatch, unknown remark, and missing evidence file ALL reject BEFORE any write (SRC-1 stays open and gate.json is not written).
+  for (const [label, badRemarks, pattern] of [
+    ['prefix vs issue conflict', [
+      { id: `${srcA}:SC-L1`, outcome: 'closed', evidence: [ev] },
+      { id: `${srcB}:SC-L9`, issue: srcA, outcome: 'closed', evidence: [ev] },
+    ], /conflicts with id prefix/],
+    ['unknown remark id', [
+      { id: `${srcA}:SC-L1`, outcome: 'closed', evidence: [ev] },
+      { id: `${srcB}:NO-SUCH`, outcome: 'closed', evidence: [ev] },
+    ], /unknown remark SRC-2:NO-SUCH/],
+    ['missing evidence file', [
+      { id: `${srcA}:SC-L1`, outcome: 'closed', evidence: [ev] },
+      { id: `${srcB}:SC-L9`, outcome: 'closed', evidence: [path.join(root, 'missing.png')] },
+    ], /evidence file not found/],
+  ]) {
+    assert.throws(() => closePolish({ root, config: RECIPE_CONFIG, issue: polish, head: HEAD, qa: polishQa, remarks: badRemarks, mainTip: () => HEAD }), pattern, label);
+    assert.equal(fs.existsSync(polishGateFile), false, `${label}: gate.json must not be written`);
+    assert.equal(readRemarks(root, srcA).find(r => r.id === 'SC-L1').outcome, 'open', `${label}: SRC-1:SC-L1 must stay open`);
+  }
+
+  // Close SC-L1 beforehand so we also verify closedRemarks only lists newly applied closures.
+  assert.deepEqual(applyRemarkOutcomes(root, srcA, HEAD, [{ id: 'SC-L1', outcome: 'closed', evidence: [ev] }]), ['SC-L1']);
+  const closed = closePolish({
+    root,
+    config: RECIPE_CONFIG,
+    issue: polish,
+    head: HEAD,
+    qa: polishQa,
+    remarks: [
+      { id: `${srcA}:SC-L1`, outcome: 'closed', evidence: [ev] },
+      { id: `${srcA}:SC-N1`, outcome: 'closed', evidence: [ev] },
+      { id: `${srcB}:SC-L9`, outcome: 'closed', evidence: [ev] },
+    ],
+    mainTip: () => HEAD,
+  });
+  assert.equal(closed.state, 'closed');
+  assert.deepEqual(closed.closedRemarks, [`${srcA}:SC-N1`, `${srcB}:SC-L9`], 'already-closed SC-L1 is not reported as newly applied');
+
+  // R2 #4: legacy gate.lists on srcA contains:
+  // - SC-L1 (already closed in ledger, referenced by row.remark) -> MUST NOT return
+  // - B1 (open in ledger under V-...-B1, listed without row.remark by bug/head/scope/item) -> MUST appear ONCE
+  // - B2 (only in legacy gate.lists) -> appears once
+  // - N1 in screenNotes (already closed in ledger as SC-N1 with item N1) -> MUST NOT return under noiseOnly
+  const srcAGate = path.join(root, 'qa', srcA, HEAD, 'gate.json');
+  fs.writeFileSync(srcAGate, JSON.stringify({
+    issue: srcA, head: HEAD, state: 'passed',
+    lists: {
+      passed: [], holding: [], standGap: [], separate: [],
+      polish: [
+        { remark: 'SC-L1', item: 'L1', head: HEAD, expected: 'a', actual: 'b' },
+        { bug: 'B1', scope: 'task', item: 'I1', head: HEAD, expected: 'a', actual: 'b' },
+        { bug: 'B2', scope: 'task', item: 'I2', head: HEAD, expected: 'c', actual: 'd' },
+      ],
+      screenNotes: [
+        { item: 'N1', screen: 'Home', point: 'title/font', kind: 'font-1px' },
+        { item: 'N2', screen: 'Home', point: 'sub/font', kind: 'font-1px' },
+      ],
+    },
+  }));
+  const list = polishRemarks(root, [{ issue: srcA, head: HEAD }]);
+  assert.deepEqual(list.map(r => r.id), [`${srcA}:V-${HEAD.slice(0, 12)}-B1`, `${srcA}:task:${HEAD}:B2`]);
+  const noiseList = polishRemarks(root, [{ issue: srcA, head: HEAD }], { noiseOnly: true });
+  assert.deepEqual(noiseList.map(r => r.id), [`${srcA}:N2`]);
+
+  // Once V-...-B1 is closed in the ledger, the legacy polish row for B1 (without row.remark) MUST NOT resurrect it.
+  assert.deepEqual(applyRemarkOutcomes(root, srcA, HEAD, [{ id: `V-${HEAD.slice(0, 12)}-B1`, outcome: 'closed', evidence: [ev] }]), [`V-${HEAD.slice(0, 12)}-B1`]);
+  assert.deepEqual(polishRemarks(root, [{ issue: srcA, head: HEAD }]).map(r => r.id), [`${srcA}:task:${HEAD}:B2`]);
 });
 
 test('qa-remarks works with and without gate.json and allows /tmp symlinked roots', t => {

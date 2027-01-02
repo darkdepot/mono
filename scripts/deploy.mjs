@@ -12,7 +12,7 @@ import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certi
 import { RULES_UNAVAILABLE_NO_CHECKS_REASON, checkMatchesRequired, readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipCheckSpecs } from './pr-checks.mjs';
 import { commentId, isShipReply, urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, validateQaClaim, qaRecipeSource, qaRecipeDigest, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
+import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, validateQaClaim, prepareRemarkOutcomes, commitRemarkOutcomes, qaRecipeSource, qaRecipeDigest, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
 import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
@@ -916,6 +916,20 @@ export async function runDeploy(command, request, clock = {}) {
         }
         if (changed) persist();
       };
+      const validatePendingQaRemarks = () => {
+        if (request.qa?.remarks === undefined) return { prepared: null, refusal: null };
+        const checked = validateQaClaim(request.qa, { issue: request.issue, head: runHead });
+        if (!checked.ok) {
+          return { prepared: null, refusal: { state: 'blocked', outcome: null, qa: 'failed', reason: checked.reason, lines: [formatQaBlockLine(checked.reason)] } };
+        }
+        try {
+          return { prepared: prepareRemarkOutcomes(request.root, request.qa.remarks, request.issue, runHead), refusal: null };
+        } catch (error) {
+          const reason = error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`;
+          return { prepared: null, refusal: { state: 'blocked', outcome: null, qa: 'failed', reason, lines: [formatQaBlockLine(reason)] } };
+        }
+      };
+      let preparedQaRemarks = null;
       if (!pr.merged) {
         requireReadableGate();
         try { elevateRunRisk(); }
@@ -927,6 +941,9 @@ export async function runDeploy(command, request, clock = {}) {
         }
         const refusal = qaRefusal(false, { writePassed: false });
         if (refusal) return refusal;
+        const checkedRemarks = validatePendingQaRemarks();
+        if (checkedRemarks.refusal) return checkedRemarks.refusal;
+        preparedQaRemarks = checkedRemarks.prepared;
       }
       // MONO-529 (finding 10): a PR Deploy first sees already merged still gets the gate.json of its head (the lists of
       // that build for the polish task); nothing is refused, the merge already happened.
@@ -986,8 +1003,16 @@ export async function runDeploy(command, request, clock = {}) {
       delete run.prValidationCheck;
       const keepQaAdmission = () => {
         const ship = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
+        const admissionQa = request.qa && typeof request.qa === 'object' && !Array.isArray(request.qa)
+          ? {
+            verdict: request.qa.verdict,
+            head: request.qa.head,
+            report: request.qa.report,
+            ...(typeof request.qa.kind === 'string' ? { kind: request.qa.kind } : {}),
+          }
+          : request.qa;
         run.qaAdmission = {
-          ...(request.qa !== undefined ? { qa: request.qa } : {}),
+          ...(admissionQa !== undefined ? { qa: admissionQa } : {}),
           ...(ship ? { ship } : {}),
           ...(request.certificate !== undefined ? { shipCertificate: request.certificate } : {}),
         };
@@ -1121,6 +1146,9 @@ export async function runDeploy(command, request, clock = {}) {
         let lateGated = false, lateDigest = null;
         const late = underSettings(() => {
           lateGated = gated(); lateDigest = recipeDigest();
+          const checkedRemarks = validatePendingQaRemarks();
+          if (checkedRemarks.refusal) return checkedRemarks.refusal;
+          preparedQaRemarks = checkedRemarks.prepared;
           const refusal = qaRefusal();
           if (refusal) return refusal;
           if (lateGated) keepQaAdmission();
@@ -1144,6 +1172,12 @@ export async function runDeploy(command, request, clock = {}) {
             throw error;
           }
           confirmMerge(); // before the state mutex is released: no snapshot read in between can predate the advance
+          if (preparedQaRemarks && !run.qaRemarksApplied) {
+            const closedRemarks = commitRemarkOutcomes(request.root, preparedQaRemarks.closedByIssue, runHead, new Date(now()).toISOString());
+            run.qaRemarksApplied = true;
+            if (closedRemarks.length) run.closedRemarks = closedRemarks;
+            persist();
+          }
           return null;
         });
         if (late) return late;

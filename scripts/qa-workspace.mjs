@@ -1,17 +1,13 @@
-#!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isMain, isOwnedCanonicalDir, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
+import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isOwnedCanonicalDir, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
 import { checkBusy, measureTree, readBusySnapshot } from './cleanup.mjs';
 import { currentName } from './mono-home.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 
-const SELF_PATH = fileURLToPath(import.meta.url);
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/;
 const RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const WORKSPACE_FILE_RE = /^workspace-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
@@ -199,44 +195,4 @@ export function cleanQaWorkspace({ root, issue, head, scope, launchId, busy } = 
     const err = safeUnlink(file);
     return err ? keep(`record unlink failed: ${err}`, { path: target, ...stats }) : record({ path: target, action: 'remove', reason: 'qa workspace', ...stats });
   } catch (error) { return keep(`error: ${oneLine(error)}`); }
-}
-
-export function finishedWorkspaceIds({ root, issue, head, scope, launchId }) {
-  const dir = qaPassFolder(fs.realpathSync(root), issue, head);
-  const read = name => { try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { return null; } };
-  if (!safeLstat(dir)?.isDirectory()) return [];
-  const records = fs.readdirSync(dir).sort().flatMap(name => {
-    const id = WORKSPACE_FILE_RE.exec(name)?.[1];
-    return id && read(name)?.scope === scope ? [id] : [];
-  });
-  return launchId ? records.filter(id => id === launchId) : records;
-}
-
-export const cleanQaWorkspaces = opts => finishedWorkspaceIds(opts).map(id => cleanQaWorkspace({ ...opts, launchId: id })).filter(Boolean);
-
-export function spawnQaWorkspaceCleanup({ root, issue, head, scope, launchId, env = process.env }) {
-  if (env.MONO_HOUSEKEEP_BACKGROUND === '0') return { spawned: false, reason: 'disabled' };
-  try {
-    if (!finishedWorkspaceIds({ root, issue, head, scope, launchId }).length) return { spawned: false, reason: 'none' };
-    const logFd = fs.openSync(path.join(root, 'cleanup.log'), 'a', 0o600);
-    try {
-      const child = spawn(process.execPath, [SELF_PATH, '--root', root, '--issue', issue, '--head', head, '--scope', scope,
-        ...(launchId ? ['--launch-id', launchId] : [])], { detached: true, stdio: ['ignore', logFd, logFd], env });
-      child.on('error', () => {});
-      child.unref();
-      return { spawned: true, pid: child.pid ?? null };
-    } finally { fs.closeSync(logFd); }
-  } catch (error) { return { spawned: false, reason: oneLine(error) }; }
-}
-
-if (isMain(import.meta.url)) {
-  try {
-    const argv = process.argv.slice(2), args = {};
-    for (let i = 0; i < argv.length; i += 2) {
-      need(['--root', '--issue', '--head', '--scope', '--launch-id'].includes(argv[i]) && i + 1 < argv.length, `invalid argument ${argv[i]}`);
-      args[argv[i].slice(2)] = argv[i + 1];
-    }
-    try { os.setPriority(0, 19); } catch {}
-    console.log(JSON.stringify(cleanQaWorkspaces({ root: args.root, issue: args.issue, head: args.head, scope: args.scope, launchId: args['launch-id'] })));
-  } catch (error) { console.error(`qa-workspace: ${oneLine(error)}`); process.exitCode = 1; }
 }

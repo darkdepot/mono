@@ -105,7 +105,7 @@ export function grant(tickets, seats, fresh = () => true) {
 export function ticketKey(input) {
   const base = { product: input.product, kind: input.kind, continuation: input.continuation ?? 0 };
   if (input.kind === 'screen-check') return { ...base, issue: input.issue, attempt: input.attempt, head: input.head, collection: input.collection, design: input.design ?? null };
-  if (input.kind === 'qa-pass') return { ...base, issue: input.issue, head: input.head, scope: input.scope, ...(input.expectations ? { expectations: input.expectations } : {}) };
+  if (input.kind === 'qa-pass') return { ...base, issue: input.issue, head: input.head, scope: input.scope };
   if (input.kind === 'pinned') return { ...base, head: input.head, expectations: input.expectations, trial: input.trial ?? null };
   return { ...base, issue: input.issue ?? null, label: input.label ?? null, launch: input.launch };
 }
@@ -387,17 +387,33 @@ const view = ticket => ({ ...ticket, seat: HOLDING.has(ticket.status) });
 // before its verdict. A repeated event, before or after the pause, so maps to one ticket, and a check with a final
 // verdict is never filed again.
 const FINAL = new Set(['passed', 'failed']);
-// A screen-check key saved before MONO-528 has no `design`: the same event without it is that earlier key form.
+// A screen-check key saved before MONO-528 has no `design`, and a qa-pass key saved before MONO-1507 carried
+// `expectations`: normalize both forms so repeated deliveries map to the same ticket.
 const withoutDesign = key => { const { design, ...rest } = key; return rest; };
+const withoutExpectations = key => { const { expectations, ...rest } = key; return rest; };
 const legacyKey = key => key.kind === 'screen-check' && Object.hasOwn(key, 'design') ? withoutDesign(key) : null;
-// The current ticket of a key, else (screen check) a live or finished ticket saved under the earlier key form.
+const normalizeTicketKey = key => key?.kind === 'qa-pass' ? withoutExpectations(key) : key;
+// The current ticket of a key, else a live or finished ticket saved under an earlier key form.
 function ticketOfKey(state, key) {
   const base = ticketId(key), ticket = state.tickets[state.keys?.[base] ?? base];
   if (ticket) return ticket;
   const legacy = legacyKey(key);
-  if (!legacy) return undefined;
-  const old = state.tickets[state.keys?.[ticketId(legacy)] ?? ticketId(legacy)];
-  return old && !['cancelled', 'abandoned'].includes(old.status) ? old : undefined;
+  if (legacy) {
+    const old = state.tickets[state.keys?.[ticketId(legacy)] ?? ticketId(legacy)];
+    if (old && !['cancelled', 'abandoned'].includes(old.status)) return old;
+  }
+  if (key.kind === 'qa-pass') {
+    const target = canonical(key);
+    let found = null;
+    for (const candidate of Object.values(state.tickets)) {
+      if (candidate.key?.kind !== 'qa-pass' || !Object.hasOwn(candidate.key, 'expectations')) continue;
+      if (['cancelled', 'abandoned'].includes(candidate.status)) continue;
+      if (canonical(withoutExpectations(candidate.key)) !== target) continue;
+      if (!found || (candidate.seq ?? 0) > (found.seq ?? 0)) found = candidate;
+    }
+    return found ?? undefined;
+  }
+  return undefined;
 }
 export function nextContinuation(state, input) {
   const eventKey = ticketKey({ ...input, continuation: 0 });
@@ -405,7 +421,8 @@ export function nextContinuation(state, input) {
   const earlier = legacy && canonical({ ...legacy, continuation: null });
   let best = -1;
   for (const ticket of Object.values(state.tickets)) {
-    const form = ticket.key && canonical({ ...ticket.key, continuation: null });
+    const normalized = normalizeTicketKey(ticket.key);
+    const form = normalized && canonical({ ...normalized, continuation: null });
     if (form && (form === event || (earlier && !Object.hasOwn(ticket.key, 'design') && form === earlier))) best = Math.max(best, ticket.key.continuation ?? 0);
   }
   if (best < 0) return 0;

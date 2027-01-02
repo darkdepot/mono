@@ -14,7 +14,7 @@ import { bindingsDirPath, listStagedReleases, readCurrentRelease, withPointerLoc
 import { cleanQaWorkspace, WORKSPACE_FILE_RE } from "./qa-workspace.mjs";
 
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u, ATTEMPT_RE = /^([A-Z][A-Z0-9]*-\d+)-a([1-9]\d*)$/u, HEX40_RE = /^[0-9a-f]{40}$/u;
-const QA_DEPTH = 5, GITHUB_BATCH = 50, SCOPES = ["task", "project"], QA_KEEP_MS = 3 * 24 * 60 * 60 * 1000;
+const QA_DEPTH = 5, GITHUB_BATCH = 50, SCOPES = ["task", "project"], QA_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const isOlderThanQaKeep = (target, nowMs = Date.now()) => {
   const stat = fs.lstatSync(target, { throwIfNoEntry: false });
   return Boolean(stat) && nowMs - stat.mtimeMs >= QA_KEEP_MS;
@@ -74,7 +74,7 @@ function cleanQaCopy(copy, main, mergedHeads, { snapshot, dryRun, nowMs = Date.n
   const out = (action, reason, extra = {}) => ({ path: copy, action, reason, files: 0, bytes: 0, ...extra });
   const head = headOf(copy);
   if (!isOwnedCanonicalDir(copy) || !head) return out("keep", "not a readable git copy");
-  if (!isOlderThanQaKeep(copy, nowMs)) return out("keep", "qa copy younger than 3 days");
+  if (!isOlderThanQaKeep(copy, nowMs)) return out("keep", "qa copy younger than 7 days");
   if (listWorktrees(copy)?.length !== 1) return out("keep", "has linked worktrees");
   const tips = runGit(copy, ["rev-list", "--no-walk", "--all", "--reflog", "HEAD"]);
   if (tips.status !== 0) return out("keep", "not a readable git copy");

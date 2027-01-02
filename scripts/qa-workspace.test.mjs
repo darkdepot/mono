@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { verificationEnvironment } from './runtime.mjs';
-import { cleanQaWorkspace, cleanQaWorkspaces, ensureQaWorkspace, recordQaWorkspace, workspaceRecordFile } from './qa-workspace.mjs';
+import { cleanQaWorkspace, ensureQaWorkspace, recordQaWorkspace, workspaceRecordFile } from './qa-workspace.mjs';
 
 const QA_CLI = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 const BG_ENV = { ...verificationEnvironment(process.env), MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
@@ -206,5 +206,5 @@ test('tampered workspace records delete nothing', t => {
     assert.equal(fs.existsSync(rec), true);
   }
   for (const file of [f.dir, path.join(victim, 'keep.txt'), path.join(other, 'keep.txt'), ws, link]) assert.equal(fs.existsSync(file), true, file);
-  assert.deepEqual(cleanQaWorkspaces({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.launchId }).map(r => r.action), ['remove']);
+  assert.equal(cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.launchId }).action, 'remove');
 });

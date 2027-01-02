@@ -4,7 +4,7 @@ import path from 'node:path';
 import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { atomicJson, canonical } from './runtime.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
-import { applyRemarkOutcomes } from './qa-remarks.mjs';
+import { applyRemarkOutcomes, validateRemarkOutcomes } from './qa-remarks.mjs';
 
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
 const ISSUE_RE = /^[A-Z][A-Z0-9]*-\d+$/;
@@ -192,25 +192,24 @@ export function qaRecipeDigest(config) {
   return crypto.createHash('sha256').update(`${source}\n${recipe}`).digest('hex');
 }
 
+const LINEAR_ISSUE_PATH_RE = /^\/[^/]+\/issue\/([A-Z][A-Z0-9]*-\d+)(?:\/[^/]+)?\/?$/i;
+
 function parseLinearReportUrl(raw, issue) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) return null;
   let parsed;
   try { parsed = new URL(trimmed); } catch { return null; }
-  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'linear.app') return null;
-  // URL normalizes `.` and `..` in pathname; require an explicit `/issue/<KEY>` segment matching this issue.
-  const segments = parsed.pathname.split('/').filter(Boolean);
-  const issueIndex = segments.indexOf('issue');
-  if (issueIndex === -1 || issueIndex + 1 >= segments.length) return null;
-  const key = segments[issueIndex + 1].toUpperCase();
-  if (!ISSUE_RE.test(key)) return null;
+  if (parsed.origin !== 'https://linear.app') return null;
+  const match = LINEAR_ISSUE_PATH_RE.exec(parsed.pathname);
+  if (!match) return null;
+  const key = match[1].toUpperCase();
   if (ISSUE_RE.test(issue ?? '') && key !== issue.toUpperCase()) return null;
   if (!COMMENT_HASH_RE.test(parsed.hash)) return null;
   return trimmed;
 }
 
-// Validates the merge-request `qa` field: `{ verdict: "passed", head: "<40-char SHA>", report: "<Linear comment URL>" }`.
+// Validates the merge-request `qa` field: `{ verdict: "passed", head: "<40-char SHA>", report: "<Linear comment URL>", remarks?: [...] }`.
 export function validateQaClaim(qa, { issue, head }) {
   if (!qa || typeof qa !== 'object' || Array.isArray(qa)) {
     return { ok: false, reason: 'QA: поле qa должно быть объектом { verdict, head, report }' };
@@ -225,6 +224,10 @@ export function validateQaClaim(qa, { issue, head }) {
   const report = parseLinearReportUrl(qa.report, issue);
   if (!report) {
     return { ok: false, reason: `QA: нужна ссылка на комментарий отчёта QA в Linear для задачи ${issue} (https://linear.app/.../issue/${issue}#comment-...)` };
+  }
+  if (qa.remarks !== undefined) {
+    try { parseRemarkOutcomes(qa.remarks, issue); }
+    catch (error) { return { ok: false, reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}` }; }
   }
   return { ok: true, head: qa.head, report, ...(typeof qa.kind === 'string' ? { kind: qa.kind } : {}) };
 }
@@ -331,50 +334,75 @@ export function requireQaPassed(input) {
   return qa;
 }
 
-// Parses close-polish remark outcomes: [{ id: "SRC-1:SC-L1" | "SC-L1", issue?, outcome: "closed"|"open"|"not-rechecked", evidence? }].
-function groupClosedRemarks(remarks, defaultIssue) {
-  if (remarks === undefined || remarks === null) return new Map();
-  need(Array.isArray(remarks), 'close-polish: --remarks must be a JSON array');
-  const byIssue = new Map();
+// Parses remark outcomes shared by `close-polish --remarks` and `deploy.mjs merge` `qa.remarks`:
+// [{ id: "SRC-1:SC-L1" | "SC-L1", issue?, outcome: "closed"|"open"|"not-rechecked", evidence? }].
+function parseRemarkOutcomes(remarks, defaultIssue) {
+  const allByIssue = new Map(), closedByIssue = new Map();
+  if (remarks === undefined || remarks === null) return { allByIssue, closedByIssue };
+  need(Array.isArray(remarks), 'remarks must be a JSON array');
   for (const row of remarks) {
-    need(row && typeof row === 'object' && !Array.isArray(row), 'close-polish: each remark outcome must be an object');
-    need(typeof row.id === 'string' && row.id.trim().length > 0, 'close-polish: remark outcome needs id');
-    need(['closed', 'open', 'not-rechecked'].includes(row.outcome), 'close-polish: remark outcome must be closed, open or not-rechecked');
-    if (row.outcome !== 'closed') continue;
+    need(row && typeof row === 'object' && !Array.isArray(row), 'each remark outcome must be an object');
+    need(typeof row.id === 'string' && row.id.trim().length > 0, 'remark outcome needs id');
+    need(['closed', 'open', 'not-rechecked'].includes(row.outcome), 'remark outcome must be closed, open or not-rechecked');
+    need(row.evidence === undefined || Array.isArray(row.evidence), `remark ${row.id} evidence must be an array`);
     let targetIssue = row.issue ?? defaultIssue;
     let remarkId = row.id.trim();
     const prefixed = /^([A-Z][A-Z0-9]*-\d+):(.+)$/.exec(remarkId);
     if (prefixed) {
-      targetIssue = row.issue ?? prefixed[1];
+      if (row.issue !== undefined) {
+        need(row.issue === prefixed[1], `remark issue ${row.issue} conflicts with id prefix ${prefixed[1]}`);
+      }
+      targetIssue = prefixed[1];
       remarkId = prefixed[2];
     }
-    need(ISSUE_RE.test(targetIssue ?? ''), `close-polish: invalid remark issue ${targetIssue}`);
-    const list = byIssue.get(targetIssue) ?? [];
-    list.push({ id: remarkId, outcome: 'closed', ...(Array.isArray(row.evidence) ? { evidence: row.evidence } : {}) });
-    byIssue.set(targetIssue, list);
+    need(ISSUE_RE.test(targetIssue ?? ''), `invalid remark issue ${targetIssue}`);
+    const entry = { id: remarkId, outcome: row.outcome, ...(row.evidence !== undefined ? { evidence: row.evidence } : {}) };
+    const all = allByIssue.get(targetIssue) ?? [];
+    all.push(entry);
+    allByIssue.set(targetIssue, all);
+    if (row.outcome === 'closed') {
+      const closed = closedByIssue.get(targetIssue) ?? [];
+      closed.push(entry);
+      closedByIssue.set(targetIssue, closed);
+    }
   }
-  return byIssue;
+  return { allByIssue, closedByIssue };
+}
+
+// Validates the entire remark outcomes list against ledgers and evidence files BEFORE any write.
+export function prepareRemarkOutcomes(root, remarks, defaultIssue, head) {
+  const resolvedRoot = path.resolve(root);
+  const parsed = parseRemarkOutcomes(remarks, defaultIssue);
+  for (const [targetIssue, entries] of parsed.allByIssue) {
+    validateRemarkOutcomes(resolvedRoot, targetIssue, head, entries);
+  }
+  return parsed;
+}
+
+// Applies validated closed remark outcomes and returns only the remarks actually changed.
+export function commitRemarkOutcomes(root, closedByIssue, head, at = new Date().toISOString()) {
+  const resolvedRoot = path.resolve(root);
+  const closedRemarks = [];
+  for (const [targetIssue, entries] of closedByIssue ?? []) {
+    const applied = applyRemarkOutcomes(resolvedRoot, targetIssue, head, entries, at);
+    closedRemarks.push(...applied.map(id => `${targetIssue}:${id}`));
+  }
+  return closedRemarks;
 }
 
 // Closes a polish task on the current `main` SHA without code changes once QA passed on that SHA.
 export function closePolish({ root, config, issue, head, qa, remarks, mainTip, at = new Date().toISOString() }) {
   need(ISSUE_RE.test(issue ?? '') && sha(head), 'close-polish needs an issue key and a full main SHA');
   const resolvedRoot = path.resolve(root);
-  const closedByIssue = groupClosedRemarks(remarks, issue);
   return withTaskMutex(resolvedRoot, issue, () => {
     const file = gateFile(resolvedRoot, issue, head);
     let prior = null;
     try { prior = read(file); } catch {}
     if (prior?.closedWithoutChanges === true && prior.state === 'passed' && prior.issue === issue && prior.head === head) {
-      const closedRemarks = [];
-      for (const [targetIssue, entries] of closedByIssue) {
-        applyRemarkOutcomes(resolvedRoot, targetIssue, head, entries, at);
-        closedRemarks.push(...entries.map(e => `${targetIssue}:${e.id}`));
-      }
       return {
         state: 'closed', issue, head, at: prior.at ?? at,
         ...(prior.report ? { report: prior.report } : {}),
-        ...(closedRemarks.length ? { closedRemarks } : {}),
+        ...(Array.isArray(prior.closedRemarks) && prior.closedRemarks.length ? { closedRemarks: prior.closedRemarks } : {}),
       };
     }
     if (mainTip) {
@@ -390,11 +418,8 @@ export function closePolish({ root, config, issue, head, qa, remarks, mainTip, a
     if (check.state !== 'passed') {
       return { state: check.state === 'waiting' ? 'waiting' : 'blocked', reason: check.reason };
     }
-    const closedRemarks = [];
-    for (const [targetIssue, entries] of closedByIssue) {
-      applyRemarkOutcomes(resolvedRoot, targetIssue, head, entries, at);
-      closedRemarks.push(...entries.map(e => `${targetIssue}:${e.id}`));
-    }
+    const { closedByIssue } = prepareRemarkOutcomes(resolvedRoot, remarks, issue, head);
+    const closedRemarks = commitRemarkOutcomes(resolvedRoot, closedByIssue, head, at);
     atomicJson(file, {
       issue,
       head,
@@ -403,6 +428,7 @@ export function closePolish({ root, config, issue, head, qa, remarks, mainTip, a
       mode: 'main-final',
       closedWithoutChanges: true,
       ...(check.report ? { report: check.report } : {}),
+      ...(closedRemarks.length ? { closedRemarks } : {}),
       at,
     });
     return {

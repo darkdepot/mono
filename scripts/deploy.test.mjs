@@ -891,9 +891,69 @@ test('MONO-1507 thin QA merge gate enforces { verdict, head, report } for unmerg
   assert.equal(afterMergeGate.state, 'passed');
   assert.deepEqual(afterMergeGate.lists.polish.map(r => r.remark), ['old-polish-1']);
   assert.deepEqual(afterMergeGate.lists.screenNotes.map(r => r.item), ['N1']);
-  const { polishRemarks } = await import('./qa-remarks.mjs');
+  const { polishRemarks, addRemarks, readRemarks } = await import('./qa-remarks.mjs');
   assert.deepEqual(polishRemarks(keepLists.root, [{ issue: 'MONO-423', head: H }]).map(r => r.id), ['MONO-423:old-polish-1']);
   assert.deepEqual(polishRemarks(keepLists.root, [{ issue: 'MONO-423', head: H }], { noiseOnly: true }).map(r => r.id), ['MONO-423:N1']);
+
+  // 8. R2 #8: qa.remarks closes fixed screen-check remarks once on normal merge (validated BEFORE merge, applied AFTER merge,
+  // repeated merge changes nothing; merge without remarks leaves them open).
+  {
+    const fRem = fixture(t);
+    enableRiskyQa(fRem, 'MONO-423', H);
+    const ev = path.join(fRem.root, 'qa/MONO-423', H, 'fixed.png');
+    fs.mkdirSync(path.dirname(ev), { recursive: true });
+    fs.writeFileSync(ev, 'png-bytes');
+    addRemarks(fRem.root, 'MONO-423', H, [
+      { id: 'SC-L1', source: 'screen-check', item: 'L1', kind: 'look', expected: '16px', actual: '24px', evidence: [ev] },
+      { id: 'SC-L2', source: 'screen-check', item: 'L2', kind: 'look', expected: 'bold', actual: 'regular', evidence: [ev] },
+    ]);
+
+    // Invalid qa.remarks (missing evidence / unknown remark / prefix conflict) blocks BEFORE merge and writes nothing.
+    for (const badRemarks of [
+      [{ id: 'MONO-423:SC-L1', outcome: 'closed', evidence: [ev] }, { id: 'MONO-423:SC-L2', outcome: 'closed', evidence: [path.join(fRem.root, 'no-file.png')] }],
+      [{ id: 'MONO-423:UNKNOWN', outcome: 'closed', evidence: [ev] }],
+      [{ id: 'MONO-423:SC-L1', issue: 'MONO-999', outcome: 'closed', evidence: [ev] }],
+    ]) {
+      const blocked = await fRem.call('merge', { qa: qaClaim('MONO-423', H, { remarks: badRemarks }) });
+      assert.deepEqual([blocked.state, blocked.qa], ['blocked', 'failed']);
+      assert.equal(fRem.read().merged, false);
+      assert.equal(readRemarks(fRem.root, 'MONO-423').find(r => r.id === 'SC-L1').outcome, 'open');
+    }
+
+    // Valid qa.remarks closes SC-L1 after successful merge; SC-L2 stays open; polishRemarks excludes SC-L1.
+    const mergedWithRem = await fRem.call('merge', {
+      qa: qaClaim('MONO-423', H, {
+        remarks: [
+          { id: 'MONO-423:SC-L1', outcome: 'closed', evidence: [ev] },
+          { id: 'MONO-423:SC-L2', outcome: 'open' },
+        ],
+      }),
+    });
+    assert.equal(mergedWithRem.state, 'merged');
+    assert.equal(fRem.savedRun().qaAdmission.qa.remarks, undefined, 'qaAdmission keeps clean claim without raw remark paths');
+    assert.deepEqual(polishRemarks(fRem.root, [{ issue: 'MONO-423', head: H }]).map(r => r.id), ['MONO-423:SC-L2']);
+
+    // Repeat merge on already-merged PR changes nothing even if another remarks payload is passed.
+    const repeated = await fRem.call('merge', {
+      qa: qaClaim('MONO-423', H, { remarks: [{ id: 'MONO-423:SC-L2', outcome: 'closed', evidence: [ev] }] }),
+    });
+    assert.equal(repeated.state, 'merged');
+    assert.deepEqual(polishRemarks(fRem.root, [{ issue: 'MONO-423', head: H }]).map(r => r.id), ['MONO-423:SC-L2']);
+  }
+
+  // Same flow WITHOUT qa.remarks leaves the open remark untouched.
+  {
+    const fNoRem = fixture(t);
+    enableRiskyQa(fNoRem, 'MONO-423', H);
+    const ev = path.join(fNoRem.root, 'qa/MONO-423', H, 'open.png');
+    fs.mkdirSync(path.dirname(ev), { recursive: true });
+    fs.writeFileSync(ev, 'png-bytes');
+    addRemarks(fNoRem.root, 'MONO-423', H, [
+      { id: 'SC-L1', source: 'screen-check', item: 'L1', kind: 'look', expected: '16px', actual: '24px', evidence: [ev] },
+    ]);
+    assert.equal((await fNoRem.call('merge', { qa: qaClaim('MONO-423', H) })).state, 'merged');
+    assert.deepEqual(polishRemarks(fNoRem.root, [{ issue: 'MONO-423', head: H }]).map(r => r.id), ['MONO-423:SC-L1']);
+  }
 });
 
 test('MONO-520 waiting tester blocks merge without a run; turning beforeMerge off replaces stale gate.json', async t => {

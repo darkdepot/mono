@@ -53,13 +53,22 @@ function headFolder(root, issue, head) {
   return ensureFolder(root, ["qa", issue, head]);
 }
 
+function validateEvidence(id, files) {
+  need(Array.isArray(files) && files.every(file => text(file) && path.isAbsolute(file)), `remark ${id} evidence must be absolute paths`);
+  return files.map(file => {
+    let actual, stat;
+    try { actual = fs.realpathSync(file); stat = fs.statSync(actual); }
+    catch { need(false, `remark ${id} evidence file not found: ${file}`); }
+    need(stat.isFile() && stat.size > 0, `remark ${id} evidence must be a nonempty file: ${file}`);
+    return actual;
+  });
+}
+
 // Evidence already inside the build folder stays where it is; other files are copied under remarks/.
 function keepEvidence(root, issue, head, id, files) {
-  need(Array.isArray(files) && files.every(file => text(file) && path.isAbsolute(file)), `remark ${id} evidence must be absolute paths`);
+  const actuals = validateEvidence(id, files);
   const folder = headFolder(root, issue, head);
-  return files.map(file => {
-    const actual = fs.realpathSync(file), stat = fs.statSync(actual);
-    need(stat.isFile() && stat.size > 0, `remark ${id} evidence must be a nonempty file: ${file}`);
+  return actuals.map(actual => {
     if (actual.startsWith(folder + path.sep)) return actual;
     const content = fs.readFileSync(actual), short = crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
     const target = path.join(ensureFolder(root, ["qa", issue, head, "remarks"]), `${id.replace(/[^A-Za-z0-9._-]+/g, "-")}-${short}-${path.basename(actual)}`);
@@ -220,35 +229,60 @@ function addLocked(root, issue, head, entries, now) {
   return added;
 }
 
+export function validateRemarkOutcomes(root, issue, head, outcomes) {
+  need(KEY.test(issue ?? ""), "issue key required");
+  need(SHA.test(head ?? ""), "head must be a full commit SHA");
+  const { remarks } = readLedger(root, issue);
+  for (const entry of outcomes ?? []) {
+    const remark = remarks.find(known => known.id === entry?.id);
+    need(Boolean(remark), `unknown remark ${issue}:${entry?.id ?? ""}`);
+    if (entry.evidence !== undefined) validateEvidence(`${issue}:${entry.id}`, entry.evidence);
+  }
+}
+
 export function applyRemarkOutcomes(root, issue, head, outcomes, now = new Date().toISOString()) {
   need(KEY.test(issue ?? ""), "issue key required");
   return withTaskMutex(root, issue, () => applyLocked(root, issue, head, outcomes, now));
 }
 function applyLocked(root, issue, head, outcomes, now) {
-  const ledger = readLedger(root, issue), { remarks } = ledger;
+  const ledger = readLedger(root, issue), { remarks } = ledger, applied = [];
   let changed = false;
   for (const entry of outcomes ?? []) {
     const remark = remarks.find(known => known.id === entry.id);
     if (!remark || entry.outcome === "not-rechecked") continue;
     const outcome = entry.outcome === "closed" ? "closed" : "open";
-    if (remark.outcome === outcome && (remark.checks ?? []).some(check => check.head === head && check.outcome === entry.outcome)) continue;
+    if (remark.outcome === outcome && (outcome === "closed" || (remark.checks ?? []).some(check => check.head === head && check.outcome === entry.outcome))) continue;
     remark.outcome = outcome;
     remark.checks = [...(remark.checks ?? []), { head, outcome: entry.outcome, at: now,
       ...(entry.evidence?.length ? { evidence: keepEvidence(root, issue, head, remark.id, entry.evidence) } : {}) }];
     changed = true;
+    applied.push(remark.id);
   }
   if (changed) writeLedger(root, issue, ledger);
+  return applied;
+}
+
+function findingOf(remark) {
+  if (remark?.bug !== undefined && remark.bug !== null) {
+    return { bug: remark.bug, scope: remark.scope ?? "task", pass: Number.isInteger(remark.pass) ? remark.pass : null };
+  }
+  const parts = typeof remark?.id === "string" && (remark.source === undefined || remark.source === "qa")
+    ? /^V-[0-9a-f]{12}(-project)?(?:-p([1-9][0-9]*))?-(.+)$/.exec(remark.id) : null;
+  return parts ? { bug: parts[3], scope: parts[1] ? "project" : "task", pass: parts[2] ? Number(parts[2]) : null } : null;
 }
 
 // Collects open remarks from qa/<KEY>/remarks.json and optional legacy gate.json lists for a polish pass.
 export function polishRemarks(root, sources, { noiseOnly = false } = {}) {
   need(Array.isArray(sources) && sources.length > 0 && sources.every(source => KEY.test(source?.issue ?? "") && SHA.test(source?.head ?? "")),
     "sources need at least one source task with issue and merged head");
-  const result = [], seen = new Set();
+  const result = [], seen = new Set(), ledger = [], noiseItems = new Set();
   const known = value => value !== undefined && value !== null;
-  const add = (issue, id, row, extra = {}) => {
+  const sameFinding = (issue, row, entry) => entry.issue === issue && known(row.bug) && row.bug === entry.bug && (row.head ?? null) === entry.head
+    && (row.scope ?? "task") === entry.scope && (!known(row.pass) || !known(entry.pass) || row.pass === entry.pass)
+    && (!known(entry.item) || row.item === entry.item);
+  const add = (issue, id, row, extra = {}, fromLedger = false) => {
     const key = `${issue}:${id}`;
-    if (seen.has(key)) return;
+    if (seen.has(key) || (!fromLedger && !row.remark && extra.standGap !== true && ledger.some(entry => sameFinding(issue, row, entry)))) return;
     seen.add(key);
     result.push({
       id: key, source: issue, item: row.item ?? null, artboard: row.artboard ?? null, mode: row.mode ?? null,
@@ -259,17 +293,26 @@ export function polishRemarks(root, sources, { noiseOnly = false } = {}) {
     });
   };
   for (const { issue, head } of sources) {
+    // Register every ledger remark (open AND closed) first so legacy gate.lists never resurrects a closed remark or duplicates a finding.
     for (const remark of readRemarks(root, issue)) {
-      if (remark.outcome !== "open") continue;
-      if (noiseOnly && !SCREEN_NOISE.includes(remark.kind)) continue;
-      add(issue, remark.id, remark);
+      if (remark.id) {
+        const finding = findingOf(remark);
+        if (finding) ledger.push({ issue, ...finding, head: remark.head ?? null, item: remark.item ?? null });
+        if (SCREEN_NOISE.includes(remark.kind) && remark.item) noiseItems.add(`${issue}:${remark.item}`);
+        if (remark.outcome !== "open") {
+          seen.add(`${issue}:${remark.id}`);
+          continue;
+        }
+        if (noiseOnly && !SCREEN_NOISE.includes(remark.kind)) continue;
+        add(issue, remark.id, remark, {}, true);
+      }
     }
     const file = path.join(path.resolve(root), "qa", issue, head, "gate.json");
     if (!fs.existsSync(file)) continue;
     const gate = JSON.parse(fs.readFileSync(file, "utf8"));
     need(gate?.issue === issue && gate.head === head, `gate.json of another task or build: ${file}`);
     if (noiseOnly) {
-      for (const row of gate.lists?.screenNotes ?? []) if (SCREEN_NOISE.includes(row.kind)) {
+      for (const row of gate.lists?.screenNotes ?? []) if (SCREEN_NOISE.includes(row.kind) && !noiseItems.has(`${issue}:${row.item}`)) {
         add(issue, row.item, row, { screen: row.screen, point: row.point, kind: row.kind });
       }
       continue;

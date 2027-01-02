@@ -1037,3 +1037,33 @@ test('MONO-1369: a flag without a value before the next flag is refused and leav
   assert.equal(exported.code, EXIT.ok, exported.stderr);
   assert.deepEqual(exported.stdout.trim().split('\n').map(line => JSON.parse(line).event), ['requested', 'granted', 'stand-starting', 'stand-ready']);
 });
+
+test('MONO-1507 R2 #7: qa-pass ignores expectations in both old and new forms; old then new yields already-granted', async t => {
+  const dir = seatsDir(t, 2), firstOwner = session(t), secondOwner = session(t), head = '8'.repeat(40);
+  const base = { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-9', head, scope: 'task', continuation: 'auto' };
+
+  // 1. Old call form with --expectations, then new call form without --expectations -> same ticket, already-granted.
+  const first = await hold({ ...base, expectations: 'legacy-digest-1' }, { dir, keeper: false, session: firstOwner, pollMs: 10 });
+  assert.equal(first.code, EXIT.ok);
+  assert.equal(Object.hasOwn(first.ticket.key, 'expectations'), false);
+  const second = await hold(base, { dir, keeper: false, session: secondOwner, pollMs: 10 });
+  assert.deepEqual([second.code, second.ticket.id], [EXIT.alreadyGranted, first.ticket.id]);
+  assert.equal(listTickets(dir).length, 1);
+
+  // 2. Ticket already saved in SQLite by a pre-MONO-1507 version WITH key.expectations -> new call form finds it and returns already-granted.
+  const legacyDir = seatsDir(t, 2);
+  const stored = ask(legacyDir, base, firstOwner);
+  const { DatabaseSync } = await import('node:sqlite');
+  const legacyKeyObj = { ...stored.key, expectations: 'old-version-digest' };
+  const legacyId = ticketId(legacyKeyObj);
+  const db = new DatabaseSync(databaseFile(legacyDir));
+  const body = JSON.parse(db.prepare('SELECT body FROM tickets WHERE id = ?').get(stored.id).body);
+  db.prepare('DELETE FROM tickets WHERE id = ?').run(stored.id);
+  db.prepare('DELETE FROM keys WHERE id = ?').run(stored.id);
+  db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?)').run(legacyId, JSON.stringify({ ...body, id: legacyId, key: legacyKeyObj, announced: true }));
+  db.prepare('INSERT INTO keys (base, id) VALUES (?, ?)').run(legacyId, legacyId);
+  db.close();
+  const replayed = await hold(base, { dir: legacyDir, keeper: false, session: secondOwner, pollMs: 10 });
+  assert.deepEqual([replayed.code, replayed.ticket.id], [EXIT.alreadyGranted, legacyId]);
+  assert.equal(listTickets(legacyDir).length, 1);
+});
