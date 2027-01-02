@@ -17,6 +17,7 @@ import { CONFIG_FILES, configFile, configName, productId, packDefaults, readBase
 import { monoHome, productFolder } from './mono-home.mjs';
 import { readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
+import { sweepQaWorkspaces } from './qa-workspace.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const need = (ok, message) => { if (!ok) throw new Error(`deploy: ${message}`); };
@@ -673,6 +674,23 @@ export async function runDeploy(command, request, clock = {}) {
       const finish = async () => {
         confirmMerge();
         applyPendingQaRemarks();
+        try {
+          sweepQaWorkspaces({ root: request.root, issue: run.issue });
+        } catch (error) {
+          try {
+            fs.appendFileSync(path.join(request.root, 'cleanup.jsonl'), `${JSON.stringify({
+              at: new Date().toISOString(),
+              issue: run.issue ?? null,
+              attempt: null,
+              launchId: null,
+              path: null,
+              action: 'keep',
+              reason: `error: ${String(error?.message ?? error).replace(/\s+/g, ' ').trim()}`,
+              files: 0,
+              bytes: 0,
+            })}\n`, { mode: 0o600 });
+          } catch {}
+        }
         if (run.correctiveFor) {
           for (const file of filesIn(path.dirname(runFile))) {
             if (file === runFile) continue;

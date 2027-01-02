@@ -8,19 +8,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { verificationEnvironment } from './runtime.mjs';
-import { cleanQaWorkspace, ensureQaWorkspace, QA_KEEP_MS, recordQaWorkspace, sweepExpiredQaWorkspaces, workspaceRecordFile } from './qa-workspace.mjs';
+import * as qaWorkspace from './qa-workspace.mjs';
+import { cleanQaWorkspace, ensureQaWorkspace, recordQaWorkspace, workspaceRecordFile } from './qa-workspace.mjs';
 
 const QA_CLI = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 const BG_ENV = { ...verificationEnvironment(process.env), MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
-const qaCli = (args, env = BG_ENV) => spawnSync(process.execPath, [QA_CLI, ...args], { encoding: 'utf8', env });
+const qaCli = (args, { env = BG_ENV, cwd } = {}) => spawnSync(process.execPath, [QA_CLI, ...args], { encoding: 'utf8', env, ...(cwd ? { cwd } : {}) });
 const git = (cwd, ...args) => { const r = spawnSync('git', ['-c', 'user.name=F', '-c', 'user.email=f@e.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
 const readCleanup = root => { const f = path.join(root, 'cleanup.jsonl'); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : []; };
 
 function makeFixture(t, { mode = 'ship', conflict = false, extraCommits = false } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-ws-test-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const stateRoot = path.join(scratch, '.mono'), root = path.join(stateRoot, 'orchestrator', 'demo'), repo = path.join(scratch, 'repo');
-  fs.mkdirSync(root, { recursive: true }); fs.mkdirSync(repo, { recursive: true });
+  const stateRoot = path.join(scratch, '.mono'), root = path.join(stateRoot, 'orchestrator', 'demo'), repo = path.join(scratch, 'repo'), home = path.join(scratch, 'test-home');
+  fs.mkdirSync(root, { recursive: true }); fs.mkdirSync(repo, { recursive: true }); fs.mkdirSync(home, { recursive: true });
   git(repo, 'init', '-b', 'main');
   const commit = (file, body, msg) => { fs.writeFileSync(path.join(repo, file), body); git(repo, 'add', '.'); git(repo, 'commit', '-m', msg); return git(repo, 'rev-parse', 'HEAD'); };
   const common = commit('file.txt', 'common\n', 'common');
@@ -33,43 +34,68 @@ function makeFixture(t, { mode = 'ship', conflict = false, extraCommits = false 
   const issue = 'TEST-1', dir = path.join(root, 'qa', issue, head), launchId = randomUUID();
   const modeArgs = mode === 'ship' ? ['--base', base, '--mode', 'ship'] : ['--mode', mode];
   const commonArgs = ['--root', root, '--issue', issue, '--head', head];
+  const env = { ...BG_ENV, HOME: home };
   return {
-    scratch, stateRoot, root, repo, issue, dir, base, head, newer, side, launchId, commonArgs,
-    copy: (...extra) => qaCli(['copy', ...commonArgs, ...modeArgs, '--launch-id', launchId, '--source', repo, ...extra]),
+    scratch, stateRoot, root, repo, home, env, issue, dir, base, head, newer, side, launchId, commonArgs,
+    cli: (args, opts = {}) => qaCli(args, { env, ...opts }),
+    copy: (...extra) => qaCli(['copy', ...commonArgs, ...modeArgs, '--launch-id', launchId, '--source', repo, ...extra], { env }),
   };
 }
 
-test('qa.mjs copy works directly without open or launch-id and creates an isolated copy', t => {
+test('qa.mjs copy creates isolated copy with tmp and home inside workspace, and qa.mjs clean removes stand while keeping evidence', t => {
   const f = makeFixture(t);
-  const res = qaCli(['copy', ...f.commonArgs, '--base', f.base, '--source', f.repo]);
+  const res = f.cli(['copy', ...f.commonArgs, '--base', f.base, '--source', f.repo]);
   assert.equal(res.status, 0, res.stderr);
   const out = JSON.parse(res.stdout);
   assert.ok(out.workspace.startsWith(path.join(f.stateRoot, 'qa-copies.noindex', 'TEST-1-')));
   assert.equal(fs.statSync(out.workspace).mode & 0o777, 0o700);
   assert.equal(out.copy, path.join(out.workspace, 'copy'));
+  assert.equal(out.tmp, path.join(out.workspace, 'tmp'));
+  assert.equal(out.home, path.join(out.workspace, 'home'));
+  assert.equal(fs.statSync(out.tmp).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(out.home).mode & 0o777, 0o700);
   assert.equal(fs.existsSync(out.evidence), true);
   const ev = JSON.parse(fs.readFileSync(out.evidence, 'utf8'));
   assert.deepEqual(ev.remotes, []);
   assert.equal(ev.checkedHead, out.checkedHead);
   assert.equal(ev.history.ok, true);
   assert.equal(git(out.copy, 'remote', '-v'), '');
-  // Clean up workspace via cleanQaWorkspace.
-  const cleaned = cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: out.launchId });
-  assert.equal(cleaned.action, 'remove');
+  // Simulate build artifacts in tmp/home and published report/video in qa/<KEY>/<head>/.
+  fs.writeFileSync(path.join(out.tmp, 'build.bin'), 'artifact');
+  fs.writeFileSync(path.join(out.home, '.toolrc'), 'isolated');
+  const videoFile = path.join(f.dir, 'main.mp4');
+  const reportFile = path.join(f.dir, 'report.md');
+  fs.writeFileSync(videoFile, 'mp4-bytes');
+  fs.writeFileSync(reportFile, 'QA report');
+  // Clean up workspace via real CLI qa.mjs clean.
+  const cleanedRes = f.cli(['clean', ...f.commonArgs, '--launch-id', out.launchId]);
+  assert.equal(cleanedRes.status, 0, cleanedRes.stderr);
+  const cleaned = JSON.parse(cleanedRes.stdout);
+  assert.equal(cleaned.removed, 1);
+  assert.equal(cleaned.kept, 0);
+  assert.equal(cleaned.results[0].action, 'remove');
   assert.equal(fs.existsSync(out.workspace), false);
   assert.equal(fs.existsSync(out.evidence), true);
+  assert.equal(fs.existsSync(videoFile), true);
+  assert.equal(fs.existsSync(reportFile), true);
+  // Second clean is idempotent.
+  const again = f.cli(['clean', ...f.commonArgs, '--launch-id', out.launchId]);
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(JSON.parse(again.stdout), { issue: f.issue, removed: 0, kept: 0, results: [] });
 });
 
-test('qa.mjs copy rejects duplicate name and invalid name, and cleanQaWorkspace removes workspace while keeping evidence', t => {
+test('qa.mjs copy rejects duplicate, invalid, or reserved names, and records caller checkout', t => {
   const f = makeFixture(t), res = f.copy();
   assert.equal(res.status, 0, res.stderr);
   const out = JSON.parse(res.stdout), recFile = workspaceRecordFile(f.root, f.issue, f.head, f.launchId);
-  assert.deepEqual(JSON.parse(fs.readFileSync(recFile, 'utf8')), { path: out.workspace, issue: f.issue, head: f.head, scope: 'task', launchId: f.launchId });
+  assert.deepEqual(JSON.parse(fs.readFileSync(recFile, 'utf8')), { path: out.workspace, issue: f.issue, head: f.head, scope: 'task', launchId: f.launchId, checkout: f.repo });
   assert.equal(f.copy().status, 1);
   assert.equal(f.copy('--name', '../bad').status, 1);
+  assert.equal(f.copy('--name', 'tmp').status, 1);
+  assert.equal(f.copy('--name', 'home').status, 1);
   assert.equal(fs.existsSync(out.copy), true);
-  const cleaned = cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.launchId });
-  assert.equal(cleaned.action, 'remove');
+  const cleaned = JSON.parse(f.cli(['clean', ...f.commonArgs, '--launch-id', f.launchId]).stdout);
+  assert.equal(cleaned.removed, 1);
   assert.equal(fs.existsSync(out.workspace), false);
   assert.equal(fs.existsSync(recFile), false);
   assert.equal(fs.existsSync(out.evidence), true);
@@ -209,45 +235,144 @@ test('tampered workspace records delete nothing', t => {
   assert.equal(cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.launchId }).action, 'remove');
 });
 
-test('MONO-1528: QA workspaces older than 7 days are swept automatically while fresh and busy ones stay', async t => {
+test('MONO-1534: QA_KEEP_MS and sweepExpiredQaWorkspaces are removed; qa.mjs copy sweeps only stands whose caller checkout vanished', t => {
+  assert.equal('QA_KEEP_MS' in qaWorkspace, false);
+  assert.equal('sweepExpiredQaWorkspaces' in qaWorkspace, false);
   const f = makeFixture(t);
-  const oldId = randomUUID(), busyId = randomUUID(), freshId = randomUUID();
-  const agePastWeek = (target, rec) => {
-    const past = new Date(Date.now() - QA_KEEP_MS - 3600_000);
-    fs.utimesSync(target, past, past);
-    fs.utimesSync(rec, past, past);
-  };
 
-  const oldWs = ensureQaWorkspace({ root: f.root, issue: 'OLD-1', head: f.head, scope: 'task', launchId: oldId });
-  const oldRec = workspaceRecordFile(f.root, 'OLD-1', f.head, oldId);
-  agePastWeek(oldWs, oldRec);
+  // Create a dedicated worktree simulating a tester session with its own checkout.
+  const testerWt = path.join(f.scratch, 'tester-worktree');
+  git(f.repo, 'worktree', 'add', '--detach', testerWt, f.head);
+  const realTesterWt = fs.realpathSync(testerWt);
 
-  const busyWs = ensureQaWorkspace({ root: f.root, issue: 'BUSY-1', head: f.head, scope: 'task', launchId: busyId });
-  const busyRec = workspaceRecordFile(f.root, 'BUSY-1', f.head, busyId);
-  agePastWeek(busyWs, busyRec);
+  // 1. Stand created from tester's own worktree (records testerWt even when --source is f.repo).
+  const cancelRes = f.cli(['copy', '--root', f.root, '--issue', 'CANCEL-1', '--head', f.head, '--base', f.base, '--source', f.repo], { cwd: realTesterWt });
+  assert.equal(cancelRes.status, 0, cancelRes.stderr);
+  const cancelOut = JSON.parse(cancelRes.stdout);
+  const cancelRec = workspaceRecordFile(f.root, 'CANCEL-1', f.head, cancelOut.launchId);
+  assert.equal(JSON.parse(fs.readFileSync(cancelRec, 'utf8')).checkout, realTesterWt);
 
-  const freshWs = ensureQaWorkspace({ root: f.root, issue: 'NEW-1', head: f.head, scope: 'task', launchId: freshId });
-  const freshRec = workspaceRecordFile(f.root, 'NEW-1', f.head, freshId);
+  // 2. Stand created from shared orchestrator checkout (f.repo).
+  const sharedRes = f.cli(['copy', '--root', f.root, '--issue', 'SHARED-1', '--head', f.head, '--base', f.base, '--source', f.repo], { cwd: f.repo });
+  assert.equal(sharedRes.status, 0, sharedRes.stderr);
+  const sharedOut = JSON.parse(sharedRes.stdout);
+  const sharedRec = workspaceRecordFile(f.root, 'SHARED-1', f.head, sharedOut.launchId);
+  assert.equal(JSON.parse(fs.readFileSync(sharedRec, 'utf8')).checkout, f.repo);
 
-  const holder = spawn(process.execPath, ['-e', "console.log('ready'); setInterval(() => {}, 1000);"], { cwd: busyWs, stdio: ['ignore', 'pipe', 'ignore'] });
+  // 3. Legacy stand without checkout field, aged by 30 days (no age-based expiry).
+  const legacyId = randomUUID();
+  const legacyWs = ensureQaWorkspace({ root: f.root, issue: 'LEGACY-1', head: f.head, scope: 'task', launchId: legacyId });
+  const legacyRec = workspaceRecordFile(f.root, 'LEGACY-1', f.head, legacyId);
+  const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(legacyWs, monthAgo, monthAgo);
+  fs.utimesSync(legacyRec, monthAgo, monthAgo);
+
+  // While testerWt still exists, another qa.mjs copy leaves all three stands untouched.
+  const probe1 = f.cli(['copy', '--root', f.root, '--issue', 'OTHER-1', '--head', f.head, '--base', f.base, '--source', f.repo]);
+  assert.equal(probe1.status, 0, probe1.stderr);
+  assert.equal(fs.existsSync(cancelOut.workspace), true);
+  assert.equal(fs.existsSync(sharedOut.workspace), true);
+  assert.equal(fs.existsSync(legacyWs), true);
+
+  // Once testerWt disappears (aborted or cancelled session), the next qa.mjs copy sweeps CANCEL-1 only.
+  git(f.repo, 'worktree', 'remove', '--force', testerWt);
+  assert.equal(fs.existsSync(realTesterWt), false);
+  const probe2 = f.cli(['copy', '--root', f.root, '--issue', 'OTHER-2', '--head', f.head, '--base', f.base, '--source', f.repo]);
+  assert.equal(probe2.status, 0, probe2.stderr);
+  assert.equal(fs.existsSync(cancelOut.workspace), false, 'stand whose caller checkout vanished must be removed');
+  assert.equal(fs.existsSync(cancelRec), false, 'record of vanished-checkout stand must be removed');
+  assert.equal(fs.existsSync(cancelOut.evidence), true, 'evidence of swept stand must survive');
+  assert.equal(fs.existsSync(sharedOut.workspace), true, 'stand from surviving shared checkout must remain');
+  assert.equal(fs.existsSync(sharedRec), true);
+  assert.equal(fs.existsSync(legacyWs), true, 'legacy stand without checkout must remain untouched by third trigger');
+  assert.equal(fs.existsSync(legacyRec), true);
+
+  // Cancelled task in shared checkout is removed directly via qa.mjs clean --root --issue.
+  const cancelShared = f.cli(['clean', '--root', f.root, '--issue', 'SHARED-1']);
+  assert.equal(cancelShared.status, 0, cancelShared.stderr);
+  assert.equal(JSON.parse(cancelShared.stdout).removed, 1);
+  assert.equal(fs.existsSync(sharedOut.workspace), false);
+  assert.equal(fs.existsSync(sharedRec), false);
+  assert.equal(fs.existsSync(legacyWs), true);
+});
+
+test('MONO-1534: qa.mjs clean and qa.mjs copy keep busy or unknown-busy stands and retry on next trigger', async t => {
+  const f = makeFixture(t);
+  const testerWt = path.join(f.scratch, 'busy-wt');
+  git(f.repo, 'worktree', 'add', '--detach', testerWt, f.head);
+  const created = f.cli(['copy', ...f.commonArgs, '--base', f.base, '--launch-id', f.launchId, '--source', f.repo], { cwd: testerWt });
+  assert.equal(created.status, 0, created.stderr);
+  const out = JSON.parse(created.stdout);
+  const recFile = workspaceRecordFile(f.root, f.issue, f.head, f.launchId);
+
+  // 1. Unknown busy state (ps fails) -> qa.mjs clean keeps workspace and record.
+  const badBin = path.join(f.scratch, 'bad-bin');
+  fs.mkdirSync(badBin, { recursive: true });
+  fs.writeFileSync(path.join(badBin, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const badEnv = { ...f.env, PATH: `${badBin}${path.delimiter}${f.env.PATH}` };
+  const unknownRes = f.cli(['clean', ...f.commonArgs, '--launch-id', f.launchId], { env: badEnv });
+  assert.equal(unknownRes.status, 0, unknownRes.stderr);
+  const unknownOut = JSON.parse(unknownRes.stdout);
+  assert.equal(unknownOut.removed, 0);
+  assert.equal(unknownOut.kept, 1);
+  assert.match(unknownOut.results[0].reason, /process list unavailable/);
+  assert.equal(fs.existsSync(out.workspace), true);
+  assert.equal(fs.existsSync(recFile), true);
+
+  // 2. Live process inside workspace -> vanished checkout + qa.mjs copy keeps it, then removes after exit.
+  const holder = spawn(process.execPath, ['-e', "console.log('ready'); setInterval(() => {}, 1000);"], { cwd: out.copy, stdio: ['ignore', 'pipe', 'ignore'] });
   t.after(() => { try { holder.kill('SIGKILL'); } catch {} });
   await new Promise((resolve, reject) => { holder.once('error', reject); holder.stdout.once('data', resolve); });
+  git(f.repo, 'worktree', 'remove', '--force', testerWt);
 
-  // Creating a new QA copy triggers automatic sweep of expired workspaces.
-  const created = f.copy();
-  assert.equal(created.status, 0, created.stderr);
-  assert.equal(fs.existsSync(oldWs), false, 'workspace older than 7 days must be removed');
-  assert.equal(fs.existsSync(oldRec), false, 'expired workspace record must be removed');
-  assert.equal(fs.existsSync(freshWs), true, 'fresh workspace must stay');
-  assert.equal(fs.existsSync(freshRec), true, 'fresh workspace record must stay');
-  assert.equal(fs.existsSync(busyWs), true, 'busy expired workspace must stay');
-  assert.equal(fs.existsSync(busyRec), true, 'busy expired workspace record must stay');
+  const blockedClean = f.cli(['clean', ...f.commonArgs, '--launch-id', f.launchId]);
+  assert.equal(blockedClean.status, 0, blockedClean.stderr);
+  assert.equal(JSON.parse(blockedClean.stdout).kept, 1);
+  assert.equal(fs.existsSync(out.workspace), true);
 
-  // Once the live process stops, a sweep removes the previously busy expired workspace.
-  const stopped = once(holder, 'close'); holder.kill('SIGKILL'); await stopped;
-  const rows = sweepExpiredQaWorkspaces({ root: f.root });
-  assert.equal(rows.some(r => r.path === busyWs && r.action === 'remove'), true);
-  assert.equal(fs.existsSync(busyWs), false);
-  assert.equal(fs.existsSync(busyRec), false);
-  assert.equal(fs.existsSync(freshWs), true);
+  const blockedCopy = f.cli(['copy', '--root', f.root, '--issue', 'NEXT-1', '--head', f.head, '--base', f.base, '--source', f.repo]);
+  assert.equal(blockedCopy.status, 0, blockedCopy.stderr);
+  assert.equal(fs.existsSync(out.workspace), true);
+  assert.equal(fs.existsSync(recFile), true);
+
+  const stopped = once(holder, 'close');
+  holder.kill('SIGKILL');
+  await stopped;
+
+  const retryCopy = f.cli(['copy', '--root', f.root, '--issue', 'NEXT-2', '--head', f.head, '--base', f.base, '--source', f.repo]);
+  assert.equal(retryCopy.status, 0, retryCopy.stderr);
+  assert.equal(fs.existsSync(out.workspace), false, 'next trigger must remove workspace once process exits');
+  assert.equal(fs.existsSync(recFile), false);
+});
+
+test('MONO-1534: foreign folder placed at former stand path or symlinked at recorded path is untouched', t => {
+  const f = makeFixture(t);
+  const res = f.copy();
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(f.cli(['clean', ...f.commonArgs, '--launch-id', f.launchId]).status, 0);
+  assert.equal(fs.existsSync(out.workspace), false);
+
+  // Recreate a foreign directory at the exact former stand path (no Mono record).
+  fs.mkdirSync(out.workspace, { recursive: true });
+  const sentinel = path.join(out.workspace, 'foreign.txt');
+  fs.writeFileSync(sentinel, 'do-not-delete\n');
+  assert.equal(f.cli(['clean', ...f.commonArgs, '--launch-id', f.launchId]).status, 0);
+  assert.equal(f.cli(['clean', '--root', f.root, '--issue', f.issue]).status, 0);
+  assert.equal(f.cli(['copy', '--root', f.root, '--issue', 'OTHER-3', '--head', f.head, '--base', f.base, '--source', f.repo]).status, 0);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), 'do-not-delete\n');
+
+  // Symlink placed at a recorded stand path pointing to a foreign directory must never be deleted.
+  const victim = path.join(f.scratch, 'foreign-target');
+  fs.mkdirSync(victim, { recursive: true });
+  const victimFile = path.join(victim, 'keep.txt');
+  fs.writeFileSync(victimFile, 'safe\n');
+  const symId = randomUUID();
+  const symWs = ensureQaWorkspace({ root: f.root, issue: 'SYM-1', head: f.head, scope: 'task', launchId: symId });
+  fs.rmSync(symWs, { recursive: true, force: true });
+  fs.symlinkSync(victim, symWs);
+  const symClean = f.cli(['clean', '--root', f.root, '--issue', 'SYM-1', '--head', f.head, '--launch-id', symId]);
+  assert.equal(symClean.status, 0, symClean.stderr);
+  assert.equal(JSON.parse(symClean.stdout).kept, 1);
+  assert.equal(fs.readFileSync(victimFile, 'utf8'), 'safe\n');
 });

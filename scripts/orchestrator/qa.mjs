@@ -13,7 +13,7 @@ import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition, compareScreens, readScreenDesign, screenCaptureDigest, screenRemarkIssues, selectedScreenFiles } from '../qa-screen.mjs';
 import { extractIssueKeys } from '../speed-report.mjs';
 import { convertQaVideo } from '../qa-video.mjs';
-import { createQaCopy } from '../qa-workspace.mjs';
+import { cleanQaWorkspaces, createQaCopy } from '../qa-workspace.mjs';
 import { withTaskMutex, withTaskMutexes } from '../qa-mutex.mjs';
 import { prepareDirectDesignSnapshot } from './design-snapshot.mjs';
 
@@ -337,6 +337,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
     const workbench = !LOCAL_COMMANDS.has(command) && (wbName(args.name) || Boolean(args.session) || (args.root || args.config) && hostKind('QA', budget) === 'workbench');
     if (workbench) checkWorkbenchState(args, 'QA', command, budget);
     const usage = 'Usage: qa.mjs copy --root <root> --issue <KEY> --head <SHA> --source <checkout> [--base <SHA>] [--mode ship|given-version|main-final] [--scope task|project] [--name <name>] [--version <SHA>] [--launch-id <uuid>]' +
+      ' | clean --root <root> --issue <KEY> [--head <SHA>] [--launch-id <uuid>] [--scope task|project]' +
       ' | video --from <recording.cast|webm> --to <main video.mp4>' +
       ' | release-scope --root <root> --repo <checkout> --from <previous release tag|SHA> --to <release SHA> [--risks <json|file>]' +
       ' | design-snapshot --root <root> --issue <KEY> --config <file> --issue-file <markdown> --dump <dir> (--project-id <uuid> | --polish-of <KEY>)' +
@@ -363,6 +364,16 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         ...(args['launch-id'] !== undefined ? { launchId: args['launch-id'] } : {}),
         ...(args.name !== undefined ? { name: args.name } : {}),
         ...(args.version !== undefined ? { version: args.version } : {}),
+      })));
+    } else if (command === 'clean') {
+      allowedFlags(args, ['root', 'issue', 'head', 'launch-id', 'scope', 'session']);
+      for (const key of ['root', 'issue']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      console.log(JSON.stringify(cleanQaWorkspaces({
+        root: path.resolve(args.root),
+        issue: args.issue,
+        ...(args.head !== undefined ? { head: args.head } : {}),
+        ...(args['launch-id'] !== undefined ? { launchId: args['launch-id'] } : {}),
+        ...(args.scope !== undefined ? { scope: args.scope } : {}),
       })));
     } else if (command === 'video') {
       allowedFlags(args, ['from', 'to']);
