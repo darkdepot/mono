@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
 import { readSettings } from './settings.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 
 const risks = ['tiny', 'standard', 'deep', 'risky', 'riskyCritical'];
 test('shared MCP settings validate both keys and warn when the newer key wins', t => {
@@ -101,7 +102,7 @@ test('design parts are checked in both the merged config and the settings view',
   const main = path.join(repo, '.agents/mono-workflow.config.json');
   const choices = path.join(repo, '.agents/mono-workflow.choices.json');
   const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
-  const show = () => spawnSync(process.execPath, ['scripts/settings-show.mjs', '--repo', repo, '--json'], { encoding: 'utf8' });
+  const show = () => spawnSync(MONO_LAUNCHER, ['settings', 'show', '--repo', repo, '--json'], { env: monoLauncherEnv(), encoding: 'utf8' });
   for (const [parts, field] of [
     [{ web: { path: './web', tool: 'wonder', main: 'https://example.test/file?id=1' }, mobile: { sandbox: 'https://example.test/sandbox' } }, null],
     [[], 'design.parts'],

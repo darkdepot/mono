@@ -1,0 +1,67 @@
+namespace mono_cli
+
+priv const SHOW_USAGE: str = "Usage: mono settings show (--repo PRODUCT_DIR | --config CONFIG_FILE) [--json]"
+
+pub fn cmd_settings_show(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
+    let repo_opt: Option<str> = .None
+    let config_opt: Option<str> = .None
+    let pack_root_opt: Option<str> = .None
+    let json_mode = false
+    let help = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--repo" || arg == "--config" || arg == "--pack-root" {
+            if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") {
+                fail mono_kit.err("$arg needs a value")
+            }
+            let val = args[i + 1u64]
+            match arg {
+                "--repo" => { repo_opt = .Some(val.clone()) },
+                "--config" => { config_opt = .Some(val.clone()) },
+                "--pack-root" => { pack_root_opt = .Some(val.clone()) },
+                _ => (),
+            }
+            i = i + 2u64
+        } else if arg == "--json" {
+            json_mode = true
+            i = i + 1u64
+        } else if arg == "--help" || arg == "-h" {
+            help = true
+            i = i + 1u64
+        } else {
+            fail mono_kit.err("unknown argument $arg")
+        }
+    }
+    if repo_opt.is_some() && config_opt.is_some() {
+        fail mono_kit.err("use --repo or --config, not both")
+    }
+    if help || (repo_opt.is_none() && config_opt.is_none()) {
+        mono_kit.write_out_line(SHOW_USAGE)?
+        if !help { fail mono_kit.err_code(2u8, "") }
+        return
+    }
+    let file = match config_opt {
+        .Some(c) => mono_settings.settings_file(mono_kit.resolve_abs(c)?),
+        .None => mono_settings.config_file(mono_kit.resolve_abs(repo_opt ?? "")?),
+    }
+    if !mono_kit.exists_follow(file) {
+        fail mono_kit.err("settings file missing: $file")
+    }
+    let pack_root = mono_settings.resolve_pack_root(pack_root_opt)?
+    let profile = mono_settings.active_profile(pack_root)?
+    let view = mono_settings.settings_view(mono_settings.ShowOptions {
+        file: .Some(file),
+        pack_root,
+        profile: .Some(profile),
+    })?
+    if json_mode {
+        let safe = mono_settings.redact_json_strings(view.json)
+        mono_kit.write_out(mono_kit.format_json_pretty(safe))?
+    } else {
+        mono_kit.write_out_line(mono_settings.render_text(view.json))?
+    }
+    if view.has_errors {
+        fail mono_kit.err_code(1u8, "")
+    }
+}

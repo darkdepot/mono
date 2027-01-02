@@ -9,6 +9,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
 import { agentRoute, launchView } from './agent-launch.mjs';
+import { activeProfile } from './model-profiles.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { packDefaults } from './settings.mjs';
 import { settingsView, renderText } from './settings-show.mjs';
 
@@ -45,7 +47,8 @@ const scratchFile = (dir, config) => {
   fs.writeFileSync(file, JSON.stringify(config, null, 2));
   return file;
 };
-const show = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, encoding: 'utf8' });
+const show = (...args) => spawnSync(MONO_LAUNCHER, ['settings', 'show', ...args], { cwd: own, env: monoLauncherEnv(), encoding: 'utf8' });
+const showWithEnv = (env, ...args) => spawnSync(MONO_LAUNCHER, ['settings', 'show', ...args], { cwd: own, env: monoLauncherEnv(env), encoding: 'utf8' });
 
 test('the Mono shape shows the С2 lines, deprecated fields in their own block, and --json with value, resolved and source', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-'));
@@ -153,43 +156,53 @@ test('an alias shows what it resolves to; a pinned older version is not marked a
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('«сменится с X на Y» only against another pack with the defaults file, and only for values that follow the pack', () => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-to-'));
+test('MONO-1548: retired --to/--to-ref flags are refused and settings-show.mjs has no CLI entrypoint; temp HOME profile is read-only', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-profile-home-'));
   try {
-    const file = scratchFile(path.join(scratch, 'product'), monoShape());
-    const next = path.join(scratch, 'next'), older = path.join(scratch, 'older');
-    for (const pack of [next, older]) {
-      for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(pack, name), { recursive: true });
-      fs.writeFileSync(path.join(pack, 'VERSION'), '9.9.9\n');
+    const repo = path.join(dir, 'product');
+    const home = path.join(dir, 'home');
+    const file = scratchFile(repo, monoShape());
+    const profPath = path.join(home, '.mono', 'model-profiles.json');
+    fs.mkdirSync(path.dirname(profPath), { recursive: true });
+    const profBytes = JSON.stringify({
+      active: 'astra', previous: null,
+      profiles: { astra: { roles: { qa: { model: 'claude-latest', effort: 'low' }, 'stage-idea': { engine: 'antigravity' } } } },
+    }, null, 2) + '\n';
+    fs.writeFileSync(profPath, profBytes);
+
+    // --to and --to-ref are not carried over into native `mono settings show`.
+    for (const flag of ['--to', '--to-ref']) {
+      const refused = show('--config', file, flag, own);
+      assert.equal(refused.status, 1, flag);
+      assert.match(refused.stderr, new RegExp(`unknown argument ${flag}`));
     }
-    const defaultsFile = path.join(next, 'scripts/settings-defaults.json'), edited = JSON.parse(fs.readFileSync(defaultsFile, 'utf8'));
-    edited.models.roles['code-review'].claude.model = nextReviewer;
-    edited.models.roles.qa.claude.effort = 'xhigh';
-    edited.qa.seats = 2;
-    edited.delivery.hostVerification = false;
-    fs.writeFileSync(defaultsFile, JSON.stringify(edited));
-    // A pack from before the defaults file: no comparison line at all.
-    fs.rmSync(path.join(older, 'scripts/settings-defaults.json'));
 
-    const changed = show('--config', file, '--to', next);
-    assert.equal(changed.status, 0, changed.stderr);
-    assert.ok(changed.stdout.includes(`Ревьюер кода: ${model('code-review', 'claude')}, глубина ${effort('code-review', 'claude')}, следует за паком; модель сменится с ${model('code-review', 'claude')} на ${nextReviewer}`), changed.stdout);
-    assert.ok(changed.stdout.includes('Места продукта на симуляторах: 1, следует за паком, сменится с 1 на 2'), changed.stdout);
-    // Pinned by the product: no change line.
-    assert.ok(changed.stdout.includes('Доставка, hostVerification: true, закреплено продуктом\n'), changed.stdout);
-    assert.ok(changed.stdout.includes(`Тестировщик (модель): ${model('qa', 'claude')}, глубина ${effort('qa', 'claude')}, следует за паком; глубина сменится с ${effort('qa', 'claude')} на xhigh`), changed.stdout);
-    assert.doesNotMatch(changed.stdout, /^Основной исполнитель:.*сменится/m);
-    const json = JSON.parse(show('--config', file, '--to', next, '--json').stdout);
-    assert.deepEqual(json.roles['code-review'].codex.model.change, { from: model('code-review', 'claude'), to: nextReviewer });
-    assert.equal(json.comparison.available, true);
-    assert.deepEqual(json.comparison.errors, []);
+    // Library-only settings-show.mjs produces no CLI output when executed directly.
+    const directJs = spawnSync(process.execPath, ['scripts/settings-show.mjs', '--config', file], { cwd: own, encoding: 'utf8' });
+    assert.equal(directJs.status, 0);
+    assert.equal(directJs.stdout, '');
 
-    const without = show('--config', file, '--to', older);
-    assert.equal(without.status, 0, without.stderr);
-    assert.doesNotMatch(without.stdout, /сменится/);
-    assert.match(without.stderr, /no settings defaults file/);
-    assert.equal(JSON.parse(show('--config', file, '--to', older, '--json').stdout).comparison.available, false);
-  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    // Personal profile loaded from temp HOME/.mono/model-profiles.json matches JS view byte-for-byte and is never modified.
+    const env = { ...process.env, HOME: home, MONO_HOST: 'cli' };
+    delete env.MONO_MODEL_PROFILES_FILE;
+    delete env.MONO_WORKFLOW_STATE_ROOT;
+    const natText = showWithEnv(env, '--config', file);
+    const natJson = showWithEnv(env, '--config', file, '--json');
+    assert.equal(natText.status, 0, natText.stderr);
+    assert.equal(natJson.status, 0, natJson.stderr);
+    assert.equal(fs.readFileSync(profPath, 'utf8'), profBytes, 'profile file must remain read-only');
+
+    const prevProf = process.env.MONO_MODEL_PROFILES_FILE;
+    process.env.MONO_MODEL_PROFILES_FILE = profPath;
+    try {
+      const jsView = settingsView({ file, profile: activeProfile() });
+      assert.equal(natText.stdout.trimEnd(), renderText(jsView));
+      assert.equal(natJson.stdout.trimEnd(), JSON.stringify(jsView, null, 2));
+    } finally {
+      if (prevProf === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
+      else process.env.MONO_MODEL_PROFILES_FILE = prevProf;
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('a provider override, an invalid recipe and an invalid rule date are shown as the product set them; bad arguments refuse', async () => {
@@ -212,8 +225,8 @@ test('a provider override, an invalid recipe and an invalid rule date are shown 
     assert.deepEqual([recipe.value, recipe.resolved, recipe.source], [{ beforeMerge: false, mode: 'web' }, null, 'product']);
     assert.ok(brokenView.errors.some(error => error.startsWith('qa: ')));
 
-    assert.equal(show('--repo', dir, '--to', '--json').status, 1);
-    assert.match(show('--repo', dir, '--to', path.join(dir, 'missing')).stderr, /not a pack folder/);
+    assert.equal(show('--repo', dir, '--config', file).status, 1);
+    assert.match(show('--repo', dir, '--bogus').stderr, /unknown argument --bogus/);
     scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', design: { tool: 'bogus' } });
     assert.ok(settingsView({ file: path.join(dir, '.agents', 'mono-workflow.config.json') }).errors.some(error => error.startsWith('design: ')));
     // Legacy ideaGate/researchGate keys are accepted silently; design.tool: null still fails.
@@ -281,7 +294,7 @@ test('MONO-1266: settings-show warns once when both config files exist and omits
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('MONO-1338: settings-show includes Antigravity, collapses identical 3-host roles, and keeps --to working with older packs without antigravity', () => {
+test('MONO-1338: settings-show includes Antigravity and collapses identical 3-host roles', () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-agy-'));
   try {
     const file = scratchFile(path.join(scratch, 'product'), {
@@ -306,24 +319,6 @@ test('MONO-1338: settings-show includes Antigravity, collapses identical 3-host 
     assert.deepEqual(Object.keys(json.roles.scout), ['claude-code', 'codex', 'antigravity']);
     assert.equal(json.roles.scout.antigravity.model.resolved, model('scout', 'antigravity'));
     assert.equal(json.roles['idea-helper'].antigravity.model.resolved, model('idea-helper', 'antigravity'));
-
-    // Older pack without antigravity in hostFamilies still compares cleanly via --to.
-    const older = path.join(scratch, 'older-no-agy');
-    for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(older, name), { recursive: true });
-    fs.writeFileSync(path.join(older, 'VERSION'), '0.50.0\n');
-    const olderDefaultsFile = path.join(older, 'scripts/settings-defaults.json');
-    const olderDefaults = JSON.parse(fs.readFileSync(olderDefaultsFile, 'utf8'));
-    delete olderDefaults.models.hostFamilies.antigravity;
-    olderDefaults.models.roles['code-review'].claude.model = nextReviewer;
-    fs.writeFileSync(olderDefaultsFile, JSON.stringify(olderDefaults));
-
-    const compared = show('--config', file, '--to', older);
-    assert.equal(compared.status, 0, compared.stderr);
-    assert.ok(compared.stdout.includes(`модель сменится с ${model('code-review', 'claude')} на ${nextReviewer}`), compared.stdout);
-    const comparedJson = JSON.parse(show('--config', file, '--to', older, '--json').stdout);
-    assert.equal(comparedJson.comparison.available, true);
-    assert.deepEqual(comparedJson.comparison.errors, []);
-    assert.equal(comparedJson.roles.scout.antigravity.model.resolved, model('scout', 'antigravity'));
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
@@ -363,8 +358,7 @@ test('MONO-1339: incompatible model reports modelMismatch error in text and --js
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-mismatch-'));
   const profileFile = path.join(dir, 'model-profiles.json');
   const prevProfile = process.env.MONO_MODEL_PROFILES_FILE;
-  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args],
-    { cwd: own, env: { ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile }, encoding: 'utf8' });
+  const run = (...args) => showWithEnv({ ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile }, ...args);
   try {
     const base = { schemaVersion: 1, projectName: 'Fixture Mismatch', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
     const file = scratchFile(dir, base);
@@ -402,8 +396,7 @@ test('MONO-1339: Antigravity fused model effort shows low without effort field, 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-agy-effort-'));
   const profileFile = path.join(dir, 'model-profiles.json');
   const prevProfile = process.env.MONO_MODEL_PROFILES_FILE;
-  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args],
-    { cwd: own, env: { ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile }, encoding: 'utf8' });
+  const run = (...args) => showWithEnv({ ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile }, ...args);
   try {
     process.env.MONO_MODEL_PROFILES_FILE = profileFile;
     const base = { schemaVersion: 1, projectName: 'Fixture Agy Effort', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
@@ -446,7 +439,9 @@ test('MONO-1346: broken JSON names file without leaking secrets; unknown role na
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-1346-'));
   const profileFile = path.join(dir, 'model-profiles.json');
   const env = { ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile };
-  const run = (script, ...args) => spawnSync(process.execPath, [path.join(own, 'scripts', script), ...args], { cwd: own, env, encoding: 'utf8' });
+  const run = (script, ...args) => script === 'settings-show.mjs'
+    ? showWithEnv(env, ...args)
+    : spawnSync(process.execPath, [path.join(own, 'scripts', script), ...args], { cwd: own, env, encoding: 'utf8' });
   const configPath = path.join(dir, '.agents', 'mono.config.json');
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   try {
@@ -536,14 +531,14 @@ test('MONO-1346: broken JSON names file without leaking secrets; unknown role na
   }
 });
 
-test('MONO-1457 r1: settings-show webScout matches helperLaunch across product, profile, fallback, and --to cases', async t => {
+test('MONO-1457 r1: settings-show webScout matches helperLaunch across product, profile, and fallback cases', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-web-scout-show-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const terminal = new URL('./fixtures/terminal-ancestry.mjs', import.meta.url).href;
   const profileFile = path.join(dir, 'model-profiles.json');
   const env = { ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile };
   const base = { schemaVersion: 1, projectName: 'Fixture Web', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
-  const runShow = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, env, encoding: 'utf8' });
+  const runShow = (...args) => showWithEnv(env, ...args);
   const checkWeb = (file, host) => {
     const res = spawnSync(process.execPath, [
       '--import', terminal, '--input-type=module', '-e',
@@ -589,35 +584,6 @@ test('MONO-1457 r1: settings-show webScout matches helperLaunch across product, 
       if (label === 'explicit opus') assert.match(webLine, /равна стандарту/, webLine);
     });
   }
-
-  await t.test('--to older pack without scout.web shows "как обычный разведчик" instead of sonnet/medium', () => {
-    fs.rmSync(profileFile, { force: true });
-    const older = path.join(dir, 'older-no-web');
-    for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(older, name), { recursive: true });
-    fs.writeFileSync(path.join(older, 'VERSION'), '0.99.0\n');
-    const olderDefaultsFile = path.join(older, 'scripts/settings-defaults.json');
-    const olderDefaults = JSON.parse(fs.readFileSync(olderDefaultsFile, 'utf8'));
-    delete olderDefaults.models.roles.scout.web;
-    fs.writeFileSync(olderDefaultsFile, JSON.stringify(olderDefaults));
-
-    for (const [caseName, cfg] of [
-      ['default', base],
-      ['codex fallback', { ...base, models: { roles: { scout: { engine: 'codex', model: 'gpt-latest', effort: 'low' } } } }],
-    ]) {
-      const cfgFile = scratchFile(path.join(dir, `to-old-${caseName.replace(/\s+/g, '-')}`), cfg);
-      const cmpJson = JSON.parse(runShow('--config', cfgFile, '--to', older, '--json').stdout);
-      const cmpText = runShow('--config', cfgFile, '--to', older).stdout;
-      const cmpLine = cmpText.split('\n').find(line => line.startsWith('Веб-разведчик (карантин Claude): '));
-      assert.equal(cmpJson.webScout.family.change, undefined, caseName);
-      assert.equal(cmpJson.webScout.provider.change, undefined, caseName);
-      assert.equal(cmpJson.webScout.model.change, undefined, caseName);
-      assert.equal(cmpJson.webScout.effort.change, undefined, caseName);
-      assert.deepEqual(cmpJson.webScout.change, { to: 'как обычный разведчик' }, caseName);
-      assert.ok(cmpLine && cmpLine.includes('как обычный разведчик'), cmpLine);
-      assert.doesNotMatch(cmpLine, /сменится с .* на sonnet|сменится с .* на medium|семья сменится|провайдер сменится/i, cmpLine);
-      if (caseName === 'codex fallback') assert.match(cmpLine, /в карантине не используется/, cmpLine);
-    }
-  });
 });
 
 test('MONO-1478: broken worker-default stays out of review lines, while review errors remain visible', () => {
@@ -626,7 +592,7 @@ test('MONO-1478: broken worker-default stays out of review lines, while review e
   const profileFile = path.join(dir, 'model-profiles.json');
   fs.mkdirSync(home, { recursive: true });
   const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile };
-  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, env, encoding: 'utf8' });
+  const run = (...args) => showWithEnv(env, ...args);
   const base = { schemaVersion: 1, projectName: 'Fixture 1478', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
   try {
     // 1. Product config: invalid short Claude model only on worker-default in Antigravity.
@@ -702,7 +668,7 @@ test('MONO-1478: settings-show matches launch for own-family models, warns on fo
     GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
   };
   const git = (...args) => spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }).stdout.trim();
-  const run = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, env, encoding: 'utf8' });
+  const run = (...args) => showWithEnv(env, ...args);
   const base = { schemaVersion: 1, projectName: 'Fixture 1478 Parity', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
   const transports = { claude: 'claude-cli', codex: 'codex-cli', antigravity: 'agy-cli' };
   const hostName = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
@@ -836,7 +802,9 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
     GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
   };
   const git = (...args) => spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }).stdout.trim();
-  const runScript = (script, ...args) => spawnSync(process.execPath, [path.join(own, 'scripts', script), ...args], { cwd: own, env, encoding: 'utf8' });
+  const runScript = (script, ...args) => script === 'settings-show.mjs'
+    ? showWithEnv(env, ...args)
+    : spawnSync(process.execPath, [path.join(own, 'scripts', script), ...args], { cwd: own, env, encoding: 'utf8' });
   const base = { schemaVersion: 1, projectName: 'Fixture 1478 R1', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
   const file = path.join(repo, '.agents', 'mono.config.json');
   const commitCfg = cfg => {

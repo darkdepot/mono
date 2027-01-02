@@ -163,10 +163,9 @@ priv fn collect_env_secrets() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     unique
 }
 
-priv fn redact_env_secrets(text: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    if text.is_empty() { return "" }
+priv fn collect_env_secret_forms() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let secrets = collect_env_secrets()
-    if secrets.is_empty() { return text.clone() }
+    if secrets.is_empty() { return [] }
     let seen = Set.new<str>()
     let forms: Vec<str> = []
     for secret in secrets {
@@ -191,40 +190,64 @@ priv fn redact_env_secrets(text: str) -> str needs { std.sys.Fs, std.sys.Env } {
         else if a.len() < b.len() { std.Ordering.Greater }
         else { std.Ordering.Equal }
     })
+    forms
+}
+
+pub struct Redactor {
+    env_forms: Vec<str>,
+    plain_res: Vec<regex.Matcher>,
+    group1_res: Vec<(regex.Matcher, str)>,
+    cookie_re: Option<regex.Matcher>,
+    cookie_val_re: Option<regex.Matcher>,
+}
+
+pub fn Redactor.new() -> Redactor needs { std.sys.Fs, std.sys.Env } {
+    let plain_res: Vec<regex.Matcher> = []
+    for i in 0u64..9u64 {
+        if (try regex.Matcher.compile(REDACT_PLAIN_PATTERNS[i], regex.CompileOptions {})) is .Ok(re) {
+            plain_res.push(move re)
+        }
+    }
+    let group1_res: Vec<(regex.Matcher, str)> = []
+    for i in 0u64..3u64 {
+        let (pat, suffix) = REDACT_GROUP1_PATTERNS[i]
+        if (try regex.Matcher.compile(pat, regex.CompileOptions {})) is .Ok(re) {
+            group1_res.push((move re, suffix.clone()))
+        }
+    }
+    let cookie_re = (try regex.Matcher.compile("(?i)\\b((?:set-)?cookie\\s*[:=]\\s*)([^\\r\\n)]*)", regex.CompileOptions {})).ok()
+    let cookie_val_re = (try regex.Matcher.compile("=\\s*(\"[^\"]*\"|[^;\\s)]*)", regex.CompileOptions {})).ok()
+    Redactor { env_forms: collect_env_secret_forms(), plain_res, group1_res, cookie_re, cookie_val_re }
+}
+
+pub fn Redactor.redact(r: Redactor, text: str) -> str {
+    if text.is_empty() { return "" }
     let out = text.clone()
-    for form in forms {
+    for i in 0u64..r.env_forms.len() {
+        let form = r.env_forms[i]
         if out.contains(form) { out = out.replace(form, "[REDACTED]") }
+    }
+    if out.is_empty() { return "" }
+    for i in 0u64..r.plain_res.len() {
+        out = re_replace_all(r.plain_res[i], out, "[REDACTED]")
+    }
+    for i in 0u64..r.group1_res.len() {
+        let suffix = r.group1_res[i].1
+        out = re_replace_with(r.group1_res[i].0, out, |caps, src| "${caps.text(src, 1u64) ?? ""}$suffix")
+    }
+    if r.cookie_re is .Some(cre) {
+        if r.cookie_val_re is .Some(vre) {
+            return re_replace_with(cre, out, |caps, src| {
+                let prefix = caps.text(src, 1u64) ?? ""
+                let rest = caps.text(src, 2u64) ?? ""
+                "$prefix${re_replace_all(vre, rest, "=[REDACTED]")}"
+            })
+        }
     }
     out
 }
 
-priv fn redact_cookies(text: str) -> str {
-    let cookie_re = regex.Matcher.compile("(?i)\\b((?:set-)?cookie\\s*[:=]\\s*)([^\\r\\n)]*)", regex.CompileOptions {}) catch {
-        regex.Refused { .. } => return text.clone(),
-    }
-    let val_re = regex.Matcher.compile("=\\s*(\"[^\"]*\"|[^;\\s)]*)", regex.CompileOptions {}) catch {
-        regex.Refused { .. } => return text.clone(),
-    }
-    re_replace_with(cookie_re, text, |caps, src| {
-        let prefix = caps.text(src, 1u64) ?? ""
-        let rest = caps.text(src, 2u64) ?? ""
-        "$prefix${re_replace_all(val_re, rest, "=[REDACTED]")}"
-    })
-}
-
 pub fn redact_error(text: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let out = redact_env_secrets(text)
-    if out.is_empty() { return out }
-    for i in 0u64..9u64 {
-        if (try regex.Matcher.compile(REDACT_PLAIN_PATTERNS[i], regex.CompileOptions {})) is .Ok(re) {
-            out = re_replace_all(re, out, "[REDACTED]")
-        }
-    }
-    for i in 0u64..3u64 {
-        let (pat, suffix) = REDACT_GROUP1_PATTERNS[i]
-        if (try regex.Matcher.compile(pat, regex.CompileOptions {})) is .Ok(re) {
-            out = re_replace_with(re, out, |caps, src| "${caps.text(src, 1u64) ?? ""}$suffix")
-        }
-    }
-    redact_cookies(out)
+    if text.is_empty() { return "" }
+    Redactor.new().redact(text)
 }

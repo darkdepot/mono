@@ -174,7 +174,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 Чего нет в файле, то берётся из умолчаний пака. Посмотреть итоговые настройки и их источники можно командой:
 
 ```bash
-node scripts/settings-show.mjs --repo /path/to/product
+bin/mono settings show --repo /path/to/product
 ```
 
 Все поля со значениями по умолчанию и примерами описаны в [справочнике настроек](HANDBOOK.md#project-config).

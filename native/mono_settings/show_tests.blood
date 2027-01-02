@@ -1,0 +1,114 @@
+namespace mono_settings
+
+test "settings_view and render_text cover defaults, old shape, unknown sections, duplicate warning, and values" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let tmp = std.r#test.TempDir.with_prefix("mono-settings-show-unit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents_dir = tmp.join(".agents")?
+        assert agents_dir.starts_with("${tmp.path()}/")
+        std.sys.Fs.make_dir_all(agents_dir)?
+
+        let main_file = tmp.join(".agents/mono.config.json")?
+        let old_file = tmp.join(".agents/mono-workflow.config.json")?
+        let choices_file = tmp.join(".agents/mono.choices.json")?
+        std.sys.write_text(main_file, "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"workflows\":{\"ship\":\"fixture ship\"},\"QA\":{\"x\":1},\"foo\":1,\"qa\":{\"beforeMerge\":false},\"design\":{\"tool\":\"paper\",\"parts\":{\"web\":{\"path\":\"./web\",\"tool\":\"wonder\",\"main\":\"https://example.test/main\"}}},\"projectLabels\":{\"group\":{\"name\":\"Area\"},\"labels\":[{\"name\":\"Core\",\"description\":\"Core\"}]}}")?
+        std.sys.write_text(old_file, "{\"projectName\":\"Ignored\"}")?
+        std.sys.write_text(choices_file, "{\"dsign\":{},\"linearEstimates\":{\"scale\":\"linear\"}}")?
+
+        let view = settings_view(ShowOptions { file: .Some(main_file.clone()), pack_root })?
+        assert !view.has_errors
+        assert mono_kit.json_str(view.json, "shape") == .Some("old")
+        assert obj_get(view.json, "comparison") == .Some(std.json.Value.Null)
+        assert obj_get(view.json, "warnings").map(|move w| w.len()).unwrap_or(0u64) == 1u64
+
+        let text = render_text(view.json)
+        assert text.contains("Предупреждение: в продукте лежат оба файла настроек")
+        assert text.contains("Файл старого вида: работает, устаревшие поля перечислены ниже.")
+        assert text.contains("Тестировщик перед вливанием: выключен, закреплено продуктом")
+        assert text.contains("Инструмент макетов: paper, закреплено продуктом")
+        assert text.contains("Дизайн, web, рабочий файл: https://example.test/main, закреплено продуктом")
+        assert text.contains("Шкала оценок Linear: linear, закреплено продуктом")
+        assert text.contains("Лейблы проектов: Core, закреплено продуктом")
+        assert text.contains("workflows.ship: устарело, предупреждение при проверке")
+        assert text.contains("QA: в файле настроек, пак его не читает; может быть, qa?")
+        assert text.contains("foo: в файле настроек, пак его не читает")
+        assert text.contains("dsign: в файле выборов, пак его не читает; может быть, design?")
+        assert text.contains("Веб-разведчик (карантин Claude):")
+    }
+}
+
+test "active_profile reads temp HOME/.mono/model-profiles.json read-only and applies overrides, fused effort, mismatch, and recovery" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let pack_root = "/pack"
+        std.sys.Fs.make_dir_all("/pack/scripts")?
+        std.sys.Fs.make_dir_all("/home/u/.mono")?
+        std.sys.Fs.make_dir_all("/repo/.agents")?
+        std.sys.Env.Test.set("HOME", "/home/u")
+
+        let defs = "{\"schemaVersion\":1,\"design\":{\"askOnce\":true},\"linearEstimates\":{\"scale\":\"tshirt\"},\"delivery\":{\"hostVerification\":false,\"releaseVerification\":false,\"ciVerification\":null},\"qa\":{\"beforeMerge\":true,\"seats\":1},\"reviewBots\":{\"ship\":[]},\"deprecatedFields\":{\"warn\":[],\"silent\":[],\"humanText\":[]},\"models\":{\"families\":{\"gpt\":\"codex\",\"claude\":\"claude\",\"antigravity\":\"antigravity\"},\"aliases\":{\"gpt-latest\":\"gpt\",\"claude-latest\":\"claude\",\"gemini-latest\":\"antigravity\"},\"hostFamilies\":{\"claude-code\":\"claude\",\"codex\":\"gpt\",\"antigravity\":\"antigravity\"},\"roles\":{\"orchestrator\":{\"defaultFamily\":\"claude\",\"claude\":{\"model\":\"session-selected\",\"effort\":null}},\"worker-default\":{\"defaultFamily\":\"gpt\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"worker-complex\":{\"defaultFamily\":\"gpt\",\"claude\":{\"model\":\"opus\",\"effort\":\"xhigh\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"xhigh\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"xhigh\"}},\"worker-claude\":{\"defaultFamily\":\"claude\",\"legacyFor\":\"worker-default\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"}},\"code-review\":{\"defaultFamily\":\"claude\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"code-review-checker\":{\"defaultFamily\":\"gpt\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"scout\":{\"defaultFamily\":\"claude\",\"hostFamily\":\"same\",\"claude\":{\"model\":\"sonnet\",\"effort\":\"medium\"},\"web\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"qa\":{\"defaultFamily\":\"claude\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"stage-idea\":{\"defaultFamily\":\"claude\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}}}}}"
+        std.sys.write_text("/pack/scripts/settings-defaults.json", defs)?
+        std.sys.write_text("/pack/VERSION", "1.2.3\n")?
+
+        let cfg = "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"models\":{\"roles\":{\"worker-default\":{\"engine\":\"codex\",\"model\":\"claude-latest\"},\"qa\":{\"effort\":\"low\"}}}}"
+        std.sys.write_text("/repo/.agents/mono.config.json", cfg)?
+
+        let prof_path = "/home/u/.mono/model-profiles.json"
+        let prof_json = "{\"active\":\"astra\",\"previous\":null,\"profiles\":{\"astra\":{\"roles\":{\"worker-default\":{\"engine\":\"codex\",\"model\":\"gpt-latest\"},\"stage-idea\":{\"engine\":\"antigravity\",\"model\":\"gemini-4-neon-low\"},\"qa\":{\"model\":\"claude-opus-4\"},\"scout\":{\"engine\":\"codex\",\"model\":\"gpt-latest\",\"effort\":\"low\"},\"bad-role\":{\"unknown\":1}}}}}"
+        std.sys.write_text(prof_path, prof_json)?
+
+        let active = active_profile(pack_root)?
+        assert active.name == .Some("astra")
+        assert active.problem.is_some()
+        assert (active.problem ?? "").contains("пропущены роли bad-role (неизвестное поле unknown)")
+        // Profile file must stay untouched
+        assert std.sys.Fs.read_text(prof_path)? == prof_json
+
+        let view = settings_view(ShowOptions {
+            file: .Some("/repo/.agents/mono.config.json"),
+            pack_root: pack_root.clone(),
+            profile: .Some(active),
+        })?
+        // Product had broken worker-default alias, so report.errors is non-empty,
+        // while profile fixed worker-default and code-review rows.
+        assert view.has_errors
+        assert path_str(view.json, "roles.worker-default.codex.error").is_none()
+        assert path_str(view.json, "roles.code-review.codex.model.resolved") == .Some("opus")
+        assert path_str(view.json, "roles.code-review.codex.model.source") == .Some("pack")
+        assert path_str(view.json, "roles.stage-idea.codex.effort.resolved") == .Some("low")
+        assert path_str(view.json, "roles.stage-idea.codex.effort.source") == .Some("profile")
+        assert path_str(view.json, "roles.qa.codex.effort.source") == .Some("product")
+        assert path_str(view.json, "roles.qa.codex.model.source") == .Some("profile")
+        assert path_str(view.json, "webScout.modelFallback.requestedModel") == .Some("gpt-latest")
+        assert path_str(view.json, "webScout.modelFallback.requestedEffort") == .Some("low")
+
+        let text = render_text(view.json)
+        assert text.contains("Личный профиль: «astra».")
+        assert text.contains("Этап Idea: семья Antigravity из личного профиля, модель gemini-4-neon-low из личного профиля, глубина low из личного профиля")
+        assert text.contains("Веб-разведчик (карантин Claude): opus, глубина high, следует за паком (выбранная gpt-latest в карантине не используется)")
+
+        // Broken profile JSON reports problem cleanly without crashing
+        std.sys.write_text(prof_path, "{broken")?
+        let broken = active_profile(pack_root)?
+        assert broken.name.is_none()
+        assert (broken.problem ?? "").contains("файл повреждён, это не JSON")
+    }
+}
+
+test "model_mismatch and secret redaction in text and JSON" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let dummy_prov = Provider { id: "google", endpoint: .None }
+        assert model_mismatch("worker-default", ModelRoute { engine: "antigravity", model: "opus", effort: .Some("high"), effort_by_risk: .None, provider: dummy_prov.clone(), credential_env: .None, overridden: true }) == .Some("worker-default (opus): модель другой семьи, выбран Antigravity")
+        assert model_mismatch("worker-default", ModelRoute { engine: "antigravity", model: "opus-x-low", effort: .Some("low"), effort_by_risk: .None, provider: dummy_prov.clone(), credential_env: .None, overridden: true }).is_none()
+        assert model_mismatch("worker-default", ModelRoute { engine: "codex", model: "opus-x-low", effort: .Some("high"), effort_by_risk: .None, provider: dummy_prov, credential_env: .None, overridden: true }) == .Some("worker-default (opus-x-low): модель другой семьи, выбран Codex")
+
+        let anth = std.text.join(["sk", "-ant-", "fixture0123456789abcdef0123456789"], "")
+        let gh = std.text.join(["ghp", "_", "fixture0123456789abcdef0123456789"], "")
+        let raw = std.json.Value.parse("{\"a\":\"$anth\",\"b\":\"Cookie: theme=dark\",\"c\":[\"$gh\"]}")?
+        let safe = redact_json_strings(raw)
+        let encoded = mono_kit.format_json_pretty(safe)
+        assert !encoded.contains(anth) && !encoded.contains(gh)
+        let reparsed = std.json.Value.parse(encoded)?
+        assert mono_kit.json_str(reparsed, "b") == .Some("Cookie: theme=[REDACTED]")
+    }
+}
