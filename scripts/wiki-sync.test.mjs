@@ -1,11 +1,80 @@
 import './test-fixtures/orphan-guard.mjs';
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { LOCK_FILE, markupErrors, parsePage } from "./docs-check.mjs";
+import { resolveNativeBin } from "./mono-parity.mjs";
+
+const LOCK_FILE = "docs/sources.lock.json";
+const nativeEnv = resolveNativeBin({ label: "wiki-sync" });
+
+function parsePage(text) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(text);
+  if (!match) return { meta: null, body: text };
+  const meta = {};
+  let list = null;
+  for (const raw of match[1].split(/\r?\n/)) {
+    const line = raw.replace(/\s+#.*$/, "");
+    if (!line.trim()) continue;
+    const item = /^\s+-\s+(.*)$/.exec(line);
+    if (item && list) { meta[list].push(item[1].trim()); continue; }
+    const pair = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/.exec(line);
+    if (!pair) continue;
+    const value = pair[2].trim().replace(/^(["'])(.*)\1$/, "$2");
+    if (value === "") { meta[pair[1]] = []; list = pair[1]; } else { meta[pair[1]] = value; list = null; }
+  }
+  return { meta, body: text.slice(match[0].length) };
+}
+
+function createDocsCheckScratch() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-wiki-sync-check-"));
+  const w = (rel, text) => {
+    const full = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, text);
+  };
+  const readmeSha = sha256("readme\n");
+  w("VERSION", "1.2.3\n");
+  w("README.md", "readme\n");
+  w("HANDBOOK.md", "# Handbook\n\n## Validation\n\nChecks.\n");
+  w("skills/idea/SKILL.md", "idea\n");
+  w("skills/research/SKILL.md", "research\n");
+  w("references/lifecycle.md", "lifecycle\n");
+  w("templates/prd.md", "prd\n");
+  w("docs/README.md", page({ section: "", order: 0, body: "В Mono <!-- count:skills -->2<!-- /count --> скилла." }));
+  w("docs/workflow.md", page({ order: 5, body: "## Подготовка\n\nТекст." }));
+  w("docs/reference/skills.md", page({ section: "Справка", order: 1, body: "[`idea`](../../skills/idea/SKILL.md) [`research`](../../skills/research/SKILL.md)" }));
+  w("docs/reference/references.md", page({ section: "Справка", order: 2, body: "[`lifecycle.md`](../../references/lifecycle.md)" }));
+  w("docs/reference/templates.md", page({ section: "Справка", order: 3, body: "[`prd.md`](../../templates/prd.md)" }));
+  const baseLock = {
+    "docs/README.md": { version: "1.2.3", sources: { "README.md": readmeSha } },
+    "docs/workflow.md": { version: "1.2.3", sources: { "README.md": readmeSha } },
+    "docs/reference/skills.md": { version: "1.2.3", sources: { "README.md": readmeSha } },
+    "docs/reference/references.md": { version: "1.2.3", sources: { "README.md": readmeSha } },
+    "docs/reference/templates.md": { version: "1.2.3", sources: { "README.md": readmeSha } },
+  };
+  const checkBatch = (bodiesByFile, { reuseLock = false } = {}) => {
+    const files = Object.keys(bodiesByFile);
+    const pagesLock = reuseLock ? null : { ...baseLock };
+    files.forEach((file, idx) => {
+      w(file, page({ order: 10 + idx, body: bodiesByFile[file] }));
+      if (pagesLock) pagesLock[file] = { version: "1.2.3", sources: { "README.md": readmeSha } };
+    });
+    if (pagesLock) w(LOCK_FILE, `${JSON.stringify({ pages: pagesLock }, null, 2)}\n`);
+    const res = spawnSync(nativeEnv.bin, ["docs-check", "--root", dir], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+    const byFile = new Map(files.map((f) => [f, []]));
+    for (const line of res.stderr.split("\n")) {
+      const m = /^(docs\/[^:]+):(\d+: .*)$/.exec(line);
+      if (m && byFile.has(m[1])) byFile.get(m[1]).push(line);
+    }
+    return byFile;
+  };
+  return { dir, checkBatch, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
 
 // The wiki sync program is one file an agent carries from this repository into
 // Framer, which runs the file text as a function body. The tests take the
@@ -281,23 +350,27 @@ test("the markup sample folder holds exactly the cases this test runs", () => {
   assert.deepEqual(names("forbidden"), Object.keys(FORBIDDEN_MARKUP).sort());
 });
 
-for (const [name, html] of Object.entries(ALLOWED_MARKUP)) {
-  test(`allowed markup is carried: ${name}`, async () => {
-    const body = sample("allowed", name);
-    assert.deepEqual(markupErrors("docs/sample.md", body), []);
-    assert.equal((await ok(body)).html, html);
-  });
-}
+test("allowed and forbidden markup samples agree with docs-check and the program", async (t) => {
+  const scratch = nativeEnv.bin ? createDocsCheckScratch() : null;
+  if (scratch) t.after(scratch.cleanup);
+  const sampleBodies = {};
+  for (const name of Object.keys(ALLOWED_MARKUP)) sampleBodies[`docs/allow-${name}.md`] = sample("allowed", name);
+  for (const name of Object.keys(FORBIDDEN_MARKUP)) sampleBodies[`docs/forbid-${name}.md`] = sample("forbidden", name);
+  const checked = scratch ? scratch.checkBatch(sampleBodies) : null;
 
-for (const [name, [line, message]] of Object.entries(FORBIDDEN_MARKUP)) {
-  test(`forbidden markup is an error that names the page: ${name}`, async () => {
+  for (const [name, html] of Object.entries(ALLOWED_MARKUP)) {
+    const body = sample("allowed", name);
+    if (checked) assert.deepEqual(checked.get(`docs/allow-${name}.md`), [], `allowed/${name}`);
+    assert.equal((await ok(body)).html, html, `allowed/${name}`);
+  }
+  for (const [name, [line, message]] of Object.entries(FORBIDDEN_MARKUP)) {
     const body = sample("forbidden", name);
-    assert.notDeepEqual(markupErrors("docs/sample.md", body), []);
+    if (checked) assert.notDeepEqual(checked.get(`docs/forbid-${name}.md`), [], `forbidden/${name}`);
     const error = await refused(body);
-    assert.ok(error.startsWith(`docs/sample.md:${line + BODY_OFFSET}: `), error);
-    assert.match(error, message);
-  });
-}
+    assert.ok(error.startsWith(`docs/sample.md:${line + BODY_OFFSET}: `), `${name}: ${error}`);
+    assert.match(error, message, name);
+  }
+});
 
 // One body per rejection of the page check outside the sample list. The
 // program must refuse whatever the page check refuses.
@@ -396,32 +469,53 @@ const REFUSED_LINE = {
   "backquote in a link address": 1,
 };
 
-for (const [name, body] of Object.entries(REFUSED_BY_BOTH)) {
-  test(`what the page check refuses the program refuses too: ${name}`, async () => {
-    const [line, checkLine = line] = [REFUSED_LINE[name]].flat();
-    const checked = markupErrors("docs/sample.md", body, BODY_OFFSET + 1);
-    assert.ok(checked.some((error) => error.startsWith(`docs/sample.md:${checkLine + BODY_OFFSET}: `)), `the page check said: ${JSON.stringify(checked)}`);
-    const error = await refused(body);
-    assert.ok(error.startsWith(`docs/sample.md:${line + BODY_OFFSET}: `), error);
-  });
-}
+test("what the page check refuses the program refuses too", async (t) => {
+  const entries = Object.entries(REFUSED_BY_BOTH);
+  const scratch = nativeEnv.bin ? createDocsCheckScratch() : null;
+  if (scratch) t.after(scratch.cleanup);
+  const batch = {};
+  entries.forEach(([, body], idx) => { batch[`docs/ref-${idx}.md`] = body; });
+  const checkedMap = scratch ? scratch.checkBatch(batch) : null;
 
-test("the program never carries a page the page check refuses, over forty thousand random bodies", async () => {
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    const [name, body] = entries[idx];
+    const [line, checkLine = line] = [REFUSED_LINE[name]].flat();
+    if (checkedMap) {
+      const file = `docs/ref-${idx}.md`;
+      const checked = checkedMap.get(file);
+      assert.ok(checked.some((error) => error.startsWith(`${file}:${checkLine + BODY_OFFSET}: `)), `${name}: the page check said: ${JSON.stringify(checked)}`);
+    }
+    const error = await refused(body);
+    assert.ok(error.startsWith(`docs/sample.md:${line + BODY_OFFSET}: `), `${name}: ${error}`);
+  }
+});
+
+test("the program never carries a page the page check refuses, over forty thousand random bodies", async (t) => {
+  if (!nativeEnv.bin) { t.skip(nativeEnv.skipReason); return; }
   // Pieces of allowed and forbidden markup glued at random, the same bodies on
   // every run. A body the program carries must be clean for the page check.
   const pieces = ["Текст", "слово", "a", "б", "1", " ", " ", " ", "\n", "\n", "\n\n", "*", "**", "**ж**", "_", "__", "`", "`", "``", "`к`", "`a b`", "```", "```sh", "~~~", "~~", "#", "## ", "### ", "#### ", "- ", "* ", "+ ", "1. ", "2. ", "1) ", "> ", "|", "| ", " | ", " |", "| --- | --- |", "| а | б |\n| --- | --- |\n| в | г |", "---", "===", "***", "[", "]", "(", ")", "[^", "^", "][", "[x](workflow.md)", "[x](#a)", "[x](../README.md#a)", "[x](workflow.md#a)", "[x](https://e.com)", "[x](http://e.com)", "](https://x.io/a~~b)", "](https://x.io/a][b])", "](../README.md#", "](workflow.md)", "[т](", "![x](y.png)", "<br>", "<b>", "</b>", "<", ">", "<", ">", "<!-- count:skills -->2<!-- /count -->", "<!--", "-->", "&", "&amp;", "\\", "\\|", "\\*", "  ", "    ", "\t", "[x]: y", "[^1]", "[x][y]", "[ ] ", "a_b", "2 * 3", ":--", "--- | ---", "<https://e.com>", "https://e.com", "workflow.md", "/", "../", "#a", ".", "=", "+", "!", ":", "'", "\""];
   let seed = 20261213;
   const next = (below) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor((seed / 2147483648) * below); };
+  const scratch = createDocsCheckScratch();
+  t.after(scratch.cleanup);
   let carried = 0;
   let refusedByBoth = 0;
   for (let batch = 0; batch < 80; batch += 1) {
     const bodies = Array.from({ length: 500 }, () => Array.from({ length: 1 + next(9) }, () => pieces[next(pieces.length)]).join(""));
     const pages = { "docs/README.md": page({ section: "", order: 0 }), "docs/workflow.md": page({ order: 5 }) };
-    bodies.forEach((body, index) => { pages[`docs/s${index}.md`] = page({ body }); });
-    const results = await convert(pages);
+    const batchBodies = {};
     bodies.forEach((body, index) => {
-      const errors = markupErrors("docs/sample.md", body);
-      if (results[`docs/s${index}.md`].ok) {
+      const file = `docs/s${index}.md`;
+      pages[file] = page({ body });
+      batchBodies[file] = body;
+    });
+    const results = await convert(pages);
+    const checkedMap = scratch.checkBatch(batchBodies, { reuseLock: batch > 0 });
+    bodies.forEach((body, index) => {
+      const file = `docs/s${index}.md`;
+      const errors = checkedMap.get(file);
+      if (results[file].ok) {
         carried += 1;
         assert.deepEqual(errors, [], `the program carried what the page check refuses: ${JSON.stringify(body)}`);
       } else if (errors.length) refusedByBoth += 1;
@@ -430,7 +524,8 @@ test("the program never carries a page the page check refuses, over forty thousa
   assert.ok(carried > 1000 && refusedByBoth > 20000, JSON.stringify({ carried, refusedByBoth }));
 });
 
-test("the program never carries a page the page check refuses, over cuts and joins of every sample", async () => {
+test("the program never carries a page the page check refuses, over cuts and joins of every sample", async (t) => {
+  if (!nativeEnv.bin) { t.skip(nativeEnv.skipReason); return; }
   // Every forbidden sample put before and after every allowed one, and every
   // allowed pair glued with one line break: whatever the program carries the
   // page check must have let through.
@@ -441,12 +536,19 @@ test("the program never carries a page the page check refuses, over cuts and joi
     for (const bad of forbidden) bodies.push(`${good}\n\n${bad}`, `${bad}\n\n${good}`, `${good}\n${bad}`, `${bad}\n${good}`);
     for (const other of allowed) bodies.push(`${good}\n${other}`, `${good}\n\n${other}`, `${good} ${other}`);
   }
+  const carriedBodies = {};
   let carried = 0;
   for (const body of bodies) {
     const result = await one(body);
     if (!result.ok) continue;
+    carriedBodies[`docs/cj-${carried}.md`] = body;
     carried += 1;
-    assert.deepEqual(markupErrors("docs/sample.md", body), [], `the program carried what the page check refuses: ${JSON.stringify(body)}`);
+  }
+  const scratch = createDocsCheckScratch();
+  t.after(scratch.cleanup);
+  const checkedMap = scratch.checkBatch(carriedBodies);
+  for (const [file, body] of Object.entries(carriedBodies)) {
+    assert.deepEqual(checkedMap.get(file), [], `the program carried what the page check refuses: ${JSON.stringify(body)}`);
   }
   assert.ok(carried > allowed.length, `only ${carried} of ${bodies.length} bodies were carried`);
 });

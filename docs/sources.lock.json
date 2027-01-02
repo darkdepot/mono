@@ -8,14 +8,14 @@
       }
     },
     "docs/internals/checks.md": {
-      "version": "0.112.0",
+      "version": "0.115.0",
       "sources": {
         ".github/workflows/codeql.yml": "3613f0f29bbca2cb86328f6ecbd3115cf3cf9cdc23e619a2e13aa655565e6ab7",
-        ".github/workflows/release.yml": "16e5c9932356713eeb37f239563f5262de00ec618d03df6851c458b4d16e9b68",
-        ".github/workflows/validate.yml": "8dc4a8419060df806c9926967533cac400c5be67c9ba22b679a224bd11ec522a",
-        "scripts/validate-workflow.mjs": "8a25b2960170143d7701a7dfc989d9da9b2278d67acbb022bd98d5a8500fcee2",
-        "scripts/verify.mjs": "f3a0e36e31485b3ebcf69315ff619f8b9e6232d1a861787c2f7b86a9615ba5f3",
-        "skills/review/SKILL.md": "9eaa1c1e7fe590be40b4610fcd3bf815ab01fa0d7fa355e6868c1f9d1a280b32"
+        ".github/workflows/release.yml": "323ddaaf8899d4ad34db8db9a0352531cb32d6e3be46c90d2aa69a877aa6b263",
+        ".github/workflows/validate.yml": "8d93b8e9542b7f56cf52416537b249b99701cdfa96aea6aaafd90e841e03b0db",
+        "native/mono_cli/validate_workflow.blood": "75bb26d63d0b8bdda549f826707591bb8cb905b71e7a5fe227d84507289ec00e",
+        "scripts/verify.mjs": "1d8aea87a7db6d91660e92dc6a51eca96db8be6cedec7d76e48e175687cfb176",
+        "skills/review/SKILL.md": "a8500bb339baffbef97a919543be712205151eda026cdf20709d6cf5b06a404a"
       }
     },
     "docs/internals/roles.md": {

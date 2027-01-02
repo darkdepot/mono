@@ -6,7 +6,7 @@ pub struct ReadBudgetEntry { pub path: str, pub bytes: u64, pub read_by: Vec<str
 @derive(std.Eq, std.Show)
 pub struct ReadBudgetResult { pub files: Vec<ReadBudgetEntry>, pub bytes: u64, pub warnings: Vec<str> }
 
-priv struct RootScope { root: str, prefix: str }
+pub struct RootScope { pub root: str, pub prefix: str }
 
 @derive(cli.Command)
 priv struct ReadBudgetArgs {
@@ -150,7 +150,7 @@ priv fn is_root_relative_ref(r: str) -> bool {
     false
 }
 
-priv fn normalize_reference(scope: RootScope, raw_ref: str, from: str, mono_re: regex.Matcher, mut warnings: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+pub fn resolve_reading_path(scope: RootScope, raw_ref: str, from: str, mono_re: regex.Matcher, mut warnings: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
     if raw_ref == "ledger.md" { return .None }
     let reference = if regex.is_match(mono_re, raw_ref) { "skills/$raw_ref" } else { raw_ref.clone() }
     if reference.starts_with(KORE_PREFIX) || reference.starts_with(PACK_ROOT_PREFIX) || (skill_prefix_of(from).is_some() && (reference.starts_with("references/") || reference.starts_with("templates/"))) {
@@ -225,7 +225,7 @@ pub fn measure_read_budget(root_in: str, skills: Vec<str>, include_conditional: 
         entry_index.insert(name.clone(), entry_list.len())
         entry_list.push(ReadBudgetEntry { path: name.clone(), bytes: byte_len, read_by: [from] })
         for r in reading_paths_with(text, include_conditional, matchers)? {
-            if normalize_reference(scope, r, name, matchers.mono_skill, mut warnings)? is .Some(next) {
+            if resolve_reading_path(scope, r, name, matchers.mono_skill, mut warnings)? is .Some(next) {
                 queue_name.push(move next); queue_from.push(name.clone())
             }
         }

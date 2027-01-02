@@ -118,7 +118,7 @@ Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on 
 - **PR & merge:** `scripts/pr-checks.mjs`, `scripts/ship-pr.mjs`, `scripts/deploy.mjs`, `scripts/orchestrator/landing-guard.mjs`
 - **Releases & install:** `scripts/pack-install.mjs`, `scripts/pack-update.mjs`, `scripts/pack-release.mjs`, `scripts/pack-releases.mjs`, `scripts/host-verification.mjs`, `bin/mono changelog`
 - **Settings & routing:** `bin/mono project-config`, `bin/mono settings role`, `scripts/settings-show.mjs`, `scripts/model-profiles.mjs`, `scripts/agent-launch.mjs`, `scripts/verify-pack-state.mjs`
-- **Checks & diagnostics:** `scripts/validate-workflow.mjs`, `scripts/validate-plugin.mjs`, `scripts/read-budget.mjs`, `scripts/docs-check.mjs`, `scripts/verify.mjs` (native equivalents via `bin/mono`)
+- **Checks & diagnostics:** `bin/mono validate-workflow`, `bin/mono validate-plugin`, `bin/mono read-budget`, `bin/mono docs-check`, `scripts/verify.mjs`
 
 ## Validation
 
@@ -126,21 +126,21 @@ Run focused checks locally while editing; GitHub Actions ([validate.yml](.github
 
 ```bash
 # Fast structural check (manifests, live file links, .agents/mono.config.json, skill frontmatter)
-node scripts/validate-workflow.mjs
-node scripts/validate-plugin.mjs
+bin/mono validate-workflow
+bin/mono validate-plugin
 
 # Diagnostic skill read-size report
-node scripts/read-budget.mjs
+bin/mono read-budget
 
 # Focused unit tests
 node --test scripts/validate-workflow.test.mjs scripts/project-config.test.mjs
 
 # Native Blood CLI checks (when touching native/ or bin/mono)
 (cd native && blood check && blood test && blood lint)
-node --test scripts/mono-checks-parity.test.mjs scripts/mono-docs-check-parity.test.mjs
+node --test scripts/mono-settings-parity.test.mjs
 
 # Wiki check (run when updating docs/ or syncing the wiki)
-node scripts/docs-check.mjs
+bin/mono docs-check
 
 # Full local verification (serial with MONO_VERIFY_JOBS=1; supports --report / --rerun-failed)
 node scripts/verify.mjs

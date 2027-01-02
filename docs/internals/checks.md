@@ -6,7 +6,7 @@ summary: У Mono есть проверки для работы над проду
 sources:
   - skills/review/SKILL.md
   - scripts/verify.mjs
-  - scripts/validate-workflow.mjs
+  - native/mono_cli/validate_workflow.blood
   - .github/workflows/validate.yml
   - .github/workflows/release.yml
   - .github/workflows/codeql.yml
@@ -33,7 +33,7 @@ node scripts/verify.mjs
 
 Команда проверяет синтаксис скриптов, документы и изменения в файлах. Она запускает тесты и выводит результат каждого шага. Если хотя бы один шаг завершился ошибкой, общая проверка тоже не пройдена.
 
-В составе этой проверки [`validate-workflow.mjs`](../../scripts/validate-workflow.mjs) проверяет структуру репозитория: манифесты плагина, живые ссылки между файлами, схему `.agents/mono.config.json` и заголовки скиллов. Проверку страниц вики `node scripts/docs-check.mjs` запускают при правке `docs/` и синхронизации вики.
+В составе этой проверки `bin/mono validate-workflow` ([`validate_workflow.blood`](../../native/mono_cli/validate_workflow.blood)) проверяет структуру репозитория: манифесты плагина, живые ссылки между файлами, схему `.agents/mono.config.json` и заголовки скиллов. Проверку страниц вики `bin/mono docs-check` запускают при правке `docs/` и синхронизации вики.
 
 ## Запуски в GitHub
 

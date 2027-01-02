@@ -9,7 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, readJson } from './runtime.mjs';
 import { bindingFilePath, bindingKey, resolveOrBindPackRoot } from './pack-releases.mjs';
-import { checkPlugin } from './validate-plugin.mjs';
+import { resolveNativeBin } from './mono-parity.mjs';
 import { releaseNotes } from './release-notes.mjs';
 import { publishPackRelease } from './pack-release.mjs';
 import {
@@ -72,7 +72,13 @@ function makeIsolatedCodexHome(t, prefix = 'mono-codex-entry-') {
   return { tmp, home, codexHome, r11, r12, legacyCache11, configToml, makeReleaseDir, switchPointer };
 }
 
-test('MONO-1089 PR2: plugin manifest version is decoupled from bundle VERSION in checkPlugin, releaseNotes and pack-release', t => {
+test('MONO-1089 PR2: plugin manifest version is decoupled from bundle VERSION in validate-plugin, releaseNotes and pack-release', t => {
+  const nativeEnv = resolveNativeBin({ label: 'codex-entry' });
+  const checkPlugin = (dir) => {
+    if (!nativeEnv.bin) return null;
+    const res = spawnSync(nativeEnv.bin, ['validate-plugin', '--root', dir], { encoding: 'utf8' });
+    return res.status === 0 ? [] : res.stderr.trim().split('\n').filter(Boolean);
+  };
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-decouple-ver-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repo = path.join(tmp, 'repo');
@@ -96,7 +102,7 @@ test('MONO-1089 PR2: plugin manifest version is decoupled from bundle VERSION in
   for (const dir of ['.claude-plugin', '.codex-plugin']) {
     atomicJson(path.join(repo, dir, 'plugin.json'), { name: 'mono', version: '1.0.0', skills: './skills/' });
   }
-  assert.deepEqual(checkPlugin(repo), [], 'checkPlugin must accept plugin entrypoint version != bundle VERSION');
+  if (nativeEnv.bin) assert.deepEqual(checkPlugin(repo), [], 'validate-plugin must accept plugin entrypoint version != bundle VERSION');
 
   git('add', '.');
   git('commit', '-qm', 'v0.76.0');
@@ -110,7 +116,7 @@ test('MONO-1089 PR2: plugin manifest version is decoupled from bundle VERSION in
   assert.equal(pub.ok, true);
 
   atomicJson(path.join(repo, '.codex-plugin/plugin.json'), { name: 'mono', version: 'bad', skills: './skills/' });
-  assert.match(checkPlugin(repo).join('\n'), /version must be valid semver/);
+  if (nativeEnv.bin) assert.match(checkPlugin(repo).join('\n'), /version must be valid semver/);
 });
 
 test('MONO-1089 PR2: independent CODEX_HOME serves CLI, Desktop/ChatGPT and Linear side-by-side with self-contained resolver and same-CODEX_HOME deferral', t => {

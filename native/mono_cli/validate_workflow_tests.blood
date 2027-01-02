@@ -1,0 +1,125 @@
+namespace mono_cli
+
+priv fn wf_put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join_in(.Posix, root, rel)
+    if std.path.parent_view(full) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir.to_owned())?
+    }
+    std.sys.write_text(full, text)?
+}
+
+priv fn wf_seed_minimal(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    wf_put(root, "VERSION", "0.112.0\n")?
+    wf_put(root, ".claude-plugin/plugin.json", "{\"name\":\"mono\",\"version\":\"0.112.0\",\"skills\":\"./skills/\"}\n")?
+    wf_put(root, ".codex-plugin/plugin.json", "{\"name\":\"mono\",\"version\":\"0.112.0\",\"skills\":\"./skills/\"}\n")?
+    wf_put(root, "scripts/settings-defaults.json", "{\"models\":{\"families\":{\"gpt\":\"codex\",\"claude\":\"claude\",\"antigravity\":\"antigravity\"},\"aliases\":{\"gpt-latest\":\"gpt\",\"claude-latest\":\"claude\",\"gemini-latest\":\"antigravity\"},\"hostFamilies\":{\"claude-code\":\"claude\",\"codex\":\"gpt\",\"antigravity\":\"antigravity\"},\"roles\":{\"code-review\":{\"defaultFamily\":\"claude\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"}}}},\"deprecatedFields\":{\"warn\":[],\"silent\":[],\"humanText\":[]}}\n")?
+    wf_put(root, ".agents/mono.config.json", "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"}}\n")?
+    wf_put(root, "AGENTS.md", "# AGENTS\n\nSee [HANDBOOK](HANDBOOK.md).\n")?
+    wf_put(root, "HANDBOOK.md", "# Handbook\n\nSee [idea](skills/idea/SKILL.md) and [guide](references/guide.md).\n")?
+    wf_put(root, "README.md", "# Mono\n\nRead [Handbook](HANDBOOK.md) and [site](https://example.invalid).\n")?
+    wf_put(root, "references/guide.md", "# Guide\n\nSee [template](../templates/item.md).\n\n```markdown\n[ignored](references/does-not-exist.md)\n`<корень>/references/also-ignored.md`\n```\n")?
+    wf_put(root, "templates/item.md", "# Item\n\nPlaceholder `<path>` and [self](#item) stay allowed.\n")?
+    wf_put(root, "skills/idea/SKILL.md", "---\nname: idea\ndescription: >-\n  Minimal fixture skill description for structural checks.\n---\n\n# mono:idea\n\nПрочитай сразу: `references/local.md`.\nПрочитай, когда:\n- `<корень>/references/guide.md`: общая справка.\n")?
+    wf_put(root, "skills/idea/references/local.md", "# Local\n\nПрочитай, когда:\n- `sibling.md`: соседняя справка.\n- `<корень>/templates/item.md`: шаблон.\n")?
+    wf_put(root, "skills/idea/references/sibling.md", "# Sibling\n")?
+}
+
+test "validate-workflow passes clean repo, supports --fast/--full/--serial/--help, and rejects bad args without spawning processes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        let root = "/pack"
+        wf_seed_minimal(root)?
+        let res = validate_workflow(root)?
+        assert res.failures.is_empty()
+        assert res.skills == ["idea"]
+
+        assert dispatch(["validate-workflow", "--root", root.clone()]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Mono workflow validation passed (1 skills checked in 0.00s).")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["validate-workflow", "--root", root.clone(), "--fast"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Mono workflow fast validation passed (1 skills checked in 0.00s).")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["validate-workflow", "--root", root.clone(), "--full", "--serial"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Mono workflow validation passed (1 skills checked in 0.00s).")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["validate-workflow", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono validate-workflow")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["validate-workflow", "--root"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--root needs a directory")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["validate-workflow", "--bogus"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Unknown argument: --bogus")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["validate-workflow"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("repository root not found")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["validate-workflow", "--root", "/no-such-repo"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Repository root does not exist: /no-such-repo")
+    }
+}
+
+test "validate-workflow catches broken links, pack paths, reading paths, manifests, config, and frontmatter" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        let root = "/bad"
+        wf_seed_minimal(root)?
+        wf_put(root, "HANDBOOK.md", "# H\n\nSee [missing](references/missing.md) and [abs](/etc/hosts) and [esc](references/bad%ZZ.md).\n")?
+        wf_put(root, "templates/item.md", "# Item\n\n```markdown\nSee [guide](../references/broken.md \"Title\").\n```\n")?
+        wf_put(root, "references/guide.md", "# Guide\n\nUse `templates/missing.md` and `<корень>/references/deleted.md`.\n")?
+        wf_put(root, "skills/idea/SKILL.md", "---\nname: wrong\ndescription: \"\"\n---\nПрочитай, когда:\n- `./references/dead.md`: нет.\n")?
+        wf_put(root, ".codex-plugin/plugin.json", "{\"name\":\"other\",\"version\":\"bad\",\"skills\":\"./absent/\"}\n")?
+        wf_put(root, "plugin.json", "{}\n")?
+        wf_put(root, ".agents/mono.config.json", "{\"schemaVersion\":2,\"projectName\":\"Fixture\",\"linearTeam\":\"<set team name>\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"qaAuth\":\"shared-password\"}\n")?
+
+        let res = validate_workflow(root)?
+        let joined = std.text.join(res.failures, "\n")
+        assert joined.contains("HANDBOOK.md:3: broken link references/missing.md")
+        assert joined.contains("HANDBOOK.md:3: link /etc/hosts must be relative")
+        assert joined.contains("HANDBOOK.md:3: malformed % escape in link references/bad%ZZ.md")
+        assert joined.contains("templates/item.md:4: broken link ../references/broken.md")
+        assert joined.contains("references/guide.md:3: broken pack path templates/missing.md")
+        assert joined.contains("references/guide.md:3: broken pack path <корень>/references/deleted.md")
+        assert joined.contains("skills/idea/SKILL.md: frontmatter name must be idea")
+        assert joined.contains("skills/idea/SKILL.md: frontmatter missing description")
+        assert joined.contains("skills/idea/SKILL.md: missing reading input ./references/dead.md")
+        assert joined.contains(".codex-plugin/plugin.json: name must be mono")
+        assert joined.contains(".codex-plugin/plugin.json: version must be valid semver")
+        assert joined.contains(".codex-plugin/plugin.json: skills must resolve")
+        assert joined.contains("root plugin.json is forbidden")
+        assert joined.contains("schemaVersion must be 1")
+        assert joined.contains("qaAuth")
+        assert joined.contains("placeholder")
+
+        // Malformed four-dash frontmatter and missing config
+        wf_put(root, "skills/idea/SKILL.md", "---\nname: idea\ndescription: Valid.\n----\n# body\n")?
+        std.sys.Fs.remove("$root/.agents/mono.config.json")?
+        let res2 = validate_workflow(root)?
+        let joined2 = std.text.join(res2.failures, "\n")
+        assert joined2.contains("skills/idea/SKILL.md: missing YAML frontmatter")
+        assert joined2.contains("Missing project config: .agents/mono.config.json")
+    }
+}
+
+test "validate-workflow catches root escape and symlink escape on live filesystem TempDir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-validate-wf-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.join("repo")?
+        let outside = dir.join("outside.md")?
+        assert root.starts_with("${dir.path()}/")
+        assert outside.starts_with("${dir.path()}/")
+        wf_seed_minimal(root)?
+        std.sys.write_text(outside, "outside\n")?
+        assert validate_workflow(root)?.failures.is_empty()
+
+        wf_put(root, "references/guide.md", "# Guide\n\n[escape](../../outside.md)\n")?
+        let res = validate_workflow(root)?
+        assert std.text.join(res.failures, "\n").contains("references/guide.md:3: broken link ../../outside.md")
+    }
+}

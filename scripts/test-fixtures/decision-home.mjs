@@ -55,6 +55,14 @@ export function registerFixtureCatalog(productsRoot, { t, home = process.env.HOM
   return { ...res, unregister };
 }
 
+const origHome = process.env.HOME;
+if (origHome) {
+  if (!process.env.XDG_CACHE_HOME) process.env.XDG_CACHE_HOME = path.join(origHome, '.cache');
+  const bloodDir = path.join(origHome, '.blood', 'bin');
+  if (fs.existsSync(path.join(bloodDir, 'blood')) && !(process.env.PATH ?? '').split(path.delimiter).includes(bloodDir)) {
+    process.env.PATH = `${process.env.PATH ? process.env.PATH + path.delimiter : ''}${bloodDir}`;
+  }
+}
 process.env.HOME = path.join(root, 'home');
 fs.mkdirSync(process.env.HOME);
 delete process.env.MONO_WORKFLOW_STATE_ROOT; // the state of a test lives in its own home

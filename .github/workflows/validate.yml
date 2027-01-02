@@ -143,6 +143,7 @@ jobs:
           echo "Smoke --version (bin/mono): $launcher_ver"
           test "$launcher_ver" = "mono $expected_ver"
           "$RUNNER_TEMP/mono-bin/mono" validate-plugin
+          "$RUNNER_TEMP/mono-bin/mono" validate-workflow
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mono-linux-arm64
@@ -207,6 +208,7 @@ jobs:
           echo "Smoke --version: $actual_ver"
           test "$actual_ver" = "mono $expected_ver"
           "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64" validate-plugin
+          "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-arm64" validate-workflow
 
           start_x64=$(date +%s)
           (cd native && BLOOD_CPU=generic blood build --release --opt 3 --target x86_64-apple-darwin mono_cli.main -o "$RUNNER_TEMP/mono-macos/mono-${expected_ver}-macos-x64")
@@ -276,6 +278,7 @@ jobs:
           echo "Smoke --version: $actual_ver"
           test "$actual_ver" = "mono $expected_ver"
           "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64" validate-plugin
+          "$RUNNER_TEMP/mono-linux-x64/mono-${expected_ver}-linux-x64" validate-workflow
 
   part:
     name: verify ${{ matrix.machine }}/24
