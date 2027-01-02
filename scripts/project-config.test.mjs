@@ -6,38 +6,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
 import { readSettings } from './settings.mjs';
-import { findBlood, REPO_ROOT } from './mono-parity.mjs';
+import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 
-let tempBinDir = null;
-function resolveExactBin() {
-  if (process.env.MONO_BIN) {
-    const bin = path.resolve(process.env.MONO_BIN);
-    assert.ok(fs.existsSync(bin), `MONO_BIN does not exist: ${bin}`);
-    return { bin, launcher: null, skipReason: null };
-  }
-  const blood = findBlood();
-  if (!blood) {
-    const requireNative = Boolean(
-      (process.env.CI && process.env.CI !== '0' && process.env.CI !== 'false') ||
-      process.env.MONO_REQUIRE_NATIVE_PARITY === '1',
-    );
-    if (requireNative) {
-      throw new Error('live native parity cannot be skipped when MONO_REQUIRE_NATIVE_PARITY=1 or in CI: MONO_BIN is unset and blood compiler is unavailable');
-    }
-    return { bin: null, launcher: null, skipReason: 'MONO_BIN is unset and blood compiler is unavailable; live native parity skipped' };
-  }
-  tempBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pc-bin-'));
-  process.on('exit', () => { if (tempBinDir) fs.rmSync(tempBinDir, { recursive: true, force: true }); });
-  const built = path.join(tempBinDir, 'mono');
-  const res = spawnSync(blood, ['build', 'mono_cli.main', '-o', built], {
-    cwd: path.join(REPO_ROOT, 'native'),
-    encoding: 'utf8',
-  });
-  assert.equal(res.status, 0, `blood build mono_cli.main failed:\n${res.stdout}\n${res.stderr}`);
-  return { bin: built, launcher: path.join(REPO_ROOT, 'bin/mono'), skipReason: null };
-}
-
-const nativeEnv = resolveExactBin();
+const nativeEnv = resolveNativeBin({ label: 'project-config', direct: true });
 
 function runProjectConfig(args) {
   const isWrite = args.includes('--write');
@@ -867,4 +838,152 @@ test('MONO-1547: native mono project-config parity for --write, --print, --show 
   assert.equal(runProjectConfig(['--repo', badChoicesRepo, '--check']).status, 1);
   fs.writeFileSync(path.join(badChoicesRepo, '.agents/mono.choices.json'), '{"__proto__":{"x":1}}');
   assert.equal(runProjectConfig(['--repo', badChoicesRepo, '--check']).status, 1);
+
+  // 6. --write preserves symlinks, file mode (0600, 0664), and refuses read-only (0444) files like Node
+  const baseCfgText = '{"schemaVersion":1,"projectName":"P","linearTeam":"T","languages":{"linear":"Russian","repo":"English"}}\n';
+  for (const mode of [0o600, 0o664]) {
+    const nRepo = path.join(scratch, `mode-n-${mode.toString(8)}`);
+    const bRepo = path.join(scratch, `mode-b-${mode.toString(8)}`);
+    for (const r of [nRepo, bRepo]) {
+      fs.mkdirSync(path.join(r, '.agents'), { recursive: true });
+      const f = path.join(r, '.agents/mono.config.json');
+      fs.writeFileSync(f, baseCfgText);
+      fs.chmodSync(f, mode);
+    }
+    const nRes = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', nRepo, '--write'], { encoding: 'utf8' });
+    const bRes = runNat(['--repo', bRepo, '--write']);
+    assert.equal(bRes.status, nRes.status, bRes.stderr);
+    assert.equal(bRes.stdout.replaceAll(bRepo, nRepo), nRes.stdout);
+    assert.equal(fs.statSync(path.join(bRepo, '.agents/mono.config.json')).mode & 0o777, mode);
+    assert.deepEqual(
+      fs.readFileSync(path.join(bRepo, '.agents/mono.config.json')),
+      fs.readFileSync(path.join(nRepo, '.agents/mono.config.json')),
+    );
+  }
+
+  // Symlink target with 0600 mode stays a symlink and target keeps mode + content
+  const symN = path.join(scratch, 'sym-n');
+  const symB = path.join(scratch, 'sym-b');
+  for (const r of [symN, symB]) {
+    fs.mkdirSync(path.join(r, '.agents'), { recursive: true });
+    const target = path.join(r, 'real-config.json');
+    fs.writeFileSync(target, baseCfgText);
+    fs.chmodSync(target, 0o600);
+    fs.symlinkSync('../real-config.json', path.join(r, '.agents/mono.config.json'));
+  }
+  const symNRes = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', symN, '--write'], { encoding: 'utf8' });
+  const symBRes = runNat(['--repo', symB, '--write']);
+  assert.equal(symBRes.status, symNRes.status, symBRes.stderr);
+  assert.equal(symBRes.stdout.replaceAll(symB, symN), symNRes.stdout);
+  assert.equal(fs.lstatSync(path.join(symB, '.agents/mono.config.json')).isSymbolicLink(), true);
+  assert.equal(fs.statSync(path.join(symB, 'real-config.json')).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readFileSync(path.join(symB, 'real-config.json')), fs.readFileSync(path.join(symN, 'real-config.json')));
+
+  // Read-only (0444) file and symlink to 0444 target fail with exit 1 (skip when running as root)
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    for (const kind of ['regular', 'symlink']) {
+      const roN = path.join(scratch, `ro-n-${kind}`);
+      const roB = path.join(scratch, `ro-b-${kind}`);
+      for (const r of [roN, roB]) {
+        fs.mkdirSync(path.join(r, '.agents'), { recursive: true });
+        const real = kind === 'symlink' ? path.join(r, 'ro-target.json') : path.join(r, '.agents/mono.config.json');
+        fs.writeFileSync(real, baseCfgText);
+        fs.chmodSync(real, 0o444);
+        if (kind === 'symlink') fs.symlinkSync('../ro-target.json', path.join(r, '.agents/mono.config.json'));
+      }
+      t.after(() => {
+        for (const r of [roN, roB]) {
+          const p = kind === 'symlink' ? path.join(r, 'ro-target.json') : path.join(r, '.agents/mono.config.json');
+          if (fs.existsSync(p)) fs.chmodSync(p, 0o644);
+        }
+      });
+      const nRo = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', roN, '--write'], { encoding: 'utf8' });
+      const bRo = runNat(['--repo', roB, '--write']);
+      assert.equal(nRo.status, 1);
+      assert.equal(bRo.status, 1, `${kind} 0444 must exit 1`);
+      assert.equal(bRo.stdout, '');
+      assert.ok(bRo.stderr.trim().length > 0);
+      if (kind === 'symlink') assert.equal(fs.lstatSync(path.join(roB, '.agents/mono.config.json')).isSymbolicLink(), true);
+      const checkFile = kind === 'symlink' ? path.join(roB, 'ro-target.json') : path.join(roB, '.agents/mono.config.json');
+      assert.equal(fs.readFileSync(checkFile, 'utf8'), baseCfgText);
+    }
+  }
+
+  // 7. JS whitespace (NBSP, ideographic space, BOM) rejected in blank fields and trimmed for placeholders
+  const wsRepo = path.join(scratch, 'js-whitespace');
+  fs.mkdirSync(path.join(wsRepo, '.agents'), { recursive: true });
+  for (const cfg of [
+    { schemaVersion: 1, projectName: '\u00A0', linearTeam: '\u3000', languages: { linear: 'Russian', repo: '\uFEFF' }, artifactRoots: ['\u00A0'], workflows: { qa: '\u00A0' } },
+    { schemaVersion: 1, projectName: 'P', linearTeam: '\u00A0<set team name>\u00A0', languages: { linear: 'Russian', repo: 'English' } },
+    { schemaVersion: 1, projectName: 'P', linearTeam: 'T', languages: { linear: 'Russian', repo: 'English' }, landing: { serialPaths: ['\u00A0'] } },
+  ]) {
+    fs.writeFileSync(path.join(wsRepo, '.agents/mono.config.json'), JSON.stringify(cfg));
+    assert.equal(runProjectConfig(['--repo', wsRepo, '--check']).status, 1);
+  }
+
+  // 8. Lossy UTF-8 bytes in mono.config.json and mono.choices.json match Node for --check, --print, --write
+  const utf8Repo = path.join(scratch, 'lossy-utf8');
+  fs.mkdirSync(path.join(utf8Repo, '.agents'), { recursive: true });
+  const rawMain = Buffer.concat([
+    Buffer.from('{"schemaVersion":1,"projectName":"a'),
+    Buffer.from([0xff]),
+    Buffer.from('b","linearTeam":"T","languages":{"linear":"Russian","repo":"English"}}\n'),
+  ]);
+  const rawChoices = Buffer.concat([
+    Buffer.from('{"design":{"parts":{"web":{"path":"dir/'),
+    Buffer.from([0xfe]),
+    Buffer.from('"}}}}\n'),
+  ]);
+  fs.writeFileSync(path.join(utf8Repo, '.agents/mono.config.json'), rawMain);
+  fs.writeFileSync(path.join(utf8Repo, '.agents/mono.choices.json'), rawChoices);
+  assert.equal(runProjectConfig(['--repo', utf8Repo, '--check']).status, 0);
+  const nPrintU = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', utf8Repo, '--print'], { encoding: 'utf8' });
+  const bPrintU = runNat(['--repo', utf8Repo, '--print']);
+  assert.equal(bPrintU.status, nPrintU.status, bPrintU.stderr);
+  assert.equal(bPrintU.stdout, nPrintU.stdout);
+  assert.equal(runProjectConfig(['--repo', utf8Repo, '--write']).status, 0);
+
+  // 9. serialPaths checks all paths before reporting duplicates
+  const spRepo = path.join(scratch, 'serial-paths-order');
+  fs.mkdirSync(path.join(spRepo, '.agents'), { recursive: true });
+  fs.writeFileSync(path.join(spRepo, '.agents/mono.config.json'), JSON.stringify({
+    schemaVersion: 1, projectName: 'P', linearTeam: 'T', languages: { linear: 'Russian', repo: 'English' },
+    landing: { serialPaths: ['CHANGELOG.md', 'CHANGELOG.md', '../escape'] },
+  }));
+  const spRes = runProjectConfig(['--repo', spRepo, '--check']);
+  assert.equal(spRes.status, 1);
+  assert.match(spRes.stderr, /serialPaths entry must be a repository-relative path|has invalid path segments/);
+
+  // 10. Integer key ordering (0, 1, 2, 10, web, 01) matches JS JSON.stringify on --write and --print
+  const keyRepo = path.join(scratch, 'int-keys');
+  fs.mkdirSync(path.join(keyRepo, '.agents'), { recursive: true });
+  fs.writeFileSync(
+    path.join(keyRepo, '.agents/mono.config.json'),
+    '{"schemaVersion":1,"projectName":"P","linearTeam":"T","languages":{"linear":"Russian","repo":"English"},"extra":{"web":1,"2":2,"10":3,"1":4,"01":5,"0":6}}\n',
+  );
+  const nPrintK = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', keyRepo, '--print'], { encoding: 'utf8' });
+  const bPrintK = runNat(['--repo', keyRepo, '--print']);
+  assert.equal(bPrintK.status, 0, bPrintK.stderr);
+  assert.equal(bPrintK.stdout, nPrintK.stdout);
+  assert.equal(runProjectConfig(['--repo', keyRepo, '--write']).status, 0);
+
+  // 11. CLI parity for the 5 in-process test families (models schema, pairingAccepted, credential endpoints, qa role, greptile)
+  const extraRepo = path.join(scratch, 'five-extra');
+  fs.mkdirSync(path.join(extraRepo, '.agents'), { recursive: true });
+  const baseObj = JSON.parse(fs.readFileSync('.agents/mono.config.json', 'utf8'));
+  for (const [override, expectStatus] of [
+    [{ models: { roles: { unknown: reviewer() } } }, 1],
+    [{ models: { roles: { orchestrator: reviewer() } } }, 1],
+    [{ models: { roles: {}, apiKey: 'forbidden-field' } }, 1],
+    [{ models: { roles: { autoreview: { ...reviewer(), provider: { ...reviewer().provider, endpoint: 'https://models.example.invalid/v1/sk-placeholder' } } } } }, 1],
+    [{ models: { roles: { qa: { model: 'claude-example', effort: 'medium' } } } }, 0],
+    [{ models: { roles: { qa: { engine: 'pi' } } } }, 1],
+    [{ orchestration: { ...baseObj.orchestration, ship: { greptile: { mode: 'none' } } } }, 0],
+    [{ orchestration: { ...baseObj.orchestration, ship: { greptile: { mode: 'own', audience: 'external', securityReview: 'declined' } } } }, 0],
+    [{ orchestration: { ...baseObj.orchestration, ship: { greptile: { mode: 'none', audience: 'external' } } } }, 1],
+    [{ orchestration: { ...baseObj.orchestration, ship: { greptile: { mode: 'own' } } } }, 1],
+  ]) {
+    fs.writeFileSync(path.join(extraRepo, '.agents/mono.config.json'), JSON.stringify({ ...baseObj, ...override }));
+    assert.equal(runProjectConfig(['--repo', extraRepo, '--check']).status, expectStatus);
+  }
 });

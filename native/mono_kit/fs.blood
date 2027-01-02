@@ -58,6 +58,25 @@ pub fn realpath_existing(path: str) -> str needs { std.sys.Fs } fails { CmdError
     std.sys.Fs.resolve(path) catch { e => fail io_err(e) }
 }
 
+pub fn resolve_write_target(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    let cur = path.clone()
+    for _ in 0u64..16u64 {
+        let .Some(st) = lstat_opt(cur) else { return cur }
+        if st.kind != std.sys.FileKind.Symlink { return cur }
+        if stat_follow(cur).is_some() {
+            return std.sys.Fs.resolve(cur) catch { e => fail io_err(e) }
+        }
+        let raw_target = std.sys.Fs.read_link(cur) catch { e => fail io_err(e) }
+        if raw_target.starts_with("/") {
+            cur = std.path.normalize_in(.Posix, raw_target)
+        } else {
+            let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => "." }
+            cur = resolve_lexical(parent, raw_target)
+        }
+    }
+    fail err("$path: слишком длинная цепочка символических ссылок")
+}
+
 pub fn find_repo_root(explicit_root: Option<str>, start_dir: str = ".") -> Option<str> needs { std.sys.Fs } {
     if explicit_root is .Some(r) {
         return .Some(r.clone())
@@ -87,6 +106,10 @@ pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
         std.sys.IoError { kind, path: p } => fail io_err(std.sys.IoError { kind, path: p }),
         std.Malformed { .. } => fail err("invalid UTF-8: $path"),
     }
+}
+
+pub fn read_text_lossy(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    std.text.from_utf8_lossy(read_bytes(path)?)
 }
 
 pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { CmdError } {

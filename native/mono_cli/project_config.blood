@@ -46,11 +46,39 @@ priv fn parse_project_config_args(args: Vec<str>) -> Option<ProjectConfigArgs> n
     .Some(ProjectConfigArgs { repo: mono_kit.resolve_abs(repo)?, project_name, write, check, print })
 }
 
+priv fn js_array_index(key: str) -> Option<u32> {
+    if key.is_empty() || key.len() > 10u64 { return .None }
+    if key == "0" { return .Some(0u32) }
+    let b: [u8] = key
+    if b[0u64] < 49u8 || b[0u64] > 57u8 { return .None }
+    let n: u64 = 0u64
+    for i in 0u64..b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return .None }
+        n = n * 10u64 + (b[i] - 48u8).to_u64()
+    }
+    if n <= 4_294_967_294u64 { .Some(n.to_u32()) } else { .None }
+}
+
 priv fn dedup_json(val: std.json.Value) -> std.json.Value {
     match val {
         std.json.Value.Object { .. } => {
+            let indices: Vec<(u32, str, std.json.Value)> = []
+            let others: Vec<(str, std.json.Value)> = []
+            for (k, v) in mono_settings.obj_entries(val) {
+                let norm = dedup_json(v)
+                match js_array_index(k) {
+                    .Some(idx) => indices.push((idx, k.clone(), move norm)),
+                    .None => others.push((k.clone(), move norm)),
+                }
+            }
+            indices.sort_by(|a: (u32, str, std.json.Value), b: (u32, str, std.json.Value)| {
+                if a.0 < b.0 { std.Ordering.Less }
+                else if a.0 > b.0 { std.Ordering.Greater }
+                else { std.Ordering.Equal }
+            })
             let b = std.json.object()
-            for (k, v) in mono_settings.obj_entries(val) { b.push(k, dedup_json(v)) }
+            for i in 0u64..indices.len() { b.push(indices[i].1, indices[i].2) }
+            for i in 0u64..others.len() { b.push(others[i].0, others[i].1) }
             b.finish()
         },
         std.json.Value.List { items } => {
@@ -71,7 +99,7 @@ priv fn config_from_repo(repo: str, project_name: str) -> std.json.Value needs {
     if mono_kit.exists_follow(json_path) {
         let base = (try std.path.file_name_in(.Posix, json_path)).ok() ?? "mono.config.json"
         let rel = ".agents/$base"
-        let text = mono_kit.read_text(json_path) catch {
+        let text = mono_kit.read_text_lossy(json_path) catch {
             e => fail mono_kit.err("Project config is not valid JSON: $rel (${e.message})"),
         }
         let parsed = std.json.Value.parse(text) catch {
@@ -83,17 +111,45 @@ priv fn config_from_repo(repo: str, project_name: str) -> std.json.Value needs {
     mono_settings.default_config(project_name)
 }
 
-priv fn write_project_config(repo: str, config: std.json.Value) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+priv fn write_project_config(repo: str, config: std.json.Value) -> str needs { std.sys.Fs, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let cfg_path = mono_settings.config_file(repo)
-    let parent = std.path.parent_in(.Posix, cfg_path) catch { NotFound {} => repo.clone() }
-    std.sys.Fs.make_dir_all(parent) catch { e => fail mono_kit.io_err(e) }
-    let text = mono_kit.format_json_pretty(config)
-    std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(text)) catch { e => fail mono_kit.io_err(e) }
+    let target = mono_kit.resolve_write_target(cfg_path)?
+    let existing = mono_kit.stat_follow(target)
+    if existing is .Some(_) {
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(target), std.sys.OpenHow.ReadWrite) catch {
+            e => fail mono_kit.io_err(e),
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    let parent = std.path.parent_in(.Posix, target) catch { NotFound {} => repo.clone() }
+    if !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent) catch { e => fail mono_kit.io_err(e) }
+    }
+    let existing_mode: Option<u32> = match existing {
+        .Some(st) => if st.mode != 0u16 { .Some((st.mode & 511u16).to_u32()) } else { .None },
+        .None => .None,
+    }
+    let af = std.sys.AtomicFile.create(target, existing_mode ?? 438u32) catch { e => fail mono_kit.io_err(e) }
+    if existing_mode is .Some(m) {
+        if (try af.temp_path().to_str()) is .Ok(tmp_str) {
+            let ch = try mono_posix.PosixOps.chmod(tmp_str, m)
+            if ch is .Err(e) {
+                af.abort()
+                fail mono_kit.err("chmod $target: errno ${e.code}")
+            }
+        }
+    }
+    let wrote = try af.write_all(std.bytes.of_str(mono_kit.format_json_pretty(config)))
+    if wrote is .Err(e) {
+        af.abort()
+        fail mono_kit.io_err(e)
+    }
+    af.commit() catch { e => fail mono_kit.io_err(e) }
     let base = (try std.path.file_name_in(.Posix, cfg_path)).ok() ?? "mono.config.json"
     ".agents/$base"
 }
 
-pub fn cmd_project_config(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
+pub fn cmd_project_config(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let .Some(opts) = parse_project_config_args(args)? else { return }
     if !mono_kit.is_dir_follow(opts.repo) {
         fail mono_kit.err("Project repo does not exist: ${opts.repo}")

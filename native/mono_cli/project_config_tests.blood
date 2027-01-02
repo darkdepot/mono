@@ -76,3 +76,44 @@ test "cli project-config --check works end-to-end against real pack defaults in 
         }
     }
 }
+
+test "cli project-config --write orders integer keys like JS and preserves symlink target and mode" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let tmp = std.r#test.TempDir.with_prefix("mono-cli-pc-write-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        assert repo.starts_with("${tmp.path()}/")
+        std.sys.Fs.make_dir_all(std.path.join_in(.Posix, repo, ".agents"))?
+
+        let target = tmp.join("real.json")?
+        assert target.starts_with("${tmp.path()}/")
+        std.sys.write_text(target, "{\"schemaVersion\":1,\"projectName\":\"P\",\"linearTeam\":\"T\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"extra\":{\"web\":1,\"2\":2,\"1\":3}}")?
+        mono_posix.PosixOps.chmod(target, 384u32)?
+        let link = std.path.join_in(.Posix, repo, ".agents/mono.config.json")
+        std.sys.Fs.symlink(target, link)?
+
+        provide { std.sys.Stdio.Capture } {
+            assert dispatch(["project-config", "--repo", repo.clone(), "--write"]) == 0u8
+        }
+        let link_st = std.sys.Fs.lstat(link)?
+        assert link_st.kind == std.sys.FileKind.Symlink
+        let tgt_st = std.sys.Fs.lstat(target)?
+        assert (tgt_st.mode & 511u16) == 384u16
+        let written = mono_kit.read_text(target)?
+        let p1 = written.find("\"1\"")?
+        let p2 = written.find("\"2\"")?
+        let pw = written.find("\"web\"")?
+        assert p1 < p2 && p2 < pw
+
+        // Read-only (0444) target refuses write with exit 1 when not root
+        if mono_posix.PosixOps.euid() != 0u32 {
+            mono_posix.PosixOps.chmod(target, 292u32)?
+            defer { let _ = try mono_posix.PosixOps.chmod(target, 420u32) }
+            provide { std.sys.Stdio.Capture } {
+                assert dispatch(["project-config", "--repo", repo.clone(), "--write"]) == 1u8
+                assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            }
+            assert std.sys.Fs.lstat(link)?.kind == std.sys.FileKind.Symlink
+        }
+    }
+}

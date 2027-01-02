@@ -92,3 +92,41 @@ test "check_project_repo handles duplicate files, choices overlay, warnings, and
         assert rep.failures[1u64] == "Legacy Mono workflow project install file must be removed: .claude/skills/linear-legacy"
     }
 }
+
+test "JS whitespace, serialPaths error ordering, and lossy UTF-8 in config and choices" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+
+        // NBSP / ideographic space / BOM treated as blank and trimmed for placeholders
+        assert mono_kit.trim_js("\u{00A0}<set team name>\u{3000}") == "<set team name>"
+        assert mono_kit.trim_js("\u{00A0}\u{FEFF}") == ""
+
+        let blank_cfg = std.json.Value.parse("{\"schemaVersion\":1,\"projectName\":\"\u{00A0}\",\"linearTeam\":\"\u{00A0}<set team name>\u{00A0}\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"\u{3000}\"},\"workflows\":{\"qa\":\"\u{00A0}\"}}")?
+        let b_errs = validate_config(blank_cfg, pack_root)?
+        assert b_errs.len() == 4u64
+        assert b_errs[0u64] == "Project config missing projectName"
+        assert b_errs[1u64] == "Project config missing languages.repo"
+        assert b_errs[2u64] == "Project config workflows.qa must be a string or null"
+        assert b_errs[3u64] == "Project config contains unresolved <...> placeholder"
+
+        // serialPaths validates all paths before checking duplicates
+        let sp_cfg = std.json.Value.parse("{\"schemaVersion\":1,\"projectName\":\"P\",\"linearTeam\":\"T\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"landing\":{\"serialPaths\":[\"CHANGELOG.md\",\"CHANGELOG.md\",\"../escape\"]}}")?
+        let sp_errs = validate_config(sp_cfg, pack_root)?
+        assert sp_errs.len() == 1u64
+        assert sp_errs[0u64] == "landing: serialPaths entry has invalid path segments"
+
+        // Lossy UTF-8 bytes inside string literals parse cleanly like Node fs.readFileSync(..., 'utf8')
+        let tmp = std.r#test.TempDir.with_prefix("mono-lossy-utf8-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let agents_dir = tmp.join(".agents")?
+        assert agents_dir.starts_with("${tmp.path()}/")
+        std.sys.Fs.make_dir_all(agents_dir)?
+        let raw_main = std.bytes.Bytes.new()
+        raw_main.push_str("{\"schemaVersion\":1,\"projectName\":\"a")
+        raw_main.push_byte(255u8)
+        raw_main.push_str("b\",\"linearTeam\":\"T\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"}}")
+        std.sys.Fs.write_atomic(tmp.join(".agents/mono.config.json")?, raw_main.view_of())?
+        let rep = check_project_repo(tmp.path(), pack_root)?
+        assert rep.failures.is_empty()
+    }
+}

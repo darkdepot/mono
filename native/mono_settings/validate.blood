@@ -195,7 +195,7 @@ priv fn vec_from_slice(items: [str]) -> Vec<str> {
 
 priv fn has_placeholder_in(value: std.json.Value, path: str, ignored: Set<str>) -> bool {
     match value {
-        std.json.Value.Str { value: s } => str_in(s.trim(), GENERATOR_PLACEHOLDERS),
+        std.json.Value.Str { value: s } => str_in(mono_kit.trim_js(s), GENERATOR_PLACEHOLDERS),
         std.json.Value.List { items } => {
             for i in 0u64..items.len() {
                 if has_placeholder_in(items[i].clone(), "\u{0}", ignored) { return true }
@@ -214,8 +214,7 @@ priv fn has_placeholder_in(value: std.json.Value, path: str, ignored: Set<str>) 
     }
 }
 
-pub fn validate_config(config: std.json.Value, pack_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
-    let defaults = pack_defaults(pack_root)?
+priv fn validate_config_with_defaults(config: std.json.Value, pack_root: str, defaults: std.json.Value) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let failures: Vec<str> = []
     if !config.is_object() {
         failures.push("Project config must be a JSON object")
@@ -315,6 +314,11 @@ pub fn validate_config(config: std.json.Value, pack_root: str) -> Vec<str> needs
     failures
 }
 
+pub fn validate_config(config: std.json.Value, pack_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let defaults = pack_defaults(pack_root)?
+    validate_config_with_defaults(config, pack_root, defaults)
+}
+
 pub fn scan_vendored_skills(repo: str) -> Vec<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
     let vendored: Vec<str> = []
     for skills_root in [".agents/skills", ".claude/skills"] {
@@ -334,7 +338,7 @@ pub fn scan_vendored_skills(repo: str) -> Vec<str> needs { std.sys.Fs } fails { 
 }
 
 priv fn read_json_labeled(file: str, err_prefix: str, mut failures: Vec<str>) -> Option<std.json.Value> needs { std.sys.Fs } {
-    let text = mono_kit.read_text(file) catch {
+    let text = mono_kit.read_text_lossy(file) catch {
         e => { failures.push("$err_prefix (${e.message})"); return .None },
     }
     let parsed = std.json.Value.parse(text) catch {
@@ -388,7 +392,7 @@ pub fn check_project_repo(repo: str, pack_root: str) -> ProjectCheckReport needs
         }
         if checked_opt is .Some(checked) {
             if is_json_truthy(checked) {
-                for f in validate_config(checked, pack_root)? { failures.push(f.clone()) }
+                for f in validate_config_with_defaults(checked, pack_root, defaults) { failures.push(f.clone()) }
             }
             if checked.is_object() {
                 if tool_config_warning(checked) is .Some(tw) { warnings.push("Warning: $tw") }
