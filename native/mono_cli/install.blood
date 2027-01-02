@@ -38,7 +38,7 @@ pub struct PlaceContext {
 
 priv struct PlacePlan { targets: Vec<PlaceTarget>, unsupported_reason: Option<str> }
 
-priv fn collect_place_plans(ctx: PlaceContext) -> PlacePlan needs { std.sys.Fs, std.sys.Env } {
+priv fn collect_place_plans(ctx: PlaceContext) -> PlacePlan needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let targets: Vec<PlaceTarget> = []
     let claude_targets = claude_detect(ctx)
     for t in claude_targets { targets.push(t.clone()) }

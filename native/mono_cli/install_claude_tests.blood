@@ -773,3 +773,87 @@ test "review round 2: empty procStart child record is ignored and tag-only misma
         }
     }
 }
+
+test "QA macOS git shim: unbacked /usr/bin/git stops before changes, working git later in PATH succeeds with reordered PATH, Codex-only needs no git" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-claude-git-shim-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let alt_git_bin = dir.join("alt-git")?
+        let codex_bin = dir.join("codex-bin")?
+        let mirror = dir.join("mirror")?
+        let path_log = dir.join("claude-path.txt")?
+        assert_in_temp_inst(root, home)
+
+        std.sys.Fs.make_dir_all(fake_bin)?
+        std.sys.Fs.make_dir_all(alt_git_bin)?
+        std.sys.Fs.make_dir_all(codex_bin)?
+        link_sh_tools(fake_bin)?
+        link_host_tool(fake_bin, "ps")?
+        link_sh_tools(codex_bin)?
+        write_fake_git(alt_git_bin)?
+        write_fake_claude(fake_bin)?
+
+        let raw_claude = mono_kit.read_text("$fake_bin/claude")?
+        let body = if raw_claude.starts_with("#!/bin/sh\n") { raw_claude[10u64..raw_claude.len()].clone() } else { raw_claude }
+        let logged = "#!/bin/sh\nprintf '%s\\n' \"$$PATH\" > '$path_log'\n$body"
+        mono_kit.write_atomic_text("$fake_bin/claude", logged, 493u32, false)?
+        mono_posix.PosixOps.chmod("$fake_bin/claude", 493u32)?
+
+        let c1 = "1111111111111111111111111111111111111111"
+        build_fixture_release(mirror, "0.116.0", c1, "# v115\n")?
+
+        let prof = "$home/.claude"
+        seed_claude_profile(prof, "0.114.0")?
+        let before_settings = mono_kit.read_text("$prof/settings.json")?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+            std.sys.Env.Test.set("DEVELOPER_DIR", "/nonexistent")
+
+            // Case 1: unbacked /usr/bin/git shim on macOS (or no git on Linux) -> stops BEFORE any download or profile edit
+            let shim_only_path = if std.os.macos() { "$fake_bin:/usr/bin" } else { fake_bin.clone() }
+            std.sys.Env.Test.set("PATH", shim_only_path)
+            assert run_install([]) == 1u8
+            let j_stub = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_stub, "outcome") == .Some("stopped")
+            let r_stub = mono_kit.json_str(j_stub, "reason") ?? ""
+            assert r_stub.contains("рабочий git")
+            if std.os.macos() {
+                assert r_stub.contains("/usr/bin/git") && r_stub.contains("заглушка")
+            }
+            assert mono_kit.read_text("$prof/settings.json")? == before_settings
+            assert !mono_kit.exists_follow("$home/.mono")
+
+            // Case 2: unbacked /usr/bin/git shim ahead of working git later in PATH -> succeeds and reorders PATH for claude
+            let bypass_path = if std.os.macos() { "$fake_bin:/usr/bin:$alt_git_bin" } else { "$fake_bin:$alt_git_bin" }
+            std.sys.Env.Test.set("PATH", bypass_path)
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            let j_ok = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_ok, "outcome") == .Some("installed")
+            assert read_claude_profile_ver(prof)? == "0.116.0"
+            if std.os.macos() {
+                let seen_path = mono_kit.read_text(path_log)?.trim()
+                let alt_pos = (try seen_path.find(alt_git_bin)).ok() ?? 999999u64
+                let usr_pos = (try seen_path.find("/usr/bin")).ok() ?? 0u64
+                assert alt_pos < usr_pos
+            }
+
+            // Case 3: Codex-only (no Claude profile, no claude in PATH) with unbacked /usr/bin/git (or no git) -> succeeds without git
+            let codex_home = dir.join("codex-only-home")?
+            std.sys.Fs.make_dir_all("$codex_home/.codex")?
+            std.sys.Env.Test.set("HOME", codex_home)
+            std.sys.Env.Test.set("PATH", if std.os.macos() { "$codex_bin:/usr/bin" } else { codex_bin.clone() })
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            let j_cx = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_cx, "outcome") == .Some("installed")
+            assert mono_kit.is_file_follow("$codex_home/.codex/skills/mono-entry/SKILL.md")
+        }
+    }
+}
