@@ -1,0 +1,149 @@
+namespace mono_cli
+
+priv const SIM_SEATS_USAGE: str = "Usage:\n  mono sim-seats hold --config <product settings file> | --product <slug> [--product-name <name>] [--seats <n>]\n                     --kind screen-check|qa-pass|pinned|stand\n                     [--issue <KEY>] [--head <sha>] [--attempt <n>] [--collection <id>] [--scope task|project]\n                     [--expectations <digest>] [--label <text>] [--launch <id>] [--continuation <n>|auto]\n                     [--root <dir>] [--repo <dir>] [--session <pid>]\n  mono sim-seats mark --ticket <id> --stand starting --attempt <id>\n  mono sim-seats mark --ticket <id> --stand ready --udid <udid> [--run <id>]\n  mono sim-seats mark --ticket <id> --check started|ended --udid <udid> --evidence <record>\n  mono sim-seats stopped --ticket <id> --evidence <file>\n  mono sim-seats end --ticket <id>\n  mono sim-seats verdict --ticket <id> --outcome passed|failed|paused|stand-failure [--id <verdict id>]\n  mono sim-seats show --ticket <id>\n  mono sim-seats status [--product <slug>]"
+
+priv fn parse_flag_map(args: Vec<str>, start: u64) -> Map<str, str> fails { mono_kit.CmdError } {
+    let flag_re = mono_kit.compile_re("^--[a-z-]+$")?
+    let out = Map.new<str, str>()
+    let i = start
+    while i < args.len() {
+        let flag = args[i]
+        let has_val = (i + 1u64) < args.len()
+        let val = if has_val { args[i + 1u64] } else { "" }
+        if !regex.is_match(flag_re, flag) || !has_val || val.starts_with("--") {
+            fail mono_sim_seats.seat_err("bad argument $flag\n$SIM_SEATS_USAGE", mono_sim_seats.EXIT_USAGE)
+        }
+        out.insert(flag[2u64..flag.len()].clone(), val.clone())
+        i = i + 2u64
+    }
+    out
+}
+
+// A number flag; a value that is not a safe integer becomes -1, which every check refuses.
+priv fn int_flag(flags: Map<str, str>, name: str) -> Option<i64> {
+    let .Some(raw) = flags.lookup(name) else { return .None }
+    let value: i64 = (try std.num.parse_i64(raw.trim())).ok() ?? -1i64
+    .Some(if value > 9_007_199_254_740_991i64 { -1i64 } else { value })
+}
+
+priv fn exit_label(code: u8) -> str {
+    match code {
+        0u8 => "ok",
+        3u8 => "already-granted",
+        4u8 => "already-started",
+        5u8 => "abandoned",
+        6u8 => "closed",
+        7u8 => "awaiting-stop",
+        _ => "error",
+    }
+}
+
+priv fn format_result_line(command: str, res: mono_sim_seats.TransitionResult) -> str {
+    let head = if res.code == mono_sim_seats.EXIT_OK {
+        if command == "hold" { "granted" } else { command.clone() }
+    } else {
+        exit_label(res.code)
+    }
+    let parts: Vec<str> = [
+        head,
+        "ticket=${mono_sim_seats.j_str(res.ticket, "id")}",
+        "status=${mono_sim_seats.j_str(res.ticket, "status")}",
+        "product=${mono_sim_seats.j_str(res.ticket, "product")}",
+    ]
+    if mono_sim_seats.j_display(res.ticket, "issue") is .Some(iss) {
+        parts.push("issue=$iss")
+    }
+    if res.problem is .Some(prob) {
+        parts.push("reason=${std.json.encode(prob)}")
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn build_hold_input(flags: Map<str, str>) -> mono_sim_seats.HoldInput needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let input = mono_sim_seats.HoldInput {
+        product: flags.lookup("product") ?? "",
+        product_name: flags.lookup("product-name"),
+        seats: int_flag(flags, "seats") ?? 1i64,
+        kind: flags.lookup("kind") ?? "",
+        issue: flags.lookup("issue"),
+        head: flags.lookup("head"),
+        attempt: int_flag(flags, "attempt"),
+        collection: flags.lookup("collection"),
+        design: flags.lookup("design"),
+        scope: flags.lookup("scope"),
+        expectations: flags.lookup("expectations"),
+        trial: flags.lookup("trial"),
+        label: flags.lookup("label"),
+        launch: flags.lookup("launch"),
+        continuation: if flags.lookup("continuation") == .Some("auto") { mono_sim_seats.Continuation.Auto } else { mono_sim_seats.Continuation.Num(int_flag(flags, "continuation") ?? 0i64) },
+        root: flags.lookup("root"),
+        repo: flags.lookup("repo"),
+        session: int_flag(flags, "session"),
+    }
+    if flags.lookup("config") is .Some(config) {
+        let clash = flags.lookup("product").is_some() || flags.lookup("seats").is_some() || flags.lookup("product-name").is_some()
+        mono_sim_seats.need(!clash, "hold: --config replaces --product, --product-name and --seats")?
+        let info = mono_sim_seats.config_request(mono_kit.resolve_abs(config)?)?
+        input.product = info.product
+        input.product_name = .Some(info.product_name)
+        input.seats = info.seats
+    }
+    input
+}
+
+priv fn run_sim_seats_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    if args.is_empty() {
+        fail mono_sim_seats.seat_err(SIM_SEATS_USAGE, mono_sim_seats.EXIT_ERROR)
+    }
+    let command = args[0u64]
+    if command == "--help" || command == "-h" {
+        mono_kit.write_out_line(SIM_SEATS_USAGE)?
+        return mono_sim_seats.EXIT_OK
+    }
+    let dir = mono_sim_seats.sim_seats_dir()?
+    let flags = parse_flag_map(args, 1u64)?
+    let ctx = mono_sim_seats.StoreCtx {}
+    if command == "status" {
+        let lines = mono_sim_seats.status_lines(flags.lookup("product"), dir, mut ctx)?
+        for i in 0u64..lines.len() {
+            mono_kit.write_out_line(lines[i])?
+        }
+        return mono_sim_seats.EXIT_OK
+    }
+    if command == "show" {
+        let res = mono_sim_seats.show(flags.lookup("ticket"), dir, mut ctx)?
+        mono_kit.write_out(mono_kit.format_json_pretty(res.ticket))?
+        return mono_sim_seats.EXIT_OK
+    }
+    let res = match command {
+        "hold" => {
+            let input = build_hold_input(flags)?
+            let poll_ms = mono_sim_seats.env_ms("MONO_SIM_SEATS_POLL_MS", mono_sim_seats.POLL_MS)
+            mono_sim_seats.hold(input, dir, poll_ms, .None, mut ctx)?
+        },
+        "mark" => mono_sim_seats.mark(
+            mono_sim_seats.MarkInput {
+                ticket: flags.lookup("ticket"),
+                stand: flags.lookup("stand"),
+                attempt: flags.lookup("attempt"),
+                udid: flags.lookup("udid"),
+                run: flags.lookup("run"),
+                check: flags.lookup("check"),
+                evidence: flags.lookup("evidence"),
+            },
+            dir,
+            mut ctx,
+        )?,
+        "stopped" => mono_sim_seats.stopped(flags.lookup("ticket"), flags.lookup("evidence"), dir, mut ctx)?,
+        "end" => mono_sim_seats.end_ticket(flags.lookup("ticket"), dir, mut ctx)?,
+        "verdict" => mono_sim_seats.verdict(flags.lookup("ticket"), flags.lookup("outcome"), flags.lookup("id"), dir, mut ctx)?,
+        _ => fail mono_sim_seats.seat_err(SIM_SEATS_USAGE, mono_sim_seats.EXIT_ERROR),
+    }
+    mono_kit.write_out_line(format_result_line(command, res))?
+    res.code
+}
+
+pub fn cmd_sim_seats(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let code = run_sim_seats_inner(args) catch { e => fail mono_kit.with_prefix("sim-seats", e) }
+    if code != 0u8 { fail mono_kit.err_code(code, "") }
+}

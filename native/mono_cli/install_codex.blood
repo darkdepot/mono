@@ -9,19 +9,6 @@ priv const ENTRY_DESC: str = "\"Mono for Codex and ChatGPT: opens the active rel
 
 priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } { (try mono_kit.read_text(path)).ok() ?? "" }
 
-pub fn find_executable_in_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
-    for dir in path_env.split(":") {
-        let t = dir.trim()
-        if t.is_empty() { continue }
-        let cand = std.path.join_in(.Posix, t, name)
-        if mono_kit.stat_follow(cand) is .Some(st) {
-            if st.kind == std.sys.FileKind.File && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16) { return .Some(move cand) }
-        }
-    }
-    .None
-}
-
 pub fn resolve_codex_home(ctx: PlaceContext) -> str needs { std.sys.Fs, std.sys.Env } {
     let raw = if ctx.codex_home_override is .Some(ov) { ov.clone() }
         else if std.sys.Env.var("CODEX_HOME") is .Some(e) { let t = e.trim(); if !t.is_empty() { t } else { std.path.join_in(.Posix, ctx.home, ".codex") } }
@@ -32,7 +19,7 @@ pub fn resolve_codex_home(ctx: PlaceContext) -> str needs { std.sys.Fs, std.sys.
 
 pub fn codex_detect(ctx: PlaceContext) -> Vec<PlaceTarget> needs { std.sys.Fs, std.sys.Env } {
     let place = resolve_codex_home(ctx)
-    if ctx.codex_home_override.is_some() || mono_kit.is_dir_follow(place) || find_executable_in_path("codex").is_some() {
+    if ctx.codex_home_override.is_some() || mono_kit.is_dir_follow(place) || mono_kit.find_executable_in_path("codex").is_some() {
         return [PlaceTarget { kind: "codex", place }]
     }
     []

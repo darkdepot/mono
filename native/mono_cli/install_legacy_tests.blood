@@ -595,7 +595,7 @@ test "QA minor items: non-interactive install hints --antigravity when agy prese
 }
 
 priv fn link_host_tool_if_present(fake_bin: str, name: str) needs { std.sys.Fs, std.sys.Env } {
-    if find_executable_in_path(name) is .Some(src) {
+    if mono_kit.find_executable_in_path(name) is .Some(src) {
         let dst = "$fake_bin/$name"
         if mono_kit.lstat_opt(dst).is_none() {
             let _ = try std.sys.Fs.symlink(src, dst)
@@ -658,7 +658,7 @@ test "remote rollback and downgrade install send current launcher (real v0.114.0
         let expected_legacy_sha = "888604dbf1aab45212f8579f49b82dccd7724131aa3d52d8725a3d29d798fb85"
         assert mono_kit.sha256_str(legacy_launcher) == expected_legacy_sha
         // In full clones where v0.114.0 and v0.115.0 tags exist, verify our fixture matches both git tags byte-for-byte.
-        if find_executable_in_path("git") is .Some(git_bin) {
+        if mono_kit.find_executable_in_path("git") is .Some(git_bin) {
             for tag in ["v0.114.0", "v0.115.0"] {
                 if (try mono_kit.run_cmd(git_bin, ["-C", repo.clone(), "show", "$tag:bin/mono"], mono_kit.RunOptions { timeout_ms: 10_000u64 })) is .Ok(g) {
                     if g.exit_code == .Some(0u8) && !g.stdout.is_empty() {

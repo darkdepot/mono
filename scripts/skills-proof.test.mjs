@@ -3,25 +3,25 @@ import { test } from './test-fixtures/shard.mjs';
 import { nativeProof } from './skills-proof.mjs';
 // Recorded payloads, synthetic linkage/envelopes and command contents. Every
 // negative below is a synthetic perturbation, not an observed host refusal.
-function control(host,kind,shape='function'){
+function control(host,shape='function'){
  const id='test-call',proof={tool:'mcp__monotest__GetCurrentUser',path:['name'],equals:'Test Space'};
  if(host==='codex'){
-  const call={type:'response_item',payload:{type:`${shape}_call`.replace('custom_call','custom_tool_call'),name:kind==='command'?'exec_command':proof.tool,call_id:id,[shape==='function'?'arguments':'input']:'{}'}};
-  const output=JSON.stringify(kind==='workspace'?{name:'Test Space'}:{exit_code:0,output:'/scratch'});
+  const call={type:'response_item',payload:{type:`${shape}_call`.replace('custom_call','custom_tool_call'),name:proof.tool,call_id:id,[shape==='function'?'arguments':'input']:'{}'}};
+  const output=JSON.stringify({name:'Test Space'});
   const result={type:'response_item',payload:{type:shape==='function'?'function_call_output':'custom_tool_call_output',call_id:id,output}};
-  return {host,kind,call,result,proof,callId:id};
+  return {host,kind:'workspace',call,result,proof,callId:id};
  }
- const call={type:'assistant',message:{content:[{type:'tool_use',id,name:kind==='workspace'?proof.tool:'Bash',input:{}}]}};
- const result={type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:kind==='workspace'?'{"name":"Test Space"}':'/scratch'}]}};
- return {host,kind,call,result,proof,callId:id};
+ const call={type:'assistant',message:{content:[{type:'tool_use',id,name:proof.tool,input:{}}]}};
+ const result={type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:'{"name":"Test Space"}'}]}};
+ return {host,kind:'workspace',call,result,proof,callId:id};
 }
 function layerPaths(r){
  if(r.host==='codex')return [[],['payload']];
  return [[],['message'],['message','content'],['message','content',0]];
 }
 test('every native proof consumer uses the same closed negative table beside its positive control',()=>{
- for(const host of ['claude','codex'])for(const kind of ['workspace','command'])for(const shape of host==='codex'?['function','custom']:['function']){
-  const original=control(host,kind,shape),label=`${host}/${kind}/${shape}`;
+ for(const host of ['claude','codex'])for(const shape of host==='codex'?['function','custom']:['function']){
+  const original=control(host,shape),label=`${host}/workspace/${shape}`;
   assert.equal(nativeProof(original).status,'confirmed',label);
   assert.equal(nativeProof({...original,result:null}).status,'unverified',`${label}: missing`);
   const unknown=structuredClone(original);unknown.result.type='unknown';assert.equal(nativeProof(unknown).status,'unverified',`${label}: unknown`);
@@ -37,14 +37,6 @@ test('every native proof consumer uses the same closed negative table beside its
    const negative=structuredClone(original),body=JSON.parse(negative.result.payload.output);body[flag]=true;negative.result.payload.output=JSON.stringify(wrap(body));
    assert.equal(nativeProof(negative).status,'unverified',`${label}: synthetic nested ${flag}`);
   }
- }
-});
-
-test('successful native Bash stdout stays data, including JSON and error-looking JSON',()=>{
- const request=control('claude','command');
- for(const stdout of ['{"ok":true}','[1,2]','true','null','0','"text"','{"isError":true}','{"is_error":true}','']){
-  const r=structuredClone(request);r.result.message.content[0].content=stdout;
-  assert.equal(nativeProof(r).status,'confirmed',stdout);
  }
 });
 

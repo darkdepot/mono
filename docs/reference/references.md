@@ -66,7 +66,7 @@ sources:
 | --- | --- |
 | [`qa-recipes.md`](../../references/qa-recipes.md) | Индекс рецептов QA, общие правила копии/видео и ссылки на рецепты по платформам |
 | [`qa-recipes/web.md`](../../references/qa-recipes/web.md) | Рецепт QA для веб-приложений и Playwright CLI |
-| [`qa-recipes/mobile.md`](../../references/qa-recipes/mobile.md) | Рецепт QA для iOS Release-сборок, `simctl` и очереди `sim-seats.mjs` |
+| [`qa-recipes/mobile.md`](../../references/qa-recipes/mobile.md) | Рецепт QA для iOS Release-сборок, `simctl` и очереди `mono sim-seats` |
 | [`qa-recipes/macos.md`](../../references/qa-recipes/macos.md) | Рецепт QA для нативных приложений macOS и XCUITest |
 | [`qa-recipes/terminal.md`](../../references/qa-recipes/terminal.md) | Рецепт QA для CLI, локальных сервисов и пака Mono |
 | [`cloud-mac.md`](../../references/cloud-mac.md) | Запасной облачный Mac для проверок `mobile`/`macos` и macOS-выпусков, когда свой Mac недоступен |

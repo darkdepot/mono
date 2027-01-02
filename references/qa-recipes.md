@@ -5,7 +5,7 @@
 | Платформа | Рецепт |
 | --- | --- |
 | `web` | [qa-recipes/web.md](qa-recipes/web.md) — веб-приложение, стенд с синтетикой, Playwright CLI |
-| `mobile` | [qa-recipes/mobile.md](qa-recipes/mobile.md) — iOS Release-сборка, `simctl`, очередь `sim-seats.mjs` |
+| `mobile` | [qa-recipes/mobile.md](qa-recipes/mobile.md) — iOS Release-сборка, `simctl`, очередь `mono sim-seats` |
 | `macos` | [qa-recipes/macos.md](qa-recipes/macos.md) — нативное приложение macOS, XCUITest, экран Mac |
 | `terminal` | [qa-recipes/terminal.md](qa-recipes/terminal.md) — CLI, локальные сервисы и полный рецепт пака Mono |
 
