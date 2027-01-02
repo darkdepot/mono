@@ -78,41 +78,6 @@ priv fn pack_version(root: str) -> Option<str> needs { std.sys.Fs } {
     match raw { .Some(t) => .Some(t.trim()), .None => .None }
 }
 
-pub fn duplicate_config_warning(repo: Option<str>) -> Option<str> needs { std.sys.Fs } {
-    let .Some(r) = repo else { return .None }
-    if r.is_empty() { return .None }
-    if mono_kit.exists_follow(std.path.join_in(.Posix, r, CONFIG_FILE)) && mono_kit.exists_follow(std.path.join_in(.Posix, r, OLD_CONFIG_FILE)) {
-        .Some("в продукте лежат оба файла настроек: действует $CONFIG_FILE, а $OLD_CONFIG_FILE не читается")
-    } else { .None }
-}
-
-priv fn js_array_index(key: str) -> Option<u64> {
-    if key == "0" { return .Some(0u64) }
-    let b: [u8] = key
-    if b.len() == 0u64 || b.len() > 10u64 || b[0u64] < 49u8 || b[0u64] > 57u8 { return .None }
-    for i in 1u64..b.len() { if b[i] < 48u8 || b[i] > 57u8 { return .None } }
-    let n = (try std.num.parse_u64(key)).ok() ?? 4_294_967_295u64
-    if n < 4_294_967_295u64 { .Some(n) } else { .None }
-}
-
-// Matches ES2015 OrdinaryOwnPropertyKeys: canonical array indices ascending, then remaining keys in insertion order.
-priv fn js_obj_entries(val: std.json.Value) -> Vec<(str, std.json.Value)> {
-    let entries = obj_entries(val)
-    let indexed: Vec<(u64, u64)> = []
-    let rest: Vec<u64> = []
-    for i in 0u64..entries.len() {
-        match js_array_index(entries[i].0) { .Some(n) => indexed.push((n, i)), .None => rest.push(i) }
-    }
-    if indexed.is_empty() { return entries }
-    indexed.sort_by(|a: (u64, u64), b: (u64, u64)| {
-        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
-    })
-    let out: Vec<(str, std.json.Value)> = []
-    for i in 0u64..indexed.len() { let idx = indexed[i].1; out.push((entries[idx].0.clone(), entries[idx].1.clone())) }
-    for i in 0u64..rest.len() { let idx = rest[i]; out.push((entries[idx].0.clone(), entries[idx].1.clone())) }
-    out
-}
-
 pub fn profiles_file() -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     if std.sys.Env.var("MONO_MODEL_PROFILES_FILE") is .Some(v) {
         if !v.is_empty() { return v }
@@ -690,7 +655,7 @@ pub fn settings_view(read: ReadSettingsOptions, profile: Option<ActiveProfile> =
         .Some(wt) => .Some(mono_kit.resolve_abs(wt)?),
         .None => match file_opt { .Some(f) => config_repo(mono_kit.resolve_abs(f)?), .None => .None },
     }
-    let dup_warn = duplicate_config_warning(repo_for_warn)
+    let dup_warn: Option<str> = match repo_for_warn { .Some(r) => duplicate_config_warning(r), .None => .None }
     let file_out: Option<str> = match file_opt {
         .Some(f) => .Some(f.clone()),
         .None => match wt_opt { .Some(wt) => .Some(config_file(wt)), .None => .None },

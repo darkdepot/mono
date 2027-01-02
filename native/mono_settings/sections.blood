@@ -55,13 +55,13 @@ pub fn SettingsReport.to_json(r: SettingsReport) -> std.json.Value {
 }
 
 priv fn need(ok: bool, prefix: str, msg: str) fails { mono_kit.CmdError } { if !ok { fail mono_kit.err("$prefix: $msg") } }
-priv fn is_nonempty_str(v: Option<std.json.Value>) -> bool { match v { .Some(x) => match x.as_str() { .Some(s) => !s.trim().is_empty(), .None => false }, .None => false } }
+priv fn is_nonempty_str(v: Option<std.json.Value>) -> bool { match v { .Some(x) => match x.as_str() { .Some(s) => !mono_kit.is_js_blank(s), .None => false }, .None => false } }
 priv fn is_clean_line(v: Option<std.json.Value>) -> bool {
     let .Some(x) = v else { return false }
     let .Some(s) = x.as_str() else { return false }
-    !s.trim().is_empty() && !s.contains("\r") && !s.contains("\n") && !s.contains("\u{0}")
+    !mono_kit.is_js_blank(s) && !s.contains("\r") && !s.contains("\n") && !s.contains("\u{0}")
 }
-priv fn all_nonempty(list: Vec<str>) -> bool { for s in list { if s.trim().is_empty() { return false } }; true }
+priv fn all_nonempty(list: Vec<str>) -> bool { for s in list { if mono_kit.is_js_blank(s) { return false } }; true }
 
 priv fn is_valid_deploy_path(pat: str) -> bool {
     if !is_clean_line(.Some(jstr(pat))) || pat.starts_with("/") { return false }
@@ -74,7 +74,7 @@ priv fn is_valid_deploy_path(pat: str) -> bool {
     true
 }
 
-priv fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError } {
+pub fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError } {
     need(only_keys(deploy, ["targets"]), "deploy", "expected {targets}, unknown field")?
     let targets = obj_get(deploy, "targets") ?? std.json.Value.Null
     need(targets.is_array() && targets.len() > 0u64, "deploy", "targets must be nonempty")?
@@ -203,7 +203,7 @@ pub fn ship_bot_checks(config: std.json.Value, defaults: std.json.Value) -> std.
 priv fn check_rel_path(val: Option<std.json.Value>, label: str, dir: bool) fails { mono_kit.CmdError } {
     let s = match val { .Some(v) => v.as_str() ?? "", .None => "" }
     let drive = s.len() >= 2u64 && ((s.byte(0u64) >= 65u8 && s.byte(0u64) <= 90u8) || (s.byte(0u64) >= 97u8 && s.byte(0u64) <= 122u8)) && s.byte(1u64) == 58u8
-    need(!s.trim().is_empty() && !s.contains("\\") && !s.contains("\u{0}") && !s.starts_with("/") && !drive, "landing", "$label must be a repository-relative path")?
+    need(!mono_kit.is_js_blank(s) && !s.contains("\\") && !s.contains("\u{0}") && !s.starts_with("/") && !drive, "landing", "$label must be a repository-relative path")?
     let t = if dir && s.ends_with("/") { s[0u64..(s.len() - 1u64)].clone() } else { s.clone() }
     for part in t.split("/") { need(!part.is_empty() && part != "." && part != "..", "landing", "$label has invalid path segments")? }
 }
@@ -216,9 +216,10 @@ pub fn validate_landing(config: std.json.Value) -> std.json.Value fails { mono_k
         need(sp.is_array(), "landing", "serialPaths must be an array")?
         let seen = Set.new<str>()
         for i in 0u64..sp.len() {
-            let it = list_at(sp, i)
-            check_rel_path(it, "serialPaths entry", true)?
-            need(seen.insert(match it { .Some(x) => x.as_str() ?? "", .None => "" }), "landing", "serialPaths contains duplicates")?
+            check_rel_path(list_at(sp, i), "serialPaths entry", true)?
+        }
+        for i in 0u64..sp.len() {
+            need(seen.insert(match list_at(sp, i) { .Some(x) => x.as_str() ?? "", .None => "" }), "landing", "serialPaths contains duplicates")?
         }
     }
     if obj_get(l, "changelog") is .Some(cl) {
@@ -227,7 +228,7 @@ pub fn validate_landing(config: std.json.Value) -> std.json.Value fails { mono_k
         check_rel_path(obj_get(cl, "fragmentDir"), "changelog.fragmentDir", true)?
         check_rel_path(obj_get(cl, "target"), "changelog.target", false)?
         let h = mono_kit.json_str(cl, "heading") ?? ""
-        need(!h.trim().is_empty() && !h.contains("\n") && !h.contains("\r"), "landing", "changelog.heading must be a non-empty line")?
+        need(!mono_kit.is_js_blank(h) && !h.contains("\n") && !h.contains("\r"), "landing", "changelog.heading must be a non-empty line")?
     }
     if obj_get(l, "validation") is .Some(vl) {
         need(vl.is_object(), "landing", "validation must be an object")?
@@ -259,7 +260,7 @@ pub fn has_qa_recipe(qa: std.json.Value) -> bool {
     false
 }
 
-priv fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { mono_kit.CmdError } {
+pub fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { mono_kit.CmdError } {
     need(qa.is_object(), "qa", "must be an object")?
     need(only_keys(qa, ["mode", "install", "start", "ready", "data", "forbiddenActions", "skills", "enabled", "beforeMerge", "earlyStart", "screenCheck", "seats"]), "qa", "unknown field")?
     for sw in QA_SWITCHES { if obj_get(qa, sw) is .Some(v) { need(v.is_bool(), "qa", "$sw must be boolean")? } }
@@ -284,7 +285,7 @@ priv fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { m
     if obj_get(qa, "skills") is .Some(sk) {
         need(only_keys(sk, ["indexFile", "hosts", "perChange"]), "qa", "skills has unknown fields or is not an object")?
         let idx = mono_kit.json_str(sk, "indexFile") ?? ""
-        need(!idx.trim().is_empty() && idx.ends_with(".json") && !idx.contains("\n") && !idx.contains("\r"), "qa", "skills.indexFile must name a JSON index")?
+        need(!mono_kit.is_js_blank(idx) && idx.ends_with(".json") && !idx.contains("\n") && !idx.contains("\r"), "qa", "skills.indexFile must name a JSON index")?
         let h_ok = match obj_get(sk, "hosts") {
             .Some(hv) => match arr_strs(hv) {
                 .Some(hs) => !hs.is_empty() && { let s = Set.new<str>(); for h in hs { if (h != "claude" && h != "codex") || !s.insert(h.clone()) { break false } } else { true } },
@@ -300,7 +301,7 @@ priv fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { m
 priv fn qa_recipe_source(config: std.json.Value, pack_root: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
     if obj_get(config, "qa") is .Some(qa) { validate_qa_config(qa, config)?; if has_qa_recipe(qa) { return .Some("config") } }
     let .Some(name) = mono_kit.json_str(config, "projectName") else { return .None }
-    if name.trim().is_empty() || name.contains("\n") || name.contains("\r") || name.contains("<") || name.contains(">") { return .None }
+    if mono_kit.is_js_blank(name) || name.contains("\n") || name.contains("\r") || name.contains("<") || name.contains(">") { return .None }
     let .Some(text) = mono_kit.read_text_opt(std.path.join_in(.Posix, pack_root, "references/qa-recipes.md"))? else { return .None }
     let marker = "<!-- mono-qa product: $name -->"
     for line in text.lines() { if line == marker { return .Some("registry") } }
@@ -348,7 +349,7 @@ pub fn resolve_estimate_scale(config: std.json.Value, defaults: std.json.Value) 
 
 priv fn check_label_text(v: Option<std.json.Value>, field: str, max_len: u64) fails { mono_kit.CmdError } {
     let ok = match v {
-        .Some(x) => match x.as_str() { .Some(s) => !s.trim().is_empty() && std.utf16.utf8_to_utf16(s).len() <= max_len, .None => false },
+        .Some(x) => match x.as_str() { .Some(s) => !mono_kit.is_js_blank(s) && std.utf16.utf8_to_utf16(s).len() <= max_len, .None => false },
         .None => false,
     }
     need(ok, "projectLabels", "$field must be a nonempty string up to $max_len characters")?
@@ -370,7 +371,7 @@ pub fn validate_project_labels_config(pl: std.json.Value) -> std.json.Value fail
         check_label_text(obj_get(item, "name"), "$f.name", 80u64)?
         check_label_text(obj_get(item, "description"), "$f.description", 255u64)?
         let name = mono_kit.json_str(item, "name") ?? ""
-        need(seen.insert(std.text.lower(name.trim())), "projectLabels", "$f.name repeats ${std.json.encode(name)}")?
+        need(seen.insert(std.text.lower(mono_kit.trim_js(name))), "projectLabels", "$f.name repeats ${std.json.encode(name)}")?
     }
     pl.clone()
 }
