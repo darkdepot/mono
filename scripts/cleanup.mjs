@@ -3,8 +3,36 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
-const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
-const safeRealpath = target => { try { return fs.realpathSync(target); } catch { return null; } };
+export const oneLine = error => String(error?.message ?? error).replace(/\s+/g, " ").trim();
+export const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
+export const safeRealpath = target => { try { return fs.realpathSync(target); } catch { return null; } };
+export const hasEntry = target => {
+  try { return fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined; }
+  catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
+    throw error;
+  }
+};
+export const isPathAbsent = target => {
+  if (typeof target !== "string" || !path.isAbsolute(target)) return false;
+  try { return fs.lstatSync(target, { throwIfNoEntry: false }) === undefined; }
+  catch (error) { return error?.code === "ENOENT" || error?.code === "ENOTDIR"; }
+};
+export const appendCleanupLog = (root, row) => {
+  if (typeof root === "string" && path.isAbsolute(root) && safeLstat(root)?.isDirectory()) {
+    try { fs.appendFileSync(path.join(root, "cleanup.jsonl"), `${JSON.stringify(row)}\n`, { mode: 0o600 }); } catch {}
+  }
+  return row;
+};
+export function removeMarkedDir(target, markerName) {
+  for (const entry of fs.readdirSync(target)) {
+    if (entry === markerName) continue;
+    fs.rmSync(path.join(target, entry), { recursive: true, force: true });
+  }
+  const markerFile = path.join(target, markerName);
+  if (hasEntry(markerFile)) fs.unlinkSync(markerFile);
+  fs.rmdirSync(target);
+}
 const statBytes = st => (Number.isFinite(st.blocks) ? st.blocks * 512 : (st.size || 0));
 const procEnv = () => ({ ...process.env, LC_ALL: "en_US.UTF-8" });
 

@@ -1,0 +1,230 @@
+namespace mono_kit
+
+priv const EXPLICIT_SECRET_ENV: [str; 16] = [
+    "OPENAI_API_KEY", "CODEX_API_KEY",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    "LINEAR_API_KEY", "KIMI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "MINIMAX_API_KEY",
+    "EXA_API_KEY", "GITHITS_API_TOKEN",
+    "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "NPM_TOKEN", "NODE_AUTH_TOKEN",
+]
+
+priv const REDACT_PLAIN_PATTERNS: [str; 9] = [
+    "(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+    "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b",
+    "\\bAIza[0-9A-Za-z_-]{35}\\b",
+    "\\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}",
+    "\\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}",
+    "\\bxox[abprs]-[A-Za-z0-9-]{10,}",
+    "\\blin_api_[A-Za-z0-9_-]{16,}",
+    "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.?[A-Za-z0-9_-]*",
+    "(?i)\\bsk[-_][A-Za-z0-9_-]{4,}",
+]
+
+priv const REDACT_GROUP1_PATTERNS: [(str, str); 3] = [
+    ("(?i)\\b([a-z][a-z0-9+.-]*://)[^\\s/?#@]*@", "[REDACTED]@"),
+    ("(?i)([?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token|access_token)=)[^&#\\s\"'<>)]+", "[REDACTED]"),
+    ("(?i)\\b((?:Bearer|Basic)\\s+)[A-Za-z0-9._~+/=-]{8,}", "[REDACTED]"),
+]
+
+priv fn is_explicit_secret_env(key: str) -> bool {
+    for i in 0u64..16u64 {
+        if EXPLICIT_SECRET_ENV[i] == key { return true }
+    }
+    false
+}
+
+priv fn is_proxy_env(key: str) -> bool {
+    key == "HTTP_PROXY" || key == "HTTPS_PROXY" || key == "ALL_PROXY"
+        || key == "http_proxy" || key == "https_proxy" || key == "all_proxy"
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode(mut out, s) catch { std.Malformed { .. } => return s.clone() }
+    out
+}
+
+priv fn is_uri_unreserved(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        || c == 45u8 || c == 95u8 || c == 46u8 || c == 33u8 || c == 126u8
+        || c == 42u8 || c == 39u8 || c == 40u8 || c == 41u8
+}
+
+priv fn encode_uri_component(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if is_uri_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            let hi = (c >> 4u8) & 15u8
+            let lo = c & 15u8
+            out.push_byte(37u8)
+            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 55u8 + hi })
+            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 55u8 + lo })
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn add_secret_candidate(mut out: Vec<str>, value: str, min_len: u64) {
+    if value.is_empty() { return }
+    if value.len() >= min_len { out.push(value.clone()) }
+    let trimmed = value.trim()
+    if trimmed != value && trimmed.len() >= min_len { out.push(move trimmed) }
+}
+
+priv fn extract_proxy_secrets(raw_val: str, mut out: Vec<str>) {
+    let raw = raw_val.trim()
+    if raw.is_empty() { return }
+    let after_scheme = match (try raw.find("://")) {
+        .Ok(idx) => raw[(idx + 3u64)..raw.len()].clone(),
+        .Err(_) => raw.clone(),
+    }
+    let end = after_scheme.len()
+    let b: [u8] = after_scheme
+    for i in 0u64..b.len() {
+        if b[i] == 47u8 || b[i] == 63u8 || b[i] == 35u8 { end = i; break }
+    }
+    let authority = after_scheme[0u64..end]
+    let at_opt: Option<u64> = .None
+    let ab: [u8] = authority
+    for i in 0u64..ab.len() {
+        if ab[i] == 64u8 { at_opt = .Some(i) }
+    }
+    let .Some(at) = at_opt else { return }
+    let userinfo = authority[0u64..at]
+    let colon = userinfo.find(":") catch { NotFound {} => return }
+    let raw_user = userinfo[0u64..colon].clone()
+    let raw_pass = userinfo[(colon + 1u64)..userinfo.len()].clone()
+    if raw_pass.is_empty() { return }
+    let dec_user = percent_decode(raw_user)
+    let dec_pass = percent_decode(raw_pass)
+    for (u, p) in [(raw_user, raw_pass), (dec_user, dec_pass)] {
+        if p.is_empty() { continue }
+        add_secret_candidate(mut out, p, 4u64)
+        if !u.is_empty() { add_secret_candidate(mut out, "$u:$p", 4u64) }
+        else if p.len() >= 4u64 { add_secret_candidate(mut out, ":$p", 4u64) }
+    }
+}
+
+priv fn collect_env_secrets() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let secret_key_re = regex.Matcher.compile(
+        "(?:^|_)(?:API_KEY|ACCESS_KEY|SECRET_ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|API_TOKEN|SESSION_TOKEN|OAUTH_TOKEN|REFRESH_TOKEN|TOKEN|PAT|CREDENTIALS|SECRET)$",
+        regex.CompileOptions {},
+    ) catch { regex.Refused { .. } => return [] }
+    let trivial_re = regex.Matcher.compile("(?i)^(?:true|false|null|none|undefined|[0-9]+)$", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return [],
+    }
+    let secrets: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if value.is_empty() { continue }
+        if is_explicit_secret_env(key) {
+            add_secret_candidate(mut secrets, value, 4u64)
+        } else if is_proxy_env(key) {
+            extract_proxy_secrets(value, mut secrets)
+        } else if regex.is_match(secret_key_re, key) && !regex.is_match(trivial_re, value.trim()) {
+            add_secret_candidate(mut secrets, value, 6u64)
+        }
+    }
+    let codex_home: Option<str> = match std.sys.Env.var("CODEX_HOME") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => if h.is_empty() { .None } else { .Some(std.path.join_in(.Posix, h, ".codex")) },
+            .None => .None,
+        },
+    }
+    if codex_home is .Some(ch) {
+        let auth_raw: Option<str> = try std.sys.Fs.read_text(std.path.join_in(.Posix, ch, "auth.json"))
+        if auth_raw is .Some(raw) {
+            if (try std.json.Value.parse(raw)) is .Ok(auth) {
+                if json_str(auth, "OPENAI_API_KEY") is .Some(k) {
+                    if k.len() >= 4u64 { secrets.push(move k) }
+                }
+                if auth.get_view("tokens") is .Some(toks) {
+                    for field in ["access_token", "refresh_token", "id_token"] {
+                        if toks.get_view(field) is .Some(v) {
+                            if v.as_str() is .Some(s) {
+                                if s.len() >= 4u64 { secrets.push(move s) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let seen = Set.new<str>()
+    let unique: Vec<str> = []
+    for s in move secrets {
+        if seen.insert(s.clone()) { unique.push(move s) }
+    }
+    unique
+}
+
+priv fn redact_env_secrets(text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if text.is_empty() { return "" }
+    let secrets = collect_env_secrets()
+    if secrets.is_empty() { return text.clone() }
+    let seen = Set.new<str>()
+    let forms: Vec<str> = []
+    for secret in secrets {
+        let bytes: [u8] = secret
+        let json_enc = std.json.encode(secret)
+        let json_inner = if json_enc.len() >= 2u64 { json_enc[1u64..(json_enc.len() - 1u64)].clone() } else { secret.clone() }
+        let candidates: Vec<str> = [
+            secret.clone(),
+            move json_inner,
+            std.enc.base64_str(bytes, std.enc.Base64.Standard),
+            std.enc.base64_str(bytes, std.enc.Base64.StandardNoPad),
+            std.enc.base64_str(bytes, std.enc.Base64.Url),
+            std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad),
+            encode_uri_component(secret),
+        ]
+        for c in move candidates {
+            if c.len() >= 4u64 && seen.insert(c.clone()) { forms.push(move c) }
+        }
+    }
+    forms.sort_by(|a: str, b: str| {
+        if a.len() > b.len() { std.Ordering.Less }
+        else if a.len() < b.len() { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let out = text.clone()
+    for form in forms {
+        if out.contains(form) { out = out.replace(form, "[REDACTED]") }
+    }
+    out
+}
+
+priv fn redact_cookies(text: str) -> str {
+    let cookie_re = regex.Matcher.compile("(?i)\\b((?:set-)?cookie\\s*[:=]\\s*)([^\\r\\n)]*)", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return text.clone(),
+    }
+    let val_re = regex.Matcher.compile("=\\s*(\"[^\"]*\"|[^;\\s)]*)", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return text.clone(),
+    }
+    re_replace_with(cookie_re, text, |caps, src| {
+        let prefix = caps.text(src, 1u64) ?? ""
+        let rest = caps.text(src, 2u64) ?? ""
+        "$prefix${re_replace_all(val_re, rest, "=[REDACTED]")}"
+    })
+}
+
+pub fn redact_error(text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out = redact_env_secrets(text)
+    if out.is_empty() { return out }
+    for i in 0u64..9u64 {
+        if (try regex.Matcher.compile(REDACT_PLAIN_PATTERNS[i], regex.CompileOptions {})) is .Ok(re) {
+            out = re_replace_all(re, out, "[REDACTED]")
+        }
+    }
+    for i in 0u64..3u64 {
+        let (pat, suffix) = REDACT_GROUP1_PATTERNS[i]
+        if (try regex.Matcher.compile(pat, regex.CompileOptions {})) is .Ok(re) {
+            out = re_replace_with(re, out, |caps, src| "${caps.text(src, 1u64) ?? ""}$suffix")
+        }
+    }
+    redact_cookies(out)
+}

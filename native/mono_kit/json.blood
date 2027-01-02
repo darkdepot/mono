@@ -1,0 +1,171 @@
+namespace mono_kit
+
+priv const MAX_JS_SAFE_INT: i64 = 9_007_199_254_740_991i64
+priv const MIN_JS_SAFE_INT: i64 = -9_007_199_254_740_991i64
+
+pub fn sha256_bytes(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+pub fn sha256_str(text: str) -> str {
+    sha256_bytes(std.bytes.of_str(text))
+}
+
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    sha256_bytes(read_bytes(path)?)
+}
+
+pub fn parse_json(text: str) -> std.json.Value fails { CmdError } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail err("invalid JSON"),
+    }
+}
+
+pub fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { CmdError } {
+    let text = read_text(path)?
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail err("$path: invalid JSON"),
+    }
+}
+
+pub fn json_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn json_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn json_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn json_set_field(move obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value fails { CmdError } {
+    match move obj {
+        std.json.Value.Object { keys, values } => {
+            let b = std.json.object()
+            let replaced = false
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k == key {
+                    if !replaced {
+                        b.push(k, val)
+                        replaced = true
+                    }
+                } else {
+                    b.push(k, values[i])
+                }
+            }
+            if !replaced {
+                b.push(key, val)
+            }
+            b.finish()
+        },
+        _ => fail err("expected JSON object"),
+    }
+}
+
+pub fn format_json_pretty(value: std.json.Value) -> str {
+    let pretty = std.json.encode_pretty_with(value, std.json.PrettyOptions { indent: 2u64 })
+    "$pretty\n"
+}
+
+pub fn write_atomic_json(path: str, value: std.json.Value, durable: bool = true) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    write_atomic_text(path, format_json_pretty(value), MODE_FILE_PRIVATE, durable)?
+}
+
+// Compares strings by UTF-16 code units to match JavaScript Array.prototype.sort() on object keys.
+priv fn cmp_utf16(a: str, b: str) -> std.Ordering {
+    let au = std.utf16.utf8_to_utf16(a)
+    let bu = std.utf16.utf8_to_utf16(b)
+    let n = std.num.min(au.len(), bu.len())
+    for i in 0u64..n {
+        if au[i] < bu[i] { return std.Ordering.Less }
+        if au[i] > bu[i] { return std.Ordering.Greater }
+    }
+    if au.len() < bu.len() { std.Ordering.Less }
+    else if au.len() > bu.len() { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn check_canonical_number(raw: str) -> str fails { CmdError } {
+    if raw == "0" { return "0" }
+    let b: [u8] = raw
+    if b.is_empty() || raw == "-0" {
+        fail err("canonical_json: unsupported number '$raw'")
+    }
+    let start: u64 = if b[0u64] == 45u8 { 1u64 } else { 0u64 }
+    if start >= b.len() || b[start] < 49u8 || b[start] > 57u8 {
+        fail err("canonical_json: unsupported number '$raw'")
+    }
+    for i in (start + 1u64)..b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 {
+            fail err("canonical_json: unsupported non-integer number '$raw'")
+        }
+    }
+    let parsed: Option<i64> = try std.text.parse_i64(raw)
+    let .Some(v) = parsed else {
+        fail err("canonical_json: integer out of JS safe range '$raw'")
+    }
+    if v < MIN_JS_SAFE_INT || v > MAX_JS_SAFE_INT {
+        fail err("canonical_json: integer out of JS safe range '$raw'")
+    }
+    raw.clone()
+}
+
+priv fn push_canonical(value: std.json.Value, mut out: std.text.Builder) fails { CmdError } {
+    match value {
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value: b } => out.push_str(if b { "true" } else { "false" }),
+        std.json.Value.Number { value: n } => out.push_str(check_canonical_number(n.text)?),
+        std.json.Value.Str { value: s } => out.push_str(std.json.encode(s)),
+        std.json.Value.List { items } => {
+            out.push_str("[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_str(",") }
+                push_canonical(items[i].clone(), mut out)?
+            }
+            out.push_str("]")
+        },
+        std.json.Value.Object { keys, values } => {
+            // Keep the last occurrence of any duplicate key, matching JS JSON.parse.
+            let last_idx = Map.new<str, u64>()
+            for i in 0u64..keys.len() {
+                last_idx.insert(keys[i].clone(), i)
+            }
+            let indices: Vec<u64> = []
+            for idx in last_idx.values_view() {
+                indices.push(idx)
+            }
+            indices.sort_by(|a: u64, b: u64| cmp_utf16(keys[a], keys[b]))
+            out.push_str("{")
+            for i in 0u64..indices.len() {
+                if i > 0u64 { out.push_str(",") }
+                let idx = indices[i]
+                out.push_str(std.json.encode(keys[idx]))
+                out.push_str(":")
+                push_canonical(values[idx].clone(), mut out)?
+            }
+            out.push_str("}")
+        },
+    }
+}
+
+pub fn canonical_json(value: std.json.Value) -> str fails { CmdError } {
+    let out = std.text.Builder.new()
+    push_canonical(value, mut out)?
+    out.finish()
+}
+
+pub fn digest_json(value: std.json.Value) -> str fails { CmdError } {
+    sha256_str(canonical_json(value)?)
+}

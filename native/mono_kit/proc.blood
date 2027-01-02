@@ -1,0 +1,79 @@
+namespace mono_kit
+
+pub const DEFAULT_CMD_TIMEOUT_MS: u64 = 120_000u64
+priv const MAX_TIMEOUT_MS: u64 = 18_446_744_073_709u64
+
+@derive(std.Eq, std.Show)
+pub struct RunOptions {
+    pub cwd: str = "",
+    pub env: Option<Vec<str>> = .None,
+    pub timeout_ms: u64 = DEFAULT_CMD_TIMEOUT_MS,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RunOutput {
+    pub status: std.sys.Exit,
+    pub exit_code: Option<u8>,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+}
+
+pub fn env_with_overrides(overrides: Vec<(str, str)>, unset: Vec<str> = []) -> Vec<str> needs { std.sys.Env } {
+    let skip = Set.new<str>()
+    for k in unset {
+        let _ = skip.insert(k.clone())
+    }
+    for i in 0u64..overrides.len() {
+        let _ = skip.insert(overrides[i].0.clone())
+    }
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if !skip.contains(k) {
+            out.push("$k=$v")
+        }
+    }
+    for i in 0u64..overrides.len() {
+        out.push("${overrides[i].0}=${overrides[i].1}")
+    }
+    out
+}
+
+pub fn run_cmd(program: str, args: Vec<str>, opts: RunOptions = RunOptions {}) -> RunOutput needs { std.sys.Process } fails { CmdError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !opts.cwd.is_empty() {
+        std.sys.in_dir(mut cmd, opts.cwd)
+    }
+    cmd.env = opts.env.clone()
+    if opts.timeout_ms > 0u64 {
+        let clamped = if opts.timeout_ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { opts.timeout_ms }
+        std.sys.timeout(mut cmd, clamped * 1_000_000u64)
+    }
+    let res = try std.sys.Process.run_status(cmd)
+    match move res {
+        .Ok(out) => {
+            let exit_code: Option<u8> = match out.status {
+                std.sys.Exit.Code { code } => .Some(code),
+                _ => .None,
+            }
+            RunOutput {
+                status: out.status,
+                exit_code,
+                stdout: out.stdout.clone(),
+                stderr: out.stderr.clone(),
+                timed_out: out.timed_out,
+            }
+        },
+        .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => RunOutput {
+            status: std.sys.Exit.Unknown,
+            exit_code: .None,
+            stdout: "",
+            stderr: "",
+            timed_out: true,
+        },
+        .Err(e) => fail io_err(e),
+    }
+}

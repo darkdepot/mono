@@ -1,0 +1,321 @@
+namespace mono_kit
+
+priv fn assert_in_temp_plr(root: str, target: str) {
+    assert root.starts_with("/")
+    assert target.starts_with("/")
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    assert target.starts_with(prefix)
+}
+
+priv fn wait_pid_dead(pid: u64, limit_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let limit_ns = limit_ms * 1_000_000u64
+    loop {
+        if (try std.sys.Process.kill(pid, 0i32)).is_err() {
+            return true
+        }
+        if std.sys.Clock.now() - start_ns >= limit_ns {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+test "run_cmd stops hanging process and all its grandchildren including SIGTERM-trapped ones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-proc-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let pidfile = "$root/gc.pid"
+        assert_in_temp_plr(root, pidfile)
+
+        let ok = run_cmd("/bin/sh", ["-c", "printf 'hello'"])?
+        assert !ok.timed_out
+        assert ok.exit_code == .Some(0u8)
+        assert ok.stdout == "hello"
+
+        let res = run_cmd(
+            "/bin/sh",
+            ["-c", "trap '' TERM; (trap '' TERM; sleep 30) & echo $! > \"$1\"; wait", "sh", pidfile.clone()],
+            RunOptions { timeout_ms: 400u64 },
+        )?
+        assert res.timed_out
+        let gc_pid = std.text.parse_u64(read_text(pidfile)?.trim())?
+        let dead = wait_pid_dead(gc_pid, 2_000u64)
+        if !dead {
+            let _ = try std.sys.Process.kill(gc_pid, std.sys.SIGKILL)
+        }
+        assert dead
+    }
+}
+
+test "lock writes JS-compatible payload, removes only own lockId, respects .reclaim, and reclaims dead holders" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-lock-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let lock_path = "$root/state/op.lock"
+        assert_in_temp_plr(root, lock_path)
+
+        // 1. Acquire and inspect exact JS-compatible JSON fields & mode 0600
+        let self_pid = std.sys.Process.pid()
+        {
+            let guard = acquire_lock(lock_path, LockOptions { wait_ms: 5_000u64 })?
+            let held_id = guard.holder().lock_id.clone()
+            defer guard.release()
+
+            let st = std.sys.Fs.stat(lock_path)?
+            assert (st.mode & 511u16) == 384u16
+            let parsed = read_json(lock_path)?
+            assert json_u64(parsed, "pid") == .Some(self_pid.to_u64())
+            assert json_str(parsed, "lockId") == .Some(held_id)
+            assert json_str(parsed, "procStart").is_some()
+            assert json_i64(parsed, "procStartEpoch").is_some()
+            assert json_u64(parsed, "processGroup").is_some()
+            assert json_str(parsed, "createdAt").is_some()
+
+            // 2. Contended live lock times out cleanly
+            let contended = try acquire_lock(lock_path, LockOptions { wait_ms: 150u64, poll_ms: 25u64, max_poll_ms: 50u64 })
+            match move contended {
+                .Ok(extra) => { extra.release(); assert false },
+                .Err(CmdError { code, .. }) => assert code == 1u8,
+            }
+        }
+        // 3. Releasing removed own lock file
+        assert !exists_follow(lock_path)
+
+        // 4. Release NEVER removes a foreign lockId
+        {
+            let g2 = acquire_lock(lock_path, LockOptions { wait_ms: 5_000u64 })?
+            defer g2.release()
+            write_atomic_text(lock_path, "{\"pid\":999999,\"lockId\":\"foreign-id\",\"createdAt\":\"2027-01-02T00:00:00Z\"}")?
+        }
+        assert is_file_follow(lock_path)
+        assert json_str(read_json(lock_path)?, "lockId") == .Some("foreign-id")
+
+        // 5. Reclaims dead holder (non-existent PID) and removes stale lock atomically
+        {
+            let g3 = acquire_lock(lock_path, LockOptions { wait_ms: 5_000u64 })?
+            let id3 = g3.holder().lock_id.clone()
+            defer g3.release()
+            assert json_str(read_json(lock_path)?, "lockId") == .Some(id3)
+        }
+        assert !exists_follow(lock_path)
+
+        // 6. Reclaims lock from prior boot (different bootUuid) even if PID is current process!
+        let prior_boot_payload = "{\"pid\":$self_pid,\"procStart\":\"stale\",\"procStartEpoch\":1,\"processGroup\":1,\"lockId\":\"old-boot\",\"bootUuid\":\"00000000-0000-0000-0000-000000000000\",\"createdAt\":\"2020-01-01T00:00:00Z\"}"
+        write_atomic_text(lock_path, prior_boot_payload)?
+        {
+            let g4 = acquire_lock(lock_path, LockOptions { wait_ms: 5_000u64 })?
+            let id4 = g4.holder().lock_id.clone()
+            defer g4.release()
+            assert json_str(read_json(lock_path)?, "lockId") == .Some(id4)
+        }
+
+        // 7. Reclaims lock when live PID has mismatched procStartEpoch (PID reuse)
+        let reused_payload = "{\"pid\":$self_pid,\"procStart\":\"Thu Jan  1 00:00:00 1970\",\"procStartEpoch\":1000,\"processGroup\":1,\"lockId\":\"pid-reused\",\"createdAt\":\"2027-01-02T00:00:00Z\"}"
+        write_atomic_text(lock_path, reused_payload)?
+        {
+            let g5 = acquire_lock(lock_path, LockOptions { wait_ms: 5_000u64 })?
+            let id5 = g5.holder().lock_id.clone()
+            defer g5.release()
+            assert json_str(read_json(lock_path)?, "lockId") == .Some(id5)
+        }
+
+        // 8. Respects live .reclaim marker (does not acquire while live .reclaim exists)
+        let live_marker = "$lock_path.reclaim"
+        let self_info = probe_process(self_pid)
+        let self_epoch = match self_info { .Some(p) => p.start_epoch_ms ?? 0i64, .None => 0i64 }
+        let self_start = match self_info { .Some(p) => p.lstart_utc.clone(), .None => "now" }
+        let self_boot = match current_boot_uuid() { .Some(u) => "\"$u\"", .None => "null" }
+        write_atomic_text(
+            live_marker,
+            "{\"pid\":$self_pid,\"procStart\":\"$self_start\",\"procStartEpoch\":$self_epoch,\"processGroup\":$self_pid,\"lockId\":\"live-reclaim\",\"bootUuid\":$self_boot,\"createdAt\":\"2027-01-02T00:00:00Z\"}",
+        )?
+        let blocked = try acquire_lock(lock_path, LockOptions { wait_ms: 150u64, poll_ms: 25u64, max_poll_ms: 50u64 })
+        match move blocked {
+            .Ok(extra) => { extra.release(); assert false },
+            .Err(CmdError { code, .. }) => assert code == 1u8,
+        }
+        remove_file_if_exists(live_marker)?
+
+        // 9. with_lock releases cleanly on normal return
+        let val = with_lock(lock_path, LockOptions { wait_ms: 5_000u64 }, { h =>
+            assert h.pid == self_pid
+            7u64
+        })?
+        assert val == 7u64
+        assert !exists_follow(lock_path)
+    }
+}
+
+test "lock reclaims holder killed with SIGKILL (kill -9)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-kill9-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let lock_path = "$root/killed.lock"
+        assert_in_temp_plr(root, lock_path)
+
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 30")
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let child_pid = child.pid()
+        let child_info = probe_process(child_pid)
+        let child_start = match child_info { .Some(p) => p.lstart_utc.clone(), .None => "now" }
+        let child_epoch = match child_info { .Some(p) => p.start_epoch_ms ?? 0i64, .None => 0i64 }
+        let boot_json = match current_boot_uuid() { .Some(u) => "\"$u\"", .None => "null" }
+        let wrote = try write_atomic_text(
+            lock_path,
+            "{\"pid\":$child_pid,\"procStart\":\"$child_start\",\"procStartEpoch\":$child_epoch,\"processGroup\":$child_pid,\"lockId\":\"child-live\",\"bootUuid\":$boot_json,\"createdAt\":\"2027-01-02T00:00:00Z\"}",
+        )
+        if wrote is .Err(e) {
+            child.abort()
+            fail e
+        }
+
+        // While child is alive, Blood refuses to steal its lock
+        let busy = try acquire_lock(lock_path, LockOptions { wait_ms: 150u64, poll_ms: 25u64, max_poll_ms: 50u64 })
+        let blocked_ok = match move busy {
+            .Ok(extra) => { extra.release(); false },
+            .Err(CmdError { code, .. }) => code == 1u8,
+        }
+
+        // Kill holder with SIGKILL (kill -9) and reap
+        let killed = try std.sys.Process.kill(child_pid.to_u64(), std.sys.SIGKILL)
+        let waited = try child.wait()
+        assert blocked_ok
+        assert killed.is_ok()
+        assert waited.is_ok()
+
+        // Now Blood reclaims the dead lock automatically
+        {
+            let acquired = acquire_lock(lock_path, LockOptions { wait_ms: 5_000u64 })?
+            let acq_pid = acquired.holder().pid
+            defer acquired.release()
+            assert acq_pid == std.sys.Process.pid()
+        }
+        assert !exists_follow(lock_path)
+    }
+}
+
+priv fn write_exec_stub(path: str, script: str) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    write_atomic_text(path, script, 493u32, false)?
+}
+
+test "lock fails closed when ps errors, returns empty, is missing, or lstart fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-ps-fail-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let lock_path = "$root/live.lock"
+        let fake_bin = "$root/fakebin"
+        let empty_bin = "$root/emptybin"
+        assert_in_temp_plr(root, lock_path)
+        assert_in_temp_plr(root, fake_bin)
+        assert_in_temp_plr(root, empty_bin)
+        std.sys.Fs.make_dir_all(fake_bin)?
+        std.sys.Fs.make_dir_all(empty_bin)?
+
+        let self_pid = std.sys.Process.pid()
+        let self_boot = match current_boot_uuid() { .Some(u) => "\"$u\"", .None => "null" }
+        let live_payload = "{\"pid\":$self_pid,\"procStart\":\"Sat Jan  2 15:00:00 2027\",\"procStartEpoch\":1798902000000,\"processGroup\":$self_pid,\"lockId\":\"live-holder-keep\",\"bootUuid\":$self_boot,\"createdAt\":\"2099-01-01T00:00:00Z\"}"
+        write_atomic_text(lock_path, live_payload)?
+
+        let ps_stub = "$fake_bin/ps"
+        let cases: Vec<str> = [
+            "#!/bin/sh\necho 'ps: Resource temporarily unavailable' >&2\nexit 1\n",
+            "#!/bin/sh\nexit 0\n",
+            "#!/bin/sh\necho '12345 S'\nexit 0\n",
+            "#!/bin/sh\necho '12345 S not-a-valid-lstart-timestamp'\nexit 0\n",
+        ]
+        for script in cases {
+            write_exec_stub(ps_stub, script)?
+            let patch = std.sys.EnvPatch.new().set("PATH", fake_bin)?
+            provide { std.sys.Env.Overlay(move patch) } {
+                let res = try acquire_lock(lock_path, LockOptions { wait_ms: 80u64, poll_ms: 20u64, max_poll_ms: 40u64 })
+                match move res {
+                    .Ok(g) => { g.release(); assert false },
+                    .Err(CmdError { code, .. }) => assert code == 1u8,
+                }
+            }
+            assert json_str(read_json(lock_path)?, "lockId") == .Some("live-holder-keep")
+        }
+
+        // Missing ps in PATH must also fail closed
+        let empty_patch = std.sys.EnvPatch.new().set("PATH", empty_bin)?
+        provide { std.sys.Env.Overlay(move empty_patch) } {
+            let res = try acquire_lock(lock_path, LockOptions { wait_ms: 80u64, poll_ms: 20u64, max_poll_ms: 40u64 })
+            match move res {
+                .Ok(g) => { g.release(); assert false },
+                .Err(CmdError { code, .. }) => assert code == 1u8,
+            }
+        }
+        assert json_str(read_json(lock_path)?, "lockId") == .Some("live-holder-keep")
+    }
+}
+
+test "lock handles huge wait_ms without overflow" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-wait-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let lock_path = "$root/huge-wait.lock"
+        assert_in_temp_plr(root, lock_path)
+        let g = acquire_lock(lock_path, LockOptions { wait_ms: std.u64.MAX })?
+        defer g.release()
+        assert is_file_follow(lock_path)
+    }
+}
+
+test "redact_error and redact_secrets mask env secrets, proxy creds, codex auth, and token formats" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/fakehome")
+        std.sys.Env.Test.set("EXA_API_KEY", "exaSecret9988\n")
+        std.sys.Env.Test.set("CUSTOM_API_TOKEN", "myCustomToken42")
+        std.sys.Env.Test.set("TRIVIAL_TOKEN", "true")
+        std.sys.Env.Test.set("HTTPS_PROXY", "http://alice:p%40ssWord123@proxy.example.invalid:8080")
+        std.sys.Fs.make_dir_all("/fakehome/.codex")?
+        std.sys.write_text("/fakehome/.codex/auth.json", "{\"OPENAI_API_KEY\":\"codexAuthKey777\",\"tokens\":{\"access_token\":\"codexAccTok888\"}}")?
+
+        let b64_pass = std.enc.base64_str(std.bytes.of_str("alice:p@ssWord123"), std.enc.Base64.StandardNoPad)
+        let msg = "k=exaSecret9988 c=myCustomToken42 ok=true p=http://alice:p%40ssWord123@proxy.example.invalid:8080 b64=$b64_pass auth=codexAuthKey777 acc=codexAccTok888"
+        let clean = redact_error(msg)
+        assert clean == "k=[REDACTED] c=[REDACTED] ok=true p=http://[REDACTED]@proxy.example.invalid:8080 b64=[REDACTED] auth=[REDACTED] acc=[REDACTED]"
+
+        let pem_begin = std.text.join(["-----BEGIN", "RSA PRIVATE KEY-----"], " ")
+        let pem_end = std.text.join(["-----END", "RSA PRIVATE KEY-----"], " ")
+        let aws_tok = std.text.join(["AKIA", "IOSFODNN7EXAMPLE"], "")
+        let gcp_tok = std.text.join(["AIza", "SyA12345678901234567890123456789012"], "")
+        let slack_tok = std.text.join(["xoxb", "-", "1234567890-abcdef"], "")
+        let jwt_tok = std.text.join(["eyJ", "hbGciOiJIUzI1NiJ9", ".", "eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".abc123"], "")
+        let gh_tok = std.text.join(["ghp", "_", "1234567890abcdef1234"], "")
+        let lin_tok = std.text.join(["lin_api", "_", "1234567890abcdef1234"], "")
+        let sk_tok = std.text.join(["sk", "_", "test1234"], "")
+        let bearer_hdr = std.text.join(["Bearer", "abcdefgh12345678"], " ")
+        let patterns = "pem=$pem_begin\nMIIE\n$pem_end\naws=$aws_tok gcp=$gcp_tok slack=$slack_tok jwt=$jwt_tok\ngh=$gh_tok lin=$lin_tok sk=$sk_tok bearer=$bearer_hdr\nSet-Cookie: sid=topsecret; Path=/\nqs=https://x.test/f?token=tok123&ok=1"
+        let clean_err = redact_error(patterns)
+        assert !clean_err.contains("MIIE")
+        assert !clean_err.contains(aws_tok)
+        assert !clean_err.contains(gcp_tok)
+        assert !clean_err.contains(slack_tok)
+        assert !clean_err.contains(jwt_tok)
+        assert !clean_err.contains(gh_tok)
+        assert !clean_err.contains(lin_tok)
+        assert !clean_err.contains(sk_tok)
+        assert !clean_err.contains("abcdefgh12345678")
+        assert !clean_err.contains("topsecret")
+        assert !clean_err.contains("tok123")
+        assert clean_err.contains("ok=1")
+        assert clean_err.contains("Bearer [REDACTED]")
+    }
+}

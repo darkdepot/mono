@@ -40,8 +40,10 @@ function fixture(t, targets = [web]) {
   for (const name of ['gh', 'vercel']) { fs.writeFileSync(path.join(root, name), cli.script); fs.chmodSync(path.join(root, name), 0o755); }
   fs.writeFileSync(path.join(root, 'health.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p));s.calls.push(['health',...process.argv.slice(2)]);const code=s.rejectHealthArgs&&process.argv.length>2?1:(s.healthByCommit?.[s.local.processCommit]??s.health);if(s.localAfterHealth)s.local=s.localAfterHealth;fs.writeFileSync(p,JSON.stringify(s));process.exit(code);`);
   fs.writeFileSync(path.join(root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else if(!s.localUnknown){if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
-  const env = { PATH: process.env.PATH, MONO_DEPLOY_FIXTURE: process.env.MONO_DEPLOY_FIXTURE };
-  process.env.PATH = root + path.delimiter + env.PATH; process.env.MONO_DEPLOY_FIXTURE = file;
+  const env = { PATH: process.env.PATH, MONO_DEPLOY_FIXTURE: process.env.MONO_DEPLOY_FIXTURE, MONO_SESSION_TEMP_ROOT: process.env.MONO_SESSION_TEMP_ROOT };
+  const sessionTempRoot = path.join(root, 'session-temp-root');
+  fs.mkdirSync(sessionTempRoot, { recursive: true });
+  process.env.PATH = root + path.delimiter + env.PATH; process.env.MONO_DEPLOY_FIXTURE = file; process.env.MONO_SESSION_TEMP_ROOT = sessionTempRoot;
   t.after(() => { for (const [key, value] of Object.entries(env)) if (value === undefined) delete process.env[key]; else process.env[key] = value; fs.rmSync(root, { recursive: true, force: true }); });
   const read = () => JSON.parse(fs.readFileSync(file));
   const mutate = fn => { const state = read(); fn(state); fs.writeFileSync(file, JSON.stringify(state)); };
@@ -6141,7 +6143,9 @@ function setupMergedWorktreesFixture(t) {
     head: { ref: headRef, repo: { full_name: headRepo } },
   });
 
-  const env = { ...process.env, HOME: home, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const sessionTempRoot = path.join(root, 'session-tmp');
+  fs.mkdirSync(sessionTempRoot, { recursive: true });
+  const env = { ...process.env, HOME: home, MONO_SESSION_TEMP_ROOT: sessionTempRoot, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
   const mergeCli = (worktreeDir = repo, { cwd = root, extraEnv = {} } = {}) => {
     const reqFile = path.join(root, 'merge-req.json');
     fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: worktreeDir }));
@@ -6482,4 +6486,87 @@ test('MONO-1535 review B5: releaseMergedWorktrees runs after deploy.lock is rele
   assert.equal(JSON.parse(res.stdout).state, 'merged');
   assert.equal(f.read().lockHeldDuringCleanup, false, 'deploy.lock must be released before releaseMergedWorktrees runs');
   assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), baseSha);
+});
+
+test('MONO-1536: deploy.mjs merge removes vanished copy session temp folder, keeps neighbor and foreign entries, works with Codex-only env, and ignores cleanup errors', t => {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root = fs.realpathSync(f.root);
+  const home = path.join(root, 'home');
+  const tempRoot = path.join(root, 'user-tmp');
+  const worktreesRoot = path.join(home, '.linear', 'local-coding-worker', 'worktrees');
+  const copyGone = path.join(worktreesRoot, 'darkdepot', 'mono-merged');
+  const copyNeighbor = path.join(worktreesRoot, 'darkdepot', 'mono-neighbor');
+  fs.mkdirSync(copyGone, { recursive: true });
+  fs.mkdirSync(copyNeighbor, { recursive: true });
+  fs.mkdirSync(tempRoot, { recursive: true });
+
+  const sessionTempScript = fileURLToPath(new URL('./session-temp.mjs', import.meta.url));
+  const codexEnv = {
+    ...process.env,
+    HOME: home,
+    MONO_SESSION_TEMP_ROOT: tempRoot,
+    MONO_HOST: 'cli',
+    MONO_HOUSEKEEP_BACKGROUND: '1',
+    CODEX_THREAD_ID: 'codex-only-merge',
+    TMPDIR: path.join(root, 'codex-custom-tmp'),
+  };
+  delete codexEnv.CLAUDECODE;
+  delete codexEnv.CLAUDE_SESSION_ID;
+  delete codexEnv.CLAUDE_CODE_SESSION_ID;
+  delete codexEnv.CLAUDE_CONFIG_DIR;
+  delete codexEnv.DEVELOPER_DIR;
+
+  const allocGone = spawnSync(process.execPath, [sessionTempScript], { cwd: copyGone, env: codexEnv, encoding: 'utf8' });
+  const allocNeighbor = spawnSync(process.execPath, [sessionTempScript], { cwd: copyNeighbor, env: codexEnv, encoding: 'utf8' });
+  assert.equal(allocGone.status, 0, allocGone.stderr);
+  assert.equal(allocNeighbor.status, 0, allocNeighbor.stderr);
+  const dirGone = allocGone.stdout.trim();
+  const dirNeighbor = allocNeighbor.stdout.trim();
+  fs.writeFileSync(path.join(dirGone, 'build.bin'), 'stale-build');
+  fs.writeFileSync(path.join(dirNeighbor, 'keep.bin'), 'neighbor-build');
+
+  // Foreign folder without marker and symlink inside mono/ must remain untouched.
+  const foreignDir = path.join(tempRoot, 'mono', 'darkdepot-foreign');
+  fs.mkdirSync(foreignDir, { recursive: true });
+  fs.writeFileSync(path.join(foreignDir, 'note.txt'), 'foreign\n');
+  const symTarget = path.join(root, 'sym-target');
+  fs.mkdirSync(symTarget, { recursive: true });
+  fs.writeFileSync(path.join(symTarget, 'note.txt'), 'target\n');
+  const symLink = path.join(tempRoot, 'mono', 'darkdepot-link');
+  fs.symlinkSync(symTarget, symLink);
+
+  // Remove merged session copy; neighbor stays.
+  fs.rmSync(copyGone, { recursive: true, force: true });
+
+  const reqFile = path.join(root, 'req.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: root }));
+  const mergeRes = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], { encoding: 'utf8', env: codexEnv });
+  assert.equal(mergeRes.status, 0, mergeRes.stderr);
+  const out = JSON.parse(mergeRes.stdout);
+  assert.equal(out.state, 'merged');
+  assert.equal(out.closed, true);
+
+  assert.equal(fs.existsSync(dirGone), false, 'vanished copy temp folder must be removed on deploy.mjs merge');
+  assert.equal(fs.existsSync(dirNeighbor), true, 'neighbor copy temp folder must remain');
+  assert.equal(fs.readFileSync(path.join(dirNeighbor, 'keep.bin'), 'utf8'), 'neighbor-build');
+  assert.equal(fs.readFileSync(path.join(foreignDir, 'note.txt'), 'utf8'), 'foreign\n');
+  assert.equal(fs.lstatSync(symLink).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(path.join(symTarget, 'note.txt'), 'utf8'), 'target\n');
+
+  const log = fs.readFileSync(path.join(root, 'cleanup.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  assert.ok(log.some(r => r.kind === 'session-temp' && r.path === dirGone && r.action === 'remove'));
+
+  // Cleanup failure (unresolvable MONO_SESSION_TEMP_ROOT) logs error to cleanup.jsonl without changing merge response or exit code.
+  const f2 = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root2 = fs.realpathSync(f2.root);
+  const reqFile2 = path.join(root2, 'req.json');
+  fs.writeFileSync(reqFile2, JSON.stringify({ ...f2.request, root: root2, worktree: root2 }));
+  const failRes = spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile2], {
+    encoding: 'utf8',
+    env: { ...codexEnv, MONO_SESSION_TEMP_ROOT: path.join(root2, 'missing-temp-root'), MONO_DEPLOY_FIXTURE: f2.file, PATH: root2 + path.delimiter + process.env.PATH },
+  });
+  assert.equal(failRes.status, 0, failRes.stderr);
+  assert.equal(JSON.parse(failRes.stdout).state, 'merged');
+  const log2 = fs.readFileSync(path.join(root2, 'cleanup.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  assert.ok(log2.some(r => r.kind === 'session-temp' && r.action === 'keep' && /^error:/.test(r.reason)));
 });
