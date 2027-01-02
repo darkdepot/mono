@@ -10,6 +10,7 @@ import { readDumpComments } from './design-artifacts.mjs';
 import { normalizeProjectEntity, unwrapSingleEntity } from './linear-tools.mjs';
 import { readJsonLines } from './jsonl.mjs';
 import { hostProcess } from './skills-process.mjs';
+import { withWorkingGitPath } from './os-tools.mjs';
 import { windowReply, personaPrompt, windowPolicy, roleWindows, targetReplyCount, textReply, validateReplies, validateClarifications, clarificationQuestion, isOwnerWindow, checkStageResponse, progressOnly, inheritedTurn } from './skills-owner.mjs';
 import { checkTrace, checkTraceSources, worstStatus, codexItems, codexWindows, visible, completedTrace, codexTerminals } from './skills-trace.mjs';
 import { traceRows, textStageTurns } from './skills-probe.mjs';
@@ -310,7 +311,7 @@ export async function runCodex(request){
   const env=childEnv(home),binary=request.binary??{command:'codex'};
   if(request.designHome)env.HOME=request.designHome;
   for(const args of continued?[]:[['plugin','marketplace','add',request.packRoot],['plugin','add','mono@mono-marketplace']]){
-    const result=spawnSync(binary.command,[...(binary.args??[]),...args],{cwd:request.cwd,env,encoding:'utf8',timeout:request.timeoutMs??3_600_000,maxBuffer:16*1024*1024});
+    const result=spawnSync(binary.command,[...(binary.args??[]),...args],{cwd:request.cwd,env:withWorkingGitPath(env, { cwd: request.cwd ?? process.cwd() }),encoding:'utf8',timeout:request.timeoutMs??3_600_000,maxBuffer:16*1024*1024});
     fs.appendFileSync(path.join(request.outputDir,'setup.log'),(result.stdout??'')+(result.stderr??''));
     if(result.status!==0||result.error){if(request.readOnlyDump)throw Object.assign(new MissingEvidence('Codex local pack setup failed'),{hostFailure:true});throw new Error('Codex local pack setup failed');}
   }

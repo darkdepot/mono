@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { requireWorkingGit } from './os-tools.mjs';
+import { requireWorkingGit, withWorkingGitPath } from './os-tools.mjs';
 
 export const AGY_PLUGIN_NAME = 'mono';
 export const AGY_INSTALL_METADATA = '.mono-agy-install.json';
@@ -33,8 +33,12 @@ export function findAgyBinary(env = process.env, home = env?.HOME ?? os.homedir(
   return null;
 }
 
-export const run = (command, args, options = {}) => execFileSync(command, args, { encoding: 'utf8', timeout: 120_000,
-  maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
+export const run = (command, args, options = {}) => {
+  const env = withWorkingGitPath(options.env ?? process.env, { cwd: options.cwd ?? process.cwd() });
+  return execFileSync(command, args, {
+    encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options, env,
+  });
+};
 
 export function releaseGit(repo, env) {
   const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_')));

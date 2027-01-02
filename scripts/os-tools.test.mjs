@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DARWIN_PERL,
+  FIND_WORKING_GIT_SHELL,
   MISSING_GIT_MESSAGE,
   MissingGitError,
   atomicSwapFilesDarwin,
@@ -18,7 +19,10 @@ import {
   resolveDarwinDeveloperTool,
   resolveWorkingGit,
   tryDarwinDescriptorLock,
+  withWorkingGitPath,
 } from "./os-tools.mjs";
+import { buildUpdateEnv } from "./pack-update.mjs";
+import { worktreeFingerprint } from "./worktree-fingerprint.mjs";
 import {
   processTable,
   readProcessAttemptReference,
@@ -600,20 +604,20 @@ test("safe git resolution narrows to bypassing unbacked /usr/bin/git, supports C
     platform: "darwin",
     cwd: relWork,
     isExecutable: (p) => p === "/usr/bin/git" || p === relGit,
-    realpath: (p) => p,
+    isAppleShim: (p) => p === "/usr/bin/git",
   }), relGit);
 
   // 6. Missing PATH defaults to /usr/bin:/bin: returns "git" with developer tools, null without.
   assert.equal(resolveWorkingGit({}, {
     platform: "darwin",
     isExecutable: (p) => p === "/usr/bin/git" || p === devGit,
-    realpath: (p) => p,
+    isAppleShim: (p) => p === "/usr/bin/git",
     runXcodeSelect: () => `${fakeDev}\n`,
   }), "git");
   assert.equal(resolveWorkingGit({}, {
     platform: "darwin",
     isExecutable: (p) => p === "/usr/bin/git",
-    realpath: (p) => p,
+    isAppleShim: (p) => p === "/usr/bin/git",
     runXcodeSelect: () => { throw new Error("exit 2"); },
   }), null);
   assert.equal(resolveWorkingGit({ PATH: "" }, { platform: "darwin" }), null);
@@ -622,7 +626,7 @@ test("safe git resolution narrows to bypassing unbacked /usr/bin/git, supports C
   assert.equal(resolveWorkingGit({ PATH: `/usr/bin:${customBin}:/bin` }, {
     platform: "darwin",
     isExecutable: (p) => p === "/usr/bin/git" || p === customGit,
-    realpath: (p) => p,
+    isAppleShim: (p) => p === "/usr/bin/git",
     runXcodeSelect: () => { throw new Error("exit 2"); },
   }), customGit);
 
@@ -631,7 +635,7 @@ test("safe git resolution narrows to bypassing unbacked /usr/bin/git, supports C
     () => requireWorkingGit({ PATH: "/usr/bin:/bin", DEVELOPER_DIR: "/nonexistent" }, {
       platform: "darwin",
       isExecutable: (p) => p === "/usr/bin/git",
-      realpath: (p) => p,
+      isAppleShim: (p) => p === "/usr/bin/git",
     }),
     (err) => {
       assert.ok(err instanceof MissingGitError);
@@ -652,6 +656,233 @@ test("safe git resolution narrows to bypassing unbacked /usr/bin/git, supports C
     directToolPath("/usr/bin:/bin", { platform: "darwin", env: { DEVELOPER_DIR: fakeDev } }),
     `${path.dirname(devGit)}:/usr/bin:/bin`,
   );
+
+  // 10. withWorkingGitPath: inserts working git dir immediately before first bypassed shim,
+  // preserves order of earlier dirs, leaves env unchanged in all other cases, and never mutates input.
+  const toolsDir = path.join(dir, "tools");
+  const baseEnv = { PATH: `${toolsDir}:/usr/bin:/bin:/usr/sbin:/sbin:${customBin}`, DEVELOPER_DIR: "/nonexistent", KEEP: "1" };
+  const origPath = baseEnv.PATH;
+  const fixed = withWorkingGitPath(baseEnv, {
+    platform: "darwin",
+    isExecutable: (p) => p === "/usr/bin/git" || p === customGit,
+    isAppleShim: (p) => p === "/usr/bin/git",
+  });
+  assert.notEqual(fixed, baseEnv);
+  assert.equal(baseEnv.PATH, origPath, "input env must not be mutated");
+  assert.equal(fixed.KEEP, "1");
+  assert.equal(fixed.PATH, `${toolsDir}:${customBin}:/usr/bin:/bin:/usr/sbin:/sbin:${customBin}`);
+
+  // Relative PATH with cwd: inserts absolute working git dir before /usr/bin.
+  const relEnv = { PATH: `./tools:/usr/bin:./bin:/bin`, DEVELOPER_DIR: "/nonexistent" };
+  const fixedRel = withWorkingGitPath(relEnv, {
+    platform: "darwin",
+    cwd: relWork,
+    isExecutable: (p) => p === "/usr/bin/git" || p === relGit,
+    isAppleShim: (p) => p === "/usr/bin/git",
+  });
+  assert.equal(fixedRel.PATH, `./tools:${relBin}:/usr/bin:./bin:/bin`);
+
+  // Unchanged in all three no-op cases: non-macOS, shim not bypassed, no working git.
+  assert.equal(withWorkingGitPath(baseEnv, { platform: "linux" }), baseEnv);
+  const alreadyFirstEnv = { PATH: `${customBin}:/usr/bin:/bin`, DEVELOPER_DIR: "/nonexistent" };
+  assert.equal(withWorkingGitPath(alreadyFirstEnv, {
+    platform: "darwin",
+    isExecutable: (p) => p === customGit || p === "/usr/bin/git",
+    isAppleShim: (p) => p === "/usr/bin/git",
+  }), alreadyFirstEnv);
+  const backedShimEnv = { PATH: `/usr/bin:${customBin}:/bin` };
+  assert.equal(withWorkingGitPath(backedShimEnv, {
+    platform: "darwin",
+    isExecutable: (p) => p === "/usr/bin/git" || p === devGit,
+    isAppleShim: (p) => p === "/usr/bin/git",
+    runXcodeSelect: () => `${fakeDev}\n`,
+  }), backedShimEnv);
+  const noGitEnv = { PATH: "/usr/bin:/bin", DEVELOPER_DIR: "/nonexistent" };
+  assert.equal(withWorkingGitPath(noGitEnv, {
+    platform: "darwin",
+    isExecutable: (p) => p === "/usr/bin/git",
+    isAppleShim: (p) => p === "/usr/bin/git",
+  }), noGitEnv);
+});
+
+test("double symlink to /usr/bin/git is recognized by dev+ino (JS) and -ef (sh) without running /usr/bin/git", (t) => {
+  if (process.platform !== "darwin") return;
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-double-shim-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const hopDir = path.join(dir, "hop");
+  const shimDir = path.join(dir, "shim-bin");
+  const altDir = path.join(dir, "alt-git");
+  const toolsDir = path.join(dir, "tools");
+  for (const d of [hopDir, shimDir, altDir, toolsDir]) fs.mkdirSync(d, { recursive: true });
+  const hopLink = path.join(hopDir, "git-hop");
+  const doubleLink = path.join(shimDir, "git");
+  const altGit = path.join(altDir, "git");
+  fs.symlinkSync("/usr/bin/git", hopLink);
+  fs.symlinkSync(hopLink, doubleLink);
+  fs.writeFileSync(altGit, "#!/bin/sh\necho alt\n", { mode: 0o755 });
+
+  // JS: resolveWorkingGit and withWorkingGitPath bypass double symlink via dev+ino and insert altDir right before shimDir.
+  const env = { PATH: `${toolsDir}:${shimDir}:/usr/bin:${altDir}:/bin`, DEVELOPER_DIR: "/nonexistent" };
+  assert.equal(resolveWorkingGit(env), altGit);
+  const fixed = withWorkingGitPath(env);
+  assert.equal(fixed.PATH, `${toolsDir}:${altDir}:${shimDir}:/usr/bin:${altDir}:/bin`);
+
+  // sh: FIND_WORKING_GIT_SHELL bypasses double symlink via `[ "$cand" -ef /usr/bin/git ]` and prints altGit.
+  const shRes = spawnSync("/bin/sh", ["-c", `${FIND_WORKING_GIT_SHELL}\nfind_working_git`], {
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(shRes.status, 0, shRes.stderr);
+  assert.equal(shRes.stdout.trim(), altGit);
+});
+
+test("pack-install and buildUpdateEnv pass working git ahead of /usr/bin to claude when /usr/bin precedes working git", (t) => {
+  if (process.platform !== "darwin") return;
+  const realGit = findRealGitBinary(process.env);
+  assert.ok(realGit, "need real git binary on host");
+
+  // Use /tmp (outside DARWIN_USER_TEMP_DIR) so productCatalogs check admits the temporary HOME.
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "mono-claude-git-path-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const home = path.join(tmp, "home");
+  const toolBin = path.join(tmp, "tool-bin");
+  const gitBinDir = path.join(tmp, "git-bin");
+  const repo = path.join(tmp, "repo");
+  const root = path.join(tmp, "root");
+  const config = path.join(tmp, "product.json");
+  const claudeProfile = path.join(home, ".claude");
+  for (const d of [home, toolBin, gitBinDir, repo, root, path.join(claudeProfile, "plugins")]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(process.execPath, path.join(toolBin, "node"));
+  fs.symlinkSync(realGit, path.join(gitBinDir, "git"));
+
+  const gitEnv = {
+    HOME: home,
+    PATH: `${gitBinDir}:/usr/bin:/bin`,
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+  const git = (...args) => execFileSync(path.join(gitBinDir, "git"), ["-C", repo, ...args], { env: gitEnv, encoding: "utf8" }).trim();
+  git("init", "-q");
+  fs.mkdirSync(path.join(repo, "skills/idea"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "skills/idea/SKILL.md"), "# Idea\n");
+  fs.writeFileSync(path.join(repo, "VERSION"), "1.0.0\n");
+  git("add", ".");
+  git("commit", "-qm", "1.0.0");
+  git("tag", "v1.0.0");
+  const sha = git("rev-parse", "HEAD");
+
+  fs.writeFileSync(path.join(root, "control.json"), JSON.stringify({ state: "idle" }));
+  fs.writeFileSync(path.join(root, "workers.json"), JSON.stringify({}));
+  fs.writeFileSync(config, JSON.stringify({}));
+  fs.writeFileSync(path.join(claudeProfile, "settings.json"), JSON.stringify({}));
+  fs.writeFileSync(path.join(claudeProfile, "plugins/installed_plugins.json"), JSON.stringify({ version: 2, plugins: {} }));
+
+  const claudeLog = path.join(tmp, "claude-git.log");
+  fs.writeFileSync(path.join(toolBin, "claude"), `#!/bin/sh
+set -eu
+if ! git_ver="$(git --version 2>&1)"; then
+  printf 'FAIL: %s\\n' "$git_ver" >> ${JSON.stringify(claudeLog)}
+  printf '%s\\n' "$git_ver" >&2
+  exit 1
+fi
+printf 'OK: %s\\n' "$git_ver" >> ${JSON.stringify(claudeLog)}
+dir="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+case "$1 $2 $3" in
+  "plugin marketplace add")
+    mkdir -p "$dir/plugins"
+    printf '%s\\n' '{"mono-marketplace":{"source":{"source":"github","repo":"darkdepot/mono"}}}' > "$dir/plugins/known_marketplaces.json"
+    ;;
+  "plugin list --json")
+    printf '%s\\n' '{"installed":[]}'
+    ;;
+  "plugin marketplace update")
+    ;;
+  "plugin install mono@mono-marketplace"|"plugin update mono@mono-marketplace")
+    dest="$dir/plugins/cache/mono-marketplace/mono/1.0.0"
+    rm -rf "$dest"
+    mkdir -p "$dest/skills/idea"
+    cp ${JSON.stringify(path.join(repo, "VERSION"))} "$dest/VERSION"
+    cp ${JSON.stringify(path.join(repo, "skills/idea/SKILL.md"))} "$dest/skills/idea/SKILL.md"
+    printf '%s\\n' '{"version":2,"plugins":{"mono@mono-marketplace":[{"scope":"user","installPath":"'"$dest"'","version":"1.0.0","gitCommitSha":"${sha}"}]}}' > "$dir/plugins/installed_plugins.json"
+    ;;
+  *)
+    printf '%s\\n' '{"type":"result","result":"OK"}'
+    ;;
+esac
+`, { mode: 0o755 });
+
+  // Safe test env: DEVELOPER_DIR=/nonexistent, /usr/bin BEFORE gitBinDir.
+  const env = {
+    HOME: home,
+    CODEX_HOME: path.join(home, ".codex"),
+    DEVELOPER_DIR: "/nonexistent",
+    MONO_CLAUDE_LOGIN_CHECK: "off",
+    PATH: `${toolBin}:/usr/bin:/bin:/usr/sbin:/sbin:${gitBinDir}`,
+  };
+
+  // buildUpdateEnv (used by background launchd plist and remote second Mac) places gitBinDir before /usr/bin while keeping toolBin first.
+  const updateEnv = buildUpdateEnv({ home, env, nodeBin: path.join(toolBin, "node") });
+  const updateDirs = updateEnv.PATH.split(path.delimiter);
+  assert.ok(updateDirs.indexOf(toolBin) >= 0 && updateDirs.indexOf(gitBinDir) >= 0 && updateDirs.indexOf("/usr/bin") >= 0, updateEnv.PATH);
+  assert.ok(updateDirs.indexOf(toolBin) < updateDirs.indexOf(gitBinDir), updateEnv.PATH);
+  assert.ok(updateDirs.indexOf(gitBinDir) < updateDirs.indexOf("/usr/bin"), updateEnv.PATH);
+
+  // Real pack-install.mjs invokes fake claude which invokes `git --version` from its own PATH.
+  const res = spawnSync(process.execPath, [
+    path.join(REPO_ROOT, "scripts/pack-install.mjs"),
+    "--root", root,
+    "--repo", repo,
+    "--tag", "v1.0.0",
+    "--config", config,
+    "--skip-fresh",
+  ], { env, encoding: "utf8" });
+
+  const logText = fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, "utf8") : "<no claude calls>";
+  assert.equal(res.status, 0, `expected install to succeed, got status=${res.status}\nclaudeLog: ${logText}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+  const out = JSON.parse(res.stdout.trim());
+  assert.equal(out.outcome, "installed", JSON.stringify(out));
+  assert.match(logText, /^OK: git version/m);
+  assert.doesNotMatch(logText, /FAIL:|xcrun:/i);
+});
+
+test("worktreeFingerprint keeps relative-PATH git working across toplevel and nested repos", (t) => {
+  const realGit = findRealGitBinary(process.env);
+  if (!realGit) return t.skip("no working git on host");
+
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-fp-relpath-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, "repo");
+  const sub = path.join(repo, "sub");
+  const relBin = path.join(sub, "rel-bin");
+  const nested = path.join(repo, "nested");
+  for (const d of [repo, sub, relBin, nested]) fs.mkdirSync(d, { recursive: true });
+  fs.symlinkSync(realGit, path.join(relBin, "git"));
+
+  const gitEnv = {
+    HOME: tmp,
+    PATH: `${path.dirname(realGit)}:/usr/bin:/bin`,
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+  const runGit = (cwd, ...args) => execFileSync(realGit, args, { cwd, env: gitEnv, encoding: "utf8" });
+  runGit(repo, "init", "-q");
+  fs.writeFileSync(path.join(repo, "a.txt"), "hello\n");
+  runGit(repo, "add", "a.txt");
+  runGit(repo, "commit", "-qm", "init");
+  runGit(nested, "init", "-q");
+  fs.writeFileSync(path.join(nested, "n.txt"), "nested\n");
+  runGit(nested, "add", "n.txt");
+  runGit(nested, "commit", "-qm", "nested");
+
+  // Only ./rel-bin (inside `sub`, NOT in toplevel `repo` and NOT in process.cwd()) has git.
+  const fp = withEnv({ PATH: "./rel-bin:/bin", DEVELOPER_DIR: "/nonexistent" }, () => worktreeFingerprint(sub));
+  assert.match(fp, /^[a-f0-9]{64}$/);
 });
 
 test("parseDarwinCommandsOutput and parseDarwinArgvOutput reject malformed or truncated frames", () => {

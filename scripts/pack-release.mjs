@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { atomicJson, canonical, isMain, readJson, requireWorkingGit, withLock } from "./runtime.mjs";
+import { atomicJson, canonical, isMain, readJson, requireWorkingGit, withLock, withWorkingGitPath } from "./runtime.mjs";
 import { productCatalogsFile, recordProductCatalog } from "./decision-storage.mjs";
 import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
 import { MAC_TESTS, missingMacTest, runHostVerification, directoryEntries, recoverHostRun, settleHostRun } from "./host-verification.mjs";
@@ -227,7 +227,7 @@ export function readReleaseRecordForQa({ root, repo, commit, env = process.env }
 }
 
 function defaultGh(args, env = process.env) {
-  return execFileSync("gh", args, { encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024, timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
+  return execFileSync("gh", args, { encoding: "utf8", env: withWorkingGitPath(env), maxBuffer: 64 * 1024 * 1024, timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
 }
 
 export function readGithubReleases(githubRepo, { gh = defaultGh, env = process.env } = {}) {

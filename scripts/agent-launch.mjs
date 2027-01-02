@@ -15,7 +15,7 @@ import { codexRollout, namedModelEffort, resolveAgyModel, resolveWebScoutRoute, 
 import { buildPublicMcpConfig, cliProgramSpecs, validateQuarantineInit } from './web-scout-quarantine.mjs';
 import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
-import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
+import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole, withWorkingGitPath } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './host-verification.mjs';
 import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
 import { isPluginRole, PLUGIN_ROLES } from './workbench-roles.mjs';
@@ -57,7 +57,7 @@ export function runCliProcess(
       return;
     }
     const spawnedEpoch = Date.now();
-    const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const child = spawn(command, args, { cwd, env: withWorkingGitPath(env ?? process.env, { cwd: cwd ?? process.cwd() }), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     const procStart = Number.isSafeInteger(child.pid) ? processStart(child.pid) : null;
     const procStartEpoch = Number.isSafeInteger(child.pid) ? processStartEpoch(child.pid) : null;
     if (procStart) onSpawn({ pid: child.pid, procStart, procStartEpoch });

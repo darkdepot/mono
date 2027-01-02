@@ -19,8 +19,9 @@ import {
   resolveDarwinDeveloperGit,
   resolveWorkingGit,
   tryDarwinDescriptorLock,
+  withWorkingGitPath,
 } from "./os-tools.mjs";
-export { DARWIN_PERL, MISSING_GIT_MESSAGE, MissingGitError, requireWorkingGit, resolveDarwinDeveloperGit, resolveWorkingGit };
+export { DARWIN_PERL, MISSING_GIT_MESSAGE, MissingGitError, requireWorkingGit, resolveDarwinDeveloperGit, resolveWorkingGit, withWorkingGitPath };
 
 const AGY_EFFORT_SUFFIX = /^(.+)-(none|low|medium|high|xhigh|max)$/u;
 // Passes manual pins directly with separate --model and --effort flags, omits --model

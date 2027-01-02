@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain, commandFlags, allowedFlags } from "../runtime.mjs";
+import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain, commandFlags, allowedFlags, withWorkingGitPath } from "../runtime.mjs";
 import { readConfigFile } from "../settings.mjs";
 
 const SHA = /^[a-f0-9]{40}$/;
@@ -33,7 +33,7 @@ export function readCommitCheckRuns(repo, sha, { readPage, timeoutMs = READ_TIME
     const data = readPage
       ? readPage(endpoint, remaining)
       : JSON.parse(execFileSync("gh", ["api", endpoint], {
-          encoding: "utf8", timeout: Math.min(10_000, remaining), killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024,
+          encoding: "utf8", env: withWorkingGitPath(process.env), timeout: Math.min(10_000, remaining), killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024,
           stdio: ["ignore", "pipe", "pipe"],
         }));
     if (!data || !Array.isArray(data.check_runs) || !Number.isInteger(data.total_count) || data.total_count < 0)

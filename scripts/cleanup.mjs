@@ -4,14 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { isMain, isOwnedCanonicalDir, requireWorkingGit, TEMP_DIR_RE, withLock } from "./runtime.mjs";
+import { isMain, isOwnedCanonicalDir, requireWorkingGit, TEMP_DIR_RE, withLock, withWorkingGitPath } from "./runtime.mjs";
 import { currentName } from "./mono-home.mjs";
 import { attemptLockFile, retireFiles } from "./legacy-workers.mjs";
 
 function dropCodexSession(entry) {
   if (entry?.engine !== "codex" || entry.codexHome || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(entry.sessionId ?? "")) return;
   try {
-    const child = spawn("codex", ["delete", "--force", entry.sessionId], { cwd: os.tmpdir(), detached: true, stdio: "ignore" });
+    const child = spawn("codex", ["delete", "--force", entry.sessionId], { cwd: os.tmpdir(), env: withWorkingGitPath(process.env, { cwd: os.tmpdir() }), detached: true, stdio: "ignore" });
     child.on("error", () => {});
     child.unref();
   } catch {}

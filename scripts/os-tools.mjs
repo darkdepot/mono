@@ -374,12 +374,20 @@ function defaultIsExecutableFile(filePath) {
   }
 }
 
-function defaultRealpath(filePath) {
+function safeStat(filePath) {
   try {
-    return fs.realpathSync(filePath);
+    return fs.statSync(filePath);
   } catch {
     return null;
   }
+}
+
+function defaultIsAppleGitShim(candidate) {
+  const shimStat = safeStat("/usr/bin/git");
+  if (!shimStat) return candidate === "/usr/bin/git";
+  const candStat = safeStat(candidate);
+  if (!candStat) return candidate === "/usr/bin/git";
+  return candStat.dev === shimStat.dev && candStat.ino === shimStat.ino;
 }
 
 let cachedDefaultDeveloperDir;
@@ -433,40 +441,71 @@ export function resolveDarwinDeveloperGit(env = process.env, options) {
   return resolveDarwinDeveloperTool("git", env, options);
 }
 
-// Narrowed to one job: bypass an unbacked macOS /usr/bin/git shim without opening Apple's
-// install dialog. Non-macOS returns "git" unchanged; macOS returns "git" whenever the first
-// git on PATH is working (keeping relative-PATH/cwd semantics), returns an absolute path
-// only when skipping an unbacked /usr/bin/git shim, and returns null when no working git exists.
-export function resolveWorkingGit(env = process.env, {
+function inspectWorkingGitPath(env = process.env, {
   platform = process.platform,
   cwd = process.cwd(),
   runXcodeSelect,
   isExecutable,
-  realpath,
+  isAppleShim,
 } = {}) {
-  if (platform !== "darwin") return "git";
+  if (platform !== "darwin") {
+    return { gitBin: "git", bypassedShim: false, firstShimIndex: -1, dirs: [] };
+  }
   const hasPath = env != null && Object.prototype.hasOwnProperty.call(env, "PATH") && env.PATH !== undefined;
   const pathValue = hasPath ? String(env.PATH) : "/usr/bin:/bin";
-  if (!pathValue) return null;
+  if (!pathValue) {
+    return { gitBin: null, bypassedShim: false, firstShimIndex: -1, dirs: [] };
+  }
   const dirs = pathValue.split(path.delimiter);
   const isExec = isExecutable ?? defaultIsExecutableFile;
-  const resolveReal = realpath ?? defaultRealpath;
-  let bypassedShim = false;
-  for (const rawDir of dirs) {
+  const checkShim = isAppleShim ?? defaultIsAppleGitShim;
+  let firstShimIndex = -1;
+  for (let i = 0; i < dirs.length; i += 1) {
+    const rawDir = dirs[i];
     const dir = rawDir ? path.resolve(cwd, rawDir) : path.resolve(cwd);
     const candidate = path.join(dir, "git");
     if (!isExec(candidate)) continue;
-    const resolved = resolveReal(candidate) ?? candidate;
-    if (candidate === "/usr/bin/git" || resolved === "/usr/bin/git") {
+    if (checkShim(candidate)) {
       if (resolveDarwinDeveloperGit(env, { platform, runXcodeSelect, isExecutable })) {
-        return bypassedShim ? candidate : "git";
+        return {
+          gitBin: firstShimIndex >= 0 ? candidate : "git",
+          bypassedShim: firstShimIndex >= 0,
+          firstShimIndex,
+          dirs,
+        };
       }
-      bypassedShim = true;
+      if (firstShimIndex < 0) firstShimIndex = i;
       continue;
     }
-    return bypassedShim ? candidate : "git";
+    return {
+      gitBin: firstShimIndex >= 0 ? candidate : "git",
+      bypassedShim: firstShimIndex >= 0,
+      firstShimIndex,
+      dirs,
+    };
   }
-  return null;
+  return { gitBin: null, bypassedShim: firstShimIndex >= 0, firstShimIndex, dirs };
+}
+
+// Narrowed to one job: bypass an unbacked macOS /usr/bin/git shim without opening Apple's
+// install dialog. Non-macOS returns "git" unchanged; macOS returns "git" whenever the first
+// git on PATH is working (keeping relative-PATH/cwd semantics), returns an absolute path
+// only when skipping an unbacked /usr/bin/git shim, and returns null when no working git exists.
+export function resolveWorkingGit(env = process.env, options = {}) {
+  return inspectWorkingGitPath(env, options).gitBin;
+}
+
+// When macOS has an unbacked /usr/bin/git shim ahead of a working git in PATH, return a copy
+// of env with that working git's directory inserted immediately before the first bypassed shim
+// directory so child programs (claude, codex, gh, agy) never hit the Apple stub while preserving
+// the order of earlier entries. Returns env unchanged in all other cases.
+export function withWorkingGitPath(env = process.env, options = {}) {
+  const { gitBin, bypassedShim, firstShimIndex, dirs } = inspectWorkingGitPath(env, options);
+  if (!bypassedShim || !gitBin || firstShimIndex < 0) return env;
+  const gitDir = path.dirname(gitBin);
+  const nextDirs = [...dirs];
+  nextDirs.splice(firstShimIndex, 0, gitDir);
+  return { ...(env ?? {}), PATH: nextDirs.join(path.delimiter) };
 }
 
 export function requireWorkingGit(env = process.env, options) {
@@ -501,10 +540,7 @@ find_working_git() {
     [ -n "$d" ] || d=.
     cand="$d/git"
     if [ -f "$cand" ] && [ -x "$cand" ]; then
-      real_dir="$(cd -P -- "$(dirname -- "$cand")" 2>/dev/null && pwd -P || dirname -- "$cand")"
-      real_cand="$real_dir/$(basename -- "$cand")"
-      link_target="$(readlink "$cand" 2>/dev/null || :)"
-      if [ "$cand" = "/usr/bin/git" ] || [ "$real_cand" = "/usr/bin/git" ] || [ "$link_target" = "/usr/bin/git" ]; then
+      if [ "$cand" -ef /usr/bin/git ]; then
         if [ "$dev_has_git" = "1" ]; then printf '%s\\n' "$cand"; return 0; fi
         continue
       fi

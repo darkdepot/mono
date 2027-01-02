@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { requireWorkingGit } from "../os-tools.mjs";
+import { requireWorkingGit, withWorkingGitPath } from "../os-tools.mjs";
 import { execFileSync } from "node:child_process";
 import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain, commandFlags, allowedFlags } from "../runtime.mjs";
 import { registryEntry, landedShip, attemptState, retiredShip } from "../legacy-workers.mjs";
@@ -33,7 +33,7 @@ async function locked(file, action) {
   }
 }
 function github(endpoint) {
-  return JSON.parse(execFileSync("gh", ["api", endpoint], { encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL",
+  return JSON.parse(execFileSync("gh", ["api", endpoint], { encoding: "utf8", env: withWorkingGitPath(process.env), timeout: 10_000, killSignal: "SIGKILL",
     maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
 }
 function backfilledDescendantRun(root, ship, pr, data) {
