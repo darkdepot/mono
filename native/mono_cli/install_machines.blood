@@ -176,7 +176,13 @@ priv fn read_current_launcher(ctx: PlaceContext, is_install: bool) -> str needs 
     // 2. Launcher cached next to the executing version's binary in `<mono_home>/bin/<version>/mono-launcher`.
     let self_ver = resolve_version()
     if self_ver != "unknown" {
-        if try_read_launcher(cached_launcher_path(ctx.mono_home, self_ver)) is .Some(t) { return t }
+        let cached = cached_launcher_path(ctx.mono_home, self_ver)
+        if mono_kit.exists_follow(cached) {
+            match try_read_launcher(cached) {
+                .Some(t) => return t,
+                .None => fail mono_kit.err("файл лончера $cached повреждён; переустановите Mono $self_ver"),
+            }
+        }
     }
     // 3. Running from a pack or dev repo checkout before `<version>` was installed locally.
     if std.sys.Env.var("MONO_PACK_ROOT") is .Some(raw_pr) {

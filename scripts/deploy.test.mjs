@@ -5815,7 +5815,7 @@ function makeNewInstallerFixture(t, { version = '0.115.0', tagSha = M } = {}) {
   fs.writeFileSync(path.join(claudeDir, 'plugins', 'installed_plugins.json'), '{"version":2,"plugins":{}}\n');
   const stalePackRoot = path.join(claudeDir, 'plugins', 'cache', 'mono-marketplace', 'mono', '0.114.0');
   fs.mkdirSync(stalePackRoot, { recursive: true });
-  // Simulate a Mono release run started by 0.114.0 (projectName 'Mono Agent Workflow' -> workbenchRequired: true).
+  // Simulate a Mono release run with stale 0.114.0 ready.json on disk.
   atomicJson(monoConfig, { ...readJson(f.config), projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
   f.request.root = monoRoot;
   f.request.config = monoConfig;

@@ -2,7 +2,7 @@
 
 Обычный PR пака → «влито, ждёт выпуска»; задача закрывается при слиянии.
 
-**Релизный PR** (`releaseVerification`): `scripts/pack-release.mjs verify` → QA (`<корень>/references/workbench.md#отдельная-сессия-qa`) проверяет `landing/release-verification/<tree>.json` → `publish`. В `CHANGELOG.md` перед первой `<!-- fragment: … -->` дай ≤7 строк простыми словами («Коротко»).
+**Релизный PR** (`releaseVerification`): запускай `scripts/pack-release.mjs verify` из копии самого релизного коммита, а не из установленной версии пакета (прежние версии пакета могут ожидать тесты, удалённые в новом выпуске) → QA (`<корень>/references/workbench.md#отдельная-сессия-qa`) проверяет `landing/release-verification/<tree>.json` → `publish`. В `CHANGELOG.md` перед первой `<!-- fragment: … -->` дай ≤7 строк простыми словами («Коротко»).
 
 Обновляй через `bin/mono install <VERSION>` (или совместимую прокладку `scripts/pack-update.mjs enqueue`; `<корень>/references/install.md`). Передай полный JSON-ответ как `packResult` (`code`, `outcome`/`state`, `version`, `commit`, `places`, `selected`, `machines`, `installedEverywhere`). При нескольких машинах проверь `installedEverywhere: true` (или статус всех `machines`). Сбой → `stopped` (задача открыта); откат через `bin/mono rollback` → «откатили».
 

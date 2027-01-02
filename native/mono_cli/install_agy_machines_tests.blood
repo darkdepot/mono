@@ -1434,3 +1434,67 @@ test "agy kill -9 guard: lingering agy blocks retry via .install-child.json and 
         assert mono_kit.read_text("${agy_plugin_dir(home_agy)}/VERSION")?.trim() == "0.117.0"
     }
 }
+
+test "mono-launcher: missing falls back to pack launcher; corrupted fails remote machine honestly" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-launcher-case-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home = "$root/home"
+        let fake_bin = "$root/fake-bin"
+        let c1 = "1111111111111111111111111111111111111111"
+        let pack_root = "$home/.mono/releases/$c1"
+        let marker = "$root/launcher-used.txt"
+        std.sys.Fs.make_dir_all("$pack_root/bin")?
+        std.sys.Fs.make_dir_all(fake_bin)?
+        for t in ["sh", "cat", "chmod", "mktemp", "mkdir", "rm"] { link_host_tool(fake_bin, t)? }
+        write_exec_script(root, "$fake_bin/ssh", "#!/bin/sh\nset -eu\nshift\nexec /bin/sh -s\n")?
+        mono_kit.write_atomic_text("$home/.mono/machines.json", "[{\"ssh\":\"host-b\",\"args\":[],\"path\":\"\"}]\n", 384u32, false)?
+        mono_kit.write_atomic_text("$pack_root/VERSION", "0.117.0\n", 420u32, false)?
+        mono_kit.write_atomic_text(
+            "$pack_root/bin/mono",
+            "#!/bin/sh\nprintf 'pack-launcher\\n' > '${marker}'\nprintf '{\"outcome\":\"installed\",\"version\":\"0.117.0\",\"commit\":\"$c1\",\"places\":[],\"reason\":\"\",\"machines\":[]}\\n'\n",
+            493u32,
+            false,
+        )?
+
+        let ctx = PlaceContext {
+            home: home.clone(), mono_home: "$home/.mono", releases_root: "$home/.mono/releases",
+            pointer_path: "$home/.mono/releases/current.json", pack_root: pack_root.clone(),
+            version: "0.117.0", commit: c1.clone(), is_legacy_target: false, codex_home_override: .None,
+        }
+        let cached = cached_launcher_path("$home/.mono", "0.117.0")
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("TMPDIR", root)
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+
+            // 1. Missing mono-launcher -> falls back to pack launcher (<pack_root>/bin/mono) and succeeds.
+            assert !mono_kit.exists_follow(cached)
+            let ok_res = run_remote_machines_with_timeout(ctx, true, 15_000u64)
+            assert ok_res.exit_code == 0u8 && ok_res.machines.len() == 1u64
+            let j_ok = mono_kit.parse_json(ok_res.machines[0u64])?
+            assert mono_kit.json_str(j_ok, "name") == .Some("host-b")
+            assert mono_kit.json_str(j_ok, "outcome") == .Some("installed")
+            assert mono_kit.read_text(marker)?.trim() == "pack-launcher"
+
+            // 2. Corrupted mono-launcher (broken shell script) -> honest failure on remote host.
+            mono_kit.write_atomic_text(cached, "#!/bin/sh\necho 'corrupted launcher' >&2\nexit 1\n", 493u32, true)?
+            let bad_script = run_remote_machines_with_timeout(ctx, true, 15_000u64)
+            assert bad_script.exit_code == 1u8 && bad_script.machines.len() == 1u64
+            let j_bad = mono_kit.parse_json(bad_script.machines[0u64])?
+            assert mono_kit.json_str(j_bad, "name") == .Some("host-b")
+            assert mono_kit.json_str(j_bad, "outcome") == .Some("stopped")
+
+            // 3. Corrupted mono-launcher (empty file) -> rejected cleanly instead of silently ignoring.
+            mono_kit.write_atomic_text(cached, "", 493u32, true)?
+            let bad_empty = run_remote_machines_with_timeout(ctx, true, 15_000u64)
+            assert bad_empty.exit_code == 1u8 && bad_empty.machines.len() == 1u64
+            let j_empty = mono_kit.parse_json(bad_empty.machines[0u64])?
+            assert mono_kit.json_str(j_empty, "outcome") == .Some("stopped")
+            assert (mono_kit.json_str(j_empty, "reason") ?? "").contains("повреждён")
+        }
+    }
+}

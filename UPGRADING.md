@@ -16,18 +16,21 @@ curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -
   запустите `bin/mono install <VERSION>` из копии нового тега (запуск `bin/mono install`
   из уже установленного пакета работает только начиная с `0.116.0`: в `0.115.0` и старше
   команды `install` нет).
-- **Откат (из сохранённых версий в `~/.mono/releases/`, без повторного скачивания архива Mono):**
-  `bin/mono rollback` (на прошлую версию) или `bin/mono rollback --version 0.115.0`
-  (Claude Code при откате обновляет свой каталог плагина, а другим компьютерам нужен `ssh`,
-  поэтому им сеть может понадобиться).
-- **Прежняя команда из старых разделов ниже (`scripts/pack-update.mjs enqueue` / `status` из копии `0.116.0`):**
+- **Откат (из любой папки, из сохранённых версий в `~/.mono/releases/`, без повторного скачивания архива Mono):**
+
+  ```bash
+  "$(awk -F'"' '/"packRoot"/{for(i=1;i<=NF;i++)if($i=="packRoot"){print $(i+2);exit}}' ~/.mono/releases/current.json)/bin/mono" rollback
+  ```
+
+  Для конкретной сохранённой версии добавьте `--version 0.115.0` в конец (Claude Code при откате обновляет свой каталог плагина, а другим компьютерам нужен `ssh`, поэтому им сеть может понадобиться).
+- **Прежняя команда из старых разделов ниже (`scripts/pack-update.mjs enqueue` / `status` из копии нового тега):**
   на этот выпуск работает как прокладка к `bin/mono install` и возвращает итоговый JSON сразу;
   `status` читает `~/.mono/releases/current.json`, установленные места и `~/.mono/releases/.machines-status.json`.
 
 ## Следующая версия
 
 - **Старый установщик и его обвязка удалены:** удалены скрипты прежнего установщика (`pack-install.mjs`, `workbench-install.mjs`, `workbench-operation.mjs`, `workbench-publication.mjs`, `workbench-agent.mjs`, `workbench-holders.mjs`, `workbench-products.mjs`, `workbench-profiles.mjs`, `workbench-roles.mjs`, `workbench-linear.mjs`, `codex-entry.mjs`, `host-entry.mjs`, `host-entry-core.mjs`, `verify-pack-state.mjs`, `pack-machines.mjs`). Единственный способ поставить, обновить и откатить Mono — `bin/mono install` и `bin/mono rollback` (и одна строка `curl … | sh -s -- install` выше). Прокладка `scripts/pack-update.mjs` сохранена на этот выпуск, чтобы прежняя команда обновления продолжала запускать новый установщик; старые записи (`workbench/ready.json`, `products.json`, `owners.json`, `publication.json`) на машине не трогаются и больше не требуются для выкладки, отчёта о скорости и определения сессии Workbench.
-- **Запись и проверка настроек в программе Mono (`bin/mono settings`):** команды выбора настроек, проверки и выбора режима Greptile перенесены в `bin/mono settings choose`, `bin/mono settings check` и `bin/mono settings greptile` (CLI-ветка `choose` в `scripts/settings.mjs` и файл `scripts/greptile-settings.mjs` удалены; `scripts/settings.mjs` остаётся библиотекой для остальных скриптов). Поиск открытых сессий и старых установок при записи и код выхода `4` («ждём читателя») убраны. Чтение файла старой формы не изменилось, а предложение и перепись старой формы (`--rewrite`, `--follow`) пока остаются в `node scripts/settings-check.mjs`.
+- **Запись и проверка настроек в программе Mono (`bin/mono settings`):** команды выбора настроек, проверки и выбора режима Greptile перенесены в `bin/mono settings choose`, `bin/mono settings check` и `bin/mono settings greptile` (CLI-ветка `choose` в `scripts/settings.mjs` и файл `scripts/greptile-settings.mjs` удалены и больше не требуют Node.js; `scripts/settings.mjs` остаётся библиотекой для остальных скриптов). Поиск открытых сессий и старых установок при записи и код выхода `4` («ждём читателя») убраны. Чтение файла старой формы не изменилось, а предложение и перепись старой формы (`--rewrite`, `--follow`) пока остаются в `node scripts/settings-check.mjs`.
 
 ## Обновление до 0.116.0
 

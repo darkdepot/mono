@@ -314,8 +314,12 @@ function saveRequestRecord(monoHomeDir, requestId, payload) {
   if (!requestId) return;
   try {
     const dir = path.join(monoHomeDir, 'releases', REQUESTS_DIR);
+    const dirStat = statSafe(dir);
+    if (dirStat && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) return;
     const file = path.join(dir, `${safeRequestFileName(requestId)}.json`);
     writeAtomicJsonPrivate(file, { schema: 1, savedAt: new Date().toISOString(), ...payload });
+    const postStat = statSafe(dir);
+    if (!postStat || postStat.isSymbolicLink() || !postStat.isDirectory()) return;
     const entries = fs.readdirSync(dir)
       .filter(name => name.endsWith('.json'))
       .map(name => {

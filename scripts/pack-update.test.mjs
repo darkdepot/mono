@@ -138,7 +138,7 @@ test('enqueue delegates to bin/mono install, preserves deploy/pack.md fields wit
   assert.deepEqual(seenCalls[0].args, ['install', '0.116.0', '--antigravity', '--profile', path.join(f.home, '.claude')]);
   assert.equal(seenCalls[0].legacyRoot, f.root);
 
-  // Fields read by deploy.mjs (isNewInstaller) and skills/deploy/references/pack.md
+  // Fields read by deploy.mjs and skills/deploy/references/pack.md
   assert.equal(res.code, 0);
   assert.equal(res.outcome, 'installed');
   assert.equal(res.state, 'active');
@@ -149,8 +149,8 @@ test('enqueue delegates to bin/mono install, preserves deploy/pack.md fields wit
   assert.deepEqual(res.selected, { tag: 'v0.116.0', commit: COMMIT_A });
   assert.deepEqual(res.machines, []);
   assert.equal(res.installedEverywhere, true);
-  assert.equal(Object.hasOwn(res, 'operationId'), false, 'must stay compatible with deploy.mjs isNewInstaller');
-  assert.equal(Object.hasOwn(res, 'workbench'), false, 'must stay compatible with deploy.mjs isNewInstaller');
+  assert.equal(Object.hasOwn(res, 'operationId'), false, 'must not emit removed legacy operationId field');
+  assert.equal(Object.hasOwn(res, 'workbench'), false, 'must not emit removed legacy workbench field');
   assert.match(res.summary, /Mono обновлён до 0\.116\.0/);
 
   // Nothing created or rewritten under workbench/
@@ -675,4 +675,18 @@ test('MONO-1539: removed failed machine no longer keeps status failed, and .pack
   const reqDir = path.join(f.home, '.mono', 'releases', '.pack-update-requests');
   const kept = fs.readdirSync(reqDir).filter(name => name.endsWith('.json'));
   assert.ok(kept.length <= 20, `expected <= 20 request records, got ${kept.length}`);
+
+  // If .pack-update-requests is a symlink, never prune or write through it.
+  const externalDir = path.join(f.tmp, 'external-requests');
+  fs.mkdirSync(externalDir, { recursive: true });
+  for (let i = 0; i < 25; i++) {
+    fs.writeFileSync(path.join(externalDir, `keep-${String(i).padStart(2, '0')}.json`), '{}\n');
+  }
+  fs.rmSync(reqDir, { recursive: true, force: true });
+  fs.symlinkSync(externalDir, reqDir);
+  await enqueueUpdateEverywhere(
+    { root: f.root, tag: 'v0.116.0', commit: COMMIT_A, requestId: 'req-symlink', home: f.home, env: { HOME: f.home } },
+    { runInstaller: stubRun },
+  );
+  assert.equal(fs.readdirSync(externalDir).filter(name => name.endsWith('.json')).length, 25);
 });

@@ -10,8 +10,12 @@ curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -
 
 - **With Antigravity:** append `--antigravity` (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install --antigravity`).
 - **Specific version:** append the version number (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install <VERSION>`), or run `bin/mono install <VERSION>` from a checkout of the new tag (running `bin/mono install` from an installed release works starting with `0.116.0`; `0.115.0` and older do not have `install`).
-- **Rollback (from saved releases under `~/.mono/releases/`, without re-downloading the Mono archive):** `bin/mono rollback` (previous version) or `bin/mono rollback --version 0.115.0` (Claude Code refreshes its plugin catalog during rollback, and other machines need `ssh`, so network access may still be required).
-- **Legacy compatibility shim (`scripts/pack-update.mjs` from a `0.116.0` checkout):** `node "$TAG_COPY/scripts/pack-update.mjs" enqueue ...` delegates directly to `bin/mono install` and prints the final JSON result; `status` reads `~/.mono/releases/current.json`, installed places, and `~/.mono/releases/.machines-status.json`.
+- **Rollback (works from any directory using the installed release in `~/.mono/releases/current.json`, without re-downloading the Mono archive):**
+  ```bash
+  "$(awk -F'"' '/"packRoot"/{for(i=1;i<=NF;i++)if($i=="packRoot"){print $(i+2);exit}}' ~/.mono/releases/current.json)/bin/mono" rollback
+  ```
+  Append `--version 0.115.0` to return to a specific saved version (Claude Code refreshes its plugin catalog during rollback, and other machines need `ssh`, so network access may still be required).
+- **Legacy compatibility shim (`scripts/pack-update.mjs` from a checkout of the target tag):** `node "$TAG_COPY/scripts/pack-update.mjs" enqueue ...` delegates directly to `bin/mono install` and prints the final JSON result; `status` reads `~/.mono/releases/current.json`, installed places, and `~/.mono/releases/.machines-status.json`.
 
 ## System Requirements (macOS)
 
