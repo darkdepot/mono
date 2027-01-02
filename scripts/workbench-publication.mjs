@@ -245,7 +245,6 @@ export function preparePublication({
     packRoots[profile] = dir;
   }
   const profiles = Object.keys(packRoots).sort();
-  if (!profiles.length) throw new Error('в публикации нет профилей Claude');
   // T7 (П5): Carry forward unresolved Codex incompatibility across subsequent forward П4 upgrades
   // while Codex remains deferred on an older version; rollbacks pass inheritCodexIncompat: false
   // so restoring a compatible prior version never inherits the failed newer release's ban.

@@ -1427,3 +1427,28 @@ test('MONO-1374: inspectCodexLocalState selects highest semver across 3-digit ve
   assert.equal(withRef.ref, 'v0.99.0');
   assert.equal(withRef.activeVersion, '0.99.0');
 });
+
+test('MONO-1520-R2-queue: enqueueBackgroundUpdate refuses target <0.114.0 immediately when only one agent is present', t => {
+  const f = makeWorkspace(t, 'mono-pack-update-old-one-agent-');
+  fs.rmSync(path.join(f.binDir, 'claude'), { force: true });
+  const codexBin = path.join(f.binDir, 'codex');
+  fs.writeFileSync(codexBin, '#!/bin/sh\necho codex-cli\n', { mode: 0o755 });
+  const envCodexOnly = { ...f.env, PATH: `${f.binDir}:/usr/bin:/bin` };
+  const requestsDir = path.join(f.root, 'workbench/updates/requests');
+
+  assert.throws(
+    () => enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: 'v0.113.1', home: f.home, env: envCodexOnly }, { launchMode: 'none' }),
+    /эта версия работает только с Claude и Codex вместе/u,
+  );
+  assert.equal(fs.existsSync(requestsDir), false, 'refused enqueue must not create update queue directory');
+
+  // Claude-only without recorded Codex place is also refused immediately.
+  fs.rmSync(codexBin, { force: true });
+  fs.rmSync(f.codex, { recursive: true, force: true });
+  fs.writeFileSync(path.join(f.binDir, 'claude'), '#!/bin/sh\necho claude\n', { mode: 0o755 });
+  assert.throws(
+    () => enqueueBackgroundUpdate({ root: f.root, repo: f.repo, config: f.config, tag: 'v0.113.1', home: f.home, env: envCodexOnly }, { launchMode: 'none' }),
+    /эта версия работает только с Claude и Codex вместе/u,
+  );
+  assert.equal(fs.existsSync(requestsDir), false);
+});

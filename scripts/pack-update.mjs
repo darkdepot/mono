@@ -25,7 +25,7 @@ import {
   withWorkingGitPath,
 } from './runtime.mjs';
 import { inspectCodexLocalState, isChatGptOrCodexProcess } from './pack-catalog.mjs';
-import { antigravityBusy, installAntigravity, installPack, parsePackCliArgs } from './pack-install.mjs';
+import { antigravityBusy, assertOldVersionAgents, installAntigravity, installPack, parsePackCliArgs } from './pack-install.mjs';
 import { readCurrentRelease, withPointerLock } from './pack-releases.mjs';
 import {
   AGENT_MAX_BOOTOUT_ATTEMPTS,
@@ -286,6 +286,9 @@ export function enqueueBackgroundUpdate(input = {}, overrides = {}) {
   const envCodexHome = env.CODEX_HOME ? resolvedLocation(path.resolve(env.CODEX_HOME)) : null;
   const codexHome = input.codexHome ?? (envCodexHome === resolvedLocation(path.join(home, '.codex')) ? null : envCodexHome);
   const normalized = normalizeUpdateRequest({ ...input, codexHome, ownCopy }, { home });
+  assertOldVersionAgents({
+    version: normalized.version, root: normalized.root, home, env, removePlaces: normalized.removePlaces,
+  });
   const root = normalized.root;
   const copyOf = id => readRegularJson(updateRequestPath(root, id))?.repo;
   durableDirectory(path.join(updatesRootDir(root), 'requests'));
