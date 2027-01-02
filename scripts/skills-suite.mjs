@@ -90,16 +90,25 @@ function testDesignHome({designMemoryFile: file, cwd}) {
 // latin1 keeps every byte apart: a damaged video must not read as the same text.
 const fileDigest=file=>rubricDigest(fs.readFileSync(file,'latin1'));
 
-function traceStageStarts(host, trace, { stageStartLine = 0, endLine } = {}) {
-  if (!trace || !fs.existsSync(trace)) return [];
+function traceStageStarts(host, trace, { stageStartLine = 0, endLine, projectId } = {}) {
+  if (!trace || !fs.existsSync(trace) || !uuid(projectId)) return [];
   try {
     const data = nativeRecords(host, trace, endLine);
     const starts = [];
     for (const call of data.calls) {
       if (call.name !== stageDriverTool || call.line < stageStartLine) continue;
       const res = resultFor(host, call, data.rows);
-      if (res.value?.driverIntercepted === true && typeof res.input?.stage === 'string') {
-        starts.push({ stage: res.input.stage, projectId: res.input.projectId ?? null, line: call.line });
+      const inputStage = res.input?.stage;
+      const inputProject = res.input?.projectId;
+      if (
+        res.value?.driverIntercepted === true &&
+        typeof inputStage === 'string' &&
+        res.value?.stage === inputStage &&
+        uuid(inputProject) &&
+        res.value?.projectId === inputProject &&
+        inputProject === projectId
+      ) {
+        starts.push({ stage: inputStage, projectId: inputProject, line: call.line });
       }
     }
     return starts;
@@ -108,32 +117,84 @@ function traceStageStarts(host, trace, { stageStartLine = 0, endLine } = {}) {
   }
 }
 
-const defaultVerify = async ({ run, runRequest, project, outputDir, resumeEvidence }) => {
-  const starts = traceStageStarts(runRequest.host, run?.trace, { stageStartLine: run?.stageStartLine ?? 0, endLine: run?.endLine });
+function loadReviewEntries(reviewFile) {
+  if (!reviewFile) return null;
+  const raw = json(reviewFile);
+  const list = Array.isArray(raw) ? raw : [raw];
+  return list.map((entry, idx) => {
+    const scenario = typeof entry?.scenario === 'string' ? entry.scenario.trim() : '';
+    const status = entry?.status;
+    const reason = typeof entry?.reason === 'string' ? entry.reason.trim() : '';
+    const url = typeof entry?.url === 'string' ? entry.url.trim() : '';
+    const host = entry?.host === undefined ? undefined : String(entry.host).trim();
+    if (!scenario || !['passed', 'failed'].includes(status) || !reason || /[\r\n]/.test(reason) || !/^https?:\/\/\S+$/.test(url)) {
+      throw new Error(`invalid review entry at index ${idx}: scenario, status (passed|failed), single-line reason and url required`);
+    }
+    return { scenario, status, reason, url, ...(host ? { host } : {}) };
+  });
+}
+
+function findReviewEntry(entries, unitId, scenarioKey, host) {
+  if (!entries) return null;
+  const fullId = `${unitId}:${scenarioKey}:${host}`;
+  const exact = entries.filter(e => e.scenario === fullId);
+  if (exact.length > 1) throw new Error(`duplicate review entry for ${fullId}`);
+  if (exact.length === 1) return exact[0];
+  const short = entries.filter(e => e.scenario === scenarioKey && (!e.host || e.host === host));
+  if (short.length > 1) throw new Error(`ambiguous review entry for ${fullId}`);
+  return short[0] ?? null;
+}
+
+const defaultVerify = async ({ run, runRequest, project, outputDir, resumeEvidence, review }) => {
+  const projectId = project?.id ?? project?.uuid ?? null;
+  const tracedStarts = traceStageStarts(runRequest.host, run?.trace, {
+    stageStartLine: run?.stageStartLine ?? 0,
+    endLine: run?.endLine,
+    projectId,
+  });
   const reviewEvidence = resumeEvidence ?? path.join(outputDir, 'review-evidence.json');
+  let starts = tracedStarts;
   if (resumeEvidence) {
     const saved = json(resumeEvidence);
-    const mergedStarts = starts.length ? starts : (Array.isArray(saved.starts) ? saved.starts : []);
+    if (!starts.length && Array.isArray(saved.starts) && uuid(projectId)) {
+      starts = saved.starts.filter(s => typeof s?.stage === 'string' && s.projectId === projectId);
+    }
+  } else {
+    fs.mkdirSync(outputDir, { recursive: true });
+    fs.writeFileSync(reviewEvidence, JSON.stringify({
+      host: runRequest.host,
+      trace: run?.trace ?? null,
+      project: project ?? null,
+      starts,
+      verified: Boolean(review && run?.status !== 'failed'),
+      ...(review ? { review } : {}),
+      request: { project: project ?? null, projectName: runRequest.context?.projectName ?? null },
+    }, null, 2) + '\n');
+  }
+  if (run?.status === 'failed') {
     return {
-      status: run?.status === 'failed' ? 'failed' : 'unverified',
-      reason: run?.status === 'failed' ? (run.reason ?? 'stage failed') : 'Linear records require manual verification (skills-records removed)',
-      starts: mergedStarts,
+      status: 'failed',
+      reason: run.reason ?? 'stage failed',
+      starts,
       reviewEvidence,
-      unverifiedRecordsOnly: run?.status === 'passed',
+      ...(review ? { review } : {}),
+      unverifiedRecordsOnly: false,
     };
   }
-  fs.mkdirSync(outputDir, { recursive: true });
-  fs.writeFileSync(reviewEvidence, JSON.stringify({
-    host: runRequest.host,
-    trace: run?.trace ?? null,
-    project: project ?? null,
-    starts,
-    verified: false,
-    request: { project: project ?? null, projectName: runRequest.context?.projectName ?? null, dumpDir: null },
-  }, null, 2) + '\n');
+  if (review) {
+    return {
+      status: review.status,
+      reason: review.reason,
+      url: review.url,
+      review,
+      starts,
+      reviewEvidence,
+      unverifiedRecordsOnly: false,
+    };
+  }
   return {
-    status: run?.status === 'failed' ? 'failed' : 'unverified',
-    reason: run?.status === 'failed' ? (run.reason ?? 'stage failed') : 'Linear records require manual verification (skills-records removed)',
+    status: 'unverified',
+    reason: 'Linear records require manual verification (skills-records removed)',
     starts,
     reviewEvidence,
     unverifiedRecordsOnly: run?.status === 'passed',
@@ -155,14 +216,22 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
     if(!chain||JSON.stringify(selection.units[0].scenarios)!==JSON.stringify(chain)||selection.units[0].target!==chain[0])throw new Error('release selection differs from the complete catalog plan');
   }
   const live=release||request.live===true;
-  const releaseDesignStart=(previous,next,parentContinues)=>previous?.stage==='design'&&previous.status==='passed'&&(release&&next==='tech-evaluation'||parentContinues);
+  const stageReady=previous=>previous?.status==='passed'||(previous?.runStatus==='passed'&&previous?.records?.unverifiedRecordsOnly===true);
+  const hasStageSignal=(previous,nextStage,currentProject)=>{
+    const expectedId=currentProject?.id??currentProject?.uuid??null;
+    return Boolean(previous?.records?.starts?.some(signal=>
+      signal.stage===nextStage&&
+      (signal.projectId===undefined||(uuid(expectedId)&&signal.projectId===expectedId))
+    ));
+  };
+  const releaseDesignStart=(previous,next,parentContinues)=>previous?.stage==='design'&&stageReady(previous)&&(release&&next==='tech-evaluation'||parentContinues);
   const proof=request.workspaceProof ?? MONOTEST_WORKSPACE_PROOFS.default;
   if (!isPinnedMonoTestWorkspaceProof(proof)) throw new Error('suite requires the pinned Mono Test workspace proof');
   if (request.mcpServers?.paper) throw new Error('Paper must be configured through the file guard');
   const expected=selection.units.flatMap(unit=>selection.hosts.flatMap(host=>unit.scenarios.map(key=>scenarioExpectation(unit.id,key,host))));
   if (JSON.stringify(expected) !== JSON.stringify(selection.expectedItems)) throw new Error('saved expected items do not match selected units');
-  const {resume,prepareReview,recordBindings,...executionRequest}=request;
-  if(prepareReview&&!resume)throw new Error('review preparation requires saved suite evidence');
+  const {resume,reviewFile,...executionRequest}=request;
+  const reviewEntries=loadReviewEntries(reviewFile);
   const requestDigest=rubricDigest({request:executionRequest,selection}),stateFile=path.join(request.outputDir,'suite-state.json');
   let saved={results:[],revision:0,startedAt};
   if(resume) {
@@ -173,9 +242,6 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
     fs.mkdirSync(request.outputDir); // never overwrite an earlier run
     fs.writeFileSync(path.join(request.outputDir,'expected-items.json'),JSON.stringify(selection.expectedItems,null,2)+'\n',{flag:'wx'});
   }
-  // Preparation annotates one saved stage, never all earlier chain results.
-  const preparationTargets=typeof prepareReview==='string'?[prepareReview]:prepareReview?Object.keys(recordBindings??{}).filter(key=>saved.results.some(item=>`${item.unit}:${item.scenario}:${item.host}`===key&&item.records?.status!=='passed')):[];
-  if(prepareReview&&(preparationTargets.length!==1||!saved.results.some(item=>`${item.unit}:${item.scenario}:${item.host}`===preparationTargets[0])))throw new Error('review preparation requires exactly one saved stage binding target');
   const checkpoints=[];
   const saveState=()=>{
     const payload={requestDigest,revision:saved.revision+(resume?1:0),startedAt:saved.startedAt,results:[...checkpoints,...saved.results.filter(old=>!checkpoints.some(current=>current.unit===old.unit&&current.scenario===old.scenario&&current.host===old.host))],exportLeftovers:[...exportLeftovers]};
@@ -204,8 +270,7 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
     for (const [position,key] of unit.scenarios.entries()) {
       const outputDir=path.join(request.outputDir,`${unit.id}-${host}-${position}`);
       let result,paperLog,runRequest,scenario,observedProject,seedProject,recording;const stageStart=Date.now();
-      const prior=saved.results.find(r=>r.unit===unit.id&&r.scenario===key&&r.host===host);
-      if(prepareReview&&!prior)break;
+      const prior=saved.results.find(r=>r.unit===unit.id&&r.scenario===key&&r.host===host&&r.runRequest);
       let continueSession,continued;
       try {
         // A same-session scenario hands its conversation to the next stage, as
@@ -223,14 +288,12 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
           if(runRequest.designHome!==designHome)throw new Error('saved Design home differs from test home');
           observedProject=prior.project;project=observedProject??project;
           if(result.status==='passed') {chainExchanges.push(...result.check.exchanges);checkEndings(chainExchanges);}
-          const prevReady=previousResult?.status==='passed'||(previousResult?.runStatus==='passed'&&previousResult?.records?.unverifiedRecordsOnly===true);
-          if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,scenario.stage,parentContinues())&&(!prevReady||!previousResult.records?.starts?.some(signal=>signal.stage===scenario.stage)))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
+          if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,scenario.stage,parentContinues())&&(!stageReady(previousResult)||!hasStageSignal(previousResult,scenario.stage,project)))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
         } else {
         manifestDir ??= fs.mkdtempSync(path.join(request.cwd,`.mono-skills-${request.runId}-`));
         scenario=catalog.scenarios.get(key);
-        const prevReady=previousResult?.status==='passed'||(previousResult?.runStatus==='passed'&&previousResult?.records?.unverifiedRecordsOnly===true);
         if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,catalog.scenarios.get(key)?.stage,parentContinues())) {
-          if(!prevReady||!previousResult.records?.starts?.some(signal=>signal.stage===scenario.stage))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
+          if(!stageReady(previousResult)||!hasStageSignal(previousResult,scenario.stage,project))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
         }
         if (!scenario) throw new Error(`selected scenario removed: ${key}`);
         const flow=scenario.hosts[host];
@@ -314,17 +377,21 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
       if(result && runRequest && scenario && !(live&&!prior&&!recording)){
         try{
           if(prior&&!prior.reviewEvidence)throw new Error('saved native review evidence missing; resume refused');
-          const prepareTarget=Boolean(prepareReview&&preparationTargets[0]===`${unit.id}:${key}:${host}`);
-          const records=prepareReview&&prior&&!prepareTarget?prior.records:await verify({run:result,runRequest,scenario,project:observedProject??project??seedProject,outputDir:outputDir+'-records',bindingsFile:recordBindings?.[`${unit.id}:${key}:${host}`],forwardEvidence:[...forwardEvidence],...(prior?{resumeEvidence:prior.reviewEvidence,prepareReview:prepareTarget}: {})});
+          const review=findReviewEntry(reviewEntries,unit.id,key,host);
+          const records=await verify({run:result,runRequest,scenario,project:observedProject??project??seedProject,outputDir:outputDir+'-records',review,forwardEvidence:[...forwardEvidence],...(prior?{resumeEvidence:prior.reviewEvidence}: {})});
           if(!records.stop)checkPack(request.packRoot,selection.head);
           result={...result,records,status:result.status==='failed'||records.status==='failed'?'failed':result.status!=='passed'||records.status!=='passed'?'unverified':'passed'};
-          // Non-target results are preserved during preparation. Certification
-          // must use ordinary resume, which revalidates every saved capture.
-          if(prepareTarget&&result.status==='passed')result={...result,status:'unverified',reason:'review preparation requires ordinary resume before certification'};
         }catch(error){result={...result,status:result.status==='failed'||prior?.records?.status==='failed'?'failed':'unverified',records:{...prior?.records,status:prior?.records?.status==='failed'?'failed':'unverified',reason:error.message}};}
       }
       if(recording)try{
-        let card;try{card=resultCard(result.records.reviewEvidence);}catch(error){card=`Свежее чтение Mono Test не получено: ${error.message}`;}
+        const evidencePath=result.records?.reviewEvidence;
+        let card;
+        if(typeof evidencePath==='string'&&evidencePath){
+          try{card=resultCard(evidencePath,result.records?.review??null);}
+          catch(error){card=`Свежее чтение Mono Test не получено: ${error.message}`;}
+        }else{
+          card=`Итог прогона Mono Test\n\nПроект: ${observedProject?.name??project?.name??projectName}\nПроверка записей: ${result.status}`;
+        }
         stageRun.video=await recorder.finish(recording,card);result={...result,video:stageRun.video};
       }catch(error){
         // A resume must see the same verdict, so the saved run carries it too.
@@ -340,8 +407,7 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
       else checkpoints.push({unit:unit.id,scenario:key,host,run:stageRun,runRequest,project:observedProject??project??seedProject,reviewEvidence:result.records?.reviewEvidence??prior?.reviewEvidence,records:result.records,files});
       saveState();
       if(result.records?.stop)break runs;
-      const chainReady=result.status==='passed'||(stageRun?.status==='passed'&&result.records?.unverifiedRecordsOnly===true);
-      if (result.status === 'failed'||previousResult.anchored&&!chainReady) break;
+      if (result.status === 'failed'||previousResult.anchored&&!stageReady(previousResult)) break;
     }
   }
   const items=selection.expectedItems.map(expected=>{

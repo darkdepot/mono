@@ -85,15 +85,34 @@ function readDumpSummary(root, project) {
 }
 
 // The last screen comes from the independent fresh read, not from the session.
-export function resultCard(reviewEvidence){
-  const {request}=JSON.parse(fs.readFileSync(reviewEvidence,'utf8'));
-  const {project,projectComments,documents,issues}=readDumpSummary(request.dumpDir,request.project);
-  if(!project)return `Свежее чтение Mono Test\n\nПроекта ${request.projectName} нет.`;
-  const excerpt=text=>(text??'').split('\n').filter(line=>line.trim()).slice(0,10).map(line=>'  '+line.slice(0,110)).join('\n');
-  const latest=projectComments.toSorted((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt))).at(-1);
-  return ['Свежее чтение Mono Test','',`Проект: ${project.name}`,`Статус: ${project.status?.name??project.status}`,`Ссылка: ${project.url}`,'',
-    'Описание:',excerpt(project.description),'',`Документы: ${documents.map(d=>d.title).join('; ')||'нет'}`,`Задачи: ${issues.map(i=>`${i.id} ${i.title}`).join('; ').slice(0,300)||'нет'}`,
-    ...(latest?['','Последняя запись в проекте:',excerpt(latest.body)]:[])].join('\n');
+export function resultCard(reviewEvidence, review = null){
+  if(typeof reviewEvidence!=='string'||!reviewEvidence)throw new Error('reviewEvidence path required');
+  const evidence=JSON.parse(fs.readFileSync(reviewEvidence,'utf8'));
+  const request=evidence.request??{};
+  if(typeof request.dumpDir==='string'&&request.dumpDir){
+    const {project,projectComments,documents,issues}=readDumpSummary(request.dumpDir,request.project);
+    if(!project)return `Свежее чтение Mono Test\n\nПроекта ${request.projectName} нет.`;
+    const excerpt=text=>(text??'').split('\n').filter(line=>line.trim()).slice(0,10).map(line=>'  '+line.slice(0,110)).join('\n');
+    const latest=projectComments.toSorted((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt))).at(-1);
+    return ['Свежее чтение Mono Test','',`Проект: ${project.name}`,`Статус: ${project.status?.name??project.status}`,`Ссылка: ${project.url}`,'',
+      'Описание:',excerpt(project.description),'',`Документы: ${documents.map(d=>d.title).join('; ')||'нет'}`,`Задачи: ${issues.map(i=>`${i.id} ${i.title}`).join('; ').slice(0,300)||'нет'}`,
+      ...(latest?['','Последняя запись в проекте:',excerpt(latest.body)]:[])].join('\n');
+  }
+  const project=evidence.project??request.project??null;
+  const verdict=review??evidence.review??null;
+  const lines=['Итог прогона Mono Test',''];
+  if(project){
+    lines.push(`Проект: ${project.name??request.projectName??'без имени'}`);
+    if(project.url)lines.push(`Ссылка: ${project.url}`);
+  }else{
+    lines.push(`Проекта ${request.projectName??'без имени'} нет.`);
+  }
+  if(verdict){
+    lines.push('',`Проверка записей: ${verdict.status}`,`Причина: ${verdict.reason}`,`Запись: ${verdict.url}`);
+  }else{
+    lines.push('','Проверка записей: не проверено (читается напрямую в Linear)');
+  }
+  return lines.join('\n');
 }
 
 export async function finishRecording({dir,cast,socket,closed,close},card){
