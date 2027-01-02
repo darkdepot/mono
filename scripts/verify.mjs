@@ -255,6 +255,7 @@ const steps = [
   { id: "claude-login", weight: 1, label: "node --test Claude login", cmd: "node", cmdArgs: ["--test", "scripts/claude-login.test.mjs"] },
   { id: "skills", weight: [13, 15, 11, 13, 16], shards: 5, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-release.test.mjs", "scripts/skills-live.test.mjs"] },
   { id: "skills-continuation", weight: 2, label: "node --test skills continuation", cmd: "node", cmdArgs: ["--test", "scripts/skills-continuation.test.mjs"] },
+  { id: "mono-skills-parity", weight: 2, label: "node --test native skills parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-skills-parity.test.mjs"] },
   { id: "sim-seats", weight: [10, 7, 10], shards: 3, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
   { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-video.test.mjs", "scripts/qa-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-workspace.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
@@ -706,8 +707,8 @@ if (options.machine === undefined && process.platform === "darwin") {
 }
 
 const NATIVE_TEST_STEPS = new Set([
-  "docs-check-test", "mono-checks-parity", "mono-qa-parity", "qa", "deploy",
-  "validate-workflow-test", "wiki-sync", "codex-entry", "delivery-runtime", "verify-plan",
+  "docs-check-test", "mono-checks-parity", "mono-qa-parity", "mono-skills-parity",
+  "qa", "deploy", "validate-workflow-test", "wiki-sync", "codex-entry", "delivery-runtime", "verify-plan",
 ]);
 const isNativeStep = (step) => step.cmd === "bin/mono";
 const isNativeParityStep = (step) => NATIVE_TEST_STEPS.has(step.step ?? step.id);

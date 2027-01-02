@@ -4,10 +4,11 @@
 
 ## Скрипты и команды
 
-- Выбор сценариев: `node scripts/skills-select.mjs <request.json>` (учитывает `perChange`; `purpose: "release"` выбирает одну выпускную цепочку из 6 сценариев этапов, `purpose: "acceptance"` — все 25 сценариев каталога).
+- Выбор сценариев: `bin/mono skills select <request.json>` (учитывает `perChange`; `purpose: "release"` выбирает одну выпускную цепочку из 6 сценариев этапов, `purpose: "acceptance"` — все 25 сценариев каталога).
 - Одиночный сценарий: `node scripts/skills-run.mjs <request.json>`.
 - Набор и цепочки: `node scripts/skills-suite.mjs <request.json>`.
-- Оффлайн-проверка следа: `node scripts/skills-trace.mjs <request.json>` и `node scripts/skills-probe.mjs <request.json>`.
+- Оффлайн-проверка следа: `bin/mono skills trace <request.json>` и `bin/mono skills probe <request.json>`.
+- Проверка каталога и отчёты: `bin/mono skills catalog <index.json>` и `bin/mono skills report <request.json>`.
 - Коды выхода всех CLI: `0` (`passed`), `1` (`failed`), `2` (`unverified`).
 
 ## Запрос и изоляция
@@ -35,5 +36,4 @@
 
 - **Выпуск (`purpose: "release"`):** полная цепочка `Idea → Research → Discovery → Design → Tech Evaluation → Handoff` на каждый хост в свежем проекте `monotest`.
 - **Четыре клиента:** Claude Code terminal (`tmux`), Codex CLI (`tmux`), Claude Code Desktop, Codex app. Терминальные клиенты дают след и видео `<этап>-recording/session.mp4`; Desktop и Codex app сначала проходят пробу изоляции (`monotest` виден, рабочий Linear скрыт).
-- **Ключ приёмки (`evals/scenarios/acceptance/key.json`):** проверяет наблюдаемое условие каждого дефекта; снимки Desktop и Codex app обязательны.
 - Итог проверки скиллов (`suite-result.json`, время в мс, уникальные задачи `monotest`, таблица 4 клиентов и `manualRemoval`, если было) включается в общий отчёт QA.

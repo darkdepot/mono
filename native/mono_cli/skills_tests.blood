@@ -1,0 +1,65 @@
+namespace mono_cli
+
+test "cli skills subcommand dispatcher, flags, trace, probe, catalog, and report" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        assert dispatch(["skills", "--help"]) == 0u8
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("Usage: mono skills <subcommand>")
+        assert help.contains("catalog")
+        assert help.contains("select")
+        assert help.contains("trace")
+        assert help.contains("probe")
+        assert help.contains("report")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["skills"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing subcommand")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["skills", "bogus"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown subcommand 'bogus'")
+
+        // Duplicate and unknown flags fail with usage code 2
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["skills", "probe", "--text", "--text", "/r.json"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("duplicate flag")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["skills", "trace", "--unknown", "/r.json"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown argument")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["skills", "report", "--release", "--card", "/r.json"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("conflicting report mode")
+
+        // Trace and probe end-to-end on MemFs
+        let trace_lines: Vec<str> = [
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Что: колонка.\\nПринимаем?\"}]}}",
+            "{\"type\":\"result\",\"subtype\":\"success\"}",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"да\"}]}}",
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Записал.\"}]}}",
+            "{\"type\":\"result\",\"subtype\":\"success\"}",
+        ]
+        std.sys.write_text("/t.jsonl", "${std.text.join(trace_lines, "\n")}\n")?
+        std.sys.write_text("/req.json", "{\"host\":\"claude\",\"trace\":\"/t.jsonl\",\"expectedReplies\":[{\"id\":\"idea\",\"stage\":\"idea\",\"role\":\"approval\",\"asksStart\":false,\"summary\":[\"Что:\"],\"question\":\"Принимаем?\",\"reply\":\"да\",\"intent\":\"agree\",\"outcome\":{\"approval\":true,\"startNext\":false},\"response\":[\"Записал.\"]}]}")?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["skills", "trace", "/req.json"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"status\": \"passed\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["skills", "probe", "--text", "/req.json"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"check\": \"text-turns\"")
+
+        // Missing file in probe outputs unverified JSON with exit 2
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["skills", "probe", "/missing.json"]) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"status\": \"unverified\"")
+
+        // Report --release and --card
+        std.sys.write_text("/suite.json", "{\"status\":\"passed\",\"durationMs\":100,\"monotestTasks\":1,\"items\":[],\"results\":[]}")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["skills", "report", "--release", "/suite.json"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("# Выпуск скиллов")
+    }
+}
