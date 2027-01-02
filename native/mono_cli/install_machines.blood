@@ -350,7 +350,7 @@ priv fn write_tracked_ssh_groups(releases_root: str, entries: Vec<SshGroupEntry>
     if (try mono_kit.write_atomic_text(file, out.finish(), mono_kit.MODE_FILE_PRIVATE, false)) is .Err(_) { () }
 }
 
-pub fn kill_tracked_ssh_groups(releases_root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn kill_tracked_ssh_groups(releases_root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if releases_root.is_empty() { return }
     let file = std.path.join_in(.Posix, releases_root, INSTALL_SSH_GROUPS_FILE)
     let .Some(val) = read_regular_json_opt(file) else { return }
@@ -365,9 +365,9 @@ pub fn kill_tracked_ssh_groups(releases_root: str) needs { std.sys.Fs, std.sys.E
                     let row = items[i]
                     let pid = mono_kit.json_u64(row, "pid") ?? 0u64
                     let rec_start = mono_kit.json_str(row, "procStart") ?? ""
-                    if pid > 0u64 && is_pid_alive(pid) {
+                    if pid > 0u64 && !rec_start.is_empty() && is_pid_alive(pid) {
                         let live_start = probe_pid_lstart(pid)
-                        if rec_start.is_empty() || live_start == .Some(rec_start) {
+                        if live_start == .Some(rec_start) {
                             if (try mono_kit.run_cmd("/bin/sh", ["-c", "kill -9 -- -\"$$1\" \"$$1\" 2>/dev/null || :", "_", "$pid"], mono_kit.RunOptions { timeout_ms: 5_000u64 })) is .Err(_) { () }
                         }
                     }
@@ -418,8 +418,10 @@ priv fn run_remote_jobs_concurrent(
             .Ok(child) => {
                 let cpid = child.pid().to_u64()
                 if cpid > 0u64 {
-                    tracked_groups.push(SshGroupEntry { pid: cpid, proc_start: probe_pid_lstart(cpid) ?? "" })
-                    write_tracked_ssh_groups(releases_root, tracked_groups)
+                    if probe_pid_lstart(cpid) is .Some(lstart) {
+                        tracked_groups.push(SshGroupEntry { pid: cpid, proc_start: lstart })
+                        write_tracked_ssh_groups(releases_root, tracked_groups)
+                    }
                 }
                 active.push(ActiveRemote {
                     idx,

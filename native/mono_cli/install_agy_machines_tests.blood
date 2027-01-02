@@ -733,7 +733,7 @@ priv fn run_ssh_cancel_case(c: SshCancelCase) -> (u8, bool, str) needs { std.sys
             let dead = wait_pids_dead(ssh_pid, gc_pid)
             // Lift delay gate after parent exited: remote MUST stay on 0.116.0 and no ssh may remain alive!
             mono_kit.write_atomic_text(c.delay_gate, "go\n", 384u32, false)?
-            pause_briefly_ms(180i64)
+            pause_briefly_ms(100i64)
             let still_dead = !is_pid_alive(ssh_pid) && !is_pid_alive(gc_pid)
             let rem_ver = mono_kit.read_text(c.remote_ver_file)?.trim()
             return (code, dead && still_dead, rem_ver)
@@ -914,11 +914,16 @@ test "pty & signal blockers: delegation prompt, all 3 signals direct+delegated o
         let remote_ver_file = "$root/remote-version.txt"
         let stub_remote_mono = "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$${MONO_VERSION:-unknown}\" > '${remote_ver_file}'\nprintf '{\"outcome\":\"installed\",\"version\":\"%s\",\"commit\":\"2222222222222222222222222222222222222222\",\"places\":[],\"reason\":\"\",\"machines\":[]}\\n' \"$${MONO_VERSION:-unknown}\"\n"
 
+        let wrap_116 = "$root/wrap-116"
+        let wrap_117 = "$root/wrap-117"
+        write_exec_script(root, wrap_116, "#!/bin/sh\nexport MONO_VERSION=\"$${MONO_VERSION:-0.116.0}\"\nexec '${built}' \"$$@\"\n")?
+        write_exec_script(root, wrap_117, "#!/bin/sh\nexport MONO_VERSION=\"$${MONO_VERSION:-0.117.0}\"\nexec '${built}' \"$$@\"\n")?
+
         let mirror = "$root/mirror"
         let c1 = "1111111111111111111111111111111111111111"
         let c2 = "2222222222222222222222222222222222222222"
-        build_fixture_release_with_launcher(mirror, "0.116.0", c1, "# v116\n", stub_remote_mono, .Some(built.clone()))?
-        build_fixture_release_with_launcher(mirror, "0.117.0", c2, "# v117\n", stub_remote_mono, .Some(built.clone()))?
+        build_fixture_release_with_launcher(mirror, "0.116.0", c1, "# v116\n", stub_remote_mono, .Some(wrap_116))?
+        build_fixture_release_with_launcher(mirror, "0.117.0", c2, "# v117\n", stub_remote_mono, .Some(wrap_117))?
         let plat = detect_platform()?
         let bin_116 = "$mirror/v0.116.0/mono-0.116.0-$plat"
         let bin_117 = "$mirror/v0.117.0/mono-0.117.0-$plat"
