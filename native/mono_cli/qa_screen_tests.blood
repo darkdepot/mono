@@ -1,0 +1,51 @@
+namespace mono_cli
+
+priv fn run_qa_cli_captured(args: Vec<str>) -> (u8, str, str) fails { std.Malformed } {
+    let full: Vec<str> = ["qa"]
+    for a in args { full.push(a.clone()) }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        let code = dispatch(full)
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "mono qa screen commands enforce flags, --help, --session, and mutual exclusion" {
+    // qa --help lists screen-accept with <state>/<point>; unknown subcommand fails
+    let (hc, hout, _) = run_qa_cli_captured(["--help"])?
+    assert hc == 0u8 && hout.contains("screen-accept") && hout.contains("--point <state>/<point>")
+    let (uc, _, uerr) = run_qa_cli_captured(["unknown-subcommand"])?
+    assert uc != 0u8 && uerr.contains("unknown subcommand")
+
+    // --help exits 0 for every new subcommand
+    for sub in ["design-snapshot", "screen-compare", "screen-items", "screen-check", "screen-accept"] {
+        let (c, out, _) = run_qa_cli_captured([sub.clone(), "--help"])?
+        assert c == 0u8
+        assert out.contains("Usage: mono qa $sub")
+    }
+
+    // Duplicate & unknown flags rejected
+    let (dc, _, derr) = run_qa_cli_captured(["screen-compare", "--approved", "a", "--approved", "b", "--build", "c"])?
+    assert dc == 1u8 && derr.contains("duplicate argument --approved")
+
+    let (kc, _, kerr) = run_qa_cli_captured(["screen-compare", "--approved", "a", "--build", "c", "--bogus", "x"])?
+    assert kc == 1u8 && kerr.contains("unknown argument --bogus")
+
+    // Missing value before another flag rejected
+    let (mc, _, merr) = run_qa_cli_captured(["screen-compare", "--approved", "--build", "c"])?
+    assert mc == 1u8 && merr.contains("missing value --approved")
+
+    // Invalid --tool rejected
+    let (tc, _, _) = run_qa_cli_captured(["screen-compare", "--approved", "a", "--build", "c", "--tool", "sketch"])?
+    assert tc == 1u8
+
+    // screen-check requires exactly one of --outcome and --findings
+    let (ec1, _, eerr1) = run_qa_cli_captured(["screen-check", "--root", "/tmp", "--issue", "MONO-1", "--head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--report", "https://linear.app/x#comment-1"])?
+    assert ec1 == 1u8 && eerr1.contains("exactly one of --outcome and --findings")
+
+    let (ec2, _, eerr2) = run_qa_cli_captured(["screen-check", "--root", "/tmp", "--issue", "MONO-1", "--head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--outcome", "passed", "--findings", "/tmp/f.json", "--report", "https://linear.app/x#comment-1"])?
+    assert ec2 == 1u8 && eerr2.contains("exactly one of --outcome and --findings")
+
+    // design-snapshot requires --project-id or --polish-of (and accepts --session silently)
+    let (pc, _, perr) = run_qa_cli_captured(["design-snapshot", "--root", "/tmp", "--issue", "MONO-1", "--config", "/tmp/c.json", "--issue-file", "/tmp/i.md", "--dump", "/tmp/d", "--session", "s1"])?
+    assert pc == 1u8 && perr.contains("missing --project-id or --polish-of")
+}
