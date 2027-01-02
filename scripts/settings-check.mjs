@@ -29,7 +29,7 @@ import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
-import { deliveryReadiness, workerRoleSpec } from './model-routing.mjs';
+import { adaptRouteForAvailable, deliveryReadiness, oneAgentNotice, parseAvailableEngines, workerRoleSpec } from './model-routing.mjs';
 import { chatHost } from './workbench-host.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -323,9 +323,11 @@ function routeFor(role, config, host, packRoot, defaults, checkPair = REVIEW_ROU
   return routesFor(modelScope(config, checkPair ? REVIEW_ROUND_ROLES : [role], defaults), host, packRoot, checkPair)[role];
 }
 
-function reviewWarnings(config, packRoot, hosts = HOSTS) {
+function reviewWarnings(config, packRoot, hosts = HOSTS, { available = null } = {}) {
   const models = packDefaults(packRoot).models;
   const warnings = new Set();
+  // With a single connected agent, same-family review is automatic and not a configuration warning.
+  if (Array.isArray(available) && available.length === 1) return warnings;
   for (const host of hosts) {
     const role = name => {
       try { return routeFor(name, config, host, packRoot, models); }
@@ -395,10 +397,10 @@ function callableRoles(config, sessionHost, defaults, workers) {
   return roles;
 }
 
-async function startupModels(config, { sessionHost, roles, packRoot, workers }) {
+async function startupModels(config, { sessionHost, roles, packRoot, workers, available = null }) {
   try { checkModelShape(config, packRoot); }
   catch (error) { return { errors: [error.message], warnings: [] }; }
-  const defaults = packDefaults(packRoot).models, errors = new Set(), warnings = reviewWarnings(config, packRoot, [sessionHost]);
+  const defaults = packDefaults(packRoot).models, errors = new Set(), warnings = reviewWarnings(config, packRoot, [sessionHost], { available });
   for (const role of Object.keys(config.models?.roles ?? {})) {
     if (!Object.hasOwn(defaults.roles, role)) errors.add(`models: unknown role ${role}`);
   }
@@ -413,11 +415,11 @@ async function startupModels(config, { sessionHost, roles, packRoot, workers }) 
         }
       }
       const worker = workers.find(entry => entry.role === role);
-      if (worker) {
-        checked.push([role, resolveWorkerRole(role, modelScope(config, [role === 'worker-claude' ? 'worker-default' : role], defaults), worker.name, { packRoot })]);
-      } else {
-        checked.push([role, routeFor(role, config, sessionHost, packRoot, defaults)]);
-      }
+      const baseRoute = worker
+        ? resolveWorkerRole(role, modelScope(config, [role === 'worker-claude' ? 'worker-default' : role], defaults), worker.name, { packRoot })
+        : routeFor(role, config, sessionHost, packRoot, defaults);
+      const route = adaptRouteForAvailable(baseRoute, { role, host: sessionHost, config, available, packRoot }).route;
+      checked.push([role, route]);
     } catch (error) { errors.add(error.message.includes(role) ? error.message : `${role}: ${error.message}`); }
   }
   for (const error of (await checkSettingsModels(checked)).errors) errors.add(error);
@@ -558,7 +560,8 @@ function render(result, repo, root) {
 
 // The check: read only. Returns what to propose and what to wait for.
 export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = process.env, root = null, host,
-  sessionHost = chatHost() ?? 'claude-code', roles } = {}) {
+  sessionHost = chatHost() ?? 'claude-code', roles, available } = {}) {
+  const engines = parseAvailableEngines(available, { env });
   repo = path.resolve(repo);
   if (!fs.existsSync(configFile(repo))) return { offers: [], waits: [], errors: [], text: '' };
   const input = inputs(repo, packRoot), defaults = packDefaults(packRoot);
@@ -617,7 +620,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     return `Исполнитель задач ${transport} (${sources.join(', ')}) не сможет вести задачи на этом компьютере: ${reason}.`;
   });
   result.text = [...unavailable, result.text].filter(Boolean).join('\n');
-  const models = await startupModels(config, { sessionHost, roles, workers, packRoot, env, host });
+  const models = await startupModels(config, { sessionHost, roles, workers, packRoot, env, host, available: engines });
   result.errors.push(...models.errors);
   result.warnings = [...(inventory?.warnings ?? []), ...models.warnings];
   const duplicateWarning = duplicateConfigWarning(repo);
@@ -625,10 +628,14 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   const toolsWarning = toolConfigWarning(merged);
   if (toolsWarning) result.warnings.push(toolsWarning);
   const [ordinary, complex] = workers;
-  if (ordinary?.name === 'claude-cli' && complex?.name === 'codex-cli' && complex.fallback)
-    result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude');
-  if (ordinary?.name === 'agy-cli' && complex?.name === 'codex-cli' && complex.fallback)
-    result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity');
+  if (!engines || engines.includes('codex')) {
+    if (ordinary?.name === 'claude-cli' && complex?.name === 'codex-cli' && complex.fallback)
+      result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude');
+    if (ordinary?.name === 'agy-cli' && complex?.name === 'codex-cli' && complex.fallback)
+      result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Antigravity');
+  }
+  const notice = oneAgentNotice(engines);
+  if (notice) result.oneAgentNotice = notice;
   return result;
 }
 
@@ -828,7 +835,7 @@ if (isMain(import.meta.url)) {
       const arg = argv.shift();
       if (arg === '--json') options.json = true;
       else if (arg === '--rewrite') options.rewrite = true;
-      else if (['--repo', '--root', '--follow', '--greptile', '--audience', '--security-review', '--host', '--roles'].includes(arg)) {
+      else if (['--repo', '--root', '--follow', '--greptile', '--audience', '--security-review', '--host', '--roles', '--available'].includes(arg)) {
         const value = argv.shift();
         if (!value || value.startsWith('--')) throw new Error(`${arg} needs a value`);
         if (arg === '--follow') options.follow.push(...value.split(',').filter(Boolean));
@@ -837,18 +844,19 @@ if (isMain(import.meta.url)) {
     }
     if (['greptile', 'audience', 'security-review'].some(key => options[key] !== undefined) &&
         (command !== 'apply' || options.greptile === undefined)) throw new Error('Greptile options require apply --greptile MODE');
-    if ((options.host !== undefined || options.roles !== undefined) && command !== 'check') throw new Error('--host and --roles are check options');
+    if ((options.host !== undefined || options.roles !== undefined || options.available !== undefined) && command !== 'check') throw new Error('--host, --roles and --available are check options');
     if (options.host !== undefined && !CHAT_HOSTS.includes(options.host)) throw new Error('--host must be claude-code, codex or antigravity');
     if (!options.repo || !['check', 'apply'].includes(command)) {
-      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json] [--host claude-code|codex|antigravity] [--roles ROLE,...]\n       settings-check.mjs apply --repo DIR --rewrite [--follow ROLE,...]\n       settings-check.mjs apply --repo DIR --greptile MODE [--audience AUDIENCE --security-review ANSWER]');
+      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json] [--host claude-code|codex|antigravity] [--roles ROLE,...] [--available LIST|path]\n       settings-check.mjs apply --repo DIR --rewrite [--follow ROLE,...]\n       settings-check.mjs apply --repo DIR --greptile MODE [--audience AUDIENCE --security-review ANSWER]');
       process.exitCode = 2;
     } else if (command === 'check') {
       // The check never stops a session: a failure is one line and exit 0.
       try {
         const result = await settingsCheck({ repo: options.repo, root: options.root ? path.resolve(options.root) : null,
-          sessionHost: options.host, roles: options.roles?.split(',').filter(Boolean) });
+          sessionHost: options.host, roles: options.roles?.split(',').filter(Boolean), available: options.available });
         if (options.json) console.log(JSON.stringify(result, null, 2));
         else {
+          if (result.oneAgentNotice) console.log(result.oneAgentNotice);
           for (const message of [...result.errors, ...(result.warnings ?? [])]) console.log(`Проверка настроек: ${message}`);
           if (result.text) console.log(result.text);
         }

@@ -7,7 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
-import { agentRoute, antigravityTranscript, checkOwnerQaSession, codexArguments, prepareAgentLaunch, renderAgentDefinition, recordedModel, runCliProcess, CLI_STALL_NOTIFY_SEC, stageSession, verifyAgentModel } from './agent-launch.mjs';
+import { agentRoute, antigravityTranscript, checkOwnerQaSession, codexArguments, prepareAgentLaunch, renderAgentDefinition, recordedModel, roleRouteSummary, runCliProcess, CLI_STALL_NOTIFY_SEC, stageSession, verifyAgentModel } from './agent-launch.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 
 const terminal = new URL('./fixtures/terminal-ancestry.mjs', import.meta.url).href;
@@ -1704,4 +1704,211 @@ test('MONO-1485 R1: P2 route returns model family (Claude on Antigravity is clau
   const bad = spawnSync(process.execPath, ['--import', terminal, launcher, 'route', '--role', 'worker-default', '--host', claudeHost, '--config', mismatchFile], { encoding: 'utf8' });
   assert.equal(bad.status, 1, 'incompatible engine/model pair must fail clearly');
   assert.match(bad.stderr, /модель другой семьи|does not run on engine/i);
+});
+
+const ROUTE_BASELINE_CONFIG = {
+  schemaVersion: 1,
+  projectName: 'Fixture',
+  linearTeam: 'Fixture',
+  models: {
+    roles: {
+      'worker-default': { engine: 'antigravity', effort: 'xhigh' },
+      'worker-complex': { engine: 'claude', model: 'opus', effort: 'xhigh' },
+      'second-voice': { engine: 'codex', effort: 'high' },
+      'code-review': { engine: 'codex', effort: 'high' },
+      qa: { effort: 'medium' },
+      'stage-discovery': { engine: 'codex', effort: 'high' },
+    },
+  },
+};
+
+test('MONO-1521 baseline: agent-launch route matches pre-change output byte-for-byte without --available and with all agents', t => {
+  const baseline = JSON.parse(fs.readFileSync(new URL('./test-fixtures/mono-1521-route-baseline.json', import.meta.url), 'utf8'));
+  const f = workspace(t);
+  const cfgFile = f.write(CONFIG_FILE, ROUTE_BASELINE_CONFIG);
+  const roles = Object.keys(defaults.roles);
+  const hosts = ['claude-code', 'codex', 'antigravity'];
+  const env = { ...process.env, MONO_MODEL_PROFILES_FILE: '/nonexistent/mono-model-profiles.json' };
+
+  for (const available of [undefined, 'claude,codex,antigravity']) {
+    const tag = available ?? 'omitted';
+    for (const [mode, file] of [['none', undefined], ['product', cfgFile]]) {
+      for (const host of hosts) {
+        for (const role of roles) {
+          const expected = baseline[mode][host][role];
+          assert.ok(expected, `baseline missing ${mode}/${host}/${role}`);
+          if (expected.status === 0) {
+            const summary = roleRouteSummary({ role, host, file, profile: { roles: {} }, available });
+            assert.equal(JSON.stringify(summary) + '\n', expected.stdout, `${tag}/${mode}/${host}/${role} summary stdout`);
+          } else {
+            assert.throws(
+              () => roleRouteSummary({ role, host, file, profile: { roles: {} }, available }),
+              error => error.message + '\n' === expected.stderr,
+              `${tag}/${mode}/${host}/${role} error`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // With Claude + Codex (no config), claude-code and codex hosts also match pre-change output byte-for-byte.
+  for (const host of ['claude-code', 'codex']) {
+    for (const role of roles) {
+      const expected = baseline.none[host][role];
+      if (expected.status === 0) {
+        const summary = roleRouteSummary({ role, host, profile: { roles: {} }, available: 'claude,codex' });
+        assert.equal(JSON.stringify(summary) + '\n', expected.stdout, `claude+codex/${host}/${role}`);
+      }
+    }
+  }
+
+  // Real CLI byte-for-byte check across all hosts, both config modes, omitted and all-three --available.
+  for (const extra of [[], ['--available', 'claude,codex,antigravity']]) {
+    for (const [mode, file] of [['none', null], ['product', cfgFile]]) {
+      for (const host of hosts) {
+        for (const role of ['worker-default', 'code-review', 'second-voice', 'qa', 'scout', 'stage-discovery', 'orchestrator']) {
+          const expected = baseline[mode][host][role];
+          const args = [launcher, 'route', '--role', role, '--host', host, ...(file ? ['--config', file] : []), ...extra];
+          const res = spawnSync(process.execPath, args, { env, encoding: 'utf8' });
+          assert.equal(res.status, expected.status, `CLI ${extra.join(' ')} ${mode}/${host}/${role} status`);
+          assert.equal(res.stdout, expected.stdout, `CLI ${extra.join(' ')} ${mode}/${host}/${role} stdout`);
+          assert.equal(res.stderr, expected.stderr, `CLI ${extra.join(' ')} ${mode}/${host}/${role} stderr`);
+        }
+      }
+    }
+  }
+});
+
+test('MONO-1521: single-agent routing, priority order, PATH detection, notice, and explicit choice refusal', t => {
+  const f = workspace(t);
+  const env = { ...process.env, MONO_MODEL_PROFILES_FILE: '/nonexistent/mono-model-profiles.json' };
+  const launchable = Object.keys(defaults.roles).filter(role => !['orchestrator', 'second-voice-alt', 'autoreview'].includes(role));
+
+  // 1. Only Claude (including extra profile claude-second), only Codex, only Antigravity.
+  for (const [label, available, host, expectedEngine, expectedFamily] of [
+    ['claude-only', 'claude', 'claude-code', 'claude', 'claude'],
+    ['claude-profile-only', 'claude-second', 'claude-code', 'claude', 'claude'],
+    ['codex-only', 'codex', 'codex', 'codex', 'gpt'],
+    ['antigravity-only', 'antigravity', 'antigravity', 'antigravity', 'antigravity'],
+  ]) {
+    for (const role of launchable) {
+      const policyRole = role === 'worker-claude' ? 'worker-default' : role;
+      const spec = defaults.roles[policyRole][expectedFamily];
+      const out = roleRouteSummary({ role, host, profile: { roles: {} }, available });
+      assert.equal(out.engine, expectedEngine, `${label}/${role} engine`);
+      assert.equal(out.family, expectedFamily, `${label}/${role} family`);
+      assert.equal(out.model, spec.model, `${label}/${role} model`);
+      assert.equal(out.effort, spec.effort, `${label}/${role} effort`);
+      assert.equal(out.effortSource, 'default', `${label}/${role} effortSource`);
+      assert.equal(out.session.target, expectedEngine, `${label}/${role} target`);
+      assert.match(out.notice, /Работаем с одним агентом/, `${label}/${role} notice`);
+      if (expectedEngine === 'claude') assert.doesNotMatch(out.notice, /веб-разведка/);
+      else assert.match(out.notice, /веб-разведка в исследовании недоступна без Claude/);
+    }
+  }
+
+  // 2. Priority order (U2): current session host first, then Claude, Codex, Antigravity.
+  //    Never auto-picks Antigravity when Claude or Codex is the session host.
+  assert.equal(roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude,antigravity' }).engine, 'claude');
+  assert.equal(roleRouteSummary({ role: 'code-review', host: 'codex', profile: { roles: {} }, available: 'codex,antigravity' }).engine, 'codex');
+  assert.equal(roleRouteSummary({ role: 'worker-default', host: 'antigravity', profile: { roles: {} }, available: 'claude,antigravity' }).engine, 'antigravity');
+  assert.equal(roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude,antigravity' }).notice, undefined);
+
+  // 3. Two agents (Claude + Codex): code-review stays different family from worker-default, no one-agent notice.
+  const twoWorker = roleRouteSummary({ role: 'worker-default', host: 'claude-code', profile: { roles: {} }, available: 'claude,codex' });
+  const twoReview = roleRouteSummary({ role: 'code-review', host: 'claude-code', profile: { roles: {} }, available: 'claude,codex' });
+  assert.notEqual(twoWorker.family, twoReview.family);
+  assert.equal(twoWorker.notice, undefined);
+  assert.equal(twoReview.notice, undefined);
+
+  // 4. Notice CLI: one line with 1 agent, empty with 2 or 3, error with 0.
+  for (const [available, expectLine] of [['claude', true], ['codex', true], ['antigravity', true], ['claude,codex', false], ['claude,codex,antigravity', false]]) {
+    const res = spawnSync(process.execPath, [launcher, 'notice', '--available', available], { env, encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+    if (expectLine) assert.match(res.stdout, /^Работаем с одним агентом[^\n]+\n$/u);
+    else assert.equal(res.stdout, '');
+  }
+  const noneNotice = spawnSync(process.execPath, [launcher, 'notice', '--available', 'none'], { env, encoding: 'utf8' });
+  assert.equal(noneNotice.status, 1);
+  assert.match(noneNotice.stderr, /ни один агент/);
+
+  // 5. None available refuses route clearly.
+  const noneRoute = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'none'], { env, encoding: 'utf8' });
+  assert.equal(noneRoute.status, 1);
+  assert.match(noneRoute.stderr, /worker-default: ни один агент/);
+
+  // 6. CLI PATH detection (--available path) with fake stubs in temp bin dir and temp HOME (never invokes real CLIs).
+  const fakeHome = path.join(f.dir, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const makeFakeBin = (name, bins) => {
+    const binDir = path.join(f.dir, `bin-${name}`);
+    fs.mkdirSync(binDir, { recursive: true });
+    for (const bin of bins) {
+      const stub = path.join(binDir, bin);
+      fs.writeFileSync(stub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    }
+    return binDir;
+  };
+  for (const [name, bins, role, host, expectedEngine, expectNotice] of [
+    ['only-claude', ['claude'], 'worker-default', 'claude-code', 'claude', true],
+    ['only-codex', ['codex'], 'code-review', 'codex', 'codex', true],
+    ['only-agy', ['agy'], 'qa', 'antigravity', 'antigravity', true],
+    ['claude-and-codex', ['claude', 'codex'], 'code-review', 'claude-code', 'claude', false],
+  ]) {
+    const fakeEnv = { ...env, HOME: fakeHome, PATH: makeFakeBin(name, bins) };
+    const r = spawnSync(process.execPath, [launcher, 'route', '--role', role, '--host', host, '--available', 'path'], { env: fakeEnv, encoding: 'utf8' });
+    assert.equal(r.status, 0, `${name}: ${r.stderr}`);
+    const parsed = JSON.parse(r.stdout);
+    assert.equal(parsed.engine, expectedEngine, `${name} engine`);
+    assert.equal(Boolean(parsed.notice), expectNotice, `${name} notice`);
+    const n = spawnSync(process.execPath, [launcher, 'notice', '--available', 'path'], { env: fakeEnv, encoding: 'utf8' });
+    assert.equal(n.status, 0, n.stderr);
+    assert.equal(Boolean(n.stdout.trim()), expectNotice, `${name} CLI notice`);
+  }
+  const emptyPathRes = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--available', 'path'],
+    { env: { ...env, HOME: fakeHome, PATH: makeFakeBin('empty', []) }, encoding: 'utf8' });
+  assert.equal(emptyPathRes.status, 1);
+  assert.match(emptyPathRes.stderr, /ни один агент/);
+
+  // 7. Explicit human choice is NEVER silently substituted (product config & personal profile),
+  //    while effort-only override still allows adapting the pack-default agent.
+  const explicitFile = f.write('explicit.json', config({
+    'worker-default': { engine: 'codex', effort: 'high' },
+    qa: { effort: 'medium' },
+    'stage-discovery': { engine: 'claude', model: 'opus' },
+  }));
+  const prodRefusal = spawnSync(process.execPath, [launcher, 'route', '--role', 'worker-default', '--host', 'claude-code', '--config', explicitFile, '--available', 'claude'], { env, encoding: 'utf8' });
+  assert.equal(prodRefusal.status, 1);
+  assert.match(prodRefusal.stderr, /worker-default: выбран Codex, но он не подключён.*models\.roles\.worker-default/);
+
+  const profileRefusal = spawnSync(process.execPath, [
+    launcher, 'route', '--role', 'code-review', '--host', 'codex', '--available', 'codex',
+    '--personal-roles', JSON.stringify({ 'code-review': { engine: 'claude' } }),
+  ], { env, encoding: 'utf8' });
+  assert.equal(profileRefusal.status, 1);
+  assert.match(profileRefusal.stderr, /code-review: выбран Claude Code, но он не подключён.*model-profiles\.mjs unset --role code-review/);
+
+  const effortOnlyAdapted = roleRouteSummary({ role: 'qa', host: 'codex', file: explicitFile, profile: { roles: {} }, available: 'codex' });
+  assert.equal(effortOnlyAdapted.engine, 'codex');
+  assert.equal(effortOnlyAdapted.model, 'gpt-latest');
+  assert.equal(effortOnlyAdapted.effort, 'medium');
+  assert.equal(effortOnlyAdapted.effortSource, 'explicit');
+
+  // 8. stageSession adapts default stages to connected agent and refuses explicit unavailable stage without suggesting Claude.
+  const defaultFile = f.write('default-stage.json', config({}));
+  const stageAdapted = stageSession({
+    role: 'stage-discovery', file: defaultFile, project: 'https://linear.app/fixture/project/one',
+    lead: 'owner', openTarget: 'codex', openModel: 'gpt-5.4', available: 'codex',
+  });
+  assert.equal(stageAdapted.engine, 'codex');
+  assert.equal(stageAdapted.model, 'gpt-latest');
+  assert.equal(stageAdapted.spawnAgent, null);
+  assert.throws(
+    () => stageSession({
+      role: 'stage-discovery', file: explicitFile, project: 'https://linear.app/fixture/project/one',
+      lead: 'owner', openTarget: 'codex', openModel: 'gpt-5.4', available: 'codex',
+    }),
+    error => /stage-discovery: выбран Claude Code, но он не подключён/.test(error.message) && !/Можно взять .* в Claude/.test(error.message),
+  );
 });
