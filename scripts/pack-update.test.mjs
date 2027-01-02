@@ -106,12 +106,12 @@ test('enqueue delegates to bin/mono install, preserves deploy/pack.md fields wit
     config: '/tmp/mono.config.json',
     issue: 'MONO-1545',
     watcherConfigs: ['/tmp/a=/tmp/b'],
-    profiles: [path.join(f.home, '.claude-work')],
+    profiles: [path.join(f.home, '.claude')],
     antigravity: true,
     detached: true,
   }, {
     runInstaller: (bin, args, env) => {
-      seenCalls.push({ bin, args, legacyRoot: env.MONO_LEGACY_STATE_ROOT, claudeDir: env.CLAUDE_CONFIG_DIR });
+      seenCalls.push({ bin, args, legacyRoot: env.MONO_LEGACY_STATE_ROOT });
       seedInstalledState(f.home, { version: '0.116.0', commit: COMMIT_A });
       return {
         status: 0,
@@ -132,9 +132,8 @@ test('enqueue delegates to bin/mono install, preserves deploy/pack.md fields wit
   });
 
   assert.equal(seenCalls.length, 1);
-  assert.deepEqual(seenCalls[0].args, ['install', '0.116.0', '--antigravity']);
+  assert.deepEqual(seenCalls[0].args, ['install', '0.116.0', '--antigravity', '--profile', path.join(f.home, '.claude')]);
   assert.equal(seenCalls[0].legacyRoot, f.root);
-  assert.equal(seenCalls[0].claudeDir, path.join(f.home, '.claude-work'));
 
   // Fields read by deploy.mjs (isNewInstaller) and skills/deploy/references/pack.md
   assert.equal(res.code, 0);
@@ -280,4 +279,226 @@ exit 0
 
   assert.equal(formatUpdateSummary({ state: 'active', version: '0.116.0' }), 'Mono обновлён до 0.116.0');
   assert.match(formatUpdateSummary({ state: 'rolled-back', version: '0.116.0', reason: 'test' }), /откатилось: test/);
+  assert.match(formatUpdateSummary({ state: 'unknown', version: '0.116.0', reason: 'нет записи' }), /неизвестно: нет записи/);
+});
+
+test('round-1 review: unverified place (Antigravity failure) makes enqueue fail consistently with status', async t => {
+  const f = makeTmp(t);
+  const agyDir = path.join(f.home, '.gemini/config/plugins/mono');
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.writeFileSync(path.join(agyDir, 'VERSION'), '0.115.0\n');
+
+  const res = await enqueueUpdateEverywhere({
+    home: f.home,
+    root: f.root,
+    tag: 'v0.116.0',
+    commit: COMMIT_A,
+    antigravity: true,
+  }, {
+    runInstaller: () => {
+      seedInstalledState(f.home, { version: '0.116.0', commit: COMMIT_A });
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          outcome: 'installed',
+          version: '0.116.0',
+          commit: COMMIT_A,
+          places: [
+            { kind: 'claude', place: path.join(f.home, '.claude'), expected: '0.116.0', actual: '0.116.0', verified: true },
+            { kind: 'codex', place: path.join(f.home, '.codex'), expected: '0.116.0', actual: '0.116.0', verified: true },
+            { kind: 'antigravity', place: agyDir, expected: '0.116.0', actual: '0.115.0', verified: false, reason: 'agy error' },
+          ],
+          reason: 'agy error',
+          machines: [],
+        }) + '\n',
+        stderr: '',
+      };
+    },
+  });
+
+  assert.equal(res.code, 1);
+  assert.equal(res.state, 'failed');
+  assert.equal(res.installedEverywhere, false);
+  assert.match(res.reason, /antigravity|agy error/);
+
+  const st = await readUpdateStatusEverywhere(f.root, null, { home: f.home, env: { HOME: f.home } });
+  assert.equal(st.state, 'failed');
+  assert.equal(st.installedEverywhere, false);
+  assert.ok(st.places.some(p => p.kind === 'antigravity' && p.verified === false));
+});
+
+test('round-1 review: multiple --profile flags pass all profiles and report unverified/missing profiles, plus warn on --remove-place/--source', async t => {
+  const f = makeTmp(t);
+  const p1 = path.join(f.tmp, 'prof-1');
+  const p2 = path.join(f.tmp, 'prof-2');
+  const pMissing = path.join(f.tmp, 'prof-missing');
+  fs.mkdirSync(path.join(p1, 'plugins'), { recursive: true });
+  fs.mkdirSync(path.join(p2, 'plugins'), { recursive: true });
+
+  const warnings = [];
+  let capturedArgs = null;
+  const okBoth = await enqueueUpdateEverywhere({
+    home: f.home,
+    root: f.root,
+    tag: 'v0.116.0',
+    commit: COMMIT_A,
+    profiles: [p1, p2],
+    source: 'legacy-src',
+    removePlaces: ['/tmp/old'],
+  }, {
+    onWarn: msg => warnings.push(msg),
+    runInstaller: (_bin, args) => {
+      capturedArgs = args;
+      seedInstalledState(f.home, { version: '0.116.0', commit: COMMIT_A });
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          outcome: 'installed',
+          version: '0.116.0',
+          commit: COMMIT_A,
+          places: [
+            { kind: 'claude', place: p1, expected: '0.116.0', actual: '0.116.0', verified: true },
+            { kind: 'claude', place: p2, expected: '0.116.0', actual: '0.116.0', verified: true },
+          ],
+          reason: '',
+          machines: [],
+        }) + '\n',
+        stderr: '',
+      };
+    },
+  });
+  assert.deepEqual(capturedArgs, ['install', '0.116.0', '--profile', p1, '--profile', p2]);
+  assert.equal(okBoth.code, 0);
+  assert.equal(okBoth.installedEverywhere, true);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /--source.*--remove-place/);
+
+  // Missing/uninstalled second profile must appear as verified:false and prevent active/installedEverywhere
+  const partial = await enqueueUpdateEverywhere({
+    home: f.home,
+    root: f.root,
+    tag: 'v0.116.0',
+    commit: COMMIT_A,
+    profiles: [p1, pMissing],
+  }, {
+    runInstaller: () => ({
+      status: 0,
+      stdout: JSON.stringify({
+        outcome: 'installed',
+        version: '0.116.0',
+        commit: COMMIT_A,
+        places: [{ kind: 'claude', place: p1, expected: '0.116.0', actual: '0.116.0', verified: true }],
+        reason: '',
+        machines: [],
+      }) + '\n',
+      stderr: '',
+    }),
+  });
+  assert.equal(partial.code, 1);
+  assert.equal(partial.state, 'failed');
+  assert.equal(partial.installedEverywhere, false);
+  assert.ok(partial.places.some(p => p.place === pMissing && p.verified === false));
+});
+
+test('round-1 review: status with machines.json handles failed machine, direct-install success, missing/corrupt/other-version record, and failed --request-id', async t => {
+  const f = makeTmp(t);
+  seedInstalledState(f.home, { version: '0.115.0', commit: COMMIT_B });
+  const mh = path.join(f.home, '.mono');
+  atomicJson(path.join(mh, 'machines.json'), [{ ssh: 'second-mac', args: [], path: '' }]);
+
+  // 1. status without .machines-status.json -> unknown, installedEverywhere: false, advises `mono install 0.115.0`
+  const noRec = await readUpdateStatusEverywhere(f.root, null, { home: f.home, env: { HOME: f.home } });
+  assert.equal(noRec.state, 'unknown');
+  assert.equal(noRec.installedEverywhere, false);
+  assert.match(noRec.reason, /mono install 0\.115\.0/);
+  assert.equal(noRec.machines.length, 1);
+  assert.equal(noRec.machines[0].name, 'second-mac');
+
+  // 2. status with corrupt .machines-status.json -> unknown
+  const msFile = path.join(mh, 'releases/.machines-status.json');
+  fs.writeFileSync(msFile, '{corrupt json');
+  const badRec = await readUpdateStatusEverywhere(f.root, null, { home: f.home, env: { HOME: f.home } });
+  assert.equal(badRec.state, 'unknown');
+  assert.equal(badRec.installedEverywhere, false);
+  assert.match(badRec.reason, /mono install 0\.115\.0/);
+
+  // 3. status with .machines-status.json for another version -> unknown
+  atomicJson(msFile, {
+    schema: 1, version: '0.114.0', commit: 'c'.repeat(40), action: 'install', allOk: true,
+    machines: [{ name: 'second-mac', outcome: 'installed', version: '0.114.0', places: [], reason: '' }],
+  });
+  const otherVer = await readUpdateStatusEverywhere(f.root, null, { home: f.home, env: { HOME: f.home } });
+  assert.equal(otherVer.state, 'unknown');
+  assert.equal(otherVer.installedEverywhere, false);
+  assert.match(otherVer.reason, /0\.114\.0/);
+  assert.match(otherVer.reason, /mono install 0\.115\.0/);
+
+  // 4. Failed enqueue before switching current.json (old 0.115.0 remains) -> status --request-id returns that failed request, not active 0.115.0
+  const failedEnq = await enqueueUpdateEverywhere({
+    home: f.home,
+    root: f.root,
+    tag: 'v0.116.0',
+    commit: COMMIT_A,
+    requestId: 'req-fail-116',
+  }, {
+    runInstaller: () => ({
+      status: 1,
+      stdout: JSON.stringify({ outcome: 'stopped', version: '0.116.0', commit: '', places: [], reason: 'нет сети', machines: [] }) + '\n',
+      stderr: '',
+    }),
+  });
+  assert.equal(failedEnq.code, 1);
+  assert.equal(failedEnq.state, 'failed');
+  const reqStatus = await readUpdateStatusEverywhere(f.root, 'req-fail-116', { home: f.home, env: { HOME: f.home } });
+  assert.equal(reqStatus.state, 'failed');
+  assert.equal(reqStatus.version, '0.116.0');
+  assert.equal(reqStatus.installedEverywhere, false);
+  assert.match(reqStatus.reason, /нет сети/);
+
+  // 5. Enqueue installs locally to 0.116.0 but remote second-mac fails -> status reflects failed machine & installedEverywhere: false
+  const remoteFail = await enqueueUpdateEverywhere({
+    home: f.home,
+    root: f.root,
+    tag: 'v0.116.0',
+    commit: COMMIT_A,
+    requestId: 'req-remote-fail',
+  }, {
+    runInstaller: () => {
+      seedInstalledState(f.home, { version: '0.116.0', commit: COMMIT_A });
+      return {
+        status: 1,
+        stdout: JSON.stringify({
+          outcome: 'installed',
+          version: '0.116.0',
+          commit: COMMIT_A,
+          places: [
+            { kind: 'claude', place: path.join(f.home, '.claude'), expected: '0.116.0', actual: '0.116.0', verified: true },
+            { kind: 'codex', place: path.join(f.home, '.codex'), expected: '0.116.0', actual: '0.116.0', verified: true },
+          ],
+          reason: '',
+          machines: [{ name: 'second-mac', outcome: 'stopped', version: '', places: [], reason: 'ssh unreachable' }],
+        }) + '\n',
+        stderr: '',
+      };
+    },
+  });
+  assert.equal(remoteFail.code, 1);
+  assert.equal(remoteFail.installedEverywhere, false);
+  const stAfterFail = await readUpdateStatusEverywhere(f.root, null, { home: f.home, env: { HOME: f.home } });
+  assert.equal(stAfterFail.state, 'failed');
+  assert.equal(stAfterFail.installedEverywhere, false);
+  assert.equal(stAfterFail.machines.length, 1);
+  assert.equal(stAfterFail.machines[0].name, 'second-mac');
+  assert.match(stAfterFail.reason, /second-mac/);
+
+  // 6. Direct `bin/mono install` succeeds on second-mac and updates .machines-status.json -> status becomes active & installedEverywhere: true
+  atomicJson(msFile, {
+    schema: 1, version: '0.116.0', commit: COMMIT_A, action: 'install', allOk: true,
+    machines: [{ name: 'second-mac', outcome: 'installed', version: '0.116.0', places: [], reason: '' }],
+  });
+  const stAfterOk = await readUpdateStatusEverywhere(f.root, null, { home: f.home, env: { HOME: f.home } });
+  assert.equal(stAfterOk.state, 'active');
+  assert.equal(stAfterOk.installedEverywhere, true);
+  assert.equal(stAfterOk.machines.length, 1);
+  assert.equal(stAfterOk.machines[0].outcome, 'installed');
 });

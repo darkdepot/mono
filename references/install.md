@@ -2,15 +2,16 @@
 
 ## Quick Install and Update
 
-One command installs Mono from scratch or updates an existing installation (including transitions from `0.113.1`, `0.114.0`, and `0.115.0`) across all Claude Code profiles, Codex, Antigravity (prompted on first install or via `--antigravity`), and listed remote machines (`~/.mono/machines.json`), without requiring Node.js:
+One command installs Mono from scratch or updates an existing installation (including transitions from `0.113.1`, `0.114.0`, and `0.115.0`) across all Claude Code profiles, Codex, Antigravity (add `--antigravity` when piping through `curl … | sh`; running `bin/mono install` directly in a terminal without `current.json` asks interactively), and listed remote machines (`~/.mono/machines.json`), without requiring Node.js:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
 ```
 
+- **With Antigravity:** append `--antigravity` (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install --antigravity`).
 - **Specific version:** append the version number (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install <VERSION>`), or run `bin/mono install <VERSION>` from an installed release or repository checkout.
 - **Rollback (offline, from saved releases under `~/.mono/releases/`):** `bin/mono rollback` (previous version) or `bin/mono rollback --version 0.114.0`.
-- **Legacy compatibility shim (`scripts/pack-update.mjs`):** `node "$TAG_COPY/scripts/pack-update.mjs" enqueue ...` delegates directly to `bin/mono install` and prints the final JSON result; `status` reads `~/.mono/releases/current.json` and installed places.
+- **Legacy compatibility shim (`scripts/pack-update.mjs`):** `node "$TAG_COPY/scripts/pack-update.mjs" enqueue ...` delegates directly to `bin/mono install` and prints the final JSON result; `status` reads `~/.mono/releases/current.json`, installed places, and `~/.mono/releases/.machines-status.json`.
 
 ## System Requirements (macOS)
 

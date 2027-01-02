@@ -33,7 +33,7 @@ Mono это плагин для [Claude Code](https://code.claude.com/docs) и [
 
 ### 2. Установка
 
-Для установки достаточно одного агента — Claude Code или Codex (Antigravity подключается по желанию). Та же команда обновляет уже установленный Mono:
+Для установки достаточно одного агента — Claude Code или Codex (для подключения Antigravity при установке этой строкой добавьте `--antigravity`). Та же команда обновляет уже установленный Mono:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install

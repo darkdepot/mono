@@ -7,20 +7,22 @@
 
 Любая установка и обновление Mono (в том числе с `0.113.1`, `0.114.0` и `0.115.0`)
 выполняются одной командой без Node.js — она обновляет все профили Claude Code, Codex,
-Antigravity (при первом запуске спросит или по флагу `--antigravity`) и список других
+Antigravity (для команды через `curl … | sh` укажите `--antigravity`; вопрос в терминале
+появляется только при прямом запуске `bin/mono install` без `current.json`) и список других
 машин из `~/.mono/machines.json`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
 ```
 
+- **С Antigravity:** добавьте `--antigravity` (`… | sh -s -- install --antigravity`).
 - **Конкретная версия:** добавьте номер в конец (`… | sh -s -- install <VERSION>`) или
   запустите `bin/mono install <VERSION>` из установленного пакета или копии тега.
 - **Откат (без сети, из сохранённых версий в `~/.mono/releases/`):**
   `bin/mono rollback` (на прошлую версию) или `bin/mono rollback --version 0.114.0`.
 - **Прежняя команда из старых разделов ниже (`scripts/pack-update.mjs enqueue` / `status`):**
   работает как прокладка к `bin/mono install` и возвращает итоговый JSON сразу;
-  `status` читает `~/.mono/releases/current.json` и установленные места.
+  `status` читает `~/.mono/releases/current.json`, установленные места и `~/.mono/releases/.machines-status.json`.
 
 Подробности про профили, откат и другие машины см. в [инструкции](references/install.md#plugin-updates).
 

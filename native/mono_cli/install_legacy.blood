@@ -175,22 +175,18 @@ priv fn sanitize_update_label_short(request_id: str) -> str {
 
 priv fn legacy_root_digests(root: str) -> Vec<str> {
     let variants: Vec<str> = [root.clone()]
-    if root.contains("/.mono/orchestrator/mono") {
-        let idx = (try root.find("/.mono/orchestrator/mono")).ok()
-        if idx is .Some(pos) {
-            let prefix = root[0u64..pos].clone()
-            let suffix = root[pos + 24u64..root.len()].clone()
-            variants.push("$prefix/.mono-agent-workflow/orchestrator/mono-agent-workflow$suffix")
-            variants.push("$prefix/.mono/orchestrator/mono-agent-workflow$suffix")
-        }
-    } else if root.contains("/.mono-agent-workflow/orchestrator/mono-agent-workflow") {
-        let idx = (try root.find("/.mono-agent-workflow/orchestrator/mono-agent-workflow")).ok()
-        if idx is .Some(pos) {
-            let prefix = root[0u64..pos].clone()
-            let suffix = root[pos + 53u64..root.len()].clone()
-            variants.push("$prefix/.mono/orchestrator/mono$suffix")
-            variants.push("$prefix/.mono/orchestrator/mono-agent-workflow$suffix")
-        }
+    let cur_needle = "/.mono/orchestrator/mono"
+    let old_needle = "/.mono-agent-workflow/orchestrator/mono-agent-workflow"
+    if (try root.find(cur_needle)) is .Ok(pos) {
+        let prefix = root[0u64..pos].clone()
+        let suffix = root[pos + cur_needle.len()..root.len()].clone()
+        variants.push("$prefix$old_needle$suffix")
+        variants.push("$prefix/.mono/orchestrator/mono-agent-workflow$suffix")
+    } else if (try root.find(old_needle)) is .Ok(pos) {
+        let prefix = root[0u64..pos].clone()
+        let suffix = root[pos + old_needle.len()..root.len()].clone()
+        variants.push("$prefix$cur_needle$suffix")
+        variants.push("$prefix/.mono/orchestrator/mono-agent-workflow$suffix")
     }
     let digests: Vec<str> = []
     let seen = Set.new<str>()
@@ -227,15 +223,18 @@ priv fn bootout_once(
     label: str,
     mut booted: Set<str>,
     watcher: std.sys.SignalWatcher,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     if booted.insert(label.clone()) {
-        let _ = try run_cmd_interruptible_watched(
+        let res = try run_cmd_interruptible_watched(
             launchctl_bin,
             ["bootout", "gui/$uid/$label"],
             mono_kit.RunOptions { timeout_ms: LAUNCHCTL_TIMEOUT_MS },
             .None,
             watcher,
         )
+        if res is .Err(e) {
+            if e.code >= 128u8 { fail e }
+        }
     }
 }
 
@@ -282,7 +281,7 @@ pub fn cleanup_dead_legacy_launchd_jobs(cmd: str, mh: str, watcher: std.sys.Sign
                 let state = mono_kit.json_str(st, "state") ?? ""
                 let has_plist = mono_kit.lstat_opt(std.path.join_in(.Posix, req_dir, "update.plist")).is_some()
                 if (state == "active" || state == "superseded") && !has_plist { continue }
-                bootout_once(launchctl_bin, uid, label, mut booted, watcher)
+                bootout_once(launchctl_bin, uid, label, mut booted, watcher)?
             }
         }
         // Also bootout any recorded own update leftovers (read-only: never modifies agent-leftovers.json).
@@ -293,7 +292,7 @@ pub fn cleanup_dead_legacy_launchd_jobs(cmd: str, mh: str, watcher: std.sys.Sign
                 let label = mono_kit.json_str(items[i], "label") ?? ""
                 if !is_own_update_leftover_label(label, digests) { continue }
                 let item_uid = mono_kit.json_u64(items[i], "uid") ?? uid
-                bootout_once(launchctl_bin, item_uid, label, mut booted, watcher)
+                bootout_once(launchctl_bin, item_uid, label, mut booted, watcher)?
             }
         }
     }

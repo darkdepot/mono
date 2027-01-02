@@ -163,7 +163,7 @@ priv fn probe_agy_list_once(bin: str, plugin_dir: str, ctx: PlaceContext, watche
 }
 
 // Reverts a drifted Antigravity plugin back to its previous state and checks the resulting VERSION on disk.
-priv fn restore_agy_on_drift(bin: str, plugin_dir: str, ctx: PlaceContext, base_reason: str, watcher: std.sys.SignalWatcher) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+priv fn restore_agy_on_drift(bin: str, plugin_dir: str, ctx: PlaceContext, base_reason: str, watcher: std.sys.SignalWatcher) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let actual_now = read_agy_disk_version(plugin_dir)
     let opts = mono_kit.RunOptions { env: .Some(agy_env(ctx.home)), timeout_ms: AGY_REVERT_TIMEOUT_MS }
     if ctx.prev_version is .Some(prev_ver) {
@@ -175,7 +175,10 @@ priv fn restore_agy_on_drift(bin: str, plugin_dir: str, ctx: PlaceContext, base_
             if mono_kit.is_dir_follow(prev_root) {
                 let track = install_child_track(ctx.releases_root, prev_ver, "rollback")
                 let rb = run_cmd_interruptible_watched(bin, ["plugin", "install", prev_root.clone()], opts, .Some(track), watcher) catch {
-                    mono_kit.CmdError { .. } => mono_kit.RunOutput { status: std.sys.Exit.Unknown, exit_code: .None, stdout: "", stderr: "не удалось запустить agy", timed_out: false },
+                    e => {
+                        if e.code >= 128u8 { fail e }
+                        mono_kit.RunOutput { status: std.sys.Exit.Unknown, exit_code: .None, stdout: "", stderr: "не удалось запустить agy", timed_out: false }
+                    },
                 }
                 after = read_agy_disk_version(plugin_dir)
                 if !rb.timed_out && rb.exit_code == .Some(0u8) && after == prev_ver {
@@ -188,7 +191,10 @@ priv fn restore_agy_on_drift(bin: str, plugin_dir: str, ctx: PlaceContext, base_
     if mono_kit.is_dir_follow(plugin_dir) {
         let track = install_child_track(ctx.releases_root, ctx.version, "rollback")
         let rm = run_cmd_interruptible_watched(bin, ["plugin", "uninstall", AGY_PLUGIN_NAME], opts, .Some(track), watcher) catch {
-            mono_kit.CmdError { .. } => mono_kit.RunOutput { status: std.sys.Exit.Unknown, exit_code: .None, stdout: "", stderr: "не удалось запустить agy", timed_out: false },
+            e => {
+                if e.code >= 128u8 { fail e }
+                mono_kit.RunOutput { status: std.sys.Exit.Unknown, exit_code: .None, stdout: "", stderr: "не удалось запустить agy", timed_out: false }
+            },
         }
         if !rm.timed_out && rm.exit_code == .Some(0u8) && !mono_kit.is_dir_follow(plugin_dir) {
             return ("", "$base_reason; незавершённая копия Antigravity убрана")
@@ -219,8 +225,15 @@ priv fn confirm_agy_after_install(bin: str, plugin_dir: str, ctx: PlaceContext, 
             kind: AGY_KIND, place: plugin_dir.clone(), expected: ctx.version.clone(), actual, verified: true, warning: .None,
         }
     }
-    let (actual, full_reason) = restore_agy_on_drift(bin, plugin_dir, ctx, fail_reason, watcher)
+    let (actual, full_reason) = restore_agy_on_drift(bin, plugin_dir, ctx, fail_reason, watcher)?
     agy_failed_outcome(ctx, plugin_dir, actual, full_reason)
+}
+
+priv fn fail_agy_on_signal(bin: str, plugin_dir: str, ctx: PlaceContext, sig_err: mono_kit.CmdError, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    match (try restore_agy_on_drift(bin, plugin_dir, ctx, sig_err.message, watcher)) {
+        .Ok((_, msg)) => fail mono_kit.err_code(sig_err.code, msg),
+        .Err(e2) => fail mono_kit.err_code(sig_err.code, "${sig_err.message}; возврат Antigravity прерван (${e2.message})"),
+    }
 }
 
 pub fn agy_apply(target: PlaceTarget, ctx: PlaceContext, watcher: std.sys.SignalWatcher) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
@@ -235,15 +248,14 @@ pub fn agy_apply(target: PlaceTarget, ctx: PlaceContext, watcher: std.sys.Signal
     let out = run_cmd_interruptible_watched(bin, ["plugin", "install", ctx.pack_root.clone()], opts, .Some(track), watcher) catch {
         e => {
             if e.code >= 128u8 {
-                let (_, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, e.message, watcher)
-                fail mono_kit.err_code(e.code, msg)
+                fail_agy_on_signal(bin, plugin_dir, ctx, e, watcher)?
             }
-            let (actual, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: не удалось запустить agy (${e.message})", watcher)
+            let (actual, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: не удалось запустить agy (${e.message})", watcher)?
             return agy_failed_outcome(ctx, plugin_dir, actual, msg)
         },
     }
     if out.timed_out {
-        let (actual, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: превышено время ожидания `agy plugin install`", watcher)
+        let (actual, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: превышено время ожидания `agy plugin install`", watcher)?
         return agy_failed_outcome(ctx, plugin_dir, actual, msg)
     }
     if out.exit_code != .Some(0u8) {
@@ -252,14 +264,13 @@ pub fn agy_apply(target: PlaceTarget, ctx: PlaceContext, watcher: std.sys.Signal
             let so = out.stdout.trim()
             if so.is_empty() { "`agy plugin install` завершился с ошибкой" } else { "`agy plugin install`: $so" }
         } else { "`agy plugin install`: $detail" }
-        let (actual, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: $raw_msg", watcher)
+        let (actual, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: $raw_msg", watcher)?
         return agy_failed_outcome(ctx, plugin_dir, actual, msg)
     }
     confirm_agy_after_install(bin, plugin_dir, ctx, watcher) catch {
         e => {
             if e.code >= 128u8 {
-                let (_, msg) = restore_agy_on_drift(bin, plugin_dir, ctx, e.message, watcher)
-                fail mono_kit.err_code(e.code, msg)
+                fail_agy_on_signal(bin, plugin_dir, ctx, e, watcher)?
             }
             fail e
         },

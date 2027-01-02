@@ -36,6 +36,7 @@ pub struct PlaceContext {
     pub prev_pack_root: Option<str> = .None, pub prev_is_legacy: bool = false,
     pub include_agy: bool = false, pub skip_agy: bool = false, pub remote_include_agy: bool = false,
     pub base_url: Option<str> = .None, pub is_rollback: bool = false,
+    pub claude_profiles: Vec<str> = [],
 }
 
 priv struct PlacePlan { targets: Vec<PlaceTarget>, unsupported_reason: Option<str> }
@@ -73,7 +74,7 @@ priv fn verify_pre_switch_target(target: PlaceTarget, prior: PlaceOutcome, ctx: 
     check_interrupted(watcher)?
     if prior.warning.is_some() { return prior.clone() }
     match target.kind {
-        "claude" => claude_verify_watched(target, ctx, watcher),
+        "claude" => claude_verify_watched(target, ctx, watcher)?,
         "codex" => codex_verify_pre_switch(target, ctx),
         _ => prior.clone(),
     }
@@ -83,7 +84,7 @@ priv fn verify_place_target(target: PlaceTarget, prior: PlaceOutcome, ctx: Place
     check_interrupted(watcher)?
     if prior.warning.is_some() { return prior.clone() }
     match target.kind {
-        "claude" => claude_verify_watched(target, ctx, watcher),
+        "claude" => claude_verify_watched(target, ctx, watcher)?,
         "codex" => codex_verify(target, ctx),
         _ => prior.clone(),
     }
@@ -603,7 +604,8 @@ priv fn is_pointer_stale(ex: Option<std.json.Value>, st: Option<std.sys.Stat>, b
     }
 }
 
-priv fn with_pointer_lock<R>(releases_root: str, body: || -> R fails E) -> R needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError, E } {
+priv fn with_pointer_lock<R>(releases_root: str, watcher: std.sys.SignalWatcher, body: || -> R fails E) -> R needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError, E } {
+    check_interrupted(watcher)?
     mono_kit.durable_dir(releases_root)?
     let lock_dir = std.path.join_in(.Posix, releases_root, POINTER_LOCK_DIR)
     let holder_file = std.path.join_in(.Posix, lock_dir, "holder.json")
@@ -611,6 +613,7 @@ priv fn with_pointer_lock<R>(releases_root: str, body: || -> R fails E) -> R nee
     let (pid, boot, start_ns) = (std.sys.Process.pid(), mono_kit.current_boot_uuid(), std.sys.Clock.now())
     let token = "$pid:${nonce_hex()}"
     loop {
+        check_interrupted(watcher)?
         match (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(lock_dir), mono_kit.MODE_DIR_PRIVATE)) {
             .Ok(_) => {
                 let bu = match boot { .Some(u) => std.json.encode(u), .None => "null" }
@@ -865,10 +868,10 @@ priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_http
 
 // --- Shared CLI parsing & unified install/rollback flow ---
 
-priv struct CliArgs { version: Option<str>, commit: Option<str>, codex_home: Option<str>, base_url: Option<str>, mono_home: Option<str>, antigravity: Option<bool>, help: bool }
+priv struct CliArgs { version: Option<str>, commit: Option<str>, codex_home: Option<str>, base_url: Option<str>, mono_home: Option<str>, antigravity: Option<bool>, profiles: Vec<str>, help: bool }
 
 priv fn parse_cli_args(args: Vec<str>, is_install: bool) -> CliArgs fails { mono_kit.CmdError } {
-    let out = CliArgs { version: .None, commit: .None, codex_home: .None, base_url: .None, mono_home: .None, antigravity: .None, help: false }
+    let out = CliArgs { version: .None, commit: .None, codex_home: .None, base_url: .None, mono_home: .None, antigravity: .None, profiles: [], help: false }
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
@@ -893,7 +896,8 @@ priv fn parse_cli_args(args: Vec<str>, is_install: bool) -> CliArgs fails { mono
             "--mono-home" => out.mono_home = .Some(move val),
             "--commit" => if !is_install { out.commit = .Some(move val) } else { fail mono_kit.usage_err("неизвестный параметр: $flag") },
             "--base-url" => if is_install { out.base_url = .Some(move val) } else { fail mono_kit.usage_err("неизвестный параметр: $flag") },
-            "--root" | "--config" | "--watcher-config" | "--profile" => (),
+            "--profile" => out.profiles.push(move val),
+            "--root" | "--config" | "--watcher-config" => (),
             _ => fail mono_kit.usage_err("неизвестный параметр: $flag"),
         }
         i = i + 1u64
@@ -909,23 +913,27 @@ priv fn resolve_mono_home_dir(explicit: Option<str>, home: str) -> str needs { s
 
 priv struct PointerSnap { seq: Option<u64>, commit: Option<str>, version: Option<str>, pack_root: Option<str>, prev_commit: Option<str>, is_legacy: bool }
 
-priv fn revert_applied_places(cmd: str, applied: Vec<PlaceTarget>, ctx: PlaceContext, claude_snaps: Map<str, ClaudeProfileSnap>, watcher: std.sys.SignalWatcher) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+priv fn revert_applied_places(cmd: str, applied: Vec<PlaceTarget>, ctx: PlaceContext, claude_snaps: Map<str, ClaudeProfileSnap>, watcher: std.sys.SignalWatcher) -> (Vec<str>, Option<u8>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let errs: Vec<str> = []
+    let sig_code: Option<u8> = .None
     let idx = applied.len()
     while idx > 0u64 {
         idx = idx - 1u64
         if (try revert_place_target(applied[idx], ctx, claude_snaps, watcher)) is .Err(re) {
+            if re.code >= 128u8 && sig_code.is_none() { sig_code = .Some(re.code) }
             log_step(cmd, "не удалось откатить вход ${applied[idx].kind} (${applied[idx].place}): ${re.message}")
             errs.push(re.message)
         }
     }
-    errs
+    (errs, sig_code)
 }
 
 priv fn fail_with_revert(cmd: str, err: mono_kit.CmdError, applied: Vec<PlaceTarget>, ctx: PlaceContext, claude_snaps: Map<str, ClaudeProfileSnap>, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
-    let rev_errs = revert_applied_places(cmd, applied, ctx, claude_snaps, watcher)
+    let (rev_errs, sig_code) = revert_applied_places(cmd, applied, ctx, claude_snaps, watcher)
     if !rev_errs.is_empty() {
-        fail mono_kit.err("${err.message}; откат не завершён: ${std.text.join(rev_errs, "; ")}")
+        let msg = "${err.message}; откат не завершён: ${std.text.join(rev_errs, "; ")}"
+        if sig_code is .Some(sc) { fail mono_kit.err_code(sc, msg) }
+        fail mono_kit.err(msg)
     }
     fail err.clone()
 }
@@ -955,8 +963,8 @@ priv fn fail_before_switch(
     fail mono_kit.err_code(err.code, msg)
 }
 
-priv fn read_pointer_under_lock(releases_root: str) -> PointerSnap needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
-    with_pointer_lock(releases_root, || {
+priv fn read_pointer_under_lock(releases_root: str, watcher: std.sys.SignalWatcher) -> PointerSnap needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    with_pointer_lock(releases_root, watcher, || {
         let .Some(cur) = read_regular_json_opt(std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE)) else {
             return PointerSnap { seq: .None, commit: .None, version: .None, pack_root: .None, prev_commit: .None, is_legacy: false }
         }
@@ -1022,7 +1030,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     }
 
     check_interrupted(watcher)?
-    let probe = PlaceContext { home: home.clone(), mono_home: mh.clone(), releases_root: releases_root.clone(), pointer_path: pointer_path.clone(), pack_root: "", version: target_ver.clone(), commit: "", is_legacy_target: false, codex_home_override: args.codex_home.clone(), include_agy, skip_agy, base_url: custom_base_url.clone() }
+    let probe = PlaceContext { home: home.clone(), mono_home: mh.clone(), releases_root: releases_root.clone(), pointer_path: pointer_path.clone(), pack_root: "", version: target_ver.clone(), commit: "", is_legacy_target: false, codex_home_override: args.codex_home.clone(), include_agy, skip_agy, base_url: custom_base_url.clone(), claude_profiles: args.profiles.clone() }
     let plan = collect_place_plans(probe)
     if plan.unsupported_reason is .Some(reason) { fail mono_kit.err(reason) }
     if plan.targets.is_empty() {
@@ -1043,7 +1051,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     cleanup_dead_legacy_launchd_jobs(cmd, mh, watcher)?
     check_interrupted(watcher)?
 
-    let cur_snap = read_pointer_under_lock(releases_root)?
+    let cur_snap = read_pointer_under_lock(releases_root, watcher)?
 
     let (manifest, target_dir, is_legacy) = if is_install {
         log_step("install", "ставим Mono $target_ver…")
@@ -1151,6 +1159,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
         codex_home_override: args.codex_home.clone(), prev_version: cur_snap.version, prev_commit: cur_snap.commit.clone(),
         prev_pack_root: cur_snap.pack_root, prev_is_legacy: cur_snap.is_legacy,
         include_agy, skip_agy, remote_include_agy, base_url: custom_base_url, is_rollback: !is_install,
+        claude_profiles: args.profiles.clone(),
     }
     let (applied, raw_outcomes, warnings): (Vec<PlaceTarget>, Vec<PlaceOutcome>, Vec<str>) = ([], [], [])
     let claude_snaps = Map.new<str, ClaudeProfileSnap>()
@@ -1191,14 +1200,17 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     }
     log_step(cmd, "переключаем указатель current.json…")
     let (cas_seq, cas_commit): (Option<u64>, Option<str>) = if is_install { (.None, .None) } else { (cur_snap.seq, cur_snap.commit) }
-    if (try with_pointer_lock(releases_root, || { switch_pointer_locked(releases_root, manifest, real_pack, cas_seq, cas_commit)? })) is .Err(e) {
-        fail_with_revert(cmd, e, applied, ctx, claude_snaps, watcher)?
+    if (try with_pointer_lock(releases_root, watcher, || { switch_pointer_locked(releases_root, manifest, real_pack, cas_seq, cas_commit)? })) is .Err(e) {
+        fail_before_switch(cmd, e, applied, ctx, claude_snaps, watcher)?
     }
-    // Post-switch pruning is best-effort: never turn an already-switched install into a failure.
+    // Post-switch pruning is best-effort: never turn an already-switched install into a failure (except explicit signals).
     if is_install {
-        match (try with_pointer_lock(releases_root, || { prune_old_releases_locked(releases_root)? })) {
+        match (try with_pointer_lock(releases_root, watcher, || { prune_old_releases_locked(releases_root)? })) {
             .Ok(pruned) => if !pruned.is_empty() { log_step("install", "убрано старых версий: ${pruned.len()}") },
-            .Err(pe) => log_step("install", "предупреждение: не удалось убрать старые версии: ${pe.message}"),
+            .Err(pe) => {
+                if pe.code >= 128u8 { fail pe }
+                log_step("install", "предупреждение: не удалось убрать старые версии: ${pe.message}")
+            },
         }
         cleanup_legacy_installer_records_if_both_native(releases_root)
     }

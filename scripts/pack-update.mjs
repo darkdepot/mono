@@ -15,6 +15,8 @@ const TAG_RE = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const COMMIT_RE = /^[a-f0-9]{40}$/i;
 const OWN_COPY_ENV = 'MONO_UPDATE_OWN_COPY';
+const MACHINES_STATUS_FILE = '.machines-status.json';
+const REQUESTS_DIR = '.pack-update-requests';
 
 const VALUE_FLAGS = new Map([
   ['--tag', 'tag'],
@@ -50,21 +52,41 @@ const readRegularJson = file => {
   if (!st?.isFile()) return null;
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 };
+const writeAtomicJsonPrivate = (file, value) => {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+};
+const safeRequestFileName = requestId => {
+  const cleaned = String(requestId ?? '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '');
+  return cleaned ? cleaned.slice(0, 120) : 'request';
+};
 const resolveMonoHome = (home, explicit, env) => {
   if (explicit) return path.resolve(explicit);
   if (env?.MONO_HOME?.trim()) return path.resolve(env.MONO_HOME.trim());
   return monoHome(path.resolve(home));
+};
+const canonicalPlacePath = raw => {
+  const resolved = path.resolve(raw);
+  try { return fs.realpathSync(resolved); } catch { return resolved; }
 };
 const readSelectedPointer = (home, explicitMonoHome, env) => {
   const mh = resolveMonoHome(home, explicitMonoHome, env);
   const pointerPath = path.join(mh, 'releases', 'current.json');
   const cur = readRegularJson(pointerPath);
   if (!cur || cur.schema !== 1 || !COMMIT_RE.test(cur.commit ?? '') || typeof cur.packRoot !== 'string' || !path.isAbsolute(cur.packRoot)) {
-    return { pointerPath, current: null, selected: null };
+    return { monoHomeDir: mh, pointerPath, current: null, selected: null };
   }
   const version = typeof cur.version === 'string' && SEMVER_RE.test(cur.version) ? cur.version : null;
   const tag = typeof cur.tag === 'string' && TAG_RE.test(cur.tag) ? cur.tag : (version ? `v${version}` : null);
-  return { pointerPath, current: cur, selected: tag ? { tag, commit: cur.commit.toLowerCase() } : null };
+  return { monoHomeDir: mh, pointerPath, current: cur, selected: tag ? { tag, commit: cur.commit.toLowerCase() } : null };
 };
 
 export function parsePackUpdateArgs(argv = []) {
@@ -102,6 +124,7 @@ export function formatUpdateSummary(status) {
   const reason = status.reason ?? status.launchError;
   if (status.state === 'rolled-back') return `Обновление Mono до ${ver} откатилось${reason ? `: ${reason}` : ''}`;
   if (status.state === 'interrupted') return `Обновление Mono до ${ver} прервано${reason ? `: ${reason}` : ''}`;
+  if (status.state === 'unknown') return `Состояние обновления Mono ${ver} неизвестно${reason ? `: ${reason}` : ''}`;
   return `Обновление Mono до ${ver}: ${status.state}${reason ? ` (${reason})` : ''}`;
 }
 
@@ -128,6 +151,24 @@ function parseLastJsonLine(stdout) {
   return null;
 }
 
+function inspectClaudeProfile(dir, expected) {
+  const canon = canonicalPlacePath(dir);
+  const st = statSafe(canon);
+  if (!st?.isDirectory()) {
+    return { kind: 'claude', place: canon, expected, actual: '', verified: false, reason: 'каталог профиля недоступен' };
+  }
+  const reg = readRegularJson(path.join(canon, 'plugins', 'installed_plugins.json'));
+  const items = Array.isArray(reg?.plugins?.['mono@mono-marketplace']) ? reg.plugins['mono@mono-marketplace'] : [];
+  const userItem = items.find(it => it && typeof it === 'object' && !it.projectPath && (it.scope ?? 'user') === 'user');
+  const regVer = typeof userItem?.version === 'string' ? userItem.version : '';
+  const diskVer = typeof userItem?.installPath === 'string' && path.isAbsolute(userItem.installPath) && fs.existsSync(path.join(userItem.installPath, 'VERSION'))
+    ? fs.readFileSync(path.join(userItem.installPath, 'VERSION'), 'utf8').trim()
+    : '';
+  const actual = diskVer || regVer;
+  const verified = Boolean(userItem && regVer === expected && diskVer === expected);
+  return { kind: 'claude', place: canon, expected, actual, verified };
+}
+
 function inspectPlaces({ home, env, current, pointerPath, codexHome, profiles = [] }) {
   const expected = current.version;
   const places = [];
@@ -138,27 +179,21 @@ function inspectPlaces({ home, env, current, pointerPath, codexHome, profiles = 
       if (!entry.name.startsWith('.claude')) continue;
       const full = path.join(realHome, entry.name);
       if (fs.existsSync(path.join(full, 'plugins', 'installed_plugins.json'))) {
-        claudeDirs.add(fs.realpathSync(full));
+        claudeDirs.add(canonicalPlacePath(full));
       }
     }
   } catch { /* ignore */ }
-  for (const extra of [env?.CLAUDE_CONFIG_DIR, ...profiles].filter(Boolean)) {
-    const resolved = path.resolve(extra);
+  if (env?.CLAUDE_CONFIG_DIR) {
+    const resolved = canonicalPlacePath(env.CLAUDE_CONFIG_DIR);
     if (fs.existsSync(path.join(resolved, 'plugins', 'installed_plugins.json'))) {
-      claudeDirs.add(fs.realpathSync(resolved));
+      claudeDirs.add(resolved);
     }
   }
+  for (const extra of profiles.filter(Boolean)) {
+    claudeDirs.add(canonicalPlacePath(extra));
+  }
   for (const dir of claudeDirs) {
-    const reg = readRegularJson(path.join(dir, 'plugins', 'installed_plugins.json'));
-    const items = Array.isArray(reg?.plugins?.['mono@mono-marketplace']) ? reg.plugins['mono@mono-marketplace'] : [];
-    const userItem = items.find(it => it && typeof it === 'object' && !it.projectPath && (it.scope ?? 'user') === 'user');
-    const regVer = typeof userItem?.version === 'string' ? userItem.version : '';
-    const diskVer = typeof userItem?.installPath === 'string' && path.isAbsolute(userItem.installPath) && fs.existsSync(path.join(userItem.installPath, 'VERSION'))
-      ? fs.readFileSync(path.join(userItem.installPath, 'VERSION'), 'utf8').trim()
-      : '';
-    const actual = diskVer || regVer;
-    const verified = Boolean(userItem && regVer === expected && diskVer === expected);
-    places.push({ kind: 'claude', place: dir, expected, actual, verified });
+    places.push(inspectClaudeProfile(dir, expected));
   }
 
   const resolvedCodex = path.resolve(codexHome || env?.CODEX_HOME || path.join(realHome, '.codex'));
@@ -186,9 +221,109 @@ function inspectPlaces({ home, env, current, pointerPath, codexHome, profiles = 
   return places;
 }
 
-const machinesAllOk = machines => Array.isArray(machines) && machines.every(m => (
-  m && m.ok !== false && (!m.outcome || m.outcome === 'installed') && (!m.state || m.state === 'active')
-));
+function readConfiguredMachines(monoHomeDir, env) {
+  if (env?.MONO_UPDATE_THIS_MACHINE_ONLY?.trim()) return { configured: false, invalid: false, specs: [] };
+  const file = path.join(monoHomeDir, 'machines.json');
+  const st = statSafe(file);
+  if (!st) return { configured: false, invalid: false, specs: [] };
+  if (!st.isFile()) return { configured: true, invalid: true, specs: [], error: 'machines.json не является обычным файлом' };
+  const parsed = readRegularJson(file);
+  if (!Array.isArray(parsed)) return { configured: true, invalid: true, specs: [], error: 'machines.json повреждён' };
+  const specs = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object' || typeof item.ssh !== 'string' || !item.ssh.trim()) {
+      return { configured: true, invalid: true, specs: [], error: 'machines.json содержит некорректную запись' };
+    }
+    specs.push({ ssh: item.ssh });
+  }
+  return { configured: specs.length > 0, invalid: false, specs };
+}
+
+const isMachineOk = (m, expectedVersion = null, expectedOutcome = 'installed') => Boolean(
+  m
+  && typeof m === 'object'
+  && m.ok !== false
+  && (!m.outcome || m.outcome === expectedOutcome)
+  && (!m.state || m.state === 'active')
+  && (!expectedVersion || !m.version || m.version === expectedVersion)
+  && (!Array.isArray(m.places) || m.places.every(p => p && p.verified === true)),
+);
+
+const machinesAllOk = (machines, expectedVersion = null, expectedOutcome = 'installed') => (
+  Array.isArray(machines) && machines.every(m => isMachineOk(m, expectedVersion, expectedOutcome))
+);
+
+const describeBadPlaces = (places, version) => {
+  const bad = places.filter(p => !p || p.verified !== true);
+  if (bad.length === 0) return '';
+  return `не все места соответствуют версии ${version}: ${bad.map(p => `${p.kind} (${p.place}): ${p.reason || p.actual || 'не подтверждено'}`).join('; ')}`;
+};
+
+function evaluateMachinesStatus(monoHomeDir, env, current) {
+  const cfg = readConfiguredMachines(monoHomeDir, env);
+  if (!cfg.configured) return { status: 'none', machines: [], reason: '' };
+  const retryHint = `повторите \`mono install ${current.version}\``;
+  if (cfg.invalid) {
+    return { status: 'unknown', machines: [], reason: `итог установки на другие компьютеры неизвестен (${cfg.error}); ${retryHint}` };
+  }
+  const statusFile = path.join(monoHomeDir, 'releases', MACHINES_STATUS_FILE);
+  const saved = readRegularJson(statusFile);
+  if (!saved || saved.schema !== 1 || !Array.isArray(saved.machines)) {
+    const unknownRows = cfg.specs.map(s => ({ name: s.ssh, outcome: 'unknown', version: '', places: [], reason: 'итог установки не сохранён' }));
+    return {
+      status: 'unknown',
+      machines: unknownRows,
+      reason: `итог установки на другие компьютеры для версии ${current.version} неизвестен (запись отсутствует или повреждена); ${retryHint}`,
+    };
+  }
+  const commitMatches = typeof saved.commit === 'string' && saved.commit.toLowerCase() === current.commit.toLowerCase();
+  if (saved.version !== current.version || !commitMatches) {
+    const unknownRows = cfg.specs.map(s => ({ name: s.ssh, outcome: 'unknown', version: '', places: [], reason: `итог сохранён для другой версии (${saved.version || '?'})` }));
+    return {
+      status: 'unknown',
+      machines: unknownRows,
+      reason: `итог установки на другие компьютеры для версии ${current.version} неизвестен (сохранён итог для ${saved.version || '?'}); ${retryHint}`,
+    };
+  }
+  const byName = new Map();
+  for (const row of saved.machines) {
+    if (row && typeof row.name === 'string') byName.set(row.name, row);
+  }
+  const missing = cfg.specs.filter(s => !byName.has(s.ssh));
+  if (missing.length > 0) {
+    const rows = cfg.specs.map(s => byName.get(s.ssh) ?? { name: s.ssh, outcome: 'unknown', version: '', places: [], reason: 'нет итога для этого компьютера' });
+    return {
+      status: 'unknown',
+      machines: rows,
+      reason: `итог установки на другие компьютеры для версии ${current.version} неполный (нет данных для ${missing.map(m => m.ssh).join(', ')}); ${retryHint}`,
+    };
+  }
+  const expectedOutcome = saved.action === 'rollback' ? 'rolled-back' : 'installed';
+  const failed = saved.machines.filter(m => !isMachineOk(m, current.version, expectedOutcome));
+  if (saved.allOk === false || failed.length > 0) {
+    const detail = failed.length > 0
+      ? failed.map(m => `${m.name || '?'}: ${m.reason || m.outcome || 'ошибка'}`).join('; ')
+      : 'установка на удалённые компьютеры завершилась с ошибкой';
+    return { status: 'failed', machines: saved.machines, reason: `не все компьютеры обновлены: ${detail}` };
+  }
+  return { status: 'ok', machines: saved.machines, reason: '' };
+}
+
+function saveRequestRecord(monoHomeDir, requestId, payload) {
+  if (!requestId) return;
+  try {
+    const file = path.join(monoHomeDir, 'releases', REQUESTS_DIR, `${safeRequestFileName(requestId)}.json`);
+    writeAtomicJsonPrivate(file, { schema: 1, savedAt: new Date().toISOString(), ...payload });
+  } catch { /* best effort */ }
+}
+
+function readRequestRecord(monoHomeDir, requestId) {
+  if (!requestId) return null;
+  const file = path.join(monoHomeDir, 'releases', REQUESTS_DIR, `${safeRequestFileName(requestId)}.json`);
+  const saved = readRegularJson(file);
+  if (!saved || saved.schema !== 1 || saved.requestId !== requestId) return null;
+  return saved;
+}
 
 export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
   const home = path.resolve(input.home ?? overrides.home ?? os.homedir());
@@ -197,10 +332,18 @@ export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
   const commitReq = input.commit ? String(input.commit).trim().toLowerCase() : null;
   if (commitReq && !COMMIT_RE.test(commitReq)) throw new Error('неверный SHA коммита (нужны 40 hex-символов)');
 
-  if (input.root) env.MONO_LEGACY_STATE_ROOT = path.resolve(input.root);
-  if (Array.isArray(input.profiles) && input.profiles.length > 0 && !env.CLAUDE_CONFIG_DIR) {
-    env.CLAUDE_CONFIG_DIR = path.resolve(input.profiles[0]);
+  const ignoredFlags = [];
+  if (input.source) ignoredFlags.push('--source');
+  if (Array.isArray(input.removePlaces) && input.removePlaces.length > 0) ignoredFlags.push('--remove-place');
+  if (ignoredFlags.length > 0) {
+    const warnLine = `pack-update: предупреждение: ключи ${ignoredFlags.join(', ')} новым установщиком не используются и пропущены`;
+    if (typeof overrides.onWarn === 'function') overrides.onWarn(warnLine);
+    else process.stderr.write(`${warnLine}\n`);
   }
+
+  if (input.root) env.MONO_LEGACY_STATE_ROOT = path.resolve(input.root);
+  const requestedProfiles = Array.isArray(input.profiles) ? input.profiles.filter(Boolean).map(canonicalPlacePath) : [];
+  const uniqueProfiles = [...new Set(requestedProfiles)];
 
   const binPath = overrides.binMono ?? BIN_MONO;
   const args = ['install', version];
@@ -208,6 +351,7 @@ export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
   if (input.monoHome) args.push('--mono-home', path.resolve(input.monoHome));
   if (input.baseUrl) args.push('--base-url', String(input.baseUrl));
   if (input.antigravity) args.push('--antigravity');
+  for (const prof of uniqueProfiles) args.push('--profile', prof);
 
   const streamStderr = overrides.streamStderr ?? false;
   const run = overrides.runInstaller
@@ -216,38 +360,86 @@ export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
 
   if (run.error) throw run.error;
   const report = parseLastJsonLine(run.stdout);
-  const { selected } = readSelectedPointer(home, input.monoHome, env);
+  const { monoHomeDir, selected } = readSelectedPointer(home, input.monoHome, env);
 
-  const outcome = report?.outcome ?? (run.status === 0 ? 'installed' : 'stopped');
+  const reportedVersion = typeof report?.version === 'string' && report.version ? report.version : version;
   const reportedCommit = typeof report?.commit === 'string' && COMMIT_RE.test(report.commit) ? report.commit.toLowerCase() : null;
-  const commitMismatch = outcome === 'installed' && commitReq && reportedCommit && commitReq !== reportedCommit;
-  const effectiveOutcome = commitMismatch ? 'stopped' : outcome;
+  const places = Array.isArray(report?.places) ? report.places.map(p => ({ ...p })) : [];
+  const machines = Array.isArray(report?.machines) ? report.machines : [];
+
+  // Reconcile every requested --profile: any profile missing from installer output is added as unverified.
+  if (uniqueProfiles.length > 0) {
+    const seenClaude = new Set(places.filter(p => p?.kind === 'claude' && p.place).map(p => canonicalPlacePath(p.place)));
+    for (const prof of uniqueProfiles) {
+      if (!seenClaude.has(prof)) {
+        const inspected = inspectClaudeProfile(prof, reportedVersion);
+        places.push({ ...inspected, verified: false, reason: inspected.reason || 'профиль не обновлён установщиком' });
+      }
+    }
+  }
+
+  const rawOutcome = report?.outcome ?? (run.status === 0 ? 'installed' : 'stopped');
+  const commitMismatch = rawOutcome === 'installed' && commitReq && reportedCommit && commitReq !== reportedCommit;
+  const unverifiedPlaces = places.filter(p => !p || p.verified !== true);
+  const placesOk = unverifiedPlaces.length === 0;
+  const machinesOk = machinesAllOk(machines, reportedVersion, 'installed');
+  const effectiveOutcome = (commitMismatch || (rawOutcome === 'installed' && !placesOk)) ? 'stopped' : rawOutcome;
   const state = effectiveOutcome === 'installed'
-    ? 'active'
+    ? (machinesOk ? 'active' : 'failed')
     : effectiveOutcome === 'rolled-back'
       ? 'rolled-back'
       : effectiveOutcome === 'interrupted'
         ? 'interrupted'
         : 'failed';
-  const machines = Array.isArray(report?.machines) ? report.machines : [];
-  const places = Array.isArray(report?.places) ? report.places : [];
-  const reportedVersion = typeof report?.version === 'string' && report.version ? report.version : version;
-  const reason = commitMismatch
-    ? `коммит установленного выпуска (${reportedCommit}) не совпадает с запрошенным (${commitReq})`
-    : (report?.reason || (run.status !== 0 ? (String(run.stderr ?? '').trim().split('\n').at(-1) || `bin/mono install завершился с кодом ${run.status}`) : ''));
 
-  const okLocal = state === 'active' && (run.status ?? 0) === 0;
+  const reasonParts = [];
+  if (commitMismatch) {
+    reasonParts.push(`коммит установленного выпуска (${reportedCommit}) не совпадает с запрошенным (${commitReq})`);
+  }
+  if (report?.reason) reasonParts.push(report.reason);
+  if (!placesOk) {
+    const placeMsg = describeBadPlaces(places, reportedVersion);
+    if (placeMsg && !reasonParts.some(r => r.includes(placeMsg))) reasonParts.push(placeMsg);
+  }
+  if (!machinesOk) {
+    const failedMachines = machines.filter(m => !isMachineOk(m, reportedVersion, 'installed'));
+    if (failedMachines.length > 0) {
+      reasonParts.push(`не все компьютеры обновлены: ${failedMachines.map(m => `${m.name || '?'}: ${m.reason || m.outcome || 'ошибка'}`).join('; ')}`);
+    }
+  }
+  if (reasonParts.length === 0 && (run.status ?? 0) !== 0) {
+    reasonParts.push(String(run.stderr ?? '').trim().split('\n').at(-1) || `bin/mono install завершился с кодом ${run.status}`);
+  }
+  const reason = reasonParts.join('; ');
+
+  const okLocal = state === 'active' && placesOk && (run.status ?? 0) === 0;
   const selectedMatches = Boolean(selected?.commit && (!reportedCommit || selected.commit === reportedCommit));
-  const installedEverywhere = okLocal && selectedMatches && machinesAllOk(machines);
-  const code = okLocal && machinesAllOk(machines) ? 0 : (run.status && run.status !== 0 ? run.status : 1);
+  const installedEverywhere = okLocal && selectedMatches && machinesOk;
+  const code = installedEverywhere ? 0 : (run.status && run.status !== 0 ? run.status : 1);
   const requestId = input.requestId || `mono-${reportedVersion}-${(reportedCommit ?? 'local').slice(0, 8)}`;
 
+  // When runInstaller was stubbed in tests and machines.json exists, persist .machines-status.json just like bin/mono install.
+  const cfgMachines = readConfiguredMachines(monoHomeDir, env);
+  if (overrides.runInstaller && cfgMachines.configured && !cfgMachines.invalid && machines.length > 0 && reportedCommit) {
+    try {
+      writeAtomicJsonPrivate(path.join(monoHomeDir, 'releases', MACHINES_STATUS_FILE), {
+        schema: 1,
+        version: reportedVersion,
+        commit: reportedCommit,
+        action: 'install',
+        updatedAt: new Date().toISOString(),
+        allOk: machinesOk && (run.status ?? 0) === 0,
+        machines,
+      });
+    } catch { /* best effort */ }
+  }
+
   // Disposable copy cloned by 0.114.0 pack-machines.mjs: clean up after verified success.
-  if (okLocal && input.repo && env[OWN_COPY_ENV] && path.resolve(env[OWN_COPY_ENV]) === path.resolve(input.repo)) {
+  if (installedEverywhere && input.repo && env[OWN_COPY_ENV] && path.resolve(env[OWN_COPY_ENV]) === path.resolve(input.repo)) {
     try { fs.rmSync(path.resolve(input.repo), { recursive: true, force: true }); } catch { /* best effort */ }
   }
 
-  return {
+  const result = {
     code,
     outcome: effectiveOutcome,
     state,
@@ -262,11 +454,37 @@ export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
     reason,
     summary: formatUpdateSummary({ state, version: reportedVersion, tag: `v${reportedVersion}`, reason }),
   };
+
+  saveRequestRecord(monoHomeDir, requestId, result);
+  return result;
 }
 
 export async function readUpdateStatusEverywhere(root, requestId = null, { home = os.homedir(), env = process.env, monoHomeDir = null, codexHome = null, profiles = [] } = {}) {
   const realHome = path.resolve(home);
-  const { pointerPath, current, selected } = readSelectedPointer(realHome, monoHomeDir, env);
+  const { monoHomeDir: resolvedMh, pointerPath, current, selected } = readSelectedPointer(realHome, monoHomeDir, env);
+
+  if (requestId) {
+    const savedReq = readRequestRecord(resolvedMh, requestId);
+    if (savedReq && savedReq.state !== 'active') {
+      return {
+        code: 0,
+        found: true,
+        requestId: savedReq.requestId,
+        tag: savedReq.tag ?? null,
+        version: savedReq.version ?? null,
+        commit: savedReq.commit ?? null,
+        outcome: savedReq.outcome ?? 'stopped',
+        state: savedReq.state,
+        places: Array.isArray(savedReq.places) ? savedReq.places : [],
+        selected,
+        machines: Array.isArray(savedReq.machines) ? savedReq.machines : [],
+        installedEverywhere: false,
+        ...(savedReq.reason ? { reason: savedReq.reason } : {}),
+        summary: savedReq.summary || formatUpdateSummary(savedReq),
+      };
+    }
+  }
+
   if (!current || !selected) {
     const reason = 'установленная версия Mono не найдена (отсутствует current.json)';
     return {
@@ -283,11 +501,19 @@ export async function readUpdateStatusEverywhere(root, requestId = null, { home 
     };
   }
   const places = inspectPlaces({ home: realHome, env, current, pointerPath, codexHome, profiles });
-  const bad = places.filter(p => !p.verified);
-  const state = bad.length === 0 ? 'active' : 'failed';
-  const reason = bad.length === 0
-    ? ''
-    : `не все места соответствуют версии ${current.version}: ${bad.map(p => `${p.kind} (${p.place}): ${p.actual || 'отсутствует'}`).join('; ')}`;
+  const badPlaces = places.filter(p => !p || p.verified !== true);
+  const machineEval = evaluateMachinesStatus(resolvedMh, env, current);
+
+  const reasons = [];
+  if (badPlaces.length > 0) reasons.push(describeBadPlaces(places, current.version));
+  if (machineEval.reason) reasons.push(machineEval.reason);
+  const reason = reasons.join('; ');
+
+  const state = badPlaces.length > 0 || machineEval.status === 'failed'
+    ? 'failed'
+    : machineEval.status === 'unknown'
+      ? 'unknown'
+      : 'active';
   const effectiveReqId = requestId || `mono-${current.version}-${current.commit.slice(0, 8)}`;
   return {
     code: 0,
@@ -300,7 +526,7 @@ export async function readUpdateStatusEverywhere(root, requestId = null, { home 
     state,
     places,
     selected,
-    machines: [],
+    machines: machineEval.machines,
     installedEverywhere: state === 'active',
     ...(reason ? { reason } : {}),
     summary: formatUpdateSummary({ state, version: current.version, tag: selected.tag, reason }),

@@ -3,6 +3,7 @@ namespace mono_cli
 pub const LOCAL_ONLY_ENV: str = "MONO_UPDATE_THIS_MACHINE_ONLY"
 pub const REMOTE_SSH_TIMEOUT_MS: u64 = 900_000u64
 priv const MACHINES_FILE_NAME: str = "machines.json"
+priv const MACHINES_STATUS_FILE: str = ".machines-status.json"
 priv const INSTALL_SSH_GROUPS_FILE: str = ".install-ssh-groups.json"
 priv const REMOTE_CONNECT_TIMEOUT_S: str = "30"
 priv const REMOTE_LOGIN_SHELL_CMD: str = "exec \"$$SHELL\" -lc 'exec /bin/sh -s'"
@@ -606,6 +607,27 @@ priv fn fail_all_machines(specs: Vec<MachineSpec>, reason: str) -> RemoteMachine
     RemoteMachinesResult { machines: entries, summaries: sums, exit_code: 1u8 }
 }
 
+priv fn write_machines_status_record(
+    ctx: PlaceContext,
+    is_install: bool,
+    exit_code: u8,
+    entries: Vec<str>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if ctx.releases_root.is_empty() || ctx.version.is_empty() || !is_commit_sha(ctx.commit) { return }
+    let file = std.path.join_in(.Posix, ctx.releases_root, MACHINES_STATUS_FILE)
+    let action = if is_install { "install" } else { "rollback" }
+    let all_ok = if exit_code == 0u8 { "true" } else { "false" }
+    let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    let out = std.text.Builder.new()
+    out.push_str("{\"schema\":1,\"version\":${std.json.encode(ctx.version)},\"commit\":${std.json.encode(ctx.commit)},\"action\":${std.json.encode(action)},\"updatedAt\":${std.json.encode(now_iso)},\"allOk\":$all_ok,\"machines\":[")
+    for i in 0u64..entries.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(entries[i])
+    }
+    out.push_str("]}\n")
+    let _ = try mono_kit.write_atomic_text(file, out.finish(), mono_kit.MODE_FILE_PRIVATE, true)
+}
+
 pub fn run_remote_machines_with_timeout_watched(
     ctx: PlaceContext,
     is_install: bool,
@@ -622,10 +644,16 @@ pub fn run_remote_machines_with_timeout_watched(
         return RemoteMachinesResult { machines: [], summaries: [], exit_code: 0u8 }
     }
     let .Some(ssh_bin) = find_executable_in_path("ssh") else {
-        return fail_all_machines(specs, "команда ssh не найдена в PATH")
+        let res = fail_all_machines(specs, "команда ssh не найдена в PATH")
+        write_machines_status_record(ctx, is_install, res.exit_code, res.machines)
+        return res
     }
     let launcher_src = locate_bin_mono(ctx) catch {
-        mono_kit.CmdError { message, .. } => return fail_all_machines(specs, message),
+        mono_kit.CmdError { message, .. } => {
+            let res = fail_all_machines(specs, message)
+            write_machines_status_record(ctx, is_install, res.exit_code, res.machines)
+            return res
+        },
     }
     let launcher_ver = if is_install {
         ctx.version.clone()
@@ -660,6 +688,7 @@ pub fn run_remote_machines_with_timeout_watched(
             if !is_install && is_missing_release_reason(row.reason) { missing_release = true }
         }
     }
+    write_machines_status_record(ctx, is_install, exit_code, entries)
     RemoteMachinesResult { machines: entries, summaries: sums, exit_code, missing_release }
 }
 

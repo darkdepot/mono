@@ -59,7 +59,7 @@ Mono installs and updates with one command across Claude Code, Codex, Antigravit
 - **Key commands:**
 
 ```bash
-# Install or update Mono (one copy-pasteable command, no Node required)
+# Install or update Mono (one copy-pasteable command, no Node required; add --antigravity for Antigravity)
 curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
 
 # Install a specific version or roll back offline from ~/.mono/releases/
