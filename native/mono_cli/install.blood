@@ -757,28 +757,67 @@ pub fn prune_old_releases_locked(releases_root: str) -> Vec<str> needs { std.sys
 
 // --- Self-version delegation with live streaming and SIGINT/SIGTERM/SIGHUP forwarding ---
 
-priv fn ensure_self_binary_cached(mh: str, target_ver: str, sums_text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, mono_posix.PosixOps } {
+priv fn ensure_self_binary_cached(
+    mh: str,
+    target_ver: str,
+    sums_text: str,
+    base_url: str,
+    strict_https: bool,
+    dl_dir: str,
+    watcher: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     if !std.sys.allows_native_spawn() || std.sys.Env.var("MONO_NO_SELF_CACHE") == .Some("1") { return }
     let .Ok(platform) = (try detect_platform()) else { return }
-    let asset = "mono-$target_ver-$platform"
-    let .Ok(expected_sha) = (try parse_expected_sha256(sums_text, asset)) else { return }
     let bin_dir = std.path.join_in(.Posix, std.path.join_in(.Posix, mh, "bin"), target_ver)
     let bin_path = std.path.join_in(.Posix, bin_dir, "mono-$platform")
     if mono_kit.stat_follow(bin_path) is .Some(st) {
         if st.kind == std.sys.FileKind.File && st.len > 0u64 && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16) { return }
     }
-    let .Some(raw_bytes) = std.os.argv0_bytes() else { return }
-    let .Ok(argv0) = (try raw_bytes.to_str()) else { return }
-    if !argv0.contains("/") { return }
-    let .Ok(resolved) = (try std.sys.Fs.resolve(argv0)) else { return }
-    let .Ok(base) = (try std.path.file_name_in(.Posix, resolved)) else { return }
-    if base != "mono" && !base.starts_with("mono-") { return }
-    let .Some(src_st) = mono_kit.stat_follow(resolved) else { return }
-    if src_st.kind != std.sys.FileKind.File || src_st.len == 0u64 { return }
-    let .Ok(data) = (try mono_kit.read_bytes(resolved)) else { return }
-    if mono_kit.sha256_bytes(data) != expected_sha { return }
-    let _ = try mono_kit.write_atomic_bytes(bin_path, data, MODE_EXEC, true)
-    let _ = try mono_posix.PosixOps.chmod(bin_path, MODE_EXEC)
+    let asset = "mono-$target_ver-$platform"
+    let expected_opt = (try parse_expected_sha256(sums_text, asset)).ok()
+    let is_dev_build = false
+    if std.os.argv0_bytes() is .Some(raw_bytes) {
+        if (try raw_bytes.to_str()) is .Ok(argv0) {
+            if argv0.contains("/") {
+                if (try std.sys.Fs.resolve(argv0)) is .Ok(resolved) {
+                    is_dev_build = resolved.contains("/mono/dev/")
+                    if (try std.path.file_name_in(.Posix, resolved)) is .Ok(base) {
+                        if base == "mono" || base.starts_with("mono-") {
+                            if mono_kit.stat_follow(resolved) is .Some(src_st) {
+                                if src_st.kind == std.sys.FileKind.File && src_st.len > 0u64 {
+                                    if (try mono_kit.read_bytes(resolved)) is .Ok(data) {
+                                        let ok_to_copy = match expected_opt {
+                                            .Some(exp) => mono_kit.sha256_bytes(data) == exp,
+                                            .None => is_dev_build,
+                                        }
+                                        if ok_to_copy {
+                                            let _ = try mono_kit.write_atomic_bytes(bin_path, data, MODE_EXEC, true)
+                                            let _ = try mono_posix.PosixOps.chmod(bin_path, MODE_EXEC)
+                                            return
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if is_dev_build {
+        if expected_opt is .Some(exp) {
+            let tmp_bin = std.path.join_in(.Posix, dl_dir, asset)
+            match (try download_verified("$base_url/v$target_ver/$asset", tmp_bin, exp, asset, strict_https, watcher)) {
+                .Ok(_) => {
+                    let _ = try mono_kit.durable_dir(bin_dir)
+                    let _ = try mono_posix.PosixOps.chmod(tmp_bin, MODE_EXEC)
+                    let _ = try mono_kit.rename_path(tmp_bin, bin_path)
+                    let _ = try mono_kit.sync_dir(bin_dir)
+                },
+                .Err(e) => { if e.code >= 128u8 { fail e } },
+            }
+        }
+    }
 }
 
 priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_https: bool, raw_args: Vec<str>, prompt_agy_yes: bool, watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
@@ -963,6 +1002,21 @@ priv fn fail_before_switch(
     fail mono_kit.err_code(err.code, msg)
 }
 
+priv fn report_interrupted_after_switch(
+    cmd: str,
+    is_install: bool,
+    err: mono_kit.CmdError,
+    manifest: ParsedManifest,
+    places: Vec<PlaceOutcome>,
+    machines: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
+    let retry_cmd = if is_install { "mono install ${manifest.version}" } else { "mono rollback --version ${manifest.version}" }
+    let msg = "${err.message}; версия Mono ${manifest.version} (${manifest.commit[0u64..12u64]}) уже переключена в current.json — проверьте состояние или повторите `$retry_cmd`"
+    log_step(cmd, msg)
+    emit_report("interrupted", manifest.version, manifest.commit, places, msg, machines)?
+    err.code
+}
+
 priv fn read_pointer_under_lock(releases_root: str, watcher: std.sys.SignalWatcher) -> PointerSnap needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     with_pointer_lock(releases_root, watcher, || {
         let .Some(cur) = read_regular_json_opt(std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE)) else {
@@ -1070,7 +1124,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
             },
         }
         let sums = mono_kit.read_text(sums_file)?
-        ensure_self_binary_cached(mh, target_ver, sums)
+        ensure_self_binary_cached(mh, target_ver, sums, base_url, strict_https, dl_dir, watcher)?
         let (exp_m, exp_a) = require_pack_archive_in_sums(sums, target_ver)?
         download_verified("$base_url/v$target_ver/$m_asset", m_dl, exp_m, m_asset, strict_https, watcher)?
         let mval = mono_kit.read_json(m_dl)?
@@ -1203,27 +1257,37 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     if (try with_pointer_lock(releases_root, watcher, || { switch_pointer_locked(releases_root, manifest, real_pack, cas_seq, cas_commit)? })) is .Err(e) {
         fail_before_switch(cmd, e, applied, ctx, claude_snaps, watcher)?
     }
-    // Post-switch pruning is best-effort: never turn an already-switched install into a failure (except explicit signals).
-    if is_install {
-        match (try with_pointer_lock(releases_root, watcher, || { prune_old_releases_locked(releases_root)? })) {
-            .Ok(pruned) => if !pruned.is_empty() { log_step("install", "убрано старых версий: ${pruned.len()}") },
-            .Err(pe) => {
-                if pe.code >= 128u8 { fail pe }
-                log_step("install", "предупреждение: не удалось убрать старые версии: ${pe.message}")
-            },
-        }
-        cleanup_legacy_installer_records_if_both_native(releases_root)
-    }
+    // Post-switch pruning and verification: if interrupted by signal after current.json switched,
+    // explicitly report that the new version is already active in current.json.
     let outcomes: Vec<PlaceOutcome> = []
     let unverified: Vec<str> = []
     let place_labels: Vec<str> = []
-    for i in 0u64..plan.targets.len() {
-        let verified_out = verify_place_target(plan.targets[i], raw_outcomes[i].clone(), ctx, watcher)?
-        if !verified_out.verified && verified_out.warning.is_none() {
-            unverified.push(describe_unverified_place(verified_out))
+    let post_switch = try {
+        if is_install {
+            match (try with_pointer_lock(releases_root, watcher, || { prune_old_releases_locked(releases_root)? })) {
+                .Ok(pruned) => if !pruned.is_empty() { log_step("install", "убрано старых версий: ${pruned.len()}") },
+                .Err(pe) => {
+                    if pe.code >= 128u8 { fail pe }
+                    log_step("install", "предупреждение: не удалось убрать старые версии: ${pe.message}")
+                },
+            }
+            cleanup_legacy_installer_records_if_both_native(releases_root)
         }
-        place_labels.push("${verified_out.kind} (${verified_out.place})${if verified_out.verified { "" } else { " [не обновлён]" }}")
-        outcomes.push(move verified_out)
+        for i in 0u64..plan.targets.len() {
+            let verified_out = verify_place_target(plan.targets[i], raw_outcomes[i].clone(), ctx, watcher)?
+            if !verified_out.verified && verified_out.warning.is_none() {
+                unverified.push(describe_unverified_place(verified_out))
+            }
+            place_labels.push("${verified_out.kind} (${verified_out.place})${if verified_out.verified { "" } else { " [не обновлён]" }}")
+            outcomes.push(move verified_out)
+        }
+        check_interrupted(watcher)?
+    }
+    if post_switch is .Err(e) {
+        if e.code >= 128u8 {
+            return report_interrupted_after_switch(cmd, is_install, e, manifest, raw_outcomes, [])?
+        }
+        fail e
     }
     if !unverified.is_empty() {
         fail mono_kit.err("проверка после переключения не подтвердилась: ${std.text.join(unverified, "; ")}")
@@ -1243,7 +1307,16 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
         log_step(cmd, retry_hint)
         warnings.push(move retry_hint)
     }
-    log_step(cmd, "готово: Mono ${manifest.version} (${manifest.commit[0u64..12u64]}) → ${std.text.join(place_labels, ", ")}.")
+    if is_install && !include_agy && !skip_agy && !agy_is_installed(ctx.home) && agy_is_available(ctx.home) {
+        log_step("install", "найден Antigravity (agy); чтобы подключить Mono в Antigravity, выполните `mono install ${manifest.version} --antigravity`")
+    }
+    if remote.exit_code >= 128u8 {
+        let sw_note = "версия Mono ${manifest.version} (${manifest.commit[0u64..12u64]}) уже переключена в current.json на этом компьютере"
+        warnings.push(sw_note.clone())
+        log_step(cmd, "прервано: $sw_note; рассылка на другие компьютеры остановлена.")
+    } else {
+        log_step(cmd, "готово: Mono ${manifest.version} (${manifest.commit[0u64..12u64]}) → ${std.text.join(place_labels, ", ")}.")
+    }
     emit_report(if is_install { "installed" } else { "rolled-back" }, manifest.version, manifest.commit, outcomes, std.text.join(warnings, "; "), remote.machines)?
     remote.exit_code
 }

@@ -544,3 +544,52 @@ test "round-1 review: multiple --profile flags update all Claude profiles and ma
         }
     }
 }
+
+test "QA minor items: non-interactive install hints --antigravity when agy present and TERM after switch states version already switched" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-qa-minors-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let mirror = dir.join("mirror")?
+        std.sys.Fs.make_dir_all("$home/.codex")?
+        std.sys.Fs.make_dir_all(fake_bin)?
+        for t in ["curl", "tar", "gzip", "mkdir", "cp", "rm", "tr", "uname"] { link_host_tool(fake_bin, t)? }
+        mono_kit.write_atomic_text("$fake_bin/codex", "#!/bin/sh\necho codex\n", 493u32, false)?
+        mono_posix.PosixOps.chmod("$fake_bin/codex", 493u32)?
+        mono_kit.write_atomic_text("$fake_bin/agy", "#!/bin/sh\nexit 0\n", 493u32, false)?
+        mono_posix.PosixOps.chmod("$fake_bin/agy", 493u32)?
+
+        let c1 = "c116000000000000000000000000000000000000"
+        build_fixture_release(mirror, "0.116.0", c1, "# v116\n")?
+
+        // 1. Non-interactive install (stdin not a TTY) skips agy and prints one-line --antigravity hint on stderr
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+            assert run_install(["0.116.0"]) == 0u8
+            let err_out = std.sys.Stdio.Capture.stderr_text()?
+            assert err_out.contains("Antigravity") && err_out.contains("--antigravity")
+            assert !agy_is_installed(home)
+        }
+
+        // 2. TERM right after current.json switch reports outcome=interrupted, code=143, and explicitly states version is already switched
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let m = ParsedManifest {
+                tag: "v0.116.0", version: "0.116.0", commit: c1.clone(), tree: c1.clone(),
+                surface_revision: 6u64, manifest_sha256: "a", installer: .Some("mono"),
+                version_file: "VERSION", files: Map.new<str, (str, str)>(),
+            }
+            let code = report_interrupted_after_switch("install", true, mono_kit.err_code(143u8, "прервано сигналом (15)"), m, [], [])?
+            assert code == 143u8
+            let j = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j, "outcome") == .Some("interrupted")
+            assert mono_kit.json_str(j, "version") == .Some("0.116.0")
+            assert mono_kit.json_str(j, "commit") == .Some(c1.clone())
+            let r = mono_kit.json_str(j, "reason") ?? ""
+            assert r.contains("уже переключена в current.json") && r.contains("0.116.0")
+        }
+    }
+}
