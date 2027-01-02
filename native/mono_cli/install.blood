@@ -34,7 +34,7 @@ pub struct PlaceContext {
     pub codex_home_override: Option<str>,
     pub prev_version: Option<str> = .None, pub prev_commit: Option<str> = .None,
     pub prev_pack_root: Option<str> = .None, pub prev_is_legacy: bool = false,
-    pub include_agy: bool = false, pub skip_agy: bool = false,
+    pub include_agy: bool = false, pub skip_agy: bool = false, pub remote_include_agy: bool = false,
     pub base_url: Option<str> = .None, pub is_rollback: bool = false,
 }
 
@@ -714,7 +714,7 @@ pub fn prune_old_releases_locked(releases_root: str) -> Vec<str> needs { std.sys
 
 // --- Self-version delegation with live streaming and SIGINT/SIGTERM/SIGHUP forwarding ---
 
-priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_https: bool, raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_https: bool, raw_args: Vec<str>, prompt_agy_yes: bool = false) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     if std.sys.Env.var("MONO_INSTALL_DELEGATED") == .Some(target_ver.clone()) { fail mono_kit.err("повторная делегация установки версии $target_ver") }
     let platform = detect_platform()?
     let bin_dir = std.path.join_in(.Posix, std.path.join_in(.Posix, mh, "bin"), target_ver)
@@ -739,7 +739,11 @@ priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_http
         mono_kit.sync_dir(bin_dir)?
     }
     log_step("install", "передаём установку программе Mono $target_ver…")
-    let child_env = mono_kit.env_with_overrides([("MONO_VERSION", target_ver.clone()), ("MONO_INSTALL_DELEGATED", target_ver.clone())])
+    let child_env = if prompt_agy_yes {
+        mono_kit.env_with_overrides([("MONO_VERSION", target_ver.clone()), ("MONO_INSTALL_DELEGATED", target_ver.clone()), ("MONO_INSTALL_AGY_PROMPT", "1")])
+    } else {
+        mono_kit.env_with_overrides([("MONO_VERSION", target_ver.clone()), ("MONO_INSTALL_DELEGATED", target_ver.clone())], ["MONO_INSTALL_AGY_PROMPT"])
+    }
     if !std.sys.allows_native_spawn() {
         let full_args: Vec<str> = ["install"]
         for a in raw_args { full_args.push(a.clone()) }
@@ -756,28 +760,29 @@ priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_http
     defer { let _ = try std.sys.Signals.close(move watcher) }
     let releases_root = std.path.join_in(.Posix, mh, "releases")
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
+    let child_pid = child.pid().to_u64()
+    let child_start = probe_pid_lstart(child_pid)
     loop {
         if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) {
-            let cpid = child.pid().to_u64()
-            if cpid > 0u64 { let _ = try std.sys.Process.kill(cpid, sig.number()) }
+            if child_pid > 0u64 { let _ = try std.sys.Process.kill(child_pid, sig.number()) }
             let grace_start = std.sys.Clock.now()
             loop {
                 match (try child.wait_within(25_000_000u64)) {
                     .Ok(.Some(_)) => {
                         let _ = try child.close_exit()
-                        kill_tracked_ssh_groups(releases_root)
+                        kill_tracked_ssh_groups(releases_root, child_pid, child_start)
                         return 128u8 + sig.number().to_u8()
                     },
                     .Ok(.None) => {
                         if std.sys.Clock.now() - grace_start >= 5_000_000_000u64 {
                             child.abort()
-                            kill_tracked_ssh_groups(releases_root)
+                            kill_tracked_ssh_groups(releases_root, child_pid, child_start)
                             return 128u8 + sig.number().to_u8()
                         }
                     },
                     .Err(_) => {
                         child.abort()
-                        kill_tracked_ssh_groups(releases_root)
+                        kill_tracked_ssh_groups(releases_root, child_pid, child_start)
                         return 128u8 + sig.number().to_u8()
                     },
                 }
@@ -897,6 +902,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     let (target_ver, base_url, strict_https) = ("", DEFAULT_RELEASE_BASE_URL, true)
     let custom_base_url: Option<str> = .None
     let skip_agy = args.antigravity == .Some(false)
+    let remote_include_agy = args.antigravity == .Some(true)
     let include_agy = false
     if is_install {
         let self_ver = resolve_version()
@@ -909,15 +915,10 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
         include_agy = match args.antigravity {
             .Some(true) => true,
             .Some(false) => false,
-            .None => prompt_agy_first_install(home),
+            .None => if std.sys.Env.var("MONO_INSTALL_AGY_PROMPT") == .Some("1") { true } else { prompt_agy_first_install(home, pointer_path) },
         }
         if self_ver != target_ver {
-            let child_args: Vec<str> = []
-            for a in raw_args { child_args.push(a.clone()) }
-            if args.antigravity.is_none() && !agy_is_installed(home) && agy_is_available(home) && std.sys.Stdio.is_tty(0i32) {
-                child_args.push(if include_agy { "--antigravity" } else { "--no-antigravity" })
-            }
-            return delegate_to_version(target_ver, mh, base_url, strict_https, child_args)?
+            return delegate_to_version(target_ver, mh, base_url, strict_https, raw_args, args.antigravity.is_none() && include_agy)?
         }
     } else if std.sys.Env.var("MONO_RELEASE_BASE_URL") is .Some(u) {
         let t = u.trim()
@@ -1037,7 +1038,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
         version: manifest.version.clone(), commit: manifest.commit.clone(), is_legacy_target: is_legacy,
         codex_home_override: args.codex_home.clone(), prev_version: cur_snap.version, prev_commit: cur_snap.commit.clone(),
         prev_pack_root: cur_snap.pack_root, prev_is_legacy: cur_snap.is_legacy,
-        include_agy, skip_agy, base_url: custom_base_url, is_rollback: !is_install,
+        include_agy, skip_agy, remote_include_agy, base_url: custom_base_url, is_rollback: !is_install,
     }
     let (applied, raw_outcomes, warnings): (Vec<PlaceTarget>, Vec<PlaceOutcome>, Vec<str>) = ([], [], [])
     let claude_snaps = Map.new<str, ClaudeProfileSnap>()
@@ -1109,8 +1110,12 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     }
     let remote = apply_remote_machines(ctx, is_install)
     for ms in remote.summaries { log_step(cmd, "компьютер $ms") }
-    if !is_install && remote.exit_code != 0u8 {
-        let retry_hint = "не все компьютеры получили откат; чтобы повторить на ту же версию, выполните `mono rollback --version ${manifest.version}`"
+    if !is_install && remote.exit_code != 0u8 && remote.exit_code < 128u8 {
+        let retry_hint = if remote.missing_release && !is_legacy {
+            "не все компьютеры получили откат: на удалённой стороне нет папки версии ${manifest.version}; выполните `mono install ${manifest.version}`"
+        } else {
+            "не все компьютеры получили откат; чтобы повторить на ту же версию, выполните `mono rollback --version ${manifest.version}`"
+        }
         log_step(cmd, retry_hint)
         warnings.push(move retry_hint)
     }
