@@ -29,7 +29,6 @@ export const PLUGIN_ROLES = Object.freeze({
   ...Object.fromEntries(Object.entries(PLUGIN_WORKBENCH_ROLES).map(([id, role]) => ['mono:' + id, { id, role, file: `agents/${id}.md` }])),
   ...Object.fromEntries(Object.entries(PLUGIN_SCOUT_KINDS).map(([name, kind]) => [name, { id: kind + '-scout', role: 'scout', kind, file: `agents/${kind}-scout.md` }])),
 });
-export const isPluginRole = name => typeof name === 'string' && Object.hasOwn(PLUGIN_ROLES, name);
 
 const routeRoles = ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff', 'scout', 'qa'];
 
@@ -107,7 +106,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     ...(revoked.length ? { revokedRights: revoked } : {}),
     version: read('VERSION').trim(), rulesVersion: 6,
   };
-  const checks = ['linear-tools', 'workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch']
+  const checks = ['linear-tools', 'workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-host', 'workbench-linear', 'agent-launch']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
   const fingerprint = digest({ ...identity, hookRoot, checks, agentFiles, workRights,
     renderer: sha256(fs.readFileSync(import.meta.filename)) });

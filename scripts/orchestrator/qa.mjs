@@ -13,13 +13,19 @@ import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition, compareScreens, readScreenDesign, screenCaptureDigest, screenRemarkIssues, selectedScreenFiles } from '../qa-screen.mjs';
 import { extractIssueKeys } from '../speed-report.mjs';
 import { convertQaVideo } from '../qa-video.mjs';
-import { createQaCopy } from '../qa-workspace.mjs';
+import { cleanQaWorkspaces, createQaCopy } from '../qa-workspace.mjs';
 import { withTaskMutex, withTaskMutexes } from '../qa-mutex.mjs';
 import { prepareDirectDesignSnapshot } from './design-snapshot.mjs';
 
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/u;
 const SHA40_RE = /^[a-f0-9]{40}$/u;
-const LINEAR_COMMENT_RE = /^https:\/\/linear\.app\/[^/\s]+\/issue\/([^/#\s]+)(?:\/[^/#\s]+)?#comment-[\w-]+$/u;
+const LINEAR_COMMENT_RE = /^https:\/\/linear\.app\/([^/\s]+)\/issue\/([^/#\s]+)(?:\/[^/#\s]+)?#comment-[\w-]+$/u;
+function parseLinearComment(report) {
+  const match = LINEAR_COMMENT_RE.exec(report ?? '');
+  if (!match) return null;
+  try { if (new URL(report).href !== report) return null; } catch { return null; }
+  return { workspace: match[1], issue: match[2] };
+}
 const SCREEN_OUTCOMES = ['passed', 'mismatches'];
 const SCREEN_ITEM_OUTCOMES = ['passed', 'holds', 'blocked', 'remark', 'transient', 'stand-gap'];
 const SCREEN_FINAL = ['passed', 'holds', 'blocked', 'remark', 'stand-gap'];
@@ -83,8 +89,8 @@ export function recordDirectLiveRun({ root, issue, head, outcome, report, reason
   if (!SHA40_RE.test(head ?? '')) throw new Error('live-run: head must be a full commit SHA');
   if (!['passed', 'failed'].includes(outcome)) throw new Error('live-run: outcome must be passed or failed');
   const dir = ensureDirectDir(root, issue, 'live-run');
-  const reportIssue = LINEAR_COMMENT_RE.exec(report ?? '')?.[1];
-  if (!reportIssue || reportIssue.toUpperCase() !== issue.toUpperCase())
+  const parsedReport = parseLinearComment(report);
+  if (!parsedReport || parsedReport.issue.toUpperCase() !== issue.toUpperCase())
     throw new Error('live-run: report must link to the Linear issue comment for this task');
   if ((outcome === 'failed' || replace) && !nonEmpty(reason))
     throw new Error('live-run: --reason required for failed or --replace');
@@ -94,6 +100,9 @@ export function recordDirectLiveRun({ root, issue, head, outcome, report, reason
     if (Boolean(prior) !== Boolean(replace)) throw new Error(prior
       ? 'live-run: result already recorded; use --replace with a reason'
       : 'live-run: no result on this head to replace');
+    const priorWorkspace = parseLinearComment(prior?.report)?.workspace;
+    if (priorWorkspace && parsedReport.workspace !== priorWorkspace)
+      throw new Error('live-run: report must stay in the same Linear workspace as the recorded run');
     const { history = [], ...previous } = prior ?? {};
     atomicJson(file, {
       head, issue, outcome, report, reason: reason?.trim() ?? null, recordedAt: new Date().toISOString(),
@@ -337,6 +346,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
     const workbench = !LOCAL_COMMANDS.has(command) && (wbName(args.name) || Boolean(args.session) || (args.root || args.config) && hostKind('QA', budget) === 'workbench');
     if (workbench) checkWorkbenchState(args, 'QA', command, budget);
     const usage = 'Usage: qa.mjs copy --root <root> --issue <KEY> --head <SHA> --source <checkout> [--base <SHA>] [--mode ship|given-version|main-final] [--scope task|project] [--name <name>] [--version <SHA>] [--launch-id <uuid>]' +
+      ' | clean --root <root> --issue <KEY> [--head <SHA>] [--launch-id <uuid>] [--scope task|project]' +
       ' | video --from <recording.cast|webm> --to <main video.mp4>' +
       ' | release-scope --root <root> --repo <checkout> --from <previous release tag|SHA> --to <release SHA> [--risks <json|file>]' +
       ' | design-snapshot --root <root> --issue <KEY> --config <file> --issue-file <markdown> --dump <dir> (--project-id <uuid> | --polish-of <KEY>)' +
@@ -363,6 +373,16 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
         ...(args['launch-id'] !== undefined ? { launchId: args['launch-id'] } : {}),
         ...(args.name !== undefined ? { name: args.name } : {}),
         ...(args.version !== undefined ? { version: args.version } : {}),
+      })));
+    } else if (command === 'clean') {
+      allowedFlags(args, ['root', 'issue', 'head', 'launch-id', 'scope', 'session']);
+      for (const key of ['root', 'issue']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      console.log(JSON.stringify(cleanQaWorkspaces({
+        root: path.resolve(args.root),
+        issue: args.issue,
+        ...(args.head !== undefined ? { head: args.head } : {}),
+        ...(args['launch-id'] !== undefined ? { launchId: args['launch-id'] } : {}),
+        ...(args.scope !== undefined ? { scope: args.scope } : {}),
       })));
     } else if (command === 'video') {
       allowedFlags(args, ['from', 'to']);

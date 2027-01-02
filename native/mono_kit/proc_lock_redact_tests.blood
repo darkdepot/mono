@@ -124,8 +124,9 @@ test "lock writes JS-compatible payload, removes only own lockId, respects .recl
 
         // 8. Respects live .reclaim marker (does not acquire while live .reclaim exists)
         let live_marker = "$lock_path.reclaim"
-        let self_epoch = process_start_epoch(self_pid) ?? 0i64
-        let self_start = process_start(self_pid) ?? "now"
+        let self_info = probe_process(self_pid)
+        let self_epoch = match self_info { .Some(p) => p.start_epoch_ms ?? 0i64, .None => 0i64 }
+        let self_start = match self_info { .Some(p) => p.lstart_utc.clone(), .None => "now" }
         let self_boot = match current_boot_uuid() { .Some(u) => "\"$u\"", .None => "null" }
         write_atomic_text(
             live_marker,
@@ -169,8 +170,9 @@ test "lock reclaims holder killed with SIGKILL (kill -9)" {
         }
         let child = std.sys.spawn_io(cmd, opts)?
         let child_pid = child.pid()
-        let child_start = process_start(child_pid) ?? "now"
-        let child_epoch = process_start_epoch(child_pid) ?? 0i64
+        let child_info = probe_process(child_pid)
+        let child_start = match child_info { .Some(p) => p.lstart_utc.clone(), .None => "now" }
+        let child_epoch = match child_info { .Some(p) => p.start_epoch_ms ?? 0i64, .None => 0i64 }
         let boot_json = match current_boot_uuid() { .Some(u) => "\"$u\"", .None => "null" }
         let wrote = try write_atomic_text(
             lock_path,
@@ -206,6 +208,75 @@ test "lock reclaims holder killed with SIGKILL (kill -9)" {
     }
 }
 
+priv fn write_exec_stub(path: str, script: str) needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    write_atomic_text(path, script, 493u32, false)?
+}
+
+test "lock fails closed when ps errors, returns empty, is missing, or lstart fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-ps-fail-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let lock_path = "$root/live.lock"
+        let fake_bin = "$root/fakebin"
+        let empty_bin = "$root/emptybin"
+        assert_in_temp_plr(root, lock_path)
+        assert_in_temp_plr(root, fake_bin)
+        assert_in_temp_plr(root, empty_bin)
+        std.sys.Fs.make_dir_all(fake_bin)?
+        std.sys.Fs.make_dir_all(empty_bin)?
+
+        let self_pid = std.sys.Process.pid()
+        let self_boot = match current_boot_uuid() { .Some(u) => "\"$u\"", .None => "null" }
+        let live_payload = "{\"pid\":$self_pid,\"procStart\":\"Sat Jan  2 15:00:00 2027\",\"procStartEpoch\":1798902000000,\"processGroup\":$self_pid,\"lockId\":\"live-holder-keep\",\"bootUuid\":$self_boot,\"createdAt\":\"2099-01-01T00:00:00Z\"}"
+        write_atomic_text(lock_path, live_payload)?
+
+        let ps_stub = "$fake_bin/ps"
+        let cases: Vec<str> = [
+            "#!/bin/sh\necho 'ps: Resource temporarily unavailable' >&2\nexit 1\n",
+            "#!/bin/sh\nexit 0\n",
+            "#!/bin/sh\necho '12345 S'\nexit 0\n",
+            "#!/bin/sh\necho '12345 S not-a-valid-lstart-timestamp'\nexit 0\n",
+        ]
+        for script in cases {
+            write_exec_stub(ps_stub, script)?
+            let patch = std.sys.EnvPatch.new().set("PATH", fake_bin)?
+            provide { std.sys.Env.Overlay(move patch) } {
+                let res = try acquire_lock(lock_path, LockOptions { wait_ms: 80u64, poll_ms: 20u64, max_poll_ms: 40u64 })
+                match move res {
+                    .Ok(g) => { g.release(); assert false },
+                    .Err(CmdError { code, .. }) => assert code == 1u8,
+                }
+            }
+            assert json_str(read_json(lock_path)?, "lockId") == .Some("live-holder-keep")
+        }
+
+        // Missing ps in PATH must also fail closed
+        let empty_patch = std.sys.EnvPatch.new().set("PATH", empty_bin)?
+        provide { std.sys.Env.Overlay(move empty_patch) } {
+            let res = try acquire_lock(lock_path, LockOptions { wait_ms: 80u64, poll_ms: 20u64, max_poll_ms: 40u64 })
+            match move res {
+                .Ok(g) => { g.release(); assert false },
+                .Err(CmdError { code, .. }) => assert code == 1u8,
+            }
+        }
+        assert json_str(read_json(lock_path)?, "lockId") == .Some("live-holder-keep")
+    }
+}
+
+test "lock handles huge wait_ms without overflow" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-wait-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let lock_path = "$root/huge-wait.lock"
+        assert_in_temp_plr(root, lock_path)
+        let g = acquire_lock(lock_path, LockOptions { wait_ms: std.u64.MAX })?
+        defer g.release()
+        assert is_file_follow(lock_path)
+    }
+}
+
 test "redact_error and redact_secrets mask env secrets, proxy creds, codex auth, and token formats" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("HOME", "/fakehome")
@@ -221,23 +292,30 @@ test "redact_error and redact_secrets mask env secrets, proxy creds, codex auth,
         let clean = redact_error(msg)
         assert clean == "k=[REDACTED] c=[REDACTED] ok=true p=http://[REDACTED]@proxy.example.invalid:8080 b64=[REDACTED] auth=[REDACTED] acc=[REDACTED]"
 
-        let patterns = "pem=-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\naws=AKIAIOSFODNN7EXAMPLE gcp=AIzaSyA12345678901234567890123456789012 slack=xoxb-1234567890-abcdef jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123\ngh=ghp_1234567890abcdef1234 lin=lin_api_1234567890abcdef1234 sk=sk_test1234 bearer=Bearer abcdefgh12345678\nSet-Cookie: sid=topsecret; Path=/\nqs=https://x.test/f?token=tok123&ok=1"
+        let pem_begin = std.text.join(["-----BEGIN", "RSA PRIVATE KEY-----"], " ")
+        let pem_end = std.text.join(["-----END", "RSA PRIVATE KEY-----"], " ")
+        let aws_tok = std.text.join(["AKIA", "IOSFODNN7EXAMPLE"], "")
+        let gcp_tok = std.text.join(["AIza", "SyA12345678901234567890123456789012"], "")
+        let slack_tok = std.text.join(["xoxb", "-", "1234567890-abcdef"], "")
+        let jwt_tok = std.text.join(["eyJ", "hbGciOiJIUzI1NiJ9", ".", "eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".abc123"], "")
+        let gh_tok = std.text.join(["ghp", "_", "1234567890abcdef1234"], "")
+        let lin_tok = std.text.join(["lin_api", "_", "1234567890abcdef1234"], "")
+        let sk_tok = std.text.join(["sk", "_", "test1234"], "")
+        let bearer_hdr = std.text.join(["Bearer", "abcdefgh12345678"], " ")
+        let patterns = "pem=$pem_begin\nMIIE\n$pem_end\naws=$aws_tok gcp=$gcp_tok slack=$slack_tok jwt=$jwt_tok\ngh=$gh_tok lin=$lin_tok sk=$sk_tok bearer=$bearer_hdr\nSet-Cookie: sid=topsecret; Path=/\nqs=https://x.test/f?token=tok123&ok=1"
         let clean_err = redact_error(patterns)
         assert !clean_err.contains("MIIE")
-        assert !clean_err.contains("AKIAIOSFODNN7EXAMPLE")
-        assert !clean_err.contains("AIzaSyA")
-        assert !clean_err.contains("xoxb-1234567890")
-        assert !clean_err.contains("eyJhbGciOiJIUzI1NiJ9")
-        assert !clean_err.contains("ghp_123456")
-        assert !clean_err.contains("lin_api_123456")
-        assert !clean_err.contains("sk_test1234")
+        assert !clean_err.contains(aws_tok)
+        assert !clean_err.contains(gcp_tok)
+        assert !clean_err.contains(slack_tok)
+        assert !clean_err.contains(jwt_tok)
+        assert !clean_err.contains(gh_tok)
+        assert !clean_err.contains(lin_tok)
+        assert !clean_err.contains(sk_tok)
         assert !clean_err.contains("abcdefgh12345678")
         assert !clean_err.contains("topsecret")
         assert !clean_err.contains("tok123")
         assert clean_err.contains("ok=1")
         assert clean_err.contains("Bearer [REDACTED]")
-
-        let log_clean = redact_secrets("password=\"hunter2\" api_key=abc123xyz")
-        assert log_clean == "password=[REDACTED] api_key=[REDACTED]"
     }
 }

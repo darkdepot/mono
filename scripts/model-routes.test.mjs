@@ -12,7 +12,7 @@ import { resolveWorkerRole, resolveRole, layPersonalRoles, stderrInfraCause, str
 import { CONFIG_FILE, CHOICES_FILE, overlayChoices, readBaseConfig } from './settings.mjs';
 import { activeProfile, attemptPersonalRoles, takesProfile } from './model-profiles.mjs';
 import { selectWorkerAttempt, sessionModel, workerLaunch } from './model-routing.mjs';
-import { agentRoute, launchView, prepareAgentLaunch } from './agent-launch.mjs';
+import { agentRoute, launchView } from './agent-launch.mjs';
 import { ROLE_LABELS, settingsView } from './settings-show.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 
@@ -443,7 +443,6 @@ test('MONO-1467 p2: short Claude names on Antigravity are rejected identically a
     ]) {
       p.commit({ [CONFIG_FILE]: { models: { roles: { [role]: { engine: 'antigravity', model: shortName } } } } });
       assert.throws(() => agentRoute({ role, host: 'claude-code', file }), { message: expected(role) }, `${role} ${shortName} agentRoute`);
-      await assert.rejects(() => prepareAgentLaunch({ role, host: 'claude-code', file, ...extra }), { message: expected(role) }, `${role} ${shortName} prepareAgentLaunch`);
       assert.equal(settingsView({ file, packRoot: OWN }).roles[role]['claude-code'].error, expected(role), `${role} ${shortName} settingsView`);
     }
 

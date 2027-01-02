@@ -12,12 +12,6 @@ pub fn compile_pcre(pattern: str) -> regex.PcreMatcher fails { CmdError } {
     }
 }
 
-pub fn compile_pcre_with(pattern: str, opts: regex.PcreOptions) -> regex.PcreMatcher fails { CmdError } {
-    regex.compile_pcre_with(pattern, opts) catch {
-        regex.Refused { .. } => fail err("regex compile error"),
-    }
-}
-
 priv fn next_char_pos(text: str, pos: u64) -> u64 {
     if pos >= text.len() {
         return text.len() + 1u64
@@ -41,16 +35,6 @@ pub fn pcre_find_all(m: regex.PcreMatcher, text: str) -> Vec<regex.Span> fails {
         let .Some(span) = found else { break }
         out.push(span)
         at = if span.hi > span.lo { span.hi } else { next_char_pos(text, span.hi) }
-    }
-    out
-}
-
-pub fn pcre_find_texts(m: regex.PcreMatcher, text: str) -> Vec<str> fails { CmdError } {
-    let spans = pcre_find_all(m, text)?
-    let out: Vec<str> = []
-    for i in 0u64..spans.len() {
-        let sp = spans[i]
-        out.push(text[sp.lo..sp.hi].clone())
     }
     out
 }
@@ -82,28 +66,7 @@ pub fn pcre_split(m: regex.PcreMatcher, text: str) -> Vec<str> fails { CmdError 
     out
 }
 
-pub fn re_replace_all(m: regex.Matcher, text: str, repl: str) -> str {
-    let spans = regex.find_all(m, text)
-    if spans.len() == 0u64 {
-        return text.clone()
-    }
-    let out = std.text.Builder.new()
-    let pos: u64 = 0u64
-    for i in 0u64..spans.len() {
-        let sp = spans[i]
-        if sp.lo > pos {
-            out.push_str(text[pos..sp.lo])
-        }
-        out.push_str(repl)
-        pos = sp.hi
-    }
-    if pos < text.len() {
-        out.push_str(text[pos..text.len()])
-    }
-    out.finish()
-}
-
-pub fn re_replace_group1(m: regex.Matcher, text: str, suffix: str) -> str {
+pub fn re_replace_with(m: regex.Matcher, text: str, repl: (regex.Captures, str) -> str) -> str {
     let all = m.captures_all(text)
     if all.is_empty() {
         return text.clone()
@@ -115,10 +78,7 @@ pub fn re_replace_group1(m: regex.Matcher, text: str, suffix: str) -> str {
         if full.lo > pos {
             out.push_str(text[pos..full.lo])
         }
-        if caps.text(text, 1u64) is .Some(g1) {
-            out.push_str(g1)
-        }
-        out.push_str(suffix)
+        out.push_str(repl(caps, text))
         pos = full.hi
     }
     if pos < text.len() {
@@ -127,59 +87,6 @@ pub fn re_replace_group1(m: regex.Matcher, text: str, suffix: str) -> str {
     out.finish()
 }
 
-pub fn pcre_replace_all(m: regex.PcreMatcher, text: str, repl: str) -> str fails { CmdError } {
-    let spans = pcre_find_all(m, text)?
-    if spans.is_empty() {
-        return text.clone()
-    }
-    let out = std.text.Builder.new()
-    let pos: u64 = 0u64
-    for i in 0u64..spans.len() {
-        let sp = spans[i]
-        if sp.lo > pos {
-            out.push_str(text[pos..sp.lo])
-        }
-        out.push_str(repl)
-        pos = sp.hi
-    }
-    if pos < text.len() {
-        out.push_str(text[pos..text.len()])
-    }
-    out.finish()
-}
-
-pub fn pcre_replace_group1(m: regex.PcreMatcher, text: str, suffix: str) -> str fails { CmdError } {
-    let hay: [u8] = text
-    let sc = m.scratch()
-    let out = std.text.Builder.new()
-    let pos: u64 = 0u64
-    let at: u64 = 0u64
-    let matched = false
-    while at <= hay.len() {
-        let found = m.try_captures_at_scratch(hay, at, mut sc) catch {
-            regex.MatchLimitExceeded { .. } => fail err("regex match limit exceeded"),
-        }
-        let .Some(groups) = found else { break }
-        if groups.is_empty() { break }
-        let .Some(full) = groups[0u64] else { break }
-        matched = true
-        if full.lo > pos {
-            out.push_str(text[pos..full.lo])
-        }
-        if groups.len() > 1u64 {
-            if groups[1u64] is .Some(g1) {
-                out.push_str(text[g1.lo..g1.hi])
-            }
-        }
-        out.push_str(suffix)
-        pos = full.hi
-        at = if full.hi > full.lo { full.hi } else { next_char_pos(text, full.hi) }
-    }
-    if !matched {
-        return text.clone()
-    }
-    if pos < text.len() {
-        out.push_str(text[pos..text.len()])
-    }
-    out.finish()
+pub fn re_replace_all(m: regex.Matcher, text: str, repl: str) -> str {
+    re_replace_with(m, text, |_, _| repl.clone())
 }

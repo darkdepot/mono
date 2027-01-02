@@ -1,9 +1,9 @@
 namespace mono_kit
 
-pub const MONO_HOME_DIR: str = ".mono"
-pub const MONO_HOME_OLD_DIR: str = ".mono-agent-workflow"
-pub const MONO_PRODUCT_NAME: str = "mono"
-pub const MONO_PRODUCT_OLD_NAME: str = "mono-agent-workflow"
+priv const MONO_HOME_DIR: str = ".mono"
+priv const MONO_HOME_OLD_DIR: str = ".mono-agent-workflow"
+priv const MONO_PRODUCT_NAME: str = "mono"
+priv const MONO_PRODUCT_OLD_NAME: str = "mono-agent-workflow"
 
 pub fn is_mono_home_name(name: str) -> bool {
     name == MONO_HOME_DIR || name == MONO_HOME_OLD_DIR
@@ -14,7 +14,7 @@ priv fn links_to(file: str, target: str) -> bool needs { std.sys.Fs } {
         std.sys.IoError { .. } => return false,
     }
     let parent = std.path.parent_in(.Posix, file) catch { NotFound {} => "." }
-    resolve_lexical(parent, link_raw) == std.path.normalize_in(.Posix, target)
+    resolve_lexical(if parent.is_empty() { "." } else { parent }, link_raw) == std.path.normalize_in(.Posix, target)
 }
 
 priv fn target_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
@@ -72,23 +72,8 @@ pub fn mono_home(home: str) -> str needs { std.sys.Fs } fails { CmdError } {
     chosen
 }
 
-pub fn mono_home_default() -> str needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
-    let home = home_dir()?
-    mono_home(home)?
-}
-
-pub fn product_folder(parent: str, product: str) -> str needs { std.sys.Fs } {
-    if product != MONO_PRODUCT_NAME && product != MONO_PRODUCT_OLD_NAME {
-        return std.path.join_in(.Posix, parent, product)
-    }
-    let name = std.path.join_in(.Posix, parent, MONO_PRODUCT_NAME)
-    let old = std.path.join_in(.Posix, parent, MONO_PRODUCT_OLD_NAME)
-    if lstat_opt(old).is_some() && !links_to(old, name) { old } else { name }
-}
-
-pub fn installer_folder(home: str) -> str needs { std.sys.Fs } fails { CmdError } {
-    let base = mono_home(home)?
-    product_folder(std.path.join_in(.Posix, base, "orchestrator"), MONO_PRODUCT_OLD_NAME)
+priv fn mono_home_default() -> str needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    mono_home(home_dir()?)?
 }
 
 priv fn is_product_parent(name: str) -> bool {
@@ -104,7 +89,7 @@ priv fn join_prefix_parts(parts: Vec<str>, end_excl: u64, leaf: str) -> str {
     std.text.join(out, "/")
 }
 
-pub fn current_name(file: str) -> str needs { std.sys.Fs } {
+priv fn current_name(file: str) -> str needs { std.sys.Fs } {
     if !file.contains("mono") {
         return file.clone()
     }
@@ -155,27 +140,19 @@ pub fn current_name(file: str) -> str needs { std.sys.Fs } {
 }
 
 pub fn find_mono_state_root(target_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if target_path.is_empty() {
-        return .None
-    }
+    if target_path.is_empty() { return .None }
     let active: Option<str> = (try mono_home_default()).ok()
     let resolved = resolve_abs(current_name(target_path)) catch { CmdError { .. } => return .None }
     let cur = move resolved
     loop {
         if (try std.path.file_name_in(.Posix, cur)) is .Ok(base) {
-            if is_mono_home_name(base) {
-                return .Some(move cur)
-            }
+            if is_mono_home_name(base) { return .Some(move cur) }
         }
         if active is .Some(act) {
-            if cur == act {
-                return .Some(move cur)
-            }
+            if cur == act { return .Some(move cur) }
         }
         let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => return .None }
-        if parent == cur {
-            return .None
-        }
+        if parent.is_empty() || parent == cur { return .None }
         cur = move parent
     }
 }

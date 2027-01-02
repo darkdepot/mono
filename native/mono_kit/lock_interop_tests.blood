@@ -1,0 +1,177 @@
+namespace mono_kit
+
+priv fn assert_in_temp_interop(root: str, target: str) {
+    assert root.starts_with("/")
+    assert target.starts_with("/")
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    assert target.starts_with(prefix)
+}
+
+priv fn wait_for_file(path: str, limit_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let limit_ns = limit_ms * 1_000_000u64
+    loop {
+        if exists_follow(path) { return true }
+        if std.sys.Clock.now() - start_ns >= limit_ns { return false }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn pause_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+priv fn find_node_runtime_mjs() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let probe = run_cmd("node", ["-e", "process.exit(Number(process.versions.node.split('.')[0]) >= 20 ? 0 : 1)"], RunOptions { timeout_ms: 10_000u64 }) catch {
+        CmdError { .. } => return .None,
+    }
+    if probe.timed_out || probe.exit_code != .Some(0u8) { return .None }
+    let .Some(repo) = find_repo_root(.None, ".") else { return .None }
+    let rt = std.path.join_in(.Posix, repo, "scripts/runtime.mjs")
+    if is_file_follow(rt) { .Some(move rt) } else { .None }
+}
+
+priv fn spawn_node_script(script_path: str, args: Vec<str>, temp_home: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, script_path)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let env = env_with_overrides([("HOME", temp_home.clone())], ["MONO_WORKFLOW_STATE_ROOT"])
+    cmd.env = .Some(move env)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+test "lock interop: JS holds and Blood waits, Blood holds and JS waits, and kill -9 reclaim in both directions" {
+    provide { std.sys.Host } {
+        let rt_opt = find_node_runtime_mjs()
+        assert rt_opt.is_some()
+        let .Some(runtime_mjs) = rt_opt else { return }
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-js-lock-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let temp_home = "$root/home"
+        let lock_dir = "$root/home/.mono/locks"
+        let lock_path = "$lock_dir/interop.lock"
+        let helper_mjs = "$root/lock-helper.mjs"
+        assert_in_temp_interop(root, temp_home)
+        assert_in_temp_interop(root, lock_path)
+        assert_in_temp_interop(root, helper_mjs)
+        durable_dir(lock_dir)?
+
+        let helper_src = "import fs from 'node:fs';\nimport { withLockSync } from '${runtime_mjs}';\nconst [mode, lockPath, markA, markB] = process.argv.slice(2);\nconst sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);\nif (mode === 'hold-then-release') {\n  withLockSync(lockPath, () => {\n    fs.writeFileSync(markA, 'held');\n    sleep(400);\n    fs.writeFileSync(markB, 'releasing');\n  }, { reclaimDead: true, waitMs: 15000 });\n} else if (mode === 'wait-for-lock') {\n  fs.writeFileSync(markA, 'started');\n  withLockSync(lockPath, () => {\n    fs.writeFileSync(markB, 'acquired');\n  }, { reclaimDead: true, waitMs: 15000 });\n} else if (mode === 'hold-forever') {\n  withLockSync(lockPath, () => {\n    fs.writeFileSync(markA, 'held');\n    sleep(30000);\n  }, { reclaimDead: true, waitMs: 15000 });\n} else if (mode === 'try-short') {\n  withLockSync(lockPath, () => {\n    fs.writeFileSync(markA, 'stolen');\n  }, { reclaimDead: true, waitMs: 150 });\n}\n"
+        write_atomic_text(helper_mjs, helper_src, MODE_FILE_PUBLIC, false)?
+
+        // Direction 1: JS holds lock, Blood waits until JS releases
+        let js_held = "$root/d1-held"
+        let js_done = "$root/d1-done"
+        {
+            let child = spawn_node_script(helper_mjs, ["hold-then-release", lock_path.clone(), js_held.clone(), js_done.clone()], temp_home)?
+            let ready = wait_for_file(js_held, 10_000u64)
+            let acq_res = try acquire_lock(lock_path, LockOptions { wait_ms: 15_000u64 })
+            let done_seen = exists_follow(js_done)
+            let acq_ok = match move acq_res {
+                .Ok(g) => { g.release(); true },
+                .Err(_) => false,
+            }
+            let out = child.close()?
+            assert ready
+            assert acq_ok
+            assert done_seen
+            assert out.status == std.sys.Exit.Code { code: 0u8 }
+        }
+        assert !exists_follow(lock_path)
+
+        // Direction 2: Blood holds lock, JS waits until Blood releases
+        let js_started = "$root/d2-started"
+        let js_acquired = "$root/d2-acquired"
+        {
+            let guard = acquire_lock(lock_path, LockOptions { wait_ms: 15_000u64 })?
+            let spawned = try spawn_node_script(helper_mjs, ["wait-for-lock", lock_path.clone(), js_started.clone(), js_acquired.clone()], temp_home)
+            match move spawned {
+                .Err(e) => { guard.release(); fail e },
+                .Ok(child) => {
+                    let started = wait_for_file(js_started, 10_000u64)
+                    pause_ms(350i64)
+                    let premature = exists_follow(js_acquired)
+                    guard.release()
+                    let out = child.close()?
+                    assert started
+                    assert !premature
+                    assert out.status == std.sys.Exit.Code { code: 0u8 }
+                    assert exists_follow(js_acquired)
+                },
+            }
+        }
+        assert !exists_follow(lock_path)
+
+        // Direction 3: JS holder killed with kill -9 -> Blood reclaims automatically
+        let k9_held = "$root/d3-held"
+        {
+            let child = spawn_node_script(helper_mjs, ["hold-forever", lock_path.clone(), k9_held.clone(), "$root/d3-unused"], temp_home)?
+            let pid = child.pid()
+            let ready = wait_for_file(k9_held, 10_000u64)
+            let busy = try acquire_lock(lock_path, LockOptions { wait_ms: 120u64, poll_ms: 25u64, max_poll_ms: 50u64 })
+            let refused_live = match move busy {
+                .Ok(g) => { g.release(); false },
+                .Err(CmdError { .. }) => true,
+            }
+            let killed = try std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)
+            let _ = try child.wait()
+            assert ready
+            assert refused_live
+            assert killed.is_ok()
+        }
+        {
+            let reclaimed = acquire_lock(lock_path, LockOptions { wait_ms: 15_000u64 })?
+            defer reclaimed.release()
+            assert reclaimed.holder().pid == std.sys.Process.pid()
+        }
+        assert !exists_follow(lock_path)
+
+        // Direction 4: Live Blood-format holder killed with kill -9 -> JS reclaims automatically
+        let sleeper_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut sleeper_cmd, "-c")
+        std.sys.arg(mut sleeper_cmd, "sleep 30")
+        let sleeper = std.sys.spawn_io(sleeper_cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+        let spid = sleeper.pid()
+        let sinfo = probe_process(spid)
+        let sstart = match sinfo { .Some(p) => p.lstart_utc.clone(), .None => "now" }
+        let sepoch = match sinfo { .Some(p) => p.start_epoch_ms ?? 0i64, .None => 0i64 }
+        let sboot = match current_boot_uuid() { .Some(u) => "\"$u\"", .None => "null" }
+        let wrote = try write_atomic_text(
+            lock_path,
+            "{\"pid\":$spid,\"procStart\":\"$sstart\",\"procStartEpoch\":$sepoch,\"processGroup\":$spid,\"lockId\":\"blood-k9-holder\",\"bootUuid\":$sboot,\"createdAt\":\"2027-01-02T00:00:00Z\"}",
+        )
+        if wrote is .Err(e) { sleeper.abort(); fail e }
+
+        let steal_mark = "$root/d4-stolen"
+        let try_env = env_with_overrides([("HOME", temp_home)], ["MONO_WORKFLOW_STATE_ROOT"])
+        let js_refused = try run_cmd("node", [helper_mjs.clone(), "try-short", lock_path.clone(), steal_mark.clone(), "$root/d4-unused"], RunOptions { env: .Some(try_env.clone()), timeout_ms: 15_000u64 })
+        let killed_s = try std.sys.Process.kill(spid.to_u64(), std.sys.SIGKILL)
+        let _ = try sleeper.wait()
+        let refused_out = js_refused?
+        assert refused_out.exit_code != .Some(0u8)
+        assert !exists_follow(steal_mark)
+        assert killed_s.is_ok()
+
+        let reclaim_mark = "$root/d4-reclaimed"
+        let js_reclaim = run_cmd("node", [helper_mjs, "wait-for-lock", lock_path.clone(), "$root/d4-started", reclaim_mark.clone()], RunOptions { env: .Some(try_env), timeout_ms: 15_000u64 })?
+        assert js_reclaim.exit_code == .Some(0u8)
+        assert exists_follow(reclaim_mark)
+        assert !exists_follow(lock_path)
+    }
+}
