@@ -1274,6 +1274,7 @@ function excludedBy(candidate, retiredDir) {
 const CODEX_OUTSIDE_PATH_NOTE = 'программа codex не найдена в PATH, Mono для Codex обновлён, не нужен Codex: исключите место через --remove-place';
 const ONE_AGENT_MIN_VERSION = '0.114.0';
 const OLD_VERSION_BOTH_AGENTS_REASON = 'эта версия работает только с Claude и Codex вместе';
+const RESTORE_AGENT_COMMAND_REASON = 'верните команду агента и повторите установку';
 
 function buildCodexNote(updatedCodexResults, codexFromRecordWithoutBin) {
   const kept = updatedCodexResults?.find(row => row.oldPluginKept)?.oldPluginKept ?? null;
@@ -1454,7 +1455,37 @@ function closeUnchangedStaleOldOperation({
   });
 }
 
-function resolveAgentAvailability({ root, home, installedAgents, activeCodex, removePlaces = [], profiles = [], journal = null }) {
+function findUnrecoverableChangedPlaces({ root, installedAgents, isPidAlive, readClock }) {
+  if (installedAgents.claude) return [];
+  const existing = readOperation(root);
+  if (!existing || !existing.open || existing.readyAt) return [];
+  if (!existing.startedReplacement && !existing.rollbackIntent && existing.outcome !== 'rollback-incomplete') return [];
+  const bootSample = readMonotonicClock({ readClock });
+  const bootUuid = bootSample.ok ? bootSample.reading.bootUuid : currentBootUuid();
+  if (!isOperationProcessDead(existing, { isPidAlive, currentBootUuid: bootUuid })) return [];
+  const pf = existing.tag ? path.join(root, 'landing/install', `${existing.tag}.progress.json`) : null;
+  const prog = pf ? optional(pf, null) : null;
+  const changed = new Set();
+  for (const row of prog?.intents ?? []) {
+    if (row?.place && (row.pinning || row.pinnedTags?.length || row.result)) changed.add(row.place);
+  }
+  for (const dir of prog?.workbench?.created ?? []) {
+    if (dir) changed.add(dir);
+  }
+  const claudePlaces = (prog?.workbench?.places ?? [])
+    .filter(p => p?.kind === 'claude' && p.place)
+    .map(p => p.place);
+  if (!prog && existing.startedReplacement) {
+    const bf = existing.tag ? path.join(root, 'landing/install', `${existing.tag}.json`) : null;
+    const base = bf ? optional(bf, null) : null;
+    for (const p of base?.places ?? []) {
+      if (p?.kind === 'claude' && p.place) changed.add(p.place);
+    }
+  }
+  return [...changed].filter(dir => !claudePlaces.length || claudePlaces.some(cp => samePathEntry(cp, dir)));
+}
+
+function resolveAgentAvailability({ root, home, installedAgents, activeCodex, removePlaces = [], profiles = [], journal = null, lockedChangedPlaces = [] }) {
   if (installedAgents.claude && installedAgents.codex) {
     return {
       hasClaude: true,
@@ -1469,6 +1500,9 @@ function resolveAgentAvailability({ root, home, installedAgents, activeCodex, re
   if (!hasClaude) {
     const missingClaude = activeRecorded.find(row => row.kind === 'claude');
     if (missingClaude) {
+      if (lockedChangedPlaces.some(dir => samePathEntry(dir, missingClaude.place))) {
+        throw new Error(RESTORE_AGENT_COMMAND_REASON);
+      }
       throw new Error(`программа Claude Code (claude) не найдена в PATH, хотя Claude есть в прежней записи установки (${missingClaude.place}); верните claude в PATH или исключите место через --remove-place`);
     }
     if (profiles.length) {
@@ -1610,9 +1644,17 @@ async function installMultiPlace(input, overrides = {}) {
         removePlaces: options.removePlaces, isPidAlive: options.isPidAlive, readClock: options.readClock,
       });
     }
+    const lockedChangedPlaces = !options.operationId && !options.checkAdmission
+      ? findUnrecoverableChangedPlaces({
+        root, installedAgents, isPidAlive: options.isPidAlive, readClock: options.readClock,
+      })
+      : [];
+    if (lockedChangedPlaces.length && options.removePlaces.some(dir => lockedChangedPlaces.some(p => excludedBy(p, path.resolve(dir))))) {
+      throw new Error(RESTORE_AGENT_COMMAND_REASON);
+    }
     let agentPlan = resolveAgentAvailability({
       root, home: options.home, installedAgents, activeCodex,
-      removePlaces: options.removePlaces, profiles: options.profiles,
+      removePlaces: options.removePlaces, profiles: options.profiles, lockedChangedPlaces,
     });
     releaseRepo = openReleaseRepo(options);
     options.repo = releaseRepo.repo;

@@ -6706,14 +6706,17 @@ test('MONO-1520-R2-1: stale unchanged <0.114.0 operation on Codex-only closes as
   await t.test('dead v0.113.1 operation that already changed state is NOT closed as not-installed', async subT => {
     const f = await setupCodexOnly(subT);
     const oldOp = plantOldFailedOp(f, { modified: true });
+    const opFile = path.join(f.root, 'workbench/operation.json');
+    const opBefore = fs.readFileSync(opFile, 'utf8');
     const res = await f.run({
       tag: 'v1.3.0',
       removePlaces: [path.join(f.home, '.claude')],
       isPidAlive: () => false,
     });
     assert.equal(res.code, 1, JSON.stringify(res));
-    assert.equal(res.finishedPriorOperation, oldOp.id, 'must enter normal prior-operation recovery');
+    assert.equal(res.reason, 'верните команду агента и повторите установку');
     assert.equal(readOperation(f.root)?.id, oldOp.id, 'modified operation must stay open until recovered');
+    assert.equal(fs.readFileSync(opFile, 'utf8'), opBefore, 'modified operation must stay byte-identical on refusal');
   });
 });
 
@@ -7027,4 +7030,105 @@ test('MONO-1520-R3: interrupted <0.114.0 install after Claude replacement recove
     assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.4.0');
     assert.equal(fs.existsSync(claudeDir), false);
   }
+});
+
+test('MONO-1520-R4: refusing --remove-place on a place already changed by an interrupted prior op keeps operation.json byte-identical and recovers once agent returns', async t => {
+  const f = workbenchFixture(t);
+  fs.rmSync(f.profiles[1], { recursive: true, force: true });
+  f.env.PATH = pathWithoutRealAgents(f.bin);
+
+  // Install 1.2.0 with Claude + Codex.
+  assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+  addRelease(f, '0.113.1');
+  addRelease(f, '1.3.0');
+
+  // Seed interrupted v0.113.1 operation that already replaced Claude files.
+  const claudeDir = f.profiles[0];
+  const v1131 = f.releases['v0.113.1'];
+  const priorReadyRaw = fs.readFileSync(f.ready, 'utf8');
+  const settingsFile = path.join(claudeDir, 'settings.json');
+  const knownFile = path.join(claudeDir, 'plugins/known_marketplaces.json');
+  const readEntry = (file, key) => {
+    const parsed = read(file);
+    const box = key ? parsed[key] : parsed;
+    const entry = box?.['mono-marketplace'] ?? null;
+    return { exists: true, hadContainer: Boolean(box), hadEntry: Boolean(entry), entry };
+  };
+  const placeRec = {
+    kind: 'claude',
+    place: claudeDir,
+    existed: true,
+    previous: { tag: 'v1.2.0', version: '1.2.0', sha: f.releases['v1.2.0'].sha, folders: [path.join(claudeDir, 'plugins/cache/mono-marketplace/mono/1.2.0')] },
+    profileRecords: [
+      { file: settingsFile, settings: true, ...readEntry(settingsFile, 'extraKnownMarketplaces') },
+      { file: knownFile, settings: false, ...readEntry(knownFile, null) },
+    ],
+  };
+  const dest = path.join(claudeDir, 'plugins/cache/mono-marketplace/mono/0.113.1');
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  cloneTree(v1131.folder, dest);
+  atomicJson(path.join(claudeDir, 'plugins/installed_plugins.json'), {
+    version: 2,
+    plugins: { 'mono@mono-marketplace': [{ scope: 'user', installPath: dest, version: '0.113.1', gitCommitSha: v1131.sha }] },
+  });
+  const { operation: op } = createOperation(f.root, {
+    tag: 'v0.113.1', version: '0.113.1', sha: v1131.sha, mode: 'work',
+    productsRoot: path.dirname(f.root), profiles: ['claude'], bootUuid: 'TEST-BOOT',
+    installer: { pid: 999999, procStart: 'dead', processGroup: 999999 }, home: f.home,
+  });
+  updateOperation(f.root, op.id, draft => {
+    draft.phase = 'replace';
+    draft.startedReplacement = true;
+    draft.previousPublicationNumber = 1;
+    draft.preOpReadySha256 = createHash('sha256').update(priorReadyRaw).digest('hex');
+  });
+  const installDir = path.join(f.root, 'landing/install');
+  const snapshotFile = path.join(f.root, 'control.json.pre-update-0.113.1');
+  atomicJson(snapshotFile, { state: 'idle' });
+  atomicJson(path.join(installDir, 'v0.113.1.json'), {
+    tag: 'v0.113.1', sha: v1131.sha, version: '0.113.1', createdAt: new Date().toISOString(), snapshot: snapshotFile, places: [placeRec],
+  });
+  atomicJson(path.join(installDir, 'v0.113.1.progress.json'), {
+    phase: 'install', operationId: op.id, pauseActive: false, removedPlaces: [],
+    intents: [{ place: claudeDir, action: 'install', phase: 'install', tag: 'v0.113.1', pinning: true, pinnedTags: ['v0.113.1'], result: { kind: 'claude', place: claudeDir, verified: true } }],
+    workbench: {
+      previous: priorReadyRaw, productRoot: f.product, places: [placeRec], retained: [],
+      agents: [{ name: 'claude', dir: claudeDir, agents: path.join(claudeDir, 'agents'), identity: null }],
+      initialAgents: [{ name: 'claude', dir: claudeDir, agents: path.join(claudeDir, 'agents'), identity: null }],
+      created: [], rolesOnly: false, codex: f.env.CODEX_HOME, codexOutsideWorkbench: true, codexDeferred: true, intentOffset: 0,
+    },
+  });
+
+  const opFile = path.join(f.root, 'workbench/operation.json');
+  const progFile = path.join(installDir, 'v0.113.1.progress.json');
+  const opBefore = fs.readFileSync(opFile, 'utf8');
+  const progBefore = fs.readFileSync(progFile, 'utf8');
+
+  // Remove claude from PATH.
+  const savedClaude = fs.readFileSync(path.join(f.bin, 'claude'));
+  fs.rmSync(path.join(f.bin, 'claude'));
+
+  // Without --remove-place: refuses without advising --remove-place, leaving operation.json byte-identical.
+  const noFlag = await f.run({ tag: 'v1.3.0', isPidAlive: () => false });
+  assert.equal(noFlag.code, 1);
+  assert.equal(noFlag.reason, 'верните команду агента и повторите установку');
+  assert.equal(/--remove-place/.test(noFlag.reason), false);
+  assert.equal(fs.readFileSync(opFile, 'utf8'), opBefore);
+  assert.equal(fs.readFileSync(progFile, 'utf8'), progBefore);
+
+  // With --remove-place <claudeDir>: refuses before any writes, leaving operation.json and progress.json byte-identical.
+  const withFlag = await f.run({ tag: 'v1.3.0', removePlaces: [claudeDir], isPidAlive: () => false });
+  assert.equal(withFlag.code, 1);
+  assert.equal(withFlag.reason, 'верните команду агента и повторите установку');
+  assert.equal(fs.readFileSync(opFile, 'utf8'), opBefore);
+  assert.equal(fs.readFileSync(progFile, 'utf8'), progBefore);
+
+  // Restore claude to PATH -> normal run finishes prior op and installs v1.3.0.
+  fs.writeFileSync(path.join(f.bin, 'claude'), savedClaude, { mode: 0o755 });
+  const recovered = await f.run({ tag: 'v1.3.0', isPidAlive: () => false });
+  assert.equal(recovered.code, 0, JSON.stringify(recovered));
+  assert.equal(recovered.outcome, 'installed');
+  assert.equal(read(f.ready).version, '1.3.0');
+  assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.3.0');
+  assert.equal(readOperation(f.root), null);
 });
