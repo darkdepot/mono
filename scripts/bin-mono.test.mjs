@@ -1090,3 +1090,45 @@ test("bin/mono overrides inherited MONO_VERSION with its own pack VERSION even i
   assert.equal(res.status, 0, res.stderr);
   assert.equal(res.stdout, "MONO_VERSION=1.9.3\n", "launcher must always export its own pack VERSION, ignoring inherited MONO_VERSION and foreign cwd VERSION");
 });
+
+test("bin/mono falls back to MONO_VERSION when no VERSION file is next to the launcher (including piped sh -s)", async (t) => {
+  const fx = createEnv(t);
+  const standaloneDir = path.join(fx.tmp, "standalone");
+  fs.mkdirSync(standaloneDir, { recursive: true });
+  const standaloneLauncher = path.join(standaloneDir, "mono");
+  fs.copyFileSync(LAUNCHER_SRC, standaloneLauncher);
+  fs.chmodSync(standaloneLauncher, 0o755);
+
+  const ver = "0.115.0";
+  const asset = `mono-${ver}-${HOST_PLATFORM}`;
+  const body = Buffer.from("#!/bin/sh\nprintf 'ver=%s arg=%s\\n' \"$MONO_VERSION\" \"$1\"\n");
+  const sum = sha256(body);
+  const fileRepo = path.join(fx.tmp, "rel-env", `v${ver}`);
+  fs.mkdirSync(fileRepo, { recursive: true });
+  fs.writeFileSync(path.join(fileRepo, asset), body);
+  fs.writeFileSync(path.join(fileRepo, "SHA256SUMS.txt"), `${sum}  ${asset}\n`);
+  const baseUrl = pathToFileURL(path.join(fx.tmp, "rel-env")).href;
+
+  // Standalone launcher without VERSION uses MONO_VERSION
+  const ok = await runAsync(standaloneLauncher, ["install"], {
+    env: fx.env({ MONO_VERSION: ver, MONO_RELEASE_BASE_URL: baseUrl }),
+  });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout, `ver=${ver} arg=install\n`);
+
+  // Piped `sh -s -- install` without pack checkout uses MONO_VERSION and cached binary offline
+  const piped = await runAsync("/bin/sh", ["-s", "--", "piped"], {
+    env: fx.env({ MONO_VERSION: ver, MONO_RELEASE_BASE_URL: "http://127.0.0.1:1" }),
+    input: fs.readFileSync(LAUNCHER_SRC, "utf8"),
+  });
+  assert.equal(piped.status, 0, piped.stderr);
+  assert.equal(piped.stdout, `ver=${ver} arg=piped\n`);
+
+  // Invalid MONO_VERSION is rejected before any download
+  for (const bad of ["../1.0.0", "v0.115.0", "0.115.0;id"]) {
+    const res = await runAsync(standaloneLauncher, ["install"], {
+      env: fx.env({ MONO_VERSION: bad, MONO_RELEASE_BASE_URL: baseUrl }),
+    });
+    assert.notEqual(res.status, 0, `MONO_VERSION=${bad} must fail`);
+  }
+});

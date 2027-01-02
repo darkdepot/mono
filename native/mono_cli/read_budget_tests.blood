@@ -46,7 +46,7 @@ test "read-budget parses fences, tiers, mandatory mode, inline verbs, and role l
 }
 
 test "read-budget reports sizes cleanly without ceiling warnings, warns on missing/escaped inputs, and skips ledger.md" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         let skill_text = "Read now:\n1. `AGENTS.md`\n\nRead when:\n- `missing.md` — optional.\n- `ledger.md` — state.\n- `../../../escape.md` — outside.\n"
         write_rb_mem("/pack/skills/delivery/SKILL.md", skill_text)?
         write_rb_mem("/pack/skills/deploy/SKILL.md", "# Deploy\n")?
@@ -85,7 +85,7 @@ test "read-budget reports sizes cleanly without ceiling warnings, warns on missi
 }
 
 test "read-budget keeps primary report when deploy skill is missing" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         write_rb_mem("/pack/skills/delivery/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
         write_rb_mem("/pack/AGENTS.md", "# agents\n")?
 
@@ -111,7 +111,7 @@ test "read-budget keeps primary report when deploy skill is missing" {
 }
 
 test "read-budget catches symlink escape via realpath and deduplicates in-root symlinks in TempDir" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
       provide { std.sys.Stdio.Capture } {
         let dir = std.r#test.TempDir.with_prefix("mono-rb-symlink-")?
         defer std.r#test.TempDir.close_quiet(move dir)

@@ -274,8 +274,60 @@ test("validate.yml keeps scope and build-mono fail-closed, parts use explicit --
   const releaseWorkflow = fs.readFileSync(fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)), "utf8");
   assert.match(releaseWorkflow, /ref:\s*refs\/tags\/\$\{\{\s*inputs\.tag \|\| github\.ref_name\s*\}\}/, "release build must check out refs/tags/<tag>, never a short ref that can match a branch");
   assert.match(releaseWorkflow, /~\/\.cache\/blood\/archives\/v0\.0\.30/);
+  assert.match(releaseWorkflow, /node \.github\/scripts\/build-release-pack\.mjs/);
   assert.match(releaseWorkflow, /node \.github\/scripts\/publish-release\.mjs/);
   assert.doesNotMatch(releaseWorkflow, /--clobber/, "release.yml must never pass --clobber inline on published releases");
+});
+
+test("MONO-1542: build-release-pack.mjs builds deterministic pack archive and manifest from tag commit (not HEAD)", async (t) => {
+  const { buildReleasePack } = await import("../.github/scripts/build-release-pack.mjs");
+  const { verifyReleaseDir } = await import("./pack-releases.mjs");
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-build-pack-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+  const repo = path.join(scratch, "repo");
+  fs.mkdirSync(path.join(repo, "skills", "idea"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "VERSION"), "0.115.0\n");
+  fs.writeFileSync(path.join(repo, "scripts", "runtime.mjs"), "export const SURFACE_REVISION = 9;\n");
+  fs.writeFileSync(path.join(repo, "skills", "idea", "SKILL.md"), "# Idea 0.115.0\n");
+  const git = (args) => {
+    const r = spawnSync("git", ["-C", repo, ...args], {
+      env: { ...process.env, GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "t@e.invalid", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "t@e.invalid", GIT_AUTHOR_DATE: "2027-01-02T10:00:00Z", GIT_COMMITTER_DATE: "2027-01-02T10:00:00Z" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git(["init"]);
+  git(["add", "."]);
+  git(["commit", "-m", "v0.115.0"]);
+  const tagCommit = git(["rev-parse", "HEAD"]);
+  git(["tag", "v0.115.0"]);
+  // Advance HEAD past the tag (including SURFACE_REVISION) to prove build-release-pack reads the tag commit, not HEAD or running code.
+  fs.writeFileSync(path.join(repo, "VERSION"), "0.116.0\n");
+  fs.writeFileSync(path.join(repo, "scripts", "runtime.mjs"), "export const SURFACE_REVISION = 10;\n");
+  git(["add", "VERSION", "scripts/runtime.mjs"]);
+  git(["commit", "-m", "later commit on HEAD"]);
+
+  const out1 = path.join(scratch, "out1");
+  const out2 = path.join(scratch, "out2");
+  const r1 = buildReleasePack({ repo, tag: "v0.115.0", outDir: out1 });
+  const r2 = buildReleasePack({ repo, tag: "v0.115.0", outDir: out2 });
+  assert.equal(r1.commit, tagCommit);
+  assert.equal(r1.version, "0.115.0");
+  assert.equal(r1.manifest.surfaceRevision, 9, "surfaceRevision must come from the tag commit, not HEAD or running checkout");
+  assert.deepEqual(fs.readFileSync(r1.archivePath), fs.readFileSync(r2.archivePath), "archive must be byte-deterministic");
+  assert.deepEqual(fs.readFileSync(r1.manifestPath), fs.readFileSync(r2.manifestPath), "manifest must be byte-deterministic");
+
+  // Unpack archive and verify pack-releases.mjs verifyReleaseDir accepts it (including with extra installer marker).
+  const unpackDir = path.join(scratch, "unpacked");
+  fs.mkdirSync(unpackDir, { recursive: true });
+  assert.equal(spawnSync("tar", ["-xzf", r1.archivePath, "-C", unpackDir]).status, 0);
+  const manifestWithMarker = { ...r1.manifest, installer: "mono" };
+  fs.writeFileSync(path.join(unpackDir, "release-manifest.json"), `${JSON.stringify(manifestWithMarker, null, 2)}\n`);
+  const check = verifyReleaseDir(unpackDir, { expectedCommit: tagCommit, fullHash: true });
+  assert.equal(check.ok, true, check.reason);
 });
 
 test("MONO-1476: install-blood.sh caches archive, verifies SHA-256 before every install, and never trusts unpacked cache", (t) => {
@@ -372,7 +424,14 @@ test("MONO-1476: publish-release.mjs handles all five release states safely with
   fs.writeFileSync(notesFile, "## Notes\n- item\n");
   const assetsDir = path.join(scratch, "assets");
   fs.mkdirSync(assetsDir, { recursive: true });
-  const names = [`mono-${ver}-linux-arm64`, `mono-${ver}-linux-x64`, `mono-${ver}-macos-arm64`, `mono-${ver}-macos-x64`];
+  const names = [
+    `mono-${ver}-linux-arm64`,
+    `mono-${ver}-linux-x64`,
+    `mono-${ver}-macos-arm64`,
+    `mono-${ver}-macos-x64`,
+    `mono-${ver}-pack.tar.gz`,
+    `mono-${ver}-manifest.json`,
+  ];
   const sha = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
   const sumsLines = [];
   const contents = new Map();
@@ -470,6 +529,36 @@ process.exit(0);
   assert.notEqual(c5.res.status, 0, "mismatched published asset must fail");
   assert.match(c5.res.stderr, /SHA-256 mismatch/);
   assert.equal(c5.calls.some((a) => a[1] === "upload" || a[1] === "edit"), false);
+
+  // 6. Legacy published tag with 4 matching binaries and 4-line SHA256SUMS.txt (pre-pack release): succeeds cleanly with no upload/edit.
+  const legacyBinaryNames = names.slice(0, 4);
+  const legacySumsBuf = Buffer.from(`${legacyBinaryNames.map((n) => `${sha(contents.get(n))}  ${n}`).join("\n")}\n`);
+  const c6 = runCase("published-legacy-4-line", {
+    exists: true,
+    isDraft: false,
+    assets: [
+      ...legacyBinaryNames.map((n) => ({ name: n, digest: `sha256:${sha(contents.get(n))}` })),
+      { name: "SHA256SUMS.txt", digest: `sha256:${sha(legacySumsBuf)}` },
+    ],
+    downloads: { "SHA256SUMS.txt": legacySumsBuf.toString("base64") },
+  });
+  assert.equal(c6.res.status, 0, c6.res.stderr);
+  assert.equal(c6.calls.some((a) => a[1] === "upload" || a[1] === "create" || a[1] === "edit"), false, "legacy published release must not be modified");
+
+  // 7. Tampered 4-line SHA256SUMS.txt on legacy release must still fail.
+  const badLegacySums = Buffer.from(`${legacyBinaryNames.map((n) => `${"0".repeat(64)}  ${n}`).join("\n")}\n`);
+  const c7 = runCase("published-legacy-4-line-bad", {
+    exists: true,
+    isDraft: false,
+    assets: [
+      ...legacyBinaryNames.map((n) => ({ name: n, digest: `sha256:${sha(contents.get(n))}` })),
+      { name: "SHA256SUMS.txt", digest: `sha256:${sha(badLegacySums)}` },
+    ],
+    downloads: { "SHA256SUMS.txt": badLegacySums.toString("base64") },
+  });
+  assert.notEqual(c7.res.status, 0, "tampered legacy 4-line SHA256SUMS.txt must fail");
+  assert.match(c7.res.stderr, /SHA-256 mismatch/);
+  assert.equal(c7.calls.some((a) => a[1] === "upload" || a[1] === "edit"), false);
 });
 
 test("MONO-1476: verify.mjs skips bin/mono and native parity explicitly without Blood locally (re-entering --rerun-failed), runs ordinary docs tests, fails in CI, and warms once", (t) => {
