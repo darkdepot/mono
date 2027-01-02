@@ -107,7 +107,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     ...(revoked.length ? { revokedRights: revoked } : {}),
     version: read('VERSION').trim(), rulesVersion: 6,
   };
-  const checks = ['linear-tools', 'workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch']
+  const checks = ['linear-tools', 'workbench-products', 'workbench-profiles', 'workbench-publication', 'workbench-host', 'workbench-linear', 'agent-launch']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
   const fingerprint = digest({ ...identity, hookRoot, checks, agentFiles, workRights,
     renderer: sha256(fs.readFileSync(import.meta.filename)) });

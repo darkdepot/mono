@@ -1,5 +1,7 @@
 # Mono в Linear Workbench
 
+Корень пака (`$pack`): папка, откуда открыт скилл; в Codex — `packRoot` из `current.json`; в Antigravity — папка его плагина (`~/.gemini/config/plugins/mono`).
+
 На входе и при возобновлении **сессии оркестратора** выполни из рабочей папки:
 
 ```sh
@@ -9,14 +11,13 @@ node "$pack/scripts/workbench.mjs" host
 Для `desktop`, `cli` и `legacy` действуй по обычным правилам хоста. Для `workbench` (файлы в `~/.claude*/agents` не создавай):
 
 ```sh
-pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
 node "$pack/scripts/workbench.mjs" product
 ```
 
-- Исполнителю, ревьюеру и QA `workbench.mjs host`, `workbench-install.mjs` и `workbench.mjs product` не нужны — их один раз выполняет сессия оркестратора и передаёт `root`, `config` (для QA также `workbench`).
-- Сохрани `product`, `config`, `root` и `teamKey` на всю сессию. Смена имени или буквы команды в Linear переустановки не требует.
+- Исполнителю, ревьюеру и QA `workbench.mjs host` и `workbench.mjs product` не нужны — их один раз выполняет сессия оркестратора и передаёт `root`, `config` (для QA также `workbench`).
+- Сохрани `product`, `config`, `root` и `linearTeam` (из настроек продукта) на всю сессию. Команда `product` читает настройки прямо из git-корня текущей папки без записей установщика.
 - Работай только со встроенным сервером Linear без дублей (в Claude `mcp__linear__`, в Antigravity `linear`). Сессии остаются на `MONO_BOUND_PACK_ROOT` без `PreToolUse`.
-- Codex остаётся на версии запуска, Antigravity — на `packRoots.antigravity`; `~/.claude` им не нужен. `--host`: `claude-code`, `codex`, `antigravity`. Помощник этапа, `before`/`after` и помощник QA бывают только в Claude.
+- `--host`: `claude-code`, `codex`, `antigravity`. Помощники этапов и разведчики `mono:code-scout` / `mono:linear-scout` в Claude работают без служебных сверок до и после запуска.
 
 ## Видимые сессии ролей (основной путь)
 
@@ -47,40 +48,6 @@ node "$pack/scripts/workbench.mjs" product
 - **Пустой отчёт**: если ответ пришёл пустым или потерялся, прочитай ленту через `ReadCodingSessionTrace` с конца и возьми последнюю непустую запись `response` после последнего задания. «Stopped…», ошибка программы и промежуточные «проверяю», «готовлю» — не отчёт; готового нет — попроси через `message_agent` продолжить с этого места и прислать полный отчёт.
 - **Владельцу**: пиши, только если зависание сдвинуло срок или вернуть сессию не удалось.
 
-## Before every write and delegation
-
-Запись родителя в Linear не требует `before --tool` (оставайся в пределах цели и перечитывай объекты по UUID).
-
-Общие плагинные роли: `mono:idea`, `mono:research`, `mono:discovery`, `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:qa`, `mono:{linear,code,web}-scout`. Перед запуском или продолжением помощника этапа в чате Claude (для очевидной мелочи на месте по `skills/idea/references/task.md` не вызывают):
-
-```sh
-target='{"project":"P-Q-23","projectId":"<UUID>"}'
-node "$pack/scripts/workbench.mjs" before --target "$target" --role "$stage_id"
-node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "stage-$stage_id" \
-  --config "$config" --name "mono:$stage_id" --session "$session" --target "$target"
-```
-
-- `$read_id` (необязательный `--read "$read_id"`): ID вызова `RetrieveEntities` родителя в Linear. Продукт, конфиг, корень пака и цель передавай в тексте задания; отличающиеся параметры `model`/`effort` бери из `agentParams` (совпадающие с шапкой роли не передавай).
-- Для создания проекта (`idea`): `target='{"create":true}'` (с `initiativeId` при привязке). Для новой самостоятельной задачи (`--role idea`, проверка `--role stage-idea`): `target='{"create":true,"projectId":null}'`. Для зарегистрированной самостоятельной задачи: `{"issue":"Q-1","issueId":"<UUID>","projectId":null}`. Для `design` инструмент (Paper, Wonder, Figma) передавай в задании.
-- Вложи `order` из `before` в задание субагенту; продолжай через `SendMessage`. Внутренние разведчики `mono:linear-scout`/`mono:code-scout` запускаются напрямую; `mono:web-scout` — только карантинной командой `claude-cli` ([scout-launch.md](scout-launch.md)).
-- После возврата помощника при необходимости проверь завершение через `workbench.mjs after --agent "$agent_id" --name "$name" --session "$session" --target "$target"`.
-
-### Модель этапа
-
-Строку «Модель: выбрано ...; работало ...» этап пишет только последней строкой итогового возврата ведущей сессии — ни в репликах владельцу, ни в комментарии проекта:
-
-```sh
-node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
-```
-
-- Claude: `<папка профиля Claude>/projects/*/$CLAUDE_CODE_SESSION_ID.jsonl`. Codex: `~/.codex/sessions/**/rollout-*-$CODEX_THREAD_ID.jsonl`. Antigravity: `${ANTIGRAVITY_APP_DATA_DIR:-~/.gemini/antigravity-cli}/brain/$ANTIGRAVITY_CONVERSATION_ID/.system_generated/logs/transcript.jsonl` (вне Workbench также поток `stream-json`). При `null` для Antigravity пиши «выбрано ..., не подтверждено», для Claude/Codex — «неизвестно». Выбранную модель за фактическую не выдавай.
-
-### Worker and QA assignments
-
-- **Цель для QA**: в `target` обязательно добавь `issue` и `issueId`, например `{"project":"P-Q-23","projectId":"<UUID>","issue":"Q-1","issueId":"<UUID>"}` (`projectId: null` для задачи без проекта).
-- **Общая команда Linear**: перед работой проверь UUID проекта или задачи в `targets` (`products.json`). Для новой самостоятельной задачи в общей команде сначала попроси зарегистрировать UUID в `targets.standaloneIssueIds` вне чата ([install.md](install.md#register-products-outside-chats)), затем запускай исполнителя без повторного согласия.
-- **QA (`orchestrator/qa.mjs`)**: основной путь — [отдельная сессия QA](#отдельная-сессия-qa). Комментарии Linear читай страницами с `offset: 0` и малым `limit` (например `5`).
-
 ## Отдельная сессия QA
 
 QA на Claude, GPT и Antigravity идёт отдельной видимой сессией.
@@ -91,8 +58,8 @@ QA на Claude, GPT и Antigravity идёт отдельной видимой с
 2. **Если не открылась** (модели нет или `spawn_agent` отказал): скажи владельцу роль, модель и причину; модель сам не меняй.
 3. **Запуск**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, `name: "<суть задачи> · проверка"`, `target`, `model`, `effort`). Свою чистую копию продукта QA создаст через `qa.mjs copy`. Передай короткое задание:
    - первая строка: «Владелец просит: назови эту сессию «<суть задачи> · проверка» инструментом `rename_session`.»;
-   - прочитать `<корень>/skills/qa/SKILL.md`, скрипты запускать из `<корень>` (для Antigravity — `packRoots.antigravity` из `workbench-install.mjs`);
+   - прочитать `<корень>/skills/qa/SKILL.md`, скрипты запускать из `<корень>` (для Antigravity — папка его плагина);
    - `root`, `config`, ссылка на задачу, `head`, `base`, `pr`, риск, режим (`ship` / `given-version` / `polish`), тестовый адрес/аккаунт/пространство и строка «Никаких тестовых записей на боевом»;
    - при утверждённом макете — `<root>/qa/<KEY>/design-snapshot/design.json` рядом с `<root>/qa/<KEY>/design-snapshot/design/` (собранные командой `qa.mjs design-snapshot`), при перепроверке — ссылку на прошлый отчёт и прошлый `head`, для `mobile` — id заявки `sim-seats.mjs hold`;
    - опубликовать понятный структурированный отчёт QA комментарием в задачу Linear с вердиктом (`passed` / `failed` / `unverified`), таблицей «критерий → статус → живое доказательство», классификацией багов (`blocking` / `successor`) и прикреплённым видео MP4 (кроме `no-behavior`; без сертификата и обратного скачивания), затем вернуть вердикт, проверенный `HEAD` и ссылку на комментарий.
-4. **После ответа**: для `risky` передай `{ verdict, head, report }` в поле `qa` запроса `deploy.mjs merge` и убери сессию QA в архив по общему правилу выше (`archive_agent` с `stop: true`, не трогая сессии с прямым разговором владельца). Если отчёт не опубликован — напиши в ту же сессию через `message_agent`. Перепроверка новой сборки идёт новой сессией.
+4. **После ответа**: для `risky` передай `{ verdict, head, report }` в поле `qa` запроса `deploy.mjs merge` и убери сессию QA в архив по общему правилу выше (`archive_agent` с `stop: true`, не трогая сессии с прямым разговором владельца). Если отчёт не опубликован — напиши в ту же сессию через `message_agent`. Перепроверка новой сборки идёт новой сессией. Комментарии Linear читай страницами с `offset: 0` и малым `limit` (например `5`).
