@@ -118,7 +118,7 @@ Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on 
 - **PR & merge:** `bin/mono ship` (`body`, `ready`, `decide`, `mention`), `scripts/pr-checks.mjs`, `scripts/deploy.mjs`, `scripts/orchestrator/landing-guard.mjs`
 - **Releases & install:** `bin/mono install`, `bin/mono rollback`, `bin/mono compact-hint`, `scripts/pack-update.mjs` (temporary shim), `scripts/pack-release.mjs`, `scripts/pack-releases.mjs`, `scripts/host-verification.mjs`, `bin/mono changelog`
 - **Settings & routing:** `bin/mono project-config`, `bin/mono settings check|choose|greptile|role|show`, `scripts/settings-check.mjs` (old-shape rewrite), `scripts/model-profiles.mjs`, `scripts/agent-launch.mjs`
-- **Checks & diagnostics:** `bin/mono validate-workflow`, `bin/mono validate-plugin`, `bin/mono read-budget`, `bin/mono docs-check`, `scripts/verify.mjs`
+- **Checks & diagnostics:** `bin/mono validate-workflow`, `bin/mono validate-plugin`, `bin/mono read-budget`, `bin/mono docs-check`, `bin/mono skills` (`catalog`, `select`, `trace`, `probe`, `report`), `scripts/verify.mjs`
 
 ## Validation
 
@@ -137,7 +137,7 @@ node --test scripts/validate-workflow.test.mjs scripts/project-config.test.mjs
 
 # Native Blood CLI checks (when touching native/ or bin/mono)
 (cd native && blood check && blood test && blood lint)
-node --test scripts/mono-settings-parity.test.mjs
+node --test scripts/mono-settings-parity.test.mjs scripts/mono-skills-parity.test.mjs
 
 # Wiki check (run when updating docs/ or syncing the wiki)
 bin/mono docs-check
