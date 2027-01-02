@@ -530,9 +530,133 @@ priv fn find_blood_bin() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
+priv fn spawn_in_pty(
+    script_bin: str,
+    argv: Vec<str>,
+    env: Vec<str>,
+    timeout_ms: u64,
+) -> std.sys.IoChild needs { std.sys.Process } fails { mono_kit.CmdError } {
+    let cmd = std.sys.command(script_bin)
+    if std.os.macos() {
+        std.sys.arg(mut cmd, "-q")
+        std.sys.arg(mut cmd, "/dev/null")
+        for a in argv { std.sys.arg(mut cmd, a) }
+    } else {
+        let quoted: Vec<str> = []
+        for a in argv { quoted.push(shell_quote(a)) }
+        std.sys.arg(mut cmd, "-qec")
+        std.sys.arg(mut cmd, std.text.join(quoted, " "))
+        std.sys.arg(mut cmd, "/dev/null")
+    }
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail mono_kit.io_err(e) }
+}
+
+priv struct PtyDelegationCase {
+    script_bin: str,
+    bin_116: str,
+    mirror: str,
+    home: str,
+    fake_bin: str,
+    answer: str,
+}
+
+priv fn run_pty_delegation_case(c: PtyDelegationCase) -> u8 needs { std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let tmp_dir = std.path.parent_in(.Posix, c.home) catch { NotFound {} => "/tmp" }
+    let env: Vec<str> = ["HOME=${c.home}", "PATH=${c.fake_bin}", "TMPDIR=$tmp_dir"]
+    let argv: Vec<str> = [c.bin_116.clone(), "install", "0.117.0", "--base-url", "file://${c.mirror}"]
+    let child = spawn_in_pty(c.script_bin, argv, env, 25_000u64)?
+    let out_buf = std.bytes.Bytes.new()
+    let sent = false
+    let deadline = std.sys.Clock.now() + 20_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        match (try child.read_stdout_within(mut out_buf, 50_000_000u64)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        if !sent {
+            let text = decode_buf_lossy(out_buf)
+            if text.contains("[y/N]:") {
+                child.write_all(std.bytes.of_str("${c.answer}\n")) catch { e => { child.abort(); fail mono_kit.io_err(e) } }
+                sent = true
+            }
+        }
+        if (try child.try_wait()) is .Ok(.Some(_)) {
+            child.close_stdin()
+            let out = child.close() catch { e => fail mono_kit.io_err(e) }
+            let code = match out.status { std.sys.Exit.Code { code } => code, _ => 1u8 }
+            if !sent { fail mono_kit.err("Antigravity prompt was never shown on PTY: ${decode_buf_lossy(out_buf)}${out.stdout}") }
+            return code
+        }
+    }
+    child.abort()
+    fail mono_kit.err("PTY delegation timed out / hung (sent=$sent): ${decode_buf_lossy(out_buf)}")
+}
+
+priv struct PtyCtrlCCase {
+    script_bin: str,
+    bin_117: str,
+    mirror: str,
+    home_sig: str,
+    fake_bin: str,
+    pids_file: str,
+}
+
+priv fn wait_pids_dead(ssh_pid: u64, gc_pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let dead_deadline = std.sys.Clock.now() + 3_000_000_000u64
+    while std.sys.Clock.now() < dead_deadline {
+        if !is_pid_alive(ssh_pid) && !is_pid_alive(gc_pid) { return true }
+        std.time.sleep(std.time.millis(50i64))
+    }
+    if is_pid_alive(ssh_pid) { match (try std.sys.Process.kill(ssh_pid, 9i32)) { .Ok(_) => (), .Err(_) => () } }
+    if is_pid_alive(gc_pid) { match (try std.sys.Process.kill(gc_pid, 9i32)) { .Ok(_) => (), .Err(_) => () } }
+    false
+}
+
+priv fn run_pty_ctrl_c_case(c: PtyCtrlCCase) -> (u8, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let tmp_dir = std.path.parent_in(.Posix, c.home_sig) catch { NotFound {} => "/tmp" }
+    let sig_child = spawn_in_pty(
+        c.script_bin,
+        [c.bin_117.clone(), "install", "0.117.0", "--no-antigravity", "--base-url", "file://${c.mirror}"],
+        ["HOME=${c.home_sig}", "PATH=${c.fake_bin}", "TMPDIR=$tmp_dir"],
+        25_000u64,
+    )?
+    let sig_buf = std.bytes.Bytes.new()
+    let (ssh_pid, gc_pid): (u64, u64) = (0u64, 0u64)
+    let wait_pids = std.sys.Clock.now() + 15_000_000_000u64
+    while std.sys.Clock.now() < wait_pids {
+        match (try sig_child.read_stdout_within(mut sig_buf, 50_000_000u64)) { .Ok(_) => (), .Err(_) => () }
+        if (try mono_kit.read_text(c.pids_file)) is .Ok(raw) {
+            let parts = raw.trim().split(" ")
+            if parts.len() == 2u64 {
+                let (p1, p2): (Option<u64>, Option<u64>) = (try std.text.parse_u64(parts[0u64]), try std.text.parse_u64(parts[1u64]))
+                if p1 is .Some(a) { if p2 is .Some(b) { ssh_pid = a; gc_pid = b; break } }
+            }
+        }
+    }
+    if ssh_pid == 0u64 || gc_pid == 0u64 {
+        sig_child.abort()
+        fail mono_kit.err("ssh did not start in PTY Ctrl-C test")
+    }
+    sig_child.write_all([3u8]) catch { e => { sig_child.abort(); fail mono_kit.io_err(e) } }
+    let exit_deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while std.sys.Clock.now() < exit_deadline {
+        match (try sig_child.read_stdout_within(mut sig_buf, 50_000_000u64)) { .Ok(_) => (), .Err(_) => () }
+        if (try sig_child.try_wait()) is .Ok(.Some(_)) {
+            sig_child.close_stdin()
+            let out = sig_child.close() catch { e => fail mono_kit.io_err(e) }
+            let code = match out.status { std.sys.Exit.Code { code } => code, _ => 1u8 }
+            return (code, wait_pids_dead(ssh_pid, gc_pid))
+        }
+    }
+    sig_child.abort()
+    fail mono_kit.err("installer did not exit on PTY Ctrl-C")
+}
+
 test "pty blockers: delegation prompt completes without SIGTTIN hang and Ctrl-C kills ssh process group" {
     provide { std.sys.Host, mono_posix.LivePosixOps } {
-        let .Some(py3) = find_executable_in_path("python3") else { assert false; return }
+        let .Some(script_bin) = find_executable_in_path("script") else { assert false; return }
         let .Some(blood_bin) = find_blood_bin() else { assert false; return }
         let .Some(repo) = mono_kit.find_repo_root(.None) else { assert false; return }
         let dir = std.r#test.TempDir.with_prefix("mono-pty-blockers-")?
@@ -560,33 +684,23 @@ test "pty blockers: delegation prompt completes without SIGTTIN hang and Ctrl-C 
         mono_posix.PosixOps.chmod(bin_116, 493u32)?
         mono_posix.PosixOps.chmod(bin_117, 493u32)?
 
-        // PTY Test 1 (Blocker 1): parent 0.116.0 delegates to 0.117.0 on real PTY; answering "y" installs Codex + Antigravity without SIGTTIN hang, answering "n" skips Antigravity.
-        let pty_delegate_py = "$root/pty_delegate.py"
-        mono_kit.write_atomic_text(
-            pty_delegate_py,
-            "import fcntl, os, pty, select, subprocess, sys, termios, time\nbin_path, mirror, home, fake_bin, answer = sys.argv[1:6]\nmaster, slave = pty.openpty()\ndef child_setup():\n    os.setsid()\n    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)\nenv = {'HOME': home, 'PATH': fake_bin, 'TMPDIR': os.path.dirname(home)}\nproc = subprocess.Popen([bin_path, 'install', '0.117.0', '--base-url', 'file://' + mirror], stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup, close_fds=True)\nos.close(slave)\nout = bytearray()\nsent = False\ndeadline = time.monotonic() + 20.0\nwhile time.monotonic() < deadline:\n    r, _, _ = select.select([master], [], [], 0.05)\n    if r:\n        try:\n            chunk = os.read(master, 4096)\n        except OSError:\n            break\n        if not chunk:\n            break\n        out.extend(chunk)\n        if (not sent) and ('[y/N]:'.encode() in out):\n            os.write(master, (answer + '\\n').encode())\n            sent = True\n    if proc.poll() is not None:\n        break\nwhile True:\n    r, _, _ = select.select([master], [], [], 0.05)\n    if not r:\n        break\n    try:\n        chunk = os.read(master, 4096)\n    except OSError:\n        break\n    if not chunk:\n        break\n    out.extend(chunk)\nos.close(master)\nif proc.poll() is None:\n    proc.kill()\n    proc.wait()\n    sys.stderr.write('TIMEOUT/HANG: ' + out.decode('utf-8', 'replace') + '\\n')\n    sys.exit(99)\nassert sent, 'prompt was never shown: ' + out.decode('utf-8', 'replace')\nsys.stdout.write(out.decode('utf-8', 'replace'))\nsys.exit(proc.returncode)\n",
-            420u32,
-            false,
-        )?
-
         let fake_bin = "$root/fake-bin"
         std.sys.Fs.make_dir_all(fake_bin)?
         for t in ["curl", "tar", "gzip", "cp", "rm", "mkdir", "tr", "uname", "mktemp", "chmod", "cat", "sleep", "mv"] { link_host_tool(fake_bin, t)? }
         write_exec_script(root, "$fake_bin/codex", "#!/bin/sh\necho codex\n")?
         write_mock_agy(root, "$fake_bin/agy")?
 
+        // PTY Test 1 (Blocker 1): parent 0.116.0 delegates to 0.117.0 on real PTY; answering "y" installs Codex + Antigravity without SIGTTIN hang, answering "n" skips Antigravity.
         let home_yes = "$root/home-pty-yes"
         let home_no = "$root/home-pty-no"
         std.sys.Fs.make_dir_all(home_yes)?
         std.sys.Fs.make_dir_all(home_no)?
 
-        let r_yes = mono_kit.run_cmd(py3, [pty_delegate_py.clone(), bin_116.clone(), mirror.clone(), home_yes.clone(), fake_bin.clone(), "y"], mono_kit.RunOptions { timeout_ms: 30_000u64 })?
-        assert r_yes.exit_code == .Some(0u8)
+        assert run_pty_delegation_case(PtyDelegationCase { script_bin: script_bin.clone(), bin_116: bin_116.clone(), mirror: mirror.clone(), home: home_yes.clone(), fake_bin: fake_bin.clone(), answer: "y" })? == 0u8
         assert mono_kit.read_text("${agy_plugin_dir(home_yes)}/VERSION")?.trim() == "0.117.0"
         assert mono_kit.json_str(mono_kit.read_json("$home_yes/.mono/releases/current.json")?, "version") == .Some("0.117.0")
 
-        let r_no = mono_kit.run_cmd(py3, [pty_delegate_py, bin_116, mirror.clone(), home_no.clone(), fake_bin.clone(), "n"], mono_kit.RunOptions { timeout_ms: 30_000u64 })?
-        assert r_no.exit_code == .Some(0u8)
+        assert run_pty_delegation_case(PtyDelegationCase { script_bin: script_bin.clone(), bin_116, mirror: mirror.clone(), home: home_no.clone(), fake_bin: fake_bin.clone(), answer: "n" })? == 0u8
         assert !mono_kit.exists_follow(agy_plugin_dir(home_no))
         assert mono_kit.json_str(mono_kit.read_json("$home_no/.mono/releases/current.json")?, "version") == .Some("0.117.0")
 
@@ -600,14 +714,8 @@ test "pty blockers: delegation prompt completes without SIGTTIN hang and Ctrl-C 
             "$fake_bin/ssh",
             "#!/bin/sh\nsleep 60 &\ngc=$$!\nprintf '%s %s\\n' \"$$$$\" \"$$gc\" > '${pids_file}.tmp'\nmv '${pids_file}.tmp' '${pids_file}'\nwait\n",
         )?
-        let pty_sig_py = "$root/pty_sig.py"
-        mono_kit.write_atomic_text(
-            pty_sig_py,
-            "import fcntl, os, pty, select, subprocess, sys, termios, time\nbin_path, mirror, home, fake_bin, pids_file = sys.argv[1:6]\nmaster, slave = pty.openpty()\ndef child_setup():\n    os.setsid()\n    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)\nenv = {'HOME': home, 'PATH': fake_bin, 'TMPDIR': os.path.dirname(home)}\nproc = subprocess.Popen([bin_path, 'install', '0.117.0', '--no-antigravity', '--base-url', 'file://' + mirror], stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup, close_fds=True)\nos.close(slave)\ndeadline = time.monotonic() + 15.0\npids = []\nwhile time.monotonic() < deadline:\n    r, _, _ = select.select([master], [], [], 0.05)\n    if r:\n        try: os.read(master, 4096)\n        except OSError: pass\n    if os.path.exists(pids_file):\n        parts = open(pids_file).read().strip().split()\n        if len(parts) == 2:\n            pids = [int(p) for p in parts]\n            break\nassert len(pids) == 2, 'ssh did not start'\nos.write(master, b'\\x03')\nexit_deadline = time.monotonic() + 5.0\nwhile time.monotonic() < exit_deadline:\n    r, _, _ = select.select([master], [], [], 0.05)\n    if r:\n        try: os.read(master, 4096)\n        except OSError: pass\n    if proc.poll() is not None:\n        break\nos.close(master)\nif proc.poll() is None:\n    proc.kill(); proc.wait(); sys.exit(98)\ndead_deadline = time.monotonic() + 3.0\nalive = pids\nwhile time.monotonic() < dead_deadline:\n    still = []\n    for p in pids:\n        try:\n            os.kill(p, 0)\n            still.append(p)\n        except ProcessLookupError:\n            pass\n    alive = still\n    if not alive:\n        break\n    time.sleep(0.05)\nfor p in alive:\n    try: os.kill(p, 9)\n    except OSError: pass\nassert not alive, f'orphan ssh/grandchild survived Ctrl-C: {alive}'\nassert proc.returncode == 130, f'expected exit 130, got {proc.returncode}'\n",
-            420u32,
-            false,
-        )?
-        let r_sig = mono_kit.run_cmd(py3, [pty_sig_py, bin_117, mirror, home_sig, fake_bin, pids_file], mono_kit.RunOptions { timeout_ms: 30_000u64 })?
-        assert r_sig.exit_code == .Some(0u8)
+        let (sig_rc, all_dead) = run_pty_ctrl_c_case(PtyCtrlCCase { script_bin, bin_117, mirror, home_sig, fake_bin, pids_file })?
+        assert all_dead
+        assert sig_rc == 130u8
     }
 }
