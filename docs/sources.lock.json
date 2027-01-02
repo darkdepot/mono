@@ -13,8 +13,8 @@
         ".github/workflows/codeql.yml": "3613f0f29bbca2cb86328f6ecbd3115cf3cf9cdc23e619a2e13aa655565e6ab7",
         ".github/workflows/release.yml": "323ddaaf8899d4ad34db8db9a0352531cb32d6e3be46c90d2aa69a877aa6b263",
         ".github/workflows/validate.yml": "8d93b8e9542b7f56cf52416537b249b99701cdfa96aea6aaafd90e841e03b0db",
-        "native/mono_cli/validate_workflow.blood": "75bb26d63d0b8bdda549f826707591bb8cb905b71e7a5fe227d84507289ec00e",
-        "scripts/verify.mjs": "1d8aea87a7db6d91660e92dc6a51eca96db8be6cedec7d76e48e175687cfb176",
+        "native/mono_cli/validate_workflow.blood": "73da65472b0a0199e0aa2abfcfe334919c26103c440a364d099783a1566a1ee4",
+        "scripts/verify.mjs": "c58e572f3aec1739de299e65f8160f1f3ab616426f78b20a1caa6fb6a1b53025",
         "skills/review/SKILL.md": "a8500bb339baffbef97a919543be712205151eda026cdf20709d6cf5b06a404a"
       }
     },

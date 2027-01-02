@@ -703,6 +703,26 @@ chmod 0755 "$out"
   for (const id of ["read-budget", "validate-workflow-fast", "docs-check-test", "wiki-sync"]) {
     assert.equal(parsedBroken.units.find((entry) => entry.id === id).ok, false, `broken Blood must not mark ${id} ok:true`);
   }
+
+  // 5. Sharded native test steps (delivery-runtime-1..8) must match by step.step, mark SKIP + ok:false without Blood, and re-enter --rerun-failed.
+  const fullReport = path.join(scratch, "full-no-blood.json");
+  const fullNoBlood = spawnSync(process.execPath, [verify, "--scope", "full", "--report", fullReport], { cwd: scratch, env: baseEnv, encoding: "utf8" });
+  assert.equal(fullNoBlood.status, 1, fullNoBlood.stdout + fullNoBlood.stderr);
+  const parsedFull = JSON.parse(fs.readFileSync(fullReport, "utf8"));
+  for (let i = 1; i <= 8; i += 1) {
+    const unit = parsedFull.units.find((entry) => entry.id === `delivery-runtime-${i}`);
+    assert.ok(unit, `delivery-runtime-${i} missing from full report`);
+    assert.equal(unit.ok, false, `delivery-runtime-${i} must not be ok:true when Blood and MONO_BIN are absent`);
+    assert.equal(unit.skipped, true, `delivery-runtime-${i} must record skipped:true`);
+  }
+  const fullRerun = spawnSync(process.execPath, [verify, "--scope", "full", "--rerun-failed", fullReport], {
+    cwd: scratch,
+    env: { ...baseEnv, MONO_BIN: env.MONO_BIN },
+    encoding: "utf8",
+  });
+  assert.equal(fullRerun.status, 0, fullRerun.stdout + fullRerun.stderr);
+  assert.match(fullRerun.stdout, /PASS node --test delivery runtime fixtures \[1\/8\]/);
+  assert.match(fullRerun.stdout, /PASS node --test delivery runtime fixtures \[8\/8\]/);
 });
 
 test("the final job polls faster near completion within the original request budget", () => {

@@ -290,7 +290,7 @@ const steps = [
   { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
   { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
   { id: "validate-workflow", weight: 1, label: "bin/mono validate-workflow", cmd: "bin/mono", cmdArgs: ["validate-workflow"] },
-  { id: "validate-workflow-test", weight: 1, label: "node --test structural workflow validator and read-budget", cmd: "node", cmdArgs: ["--test", "scripts/validate-workflow.test.mjs", "scripts/read-budget.test.mjs"] },
+  { id: "validate-workflow-test", weight: 1, label: "node --test structural workflow validator and read-budget", cmd: "node", cmdArgs: ["--test", "scripts/validate-workflow.test.mjs", "scripts/read-budget.test.mjs", "scripts/mono-checks.test.mjs"] },
 ];
 
 // Host-only checks run separately outside the portable CI suite (HANDBOOK.md).
@@ -709,7 +709,7 @@ const NATIVE_TEST_STEPS = new Set([
   "wiki-sync", "codex-entry", "delivery-runtime", "verify-plan",
 ]);
 const isNativeStep = (step) => step.cmd === "bin/mono";
-const isNativeParityStep = (step) => NATIVE_TEST_STEPS.has(step.id);
+const isNativeParityStep = (step) => NATIVE_TEST_STEPS.has(step.step ?? step.id);
 const needsNativeWarmup = (step) => isNativeStep(step) || isNativeParityStep(step);
 const isCiRun = Boolean(verificationEnv.CI && verificationEnv.CI !== "0" && verificationEnv.CI !== "false") || options.machine !== undefined;
 

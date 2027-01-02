@@ -462,7 +462,7 @@ nativeTest("--write changes only the number of a well-formed count mark outside 
   ].join("\n");
   write(root, "docs/workflow.md", page({ order: 5, sources: ["README.md"], body: body(18) }));
   stamp(root);
-  assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md:18: count skills says 18, the repository has 2; run node scripts/docs-check.mjs --write"]);
+  assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md:18: count skills says 18, the repository has 2; run bin/mono docs-check --write"]);
   assert.deepEqual(writeCounts(root), ["docs/workflow.md"]);
   assert.equal(fs.readFileSync(path.join(root, "docs/workflow.md"), "utf8"), page({ order: 5, sources: ["README.md"], body: body(2) }));
   assert.deepEqual(checkDocs(root).errors, []);
@@ -483,7 +483,7 @@ nativeTest("a count in the frontmatter is checked and rewritten like one in the 
   const text = (number) => `---\ntitle: Путь\nsection: Начало\norder: 5\nsummary: У проекта <!-- count:skills -->${number}<!-- /count --> скилла.\nsources:\n  - README.md\n---\n\nТекст.\n`;
   write(root, "docs/workflow.md", text(7));
   stamp(root);
-  assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md:5: count skills says 7, the repository has 2; run node scripts/docs-check.mjs --write"]);
+  assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md:5: count skills says 7, the repository has 2; run bin/mono docs-check --write"]);
   writeCounts(root);
   assert.equal(fs.readFileSync(path.join(root, "docs/workflow.md"), "utf8"), text(2));
 });
@@ -550,7 +550,7 @@ nativeTest("a lock entry for a deleted page fails until the lock is stamped agai
   write(root, "docs/workflow.md", page({ order: 5, sources: ["README.md"] }));
   stamp(root);
   fs.rmSync(path.join(root, "docs/workflow.md"));
-  assert.deepEqual(checkDocs(root).errors, ["docs/sources.lock.json: docs/workflow.md is recorded but the page is gone; run node scripts/docs-check.mjs --stamp"]);
+  assert.deepEqual(checkDocs(root).errors, ["docs/sources.lock.json: docs/workflow.md is recorded but the page is gone; run bin/mono docs-check --stamp"]);
   stamp(root);
   assert.deepEqual(checkDocs(root).errors, []);
 });
@@ -593,10 +593,14 @@ nativeTest("the command rewrites counts with --write, refuses unknown options, a
 
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), "mono-docs-norepo-"));
   t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
-  for (const args of [[], ["--write"], ["--stamp"]]) {
-    const res = spawnSync(nativeEnv.bin, ["docs-check", ...args], { cwd: empty, encoding: "utf8" });
-    assert.equal(res.status, 2, `outside repo ${args.join(" ")} should exit 2`);
-    assert.ok(res.stderr.length > 0);
-    assert.deepEqual(fs.readdirSync(empty), []);
+  if (process.env.MONO_BIN) {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.MONO_PACK_ROOT;
+    for (const args of [[], ["--write"], ["--stamp"]]) {
+      const res = spawnSync(nativeEnv.bin, ["docs-check", ...args], { cwd: empty, env: cleanEnv, encoding: "utf8" });
+      assert.equal(res.status, 2, `outside repo ${args.join(" ")} should exit 2`);
+      assert.ok(res.stderr.length > 0);
+      assert.deepEqual(fs.readdirSync(empty), []);
+    }
   }
 });

@@ -337,11 +337,12 @@ pub fn validate_workflow(target_root: str) -> ValidateWorkflowResult needs { std
 priv fn parse_workflow_args(args: Vec<str>) -> Option<WorkflowArgs> needs { std.sys.Stdio } fails { mono_kit.CmdError } {
     let root: Option<str> = .None
     let fast = false
+    let help = false
     let i: u64 = 0u64
     while i < args.len() {
         let arg = args[i]
         match arg {
-            "--help" | "-h" => { mono_kit.write_out_line(VALIDATE_WORKFLOW_USAGE)?; return .None },
+            "--help" | "-h" => { help = true },
             "--fast" => { fast = true },
             "--full" | "--serial" => (),
             "--root" => {
@@ -355,6 +356,7 @@ priv fn parse_workflow_args(args: Vec<str>) -> Option<WorkflowArgs> needs { std.
         }
         i = i + 1u64
     }
+    if help { mono_kit.write_out_line(VALIDATE_WORKFLOW_USAGE)?; return .None }
     .Some(WorkflowArgs { root: move root, fast })
 }
 
@@ -367,7 +369,7 @@ priv fn format_elapsed_sec(elapsed_ns: u64) -> str {
 
 pub fn run_validate_workflow(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError } {
     let .Some(opts) = parse_workflow_args(args)? else { return }
-    let .Some(root) = mono_kit.find_repo_root(opts.root) else {
+    let .Some(root) = find_repo_root(opts.root) else {
         fail mono_kit.usage_err("validate-workflow: repository root not found from current directory (expected VERSION and skills/); pass --root <dir>")
     }
     let started = std.sys.Clock.now()

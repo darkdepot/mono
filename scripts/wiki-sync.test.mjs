@@ -65,12 +65,21 @@ function createDocsCheckScratch() {
       if (pagesLock) pagesLock[file] = { version: "1.2.3", sources: { "README.md": readmeSha } };
     });
     if (pagesLock) w(LOCK_FILE, `${JSON.stringify({ pages: pagesLock }, null, 2)}\n`);
-    const res = spawnSync(nativeEnv.bin, ["docs-check", "--root", dir], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+    const res = spawnSync(nativeEnv.bin, ["docs-check", "--root", dir], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    assert.ok(res.status === 0 || res.status === 1, `docs-check unexpected status=${res.status}: ${res.stderr}`);
     const byFile = new Map(files.map((f) => [f, []]));
-    for (const line of res.stderr.split("\n")) {
-      const m = /^(docs\/[^:]+):(\d+: .*)$/.exec(line);
-      if (m && byFile.has(m[1])) byFile.get(m[1]).push(line);
+    if (res.status === 0) {
+      assert.equal(res.stderr, "", "docs-check exited 0 with non-empty stderr");
+      return byFile;
     }
+    const unexpected = [];
+    for (const line of res.stderr.split("\n")) {
+      if (!line || /^Docs: \d+ problem\(s\) in \d+ page\(s\); FAIL$/.test(line)) continue;
+      const m = /^(docs\/[^:]+):/.exec(line);
+      if (m && byFile.has(m[1])) byFile.get(m[1]).push(line);
+      else unexpected.push(line);
+    }
+    assert.deepEqual(unexpected, [], `docs-check reported errors outside batch files: ${JSON.stringify(unexpected)}`);
     return byFile;
   };
   return { dir, checkBatch, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
@@ -501,8 +510,8 @@ test("the program never carries a page the page check refuses, over forty thousa
   t.after(scratch.cleanup);
   let carried = 0;
   let refusedByBoth = 0;
-  for (let batch = 0; batch < 80; batch += 1) {
-    const bodies = Array.from({ length: 500 }, () => Array.from({ length: 1 + next(9) }, () => pieces[next(pieces.length)]).join(""));
+  for (let batch = 0; batch < 20; batch += 1) {
+    const bodies = Array.from({ length: 2000 }, () => Array.from({ length: 1 + next(9) }, () => pieces[next(pieces.length)]).join(""));
     const pages = { "docs/README.md": page({ section: "", order: 0 }), "docs/workflow.md": page({ order: 5 }) };
     const batchBodies = {};
     bodies.forEach((body, index) => {

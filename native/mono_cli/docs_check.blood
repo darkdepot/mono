@@ -677,7 +677,7 @@ pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } fails { std.sys
             if facts.counts.lookup(mark.key) is .Some(actual) {
                 let actual_s = std.text.show(actual)
                 if mark.value != actual_s {
-                    errors.push("$page:${mark.index + 1}: count ${mark.key} says ${mark.value}, the repository has $actual_s; run node scripts/docs-check.mjs --write")
+                    errors.push("$page:${mark.index + 1}: count ${mark.key} says ${mark.value}, the repository has $actual_s; run bin/mono docs-check --write")
                 }
             } else { errors.push("$page:${mark.index + 1}: unknown count \"${mark.key}\"") }
         }
@@ -718,7 +718,7 @@ pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } fails { std.sys
             same_vec(rec_keys, sorted_existing)
         } else { false }
         if !rec_matches {
-            errors.push("$page: sources are not recorded in $LOCK_FILE; after reading the page against them run node scripts/docs-check.mjs --stamp $page")
+            errors.push("$page: sources are not recorded in $LOCK_FILE; after reading the page against them run bin/mono docs-check --stamp $page")
         } else if rec_opt is .Some(rec) {
             let changed: Vec<str> = []
             for src in existing {
@@ -728,11 +728,13 @@ pub fn check_docs(root: str) -> CheckResult needs { std.sys.Fs } fails { std.sys
         }
     }
 
+    let page_set = Set.new<str>()
+    for p in pages { let _ = page_set.insert(p.clone()) }
     for lock_page in lock.keys_view() {
-        if !pages.contains(lock_page) { errors.push("$LOCK_FILE: $lock_page is recorded but the page is gone; run node scripts/docs-check.mjs --stamp") }
+        if !page_set.contains(lock_page) { errors.push("$LOCK_FILE: $lock_page is recorded but the page is gone; run bin/mono docs-check --stamp") }
     }
     for cp in ["docs/reference/skills.md", "docs/reference/references.md", "docs/reference/templates.md"] {
-        if !pages.contains(cp) { errors.push("$cp: reference page is missing") }
+        if !page_set.contains(cp) { errors.push("$cp: reference page is missing") }
     }
     CheckResult { errors: move errors, stale: move stale, pages: move pages, facts: move facts }
 }
@@ -817,7 +819,7 @@ priv fn write_out_line(line: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_docs_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_docs_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let explicit_root: Option<str> = .None
     let rest: Vec<str> = []
     let found_root = false
@@ -836,7 +838,7 @@ pub fn run_docs_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     if !rest.is_empty() {
         let mode = rest[0]
         if mode == "--help" || mode == "-h" {
-            write_out_line("Usage: node scripts/docs-check.mjs [--root <dir>] [--write | --stamp [page ...]]")
+            write_out_line("Usage: bin/mono docs-check [--root <dir>] [--write | --stamp [page ...]]")
             write_out_line("  (no option)  check docs/ against the repository")
             write_out_line("  --write      rewrite repo counts in the pages")
             write_out_line("  --stamp      record that pages were read against their current sources")

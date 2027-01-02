@@ -48,6 +48,14 @@ test "validate-workflow passes clean repo, supports --fast/--full/--serial/--hel
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono validate-workflow")
 
         std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["validate-workflow", "--help", "--bogus"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Unknown argument: --bogus")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["validate-workflow", "-h", "--root"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--root needs a directory")
+
+        std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["validate-workflow", "--root"]) == 2u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("--root needs a directory")
 
@@ -55,9 +63,27 @@ test "validate-workflow passes clean repo, supports --fast/--full/--serial/--hel
         assert dispatch(["validate-workflow", "--bogus"]) == 2u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("Unknown argument: --bogus")
 
+        // MONO_PACK_ROOT wins over cwd (even for a broken pack without skills/), while explicit --root wins over MONO_PACK_ROOT
+        wf_put("/broken-b", "VERSION", "0.112.0\n")?
+        std.sys.Env.Test.set("MONO_PACK_ROOT", "/broken-b")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["validate-workflow", "--fast"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("skills/: no skill directories found")
+        assert dispatch(["validate-workflow", "--root", root.clone()]) == 0u8
+        std.sys.Env.Test.set("MONO_PACK_ROOT", "")
+
         std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["validate-workflow"]) == 2u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("repository root not found")
+
+        // Invalid UTF-8 bytes in SKILL.md are decoded lossily like Node (exit 0)
+        let bad_bytes: Vec<u8> = []
+        for b in std.bytes.of_str("---\nname: idea\ndescription: ok\n---\n") { bad_bytes.push(b) }
+        bad_bytes.push(0xffu8)
+        bad_bytes.push(0xfeu8)
+        bad_bytes.push('\n')
+        std.sys.Fs.write("$root/skills/idea/SKILL.md", bad_bytes)?
+        assert dispatch(["validate-workflow", "--root", root.clone()]) == 0u8
 
         std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["validate-workflow", "--root", "/no-such-repo"]) == 1u8
