@@ -1,0 +1,444 @@
+namespace mono_cli
+
+priv fn write_fake_git(fake_bin: str) needs { std.sys.Fs, std.sys.Env, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let p = "$fake_bin/git"
+    mono_kit.write_atomic_text(p, "#!/bin/sh\necho 'git version 2.40.0'\n", 493u32, false)?
+    mono_posix.PosixOps.chmod(p, 493u32) catch { std.os.Errno { code } => fail mono_kit.err("chmod git failed ($code)") }
+}
+
+// Fake claude CLI driven by CLAUDE_CONFIG_DIR and optional env hooks:
+// - FAKE_CLAUDE_FAIL_PROFILE: profile path suffix where `plugin update`/`install` fails
+// - FAKE_CLAUDE_FAIL_MODE: "exit1" (default), "mutate_then_exit1", or "silent_wrong_version"
+// - FAKE_CLAUDE_LOG: optional file path to append each invocation line
+priv fn write_fake_claude(fake_bin: str) needs { std.sys.Fs, std.sys.Env, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let lines: Vec<str> = [
+        "#!/usr/bin/env python3",
+        "import json, os, pathlib, sys",
+        "cfg = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR', os.path.join(os.environ['HOME'], '.claude')))",
+        "args = sys.argv[1:]",
+        "log_file = os.environ.get('FAKE_CLAUDE_LOG', '')",
+        "if log_file:",
+        "    with open(log_file, 'a') as f:",
+        "        f.write(f'{cfg}|{\" \".join(args)}\\n')",
+        "plugins_dir = cfg / 'plugins'",
+        "known_path = plugins_dir / 'known_marketplaces.json'",
+        "settings_path = cfg / 'settings.json'",
+        "inst_path = plugins_dir / 'installed_plugins.json'",
+        "def read_j(p, default):",
+        "    return json.loads(p.read_text()) if p.exists() else default",
+        "def write_j(p, d):",
+        "    p.parent.mkdir(parents=True, exist_ok=True)",
+        "    p.write_text(json.dumps(d, indent=2) + '\\n')",
+        "def current_ref():",
+        "    km = read_j(known_path, {})",
+        "    ref = km.get('mono-marketplace', {}).get('source', {}).get('ref', '')",
+        "    return ref[1:] if ref.startswith('v') else ref",
+        "if args[:3] == ['plugin', 'marketplace', 'add']:",
+        "    km = read_j(known_path, {})",
+        "    km['mono-marketplace'] = {'source': {'source': 'github', 'repo': 'darkdepot/mono'}, 'installLocation': str(plugins_dir / 'marketplaces/mono-marketplace'), 'lastUpdated': '2027-01-02T00:00:00.000Z'}",
+        "    write_j(known_path, km)",
+        "    st = read_j(settings_path, {})",
+        "    ekm = st.setdefault('extraKnownMarketplaces', {})",
+        "    ekm.setdefault('mono-marketplace', {'source': {'source': 'github', 'repo': 'darkdepot/mono'}})",
+        "    write_j(settings_path, st)",
+        "    sys.exit(0)",
+        "if args[:3] == ['plugin', 'marketplace', 'update']:",
+        "    sys.exit(0)",
+        "if args[:2] == ['plugin', 'install'] or args[:2] == ['plugin', 'update']:",
+        "    ver = current_ref() or '0.0.0'",
+        "    fail_prof = os.environ.get('FAKE_CLAUDE_FAIL_PROFILE', '')",
+        "    fail_mode = os.environ.get('FAKE_CLAUDE_FAIL_MODE', 'exit1')",
+        "    fail_ver = os.environ.get('FAKE_CLAUDE_FAIL_VERSION', '')",
+        "    should_fail = bool(fail_prof and str(cfg).endswith(fail_prof) and (not fail_ver or ver == fail_ver))",
+        "    if should_fail and fail_mode == 'exit1':",
+        "        sys.stderr.write('simulated claude plugin failure\\n')",
+        "        sys.exit(1)",
+        "    if should_fail and fail_mode == 'silent_wrong_version':",
+        "        sys.exit(0)",
+        "    cache_dir = plugins_dir / 'cache' / 'mono-marketplace' / 'mono' / ver",
+        "    cache_dir.mkdir(parents=True, exist_ok=True)",
+        "    (cache_dir / 'VERSION').write_text(ver + '\\n')",
+        "    inst = read_j(inst_path, {'version': 2, 'plugins': {}})",
+        "    rows = [r for r in inst.setdefault('plugins', {}).get('mono@mono-marketplace', []) if r.get('projectPath')]",
+        "    rows.insert(0, {'scope': 'user', 'installPath': str(cache_dir), 'version': ver})",
+        "    inst['plugins']['mono@mono-marketplace'] = rows",
+        "    write_j(inst_path, inst)",
+        "    if should_fail and fail_mode == 'mutate_then_exit1':",
+        "        sys.stderr.write('simulated failure after partial plugin write\\n')",
+        "        sys.exit(1)",
+        "    sys.exit(0)",
+        "if args[:2] == ['plugin', 'uninstall']:",
+        "    inst = read_j(inst_path, {'version': 2, 'plugins': {}})",
+        "    rows = [r for r in inst.get('plugins', {}).get('mono@mono-marketplace', []) if r.get('projectPath')]",
+        "    if rows: inst['plugins']['mono@mono-marketplace'] = rows",
+        "    else: inst.get('plugins', {}).pop('mono@mono-marketplace', None)",
+        "    write_j(inst_path, inst)",
+        "    sys.exit(0)",
+        "if args[:3] == ['plugin', 'list', '--json']:",
+        "    inst = read_j(inst_path, {'version': 2, 'plugins': {}})",
+        "    out = []",
+        "    for pid, rows in inst.get('plugins', {}).items():",
+        "        for r in rows:",
+        "            out.append({'id': pid, 'version': r.get('version', ''), 'scope': r.get('scope', 'user'), 'installPath': r.get('installPath', ''), 'projectPath': r.get('projectPath', '')})",
+        "    print(json.dumps(out))",
+        "    sys.exit(0)",
+        "sys.stderr.write(f'unexpected args: {args}\\n')",
+        "sys.exit(2)",
+        "",
+    ]
+    let script = std.text.join(lines, "\n")
+    let p = "$fake_bin/claude"
+    mono_kit.write_atomic_text(p, script, 493u32, false)?
+    mono_posix.PosixOps.chmod(p, 493u32) catch { std.os.Errno { code } => fail mono_kit.err("chmod claude failed ($code)") }
+}
+
+priv fn seed_claude_profile(profile_dir: str, version: str) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let cache_dir = "$profile_dir/plugins/cache/mono-marketplace/mono/$version"
+    std.sys.Fs.make_dir_all(cache_dir) catch { e => fail mono_kit.io_err(e) }
+    mono_kit.write_atomic_text("$cache_dir/VERSION", "$version\n", 420u32, false)?
+    mono_kit.write_atomic_text(
+        "$profile_dir/settings.json",
+        "{\n  \"extraKnownMarketplaces\": {\n    \"mono-marketplace\": {\n      \"source\": {\n        \"source\": \"github\",\n        \"repo\": \"darkdepot/mono\",\n        \"ref\": \"v$version\"\n      },\n      \"autoUpdate\": false\n    }\n  }\n}\n",
+        420u32,
+        false,
+    )?
+    mono_kit.write_atomic_text(
+        "$profile_dir/plugins/known_marketplaces.json",
+        "{\n  \"mono-marketplace\": {\n    \"source\": {\n      \"source\": \"github\",\n      \"repo\": \"darkdepot/mono\",\n      \"ref\": \"v$version\"\n    },\n    \"autoUpdate\": false,\n    \"installLocation\": \"$profile_dir/plugins/marketplaces/mono-marketplace\"\n  }\n}\n",
+        420u32,
+        false,
+    )?
+    mono_kit.write_atomic_text(
+        "$profile_dir/plugins/installed_plugins.json",
+        "{\n  \"version\": 2,\n  \"plugins\": {\n    \"mono@mono-marketplace\": [\n      {\n        \"scope\": \"user\",\n        \"installPath\": \"$cache_dir\",\n        \"version\": \"$version\"\n      }\n    ]\n  }\n}\n",
+        420u32,
+        false,
+    )?
+}
+
+priv fn read_claude_profile_ver(profile_dir: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    match read_user_installed_from_registry(profile_dir)? {
+        .Some(ent) => ent.disk_version,
+        .None => "",
+    }
+}
+
+priv fn link_python3(fake_bin: str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    for src in ["/usr/bin/python3", "/opt/homebrew/bin/python3"] {
+        if mono_kit.is_file_follow(src) {
+            let dst = "$fake_bin/python3"
+            if !mono_kit.exists_follow(dst) {
+                std.sys.Fs.symlink(src, dst) catch { e => fail mono_kit.io_err(e) }
+            }
+            return
+        }
+    }
+    fail mono_kit.err("python3 not found")
+}
+
+test "claude-only, both Claude+Codex, multi-profile install, upgrade, rollback, and no-agents/no-git errors" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-claude-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let mirror = dir.join("mirror")?
+        assert_in_temp_inst(root, home)
+
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(fake_bin)?
+        link_host_tool(fake_bin, "curl")?
+        link_host_tool(fake_bin, "tar")?
+        link_host_tool(fake_bin, "gzip")?
+        link_host_tool(fake_bin, "env")?
+        link_python3(fake_bin)?
+
+        let c1 = "1111111111111111111111111111111111111111"
+        let c2 = "2222222222222222222222222222222222222222"
+        build_fixture_release(mirror, "0.115.0", c1, "# v115\n")?
+        build_fixture_release(mirror, "0.116.0", c2, "# v116\n")?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+
+            // Neither Claude Code nor Codex -> stopped with clear reason
+            assert run_install([]) == 1u8
+            let jnone = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jnone, "outcome") == .Some("stopped")
+            assert (mono_kit.json_str(jnone, "reason") ?? "").contains("агента")
+
+            // Clean computer with claude but NO git -> stopped before any changes
+            write_fake_claude(fake_bin)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            let jnogit = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jnogit, "outcome") == .Some("stopped")
+            assert (mono_kit.json_str(jnogit, "reason") ?? "").contains("git")
+            assert !mono_kit.exists_follow("$home/.claude")
+            assert !mono_kit.exists_follow("$home/.mono/releases/current.json")
+
+            // Add git: clean computer with CLAUDE_CONFIG_DIR installs Claude-only without Codex
+            write_fake_git(fake_bin)?
+            let clean_cfg = "$home/.claude"
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", clean_cfg)
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_install([]) == 0u8
+            let jcl1 = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jcl1, "outcome") == .Some("installed")
+            assert read_claude_profile_ver(clean_cfg)? == "0.115.0"
+            assert !mono_kit.exists_follow("$home/.codex")
+            let err1 = std.sys.Stdio.Capture.stderr_text()?
+            assert err1.contains("claude") && err1.contains("0.115.0")
+
+            // Add a second Claude profile + Codex -> upgrade to 0.116.0 updates all three in order
+            let work_cfg = "$home/.claude-work"
+            seed_claude_profile(work_cfg, "0.115.0")?
+            std.sys.Fs.make_dir_all("$home/.codex")?
+            std.sys.Env.Test.unset("CLAUDE_CONFIG_DIR")
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_install([]) == 0u8
+            let jboth = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jboth, "outcome") == .Some("installed")
+            assert mono_kit.json_str(jboth, "version") == .Some("0.116.0")
+            assert read_claude_profile_ver(clean_cfg)? == "0.116.0"
+            assert read_claude_profile_ver(work_cfg)? == "0.116.0"
+            assert mono_kit.is_file_follow("$home/.codex/skills/mono-entry/SKILL.md")
+            let places_val = jboth.get_view("places")
+            assert places_val.is_some()
+            if places_val is .Some(pv) {
+                match pv.to_owned() {
+                    std.json.Value.List { items } => {
+                        assert items.len() == 3u64
+                        assert mono_kit.json_str(items[0u64], "kind") == .Some("claude")
+                        assert mono_kit.json_str(items[1u64], "kind") == .Some("claude")
+                        assert mono_kit.json_str(items[2u64], "kind") == .Some("codex")
+                        for i in 0u64..3u64 {
+                            assert mono_kit.json_str(items[i], "actual") == .Some("0.116.0")
+                        }
+                    },
+                    _ => assert false,
+                }
+            }
+            let err2 = std.sys.Stdio.Capture.stderr_text()?
+            assert err2.contains(".claude") && err2.contains(".claude-work") && err2.contains(".codex")
+
+            // Rollback returns BOTH Claude profiles and Codex to 0.115.0
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_rollback([]) == 0u8
+            let jrb = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jrb, "outcome") == .Some("rolled-back")
+            assert mono_kit.json_str(jrb, "version") == .Some("0.115.0")
+            assert read_claude_profile_ver(clean_cfg)? == "0.115.0"
+            assert read_claude_profile_ver(work_cfg)? == "0.115.0"
+            assert mono_kit.json_str(mono_kit.read_json("$home/.mono/releases/current.json")?, "commit") == .Some(c1)
+        }
+    }
+}
+
+test "claude preserves key order, unknown fields, foreign entries, refuses broken JSON, and names project copies" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-claude-json-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let mirror = dir.join("mirror")?
+        assert_in_temp_inst(root, home)
+
+        std.sys.Fs.make_dir_all(fake_bin)?
+        link_host_tool(fake_bin, "curl")?
+        link_host_tool(fake_bin, "tar")?
+        link_host_tool(fake_bin, "gzip")?
+        link_host_tool(fake_bin, "env")?
+        link_python3(fake_bin)?
+        write_fake_git(fake_bin)?
+        write_fake_claude(fake_bin)?
+
+        let c1 = "1111111111111111111111111111111111111111"
+        build_fixture_release(mirror, "0.115.0", c1, "# v115\n")?
+
+        let prof = "$home/.claude"
+        let cache114 = "$prof/plugins/cache/mono-marketplace/mono/0.114.0"
+        std.sys.Fs.make_dir_all(cache114)?
+        mono_kit.write_atomic_text("$cache114/VERSION", "0.114.0\n", 420u32, false)?
+        let custom_settings = "{\n  \"zebra\": 1,\n  \"alpha\": \"keep\",\n  \"extraKnownMarketplaces\": {\n    \"other-market\": {\n      \"source\": {\n        \"source\": \"github\",\n        \"repo\": \"example/other\"\n      }\n    },\n    \"mono-marketplace\": {\n      \"customFlag\": 42,\n      \"source\": {\n        \"source\": \"github\",\n        \"repo\": \"darkdepot/mono\",\n        \"ref\": \"v0.114.0\",\n        \"extraSrc\": true\n      },\n      \"autoUpdate\": true\n    }\n  },\n  \"enabledPlugins\": {\n    \"other@other-market\": true\n  },\n  \"middle\": [1, 2]\n}\n"
+        mono_kit.write_atomic_text("$prof/settings.json", custom_settings, 420u32, false)?
+        let custom_known = "{\n  \"other-market\": {\n    \"source\": {\n      \"source\": \"github\",\n      \"repo\": \"example/other\"\n    }\n  },\n  \"mono-marketplace\": {\n    \"installLocation\": \"$prof/plugins/marketplaces/mono-marketplace\",\n    \"source\": {\n      \"source\": \"github\",\n      \"repo\": \"darkdepot/mono\",\n      \"ref\": \"v0.114.0\"\n    },\n    \"lastUpdated\": \"2027-01-01T00:00:00.000Z\",\n    \"customNote\": \"keep-me\"\n  },\n  \"zz-market\": {\n    \"source\": {\n      \"source\": \"github\",\n      \"repo\": \"example/zz\"\n    }\n  }\n}\n"
+        mono_kit.write_atomic_text("$prof/plugins/known_marketplaces.json", custom_known, 420u32, false)?
+        let inst_with_projects = "{\n  \"version\": 2,\n  \"plugins\": {\n    \"mono@mono-marketplace\": [\n      {\n        \"scope\": \"user\",\n        \"installPath\": \"$cache114\",\n        \"version\": \"0.114.0\"\n      },\n      {\n        \"scope\": \"project\",\n        \"projectPath\": \"/tmp/example-project-app\",\n        \"installPath\": \"$cache114\",\n        \"version\": \"0.114.0\"\n      }\n    ],\n    \"mono@mono-dev\": [\n      {\n        \"scope\": \"local\",\n        \"projectPath\": \"/tmp/example-dev-repo\",\n        \"installPath\": \"/tmp/example-dev-repo\",\n        \"version\": \"0.0.0-dev\"\n      }\n    ]\n  }\n}\n"
+        mono_kit.write_atomic_text("$prof/plugins/installed_plugins.json", inst_with_projects, 420u32, false)?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+
+            assert run_install([]) == 0u8
+            let jres = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jres, "outcome") == .Some("installed")
+            let reason = mono_kit.json_str(jres, "reason") ?? ""
+            assert reason.contains("/tmp/example-dev-repo") && reason.contains("/tmp/example-project-app")
+
+            // Key order and unknown fields preserved in settings.json
+            let st_after = mono_kit.read_json("$prof/settings.json")?
+            match st_after {
+                std.json.Value.Object { keys, .. } => {
+                    assert keys.len() == 5u64
+                    assert keys[0u64] == "zebra" && keys[1u64] == "alpha" && keys[2u64] == "extraKnownMarketplaces" && keys[3u64] == "enabledPlugins" && keys[4u64] == "middle"
+                },
+                _ => assert false,
+            }
+            let st_text = mono_kit.read_text("$prof/settings.json")?
+            assert st_text.contains("\"customFlag\": 42") && st_text.contains("\"extraSrc\": true") && st_text.contains("\"other@other-market\": true") && st_text.contains("\"ref\": \"v0.115.0\"") && st_text.contains("\"autoUpdate\": false")
+
+            // Key order and unknown fields preserved in known_marketplaces.json
+            let km_after = mono_kit.read_json("$prof/plugins/known_marketplaces.json")?
+            match km_after {
+                std.json.Value.Object { keys, .. } => {
+                    assert keys.len() == 3u64
+                    assert keys[0u64] == "other-market" && keys[1u64] == "mono-marketplace" && keys[2u64] == "zz-market"
+                },
+                _ => assert false,
+            }
+            let km_text = mono_kit.read_text("$prof/plugins/known_marketplaces.json")?
+            assert km_text.contains("\"customNote\": \"keep-me\"") && km_text.contains("\"lastUpdated\": \"2027-01-01T00:00:00.000Z\"") && km_text.contains("\"ref\": \"v0.115.0\"")
+
+            // Project copies left untouched in installed_plugins.json
+            let ip_text = mono_kit.read_text("$prof/plugins/installed_plugins.json")?
+            assert ip_text.contains("/tmp/example-project-app") && ip_text.contains("/tmp/example-dev-repo")
+
+            // Broken JSON in a second profile stops with exact path and never overwrites it
+            let broken_prof = "$home/.claude-broken"
+            std.sys.Fs.make_dir_all("$broken_prof/plugins")?
+            mono_kit.write_atomic_text("$broken_prof/plugins/installed_plugins.json", "{\"version\":2,\"plugins\":{}}\n", 420u32, false)?
+            mono_kit.write_atomic_text("$broken_prof/settings.json", "{broken json", 420u32, false)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            let jbrk = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jbrk, "outcome") == .Some("stopped")
+            assert (mono_kit.json_str(jbrk, "reason") ?? "").contains("settings.json")
+            assert mono_kit.read_text("$broken_prof/settings.json")? == "{broken json"
+        }
+    }
+}
+
+test "profile failure rolls back each profile to its own prior version, catches silent wrong version, and writes .active-history before current.json" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-claude-rb-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let mirror = dir.join("mirror")?
+        assert_in_temp_inst(root, home)
+
+        std.sys.Fs.make_dir_all(fake_bin)?
+        link_host_tool(fake_bin, "curl")?
+        link_host_tool(fake_bin, "tar")?
+        link_host_tool(fake_bin, "gzip")?
+        link_host_tool(fake_bin, "env")?
+        link_python3(fake_bin)?
+        write_fake_git(fake_bin)?
+        write_fake_claude(fake_bin)?
+
+        let c1 = "1111111111111111111111111111111111111111"
+        let c2 = "2222222222222222222222222222222222222222"
+        build_fixture_release(mirror, "0.115.0", c1, "# v115\n")?
+        build_fixture_release(mirror, "0.116.0", c2, "# v116\n")?
+
+        // Profile 1 starts at 0.113.1, Profile 2 starts at 0.114.0 (DIFFERENT prior versions!)
+        let p1 = "$home/.claude"
+        let p2 = "$home/.claude-work"
+        seed_claude_profile(p1, "0.113.1")?
+        seed_claude_profile(p2, "0.114.0")?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+
+            // Case 1: Profile 2 mutates its plugin to 0.115.0 then exits 1 -> claude_apply reverts p2 to 0.114.0 and run_release_op reverts p1 to 0.113.1!
+            std.sys.Env.Test.set("FAKE_CLAUDE_FAIL_PROFILE", ".claude-work")
+            std.sys.Env.Test.set("FAKE_CLAUDE_FAIL_MODE", "mutate_then_exit1")
+            std.sys.Env.Test.set("FAKE_CLAUDE_FAIL_VERSION", "0.115.0")
+            assert run_install([]) == 1u8
+            let jfail1 = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jfail1, "outcome") == .Some("stopped")
+            assert read_claude_profile_ver(p1)? == "0.113.1"
+            assert read_claude_profile_ver(p2)? == "0.114.0"
+            assert check_pin_matches("$p1/settings.json", true, "v0.113.1")
+            assert check_pin_matches("$p2/settings.json", true, "v0.114.0")
+            assert !mono_kit.exists_follow("$home/.mono/releases/current.json")
+
+            // Case 2: Profile 2 exits 0 silently without upgrading -> verification catches it and reverts both!
+            std.sys.Env.Test.set("FAKE_CLAUDE_FAIL_MODE", "silent_wrong_version")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            let jfail2 = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jfail2, "outcome") == .Some("stopped")
+            assert (mono_kit.json_str(jfail2, "reason") ?? "").contains("0.114.0")
+            assert read_claude_profile_ver(p1)? == "0.113.1"
+            assert read_claude_profile_ver(p2)? == "0.114.0"
+
+            // Case 3: Install 0.115.0 cleanly, then block .active-history.json with a directory during 0.116.0
+            // -> switch_pointer_locked fails BEFORE touching current.json and reverts both profiles back to 0.115.0!
+            std.sys.Env.Test.unset("FAKE_CLAUDE_FAIL_PROFILE")
+            std.sys.Env.Test.unset("FAKE_CLAUDE_FAIL_MODE")
+            std.sys.Env.Test.unset("FAKE_CLAUDE_FAIL_VERSION")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            assert read_claude_profile_ver(p1)? == "0.115.0"
+            assert read_claude_profile_ver(p2)? == "0.115.0"
+            assert mono_kit.json_str(mono_kit.read_json("$home/.mono/releases/current.json")?, "commit") == .Some(c1.clone())
+
+            let hist_path = "$home/.mono/releases/.active-history.json"
+            mono_kit.remove_file_if_exists(hist_path)?
+            std.sys.Fs.make_dir_all(hist_path)?
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            let jhist = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(jhist, "outcome") == .Some("stopped")
+            // current.json was NOT switched!
+            assert mono_kit.json_str(mono_kit.read_json("$home/.mono/releases/current.json")?, "commit") == .Some(c1)
+            // And both profiles were reverted back to 0.115.0!
+            assert read_claude_profile_ver(p1)? == "0.115.0"
+            assert read_claude_profile_ver(p2)? == "0.115.0"
+            mono_kit.remove_tree(hist_path)?
+        }
+    }
+}
+
+test "run_cmd_interruptible captures stdout/stderr and kills child process group on timeout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-interruptible-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pid_file = dir.join("child.pid")?
+        let out = run_cmd_interruptible("/bin/sh", ["-c", "echo hello; echo warn >&2"])?
+        assert !out.timed_out && out.exit_code == .Some(0u8)
+        assert out.stdout.trim() == "hello" && out.stderr.trim() == "warn"
+
+        // Child + background grandchild must be killed together on timeout (own_group)
+        let timed = run_cmd_interruptible(
+            "/bin/sh",
+            ["-c", "sleep 30 & echo $! > '$pid_file'; wait"],
+            mono_kit.RunOptions { timeout_ms: 150u64 },
+        )?
+        assert timed.timed_out
+        if (try mono_kit.read_text(pid_file)) is .Ok(raw) {
+            let pid_opt: Option<u64> = try std.text.parse_u64(raw.trim())
+            if pid_opt is .Some(gpid) {
+                assert !is_pid_alive(gpid)
+            }
+        }
+    }
+}

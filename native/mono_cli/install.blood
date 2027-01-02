@@ -39,24 +39,36 @@ priv struct PlacePlan { targets: Vec<PlaceTarget>, unsupported_reason: Option<st
 
 priv fn collect_place_plans(ctx: PlaceContext) -> PlacePlan needs { std.sys.Fs, std.sys.Env } {
     let targets: Vec<PlaceTarget> = []
+    let claude_targets = claude_detect(ctx)
+    for t in claude_targets { targets.push(t.clone()) }
     for t in codex_detect(ctx) { targets.push(t.clone()) }
-    let unsupported: Option<str> = if !claude_detect(ctx).is_empty() {
-        .Some("обнаружен Claude Code, но новый установщик пока поддерживает только Codex; установка остановлена без изменений")
-    } else { .None }
+    let unsupported = claude_preflight(claude_targets)
     PlacePlan { targets, unsupported_reason: unsupported }
 }
 
-priv fn apply_place_target(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
-    match target.kind { "codex" => codex_apply(target, ctx)?, _ => fail mono_kit.err("неизвестный вид места установки: ${target.kind}") }
+priv fn apply_place_target(target: PlaceTarget, ctx: PlaceContext, mut claude_snaps: Map<str, ClaudeProfileSnap>) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    match target.kind {
+        "claude" => claude_apply(target, ctx, mut claude_snaps)?,
+        "codex" => codex_apply(target, ctx)?,
+        _ => fail mono_kit.err("неизвестный вид места установки: ${target.kind}"),
+    }
 }
 
-priv fn revert_place_target(target: PlaceTarget, ctx: PlaceContext) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
-    match target.kind { "codex" => codex_revert(target, ctx)?, _ => () }
+priv fn revert_place_target(target: PlaceTarget, ctx: PlaceContext, claude_snaps: Map<str, ClaudeProfileSnap>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    match target.kind {
+        "claude" => claude_revert(target, claude_snaps)?,
+        "codex" => codex_revert(target, ctx)?,
+        _ => (),
+    }
 }
 
-priv fn verify_place_target(target: PlaceTarget, prior: PlaceOutcome, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn verify_place_target(target: PlaceTarget, prior: PlaceOutcome, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     if prior.warning.is_some() { return prior.clone() }
-    match target.kind { "codex" => codex_verify(target, ctx), _ => prior.clone() }
+    match target.kind {
+        "claude" => claude_verify(target, ctx),
+        "codex" => codex_verify(target, ctx),
+        _ => prior.clone(),
+    }
 }
 
 priv fn apply_remote_machines(_ctx: PlaceContext, _is_install: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } { [] }
@@ -163,12 +175,79 @@ priv fn validate_base_url(raw: str, strict_https: bool) -> str fails { mono_kit.
     url
 }
 
-priv fn download_to_file(url: str, dest: str, strict_https: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+pub fn run_cmd_interruptible(program: str, args: Vec<str>, opts: mono_kit.RunOptions = mono_kit.RunOptions {}) -> mono_kit.RunOutput needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { e => fail mono_kit.io_err(e) }
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) {
+        fail mono_kit.err_code(128u8 + sig.number().to_u8(), "прервано сигналом (${sig.number()})")
+    }
+    if !std.sys.allows_native_spawn() {
+        return mono_kit.run_cmd(program, args, opts)?
+    }
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if !opts.cwd.is_empty() { std.sys.in_dir(mut cmd, opts.cwd) }
+    cmd.env = opts.env.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail mono_kit.io_err(e) }
+    child.close_stdin()
+    let (out_buf, err_buf) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (out_eof, err_eof) = (false, false)
+    let start_ns = std.sys.Clock.now()
+    let timeout_ns = if opts.timeout_ms > 0u64 { opts.timeout_ms * 1_000_000u64 } else { 0u64 }
+    loop {
+        if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) {
+            child.abort()
+            fail mono_kit.err_code(128u8 + sig.number().to_u8(), "прервано сигналом (${sig.number()})")
+        }
+        if timeout_ns > 0u64 && std.sys.Clock.now() - start_ns >= timeout_ns {
+            child.abort()
+            return mono_kit.RunOutput {
+                status: std.sys.Exit.Unknown, exit_code: .None,
+                stdout: out_buf.into_str_lossy(), stderr: err_buf.into_str_lossy(), timed_out: true,
+            }
+        }
+        let got_out = false
+        if !out_eof {
+            match (try child.read_stdout_within(mut out_buf, 20_000_000u64)) {
+                .Ok(0u64) => out_eof = true,
+                .Ok(_) => got_out = true,
+                .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (),
+                .Err(_) => out_eof = true,
+            }
+        }
+        if !err_eof {
+            let err_wait = if got_out { 1_000_000u64 } else { 20_000_000u64 }
+            match (try child.read_stderr_within(mut err_buf, err_wait)) {
+                .Ok(0u64) => err_eof = true,
+                .Ok(_) => (),
+                .Err(std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. }) => (),
+                .Err(_) => err_eof = true,
+            }
+        }
+        let exited = if out_eof && err_eof {
+            (try child.wait_within(20_000_000u64)).ok() ?? .None
+        } else {
+            (try child.try_wait()).ok() ?? .None
+        }
+        if exited.is_some() {
+            let rem = child.close() catch { e => fail mono_kit.io_err(e) }
+            if !rem.stdout.is_empty() { out_buf.push_str(rem.stdout) }
+            if !rem.stderr.is_empty() { err_buf.push_str(rem.stderr) }
+            let exit_code: Option<u8> = match rem.status { std.sys.Exit.Code { code } => .Some(code), _ => .None }
+            return mono_kit.RunOutput {
+                status: rem.status, exit_code,
+                stdout: out_buf.into_str_lossy(), stderr: err_buf.into_str_lossy(), timed_out: false,
+            }
+        }
+    }
+}
+
+priv fn download_to_file(url: str, dest: str, strict_https: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let .Some(curl_bin) = find_executable_in_path("curl") else { fail mono_kit.err("не найден curl для скачивания $url") }
     let args: Vec<str> = ["-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "30"]
     if strict_https { for f in ["--proto", "=https", "--proto-redir", "=https"] { args.push(f.clone()) } }
     for x in ["-o", dest.clone(), "--", url.clone()] { args.push(x.clone()) }
-    let out = mono_kit.run_cmd(curl_bin, args, mono_kit.RunOptions { timeout_ms: DOWNLOAD_TIMEOUT_MS })?
+    let out = run_cmd_interruptible(curl_bin, args, mono_kit.RunOptions { timeout_ms: DOWNLOAD_TIMEOUT_MS })?
     if out.timed_out { fail mono_kit.err("превышено время ожидания загрузки: $url") }
     if out.exit_code != .Some(0u8) {
         let d = out.stderr.trim()
@@ -176,7 +255,7 @@ priv fn download_to_file(url: str, dest: str, strict_https: bool) needs { std.sy
     }
 }
 
-priv fn download_verified(url: str, dest: str, expected_sha: str, label: str, strict_https: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+priv fn download_verified(url: str, dest: str, expected_sha: str, label: str, strict_https: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     download_to_file(url, dest, strict_https)?
     let act = mono_kit.sha256_file(dest)?
     if act != expected_sha { fail mono_kit.err("не совпадает SHA-256 для $label: ожидался $expected_sha, получен $act") }
@@ -474,6 +553,11 @@ priv fn switch_pointer_locked(releases_root: str, manifest: ParsedManifest, pack
         } else if ex.get_view("previous") is .Some(p) { prev_val = p.to_owned() }
     }
 
+    let hist = read_history(releases_root)
+    hist.insert(manifest.commit.clone(), now_iso.clone())
+    if is_commit_sha(cur_com) { hist.insert(cur_com, now_iso.clone()) }
+    write_history(releases_root, hist)?
+
     let pb = std.json.object()
     pb.push("schema", std.json.Value.from_u64(RELEASE_STORE_SCHEMA))
     pb.push("sequence", std.json.Value.from_u64(next_seq))
@@ -483,11 +567,6 @@ priv fn switch_pointer_locked(releases_root: str, manifest: ParsedManifest, pack
     }
     pb.push("previous", prev_val)
     mono_kit.write_atomic_json(cur_path, pb.finish(), true)?
-
-    let hist = read_history(releases_root)
-    hist.insert(manifest.commit.clone(), now_iso.clone())
-    if is_commit_sha(cur_com) { hist.insert(cur_com, now_iso) }
-    write_history(releases_root, hist)?
 }
 
 pub fn prune_old_releases_locked(releases_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError } {
@@ -605,11 +684,11 @@ priv fn resolve_mono_home_dir(explicit: Option<str>, home: str) -> str needs { s
 
 priv struct PointerSnap { seq: Option<u64>, commit: Option<str>, version: Option<str>, pack_root: Option<str>, prev_commit: Option<str>, is_legacy: bool }
 
-priv fn revert_applied_places(cmd: str, applied: Vec<PlaceTarget>, ctx: PlaceContext) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } {
+priv fn revert_applied_places(cmd: str, applied: Vec<PlaceTarget>, ctx: PlaceContext, claude_snaps: Map<str, ClaudeProfileSnap>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
     let idx = applied.len()
     while idx > 0u64 {
         idx = idx - 1u64
-        if (try revert_place_target(applied[idx], ctx)) is .Err(re) { log_step(cmd, "не удалось откатить вход ${applied[idx].kind}: ${re.message}") }
+        if (try revert_place_target(applied[idx], ctx, claude_snaps)) is .Err(re) { log_step(cmd, "не удалось откатить вход ${applied[idx].kind} (${applied[idx].place}): ${re.message}") }
     }
 }
 
@@ -660,7 +739,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     let probe = PlaceContext { home: home.clone(), mono_home: mh.clone(), releases_root: releases_root.clone(), pointer_path: pointer_path.clone(), pack_root: "", version: target_ver.clone(), commit: "", is_legacy_target: false, codex_home_override: args.codex_home.clone() }
     let plan = collect_place_plans(probe)
     if plan.unsupported_reason is .Some(reason) { fail mono_kit.err(reason) }
-    if plan.targets.is_empty() { fail mono_kit.err("не найдено ни одного места установки (нет команды codex в PATH и папки Codex)") }
+    if plan.targets.is_empty() { fail mono_kit.err("не найдено ни одного агента (нет Claude Code и Codex)") }
 
     let lock_label = if is_install { target_ver.clone() } else if args.version is .Some(v) { v.clone() } else if args.commit is .Some(c) { c.clone() } else { "previous" }
     let flock = try_acquire_install_flock(releases_root, lock_label, cmd)?
@@ -758,21 +837,22 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
         prev_pack_root: cur_snap.pack_root, prev_is_legacy: cur_snap.is_legacy,
     }
     let (applied, raw_outcomes, warnings): (Vec<PlaceTarget>, Vec<PlaceOutcome>, Vec<str>) = ([], [], [])
+    let claude_snaps = Map.new<str, ClaudeProfileSnap>()
     for target in plan.targets {
         log_step(cmd, "обновляем вход ${target.kind} (${target.place})…")
-        match (try apply_place_target(target, ctx)) {
+        match (try apply_place_target(target, ctx, mut claude_snaps)) {
             .Ok(out) => {
                 if out.warning is .Some(w) { log_step(cmd, "предупреждение (${target.kind}): $w"); warnings.push(w.clone()) }
                 else { applied.push(target.clone()) }
                 raw_outcomes.push(move out)
             },
-            .Err(e) => { revert_applied_places(cmd, applied, ctx); fail e },
+            .Err(e) => { if e.code < 128u8 { revert_applied_places(cmd, applied, ctx, claude_snaps) }; fail e },
         }
     }
     log_step(cmd, "переключаем указатель current.json…")
     let (cas_seq, cas_commit): (Option<u64>, Option<str>) = if is_install { (.None, .None) } else { (cur_snap.seq, cur_snap.commit) }
     if (try with_pointer_lock(releases_root, || { switch_pointer_locked(releases_root, manifest, real_pack, cas_seq, cas_commit)? })) is .Err(e) {
-        revert_applied_places(cmd, applied, ctx)
+        revert_applied_places(cmd, applied, ctx, claude_snaps)
         fail e
     }
     // Post-switch pruning is best-effort: never turn an already-switched install into a failure.
@@ -784,8 +864,14 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     }
     let outcomes: Vec<PlaceOutcome> = []
     for i in 0u64..plan.targets.len() { outcomes.push(verify_place_target(plan.targets[i], raw_outcomes[i].clone(), ctx)) }
+    for note in claude_project_copy_notes(plan.targets) {
+        log_step(cmd, "заметка: $note")
+        warnings.push(note.clone())
+    }
     let machines = apply_remote_machines(ctx, is_install)?
-    log_step(cmd, "готово: Mono ${manifest.version} (${manifest.commit[0u64..12u64]}) → ${outcomes[0u64].kind} (${outcomes[0u64].place}).")
+    let summary_parts: Vec<str> = []
+    for o in outcomes { summary_parts.push("${o.kind} (${o.place}) = ${o.actual}") }
+    log_step(cmd, "готово: Mono ${manifest.version} (${manifest.commit[0u64..12u64]}): ${std.text.join(summary_parts, ", ")}.")
     emit_report(if is_install { "installed" } else { "rolled-back" }, manifest.version, manifest.commit, outcomes, std.text.join(warnings, "; "), machines)?
     0u8
 }

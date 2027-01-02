@@ -38,28 +38,6 @@ pub fn codex_detect(ctx: PlaceContext) -> Vec<PlaceTarget> needs { std.sys.Fs, s
     []
 }
 
-pub fn claude_detect(ctx: PlaceContext) -> Vec<PlaceTarget> needs { std.sys.Fs, std.sys.Env } {
-    let out: Vec<PlaceTarget> = []
-    let seen = Set.new<str>()
-    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(e) {
-        let t = e.trim()
-        if !t.is_empty() && mono_kit.is_dir_follow(t) {
-            let abs = (try mono_kit.resolve_abs(t)).ok() ?? t.clone()
-            if seen.insert(abs.clone()) { out.push(PlaceTarget { kind: "claude", place: move abs }) }
-        }
-    }
-    if (try std.sys.Fs.list(ctx.home)) is .Ok(entries) {
-        for entry in entries {
-            if entry.name == ".claude" || entry.name.starts_with(".claude-") {
-                let full = std.path.join_in(.Posix, ctx.home, entry.name)
-                if mono_kit.is_dir_follow(full) && seen.insert(full.clone()) { out.push(PlaceTarget { kind: "claude", place: move full }) }
-            }
-        }
-    }
-    if out.is_empty() && find_executable_in_path("claude").is_some() { out.push(PlaceTarget { kind: "claude", place: std.path.join_in(.Posix, ctx.home, ".claude") }) }
-    out
-}
-
 pub fn render_codex_entry_skill(pointer_path: str) -> str {
     "---\nname: mono-entry\ndescription: $ENTRY_DESC\n---\n\n$NEW_ENTRY_MARKER\n\nSource: `$CODEX_ENTRY_SOURCE`.\n\n1. If `MONO_BOUND_PACK_ROOT` is set and that directory exists, stay on that `packRoot` for the entire chat and pass it to subagents.\n2. Otherwise read `$pointer_path` (`current.json`) and take its `packRoot` field. Open the requested skill from `<packRoot>/skills/<skill>/SKILL.md`.\n3. Keep the chosen `packRoot` for the rest of this chat. If a previously chosen `packRoot` directory is no longer on disk, re-read `$pointer_path` (`current.json`) and continue from the active `packRoot`.\n"
 }
