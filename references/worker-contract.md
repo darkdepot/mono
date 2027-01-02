@@ -8,13 +8,7 @@
 
 ## Проверка идентичности пака
 
-В прямых видимых сессиях папка пака закрепляется через `MONO_BOUND_PACK_ROOT`; если в задании явно переданы параметры совместимости ([совместимость](install.md#compatibility)), сверь их из закреплённого пака (код 0 и `pack-state: identity verified`, иначе `blocked`), добавив `--source-commit`, если передан:
-
-```bash
-node '<pack-root>/scripts/verify-pack-state.mjs' identity \
-  --pack-root '<pack-root>' --pack-version '<dispatch packVersion>' \
-  --surface-revision '<dispatch surfaceRevision>'
-```
+В прямых видимых сессиях папка пака закрепляется через `MONO_BOUND_PACK_ROOT`; если в задании явно переданы параметры совместимости ([совместимость](install.md#compatibility)), сверь `VERSION` и `surfaceRevision` из закреплённого пака (при несовпадении `surfaceRevision` остановись с `blocked`).
 
 ## Предприменённые файлы
 

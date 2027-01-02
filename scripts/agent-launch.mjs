@@ -15,7 +15,21 @@ import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
 import { BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole, withWorkingGitPath } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './host-verification.mjs';
-import { PLUGIN_ROLES } from './workbench-roles.mjs';
+
+const PLUGIN_SCOUT_KINDS = Object.freeze({ 'mono:linear-scout': 'linear', 'mono:code-scout': 'code', 'mono:web-scout': 'web' });
+const PLUGIN_WORKBENCH_ROLES = Object.freeze({
+  idea: 'stage-idea',
+  research: 'stage-research',
+  discovery: 'stage-discovery',
+  design: 'stage-design',
+  'tech-evaluation': 'stage-tech-evaluation',
+  handoff: 'stage-handoff',
+  qa: 'qa',
+});
+export const PLUGIN_ROLES = Object.freeze({
+  ...Object.fromEntries(Object.entries(PLUGIN_WORKBENCH_ROLES).map(([id, role]) => ['mono:' + id, { id, role, file: `agents/${id}.md` }])),
+  ...Object.fromEntries(Object.entries(PLUGIN_SCOUT_KINDS).map(([name, kind]) => [name, { id: kind + '-scout', role: 'scout', kind, file: `agents/${kind}-scout.md` }])),
+});
 
 const packRoot = boundPackRoot() ?? path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];

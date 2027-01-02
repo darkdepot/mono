@@ -52,30 +52,6 @@ export function directoryEntries(directory) {
   catch (error) { if (error.code === "ENOENT") return []; throw error; }
 }
 
-// Compatibility helper retained for pack-install.mjs until MONO-1520 lands.
-export function hostRunsInProgress(root) {
-  const markers = [];
-  const roots = new Set();
-  const dispatch = path.join(root, "dispatch");
-  for (const name of directoryEntries(dispatch)) {
-    const pinsFile = path.join(dispatch, name, "pins.json");
-    try {
-      if (!fs.lstatSync(pinsFile, { throwIfNoEntry: false })?.isFile()) continue;
-      const record = readJson(pinsFile);
-      if (typeof record?.evidenceRoot === "string" && path.isAbsolute(record.evidenceRoot)) roots.add(record.evidenceRoot);
-    } catch {}
-  }
-  const releaseVerification = path.join(root, "landing", "release-verification");
-  if (fs.existsSync(path.join(releaseVerification, "verification"))) roots.add(releaseVerification);
-  for (const evidenceRoot of roots) {
-    const directory = path.join(evidenceRoot, "verification");
-    for (const name of directoryEntries(directory).filter(entry => entry.endsWith(".running")).sort()) {
-      markers.push(path.join(directory, name));
-    }
-  }
-  return markers;
-}
-
 const sameStart = (a, b) => typeof a === "string" && typeof b === "string" && a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
 const sameLeader = (leader, procStart, procStartEpoch) => Number.isFinite(procStartEpoch) && Number.isFinite(leader.procStartEpoch)
   ? leader.procStartEpoch === procStartEpoch : sameStart(leader.procStart, procStart);
@@ -219,7 +195,6 @@ export const RELEASE_MAC_PATTERNS = [
 export const RELEASE_MAC_RUNS = [
   ["--test", "--test-reporter=tap", "--test-concurrency=2",
     "scripts/orphan-guard.test.mjs", "scripts/os-tools.test.mjs"],
-  ["--test", "--test-reporter=tap", "--test-name-pattern=^MONO-1518:", "scripts/pack-machines.test.mjs"],
 ];
 export const LINUX_ONLY_TESTS = [];
 

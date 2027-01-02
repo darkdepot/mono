@@ -34,37 +34,6 @@ test('missing task pack folder requires a new attempt', () => {
   assert.throws(() => packLayout(path.join(os.tmpdir(), 'mono-plugin-folder-absent')), /pack.*missing.*new attempt/);
 });
 
-test('plugin identity accepts compatible versions and refuses a different report format', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-plugin-identity-'));
-  try {
-    fs.writeFileSync(path.join(root, 'VERSION'), '0.23.0\n');
-    const command = ['scripts/verify-pack-state.mjs', 'identity', '--pack-root', root,
-      '--pack-version', '99.0.0', '--source-commit', 'a'.repeat(40), '--surface-revision'];
-    const compatible = spawnSync(process.execPath, [...command, String(currentProtocol)], { encoding: 'utf8' });
-    assert.equal(compatible.status, 0, compatible.stderr);
-    assert.match(compatible.stdout, /pack-state: identity verified/);
-    const incompatible = spawnSync(process.execPath, [...command, String(previousProtocol)], { encoding: 'utf8' });
-    assert.equal(incompatible.status, 1);
-    assert.ok(incompatible.stderr.includes(`surfaceRevision expected ${previousProtocol} but installed ${currentProtocol}; start a new attempt`));
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('incompatible-update quiescence requires idle control', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-plugin-quiescence-'));
-  const run = () => spawnSync(process.execPath, ['scripts/verify-pack-state.mjs', 'quiescence', '--root', root], { encoding: 'utf8' });
-  try {
-    fs.writeFileSync(path.join(root, 'control.json'), JSON.stringify({ state: 'idle' }));
-    fs.writeFileSync(path.join(root, 'workers.json'), '{}');
-    assert.equal(run().status, 0);
-    for (const state of ['active', 'draining', 'paused']) {
-      fs.writeFileSync(path.join(root, 'control.json'), JSON.stringify({ state }));
-      assert.equal(run().status, 1, state);
-    }
-    fs.writeFileSync(path.join(root, 'control.json'), '{');
-    assert.match(run().stderr, /cannot read control.json/);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
 const nativeEnv = resolveNativeBin({ label: 'plugin-layout' });
 const checkPlugin = (root) => {
   const res = spawnSync(nativeEnv.bin, ['validate-plugin', '--root', root], { env: envWithoutPackRoot(), encoding: 'utf8' });

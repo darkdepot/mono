@@ -89,9 +89,9 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   const ci = splits.get(24);
   const agentLaunch = ci.units.filter(unit => unit.step === "agent-launch");
   assert.deepEqual(agentLaunch.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
-  assert.ok(agentLaunch.every(unit => unit.files === 2));
+  assert.ok(agentLaunch.every(unit => unit.files === 1));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
-  const busy = ["delivery-runtime-2", "delivery-runtime-1", "pack-install-23", "pack-install-24", "pack-install-1", "pack-install-6", "pack-install-4"];
+  const busy = ["delivery-runtime-2", "delivery-runtime-1"];
   for (const machines of [12, 16, 20, 24]) {
     const split = splits.get(machines);
     const heavy = split.units.filter(unit => busy.includes(unit.id));
@@ -101,11 +101,11 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
       assert.equal(split.parallelism[unit.machine - 1], 2);
       const [first, second] = split.units.filter(other => other.machine === unit.machine);
       assert.equal(first.id, unit.id);
-      assert.doesNotMatch(second.id, /^(?:delivery-runtime|skills)-\d+$/);
+      if (second) assert.doesNotMatch(second.id, /^(?:delivery-runtime|skills)-\d+$/);
     }
   }
-  for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 8],
-    ["skills", 5, 10], ["pack-install", 25, 1], ["sim-seats", 3, 1]]) {
+  for (const [step, count, files] of [["agent-launch", 4, 1], ["delivery-runtime", 8, 8],
+    ["skills", 5, 10], ["sim-seats", 3, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
@@ -815,7 +815,7 @@ exit 0
   ]) {
     const p = JSON.parse(runWithDiff(files, opts)("--list", "--machines", "20", "--pr-scope").stdout);
     assert.equal(p.scope, "full", label);
-    assert.ok(p.units.length > 100, label);
+    assert.equal(p.units.length, forcedFull.units.length, label);
   }
 });
 
@@ -937,7 +937,7 @@ test("local verification scales jobs with performance cores and memory and bound
   const multi = { id: "skills-1", cmd: "node", cmdArgs: ["--test", "scripts/a.test.mjs", "scripts/b.test.mjs", "scripts/c.test.mjs"] };
   const explicit4 = { id: "delivery-1", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/a.test.mjs", "scripts/b.test.mjs"] };
   const serial = { id: "serial-1", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/a.test.mjs", "scripts/b.test.mjs"] };
-  const single = { id: "pack-1", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] };
+  const single = { id: "pack-1", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs"] };
   const script = { id: "validate-1", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] };
 
   assert.deepEqual(stepCommandArgs(multi, { fileConcurrency: 2 }), ["--test", "--test-concurrency=2", "scripts/a.test.mjs", "scripts/b.test.mjs", "scripts/c.test.mjs"]);
@@ -958,15 +958,14 @@ test("local verification scales jobs with performance cores and memory and bound
   const log = path.join(scratch, "invocations.log");
   const nodeBin = path.join(scratch, "bin", "node");
   fs.writeFileSync(nodeBin, fs.readFileSync(nodeBin, "utf8").replace("exit 0", `printf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexit 0`), { mode: 0o700 });
-  const expectedAgentLaunch = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 2);
   const expectedDelivery = localFileConcurrency(os.availableParallelism(), Number(env.MONO_VERIFY_JOBS), 19);
   const result = run();
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const calls = fs.readFileSync(log, "utf8").trim().split("\n");
   const agentLaunchCall = calls.find((line) => line.includes("scripts/agent-launch.test.mjs"));
   const deliveryCall = calls.find((line) => line.includes("scripts/delivery-runtime.test.mjs"));
-  const packCall = calls.find((line) => line.includes("scripts/pack-install.test.mjs"));
-  assert.ok(agentLaunchCall?.includes(`--test-concurrency=${expectedAgentLaunch}`), agentLaunchCall);
+  const packCall = calls.find((line) => line.includes("scripts/pack-update.test.mjs"));
+  assert.ok(agentLaunchCall && !agentLaunchCall.includes("--test-concurrency="), agentLaunchCall);
   assert.ok(deliveryCall?.includes(`--test-concurrency=${expectedDelivery}`), deliveryCall);
   assert.ok(packCall && !packCall.includes("--test-concurrency="), packCall);
 });

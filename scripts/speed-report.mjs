@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { currentProduct, folderProduct, productFolder, sameProduct } from "./mono-home.mjs";
+import { currentProduct, folderProduct } from "./mono-home.mjs";
 import { withWorkingGitPath } from "./os-tools.mjs";
 import { CONFIG_FILES } from "./settings.mjs";
 
@@ -259,31 +259,10 @@ function formatSafeLinearError(err, ...secrets) {
   return sanitized || "Linear API request failed";
 }
 
-export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
+export function resolveProductTeam(rootDir, _repo = null, dispatches = null) {
   if (!rootDir) return null;
   const absRoot = path.resolve(rootDir);
   const productName = folderProduct(absRoot);
-  const repoLower = typeof repo === "string" && repo.trim() ? repo.trim().toLowerCase() : null;
-
-  const pickBinding = (items, allowRepoFallback) => {
-    if (!Array.isArray(items)) return null;
-    const list = items
-      .map((x) => (x && typeof x === "object" && x.binding ? x.binding : x))
-      .filter((x) => x && typeof x === "object");
-    if (repoLower) {
-      const exact = list.find(
-        (e) => sameProduct(e.product, productName) && typeof e.repository === "string" && e.repository.toLowerCase() === repoLower,
-      );
-      if (exact) return exact;
-    }
-    const byProduct = list.find((e) => sameProduct(e.product, productName));
-    if (byProduct) return byProduct;
-    if (allowRepoFallback && repoLower) {
-      const repoMatches = list.filter((e) => typeof e.repository === "string" && e.repository.toLowerCase() === repoLower);
-      if (repoMatches.length === 1) return repoMatches[0];
-    }
-    return null;
-  };
 
   const toScope = (entry, source) => {
     if (!entry || typeof entry !== "object") return null;
@@ -298,33 +277,9 @@ export function resolveProductTeam(rootDir, repo = null, dispatches = null) {
     return { product: currentProduct(entry.product) || productName, teamKey, teamId, teamName, projectIds, source };
   };
 
-  for (const [rel, unwrap] of [
-    [path.join("workbench", "products.json"), (d) => d],
-    [path.join("workbench", "ready.json"), (d) => d?.products],
-    [path.join("workbench", "owners.json"), (d) => d],
-  ]) {
-    const data = readJsonSafe(path.join(absRoot, rel));
-    const scope = toScope(pickBinding(unwrap(data), true), rel);
-    if (scope) return scope;
-  }
-
   for (const rel of ["config.json", "orchestrator.json", ...CONFIG_FILES.map((name) => path.basename(name)), ...CONFIG_FILES]) {
     const scope = toScope(readJsonSafe(path.join(absRoot, rel)), rel);
     if (scope) return scope;
-  }
-
-  const siblingWb = path.join(productFolder(path.dirname(absRoot), "mono"), "workbench");
-  if (isDirectory(siblingWb)) {
-    for (const [name, unwrap] of [
-      ["products.json", (d) => d],
-      ["ready.json", (d) => d?.products],
-      ["owners.json", (d) => d],
-    ]) {
-      const file = path.join(siblingWb, name);
-      const data = readJsonSafe(file);
-      const scope = toScope(pickBinding(unwrap(data), false), file);
-      if (scope) return scope;
-    }
   }
 
   if (dispatches && dispatches.size > 0) {

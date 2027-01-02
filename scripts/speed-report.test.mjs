@@ -196,13 +196,9 @@ test("tasks take earliest of DISPATCHED and Linear startedAt, show unmeasured as
 
 test("GraphQL response without identifier works with --project P-KEY (via project(id:)), slugId/url, and team filter", async (t) => {
   const root = makeTempDir(t, "mono-speed-team-");
-  fs.mkdirSync(path.join(root, "workbench"), { recursive: true });
   fs.writeFileSync(
-    path.join(root, "workbench", "products.json"),
-    JSON.stringify([
-      { product: "mono-agent-workflow", repository: "darkdepot/mono", teamName: "Mono", teamKey: "MONO", teamId: "5042d156-099a-4bcd-8880-447b1dea2ebe" },
-      { product: "shop", repository: "owner/shop", teamName: "Shop", teamKey: "SHOP", teamId: "22222222-2222-4222-8222-222222222222" },
-    ]),
+    path.join(root, "config.json"),
+    JSON.stringify({ product: "mono", teamName: "Mono", teamKey: "MONO", teamId: "5042d156-099a-4bcd-8880-447b1dea2ebe" }),
   );
   assert.equal(resolveProductTeam(root, "darkdepot/mono")?.teamKey, "MONO");
 

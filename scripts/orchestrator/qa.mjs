@@ -3,8 +3,7 @@ import { atomicJson, canonical, digest, readJson, isMain, withLockSync, commandF
 import path from 'node:path';
 import { parseRisk, stricterRisk, recordedRisk } from '../qa-gate.mjs';
 import { acceptScreenRemark, acceptedScreenRemarks, addRemarks, screenRoundStatus } from '../qa-remarks.mjs';
-import { checkWorkbenchState } from '../workbench.mjs';
-import { hostKind, wbName, processBudget } from '../workbench-host.mjs';
+import { currentName } from '../mono-home.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { requireWorkingGit } from '../os-tools.mjs';
@@ -341,9 +340,9 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
     const [command, ...argv] = argvInput;
     const args = commandFlags(argv, ['live-run', 'screen-check'].includes(command) ? ['replace'] : []);
-    const budget = processBudget();
-    const workbench = !LOCAL_COMMANDS.has(command) && (wbName(args.name) || Boolean(args.session) || (args.root || args.config) && hostKind('QA', budget) === 'workbench');
-    if (workbench) checkWorkbenchState(args, 'QA', command, budget);
+    if (typeof args?.root === 'string' && args.root) {
+      args.root = currentName(args.root).replace(/\/+$/, '') || '/';
+    }
     const usage = 'Usage: qa.mjs copy --root <root> --issue <KEY> --head <SHA> --source <checkout> [--base <SHA>] [--mode ship|given-version|main-final] [--scope task|project] [--name <name>] [--version <SHA>] [--launch-id <uuid>]' +
       ' | clean --root <root> --issue <KEY> [--head <SHA>] [--launch-id <uuid>] [--scope task|project]' +
       ' | video --from <recording.cast|webm> --to <main video.mp4>' +

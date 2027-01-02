@@ -230,7 +230,7 @@ pub fn probe_pid_lstart(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env
     if pid == 0u64 { return .None }
     let ps_bin = if mono_kit.is_file_follow("/bin/ps") { "/bin/ps" }
         else if mono_kit.is_file_follow("/usr/bin/ps") { "/usr/bin/ps" }
-        else { match find_executable_in_path("ps") { .Some(p) => p, .None => return .None } }
+        else { match mono_kit.find_executable_in_path("ps") { .Some(p) => p, .None => return .None } }
     let env = mono_kit.env_with_overrides([("LC_TIME", "C"), ("TZ", "UTC")], ["LC_ALL"])
     for attempt in 0u64..3u64 {
         let out = mono_kit.run_cmd(ps_bin, ["-p", "$pid", "-o", "lstart="], mono_kit.RunOptions { env: .Some(env.clone()), timeout_ms: 10_000u64 }) catch {
@@ -352,7 +352,7 @@ priv fn run_cmd_interruptible(
 
 priv fn download_to_file(url: str, dest: str, strict_https: bool, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     check_interrupted(watcher)?
-    let .Some(curl_bin) = find_executable_in_path("curl") else { fail mono_kit.err("не найден curl для скачивания $url") }
+    let .Some(curl_bin) = mono_kit.find_executable_in_path("curl") else { fail mono_kit.err("не найден curl для скачивания $url") }
     let args: Vec<str> = ["-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "30"]
     if strict_https { for f in ["--proto", "=https", "--proto-redir", "=https"] { args.push(f.clone()) } }
     for x in ["-o", dest.clone(), "--", url.clone()] { args.push(x.clone()) }
@@ -373,7 +373,7 @@ priv fn download_verified(url: str, dest: str, expected_sha: str, label: str, st
 
 pub fn extract_tar_gz_safe_watched(archive_path: str, dest_dir: str, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     check_interrupted(watcher)?
-    let .Some(tar_bin) = find_executable_in_path("tar") else { fail mono_kit.err("не найден tar для распаковки архива") }
+    let .Some(tar_bin) = mono_kit.find_executable_in_path("tar") else { fail mono_kit.err("не найден tar для распаковки архива") }
     let opts = mono_kit.RunOptions { timeout_ms: DOWNLOAD_TIMEOUT_MS }
     let list_out = run_cmd_interruptible_watched(tar_bin, ["-tzf", archive_path.clone()], opts, .None, watcher)?
     let verb_out = run_cmd_interruptible_watched(tar_bin, ["-tvzf", archive_path.clone()], opts, .None, watcher)?
@@ -850,16 +850,16 @@ priv fn delegate_to_version(self_ver: str, target_ver: str, mh: str, base_url: s
     }
     check_interrupted(watcher)?
     log_step("install", "передаём установку программе Mono $target_ver…")
-    let releases_root = std.path.join_in(.Posix, mh, "releases")
     let env_set: Vec<(str, str)> = [("MONO_VERSION", target_ver.clone()), ("MONO_INSTALL_DELEGATED", target_ver.clone())]
     let env_unset: Vec<str> = []
     if prompt_agy_yes { env_set.push(("MONO_INSTALL_AGY_PROMPT", "1")) } else { env_unset.push("MONO_INSTALL_AGY_PROMPT") }
     if self_ver != "unknown" && compare_semver(self_ver, target_ver) > 0i32 {
-        if find_caller_pack_root(releases_root, self_ver) is .Some(caller_root) {
-            env_set.push(("MONO_CALLER_PACK_ROOT", move caller_root))
+        let cached_launcher = cached_launcher_path(mh, self_ver)
+        if mono_kit.is_file_follow(cached_launcher) {
+            env_set.push(("MONO_REMOTE_LAUNCHER", move cached_launcher))
         }
     } else {
-        env_unset.push("MONO_CALLER_PACK_ROOT")
+        env_unset.push("MONO_REMOTE_LAUNCHER")
     }
     let child_env = mono_kit.env_with_overrides(env_set, env_unset)
     if !std.sys.allows_native_spawn() {
@@ -874,6 +874,7 @@ priv fn delegate_to_version(self_ver: str, target_ver: str, mh: str, base_url: s
     std.sys.arg(mut cmd, "install")
     for a in raw_args { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(child_env)
+    let releases_root = std.path.join_in(.Posix, mh, "releases")
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
     let child_pid = child.pid().to_u64()
     let child_start = probe_pid_lstart(child_pid)
@@ -1182,6 +1183,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
                 .Err(e) => fail mono_kit.io_err(e),
             }
         }
+        cache_release_launcher(mh, parsed.version, tdir)
         (parsed, tdir, false)
     } else {
         if cur_snap.commit.is_none() { fail mono_kit.err("откат невозможен: указатель current.json отсутствует") }

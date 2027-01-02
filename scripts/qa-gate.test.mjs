@@ -194,7 +194,7 @@ test('legacy mono-qa certificate reports on disk do not unlock unmerged PRs, but
   assert.equal(unmerged.state, 'waiting');
   assert.match(unmerged.reason, /передайте поле qa/);
 
-  // With allowLegacy: true (already-merged closeout / pack-install / legacy-workers), legacy certificate is read.
+  // With allowLegacy: true (already-merged closeout / legacy-workers), legacy certificate is read.
   const ok = requireQaPassed({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, risk: 'risky', allowLegacy: true });
   assert.equal(ok.state, 'passed');
   assert.equal(ok.legacy, true);

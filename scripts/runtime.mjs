@@ -6,8 +6,34 @@ import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
 import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelChoiceRole, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
 import { withProfile } from "./model-profiles.mjs";
-import { resolvePackSkillPath } from "./host-entry-core.mjs";
 import { currentName, isMonoHomeName, monoHome } from "./mono-home.mjs";
+
+const SKILL_NAME_ALIASES = Object.freeze({
+  deliver: ['delivery'],
+  delivery: ['deliver'],
+  implement: ['implementation', 'delivery'],
+  implementation: ['implement', 'delivery'],
+  ship: ['delivery'],
+  orchestrate: ['orchestrator'],
+  orchestrator: ['orchestrate'],
+  check: ['review'],
+  'code-review': ['review'],
+  preflight: ['delivery', 'deliver'],
+});
+
+function resolvePackSkillPath(packRoot, skill) {
+  if (typeof skill !== 'string' || !skill || path.isAbsolute(skill) || skill.split(/[\\/]/).includes('..') || /[\\/]/.test(skill)) {
+    throw new Error(`неверное имя навыка: ${skill}`);
+  }
+  const rootDir = path.resolve(packRoot);
+  const direct = path.join(rootDir, 'skills', skill, 'SKILL.md');
+  if (fs.lstatSync(direct, { throwIfNoEntry: false })?.isFile()) return { skillPath: direct, resolvedSkill: skill };
+  for (const alias of SKILL_NAME_ALIASES[skill] ?? []) {
+    const candidate = path.join(rootDir, 'skills', alias, 'SKILL.md');
+    if (fs.lstatSync(candidate, { throwIfNoEntry: false })?.isFile()) return { skillPath: candidate, resolvedSkill: alias };
+  }
+  return { skillPath: null, resolvedSkill: null };
+}
 import {
   DARWIN_PERL,
   MISSING_GIT_MESSAGE,

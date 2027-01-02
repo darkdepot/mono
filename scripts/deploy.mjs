@@ -5,8 +5,6 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, shipBotChecks, commandFlags, allowedFlags, requireWorkingGit, resolveWorkingGit, withWorkingGitPath } from './runtime.mjs';
-import { verifyWorkbenchRelease } from './workbench-install.mjs';
-import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected, isCommandDeployKind } from './deploy-config.mjs';
 import { shipBinding } from './ship-certificate.mjs';
 import { RULES_UNAVAILABLE_NO_CHECKS_REASON, readShipSnapshot, isReviewBot, mergeStateNotCleanReason, summarizeHeadChecks } from './pr-checks.mjs';
@@ -885,7 +883,6 @@ export async function runDeploy(command, request, clock = {}) {
         const risk = pr.merged ? (() => { try { return effectiveRisk(); } catch { return request.risk ?? null; } })() : effectiveRisk();
         const release = isPackRelease();
         run = { head: runHead, ...(shipHead ? { shipHead } : {}), ...(request.alreadyMerged ? { alreadyMerged: true } : {}), ...(risk ? { risk } : {}), ...(release ? { release: true } : {}), repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
-        if (productId(config) === 'mono') run.workbenchRequired = true;
         for (const target of run.targets) if (target.recipe.kind === 'vercel') {
           const current = domain(target);
           target.projectId = current.projectId;
@@ -1707,12 +1704,8 @@ export async function runDeploy(command, request, clock = {}) {
     }
     if (command === 'outcome') {
       if (run.stop) return stopped(run.stop.reason, run.targets.find(t => t.key === run.stop.target), run.stop.browser, run.stop.lines ?? null);
-      const packOpForAdmit = request.packResult?.operationId
-        ? readOperationById(request.root, request.packResult.operationId)
-        : null;
-      const packOpClosedRollback = Boolean(packOpForAdmit && packOpForAdmit.open === false && packOpForAdmit.outcome === 'rolled-back');
       const backfilledDescendant = Boolean(run.alreadyMerged && run.shipHead && run.shipHead !== run.head);
-      if (!backfilledDescendant && !run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && (request.packResult?.outcome === 'rolled-back' || packOpClosedRollback)))) {
+      if (!backfilledDescendant && !run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && request.packResult?.outcome === 'rolled-back'))) {
         try { underSettings(() => admitRelease()); }
         catch (error) { if (error.qa) return qaBlocked(error); throw error; }
       }
@@ -1752,56 +1745,26 @@ export async function runDeploy(command, request, clock = {}) {
         else if (t.recipe.kind === 'pack') {
           const installed = request.packResult;
           const validOutcome = ['started', 'waiting', 'stopped', 'installed', 'rolled-back', 'rollback-incomplete', 'pause-restore-failed', 'not-installed'].includes(installed?.outcome);
-          need(!installed || validOutcome || (Boolean(installed.operationId) && installed.outcome == null), 'invalid pack install result');
+          need(!installed || validOutcome, 'invalid pack install result');
           if (installed && !run.release) { run.release = true; persist(); }
-          const verifyInstalledRelease = (rawResult, { opRec = null } = {}) => {
+          const verifyInstalledRelease = rawResult => {
             const stopResult = reason => ({
               ok: false,
-              stopped: { state: 'stopped', outcome: null, open: true, ...(opRec ? { operationId: opRec.id } : {}), reason },
+              stopped: { state: 'stopped', outcome: null, open: true, reason },
             });
-            let effectivePlaces = Array.isArray(rawResult?.places) && rawResult.places.length ? rawResult.places : null;
-            let effectiveWorkbench = rawResult?.workbench ?? opRec?.workbench ?? null;
-            if (!effectivePlaces && Array.isArray(opRec?.places) && opRec.places.length) effectivePlaces = opRec.places;
-            if ((!effectivePlaces || !effectiveWorkbench) && opRec?.tag) {
-              const progFile = path.join(request.root, 'landing/install', `${opRec.tag}.progress.json`);
-              if (fs.existsSync(progFile)) {
-                try {
-                  const prog = readJson(progFile);
-                  if (!effectivePlaces && Array.isArray(prog?.places) && prog.places.length) effectivePlaces = prog.places;
-                  if (!effectiveWorkbench && prog?.workbench?.active) effectiveWorkbench = prog.workbench.active;
-                } catch { /* fall through to validation error */ }
-              }
-            }
-            effectivePlaces ??= [];
-            const placesForCheck = opRec?.codexOutsideWorkbench && opRec?.codexDeferred
-              ? effectivePlaces.filter(place => place.kind !== 'codex')
-              : effectivePlaces;
-            const isNewInstaller = Boolean(
-              rawResult &&
-              Object.hasOwn(rawResult, 'commit') &&
-              rawResult.commit !== undefined &&
-              rawResult.commit !== null &&
-              !Object.hasOwn(rawResult, 'operationId') &&
-              !opRec &&
-              !Object.hasOwn(rawResult, 'workbench') &&
-              !effectiveWorkbench
-            );
+            const effectivePlaces = Array.isArray(rawResult?.places) ? rawResult.places : [];
             const versionRe = /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/;
-            const hasDeclaredVersion = Boolean(rawResult && Object.hasOwn(rawResult, 'version'));
-            const declaredVersion = hasDeclaredVersion ? rawResult.version : undefined;
-            if ((isNewInstaller || hasDeclaredVersion) && (typeof declaredVersion !== 'string' || !versionRe.test(declaredVersion))) {
-              return stopResult(hasDeclaredVersion
+            const declaredVersion = rawResult?.version;
+            if (typeof declaredVersion !== 'string' || !versionRe.test(declaredVersion)) {
+              return stopResult(Object.hasOwn(rawResult ?? {}, 'version')
                 ? `некорректная версия в ответе установщика: ${String(declaredVersion)}`
                 : 'в ответе установщика не указана версия (version)');
             }
-            if (!placesForCheck.length) {
+            if (!effectivePlaces.length) {
               return stopResult('список мест установки (places) пуст');
             }
-            const version = hasDeclaredVersion ? declaredVersion : placesForCheck[0]?.expected;
-            if (!versionRe.test(version ?? '')) {
-              return stopResult(`некорректная ожидаемая версия в ответе установщика: ${String(version ?? 'не указана')}`);
-            }
-            const badPlaces = placesForCheck.filter(place => !place || typeof place !== 'object' || place.verified !== true || place.expected !== version || place.actual !== version);
+            const version = declaredVersion;
+            const badPlaces = effectivePlaces.filter(place => !place || typeof place !== 'object' || place.verified !== true || place.expected !== version || place.actual !== version);
             if (badPlaces.length) {
               const describePlace = place => {
                 const label = [place?.place, place?.kind ? `(${place.kind})` : null].filter(Boolean).join(' ') || 'неизвестное место';
@@ -1813,78 +1776,46 @@ export async function runDeploy(command, request, clock = {}) {
             }
             const sha = gh(`repos/${run.repo}/commits/v${version}`).sha;
             need(follows(deploySha, sha), 'installed release does not contain this merge');
-            if (isNewInstaller) {
-              const reportedCommit = typeof rawResult.commit === 'string' ? rawResult.commit.trim().toLowerCase() : '';
-              if (!SHA.test(reportedCommit)) {
-                return stopResult(`некорректный коммит в ответе установщика: ${String(rawResult.commit)}`);
-              }
-              if (reportedCommit !== sha.toLowerCase()) {
-                return stopResult(`коммит в ответе установщика (${reportedCommit}) не совпадает с коммитом тега v${version} (${sha})`);
-              }
-              let current;
-              try {
-                current = readCurrentRelease(defaultReleasesRoot(os.homedir()));
-              } catch (error) {
-                return stopResult(`не удалось проверить текущий выпуск на машине (current.json): ${error.message}`);
-              }
-              if (!current) {
-                return stopResult('текущий выпуск на машине не найден (отсутствует current.json)');
-              }
-              if (current.commit.toLowerCase() !== reportedCommit) {
-                return stopResult(`текущий выпуск на машине (${current.version ?? 'неизвестная версия'}, ${current.commit}) не совпадает с ответом установщика (${version}, ${reportedCommit})`);
-              }
-              if (current.version !== version) {
-                return stopResult(`текущая версия на машине (${current.version ?? 'неизвестная'}) не совпадает с версией в ответе установщика (${version})`);
-              }
-            } else {
-              const checkPayload = { ...rawResult, places: effectivePlaces, ...(effectiveWorkbench ? { workbench: effectiveWorkbench } : {}) };
-              try {
-                underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config, required: run.workbenchRequired }, checkPayload, version, sha));
-              } catch (error) {
-                return stopResult(error.message);
-              }
+            const reportedCommit = typeof rawResult?.commit === 'string' ? rawResult.commit.trim().toLowerCase() : '';
+            if (!SHA.test(reportedCommit)) {
+              return stopResult(`некорректный коммит в ответе установщика: ${String(rawResult?.commit)}`);
             }
-            t.proof = { id: sha, places: effectivePlaces, ...(opRec ? { operationId: opRec.id } : {}) }; persist();
+            if (reportedCommit !== sha.toLowerCase()) {
+              return stopResult(`коммит в ответе установщика (${reportedCommit}) не совпадает с коммитом тега v${version} (${sha})`);
+            }
+            let current;
+            try {
+              current = readCurrentRelease(defaultReleasesRoot(os.homedir()));
+            } catch (error) {
+              return stopResult(`не удалось проверить текущий выпуск на машине (current.json): ${error.message}`);
+            }
+            if (!current) {
+              return stopResult('текущий выпуск на машине не найден (отсутствует current.json)');
+            }
+            if (current.commit.toLowerCase() !== reportedCommit) {
+              return stopResult(`текущий выпуск на машине (${current.version ?? 'неизвестная версия'}, ${current.commit}) не совпадает с ответом установщика (${version}, ${reportedCommit})`);
+            }
+            if (current.version !== version) {
+              return stopResult(`текущая версия на машине (${current.version ?? 'неизвестная'}) не совпадает с версией в ответе установщика (${version})`);
+            }
+            t.proof = { id: sha, places: effectivePlaces }; persist();
             return { ok: true };
           };
-          // MONO-1090: Deploy never waits on open chats (`collecting` / `collected`);
-          // once the operation is ready/installed or rolled back, verify immediately.
-          if (installed?.operationId) {
-            const opRec = readOperationById(request.root, installed.operationId);
-            if (!opRec) {
-              return { state: 'stopped', outcome: null, open: true, operationId: installed.operationId, reason: `запись операции ${installed.operationId} не найдена`, detail: installed };
-            }
-            if (opRec.open === true && !opRec.readyAt) {
-              return { state: 'waiting', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? installed.reason ?? 'операция установки ещё не готова', detail: installed };
-            }
-            if (opRec.outcome === 'rolled-back') {
-              outcome = order[0];
-              const rbPlaces = (Array.isArray(installed.places) && installed.places.length) ? installed.places : (opRec.places ?? installed.places);
-              t.proof = { id: rbPlaces?.map(place => place.actual).join(','), places: rbPlaces, operationId: opRec.id }; persist();
-            } else if (opRec.outcome === 'installed' || (opRec.open === true && opRec.readyAt)) {
-              outcome = order[4];
-              const check = verifyInstalledRelease(installed, { opRec });
-              if (!check.ok) return check.stopped;
-            } else {
-              return { state: 'stopped', outcome: null, open: true, operationId: opRec.id, reason: opRec.reason ?? installed.reason ?? `операция ${opRec.id} закрыта без установки (${opRec.outcome ?? 'unknown'})`, detail: installed };
-            }
-          } else {
-            if (installed && ['started', 'waiting', 'rollback-incomplete', 'pause-restore-failed'].includes(installed.outcome)) return { state: 'waiting', outcome: null, open: true, detail: installed };
-            if (installed && ['stopped', 'not-installed'].includes(installed.outcome)) {
-              const stopReason = typeof installed.reason === 'string' && installed.reason.trim()
-                ? installed.reason.trim()
-                : (installed.outcome === 'not-installed' ? 'установка не выполнена' : 'установка остановлена');
-              return { state: 'stopped', outcome: null, open: true, reason: stopReason, detail: installed };
-            }
-            if (!installed && isPackRelease()) return { state: 'stopped', outcome: null, open: true, reason: 'pack release requires packResult after verified installation or rollback; run stays open' };
-            outcome = !installed ? order[3] : installed.outcome === 'installed' ? order[4] : order[0];
-            if (installed?.outcome === 'installed') {
-              const check = verifyInstalledRelease(installed);
-              if (!check.ok) return check.stopped;
-            } else if (installed) {
-              if (typeof installed.reason === 'string' && installed.reason.trim()) reason = installed.reason.trim();
-              t.proof = { id: installed.places?.map(place => place.actual).join(','), places: installed.places }; persist();
-            }
+          if (installed && ['started', 'waiting', 'rollback-incomplete', 'pause-restore-failed'].includes(installed.outcome)) return { state: 'waiting', outcome: null, open: true, detail: installed };
+          if (installed && ['stopped', 'not-installed'].includes(installed.outcome)) {
+            const stopReason = typeof installed.reason === 'string' && installed.reason.trim()
+              ? installed.reason.trim()
+              : (installed.outcome === 'not-installed' ? 'установка не выполнена' : 'установка остановлена');
+            return { state: 'stopped', outcome: null, open: true, reason: stopReason, detail: installed };
+          }
+          if (!installed && isPackRelease()) return { state: 'stopped', outcome: null, open: true, reason: 'pack release requires packResult after verified installation or rollback; run stays open' };
+          outcome = !installed ? order[3] : installed.outcome === 'installed' ? order[4] : order[0];
+          if (installed?.outcome === 'installed') {
+            const check = verifyInstalledRelease(installed);
+            if (!check.ok) return check.stopped;
+          } else if (installed) {
+            if (typeof installed.reason === 'string' && installed.reason.trim()) reason = installed.reason.trim();
+            t.proof = { id: installed.places?.map(place => place.actual).join(','), places: installed.places }; persist();
           }
         } else if (t.recipe.kind === 'none') { // Verified only when the observed version is the merge or its tagged release.
           const s = latest(t, deploySha, 'none', 'scenario'), green = s?.result === 'green';

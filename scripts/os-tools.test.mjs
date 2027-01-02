@@ -9,12 +9,12 @@ import { MONO_LAUNCHER, monoLauncherEnv } from "./mono-parity.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DARWIN_PERL,
-  FIND_WORKING_GIT_SHELL,
   MISSING_GIT_MESSAGE,
   MissingGitError,
   atomicSwapFilesDarwin,
   parseDarwinArgvOutput,
   parseDarwinCommandsOutput,
+  readDarwinProcessArgv,
   requireWorkingGit,
   resolveDarwinDeveloperGit,
   resolveDarwinDeveloperTool,
@@ -22,14 +22,11 @@ import {
   tryDarwinDescriptorLock,
   withWorkingGitPath,
 } from "./os-tools.mjs";
-import { buildUpdateEnv } from "./workbench-agent.mjs";
 import {
   processTable,
   readProcessTempRootMarker,
   tryDescriptorLock,
 } from "./runtime.mjs";
-import { readSystemArgv } from "./verify-pack-state.mjs";
-import { atomicSwapFiles } from "./workbench-operation.mjs";
 import { directToolPath } from "./verify.mjs";
 import { writeGitWrapper } from "./test-fixtures/git-wrapper.mjs";
 
@@ -386,19 +383,18 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
     assert.ok(row.command.length > 0, "processTable returns executable path");
     if (process.platform === "darwin") {
       assert.equal(fs.realpathSync(row.command), fs.realpathSync(process.execPath));
+      const argvMap = readDarwinProcessArgv([row.pid]);
+      const argv = argvMap.get(child.pid);
+      assert.ok(Array.isArray(argv), "readDarwinProcessArgv returned argv array");
+      assert.equal(argv[3], "");
+      assert.equal(argv[4], "arg with spaces");
+      assert.equal(argv[5], "two  spaces");
+      assert.equal(argv[6], "привет мир");
+      assert.equal(argv[7], "café 🚀 日本語");
+      assert.equal(argv[8], refPath);
+      assert.equal(argv[9], "");
+      assert.ok(!argv.some((entry) => entry.includes(canaryEnv)), "envp must never leak into argv");
     }
-
-    const argvMap = readSystemArgv([row]);
-    const argv = argvMap.get(child.pid);
-    assert.ok(Array.isArray(argv), "readSystemArgv returned argv array");
-    assert.equal(argv[3], "");
-    assert.equal(argv[4], "arg with spaces");
-    assert.equal(argv[5], "two  spaces");
-    assert.equal(argv[6], "привет мир");
-    assert.equal(argv[7], "café 🚀 日本語");
-    assert.equal(argv[8], refPath);
-    assert.equal(argv[9], "");
-    assert.ok(!argv.some((entry) => entry.includes(canaryEnv)), "envp must never leak into argv");
 
     assert.equal(readProcessTempRootMarker(row, [tempRoot]), "matched");
     assert.equal(readProcessTempRootMarker(row, [path.join(dir, "other-temp")]), "absent");
@@ -407,8 +403,8 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
     // Foreign process (PID 1, root): fails closed without throwing.
     const pid1 = rows.find((r) => r.pid === 1);
     if (pid1 && process.getuid() !== 0) {
-      assert.equal(readSystemArgv([pid1]).has(1), false);
       if (process.platform === "darwin") {
+        assert.equal(readDarwinProcessArgv([1]).has(1), false);
         assert.equal(pid1.command, "");
         assert.equal(readProcessTempRootMarker(pid1, ["/tmp"]), "unavailable");
       }
@@ -422,7 +418,9 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
   child.kill("SIGKILL");
   await waitForExit(child);
   withEnv(HOSTILE_PERL_ENV, () => {
-    assert.equal(readSystemArgv([liveRow]).has(child.pid), false);
+    if (process.platform === "darwin") {
+      assert.equal(readDarwinProcessArgv([liveRow.pid]).has(child.pid), false);
+    }
     assert.equal(readProcessTempRootMarker(liveRow, [tempRoot]), "unavailable");
   });
 
@@ -441,7 +439,7 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
     const targetRow = withEnv(HOSTILE_PERL_ENV, () => processTable().find((r) => r.pid === emptyArgv0Child.pid));
     assert.ok(targetRow, "expected KERN_PROCARGS2 to report process with empty argv[0]");
     assert.equal(fs.realpathSync(targetRow.command), fs.realpathSync(process.execPath));
-    const argv = withEnv(HOSTILE_PERL_ENV, () => readSystemArgv([targetRow]).get(emptyArgv0Child.pid));
+    const argv = withEnv(HOSTILE_PERL_ENV, () => readDarwinProcessArgv([targetRow.pid]).get(emptyArgv0Child.pid));
     assert.deepEqual(argv, [
       "",
       "-e",
@@ -455,7 +453,8 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
   }
 });
 
-test("atomicSwapFiles exchanges files without gap, preserves inodes/mtimes, resists hostile Perl env, and works with spaces/non-ASCII without Xcode", async (t) => {
+test("atomicSwapFilesDarwin exchanges files without gap, preserves inodes/mtimes, resists hostile Perl env, and works with spaces/non-ASCII without Xcode", async (t) => {
+  if (process.platform !== "darwin") return;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-swap-проверка "));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fileA = path.join(dir, "live файл.json");
@@ -469,7 +468,7 @@ test("atomicSwapFiles exchanges files without gap, preserves inodes/mtimes, resi
   const beforeB = fs.statSync(fileB);
 
   // Must actually swap even under PERL5OPT=-MO=Deparse, PERL5LIB, PERL_UNICODE.
-  withEnv(HOSTILE_PERL_ENV, () => atomicSwapFiles(fileA, fileB));
+  withEnv(HOSTILE_PERL_ENV, () => atomicSwapFilesDarwin(fileA, fileB));
 
   const afterA = fs.statSync(fileA);
   const afterB = fs.statSync(fileB);
@@ -518,7 +517,7 @@ test("atomicSwapFiles exchanges files without gap, preserves inodes/mtimes, resi
   reader.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
 
   withEnv(HOSTILE_PERL_ENV, () => {
-    for (let i = 0; i < 16; i++) atomicSwapFiles(fileA, fileB);
+    for (let i = 0; i < 16; i++) atomicSwapFilesDarwin(fileA, fileB);
   });
   reader.stdin.end();
   await waitForExit(reader);
@@ -527,13 +526,8 @@ test("atomicSwapFiles exchanges files without gap, preserves inodes/mtimes, resi
   assert.ok(summary.reads > 0);
   assert.deepEqual(summary.seen, ["payload-A", "payload-B"]);
 
-  // Error cases: different directories and missing file.
-  const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-swap-other-"));
-  t.after(() => fs.rmSync(otherDir, { recursive: true, force: true }));
-  const fileC = path.join(otherDir, "c.json");
-  fs.writeFileSync(fileC, "C");
-  assert.throws(() => atomicSwapFiles(fileA, fileC), /в одном каталоге/);
-  assert.throws(() => withNoDevDir(() => atomicSwapFiles(fileA, path.join(dir, "missing.json"))), /RENAME_SWAP/);
+  // Error cases: missing file.
+  assert.throws(() => withNoDevDir(() => atomicSwapFilesDarwin(fileA, path.join(dir, "missing.json"))), /RENAME_SWAP/);
 });
 
 test("safe git resolution narrows to bypassing unbacked /usr/bin/git, supports Contents/Developer and relative PATH", (t) => {
@@ -722,127 +716,6 @@ test("double symlink to /usr/bin/git is recognized by dev+ino (JS) and -ef (sh) 
   assert.equal(resolveWorkingGit(env), altGit);
   const fixed = withWorkingGitPath(env);
   assert.equal(fixed.PATH, `${toolsDir}:${altDir}:${shimDir}:/usr/bin:${altDir}:/bin`);
-
-  // sh: FIND_WORKING_GIT_SHELL bypasses double symlink via `[ "$cand" -ef /usr/bin/git ]` and prints altGit.
-  const shRes = spawnSync("/bin/sh", ["-c", `${FIND_WORKING_GIT_SHELL}\nfind_working_git`], {
-    env,
-    encoding: "utf8",
-  });
-  assert.equal(shRes.status, 0, shRes.stderr);
-  assert.equal(shRes.stdout.trim(), altGit);
-});
-
-test("pack-install and buildUpdateEnv pass working git ahead of /usr/bin to claude when /usr/bin precedes working git", (t) => {
-  if (process.platform !== "darwin") return;
-  const realGit = findRealGitBinary(process.env);
-  assert.ok(realGit, "need real git binary on host");
-
-  // Use /tmp (outside DARWIN_USER_TEMP_DIR) so productCatalogs check admits the temporary HOME.
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "mono-claude-git-path-")));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const home = path.join(tmp, "home");
-  const toolBin = path.join(tmp, "tool-bin");
-  const gitBinDir = path.join(tmp, "git-bin");
-  const repo = path.join(tmp, "repo");
-  const root = path.join(tmp, "root");
-  const config = path.join(tmp, "product.json");
-  const claudeProfile = path.join(home, ".claude");
-  for (const d of [home, toolBin, gitBinDir, repo, root, path.join(claudeProfile, "plugins")]) {
-    fs.mkdirSync(d, { recursive: true });
-  }
-  fs.symlinkSync(process.execPath, path.join(toolBin, "node"));
-  writeGitWrapper(path.join(gitBinDir, "git"), realGit);
-
-  const gitEnv = {
-    HOME: home,
-    PATH: `${gitBinDir}:/usr/bin:/bin`,
-    GIT_AUTHOR_NAME: "Test",
-    GIT_AUTHOR_EMAIL: "test@example.invalid",
-    GIT_COMMITTER_NAME: "Test",
-    GIT_COMMITTER_EMAIL: "test@example.invalid",
-  };
-  const git = (...args) => execFileSync(path.join(gitBinDir, "git"), ["-C", repo, ...args], { env: gitEnv, encoding: "utf8" }).trim();
-  git("init", "-q");
-  fs.mkdirSync(path.join(repo, "skills/idea"), { recursive: true });
-  fs.writeFileSync(path.join(repo, "skills/idea/SKILL.md"), "# Idea\n");
-  fs.writeFileSync(path.join(repo, "VERSION"), "1.0.0\n");
-  git("add", ".");
-  git("commit", "-qm", "1.0.0");
-  git("tag", "v1.0.0");
-  const sha = git("rev-parse", "HEAD");
-
-  fs.writeFileSync(path.join(root, "control.json"), JSON.stringify({ state: "idle" }));
-  fs.writeFileSync(path.join(root, "workers.json"), JSON.stringify({}));
-  fs.writeFileSync(config, JSON.stringify({}));
-  fs.writeFileSync(path.join(claudeProfile, "settings.json"), JSON.stringify({}));
-  fs.writeFileSync(path.join(claudeProfile, "plugins/installed_plugins.json"), JSON.stringify({ version: 2, plugins: {} }));
-
-  const claudeLog = path.join(tmp, "claude-git.log");
-  fs.writeFileSync(path.join(toolBin, "claude"), `#!/bin/sh
-set -eu
-if ! git_ver="$(git --version 2>&1)"; then
-  printf 'FAIL: %s\\n' "$git_ver" >> ${JSON.stringify(claudeLog)}
-  printf '%s\\n' "$git_ver" >&2
-  exit 1
-fi
-printf 'OK: %s\\n' "$git_ver" >> ${JSON.stringify(claudeLog)}
-dir="\${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-case "$1 $2 $3" in
-  "plugin marketplace add")
-    mkdir -p "$dir/plugins"
-    printf '%s\\n' '{"mono-marketplace":{"source":{"source":"github","repo":"darkdepot/mono"}}}' > "$dir/plugins/known_marketplaces.json"
-    ;;
-  "plugin list --json")
-    printf '%s\\n' '{"installed":[]}'
-    ;;
-  "plugin marketplace update")
-    ;;
-  "plugin install mono@mono-marketplace"|"plugin update mono@mono-marketplace")
-    dest="$dir/plugins/cache/mono-marketplace/mono/1.0.0"
-    rm -rf "$dest"
-    mkdir -p "$dest/skills/idea"
-    cp ${JSON.stringify(path.join(repo, "VERSION"))} "$dest/VERSION"
-    cp ${JSON.stringify(path.join(repo, "skills/idea/SKILL.md"))} "$dest/skills/idea/SKILL.md"
-    printf '%s\\n' '{"version":2,"plugins":{"mono@mono-marketplace":[{"scope":"user","installPath":"'"$dest"'","version":"1.0.0","gitCommitSha":"${sha}"}]}}' > "$dir/plugins/installed_plugins.json"
-    ;;
-  *)
-    printf '%s\\n' '{"type":"result","result":"OK"}'
-    ;;
-esac
-`, { mode: 0o755 });
-
-  // Safe test env: DEVELOPER_DIR=/nonexistent, /usr/bin BEFORE gitBinDir.
-  const env = {
-    HOME: home,
-    CODEX_HOME: path.join(home, ".codex"),
-    DEVELOPER_DIR: "/nonexistent",
-    MONO_CLAUDE_LOGIN_CHECK: "off",
-    PATH: `${toolBin}:/usr/bin:/bin:/usr/sbin:/sbin:${gitBinDir}`,
-  };
-
-  // buildUpdateEnv (used by background launchd plist and remote second Mac) places gitBinDir before /usr/bin while keeping toolBin first.
-  const updateEnv = buildUpdateEnv({ home, env, nodeBin: path.join(toolBin, "node") });
-  const updateDirs = updateEnv.PATH.split(path.delimiter);
-  assert.ok(updateDirs.indexOf(toolBin) >= 0 && updateDirs.indexOf(gitBinDir) >= 0 && updateDirs.indexOf("/usr/bin") >= 0, updateEnv.PATH);
-  assert.ok(updateDirs.indexOf(toolBin) < updateDirs.indexOf(gitBinDir), updateEnv.PATH);
-  assert.ok(updateDirs.indexOf(gitBinDir) < updateDirs.indexOf("/usr/bin"), updateEnv.PATH);
-
-  // Real pack-install.mjs invokes fake claude which invokes `git --version` from its own PATH.
-  const res = spawnSync(process.execPath, [
-    path.join(REPO_ROOT, "scripts/pack-install.mjs"),
-    "--root", root,
-    "--repo", repo,
-    "--tag", "v1.0.0",
-    "--config", config,
-    "--skip-fresh",
-  ], { env, encoding: "utf8" });
-
-  const logText = fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, "utf8") : "<no claude calls>";
-  assert.equal(res.status, 0, `expected install to succeed, got status=${res.status}\nclaudeLog: ${logText}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
-  const out = JSON.parse(res.stdout.trim());
-  assert.equal(out.outcome, "installed", JSON.stringify(out));
-  assert.match(logText, /^OK: git version/m);
-  assert.doesNotMatch(logText, /FAIL:|xcrun:/i);
 });
 
 test("parseDarwinCommandsOutput and parseDarwinArgvOutput reject malformed or truncated frames", () => {
@@ -873,10 +746,6 @@ test("guard: executable code outside tests and QA recipes has no unlisted python
     ["native/mono_kit/git.blood", {
       tokens: new Set(["xcode-select"]),
       reason: "read-only `/usr/bin/xcode-select -p` check to verify `/usr/bin/git` shim without triggering Apple's install UI (shared native port of os-tools.mjs)",
-    }],
-    ["scripts/workbench-operation.mjs", {
-      tokens: new Set(["python3"]),
-      reason: "Linux-only renameat2(RENAME_EXCHANGE) branch intentionally preserved; macOS uses /usr/bin/perl SYS_renameatx_np",
     }],
   ]);
 
@@ -977,17 +846,12 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
   runGit("commit", "-qm", "v1.1.0");
   runGit("tag", "v1.1.0");
 
-  // 1. Install v1.0.0 into temp HOME release store & Codex entrypoint under DEVELOPER_DIR=/nonexistent.
+  // 1. Install v1.0.0 into temp HOME release store under DEVELOPER_DIR=/nonexistent.
   const pub1 = spawnSync(process.execPath, [
     path.join(REPO_ROOT, "scripts/pack-releases.mjs"), "publish", "--repo", repo, "--tag", "v1.0.0",
   ], { env: envWithGit, encoding: "utf8" });
   assert.equal(pub1.status, 0, pub1.stderr);
   assert.equal(JSON.parse(pub1.stdout).current.version, "1.0.0");
-
-  const codexInstall = spawnSync(process.execPath, [
-    path.join(REPO_ROOT, "scripts/codex-entry.mjs"), "install", "--home", home, "--codex-home", path.join(home, ".codex"),
-  ], { env: envWithGit, encoding: "utf8" });
-  assert.equal(codexInstall.status, 0, codexInstall.stderr);
 
   // 2. Update to v1.1.0 under DEVELOPER_DIR=/nonexistent (even when /usr/bin comes BEFORE customBin in PATH).
   const envShimFirst = { ...envWithGit, PATH: `/usr/bin:${customBin}:${nodeOnlyBin}:/bin:/usr/sbin:/sbin` };
@@ -1024,34 +888,6 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
     assert.equal(pubOut.ok, false);
     assert.equal(pubOut.reason, MISSING_GIT_MESSAGE);
     assert.doesNotMatch(pubNoGit.stderr, /xcrun:/i);
-
-    // pack-install.mjs without agents and without git reports missing agent first.
-    const instNoAgentNoGit = spawnSync(process.execPath, [
-      path.join(REPO_ROOT, "scripts/pack-install.mjs"), "--tag", "v1.1.0",
-    ], { env: envNoGit, encoding: "utf8" });
-    assert.notEqual(instNoAgentNoGit.status, 0);
-    const instNoAgentOut = JSON.parse(instNoAgentNoGit.stdout.trim());
-    assert.match(instNoAgentOut.reason, /не найден ни один агент/i);
-    assert.doesNotMatch(instNoAgentNoGit.stderr, /xcrun:/i);
-
-    // pack-install.mjs with an installed agent but without working git creates temp mono-pack-repo-*;
-    // must report missing git and remove mono-pack-repo-*.
-    const envAgentNoGit = {
-      ...envNoGit,
-      PATH: `${agentOnlyBin}:${nodeOnlyBin}:/usr/bin:/bin`,
-    };
-    const instNoGit = spawnSync(process.execPath, [
-      path.join(REPO_ROOT, "scripts/pack-install.mjs"), "--tag", "v1.1.0",
-    ], { env: envAgentNoGit, encoding: "utf8" });
-    assert.notEqual(instNoGit.status, 0);
-    const instOut = JSON.parse(instNoGit.stdout.trim());
-    assert.equal(instOut.reason, MISSING_GIT_MESSAGE);
-    assert.doesNotMatch(instNoGit.stderr, /xcrun:/i);
-    assert.deepEqual(
-      fs.readdirSync(isolatedTmp).filter((name) => name.startsWith("mono-pack-repo-")),
-      [],
-      "pack-install.mjs must remove mono-pack-repo-* when git is missing",
-    );
 
     // verify.mjs --report prints ONE clear line without stack trace.
     const verifyNoGit = spawnSync(process.execPath, [

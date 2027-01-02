@@ -1,4 +1,4 @@
-// Response handler for fake claude/codex binaries in scripts/pack-install.test.mjs.
+// Response handler for fake claude/codex binaries in test fixtures.
 // Invoked either in-process via cli-worker.mjs (Perl Unix-socket client) or standalone via Node.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';

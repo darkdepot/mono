@@ -24,6 +24,11 @@ curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -
   на этот выпуск работает как прокладка к `bin/mono install` и возвращает итоговый JSON сразу;
   `status` читает `~/.mono/releases/current.json`, установленные места и `~/.mono/releases/.machines-status.json`.
 
+## Следующая версия
+
+- **Старый установщик и его обвязка удалены:** удалены скрипты прежнего установщика (`pack-install.mjs`, `workbench-install.mjs`, `workbench-operation.mjs`, `workbench-publication.mjs`, `workbench-agent.mjs`, `workbench-holders.mjs`, `workbench-products.mjs`, `workbench-profiles.mjs`, `workbench-roles.mjs`, `workbench-linear.mjs`, `codex-entry.mjs`, `host-entry.mjs`, `host-entry-core.mjs`, `verify-pack-state.mjs`, `pack-machines.mjs`). Единственный способ поставить, обновить и откатить Mono — `bin/mono install` и `bin/mono rollback` (и одна строка `curl … | sh -s -- install` выше). Прокладка `scripts/pack-update.mjs` сохранена на этот выпуск, чтобы прежняя команда обновления продолжала запускать новый установщик; старые записи (`workbench/ready.json`, `products.json`, `owners.json`, `publication.json`) на машине не трогаются и больше не требуются для выкладки, отчёта о скорости и определения сессии Workbench.
+- **Запись и проверка настроек в программе Mono (`bin/mono settings`):** команды выбора настроек, проверки и выбора режима Greptile перенесены в `bin/mono settings choose`, `bin/mono settings check` и `bin/mono settings greptile` (CLI-ветка `choose` в `scripts/settings.mjs` и файл `scripts/greptile-settings.mjs` удалены; `scripts/settings.mjs` остаётся библиотекой для остальных скриптов). Поиск открытых сессий и старых установок при записи и код выхода `4` («ждём читателя») убраны. Чтение файла старой формы не изменилось, а предложение и перепись старой формы (`--rewrite`, `--follow`) пока остаются в `node scripts/settings-check.mjs`.
+
 ## Обновление до 0.116.0
 
 С этой версии Mono ставится, обновляется и откатывается одной программой без Node.js, а копии влитых задач и крупные временные файлы убираются с диска сами. Править `.agents/mono.config.json` не нужно. Прежний установщик удалят в следующем выпуске.

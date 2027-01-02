@@ -31,7 +31,7 @@ to the session that runs `mono:design`; verify the selected tool is visible afte
 starting a fresh session. Owner words for this task override product `design.tool`.
 With no `design.tool` and no tool named, Design asks once «Paper, Wonder or Figma»
 with its advice and records the answer (or the tool named in that first task)
-through `node <pack>/scripts/settings.mjs choose --repo <product> --set design.tool=<tool> --if-unset`: into the
+through `<pack>/bin/mono settings choose --repo <product> --set design.tool=<tool> --if-unset`: into the
 choices file while the main file has the old shape, otherwise into the main file.
 The product commits it its usual way. Missing selected tool stops with a reason and a spoken offer of an alternative.
 
@@ -62,92 +62,33 @@ not. The plugin has the repository layout: `skills/`, `references/`, `templates/
 semver (`bin/mono validate-plugin`) and may track the stable entrypoint
 independently from bundle `VERSION` (release tasks currently bump both).
 
-### Stable Codex / ChatGPT entrypoint (`scripts/codex-entry.mjs`)
-
-For side-by-side releases (`~/.mono/releases/current.json`),
-`scripts/codex-entry.mjs` connects a Codex profile (`CODEX_HOME`) through an
-independent stable entrypoint (`<CODEX_HOME>/skills/mono-entry/`) without
-modifying `<CODEX_HOME>/config.toml`:
-
-```bash
-node scripts/codex-entry.mjs install --codex-home "$CODEX_HOME"
-node scripts/codex-entry.mjs resolve --codex-home "$CODEX_HOME" --surface cli --session-id "$SID" --skill ship
-node scripts/codex-entry.mjs inspect --codex-home "$CODEX_HOME"
-```
-
-Normal Mono releases switch `current.json` without restarting ChatGPT: already
-running CLI, Desktop/ChatGPT, and Linear (`MONO_BOUND_PACK_ROOT`) tasks stay on
-their bound release while new tasks read the active pointer. An
-ordinary update also refreshes an older entrypoint wrapper. Rewriting a current
-one requires explicit `--update-entrypoint`, which defers while ChatGPT or Codex
-is running.
-
-### Side-by-side release store (`scripts/pack-releases.mjs`)
+### Side-by-side release store (`~/.mono/releases/`)
 
 Side-by-side Mono versions live as immutable verified directories under
 `~/.mono/releases/<commit>/` (staged into a sibling temporary
-directory first with a single relative-path `release-manifest.json`, then
-published via atomic `rename(2)` without copying owner profiles or state).
+directory first with `release-manifest.json`, then published via atomic
+`rename(2)` without copying owner profiles or state).
 New launches read a single atomically replaced pointer
 `~/.mono/releases/current.json` (guarded by a monotonic sequence
 so late completion of an older operation never overwrites a newer selection),
-and rollback switches `current.json` back to the verified previous release
-without touching directories held by running tasks. Each task/session binds its
-resolved `packRoot` once (keyed by host, profile, product and session ID) and
-propagates it to children, helpers, reviewers and resumes via
-`MONO_BOUND_PACK_ROOT`; legacy installations without `current.json` continue
-reading their existing format during transition.
-
-### Stable Claude and Antigravity entrypoints (`scripts/host-entry.mjs`)
-
-For side-by-side releases (`~/.mono/releases/current.json`),
-`scripts/host-entry.mjs` connects all Claude profiles (`~/.claude`,
-`~/.claude-second`, custom profiles — preserving both `user` and `project`
-scopes) and, optionally, Antigravity (`~/.gemini/config/plugins/mono-entry`)
-without rewriting plugins or running mandatory model `fresh` calls (`claude -p`,
-`codex exec`, `agy -p --no-server`) during normal release updates:
-
-```bash
-node scripts/host-entry.mjs install --home "$HOME"
-node scripts/host-entry.mjs verify --home "$HOME"
-```
-
-Without flags, `install` and `verify` include Antigravity only if its Mono
-entrypoint is already installed (or when `--agy` / `--host agy` is passed);
-clean installs without Antigravity neither create `~/.gemini` directories nor
-report Antigravity's absence as an error. `--no-agy` is still accepted and
-always skips Antigravity (taking precedence over `--agy`, `--host agy`, and an
-existing entrypoint).
-
-Normal updates switch `current.json` and verify locally (0 plugin rewrites, 0
-model calls). Explicit `--update-entrypoint` updates the entrypoint itself,
-preserves the previous Antigravity tag, defers while Antigravity is running,
-and never invokes real `agy` under a temporary `HOME`.
+and `bin/mono rollback` switches `current.json` back to the verified previous
+release without touching directories held by running tasks. Each task/session
+binds its resolved `packRoot` once and propagates it to children, helpers,
+reviewers and resumes via `MONO_BOUND_PACK_ROOT`.
 
 ## Plugin Updates
 
-From `0.116.0`, install, update, and rollback run through `bin/mono install`
-and `bin/mono rollback` (see [Quick Install and Update](#quick-install-and-update)).
-The `scripts/pack-install.mjs` details below describe the legacy installer kept
-for the transition release.
-
-The Mono session installs a merged, tagged release `v<VERSION>` for every
+`bin/mono install` installs a merged, tagged release `v<VERSION>` for every
 available agent — one agent (`claude` or `codex`) is enough: all Claude Code
-profiles when `claude` is on `PATH`, and the active Codex home when `codex` is
-on `PATH` or its existing place is already in the active install record, plus an
-optional Antigravity step (`~/.gemini/config`, opt-in via `--antigravity` or
-`--antigravity-only`; skipped cleanly when `agy` is absent). If a second agent
-is added later, the next install or update picks it up. When `codex` is not on
-`PATH` (for example, inside an app bundle or after upgrading from `0.113.1`)
-and its recorded folder still exists on disk, Mono updates Codex there and
-prints a single-line hint to exclude it with `--remove-place` if unused (and
-never recreates a deleted folder without `codex`); when `claude` disappears from
-`PATH` after a prior install, the installer refuses explicitly naming Claude
-Code. Releases older than `0.114.0` require both Claude and Codex places and
-refuse before any writes if only one agent is present. Follow this
-file in a verified checkout of the release tag. Use that checkout's installer
-for the first release with QA publication admission, including when updating
-from an older installed pack.
+profiles (`~/.claude`, `~/.claude-*`, or custom `--profile DIR`) when `claude`
+is on `PATH`, and the active Codex home (`~/.codex` or `CODEX_HOME`, writing
+`<CODEX_HOME>/skills/mono-entry/SKILL.md` without modifying `config.toml`) when
+`codex` is on `PATH` or `~/.codex` already exists. Antigravity
+(`~/.gemini/config/plugins/mono`) is opt-in via `--antigravity` (or interactive
+prompt on first terminal install without `current.json`), updates automatically
+once installed, and is skipped cleanly with `--no-antigravity` or when `agy` is
+absent. If a second agent is added later, the next `bin/mono install` picks it
+up.
 
 ### Release verification and publication (`releaseVerification`)
 
@@ -177,22 +118,15 @@ pack releases must be verified on the host and published through
    posts GitHub commit status `mono/release-verification` (`success`), reads it
    back, then creates and pushes `v$RELEASE_VERSION`.
 3. `.github/workflows/release.yml` requires green `mono/release-verification`
-   before creating the release page whenever release verification is required.
-4. `scripts/pack-install.mjs` checks both the local `landing/release-verification/<tree>.json`
-   record and the green `mono/release-verification` GitHub status under its lock
-   right before replacing files on every installer path (including `--check-admission`
-   and `--antigravity-only`), even when `qa.beforeMerge` is off (`testerMode` is
-   not `gate`).
-
-Residual risk: manual host plugin update commands run directly outside
-`scripts/pack-install.mjs` are not stopped by code; keeping updates on
-`scripts/pack-install.mjs` is an operational rule of this instruction.
+   before creating the release page and release assets (`SHA256SUMS.txt`,
+   `mono-<VERSION>-pack.tar.gz`, `mono-<VERSION>-manifest.json`, and platform
+   binaries) whenever release verification is required.
 
 ### Transition shim (`scripts/pack-update.mjs`)
 
 For one transition release, `scripts/pack-update.mjs` acts as a thin shim to
-`bin/mono install` so the legacy update command from `UPGRADING.md` and `0.114.0`
-remote delivery keeps working with its existing flags and exit codes:
+`bin/mono install` so the legacy update command from `UPGRADING.md` keeps
+working with its existing flags and exit codes:
 
 ```bash
 # Preferred single command (no Node required):
@@ -213,130 +147,37 @@ Mono one-shot `launchd` jobs by exact label without touching `workbench/`,
 both the active release and the previous release were installed by the new
 installer.
 
-`pack-update.mjs status` reads `~/.mono/releases/current.json` and the installed
-places directly and reports `code`, `state`, `requestId`, `selected`, `places`,
-`machines`, and `installedEverywhere`.
+`pack-update.mjs status` reads `~/.mono/releases/current.json`, the installed
+places, and `~/.mono/releases/.machines-status.json` directly and reports
+`code`, `state`, `requestId`, `selected`, `places`, `machines`, and
+`installedEverywhere`.
 
-### QA admission before updating
+### In-session reload and compaction hint
 
-Legacy `scripts/pack-install.mjs` admission (normal `0.116.0` updates use
-`bin/mono install`, which verifies `SHA256SUMS.txt` and the release manifest
-directly without a tag checkout or `--check-admission`).
+In Claude, an open orchestrator chat checks `pack-releases.mjs current` after a
+pack release/update or at new session start (not on every turn) and, when
+`current.version` differs from `<pack-root>/VERSION`, reads
+`<current.packRoot>/skills/orchestrator/SKILL.md` directly, switches its
+`<pack-root>` to `current.packRoot` for references, scripts and subsequent
+version checks, and continues without re-invoking the skill (live workers stay
+on their bound version); in Codex and Antigravity in-session reload is
+unverified, so running sessions keep old rules until restarted.
 
-`--check-admission` remains available as an optional read-only dry-run; normal
-background updates verify release identity and integrity once directly inside
-the single locked run without a separate preliminary pass:
+After a compaction the orchestrator always rereads that file in full. In Claude
+the plugin's `SessionStart` hook (`compact`, `bin/mono compact-hint` with
+`MONO_NO_DOWNLOAD=1`, reading the cached binary in `<mono_home>/bin/<version>/`
+without Node and without downloading) names the installed version and the path;
+it stays silent for a session bound to a version. Codex has no such hook, only
+the rule in the skill.
 
-```bash
-node "$TAG_COPY/scripts/pack-install.mjs" --check-admission --repo "$TAG_COPY" \
-  --tag "v$RELEASE_VERSION" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG" \
-  --issue "$RELEASE_ISSUE"
-```
-
-Use absolute paths. Include any additional install profiles with `--profile DIR`.
-A product with a QA recipe and `qa.beforeMerge` enabled must supply the release
-Issue key. The install finds its unique Deploy record and requires its merge
-to be the last change to `VERSION` on the tag's first-parent history. When the
-release is in tester mode `gate`, admission uses the Deploy record's build and
-QA result (`qaAdmission.qa` or a legacy `mono-qa certificate` on disk).
-Proceed after `admitted`. A `stopped` result leaves the installed versions
-as observed and the Deploy run open. Restore the required evidence and rerun the check.
-An unreadable command from a live process of the installing user makes admission wait unless a second snapshot confirms that PID and start time have disappeared. A Codex plugin-list read scopes to the queried marketplace (`--marketplace <name>`, falling back to the unscoped list if unsupported) with a 300 s timeout and retries a timeout once.
-If a neighboring product root lacks `control.json`, remove the directory if it was a trial or restore the file for the product. The installer initializes missing state only under its own `--root`.
-
-Automatic and `--wave` installs run the same admission on each attempt, even
-when all places already match. They hold the QA and settings locks through
-replacements. For [Mono in Linear Workbench](#mono-in-linear-workbench),
-`--check-admission` only checks admission. The full installer is required
-even for matching caches. Other manual updates use separate host commands.
-The cache check and Deploy outcome still apply. A product without a QA recipe
-or with `qa.beforeMerge` off can update without a release key. With a release
-key and a tester mode other than `gate` (a pack release has mode `release`), the
-install proceeds without QA admission. A rollback proceeds without QA admission or a release key, including
-when every place that will change receives a strictly older version. During a
-manual rollback, leave places already verified at the target tag untouched.
-
-Legacy non-side-by-side folder condition (only when manually overwriting an
-in-place cache without `current.json`): list the installed version folders each
-update will overwrite or delete, pause launches in the affected products and run
-`node <pack-root>/scripts/verify-pack-state.mjs before-update --folder DIR
---products-root DIR` for each folder; wait until no live or unknown session or
-worker holds it. An incompatible release instead needs [Quiescence](#quiescence)
-in every product. Work installs through `pack-install.mjs` serialize only via
-`pack-install.lock` without holder polling or installer pauses (see below).
-
-For Workbench follow [the full installation step](#mono-in-linear-workbench).
-For manual plugin updates outside that path follow these steps.
-
-0. Claude Code source ref, in each profile: read the `mono-marketplace` source in
-   `settings.json` (`extraKnownMarketplaces`) and `plugins/known_marketplaces.json`.
-   A `ref` left by the installer keeps the old release: set it to `v<VERSION>` in
-   both files, or remove it from both (the current practice), then read both back.
-1. Claude Code, in each profile (another profile via `CLAUDE_CONFIG_DIR`, with
-   `--scope user` and `--scope project` where both are installed):
-   `claude plugin marketplace update mono-marketplace`, then
-   `claude plugin update mono@mono-marketplace`.
-2. Codex, from a clone of the tag: `node scripts/pack-releases.mjs publish
-   --repo "$PWD" --tag v<VERSION>`, then `node scripts/codex-entry.mjs install`.
-3. Antigravity (optional separate step outside the Claude/Codex transaction,
-   shared by `agy` CLI and Antigravity App): run `pack-install.mjs` with
-   `--antigravity` (after Claude/Codex succeed) or `--antigravity-only`, or
-   install manually into `~/.gemini/config/plugins/mono` with
-   `agy plugin install` from a staged `git archive v<VERSION>` directory, then
-   verify `agy plugin list --json` reports `mono` enabled at `<VERSION>`. The
-   installer runs `agy login --status` first, records tag and tree digest in
-   `.mono-agy-install.json`, runs a fresh `agy -p --no-server` check only on
-   legacy non-side-by-side updates (skipped when `current.json` / side-by-side
-   is active), and
-   rolls back only its own Antigravity copy on failure. It never updates or
-   uninstalls a directory whose `.mono-agy-install.json` tag and digest do not
-   match what it wrote: remove a manual copy with `agy plugin uninstall mono`
-   or skip Antigravity with `--remove-place "$HOME/.gemini/config"` (or by
-   omitting `--antigravity`).
-4. Compare each place's version cache with `git archive v<VERSION>`: every path,
-   type, mode and content must match. Allowed extras are only tool service
-   objects: Claude's `.in_use/`
-   and Antigravity's `plugin.json` and `.mono-agy-install.json`.
-   Codex commit proof: `commit` in `~/.mono/releases/current.json`
-   must equal the full commit of `v<VERSION>`; otherwise the Codex place is not verified.
-   Antigravity ownership proof requires `.mono-agy-install.json` inside `path`
-   from `agy plugin list --json` with matching `source`, `tag`, `revision`, and
-   tree `digest`.
-5. Legacy non-side-by-side fresh check (skipped when side-by-side `current.json`
-   is active, see `shouldSkipFreshCalls`): `claude -p` and (when opting in)
-   `agy -p --no-server` load a Mono skill from the new version folder. Codex has
-   no model check: its `mono-entry` and `current.json` are verified instead.
-   In Claude, an open orchestrator chat checks `pack-releases.mjs current` after
-   a pack release/update or at new session start (not on every turn) and, when
-   `current.version` differs from `<pack-root>/VERSION`, reads
-   `<current.packRoot>/skills/orchestrator/SKILL.md` directly, switches its
-   `<pack-root>` to `current.packRoot` for references, scripts and subsequent
-   version checks, and continues without re-invoking the skill (re-invoking can
-   return the cached old version; live workers stay on their bound version); in
-   Codex and Antigravity in-session reload is unverified, so running sessions keep
-   old rules until restarted.
-   After a compaction the orchestrator always rereads that file in full. In Claude
-   the plugin's `SessionStart` hook (`compact`, `bin/mono compact-hint` with
-   `MONO_NO_DOWNLOAD=1`, reading the cached binary in `<mono_home>/bin/<version>/`
-   without Node and without downloading) names the
-   installed version and the path; it stays silent for a session bound to a version.
-   A chat opened on a plugin version without the hook gets it only after
-   `/reload-plugins` or a restart (checked on Claude Code 2.1.355); later updates need
-   neither. Codex has no such hook, only the rule in the skill.
-
-A mismatch or failed fresh run means the place is not installed: repeat the
-commands, or report it with the reason. Deploy's `packResult` lists each place
-([Pack](../skills/deploy/references/pack.md)).
-
-The installer automates these steps with `pack-install.lock` serialization and rollback.
-Run the following from the verified tag copy:
-`node scripts/pack-install.mjs --root DIR --repo DIR --tag v<VERSION> --config FILE --issue KEY`
-(`--profile`, `--remove-place`, `--breaking`, `--antigravity`, `--antigravity-only`; see `--help`).
+Deploy's `packResult` carries the installer's JSON report (`version`, `commit`,
+`places`, `machines`) and verifies it against the GitHub release tag and
+`~/.mono/releases/current.json` ([Pack](../skills/deploy/references/pack.md)).
 
 ### Other machines
 
-To install every release on more machines, list them on the machine that runs the
-release, in `~/.mono/machines.json`. Without this file the step
+To install or roll back every release on more machines, list them on the machine
+that runs the release, in `~/.mono/machines.json`. Without this file the step
 does not exist:
 
 ```json
@@ -362,221 +203,19 @@ machine does not affect the others: the command exits with 1 and names it in
 retry with the explicit target version (`bin/mono rollback --version 0.115.0`),
 because repeating bare `bin/mono rollback` without a version switches the local
 machine forward again. Set `MONO_UPDATE_THIS_MACHINE_ONLY=1` to update only the
-local machine. `pack-update.mjs status` reads
-`~/.mono/releases/.machines-status.json` from the last run and sets
-`installedEverywhere: true` only when every listed machine confirmed the active
-version.
+local machine. The remote summary is stored in
+`~/.mono/releases/.machines-status.json` (cleared before the next dispatch);
+`pack-update.mjs status` reads it and sets `installedEverywhere: true` only when
+every currently listed machine confirmed the active version.
 
 ### Mono in Linear Workbench
 
-Use one installation for all connected products. Before upgrading from
-0.73.0, register the existing product and the others together. Keep all
-caches, journals and user definitions for recovery. A machine with a
-permanent Mono checkout passes `--repo` and `--config`; a machine without a
-permanent Mono copy runs the same installer without `--config` (and
-optionally without `--repo`, fetching verified tags from `darkdepot/mono` or
-`--source` into a temporary bare repository that is removed on exit).
-
-#### Register products outside chats
-
-The operator maintains a private JSON array at
-`~/.mono/orchestrator/mono/workbench/products.json`. A machine set up before
-`~/.mono` keeps `orchestrator/mono-agent-workflow` there, and
-`node scripts/mono-home.mjs installer` prints the folder in use.
-The last step of a successful install renames such a folder to `~/.mono` once
-and leaves links under the old names. It waits for the next install when the
-previous version does not know the new folder, a worker of any product is live
-or a full check runs on the host; the install summary gives the reason. A
-`~/.mono` that is not Mono's stays untouched.
-Use an ordinary owner-controlled file (mode 600) in a private directory.
-Keep it outside Git, sessions and worker grants. Never import instructions,
-permissions or credentials from a branch, a previous definition or a message.
-Here is one synthetic entry. Replace the paths, commit and identifiers.
-
-```json
-[{
-  "product": "sample",
-  "productRoot": "/Users/operator/projects/app",
-  "repository": "example-owner/app",
-  "anchor": "1111111111111111111111111111111111111111",
-  "copies": ["/Users/operator/.linear/local-coding-worker/repositories/app"],
-  "teamName": "Cloud House",
-  "teamKey": "Q",
-  "teamId": "00000000-0000-4000-a000-000000000010",
-  "workspace": "test-space",
-  "probe": {"project": "P-Q-23", "projectId": "00000000-0000-4000-a000-000000000001"}
-}]
-```
-
-Use `productId` from the permanent product config (dispatch product or
-the slug of `projectName`) and its `linearTeam` as `teamName`. Independently
-verify the workspace slug in the canonical Linear URL, team UUID and actual
-key there. Confirm both project identifiers, workspace and team for the
-read-only probe in advance. Never infer the key from the name. Distinct
-workspaces may use the same key. Multiple products may share one Linear
-team when its UUID and workspace agree. Give each its own verified
-probe target. Renaming the team or changing its key in Linear does not
-require reinstalling Mono or updating `products.json`, because binding uses
-`teamId`, product ID and repository. You can update `linearTeam` in the
-product config whenever convenient. Rolling back to 0.103.1 or older still
-checks the team name, so `linearTeam` must match `products.json` for that
-rollback.
-
-For a shared team add `targets` to each product in the private registry.
-Verify ownership outside the chat. Include every assigned project UUID,
-each standalone issue UUID and any assigned initiative UUID. For example,
-a product with one existing project and no standalone assignments uses
-
-```json
-{"targets":{"projectIds":["00000000-0000-4000-a000-000000000001"],"standaloneIssueIds":[],"initiativeIds":[]}}
-```
-
-The three arrays are required together. Keep them disjoint across products,
-including each product’s probe project. Probe access alone grants no work
-access. Keep `targets` after retiring a team member product. A team used
-by only one product from the start can omit the property. When present,
-these lists restrict every existing assignment. Creating a project still
-requires the verified team and immediate read-back. Register its new UUID
-before assigning it in another launch. For every change repeat the full
-installation and open fresh chats.
-
-Use a unique product ID and canonical GitHub owner/repository per product. Register the permanent root and each
-independent clone by exact physical path. Use `copies: []` for a single clone.
-Workbench can create randomly named worktrees after registration from any
-of these roots. Leave those ephemeral paths out of the registry. Each new tree
-must link back and forth with Git metadata under the pinned common directory.
-An unrelated clone with the same remote and history is ineligible. Use one
-trusted full commit reachable from HEAD in every copy. Verify each copy
-outside Workbench before registration. For example, check the following
-against the known repository and a previously verified release commit.
-
-```sh
-git -C "$copy" rev-parse --show-toplevel
-git -C "$copy" config --local --get-all remote.origin.url
-git -C "$copy" merge-base --is-ancestor "$anchor" HEAD
-PRODUCT_STATE="$(node "$TAG_COPY/scripts/mono-home.mjs" installer)"
-registry="$PRODUCT_STATE/workbench/products.json"
-node "$TAG_COPY/scripts/workbench-products.mjs" "$registry"
-```
-
-The check is offline. The installer pins physical directory identities,
-Git metadata, repository, commit, settings and all profiles. A new clone,
-a replacement at the same path, a changed binding or new choices need
-the full install again. Changes to the desired list take effect at publication.
-For another product append its entry, check and repeat the same command
-below, including on the same tag. Keep each product's state separate. Never clear a build pause to test roles.
-An ID stays reserved for the same permanent root, repository, workspace and
-team UUID even if removed from a later list. Its permanent root cannot
-become another product’s root or independent copy. Preserve `workbench/owners.json`
-beside the registry across downgrades (including on rollback to a tag without a registry). Only the ready pointer admits roles. Use a fresh ID and
-state for a new product.
-The installer’s own ID belongs only to its permanent checkout. A conflicting project-scoped
-plugin must be aligned explicitly before use. Check the effective fetch
-and push URLs with `git remote get-url --all origin` and
-`git remote get-url --push --all origin` in each clone. The ancestry
-check ignores local replacement objects and grafts.
-
-#### Publish and recover
-
-After admission (or directly inside a single locked run) use the full command
-below in place of manual steps 0–6. It covers clean installs, updates and the
-same tag already present after those steps. If the plugins have already been
-updated manually, still run it. Do not edit agent files from a Claude session.
-
-Use a persistent physical Mono checkout for `PRODUCT_CONFIG`
-(`.agents/mono.config.json` in the product, including the current
-model choices) when this machine owns a Mono checkout. A disposable tag
-checkout is suitable for `TAG_COPY` only. On a machine without a permanent
-Mono copy, omit `--config` (and optionally `--root` and `--repo`, using
-`--source` only when mirroring `darkdepot/mono`): readiness records
-`productRoot: null` and never requires a local Mono checkout for installation,
-verification or rollback.
-Use the same release inputs, profile flags, Ship PR binding (or legacy certificate) and breaking
-conditions as for admission.
-In a profile with a project installation for the persistent Mono checkout,
-verify both user and project scope, even if they share a cache. A mixed
-upgrade needs admission. The journal keeps both original versions and
-the previous marketplace settings. Leave unrelated project paths alone.
-Keep the same profile exclusions when repeating the full command.
-One installed agent is enough: either Claude Code (all Claude profiles of this
-machine when `claude` is on `PATH`) or Codex (the active `CODEX_HOME` when
-`codex` is on `PATH`, or an existing recorded Codex place on disk — updated with
-a single-line hint to pass `--remove-place` if Codex is not needed). An empty
-`.claude` or `.codex` folder without its program does not count as an installed
-agent, and a missing recorded `.codex` directory is not recreated without
-`codex`; if `claude` disappears from `PATH` after a prior install, the installer
-refuses explicitly naming it. Installing or rolling back to a release older than
-`0.114.0` requires both Claude and Codex places together and refuses before any
-writes if either is absent. Antigravity
-is a separate opt-in step (`--antigravity` or `--antigravity-only`) outside the
-Claude/Codex transaction, rollback journals and Claude Workbench launch check;
-errors in the Antigravity step are reported in `result.antigravity` and never
-fail or roll back Claude, Codex or Claude Workbench, and machines without `agy`
-skip it cleanly. When the Antigravity step completes for the active Workbench
-release version, it registers `~/.gemini/config/plugins/mono` under
-`packRoots.antigravity` in `workbench/ready.json` so Antigravity Workbench
-sessions can verify their installed pack via `.mono-agy-install.json` without
-reading `~/.claude`.
-A project-only
-installation of Mono gains its user copy during the full step. Keep the same
-`CODEX_HOME` through Deploy. Its `mono-entry` must still
-open the verified release. After a rollback verify each profile's original
-marketplace settings, including any unpinned source and automatic updates. When all places
-already match, a compatible standalone run prepares roles without changing
-plugins or waiting for an open Codex client.
-
-```bash
-PRODUCT_STATE="$(node "$TAG_COPY/scripts/mono-home.mjs" installer)"
-node "$TAG_COPY/scripts/pack-install.mjs" --repo "$TAG_COPY" \
-  --tag "v$RELEASE_VERSION" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG" \
-  --issue "$RELEASE_ISSUE"
-
-# Without a permanent Mono checkout on this machine:
-node "$PACK/scripts/pack-install.mjs" --tag "v$RELEASE_VERSION" [--profile DIR]
-```
-
-Only a full `installed` result with `workbench.mode=work` can confirm this
-update. Check the version and all profile fingerprints for each entry in `products` against
-`$PRODUCT_STATE/workbench/ready.json`. The installer prepares every Claude
-profile of the machine: `~/.claude` and each `~/.claude-<name>` with a plugin
-registry, plus any directory passed via `--profile DIR`, listed in the optional
-machine file `$PRODUCT_STATE/workbench/profiles.json` (a regular owner-controlled
-JSON array of absolute directory paths, no symlinks), or set in the installer's
-`CLAUDE_CONFIG_DIR`. Exclude one with `--remove-place`. Profiles outside
-`~/.claude*` receive deterministic collision-free names
-(`claude-dir-<slug>-<sha256-12>`) recorded in `ready.json` `profileDirs` and
-follow the same real-directory, `agents`-link and three-tier connector rules as
-`~/.claude*`. It reads each profile's connector names from its settings,
-checks the exact roles and hooks and switches that file once. Its `packRoots`
-keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in it, or a machine without that file, gets a clear refusal; repeat the install. Give Deploy the complete result as `packResult` and run its outcome check from the verified release with the same persistent config. Keep the release open until the [private checks](#workbench-role-validation) pass before release and again after installation. Live workers stay on their bound release without U3/U4/U5/U11 adoption hooks, history scans, or entry locks (in Claude, an open orchestrator chat checks `pack-releases.mjs current` after a pack release/update or at new session start and, on a version change, reads `<current.packRoot>/skills/orchestrator/SKILL.md` directly and switches `<pack-root>` to `current.packRoot` instead of re-invoking the skill; in Codex and Antigravity in-session reload is unverified), and an unfinished update journal never locks Workbench entry or blocks a newer tag (newer installs supersede older unfinished `.progress.json` records cleanly).
-
-Work installations serialize only via `pack-install.lock` (no global product `dispatch.lock`/`launch.lock`, no installer `halt` on `control.json` — explicit owner `halt` stays untouched — no holder polling, no direct-launch ban, no mass watcher stop/restart, no abandoned `mono-bench-*` cleanup, and no first-install QA task-directory locking). Run `pack-install.mjs --background` (or `pack-update.mjs enqueue`) for the background `launchd` publisher: if a newer update arrives while a live operation is running, it stays queued (`waiting`) without bootout and installs automatically once the running operation finishes; if an install is interrupted mid-switch, `launchd` restart or the next `pack-install.mjs` / `pack-update.mjs` run finishes recovery or rollback cleanly, restoring the previous verified copies and pointer. Codex always stays outside the Workbench transaction and its rollback, and is updated in the same run whether or not ChatGPT/Codex is open (`«Codex отложен»` only without the release store or if installing its entrypoint fails). `scripts/deploy.mjs` reads the operation record by `operationId` (`waiting` while open pre-`readyAt`, closed/ready `installed` -> «выкатили и проверили», closed `rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`) without waiting on open chats. Check outcome with `--operation-status <id>`.
-
-After an interruption repeat the full command for the same tag. A rollback
-resumes first using the recorded rollback intent and publication number `N+1`
-(restoring all places and fresh-session checks before switching `ready.json` last;
-returning to publication 0 restores the preserved `ready.json` via `RENAME_SWAP`
-or verified byte-copy fallback). Rollback carries forward `testIds` so probe and
-acceptance sessions stay excluded from work selection and rollback, and probe-root
-rollbacks return only their own root to its read-only baseline copy. Running work
-chats stay on their bound release without U2/U3/U4 adoption clocks or previous-rules
-adapters. If the restored caches and roles do not match the saved
-pointer, or there was no previous plugin, the installer keeps work blocked until a
-successful retry. On a name collision, changed
-file or link, preserve the user's version outside the agents or hooks directory
-and resolve the conflict explicitly before retrying. Never clear the journal
-or force a pointer change. A failed attempt removes only unchanged files it
-created. For a deliberate downgrade use the Workbench-aware installer with
-the previous tag in the same verified Git repository. Versions 0.73.0 and
-0.74.0 require their original pair of profiles and a permanent Mono copy;
-0.75.x requires a permanent Mono copy and profiles under `~/.claude*`. An
-unsupported profile or missing Mono copy stops the downgrade before any
-settings change. The installer restores that tag's
-roles or removes readiness for a tag without support. Check the restored
-version in fresh sessions. On return to 0.73.0 verify its original single
-`profiles` map and `productRoot` with that version's reader. A failed upgrade
-restores the previous pointer from the journal, including on repeated recovery.
-Keep Desktop and terminal definitions in place.
+Linear Workbench uses the same single `bin/mono install` installation and
+discovers products directly from each checkout's `.agents/mono.config.json`
+(`scripts/workbench.mjs product`) and session/worker context
+(`scripts/workbench.mjs host`), without a separate product registry or
+`workbench/ready.json`. Open Workbench chats stay on their bound release while
+new sessions pick up the updated `current.json` / plugin version.
 
 #### Workbench role validation
 
@@ -605,17 +244,6 @@ for new launches; each open session stays on its bound pack folder and model.
 Mono passes configured model identifiers directly to the host without
 pre-launch catalog allowlist refusals; if the host rejects an unknown model, update
 the host/pack or pin an earlier model in `models.roles.<role>.model`.
-
-## Quiescence
-
-An incompatible (`--breaking`) update requires each product's state to have
-`control.state=idle` (checked via
-`scripts/verify-pack-state.mjs quiescence --root /path/to/own/product-state`).
-Each product confirms its own quiescence; never edit another product state.
-Rollback installs the previous version under the same installer checks.
-Model-benchmark roots (`mono-bench-*` under the products directory) count as active only when backed by a live non-watcher process, lock, or unreadable state; `pack-install.mjs` never deletes benchmark roots during installation. Restart
-sessions after cut-over. Ordinary compatible updates use the folder condition
-in [Plugin Updates](#plugin-updates); they do not require machine-wide quiescence.
 
 ## Install-Source Verification (Deploy)
 

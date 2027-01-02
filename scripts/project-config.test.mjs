@@ -595,9 +595,14 @@ test('MONO-1338: engine "gpt" preserves unsupported engine/transport and hints c
   assert.equal(cfgCheck.status, 1);
   assert.match(cfgCheck.stderr, /stage-idea: unsupported engine\/transport.*engine: "codex"/);
 
-  const settingsCheck = spawnSync(process.execPath, ['scripts/settings-check.mjs', '--repo', root, '--host', 'claude-code'], { encoding: 'utf8' });
-  assert.equal(settingsCheck.status, 0, settingsCheck.stderr);
-  assert.match(settingsCheck.stdout, /stage-idea: unsupported engine\/transport.*engine: "codex"/);
+  if (nativeEnv.bin) {
+    const settingsCheck = spawnSync(nativeEnv.bin, ['settings', 'check', '--repo', root, '--host', 'claude-code'], {
+      encoding: 'utf8',
+      env: { ...process.env, MONO_PACK_ROOT: REPO_ROOT },
+    });
+    assert.equal(settingsCheck.status, 0, settingsCheck.stderr);
+    assert.match(settingsCheck.stdout, /stage-idea: unsupported engine\/transport.*engine: "codex"/);
+  }
 });
 
 test('project config validates the Greptile choice and its mode-specific fields', async () => {

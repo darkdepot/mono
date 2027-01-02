@@ -615,3 +615,64 @@ test('round-2 safety net: kill -9 mid-remote-dispatch clears stale .machines-sta
   assert.equal(afterKill.state, 'unknown');
   assert.match(afterKill.reason, /mono install 0\.116\.0/);
 });
+
+test('MONO-1539: removed failed machine no longer keeps status failed, and .pack-update-requests is pruned', async t => {
+  const f = makeTmp(t, 'mono-pack-1539-');
+  seedInstalledState(f.home, { version: '0.116.0', commit: COMMIT_A });
+  const machinesFile = path.join(f.home, '.mono', 'machines.json');
+  const msFile = path.join(f.home, '.mono', 'releases', '.machines-status.json');
+  atomicJson(machinesFile, [
+    { ssh: 'good-mac', args: [], path: '' },
+    { ssh: 'removed-mac', args: [], path: '' },
+  ]);
+  atomicJson(msFile, {
+    schema: 1,
+    version: '0.116.0',
+    commit: COMMIT_A,
+    action: 'install',
+    allOk: false,
+    machines: [
+      { name: 'good-mac', outcome: 'installed', version: '0.116.0', places: [], reason: '' },
+      { name: 'removed-mac', outcome: 'stopped', version: '', places: [], reason: 'unreachable' },
+    ],
+  });
+
+  // While removed-mac is listed, status is failed.
+  const before = await readUpdateStatusEverywhere(f.root, null, { home: f.home, env: { HOME: f.home } });
+  assert.equal(before.state, 'failed');
+  assert.equal(before.installedEverywhere, false);
+
+  // After removing removed-mac from machines.json, status reports active / installedEverywhere: true.
+  atomicJson(machinesFile, [{ ssh: 'good-mac', args: [], path: '' }]);
+  const afterRemove = await readUpdateStatusEverywhere(f.root, null, { home: f.home, env: { HOME: f.home } });
+  assert.equal(afterRemove.state, 'active');
+  assert.equal(afterRemove.installedEverywhere, true);
+  assert.equal(afterRemove.machines.length, 1);
+  assert.equal(afterRemove.machines[0].name, 'good-mac');
+
+  // Enqueuing 25 requests keeps at most 20 files in .pack-update-requests/.
+  const stubRun = () => ({
+    status: 0,
+    stdout: JSON.stringify({
+      outcome: 'installed',
+      version: '0.116.0',
+      commit: COMMIT_A,
+      places: [
+        { kind: 'claude', place: path.join(f.home, '.claude'), expected: '0.116.0', actual: '0.116.0', verified: true },
+        { kind: 'codex', place: path.join(f.home, '.codex'), expected: '0.116.0', actual: '0.116.0', verified: true },
+      ],
+      reason: '',
+      machines: [{ name: 'good-mac', outcome: 'installed', version: '0.116.0', places: [], reason: '' }],
+    }) + '\n',
+    stderr: '',
+  });
+  for (let i = 0; i < 25; i++) {
+    await enqueueUpdateEverywhere(
+      { root: f.root, tag: 'v0.116.0', commit: COMMIT_A, requestId: `req-${String(i).padStart(2, '0')}`, home: f.home, env: { HOME: f.home } },
+      { runInstaller: stubRun },
+    );
+  }
+  const reqDir = path.join(f.home, '.mono', 'releases', '.pack-update-requests');
+  const kept = fs.readdirSync(reqDir).filter(name => name.endsWith('.json'));
+  assert.ok(kept.length <= 20, `expected <= 20 request records, got ${kept.length}`);
+});

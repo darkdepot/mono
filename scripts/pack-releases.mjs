@@ -19,10 +19,124 @@ import {
   syncDir,
 } from './runtime.mjs';
 import { extractReleaseTree, readReleaseTree, verifyManifestFiles, verifyTree } from './pack-tree.mjs';
-import { HOST_ALIASES, canonicalProfile, findExistingBinding, normalizeHostName } from './host-entry-core.mjs';
 import { currentName, monoHome } from './mono-home.mjs';
 
-export { HOST_ALIASES, findExistingBinding, normalizeHostName };
+export const HOST_ALIASES = Object.freeze({
+  claude: 'claude-code',
+  'claude-code': 'claude-code',
+  agy: 'antigravity',
+  antigravity: 'antigravity',
+  codex: 'codex',
+});
+
+const LEGACY_SHORT_HOST = Object.freeze({
+  'claude-code': 'claude',
+  antigravity: 'agy',
+});
+
+export function normalizeHostName(host) {
+  if (typeof host !== 'string' || !host.trim() || /[\0\r\n]/u.test(host)) {
+    throw new Error('для привязки версии требуется поле host');
+  }
+  const clean = host.trim();
+  return HOST_ALIASES[clean.toLowerCase()] ?? clean;
+}
+
+function canonicalProfile(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return text;
+  return path.isAbsolute(text) ? resolvedLocation(path.resolve(text)) : text;
+}
+
+function hostLookupAliases(host) {
+  const canonicalHost = normalizeHostName(host);
+  const raw = String(host).trim();
+  const out = [canonicalHost];
+  const legacyShort = LEGACY_SHORT_HOST[canonicalHost];
+  if (legacyShort && !out.includes(legacyShort)) out.push(legacyShort);
+  if (raw && !out.includes(raw)) out.push(raw);
+  return out;
+}
+
+function profileLookupVariants(profile, rawProfile = null) {
+  const out = [];
+  const add = value => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  };
+  for (const input of [profile, rawProfile]) {
+    if (typeof input !== 'string' || !input.trim()) continue;
+    const trimmed = input.trim();
+    const canon = canonicalProfile(trimmed);
+    add(canon);
+    if (path.isAbsolute(trimmed)) {
+      const abs = path.resolve(trimmed);
+      add(abs);
+      try {
+        const parentReal = resolvedLocation(path.dirname(abs));
+        add(path.join(parentReal, path.basename(abs)));
+      } catch { /* ignore */ }
+    }
+    add(trimmed);
+    if (canon.startsWith('/private/')) {
+      const unprefixed = canon.slice('/private'.length);
+      if (unprefixed === '/tmp' || unprefixed.startsWith('/tmp/') || unprefixed === '/var' || unprefixed.startsWith('/var/')) {
+        try {
+          if (resolvedLocation(unprefixed) === canon) add(unprefixed);
+        } catch { /* ignore */ }
+      }
+    }
+  }
+  return out;
+}
+
+export function findExistingBinding(releasesRoot, { host, profile, rawProfile = null, product, sessionId }) {
+  const prod = typeof product === 'string' && product.trim() ? product.trim() : 'default';
+  const fields = { host, profile, product: prod, sessionId };
+  for (const [name, value] of Object.entries(fields)) {
+    if (typeof value !== 'string' || !value.trim() || /[\0\r\n]/u.test(value)) {
+      throw new Error(`для привязки версии требуется поле ${name}`);
+    }
+  }
+  const canonicalKey = {
+    host: normalizeHostName(host),
+    profile: canonicalProfile(profile),
+    product: prod,
+    sessionId: sessionId.trim(),
+  };
+  const bindingsDir = path.join(resolvedLocation(path.resolve(releasesRoot)), BINDINGS_DIR_NAME);
+  const candidates = [];
+  const seen = new Set();
+  const push = keyObj => {
+    const file = path.join(bindingsDir, `${digest(keyObj)}.json`);
+    if (!seen.has(file)) {
+      seen.add(file);
+      candidates.push({ key: keyObj, file, isCanonical: candidates.length === 0 });
+    }
+  };
+  push(canonicalKey);
+  const sid = sessionId.trim();
+  for (const h of hostLookupAliases(host)) {
+    for (const p of profileLookupVariants(profile, rawProfile)) {
+      push({ host: h, profile: p, product: prod, sessionId: sid });
+    }
+  }
+  for (const candidate of candidates) {
+    const record = readRegularJson(candidate.file);
+    if (record && path.isAbsolute(record.packRoot ?? '')) {
+      return {
+        file: candidate.file,
+        key: candidate.key,
+        canonicalFile: candidates[0].file,
+        canonicalKey: candidates[0].key,
+        isCanonical: candidate.isCanonical,
+        record,
+      };
+    }
+  }
+  return null;
+}
 
 export const RELEASE_STORE_SCHEMA = 1;
 export const RELEASE_MANIFEST_FILE = 'release-manifest.json';

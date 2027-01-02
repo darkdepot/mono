@@ -6,8 +6,7 @@ import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { deliveryConfig } from "./runtime.mjs";
-import { settingsCheck } from "./settings-check.mjs";
-import { installAntigravity, installPack } from "./pack-install.mjs";
+import { REPO_ROOT, resolveNativeBin } from "./mono-parity.mjs";
 import {
   RELEASE_VERIFICATION_CONTEXT,
   checkReleaseStatus,
@@ -151,8 +150,16 @@ test("MONO-881 settings: releaseVerification defaults to false and requires orch
   const cli = spawnSync(process.execPath, [path.resolve("scripts/project-config.mjs"), "--repo", f.repo, "--check"], { encoding: "utf8" });
   assert.equal(cli.status, 1);
   assert.match(cli.stderr, /releaseVerification requires orchestration\.dispatch\.verification/);
-  const checked = await settingsCheck({ repo: f.repo, root: f.root, home: f.tmp, env: f.env, roles: [], host: { modelProbes: { probe: async () => ({ ok: true }) }, delivery: () => ({ ok: true }) } });
-  assert.ok(checked.errors.some(line => /releaseVerification requires orchestration\.dispatch\.verification/.test(line)));
+  const nativeEnv = resolveNativeBin({ label: "pack-release" });
+  if (nativeEnv.bin) {
+    const res = spawnSync(nativeEnv.bin, ["settings", "check", "--repo", f.repo, "--json"], {
+      encoding: "utf8",
+      env: { ...f.env, MONO_PACK_ROOT: REPO_ROOT },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const checked = JSON.parse(res.stdout);
+    assert.ok(checked.errors.some(line => /releaseVerification requires orchestration\.dispatch\.verification/.test(line)));
+  }
 });
 
 test("MONO-881 U3: verify writes green/red records, preserves history, recovers interrupted runs, and refuses tampering", async t => {
@@ -411,87 +418,6 @@ test("MONO-1526: verify runs default runHostVerification directly from a clean c
     () => publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.1", commit: hungRel.sha, githubRepo: "example/mono", gh: stub.gh, env: f.env }),
     /проверка выпуска красная/
   );
-});
-
-test("MONO-881 pack-install admission enforces releaseVerification record + status outside testerMode and allows rollback", async t => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mono-pack-rel-install-"));
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const home = path.join(tmp, "home"), repo = path.join(tmp, "repo"), root = path.join(tmp, "products/mono"), bin = path.join(tmp, "bin");
-  for (const dir of [home, repo, root, bin]) fs.mkdirSync(dir, { recursive: true });
-  const env = { ...process.env, ...GIT_ENV, HOME: home, CLAUDE_CONFIG_DIR: "", CODEX_HOME: path.join(home, ".codex"), GH_REPO: "example/mono", PATH: `${bin}:${process.env.PATH}` };
-  const git = (...args) => execFileSync("git", args, { cwd: repo, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  git("init", "-q", "-b", "main");
-  fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
-  fs.mkdirSync(path.join(repo, "skills/ship"), { recursive: true });
-  fs.writeFileSync(path.join(repo, "skills/ship/SKILL.md"), "# Ship\n");
-  const cmd = { command: process.execPath, args: ["-e", "process.exit(0)"] };
-
-  // v1.0.0 without releaseVerification
-  atomicJson(path.join(repo, ".agents/mono-workflow.config.json"), {
-    schemaVersion: 1, projectName: "Demo", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
-    qa: { beforeMerge: false }, orchestration: { delivery: { releaseVerification: false } },
-  });
-  fs.writeFileSync(path.join(repo, "VERSION"), "1.0.0\n");
-  git("add", "."); git("commit", "-qm", "v1.0.0"); git("tag", "v1.0.0");
-
-  // v1.1.0 with releaseVerification: true and qa.beforeMerge: false (testerMode off)
-  atomicJson(path.join(repo, ".agents/mono-workflow.config.json"), {
-    schemaVersion: 1, projectName: "Demo", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
-    qa: { beforeMerge: false },
-    orchestration: { dispatch: { verification: cmd }, delivery: { releaseVerification: true } },
-  });
-  fs.writeFileSync(path.join(repo, "VERSION"), "1.1.0\n");
-  git("add", "."); git("commit", "-qm", "v1.1.0"); git("tag", "v1.1.0");
-  const sha11 = git("rev-parse", "v1.1.0^{commit}"), tree11 = git("rev-parse", "v1.1.0^{tree}");
-
-  atomicJson(path.join(root, "control.json"), { state: "idle" });
-  atomicJson(path.join(root, "workers.json"), {});
-  const config = path.join(repo, ".agents/mono-workflow.config.json");
-  // Minimal fake claude/codex so pack-install --check-admission runs without touching real profiles.
-  for (const tool of ["claude", "codex"]) {
-    const script = path.join(bin, tool);
-    fs.writeFileSync(script, tool === "codex"
-      ? `#!${process.execPath}\nif (process.argv.includes('list')) console.log(JSON.stringify({ installed: [] }));\n`
-      : `#!${process.execPath}\nconsole.log('ok');\n`);
-    fs.chmodSync(script, 0o755);
-  }
-  const baseOpts = { root, repo, tag: "v1.1.0", config, home, env, profiles: [], removePlaces: [], checkAdmission: true };
-  const host = { processes: () => [], cwdOf: () => tmp };
-
-  // 1. No record -> stopped.
-  const ghNoStatus = fakeGh();
-  const rNoRecord = await installPack(baseOpts, { ...host, gh: ghNoStatus.gh });
-  assert.equal(rNoRecord.outcome, "stopped");
-  assert.match(rNoRecord.reason, /нет записи проверки выпуска/);
-
-  // 2. Green record, but NO GitHub status -> stopped.
-  atomicJson(releaseVerificationFile(root, tree11), {
-    tree: tree11, commit: sha11, command: cmd.command, args: cmd.args, result: "green", failed: [],
-    startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), history: [],
-  });
-  const rNoStatus = await installPack(baseOpts, { ...host, gh: ghNoStatus.gh });
-  assert.equal(rNoStatus.outcome, "stopped");
-  assert.match(rNoStatus.reason, /отсутствует зелёный статус mono\/release-verification/);
-
-  // 3. Green record + green GitHub status -> admitted even with qa.beforeMerge: false!
-  const ghGreen = fakeGh({
-    statuses: new Map([[sha11, [{ id: 1, context: RELEASE_VERIFICATION_CONTEXT, state: "success", updated_at: new Date().toISOString() }]]]),
-  });
-  const rOk = await installPack(baseOpts, { ...host, gh: ghGreen.gh });
-  assert.equal(rOk.outcome, "admitted", rOk.reason);
-
-  // 4. Antigravity-only path refuses when record is missing (stub agy binary).
-  const agyBin = path.join(bin, "agy");
-  fs.writeFileSync(agyBin, `#!${process.execPath}\nif (process.argv.includes('list')) console.log(JSON.stringify([]));\n`);
-  fs.chmodSync(agyBin, 0o755);
-  fs.rmSync(releaseVerificationFile(root, tree11));
-  const rAgy = await installAntigravity({ root, repo, tag: "v1.1.0", home, env, removePlaces: [] }, { ...host, gh: ghGreen.gh });
-  assert.equal(rAgy.outcome, "stopped");
-  assert.match(rAgy.reason, /нет записи проверки выпуска/);
-
-  // 5. v1.0.0 (key off, no previous release) -> admitted without record or status!
-  const rOff = await installPack({ ...baseOpts, tag: "v1.0.0" }, { ...host, gh: ghNoStatus.gh });
-  assert.equal(rOff.outcome, "admitted", rOff.reason);
 });
 
 test("MONO-881 helpers: compareSemver and parseFailedChecks", () => {
@@ -1095,7 +1021,7 @@ test("MONO-1485 P3: release macOS test suite covers every test skipped outside m
     assert.deepEqual(missing(file, source), [], `${file}: add these macOS tests to RELEASE_MAC_RUNS in scripts/host-verification.mjs`);
     if (macOnlyTitles(source).length) found.push(name);
   }
-  for (const name of ["orphan-guard.test.mjs", "os-tools.test.mjs", "pack-machines.test.mjs"]) {
+  for (const name of ["orphan-guard.test.mjs", "os-tools.test.mjs"]) {
     assert.ok(found.includes(name), `${name}: its macOS tests are no longer detected`);
   }
 

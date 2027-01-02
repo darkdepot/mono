@@ -1,0 +1,367 @@
+namespace mono_settings
+
+priv fn test_defaults_json() -> str {
+    "{\"schemaVersion\":1,\"fullSet\":true,\"greptileModes\":[\"none\",\"own\",\"on-demand\"],\"design\":{\"askOnce\":true},\"linearEstimates\":{\"scale\":\"tshirt\"},\"models\":{\"families\":{\"gpt\":\"codex\",\"claude\":\"claude\",\"antigravity\":\"antigravity\"},\"aliases\":{\"gpt-latest\":\"gpt\",\"claude-latest\":\"claude\",\"gemini-latest\":\"antigravity\"},\"roles\":{\"orchestrator\":{\"defaultFamily\":\"claude\",\"claude\":{\"model\":\"session-selected\",\"effort\":null}},\"second-voice\":{\"defaultFamily\":\"gpt\",\"hostFamily\":\"other\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"second-voice-alt\":{\"defaultFamily\":\"claude\",\"legacyFor\":\"second-voice\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"}},\"worker-default\":{\"defaultFamily\":\"gpt\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"worker-complex\":{\"defaultFamily\":\"gpt\",\"claude\":{\"model\":\"opus\",\"effort\":\"xhigh\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"xhigh\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"xhigh\"}},\"worker-claude\":{\"defaultFamily\":\"claude\",\"legacyFor\":\"worker-default\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"}},\"idea-helper\":{\"defaultFamily\":\"claude\",\"hostFamily\":\"same\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"scout\":{\"defaultFamily\":\"claude\",\"hostFamily\":\"same\",\"claude\":{\"model\":\"sonnet\",\"effort\":\"medium\"},\"web\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"qa\":{\"defaultFamily\":\"claude\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"code-review\":{\"defaultFamily\":\"claude\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"code-review-checker\":{\"defaultFamily\":\"gpt\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}},\"autoreview\":{\"defaultFamily\":\"claude\",\"extraEngines\":[\"codex\"],\"claude\":{\"model\":\"opus\",\"effortByRisk\":{\"tiny\":\"low\",\"standard\":\"medium\",\"deep\":\"high\",\"risky\":\"high\",\"riskyCritical\":\"xhigh\"}}},\"stage-idea\":{\"defaultFamily\":\"claude\",\"claude\":{\"model\":\"opus\",\"effort\":\"high\"},\"gpt\":{\"model\":\"gpt-latest\",\"effort\":\"high\"},\"antigravity\":{\"model\":\"gemini-latest\",\"effort\":\"high\"}}},\"hostFamilies\":{\"claude-code\":\"claude\",\"codex\":\"gpt\",\"antigravity\":\"antigravity\"}},\"delivery\":{\"hostVerification\":false,\"releaseVerification\":false,\"ciVerification\":null},\"qa\":{\"beforeMerge\":true,\"seats\":1},\"reviewBots\":{\"ship\":[],\"recognized\":[\"Greptile Review\"]},\"deprecatedFields\":{\"warn\":[\"workflows.implementation\",\"deployApproval\"],\"silent\":[\"models.pairingAccepted\"],\"humanText\":[\"workflows.deploy\"]}}"
+}
+
+priv fn setup_pack_and_repo(root: str, main_json: str) -> (str, str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let pack = "$root/pack"
+    let repo = "$root/repo"
+    std.sys.Fs.make_dir_all("$pack/scripts") catch { e => fail mono_kit.io_err(e) }
+    std.sys.Fs.make_dir_all("$repo/.agents") catch { e => fail mono_kit.io_err(e) }
+    std.sys.write_text("$pack/VERSION", "0.99.0\n") catch { e => fail mono_kit.io_err(e) }
+    std.sys.write_text("$pack/scripts/settings-defaults.json", test_defaults_json()) catch { e => fail mono_kit.io_err(e) }
+    std.sys.write_text("$repo/.agents/mono.config.json", main_json) catch { e => fail mono_kit.io_err(e) }
+    (move pack, move repo)
+}
+
+test "parse_available, one_agent_notice, and model_mismatch match JS rules" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let one = parse_available(.Some("claude"))?
+        assert one == .Some(Available { engines: ["claude"], unknown: [] })
+        assert one_agent_notice(one) == .Some("Работаем с одним агентом (Claude Code): все роли и проверка кода идут в Claude Code отдельной сессией с пометкой «одна семья».")
+
+        let codex_only = parse_available(.Some("gpt, mystery"))?
+        assert codex_only == .Some(Available { engines: ["codex"], unknown: ["mystery"] })
+        assert unknown_available_warning(codex_only) == .Some("неизвестные программы в --available пропущены: mystery")
+        assert (one_agent_notice(codex_only) ?? "").contains("веб-разведка в исследовании недоступна без Claude")
+
+        let two = parse_available(.Some("claude, agy"))?
+        assert two == .Some(Available { engines: ["claude", "antigravity"], unknown: [] })
+        assert one_agent_notice(two).is_none()
+
+        assert (try parse_available(.Some("bogus"))).is_err()
+        assert parse_available(.Some("none"))? == .Some(Available { engines: [], unknown: [] })
+
+        assert model_mismatch("qa", "claude", "gpt-latest") == .Some("qa (gpt-latest): модель другой семьи, выбран Claude")
+        assert model_mismatch("code-review", "antigravity", "claude-opus-5").is_none()
+        assert model_mismatch("code-review", "antigravity", "opus") == .Some("code-review (opus): модель другой семьи, выбран Antigravity")
+    }
+}
+
+test "settings_choose routes old vs new shape, preserves key order and permissions, enforces --if-unset and refusals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ops-choose-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let (pack, repo) = setup_pack_and_repo(root, "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"customExtra\":{\"10\":\"ten\",\"2\":\"two\",\"alpha\":1}}\n")?
+        let main = "$repo/.agents/mono.config.json"
+        {
+            let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(main), std.sys.OpenHow.ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 384u32)?
+        }
+
+        // New-shape writes into main, preserves permissions (0600), unknown fields, and JS integer key order
+        let res = settings_choose(repo, [("design.tool", jstr("figma"))], true, pack)?
+        assert res.file == main
+        assert !mono_kit.exists_follow("$repo/.agents/mono.choices.json")
+        assert (std.sys.Fs.stat(main)?.mode & 511u16) == 384u16
+        let saved_text = mono_kit.read_text(main)?
+        assert saved_text.contains("\"customExtra\"")
+        let pos2 = saved_text.find("\"2\"")?
+        let pos10 = saved_text.find("\"10\"")?
+        assert pos2 < pos10
+
+        // --if-unset refuses with code 3 and keeps file unchanged
+        match (try settings_choose(repo, [("design.tool", jstr("paper"))], true, pack)) {
+            .Ok(_) => assert false,
+            .Err(e) => { assert e.code == 3u8; assert e.message.contains("already set: design.tool=\"figma\"") },
+        }
+
+        // Legacy role rejected with code 3
+        match (try settings_choose(repo, [("models.roles.worker-claude.model", jstr("opus"))], false, pack)) {
+            .Ok(_) => assert false,
+            .Err(e) => { assert e.code == 3u8; assert e.message.contains("worker-claude is a legacy role; use worker-default") },
+        }
+
+        // Same-family warning returned without failing
+        let warn_res = settings_choose(repo, [("models.roles.code-review-checker.engine", jstr("claude")), ("models.roles.code-review-checker.model", jstr("sonnet"))], false, pack)?
+        assert warn_res.warnings.len() >= 1u64
+        assert warn_res.warnings[0u64].contains("одна семья")
+
+        // Design parts go to choices file even on new shape
+        let part_res = settings_choose(repo, [("design.parts.web.main", jstr("https://example.test/main"))], true, pack)?
+        assert part_res.file == "$repo/.agents/mono.choices.json"
+    }
+}
+
+test "settings_check reports single-agent notice, model warnings, and errors without stopping" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ops-check-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let (pack, repo) = setup_pack_and_repo(root, "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"orchestration\":{\"ship\":{\"greptile\":{\"mode\":\"none\"}}}}\n")?
+
+        let one = settings_check(repo, pack, .Some("claude-code"), .None, .Some("claude"))?
+        assert one.errors.is_empty()
+        assert one.warnings.is_empty()
+        assert (one.one_agent_notice ?? "").contains("Работаем с одним агентом (Claude Code)")
+
+        // Two agents with explicit same-family review pair produces warning and no notice
+        std.sys.write_text("$repo/.agents/mono.config.json", "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"orchestration\":{\"ship\":{\"greptile\":{\"mode\":\"none\"}}},\"models\":{\"roles\":{\"code-review\":{\"engine\":\"codex\",\"model\":\"gpt-latest\",\"effort\":\"high\"},\"code-review-checker\":{\"engine\":\"codex\",\"model\":\"gpt-latest\",\"effort\":\"high\"}}}}\n")?
+        let two = settings_check(repo, pack, .Some("claude-code"), .None, .Some("claude,codex"))?
+        assert two.errors.is_empty()
+        assert two.one_agent_notice.is_none()
+        assert two.warnings.len() == 1u64
+        assert two.warnings[0u64].contains("одна семья")
+
+        // Explicit missing agent reports actionable error
+        std.sys.write_text("$repo/.agents/mono.config.json", "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"orchestration\":{\"ship\":{\"greptile\":{\"mode\":\"none\"}}},\"models\":{\"roles\":{\"worker-default\":{\"engine\":\"codex\",\"effort\":\"high\"}}}}\n")?
+        let miss = settings_check(repo, pack, .Some("claude-code"), .None, .Some("claude"))?
+        assert miss.errors.len() == 1u64
+        assert miss.errors[0u64].contains("worker-default: выбран Codex, но он не подключён")
+    }
+}
+
+test "settings_greptile writes none and own, refuses duplicate, and validates fields" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ops-greptile-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let (pack, repo) = setup_pack_and_repo(root, "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"}}\n")?
+
+        // Invalid own without audience fails with code 1
+        match (try settings_greptile(repo, "own", .None, .None, pack)) {
+            .Ok(_) => assert false,
+            .Err(e) => { assert e.code == 1u8; assert e.message.contains("audience") },
+        }
+
+        // Valid own writes into main file and rejects second write with code 3
+        let ok = settings_greptile(repo, "own", .Some("internal"), .Some("on"), pack)?
+        assert ok.file == "$repo/.agents/mono.config.json"
+        assert ok.greptile_file.is_none()
+        let saved = read_json_file(ok.file)?
+        assert path_str(saved, "orchestration.ship.greptile.mode") == .Some("own")
+        assert path_str(saved, "orchestration.ship.greptile.audience") == .Some("internal")
+        assert path_str(saved, "orchestration.ship.greptile.securityReview") == .Some("on")
+
+        match (try settings_greptile(repo, "none", .None, .None, pack)) {
+            .Ok(_) => assert false,
+            .Err(e) => { assert e.code == 3u8; assert e.message.contains("уже записан") },
+        }
+
+        // Rollback restores original bytes if unchanged, deletes newly created file, and leaves later concurrent edits intact
+        let gfile = "$repo/.greptile/config.json"
+        let orig_bytes = std.bytes.of_str("{\"keep\":1,\"autoReview\":{\"opened\":true}}\n")
+        let wrote_bytes = std.bytes.of_str("{\n  \"keep\": 1,\n  \"autoReview\": []\n}\n")
+        write_atomic_bytes_preserve_mode(gfile, wrote_bytes)?
+        rollback_greptile_file(gfile, .Some(orig_bytes.clone()), wrote_bytes)
+        assert read_bytes_opt(gfile)? == .Some(orig_bytes.clone())
+
+        // Newly created file (orig_bytes == .None) is removed if still holding wrote_bytes
+        write_atomic_bytes_preserve_mode(gfile, wrote_bytes)?
+        rollback_greptile_file(gfile, .None, wrote_bytes)
+        assert !mono_kit.exists_follow(gfile)
+
+        // Concurrent later edit is NEVER overwritten by rollback
+        let later_bytes = std.bytes.of_str("{\"concurrentEditor\":true}\n")
+        write_atomic_bytes_preserve_mode(gfile, later_bytes)?
+        rollback_greptile_file(gfile, .Some(orig_bytes), wrote_bytes)
+        assert read_bytes_opt(gfile)? == .Some(later_bytes)
+    }
+}
+
+priv fn make_fake_gh_script(dir: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let bin = "$dir/fake-gh"
+    std.sys.Fs.make_dir_all(bin) catch { e => fail mono_kit.io_err(e) }
+    let gh = "$bin/gh"
+    let script = "#!/bin/sh\nif [ \"$1\" = \"repo\" ]; then\n  printf '{\"nameWithOwner\":\"darkdepot/mono\",\"defaultBranchRef\":{\"name\":\"main\"}}\\n'\n  exit 0\nfi\ncase \"$4\" in\n  */protection)\n    printf '{\"message\":\"Branch not protected\",\"status\":\"404\"}\\n'\n    printf 'gh: Branch not protected (HTTP 404)\\n' >&2\n    exit 1\n    ;;\n  */rules/branches/*)\n    printf '[[]]\\n'\n    exit 0\n    ;;\nesac\nexit 1\n"
+    std.sys.write_text(gh, script) catch { e => fail mono_kit.io_err(e) }
+    {
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(gh), std.sys.OpenHow.ReadWrite) catch { e => fail mono_kit.io_err(e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 493u32) catch { e => fail mono_kit.io_err(e) }
+    }
+    bin
+}
+
+test "review r1: prepare-then-verify-then-rename never clobbers concurrent edits on choose, greptile on-demand, or rollback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ops-cas-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let base_json = "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"}}\n"
+        let (pack, repo) = setup_pack_and_repo(root, base_json)?
+        let main = "$repo/.agents/mono.config.json"
+
+        // 1. choose: external write between prepare_atomic_bytes and rename triggers retry and preserves both edits
+        let injected = false
+        let choose_res = settings_choose_with_hook(repo, [("design.tool", jstr("figma"))], false, pack, || {
+            if !injected {
+                injected = true
+                let cur = read_json_file(main)?
+                let upd = mono_kit.json_set_field(cur, "concurrentEdit", jbool(true))?
+                write_atomic_json_preserve_mode(main, upd)?
+            }
+        })?
+        assert injected
+        assert choose_res.file == main
+        let after_choose = read_json_file(main)?
+        assert path_bool(after_choose, "concurrentEdit") == .Some(true)
+        assert path_str(after_choose, "design.tool") == .Some("figma")
+
+        // 1b. choose: error in before_commit() aborts staged temp file and leaves no stray files in .agents
+        let hook_err = try settings_choose_with_hook(repo, [("design.tool", jstr("paper"))], false, pack, || {
+            fail mono_kit.err("hook boom")
+        })
+        assert hook_err.is_err()
+        assert path_str(read_json_file(main)?, "design.tool") == .Some("figma")
+        assert std.sys.Fs.list("$repo/.agents")?.len() == 1u64
+
+        // 2. rollback_greptile_file: concurrent edit between preparing rollback temp file and rename is NOT clobbered
+        let gfile = "$repo/.greptile/config.json"
+        let orig_g = std.bytes.of_str("{\"keep\":1,\"autoReview\":{\"opened\":true}}\n")
+        let wrote_g = std.bytes.of_str("{\n  \"keep\": 1,\n  \"autoReview\": []\n}\n")
+        let late_g = std.bytes.of_str("{\"lateWinner\":true}\n")
+        write_atomic_bytes_preserve_mode(gfile, wrote_g)?
+        rollback_greptile_file_with_hook(gfile, .Some(orig_g.clone()), wrote_g, || {
+            let _ = (try write_atomic_bytes_preserve_mode(gfile, late_g)).is_ok()
+        })
+        assert read_bytes_opt(gfile)? == .Some(late_g)
+
+        // 3. greptile on-demand with existing choices file: first write succeeds, then main file changes before second rename -> target-last check catches it, rolls back .greptile/config.json, preserves concurrent main edit, leaves no stray temp/lock files
+        let gh_bin = make_fake_gh_script(root)?
+        let orig_path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "$gh_bin:$orig_path")
+            let choices_path = "$repo/.agents/mono.choices.json"
+            std.sys.write_text(choices_path, "{\"design\":{\"tool\":\"wonder\"}}\n")?
+            std.sys.write_text(main, base_json)?
+            write_atomic_bytes_preserve_mode(gfile, orig_g)?
+            let saw_first_write = false
+            match (try settings_greptile_with_hook(repo, "on-demand", .Some("internal"), .Some("on"), pack, || {}, || {
+                if (try read_bytes_opt(gfile)) is .Ok(.Some(b)) {
+                    if std.text.from_utf8_lossy(b).contains("\"autoReview\": []") { saw_first_write = true }
+                }
+                let _ = (try std.sys.write_text(main, "{\"schemaVersion\":1,\"projectName\":\"B\",\"linearTeam\":\"Fixture\",\"concurrentMain\":true}\n")).is_ok()
+            })) {
+                .Ok(_) => assert false,
+                .Err(e) => { assert e.code == 3u8; assert e.message.contains("изменился во время записи") },
+            }
+            assert saw_first_write
+            assert read_bytes_opt(gfile)? == .Some(orig_g.clone())
+            assert path_str(read_json_file(main)?, "projectName") == .Some("B")
+            assert path_bool(read_json_file(main)?, "concurrentMain") == .Some(true)
+            assert std.sys.Fs.list("$repo/.agents")?.len() == 2u64
+            mono_kit.remove_file_if_exists(choices_path)?
+
+            // 4. greptile on-demand: real second-write I/O failure (main file replaced by dir or unwritable) rolls back newly created .greptile/config.json
+            std.sys.write_text(main, base_json)?
+            mono_kit.remove_file_if_exists(gfile)?
+            let saw_created = false
+            let agents_dir = "$repo/.agents"
+            defer {
+                if (try std.sys.Fs.open_os(std.path.OsPath.from_str(agents_dir), std.sys.OpenHow.Read)) is .Ok(fd) {
+                    let _ = (try std.sys.set_file_mode(fd, 493u32)).is_ok()
+                    std.sys.Fs.close_quiet(move fd)
+                }
+            }
+            let r_io = try settings_greptile_with_hook(repo, "on-demand", .Some("internal"), .Some("on"), pack, || {}, || {
+                if mono_kit.exists_follow(gfile) { saw_created = true }
+                // Make .agents read-only so staged_main.commit() fails with EACCES after 1st write succeeded
+                if (try std.sys.Fs.open_os(std.path.OsPath.from_str(agents_dir), std.sys.OpenHow.Read)) is .Ok(fd) {
+                    let _ = (try std.sys.set_file_mode(fd, 365u32)).is_ok()
+                    std.sys.Fs.close_quiet(move fd)
+                }
+            })
+            if (try std.sys.Fs.open_os(std.path.OsPath.from_str(agents_dir), std.sys.OpenHow.Read)) is .Ok(fd) {
+                let _ = (try std.sys.set_file_mode(fd, 493u32)).is_ok()
+                std.sys.Fs.close_quiet(move fd)
+            }
+            assert saw_created
+            assert r_io.is_err()
+            assert !mono_kit.exists_follow(gfile)
+            assert std.text.from_utf8_lossy(read_bytes_opt(main)? ?? []) == base_json
+        }
+    }
+}
+
+test "review r1: lossless refusal for 1e999, lone surrogates, corrupted deprecatedFields, and quoted missing-config hint" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ops-lossless-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let (pack, repo) = setup_pack_and_repo(root, "{}\n")?
+        let main = "$repo/.agents/mono.config.json"
+
+        // Out-of-range numbers (overflow + underflow), >2^53 integers (with or without exponent), and lone surrogates (value & key) are refused with code 1 naming the file, leaving file untouched
+        for (raw, if_unset, field, val) in [
+            ("{\"design\":1e999}\n", false, "design.tool", jstr("figma")),
+            ("{\"custom\":1e-999}\n", false, "design.tool", jstr("figma")),
+            ("{\"a\":1e999}\n", true, "a", jstr("1")),
+            ("{\"big\":9007199254740993}\n", false, "design.tool", jstr("figma")),
+            ("{\"big\":1234567890123456789012e0}\n", false, "design.tool", jstr("figma")),
+            ("{\"note\":\"\\ud800\"}\n", false, "design.tool", jstr("figma")),
+            ("{\"\\ud800\":\"badkey\"}\n", false, "design.tool", jstr("figma")),
+            ("{\"note\":\"\\udc00\"}\n", false, "design.tool", jstr("figma")),
+        ] {
+            std.sys.write_text(main, raw)?
+            match (try settings_choose(repo, [(field.clone(), val.clone())], if_unset, pack)) {
+                .Ok(_) => assert false,
+                .Err(e) => { assert e.code == 1u8; assert e.message.contains("mono.config.json") },
+            }
+            assert mono_kit.read_text(main)? == raw
+        }
+
+        // orchestration:1e999 refused in settings_greptile with code 1 and file untouched
+        let orch_raw = "{\"orchestration\":1e999}\n"
+        std.sys.write_text(main, orch_raw)?
+        match (try settings_greptile(repo, "none", .None, .None, pack)) {
+            .Ok(_) => assert false,
+            .Err(e) => { assert e.code == 1u8; assert e.message.contains("mono.config.json") },
+        }
+        assert mono_kit.read_text(main)? == orch_raw
+
+        // Ordinary numbers (1.0, 1e3, 0e5, 0.1, 1.5e-7), valid surrogate pair, and escaped literal backslash-u are accepted
+        std.sys.write_text(main, "{\"a\":1.0,\"b\":1e3,\"c\":0e5,\"d\":0.1,\"e\":1.5e-7,\"note\":\"\\ud83d\\ude00\",\"lit\":\"\\\\ud800\"}\n")?
+        let ok_sur = settings_choose(repo, [("design.tool", jstr("figma"))], true, pack)?
+        assert ok_sur.file == main
+
+        // Corrupted deprecatedFields.warn in pack defaults refuses instead of treating old file as new shape
+        let old_raw = "{\"schemaVersion\":1,\"deployApproval\":\"always\"}\n"
+        std.sys.write_text(main, old_raw)?
+        for bad_warn in ["{}", "null", "12", "[\"deployApproval\",null]"] {
+            let bad_pack = "$root/bad-pack"
+            std.sys.Fs.make_dir_all("$bad_pack/scripts")?
+            let bad_defs = test_defaults_json().replace("\"warn\":[\"workflows.implementation\",\"deployApproval\"]", "\"warn\":$bad_warn")
+            std.sys.write_text("$bad_pack/scripts/settings-defaults.json", bad_defs)?
+            match (try settings_choose(repo, [("design.tool", jstr("figma"))], false, bad_pack)) {
+                .Ok(_) => assert false,
+                .Err(e) => { assert e.code == 1u8; assert e.message.contains("deprecatedFields") },
+            }
+            assert mono_kit.read_text(main)? == old_raw
+        }
+
+        // Missing config hint names <pack-root>/bin/mono project-config --repo DIR --write and quotes paths with spaces
+        let spaced = "$root/my product"
+        std.sys.Fs.make_dir_all(spaced)?
+        match (try settings_choose(spaced, [("design.tool", jstr("figma"))], false, pack)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.code == 1u8
+                assert e.message.contains("$pack/bin/mono project-config --repo '")
+                assert e.message.contains("my product' --write")
+            },
+        }
+    }
+}
+
+test "MONO-1228: pick_chat_host resolves antigravity, codex, and claude with inherited CLAUDECODE and worker boundary" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("CLAUDECODE", "1")
+        std.sys.Env.Test.set("ANTIGRAVITY_AGENT", "1")
+        std.sys.Env.Test.set("ANTIGRAVITY_CONVERSATION_ID", "conv-1")
+        assert pick_chat_host(["agy", "/bin/zsh"], false) == "antigravity"
+        assert pick_chat_host(["claude", "/bin/zsh"], false) == "claude-code"
+        // Stop ancestor walk at Linear Coding Worker
+        assert pick_chat_host(["agy", "Linear Coding Worker", "claude"], false) == "antigravity"
+
+        std.sys.Env.Test.unset("ANTIGRAVITY_AGENT")
+        std.sys.Env.Test.unset("ANTIGRAVITY_CONVERSATION_ID")
+        std.sys.Env.Test.set("CODEX_THREAD_ID", "thread-1")
+        assert pick_chat_host(["codex", "/bin/zsh"], false) == "codex"
+        // Truncated chain hides codex under CLAUDECODE=1 -> falls back to claude-code
+        assert pick_chat_host(["/bin/zsh"], true) == "claude-code"
+    }
+}

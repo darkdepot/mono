@@ -1,4 +1,4 @@
-// Minimal product-catalogs compatibility shim retained for live pack-install / Workbench test callers until MONO-1520/MONO-1527 land.
+// Minimal product-catalogs compatibility shim retained for live test/settings callers until settings-check.mjs is removed.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,7 +42,7 @@ export function productCatalogsFile(home = os.homedir(), env = process.env) {
 export function readProductCatalogs(_grants = [], { home = os.homedir(), env = process.env, platform = process.platform } = {}) {
   const file = productCatalogsFile(home, env);
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (!stat) throw new Error(`product catalog file missing: ${file}; run pack-install.mjs to create it`);
+  if (!stat) throw new Error(`product catalog file missing: ${file}`);
   const realFile = realNoSymlinkPath(file, 'product catalogs');
   const realStat = fs.lstatSync(realFile);
   if (!realStat.isFile()) throw new Error('product catalogs requires a real directory or single-link regular file');

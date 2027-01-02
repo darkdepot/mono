@@ -299,21 +299,35 @@ function evaluateMachinesStatus(monoHomeDir, env, current) {
     };
   }
   const expectedOutcome = saved.action === 'rollback' ? 'rolled-back' : 'installed';
-  const failed = saved.machines.filter(m => !isMachineOk(m, current.version, expectedOutcome));
-  if (saved.allOk === false || failed.length > 0) {
-    const detail = failed.length > 0
-      ? failed.map(m => `${m.name || '?'}: ${m.reason || m.outcome || 'ошибка'}`).join('; ')
-      : 'установка на удалённые компьютеры завершилась с ошибкой';
-    return { status: 'failed', machines: saved.machines, reason: `не все компьютеры обновлены: ${detail}` };
+  const relevant = cfg.specs.map(s => byName.get(s.ssh));
+  const failed = relevant.filter(m => !isMachineOk(m, current.version, expectedOutcome));
+  if (failed.length > 0) {
+    const detail = failed.map(m => `${m.name || '?'}: ${m.reason || m.outcome || 'ошибка'}`).join('; ');
+    return { status: 'failed', machines: relevant, reason: `не все компьютеры обновлены: ${detail}` };
   }
-  return { status: 'ok', machines: saved.machines, reason: '' };
+  return { status: 'ok', machines: relevant, reason: '' };
 }
+
+const MAX_REQUEST_RECORDS = 20;
 
 function saveRequestRecord(monoHomeDir, requestId, payload) {
   if (!requestId) return;
   try {
-    const file = path.join(monoHomeDir, 'releases', REQUESTS_DIR, `${safeRequestFileName(requestId)}.json`);
+    const dir = path.join(monoHomeDir, 'releases', REQUESTS_DIR);
+    const file = path.join(dir, `${safeRequestFileName(requestId)}.json`);
     writeAtomicJsonPrivate(file, { schema: 1, savedAt: new Date().toISOString(), ...payload });
+    const entries = fs.readdirSync(dir)
+      .filter(name => name.endsWith('.json'))
+      .map(name => {
+        const full = path.join(dir, name);
+        const st = statSafe(full);
+        return st?.isFile() ? { full, mtimeMs: st.mtimeMs } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const stale of entries.slice(MAX_REQUEST_RECORDS)) {
+      try { fs.unlinkSync(stale.full); } catch { /* best effort */ }
+    }
   } catch { /* best effort */ }
 }
 

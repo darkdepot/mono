@@ -6,8 +6,15 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fixtureGitEnv } from './fixtures/workbench.mjs';
-import { BOUND_PACK_ENV, boundPackRoot } from './runtime.mjs';
+import { BOUND_PACK_ENV, boundPackRoot, disableGitAutoMaintenance } from './runtime.mjs';
+const fixtureGitEnv = disableGitAutoMaintenance({
+  PATH: process.env.PATH,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_ALLOW_PROTOCOL: 'file',
+  GIT_TERMINAL_PROMPT: '0',
+  GIT_TEMPLATE_DIR: '',
+});
 import {
   CURRENT_POINTER_FILE,
   POINTER_LOCK_DIR,
