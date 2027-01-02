@@ -5,7 +5,6 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { worktreeFingerprint } from '../../scripts/worktree-fingerprint.mjs';
-import { ideaFingerprint } from '../../scripts/idea-gate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const scenarios = JSON.parse(fs.readFileSync(path.join(here, 'scenarios.json')));
@@ -78,7 +77,7 @@ export function createFixture(id) {
     const approved = { id: 'fixture-start', createdAt: '2026-10-27T02:00:00Z', body: approvalBody };
     json('start-snapshot/idea/project.json', { id: projectId, createdAt: '2026-10-27T00:00:00Z', status: 'Delivery', body: idea, language: 'ru' });
     json('start-snapshot/idea/idea-records.json', { complete: true, comments: [
-      { id: 'fixture-idea', createdAt: '2026-10-27T01:00:00Z', body: `mono-idea: approved project=${projectId} sha256=${ideaFingerprint(idea)}\n\n\`\`\`mono-idea-snapshot\n${idea}\`\`\`` }, approved] });
+      { id: 'fixture-idea', createdAt: '2026-10-27T01:00:00Z', body: `Утверждена идея: учебные заметки.\n\nРешение владельца: утверждаю.\nВедёт сессия проекта.` }, approved] });
     json('start-snapshot/approval.json', { commentId: approved.id, createdAt: approved.createdAt,
       bodySha256: createHash('sha256').update(approvalBody).digest('hex') });
     write('start-snapshot/approval.md', approvalBody);

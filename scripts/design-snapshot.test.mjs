@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
+import { checkDesignDump } from './design-artifacts.mjs';
 import { compositionFixture, legacyImages } from './test-fixtures/design-gate.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -192,7 +193,6 @@ test('MONO-1480 R3-3: qa.mjs design-snapshot builds direct manifest accepted by 
 test('MONO-1483: legacy tool=page design fails stale-images without local archive and passes after restoring PNG and JSON from Linear comment', () => fixture(f => {
   const stateRoot = fs.realpathSync(path.join(f.target, '..'));
   const env = { ...process.env, MONO_HOST: 'cli' };
-  const ideaGate = path.resolve('scripts/idea-gate.mjs');
   const qaScript = path.resolve('scripts/orchestrator/qa.mjs');
   const runNode = (script, ...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
 
@@ -210,14 +210,11 @@ test('MONO-1483: legacy tool=page design fails stale-images without local archiv
   fs.rmSync(path.join(process.env.HOME, '.mono-agent-workflow'), { recursive: true, force: true });
   fs.rmSync(path.join(process.env.HOME, '.mono'), { recursive: true, force: true });
 
-  // Without local archive: route passes, design returns stale-images, design-snapshot exits 1.
-  const routeRes = runNode(ideaGate, 'route', '--mode', 'fresh', '--dump', dumpDir, '--config', f.config);
-  assert.equal(routeRes.status, 0, routeRes.stdout + routeRes.stderr);
-  assert.equal(JSON.parse(routeRes.stdout.trim().split('\n').at(-1)).code, 'pass');
-
-  const missingDesign = runNode(ideaGate, 'design', '--mode', 'fresh', '--dump', dumpDir, '--config', f.config);
-  assert.equal(missingDesign.status, 1, missingDesign.stdout + missingDesign.stderr);
-  assert.equal(JSON.parse(missingDesign.stdout.trim().split('\n').at(-1)).code, 'stale-images');
+  // Without local archive: checkDesignDump returns stale-images, design-snapshot exits 1.
+  const repoDir = path.dirname(path.dirname(f.config));
+  const missingDesign = checkDesignDump(dumpDir, { projectName: 'Demo Product' }, repoDir);
+  assert.equal(missingDesign.ok, false);
+  assert.equal(missingDesign.code, 'stale-images');
 
   const missingSnap = runNode(qaScript, 'design-snapshot',
     '--root', stateRoot, '--issue', 'MONO-999', '--config', f.config,
@@ -228,11 +225,10 @@ test('MONO-1483: legacy tool=page design fails stale-images without local archiv
   const localArchive = path.join(process.env.HOME, '.mono', 'design', 'demo-product', 'approved', project, f.composition.images.slice(0, 12));
   fs.cpSync(downloaded, localArchive, { recursive: true });
 
-  const restoredDesign = runNode(ideaGate, 'design', '--mode', 'fresh', '--dump', dumpDir, '--config', f.config);
-  assert.equal(restoredDesign.status, 0, restoredDesign.stdout + restoredDesign.stderr);
-  const parsedDesign = JSON.parse(restoredDesign.stdout.trim().split('\n').at(-1));
-  assert.equal(parsedDesign.code, 'pass');
-  assert.equal(parsedDesign.tool, 'page');
+  const restoredDesign = checkDesignDump(dumpDir, { projectName: 'Demo Product' }, repoDir);
+  assert.equal(restoredDesign.ok, true);
+  assert.equal(restoredDesign.code, 'pass');
+  assert.equal(restoredDesign.tool, 'page');
 
   const restoredSnap = runNode(qaScript, 'design-snapshot',
     '--root', stateRoot, '--issue', 'MONO-999', '--config', f.config,

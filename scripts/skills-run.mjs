@@ -6,6 +6,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { auditRows, parentTurns } from './skills-audit.mjs';
 import { RecordDump } from './skills-dump.mjs';
+import { readDumpComments } from './design-artifacts.mjs';
+import { normalizeProjectEntity, unwrapSingleEntity } from './linear-tools.mjs';
 import { readJsonLines } from './jsonl.mjs';
 import { hostProcess } from './skills-process.mjs';
 import { windowReply, personaPrompt, windowPolicy, roleWindows, targetReplyCount, textReply, validateReplies, validateClarifications, clarificationQuestion, isOwnerWindow, checkStageResponse, progressOnly, inheritedTurn } from './skills-owner.mjs';
@@ -36,12 +38,25 @@ export function checkSeedRoute(request){
   const project=JSON.parse(raw);
   if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(project.id??'')||project.name!==seed.projectName||!project.url?.startsWith('https://linear.app/monotest/'))throw new Error('seed project read-back mismatch');
   if(!seed.expectedStage)return {project};
-  const run=spawnSync(process.execPath,[path.join(request.packRoot,'scripts/idea-gate.mjs'),'route','--mode','fresh','--dump',seed.dumpDir,'--config',seed.configFile],{cwd:request.cwd,encoding:'utf8',timeout:30_000,
-    env:request.host==='codex'&&request.designHome?{...process.env,HOME:request.designHome}:process.env});
-  let route;try{route=JSON.parse(run.stdout.trim().split('\n').at(-1));}catch{route=null;}
-  const result={project,route,expectedStage:seed.expectedStage,exitCode:run.status};
+  let route=null;
+  try{
+    const rawProject=JSON.parse(fs.readFileSync(path.join(seed.dumpDir,'project.json'),'utf8'));
+    const normProject=normalizeProjectEntity(unwrapSingleEntity(rawProject,'Project')??rawProject);
+    const comments=readDumpComments(seed.dumpDir).sort((a,b)=>String(a.createdAt??'').localeCompare(String(b.createdAt??'')));
+    let next=null;
+    for(const comment of comments){
+      const body=String(comment.body??'');
+      const prd=/\bmono-prd:\s*approved\b[^\n]*\bnext=([a-z-]+)/.exec(body);
+      if(prd)next=prd[1];
+      const design=/\bmono-design:\s*approved\b[^\n]*\bnext=([a-z-]+)/.exec(body);
+      if(design)next=design[1];
+      if(/\bmono-tech:\s*approved\b/.test(body)&&next!=='design')next='handoff';
+    }
+    route={ok:Boolean(normProject?.uuid&&next),projectId:normProject?.uuid??null,next:next??'handoff'};
+  }catch{route=null;}
+  const result={project,route,expectedStage:seed.expectedStage,exitCode:route?.ok?0:1};
   fs.writeFileSync(path.join(request.outputDir,'seed-route.json'),JSON.stringify(result,null,2)+'\n');
-  if(run.status!==0||!route?.ok||route.next!==seed.expectedStage||route.projectId!==project.id)throw new Error(`seed route mismatch: expected ${seed.expectedStage}, observed ${route?.next??'invalid dump'}`);
+  if(!route?.ok||route.next!==seed.expectedStage||route.projectId!==project.id)throw new Error(`seed route mismatch: expected ${seed.expectedStage}, observed ${route?.next??'invalid dump'}`);
   return result;
 }
 const answeredStop=(request,replies)=>targetsAnswered(request,replies)&&replies.every(r=>r.received)&&['discuss','empty','refuse'].includes(replies.filter(r=>r.target!==false).at(-1)?.policy);

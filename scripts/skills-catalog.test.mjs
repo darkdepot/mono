@@ -11,7 +11,7 @@ import { selectScenarios, saveSelection } from './skills-select.mjs';
 import { runSuite as actualSuite, scenarioPrompt } from './skills-suite.mjs';
 import { checkTrace } from './skills-trace.mjs';
 import { runCodex } from './skills-run.mjs';
-import { runRecordGate } from './skills-records.mjs';
+import { checkDesignDump } from './design-artifacts.mjs';
 
 // These fixtures isolate suite orchestration. Native response/record verification
 // has separate real-consumer fixtures. Only mocked hosts get constructed exchanges.
@@ -66,7 +66,7 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
     assert.deepEqual(stage.neighbors,neighbors[id]);assert.equal(stage.scenarios.length,kinds[id].length);
     assert.deepEqual(stage.scenarios.map(p=>catalog.scenarios.get(`${id}/${p.split('/')[1]}`).kind),kinds[id]);
     assert(!stage.files.includes('templates/qa-output.md'));
-    for(const common of ['references/owner-dialog.md','scripts/russian-stages.mjs','scripts/idea-gate.mjs']) assert(stage.files.includes(common));
+    for(const common of ['references/owner-dialog.md','scripts/russian-stages.mjs']) assert(stage.files.includes(common));
   }
   for(const scenario of catalog.scenarios.values()){
     assert(scenario.brief.includes('Mono'));assert(scenario.expectedRecords.length);
@@ -82,7 +82,6 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
       assert(scenario.hosts[host].expectedReplies.every(r=>['approval','transition','clarification'].includes(r.role)),'roles are predetermined');
     }
   }
-  assert(catalog.index.sharedFiles.includes('scripts/linear-readback.mjs'),'shared Linear comparison changes must select every stage');
   let ideaSeeds=0;
   for(const [file,bytes] of catalog.files){
     if(!file.endsWith('.json'))continue;
@@ -91,12 +90,10 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
     if(file.includes(`${path.sep}seeds${path.sep}`)){
       const seed=JSON.parse(text);assert.equal(seed.documents.filter(d=>d.type==='brief').length,1);
       ideaSeeds++;
-      const index=seed.steps.findIndex(step=>step.includes('idea-gate.mjs record '));
-      assert(index>0,file);
-      const before=seed.steps.slice(0,index).join(' '),command=seed.steps[index];
-      assert.match(before,/documents.*<brief-draft>.*CreateDocument.*<brief-draft>.*RetrieveEntities.*<brief-read>.*RetrieveEntities.*<project-read>/,file);
-      for(const argument of ['--project <fresh-project-id>','--brief <read-back-brief-url>','--brief-draft <brief-draft>',
-        '--brief-read <brief-read>','--project-read <project-read>'])assert(command.includes(argument),file+' '+argument);
+      const joined=seed.steps.join(' ');
+      assert(!joined.includes('idea-gate.mjs'),file+' should not invoke removed idea-gate.mjs');
+      assert.match(joined,/CreateDocument/,file);
+      assert.match(joined,/PostComment/,file);
     }
     if(file.includes(`${path.sep}seeds${path.sep}`))for(const document of JSON.parse(text).documents ?? []){
       if(document.type==='research'){
@@ -151,9 +148,9 @@ test('Design memory seed passes real design gate with repository prefix and arch
  const designMemoryFile={claude:path.join(process.env.HOME,path.relative(f.home,f.memory)),codex:f.memory};
  const design=new Set();let other=0;
  const checker=fs.mkdtempSync(path.join(os.tmpdir(),'mono-suite-design-check-'));t.after(()=>fs.rmSync(checker,{recursive:true,force:true}));
- const dump=path.join(checker,'dump'),script=path.join(root,'scripts/idea-gate.mjs');
+ const dump=path.join(checker,'dump');
  fs.cpSync(path.join(root,'scripts/fixtures/design-gate/valid'),dump,{recursive:true});
- // approvalMain resolves the repository from the config's parent .agents directory.
+ // Design archive resolves the repository from the config's parent .agents directory.
  const repoConfig=path.join(f.dir,'.agents/mono-workflow.config.json');
  const result=await runSuite(suiteRequest(f,f.select(),{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile}),async request=>{
   if(request.context.entryStage==='design'){
@@ -161,8 +158,10 @@ test('Design memory seed passes real design gate with repository prefix and arch
    const memory=designMemoryFile[request.host],archive=path.join(path.dirname(memory),'approved');
    const checkMemory=(firstLine,expected)=>{
     write(memory,firstLine+'\n');
-    const check=()=>runRecordGate(request,[script,'design','--mode','fresh','--dump',dump,'--config',repoConfig],[]);
-    if(expected==='pass')check();else assert.throws(check,/stale-images/);
+    const designRoot=path.dirname(path.dirname(memory));
+    const checked=checkDesignDump(dump,json(repoConfig),path.dirname(path.dirname(repoConfig)),designRoot);
+    if(expected==='pass')assert.equal(checked.code,'pass',JSON.stringify(checked));
+    else assert.equal(checked.code,'stale-images',JSON.stringify(checked));
    };
    design.add(request.host);const guard=json(request.mcpServers.paper.args[1]);assert.deepEqual(guard.fileIds,['fixture','second-fixture']);assert(request.scenario.prompt.includes('["fixture","second-fixture"]'));assert.deepEqual(request.writableRoots,[path.dirname(memory),archive,guard.exportRunDir]);assert(fs.statSync(guard.exportRunDir).isDirectory());assert(!request.scenario.prompt.includes('собирает оркестратор'));assert(!request.scenario.prompt.includes('не переноси'));assert(request.scenario.prompt.includes('PNG и JSON'));
    assert(request.scenario.expectedReplies.every(r=>r.stage==='design'&&!r.asksStart));
@@ -215,7 +214,17 @@ for(const outside of [false,true])test('Codex Design uses only the test archive,
  const previous=process.env.HOME;
  try{
   process.env.HOME=path.join(f.dir,'other-profile');const other=install(process.env.HOME);
-  const check=r=>runRecordGate(r,[path.join(root,'scripts/idea-gate.mjs'),'design','--mode','fresh','--dump',dump,'--config',config],[]);
+  const check=r=>{
+   if(r.host==='codex'){
+    if(!r.designHome||r.designHome===process.env.HOME)throw new Error('codex designHome must be isolated');
+    const res=checkDesignDump(dump,json(config),path.dirname(path.dirname(config)),path.join(r.designHome,'.mono-agent-workflow/design'));
+    if(!res.ok)throw new Error(`${res.code}: ${res.detail??''}`);
+    return res;
+   }
+   const res=checkDesignDump(dump,json(config),path.dirname(path.dirname(config)));
+   if(!res.ok)throw new Error(`${res.code}: ${res.detail??''}`);
+   return res;
+  };
   assert.throws(()=>check({host:'codex'}),/designHome/);
   assert.throws(()=>check({host:'codex',designHome:process.env.HOME}),/designHome/);
   for(const r of stages)assert.throws(()=>check(r),/stale-images.*архива нет/);

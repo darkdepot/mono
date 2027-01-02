@@ -7,7 +7,6 @@ import { deliveryConfig, shipBotMode, validateModels, validateLanding, isMain } 
 import { choicesFileOf, configFile, duplicateConfigWarning, orchestrationTools, toolConfigWarning, deprecatedFields, overlayChoices, releasePolicy, sectionLabel, smallFixPermission, unknownSections, validateDesignConfig } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
 import { activeProfile } from "./model-profiles.mjs";
-import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
 
 import { validateQaConfig } from "./qa-recipe.mjs";
 import { validateDeployConfig } from './deploy-config.mjs';
@@ -332,22 +331,23 @@ export function validateConfig(config, failures) {
       try { shipBotMode(config); } catch (error) { failures.push(`Project config ${error.message}`); }
     }
   }
-  // Deprecated fields only warn (MONO-545) and legacy issueOnlyLane is ignored: do not scan them for placeholders.
+  // Deprecated fields only warn (MONO-545) and legacy gate/lane fields are ignored: do not scan them for placeholders.
   const currentFields = structuredClone(config);
   for (const { field } of deprecatedFields(config)) {
     const keys = field.split("."), parent = keys.slice(0, -1).reduce((at, key) => at?.[key], currentFields);
     if (parent && typeof parent === "object") delete parent[keys.at(-1)];
   }
   delete currentFields.issueOnlyLane;
+  delete currentFields.ideaGate;
+  delete currentFields.researchGate;
+  delete currentFields.discoveryGate;
   if (hasPlaceholder(currentFields)) {
     failures.push("Project config contains unresolved <...> placeholder");
   }
   // Resolve aliases as launches do and validate the review pair's native routes.
   try { validateModels(config, { reviewerRole: "code-review" }); } catch (error) { failures.push(error.message); }
   try { validateLanding(config); } catch (error) { failures.push(error.message); }
-  try { validateIdeaGate(config.ideaGate, config.languages?.linear); } catch (error) { failures.push(error.message); }
-  try { validateResearchGate(config.researchGate); } catch (error) { failures.push(error.message); }
-  try { validateResearchGate(config.discoveryGate); } catch (error) { failures.push(`${error.code ? `${error.code}: ` : ""}${error.message.replaceAll("researchGate", "discoveryGate")}`); }
+  // Legacy ideaGate, researchGate and discoveryGate are accepted and ignored.
   if ("landWorkflow" in config || config.workflows?.land) {
     failures.push("Project config must use deploy.targets, not Land workflow compatibility fields");
   }

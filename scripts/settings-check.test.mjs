@@ -16,7 +16,7 @@ import * as settingsCheckModule from './settings-check.mjs';
 import { settingsCheck, settingsApply, settingsChoose, settingsRefuse, readersState, rewritePlan, packVersion, REFUSALS_FILE } from './settings-check.mjs';
 import { probeLoginStatus } from './login-preflight.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
-import { latestDesignApproval } from './idea-gate.mjs';
+import { latestDesignApproval } from './design-artifacts.mjs';
 import { chainStub } from './fixtures/workbench.mjs';
 import { QA_REGISTRY } from './qa-recipe.mjs';
 

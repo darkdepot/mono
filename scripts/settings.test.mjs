@@ -392,21 +392,6 @@ test('a choice goes to the choices file while the main file is old, to the main 
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
-test('the scout helper takes the product scout override on the Claude Code host', () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-scout-'));
-  try {
-    fs.mkdirSync(path.join(repo, '.agents'));
-    const file = path.join(repo, CONFIG_FILE);
-    fs.writeFileSync(file, JSON.stringify({ models: { roles: { scout: { model: 'haiku', effort: 'low' } } } }));
-    const result = spawnSync(process.execPath, ['scripts/idea-gate.mjs', 'helper', '--host', 'claude-code', '--config', file], { encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    const route = JSON.parse(result.stdout);
-    assert.equal(route.model, 'haiku'); assert.equal(route.effort, 'low'); assert.equal(route.engine, 'claude');
-    const { fingerprint, ...expected } = runtime.resolveRole('scout', JSON.parse(fs.readFileSync(file, 'utf8')), { host: 'claude-code' });
-    assert.deepEqual(route, { ...expected, fingerprint });
-  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
-});
-
 test('a Design record with tool=figma passes the design gate and the worker design snapshot (U17)', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-figma-'));
   const previousHome = process.env.HOME;

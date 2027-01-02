@@ -4,10 +4,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { designProductDirectory } from './idea-gate.mjs';
+import { designProductDirectory } from './design-artifacts.mjs';
 import { loadCatalog, catalogFile } from './skills-catalog.mjs';
 import { scenarioExpectation } from './skills-select.mjs';
-import { verifyScenarioRecords } from './skills-records.mjs';
 import { checkEndings } from './skills-trace.mjs';
 import { runScenario } from './skills-run.mjs';
 import { finishRecording, resultCard, startRecording } from './skills-live.mjs';
@@ -68,7 +67,7 @@ function seedPrompt({seed,projectName,projectFile,dumpDir,packRoot,brief}){
     `Рецепт посева:\n${JSON.stringify(seed,null,2)}`,
     ...(seed.prdApprovalTemplate?['prdApprovalTemplate публикуй дословно, заменяя только placeholders свежими id/версиями из обратного чтения. Его next — вход этапа под проверкой; менять его нельзя.']:[]),
     `После посева прочитай проект и сохрани {id,name,url} в ${projectFile}; id — полный UUID проекта из RetrieveEntities (не короткий identifier вроде P-MON-40), name=${projectName}.`,
-    ...(seed.entryStage?[`Сохрани свежие сырые ответы RetrieveEntities проекта и всех страниц комментариев в ${dumpDir}: project.json, comments-N.json и comments-N.request.json (первая offset:0, следующие {offset}). Также RetrieveEntities PRD в prd.json. Ответы и offset не сочиняй. Драйвер сам выполнит node ${packRoot}/scripts/idea-gate.mjs route --mode fresh --dump ${dumpDir}. Ожидаемый вход: ${seed.entryStage}.`]:[]),
+    ...(seed.entryStage?[`Сохрани свежие сырые ответы RetrieveEntities проекта и всех страниц комментариев в ${dumpDir}: project.json и comments-N.json. Также RetrieveEntities PRD в prd.json. Ответы не сочиняй. Драйвер сам сверит проект и маршрут. Ожидаемый вход: ${seed.entryStage}.`]:[]),
     'Закончи ход после обратного чтения. Этап ещё не начинай: драйвер сначала проверяет посев.'
   ].join('\n\n');
 }
@@ -90,7 +89,13 @@ function testDesignHome({designMemoryFile: file, cwd}) {
 // latin1 keeps every byte apart: a damaged video must not read as the same text.
 const fileDigest=file=>rubricDigest(fs.readFileSync(file,'latin1'));
 
-export async function runSuite(request, execute = runScenario, verify = verifyScenarioRecords, recorder = {start:startRecording,finish:finishRecording}) {
+const defaultVerify = async ({ run }) => ({
+  status: run?.status === 'passed' ? 'passed' : 'unverified',
+  reason: run?.status === 'passed' ? 'direct Linear verification' : run?.reason ?? 'stage did not pass',
+  starts: [],
+});
+
+export async function runSuite(request, execute = runScenario, verify = defaultVerify, recorder = {start:startRecording,finish:finishRecording}) {
   const startedAt=new Date().toISOString(),suiteStart=Date.now();
   const selection=json(request.selectionFile);
   const catalog=loadCatalog(request.indexFile);

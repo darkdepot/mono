@@ -40,7 +40,6 @@ import { runDeploy } from "./deploy.mjs";
 import { REVIEW_PRODUCER, atomicJson, digest, verificationEnvironment } from "./runtime.mjs";
 import { startDeployCli } from "./test-fixtures/cli-worker.mjs";
 import { copyPluginFixture } from "./plugin-fixture.mjs";
-import { ideaDispatchFixture } from "./fixtures/idea-dispatch.mjs";
 import { fixtureGitEnv } from "./fixtures/workbench.mjs";
 import { recordProductCatalog } from "./decision-storage.mjs";
 
