@@ -121,6 +121,7 @@ pub fn read_state(mut db: bsqlite.Database) -> DbState needs { std.sys.Fs } fail
                 .Some(c) => match c.as_i64() { .Some(n) => n, .None => fail seat_err("corrupt meta.$k: expected integer") },
                 .None => fail seat_err("corrupt meta.$k: missing value"),
             }
+            if v < 0i64 { fail seat_err("corrupt meta.$k: negative value") }
             if k == "seq" { state.seq = v } else { state.rev = v }
         }
     }
@@ -130,6 +131,7 @@ pub fn read_state(mut db: bsqlite.Database) -> DbState needs { std.sys.Fs } fail
         let raw = req_text(tickets, r, 1u64, "tickets.body for $id")?
         let body = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail seat_err("corrupt ticket JSON for $id") }
         if !body.is_object() { fail seat_err("corrupt ticket JSON for $id: expected object") }
+        if !is_valid_status(j_str(body, "status")) { fail seat_err("corrupt ticket status for $id") }
         state.tickets.insert(move id, move body)
     }
     let keys = rows_of(mut db, "SELECT base, id FROM keys")?

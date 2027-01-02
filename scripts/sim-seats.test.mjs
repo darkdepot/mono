@@ -524,4 +524,61 @@ test('corrupt/mistyped DB fields, symlinks, and waiting hold single write-probe 
   assert.equal(runSeats(dProbe, ['end', '--ticket', holder]).status, EXIT.ok);
   assert.equal((await waiter).status, EXIT.ok);
   assert.deepEqual(fs.readdirSync(dProbe).filter(n => n.startsWith('.sim-seats-w-')), []);
+
+  // Round-2: cancelled -2 with generation:"2" refuses hold without overwriting -2
+  const dGen = seatsDir(t, 2);
+  const g1 = ticketOf(runSeats(dGen, standArgs('APP-91'), { session: owner }).stdout);
+  assert.equal(runSeats(dGen, ['end', '--ticket', g1]).status, EXIT.ok);
+  const g2 = ticketOf(runSeats(dGen, standArgs('APP-91'), { session: owner }).stdout);
+  assert.equal(g2, `${g1}-2`);
+  assert.equal(runSeats(dGen, ['end', '--ticket', g2]).status, EXIT.ok);
+  {
+    const db = new DatabaseSync(path.join(dGen, 'seats.db'));
+    const row = JSON.parse(db.prepare('SELECT body FROM tickets WHERE id = ?').get(g2).body);
+    row.generation = '2';
+    row.keeper = { preserve: true };
+    db.prepare('UPDATE tickets SET body = ? WHERE id = ?').run(JSON.stringify(row), g2);
+    db.close();
+  }
+  const genSnap = dumpRows(dGen);
+  assert.equal(runSeats(dGen, standArgs('APP-91'), { session: owner }).status, EXIT.error);
+  assert.equal(dumpRows(dGen), genSnap);
+
+  // Round-2: missing keys row while base is cancelled and base-2 is ready never overwrites ready base-2
+  const dMissingKey = seatsDir(t, 2);
+  const k1 = ticketOf(runSeats(dMissingKey, standArgs('APP-92'), { session: owner }).stdout);
+  assert.equal(runSeats(dMissingKey, ['end', '--ticket', k1]).status, EXIT.ok);
+  const k2 = ticketOf(runSeats(dMissingKey, standArgs('APP-92'), { session: owner }).stdout);
+  assert.equal(runSeats(dMissingKey, ['mark', '--ticket', k2, '--stand', 'starting', '--attempt', 'a1']).status, EXIT.ok);
+  assert.equal(runSeats(dMissingKey, ['mark', '--ticket', k2, '--stand', 'ready', '--udid', 'UDID-1', '--run', 'r1']).status, EXIT.ok);
+  {
+    const db = new DatabaseSync(path.join(dMissingKey, 'seats.db'));
+    db.exec('DELETE FROM keys');
+    db.close();
+  }
+  const mkSnap = dumpRows(dMissingKey);
+  assert.equal(runSeats(dMissingKey, standArgs('APP-92'), { session: owner }).status, EXIT.error);
+  assert.equal(dumpRows(dMissingKey), mkSnap);
+  assert.equal(showTicket(dMissingKey, k2).status, 'ready');
+
+  // Round-2: ready ticket and evidence both with run:{"id":"r"} keep awaiting-stop (code 7), never release seat
+  const dObjRun = seatsDir(t, 2);
+  seedDb(dObjRun, { tickets: [['t1', baseTicket({ run: { id: 'r' }, udid: 'UDID-1', seats: 1 })]] });
+  const evObjRun = path.join(dObjRun, 'ev-obj-run.json');
+  fs.writeFileSync(evObjRun, JSON.stringify({ ticket: 't1', udid: 'UDID-1', run: { id: 'r' }, checks: { runFinished: true, resourcesGone: true } }));
+  assert.equal(runSeats(dObjRun, ['stopped', '--ticket', 't1', '--evidence', evObjRun]).status, EXIT.notConfirmed);
+  assert.equal(showTicket(dObjRun, 't1').status, 'awaiting-stop');
+
+  // Round-2: corrupt status / corrupt live session / granted with stand state / live ticket with closedAt never release or overwrite
+  const dGuard = seatsDir(t, 2);
+  seedDb(dGuard, { tickets: [['t1', baseTicket({ status: 'granted', udid: 'UDID-1', startingAt: '2026-01-01T00:00:02.000Z' })]] });
+  const gSnap = dumpRows(dGuard);
+  assert.equal(runSeats(dGuard, ['end', '--ticket', 't1']).status, EXIT.error);
+  assert.equal(dumpRows(dGuard), gSnap);
+
+  const dSess = seatsDir(t, 2);
+  seedDb(dSess, { tickets: [['t1', baseTicket({ status: 'granted', session: { pid: '1234' }, startingAt: null, readyAt: null, udid: null })]] });
+  const sSnap = dumpRows(dSess);
+  assert.equal(runSeats(dSess, ['status']).status, EXIT.error);
+  assert.equal(dumpRows(dSess), sSnap);
 });

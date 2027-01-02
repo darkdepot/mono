@@ -18,6 +18,7 @@ pub const OUTCOMES: [str; 4] = ["passed", "failed", "paused", "stand-failure"]
 pub const HOLDING_STATUSES: [str; 4] = ["granted", "starting", "ready", "awaiting-stop"]
 pub const LIVE_STATUSES: [str; 5] = ["waiting", "granted", "starting", "ready", "awaiting-stop"]
 pub const STARTED_STATUSES: [str; 4] = ["starting", "ready", "awaiting-stop", "stopped"]
+pub const ALL_STATUSES: [str; 8] = ["waiting", "granted", "starting", "ready", "awaiting-stop", "stopped", "cancelled", "abandoned"]
 
 pub fn seat_err(message: str, code: u8 = EXIT_ERROR) -> mono_kit.CmdError {
     mono_kit.err_code(code, message)
@@ -30,6 +31,7 @@ pub fn need(ok: bool, message: str, code: u8 = EXIT_USAGE) fails { mono_kit.CmdE
 pub fn is_holding(status: str) -> bool { mono_settings.str_in(status, HOLDING_STATUSES) }
 pub fn is_live(status: str) -> bool { mono_settings.str_in(status, LIVE_STATUSES) }
 pub fn is_started(status: str) -> bool { mono_settings.str_in(status, STARTED_STATUSES) }
+pub fn is_valid_status(status: str) -> bool { mono_settings.str_in(status, ALL_STATUSES) }
 
 pub fn io_code(e: std.sys.IoError) -> str {
     match e.kind {
@@ -299,23 +301,63 @@ priv fn lacking_checks(evidence: std.json.Value, names: [str]) -> Option<str> {
     if gone.is_empty() { .None } else { .Some("evidence lacks confirmed checks: ${std.text.join(gone, ", ")}") }
 }
 
+priv fn req_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(s) = mono_kit.json_str(obj, key) else { return .None }
+    if s.trim().is_empty() { .None } else { .Some(move s) }
+}
+
 pub fn stop_problem(ticket: std.json.Value, evidence: std.json.Value) -> Option<str> {
     if !evidence.is_object() { return .Some("evidence must be a JSON object") }
-    if mono_settings.obj_get(evidence, "ticket") != mono_settings.obj_get(ticket, "id") { return .Some("evidence names ticket ${fmt_js_val(mono_settings.obj_get(evidence, "ticket"))}, not ${fmt_js_val(mono_settings.obj_get(ticket, "id"))}") }
+    let t_id = req_str(ticket, "id")
+    if t_id.is_none() || mono_kit.json_str(evidence, "ticket") != t_id {
+        return .Some("evidence names ticket ${fmt_js_val(mono_settings.obj_get(evidence, "ticket"))}, not ${fmt_js_val(mono_settings.obj_get(ticket, "id"))}")
+    }
     let run = mono_settings.obj_get(evidence, "run")
     let run_id = match run { .Some(v) => v.as_str() ?? "", .None => "" }
     let null_run = run == .Some(std.json.Value.Null)
-    if !is_truthy(ticket, "readyAt") {
-        if mono_settings.obj_get(evidence, "attempt") != mono_settings.obj_get(ticket, "attempt") { return .Some("evidence must name the start attempt ${fmt_js_val(mono_settings.obj_get(ticket, "attempt"))}") }
+    let is_ready = match mono_settings.obj_get(ticket, "readyAt") {
+        .None | .Some(std.json.Value.Null) => {
+            if j_str(ticket, "status") == "ready" || j_str(ticket, "stage") == "ready" {
+                return .Some("ticket readyAt missing for ready stand")
+            }
+            false
+        },
+        .Some(std.json.Value.Str { value }) => {
+            if value.is_empty() {
+                if j_str(ticket, "status") == "ready" || j_str(ticket, "stage") == "ready" {
+                    return .Some("ticket readyAt missing for ready stand")
+                }
+                false
+            } else {
+                true
+            }
+        },
+        _ => return .Some("corrupt ticket readyAt; cannot confirm stop"),
+    }
+    if !is_ready {
+        let t_att = req_str(ticket, "attempt")
+        if t_att.is_none() || mono_kit.json_str(evidence, "attempt") != t_att {
+            return .Some("evidence must name the start attempt ${fmt_js_val(mono_settings.obj_get(ticket, "attempt"))}")
+        }
         if run.is_none() || null_run { return lacking_checks(evidence, ["noRunForAttempt", "portFree"]) }
         if run_id.trim().is_empty() { return .Some("evidence run must be a run id or null") }
         return lacking_checks(evidence, ["runFinished", "resourcesGone"])
     }
-    if mono_settings.obj_get(evidence, "udid") != mono_settings.obj_get(ticket, "udid") { return .Some("evidence names simulator ${fmt_js_val(mono_settings.obj_get(evidence, "udid"))}, not ${fmt_js_val(mono_settings.obj_get(ticket, "udid"))}") }
-    if is_truthy(ticket, "run") {
-        let ticket_run = mono_settings.obj_get(ticket, "run")
-        if run != ticket_run { return .Some("evidence names run ${fmt_js_val(run)}, not ${fmt_js_val(ticket_run)}") }
-        return lacking_checks(evidence, ["runFinished", "resourcesGone"])
+    let t_udid = req_str(ticket, "udid")
+    if t_udid.is_none() || mono_kit.json_str(evidence, "udid") != t_udid {
+        return .Some("evidence names simulator ${fmt_js_val(mono_settings.obj_get(evidence, "udid"))}, not ${fmt_js_val(mono_settings.obj_get(ticket, "udid"))}")
+    }
+    match mono_settings.obj_get(ticket, "run") {
+        .None | .Some(std.json.Value.Null) => (),
+        .Some(std.json.Value.Str { value }) => {
+            if !value.is_empty() {
+                if value.trim().is_empty() || mono_kit.json_str(evidence, "run") != .Some(value.clone()) {
+                    return .Some("evidence names run ${fmt_js_val(run)}, not $value")
+                }
+                return lacking_checks(evidence, ["runFinished", "resourcesGone"])
+            }
+        },
+        .Some(other) => return .Some("evidence names run ${fmt_js_val(run)}, not ${fmt_js_val(.Some(other))}"),
     }
     if !run_id.trim().is_empty() { return lacking_checks(evidence, ["runFinished", "resourcesGone"]) }
     if !null_run { return .Some("evidence run must be the found run id or null") }

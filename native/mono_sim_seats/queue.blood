@@ -68,13 +68,23 @@ priv fn compact_ticket(ticket: std.json.Value) -> std.json.Value {
     b.finish()
 }
 
+priv fn has_stand_state(t: std.json.Value) -> bool {
+    is_truthy(t, "startingAt") || is_truthy(t, "readyAt") || is_truthy(t, "udid") || is_truthy(t, "run")
+}
+
 priv fn sweep_state(mut state: DbState, waiting_only: bool, at: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
     for (id, t) in state.tickets.entries() {
         let st = j_str(t, "status")
         if !(if waiting_only { st == "waiting" } else { is_live(st) }) { continue }
-        if session_alive(parse_session_json(mono_settings.obj_get(t, "session"))) { continue }
-        if st == "waiting" || st == "granted" { state.tickets.insert(id.clone(), close_ticket(t.clone(), "cancelled", at)?) }
-        else if st != "awaiting-stop" { state.tickets.insert(id.clone(), await_stop_ticket(t.clone(), at, "session ended after stand starting")?) }
+        let sess = parse_session_json(mono_settings.obj_get(t, "session"))
+        if sess.is_none() { fail seat_err("corrupt ticket session for $id") }
+        if session_alive(sess) { continue }
+        if st == "waiting" || st == "granted" {
+            if has_stand_state(t) { fail seat_err("corrupt ticket $id: $st ticket carries stand state") }
+            state.tickets.insert(id.clone(), close_ticket(t.clone(), "cancelled", at)?)
+        } else if st != "awaiting-stop" {
+            state.tickets.insert(id.clone(), await_stop_ticket(t.clone(), at, "session ended after stand starting")?)
+        }
     }
 }
 
@@ -90,7 +100,7 @@ priv fn settle(dir: str, mut state: DbState, at: str, mut ctx: StoreCtx) -> i64 
     for (id, t) in state.tickets.entries() {
         if outcome.abandoned.contains(id) { state.tickets.insert(id.clone(), close_ticket(t.clone(), "abandoned", at)?) }
         else if outcome.granted.contains(id) { state.tickets.insert(id.clone(), jset_all(t.clone(), [("status", jstr("granted")), ("grantedAt", jstr(at))])?) }
-        else if !is_truthy(t, "compacted") && parse_iso_ms(j_str(t, "closedAt")) is .Some(closed) {
+        else if !is_live(j_str(t, "status")) && !is_truthy(t, "compacted") && parse_iso_ms(j_str(t, "closedAt")) is .Some(closed) {
             if (parse_iso_ms(at) ?? closed) - closed > KEEP_CLOSED_MS { state.tickets.insert(id.clone(), compact_ticket(t)) }
         }
     }
@@ -162,7 +172,16 @@ pub fn next_continuation(state: DbState, input: HoldInput) -> i64 fails { mono_k
         let .Some(key) = mono_settings.obj_get(t, "key") else { continue }
         if !key.is_object() { continue }
         let form = mono_kit.canonical_json(jset(normalize_ticket_key(key), "continuation", std.json.Value.Null)?)?
-        if form == event { best = std.num.max(best, j_i64(key, "continuation")) }
+        if form == event {
+            let cont = match mono_settings.obj_get(key, "continuation") {
+                .None => 0i64,
+                .Some(v) => match mono_settings.as_js_safe_int(v) {
+                    .Some(n) => if n >= 0i64 { n } else { fail seat_err("corrupt ticket key.continuation") },
+                    .None => fail seat_err("corrupt ticket key.continuation"),
+                },
+            }
+            best = std.num.max(best, cont)
+        }
     }
     if best < 0i64 { return 0i64 }
     let .Some(latest) = ticket_of_key(state, ticket_key(input, best))? else { return best }
@@ -256,11 +275,31 @@ pub fn request(
                 },
             }
             if need_new {
+                if state.keys.lookup(base).is_none() {
+                    let prefix = "$base-"
+                    for (other_id, _) in state.tickets.entries() {
+                        if other_id.starts_with(prefix) {
+                            fail seat_err("missing keys mapping for $base while $other_id exists; refusing to create duplicate or overwrite")
+                        }
+                    }
+                }
                 let generation = match existing {
-                    .Some(t) => j_i64(t, "generation", 1i64) + 1i64,
+                    .Some(t) => {
+                        let gen_val = match mono_settings.obj_get(t, "generation") {
+                            .None => 1i64,
+                            .Some(v) => match mono_settings.as_js_safe_int(v) {
+                                .Some(g) => if g >= 1i64 { g } else { fail seat_err("corrupt ticket generation for $id") },
+                                .None => fail seat_err("corrupt ticket generation for $id"),
+                            },
+                        }
+                        gen_val + 1i64
+                    },
                     .None => 1i64,
                 }
                 id = if generation == 1i64 { base.clone() } else { "$base-$generation" }
+                if state.tickets.lookup(id).is_some() {
+                    fail seat_err("ticket id $id already exists; refusing to overwrite")
+                }
                 state.keys.insert(base, id.clone())
                 state.seq = state.seq + 1i64
                 let t = new_ticket_json(id, generation, key, state.seq, input, recorded, at)
@@ -430,7 +469,10 @@ pub fn stopped(ticket_opt: Option<str>, evidence_opt: Option<str>, dir: str, mut
 pub fn end_ticket(ticket_opt: Option<str>, dir: str, mut ctx: StoreCtx) -> TransitionResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
     transition(ticket_arg(ticket_opt, dir, mut ctx)?, dir, mut ctx, |t, at| {
         let st = j_str(t, "status")
-        if st == "waiting" || st == "granted" { return Change { ticket: .Some(close_ticket(t.clone(), "cancelled", at)?) } }
+        if st == "waiting" || st == "granted" {
+            if has_stand_state(t) { fail seat_err("corrupt ticket: $st ticket carries stand state") }
+            return Change { ticket: .Some(close_ticket(t.clone(), "cancelled", at)?) }
+        }
         if !is_live(st) { return Change {} }
         let kept = await_stop_ticket(t.clone(), at, "end after stand starting: confirm the stop of this run with stopped")?
         Change { ticket: .Some(kept), code: EXIT_NOT_CONFIRMED, problem: .Some("end after stand starting does not return the seat") }

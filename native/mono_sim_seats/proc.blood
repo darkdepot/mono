@@ -23,8 +23,11 @@ pub fn parse_session_json(v: Option<std.json.Value>) -> Option<Session> {
     let .Some(pid_i) = mono_settings.as_js_safe_int(pid_v) else { return .None }
     if pid_i <= 0i64 || pid_i > 4_294_967_295i64 { return .None }
     let proc_start: Option<i64> = match mono_settings.obj_get(obj, "procStart") {
-        .Some(ps) => mono_settings.as_js_safe_int(ps),
-        .None => .None,
+        .None | .Some(std.json.Value.Null) => .None,
+        .Some(ps) => match mono_settings.as_js_safe_int(ps) {
+            .Some(n) => .Some(n),
+            .None => return .None,
+        },
     }
     .Some(Session { pid: pid_i.to_u32(), proc_start })
 }
