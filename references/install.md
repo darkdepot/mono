@@ -113,13 +113,19 @@ and never invokes real `agy` under a temporary `HOME`.
 ## Plugin Updates
 
 The Mono session installs a merged, tagged release `v<VERSION>` for every
-available agent on `PATH` — one agent (`claude` or `codex`) is enough: all
-Claude Code profiles when `claude` is installed, and the active Codex home when
-`codex` is installed, plus an optional Antigravity step (`~/.gemini/config`,
-opt-in via `--antigravity` or `--antigravity-only`; skipped cleanly when `agy`
-is absent). If a second agent is added later, the next install or update picks
-it up; if a previously installed agent's program disappears from `PATH`, the
-installer refuses explicitly naming it. Follow this
+available agent — one agent (`claude` or `codex`) is enough: all Claude Code
+profiles when `claude` is on `PATH`, and the active Codex home when `codex` is
+on `PATH` or its existing place is already in the active install record, plus an
+optional Antigravity step (`~/.gemini/config`, opt-in via `--antigravity` or
+`--antigravity-only`; skipped cleanly when `agy` is absent). If a second agent
+is added later, the next install or update picks it up. When `codex` is not on
+`PATH` (for example, inside an app bundle or after upgrading from `0.113.1`)
+and its recorded folder still exists on disk, Mono updates Codex there and
+prints a single-line hint to exclude it with `--remove-place` if unused (and
+never recreates a deleted folder without `codex`); when `claude` disappears from
+`PATH` after a prior install, the installer refuses explicitly naming Claude
+Code. Releases older than `0.114.0` require both Claude and Codex places and
+refuse before any writes if only one agent is present. Follow this
 file in a verified checkout of the release tag. Use that checkout's installer
 for the first release with QA publication admission, including when updating
 from an older installed pack.
@@ -482,10 +488,14 @@ the previous marketplace settings. Leave unrelated project paths alone.
 Keep the same profile exclusions when repeating the full command.
 One installed agent is enough: either Claude Code (all Claude profiles of this
 machine when `claude` is on `PATH`) or Codex (the active `CODEX_HOME` when
-`codex` is on `PATH`). An empty `.claude` or `.codex` folder without its program
-does not count as an installed agent; if a previously installed agent's program
-disappears from `PATH`, the installer refuses explicitly naming it instead of
-silently dropping the agent. Antigravity
+`codex` is on `PATH`, or an existing recorded Codex place on disk — updated with
+a single-line hint to pass `--remove-place` if Codex is not needed). An empty
+`.claude` or `.codex` folder without its program does not count as an installed
+agent, and a missing recorded `.codex` directory is not recreated without
+`codex`; if `claude` disappears from `PATH` after a prior install, the installer
+refuses explicitly naming it. Installing or rolling back to a release older than
+`0.114.0` requires both Claude and Codex places together and refuses before any
+writes if either is absent. Antigravity
 is a separate opt-in step (`--antigravity` or `--antigravity-only`) outside the
 Claude/Codex transaction, rollback journals and Claude Workbench launch check;
 errors in the Antigravity step are reported in `result.antigravity` and never
