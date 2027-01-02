@@ -8,7 +8,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DOCS_ONLY_PATH, disableGitAutoMaintenance, isDocsOnlyDiff, isMain, verificationEnvironment } from "./runtime.mjs";
-import { requireWorkingGit, resolveDarwinDeveloperGit, resolveWorkingGit } from "./os-tools.mjs";
+import { MissingGitError, requireWorkingGit, resolveDarwinDeveloperGit, resolveWorkingGit } from "./os-tools.mjs";
 export { DOCS_ONLY_PATH, isDocsOnlyDiff };
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -198,7 +198,7 @@ function whitespaceCheckArgs() {
   const baseRef = process.env.GITHUB_BASE_REF;
   if (baseRef) {
     try {
-      const gitBin = resolveWorkingGit(verificationEnv);
+      const gitBin = resolveWorkingGit(verificationEnv, { cwd: root });
       if (!gitBin) return ["diff", "--check"];
       execFileSync(gitBin, ["rev-parse", "--verify", `origin/${baseRef}`], { cwd: root, env: verificationEnv, stdio: "ignore" });
       return ["diff", "--check", `origin/${baseRef}...HEAD`];
@@ -228,7 +228,7 @@ function resolveScope(options) {
   const baseRef = process.env.GITHUB_BASE_REF;
   if (!baseRef) return "full";
   try {
-    const gitBin = resolveWorkingGit(verificationEnv);
+    const gitBin = resolveWorkingGit(verificationEnv, { cwd: root });
     if (!gitBin) return "full";
     execFileSync(gitBin, ["rev-parse", "--verify", `origin/${baseRef}`], { cwd: root, env: verificationEnv, stdio: "ignore" });
     const raw = execFileSync(gitBin, ["diff", "--name-only", "--no-renames", "-z", `origin/${baseRef}...HEAD`], {
@@ -449,7 +449,7 @@ function shardProblems(plannedUnits, seenUnits, { strict = true } = {}) {
 
 function headSha() {
   try {
-    const gitBin = resolveWorkingGit(verificationEnv);
+    const gitBin = resolveWorkingGit(verificationEnv, { cwd: root });
     if (!gitBin) return null;
     return execFileSync(gitBin, ["rev-parse", "HEAD"], { cwd: root, env: verificationEnv, encoding: "utf8" }).trim();
   } catch {
@@ -530,7 +530,7 @@ let selected = options.machine === undefined
 // Local retries are a diagnostic convenience, never input to CI or the gate.
 const localReport = !options.machine && (options.retry || options.report);
 function cleanHead() {
-  const gitBin = requireWorkingGit(verificationEnv);
+  const gitBin = requireWorkingGit(verificationEnv, { cwd: root });
   const sha = headSha();
   if (!sha || execFileSync(gitBin, ["status", "--porcelain"], { cwd: root, env: verificationEnv, encoding: "utf8" }))
     throw new Error("local reports need a clean checkout; keep the report outside it");
@@ -660,7 +660,7 @@ function runStep(step) {
     let cmd;
     try {
       cmd = step.cmd === "bin/mono" ? path.join(root, "bin/mono")
-        : step.cmd === "git" ? requireWorkingGit(env)
+        : step.cmd === "git" ? requireWorkingGit(env, { cwd: root })
         : step.cmd;
     } catch (error) {
       resolve({ ok: false, ms: Date.now() - started, output: error.message });
@@ -824,4 +824,15 @@ if (failures.length === 0 && skipped.length === 0) {
 }
 }
 
-if (isMain(import.meta.url)) await main();
+if (isMain(import.meta.url)) {
+  try {
+    await main();
+  } catch (error) {
+    if (error instanceof MissingGitError) {
+      console.error(error.message);
+      process.exitCode = 1;
+    } else {
+      throw error;
+    }
+  }
+}

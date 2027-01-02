@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { flags, isMain, requireWorkingGit } from './runtime.mjs';
 
 export function worktreeFingerprint(repo = process.cwd(), deliveryRoot = path.join(repo, '.orchestrator')) {
-  const gitBin = requireWorkingGit();
+  const gitBin = requireWorkingGit(process.env, { cwd: repo });
   const git = args => execFileSync(gitBin, args, { cwd: repo, maxBuffer: 128 * 1024 * 1024 });
   repo = fs.realpathSync(git(['rev-parse', '--show-toplevel']).toString().trim());
   let ancestor = path.resolve(deliveryRoot);

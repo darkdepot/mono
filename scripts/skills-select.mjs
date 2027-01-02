@@ -9,7 +9,7 @@ import { loadCatalog } from './skills-catalog.mjs';
 // The product's settings with its choices file over them (MONO-545), as the stages see them.
 import { readSettings } from './settings.mjs';
 
-const git = (cwd, ...args) => execFileSync(requireWorkingGit(), args, {cwd, encoding:'utf8'});
+const git = (cwd, ...args) => execFileSync(requireWorkingGit(process.env, { cwd }), args, {cwd, encoding:'utf8'});
 const matches = (file, rule) => rule.endsWith('/') ? file.startsWith(rule) : file === rule;
 
 export function selectScenarios({indexFile, worktree, base, head = 'HEAD', hosts = ['claude','codex'], full = false, purpose = 'change'}) {

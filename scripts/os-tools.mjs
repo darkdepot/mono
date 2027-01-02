@@ -3,7 +3,9 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 
 export const DARWIN_PERL = "/usr/bin/perl";
-export const MISSING_GIT_MESSAGE = "нужен рабочий git в PATH (Xcode не требуется; установите git, например через Homebrew)";
+export const MISSING_GIT_MESSAGE = "нужен рабочий git в PATH (полный Xcode не требуется)";
+
+const DARWIN_PERL_ENV = Object.freeze({ LC_ALL: "C" });
 
 export class MissingGitError extends Error {
   constructor(message = MISSING_GIT_MESSAGE) {
@@ -11,6 +13,13 @@ export class MissingGitError extends Error {
     this.name = "MissingGitError";
     this.code = "MONO_MISSING_GIT";
   }
+}
+
+// Single entrypoint for all macOS /usr/bin/perl invocations with an isolated environment
+// so user variables like PERL5OPT, PERL5LIB, or PERL_UNICODE can never alter behavior.
+function runDarwinPerl(args, { spawn = false, ...options } = {}) {
+  const opts = { ...options, env: DARWIN_PERL_ENV };
+  return spawn ? spawnSync(DARWIN_PERL, args, opts) : execFileSync(DARWIN_PERL, args, opts);
 }
 
 // Darwin XNU LP64 constants (identical on arm64 and x86_64 per macOS SDK sys/syscall.h,
@@ -200,6 +209,7 @@ if (!flock($fh, $op)) {
   exit(75) if $!{EWOULDBLOCK} || $!{EAGAIN};
   die "flock: $!\n";
 }
+print "OK\n";
 `;
 
 export const DARWIN_SWAP_SCRIPT = String.raw`
@@ -213,6 +223,7 @@ if ($rc != 0) {
   warn "renameatx_np: $!\n";
   exit($err);
 }
+print "OK\n";
 `;
 
 function nextNulToken(buf, offset) {
@@ -290,7 +301,7 @@ export function readDarwinProcessCommands(pids) {
   const input = pids.length ? `${pids.join("\n")}\n` : "";
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const raw = execFileSync(DARWIN_PERL, ["-e", DARWIN_PROC_PROBE, "commands"], {
+      const raw = runDarwinPerl(["-e", DARWIN_PROC_PROBE, "commands"], {
         input, maxBuffer: 32 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"],
       });
       return parseDarwinCommandsOutput(raw, pids);
@@ -304,7 +315,7 @@ export function readDarwinProcessCommands(pids) {
 
 export function readDarwinProcessArgv(pids) {
   if (!pids.length) return new Map();
-  const raw = execFileSync(DARWIN_PERL, ["-e", DARWIN_PROC_PROBE, "argv"], {
+  const raw = runDarwinPerl(["-e", DARWIN_PROC_PROBE, "argv"], {
     input: `${pids.join("\n")}\n`,
     maxBuffer: 32 * 1024 * 1024,
     stdio: ["pipe", "pipe", "pipe"],
@@ -314,35 +325,43 @@ export function readDarwinProcessArgv(pids) {
 
 export function probeDarwinProcessAttemptReference(pid, references) {
   const input = Buffer.from([String(pid), ...references, ""].join("\0"), "utf8");
-  return execFileSync(DARWIN_PERL, ["-e", DARWIN_PROC_PROBE, "references"], {
+  return runDarwinPerl(["-e", DARWIN_PROC_PROBE, "references"], {
     input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
   }).trim();
 }
 
 export function probeDarwinProcessTempRoot(pid, envRoots) {
   const input = Buffer.from([String(pid), ...envRoots, ""].join("\0"), "utf8");
-  return execFileSync(DARWIN_PERL, ["-e", DARWIN_PROC_PROBE, "envRoots"], {
+  return runDarwinPerl(["-e", DARWIN_PROC_PROBE, "envRoots"], {
     input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
   }).trim();
 }
 
 export function tryDarwinDescriptorLock(fd, { exclusive = false, label = "file lock" } = {}) {
-  const lock = spawnSync(DARWIN_PERL, ["-e", DARWIN_FLOCK_SCRIPT, exclusive ? "LOCK_EX" : "LOCK_SH"], {
-    stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000,
+  const lock = runDarwinPerl(["-e", DARWIN_FLOCK_SCRIPT, exclusive ? "LOCK_EX" : "LOCK_SH"], {
+    spawn: true,
+    stdio: ["ignore", "pipe", "pipe", fd],
+    encoding: "utf8",
+    timeout: 5000,
   });
   if (lock.status === 75) return false;
-  if (lock.status !== 0) {
-    throw new Error(`${label} requires ${DARWIN_PERL} with Fcntl: ${lock.error?.message ?? (lock.stderr.trim() || lock.signal)}`);
+  if (lock.error || lock.status !== 0 || lock.stdout !== "OK\n") {
+    const detail = lock.error?.message ?? (lock.stderr?.trim() || (lock.status === 0 ? "missing completion confirmation" : lock.signal || `code ${lock.status}`));
+    throw new Error(`${label} requires ${DARWIN_PERL} with Fcntl: ${detail}`);
   }
   return true;
 }
 
 export function atomicSwapFilesDarwin(fileA, fileB) {
-  const res = spawnSync(DARWIN_PERL, ["-e", DARWIN_SWAP_SCRIPT, fileA, fileB], {
-    encoding: "utf8", timeout: 5000,
+  const res = runDarwinPerl(["-e", DARWIN_SWAP_SCRIPT, fileA, fileB], {
+    spawn: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf8",
+    timeout: 5000,
   });
-  if (res.error || res.status !== 0) {
-    throw new Error(`ошибка атомарного обмена файлов (RENAME_SWAP): ${res.error?.message || res.stderr?.trim() || "code " + res.status}`);
+  if (res.error || res.status !== 0 || res.stdout !== "OK\n") {
+    const detail = res.error?.message || res.stderr?.trim() || (res.status === 0 ? "missing completion confirmation" : `code ${res.status}`);
+    throw new Error(`ошибка атомарного обмена файлов (RENAME_SWAP): ${detail}`);
   }
 }
 
@@ -365,10 +384,10 @@ function defaultRealpath(filePath) {
 
 let cachedDefaultDeveloperDir;
 
-// Safely inspect whether macOS Apple developer tools back /usr/bin/git without
-// invoking /usr/bin/git or /usr/bin/xcrun (which would open Apple's install GUI).
+// Safely inspect whether macOS Apple developer tools back /usr/bin/<tool> without
+// invoking /usr/bin/<tool> or /usr/bin/xcrun (which would open Apple's install GUI).
 // `/usr/bin/xcode-select -p` only prints the configured developer path and never prompts.
-export function resolveDarwinDeveloperGit(env = process.env, {
+export function resolveDarwinDeveloperTool(tool, env = process.env, {
   platform = process.platform,
   runXcodeSelect,
   isExecutable,
@@ -378,7 +397,12 @@ export function resolveDarwinDeveloperGit(env = process.env, {
   const findInDevDir = (devDir) => {
     const trimmed = typeof devDir === "string" ? devDir.trim() : "";
     if (!trimmed || !path.isAbsolute(trimmed)) return null;
-    for (const rel of ["usr/bin/git", "Toolchains/XcodeDefault.xctoolchain/usr/bin/git"]) {
+    for (const rel of [
+      `usr/bin/${tool}`,
+      `Contents/Developer/usr/bin/${tool}`,
+      `Toolchains/XcodeDefault.xctoolchain/usr/bin/${tool}`,
+      `Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/${tool}`,
+    ]) {
       const candidate = path.join(trimmed, rel);
       if (isExec(candidate)) return candidate;
     }
@@ -405,30 +429,42 @@ export function resolveDarwinDeveloperGit(env = process.env, {
   return findInDevDir(devDir);
 }
 
-// Resolve a working git binary from PATH without triggering Apple's CLT install dialog.
-// On macOS, /usr/bin/git is an xcrun shim: verify backing tools via xcode-select -p before
-// accepting it, and otherwise continue scanning PATH (e.g. Homebrew git after /usr/bin).
+export function resolveDarwinDeveloperGit(env = process.env, options) {
+  return resolveDarwinDeveloperTool("git", env, options);
+}
+
+// Narrowed to one job: bypass an unbacked macOS /usr/bin/git shim without opening Apple's
+// install dialog. Non-macOS returns "git" unchanged; macOS returns "git" whenever the first
+// git on PATH is working (keeping relative-PATH/cwd semantics), returns an absolute path
+// only when skipping an unbacked /usr/bin/git shim, and returns null when no working git exists.
 export function resolveWorkingGit(env = process.env, {
   platform = process.platform,
+  cwd = process.cwd(),
   runXcodeSelect,
   isExecutable,
   realpath,
 } = {}) {
-  const dirs = String(env?.PATH ?? "").split(path.delimiter).filter(Boolean);
+  if (platform !== "darwin") return "git";
+  const hasPath = env != null && Object.prototype.hasOwnProperty.call(env, "PATH") && env.PATH !== undefined;
+  const pathValue = hasPath ? String(env.PATH) : "/usr/bin:/bin";
+  if (!pathValue) return null;
+  const dirs = pathValue.split(path.delimiter);
   const isExec = isExecutable ?? defaultIsExecutableFile;
   const resolveReal = realpath ?? defaultRealpath;
-  for (const dir of dirs) {
+  let bypassedShim = false;
+  for (const rawDir of dirs) {
+    const dir = rawDir ? path.resolve(cwd, rawDir) : path.resolve(cwd);
     const candidate = path.join(dir, "git");
     if (!isExec(candidate)) continue;
-    if (platform === "darwin") {
-      const resolved = resolveReal(candidate) ?? candidate;
-      if (candidate === "/usr/bin/git" || resolved === "/usr/bin/git") {
-        const devGit = resolveDarwinDeveloperGit(env, { platform, runXcodeSelect, isExecutable });
-        if (devGit) return devGit;
-        continue;
+    const resolved = resolveReal(candidate) ?? candidate;
+    if (candidate === "/usr/bin/git" || resolved === "/usr/bin/git") {
+      if (resolveDarwinDeveloperGit(env, { platform, runXcodeSelect, isExecutable })) {
+        return bypassedShim ? candidate : "git";
       }
+      bypassedShim = true;
+      continue;
     }
-    return candidate;
+    return bypassedShim ? candidate : "git";
   }
   return null;
 }
@@ -438,3 +474,44 @@ export function requireWorkingGit(env = process.env, options) {
   if (!gitBin) throw new MissingGitError();
   return gitBin;
 }
+
+// POSIX sh helper for remote macOS hosts (scripts/pack-machines.mjs) to select a working git
+// without executing an unbacked /usr/bin/git shim.
+export const FIND_WORKING_GIT_SHELL = `
+find_working_git() {
+  if [ "$(uname -s 2>/dev/null || :)" != "Darwin" ]; then
+    command -v git 2>/dev/null && return 0
+    return 1
+  fi
+  dev_dir="\${DEVELOPER_DIR:-}"
+  if [ -z "$dev_dir" ] && [ -x /usr/bin/xcode-select ]; then
+    dev_dir="$(/usr/bin/xcode-select -p 2>/dev/null || :)"
+  fi
+  dev_has_git=0
+  if [ -n "$dev_dir" ]; then
+    for rel in usr/bin/git Contents/Developer/usr/bin/git Toolchains/XcodeDefault.xctoolchain/usr/bin/git Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/git; do
+      if [ -f "$dev_dir/$rel" ] && [ -x "$dev_dir/$rel" ]; then dev_has_git=1; break; fi
+    done
+  fi
+  search_path="\${PATH-/usr/bin:/bin}"
+  [ -n "$search_path" ] || return 1
+  IFS=:
+  set -f
+  for d in $search_path; do
+    [ -n "$d" ] || d=.
+    cand="$d/git"
+    if [ -f "$cand" ] && [ -x "$cand" ]; then
+      real_dir="$(cd -P -- "$(dirname -- "$cand")" 2>/dev/null && pwd -P || dirname -- "$cand")"
+      real_cand="$real_dir/$(basename -- "$cand")"
+      link_target="$(readlink "$cand" 2>/dev/null || :)"
+      if [ "$cand" = "/usr/bin/git" ] || [ "$real_cand" = "/usr/bin/git" ] || [ "$link_target" = "/usr/bin/git" ]; then
+        if [ "$dev_has_git" = "1" ]; then printf '%s\\n' "$cand"; return 0; fi
+        continue
+      fi
+      printf '%s\\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+`;

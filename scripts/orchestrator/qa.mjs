@@ -49,7 +49,7 @@ function ensureDirectDir(root, issue, folder) {
 // What a release check starts from: every task and every commit without a task since the previous release.
 // Risky tasks come first, then unrecorded, then ordinary.
 export function releaseScope({ root, repo, from, to, risks }) {
-  const gitBin = requireWorkingGit();
+  const gitBin = requireWorkingGit(process.env, { cwd: repo });
   const git = (...argv) => execFileSync(gitBin, argv, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
   const sha = name => git('rev-parse', '--verify', '--end-of-options', `${name}^{commit}`);
   const base = sha(from), head = sha(to);

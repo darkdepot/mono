@@ -48,7 +48,7 @@ const formatTargetTimeout = (verb, elapsedMs, limitMs) => {
 };
 const makeCli = (defaultTimeout = CLI_TIMEOUT_MS) => {
   const cli = (command, args, options = {}) => {
-    const resolved = command === 'git' ? requireWorkingGit(options.env ?? process.env) : command;
+    const resolved = command === 'git' ? requireWorkingGit(options.env ?? process.env, { cwd: options.cwd ?? process.cwd() }) : command;
     return String(execFileSync(resolved, args, { encoding: 'utf8', timeout: defaultTimeout, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options }) ?? '').trim();
   };
   const vercel = args => { try { return cli('vercel', args); } catch (error) { // Logout and timeouts get an actionable reason; the Stop stays.
@@ -2053,7 +2053,7 @@ export async function runDeploy(command, request, clock = {}) {
 
 function defaultWorktree(cwd = process.cwd()) {
   try {
-    const gitBin = resolveWorkingGit();
+    const gitBin = resolveWorkingGit(process.env, { cwd });
     if (!gitBin) return path.resolve(cwd);
     return execFileSync(gitBin, ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || path.resolve(cwd);
   } catch {

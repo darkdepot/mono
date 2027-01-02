@@ -63,14 +63,14 @@ export function pushGitEnv(env = process.env) {
 
 function git(repo, args, env = process.env) {
   const gitEnv = cleanGitEnv(env);
-  return execFileSync(requireWorkingGit(gitEnv), ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
+  return execFileSync(requireWorkingGit(gitEnv, { cwd: repo }), ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
     { cwd: repo, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
 function gitPush(repo, args, env = process.env) {
   const gitEnv = pushGitEnv(env);
   const result = spawnSync(
-    requireWorkingGit(gitEnv),
+    requireWorkingGit(gitEnv, { cwd: repo }),
     ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", ...args],
     { cwd: repo, env: gitEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: PUSH_TIMEOUT_MS, detached: true }
   );

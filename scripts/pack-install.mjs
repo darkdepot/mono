@@ -113,8 +113,8 @@ function openReleaseRepo(options) {
   if (typeof source !== 'string' || /[\0\r\n]/u.test(source) || (!GITHUB_REMOTE_RE.test(source) && !path.isAbsolute(source)))
     throw new Error('invalid --source: expected GitHub URL or absolute path');
   const repo = fs.realpathSync(mkdtempNoIndex(os.tmpdir(), 'mono-pack-repo-'));
-  const git = releaseGit(repo, options.env);
   try {
+    const git = releaseGit(repo, options.env);
     git('init', '--bare', '-q');
     if (GITHUB_REMOTE_RE.test(source)) git('remote', 'add', 'origin', sanitizeUrlCredentials(source, options.env) ?? source);
   } catch (error) {

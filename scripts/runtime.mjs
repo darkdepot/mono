@@ -166,7 +166,7 @@ export function validateLanding(config) {
 export function changedPaths(worktree, base, head) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_NO_LAZY_FETCH: "1" });
-  return execFileSync(requireWorkingGit(env), ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", "diff", "--no-renames", "--name-only", "-z", base, head, "--"],
+  return execFileSync(requireWorkingGit(env, { cwd: worktree }), ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", "diff", "--no-renames", "--name-only", "-z", base, head, "--"],
     { cwd: worktree, env, encoding: "utf8" }).split("\0").filter(Boolean);
 }
 export function resolvedLocation(file) {

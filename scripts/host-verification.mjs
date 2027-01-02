@@ -60,7 +60,7 @@ function safeGitEnv() {
   return env;
 }
 function rejectExecutableFilters(cwd, env = safeGitEnv()) {
-  const result = spawnSync(requireWorkingGit(env), [...safeGitArgs, "config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { cwd, env, encoding: "utf8" });
+  const result = spawnSync(requireWorkingGit(env, { cwd }), [...safeGitArgs, "config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { cwd, env, encoding: "utf8" });
   requireThat([0, 1].includes(result.status), "cannot inspect repository Git filter configuration");
   requireThat(!result.stdout.split("\0").some(item => item.slice(item.indexOf("\n") + 1).trim()),
     "repository Git filters require a trusted isolation policy before privileged verification reads");
@@ -68,7 +68,7 @@ function rejectExecutableFilters(cwd, env = safeGitEnv()) {
 function git(cwd, ...args) {
   const env = safeGitEnv();
   rejectExecutableFilters(cwd, env);
-  return execFileSync(requireWorkingGit(env), [...safeGitArgs, ...args], { cwd, env, encoding: "utf8" }).trim();
+  return execFileSync(requireWorkingGit(env, { cwd }), [...safeGitArgs, ...args], { cwd, env, encoding: "utf8" }).trim();
 }
 
 export function directoryEntries(directory) {
@@ -530,6 +530,7 @@ export const RELEASE_MAC_PATTERNS = [
 export const RELEASE_MAC_RUNS = [
   ["--test", "--test-reporter=tap", "--test-concurrency=2",
     "scripts/host-verification-sandbox.test.mjs", "scripts/orphan-guard.test.mjs", "scripts/os-tools.test.mjs"],
+  ["--test", "--test-reporter=tap", "--test-name-pattern=^MONO-1518:", "scripts/pack-machines.test.mjs"],
 ];
 export const LINUX_ONLY_TESTS = ["Linux bwrap allows the checkout and private temp, and denies a neighboring write"];
 

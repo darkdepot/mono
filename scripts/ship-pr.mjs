@@ -28,7 +28,7 @@ export const SECRET_PATTERNS = [
   ['OpenAI key', /\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}/],
   ['Slack token', /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
 ];
-const git = (cwd, ...args) => execFileSync(requireWorkingGit(), args, { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }).trim();
+const git = (cwd, ...args) => execFileSync(requireWorkingGit(process.env, { cwd }), args, { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }).trim();
 // Commits that would leave the machine: everything on HEAD that no remote-tracking branch of this remote has.
 // Whole blobs of every added or changed file are read, so binary-looking files and diff attributes hide nothing.
 const MAX_BLOB = 20 * 1024 * 1024;
@@ -38,7 +38,7 @@ export function scanBlob(file, content) {
   return found;
 }
 export function unpushedSecrets(worktree, remote) {
-  const gitBin = requireWorkingGit();
+  const gitBin = requireWorkingGit(process.env, { cwd: worktree });
   const commits = git(worktree, 'rev-list', 'HEAD', '--not', `--remotes=${remote}`).split('\n').filter(Boolean);
   return commits.flatMap(commit => {
     // Raw NUL-separated output: a path may start or end with whitespace.
@@ -65,7 +65,7 @@ export function checkSecrets({ worktree, repo, remote, protection = null }) {
   return { scanned: true, protection: status, found };
 }
 function push({ worktree, repo, remote, branch, protection }) {
-  const gitBin = requireWorkingGit();
+  const gitBin = requireWorkingGit(process.env, { cwd: worktree });
   const secrets = checkSecrets({ worktree, repo, remote, protection });
   try { execFileSync(gitBin, ['push', remote, `HEAD:refs/heads/${branch}`], { cwd: worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
   catch (error) { throw new Error(`push refused: ${String(error.stderr ?? error.message).trim().slice(0, 2000)}`); }

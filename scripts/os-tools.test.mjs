@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import childProcess, { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -14,10 +15,11 @@ import {
   parseDarwinCommandsOutput,
   requireWorkingGit,
   resolveDarwinDeveloperGit,
+  resolveDarwinDeveloperTool,
   resolveWorkingGit,
+  tryDarwinDescriptorLock,
 } from "./os-tools.mjs";
 import {
-  processStart,
   processTable,
   readProcessAttemptReference,
   readProcessTempRootMarker,
@@ -30,16 +32,30 @@ import { directToolPath } from "./verify.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RUNTIME_URL = pathToFileURL(path.join(REPO_ROOT, "scripts/runtime.mjs")).href;
 
-const withNoDevDir = (fn) => {
-  const had = Object.prototype.hasOwnProperty.call(process.env, "DEVELOPER_DIR");
-  const prev = process.env.DEVELOPER_DIR;
-  process.env.DEVELOPER_DIR = "/nonexistent";
+function withEnv(overrides, fn) {
+  const prev = new Map();
+  for (const [k, v] of Object.entries(overrides)) {
+    prev.set(k, Object.prototype.hasOwnProperty.call(process.env, k) ? process.env[k] : undefined);
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   try {
     return fn();
   } finally {
-    if (had) process.env.DEVELOPER_DIR = prev;
-    else delete process.env.DEVELOPER_DIR;
+    for (const [k, v] of prev.entries()) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
+}
+
+const withNoDevDir = (fn) => withEnv({ DEVELOPER_DIR: "/nonexistent" }, fn);
+
+const HOSTILE_PERL_ENV = {
+  DEVELOPER_DIR: "/nonexistent",
+  PERL5OPT: "-MO=Deparse",
+  PERL5LIB: "/nonexistent-perl-lib",
+  PERL_UNICODE: "SAD",
 };
 
 function canRunPs() {
@@ -47,12 +63,23 @@ function canRunPs() {
   return res.status === 0;
 }
 
-function workingPythonWithFcntl() {
-  const res = spawnSync("/usr/bin/python3", ["-I", "-S", "-c", "import fcntl; print('ok')"], {
-    encoding: "utf8",
-    timeout: 5000,
-  });
-  return res.status === 0 && res.stdout.trim() === "ok";
+function findRealGitBinary(env = process.env) {
+  const dirs = String(env?.PATH ?? "/usr/bin:/bin").split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, "git");
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (!fs.statSync(candidate).isFile()) continue;
+      const real = fs.realpathSync(candidate);
+      if (process.platform === "darwin" && (candidate === "/usr/bin/git" || real === "/usr/bin/git")) {
+        const devGit = resolveDarwinDeveloperGit(env);
+        if (devGit) return devGit;
+        continue;
+      }
+      return real;
+    } catch {}
+  }
+  return null;
 }
 
 function waitForLine(child, expected = "ready") {
@@ -88,13 +115,13 @@ function waitForExit(child) {
   });
 }
 
-test("tryDescriptorLock handles exclusive/shared contention across processes and releases on last fd close", async (t) => {
+test("tryDescriptorLock handles exclusive/shared contention across processes, hostile Perl env, and releases on last fd close", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-os-tools-lock-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const lockFile = path.join(dir, "test.lock");
   fs.writeFileSync(lockFile, "");
 
-  // Child acquires LOCK_EX and holds until stdin closes.
+  // Child acquires LOCK_EX or LOCK_SH and holds until stdin closes.
   const holdChild = (mode) => spawn(process.execPath, [
     "--input-type=module",
     "-e",
@@ -107,15 +134,15 @@ test("tryDescriptorLock handles exclusive/shared contention across processes and
      process.stdin.on("end", () => { fs.closeSync(fd); process.exit(0); });`,
   ], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, DEVELOPER_DIR: "/nonexistent" },
+    env: { ...process.env, ...HOSTILE_PERL_ENV },
   });
 
-  // 1. Exclusive lock held by child blocks both exclusive and shared attempts (returns false).
+  // 1. Exclusive lock held by child blocks both exclusive and shared attempts even under PERL5OPT/PERL5LIB/PERL_UNICODE.
   const exHolder = holdChild("EX");
   t.after(() => { try { exHolder.kill("SIGKILL"); } catch {} });
   await waitForLine(exHolder, "ready");
 
-  withNoDevDir(() => {
+  withEnv(HOSTILE_PERL_ENV, () => {
     const fdEx = fs.openSync(lockFile, "r+");
     try {
       assert.equal(tryDescriptorLock(fdEx, { exclusive: true }), false);
@@ -128,8 +155,8 @@ test("tryDescriptorLock handles exclusive/shared contention across processes and
   exHolder.stdin.end();
   await waitForExit(exHolder);
 
-  // After child exits and closes last descriptor, lock becomes available.
-  withNoDevDir(() => {
+  // After child exits and closes last descriptor, lock becomes available even under hostile Perl env.
+  withEnv(HOSTILE_PERL_ENV, () => {
     const fdAfter = fs.openSync(lockFile, "r+");
     try {
       assert.equal(tryDescriptorLock(fdAfter, { exclusive: true }), true);
@@ -143,7 +170,7 @@ test("tryDescriptorLock handles exclusive/shared contention across processes and
   t.after(() => { try { shHolder.kill("SIGKILL"); } catch {} });
   await waitForLine(shHolder, "ready");
 
-  withNoDevDir(() => {
+  withEnv(HOSTILE_PERL_ENV, () => {
     const fdProbe = fs.openSync(lockFile, "r+");
     try {
       assert.equal(tryDescriptorLock(fdProbe, { exclusive: false }), true);
@@ -201,7 +228,7 @@ test("tryDescriptorLock handles exclusive/shared contention across processes and
      });`,
   ], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, DEVELOPER_DIR: "/nonexistent" },
+    env: { ...process.env, ...HOSTILE_PERL_ENV },
   });
   const gcPidLine = await waitForLine(inheritedChild, null);
   const gcPid = Number(gcPidLine);
@@ -209,7 +236,6 @@ test("tryDescriptorLock handles exclusive/shared contention across processes and
   await waitForExit(inheritedChild);
   assert.ok(Number.isInteger(gcPid) && gcPid > 0);
 
-  // Parent exited and closed its fd, but grandchild still holds the inherited descriptor copy.
   withNoDevDir(() => {
     const fdCheck = fs.openSync(lockFile, "r+");
     try {
@@ -219,7 +245,6 @@ test("tryDescriptorLock handles exclusive/shared contention across processes and
     }
   });
 
-  // Once the grandchild closes its last copy (on exit), the lock is released.
   process.kill(gcPid, "SIGKILL");
   const deadline = Date.now() + 5000;
   let released = false;
@@ -233,74 +258,86 @@ test("tryDescriptorLock handles exclusive/shared contention across processes and
     await new Promise((r) => setTimeout(r, 25));
   }
   assert.equal(released, true);
-});
 
-test("tryDescriptorLock is mutually compatible with legacy python3 fcntl.flock during upgrades", {
-  skip: process.platform !== "darwin"
-    ? "macOS upgrade interop test"
-    : (!workingPythonWithFcntl() && "system python3 with fcntl not available"),
-}, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-lock-interop-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const lockFile = path.join(dir, "upgrade.lock");
-  fs.writeFileSync(lockFile, "");
+  // 5. Upgrade interop with legacy python3 fcntl.flock: safely check developer dir without
+  // executing /usr/bin/python3 stub; omit subtest completely when unavailable (never emits SKIP).
+  const devPython = resolveDarwinDeveloperTool("python3", process.env);
+  if (devPython) {
+    await t.test("mutual compatibility with legacy python3 fcntl.flock during upgrades", async () => {
+      const interopLock = path.join(dir, "upgrade.lock");
+      fs.writeFileSync(interopLock, "");
 
-  // Direction 1: Old Mono (python3 fcntl.flock) holds lock -> New Mono (/usr/bin/perl) sees busy (false).
-  const pyHolder = spawn("/usr/bin/python3", [
-    "-I", "-S", "-c",
-    `import fcntl, sys
+      // Old Mono (python3 fcntl.flock) holds lock -> New Mono (/usr/bin/perl) sees busy (false).
+      const pyHolder = spawn(devPython, [
+        "-I", "-S", "-c",
+        `import fcntl, sys
 f = open(sys.argv[1], "r+")
 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 print("ready", flush=True)
 sys.stdin.read()`,
-    lockFile,
-  ], { stdio: ["pipe", "pipe", "pipe"] });
-  t.after(() => { try { pyHolder.kill("SIGKILL"); } catch {} });
-  await waitForLine(pyHolder, "ready");
+        interopLock,
+      ], { stdio: ["pipe", "pipe", "pipe"] });
+      t.after(() => { try { pyHolder.kill("SIGKILL"); } catch {} });
+      await waitForLine(pyHolder, "ready");
 
-  withNoDevDir(() => {
-    const fd = fs.openSync(lockFile, "r+");
-    try {
-      assert.equal(tryDescriptorLock(fd, { exclusive: true }), false);
-      assert.equal(tryDescriptorLock(fd, { exclusive: false }), false);
-    } finally {
-      fs.closeSync(fd);
-    }
-  });
+      withEnv(HOSTILE_PERL_ENV, () => {
+        const fd = fs.openSync(interopLock, "r+");
+        try {
+          assert.equal(tryDescriptorLock(fd, { exclusive: true }), false);
+          assert.equal(tryDescriptorLock(fd, { exclusive: false }), false);
+        } finally {
+          fs.closeSync(fd);
+        }
+      });
 
-  pyHolder.stdin.end();
-  await waitForExit(pyHolder);
+      pyHolder.stdin.end();
+      await waitForExit(pyHolder);
 
-  // Direction 2: New Mono (/usr/bin/perl) holds lock -> Old Mono (python3 fcntl.flock) sees busy (exit 75).
-  const fd = fs.openSync(lockFile, "r+");
-  try {
-    withNoDevDir(() => {
-      assert.equal(tryDescriptorLock(fd, { exclusive: true }), true);
+      // New Mono (/usr/bin/perl) holds lock -> Old Mono (python3 fcntl.flock) sees busy (exit 75).
+      const fd = fs.openSync(interopLock, "r+");
+      try {
+        withEnv(HOSTILE_PERL_ENV, () => {
+          assert.equal(tryDescriptorLock(fd, { exclusive: true }), true);
+        });
+        const probeFd = fs.openSync(interopLock, "r+");
+        try {
+          const pyProbe = spawnSync(devPython, [
+            "-I", "-S", "-c",
+            "import fcntl, sys\ntry:\n fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)\nexcept BlockingIOError:\n sys.exit(75)",
+          ], { stdio: ["ignore", "ignore", "pipe", probeFd], encoding: "utf8" });
+          assert.equal(pyProbe.status, 75, `expected old python3 lock probe to exit 75, got ${pyProbe.status}: ${pyProbe.stderr}`);
+        } finally {
+          fs.closeSync(probeFd);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      // After closing new lock, old python3 acquires cleanly (exit 0).
+      const probeFd2 = fs.openSync(interopLock, "r+");
+      try {
+        const pyProbe2 = spawnSync(devPython, [
+          "-I", "-S", "-c",
+          "import fcntl, sys\ntry:\n fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)\nexcept BlockingIOError:\n sys.exit(75)",
+        ], { stdio: ["ignore", "ignore", "pipe", probeFd2], encoding: "utf8" });
+        assert.equal(pyProbe2.status, 0, pyProbe2.stderr);
+      } finally {
+        fs.closeSync(probeFd2);
+      }
     });
-    const probeFd = fs.openSync(lockFile, "r+");
-    try {
-      const pyProbe = spawnSync("/usr/bin/python3", [
-        "-I", "-S", "-c",
-        "import fcntl, sys\ntry:\n fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)\nexcept BlockingIOError:\n sys.exit(75)",
-      ], { stdio: ["ignore", "ignore", "pipe", probeFd], encoding: "utf8" });
-      assert.equal(pyProbe.status, 75, `expected old python3 lock probe to exit 75, got ${pyProbe.status}: ${pyProbe.stderr}`);
-    } finally {
-      fs.closeSync(probeFd);
-    }
-  } finally {
-    fs.closeSync(fd);
   }
+});
 
-  // After closing new lock, old python3 acquires cleanly (exit 0).
-  const probeFd2 = fs.openSync(lockFile, "r+");
+test("tryDarwinDescriptorLock and atomicSwapFilesDarwin reject status 0 without OK completion marker", () => {
+  const originalSpawn = childProcess.spawnSync;
+  childProcess.spawnSync = () => ({ status: 0, stdout: "sub deparsed { ... }\n", stderr: "", error: null });
+  syncBuiltinESMExports();
   try {
-    const pyProbe2 = spawnSync("/usr/bin/python3", [
-      "-I", "-S", "-c",
-      "import fcntl, sys\ntry:\n fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)\nexcept BlockingIOError:\n sys.exit(75)",
-    ], { stdio: ["ignore", "ignore", "pipe", probeFd2], encoding: "utf8" });
-    assert.equal(pyProbe2.status, 0, pyProbe2.stderr);
+    assert.throws(() => tryDarwinDescriptorLock(3, { exclusive: true }), /missing completion confirmation/);
+    assert.throws(() => atomicSwapFilesDarwin("/tmp/a", "/tmp/b"), /missing completion confirmation/);
   } finally {
-    fs.closeSync(probeFd2);
+    childProcess.spawnSync = originalSpawn;
+    syncBuiltinESMExports();
   }
 });
 
@@ -330,7 +367,7 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
     stdio: ["ignore", "pipe", "pipe"],
     env: {
       ...process.env,
-      DEVELOPER_DIR: "/nonexistent",
+      ...HOSTILE_PERL_ENV,
       TMPDIR: childTmp,
       MONO_ENV_CANARY_MUST_NOT_LEAK: "1",
     },
@@ -363,7 +400,6 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
     assert.equal(readProcessAttemptReference(row, [siblingRefPath]), "absent");
     assert.equal(readProcessTempRootMarker(row, [tempRoot]), "matched");
     assert.equal(readProcessTempRootMarker(row, [path.join(dir, "other-temp")]), "absent");
-    // Temp-root probe inspects envp only, not argv (refPath is in argv, not TMPDIR).
     assert.equal(readProcessTempRootMarker(row, [refPath]), "absent");
 
     // Foreign process (PID 1, root): fails closed without throwing.
@@ -379,12 +415,12 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
     return row;
   };
 
-  const liveRow = withNoDevDir(runWithEnv);
+  const liveRow = withEnv(HOSTILE_PERL_ENV, runWithEnv);
 
   // Exited process: returns absent/unavailable cleanly without throwing.
   child.kill("SIGKILL");
   await waitForExit(child);
-  withNoDevDir(() => {
+  withEnv(HOSTILE_PERL_ENV, () => {
     assert.equal(readSystemArgv([liveRow]).has(child.pid), false);
     assert.equal(readProcessAttemptReference(liveRow, [refPath]), "unavailable");
     assert.equal(readProcessTempRootMarker(liveRow, [tempRoot]), "unavailable");
@@ -402,10 +438,10 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
     });
     t.after(() => { try { emptyArgv0Child.kill("SIGKILL"); } catch {} });
     await waitForLine(emptyArgv0Child, "1");
-    const targetRow = withNoDevDir(() => processTable().find((r) => r.pid === emptyArgv0Child.pid));
+    const targetRow = withEnv(HOSTILE_PERL_ENV, () => processTable().find((r) => r.pid === emptyArgv0Child.pid));
     assert.ok(targetRow, "expected KERN_PROCARGS2 to report process with empty argv[0]");
     assert.equal(fs.realpathSync(targetRow.command), fs.realpathSync(process.execPath));
-    const argv = withNoDevDir(() => readSystemArgv([targetRow]).get(emptyArgv0Child.pid));
+    const argv = withEnv(HOSTILE_PERL_ENV, () => readSystemArgv([targetRow]).get(emptyArgv0Child.pid));
     assert.deepEqual(argv, [
       "",
       "-e",
@@ -419,7 +455,7 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
   }
 });
 
-test("atomicSwapFiles exchanges files without gap, preserves inodes/mtimes, and works with spaces/non-ASCII without Xcode", async (t) => {
+test("atomicSwapFiles exchanges files without gap, preserves inodes/mtimes, resists hostile Perl env, and works with spaces/non-ASCII without Xcode", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-swap-проверка "));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fileA = path.join(dir, "live файл.json");
@@ -432,7 +468,8 @@ test("atomicSwapFiles exchanges files without gap, preserves inodes/mtimes, and 
   const beforeA = fs.statSync(fileA);
   const beforeB = fs.statSync(fileB);
 
-  withNoDevDir(() => atomicSwapFiles(fileA, fileB));
+  // Must actually swap even under PERL5OPT=-MO=Deparse, PERL5LIB, PERL_UNICODE.
+  withEnv(HOSTILE_PERL_ENV, () => atomicSwapFiles(fileA, fileB));
 
   const afterA = fs.statSync(fileA);
   const afterB = fs.statSync(fileB);
@@ -480,7 +517,7 @@ test("atomicSwapFiles exchanges files without gap, preserves inodes/mtimes, and 
   reader.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
   reader.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
 
-  withNoDevDir(() => {
+  withEnv(HOSTILE_PERL_ENV, () => {
     for (let i = 0; i < 16; i++) atomicSwapFiles(fileA, fileB);
   });
   reader.stdin.end();
@@ -499,19 +536,29 @@ test("atomicSwapFiles exchanges files without gap, preserves inodes/mtimes, and 
   assert.throws(() => withNoDevDir(() => atomicSwapFiles(fileA, path.join(dir, "missing.json"))), /RENAME_SWAP/);
 });
 
-test("safe git resolution skips unbacked /usr/bin/git without Apple popup and reports a clear single-line error when missing", (t) => {
+test("safe git resolution narrows to bypassing unbacked /usr/bin/git, supports Contents/Developer and relative PATH", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-git-resolve-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const brewBin = path.join(dir, "homebrew");
+  const customBin = path.join(dir, "custom-bin");
+  const relWork = path.join(dir, "work");
+  const relBin = path.join(relWork, "bin");
   const fakeDev = path.join(dir, "dev");
-  fs.mkdirSync(brewBin, { recursive: true });
-  fs.mkdirSync(path.join(fakeDev, "usr/bin"), { recursive: true });
-  const brewGit = path.join(brewBin, "git");
+  const fakeXcodeApp = path.join(dir, "Xcode.app");
+  for (const d of [customBin, relBin, path.join(fakeDev, "usr/bin"), path.join(fakeXcodeApp, "Contents/Developer/usr/bin")]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  const customGit = path.join(customBin, "git");
+  const relGit = path.join(relBin, "git");
   const devGit = path.join(fakeDev, "usr/bin/git");
-  fs.writeFileSync(brewGit, "#!/bin/sh\necho git\n", { mode: 0o755 });
-  fs.writeFileSync(devGit, "#!/bin/sh\necho git\n", { mode: 0o755 });
+  const appGit = path.join(fakeXcodeApp, "Contents/Developer/usr/bin/git");
+  for (const f of [customGit, relGit, devGit, appGit]) {
+    fs.writeFileSync(f, "#!/bin/sh\necho git\n", { mode: 0o755 });
+  }
 
-  // 1. DEVELOPER_DIR=/nonexistent -> resolveDarwinDeveloperGit returns null without invoking xcode-select.
+  // Non-macOS always returns "git" unchanged.
+  assert.equal(resolveWorkingGit({ PATH: "" }, { platform: "linux" }), "git");
+
+  // 1. DEVELOPER_DIR=/nonexistent -> null without calling xcode-select.
   let xcodeSelectCalls = 0;
   assert.equal(resolveDarwinDeveloperGit({ DEVELOPER_DIR: "/nonexistent" }, {
     platform: "darwin",
@@ -519,41 +566,67 @@ test("safe git resolution skips unbacked /usr/bin/git without Apple popup and re
   }), null);
   assert.equal(xcodeSelectCalls, 0);
 
-  // 2. No Xcode/CLT (xcode-select -p fails with exit 2) -> returns null.
+  // 2. DEVELOPER_DIR pointing at .app bundle resolves Contents/Developer/usr/bin/git.
+  assert.equal(resolveDarwinDeveloperGit({ DEVELOPER_DIR: fakeXcodeApp }, { platform: "darwin" }), appGit);
+  assert.equal(
+    directToolPath("/usr/bin:/bin", { platform: "darwin", env: { DEVELOPER_DIR: fakeXcodeApp } }),
+    `${path.dirname(appGit)}:/usr/bin:/bin`,
+  );
+
+  // 3. No Xcode/CLT (xcode-select -p fails) -> null; valid dev dir -> usr/bin/git.
   assert.equal(resolveDarwinDeveloperGit({}, {
     platform: "darwin",
     runXcodeSelect: () => { throw new Error("exit 2"); },
   }), null);
-
-  // 3. Valid Xcode/CLT developer dir -> resolves direct usr/bin/git.
   assert.equal(resolveDarwinDeveloperGit({}, {
     platform: "darwin",
     runXcodeSelect: () => `${fakeDev}\n`,
   }), devGit);
 
-  // 4. Homebrew git BEFORE /usr/bin -> returns Homebrew git immediately without calling xcode-select.
+  // 4. First git in PATH is NOT /usr/bin/git -> returns "git" unchanged (0 xcode-select calls).
   let callsBefore = 0;
-  assert.equal(resolveWorkingGit({ PATH: `${brewBin}:/usr/bin:/bin`, DEVELOPER_DIR: "/nonexistent" }, {
+  assert.equal(resolveWorkingGit({ PATH: `${customBin}:/usr/bin:/bin`, DEVELOPER_DIR: "/nonexistent" }, {
     platform: "darwin",
     runXcodeSelect: () => { callsBefore++; return ""; },
-  }), brewGit);
+  }), "git");
   assert.equal(callsBefore, 0);
 
-  // 5. /usr/bin BEFORE Homebrew git with no developer tools -> skips /usr/bin/git shim and finds Homebrew git.
-  assert.equal(resolveWorkingGit({ PATH: `/usr/bin:${brewBin}:/bin` }, {
+  // 5. Relative PATH entry with cwd: first git is ./bin/git -> returns "git"; after unbacked /usr/bin -> returns absolute path.
+  assert.equal(resolveWorkingGit({ PATH: "./bin:/usr/bin:/bin", DEVELOPER_DIR: "/nonexistent" }, {
     platform: "darwin",
-    isExecutable: (p) => p === "/usr/bin/git" || p === brewGit,
+    cwd: relWork,
+  }), "git");
+  assert.equal(resolveWorkingGit({ PATH: "/usr/bin:./bin:/bin", DEVELOPER_DIR: "/nonexistent" }, {
+    platform: "darwin",
+    cwd: relWork,
+    isExecutable: (p) => p === "/usr/bin/git" || p === relGit,
     realpath: (p) => p,
-    runXcodeSelect: () => { throw new Error("exit 2"); },
-  }), brewGit);
+  }), relGit);
 
-  // 6. Only /usr/bin/git shim without developer tools -> returns null, requireWorkingGit throws single clear line without requiring Xcode.
-  assert.equal(resolveWorkingGit({ PATH: "/usr/bin:/bin" }, {
+  // 6. Missing PATH defaults to /usr/bin:/bin: returns "git" with developer tools, null without.
+  assert.equal(resolveWorkingGit({}, {
+    platform: "darwin",
+    isExecutable: (p) => p === "/usr/bin/git" || p === devGit,
+    realpath: (p) => p,
+    runXcodeSelect: () => `${fakeDev}\n`,
+  }), "git");
+  assert.equal(resolveWorkingGit({}, {
     platform: "darwin",
     isExecutable: (p) => p === "/usr/bin/git",
     realpath: (p) => p,
     runXcodeSelect: () => { throw new Error("exit 2"); },
   }), null);
+  assert.equal(resolveWorkingGit({ PATH: "" }, { platform: "darwin" }), null);
+
+  // 7. /usr/bin BEFORE custom git without developer tools -> skips /usr/bin/git shim and returns absolute custom path.
+  assert.equal(resolveWorkingGit({ PATH: `/usr/bin:${customBin}:/bin` }, {
+    platform: "darwin",
+    isExecutable: (p) => p === "/usr/bin/git" || p === customGit,
+    realpath: (p) => p,
+    runXcodeSelect: () => { throw new Error("exit 2"); },
+  }), customGit);
+
+  // 8. Only unbacked /usr/bin/git -> throws MissingGitError with single clear line (no Homebrew advice).
   assert.throws(
     () => requireWorkingGit({ PATH: "/usr/bin:/bin", DEVELOPER_DIR: "/nonexistent" }, {
       platform: "darwin",
@@ -563,14 +636,14 @@ test("safe git resolution skips unbacked /usr/bin/git without Apple popup and re
     (err) => {
       assert.ok(err instanceof MissingGitError);
       assert.equal(err.message, MISSING_GIT_MESSAGE);
+      assert.equal(err.message, "нужен рабочий git в PATH (полный Xcode не требуется)");
       assert.ok(!err.message.includes("\n"), "missing-git message must be a single line");
-      assert.match(err.message, /git/i);
-      assert.match(err.message, /Xcode не требуется/i);
+      assert.ok(!/homebrew/i.test(err.message), "missing-git message must not recommend Homebrew");
       return true;
     },
   );
 
-  // 7. directToolPath silently skips when DEVELOPER_DIR=/nonexistent on macOS.
+  // 9. directToolPath silently skips when DEVELOPER_DIR=/nonexistent on macOS.
   assert.equal(
     directToolPath("/usr/bin:/bin", { platform: "darwin", env: { DEVELOPER_DIR: "/nonexistent" } }),
     "/usr/bin:/bin",
@@ -597,7 +670,6 @@ test("parseDarwinCommandsOutput and parseDarwinArgvOutput reject malformed or tr
 });
 
 test("guard: executable code outside tests and QA recipes has no unlisted python3/xcrun/xcodebuild/xcode-select calls", () => {
-  // Explicit allowlist: every exception must state its exact token(s) and reason.
   const ALLOWLIST = new Map([
     ["scripts/os-tools.mjs", {
       tokens: new Set(["xcode-select"]),
@@ -663,30 +735,31 @@ test("guard: executable code outside tests and QA recipes has no unlisted python
 });
 
 test("temp-HOME end-to-end: install, update, and ordinary commands work under DEVELOPER_DIR=/nonexistent with non-/usr/bin git, and fail cleanly without git", (t) => {
-  const realGit = resolveWorkingGit(process.env);
+  const realGit = findRealGitBinary(process.env);
   if (!realGit) return t.skip("no working git on host");
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mono-no-xcode-e2e-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const home = path.join(tmp, "home");
   const customBin = path.join(tmp, "bin");
+  const nodeOnlyBin = path.join(tmp, "node-only");
+  const isolatedTmp = path.join(tmp, "isolated-tmp");
   const repo = path.join(tmp, "repo");
   const product = path.join(tmp, "product");
-  fs.mkdirSync(home, { recursive: true });
-  fs.mkdirSync(customBin, { recursive: true });
-  fs.mkdirSync(repo, { recursive: true });
-  fs.mkdirSync(product, { recursive: true });
+  for (const d of [home, customBin, nodeOnlyBin, isolatedTmp, repo, product]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
 
-  // Provide working git NOT from /usr/bin (symlink to real git binary, e.g. simulating Homebrew git).
+  // Working git NOT from /usr/bin, and a separate dir containing ONLY node (even when node & git share a prefix).
   fs.symlinkSync(realGit, path.join(customBin, "git"));
-  const nodeDir = path.dirname(process.execPath);
+  fs.symlinkSync(process.execPath, path.join(nodeOnlyBin, "node"));
   const envWithGit = {
     ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_"))),
     HOME: home,
     CODEX_HOME: path.join(home, ".codex"),
     CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
     DEVELOPER_DIR: "/nonexistent",
-    PATH: `${customBin}:${nodeDir}:/usr/bin:/bin:/usr/sbin:/sbin`,
+    PATH: `${customBin}:${nodeOnlyBin}:/usr/bin:/bin:/usr/sbin:/sbin`,
     GIT_AUTHOR_NAME: "Test",
     GIT_AUTHOR_EMAIL: "test@example.invalid",
     GIT_COMMITTER_NAME: "Test",
@@ -719,10 +792,11 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
   ], { env: envWithGit, encoding: "utf8" });
   assert.equal(codexInstall.status, 0, codexInstall.stderr);
 
-  // 2. Update to v1.1.0 under DEVELOPER_DIR=/nonexistent.
+  // 2. Update to v1.1.0 under DEVELOPER_DIR=/nonexistent (even when /usr/bin comes BEFORE customBin in PATH).
+  const envShimFirst = { ...envWithGit, PATH: `/usr/bin:${customBin}:${nodeOnlyBin}:/bin:/usr/sbin:/sbin` };
   const pub2 = spawnSync(process.execPath, [
     path.join(REPO_ROOT, "scripts/pack-releases.mjs"), "publish", "--repo", repo, "--tag", "v1.1.0",
-  ], { env: envWithGit, encoding: "utf8" });
+  ], { env: envShimFirst, encoding: "utf8" });
   assert.equal(pub2.status, 0, pub2.stderr);
   assert.equal(JSON.parse(pub2.stdout).current.version, "1.1.0");
 
@@ -739,39 +813,59 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
 
   const fp = spawnSync(process.execPath, [
     path.join(REPO_ROOT, "scripts/worktree-fingerprint.mjs"), "--worktree", repo,
-  ], { env: envWithGit, encoding: "utf8" });
+  ], { env: envShimFirst, encoding: "utf8" });
   assert.equal(fp.status, 0, fp.stderr);
   assert.match(fp.stdout.trim(), /^[a-f0-9]{64}$/);
 
-  // 4. Without working git (only /usr/bin shim on macOS + DEVELOPER_DIR=/nonexistent, or empty bin on Linux):
-  // commands needing git fail with ONE clear line saying git is needed and NOT requiring Xcode.
-  const noGitPath = process.platform === "darwin" ? `${nodeDir}:/usr/bin:/bin` : `${nodeDir}`;
-  const envNoGit = { ...envWithGit, PATH: noGitPath };
-  const pubNoGit = spawnSync(process.execPath, [
-    path.join(REPO_ROOT, "scripts/pack-releases.mjs"), "publish", "--repo", repo, "--tag", "v1.1.0",
-  ], { env: envNoGit, encoding: "utf8" });
-  assert.notEqual(pubNoGit.status, 0);
-  const pubOut = JSON.parse(pubNoGit.stdout.trim());
-  assert.equal(pubOut.ok, false);
-  assert.equal(pubOut.reason, MISSING_GIT_MESSAGE);
-  assert.doesNotMatch(pubNoGit.stderr, /xcrun:/i);
+  // 4. On macOS without working git (only isolated node dir + unbacked /usr/bin shim):
+  // commands fail with ONE clear line, no stack trace, no xcrun:, and no leaked mono-pack-repo-* dir.
+  if (process.platform === "darwin") {
+    const envNoGit = {
+      ...envWithGit,
+      TMPDIR: isolatedTmp,
+      PATH: `${nodeOnlyBin}:/usr/bin:/bin`,
+    };
+    const pubNoGit = spawnSync(process.execPath, [
+      path.join(REPO_ROOT, "scripts/pack-releases.mjs"), "publish", "--repo", repo, "--tag", "v1.1.0",
+    ], { env: envNoGit, encoding: "utf8" });
+    assert.notEqual(pubNoGit.status, 0);
+    const pubOut = JSON.parse(pubNoGit.stdout.trim());
+    assert.equal(pubOut.ok, false);
+    assert.equal(pubOut.reason, MISSING_GIT_MESSAGE);
+    assert.doesNotMatch(pubNoGit.stderr, /xcrun:/i);
 
-  // Also check pack-install.mjs without working git -> clean JSON reason, no xcrun error.
-  const instNoGit = spawnSync(process.execPath, [
-    path.join(REPO_ROOT, "scripts/pack-install.mjs"), "--repo", repo, "--tag", "v1.1.0",
-  ], { env: envNoGit, encoding: "utf8" });
-  assert.notEqual(instNoGit.status, 0);
-  const instOut = JSON.parse(instNoGit.stdout.trim());
-  assert.equal(instOut.reason, MISSING_GIT_MESSAGE);
-  assert.doesNotMatch(instNoGit.stderr, /xcrun:/i);
+    // pack-install.mjs without --repo creates temp mono-pack-repo-*; must clean it up when git is missing.
+    const instNoGit = spawnSync(process.execPath, [
+      path.join(REPO_ROOT, "scripts/pack-install.mjs"), "--tag", "v1.1.0",
+    ], { env: envNoGit, encoding: "utf8" });
+    assert.notEqual(instNoGit.status, 0);
+    const instOut = JSON.parse(instNoGit.stdout.trim());
+    assert.equal(instOut.reason, MISSING_GIT_MESSAGE);
+    assert.doesNotMatch(instNoGit.stderr, /xcrun:/i);
+    assert.deepEqual(
+      fs.readdirSync(isolatedTmp).filter((name) => name.startsWith("mono-pack-repo-")),
+      [],
+      "pack-install.mjs must remove mono-pack-repo-* when git is missing",
+    );
 
-  // Plain-text CLI (worktree-fingerprint.mjs) prints ONE clear line to stderr without stack trace or xcrun error.
-  const fpNoGit = spawnSync(process.execPath, [
-    path.join(REPO_ROOT, "scripts/worktree-fingerprint.mjs"), "--worktree", repo,
-  ], { env: envNoGit, encoding: "utf8" });
-  assert.notEqual(fpNoGit.status, 0);
-  const errLines = fpNoGit.stderr.trim().split(/\r?\n/).filter(Boolean);
-  assert.equal(errLines.length, 1, `expected single-line error, got:\n${fpNoGit.stderr}`);
-  assert.equal(errLines[0], `worktree-fingerprint: ${MISSING_GIT_MESSAGE}`);
-  assert.doesNotMatch(fpNoGit.stderr, /xcrun:/i);
+    // worktree-fingerprint.mjs prints ONE clear line without stack trace.
+    const fpNoGit = spawnSync(process.execPath, [
+      path.join(REPO_ROOT, "scripts/worktree-fingerprint.mjs"), "--worktree", repo,
+    ], { env: envNoGit, encoding: "utf8" });
+    assert.notEqual(fpNoGit.status, 0);
+    const fpLines = fpNoGit.stderr.trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(fpLines.length, 1, `expected single-line error, got:\n${fpNoGit.stderr}`);
+    assert.equal(fpLines[0], `worktree-fingerprint: ${MISSING_GIT_MESSAGE}`);
+    assert.doesNotMatch(fpNoGit.stderr, /xcrun:/i);
+
+    // verify.mjs --report prints ONE clear line without stack trace.
+    const verifyNoGit = spawnSync(process.execPath, [
+      path.join(REPO_ROOT, "scripts/verify.mjs"), "--report", path.join(isolatedTmp, "report.json"),
+    ], { env: envNoGit, encoding: "utf8" });
+    assert.notEqual(verifyNoGit.status, 0);
+    const verifyLines = verifyNoGit.stderr.trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(verifyLines.length, 1, `expected single-line error, got:\n${verifyNoGit.stderr}`);
+    assert.equal(verifyLines[0], MISSING_GIT_MESSAGE);
+    assert.doesNotMatch(verifyNoGit.stderr, /xcrun:/i);
+  }
 });

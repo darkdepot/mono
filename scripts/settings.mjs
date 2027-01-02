@@ -267,7 +267,7 @@ export function readBaseConfig(worktree, base, file = CONFIG_FILE, missing = {})
   if (!/^[a-f0-9]{40}$/.test(base)) throw new Error('models: immutable base commit required');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
-  const gitBin = requireWorkingGit(env);
+  const gitBin = requireWorkingGit(env, { cwd: worktree });
   const git = args => execFileSync(gitBin, ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false', ...args], { cwd: worktree, env, encoding: 'utf8' });
   const pair = CONFIG_PAIRS[0].indexOf(file);
   if (pair >= 0) {

@@ -776,7 +776,7 @@ export function detectWarmCacheKeepPatterns(files) {
 }
 
 export function prepareWarmVerificationCheckout(checkout, objects, head, { gitArgs, gitEnv }) {
-  const gitBin = requireWorkingGit(gitEnv);
+  const gitBin = requireWorkingGit(gitEnv, { cwd: checkout });
   const runGit = (...args) => execFileSync(gitBin, [...gitArgs, ...args], {
     cwd: checkout,
     env: gitEnv,

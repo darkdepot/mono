@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { parseGithubRepo, readAndValidateReleaseRecord, releaseVerificationFile, resolveCommit, resolveTree } from './pack-release.mjs';
 import { monoHome, monoHomeShell } from './mono-home.mjs';
+import { FIND_WORKING_GIT_SHELL, MISSING_GIT_MESSAGE } from './os-tools.mjs';
 
 const SSH_TIMEOUT_MS = 15 * 60_000;
 // Set for the remote command, so machines that list each other do not start an endless exchange.
@@ -65,12 +66,14 @@ function deliveryScript(machine, request, { commit, tree, url, record }, copy) {
     ...(machine.args ?? []),
   ];
   return `
+${FIND_WORKING_GIT_SHELL}
+git_bin="$(find_working_git)" || { echo ${quote(MISSING_GIT_MESSAGE)} >&2; exit 1; }
 copy="$mono/release-copies/${copy}"
 mkdir -p "\${copy%/*}"
 mkdir "$copy"
 trap 'rm -rf "$copy"' EXIT # nobody else knows this new folder until the request exists
-git clone -q --branch ${quote(request.tag)} ${quote(url)} "$copy" >&2
-[ "$(git -C "$copy" rev-parse HEAD)" = ${commit} ] || { echo ${quote(`${request.tag} на GitHub указывает на другой коммит`)} >&2; exit 1; }
+"$git_bin" clone -q --branch ${quote(request.tag)} ${quote(url)} "$copy" >&2
+[ "$("$git_bin" -C "$copy" rev-parse HEAD)" = ${commit} ] || { echo ${quote(`${request.tag} на GitHub указывает на другой коммит`)} >&2; exit 1; }
 ${record ? `records=${remoteRoot(machine)}/landing/release-verification
 mkdir -p "$records"
 (umask 077; printf '%s\\n' ${quote(record)} > "$records/.${file}.$$")

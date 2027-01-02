@@ -153,7 +153,7 @@ export function extractReleaseNotes(changelog, version) {
 }
 
 export function releaseNotes(repo, tag) {
-  const gitBin = requireWorkingGit();
+  const gitBin = requireWorkingGit(process.env, { cwd: repo });
   const git = (...args) => execFileSync(gitBin, args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const ref = `refs/tags/${tag}`;
   let commit;
