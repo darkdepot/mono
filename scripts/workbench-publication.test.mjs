@@ -28,7 +28,7 @@ import { pathToFileURL } from 'node:url';
 import { RELEASED_COMPACTION_HOOK_SOURCE } from './test-fixtures/released-compaction-hook.mjs';
 import { installPack } from './pack-install.mjs';
 import { registerAntigravityPackRoot } from './workbench-install.mjs';
-import { AGY_INSTALL_METADATA } from './pack-catalog.mjs';
+import { AGY_INSTALL_METADATA, detectInstalledAgents } from './pack-catalog.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
 
@@ -431,4 +431,58 @@ test('Transitioning chat refusals never advise opening a new chat (T2 item 10), 
 
   // NOT_INSTALLED retains "откройте новый чат" because Mono is not installed yet (adoption cannot help).
   assert.match(NOT_INSTALLED, /откройте новый чат/u);
+});
+
+test('MONO-1520: Codex-only Workbench publication succeeds with empty Claude profiles and empty agent dirs do not count as installed', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pub-one-agent-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const monoRoot = monoStateRoot(dir);
+  fs.mkdirSync(path.join(monoRoot, 'workbench'), { recursive: true });
+  fs.mkdirSync(path.join(monoRoot, 'landing/install'), { recursive: true });
+  fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
+  fs.mkdirSync(path.join(dir, '.codex'), { recursive: true });
+
+  // U1: empty .claude / .codex directories without executables on PATH do not count as installed agents.
+  const emptyBin = path.join(dir, 'empty-bin');
+  fs.mkdirSync(emptyBin, { recursive: true });
+  assert.deepEqual(detectInstalledAgents({ PATH: emptyBin, HOME: dir }, dir), {
+    claude: false, codex: false, agy: false,
+  });
+
+  const ready = {
+    productRoot: null,
+    packRoot: null,
+    packRoots: {},
+    mode: 'work',
+    version: '1.2.0',
+    products: [],
+    owners: [],
+    connectors: {},
+  };
+  const readyFile = path.join(monoRoot, 'workbench/ready.json');
+  atomicJson(readyFile, ready);
+  const readyBytes = fs.readFileSync(readyFile, 'utf8');
+
+  const pub = preparePublication({
+    root: monoRoot,
+    home: dir,
+    mode: 'work',
+    ready,
+    readyBytes,
+    packSha256: 'c'.repeat(40),
+    previousPublication: null,
+    codexDeferred: true,
+  });
+  assert.equal(pub.number, 1);
+  assert.deepEqual(pub.profiles, []);
+  assert.deepEqual(pub.packRoots, {});
+  assert.equal(pub.ready, false);
+
+  const readyPub = markPublicationReady({ root: monoRoot, home: dir, mode: 'work' });
+  assert.equal(readyPub.ready, true);
+  assert.deepEqual(readyPub.profiles, []);
+
+  const readBack = readPublication(monoRoot, { home: dir, mode: 'work', allowLegacyPub0: false });
+  assert.equal(readBack.ready, true);
+  assert.deepEqual(readBack.profiles, []);
 });

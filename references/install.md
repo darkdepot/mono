@@ -112,10 +112,14 @@ and never invokes real `agy` under a temporary `HOME`.
 
 ## Plugin Updates
 
-The Mono session installs a merged, tagged release `v<VERSION>` in every place:
-each Claude Code profile and Codex, plus an optional Antigravity step
-(`~/.gemini/config`, opt-in via `--antigravity` or `--antigravity-only`; skipped
-cleanly when `agy` is absent). Follow this
+The Mono session installs a merged, tagged release `v<VERSION>` for every
+available agent on `PATH` — one agent (`claude` or `codex`) is enough: all
+Claude Code profiles when `claude` is installed, and the active Codex home when
+`codex` is installed, plus an optional Antigravity step (`~/.gemini/config`,
+opt-in via `--antigravity` or `--antigravity-only`; skipped cleanly when `agy`
+is absent). If a second agent is added later, the next install or update picks
+it up; if a previously installed agent's program disappears from `PATH`, the
+installer refuses explicitly naming it. Follow this
 file in a verified checkout of the release tag. Use that checkout's installer
 for the first release with QA publication admission, including when updating
 from an older installed pack.
@@ -476,7 +480,12 @@ verify both user and project scope, even if they share a cache. A mixed
 upgrade needs admission. The journal keeps both original versions and
 the previous marketplace settings. Leave unrelated project paths alone.
 Keep the same profile exclusions when repeating the full command.
-At least one Claude profile and the active Codex home are required. Antigravity
+One installed agent is enough: either Claude Code (all Claude profiles of this
+machine when `claude` is on `PATH`) or Codex (the active `CODEX_HOME` when
+`codex` is on `PATH`). An empty `.claude` or `.codex` folder without its program
+does not count as an installed agent; if a previously installed agent's program
+disappears from `PATH`, the installer refuses explicitly naming it instead of
+silently dropping the agent. Antigravity
 is a separate opt-in step (`--antigravity` or `--antigravity-only`) outside the
 Claude/Codex transaction, rollback journals and Claude Workbench launch check;
 errors in the Antigravity step are reported in `result.antigravity` and never

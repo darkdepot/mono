@@ -6124,3 +6124,278 @@ test('MONO-1484: upgrade over live old watcher, no watcher, and live old worker 
     });
   }
 });
+
+function pathWithoutRealAgents(bin) {
+  const kept = [], omitted = [];
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    const hasAgent = ['claude', 'codex', 'agy'].some(tool => {
+      const candidate = path.join(dir, tool);
+      try { fs.accessSync(candidate, fs.constants.X_OK); return fs.statSync(candidate).isFile(); } catch { return false; }
+    });
+    if (hasAgent) omitted.push(dir); else kept.push(dir);
+  }
+  for (const tool of [path.basename(process.execPath), 'git', 'tar', 'sh', 'bash', 'lsof', 'ps']) {
+    const existsInKept = kept.some(dir => {
+      try { fs.accessSync(path.join(dir, tool), fs.constants.X_OK); return fs.statSync(path.join(dir, tool)).isFile(); } catch { return false; }
+    });
+    if (existsInKept || fs.existsSync(path.join(bin, tool))) continue;
+    for (const dir of omitted) {
+      const source = path.join(dir, tool);
+      try {
+        fs.accessSync(source, fs.constants.X_OK);
+        if (fs.statSync(source).isFile()) { fs.symlinkSync(source, path.join(bin, tool)); break; }
+      } catch { /* absent */ }
+    }
+  }
+  return [bin, ...kept].join(path.delimiter);
+}
+
+test('MONO-1520: Codex-only install and upgrade succeed, Mono opens in Codex, and .claude is never created', async t => {
+  const f = workbenchFixture(t);
+  for (const dir of f.profiles) fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(f.env.CODEX_HOME, { recursive: true, force: true });
+  fs.rmSync(path.join(f.bin, 'claude'), { force: true });
+  f.env.PATH = pathWithoutRealAgents(f.bin);
+
+  const r1 = await f.run({ tag: 'v1.2.0' });
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  assert.deepEqual(r1.places.map(p => [p.kind, p.place, p.actual, p.verified]), [
+    ['codex', f.env.CODEX_HOME, '1.2.0', true],
+  ]);
+  assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, '.claude must not be created');
+  assert.equal(fs.existsSync(path.join(f.home, '.claude-second')), false);
+  const ready1 = read(f.ready);
+  assert.equal(ready1.mode, 'work');
+  assert.equal(ready1.version, '1.2.0');
+  assert.equal(ready1.packRoot, null);
+  assert.deepEqual(ready1.packRoots, {});
+  assert.equal(releaseCheck(f, r1, '1.2.0').status, 0);
+
+  // Mono opens in Codex via mono-entry resolver without Claude.
+  const resolver = path.join(f.env.CODEX_HOME, 'skills/mono-entry/resolve.mjs');
+  assert.equal(fs.existsSync(resolver), true);
+  const opened1 = JSON.parse(execFileSync(process.execPath, [resolver, 'resolve', '--surface', 'cli', '--skill', 'ship'], {
+    env: f.env, encoding: 'utf8',
+  }));
+  assert.equal(opened1.ok, true, JSON.stringify(opened1));
+  assert.equal(opened1.version, '1.2.0');
+  assert.equal(fs.existsSync(opened1.skillPath), true);
+
+  // Upgrade to next version with only Codex (and verify an empty .claude folder does not count as Claude).
+  fs.mkdirSync(path.join(f.home, '.claude'), { recursive: true });
+  addRelease(f, '1.3.0');
+  const r2 = await f.run({ tag: 'v1.3.0' });
+  assert.equal(r2.code, 0, JSON.stringify(r2));
+  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
+  assert.deepEqual(r2.places.map(p => [p.kind, p.place, p.actual, p.verified]), [
+    ['codex', f.env.CODEX_HOME, '1.3.0', true],
+  ]);
+  assert.deepEqual(fs.readdirSync(path.join(f.home, '.claude')), [], 'empty .claude dir must stay untouched');
+  const opened2 = JSON.parse(execFileSync(process.execPath, [resolver, 'resolve', '--surface', 'cli', '--skill', 'ship'], {
+    env: f.env, encoding: 'utf8',
+  }));
+  assert.equal(opened2.ok, true, JSON.stringify(opened2));
+  assert.equal(opened2.version, '1.3.0');
+
+  // Cannot exclude active Codex when Codex is the installed agent.
+  const refusedExclude = await f.run({ tag: 'v1.3.0', removePlaces: [f.env.CODEX_HOME] });
+  assert.equal(refusedExclude.code, 1);
+  assert.equal(refusedExclude.outcome, 'stopped');
+  assert.match(refusedExclude.reason, /обязательный профиль или Codex/);
+
+  // Failure in Codex-only (release store disabled) must fail, never falsely succeed as deferred.
+  addRelease(f, '1.4.0');
+  const failStore = await f.run({ tag: 'v1.4.0', disableReleaseStore: true });
+  assert.equal(failStore.code, 1, JSON.stringify(failStore));
+  assert.equal(failStore.outcome, 'stopped', JSON.stringify(failStore));
+  assert.equal(read(f.ready).version, '1.3.0', 'ready.json must stay on prior 1.3.0 after Codex-only failure');
+});
+
+test('MONO-1520: Claude-only install and upgrade succeed without creating .codex', async t => {
+  const f = workbenchFixture(t);
+  fs.rmSync(f.env.CODEX_HOME, { recursive: true, force: true });
+  fs.rmSync(path.join(f.bin, 'codex'), { force: true });
+  f.env.PATH = pathWithoutRealAgents(f.bin);
+
+  const r1 = await f.run({ tag: 'v1.2.0' });
+  assert.equal(r1.code, 0, JSON.stringify(r1));
+  assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+  assert.deepEqual(r1.places.map(p => [p.kind, p.place, p.actual, p.verified]), [
+    ['claude', f.profiles[0], '1.2.0', true],
+    ['claude', f.profiles[1], '1.2.0', true],
+  ]);
+  assert.equal(fs.existsSync(f.env.CODEX_HOME), false, '.codex must not be created');
+  assert.equal(releaseCheck(f, r1, '1.2.0').status, 0);
+
+  // Upgrade to next version with only Claude.
+  addRelease(f, '1.3.0');
+  const r2 = await f.run({ tag: 'v1.3.0' });
+  assert.equal(r2.code, 0, JSON.stringify(r2));
+  assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
+  assert.deepEqual(r2.places.map(p => [p.kind, p.place, p.actual, p.verified]), [
+    ['claude', f.profiles[0], '1.3.0', true],
+    ['claude', f.profiles[1], '1.3.0', true],
+  ]);
+  assert.equal(fs.existsSync(f.env.CODEX_HOME), false, '.codex must still not be created');
+  assert.equal(releaseCheck(f, r2, '1.3.0').status, 0);
+
+  // Excluding all Claude profiles when Claude is installed must still be refused.
+  const refusedAll = await f.run({ tag: 'v1.3.0', removePlaces: [...f.profiles] });
+  assert.equal(refusedAll.code, 1);
+  assert.equal(refusedAll.outcome, 'stopped');
+  assert.match(refusedAll.reason, /нет ни одного профиля Claude/);
+});
+
+test('MONO-1520: zero-agent and Antigravity-only installs report one clear line without ENOENT or mutating files', async t => {
+  const f = workbenchFixture(t);
+  for (const dir of f.profiles) fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(f.env.CODEX_HOME, { recursive: true, force: true });
+  fs.rmSync(path.join(f.home, '.mono'), { recursive: true, force: true });
+  fs.rmSync(path.join(f.bin, 'claude'), { force: true });
+  fs.rmSync(path.join(f.bin, 'codex'), { force: true });
+  f.env.PATH = pathWithoutRealAgents(f.bin);
+
+  // Empty .claude and .codex dirs without binaries still count as zero agents.
+  fs.mkdirSync(path.join(f.home, '.claude'), { recursive: true });
+  fs.mkdirSync(f.env.CODEX_HOME, { recursive: true });
+
+  const none = await f.run({ tag: 'v1.2.0' });
+  assert.equal(none.code, 1, JSON.stringify(none));
+  assert.equal(none.outcome, 'stopped');
+  assert.match(none.reason, /Claude Code.*Codex/u);
+  assert.doesNotMatch(none.reason, /ENOENT/);
+  assert.equal(none.reason.includes('\n'), false, 'zero-agent error must be a single line');
+  assert.equal(fs.existsSync(path.join(f.home, '.mono')), false, 'zero-agent run must not create ~/.mono');
+  assert.deepEqual(fs.readdirSync(path.join(f.home, '.claude')), []);
+  assert.deepEqual(fs.readdirSync(f.env.CODEX_HOME), []);
+
+  // Only Antigravity present: default install reports one clear line without ENOENT; --antigravity-only installs cleanly.
+  addFakeAgy(f);
+  const agyDefault = await f.run({ tag: 'v1.2.0' });
+  assert.equal(agyDefault.code, 1, JSON.stringify(agyDefault));
+  assert.equal(agyDefault.outcome, 'stopped');
+  assert.match(agyDefault.reason, /Antigravity.*Claude Code.*Codex/u);
+  assert.doesNotMatch(agyDefault.reason, /ENOENT/);
+  assert.equal(agyDefault.reason.includes('\n'), false, 'Antigravity-only message must be a single line');
+  assert.equal(fs.existsSync(path.join(f.home, '.mono')), false);
+  assert.equal(fs.existsSync(path.join(f.home, '.gemini')), false);
+
+  const agyOnly = await installAntigravity({ ...f.options, tag: 'v1.2.0' }, f.host);
+  assert.equal(agyOnly.code, 0, JSON.stringify(agyOnly));
+  assert.equal(agyOnly.outcome, 'installed', JSON.stringify(agyOnly));
+  assert.equal(agyOnly.verified, true);
+});
+
+test('MONO-1520: adding a second agent after one-agent install installs Mono for both while keeping the first working', async t => {
+  // (a) Start with Codex-only, then install Claude and repeat install.
+  {
+    const f = workbenchFixture(t);
+    for (const dir of f.profiles) fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(f.env.CODEX_HOME, { recursive: true, force: true });
+    fs.rmSync(path.join(f.bin, 'claude'), { force: true });
+    f.env.PATH = pathWithoutRealAgents(f.bin);
+
+    const r1 = await f.run({ tag: 'v1.2.0' });
+    assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+    assert.deepEqual(r1.places.map(p => p.kind), ['codex']);
+
+    // Add claude binary and re-run on the same tag, then upgrade to v1.3.0.
+    fs.writeFileSync(path.join(f.bin, 'claude'), cli.script);
+    fs.chmodSync(path.join(f.bin, 'claude'), 0o755);
+    const r2 = await f.run({ tag: 'v1.2.0' });
+    assert.equal(r2.code, 0, JSON.stringify(r2));
+    assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
+    assert.deepEqual(r2.places.map(p => [p.kind, p.place, p.actual, p.verified]), [
+      ['claude', f.profiles[0], '1.2.0', true],
+      ['codex', f.env.CODEX_HOME, '1.2.0', true],
+    ]);
+    assert.deepEqual(Object.keys(read(f.ready).packRoots), ['claude']);
+    const resolver = path.join(f.env.CODEX_HOME, 'skills/mono-entry/resolve.mjs');
+    const opened = JSON.parse(execFileSync(process.execPath, [resolver, 'resolve', '--surface', 'cli', '--skill', 'ship'], {
+      env: f.env, encoding: 'utf8',
+    }));
+    assert.equal(opened.ok, true);
+    assert.equal(opened.version, '1.2.0');
+  }
+
+  // (b) Start with Claude-only, then install Codex and repeat install.
+  {
+    const f = workbenchFixture(t);
+    fs.rmSync(f.env.CODEX_HOME, { recursive: true, force: true });
+    fs.rmSync(path.join(f.bin, 'codex'), { force: true });
+    f.env.PATH = pathWithoutRealAgents(f.bin);
+
+    const r1 = await f.run({ tag: 'v1.2.0' });
+    assert.equal(r1.outcome, 'installed', JSON.stringify(r1));
+    assert.deepEqual(r1.places.map(p => p.kind), ['claude', 'claude']);
+    assert.equal(fs.existsSync(f.env.CODEX_HOME), false);
+
+    // Add codex binary and re-run on the same tag.
+    fs.writeFileSync(path.join(f.bin, 'codex'), cli.script);
+    fs.chmodSync(path.join(f.bin, 'codex'), 0o755);
+    const r2 = await f.run({ tag: 'v1.2.0' });
+    assert.equal(r2.code, 0, JSON.stringify(r2));
+    assert.equal(r2.outcome, 'installed', JSON.stringify(r2));
+    assert.deepEqual(r2.places.map(p => [p.kind, p.place, p.actual, p.verified]), [
+      ['claude', f.profiles[0], '1.2.0', true],
+      ['claude', f.profiles[1], '1.2.0', true],
+      ['codex', f.env.CODEX_HOME, '1.2.0', true],
+    ]);
+    assert.equal(releaseCheck(f, r2, '1.2.0').status, 0);
+    const resolver = path.join(f.env.CODEX_HOME, 'skills/mono-entry/resolve.mjs');
+    const opened = JSON.parse(execFileSync(process.execPath, [resolver, 'resolve', '--surface', 'cli', '--skill', 'ship'], {
+      env: f.env, encoding: 'utf8',
+    }));
+    assert.equal(opened.ok, true);
+    assert.equal(opened.version, '1.2.0');
+  }
+});
+
+test('MONO-1520: missing binary for previously installed agent refuses naming it instead of switching to one-agent mode', async t => {
+  // (a) Claude + Codex installed -> claude disappears -> refuses naming Claude Code.
+  {
+    const f = workbenchFixture(t);
+    f.env.PATH = pathWithoutRealAgents(f.bin);
+    assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+
+    fs.rmSync(path.join(f.bin, 'claude'), { force: true });
+    addRelease(f, '1.3.0');
+    const missingClaude = await f.run({ tag: 'v1.3.0' });
+    assert.equal(missingClaude.code, 1, JSON.stringify(missingClaude));
+    assert.equal(missingClaude.outcome, 'stopped');
+    assert.match(missingClaude.reason, /Claude Code \(claude\)/u);
+    assert.equal(read(f.ready).version, '1.2.0', 'must not silently update as Codex-only');
+  }
+
+  // (b) Claude + Codex installed -> codex disappears -> refuses naming Codex.
+  {
+    const f = workbenchFixture(t);
+    f.env.PATH = pathWithoutRealAgents(f.bin);
+    assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+
+    fs.rmSync(path.join(f.bin, 'codex'), { force: true });
+    addRelease(f, '1.3.0');
+    const missingCodex = await f.run({ tag: 'v1.3.0' });
+    assert.equal(missingCodex.code, 1, JSON.stringify(missingCodex));
+    assert.equal(missingCodex.outcome, 'stopped');
+    assert.match(missingCodex.reason, /Codex \(codex\)/u);
+    assert.equal(read(f.ready).version, '1.2.0', 'must not silently skip Codex');
+  }
+
+  // (c) Codex-only installed -> codex disappears -> refuses naming Codex from install record.
+  {
+    const f = workbenchFixture(t);
+    for (const dir of f.profiles) fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(path.join(f.bin, 'claude'), { force: true });
+    f.env.PATH = pathWithoutRealAgents(f.bin);
+    assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+
+    fs.rmSync(path.join(f.bin, 'codex'), { force: true });
+    addRelease(f, '1.3.0');
+    const missingCodex = await f.run({ tag: 'v1.3.0' });
+    assert.equal(missingCodex.code, 1, JSON.stringify(missingCodex));
+    assert.equal(missingCodex.outcome, 'stopped');
+    assert.match(missingCodex.reason, /Codex \(codex\)/u);
+  }
+});

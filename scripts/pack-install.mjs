@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, releaseGit, codexProof, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
+import { run, releaseGit, codexProof, codexEntries, hasCodexMarketplace, verifyClaudeMarketplace, inspectCodexLocalState, AGY_PLUGIN_NAME, AGY_INSTALL_METADATA, agyPlaceDir, agyHomeFor, agyEnv, detectInstalledAgents, findAgyBinary, agyTreeDigest, readAgyMetadata, agyProof, agyEntries, stageRelease } from './pack-catalog.mjs';
 import { readReleaseTree, verifyTree } from './pack-tree.mjs';
 import { currentName, installerFolder, linkShortName, monoHome, productFolder, restoreOldNames, samePath, settleMonoHome } from './mono-home.mjs';
 export { verifyTree };
@@ -19,7 +19,7 @@ import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode } from './qa-gate.mjs';
 const QA_HEAD = /^[a-f0-9]{40}$/;
 const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
-import { profilePath } from './workbench-profiles.mjs';
+import { profilePath, readyProfiles } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication, stripTestE2eProducts, countWorkbenchAgentFiles, archiveLegacyAgentFiles } from './workbench-install.mjs';
 import { claudeReadyDigest, neutralizeLegacyCompactionHook, readRegularFile, removeLegacyU3Hooks, setPublicationCodexDeferred } from './workbench-publication.mjs';
@@ -1218,6 +1218,133 @@ function readVerifiedProcesses(processes, { uid = process.getuid(), delays = PRO
   }
 }
 
+function samePathEntry(left, right) {
+  const a = path.resolve(left), b = path.resolve(right);
+  if (a === b) return true;
+  const pa = a.split(path.sep).filter(Boolean), pb = b.split(path.sep).filter(Boolean);
+  if (pa.length !== pb.length) return false;
+  let ca = path.sep, cb = path.sep;
+  for (let i = 0; i < pa.length; i++) {
+    ca = path.join(ca, pa[i]);
+    cb = path.join(cb, pb[i]);
+    if (pa[i] === pb[i]) continue;
+    const sa = fs.lstatSync(ca, { throwIfNoEntry: false });
+    const sb = fs.lstatSync(cb, { throwIfNoEntry: false });
+    if (!sa || !sb || sa.dev !== sb.dev || sa.ino !== sb.ino) return false;
+  }
+  return true;
+}
+
+// A candidate is excluded by a retired entry only when resolving the
+// candidate passes through that excluded path, never the reverse.
+function excludedBy(candidate, retiredDir) {
+  const a = path.resolve(candidate), b = path.resolve(retiredDir);
+  if (samePathEntry(a, b)) return true;
+  if (resolvedLocation(a) !== resolvedLocation(b)) return false;
+  const pa = a.split(path.sep), pb = b.split(path.sep);
+  let i = 0;
+  while (i < pa.length && i < pb.length && pa[i] === pb[i]) i++;
+  const base = pa.slice(0, i).join(path.sep) || path.sep;
+  const realBase = resolvedLocation(base);
+  const targets = [...new Set([b, path.join(realBase, path.relative(base, b))])];
+  let cur = path.join(realBase, path.relative(base, a));
+  const seen = new Set([cur]);
+  const expandOneSymlink = dir => {
+    const parts = dir.split(path.sep).filter(Boolean);
+    let p = path.sep;
+    for (let j = 0; j < parts.length; j++) {
+      p = path.join(p, parts[j]);
+      if (fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        const target = path.resolve(path.dirname(p), fs.readlinkSync(p));
+        return path.resolve(path.join(target, ...parts.slice(j + 1)));
+      }
+    }
+    return null;
+  };
+  for (let step = 0; step < 40; step++) {
+    if (targets.some(target => samePathEntry(cur, target))) return true;
+    const next = expandOneSymlink(cur);
+    if (!next || seen.has(next)) break;
+    seen.add(next);
+    cur = next;
+  }
+  return targets.some(target => samePathEntry(cur, target));
+}
+
+function collectRecordedAgentPlaces(root, home, { removePlaces = [] } = {}) {
+  const installDir = path.join(root, 'landing/install');
+  const recorded = [];
+  const retired = [];
+  const activeUnfinished = [];
+  if (fs.existsSync(installDir)) {
+    const files = fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).sort();
+    for (const file of files) {
+      let record;
+      try { record = installRecord(path.join(installDir, file)); } catch { continue; }
+      for (const row of record.places ?? []) {
+        if (row?.kind && row.place) recorded.push({ kind: row.kind, place: row.place });
+      }
+      const prog = optional(path.join(installDir, `${record.tag}.progress.json`), null);
+      if (!prog) continue;
+      if (Array.isArray(prog.removedPlaces)) retired.push(...prog.removedPlaces);
+      if (!prog.outcome || prog.outcome === 'installed') {
+        for (const row of prog.places ?? []) {
+          if (row?.kind && row.place) recorded.push({ kind: row.kind, place: row.place });
+        }
+        if (!prog.outcome && Array.isArray(prog.workbench?.places)) {
+          for (const row of prog.workbench.places) {
+            if (row?.kind && row.place) {
+              recorded.push({ kind: row.kind, place: row.place });
+              activeUnfinished.push(row.place);
+            }
+          }
+        }
+        if (prog.workbench?.codex) {
+          recorded.push({ kind: 'codex', place: prog.workbench.codex });
+          if (!prog.outcome) activeUnfinished.push(prog.workbench.codex);
+        }
+      }
+    }
+  }
+  const readyFile = path.join(root, 'workbench/ready.json');
+  if (fs.existsSync(readyFile)) {
+    try {
+      const ready = readJson(readyFile);
+      for (const { dir } of readyProfiles(ready, home)) recorded.push({ kind: 'claude', place: dir });
+    } catch { /* validated later by workbenchLocation / beginWorkbench */ }
+  }
+  const removed = [
+    ...retired.filter(dir => !activeUnfinished.some(active => samePathEntry(active, dir))),
+    ...removePlaces,
+  ].filter(Boolean).map(dir => path.resolve(dir));
+  const isRemoved = dir => removed.some(retiredDir => excludedBy(dir, retiredDir));
+  return recorded.filter(row => !isRemoved(row.place));
+}
+
+function assertInstalledAgentsAvailable({ root, home, installedAgents, removePlaces = [], profiles = [] }) {
+  const activeRecorded = collectRecordedAgentPlaces(root, home, { removePlaces });
+  const missingClaude = !installedAgents.claude ? activeRecorded.find(row => row.kind === 'claude') : null;
+  const missingCodex = !installedAgents.codex ? activeRecorded.find(row => row.kind === 'codex') : null;
+  if (missingClaude && missingCodex) {
+    throw new Error(`программы Claude Code (claude) и Codex (codex) не найдены в PATH, хотя они есть в прежней записи установки (${missingClaude.place}, ${missingCodex.place}); верните их в PATH или исключите места через --remove-place`);
+  }
+  if (missingClaude) {
+    throw new Error(`программа Claude Code (claude) не найдена в PATH, хотя Claude есть в прежней записи установки (${missingClaude.place}); верните claude в PATH или исключите место через --remove-place`);
+  }
+  if (missingCodex) {
+    throw new Error(`программа Codex (codex) не найдена в PATH, хотя Codex есть в прежней записи установки (${missingCodex.place}); верните codex в PATH или исключите место через --remove-place`);
+  }
+  if (profiles.length && !installedAgents.claude) {
+    throw new Error('программа Claude Code (claude) не найдена в PATH; нельзя подключить профиль Claude без claude');
+  }
+  if (!installedAgents.claude && !installedAgents.codex) {
+    if (installedAgents.agy) {
+      throw new Error('найден только Antigravity (agy): установите Claude Code (claude) или Codex (codex) в PATH, либо запустите установку с --antigravity-only');
+    }
+    throw new Error('не найден ни один агент: установите Claude Code (claude) или Codex (codex) в PATH и повторите установку');
+  }
+}
+
 async function installMultiPlace(input, overrides = {}) {
   const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
   const host = { processes: processTable, cwdOf, stopWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
@@ -1309,10 +1436,16 @@ async function installMultiPlace(input, overrides = {}) {
       }
       options.config = settingsFile(options.config);
     }
-    releaseRepo = openReleaseRepo(options);
-    options.repo = releaseRepo.repo;
     root = options.root;
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
+    if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
+    const installedAgents = detectInstalledAgents(options.env, options.home);
+    assertInstalledAgentsAvailable({
+      root, home: options.home, installedAgents,
+      removePlaces: options.removePlaces, profiles: options.profiles,
+    });
+    releaseRepo = openReleaseRepo(options);
+    options.repo = releaseRepo.repo;
     expected = target(options.tag);
     if (options.commit && expected.sha.toLowerCase() !== String(options.commit).toLowerCase()) {
       throw new Error(`тег ${expected.tag} указывает на ${expected.sha}, ожидался коммит ${options.commit}`);
@@ -1320,10 +1453,10 @@ async function installMultiPlace(input, overrides = {}) {
     result.tag = expected.tag;
     result.version = expected.version;
     result.sha = expected.sha;
-    if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
     const activeCodex = path.resolve(options.codexHome || options.env.CODEX_HOME || path.join(options.home, '.codex'));
-    let wb = workbenchLocation(options);
-    if (wb) checkInstallPaths(wb, expected, [{ kind: 'codex', place: activeCodex }]);
+    const wbOptions = { ...options, includeClaude: installedAgents.claude };
+    let wb = workbenchLocation(wbOptions);
+    if (wb) checkInstallPaths(wb, expected, installedAgents.codex ? [{ kind: 'codex', place: activeCodex }] : []);
     const control = path.join(root, 'control.json');
     const benchOptions = {
       processes: host.processes,
@@ -1348,7 +1481,7 @@ async function installMultiPlace(input, overrides = {}) {
       : null;
     // Codex is served by current.json + mono-entry, outside the replaced plugin copies. The journal
     // and the operation keep saying so for readers of this and older releases.
-    const codexOutsideWorkbench = Boolean(wb);
+    const codexOutsideWorkbench = Boolean(wb && installedAgents.codex);
     let codexIncompatibleWithPrior = Boolean(options.codexIncompatibleWithPrior === true);
     let resumedIncompleteRollback = false;
     let resumedPostDecision = false;
@@ -1544,7 +1677,7 @@ async function installMultiPlace(input, overrides = {}) {
       if (!codexOutsideWorkbench || !releaseStore?.releaseDir || resolvedPlaces.some(p => p.kind === 'codex')) {
         return { places: resolvedPlaces, codexMeta: null };
       }
-      const codexDir = prog?.workbench?.codex ?? activeCodex;
+      const codexDir = prog?.workbench ? prog.workbench.codex : activeCodex;
       if (!codexDir) return { places: resolvedPlaces, codexMeta: null };
       try {
         const added = installCodexViaReleaseStore([{ kind: 'codex', place: codexDir }], { options, expected, releaseStore });
@@ -1826,78 +1959,29 @@ async function installMultiPlace(input, overrides = {}) {
         if (!value || typeof value !== 'object' || Array.isArray(value) || !['active', 'draining', 'idle'].includes(value.state) ||
             value.halt !== undefined && typeof value.halt !== 'boolean') throw new Error(`invalid product control: ${dir}`);
       }
+      assertInstalledAgentsAvailable({
+        root, home: options.home, installedAgents,
+        removePlaces: options.removePlaces, profiles: options.profiles,
+      });
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
-      const profiles = claudeProfiles(options.home);
-      const samePathEntry = (left, right) => {
-        const a = path.resolve(left), b = path.resolve(right);
-        if (a === b) return true;
-        const pa = a.split(path.sep).filter(Boolean), pb = b.split(path.sep).filter(Boolean);
-        if (pa.length !== pb.length) return false;
-        let ca = path.sep, cb = path.sep;
-        for (let i = 0; i < pa.length; i++) {
-          ca = path.join(ca, pa[i]);
-          cb = path.join(cb, pb[i]);
-          if (pa[i] === pb[i]) continue;
-          const sa = fs.lstatSync(ca, { throwIfNoEntry: false });
-          const sb = fs.lstatSync(cb, { throwIfNoEntry: false });
-          if (!sa || !sb || sa.dev !== sb.dev || sa.ino !== sb.ino) return false;
-        }
-        return true;
-      };
+      const profiles = installedAgents.claude ? claudeProfiles(options.home) : [];
       const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
       const activeWorkbench = wb && !progress.outcome && progress.workbench ? progress.workbench.places.map(row => row.place) : [];
-      const required = wb ? [...wb.dirs, activeCodex] : [];
+      const required = wb ? [...wb.dirs, ...(installedAgents.codex ? [activeCodex] : [])] : [];
       const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
-      if (exclude.some(dir => required.some(req => samePathEntry(req, dir)) || wb && samePathEntry(profilePath(activeCodex), dir)))
+      if (exclude.some(dir => required.some(req => samePathEntry(req, dir)) || wb && installedAgents.codex && samePathEntry(profilePath(activeCodex), dir)))
         throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
       const removed = [...new Set([
         ...retired.filter(dir => !activeWorkbench.some(active => samePathEntry(active, dir))),
         ...(progress.removedPlaces ?? []),
       ].map(dir => path.resolve(dir)).filter(dir => !required.some(req => samePathEntry(req, dir))).concat(exclude))];
-      const commonPrefix = (left, right) => {
-        const a = left.split(path.sep), b = right.split(path.sep);
-        let i = 0;
-        while (i < a.length && i < b.length && a[i] === b[i]) i++;
-        return a.slice(0, i).join(path.sep) || path.sep;
-      };
-      const expandOneSymlink = dir => {
-        const parts = dir.split(path.sep).filter(Boolean);
-        let cur = path.sep;
-        for (let i = 0; i < parts.length; i++) {
-          cur = path.join(cur, parts[i]);
-          if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) {
-            const target = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
-            return path.resolve(path.join(target, ...parts.slice(i + 1)));
-          }
-        }
-        return null;
-      };
-      // A candidate is excluded by a retired entry only when resolving the
-      // candidate passes through that excluded path, never the reverse.
-      const excludedBy = (candidate, retiredDir) => {
-        const a = path.resolve(candidate), b = path.resolve(retiredDir);
-        if (samePathEntry(a, b)) return true;
-        if (resolvedLocation(a) !== resolvedLocation(b)) return false;
-        const base = commonPrefix(a, b);
-        const realBase = resolvedLocation(base);
-        const targets = [...new Set([b, path.join(realBase, path.relative(base, b))])];
-        let cur = path.join(realBase, path.relative(base, a));
-        const seen = new Set([cur]);
-        for (let step = 0; step < 40; step++) {
-          if (targets.some(target => samePathEntry(cur, target))) return true;
-          const next = expandOneSymlink(cur);
-          if (!next || seen.has(next)) break;
-          seen.add(next);
-          cur = next;
-        }
-        return targets.some(target => samePathEntry(cur, target));
-      };
       const isRemoved = dir => removed.some(retiredDir => excludedBy(dir, retiredDir));
       result.removedPlaces = removed;
-      const discovered = (wb?.dirs ?? [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles])
-        .filter(dir => !isRemoved(dir));
+      const discovered = installedAgents.claude
+        ? (wb?.dirs ?? [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles]).filter(dir => !isRemoved(dir))
+        : [];
       places = [...new Map(discovered.map(place => [resolvedLocation(path.resolve(place)), { kind: 'claude', place: path.resolve(place) }])).values()];
-      if (!isRemoved(activeCodex)) {
+      if (installedAgents.codex && !isRemoved(activeCodex)) {
         places.push({ kind: 'codex', place: activeCodex });
         if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
       }
@@ -1914,7 +1998,7 @@ async function installMultiPlace(input, overrides = {}) {
         const rememberedProfiles = places.filter(p => p.kind === 'claude' && !wb.dirs.includes(p.place));
         if (rememberedProfiles.length) {
           options.profiles = [...options.profiles, ...rememberedProfiles.map(p => p.place)];
-          const expanded = workbenchLocation(options);
+          const expanded = workbenchLocation({ ...options, includeClaude: installedAgents.claude });
           for (const pinned of wb.profiles) {
             const current = expanded.profiles.find(profile => profile.dir === pinned.dir);
             if (!current || canonical(current) !== canonical(pinned))
@@ -1922,7 +2006,7 @@ async function installMultiPlace(input, overrides = {}) {
           }
           wb = expanded;
         }
-        checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
+        checkInstallPaths(wb, expected, [...places, ...(installedAgents.codex ? [{ kind: 'codex', place: activeCodex }] : [])]);
         if (!progress.outcome && progress.workbench?.agents) {
           const pinned = progress.workbench.agents.filter(row => !isRemoved(row.dir));
           if (pinned.length !== wb.profiles.length || pinned.some(({ dir, agents, identity }, i) =>
@@ -1933,10 +2017,13 @@ async function installMultiPlace(input, overrides = {}) {
       }
       if (wb && wb.dirs.some(dir => !places.some(place => place.kind === 'claude' && place.place === dir)))
         throw new Error('Workbench: every Claude profile of this machine is required');
-      if (wb && !places.some(place => place.kind === 'codex' && place.place === activeCodex))
+      if (wb && installedAgents.codex && !places.some(place => place.kind === 'codex' && place.place === activeCodex))
         throw new Error('Workbench: active Codex directory does not match installation record');
       const deferredCodexPlaces = places.filter(p => p.kind === 'codex');
       places = places.filter(p => p.kind !== 'codex');
+      if (!places.length && !deferredCodexPlaces.length) {
+        throw new Error('не осталось ни одного места установки: нельзя исключить все доступные агенты');
+      }
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
         place.workbench = true;
         const project = wb.productRoot ? claudeEntries(place).filter(row => row.projectPath === wb.productRoot) : [];
@@ -2218,11 +2305,12 @@ async function installMultiPlace(input, overrides = {}) {
         if (canonical(readJson(file)) !== canonical(extension)) throw new Error('place recovery read-back differs');
         baseline = installRecord(baselineFile);
       }
+      const effectiveCodex = deferredCodexPlaces[0]?.place ?? null;
       if (wb && (!progress.workbench || progress.outcome)) {
         progress.workbench = {
           ...beginWorkbench(wb, priorStates ?? before.map(previousState)),
           rolesOnly,
-          codex: activeCodex,
+          codex: effectiveCodex,
           ...(codexOutsideWorkbench ? { codexOutsideWorkbench: true, codexDeferred: true } : {}),
           intentOffset: progress.intents.length,
         };
@@ -2239,7 +2327,7 @@ async function installMultiPlace(input, overrides = {}) {
         progress.startedPlaces = started.map(({ kind, place, previous }) => ({ kind, place, previous }));
         progress.startedAt = new Date().toISOString();
       }
-      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
+      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== effectiveCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
       progress.removedPlaces = removed;
       if (wb && !progress.outcome && progress.workbench) {
@@ -2596,9 +2684,9 @@ async function installMultiPlace(input, overrides = {}) {
             const current = places.map(place => ({ ...place, entries: readPlaceEntries(place) }));
             const inspections = places.map(place => inspectPlace(place, expected));
             admit(() => {
-              if (canonical(workbenchLocation(options)) !== canonical(wb))
+              if (canonical(workbenchLocation({ ...options, includeClaude: installedAgents.claude })) !== canonical(wb))
                 throw new Error('Workbench: product changed during installation');
-              if (wb) checkInstallPaths(wb, expected, [...places, { kind: 'codex', place: activeCodex }]);
+              if (wb) checkInstallPaths(wb, expected, [...places, ...deferredCodexPlaces]);
               admitted = true;
               if (wb && progress.workbench.repairReset) {
                 for (const row of progress.workbench.places) {
@@ -2937,26 +3025,52 @@ async function installMultiPlace(input, overrides = {}) {
                 places: result.places,
               };
             } catch (err) {
-              const codexLocal = inspectCodexLocalState(activeCodex);
-              result.codexDeferred = true;
-              result.codexStatus = 'deferred';
-              result.codexDeferredReason = err?.message ?? 'Codex отложен';
-              if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
-              if (progress.workbench) {
-                progress.workbench.codexDeferred = true;
-                progress.workbench.codexDeferredReason = result.codexDeferredReason;
-                if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
+              const failReason = err?.message ?? 'Codex отложен';
+              if (!places.length) {
+                if (wb && progress.workbench) {
+                  try { restoreWorkbench(wb, progress.workbench); } catch { /* best effort */ }
+                }
+                rollbackReleaseStoreIfPublished();
+                result.code = 1;
+                result.outcome = 'stopped';
+                result.reason = failReason;
+                progress.outcome = 'stopped';
+                progress.reason = failReason;
+                persist();
+              } else {
+                const codexLocal = inspectCodexLocalState(activeCodex);
+                result.codexDeferred = true;
+                result.codexStatus = 'deferred';
+                result.codexDeferredReason = failReason;
+                if (codexLocal.activeVersion) result.codexActualVersion = codexLocal.activeVersion;
+                if (progress.workbench) {
+                  progress.workbench.codexDeferred = true;
+                  progress.workbench.codexDeferredReason = result.codexDeferredReason;
+                  if (codexLocal.activeVersion) progress.workbench.codexActualVersion = codexLocal.activeVersion;
+                }
+                persist();
+                codexUpdateMeta = {
+                  codexOutsideWorkbench: Boolean(codexOutsideWorkbench),
+                  codexDeferred: true,
+                  codexStatus: 'deferred',
+                  codexDeferredReason: result.codexDeferredReason,
+                  ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}),
+                  places: result.places,
+                };
               }
-              persist();
-              codexUpdateMeta = {
-                codexOutsideWorkbench: Boolean(codexOutsideWorkbench),
-                codexDeferred: true,
-                codexStatus: 'deferred',
-                codexDeferredReason: result.codexDeferredReason,
-                ...(codexLocal.activeVersion ? { codexActualVersion: codexLocal.activeVersion } : {}),
-                places: result.places,
-              };
             }
+          } else if (!places.length && result.outcome === 'installed') {
+            if (wb && progress.workbench) {
+              try { restoreWorkbench(wb, progress.workbench); } catch { /* best effort */ }
+            }
+            rollbackReleaseStoreIfPublished();
+            const failReason = 'не удалось опубликовать релиз Codex в хранилище выпусков';
+            result.code = 1;
+            result.outcome = 'stopped';
+            result.reason = failReason;
+            progress.outcome = 'stopped';
+            progress.reason = failReason;
+            persist();
           } else if (codexOutsideWorkbench && activeOp) {
             const codexLocal = inspectCodexLocalState(activeCodex);
             result.codexDeferred = true;
