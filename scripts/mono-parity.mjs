@@ -24,17 +24,23 @@ export function findBlood() {
   return null;
 }
 
+let warmedLauncher = false;
 export function monoLauncherEnv(env = process.env) {
   if (env.MONO_BIN || process.env.MONO_BIN) {
     return { ...env, MONO_BIN: env.MONO_BIN || process.env.MONO_BIN };
   }
   const blood = findBlood();
   const extraPath = blood ? `${path.dirname(blood)}${path.delimiter}` : '';
-  return {
+  const out = {
     ...env,
     XDG_CACHE_HOME: env.XDG_CACHE_HOME || process.env.XDG_CACHE_HOME || path.join(realHome(), '.cache'),
     PATH: `${extraPath}${env.PATH ?? process.env.PATH ?? ''}`,
   };
+  if (blood && !warmedLauncher) {
+    warmedLauncher = true;
+    spawnSync(MONO_LAUNCHER, ['--version'], { cwd: REPO_ROOT, env: out, encoding: 'utf8' });
+  }
+  return out;
 }
 
 let cachedNativeEnv = null;

@@ -141,8 +141,6 @@ test('MONO-1484: legacy orchestration.transport is inert for visible worker rout
   const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
   const runCli = (script, ...args) => spawnSync(process.execPath, [path.join(OWN, 'scripts', script), ...args],
     { cwd: p.repo, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
-  const runShow = (...args) => spawnSync(MONO_LAUNCHER, ['settings', 'show', ...args],
-    { cwd: p.repo, env: monoLauncherEnv({ ...process.env, MONO_HOST: 'cli' }), encoding: 'utf8' });
   const snapshot = async (config, profileRoles = null) => {
     const base = p.commit({ [CONFIG_FILE]: { projectName: 'Fixture', ...config } });
     live(profileRoles ? { a: { roles: profileRoles } } : null);

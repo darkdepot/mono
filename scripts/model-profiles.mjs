@@ -213,7 +213,7 @@ function problemRole(problem) {
   return match && Object.hasOwn(packDefaults().models.roles, match[1]) ? match[1] : null;
 }
 
-function problemHint(role, route, problem, entry) {
+function problemHint(role, route, problem, entry, showCmd = 'bin/mono settings show --repo .') {
   const fromProfile = problemFromProfile(entry, problem);
   const unset = `unset --role ${role}`;
   if ((route?.engine === 'antigravity' && SHORT_CLAUDE_MODEL.test(route.model ?? '')) ||
@@ -264,7 +264,7 @@ function problemHint(role, route, problem, entry) {
   }
   return fromProfile
     ? `исправьте запись \`${role}\` в личном профиле (${profilesFile()}) или сбросьте её (\`${unset}\`)`
-    : `исправьте запись \`${role}\` в настройках продукта и перепроверьте через \`settings-show.mjs\``;
+    : `исправьте запись \`${role}\` в настройках продукта и перепроверьте через \`${showCmd}\``;
 }
 
 async function report(roles, options, active, { show = false } = {}) {
@@ -301,7 +301,8 @@ async function report(roles, options, active, { show = false } = {}) {
         : wholeConfigRole(role)
           ? (target !== 'qa' ? attemptPersonalRoles(role, active)?.[target] : undefined)
           : (target === role ? active.roles[target] : undefined);
-      const hint = problemHint(target, route, problem, entry);
+      const showCmd = options.config ? `bin/mono settings show --config ${options.config}` : 'bin/mono settings show --repo .';
+      const hint = problemHint(target, route, problem, entry, showCmd);
       blocked.push(`- ${label(role)}: ${problem.replace(/\.+$/u, '')}. Что исправить: ${hint}`);
     } else {
       const source = roleSource(view?.roles?.[role]?.[host]);

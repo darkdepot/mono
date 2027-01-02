@@ -18,7 +18,6 @@ const own = path.resolve(import.meta.dirname, '..');
 const defaults = packDefaults();
 const model = (role, family) => defaults.models.roles[role][family].model;
 const effort = (role, family) => defaults.models.roles[role][family].effort;
-const nextReviewer = 'claude-fixture-review-next';
 const pinnedOldWorker = ['gpt', '6.2', 'sol'].join('-');
 const pinnedOldClaude = ['claude', 'opus', '5'].join('-');
 const pairings = config => ['autoreview', 'code-review'].flatMap(reviewerRole => runtime.requiredPairings(config, { reviewerRole }))
@@ -888,6 +887,86 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
   } finally {
     if (prevProfile === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
     else process.env.MONO_MODEL_PROFILES_FILE = prevProfile;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MONO-1548 r1: empty CODEX_HOME redacts auth.json, Cyrillic-adjacent tokens redact, legacy .mono-agent-workflow paths normalize, numeric design.parts match JS order, and hints name bin/mono settings show', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-1548-r1-'));
+  try {
+    const home = path.join(dir, 'home');
+    const codexDir = path.join(home, '.codex');
+    const realMono = path.join(home, '.mono');
+    const oldMono = path.join(home, '.mono-agent-workflow');
+    const repo = path.join(realMono, 'product');
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+    fs.symlinkSync('.mono', oldMono);
+
+    const authSecret = ['codex', 'Auth', 'Secret987654321'].join('_');
+    const ghSecret = ['ghp', '_', 'fixture0123456789abcdef0123456789'].join('');
+    fs.writeFileSync(path.join(codexDir, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: authSecret }));
+    fs.writeFileSync(path.join(realMono, 'model-profiles.json'), '{broken');
+
+    const cfg = {
+      schemaVersion: 1, projectName: 'Fixture R1', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
+      design: { tool: 'paper', parts: { ios: { path: './ios' }, 2: { path: './2' }, 1: { path: './1' } } },
+      qa: {
+        mode: 'terminal', install: [], start: 'node fixture',
+        ready: { command: 'pwd', identity: 'fixture' },
+        data: { source: 'synthetic', description: `секрет${ghSecret} и ${authSecret}` },
+        forbiddenActions: ['No publication'],
+      },
+    };
+    const canonicalFile = path.join(repo, '.agents', 'mono.config.json');
+    fs.writeFileSync(canonicalFile, JSON.stringify(cfg, null, 2));
+    const oldRepo = path.join(oldMono, 'product');
+    const oldFile = path.join(oldRepo, '.agents', 'mono.config.json');
+
+    const env = { ...process.env, HOME: home, CODEX_HOME: '', MONO_WORKFLOW_STATE_ROOT: oldMono, MONO_HOST: 'cli' };
+    delete env.MONO_MODEL_PROFILES_FILE;
+
+    for (const [label, args] of [['--repo', ['--repo', oldRepo]], ['--config', ['--config', oldFile]]]) {
+      const txt = showWithEnv(env, ...args);
+      const jsOut = showWithEnv(env, ...args, '--json');
+      assert.equal(txt.status, 0, `${label} text: ${txt.stderr}`);
+      assert.equal(jsOut.status, 0, `${label} json: ${jsOut.stderr}`);
+
+      // 1. Secrets from $HOME/.codex/auth.json (with CODEX_HOME="") and Cyrillic-attached ghp_ token redacted in both forms.
+      const combined = txt.stdout + txt.stderr + jsOut.stdout + jsOut.stderr;
+      assert.ok(!combined.includes(authSecret), `${label}: auth.json secret leaked`);
+      assert.ok(!combined.includes(ghSecret), `${label}: Cyrillic-adjacent ghp_ token leaked`);
+      const parsed = JSON.parse(jsOut.stdout);
+      const qaRow = parsed.values.find(row => row.key === 'qa.recipe');
+      assert.equal(qaRow.value.data.description, 'секрет[REDACTED] и [REDACTED]');
+
+      // 3. Legacy ~/.mono-agent-workflow normalized to ~/.mono in file, first text line, and profile diagnostic.
+      assert.equal(parsed.file, canonicalFile, `${label}: parsed.file`);
+      assert.ok(txt.stdout.startsWith(`Настройки продукта: ${canonicalFile} `), `${label}: first line (${txt.stdout.split('\n')[0]})`);
+      assert.ok(parsed.profile.problem.includes(path.join(realMono, 'model-profiles.json')), `${label}: profile problem`);
+      assert.ok(!txt.stdout.includes('.mono-agent-workflow'), `${label}: old path leaked in text`);
+      assert.ok(!jsOut.stdout.includes('.mono-agent-workflow'), `${label}: old path leaked in json`);
+
+      // 4. Numeric design.parts keys (1, 2, ios) match JS Object.entries order and settingsView/renderText.
+      const partKeys = parsed.values.filter(row => row.key.startsWith('design.parts.')).map(row => row.key);
+      assert.deepEqual(partKeys, ['design.parts.1.path', 'design.parts.2.path', 'design.parts.ios.path'], `${label}: design.parts order`);
+    }
+
+    // 2. Hints in project-config.mjs --print and model-profiles.mjs point to bin/mono settings show.
+    const printed = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--print'], { cwd: own, encoding: 'utf8' });
+    assert.equal(printed.status, 0, printed.stderr);
+    assert.ok(printed.stderr.includes(`bin/mono settings show --repo ${repo}`), printed.stderr);
+    assert.doesNotMatch(printed.stderr, /settings-show\.mjs/);
+
+    const badCfg = path.join(dir, 'bad-role.json');
+    fs.writeFileSync(badCfg, JSON.stringify({ ...cfg, models: { roles: { 'stage-idea': { model: 'bad model with space' } } } }));
+    const mpHint = spawnSync(process.execPath, ['scripts/model-profiles.mjs', 'show', '--host', 'claude-code', '--config', badCfg], {
+      cwd: own, env: { ...process.env, MONO_MODEL_PROFILES_FILE: path.join(dir, 'absent.json'), MONO_HOST: 'cli' }, encoding: 'utf8',
+    });
+    assert.equal(mpHint.status, 0, mpHint.stderr);
+    assert.ok(mpHint.stdout.includes(`bin/mono settings show --config ${badCfg}`), mpHint.stdout);
+    assert.doesNotMatch(mpHint.stdout + mpHint.stderr, /settings-show\.mjs/);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -343,7 +343,7 @@ if (isMain(import.meta.url)) {
     try {
       console.log(JSON.stringify(configFromRepo(args.repo, projectName), null, 2));
       // --print shows the file as it is; the effective settings with the source of each value: --show.
-      console.error(`Effective settings with sources: node scripts/settings-show.mjs --repo ${args.repo}`);
+      console.error(`Effective settings with sources: bin/mono settings show --repo ${args.repo}`);
     } catch (error) {
       console.error(error.message);
       process.exit(1);

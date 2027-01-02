@@ -11,20 +11,20 @@ priv const EXPLICIT_SECRET_ENV: [str; 16] = [
 
 priv const REDACT_PLAIN_PATTERNS: [str; 9] = [
     "(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
-    "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b",
-    "\\bAIza[0-9A-Za-z_-]{35}\\b",
-    "\\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}",
-    "\\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}",
-    "\\bxox[abprs]-[A-Za-z0-9-]{10,}",
-    "\\blin_api_[A-Za-z0-9_-]{16,}",
-    "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.?[A-Za-z0-9_-]*",
-    "(?i)\\bsk[-_][A-Za-z0-9_-]{4,}",
+    "(?-u:\\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\\b)",
+    "(?-u:\\b)AIza[0-9A-Za-z_-]{35}(?-u:\\b)",
+    "(?-u:\\b)(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}",
+    "(?-u:\\b)sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}",
+    "(?-u:\\b)xox[abprs]-[A-Za-z0-9-]{10,}",
+    "(?-u:\\b)lin_api_[A-Za-z0-9_-]{16,}",
+    "(?-u:\\b)eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.?[A-Za-z0-9_-]*",
+    "(?i)(?-u:\\b)sk[-_][A-Za-z0-9_-]{4,}",
 ]
 
 priv const REDACT_GROUP1_PATTERNS: [(str, str); 3] = [
-    ("(?i)\\b([a-z][a-z0-9+.-]*://)[^\\s/?#@]*@", "[REDACTED]@"),
+    ("(?i)(?-u:\\b)([a-z][a-z0-9+.-]*://)[^\\s/?#@]*@", "[REDACTED]@"),
     ("(?i)([?&](?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|sig|signature|token|access_token)=)[^&#\\s\"'<>)]+", "[REDACTED]"),
-    ("(?i)\\b((?:Bearer|Basic)\\s+)[A-Za-z0-9._~+/=-]{8,}", "[REDACTED]"),
+    ("(?i)(?-u:\\b)((?:Bearer|Basic)\\s+)[A-Za-z0-9._~+/=-]{8,}", "[REDACTED]"),
 ]
 
 priv fn is_explicit_secret_env(key: str) -> bool {
@@ -129,12 +129,12 @@ priv fn collect_env_secrets() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
             add_secret_candidate(mut secrets, value, 6u64)
         }
     }
-    let codex_home: Option<str> = match std.sys.Env.var("CODEX_HOME") {
-        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
-        .None => match std.sys.Env.var("HOME") {
-            .Some(h) => if h.is_empty() { .None } else { .Some(std.path.join_in(.Posix, h, ".codex")) },
-            .None => .None,
-        },
+    let raw_codex = std.sys.Env.var("CODEX_HOME") ?? ""
+    let codex_home: Option<str> = if !raw_codex.is_empty() {
+        .Some(move raw_codex)
+    } else {
+        let h = std.sys.Env.var("HOME") ?? ""
+        if h.is_empty() { .None } else { .Some(std.path.join_in(.Posix, h, ".codex")) }
     }
     if codex_home is .Some(ch) {
         let auth_raw: Option<str> = try std.sys.Fs.read_text(std.path.join_in(.Posix, ch, "auth.json"))
@@ -215,7 +215,7 @@ pub fn Redactor.new() -> Redactor needs { std.sys.Fs, std.sys.Env } {
             group1_res.push((move re, suffix.clone()))
         }
     }
-    let cookie_re = (try regex.Matcher.compile("(?i)\\b((?:set-)?cookie\\s*[:=]\\s*)([^\\r\\n)]*)", regex.CompileOptions {})).ok()
+    let cookie_re = (try regex.Matcher.compile("(?i)(?-u:\\b)((?:set-)?cookie\\s*[:=]\\s*)([^\\r\\n)]*)", regex.CompileOptions {})).ok()
     let cookie_val_re = (try regex.Matcher.compile("=\\s*(\"[^\"]*\"|[^;\\s)]*)", regex.CompileOptions {})).ok()
     Redactor { env_forms: collect_env_secret_forms(), plain_res, group1_res, cookie_re, cookie_val_re }
 }

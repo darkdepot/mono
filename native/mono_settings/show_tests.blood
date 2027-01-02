@@ -1,6 +1,6 @@
 namespace mono_settings
 
-test "settings_view and render_text cover defaults, old shape, unknown sections, duplicate warning, and values" {
+test "settings_view and render_text cover defaults, old shape, unknown sections, duplicate warning, numeric design parts, and values" {
     provide { std.sys.Host } {
         let pack_root = mono_kit.resolve_abs("..")?
         let tmp = std.r#test.TempDir.with_prefix("mono-settings-show-unit-")?
@@ -12,22 +12,34 @@ test "settings_view and render_text cover defaults, old shape, unknown sections,
         let main_file = tmp.join(".agents/mono.config.json")?
         let old_file = tmp.join(".agents/mono-workflow.config.json")?
         let choices_file = tmp.join(".agents/mono.choices.json")?
-        std.sys.write_text(main_file, "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"workflows\":{\"ship\":\"fixture ship\"},\"QA\":{\"x\":1},\"foo\":1,\"qa\":{\"beforeMerge\":false},\"design\":{\"tool\":\"paper\",\"parts\":{\"web\":{\"path\":\"./web\",\"tool\":\"wonder\",\"main\":\"https://example.test/main\"}}},\"projectLabels\":{\"group\":{\"name\":\"Area\"},\"labels\":[{\"name\":\"Core\",\"description\":\"Core\"}]}}")?
+        std.sys.write_text(main_file, "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"workflows\":{\"ship\":\"fixture ship\"},\"QA\":{\"x\":1},\"foo\":1,\"qa\":{\"beforeMerge\":false},\"design\":{\"tool\":\"paper\",\"parts\":{\"ios\":{\"path\":\"./ios\"},\"2\":{\"path\":\"./2\"},\"1\":{\"path\":\"./1\",\"tool\":\"wonder\",\"main\":\"https://example.test/main\"}}},\"projectLabels\":{\"group\":{\"name\":\"Area\"},\"labels\":[{\"name\":\"Core\",\"description\":\"Core\"}]}}")?
         std.sys.write_text(old_file, "{\"projectName\":\"Ignored\"}")?
         std.sys.write_text(choices_file, "{\"dsign\":{},\"linearEstimates\":{\"scale\":\"linear\"}}")?
 
-        let view = settings_view(ShowOptions { file: .Some(main_file.clone()), pack_root })?
+        let view = settings_view(ReadSettingsOptions { file: .Some(main_file.clone()), pack_root })?
         assert !view.has_errors
         assert mono_kit.json_str(view.json, "shape") == .Some("old")
         assert obj_get(view.json, "comparison") == .Some(std.json.Value.Null)
         assert obj_get(view.json, "warnings").map(|move w| w.len()).unwrap_or(0u64) == 1u64
+
+        // Numeric design part names come first ascending (1, 2), then string keys (ios) matching JS Object.entries.
+        let part_keys: Vec<str> = []
+        if obj_get(view.json, "values") is .Some(vals) {
+            for i in 0u64..vals.len() {
+                if list_at(vals, i) is .Some(row) {
+                    let k = mono_kit.json_str(row, "key") ?? ""
+                    if k.starts_with("design.parts.") { part_keys.push(move k) }
+                }
+            }
+        }
+        assert part_keys == ["design.parts.1.path", "design.parts.1.tool", "design.parts.1.main", "design.parts.2.path", "design.parts.ios.path"]
 
         let text = render_text(view.json)
         assert text.contains("Предупреждение: в продукте лежат оба файла настроек")
         assert text.contains("Файл старого вида: работает, устаревшие поля перечислены ниже.")
         assert text.contains("Тестировщик перед вливанием: выключен, закреплено продуктом")
         assert text.contains("Инструмент макетов: paper, закреплено продуктом")
-        assert text.contains("Дизайн, web, рабочий файл: https://example.test/main, закреплено продуктом")
+        assert text.contains("Дизайн, 1, рабочий файл: https://example.test/main, закреплено продуктом")
         assert text.contains("Шкала оценок Linear: linear, закреплено продуктом")
         assert text.contains("Лейблы проектов: Core, закреплено продуктом")
         assert text.contains("workflows.ship: устарело, предупреждение при проверке")
@@ -64,13 +76,10 @@ test "active_profile reads temp HOME/.mono/model-profiles.json read-only and app
         // Profile file must stay untouched
         assert std.sys.Fs.read_text(prof_path)? == prof_json
 
-        let view = settings_view(ShowOptions {
+        let view = settings_view(ReadSettingsOptions {
             file: .Some("/repo/.agents/mono.config.json"),
             pack_root: pack_root.clone(),
-            profile: .Some(active),
-        })?
-        // Product had broken worker-default alias, so report.errors is non-empty,
-        // while profile fixed worker-default and code-review rows.
+        }, .Some(active))?
         assert view.has_errors
         assert path_str(view.json, "roles.worker-default.codex.error").is_none()
         assert path_str(view.json, "roles.code-review.codex.model.resolved") == .Some("opus")
@@ -95,20 +104,30 @@ test "active_profile reads temp HOME/.mono/model-profiles.json read-only and app
     }
 }
 
-test "model_mismatch and secret redaction in text and JSON" {
+test "model_mismatch and secret redaction with empty CODEX_HOME and Cyrillic boundary" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
-        let dummy_prov = Provider { id: "google", endpoint: .None }
-        assert model_mismatch("worker-default", ModelRoute { engine: "antigravity", model: "opus", effort: .Some("high"), effort_by_risk: .None, provider: dummy_prov.clone(), credential_env: .None, overridden: true }) == .Some("worker-default (opus): модель другой семьи, выбран Antigravity")
-        assert model_mismatch("worker-default", ModelRoute { engine: "antigravity", model: "opus-x-low", effort: .Some("low"), effort_by_risk: .None, provider: dummy_prov.clone(), credential_env: .None, overridden: true }).is_none()
-        assert model_mismatch("worker-default", ModelRoute { engine: "codex", model: "opus-x-low", effort: .Some("high"), effort_by_risk: .None, provider: dummy_prov, credential_env: .None, overridden: true }) == .Some("worker-default (opus-x-low): модель другой семьи, выбран Codex")
+        assert model_mismatch("worker-default", "antigravity", "opus") == .Some("worker-default (opus): модель другой семьи, выбран Antigravity")
+        assert model_mismatch("worker-default", "antigravity", "opus-x-low").is_none()
+        assert model_mismatch("worker-default", "codex", "opus-x-low") == .Some("worker-default (opus-x-low): модель другой семьи, выбран Codex")
+
+        std.sys.Fs.make_dir_all("/home/u/.codex")?
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("CODEX_HOME", "")
+        let auth_secret = std.text.join(["codex", "Auth", "SecretValue987654"], "_")
+        std.sys.write_text("/home/u/.codex/auth.json", "{\"OPENAI_API_KEY\":\"$auth_secret\"}")?
 
         let anth = std.text.join(["sk", "-ant-", "fixture0123456789abcdef0123456789"], "")
         let gh = std.text.join(["ghp", "_", "fixture0123456789abcdef0123456789"], "")
-        let raw = std.json.Value.parse("{\"a\":\"$anth\",\"b\":\"Cookie: theme=dark\",\"c\":[\"$gh\"]}")?
+        let raw = std.json.Value.parse("{\"a\":\"ключ$anth\",\"b\":\"Cookie: theme=dark\",\"c\":[\"токен$gh\",\"$auth_secret\"]}")?
         let safe = redact_json_strings(raw)
         let encoded = mono_kit.format_json_pretty(safe)
-        assert !encoded.contains(anth) && !encoded.contains(gh)
+        assert !encoded.contains(anth) && !encoded.contains(gh) && !encoded.contains(auth_secret)
         let reparsed = std.json.Value.parse(encoded)?
+        assert mono_kit.json_str(reparsed, "a") == .Some("ключ[REDACTED]")
         assert mono_kit.json_str(reparsed, "b") == .Some("Cookie: theme=[REDACTED]")
+        if obj_get(reparsed, "c") is .Some(cs) {
+            assert list_at(cs, 0u64).map(|move v| v.as_str()).unwrap_or(.None) == .Some("токен[REDACTED]")
+            assert list_at(cs, 1u64).map(|move v| v.as_str()).unwrap_or(.None) == .Some("[REDACTED]")
+        } else { assert false }
     }
 }

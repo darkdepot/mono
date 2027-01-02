@@ -42,19 +42,18 @@ pub fn cmd_settings_show(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.
         return
     }
     let file = match config_opt {
-        .Some(c) => mono_settings.settings_file(mono_kit.resolve_abs(c)?),
-        .None => mono_settings.config_file(mono_kit.resolve_abs(repo_opt ?? "")?),
+        .Some(c) => mono_settings.settings_file(mono_kit.current_name(mono_kit.resolve_abs(c)?)),
+        .None => mono_settings.config_file(mono_kit.current_name(mono_kit.resolve_abs(repo_opt ?? "")?)),
     }
     if !mono_kit.exists_follow(file) {
         fail mono_kit.err("settings file missing: $file")
     }
     let pack_root = mono_settings.resolve_pack_root(pack_root_opt)?
     let profile = mono_settings.active_profile(pack_root)?
-    let view = mono_settings.settings_view(mono_settings.ShowOptions {
+    let view = mono_settings.settings_view(mono_settings.ReadSettingsOptions {
         file: .Some(file),
         pack_root,
-        profile: .Some(profile),
-    })?
+    }, .Some(profile))?
     if json_mode {
         let safe = mono_settings.redact_json_strings(view.json)
         mono_kit.write_out(mono_kit.format_json_pretty(safe))?
