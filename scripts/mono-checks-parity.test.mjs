@@ -109,7 +109,7 @@ test('read-budget parity on diagnostic output, ledger.md, missing inputs, symlin
   write(pack, 'references/deploy-pad.md', 'd'.repeat(2048));
   const diagRun = assertReadBudgetParity(['--advisory'], pack);
   assert.equal(diagRun.binRes.status, 0);
-  assert.match(diagRun.binRes.stdout, /^Read budget: \d+ bytes \/ ~[\d.]+ tokens; 4 files$/m);
+  assert.match(diagRun.binRes.stdout, /^Read budget: \d+ bytes \/ ~[\d.]+ tokens; 2 files$/m);
   assert.match(diagRun.binRes.stdout, /^Deploy: \d+ bytes \/ ~[\d.]+ tokens; 2 files$/m);
   assert.doesNotMatch(diagRun.binRes.stdout, /WARNING|ceiling/);
   assert.match(diagRun.binRes.stderr, /reading input escapes root: references\/escape\.md/);

@@ -640,6 +640,15 @@ test('MONO-1133: Claude and Antigravity entrypoints resolve renamed skills bidir
     resolveHostSkill({ host: 'agy', home: f.home, bind: false, skill: 'preflight', env: {} }).skillPath,
     path.join(f.agyLegacy, 'skills/delivery/SKILL.md')
   );
+
+  // MONO-1508: unified pack without skills/implementation or skills/ship routes old names to delivery.
+  const packUnified = path.join(f.tmp, 'pack-unified');
+  write(path.join(packUnified, 'VERSION'), '0.113.0\n');
+  write(path.join(packUnified, 'skills/delivery/SKILL.md'), '# delivery unified\n');
+  for (const legacy of ['implementation', 'implement', 'ship']) {
+    const api = resolveHostSkill({ host: 'claude', home: f.home, profile: f.claudeMain, bind: false, skill: legacy, env: { [BOUND_PACK_ENV]: packUnified } });
+    assert.equal(api.skillPath, path.join(packUnified, 'skills/delivery/SKILL.md'), legacy);
+  }
 });
 
 test('MONO-1133: refreshInstalledEntrypoints leaves foreign mono-entry untouched, respects selected/excluded profiles, and isolates errors as warnings', t => {

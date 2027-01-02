@@ -62,9 +62,10 @@ test('secrets: a symlink replaced by a regular file is scanned', t => {
   assert.deepEqual(unpushedSecrets(work, 'origin').map(item => [item.file, item.kind]), [['link', 'AWS access key']]);
 });
 
-test('draft body carries the marker, the result title and the task link', () => {
+test('draft body carries the result title and the task link without hidden Ship markers', () => {
   const body = draftBody({ issue: 'MONO-1', issueUrl: 'https://linear.app/x/issue/MONO-1', title: 'Задачи запускаются без ошибок' });
-  assert.ok(body.startsWith(SHIP_MARKER)); assert.match(body, /\[MONO-1\]\(https:\/\/linear\.app\/x\/issue\/MONO-1\)/);
+  assert.doesNotMatch(body, /<!-- mono:ship/);
+  assert.match(body, /^Задачи запускаются без ошибок\n\nЗадача: \[MONO-1\]\(https:\/\/linear\.app\/x\/issue\/MONO-1\)\n$/);
 });
 
 const snapshot = (extra = {}) => ({ head, viewer: 'owner', checks: [], threads: [], botComments: [], reviews: [], ...extra });
@@ -167,30 +168,34 @@ test('the «Проверки» line names only finished successful checks as pas
     'Проверки: 2 из 7 прошли; пропущено: docs; нейтрально: codeql; упало: lint; идёт: greptile; перенесено: живой прогон');
   assert.equal(checksLine({ checks: [], head }), 'Проверки: 0 из 0 прошли');
 });
-test('description: rewritten between Ship markers, the bot block kept, no form check', () => {
+test('description: clean author text without hidden markers, bot block kept, legacy markers still readable', () => {
   const line = checksLine({ checks: [passedCheck('validate')], head });
   const bot = '<!-- greptile_comment -->\n## Greptile Summary\nBot text\n<!-- /greptile_comment -->';
   const body = composeBody({ author: `${author()}\n\n${line}`, head, current: composeBody({ author: 'old', head: older }) + `\n\n${bot}` });
-  assert.equal(authorPart(body).head, head); assert.ok(body.endsWith(`${bot}\n`)); assert.doesNotMatch(body, /\bold\b/);
-  assert.equal(body.split(SHIP_MARKER).length, 2, 'one marker');
-  const nested = composeBody({ author: `${author()}\n${line}`, head }).replace('<!-- /mono:ship body -->', '<!-- /mono:ship body -->\nhidden claim\n<!-- /mono:ship body -->');
-  assert.equal(authorPart(nested), null, 'repeated markers leave no trusted author part');
+  assert.doesNotMatch(body, /<!-- mono:ship/);
+  assert.ok(body.endsWith(`${bot}\n`));
+  assert.doesNotMatch(body, /\bold\b/);
+  assert.equal(authorPart(body), null, 'clean bodies carry no legacy marker wrapper');
   const legacy = composeBody({ author: 'new', head, current: `${SHIP_MARKER}\nold draft claim\n\n<!-- greptile_comment -->\nBot\n<!-- /greptile_comment -->` });
   assert.match(legacy, /<!-- greptile_comment -->\nBot/, 'a draft without the author block keeps the bot block');
   assert.doesNotMatch(legacy, /old draft claim/, 'old author text does not stay visible');
-  assert.equal(authorPart(composeBody({ author: 'new', head, current: `${SHIP_MARKER}\n<!-- mono:ship body head=none -->\nunclosed` })).text, 'new', 'stray markers are dropped on rewrite');
+  assert.doesNotMatch(legacy, /<!-- mono:ship/, 'rewriting drops legacy markers');
+  assert.equal(composeBody({ author: 'new', head, current: `${SHIP_MARKER}\n<!-- mono:ship body head=none -->\nunclosed` }), 'new\n', 'stray markers are dropped on rewrite');
   const commas = checksLine({ checks: [passedCheck('validate')], head, deferred: ['браузер, мобильный экран', 'живой прогон'] });
   assert.match(commas, /перенесено: браузер \/ мобильный экран, живой прогон$/);
   const source = fs.readFileSync(new URL('./ship-pr.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /bodyProblems|descriptionBlockers|description refused|descriptionFailures/, 'publication runs no description check and no description pass');
 });
-test('Ship body retains publication time independently of later PR activity',()=>{
-  const publishedAt='2026-11-15T10:00:00.000Z';
-  const body=composeBody({author:'summary',head,publishedAt});
-  assert.equal(authorPart(body).publishedAt,publishedAt);
-  assert.equal(authorPart(body).text,'summary');
-  assert.equal(authorPart(body).outside,'');
-  assert.equal(authorPart(`<!-- mono:ship body head=${head} -->\nlegacy\n<!-- /mono:ship body -->`).publishedAt,null);
+test('legacy Ship body markers remain readable by authorPart', () => {
+  const publishedAt = '2026-11-15T10:00:00.000Z';
+  const legacyMarked = `${SHIP_MARKER}\n<!-- mono:ship body head=${head} published=${publishedAt} -->\nsummary\n<!-- /mono:ship body -->\n`;
+  assert.equal(authorPart(legacyMarked).head, head);
+  assert.equal(authorPart(legacyMarked).publishedAt, publishedAt);
+  assert.equal(authorPart(legacyMarked).text, 'summary');
+  assert.equal(authorPart(legacyMarked).outside, '');
+  assert.equal(authorPart(`<!-- mono:ship body head=${head} -->\nlegacy\n<!-- /mono:ship body -->`).publishedAt, null);
+  const nested = legacyMarked.replace('<!-- /mono:ship body -->', '<!-- /mono:ship body -->\nhidden claim\n<!-- /mono:ship body -->');
+  assert.equal(authorPart(nested), null, 'repeated markers leave no trusted author part');
 });
 
 const product = (t, linear) => {

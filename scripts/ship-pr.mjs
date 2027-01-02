@@ -69,11 +69,10 @@ function push({ worktree, repo, remote, branch, protection }) {
   catch (error) { throw new Error(`push refused: ${String(error.stderr ?? error.message).trim().slice(0, 2000)}`); }
   return secrets;
 }
-// The author's part of the description sits between its own markers and names the head it describes;
-// anything outside them (a bot's block) is kept when the description is rewritten.
+// Legacy PR bodies may still carry mono:ship body markers; authorPart reads them for compatibility.
+// Newly composed PR descriptions carry no hidden mono:ship HTML markers; bot blocks are kept.
 const BODY_START = /<!-- mono:ship body head=([a-f0-9]{40}|none)(?: published=([^\s>]+))? -->\n?/, BODY_END = '<!-- /mono:ship body -->';
 const BODY_MARKERS = /<!-- mono:ship body head=[^>]*-->\n?|<!-- \/mono:ship body -->\n?/g;
-// Exactly one pair of markers; nested, repeated or unclosed ones mean there is no author part to trust.
 export function authorPart(body) {
   const text = String(body ?? ''), start = BODY_START.exec(text);
   if (!start || (text.match(BODY_MARKERS) ?? []).length !== 2) return null;
@@ -84,10 +83,10 @@ export function authorPart(body) {
 }
 // A bot's block in the description is the one it marks itself (Greptile: <!-- greptile_comment --> … <!-- /greptile_comment -->).
 export const botBlocks = body => [...String(body ?? '').matchAll(/<!-- ([a-z][a-z0-9_]*)_comment -->[\s\S]*?<!-- \/\1_comment -->/g)].map(match => match[0]);
-export function composeBody({ author, head, current = '', publishedAt = new Date().toISOString() }) {
+export function composeBody({ author, current = '' }) {
   // Everything else of the old description is replaced: old author text never stays visible beside the new.
   const rest = botBlocks(current).join('\n\n');
-  return `${SHIP_MARKER}\n<!-- mono:ship body head=${head ?? 'none'} published=${publishedAt} -->\n${author.trim()}\n${BODY_END}${rest ? `\n\n${rest}` : ''}\n`;
+  return `${String(author ?? '').trim()}${rest ? `\n\n${rest}` : ''}\n`;
 }
 // MONO-562 (U7): the lines Ship writes itself are in the product's Linear language (languages.linear):
 // Russian when it is Russian or not set, English for English and for any language the pack has no words for.
@@ -396,7 +395,7 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
   decide  --worktree W --repo R --pr N --head SHA --decision call|skip --reason TEXT                       manual Greptile decision
   mention --worktree W --repo R --pr N                                                                     manual Greptile call
-Every published body carries ${SHIP_MARKER}. Exit 1 prints the reason; nothing is merged.`;
+Exit 1 prints the reason; nothing is merged.`;
 
 function readRemarks(repo, pr) {
   const snapshot = readShipSnapshot(repo, pr);

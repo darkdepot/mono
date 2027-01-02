@@ -5,7 +5,7 @@ const MALFORMED_COUNT: str = "count mark must sit on one line around a number: <
 
 pub fn sections_list() -> Vec<str> { ["Начало", "Этапы", "Устройство", "Справка"] }
 pub fn stage_skills_list() -> Vec<str> {
-    ["idea", "research", "discovery", "design", "tech-evaluation", "handoff", "implementation", "ship", "qa", "deploy"]
+    ["idea", "research", "discovery", "design", "tech-evaluation", "handoff", "delivery", "qa", "deploy"]
 }
 
 @derive(std.Eq, std.Show)

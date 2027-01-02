@@ -159,10 +159,12 @@ test('MONO-1133: compatibility with pinned 0.81.0 packs and delivery records cre
     assert.equal(layout081.skill('implementation'), path.join(pack081, 'skills/implement/SKILL.md'));
     assert.equal(layout081.skill('orchestrator'), path.join(pack081, 'skills/orchestrate/SKILL.md'));
 
-    // Current pack resolves legacy skill aliases forward too.
+    // Current pack resolves legacy skill aliases forward too (including merged implementation/ship -> delivery).
     const currentLayout = packLayout(checkout);
     assert.equal(currentLayout.skill('deliver'), path.join(checkout, 'skills/delivery/SKILL.md'));
-    assert.equal(currentLayout.skill('implement'), path.join(checkout, 'skills/implementation/SKILL.md'));
+    assert.equal(currentLayout.skill('implement'), path.join(checkout, 'skills/delivery/SKILL.md'));
+    assert.equal(currentLayout.skill('implementation'), path.join(checkout, 'skills/delivery/SKILL.md'));
+    assert.equal(currentLayout.skill('ship'), path.join(checkout, 'skills/delivery/SKILL.md'));
     assert.equal(currentLayout.skill('orchestrate'), path.join(checkout, 'skills/orchestrator/SKILL.md'));
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });

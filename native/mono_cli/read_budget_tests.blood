@@ -49,8 +49,6 @@ test "read-budget reports sizes cleanly without ceiling warnings, warns on missi
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         let skill_text = "Read now:\n1. `AGENTS.md`\n\nRead when:\n- `missing.md` — optional.\n- `ledger.md` — state.\n- `../../../escape.md` — outside.\n"
         write_rb_mem("/pack/skills/delivery/SKILL.md", skill_text)?
-        write_rb_mem("/pack/skills/implementation/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
-        write_rb_mem("/pack/skills/ship/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
         write_rb_mem("/pack/skills/deploy/SKILL.md", "# Deploy\n")?
         let big = std.bytes.Bytes.with_capacity(4096u64)
         for _ in 0u64..4096u64 { big.push_byte(120u8) }
@@ -60,7 +58,7 @@ test "read-budget reports sizes cleanly without ceiling warnings, warns on missi
         let out = std.sys.Stdio.Capture.stdout_text()?
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert out.contains("Read budget: ")
-        assert out.contains("; 4 files\n")
+        assert out.contains("; 2 files\n")
         assert !out.contains("WARNING")
         assert !out.contains("ceiling")
         assert out.contains("Deploy: ")
@@ -89,8 +87,6 @@ test "read-budget reports sizes cleanly without ceiling warnings, warns on missi
 test "read-budget keeps primary report when deploy skill is missing" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         write_rb_mem("/pack/skills/delivery/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
-        write_rb_mem("/pack/skills/implementation/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
-        write_rb_mem("/pack/skills/ship/SKILL.md", "Read now:\n1. `AGENTS.md`\n")?
         write_rb_mem("/pack/AGENTS.md", "# agents\n")?
 
         assert dispatch(["read-budget", "--root", "/pack", "--advisory"]) == 1u8

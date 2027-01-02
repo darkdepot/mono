@@ -1,6 +1,6 @@
 // Linear estimate mapping (P-MONO-425 U3): T-shirt sizes by position in the product's
 // configured scale (default `tshirt`); zero and extended values stay unreachable.
-import { TSHIRT_SIZES } from "./change-size.mjs";
+export const TSHIRT_SIZES = Object.freeze(["XS", "S", "M", "L", "XL"]);
 
 export const ESTIMATE_SCALES = Object.freeze(["tshirt", "fibonacci", "exponential", "linear"]);
 export const DEFAULT_ESTIMATE_SCALE = "tshirt";
