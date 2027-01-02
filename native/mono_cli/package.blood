@@ -8,5 +8,6 @@ Package {
         Dep { name: "mono_settings" }
         Dep { name: "mono_github" }
         Dep { name: "mono_qa", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "mono_skills" }
     ]
 }

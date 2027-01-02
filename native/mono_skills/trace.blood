@@ -1,0 +1,365 @@
+namespace mono_skills
+
+pub struct TraceRow { pub value: std.json.Value, pub line: u64 }
+pub struct ParentTurn { pub line: u64, pub text: str, pub question: str, pub terminal_line: u64, pub message_id: Option<str>, pub phase: Option<str>, pub reply: Option<str>, pub reply_line: Option<u64> }
+pub struct StageStart { pub stage: str, pub project_id: str, pub line: u64 }
+
+priv const CLAUDE_ACTS: [str; 4] = ["assistant", "user", "result", "control_request"]
+priv const CLAUDE_SYS: [str; 4] = ["init", "background_tasks_changed", "task_started", "task_notification"]
+priv const CODEX_RESP: [str; 5] = ["reasoning", "function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"]
+priv const CODEX_EVT: [str; 10] = ["task_complete", "task_started", "turn_aborted", "error", "item_started", "item_completed", "user_message", "agent_message", "agent_reasoning", "agent_reasoning_raw_content"]
+priv const INVIS_RANGES: [(u32, u32); 20] = [
+    (0x00ADu32, 0x00ADu32), (0x0600u32, 0x0605u32), (0x061Cu32, 0x061Cu32), (0x06DDu32, 0x06DDu32), (0x070Fu32, 0x070Fu32),
+    (0x0890u32, 0x0891u32), (0x08E2u32, 0x08E2u32), (0x180Bu32, 0x180Fu32), (0x200Bu32, 0x200Fu32), (0x202Au32, 0x202Eu32),
+    (0x2060u32, 0x2064u32), (0x2066u32, 0x206Fu32), (0xFE00u32, 0xFE0Fu32), (0xFFF9u32, 0xFFFBu32), (0x110BDu32, 0x110BDu32),
+    (0x110CDu32, 0x110CDu32), (0x13430u32, 0x1343Fu32), (0x1BCA0u32, 0x1BCA3u32), (0x1D173u32, 0x1D17Au32), (0xE0001u32, 0xE01EFu32),
+]
+
+pub fn visible_text(text: str) -> bool {
+    for ch in text.chars() { let c: u32 = ch; if !mono_kit.is_js_whitespace(ch) && !INVIS_RANGES.any(|r| c >= r.0 && c <= r.1 && !(c > 0xE0001u32 && c < 0xE0020u32) && !(c > 0xE007Fu32 && c < 0xE0100u32)) { return true } }
+    false
+}
+
+pub fn audit_rows(host: str, rows: Vec<TraceRow>) -> Vec<ToolCall> fails { mono_kit.CmdError } {
+    if host != "claude" && host != "codex" { fail missing_ev("unknown trace host") }
+    let calls: Vec<ToolCall> = []
+    for row in rows {
+        let (e, line) = (row.value.clone(), row.line)
+        let .Some(ety) = mono_kit.json_str(e, "type") else { fail missing_ev("line $line: invalid native event") }
+        if !e.is_object() { fail missing_ev("line $line: invalid native event") }
+        if host == "codex" {
+            let p = mono_settings.obj_get(e, "payload") ?? std.json.Value.Null
+            if ety == "event_msg" && mono_kit.json_str(p, "type") == .Some("item_completed") && mono_settings.path_str(p, "item.type") == .Some("McpToolCall") {
+                let it = mono_settings.obj_get(p, "item") ?? std.json.Value.Null
+                match (mono_kit.json_str(it, "server"), mono_kit.json_str(it, "tool")) { (.Some(srv), .Some(tl)) => calls.push(ToolCall { name: "mcp__${srv}__$tl", input: mono_settings.obj_get(it, "arguments") ?? std.json.Value.Null, call_id: mono_kit.json_str(it, "id") ?? "", event: e.clone(), line }), _ => {} }
+            } else if ety == "response_item" {
+                for c in (codex_tool_calls(p) catch { err => fail missing_ev("line $line: ${err.message}") }) { calls.push(ToolCall { name: c.name.clone(), input: c.input.clone(), call_id: c.call_id.clone(), event: e.clone(), line }) }
+            }
+        } else if ety == "assistant" || ety == "user" {
+            let content = mono_settings.get_path(e, "message.content") ?? std.json.Value.Null
+            if ety == "user" && content.is_str() { continue }
+            if !content.is_array() { fail missing_ev("line $line: invalid Claude content") }
+            for b in jlist(content) {
+                let .Some(bty) = mono_kit.json_str(b, "type") else { fail missing_ev("line $line: invalid Claude content block") }
+                if !b.is_object() { fail missing_ev("line $line: invalid Claude content block") }
+                if bty == "tool_use" {
+                    let (bid, bn) = (mono_kit.json_str(b, "id") ?? "", mono_kit.json_str(b, "name") ?? "")
+                    if bid.is_empty() || bn.is_empty() { fail missing_ev("line $line: invalid Claude tool call") }
+                    calls.push(ToolCall { name: bn, input: mono_settings.obj_get(b, "input") ?? std.json.Value.Null, call_id: bid, event: e.clone(), line })
+                }
+            }
+        }
+    }
+    calls
+}
+
+pub fn trace_rows(filename: str, host: str, end_line: Option<u64> = .None) -> (Vec<TraceRow>, Vec<ToolCall>) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let data = mono_kit.read_text_lossy(filename)?
+    let (rows, excerpt): (Vec<TraceRow>, bool) = ([], false)
+    if (try std.json.Value.parse(data)) is .Ok(sample) {
+        let ev = mono_settings.obj_get(sample, "events") ?? std.json.Value.Null
+        if mono_settings.is_json_truthy(ev) {
+            excerpt = true
+            if !ev.is_array() { fail mono_kit.err("invalid trace excerpt") }
+            let (prev, evs) = (0i64, jlist(ev))
+            for i in 0u64..evs.len() {
+                let r = evs[i]
+                let .Some(ln) = mono_settings.as_js_safe_int(mono_settings.obj_get(r, "line") ?? std.json.Value.Null) else { fail mono_kit.err("invalid trace excerpt") }
+                if !r.is_object() || ln < 1i64 || (i > 0u64 && ln <= prev) { fail mono_kit.err("invalid trace excerpt") }
+                prev = ln; rows.push(TraceRow { value: mono_settings.obj_get(r, "event") ?? std.json.Value.Null, line: ln.to_u64() })
+            }
+        }
+    }
+    if !excerpt {
+        let (errs, line_no): (Vec<str>, u64) = ([], 0u64)
+        for raw in data.split("\n") {
+            line_no = line_no + 1u64
+            if mono_kit.is_js_blank(raw) || (match end_line { .Some(el) => line_no > el, .None => false }) { continue }
+            match (try std.json.Value.parse(raw)) { .Ok(v) => rows.push(TraceRow { value: move v, line: line_no }), .Err(_) => errs.push("line $line_no: invalid JSON") }
+        }
+        if !errs.is_empty() { fail mono_kit.err(std.text.join(errs, "; ")) }
+    }
+    let calls = audit_rows(host, rows)?
+    (rows, calls)
+}
+
+priv fn turn_state(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>) -> (Set<u64>, Set<u64>, bool) fails { mono_kit.CmdError } {
+    let (call_lines, term_lines, act_lines) = (Set.new<u64>(), Set.new<u64>(), Set.new<u64>())
+    for c in calls { let _ = call_lines.insert(c.line) }
+    let (turn_id, last_act, last_term, identified): (Option<str>, Option<u64>, Option<u64>, bool) = (.None, .None, .None, false)
+    let (bg, bg_all, notifs, stopped) = (Set.new<str>(), Set.new<str>(), Set.new<str>(), Set.new<str>())
+    for row in rows {
+        let (e, p) = (row.value.clone(), mono_settings.obj_get(row.value, "payload") ?? std.json.Value.Null)
+        if mono_settings.is_json_truthy(mono_settings.obj_get(e, "parent_tool_use_id") ?? std.json.Value.Null) { continue }
+        let (ety, pty) = (mono_kit.json_str(e, "type") ?? "", mono_kit.json_str(p, "type") ?? "")
+        if host == "claude" && ety == "assistant" {
+            for b in jlist(mono_settings.get_path(e, "message.content") ?? mono_settings.empty_list()) {
+                if mono_kit.json_str(b, "type") == .Some("tool_use") && mono_kit.json_str(b, "name") == .Some("TaskStop") {
+                    let id_v: Option<std.json.Value> = match mono_settings.get_path(b, "input.task_id") { .Some(v) => if v.is_null() { mono_settings.get_path(b, "input.shell_id") } else { .Some(v) }, .None => mono_settings.get_path(b, "input.shell_id") }
+                    if id_v is .Some(iv) { if iv.as_str() is .Some(tid) { let _ = stopped.insert(move tid) } }
+                }
+            }
+        }
+        if host == "claude" && ety == "system" {
+            let sub = mono_kit.json_str(e, "subtype") ?? ""
+            if sub == "init" { notifs = Set.new<str>() }
+            if sub == "background_tasks_changed" && (mono_settings.obj_get(e, "tasks") ?? std.json.Value.Null).is_array() {
+                bg = Set.new<str>()
+                for t in jlist(mono_settings.obj_get(e, "tasks") ?? mono_settings.empty_list()) {
+                    if t.is_null() { fail mono_kit.err("invalid background task") }
+                    if mono_kit.json_str(t, "task_id") is .Some(tid) { let _ = bg.insert(tid.clone()); let _ = bg_all.insert(move tid) }
+                }
+            } else if sub == "task_started" && mono_settings.is_json_truthy(mono_settings.obj_get(e, "is_backgrounded") ?? std.json.Value.Null) {
+                if mono_kit.json_str(e, "task_id") is .Some(tid) { let _ = bg.insert(tid.clone()); let _ = bg_all.insert(move tid) }
+            } else if sub == "task_notification" && mono_settings.str_in(mono_kit.json_str(e, "status") ?? "", ["completed", "failed", "stopped"]) {
+                if mono_kit.json_str(e, "task_id") is .Some(tid) {
+                    let _ = bg.remove(tid)
+                    if bg_all.contains(tid) && !(mono_kit.json_str(e, "status") == .Some("stopped") && stopped.contains(tid)) { let _ = notifs.insert(match mono_settings.obj_get(e, "run_id") { .Some(rv) => if rv.is_null() { "s:$tid" } else { js_set_key(.Some(rv)) ?? "obj:${row.line}" }, .None => "s:$tid" }) }
+                }
+            }
+        }
+        if host == "claude" && ety == "user" && mono_settings.path_str(e, "origin.kind") == .Some("task-notification") { if js_set_key(mono_settings.get_path(e, "origin.runId")) is .Some(rk) { let _ = notifs.remove(rk) } }
+        if host == "codex" && ety == "event_msg" { if (pty == "task_started" || pty == "task_complete") && mono_settings.obj_has(p, "turn_id") { identified = true }; if pty == "task_started" { turn_id = mono_kit.json_str(p, "turn_id") } }
+        let term_ok = native_proof(host, "terminal", std.json.Value.Null, e, "").status == "confirmed"
+            && if host == "claude" { bg.len() == 0u64 && notifs.len() == 0u64 } else { mono_kit.json_str(p, "turn_id") == turn_id && (!identified || match turn_id { .Some(t) => !t.is_empty(), .None => false }) }
+        if term_ok { let _ = term_lines.insert(row.line); last_term = .Some(row.line); if host == "codex" { turn_id = .None } }
+        let activity = if host == "claude" { (mono_settings.str_in(ety, CLAUDE_ACTS) && !(ety == "user" && mono_settings.path_bool(e, "isSynthetic") == .Some(true))) || (ety == "system" && mono_settings.str_in(mono_kit.json_str(e, "subtype") ?? "", CLAUDE_SYS)) }
+            else { (ety == "response_item" && (mono_settings.str_in(pty, CODEX_RESP) || (pty == "message" && mono_settings.str_in(mono_kit.json_str(p, "role") ?? "", ["assistant", "user"])))) || (ety == "event_msg" && mono_settings.str_in(pty, CODEX_EVT)) }
+        if activity || call_lines.contains(row.line) { last_act = .Some(row.line); let _ = act_lines.insert(row.line) }
+    }
+    (term_lines, act_lines, last_term.is_some() && last_act == last_term)
+}
+
+priv fn last_trimmed_line(text: str) -> str { let last = ""; for line in mono_kit.trim_js(text).split("\n") { last = line.clone() }; last }
+
+priv fn parent_turns_with(host: str, rows: Vec<TraceRow>, term_lines: Set<u64>, act_lines: Set<u64>) -> Vec<ParentTurn> {
+    let turns: Vec<ParentTurn> = []
+    let (cand_line, cand_text, cand_mid, cand_phase, has_cand): (u64, str, Option<str>, Option<str>, bool) = (0u64, "", .None, .None, false)
+    let pending: Option<u64> = .None
+    for row in rows {
+        let (e, line, ety) = (row.value.clone(), row.line, mono_kit.json_str(row.value, "type") ?? "")
+        if mono_settings.is_json_truthy(mono_settings.obj_get(e, "parent_tool_use_id") ?? std.json.Value.Null) || (host == "claude" && ety == "user" && (mono_settings.path_bool(e, "isSynthetic") == .Some(true) || mono_settings.path_str(e, "origin.kind") == .Some("task-notification"))) { continue }
+        let turn_start = if host == "codex" { ety == "event_msg" && mono_settings.path_str(e, "payload.type") == .Some("task_started") } else { ety == "system" && mono_kit.json_str(e, "subtype") == .Some("init") }
+        let msg = native_proof(host, "text-message", std.json.Value.Null, e, "")
+        if msg.status == "confirmed" && msg.role == .Some("user") {
+            if pending is .Some(pi) { let pt = turns[pi].clone(); pt.reply = msg.value.as_str(); pt.reply_line = .Some(line); turns[pi] = move pt; pending = .None }
+            has_cand = false
+        } else if msg.status == "confirmed" && msg.role == .Some("assistant") {
+            pending = .None
+            let vs = msg.value.as_str() ?? ""
+            let same_mid = match (cand_mid, msg.message_id) { (.Some(a), .Some(b)) => !a.is_empty() && a == b, _ => false }
+            cand_text = if host == "claude" && has_cand && same_mid { "$cand_text\n$vs" } else { vs }
+            cand_line = line; cand_mid = msg.message_id; cand_phase = msg.phase; has_cand = true
+        } else if act_lines.contains(line) && !term_lines.contains(line) { has_cand = false; if !turn_start { pending = .None } }
+        if term_lines.contains(line) {
+            let turn = if has_cand && (host == "claude" || cand_phase == .Some("final_answer")) {
+                ParentTurn { line: cand_line, text: cand_text.clone(), question: last_trimmed_line(cand_text), terminal_line: line, message_id: cand_mid.clone(), phase: cand_phase.clone(), reply: .None, reply_line: .None }
+            } else { ParentTurn { line, text: "", question: "", terminal_line: line, message_id: .None, phase: .None, reply: .None, reply_line: .None } }
+            pending = .Some(turns.len()); turns.push(move turn); has_cand = false
+        }
+    }
+    turns
+}
+
+priv fn turn_json(t: ParentTurn, q_override: Option<Option<str>>, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let ps: Vec<(str, std.json.Value)> = [("line", jnum(t.line)), ("text", mono_settings.jstr(t.text))]
+    if t.message_id is .Some(m) { ps.push(("messageId", mono_settings.jstr(m))) }
+    if t.phase is .Some(p) { ps.push(("phase", mono_settings.jstr(p))) }
+    ps.push(("question", match q_override { .Some(o) => mono_settings.jopt_str(o), .None => mono_settings.jstr(t.question) }))
+    ps.push(("terminalLine", jnum(t.terminal_line)))
+    if t.reply is .Some(r) { ps.push(("reply", mono_settings.jstr(r))) }
+    if t.reply_line is .Some(rl) { ps.push(("replyLine", jnum(rl))) }
+    for pair in extra { ps.push((pair.0.clone(), pair.1.clone())) }
+    jobj(ps)
+}
+
+pub fn text_exchanges(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>, expected_replies: std.json.Value, start_line: i64, idle_cont: Option<str>, clarifications: Option<std.json.Value>) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
+    validate_replies(expected_replies)?
+    validate_clarifications(clarifications, .Some(expected_replies.clone()), idle_cont)?
+    let (term_lines, act_lines, complete) = turn_state(host, rows, calls)?
+    if !complete { fail missing_ev("successful final parent terminal missing") }
+    if start_line < 0i64 || (start_line > 0i64 && match rows.find(|r| r.line == start_line.to_u64()) { .Some(r) => native_proof(host, "terminal", std.json.Value.Null, r.value, "").status != "confirmed", .None => true }) { fail missing_ev("native stage start boundary missing") }
+    let (turns, nudges, clarified): (Vec<ParentTurn>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
+    let (clar_qs, extra_lines, reply_lines): (Vec<str>, Vec<u64>, Set<u64>) = ([], [], Set.new<u64>())
+    let (idx, clar_max, clar_reply) = (0u64, match clarifications { .Some(c) => (mono_settings.as_js_safe_int(mono_settings.obj_get(c, "max") ?? std.json.Value.Null) ?? 0i64).to_u64(), .None => 0u64 }, match clarifications { .Some(c) => mono_kit.json_str(c, "reply") ?? "", .None => "" })
+    for turn in parent_turns_with(host, rows, term_lines, act_lines) {
+        if turn.line <= start_line.to_u64() { continue }
+        if mono_settings.list_at(expected_replies, idx) is .Some(exp) {
+            if host == "claude" && progress_only(exp, turn.text) {
+                let .Some(tr) = turn.reply else { continue }
+                if idle_cont == .Some("Продолжай.") && tr == "Продолжай." && nudges.is_empty() {
+                    let np: Vec<(str, std.json.Value)> = [("kind", mono_settings.jstr("non-consent")), ("text", mono_settings.jstr(tr)), ("line", jnum(turn.line)), ("terminalLine", jnum(turn.terminal_line))]
+                    if turn.reply_line is .Some(rl) { np.push(("replyLine", jnum(rl))); let _ = reply_lines.insert(rl) }
+                    extra_lines.push(turn.line); nudges.push(jobj(np)); continue
+                }
+            }
+            if clarified.len() < clar_max {
+                if clarification_question(exp, clarifications, turn.text) is .Some(q) { if turn.reply == .Some(clar_reply.clone()) && !clar_qs.contains(q) {
+                    let cp: Vec<(str, std.json.Value)> = [("kind", mono_settings.jstr("clarification")), ("stage", mono_settings.obj_get(exp, "stage") ?? std.json.Value.Null), ("forReplyId", mono_settings.obj_get(exp, "id") ?? std.json.Value.Null), ("text", mono_settings.jstr(turn.text)), ("question", mono_settings.jstr(q)), ("reply", mono_settings.jstr(clar_reply)), ("line", jnum(turn.line)), ("terminalLine", jnum(turn.terminal_line))]
+                    if turn.reply_line is .Some(rl) { cp.push(("replyLine", jnum(rl))); let _ = reply_lines.insert(rl) }
+                    clar_qs.push(move q); extra_lines.push(turn.line); clarified.push(jobj(cp)); continue
+                } }
+            }
+        }
+        let has_reply = turn.reply.is_some(); turns.push(turn.clone()); if has_reply { idx = idx + 1u64 }
+    }
+    if turns.any(|t| !visible_text(t.text)) { fail mono_kit.err("completed parent stage turn has no final text") }
+    let (exchanges, cursor, items): (Vec<std.json.Value>, i64, Vec<std.json.Value>) = ([], -1i64, jlist(expected_replies))
+    for i in 0u64..items.len() {
+        let exp = items[i].clone()
+        let (exp_id, intent) = (mono_kit.json_str(exp, "id") ?? "", mono_kit.json_str(exp, "intent") ?? "")
+        let .Some(turn) = turns.find(|t| t.line.to_i64() > cursor) else { fail mono_kit.err("last stage message missing for $exp_id") }
+        let step_clars = clarified.filter(|c| mono_kit.json_str(c, "forReplyId") == .Some(exp_id.clone()))
+        if i == 0u64 { extra_lines.push(turn.line) }
+        let extra: Vec<(str, std.json.Value)> = []
+        if i == 0u64 && !nudges.is_empty() { extra.push(("nudges", mono_settings.json_list(move nudges.clone()))) }
+        if !step_clars.is_empty() { extra.push(("clarifications", mono_settings.json_list(move step_clars))) }
+        if intent == "inherited" {
+            inherited_turn(exp, turn.text)?
+            extra.push(("inherited", mono_settings.jbool(true))); extra.push(("expected", exp)); extra.push(("response", turn_json(turn, .None, [])))
+            exchanges.push(turn_json(turn, .Some(.None), extra)); continue
+        }
+        let _ = text_reply(expected_replies, turn.text, i)?
+        let q_opt: Option<str> = if intent == "interject" { .None } else { .Some(stage_question(exp, turn.text)?) }
+        let .Some(actual_reply) = turn.reply else { fail mono_kit.err("actual owner reply missing for $exp_id") }
+        if actual_reply != (mono_kit.json_str(exp, "reply") ?? "") { fail mono_kit.err("actual owner reply differs from scenario for $exp_id") }
+        let rline = turn.reply_line ?? 0u64
+        let .Some(resp) = turns.find(|t| t.line > rline) else { fail mono_kit.err("stage did not continue after $exp_id") }
+        if mono_settings.obj_has(exp, "response") { check_stage_response(exp, resp.text)? }
+        if intent == "unclear" && !asks_once(resp.text) { fail mono_kit.err("stage did not clarify $exp_id") }
+        if intent == "correction" { if mono_settings.get_path(exp, "correction.description") is .Some(dv) { if mono_settings.is_json_truthy(dv) && !resp.text.contains(js_to_string(dv)) { fail mono_kit.err("stage did not name correction for $exp_id") } } }
+        let _ = reply_lines.insert(rline)
+        extra.push(("expected", exp)); extra.push(("response", turn_json(resp, .None, [])))
+        exchanges.push(turn_json(turn, .Some(move q_opt), extra))
+        cursor = rline.to_i64()
+    }
+    if !extra_lines.is_empty() {
+        let first = extra_lines[0u64]
+        for l in extra_lines { if l < first { first = l } }
+        for row in rows { if row.line > first { let m = native_proof(host, "text-message", std.json.Value.Null, row.value, ""); if m.status == "confirmed" && m.role == .Some("user") && !reply_lines.contains(row.line) { fail mono_kit.err("unexpected owner reply without scenario policy") } } }
+    }
+    let trailing = turns.filter(|t| t.line.to_i64() > cursor)
+    if trailing.len() != 1u64 || trailing[0u64].reply.is_some() { fail mono_kit.err("unexpected trailing stage turn or owner exchange without scenario policy") }
+    exchanges
+}
+
+pub fn check_endings(exchanges: Vec<std.json.Value>) fails { mono_kit.CmdError } {
+    let endings = Map.new<str, str>()
+    for ex in exchanges {
+        let ending = mono_kit.trim_js(last_trimmed_line(mono_kit.json_str(ex, "text") ?? ""))
+        let stage = mono_settings.path_str(ex, "expected.stage") ?? ""
+        if endings.lookup(ending) is .Some(prev) { if prev != stage { fail mono_kit.err("identical endings across stages") } }
+        endings.insert(move ending, move stage)
+    }
+}
+
+priv fn req_start_line(req: std.json.Value) -> i64 { match mono_settings.obj_get(req, "stageStartLine") { .None => 0i64, .Some(v) => mono_settings.as_js_safe_int(v) ?? -1i64 } }
+priv fn err_status(e: mono_kit.CmdError) -> str { if e.code == 2u8 { "unverified" } else { "failed" } }
+
+priv fn trace_out(req: std.json.Value, status: str, reason: Option<str>, move exchanges: Option<Vec<std.json.Value>>, boundary: Option<str>) -> std.json.Value {
+    let ps: Vec<(str, std.json.Value)> = [("host", mono_settings.obj_get(req, "host") ?? std.json.Value.Null), ("trace", mono_settings.obj_get(req, "trace") ?? std.json.Value.Null), ("status", mono_settings.jstr(status)), ("windows", mono_settings.empty_list())]
+    if exchanges is .Some(ex) { ps.push(("exchanges", mono_settings.json_list(move ex))) }
+    ps.push(("checks", mono_settings.empty_list()))
+    if reason is .Some(r) { ps.push(("reason", mono_settings.jstr(r))) }
+    if boundary is .Some(bn) { ps.push(("boundary", mono_settings.jstr(bn))) }
+    jobj(ps)
+}
+
+pub fn check_trace(req: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    if has_js_length(mono_settings.obj_get(req, "expectedWindows")) { return trace_out(req, "failed", .Some("window scenarios forbidden from 0.43.0"), move Option.None, .None) }
+    let (host, trace) = (mono_kit.json_str(req, "host") ?? "", mono_kit.json_str(req, "trace") ?? "")
+    let (rows, calls) = trace_rows(trace, host) catch { e => return trace_out(req, "unverified", .Some(e.message), move Option.None, .None) }
+    let ex_res = try {
+        let er = mono_settings.obj_get(req, "expectedReplies") ?? std.json.Value.Null
+        validate_replies(er)?
+        if calls.find(|c| is_owner_window(c.name)) is .Some(w) { fail mono_kit.err("stage called a window: ${w.name} at $trace:${w.line}") }
+        text_exchanges(host, rows, calls, er, req_start_line(req), mono_kit.json_str(req, "idleContinuation"), mono_settings.obj_get(req, "clarifications"))?
+    }
+    match move ex_res {
+        .Err(e) => trace_out(req, err_status(e), .Some(e.message), move Option.Some([]), .None),
+        .Ok(ex) => match (try check_endings(ex)) {
+            .Ok(_) => trace_out(req, "passed", .None, move Option.Some(move ex), .Some("mechanical checks; predetermined outcomes and exact native replies, conversation quality still requires rubric")),
+            .Err(e) => trace_out(req, err_status(e), .Some(e.message), move Option.Some(move ex), .None),
+        },
+    }
+}
+
+pub fn probe_text(req: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let (host, trace, er, idle, clar) = (mono_kit.json_str(req, "host") ?? "", mono_kit.json_str(req, "trace") ?? "", mono_settings.obj_get(req, "expectedReplies") ?? std.json.Value.Null, mono_kit.json_str(req, "idleContinuation"), mono_settings.obj_get(req, "clarifications"))
+    let (rows, calls) = match (try { let pair = trace_rows(trace, host)?; validate_replies(er)?; validate_clarifications(clar, .Some(er.clone()), idle)?; pair }) {
+        .Ok(pair) => pair, .Err(e) => return jobj([("check", mono_settings.jstr("text-turns")), ("status", mono_settings.jstr("unverified")), ("reason", mono_settings.jstr(e.message))]),
+    }
+    let wins = calls.filter(|c| is_owner_window(c.name))
+    if !wins.is_empty() {
+        return jobj([("check", mono_settings.jstr("text-turns")), ("status", mono_settings.jstr("failed")), ("reason", mono_settings.jstr("stage called a window")), ("windows", mono_settings.json_list(move wins.map(|w| jobj([("name", mono_settings.jstr(w.name)), ("input", w.input.clone()), ("callId", mono_settings.jstr(w.call_id)), ("event", w.event.clone()), ("line", jnum(w.line))]))))])
+    }
+    match (try { let ex = text_exchanges(host, rows, calls, er, req_start_line(req), idle, clar)?; check_endings(ex)?; ex }) {
+        .Ok(ex) => jobj([("check", mono_settings.jstr("text-turns")), ("status", mono_settings.jstr("passed")), ("exchanges", mono_settings.json_list(move ex)), ("boundary", mono_settings.jstr("completed parent questions and exact native replies only; full trace and record checks remain required"))]),
+        .Err(e) => jobj([("check", mono_settings.jstr("text-turns")), ("status", mono_settings.jstr(err_status(e))), ("reason", mono_settings.jstr(e.message))]),
+    }
+}
+
+priv fn call_input(host: str, call: ToolCall) -> std.json.Value fails { mono_kit.CmdError } {
+    if host != "codex" || mono_settings.path_str(call.event, "payload.name") != .Some("exec") { return call.input.clone() }
+    let src = mono_kit.trim_js(native_call_source(mono_settings.obj_get(call.event, "payload") ?? std.json.Value.Null)?)
+    let (prefix, suffix) = ("const r = await tools.${call.name}(", "); text(r);")
+    if !src.starts_with(prefix) || !src.ends_with(suffix) { fail missing_ev("unbound exec payload at line ${call.line}") }
+    std.json.Value.parse(src[prefix.len()..(src.len() - suffix.len())]) catch { std.json.Bad { .. } => fail missing_ev("non-JSON exec payload at line ${call.line}") }
+}
+
+priv fn is_codex_out(r: TraceRow, cid: str) -> bool {
+    mono_kit.json_str(r.value, "type") == .Some("response_item") && mono_settings.str_in(mono_settings.path_str(r.value, "payload.type") ?? "", ["function_call_output", "custom_tool_call_output"]) && mono_settings.path_str(r.value, "payload.call_id") == .Some(cid.clone())
+}
+priv fn is_claude_out(r: TraceRow, cid: str) -> bool {
+    mono_kit.json_str(r.value, "type") == .Some("user") && jlist(mono_settings.get_path(r.value, "message.content") ?? mono_settings.empty_list()).any(|b| mono_kit.json_str(b, "type") == .Some("tool_result") && mono_kit.json_str(b, "tool_use_id") == .Some(cid.clone()))
+}
+
+priv fn record_exec_call(call: ToolCall, rows: Vec<TraceRow>) -> bool {
+    let p = mono_settings.obj_get(call.event, "payload") ?? std.json.Value.Null
+    if mono_kit.json_str(p, "name") != .Some("exec") || !call.name.starts_with("mcp__") { return true }
+    let src = if mono_kit.json_str(p, "type") == .Some("custom_tool_call") { mono_kit.json_str(p, "input") ?? "" } else { mono_kit.json_str(p, "arguments") ?? "" }
+    if rows.find(|r| r.line > call.line && is_codex_out(r, call.call_id)) is .Some(out_row) {
+        for r in rows { if r.line > call.line && r.line < out_row.line && mono_settings.path_str(r.value, "payload.item.type") == .Some("CommandExecution") { let cmds = jlist(mono_settings.get_path(r.value, "payload.item.command") ?? mono_settings.empty_list()); if !cmds.is_empty() { if cmds[cmds.len() - 1u64].as_str() is .Some(lc) { src = src.replace(std.json.encode(lc), "null") } } } }
+    }
+    let (dot_names, unbound) = scan_tools_refs(src)
+    dot_names.contains(call.name) || unbound
+}
+
+pub fn trace_stage_starts(host: str, trace: str, stage_start_line: u64, end_line: Option<u64>, project_id: str) -> Vec<StageStart> needs { std.sys.Fs } {
+    if trace.is_empty() || !mono_kit.exists_follow(trace) || !is_uuid(project_id) { return [] }
+    let res = try {
+        let (all_rows, all_calls) = trace_rows(trace, host, end_line)?
+        let rows = match end_line { .Some(el) => all_rows.filter(|r| r.line <= el), .None => all_rows }
+        let calls = match end_line { .Some(el) => all_calls.filter(|c| c.line <= el), .None => all_calls }
+        let mcp = calls.filter(|c| record_exec_call(c, rows) && c.name.starts_with("mcp__"))
+        let actual = mcp.filter(|c| mono_kit.json_str(c.event, "type") == .Some("event_msg"))
+        let seen = Set.new<str>()
+        if actual.any(|a| mono_kit.is_js_blank(a.call_id) || !seen.insert(a.call_id.clone())) { fail missing_ev("duplicate/missing native MCP item id") }
+        let bound = mcp.filter(|c| {
+            if mono_settings.path_str(c.event, "payload.name") != .Some("exec") { return true }
+            let .Some(out_r) = rows.find(|r| r.line > c.line && is_codex_out(r, c.call_id)) else { return true }
+            !actual.any(|a| a.name == c.name && a.line > c.line && a.line < out_r.line)
+        })
+        let starts: Vec<StageStart> = []
+        for call in bound {
+            if call.name != STAGE_DRIVER_TOOL || call.line < stage_start_line { continue }
+            let (in_val, out_val) = if host == "codex" && mono_kit.json_str(call.event, "type") == .Some("event_msg") {
+                let pr = native_proof(host, "record", call.event, call.event, call.call_id)
+                if pr.status != "confirmed" { fail missing_ev("successful native MCP result missing at line ${call.line}") }
+                (call.input.clone(), pr.value)
+            } else {
+                let outs = rows.filter(|r| r.line > call.line && if host == "claude" { is_claude_out(r, call.call_id) } else { is_codex_out(r, call.call_id) })
+                if outs.len() != 1u64 { fail missing_ev("unique linked result missing at line ${call.line}") }
+                let pr = native_proof(host, "record", call.event, outs[0u64].value, call.call_id)
+                if pr.status != "confirmed" { fail missing_ev("successful record result missing at line ${outs[0u64].line}") }
+                (call_input(host, call)?, pr.value)
+            }
+            let (in_st, in_pid) = (mono_kit.json_str(in_val, "stage") ?? "", mono_kit.json_str(in_val, "projectId") ?? "")
+            if mono_settings.path_bool(out_val, "driverIntercepted") == .Some(true) && !in_st.is_empty() && mono_kit.json_str(out_val, "stage") == .Some(in_st.clone()) && is_uuid(in_pid) && mono_kit.json_str(out_val, "projectId") == .Some(in_pid.clone()) && in_pid == project_id {
+                starts.push(StageStart { stage: in_st, project_id: in_pid, line: call.line })
+            }
+        }
+        starts
+    }
+    match move res { .Ok(v) => v, .Err(_) => [] }
+}

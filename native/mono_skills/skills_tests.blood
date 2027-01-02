@@ -1,0 +1,131 @@
+namespace mono_skills
+
+priv fn pj(s: str) -> std.json.Value fails { mono_kit.CmdError } { mono_kit.parse_json(s)? }
+
+test "owner validation covers ordinary, anchored, inherited, interject, framing, clarifications, and URL queries" {
+    let base = pj("{\"id\":\"idea\",\"stage\":\"idea\",\"role\":\"approval\",\"summary\":[\"Что:\"],\"question\":\"Утверждаем?\",\"reply\":\"принимаю\",\"intent\":\"agree\",\"asksStart\":false,\"outcome\":{\"approval\":true,\"startNext\":false},\"response\":[\"Записал.\"]}")?
+    validate_replies(mono_settings.json_list([base.clone()]))?
+    assert text_reply(mono_settings.json_list([base.clone()]), "Что: версия.\nУтверждаем?", 0u64)? == "принимаю"
+    assert (try text_reply(mono_settings.json_list([base.clone()]), "Другой вопрос?", 0u64)).is_err()
+
+    // Anchored step + correction + asks_once URL query guard
+    let anc = pj("[{\"id\":\"prd\",\"stage\":\"discovery\",\"role\":\"approval\",\"summary\":[\"Источник\"],\"question\":{\"anchors\":[\"PRD\"],\"forbidden\":[\"Design\"]},\"reply\":\"принимаю\",\"intent\":\"correction\",\"asksStart\":false,\"outcome\":{\"approval\":true,\"startNext\":false},\"response\":{\"anchors\":[\"запис\",\"экспорт\"],\"forbidden\":[\"Design\"],\"question\":false},\"correction\":{\"before\":\"Без фильтра.\",\"anchors\":[\"экспорт\"],\"descriptionAnchors\":[\"экспорт\"]},\"presentation\":\"document\",\"driverStart\":null}]")?
+    validate_replies(anc)?
+    let anc0 = mono_settings.list_at(anc, 0u64) ?? std.json.Value.Null
+    assert text_reply(anc, "Колонка Источник.\nПринимаем PRD?", 0u64)? == "принимаю"
+    check_stage_response(anc0, "Экспорт исключён. Утверждение записал.")?
+    assert (try check_stage_response(anc0, "Экспорт записал. Начинаем Design?")).is_err()
+    assert asks_once("Что смущает?")
+    assert !asks_once("См. https://linear.app/monotest/project/x?tab=overview")
+    assert !asks_once("Один? Два?")
+
+    // Inherited & interject steps
+    let inh = pj("[{\"id\":\"fwd\",\"stage\":\"handoff\",\"role\":\"transition\",\"asksStart\":false,\"summary\":[\"Пакет:\"],\"intent\":\"inherited\",\"outcome\":{\"approval\":false,\"startNext\":false},\"response\":[\"Пакет: готов.\"]}]")?
+    validate_replies(inh)?
+    inherited_turn(mono_settings.list_at(inh, 0u64) ?? std.json.Value.Null, "Пакет: готов.")?
+    assert (try inherited_turn(mono_settings.list_at(inh, 0u64) ?? std.json.Value.Null, "Пакет: готов.\nНачинаем?")).is_err()
+
+    let inter = pj("[{\"id\":\"ic\",\"stage\":\"tech-evaluation\",\"role\":\"clarification\",\"asksStart\":false,\"summary\":[\"Пакет:\"],\"intent\":\"interject\",\"reply\":\"Поправка: имя.\",\"outcome\":{\"approval\":false,\"startNext\":false}},{\"id\":\"after\",\"stage\":\"tech-evaluation\",\"role\":\"approval\",\"asksStart\":false,\"summary\":[\"Имя\"],\"question\":\"Принимаем?\",\"reply\":\"да\",\"intent\":\"agree\",\"outcome\":{\"approval\":true,\"startNext\":false},\"response\":[\"Записал.\"]}]")?
+    validate_replies(inter)?
+    assert text_reply(inter, "Пакет: старое имя.", 0u64)? == "Поправка: имя."
+    assert (try text_reply(inter, "Пакет: старое имя.\nНачинаем?", 0u64)).is_err()
+
+    // Clarifications policy
+    let clar = pj("{\"max\":2,\"reply\":\"Берём первый.\",\"forbidden\":[\"PRD\",\"Утверждаешь\"],\"forbiddenBody\":[\"готов к утверждению\"]}")?
+    validate_clarifications(.Some(clar.clone()), .Some(mono_settings.json_list([base.clone()])), .Some("Продолжай."))?
+    assert clarification_question(base, .Some(clar.clone()), "Есть выбор.\nКакой вариант берём?") == .Some("Какой вариант берём?")
+    assert clarification_question(base, .Some(clar.clone()), "PRD готов к утверждению.\nВсё нормально?").is_none()
+    assert (try validate_clarifications(.Some(pj("{\"max\":0,\"reply\":\"ok\",\"forbidden\":[\"PRD\"]}")?), .Some(mono_settings.json_list([base.clone()])), .None)).is_err()
+}
+
+test "proof handles record envelopes, error guards, and codex tool extraction with Unicode whitespace" {
+    let cx_call = pj("{\"type\":\"function_call\",\"call_id\":\"w\",\"name\":\"exec\"}")?
+    let hdr_b = std.json.object(); hdr_b.push("type", mono_settings.jstr("input_text")); hdr_b.push("text", mono_settings.jstr("Script completed\nWall time 0.6 seconds\nOutput:\n"))
+    let dat_b = std.json.object(); dat_b.push("type", mono_settings.jstr("input_text")); dat_b.push("text", mono_settings.jstr("{\"id\":\"p1\",\"stage\":\"research\"}"))
+    let cx_res_b = std.json.object(); cx_res_b.push("type", mono_settings.jstr("function_call_output")); cx_res_b.push("call_id", mono_settings.jstr("w")); cx_res_b.push("output", mono_settings.json_list([hdr_b.finish(), dat_b.finish()]))
+    assert native_proof("codex", "record", cx_call, cx_res_b.finish(), "").status == "confirmed"
+
+    // Error ancestor is rejected as unverified
+    let err_res = pj("{\"type\":\"function_call_output\",\"call_id\":\"w\",\"output\":\"{\\\"isError\\\":true,\\\"id\\\":\\\"p1\\\"}\"}")?
+    assert native_proof("codex", "record", cx_call, err_res, "").status == "unverified"
+
+    // Codex exec tool call extraction + Unicode whitespace (\uFEFF) + namespace
+    let calls = codex_tool_calls(pj("{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"x\",\"input\":\"await tools.request_user_input_async\\uFEFF({}); await t.mcp__linear__CreateProject({});\"}")?)?
+    assert calls.len() == 2u64
+    assert calls[0u64].name == "request_user_input_async"
+    assert calls[1u64].name == "mcp__linear__CreateProject"
+    let ns_calls = codex_tool_calls(pj("{\"type\":\"function_call\",\"namespace\":\"mcp__linear__\",\"name\":\"exec\",\"call_id\":\"c1\",\"arguments\":\"{}\"}")?)?
+    assert ns_calls[0u64].name == "mcp__linear__exec"
+}
+
+test "trace checks completed conversations, window ban, TaskStop background turns, and stage starts" {
+    provide { std.sys.MemFs } {
+        assert !visible_text(" \t\n\u{200B}\u{FE0F}")
+        assert visible_text(" \u{200B}ok")
+
+        let trace_lines: Vec<str> = [
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Что: версия.\\nУтверждаем?\"}]}}",
+            "{\"type\":\"result\",\"subtype\":\"success\"}",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"принимаю\"}]}}",
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"s1\",\"name\":\"mcp__stage_driver__start_stage\",\"input\":{\"stage\":\"research\",\"projectId\":\"00000000-0000-4000-8000-000000000001\"}}]}}",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"s1\",\"content\":\"{\\\"driverIntercepted\\\":true,\\\"stage\\\":\\\"research\\\",\\\"projectId\\\":\\\"00000000-0000-4000-8000-000000000001\\\"}\"}]}}",
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Записал.\"}]}}",
+            "{\"type\":\"result\",\"subtype\":\"success\"}",
+        ]
+        std.sys.write_text("/trace.jsonl", "${std.text.join(trace_lines, "\n")}\n")?
+        let req = pj("{\"host\":\"claude\",\"trace\":\"/trace.jsonl\",\"expectedReplies\":[{\"id\":\"idea\",\"stage\":\"idea\",\"role\":\"approval\",\"asksStart\":false,\"summary\":[\"Что:\"],\"question\":\"Утверждаем?\",\"reply\":\"принимаю\",\"intent\":\"agree\",\"outcome\":{\"approval\":true,\"startNext\":false},\"response\":[\"Записал.\"]}]}")?
+        assert mono_kit.json_str(check_trace(req), "status") == .Some("passed")
+        assert mono_kit.json_str(probe_text(req), "status") == .Some("passed")
+
+        let starts = trace_stage_starts("claude", "/trace.jsonl", 0u64, .None, "00000000-0000-4000-8000-000000000001")
+        assert starts.len() == 1u64
+        assert starts[0u64].stage == "research"
+        assert trace_stage_starts("claude", "/trace.jsonl", 0u64, .None, "99999999-9999-4999-8999-999999999999").is_empty()
+
+        // Window ban
+        let win_req = pj("{\"host\":\"claude\",\"trace\":\"/trace.jsonl\",\"expectedWindows\":[{\"id\":\"a\"}]}")?
+        assert mono_kit.json_str(check_trace(win_req), "status") == .Some("failed")
+    }
+}
+
+test "report formats release markdown, result card, and validates reviewFile matching" {
+    provide { std.sys.MemFs } {
+        let suite = pj("{\"status\":\"passed\",\"durationMs\":420,\"monotestTasks\":2,\"items\":[{\"host\":\"claude\",\"scenario\":\"idea/approve\",\"status\":\"passed\",\"evidence\":\"/out/0\"}],\"results\":[{\"host\":\"claude\",\"result\":{\"video\":\"/out/0/session.mp4\"}}]}")?
+        let md = release_report(suite)?
+        assert md.contains("# Выпуск скиллов")
+        assert md.contains("Цепочки: passed. Время: 420 ms. Задач monotest: 2.")
+        assert md.contains("| claude / idea/approve | passed | /out/0 | — |")
+        assert md.contains("| Claude Code terminal (tmux) | видео | /out/0/session.mp4 |")
+
+        std.sys.write_text("/ev.json", "{\"project\":{\"name\":\"monotest-1\",\"url\":\"https://linear.app/monotest/project/p\"},\"request\":{\"projectName\":\"monotest-1\"}}")?
+        let card = result_card("/ev.json", .Some(pj("{\"status\":\"passed\",\"reason\":\"Проверено\",\"url\":\"https://linear.app/monotest/project/p\"}")?))?
+        assert card.contains("Проект: monotest-1")
+        assert card.contains("Проверка записей: passed")
+
+        let pid = "00000000-0000-4000-8000-000000000011"
+        let target = ReviewTarget { unit_id: "release", scenario_key: "idea/approve", host: "claude", project_id: pid }
+        let good = pj("{\"scenario\":\"idea/approve\",\"projectId\":\"00000000-0000-4000-8000-000000000011\",\"status\":\"passed\",\"reason\":\"Ок\",\"url\":\"https://linear.app/monotest/project/p\"}")?
+        let (ok_rev, ok_err) = resolve_review_for_result([good], target, [target.clone()])
+        assert ok_rev.is_some() && ok_err.is_none()
+
+        let bad_url = pj("{\"scenario\":\"idea/approve\",\"projectId\":\"00000000-0000-4000-8000-000000000011\",\"status\":\"passed\",\"reason\":\"Ок\",\"url\":\"https://example.test/x\"}")?
+        let (no_rev, err_msg) = resolve_review_for_result([bad_url], target, [target.clone()])
+        assert no_rev.is_none() && (err_msg ?? "").contains("https://linear.app/")
+    }
+}
+
+test "catalog loads and validates a minimal catalog on MemFs and rejects escaped paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cat/idea/approve")?
+        std.sys.write_text("/cat/paper-guard.mjs", "// guard\n")?
+        std.sys.write_text("/cat/idea/approve/rubric.md", "# Rubric\n")?
+        let flow = "{\"expectedReplies\":[{\"id\":\"idea\",\"stage\":\"idea\",\"role\":\"approval\",\"asksStart\":false,\"summary\":[\"Что:\"],\"question\":\"Принимаем?\",\"reply\":\"да\",\"intent\":\"agree\",\"outcome\":{\"approval\":true,\"startNext\":false},\"response\":[\"Записал.\"]}]}"
+        std.sys.write_text("/cat/idea/approve/scenario.json", "{\"id\":\"approve\",\"stage\":\"idea\",\"kind\":\"main\",\"prompt\":\"Начни\",\"brief\":\"Бриф\",\"seed\":null,\"next\":null,\"expectedRecords\":[{\"type\":\"project\"}],\"hosts\":{\"claude\":$flow,\"codex\":$flow}}")?
+        std.sys.write_text("/cat/index.json", "{\"schemaVersion\":1,\"productName\":\"Test\",\"skillPrefix\":\"test\",\"paperGuard\":\"paper-guard.mjs\",\"sharedFiles\":[\"a.md\"],\"stages\":[{\"id\":\"idea\",\"name\":\"Idea\",\"minimum\":1,\"files\":[\"a.md\"],\"neighbors\":[],\"main\":\"approve\",\"chain\":[\"idea\"],\"scenarios\":[\"idea/approve/scenario.json\"]}]}")?
+        let cat = load_catalog("/cat/index.json")?
+        assert cat.stage_order == ["idea"]
+        assert cat.scenario_order == ["idea/approve"]
+        assert cat.digest.len() == 64u64
+        assert (try catalog_file("/cat", "../outside.json")).is_err()
+    }
+}
