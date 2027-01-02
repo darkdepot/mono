@@ -2621,8 +2621,8 @@ async function installMultiPlace(input, overrides = {}) {
         progress.startedPlaces = started.map(({ kind, place, previous }) => ({ kind, place, previous }));
         progress.startedAt = new Date().toISOString();
       }
-      const codexMatches = progress.workbench.codex === effectiveCodex ||
-        (switchedToPriorOp && effectiveCodex === null && progress.workbench.codex === activeCodex);
+      const codexMatches = progress.workbench?.codex === effectiveCodex ||
+        (switchedToPriorOp && effectiveCodex === null && progress.workbench?.codex === activeCodex);
       if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || !codexMatches))
         throw new Error('Workbench: resume the installation with the original product settings');
       progress.removedPlaces = removed;
