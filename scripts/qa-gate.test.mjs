@@ -477,3 +477,42 @@ test('orchestrator/qa.mjs surviving CLI utilities work on symlinked /tmp roots w
     assert.notEqual(res.status, 0, `${removed} must be removed`);
   }
 });
+
+test('MONO-1508: qa-remarks bounds long copied evidence filenames to prevent ENAMETOOLONG and accepts string evidence', t => {
+  const root = scratchRoot(t);
+  const longIdA = `SC-LONG-${'a'.repeat(110)}-first`;
+  const longIdB = `SC-LONG-${'a'.repeat(110)}-second`;
+  // 90 Cyrillic chars = 180 UTF-8 bytes + ".png" -> naive concatenation with id + uuid.tmp would exceed 255-byte NAME_MAX.
+  const longEvidence = path.join(root, `${'скриншот'.repeat(11)}.png`);
+  fs.writeFileSync(longEvidence, 'fake-png-evidence-bytes');
+
+  addRemarks(root, ISSUE, HEAD, [
+    { id: longIdA, source: 'screen-check', item: 'L1', kind: 'look', evidence: [longEvidence] },
+    { id: longIdB, source: 'screen-check', item: 'L2', kind: 'look', evidence: [longEvidence] },
+  ]);
+  const stored = readRemarks(root, ISSUE);
+  assert.equal(stored.length, 2);
+  for (const row of stored) {
+    assert.ok(fs.existsSync(row.evidence[0]), 'copied evidence must exist');
+    assert.ok(Buffer.byteLength(path.basename(row.evidence[0]), 'utf8') <= 160, `copied filename too long: ${path.basename(row.evidence[0])}`);
+    assert.ok(row.evidence[0].endsWith('.png'), 'extension preserved');
+  }
+  assert.notEqual(stored[0].evidence[0], stored[1].evidence[0], 'distinct long ids must not collide');
+
+  // Single-string evidence ("evidence": "<file>") closes both remarks cleanly without partial ENAMETOOLONG failure.
+  const closed = closePolish({
+    root,
+    config: RECIPE_CONFIG,
+    issue: ISSUE,
+    head: HEAD,
+    qa: { verdict: 'passed', head: HEAD, report: REPORT_URL },
+    remarks: [
+      { id: longIdA, outcome: 'closed', evidence: longEvidence },
+      { id: longIdB, outcome: 'closed', evidence: [longEvidence] },
+    ],
+    mainTip: () => HEAD,
+  });
+  assert.equal(closed.state, 'closed');
+  assert.deepEqual(closed.closedRemarks, [`${ISSUE}:${longIdA}`, `${ISSUE}:${longIdB}`]);
+  assert.ok(readRemarks(root, ISSUE).every(r => r.outcome === 'closed'));
+});
