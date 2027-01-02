@@ -156,6 +156,10 @@
   "legacyBadCerts": [
     { "scope": "task", "issue": "EXAMPLE-1", "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
     { "scope": "task", "issue": "OTHER-2", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": { "key": "OTHER-1" }, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": ["OTHER-1"], "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": 123, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": true, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
     { "scope": "task", "issue": "EXAMPLE-1", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "given-version", "recipeSource": "config", "gateEligible": false, "verdict": "passed" },
     { "scope": "task", "issue": "EXAMPLE-1", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "file", "gateEligible": false, "verdict": "passed" },
     { "scope": "task", "issue": "EXAMPLE-1", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "failed" }

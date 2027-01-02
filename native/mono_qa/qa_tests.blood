@@ -157,6 +157,22 @@ test "shared qa-gate-parity.json fixture matches native parseRisk, stricterRisk,
         })?
         assert leg_ok.state == "passed" && leg_ok.legacy
 
+        // Legacy report without `issue` field remains compatible
+        let no_issue_cert = "{\"scope\":\"task\",\"head\":\"$head\",\"mode\":\"ship\",\"recipeSource\":\"config\",\"gateEligible\":true,\"verdict\":\"passed\"}"
+        let no_issue_b = std.json.object()
+        no_issue_b.push("certificate", mono_settings.jstr("mono-qa certificate\n$no_issue_cert"))
+        mono_kit.write_atomic_json(task_rep, no_issue_b.finish())?
+        let leg_no_issue = require_qa_passed(QaDeliveryInput {
+            root: .Some(root.clone()),
+            config: recipe_cfg.clone(),
+            pack_root: pack_root.clone(),
+            issue: .Some(issue.clone()),
+            head: .Some(head.clone()),
+            risk: .Some("risky"),
+            allow_legacy: true,
+        })?
+        assert leg_no_issue.state == "passed" && leg_no_issue.legacy
+
         let bad_certs = mono_settings.obj_get(fix, "legacyBadCerts") ?? mono_settings.empty_list()
         for i in 0u64..bad_certs.len() {
             let .Some(cert) = mono_settings.list_at(bad_certs, i) else { continue }
@@ -308,6 +324,87 @@ test "mutex re-entrancy, sorted multi-lock, state mutex, and symlink refusal" {
         let sym_res = try with_task_mutex(root, "LINK-1", || 1i64, 500u64)
         assert sym_res is .Err(mono_kit.CmdError { .. })
         if sym_res is .Err(e) { assert e.message.contains("symlink or non-directory") }
+
+        // Symlinks in place of host-mutex.db follow the link (absolute/relative, empty/existing DB/dangling)
+        let targets_dir = "$root/db-targets"
+        mono_kit.durable_dir(targets_dir)?
+        let abs_empty = "$targets_dir/abs-empty.db"
+        let rel_empty = "$targets_dir/rel-empty.db"
+        let abs_dangling = "$targets_dir/abs-dangling.db"
+        let rel_dangling = "$targets_dir/rel-dangling.db"
+        mono_kit.write_atomic_text(abs_empty, "")?
+        mono_kit.write_atomic_text(rel_empty, "")?
+
+        mono_kit.durable_dir("$root/qa/SYM-1")?
+        std.sys.Fs.symlink(abs_empty, "$root/qa/SYM-1/$MUTEX_FILE")?
+        assert with_task_mutex(root, "SYM-1", || 11i64, 500u64)? == 11i64
+        // Second call hits now-initialized SQLite DB via symlink
+        assert with_task_mutex(root, "SYM-1", || 12i64, 500u64)? == 12i64
+
+        mono_kit.durable_dir("$root/qa/SYM-2")?
+        std.sys.Fs.symlink("../../db-targets/rel-empty.db", "$root/qa/SYM-2/$MUTEX_FILE")?
+        assert with_task_mutex(root, "SYM-2", || 21i64, 500u64)? == 21i64
+
+        mono_kit.durable_dir("$root/qa/SYM-3")?
+        std.sys.Fs.symlink(abs_dangling, "$root/qa/SYM-3/$MUTEX_FILE")?
+        assert with_task_mutex(root, "SYM-3", || 31i64, 500u64)? == 31i64
+        assert mono_kit.exists_follow(abs_dangling)
+
+        mono_kit.durable_dir("$root/qa/SYM-4")?
+        std.sys.Fs.symlink("../../db-targets/rel-dangling.db", "$root/qa/SYM-4/$MUTEX_FILE")?
+        assert with_task_mutex(root, "SYM-4", || 41i64, 500u64)? == 41i64
+        assert mono_kit.exists_follow(rel_dangling)
+    }
+}
+
+test "corrupt checks, seenOn, and legacy gate lists refuse before writing and keep disk files untouched" {
+    provide { std.sys.Host, HeldMutexes.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("mono-qa-corrupt-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let other_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let ev = "$root/shot.png"
+        mono_kit.write_atomic_text(ev, "png")?
+
+        // 1. Corrupt `checks` (object and string) -> apply_remark_outcomes refuses and leaves remarks.json untouched
+        for (bad_checks, issue) in [
+            ("{\"head\":\"old\",\"outcome\":\"open\",\"extra\":\"history\"}", "CHK-1"),
+            ("\"bad\"", "CHK-2"),
+        ] {
+            let rf = remarks_file(root, issue)?
+            let raw = "{\"issue\":\"$issue\",\"remarks\":[{\"id\":\"R1\",\"source\":\"qa\",\"head\":\"$head\",\"evidence\":[],\"outcome\":\"open\",\"checks\":$bad_checks}]}\n"
+            mono_kit.write_atomic_text(rf, raw)?
+            let r_close = try apply_remark_outcomes(root, issue, head, [RemarkOutcome { id: "R1", outcome: "closed", evidence: .Some([ev.clone()]) }])
+            assert r_close is .Err(mono_kit.CmdError { .. })
+            assert mono_kit.read_text(rf)? == raw
+            let r_open = try apply_remark_outcomes(root, issue, head, [RemarkOutcome { id: "R1", outcome: "open" }])
+            assert r_open is .Err(mono_kit.CmdError { .. })
+            assert mono_kit.read_text(rf)? == raw
+            let r_val = try validate_remark_outcomes(root, issue, head, [RemarkOutcome { id: "R1", outcome: "closed" }])
+            assert r_val is .Err(mono_kit.CmdError { .. })
+        }
+
+        // 2. Corrupt `seenOn` (object and string) -> add_remarks on another head refuses and leaves remarks.json untouched
+        for (bad_seen, issue) in [("{\"head\":\"old\"}", "SEEN-1"), ("\"bad\"", "SEEN-2")] {
+            let rf = remarks_file(root, issue)?
+            let raw = "{\"issue\":\"$issue\",\"remarks\":[{\"id\":\"R1\",\"source\":\"qa\",\"head\":\"$head\",\"evidence\":[],\"outcome\":\"open\",\"seenOn\":$bad_seen}]}\n"
+            mono_kit.write_atomic_text(rf, raw)?
+            let e = std.json.Value.parse("{\"id\":\"R1\",\"source\":\"qa\",\"evidence\":[\"$ev\"]}")?
+            let res = try add_remarks(root, issue, other_head, [e])
+            assert res is .Err(mono_kit.CmdError { .. })
+            assert mono_kit.read_text(rf)? == raw
+        }
+
+        // 3. Corrupt `lists.polish`, `lists.standGap`, `lists.screenNotes` (object instead of array) -> polish_remarks refuses
+        for (field, noise_only) in [("polish", false), ("standGap", false), ("screenNotes", true)] {
+            let issue = "LIST-1"
+            let gp = gate_file(root, issue, head)
+            mono_kit.write_atomic_text(gp, "{\"issue\":\"$issue\",\"head\":\"$head\",\"state\":\"passed\",\"lists\":{\"$field\":{\"item\":\"unseen\"}}}\n")?
+            let sources = std.json.Value.parse("[{\"issue\":\"$issue\",\"head\":\"$head\"}]")?
+            let res = try polish_remarks(root, sources, noise_only)
+            assert res is .Err(mono_kit.CmdError { .. })
+        }
     }
 }
 

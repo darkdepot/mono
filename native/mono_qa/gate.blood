@@ -62,10 +62,12 @@ priv fn jget(obj: std.json.Value, key: str) -> std.json.Value { mono_settings.ob
 priv fn is_true(obj: std.json.Value, key: str) -> bool { mono_settings.path_bool(obj, key) == .Some(true) }
 priv fn str_or(obj: std.json.Value, key: str, fallback: str) -> str { mono_kit.json_str(obj, key) ?? fallback.clone() }
 
-priv fn rows(obj: std.json.Value, key: str) -> Vec<std.json.Value> {
+// Missing or null -> empty; any other non-array fails so corrupted history is never silently dropped.
+priv fn opt_rows(obj: std.json.Value, key: str, prefix: str) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
     let list = jget(obj, key)
     let out: Vec<std.json.Value> = []
-    if !list.is_array() { return out }
+    if list.is_null() { return out }
+    if !list.is_array() { fail mono_kit.err("$prefix: $key must be an array") }
     for i in 0u64..list.len() { if mono_settings.list_at(list, i) is .Some(it) { out.push(move it) } }
     out
 }
@@ -307,7 +309,7 @@ priv fn parse_linear_report_url(raw: str, issue: str) -> Option<str> fails { mon
 
 // The value as the JavaScript message shows it; empty for a missing or falsy one.
 priv fn shown(v: std.json.Value) -> str {
-    if v.is_null() || v.as_bool() == .Some(false) || v.as_f64() == .Some(0.0) { return "" }
+    if v.is_null() || v.as_bool() == .Some(false) || v.as_i64() == .Some(0i64) || v.as_f64() == .Some(0.0) { return "" }
     v.as_str() ?? v.encode()
 }
 
@@ -351,8 +353,9 @@ pub fn read_legacy_qa_report(root: str, issue: str, head: str, scope: str = "tas
     let resolved = mono_kit.resolve_abs(root) catch { mono_kit.CmdError { .. } => return .None }
     let report = mono_kit.read_json(path_of(resolved, ["qa", issue.clone(), head.clone(), "$scope-report.json"])) catch { mono_kit.CmdError { .. } => return .None }
     let .Some(cert) = parse_legacy_certificate(report) else { return .None }
-    let cert_head = str_or(cert, "head", "")
-    let cert_issue = str_or(cert, "issue", "")
+    let cert_head_v = jget(cert, "head")
+    let cert_head = if cert_head_v.is_null() { "undefined" } else { cert_head_v.as_str() ?? cert_head_v.encode() }
+    let cert_issue = shown(jget(cert, "issue"))
     let verdict = mono_kit.json_str(cert, "verdict")
     let reason = if cert_head != head {
         "QA: прежний $scope-отчёт относится к другому коммиту ($cert_head !== $head)"
@@ -447,7 +450,7 @@ pub fn parse_remark_outcomes(remarks: Option<std.json.Value>, default_issue: str
         if mono_settings.obj_get(row, "evidence") is .Some(ev) {
             need_qa(ev.is_str() || ev.is_array(), "remark $raw_id evidence must be a file path or array")?
             // A non-string entry becomes an empty path, which validate_evidence refuses.
-            evidence = .Some(if ev.as_str() is .Some(s) { [s] } else { rows(row, "evidence").map(|it| it.as_str() ?? "") })
+            evidence = .Some(if ev.as_str() is .Some(s) { [s] } else { opt_rows(row, "evidence", "QA")?.map(|it| it.as_str() ?? "") })
         }
         let named = mono_settings.obj_get(row, "issue")
         let named_s = match named { .Some(v) => v.as_str() ?? v.encode(), .None => "" }
@@ -508,9 +511,11 @@ priv fn closed_result(gate: std.json.Value, at: str) -> std.json.Value {
     let b = std.json.object()
     b.push("state", mono_settings.jstr("closed"))
     for key in ["issue", "head"] { b.push(key, jget(gate, key)) }
-    b.push("at", mono_settings.jstr(str_or(gate, "at", at)))
+    let at_v = jget(gate, "at")
+    b.push("at", if at_v.is_null() { mono_settings.jstr(at) } else { at_v })
     if mono_kit.json_str(gate, "report") is .Some(report) { b.push("report", mono_settings.jstr(report)) }
-    if !rows(gate, "closedRemarks").is_empty() { b.push("closedRemarks", jget(gate, "closedRemarks")) }
+    let cr = jget(gate, "closedRemarks")
+    if cr.is_array() && cr.len() > 0u64 { b.push("closedRemarks", cr) }
     b.finish()
 }
 

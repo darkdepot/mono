@@ -70,14 +70,25 @@ priv fn real_folder(root: str, parts: [str]) -> str needs { std.sys.Fs, std.sys.
     dir
 }
 
-// Creates a 0-byte regular file when missing so bsqlite.Database.open_rw immediately binds and locks
-// the real on-disk inode (shared with Node's node:sqlite) rather than staying virtual until commit.
-priv fn ensure_mutex_file(file: str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), std.sys.OpenHow.CreateNew, mono_kit.MODE_FILE_PRIVATE)) {
+// Resolves any symlink on `file` and creates a 0-byte target when missing so bsqlite.Database.open_rw
+// binds and locks the real on-disk inode (shared with Node's node:sqlite) rather than staying virtual.
+priv fn resolve_mutex_file(file: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let target = file.clone()
+    let hops: u64 = 0u64
+    while !mono_kit.exists_follow(target) && hops < 40u64 {
+        let .Some(st) = mono_kit.lstat_opt(target) else { break }
+        if st.kind != std.sys.FileKind.Symlink { break }
+        let link = std.sys.Fs.read_link(target) catch { e => fail mono_kit.io_err(e) }
+        let parent = std.path.parent_in(.Posix, target) catch { NotFound {} => "." }
+        target = mono_kit.resolve_lexical(if parent.is_empty() { "." } else { parent }, link)
+        hops = hops + 1u64
+    }
+    match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), std.sys.OpenHow.CreateNew, mono_kit.MODE_FILE_PRIVATE)) {
         .Ok(fd) => std.sys.Fs.close_quiet(move fd),
         .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => (),
         .Err(e) => fail mono_kit.io_err(e),
     }
+    mono_kit.realpath_existing(file)?
 }
 
 priv fn release_db(move db: bsqlite.Database) needs { std.sys.Fs } {
@@ -97,10 +108,10 @@ priv fn open_locked(file: str) -> bsqlite.Database needs { std.sys.Fs } fails { 
 }
 
 priv fn acquire_sqlite_mutex(file: str, label: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { mono_kit.CmdError } {
-    ensure_mutex_file(file)?
+    let resolved = resolve_mutex_file(file)?
     let start_ns = std.sys.Clock.now()
     loop {
-        match move (try open_locked(file)) {
+        match move (try open_locked(resolved)) {
             .Ok(db) => return move db,
             .Err(bsqlite.Error.Busy) => {
                 if (std.sys.Clock.now() - start_ns) / 1_000_000u64 >= busy_ms {

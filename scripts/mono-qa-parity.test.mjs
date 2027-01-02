@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { findBlood, REPO_ROOT } from './mono-parity.mjs';
 import * as qaGate from './qa-gate.mjs';
-import { addRemarks, polishRemarks, readRemarks, remarksFile } from './qa-remarks.mjs';
+import { addRemarks, applyRemarkOutcomes, polishRemarks, readRemarks, remarksFile } from './qa-remarks.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 
 const FIXTURE_FILE = path.join(REPO_ROOT, 'scripts/test-fixtures/qa-gate-parity.json');
@@ -104,6 +104,9 @@ test('shared qa-gate-parity.json fixture matches JS qa-gate and qa-remarks', (t)
   const legOk = qaGate.requireQaPassed({ root, config: fix.recipeConfig, issue: fix.issue, head: fix.head, risk: 'risky', allowLegacy: true });
   assert.equal(legOk.state, 'passed');
   assert.equal(legOk.legacy, true);
+  // Missing issue field remains compatible
+  writeLegacy({ scope: 'task', head: fix.head, mode: 'ship', recipeSource: 'config', gateEligible: true, verdict: 'passed' });
+  assert.equal(qaGate.requireQaPassed({ root, config: fix.recipeConfig, issue: fix.issue, head: fix.head, risk: 'risky', allowLegacy: true }).state, 'passed');
   for (const cert of fix.legacyBadCerts) {
     writeLegacy(cert);
     assert.equal(qaGate.qaDeliveryState({ root, config: fix.recipeConfig, issue: fix.issue, head: fix.head, risk: 'risky', allowLegacy: true }).state, 'failed');
@@ -347,5 +350,139 @@ test('concurrent racing writes between mono qa close-polish and Node addRemarks 
   assert.equal(finalRows.find(r => r.id === 'R2').outcome, 'open');
   for (let i = 0; i < 6; i++) {
     assert.equal(finalRows.find(r => r.id === `JS-${i}`)?.outcome, 'open', `JS-${i} lost`);
+  }
+});
+
+test('dual-version parity for host-mutex.db symlinks and corrupted remarks/lists history', (t) => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const fix = JSON.parse(fs.readFileSync(FIXTURE_FILE, 'utf8'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-r2-'));
+  const tempHome = path.join(root, 'home');
+  const binDir = path.join(root, 'bin');
+  const targetsDir = path.join(root, 'db-targets');
+  fs.mkdirSync(tempHome, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(targetsDir, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const head = fix.head;
+  const otherHead = fix.otherHead;
+  const cfgPath = path.join(root, 'mono.config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify(fix.recipeConfig));
+  fs.writeFileSync(path.join(binDir, 'gh'), `#!/bin/sh\necho '{"sha":"${head}"}'\n`);
+  fs.chmodSync(path.join(binDir, 'gh'), 0o755);
+  const envBase = { ...process.env, HOME: tempHome };
+  const envWithGh = { ...envBase, PATH: `${binDir}${path.delimiter}${process.env.PATH}` };
+
+  // 1. host-mutex.db symlinks (absolute/relative, empty file, populated SQLite DB, dangling target): both JS and Blood succeed
+  const absEmpty = path.join(targetsDir, 'abs-empty.db');
+  const relEmpty = path.join(targetsDir, 'rel-empty.db');
+  const seededDb = path.join(targetsDir, 'seeded.db');
+  const absDangling = path.join(targetsDir, 'abs-dangling.db');
+  const relDangling = path.join(targetsDir, 'rel-dangling.db');
+  fs.writeFileSync(absEmpty, '');
+  fs.writeFileSync(relEmpty, '');
+  // Populate seeded.db with a real Node SQLite mutex first
+  fs.mkdirSync(path.join(root, 'qa', 'SEED-1'), { recursive: true });
+  fs.symlinkSync(seededDb, path.join(root, 'qa', 'SEED-1', 'host-mutex.db'));
+  assert.equal(withTaskMutex(root, 'SEED-1', () => 'ok'), 'ok');
+  assert.ok(fs.existsSync(seededDb));
+
+  const symlinkCases = [
+    ['SYM-1', absEmpty],
+    ['SYM-2', '../../db-targets/rel-empty.db'],
+    ['SYM-3', seededDb],
+    ['SYM-4', absDangling],
+    ['SYM-5', '../../db-targets/rel-dangling.db'],
+  ];
+  for (const [issue, linkTarget] of symlinkCases) {
+    fs.mkdirSync(path.join(root, 'qa', issue), { recursive: true });
+    fs.symlinkSync(linkTarget, path.join(root, 'qa', issue, 'host-mutex.db'));
+    const qa = { verdict: 'passed', head, report: `https://linear.app/example/issue/${issue}#comment-1` };
+    const res = runMono([
+      'qa', 'close-polish', '--root', root, '--config', cfgPath, '--repo', 'example/app',
+      '--issue', issue, '--head', head, '--qa', JSON.stringify(qa),
+    ], { env: envWithGh });
+    assert.equal(res.status, 0, `${issue} (${linkTarget}): ${res.stderr}`);
+    assert.equal(JSON.parse(res.stdout).state, 'closed', issue);
+    assert.equal(withTaskMutex(root, issue, () => 'js-ok'), 'js-ok', `${issue} JS follow-up`);
+  }
+  assert.ok(fs.existsSync(absDangling));
+  assert.ok(fs.existsSync(relDangling));
+
+  // Folder symlink in place of qa/<KEY> is still refused by both JS and Blood
+  const realDir = path.join(root, 'real-issue-dir');
+  fs.mkdirSync(realDir, { recursive: true });
+  fs.symlinkSync(realDir, path.join(root, 'qa', 'DIRSYM-1'));
+  assert.throws(() => withTaskMutex(root, 'DIRSYM-1', () => 'no'), /symlink or non-directory/);
+  const dirSymRes = runMono([
+    'qa', 'close-polish', '--root', root, '--config', cfgPath, '--repo', 'example/app',
+    '--issue', 'DIRSYM-1', '--head', head,
+    '--qa', JSON.stringify({ verdict: 'passed', head, report: 'https://linear.app/example/issue/DIRSYM-1#comment-1' }),
+  ], { env: envWithGh });
+  assert.equal(dirSymRes.status, 1);
+  assert.match(dirSymRes.stderr, /symlink or non-directory/);
+
+  // 2. Corrupted checks (object and string): both JS and Blood refuse and leave remarks.json unchanged
+  const ev = path.join(root, 'ev.png');
+  fs.writeFileSync(ev, 'png');
+  const badChecksObj = JSON.stringify({
+    issue: 'CHK-1',
+    remarks: [{ id: 'R1', source: 'qa', head, evidence: [], outcome: 'open', checks: { head: 'old', outcome: 'open', extra: 'history' } }],
+  }) + '\n';
+  const chk1File = remarksFile(root, 'CHK-1');
+  fs.mkdirSync(path.dirname(chk1File), { recursive: true });
+  fs.writeFileSync(chk1File, badChecksObj);
+  assert.throws(() => applyRemarkOutcomes(root, 'CHK-1', head, [{ id: 'R1', outcome: 'closed', evidence: [ev] }]));
+  assert.equal(fs.readFileSync(chk1File, 'utf8'), badChecksObj, 'JS must leave CHK-1 untouched');
+  const chk1Res = runMono([
+    'qa', 'close-polish', '--root', root, '--config', cfgPath, '--repo', 'example/app',
+    '--issue', 'POL-10', '--head', head,
+    '--qa', JSON.stringify({ verdict: 'passed', head, report: 'https://linear.app/example/issue/POL-10#comment-1' }),
+    '--remarks', JSON.stringify([{ id: 'CHK-1:R1', outcome: 'closed', evidence: [ev] }]),
+  ], { env: envWithGh });
+  assert.equal(chk1Res.status, 1);
+  assert.equal(fs.readFileSync(chk1File, 'utf8'), badChecksObj, 'Blood must leave CHK-1 untouched');
+
+  const badChecksStr = JSON.stringify({
+    issue: 'CHK-2',
+    remarks: [{ id: 'R1', source: 'qa', head, evidence: [], outcome: 'open', checks: 'bad' }],
+  }) + '\n';
+  const chk2File = remarksFile(root, 'CHK-2');
+  fs.mkdirSync(path.dirname(chk2File), { recursive: true });
+  fs.writeFileSync(chk2File, badChecksStr);
+  assert.throws(() => applyRemarkOutcomes(root, 'CHK-2', head, [{ id: 'R1', outcome: 'open' }]));
+  assert.equal(fs.readFileSync(chk2File, 'utf8'), badChecksStr, 'JS must leave CHK-2 untouched on open');
+  const chk2Res = runMono([
+    'qa', 'close-polish', '--root', root, '--config', cfgPath, '--repo', 'example/app',
+    '--issue', 'POL-11', '--head', head,
+    '--qa', JSON.stringify({ verdict: 'passed', head, report: 'https://linear.app/example/issue/POL-11#comment-1' }),
+    '--remarks', JSON.stringify([{ id: 'CHK-2:R1', outcome: 'closed', evidence: [ev] }]),
+  ], { env: envWithGh });
+  assert.equal(chk2Res.status, 1);
+  assert.equal(fs.readFileSync(chk2File, 'utf8'), badChecksStr, 'Blood must leave CHK-2 untouched');
+
+  // 3. Corrupted seenOn (object): JS refuses and leaves file untouched (Blood covered in native unit test too)
+  const badSeenObj = JSON.stringify({
+    issue: 'SEEN-1',
+    remarks: [{ id: 'R1', source: 'qa', head, evidence: [], outcome: 'open', seenOn: { head: 'old' } }],
+  }) + '\n';
+  const seenFile = remarksFile(root, 'SEEN-1');
+  fs.mkdirSync(path.dirname(seenFile), { recursive: true });
+  fs.writeFileSync(seenFile, badSeenObj);
+  assert.throws(() => addRemarks(root, 'SEEN-1', otherHead, [{ id: 'R1', source: 'qa', evidence: [ev] }]));
+  assert.equal(fs.readFileSync(seenFile, 'utf8'), badSeenObj, 'JS must leave SEEN-1 untouched');
+
+  // 4. Corrupted lists.polish, lists.standGap, lists.screenNotes (object instead of array): both JS and Blood refuse
+  const sourcesFile = path.join(root, 'bad-lists-sources.json');
+  fs.writeFileSync(sourcesFile, JSON.stringify([{ issue: 'LIST-1', head }]));
+  const gatePath = path.join(root, 'qa', 'LIST-1', head, 'gate.json');
+  fs.mkdirSync(path.dirname(gatePath), { recursive: true });
+  for (const [field, noiseOnly] of [['polish', false], ['standGap', false], ['screenNotes', true]]) {
+    fs.writeFileSync(gatePath, JSON.stringify({ issue: 'LIST-1', head, state: 'passed', lists: { [field]: { item: 'unseen' } } }) + '\n');
+    assert.throws(() => polishRemarks(root, [{ issue: 'LIST-1', head }], { noiseOnly }), `JS must fail on object lists.${field}`);
+    const args = ['qa', 'polish-remarks', '--root', root, '--sources', sourcesFile, ...(noiseOnly ? ['--noise-only', 'true'] : [])];
+    const res = runMono(args, { env: envBase });
+    assert.equal(res.status, 1, `Blood must fail on object lists.${field}`);
   }
 });
