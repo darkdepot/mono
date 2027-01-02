@@ -8,15 +8,14 @@ import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync
 import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected, isCommandDeployKind } from './deploy-config.mjs';
-import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
-import { RULES_UNAVAILABLE_NO_CHECKS_REASON, checkMatchesRequired, readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, mergeStateNotCleanReason, requiredShipCheckSpecs } from './pr-checks.mjs';
+import { shipBinding } from './ship-certificate.mjs';
+import { RULES_UNAVAILABLE_NO_CHECKS_REASON, readShipSnapshot, isReviewBot, mergeStateNotCleanReason, summarizeHeadChecks } from './pr-checks.mjs';
 import { commentId, isShipReply, urgentRemark } from './pr-publications.mjs';
 import { readPrPublications } from './ship-pr.mjs';
 import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, validateQaClaim, prepareRemarkOutcomes, commitRemarkOutcomes, qaRecipeSource, qaRecipeDigest, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
 import { CONFIG_FILES, configFile, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { monoHome, productFolder } from './mono-home.mjs';
-import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
-import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
+import { readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
@@ -164,13 +163,6 @@ function manualShipRemarks({ snapshot, reviewComments = [], reviewBodies = snaps
     if (urgentBotThread) return { unresolved: true, unresolvedThread: urgentBotThread, open: [] };
   }
   return { unresolved: false, open: [] };
-}
-
-export function afterShip(...args) {
-  const { unresolved, changesRequestedBy, open } = manualShipRemarks(...args);
-  need(!changesRequestedBy, `outstanding changes requested by ${changesRequestedBy}`);
-  need(!unresolved, 'unresolved review thread');
-  return open;
 }
 
 function mergeRemarkRefusal(prData, request, binding, bots) {
@@ -324,6 +316,25 @@ export async function runDeploy(command, request, clock = {}) {
     const fd = fs.openSync(path.join(request.root, 'ledger.md'), 'a', 0o600);
     try { fs.writeSync(fd, `- ${new Date(now()).toISOString()} DEPLOY ${JSON.stringify({ head: r.head, command, closed: !!r.closedAt })}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } return phase(r);
   };
+  const buildAutoCloseOutcome = (targetRun, correctedRef = null) => {
+    const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
+    const bare = !targetRun.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
+    const rows = targetRun.targets.map(t => t.recipe.kind === 'pack'
+      ? { target: t.index, outcome: order[3], reason: undefined, note: undefined, versionProven: false, proof: undefined }
+      : { target: t.index, outcome: order[2], reason: t.recipe.reason, note: undefined, versionProven: false, proof: undefined });
+    rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
+    return {
+      outcome: rows[0]?.outcome ?? (bare ? order[2] : null),
+      ...bare,
+      targets: rows,
+      followups: targetRun.followups ?? [],
+      noTargets: !rows.length && !bare,
+      projectUpdateAllowed: false,
+      ...(targetRun.shipHead ? { head: targetRun.head, shipHead: targetRun.shipHead } : {}),
+      ...(correctedRef ? { correctedBy: { issue: correctedRef.issue, head: correctedRef.head, pr: correctedRef.pr, merge: correctedRef.merge } } : {}),
+      ...qaOutcome(request.root, targetRun),
+    };
+  };
   const result = await underDeployLock(async () => {
     refreshQa();
     const isGitRepo = () => {
@@ -403,15 +414,6 @@ export async function runDeploy(command, request, clock = {}) {
       const certBinding = shipBinding({ issue: request.issue, head: bindingHead, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
       need(run.pr === certBinding.pr, `run belongs to another PR (#${run.pr}, ${request.certificate !== undefined ? 'Ship certificate' : 'Ship report'} is PR #${certBinding.pr})`);
     }
-    const readWorkerEntry = () => {
-      const registryFile = path.join(request.root, 'workers.json');
-      if (!fs.existsSync(registryFile)) return null;
-      let workers;
-      try { workers = readJson(registryFile); }
-      catch { return null; }
-      if (!workers || typeof workers !== 'object' || Array.isArray(workers)) return null;
-      return workers[request.issue] ?? null;
-    };
     const hasPackConfig = Boolean(deploy?.targets?.some(t => t.kind === 'pack'));
     let mergeFiles = null;
     let prReleaseConfirmed = null;
@@ -511,20 +513,6 @@ export async function runDeploy(command, request, clock = {}) {
     const tester = () => { try { return testerMode(config, { root: request.root, issue: request.issue, head: runHead, risk: effectiveRisk(), release: requestRelease() }); } catch { return 'gate'; } };
     const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
     const gated = () => Boolean(qaSource()) && tester() === 'gate';
-    const resolveDeployShip = ({ preferAdmission = true, expectedPr } = {}) => {
-      const targetRun = run;
-      const admission = preferAdmission ? targetRun?.qaAdmission : null;
-      const source = hasShipEvidence(admission) ? admission : hasShipEvidence(request) ? request : null;
-      if (!source) return undefined;
-      const targetHead = targetRun?.head ?? runHead;
-      if (shipHead && targetHead !== shipHead && source === request) return undefined;
-      return normalizeShipBinding(source, {
-        issue: targetRun?.issue ?? request.issue,
-        head: targetHead,
-        repo: targetRun?.repo ?? request.repo,
-        ...(expectedPr !== undefined ? { pr: expectedPr } : targetRun?.pr !== undefined ? { pr: targetRun.pr } : {}),
-      });
-    };
     const rollbackFile = target => path.join(request.root, 'landing/rollback', `${target.key}.json`);
     const rollback = target => fs.existsSync(rollbackFile(target)) ? readJson(rollbackFile(target)) : null;
     const archive = target => { const file = rollbackFile(target), value = readJson(file);
@@ -545,25 +533,6 @@ export async function runDeploy(command, request, clock = {}) {
         const tree = gh(`repos/${request.repo}/commits/${sha}`)?.commit?.tree?.sha;
         return SHA.test(tree ?? '') ? tree : null;
       } catch { return null; }
-    };
-    const buildAutoCloseOutcome = (targetRun, correctedRef) => {
-      const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
-      const bare = !targetRun.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
-      const rows = targetRun.targets.map(t => t.recipe.kind === 'pack'
-        ? { target: t.index, outcome: order[3], reason: undefined, note: undefined, versionProven: false, proof: undefined }
-        : { target: t.index, outcome: order[2], reason: t.recipe.reason, note: undefined, versionProven: false, proof: undefined });
-      rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
-      return {
-        outcome: rows[0]?.outcome ?? (bare ? order[2] : null),
-        ...bare,
-        targets: rows,
-        followups: targetRun.followups ?? [],
-        noTargets: !rows.length && !bare,
-        projectUpdateAllowed: false,
-        ...(targetRun.shipHead ? { head: targetRun.head, shipHead: targetRun.shipHead } : {}),
-        ...(correctedRef ? { correctedBy: { issue: correctedRef.issue, head: correctedRef.head, pr: correctedRef.pr, merge: correctedRef.merge } } : {}),
-        ...qaOutcome(request.root, targetRun),
-      };
     };
     const canAutoClose = (targetRun, landingReady) => !targetRun.closedAt
       && landingReady
@@ -665,7 +634,6 @@ export async function runDeploy(command, request, clock = {}) {
     if (command === 'merge') {
       const binding = mergeBinding;
       const pr = mergePr;
-      const entry = null;
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
       if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
@@ -931,7 +899,6 @@ export async function runDeploy(command, request, clock = {}) {
       if (mergedRisk && run.risk !== mergedRisk) run.risk = mergedRisk;
       delete run.prValidationCheck;
       const keepQaAdmission = () => {
-        const ship = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
         const admissionQa = request.qa && typeof request.qa === 'object' && !Array.isArray(request.qa)
           ? {
             verdict: request.qa.verdict,
@@ -942,8 +909,6 @@ export async function runDeploy(command, request, clock = {}) {
           : request.qa;
         run.qaAdmission = {
           ...(admissionQa !== undefined ? { qa: admissionQa } : {}),
-          ...(ship ? { ship } : {}),
-          ...(request.certificate !== undefined ? { shipCertificate: request.certificate } : {}),
         };
       };
       for (const file of filesIn(path.join(request.root, 'landing/rollback')))
@@ -1009,28 +974,9 @@ export async function runDeploy(command, request, clock = {}) {
         need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; повторите проверки и ревью на новом коммите');
         need(pr.draft !== true && snapshot.isDraft !== true, 'PR is still a draft; снимите черновик и повторите проверки и ревью на актуальном коммите');
         const bots = shipBotChecks(config);
-        if (typeof request.checkSnapshot === 'function') {
-          const block = request.checkSnapshot(snapshot, bots);
-          if (block && block.kind !== 'clean') {
-            return { state: 'blocked', outcome: null, block, reason: block.reason ?? 'merge blocked by PR snapshot' };
-          }
-        }
-        const requiredSpecs = requiredShipCheckSpecs(snapshot, { botChecks: bots });
         const checkName = check => check.name ?? check.context;
-        const isGreen = check => check.head === request.head && (check.__typename === 'StatusContext' ? check.state === 'SUCCESS' : check.status === 'COMPLETED' && ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion));
-        const isOptional = check =>
-          isBotCheck(check, snapshot, { botChecks: bots }) ||
-          (requiredSpecs.length > 0 && !requiredSpecs.some(spec => checkMatchesRequired(check, spec)));
-        const onHead = latestChecksForHead(snapshot.checks, request.head);
-        const blockingChecks = onHead.filter(check => !isOptional(check));
-        const rulesUnavailableWithoutChecks = snapshot.rules?.available === false && blockingChecks.length === 0;
+        const { rulesUnavailableWithoutChecks, optionalNotGreen, allBlockingGreen } = summarizeHeadChecks(snapshot, { botChecks: bots }, { head: request.head });
         need(!rulesUnavailableWithoutChecks, RULES_UNAVAILABLE_NO_CHECKS_REASON);
-        const headBlockingNames = new Set(blockingChecks.map(checkName));
-        const staleBlocking = snapshot.checks.some(check =>
-          check.head !== request.head && !isOptional(check) && !headBlockingNames.has(checkName(check)));
-        const optionalNotGreen = onHead.some(check => isOptional(check) && !isGreen(check));
-        const allBlockingGreen = !staleBlocking && blockingChecks.every(isGreen) &&
-          (requiredSpecs.length === 0 || requiredSpecs.every(spec => blockingChecks.some(check => checkMatchesRequired(check, spec) && isGreen(check))));
         const prUrl = `https://github.com/${request.repo}/pull/${binding.pr}`;
         if ((snapshot.mergeStateStatus === 'BLOCKED' || pr.mergeable_state === 'blocked') && allBlockingGreen) {
           const openThread = (snapshot.threads ?? []).find(thread => thread?.isResolved !== true);
@@ -1922,17 +1868,7 @@ export async function runDeploy(command, request, clock = {}) {
         : landing;
       if (landing.code === 0 && !run.release && !request.packRelease && !request.packResult
         && (!run.config || run.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack'))) {
-        const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
-        const bare = !run.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
-        const rows = run.targets.map(t => t.recipe.kind === 'pack'
-          ? { target: t.index, outcome: order[3], reason: undefined, note: undefined, versionProven: false, proof: undefined }
-          : { target: t.index, outcome: order[2], reason: t.recipe.reason, note: undefined, versionProven: false, proof: undefined });
-        rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
-        run.outcome = {
-          outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: false,
-          ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}),
-          ...qaOutcome(request.root, run),
-        };
+        run.outcome = buildAutoCloseOutcome(run);
         run.closedAt = now();
         run.autoClosed = true;
         closedMeta = { closed: true, closedAt: run.closedAt, outcome: run.outcome.outcome };
@@ -1942,118 +1878,6 @@ export async function runDeploy(command, request, clock = {}) {
     return run.landing;
   });
   const state = waited ? { ...result, state: landing.code ? 'waiting-validation' : 'merged', landing, ...(closedMeta ?? {}) } : result;
-  const resolveSyncPr = () => {
-    if (Number.isInteger(request.pr) && request.pr > 0) return request.pr;
-    try {
-      const savedPr = fs.existsSync(runFile) ? readJson(runFile)?.pr : null;
-      if (Number.isInteger(savedPr) && savedPr > 0) return savedPr;
-    } catch {}
-    try {
-      if (request.certificate !== undefined || request.prReport !== undefined) {
-        const b = shipBinding({ issue: request.issue, head: request.head, certificate: request.certificate, pr: request.pr, prReport: request.prReport, repo: request.repo }, request.repo);
-        if (Number.isInteger(b?.pr) && b.pr > 0) return b.pr;
-      }
-    } catch {}
-    return null;
-  };
-  if (command === 'merge' && ['merged', 'waiting-validation'].includes(state?.state)) {
-    try {
-      const prNum = resolveSyncPr();
-      if (clock.issueMerged) {
-        await clock.issueMerged({
-          issueKey: request.issue,
-          root: request.root,
-          config,
-          configPath: request.config,
-          repo: request.repo,
-          pr: prNum,
-          mergeSha: state.merge ?? null,
-          nowMs: now(),
-        });
-      } else {
-        enqueueIssueMerged({
-          issueKey: request.issue,
-          root: request.root,
-          repo: request.repo,
-          pr: prNum,
-          mergeSha: state.merge ?? null,
-          deployState: state.state,
-          projectUpdateAllowed: false,
-          nowMs: now(),
-        });
-      }
-    } catch (error) {
-      console.error(`linear-sync: warning: issueMerged(${request.issue}) failed: ${error?.message ?? error}`);
-    }
-  } else if (command === 'outcome' && state?.state === 'closed') {
-    const failedOrRolledBack = ['откатили', 'выкатка упала, прод на старой версии'].includes(state.outcome);
-    const updateAllowed = state.projectUpdateAllowed === true;
-    if (!failedOrRolledBack) {
-      try {
-        const prNum = resolveSyncPr();
-        const savedRun = fs.existsSync(runFile) ? readJson(runFile) : null;
-        let releaseVersion = null;
-        let releaseProofSha = null;
-        if (state.outcome === 'выкатили и проверили' && savedRun) {
-          const packTarget = (savedRun?.targets ?? []).find(t => t?.recipe?.kind === 'pack' && t?.proof?.places?.length);
-          const placeVersion = packTarget?.proof?.places?.find(p => p?.verified && p?.expected)?.expected ?? null;
-          if (placeVersion) {
-            releaseVersion = placeVersion;
-            releaseProofSha = packTarget.proof.id ?? null;
-          }
-        }
-        if (releaseVersion && updateAllowed) {
-          const issues = collectReleaseIssues(request.worktree, releaseProofSha || 'HEAD', `v${releaseVersion}`);
-          if (clock.releaseUpdate) {
-            await clock.releaseUpdate({
-              version: releaseVersion,
-              issues,
-              root: request.root,
-              config,
-              configPath: request.config,
-              repo: request.repo,
-              nowMs: now(),
-            });
-          } else {
-            enqueueReleaseUpdate({
-              version: releaseVersion,
-              issues,
-              root: request.root,
-              repo: request.repo,
-              nowMs: now(),
-            });
-          }
-        }
-        if (clock.issueMerged) {
-          await clock.issueMerged({
-            issueKey: request.issue,
-            root: request.root,
-            config,
-            configPath: request.config,
-            repo: request.repo,
-            pr: prNum,
-            mergeSha: savedRun?.merge ?? null,
-            projectUpdateAllowed: updateAllowed,
-            nowMs: now(),
-          });
-        } else {
-          enqueueIssueMerged({
-            issueKey: request.issue,
-            root: request.root,
-            repo: request.repo,
-            pr: prNum,
-            mergeSha: savedRun?.merge ?? null,
-            deployState: state.outcome ?? null,
-            projectUpdateAllowed: updateAllowed,
-            summary: state.outcome ?? null,
-            nowMs: now(),
-          });
-        }
-      } catch (error) {
-        console.error(`linear-sync: warning: deploy closeout sync(${request.issue}) failed: ${error?.message ?? error}`);
-      }
-    }
-  }
   return landing?.code === 2 ? { ...state, reason: 'проверка main ещё идёт, повтори merge' } : state;
 }
 

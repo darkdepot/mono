@@ -352,8 +352,6 @@ function reviewWarnings(config, packRoot, hosts = HOSTS, { available = null } = 
   return warnings;
 }
 
-const SCOUT_KINDS = ['code', 'linear', 'web'];
-const MODEL_SELECTION_FIELDS = ['model', 'engine', 'transport'];
 function workerAssignments(config, packRoot) {
   return ['worker-default', 'worker-complex'].map(policyRole => {
     const name = workerTransportName(config, policyRole, { packRoot, transport: null });

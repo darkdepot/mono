@@ -12,43 +12,12 @@ import { validateQaConfig } from "./qa-recipe.mjs";
 import { validateDeployConfig } from './deploy-config.mjs';
 import { validateLinearEstimatesConfig } from './linear-estimates.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
-import { deliveryCapability, workerRoleSpec } from "./model-routing.mjs";
-
-function preapplyMandate(config) {
-  const preapply = config.orchestration?.preapply;
-  if (preapply === undefined) return null;
-  if (!preapply || typeof preapply !== "object" || Array.isArray(preapply) || (preapply.mandate !== undefined && typeof preapply.mandate !== "string"))
-    throw new Error("orchestration.preapply.mandate must be a URL string");
-  const mandate = preapply.mandate?.trim();
-  if (!mandate) return null;
-  let url;
-  try { url = new URL(mandate); } catch { throw new Error("orchestration.preapply.mandate must be a comment URL"); }
-  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || /\s/u.test(mandate))
-    throw new Error("orchestration.preapply.mandate must be a comment URL");
-  return mandate;
-}
 
 const configPathIn = (repo) => path.relative(repo, configFile(repo));
-const LEGACY_CONFIG_RELATIVE_PATH = ".agents/mono-workflow.config.md";
-const PREVIOUS_CONFIG_RELATIVE_PATH = ".agents/linear-workflow.config.json";
-const PREVIOUS_LEGACY_CONFIG_RELATIVE_PATH = ".agents/linear-workflow.config.md";
-const LEGACY_FILES = [
-  ".agents/mono-workflow-check.mjs",
-  ".agents/mono-workflow.lock.json",
-  LEGACY_CONFIG_RELATIVE_PATH,
-  ".github/workflows/update-mono-workflow.yml",
-  ".github/workflows/update-mono-agent-workflow.yml",
-  PREVIOUS_CONFIG_RELATIVE_PATH,
-  PREVIOUS_LEGACY_CONFIG_RELATIVE_PATH,
-  ".agents/linear-workflow-check.mjs",
-  ".agents/linear-workflow.lock.json",
-  ".github/workflows/update-linear-workflow.yml",
-  ".github/workflows/update-linear-agent-workflow.yml",
-];
 
 function usage() {
   console.error(
-    "Usage: node scripts/project-config.mjs --repo /path/to/project [--project-name Name] [--consumer-name LegacyName] [--write] [--clean] [--check] [--print] [--show [--json]]"
+    "Usage: node scripts/project-config.mjs --repo /path/to/project [--project-name Name] [--consumer-name LegacyName] [--write] [--check] [--print] [--show [--json]]"
   );
   process.exit(2);
 }
@@ -62,7 +31,6 @@ function value(next) {
 function parseArgs(argv) {
   const args = {
     check: false,
-    clean: false,
     projectName: "",
     print: false,
     json: false,
@@ -79,8 +47,6 @@ function parseArgs(argv) {
       args.projectName = value(argv[++index]);
     } else if (arg === "--write") {
       args.write = true;
-    } else if (arg === "--clean") {
-      args.clean = true;
     } else if (arg === "--check") {
       args.check = true;
     } else if (arg === "--print") {
@@ -98,12 +64,12 @@ function parseArgs(argv) {
   }
 
   if (!args.repo) usage();
-  if (!args.write && !args.clean && !args.check && !args.print && !args.show) usage();
+  if (!args.write && !args.check && !args.print && !args.show) usage();
   // --json belongs to --show, and --show --json is the only stdout producer of its run.
   if (args.json && !args.show) usage();
-  if (args.show && args.json && (args.print || args.write || args.clean || args.check)) usage();
+  if (args.show && args.json && (args.print || args.write || args.check)) usage();
   // --show is read only: it never runs together with a writing action.
-  if (args.show && (args.write || args.clean)) usage();
+  if (args.show && args.write) usage();
   args.repo = path.resolve(args.repo);
   return args;
 }
@@ -114,28 +80,6 @@ function titleize(value) {
     .filter(Boolean)
     .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
     .join(" ");
-}
-
-// Ship and review feedback run inside mono:ship; these names keep older configs valid.
-const BUILT_IN_SHIP_ALIASES = {
-  ship: ["mono", "gstack ship"],
-  reviewFeedback: ["mono", "compound-engineering:ce-resolve-pr-feedback"],
-};
-
-function normalizeOptionalWorkflow(value) {
-  if (!value) return null;
-  const trimmed = value.trim();
-  if (!trimmed || /^none$/i.test(trimmed)) return null;
-  return trimmed;
-}
-
-function parseList(value) {
-  const normalized = normalizeOptionalWorkflow(value);
-  if (!normalized) return [];
-  return normalized
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
 }
 
 // MONO-545: a new product's file holds only its explicit choices (name, Linear team, languages); everything else
@@ -152,37 +96,6 @@ function defaultConfig(projectName) {
   };
 }
 
-function parseLegacyMarkdownConfig(text, projectName) {
-  // A migrated legacy file keeps what it carried, in its old shape.
-  const config = {
-    ...defaultConfig(projectName),
-    artifactRoots: [],
-    workflows: { implementation: null, ship: null, documentation: null, reviewFeedback: null },
-  };
-  for (const line of text.split("\n")) {
-    const match = line.match(/^\s*-\s*([^:]+):\s*(.*)$/);
-    if (!match) continue;
-    const key = match[1].trim();
-    const value = match[2].trim();
-
-    if (key === "Consumer") config.projectName = value || config.projectName;
-    if (key === "Linear team") config.linearTeam = value || config.linearTeam;
-    if (key === "Linear-facing Project, PRD, Tech Spec, Issue, and comment language") {
-      config.languages.linear = value || config.languages.linear;
-    }
-    if (key === "Repo docs and code comments language") {
-      config.languages.repo = value || config.languages.repo;
-    }
-    if (key === "Artifact roots") config.artifactRoots = parseList(value);
-    if (key === "Implementation workflow") config.workflows.implementation = normalizeOptionalWorkflow(value);
-    if (key === "Ship workflow") config.workflows.ship = normalizeOptionalWorkflow(value);
-    if (key === "Documentation workflow") config.workflows.documentation = normalizeOptionalWorkflow(value);
-    if (key === "Review feedback workflow") config.workflows.reviewFeedback = normalizeOptionalWorkflow(value);
-    if (key === "Deploy workflow") config.workflows.deploy = normalizeOptionalWorkflow(value);
-  }
-  return config;
-}
-
 function readJsonConfig(configPath, failures = []) {
   try {
     return JSON.parse(fs.readFileSync(configPath, "utf8"));
@@ -194,26 +107,11 @@ function readJsonConfig(configPath, failures = []) {
 
 function configFromRepo(repo, projectName) {
   const jsonPath = configFile(repo);
-  const legacyPath = path.join(repo, LEGACY_CONFIG_RELATIVE_PATH);
-  const previousJsonPath = path.join(repo, PREVIOUS_CONFIG_RELATIVE_PATH);
-  const previousLegacyPath = path.join(repo, PREVIOUS_LEGACY_CONFIG_RELATIVE_PATH);
   if (fs.existsSync(jsonPath)) {
     const failures = [];
     const config = readJsonConfig(jsonPath, failures);
     if (!config) throw new Error(failures.join("\n"));
     return config;
-  }
-  if (fs.existsSync(previousJsonPath)) {
-    const failures = [];
-    const config = readJsonConfig(previousJsonPath, failures);
-    if (!config) throw new Error(failures.join("\n"));
-    return config;
-  }
-  if (fs.existsSync(legacyPath)) {
-    return parseLegacyMarkdownConfig(fs.readFileSync(legacyPath, "utf8"), projectName);
-  }
-  if (fs.existsSync(previousLegacyPath)) {
-    return parseLegacyMarkdownConfig(fs.readFileSync(previousLegacyPath, "utf8"), projectName);
   }
   return defaultConfig(projectName);
 }
@@ -269,13 +167,10 @@ export function validateConfig(config, failures) {
     failures.push("Project config workflows must be an object");
   } else {
     // implementation, ship and reviewFeedback are deprecated (MONO-545): a warning, never a failure.
-    for (const field of ["documentation"]) {
-      if (!(field in config.workflows)) continue;
-      const value = config.workflows[field];
+    if ("documentation" in config.workflows) {
+      const value = config.workflows.documentation;
       if (value !== null && (typeof value !== "string" || value.trim().length === 0)) {
-        failures.push(`Project config workflows.${field} must be a string or null`);
-      } else if (field in BUILT_IN_SHIP_ALIASES && value !== null && !BUILT_IN_SHIP_ALIASES[field].includes(value.trim())) {
-        failures.push(`Project config workflows.${field} "${value}" is not supported: Ship is built in; use null, "mono" or ${BUILT_IN_SHIP_ALIASES[field].filter((name) => name !== "mono").map((name) => `"${name}"`).join(", ")}`);
+        failures.push("Project config workflows.documentation must be a string or null");
       }
     }
     if ("qa" in config.workflows) {
@@ -310,9 +205,6 @@ export function validateConfig(config, failures) {
       if ("transport" in orchestration && orchestration.transport !== null && !allowedTransports.includes(orchestration.transport)) {
         failures.push(`Project config orchestration.transport must be one of: ${allowedTransports.join(", ")}`);
       }
-      // MONO-572: a managed worker transport that declares it cannot deliver is refused when the settings are saved.
-      if (workerRoleSpec(orchestration.transport) && !deliveryCapability(orchestration.transport).ok)
-        failures.push(`Project config orchestration.transport: ${deliveryCapability(orchestration.transport).reason}`);
       const allowedWorkerAudiences = ["gpt-worker", "claude-5"];
       if (
         "workerAudience" in orchestration &&
@@ -323,7 +215,6 @@ export function validateConfig(config, failures) {
           `Project config orchestration.workerAudience must be one of: ${allowedWorkerAudiences.join(", ")}`
         );
       }
-      try { preapplyMandate(config); } catch (error) { failures.push(error.message); }
       try { smallFixPermission(config); } catch (error) { failures.push(error.message); }
       try { releasePolicy(config); } catch (error) { failures.push(error.message); }
       try { deliveryConfig(config); } catch (error) { failures.push(`Project config orchestration.delivery: ${error.message}`); }
@@ -353,12 +244,8 @@ export function validateConfig(config, failures) {
   }
 }
 
-function scanLegacyProjectFiles(repo) {
-  const legacy = [];
-  for (const relativePath of LEGACY_FILES) {
-    if (fs.existsSync(path.join(repo, relativePath))) legacy.push(relativePath);
-  }
-
+function scanVendoredSkills(repo) {
+  const vendored = [];
   for (const skillsRoot of [".agents/skills", ".claude/skills"]) {
     const absoluteRoot = path.join(repo, skillsRoot);
     if (!fs.existsSync(absoluteRoot)) continue;
@@ -367,46 +254,11 @@ function scanLegacyProjectFiles(repo) {
         entry.isDirectory() &&
         (entry.name.startsWith("mono-") || entry.name.startsWith("linear-"))
       ) {
-        legacy.push(path.join(skillsRoot, entry.name));
+        vendored.push(path.join(skillsRoot, entry.name));
       }
     }
   }
-
-  return legacy.sort();
-}
-
-function removeEmptyDir(dir) {
-  if (!fs.existsSync(dir)) return;
-  try {
-    fs.rmdirSync(dir);
-  } catch {
-    // Directory still has project-owned files.
-  }
-}
-
-function cleanLegacyProjectFiles(repo) {
-  for (const relativePath of LEGACY_FILES) {
-    fs.rmSync(path.join(repo, relativePath), { recursive: true, force: true });
-  }
-
-  for (const skillsRoot of [".agents/skills", ".claude/skills"]) {
-    const absoluteRoot = path.join(repo, skillsRoot);
-    if (!fs.existsSync(absoluteRoot)) continue;
-    for (const entry of fs.readdirSync(absoluteRoot, { withFileTypes: true })) {
-      if (
-        entry.isDirectory() &&
-        (entry.name.startsWith("mono-") || entry.name.startsWith("linear-"))
-      ) {
-        fs.rmSync(path.join(absoluteRoot, entry.name), { recursive: true, force: true });
-      }
-    }
-    removeEmptyDir(absoluteRoot);
-  }
-
-  removeEmptyDir(path.join(repo, ".github", "workflows"));
-  removeEmptyDir(path.join(repo, ".github"));
-  removeEmptyDir(path.join(repo, ".claude", "skills"));
-  removeEmptyDir(path.join(repo, ".claude"));
+  return vendored.sort();
 }
 
 function writeConfig(repo, config) {
@@ -452,8 +304,7 @@ function checkProject(repo) {
   }
   for (const warning of warnings) console.log(warning);
 
-  const legacyFiles = scanLegacyProjectFiles(repo);
-  for (const relativePath of legacyFiles) {
+  for (const relativePath of scanVendoredSkills(repo)) {
     failures.push(`Legacy Mono workflow project install file must be removed: ${relativePath}`);
   }
 
@@ -475,11 +326,6 @@ if (isMain(import.meta.url)) {
 
   const projectName = args.projectName || titleize(path.basename(args.repo));
   const monoConfigPath = configFile(args.repo);
-  const migratableConfigPaths = [
-    LEGACY_CONFIG_RELATIVE_PATH,
-    PREVIOUS_CONFIG_RELATIVE_PATH,
-    PREVIOUS_LEGACY_CONFIG_RELATIVE_PATH,
-  ].map((relativePath) => path.join(args.repo, relativePath));
 
   if (args.write) {
     let config = null;
@@ -491,21 +337,6 @@ if (isMain(import.meta.url)) {
     }
     writeConfig(args.repo, config);
     console.log(`Wrote ${configPathIn(args.repo)} for ${args.repo}`);
-  }
-
-  if (args.clean) {
-    if (
-      !args.write &&
-      !fs.existsSync(monoConfigPath) &&
-      migratableConfigPaths.some((configPath) => fs.existsSync(configPath))
-    ) {
-      console.error(
-        `Refusing to clean the only project config. Run with --write --clean to migrate it to ${configPathIn(args.repo)}.`
-      );
-      process.exit(1);
-    }
-    cleanLegacyProjectFiles(args.repo);
-    console.log(`Cleaned legacy Mono workflow files for ${args.repo}`);
   }
 
   if (args.print) {

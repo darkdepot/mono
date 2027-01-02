@@ -111,7 +111,7 @@ export function validateQuarantineInit(event, allowedServers) {
   };
 }
 
-function claudeInvocation(entry, { reportsDir, prompt, resume, quarantine } = {}) {
+function claudeInvocation(entry, { prompt, resume, quarantine } = {}) {
   const args = [
     "--print", "--verbose", "--output-format", "stream-json", "--input-format", "text",
     resume && !quarantine ? "--resume" : "--session-id", entry.thread_id,
@@ -130,7 +130,6 @@ function claudeInvocation(entry, { reportsDir, prompt, resume, quarantine } = {}
     return { command: "claude", args, stdin: prompt };
   }
   if (entry.packRoot) args.push("--plugin-dir", entry.packRoot);
-  if (reportsDir && reportsDir !== entry.worktree) args.push("--add-dir", reportsDir);
   return { command: "claude", args, stdin: prompt };
 }
 
@@ -153,7 +152,7 @@ function agyEnvironment(_route, source = process.env) {
   return env;
 }
 
-function agyInvocation(entry, { reportsDir, prompt, resume } = {}) {
+function agyInvocation(entry, { prompt, resume } = {}) {
   const { cliModel, cliEffort } = resolveAgyModel(
     entry.model_launch.model_parameter,
     entry.model_launch.effort_parameter,
@@ -162,7 +161,6 @@ function agyInvocation(entry, { reportsDir, prompt, resume } = {}) {
   if (cliModel) args.push("--model", cliModel);
   if (cliEffort) args.push("--effort", cliEffort);
   args.push("--dangerously-skip-permissions", "--no-server");
-  if (reportsDir && reportsDir !== entry.worktree) args.push("--add-dir", reportsDir);
   const threadId = resume && entry.thread_id;
   if (threadId) args.push("--conversation", threadId);
   return { command: "agy", args };

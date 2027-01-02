@@ -76,7 +76,7 @@ Product settings live in `.agents/mono.config.json` (optional local choices over
 - **Key commands:**
 
 ```bash
-# Validate product config (for legacy config migration/cleanup, use --write --clean per references/install.md#project-config-contract)
+# Validate product config (see references/install.md#project-config-contract)
 node scripts/project-config.mjs --repo /path/to/product --check
 
 # Print effective settings with their sources (pack / product / profile)

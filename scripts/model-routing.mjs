@@ -133,22 +133,16 @@ export const WORKER_ROLE_MAP = Object.freeze({
     transport: "codex-cli",
     workerRoles: Object.freeze(["worker-default", "worker-complex"]),
     complexRole: "worker-complex",
-    linearWrites: true,
-    correlatesReports: true,
   }),
   "claude-cli": Object.freeze({
     transport: "claude-cli",
     workerRoles: Object.freeze(["worker-claude", "worker-complex"]),
     complexRole: "worker-complex",
-    linearWrites: true,
-    correlatesReports: true,
   }),
   "agy-cli": Object.freeze({
     transport: "agy-cli",
     workerRoles: Object.freeze(["worker-default", "worker-complex"]),
     complexRole: "worker-complex",
-    linearWrites: true,
-    correlatesReports: true,
   }),
 });
 
@@ -249,15 +243,8 @@ export function workerLaunch(settings, role, active, packRoot) {
   return { config, sources: sources[role] ?? {}, route: REVIEW_ROUND_ROLES.includes(role) ? routes[role] : routes[attempt.role] };
 }
 
-export function deliveryCapability(name) {
-  const spec = workerRoleSpec(name);
-  if (!spec) return { ok: false, reason: `${name} has no supported delivery model family` };
-  if (spec.linearWrites !== true) return { ok: false, reason: `${name} delivery workers have no Linear MCP to write and read back their own comments and statuses` };
-  return { ok: true };
-}
-
 export function deliveryReadiness(name) {
-  return deliveryCapability(name);
+  return workerRoleSpec(name) ? { ok: true } : { ok: false, reason: `${name} has no supported delivery model family` };
 }
 
 // The file where Codex keeps a chat; null when there is not exactly one.

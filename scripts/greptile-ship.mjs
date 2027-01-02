@@ -164,9 +164,3 @@ export async function publishGreptileCall({ repo, number, head, reason, oncePerP
   need(Number.isSafeInteger(comment?.id) && comment.body === body && Number.isFinite(at), 'Greptile call publication unconfirmed');
   return { posted: true, at };
 }
-
-export function combinedBotOutcome(...outcomes) {
-  if (outcomes.includes(null)) return null;
-  if (outcomes.includes('молчал')) return 'молчал';
-  return outcomes.includes('ответил') ? 'ответил' : 'нет';
-}

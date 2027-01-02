@@ -8,7 +8,6 @@ import { productCatalogsFile, recordProductCatalog } from "./decision-storage.mj
 import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
 import { MAC_TESTS, missingMacTest, runHostVerification, directoryEntries, recoverHostRun, settleHostRun } from "./host-verification.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
-import { enqueueReleaseUpdate } from "./linear-sync.mjs";
 import { extractIssueKey } from "./speed-report.mjs";
 import { compareSemver } from "./pack-catalog.mjs";
 
@@ -882,52 +881,6 @@ export function collectReleaseIssues(repo, commit, tag, env = process.env) {
   return found;
 }
 
-export function hasOpenReleaseDeploy({ root, repo, commit = "HEAD", githubRepo = null, env = process.env } = {}) {
-  if (!root) return false;
-  const deployDir = path.join(path.resolve(root), "landing", "deploy");
-  let names;
-  try { names = fs.readdirSync(deployDir).filter((n) => n.endsWith(".json")); }
-  catch { return false; }
-  if (!names.length) return false;
-  let sha = commit;
-  try { sha = resolveCommit(repo, commit, env); } catch {}
-  let lastVersionChange = null;
-  try { lastVersionChange = git(repo, ["log", "--first-parent", "-1", "--format=%H", sha, "--", "VERSION"], env) || null; } catch {}
-  const resolvedRepo = parseGithubRepo(repo, { env, githubRepo });
-  for (const name of names) {
-    let run;
-    try { run = readJson(path.join(deployDir, name)); } catch { continue; }
-    if (!run || typeof run !== "object" || run.closedAt || run.supersededBy || !run.merge) continue;
-    if (resolvedRepo && run.repo && run.repo !== resolvedRepo) continue;
-    const isPack = run.release === true || (Array.isArray(run.targets) && run.targets.some((t) => t?.recipe?.kind === "pack"));
-    if (!isPack) continue;
-    if (run.merge === sha || (lastVersionChange && run.merge === lastVersionChange)) return true;
-  }
-  return false;
-}
-
-export async function syncPackReleaseToLinear({ root, repo, tag, commit = "HEAD", githubRepo = null, projectId = null, projects = [], pushed = true, env = process.env, releaseUpdateFn = null } = {}) {
-  if (pushed === false) return { ok: true, skipped: true, reason: "not-pushed" };
-  const version = String(tag ?? "").trim().replace(/^v/i, "");
-  if (!version) return { ok: true, skipped: true, reason: "no-version" };
-  let sha = commit;
-  try { sha = resolveCommit(repo, commit, env); } catch {}
-  if (hasOpenReleaseDeploy({ root, repo, commit: sha, githubRepo, env })) {
-    return { ok: true, skipped: true, reason: "deploy-in-progress" };
-  }
-  const issues = collectReleaseIssues(repo, sha, tag, env);
-  const resolvedRepo = parseGithubRepo(repo, { env, githubRepo });
-  return (releaseUpdateFn ?? enqueueReleaseUpdate)({
-    version,
-    issues,
-    projectId,
-    projects,
-    root,
-    repo: resolvedRepo,
-    env,
-  });
-}
-
 export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRepo, context = RELEASE_VERIFICATION_CONTEXT, push = true, gh = defaultGh, env = process.env }) {
   if (!path.isAbsolute(root ?? "")) throw new Error("absolute --root required");
   if (!path.isAbsolute(repo ?? "")) throw new Error("absolute --repo required");
@@ -1023,20 +976,6 @@ if (isMain(import.meta.url)) {
     } else if (command === "publish") {
       if (!options.tag) throw new Error("publish requires --tag v<VERSION>");
       const result = publishPackRelease(options);
-      if (result.ok && result.pushed === true) {
-        try {
-          await syncPackReleaseToLinear({
-            root: options.root,
-            repo: options.repo,
-            tag: options.tag,
-            commit: result.commit,
-            githubRepo: options.githubRepo,
-            pushed: result.pushed,
-          });
-        } catch (error) {
-          console.error(`linear-sync: warning: releaseUpdate(${options.tag}) failed: ${error?.message ?? error}`);
-        }
-      }
       console.log(JSON.stringify(result));
     } else if (command === "check-status") {
       if (!options.tag) throw new Error("check-status requires --tag v<VERSION>");

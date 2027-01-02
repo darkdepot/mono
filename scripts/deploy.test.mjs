@@ -7,7 +7,7 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { before, after, test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { standalone, startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { fileURLToPath } from 'node:url';
-import { runDeploy, performIntent, afterShip, parseDeployCli } from './deploy.mjs';
+import { runDeploy, performIntent, parseDeployCli } from './deploy.mjs';
 import { affected, validateDeployConfig, ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { digest, readJson, sha256File, withLock } from './runtime.mjs';
 import { packDefaults } from './settings.mjs';
@@ -18,7 +18,6 @@ import { releaseVerificationFile } from './pack-release.mjs';
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
 const vercelFixture = name => JSON.parse(fs.readFileSync(new URL(`./fixtures/vercel/${name}.json`, import.meta.url))).response;
-const threadsFixture = JSON.parse(fs.readFileSync(new URL('./fixtures/claude-pr-replies/attempt-2/session-out/07-threads-after.json', import.meta.url)));
 const web = { kind: 'vercel', paths: ['src/**'], domain: 'probe.vercel.app', team: 'team_probe', check: 'node health.mjs' };
 const cert = (head, issue = 'MONO-423') => `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/1`;
 const connection = nodes => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
@@ -198,13 +197,6 @@ test('one browser failure never authorizes rollback',async t=>{
 });
 test('new local files with old running process do not prove installation',async t=>{
  const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');f.editRun(run=>{run.targets[0].baseline={...f.read().local,id:OLD};run.intents[`${run.targets[0].key}:install`]={action:'install',target:M,at:T};});f.mutate(s=>{s.local.copyCommit=M;s.local.startedAt=T;s.localUnknown=true;});const r=await f.call('local');assert.equal(r.state,'stopped');assert.equal(r.outcome,null);assert.equal(f.read().calls.filter(c=>c[0]==='local'&&c[1]==='install').length,0);
-});
-test('fixtures preserve recorded GitHub resolved thread and published COMMENTED review shapes',()=>{
- const thread=threadsFixture.data.repository.pullRequest.reviewThreads.nodes[0];const review=JSON.parse(fs.readFileSync(new URL('./fixtures/claude-pr-replies/attempt-2/session-out/04-review-state.json',import.meta.url)));
- const comment={node_id:String(thread.comments.nodes[1].databaseId),body:'reply',updated_at:new Date(T+2000).toISOString()};
- const snapshot={viewer:'owner',reviews:[review],threads:[{id:thread.id,isResolved:thread.isResolved,comments:thread.comments.nodes.map(c=>({id:String(c.databaseId)}))}]};
- assert.equal(afterShip({snapshot,issueComments:[{user:{login:'owner'},body:`<!-- mono:ship --> ${H}`,created_at:new Date(T).toISOString()}],reviewComments:[comment],pr:{}},H).length,0);
- snapshot.threads[0].isResolved=false;assert.throws(()=>afterShip({snapshot,issueComments:[{user:{login:'owner'},body:`<!-- mono:ship --> ${H}`,created_at:new Date(T).toISOString()}],reviewComments:[comment],pr:{}},H),/unresolved/);
 });
 test('repair cannot close as deployed before domain return and production checks',async t=>{
  const f=fixture(t);await f.repair();await f.check('quick','green','fix');await f.check('scenario','green','fix');assert.equal((await f.call('outcome')).open,true);await f.call('return');await f.check('scenario','green','fix','domain');await f.call('return');assert.equal((await f.call('outcome')).outcome,'выкатили и проверили');
@@ -2313,7 +2305,7 @@ test('MONO-1085: green PR with red optional bot (Devin Review) and no certificat
 
     // 1. Ship evaluates the live PR snapshot and builds the new prReport (no certificate, no binding.bot).
     const snapshot = readShipSnapshot(f.request.repo, 1);
-    assert.equal(evaluateShip(snapshot, null, { botChecks: ['Greptile Review'] }), 'all ship conditions satisfied');
+    assert.equal(evaluateShip(snapshot, { botChecks: ['Greptile Review'] }), 'all ship conditions satisfied');
     const prReport = shipReportFromPr({ repo: f.request.repo, number: 1, issue, head: H, snapshot });
     assert.equal(prReport.pr, 1);
     assert.equal(prReport.head, H);
@@ -2700,9 +2692,10 @@ test('MONO-1132 full merge -> local -> outcome chain passes under QA gate withou
   });
   assert.equal(merged.state, 'merged');
   const savedRun = f.savedRun();
-  assert.deepEqual(savedRun.qaAdmission.ship, { issue: f.request.issue, head: f.request.head, pr: 1, repo: f.request.repo });
+  assert.equal(savedRun.qaAdmission.ship, undefined);
   assert.deepEqual(savedRun.qaAdmission.qa, claim);
   assert.equal(savedRun.qaAdmission.shipCertificate, undefined);
+  assert.equal(fs.existsSync(path.join(f.root, 'reports', 'linear-outbox')), false, 'merge creates no linear-outbox files');
 
   // Post-merge local -> outcome succeeds without certificate or pr in request.
   const local = await f.call('local', { certificate: undefined, pr: undefined });
@@ -2710,6 +2703,7 @@ test('MONO-1132 full merge -> local -> outcome chain passes under QA gate withou
   assert.equal((await f.call('check', { certificate: undefined, pr: undefined, kind: 'scenario', result: 'green', id: M, surface: 'local', attempt: 1 })).state, 'recorded');
   const out = await f.call('outcome', { certificate: undefined, pr: undefined });
   assert.equal(out.outcome, 'выкатили и проверили');
+  assert.equal(fs.existsSync(path.join(f.root, 'reports', 'linear-outbox')), false, 'outcome creates no linear-outbox files');
 });
 
 test('MONO-1132 round 2: open deploy finishes local -> outcome with mixed-case repo and preserves original spelling', async t => {
@@ -2724,7 +2718,7 @@ test('MONO-1132 round 2: open deploy finishes local -> outcome with mixed-case r
   const merged = await f.call('merge', { certificate: legacyCert, qa: claim });
   assert.equal(merged.state, 'merged');
   assert.equal(f.savedRun().repo, 'Test/Product');
-  assert.equal(f.savedRun().qaAdmission.ship.repo, 'Test/Product');
+  assert.equal(f.savedRun().qaAdmission.ship, undefined);
 
   // Simulate an open 0.80.0 deploy run on disk (shipCertificate only, lowercase URL) -> local -> check -> outcome succeeds.
   f.editRun(run => {

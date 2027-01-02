@@ -10,8 +10,6 @@ export const clipRemark = (value, limit) => {
   const body = String(value ?? '').trim();
   return body.length > limit ? `${body.slice(0, limit - 90)}…\n[full text sha256 ${digest(body)}]` : body;
 };
-export const namesRemark = (text, id) => (String(text ?? '').match(/[A-Za-z0-9_.:/-]+/g) ?? [])
-  .some(token => token === id || token.replace(/\.+$/, '') === id);
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 
 export function githubRepo(url) {
