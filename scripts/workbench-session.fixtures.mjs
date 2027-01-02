@@ -10,7 +10,6 @@ import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from './test-fixtures/shard.mjs';
 import { createHash } from 'node:crypto';
-import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { awaitSweeps, guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';

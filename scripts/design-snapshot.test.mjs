@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
+import { checkDesignDump } from './design-artifacts.mjs';
+import { resultCard } from './skills-live.mjs';
 import { compositionFixture, legacyImages } from './test-fixtures/design-gate.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -192,7 +194,6 @@ test('MONO-1480 R3-3: qa.mjs design-snapshot builds direct manifest accepted by 
 test('MONO-1483: legacy tool=page design fails stale-images without local archive and passes after restoring PNG and JSON from Linear comment', () => fixture(f => {
   const stateRoot = fs.realpathSync(path.join(f.target, '..'));
   const env = { ...process.env, MONO_HOST: 'cli' };
-  const ideaGate = path.resolve('scripts/idea-gate.mjs');
   const qaScript = path.resolve('scripts/orchestrator/qa.mjs');
   const runNode = (script, ...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
 
@@ -210,14 +211,11 @@ test('MONO-1483: legacy tool=page design fails stale-images without local archiv
   fs.rmSync(path.join(process.env.HOME, '.mono-agent-workflow'), { recursive: true, force: true });
   fs.rmSync(path.join(process.env.HOME, '.mono'), { recursive: true, force: true });
 
-  // Without local archive: route passes, design returns stale-images, design-snapshot exits 1.
-  const routeRes = runNode(ideaGate, 'route', '--mode', 'fresh', '--dump', dumpDir, '--config', f.config);
-  assert.equal(routeRes.status, 0, routeRes.stdout + routeRes.stderr);
-  assert.equal(JSON.parse(routeRes.stdout.trim().split('\n').at(-1)).code, 'pass');
-
-  const missingDesign = runNode(ideaGate, 'design', '--mode', 'fresh', '--dump', dumpDir, '--config', f.config);
-  assert.equal(missingDesign.status, 1, missingDesign.stdout + missingDesign.stderr);
-  assert.equal(JSON.parse(missingDesign.stdout.trim().split('\n').at(-1)).code, 'stale-images');
+  // Without local archive: checkDesignDump returns stale-images, design-snapshot exits 1.
+  const repoDir = path.dirname(path.dirname(f.config));
+  const missingDesign = checkDesignDump(dumpDir, { projectName: 'Demo Product' }, repoDir);
+  assert.equal(missingDesign.ok, false);
+  assert.equal(missingDesign.code, 'stale-images');
 
   const missingSnap = runNode(qaScript, 'design-snapshot',
     '--root', stateRoot, '--issue', 'MONO-999', '--config', f.config,
@@ -228,11 +226,10 @@ test('MONO-1483: legacy tool=page design fails stale-images without local archiv
   const localArchive = path.join(process.env.HOME, '.mono', 'design', 'demo-product', 'approved', project, f.composition.images.slice(0, 12));
   fs.cpSync(downloaded, localArchive, { recursive: true });
 
-  const restoredDesign = runNode(ideaGate, 'design', '--mode', 'fresh', '--dump', dumpDir, '--config', f.config);
-  assert.equal(restoredDesign.status, 0, restoredDesign.stdout + restoredDesign.stderr);
-  const parsedDesign = JSON.parse(restoredDesign.stdout.trim().split('\n').at(-1));
-  assert.equal(parsedDesign.code, 'pass');
-  assert.equal(parsedDesign.tool, 'page');
+  const restoredDesign = checkDesignDump(dumpDir, { projectName: 'Demo Product' }, repoDir);
+  assert.equal(restoredDesign.ok, true);
+  assert.equal(restoredDesign.code, 'pass');
+  assert.equal(restoredDesign.tool, 'page');
 
   const restoredSnap = runNode(qaScript, 'design-snapshot',
     '--root', stateRoot, '--issue', 'MONO-999', '--config', f.config,
@@ -293,4 +290,85 @@ test('MONO-1499: two-zone issue binds design snapshot inside folded agent block 
   fs.rmSync(path.join(f.source, 'design.json'));
   assert.equal(copyDesignSnapshot(f.source, noDesignTarget, 'MONO-999', '# Зачем и что изменится\n\nБез UI.\n\n>>> **Для агента**\n**Как проверить:** `npm test`\n>>>\n', f.config, project), null);
   assert.equal(copyDesignSnapshot(f.source, noDesignTarget, 'MONO-999', '# Зачем и что изменится\n\nUI без макета.\n\n>>> **Для агента**\n- Дизайн: нет\n>>>\n', f.config, project), null);
+}, true));
+
+test('MONO-1506 R1: design-snapshot and resultCard read RetrieveEntities entities[].comments.{page,items}', () => fixture(f => {
+  const dumpDir = path.join(f.source, 'design-input');
+  const origComments = JSON.parse(fs.readFileSync(path.join(dumpDir, 'comments-1.json'), 'utf8')).comments;
+  fs.writeFileSync(path.join(dumpDir, 'comments-1.json'), JSON.stringify({
+    entities: [{
+      id: project,
+      entityName: 'Project',
+      comments: {
+        page: { offset: 0, count: origComments.length, totalCount: origComments.length, hasMore: false },
+        items: origComments,
+      },
+    }],
+  }));
+  const result = f.copy();
+  assert.equal(result.recordId, recordId);
+  assert.equal(result.images, f.composition.images);
+
+  // skills-live resultCard also reads entities[].comments.{page,items} without losing comments.
+  const evidenceFile = path.join(f.target, 'evidence.json');
+  fs.writeFileSync(evidenceFile, JSON.stringify({
+    request: { dumpDir, project: { id: project, name: 'Demo' }, projectName: 'Demo' },
+  }));
+  const card = resultCard(evidenceFile);
+  assert.match(card, /Последняя запись в проекте:/);
+}, true));
+
+test('MONO-1506 R2: incomplete comment pagination fails with bad-record instead of falling back', () => fixture(f => {
+  const dumpDir = path.join(f.source, 'design-input');
+  const repoDir = path.dirname(path.dirname(f.config));
+  const commentsFile = path.join(dumpDir, 'comments-1.json');
+  const orig = JSON.parse(fs.readFileSync(commentsFile, 'utf8'));
+
+  // Case A: legacy cursor pagination with hasNextPage: true and no comments-2.json
+  fs.writeFileSync(commentsFile, JSON.stringify({ ...orig, hasNextPage: true }));
+  const cursorRes = checkDesignDump(dumpDir, { projectName: 'Demo Product' }, repoDir);
+  assert.equal(cursorRes.ok, false);
+  assert.equal(cursorRes.code, 'bad-record');
+  assert.throws(() => f.copy());
+
+  // Case B: RetrieveEntities windowed pagination with hasMore: true and no comments-2.json
+  fs.writeFileSync(commentsFile, JSON.stringify({
+    entities: [{
+      id: project,
+      entityName: 'Project',
+      comments: {
+        page: { offset: 0, count: orig.comments.length, totalCount: orig.comments.length + 1, hasMore: true },
+        items: orig.comments,
+      },
+    }],
+  }));
+  const windowRes = checkDesignDump(dumpDir, { projectName: 'Demo Product' }, repoDir);
+  assert.equal(windowRes.ok, false);
+  assert.equal(windowRes.code, 'bad-record');
+  assert.throws(() => f.copy());
+}, true));
+
+test('MONO-1506 R2: corrupted latest mono-design record fails with bad-record instead of falling back to older valid record', () => fixture(f => {
+  const dumpDir = path.join(f.source, 'design-input');
+  const repoDir = path.dirname(path.dirname(f.config));
+  const commentsFile = path.join(dumpDir, 'comments-1.json');
+  const orig = JSON.parse(fs.readFileSync(commentsFile, 'utf8'));
+
+  for (const brokenBody of [
+    `mono-design: approved project=${project} broken-unfenced`,
+    `\`\`\`text\nmono-design: approved project=${project} unclosed-fence`,
+    `\`\`\`text\nmono-design: approved project=${project} prd=bad-uuid\n\`\`\``,
+  ]) {
+    fs.writeFileSync(commentsFile, JSON.stringify({
+      ...orig,
+      comments: [
+        { id: '99999999-9999-4999-8999-999999999999', createdAt: '2026-10-21T04:00:00.000Z', body: brokenBody },
+        ...orig.comments,
+      ],
+    }));
+    const res = checkDesignDump(dumpDir, { projectName: 'Demo Product' }, repoDir);
+    assert.equal(res.ok, false, brokenBody);
+    assert.equal(res.code, 'bad-record', brokenBody);
+    assert.throws(() => f.copy());
+  }
 }, true));

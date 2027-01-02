@@ -172,7 +172,6 @@ test('a switch reaches the next check in two products and leaves their files alo
   const before = files.map(check);
   ok(f.cli('set', '--role', 'stage-idea,scout', '--model', 'gpt-fixture'));
   for (const file of files) assert.equal(check(file).model, 'gpt-fixture');
-  assert.equal(JSON.parse(ok(f.node('idea-gate.mjs', 'helper', '--host', host))).model, 'gpt-fixture');
   ok(f.cli('back'));
   assert.deepEqual(files.map(check), before);
   assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), bytes);

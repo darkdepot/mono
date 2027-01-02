@@ -64,6 +64,10 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
   - Сжаты `references/writing.md` (строка «От владельца: …» ставится в комментариях, апдейтах и статусах, но не в описании проекта), `references/owner-dialog.md` (убрана проверка отпечатка `OWNER_DIALOG_SHA256` в `scripts/skills-trace.mjs`) и `skills/orchestrator/` (без ежеходного `pack-releases.mjs current`, автоматического `settings-check.mjs` на входе и рутинного обхода `icon: null` на `resume`).
   - `scripts/settings-check.mjs` упрощён для запуска только по явному запросу без токенов согласия (`--consent`, `--branch-consent`) и файла отказов `refusals.json`; `settings-show.mjs`, валидация конфигов и совместимость со старыми ключами `.agents/mono.config.json` сохранены.
   - Настройки продукта `.agents/mono.config.json` и записи в Linear править не нужно; откат — установка предыдущего тега по инструкции выше.
+- **Прямая запись идеи, согласия, пакета и дизайна без `idea-gate` и `skills-records` (MONO-1506):**
+  - Удалены `scripts/idea-gate.mjs`, `scripts/skills-records.mjs`, `scripts/linear-readback.mjs`, их тесты и фикстуры. Запись идеи, согласия, пакета, дизайна и Tech Spec идёт напрямую в Linear без локальных JSON-дампов MCP, `sha256`-хэшей текстовых записей, дублирования тела в `mono-idea-snapshot` и обязательного обратного чтения при успехе MCP (отпечаток `images` для архива PNG/JSON макетов сохранён).
+  - Сжаты справки записи `skills/idea/references/record.md`, `skills/handoff/references/record.md`, `skills/design/references/approval.md` и `skills/tech-evaluation/references/spec.md`; закреплена дословная запись утверждённого описания (+ только названная мелкая поправка), актуальная строка ведущего «Ведёт сессия проекта.» / «Ведёт владелец.» и правило чтения старых записей (`Ведёт оркестратор.`, `mono-idea: approved`, `mono-package: start`, `mono-design`).
+  - Снимок макетов для QA (`qa.mjs design-snapshot`) работает без `idea-gate.mjs`. Прежние ключи `ideaGate`, `researchGate` и `discoveryGate` в `.agents/mono.config.json` других продуктов принимаются без ошибок и предупреждений; править конфиги продуктов не нужно.
 
 ## Обновление до 0.112.0
 

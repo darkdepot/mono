@@ -8,7 +8,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { agentRoute, antigravityTranscript, checkOwnerQaSession, codexArguments, prepareAgentLaunch, renderAgentDefinition, recordedModel, runCliProcess, CLI_STALL_NOTIFY_SEC, stageSession, verifyAgentModel } from './agent-launch.mjs';
-import { lintResearchDraft } from './idea-gate.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';

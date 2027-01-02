@@ -12,7 +12,7 @@ import { extractReleaseTree } from './pack-tree.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOSTS = ['claude-code', 'codex'];
-const SECTIONS = ['models', 'efforts', 'pairings', 'delivery', 'tester', 'reviewBots', 'landing', 'rules'];
+const SECTIONS = ['models', 'efforts', 'pairings', 'delivery', 'tester', 'reviewBots', 'landing'];
 
 const attempt = compute => { try { return compute(); } catch (error) { return { error: error.message }; } };
 const load = async (pack, name) => fs.existsSync(path.join(pack, 'scripts', name)) ? import(pathToFileURL(path.join(pack, 'scripts', name)).href) : {};
@@ -24,7 +24,7 @@ export async function effectiveSummary(pack, raw, file = null) {
   const settings = await load(pack, 'settings.mjs');
   const config = settings.readSettings && settings.resolveAliases ? settings.resolveAliases(settings.readSettings({ config: raw, file, packRoot: pack,
     choices: file ? undefined : null }).merged, pack).config : raw;
-  const runtime = await load(pack, 'runtime.mjs'), idea = await load(pack, 'idea-gate.mjs');
+  const runtime = await load(pack, 'runtime.mjs');
   const recipe = await load(pack, 'qa-recipe.mjs'), gate = await load(pack, 'qa-gate.mjs');
   const models = {}, efforts = {}, pairings = {};
   for (const host of HOSTS) {
@@ -62,10 +62,6 @@ export async function effectiveSummary(pack, raw, file = null) {
     },
     reviewBots: attempt(() => runtime.shipBotChecks(config)),
     landing: attempt(() => runtime.validateLanding(config)),
-    rules: {
-      ideaSince: config.ideaGate?.since ?? idea.IDEA_GATE_DEFAULT_SINCE,
-      researchSince: config.researchGate?.since === undefined ? idea.RESEARCH_GATE_DEFAULT_SINCE : config.researchGate.since,
-    },
   };
 }
 

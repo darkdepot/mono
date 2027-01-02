@@ -111,10 +111,10 @@ test('plugin paths distinguish skill references from explicit pack-root referenc
   try {
     write('VERSION', '0.32.0\n');
     for (const tool of ['claude', 'codex']) write(`.${tool}-plugin/plugin.json`, JSON.stringify({ name: 'mono', version: '0.32.0' }));
-    write('skills/idea/SKILL.md', 'Прочитай сразу: `references/examples.md`.\nПрочитай, когда:\n- `<корень>/references/artifact-rules.md`: перед записью.\nRun `node <корень>/scripts/idea-gate.mjs`.');
+    write('skills/idea/SKILL.md', 'Прочитай сразу: `references/examples.md`.\nПрочитай, когда:\n- `<корень>/references/artifact-rules.md`: перед записью.\nRun `node <корень>/scripts/project-config.mjs`.');
     write('skills/idea/references/examples.md', '# Examples');
     write('references/artifact-rules.md', '# Rules');
-    write('scripts/idea-gate.mjs', '');
+    write('scripts/project-config.mjs', '');
     assert.deepEqual(checkPlugin(root), []);
     fs.unlinkSync(path.join(root, 'skills/idea/references/examples.md'));
     write('references/examples.md', '# Wrong source');
@@ -129,10 +129,10 @@ test('plugin paths distinguish skill references from explicit pack-root referenc
     fs.unlinkSync(path.join(root, 'references/artifact-rules.md'));
     assert.match(checkPlugin(root).join('\n'), /skills\/fixture\/SKILL.md: missing pack file <корень>\/references\/artifact-rules.md/);
     write('references/artifact-rules.md', '# Rules');
-    write('skills/fixture/SKILL.md', 'Run `node <pack-root>/scripts/idea-gate.mjs`.');
+    write('skills/fixture/SKILL.md', 'Run `node <pack-root>/scripts/project-config.mjs`.');
     assert.deepEqual(checkPlugin(root), []);
-    fs.unlinkSync(path.join(root, 'scripts/idea-gate.mjs'));
-    assert.match(checkPlugin(root).join('\n'), /skills\/fixture\/SKILL.md: missing pack file <pack-root>\/scripts\/idea-gate.mjs/);
+    fs.unlinkSync(path.join(root, 'scripts/project-config.mjs'));
+    assert.match(checkPlugin(root).join('\n'), /skills\/fixture\/SKILL.md: missing pack file <pack-root>\/scripts\/project-config.mjs/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

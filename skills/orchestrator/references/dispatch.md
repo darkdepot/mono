@@ -4,9 +4,16 @@
 
 - **Задание исполнителю:**
   - ссылка на задачу в Linear и запись пакета;
-  - при макете — собери снимок `node '<корень>/scripts/orchestrator/qa.mjs' design-snapshot --root <root> --issue <KEY> --config <конфиг> --issue-file <файл> --dump <папка> --project-id <uuid>` (доводка: `--polish-of <KEY>`) и передай пути `design.json`, `design/` и правил вкуса;
+  - при макете — собери снимок `node '<корень>/scripts/orchestrator/qa.mjs' design-snapshot --root <root> --issue <KEY> --config <конфиг> --issue-file <файл> --dump <папка> --project-id <uuid>` (`--issue-file` — описание задачи в Markdown, не JSON; доводка: `--polish-of <KEY>`) и передай пути `design.json`, `design/` и правил вкуса;
   - база `origin/main`, ветка, черновой PR по `<корень>/templates/pr-body.md`, проверки и ожидание CI (`gh pr checks <N> --watch --fail-fast`; внешний сбой исполнитель перезапускает один раз, второе падение решает оркестратор);
   - границы, запрет тестовых записей на боевом (`AGENTS.md`), без личных путей, секретов и подписей ИИ;
   - вернуть сообщением: ссылку на PR, полный `HEAD`, таблицу «критерий: статус: чем доказано», решения и непроверенное.
 - **Открытый PR, возобновление и архив:** сверь открытые PR (`gh pr list --state open --limit 500 --json number,title,headRefName`) по ключу отдельным словом — если PR уже открыт, продолжай в его ветке (чужой PR публикуй и сливай под аккаунтом автора). После сна/обрыва пиши той же сессии; не отвечает или кончился лимит — новая в той же ветке. После слияния и закрытия заархивируй (`archive_agent`).
 - **Порядок и модели:** независимые параллельно, общие файлы по очереди (`<корень>/references/landing.md#порядок-слияния`). Маршрут: `node <корень>/scripts/agent-launch.mjs route --role <worker-default|worker-complex> --config <конфиг>` (старые `orchestration.transport`, `orchestration.delivery.*` принимаются схемой без ошибок и не влияют на запуск).
+
+## Дамп для design-snapshot
+
+Для `--dump <папка>` заведи временную папку вне репозитория (например, под `$TMPDIR`) и сохрани в неё сырые JSON-ответы Linear MCP `RetrieveEntities` без пересказа:
+- `project.json` — чтение проекта (`Project`);
+- `prd.json` — чтение документа PRD (`Document`) из записи `mono-design: approved`;
+- `comments-1.json`, `comments-2.json`, … — все страницы комментариев проекта подряд (`comments: { offset, limit: 50 }`) без пропусков до `hasMore: false`.

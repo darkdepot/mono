@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { spawnSync } from 'node:child_process';
 import { driverStageNames, launchPermitted } from './skills-stage-driver.mjs';
-import { runScenario } from './skills-run.mjs';
+import { checkSeedRoute, runScenario } from './skills-run.mjs';
 import { privateCodexHome, codexToolCalls, toolViolation, workspaceReadCall, MissingEvidence } from './skills-boundary.mjs';
 import { nativeProof } from './skills-proof.mjs';
 // Synthetic native linkage around the recorded payload cuts.
@@ -305,4 +305,33 @@ for(const host of ['claude','codex'])for(const mode of ['one','two','repeat','to
   assert.equal(result.status,'failed',JSON.stringify(result));
   assert.match(result.reason,mode==='repeat'?/repeated clarification/:/question lacks scenario anchors/);
  }
+});
+
+test('MONO-1506 R4: checkSeedRoute ignores PRD records with a foreign project UUID', t => {
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'skills-seed-route-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const ownId='11111111-1111-4111-8111-111111111111',foreignId='22222222-2222-4222-8222-222222222222';
+ const projectFile=path.join(dir,'project.json'),dumpDir=path.join(dir,'dump'),outDir=path.join(dir,'out');
+ fs.mkdirSync(dumpDir);fs.mkdirSync(outDir);
+ fs.writeFileSync(projectFile,JSON.stringify({id:ownId,name:'monotest-route',url:'https://linear.app/monotest/project/route'}));
+ fs.writeFileSync(path.join(dumpDir,'project.json'),JSON.stringify({entities:[{id:ownId,entityName:'Project',name:'monotest-route',status:{name:'Discovery'},content:'body'}]}));
+ const req={outputDir:outDir,seed:{projectFile,projectName:'monotest-route',dumpDir,expectedStage:'design'}};
+
+ // Foreign project= in mono-prd must be rejected.
+ fs.writeFileSync(path.join(dumpDir,'comments-1.json'),JSON.stringify({
+  entities:[{id:ownId,entityName:'Project',comments:{page:{offset:0,count:1,totalCount:1,hasMore:false},items:[
+   {id:'c1',createdAt:'2026-10-21T01:00:00Z',body:`\`\`\`text\nmono-prd: approved project=${foreignId} document=33333333-3333-4333-8333-333333333333 updatedAt=2026-10-21T00:00:00Z by=owner design=needed next=design\n\`\`\``}
+  ]}}],
+ }));
+ assert.throws(()=>checkSeedRoute(req),/seed route mismatch/);
+
+ // Own project= passes.
+ fs.writeFileSync(path.join(dumpDir,'comments-1.json'),JSON.stringify({
+  entities:[{id:ownId,entityName:'Project',comments:{page:{offset:0,count:1,totalCount:1,hasMore:false},items:[
+   {id:'c2',createdAt:'2026-10-21T02:00:00Z',body:`\`\`\`text\nmono-prd: approved project=${ownId} document=33333333-3333-4333-8333-333333333333 updatedAt=2026-10-21T00:00:00Z by=owner design=needed next=design\n\`\`\``}
+  ]}}],
+ }));
+ const res=checkSeedRoute(req);
+ assert.equal(res.route.ok,true);
+ assert.equal(res.route.next,'design');
+ assert.equal(res.route.projectId,ownId);
 });

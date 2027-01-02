@@ -101,11 +101,11 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
       assert.equal(split.parallelism[unit.machine - 1], 2);
       const [first, second] = split.units.filter(other => other.machine === unit.machine);
       assert.equal(first.id, unit.id);
-      assert.doesNotMatch(second.id, /^(?:delivery-runtime|skills|idea-gates)-\d+$/);
+      assert.doesNotMatch(second.id, /^(?:delivery-runtime|skills)-\d+$/);
     }
   }
   for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 12],
-    ["skills", 5, 11], ["idea-gates", 3, 8], ["pack-install", 25, 1], ["sim-seats", 3, 1]]) {
+    ["skills", 5, 10], ["pack-install", 25, 1], ["sim-seats", 3, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
