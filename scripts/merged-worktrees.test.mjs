@@ -516,3 +516,113 @@ test('MONO-1535 review extra: keeps assume-unchanged, skip-worktree, dirty/untra
   assert.ok(rows.some(r => r.path === wtSkip.dir && r.action === 'keep' && /assume-unchanged|skip-worktree/i.test(r.reason)));
   assert.ok(rows.some(r => r.path === wtSubDirty.dir && r.action === 'keep' && /dirty/i.test(r.reason)));
 });
+
+test('MONO-1535 review2 #1: preserves foreign commit created immediately after switch without moving HEAD back', t => {
+  const f = makeTempGitFixture(t);
+  const wt = f.addBranchCommit('r2-post-commit', 'a.txt', '1\n');
+  const pulls = [{ number: 70, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'r2-post-commit', repo: { full_name: 'test/product' } } }];
+
+  const realGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  const wrapDir = path.join(f.base, 'wrap-post-commit');
+  fs.mkdirSync(wrapDir);
+  const fired = path.join(f.base, 'post-commit-fired');
+  const foreignShaFile = path.join(f.base, 'foreign-sha');
+  fs.writeFileSync(path.join(wrapDir, 'git'), `#!/bin/sh
+if [ "$PWD" = ${JSON.stringify(wt.dir)} ] && [ ! -f ${JSON.stringify(fired)} ]; then
+  case " $* " in
+    *" switch --detach "*)
+      : > ${JSON.stringify(fired)}
+      ${JSON.stringify(realGit)} "$@"
+      st=$?
+      if [ $st -eq 0 ]; then
+        printf 'foreign-data\\n' > foreign.txt
+        ${JSON.stringify(realGit)} -c user.name=Other -c user.email=other@e.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null add foreign.txt
+        ${JSON.stringify(realGit)} -c user.name=Other -c user.email=other@e.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "foreign commit after switch"
+        ${JSON.stringify(realGit)} rev-parse HEAD > ${JSON.stringify(foreignShaFile)}
+      fi
+      exit $st
+      ;;
+  esac
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
+
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${wrapDir}${path.delimiter}${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const rows = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => ({ cwds: [], commands: [] }),
+    readPulls: () => pulls,
+  });
+
+  const foreignSha = fs.readFileSync(foreignShaFile, 'utf8').trim();
+  assert.notEqual(foreignSha, f.mainSha);
+  assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), foreignSha, 'foreign commit created after switch must remain HEAD');
+  assert.equal(fs.readFileSync(path.join(wt.dir, 'foreign.txt'), 'utf8'), 'foreign-data\n', 'foreign committed file must remain intact');
+  assert.ok(rows.some(r => r.path === wt.dir && r.action === 'keep' && /another process/i.test(r.reason)));
+});
+
+test('MONO-1535 review2 #2: post-switch busy restores clean worktree to previous branch and keeps dirty worktree untouched', t => {
+  const f = makeTempGitFixture(t);
+  const wtClean = f.addBranchCommit('r2-busy-clean', 'c1.txt', '1\n');
+  const wtDirty = f.addBranchCommit('r2-busy-dirty', 'c2.txt', '2\n');
+  const mkPr = (n, headRef) => [{ number: n, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: headRef, repo: { full_name: 'test/product' } } }];
+  const pullsBySha = { [wtClean.sha]: mkPr(71, 'r2-busy-clean'), [wtDirty.sha]: mkPr(72, 'r2-busy-dirty') };
+
+  // For wtClean (1st alphabetically): pre-switch busy is idle, post-switch busy sees a live process -> restored to r2-busy-clean.
+  // For wtDirty (2nd): pre-switch busy is idle, a file appears right after switch -> kept without moving HEAD, file preserved.
+  const realGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  const wrapDir = path.join(f.base, 'wrap-post-dirty');
+  fs.mkdirSync(wrapDir);
+  const dirtyFired = path.join(f.base, 'dirty-fired');
+  fs.writeFileSync(path.join(wrapDir, 'git'), `#!/bin/sh
+if [ "$PWD" = ${JSON.stringify(wtDirty.dir)} ] && [ ! -f ${JSON.stringify(dirtyFired)} ]; then
+  case " $* " in
+    *" switch --detach "*)
+      : > ${JSON.stringify(dirtyFired)}
+      ${JSON.stringify(realGit)} "$@"
+      st=$?
+      if [ $st -eq 0 ]; then printf 'unsaved\\n' > late-new.txt; fi
+      exit $st
+      ;;
+  esac
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
+
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${wrapDir}${path.delimiter}${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  let busyCalls = 0;
+  const rows = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1535',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => {
+      busyCalls += 1;
+      // Call 1: pre-switch wtClean (idle); Call 2: post-switch wtClean (process appeared!); Call 3+: idle.
+      return busyCalls === 2 ? { cwds: [wtClean.dir], commands: [] } : { cwds: [], commands: [] };
+    },
+    readPulls: sha => pullsBySha[sha] ?? [],
+  });
+
+  assert.equal(git(wtClean.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'r2-busy-clean', 'clean worktree with post-switch process must be restored');
+  assert.equal(git(wtClean.dir, 'rev-parse', 'HEAD'), wtClean.sha);
+  assert.ok(rows.some(r => r.path === wtClean.dir && r.action === 'keep' && /process.*after switch.*restored/i.test(r.reason)));
+
+  assert.equal(fs.readFileSync(path.join(wtDirty.dir, 'late-new.txt'), 'utf8'), 'unsaved\n', 'late untracked file must be preserved');
+  assert.ok(rows.some(r => r.path === wtDirty.dir && r.action === 'keep' && /dirty.*after switch/i.test(r.reason)));
+});

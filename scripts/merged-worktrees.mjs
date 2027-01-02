@@ -202,37 +202,52 @@ function readWorktreeState(wtPath, targetRef, ensureBudget) {
   return ignored.ok ? { ok: true, alreadyInTarget: false, head, branch, gitDir } : { ok: false, reason: ignored.reason, head, branch };
 }
 
-function readLastHeadReflog(wtPath, gitDir) {
+const isCleanStatus = (wtPath, timeoutMs) => {
+  const r = runGit(wtPath, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { timeoutMs });
+  return !r.error && r.status === 0 && r.stdout.length === 0;
+};
+
+function readOurSwitchReflog(wtPath, gitDir, targetSha, targetRef) {
+  const shortRef = targetRef.replace(/^refs\/remotes\//, '');
+  const matchFrom = msg => {
+    const m = /^checkout: moving from (.+?) to (.+)$/.exec(msg);
+    return m && [targetRef, shortRef, targetSha].includes(m[2]) ? m[1] : null;
+  };
   try {
-    const last = fs.readFileSync(path.join(gitDir, 'logs', 'HEAD'), 'utf8').split(/\r?\n/).filter(Boolean).at(-1) ?? '';
-    const m = /^([a-f0-9]{40}) ([a-f0-9]{40}) [^\t]+\t(.*)$/.exec(last);
-    if (m) return { oldSha: m[1], newSha: m[2], msg: m[3] };
+    const lines = fs.readFileSync(path.join(gitDir, 'logs', 'HEAD'), 'utf8').split(/\r?\n/).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const m = /^([a-f0-9]{40}) ([a-f0-9]{40}) [^\t]+\t(.*)$/.exec(lines[i]);
+      const fromRef = m && m[2] === targetSha ? matchFrom(m[3]) : null;
+      if (fromRef) return { oldSha: m[1], newSha: m[2], fromRef };
+    }
   } catch {}
-  const prevRes = runGit(wtPath, ['rev-parse', '--verify', '--quiet', 'HEAD@{1}'], { timeoutMs: 5_000 });
-  const curRes = runGit(wtPath, ['log', '-g', '-n', '1', '--format=%H%x00%gs', 'HEAD'], { timeoutMs: 5_000 });
-  if (!prevRes.error && prevRes.status === 0 && !curRes.error && curRes.status === 0) {
-    const oldSha = prevRes.stdout.trim(), [newSha = '', msg = ''] = curRes.stdout.split('\0');
-    if (SHA_RE.test(oldSha) && SHA_RE.test(newSha.trim())) return { oldSha, newSha: newSha.trim(), msg: msg.trim() };
+  const logRes = runGit(wtPath, ['log', '-g', '-n', '10', '--format=%H%x00%gs', 'HEAD'], { timeoutMs: 5_000 });
+  if (logRes.error || logRes.status !== 0) return null;
+  const entries = logRes.stdout.split(/\r?\n/).filter(Boolean);
+  for (let i = 0; i < entries.length; i++) {
+    const [newSha = '', msg = ''] = entries[i].split('\0');
+    const fromRef = newSha === targetSha ? matchFrom(msg.trim()) : null;
+    if (!fromRef) continue;
+    const prev = runGit(wtPath, ['rev-parse', '--verify', '--quiet', `HEAD@{${i + 1}}`], { timeoutMs: 5_000 });
+    if (!prev.error && prev.status === 0 && SHA_RE.test(prev.stdout.trim())) return { oldSha: prev.stdout.trim(), newSha, fromRef };
   }
   return null;
 }
 
-function restoreAfterSwitchRace(wtPath, reflog, fallback) {
-  const oldSha = reflog?.oldSha;
-  const fromRef = /^checkout: moving from (.+?) to /.exec(reflog?.msg ?? '')?.[1] ?? null;
+function safeRestoreHead(wtPath, targetSha, reflog, fallback) {
+  const cur = readHeadAndBranch(wtPath, 5_000);
+  if (!cur.ok || cur.branch !== null || cur.head !== targetSha) return { ok: false, reason: 'HEAD already changed by another process' };
+  if (!isCleanStatus(wtPath, 5_000)) return { ok: false, reason: 'working tree not clean' };
+  const oldSha = reflog?.oldSha, fromRef = reflog?.fromRef;
   if (fromRef && !SHA_RE.test(fromRef) && SHA_RE.test(oldSha ?? '')) {
-    const branchSha = runGit(wtPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${fromRef}`], { timeoutMs: 5_000 });
-    if (!branchSha.error && branchSha.status === 0 && branchSha.stdout.trim() === oldSha) {
+    const b = runGit(wtPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${fromRef}`], { timeoutMs: 5_000 });
+    if (!b.error && b.status === 0 && b.stdout.trim() === oldSha) {
       const sw = runGit(wtPath, ['switch', '--no-overwrite-ignore', fromRef], { timeoutMs: 10_000 });
-      if (!sw.error && sw.status === 0) return true;
+      if (!sw.error && sw.status === 0) return { ok: true, reason: 'restored' };
     }
   }
-  const hasOld = SHA_RE.test(oldSha ?? '');
-  const args = hasOld ? ['switch', '--detach', '--no-overwrite-ignore', oldSha]
-    : fallback.branch ? ['switch', '--no-overwrite-ignore', fallback.branch]
-    : ['switch', '--detach', '--no-overwrite-ignore', fallback.head];
-  const sw = runGit(wtPath, args, { timeoutMs: 10_000 });
-  return !sw.error && sw.status === 0;
+  const sw = runGit(wtPath, ['switch', '--detach', '--no-overwrite-ignore', SHA_RE.test(oldSha ?? '') ? oldSha : fallback.head], { timeoutMs: 10_000 });
+  return sw.error || sw.status !== 0 ? { ok: false, reason: 'restore failed' } : { ok: true, reason: 'restored' };
 }
 
 export function releaseMergedWorktrees({
@@ -398,10 +413,7 @@ export function releaseMergedWorktrees({
         if (!hbFinal.ok || hbFinal.head !== state1.head || hbFinal.branch !== state1.branch) {
           keep(realWt, 'worktree HEAD or branch changed before switch', { ...meta, head: hbFinal.head ?? state2.head, branch: hbFinal.branch ?? state2.branch }); continue;
         }
-        const statusFinal = runGit(realWt, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { timeoutMs: ensureBudget() });
-        if (statusFinal.error || statusFinal.status !== 0 || statusFinal.stdout.length > 0) {
-          keep(realWt, 'dirty working tree', meta); continue;
-        }
+        if (!isCleanStatus(realWt, ensureBudget())) { keep(realWt, 'dirty working tree', meta); continue; }
 
         const sw = runGit(realWt, ['-c', 'core.logAllRefUpdates=always', 'switch', '--detach', '--no-overwrite-ignore', targetRef], { timeoutMs: ensureBudget() });
         if (sw.error || sw.status !== 0) {
@@ -409,10 +421,22 @@ export function releaseMergedWorktrees({
           continue;
         }
 
-        const reflog = readLastHeadReflog(realWt, state2.gitDir);
-        if (!reflog || reflog.oldSha !== state1.head || reflog.newSha !== targetSha) {
-          const restored = restoreAfterSwitchRace(realWt, reflog, state2);
-          keep(realWt, `HEAD changed during switch (reflog old=${reflog?.oldSha ?? 'unknown'}, expected=${state1.head}); ${restored ? 'restored' : 'restore failed'}`, { ...meta, head: reflog?.oldSha ?? state2.head });
+        const curAfter = readHeadAndBranch(realWt, 5_000);
+        if (!curAfter.ok || curAfter.branch !== null || curAfter.head !== targetSha) {
+          keep(realWt, 'HEAD changed by another process after switch', { ...meta, head: curAfter.head ?? targetSha, branch: curAfter.branch ?? null });
+          continue;
+        }
+        const reflog = readOurSwitchReflog(realWt, state2.gitDir, targetSha, targetRef);
+        if (!reflog || reflog.oldSha !== state1.head) {
+          const r = safeRestoreHead(realWt, targetSha, reflog, state2);
+          keep(realWt, `HEAD changed during switch (reflog old=${reflog?.oldSha ?? 'unknown'}, expected=${state1.head}); ${r.reason}`, { ...meta, head: reflog?.oldSha ?? state2.head });
+          continue;
+        }
+        if (!isCleanStatus(realWt, 5_000)) { keep(realWt, 'working tree became dirty after switch', { ...meta, head: targetSha }); continue; }
+        const postBusy = checkBusy(realWt, readBusy({ timeoutMs: Math.max(0, deadline - now()) }), 'worktree');
+        if (!postBusy.ok) {
+          const r = safeRestoreHead(realWt, targetSha, reflog, state2);
+          keep(realWt, `${postBusy.reason} after switch; ${r.reason}`, { ...meta, head: r.ok ? state1.head : targetSha });
           continue;
         }
 
