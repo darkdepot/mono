@@ -52,19 +52,19 @@ Core owner policy is maintained in one place: [AGENTS.md](AGENTS.md#owner-policy
 
 ## Plugin Installation
 
-Mono installs as a GitHub marketplace plugin for Claude Code, Codex, and Antigravity; product repositories keep only `.agents/mono.config.json`.
+Mono installs and updates with one command across Claude Code, Codex, Antigravity, and listed remote machines; product repositories keep only `.agents/mono.config.json`.
 
 - **Install, update, rollback, and multi-host layout:** [references/install.md](references/install.md) (including [trying unreleased code](references/install.md#try-unreleased-code) and [Workbench role validation](references/install.md#workbench-role-validation))
 - **Upgrade steps between releases:** [UPGRADING.md](UPGRADING.md)
 - **Key commands:**
 
 ```bash
-# Inspect installed releases and check update queue status
-node scripts/pack-releases.mjs current
-node scripts/pack-update.mjs status --root "$(node scripts/mono-home.mjs installer)"
+# Install or update Mono (one copy-pasteable command, no Node required; add --antigravity for Antigravity)
+curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
 
-# Publish / install Codex stable entrypoint
-node scripts/codex-entry.mjs install
+# Install a specific version or roll back offline from ~/.mono/releases/
+bin/mono install <VERSION>
+bin/mono rollback
 ```
 
 ## Project Config
@@ -98,7 +98,7 @@ Post-merge delivery is configured under `deploy.targets` in `.agents/mono.config
 Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on a clean isolated copy of the exact commit before merge, producing live evidence and MP4 recordings without ever writing to production data. For `risky` merges with `qa.beforeMerge !== false`, `scripts/deploy.mjs` requires `qa: { verdict: "passed", head, report }` (legacy `mono-qa certificate` reports remain readable).
 
 - **Skill and platform recipes:** [skills/qa/SKILL.md](skills/qa/SKILL.md), [references/qa-recipes.md](references/qa-recipes.md) (`references/qa-recipes/{web,mobile,macos,terminal}.md`), [references/cloud-mac.md](references/cloud-mac.md).
-- **Host utilities:** `bin/mono qa` (`polish-remarks`, `close-polish`), `scripts/orchestrator/qa.mjs` (`copy`, `clean`, `video`, `release-scope`, `design-snapshot`, `screen-compare`, `screen-items`, `screen-check`, `screen-accept`, `live-run`, `sleep-check`), `scripts/sim-seats.mjs`, `scripts/qa-screen.mjs`, `scripts/qa-sleep.mjs`.
+- **Host utilities:** `bin/mono qa` (`polish-remarks`, `close-polish`), `mono sim-seats` (`bin/mono`), `scripts/orchestrator/qa.mjs` (`copy`, `clean`, `video`, `release-scope`, `design-snapshot`, `screen-compare`, `screen-items`, `screen-check`, `screen-accept`, `live-run`, `sleep-check`), `scripts/qa-screen.mjs`, `scripts/qa-sleep.mjs`.
 
 ## Documentation Map
 

@@ -128,9 +128,9 @@ test "deprecated_fields, is_old_shape, unknown_sections, suggest_section, and se
         let pack_root = mono_kit.resolve_abs("..")?
         let defs = pack_defaults(pack_root)?
         let old_cfg = std.json.Value.parse("{\"workflows\":{\"ship\":\"x\",\"deploy\":\"y\"},\"modles\":{},\"deployApproval\":\"always\"}")?
-        assert is_old_shape(old_cfg, defs)
+        assert is_old_shape(old_cfg, defs)?
         let new_cfg = std.json.Value.parse("{\"workflows\":{\"deploy\":\"y\"}}")?
-        assert !is_old_shape(new_cfg, defs)
+        assert !is_old_shape(new_cfg, defs)?
         let unk = unknown_sections(old_cfg, .None, defs)
         assert unk.len() == 1u64 && unk[0u64].field == "modles" && unk[0u64].suggestion == .Some("models")
         assert section_label("plain") == "plain"

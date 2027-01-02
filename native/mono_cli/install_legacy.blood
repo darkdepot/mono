@@ -1,0 +1,325 @@
+namespace mono_cli
+
+priv const LEGACY_WAIT_TIMEOUT_MS: u64 = 900_000u64
+priv const LEGACY_QUEUED_GRACE_NS: i64 = 5_000_000_000i64
+priv const LAUNCHCTL_TIMEOUT_MS: u64 = 15_000u64
+
+priv fn legacy_state_roots(mh: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let candidates: Vec<str> = [
+        std.path.join_in(.Posix, std.path.join_in(.Posix, mh, "orchestrator"), "mono"),
+        std.path.join_in(.Posix, std.path.join_in(.Posix, mh, "orchestrator"), "mono-agent-workflow"),
+    ]
+    if std.sys.Env.var("MONO_LEGACY_STATE_ROOT") is .Some(raw) {
+        let t = raw.trim()
+        if !t.is_empty() {
+            if (try mono_kit.resolve_abs(t)) is .Ok(abs) { candidates.push(move abs) }
+        }
+    }
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    for cand in candidates {
+        if !mono_kit.is_dir_follow(cand) { continue }
+        let real = (try std.sys.Fs.resolve(cand)).ok() ?? cand.clone()
+        if seen.insert(real.clone()) { out.push(move real) }
+    }
+    out
+}
+
+priv fn legacy_record_live_pid(val: std.json.Value, boot_uuid: Option<str>, boot_epoch_ms: Option<i64>) -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(pid) = mono_kit.json_u64(val, "pid") else { return .None }
+    if pid == 0u64 { return .None }
+    if !mono_kit.is_process_record_dead(val, boot_uuid, boot_epoch_ms) { .Some(pid) } else { .None }
+}
+
+priv fn find_live_legacy_in_root(
+    root: str,
+    boot_uuid: Option<str>,
+    boot_epoch_ms: Option<i64>,
+    now_ns: i64,
+) -> Option<(u64, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    // 1. Live background update publisher under workbench/updates/requests/*/status.json
+    let reqs_dir = std.path.join_in(.Posix, std.path.join_in(.Posix, root, "workbench/updates"), "requests")
+    if (try std.sys.Fs.list(reqs_dir)) is .Ok(entries) {
+        for entry in entries {
+            if entry.kind != std.sys.FileKind.Dir { continue }
+            let st_file = std.path.join_in(.Posix, std.path.join_in(.Posix, reqs_dir, entry.name), "status.json")
+            let .Some(st) = read_regular_json_opt(st_file) else { continue }
+            let state = mono_kit.json_str(st, "state") ?? ""
+            if state != "queued" && state != "preparing" && state != "waiting" { continue }
+            if st.get_view("publisher") is .Some(pv) {
+                let pub_val = pv.to_owned()
+                if pub_val.is_object() {
+                    if legacy_record_live_pid(pub_val, boot_uuid, boot_epoch_ms) is .Some(pid) {
+                        return .Some((pid, "фоновое обновление ${entry.name}"))
+                    }
+                    continue
+                }
+            }
+            if state == "queued" && mono_kit.json_str(st, "launchError").is_none() {
+                let ts_raw = mono_kit.json_str(st, "updatedAt") ?? (mono_kit.json_str(st, "createdAt") ?? "")
+                if !ts_raw.is_empty() {
+                    if (try std.time.parse_rfc3339(ts_raw)) is .Ok(ts) {
+                        if now_ns >= ts.ns && now_ns - ts.ns < LEGACY_QUEUED_GRACE_NS {
+                            return .Some((0u64, "запускающееся фоновое обновление ${entry.name}"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Open legacy operation under workbench/operation.json
+    let op_file = std.path.join_in(.Posix, std.path.join_in(.Posix, root, "workbench"), "operation.json")
+    if read_regular_json_opt(op_file) is .Some(op) {
+        let is_open = match op.get_view("open") { .Some(v) => v.as_bool() == .Some(true), .None => false }
+        if is_open {
+            let op_boot_mismatch = match (mono_kit.json_str(op, "bootUuid"), boot_uuid) {
+                (.Some(a), .Some(b)) => a != b,
+                _ => false,
+            }
+            if !op_boot_mismatch {
+                let op_id = mono_kit.json_str(op, "id") ?? "operation"
+                let exit_kind = mono_kit.json_str(op, "exitKind") ?? ""
+                let fields: Vec<str> = if exit_kind == "waiting" || exit_kind == "stopped" {
+                    ["agent", "child"]
+                } else {
+                    ["agent", "child", "installer"]
+                }
+                for key in fields {
+                    if op.get_view(key) is .Some(rv) {
+                        let rec = rv.to_owned()
+                        if rec.is_object() {
+                            if legacy_record_live_pid(rec, boot_uuid, boot_epoch_ms) is .Some(pid) {
+                                return .Some((pid, "операция обновления $op_id"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Legacy pack-install.lock in products root (parent of installer state root)
+    if (try std.path.parent_in(.Posix, root)) is .Ok(products_root) {
+        let lock_file = std.path.join_in(.Posix, products_root, "pack-install.lock")
+        if read_regular_json_opt(lock_file) is .Some(lv) {
+            if legacy_record_live_pid(lv, boot_uuid, boot_epoch_ms) is .Some(pid) {
+                return .Some((pid, "установщик pack-install.lock"))
+            }
+        }
+    }
+    .None
+}
+
+pub fn wait_for_legacy_updates(cmd: str, mh: str, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let roots = legacy_state_roots(mh)
+    if roots.is_empty() { return }
+    let boot_uuid = mono_kit.current_boot_uuid()
+    let boot_epoch_ms = mono_kit.current_boot_epoch_ms()
+    let timeout_ms = match std.sys.Env.var("MONO_LEGACY_WAIT_TIMEOUT_MS") {
+        .Some(raw) => (try std.text.parse_u64(raw.trim())).ok() ?? LEGACY_WAIT_TIMEOUT_MS,
+        .None => LEGACY_WAIT_TIMEOUT_MS,
+    }
+    let start_ns = std.sys.Clock.now()
+    let timeout_ns = timeout_ms * 1_000_000u64
+    let last_logged = ""
+    loop {
+        check_interrupted(watcher)?
+        let active: Option<(u64, str)> = .None
+        let now_ns = std.sys.Clock.wall().ns
+        for root in roots {
+            if find_live_legacy_in_root(root, boot_uuid, boot_epoch_ms, now_ns) is .Some(hit) {
+                active = .Some(move hit)
+                break
+            }
+        }
+        let .Some((pid, desc)) = active else { return }
+        let tag = "$pid:$desc"
+        if tag != last_logged {
+            if pid > 0u64 {
+                log_step(cmd, "ждём завершения старого обновления ($desc, PID $pid)…")
+            } else {
+                log_step(cmd, "ждём завершения старого обновления ($desc)…")
+            }
+            last_logged = move tag
+        }
+        if timeout_ns > 0u64 && std.sys.Clock.now() - start_ns >= timeout_ns {
+            fail mono_kit.err("старое обновление ($desc, PID $pid) не завершилось за отведённое время; дождитесь завершения и повторите команду")
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+}
+
+priv fn is_label_char(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8)
+        || (ch >= 65u8 && ch <= 90u8)
+        || (ch >= 97u8 && ch <= 122u8)
+        || ch == 45u8
+        || ch == 95u8
+}
+
+priv fn sanitize_update_label_short(request_id: str) -> str {
+    let b = std.text.Builder.new()
+    let count: u64 = 0u64
+    for i in 0u64..request_id.len() {
+        if count >= 24u64 { break }
+        let ch = request_id.byte(i)
+        if is_label_char(ch) {
+            b.push_byte(ch)
+            count = count + 1u64
+        }
+    }
+    let s = b.finish()
+    if s.is_empty() { "upd" } else { s }
+}
+
+priv fn legacy_root_digests(root: str) -> Vec<str> {
+    let variants: Vec<str> = [root.clone()]
+    let cur_needle = "/.mono/orchestrator/mono"
+    let old_needle = "/.mono-agent-workflow/orchestrator/mono-agent-workflow"
+    if (try root.find(cur_needle)) is .Ok(pos) {
+        let prefix = root[0u64..pos].clone()
+        let suffix = root[pos + cur_needle.len()..root.len()].clone()
+        variants.push("$prefix$old_needle$suffix")
+        variants.push("$prefix/.mono/orchestrator/mono-agent-workflow$suffix")
+    } else if (try root.find(old_needle)) is .Ok(pos) {
+        let prefix = root[0u64..pos].clone()
+        let suffix = root[pos + old_needle.len()..root.len()].clone()
+        variants.push("$prefix$cur_needle$suffix")
+        variants.push("$prefix/.mono/orchestrator/mono-agent-workflow$suffix")
+    }
+    let digests: Vec<str> = []
+    let seen = Set.new<str>()
+    for v in variants {
+        let d = mono_kit.sha256_str(v)[0u64..8u64].clone()
+        if seen.insert(d.clone()) { digests.push(move d) }
+    }
+    digests
+}
+
+priv fn is_exact_update_label(label: str, digests: Vec<str>, request_id: str) -> bool {
+    let short = sanitize_update_label_short(request_id)
+    for d in digests {
+        if label == "com.darkdepot.mono.update.$d.$short" { return true }
+    }
+    false
+}
+
+priv fn is_own_update_leftover_label(label: str, digests: Vec<str>) -> bool {
+    let prefix = "com.darkdepot.mono.update."
+    if !label.starts_with(prefix) || label.len() <= prefix.len() + 9u64 { return false }
+    let dig = label[prefix.len()..prefix.len() + 8u64].clone()
+    if label.byte(prefix.len() + 8u64) != 46u8 { return false }
+    let rest = label[prefix.len() + 9u64..label.len()].clone()
+    if rest.is_empty() || rest.len() > 24u64 { return false }
+    for i in 0u64..rest.len() { if !is_label_char(rest.byte(i)) { return false } }
+    for d in digests { if d == dig { return true } }
+    false
+}
+
+priv fn bootout_once(
+    launchctl_bin: str,
+    uid: u64,
+    label: str,
+    mut booted: Set<str>,
+    watcher: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    if booted.insert(label.clone()) {
+        let res = try run_cmd_interruptible_watched(
+            launchctl_bin,
+            ["bootout", "gui/$uid/$label"],
+            mono_kit.RunOptions { timeout_ms: LAUNCHCTL_TIMEOUT_MS },
+            .None,
+            watcher,
+        )
+        if res is .Err(e) {
+            if e.code >= 128u8 { fail e }
+        }
+    }
+}
+
+// Boots out ONLY dead one-shot launchd jobs created by Mono's legacy updater, by exact label.
+// Read-only on disk: never deletes or overwrites anything under workbench/.
+pub fn cleanup_dead_legacy_launchd_jobs(cmd: str, mh: str, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let test_launchctl = std.sys.Env.var("MONO_TEST_LAUNCHCTL") == .Some("1")
+    if !std.os.macos() && !test_launchctl { return }
+    let roots = legacy_state_roots(mh)
+    if roots.is_empty() { return }
+    let launchctl_bin = match mono_kit.find_executable_in_path("launchctl") {
+        .Some(p) => p,
+        .None => if mono_kit.is_file_follow("/bin/launchctl") { "/bin/launchctl" } else { return },
+    }
+    let uid = mono_posix.PosixOps.euid().to_u64()
+    let boot_uuid = mono_kit.current_boot_uuid()
+    let boot_epoch_ms = mono_kit.current_boot_epoch_ms()
+    let booted = Set.new<str>()
+
+    for root in roots {
+        let digests = legacy_root_digests(root)
+        let reqs_dir = std.path.join_in(.Posix, std.path.join_in(.Posix, root, "workbench/updates"), "requests")
+        if (try std.sys.Fs.list(reqs_dir)) is .Ok(entries) {
+            for entry in entries {
+                if entry.kind != std.sys.FileKind.Dir { continue }
+                check_interrupted(watcher)?
+                let req_dir = std.path.join_in(.Posix, reqs_dir, entry.name)
+                let st_file = std.path.join_in(.Posix, req_dir, "status.json")
+                let .Some(st) = read_regular_json_opt(st_file) else { continue }
+                let label = mono_kit.json_str(st, "label") ?? ""
+                if !is_exact_update_label(label, digests, entry.name) { continue }
+                if mono_kit.json_str(st, "plistPath") is .Some(pp) {
+                    if pp.contains("/Library/LaunchAgents") || !pp.ends_with("/workbench/updates/requests/${entry.name}/update.plist") {
+                        continue
+                    }
+                }
+                // Never touch a live publisher.
+                if st.get_view("publisher") is .Some(pv) {
+                    let pub_val = pv.to_owned()
+                    if pub_val.is_object() && legacy_record_live_pid(pub_val, boot_uuid, boot_epoch_ms).is_some() {
+                        continue
+                    }
+                }
+                let state = mono_kit.json_str(st, "state") ?? ""
+                let has_plist = mono_kit.lstat_opt(std.path.join_in(.Posix, req_dir, "update.plist")).is_some()
+                if (state == "active" || state == "superseded") && !has_plist { continue }
+                bootout_once(launchctl_bin, uid, label, mut booted, watcher)?
+            }
+        }
+        // Also bootout any recorded own update leftovers (read-only: never modifies agent-leftovers.json).
+        let leftovers_file = std.path.join_in(.Posix, std.path.join_in(.Posix, root, "workbench"), "agent-leftovers.json")
+        if read_regular_json_opt(leftovers_file) is .Some(std.json.Value.List { items }) {
+            for i in 0u64..items.len() {
+                check_interrupted(watcher)?
+                let label = mono_kit.json_str(items[i], "label") ?? ""
+                if !is_own_update_leftover_label(label, digests) { continue }
+                let item_uid = mono_kit.json_u64(items[i], "uid") ?? uid
+                bootout_once(launchctl_bin, item_uid, label, mut booted, watcher)?
+            }
+        }
+    }
+    if !booted.is_empty() {
+        log_step(cmd, "убраны остановленные одноразовые задачи launchd прежнего обновления: ${booted.len()}")
+    }
+}
+
+priv fn pack_root_is_native(pack_root: str) -> bool needs { std.sys.Fs } {
+    if pack_root.is_empty() { return false }
+    match read_regular_json_opt(std.path.join_in(.Posix, pack_root, RELEASE_MANIFEST_FILE)) {
+        .Some(m) => mono_kit.json_str(m, "installer") == .Some(INSTALLER_MARKER),
+        .None => false,
+    }
+}
+
+// Legacy installer helper records (such as .legacy-codex-entry) are removed ONLY once BOTH the
+// active release and the previous release were installed by the new installer. Never touches
+// workbench/, operations/, op/, products.json, owners.json, landing/install/, or releases/bindings.
+pub fn cleanup_legacy_installer_records_if_both_native(releases_root: str) needs { std.sys.Fs } {
+    let .Some(cur) = read_regular_json_opt(std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE)) else { return }
+    let cur_root = mono_kit.json_str(cur, "packRoot") ?? ""
+    if !pack_root_is_native(cur_root) { return }
+    let prev_root = match cur.get_view("previous") {
+        .Some(pv) => mono_kit.json_str(pv.to_owned(), "packRoot") ?? "",
+        .None => "",
+    }
+    if !pack_root_is_native(prev_root) { return }
+    let _ = try mono_kit.remove_tree(std.path.join_in(.Posix, releases_root, ".legacy-codex-entry"))
+}

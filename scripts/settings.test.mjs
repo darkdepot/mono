@@ -14,8 +14,11 @@ import { rewritePlan } from './settings-check.mjs';
 import { settingsView } from './settings-show.mjs';
 import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
+import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname;
+const nativeEnv = resolveNativeBin({ label: 'settings', direct: true });
+const monoEnv = { ...process.env, MONO_PACK_ROOT: REPO_ROOT };
 
 const defaults = packDefaults();
 const model = (role, family) => defaults.models.roles[role][family].model;
@@ -352,7 +355,8 @@ test('a new product gets a minimal file of explicit choices that passes the chec
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
-test('a choice goes to the choices file while the main file is old, to the main file once it is new, and concurrent writers keep both', async () => {
+test('a choice goes to the choices file while the main file is old, to the main file once it is new, and concurrent writers keep both', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-choice-'));
   try {
     fs.mkdirSync(path.join(repo, '.agents'));
@@ -360,7 +364,7 @@ test('a choice goes to the choices file while the main file is old, to the main 
     fs.writeFileSync(main, JSON.stringify(productShapes.redShape, null, 2) + '\n');
     const bytes = fs.readFileSync(main);
     const run = set => new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', set], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(nativeEnv.bin, ['settings', 'choose', '--repo', repo, '--set', set], { env: monoEnv, stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '', err = '';
       child.stdout.on('data', data => { out += data; }); child.stderr.on('data', data => { err += data; });
       child.on('close', code => code === 0 ? resolve(out.trim()) : reject(new Error(err)));
@@ -594,14 +598,15 @@ test('MONO-528 qa.seats: the product value, else the pack default 1; a pack defa
   assert.equal(readSettings({ config: { projectName: 'Fixture' }, overlay: false, packRoot: older }).effective.qa.seats, 1);
 });
 
-test('choosing a delivery transport writes main config and refuses old-shape choices overlay', () => {
+test('choosing a delivery transport writes main config and refuses old-shape choices overlay', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-transport-'));
   try {
     fs.mkdirSync(path.join(repo, '.agents'));
     const main = path.join(repo, CONFIG_FILE);
     fs.writeFileSync(main, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } }));
-    const choose = value => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', `orchestration.transport=${value}`],
-      { encoding: 'utf8' });
+    const choose = value => spawnSync(nativeEnv.bin, ['settings', 'choose', '--repo', repo, '--set', `orchestration.transport=${value}`],
+      { encoding: 'utf8', env: monoEnv });
     const chosen = choose('claude-cli');
     assert.equal(chosen.status, 0, chosen.stderr);
     assert.equal(JSON.parse(fs.readFileSync(main, 'utf8')).orchestration.transport, 'claude-cli');
@@ -615,6 +620,7 @@ test('choosing a delivery transport writes main config and refuses old-shape cho
 });
 
 test('MONO-581 AE1: choose validates QA family/effort schema and preserves both files on refusal', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-ae1-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   fs.mkdirSync(path.join(repo, '.agents'));
@@ -623,9 +629,9 @@ test('MONO-581 AE1: choose validates QA family/effort schema and preserves both 
   fs.writeFileSync(choices, '{"design":{"tool":"figma"}}\n');
   const before = [fs.readFileSync(main), fs.readFileSync(choices)];
   const qa = model('qa', 'gpt');
-  const run = route => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set',
+  const run = route => spawnSync(nativeEnv.bin, ['settings', 'choose', '--repo', repo, '--set',
     `models.roles.qa=${JSON.stringify({ engine: 'codex', model: qa, effort: 'high', ...route })}`],
-  { encoding: 'utf8' });
+  { encoding: 'utf8', env: monoEnv });
   const cases = [
     [{ model: model('qa', 'claude') }, /qa .*модель другой семьи/],
     [{ engine: 'claude' }, /qa: gpt-latest names the gpt family; engine claude is another family/],
@@ -647,6 +653,7 @@ test('MONO-581 AE1: choose validates QA family/effort schema and preserves both 
 });
 
 test('MONO-645: CLI choose ignores legacy orchestration.transport when saving worker and QA models', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-worker-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   fs.mkdirSync(path.join(repo, '.agents'));
@@ -656,14 +663,9 @@ test('MONO-645: CLI choose ignores legacy orchestration.transport when saving wo
   ) } }));
   fs.writeFileSync(choices, '{"design":{"tool":"figma"},"orchestration":{"transport":"claude-cli"}}\n');
   const beforeMain = fs.readFileSync(main);
-  const catalog = path.join(repo, 'codex-catalog');
-  const known = { models: ['worker-default', 'worker-complex'].map(role => ({
-    slug: model(role, 'gpt'), supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }],
-  })) };
-  fs.writeFileSync(catalog, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(known))});\n`, { mode: 0o755 });
-  const choose = (role, alias) => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo,
+  const choose = (role, alias) => spawnSync(nativeEnv.bin, ['settings', 'choose', '--repo', repo,
     '--set', `models.roles.${role}.model=${alias}`],
-  { encoding: 'utf8', env: { ...process.env, MONO_MODEL_CATALOG_BIN: catalog, MONO_FAKE_LOGIN: '{}' } });
+  { encoding: 'utf8', env: monoEnv });
   for (const role of ['worker-default', 'worker-complex', 'qa']) {
     const saved = choose(role, 'claude-latest');
     assert.equal(saved.status, 0, saved.stderr);
@@ -708,27 +710,28 @@ test('MONO-978: linearEstimates.scale defaults to tshirt and validates all 4 sca
     assert.ok(read.errors.some(err => err.startsWith('linearEstimates:')), JSON.stringify(bad));
   }
 
-  // `settings.mjs choose` rejects invalid scale and keeps config untouched, accepts valid scale.
+  // `mono settings choose` rejects invalid scale and keeps config untouched, accepts valid scale.
+  if (!nativeEnv.bin) return;
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-estimates-choose-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   fs.mkdirSync(path.join(repo, '.agents'));
   const main = path.join(repo, CONFIG_FILE);
   fs.writeFileSync(main, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } }));
   const beforeBytes = fs.readFileSync(main);
-  const badChoose = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', 'linearEstimates.scale=points'], { encoding: 'utf8' });
+  const badChoose = spawnSync(nativeEnv.bin, ['settings', 'choose', '--repo', repo, '--set', 'linearEstimates.scale=points'], { encoding: 'utf8', env: monoEnv });
   assert.equal(badChoose.status, 3, badChoose.stderr);
   assert.match(badChoose.stderr, /linearEstimates\.scale/);
   assert.deepEqual(fs.readFileSync(main), beforeBytes);
-  const okChoose = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', 'linearEstimates.scale=exponential'], { encoding: 'utf8' });
+  const okChoose = spawnSync(nativeEnv.bin, ['settings', 'choose', '--repo', repo, '--set', 'linearEstimates.scale=exponential'], { encoding: 'utf8', env: monoEnv });
   assert.equal(okChoose.status, 0, okChoose.stderr);
   assert.equal(JSON.parse(fs.readFileSync(main, 'utf8')).linearEstimates.scale, 'exponential');
 
-  // Old-shape repo: `settings.mjs choose` writes exponential into choices.json; effective settings & settings-show read L = 8.
+  // Old-shape repo: `mono settings choose` writes exponential into choices.json; effective settings & settings-show read L = 8.
   const oldRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-estimates-old-'));
   t.after(() => fs.rmSync(oldRepo, { recursive: true, force: true }));
   fs.mkdirSync(path.join(oldRepo, '.agents'));
   fs.writeFileSync(path.join(oldRepo, CONFIG_FILE), JSON.stringify(productShapes.redShape));
-  const oldChoose = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', oldRepo, '--set', 'linearEstimates.scale=exponential'], { encoding: 'utf8' });
+  const oldChoose = spawnSync(nativeEnv.bin, ['settings', 'choose', '--repo', oldRepo, '--set', 'linearEstimates.scale=exponential'], { encoding: 'utf8', env: monoEnv });
   assert.equal(oldChoose.status, 0, oldChoose.stderr);
   assert.equal(oldChoose.stdout.trim(), path.join(oldRepo, CHOICES_FILE));
   assert.equal(JSON.parse(fs.readFileSync(path.join(oldRepo, CONFIG_FILE), 'utf8')).linearEstimates, undefined);

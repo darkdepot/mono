@@ -5,52 +5,105 @@
 установки в [инструкции](references/install.md), действующие правила в
 [справочнике](HANDBOOK.md). Версии CLI покажут команды `codex --version` и `agy --version`.
 
-На машине, где Mono зарегистрирован в Linear Workbench
-(`~/.mono/orchestrator/mono/workbench/products.json`), обновляйтесь из копии тега `v<VERSION>`
-полной командой (`PRODUCT_CONFIG` — путь к `.agents/mono.config.json` постоянной копии Mono на этой
-машине; если её нет, опустите `--config`; добавьте `--antigravity`, если пользуетесь Antigravity,
-и `--commit <SHA>` при необходимости):
+Любая установка и обновление Mono выполняются одной командой без Node.js (подробности и переход со старых версий см. в разделе `0.116.0` ниже и в [инструкции](references/install.md#plugin-updates)):
 
 ```bash
-PRODUCT_STATE="$(node scripts/mono-home.mjs installer)"
-node scripts/pack-update.mjs enqueue --tag v<VERSION> \
-  --repo "$PWD" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG"
+curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
 ```
 
-Проверить ход обновления: `node scripts/pack-update.mjs status --root "$PRODUCT_STATE"`. Короткая
-запись `pack-update.mjs enqueue` в разделах ниже означает эту полную команду.
+- **С Antigravity:** добавьте `--antigravity` (`… | sh -s -- install --antigravity`).
+- **Конкретная версия:** добавьте номер в конец (`… | sh -s -- install <VERSION>`) или
+  запустите `bin/mono install <VERSION>` из копии нового тега (запуск `bin/mono install`
+  из уже установленного пакета работает только начиная с `0.116.0`: в `0.115.0` и старше
+  команды `install` нет).
+- **Откат (из сохранённых версий в `~/.mono/releases/`, без повторного скачивания архива Mono):**
+  `bin/mono rollback` (на прошлую версию) или `bin/mono rollback --version 0.115.0`
+  (Claude Code при откате обновляет свой каталог плагина, а другим компьютерам нужен `ssh`,
+  поэтому им сеть может понадобиться).
+- **Прежняя команда из старых разделов ниже (`scripts/pack-update.mjs enqueue` / `status` из копии `0.116.0`):**
+  на этот выпуск работает как прокладка к `bin/mono install` и возвращает итоговый JSON сразу;
+  `status` читает `~/.mono/releases/current.json`, установленные места и `~/.mono/releases/.machines-status.json`.
 
-Если на машине только CLI без Workbench, обновляйтесь так:
+## Обновление до 0.117.0
 
-- **Claude Code** (для другого профиля сначала задайте `export CLAUDE_CONFIG_DIR=/путь/к/профилю`).
-  Шаг 0 снимает `ref`, который прошлый установщик закрепил в `settings.json` и
-  `plugins/known_marketplaces.json` — без него `claude plugin update` оставляет прежнюю версию:
+- **Запись и проверка настроек в программе Mono (`bin/mono settings`):** команды выбора настроек, проверки и выбора режима Greptile перенесены в `bin/mono settings choose`, `bin/mono settings check` и `bin/mono settings greptile` (CLI-ветка `choose` в `scripts/settings.mjs` и файл `scripts/greptile-settings.mjs` удалены; `scripts/settings.mjs` остаётся библиотекой для остальных скриптов). Поиск открытых сессий и старых установок при записи и код выхода `4` («ждём читателя») убраны. Чтение файла старой формы не изменилось, а предложение и перепись старой формы (`--rewrite`, `--follow`) пока остаются в `node scripts/settings-check.mjs`.
 
-  ```bash
-  node -e '
-    const fs = require("fs"), dir = process.env.CLAUDE_CONFIG_DIR || `${process.env.HOME}/.claude`;
-    for (const [rel, pick] of [
-      ["settings.json", d => d.extraKnownMarketplaces?.["mono-marketplace"]],
-      ["plugins/known_marketplaces.json", d => d["mono-marketplace"]],
-    ]) {
-      const f = `${dir}/${rel}`; if (!fs.existsSync(f)) continue;
-      const d = JSON.parse(fs.readFileSync(f, "utf8"));
-      if (pick(d)?.source && "ref" in pick(d).source) { delete pick(d).source.ref; fs.writeFileSync(f, JSON.stringify(d, null, 2) + "\n"); }
-    }
-  '
-  claude plugin marketplace update mono-marketplace
-  claude plugin update mono@mono-marketplace
-  ```
+## Обновление до 0.116.0
 
-- **Codex** (из копии нужного тега `v<VERSION>`; та же команда подходит и для отката):
+С этой версии Mono ставится, обновляется и откатывается одной программой без Node.js, а копии влитых задач и крупные временные файлы убираются с диска сами. Править `.agents/mono.config.json` не нужно. Прежний установщик удалят в следующем выпуске.
+
+### Установка и обновление
+
+- **Первая установка или обновление до последнего выпуска:**
 
   ```bash
-  node scripts/pack-releases.mjs publish --repo "$PWD" --tag v<VERSION>
-  node scripts/codex-entry.mjs install
+  curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
   ```
 
-Для отката в Claude Code и отдельного шага Antigravity см.
-[инструкцию](references/install.md#plugin-updates).
+  Для конкретной версии добавьте номер (`… | sh -s -- install 0.116.0`) или выполните `bin/mono install 0.116.0` из копии тега `v0.116.0`. Запуск `bin/mono install` из уже установленного пакета годится только начиная с `0.116.0`: в `0.115.0` и старше команды `install` нет (программа отвечает `unknown command 'install'` с кодом `2`). Достаточно одного агента (Claude Code или Codex). Остановить установку можно по Ctrl-C на любом шаге.
+- **Обновление с `0.115.0` и с более старых версий:** с `0.115.0`, `0.114.0` и `0.113.1` переходите строкой `curl … | sh -s -- install 0.116.0` (или без номера), командой `bin/mono install 0.116.0` из копии тега `v0.116.0` либо прежней командой `node scripts/pack-update.mjs enqueue ...` из копии версии `0.116.0` (в `0.116.0` она стала тонкой прокладкой к `bin/mono install` и сразу печатает итоговый JSON). Если на компьютере ещё идёт старое фоновое обновление через `launchd`, новый установщик дождётся его завершения до старта. Данные Workbench (`workbench/`, `products.json`, `owners.json`, `operations/`, `landing/install/`, `releases/bindings/`) не переписываются. При переходе с версий старше `0.113.1` сначала выполните требования их разделов ниже (для `0.111.0` и старше остановите старый `watch-workers.mjs`, если он ещё работает).
+- **Antigravity:** при установке строкой через `curl … | sh` интерактивного вопроса нет, поэтому добавьте `--antigravity`:
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install --antigravity
+  ```
+
+  При прямом запуске `bin/mono install` в терминале на чистой установке (без `current.json`) программа спросит, ставить ли в Antigravity, если найдёт `agy`. Если плагин Mono уже стоит в Antigravity (`~/.gemini/config/plugins/mono`), дальнейшие обновления и откаты обновляют его сами (флаг `--no-antigravity` позволяет пропустить Antigravity).
+- **Несколько профилей Claude Code:** установщик сам находит и обновляет все каталоги `~/.claude` и `~/.claude-*` с файлом `plugins/installed_plugins.json`, а также путь из `CLAUDE_CONFIG_DIR`. Дополнительный профиль вне `~/.claude*` передайте флагом `--profile <путь>` (можно указать несколько раз). Чужие записи и порядок ключей в `settings.json` и `plugins/known_marketplaces.json` сохраняются; при сбое профиль откатывается назад, а проектные копии плагина не перезаписываются.
+- **Несколько компьютеров:** если в `~/.mono/machines.json` перечислены другие компьютеры (`[{ "ssh": "<хост>", "args": [...], "path": "<доп. PATH>" }]`), `bin/mono install` и `bin/mono rollback` рассылают выпуск на все компьютеры одновременно по `ssh`, передавая туда сам скрипт `bin/mono` без Node.js и копии репозитория. Старые ключи `--root`, `--config` и `--watcher-config` в `args` пропускаются автоматически; ключи вроде `--profile` и `--codex-home` передаются дальше. Не оставляйте `--antigravity` в `machines.json`: уже установленный Antigravity подхватывается сам, а при откате удалённая программа `rollback` флаг `--antigravity` не принимает; для первой установки Antigravity передайте `--antigravity` разово и уберите из `machines.json` перед откатом. Недоступный компьютер не мешает остальным: команда завершается с кодом `1` и называет его в ответе. Для установки повторите ту же команду; для отката повторите с явным номером (`bin/mono rollback --version 0.115.0`), так как повтор `bin/mono rollback` без версии вернёт локальный компьютер обратно вперёд. Для обновления только текущего компьютера задайте `MONO_UPDATE_THIS_MACHINE_ONLY=1`.
+- **Как вернуться на `0.115.0`:** откат берёт сохранённую версию из `~/.mono/releases/` без повторного скачивания архива Mono (Claude Code при откате обновляет свой каталог плагина, а другим компьютерам нужен `ssh`, поэтому им сеть может понадобиться):
+
+  ```bash
+  bin/mono rollback
+  ```
+
+  или явно на нужную сохранённую версию:
+
+  ```bash
+  bin/mono rollback --version 0.115.0
+  ```
+
+  Возвращаются скиллы, вход для Codex, плагин Claude Code и прежние команды `0.115.0` (включая `pack-update.mjs status`). Если папки `0.115.0` нет на диске (например, на новом компьютере), команда `bin/mono install 0.115.0` откажет: у выпуска `0.115.0` нет архива нового установщика. В этом случае ставьте `0.115.0` прежним установщиком из копии тега `v0.115.0`:
+  - с Linear Workbench (при наличии `~/.mono/orchestrator/mono/workbench/products.json`):
+
+    ```bash
+    PRODUCT_STATE="$(node scripts/mono-home.mjs installer)"
+    node scripts/pack-install.mjs --tag v0.115.0 --root "$PRODUCT_STATE"
+    ```
+
+    (добавьте `--antigravity`, если нужен Antigravity; при локальной копии Mono с записью проверки выпуска передайте `--repo "$PWD" --config "$PRODUCT_CONFIG"`);
+  - без Linear Workbench (только CLI): для Codex из копии тега `v0.115.0` выполните `node scripts/pack-releases.mjs publish --repo "$PWD" --tag v0.115.0` и `node scripts/codex-entry.mjs install`; для Claude Code закрепите `"ref": "v0.115.0"` в `settings.json` и `plugins/known_marketplaces.json` (по образцу блока отката в разделе `0.113.1` ниже) и выполните `claude plugin marketplace update mono-marketplace` и `claude plugin update mono@mono-marketplace`.
+- **Открытые чаты:** уже открытые чаты и сессии исполнителей спокойно доживают на своей версии (`MONO_BOUND_PACK_ROOT`). При очистке старых версий установщик оставляет текущую, предыдущую и все версии, активные за последние сутки. Новые чаты сразу берут свежую версию из `~/.mono/releases/current.json`. В Claude Code хук сжатия чата (`bin/mono compact-hint`) теперь работает без Node.js и без сети.
+
+### Какие команды заменили прежние скрипты
+
+| Было | Стало |
+| --- | --- |
+| `node scripts/pack-update.mjs enqueue ...` / `pack-install.mjs` | `bin/mono install [<VERSION>] [--antigravity]` (`pack-update.mjs` остаётся прокладкой на один выпуск) |
+| Откат через `pack-update.mjs enqueue --tag v<VERSION>` | `bin/mono rollback [--version <VERSION>]` |
+| `node scripts/compact-hint.mjs` (удалён) | `bin/mono compact-hint` |
+| `node scripts/project-config.mjs --repo <путь> --write\|--check` | `bin/mono project-config --repo <путь> --write\|--check` |
+| `node scripts/settings-show.mjs --repo <путь>` (CLI убран) | `bin/mono settings show --repo <путь>` |
+| `node scripts/settings.mjs role ...` (ветка `role` убрана; `choose` остаётся) | `bin/mono settings role ...` |
+| `node scripts/ship-pr.mjs body\|ready\|decide\|mention ...` (удалён) | `bin/mono ship body\|ready\|decide\|mention ...` |
+| `node scripts/orchestrator/qa.mjs polish-remarks\|close-polish ...` | `bin/mono qa polish-remarks\|close-polish ...` |
+| Выбор, разбор записей и отчёт проверок скиллов (`skills-*.mjs`) | `bin/mono skills catalog\|select\|trace\|probe\|report ...` (сам живой прогон скиллов пока прежний) |
+| `node scripts/validate-workflow.mjs` (удалён) | `bin/mono validate-workflow` |
+| `node scripts/validate-plugin.mjs` (удалён) | `bin/mono validate-plugin` |
+| `node scripts/read-budget.mjs` (удалён) | `bin/mono read-budget` |
+| `node scripts/docs-check.mjs` (удалён) | `bin/mono docs-check` |
+| `node scripts/changelog-assemble.mjs ...` (удалён) | `bin/mono changelog --worktree . --config .agents/mono.config.json [--check \| --issues <VERSION>]` |
+
+### Копии влитых задач и временные файлы
+
+- **Когда исчезают копии влитых задач:** после подтверждённого слияния `deploy.mjs merge` проверяет рабочие копии Linear Workbench того же репозитория (не дольше минуты). Чистые свободные копии, чей `HEAD` уже влит в основную ветку, переводятся на основную ветку репозитория в состоянии `detached`, после чего Linear Workbench сам убирает их с диска. Сессии ревью и проверки оркестратор закрывает сразу после принятого вердикта.
+- **Что остаётся:** текущая копия, залоченные копии, копии с живым процессом, копии с незакоммиченными или неотслеживаемыми файлами, копии в середине операции git (`merge`, `rebase`, `cherry-pick`, `revert`, `bisect`), копии открытых или невлитых веток, а также копии с игнорируемыми файлами, которые нельзя пересобрать (например `.env`, локальные настройки и ключи; кэши вроде `node_modules`, `dist`, `target`, `.venv` не мешают). Ошибки уборки пишутся только в `cleanup.jsonl` и не срывают слияние.
+- **Как оставить копию на диске:** заблокируйте её командой `git worktree lock <путь>` (снять блокировку можно командой `git worktree unlock <путь>`).
+- **Крупные временные файлы:** для каждой рабочей копии Workbench команда `node scripts/session-temp.mjs` создаёт свою папку `<временная папка пользователя>/mono/<владелец>-<имя копии>` (права `0700`), куда исполнители и ревью складывают сборки, скачанное и копии кода. Когда рабочая копия исчезает и папка не занята, следующий запуск `qa.mjs copy` или `deploy.mjs merge` удаляет её сам.
+
+### Что пока требует Node.js
+
+Установка, обновление, откат и все команды из таблицы выше работают без Node.js. Node.js 22.13+ пока по-прежнему нужен для остальных частей пакета: выкладки (`deploy.mjs`), остальных команд проверки (`qa.mjs`), живого прогона проверок скиллов (`skills-suite.mjs`, `skills-run.mjs`), временной папки сессии (`session-temp.mjs`), выбора и проверки настроек (`settings-check.mjs`, `settings.mjs choose`), запуска и маршрутизации ролей (`agent-launch.mjs`, `workbench.mjs`) и переходной прокладки `pack-update.mjs`.
 
 ## Обновление до 0.115.0
 
@@ -106,7 +159,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
   - **Одиночная машина с постоянной копией Mono (передаёте `--repo` или `--config`):** установщику нужна локальная запись проверки выпуска `$PRODUCT_STATE/landing/release-verification/<tree>.json`, иначе он откажет. Её создаёт `node scripts/pack-release.mjs verify --root "$PRODUCT_STATE" --repo "$PWD" --commit refs/tags/v0.113.1` (или скопируйте этот файл с основной машины).
   - **Одиночная машина без локальной копии Mono / без локальной записи проверки:** опустите вместе `--config "$PRODUCT_CONFIG"` и `--repo "$PWD"` (`node scripts/pack-update.mjs enqueue --tag v0.113.1 --root "$PRODUCT_STATE"`) — установщик проверит зелёный статус `mono/release-verification` в GitHub без локального файла.
   - **Рассылка на несколько машин (`~/.mono/machines.json`):** на основной машине обязательны `--repo "$PWD"` (без `--repo` рассылка падает с ошибкой «для других машин нужен --repo с тегом выпуска») и локальная запись `$PRODUCT_STATE/landing/release-verification/<tree>.json` — `pack-update.mjs enqueue` сам передаст запись на остальные машины вместе с тегом. Если пользуетесь Antigravity, добавьте `--antigravity`.
-- **Если на машине только CLI без Workbench:** в Claude Code выполните команды обновления маркетплейса и плагина из начала файла; в Codex — из копии тега `v0.113.1`:
+- **Если на машине только CLI без Workbench:** в Claude Code обновите маркетплейс и плагин командами `claude plugin marketplace update mono-marketplace` и `claude plugin update mono@mono-marketplace` (сняв `ref`, см. блок отката ниже); в Codex — из копии тега `v0.113.1`:
 
   ```bash
   node scripts/pack-releases.mjs publish --repo "$PWD" --tag v0.113.1
@@ -125,7 +178,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
   ```
 
   На одиночной машине без постоянной копии Mono опустите вместе `--config "$PRODUCT_CONFIG"` и `--repo "$PWD"` (при рассылке на несколько машин `--repo "$PWD"` обязателен); если пользуетесь Antigravity, добавьте `--antigravity`.
-- **В Claude Code без Workbench:** команды из начала файла снимают `ref` и ставят последний выпуск, поэтому для отката на `0.113.0` закрепите `"ref": "v0.113.0"` в обоих файлах (`settings.json` и `plugins/known_marketplaces.json`, см. [инструкцию](references/install.md#plugin-updates)), обновите плагин и проверьте установленную версию (`0.113.0`):
+- **В Claude Code без Workbench:** для отката на `0.113.0` закрепите `"ref": "v0.113.0"` в обоих файлах (`settings.json` и `plugins/known_marketplaces.json`, см. [инструкцию](references/install.md#plugin-updates)), обновите плагин и проверьте установленную версию (`0.113.0`):
 
   ```bash
   node -e '
@@ -164,7 +217,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
   - **Одиночная машина с постоянной копией Mono (передаёте `--repo` или `--config`):** установщику нужна локальная запись проверки выпуска `$PRODUCT_STATE/landing/release-verification/<tree>.json`, иначе он откажет. Её создаёт `node scripts/pack-release.mjs verify --root "$PRODUCT_STATE" --repo "$PWD" --commit "$(git rev-parse 'v0.113.0^{commit}')"` (или скопируйте этот файл с основной машины).
   - **Одиночная машина без локальной копии Mono / без локальной записи проверки:** опустите вместе `--config "$PRODUCT_CONFIG"` и `--repo "$PWD"` (`node scripts/pack-update.mjs enqueue --tag v0.113.0 --root "$PRODUCT_STATE"`) — установщик проверит зелёный статус `mono/release-verification` в GitHub без локального файла.
   - **Рассылка на несколько машин (`~/.mono/machines.json`):** на основной машине обязательны `--repo "$PWD"` (без `--repo` рассылка падает с ошибкой «для других машин нужен --repo с тегом выпуска») и локальная запись `$PRODUCT_STATE/landing/release-verification/<tree>.json` — `pack-update.mjs enqueue` сам передаст запись на остальные машины вместе с тегом. Если пользуетесь Antigravity, добавьте `--antigravity`.
-- **Если на машине только CLI без Workbench:** в Claude Code выполните команды обновления маркетплейса и плагина из начала файла; в Codex — из копии тега `v0.113.0` (`codex-entry.mjs install` штатно обновит точку входа `mono-entry` с `1.3.2` до `1.3.3` — убраны `implementation` и `ship`, прежние имена ведут на `delivery`):
+- **Если на машине только CLI без Workbench:** в Claude Code обновите маркетплейс и плагин командами `claude plugin marketplace update mono-marketplace` и `claude plugin update mono@mono-marketplace`; в Codex — из копии тега `v0.113.0` (`codex-entry.mjs install` штатно обновит точку входа `mono-entry` с `1.3.2` до `1.3.3` — убраны `implementation` и `ship`, прежние имена ведут на `delivery`):
 
   ```bash
   node scripts/pack-releases.mjs publish --repo "$PWD" --tag v0.113.0
@@ -219,7 +272,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
   ```
 
   На одиночной машине без постоянной копии Mono опустите вместе `--config "$PRODUCT_CONFIG"` и `--repo "$PWD"` (при рассылке на несколько машин `--repo "$PWD"` обязателен); если пользуетесь Antigravity, добавьте `--antigravity`.
-- **В Claude Code без Workbench:** команды из начала файла снимают `ref` и ставят последний выпуск, поэтому для отката на `0.112.0` закрепите `"ref": "v0.112.0"` в обоих файлах (`settings.json` и `plugins/known_marketplaces.json`, см. [инструкцию](references/install.md#plugin-updates)), обновите плагин и проверьте установленную версию (`0.112.0`):
+- **В Claude Code без Workbench:** для отката на `0.112.0` закрепите `"ref": "v0.112.0"` в обоих файлах (`settings.json` и `plugins/known_marketplaces.json`, см. [инструкцию](references/install.md#plugin-updates)), обновите плагин и проверьте установленную версию (`0.112.0`):
 
   ```bash
   node -e '
@@ -275,7 +328,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 
   Затем сделайте прямой переход на каждой машине, на основной машине один раз поставьте тот же тег в штатную очередь `0.112.0` (`node scripts/pack-update.mjs enqueue --tag v0.112.0 --repo "$PWD" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG"`) и подтвердите `installedEverywhere: true` через `pack-update.mjs status`. Последующие обновления с `0.112.0` идут штатно через `pack-update.mjs enqueue`.
 - **Старого сторожа (если он ещё запущен от версии до `0.112.0`) остановите вручную перед обновлением:** в `0.112.0`–`0.114.0` установщик останавливал постоянный `watch-workers.mjs` сам, но в новых версиях автоматический поиск и остановка сторожа убраны.
-- **Проверьте, что нет живого старого исполнителя:** обычная старая запись фонового исполнителя в `workers.json` без живого процесса обновлению не мешает. Установщик отказывает, не меняя установку, и называет задачу при живом процессе (дождитесь завершения или остановите вручную) либо при незакрытой старой записи с `visible: true` без отметки остановки — тут ожидание не поможет: до обновления выполните из копии `v0.111.0` команду `node scripts/orchestrator/stop.mjs <KEY> --root "$PRODUCT_STATE" --reason upgrade` (для другого продукта подставьте в `--root` его каталог состояния с `workers.json`), затем повторите `pack-install.mjs`.
+- **Проверьте, что нет живого старого исполнителя:** обычная старая запись фонового исполнителя в `workers.json` без живого процесса обновлению не мешает. В `0.112.0`–`0.114.0` установщик отказывает, не меняя установку, и называет задачу при живом процессе (дождитесь завершения или остановите вручную) либо при незакрытой старой записи с `visible: true` без отметки остановки — тут ожидание не поможет: до обновления выполните из копии `v0.111.0` команду `node scripts/orchestrator/stop.mjs <KEY> --root "$PRODUCT_STATE" --reason upgrade` (для другого продукта подставьте в `--root` его каталог состояния с `workers.json`), затем повторите `pack-install.mjs`. В `0.115.0` и новее проверка `workers.json` убрана, поэтому живой старый процесс остановите вручную до обновления.
 - **Настройки продукта править не нужно:** прежние ключи в `.agents/mono.config.json` (`orchestration.transport`, `orchestration.delivery.autoMerge`, `collectionRetries`, `quietSec`, `evidenceLimitSec`, `pollSec`, `issueOnlyLane`, `linearEstimates` и др.) принимаются схемой без ошибок и советов править файл и ни на что не влияют. В Codex `node scripts/codex-entry.mjs install` штатно обновит точку входа с `1.3.1` до `1.3.2` (убрано упоминание `issue`).
 - **Необязательная уборка ключей:** если раньше пользовались Capy, при желании удалите локальный ключ `~/.mono/capy/key` (и переменную `CAPY_API_KEY`) и отзовите его в настройках Capy. Если для `web-scout` использовался `NIA_API_KEY`, при желании замените его на `GITHITS_API_TOKEN` (без токена поиск работает через встроенные и публичные источники).
 - **Бинарники Blood (`bin/mono`):** это первый выпуск, для которого страница выпуска собирает четыре готовых бинарника (`macos-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`) и `SHA256SUMS.txt` (неполная страница не публикуется). Скрипт `bin/mono` устроен так, что без Node и компилятора сам скачивает бинарник, сверяет SHA-256 и дальше работает из кэша без сети (живая проверка пройдёт после публикации тега); ставить Blood вручную не нужно.
@@ -304,7 +357,7 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 
 ## Обновление до 0.111.0
 
-Обновляйтесь с 0.110.0 полной командой из начала файла с `--tag v0.111.0` из копии тега. Добавьте
+Обновляйтесь с 0.110.0 прежней командой `scripts/pack-update.mjs enqueue --tag v0.111.0` из копии тега (см. раздел `0.112.0`). Добавьте
 `--antigravity`, если пользуетесь Antigravity; при переходе с более ранней версии учтите раздел
 `0.110.0`. Настройки продукта (`.agents/mono.config.json`, `.agents/mono.choices.json`), личный
 профиль `~/.mono/model-profiles.json`, прежние записи и начатые задачи править не нужно. В Codex

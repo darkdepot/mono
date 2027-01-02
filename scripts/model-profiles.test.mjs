@@ -12,6 +12,9 @@ import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
 import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { selectWorkbenchRole } from './workbench-roles.mjs';
+import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
+
+const nativeEnv = resolveNativeBin({ label: 'model-profiles', direct: true });
 
 const root = path.resolve(import.meta.dirname, '..');
 const defaults = packDefaults().models.roles;
@@ -267,9 +270,15 @@ test('settings-show marks the personal profile, and the product check does not s
   assert.match(text, new RegExp(`Тестировщик \\(модель\\): семья Claude из личного профиля, модель ${claude(3)} из личного профиля, глубина low закреплена продуктом`));
   assert.match(text, /Этап Idea: семья Antigravity из личного профиля, модель gemini-latest/);
   assert.match(text, new RegExp(`Основной исполнитель: .*${claude(3)}`));
-  const checked = f.node('settings-check.mjs', '--repo', repo);
-  assert.equal(checked.status, 0, checked.stderr);
-  assert.doesNotMatch(checked.stdout + checked.stderr, /fixture|antigravity|[Лл]ичный профиль/);
+  if (nativeEnv.bin) {
+    const checked = spawnSync(nativeEnv.bin, ['settings', 'check', '--repo', repo], {
+      cwd: f.dir,
+      env: { ...process.env, MONO_HOST: 'cli', HOME: path.join(f.dir, 'home'), MONO_PACK_ROOT: REPO_ROOT },
+      encoding: 'utf8',
+    });
+    assert.equal(checked.status, 0, checked.stderr);
+    assert.doesNotMatch(checked.stdout + checked.stderr, /fixture|antigravity|[Лл]ичный профиль/);
+  }
   assert.equal(settingsView({ file }).roles.qa[host].model.source, 'pack');
 });
 
