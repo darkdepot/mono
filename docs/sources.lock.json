@@ -8,14 +8,14 @@
       }
     },
     "docs/internals/checks.md": {
-      "version": "0.99.0",
+      "version": "0.112.0",
       "sources": {
         ".github/workflows/codeql.yml": "3613f0f29bbca2cb86328f6ecbd3115cf3cf9cdc23e619a2e13aa655565e6ab7",
-        ".github/workflows/release.yml": "763526b46da5b84ea62bdb17f3263fbefb14b870214c289576a65a4b71dc5748",
-        ".github/workflows/validate.yml": "c526e709fbbd48b49473119bc5a1bf225af4fd436da8012fce2f76762fa9c622",
-        "scripts/validate-workflow.mjs": "88d63bc40427b55ebad608702e2263df1d608bb8b5b891f732e34a0800c87848",
-        "scripts/verify.mjs": "5449e5182f2569fab1e48fbcbb0d5c00701a7a09a957d5f81256f09897b779ba",
-        "skills/review/SKILL.md": "9df5276949500ca2424e9cdcccb4f23c1a4213154e15e95ff867834edb9c770c"
+        ".github/workflows/release.yml": "16e5c9932356713eeb37f239563f5262de00ec618d03df6851c458b4d16e9b68",
+        ".github/workflows/validate.yml": "8dc4a8419060df806c9926967533cac400c5be67c9ba22b679a224bd11ec522a",
+        "scripts/validate-workflow.mjs": "eb8206fe5829763450b1501a3af05a3b0070fd96fe3389db616506b81b5a0f46",
+        "scripts/verify.mjs": "586360b9942e1cc2386579879aacaf64964492edb898ea9ba8a8b7fb302de77c",
+        "skills/review/SKILL.md": "36c28bd80e722ef0d6b9336b9b4fcd0662b9bdd348628f5f7c8aefc43bd5042a"
       }
     },
     "docs/internals/roles.md": {
