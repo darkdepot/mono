@@ -111,7 +111,7 @@ priv fn req_text(rows: bsqlite.RowSet, r: u64, c: u64, what: str) -> str fails {
     s
 }
 
-pub fn read_state(mut db: bsqlite.Database) -> DbState needs { std.sys.Fs } fails { mono_kit.CmdError } {
+pub fn read_state(mut db: bsqlite.Database, db_path: str = "") -> DbState needs { std.sys.Fs } fails { mono_kit.CmdError } {
     let state = DbState { seq: 0i64, rev: 0i64, keys: Map.new<str, str>(), tickets: Map.new<str, std.json.Value>() }
     let meta = rows_of(mut db, "SELECT k, v FROM meta")?
     for r in 0u64..meta.len() {
@@ -131,7 +131,10 @@ pub fn read_state(mut db: bsqlite.Database) -> DbState needs { std.sys.Fs } fail
         let raw = req_text(tickets, r, 1u64, "tickets.body for $id")?
         let body = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail seat_err("corrupt ticket JSON for $id") }
         if !body.is_object() { fail seat_err("corrupt ticket JSON for $id: expected object") }
-        if !is_valid_status(j_str(body, "status")) { fail seat_err("corrupt ticket status for $id") }
+        if !is_valid_status(j_str(body, "status")) {
+            let loc = if db_path.is_empty() { "" } else { " in $db_path" }
+            fail seat_err("corrupt ticket status for $id$loc (other tickets are intact)")
+        }
         state.tickets.insert(move id, move body)
     }
     let keys = rows_of(mut db, "SELECT base, id FROM keys")?

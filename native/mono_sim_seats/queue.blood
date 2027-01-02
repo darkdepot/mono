@@ -120,7 +120,7 @@ pub fn transact<R>(
         if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
         db.close()
     }
-    let state = read_state(mut db)?
+    let state = read_state(mut db, database_file(dir))?
     let before = state.clone()
     let at = format_iso_ms(now_ts(ctx))
     sweep_state(mut state, false, at)?

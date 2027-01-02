@@ -588,7 +588,7 @@ test('corrupt/mistyped DB fields, symlinks, and waiting hold single write-probe 
     const stSnap = dumpRows(dSt);
     const res = runSeats(dSt, standArgs('APP-93'), { session: owner });
     assert.equal(res.status, EXIT.error, label);
-    assert.match(res.stderr, /corrupt ticket/, label);
+    assert.match(res.stderr, /corrupt ticket status for t1 in .*seats\.db \(other tickets are intact\)/, label);
     assert.equal(dumpRows(dSt), stSnap, label);
   }
 
