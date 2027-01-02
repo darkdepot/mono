@@ -1282,7 +1282,7 @@ function buildCodexNote(updatedCodexResults, codexFromRecordWithoutBin) {
 }
 
 function rollbackReleaseStorePointer(rb) {
-  if (!rb?.releasesRoot) return;
+  if (!rb?.releasesRoot) return null;
   try {
     if (rb.hadPointer && rb.prevCommit) {
       if (rb.prevCommit.toLowerCase() !== String(rb.publishedCommit ?? '').toLowerCase()) {
@@ -1295,7 +1295,10 @@ function rollbackReleaseStorePointer(rb) {
         expectedSequence: rb.publishedSequence ?? null,
       });
     }
-  } catch { /* best effort on store pointer restore */ }
+    return null;
+  } catch (error) {
+    return `не удалось вернуть current.json: ${error?.message ?? String(error)}`;
+  }
 }
 
 function readInstallJournalState(root, home, {
@@ -1304,24 +1307,36 @@ function readInstallJournalState(root, home, {
   activeProgress = null,
   required = [],
   useProfilePath = false,
+  ignoreCorrupt = false,
+  skipTag = null,
 } = {}) {
   const installDir = path.join(root, 'landing/install');
   const history = fs.existsSync(installDir)
     ? fs.readdirSync(installDir)
       .filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json'))
-      .map(file => installRecord(path.join(installDir, file)))
+      .flatMap(file => {
+        try { return [installRecord(path.join(installDir, file))]; }
+        catch (error) { if (ignoreCorrupt) return []; throw error; }
+      })
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
     : [];
+  const activeHistory = [];
   const recorded = [];
   const retired = [];
   const activeUnfinished = [];
   for (const record of history) {
-    for (const row of record.places ?? []) {
-      if (row?.kind && row.place) recorded.push({ kind: row.kind, place: row.place });
-    }
+    if (skipTag && record.tag === skipTag) continue;
     const prog = record.tag === activeTag && activeProgress
       ? activeProgress
       : optional(path.join(installDir, `${record.tag}.progress.json`), null);
+    if (prog?.notInstalled) {
+      if (Array.isArray(prog.removedPlaces)) retired.push(...prog.removedPlaces);
+      continue;
+    }
+    activeHistory.push(record);
+    for (const row of record.places ?? []) {
+      if (row?.kind && row.place) recorded.push({ kind: row.kind, place: row.place });
+    }
     if (!prog) continue;
     if (Array.isArray(prog.removedPlaces)) retired.push(...prog.removedPlaces);
     if (!prog.outcome || prog.outcome === 'installed') {
@@ -1356,7 +1371,81 @@ function readInstallJournalState(root, home, {
   ].map(dir => path.resolve(dir)).filter(dir => !required.some(req => samePathEntry(req, dir))).concat(exclude))];
   const isRemoved = dir => removed.some(retiredDir => excludedBy(dir, retiredDir));
   const activeRecorded = recorded.filter(row => !isRemoved(row.place));
-  return { history, retired, exclude, removed, isRemoved, activeRecorded };
+  return { history, activeHistory, retired, exclude, removed, isRemoved, activeRecorded };
+}
+
+export function assertOldVersionAgents({ version, root, home, env = process.env, removePlaces = [] }) {
+  if (!version || !isOlderVersion(version, ONE_AGENT_MIN_VERSION)) return;
+  const installed = detectInstalledAgents(env, home);
+  if (installed.claude === installed.codex) return;
+  if (!installed.claude) throw new Error(OLD_VERSION_BOTH_AGENTS_REASON);
+  const { activeRecorded } = readInstallJournalState(root, home, { removePlaces, ignoreCorrupt: true });
+  if (!activeRecorded.some(row => row.kind === 'codex' && fs.existsSync(row.place))) {
+    throw new Error(OLD_VERSION_BOTH_AGENTS_REASON);
+  }
+}
+
+function closeUnchangedStaleOldOperation({
+  root, home, releasesRoot, installedAgents, removePlaces = [], isPidAlive, readClock,
+}) {
+  if (installedAgents.claude === installedAgents.codex) return;
+  const existing = readOperation(root);
+  if (!existing || !existing.open) return;
+  if (!existing.version || !isOlderVersion(existing.version, ONE_AGENT_MIN_VERSION)) return;
+  const bootSample = readMonotonicClock({ readClock });
+  const bootUuid = bootSample.ok ? bootSample.reading.bootUuid : currentBootUuid();
+  if (!isOperationProcessDead(existing, { isPidAlive, currentBootUuid: bootUuid })) return;
+  if (installedAgents.claude) {
+    const { activeRecorded } = readInstallJournalState(root, home, {
+      removePlaces, ignoreCorrupt: true, skipTag: existing.tag,
+    });
+    if (activeRecorded.some(row => row.kind === 'codex' && fs.existsSync(row.place))) return;
+  }
+  if (existing.readyAt || existing.publicationNumber != null) return;
+  const pubRaw = readRegularFile(path.join(root, 'workbench/publication.json'));
+  if (existing.previousPublicationNumber != null && pubRaw !== null) {
+    try {
+      if (JSON.parse(pubRaw)?.number !== existing.previousPublicationNumber) return;
+    } catch { return; }
+  }
+  const pf = existing.tag ? path.join(root, 'landing/install', `${existing.tag}.progress.json`) : null;
+  let prog = null;
+  if (pf && fs.existsSync(pf)) {
+    try { prog = readJson(pf); } catch { return; }
+    if (prog?.outcome) return;
+    if (prog?.workbench?.target) return;
+    if (prog?.workbench?.created?.length) return;
+    if (prog?.workbench?.rollbackPins && Object.keys(prog.workbench.rollbackPins).length) return;
+    if ((prog?.intents ?? []).some(row => row?.pinning || row?.pinnedTags?.length || row?.result || !row?.error)) return;
+    if ((prog?.workbench?.places ?? []).some(p => p?.existed === false && p.place && fs.existsSync(p.place))) return;
+  } else if (existing.startedReplacement) {
+    return;
+  }
+  const readyRaw = readRegularFile(path.join(root, 'workbench/ready.json'));
+  if (existing.preOpReadySha256) {
+    if (readyRaw === null || claudeReadyDigest(readyRaw) !== existing.preOpReadySha256) return;
+  } else if (existing.startedReplacement && readyRaw !== null && prog?.workbench?.previous !== readyRaw) {
+    return;
+  }
+  if (existing.sha) {
+    try {
+      const cur = readCurrentRelease(releasesRoot, { verify: false });
+      if (cur?.commit && cur.commit.toLowerCase() === existing.sha.toLowerCase()) return;
+    } catch { /* ignore unreadable pointer */ }
+  }
+  if (prog && pf) {
+    prog.outcome = 'superseded';
+    prog.notInstalled = true;
+    prog.pauseActive = false;
+    prog.reason ??= OLD_VERSION_BOTH_AGENTS_REASON;
+    atomicJson(pf, prog);
+  }
+  closeOperation(root, existing.id, {
+    outcome: 'not-installed',
+    exitKind: 'stopped',
+    reason: OLD_VERSION_BOTH_AGENTS_REASON,
+    removeActiveFile: true,
+  });
 }
 
 function resolveAgentAvailability({ root, home, installedAgents, activeCodex, removePlaces = [], profiles = [], journal = null }) {
@@ -1369,7 +1458,7 @@ function resolveAgentAvailability({ root, home, installedAgents, activeCodex, re
       codexPlace: activeCodex,
     };
   }
-  const { activeRecorded } = journal ?? readInstallJournalState(root, home, { removePlaces });
+  const { activeRecorded } = journal ?? readInstallJournalState(root, home, { removePlaces, ignoreCorrupt: true });
   const hasClaude = installedAgents.claude;
   if (!hasClaude) {
     const missingClaude = activeRecorded.find(row => row.kind === 'claude');
@@ -1504,8 +1593,17 @@ async function installMultiPlace(input, overrides = {}) {
     root = options.root;
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
+    const releasesRoot = options.releasesRoot
+      ? path.resolve(options.releasesRoot)
+      : defaultReleasesRoot(options.home);
     const activeCodex = path.resolve(options.codexHome || options.env.CODEX_HOME || path.join(options.home, '.codex'));
     const installedAgents = detectInstalledAgents(options.env, options.home);
+    if (!options.operationId && !options.checkAdmission) {
+      closeUnchangedStaleOldOperation({
+        root, home: options.home, releasesRoot, installedAgents,
+        removePlaces: options.removePlaces, isPidAlive: options.isPidAlive, readClock: options.readClock,
+      });
+    }
     let agentPlan = resolveAgentAvailability({
       root, home: options.home, installedAgents, activeCodex,
       removePlaces: options.removePlaces, profiles: options.profiles,
@@ -1525,9 +1623,6 @@ async function installMultiPlace(input, overrides = {}) {
     const wbOptions = { ...options, includeClaude: agentPlan.hasClaude };
     let wb = workbenchLocation(wbOptions);
     if (wb) checkInstallPaths(wb, expected, agentPlan.hasCodex ? [{ kind: 'codex', place: agentPlan.codexPlace }] : []);
-    const releasesRoot = options.releasesRoot
-      ? path.resolve(options.releasesRoot)
-      : defaultReleasesRoot(options.home);
     const control = path.join(root, 'control.json');
     const benchOptions = {
       processes: host.processes,
@@ -1780,12 +1875,13 @@ async function installMultiPlace(input, overrides = {}) {
         prog.workbench.active = priorReadyObj;
         delete prog.workbench.target;
       }
-      rollbackReleaseStorePointer(prog?.releaseStoreRollback ?? activeOp?.releaseStoreRollback);
+      const ptrErr = rollbackReleaseStorePointer(prog?.releaseStoreRollback ?? activeOp?.releaseStoreRollback);
+      const reason = ptrErr ? `${failReason}; ${ptrErr}` : failReason;
       if (prog) {
         prog.phase = priorReadyObj ? 'rollback' : 'install';
         prog.outcome = rollbackOutcome;
         prog.pauseActive = false;
-        prog.reason = failReason;
+        prog.reason = reason;
         prog.places = [];
         delete prog.releaseStoreRollback;
         atomicJson(pf, prog);
@@ -1798,12 +1894,12 @@ async function installMultiPlace(input, overrides = {}) {
           closeOperation(wb.root, activeOp.id, {
             outcome: rollbackOutcome,
             exitKind: 'stopped',
-            reason: failReason,
+            reason,
             removeActiveFile: true,
           });
         } catch { /* ignore */ }
       }
-      return { ok: false, outcome: rollbackOutcome, reason: failReason, places: [] };
+      return { ok: false, outcome: rollbackOutcome, reason, places: [] };
     };
 
     const finalizeRecoveredStoreCodex = (pf, prog, resolvedPlaces, releaseStore) => {
@@ -1811,6 +1907,19 @@ async function installMultiPlace(input, overrides = {}) {
       const codexDir = prog?.workbench ? prog.workbench.codex : (existingCodex?.place ?? agentPlan.codexPlace);
       if (!codexDir || (!codexOutsideWorkbench && !existingCodex)) {
         return { ok: true, places: resolvedPlaces, codexMeta: null };
+      }
+      const otherPlaces = resolvedPlaces.filter(p => p.kind !== 'codex');
+      const hasOtherAgent = otherPlaces.length > 0 || Boolean(prog?.workbench?.active && readyProfiles(prog.workbench.active, options.home).length);
+      const codexRemoved = [...options.removePlaces, ...(prog?.removedPlaces ?? [])]
+        .some(dir => excludedBy(codexDir, path.resolve(dir)));
+      const codexMissingWithoutBin = !agentPlan.codexBinFound && !fs.existsSync(codexDir);
+      if (codexRemoved || codexMissingWithoutBin) {
+        if (!hasOtherAgent) {
+          return rollbackSoleCodexRecovery(pf, prog, codexRemoved
+            ? `место Codex исключено через --remove-place (${codexDir})`
+            : `программа codex не найдена в PATH и папка Codex отсутствует (${codexDir})`);
+        }
+        return { ok: true, places: otherPlaces, codexMeta: null };
       }
       let entryIntact = false;
       try {
@@ -1826,8 +1935,6 @@ async function installMultiPlace(input, overrides = {}) {
             : null,
         };
       }
-      const otherPlaces = resolvedPlaces.filter(p => p.kind !== 'codex');
-      const hasOtherAgent = otherPlaces.length > 0 || Boolean(prog?.workbench?.active && readyProfiles(prog.workbench.active, options.home).length);
       try {
         if (!releaseStore?.releaseDir) {
           throw new Error('не удалось опубликовать релиз Codex в хранилище выпусков');
@@ -2158,7 +2265,7 @@ async function installMultiPlace(input, overrides = {}) {
         required,
         useProfilePath: Boolean(wb),
       });
-      const { history, exclude, removed, isRemoved } = journalState;
+      const { history, activeHistory, exclude, removed, isRemoved } = journalState;
       agentPlan = resolveAgentAvailability({
         root, home: options.home, installedAgents, activeCodex,
         removePlaces: options.removePlaces, profiles: options.profiles, journal: journalState,
@@ -2175,7 +2282,7 @@ async function installMultiPlace(input, overrides = {}) {
         places.push({ kind: 'codex', place: agentPlan.codexPlace });
         if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
       }
-      const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? []), ...(!progress.outcome && progress.workbench?.places ? progress.workbench.places : [])];
+      const remembered = [...activeHistory.flatMap(record => record.places), ...(baseline?.places ?? []), ...(!progress.outcome && progress.workbench?.places ? progress.workbench.places : [])];
       for (const prior of remembered) {
         if (isRemoved(prior.place)) continue;
         if (prior.kind === 'codex' && !agentPlan.codexBinFound && !fs.existsSync(prior.place)) continue;
@@ -2234,7 +2341,7 @@ async function installMultiPlace(input, overrides = {}) {
       for (const place of places) if (!fs.existsSync(place.place) && remembered.some(prior => prior.place === place.place)) {
         const pendingCreate = baseline?.places.some(prior => prior.place === place.place && prior.existed === false) &&
           !progress.places?.some(prior => prior.place === place.place) &&
-          !progress.intents.some(intent => intent.place === place.place && intent.result) && !history.some(record => record.tag !== expected.tag && record.places.some(prior => prior.place === place.place));
+          !progress.intents.some(intent => intent.place === place.place && intent.result) && !activeHistory.some(record => record.tag !== expected.tag && record.places.some(prior => prior.place === place.place));
         if (!pendingCreate) throw new Error(`remembered place disappeared: ${place.place}; requires --remove-place`);
       }
       const localCopies = () => pluginCopies([...profiles.filter(dir => !isRemoved(dir)), ...places.map(place => place.place)], [], options.env);
@@ -2429,7 +2536,7 @@ async function installMultiPlace(input, overrides = {}) {
       let releaseStorePublished = null;
       let releaseStoreRolledBack = false;
       const rollbackReleaseStoreIfPublished = () => {
-        if (releaseStoreRolledBack) return;
+        if (releaseStoreRolledBack) return null;
         const rb = progress.releaseStoreRollback ?? activeOp?.releaseStoreRollback ?? (releaseStorePublished ? {
           releasesRoot,
           hadPointer: Boolean(prevReleasePointer),
@@ -2437,9 +2544,11 @@ async function installMultiPlace(input, overrides = {}) {
           publishedCommit: expected.sha,
           publishedSequence: releaseStorePublished.sequence ?? null,
         } : null);
-        if (!rb) return;
+        if (!rb) return null;
         releaseStoreRolledBack = true;
-        rollbackReleaseStorePointer(rb);
+        const ptrErr = rollbackReleaseStorePointer(rb);
+        if (ptrErr) progress.reason = progress.reason ? `${progress.reason}; ${ptrErr}` : ptrErr;
+        return ptrErr;
       };
       const previousState = place => {
         const versions = [...new Set(place.entries.map(row => row.version))];
@@ -3098,13 +3207,13 @@ async function installMultiPlace(input, overrides = {}) {
             progress.workbench.repairReset = true;
             progress.workbench.created = [];
             persist();
-            rollbackReleaseStoreIfPublished();
+            const ptrErr = rollbackReleaseStoreIfPublished();
             if (activeOp) {
               try {
                 closeOperation(wb.root, activeOp.id, { outcome: 'not-installed', exitKind: 'stopped', reason: error.message, removeActiveFile: true });
               } catch { /* best effort */ }
             }
-            throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');
+            throw new Error(reason + '. Workbench: ' + error.message + (ptrErr ? '; ' + ptrErr : '') + '. Повторите полную установку.');
           }
           rollbackReleaseStoreIfPublished();
           if (activeOp && !decidedFinalMeta) {

@@ -416,11 +416,15 @@ export function createOperation(root, {
             return raw === null ? null : JSON.parse(raw);
           } catch { return null; }
         })();
+        const codexEntryPresent = dir => {
+          try { return Boolean(stat(path.join(dir, 'skills/mono-entry/entry.json'))?.isFile()); }
+          catch { return false; }
+        };
         const codexIncomplete = Boolean(
           tagProg && existing.outcome === 'installed' && (
             (existing.codexOutsideWorkbench && !tagProg.places?.some(p => p.kind === 'codex' && p.verified)) ||
             (tagProg.places?.length === 1 && tagProg.places[0]?.kind === 'codex' &&
-              !stat(path.join(tagProg.places[0].place, 'skills/mono-entry/entry.json'))?.isFile())
+              !codexEntryPresent(tagProg.places[0].place))
           ),
         );
         if (tagProg && (!tagProg.outcome || codexIncomplete)) {
