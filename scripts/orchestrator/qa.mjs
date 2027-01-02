@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 import { atomicJson, canonical, digest, readJson, isMain, withLockSync, commandFlags, allowedFlags } from '../runtime.mjs';
 import path from 'node:path';
-import { parseRisk, stricterRisk, recordedRisk, closePolish } from '../qa-gate.mjs';
-import { readGateConfig } from '../settings.mjs';
-import { acceptScreenRemark, acceptedScreenRemarks, addRemarks, polishRemarks, screenRoundStatus } from '../qa-remarks.mjs';
+import { parseRisk, stricterRisk, recordedRisk } from '../qa-gate.mjs';
+import { acceptScreenRemark, acceptedScreenRemarks, addRemarks, screenRoundStatus } from '../qa-remarks.mjs';
 import { checkWorkbenchState } from '../workbench.mjs';
 import { hostKind, wbName, processBudget } from '../workbench-host.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { requireWorkingGit, withWorkingGitPath } from '../os-tools.mjs';
+import { requireWorkingGit } from '../os-tools.mjs';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition, compareScreens, readScreenDesign, screenCaptureDigest, screenRemarkIssues, selectedScreenFiles } from '../qa-screen.mjs';
 import { extractIssueKeys } from '../speed-report.mjs';
@@ -355,8 +354,6 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | screen-check --root <root> --issue <KEY> [--design <file>] --head <SHA> (--outcome passed|mismatches [--replace --reason <text>] | --findings <file>) --report <link>' +
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | live-run --root <root> --issue <KEY> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
-      ' | polish-remarks --root <root> --sources <file: [{issue, head}]> [--noise-only true]' +
-      ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA> --repo <owner/name> [--qa <json|file>] [--remarks <json|file>]' +
       ' | sleep-check --from <ISO> [--to <ISO>]';
 
     if (command === 'copy') {
@@ -430,26 +427,6 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       const saved = acceptScreenRemark(path.resolve(args.root), args.issue, args);
       if (saved.warning) console.error(saved.warning);
       console.log(JSON.stringify(saved));
-    } else if (command === 'polish-remarks') {
-      allowedFlags(args, ['root', 'sources', 'noise-only', 'session']);
-      for (const key of ['root', 'sources']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      if (![undefined, 'true'].includes(args['noise-only'])) throw new Error(usage);
-      console.log(JSON.stringify({ remarks: polishRemarks(path.resolve(args.root), readJson(args.sources), { noiseOnly: args['noise-only'] === 'true' }) }));
-    } else if (command === 'close-polish') {
-      allowedFlags(args, ['root', 'config', 'issue', 'head', 'repo', 'qa', 'remarks', 'session']);
-      for (const key of ['root', 'config', 'issue', 'head', 'repo']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      const qa = parseJsonObjectFlag(args.qa, '--qa');
-      let remarks;
-      if (args.remarks !== undefined) {
-        const text = String(args.remarks).trim();
-        const raw = text.startsWith('[') ? text : fs.readFileSync(path.resolve(args.remarks), 'utf8');
-        remarks = JSON.parse(raw);
-      }
-      const mainTip = () => JSON.parse(execFileSync('gh', ['api', `repos/${args.repo}/commits/main`], { encoding: 'utf8', env: withWorkingGitPath(process.env), timeout: 60_000,
-        stdio: ['ignore', 'pipe', 'pipe'] })).sha;
-      const closed = closePolish({ root: path.resolve(args.root), config: readGateConfig(args.config), issue: args.issue, head: args.head, qa, remarks, mainTip });
-      console.log(JSON.stringify(closed));
-      if (closed.state !== 'closed') process.exitCode = closed.state === 'waiting' ? 2 : 1;
     } else if (command === 'sleep-check') {
       allowedFlags(args, ['from', 'to']);
       if (!args.from) throw new Error(`${usage}\nmissing --from`);

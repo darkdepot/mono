@@ -943,7 +943,7 @@ priv struct CompiledMonoFixture {
 priv fn compute_mono_cli_source_key(repo: str, plat: str, blood_bin: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
     let b = std.text.Builder.new()
     b.push_str("$plat\n$blood_bin\n")
-    for pkg in ["mono_cli", "mono_kit", "mono_posix", "mono_settings"] {
+    for pkg in ["mono_cli", "mono_kit", "mono_posix", "mono_qa", "mono_settings"] {
         let dir = std.path.join_in(.Posix, std.path.join_in(.Posix, repo, "native"), pkg)
         let entries = std.sys.Fs.list(dir) catch { e => fail mono_kit.io_err(e) }
         let names: Vec<str> = []
@@ -1205,6 +1205,10 @@ test "ssh cancel owner isolation: B cancel leaves A ssh untouched and fallback c
             return
         }
         let ssh_groups_path = "$home_sig/.mono/releases/$INSTALL_SSH_GROUPS_FILE"
+        let sg_deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while !mono_kit.exists_follow(ssh_groups_path) && std.sys.Clock.now() < sg_deadline {
+            pause_briefly_ms(25i64)
+        }
         assert mono_kit.exists_follow(ssh_groups_path)
 
         let b_ready = "$root/b-child.ready"
