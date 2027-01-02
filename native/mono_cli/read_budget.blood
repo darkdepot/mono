@@ -8,6 +8,20 @@ pub struct ReadBudgetResult { pub files: Vec<ReadBudgetEntry>, pub bytes: u64, p
 
 priv struct RootScope { root: str, prefix: str }
 
+@derive(cli.Command)
+priv struct ReadBudgetArgs {
+    @cli.Command(long: "root", last_wins: true, value_name: "pack-root", help: "Pack root directory")
+    root: Option<str>,
+    @cli.Command(long: "skill", last_wins: true, value_name: "name", help: "Skill name")
+    skill: Option<str>,
+    @cli.Command(long: "mandatory", help: "Include mandatory reads only")
+    mandatory: bool,
+    @cli.Command(long: "json", help: "Output JSON")
+    json: bool,
+    @cli.Command(long: "advisory", help: "Advisory compatibility flag")
+    advisory: bool,
+}
+
 pub struct BudgetMatchers {
     fence: regex.Matcher,
     label: regex.Matcher,
@@ -21,19 +35,18 @@ pub struct BudgetMatchers {
     para_split: regex.PcreMatcher,
 }
 
-pub fn compile_budget_matchers() -> BudgetMatchers fails { regex.Refused } {
-    let o = regex.CompileOptions {}
+pub fn compile_budget_matchers() -> BudgetMatchers fails { mono_kit.CmdError } {
     BudgetMatchers {
-        fence: regex.Matcher.compile("^\\s*(`{3,}|~{3,})", o)?,
-        label: regex.Matcher.compile("^(?:#{1,6}\\s+)?(Read (?:first|now|when)\\b|Прочитай сразу|Прочитай, когда)", o)?,
-        list_item: regex.Matcher.compile("^\\s*(?:[-*+] |[0-9]+[.)] )", o)?,
-        leading_ws: regex.Matcher.compile("^\\s+", o)?,
-        verb_prefix: regex.Matcher.compile("(?i)(?:read|load|consult|follow|use|apply)\\s+[`(]?$", o)?,
-        verb: regex.Matcher.compile("(?i)\\b(?:read|re-read|load|consult|follow|use|apply|render|recover|resolve)\\b", o)?,
-        role: regex.Matcher.compile("\\[role:[^\\]]+\\]\\(([^)]+\\.md)(?:#[^)]+)?\\)", o)?,
-        mono_skill: regex.Matcher.compile("^mono-[^/]+/SKILL\\.md$", o)?,
-        named_path: regex.compile_pcre("(?<![A-Za-z0-9_<:/.-])((?:<(?:корень|pack-root)>/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\\.md)(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])")?,
-        para_split: regex.compile_pcre("(?<=[.!?])\\s+|\\n\\s*\\n|\\n(?=\\s*(?:[-*+] |[0-9]+[.)] |\\|))")?,
+        fence: mono_kit.compile_re("^\\s*(`{3,}|~{3,})")?,
+        label: mono_kit.compile_re("^(?:#{1,6}\\s+)?(Read (?:first|now|when)\\b|Прочитай сразу|Прочитай, когда)")?,
+        list_item: mono_kit.compile_re("^\\s*(?:[-*+] |[0-9]+[.)] )")?,
+        leading_ws: mono_kit.compile_re("^\\s+")?,
+        verb_prefix: mono_kit.compile_re("(?i)(?:read|load|consult|follow|use|apply)\\s+[`(]?$")?,
+        verb: mono_kit.compile_re("(?i)\\b(?:read|re-read|load|consult|follow|use|apply|render|recover|resolve)\\b")?,
+        role: mono_kit.compile_re("\\[role:[^\\]]+\\]\\(([^)]+\\.md)(?:#[^)]+)?\\)")?,
+        mono_skill: mono_kit.compile_re("^mono-[^/]+/SKILL\\.md$")?,
+        named_path: mono_kit.compile_pcre("(?<![A-Za-z0-9_<:/.-])((?:<(?:корень|pack-root)>/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\\.md)(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])")?,
+        para_split: mono_kit.compile_pcre("(?<=[.!?])\\s+|\\n\\s*\\n|\\n(?=\\s*(?:[-*+] |[0-9]+[.)] |\\|))")?,
     }
 }
 
@@ -59,35 +72,14 @@ priv fn without_fences(text: str, fence_re: regex.Matcher) -> str {
     std.text.join(out, "\n")
 }
 
-priv fn named_paths(text: str, is_list: bool, m: BudgetMatchers) -> Vec<str> fails { regex.MatchLimitExceeded } {
-    let hay: [u8] = text
-    let sc = m.named_path.scratch()
+priv fn named_paths(text: str, is_list: bool, m: BudgetMatchers) -> Vec<str> fails { mono_kit.CmdError } {
     let out: Vec<str> = []
-    let at: u64 = 0u64
-    while at <= hay.len() {
-        let .Some(span) = m.named_path.try_find_at_scratch(hay, at, mut sc)? else { break }
+    for span in mono_kit.pcre_find_all(m.named_path, text)? {
         let item = text[span.lo..span.hi].clone()
         if is_list || item.contains("/") || item == "AGENTS.md" || regex.is_match(m.verb_prefix, text[0u64..span.lo]) {
             out.push(move item)
         }
-        at = if span.hi > span.lo { span.hi } else { span.hi + 1u64 }
     }
-    out
-}
-
-priv fn split_paragraphs(joined: str, para_re: regex.PcreMatcher) -> Vec<str> fails { regex.MatchLimitExceeded } {
-    let hay: [u8] = joined
-    let sc = para_re.scratch()
-    let out: Vec<str> = []
-    let start: u64 = 0u64
-    let at: u64 = 0u64
-    while at <= hay.len() {
-        let .Some(span) = para_re.try_find_at_scratch(hay, at, mut sc)? else { break }
-        out.push(joined[start..span.lo].clone())
-        start = span.hi
-        at = if span.hi > span.lo { span.hi } else { span.hi + 1u64 }
-    }
-    out.push(joined[start..joined.len()].clone())
     out
 }
 
@@ -111,7 +103,7 @@ priv fn add_unique(mut seen: Set<str>, mut out: Vec<str>, move item: str) {
     if seen.insert(item.clone()) { out.push(move item) }
 }
 
-pub fn reading_paths_with(text: str, include_conditional: bool, m: BudgetMatchers) -> Vec<str> fails { regex.MatchLimitExceeded } {
+pub fn reading_paths_with(text: str, include_conditional: bool, m: BudgetMatchers) -> Vec<str> fails { mono_kit.CmdError } {
     let source = without_fences(text, m.fence)
     let seen = Set.new<str>()
     let out: Vec<str> = []
@@ -135,7 +127,7 @@ pub fn reading_paths_with(text: str, include_conditional: bool, m: BudgetMatcher
         tier = 0u8; started = false
         paragraphs.push(line.clone())
     }
-    for paragraph in split_paragraphs(std.text.join(paragraphs, "\n"), m.para_split)? {
+    for paragraph in mono_kit.pcre_split(m.para_split, std.text.join(paragraphs, "\n"))? {
         if regex.is_match(m.verb, strip_backtick_spans(paragraph)) {
             for f in move named_paths(paragraph, false, m)? { add_unique(mut seen, mut out, move f) }
         }
@@ -158,7 +150,7 @@ priv fn is_root_relative_ref(r: str) -> bool {
     false
 }
 
-priv fn normalize_reference(scope: RootScope, raw_ref: str, from: str, mono_re: regex.Matcher, mut warnings: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn normalize_reference(scope: RootScope, raw_ref: str, from: str, mono_re: regex.Matcher, mut warnings: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
     if raw_ref == "ledger.md" { return .None }
     let reference = if regex.is_match(mono_re, raw_ref) { "skills/$raw_ref" } else { raw_ref.clone() }
     if reference.starts_with(KORE_PREFIX) || reference.starts_with(PACK_ROOT_PREFIX) || (skill_prefix_of(from).is_some() && (reference.starts_with("references/") || reference.starts_with("templates/"))) {
@@ -171,8 +163,8 @@ priv fn normalize_reference(scope: RootScope, raw_ref: str, from: str, mono_re: 
     let candidate = if is_root_relative_ref(reference) { std.path.normalize(reference) } else { std.path.normalize(std.path.join(dir, reference)) }
     if candidate.starts_with("../") { warnings.push("$from: reading input escapes corpus: $reference"); return .None }
     let absolute = std.path.join(scope.root, candidate)
-    if !fs_exists_follow(absolute) { warnings.push("$from: missing reading input $reference ($candidate)"); return .None }
-    let actual = std.sys.Fs.resolve(absolute)?
+    if !mono_kit.exists_follow(absolute) { warnings.push("$from: missing reading input $reference ($candidate)"); return .None }
+    let actual = mono_kit.realpath_existing(absolute)?
     if actual != scope.root && !actual.starts_with(scope.prefix) { warnings.push("$from: reading input escapes root: $reference"); return .None }
     .Some(posix_relative_strict(scope.root, actual))
 }
@@ -208,10 +200,10 @@ pub fn locale_cmp_paths(a: str, b: str) -> std.Ordering {
     std.Ordering.Equal
 }
 
-pub fn measure_read_budget(root_in: str, skills: Vec<str>, include_conditional: bool) -> ReadBudgetResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, regex.Refused, regex.MatchLimitExceeded } {
-    let root = std.sys.Fs.resolve(resolve_abs_input(root_in)?)?
-    let .Some(st) = fs_stat_follow(root) else { fail std.sys.io_of(std.os.ENOENT, "pack folder missing: $root; start a new attempt") }
-    if st.kind != std.sys.FileKind.Dir { fail std.sys.io_of(std.os.ENOTDIR, "pack folder missing: $root; start a new attempt") }
+pub fn measure_read_budget(root_in: str, skills: Vec<str>, include_conditional: bool) -> ReadBudgetResult needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let abs_root = mono_kit.resolve_abs(root_in)?
+    let root = std.sys.Fs.resolve(abs_root) catch { e => fail mono_kit.io_err(e) }
+    if !mono_kit.is_dir_follow(root) { fail mono_kit.err("pack folder missing: $root; start a new attempt") }
     let scope = RootScope { root: root.clone(), prefix: if root.ends_with("/") { root.clone() } else { "$root/" } }
     let matchers = compile_budget_matchers()?
     let warnings: Vec<str> = []
@@ -227,9 +219,9 @@ pub fn measure_read_budget(root_in: str, skills: Vec<str>, include_conditional: 
             if !entry_list[idx].read_by.contains(from) { entry_list[idx].read_by.push(move from) }
             continue
         }
-        let raw_bytes = std.sys.Fs.read(std.path.join(scope.root, name))?
+        let raw_bytes = mono_kit.read_bytes(std.path.join(scope.root, name))?
         let byte_len = raw_bytes.len()
-        let text = std.text.from_utf8(raw_bytes)?
+        let text = std.text.from_utf8(raw_bytes) catch { std.Malformed { .. } => fail mono_kit.err("invalid UTF-8") }
         entry_index.insert(name.clone(), entry_list.len())
         entry_list.push(ReadBudgetEntry { path: name.clone(), bytes: byte_len, read_by: [from] })
         for r in reading_paths_with(text, include_conditional, matchers)? {
@@ -244,7 +236,7 @@ pub fn measure_read_budget(root_in: str, skills: Vec<str>, include_conditional: 
     ReadBudgetResult { files: move entry_list, bytes: total_bytes, warnings: move warnings }
 }
 
-pub fn format_read_budget_json(result: ReadBudgetResult) -> str fails { std.json.Bad } {
+priv fn format_read_budget_json_raw(result: ReadBudgetResult) -> str fails { std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object(); w.key("files"); w.begin_array()
     for entry in result.files {
@@ -261,63 +253,50 @@ pub fn format_read_budget_json(result: ReadBudgetResult) -> str fails { std.json
     std.json.format_pretty(w.finish())?
 }
 
-priv fn measure_or_err(root: str, skills: Vec<str>, include_conditional: bool) -> Option<ReadBudgetResult> needs { std.sys.Fs, std.sys.Stdio } {
-    let r = measure_read_budget(root, skills, include_conditional) catch {
-        std.sys.IoError { kind, path, .. } => {
-            let msg = if path.starts_with("pack folder missing:") { path } else { "${kind.message()}: $path" }
-            std.sys.Stdio.eprintln("Read budget: $msg"); return .None
-        },
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("Read budget: invalid UTF-8"); return .None },
-        regex.Refused { .. } => { std.sys.Stdio.eprintln("Read budget: regex compile error"); return .None },
-        regex.MatchLimitExceeded { .. } => { std.sys.Stdio.eprintln("Read budget: regex match limit exceeded"); return .None },
-    }
-    .Some(r)
+pub fn format_read_budget_json(result: ReadBudgetResult) -> str fails { mono_kit.CmdError } {
+    format_read_budget_json_raw(result) catch { std.json.Bad { .. } => fail mono_kit.err("JSON formatting error") }
 }
 
-pub fn run_read_budget(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let skill_re = regex.Matcher.compile("^[a-z][a-z-]*$", regex.CompileOptions {}) catch {
-        regex.Refused { .. } => { std.sys.Stdio.eprintln("Read budget: regex compile error"); return 1u8 },
+priv fn run_read_budget_inner(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    let .Some(opts) = mono_kit.parse_args_compat<ReadBudgetArgs>(
+        args,
+        "Read budget",
+        "Usage: mono read-budget [--root <pack-root>] [--skill <name>] [--mandatory] [--json] [--advisory]\n",
+    )? else { return }
+    let _ = opts.advisory
+    if opts.root == .Some("") { fail mono_kit.err("Unknown or incomplete argument: --root") }
+    let skill_re = mono_kit.compile_re("^[a-z][a-z-]*$")?
+    let is_default_skills = opts.skill.is_none()
+    let skills: Vec<str> = match opts.skill {
+        .Some(sk) => {
+            if !regex.is_match(skill_re, sk) { fail mono_kit.err("Unknown or incomplete argument: --skill") }
+            [sk.clone()]
+        },
+        .None => ["delivery"],
     }
-    let explicit_root: Option<str> = .None
-    let json = false; let is_default_skills = true; let include_conditional = true
-    let skills: Vec<str> = ["delivery"]
-    let i: u64 = 0u64
-    while i < args.len() {
-        let arg = args[i]
-        if arg == "--root" && i + 1u64 < args.len() && !args[i + 1u64].is_empty() { explicit_root = .Some(args[i + 1u64].clone()); i = i + 2u64 }
-        else if arg == "--json" { json = true; i = i + 1u64 }
-        else if arg == "--advisory" { i = i + 1u64 }
-        else if arg == "--skill" && i + 1u64 < args.len() && regex.is_match(skill_re, args[i + 1u64]) {
-            skills = [args[i + 1u64].clone()]; is_default_skills = false; i = i + 2u64
-        } else if arg == "--mandatory" { include_conditional = false; i = i + 1u64 }
-        else if arg == "--help" || arg == "-h" {
-            return write_out_text("Usage: mono read-budget [--root <pack-root>] [--skill <name>] [--mandatory] [--json] [--advisory]\n")
-        } else { std.sys.Stdio.eprintln("Read budget: Unknown or incomplete argument: $arg"); return 1u8 }
+    let .Some(root) = mono_kit.find_repo_root(opts.root) else {
+        fail mono_kit.usage_err("repository root not found from current directory (expected VERSION and skills/); pass --root <dir>")
     }
-    let .Some(root) = find_repo_root(explicit_root) else {
-        std.sys.Stdio.eprintln("Read budget: repository root not found from current directory (expected VERSION and skills/); pass --root <dir>")
-        return 2u8
-    }
-    let .Some(result) = measure_or_err(root, skills, include_conditional) else { return 1u8 }
-    if json {
-        let formatted = format_read_budget_json(result) catch {
-            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Read budget: JSON formatting error"); return 1u8 },
-        }
-        if write_out_text("$formatted\n") != 0u8 { return 1u8 }
+    let result = measure_read_budget(root, skills, !opts.mandatory)?
+    if opts.json {
+        mono_kit.write_out("${format_read_budget_json(result)?}\n")?
     } else {
-        let table = std.bytes.Bytes.new()
-        for entry in result.files { table.push_str("${entry.bytes}\t${format_quarter(entry.bytes)}\t${entry.path}\n") }
-        let table_text = table.to_str() catch { std.Malformed { .. } => { std.sys.Stdio.eprintln("Read budget: output encoding error"); return 1u8 } }
-        if !table_text.is_empty() && write_out_text(table_text) != 0u8 { return 1u8 }
+        let out = std.text.Builder.new()
+        for entry in result.files { out.push_str("${entry.bytes}\t${format_quarter(entry.bytes)}\t${entry.path}\n") }
+        let table = out.finish()
+        if !table.is_empty() { mono_kit.write_out(table)? }
         for warn in result.warnings { std.sys.Stdio.eprintln("warning: $warn") }
-        if write_out_text("Read budget: ${result.bytes} bytes / ~${format_quarter(result.bytes)} tokens; ${result.files.len()} files\n") != 0u8 { return 1u8 }
+        mono_kit.write_out("Read budget: ${result.bytes} bytes / ~${format_quarter(result.bytes)} tokens; ${result.files.len()} files\n")?
     }
     if is_default_skills {
-        let .Some(deploy) = measure_or_err(root, ["deploy"], true) else { return 1u8 }
-        if !json {
+        let deploy = measure_read_budget(root, ["deploy"], true)?
+        if !opts.json {
             for warn in deploy.warnings { std.sys.Stdio.eprintln("warning: $warn") }
-            if write_out_text("Deploy: ${deploy.bytes} bytes / ~${format_quarter(deploy.bytes)} tokens; ${deploy.files.len()} files\n") != 0u8 { return 1u8 }
+            mono_kit.write_out("Deploy: ${deploy.bytes} bytes / ~${format_quarter(deploy.bytes)} tokens; ${deploy.files.len()} files\n")?
         }
     }
-    0u8
+}
+
+pub fn run_read_budget(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    run_read_budget_inner(args) catch { e => fail mono_kit.with_prefix("Read budget", e) }
 }

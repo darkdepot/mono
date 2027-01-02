@@ -1,0 +1,43 @@
+namespace mono_kit
+
+@derive(std.Eq, std.Show)
+pub struct CmdError {
+    pub code: u8,
+    pub message: str,
+}
+
+pub fn err(message: str) -> CmdError {
+    CmdError { code: 1u8, message: message.clone() }
+}
+
+pub fn usage_err(message: str) -> CmdError {
+    CmdError { code: 2u8, message: message.clone() }
+}
+
+pub fn err_code(code: u8, message: str) -> CmdError {
+    CmdError { code, message: message.clone() }
+}
+
+pub fn io_err(e: std.sys.IoError) -> CmdError {
+    let msg = if e.path.is_empty() {
+        e.kind.message()
+    } else {
+        "${e.kind.message()}: ${e.path}"
+    }
+    CmdError { code: 1u8, message: move msg }
+}
+
+pub fn with_prefix(prefix: str, e: CmdError) -> CmdError {
+    if e.message.is_empty() || e.message.starts_with("$prefix: ") {
+        return e.clone()
+    }
+    CmdError { code: e.code, message: "$prefix: ${e.message}" }
+}
+
+pub fn report_error(e: CmdError) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if !e.message.is_empty() {
+        let safe = redact_error(e.message)
+        std.sys.Stdio.eprintln(safe)
+    }
+    e.code
+}

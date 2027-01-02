@@ -325,14 +325,14 @@ priv fn write_file_trunc(path: str, text: str) needs { std.sys.Fs } fails { std.
 priv fn path_exists_follow(full: str) -> bool needs { std.sys.Fs } {
     let must_dir = full.ends_with("/")
     let probe = if must_dir && full.len() > 1 { full[0..(full.len() - 1)].clone() } else { full.clone() }
-    match stat_follow_kind(probe) {
-        .Some(k) => !must_dir || k == .Dir,
+    match mono_kit.stat_follow(probe) {
+        .Some(st) => !must_dir || st.kind == .Dir,
         .None => false,
     }
 }
 
 priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
-    stat_follow_kind(path) == .Some(.File)
+    mono_kit.is_file_follow(path)
 }
 
 priv fn source_text_with(p: Patterns, root: str, source: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -366,8 +366,7 @@ priv fn source_text_with(p: Patterns, root: str, source: str) -> Option<str> nee
 }
 
 priv fn sha256_str(text: str) -> str {
-    let bytes: [u8] = text
-    std.enc.hex_str(std.crypto.sha256(bytes))
+    mono_kit.sha256_str(text)
 }
 
 priv fn landing(page: str, target: str) -> Option<str> {
@@ -813,10 +812,8 @@ pub fn stamp(root: str, only: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails {
 }
 
 priv fn write_out_line(line: str) needs { std.sys.Stdio } {
-    let text = "$line\n"
-    let bytes: [u8] = text
-    std.sys.Stdio.write_out(bytes) catch {
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("mono: stdout write failed: ${kind.message()}"),
+    mono_kit.write_out_line(line) catch {
+        mono_kit.CmdError { message, .. } => std.sys.Stdio.eprintln(message),
     }
 }
 

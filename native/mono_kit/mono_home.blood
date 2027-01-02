@@ -1,0 +1,158 @@
+namespace mono_kit
+
+priv const MONO_HOME_DIR: str = ".mono"
+priv const MONO_HOME_OLD_DIR: str = ".mono-agent-workflow"
+priv const MONO_PRODUCT_NAME: str = "mono"
+priv const MONO_PRODUCT_OLD_NAME: str = "mono-agent-workflow"
+
+pub fn is_mono_home_name(name: str) -> bool {
+    name == MONO_HOME_DIR || name == MONO_HOME_OLD_DIR
+}
+
+priv fn links_to(file: str, target: str) -> bool needs { std.sys.Fs } {
+    let link_raw = std.sys.Fs.read_link(file) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let parent = std.path.parent_in(.Posix, file) catch { NotFound {} => "." }
+    resolve_lexical(if parent.is_empty() { "." } else { parent }, link_raw) == std.path.normalize_in(.Posix, target)
+}
+
+priv fn target_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(info) = lstat_opt(dir) else { return .None }
+    if info.kind == std.sys.FileKind.Dir {
+        return .Some(dir.clone())
+    }
+    if info.kind != std.sys.FileKind.Symlink {
+        return .None
+    }
+    let .Some(st) = stat_follow(dir) else { return .None }
+    if st.kind != std.sys.FileKind.Dir {
+        return .None
+    }
+    (try std.sys.Fs.resolve(dir)).ok()
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } fails { CmdError } {
+    let .Some(raw) = std.sys.Env.var("HOME") else {
+        fail err("HOME environment variable is not set")
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail err("HOME environment variable is empty")
+    }
+    trimmed
+}
+
+pub fn mono_home(home: str) -> str needs { std.sys.Fs } fails { CmdError } {
+    let old = std.path.join_in(.Posix, home, MONO_HOME_OLD_DIR)
+    let next = std.path.join_in(.Posix, home, MONO_HOME_DIR)
+    let next_dir: Option<str> = if !links_to(next, old) { target_dir(next) } else { .None }
+    if next_dir is .Some(nd) {
+        if lstat_opt(std.path.join_in(.Posix, nd, "orchestrator")) is .Some(st) {
+            if st.kind == std.sys.FileKind.Dir {
+                return nd
+            }
+        }
+    }
+    let old_info = lstat_opt(old)
+    let chosen = if old_info.is_none() || links_to(old, next) { next.clone() } else { old.clone() }
+    if lstat_opt(chosen) is .Some(info) {
+        if info.kind == std.sys.FileKind.Symlink {
+            let .Some(st) = stat_follow(chosen) else {
+                fail err("Диск с папкой Mono недоступен: папка по ссылке $chosen не найдена")
+            }
+            let real = std.sys.Fs.resolve(chosen) catch {
+                std.sys.IoError { .. } => fail err("Диск с папкой Mono недоступен: папка по ссылке $chosen не найдена"),
+            }
+            if st.kind == std.sys.FileKind.Dir {
+                return real
+            }
+        }
+    }
+    chosen
+}
+
+priv fn mono_home_default() -> str needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    mono_home(home_dir()?)?
+}
+
+priv fn is_product_parent(name: str) -> bool {
+    name == "orchestrator" || name == "evidence" || name == "design"
+}
+
+priv fn join_prefix_parts(parts: Vec<str>, end_excl: u64, leaf: str) -> str {
+    let out: Vec<str> = []
+    for i in 0u64..end_excl {
+        out.push(parts[i].clone())
+    }
+    out.push(leaf.clone())
+    std.text.join(out, "/")
+}
+
+priv fn current_name(file: str) -> str needs { std.sys.Fs } {
+    if !file.contains("mono") {
+        return file.clone()
+    }
+    let parts = file.split("/")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let part = parts[i]
+        if is_mono_home_name(part) {
+            let other = if part == MONO_HOME_DIR { MONO_HOME_OLD_DIR } else { MONO_HOME_DIR }
+            if links_to(join_prefix_parts(parts, i, part), join_prefix_parts(parts, i, other)) {
+                parts[i] = other.clone()
+            }
+            let entry = join_prefix_parts(parts, i, parts[i])
+            if i > 0u64 {
+                if lstat_opt(entry) is .Some(st) {
+                    if st.kind == std.sys.FileKind.Symlink {
+                        let parent_parts: Vec<str> = []
+                        for k in 0u64..i { parent_parts.push(parts[k].clone()) }
+                        let parent_raw = std.text.join(parent_parts, "/")
+                        let parent = if parent_raw.is_empty() { "/" } else { parent_raw }
+                        if target_dir(entry) is .Some(real) {
+                            let mh = try mono_home(parent)
+                            if mh == .Ok(real.clone()) {
+                                let repl = real.split("/")
+                                let next_parts: Vec<str> = []
+                                for r in repl { next_parts.push(r.clone()) }
+                                for k in (i + 1u64)..parts.len() { next_parts.push(parts[k].clone()) }
+                                i = repl.len()
+                                parts = move next_parts
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1u64
+            continue
+        }
+        if i > 0u64 && (part == MONO_PRODUCT_NAME || part == MONO_PRODUCT_OLD_NAME) && is_product_parent(parts[i - 1u64]) {
+            let other = if part == MONO_PRODUCT_NAME { MONO_PRODUCT_OLD_NAME } else { MONO_PRODUCT_NAME }
+            if links_to(join_prefix_parts(parts, i, part), join_prefix_parts(parts, i, other)) {
+                parts[i] = other.clone()
+            }
+        }
+        i = i + 1u64
+    }
+    std.text.join(parts, "/")
+}
+
+pub fn find_mono_state_root(target_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if target_path.is_empty() { return .None }
+    let active: Option<str> = (try mono_home_default()).ok()
+    let resolved = resolve_abs(current_name(target_path)) catch { CmdError { .. } => return .None }
+    let cur = move resolved
+    loop {
+        if (try std.path.file_name_in(.Posix, cur)) is .Ok(base) {
+            if is_mono_home_name(base) { return .Some(move cur) }
+        }
+        if active is .Some(act) {
+            if cur == act { return .Some(move cur) }
+        }
+        let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => return .None }
+        if parent.is_empty() || parent == cur { return .None }
+        cur = move parent
+    }
+}

@@ -1,0 +1,97 @@
+namespace mono_kit
+
+@derive(cli.Command, std.Eq)
+priv struct SampleOpts {
+    @cli.Command(long: "root", last_wins: true, value_name: "dir", help: "Root dir")
+    root: Option<str>,
+    @cli.Command(long: "json", help: "JSON output")
+    json: bool,
+}
+
+priv fn sample_ok_cmd(args: Vec<str>) needs { std.sys.Stdio } fails { CmdError } {
+    let .Some(opts) = parse_args<SampleOpts>(args)? else { return }
+    let r = opts.root ?? "default"
+    write_out_line("ok:$r:${opts.json}")?
+}
+
+priv fn sample_fail_cmd(_args: Vec<str>) fails { CmdError } {
+    let tok = std.text.join(["sk", "-ant-", "secret1234567890abcd"], "")
+    fail err("leak $tok here")
+}
+
+test "Dispatcher runs commands, formats root help, and redacts reported errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let d = Dispatcher.new(["alpha", "--root", "/p", "--json"])
+        d.cmd("alpha", "Run alpha", sample_ok_cmd)?
+        d.cmd("beta", "Run beta", sample_fail_cmd)?
+        assert d.finish("1.2.3")? == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "ok:/p:true\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let dh = Dispatcher.new(["--help"])
+        dh.cmd("alpha", "Run alpha", sample_ok_cmd)?
+        dh.cmd("beta", "Run beta", sample_fail_cmd)?
+        assert dh.finish("1.2.3")? == 0u8
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("Usage: mono <command> [args...]")
+        assert help.contains("  alpha            Run alpha\n")
+        assert help.contains("  beta             Run beta\n")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let df = Dispatcher.new(["beta"])
+        let code = try {
+            df.cmd("alpha", "Run alpha", sample_ok_cmd)?
+            df.cmd("beta", "Run beta", sample_fail_cmd)?
+            df.finish("1.2.3")?
+        } catch {
+            e => report_error(e),
+        }
+        assert code == 1u8
+        let err_out = std.sys.Stdio.Capture.stderr_text()?
+        assert err_out == "leak [REDACTED] here\n"
+        assert !err_out.contains("secret1234567890abcd")
+
+        let dmiss = Dispatcher.new([])
+        let rmiss = try dmiss.finish("1.2.3")
+        assert rmiss is .Err(CmdError { code: 2u8, .. })
+    }
+}
+
+test "parse_args and parse_args_compat handle help and errors" {
+    provide { std.sys.Stdio.Capture } {
+        let h = parse_args<SampleOpts>(["--help"], .Some("Custom usage\n"))?
+        assert h.is_none()
+        assert std.sys.Stdio.Capture.stdout_text()? == "Custom usage\n"
+
+        let bad_std = try parse_args<SampleOpts>(["--nope"])
+        assert bad_std is .Err(CmdError { code: 2u8, .. })
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let hc = parse_args_compat<SampleOpts>(["-h"], "Tool", "Usage: tool\n")?
+        assert hc.is_none()
+        assert std.sys.Stdio.Capture.stdout_text()? == "Usage: tool\n"
+
+        let bad_c = try parse_args_compat<SampleOpts>(["--root"], "Tool", "Usage: tool\n")
+        assert bad_c == .Err(CmdError { code: 1u8, message: "Tool: Unknown or incomplete argument: --root" })
+    }
+}
+
+test "text regex helpers handle PCRE iteration, Cyrillic UTF-8, and replacements" {
+    let pcre = compile_pcre("(?<![A-Za-z0-9_])([a-z]+\\.md)")?
+    let sample = "Привет a.md и b.md и снова a.md!"
+    assert pcre_find_all(pcre, sample)?.len() == 3u64
+    assert pcre_find_unique(pcre, sample)? == ["a.md", "b.md"]
+
+    let split_re = compile_pcre("(?<=[.!?])\\s+")?
+    assert pcre_split(split_re, "Один. Два! Три")? == ["Один.", "Два!", "Три"]
+
+    let zw = compile_pcre("(?=!)")?
+    let spans = pcre_find_all(zw, "Привет! Мир!")?
+    assert spans.len() == 2u64
+
+    let num_re = compile_re("[0-9]+")?
+    assert re_replace_all(num_re, "a1b22c", "#") == "a#b#c"
+
+    let g1_re = compile_re("(key=)[^\\s]+")?
+    assert re_replace_with(g1_re, "key=secret ok", |caps, src| "${caps.text(src, 1u64) ?? ""}[X]") == "key=[X] ok"
+}

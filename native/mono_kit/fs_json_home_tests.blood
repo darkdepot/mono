@@ -1,0 +1,152 @@
+namespace mono_kit
+
+priv fn assert_in_temp(root: str, target: str) {
+    assert root.starts_with("/")
+    assert target.starts_with("/")
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    assert target.starts_with(prefix)
+}
+
+test "atomic write creates 0600 file in 0700 dirs, preserves target on abort, and supports rename/remove_tree" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-kit-fs-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let nested_dir = "$root/.mono/sub/deep"
+        let file = "$nested_dir/state.json"
+        assert_in_temp(root, file)
+
+        let orig_val = parse_json("{\"z\": 1, \"keep\": \"yes\", \"a\": [1, 2]}")?
+        write_atomic_json(file, orig_val)?
+
+        let st_file = std.sys.Fs.stat(file)?
+        assert (st_file.mode & 511u16) == 384u16
+        let st_dir = std.sys.Fs.stat(nested_dir)?
+        assert (st_dir.mode & 511u16) == 448u16
+        assert is_file_follow("$root/.mono/.metadata_never_index")
+
+        let raw = read_text(file)?
+        assert raw == "{\n  \"z\": 1,\n  \"keep\": \"yes\",\n  \"a\": [\n    1,\n    2\n  ]\n}\n"
+
+        // Simulated mid-write failure via AtomicFile.abort leaves original target intact and no stray temp file
+        let af = std.sys.AtomicFile.create(file, MODE_FILE_PRIVATE)?
+        let _ = try af.write_all(std.bytes.of_str("{\"partial"))
+        af.abort()
+        assert read_text(file)? == raw
+        assert std.sys.Fs.list(nested_dir)?.len() == 1u64
+
+        // Preserving unknown fields and key order on update
+        let loaded = read_json(file)?
+        let updated = json_set_field(move loaded, "z", std.json.Value.from_i64(42i64))?
+        let updated2 = json_set_field(move updated, "added", std.json.Value.Bool { value: true })?
+        write_atomic_json(file, updated2)?
+        let after = read_text(file)?
+        assert after == "{\n  \"z\": 42,\n  \"keep\": \"yes\",\n  \"a\": [\n    1,\n    2\n  ],\n  \"added\": true\n}\n"
+
+        // Rename and remove_tree
+        let moved = "$nested_dir/moved.json"
+        assert_in_temp(root, moved)
+        rename_path(file, moved)?
+        assert !exists_follow(file)
+        assert is_file_follow(moved)
+        assert sha256_file(moved)? == sha256_str(after)
+
+        remove_tree("$root/.mono/sub")?
+        assert !exists_follow("$root/.mono/sub")
+        // Idempotent on missing path
+        remove_tree("$root/.mono/sub")?
+    }
+}
+
+test "durable_dir and write_atomic_text handle relative paths with new parent folders" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        durable_dir("q")?
+        assert is_dir_follow("q")
+        write_atomic_text("a/b/f.json", "{\"ok\":true}\n")?
+        assert read_text("a/b/f.json")? == "{\"ok\":true}\n"
+    }
+}
+
+test "canonical_json and digest_json match scripts/runtime.mjs and reject unsafe numbers" {
+    let raw = "{\"z\":1,\"a\":[true,null,{\"b\":\"привет\",\"a\":\"ok\"}],\"m\":{\"y\":2,\"x\":\"hi\\n\\\"q\\\"\"}}"
+    let val = parse_json(raw)?
+    assert canonical_json(val)? == "{\"a\":[true,null,{\"a\":\"ok\",\"b\":\"привет\"}],\"m\":{\"x\":\"hi\\n\\\"q\\\"\",\"y\":2},\"z\":1}"
+    assert digest_json(val)? == "7708d8e7fd771f35ac669097ba4e2bac4c5d6e78147d09a4d3792a030bf12612"
+
+    // Duplicate keys: last occurrence wins, matching JS JSON.parse
+    let dup = parse_json("{\"a\":1,\"b\":2,\"a\":3}")?
+    assert canonical_json(dup)? == "{\"a\":3,\"b\":2}"
+
+    // Non-canonical / unsafe numbers fail clearly instead of diverging from JS
+    for bad in ["{\"n\":1.0}", "{\"n\":1e3}", "{\"n\":-0}", "{\"n\":9007199254740992}", "{\"n\":-9007199254740992}"] {
+        let parsed = parse_json(bad)?
+        assert (try canonical_json(parsed)) is .Err(CmdError { code: 1u8, .. })
+        assert (try digest_json(parsed)) is .Err(CmdError { code: 1u8, .. })
+    }
+}
+
+test "mono_home matches scripts/mono-home.mjs rules including legacy dir, symlinks, and missing disk" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("mono-kit-home-")?
+        defer std.r#test.TempDir.close_quiet(move base)
+        let root = std.sys.Fs.resolve(base.path())?
+
+        // 1. Clean home -> ~/.mono
+        let h1 = "$root/h1"
+        assert_in_temp(root, h1)
+        std.sys.Fs.make_dir_all(h1)?
+        assert mono_home(h1)? == "$h1/.mono"
+
+        // 2. Only old folder with legacy installer
+        let h2 = "$root/h2"
+        assert_in_temp(root, h2)
+        std.sys.Fs.make_dir_all("$h2/.mono-agent-workflow/orchestrator/mono-agent-workflow")?
+        assert mono_home(h2)? == "$h2/.mono-agent-workflow"
+
+        // 3. Old folder + short compat link .mono -> .mono-agent-workflow
+        let h3 = "$root/h3"
+        assert_in_temp(root, h3)
+        std.sys.Fs.make_dir_all("$h3/.mono-agent-workflow/orchestrator/mono-agent-workflow")?
+        std.sys.Fs.symlink(".mono-agent-workflow", "$h3/.mono")?
+        assert mono_home(h3)? == "$h3/.mono-agent-workflow"
+        assert current_name("$h3/.mono/decisions/x.json") == "$h3/.mono-agent-workflow/decisions/x.json"
+
+        // 4. Moved home: .mono real + .mono-agent-workflow -> .mono
+        let h4 = "$root/h4"
+        assert_in_temp(root, h4)
+        std.sys.Fs.make_dir_all("$h4/.mono/orchestrator/mono")?
+        std.sys.Fs.symlink(".mono", "$h4/.mono-agent-workflow")?
+        assert mono_home(h4)? == "$h4/.mono"
+        assert current_name("$h4/.mono-agent-workflow/orchestrator/mono/w.json") == "$h4/.mono/orchestrator/mono/w.json"
+
+        // 5. Foreign ~/.mono without orchestrator beside old folder with orchestrator
+        let h5 = "$root/h5"
+        assert_in_temp(root, h5)
+        std.sys.Fs.make_dir_all("$h5/.mono/registry")?
+        std.sys.Fs.make_dir_all("$h5/.mono-agent-workflow/orchestrator/mono-agent-workflow")?
+        assert mono_home(h5)? == "$h5/.mono-agent-workflow"
+
+        // 6. Symlink to another disk (valid) returns real folder
+        let h6 = "$root/h6"
+        assert_in_temp(root, h6)
+        std.sys.Fs.make_dir_all("$h6/disk/orchestrator/mono")?
+        std.sys.Fs.symlink("disk", "$h6/.mono")?
+        assert mono_home(h6)? == "$h6/disk"
+
+        // 7. Broken symlink to missing disk stops with exact Russian message and creates nothing
+        let h7 = "$root/h7"
+        assert_in_temp(root, h7)
+        std.sys.Fs.make_dir_all(h7)?
+        std.sys.Fs.symlink("disk", "$h7/.mono")?
+        let broken = try mono_home(h7)
+        assert broken == .Err(CmdError { code: 1u8, message: "Диск с папкой Mono недоступен: папка по ссылке $h7/.mono не найдена" })
+
+        let h8 = "$root/h8"
+        assert_in_temp(root, h8)
+        std.sys.Fs.make_dir_all(h8)?
+        std.sys.Fs.symlink("disk", "$h8/.mono-agent-workflow")?
+        std.sys.Fs.symlink(".mono-agent-workflow", "$h8/.mono")?
+        let broken_old = try mono_home(h8)
+        assert broken_old == .Err(CmdError { code: 1u8, message: "Диск с папкой Mono недоступен: папка по ссылке $h8/.mono-agent-workflow не найдена" })
+    }
+}
