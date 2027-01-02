@@ -4844,9 +4844,10 @@ test('MONO-1131: pack-install CLI after handover, --mode rollback, and --backgro
   assert.equal(read(f.ready).version, '1.2.0');
 
   // 3. `--background --detached` CLI also exits cleanly with code 0 via the thin pack-update shim (no top-level await deadlock).
+  const curPtr = read(path.join(f.home, '.mono/releases/current.json'));
   const monoStub = path.join(f.tmp, 'mono-bg-stub');
   fs.writeFileSync(monoStub, `#!/bin/sh
-printf '%s\\n' '{"outcome":"installed","version":"1.3.0","commit":"${'a'.repeat(40)}","places":[],"reason":"","machines":[]}'
+printf '%s\\n' '{"outcome":"installed","version":"1.3.0","commit":"${curPtr.commit}","places":[],"reason":"","machines":[]}'
 exit 0
 `, { mode: 0o755 });
   const bgRun = spawnSync(process.execPath, [
