@@ -1,0 +1,418 @@
+namespace mono_settings
+
+priv const GENERATOR_PLACEHOLDERS: [str; 4] = [
+    "<set team name>",
+    "<set language>",
+    "<set consumer ship workflow>",
+    "<optional review feedback workflow>",
+]
+
+priv const QA_AUTH_VALUES: [str; 3] = ["cookie-import", "test-account", "owner-session"]
+priv const TRANSPORT_VALUES: [str; 5] = ["codex-cli", "claude-cli", "agy-cli", "claude-code-desktop", "fallback"]
+priv const WORKER_AUDIENCE_VALUES: [str; 2] = ["gpt-worker", "claude-5"]
+
+priv enum RuleKind {
+    ReqStr,
+    OptNullableStr,
+    OptNullableEnum { allowed: Vec<str> },
+}
+
+priv struct FieldRule {
+    key: str,
+    kind: RuleKind,
+    message: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProjectCheckReport {
+    pub warnings: Vec<str>,
+    pub failures: Vec<str>,
+}
+
+pub fn is_json_truthy(val: std.json.Value) -> bool {
+    match val {
+        std.json.Value.Null => false,
+        std.json.Value.Bool { value } => value,
+        std.json.Value.Str { value } => !value.is_empty(),
+        std.json.Value.Number { .. } => match val.as_f64() { .Some(n) => n != 0.0, .None => false },
+        std.json.Value.List { .. } | std.json.Value.Object { .. } => true,
+    }
+}
+
+pub fn default_config(project_name: str) -> std.json.Value {
+    let langs = std.json.object()
+    langs.push("linear", jstr("Russian"))
+    langs.push("repo", jstr("English"))
+    let b = std.json.object()
+    b.push("schemaVersion", std.json.Value.from_i64(1i64))
+    b.push("projectName", jstr(project_name))
+    b.push("linearTeam", jstr(project_name))
+    b.push("languages", langs.finish())
+    b.finish()
+}
+
+priv fn is_title_sep(ch: std.text.Char) -> bool {
+    let cp: u32 = ch
+    cp == 45u32 || cp == 95u32 || cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 11u32 || cp == 12u32 || cp == 160u32
+}
+
+pub fn titleize(value: str) -> str {
+    let words: Vec<str> = []
+    let cur = std.text.Builder.new()
+    let has_first = false
+    for ch in value.chars() {
+        if is_title_sep(ch) {
+            if has_first {
+                words.push(cur.finish())
+                cur = std.text.Builder.new()
+                has_first = false
+            }
+        } else if !has_first {
+            let one = std.text.Builder.new()
+            one.push_char(ch)
+            cur.push_str(std.text.upper(one.finish()))
+            has_first = true
+        } else {
+            cur.push_char(ch)
+        }
+    }
+    if has_first { words.push(cur.finish()) }
+    std.text.join(words, " ")
+}
+
+priv fn check_linear_url_field(settings: std.json.Value, field: str) fails { mono_kit.CmdError } {
+    let .Some(pv) = obj_get(settings, "permission") else { return }
+    let re = mono_kit.compile_re("^https://linear\\.app/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[^\\s<>/?#]+(?:/[^\\s<>/?#]+)*(?:#[A-Za-z0-9_-]+)?$")?
+    let ok = match pv.as_str() { .Some(s) => regex.is_match(re, s), .None => false }
+    if !ok { fail mono_kit.err("$field.permission must be a full Linear record URL") }
+}
+
+pub fn small_fix_permission(config: std.json.Value) fails { mono_kit.CmdError } {
+    let .Some(settings) = get_path(config, "orchestration.smallFixes") else { return }
+    if !settings.is_object() { fail mono_kit.err("orchestration.smallFixes must be an object") }
+    check_linear_url_field(settings, "orchestration.smallFixes")?
+}
+
+pub fn release_policy(config: std.json.Value) fails { mono_kit.CmdError } {
+    let .Some(settings) = get_path(config, "orchestration.releases") else { return }
+    if !settings.is_object() { fail mono_kit.err("orchestration.releases must be an object") }
+    check_linear_url_field(settings, "orchestration.releases")?
+    if obj_get(settings, "includeSmallFixes") is .Some(iv) {
+        if !iv.is_bool() { fail mono_kit.err("orchestration.releases.includeSmallFixes must be true or false") }
+    }
+}
+
+pub fn orchestration_tools(config: std.json.Value) fails { mono_kit.CmdError } {
+    let orch = obj_get(config, "orchestration") ?? empty_obj()
+    let has_tools = obj_has(orch, "tools")
+    if !has_tools {
+        if obj_get(orch, "codex") is .Some(cx) {
+            if !cx.is_object() { fail mono_kit.err("orchestration.codex must be an object") }
+        }
+    }
+    let policy_opt = if has_tools { obj_get(orch, "tools") } else { get_path(orch, "codex.mcpServers") }
+    let field = if has_tools { "orchestration.tools" } else { "orchestration.codex.mcpServers" }
+    let .Some(policy) = policy_opt else { return }
+    if !policy.is_object() { fail mono_kit.err("$field must be an object") }
+    let allow = obj_get(policy, "allow") ?? std.json.Value.Null
+    if !allow.is_array() { fail mono_kit.err("$field.allow must be a list") }
+    if obj_get(policy, "mode") is .Some(mv) {
+        let mode = mv.as_str() ?? ""
+        if mode != "extend" && mode != "replace" { fail mono_kit.err("$field.mode must be extend or replace") }
+    }
+    let name_re = mono_kit.compile_re("^[A-Za-z0-9_-]+$")?
+    let url_re = mono_kit.compile_re("^https?://\\S+$")?
+    for i in 0u64..allow.len() {
+        let item = list_at(allow, i) ?? std.json.Value.Null
+        if item.as_str() is .Some(s) {
+            if !regex.is_match(name_re, s) { fail mono_kit.err("$field.allow has invalid name ${std.json.encode(s)}") }
+            continue
+        }
+        if !only_keys(item, ["name", "url"]) { fail mono_kit.err("$field.allow must be a list of strings or {name, url} entries") }
+        let name_val = obj_get(item, "name")
+        let name_ok = match name_val { .Some(v) => match v.as_str() { .Some(s) => regex.is_match(name_re, s), .None => false }, .None => false }
+        if !name_ok {
+            let shown = match name_val { .Some(v) => v.encode(), .None => "undefined" }
+            fail mono_kit.err("$field.allow has invalid name $shown")
+        }
+        let name = mono_kit.json_str(item, "name") ?? ""
+        if obj_get(item, "url") is .Some(uv) {
+            let ok_url = match uv.as_str() {
+                .Some(u) => regex.is_match(url_re, u) && (try std.url.parse(u)).is_ok() && name != "playwright",
+                .None => false,
+            }
+            if !ok_url { fail mono_kit.err("$field.allow has an invalid URL for $name") }
+        }
+    }
+}
+
+pub fn tool_config_warning(config: std.json.Value) -> Option<str> {
+    if has_path(config, "orchestration.tools") && has_path(config, "orchestration.codex.mcpServers") {
+        .Some("orchestration.codex.mcpServers is ignored because orchestration.tools is set")
+    } else {
+        .None
+    }
+}
+
+pub fn duplicate_config_warning(repo: str) -> Option<str> needs { std.sys.Fs } {
+    if repo.is_empty() { return .None }
+    let cur = std.path.join_in(.Posix, repo, CONFIG_FILE)
+    let old = std.path.join_in(.Posix, repo, OLD_CONFIG_FILE)
+    if mono_kit.exists_follow(cur) && mono_kit.exists_follow(old) {
+        .Some("в продукте лежат оба файла настроек: действует $CONFIG_FILE, а $OLD_CONFIG_FILE не читается")
+    } else {
+        .None
+    }
+}
+
+priv fn apply_rules(parent: std.json.Value, rules: Vec<FieldRule>, mut failures: Vec<str>) {
+    for rule in rules {
+        let present = obj_has(parent, rule.key)
+        let val = obj_get(parent, rule.key)
+        let ok = match rule.kind {
+            RuleKind.ReqStr => is_nonempty_str(val),
+            RuleKind.OptNullableStr => !present || match val {
+                .Some(v) => v.is_null() || is_nonempty_str(.Some(v)),
+                .None => true,
+            },
+            RuleKind.OptNullableEnum { allowed } => !present || match val {
+                .Some(v) => v.is_null() || match v.as_str() {
+                    .Some(s) => str_in(s, allowed.view_of()),
+                    .None => false,
+                },
+                .None => true,
+            },
+        }
+        if !ok { failures.push(rule.message.clone()) }
+    }
+}
+
+priv fn vec_from_slice(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+priv fn has_placeholder_in(value: std.json.Value, path: str, ignored: Set<str>) -> bool {
+    match value {
+        std.json.Value.Str { value: s } => str_in(mono_kit.trim_js(s), GENERATOR_PLACEHOLDERS),
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                if has_placeholder_in(items[i].clone(), "\u{0}", ignored) { return true }
+            }
+            false
+        },
+        std.json.Value.Object { .. } => {
+            for (k, v) in obj_entries(value) {
+                let next = if path.is_empty() { k.clone() } else { "$path.$k" }
+                if ignored.contains(next) { continue }
+                if has_placeholder_in(v, next, ignored) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn validate_config_with_defaults(config: std.json.Value, pack_root: str, defaults: std.json.Value) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let failures: Vec<str> = []
+    if !config.is_object() {
+        failures.push("Project config must be a JSON object")
+        return failures
+    }
+    let sv_ok = match obj_get(config, "schemaVersion") { .Some(v) => as_js_safe_int(v) == .Some(1i64), .None => false }
+    if !sv_ok { failures.push("Project config schemaVersion must be 1") }
+    apply_rules(config, [
+        FieldRule { key: "projectName", kind: RuleKind.ReqStr, message: "Project config missing projectName" },
+        FieldRule { key: "linearTeam", kind: RuleKind.ReqStr, message: "Project config missing linearTeam" },
+    ], mut failures)
+    match obj_get(config, "languages") {
+        .Some(langs) => if langs.is_object() || langs.is_array() {
+            apply_rules(langs, [
+                FieldRule { key: "linear", kind: RuleKind.ReqStr, message: "Project config missing languages.linear" },
+                FieldRule { key: "repo", kind: RuleKind.ReqStr, message: "Project config missing languages.repo" },
+            ], mut failures)
+        } else {
+            failures.push("Project config missing languages")
+        },
+        .None => failures.push("Project config missing languages"),
+    }
+    if obj_get(config, "artifactRoots") is .Some(ar) {
+        if !ar.is_array() {
+            failures.push("Project config artifactRoots must be an array")
+        } else {
+            let all_ok = for i in 0u64..ar.len() {
+                if !is_nonempty_str(list_at(ar, i)) { break false }
+            } else { true }
+            if !all_ok { failures.push("Project config artifactRoots entries must be non-empty strings") }
+        }
+    }
+    if obj_get(config, "workflows") is .Some(wf) {
+        if !wf.is_object() {
+            failures.push("Project config workflows must be an object")
+        } else {
+            apply_rules(wf, [
+                FieldRule { key: "documentation", kind: RuleKind.OptNullableStr, message: "Project config workflows.documentation must be a string or null" },
+                FieldRule { key: "qa", kind: RuleKind.OptNullableStr, message: "Project config workflows.qa must be a string or null" },
+            ], mut failures)
+        }
+    }
+    if obj_get(config, "deploy") is .Some(dep) {
+        if (try validate_deploy_config(dep)) is .Err(e) { failures.push(e.message) }
+    }
+    if (try validate_design_config(obj_get(config, "design"))) is .Err(e) { failures.push(e.message) }
+    if (try resolve_estimate_scale(config, empty_obj())) is .Err(e) { failures.push(e.message) }
+    if obj_get(config, "projectLabels") is .Some(pl) {
+        if (try validate_project_labels_config(pl)) is .Err(e) { failures.push(e.message) }
+    }
+    if obj_get(config, "qa") is .Some(qa) {
+        if (try validate_qa_config(qa, config)) is .Err(e) { failures.push(e.message) }
+    }
+    apply_rules(config, [
+        FieldRule {
+            key: "qaAuth",
+            kind: RuleKind.OptNullableEnum { allowed: vec_from_slice(QA_AUTH_VALUES) },
+            message: "Project config qaAuth must be one of: cookie-import, test-account, owner-session",
+        },
+    ], mut failures)
+    if obj_get(config, "orchestration") is .Some(orch) {
+        if !orch.is_object() {
+            failures.push("Project config orchestration must be an object")
+        } else {
+            apply_rules(orch, [
+                FieldRule {
+                    key: "transport",
+                    kind: RuleKind.OptNullableEnum { allowed: vec_from_slice(TRANSPORT_VALUES) },
+                    message: "Project config orchestration.transport must be one of: codex-cli, claude-cli, agy-cli, claude-code-desktop, fallback",
+                },
+                FieldRule {
+                    key: "workerAudience",
+                    kind: RuleKind.OptNullableEnum { allowed: vec_from_slice(WORKER_AUDIENCE_VALUES) },
+                    message: "Project config orchestration.workerAudience must be one of: gpt-worker, claude-5",
+                },
+            ], mut failures)
+            if (try small_fix_permission(config)) is .Err(e) { failures.push(e.message) }
+            if (try release_policy(config)) is .Err(e) { failures.push(e.message) }
+            if (try delivery_config(config, defaults)) is .Err(e) { failures.push("Project config orchestration.delivery: ${e.message}") }
+            if (try orchestration_tools(config)) is .Err(e) { failures.push("Project config ${e.message}") }
+            if (try ship_bot_mode(config)) is .Err(e) { failures.push("Project config ${e.message}") }
+        }
+    }
+    let ignored = Set.new<str>()
+    for entry in deprecated_fields(config, defaults) { let _ = ignored.insert(entry.field.clone()) }
+    for legacy in ["issueOnlyLane", "ideaGate", "researchGate", "discoveryGate"] { let _ = ignored.insert(legacy.clone()) }
+    if has_placeholder_in(config, "", ignored) {
+        failures.push("Project config contains unresolved <...> placeholder")
+    }
+    if (try validate_models(config, pack_root, "codex", "code-review", false)) is .Err(e) { failures.push(e.message) }
+    if (try validate_landing(config)) is .Err(e) { failures.push(e.message) }
+    let has_land = obj_has(config, "landWorkflow")
+        || match get_path(config, "workflows.land") { .Some(v) => is_json_truthy(v), .None => false }
+    if has_land {
+        failures.push("Project config must use deploy.targets, not Land workflow compatibility fields")
+    }
+    failures
+}
+
+pub fn validate_config(config: std.json.Value, pack_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let defaults = pack_defaults(pack_root)?
+    validate_config_with_defaults(config, pack_root, defaults)
+}
+
+pub fn scan_vendored_skills(repo: str) -> Vec<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let vendored: Vec<str> = []
+    for skills_root in [".agents/skills", ".claude/skills"] {
+        let abs = std.path.join_in(.Posix, repo, skills_root)
+        let entries = std.sys.Fs.list(abs) catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue,
+            e => fail mono_kit.io_err(e),
+        }
+        for entry in entries {
+            if entry.kind == std.sys.FileKind.Dir && (entry.name.starts_with("mono-") || entry.name.starts_with("linear-")) {
+                vendored.push("$skills_root/${entry.name}")
+            }
+        }
+    }
+    vendored.sort()
+    vendored
+}
+
+priv fn read_json_labeled(file: str, err_prefix: str, mut failures: Vec<str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = mono_kit.read_text_lossy(file) catch {
+        e => { failures.push("$err_prefix (${e.message})"); return .None },
+    }
+    let parsed = std.json.Value.parse(text) catch {
+        b => { failures.push("$err_prefix (${b.format_in(std.bytes.of_str(text))})"); return .None },
+    }
+    .Some(move parsed)
+}
+
+priv fn rel_agents_name(file: str) -> str {
+    let base = (try std.path.file_name_in(.Posix, file)).ok() ?? file.clone()
+    ".agents/$base"
+}
+
+pub fn check_project_repo(repo: str, pack_root: str) -> ProjectCheckReport needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let defaults = pack_defaults(pack_root)?
+    let warnings: Vec<str> = []
+    let failures: Vec<str> = []
+    let cfg_path = config_file(repo)
+    let cfg_rel = rel_agents_name(cfg_path)
+    if !mono_kit.exists_follow(cfg_path) {
+        failures.push("Missing project config: $cfg_rel")
+    } else {
+        if duplicate_config_warning(repo) is .Some(w) { warnings.push("Warning: $w") }
+        let config_opt = read_json_labeled(cfg_path, "Project config is not valid JSON: $cfg_rel", mut failures)
+        let choices_path_opt = choices_file_of(cfg_path)
+        let choices_rel = match choices_path_opt { .Some(cp) => rel_agents_name(cp), .None => "" }
+        let config_truthy = match config_opt { .Some(c) => is_json_truthy(c), .None => false }
+        let choices_opt: Option<std.json.Value> = .None
+        if config_truthy {
+            if choices_path_opt is .Some(cp) {
+                if mono_kit.exists_follow(cp) {
+                    if read_json_labeled(cp, "Choices file is not valid JSON: $choices_rel", mut failures) is .Some(ch) {
+                        if !ch.is_null() && !ch.is_object() {
+                            failures.push("Choices file must be a JSON object: $choices_rel")
+                        } else if ch.is_object() {
+                            choices_opt = .Some(move ch)
+                        }
+                    }
+                }
+            }
+        }
+        let checked_opt: Option<std.json.Value> = match (config_opt, choices_opt) {
+            (.Some(cfg), .Some(ch)) => if is_json_truthy(cfg) {
+                match (try overlay_choices(cfg, ch)) {
+                    .Ok(m) => .Some(move m),
+                    .Err(e) => { failures.push(e.message); .None },
+                }
+            } else { .Some(cfg.clone()) },
+            (.Some(cfg), .None) => .Some(cfg.clone()),
+            (.None, _) => .None,
+        }
+        if checked_opt is .Some(checked) {
+            if is_json_truthy(checked) {
+                for f in validate_config_with_defaults(checked, pack_root, defaults) { failures.push(f.clone()) }
+            }
+            if checked.is_object() {
+                if tool_config_warning(checked) is .Some(tw) { warnings.push("Warning: $tw") }
+                for dep in deprecated_fields(checked, defaults) {
+                    if dep.kind != "silent" {
+                        let tail = if dep.kind == "humanText" { "; its text stays until you move it" } else { "" }
+                        warnings.push("Warning: ${dep.field} is deprecated$tail")
+                    }
+                }
+            }
+        }
+        let raw_for_unknown = config_opt ?? std.json.Value.Null
+        for unk in unknown_sections(raw_for_unknown, choices_opt, defaults) {
+            let in_file = if unk.file == "choices" { " in $choices_rel" } else { "" }
+            let hint = match unk.suggestion { .Some(s) => " (did you mean $s?)", .None => "" }
+            warnings.push("Warning: unknown field ${section_label(unk.field)}$in_file$hint")
+        }
+    }
+    for rel in scan_vendored_skills(repo)? {
+        failures.push("Legacy Mono workflow project install file must be removed: $rel")
+    }
+    ProjectCheckReport { warnings, failures }
+}
