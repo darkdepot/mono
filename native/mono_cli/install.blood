@@ -15,56 +15,57 @@ priv const POINTER_EMPTY_STALE_NS: i64 = 1_000_000_000i64
 priv const RETENTION_WINDOW_NS: i64 = 86_400_000_000_000i64
 priv const MODE_EXEC: u32 = 493u32
 
-// --- Extensible place registration ---
-// Follow-up tasks add a new agent host by creating `native/mono_cli/install_<kind>.blood`
-// and adding/replacing a single line in `collect_place_plans()` / `apply_place_target()`.
+// --- Extensible place & remote-machine registration ---
+// Follow-up tasks add a host in `native/mono_cli/install_<kind>.blood` and wire one line in
+// `collect_place_plans`, `apply_place_target`, `revert_place_target`, `verify_place_target`,
+// or `apply_remote_machines` without editing `run_release_op`.
 
 @derive(std.Eq, std.Show)
 pub struct PlaceTarget { pub kind: str, pub place: str }
 
 @derive(std.Eq, std.Show)
-pub struct PlaceOutcome { pub kind: str, pub place: str, pub expected: str, pub actual: str, pub verified: bool }
+pub struct PlaceOutcome { pub kind: str, pub place: str, pub expected: str, pub actual: str, pub verified: bool, pub warning: Option<str> = .None }
 
 @derive(std.Eq, std.Show)
 pub struct PlaceContext {
-    pub home: str,
-    pub mono_home: str,
-    pub releases_root: str,
-    pub pointer_path: str,
-    pub pack_root: str,
-    pub version: str,
-    pub commit: str,
-    pub is_legacy_target: bool,
+    pub home: str, pub mono_home: str, pub releases_root: str, pub pointer_path: str,
+    pub pack_root: str, pub version: str, pub commit: str, pub is_legacy_target: bool,
     pub codex_home_override: Option<str>,
+    pub prev_version: Option<str> = .None, pub prev_commit: Option<str> = .None,
+    pub prev_pack_root: Option<str> = .None, pub prev_is_legacy: bool = false,
 }
 
 priv struct PlacePlan { targets: Vec<PlaceTarget>, unsupported_reason: Option<str> }
 
-priv fn add_supported_place(mut plan: PlacePlan, found: Vec<PlaceTarget>) { for t in found { plan.targets.push(t.clone()) } }
-
-priv fn add_unsupported_place(mut plan: PlacePlan, found: Vec<PlaceTarget>, reason: str) {
-    if !found.is_empty() && plan.unsupported_reason.is_none() { plan.unsupported_reason = .Some(reason.clone()) }
-}
-
 priv fn collect_place_plans(ctx: PlaceContext) -> PlacePlan needs { std.sys.Fs, std.sys.Env } {
-    let plan = PlacePlan { targets: [], unsupported_reason: .None }
-    add_supported_place(mut plan, codex_detect(ctx))
-    add_unsupported_place(mut plan, claude_detect(ctx), "обнаружен Claude Code, но новый установщик пока поддерживает только Codex; установка остановлена без изменений")
-    plan
+    let targets: Vec<PlaceTarget> = []
+    for t in codex_detect(ctx) { targets.push(t.clone()) }
+    let unsupported: Option<str> = if !claude_detect(ctx).is_empty() {
+        .Some("обнаружен Claude Code, но новый установщик пока поддерживает только Codex; установка остановлена без изменений")
+    } else { .None }
+    PlacePlan { targets, unsupported_reason: unsupported }
 }
 
-priv fn apply_place_target(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
-    match target.kind {
-        "codex" => codex_apply(target, ctx)?,
-        _ => fail mono_kit.err("неизвестный вид места установки: ${target.kind}"),
-    }
+priv fn apply_place_target(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    match target.kind { "codex" => codex_apply(target, ctx)?, _ => fail mono_kit.err("неизвестный вид места установки: ${target.kind}") }
 }
+
+priv fn revert_place_target(target: PlaceTarget, ctx: PlaceContext) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    match target.kind { "codex" => codex_revert(target, ctx)?, _ => () }
+}
+
+priv fn verify_place_target(target: PlaceTarget, prior: PlaceOutcome, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if prior.warning.is_some() { return prior.clone() }
+    match target.kind { "codex" => codex_verify(target, ctx), _ => prior.clone() }
+}
+
+priv fn apply_remote_machines(_ctx: PlaceContext, _is_install: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } { [] }
 
 // --- Progress, JSON report & small helpers ---
 
 priv fn log_step(cmd: str, msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("mono $cmd: $msg") }
 
-priv fn emit_report(outcome: str, version: str, commit: str, places: Vec<PlaceOutcome>, reason: str) needs { std.sys.Stdio } fails { mono_kit.CmdError } {
+priv fn emit_report(outcome: str, version: str, commit: str, places: Vec<PlaceOutcome>, reason: str, machines: Vec<str> = []) needs { std.sys.Stdio } fails { mono_kit.CmdError } {
     let out = std.text.Builder.new()
     out.push_str("{\"outcome\":${std.json.encode(outcome)},\"version\":${std.json.encode(version)},\"commit\":${std.json.encode(commit)},\"places\":[")
     for i in 0u64..places.len() {
@@ -72,7 +73,9 @@ priv fn emit_report(outcome: str, version: str, commit: str, places: Vec<PlaceOu
         let p = places[i]
         out.push_str("{\"kind\":${std.json.encode(p.kind)},\"place\":${std.json.encode(p.place)},\"expected\":${std.json.encode(p.expected)},\"actual\":${std.json.encode(p.actual)},\"verified\":${if p.verified { "true" } else { "false" }}}")
     }
-    out.push_str("],\"reason\":${std.json.encode(reason)},\"machines\":[]}")
+    out.push_str("],\"reason\":${std.json.encode(reason)},\"machines\":[")
+    for i in 0u64..machines.len() { if i > 0u64 { out.push_str(",") }; out.push_str(machines[i]) }
+    out.push_str("]}")
     mono_kit.write_out_line(out.finish())?
 }
 
@@ -83,6 +86,14 @@ pub fn normalize_version(raw: str) -> str fails { mono_kit.CmdError } {
         fail mono_kit.err("неверный формат версии: $raw")
     }
     ver
+}
+
+pub fn is_legacy_version_le_0_114(ver: str) -> bool {
+    let core = match (try ver.find("-")) { .Ok(i) => ver[0u64..i].clone(), .Err(_) => match (try ver.find("+")) { .Ok(i) => ver[0u64..i].clone(), .Err(_) => ver.clone() } }
+    let parts = core.split(".")
+    if parts.len() != 3u64 { return false }
+    let (maj, min, pat): (Option<u64>, Option<u64>, Option<u64>) = (try std.text.parse_u64(parts[0u64]), try std.text.parse_u64(parts[1u64]), try std.text.parse_u64(parts[2u64]))
+    match (maj, min, pat) { (.Some(ma), .Some(mi), .Some(pa)) => ma == 0u64 && (mi < 114u64 || (mi == 114u64 && pa == 0u64)), _ => false }
 }
 
 priv fn is_hex_len(s: str, n: u64) -> bool {
@@ -96,7 +107,7 @@ priv fn nonce_hex() -> str needs { std.sys.Process, std.sys.Clock } { mono_kit.s
 priv fn is_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
     pid > 0u64 && match (try std.sys.Process.kill(pid, 0i32)) { .Ok(_) => true, .Err(std.os.Errno { code }) => code != std.os.ESRCH }
 }
-priv fn read_regular_json_opt(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+pub fn read_regular_json_opt(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
     match mono_kit.lstat_opt(path) { .Some(st) => if st.kind == std.sys.FileKind.File { (try mono_kit.read_json(path)).ok() } else { .None }, .None => .None }
 }
 
@@ -107,24 +118,10 @@ pub fn is_safe_rel_path(rel: str) -> bool {
     true
 }
 
-priv fn validate_symlink_target(rel_link: str, target: str) -> bool {
-    if target.is_empty() || target.starts_with("/") || target.contains("\\") { return false }
-    for i in 0u64..target.len() { if target.byte(i) == 0u8 { return false } }
-    let parts = rel_link.split("/")
-    let depth: i64 = if parts.len() > 1u64 { (parts.len() - 1u64).to_i64() } else { 0i64 }
-    for part in target.split("/") {
-        if part.is_empty() || part == "." { continue }
-        depth = if part == ".." { depth - 1i64 } else { depth + 1i64 }
-        if depth < 0i64 { return false }
-    }
-    true
-}
-
 pub fn git_blob_sha1(data: [u8]) -> str {
     let h = std.crypto.Sha1.new()
     h.update(std.bytes.of_str("blob ${data.len()}"))
-    let nul: [u8; 1] = [0u8]
-    h.update(nul)
+    h.update([0u8])
     h.update(data)
     std.enc.hex_str(h.finish())
 }
@@ -136,7 +133,7 @@ priv fn detect_platform() -> str needs { std.sys.Process } fails { mono_kit.CmdE
     "$os_p-$arch_p"
 }
 
-// --- SHA256SUMS.txt, curl downloads & safe system tar ---
+// --- SHA256SUMS.txt, curl downloads & safe system tar (no symlinks/hardlinks) ---
 
 pub fn parse_expected_sha256(sums_text: str, asset_name: str) -> str fails { mono_kit.CmdError } {
     let found: Option<str> = .None
@@ -146,16 +143,12 @@ pub fn parse_expected_sha256(sums_text: str, asset_name: str) -> str fails { mon
         if t.is_empty() || t.starts_with("#") { continue }
         let .Ok(sp) = (try line.find(" ")) else { continue }
         if sp == 0u64 { continue }
-        let hash = line[0u64..sp].clone()
-        let rest = line[sp + 1u64..line.len()].clone()
+        let (hash, rest) = (line[0u64..sp].clone(), line[sp + 1u64..line.len()].clone())
         if rest.starts_with(" ") || rest.starts_with("*") { rest = rest[1u64..rest.len()].clone() }
         if rest != asset_name { continue }
         if !is_hex_len(hash, 64u64) { fail mono_kit.err("некорректная запись SHA-256 для $asset_name в SHA256SUMS.txt") }
         let lower = std.text.ascii_lower_str(hash)
-        match found {
-            .None => found = .Some(move lower),
-            .Some(prev) => if prev != lower { fail mono_kit.err("противоречивые записи SHA-256 для $asset_name в SHA256SUMS.txt") },
-        }
+        match found { .None => found = .Some(move lower), .Some(prev) => if prev != lower { fail mono_kit.err("противоречивые записи SHA-256 для $asset_name в SHA256SUMS.txt") } }
     }
     match found { .Some(h) => h, .None => fail mono_kit.err("контрольная сумма для $asset_name не найдена в SHA256SUMS.txt") }
 }
@@ -164,8 +157,9 @@ priv fn validate_base_url(raw: str, strict_https: bool) -> str fails { mono_kit.
     let url = raw.trim()
     while url.ends_with("/") { url = url[0u64..url.len() - 1u64].clone() }
     for i in 0u64..url.len() { if url.byte(i) < 32u8 || url.byte(i) == 127u8 { fail mono_kit.err("недопустимые символы в адресе загрузки") } }
-    let ok = url.starts_with("https://") || (!strict_https && (url.starts_with("http://") || url.starts_with("file://")))
-    if !ok { fail mono_kit.err("неподдерживаемая схема адреса загрузки: $url") }
+    if !(url.starts_with("https://") || (!strict_https && (url.starts_with("http://") || url.starts_with("file://")))) {
+        fail mono_kit.err("неподдерживаемая схема адреса загрузки: $url")
+    }
     url
 }
 
@@ -190,12 +184,13 @@ priv fn download_verified(url: str, dest: str, expected_sha: str, label: str, st
 
 pub fn extract_tar_gz_safe(archive_path: str, dest_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
     let .Some(tar_bin) = find_executable_in_path("tar") else { fail mono_kit.err("не найден tar для распаковки архива") }
-    let list_out = mono_kit.run_cmd(tar_bin, ["-tzf", archive_path.clone()], mono_kit.RunOptions { timeout_ms: DOWNLOAD_TIMEOUT_MS })?
-    if list_out.timed_out || list_out.exit_code != .Some(0u8) { fail mono_kit.err("не удалось прочитать оглавление архива: ${list_out.stderr.trim()}") }
-    let verb_out = mono_kit.run_cmd(tar_bin, ["-tvzf", archive_path.clone()], mono_kit.RunOptions { timeout_ms: DOWNLOAD_TIMEOUT_MS })?
-    if verb_out.timed_out || verb_out.exit_code != .Some(0u8) { fail mono_kit.err("не удалось проверить метаданные архива: ${verb_out.stderr.trim()}") }
-
-    let names: Vec<str> = []
+    let opts = mono_kit.RunOptions { timeout_ms: DOWNLOAD_TIMEOUT_MS }
+    let list_out = mono_kit.run_cmd(tar_bin, ["-tzf", archive_path.clone()], opts)?
+    let verb_out = mono_kit.run_cmd(tar_bin, ["-tvzf", archive_path.clone()], opts)?
+    if list_out.timed_out || list_out.exit_code != .Some(0u8) || verb_out.timed_out || verb_out.exit_code != .Some(0u8) {
+        fail mono_kit.err("не удалось проверить оглавление архива: ${list_out.stderr.trim()} ${verb_out.stderr.trim()}")
+    }
+    let (count, vcount) = (0u64, 0u64)
     for raw in list_out.stdout.split("\n") {
         if raw.is_empty() { continue }
         let name = if raw.ends_with("\r") { raw[0u64..raw.len() - 1u64].clone() } else { raw.clone() }
@@ -203,40 +198,16 @@ pub fn extract_tar_gz_safe(archive_path: str, dest_dir: str) needs { std.sys.Fs,
         while name.starts_with("./") { name = name[2u64..name.len()].clone() }
         while name.ends_with("/") { name = name[0u64..name.len() - 1u64].clone() }
         if !name.is_empty() && name != "." && !is_safe_rel_path(name) { fail mono_kit.err("архив содержит небезопасный путь вне папки выпуска: $raw") }
-        names.push(if name == "." { "" } else { move name })
+        count = count + 1u64
     }
-    let details: Vec<str> = []
     for raw in verb_out.stdout.split("\n") {
-        let l = if raw.ends_with("\r") { raw[0u64..raw.len() - 1u64].clone() } else { raw.clone() }
-        if !l.is_empty() { details.push(move l) }
+        if raw.is_empty() { continue }
+        let ft = raw.byte(0u64)
+        if (ft != 45u8 && ft != 100u8) || raw.contains(" link to ") { fail mono_kit.err("архив содержит запрещённый тип записи (ссылка или спецфайл): $raw") }
+        vcount = vcount + 1u64
     }
-    if names.is_empty() || names.len() != details.len() { fail mono_kit.err("архив пуст или его оглавление повреждено") }
-
-    let symlinks = Set.new<str>()
-    for i in 0u64..names.len() {
-        let rel = names[i]
-        let det = details[i]
-        let ft = det.byte(0u64)
-        if (ft != 45u8 && ft != 100u8 && ft != 108u8) || (ft == 45u8 && det.contains(" link to ")) {
-            fail mono_kit.err("неподдерживаемый тип записи в архиве: $rel")
-        }
-        if ft == 108u8 {
-            let .Ok(arrow) = (try det.find(" -> ")) else { fail mono_kit.err("не удалось разобрать ссылку в архиве: $rel") }
-            let target = det[arrow + 4u64..det.len()]
-            if rel.is_empty() || !validate_symlink_target(rel, target) { fail mono_kit.err("архив содержит ссылку наружу ($rel -> $target)") }
-            let _ = symlinks.insert(rel.clone())
-        }
-    }
-    for rel in names {
-        if rel.is_empty() { continue }
-        let parts = rel.split("/")
-        let cur = ""
-        for i in 0u64..(parts.len() - 1u64) {
-            cur = if cur.is_empty() { parts[i].clone() } else { "$cur/${parts[i]}" }
-            if symlinks.contains(cur) { fail mono_kit.err("архив пытается записать через символическую ссылку: $rel") }
-        }
-    }
-    let ext = mono_kit.run_cmd(tar_bin, ["-xzf", archive_path.clone(), "-C", dest_dir.clone()], mono_kit.RunOptions { timeout_ms: DOWNLOAD_TIMEOUT_MS })?
+    if count == 0u64 || count != vcount { fail mono_kit.err("архив пуст или его оглавление повреждено") }
+    let ext = mono_kit.run_cmd(tar_bin, ["-xzf", archive_path.clone(), "-C", dest_dir.clone()], opts)?
     if ext.timed_out || ext.exit_code != .Some(0u8) { fail mono_kit.err("не удалось распаковать архив: ${ext.stderr.trim()}") }
 }
 
@@ -254,17 +225,15 @@ pub fn compute_manifest_digest(manifest_val: std.json.Value) -> str fails { mono
         let .Some(v) = manifest_val.get_view(key) else { fail mono_kit.err("в манифесте выпуска отсутствует поле $key") }
         b.push(key, v.clone())
     }
-    mono_kit.digest_json(b.finish())
+    mono_kit.digest_json(b.finish())?
 }
 
 pub fn parse_and_validate_manifest(val: std.json.Value, expected_version: Option<str>, expected_commit: Option<str>) -> ParsedManifest fails { mono_kit.CmdError } {
     if !val.is_object() || mono_kit.json_u64(val, "schema") != .Some(RELEASE_STORE_SCHEMA) { fail mono_kit.err("некорректная схема манифеста выпуска") }
-    let tag = mono_kit.json_str(val, "tag") ?? ""
-    let version = mono_kit.json_str(val, "version") ?? ""
+    let (tag, version) = (mono_kit.json_str(val, "tag") ?? "", mono_kit.json_str(val, "version") ?? "")
     if version.is_empty() || version != normalize_version(version)? || tag != "v$version" { fail mono_kit.err("несовпадение tag ($tag) и version ($version) в манифесте") }
     if expected_version is .Some(ev) { if version != ev { fail mono_kit.err("версия манифеста ($version) не совпадает с запрошенной ($ev)") } }
-    let commit = std.text.ascii_lower_str(mono_kit.json_str(val, "commit") ?? "")
-    let tree = std.text.ascii_lower_str(mono_kit.json_str(val, "tree") ?? "")
+    let (commit, tree) = (std.text.ascii_lower_str(mono_kit.json_str(val, "commit") ?? ""), std.text.ascii_lower_str(mono_kit.json_str(val, "tree") ?? ""))
     if !is_commit_sha(commit) || tree.len() < 40u64 || tree.len() > 64u64 || !is_hex_len(tree, tree.len()) { fail mono_kit.err("неверный commit/tree в манифесте") }
     if expected_commit is .Some(ec) { if commit != std.text.ascii_lower_str(ec) { fail mono_kit.err("commit манифеста ($commit) не совпадает с ожидаемым ($ec)") } }
     if (mono_kit.json_str(val, "algorithm") ?? "sha1") != "sha1" { fail mono_kit.err("неподдерживаемый алгоритм хеширования манифеста") }
@@ -283,13 +252,10 @@ pub fn parse_and_validate_manifest(val: std.json.Value, expected_version: Option
     let .Some(fv) = val.get_view("files") else { fail mono_kit.err("в манифесте отсутствует карта files") }
     match fv.clone() {
         std.json.Value.Object { keys, values } => for i in 0u64..keys.len() {
-            let rel = keys[i]
-            let mode = mono_kit.json_str(values[i], "mode") ?? ""
-            let hash = std.text.ascii_lower_str(mono_kit.json_str(values[i], "hash") ?? "")
-            if !is_safe_rel_path(rel) || (mode != "100644" && mode != "100755" && mode != "120000") || !is_hex_len(hash, 40u64) {
-                fail mono_kit.err("некорректная запись файла в манифесте: $rel")
-            }
-            files.insert(rel.clone(), (mode, hash))
+            let rel = keys[i].clone()
+            let (mode, hash) = (mono_kit.json_str(values[i], "mode") ?? "", std.text.ascii_lower_str(mono_kit.json_str(values[i], "hash") ?? ""))
+            if !is_safe_rel_path(rel) || (mode != "100644" && mode != "100755") || !is_hex_len(hash, 40u64) { fail mono_kit.err("некорректная запись файла в манифесте: $rel") }
+            files.insert(rel, (mode, hash))
         },
         _ => fail mono_kit.err("files должен быть объектом"),
     }
@@ -301,20 +267,14 @@ pub fn parse_and_validate_manifest(val: std.json.Value, expected_version: Option
 priv fn check_manifest_file(base: str, rel: str, exp_mode: str, exp_hash: str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
     let full = std.path.join_in(.Posix, base, rel)
     let .Some(st) = mono_kit.lstat_opt(full) else { fail mono_kit.err("отсутствует файл выпуска: $rel") }
-    if st.kind == std.sys.FileKind.Symlink {
-        if exp_mode != "120000" { fail mono_kit.err("неверный тип файла $rel: ожидался $exp_mode") }
-        let target = std.sys.Fs.read_link(full) catch { e => fail mono_kit.io_err(e) }
-        if !validate_symlink_target(rel, target) || git_blob_sha1(std.bytes.of_str(target)) != exp_hash { fail mono_kit.err("некорректная ссылка $rel") }
-    } else if st.kind == std.sys.FileKind.File {
-        if exp_mode == "120000" { fail mono_kit.err("неверный тип файла $rel: ожидалась ссылка") }
-        if st.mode != 0u16 && (if (st.mode & 0x0040u16) != 0u16 { "100755" } else { "100644" }) != exp_mode { fail mono_kit.err("неверные права файла $rel") }
-        if git_blob_sha1(mono_kit.read_bytes(full)?) != exp_hash { fail mono_kit.err("не совпадает содержимое файла $rel") }
-    } else { fail mono_kit.err("неподдерживаемый тип объекта в выпуске: $rel") }
+    if st.kind != std.sys.FileKind.File { fail mono_kit.err("неподдерживаемый тип объекта (ссылка или не файл) в выпуске: $rel") }
+    if st.nlink > 1u64 { fail mono_kit.err("жёсткая ссылка в выпуске запрещена: $rel") }
+    if st.mode != 0u16 && (if (st.mode & 0x0040u16) != 0u16 { "100755" } else { "100644" }) != exp_mode { fail mono_kit.err("неверные права файла $rel") }
+    if git_blob_sha1(mono_kit.read_bytes(full)?) != exp_hash { fail mono_kit.err("не совпадает содержимое файла $rel") }
 }
 
 priv fn walk_strict_release(base: str, prefix: str, allowed_dirs: Set<str>, files: Map<str, (str, str)>, mut seen: Set<str>) needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    let entries = std.sys.Fs.list(if prefix.is_empty() { base.clone() } else { std.path.join_in(.Posix, base, prefix) }) catch { e => fail mono_kit.io_err(e) }
-    for entry in entries {
+    for entry in (std.sys.Fs.list(if prefix.is_empty() { base.clone() } else { std.path.join_in(.Posix, base, prefix) }) catch { e => fail mono_kit.io_err(e) }) {
         if prefix.is_empty() && entry.name == RELEASE_MANIFEST_FILE { continue }
         let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
         let .Some(st) = mono_kit.lstat_opt(std.path.join_in(.Posix, base, rel)) else { fail mono_kit.err("исчез файл при проверке: $rel") }
@@ -398,8 +358,7 @@ pub fn try_acquire_install_flock(releases_root: str, version: str, action: str) 
 }
 
 priv fn release_pointer_lock(lock_dir: str, holder_file: str, token: str) needs { std.sys.Fs } {
-    let mine = match read_regular_json_opt(holder_file) { .Some(v) => mono_kit.json_str(v, "token") == .Some(token.clone()), .None => true }
-    if mine { let _ = try mono_kit.remove_tree(lock_dir) }
+    if (match read_regular_json_opt(holder_file) { .Some(v) => mono_kit.json_str(v, "token") == .Some(token.clone()), .None => true }) { let _ = try mono_kit.remove_tree(lock_dir) }
 }
 
 priv fn is_pointer_stale(ex: Option<std.json.Value>, st: Option<std.sys.Stat>, boot: Option<str>, now: i64) -> bool needs { std.sys.Process } {
@@ -414,10 +373,8 @@ priv fn with_pointer_lock<R>(releases_root: str, body: || -> R fails E) -> R nee
     let lock_dir = std.path.join_in(.Posix, releases_root, POINTER_LOCK_DIR)
     let holder_file = std.path.join_in(.Posix, lock_dir, "holder.json")
     let reclaim_dir = std.path.join_in(.Posix, releases_root, ".$POINTER_LOCK_DIR.reclaim")
-    let pid = std.sys.Process.pid()
+    let (pid, boot, start_ns) = (std.sys.Process.pid(), mono_kit.current_boot_uuid(), std.sys.Clock.now())
     let token = "$pid:${nonce_hex()}"
-    let boot = mono_kit.current_boot_uuid()
-    let start_ns = std.sys.Clock.now()
     loop {
         match (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(lock_dir), mono_kit.MODE_DIR_PRIVATE)) {
             .Ok(_) => {
@@ -448,7 +405,7 @@ priv fn with_pointer_lock<R>(releases_root: str, body: || -> R fails E) -> R nee
 
 priv fn drop_dead_temp_dirs(releases_root: str) needs { std.sys.Fs, std.sys.Process } {
     let .Ok(entries) = (try std.sys.Fs.list(releases_root)) else { return }
-    let re = mono_kit.compile_re("^\\.(?:staging-[0-9a-f]{12}|dl)-([0-9]+)-[0-9a-f]+$") catch { mono_kit.CmdError { .. } => return }
+    let .Ok(re) = (try mono_kit.compile_re("^\\.(?:staging-[0-9a-f]{12}|dl)-([0-9]+)-[0-9a-f]+$")) else { return }
     for entry in entries {
         if re.captures(entry.name) is .Some(c) {
             if c.text(entry.name, 1u64) is .Some(ps) {
@@ -459,7 +416,22 @@ priv fn drop_dead_temp_dirs(releases_root: str) needs { std.sys.Fs, std.sys.Proc
     }
 }
 
-// --- Pointer switch, sequence.json & 24h retention ---
+priv fn is_commit_bound(releases_root: str, commit: str, target_dir: str) -> bool needs { std.sys.Fs } {
+    let bindings_dir = std.path.join_in(.Posix, releases_root, "bindings")
+    let .Ok(entries) = (try std.sys.Fs.list(bindings_dir)) else { return false }
+    let suffix = "/$commit"
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        if read_regular_json_opt(std.path.join_in(.Posix, bindings_dir, entry.name)) is .Some(b) {
+            let bc = std.text.ascii_lower_str(mono_kit.json_str(b, "commit") ?? "")
+            let br = mono_kit.json_str(b, "packRoot") ?? ""
+            if bc == commit || br == target_dir || br.ends_with(suffix) { return true }
+        }
+    }
+    false
+}
+
+// --- Pointer switch, sequence.json & 24h retention (preserves untracked pre-migration dirs for 24h) ---
 
 priv fn read_history(releases_root: str) -> Map<str, str> needs { std.sys.Fs } {
     let m = Map.new<str, str>()
@@ -476,18 +448,15 @@ priv fn write_history(releases_root: str, m: Map<str, str>) needs { std.sys.Fs, 
 }
 
 priv fn switch_pointer_locked(releases_root: str, manifest: ParsedManifest, pack_root: str, expected_seq: Option<u64>, expected_commit: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError } {
-    let cur_path = std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE)
-    let seq_path = std.path.join_in(.Posix, releases_root, SEQUENCE_FILE)
+    let (cur_path, seq_path) = (std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE), std.path.join_in(.Posix, releases_root, SEQUENCE_FILE))
     let existing = read_regular_json_opt(cur_path)
     let cur_seq = match existing { .Some(e) => mono_kit.json_u64(e, "sequence") ?? 0u64, .None => 0u64 }
     let cur_com = match existing { .Some(e) => std.text.ascii_lower_str(mono_kit.json_str(e, "commit") ?? ""), .None => "" }
     if expected_seq is .Some(es) { if cur_seq != es { fail mono_kit.err("указатель current.json изменился параллельно; повторите команду") } }
     if expected_commit is .Some(ec) { if cur_com != std.text.ascii_lower_str(ec) { fail mono_kit.err("указатель current.json изменился параллельно; повторите команду") } }
 
-    let last_seq = match read_regular_json_opt(seq_path) { .Some(s) => mono_kit.json_u64(s, "lastSequence") ?? 0u64, .None => 0u64 }
-    let next_seq = std.num.max(last_seq, cur_seq) + 1u64
+    let next_seq = std.num.max(match read_regular_json_opt(seq_path) { .Some(s) => mono_kit.json_u64(s, "lastSequence") ?? 0u64, .None => 0u64 }, cur_seq) + 1u64
     let now_iso = std.time.format_rfc3339(std.sys.Clock.wall())
-
     let sb = std.json.object()
     sb.push("schema", std.json.Value.from_u64(RELEASE_STORE_SCHEMA))
     sb.push("lastSequence", std.json.Value.from_u64(next_seq))
@@ -523,30 +492,33 @@ priv fn switch_pointer_locked(releases_root: str, manifest: ParsedManifest, pack
 
 pub fn prune_old_releases_locked(releases_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError } {
     let keep = Set.new<str>()
-    let now_ns = std.sys.Clock.wall().ns
+    let wall = std.sys.Clock.wall()
+    let (now_ns, now_iso) = (wall.ns, std.time.format_rfc3339(wall))
     if read_regular_json_opt(std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE)) is .Some(cur) {
         if mono_kit.json_str(cur, "commit") is .Some(c) { let _ = keep.insert(std.text.ascii_lower_str(c)) }
         if cur.get_view("previous") is .Some(p) { if mono_kit.json_str(p.clone(), "commit") is .Some(pc) { let _ = keep.insert(std.text.ascii_lower_str(pc)) } }
     }
-    let fresh = Map.new<str, str>()
-    for (k, ts_s) in read_history(releases_root).entries() {
-        if (try std.time.parse_rfc3339(ts_s)) is .Ok(ts) {
-            if now_ns - ts.ns <= RETENTION_WINDOW_NS { let _ = keep.insert(k.clone()); fresh.insert(k.clone(), ts_s.clone()) }
-        }
-    }
-    let removed: Vec<str> = []
+    let (old_hist, fresh, removed): (Map<str, str>, Map<str, str>, Vec<str>) = (read_history(releases_root), Map.new<str, str>(), [])
     for entry in (std.sys.Fs.list(releases_root) catch { e => fail mono_kit.io_err(e) }) {
         if entry.kind != std.sys.FileKind.Dir || !is_commit_sha(entry.name) { continue }
         let lc = std.text.ascii_lower_str(entry.name)
-        if !keep.contains(lc) { mono_kit.remove_tree(std.path.join_in(.Posix, releases_root, entry.name))?; removed.push(lc) }
+        match old_hist.lookup(lc) {
+            .Some(ts_s) => {
+                let within_24h = match (try std.time.parse_rfc3339(ts_s)) { .Ok(ts) => now_ns - ts.ns <= RETENTION_WINDOW_NS, .Err(_) => false }
+                if within_24h || keep.contains(lc) { fresh.insert(lc, ts_s.clone()) }
+                else { mono_kit.remove_tree(std.path.join_in(.Posix, releases_root, entry.name))?; removed.push(lc) }
+            },
+            // Untracked folder (e.g. first transition from old installer): adopt with current timestamp so open chats stay alive for 24h.
+            .None => fresh.insert(lc, now_iso.clone()),
+        }
     }
     write_history(releases_root, fresh)?
     removed
 }
 
-// --- Self-version delegation, CLI parsing & unified install/rollback ---
+// --- Self-version delegation with live streaming and SIGINT/SIGTERM/SIGHUP forwarding ---
 
-priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_https: bool, raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_https: bool, raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     if std.sys.Env.var("MONO_INSTALL_DELEGATED") == .Some(target_ver.clone()) { fail mono_kit.err("повторная делегация установки версии $target_ver") }
     let platform = detect_platform()?
     let bin_dir = std.path.join_in(.Posix, std.path.join_in(.Posix, mh, "bin"), target_ver)
@@ -559,24 +531,41 @@ priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_http
         std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(tmp_dir), mono_kit.MODE_DIR_PRIVATE) catch { e => fail mono_kit.io_err(e) }
         defer { let _ = try mono_kit.remove_tree(tmp_dir) }
         let asset = "mono-$target_ver-$platform"
-        let sums = std.path.join_in(.Posix, tmp_dir, "SHA256SUMS.txt")
-        let tmp_bin = std.path.join_in(.Posix, tmp_dir, asset)
+        let (sums, tmp_bin) = (std.path.join_in(.Posix, tmp_dir, "SHA256SUMS.txt"), std.path.join_in(.Posix, tmp_dir, asset))
         download_to_file("$base_url/v$target_ver/SHA256SUMS.txt", sums, strict_https)?
-        let exp = parse_expected_sha256(mono_kit.read_text(sums)?, asset)?
-        download_verified("$base_url/v$target_ver/$asset", tmp_bin, exp, asset, strict_https)?
+        download_verified("$base_url/v$target_ver/$asset", tmp_bin, parse_expected_sha256(mono_kit.read_text(sums)?, asset)?, asset, strict_https)?
         mono_posix.PosixOps.chmod(tmp_bin, MODE_EXEC) catch { std.os.Errno { code } => fail mono_kit.err("chmod не удался ($code)") }
         mono_kit.rename_path(tmp_bin, bin_path)?
         mono_kit.sync_dir(bin_dir)?
     }
     log_step("install", "передаём установку программе Mono $target_ver…")
-    let child_args: Vec<str> = ["install"]
-    for a in raw_args { child_args.push(a.clone()) }
-    let env = mono_kit.env_with_overrides([("MONO_VERSION", target_ver.clone()), ("MONO_INSTALL_DELEGATED", target_ver.clone())])
-    let out = mono_kit.run_cmd(bin_path, child_args, mono_kit.RunOptions { env: .Some(move env), timeout_ms: DOWNLOAD_TIMEOUT_MS })?
-    if !out.stderr.is_empty() { let _ = try std.sys.Stdio.write_err_bytes(out.stderr) }
-    if !out.stdout.is_empty() { mono_kit.write_out(out.stdout)? }
-    out.exit_code ?? 1u8
+    let child_env = mono_kit.env_with_overrides([("MONO_VERSION", target_ver.clone()), ("MONO_INSTALL_DELEGATED", target_ver.clone())])
+    if !std.sys.allows_native_spawn() {
+        let full_args: Vec<str> = ["install"]
+        for a in raw_args { full_args.push(a.clone()) }
+        let out = mono_kit.run_cmd(bin_path, full_args, mono_kit.RunOptions { env: .Some(child_env), timeout_ms: DOWNLOAD_TIMEOUT_MS })?
+        if !out.stderr.is_empty() { let _ = try std.sys.Stdio.write_err_bytes(out.stderr) }
+        if !out.stdout.is_empty() { mono_kit.write_out(out.stdout)? }
+        return out.exit_code ?? 1u8
+    }
+    let cmd = std.sys.command(bin_path)
+    std.sys.arg(mut cmd, "install")
+    for a in raw_args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(child_env)
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { e => fail mono_kit.io_err(e) }
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
+    loop {
+        if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) { child.abort(); return 128u8 + sig.number().to_u8() }
+        match (try child.wait_within(50_000_000u64)) {
+            .Ok(.Some(exit)) => { let _ = try child.close_exit(); return match exit { std.sys.Exit.Code { code } => code, std.sys.Exit.Signal { number } => 128u8 + number, _ => 1u8 } },
+            .Ok(.None) => (),
+            .Err(e) => { child.abort(); fail mono_kit.io_err(e) },
+        }
+    }
 }
+
+// --- Shared CLI parsing & unified install/rollback flow ---
 
 priv struct CliArgs { version: Option<str>, commit: Option<str>, codex_home: Option<str>, base_url: Option<str>, mono_home: Option<str>, help: bool }
 
@@ -614,21 +603,54 @@ priv fn resolve_mono_home_dir(explicit: Option<str>, home: str) -> str needs { s
     mono_kit.mono_home(home)?
 }
 
-priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+priv struct PointerSnap { seq: Option<u64>, commit: Option<str>, version: Option<str>, pack_root: Option<str>, prev_commit: Option<str>, is_legacy: bool }
+
+priv fn revert_applied_places(cmd: str, applied: Vec<PlaceTarget>, ctx: PlaceContext) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } {
+    let idx = applied.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if (try revert_place_target(applied[idx], ctx)) is .Err(re) { log_step(cmd, "не удалось откатить вход ${applied[idx].kind}: ${re.message}") }
+    }
+}
+
+priv fn read_pointer_under_lock(releases_root: str) -> PointerSnap needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    with_pointer_lock(releases_root, || {
+        let .Some(cur) = read_regular_json_opt(std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE)) else {
+            return PointerSnap { seq: .None, commit: .None, version: .None, pack_root: .None, prev_commit: .None, is_legacy: false }
+        }
+        let pack_root = mono_kit.json_str(cur, "packRoot")
+        let is_leg = match pack_root {
+            .Some(pr) => match read_regular_json_opt(std.path.join_in(.Posix, pr, RELEASE_MANIFEST_FILE)) { .Some(m) => mono_kit.json_str(m, "installer") != .Some(INSTALLER_MARKER), .None => false },
+            .None => false,
+        }
+        let prev_c: Option<str> = match cur.get_view("previous") { .Some(p) => mono_kit.json_str(p.clone(), "commit"), .None => .None }
+        PointerSnap {
+            seq: mono_kit.json_u64(cur, "sequence"),
+            commit: match mono_kit.json_str(cur, "commit") { .Some(c) => .Some(std.text.ascii_lower_str(c)), .None => .None },
+            version: mono_kit.json_str(cur, "version"),
+            pack_root,
+            prev_commit: match prev_c { .Some(c) => .Some(std.text.ascii_lower_str(c)), .None => .None },
+            is_legacy: is_leg,
+        }
+    })?
+}
+
+priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let cmd = if is_install { "install" } else { "rollback" }
     let home = mono_kit.home_dir()?
     let mh = resolve_mono_home_dir(args.mono_home, home)?
     let releases_root = std.path.join_in(.Posix, mh, "releases")
     let pointer_path = std.path.join_in(.Posix, releases_root, CURRENT_POINTER_FILE)
 
-    let target_ver = ""
-    let base_url = DEFAULT_RELEASE_BASE_URL
-    let strict_https = true
+    let (target_ver, base_url, strict_https) = ("", DEFAULT_RELEASE_BASE_URL, true)
     if is_install {
         let self_ver = resolve_version()
         target_ver = match args.version {
             .Some(v) => normalize_version(v)?,
             .None => if self_ver == "unknown" { fail mono_kit.err("укажите --version <версия> или задайте MONO_VERSION") } else { normalize_version(self_ver)? },
+        }
+        if is_legacy_version_le_0_114(target_ver) {
+            fail mono_kit.err("версия $target_ver вышла до нового установщика (в выпуске нет архива); если она сохранена на диске, вернитесь на неё командой `mono rollback --version $target_ver`")
         }
         if args.base_url is .Some(u) { base_url = validate_base_url(u, false)?; strict_https = false }
         else if std.sys.Env.var("MONO_RELEASE_BASE_URL") is .Some(u) { let t = u.trim(); if !t.is_empty() { base_url = validate_base_url(t, false)?; strict_https = false } }
@@ -640,64 +662,45 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     if plan.unsupported_reason is .Some(reason) { fail mono_kit.err(reason) }
     if plan.targets.is_empty() { fail mono_kit.err("не найдено ни одного места установки (нет команды codex в PATH и папки Codex)") }
 
-    // Resolve target commit & CAS before acquiring flock for rollback; stage from archive for install.
-    let cas_seq: Option<u64> = .None
-    let cas_commit: Option<str> = .None
-    let rb_commit = ""
-    if !is_install {
-        let .Some(cur) = read_regular_json_opt(pointer_path) else { fail mono_kit.err("откат невозможен: указатель current.json отсутствует") }
-        cas_seq = .Some(mono_kit.json_u64(cur, "sequence") ?? 0u64)
-        cas_commit = .Some(std.text.ascii_lower_str(mono_kit.json_str(cur, "commit") ?? ""))
-        rb_commit = if args.commit is .Some(c) {
-            let lc = std.text.ascii_lower_str(c.trim()); if !is_commit_sha(lc) { fail mono_kit.err("неверный commit SHA: $c") }; lc
-        } else if args.version is .Some(v) {
-            let nv = normalize_version(v)?
-            let found: Option<str> = .None
-            if (try std.sys.Fs.list(releases_root)) is .Ok(entries) {
-                for e in entries {
-                    if e.kind == std.sys.FileKind.Dir && is_commit_sha(e.name) {
-                        if (try verify_release_dir(std.path.join_in(.Posix, releases_root, e.name), .Some(e.name.clone()), VerifyMode.HeaderOnly)) is .Ok(m) {
-                            if m.version == nv { found = .Some(m.commit); break }
-                        }
-                    }
-                }
-            }
-            let .Some(fc) = found else { fail mono_kit.err("откат невозможен: версия $nv не найдена на диске в $releases_root") }
-            fc
-        } else {
-            let pc: Option<str> = match cur.get_view("previous") { .Some(p) => mono_kit.json_str(p.clone(), "commit"), .None => .None }
-            let .Some(c) = pc else { fail mono_kit.err("откат невозможен: в current.json нет предыдущей версии") }
-            std.text.ascii_lower_str(c)
-        }
-        target_ver = verify_release_dir(std.path.join_in(.Posix, releases_root, rb_commit), .Some(rb_commit.clone()), VerifyMode.HeaderOnly)?.version
-    }
-
-    log_step(cmd, if is_install { "ставим Mono $target_ver…" } else { "откатываемся на Mono $target_ver (${rb_commit[0u64..12u64]}) без скачивания…" })
-    let flock = try_acquire_install_flock(releases_root, target_ver, cmd)?
+    let lock_label = if is_install { target_ver.clone() } else if args.version is .Some(v) { v.clone() } else if args.commit is .Some(c) { c.clone() } else { "previous" }
+    let flock = try_acquire_install_flock(releases_root, lock_label, cmd)?
     defer flock.release()
+    let cur_snap = read_pointer_under_lock(releases_root)?
 
     let (manifest, target_dir, is_legacy) = if is_install {
+        log_step("install", "ставим Mono $target_ver…")
         drop_dead_temp_dirs(releases_root)
         let dl_dir = std.path.join_in(.Posix, releases_root, ".dl-${std.sys.Process.pid()}-${nonce_hex()}")
         std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dl_dir), mono_kit.MODE_DIR_PRIVATE) catch { e => fail mono_kit.io_err(e) }
         defer { let _ = try mono_kit.remove_tree(dl_dir) }
 
-        let sums_file = std.path.join_in(.Posix, dl_dir, "SHA256SUMS.txt")
-        let m_asset = "mono-$target_ver-manifest.json"
-        let a_asset = "mono-$target_ver-pack.tar.gz"
-        let m_dl = std.path.join_in(.Posix, dl_dir, m_asset)
-        let a_dl = std.path.join_in(.Posix, dl_dir, a_asset)
+        let (m_asset, a_asset) = ("mono-$target_ver-manifest.json", "mono-$target_ver-pack.tar.gz")
+        let (sums_file, m_dl, a_dl) = (std.path.join_in(.Posix, dl_dir, "SHA256SUMS.txt"), std.path.join_in(.Posix, dl_dir, m_asset), std.path.join_in(.Posix, dl_dir, a_asset))
         log_step("install", "скачиваем контрольные суммы и манифест выпуска v$target_ver…")
         download_to_file("$base_url/v$target_ver/SHA256SUMS.txt", sums_file, strict_https)?
         let sums = mono_kit.read_text(sums_file)?
-        let exp_m = parse_expected_sha256(sums, m_asset)?
+        download_verified("$base_url/v$target_ver/$m_asset", m_dl, parse_expected_sha256(sums, m_asset)?, m_asset, strict_https)?
         let exp_a = parse_expected_sha256(sums, a_asset)?
-        download_verified("$base_url/v$target_ver/$m_asset", m_dl, exp_m, m_asset, strict_https)?
         let mval = mono_kit.read_json(m_dl)?
         let parsed = parse_and_validate_manifest(mval, .Some(target_ver.clone()), .None)?
 
         let tdir = std.path.join_in(.Posix, releases_root, parsed.commit)
-        let ready = if mono_kit.lstat_opt(tdir).is_some() { let _ = verify_release_dir(tdir, .Some(parsed.commit.clone()), VerifyMode.FilesOnly)?; true } else { false }
+        let ready = false
+        if mono_kit.lstat_opt(tdir).is_some() {
+            match (try verify_release_dir(tdir, .Some(parsed.commit.clone()), VerifyMode.FilesOnly)) {
+                .Ok(_) => ready = true,
+                .Err(ve) => {
+                    if cur_snap.commit == .Some(parsed.commit.clone()) {
+                        fail mono_kit.err("папка текущей версии ${parsed.version} (${parsed.commit[0u64..12u64]}) повреждена (${ve.message}); выполните `mono rollback` и повторите `mono install ${parsed.version}`")
+                    }
+                    if is_commit_bound(releases_root, parsed.commit, tdir) {
+                        fail mono_kit.err("повреждённая папка версии ${parsed.version} (${parsed.commit[0u64..12u64]}) занята открытыми сессиями; завершите их или удалите папку вручную и повторите `mono install ${parsed.version}`")
+                    }
+                    log_step("install", "папка версии ${parsed.commit[0u64..12u64]} повреждена — пересобираем заново…")
+                    mono_kit.remove_tree(tdir)?
+                },
+            }
+        }
         if !ready {
             log_step("install", "скачиваем и проверяем архив $a_asset…")
             download_verified("$base_url/v$target_ver/$a_asset", a_dl, exp_a, a_asset, strict_https)?
@@ -721,34 +724,73 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
         }
         (parsed, tdir, false)
     } else {
+        if cur_snap.commit.is_none() { fail mono_kit.err("откат невозможен: указатель current.json отсутствует") }
+        let rb_commit = if args.commit is .Some(c) {
+            let lc = std.text.ascii_lower_str(c.trim()); if !is_commit_sha(lc) { fail mono_kit.err("неверный commit SHA: $c") }; lc
+        } else if args.version is .Some(v) {
+            let (nv, found): (str, Option<str>) = (normalize_version(v)?, .None)
+            if (try std.sys.Fs.list(releases_root)) is .Ok(entries) {
+                for e in entries {
+                    if e.kind == std.sys.FileKind.Dir && is_commit_sha(e.name) {
+                        if (try verify_release_dir(std.path.join_in(.Posix, releases_root, e.name), .Some(e.name.clone()), VerifyMode.HeaderOnly)) is .Ok(m) {
+                            if m.version == nv { found = .Some(m.commit); break }
+                        }
+                    }
+                }
+            }
+            let .Some(fc) = found else { fail mono_kit.err("откат невозможен: версия $nv не найдена на диске в $releases_root") }
+            fc
+        } else {
+            let .Some(pc) = cur_snap.prev_commit else { fail mono_kit.err("откат невозможен: в current.json нет предыдущей версии") }
+            pc
+        }
         let tdir = std.path.join_in(.Posix, releases_root, rb_commit)
         let parsed = verify_release_dir(tdir, .Some(rb_commit.clone()), VerifyMode.FilesOnly)?
-        let leg = parsed.installer != .Some(INSTALLER_MARKER)
-        (parsed, tdir, leg)
+        log_step("rollback", "откатываемся на Mono ${parsed.version} (${rb_commit[0u64..12u64]}) без скачивания…")
+        (parsed, tdir, parsed.installer != .Some(INSTALLER_MARKER))
     }
 
-    let real_pack = std.sys.Fs.resolve(target_dir) catch { std.sys.IoError { .. } => target_dir.clone() }
+    let real_pack = (try std.sys.Fs.resolve(target_dir)).ok() ?? target_dir.clone()
     let ctx = PlaceContext {
         home, mono_home: mh, releases_root: releases_root.clone(), pointer_path, pack_root: real_pack.clone(),
-        version: manifest.version.clone(), commit: manifest.commit.clone(), is_legacy_target: is_legacy, codex_home_override: args.codex_home.clone(),
+        version: manifest.version.clone(), commit: manifest.commit.clone(), is_legacy_target: is_legacy,
+        codex_home_override: args.codex_home.clone(), prev_version: cur_snap.version, prev_commit: cur_snap.commit.clone(),
+        prev_pack_root: cur_snap.pack_root, prev_is_legacy: cur_snap.is_legacy,
     }
-    let outcomes: Vec<PlaceOutcome> = []
+    let (applied, raw_outcomes, warnings): (Vec<PlaceTarget>, Vec<PlaceOutcome>, Vec<str>) = ([], [], [])
     for target in plan.targets {
         log_step(cmd, "обновляем вход ${target.kind} (${target.place})…")
-        outcomes.push(apply_place_target(target, ctx)?)
+        match (try apply_place_target(target, ctx)) {
+            .Ok(out) => {
+                if out.warning is .Some(w) { log_step(cmd, "предупреждение (${target.kind}): $w"); warnings.push(w.clone()) }
+                else { applied.push(target.clone()) }
+                raw_outcomes.push(move out)
+            },
+            .Err(e) => { revert_applied_places(cmd, applied, ctx); fail e },
+        }
     }
     log_step(cmd, "переключаем указатель current.json…")
-    let pruned = with_pointer_lock(releases_root, || {
-        switch_pointer_locked(releases_root, manifest, real_pack, cas_seq, cas_commit)?
-        if is_install { prune_old_releases_locked(releases_root)? } else { [] }
-    })?
-    if !pruned.is_empty() { log_step(cmd, "убрано старых версий: ${pruned.len()}") }
+    let (cas_seq, cas_commit): (Option<u64>, Option<str>) = if is_install { (.None, .None) } else { (cur_snap.seq, cur_snap.commit) }
+    if (try with_pointer_lock(releases_root, || { switch_pointer_locked(releases_root, manifest, real_pack, cas_seq, cas_commit)? })) is .Err(e) {
+        revert_applied_places(cmd, applied, ctx)
+        fail e
+    }
+    // Post-switch pruning is best-effort: never turn an already-switched install into a failure.
+    if is_install {
+        match (try with_pointer_lock(releases_root, || { prune_old_releases_locked(releases_root)? })) {
+            .Ok(pruned) => if !pruned.is_empty() { log_step("install", "убрано старых версий: ${pruned.len()}") },
+            .Err(pe) => log_step("install", "предупреждение: не удалось убрать старые версии: ${pe.message}"),
+        }
+    }
+    let outcomes: Vec<PlaceOutcome> = []
+    for i in 0u64..plan.targets.len() { outcomes.push(verify_place_target(plan.targets[i], raw_outcomes[i].clone(), ctx)) }
+    let machines = apply_remote_machines(ctx, is_install)?
     log_step(cmd, "готово: Mono ${manifest.version} (${manifest.commit[0u64..12u64]}) → ${outcomes[0u64].kind} (${outcomes[0u64].place}).")
-    emit_report(if is_install { "installed" } else { "rolled-back" }, manifest.version, manifest.commit, outcomes, "")?
+    emit_report(if is_install { "installed" } else { "rolled-back" }, manifest.version, manifest.commit, outcomes, std.text.join(warnings, "; "), machines)?
     0u8
 }
 
-priv fn run_cmd_entry(is_install: bool, usage: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } {
+priv fn run_cmd_entry(is_install: bool, usage: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
     let cmd = if is_install { "install" } else { "rollback" }
     let parsed = parse_cli_args(args, is_install) catch {
         e => { std.sys.Stdio.eprintln("mono $cmd: ${e.message}"); let _ = try emit_report("stopped", "", "", [], e.message); return e.code }
@@ -769,10 +811,10 @@ priv fn run_cmd_entry(is_install: bool, usage: str, args: Vec<str>) -> u8 needs 
     }
 }
 
-pub fn run_install(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } {
+pub fn run_install(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
     run_cmd_entry(true, "Usage: mono install [version] [--version <ver>] [--codex-home <dir>] [--mono-home <dir>] [--base-url <url>]\n", args)
 }
 
-pub fn run_rollback(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } {
+pub fn run_rollback(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
     run_cmd_entry(false, "Usage: mono rollback [--commit <sha>] [--version <ver>] [--codex-home <dir>] [--mono-home <dir>]\n", args)
 }

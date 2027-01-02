@@ -8,7 +8,7 @@ import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
 import { cleanGitEnv, readReleaseTree } from "../../scripts/pack-tree.mjs";
 import { RELEASE_STORE_SCHEMA, computeManifestDigest } from "../../scripts/pack-releases.mjs";
-import { SURFACE_REVISION, isMain, requireWorkingGit } from "../../scripts/runtime.mjs";
+import { isMain, requireWorkingGit } from "../../scripts/runtime.mjs";
 
 const TAG_RE = /^v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)$/;
 
@@ -51,16 +51,24 @@ export function buildReleasePack({ repo, tag, outDir, env = process.env }) {
 
   const gitEnv = cleanGitEnv(env);
   const gitBin = requireWorkingGit(gitEnv);
-  const commitIsoRaw = execFileSync(
+  const gitShow = (args) => execFileSync(
     gitBin,
-    ["-C", repoDir, "-c", "core.fsmonitor=false", "-c", "advice.graftFileDeprecated=false", "show", "-s", "--format=%cI", expected.sha],
+    ["-C", repoDir, "-c", "core.fsmonitor=false", "-c", "advice.graftFileDeprecated=false", ...args],
     { env: gitEnv, encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] },
-  ).trim();
+  );
+  const commitIsoRaw = gitShow(["show", "-s", "--format=%cI", expected.sha]).trim();
   const commitDate = new Date(commitIsoRaw);
   if (Number.isNaN(commitDate.getTime())) {
     throw new Error(`invalid commit timestamp for ${expected.sha}: ${commitIsoRaw}`);
   }
   const publishedAt = commitDate.toISOString();
+
+  const runtimeSource = gitShow(["show", `${expected.sha}:scripts/runtime.mjs`]);
+  const revMatch = /export\s+const\s+SURFACE_REVISION\s*=\s*(\d+)\s*;/.exec(runtimeSource);
+  if (!revMatch || !Number.isSafeInteger(Number(revMatch[1])) || Number(revMatch[1]) <= 0) {
+    throw new Error(`invalid or missing SURFACE_REVISION in ${expected.sha}:scripts/runtime.mjs`);
+  }
+  const surfaceRevision = Number(revMatch[1]);
 
   const files = {};
   for (const [rel, meta] of [...expected.tree.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
@@ -76,7 +84,7 @@ export function buildReleasePack({ repo, tag, outDir, env = process.env }) {
     commit: expected.sha.toLowerCase(),
     tree: expected.treeSha.toLowerCase(),
     algorithm: expected.algorithm,
-    surfaceRevision: SURFACE_REVISION,
+    surfaceRevision,
     entryPaths: {
       skills: "skills",
       references: "references",

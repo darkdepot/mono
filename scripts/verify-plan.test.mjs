@@ -287,7 +287,9 @@ test("MONO-1542: build-release-pack.mjs builds deterministic pack archive and ma
 
   const repo = path.join(scratch, "repo");
   fs.mkdirSync(path.join(repo, "skills", "idea"), { recursive: true });
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
   fs.writeFileSync(path.join(repo, "VERSION"), "0.115.0\n");
+  fs.writeFileSync(path.join(repo, "scripts", "runtime.mjs"), "export const SURFACE_REVISION = 9;\n");
   fs.writeFileSync(path.join(repo, "skills", "idea", "SKILL.md"), "# Idea 0.115.0\n");
   const git = (args) => {
     const r = spawnSync("git", ["-C", repo, ...args], {
@@ -302,9 +304,10 @@ test("MONO-1542: build-release-pack.mjs builds deterministic pack archive and ma
   git(["commit", "-m", "v0.115.0"]);
   const tagCommit = git(["rev-parse", "HEAD"]);
   git(["tag", "v0.115.0"]);
-  // Advance HEAD past the tag to prove build-release-pack reads the tag commit, not HEAD.
+  // Advance HEAD past the tag (including SURFACE_REVISION) to prove build-release-pack reads the tag commit, not HEAD or running code.
   fs.writeFileSync(path.join(repo, "VERSION"), "0.116.0\n");
-  git(["add", "VERSION"]);
+  fs.writeFileSync(path.join(repo, "scripts", "runtime.mjs"), "export const SURFACE_REVISION = 10;\n");
+  git(["add", "VERSION", "scripts/runtime.mjs"]);
   git(["commit", "-m", "later commit on HEAD"]);
 
   const out1 = path.join(scratch, "out1");
@@ -313,6 +316,7 @@ test("MONO-1542: build-release-pack.mjs builds deterministic pack archive and ma
   const r2 = buildReleasePack({ repo, tag: "v0.115.0", outDir: out2 });
   assert.equal(r1.commit, tagCommit);
   assert.equal(r1.version, "0.115.0");
+  assert.equal(r1.manifest.surfaceRevision, 9, "surfaceRevision must come from the tag commit, not HEAD or running checkout");
   assert.deepEqual(fs.readFileSync(r1.archivePath), fs.readFileSync(r2.archivePath), "archive must be byte-deterministic");
   assert.deepEqual(fs.readFileSync(r1.manifestPath), fs.readFileSync(r2.manifestPath), "manifest must be byte-deterministic");
 
@@ -525,6 +529,36 @@ process.exit(0);
   assert.notEqual(c5.res.status, 0, "mismatched published asset must fail");
   assert.match(c5.res.stderr, /SHA-256 mismatch/);
   assert.equal(c5.calls.some((a) => a[1] === "upload" || a[1] === "edit"), false);
+
+  // 6. Legacy published tag with 4 matching binaries and 4-line SHA256SUMS.txt (pre-pack release): succeeds cleanly with no upload/edit.
+  const legacyBinaryNames = names.slice(0, 4);
+  const legacySumsBuf = Buffer.from(`${legacyBinaryNames.map((n) => `${sha(contents.get(n))}  ${n}`).join("\n")}\n`);
+  const c6 = runCase("published-legacy-4-line", {
+    exists: true,
+    isDraft: false,
+    assets: [
+      ...legacyBinaryNames.map((n) => ({ name: n, digest: `sha256:${sha(contents.get(n))}` })),
+      { name: "SHA256SUMS.txt", digest: `sha256:${sha(legacySumsBuf)}` },
+    ],
+    downloads: { "SHA256SUMS.txt": legacySumsBuf.toString("base64") },
+  });
+  assert.equal(c6.res.status, 0, c6.res.stderr);
+  assert.equal(c6.calls.some((a) => a[1] === "upload" || a[1] === "create" || a[1] === "edit"), false, "legacy published release must not be modified");
+
+  // 7. Tampered 4-line SHA256SUMS.txt on legacy release must still fail.
+  const badLegacySums = Buffer.from(`${legacyBinaryNames.map((n) => `${"0".repeat(64)}  ${n}`).join("\n")}\n`);
+  const c7 = runCase("published-legacy-4-line-bad", {
+    exists: true,
+    isDraft: false,
+    assets: [
+      ...legacyBinaryNames.map((n) => ({ name: n, digest: `sha256:${sha(contents.get(n))}` })),
+      { name: "SHA256SUMS.txt", digest: `sha256:${sha(badLegacySums)}` },
+    ],
+    downloads: { "SHA256SUMS.txt": badLegacySums.toString("base64") },
+  });
+  assert.notEqual(c7.res.status, 0, "tampered legacy 4-line SHA256SUMS.txt must fail");
+  assert.match(c7.res.stderr, /SHA-256 mismatch/);
+  assert.equal(c7.calls.some((a) => a[1] === "upload" || a[1] === "edit"), false);
 });
 
 test("MONO-1476: verify.mjs skips bin/mono and native parity explicitly without Blood locally (re-entering --rerun-failed), runs ordinary docs tests, fails in CI, and warms once", (t) => {

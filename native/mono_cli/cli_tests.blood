@@ -1,7 +1,7 @@
 namespace mono_cli
 
 test "cli help and version ignore foreign cwd VERSION and use MONO_VERSION or binary path" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         assert dispatch(["--help"]) == 0u8
         let help_out = std.sys.Stdio.Capture.stdout_text()?
         assert help_out.contains("docs-check")
@@ -51,7 +51,7 @@ test "cli version prefers release asset name and cache dir over nearby VERSION" 
 }
 
 test "cli rejects missing and unknown commands with code 2" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         assert dispatch([]) == 2u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("missing command")
 

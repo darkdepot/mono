@@ -17,7 +17,7 @@ priv fn setup_valid_pack(root: str) needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 test "validate-plugin accepts valid decoupled versions and resolves local vs root paths" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         setup_valid_pack("/pack")?
         assert dispatch(["validate-plugin", "--root", "/pack"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()? == "Plugin manifests and skill paths verified.\n"
@@ -40,7 +40,7 @@ test "validate-plugin accepts valid decoupled versions and resolves local vs roo
 }
 
 test "validate-plugin rejects invalid semver, broken manifests, root plugin.json, and escapes" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         setup_valid_pack("/pack")?
         write_mem("/pack/VERSION", "bad-ver\n")?
         write_mem("/pack/.claude-plugin/plugin.json", "{broken")?
@@ -64,7 +64,7 @@ test "validate-plugin rejects invalid semver, broken manifests, root plugin.json
 }
 
 test "validate-plugin supports help, omitted skills default, and rejects unknown flags" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, mono_posix.MockPosixOps } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         assert dispatch(["validate-plugin", "--help"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono validate-plugin")
 

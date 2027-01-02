@@ -61,8 +61,9 @@ if (!match) fail(`invalid release tag: ${tag}`);
 const ver = match[1];
 if (!fs.existsSync(notesFile)) fail(`notes file not found: ${notesFile}`);
 
+const binaryNames = PLATFORMS.map((p) => `mono-${ver}-${p}`);
 const assetNames = [
-  ...PLATFORMS.map((p) => `mono-${ver}-${p}`),
+  ...binaryNames,
   `mono-${ver}-pack.tar.gz`,
   `mono-${ver}-manifest.json`,
   "SHA256SUMS.txt",
@@ -125,17 +126,58 @@ const remoteByName = new Map(release.assets.map((a) => [a.name, a]));
 const present = assetNames.filter((n) => remoteByName.has(n));
 const missing = assetNames.filter((n) => !remoteByName.has(n));
 
+function isMatchingLegacyFourLineSums(text, expectedBinarySums) {
+  const entries = new Map();
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (!m) return false;
+    const hash = m[1].toLowerCase();
+    const name = m[2];
+    if (entries.has(name) && entries.get(name) !== hash) return false;
+    entries.set(name, hash);
+  }
+  if (entries.size !== expectedBinarySums.size) return false;
+  for (const [name, expected] of expectedBinarySums.entries()) {
+    if (entries.get(name) !== expected) return false;
+  }
+  return true;
+}
+
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-publish-check-"));
+let legacyFourLineRelease = false;
 try {
   for (const name of present) {
     const publishedSha = remoteSha256(tag, remoteByName.get(name), tmpDir);
     const expectedSha = localSums.get(name);
     if (publishedSha !== expectedSha) {
+      if (
+        name === "SHA256SUMS.txt"
+        && !remoteByName.has(`mono-${ver}-pack.tar.gz`)
+        && !remoteByName.has(`mono-${ver}-manifest.json`)
+        && binaryNames.every((b) => remoteByName.has(b))
+      ) {
+        const dest = path.join(tmpDir, name);
+        if (!fs.existsSync(dest)) {
+          runGhOrFail(["release", "download", tag, "--pattern", "SHA256SUMS.txt", "--output", dest]);
+        }
+        const expectedBinarySums = new Map(binaryNames.map((b) => [b, localSums.get(b)]));
+        if (isMatchingLegacyFourLineSums(fs.readFileSync(dest, "utf8"), expectedBinarySums)) {
+          legacyFourLineRelease = true;
+          continue;
+        }
+      }
       fail(`published asset ${name} SHA-256 mismatch: published=${publishedSha}, built=${expectedSha}; refusing to overwrite`);
     }
   }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
+if (legacyFourLineRelease) {
+  console.log(`Legacy release ${tag} is already published with 4 matching binaries and 4-line SHA256SUMS.txt; nothing to upload.`);
+  process.exit(0);
 }
 
 if (missing.length === 0) {
