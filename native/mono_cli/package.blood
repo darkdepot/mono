@@ -6,6 +6,7 @@ Package {
         Dep { name: "mono_posix", allow_ffi: true }
         Dep { name: "mono_kit" }
         Dep { name: "mono_settings" }
+        Dep { name: "mono_github" }
         Dep { name: "mono_sim_seats", caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

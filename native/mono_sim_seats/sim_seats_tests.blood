@@ -425,7 +425,7 @@ test "corrupt or mistyped ticket/meta fields refuse without modifying DB; dir pr
                 let parsed = std.json.Value.parse(cur_body)?
                 let tampered = jset(move parsed, "generation", bad_gen.clone())?.encode()
                 saved_g2 = tampered.clone()
-                let _ = db.exec_params("UPDATE tickets SET body = ? WHERE id = ?", [bsqlite.OwnedVal.text(tampered), bsqlite.OwnedVal.text(id_g2.clone())])?
+                let _ = db.exec_params("UPDATE tickets SET body = ? WHERE id = ?", [bsqlite.OwnedVal.text(tampered), bsqlite.OwnedVal.text(id_g2)])?
             }
             assert (try request(inp5, d5, .Some(me), mut ctx5)).is_err()
             {

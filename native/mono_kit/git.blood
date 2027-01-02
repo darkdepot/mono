@@ -103,3 +103,26 @@ pub fn require_working_git() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     let .Some(git) = plan.git_bin else { fail err("нужен рабочий git в PATH (полный Xcode не требуется)") }
     if plan.bypassed_shim { git } else { "git" }
 }
+
+// When macOS has an unbacked /usr/bin/git shim ahead of a working git in PATH, return an env
+// with that working git's directory inserted immediately before the first bypassed shim so child
+// programs (such as gh) never hit the Apple stub. Returns .None when PATH needs no adjustment.
+pub fn with_working_git_path(extra_overrides: Vec<(str, str)> = []) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let overrides = extra_overrides.clone()
+    let plan = inspect_working_git_path()
+    if plan.bypassed_shim && plan.first_shim_index >= 0i64 {
+        if plan.git_bin is .Some(gb) {
+            if (try std.path.parent_in(.Posix, gb)) is .Ok(git_dir) {
+                let idx = plan.first_shim_index.to_u64()
+                let next: Vec<str> = []
+                for i in 0u64..plan.dirs.len() {
+                    if i == idx { next.push(git_dir.clone()) }
+                    next.push(plan.dirs[i].clone())
+                }
+                overrides.push(("PATH", std.text.join(next, ":")))
+            }
+        }
+    }
+    if overrides.is_empty() { return .None }
+    .Some(env_with_overrides(overrides, []))
+}
