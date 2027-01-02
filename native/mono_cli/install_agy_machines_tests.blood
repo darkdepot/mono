@@ -1,0 +1,1432 @@
+namespace mono_cli
+
+priv fn write_exec_script(root: str, path: str, body: str) needs { std.sys.Fs, std.sys.Env, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    assert_in_temp_inst(root, path)
+    mono_kit.write_atomic_text(path, body, 493u32, false)?
+    mono_posix.PosixOps.chmod(path, 493u32) catch { std.os.Errno { code } => fail mono_kit.err("chmod failed ($code)") }
+}
+
+priv fn write_mock_agy(root: str, path: str, fail_on_version: str = "", list_log: str = "") needs { std.sys.Fs, std.sys.Env, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let log_line = if list_log.is_empty() { "" } else { "    printf 'list\\n' >> '${list_log}'\n" }
+    let script = "#!/bin/sh\nset -eu\nplug=\"$$HOME/.gemini/config/plugins/mono\"\ncase \"$$1 $$2\" in\n  'plugin install')\n    src=\"$$3\"\n    ver=\"$$(tr -d '\\r\\n' < \"$$src/VERSION\")\"\n    if [ -n '${fail_on_version}' ] && [ \"$$ver\" = '${fail_on_version}' ]; then\n      echo \"agy busy on $$ver\" >&2\n      exit 1\n    fi\n    rm -rf \"$$plug\"\n    mkdir -p \"$$plug\"\n    cp -R \"$$src/.\" \"$$plug/\"\n    exit 0\n    ;;\n  'plugin uninstall')\n    rm -rf \"$$plug\"\n    exit 0\n    ;;\n  'plugin list')\n${log_line}    if [ -f \"$$plug/VERSION\" ]; then\n      ver=\"$$(tr -d '\\r\\n' < \"$$plug/VERSION\")\"\n      printf '[{\"name\":\"mono\",\"version\":\"%s\",\"enabled\":true,\"path\":\"%s\"}]\\n' \"$$ver\" \"$$plug\"\n    else\n      printf '[]\\n'\n    fi\n    exit 0\n    ;;\nesac\necho \"unexpected agy args: $$*\" >&2\nexit 2\n"
+    write_exec_script(root, path, script)?
+}
+
+priv fn build_fixture_release_with_launcher(
+    repo_base: str,
+    version: str,
+    commit: str,
+    skill_body: str,
+    launcher_body: str,
+    bin_asset_path: Option<str> = .None,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    let rel_dir = std.path.join_in(.Posix, repo_base, "v$version")
+    mono_kit.durable_dir(rel_dir)?
+    let ver_bytes = std.bytes.of_str("$version\n")
+    let skill_bytes = std.bytes.of_str(skill_body)
+    let bin_bytes = std.bytes.of_str(launcher_body)
+
+    let tar: Vec<u8> = []
+    append_tar_entry(mut tar, "VERSION", 420u64, 48u8, "", ver_bytes)
+    append_tar_entry(mut tar, "skills/idea/SKILL.md", 420u64, 48u8, "", skill_bytes)
+    append_tar_entry(mut tar, "bin/mono", 493u64, 48u8, "", bin_bytes)
+    let gz = finish_tar_gz(mut tar)
+
+    let files_b = std.json.object()
+    for (rel, mode, data) in [("VERSION", "100644", ver_bytes), ("skills/idea/SKILL.md", "100644", skill_bytes), ("bin/mono", "100755", bin_bytes)] {
+        let fb = std.json.object()
+        fb.push("mode", std.json.Value.Str { value: mode.clone() })
+        fb.push("hash", std.json.Value.Str { value: git_blob_sha1(data) })
+        files_b.push(rel, fb.finish())
+    }
+    let ep = std.json.object()
+    for (k, v) in [("skills", "skills"), ("versionFile", "VERSION")] {
+        ep.push(k, std.json.Value.Str { value: v.clone() })
+    }
+    let core = std.json.object()
+    core.push("schema", std.json.Value.from_u64(1u64))
+    core.push("tag", std.json.Value.Str { value: "v$version" })
+    core.push("version", std.json.Value.Str { value: version.clone() })
+    core.push("commit", std.json.Value.Str { value: commit.clone() })
+    core.push("tree", std.json.Value.Str { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })
+    core.push("algorithm", std.json.Value.Str { value: "sha1" })
+    core.push("surfaceRevision", std.json.Value.from_u64(6u64))
+    core.push("entryPaths", ep.finish())
+    core.push("files", files_b.finish())
+    let core_val = core.finish()
+    let digest = mono_kit.digest_json(core_val)?
+    let m = mono_kit.json_set_field(move core_val, "manifestSha256", std.json.Value.Str { value: move digest })?
+    let manifest_text = mono_kit.format_json_pretty(m)
+
+    let (m_name, a_name) = ("mono-$version-manifest.json", "mono-$version-pack.tar.gz")
+    mono_kit.write_atomic_text(std.path.join_in(.Posix, rel_dir, m_name), manifest_text, mono_kit.MODE_FILE_PUBLIC, false)?
+    mono_kit.write_atomic_bytes(std.path.join_in(.Posix, rel_dir, a_name), gz, mono_kit.MODE_FILE_PUBLIC, false)?
+    let sums = "${mono_kit.sha256_str(manifest_text)}  $m_name\n${mono_kit.sha256_bytes(gz)}  $a_name\n"
+    if bin_asset_path is .Some(src_bin) {
+        let plat = detect_platform()?
+        let b_name = "mono-$version-$plat"
+        let b_bytes = mono_kit.read_bytes(src_bin)?
+        mono_kit.write_atomic_bytes(std.path.join_in(.Posix, rel_dir, b_name), b_bytes, 493u32, false)?
+        sums = "${sums}${mono_kit.sha256_bytes(b_bytes)}  $b_name\n"
+    }
+    mono_kit.write_atomic_text(std.path.join_in(.Posix, rel_dir, "SHA256SUMS.txt"), sums, mono_kit.MODE_FILE_PUBLIC, false)?
+}
+
+priv fn find_place_by_kind(report: std.json.Value, kind: str) -> Option<std.json.Value> {
+    let .Some(pv) = report.get_view("places") else { return .None }
+    match pv.to_owned() {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                if mono_kit.json_str(items[i], "kind") == .Some(kind.clone()) {
+                    return .Some(items[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn find_machine_by_name(report: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Some(mv) = report.get_view("machines") else { return .None }
+    match mv.to_owned() {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                if mono_kit.json_str(items[i], "name") == .Some(name.clone()) {
+                    return .Some(items[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn count_non_empty_lines(text: str) -> u64 {
+    let n: u64 = 0u64
+    for raw in text.split("\n") {
+        if !raw.trim().is_empty() { n = n + 1u64 }
+    }
+    n
+}
+
+test "antigravity: opt-in on first install, single list call, auto-update, rollback, failure rules, and Codex-absent hint" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-agy-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let mirror = dir.join("mirror")?
+        let list_log = "$root/agy-list.log"
+        assert_in_temp_inst(root, home)
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(fake_bin)?
+        for t in ["curl", "tar", "gzip", "cp", "rm", "mkdir", "tr"] { link_host_tool(fake_bin, t)? }
+
+        let c1 = "1111111111111111111111111111111111111111"
+        let c2 = "2222222222222222222222222222222222222222"
+        build_fixture_release(mirror, "0.116.0", c1, "# v116\n")?
+        build_fixture_release(mirror, "0.117.0", c2, "# v117\n")?
+
+        let agy_plug = agy_plugin_dir(home)
+
+        // 1. Without agy and with Codex: even on TTY, never asks about Antigravity and never creates ~/.gemini
+        write_exec_script(root, "$fake_bin/codex", "#!/bin/sh\necho codex\n")?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+            std.sys.Stdio.Capture.set_tty(true)
+
+            assert run_install([]) == 0u8
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("Antigravity")
+            assert !mono_kit.exists_follow("$home/.gemini")
+
+            // 2. Add agy in ~/.local/bin/agy: Mono is ALREADY installed (current.json exists), so TTY must NOT ask about Antigravity!
+            let local_bin = "$home/.local/bin"
+            std.sys.Fs.make_dir_all(local_bin)?
+            write_mock_agy(root, "$local_bin/agy", "", list_log)?
+            let ptr_path = "$home/.mono/releases/current.json"
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("y\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert !prompt_agy_first_install(home, ptr_path)
+            assert run_install([]) == 0u8
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("Установить Mono в Antigravity")
+            let j_skip = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert find_place_by_kind(j_skip, "antigravity").is_none()
+            assert !mono_kit.exists_follow(agy_plug)
+
+            // 3. First install (before current.json exists): delegated child never reads TTY; interactive TTY asks once ("нет" skips, "да" installs and calls `agy plugin list` ONCE)
+            mono_kit.remove_file_if_exists(ptr_path)?
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Env.Test.set("MONO_INSTALL_DELEGATED", "0.116.0")
+            assert !prompt_agy_first_install(home, ptr_path)
+            std.sys.Env.Test.unset("MONO_INSTALL_DELEGATED")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Stdio.Capture.clear_stdout()
+            assert prompt_agy_first_install(home, ptr_path)
+            std.sys.Stdio.Capture.feed_text("нет\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_install([]) == 0u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Установить Mono в Antigravity")
+            assert !mono_kit.exists_follow(agy_plug)
+
+            // Remove current.json to test first-install "да" on TTY
+            mono_kit.remove_file_if_exists(ptr_path)?
+            mono_kit.remove_file_if_exists(list_log)?
+            std.sys.Stdio.Capture.feed_text("да\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_install([]) == 0u8
+            let j_tty_yes = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            let .Some(agy_p1) = find_place_by_kind(j_tty_yes, "antigravity") else { assert false; return }
+            assert mono_kit.json_str(agy_p1, "actual") == .Some("0.116.0")
+            assert agy_p1.get_view("verified") == .Some(std.json.Value.Bool { value: true })
+            assert mono_kit.read_text("$agy_plug/VERSION")?.trim() == "0.116.0"
+            assert count_non_empty_lines(mono_kit.read_text(list_log)?) == 1u64
+
+            // 4. Subsequent upgrade to 0.117.0 WITHOUT --antigravity (non-TTY): auto-updates Antigravity!
+            std.sys.Stdio.Capture.set_tty(false)
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            let j_up = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            let .Some(agy_p2) = find_place_by_kind(j_up, "antigravity") else { assert false; return }
+            assert mono_kit.json_str(agy_p2, "actual") == .Some("0.117.0")
+            assert agy_p2.get_view("verified") == .Some(std.json.Value.Bool { value: true })
+            assert mono_kit.read_text("$agy_plug/VERSION")?.trim() == "0.117.0"
+
+            // 5. Rollback WITHOUT --antigravity returns Antigravity to 0.116.0!
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Env.Test.unset("MONO_RELEASE_BASE_URL")
+            assert run_rollback([]) == 0u8
+            let j_rb = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_rb, "outcome") == .Some("rolled-back")
+            let .Some(agy_rb) = find_place_by_kind(j_rb, "antigravity") else { assert false; return }
+            assert mono_kit.json_str(agy_rb, "actual") == .Some("0.116.0")
+            assert agy_rb.get_view("verified") == .Some(std.json.Value.Bool { value: true })
+            assert mono_kit.read_text("$agy_plug/VERSION")?.trim() == "0.116.0"
+
+            // 6. Antigravity failure does NOT cancel Codex: Codex stays installed at 0.117.0, Antigravity marked unverified
+            write_mock_agy(root, "$local_bin/agy", "0.117.0")?
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            let j_fail = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_fail, "outcome") == .Some("installed")
+            let .Some(codex_ok) = find_place_by_kind(j_fail, "codex") else { assert false; return }
+            assert codex_ok.get_view("verified") == .Some(std.json.Value.Bool { value: true })
+            assert mono_kit.json_str(codex_ok, "actual") == .Some("0.117.0")
+            let .Some(agy_bad) = find_place_by_kind(j_fail, "antigravity") else { assert false; return }
+            assert agy_bad.get_view("verified") == .Some(std.json.Value.Bool { value: false })
+            assert mono_kit.json_str(agy_bad, "actual") == .Some("0.116.0")
+            assert (mono_kit.json_str(agy_bad, "reason") ?? "").contains("agy busy")
+            assert (mono_kit.json_str(j_fail, "reason") ?? "").contains("agy busy")
+        }
+
+        // 7. Blocker 3: When ONLY Antigravity is present and `agy plugin install` fails, `current.json` must NOT move and outcome is `stopped`!
+        let home2 = dir.join("home-agy-only")?
+        let fake_bin2 = dir.join("fake-bin-agy-only")?
+        assert_in_temp_inst(root, home2)
+        assert_in_temp_inst(root, fake_bin2)
+        std.sys.Fs.make_dir_all(home2)?
+        std.sys.Fs.make_dir_all(fake_bin2)?
+        for t in ["curl", "tar", "gzip", "cp", "rm", "mkdir", "tr"] { link_host_tool(fake_bin2, t)? }
+        write_mock_agy(root, "$fake_bin2/agy", "0.117.0")?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home2)
+            std.sys.Env.Test.set("PATH", fake_bin2)
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+
+            assert run_install([]) == 1u8
+            let j_hint = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_hint, "outcome") == .Some("stopped")
+            let hint_r = mono_kit.json_str(j_hint, "reason") ?? ""
+            assert hint_r.contains("Antigravity") && hint_r.contains("--antigravity")
+
+            // Clean first install of 0.116.0 succeeds
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install(["--antigravity"]) == 0u8
+            let j_only = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_only, "outcome") == .Some("installed")
+            let cur_before = mono_kit.read_json("$home2/.mono/releases/current.json")?
+            assert mono_kit.json_str(cur_before, "version") == .Some("0.116.0")
+
+            // Upgrade to 0.117.0 fails in agy (only place) -> outcome MUST be stopped, exit 1, current.json MUST stay on 0.116.0!
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            let j_only_fail = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_only_fail, "outcome") == .Some("stopped")
+            assert (mono_kit.json_str(j_only_fail, "reason") ?? "").contains("agy busy")
+            let .Some(agy_only_bad) = find_place_by_kind(j_only_fail, "antigravity") else { assert false; return }
+            assert agy_only_bad.get_view("verified") == .Some(std.json.Value.Bool { value: false })
+            let cur_after = mono_kit.read_json("$home2/.mono/releases/current.json")?
+            assert mono_kit.json_str(cur_after, "version") == .Some("0.116.0")
+            assert mono_kit.json_u64(cur_after, "sequence") == mono_kit.json_u64(cur_before, "sequence")
+        }
+    }
+}
+
+test "machines helpers: quoting, legacy args filtering, unset MONO_BIN, timeout >= 15 min, and MONO_UPDATE_THIS_MACHINE_ONLY bypass" {
+    assert REMOTE_SSH_TIMEOUT_MS >= 900_000u64
+    assert shell_quote("it's $$PATH $(evil)") == "'it'\\''s $$PATH $(evil)'"
+
+    let filtered = filter_machine_args([
+        "--root", "/old/root",
+        "--config=/old/cfg.json",
+        "--watcher-config", "/old/w.json",
+        "--profile", "/remote/claude",
+        "--codex-home", "/remote/it's codex",
+    ])
+    assert filtered.len() == 4u64
+    assert filtered[0u64] == "--profile"
+    assert filtered[1u64] == "/remote/claude"
+    assert filtered[2u64] == "--codex-home"
+    assert filtered[3u64] == "/remote/it's codex"
+
+    let spec = MachineSpec {
+        ssh: "mac-second",
+        args: ["--root", "/skip/r", "--config", "/skip/c", "--watcher-config", "/skip/w", "--codex-home", "/my's dir"],
+        path: "/opt/my's bin",
+    }
+    let ctx = PlaceContext {
+        home: "/tmp/h", mono_home: "/tmp/h/.mono", releases_root: "/tmp/h/.mono/releases",
+        pointer_path: "/tmp/h/.mono/releases/current.json", pack_root: "/tmp/h/.mono/releases/aaa",
+        version: "0.116.0", commit: "1111111111111111111111111111111111111111",
+        is_legacy_target: false, codex_home_override: .None, include_agy: true,
+    }
+    let script = build_remote_script(spec, "#!/bin/sh\necho ok\n", ctx, true, "0.116.0", "abcd1234")
+    assert script.contains("unset MONO_BIN MONO_INSTALL_DELEGATED MONO_INSTALL_AGY_PROMPT || :")
+    assert script.contains("export MONO_UPDATE_THIS_MACHINE_ONLY=1")
+    assert script.contains("export PATH='/opt/my'\\''s bin':\"$$PATH\"")
+    assert script.contains("'/my'\\''s dir'")
+    assert !script.contains("/skip/r") && !script.contains("/skip/c") && !script.contains("/skip/w")
+    assert !script.contains("--no-antigravity")
+    assert !script.contains("--antigravity")
+
+    let ctx_explicit_agy = PlaceContext {
+        home: "/tmp/h", mono_home: "/tmp/h/.mono", releases_root: "/tmp/h/.mono/releases",
+        pointer_path: "/tmp/h/.mono/releases/current.json", pack_root: "/tmp/h/.mono/releases/aaa",
+        version: "0.116.0", commit: "1111111111111111111111111111111111111111",
+        is_legacy_target: false, codex_home_override: .None, include_agy: true, remote_include_agy: true,
+    }
+    assert build_remote_script(spec, "#!/bin/sh\necho ok\n", ctx_explicit_agy, true, "0.116.0", "abcd1234").contains("--antigravity")
+
+    let ctx_skip = PlaceContext {
+        home: "/tmp/h", mono_home: "/tmp/h/.mono", releases_root: "/tmp/h/.mono/releases",
+        pointer_path: "/tmp/h/.mono/releases/current.json", pack_root: "/tmp/h/.mono/releases/aaa",
+        version: "0.116.0", commit: "1111111111111111111111111111111111111111",
+        is_legacy_target: false, codex_home_override: .None, skip_agy: true,
+    }
+    assert build_remote_script(spec, "#!/bin/sh\necho ok\n", ctx_skip, true, "0.116.0", "abcd1234").contains("--no-antigravity")
+    assert build_remote_script(spec, "#!/bin/sh\necho ok\n", ctx_skip, false, "0.116.0", "abcd1234").contains("--no-antigravity")
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-mach-skip-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mh = dir.path()
+        mono_kit.write_atomic_text("$mh/machines.json", "NOT-JSON{{{", 384u32, false)?
+        provide { std.sys.Env.Test } {
+            assert (try read_machines_file(mh)).is_err()
+            std.sys.Env.Test.set(LOCAL_ONLY_ENV, "1")
+            assert read_machines_file(mh)?.is_empty()
+        }
+    }
+}
+
+test "remote machines via fake ssh: legacy machines.json, unreachable host + retry, mutual loop guard, concurrent overlap barrier, rollback retry hint, and timeout" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-mach-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home_a = dir.join("home-a")?
+        let home_b = dir.join("home-b")?
+        let home_c = dir.join("home-c")?
+        let fake_bin = dir.join("fake-bin")?
+        let extra_bin = dir.join("it's extra bin")?
+        let mirror = dir.join("mirror")?
+        let calls_log = "$root/ssh-calls.log"
+        let offline_flag = "$root/b-offline"
+        let barrier_dir = "$root/barrier"
+        assert_in_temp_inst(root, home_a)
+        for d in [home_a.clone(), home_b.clone(), home_c.clone(), fake_bin.clone(), extra_bin.clone()] { std.sys.Fs.make_dir_all(d)? }
+        for t in ["curl", "tar", "gzip", "mktemp", "chmod", "mkdir", "rm", "cat", "sleep"] { link_host_tool(fake_bin, t)? }
+        write_exec_script(root, "$fake_bin/codex", "#!/bin/sh\necho codex\n")?
+
+        write_exec_script(root, "$extra_bin/remote-tool", "#!/bin/sh\necho tool-ok\n")?
+
+        // Fixture bin/mono shipped inside the release pack: checks unset MONO_BIN, MONO_UPDATE_THIS_MACHINE_ONLY, PATH, args, and emits installer/rollback JSON.
+        let missing_rb_flag = "$root/b-missing-rollback-dir"
+        let stub_launcher = "#!/bin/sh\nset -eu\n[ -z \"$${MONO_BIN:-}\" ] || { echo 'stale MONO_BIN leaked' >&2; exit 10; }\n[ \"$$MONO_UPDATE_THIS_MACHINE_ONLY\" = '1' ] || { echo 'missing MONO_UPDATE_THIS_MACHINE_ONLY' >&2; exit 11; }\nmkdir -p \"$$HOME/.mono/remote-state\"\nprintf '%s\\n' \"$$*\" > \"$$HOME/.mono/remote-state/args.txt\"\nif command -v remote-tool >/dev/null 2>&1; then printf 'yes\\n' > \"$$HOME/.mono/remote-state/had-path.txt\"; fi\nif [ \"$$1\" = 'rollback' ]; then\n  if [ -f '${missing_rb_flag}' ]; then\n    printf '{\"outcome\":\"stopped\",\"version\":\"\",\"commit\":\"\",\"places\":[],\"reason\":\"каталог выпуска отсутствует: %s/.mono/releases/1111111111111111111111111111111111111111\",\"machines\":[]}\\n' \"$$HOME\"\n    exit 1\n  fi\n  printf '{\"outcome\":\"rolled-back\",\"version\":\"0.116.0\",\"commit\":\"1111111111111111111111111111111111111111\",\"places\":[{\"kind\":\"codex\",\"place\":\"%s/.codex\",\"expected\":\"0.116.0\",\"actual\":\"0.116.0\",\"verified\":true}],\"reason\":\"\",\"machines\":[]}\\n' \"$$HOME\"\nelse\n  printf '{\"outcome\":\"installed\",\"version\":\"%s\",\"commit\":\"1111111111111111111111111111111111111111\",\"places\":[{\"kind\":\"codex\",\"place\":\"%s/.codex\",\"expected\":\"%s\",\"actual\":\"%s\",\"verified\":true}],\"reason\":\"\",\"machines\":[]}\\n' \"$$MONO_VERSION\" \"$$HOME\" \"$$MONO_VERSION\" \"$$MONO_VERSION\"\nfi\n"
+
+        let c1 = "1111111111111111111111111111111111111111"
+        let c2 = "2222222222222222222222222222222222222222"
+        build_fixture_release_with_launcher(mirror, "0.116.0", c1, "# v116\n", stub_launcher)?
+        build_fixture_release_with_launcher(mirror, "0.117.0", c2, "# v117\n", stub_launcher)?
+
+        // Fake ssh: verifies BatchMode=yes, injects stale MONO_BIN to confirm remote script unsets it, and supports deterministic rendezvous overlap barrier.
+        let fake_ssh = "#!/bin/sh\nset -eu\nbatch=0\nhost=''\nwhile [ \"$$#\" -gt 0 ]; do\n  case \"$$1\" in\n    -o) [ \"$$2\" = 'BatchMode=yes' ] && batch=1; shift 2 ;;\n    --) shift; host=\"$$1\"; shift; break ;;\n    *) shift ;;\n  esac\ndone\n[ \"$$batch\" = '1' ] || { echo 'BatchMode=yes required' >&2; exit 20; }\ncmd=\"$$1\"\nprintf '%s\\n' \"$$host\" >> '${calls_log}'\nwait_peer() {\n  mine=\"$$1\"; peer=\"$$2\"; saw=\"$$3\"\n  [ -d '${barrier_dir}' ] || return 0\n  printf '1\\n' > \"${barrier_dir}/$$mine\"\n  i=0\n  while [ ! -f \"${barrier_dir}/$$peer\" ] && [ \"$$i\" -lt 250 ]; do sleep 0.02; i=$$((i + 1)); done\n  [ -f \"${barrier_dir}/$$peer\" ] && printf '1\\n' > \"${barrier_dir}/$$saw\"\n}\ncase \"$$host\" in\n  host-b)\n    if [ -f '${offline_flag}' ]; then echo 'ssh: connect to host host-b: Operation timed out' >&2; exit 255; fi\n    wait_peer b-started c-started b-saw-c\n    export HOME='${home_b}' SHELL=/bin/sh PATH=/usr/bin:/bin MONO_BIN=/stale/old/mono\n    exec /bin/sh -c \"$$cmd\"\n    ;;\n  host-c)\n    wait_peer c-started b-started c-saw-b\n    export HOME='${home_c}' SHELL=/bin/sh PATH=/usr/bin:/bin MONO_BIN=/stale/old/mono\n    exec /bin/sh -c \"$$cmd\"\n    ;;\n  host-hang)\n    sleep 10\n    exit 0\n    ;;\n  *)\n    echo \"unknown host: $$host\" >&2\n    exit 255\n    ;;\nesac\n"
+        write_exec_script(root, "$fake_bin/ssh", fake_ssh)?
+
+        std.sys.Fs.make_dir_all("$home_a/.mono")?
+        std.sys.Fs.make_dir_all("$home_b/.mono")?
+        let machines_a = "[{\"ssh\":\"host-b\",\"args\":[\"--root\",\"/old/root\",\"--config\",\"/old/cfg.json\",\"--watcher-config\",\"/old/w.json\",\"--profile\",\"/remote/claude-p\"],\"path\":${std.json.encode(extra_bin)}},{\"ssh\":\"host-c\",\"args\":[],\"path\":\"\"}]\n"
+        mono_kit.write_atomic_text("$home_a/.mono/machines.json", machines_a, 384u32, false)?
+        mono_kit.write_atomic_text("$home_b/.mono/machines.json", "[{\"ssh\":\"host-a\",\"args\":[],\"path\":\"\"}]\n", 384u32, false)?
+
+        // 1. host-b offline, host-c reachable -> local install stays installed, exit code 1, host-b named with reason, host-c installed
+        mono_kit.write_atomic_text(offline_flag, "1\n", 384u32, false)?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home_a)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+
+            assert run_install([]) == 1u8
+            let j1 = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j1, "outcome") == .Some("installed")
+            assert mono_kit.json_str(j1, "version") == .Some("0.116.0")
+            let .Some(mb1) = find_machine_by_name(j1, "host-b") else { assert false; return }
+            assert mono_kit.json_str(mb1, "outcome") == .Some("stopped")
+            assert (mono_kit.json_str(mb1, "reason") ?? "").contains("Operation timed out")
+            let .Some(mc1) = find_machine_by_name(j1, "host-c") else { assert false; return }
+            assert mono_kit.json_str(mc1, "outcome") == .Some("installed")
+            assert mono_kit.json_str(mc1, "version") == .Some("0.116.0")
+
+            // 2. host-b back online + rendezvous barrier proves true concurrent overlap (no wall-clock check!), exit 0, no loop to host-a
+            mono_kit.remove_file_if_exists(offline_flag)?
+            mono_kit.remove_file_if_exists(calls_log)?
+            std.sys.Fs.make_dir_all(barrier_dir)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            assert mono_kit.is_file_follow("$barrier_dir/b-saw-c") && mono_kit.is_file_follow("$barrier_dir/c-saw-b")
+            mono_kit.remove_tree(barrier_dir)?
+
+            let j2 = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j2, "outcome") == .Some("installed")
+            let .Some(mb2) = find_machine_by_name(j2, "host-b") else { assert false; return }
+            assert mono_kit.json_str(mb2, "outcome") == .Some("installed")
+            assert mono_kit.json_str(mb2, "version") == .Some("0.116.0")
+            assert mono_kit.read_text("$home_b/.mono/remote-state/had-path.txt")?.trim() == "yes"
+            let remote_args = mono_kit.read_text("$home_b/.mono/remote-state/args.txt")?
+            assert !remote_args.contains("--root") && !remote_args.contains("--config") && !remote_args.contains("--watcher-config")
+            assert remote_args.contains("--profile /remote/claude-p")
+            let calls = mono_kit.read_text(calls_log)?
+            assert calls.contains("host-b") && calls.contains("host-c") && !calls.contains("host-a")
+
+            // 2b. Explicit --no-antigravity is forwarded to remote machines too
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install(["--no-antigravity"]) == 0u8
+            let remote_args_no_agy = mono_kit.read_text("$home_b/.mono/remote-state/args.txt")?
+            assert remote_args_no_agy.contains("--no-antigravity")
+
+            // 3. Upgrade to 0.117.0, take host-b offline, rollback -> answer gives exact `mono rollback --version 0.116.0` retry command!
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            mono_kit.write_atomic_text(offline_flag, "1\n", 384u32, false)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_rollback([]) == 1u8
+            let j_rb_fail = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_rb_fail, "outcome") == .Some("rolled-back")
+            assert mono_kit.json_str(j_rb_fail, "version") == .Some("0.116.0")
+            assert (mono_kit.json_str(j_rb_fail, "reason") ?? "").contains("mono rollback --version 0.116.0")
+
+            // Repeat with exact `mono rollback --version 0.116.0` once host-b is online -> keeps 0.116.0 locally and delivers rollback to host-b!
+            mono_kit.remove_file_if_exists(offline_flag)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_rollback(["--version", "0.116.0"]) == 0u8
+            let j_rb_ok = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_rb_ok, "outcome") == .Some("rolled-back")
+            assert mono_kit.json_str(j_rb_ok, "version") == .Some("0.116.0")
+            let .Some(mb_rb) = find_machine_by_name(j_rb_ok, "host-b") else { assert false; return }
+            assert mono_kit.json_str(mb_rb, "outcome") == .Some("rolled-back")
+
+            // 3b. QA #4: rollback when remote host does NOT have the previous release dir on disk -> suggests `mono install 0.116.0` (not `mono rollback --version`), and running it installs 0.116.0 everywhere!
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            mono_kit.write_atomic_text(missing_rb_flag, "1\n", 384u32, false)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_rollback([]) == 1u8
+            let j_rb_miss = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_rb_miss, "outcome") == .Some("rolled-back")
+            let r_miss = mono_kit.json_str(j_rb_miss, "reason") ?? ""
+            assert r_miss.contains("mono install 0.116.0") && !r_miss.contains("mono rollback --version 0.116.0")
+            // Run the suggested command `mono install 0.116.0` -> succeeds cleanly on both A and remote hosts!
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install(["0.116.0"]) == 0u8
+            let j_rb_fix = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_rb_fix, "outcome") == .Some("installed")
+            assert mono_kit.json_str(j_rb_fix, "version") == .Some("0.116.0")
+            let .Some(mb_fix) = find_machine_by_name(j_rb_fix, "host-b") else { assert false; return }
+            assert mono_kit.json_str(mb_fix, "outcome") == .Some("installed")
+            assert mono_kit.json_str(mb_fix, "version") == .Some("0.116.0")
+            mono_kit.remove_file_if_exists(missing_rb_flag)?
+
+            // 4. Timeout aborts hanging ssh cleanly and returns exit_code 1
+            mono_kit.write_atomic_text("$home_a/.mono/machines.json", "[{\"ssh\":\"host-hang\",\"args\":[],\"path\":\"\"}]\n", 384u32, false)?
+            let tctx = PlaceContext {
+                home: home_a.clone(), mono_home: "$home_a/.mono", releases_root: "$home_a/.mono/releases",
+                pointer_path: "$home_a/.mono/releases/current.json", pack_root: "$home_a/.mono/releases/$c1",
+                version: "0.116.0", commit: c1.clone(), is_legacy_target: false, codex_home_override: .None,
+            }
+            let tres = run_remote_machines_with_timeout(tctx, true, 300u64)
+            assert tres.exit_code == 1u8 && tres.machines.len() == 1u64
+            let tj = mono_kit.parse_json(tres.machines[0u64])?
+            assert mono_kit.json_str(tj, "name") == .Some("host-hang")
+            assert (mono_kit.json_str(tj, "reason") ?? "").contains("превышено время ожидания")
+
+            // 5. Broken machines.json leaves local install intact with outcome=installed and exit code 1
+            mono_kit.write_atomic_text("$home_a/.mono/machines.json", "{\"not\":\"a-list\"}\n", 384u32, false)?
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            let j_broken = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_broken, "outcome") == .Some("installed")
+            let .Some(mb_err) = find_machine_by_name(j_broken, "") else { assert false; return }
+            assert (mono_kit.json_str(mb_err, "reason") ?? "").contains("machines.json")
+        }
+    }
+}
+
+test "review #1162 fixes: missing archive in SHA256SUMS, keep corrupted dir until download succeeds, single-version corruption advice" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-r1162-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let mirror = dir.join("mirror")?
+        let releases = "$home/.mono/releases"
+        assert_in_temp_inst(root, home)
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(fake_bin)?
+        for t in ["curl", "tar", "gzip"] { link_host_tool(fake_bin, t)? }
+        write_exec_script(root, "$fake_bin/codex", "#!/bin/sh\necho codex\n")?
+
+        let c1 = "1111111111111111111111111111111111111111"
+        let c2 = "2222222222222222222222222222222222222222"
+        build_fixture_release(mirror, "0.116.0", c1, "# v116\n")?
+        build_fixture_release(mirror, "0.117.0", c2, "# v117\n", true)?
+
+        std.sys.Fs.make_dir_all("$mirror/v0.115.0")?
+        mono_kit.write_atomic_text(
+            "$mirror/v0.115.0/SHA256SUMS.txt",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  mono-0.115.0-macos-arm64\n",
+            420u32,
+            false,
+        )?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+
+            std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
+            assert run_install([]) == 1u8
+            let j115 = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j115, "outcome") == .Some("stopped")
+            assert mono_kit.json_str(j115, "version") == .Some("0.115.0")
+            let r115 = mono_kit.json_str(j115, "reason") ?? ""
+            assert r115.contains("SHA256SUMS.txt") && r115.contains("mono rollback")
+
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install(["0.115.0"]) == 1u8
+            let j115_del = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j115_del, "outcome") == .Some("stopped")
+            assert (mono_kit.json_str(j115_del, "reason") ?? "").contains("SHA256SUMS.txt")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            mono_kit.write_atomic_text("$releases/$c1/VERSION", "corrupted\n", 420u32, false)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            let j_sole = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_sole, "outcome") == .Some("stopped")
+            let r_sole = mono_kit.json_str(j_sole, "reason") ?? ""
+            assert !r_sole.contains("mono rollback") && r_sole.contains("рабочим способом")
+            mono_kit.write_atomic_text("$releases/$c1/VERSION", "0.116.0\n", 420u32, false)?
+
+            std.sys.Fs.make_dir_all("$releases/$c2")?
+            mono_kit.write_atomic_text("$releases/$c2/sentinel.txt", "keep-until-download-ok\n", 420u32, false)?
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            assert mono_kit.read_text("$releases/$c2/sentinel.txt")? == "keep-until-download-ok\n"
+
+            build_fixture_release(mirror, "0.117.0", c2, "# v117\n")?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            assert !mono_kit.exists_follow("$releases/$c2/sentinel.txt")
+            assert mono_kit.read_text("$releases/$c2/VERSION")?.trim() == "0.117.0"
+        }
+    }
+}
+
+priv fn find_blood_bin() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if find_executable_in_path("blood") is .Some(b) { return .Some(move b) }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        let cand = std.path.join_in(.Posix, h, ".blood/bin/blood")
+        if mono_kit.is_file_follow(cand) { return .Some(move cand) }
+    }
+    .None
+}
+
+priv fn spawn_in_pty(
+    script_bin: str,
+    argv: Vec<str>,
+    env: Vec<str>,
+    timeout_ms: u64,
+) -> std.sys.IoChild needs { std.sys.Process } fails { mono_kit.CmdError } {
+    let cmd = std.sys.command(script_bin)
+    if std.os.macos() {
+        std.sys.arg(mut cmd, "-q")
+        std.sys.arg(mut cmd, "/dev/null")
+        for a in argv { std.sys.arg(mut cmd, a) }
+    } else {
+        let quoted: Vec<str> = []
+        for a in argv { quoted.push(shell_quote(a)) }
+        std.sys.arg(mut cmd, "-qec")
+        std.sys.arg(mut cmd, std.text.join(quoted, " "))
+        std.sys.arg(mut cmd, "/dev/null")
+    }
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail mono_kit.io_err(e) }
+}
+
+priv struct PtyDelegationCase {
+    script_bin: str,
+    bin_116: str,
+    mirror: str,
+    home: str,
+    fake_bin: str,
+    answer: str,
+}
+
+priv fn run_pty_delegation_case(c: PtyDelegationCase) -> u8 needs { std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let tmp_dir = std.path.parent_in(.Posix, c.home) catch { NotFound {} => "/tmp" }
+    let env: Vec<str> = ["HOME=${c.home}", "PATH=${c.fake_bin}", "TMPDIR=$tmp_dir"]
+    let argv: Vec<str> = [c.bin_116.clone(), "install", "0.117.0", "--base-url", "file://${c.mirror}"]
+    let child = spawn_in_pty(c.script_bin, argv, env, 25_000u64)?
+    let out_buf = std.bytes.Bytes.new()
+    let sent = false
+    let deadline = std.sys.Clock.now() + 20_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        match (try child.read_stdout_within(mut out_buf, 50_000_000u64)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        if !sent {
+            let text = decode_buf_lossy(out_buf)
+            if text.contains("[y/N]:") {
+                child.write_all(std.bytes.of_str("${c.answer}\n")) catch { e => { child.abort(); fail mono_kit.io_err(e) } }
+                sent = true
+            }
+        }
+        if (try child.try_wait()) is .Ok(.Some(_)) {
+            child.close_stdin()
+            let out = child.close() catch { e => fail mono_kit.io_err(e) }
+            let code = match out.status { std.sys.Exit.Code { code } => code, _ => 1u8 }
+            if !sent { fail mono_kit.err("Antigravity prompt was never shown on PTY: ${decode_buf_lossy(out_buf)}${out.stdout}") }
+            return code
+        }
+    }
+    child.abort()
+    fail mono_kit.err("PTY delegation timed out / hung (sent=$sent): ${decode_buf_lossy(out_buf)}")
+}
+
+priv fn wait_pids_dead(ssh_pid: u64, gc_pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let dead_deadline = std.sys.Clock.now() + 3_000_000_000u64
+    while std.sys.Clock.now() < dead_deadline {
+        let alive1 = ssh_pid > 0u64 && is_pid_alive(ssh_pid)
+        let alive2 = gc_pid > 0u64 && is_pid_alive(gc_pid)
+        if !alive1 && !alive2 { return true }
+        std.time.sleep(std.time.millis(30i64))
+    }
+    if ssh_pid > 0u64 && is_pid_alive(ssh_pid) { match (try std.sys.Process.kill(ssh_pid, 9i32)) { .Ok(_) => (), .Err(_) => () } }
+    if gc_pid > 0u64 && is_pid_alive(gc_pid) { match (try std.sys.Process.kill(gc_pid, 9i32)) { .Ok(_) => (), .Err(_) => () } }
+    false
+}
+
+priv fn wait_pair_pids_file(path: str, timeout_ms: u64) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if (try mono_kit.read_text(path)) is .Ok(raw) {
+            let parts = raw.trim().split(" ")
+            if parts.len() == 2u64 {
+                let (p1, p2): (Option<u64>, Option<u64>) = (try std.text.parse_u64(parts[0u64]), try std.text.parse_u64(parts[1u64]))
+                if p1 is .Some(a) { if p2 is .Some(b) { return .Some((a, b)) } }
+            }
+        }
+        std.time.sleep(std.time.millis(25i64))
+    }
+    .None
+}
+
+priv fn wait_single_pid_and_file(pid_path: str, ready_file: str, timeout_ms: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if mono_kit.is_file_follow(ready_file) {
+            if (try mono_kit.read_text(pid_path)) is .Ok(raw) {
+                let p: Option<u64> = try std.text.parse_u64(raw.trim())
+                if p is .Some(a) { if a > 0u64 { return .Some(a) } }
+            }
+        }
+        std.time.sleep(std.time.millis(25i64))
+    }
+    .None
+}
+
+priv fn pause_briefly_ms(ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv struct SshCancelCase {
+    script_bin: str,
+    bin_path: str,
+    mirror: str,
+    home_sig: str,
+    fake_bin: str,
+    pids_file: str,
+    delay_gate: str,
+    remote_ver_file: str,
+    sig_kind: str,
+}
+
+priv fn run_ssh_cancel_case(c: SshCancelCase) -> (u8, bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    if (try mono_kit.remove_file_if_exists(c.pids_file)) is .Err(_) { () }
+    if (try mono_kit.remove_file_if_exists(c.delay_gate)) is .Err(_) { () }
+    mono_kit.write_atomic_text(c.remote_ver_file, "0.116.0\n", 384u32, false)?
+    let tmp_dir = std.path.parent_in(.Posix, c.home_sig) catch { NotFound {} => "/tmp" }
+    let argv: Vec<str> = [c.bin_path.clone(), "install", "0.117.0", "--no-antigravity", "--base-url", "file://${c.mirror}"]
+    let env: Vec<str> = ["HOME=${c.home_sig}", "PATH=${c.fake_bin}", "TMPDIR=$tmp_dir"]
+
+    let sig_child = if c.sig_kind == "int" {
+        spawn_in_pty(c.script_bin, argv, env, 25_000u64)?
+    } else {
+        let cmd = std.sys.command(c.bin_path)
+        std.sys.arg(mut cmd, "install")
+        std.sys.arg(mut cmd, "0.117.0")
+        std.sys.arg(mut cmd, "--no-antigravity")
+        std.sys.arg(mut cmd, "--base-url")
+        std.sys.arg(mut cmd, "file://${c.mirror}")
+        cmd.env = .Some(env)
+        std.sys.timeout(mut cmd, 25_000_000_000u64)
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
+    }
+
+    let sig_buf = std.bytes.Bytes.new()
+    let (ssh_pid, gc_pid): (u64, u64) = (0u64, 0u64)
+    let wait_pids = std.sys.Clock.now() + 15_000_000_000u64
+    while std.sys.Clock.now() < wait_pids {
+        if (try sig_child.read_stdout_within(mut sig_buf, 30_000_000u64)) is .Err(_) { () }
+        if (try mono_kit.read_text(c.pids_file)) is .Ok(raw) {
+            let parts = raw.trim().split(" ")
+            if parts.len() == 2u64 {
+                let (p1, p2): (Option<u64>, Option<u64>) = (try std.text.parse_u64(parts[0u64]), try std.text.parse_u64(parts[1u64]))
+                if p1 is .Some(a) { if p2 is .Some(b) { ssh_pid = a; gc_pid = b; break } }
+            }
+        }
+    }
+    if ssh_pid == 0u64 || gc_pid == 0u64 {
+        sig_child.abort()
+        fail mono_kit.err("ssh did not start in cancel test (${c.sig_kind})")
+    }
+
+    if c.sig_kind == "int" {
+        sig_child.write_all([3u8]) catch { e => { sig_child.abort(); fail mono_kit.io_err(e) } }
+    } else {
+        let sig_num = if c.sig_kind == "hup" { 1i32 } else { 15i32 }
+        let p_pid = sig_child.pid().to_u64()
+        if (try std.sys.Process.kill(p_pid, sig_num)) is .Err(e) {
+            sig_child.abort()
+            fail mono_kit.err("kill failed (${e.code})")
+        }
+    }
+
+    let exit_deadline = std.sys.Clock.now() + 8_000_000_000u64
+    while std.sys.Clock.now() < exit_deadline {
+        if (try sig_child.read_stdout_within(mut sig_buf, 30_000_000u64)) is .Err(_) { () }
+        if (try sig_child.try_wait()) is .Ok(.Some(_)) {
+            if c.sig_kind == "int" { sig_child.close_stdin() }
+            let out = sig_child.close() catch { e => fail mono_kit.io_err(e) }
+            let code = match out.status {
+                std.sys.Exit.Code { code } => code,
+                std.sys.Exit.Signal { number } => 128u8 + number,
+                _ => 1u8,
+            }
+            let dead = wait_pids_dead(ssh_pid, gc_pid)
+            // Lift delay gate after parent exited: remote MUST stay on 0.116.0 and no ssh may remain alive!
+            mono_kit.write_atomic_text(c.delay_gate, "go\n", 384u32, false)?
+            pause_briefly_ms(100i64)
+            let still_dead = !is_pid_alive(ssh_pid) && !is_pid_alive(gc_pid)
+            let rem_ver = mono_kit.read_text(c.remote_ver_file)?.trim()
+            return (code, dead && still_dead, rem_ver)
+        }
+    }
+    sig_child.abort()
+    fail mono_kit.err("installer did not exit on signal ${c.sig_kind}")
+}
+
+priv struct AgyInterruptCase {
+    bin_117: str,
+    mirror: str,
+    home: str,
+    fake_bin: str,
+    pids_file: str,
+    gate_file: str,
+}
+
+priv fn run_agy_interrupt_case(c: AgyInterruptCase) -> (u8, bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    if (try mono_kit.remove_file_if_exists(c.pids_file)) is .Err(_) { () }
+    if (try mono_kit.remove_file_if_exists(c.gate_file)) is .Err(_) { () }
+    let tmp_dir = std.path.parent_in(.Posix, c.home) catch { NotFound {} => "/tmp" }
+    let cmd = std.sys.command(c.bin_117)
+    std.sys.arg(mut cmd, "install")
+    std.sys.arg(mut cmd, "0.117.0")
+    std.sys.arg(mut cmd, "--base-url")
+    std.sys.arg(mut cmd, "file://${c.mirror}")
+    cmd.env = .Some(["HOME=${c.home}", "PATH=${c.fake_bin}", "TMPDIR=$tmp_dir"])
+    std.sys.timeout(mut cmd, 25_000_000_000u64)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
+
+    let .Some((agy_pid, gc_pid)) = wait_pair_pids_file(c.pids_file, 15_000u64) else {
+        child.abort()
+        fail mono_kit.err("agy did not start in interrupt test")
+    }
+    let p_pid = child.pid().to_u64()
+    if (try std.sys.Process.kill(p_pid, 15i32)) is .Err(e) {
+        child.abort()
+        fail mono_kit.err("kill failed (${e.code})")
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let exit_deadline = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < exit_deadline {
+        if (try child.read_stdout_within(mut out_buf, 30_000_000u64)) is .Err(_) { () }
+        if (try child.try_wait()) is .Ok(.Some(_)) {
+            let out = child.close() catch { e => fail mono_kit.io_err(e) }
+            let code = match out.status {
+                std.sys.Exit.Code { code } => code,
+                std.sys.Exit.Signal { number } => 128u8 + number,
+                _ => 1u8,
+            }
+            let dead = wait_pids_dead(agy_pid, gc_pid)
+            mono_kit.write_atomic_text(c.gate_file, "go\n", 384u32, false)?
+            pause_briefly_ms(120i64)
+            let full_stdout = "${decode_buf_lossy(out_buf)}${out.stdout}"
+            return (code, dead, full_stdout)
+        }
+    }
+    child.abort()
+    fail mono_kit.err("installer did not exit on SIGTERM during agy")
+}
+
+test "antigravity-only list failures: retry once, disk VERSION fallback, mismatch auto-revert, and failed-revert divergence" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-agy-r2-b3-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let mirror = dir.join("mirror")?
+        let state = dir.join("state")?
+        assert_in_temp_inst(root, home)
+        for d in [home.clone(), fake_bin.clone(), state.clone()] { std.sys.Fs.make_dir_all(d)? }
+        for t in ["curl", "tar", "gzip", "cp", "rm", "mkdir", "tr", "ps"] { link_host_tool(fake_bin, t)? }
+
+        let c1 = "1111111111111111111111111111111111111111"
+        let c2 = "2222222222222222222222222222222222222222"
+        build_fixture_release(mirror, "0.116.0", c1, "# v116\n")?
+        build_fixture_release(mirror, "0.117.0", c2, "# v117\n")?
+
+        let mode_file = "$state/list-mode.txt"
+        let list_log = "$state/list-calls.log"
+        let fail_revert_flag = "$state/fail-revert"
+        let agy_script = "#!/bin/sh\nset -eu\nplug=\"$$HOME/.gemini/config/plugins/mono\"\ncase \"$$1 $$2\" in\n  'plugin install')\n    src=\"$$3\"\n    ver=\"$$(tr -d '\\r\\n' < \"$$src/VERSION\")\"\n    if [ \"$$ver\" = '0.116.0' ] && [ -f '${fail_revert_flag}' ]; then\n      echo 'revert failed' >&2\n      exit 1\n    fi\n    rm -rf \"$$plug\"\n    mkdir -p \"$$plug\"\n    cp -R \"$$src/.\" \"$$plug/\"\n    exit 0\n    ;;\n  'plugin uninstall')\n    rm -rf \"$$plug\"\n    exit 0\n    ;;\n  'plugin list')\n    printf '1\\n' >> '${list_log}'\n    n=0\n    while IFS= read -r _; do n=$$((n + 1)); done < '${list_log}'\n    mode='ok'\n    [ -f '${mode_file}' ] && mode=\"$$(tr -d '\\r\\n' < '${mode_file}')\"\n    ver=\"$$(tr -d '\\r\\n' < \"$$plug/VERSION\")\"\n    case \"$$mode\" in\n      fail_once)\n        if [ \"$$n\" -eq 1 ]; then echo 'transient list error' >&2; exit 1; fi\n        printf '[{\"name\":\"mono\",\"version\":\"%s\",\"enabled\":true,\"path\":\"%s\"}]\\n' \"$$ver\" \"$$plug\"\n        exit 0\n        ;;\n      always_fail)\n        echo 'agy list crashed' >&2\n        exit 1\n        ;;\n      disabled)\n        printf '[{\"name\":\"mono\",\"version\":\"%s\",\"enabled\":false,\"path\":\"%s\"}]\\n' \"$$ver\" \"$$plug\"\n        exit 0\n        ;;\n      *)\n        printf '[{\"name\":\"mono\",\"version\":\"%s\",\"enabled\":true,\"path\":\"%s\"}]\\n' \"$$ver\" \"$$plug\"\n        exit 0\n        ;;\n    esac\n    ;;\nesac\nexit 2\n"
+        write_exec_script(root, "$fake_bin/agy", agy_script)?
+
+        let agy_plug = agy_plugin_dir(home)
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+
+            // Seed 0.116.0 on Antigravity-only machine
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            assert run_install(["--antigravity"]) == 0u8
+            assert mono_kit.read_text("$agy_plug/VERSION")?.trim() == "0.116.0"
+
+            // Case 1: list fails once, succeeds on retry -> installed cleanly after 2 list calls
+            mono_kit.write_atomic_text(mode_file, "fail_once\n", 384u32, false)?
+            mono_kit.remove_file_if_exists(list_log)?
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            assert count_non_empty_lines(mono_kit.read_text(list_log)?) == 2u64
+            assert mono_kit.json_str(mono_kit.read_json("$home/.mono/releases/current.json")?, "version") == .Some("0.117.0")
+            assert mono_kit.read_text("$agy_plug/VERSION")?.trim() == "0.117.0"
+
+            // Roll back to 0.116.0 cleanly before next case
+            mono_kit.write_atomic_text(mode_file, "ok\n", 384u32, false)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_rollback([]) == 0u8
+            assert mono_kit.read_text("$agy_plug/VERSION")?.trim() == "0.116.0"
+
+            // Case 2: list always fails (unavailable), disk VERSION is 0.117.0 -> confirmed by disk VERSION -> installed!
+            mono_kit.write_atomic_text(mode_file, "always_fail\n", 384u32, false)?
+            mono_kit.remove_file_if_exists(list_log)?
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 0u8
+            assert count_non_empty_lines(mono_kit.read_text(list_log)?) == 2u64
+            let j_fb = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_fb, "outcome") == .Some("installed")
+            assert mono_kit.json_str(mono_kit.read_json("$home/.mono/releases/current.json")?, "version") == .Some("0.117.0")
+            assert mono_kit.read_text("$agy_plug/VERSION")?.trim() == "0.117.0"
+
+            // Roll back to 0.116.0 cleanly
+            mono_kit.write_atomic_text(mode_file, "ok\n", 384u32, false)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_rollback([]) == 0u8
+            assert mono_kit.read_text("$agy_plug/VERSION")?.trim() == "0.116.0"
+
+            // Case 3: list reports mismatch (disabled) after install wrote 0.117.0 -> auto-reverts plugin to 0.116.0, pointer & disk match!
+            mono_kit.write_atomic_text(mode_file, "disabled\n", 384u32, false)?
+            mono_kit.remove_file_if_exists(list_log)?
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            assert count_non_empty_lines(mono_kit.read_text(list_log)?) == 2u64
+            let j_mm = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_mm, "outcome") == .Some("stopped")
+            assert mono_kit.json_str(mono_kit.read_json("$home/.mono/releases/current.json")?, "version") == .Some("0.116.0")
+            assert mono_kit.read_text("$agy_plug/VERSION")?.trim() == "0.116.0"
+            assert (mono_kit.json_str(j_mm, "reason") ?? "").contains("возвращён на 0.116.0")
+
+            // Case 4: mismatch AND revert fails -> stopped explicitly names divergence + repair command!
+            mono_kit.write_atomic_text(fail_revert_flag, "1\n", 384u32, false)?
+            mono_kit.remove_file_if_exists(list_log)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert run_install([]) == 1u8
+            let j_div = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
+            assert mono_kit.json_str(j_div, "outcome") == .Some("stopped")
+            let r_div = mono_kit.json_str(j_div, "reason") ?? ""
+            assert r_div.contains("расхождение") && r_div.contains("0.117.0") && r_div.contains("0.116.0") && r_div.contains("mono rollback --version 0.116.0")
+            assert mono_kit.json_str(mono_kit.read_json("$home/.mono/releases/current.json")?, "version") == .Some("0.116.0")
+        }
+    }
+}
+
+priv struct CompiledMonoFixture {
+    built: str,
+    mirror: str,
+    bin_116: str,
+    bin_117: str,
+    fake_bin: str,
+    remote_ver_file: str,
+}
+
+priv fn compute_mono_cli_source_key(repo: str, plat: str, blood_bin: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let b = std.text.Builder.new()
+    b.push_str("$plat\n$blood_bin\n")
+    for pkg in ["mono_cli", "mono_kit", "mono_posix", "mono_settings"] {
+        let dir = std.path.join_in(.Posix, std.path.join_in(.Posix, repo, "native"), pkg)
+        let entries = std.sys.Fs.list(dir) catch { e => fail mono_kit.io_err(e) }
+        let names: Vec<str> = []
+        for e in entries {
+            if e.kind == std.sys.FileKind.File && e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") {
+                names.push(e.name.clone())
+            }
+        }
+        names.sort()
+        for name in names {
+            let full = std.path.join_in(.Posix, dir, name)
+            let st = std.sys.Fs.stat(full) catch { e => fail mono_kit.io_err(e) }
+            b.push_str("$pkg/$name:${st.len}:${st.modified.ns}\n")
+        }
+    }
+    mono_kit.sha256_str(b.finish())[0u64..16u64].clone()
+}
+
+priv fn build_or_reuse_mono_dev_bin(repo: str, plat: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let .Some(blood_bin) = find_blood_bin() else { fail mono_kit.err("blood binary not found") }
+    let key = compute_mono_cli_source_key(repo, plat, blood_bin)?
+    let base_tmp = match std.sys.Env.var("RUNNER_TEMP") {
+        .Some(t) => { let s = t.trim(); if !s.is_empty() { s } else { "/tmp" } },
+        .None => "/tmp",
+    }
+    let cache_dir = std.path.join_in(.Posix, base_tmp, "mono-blood-dev-cache")
+    mono_kit.durable_dir(cache_dir)?
+    let cached_bin = std.path.join_in(.Posix, cache_dir, "mono-dev-$key")
+    if mono_kit.is_file_follow(cached_bin) { return cached_bin }
+    let lock_path = std.path.join_in(.Posix, cache_dir, "mono-dev-$key.lock")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, mono_kit.MODE_FILE_PRIVATE) catch { e => fail mono_kit.io_err(e) }
+    defer {
+        if (try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)) is .Err(_) { () }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive) catch { e => fail mono_kit.io_err(e) }
+    if mono_kit.is_file_follow(cached_bin) { return cached_bin }
+    let tmp_out = std.path.join_in(.Posix, cache_dir, ".tmp-$key-${std.sys.Process.pid()}-${nonce_hex()}")
+    errdefer { if (try mono_kit.remove_file_if_exists(tmp_out)) is .Err(_) { () } }
+    let build_out = mono_kit.run_cmd(
+        blood_bin,
+        ["build", "--dev", "--read-only-store", "mono_cli.main", "-o", tmp_out.clone()],
+        mono_kit.RunOptions { cwd: std.path.join_in(.Posix, repo, "native"), timeout_ms: 120_000u64 },
+    )?
+    if build_out.exit_code != .Some(0u8) {
+        fail mono_kit.err("blood build failed: ${build_out.stderr}")
+    }
+    mono_posix.PosixOps.chmod(tmp_out, 493u32) catch { std.os.Errno { code } => fail mono_kit.err("chmod failed ($code)") }
+    mono_kit.rename_path(tmp_out, cached_bin)?
+    cached_bin
+}
+
+priv fn setup_compiled_mono_fixture(
+    root: str,
+    with_codex_and_agy: bool,
+    remote_launcher_override: Option<str> = .None,
+) -> CompiledMonoFixture needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let .Some(repo) = mono_kit.find_repo_root(.None) else { fail mono_kit.err("repo root not found") }
+    let plat = detect_platform()?
+    let built = build_or_reuse_mono_dev_bin(repo, plat)?
+
+    let remote_ver_file = "$root/remote-version.txt"
+    let stub_remote_mono = match remote_launcher_override {
+        .Some(s) => s,
+        .None => "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$${MONO_VERSION:-unknown}\" > '${remote_ver_file}'\nprintf '{\"outcome\":\"installed\",\"version\":\"%s\",\"commit\":\"2222222222222222222222222222222222222222\",\"places\":[],\"reason\":\"\",\"machines\":[]}\\n' \"$${MONO_VERSION:-unknown}\"\n",
+    }
+
+    let wrap_116 = "$root/wrap-116"
+    let wrap_117 = "$root/wrap-117"
+    write_exec_script(root, wrap_116, "#!/bin/sh\nexport MONO_VERSION=\"$${MONO_VERSION:-0.116.0}\"\nexec '${built}' \"$$@\"\n")?
+    write_exec_script(root, wrap_117, "#!/bin/sh\nif [ -n \"$${MONO_TEST_CHILD_READY:-}\" ]; then\n  printf '%s\\n' \"$$$$\" > \"$${MONO_TEST_CHILD_READY}.tmp\"\n  mv \"$${MONO_TEST_CHILD_READY}.tmp\" \"$$MONO_TEST_CHILD_READY\"\n  while [ ! -f \"$${MONO_TEST_CHILD_GATE:-/nonexistent}\" ]; do sleep 0.02; done\nfi\nexport MONO_VERSION=\"$${MONO_VERSION:-0.117.0}\"\nexec '${built}' \"$$@\"\n")?
+
+    let mirror = "$root/mirror"
+    let c1 = "1111111111111111111111111111111111111111"
+    let c2 = "2222222222222222222222222222222222222222"
+    build_fixture_release_with_launcher(mirror, "0.116.0", c1, "# v116\n", stub_remote_mono, .Some(wrap_116))?
+    build_fixture_release_with_launcher(mirror, "0.117.0", c2, "# v117\n", stub_remote_mono, .Some(wrap_117))?
+    let bin_116 = "$mirror/v0.116.0/mono-0.116.0-$plat"
+    let bin_117 = "$mirror/v0.117.0/mono-0.117.0-$plat"
+    mono_posix.PosixOps.chmod(bin_116, 493u32) catch { std.os.Errno { code } => fail mono_kit.err("chmod failed ($code)") }
+    mono_posix.PosixOps.chmod(bin_117, 493u32) catch { std.os.Errno { code } => fail mono_kit.err("chmod failed ($code)") }
+
+    let fake_bin = "$root/fake-bin"
+    std.sys.Fs.make_dir_all(fake_bin) catch { e => fail mono_kit.io_err(e) }
+    for t in ["curl", "tar", "gzip", "cp", "rm", "mkdir", "tr", "uname", "mktemp", "chmod", "cat", "sleep", "mv", "ps"] { link_host_tool(fake_bin, t)? }
+    if with_codex_and_agy {
+        write_exec_script(root, "$fake_bin/codex", "#!/bin/sh\necho codex\n")?
+        write_mock_agy(root, "$fake_bin/agy")?
+    }
+    CompiledMonoFixture { built, mirror, bin_116, bin_117, fake_bin, remote_ver_file }
+}
+
+priv fn wait_exit_code_with_deadline(move child: std.sys.IoChild, timeout_ms: u64) -> u8 needs { std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline {
+        if (try child.read_stdout_within(mut buf, 25_000_000u64)) is .Err(_) { () }
+        if (try child.try_wait()) is .Ok(.Some(_)) {
+            let out = child.close() catch { e => fail mono_kit.io_err(e) }
+            return match out.status {
+                std.sys.Exit.Code { code } => code,
+                std.sys.Exit.Signal { number } => 128u8 + number,
+                _ => 1u8,
+            }
+        }
+    }
+    child.abort()
+    fail mono_kit.err("process did not exit within ${timeout_ms}ms")
+}
+
+test "pty delegation prompt: parent asks once and forwards explicit flag without SIGTTIN hang" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let .Some(script_bin) = find_executable_in_path("script") else { assert false; return }
+        let dir = std.r#test.TempDir.with_prefix("mono-pty-prompt-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        // QA #1: remote machine args recorder proves prompt "n" does NOT send --no-antigravity and prompt "y" does NOT send --antigravity to remote!
+        let remote_args_file = "$root/pty-remote-args.txt"
+        let stub_check_args = "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$*\" > '${remote_args_file}'\nprintf '{\"outcome\":\"installed\",\"version\":\"0.117.0\",\"commit\":\"2222222222222222222222222222222222222222\",\"places\":[],\"reason\":\"\",\"machines\":[]}\\n'\n"
+        let fx = setup_compiled_mono_fixture(root, true, .Some(stub_check_args))?
+        let remote_home = "$root/home-pty-remote"
+        std.sys.Fs.make_dir_all(remote_home)?
+        write_exec_script(
+            root,
+            "${fx.fake_bin}/ssh",
+            "#!/bin/sh\nset -eu\nwhile [ \"$$#\" -gt 0 ]; do case \"$$1\" in --) shift; shift; break ;; *) shift ;; esac; done\ncmd=\"$$1\"\nexport HOME='${remote_home}' SHELL=/bin/sh PATH='${fx.fake_bin}:/usr/bin:/bin'\nexec /bin/sh -c \"$$cmd\"\n",
+        )?
+
+        let home_yes = "$root/home-pty-yes"
+        let home_no = "$root/home-pty-no"
+        std.sys.Fs.make_dir_all("$home_yes/.mono")?
+        std.sys.Fs.make_dir_all("$home_no/.mono")?
+        mono_kit.write_atomic_text("$home_yes/.mono/machines.json", "[{\"ssh\":\"host-r\",\"args\":[],\"path\":\"\"}]\n", 384u32, false)?
+        mono_kit.write_atomic_text("$home_no/.mono/machines.json", "[{\"ssh\":\"host-r\",\"args\":[],\"path\":\"\"}]\n", 384u32, false)?
+
+        assert run_pty_delegation_case(PtyDelegationCase { script_bin: script_bin.clone(), bin_116: fx.bin_116.clone(), mirror: fx.mirror.clone(), home: home_yes.clone(), fake_bin: fx.fake_bin.clone(), answer: "y" })? == 0u8
+        assert mono_kit.read_text("${agy_plugin_dir(home_yes)}/VERSION")?.trim() == "0.117.0"
+        assert mono_kit.json_str(mono_kit.read_json("$home_yes/.mono/releases/current.json")?, "version") == .Some("0.117.0")
+        let r_args_yes = mono_kit.read_text(remote_args_file)?
+        assert !r_args_yes.contains("--antigravity") && !r_args_yes.contains("--no-antigravity")
+
+        if (try mono_kit.remove_file_if_exists(remote_args_file)) is .Err(_) { () }
+        assert run_pty_delegation_case(PtyDelegationCase { script_bin, bin_116: fx.bin_116, mirror: fx.mirror, home: home_no.clone(), fake_bin: fx.fake_bin, answer: "n" })? == 0u8
+        assert !mono_kit.exists_follow(agy_plugin_dir(home_no))
+        assert mono_kit.json_str(mono_kit.read_json("$home_no/.mono/releases/current.json")?, "version") == .Some("0.117.0")
+        let r_args_no = mono_kit.read_text(remote_args_file)?
+        assert !r_args_no.contains("--no-antigravity") && !r_args_no.contains("--antigravity")
+    }
+}
+
+test "ssh cancel signals: all 3 signals direct+delegated on delayed ssh" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let .Some(script_bin) = find_executable_in_path("script") else { assert false; return }
+        let dir = std.r#test.TempDir.with_prefix("mono-ssh-signals-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let fx = setup_compiled_mono_fixture(root, true)?
+
+        let home_sig = "$root/home-pty-sig"
+        let remote_home = "$root/home-remote-sig"
+        let pids_file = "$root/ssh-group.pids"
+        let delay_gate = "$root/ssh-delay.gate"
+        std.sys.Fs.make_dir_all("$home_sig/.mono")?
+        std.sys.Fs.make_dir_all(remote_home)?
+        mono_kit.write_atomic_text("$home_sig/.mono/machines.json", "[{\"ssh\":\"host-sig\",\"args\":[],\"path\":\"\"}]\n", 384u32, false)?
+        write_exec_script(
+            root,
+            "${fx.fake_bin}/ssh",
+            "#!/bin/sh\nset -eu\nwhile [ \"$$#\" -gt 0 ]; do\n  case \"$$1\" in\n    --) shift; shift; break ;;\n    *) shift ;;\n  esac\ndone\ncmd=\"$$1\"\nsleep 60 &\ngc=$$!\nprintf '%s %s\\n' \"$$$$\" \"$$gc\" > '${pids_file}.tmp'\nmv '${pids_file}.tmp' '${pids_file}'\nwhile [ ! -f '${delay_gate}' ]; do sleep 0.02; done\nexport HOME='${remote_home}' SHELL=/bin/sh PATH='${fx.fake_bin}:/usr/bin:/bin'\nexec /bin/sh -c \"$$cmd\"\n",
+        )?
+
+        for (bin_path, sig_kind, exp_code) in [
+            (fx.bin_117.clone(), "int", 130u8),
+            (fx.bin_117.clone(), "term", 143u8),
+            (fx.bin_117.clone(), "hup", 129u8),
+            (fx.bin_116.clone(), "int", 130u8),
+            (fx.bin_116.clone(), "term", 143u8),
+            (fx.bin_116.clone(), "hup", 129u8),
+        ] {
+            let (rc, dead, rem_ver) = run_ssh_cancel_case(SshCancelCase {
+                script_bin: script_bin.clone(),
+                bin_path: bin_path.clone(),
+                mirror: fx.mirror.clone(),
+                home_sig: home_sig.clone(),
+                fake_bin: fx.fake_bin.clone(),
+                pids_file: pids_file.clone(),
+                delay_gate: delay_gate.clone(),
+                remote_ver_file: fx.remote_ver_file.clone(),
+                sig_kind: sig_kind.clone(),
+            })?
+            assert rc == exp_code
+            assert dead
+            assert rem_ver == "0.116.0"
+        }
+    }
+}
+
+test "ssh cancel owner isolation: B cancel leaves A ssh untouched and fallback cleanup verifies owner" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ssh-owner-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let fx = setup_compiled_mono_fixture(root, true)?
+
+        // 1. Parent fallback cleanup verifies owner matching: wrong owner leaves group & file intact; matching owner kills group & removes file
+        let fb_releases = "$root/fallback-releases"
+        let fb_pids = "$root/fb-ssh.pids"
+        let fb_gate = "$root/fb-ssh.gate"
+        let fb_ver = "$root/fb-remote.ver"
+        std.sys.Fs.make_dir_all(fb_releases)?
+        mono_kit.write_atomic_text(fb_ver, "0.116.0\n", 384u32, false)?
+        let fb_cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut fb_cmd, "-c")
+        std.sys.arg(mut fb_cmd, "sleep 60 & gc=$$!; printf '%s %s\\n' \"$$$$\" \"$$gc\" > '${fb_pids}.tmp'; mv '${fb_pids}.tmp' '${fb_pids}'; while [ ! -f '${fb_gate}' ]; do sleep 0.02; done; printf '0.117.0\\n' > '${fb_ver}'")
+        std.sys.timeout(mut fb_cmd, 5_000_000_000u64)
+        let fb_child = std.sys.spawn_io(fb_cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let fb_pid = fb_child.pid().to_u64()
+        let .Some((_, fb_gc)) = wait_pair_pids_file(fb_pids, 5_000u64) else { fb_child.abort(); assert false; return }
+        let fb_owner_pid = std.sys.Process.pid().to_u64()
+        let fb_owner_start = probe_pid_lstart(fb_owner_pid) ?? "owner-start"
+        assert write_tracked_ssh_groups(fb_releases, fb_owner_pid, fb_owner_start, [SshGroupEntry { pid: fb_pid, proc_start: probe_pid_lstart(fb_pid) ?? "" }])
+
+        kill_tracked_ssh_groups(fb_releases, fb_owner_pid + 1u64, .Some(fb_owner_start.clone()))
+        assert is_pid_alive(fb_pid) && is_pid_alive(fb_gc)
+        assert mono_kit.exists_follow("$fb_releases/$INSTALL_SSH_GROUPS_FILE")
+
+        kill_tracked_ssh_groups(fb_releases, fb_owner_pid, .Some(fb_owner_start))
+        if (try fb_child.close()) is .Err(_) { () }
+        assert wait_pids_dead(fb_pid, fb_gc)
+        assert !mono_kit.exists_follow("$fb_releases/$INSTALL_SSH_GROUPS_FILE")
+        mono_kit.write_atomic_text(fb_gate, "go\n", 384u32, false)?
+        pause_briefly_ms(100i64)
+        assert mono_kit.read_text(fb_ver)?.trim() == "0.116.0"
+
+        // 2. Owner isolation in same HOME: A waits in ssh holding lock, delegated B stands before acquiring lock, SIGTERM to parent B -> B exits 143, A's ssh & record stay untouched and A finishes cleanly!
+        let home_sig = "$root/home-owner-sig"
+        let remote_home = "$root/home-remote-owner"
+        let pids_file = "$root/ssh-owner.pids"
+        let delay_gate = "$root/ssh-owner.gate"
+        std.sys.Fs.make_dir_all("$home_sig/.mono")?
+        std.sys.Fs.make_dir_all(remote_home)?
+        mono_kit.write_atomic_text("$home_sig/.mono/machines.json", "[{\"ssh\":\"host-sig\",\"args\":[],\"path\":\"\"}]\n", 384u32, false)?
+        mono_kit.write_atomic_text(fx.remote_ver_file, "0.116.0\n", 384u32, false)?
+        write_exec_script(
+            root,
+            "${fx.fake_bin}/ssh",
+            "#!/bin/sh\nset -eu\nwhile [ \"$$#\" -gt 0 ]; do\n  case \"$$1\" in\n    --) shift; shift; break ;;\n    *) shift ;;\n  esac\ndone\ncmd=\"$$1\"\nsleep 60 &\ngc=$$!\nprintf '%s %s\\n' \"$$$$\" \"$$gc\" > '${pids_file}.tmp'\nmv '${pids_file}.tmp' '${pids_file}'\nwhile [ ! -f '${delay_gate}' ]; do sleep 0.02; done\nexport HOME='${remote_home}' SHELL=/bin/sh PATH='${fx.fake_bin}:/usr/bin:/bin'\nexec /bin/sh -c \"$$cmd\"\n",
+        )?
+
+        let cmd_a = std.sys.command(fx.bin_117)
+        for a in ["install", "0.117.0", "--no-antigravity", "--base-url", "file://${fx.mirror}"] { std.sys.arg(mut cmd_a, a) }
+        cmd_a.env = .Some(["HOME=$home_sig", "PATH=${fx.fake_bin}", "TMPDIR=$root"])
+        std.sys.timeout(mut cmd_a, 25_000_000_000u64)
+        let proc_a = std.sys.spawn_io(cmd_a, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+
+        let .Some((a_ssh_pid, a_gc_pid)) = wait_pair_pids_file(pids_file, 15_000u64) else {
+            proc_a.abort()
+            assert false
+            return
+        }
+        let ssh_groups_path = "$home_sig/.mono/releases/$INSTALL_SSH_GROUPS_FILE"
+        assert mono_kit.exists_follow(ssh_groups_path)
+
+        let b_ready = "$root/b-child.ready"
+        let b_gate = "$root/b-child.gate"
+        let cmd_b = std.sys.command(fx.bin_116)
+        for a in ["install", "0.117.0", "--no-antigravity", "--base-url", "file://${fx.mirror}"] { std.sys.arg(mut cmd_b, a) }
+        cmd_b.env = .Some([
+            "HOME=$home_sig", "PATH=${fx.fake_bin}", "TMPDIR=$root",
+            "MONO_TEST_CHILD_READY=$b_ready", "MONO_TEST_CHILD_GATE=$b_gate",
+        ])
+        std.sys.timeout(mut cmd_b, 25_000_000_000u64)
+        let proc_b = std.sys.spawn_io(cmd_b, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch {
+            e => { proc_a.abort(); fail mono_kit.io_err(e) },
+        }
+
+        let .Some(_) = wait_single_pid_and_file(b_ready, b_ready, 10_000u64) else {
+            proc_b.abort()
+            proc_a.abort()
+            assert false
+            return
+        }
+        let b_parent_pid = proc_b.pid().to_u64()
+        if (try std.sys.Process.kill(b_parent_pid, 15i32)) is .Err(_) { () }
+        let b_rc = wait_exit_code_with_deadline(move proc_b, 10_000u64) catch {
+            e => { proc_a.abort(); fail e },
+        }
+        assert b_rc == 143u8
+
+        let a_still_alive = is_pid_alive(a_ssh_pid) && is_pid_alive(a_gc_pid) && mono_kit.exists_follow(ssh_groups_path)
+        let gate_res = try mono_kit.write_atomic_text(delay_gate, "go\n", 384u32, false)
+        if gate_res is .Err(e) { proc_a.abort(); fail e }
+        let a_rc = wait_exit_code_with_deadline(move proc_a, 15_000u64)?
+        assert a_still_alive
+        assert a_rc == 0u8
+        assert mono_kit.read_text(fx.remote_ver_file)?.trim() == "0.117.0"
+        assert !mono_kit.exists_follow(ssh_groups_path)
+    }
+}
+
+test "remote session detached via setsid: local cancel reports interrupted with honest reason and keeps 143 exit code" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-ssh-setsid-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let fx = setup_compiled_mono_fixture(root, true)?
+        link_host_tool(fx.fake_bin, "perl")?
+
+        let home = "$root/home-setsid"
+        let remote_home = "$root/home-remote-setsid"
+        let remote_pid_file = "$root/remote-session.pid"
+        let remote_gate = "$root/remote-session.gate"
+        let remote_done = "$root/remote-session.done"
+        let ssh_pid_file = "$root/local-ssh.pid"
+        std.sys.Fs.make_dir_all("$home/.mono")?
+        std.sys.Fs.make_dir_all(remote_home)?
+        mono_kit.write_atomic_text("$home/.mono/machines.json", "[{\"ssh\":\"host-detached\",\"args\":[],\"path\":\"\"}]\n", 384u32, false)?
+        mono_kit.write_atomic_text(fx.remote_ver_file, "0.116.0\n", 384u32, false)?
+
+        // Fake ssh spawns the remote part in its own POSIX session (setsid) so local abort kills ssh while remote finishes on its own.
+        write_exec_script(
+            root,
+            "${fx.fake_bin}/ssh",
+            "#!/bin/sh\nset -eu\nwhile [ \"$$#\" -gt 0 ]; do case \"$$1\" in --) shift; shift; break ;; *) shift ;; esac; done\ncmd=\"$$1\"\nprintf '%s\\n' \"$$$$\" > '${ssh_pid_file}.tmp'\nmv '${ssh_pid_file}.tmp' '${ssh_pid_file}'\nscript_copy=\"${root}/remote-script.sh\"\ncat > \"$$script_copy\"\nperl -MPOSIX=setsid -e 'my $$p=fork(); exit 0 if $$p; POSIX::setsid(); open(STDIN, \"<\", \"/dev/null\"); open(STDOUT, \">\", \"/dev/null\"); open(STDERR, \">\", \"/dev/null\"); exec @ARGV' -- /bin/sh -c 'printf \"%s\\n\" \"$$$$\" > \"${remote_pid_file}.tmp\"; mv \"${remote_pid_file}.tmp\" \"${remote_pid_file}\"; while [ ! -f \"${remote_gate}\" ]; do sleep 0.02; done; export HOME=\"${remote_home}\" SHELL=/bin/sh PATH=\"${fx.fake_bin}:/usr/bin:/bin\"; /bin/sh -s < \"${root}/remote-script.sh\"; printf \"done\\n\" > \"${remote_done}\"' \nwhile [ ! -f '${remote_done}' ]; do sleep 0.02; done\n",
+        )?
+
+        let cmd = std.sys.command(fx.bin_117)
+        for a in ["install", "0.117.0", "--no-antigravity", "--base-url", "file://${fx.mirror}"] { std.sys.arg(mut cmd, a) }
+        cmd.env = .Some(["HOME=$home", "PATH=${fx.fake_bin}", "TMPDIR=$root"])
+        std.sys.timeout(mut cmd, 25_000_000_000u64)
+        let proc = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+
+        let .Some(rem_pid) = wait_single_pid_and_file(remote_pid_file, ssh_pid_file, 15_000u64) else {
+            proc.abort()
+            assert false
+            return
+        }
+        let ssh_pid_txt = mono_kit.read_text(ssh_pid_file) catch { e => { proc.abort(); fail e } }
+        let ssh_pid_opt: Option<u64> = try std.text.parse_u64(ssh_pid_txt.trim())
+        let ssh_pid = ssh_pid_opt ?? 0u64
+        let p_pid = proc.pid().to_u64()
+        if (try std.sys.Process.kill(p_pid, 15i32)) is .Err(_) { () }
+
+        let out_buf = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now() + 10_000_000_000u64
+        let rc: u8 = 0u8
+        let full_out = ""
+        loop {
+            if (try proc.read_stdout_within(mut out_buf, 25_000_000u64)) is .Err(_) { () }
+            if (try proc.try_wait()) is .Ok(.Some(_)) {
+                let out = proc.close() catch { e => fail mono_kit.io_err(e) }
+                rc = match out.status { std.sys.Exit.Code { code } => code, std.sys.Exit.Signal { number } => 128u8 + number, _ => 1u8 }
+                full_out = "${decode_buf_lossy(out_buf)}${out.stdout}"
+                break
+            }
+            if std.sys.Clock.now() >= deadline { proc.abort(); assert false; return }
+        }
+        assert rc == 143u8
+        assert wait_pids_dead(ssh_pid, 0u64)
+        // Remote session in its own setsid is STILL running; local JSON honestly reports outcome != "stopped" ("interrupted") with exact reason!
+        let rem_survived = is_pid_alive(rem_pid)
+        let j = mono_kit.parse_json(last_stdout_line(full_out))?
+        let .Some(m) = find_machine_by_name(j, "host-detached") else { assert false; return }
+        assert mono_kit.json_str(m, "outcome") == .Some("interrupted")
+        assert (mono_kit.json_str(m, "reason") ?? "").contains("отменено здесь; там установка могла начаться и закончится сама, повторите команду, чтобы свести версии")
+
+        // Release remote gate so the detached session finishes cleanly (no orphan left behind) and installs 0.117.0 on its own!
+        mono_kit.write_atomic_text(remote_gate, "go\n", 384u32, false)?
+        assert wait_pids_dead(rem_pid, 0u64)
+        assert rem_survived
+        assert mono_kit.read_text(fx.remote_ver_file)?.trim() == "0.117.0"
+    }
+}
+
+test "agy interrupt on SIGTERM: auto-restore to previous version and divergence report on failed revert" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-agy-sigterm-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let fx = setup_compiled_mono_fixture(root, false)?
+
+        let home_agy = "$root/home-agy-int"
+        let agy_pids = "$root/agy-int.pids"
+        let agy_gate = "$root/agy-int.gate"
+        let agy_mode = "$root/agy-int.mode"
+        std.sys.Fs.make_dir_all(home_agy)?
+        let agy_int_script = "#!/bin/sh\nset -eu\nplug=\"$$HOME/.gemini/config/plugins/mono\"\nmode='normal'\n[ -f '${agy_mode}' ] && mode=\"$$(tr -d '\\r\\n' < '${agy_mode}')\"\ncase \"$$1 $$2\" in\n  'plugin install')\n    src=\"$$3\"\n    ver=\"$$(tr -d '\\r\\n' < \"$$src/VERSION\")\"\n    if [ \"$$ver\" = '0.116.0' ] && [ \"$$mode\" = 'fail_revert' ]; then\n      echo 'revert crashed' >&2\n      exit 1\n    fi\n    rm -rf \"$$plug\"\n    mkdir -p \"$$plug\"\n    cp -R \"$$src/.\" \"$$plug/\"\n    if [ \"$$ver\" = '0.117.0' ] && { [ \"$$mode\" = 'hang_after_write' ] || [ \"$$mode\" = 'fail_revert' ]; }; then\n      sleep 60 &\n      gc=$$!\n      printf '%s %s\\n' \"$$$$\" \"$$gc\" > '${agy_pids}.tmp'\n      mv '${agy_pids}.tmp' '${agy_pids}'\n      while [ ! -f '${agy_gate}' ]; do sleep 0.02; done\n    fi\n    exit 0\n    ;;\n  'plugin list')\n    if [ -f \"$$plug/VERSION\" ]; then\n      ver=\"$$(tr -d '\\r\\n' < \"$$plug/VERSION\")\"\n      printf '[{\"name\":\"mono\",\"version\":\"%s\",\"enabled\":true,\"path\":\"%s\"}]\\n' \"$$ver\" \"$$plug\"\n    else\n      printf '[]\\n'\n    fi\n    exit 0\n    ;;\nesac\nexit 2\n"
+        write_exec_script(root, "${fx.fake_bin}/agy", agy_int_script)?
+
+        let seed_out = mono_kit.run_cmd(
+            fx.bin_116,
+            ["install", "0.116.0", "--antigravity", "--base-url", "file://${fx.mirror}"],
+            mono_kit.RunOptions { env: .Some(["HOME=$home_agy", "PATH=${fx.fake_bin}", "TMPDIR=$root"]), timeout_ms: 25_000u64 },
+        )?
+        assert seed_out.exit_code == .Some(0u8)
+        assert mono_kit.read_text("${agy_plugin_dir(home_agy)}/VERSION")?.trim() == "0.116.0"
+
+        // 1. SIGTERM during agy plugin install after 0.117.0 was written -> agy group killed, plugin restored to 0.116.0, current.json stays 0.116.0
+        mono_kit.write_atomic_text(agy_mode, "hang_after_write\n", 384u32, false)?
+        let (a_rc, a_dead, a_out) = run_agy_interrupt_case(AgyInterruptCase {
+            bin_117: fx.bin_117.clone(), mirror: fx.mirror.clone(), home: home_agy.clone(),
+            fake_bin: fx.fake_bin.clone(), pids_file: agy_pids.clone(), gate_file: agy_gate.clone(),
+        })?
+        assert a_rc == 143u8 && a_dead
+        assert mono_kit.json_str(mono_kit.read_json("$home_agy/.mono/releases/current.json")?, "version") == .Some("0.116.0")
+        assert mono_kit.read_text("${agy_plugin_dir(home_agy)}/VERSION")?.trim() == "0.116.0"
+        let j_a_restored = mono_kit.parse_json(last_stdout_line(a_out))?
+        assert mono_kit.json_str(j_a_restored, "outcome") == .Some("stopped")
+        assert (mono_kit.json_str(j_a_restored, "reason") ?? "").contains("возвращён на 0.116.0")
+
+        // 2. SIGTERM during agy plugin install when revert fails -> stopped explicitly names divergence + repair command
+        mono_kit.write_atomic_text(agy_mode, "fail_revert\n", 384u32, false)?
+        let (b_rc, b_dead, b_out) = run_agy_interrupt_case(AgyInterruptCase {
+            bin_117: fx.bin_117, mirror: fx.mirror, home: home_agy,
+            fake_bin: fx.fake_bin, pids_file: agy_pids, gate_file: agy_gate,
+        })?
+        assert b_rc == 143u8 && b_dead
+        let j_a_div = mono_kit.parse_json(last_stdout_line(b_out))?
+        assert mono_kit.json_str(j_a_div, "outcome") == .Some("stopped")
+        let r_a_div = mono_kit.json_str(j_a_div, "reason") ?? ""
+        assert r_a_div.contains("расхождение") && r_a_div.contains("0.117.0") && r_a_div.contains("0.116.0") && r_a_div.contains("mono rollback --version 0.116.0")
+    }
+}
+
+test "agy kill -9 guard: lingering agy blocks retry via .install-child.json and succeeds after exit" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-agy-k9-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let fx = setup_compiled_mono_fixture(root, false)?
+
+        let home_agy = "$root/home-agy-k9"
+        let agy_k9_pid = "$root/agy-k9.pid"
+        let agy_k9_gate = "$root/agy-k9.gate"
+        let agy_mode = "$root/agy-k9.mode"
+        std.sys.Fs.make_dir_all(home_agy)?
+        let agy_script = "#!/bin/sh\nset -eu\nplug=\"$$HOME/.gemini/config/plugins/mono\"\nmode='normal'\n[ -f '${agy_mode}' ] && mode=\"$$(tr -d '\\r\\n' < '${agy_mode}')\"\ncase \"$$1 $$2\" in\n  'plugin install')\n    src=\"$$3\"\n    ver=\"$$(tr -d '\\r\\n' < \"$$src/VERSION\")\"\n    if [ \"$$ver\" = '0.117.0' ] && [ \"$$mode\" = 'k9_linger' ]; then\n      for fd in 3 4 5 6 7 8 9; do eval \"exec $$fd>&-\" 2>/dev/null || :; done\n      printf '%s\\n' \"$$$$\" > '${agy_k9_pid}.tmp'\n      mv '${agy_k9_pid}.tmp' '${agy_k9_pid}'\n      while [ ! -f '${agy_k9_gate}' ]; do sleep 0.02; done\n    fi\n    rm -rf \"$$plug\"\n    mkdir -p \"$$plug\"\n    cp -R \"$$src/.\" \"$$plug/\"\n    exit 0\n    ;;\n  'plugin list')\n    if [ -f \"$$plug/VERSION\" ]; then\n      ver=\"$$(tr -d '\\r\\n' < \"$$plug/VERSION\")\"\n      printf '[{\"name\":\"mono\",\"version\":\"%s\",\"enabled\":true,\"path\":\"%s\"}]\\n' \"$$ver\" \"$$plug\"\n    else\n      printf '[]\\n'\n    fi\n    exit 0\n    ;;\nesac\nexit 2\n"
+        write_exec_script(root, "${fx.fake_bin}/agy", agy_script)?
+
+        let seed_out = mono_kit.run_cmd(
+            fx.bin_116,
+            ["install", "0.116.0", "--antigravity", "--base-url", "file://${fx.mirror}"],
+            mono_kit.RunOptions { env: .Some(["HOME=$home_agy", "PATH=${fx.fake_bin}", "TMPDIR=$root"]), timeout_ms: 25_000u64 },
+        )?
+        assert seed_out.exit_code == .Some(0u8)
+
+        mono_kit.write_atomic_text(agy_mode, "k9_linger\n", 384u32, false)?
+        let k9_cmd = std.sys.command(fx.bin_117)
+        for a in ["install", "0.117.0", "--base-url", "file://${fx.mirror}"] { std.sys.arg(mut k9_cmd, a) }
+        k9_cmd.env = .Some(["HOME=$home_agy", "PATH=${fx.fake_bin}", "TMPDIR=$root"])
+        std.sys.timeout(mut k9_cmd, 25_000_000_000u64)
+        let k9_child = std.sys.spawn_io(k9_cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let k9_installer_pid = k9_child.pid().to_u64()
+        let child_track_file = "$home_agy/.mono/releases/$INSTALL_CHILD_FILE"
+        let .Some(lingering_agy_pid) = wait_single_pid_and_file(agy_k9_pid, child_track_file, 15_000u64) else {
+            k9_child.abort()
+            assert false
+            return
+        }
+        if (try std.sys.Process.kill(k9_installer_pid, 9i32)) is .Err(_) { () }
+        if (try k9_child.close()) is .Err(_) { () }
+        assert wait_pids_dead(k9_installer_pid, 0u64)
+
+        let retry_blocked = mono_kit.run_cmd(
+            fx.bin_117,
+            ["install", "0.117.0", "--base-url", "file://${fx.mirror}"],
+            mono_kit.RunOptions { env: .Some(["HOME=$home_agy", "PATH=${fx.fake_bin}", "TMPDIR=$root"]), timeout_ms: 15_000u64 },
+        )?
+        assert retry_blocked.exit_code == .Some(1u8)
+        let j_k9 = mono_kit.parse_json(last_stdout_line(retry_blocked.stdout))?
+        assert mono_kit.json_str(j_k9, "outcome") == .Some("stopped")
+        assert (mono_kit.json_str(j_k9, "reason") ?? "").contains("ещё заканчивается")
+
+        mono_kit.write_atomic_text(agy_k9_gate, "go\n", 384u32, false)?
+        assert wait_pids_dead(lingering_agy_pid, 0u64)
+        mono_kit.write_atomic_text(agy_mode, "normal\n", 384u32, false)?
+        let retry_ok = mono_kit.run_cmd(
+            fx.bin_117,
+            ["install", "0.117.0", "--base-url", "file://${fx.mirror}"],
+            mono_kit.RunOptions { env: .Some(["HOME=$home_agy", "PATH=${fx.fake_bin}", "TMPDIR=$root"]), timeout_ms: 25_000u64 },
+        )?
+        assert retry_ok.exit_code == .Some(0u8)
+        assert mono_kit.json_str(mono_kit.read_json("$home_agy/.mono/releases/current.json")?, "version") == .Some("0.117.0")
+        assert mono_kit.read_text("${agy_plugin_dir(home_agy)}/VERSION")?.trim() == "0.117.0"
+    }
+}
