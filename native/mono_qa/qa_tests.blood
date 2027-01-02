@@ -1,0 +1,409 @@
+namespace mono_qa
+
+priv fn assert_in_temp(root: str, target: str) {
+    assert root.starts_with("/")
+    assert target.starts_with("/")
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    assert target.starts_with(prefix)
+}
+
+priv fn config_for_kind(recipe_cfg: std.json.Value, kind: str) -> std.json.Value fails { mono_kit.CmdError } {
+    match kind {
+        "recipe" => recipe_cfg.clone(),
+        "beforeMergeFalse" => {
+            let qa = mono_settings.obj_get(recipe_cfg, "qa") ?? mono_settings.empty_obj()
+            let qa2 = mono_kit.json_set_field(move qa, "beforeMerge", mono_settings.jbool(false))?
+            mono_kit.json_set_field(recipe_cfg.clone(), "qa", move qa2)?
+        },
+        "enabledFalse" => {
+            let qa = mono_settings.obj_get(recipe_cfg, "qa") ?? mono_settings.empty_obj()
+            let qa2 = mono_kit.json_set_field(move qa, "enabled", mono_settings.jbool(false))?
+            mono_kit.json_set_field(recipe_cfg.clone(), "qa", move qa2)?
+        },
+        "noRecipe" => mono_kit.parse_json("{\"projectName\":\"No Recipe\"}")?,
+        "noRecipeEnabled" => mono_kit.parse_json("{\"projectName\":\"No Recipe\",\"qa\":{\"enabled\":true}}")?,
+        _ => fail mono_kit.err("unknown configKind $kind"),
+    }
+}
+
+test "shared qa-gate-parity.json fixture matches native parseRisk, stricterRisk, testerMode, qaDeliveryState, legacyReports, and polishRemarks" {
+    provide { std.sys.Host, HeldMutexes.Live } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let fixture_path = std.path.join_in(.Posix, pack_root, "scripts/test-fixtures/qa-gate-parity.json")
+        let fix = mono_kit.read_json(fixture_path)?
+        let issue = mono_kit.json_str(fix, "issue") ?? ""
+        let head = mono_kit.json_str(fix, "head") ?? ""
+        let recipe_cfg = mono_settings.obj_get(fix, "recipeConfig") ?? mono_settings.empty_obj()
+
+        let tmp = std.r#test.TempDir.with_prefix("mono-qa-parity-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+
+        // 1. parseRisk
+        let pr_cases = mono_settings.obj_get(fix, "parseRisk") ?? mono_settings.empty_list()
+        for i in 0u64..pr_cases.len() {
+            let .Some(c) = mono_settings.list_at(pr_cases, i) else { continue }
+            let val = mono_kit.json_str(c, "value")
+            if mono_kit.json_str(c, "error") is .Some(want_err) {
+                let res = try parse_risk(val)
+                assert res is .Err(mono_kit.CmdError { .. })
+                if res is .Err(e) { assert e.message == want_err }
+            } else {
+                assert parse_risk(val)? == mono_kit.json_str(c, "expected")
+            }
+        }
+
+        // 2. stricterRisk
+        let sr_cases = mono_settings.obj_get(fix, "stricterRisk") ?? mono_settings.empty_list()
+        for i in 0u64..sr_cases.len() {
+            let .Some(c) = mono_settings.list_at(sr_cases, i) else { continue }
+            let vals_json = mono_settings.obj_get(c, "values") ?? mono_settings.empty_list()
+            let vals: Vec<Option<str>> = []
+            for j in 0u64..vals_json.len() {
+                let it = mono_settings.list_at(vals_json, j) ?? std.json.Value.Null
+                vals.push(it.as_str())
+            }
+            assert stricter_risk(vals.view_of()) == mono_kit.json_str(c, "expected")
+        }
+
+        // 3. testerMode
+        let tm_cases = mono_settings.obj_get(fix, "testerMode") ?? mono_settings.empty_list()
+        for i in 0u64..tm_cases.len() {
+            let .Some(c) = mono_settings.list_at(tm_cases, i) else { continue }
+            let cfg = config_for_kind(recipe_cfg, mono_kit.json_str(c, "configKind") ?? "")?
+            let got = tester_mode(
+                cfg,
+                pack_root,
+                .Some(root.clone()),
+                .Some(issue.clone()),
+                .None,
+                mono_kit.json_str(c, "risk"),
+                mono_settings.path_bool(c, "release") == .Some(true),
+            )?
+            assert got == (mono_kit.json_str(c, "expected") ?? "")
+        }
+
+        // 4. qaDeliveryState
+        let ds_cases = mono_settings.obj_get(fix, "deliveryState") ?? mono_settings.empty_list()
+        for i in 0u64..ds_cases.len() {
+            let .Some(c) = mono_settings.list_at(ds_cases, i) else { continue }
+            let cfg = config_for_kind(recipe_cfg, mono_kit.json_str(c, "configKind") ?? "")?
+            let qa_val = mono_settings.obj_get(c, "qa")
+            let qa_opt: Option<std.json.Value> = match qa_val { .Some(v) => if v.is_null() { .None } else { .Some(v) }, .None => .None }
+            let st = qa_delivery_state(QaDeliveryInput {
+                root: .Some(root.clone()),
+                config: cfg,
+                pack_root: pack_root.clone(),
+                issue: .Some(issue.clone()),
+                head: .Some(head.clone()),
+                risk: mono_kit.json_str(c, "risk"),
+                qa: qa_opt,
+            })
+            assert st.state == (mono_kit.json_str(c, "expectedState") ?? "")
+            assert st.reason == (mono_kit.json_str(c, "expectedReason") ?? "")
+            if mono_kit.json_str(c, "expectedKind") is .Some(ek) { assert st.kind == .Some(ek) }
+            if mono_kit.json_str(c, "expectedSetup") is .Some(es) { assert st.setup == .Some(es) }
+        }
+
+        // 5. badReportUrls
+        let bad_urls = mono_settings.obj_get(fix, "badReportUrls") ?? mono_settings.empty_list()
+        for i in 0u64..bad_urls.len() {
+            let .Some(uv) = mono_settings.list_at(bad_urls, i) else { continue }
+            let url = uv.as_str() ?? ""
+            let qa_b = std.json.object()
+            qa_b.push("verdict", mono_settings.jstr("passed"))
+            qa_b.push("head", mono_settings.jstr(head))
+            qa_b.push("report", mono_settings.jstr(url))
+            let st = qa_delivery_state(QaDeliveryInput {
+                root: .Some(root.clone()),
+                config: recipe_cfg.clone(),
+                pack_root: pack_root.clone(),
+                issue: .Some(issue.clone()),
+                head: .Some(head.clone()),
+                risk: .Some("risky"),
+                qa: .Some(qa_b.finish()),
+            })
+            assert st.state == "failed"
+            assert st.reason.contains("ссылка на комментарий отчёта QA в Linear")
+        }
+
+        // 6. legacyBadCerts + valid legacy cert with and without allowLegacy + corrupt gate.json
+        let legacy_dir = "$root/qa/$issue/$head"
+        assert_in_temp(root, legacy_dir)
+        mono_kit.durable_dir(legacy_dir)?
+        let task_rep = "$legacy_dir/task-report.json"
+        let valid_cert = "{\"scope\":\"task\",\"issue\":\"$issue\",\"head\":\"$head\",\"mode\":\"ship\",\"recipeSource\":\"config\",\"gateEligible\":true,\"verdict\":\"passed\"}"
+        let wrapped_b = std.json.object()
+        wrapped_b.push("certificate", mono_settings.jstr("mono-qa certificate\n$valid_cert"))
+        mono_kit.write_atomic_json(task_rep, wrapped_b.finish())?
+
+        assert qa_delivery_state(QaDeliveryInput {
+            root: .Some(root.clone()),
+            config: recipe_cfg.clone(),
+            pack_root: pack_root.clone(),
+            issue: .Some(issue.clone()),
+            head: .Some(head.clone()),
+            risk: .Some("risky"),
+        }).state == "waiting"
+
+        let leg_ok = require_qa_passed(QaDeliveryInput {
+            root: .Some(root.clone()),
+            config: recipe_cfg.clone(),
+            pack_root: pack_root.clone(),
+            issue: .Some(issue.clone()),
+            head: .Some(head.clone()),
+            risk: .Some("risky"),
+            allow_legacy: true,
+        })?
+        assert leg_ok.state == "passed" && leg_ok.legacy
+
+        let bad_certs = mono_settings.obj_get(fix, "legacyBadCerts") ?? mono_settings.empty_list()
+        for i in 0u64..bad_certs.len() {
+            let .Some(cert) = mono_settings.list_at(bad_certs, i) else { continue }
+            let wb = std.json.object()
+            wb.push("certificate", mono_settings.jstr("mono-qa certificate\n${cert.encode()}"))
+            mono_kit.write_atomic_json(task_rep, wb.finish())?
+            let st = qa_delivery_state(QaDeliveryInput {
+                root: .Some(root.clone()),
+                config: recipe_cfg.clone(),
+                pack_root: pack_root.clone(),
+                issue: .Some(issue.clone()),
+                head: .Some(head.clone()),
+                risk: .Some("risky"),
+                allow_legacy: true,
+            })
+            assert st.state == "failed"
+        }
+
+        // Corrupt gate.json is ALWAYS a failed refusal, never treated as "no check happened"
+        let corrupt_gate = "$legacy_dir/gate.json"
+        mono_kit.write_atomic_text(corrupt_gate, "{broken-json")?
+        let corrupt_st = qa_delivery_state(QaDeliveryInput {
+            root: .Some(root.clone()),
+            config: recipe_cfg.clone(),
+            pack_root: pack_root.clone(),
+            issue: .Some(issue.clone()),
+            head: .Some(head.clone()),
+            risk: .Some("risky"),
+        })
+        assert corrupt_st.state == "failed"
+        assert corrupt_st.reason.contains("gate.json unreadable")
+
+        // 7. polishRemarksFixture
+        let pf = mono_settings.obj_get(fix, "polishRemarksFixture") ?? mono_settings.empty_obj()
+        let pf_issue = mono_kit.json_str(pf, "issue") ?? ""
+        let pf_head = mono_kit.json_str(pf, "head") ?? ""
+        let pf_dir = "$root/qa/$pf_issue/$pf_head"
+        assert_in_temp(root, pf_dir)
+        mono_kit.durable_dir(pf_dir)?
+        mono_kit.write_atomic_json("$root/qa/$pf_issue/remarks.json", mono_settings.obj_get(pf, "ledger") ?? mono_settings.empty_obj())?
+        mono_kit.write_atomic_json("$pf_dir/gate.json", mono_settings.obj_get(pf, "gate") ?? mono_settings.empty_obj())?
+        let sources = std.json.Value.parse("[{\"issue\":\"$pf_issue\",\"head\":\"$pf_head\"}]")?
+        let got_list = polish_remarks(root, sources, false)?
+        let got_ids: Vec<str> = []
+        for i in 0u64..got_list.len() { got_ids.push(mono_kit.json_str(got_list[i], "id") ?? "") }
+        let exp_ids = mono_settings.arr_strs(mono_settings.obj_get(pf, "expectedIds") ?? mono_settings.empty_list()) ?? []
+        assert got_ids == exp_ids
+
+        let got_noise = polish_remarks(root, sources, true)?
+        let got_noise_ids: Vec<str> = []
+        for i in 0u64..got_noise.len() { got_noise_ids.push(mono_kit.json_str(got_noise[i], "id") ?? "") }
+        let exp_noise_ids = mono_settings.arr_strs(mono_settings.obj_get(pf, "expectedNoiseIds") ?? mono_settings.empty_list()) ?? []
+        assert got_noise_ids == exp_noise_ids
+    }
+}
+
+test "record_issue_risk, recorded_risk, unknown key preservation, pins digest, and qa_recipe_digest" {
+    provide { std.sys.Host, HeldMutexes.Live } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let tmp = std.r#test.TempDir.with_prefix("mono-qa-risk-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let issue = "EXAMPLE-7"
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        // Pre-seed risk.json with an unknown key and verify it survives updates
+        let rf = issue_risk_file(root, issue)
+        assert_in_temp(root, rf)
+        mono_kit.write_atomic_json(rf, std.json.Value.parse("{\"issue\":\"$issue\",\"risk\":\"standard\",\"futureFlag\":123}")?)?
+
+        let _ = record_issue_risk(root, issue, .Some("risky"), .Some(42i64), false)?
+        let saved = mono_kit.read_json(rf)?
+        assert mono_kit.json_str(saved, "risk") == .Some("risky")
+        assert mono_kit.json_i64(saved, "pr") == .Some(42i64)
+        assert mono_settings.path_bool(saved, "nonReleaseRisky") == .Some(true)
+        assert mono_kit.json_i64(saved, "futureFlag") == .Some(123i64)
+
+        // Downgrading requested risk keeps risky and unknown key
+        let _ = record_issue_risk(root, issue, .Some("tiny"), .Some(42i64), true)?
+        let rec = recorded_risk(root, issue, .Some(head))?
+        assert rec.risk == .Some("risky")
+        assert rec.non_release_risky
+        assert rec.release
+        assert mono_kit.json_i64(mono_kit.read_json(rf)?, "futureFlag") == .Some(123i64)
+
+        // pins.json digest verification rejects tampering
+        let pins_path = "$root/dispatch/$issue-a1/pins.json"
+        assert_in_temp(root, pins_path)
+        let pins_text = "{\"risk\":\"deep\"}\n"
+        mono_kit.write_atomic_text(pins_path, pins_text)?
+        let bad_digest = "0000000000000000000000000000000000000000000000000000000000000000"
+        mono_kit.write_atomic_text("$root/workers.json", "{\"$issue\":{\"pins\":{\"file\":\"$pins_path\",\"digest\":\"$bad_digest\"}}}")?
+        let tampered = try recorded_risk(root, issue)
+        assert tampered is .Err(mono_kit.CmdError { .. })
+        if tampered is .Err(e) { assert e.message.contains("не совпал отпечаток") }
+
+        let good_digest = mono_kit.sha256_str(pins_text)
+        mono_kit.write_atomic_text("$root/workers.json", "{\"$issue\":{\"pins\":{\"file\":\"$pins_path\",\"digest\":\"$good_digest\"}}}")?
+        assert recorded_risk(root, issue)?.risk == .Some("risky")
+
+        // Recipe digest excludes switch fields and works for Mono registry
+        let cfg1 = std.json.Value.parse("{\"projectName\":\"App\",\"qa\":{\"mode\":\"terminal\",\"install\":[],\"start\":\"echo ok\",\"ready\":{\"command\":\"true\",\"identity\":\"sha\"},\"data\":{\"source\":\"local-fixtures\",\"description\":\"d\"},\"forbiddenActions\":[\"no\"]}}")?
+        let cfg2 = std.json.Value.parse("{\"projectName\":\"App\",\"qa\":{\"enabled\":true,\"beforeMerge\":false,\"earlyStart\":false,\"screenCheck\":false,\"mode\":\"terminal\",\"install\":[],\"start\":\"echo ok\",\"ready\":{\"command\":\"true\",\"identity\":\"sha\"},\"data\":{\"source\":\"local-fixtures\",\"description\":\"d\"},\"forbiddenActions\":[\"no\"]}}")?
+        let d1 = qa_recipe_digest(cfg1, pack_root)?
+        let d2 = qa_recipe_digest(cfg2, pack_root)?
+        assert d1.len() == 64u64 && d1 == d2
+        let mono_d = qa_recipe_digest(std.json.Value.parse("{\"projectName\":\"Mono\"}")?, pack_root)?
+        assert mono_d.len() == 64u64
+    }
+}
+
+test "mutex re-entrancy, sorted multi-lock, state mutex, and symlink refusal" {
+    provide { std.sys.Host, HeldMutexes.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("mono-qa-mutex-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+
+        // Nested re-entrancy on same issue does not deadlock
+        let v = with_task_mutex(root, "TASK-1", || {
+            with_task_mutex(root, "TASK-1", || 42i64, 500u64)?
+        }, 500u64)?
+        assert v == 42i64
+
+        // Multi-issue lock acquires sorted unique keys and stays re-entrant
+        let multi = with_task_mutexes(root, ["TASK-3", "TASK-1", "TASK-2", "TASK-1"], || {
+            let a = with_task_mutex(root, "TASK-2", || 10i64, 500u64)?
+            let b = with_task_mutexes(root, ["TASK-3", "TASK-1"], || 20i64, 500u64)?
+            a + b
+        }, 500u64)?
+        assert multi == 30i64
+        assert mono_kit.exists_follow("$root/qa/TASK-1/$MUTEX_FILE")
+        assert mono_kit.exists_follow("$root/qa/TASK-2/$MUTEX_FILE")
+        assert mono_kit.exists_follow("$root/qa/TASK-3/$MUTEX_FILE")
+
+        // State mutex works and is re-entrant
+        let st_v = with_state_mutex(root, || {
+            with_state_mutex(root, || 7i64, 500u64)?
+        }, 500u64)?
+        assert st_v == 7i64
+        assert mono_kit.exists_follow("$root/qa/$STATE_MUTEX_FILE")
+
+        // Symlink in place of qa/<KEY> is refused
+        let real_target = "$root/real-dir"
+        let link_issue = "$root/qa/LINK-1"
+        assert_in_temp(root, real_target)
+        assert_in_temp(root, link_issue)
+        mono_kit.durable_dir(real_target)?
+        std.sys.Fs.symlink(real_target, link_issue)?
+        let sym_res = try with_task_mutex(root, "LINK-1", || 1i64, 500u64)
+        assert sym_res is .Err(mono_kit.CmdError { .. })
+        if sym_res is .Err(e) { assert e.message.contains("symlink or non-directory") }
+
+        // Symlink in place of host-mutex.db is also refused
+        let db_dir = "$root/qa/LINK-2"
+        assert_in_temp(root, db_dir)
+        mono_kit.durable_dir(db_dir)?
+        mono_kit.write_atomic_text("$root/outside.db", "")?
+        std.sys.Fs.symlink("$root/outside.db", "$db_dir/$MUTEX_FILE")?
+        let sym_db = try with_task_mutex(root, "LINK-2", || 1i64, 500u64)
+        assert sym_db is .Err(mono_kit.CmdError { .. })
+        if sym_db is .Err(e) { assert e.message.contains("symlink or non-directory") }
+    }
+}
+
+test "remarks add/reopen/evidence truncation, unknown key preservation, and close_polish validation & idempotency" {
+    provide { std.sys.Host, HeldMutexes.Live } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let tmp = std.r#test.TempDir.with_prefix("mono-qa-close-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let other_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let src = "SRC-1"
+        let polish = "POL-1"
+
+        // Long Cyrillic evidence filename + long ID (>110 chars) must stay <= 160 UTF-8 bytes and never collide
+        let long_ev = "$root/скриншотскриншотскриншотскриншотскриншотскриншотскриншотскриншотскриншотскриншотскриншот.png"
+        assert_in_temp(root, long_ev)
+        mono_kit.write_atomic_text(long_ev, "fake-png-bytes")?
+        let long_id_a = "SC-LONG-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-first"
+        let long_id_b = "SC-LONG-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-second"
+
+        // Pre-seed unknown keys on ledger and verify they survive add_remarks & apply_remark_outcomes
+        let rf = remarks_file(root, src)?
+        assert_in_temp(root, rf)
+        mono_kit.write_atomic_json(rf, std.json.Value.parse("{\"issue\":\"$src\",\"extraTop\":\"kept\",\"remarks\":[]}")?)?
+
+        let e1 = std.json.object()
+        e1.push("id", mono_settings.jstr(long_id_a))
+        e1.push("source", mono_settings.jstr("screen-check"))
+        e1.push("item", mono_settings.jstr("L1"))
+        e1.push("kind", mono_settings.jstr("look"))
+        e1.push("evidence", std.json.Value.parse("[\"$long_ev\"]")?)
+        let e2 = std.json.object()
+        e2.push("id", mono_settings.jstr(long_id_b))
+        e2.push("source", mono_settings.jstr("screen-check"))
+        e2.push("item", mono_settings.jstr("L2"))
+        e2.push("kind", mono_settings.jstr("look"))
+        e2.push("evidence", std.json.Value.parse("[\"$long_ev\"]")?)
+
+        let added = add_remarks(root, src, head, [e1.finish(), e2.finish()])?
+        assert added.len() == 2u64
+        let stored = read_remarks(root, src)?
+        assert stored.len() == 2u64
+        let ev_a = mono_settings.arr_strs(mono_settings.obj_get(stored[0u64], "evidence") ?? mono_settings.empty_list()) ?? []
+        let ev_b = mono_settings.arr_strs(mono_settings.obj_get(stored[1u64], "evidence") ?? mono_settings.empty_list()) ?? []
+        assert ev_a.len() == 1u64 && ev_b.len() == 1u64
+        assert ev_a[0u64] != ev_b[0u64]
+        let base_a = (try std.path.file_name_in(.Posix, ev_a[0u64])).ok() ?? ""
+        assert base_a.len() <= 160u64 && base_a.ends_with(".png")
+        assert mono_kit.json_str(mono_kit.read_json(rf)?, "extraTop") == .Some("kept")
+
+        // close_polish validates all remarks BEFORE writing anything
+        let cfg = std.json.Value.parse("{\"projectName\":\"Example App\",\"qa\":{\"mode\":\"terminal\",\"install\":[],\"start\":\"node --version\",\"ready\":{\"command\":\"git rev-parse HEAD\",\"identity\":\"exact SHA\"},\"data\":{\"source\":\"local-fixtures\",\"description\":\"d\"},\"forbiddenActions\":[\"no\"]}}")?
+        let qa_claim = std.json.Value.parse("{\"verdict\":\"passed\",\"head\":\"$head\",\"report\":\"https://linear.app/example/issue/$polish#comment-1\"}")?
+        let bad_rem = std.json.Value.parse("[{\"id\":\"$src:$long_id_a\",\"outcome\":\"closed\",\"evidence\":\"$long_ev\"},{\"id\":\"$src:NO-SUCH\",\"outcome\":\"closed\",\"evidence\":\"$long_ev\"}]")?
+        let bad_res = try close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .Some(bad_rem), || .Some(head.clone()))
+        assert bad_res is .Err(mono_kit.CmdError { .. })
+        assert !mono_kit.exists_follow(gate_file(root, polish, head))
+        assert mono_kit.json_str(read_remarks(root, src)?[0u64], "outcome") == .Some("open")
+
+        // Stale main -> waiting; no recipe -> blocked
+        let stale = close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .None, || .Some(other_head.clone()))?
+        assert stale.state == "waiting"
+        let no_rec = close_polish(root, std.json.Value.parse("{\"projectName\":\"None\"}")?, pack_root, polish, head, .Some(qa_claim.clone()), .None, || .Some(head.clone()))?
+        assert no_rec.state == "blocked" && no_rec.qa == .Some("not-connected")
+
+        // Valid close_polish closes only named remark and writes gate.json
+        let good_rem = std.json.Value.parse("[{\"id\":\"$src:$long_id_a\",\"outcome\":\"closed\",\"evidence\":\"$long_ev\"},{\"id\":\"$src:$long_id_b\",\"outcome\":\"open\"}]")?
+        let closed = close_polish(root, cfg, pack_root, polish, head, .Some(qa_claim.clone()), .Some(good_rem), || .Some(head.clone()))?
+        assert closed.state == "closed"
+        assert closed.closed_remarks == ["$src:$long_id_a"]
+        assert mono_kit.json_str(mono_kit.read_json(rf)?, "extraTop") == .Some("kept")
+
+        // Retry is idempotent even with stale main and new remarks
+        let retry_rem = std.json.Value.parse("[{\"id\":\"$src:$long_id_b\",\"outcome\":\"closed\",\"evidence\":\"$long_ev\"}]")?
+        let retry = close_polish(root, cfg, pack_root, polish, head, .None, .Some(retry_rem), || .Some(other_head.clone()))?
+        assert retry.state == "closed"
+        assert retry.closed_remarks == ["$src:$long_id_a"]
+        assert mono_kit.json_str(read_remarks(root, src)?[1u64], "outcome") == .Some("open")
+
+        // Re-adding a closed non-bug remark opens a new `<id>@<head12>` entry
+        let reopen_e = std.json.object()
+        reopen_e.push("id", mono_settings.jstr(long_id_a))
+        reopen_e.push("source", mono_settings.jstr("screen-check"))
+        reopen_e.push("evidence", std.json.Value.parse("[\"$long_ev\"]")?)
+        let reopened = add_remarks(root, src, other_head, [reopen_e.finish()])?
+        assert reopened.len() == 1u64 && reopened[0u64] == "$long_id_a@bbbbbbbbbbbb"
+    }
+}

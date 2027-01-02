@@ -17,7 +17,6 @@ import {
   validateQaClaim,
   qaDeliveryState,
   requireQaPassed,
-  closePolish,
 } from './qa-gate.mjs';
 import {
   acceptScreenRemark,
@@ -27,8 +26,10 @@ import {
   readRemarks,
 } from './qa-remarks.mjs';
 import { releaseScope, recordDirectLiveRun, recordDirectScreenItems, recordDirectScreenCheck, sleepCheck } from './orchestrator/qa.mjs';
+import { resolveNativeBin } from './mono-parity.mjs';
 
 const QA_CLI = path.resolve('scripts/orchestrator/qa.mjs');
+const NATIVE = resolveNativeBin({ label: 'qa-gate' });
 const ISSUE = 'EXAMPLE-1';
 const HEAD = 'a'.repeat(40);
 const OTHER_HEAD = 'b'.repeat(40);
@@ -57,6 +58,30 @@ function runQa(...args) {
     encoding: 'utf8',
     env: { ...process.env, MONO_HOST: 'cli' },
   });
+}
+
+function runMonoQa(args, extraEnv = {}) {
+  return spawnSync(NATIVE.bin, ['qa', ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_HOST: 'cli', ...extraEnv },
+  });
+}
+
+function writeGhStub(root, sha, name = 'bin') {
+  const binDir = path.join(root, name);
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, 'gh'), `#!/bin/sh\necho '{"sha":"${sha}"}'\n`);
+  fs.chmodSync(path.join(binDir, 'gh'), 0o755);
+  return { PATH: `${binDir}${path.delimiter}${process.env.PATH}` };
+}
+
+function runClosePolishCli({ root, config, issue, head, qa, remarks, mainSha, binName = 'bin' }) {
+  const cfgPath = path.join(root, `cfg-${binName}.json`);
+  fs.writeFileSync(cfgPath, JSON.stringify(config));
+  const args = ['close-polish', '--root', root, '--config', cfgPath, '--repo', 'example/app', '--issue', issue, '--head', head];
+  if (qa !== undefined) args.push('--qa', typeof qa === 'string' ? qa : JSON.stringify(qa));
+  if (remarks !== undefined) args.push('--remarks', typeof remarks === 'string' ? remarks : JSON.stringify(remarks));
+  return runMonoQa(args, writeGhStub(root, mainSha, binName));
 }
 
 test('risk helpers validate levels, pick strictest risk, and persist risk.json across heads', t => {
@@ -193,34 +218,45 @@ test('legacy mono-qa certificate reports on disk do not unlock unmerged PRs, but
   }
 });
 
-test('closePolish closes polish task on current main SHA with qa claim and rejects stale main', t => {
+test('mono qa close-polish closes polish task on current main SHA with qa claim and rejects stale main', t => {
+  if (!NATIVE.bin) return t.skip(NATIVE.skipReason);
   const root = scratchRoot(t);
   const qa = { verdict: 'passed', head: HEAD, report: REPORT_URL };
 
-  // Stale main returns waiting with a Russian reason.
-  const stale = closePolish({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, qa, mainTip: () => OTHER_HEAD });
+  // Stale main returns waiting (exit 2) with a Russian reason.
+  const staleRes = runClosePolishCli({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, qa, mainSha: OTHER_HEAD, binName: 'bin-stale' });
+  assert.equal(staleRes.status, 2, staleRes.stderr);
+  const stale = JSON.parse(staleRes.stdout);
   assert.equal(stale.state, 'waiting');
   assert.match(stale.reason, /ветка main уже на/);
 
-  // Missing QA returns waiting.
-  const noQa = closePolish({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, mainTip: () => HEAD });
-  assert.equal(noQa.state, 'waiting');
+  // Missing QA returns waiting (exit 2).
+  const noQaRes = runClosePolishCli({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, mainSha: HEAD, binName: 'bin-noqa' });
+  assert.equal(noQaRes.status, 2, noQaRes.stderr);
+  assert.equal(JSON.parse(noQaRes.stdout).state, 'waiting');
 
-  // Missing recipe returns blocked with a Russian reason.
-  const noRecipe = closePolish({ root, config: { projectName: 'No Recipe' }, issue: ISSUE, head: HEAD, qa, mainTip: () => HEAD });
+  // Missing recipe returns blocked (exit 1) with a Russian reason.
+  const noRecipeRes = runClosePolishCli({ root, config: { projectName: 'No Recipe' }, issue: ISSUE, head: HEAD, qa, mainSha: HEAD, binName: 'bin-norecipe' });
+  assert.equal(noRecipeRes.status, 1, noRecipeRes.stderr);
+  const noRecipe = JSON.parse(noRecipeRes.stdout);
   assert.equal(noRecipe.state, 'blocked');
   assert.match(noRecipe.reason, /требует подключённого тестировщика/);
 
-  // Valid QA closes cleanly and writes gate.json; retry is idempotent even without qa.
-  const closed = closePolish({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, qa, mainTip: () => HEAD });
+  // Valid QA closes cleanly (exit 0) and writes gate.json; retry is idempotent even without qa or on stale main.
+  const closedRes = runClosePolishCli({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, qa, mainSha: HEAD, binName: 'bin-ok' });
+  assert.equal(closedRes.status, 0, closedRes.stderr);
+  const closed = JSON.parse(closedRes.stdout);
   assert.equal(closed.state, 'closed');
   assert.equal(closed.report, REPORT_URL);
-  const retry = closePolish({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, mainTip: () => OTHER_HEAD });
+  const retryRes = runClosePolishCli({ root, config: RECIPE_CONFIG, issue: ISSUE, head: HEAD, mainSha: OTHER_HEAD, binName: 'bin-retry' });
+  assert.equal(retryRes.status, 0, retryRes.stderr);
+  const retry = JSON.parse(retryRes.stdout);
   assert.equal(retry.state, 'closed');
   assert.equal(retry.head, HEAD);
 });
 
-test('screen-items -> screen-check -> polish-remarks -> close-polish -> polish-remarks closes only named fixed remarks', t => {
+test('screen-items -> screen-check -> mono qa polish-remarks -> mono qa close-polish -> mono qa polish-remarks closes only named fixed remarks', t => {
+  if (!NATIVE.bin) return t.skip(NATIVE.skipReason);
   const root = scratchRoot(t);
   const srcIssue = 'SRC-10', polishIssue = 'POL-20';
   const ev = path.join(root, 'qa', srcIssue, HEAD, 'shot.png');
@@ -247,57 +283,48 @@ test('screen-items -> screen-check -> polish-remarks -> close-polish -> polish-r
 
   const sourcesFile = path.join(root, 'sources.json');
   fs.writeFileSync(sourcesFile, JSON.stringify([{ issue: srcIssue, head: HEAD }]));
-  const beforeRes = runQa('polish-remarks', '--root', root, '--sources', sourcesFile);
+  const beforeRes = runMonoQa(['polish-remarks', '--root', root, '--sources', sourcesFile]);
   assert.equal(beforeRes.status, 0, beforeRes.stderr);
   const beforeRemarks = JSON.parse(beforeRes.stdout).remarks;
   assert.deepEqual(beforeRemarks.map(r => r.id).sort(), [`${srcIssue}:SC-L1`, `${srcIssue}:SC-L2`]);
 
-  // Run real CLI `qa.mjs close-polish --remarks <file>` with stubbed `gh` returning current main SHA.
-  const cfgPath = path.join(root, 'mono.config.json');
-  fs.writeFileSync(cfgPath, JSON.stringify(RECIPE_CONFIG));
+  // Run real CLI `mono qa close-polish --remarks <file>` with stubbed `gh` returning current main SHA.
   const remarksFile = path.join(root, 'remarks-outcomes.json');
   fs.writeFileSync(remarksFile, JSON.stringify([
     { id: `${srcIssue}:SC-L1`, outcome: 'closed', evidence: [ev] },
     { id: `${srcIssue}:SC-L2`, outcome: 'open' },
   ]));
-  const binDir = path.join(root, 'bin');
-  fs.mkdirSync(binDir, { recursive: true });
-  fs.writeFileSync(path.join(binDir, 'gh'), `#!/bin/sh\necho '{"sha":"${HEAD}"}'\n`);
-  fs.chmodSync(path.join(binDir, 'gh'), 0o755);
   const polishQa = { verdict: 'passed', head: HEAD, report: `https://linear.app/example/issue/${polishIssue}#comment-2` };
-  const closeRes = spawnSync(process.execPath, [
-    QA_CLI, 'close-polish',
-    '--root', root, '--config', cfgPath, '--repo', 'example/app', '--issue', polishIssue, '--head', HEAD,
-    '--qa', JSON.stringify(polishQa), '--remarks', remarksFile,
-  ], {
-    encoding: 'utf8',
-    env: { ...process.env, MONO_HOST: 'cli', PATH: `${binDir}${path.delimiter}${process.env.PATH}` },
-  });
+  const closeRes = runClosePolishCli({ root, config: RECIPE_CONFIG, issue: polishIssue, head: HEAD, qa: polishQa, remarks: remarksFile, mainSha: HEAD });
   assert.equal(closeRes.status, 0, closeRes.stderr);
   const closed = JSON.parse(closeRes.stdout);
   assert.equal(closed.state, 'closed');
   assert.deepEqual(closed.closedRemarks, [`${srcIssue}:SC-L1`]);
 
-  const afterRes = runQa('polish-remarks', '--root', root, '--sources', sourcesFile);
+  const afterRes = runMonoQa(['polish-remarks', '--root', root, '--sources', sourcesFile]);
   assert.equal(afterRes.status, 0, afterRes.stderr);
   const afterRemarks = JSON.parse(afterRes.stdout).remarks;
   assert.deepEqual(afterRemarks.map(r => r.id), [`${srcIssue}:SC-L2`]);
 
   // R2 #2: repeating an already-closed close-polish returns the saved result and changes NOTHING (even if new --remarks are passed).
-  const retryClosed = closePolish({
+  const retryClosedRes = runClosePolishCli({
     root,
     config: RECIPE_CONFIG,
     issue: polishIssue,
     head: HEAD,
     remarks: [{ id: `${srcIssue}:SC-L2`, outcome: 'closed', evidence: [ev] }],
-    mainTip: () => OTHER_HEAD,
+    mainSha: OTHER_HEAD,
+    binName: 'bin-retry',
   });
+  assert.equal(retryClosedRes.status, 0, retryClosedRes.stderr);
+  const retryClosed = JSON.parse(retryClosedRes.stdout);
   assert.equal(retryClosed.state, 'closed');
   assert.deepEqual(retryClosed.closedRemarks, [`${srcIssue}:SC-L1`]);
   assert.deepEqual(polishRemarks(root, [{ issue: srcIssue, head: HEAD }]).map(r => r.id), [`${srcIssue}:SC-L2`], 'retry did not close SC-L2');
 });
 
 test('MONO-1507 R2 #3 & #4: close-polish validates entire --remarks before any write; polishRemarks hides closed remarks and deduplicates legacy findings', t => {
+  if (!NATIVE.bin) return t.skip(NATIVE.skipReason);
   const root = scratchRoot(t);
   const srcA = 'SRC-1', srcB = 'SRC-2', polish = 'POL-30';
   const ev = path.join(root, 'qa', srcA, HEAD, 'shot.png');
@@ -330,14 +357,16 @@ test('MONO-1507 R2 #3 & #4: close-polish validates entire --remarks before any w
       { id: `${srcB}:SC-L9`, outcome: 'closed', evidence: [path.join(root, 'missing.png')] },
     ], /evidence file not found/],
   ]) {
-    assert.throws(() => closePolish({ root, config: RECIPE_CONFIG, issue: polish, head: HEAD, qa: polishQa, remarks: badRemarks, mainTip: () => HEAD }), pattern, label);
+    const res = runClosePolishCli({ root, config: RECIPE_CONFIG, issue: polish, head: HEAD, qa: polishQa, remarks: badRemarks, mainSha: HEAD });
+    assert.equal(res.status, 1, `${label}: expected exit 1`);
+    assert.match(res.stderr, pattern, label);
     assert.equal(fs.existsSync(polishGateFile), false, `${label}: gate.json must not be written`);
     assert.equal(readRemarks(root, srcA).find(r => r.id === 'SC-L1').outcome, 'open', `${label}: SRC-1:SC-L1 must stay open`);
   }
 
   // Close SC-L1 beforehand so we also verify closedRemarks only lists newly applied closures.
   assert.deepEqual(applyRemarkOutcomes(root, srcA, HEAD, [{ id: 'SC-L1', outcome: 'closed', evidence: [ev] }]), ['SC-L1']);
-  const closed = closePolish({
+  const closedRes = runClosePolishCli({
     root,
     config: RECIPE_CONFIG,
     issue: polish,
@@ -348,8 +377,10 @@ test('MONO-1507 R2 #3 & #4: close-polish validates entire --remarks before any w
       { id: `${srcA}:SC-N1`, outcome: 'closed', evidence: [ev] },
       { id: `${srcB}:SC-L9`, outcome: 'closed', evidence: [ev] },
     ],
-    mainTip: () => HEAD,
+    mainSha: HEAD,
   });
+  assert.equal(closedRes.status, 0, closedRes.stderr);
+  const closed = JSON.parse(closedRes.stdout);
   assert.equal(closed.state, 'closed');
   assert.deepEqual(closed.closedRemarks, [`${srcA}:SC-N1`, `${srcB}:SC-L9`], 'already-closed SC-L1 is not reported as newly applied');
 
@@ -471,8 +502,8 @@ test('orchestrator/qa.mjs surviving CLI utilities work on symlinked /tmp roots w
   assert.match(qaRecipeDigest({ projectName: 'Mono' }), /^[a-f0-9]{64}$/);
   assert.match(qaRecipeDigest(RECIPE_CONFIG), /^[a-f0-9]{64}$/);
 
-  // Removed ceremony commands return usage error.
-  for (const removed of ['open', 'publish', 'progress', 'publication-body', 'confirm-publication', 'state-write', 'rollback-check']) {
+  // Removed ceremony and migrated commands return usage error.
+  for (const removed of ['open', 'publish', 'progress', 'publication-body', 'confirm-publication', 'state-write', 'rollback-check', 'polish-remarks', 'close-polish']) {
     const res = runQa(removed, '--root', root);
     assert.notEqual(res.status, 0, `${removed} must be removed`);
   }
@@ -500,7 +531,8 @@ test('MONO-1508: qa-remarks bounds long copied evidence filenames to prevent ENA
   assert.notEqual(stored[0].evidence[0], stored[1].evidence[0], 'distinct long ids must not collide');
 
   // Single-string evidence ("evidence": "<file>") closes both remarks cleanly without partial ENAMETOOLONG failure.
-  const closed = closePolish({
+  if (!NATIVE.bin) return;
+  const closedRes = runClosePolishCli({
     root,
     config: RECIPE_CONFIG,
     issue: ISSUE,
@@ -510,8 +542,10 @@ test('MONO-1508: qa-remarks bounds long copied evidence filenames to prevent ENA
       { id: longIdA, outcome: 'closed', evidence: longEvidence },
       { id: longIdB, outcome: 'closed', evidence: [longEvidence] },
     ],
-    mainTip: () => HEAD,
+    mainSha: HEAD,
   });
+  assert.equal(closedRes.status, 0, closedRes.stderr);
+  const closed = JSON.parse(closedRes.stdout);
   assert.equal(closed.state, 'closed');
   assert.deepEqual(closed.closedRemarks, [`${ISSUE}:${longIdA}`, `${ISSUE}:${longIdB}`]);
   assert.ok(readRemarks(root, ISSUE).every(r => r.outcome === 'closed'));

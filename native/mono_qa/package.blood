@@ -1,0 +1,10 @@
+Package {
+    name: "mono_qa"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "mono_kit" }
+        Dep { name: "mono_settings" }
+    ]
+}

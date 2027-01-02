@@ -1,0 +1,142 @@
+namespace mono_cli
+
+priv const POLISH_REMARKS_USAGE: str = "Usage: mono qa polish-remarks --root <root> --sources <file> [--noise-only true]"
+priv const CLOSE_POLISH_USAGE: str = "Usage: mono qa close-polish --root <root> --config <file> --issue <KEY> --head <SHA> --repo <owner/name> [--qa <json|file>] [--remarks <json|file>]"
+
+pub fn cmd_qa(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    provide { mono_qa.HeldMutexes.Live } {
+        let d = mono_kit.Dispatcher.new(args)
+        d.cmd("close-polish", "Close a polish task on main without code changes", cmd_qa_close_polish)?
+        d.cmd("polish-remarks", "Collect open QA remarks for a polish pass", cmd_qa_polish_remarks)?
+        d.finish_sub("qa")?
+    }
+}
+
+priv fn parse_flag_map(args: Vec<str>, allowed: [str], usage: str) -> Option<Map<str, str>> needs { std.sys.Stdio } fails { mono_kit.CmdError } {
+    let flags = Map.new<str, str>()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let key = args[i]
+        if key == "--help" || key == "-h" {
+            mono_kit.write_out_line(usage)?
+            return .None
+        }
+        if !key.starts_with("--") || key.len() <= 2u64 || i + 1u64 >= args.len() {
+            fail mono_kit.err("$usage\ninvalid argument $key")
+        }
+        let name = key[2u64..key.len()].clone()
+        if !mono_settings.str_in(name, allowed) {
+            fail mono_kit.err("$usage\nunknown flag $key")
+        }
+        flags.insert(move name, args[i + 1u64].clone())
+        i = i + 2u64
+    }
+    .Some(move flags)
+}
+
+priv fn require_flag(flags: Map<str, str>, name: str, usage: str) -> str fails { mono_kit.CmdError } {
+    let .Some(val) = flags.lookup(name) else {
+        fail mono_kit.err("$usage\nmissing --$name")
+    }
+    if val.is_empty() {
+        fail mono_kit.err("$usage\nmissing --$name")
+    }
+    val
+}
+
+priv fn parse_json_object_flag(raw: str, name: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let trimmed = raw.trim()
+    let parsed = if trimmed.starts_with("{") {
+        mono_kit.parse_json(raw)?
+    } else {
+        mono_kit.read_json(mono_kit.resolve_abs(raw)?)?
+    }
+    if !parsed.is_object() {
+        fail mono_kit.err("QA: $name must be a JSON object or file")
+    }
+    parsed
+}
+
+priv fn fetch_main_tip(repo: str) -> Option<str> needs { std.sys.Process } fails { mono_kit.CmdError } {
+    let out = mono_kit.run_cmd("gh", ["api", "repos/$repo/commits/main"], mono_kit.RunOptions { timeout_ms: 60_000u64 })?
+    if out.timed_out {
+        fail mono_kit.err("QA: gh api repos/$repo/commits/main timed out")
+    }
+    if out.exit_code != .Some(0u8) {
+        let detail = out.stderr.trim()
+        let msg = if detail.is_empty() { "QA: gh api repos/$repo/commits/main failed" } else { "QA: gh api failed: $detail" }
+        fail mono_kit.err(msg)
+    }
+    let parsed = mono_kit.parse_json(out.stdout)?
+    mono_kit.json_str(parsed, "sha")
+}
+
+priv fn cmd_qa_polish_remarks(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    let .Some(flags) = parse_flag_map(args, ["root", "sources", "noise-only", "session"], POLISH_REMARKS_USAGE)? else {
+        return
+    }
+    let root = require_flag(flags, "root", POLISH_REMARKS_USAGE)?
+    let sources_path = require_flag(flags, "sources", POLISH_REMARKS_USAGE)?
+    let noise_only = match flags.lookup("noise-only") {
+        .None => false,
+        .Some(v) => if v == "true" { true } else { fail mono_kit.err(POLISH_REMARKS_USAGE) },
+    }
+    let sources = mono_kit.read_json(mono_kit.resolve_abs(sources_path)?)?
+    let remarks = mono_qa.polish_remarks(mono_kit.resolve_abs(root)?, sources, noise_only)?
+    let out = std.json.object()
+    out.push("remarks", mono_settings.json_list(move remarks))
+    mono_kit.write_out_line(out.finish().encode())?
+}
+
+priv fn cmd_qa_close_polish(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_qa.HeldMutexes } fails { mono_kit.CmdError } {
+    let .Some(flags) = parse_flag_map(
+        args,
+        ["root", "config", "issue", "head", "repo", "qa", "remarks", "session", "pack-root"],
+        CLOSE_POLISH_USAGE,
+    )? else {
+        return
+    }
+    let root = require_flag(flags, "root", CLOSE_POLISH_USAGE)?
+    let config_path = require_flag(flags, "config", CLOSE_POLISH_USAGE)?
+    let issue = require_flag(flags, "issue", CLOSE_POLISH_USAGE)?
+    let head = require_flag(flags, "head", CLOSE_POLISH_USAGE)?
+    let repo = require_flag(flags, "repo", CLOSE_POLISH_USAGE)?
+
+    let qa_opt: Option<std.json.Value> = match flags.lookup("qa") {
+        .Some(raw) => .Some(parse_json_object_flag(raw, "--qa")?),
+        .None => .None,
+    }
+    let remarks_opt: Option<std.json.Value> = match flags.lookup("remarks") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let json_text = if trimmed.starts_with("[") {
+                raw.clone()
+            } else {
+                mono_kit.read_text(mono_kit.resolve_abs(raw)?)?
+            }
+            .Some(mono_kit.parse_json(json_text)?)
+        },
+        .None => .None,
+    }
+    let pack_root_opt: Option<str> = match flags.lookup("pack-root") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+    let config = mono_qa.read_gate_config(mono_kit.resolve_abs(config_path)?)?
+    let pack_root = mono_settings.resolve_pack_root(pack_root_opt)?
+    let closed = mono_qa.close_polish(
+        mono_kit.resolve_abs(root)?,
+        config,
+        pack_root,
+        issue,
+        head,
+        qa_opt,
+        remarks_opt,
+        || fetch_main_tip(repo)?,
+    )?
+    mono_kit.write_out_line(closed.to_json().encode())?
+    if closed.state != "closed" {
+        let code = if closed.state == "waiting" { 2u8 } else { 1u8 }
+        fail mono_kit.err_code(code, "")
+    }
+}
