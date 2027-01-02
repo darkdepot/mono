@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.30"
-    members: ["mono_posix", "mono_kit", "mono_settings", "mono_skills", "mono_cli"]
+    members: ["mono_posix", "mono_kit", "mono_settings", "mono_github", "mono_skills", "mono_cli"]
 }
