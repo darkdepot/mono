@@ -73,7 +73,7 @@
       },
       "autoreview": {
         "defaultFamily": "claude",
-        "extraEngines": ["kimi", "pi", "codex"],
+        "extraEngines": ["codex"],
         "claude": {
           "model": "opus",
           "effortByRisk": {"tiny": "low", "standard": "medium", "deep": "high", "risky": "high", "riskyCritical": "xhigh"}
@@ -120,7 +120,6 @@
     "stallSec": 120,
     "hangSec": 3600,
     "hostVerification": false,
-    "hostVerificationDarwinUserTemp": false,
     "releaseVerification": false,
     "ciVerification": null,
     "autoMerge": true

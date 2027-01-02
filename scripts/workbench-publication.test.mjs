@@ -28,7 +28,7 @@ import { pathToFileURL } from 'node:url';
 import { RELEASED_COMPACTION_HOOK_SOURCE } from './test-fixtures/released-compaction-hook.mjs';
 import { installPack } from './pack-install.mjs';
 import { registerAntigravityPackRoot } from './workbench-install.mjs';
-import { AGY_INSTALL_METADATA, detectInstalledAgents } from './pack-catalog.mjs';
+import { detectInstalledAgents } from './pack-catalog.mjs';
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
 

@@ -56,15 +56,7 @@ node scripts/orchestrator/landing-guard.mjs corrective --issue ISSUE_KEY --red-s
 
 ## Установка
 
-`landing.install: "wave-drain"` оставлен для совместимости конфига: автозаписи слияний из `deploy.mjs` в `landing/pending-install.json` больше нет, а релизы ставятся по [обновлению плагинов](install.md#plugin-updates). Ручные команды старого волнового пути `scripts/orchestrator/landing-drain.mjs` (`--root`, `--config`, `--json`; при `per-merge` код 0 без действий):
-- `record --issue KEY --attempt N --pr P [--repo OWNER/NAME]`: фиксирует зелёный Ship и мердж (`LANDED` в `ledger.md`).
-- `status`: `0`, если нет активных попыток, иначе `2`.
-- `verify --install-sha T [--worktree MAIN_CHECKOUT]`: требует `halt: true` в `control.json`, проверяет вершину `T`, предков и зелёную проверку, сохраняет `landing/batch-<T>.json`.
-- `close --install-sha T --evidence TEXT`: архивирует пакет в `landing/installed/<T>.json` и пишет `DRAIN-CLOSE`. Снятие `halt` всегда делает оркестратор.
-
-### Доказательство установки плагина
-
-Для редкого волнового пути ставь релиз с GitHub `darkdepot/mono` на проверенном `T` (не локальную папку), держи `halt` до `close`, сверь дерево с `T` и `VERSION` (допустимые служебные объекты: `.git/` и `.codex-marketplace-install.json` с `revision = T` у Codex, `.in_use/` у Claude). При расхождении волну не закрывай; пропавшая папка версии требует новой попытки.
+`landing.install: "wave-drain"` оставлен для совместимости конфига и ничего не делает; релизы ставятся по [обновлению плагинов](install.md#plugin-updates).
 
 ## Порядок слияния
 

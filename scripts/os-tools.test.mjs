@@ -24,7 +24,6 @@ import {
 import { buildUpdateEnv } from "./pack-update.mjs";
 import {
   processTable,
-  readProcessAttemptReference,
   readProcessTempRootMarker,
   tryDescriptorLock,
 } from "./runtime.mjs";
@@ -399,8 +398,6 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
     assert.equal(argv[9], "");
     assert.ok(!argv.some((entry) => entry.includes(canaryEnv)), "envp must never leak into argv");
 
-    assert.equal(readProcessAttemptReference(row, [refPath]), "matched");
-    assert.equal(readProcessAttemptReference(row, [siblingRefPath]), "absent");
     assert.equal(readProcessTempRootMarker(row, [tempRoot]), "matched");
     assert.equal(readProcessTempRootMarker(row, [path.join(dir, "other-temp")]), "absent");
     assert.equal(readProcessTempRootMarker(row, [refPath]), "absent");
@@ -411,7 +408,6 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
       assert.equal(readSystemArgv([pid1]).has(1), false);
       if (process.platform === "darwin") {
         assert.equal(pid1.command, "");
-        assert.equal(readProcessAttemptReference(pid1, ["/"]), "unavailable");
         assert.equal(readProcessTempRootMarker(pid1, ["/tmp"]), "unavailable");
       }
     }
@@ -425,7 +421,6 @@ test("process probes preserve spaces, empty args, non-ASCII args, custom argv[0]
   await waitForExit(child);
   withEnv(HOSTILE_PERL_ENV, () => {
     assert.equal(readSystemArgv([liveRow]).has(child.pid), false);
-    assert.equal(readProcessAttemptReference(liveRow, [refPath]), "unavailable");
     assert.equal(readProcessTempRootMarker(liveRow, [tempRoot]), "unavailable");
   });
 

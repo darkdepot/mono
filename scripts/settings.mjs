@@ -116,15 +116,12 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
   const result = {
     // The product's full verification needs the host (for example the process table): the collection runs it.
     hostVerification: config.hostVerification ?? pack.hostVerification,
-    // C11=A: opt-in isolated APFS verification volume + DARWIN_USER_TEMP_DIR write grant on macOS (for Swift builds).
-    hostVerificationDarwinUserTemp: config.hostVerificationDarwinUserTemp ?? pack.hostVerificationDarwinUserTemp ?? false,
     // Release step runs the full verification on the host for the released commit before publication/install.
     releaseVerification: config.releaseVerification ?? pack.releaseVerification ?? false,
     // Review round takes full verification from CI on the exact head when releaseVerification and release-step targets allow it.
     ciVerification,
   };
   if (typeof result.hostVerification !== 'boolean') throw new Error('orchestration.delivery.hostVerification must be true or false');
-  if (typeof result.hostVerificationDarwinUserTemp !== 'boolean') throw new Error('orchestration.delivery.hostVerificationDarwinUserTemp must be true or false');
   if (typeof result.releaseVerification !== 'boolean') throw new Error('orchestration.delivery.releaseVerification must be true or false');
   if (result.releaseVerification && !dispatchVerification(root)) {
     throw new Error('orchestration.delivery.releaseVerification requires orchestration.dispatch.verification ({command, args})');
@@ -394,7 +391,7 @@ export function overlayChoices(main, choices) {
 }
 
 const familyOfEngine = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;
-export const TRANSPORT_ENGINES = { 'codex-cli': 'codex', 'claude-cli': 'claude', 'agy-cli': 'antigravity', 'claude-code-desktop': 'claude', fallback: 'claude', codex: 'codex', claude: 'claude', antigravity: 'antigravity', kimi: 'kimi', pi: 'pi' };
+export const TRANSPORT_ENGINES = { 'codex-cli': 'codex', 'claude-cli': 'claude', 'agy-cli': 'antigravity', 'claude-code-desktop': 'claude', fallback: 'claude', codex: 'codex', claude: 'claude', antigravity: 'antigravity' };
 export function modelChoiceRole(models, overrides, role, engine) {
   if (engine !== models.families.claude || overrides?.[role]?.model !== undefined) return role;
   const legacy = Object.keys(models.roles).find(name => models.roles[name].legacyFor === role);

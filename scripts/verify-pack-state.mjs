@@ -5,7 +5,6 @@ import path from "node:path";
 import process from "node:process";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
-import { isLiveRegisteredWorker } from "./legacy-workers.mjs";
 import { readReleaseTree, verifyTree } from "./pack-tree.mjs";
 import { requireCompatiblePack, packLayout, isMain, isSameOrAncestorPath, resolvedLocation, processTable, processStart } from "./runtime.mjs";
 import { monoHome } from './mono-home.mjs';
@@ -471,14 +470,6 @@ export function verifyQuiescence(control, workers) {
   if (control.state !== "idle") {
     blockers.push(`control.state=${control.state} (requires idle)`);
   }
-  const workerKeys = Object.entries(workers)
-    .filter(([, entry]) => isLiveRegisteredWorker(entry))
-    .map(([key]) => key);
-  if (workerKeys.length > 0) {
-    blockers.push(
-      `workers.json has ${workerKeys.length} active worker${workerKeys.length === 1 ? "" : "s"}: ${workerKeys.join(", ")}`
-    );
-  }
   if (blockers.length > 0) fail(`not quiescent: ${blockers.join("; ")}`);
 }
 
@@ -493,20 +484,12 @@ export function updateBlockers(folder, productsRoot = path.join(monoHome(), 'orc
     if (!workers || typeof workers !== 'object' || Array.isArray(workers)) fail(`invalid registry: ${registry}`);
     for (const [key, entry] of Object.entries(workers)) {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) fail(`invalid registry entry: ${product.name}/${key}`);
-      const sources = ['packRoot'].filter(field => Object.hasOwn(entry, field));
-      if (!sources.length) {
+      if (!Object.hasOwn(entry, 'packRoot')) {
         unknown.push({ product: product.name, key });
         continue;
       }
-      if (sources.some(field => typeof entry[field] !== 'string' || !path.isAbsolute(entry[field])))
+      if (typeof entry.packRoot !== 'string' || !path.isAbsolute(entry.packRoot))
         fail(`packRoot unavailable: ${product.name}/${key}`);
-      const issueKey = entry.issue ?? key;
-      if (issueKey && Number.isInteger(entry.attempt) &&
-          fs.existsSync(path.join(root, 'consumed', `${issueKey}-a${entry.attempt}`, 'retired.json'))) continue;
-      const packRoot = entry.packRoot;
-      const saved = resolvedLocation(packRoot);
-      if (isSameOrAncestorPath(folder, saved) && isLiveRegisteredWorker(entry))
-        blockers.push({ product: product.name, issue: issueKey, attempt: entry.attempt, packRoot: saved });
     }
   }
   return { blockers, unknown };

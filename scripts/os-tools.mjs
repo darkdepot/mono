@@ -39,7 +39,6 @@ my $SYS_SYSCTL = 202;
 my $CTL_KERN = 1;
 my $KERN_ARGMAX = 8;
 my $KERN_PROCARGS2 = 49;
-my $WORD_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
 
 sub read_argmax {
   my $mib = pack("i2", $CTL_KERN, $KERN_ARGMAX);
@@ -107,7 +106,7 @@ $stdin = "" unless defined $stdin;
 
 my $argmax = read_argmax();
 if (!defined $argmax) {
-  if ($mode eq "references" || $mode eq "envRoots") {
+  if ($mode eq "envRoots") {
     print "unavailable\n";
     exit 0;
   }
@@ -135,37 +134,6 @@ if ($mode eq "commands") {
     }
   }
   print "OK\0";
-} elsif ($mode eq "references") {
-  my ($pid, @refs) = split(/\0/, $stdin, -1);
-  pop @refs if @refs && $refs[-1] eq "";
-  my ($exec, $argv) = read_pid($pid, \$buf, $bufsize);
-  if (!defined $argv) {
-    print "unavailable\n";
-    exit 0;
-  }
-  my $matched = 0;
-  for my $arg (@$argv) {
-    for my $ref (@refs) {
-      next unless length($ref);
-      my $start = 0;
-      while ((my $idx = index($arg, $ref, $start)) >= 0) {
-        my $end = $idx + length($ref);
-        if ($end == length($arg)) {
-          $matched = 1;
-          last;
-        }
-        my $ch = substr($arg, $end, 1);
-        if ($ch eq "/" || index($WORD_CHARS, $ch) < 0) {
-          $matched = 1;
-          last;
-        }
-        $start = $end;
-      }
-      last if $matched;
-    }
-    last if $matched;
-  }
-  print($matched ? "matched\n" : "absent\n");
 } elsif ($mode eq "envRoots") {
   my ($pid, @raw_roots) = split(/\0/, $stdin, -1);
   pop @raw_roots if @raw_roots && $raw_roots[-1] eq "";
@@ -321,13 +289,6 @@ export function readDarwinProcessArgv(pids) {
     stdio: ["pipe", "pipe", "pipe"],
   });
   return parseDarwinArgvOutput(raw);
-}
-
-export function probeDarwinProcessAttemptReference(pid, references) {
-  const input = Buffer.from([String(pid), ...references, ""].join("\0"), "utf8");
-  return runDarwinPerl(["-e", DARWIN_PROC_PROBE, "references"], {
-    input, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"],
-  }).trim();
 }
 
 export function probeDarwinProcessTempRoot(pid, envRoots) {

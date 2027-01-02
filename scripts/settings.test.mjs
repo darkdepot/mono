@@ -79,25 +79,13 @@ test('MONO-580 keeps the byte representation of existing Mono routes, fingerprin
   for (const [name, overrides] of Object.entries({
     mono: {},
     legacyWorker: { 'worker-claude': { transport: 'claude-cli', model: oldRoles['worker-claude'].claude.model, effort: 'medium' } },
-    kimi: { autoreview: { engine: 'kimi', model: 'example-kimi', effortByRisk: Object.fromEntries(runtime.RISK_KEYS.map(risk => [risk, 'on'])) } },
-    pi: { autoreview: { engine: 'pi', model: 'example-pi', effortByRisk: Object.fromEntries(runtime.RISK_KEYS.map(risk => [risk, 'high'])) } },
   })) {
     const main = { ...config, models: { ...config.models, roles: { ...config.models.roles, ...overrides } } };
     fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(main));
     git('add', '.');
     git('commit', '-qm', name);
-    const base = git('rev-parse', 'HEAD');
     const routes = ['codex', 'claude-code'].map(host => Object.keys(oldRoles).sort().map(role => runtime.resolveRole(role, main, { host })));
-    const pins = [];
-    for (const choices of [false, true]) for (const legacyReviewer of [false, true]) {
-      for (const role of ['worker-default', 'worker-complex', 'worker-claude', 'second-voice']) {
-        const pin = runtime.resolveModelRoutes(repo, base, role, { choices, legacyReviewer });
-        assert.equal(pin.base, base);
-        pins.push({ ...pin, base: '<fixture commit>' });
-      }
-    }
     assert.equal(sha(routes), baseline.hashes[name].routes, `${name} routes`);
-    assert.equal(sha(pins), baseline.hashes[name].pins, `${name} pins`);
   }
 });
 
@@ -254,7 +242,6 @@ test('the reader gives the four product shapes the same result as the existing e
   // The defaults themselves: active delivery settings and Ship bots come from the defaults file.
   const activeDeliveryDefaults = {
     hostVerification: defaults.delivery.hostVerification,
-    hostVerificationDarwinUserTemp: defaults.delivery.hostVerificationDarwinUserTemp,
     releaseVerification: defaults.delivery.releaseVerification,
     ciVerification: defaults.delivery.ciVerification,
   };
@@ -276,13 +263,13 @@ test('BASE reads keep the raw main file: baseModelConfig, pins and fingerprints 
     fs.mkdirSync(path.join(repo, '.agents'));
     fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(productShapes.shopShape, null, 2) + '\n');
     git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'main');
-    const before = git('rev-parse', 'HEAD'), pinsBefore = runtime.resolveModelRoutes(repo, before, 'worker-default');
+    const before = git('rev-parse', 'HEAD');
     const choice = { models: { roles: { 'worker-default': { model: 'gpt-latest' } } }, design: { tool: 'figma' } };
     fs.writeFileSync(path.join(repo, CHOICES_FILE), JSON.stringify(choice));
     git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'choices');
     const after = git('rev-parse', 'HEAD');
+    assert.deepEqual(runtime.baseModelConfig(repo, before), productShapes.shopShape);
     assert.deepEqual(runtime.baseModelConfig(repo, after), productShapes.shopShape);
-    assert.deepEqual(runtime.resolveModelRoutes(repo, after, 'worker-default'), { ...pinsBefore, base: after });
     // The reader at the same base overlays the choices; the raw stays the main file.
     const settings = readSettings({ worktree: repo, base: after });
     assert.deepEqual(settings.raw, productShapes.shopShape);
@@ -551,7 +538,6 @@ test('review round 2: runtime signatures, list values, prototype keys in choices
   // The runtime exports keep one argument: mapping over configs still works.
   assert.deepEqual([{}].map(runtime.deliveryConfig), [{
     hostVerification: defaults.delivery.hostVerification,
-    hostVerificationDarwinUserTemp: defaults.delivery.hostVerificationDarwinUserTemp,
     releaseVerification: defaults.delivery.releaseVerification,
     ciVerification: defaults.delivery.ciVerification,
   }]);
@@ -752,19 +738,6 @@ test('MONO-978: linearEstimates.scale defaults to tshirt and validates all 4 sca
   assert.deepEqual([row.resolved, row.source], ['exponential', 'product']);
 });
 
-test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defaults to false and validates boolean', async () => {
-  assert.equal(defaults.delivery.hostVerificationDarwinUserTemp, false);
-  assert.equal(runtime.deliveryConfig().hostVerificationDarwinUserTemp, false);
-  assert.equal(runtime.deliveryConfig({ orchestration: { delivery: { hostVerificationDarwinUserTemp: true } } }).hostVerificationDarwinUserTemp, true);
-  assert.equal(runtime.deliveryConfig({ orchestration: { delivery: { hostVerificationDarwinUserTemp: null } } }).hostVerificationDarwinUserTemp, false);
-  for (const bad of ['yes', 1, 'false', {}]) {
-    assert.throws(
-      () => runtime.deliveryConfig({ orchestration: { delivery: { hostVerificationDarwinUserTemp: bad } } }),
-      /orchestration\.delivery\.hostVerificationDarwinUserTemp must be true or false/,
-    );
-  }
-});
-
 test('MONO-1527: settings-defaults.json keeps pre-0.114.0 delivery keys for older settings-show --to while new reader hides them', () => {
   const retiredNumeric = ['quietSec', 'evidenceLimitSec', 'pollSec', 'stallSec', 'hangSec'];
   for (const key of retiredNumeric) {
@@ -775,7 +748,7 @@ test('MONO-1527: settings-defaults.json keeps pre-0.114.0 delivery keys for olde
   assert.equal(typeof defaults.delivery.autoMerge, 'boolean');
 
   const active = runtime.deliveryConfig({});
-  assert.deepEqual(Object.keys(active).sort(), ['ciVerification', 'hostVerification', 'hostVerificationDarwinUserTemp', 'releaseVerification']);
+  assert.deepEqual(Object.keys(active).sort(), ['ciVerification', 'hostVerification', 'releaseVerification']);
   for (const key of [...retiredNumeric, 'collectionRetries', 'autoMerge']) {
     assert.equal(Object.hasOwn(active, key), false, `deliveryConfig must not expose retired ${key}`);
   }

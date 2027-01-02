@@ -104,7 +104,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
       assert.doesNotMatch(second.id, /^(?:delivery-runtime|skills)-\d+$/);
     }
   }
-  for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 11],
+  for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 9],
     ["skills", 5, 10], ["pack-install", 25, 1], ["sim-seats", 3, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
