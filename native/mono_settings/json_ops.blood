@@ -18,7 +18,7 @@ pub fn has_control_char(s: str) -> bool {
     false
 }
 
-pub fn is_trimmed_nonempty(s: str) -> bool { !s.is_empty() && s.trim() == s }
+pub fn is_trimmed_nonempty(s: str) -> bool { !s.is_empty() && mono_kit.trim_js(s) == s }
 pub fn is_unsafe_key(key: str) -> bool { key == "__proto__" || key == "prototype" || key == "constructor" }
 
 pub fn parse_json_file(text: str, file: str) -> std.json.Value fails { mono_kit.CmdError } {

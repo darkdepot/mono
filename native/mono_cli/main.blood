@@ -86,6 +86,7 @@ priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     let d = mono_kit.Dispatcher.new(args)
     d.cmd("changelog", "Assemble changelog fragments and list release issues", run_changelog)?
     d.cmd("docs-check", "Check docs/ against the repository", cmd_docs_check)?
+    d.cmd("project-config", "Create, print, or validate product settings", cmd_project_config)?
     d.cmd("read-budget", "Measure skill read budget", run_read_budget)?
     d.cmd("settings", "Read product settings and model routes", cmd_settings)?
     d.cmd("validate-plugin", "Verify plugin manifests and skill paths", run_validate_plugin)?

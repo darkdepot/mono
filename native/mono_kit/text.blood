@@ -113,3 +113,23 @@ pub fn is_js_blank(text: str) -> bool {
     }
     true
 }
+
+priv fn char_utf8_len(ch: std.text.Char) -> u64 {
+    let cp: u32 = ch
+    if cp < 0x80u32 { 1u64 } else if cp < 0x800u32 { 2u64 } else if cp < 0x10000u32 { 3u64 } else { 4u64 }
+}
+
+pub fn trim_js(text: str) -> str {
+    let start: u64 = text.len()
+    let end: u64 = 0u64
+    let pos: u64 = 0u64
+    for ch in text.chars() {
+        let next = pos + char_utf8_len(ch)
+        if !is_js_whitespace(ch) {
+            if start == text.len() { start = pos }
+            end = next
+        }
+        pos = next
+    }
+    if start >= end { "" } else { text[start..end].clone() }
+}
