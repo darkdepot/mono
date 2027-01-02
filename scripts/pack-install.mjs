@@ -605,10 +605,12 @@ function fresh(place, verified, env, cwd, home, { skipFresh = false } = {}) {
     .trim().split('\n').map(line => JSON.parse(line));
   const init = rows.filter(row => row.type === 'system' && row.subtype === 'init'), reply = rows.filter(row => row.type === 'result');
   const mono = init[0]?.plugins?.filter(row => row.name === 'mono') ?? [];
+  const probeSkill = mono[0] && fs.statSync(path.join(mono[0].path, 'skills/delivery/SKILL.md'), { throwIfNoEntry: false })?.isFile()
+    ? 'delivery' : 'ship';
   if (init.length !== 1 || mono.length !== 1 || mono[0].source !== plugin || !verified.folders.includes(mono[0].path) ||
-      !init[0].skills?.includes('mono:ship') || reply.length !== 1 || reply[0].is_error !== false ||
-      !fs.statSync(path.join(mono[0].path, 'skills/ship/SKILL.md'), { throwIfNoEntry: false })?.isFile())
-    throw new Error(`fresh session did not load mono:ship from the verified folder at ${place.place}`);
+      !init[0].skills?.includes(`mono:${probeSkill}`) || reply.length !== 1 || reply[0].is_error !== false ||
+      !fs.statSync(path.join(mono[0].path, `skills/${probeSkill}/SKILL.md`), { throwIfNoEntry: false })?.isFile())
+    throw new Error(`fresh session did not load mono:${probeSkill} from the verified folder at ${place.place}`);
 }
 // T7 (Stand Row 8 & Probe 22): Default CLI login check run after place reconciliation and BEFORE fresh().
 // Skips under `node --test` or MONO_CLAUDE_LOGIN_CHECK=off (matching scripts/claude-login.mjs), unless overridden.
@@ -3156,7 +3158,9 @@ function freshAgy(bin, place, pluginDir, desired, env, home, expectedDigest, { s
   if (skipFresh) return;
   const resolvedHome = agyHomeFor(place, home);
   checkAgyLogin(bin, place, env, resolvedHome, desired);
-  const prompt = 'Find the installed Mono ship skill in your available skills list in this fresh session. Do not invoke it, do not read files, and do not use tools. Return only JSON {"skill":"ship","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.';
+  const probeSkill = fs.statSync(path.join(pluginDir, 'skills/delivery/SKILL.md'), { throwIfNoEntry: false })?.isFile()
+    ? 'delivery' : 'ship';
+  const prompt = `Find the installed Mono ${probeSkill} skill in your available skills list in this fresh session. Do not invoke it, do not read files, and do not use tools. Return only JSON {"skill":"${probeSkill}","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.`;
   const schema = JSON.stringify({
     type: 'object',
     properties: {
@@ -3177,10 +3181,10 @@ function freshAgy(bin, place, pluginDir, desired, env, home, expectedDigest, { s
     const parsed = envelope.structured_output ?? (typeof envelope.response === 'string' ? JSON.parse(envelope.response) : null);
     const loadedPath = parsed?.path ?? null;
     const loadedSkill = parsed?.skill ?? null;
-    const expectedSkillPath = path.join(pluginDir, 'skills/ship/SKILL.md');
-    const validSkill = loadedSkill === 'ship' || loadedSkill === 'mono:ship';
+    const expectedSkillPath = path.join(pluginDir, `skills/${probeSkill}/SKILL.md`);
+    const validSkill = loadedSkill === probeSkill || loadedSkill === `mono:${probeSkill}`;
     const pathMatches = Boolean(path.isAbsolute(loadedPath ?? '') && resolvedLocation(loadedPath) === resolvedLocation(expectedSkillPath));
-    const loadedFolder = path.isAbsolute(loadedPath ?? '') && loadedPath.endsWith(`${path.sep}skills${path.sep}ship${path.sep}SKILL.md`)
+    const loadedFolder = path.isAbsolute(loadedPath ?? '') && loadedPath.endsWith(`${path.sep}skills${path.sep}${probeSkill}${path.sep}SKILL.md`)
       ? path.dirname(path.dirname(path.dirname(loadedPath))) : null;
     const readObserved = folder => {
       if (!folder || !fs.existsSync(folder)) return { version: null, sha: null };

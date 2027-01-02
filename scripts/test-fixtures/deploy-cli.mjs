@@ -108,7 +108,8 @@ export function deployReply(file, cwd, name, a) {
    if(prMatch){
     const num=Number(prMatch[1]),p=s.prs?.[num]||s;
     if(num===1&&p.merged&&s.probeOnConfirm&&!s.confirmProbe){ try{ execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeOnConfirm)],{cwd,stdio:'ignore'}); s.confirmProbe='free'; }catch{ s.confirmProbe='held'; } }
-    return send({number:num,changed_files:Object.hasOwn(p,'changedFiles')?p.changedFiles:(p.files||s.files).length,user:{login:'owner'},head:{sha:p.head},base:{ref:'main',...(p.baseSha?{sha:p.baseSha}:{}),repo:{full_name:'test/product'}},state:p.merged?'closed':'open',draft:Boolean(p.draft),merged:p.merged,mergeable_state:(p.mergeState||'CLEAN').toLowerCase(),merged_at:p.merged?new Date(s.clock-(p.mergeAge||0)).toISOString():null,merge_commit_sha:p.merge});
+    const prBody=Object.hasOwn(p,'body')?p.body:Object.hasOwn(p,'prBody')?p.prBody:Object.hasOwn(s,'body')?s.body:Object.hasOwn(s,'prBody')?s.prBody:undefined;
+    return send({number:num,changed_files:Object.hasOwn(p,'changedFiles')?p.changedFiles:(p.files||s.files).length,user:{login:'owner'},...(prBody!==undefined?{body:prBody}:{}),head:{sha:p.head},base:{ref:'main',...(p.baseSha?{sha:p.baseSha}:{}),repo:{full_name:'test/product'}},state:p.merged?'closed':'open',draft:Boolean(p.draft),merged:p.merged,mergeable_state:(p.mergeState||'CLEAN').toLowerCase(),merged_at:p.merged?new Date(s.clock-(p.mergeAge||0)).toISOString():null,merge_commit_sha:p.merge});
    }
    return fail('unexpected gh '+JSON.stringify(a));
   }

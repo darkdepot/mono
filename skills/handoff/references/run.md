@@ -26,4 +26,4 @@
 
 Сессия этапа сама пишет записи Linear напрямую (перечитывай только при ошибке или обрыве). Задачи: владелец
 (`assignee: {id: "<UUID из GetCurrentUser>"}`), до старта (`backlog` или `unstarted`). Проект переводи в Ready
-по `<корень>/references/linear-links.md#статус-проекта` после записи пакета и задач (отдельный `mono:review` не обязателен); в Delivery переводит `mono:implementation`.
+по `<корень>/references/linear-links.md#статус-проекта` после записи пакета и задач (отдельный `mono:review` не обязателен); в Delivery переводит `mono:delivery` (или сессия оркестратора).

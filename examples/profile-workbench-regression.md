@@ -29,12 +29,12 @@ The fix is stronger artifact construction, not more template bureaucracy.
 - Project remains Discovery after PRD and Tech Spec creation.
 - `mono:handoff` packages Project, PRD, Tech Spec, and proposed Issue slicing
   for user approval.
-- Delivery starts through `mono:implementation` and requires an approved execution
-  Issue plus explicit implementation-start approval.
+- Delivery starts through `mono:delivery` and requires an approved execution
+  Issue plus explicit start approval.
 - Implementation starts from the approved Issue, not from `/office-hours`,
   `/brainstorming`, PRD, Tech Spec, or a local review plan.
-- Local branch readiness and mandatory code review are proven inside `mono:delivery` before `mono:ship`
-  owns PR lifecycle.
+- Branch readiness, draft PR and green CI are proven inside `mono:delivery`,
+  followed by independent review (`mono:review`) and merge (`mono:deploy`).
 
 ## Good Project Fragment
 

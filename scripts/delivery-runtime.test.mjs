@@ -20,7 +20,7 @@ test("standalone read-budget CLI prints diagnostic totals without ceiling warnin
   write(path.join(root, "AGENTS.md"), "x".repeat(4096));
   const args = [path.join(checkout, "scripts/read-budget.mjs"), "--root", root];
   const bare = pass(run(process.execPath, args, root));
-  assert.match(bare.stdout, /^Read budget: \d+ bytes \/ ~[\d.]+ tokens; 4 files$/m);
+  assert.match(bare.stdout, /^Read budget: \d+ bytes \/ ~[\d.]+ tokens; 2 files$/m);
   assert.match(bare.stdout, /^Deploy: \d+ bytes \/ ~[\d.]+ tokens; 2 files$/m);
   assert.doesNotMatch(bare.stdout, /WARNING|ceiling/);
   assert.match(bare.stderr, /warning:.*missing reading input missing\.md/);

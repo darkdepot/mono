@@ -7,9 +7,9 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { before, after, test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { standalone, startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { fileURLToPath } from 'node:url';
-import { runDeploy, performIntent, afterShip } from './deploy.mjs';
+import { runDeploy, performIntent, afterShip, parseDeployCli } from './deploy.mjs';
 import { affected, validateDeployConfig, ciVerificationTargetRefusal } from './deploy-config.mjs';
-import { composeBody, collectRemarks, requestRemark } from './ship-pr.mjs';
+import { collectRemarks, requestRemark } from './ship-pr.mjs';
 import { digest, readJson, sha256File, withLock } from './runtime.mjs';
 import { packDefaults } from './settings.mjs';
 import { evaluateShip, readShipSnapshot } from './pr-checks.mjs';
@@ -68,7 +68,7 @@ test('paths select root files, nested files, renamed previous paths and exclude 
   assert.equal(affected({paths:['**/*.js']},['a.js']),true);assert.equal(affected({paths:['*.json']},['a/package.json']),false);
 });
 for(const [name,change,pattern] of [
-  ['foreign head',s=>s.head=F,/head changed/],['pending check',s=>s.checks[0].status='IN_PROGRESS',/checks/],['red check',s=>s.checks[0].conclusion='FAILURE',/checks/],['unresolved thread',s=>s.threads=[{id:'thread',isResolved:false,comments:[]}],/unresolved/],['remark after Ship',s=>s.comments.push({body:'fix this',created_at:new Date(T+1).toISOString()}),/new remarks/],['edited remark after Ship',s=>s.comments.push({body:'fix this',created_at:new Date(T-9000).toISOString(),updated_at:new Date(T+1).toISOString()}),/new remarks/],['blocked merge state',s=>s.mergeState='BLOCKED',/merge state/]
+  ['foreign head',s=>s.head=F,/head changed/],['pending check',s=>s.checks[0].status='IN_PROGRESS',/checks/],['red check',s=>s.checks[0].conclusion='FAILURE',/checks/],['unresolved thread',s=>s.threads=[{id:'thread',isResolved:false,comments:[]}],/unresolved/],['blocked merge state',s=>s.mergeState='BLOCKED',/merge state/]
 ]) test(`merge refuses ${name} without calling merge`, async t=>{ const f=fixture(t);f.mutate(change);await assert.rejects(f.call('merge'),pattern);assert.equal(f.read().calls.some(c=>c[1]==='pr'&&c[2]==='merge'),false); });
 test('merge invokes exact squash head gate, ignores empty commit statuses, and resumes already merged PR',async t=>{
  const f=fixture(t);await f.call('merge');await f.call('merge');assert.equal(f.read().calls.filter(c=>c[1]==='pr'&&c[2]==='merge').length,1);assert.deepEqual(f.read().calls.find(c=>c[1]==='pr'&&c[2]==='merge'),['gh','pr','merge','1','--repo','test/product','--squash','--match-head-commit',H]);assert.equal(f.savedRun().targets[0].baseline.id,'old');
@@ -233,13 +233,6 @@ test('review: repair Issue can be bound after rollback and closed original run',
 test('review: production return has no second scenario attempt to hide red',async t=>{
  const f=fixture(t);await f.repair();await f.check('quick','green','fix');await f.check('scenario','green','fix');await f.call('return');await f.check('scenario','red','fix','domain');await assert.rejects(f.check('scenario','green','fix','domain',2),/no repeat/);assert.equal((await f.call('return')).state,'stopped');assert.equal(f.read().domain.id,'old');
 });
-test('review: Ship boundary includes marked PR body and marked review replies',()=>{
- const at=offset=>new Date(T+offset).toISOString();const snapshot={viewer:'owner',reviews:[],threads:[]};
- assert.deepEqual(afterShip({snapshot,issueComments:[],reviewComments:[],pr:{user:{login:'owner'},body:composeBody({author:'Ship body',head:H,publishedAt:at(0)}),updated_at:at(10)}},H),[]);
- const comments=[{body:'old remark',created_at:at(-10)},{body:'new remark',created_at:at(10)}];
- assert.equal(afterShip({snapshot,issueComments:comments,reviewComments:[],pr:{user:{login:'owner'},body:composeBody({author:'Ship body',head:H,publishedAt:at(0)}),updated_at:at(10)}},H).length,1);
- assert.deepEqual(afterShip({snapshot,issueComments:[{user:{login:'owner'},body:`<!-- mono:ship --> ${H}`,created_at:at(-100)},comments[0]],reviewComments:[{user:{login:'owner'},body:`<!-- mono:ship --> ${H}`,updated_at:at(0)}],pr:{}},H),[]);
-});
 test('review: successful proof clears stale stop and failure',async t=>{
  const f=fixture(t);await f.call('merge');f.mutate(s=>{s.main=F;s.comparisons[`${M}...${F}`]={status:'ahead',files:[{filename:'src/new.js'}]};});assert.equal((await f.call('prove')).state,'stopped');f.editRun(r=>r.targets[0].failed=true);f.mutate(s=>s.domain=s.deployments.new);await f.call('prove');await f.check('quick');await f.check('scenario');assert.equal((await f.call('outcome')).outcome,'выкатили и проверили');
 });
@@ -288,10 +281,6 @@ test('round3: failed merge validation blocks local install before any command',a
 });
 test('round3: restored browser with unavailable owner data clears only browser Stop',async t=>{
  const f=fixture(t);await f.prove();await f.check('quick');await f.check('scenario','unavailable','new','browser',1,{reason:'browser absent',who:'owner'});await f.check('scenario','unavailable','new','browser',1,{reason:'owner data needed',who:'owner by tomorrow',browserAvailable:true});assert.equal(f.savedRun().stop,undefined);assert.equal((await f.call('outcome')).outcome,'выкатили, не проверено');
-});
-test('round3: PR activity timestamp cannot hide comments after actual Ship body publication',()=>{
- const at=n=>new Date(T+n).toISOString();const data={snapshot:{viewer:'owner',reviews:[],threads:[]},issueComments:[{body:'new owner concern',created_at:at(100)}],reviewComments:[],pr:{user:{login:'owner'},body:`<!-- mono:ship -->\n<!-- mono:ship body head=${H} published=${at(0)} -->\nbody\n<!-- /mono:ship body -->`,updated_at:at(100)}};
- assert.equal(afterShip(data,H).length,1);data.issueComments[0]={body:'edited concern',created_at:at(-100),updated_at:at(100)};assert.equal(afterShip(data,H).length,1);
 });
 test('MONO-1165 C: AFK web merge proceeds after slow GitHub reads without waiting for browser readiness',async t=>{
  const f=fixture(t);f.mutate(s=>s.advanceOnSnapshot=true);const r=await f.call('merge',{afk:true,browserReady:{id:'old',at:T}});assert.equal(r.state,'merged');assert.equal(f.read().merged,true);
@@ -344,9 +333,6 @@ for(const files of [null,Array.from({length:300},(_,i)=>({filename:`docs/${i}.md
 test('round1-a2: repeated build still building cannot hide original now on domain',async t=>{
  const f=fixture(t);await f.call('merge');f.mutate(s=>{s.repeatState='BUILDING';s.originalOnDomain=true;});const r=await f.call('prove');assert.equal(r.state,'proven');assert.equal(r.id,'new');assert.ok(f.read().clock<T+600000);assert.equal(f.read().calls.filter(c=>c.includes('POST')).length,1);
 });
-test('round1-a2: review body edited after Ship is blocked with GraphQL update time',async t=>{
- const f=fixture(t);f.mutate(s=>s.reviewBodies=[{id:'review',body:'new concern',commit:{oid:H},submittedAt:new Date(T-5000).toISOString(),updatedAt:new Date(T+1).toISOString()}]);await assert.rejects(f.call('merge'),/new remarks/);assert.equal(f.read().merged,false);
-});
 for(const discrepancy of [false,true])test(`round1-a2: ${discrepancy?'discrepancy':'normal'} outcome preserves every unavailable reason and checker`,async t=>{
  const f=fixture(t);if(discrepancy)f.mutate(s=>s.health=1);await f.prove();await f.check('quick',discrepancy?'green':'unavailable','new','browser',1,{reason:'quick needs owner',who:'quick checker tomorrow',browserAvailable:true});await f.check('scenario','unavailable','new','browser',1,{reason:'scenario needs owner',who:'scenario checker tomorrow',browserAvailable:true});const r=await f.call('outcome');assert.equal(r.outcome,'выкатили, не проверено');assert.match(r.targets[0].reason,/scenario needs owner/);assert.match(r.targets[0].reason,/scenario checker tomorrow/);if(!discrepancy){assert.match(r.targets[0].reason,/quick needs owner/);assert.match(r.targets[0].reason,/quick checker tomorrow/);}
 });
@@ -356,9 +342,8 @@ test('round1-a2: team slug is rejected before external calls',async t=>{
 test('round1-a2: installed pack belongs to separate release run, ordinary closed run stays awaiting release',async t=>{
  const f=fixture(t,[{kind:'pack'}]);await f.call('merge');assert.equal((await f.call('outcome')).outcome,'влито, ждёт выпуска');assert.equal((await f.call('outcome',{packResult:{outcome:'installed',places:[]}})).outcome,'влито, ждёт выпуска');
 });
-test('round1-a2: review update on second page blocks merge; missing update time fails closed',async t=>{
- const f=fixture(t);f.mutate(s=>s.reviewPages=[{nodes:[],pageInfo:{hasNextPage:true,endCursor:'next'}},connection([{id:'review2',body:'edited concern',updatedAt:new Date(T+1).toISOString(),submittedAt:new Date(T-5000).toISOString(),commit:{oid:H}}])]);await assert.rejects(f.call('merge'),/new remarks/);assert.equal(f.read().merged,false);assert.equal(f.read().calls.filter(c=>c.includes('after=next')).length,1);
- f.mutate(s=>{delete s.reviewPages;s.reviewBodies=[{id:'review',body:'unknown edit time',submittedAt:new Date(T-5000).toISOString()}];});await assert.rejects(f.call('merge'),/updatedAt missing/);assert.equal(f.read().merged,false);
+test('round1-a2: missing review update time in GraphQL response fails closed',async t=>{
+ const f=fixture(t);f.mutate(s=>{s.reviewBodies=[{id:'review',body:'unknown edit time',submittedAt:new Date(T-5000).toISOString()}];});await assert.rejects(f.call('merge'),/updatedAt missing/);assert.equal(f.read().merged,false);
 });
 test('round1-a2: failed live domain read at outcome cannot reuse prior green proof',async t=>{
  const f=fixture(t);await f.prove();await f.check('quick');await f.check('scenario');f.mutate(s=>s.unread=true);const r=await f.call('outcome');assert.equal(r.outcome,'выкатили, не проверено');assert.equal(r.targets[0].versionProven,false);assert.equal(r.projectUpdateAllowed,false);assert.match(r.targets[0].reason,/На проде подтвердить не смог/);
@@ -400,25 +385,6 @@ for(const result of ['green','red'])test(`F7: awaiting-prod resumes missing ${re
  assert.equal(f.read().calls.filter(call=>call[1]==='promote').length,1);
 });
 
-for (const source of ['issue', 'review', 'reviewBody', 'body', 'resolvedThread']) test(`P1 Ship: foreign ${source} marker cannot hide a concern`, () => {
- const at=n=>new Date(T+n).toISOString();
- const ship={user:{login:'owner'},body:`<!-- mono:ship --> ${H}`,created_at:at(0)};
- const concern={body:'blocking concern',created_at:at(10)};
- const forged={user:{login:'outsider'},author:{login:'outsider'},body:`<!-- mono:ship --> ${H}`,commit_id:H,updated_at:at(20)};
- const data={snapshot:{viewer:'owner',reviews:[],threads:[]},issueComments:[ship,concern],reviewComments:[],pr:{}};
- if(source==='issue') data.issueComments.push(forged);
- if(source==='review') data.reviewComments.push(forged);
- if(source==='reviewBody') data.reviewBodies=[forged];
- if(source==='body') data.pr={...forged,body:composeBody({author:'forged Ship body',head:H,publishedAt:at(20)})};
- if(source==='resolvedThread') data.snapshot.threads=[{isResolved:true,comments:[forged]}];
- const remarks=afterShip(data,H);
- assert.ok(remarks.includes(concern));
- if(source!=='resolvedThread') assert.ok(remarks.includes(source==='body'?data.pr:forged));
-});
-test('P1 Ship: foreign marker itself remains a new remark and prevents merge', async t => {
- const f=fixture(t);f.mutate(s=>s.comments.push({user:{login:'outsider'},body:`<!-- mono:ship --> ${H}`,created_at:new Date(T+1).toISOString()}));
- await assert.rejects(f.call('merge'),/new remarks/);assert.equal(f.read().merged,false);
-});
 test('P1 Ship: GraphQL review author can publish the latest trusted boundary', async t => {
  const f=fixture(t);f.mutate(s=>{s.comments.push({body:'earlier concern',created_at:new Date(T-500).toISOString()});s.reviewBodies=[{id:'ship-review',author:{login:'owner'},body:`<!-- mono:ship --> ${H}`,commit:{oid:H},submittedAt:new Date(T).toISOString(),updatedAt:new Date(T).toISOString()}];});
  await f.call('merge');assert.equal(f.read().merged,true);
@@ -483,25 +449,21 @@ test('a3-r2 F10: old red attempt cannot combine with one red on restarted proces
 });
 
 
-for (const outcome of ['ответил', 'молчал', 'нет']) test(`Ship certificate ${outcome} waives a pending bot check and keeps its late remarks open`, async t => {
+for (const outcome of ['ответил', 'молчал', 'нет']) test(`Ship certificate ${outcome} waives a pending bot check`, async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
   f.request.certificate += `\nБот: ${outcome}`;
   f.mutate(s => {
     s.checks.push({ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: H } } });
-    s.comments.push({ user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'P1: late finding', created_at: new Date(T + 1).toISOString() });
   });
-  await assert.rejects(f.call('merge'), /new remarks after Ship/);
-  f.mutate(s => { s.comments.pop(); });
   await f.call('merge'); assert.equal(f.read().merged, true);
 });
-for (const scenario of ['late bot', 'red CI', 'pending CI', 'owner', 'CI remark']) test(`Ship bot policy keeps ${scenario} blocked where required`, async t => {
+for (const scenario of ['red CI', 'pending CI']) test(`Ship bot policy keeps ${scenario} blocked where required`, async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
   f.mutate(s => {
     if (scenario === 'red CI') s.checks[0].conclusion = 'FAILURE';
     if (scenario === 'pending CI') s.checks[0].status = 'IN_PROGRESS';
-    if (['late bot', 'owner', 'CI remark'].includes(scenario)) s.comments.push({ user: { login: scenario === 'late bot' ? 'greptile-apps[bot]' : scenario === 'owner' ? 'owner' : 'github-actions[bot]', type: scenario === 'owner' ? 'User' : 'Bot' }, body: 'fix the broken path', created_at: new Date(T + 1).toISOString() });
   });
-  await assert.rejects(f.call('merge'), /checks|new remarks/);
+  await assert.rejects(f.call('merge'), /checks/);
   assert.equal(f.read().merged, false);
 });
 
@@ -514,14 +476,14 @@ test('new bot certificate never waives branch-required bot checks', async t => {
   });
   await assert.rejects(f.call('merge'), /checks/); assert.equal(f.read().merged, false);
 });
-for (const ownerReply of [false, true]) test(`late bot thread holds manual Deploy with or without an owner reply: ${ownerReply}`, async t => {
+for (const ownerReply of [false, true]) test(`unresolved urgent bot thread holds manual Deploy with or without an owner reply: ${ownerReply}`, async t => {
   const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += '\nБот: ответил';
   f.mutate(s => {
     s.threads = [{ id: 'late-thread', isResolved: false, comments: [{ id: 'bot-comment', author: { login: 'greptile-apps[bot]' }, body: 'P1: late thread', publishedAt: new Date(T + 1).toISOString() }] }];
     s.reviewComments = [{ node_id: 'bot-comment', user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'P1: late thread', created_at: new Date(T + 1).toISOString() }];
     if (ownerReply) s.reviewComments.push({ node_id: 'owner-comment', user: { login: 'owner' }, body: 'please fix this', created_at: new Date(T + 2).toISOString() });
   });
-  await assert.rejects(f.call('merge'), /new remarks/);
+  await assert.rejects(f.call('merge'), /unresolved review thread/);
   assert.equal(f.read().merged, false);
 });
 
@@ -537,11 +499,6 @@ test('GitHub snapshot retains CI automation for disposition while distinguishing
   assert.equal(snapshot.botComments.find(comment => comment.id === 'BOT').reviewBot, true);
 });
 
-for (const login of ['vercel[bot]', 'buildkite[bot]', 'codecov[bot]']) test(`new certificate still blocks CI app remarks: ${login}`, async t => {
-  const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += '\nБот: молчал';
-  f.mutate(s => s.comments.push({ user: { login, type: 'Bot' }, body: 'CI failed', created_at: new Date(T + 1).toISOString() }));
-  await assert.rejects(f.call('merge'), /new remarks/); assert.equal(f.read().merged, false);
-});
 for (const outcome of ['ответил', 'молчал', 'нет']) test(`new certificate permits UNSTABLE caused only by excluded bot: ${outcome}`, async t => {
   const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += `\nБот: ${outcome}`;
   f.mutate(s => { s.mergeState = 'UNSTABLE'; s.checks.push({ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', checkSuite: { commit: { oid: H } } }); });
@@ -565,36 +522,6 @@ test('GitHub first entry reads earlier commit checks and a pre-CI review comment
   const snapshot = readShipSnapshot('test/product', 1, Infinity, T - 9000);
   assert.equal(snapshot.ciHistory.length, 1);
   assert.equal(snapshot.botComments.length, 1);
-});
-
-test('a waived custom review check does not waive its late comment', async t => {
-  const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += '\nБот: молчал';
-  const config = JSON.parse(fs.readFileSync(f.config)); config.orchestration = { ship: { botChecks: ['Custom Review'] } }; fs.writeFileSync(f.config, JSON.stringify(config));
-  f.mutate(s => {
-    s.checks.push({ __typename: 'CheckRun', name: 'Custom Review', status: 'IN_PROGRESS', conclusion: null, checkSuite: { app: { slug: 'custom-review' }, commit: { oid: H } } });
-    s.comments.push({ user: { login: 'custom-review[bot]', type: 'Bot' }, body: 'P1: late review', created_at: new Date(T + 1).toISOString() });
-  });
-  await assert.rejects(f.call('merge'), /new remarks after Ship/);
-  assert.equal(f.read().merged, false);
-});
-
-test('a waived custom review status does not waive its late comment', async t => {
-  const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += '\nБот: молчал';
-  const config = JSON.parse(fs.readFileSync(f.config)); config.orchestration = { ship: { botChecks: ['Custom Review'] } }; fs.writeFileSync(f.config, JSON.stringify(config));
-  f.mutate(s => {
-    s.checks.push({ __typename: 'StatusContext', context: 'Custom Review', state: 'PENDING', createdAt: new Date(T - 1000).toISOString(), creator: { __typename: 'Bot', login: 'custom-review' } });
-    s.comments.push({ user: { login: 'custom-review[bot]', type: 'Bot' }, body: 'P1: late review', created_at: new Date(T + 1).toISOString() });
-  });
-  await assert.rejects(f.call('merge'), /new remarks after Ship/);
-  assert.equal(f.read().merged, false);
-});
-
-test('manual Deploy blocks a late known review bot with an empty configured bot list', async t => {
-  const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += '\nБот: нет';
-  const config = JSON.parse(fs.readFileSync(f.config)); config.orchestration = { ship: { botChecks: [] } }; fs.writeFileSync(f.config, JSON.stringify(config));
-  f.mutate(s => s.comments.push({ user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'late review', created_at: new Date(T + 1).toISOString() }));
-  await assert.rejects(f.call('merge'), /new remarks after Ship/);
-  assert.equal(f.read().merged, false);
 });
 
 test('Deploy accepts Бот: нет from a product with Greptile mode none', async t => {
@@ -663,7 +590,7 @@ test('no deploy block merges after the same gates and closes unverified without 
  const f=fixture(t);noBlock(f);const m=await f.call('merge');assert.equal(m.state,'merged');assert.deepEqual(m.targets,[]);assert.equal(f.read().calls.filter(c=>c[1]==='pr'&&c[2]==='merge').length,1);
  const r=await f.call('outcome');assert.equal(r.outcome,'выкатили, не проверено');assert.match(r.reason,/нет настроек выкатки/);assert.equal(r.noDeployBlock,true);assert.equal(r.noTargets,false);assert.equal(r.projectUpdateAllowed,false);assert.deepEqual(r.targets,[]);assert.equal(f.read().calls.some(c=>c[0]==='vercel'),false);assert.ok(f.savedRun().closedAt);
 });
-for(const [name,change,pattern] of [['red check',s=>s.checks[0].conclusion='FAILURE',/checks/],['remark after Ship',s=>s.comments.push({body:'fix this',created_at:new Date(T+1).toISOString()}),/new remarks/],['foreign head',s=>s.head=F,/head changed/]])test(`no deploy block still refuses ${name}`,async t=>{
+for(const [name,change,pattern] of [['red check',s=>s.checks[0].conclusion='FAILURE',/checks/],['foreign head',s=>s.head=F,/head changed/]])test(`no deploy block still refuses ${name}`,async t=>{
  const f=fixture(t);noBlock(f);f.mutate(change);await assert.rejects(f.call('merge'),pattern);assert.equal(f.read().calls.some(c=>c[1]==='pr'&&c[2]==='merge'),false);
 });
 test('no deploy block still honours QA beforeMerge',async t=>{
@@ -1087,17 +1014,6 @@ test('Deploy waives a red Greptile app security check with an unchanged bot cert
   assert.equal(f.read().merged, true);
 });
 
-const pr437 = readJson(new URL('./fixtures/pr437-late-greptile.json', import.meta.url));
-
-test('MONO-673: a manual Ship also rechecks after the main check', async t => {
-  const f = fixture(t, [{ kind: 'pack' }]);
-  guarded(f);
-  f.mutate(s => { s.onLandingCheck = { state: { reviewComments: [pr437] } }; });
-
-  await assert.rejects(f.call('merge'), new RegExp(`new remarks after Ship: ${pr437.node_id}`));
-  assert.equal(merges(f), 0);
-});
-
 test('MONO-673: a failed final read waits with the GitHub reason and can retry the same head', async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
   guarded(f);
@@ -1183,38 +1099,6 @@ test('PR 591 regression 2: Deploy refuses unresolved urgent Greptile P1 thread p
   });
   await assert.rejects(m.call('merge'), /unresolved review thread/);
   assert.equal(m.read().merged, false);
-});
-
-test('MONO-1485: Deploy ignores Greptile greptile-status auto-comment after Ship, while real bot remarks still hold merge', async t => {
-  // 1. Automatic greptile-status comment when PR leaves draft does not block merge.
-  const ok = fixture(t, [{ kind: 'pack' }]);
-  ok.request.certificate += '\nБот: молчал';
-  ok.mutate(s => {
-    s.comments.push({
-      id: 9001,
-      user: { login: 'greptile-apps[bot]', type: 'Bot' },
-      body: '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. Mention `@greptileai` to trigger a review.',
-      created_at: new Date(T + 5000).toISOString(),
-      updated_at: new Date(T + 5000).toISOString(),
-    });
-  });
-  await ok.call('merge');
-  assert.equal(ok.read().merged, true);
-
-  // 2. Real Greptile remark after Ship still holds merge.
-  const blocked = fixture(t, [{ kind: 'pack' }]);
-  blocked.request.certificate += '\nБот: молчал';
-  blocked.mutate(s => {
-    s.comments.push({
-      id: 9002,
-      user: { login: 'greptile-apps[bot]', type: 'Bot' },
-      body: 'Found a real bug in merge handling after Ship.',
-      created_at: new Date(T + 5000).toISOString(),
-      updated_at: new Date(T + 5000).toISOString(),
-    });
-  });
-  await assert.rejects(blocked.call('merge'), /new remarks after Ship: 9002/);
-  assert.equal(blocked.read().merged, false);
 });
 
 function setupLocalReleaseGit(f, { releaseVerification = true, command = 'node', args = ['verify-local.mjs'] } = {}) {
@@ -1875,73 +1759,24 @@ test('MONO-1017: failed local install never polls into or rolls back a foreign b
   }
 });
 
-test('MONO-977: deploy merge and outcome carry Размер: sizeLine from host receipt and from PR files fallback', async t => {
-  // 1. Legacy workers.json with host review receipt -> merge & outcome carry exact receipt size & sizeLine.
+test('MONO-1508: merge and outcome omit Размер: sizeLine and read legacy run JSON with size without error', async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
-  const certificate = cert(H);
-  const evidenceRoot = path.join(f.root, 'evidence');
-  const pinsFile = path.join(f.root, 'dispatch', 'MONO-423-a1', 'pins.json');
-  atomicJson(pinsFile, { evidenceRoot, base: OLD, sizeForecast: 'M' });
-  atomicJson(path.join(f.root, 'workers.json'), {
-    'MONO-423': { issue: 'MONO-423', worktree: f.root, pins: { file: pinsFile, digest: sha256File(pinsFile) } },
-  });
-  const receiptSize = {
-    lines: 640, testLines: 262, testShare: 41, files: 14,
-    excluded: { files: 1, lines: 120, lock: 1, snapshot: 0, generated: 0, binary: 0 },
-    taskChanges: 0, forecast: 'M', actual: 'L', reasons: [], oversized: false,
-  };
-  atomicJson(path.join(evidenceRoot, `${H}.json`), { receipt: { head: H, size: receiptSize } });
-
-  const merged = await f.call('merge', { certificate });
+  const merged = await f.call('merge');
   assert.equal(merged.state, 'merged');
-  assert.equal(merged.sizeLine, 'Размер: прогноз M, факт 640 строк (тесты 41%), L');
-  assert.deepEqual(merged.size, receiptSize);
+  assert.equal(merged.sizeLine, undefined);
+  assert.equal(merged.size, undefined);
+  // Legacy run JSON containing saved size/sizeLine still loads cleanly on outcome.
+  f.editRun(run => {
+    run.size = { lines: 640, testLines: 262, testShare: 41, files: 14, actual: 'L', forecast: 'M' };
+    run.sizeLine = 'Размер: прогноз M, факт 640 строк (тесты 41%), L';
+    delete run.closedAt;
+    delete run.outcome;
+    delete run.autoClosed;
+  });
   const out = await f.call('outcome');
-  assert.equal(out.sizeLine, 'Размер: прогноз M, факт 640 строк (тесты 41%), L');
-  assert.deepEqual(out.size, receiptSize);
-
-  // 2. Manual PR without receipt/worktree -> PR files fallback applies the same exclusions and test share.
-  const m = fixture(t, [{ kind: 'pack' }]);
-  m.mutate(s => {
-    s.files = [
-      { filename: 'src/app.js', additions: 300, deletions: 78, status: 'modified', patch: '@@' },
-      { filename: 'tests/app.test.js', additions: 262, deletions: 0, status: 'added', patch: '@@' },
-      { filename: 'package-lock.json', additions: 5000, deletions: 0, status: 'modified', patch: '@@' },
-    ];
-  });
-  const mergedManual = await m.call('merge');
-  assert.equal(mergedManual.sizeLine, 'Размер: прогноза нет, факт 640 строк (тесты 41%), L');
-  assert.equal(mergedManual.size.excluded.lock, 1);
-  const outManual = await m.call('outcome');
-  assert.equal(outManual.sizeLine, 'Размер: прогноза нет, факт 640 строк (тесты 41%), L');
-
-  // 3. Manual PR fallback respects linguist-generated from GitHub .gitattributes:
-  //    - POSIX classes such as [[:digit:]] work on head files (1001-line generated file -> XS);
-  //    - removed files read .gitattributes from merge_base_commit.sha even if current main already deleted the rule.
-  const FORK = 'f'.repeat(40);
-  const g = fixture(t, [{ kind: 'pack' }]);
-  g.mutate(s => {
-    s.comparisons[`main...${H}`] = { status: 'ahead', merge_base_commit: { sha: FORK }, files: [] };
-    s.contentsByRef = {
-      [H]: { '.gitattributes': 'gen-[[:digit:]].ts linguist-generated\n' },
-      main: {},
-      [FORK]: { '.gitattributes': 'old.gen.js linguist-generated=true\n' },
-    };
-    s.files = [
-      { filename: 'gen-4.ts', additions: 1001, deletions: 0, status: 'added', patch: '@@' },
-      { filename: 'old.gen.js', additions: 0, deletions: 1001, status: 'removed', patch: '@@' },
-      { filename: '.gitattributes', additions: 0, deletions: 1, status: 'removed', patch: '@@' },
-    ];
-  });
-  const mergedGenerated = await g.call('merge');
-  assert.equal(mergedGenerated.size.lines, 1);
-  assert.equal(mergedGenerated.size.files, 1);
-  assert.equal(mergedGenerated.size.actual, 'XS');
-  assert.equal(mergedGenerated.size.excluded.generated, 2);
-  assert.deepEqual(mergedGenerated.size.reasons, []);
-  assert.equal(mergedGenerated.sizeLine, 'Размер: прогноза нет, факт 1 строк (тесты 0%), XS');
-  const outGenerated = await g.call('outcome');
-  assert.equal(outGenerated.sizeLine, 'Размер: прогноза нет, факт 1 строк (тесты 0%), XS');
+  assert.equal(out.state, 'closed');
+  assert.equal(out.sizeLine, undefined);
+  assert.equal(out.size, undefined);
 });
 
 const certPr = (head, issue, pr) => `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/${pr}`;
@@ -4931,22 +4766,6 @@ test('MONO-1485 R1: P1 #4 active CHANGES_REQUESTED and bot-started unresolved th
   assert.equal(botHuman.read().merged, false);
 });
 
-test('MONO-1485 R1: P1 #5 greptile-status marker with extra non-status text blocks merge', async t => {
-  const mixed = fixture(t, [{ kind: 'pack' }]);
-  mixed.request.certificate += '\nБот: молчал';
-  mixed.mutate(s => {
-    s.comments.push({
-      id: 9010,
-      user: { login: 'greptile-apps[bot]', type: 'Bot' },
-      body: '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository.\nAlso check null handling in scripts/deploy.mjs.',
-      created_at: new Date(T + 5000).toISOString(),
-      updated_at: new Date(T + 5000).toISOString(),
-    });
-  });
-  await assert.rejects(mixed.call('merge'), /new remarks after Ship: 9010/);
-  assert.equal(mixed.read().merged, false);
-});
-
 test('MONO-1485 R1: P1 #7 legacy worker entry with amended pinsVersion and no old delivery report does not break deploy', async t => {
   const { createHash } = await import('node:crypto');
   const f = fixture(t, [{ kind: 'pack' }]);
@@ -5094,44 +4913,6 @@ test('MONO-1485 R2: P2 #8 required check enforces specific integration_id app id
   assert.equal(f.read().merged, true);
 });
 
-test('MONO-1485 R2: P2 #9 real #1127 greptile-status comment passes while P0-P3 anywhere including link text blocks', async t => {
-  // Real text from darkdepot/mono#1127.
-  const ok = fixture(t, [{ kind: 'pack' }]);
-  ok.request.certificate += '\nБот: молчал';
-  ok.mutate(s => {
-    s.comments.push({
-      id: 9127,
-      user: { login: 'greptile-apps[bot]', type: 'Bot' },
-      body: '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. Configure in [Code Review Settings](https://app.greptile.com/settings/review).',
-      created_at: new Date(T + 5000).toISOString(),
-      updated_at: new Date(T + 5000).toISOString(),
-    });
-  });
-  await ok.call('merge');
-  assert.equal(ok.read().merged, true);
-
-  // P0–P3 anywhere (including inside link text) turns it into a blocking remark.
-  for (const body of [
-    '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. See [P2 finding](https://example.com).',
-    '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. See [P3 note](https://example.com).',
-    '<!-- greptile-status -->\nAutomatic reviews are disabled for this repository. P0 blocker.',
-  ]) {
-    const blocked = fixture(t, [{ kind: 'pack' }]);
-    blocked.request.certificate += '\nБот: молчал';
-    blocked.mutate(s => {
-      s.comments.push({
-        id: 9128,
-        user: { login: 'greptile-apps[bot]', type: 'Bot' },
-        body,
-        created_at: new Date(T + 5000).toISOString(),
-        updated_at: new Date(T + 5000).toISOString(),
-      });
-    });
-    await assert.rejects(blocked.call('merge'), /new remarks after Ship: 9128/, body);
-    assert.equal(blocked.read().merged, false, body);
-  }
-});
-
 test('MONO-1485 R2: P2 #10/#11/#12 closed rules reason, anonymous CHANGES_REQUESTED, and invalid stored risk', async t => {
   const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
 
@@ -5154,4 +4935,291 @@ test('MONO-1485 R2: P2 #10/#11/#12 closed rules reason, anonymous CHANGES_REQUES
   fs.mkdirSync(path.dirname(gatePath), { recursive: true });
   fs.writeFileSync(gatePath, JSON.stringify({ issue: 'MONO-423', head: H, risk: 'urgent', state: 'waiting' }));
   await assert.rejects(badRisk.call('merge'), /invalid .*risk.*urgent/i);
+});
+
+test('MONO-1508: direct CLI flags work without --request, --request remains compatible, and target=none closes in one merge command', async t => {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'CLI library without live prod' }]);
+  const remarksFile = path.join(f.root, 'remarks.json');
+  const ev = path.join(f.root, 'proof.png');
+  fs.writeFileSync(ev, 'png-bytes');
+  const { addRemarks, readRemarks } = await import('./qa-remarks.mjs');
+  addRemarks(f.root, 'MONO-423', H, [{ id: 'SC-1', source: 'screen-check', item: 'L1', kind: 'look', evidence: [ev] }]);
+  atomicJson(remarksFile, [{ id: 'SC-1', outcome: 'closed', evidence: ev }]);
+
+  // Direct flags parse cleanly without a JSON request file (--qa-head is required with --qa-verdict/--qa-report).
+  assert.throws(() => parseDeployCli([
+    'merge', '--pr', '1', '--issue', 'MONO-423', '--risk', 'risky', '--repo', 'test/product', '--head', H,
+    '--qa-verdict', 'passed', '--qa-report', 'https://linear.app/test/issue/MONO-423#comment-1',
+    '--root', f.root, '--config', f.config, '--worktree', f.root,
+  ]), /--qa-head/);
+
+  const parsed = parseDeployCli([
+    'merge',
+    '--pr', '1',
+    '--issue', 'MONO-423',
+    '--risk', 'risky',
+    '--repo', 'test/product',
+    '--head', H,
+    '--qa-verdict', 'passed',
+    '--qa-head', H,
+    '--qa-report', 'https://linear.app/test/issue/MONO-423#comment-1',
+    '--qa-remarks', remarksFile,
+    '--root', f.root,
+    '--config', f.config,
+    '--worktree', f.root,
+  ]);
+  assert.equal(parsed.command, 'merge');
+  assert.equal(parsed.request.pr, 1);
+  assert.equal(parsed.request.risk, 'risky');
+  assert.deepEqual(parsed.request.qa, {
+    verdict: 'passed',
+    head: H,
+    report: 'https://linear.app/test/issue/MONO-423#comment-1',
+    remarks: [{ id: 'SC-1', outcome: 'closed', evidence: ev }],
+  });
+
+  // Enable QA gate, add a harmless PR comment, remove Ship markers from PR body -> single merge succeeds and closes none target.
+  const cfg = readJson(f.config);
+  cfg.qa.beforeMerge = true;
+  fs.writeFileSync(f.config, JSON.stringify(cfg));
+  f.mutate(s => {
+    s.body = 'Чистое описание PR без скрытых меток.\n\nЗадача: [MONO-423](https://linear.app/test/issue/MONO-423)';
+    s.comments = [{ id: 500, user: { login: 'teammate' }, body: 'Looks good to me!', created_at: new Date(T + 5000).toISOString() }];
+  });
+  const res = await runDeploy(parsed.command, parsed.request, { now: () => f.read().clock, sleep: async () => {} });
+  assert.equal(res.state, 'merged');
+  assert.equal(res.closed, true, 'target=none must close in one merge command');
+  assert.equal(res.outcome, 'выкатили, не проверено');
+  assert.equal(res.sizeLine, undefined);
+  assert.equal(f.read().merged, true);
+  assert.equal(readRemarks(f.root, 'MONO-423').find(r => r.id === 'SC-1').outcome, 'closed');
+
+  // Legacy --request file continues to work alongside --already-merged.
+  const reqFile = path.join(f.root, 'req.json');
+  atomicJson(reqFile, { root: f.root, config: f.config, worktree: f.root, repo: 'test/product', issue: 'MONO-423', head: H, pr: 1, risk: 'standard' });
+  const parsedReq = parseDeployCli(['merge', '--request', reqFile, '--already-merged']);
+  assert.equal(parsedReq.request.alreadyMerged, true);
+  assert.equal(parsedReq.request.pr, 1);
+
+  // Any --qa-* flag replaces request.qa from --request completely (never merges stale report/remarks from HEAD A onto HEAD B).
+  const headA = 'a'.repeat(40);
+  const headB = H;
+  const fQa = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const cfgQa = readJson(fQa.config);
+  cfgQa.qa.beforeMerge = true;
+  fs.writeFileSync(fQa.config, JSON.stringify(cfgQa));
+  const evA = path.join(fQa.root, 'ev-a.png');
+  fs.writeFileSync(evA, 'proof-a');
+  addRemarks(fQa.root, 'MONO-423', headA, [{ id: 'SC-A1', source: 'screen-check', item: 'A1', kind: 'look', evidence: [evA] }]);
+  const reqAFile = path.join(fQa.root, 'req-a.json');
+  atomicJson(reqAFile, {
+    root: fQa.root,
+    config: fQa.config,
+    worktree: fQa.root,
+    repo: 'test/product',
+    issue: 'MONO-423',
+    head: headA,
+    pr: 1,
+    risk: 'risky',
+    qa: {
+      verdict: 'passed',
+      head: headA,
+      report: 'https://linear.app/test/issue/MONO-423#comment-a',
+      remarks: [{ id: 'SC-A1', outcome: 'closed', evidence: evA }],
+    },
+  });
+  // Case 1: req.json for A + --head B --qa-head B (incomplete --qa-* set) -> clear refusal, does NOT inherit A's verdict/report.
+  assert.throws(() => parseDeployCli([
+    'merge', '--request', reqAFile, '--head', headB, '--qa-head', headB,
+  ]), /--qa-verdict.*--qa-head.*--qa-report/);
+  // Case 2: req.json for A + full --qa-* set for B -> merges B cleanly, and remarks from A stay open.
+  const parsedB = parseDeployCli([
+    'merge', '--request', reqAFile, '--head', headB,
+    '--qa-verdict', 'passed', '--qa-head', headB, '--qa-report', 'https://linear.app/test/issue/MONO-423#comment-b',
+  ]);
+  assert.deepEqual(parsedB.request.qa, {
+    verdict: 'passed',
+    head: headB,
+    report: 'https://linear.app/test/issue/MONO-423#comment-b',
+  });
+  const mergedB = await runDeploy(parsedB.command, parsedB.request, { now: () => fQa.read().clock, sleep: async () => {} });
+  assert.equal(mergedB.state, 'merged');
+  assert.equal(mergedB.closed, true);
+  assert.equal(readRemarks(fQa.root, 'MONO-423').find(r => r.id === 'SC-A1').outcome, 'open', 'remarks from req.json for HEAD A must NOT be inherited or closed');
+  // Case 3: --request alone without --qa-* flags keeps request.qa from req.json intact.
+  const parsedOnlyReq = parseDeployCli(['merge', '--request', reqAFile]);
+  assert.equal(parsedOnlyReq.request.qa.head, headA);
+  assert.equal(parsedOnlyReq.request.qa.remarks.length, 1);
+
+  // Invalid --pr is rejected cleanly.
+  assert.throws(() => parseDeployCli(['merge', '--pr', '0', '--issue', 'MONO-423', '--repo', 'test/product', '--head', H]), /positive integer/);
+
+  // No deploy block also closes in one merge command without calling outcome.
+  const nb = fixture(t);
+  noBlock(nb);
+  const nbRes = await nb.call('merge');
+  assert.equal(nbRes.state, 'merged');
+  assert.equal(nbRes.closed, true);
+  assert.equal(nbRes.outcome, 'выкатили, не проверено');
+
+  // Target=none with unmatched paths (zero matched targets) also closes in one merge command.
+  const unmatched = fixture(t, [{ kind: 'none', paths: ['src/**'], reason: 'CLI library without live prod' }]);
+  unmatched.mutate(s => { s.files = [{ filename: 'docs/readme.md' }]; });
+  const unmatchedRes = await unmatched.call('merge');
+  assert.equal(unmatchedRes.state, 'merged');
+  assert.equal(unmatchedRes.closed, true);
+  assert.equal(unmatchedRes.outcome, null);
+  assert.deepEqual(unmatchedRes.targets, []);
+  assert.equal(unmatched.savedRun().outcome.noTargets, true);
+});
+
+test('MONO-1508: harmless PR comments and legacy/clean PR bodies merge, while red CI, missing required check, skipped check, and risky without QA obey hard gates', async t => {
+  // 1. Legacy PR body WITH old mono:ship body marker + harmless post-body comment merges cleanly.
+  const legacy = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  legacy.mutate(s => {
+    s.body = `<!-- mono:ship -->\n<!-- mono:ship body head=${H} published=${new Date(T).toISOString()} -->\nOld PR\n<!-- /mono:ship body -->\n`;
+    s.comments = [{ id: 701, user: { login: 'owner' }, body: 'Thanks for the quick fix!', created_at: new Date(T + 10000).toISOString() }];
+    s.checks.push({ __typename: 'CheckRun', name: 'optional-skipped', status: 'COMPLETED', conclusion: 'SKIPPED', checkSuite: { commit: { oid: H } } });
+  });
+  const legacyRes = await legacy.call('merge', { certificate: undefined, pr: 1, risk: 'standard' });
+  assert.equal(legacyRes.state, 'merged');
+  assert.equal(legacyRes.closed, true);
+
+  // 2. Missing required check on HEAD blocks merge even when other checks pass or skip.
+  const missingReq = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  missingReq.mutate(s => {
+    s.requiredRules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'validate' }, { context: 'required-e2e' }] } }];
+  });
+  await assert.rejects(missingReq.call('merge', { certificate: undefined, pr: 1 }), /checks/);
+  assert.equal(missingReq.read().merged, false);
+
+  // 3. Risky PR without QA via direct flags blocks merge; QA report on HEAD A cannot open merge of HEAD B.
+  const riskyNoQa = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const cfg = readJson(riskyNoQa.config);
+  cfg.qa.beforeMerge = true;
+  fs.writeFileSync(riskyNoQa.config, JSON.stringify(cfg));
+  const parsedNoQa = parseDeployCli([
+    'merge', '--pr', '1', '--issue', 'MONO-423', '--risk', 'risky', '--repo', 'test/product', '--head', H,
+    '--root', riskyNoQa.root, '--config', riskyNoQa.config, '--worktree', riskyNoQa.root,
+  ]);
+  const blocked = await runDeploy('merge', parsedNoQa.request, { now: () => riskyNoQa.read().clock, sleep: async () => {} });
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(riskyNoQa.read().merged, false);
+
+  const staleQaParsed = parseDeployCli([
+    'merge', '--pr', '1', '--issue', 'MONO-423', '--risk', 'risky', '--repo', 'test/product', '--head', H,
+    '--qa-verdict', 'passed', '--qa-head', '9'.repeat(40), '--qa-report', 'https://linear.app/test/issue/MONO-423#comment-1',
+    '--root', riskyNoQa.root, '--config', riskyNoQa.config, '--worktree', riskyNoQa.root,
+  ]);
+  const blockedStale = await runDeploy('merge', staleQaParsed.request, { now: () => riskyNoQa.read().clock, sleep: async () => {} });
+  assert.equal(blockedStale.state, 'blocked');
+  assert.match(blockedStale.reason, /другому коммиту/);
+  assert.equal(riskyNoQa.read().merged, false);
+
+  // 4. Product without QA recipe still rejects invalid passed QA claim (wrong HEAD, foreign report, or failed verdict).
+  const noRecipe = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const noRecipeCfg = readJson(noRecipe.config);
+  noRecipeCfg.qa = { enabled: true };
+  fs.writeFileSync(noRecipe.config, JSON.stringify(noRecipeCfg));
+  for (const badQa of [
+    { verdict: 'passed', head: '8'.repeat(40), report: 'https://linear.app/test/issue/MONO-423#comment-1' },
+    { verdict: 'passed', head: H, report: 'https://linear.app/test/issue/OTHER-9#comment-1' },
+    { verdict: 'failed', head: H, report: 'https://linear.app/test/issue/MONO-423#comment-1' },
+  ]) {
+    const res = await noRecipe.call('merge', { risk: 'risky', qa: badQa });
+    assert.equal(res.state, 'blocked');
+    assert.equal(noRecipe.read().merged, false);
+  }
+  const okNoRecipe = await noRecipe.call('merge', { risk: 'risky' });
+  assert.equal(okNoRecipe.state, 'merged');
+});
+
+test('MONO-1508: pendingQaRemarks survives retry without remarks file and closes with QA report URL if temp evidence vanishes after merge', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  const cfg = readJson(f.config);
+  cfg.qa.beforeMerge = true;
+  fs.writeFileSync(f.config, JSON.stringify(cfg));
+  const ev = path.join(f.root, 'ev.png');
+  fs.writeFileSync(ev, 'proof-bytes');
+  const reportUrl = 'https://linear.app/test/issue/MONO-423#comment-99';
+  const { addRemarks, readRemarks } = await import('./qa-remarks.mjs');
+  addRemarks(f.root, 'MONO-423', H, [
+    { id: 'SC-R1', source: 'screen-check', item: 'R1', kind: 'look', evidence: [ev] },
+    { id: 'SC-R2', source: 'screen-check', item: 'R2', kind: 'look', evidence: [ev] },
+  ]);
+
+  // Pre-merge: missing evidence file is still a refusal.
+  const missingEv = path.join(f.root, 'missing-before-merge.png');
+  const preRefused = await f.call('merge', {
+    risk: 'risky',
+    qa: { verdict: 'passed', head: H, report: reportUrl, remarks: [{ id: 'SC-R1', outcome: 'closed', evidence: missingEv }] },
+  });
+  assert.equal(preRefused.state, 'blocked');
+  assert.match(preRefused.reason, /not found/i);
+  assert.equal(f.read().merged, false);
+
+  // Pre-merge retry WITHOUT remarks file must preserve already-saved pendingQaRemarks for the same HEAD.
+  const runFile = path.join(f.root, 'landing/deploy', `${H}.json`);
+  atomicJson(runFile, {
+    head: H,
+    risk: 'risky',
+    repo: 'test/product',
+    issue: 'MONO-423',
+    pr: 1,
+    config: { targets: [{ kind: 'pack' }] },
+    createdAt: T,
+    intents: {},
+    targets: [{ key: digest({ kind: 'pack' }).slice(0, 16), index: 0, recipe: { kind: 'pack' }, checks: [] }],
+    pendingQaRemarks: { 'MONO-423': [{ id: 'SC-R1', outcome: 'closed', evidence: [ev] }] },
+    pendingQaReport: reportUrl,
+  });
+  // Simulate retry before merge (without passing qa.remarks): merge succeeds and applies preserved pendingQaRemarks.
+  const mergedWithoutRemarksArg = await f.call('merge', { risk: 'risky', qa: { verdict: 'passed', head: H, report: reportUrl } });
+  assert.equal(mergedWithoutRemarksArg.state, 'merged');
+  assert.equal(readRemarks(f.root, 'MONO-423').find(r => r.id === 'SC-R1').outcome, 'closed');
+  assert.equal(readRemarks(f.root, 'MONO-423').find(r => r.id === 'SC-R2').outcome, 'open');
+  assert.equal(f.savedRun().qaRemarksApplied, true);
+  assert.equal(f.savedRun().pendingQaRemarks, undefined);
+  assert.equal(f.savedRun().pendingQaReport, undefined);
+  const checksAfterFirst = readRemarks(f.root, 'MONO-423').find(r => r.id === 'SC-R1').checks.length;
+
+  // Second retry does NOT re-apply or duplicate check entries.
+  const retriedTwice = await f.call('merge', { risk: 'risky', qa: { verdict: 'passed', head: H, report: reportUrl } });
+  assert.equal(retriedTwice.state, 'merged');
+  assert.equal(readRemarks(f.root, 'MONO-423').find(r => r.id === 'SC-R1').checks.length, checksAfterFirst);
+
+  // Post-merge crash recovery when temp evidence file disappeared after merge:
+  // remark closes using the saved QA report URL instead of trapping the run forever.
+  const f2 = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const cfg2 = readJson(f2.config);
+  cfg2.qa.beforeMerge = true;
+  fs.writeFileSync(f2.config, JSON.stringify(cfg2));
+  const tempEv = path.join(f2.root, 'temp-proof.png');
+  fs.writeFileSync(tempEv, 'temp-bytes');
+  addRemarks(f2.root, 'MONO-423', H, [{ id: 'SC-G1', source: 'screen-check', item: 'G1', kind: 'look', evidence: [tempEv] }]);
+  atomicJson(path.join(f2.root, 'landing/deploy', `${H}.json`), {
+    head: H,
+    risk: 'risky',
+    repo: 'test/product',
+    issue: 'MONO-423',
+    pr: 1,
+    config: { targets: [{ kind: 'none', paths: ['**'], reason: 'none' }] },
+    createdAt: T,
+    intents: {},
+    targets: [{ key: digest({ kind: 'none', paths: ['**'], reason: 'none' }).slice(0, 16), index: 0, recipe: { kind: 'none', paths: ['**'], reason: 'none' }, checks: [] }],
+    pendingQaRemarks: { 'MONO-423': [{ id: 'SC-G1', outcome: 'closed', evidence: [tempEv] }] },
+    pendingQaReport: reportUrl,
+  });
+  fs.unlinkSync(tempEv); // Temporary evidence file disappeared after GitHub merge!
+  f2.mutate(s => { s.merged = true; });
+
+  const recovered = await f2.call('merge', { risk: 'risky', qa: { verdict: 'passed', head: H, report: reportUrl } });
+  assert.equal(recovered.state, 'merged');
+  assert.equal(recovered.closed, true);
+  const closedRemark = readRemarks(f2.root, 'MONO-423').find(r => r.id === 'SC-G1');
+  assert.equal(closedRemark.outcome, 'closed');
+  assert.deepEqual(closedRemark.checks.at(-1).evidence, [reportUrl]);
+  assert.equal(f2.savedRun().qaRemarksApplied, true);
+  assert.equal(f2.savedRun().pendingQaRemarks, undefined);
+  assert.equal(f2.savedRun().pendingQaReport, undefined);
 });

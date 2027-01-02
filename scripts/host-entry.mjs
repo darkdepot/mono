@@ -62,7 +62,7 @@ export {
   resolvePackSkillPath,
 };
 
-export const HOST_ENTRY_VERSION = '1.3.0';
+export const HOST_ENTRY_VERSION = '1.3.1';
 export const HOST_ENTRY_NAME = 'mono-entry';
 export const HOST_ENTRY_SOURCE = 'darkdepot/mono';
 export const LEGACY_ENTRY_RESOLVER_SHA256 = Object.freeze({

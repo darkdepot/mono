@@ -7,7 +7,7 @@ Index map for `darkdepot/mono`: where skills, references, templates, product set
 Mono takes an idea from intake to a shipped PR using Linear as the source of truth (Projects, PRDs, Tech Specs, Issues, owner decisions) and GitHub for branches, PRs, reviews, CI, and merges.
 
 - **Default execution model:** direct visible sessions in Linear Workbench ([places.md](references/places.md), [workbench.md](references/workbench.md)). One top-level session carries a new idea through framing, planning, and task slicing, then hands the ready package to the orchestrator session.
-- **Stage order:** `mono:idea` → `mono:research` → `mono:discovery` → `mono:design` (when needed) → `mono:tech-evaluation` (when needed) → `mono:handoff` → `mono:delivery` / `mono:implementation` → `mono:review` → `mono:ship` → `mono:qa` → `mono:deploy`.
+- **Stage order:** `mono:idea` → `mono:research` → `mono:discovery` → `mono:design` (when needed) → `mono:tech-evaluation` (when needed) → `mono:handoff` → `mono:delivery` → `mono:review` → `mono:qa` → `mono:deploy`.
 - **Full lifecycle rules and statuses:** [references/lifecycle.md](references/lifecycle.md), [references/linear-links.md](references/linear-links.md), [references/landing.md](references/landing.md).
 
 ## Skills
@@ -23,11 +23,9 @@ Invoke pack skills with the plugin namespace (`/mono:<skill>`).
 | [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) | Technical choice checked on real cases, one-page summary, and short Tech Spec |
 | [mono:handoff](skills/handoff/SKILL.md) | Reconciles approved inputs, slices goal-based Issues with T-shirt sizes (`XS`–`XL`), moves Project to `Ready`, records start, or repairs packages |
 | [mono:review](skills/review/SKILL.md) | Independent read-only cross-family PR code review (`code`) and optional second opinion |
-| [mono:delivery](skills/delivery/SKILL.md) | Visible delivery session from approved Issue to draft PR with green GitHub CI |
-| [mono:implementation](skills/implementation/SKILL.md) | Implementation phase and per-criterion evidence for a single Issue |
-| [mono:ship](skills/ship/SKILL.md) | Updates PR body, verifies branch protection and checks on `HEAD`, and marks PR ready for merge |
+| [mono:delivery](skills/delivery/SKILL.md) | Unified worker skill: implements one approved Issue, proves criteria, and opens a draft PR with green GitHub CI |
 | [mono:qa](skills/qa/SKILL.md) | Independent host verification on a clean copy with video and live evidence before merge |
-| [mono:deploy](skills/deploy/SKILL.md) | Guarded merge, release proof, read-only production check, rollback on failure, and Linear closeout |
+| [mono:deploy](skills/deploy/SKILL.md) | One-command guarded merge, release proof, read-only production check, re-check + immediate rollback with full repair issue, and Linear closeout |
 | [mono:orchestrator](skills/orchestrator/SKILL.md) | Product coordinator: runs visible project, worker, review, QA, and deploy sessions |
 
 ## Roles and Decisions
