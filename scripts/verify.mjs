@@ -220,7 +220,7 @@ const DOCS_ONLY_STEPS = new Set([
   "wiki-sync", "read-budget", "release-notes",
 ]);
 const docsOnlyExtraUnits = [
-  { id: "validate-workflow-fast", step: "validate-workflow-fast", weight: 2, label: "node scripts/validate-workflow.mjs --fast", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs", "--fast"] },
+  { id: "validate-workflow-fast", step: "validate-workflow-fast", weight: 2, label: "bin/mono validate-workflow --fast", cmd: "bin/mono", cmdArgs: ["validate-workflow", "--fast"] },
 ];
 function resolveScope(options) {
   if (options.scope) return options.scope;
@@ -259,7 +259,6 @@ const steps = [
   { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-sleep.test.mjs", "scripts/qa-video.test.mjs", "scripts/qa-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-workspace.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
   { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
-  { id: "check-validate-workflow", weight: 1, label: "node --check scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["--check", "scripts/validate-workflow.mjs"] },
   { id: "check-verify-pack-state", weight: 1, label: "node --check scripts/verify-pack-state.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify-pack-state.mjs"] },
   { id: "check-cleanup", weight: 1, label: "node --check scripts/cleanup.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup.mjs"] },
   { id: "check-verify", weight: 1, label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
@@ -276,9 +275,9 @@ const steps = [
   { id: "validate-plugin", weight: 1, label: "bin/mono validate-plugin", cmd: "bin/mono", cmdArgs: ["validate-plugin"] },
   { id: "project-config", weight: 1, label: "bin/mono project-config --repo . --check", cmd: "bin/mono", cmdArgs: ["project-config", "--repo", ".", "--check"] },
   { id: "models-show", weight: 1, label: "bin/mono models show --host codex", cmd: "bin/mono", cmdArgs: ["models", "show", "--host", "codex"] },
-  // docs-check runs manually during wiki sync; keep its unit and native parity tests in verify.
-  { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs", "scripts/mono-docs-check-parity.test.mjs"] },
-  { id: "mono-checks-parity", weight: 2, label: "node --test native read-budget, validate-plugin and settings parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-checks-parity.test.mjs", "scripts/mono-settings-parity.test.mjs"] },
+  // docs-check runs manually during wiki sync; keep its native tests in verify.
+  { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs"] },
+  { id: "mono-checks-parity", weight: 2, label: "node --test native settings parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-settings-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },
   { id: "settings", weight: 8, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/project-labels.test.mjs", "scripts/design-tool.test.mjs"] },
   { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
@@ -291,8 +290,8 @@ const steps = [
   { id: "workbench-deploy-readiness", weight: [7, 9, 22, 19, 10], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
   { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
   { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
-  { id: "validate-workflow", weight: 1, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
-  { id: "validate-workflow-test", weight: 1, label: "node --test structural workflow validator and read-budget", cmd: "node", cmdArgs: ["--test", "scripts/validate-workflow.test.mjs", "scripts/read-budget.test.mjs"] },
+  { id: "validate-workflow", weight: 1, label: "bin/mono validate-workflow", cmd: "bin/mono", cmdArgs: ["validate-workflow"] },
+  { id: "validate-workflow-test", weight: 1, label: "node --test structural workflow validator and read-budget", cmd: "node", cmdArgs: ["--test", "scripts/validate-workflow.test.mjs", "scripts/read-budget.test.mjs", "scripts/mono-checks.test.mjs"] },
 ];
 
 // Host-only checks run separately outside the portable CI suite (HANDBOOK.md).
@@ -706,8 +705,12 @@ if (options.machine === undefined && process.platform === "darwin") {
   queue.sort((left, right) => rank(right) - rank(left));
 }
 
+const NATIVE_TEST_STEPS = new Set([
+  "docs-check-test", "mono-checks-parity", "validate-workflow-test",
+  "wiki-sync", "codex-entry", "delivery-runtime", "verify-plan",
+]);
 const isNativeStep = (step) => step.cmd === "bin/mono";
-const isNativeParityStep = (step) => step.id === "docs-check-test" || step.id === "mono-checks-parity";
+const isNativeParityStep = (step) => NATIVE_TEST_STEPS.has(step.step ?? step.id);
 const needsNativeWarmup = (step) => isNativeStep(step) || isNativeParityStep(step);
 const isCiRun = Boolean(verificationEnv.CI && verificationEnv.CI !== "0" && verificationEnv.CI !== "false") || options.machine !== undefined;
 

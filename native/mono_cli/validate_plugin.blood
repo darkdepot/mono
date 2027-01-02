@@ -53,7 +53,7 @@ priv fn check_skills_dir_entry(root: str, skills_dir: str, value: view std.json.
 }
 
 priv fn validate_manifest(root: str, skills_dir: str, file: str, semver: regex.Matcher, mut failures: Vec<str>) needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    let raw = mono_kit.read_text(std.path.join(root, file))?
+    let raw = mono_kit.read_text_lossy(std.path.join(root, file))?
     let manifest = mono_kit.parse_json(raw)?
     if manifest.is_null() { failures.push("$file: manifest must be a JSON object"); return }
     let ver_ok = match mono_kit.json_str(manifest, "version") { .Some(s) => regex.is_match(semver, s), .None => false }
@@ -92,7 +92,7 @@ pub fn check_plugin(root_in: str) -> Vec<str> needs { std.sys.Fs } fails { mono_
     let semver = mono_kit.compile_re(SEMVER_PATTERN)?
     let path_re = mono_kit.compile_pcre(PLUGIN_PATH_PATTERN)?
     let failures: Vec<str> = []
-    let version = mono_kit.read_text(std.path.join(root, "VERSION"))?.trim()
+    let version = mono_kit.read_text_lossy(std.path.join(root, "VERSION"))?.trim()
     if !regex.is_match(semver, version) { failures.push("VERSION: invalid semver ($version)") }
     let skills_dir = mono_kit.resolve_lexical(root, "skills")
     check_manifest(root, skills_dir, ".claude-plugin/plugin.json", semver, mut failures)
@@ -103,7 +103,7 @@ pub fn check_plugin(root_in: str) -> Vec<str> needs { std.sys.Fs } fails { mono_
     for entry in entries {
         if entry.kind != std.sys.FileKind.Dir { continue }
         let file = "skills/${entry.name}/SKILL.md"
-        let text = mono_kit.read_text(std.path.join(root, file))?
+        let text = mono_kit.read_text_lossy(std.path.join(root, file))?
         for named in mono_kit.pcre_find_unique(path_re, text)? {
             let resolved = resolve_skill_path(root, file, named)
             if !resolved.starts_with(root_prefix) || !mono_kit.is_file_follow(resolved) {
@@ -114,14 +114,14 @@ pub fn check_plugin(root_in: str) -> Vec<str> needs { std.sys.Fs } fails { mono_
     failures
 }
 
-pub fn run_validate_plugin(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+pub fn run_validate_plugin(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
     let .Some(opts) = mono_kit.parse_args_compat<ValidatePluginArgs>(
         args,
         "validate-plugin",
         "Usage: mono validate-plugin [--root <pack-root>]\n",
     )? else { return }
     if opts.root == .Some("") { fail mono_kit.err("validate-plugin: Unknown or incomplete argument: --root") }
-    let .Some(root) = mono_kit.find_repo_root(opts.root) else {
+    let .Some(root) = find_repo_root(opts.root) else {
         fail mono_kit.usage_err("validate-plugin: repository root not found from current directory (expected VERSION and skills/); pass --root <dir>")
     }
     let failures = check_plugin(root) catch { e => fail mono_kit.with_prefix("validate-plugin", e) }

@@ -1,0 +1,385 @@
+namespace mono_cli
+
+priv const VALIDATE_WORKFLOW_USAGE: str = "Usage: mono validate-workflow [--root <dir>] [--fast | --full]"
+priv const MARKDOWN_DIRS: [str; 4] = ["skills", "references", "templates", "agents"]
+priv const ROOT_MARKDOWN_FILES: [str; 3] = ["AGENTS.md", "HANDBOOK.md", "README.md"]
+
+@derive(std.Eq, std.Show)
+pub struct ValidateWorkflowResult { pub skills: Vec<str>, pub failures: Vec<str> }
+
+priv struct WorkflowArgs { root: Option<str>, fast: bool }
+
+priv struct LinkPatterns {
+    fence: regex.Matcher,
+    md_info: regex.Matcher,
+    inline_code: regex.PcreMatcher,
+    md_link: regex.Matcher,
+    pack_prefix: regex.PcreMatcher,
+    backtick_path: regex.Matcher,
+    external_url: regex.Matcher,
+    fm_folded_cont: regex.Matcher,
+    fm_field: regex.Matcher,
+    fm_folded_op: regex.Matcher,
+}
+
+priv enum LinkTarget { Skip, Err { msg: str }, Path { path: str } }
+
+priv fn compile_link_patterns() -> LinkPatterns fails { mono_kit.CmdError } {
+    LinkPatterns {
+        fence: mono_kit.compile_re(r#"^\s{0,3}(`{3,}|~{3,})(.*)$"#)?,
+        md_info: mono_kit.compile_re(r#"(?i)^markdown\b"#)?,
+        inline_code: mono_kit.compile_pcre(r#"(`+)(.+?)\1(?!`)"#)?,
+        md_link: mono_kit.compile_re(r#"(!?)\[([^\[\]]*)\]\(((?:<(?:корень|pack-root)>/)?[^()\s<>]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\)"#)?,
+        pack_prefix: mono_kit.compile_pcre(r#"(?<![A-Za-z0-9_/.-])(?:<(?:корень|pack-root)>/)(?:skills|references|templates|scripts|evals|agents)/[A-Za-z0-9_./-]+\.(?:md|mjs|json|sh)(?![A-Za-z0-9_.-])"#)?,
+        backtick_path: mono_kit.compile_re(r#"`((?:(?:\.\.?/)+|(?:skills|references|templates|scripts|evals|agents)/)[A-Za-z0-9_./-]+\.(?:md|mjs|json|sh))`"#)?,
+        external_url: mono_kit.compile_re(r#"(?i)^(?:[a-z][a-z0-9+.-]*:|//)"#)?,
+        fm_folded_cont: mono_kit.compile_re(r#"^\s+\S"#)?,
+        fm_field: mono_kit.compile_re(r#"^([a-zA-Z0-9_-]+):\s*(.+)$"#)?,
+        fm_folded_op: mono_kit.compile_re(r#"^[>|]-?$"#)?,
+    }
+}
+
+priv fn split_lines_crlf(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.split("\n") {
+        out.push(if raw.ends_with("\r") { raw[0u64..raw.len() - 1u64].clone() } else { raw.clone() })
+    }
+    out
+}
+
+priv fn strip_quotes(value: str) -> str {
+    let t = value.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return t[1u64..t.len() - 1u64].trim().clone()
+        }
+    }
+    t.clone()
+}
+
+priv fn parse_skill_frontmatter(text: str, p: LinkPatterns) -> Option<Map<str, str>> {
+    let lines = split_lines_crlf(text)
+    if lines.len() < 3u64 || lines[0u64] != "---" { return .None }
+    let close_idx: Option<u64> = .None
+    for i in 1u64..lines.len() { if lines[i] == "---" { close_idx = .Some(i); break } }
+    let .Some(end_idx) = close_idx else { return .None }
+    if end_idx < 2u64 { return .None }
+    let fields: Map<str, str> = Map.new()
+    let folded: Option<str> = .None
+    for i in 1u64..end_idx {
+        let line = lines[i]
+        if folded is .Some(key) {
+            if regex.is_match(p.fm_folded_cont, line) {
+                let prev = fields.lookup(key) ?? ""
+                fields.insert(key.clone(), if prev.is_empty() { line.trim().clone() } else { "$prev ${line.trim()}" })
+                continue
+            }
+        }
+        folded = .None
+        if p.fm_field.captures(line) is .Some(caps) {
+            let key = caps.text(line, 1u64) ?? ""
+            let raw_val = caps.text(line, 2u64) ?? ""
+            if regex.is_match(p.fm_folded_op, raw_val) {
+                fields.insert(key.clone(), "")
+                folded = .Some(move key)
+            } else {
+                fields.insert(move key, raw_val.trim().clone())
+            }
+        }
+    }
+    .Some(move fields)
+}
+
+priv fn list_skill_names(root: str) -> Vec<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let skills_dir = std.path.join_in(.Posix, root, "skills")
+    if !mono_kit.is_dir_follow(skills_dir) { return [] }
+    let entries = std.sys.Fs.list(skills_dir) catch { e => fail mono_kit.io_err(e) }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.kind == std.sys.FileKind.Dir && !entry.name.starts_with(".") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn validate_skills(root: str, p: LinkPatterns, mut failures: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let skills = list_skill_names(root)?
+    if skills.is_empty() { failures.push("skills/: no skill directories found"); return skills }
+    for skill in skills {
+        let rel = "skills/$skill/SKILL.md"
+        let full = std.path.join_in(.Posix, root, rel)
+        if !mono_kit.is_file_follow(full) { failures.push("Missing $rel"); continue }
+        let .Some(fm) = parse_skill_frontmatter(mono_kit.read_text_lossy(full)?, p) else {
+            failures.push("$rel: missing YAML frontmatter"); continue
+        }
+        if strip_quotes(fm.lookup("name") ?? "") != skill { failures.push("$rel: frontmatter name must be $skill") }
+        if strip_quotes(fm.lookup("description") ?? "").is_empty() { failures.push("$rel: frontmatter missing description") }
+    }
+    skills
+}
+
+priv fn validate_project_config(root: str, mut failures: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let rel = ".agents/mono.config.json"
+    let full = std.path.join_in(.Posix, root, rel)
+    if !mono_kit.is_file_follow(full) { failures.push("Missing project config: $rel"); return }
+    let text = mono_kit.read_text_lossy(full) catch {
+        mono_kit.CmdError { message, .. } => { failures.push("$rel: invalid JSON ($message)"); return },
+    }
+    let config = std.json.Value.parse(text) catch {
+        b => { failures.push("$rel: invalid JSON (${b.format_in(std.bytes.of_str(text))})"); return },
+    }
+    let pack_root = if mono_settings.has_pack_defaults(root) { root.clone() } else {
+        mono_settings.resolve_pack_root(.None) catch {
+            mono_kit.CmdError { message, .. } => { failures.push("$rel: $message"); return },
+        }
+    }
+    let cfg_failures = mono_settings.validate_config(config, pack_root) catch {
+        mono_kit.CmdError { message, .. } => { failures.push("$rel: $message"); return },
+    }
+    for msg in cfg_failures { failures.push("$rel: $msg") }
+}
+
+priv fn walk_markdown(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let entries = std.sys.Fs.list(std.path.join_in(.Posix, root, dir)) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        e => fail mono_kit.io_err(e),
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let rel = "$dir/${entry.name}"
+        if entry.kind == std.sys.FileKind.Dir { walk_markdown(root, rel, mut out)? }
+        else if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".md") { out.push(move rel) }
+    }
+}
+
+priv fn strip_fences(text: str, keep_markdown: bool, p: LinkPatterns) -> Vec<str> {
+    let fence_char: u8 = 0u8
+    let fence_len: u64 = 0u64
+    let keep = false
+    let out: Vec<str> = []
+    for line in split_lines_crlf(text) {
+        if p.fence.captures(line) is .Some(caps) {
+            let marker = caps.text(line, 1u64) ?? ""
+            let info = caps.text(line, 2u64) ?? ""
+            if fence_len == 0u64 {
+                if marker.byte(0u64) != '`' || !info.contains("`") {
+                    fence_char = marker.byte(0u64)
+                    fence_len = marker.len()
+                    keep = keep_markdown && regex.is_match(p.md_info, info.trim())
+                    out.push("")
+                    continue
+                }
+            } else {
+                if marker.byte(0u64) == fence_char && marker.len() >= fence_len && info.trim().is_empty() {
+                    fence_char = 0u8; fence_len = 0u64; keep = false
+                }
+                out.push("")
+                continue
+            }
+        }
+        out.push(if fence_len == 0u64 || keep { line.clone() } else { "" })
+    }
+    out
+}
+
+priv fn mask_inline_code_line(p: LinkPatterns, line: str) -> str fails { mono_kit.CmdError } {
+    let spans = mono_kit.pcre_find_all(p.inline_code, line)?
+    if spans.is_empty() { return line.clone() }
+    let out = std.text.Builder.new()
+    let pos: u64 = 0u64
+    for sp in spans {
+        if sp.lo > pos { out.push_str(line[pos..sp.lo]) }
+        for _ in 0u64..(sp.hi - sp.lo) { out.push_byte('c') }
+        pos = sp.hi
+    }
+    if pos < line.len() { out.push_str(line[pos..line.len()]) }
+    out.finish()
+}
+
+priv fn is_inside_root(scope: RootScope, target_path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.path.normalize_in(.Posix, target_path)
+    if resolved != scope.root && !resolved.starts_with(scope.prefix) { return false }
+    if !mono_kit.exists_follow(resolved) { return false }
+    let real_target = mono_kit.realpath_existing(resolved) catch { mono_kit.CmdError { .. } => return false }
+    real_target == scope.root || real_target.starts_with(scope.prefix)
+}
+
+priv fn is_file_inside_root(scope: RootScope, target_path: str) -> bool needs { std.sys.Fs } {
+    is_inside_root(scope, target_path) && mono_kit.is_file_follow(target_path)
+}
+
+priv fn strip_pack_prefix(target: str) -> str {
+    if target.starts_with(KORE_PREFIX) { return target[KORE_PREFIX.len()..target.len()].clone() }
+    if target.starts_with(PACK_ROOT_PREFIX) { return target[PACK_ROOT_PREFIX.len()..target.len()].clone() }
+    target.clone()
+}
+
+priv fn has_placeholder_chars(s: str) -> bool {
+    s.contains("<") || s.contains(">") || s.contains("*") || s.contains("…") || s.contains("...")
+}
+
+priv fn parent_or(path: str, fallback: str) -> str {
+    std.path.parent_in(.Posix, path) catch { NotFound {} => fallback.clone() }
+}
+
+priv fn resolve_link_target(scope: RootScope, file_dir: str, from_file: str, raw_target: str) -> LinkTarget needs { std.sys.Fs } {
+    let without_hash = raw_target.split("#")[0u64]
+    if without_hash.is_empty() { return LinkTarget.Skip }
+    let decoded = ""
+    let dec_ok = try { std.url.decode_segment(without_hash, mut decoded)?; true } catch { std.Malformed { .. } => false }
+    if !dec_ok { return LinkTarget.Err { msg: "malformed % escape in link $raw_target" } }
+    if decoded.starts_with(KORE_PREFIX) || decoded.starts_with(PACK_ROOT_PREFIX)
+        || (skill_prefix_of(from_file).is_some() && (decoded.starts_with("references/") || decoded.starts_with("templates/"))) {
+        return LinkTarget.Path { path: resolve_skill_path(scope.root, from_file, decoded) }
+    }
+    LinkTarget.Path { path: mono_kit.resolve_lexical(file_dir, decoded) }
+}
+
+priv fn validate_links(root: str, p: LinkPatterns, bm: BudgetMatchers, mut failures: Vec<str>) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let real_root = mono_kit.realpath_existing(root)?
+    let scope = RootScope { root: real_root.clone(), prefix: if real_root.ends_with("/") { real_root.clone() } else { "$real_root/" } }
+    let files: Vec<str> = []
+    for i in 0u64..3u64 {
+        let f = ROOT_MARKDOWN_FILES[i]
+        if mono_kit.exists_follow(std.path.join_in(.Posix, root, f)) { files.push(f.clone()) }
+    }
+    for i in 0u64..4u64 {
+        let dir_files: Vec<str> = []
+        walk_markdown(root, MARKDOWN_DIRS[i], mut dir_files)?
+        dir_files.sort()
+        for f in dir_files { files.push(f.clone()) }
+    }
+
+    for rel_file in files {
+        let text = mono_kit.read_text_lossy(std.path.join_in(.Posix, root, rel_file))?
+        let lines = strip_fences(text, rel_file.starts_with("templates/"), p)
+        let file_dir = parent_or(std.path.join_in(.Posix, scope.root, rel_file), scope.root)
+
+        for idx in 0u64..lines.len() {
+            let line_no = idx + 1u64
+            let raw_line = lines[idx]
+            let masked_line = mask_inline_code_line(p, raw_line)?
+            let broken = Set.new<str>()
+
+            for caps in p.md_link.captures_all(masked_line) {
+                if !(caps.text(masked_line, 1u64) ?? "").is_empty() { continue }
+                let target = caps.text(masked_line, 3u64) ?? ""
+                if target.is_empty() || target.starts_with("#") || regex.is_match(p.external_url, target) { continue }
+                if target.starts_with("/") { failures.push("$rel_file:$line_no: link $target must be relative"); continue }
+                if has_placeholder_chars(strip_pack_prefix(target)) { continue }
+                match resolve_link_target(scope, file_dir, rel_file, target) {
+                    LinkTarget.Skip => (),
+                    LinkTarget.Err { msg } => failures.push("$rel_file:$line_no: $msg"),
+                    LinkTarget.Path { path: resolved } => if !is_inside_root(scope, resolved) {
+                        let _ = broken.insert(target.split("#")[0u64].clone())
+                        failures.push("$rel_file:$line_no: broken link $target")
+                    },
+                }
+            }
+
+            for sp in mono_kit.pcre_find_all(p.pack_prefix, raw_line)? {
+                let named = raw_line[sp.lo..sp.hi].clone()
+                if broken.contains(named) { continue }
+                if !is_file_inside_root(scope, resolve_skill_path(scope.root, rel_file, named)) {
+                    let _ = broken.insert(named.clone())
+                    failures.push("$rel_file:$line_no: broken pack path $named")
+                }
+            }
+
+            for caps in p.backtick_path.captures_all(raw_line) {
+                let named = caps.text(raw_line, 1u64) ?? ""
+                if broken.contains(named) || named.contains("<") || named.contains(">") || named.contains("*") { continue }
+                let ok = if named.starts_with(".") {
+                    is_file_inside_root(scope, mono_kit.resolve_lexical(file_dir, named))
+                } else {
+                    is_file_inside_root(scope, resolve_skill_path(scope.root, rel_file, named))
+                        || is_file_inside_root(scope, mono_kit.resolve_lexical(scope.root, named))
+                }
+                if !ok {
+                    let _ = broken.insert(named.clone())
+                    failures.push("$rel_file:$line_no: broken pack path $named")
+                }
+            }
+        }
+
+        if rel_file.starts_with("skills/") {
+            for r in reading_paths_with(text, true, bm)? {
+                if resolve_reading_path(scope, r, rel_file, bm.mono_skill, mut failures)? is .Some(rel_ok) {
+                    if !mono_kit.is_file_follow(std.path.join_in(.Posix, scope.root, rel_ok)) {
+                        failures.push("$rel_file: broken reading path $r")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn validate_workflow(target_root: str) -> ValidateWorkflowResult needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let root = mono_kit.resolve_abs(target_root)?
+    let failures: Vec<str> = []
+    if !mono_kit.is_dir_follow(root) {
+        return ValidateWorkflowResult { skills: [], failures: ["Repository root does not exist: $root"] }
+    }
+    let p = compile_link_patterns()?
+    let bm = compile_budget_matchers()?
+    match (try check_plugin(root)) {
+        .Ok(pf) => for f in pf { failures.push(f.clone()) },
+        .Err(e) => failures.push("plugin check failed: ${e.message}"),
+    }
+    let skills = validate_skills(root, p, mut failures)?
+    validate_project_config(root, mut failures)
+    validate_links(root, p, bm, mut failures)?
+    ValidateWorkflowResult { skills: move skills, failures: move failures }
+}
+
+priv fn parse_workflow_args(args: Vec<str>) -> Option<WorkflowArgs> needs { std.sys.Stdio } fails { mono_kit.CmdError } {
+    let root: Option<str> = .None
+    let fast = false
+    let help = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--help" | "-h" => { help = true },
+            "--fast" => { fast = true },
+            "--full" | "--serial" => (),
+            "--root" => {
+                if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
+                    fail mono_kit.usage_err("--root needs a directory\n$VALIDATE_WORKFLOW_USAGE")
+                }
+                i = i + 1u64
+                root = .Some(args[i].clone())
+            },
+            _ => fail mono_kit.usage_err("Unknown argument: $arg\n$VALIDATE_WORKFLOW_USAGE"),
+        }
+        i = i + 1u64
+    }
+    if help { mono_kit.write_out_line(VALIDATE_WORKFLOW_USAGE)?; return .None }
+    .Some(WorkflowArgs { root: move root, fast })
+}
+
+priv fn format_elapsed_sec(elapsed_ns: u64) -> str {
+    let cs = (elapsed_ns + 5_000_000u64) / 10_000_000u64
+    let whole = cs / 100u64
+    let frac = cs % 100u64
+    if frac < 10u64 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+pub fn run_validate_workflow(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError } {
+    let .Some(opts) = parse_workflow_args(args)? else { return }
+    let .Some(root) = find_repo_root(opts.root) else {
+        fail mono_kit.usage_err("validate-workflow: repository root not found from current directory (expected VERSION and skills/); pass --root <dir>")
+    }
+    let started = std.sys.Clock.now()
+    let result = validate_workflow(root)?
+    if !result.failures.is_empty() {
+        let lines: Vec<str> = ["Mono workflow validation failed:"]
+        for f in result.failures { lines.push("- $f") }
+        fail mono_kit.err(std.text.join(lines, "\n"))
+    }
+    let sec = format_elapsed_sec(std.sys.Clock.now() - started)
+    let mode = if opts.fast { "fast validation" } else { "validation" }
+    mono_kit.write_out_line("Mono workflow $mode passed (${result.skills.len()} skills checked in ${sec}s).")?
+}

@@ -1,13 +1,23 @@
 namespace mono_cli
 
 // Resolves the repository root for native Mono subcommands (`docs-check`,
-// `read-budget`, `validate-plugin`). Delegates to `mono_kit.find_repo_root`.
-pub fn find_repo_root(explicit_root: Option<str>, start_dir: str = ".") -> Option<str> needs { std.sys.Fs } {
-    mono_kit.find_repo_root(explicit_root, start_dir)
+// `read-budget`, `validate-plugin`, `validate-workflow`):
+// explicit `--root` > `MONO_PACK_ROOT` (from `bin/mono`) > climb from `start_dir`.
+pub fn find_repo_root(explicit_root: Option<str>, start_dir: str = ".") -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if explicit_root is .Some(r) {
+        return .Some(r.clone())
+    }
+    if std.sys.Env.var("MONO_PACK_ROOT") is .Some(env_root) {
+        let trimmed = env_root.trim()
+        if !trimmed.is_empty() {
+            return .Some(move trimmed)
+        }
+    }
+    mono_kit.find_repo_root(.None, start_dir)
 }
 
-test "find_repo_root prefers explicit --root and climbs to VERSION + skills/" {
-    provide { std.sys.MemFs } {
+test "find_repo_root prefers explicit --root, then MONO_PACK_ROOT, then climbs to VERSION + skills/" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/work/repo/skills/idea")?
         std.sys.Fs.make_dir_all("/work/repo/docs/stages")?
         std.sys.write_text("/work/repo/VERSION", "1.0.0\n")?
@@ -17,7 +27,15 @@ test "find_repo_root prefers explicit --root and climbs to VERSION + skills/" {
         assert find_repo_root(.None, "/work/repo/docs") == .Some("/work/repo")
         assert find_repo_root(.None, "/work/repo/docs/stages") == .Some("/work/repo")
 
-        // Missing VERSION or wrong file kinds must not match
+        // MONO_PACK_ROOT overrides cwd repo (even if MONO_PACK_ROOT is a broken pack without skills/),
+        // while explicit --root still overrides MONO_PACK_ROOT.
+        std.sys.Env.Test.set("MONO_PACK_ROOT", "/other/broken-pack")
+        assert find_repo_root(.None, "/work/repo") == .Some("/other/broken-pack")
+        assert find_repo_root(.Some("/explicit"), "/work/repo") == .Some("/explicit")
+        std.sys.Env.Test.set("MONO_PACK_ROOT", "   ")
+        assert find_repo_root(.None, "/work/repo") == .Some("/work/repo")
+
+        // Missing VERSION or wrong file kinds must not match when MONO_PACK_ROOT is blank
         std.sys.Fs.make_dir_all("/only-skills/skills")?
         assert find_repo_root(.None, "/only-skills") == .None
 
@@ -33,23 +51,25 @@ test "find_repo_root prefers explicit --root and climbs to VERSION + skills/" {
 
 test "find_repo_root works on live filesystem TempDir" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("mono-repo-root-")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = std.sys.Fs.resolve(dir.path())?
-        let empty = dir.join("outside")?
-        assert empty.starts_with("${dir.path()}/")
-        std.sys.Fs.make_dir_all(empty)?
-        assert find_repo_root(.None, empty) == .None
+        provide { std.sys.Env.Test } {
+            let dir = std.r#test.TempDir.with_prefix("mono-repo-root-")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.sys.Fs.resolve(dir.path())?
+            let empty = dir.join("outside")?
+            assert empty.starts_with("${dir.path()}/")
+            std.sys.Fs.make_dir_all(empty)?
+            assert find_repo_root(.None, empty) == .None
 
-        let nested = dir.join("repo/docs/stages")?
-        let skills = dir.join("repo/skills")?
-        let version = dir.join("repo/VERSION")?
-        std.sys.Fs.make_dir_all(nested)?
-        std.sys.Fs.make_dir_all(skills)?
-        std.sys.write_text(version, "1.0.0\n")?
+            let nested = dir.join("repo/docs/stages")?
+            let skills = dir.join("repo/skills")?
+            let version = dir.join("repo/VERSION")?
+            std.sys.Fs.make_dir_all(nested)?
+            std.sys.Fs.make_dir_all(skills)?
+            std.sys.write_text(version, "1.0.0\n")?
 
-        let repo = std.path.join_in(.Posix, root, "repo")
-        assert find_repo_root(.None, nested) == .Some(repo.clone())
-        assert find_repo_root(.Some("/explicit"), empty) == .Some("/explicit")
+            let repo = std.path.join_in(.Posix, root, "repo")
+            assert find_repo_root(.None, nested) == .Some(repo.clone())
+            assert find_repo_root(.Some("/explicit"), empty) == .Some("/explicit")
+        }
     }
 }
