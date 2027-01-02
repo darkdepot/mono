@@ -74,7 +74,7 @@ priv fn is_valid_deploy_path(pat: str) -> bool {
     true
 }
 
-priv fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError } {
+pub fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError } {
     need(only_keys(deploy, ["targets"]), "deploy", "expected {targets}, unknown field")?
     let targets = obj_get(deploy, "targets") ?? std.json.Value.Null
     need(targets.is_array() && targets.len() > 0u64, "deploy", "targets must be nonempty")?
@@ -259,7 +259,7 @@ priv fn has_qa_recipe(qa: std.json.Value) -> bool {
     false
 }
 
-priv fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { mono_kit.CmdError } {
+pub fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { mono_kit.CmdError } {
     need(qa.is_object(), "qa", "must be an object")?
     need(only_keys(qa, ["mode", "install", "start", "ready", "data", "forbiddenActions", "skills", "enabled", "beforeMerge", "earlyStart", "screenCheck", "seats"]), "qa", "unknown field")?
     for sw in QA_SWITCHES { if obj_get(qa, sw) is .Some(v) { need(v.is_bool(), "qa", "$sw must be boolean")? } }

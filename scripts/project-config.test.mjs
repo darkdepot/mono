@@ -6,6 +6,81 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
 import { readSettings } from './settings.mjs';
+import { findBlood, REPO_ROOT } from './mono-parity.mjs';
+
+let tempBinDir = null;
+function resolveExactBin() {
+  if (process.env.MONO_BIN) {
+    const bin = path.resolve(process.env.MONO_BIN);
+    assert.ok(fs.existsSync(bin), `MONO_BIN does not exist: ${bin}`);
+    return { bin, launcher: null, skipReason: null };
+  }
+  const blood = findBlood();
+  if (!blood) {
+    const requireNative = Boolean(
+      (process.env.CI && process.env.CI !== '0' && process.env.CI !== 'false') ||
+      process.env.MONO_REQUIRE_NATIVE_PARITY === '1',
+    );
+    if (requireNative) {
+      throw new Error('live native parity cannot be skipped when MONO_REQUIRE_NATIVE_PARITY=1 or in CI: MONO_BIN is unset and blood compiler is unavailable');
+    }
+    return { bin: null, launcher: null, skipReason: 'MONO_BIN is unset and blood compiler is unavailable; live native parity skipped' };
+  }
+  tempBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pc-bin-'));
+  process.on('exit', () => { if (tempBinDir) fs.rmSync(tempBinDir, { recursive: true, force: true }); });
+  const built = path.join(tempBinDir, 'mono');
+  const res = spawnSync(blood, ['build', 'mono_cli.main', '-o', built], {
+    cwd: path.join(REPO_ROOT, 'native'),
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, `blood build mono_cli.main failed:\n${res.stdout}\n${res.stderr}`);
+  return { bin: built, launcher: path.join(REPO_ROOT, 'bin/mono'), skipReason: null };
+}
+
+const nativeEnv = resolveExactBin();
+
+function runProjectConfig(args) {
+  const isWrite = args.includes('--write');
+  const repoIdx = args.indexOf('--repo');
+  const origRepo = repoIdx >= 0 && args[repoIdx + 1] ? path.resolve(args[repoIdx + 1]) : null;
+  let copyParent = null;
+  let copyRepo = null;
+  if (nativeEnv.bin && isWrite && origRepo && fs.existsSync(origRepo) && fs.statSync(origRepo).isDirectory()) {
+    copyParent = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pc-nat-'));
+    copyRepo = path.join(copyParent, path.basename(origRepo));
+    fs.cpSync(origRepo, copyRepo, { recursive: true });
+  }
+  try {
+    const nodeRes = spawnSync(process.execPath, ['scripts/project-config.mjs', ...args], { encoding: 'utf8' });
+    if (nativeEnv.bin) {
+      const natArgs = copyRepo ? args.map((a, i) => (i === repoIdx + 1 ? copyRepo : a)) : args;
+      const natRes = spawnSync(nativeEnv.bin, ['project-config', ...natArgs], {
+        encoding: 'utf8',
+        env: { ...process.env, MONO_PACK_ROOT: REPO_ROOT },
+      });
+      const norm = (s) => (copyRepo ? s.replaceAll(copyRepo, origRepo) : s);
+      assert.equal(natRes.status, nodeRes.status, `native exit mismatch for ${args.join(' ')}\nnode stderr:\n${nodeRes.stderr}\nnative stderr:\n${natRes.stderr}`);
+      assert.equal(norm(natRes.stdout), nodeRes.stdout, `native stdout mismatch for ${args.join(' ')}`);
+      assert.equal(norm(natRes.stderr), nodeRes.stderr, `native stderr mismatch for ${args.join(' ')}`);
+      if (copyRepo) {
+        const nodeAgents = path.join(origRepo, '.agents');
+        const natAgents = path.join(copyRepo, '.agents');
+        const nodeFiles = fs.existsSync(nodeAgents) ? fs.readdirSync(nodeAgents).sort() : [];
+        const natFiles = fs.existsSync(natAgents) ? fs.readdirSync(natAgents).sort() : [];
+        assert.deepEqual(natFiles, nodeFiles, 'native --write files mismatch');
+        for (const name of nodeFiles) {
+          const nf = path.join(nodeAgents, name);
+          if (fs.statSync(nf).isFile()) {
+            assert.deepEqual(fs.readFileSync(path.join(natAgents, name)), fs.readFileSync(nf), `native --write byte mismatch: ${name}`);
+          }
+        }
+      }
+    }
+    return nodeRes;
+  } finally {
+    if (copyParent) fs.rmSync(copyParent, { recursive: true, force: true });
+  }
+}
 
 const risks = ['tiny', 'standard', 'deep', 'risky', 'riskyCritical'];
 test('shared MCP settings validate both keys and warn when the newer key wins', t => {
@@ -24,14 +99,14 @@ test('shared MCP settings validate both keys and warn when the newer key wins', 
   ]) {
     config.orchestration.codex = { mcpServers };
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-    const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const result = runProjectConfig(['--repo', root, '--check']);
     assert.equal(result.status, reason ? 1 : 0, `${JSON.stringify(mcpServers)}: ${result.stderr}`);
     if (reason) assert.match(result.stderr, reason);
   }
   config.orchestration.codex.mcpServers = { allow: 'ignored' };
   config.orchestration.tools = { allow: [{ name: 'docs', url: 'https://docs.example/mcp' }] };
   fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-  const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+  const result = runProjectConfig(['--repo', root, '--check']);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Warning: orchestration\.codex\.mcpServers is ignored because orchestration\.tools is set/);
 });
@@ -51,7 +126,7 @@ test('deploy config is opt-in, strict per target, and legacy approval is ignored
   for (const [values, expected] of [[invalid, 1], [valid, 0]]) for (const deploy of values) {
     if (deploy === undefined) delete config.deploy; else config.deploy = deploy;
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-    const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const result = runProjectConfig(['--repo', root, '--check']);
     assert.equal(result.status, expected, `${JSON.stringify(deploy)}: ${result.stderr}`);
     if (expected) assert.match(result.stderr, /deploy:/);
   }
@@ -69,7 +144,7 @@ test('MONO-528 qa.seats: mobile with 3 seats passes the project check; 0, a frac
     [{ ...mobile, mode: 'macos', start: 'xcodebuild test', seats: 2 }, 1, /qa: seats applies only to mode mobile/]];
   for (const [qa, status, message] of cases) {
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify({ ...config, qa }));
-    const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const result = runProjectConfig(['--repo', root, '--check']);
     assert.equal(result.status, status, `${JSON.stringify(qa.seats)} ${qa.mode}: ${result.stderr}`);
     if (message) assert.match(result.stderr, message);
   }
@@ -86,7 +161,7 @@ test('design config accepts paper/wonder/figma or omitted tool and rejects unsup
     ]) {
       config.design = design;
       fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      const result = runProjectConfig(['--repo', root, '--check']);
       assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(design)}: ${result.stderr}`);
       if (!valid) assert.match(result.stderr, /design/);
       if (design && Object.hasOwn(design, 'tool') && !valid) assert.match(result.stderr, /design.tool.*paper.*wonder.*figma/);
@@ -100,7 +175,7 @@ test('design parts are checked in both the merged config and the settings view',
   const config = { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
   const main = path.join(repo, '.agents/mono-workflow.config.json');
   const choices = path.join(repo, '.agents/mono-workflow.choices.json');
-  const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
+  const check = () => runProjectConfig(['--repo', repo, '--check']);
   const show = () => spawnSync(process.execPath, ['scripts/settings-show.mjs', '--repo', repo, '--json'], { encoding: 'utf8' });
   for (const [parts, field] of [
     [{ web: { path: './web', tool: 'wonder', main: 'https://example.test/file?id=1' }, mobile: { sandbox: 'https://example.test/sandbox' } }, null],
@@ -138,7 +213,7 @@ test('ship and review feedback are deprecated: any value warns once and passes',
     for (const [field, value] of [['ship', null], ['ship', 'gstack ship'], ['ship', 'custom ship'], ['reviewFeedback', 'my-resolver']]) {
       const workflows = { ...config.workflows, [field]: value };
       fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify({ ...config, workflows }));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      const result = runProjectConfig(['--repo', root, '--check']);
       assert.equal(result.status, 0, `${field}=${value}: ${result.stderr}`);
       assert.equal(result.stdout.split('\n').filter(line => line === `Warning: workflows.${field} is deprecated`).length, 1, result.stdout);
     }
@@ -154,7 +229,7 @@ test('unknown top-level sections warn with a suggestion, per file, and pass', ()
     fs.mkdirSync(path.join(root, '.agents'));
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
     if (choices) fs.writeFileSync(path.join(root, '.agents/mono-workflow.choices.json'), JSON.stringify(choices));
-    return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    return runProjectConfig(['--repo', root, '--check']);
   };
   const unknownLines = result => result.stdout.split('\n').filter(line => line.startsWith('Warning: unknown field'));
   try {
@@ -194,7 +269,7 @@ test('old review helper prerequisite is optional and an existing value is accept
     for (const prerequisites of [undefined, { autoreviewHelper: true }, { autoreviewHelper: false }, {}]) {
       if (prerequisites === undefined) delete config.prerequisites; else config.prerequisites = prerequisites;
       fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      const result = runProjectConfig(['--repo', root, '--check']);
       assert.equal(result.status, 0, `${JSON.stringify(prerequisites)}: ${result.stderr}`);
       const warned = result.stdout.split('\n').filter(line => line === 'Warning: prerequisites.autoreviewHelper is deprecated');
       assert.equal(warned.length, prerequisites && Object.hasOwn(prerequisites, 'autoreviewHelper') ? 1 : 0, result.stdout);
@@ -212,7 +287,7 @@ test('MONO-1506: legacy ideaGate, researchGate and discoveryGate keys are accept
       { ideaGate: {}, researchGate: { since: '2026-10-19' }, discoveryGate: { since: '2026-10-20' } },
     ]) {
       fs.writeFileSync(path.join(root, '.agents/mono.config.json'), JSON.stringify({ ...base, ...extra }));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      const result = runProjectConfig(['--repo', root, '--check']);
       assert.equal(result.status, 0, `${JSON.stringify(extra)}: ${result.stderr}`);
       assert.doesNotMatch(result.stdout, /unknown field (?:ideaGate|researchGate|discoveryGate)/);
     }
@@ -226,7 +301,7 @@ test('managed worker config accepts Claude CLI and rejects unknown transports', 
     for (const transport of ['claude-cli', 'unknown-cli']) {
       config.orchestration.transport = transport;
       fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      const result = runProjectConfig(['--repo', root, '--check']);
       assert.equal(result.status, transport === 'claude-cli' ? 0 : 1, result.stderr);
     }
     assert.doesNotThrow(() => runtime.requiredPairings({ models: { roles: { 'worker-claude': { transport: 'claude-cli' } } } }));
@@ -241,7 +316,7 @@ test('landing U1 config: optional blocks, unknown keys, paths and install enumer
     const check = landing => {
       config.landing = landing;
       fs.writeFileSync(file, JSON.stringify(config));
-      return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      return runProjectConfig(['--repo', root, '--check']);
     };
     for (const landing of [undefined, {}, { serialPaths: [] }, { serialPaths: ['CHANGELOG.md', 'shared/'] },
       { changelog: { fragmentDir: 'changelog.d', target: 'CHANGELOG.md', heading: '## [Unreleased]' } },
@@ -313,7 +388,7 @@ test('MONO-1207: a review model without an engine runs on its own family; an exp
   const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
   const check = roles => {
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify({ ...base, models: { roles } }));
-    return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    return runProjectConfig(['--repo', root, '--check']);
   };
   const claude = runtime.roleDefaults()['code-review'].model;
   const pinned = { 'code-review-checker': { model: claude, effort: 'high' } };
@@ -347,7 +422,7 @@ test('CLI check: pair records change nothing and an all-Claude review pair is va
     config.models = { roles: { autoreview: reviewer() } };
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
-    const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const check = () => runProjectConfig(['--repo', root, '--check']);
     fs.writeFileSync(file, JSON.stringify(config));
     let result = check(); assert.equal(result.status, 0, result.stderr);
     fs.writeFileSync(file, JSON.stringify(accepted(config)));
@@ -365,7 +440,7 @@ test('Mono config carries no collection windows and CLI still accepts an older c
     for (const key of ['confirmationTimeoutSec', 'collectionTimeoutSec']) assert.equal(Object.hasOwn(config.orchestration.delivery, key), false);
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
-    const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const check = () => runProjectConfig(['--repo', root, '--check']);
     fs.writeFileSync(file, JSON.stringify(config));
     let result = check(); assert.equal(result.status, 0, result.stderr);
     Object.assign(config.orchestration.delivery, { confirmationTimeoutSec: 5400, collectionTimeoutSec: 5400, evidenceLimitSec: 5400 });
@@ -380,7 +455,7 @@ test('CLI check rejects a non-object orchestration delivery config', () => {
     const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     const file = path.join(root, '.agents/mono-workflow.config.json');
-    const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const check = () => runProjectConfig(['--repo', root, '--check']);
     for (const malformed of ['invalid', []]) {
       config.orchestration.delivery = malformed;
       fs.writeFileSync(file, JSON.stringify(config));
@@ -406,7 +481,7 @@ test('non-model token settings remain valid through CLI and BASE role resolution
     const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     config.orchestration.maxTokens = 512000;
     config.deliverySecrets = { tokenEnv: 'DEPLOY_TOKEN' };
-    const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const check = () => runProjectConfig(['--repo', root, '--check']);
     for (const models of [undefined, { roles: {} }]) {
       if (models === undefined) delete config.models; else config.models = models;
       fs.writeFileSync(file, JSON.stringify(config));
@@ -449,7 +524,7 @@ test('MONO-690: project-config validates orchestration.releases permission and i
       if (releases === undefined) delete config.orchestration.releases;
       else config.orchestration.releases = releases;
       fs.writeFileSync(file, JSON.stringify(config));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      const result = runProjectConfig(['--repo', root, '--check']);
       assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(releases)}: ${result.stderr}`);
       if (!valid) assert.match(result.stderr, pattern);
     }
@@ -466,7 +541,7 @@ test('MONO-564 placeholder check: free text with <own id> passes; a whole genera
     forbiddenActions: ['No real data writes', 'Stop only your own stand: pnpm mobile:stand down --run-id <own id>'] };
   const check = value => {
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(value));
-    return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    return runProjectConfig(['--repo', root, '--check']);
   };
   const free = check({ ...config, qa, workflows: { ...config.workflows, documentation: 'Write docs for <feature> in docs/' } });
   assert.equal(free.status, 0, free.stderr);
@@ -509,13 +584,13 @@ test('qa recipe CLI validates modes, assigned port, copy identity, data and acti
     for (const [value, valid] of cases) {
       config.qa = value;
       fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      const result = runProjectConfig(['--repo', root, '--check']);
       assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(value)}: ${result.stderr}`);
       if (!valid) assert.match(result.stderr, /qa:/);
     }
     config.qa = { ...qa, data: { source: 'qaAuth', description: 'Test login' } }; config.qaAuth = 'test-account';
     fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-    assert.equal(spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check']).status, 0);
+    assert.equal(runProjectConfig(['--repo', root, '--check']).status, 0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -545,7 +620,7 @@ test('MONO-1338: engine "gpt" preserves unsupported engine/transport and hints c
     ...base,
     models: { roles: { 'stage-idea': { engine: 'gpt' } } },
   }));
-  const cfgCheck = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+  const cfgCheck = runProjectConfig(['--repo', root, '--check']);
   assert.equal(cfgCheck.status, 1);
   assert.match(cfgCheck.stderr, /stage-idea: unsupported engine\/transport.*engine: "codex"/);
 
@@ -591,7 +666,7 @@ test('MONO-978: project config validates linearEstimates.scale without warning a
       const cfg = { ...base };
       if (linearEstimates === undefined) delete cfg.linearEstimates; else cfg.linearEstimates = linearEstimates;
       fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(cfg));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+      const result = runProjectConfig(['--repo', root, '--check']);
       assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(linearEstimates)}: ${result.stderr}`);
       if (valid) assert.doesNotMatch(result.stdout, /unknown field linearEstimates/);
       else assert.match(result.stderr, /linearEstimates:/);
@@ -608,14 +683,14 @@ test('MONO-1266: project-config --check warns once when both config files exist 
     const oldFile = path.join(root, '.agents/mono-workflow.config.json');
     fs.writeFileSync(nextFile, JSON.stringify(base));
     fs.writeFileSync(oldFile, JSON.stringify({ ...base, projectName: 'Ignored Old' }));
-    const both = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const both = runProjectConfig(['--repo', root, '--check']);
     assert.equal(both.status, 0, both.stderr);
     const hits = both.stdout.split('\n').filter(line => line.includes('.agents/mono.config.json') && line.includes('.agents/mono-workflow.config.json'));
     assert.equal(hits.length, 1, both.stdout);
     assert.match(hits[0], /не читается/);
 
     fs.rmSync(oldFile);
-    const onlyNew = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const onlyNew = runProjectConfig(['--repo', root, '--check']);
     assert.equal(onlyNew.status, 0, onlyNew.stderr);
     assert.doesNotMatch(onlyNew.stdout, /оба файла настроек/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
@@ -645,7 +720,7 @@ test('MONO-1483: legacy Capy config keys are accepted and have no effect on effe
     assert.deepEqual(baseline.errors, []);
 
     fs.writeFileSync(configPath, JSON.stringify(withLegacy));
-    const checked = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    const checked = runProjectConfig(['--repo', root, '--check']);
     assert.equal(checked.status, 0, checked.stdout + checked.stderr);
     assert.match(checked.stdout, /check passed/);
 
@@ -658,7 +733,7 @@ test('MONO-1483: legacy Capy config keys are accepted and have no effect on effe
 test('project-config --write, vendored skill rejection, and field checks', (t) => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-workflow-project-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
-  const runCfg = (...args) => spawnSync(process.execPath, ['scripts/project-config.mjs', ...args], { encoding: 'utf8' });
+  const runCfg = (...args) => runProjectConfig(args);
 
   fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Fixture Project\n');
   assert.equal(runCfg('--repo', repo, '--project-name', 'Fixture', '--write', '--check').status, 0);
@@ -716,4 +791,80 @@ test('project-config --write, vendored skill rejection, and field checks', (t) =
   const vendored = runCfg('--repo', repo, '--check');
   assert.equal(vendored.status, 1);
   assert.match(vendored.stderr, /Legacy Mono workflow project install file must be removed/);
+});
+
+test('MONO-1547: native mono project-config parity for --write, --print, --show redirect, legacy filename, and errors', (t) => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pc-parity-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const runNat = (args) => spawnSync(nativeEnv.bin, ['project-config', ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_PACK_ROOT: REPO_ROOT },
+  });
+
+  // 0. Verify bin/mono launcher itself invokes project-config cleanly when running locally
+  if (nativeEnv.launcher) {
+    const viaLauncher = spawnSync(nativeEnv.launcher, ['project-config', '--repo', REPO_ROOT, '--check'], { encoding: 'utf8' });
+    assert.equal(viaLauncher.status, 0, viaLauncher.stderr);
+    assert.equal(viaLauncher.stdout, `Mono workflow project config check passed for ${REPO_ROOT}\n`);
+  }
+
+  // 1. New product with titleized basename and explicit --consumer-name: byte-for-byte parity
+  const fresh = path.join(scratch, 'my-cool_product');
+  fs.mkdirSync(fresh);
+  const wroteFresh = runProjectConfig(['--repo', fresh, '--write', '--check']);
+  assert.equal(wroteFresh.status, 0, wroteFresh.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(fresh, '.agents/mono.config.json'), 'utf8')).projectName, 'My Cool Product');
+
+  const named = path.join(scratch, 'named');
+  fs.mkdirSync(named);
+  assert.equal(runProjectConfig(['--repo', named, '--consumer-name', 'Custom App', '--write']).status, 0);
+
+  // 2. Existing config with legacy filename, numbers to normalize, and duplicate keys: byte-for-byte parity
+  const legacy = path.join(scratch, 'legacy');
+  fs.mkdirSync(path.join(legacy, '.agents'), { recursive: true });
+  fs.writeFileSync(
+    path.join(legacy, '.agents/mono-workflow.config.json'),
+    '{"schemaVersion":1.0,"projectName":"Old","projectName":"Keep","linearTeam":"T","languages":{"linear":"Russian","repo":"English"},"extra":{"n":1e+2,"z":-0.0,"emptyArr":[],"emptyObj":{}}}\n',
+  );
+  assert.equal(runProjectConfig(['--repo', legacy, '--write']).status, 0);
+
+  // 3. --print stdout matches Node byte-for-byte; native stderr redirects to `mono settings show`
+  const nodePrint = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', fresh, '--print'], { encoding: 'utf8' });
+  const natPrint = runNat(['--repo', fresh, '--print']);
+  assert.equal(natPrint.status, 0, natPrint.stderr);
+  assert.equal(natPrint.stdout, nodePrint.stdout);
+  assert.equal(natPrint.stderr, `Effective settings with sources: mono settings show --repo ${fresh}\n`);
+
+  // 4. --help exits 0 and points to `mono settings show`; --show exits 2 and points to `mono settings show`
+  const help = runNat(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /Usage: mono project-config/);
+  assert.match(help.stdout, /mono settings show/);
+
+  const show = runNat(['--repo', fresh, '--show']);
+  assert.equal(show.status, 2);
+  assert.match(show.stderr, /Unknown argument: --show/);
+  assert.match(show.stderr, /mono settings show/);
+
+  // 5. Missing repo, missing config, broken JSON, non-object choices, unsafe choices key
+  assert.equal(runProjectConfig(['--repo', path.join(scratch, 'absent'), '--check']).status, 1);
+  const emptyRepo = path.join(scratch, 'empty-repo');
+  fs.mkdirSync(emptyRepo);
+  assert.equal(runProjectConfig(['--repo', emptyRepo, '--check']).status, 1);
+
+  const brokenRepo = path.join(scratch, 'broken-json');
+  fs.mkdirSync(path.join(brokenRepo, '.agents'), { recursive: true });
+  fs.writeFileSync(path.join(brokenRepo, '.agents/mono.config.json'), '{broken');
+  const natBroken = runNat(['--repo', brokenRepo, '--check']);
+  assert.equal(natBroken.status, 1);
+  assert.match(natBroken.stderr, /Project config is not valid JSON: \.agents\/mono\.config\.json/);
+
+  const badChoicesRepo = path.join(scratch, 'bad-choices');
+  fs.mkdirSync(path.join(badChoicesRepo, '.agents'), { recursive: true });
+  fs.writeFileSync(path.join(badChoicesRepo, '.agents/mono.config.json'), fs.readFileSync(path.join(fresh, '.agents/mono.config.json')));
+  fs.writeFileSync(path.join(badChoicesRepo, '.agents/mono.choices.json'), '[]');
+  assert.equal(runProjectConfig(['--repo', badChoicesRepo, '--check']).status, 1);
+  fs.writeFileSync(path.join(badChoicesRepo, '.agents/mono.choices.json'), '{"__proto__":{"x":1}}');
+  assert.equal(runProjectConfig(['--repo', badChoicesRepo, '--check']).status, 1);
 });

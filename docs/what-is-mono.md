@@ -54,6 +54,6 @@ node mono/scripts/codex-entry.mjs install
 
 На чистой установке для первой идеи файл настроек не обязателен. Откройте сессию в папке проекта: в Claude Code введите [`/mono:idea`](../skills/idea/SKILL.md) и опишите замысел, в Codex откройте `/skills`, выберите `mono-entry` и назовите этап `idea` и вашу идею.
 
-Перед работой с кодом и запуском оркестратора создайте `.agents/mono.config.json` в репозитории продукта с помощью [`scripts/project-config.mjs`](../scripts/project-config.mjs) и укажите команду Linear в поле `linearTeam`.
+Перед работой с кодом и запуском оркестратора создайте `.agents/mono.config.json` в репозитории продукта командой `bin/mono project-config --repo /path/to/product --write` (проверка: `bin/mono project-config --repo /path/to/product --check`) и укажите команду Linear в поле `linearTeam`.
 
 [Idea](stages/idea.md)

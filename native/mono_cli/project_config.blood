@@ -1,0 +1,124 @@
+namespace mono_cli
+
+priv const PROJECT_CONFIG_USAGE: str = "Usage: mono project-config --repo /path/to/project [--project-name Name] [--consumer-name LegacyName] [--write] [--check] [--print]\nEffective settings with sources: mono settings show --repo /path/to/project"
+
+priv struct ProjectConfigArgs {
+    repo: str,
+    project_name: str,
+    write: bool,
+    check: bool,
+    print: bool,
+}
+
+priv fn flag_value(args: Vec<str>, idx: u64) -> str fails { mono_kit.CmdError } {
+    if idx >= args.len() { fail mono_kit.usage_err(PROJECT_CONFIG_USAGE) }
+    let next = args[idx]
+    if next.is_empty() || next.starts_with("--") { fail mono_kit.usage_err(PROJECT_CONFIG_USAGE) }
+    next.clone()
+}
+
+priv fn parse_project_config_args(args: Vec<str>) -> Option<ProjectConfigArgs> needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    let repo = ""
+    let project_name = ""
+    let write = false
+    let check = false
+    let print = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--repo" => { i = i + 1u64; repo = flag_value(args, i)? },
+            "--project-name" | "--consumer-name" => { i = i + 1u64; project_name = flag_value(args, i)? },
+            "--write" => { write = true },
+            "--check" => { check = true },
+            "--print" => { print = true },
+            "--help" | "-h" => {
+                mono_kit.write_out_line(PROJECT_CONFIG_USAGE)?
+                return .None
+            },
+            _ => fail mono_kit.usage_err("Unknown argument: $arg\n$PROJECT_CONFIG_USAGE"),
+        }
+        i = i + 1u64
+    }
+    if repo.is_empty() || (!write && !check && !print) {
+        fail mono_kit.usage_err(PROJECT_CONFIG_USAGE)
+    }
+    .Some(ProjectConfigArgs { repo: mono_kit.resolve_abs(repo)?, project_name, write, check, print })
+}
+
+priv fn dedup_json(val: std.json.Value) -> std.json.Value {
+    match val {
+        std.json.Value.Object { .. } => {
+            let b = std.json.object()
+            for (k, v) in mono_settings.obj_entries(val) { b.push(k, dedup_json(v)) }
+            b.finish()
+        },
+        std.json.Value.List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() { out.push(dedup_json(items[i].clone())) }
+            mono_settings.json_list(move out)
+        },
+        std.json.Value.Number { .. } => match (try mono_kit.canonical_json(val)) {
+            .Ok(s) => (try std.json.Value.parse(s)).ok() ?? std.json.Value.Null,
+            .Err(_) => std.json.Value.Null,
+        },
+        _ => val.clone(),
+    }
+}
+
+priv fn config_from_repo(repo: str, project_name: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let json_path = mono_settings.config_file(repo)
+    if mono_kit.exists_follow(json_path) {
+        let base = (try std.path.file_name_in(.Posix, json_path)).ok() ?? "mono.config.json"
+        let rel = ".agents/$base"
+        let text = mono_kit.read_text(json_path) catch {
+            e => fail mono_kit.err("Project config is not valid JSON: $rel (${e.message})"),
+        }
+        let parsed = std.json.Value.parse(text) catch {
+            b => fail mono_kit.err("Project config is not valid JSON: $rel (${b.format_in(std.bytes.of_str(text))})"),
+        }
+        if !mono_settings.is_json_truthy(parsed) { fail mono_kit.err_code(1u8, "") }
+        return dedup_json(parsed)
+    }
+    mono_settings.default_config(project_name)
+}
+
+priv fn write_project_config(repo: str, config: std.json.Value) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let cfg_path = mono_settings.config_file(repo)
+    let parent = std.path.parent_in(.Posix, cfg_path) catch { NotFound {} => repo.clone() }
+    std.sys.Fs.make_dir_all(parent) catch { e => fail mono_kit.io_err(e) }
+    let text = mono_kit.format_json_pretty(config)
+    std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(text)) catch { e => fail mono_kit.io_err(e) }
+    let base = (try std.path.file_name_in(.Posix, cfg_path)).ok() ?? "mono.config.json"
+    ".agents/$base"
+}
+
+pub fn cmd_project_config(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
+    let .Some(opts) = parse_project_config_args(args)? else { return }
+    if !mono_kit.is_dir_follow(opts.repo) {
+        fail mono_kit.err("Project repo does not exist: ${opts.repo}")
+    }
+    let repo_base = (try std.path.file_name_in(.Posix, opts.repo)).ok() ?? ""
+    let project_name = if opts.project_name.is_empty() { mono_settings.titleize(repo_base) } else { opts.project_name.clone() }
+    if opts.write {
+        let cfg = config_from_repo(opts.repo, project_name)?
+        let rel = write_project_config(opts.repo, cfg)?
+        mono_kit.write_out_line("Wrote $rel for ${opts.repo}")?
+    }
+    if opts.print {
+        let cfg = config_from_repo(opts.repo, project_name)?
+        mono_kit.write_out(mono_kit.format_json_pretty(cfg))?
+        std.sys.Stdio.eprintln("Effective settings with sources: mono settings show --repo ${opts.repo}")
+    }
+    if opts.check {
+        let pack_root = mono_settings.resolve_pack_root(.None)?
+        let report = mono_settings.check_project_repo(opts.repo, pack_root)?
+        for w in report.warnings { mono_kit.write_out_line(w)? }
+        if !report.failures.is_empty() {
+            let lines: Vec<str> = ["Mono workflow project config check failed:"]
+            for f in report.failures { lines.push("- $f") }
+            fail mono_kit.err(std.text.join(lines, "\n"))
+        }
+        mono_kit.write_out_line("Mono workflow project config check passed for ${opts.repo}")?
+    }
+}

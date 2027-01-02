@@ -274,6 +274,7 @@ const steps = [
   { id: "os-tools", weight: 2, label: "node --test macOS/OS tools without Xcode", cmd: "node", cmdArgs: ["--test", "scripts/os-tools.test.mjs"] },
   { id: "verify-plan", weight: 13, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   { id: "validate-plugin", weight: 1, label: "bin/mono validate-plugin", cmd: "bin/mono", cmdArgs: ["validate-plugin"] },
+  { id: "project-config", weight: 1, label: "bin/mono project-config --repo . --check", cmd: "bin/mono", cmdArgs: ["project-config", "--repo", ".", "--check"] },
   // docs-check runs manually during wiki sync; keep its unit and native parity tests in verify.
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs", "scripts/mono-docs-check-parity.test.mjs"] },
   { id: "mono-checks-parity", weight: 2, label: "node --test native read-budget, validate-plugin and settings parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-checks-parity.test.mjs", "scripts/mono-settings-parity.test.mjs"] },

@@ -1,0 +1,78 @@
+namespace mono_cli
+
+test "cli project-config help, usage errors, --show redirect, write, print, and check" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        // Root help lists project-config
+        assert dispatch(["--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("project-config")
+
+        // Subcommand --help exits 0 and redirects to mono settings show
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["project-config", "--help"]) == 0u8
+        let help_out = std.sys.Stdio.Capture.stdout_text()?
+        assert help_out.contains("Usage: mono project-config")
+        assert help_out.contains("mono settings show")
+
+        // --show is rejected with exit 2 and usage points to mono settings show
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["project-config", "--repo", "/proj", "--show"]) == 2u8
+        let show_err = std.sys.Stdio.Capture.stderr_text()?
+        assert show_err.contains("Unknown argument: --show")
+        assert show_err.contains("mono settings show")
+
+        // Missing --repo, missing action, or flag value starting with -- exit 2
+        assert dispatch(["project-config", "--check"]) == 2u8
+        assert dispatch(["project-config", "--repo", "/proj"]) == 2u8
+        assert dispatch(["project-config", "--repo", "--check"]) == 2u8
+        assert dispatch(["project-config", "--repo", "/proj", "--project-name", "--write", "--write"]) == 2u8
+
+        // Missing repo directory exits 1
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["project-config", "--repo", "/no-such-repo", "--check"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Project repo does not exist: /no-such-repo\n"
+
+        // --write creates minimal config, --print shows it + stderr hint to mono settings show
+        std.sys.Fs.make_dir_all("/my-cool_app")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["project-config", "--repo", "/my-cool_app", "--write", "--print"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Wrote .agents/mono.config.json for /my-cool_app\n")
+        assert out.contains("\"projectName\": \"My Cool App\"")
+        assert std.sys.Stdio.Capture.stderr_text()? == "Effective settings with sources: mono settings show --repo /my-cool_app\n"
+
+        // --write on existing legacy config keeps the legacy filename and normalizes numbers
+        std.sys.Fs.make_dir_all("/legacy-app/.agents")?
+        std.sys.write_text("/legacy-app/.agents/mono-workflow.config.json", "{\"schemaVersion\":1.0,\"projectName\":\"Legacy\",\"linearTeam\":\"Legacy\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"}}")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["project-config", "--repo", "/legacy-app", "--write"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "Wrote .agents/mono-workflow.config.json for /legacy-app\n"
+        assert mono_kit.read_text("/legacy-app/.agents/mono-workflow.config.json")?.contains("\"schemaVersion\": 1,")
+        assert !mono_kit.exists_follow("/legacy-app/.agents/mono.config.json")
+    }
+}
+
+test "cli project-config --check works end-to-end against real pack defaults in temp repo" {
+    provide { std.sys.Host, mono_posix.MockPosixOps } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let tmp = std.r#test.TempDir.with_prefix("mono-cli-pc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("demo-product")?
+        assert repo.starts_with("${tmp.path()}/")
+        std.sys.Fs.make_dir_all(repo)?
+
+        provide { std.sys.Stdio.Capture } {
+            assert dispatch(["project-config", "--repo", repo.clone(), "--consumer-name", "Demo", "--write", "--check"]) == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Wrote .agents/mono.config.json for $repo")
+            assert out.contains("Mono workflow project config check passed for $repo")
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+
+        // Real repo passes --check
+        provide { std.sys.Stdio.Capture } {
+            assert dispatch(["project-config", "--repo", pack_root.clone(), "--check"]) == 0u8
+            assert std.sys.Stdio.Capture.stdout_text()? == "Mono workflow project config check passed for $pack_root\n"
+        }
+    }
+}

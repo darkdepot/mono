@@ -1,0 +1,94 @@
+namespace mono_settings
+
+test "default_config and titleize match JS output" {
+    let cfg = default_config("Fixture App")
+    let encoded = mono_kit.format_json_pretty(cfg)
+    assert encoded == "{\n  \"schemaVersion\": 1,\n  \"projectName\": \"Fixture App\",\n  \"linearTeam\": \"Fixture App\",\n  \"languages\": {\n    \"linear\": \"Russian\",\n    \"repo\": \"English\"\n  }\n}\n"
+
+    assert titleize("my-cool_repo") == "My Cool Repo"
+    assert titleize("--my__app  2") == "My App 2"
+    assert titleize("mono") == "Mono"
+    assert titleize("привет-мир") == "Привет Мир"
+    assert titleize("") == ""
+}
+
+test "validate_config checks table rules, section validators, placeholders, and error order" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+
+        // Minimal default config passes with zero failures
+        let valid = default_config("Fixture")
+        assert validate_config(valid, pack_root)?.is_empty()
+
+        // Non-object fails early with single error
+        let arr_errs = validate_config(std.json.Value.parse("[]")?, pack_root)?
+        assert arr_errs.len() == 1u64 && arr_errs[0u64] == "Project config must be a JSON object"
+
+        // languages as array falls through to missing linear/repo like JS typeof [] === 'object'
+        let arr_langs = std.json.Value.parse("{\"schemaVersion\":1,\"projectName\":\"P\",\"linearTeam\":\"T\",\"languages\":[]}")?
+        let l_errs = validate_config(arr_langs, pack_root)?
+        assert l_errs.len() == 2u64
+        assert l_errs[0u64] == "Project config missing languages.linear"
+        assert l_errs[1u64] == "Project config missing languages.repo"
+
+        // Placeholders in deprecated or legacy gate/lane fields are ignored; active field fails
+        let ignored_ph = std.json.Value.parse("{\"schemaVersion\":1,\"projectName\":\"P\",\"linearTeam\":\"T\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"workflows\":{\"ship\":\"<set consumer ship workflow>\"},\"issueOnlyLane\":\"<set team name>\",\"ideaGate\":{\"x\":\"<set language>\"}}")?
+        assert validate_config(ignored_ph, pack_root)?.is_empty()
+
+        let active_ph = std.json.Value.parse("{\"schemaVersion\":1,\"projectName\":\"P\",\"linearTeam\":\" <set team name> \",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"}}")?
+        let ph_errs = validate_config(active_ph, pack_root)?
+        assert ph_errs.len() == 1u64 && ph_errs[0u64] == "Project config contains unresolved <...> placeholder"
+
+        // Orchestration rules: tools, codex.mcpServers, smallFixes, releases, delivery, greptile, workerAudience
+        let bad_orch = std.json.Value.parse("{\"schemaVersion\":1,\"projectName\":\"P\",\"linearTeam\":\"T\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"qaAuth\":\"bad\",\"orchestration\":{\"transport\":\"bad\",\"workerAudience\":\"gpt-5\",\"smallFixes\":{\"permission\":\"nope\"},\"releases\":{\"permission\":\"nope\",\"includeSmallFixes\":\"yes\"},\"delivery\":\"bad\",\"tools\":{\"allow\":[{\"name\":\"playwright\",\"url\":\"https://example.test\"}]},\"ship\":{\"greptile\":{\"mode\":\"own\"}}},\"workflows\":{\"land\":\"x\"}}")?
+        let o_errs = validate_config(bad_orch, pack_root)?
+        assert o_errs.len() == 9u64
+        assert o_errs[0u64].starts_with("Project config qaAuth must be one of:")
+        assert o_errs[1u64].starts_with("Project config orchestration.transport must be one of:")
+        assert o_errs[2u64] == "Project config orchestration.workerAudience must be one of: gpt-worker, claude-5"
+        assert o_errs[3u64] == "orchestration.smallFixes.permission must be a full Linear record URL"
+        assert o_errs[4u64] == "orchestration.releases.permission must be a full Linear record URL"
+        assert o_errs[5u64] == "Project config orchestration.delivery: orchestration.delivery must be an object"
+        assert o_errs[6u64] == "Project config orchestration.tools.allow has an invalid URL for playwright"
+        assert o_errs[7u64] == "Project config orchestration.ship.greptile.audience must be external or internal"
+        assert o_errs[8u64] == "Project config must use deploy.targets, not Land workflow compatibility fields"
+    }
+}
+
+test "check_project_repo handles duplicate files, choices overlay, warnings, and vendored skills" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let tmp = std.r#test.TempDir.with_prefix("mono-validate-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // Missing config
+        let rep_missing = check_project_repo(tmp.path(), pack_root)?
+        assert rep_missing.failures.len() == 1u64
+        assert rep_missing.failures[0u64] == "Missing project config: .agents/mono.config.json"
+
+        // Both config files, choices overlay, tool warning, deprecated warn + humanText, unknown section, vendored skills
+        let agents_dir = tmp.join(".agents")?
+        assert agents_dir.starts_with("${tmp.path()}/")
+        std.sys.Fs.make_dir_all(agents_dir)?
+        std.sys.Fs.make_dir_all(tmp.join(".agents/skills/mono-old")?)?
+        std.sys.Fs.make_dir_all(tmp.join(".claude/skills/linear-legacy")?)?
+        std.sys.Fs.make_dir_all(tmp.join(".agents/skills/custom-skill")?)?
+
+        let main_json = "{\"schemaVersion\":1,\"projectName\":\"P\",\"linearTeam\":\"T\",\"languages\":{\"linear\":\"Russian\",\"repo\":\"English\"},\"workflows\":{\"ship\":\"x\",\"qa\":\"custom\"},\"orchestration\":{\"tools\":{\"allow\":[]},\"codex\":{\"mcpServers\":{\"allow\":[]}}},\"dsign\":{}}"
+        std.sys.write_text(tmp.join(".agents/mono.config.json")?, main_json)?
+        std.sys.write_text(tmp.join(".agents/mono-workflow.config.json")?, main_json)?
+        std.sys.write_text(tmp.join(".agents/mono.choices.json")?, "{\"design\":{\"tool\":\"figma\"},\"fooo\":1}")?
+
+        let rep = check_project_repo(tmp.path(), pack_root)?
+        assert rep.warnings.len() == 6u64
+        assert rep.warnings[0u64].contains("оба файла настроек")
+        assert rep.warnings[1u64] == "Warning: orchestration.codex.mcpServers is ignored because orchestration.tools is set"
+        assert rep.warnings[2u64] == "Warning: workflows.ship is deprecated"
+        assert rep.warnings[3u64] == "Warning: workflows.qa is deprecated; its text stays until you move it"
+        assert rep.warnings[4u64] == "Warning: unknown field dsign (did you mean design?)"
+        assert rep.warnings[5u64] == "Warning: unknown field fooo in .agents/mono.choices.json"
+        assert rep.failures.len() == 2u64
+        assert rep.failures[0u64] == "Legacy Mono workflow project install file must be removed: .agents/skills/mono-old"
+        assert rep.failures[1u64] == "Legacy Mono workflow project install file must be removed: .claude/skills/linear-legacy"
+    }
+}
