@@ -8,8 +8,9 @@ import { checkBusy, measureTree, readBusySnapshot } from './cleanup.mjs';
 import { currentName } from './mono-home.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 
-const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/, ID_RE = /^\d+$/;
+const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/;
 const RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const WORKSPACE_MARKER_FILE = '.mono-qa-workspace';
 export const WORKSPACE_FILE_RE = /^workspace-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
 const SCOPES = ['task', 'project'], MODES = ['ship', 'given-version', 'main-final'];
 
@@ -56,14 +57,27 @@ const ensureWorkspaceSubdirs = workspace => {
   return dirs;
 };
 
-function dirIdentity(target) {
-  if (typeof target !== 'string' || !path.isAbsolute(target)) return null;
+function readWorkspaceMarker(target) {
+  const markerFile = path.join(target, WORKSPACE_MARKER_FILE);
+  const st = safeLstat(markerFile);
+  if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return null;
   try {
-    const st = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
-    if (!st || st.isSymbolicLink() || !st.isDirectory()) return null;
-    if (typeof process.getuid === 'function' && st.uid !== BigInt(process.getuid())) return null;
-    return { dev: String(st.dev), ino: String(st.ino) };
+    const value = fs.readFileSync(markerFile, 'utf8').trim();
+    return RUN_ID_RE.test(value) ? value : null;
   } catch { return null; }
+}
+
+function writeWorkspaceMarker(workspace, marker = randomUUID()) {
+  need(typeof marker === 'string' && RUN_ID_RE.test(marker), 'QA workspace: valid marker required');
+  const markerFile = path.join(workspace, WORKSPACE_MARKER_FILE);
+  const st = safeLstat(markerFile);
+  need(!st || (!st.isSymbolicLink() && st.isFile()), 'QA workspace: marker path is not a regular file');
+  if (st && readWorkspaceMarker(workspace) === marker) return marker;
+  const tmp = `${markerFile}.${process.pid}.${randomUUID()}`;
+  fs.writeFileSync(tmp, `${marker}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, markerFile);
+  return marker;
 }
 
 function hasLegacyMonoProof(realRoot, target, { issue, head, launchId }) {
@@ -149,9 +163,8 @@ function validateRecord(file, { realRoot, issue, head, scope, launchId }) {
   if (typeof target !== 'string' || !path.isAbsolute(target)) return { status: 'invalid', path: typeof target === 'string' ? target : null, reason: 'invalid workspace path' };
   if (data.issue !== issue || data.head !== head || data.launchId !== launchId || !SCOPES.includes(data.scope) || (scope !== undefined && data.scope !== scope))
     return { status: 'invalid', path: target, reason: 'workspace record fields do not match file location' };
-  if ((data.dev !== undefined || data.ino !== undefined) &&
-      (typeof data.dev !== 'string' || !ID_RE.test(data.dev) || typeof data.ino !== 'string' || !ID_RE.test(data.ino)))
-    return { status: 'invalid', path: target, reason: 'invalid workspace identity' };
+  if (data.marker !== undefined && (typeof data.marker !== 'string' || !RUN_ID_RE.test(data.marker)))
+    return { status: 'invalid', path: target, reason: 'invalid workspace marker' };
   const bad = foreignReason(target, realRoot, issue);
   if (bad) return { status: 'invalid', path: target, reason: bad };
   return resolvedLocation(target) === target ? { status: 'ok', path: target, data } : { status: 'invalid', path: target, reason: 'non-canonical workspace path' };
@@ -192,16 +205,15 @@ function resolveCallerCheckout(cwd, realRepo) {
   return null;
 }
 
-export function recordQaWorkspace({ root, issue, head, scope = 'task', launchId, workspace, checkout }) {
+export function recordQaWorkspace({ root, issue, head, scope = 'task', launchId, workspace, checkout, marker }) {
   need(SCOPES.includes(scope) && typeof workspace === 'string' && path.isAbsolute(workspace) && isOwnedCanonicalDir(workspace), 'QA workspace: owned canonical directory required');
-  const id = dirIdentity(workspace);
-  need(Boolean(id), 'QA workspace: owned canonical directory required');
   const realRoot = fs.realpathSync(root), bad = foreignReason(workspace, realRoot, issue);
   need(!bad, `QA workspace: ${bad}`);
+  const value = writeWorkspaceMarker(workspace, marker ?? readWorkspaceMarker(workspace) ?? randomUUID());
   const file = workspaceRecordFile(realRoot, issue, head, launchId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   atomicJson(file, {
-    path: workspace, issue, head, scope, launchId, dev: id.dev, ino: id.ino,
+    path: workspace, issue, head, scope, launchId, marker: value,
     ...(typeof checkout === 'string' && path.isAbsolute(checkout) ? { checkout } : {}),
   });
   return file;
@@ -219,10 +231,9 @@ function verifyWorkspaceState(file, { realRoot, issue, head, scope, launchId, tr
   const target = checked.path;
   if (!hasEntry(target)) return { status: 'absent', path: target, data: checked.data };
   if (!isOwnedCanonicalDir(target)) return { status: 'foreign', path: target, reason: 'not a real canonical directory of current user' };
-  if (checked.data.dev !== undefined || checked.data.ino !== undefined) {
-    const id = dirIdentity(target);
-    if (!id || id.dev !== checked.data.dev || id.ino !== checked.data.ino) {
-      return { status: 'foreign', path: target, reason: 'workspace identity mismatch' };
+  if (checked.data.marker !== undefined) {
+    if (readWorkspaceMarker(target) !== checked.data.marker) {
+      return { status: 'foreign', path: target, reason: 'workspace marker mismatch' };
     }
   } else if (!hasLegacyMonoProof(realRoot, target, { issue, head, launchId })) {
     return { status: 'foreign', path: target, reason: 'legacy workspace lacks Mono copy proof' };
@@ -241,7 +252,10 @@ export function ensureQaWorkspace({ root, issue, head, scope = 'task', launchId 
       ensureWorkspaceSubdirs(existing.path);
       const nextCheckout = checkout === undefined ? undefined : (typeof checkout === 'string' && path.isAbsolute(checkout) ? checkout : null);
       if (nextCheckout !== undefined && (existing.data.checkout ?? null) !== nextCheckout) {
-        recordQaWorkspace({ root: realRoot, issue, head, scope, launchId, workspace: existing.path, checkout: nextCheckout ?? undefined });
+        recordQaWorkspace({
+          root: realRoot, issue, head, scope, launchId, workspace: existing.path,
+          checkout: nextCheckout ?? undefined, marker: existing.data.marker,
+        });
       }
       return existing.path;
     }

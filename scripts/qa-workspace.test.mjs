@@ -89,8 +89,10 @@ test('qa.mjs copy rejects duplicate, invalid, or reserved names, and records cal
   assert.equal(res.status, 0, res.stderr);
   const out = JSON.parse(res.stdout), recFile = workspaceRecordFile(f.root, f.issue, f.head, f.launchId);
   const rec = JSON.parse(fs.readFileSync(recFile, 'utf8'));
-  const st = fs.lstatSync(out.workspace, { bigint: true });
-  assert.deepEqual(rec, { path: out.workspace, issue: f.issue, head: f.head, scope: 'task', launchId: f.launchId, dev: String(st.dev), ino: String(st.ino), checkout: f.repo });
+  const marker = fs.readFileSync(path.join(out.workspace, '.mono-qa-workspace'), 'utf8').trim();
+  assert.deepEqual(rec, { path: out.workspace, issue: f.issue, head: f.head, scope: 'task', launchId: f.launchId, marker, checkout: f.repo });
+  assert.equal('dev' in rec || 'ino' in rec, false, 'workspace record must not rely on dev/ino');
+  assert.equal(git(out.copy, 'status', '--porcelain'), '', 'workspace marker must stay outside git copy');
   assert.equal(f.copy().status, 1);
   assert.equal(f.copy('--name', '../bad').status, 1);
   assert.equal(f.copy('--name', 'tmp').status, 1);
@@ -347,10 +349,10 @@ test('MONO-1534: qa.mjs clean and qa.mjs copy keep busy or unknown-busy stands a
   assert.equal(fs.existsSync(recFile), false);
 });
 
-test('MONO-1534: foreign folder at recorded stand path (live record, legacy record without proof, or symlink) is untouched while genuine legacy stand is removed', t => {
+test('MONO-1534: foreign folder at recorded stand path (live record, legacy record without proof, or symlink) is untouched while genuine stand with new inode/dev or legacy proof is removed', t => {
   const f = makeFixture(t);
 
-  // 1. Live Mono record: stand is moved aside and a foreign folder takes the exact same path -> clean MUST NOT delete it.
+  // 1. Live Mono record: stand is moved aside and a foreign folder without marker takes the exact same path -> clean MUST NOT delete it.
   const res = f.copy();
   assert.equal(res.status, 0, res.stderr);
   const out = JSON.parse(res.stdout);
@@ -366,16 +368,33 @@ test('MONO-1534: foreign folder at recorded stand path (live record, legacy reco
   assert.equal(JSON.parse(cleanForeign.stdout).removed, 0);
   assert.equal(fs.readFileSync(sentinel, 'utf8'), 'do-not-delete\n');
   assert.equal(fs.existsSync(recFile), true);
-  assert.ok(readCleanup(f.root).some(r => r.launchId === f.launchId && r.action === 'keep' && /identity/i.test(r.reason)));
+  assert.ok(readCleanup(f.root).some(r => r.launchId === f.launchId && r.action === 'keep' && /marker/i.test(r.reason)));
 
-  // 2. Legacy record without dev/ino: foreign folder at recorded path lacks Mono copy proof -> kept and logged.
+  // 1b. Stand copied elsewhere and restored to the original path (new inode/dev, same marker) -> recognized as ours and removed by clean!
+  const copiedId = randomUUID();
+  const copiedRes = f.cli(['copy', '--root', f.root, '--issue', 'REBOOT-1', '--head', f.head, '--base', f.base, '--launch-id', copiedId, '--source', f.repo], { cwd: f.repo });
+  assert.equal(copiedRes.status, 0, copiedRes.stderr);
+  const copiedOut = JSON.parse(copiedRes.stdout);
+  const oldIno = fs.lstatSync(copiedOut.workspace, { bigint: true }).ino;
+  const cloneDir = path.join(f.scratch, 'restored-stand');
+  fs.cpSync(copiedOut.workspace, cloneDir, { recursive: true });
+  fs.rmSync(copiedOut.workspace, { recursive: true, force: true });
+  fs.renameSync(cloneDir, copiedOut.workspace);
+  assert.notEqual(fs.lstatSync(copiedOut.workspace, { bigint: true }).ino, oldIno);
+  const cleanRestored = f.cli(['clean', '--root', f.root, '--issue', 'REBOOT-1', '--head', f.head, '--launch-id', copiedId]);
+  assert.equal(cleanRestored.status, 0, cleanRestored.stderr);
+  assert.equal(JSON.parse(cleanRestored.stdout).removed, 1, 'stand with matching marker must be removed even after inode/dev change');
+  assert.equal(fs.existsSync(copiedOut.workspace), false);
+  assert.equal(fs.existsSync(copiedOut.evidence), true);
+
+  // 2. Legacy record without marker: foreign folder at recorded path lacks Mono copy proof -> kept and logged.
   const legForeignId = randomUUID();
   const legForeignRes = f.cli(['copy', '--root', f.root, '--issue', 'LEG-1', '--head', f.head, '--base', f.base, '--launch-id', legForeignId, '--source', f.repo], { cwd: f.repo });
   assert.equal(legForeignRes.status, 0, legForeignRes.stderr);
   const legForeignOut = JSON.parse(legForeignRes.stdout);
   const legForeignRec = workspaceRecordFile(f.root, 'LEG-1', f.head, legForeignId);
   const legRaw = JSON.parse(fs.readFileSync(legForeignRec, 'utf8'));
-  delete legRaw.dev; delete legRaw.ino; delete legRaw.checkout;
+  delete legRaw.marker; delete legRaw.checkout;
   fs.writeFileSync(legForeignRec, JSON.stringify(legRaw));
   fs.renameSync(legForeignOut.workspace, path.join(f.scratch, 'moved-legacy'));
   fs.mkdirSync(legForeignOut.workspace, { recursive: true, mode: 0o700 });
@@ -387,15 +406,16 @@ test('MONO-1534: foreign folder at recorded stand path (live record, legacy reco
   assert.equal(fs.readFileSync(legSentinel, 'utf8'), 'keep-legacy-foreign\n');
   assert.ok(readCleanup(f.root).some(r => r.launchId === legForeignId && r.action === 'keep'));
 
-  // 3. Legacy record without dev/ino pointing to a genuine Mono stand (valid copy evidence + git HEAD) -> removed cleanly.
+  // 3. Legacy record without marker pointing to a genuine Mono stand (valid copy evidence + git HEAD) -> removed cleanly.
   const legRealId = randomUUID();
   const legRealRes = f.cli(['copy', '--root', f.root, '--issue', 'LEG-2', '--head', f.head, '--base', f.base, '--launch-id', legRealId, '--source', f.repo], { cwd: f.repo });
   assert.equal(legRealRes.status, 0, legRealRes.stderr);
   const legRealOut = JSON.parse(legRealRes.stdout);
   const legRealRec = workspaceRecordFile(f.root, 'LEG-2', f.head, legRealId);
   const legRealRaw = JSON.parse(fs.readFileSync(legRealRec, 'utf8'));
-  delete legRealRaw.dev; delete legRealRaw.ino; delete legRealRaw.checkout;
+  delete legRealRaw.marker; delete legRealRaw.checkout;
   fs.writeFileSync(legRealRec, JSON.stringify(legRealRaw));
+  fs.rmSync(path.join(legRealOut.workspace, '.mono-qa-workspace'), { force: true });
   const cleanLegReal = f.cli(['clean', '--root', f.root, '--issue', 'LEG-2', '--head', f.head, '--launch-id', legRealId]);
   assert.equal(cleanLegReal.status, 0, cleanLegReal.stderr);
   assert.equal(JSON.parse(cleanLegReal.stdout).removed, 1, 'genuine legacy stand must be removed');
@@ -450,15 +470,15 @@ test('MONO-1534: repeat qa.mjs copy with same launch-id from a new checkout upda
   assert.equal(JSON.parse(fs.readFileSync(recFile, 'utf8')).checkout, undefined);
 });
 
-test('MONO-1534: repeat qa.mjs copy with same launch-id never adopts a foreign folder at the recorded path (legacy or dev/ino) and creates a new stand', t => {
+test('MONO-1534: repeat qa.mjs copy with same launch-id never adopts a foreign folder at the recorded path (legacy or marker) and creates a new stand', t => {
   const f = makeFixture(t);
 
-  // 1. Legacy record (no dev/ino): stand replaced by foreign folder -> repeat copy creates a new stand and leaves foreign folder untouched even after clean.
+  // 1. Legacy record (no marker): stand replaced by foreign folder -> repeat copy creates a new stand and leaves foreign folder untouched even after clean.
   const legId = randomUUID();
   const legFirst = JSON.parse(f.cli(['copy', '--root', f.root, '--issue', 'ADOPT-1', '--head', f.head, '--base', f.base, '--launch-id', legId, '--source', f.repo], { cwd: f.repo }).stdout);
   const legRec = workspaceRecordFile(f.root, 'ADOPT-1', f.head, legId);
   const legData = JSON.parse(fs.readFileSync(legRec, 'utf8'));
-  delete legData.dev; delete legData.ino;
+  delete legData.marker;
   fs.writeFileSync(legRec, JSON.stringify(legData));
   fs.renameSync(legFirst.workspace, path.join(f.scratch, 'moved-adopt-legacy'));
   fs.mkdirSync(legFirst.workspace, { recursive: true, mode: 0o700 });
@@ -476,7 +496,7 @@ test('MONO-1534: repeat qa.mjs copy with same launch-id never adopts a foreign f
   assert.equal(fs.existsSync(legSecond.workspace), false);
   assert.equal(fs.readFileSync(legForeign, 'utf8'), 'keep-legacy-foreign\n', 'clean must not delete foreign folder after repeat copy');
 
-  // 2. New record (with dev/ino): stand replaced by foreign folder -> repeat copy also creates a new stand and leaves foreign folder untouched.
+  // 2. New record (with marker): stand replaced by foreign folder without marker -> repeat copy also creates a new stand and leaves foreign folder untouched.
   const id2 = randomUUID();
   const first2 = JSON.parse(f.cli(['copy', '--root', f.root, '--issue', 'ADOPT-2', '--head', f.head, '--base', f.base, '--launch-id', id2, '--source', f.repo], { cwd: f.repo }).stdout);
   fs.renameSync(first2.workspace, path.join(f.scratch, 'moved-adopt-new'));
@@ -487,7 +507,7 @@ test('MONO-1534: repeat qa.mjs copy with same launch-id never adopts a foreign f
   const repeat2 = f.cli(['copy', '--root', f.root, '--issue', 'ADOPT-2', '--head', f.head, '--base', f.base, '--launch-id', id2, '--name', 'base', '--version', f.base, '--source', f.repo], { cwd: f.repo });
   assert.equal(repeat2.status, 0, repeat2.stderr);
   const second2 = JSON.parse(repeat2.stdout);
-  assert.notEqual(second2.workspace, first2.workspace, 'repeat copy must create a new workspace on dev/ino mismatch');
+  assert.notEqual(second2.workspace, first2.workspace, 'repeat copy must create a new workspace on marker mismatch');
   assert.deepEqual(fs.readdirSync(first2.workspace), ['foreign2.txt']);
   assert.equal(f.cli(['clean', '--root', f.root, '--issue', 'ADOPT-2', '--head', f.head, '--launch-id', id2]).status, 0);
   assert.equal(fs.existsSync(second2.workspace), false);
