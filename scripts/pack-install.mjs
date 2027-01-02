@@ -10,7 +10,7 @@ import { readProductCatalogs, recordProductCatalog } from './decision-storage.mj
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, requireWorkingGit, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation, withWorkingGitPath } from './runtime.mjs';
-import { isBenchRoot, inspectBenchRoot, isProcessStillLive, readSystemArgv } from './verify-pack-state.mjs';
+import { isBenchRoot, inspectBenchRoot, isProcessStillLive, readSystemArgv, verifyQuiescence } from './verify-pack-state.mjs';
 import { hostGroupState, hostRunsInProgress } from './host-verification.mjs';
 import { configFile, readConfigFile, readGateConfig, settingsFile, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
@@ -839,6 +839,13 @@ function installCodexViaReleaseStore(codexPlaces, { options, expected, releaseSt
     });
   }
   return updated;
+}
+
+export function verifyInstallQuiescence(root, roots, options = {}) {
+  for (const dir of roots) {
+    if (dir !== root && isBenchRoot(dir) && !inspectBenchRoot(dir, options).active) continue;
+    verifyQuiescence(readJson(path.join(dir, 'control.json')), {});
+  }
 }
 
 // The first release record and control snapshot never change. Later completed
@@ -2321,6 +2328,8 @@ async function installMultiPlace(input, overrides = {}) {
           atomicJson(unfinishedFile, unfinished);
         }
       }
+      const quiescence = () => verifyInstallQuiescence(root, roots, benchOptions);
+      if (options.breaking) quiescence();
       recordProductCatalog(products, { home: options.home, env: options.env });
       linkShortName(options.home);
       for (const dir of roots) {
@@ -3647,7 +3656,7 @@ export async function installAntigravity(input, overrides = {}) {
           });
         }
         recordProductCatalog(products, { home: options.home, env: options.env });
-      linkShortName(options.home);
+        linkShortName(options.home);
         persistState({
           status: 'completed',
           place: placeDir,
@@ -4273,7 +4282,7 @@ async function runPackInstallCli() {
   let resolvedRoot = null;
   let shouldCleanOneShot = false;
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--antigravity] [--antigravity-only]');
     else {
       options = parsePackCliArgs(args);
       resolvedRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());

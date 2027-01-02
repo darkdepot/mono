@@ -6442,3 +6442,51 @@ test('MONO-1520-R4: refusing --remove-place on a place already changed by an int
   assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.3.0');
   assert.equal(readOperation(f.root), null);
 });
+
+test('MONO-1528: breaking update with a damaged tree rolls every profile back to the previous version', async t => {
+  const f = fixture(t);
+  f.fault({ tree: true });
+  const result = await f.run({ breaking: true });
+  assert.equal(result.outcome, 'rolled-back', JSON.stringify(result));
+  assert.ok(result.places.every(place => place.actual === '1.0.0' && place.verified), JSON.stringify(result.places));
+});
+
+test('MONO-1528: breaking update resumes an interrupted rollback started by an earlier version', async t => {
+  const f = fixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  fs.rmSync(path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0'), { recursive: true, force: true });
+  addClaudeProfile(f, f.profiles[0], 'v1.0.0');
+  const progressFile = path.join(f.root, 'landing/install/v1.1.0.progress.json');
+  const progress = read(progressFile);
+  delete progress.outcome;
+  progress.phase = 'rollback';
+  progress.reason = 'interrupted rollback from 0.114.0';
+  atomicJson(progressFile, progress);
+  const result = await f.run({ breaking: true });
+  assert.equal(result.outcome, 'rolled-back', JSON.stringify(result));
+  assert.ok(result.places.every(place => place.actual === '1.0.0' && place.verified), JSON.stringify(result.places));
+  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
+});
+
+test('MONO-1528: breaking update refuses active control.state while skipping inactive mono-bench roots and ignoring workers.json', async t => {
+  const f = fixture(t);
+  const products = path.dirname(f.root);
+  const other = path.join(products, 'other-product');
+  const bench = path.join(products, 'mono-bench-abandoned');
+  atomicJson(path.join(other, 'control.json'), { state: 'active' });
+  atomicJson(path.join(other, 'workers.json'), {});
+  atomicJson(path.join(bench, 'control.json'), { state: 'active' });
+  atomicJson(path.join(bench, 'workers.json'), {});
+
+  const blocked = await f.run({ breaking: true });
+  assert.equal(blocked.outcome, 'stopped', JSON.stringify(blocked));
+  assert.match(blocked.reason, /not quiescent: control\.state=active/);
+  assert.equal(f.calls().length, 0);
+
+  // Idle control + inactive mono-bench-* + stale workers.json entry must allow breaking install.
+  atomicJson(path.join(other, 'control.json'), { state: 'idle' });
+  atomicJson(path.join(other, 'workers.json'), { 'OLD-1': { pid: process.pid } });
+  const ok = await f.run({ breaking: true });
+  assert.equal(ok.outcome, 'installed', JSON.stringify(ok));
+  assert.ok(ok.places.every(place => place.actual === '1.1.0' && place.verified));
+});
