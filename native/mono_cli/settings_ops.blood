@@ -1,0 +1,137 @@
+namespace mono_cli
+
+priv const CHOOSE_USAGE: str = "Usage: mono settings choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]"
+priv const CHECK_USAGE: str = "Usage: mono settings check --repo DIR [--json] [--host claude-code|codex|antigravity] [--roles ROLE,...] [--available LIST|path]"
+priv const GREPTILE_USAGE: str = "Usage: mono settings greptile --repo DIR --mode MODE [--audience AUDIENCE --security-review ANSWER]"
+
+priv fn parse_set_value(raw: str) -> std.json.Value {
+    match (try std.json.Value.parse(raw)) {
+        .Ok(v) => mono_settings.normalize_json(v),
+        .Err(_) => mono_settings.jstr(raw),
+    }
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") { if !part.is_empty() { out.push(part.clone()) } }
+    out
+}
+
+priv fn next_flag_val(args: Vec<str>, idx: u64, flag: str) -> str fails { mono_kit.CmdError } {
+    if idx >= args.len() || args[idx].is_empty() || args[idx].starts_with("--") {
+        fail mono_kit.err("$flag needs a value")
+    }
+    args[idx].clone()
+}
+
+pub fn cmd_settings_choose(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let repo_opt: Option<str> = .None
+    let pack_root_opt: Option<str> = .None
+    let if_unset = false
+    let sets: Vec<(str, std.json.Value)> = []
+    let set_pos = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let key = args[i]
+        if key == "--help" || key == "-h" { mono_kit.write_out_line(CHOOSE_USAGE)?; return }
+        if key == "--if-unset" { if_unset = true; i = i + 1u64; continue }
+        if !key.starts_with("--") || i + 1u64 >= args.len() { fail mono_kit.err("invalid argument $key") }
+        let val = args[i + 1u64]
+        match key {
+            "--repo" => { repo_opt = .Some(val.clone()) },
+            "--pack-root" => { pack_root_opt = if val.is_empty() { .None } else { .Some(val.clone()) } },
+            "--set" => {
+                let at = val.find("=") catch { NotFound {} => fail mono_kit.err("--set requires FIELD=VALUE") }
+                if at < 1u64 { fail mono_kit.err("--set requires FIELD=VALUE") }
+                let field = val[0u64..at].clone()
+                let parsed = parse_set_value(val[(at + 1u64)..val.len()].clone())
+                if set_pos.lookup(field) is .Some(pos) { sets[pos] = (field, move parsed) }
+                else { set_pos.insert(field.clone(), sets.len()); sets.push((field, move parsed)) }
+            },
+            _ => (),
+        }
+        i = i + 2u64
+    }
+    let .Some(repo) = repo_opt else { fail mono_kit.err("choose requires --repo DIR --set FIELD=VALUE") }
+    if repo.is_empty() { fail mono_kit.err("choose requires --repo DIR --set FIELD=VALUE") }
+    let pack_root = mono_settings.resolve_pack_root(pack_root_opt)?
+    let res = mono_settings.settings_choose(repo, sets, if_unset, pack_root)?
+    for w in res.warnings { std.sys.Stdio.eprintln("Проверка настроек: $w") }
+    mono_kit.write_out_line(res.file)?
+}
+
+pub fn cmd_settings_check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    let repo_opt: Option<str> = .None
+    let host_opt: Option<str> = .None
+    let roles_opt: Option<Vec<str>> = .None
+    let available_opt: Option<str> = .None
+    let pack_root_opt: Option<str> = .None
+    let as_json = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" { mono_kit.write_out_line(CHECK_USAGE)?; return }
+        if arg == "--json" { as_json = true; i = i + 1u64; continue }
+        match arg {
+            "--repo" => { i = i + 1u64; repo_opt = .Some(next_flag_val(args, i, arg)?) },
+            "--root" => { i = i + 1u64; let _ = next_flag_val(args, i, arg)? },
+            "--host" => { i = i + 1u64; host_opt = .Some(next_flag_val(args, i, arg)?) },
+            "--roles" => { i = i + 1u64; roles_opt = .Some(split_csv(next_flag_val(args, i, arg)?)) },
+            "--available" => { i = i + 1u64; available_opt = .Some(next_flag_val(args, i, arg)?) },
+            "--pack-root" => { i = i + 1u64; pack_root_opt = .Some(next_flag_val(args, i, arg)?) },
+            _ => fail mono_kit.err("unknown argument $arg"),
+        }
+        i = i + 1u64
+    }
+    if host_opt is .Some(h) {
+        if !mono_settings.str_in(h, mono_settings.CHAT_HOSTS) { fail mono_kit.err("--host must be claude-code, codex or antigravity") }
+    }
+    let .Some(repo) = repo_opt else {
+        mono_kit.write_out_line(CHECK_USAGE)?
+        fail mono_kit.err_code(2u8, "")
+    }
+    let run = try {
+        let pack_root = mono_settings.resolve_pack_root(pack_root_opt)?
+        mono_settings.settings_check(repo, pack_root, host_opt, roles_opt, available_opt)?
+    }
+    match move run {
+        .Ok(report) => if as_json {
+            mono_kit.write_out(mono_kit.format_json_pretty(report.to_json()))?
+        } else {
+            if report.one_agent_notice is .Some(n) { mono_kit.write_out_line(n)? }
+            for e in report.errors { mono_kit.write_out_line("Проверка настроек: $e")? }
+            for w in report.warnings { mono_kit.write_out_line("Проверка настроек: $w")? }
+            if !report.text.is_empty() { mono_kit.write_out_line(report.text)? }
+        },
+        .Err(e) => mono_kit.write_out_line("Проверка настроек не удалась: ${mono_kit.redact_error(e.message)}")?,
+    }
+}
+
+pub fn cmd_settings_greptile(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let repo_opt: Option<str> = .None
+    let mode_opt: Option<str> = .None
+    let audience_opt: Option<str> = .None
+    let security_opt: Option<str> = .None
+    let pack_root_opt: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" { mono_kit.write_out_line(GREPTILE_USAGE)?; return }
+        match arg {
+            "--repo" => { i = i + 1u64; repo_opt = .Some(next_flag_val(args, i, arg)?) },
+            "--mode" | "--greptile" => { i = i + 1u64; mode_opt = .Some(next_flag_val(args, i, arg)?) },
+            "--audience" => { i = i + 1u64; audience_opt = .Some(next_flag_val(args, i, arg)?) },
+            "--security-review" => { i = i + 1u64; security_opt = .Some(next_flag_val(args, i, arg)?) },
+            "--pack-root" => { i = i + 1u64; pack_root_opt = .Some(next_flag_val(args, i, arg)?) },
+            _ => fail mono_kit.err("unknown argument $arg"),
+        }
+        i = i + 1u64
+    }
+    let (.Some(repo), .Some(mode)) = (repo_opt, mode_opt) else {
+        mono_kit.write_out_line(GREPTILE_USAGE)?
+        fail mono_kit.err_code(2u8, "")
+    }
+    let pack_root = mono_settings.resolve_pack_root(pack_root_opt)?
+    let res = mono_settings.settings_greptile(repo, mode, audience_opt, security_opt, pack_root)?
+    mono_kit.write_out_line(res.to_json().encode())?
+}

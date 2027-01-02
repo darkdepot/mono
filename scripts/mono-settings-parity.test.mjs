@@ -61,15 +61,11 @@ test('shared settings-read-parity.json fixture matches JS readSettings byte-for-
   }
 });
 
-test('settings.mjs removes role CLI branch while keeping library exports and choose CLI', (t) => {
-  const help = spawnSync(process.execPath, [SETTINGS_SCRIPT, '--help'], { encoding: 'utf8' });
-  assert.equal(help.status, 0);
-  assert.doesNotMatch(help.stdout, /settings\.mjs role/);
-  assert.match(help.stdout, /settings\.mjs choose/);
-  assert.ok(help.stdout.includes(`${path.join(REPO_ROOT, 'bin/mono')} settings role`), help.stdout);
-
-  const removed = spawnSync(process.execPath, [SETTINGS_SCRIPT, 'role', '--role', 'worker-default'], { encoding: 'utf8' });
-  assert.equal(removed.status, 2);
+test('settings.mjs is library-only (no role or choose CLI) while mono settings choose writes choices', (t) => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const removedChoose = spawnSync(process.execPath, [SETTINGS_SCRIPT, 'choose', '--repo', REPO_ROOT], { encoding: 'utf8' });
+  assert.equal(removedChoose.status, 0);
+  assert.equal(removedChoose.stdout, '');
 
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-choose-alive-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
@@ -77,7 +73,7 @@ test('settings.mjs removes role CLI branch while keeping library exports and cho
   fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify({
     schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
   }));
-  const chosen = spawnSync(process.execPath, [SETTINGS_SCRIPT, 'choose', '--repo', repo, '--set', 'design.tool=figma'], { encoding: 'utf8' });
+  const chosen = runMono(['settings', 'choose', '--repo', repo, '--set', 'design.tool=figma']);
   assert.equal(chosen.status, 0, chosen.stderr);
   assert.equal(JSON.parse(fs.readFileSync(path.join(repo, CONFIG_FILE), 'utf8')).design.tool, 'figma');
 });

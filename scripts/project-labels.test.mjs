@@ -10,6 +10,9 @@ import { CHOICES_FILE, CONFIG_FILE, readSettings } from './settings.mjs';
 import { renderText, settingsView } from './settings-show.mjs';
 import { validateConfig } from './project-config.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
+import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
+
+const nativeEnv = resolveNativeBin({ label: 'project-labels', direct: true });
 
 const label = (name, description = 'Что сюда относится') => ({ name, description });
 const scheme = { group: { name: 'Area', description: 'Подходит первое совпадение' }, labels: [label('Infra'), label('Core')] };
@@ -61,13 +64,17 @@ test('the reader overlays the choices file; without the section nothing appears;
 });
 
 test('choose writes the scheme and refuses a broken one; settings-show gives it to agents; a file broken by hand blocks no other choice', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-labels-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   const file = path.join(repo, CONFIG_FILE);
   fs.mkdirSync(path.dirname(file));
   fs.writeFileSync(file, JSON.stringify(base));
   const run = (script, ...args) => spawnSync(process.execPath, [`scripts/${script}`, ...args], { encoding: 'utf8' });
-  const choose = (field, value) => run('settings.mjs', 'choose', '--repo', repo, '--set', `${field}=${JSON.stringify(value)}`);
+  const choose = (field, value) => spawnSync(nativeEnv.bin, ['settings', 'choose', '--repo', repo, '--set', `${field}=${JSON.stringify(value)}`], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_PACK_ROOT: REPO_ROOT },
+  });
   const show = () => run('settings-show.mjs', '--repo', repo, '--json');
 
   const before = fs.readFileSync(file);

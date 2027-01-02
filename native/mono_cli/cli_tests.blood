@@ -88,11 +88,14 @@ test "cli consumes regex and mono_posix without ffi or std.Unsafe" {
     }
 }
 
-test "cli settings subcommand dispatcher and role errors" {
+test "cli settings subcommand dispatcher and subcommand errors" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         assert dispatch(["settings", "--help"]) == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("Usage: mono settings <subcommand>")
+        assert out.contains("check")
+        assert out.contains("choose")
+        assert out.contains("greptile")
         assert out.contains("role")
 
         std.sys.Stdio.Capture.clear_stderr()
@@ -110,5 +113,21 @@ test "cli settings subcommand dispatcher and role errors" {
         std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["settings", "role", "--role", "worker-default", "--host", "invalid"]) == 1u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("role requires --role ROLE")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "choose"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("choose requires --repo DIR")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["settings", "check"]) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono settings check")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "check", "--repo", "/x", "--host", "invalid"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--host must be claude-code, codex or antigravity")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["settings", "greptile"]) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono settings greptile")
     }
 }

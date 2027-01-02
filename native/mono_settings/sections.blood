@@ -107,7 +107,7 @@ pub fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError 
     }
 }
 
-priv fn ci_verification_refusal(deploy: Option<std.json.Value>) -> Option<str> fails { mono_kit.CmdError } {
+pub fn ci_verification_refusal(deploy: Option<std.json.Value>) -> Option<str> fails { mono_kit.CmdError } {
     let .Some(dep) = deploy else { return .Some("orchestration.delivery.ciVerification требует deploy.targets с хотя бы одной выпускающей целью через шаг Mono (pack, local или command)") }
     if dep.is_null() { return .Some("orchestration.delivery.ciVerification требует deploy.targets с хотя бы одной выпускающей целью через шаг Mono (pack, local или command)") }
     validate_deploy_config(dep)?
