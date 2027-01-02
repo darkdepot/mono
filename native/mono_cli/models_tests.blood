@@ -244,3 +244,131 @@ test "cli models help, flags, NFC, lossy UTF-8, empty env fallback, and mode pre
         }
     }
 }
+
+test "cli models lossless refusal, CAS retry against concurrent edits, and shared host defaults" {
+    provide { std.sys.Host, mono_posix.MockPosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-models-r1b-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let pack_root = mono_kit.find_repo_root(.None, ".") ?? "."
+        let home_dir = std.path.join_in(.Posix, root, "home")
+        std.sys.Fs.make_dir_all(home_dir)?
+        let defaults = mono_settings.pack_defaults(pack_root)?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home_dir)
+            std.sys.Env.Test.set("MONO_PACK_ROOT", pack_root)
+            std.sys.Env.Test.set("MONO_HOST", "cli")
+
+            // Item 1: lone surrogates (key & value), 1e500, and unsafe integer 9007199254740993 are refused before write.
+            let p = std.path.join_in(.Posix, root, "lossless.json")
+            assert p.starts_with("$root/")
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", p)
+            for bad_raw in [
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":\"\\ud800\"}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":\"\\udc00\"}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":{\"\\ud800\":1}}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":1e500}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":9007199254740993}\n",
+                "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"extra\":-9007199254740993}\n",
+            ] {
+                std.sys.write_text(p, bad_raw)?
+                std.sys.Stdio.Capture.clear_stderr()
+                assert dispatch(["models", "set", "--role", "qa", "--effort", "high", "--host", "claude-code"]) == 1u8
+                let err = std.sys.Stdio.Capture.stderr_text()?
+                assert err.contains("нельзя переписать файл без потерь")
+                assert err.contains("Ничего не записано")
+                assert mono_kit.read_text(p)? == bad_raw
+            }
+
+            // Valid surrogate pair, escaped literal, and safe integer 9007199254740991 are preserved.
+            let ok_raw = "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"emoji\":\"\\ud83d\\ude00\",\"lit\":\"\\\\ud800\",\"safe\":9007199254740991}\n"
+            std.sys.write_text(p, ok_raw)?
+            assert dispatch(["models", "set", "--role", "qa", "--effort", "high", "--host", "claude-code"]) == 0u8
+            let saved_ok = mono_settings.read_json_file(p)?
+            assert mono_settings.path_str(saved_ok, "profiles.a.roles.qa.effort") == .Some("high")
+            assert mono_settings.path_str(saved_ok, "lit") == .Some("\\ud800")
+
+            // Item 3a: concurrent external edit between prepare and rename is NOT clobbered (retry merges both edits).
+            let cas_file = std.path.join_in(.Posix, root, "cas.json")
+            assert cas_file.starts_with("$root/")
+            std.sys.write_text(cas_file, "{\"active\":\"a\",\"previous\":null,\"profiles\":{\"a\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}}}\n")?
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", cas_file)
+            let injected = false
+            mono_settings.change_profiles_with_hook(
+                "set",
+                mono_settings.ProfileCommandOptions { role: .Some("qa"), effort: .Some("high") },
+                defaults,
+                || {
+                    if !injected {
+                        injected = true
+                        let cur = mono_settings.read_json_file(cas_file)?
+                        let upd = mono_kit.json_set_field(cur, "concurrentEdit", mono_settings.jbool(true))?
+                        mono_settings.write_atomic_json_preserve_mode(cas_file, upd)?
+                    }
+                },
+            )?
+            assert injected
+            let after_cas = mono_settings.read_json_file(cas_file)?
+            assert mono_settings.path_bool(after_cas, "concurrentEdit") == .Some(true)
+            assert mono_settings.path_str(after_cas, "profiles.a.roles.qa.effort") == .Some("high")
+
+            // Item 3b: missing file created externally before rename is merged rather than overwritten.
+            let cas_new = std.path.join_in(.Posix, root, "cas-new.json")
+            assert cas_new.starts_with("$root/")
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", cas_new)
+            let created_ext = false
+            mono_settings.change_profiles_with_hook(
+                "set",
+                mono_settings.ProfileCommandOptions { role: .Some("qa"), effort: .Some("low") },
+                defaults,
+                || {
+                    if !created_ext {
+                        created_ext = true
+                        std.sys.write_text(cas_new, "{\"active\":null,\"previous\":null,\"profiles\":{\"ext\":{\"roles\":{\"scout\":{\"effort\":\"high\"}}}}}\n") catch {
+                            e => fail mono_kit.io_err(e),
+                        }
+                    }
+                },
+            )?
+            assert created_ext
+            let after_new = mono_settings.read_json_file(cas_new)?
+            assert mono_settings.path_str(after_new, "profiles.ext.roles.scout.effort") == .Some("high")
+            assert mono_settings.path_str(after_new, "profiles.личный.roles.qa.effort") == .Some("low")
+
+            // Item 3c: persistent concurrent edits refuse cleanly without clobbering the latest external write.
+            let cas_race = std.path.join_in(.Posix, root, "cas-race.json")
+            assert cas_race.starts_with("$root/")
+            std.sys.write_text(cas_race, "{\"active\":null,\"previous\":null,\"profiles\":{}}\n")?
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", cas_race)
+            let seq: u64 = 0u64
+            match (try mono_settings.change_profiles_with_hook(
+                "set",
+                mono_settings.ProfileCommandOptions { role: .Some("qa"), effort: .Some("low") },
+                defaults,
+                || {
+                    seq = seq + 1u64
+                    std.sys.write_text(cas_race, "{\"active\":null,\"previous\":null,\"profiles\":{},\"winner\":$seq}\n") catch {
+                        e => fail mono_kit.io_err(e),
+                    }
+                },
+            )) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.code == 1u8
+                    assert e.message.contains("изменился во время записи")
+                    assert e.message.contains("Ничего не записано")
+                },
+            }
+            assert mono_kit.read_text(cas_race)?.contains("\"winner\":$seq")
+
+            // Item 4: unified host detection uses caller default ("claude-code" for settings check, "codex" for models).
+            assert mono_settings.pick_chat_host([], false, "claude-code") == "claude-code"
+            assert mono_settings.pick_chat_host([], false, "codex") == "codex"
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        assert mono_settings.detect_chat_host("claude-code") == "claude-code"
+        assert mono_settings.detect_host_and_workbench(.None, "codex") == ("codex", false)
+    }
+}

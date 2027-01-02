@@ -30,26 +30,6 @@ pub fn io_code(kind: std.sys.IoKind) -> str {
     }
 }
 
-pub fn dedup_json(val: std.json.Value) -> std.json.Value {
-    match val {
-        std.json.Value.Object { .. } => {
-            let b = std.json.object()
-            for (k, v) in js_obj_entries(val) { b.push(k, dedup_json(v)) }
-            b.finish()
-        },
-        std.json.Value.List { items } => {
-            let out: Vec<std.json.Value> = []
-            for i in 0u64..items.len() { out.push(dedup_json(items[i].clone())) }
-            json_list(move out)
-        },
-        std.json.Value.Number { .. } => match (try mono_kit.canonical_json(val)) {
-            .Ok(s) => (try std.json.Value.parse(s)).ok() ?? std.json.Value.Null,
-            .Err(_) => std.json.Value.Null,
-        },
-        _ => val.clone(),
-    }
-}
-
 pub fn parse_json_file(text: str, file: str) -> std.json.Value fails { mono_kit.CmdError } {
     std.json.Value.parse(text) catch {
         b => {

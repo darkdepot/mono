@@ -10,9 +10,8 @@ import { agentRoute, launchView } from './agent-launch.mjs';
 import { activeProfile, profilesFile, withProfile } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
-import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
+import { MONO_LAUNCHER, REPO_ROOT, monoLauncherEnv, resolveNativeBin } from './mono-parity.mjs';
 import { selectWorkbenchRole } from './workbench-roles.mjs';
-import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 
 const nativeEnv = resolveNativeBin({ label: 'model-profiles', direct: true });
 
@@ -661,4 +660,40 @@ test('MONO-1559 r1: damaged profile types, host/workbench detection without MONO
   const shortFlag = runModels(['show', '-xy'], outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: absentProf });
   assert.equal(shortFlag.status, 1);
   assert.equal(shortFlag.stderr.trim(), "Unknown option '-x'");
+
+  // Item 1: foreign fields with lone surrogates, 1e500, or unsafe int 9007199254740993 are refused before write.
+  const lossProf = path.join(dir, 'lossless.json');
+  const lossCases = [
+    '{"active":"a","previous":null,"profiles":{"a":{"roles":{"qa":{"effort":"low"}}}},"extra":"\\uD800"}\n',
+    '{"active":"a","previous":null,"profiles":{"a":{"roles":{"qa":{"effort":"low"}}}},"extra":{"\\uD800":"k"}}\n',
+    '{"active":"a","previous":null,"profiles":{"a":{"roles":{"qa":{"effort":"low"}}}},"extra":1e500}\n',
+    '{"active":"a","previous":null,"profiles":{"a":{"roles":{"qa":{"effort":"low"}}}},"extra":9007199254740993}\n',
+  ];
+  for (const raw of lossCases) {
+    fs.writeFileSync(lossProf, raw);
+    for (const cmd of [['set', '--role', 'qa', '--effort', 'high', '--host', 'claude-code'], ['off', '--host', 'claude-code']]) {
+      const res = runModels(cmd, outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: lossProf });
+      assert.equal(res.status, 1, `${cmd.join(' ')} on ${raw}`);
+      assert.match(res.stderr, /нельзя переписать файл без потерь/);
+      assert.match(res.stderr, /Ничего не записано/);
+      assert.equal(fs.readFileSync(lossProf, 'utf8'), raw);
+    }
+  }
+
+  // Item 5: permissions 0660 and 0664 are preserved under both umask 022 and umask 077.
+  for (const mode of [0o660, 0o664]) {
+    for (const umask of ['022', '077']) {
+      const modeProf = path.join(dir, `mode-${mode.toString(8)}-${umask}.json`);
+      fs.writeFileSync(modeProf, JSON.stringify({ active: null, previous: null, profiles: {} }) + '\n');
+      fs.chmodSync(modeProf, mode);
+      assert.equal(fs.statSync(modeProf).mode & 0o777, mode);
+      const res = spawnSync('/bin/sh', ['-c', `umask ${umask} && "$1" models set --role qa --effort low --host claude-code`, '_', MONO_LAUNCHER], {
+        cwd: outsideCwd,
+        env: { ...cleanEnv, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: modeProf },
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(fs.statSync(modeProf).mode & 0o777, mode, `mode ${mode.toString(8)} under umask ${umask}`);
+    }
+  }
 });

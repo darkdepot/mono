@@ -57,16 +57,23 @@ pub fn nfc(text: str) -> str {
     b.finish()
 }
 
-priv fn read_profiles_doc(file: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    let raw_text = std.sys.Fs.read_text(file) catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
-            let b = std.json.object()
-            b.push("active", std.json.Value.Null); b.push("previous", std.json.Value.Null); b.push("profiles", empty_obj())
-            return b.finish()
-        },
+priv fn empty_profiles_doc() -> std.json.Value {
+    let b = std.json.object()
+    b.push("active", std.json.Value.Null); b.push("previous", std.json.Value.Null); b.push("profiles", empty_obj())
+    b.finish()
+}
+
+priv fn read_profiles_bytes(file: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let bytes = std.sys.Fs.read(file) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
         std.sys.IoError { kind, .. } => fail mono_kit.err("файл не читается (${io_code(kind)})"),
-        std.Malformed { .. } => fail mono_kit.err("файл повреждён, это не JSON"),
     }
+    .Some(move bytes)
+}
+
+priv fn read_profiles_doc(file: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let .Some(bytes) = read_profiles_bytes(file)? else { return empty_profiles_doc() }
+    let raw_text = std.text.from_utf8(bytes) catch { _ => fail mono_kit.err("файл повреждён, это не JSON") }
     let data = std.json.Value.parse(raw_text) catch {
         std.json.Bad { .. } => fail mono_kit.err("файл повреждён, это не JSON"),
     }
@@ -139,12 +146,29 @@ priv fn edit_roles(data_in: std.json.Value, cmd: str, opts: ProfileCommandOption
     data
 }
 
-priv fn change_profiles(cmd: str, opts: ProfileCommandOptions, defaults: std.json.Value) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+pub fn change_profiles_with_hook(
+    cmd: str,
+    opts: ProfileCommandOptions,
+    defaults: std.json.Value,
+    before_commit: || fails E,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError, E } {
     let check_roles = cmd == "set" || cmd == "on"
     let file = profiles_file()?
-    mono_kit.with_lock("$file.lock", mono_kit.LockOptions { reclaim_dead: true }, |_| {
-        let updated = try {
-            let data = read_profiles_doc(file)?
+    let guard = mono_kit.acquire_lock("$file.lock", mono_kit.LockOptions { reclaim_dead: true })?
+    defer guard.release()
+    for _ in 0u64..5u64 {
+        let (orig_bytes, updated) = try {
+            let orig = read_profiles_bytes(file)?
+            let data = match orig {
+                .Some(raw) => {
+                    let parsed = parse_rewritable_json_bytes(raw, file, .Some("файл повреждён, это не JSON"))?
+                    if !parsed.is_object() || !match obj_get(parsed, "profiles") { .Some(p) => p.is_object(), .None => false } {
+                        fail mono_kit.err("незнакомый формат файла")
+                    }
+                    parsed
+                },
+                .None => empty_profiles_doc(),
+            }
             for key in ["active", "previous"] {
                 if obj_get(data, key) is .Some(v) {
                     if !v.is_null() && !v.is_str() { fail mono_kit.err("неверное значение $key") }
@@ -166,7 +190,7 @@ priv fn change_profiles(cmd: str, opts: ProfileCommandOptions, defaults: std.jso
                 let valid = match opt_str_field(data, key) { .Some(s) => obj_has(profiles, s), .None => false }
                 if !valid { data = mono_kit.json_set_field(move data, key, std.json.Value.Null)? }
             }
-            match cmd {
+            let next = match cmd {
                 "set" | "unset" => edit_roles(data, cmd, opts, defaults)?,
                 "on" => {
                     let name = match opts.profile { .Some(p) => nfc(p), .None => "" }
@@ -181,10 +205,18 @@ priv fn change_profiles(cmd: str, opts: ProfileCommandOptions, defaults: std.jso
                 },
                 _ => data,
             }
+            (orig, normalize_json(next, .Some(file.clone()))?)
         } catch { e => fail mono_kit.err("${e.message}. Ничего не записано ($file)") }
-        let mode: u32 = match mono_kit.stat_follow(file) { .Some(st) => if st.mode != 0u16 { (st.mode & 511u16).to_u32() } else { 438u32 }, .None => 438u32 }
-        mono_kit.write_atomic_text(file, mono_kit.format_json_pretty(dedup_json(updated)), mode, true)?
-    })?
+        let out_bytes = std.bytes.of_str(mono_kit.format_json_pretty(updated))
+        if mono_kit.write_atomic_bytes_if_unchanged_with_hook(file, out_bytes, orig_bytes, 438u32, before_commit)? == mono_kit.AtomicReplaceOutcome.Replaced {
+            return
+        }
+    }
+    fail mono_kit.err("файл профилей изменился во время записи. Ничего не записано ($file)")
+}
+
+priv fn change_profiles(cmd: str, opts: ProfileCommandOptions, defaults: std.json.Value) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    change_profiles_with_hook(cmd, opts, defaults, || {})?
 }
 
 priv fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
@@ -203,8 +235,7 @@ priv fn comm_client(comm: str) -> Option<str> {
 
 priv fn is_worker_comm(comm: str) -> bool {
     let base = (try std.path.file_name_in(.Posix, comm)).ok() ?? comm
-    base == "linear-local-coding-worker" || base == "Linear Coding Worker"
-        || (comm.contains("/Linear Coding Worker.app") && comm.contains("/Contents/MacOS/"))
+    base == "linear-local-coding-worker" || base == "Linear Coding Worker" || comm.contains("/Linear Coding Worker.app")
 }
 
 priv fn read_ancestors() -> (Vec<str>, bool) needs { std.sys.Process } {
@@ -329,27 +360,46 @@ priv fn is_prepared_profile_dir(config_dir: str, home: str, ready: Option<std.js
     false
 }
 
-priv fn own_chat(wdir: str, cwd: str, comms: Vec<str>, complete: bool) -> Option<(str, bool)> needs { std.sys.Env } {
+priv fn own_chat_client(comms: [str], complete: bool) -> (Option<str>, Option<u64>) needs { std.sys.Env } {
     let codex = has_env("CODEX_THREAD_ID")
     let agy = has_env("ANTIGRAVITY_AGENT") || has_env("ANTIGRAVITY_CONVERSATION_ID")
-    if !codex && !agy { return .None }
-    let w_idx: Option<u64> = comms.find_index(|c| is_worker_comm(c))
+    if !codex && !agy { return (.None, .None) }
+    let w_idx: Option<u64> = for i in 0u64..comms.len() { if is_worker_comm(comms[i]) { break .Some(i) } } else { .None }
     let owner: Option<str> = .None
     for i in 0u64..(w_idx ?? comms.len()) { if comm_client(comms[i]) is .Some(c) { owner = .Some(c) } }
     let hidden = w_idx.is_none() && !complete && (has_env("CLAUDECODE") || has_env("ANTIGRAVITY_AGENT"))
-    let client = if owner == .Some("claude") { "claude" }
-        else if agy && owner == .Some("antigravity") { "antigravity" }
-        else if codex && !hidden { "codex" }
-        else if agy && !has_env("CLAUDE_SESSION_ID") { "antigravity" }
-        else { return .None }
+    let client: Option<str> = if owner == .Some("claude") { .Some("claude") }
+        else if agy && owner == .Some("antigravity") { .Some("antigravity") }
+        else if codex && !hidden { .Some("codex") }
+        else if agy && !has_env("CLAUDE_SESSION_ID") { .Some("antigravity") }
+        else { .None }
+    (client, w_idx)
+}
+
+pub fn pick_chat_host(rows: [str], truncated: bool, default_host: str = "claude-code") -> str needs { std.sys.Env } {
+    if env_nonempty("MONO_WORKBENCH_CLIENT") is .Some(e) {
+        if e == "claude" { return "claude-code" } else if e == "antigravity" { return "antigravity" }
+    }
+    let (client, _) = own_chat_client(rows, !truncated)
+    match client {
+        .Some("codex") => "codex",
+        .Some("antigravity") => "antigravity",
+        .Some("claude") => "claude-code",
+        _ => if has_env("CLAUDECODE") { "claude-code" } else { default_host.clone() },
+    }
+}
+
+priv fn own_chat(wdir: str, cwd: str, comms: Vec<str>, complete: bool) -> Option<(str, bool)> needs { std.sys.Env } {
+    let (client_opt, w_idx) = own_chat_client(comms.view_of(), complete)
+    let .Some(client) = client_opt else { return .None }
     let is_wb = w_idx.is_some() || ((!complete || client == "antigravity") && path_inside(wdir, cwd))
     .Some((client, is_wb))
 }
 
-pub fn detect_host_and_workbench(explicit_host: Option<str>, default_host: str = "codex") -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn detect_env(explicit_host: Option<str>, default_host: str, need_workbench: bool) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mh = env_nonempty("MONO_HOST")
     let host_known = match mh { .Some(v) => str_in(v, ["workbench", "desktop", "cli", "legacy"]), .None => false }
-    if explicit_host is .Some(h) { if host_known { return (h.clone(), mh == .Some("workbench")) } }
+    if explicit_host is .Some(h) { if !need_workbench || host_known { return (h.clone(), mh == .Some("workbench")) } }
     let home = match (try mono_kit.home_dir()) { .Ok(h) => canonical_path(h), .Err(_) => "" }
     let wdir = if home.is_empty() { "" } else { std.path.join_in(.Posix, home, ".linear/local-coding-worker") }
     let cwd = canonical_path(".")
@@ -389,6 +439,7 @@ pub fn detect_host_and_workbench(explicit_host: Option<str>, default_host: str =
             }
         },
     }
+    if !need_workbench { return (host, false) }
 
     let workbench = if host_known { mh == .Some("workbench") }
     else {
@@ -419,6 +470,14 @@ pub fn detect_host_and_workbench(explicit_host: Option<str>, default_host: str =
         }
     }
     (host, workbench)
+}
+
+pub fn detect_chat_host(default_host: str = "claude-code") -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    detect_env(.None, default_host, false).0
+}
+
+pub fn detect_host_and_workbench(explicit_host: Option<str>, default_host: str = "codex") -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    detect_env(explicit_host, default_host, true)
 }
 
 priv fn launch_view(role: str, host: str, merged: std.json.Value, workbench: bool, active: ActiveProfile, pack_root: str, defaults: std.json.Value) -> (Option<ModelRoute>, Option<str>) needs { std.sys.Fs, std.sys.Env } {
@@ -568,7 +627,12 @@ pub fn run_profile_command(cmd: str, opts: ProfileCommandOptions, pack_root: str
         for r in before.roles.keys_view() { if seen.insert(r.clone()) { union.push(r.clone()) } }
         for r in active.roles.keys_view() { if seen.insert(r.clone()) { union.push(r.clone()) } }
         for r in union {
-            if before.roles.lookup(r).map(|move v| dedup_json(v).encode()) != active.roles.lookup(r).map(|move v| dedup_json(v).encode()) { roles.push(r.clone()) }
+            let changed = match (before.roles.lookup(r), active.roles.lookup(r)) {
+                (.Some(a), .Some(b)) => !json_deep_eq(a, b),
+                (.None, .None) => false,
+                _ => true,
+            }
+            if changed { roles.push(r.clone()) }
         }
     }
     if opts.profile is .Some(raw_p) {
@@ -597,10 +661,7 @@ pub fn run_profile_command(cmd: str, opts: ProfileCommandOptions, pack_root: str
         let listed_re = mono_kit.compile_re("^models: unknown roles?:? (.+)$")?
         let unknown_roles: Vec<str> = []
         for er in errs { if unk_re.captures(er) is .Some(c) { if c.text(er, 1u64) is .Some(u) { unknown_roles.push(u) } } }
-        let show_cmd = if !cfg_arg.is_empty() {
-            let safe = if regex.is_match(mono_kit.compile_re("^[A-Za-z0-9_./:=,@+-]+$")?, cfg_arg) { cfg_arg.clone() } else { "'${cfg_arg.replace("'", "'\\''")}'" }
-            "bin/mono settings show --config $safe"
-        } else { "bin/mono settings show --repo ." }
+        let show_cmd = if !cfg_arg.is_empty() { "bin/mono settings show --config ${shell_word(cfg_arg)}" } else { "bin/mono settings show --repo ." }
         let lines: Vec<str> = []
         let blocked: Vec<str> = []
         for role in roles {
