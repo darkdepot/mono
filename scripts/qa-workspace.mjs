@@ -7,6 +7,7 @@ import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isOwnedCanonicalDir
 import { checkBusy, measureTree, readBusySnapshot } from './cleanup.mjs';
 import { currentName } from './mono-home.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
+import { sweepSessionTempDirs } from './session-temp.mjs';
 
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/;
 const RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -414,11 +415,12 @@ export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {
       bytes: 0,
     }));
   };
+  let realRoot = null;
   try {
     if (typeof root !== 'string' || !path.isAbsolute(root)) return [];
     if (issue !== undefined && !KEY_RE.test(issue)) return [];
     if (!hasEntry(root)) return [];
-    const realRoot = fs.realpathSync(root);
+    realRoot = fs.realpathSync(root);
     const records = listWorkspaceRecords(realRoot, { onError: logError });
     const candidates = [];
     for (const rec of records) {
@@ -447,7 +449,6 @@ export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {
         candidates.push(rec);
       }
     }
-    if (!candidates.length) return rows;
     for (const item of candidates) {
       const row = cleanQaWorkspace({
         root: realRoot,
@@ -459,11 +460,18 @@ export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {
       });
       if (row) rows.push(row);
     }
-    return rows;
   } catch (error) {
     logError(error);
-    return rows;
   }
+  try {
+    rows.push(...sweepSessionTempDirs({
+      root: realRoot ?? root,
+      ...(busy !== undefined ? { busy } : {}),
+    }));
+  } catch (error) {
+    logError(error);
+  }
+  return rows;
 }
 
 export function cleanQaWorkspace({ root, issue, head, scope, launchId, trigger, busy } = {}) {
