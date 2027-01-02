@@ -190,7 +190,6 @@ node scripts/settings-show.mjs --repo /path/to/product
 | Понять каждый этап и что он записывает | [Жизненный цикл](references/lifecycle.md) |
 | Запустить оркестратора и исполнителей | [Оркестрация](skills/orchestrator/SKILL.md), [договор исполнителя](references/worker-contract.md) |
 | Установить, обновить, откатить или удалить | [Установка](references/install.md) |
-| Подключить продукт к Capy и настроить Captain | [Подключить продукт к Capy](docs/capy.md), [справка Capy](references/capy.md) |
 | Узнать, что доказывает каждая проверка | [Ворота готовности](references/readiness-gates.md) |
 | Выбрать модели для ролей | [Политика моделей](references/model-policy.md) |
 | Посмотреть правила владельца и полный справочник | [Правила владельца](HANDBOOK.md#owner-rules), [Справочник](HANDBOOK.md) |

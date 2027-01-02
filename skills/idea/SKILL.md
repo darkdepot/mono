@@ -11,7 +11,7 @@ description: >-
 Пути: `references/…` рядом; `<корень>` = `../..`; `<конфиг>` = `.agents/mono.config.json`.
 
 Прочитай, когда:
-- `<корень>/references/places.md`: задано место работы;
+- `<корень>/references/places.md`: задана среда работы;
 - `<корень>/references/settings-check.md`: на входе с человеком;
 - `<корень>/references/simplicity.md`: перед выбором решения;
 - `references/task.md`: правка на один PR без проекта или находка агента;
