@@ -15,8 +15,6 @@ description: >-
 Прочитай, когда:
 - `<корень>/references/places.md`: правила чата назвали среду работы; следуй справке.
 - `AGENTS.md`: на входе в репозиторий.
-- `<корень>/references/contracts/prd.md`: дрейф PRD.
-- `<корень>/references/contracts/tech-spec.md`: дрейф Tech Spec.
 - `<корень>/templates/pr-body.md`: сборка тела PR.
 - `<корень>/skills/delivery/SKILL.md`: порядок доставки.
 - `templates/ship-status-ux.md`: статус человеку.

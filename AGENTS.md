@@ -37,14 +37,14 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 
 ## Validation
 
-- Fast: `node --test scripts/<target>.test.mjs`, `node scripts/validate-workflow.mjs --fast` (bare auto-picks fast for doc-only diffs, runs parallel shards otherwise; `--full` runs all fixtures), `node scripts/read-budget.mjs`, `node scripts/docs-check.mjs`.
+- Fast: `node --test scripts/<target>.test.mjs`, `node scripts/validate-workflow.mjs`, `node scripts/validate-plugin.mjs`, `node scripts/read-budget.mjs` (diagnostic size report). Run `node scripts/docs-check.mjs` when updating `docs/` or syncing the wiki.
 - Full local: `node scripts/verify.mjs` (`MONO_VERIFY_JOBS=1` serial; `--report` / `--rerun-failed`; [Validation](HANDBOOK.md#validation)).
 
-### Fixture Coupling
+### Structural Validation
 
-`scripts/validate-workflow.mjs` validates structure and scratch fixtures so prose stays free to reword: put required literals in `MACHINE_TOKENS` (never pin sentences), keep the four `references/contracts/` SHA-256 fingerprints unless explicitly changing a contract, and record removed pins + replacements in the PR.
+`scripts/validate-workflow.mjs` checks repository structure only (plugin manifests, live links between files, valid `.agents/mono.config.json`, and skill frontmatter); prose and headings stay free to reword.
 
 ## Deeper Docs
 
-[HANDBOOK.md](HANDBOOK.md) ([Skills](HANDBOOK.md#skills), [Documentation Map](HANDBOOK.md#documentation-map)), `references/contracts/`, `templates/`, `skills/<name>/SKILL.md`.
+[HANDBOOK.md](HANDBOOK.md) ([Skills](HANDBOOK.md#skills), [Documentation Map](HANDBOOK.md#documentation-map)), `references/`, `templates/`, `skills/<name>/SKILL.md`.
 Blood `0.0.30` binary (`native/`): `native/AGENTS.md` (rules, UTF-8, FFI in `mono_posix`, `blood check`/`test`/`lint`).

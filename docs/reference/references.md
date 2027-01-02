@@ -2,7 +2,7 @@
 title: Референсы
 section: Справка
 order: 18
-summary: В папке references/ лежит <!-- count:references -->33<!-- /count --> файлов с правилами для скиллов и требованиями к документам.
+summary: В папке references/ лежит <!-- count:references -->26<!-- /count --> файлов с правилами для скиллов и требованиями к документам.
 sources:
   - HANDBOOK.md#documentation-map
 ---
@@ -16,25 +16,13 @@ sources:
 | [`brief.md`](../../references/brief.md) | Как вести бриф проекта |
 | [`artifact-intake.md`](../../references/artifact-intake.md) | Какие исходные материалы учитывать |
 | [`artifact-rules.md`](../../references/artifact-rules.md) | Как оформлять записи в Linear |
-| [`artifact-quality.md`](../../references/artifact-quality.md) | Указатель совместимости для контрактов (правила в `skills/review/references/review-rubric.md`) |
 | [`repair-machine.md`](../../references/repair-machine.md) | Как исправить уже подготовленный набор задач |
-
-## Требования к документам
-
-| Файл | Назначение |
-| --- | --- |
-| [`artifact-contracts.md`](../../references/artifact-contracts.md) | Общие правила и ссылки на требования к документам |
-| [`contracts/project.md`](../../references/contracts/project.md) | Что должно быть в проекте |
-| [`contracts/prd.md`](../../references/contracts/prd.md) | Как фиксировать требования к продукту |
-| [`contracts/tech-spec.md`](../../references/contracts/tech-spec.md) | Как описывать техническое решение |
-| [`contracts/issue.md`](../../references/contracts/issue.md) | Как задать границы одной задачи |
 
 ## Разговор и текст
 
 | Файл | Назначение |
 | --- | --- |
 | [`owner-dialog.md`](../../references/owner-dialog.md) | Как согласовать итог и следующий шаг |
-| [`questioning.md`](../../references/questioning.md) | Указатель совместимости для контракта PRD (правила в `skills/orchestrator/references/orchestration.md`) |
 | [`human-friendly-output.md`](../../references/human-friendly-output.md) | Как объяснить итог или статус работы |
 | [`writing.md`](../../references/writing.md) | Примеры текстов для Linear и GitHub |
 | [`linear-links.md`](../../references/linear-links.md) | Форматы ссылок, узкие запросы и выбор статуса проекта в Linear |

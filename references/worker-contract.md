@@ -4,11 +4,11 @@
 
 ## Режим AFK
 
-Работай только со своей задачей, веткой и рабочей копией. Не меняй ветку, не запускай подотчётных исполнителей, не управляй сессиями, не правь чужие задачи и состояние оркестратора (`workers.json`, `ledger.md`, `control.json`, `dispatch/`, `consumed/`, `logs/`, чужие отчёты). На чтение открыты только закреплённый `snapshot/design.json`, `snapshot/design/*.{png,json}` и `snapshot/predecessors/*`. Не коммить секреты и `.orchestrator/`; вместо вопросов пиши рекомендацию в отчёт и останавливайся. Перед любой остановкой пиши отчёт. Снимок диспатча заменяет чтение Linear, правила из скилла, факты из задания; одобренный Linear главнее черновиков, домашний каталог не сканируй, без входов паркуй `blocked`.
+Работай только со своей задачей, веткой и рабочей копией. Не меняй ветку, не запускай подотчётных исполнителей, не управляй сессиями, не правь чужие задачи и состояние оркестратора (`ledger.md`, чужие отчёты и прежние read-only файлы `workers.json`, `control.json`, `dispatch/`, `consumed/`, `logs/`). Задачу, пакет и входы читай напрямую в Linear; утверждённые PNG и JSON дизайна читай из переданного `<root>/qa/<KEY>/design-snapshot/` (для уже начатых старых задач — из `snapshot/design.json`, `snapshot/design/*.{png,json}` и `snapshot/predecessors/*`). Не коммить секреты и `.orchestrator/`; вместо вопросов пиши рекомендацию в отчёт и останавливайся. Перед любой остановкой пиши отчёт. Одобренный Linear главнее черновиков, домашний каталог не сканируй, без входов паркуй `blocked`.
 
 ## Проверка идентичности пака
 
-На старте и возобновлении сверь пины пака (код 0 и `pack-state: identity verified`, иначе `blocked`; [совместимость](install.md#compatibility)) из закреплённого пака, значения в одинарных кавычках, добавь `--source-commit`, если передан:
+В прямых видимых сессиях папка пака закрепляется через `MONO_BOUND_PACK_ROOT`; если в задании явно переданы параметры совместимости ([совместимость](install.md#compatibility)), сверь их из закреплённого пака (код 0 и `pack-state: identity verified`, иначе `blocked`), добавив `--source-commit`, если передан:
 
 ```bash
 node '<pack-root>/scripts/verify-pack-state.mjs' identity \
@@ -18,7 +18,7 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Предприменённые файлы
 
-На старте сверь файлы (`git show <sha>` из базового или предприменённого коммита) с путями, хешами задания и манифестом задачи; оставляй их как пришли. При расхождении: `blocked` с точными байтами замены; владелец артефакта (`mono:handoff` / `mono:idea`) чинит и делает новый диспатч, не возобновление.
+На старте сверь файлы (`git show <sha>` из базового или предприменённого коммита) с путями, хешами задания и манифестом задачи; оставляй их как пришли. При расхождении: `blocked` с точными байтами замены; владелец артефакта (`mono:handoff` / `mono:idea`) чинит и открывает новую видимую сессию исполнителя, не продолжая старую.
 
 ## Прямой старт
 
@@ -36,7 +36,7 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 Новая задача без проекта стартует по строке согласия владельца (`Решение владельца: … Можно начинать.`) или `Решил сам: … Можно начинать.` (`skills/idea/references/task.md`), без документов проекта, маркера и отпечатка; отменённую или отозванную задачу не запускай. Для прежних задач со старым маркером сохраняется чтение по `skills/idea/references/task.md#прежние-задачи` (в старом локальном шве: `approval_status=approved-fresh`, совпадение отпечатков, владельца, допустимый риск и оракул; первый старт из `triage`, `backlog` или `unstarted`, продолжение в настроенном `started`). Завершённую или отменённую задачу не запускай.
 
-Старт проекта: согласие на идею (`mono-idea: approved`, `consent=start` или прежнее) через `mono-package: start ... by=idea` (либо прямое согласие идеи для короткого пакета), а также `by=owner`, `by=orchestrator` с причиной или `mono-forward: granted` («Согласие наперёд:»). Устаревшая или `legacy-migrate` идея требует нового согласия владельца; одни документы старт не дают ([PC-016/PC-019](contracts/project.md)).
+Старт проекта: согласие на идею (`mono-idea: approved`, `consent=start` или прежнее) через `mono-package: start ... by=idea` (либо прямое согласие идеи для короткого пакета), а также `by=owner`, `by=orchestrator` с причиной или `mono-forward: granted` («Согласие наперёд:»). Устаревшая или `legacy-migrate` идея требует нового согласия владельца; одни документы старт не дают.
 
 ## Записи в Linear
 
@@ -58,7 +58,7 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Отчёт исполнителя
 
-Тот же `reports/<ISSUE-KEY>-mono-deliver.json` (запасной `<worktree>/.orchestrator/<ISSUE-KEY>-mono-deliver.json`):
+В прямых видимых сессиях итог возвращается сообщением сессии оркестратора (формат ниже остаётся для чтения старых файлов `reports/<ISSUE-KEY>-mono-deliver.json` и `<worktree>/.orchestrator/<ISSUE-KEY>-mono-deliver.json`):
 
 ```json
 {
@@ -83,4 +83,4 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 }
 ```
 
-Причины `reason`: `blocked`, `needs-decision`, `needs-human`, `drift-candidate`, `timed-out`, `scope-drift-needs-handoff`, `write-unconfirmed`, `evidence-limit`. Пункты «Как проверить» переноси дословно в `verification_items` (`pass | deferred | not-run`; незапущенное не `pass`). Оркестратор паркует только за погибшего исполнителя.
+Причины `reason`: `blocked`, `needs-decision`, `needs-human`, `drift-candidate`, `timed-out`, `scope-drift-needs-handoff`, `write-unconfirmed`, `evidence-limit`. Пункты «Как проверить» переноси дословно в `verification_items` (`pass | deferred | not-run`; незапущенное не `pass`).

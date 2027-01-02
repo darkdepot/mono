@@ -1310,7 +1310,7 @@ export async function runHelper(options, { timeoutMs, sourceEnv = process.env } 
 async function main(argv) {
   const [command, ...args] = argv;
   const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'personal-roles'];
-  flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue',
+  flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit',
     'project', 'title', 'lead', 'open-target', 'open-model', 'orchestrator-id', 'resume');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });

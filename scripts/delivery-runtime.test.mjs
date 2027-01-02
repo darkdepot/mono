@@ -1,5 +1,5 @@
 import './test-fixtures/decision-home.mjs';
-import { DELIVERY_SKILLS, READ_BUDGET_MAX_BYTES } from './read-budget.mjs';
+import { DELIVERY_SKILLS } from './read-budget.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -13,18 +13,20 @@ const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: t
 const run = (command, args, cwd, env) => spawnSync(command, args, { cwd, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
 const pass = result => { assert.equal(result.status, 0, result.stderr + result.stdout); return result; };
 
-test("standalone read-budget CLI warns without failing on oversized fixtures, missing inputs, and skips state files like ledger.md", t => {
+test("standalone read-budget CLI prints diagnostic totals without ceiling warnings, warns on missing inputs, and skips ledger.md", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-read-budget-cli-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   for (const skill of [...DELIVERY_SKILLS, "deploy"]) write(path.join(root, "skills", skill, "SKILL.md"), "Read now:\n1. `AGENTS.md`\n\nRead when:\n- `missing.md` — optional note.\n- `ledger.md` — runtime state.\n");
-  write(path.join(root, "AGENTS.md"), "x".repeat(READ_BUDGET_MAX_BYTES));
+  write(path.join(root, "AGENTS.md"), "x".repeat(4096));
   const args = [path.join(checkout, "scripts/read-budget.mjs"), "--root", root];
   const bare = pass(run(process.execPath, args, root));
-  assert.match(bare.stdout, /^Read budget: .*WARNING$/m);
+  assert.match(bare.stdout, /^Read budget: \d+ bytes \/ ~[\d.]+ tokens; 4 files$/m);
+  assert.match(bare.stdout, /^Deploy: \d+ bytes \/ ~[\d.]+ tokens; 2 files$/m);
+  assert.doesNotMatch(bare.stdout, /WARNING|ceiling/);
   assert.match(bare.stderr, /warning:.*missing reading input missing\.md/);
   assert.doesNotMatch(bare.stderr, /ledger\.md/);
   const advisory = pass(run(process.execPath, [...args, "--advisory"], root));
-  assert.match(advisory.stdout, /^Read budget: .*WARNING$/m);
+  assert.equal(advisory.stdout, bare.stdout);
 });
 
 test("wave cost independently selects delivery, legacy and ledger metrics", () => {

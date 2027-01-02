@@ -18,7 +18,7 @@ const GIB = 1024 ** 3;
 // finish in the middle without bunching up at t=0 (CI plan and digest stay unchanged).
 const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
   ["pack-install", 14], ["delivery-runtime", 14],
-  ["deploy", 14], ["agent-launch", 14], ["validate-workflow", 14],
+  ["deploy", 14], ["agent-launch", 14],
   ["skills", 14],
   ["workbench-deploy-readiness", 14],
   ["workbench-agent", 14], ["workbench-rollback", 14],
@@ -212,7 +212,7 @@ const whitespaceArgs = whitespaceCheckArgs();
 // suite reads uses the docs-only plan (DOCS_ONLY_PATH / isDocsOnlyDiff live in
 // scripts/runtime.mjs so scripts/gate.mjs enforces the exact same allowlist).
 const DOCS_ONLY_STEPS = new Set([
-  "whitespace", "lint-artifacts", "docs-check", "docs-check-test",
+  "whitespace", "docs-check-test",
   "prose-check", "wiki-sync", "read-budget", "release-notes",
 ]);
 const docsOnlyExtraUnits = [
@@ -238,8 +238,8 @@ function resolveScope(options) {
 
 const steps = [
   { id: "deploy", weight: [4, 20, 12, 7, 10, 11, 19, 13, 19, 19, 13, 19], shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
-  // A green run still shows both budget lines: bytes, ceiling and what remains.
-  { id: "read-budget", weight: 1, label: "bin/mono read-budget", cmd: "bin/mono", cmdArgs: ["read-budget", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
+  // A green run prints diagnostic read-size summaries for delivery and deploy.
+  { id: "read-budget", weight: 1, label: "bin/mono read-budget", cmd: "bin/mono", cmdArgs: ["read-budget"], echo: /^(?:Read budget|Deploy):/ },
   { id: "pack-install", weight: [31, 12, 22, 30, 12, 30, 13, 9, 16, 6, 11, 14, 9, 13, 10, 14, 7, 18, 15, 10, 10, 21, 31, 31, 17], shards: 25, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
   { id: "codex-entry", weight: 2, label: "node --test Codex stable entrypoint", cmd: "node", cmdArgs: ["--test", "scripts/codex-entry.test.mjs"] },
   { id: "host-entry", weight: 2, label: "node --test Claude and Antigravity stable entrypoints", cmd: "node", cmdArgs: ["--test", "scripts/host-entry.test.mjs"] },
@@ -253,14 +253,12 @@ const steps = [
   { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-sleep.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs", "scripts/qa-workspace.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
   { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
-  { id: "check-lint-artifacts", weight: 1, label: "node --check scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["--check", "scripts/lint-mono-artifacts.mjs"] },
   { id: "check-validate-workflow", weight: 1, label: "node --check scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["--check", "scripts/validate-workflow.mjs"] },
   { id: "check-verify-pack-state", weight: 1, label: "node --check scripts/verify-pack-state.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify-pack-state.mjs"] },
   { id: "check-cleanup", weight: 1, label: "node --check scripts/cleanup.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup.mjs"] },
   { id: "check-cleanup-sweep", weight: 1, label: "node --check scripts/cleanup-sweep.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup-sweep.mjs"] },
   { id: "check-linear-sync", weight: 1, label: "node --check scripts/linear-sync.mjs", cmd: "node", cmdArgs: ["--check", "scripts/linear-sync.mjs"] },
   { id: "check-verify", weight: 1, label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
-  { id: "lint-artifacts", weight: 1, label: "node scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["scripts/lint-mono-artifacts.mjs"] },
   { id: "release-notes", weight: 3, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
   { id: "pack-release", weight: 8, label: "node --test pack release and CI verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs"] },
   { id: "pack-update", weight: 25, label: "node --test background pack update", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs", "scripts/mono-1090.test.mjs"] },
@@ -271,9 +269,8 @@ const steps = [
   { id: "model-routes", weight: 1, label: "node --test model routes and Codex warnings", cmd: "node", cmdArgs: ["--test", "scripts/model-routes.test.mjs", "scripts/model-profiles.test.mjs", "scripts/codex-warnings.test.mjs"] },
   { id: "orphan-guard", weight: 2, label: "node --test orphan process guard", cmd: "node", cmdArgs: ["--test", "scripts/orphan-guard.test.mjs"] },
   { id: "verify-plan", weight: 13, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
-  // A green run still names the wiki pages whose sources changed since they were last read.
-  { id: "docs-check", weight: 1, label: "bin/mono docs-check", cmd: "bin/mono", cmdArgs: ["docs-check"], echo: /^Docs:/ },
   { id: "validate-plugin", weight: 1, label: "bin/mono validate-plugin", cmd: "bin/mono", cmdArgs: ["validate-plugin"] },
+  // docs-check runs manually during wiki sync; keep its unit and native parity tests in verify.
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs", "scripts/mono-docs-check-parity.test.mjs"] },
   { id: "mono-checks-parity", weight: 1, label: "node --test native read-budget and validate-plugin parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-checks-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },
@@ -290,7 +287,8 @@ const steps = [
   { id: "workbench-deploy-readiness", weight: [7, 9, 22, 19, 10], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
   { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
   { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
-  { id: "validate-workflow", weight: [24, 24, 24], shards: 3, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "validate-workflow", weight: 1, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "validate-workflow-test", weight: 1, label: "node --test structural workflow validator and read-budget", cmd: "node", cmdArgs: ["--test", "scripts/validate-workflow.test.mjs", "scripts/read-budget.test.mjs"] },
 ];
 
 // Host-only checks run separately outside the portable CI suite (HANDBOOK.md).

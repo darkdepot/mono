@@ -10,9 +10,9 @@ priv fn setup_valid_pack(root: str) needs { std.sys.Fs } fails { std.sys.IoError
     let manifest = "{\"name\":\"mono\",\"version\":\"1.0.0\",\"skills\":\"./skills/\"}"
     write_mem("$root/.claude-plugin/plugin.json", manifest)?
     write_mem("$root/.codex-plugin/plugin.json", manifest)?
-    write_mem("$root/skills/idea/SKILL.md", "Прочитай сразу: `references/examples.md`.\n`<корень>/references/contracts/project.md` и `<pack-root>/scripts/gate.mjs`.\n")?
+    write_mem("$root/skills/idea/SKILL.md", "Прочитай сразу: `references/examples.md`.\n`<корень>/references/artifact-rules.md` и `<pack-root>/scripts/gate.mjs`.\n")?
     write_mem("$root/skills/idea/references/examples.md", "# Примеры\n")?
-    write_mem("$root/references/contracts/project.md", "# Contract\n")?
+    write_mem("$root/references/artifact-rules.md", "# Rules\n")?
     write_mem("$root/scripts/gate.mjs", "")?
 }
 
@@ -31,11 +31,11 @@ test "validate-plugin accepts valid decoupled versions and resolves local vs roo
 
         // Explicit <корень>/ must NOT fall back to skill-local references/
         write_mem("/pack/skills/idea/references/examples.md", "# Примеры\n")?
-        std.sys.Fs.remove("/pack/references/contracts/project.md")?
-        write_mem("/pack/skills/idea/references/contracts/project.md", "# Wrong\n")?
+        std.sys.Fs.remove("/pack/references/artifact-rules.md")?
+        write_mem("/pack/skills/idea/references/artifact-rules.md", "# Wrong\n")?
         std.sys.Stdio.Capture.clear_stderr()
         assert dispatch(["validate-plugin", "--root", "/pack"]) == 1u8
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("skills/idea/SKILL.md: missing pack file <корень>/references/contracts/project.md")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("skills/idea/SKILL.md: missing pack file <корень>/references/artifact-rules.md")
     }
 }
 

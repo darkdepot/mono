@@ -203,7 +203,7 @@ test("all twenty wiki pages are carried without errors", async () => {
   }
   const references = results["docs/reference/references.md"];
   assert.equal(references.fields.title, "Референсы");
-  assert.equal(references.counts.tables, 7);
+  assert.equal(references.counts.tables, 6);
   assert.match(references.fields.summary, /^В папке references\/ леж(?:ит|ат) \d+ файл(?:а|ов)? с правилами/);
   assert.equal(results["docs/README.md"].fields.section, "");
   assert.equal(results["docs/README.md"].fields.slug, "README");
@@ -955,6 +955,7 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
     liveFault: null,
     liveUrl: undefined,
     fault: null,
+    fetchFault: null,
     spoil: null,
     spoilCopy: null,
     readFault: null,
@@ -1136,6 +1137,11 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
       await gate(run, "fetch");
       const refused = { ok: false, status: 0, text: async () => "", json: async () => { throw new Error("no answer"); } };
       const answer = (body) => ({ ok: true, status: 200, text: async () => body, json: async () => JSON.parse(body) });
+      if (w.fetchFault) {
+        const forced = w.fetchFault({ run, url: String(url) });
+        if (forced === null) return refused;
+        if (forced !== undefined) return forced;
+      }
       if (url === TREE(w.branch)) {
         if (w.tree === null) return refused;
         return answer(JSON.stringify(w.tree ?? { sha: "0", truncated: false, tree: [...Object.keys(w.files), "docs/sources.lock.json"].map((file) => ({ path: file, type: "blob" })) }));
@@ -1518,8 +1524,9 @@ test("an unread, broken or empty page list stops the run before any write and be
     assert.deepEqual(report.failures.map((failure) => failure.page), [null], what);
     assertNothingWritten(w, report);
     assert.deepEqual(w.records(), before, what);
-    // Two requests, the fingerprint and the list, and not one Framer call.
-    assert.deepEqual(w.log.map((entry) => entry.url), [RAW("main") + HASH_FILE, `${RAW("main")}docs/sources.lock.json`], what);
+    // Only the fingerprint and the list (three tries when unread), and not one Framer call.
+    const listUrl = `${RAW("main")}docs/sources.lock.json`;
+    assert.deepEqual(w.log.map((entry) => entry.url), [RAW("main") + HASH_FILE, ...(list === null ? [listUrl, listUrl, listUrl] : [listUrl])], what);
   }
 });
 
@@ -1538,6 +1545,65 @@ test("a page that was not read leaves its record alone while the other pages are
   // The record of an unread page is not a record without a page: the file list is not asked for.
   assert.equal(w.fetched().includes(TREE("main")), false);
   assert.deepEqual(w.work(), []);
+});
+
+test("a GitHub read of a page or the branch file list that fails once or twice still goes through on the next attempt", async () => {
+  const w = await synced();
+  const { "docs/reference/beta.md": gone, ...kept } = edit(edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), "docs/workflow.md", "После кода.", "После кода и повтора.");
+  w.files = { ...kept, [HASH_FILE]: w.files[HASH_FILE] };
+  const tries = new Map();
+  const alphaUrl = `${RAW("main")}docs/stages/alpha.md`;
+  const workflowUrl = `${RAW("main")}docs/workflow.md`;
+  const treeUrl = TREE("main");
+  w.fetchFault = ({ url }) => {
+    const n = (tries.get(url) ?? 0) + 1;
+    tries.set(url, n);
+    if (url === alphaUrl && n === 1) return null;
+    if (url === workflowUrl && n === 1) throw new Error("network reset");
+    if (url === workflowUrl && n === 2) return null;
+    if (url === treeUrl && n === 1) return { ok: true, status: 200, json: async () => ({ truncated: true, tree: [] }) };
+    return undefined;
+  };
+  const pauses = [];
+  const report = await start(w, { pause: async (ms) => { pauses.push(ms); } });
+  assert.ok(gone);
+  assert.deepEqual(outcome(report), { ...CLEAN, updated: ["docs/workflow.md", "docs/stages/alpha.md"], deleted: ["beta"] });
+  assert.deepEqual([report.status, report.published], ["updated", true]);
+  assert.deepEqual([tries.get(alphaUrl), tries.get(workflowUrl), tries.get(treeUrl), tries.get(`${RAW("main")}docs/README.md`)], [2, 3, 2, 1]);
+  assert.deepEqual(pauses, [2000, 2000, 5000, 2000]);
+  await assertMatchesFiles(w, kept);
+});
+
+test("three failed GitHub reads in a row leave the page untouched and nothing deleted, with the same reasons", async () => {
+  const w = await synced();
+  const { "docs/reference/beta.md": gone, ...kept } = edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы");
+  w.files = { ...kept, [HASH_FILE]: w.files[HASH_FILE] };
+  const alpha = w.bySlug("alpha");
+  const beta = w.bySlug("beta");
+  const tries = new Map();
+  const alphaUrl = `${RAW("main")}docs/stages/alpha.md`;
+  const treeUrl = TREE("main");
+  w.fetchFault = ({ url }) => {
+    const n = (tries.get(url) ?? 0) + 1;
+    tries.set(url, n);
+    if (url === alphaUrl) { if (n === 2) throw new Error("timeout"); return null; }
+    if (url === treeUrl) return null;
+    return undefined;
+  };
+  const pauses = [];
+  const report = await start(w, { pause: async (ms) => { pauses.push(ms); } });
+  assert.ok(gone);
+  assert.deepEqual(outcome(report), {
+    ...CLEAN,
+    failures: [
+      { page: "docs/stages/alpha.md", reason: "the page text was not read from GitHub; its record is not touched" },
+      { page: null, reason: "record beta: it has no page in the list, and the file list of the branch was not received whole from GitHub; the record stays" },
+    ],
+  });
+  assert.deepEqual([report.status, report.published], ["failures", false]);
+  assert.deepEqual([w.bySlug("alpha"), w.bySlug("beta"), w.writes()], [alpha, beta, []]);
+  assert.deepEqual([tries.get(alphaUrl), tries.get(treeUrl)], [3, 3]);
+  assert.deepEqual(pauses, [2000, 5000, 2000, 5000]);
 });
 
 test("a page with markup outside the set leaves its record alone while the other pages are updated and published", async () => {
@@ -1880,8 +1946,9 @@ test("a fingerprint that does not match, or was not read, stops the run before a
     assert.deepEqual(report.failures.map((failure) => failure.page), [null], what);
     assertNothingWritten(w, report);
     assert.deepEqual(w.records(), before, what);
-    // The whole run is one request: the fingerprint. No page list, no page, no Framer call.
-    assert.deepEqual(w.log, [{ run: report.run, call: "fetch", write: false, url: RAW("main") + HASH_FILE }], what);
+    // Only the fingerprint (three tries when unread). No page list, no page, no Framer call.
+    const hashEntry = { run: report.run, call: "fetch", write: false, url: RAW("main") + HASH_FILE };
+    assert.deepEqual(w.log, recorded === undefined ? [hashEntry, hashEntry, hashEntry] : [hashEntry], what);
   }
 });
 

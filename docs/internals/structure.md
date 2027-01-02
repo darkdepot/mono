@@ -8,8 +8,7 @@ sources:
   - README.md
   - HANDBOOK.md#documentation-map
   - skills/discovery/SKILL.md
-  - references/artifact-contracts.md
-  - references/contracts/prd.md
+  - references/artifact-rules.md
   - templates/prd.md
 ---
 
@@ -26,7 +25,7 @@ sources:
 | Файл | Что в нём |
 | --- | --- |
 | [`skills/discovery/SKILL.md`](../../skills/discovery/SKILL.md) | Как обсудить варианты и согласовать решение. |
-| [`references/contracts/prd.md`](../../references/contracts/prd.md) | Какие условия должен выполнить документ. |
+| [`references/artifact-rules.md`](../../references/artifact-rules.md) | Общие правила оформления записей в Linear. |
 | [`templates/prd.md`](../../templates/prd.md) | Как расположить требования и примеры. |
 
 [Референсы](../reference/references.md)
@@ -35,7 +34,7 @@ sources:
 
 | Папка | Что внутри |
 | --- | --- |
-| [`scripts/`](../../scripts/) | Запуск исполнителей, настройка продукта и проверка результатов. |
+| [`scripts/`](../../scripts/) | Настройка продукта, управление установкой, проверка PR, выкладка и тесты. |
 | [`agents/`](../../agents/) | Помощники для поиска в Linear, в коде и в интернете. |
 | [`evals/`](../../evals/) | Сценарии для проверки скиллов. |
 | [`examples/`](../../examples/) | Примеры настроек и разборы работы плагина. |

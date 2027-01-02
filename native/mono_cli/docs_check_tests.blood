@@ -28,12 +28,12 @@ priv fn seed_wiki(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     put_file(root, "skills/idea/SKILL.md", "idea\n")?
     put_file(root, "skills/research/SKILL.md", "research\n")?
     put_file(root, "references/lifecycle.md", "lifecycle\n")?
-    put_file(root, "references/contracts/prd.md", "prd\n")?
+    put_file(root, "references/nested/guide.md", "guide\n")?
     put_file(root, "templates/prd.md", "prd\n")?
     put_file(root, "templates/hook.sh", "hook\n")?
     put_file(root, "docs/README.md", make_page("", "0", ["README.md"], "В Mono <!-- count:skills -->2<!-- /count --> скилла. [Скиллы](reference/skills.md)"))?
     put_file(root, "docs/reference/skills.md", make_page("Справка", "1", ["README.md"], "[`idea`](../../skills/idea/SKILL.md) [`research`](../../skills/research/SKILL.md)"))?
-    put_file(root, "docs/reference/references.md", make_page("Справка", "2", ["README.md"], "[`lifecycle.md`](../../references/lifecycle.md) [`contracts/prd.md`](../../references/contracts/prd.md)"))?
+    put_file(root, "docs/reference/references.md", make_page("Справка", "2", ["README.md"], "[`lifecycle.md`](../../references/lifecycle.md) [`nested/guide.md`](../../references/nested/guide.md)"))?
     put_file(root, "docs/reference/templates.md", make_page("Справка", "3", ["README.md"], "[`prd.md`](../../templates/prd.md) [`hook.sh`](../../templates/hook.sh)"))?
     let _ = stamp(root, [])?
 }

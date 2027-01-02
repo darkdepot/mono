@@ -19,11 +19,11 @@
 3. Запустите быструю проверку локально (нужен Node.js 22.13 или новее, внешние пакеты ставить не нужно):
 
 ```bash
-node scripts/validate-workflow.mjs --fast
-node scripts/docs-check.mjs
+node scripts/validate-workflow.mjs
+node scripts/validate-plugin.mjs
 ```
 
-Если правили скрипт, прогоните его тесты через `node --test`, например:
+Если правили страницы вики в `docs/`, запустите `node scripts/docs-check.mjs`. Если правили скрипт, прогоните его тесты через `node --test`, например:
 
 ```bash
 node --test scripts/docs-check.test.mjs

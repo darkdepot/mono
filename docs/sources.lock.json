@@ -8,14 +8,14 @@
       }
     },
     "docs/internals/checks.md": {
-      "version": "0.99.0",
+      "version": "0.112.0",
       "sources": {
         ".github/workflows/codeql.yml": "3613f0f29bbca2cb86328f6ecbd3115cf3cf9cdc23e619a2e13aa655565e6ab7",
-        ".github/workflows/release.yml": "763526b46da5b84ea62bdb17f3263fbefb14b870214c289576a65a4b71dc5748",
-        ".github/workflows/validate.yml": "c526e709fbbd48b49473119bc5a1bf225af4fd436da8012fce2f76762fa9c622",
-        "scripts/validate-workflow.mjs": "88d63bc40427b55ebad608702e2263df1d608bb8b5b891f732e34a0800c87848",
-        "scripts/verify.mjs": "5449e5182f2569fab1e48fbcbb0d5c00701a7a09a957d5f81256f09897b779ba",
-        "skills/review/SKILL.md": "9df5276949500ca2424e9cdcccb4f23c1a4213154e15e95ff867834edb9c770c"
+        ".github/workflows/release.yml": "16e5c9932356713eeb37f239563f5262de00ec618d03df6851c458b4d16e9b68",
+        ".github/workflows/validate.yml": "8dc4a8419060df806c9926967533cac400c5be67c9ba22b679a224bd11ec522a",
+        "scripts/validate-workflow.mjs": "eb8206fe5829763450b1501a3af05a3b0070fd96fe3389db616506b81b5a0f46",
+        "scripts/verify.mjs": "586360b9942e1cc2386579879aacaf64964492edb898ea9ba8a8b7fb302de77c",
+        "skills/review/SKILL.md": "36c28bd80e722ef0d6b9336b9b4fcd0662b9bdd348628f5f7c8aefc43bd5042a"
       }
     },
     "docs/internals/roles.md": {
@@ -28,30 +28,29 @@
       }
     },
     "docs/internals/storage.md": {
-      "version": "0.72.0",
+      "version": "0.112.0",
       "sources": {
-        "HANDBOOK.md#project-config": "03dfc19dbb55c985f0c12fe7ce0d591210450539da22eab33d1023829dcc483f",
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "references/artifact-contracts.md": "525b59cd3ee0954d6bbcd3ea0e90ede4a4a04c78860da1195aff79f0c0f2f1be",
-        "references/brief.md": "15a6b38ca28fcdceb7b7dfbf4f631f6d0a5eef9da47881679ddacc6aed7df4a7",
-        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
+        "HANDBOOK.md#project-config": "58c573ae0283a9f6cae58bf9514387ceea37c9911bb4287cb1f4f688b33ba9e7",
+        "README.md": "6edb729675fa0b46356a9f4029d2b768f7e03726d1195b2ca551c1905e3f5680",
+        "references/artifact-rules.md": "54b083fff933afcfcd473b223fcb63d37d107beb510d1a6eadc497b2ec0d6c8c",
+        "references/brief.md": "048fafd344ee01b71b45d1893c4e0e552bc3873db2a4aa6917fc9e0a44f14e17",
+        "references/lifecycle.md": "a7301e825661d280ab3e270564131e7b829060155f37081fb60594675aca5e2a"
       }
     },
     "docs/internals/structure.md": {
-      "version": "0.72.0",
+      "version": "0.112.0",
       "sources": {
-        "HANDBOOK.md#documentation-map": "0954ea7e927dd9c63f18edfeeec349f5e9b2f5af5025067a5a5fb725de6c42f0",
-        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "references/artifact-contracts.md": "525b59cd3ee0954d6bbcd3ea0e90ede4a4a04c78860da1195aff79f0c0f2f1be",
-        "references/contracts/prd.md": "52199926dc91aa59cf5b2e6a7a857d306cef4674ecac6e928778126a9b0dee91",
-        "skills/discovery/SKILL.md": "f27102ff36d1ccba1bdf1d946dd0d75634c27bdfbf67a91a9ca842770dabf84c",
-        "templates/prd.md": "2ae3ab38fbddffc594dae0b81cf5b0ebd6766adde3d915a0d8c269e12e5e0e4b"
+        "HANDBOOK.md#documentation-map": "2d4a1d36fdda703f7ef56c487746432577f9a270c5ffd6e58200237c5af52c3a",
+        "README.md": "6edb729675fa0b46356a9f4029d2b768f7e03726d1195b2ca551c1905e3f5680",
+        "references/artifact-rules.md": "54b083fff933afcfcd473b223fcb63d37d107beb510d1a6eadc497b2ec0d6c8c",
+        "skills/discovery/SKILL.md": "0f95c7f98312e434087114aed3cd993fe31b404d1b5242f71096789fdcc5809d",
+        "templates/prd.md": "d0a39b5305f7f912445ee545355ccda8a4cf9ec2b8a1ab02f9a2751de6ebbd51"
       }
     },
     "docs/reference/references.md": {
-      "version": "0.110.0",
+      "version": "0.112.0",
       "sources": {
-        "HANDBOOK.md#documentation-map": "d8d46a71f0c978a35e03f03e41f18f9becb1ad54e5e1992c48ff5eec91bf5a7f"
+        "HANDBOOK.md#documentation-map": "2d4a1d36fdda703f7ef56c487746432577f9a270c5ffd6e58200237c5af52c3a"
       }
     },
     "docs/reference/skills.md": {
@@ -84,10 +83,10 @@
       }
     },
     "docs/stages/discovery.md": {
-      "version": "0.111.0",
+      "version": "0.112.0",
       "sources": {
-        "references/lifecycle.md": "565f56ec32d2c9588bdcaa99c925c27742de4c021061ea2287bdf51045335e54",
-        "skills/discovery/SKILL.md": "c6e54ddca551b5e60ff0ef873553d0fb149790e3194385968e2047cc7e5a9021"
+        "references/lifecycle.md": "a7301e825661d280ab3e270564131e7b829060155f37081fb60594675aca5e2a",
+        "skills/discovery/SKILL.md": "91a8afdc9d5deb27cca52ed4e10df50b0f46f9541d1be7a94181870b544602b2"
       }
     },
     "docs/stages/handoff.md": {

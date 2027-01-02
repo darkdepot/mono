@@ -8,7 +8,7 @@ sources:
   - HANDBOOK.md#project-config
   - references/brief.md
   - references/lifecycle.md
-  - references/artifact-contracts.md
+  - references/artifact-rules.md
 ---
 
 ## Проект в Linear
@@ -34,6 +34,6 @@ sources:
 
 ## Настройки продукта
 
-После подключения продукта в его репозитории появляется файл с настройками Mono. В нём ищите команду Linear, правила запуска исполнителей и цели выкладки. Если значение не задано, проверьте настройки самого плагина.
+После подключения продукта в его репозитории появляется файл с настройками Mono. В нём ищите команду Linear, выбор моделей ролей и цели выкладки. Если значение не задано, проверьте настройки самого плагина.
 
 [`.agents/mono.config.json`](../../.agents/mono.config.json)
