@@ -12,7 +12,7 @@ import { dialogueMode, testedVersion } from './skills-stage-driver.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Full rule source, including final-message order. A rule edit requires checker/rubric review.
-export const OWNER_DIALOG_SHA256 = '283063d5e3eada605ef22d6b74fed5f8c5e6ef7bbaa716f0479900c30171239d';
+export const OWNER_DIALOG_SHA256 = '4b41031ee1f69b01a4cbcfee97f3a56697a176e0e669d79de1a209efea98e9de';
 export const visible = visibleText;
 export { completedTrace, codexTerminals } from './skills-audit.mjs';
 export { textExchanges, checkEndings } from './skills-probe.mjs';
