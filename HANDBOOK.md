@@ -22,7 +22,7 @@ Invoke pack skills with the plugin namespace (`/mono:<skill>`).
 | [mono:design](skills/design/SKILL.md) | Mockups in Paper, Wonder, or Figma, consented design memory, and PNG approval snapshots |
 | [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) | Technical choice checked on real cases, one-page summary, and short Tech Spec |
 | [mono:handoff](skills/handoff/SKILL.md) | Reconciles approved inputs, slices goal-based Issues with T-shirt sizes (`XS`–`XL`), moves Project to `Ready`, records start, or repairs packages |
-| [mono:review](skills/review/SKILL.md) | Read-only checks: input readiness (`idea`..`ship`), artifact quality (`artifact`), and cross-family PR code review (`code`) |
+| [mono:review](skills/review/SKILL.md) | Independent read-only cross-family PR code review (`code`) and optional second opinion |
 | [mono:delivery](skills/delivery/SKILL.md) | Visible delivery session from approved Issue to draft PR with green GitHub CI |
 | [mono:implementation](skills/implementation/SKILL.md) | Implementation phase and per-criterion evidence for a single Issue |
 | [mono:ship](skills/ship/SKILL.md) | Updates PR body, verifies branch protection and checks on `HEAD`, and marks PR ready for merge |
@@ -108,7 +108,7 @@ Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on 
 | Lifecycle, links, landing | [lifecycle.md](references/lifecycle.md), [linear-links.md](references/linear-links.md), [landing.md](references/landing.md), [readiness-gates.md](references/readiness-gates.md) |
 | Artifacts and templates | [artifact-rules.md](references/artifact-rules.md), [artifact-intake.md](references/artifact-intake.md), [brief.md](references/brief.md), [simplicity.md](references/simplicity.md), [templates/](templates/) (`project.md`, `prd.md`, `tech-spec.md`, `issue.md`, `pr-body.md`, `project-update.md`) |
 | Dialogue and writing | [owner-dialog.md](references/owner-dialog.md), [writing.md](references/writing.md), [human-friendly-output.md](references/human-friendly-output.md) |
-| Execution and repair | [worker-contract.md](references/worker-contract.md), [execution-quality.md](references/execution-quality.md), [repair-machine.md](references/repair-machine.md) |
+| Execution and repair | [worker-contract.md](references/worker-contract.md), [execution-quality.md](references/execution-quality.md) |
 | Models, settings, install | [model-policy.md](references/model-policy.md), [install.md](references/install.md), [settings-check.md](references/settings-check.md), [project-labels.md](references/project-labels.md) |
 | Orchestrator internals | [skills/orchestrator/references/](skills/orchestrator/references/) (`orchestration.md`, `stages.md`, `dispatch.md`, `delivery.md`), [orchestrators-talk.md](references/orchestrators-talk.md) |
 | Native Blood CLI (`bin/mono`) | [native/AGENTS.md](native/AGENTS.md), [native/mono_cli/](native/mono_cli/) |
