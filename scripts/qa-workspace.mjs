@@ -4,9 +4,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isOwnedCanonicalDir, isSameOrAncestorPath, requireWorkingGit, resolvedLocation } from './runtime.mjs';
-import { checkBusy, measureTree, readBusySnapshot } from './cleanup.mjs';
+import { appendCleanupLog, checkBusy, hasEntry, isPathAbsent, measureTree, oneLine, readBusySnapshot, removeMarkedDir, safeLstat } from './cleanup.mjs';
 import { currentName } from './mono-home.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
+import { sweepSessionTempDirs } from './session-temp.mjs';
 
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/;
 const RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -15,35 +16,15 @@ export const WORKSPACE_FILE_RE = /^workspace-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-
 const SCOPES = ['task', 'project'], MODES = ['ship', 'given-version', 'main-final'];
 
 const need = (ok, message) => { if (!ok) throw new Error(message); };
-const oneLine = error => String(error?.message ?? error).replace(/\s+/g, ' ').trim();
-const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
 const safeUnlink = file => { try { fs.unlinkSync(file); return null; } catch (e) { return e?.code === 'ENOENT' ? null : oneLine(e); } };
 const qaStateRoot = realRoot => findMonoStateRoot(realRoot) ?? realRoot;
 const qaPassFolder = (root, issue, head) => path.join(path.resolve(root), 'qa', issue, head);
-const hasEntry = target => {
-  try { return fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined; }
-  catch (error) {
-    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return false;
-    throw error;
-  }
-};
-const isPathAbsent = target => {
-  if (typeof target !== 'string' || !path.isAbsolute(target)) return false;
-  try { return fs.lstatSync(target, { throwIfNoEntry: false }) === undefined; }
-  catch (error) { return error?.code === 'ENOENT' || error?.code === 'ENOTDIR'; }
-};
 const readDirSorted = dir => {
   try { return fs.readdirSync(dir).sort(); }
   catch (error) {
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return [];
     throw error;
   }
-};
-const appendCleanupLog = (root, row) => {
-  if (typeof root === 'string' && path.isAbsolute(root) && safeLstat(root)?.isDirectory()) {
-    try { fs.appendFileSync(path.join(root, 'cleanup.jsonl'), `${JSON.stringify(row)}\n`, { mode: 0o600 }); } catch {}
-  }
-  return row;
 };
 const ensureWorkspaceSubdirs = workspace => {
   const dirs = {};
@@ -58,16 +39,6 @@ const ensureWorkspaceSubdirs = workspace => {
 };
 
 const isEmptyDir = dir => { try { return fs.readdirSync(dir).length === 0; } catch { return false; } };
-
-function removeWorkspaceDir(target) {
-  for (const entry of fs.readdirSync(target)) {
-    if (entry === WORKSPACE_MARKER_FILE) continue;
-    fs.rmSync(path.join(target, entry), { recursive: true, force: true });
-  }
-  const markerFile = path.join(target, WORKSPACE_MARKER_FILE);
-  if (hasEntry(markerFile)) fs.unlinkSync(markerFile);
-  fs.rmdirSync(target);
-}
 
 function readWorkspaceMarker(target) {
   const markerFile = path.join(target, WORKSPACE_MARKER_FILE);
@@ -414,11 +385,12 @@ export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {
       bytes: 0,
     }));
   };
+  let realRoot = null;
   try {
     if (typeof root !== 'string' || !path.isAbsolute(root)) return [];
     if (issue !== undefined && !KEY_RE.test(issue)) return [];
     if (!hasEntry(root)) return [];
-    const realRoot = fs.realpathSync(root);
+    realRoot = fs.realpathSync(root);
     const records = listWorkspaceRecords(realRoot, { onError: logError });
     const candidates = [];
     for (const rec of records) {
@@ -447,7 +419,6 @@ export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {
         candidates.push(rec);
       }
     }
-    if (!candidates.length) return rows;
     for (const item of candidates) {
       const row = cleanQaWorkspace({
         root: realRoot,
@@ -459,11 +430,18 @@ export function sweepQaWorkspaces({ root, issue, excludeLaunchId, busy } = {}) {
       });
       if (row) rows.push(row);
     }
-    return rows;
   } catch (error) {
     logError(error);
-    return rows;
   }
+  try {
+    rows.push(...sweepSessionTempDirs({
+      root: realRoot ?? root,
+      ...(busy !== undefined ? { busy } : {}),
+    }));
+  } catch (error) {
+    logError(error);
+  }
+  return rows;
 }
 
 export function cleanQaWorkspace({ root, issue, head, scope, launchId, trigger, busy } = {}) {
@@ -493,7 +471,7 @@ export function cleanQaWorkspace({ root, issue, head, scope, launchId, trigger, 
     if (finalCheck.status !== 'ok' || finalCheck.path !== target) {
       return keep(finalCheck.reason ?? 'workspace changed before remove', { path: target });
     }
-    try { removeWorkspaceDir(target); } catch (e) { return keep(`remove failed: ${oneLine(e)}`, { path: target }); }
+    try { removeMarkedDir(target, WORKSPACE_MARKER_FILE); } catch (e) { return keep(`remove failed: ${oneLine(e)}`, { path: target }); }
     if (hasEntry(target)) return keep('workspace still exists after remove', { path: target });
     const err = safeUnlink(file);
     return err ? keep(`record unlink failed: ${err}`, { path: target, ...stats }) : record({ path: target, action: 'remove', reason: 'qa workspace', ...stats });
