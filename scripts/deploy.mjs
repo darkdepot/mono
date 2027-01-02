@@ -2106,14 +2106,13 @@ export function parseDeployCli(argv, { cwd = process.cwd() } = {}) {
   if (args.root !== undefined) request = { ...request, root: path.resolve(cwd, args.root) };
   else if (!request.root) request = { ...request, root: defaultStateRoot(request.config, request.repo) };
   if (args['qa-verdict'] !== undefined || args['qa-report'] !== undefined || args['qa-head'] !== undefined || args['qa-remarks'] !== undefined) {
-    const qa = request.qa && typeof request.qa === 'object' && !Array.isArray(request.qa) ? { ...request.qa } : {};
+    const qa = {};
     if (args['qa-verdict'] !== undefined) qa.verdict = args['qa-verdict'];
     if (args['qa-report'] !== undefined) qa.report = args['qa-report'];
     if (args['qa-head'] !== undefined) qa.head = args['qa-head'];
-    if ((args['qa-verdict'] !== undefined || args['qa-report'] !== undefined) && !qa.head) {
-      need(false, '--qa-head <SHA> is required with --qa-verdict/--qa-report');
-    }
     if (args['qa-remarks'] !== undefined) qa.remarks = readJson(path.resolve(cwd, args['qa-remarks']));
+    if (!qa.head) need(false, '--qa-head <SHA> is required with --qa-* flags');
+    if (!qa.verdict || !qa.report) need(false, '--qa-verdict, --qa-head, and --qa-report are required together');
     request = { ...request, qa };
   }
   return {

@@ -5001,6 +5001,56 @@ test('MONO-1508: direct CLI flags work without --request, --request remains comp
   assert.equal(parsedReq.request.alreadyMerged, true);
   assert.equal(parsedReq.request.pr, 1);
 
+  // Any --qa-* flag replaces request.qa from --request completely (never merges stale report/remarks from HEAD A onto HEAD B).
+  const headA = 'a'.repeat(40);
+  const headB = H;
+  const fQa = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const cfgQa = readJson(fQa.config);
+  cfgQa.qa.beforeMerge = true;
+  fs.writeFileSync(fQa.config, JSON.stringify(cfgQa));
+  const evA = path.join(fQa.root, 'ev-a.png');
+  fs.writeFileSync(evA, 'proof-a');
+  addRemarks(fQa.root, 'MONO-423', headA, [{ id: 'SC-A1', source: 'screen-check', item: 'A1', kind: 'look', evidence: [evA] }]);
+  const reqAFile = path.join(fQa.root, 'req-a.json');
+  atomicJson(reqAFile, {
+    root: fQa.root,
+    config: fQa.config,
+    worktree: fQa.root,
+    repo: 'test/product',
+    issue: 'MONO-423',
+    head: headA,
+    pr: 1,
+    risk: 'risky',
+    qa: {
+      verdict: 'passed',
+      head: headA,
+      report: 'https://linear.app/test/issue/MONO-423#comment-a',
+      remarks: [{ id: 'SC-A1', outcome: 'closed', evidence: evA }],
+    },
+  });
+  // Case 1: req.json for A + --head B --qa-head B (incomplete --qa-* set) -> clear refusal, does NOT inherit A's verdict/report.
+  assert.throws(() => parseDeployCli([
+    'merge', '--request', reqAFile, '--head', headB, '--qa-head', headB,
+  ]), /--qa-verdict.*--qa-head.*--qa-report/);
+  // Case 2: req.json for A + full --qa-* set for B -> merges B cleanly, and remarks from A stay open.
+  const parsedB = parseDeployCli([
+    'merge', '--request', reqAFile, '--head', headB,
+    '--qa-verdict', 'passed', '--qa-head', headB, '--qa-report', 'https://linear.app/test/issue/MONO-423#comment-b',
+  ]);
+  assert.deepEqual(parsedB.request.qa, {
+    verdict: 'passed',
+    head: headB,
+    report: 'https://linear.app/test/issue/MONO-423#comment-b',
+  });
+  const mergedB = await runDeploy(parsedB.command, parsedB.request, { now: () => fQa.read().clock, sleep: async () => {} });
+  assert.equal(mergedB.state, 'merged');
+  assert.equal(mergedB.closed, true);
+  assert.equal(readRemarks(fQa.root, 'MONO-423').find(r => r.id === 'SC-A1').outcome, 'open', 'remarks from req.json for HEAD A must NOT be inherited or closed');
+  // Case 3: --request alone without --qa-* flags keeps request.qa from req.json intact.
+  const parsedOnlyReq = parseDeployCli(['merge', '--request', reqAFile]);
+  assert.equal(parsedOnlyReq.request.qa.head, headA);
+  assert.equal(parsedOnlyReq.request.qa.remarks.length, 1);
+
   // Invalid --pr is rejected cleanly.
   assert.throws(() => parseDeployCli(['merge', '--pr', '0', '--issue', 'MONO-423', '--repo', 'test/product', '--head', H]), /positive integer/);
 

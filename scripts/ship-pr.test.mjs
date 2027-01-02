@@ -834,7 +834,7 @@ if (args.some(a => a.includes('/issues/12/comments'))) send([
 if (args.some(a => a.includes('/pulls/12/comments'))) send([]);
 if (args.some(a => a.includes('/pulls/12/reviews'))) send([]);
 if (args.some(a => a.includes('/pulls/12'))) send({
-  number: 12, state: 'open', draft: true, head: { sha: ${JSON.stringify(head)}, ref: 'sasha/MONO-1508' },
+  number: 12, state: 'open', draft: true, head: { sha: ${JSON.stringify(head)}, ref: 'feature/MONO-1508' },
   title: 'MONO-1508 test', html_url: 'https://github.com/owner/repo/pull/12',
   body: '<!-- mono:ship -->\\nOld body', user: { login: 'owner' }, created_at: '2026-12-23T08:00:00Z',
 });
@@ -850,7 +850,7 @@ if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: {
 if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
 const isAfterReady = calls.some(c => c[0] === 'pr' && c[1] === 'ready');
 send({ data: { repository: { pullRequest: {
-  headRefOid: ${JSON.stringify(head)}, headRefName: 'sasha/MONO-1508', title: 'MONO-1508 test',
+  headRefOid: ${JSON.stringify(head)}, headRefName: 'feature/MONO-1508', title: 'MONO-1508 test',
   createdAt: '2026-12-23T00:00:00Z', updatedAt: '2026-12-23T10:01:00Z',
   state: 'OPEN', isDraft: !isAfterReady, author: { login: 'owner' },
   mergeStateStatus: isAfterReady ? 'CLEAN' : 'DRAFT', mergeable: 'MERGEABLE',
