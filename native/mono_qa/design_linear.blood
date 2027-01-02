@@ -32,7 +32,7 @@ priv fn is_js_truthy(val: std.json.Value) -> bool {
 priv fn is_js_truthy_opt(val: Option<std.json.Value>) -> bool { match val { .Some(v) => is_js_truthy(v), .None => false } }
 priv fn is_nonblank_opt(val: Option<std.json.Value>) -> bool { match val { .Some(v) => match v.as_str() { .Some(s) => !mono_kit.is_js_blank(s), .None => false }, .None => false } }
 priv fn is_error_obj(obj: std.json.Value) -> bool { obj.is_object() && (is_js_truthy_opt(mono_settings.obj_get(obj, "isError")) || is_js_truthy_opt(mono_settings.obj_get(obj, "is_error"))) }
-priv fn parse_json_opt(text: str) -> Option<std.json.Value> { (try std.json.Value.parse(text)).ok() }
+priv fn parse_json_opt(text: str) -> Option<std.json.Value> { if mono_kit.has_lone_surrogate(text) { .None } else { (try std.json.Value.parse(text)).ok() } }
 priv fn obj_field(obj: std.json.Value, key: str) -> Option<std.json.Value> { match mono_settings.obj_get(obj, key) { .Some(v) => if v.is_object() { .Some(move v) } else { .None }, .None => .None } }
 priv fn arr_field(obj: std.json.Value, key: str) -> Option<std.json.Value> { match mono_settings.obj_get(obj, key) { .Some(v) => if v.is_array() { .Some(move v) } else { .None }, .None => .None } }
 priv fn has_uuid_str(obj: std.json.Value, key: str) -> bool { match mono_kit.json_str(obj, key) { .Some(s) => is_any_uuid(s), .None => false } }

@@ -187,7 +187,13 @@ pub fn latest_design_approval(comments: Vec<std.json.Value>) -> Option<DesignApp
     let optional: [str; 4] = ["paper", "canvas", "tool", "idea"]
     let cands: Vec<ApprovalCand> = []
     for comment in comments {
-        let body = match mono_settings.obj_get(comment, "body") { .None => "", .Some(v) => if v.is_null() { "" } else { v.as_str() ?? v.encode() } }
+        let body: str = match mono_settings.obj_get(comment, "body") {
+            .None => "",
+            .Some(v) => if v.is_null() { "" } else {
+                let .Some(s) = v.as_str() else { fail mono_kit.err("bad-record: comment body must be a string") }
+                s
+            },
+        }
         let recs: Vec<ApprovalRec> = []
         for blk in comment_blocks(body) {
             if blk.fenced && blk.closed && blk.info == "mono-tech-page" { continue }
@@ -257,7 +263,7 @@ pub fn read_dump_comments(dump_dir: str, project_id: Option<str> = .None) -> Vec
         let (page_num, name) = pages[i]
         if page_num != i + 1u64 { fail mono_kit.err("bad-record: missing comments page") }
         let is_last = i + 1u64 == pages.len()
-        let .Some(ext) = extract_comments_payload(mono_kit.read_json(std.path.join_in(.Posix, dump_dir, name))?, true) else {
+        let .Some(ext) = extract_comments_payload(mono_kit.read_json_no_surrogates(std.path.join_in(.Posix, dump_dir, name))?, true) else {
             fail mono_kit.err("bad-record: unreadable or incomplete comments page")
         }
         if ext.incomplete_replies { fail mono_kit.err("bad-record: unreadable or incomplete comments page") }
@@ -273,7 +279,9 @@ pub fn read_dump_comments(dump_dir: str, project_id: Option<str> = .None) -> Vec
         } else if pages.len() > 1u64 { fail mono_kit.err("bad-record: unpaginated comments dump has multiple pages") }
         for item in ext.comments {
             if !item.is_object() || is_trashed(item) { continue }
-            if mono_settings.obj_get(item, "id") is .Some(id_v) { if is_js_truthy(id_v) && !seen.insert(id_v.encode()) { continue } }
+            if mono_settings.obj_get(item, "id") is .Some(id_v) {
+                if is_js_truthy(id_v) && !id_v.is_object() && !id_v.is_array() && !seen.insert(mono_kit.canonical_json(id_v)?) { continue }
+            }
             comments.push(item.clone())
         }
     }
@@ -281,7 +289,7 @@ pub fn read_dump_comments(dump_dir: str, project_id: Option<str> = .None) -> Vec
 }
 
 priv fn check_design_dump_inner(dump_dir: str, config: std.json.Value, repository: str, design_dir: Option<str>, mut pid_out: Option<str>) -> DesignDumpCheck needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
-    let raw_proj = mono_kit.read_json(std.path.join_in(.Posix, dump_dir, "project.json"))?
+    let raw_proj = mono_kit.read_json_no_surrogates(std.path.join_in(.Posix, dump_dir, "project.json"))?
     let proj_opt = normalize_project_entity(unwrap_single_entity(raw_proj, .Some("Project")) ?? raw_proj)
     pid_out = match proj_opt { .Some(p) => p.uuid.clone(), .None => .None }
     let .Some(proj) = proj_opt else { return DesignDumpCheck { ok: false, code: "bad-record", project_id: pid_out.clone() } }
@@ -291,7 +299,7 @@ priv fn check_design_dump_inner(dump_dir: str, config: std.json.Value, repositor
         return DesignDumpCheck { ok: false, code: "no-record", project_id: .Some(pid) }
     }
     if design.project != pid { return DesignDumpCheck { ok: false, code: "bad-record", project_id: .Some(pid), record_id: design.comment_id } }
-    let raw_prd = mono_kit.read_json(std.path.join_in(.Posix, dump_dir, "prd.json"))?
+    let raw_prd = mono_kit.read_json_no_surrogates(std.path.join_in(.Posix, dump_dir, "prd.json"))?
     let .Some(prd) = normalize_document_entity(unwrap_single_entity(raw_prd, .Some("Document")) ?? raw_prd) else {
         return DesignDumpCheck { ok: false, code: "bad-record", project_id: .Some(pid), record_id: design.comment_id }
     }
@@ -417,6 +425,7 @@ priv fn copy_design_snapshot_input(
         fail mono_kit.err("UI task does not bind the supplied design snapshot")
     }
     let resolved_config = mono_kit.resolve_abs(config)?
+    if mono_kit.has_lone_surrogate(mono_kit.read_text(resolved_config)?) { fail mono_kit.err("$resolved_config: invalid JSON: lone UTF-16 surrogate") }
     let raw_cfg = mono_settings.read_config_file(resolved_config)?
     let loaded_config = match mono_settings.choices_beside(resolved_config)? { .Some(ch) => mono_settings.overlay_choices(raw_cfg, ch)?, .None => raw_cfg }
     let checked = check_design_dump(dump, loaded_config, parent_or_self(parent_or_self(resolved_config)), .None)

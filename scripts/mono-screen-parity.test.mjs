@@ -463,3 +463,270 @@ test('removed screen/design commands in scripts/orchestrator/qa.mjs fail after m
     assert.notEqual(res.status, 0, `qa.mjs ${cmd} must be removed`);
   }
 });
+
+test('MONO-1562 R1 #1: lone UTF-16 surrogates are refused with exit 1 across screen-compare, screen-items, and design-snapshot', (t) => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r1-surrogate-')));
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home };
+
+  // Unpaired high surrogates \ud800 vs \ud801 must NOT collapse into U+FFFD and report "no differences".
+  const aLone = path.join(dir, 'approved-lone.json');
+  const bLone = path.join(dir, 'build-lone.json');
+  fs.writeFileSync(aLone, '{"screen":"S","state":"default","tokens":{},"children":[{"order":1,"kind":"text","text":"\\ud800"}]}');
+  fs.writeFileSync(bLone, '{"screen":"S","state":"default","tokens":{},"children":[{"order":1,"kind":"text","text":"\\ud801"}]}');
+  const cmpLone = runMono(['qa', 'screen-compare', '--approved', aLone, '--build', bLone, '--tool', 'paper'], { env });
+  assert.equal(cmpLone.status, 1, `expected exit 1 on lone high surrogate, got ${cmpLone.status}: ${cmpLone.stdout} ${cmpLone.stderr}`);
+
+  // Unpaired low surrogate \udc00 must also fail with exit 1.
+  const bLow = path.join(dir, 'build-low.json');
+  fs.writeFileSync(bLow, '{"screen":"S","state":"default","tokens":{},"children":[{"order":1,"kind":"text","text":"\\udc00"}]}');
+  const aClean = path.join(dir, 'approved-clean.json');
+  fs.writeFileSync(aClean, '{"screen":"S","state":"default","tokens":{},"children":[{"order":1,"kind":"text","text":"ok"}]}');
+  const cmpLow = runMono(['qa', 'screen-compare', '--approved', aClean, '--build', bLow, '--tool', 'paper'], { env });
+  assert.equal(cmpLow.status, 1, `expected exit 1 on lone low surrogate, got ${cmpLow.status}`);
+
+  // Valid surrogate pair (\ud83d\ude80) and escaped literal (\\ud800) must still succeed.
+  const aPair = path.join(dir, 'approved-pair.json');
+  const bPair = path.join(dir, 'build-pair.json');
+  fs.writeFileSync(aPair, '{"screen":"S","state":"default","tokens":{},"children":[{"order":1,"kind":"text","text":"\\ud83d\\ude80 \\\\ud800"}]}');
+  fs.writeFileSync(bPair, '{"screen":"S","state":"default","tokens":{},"children":[{"order":1,"kind":"text","text":"\\ud83d\\ude80 \\\\ud800"}]}');
+  const cmpPair = runMono(['qa', 'screen-compare', '--approved', aPair, '--build', bPair, '--tool', 'paper'], { env });
+  assert.equal(cmpPair.status, 0, cmpPair.stderr);
+  assert.deepEqual(JSON.parse(cmpPair.stdout), { differences: [] });
+
+  // screen-items must refuse lone surrogate in items JSON.
+  const itemsLone = path.join(dir, 'items-lone.json');
+  fs.writeFileSync(itemsLone, '[{"id":"T1","source":"task","artboard":"S","mode":"default","expectation":"\\ud800"}]');
+  const resItems = runMono(['qa', 'screen-items', '--root', dir, '--issue', 'SURR-1', '--head', '1'.repeat(40), '--items', itemsLone], { env });
+  assert.equal(resItems.status, 1, `expected exit 1 on lone surrogate in screen-items, got ${resItems.status}`);
+
+  // design-snapshot must refuse lone surrogate in dump comments.
+  const fx = makeDesignEnv(t);
+  const c1 = path.join(fx.dump, 'comments-1.json');
+  const injected = fs.readFileSync(c1, 'utf8').replace(/\}\s*$/, ', "extra": "\\ud800"}\n');
+  assert.ok(injected.includes('\\ud800'), 'sanity: lone surrogate must be injected');
+  fs.writeFileSync(c1, injected);
+  const resSnap = runMono([
+    'qa', 'design-snapshot', '--root', fx.stateRoot, '--issue', 'MONO-999',
+    '--config', fx.config, '--issue-file', fx.issueFile, '--dump', fx.dump, '--project-id', PROJECT_ID,
+  ], { env: fx.env });
+  assert.equal(resSnap.status, 1, `expected exit 1 on lone surrogate in design-snapshot, got ${resSnap.status}`);
+});
+
+test('MONO-1562 R1 #2: empty token name "" is not dereferenced and edge JSON values match JS identically', (t) => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r1-edge-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: dir };
+
+  const base = (overrides = {}) => ({
+    screen: 'Edge', state: 'default', tokens: {}, children: [{ order: 1, kind: 'text', text: 'Hi', layout: {} }],
+    ...overrides,
+  });
+
+  const edgeCases = [
+    {
+      name: 'empty token name "" must NOT dereference {"":"red"}',
+      tool: 'paper',
+      approved: base({ tokens: { '': 'red' }, children: [{ order: 1, kind: 'text', text: 'Hi', layout: { color: '' } }] }),
+      build: base({ tokens: {}, children: [{ order: 1, kind: 'text', text: 'Hi', layout: { color: 'red' } }] }),
+    },
+    {
+      name: 'empty token name "" in both approved and build with different token values',
+      tool: 'figma',
+      approved: base({ tokens: { '': 'red' }, children: [{ order: 1, kind: 'text', text: 'Hi', layout: { color: '' } }] }),
+      build: base({ tokens: { '': 'blue' }, children: [{ order: 1, kind: 'text', text: 'Hi', layout: { color: '' } }] }),
+    },
+    {
+      name: 'empty object token alias box_token="" matches JS typeof string check',
+      tool: 'paper',
+      approved: base({ tokens: { '': { a: 1 } }, children: [{ order: 1, kind: 'text', text: 'Hi', layout: { box: { a: 1 }, box_token: '' } }] }),
+      build: base({ tokens: {}, children: [{ order: 1, kind: 'text', text: 'Hi', layout: { box: { a: 1 } } }] }),
+    },
+    {
+      name: 'falsy layout values: "", 0, -0, null, false, empty array, array instead of string',
+      tool: 'figma',
+      approved: base({
+        tokens: { '': 'red', '0': 'zero', 'false': 'no' },
+        children: [{ order: 1, kind: 'text', text: '', layout: { a: '', b: 0, c: 0, d: null, e: false, f: [], g: ['x'], '': 'v', color: '', color_token: 0, bg: 'x', bg_token: false } }],
+      }),
+      build: base({
+        tokens: { '': 'red', '0': 'zero', 'false': 'no' },
+        children: [{ order: 1, kind: 'text', text: '', layout: { a: 'x', b: -0, c: 1, d: '', e: 0, f: {}, g: 'x', '': 'w', color: 'red', color_token: '', bg: 'x', bg_token: '' } }],
+      }),
+    },
+    {
+      name: '0 vs -0 raw JSON strict inequality in layout',
+      tool: 'paper',
+      approvedRaw: '{"screen":"Edge","state":"default","tokens":{},"children":[{"order":1,"kind":"text","text":"Hi","layout":{"z":0}}]}',
+      buildRaw: '{"screen":"Edge","state":"default","tokens":{},"children":[{"order":1,"kind":"text","text":"Hi","layout":{"z":-0}}]}',
+    },
+    {
+      name: 'empty key "" in props and nested layout object',
+      tool: 'figma',
+      approved: base({
+        children: [{ order: 1, kind: 'instance', component: 'Btn', props: { '': 'a', label: '', count: 0, flag: false, empty: null }, layout: { '': { '': 0 } } }],
+      }),
+      build: base({
+        children: [{ order: 1, kind: 'instance', component: 'Btn', props: { '': 'b', label: '', count: false, flag: null, empty: '' }, layout: { '': { '': '' } } }],
+      }),
+    },
+  ];
+
+  for (const c of edgeCases) {
+    const aRaw = c.approvedRaw ?? JSON.stringify(c.approved);
+    const bRaw = c.buildRaw ?? JSON.stringify(c.build);
+    const paper = ['paper', 'page'].includes(c.tool);
+    const jsDiffs = compareScreenComposition(JSON.parse(aRaw), JSON.parse(bRaw), { paper });
+    if (c.name.includes('must NOT dereference')) {
+      assert.ok(jsDiffs.some(d => d.point === 'children/1/layout/color'), 'sanity: JS must report color diff');
+    }
+    const aPath = path.join(dir, 'a.json');
+    const bPath = path.join(dir, 'b.json');
+    fs.writeFileSync(aPath, aRaw);
+    fs.writeFileSync(bPath, bRaw);
+    const nat = runMono(['qa', 'screen-compare', '--approved', aPath, '--build', bPath, '--tool', c.tool], { env });
+    assert.equal(nat.status, 0, `${c.name}: ${nat.stderr}`);
+    assert.deepEqual(JSON.parse(nat.stdout), { differences: jsDiffs }, `parity mismatch on: ${c.name}`);
+  }
+});
+
+test('MONO-1562 R1 #3: corrupted non-string comment.body is refused with exit 1 instead of accepting older design', (t) => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+
+  for (const [label, badBody] of [
+    ['array-instead-of-string', ['```text\nmono-design: broken\n```']],
+    ['object-instead-of-string', { text: '```text\nmono-design: broken\n```' }],
+  ]) {
+    const fx = makeDesignEnv(t);
+    const c1Path = path.join(fx.dump, 'comments-1.json');
+    const payload = JSON.parse(fs.readFileSync(c1Path, 'utf8'));
+    assert.ok(Array.isArray(payload.comments) && payload.comments.length >= 1);
+    payload.comments.push({
+      id: '55555555-5555-5555-5555-555555555555',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      body: badBody,
+    });
+    fs.writeFileSync(c1Path, JSON.stringify(payload, null, 2));
+
+    if (label === 'array-instead-of-string') {
+      const jsChecked = checkDesignDump(fx.dump, { projectName: 'Demo Product' }, fx.repo, path.join(fx.home, '.mono-agent-workflow/design'));
+      assert.equal(jsChecked.ok, false, 'sanity: JS must reject array comment.body with bad-record');
+      assert.equal(jsChecked.code, 'bad-record');
+    }
+
+    const nat = runMono([
+      'qa', 'design-snapshot', '--root', fx.stateRoot, '--issue', 'MONO-999',
+      '--config', fx.config, '--issue-file', fx.issueFile, '--dump', fx.dump, '--project-id', PROJECT_ID,
+    ], { env: fx.env });
+    assert.equal(nat.status, 1, `${label}: expected exit 1, got ${nat.status} (${nat.stdout} ${nat.stderr})`);
+  }
+});
+
+test('MONO-1562 R1 #4: ISO frozenTime parity on initial write and continuation across valid and invalid timestamps', (t) => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r1-time-')));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: home };
+
+  const issue = 'TIME-1';
+  const designFix = screenDesignFixture(root, issue, 'paper');
+  const jsDesign = readScreenDesign(designFix.manifest, issue);
+  const files = ['01-settings-default.png'];
+  const report = path.join(root, 'report.md');
+  fs.writeFileSync(report, '# QA\n');
+
+  const timestamps = [
+    '2026-10-21T10:00:00Z',
+    '2026-10-21T10:00Z',
+    '2026-10-21T10:00+08:00',
+    '2026-10-21T10:00:00+0800',
+    '2026-10-21T10:00+0800',
+    '2026-10-21T10:00:00.5Z',
+    '2026-10-21T10:00:00.123456Z',
+    '2026-10-21T10:00:00.123456789+08:00',
+    '2026-10-21T24:00:00Z',
+    '2026-10-21T24:00Z',
+    '2026-10-21T24:00:00.000Z',
+    '2026-10-21T24:00:00.001Z',
+    '2026-10-21T24:00:01Z',
+    '2026-10-21T24:01Z',
+    '2026-10-21 10:00:00Z',
+    '2026-10-21',
+    '2026-10-21T10:00:00+24:00',
+    '2026-10-21T10:00:00+08:60',
+    '2026-10-21T23:59:60Z',
+    '2026-10-21T10:00:00+08',
+    '2026-10-21T10:00:00.Z',
+    'not-a-date',
+  ];
+
+  timestamps.forEach((ts, idx) => {
+    const head = idx.toString(16).padStart(40, '0');
+    const comp = designFix.capture(root, head);
+    comp.screens[0].environment.frozenTime = ts;
+    const shot = comp.screens[0].screenshot;
+
+    let jsOk = true;
+    try {
+      compareScreens(jsDesign, comp, { head, files, evidenceRoot: path.join(root, 'qa', issue, head) });
+    } catch {
+      jsOk = false;
+    }
+
+    const itemsPath = path.join(root, `items-${idx}.json`);
+    const findingsPath = path.join(root, `findings-${idx}.json`);
+    fs.writeFileSync(itemsPath, JSON.stringify({
+      items: [{ id: 'L1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'default', expectation: 'Matches', image: files[0] }],
+      files,
+    }));
+    const rItems = runMono(['qa', 'screen-items', '--root', root, '--issue', issue, '--design', designFix.manifest, '--head', head, '--items', itemsPath], { env });
+    assert.equal(rItems.status, 0, rItems.stderr);
+    fs.writeFileSync(findingsPath, JSON.stringify({
+      items: [{ id: 'L1', outcome: 'passed', evidence: [shot] }],
+      comparison: comp,
+    }));
+    const rCheck = runMono(['qa', 'screen-check', '--root', root, '--issue', issue, '--head', head, '--findings', findingsPath, '--report', report], { env });
+    assert.equal(rCheck.status === 0, jsOk, `frozenTime=${JSON.stringify(ts)}: JS=${jsOk}, Blood status=${rCheck.status} (${rCheck.stderr})`);
+  });
+
+  // Continuation on the same head with a non-RFC3339 ISO timestamp accepted by JS (no seconds + TZ).
+  const contHead = 'e'.repeat(40);
+  const compCont = designFix.capture(root, contHead);
+  compCont.screens[0].environment.frozenTime = '2026-10-21T10:00+08:00';
+  const contShot = compCont.screens[0].screenshot;
+  const contItems = path.join(root, 'cont-items.json');
+  fs.writeFileSync(contItems, JSON.stringify({
+    items: [
+      { id: 'L1', source: 'design', kind: 'look', artboard: 'Settings', mode: 'default', expectation: 'Matches', image: files[0] },
+      { id: 'A1', source: 'design', kind: 'action', artboard: 'Settings', mode: 'default', expectation: 'Save works', image: files[0] },
+    ],
+    files,
+  }));
+  assert.equal(runMono(['qa', 'screen-items', '--root', root, '--issue', issue, '--design', designFix.manifest, '--head', contHead, '--items', contItems], { env }).status, 0);
+
+  const f1 = path.join(root, 'cont-f1.json');
+  fs.writeFileSync(f1, JSON.stringify({
+    items: [
+      { id: 'L1', outcome: 'passed', evidence: [contShot] },
+      { id: 'A1', outcome: 'transient', reason: 'network retry' },
+    ],
+    comparison: compCont,
+  }));
+  const c1 = runMono(['qa', 'screen-check', '--root', root, '--issue', issue, '--head', contHead, '--findings', f1, '--report', report], { env });
+  assert.equal(c1.status, 0, c1.stderr);
+  assert.equal(JSON.parse(c1.stdout).outcome, 'continue');
+
+  const f2 = path.join(root, 'cont-f2.json');
+  fs.writeFileSync(f2, JSON.stringify({
+    items: [{ id: 'A1', outcome: 'passed', evidence: [contShot] }],
+  }));
+  const c2 = runMono(['qa', 'screen-check', '--root', root, '--issue', issue, '--head', contHead, '--findings', f2, '--report', report], { env });
+  assert.equal(c2.status, 0, c2.stderr);
+  assert.equal(JSON.parse(c2.stdout).outcome, 'passed');
+});

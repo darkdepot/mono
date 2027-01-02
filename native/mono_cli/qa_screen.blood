@@ -45,8 +45,8 @@ pub fn cmd_qa_screen_compare(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio }
     let .Some(f) = parse_screen_flags(args, ["approved", "build"], ["tool"], [], SCREEN_COMPARE_USAGE)? else { return }
     let tool = f.values.lookup("tool")
     if tool is .Some(t) { if !mono_settings.str_in(t, ["paper", "wonder", "figma", "page"]) { fail mono_kit.err(SCREEN_COMPARE_USAGE) } }
-    let approved = mono_kit.read_json(mono_kit.resolve_abs(norm_path_arg(f.values.lookup("approved") ?? ""))?)?
-    let build = mono_kit.read_json(mono_kit.resolve_abs(norm_path_arg(f.values.lookup("build") ?? ""))?)?
+    let approved = mono_kit.read_json_no_surrogates(mono_kit.resolve_abs(norm_path_arg(f.values.lookup("approved") ?? ""))?)?
+    let build = mono_kit.read_json_no_surrogates(mono_kit.resolve_abs(norm_path_arg(f.values.lookup("build") ?? ""))?)?
     let items: Vec<std.json.Value> = []
     for d in mono_qa.compare_screen_composition(approved, build, tool == .Some("paper") || tool == .Some("page"))? {
         let o = std.json.object(); o.push("point", mono_settings.jstr(d.point)); o.push("description", mono_settings.jstr(d.description)); o.push("kind", mono_settings.jstr(d.kind))
