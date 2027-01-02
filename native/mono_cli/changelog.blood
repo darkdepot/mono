@@ -1,0 +1,341 @@
+namespace mono_cli
+
+priv const CHANGELOG_USAGE: str = "Usage: mono changelog --worktree DIR --config FILE [--check | --issues VERSION]"
+priv const FRAGMENT_MARKER_RE: str = "(?m)^<!-- fragment: ([A-Z][A-Z0-9]*-[0-9]+) sha256:([a-f0-9]{64}) -->\\r?$"
+priv const NEXT_RELEASE_RE: str = "(?m)^## \\[[0-9]+\\.[0-9]+\\.[0-9]+\\] - [0-9]{4}-[0-9]{2}-[0-9]{2}\\r?$"
+priv const FRAGMENT_KEY_RE: str = "^([A-Z][A-Z0-9]*)-([0-9]+)$"
+priv const RELEASE_DATE_RE: str = " - [0-9]{4}-[0-9]{2}-[0-9]{2}$"
+
+priv struct ChangelogArgs { worktree: str, config: str, check: bool, issues: Option<str> }
+priv struct ChangelogPolicy { fragment_dir: str, target: str, heading: str }
+priv struct Fragment { key: str, prefix: str, digits: str, file: str, body: str, digest: str, collected: bool }
+
+@derive(std.Json)
+priv struct ReleaseIssuesOut { version: str, issues: Vec<str> }
+
+priv fn req(ok: bool, msg: str) fails { mono_kit.CmdError } {
+    if !ok { fail mono_kit.err(msg) }
+}
+
+priv fn str_field(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) { .Some(v) => v.as_str(), .None => .None }
+}
+
+priv fn parse_changelog_args(argv: Vec<str>) -> Option<ChangelogArgs> needs { std.sys.Stdio } fails { mono_kit.CmdError } {
+    if argv.len() == 1u64 && (argv[0] == "--help" || argv[0] == "-h") {
+        mono_kit.write_out_line(CHANGELOG_USAGE)?; return .None
+    }
+    let worktree: Option<str> = .None
+    let config: Option<str> = .None
+    let issues: Option<str> = .None
+    let check = false
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let flag = argv[i]
+        if flag == "--check" && !check {
+            check = true; i = i + 1u64
+        } else if (flag == "--worktree" || flag == "--config" || flag == "--issues")
+            && i + 1u64 < argv.len() && !argv[i + 1u64].is_empty() && !argv[i + 1u64].starts_with("--") {
+            let val = argv[i + 1u64].clone()
+            if flag == "--worktree" && worktree.is_none() { worktree = .Some(move val) }
+            else if flag == "--config" && config.is_none() { config = .Some(move val) }
+            else if flag == "--issues" && issues.is_none() { issues = .Some(move val) }
+            else { fail mono_kit.err("invalid argument: $flag") }
+            i = i + 2u64
+        } else { fail mono_kit.err("invalid argument: $flag") }
+    }
+    let .Some(wt) = worktree else { fail mono_kit.err(CHANGELOG_USAGE) }
+    let .Some(cfg) = config else { fail mono_kit.err(CHANGELOG_USAGE) }
+    req(!(check && issues.is_some()), CHANGELOG_USAGE)?
+    .Some(ChangelogArgs { worktree: move wt, config: move cfg, check, issues: move issues })
+}
+
+priv fn settings_file(file: str) -> str needs { std.sys.Fs } {
+    let base = std.path.file_name_in(.Posix, file) catch { NotFound {} => return file.clone() }
+    if base != "mono.config.json" && base != "mono-workflow.config.json" { return file.clone() }
+    let dir = std.path.parent_in(.Posix, file) catch { NotFound {} => return file.clone() }
+    for name in ["mono.config.json", "mono-workflow.config.json"] {
+        let cand = std.path.join_in(.Posix, dir, name)
+        if mono_kit.exists_follow(cand) { return cand }
+    }
+    file.clone()
+}
+
+priv fn check_obj_keys(v: view std.json.Value, allowed: Vec<str>, label: str) fails { mono_kit.CmdError } {
+    match v {
+        std.json.Value.Object { keys, .. } => {
+            for i in 0u64..keys.len() { req(allowed.contains(keys[i]), "landing: $label contains unknown keys")? }
+        },
+        _ => fail mono_kit.err("landing: $label must be an object"),
+    }
+}
+
+priv fn check_rel_path(v: view std.json.Value, label: str, dir: bool) -> str fails { mono_kit.CmdError } {
+    let .Some(s) = v.as_str() else { fail mono_kit.err("landing: $label must be a repository-relative path") }
+    let bytes: [u8] = s
+    let has_nul = for b in bytes { if b == 0u8 { break true } } else { false }
+    let drive = bytes.len() >= 2u64 && bytes[1] == 58u8
+        && ((bytes[0] >= 65u8 && bytes[0] <= 90u8) || (bytes[0] >= 97u8 && bytes[0] <= 122u8))
+    req(!s.trim().is_empty() && !s.contains("\\") && !has_nul && !s.starts_with("/") && !drive,
+        "landing: $label must be a repository-relative path")?
+    let stripped = if dir && s.ends_with("/") { s[0u64..s.len() - 1u64].clone() } else { s.clone() }
+    for part in stripped.split("/") {
+        req(!part.is_empty() && part != "." && part != "..", "landing: $label has invalid path segments")?
+    }
+    s
+}
+
+priv fn validate_landing_changelog(cfg: std.json.Value) -> Option<ChangelogPolicy> fails { mono_kit.CmdError } {
+    req(!cfg.is_null(), "config must be a JSON object")?
+    let .Some(landing) = cfg.get_view("landing") else { return .None }
+    check_obj_keys(landing, ["serialPaths", "changelog", "validation", "install"], "landing")?
+    if landing.get_view("serialPaths") is .Some(sp) {
+        let seen = Set.new<str>()
+        match sp {
+            std.json.Value.List { items } => {
+                for i in 0u64..items.len() {
+                    let p = check_rel_path(items[i], "serialPaths entry", true)?
+                    req(seen.insert(move p), "landing: serialPaths contains duplicates")?
+                }
+            },
+            _ => fail mono_kit.err("landing: serialPaths must be an array"),
+        }
+    }
+    if landing.get_view("validation") is .Some(val) {
+        check_obj_keys(val, ["check", "timeoutSec"], "validation")?
+        let chk = str_field(val, "check")
+        req(chk is .Some(s) && !s.trim().is_empty(), "landing: validation.check must be non-empty")?
+        let ts: Option<i64> = match val.get_view("timeoutSec") { .Some(v) => v.as_i64(), .None => .None }
+        req(ts is .Some(n) && n > 0i64, "landing: validation.timeoutSec must be a positive integer")?
+    }
+    if landing.get_view("install") is .Some(inst) {
+        req(inst.as_str() is .Some(s) && (s == "per-merge" || s == "wave-drain"),
+            "landing: install must be per-merge or wave-drain")?
+    }
+    let .Some(ch) = landing.get_view("changelog") else { return .None }
+    check_obj_keys(ch, ["fragmentDir", "target", "heading"], "changelog")?
+    let .Some(fd_v) = ch.get_view("fragmentDir") else { fail mono_kit.err("landing: changelog.fragmentDir must be a repository-relative path") }
+    let .Some(tg_v) = ch.get_view("target") else { fail mono_kit.err("landing: changelog.target must be a repository-relative path") }
+    let fragment_dir = check_rel_path(fd_v, "changelog.fragmentDir", true)?
+    let target = check_rel_path(tg_v, "changelog.target", false)?
+    let .Some(h) = str_field(ch, "heading") else { fail mono_kit.err("landing: changelog.heading must be a non-empty line") }
+    req(!h.trim().is_empty() && !h.contains("\r") && !h.contains("\n"), "landing: changelog.heading must be a non-empty line")?
+    .Some(ChangelogPolicy { fragment_dir, target, heading: h })
+}
+
+priv fn resolved_location(file: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if mono_kit.exists_follow(file) { return mono_kit.realpath_existing(file)? }
+    let parent = std.path.parent_in(.Posix, file) catch { NotFound {} => return file.clone() }
+    if parent == file { return file.clone() }
+    let base = std.path.file_name_in(.Posix, file) catch { NotFound {} => return file.clone() }
+    std.path.join_in(.Posix, resolved_location(parent)?, base)
+}
+
+priv fn inside_worktree(worktree: str, relative: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let file = mono_kit.resolve_lexical(worktree, relative)
+    let real = resolved_location(file)?
+    let prefix = if worktree.ends_with("/") { worktree.clone() } else { "$worktree/" }
+    req(real.starts_with(prefix), "path outside worktree: $relative")?
+    file
+}
+
+priv fn regular_bytes(file: str) -> Vec<u8> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let st = std.sys.Fs.lstat(file) catch { e => fail mono_kit.io_err(e) }
+    req(st.kind == std.sys.FileKind.File, "not a regular file: $file")?
+    mono_kit.read_bytes(file)?
+}
+
+priv fn decode_utf8(bytes: [u8]) -> str fails { mono_kit.CmdError } {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail mono_kit.err("The encoded data was not valid for encoding utf-8"),
+    }
+}
+
+priv fn replace_atomic(target: str, bytes: [u8]) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let st = std.sys.Fs.stat(target) catch { e => fail mono_kit.io_err(e) }
+    let mode = (st.mode & 4095u16).to_u32()
+    let af = std.sys.AtomicFile.create(target, mode) catch { e => fail mono_kit.io_err(e) }
+    let (tmp, fd) = af.into_parts()
+    let out = try {
+        let step = try {
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.set_file_mode(fd, mode)?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        }
+        let closed = try std.sys.Fs.close(move fd)
+        step?; closed?
+        std.sys.Fs.rename_os(tmp, std.path.OsPath.from_str(target))?
+    }
+    if out is .Err(e) {
+        let _ = (try std.sys.Fs.remove_os(tmp)).is_ok()
+        fail mono_kit.io_err(e)
+    }
+    if (try std.path.parent_in(.Posix, target)) is .Ok(parent) { mono_kit.sync_dir(parent)? }
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") { line[0u64..line.len() - 1u64].clone() } else { line.clone() }
+}
+
+priv fn release_issues(text: str, version: str) -> Vec<str> fails { mono_kit.CmdError } {
+    req(!version.contains("\r") && !version.contains("\n"), "version must be a single line")?
+    let date_re = mono_kit.compile_re(RELEASE_DATE_RE)?
+    let marker_re = mono_kit.compile_re(FRAGMENT_MARKER_RE)?
+    let lines = text.split("\n")
+    let heading = "## [$version]"
+    let start: Option<u64> = for i in 0u64..lines.len() {
+        if mono_kit.re_replace_all(date_re, strip_cr(lines[i]), "") == heading { break .Some(i) }
+    } else { .None }
+    let .Some(s) = start else { fail mono_kit.err("missing changelog section: $version") }
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for i in (s + 1u64)..lines.len() {
+        let line = strip_cr(lines[i])
+        if line.starts_with("## ") { break }
+        if marker_re.captures(line) is .Some(caps) {
+            if caps.text(line, 1u64) is .Some(key) {
+                if seen.insert(key.clone()) { out.push(move key) }
+            }
+        }
+    }
+    out
+}
+
+priv fn find_heading(text: str, heading: str) -> Option<(u64, str)> {
+    let b: [u8] = text
+    let n = b.len()
+    let pos: u64 = 0u64
+    while pos <= n {
+        let end = pos
+        while end < n && b[end] != 10u8 { end = end + 1u64 }
+        let line_end = if end > pos && b[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        if text[pos..line_end] == heading {
+            if end < n { return .Some((end + 1u64, if line_end < end { "\r\n" } else { "\n" })) }
+            return .Some((end, ""))
+        }
+        if end == n { break }
+        pos = end + 1u64
+    }
+    .None
+}
+
+priv fn cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn trim_zeros(s: str) -> view str from { s } {
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) == 48u8 { i = i + 1u64 }
+    s[i..s.len()]
+}
+
+priv fn cmp_fragments(a: Fragment, b: Fragment) -> std.Ordering {
+    let p = cmp_str(a.prefix, b.prefix)
+    if p != std.Ordering.Equal { return p }
+    let ta = trim_zeros(a.digits)
+    let tb = trim_zeros(b.digits)
+    if ta.len() < tb.len() { return std.Ordering.Less }
+    if ta.len() > tb.len() { return std.Ordering.Greater }
+    let n = cmp_str(ta, tb)
+    if n != std.Ordering.Equal { return n }
+    cmp_str(a.key, b.key)
+}
+
+priv fn assemble_changelog(args: ChangelogArgs) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    let cfg_path = settings_file(mono_kit.resolve_abs(args.config)?)
+    let .Some(policy) = validate_landing_changelog(mono_kit.read_json(cfg_path)?)? else {
+        req(args.issues.is_none(), "landing.changelog is not configured")?
+        mono_kit.write_out_line("changelog: not configured")?; return
+    }
+    let worktree = mono_kit.realpath_existing(mono_kit.resolve_abs(args.worktree)?)?
+    let target = inside_worktree(worktree, policy.target)?
+    if args.issues is .Some(version) {
+        let issues = release_issues(decode_utf8(regular_bytes(target)?)?, version)?
+        mono_kit.write_out_line(std.json.encode(ReleaseIssuesOut { version: version.clone(), issues }))?; return
+    }
+    let dir = inside_worktree(worktree, policy.fragment_dir)?
+    let real_target = resolved_location(target)?
+    let real_dir = resolved_location(dir)?
+    req(!real_target.starts_with("$real_dir/") && real_target != real_dir, "changelog target must be outside fragmentDir")?
+    let text = decode_utf8(regular_bytes(target)?)?
+    let .Some((offset, heading_eol)) = find_heading(text, policy.heading) else {
+        fail mono_kit.err("missing heading: ${policy.heading}")
+    }
+    let rest = text[offset..text.len()]
+    let target_section = match regex.find(mono_kit.compile_re(NEXT_RELEASE_RE)?, rest) {
+        .Some(sp) => rest[0u64..sp.lo],
+        .None => rest,
+    }
+    let marker_re = mono_kit.compile_re(FRAGMENT_MARKER_RE)?
+    let markers = Map.new<str, str>()
+    let first_marker: Option<u64> = .None
+    for caps in marker_re.captures_all(target_section) {
+        if first_marker.is_none() {
+            if caps.get(0u64) is .Some(sp) { first_marker = .Some(sp.lo) }
+        }
+        if caps.text(target_section, 1u64) is .Some(k) {
+            if caps.text(target_section, 2u64) is .Some(h) {
+                match markers.lookup(k) {
+                    .None => markers.insert(move k, move h),
+                    .Some(prev) => if prev != h { markers.insert(move k, "") },
+                }
+            }
+        }
+    }
+    let key_re = mono_kit.compile_re(FRAGMENT_KEY_RE)?
+    let fragments: Vec<Fragment> = []
+    if mono_kit.exists_follow(dir) {
+        let entries = std.sys.Fs.list(dir) catch { e => fail mono_kit.io_err(e) }
+        for entry in entries {
+            if !entry.name.ends_with(".md") { continue }
+            let key = entry.name[0u64..entry.name.len() - 3u64].clone()
+            let .Some(caps) = key_re.captures(key) else { fail mono_kit.err("invalid fragment key: ${entry.name}") }
+            let file = inside_worktree(worktree, std.path.join_in(.Posix, policy.fragment_dir, entry.name))?
+            let bytes = regular_bytes(file)?
+            let body = decode_utf8(bytes)?
+            req(!body.trim().is_empty(), "empty fragment: $key")?
+            let digest = mono_kit.sha256_bytes(bytes)
+            let collected = match markers.lookup(key) {
+                .None => false,
+                .Some(prev) => if prev == digest { true } else { fail mono_kit.err("fragment digest mismatch: $key") },
+            }
+            fragments.push(Fragment {
+                key: move key, prefix: caps.text(key, 1u64) ?? "", digits: caps.text(key, 2u64) ?? "",
+                file: move file, body: move body, digest: move digest, collected,
+            })
+        }
+    }
+    fragments.sort_by(cmp_fragments)
+    let newline = if heading_eol.is_empty() { "\n" } else { heading_eol }
+    let add_parts: Vec<str> = []
+    for f in fragments {
+        if !f.collected {
+            let tail = if f.body.ends_with("\n") { "" } else { newline }
+            add_parts.push("<!-- fragment: ${f.key} sha256:${f.digest} -->$newline${f.body}$tail")
+        }
+    }
+    let additions = std.text.join(add_parts, newline)
+    let result = if additions.is_empty() {
+        text.clone()
+    } else if first_marker is .Some(fm) {
+        let cut = offset + fm
+        let prefix = text[0u64..cut]
+        let sep = if prefix.ends_with("$newline$newline") { "" } else { newline }
+        "$prefix$sep$additions$newline${text[cut..text.len()]}"
+    } else {
+        let lead = if heading_eol.is_empty() { newline } else { "" }
+        "${text[0u64..offset]}$lead$newline$additions${text[offset..text.len()]}"
+    }
+    if args.check { mono_kit.write_out(result)?; return }
+    if !additions.is_empty() { replace_atomic(target, std.bytes.of_str(result))? }
+    for f in fragments { std.sys.Fs.remove(f.file) catch { e => fail mono_kit.io_err(e) } }
+    if !fragments.is_empty() { mono_kit.sync_dir(dir)? }
+    mono_kit.write_out_line("changelog: assembled ${add_parts.len()}; removed ${fragments.len()}")?
+}
+
+pub fn run_changelog(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    let run = try {
+        if parse_changelog_args(args)? is .Some(parsed) { assemble_changelog(parsed)? }
+    }
+    if run is .Err(e) { fail mono_kit.with_prefix("changelog", e) }
+}

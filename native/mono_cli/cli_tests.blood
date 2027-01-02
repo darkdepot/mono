@@ -4,6 +4,7 @@ test "cli help and version ignore foreign cwd VERSION and use MONO_VERSION or bi
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         assert dispatch(["--help"]) == 0u8
         let help_out = std.sys.Stdio.Capture.stdout_text()?
+        assert help_out.contains("changelog")
         assert help_out.contains("docs-check")
         assert help_out.contains("read-budget")
         assert help_out.contains("validate-plugin")
