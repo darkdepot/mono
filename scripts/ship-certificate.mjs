@@ -154,12 +154,6 @@ export function shipBinding(report, repo) {
   return { repo: expectedRepo?.slug ?? reportRepo?.slug, pr, head: report.head };
 }
 
-export function hasShipEvidence(source) {
-  if (!source || typeof source !== "object") return false;
-  return source.ship != null || source.shipCertificate !== undefined || source.certificate !== undefined
-    || source.shipReport != null || source.pr != null || source.prReport != null;
-}
-
 function unwrapShipSource(source, fallback = {}) {
   if (!source || typeof source !== "object") return null;
   if (source.ship != null) return unwrapShipSource(source.ship, fallback);
@@ -205,29 +199,4 @@ export function normalizeShipBinding(source, expected = {}) {
     pr: bound.pr,
     ...(bound.repo !== undefined ? { repo: bound.repo } : {}),
   };
-}
-
-// Validate QA Ship binding without letting caller fields overwrite saved PR/repo identity.
-export function verifyQaShipBinding(saved, incoming, expected = {}, { requireIncoming = false } = {}) {
-  const incomingPresent = hasShipEvidence(incoming);
-  const savedPresent = hasShipEvidence(saved);
-  if (requireIncoming && !incomingPresent) throw new Error("green ship report requires a valid PR number");
-  if (incomingPresent) {
-    const incomingBound = normalizeShipBinding(incoming, expected);
-    if (savedPresent) {
-      const savedBound = normalizeShipBinding(saved, {
-        issue: incomingBound.issue,
-        head: incomingBound.head,
-        pr: incomingBound.pr,
-        ...(incomingBound.repo !== undefined ? { repo: incomingBound.repo } : expected.repo !== undefined ? { repo: expected.repo } : {}),
-      });
-      return {
-        ...incomingBound,
-        ...(incomingBound.repo === undefined && savedBound.repo !== undefined ? { repo: savedBound.repo } : {}),
-      };
-    }
-    return incomingBound;
-  }
-  if (savedPresent) return normalizeShipBinding(saved, expected);
-  throw new Error("green ship report requires a valid PR number");
 }

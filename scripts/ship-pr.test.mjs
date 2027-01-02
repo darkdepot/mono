@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, evaluateReadyShip, matchesThreadReply, remarkDigest } from './ship-pr.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, evaluateReadyShip, remarkDigest } from './ship-pr.mjs';
 import { evaluateShip, directShipGateResult } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 
@@ -168,14 +168,13 @@ test('the «Проверки» line names only finished successful checks as pas
     'Проверки: 2 из 7 прошли; пропущено: docs; нейтрально: codeql; упало: lint; идёт: greptile; перенесено: живой прогон');
   assert.equal(checksLine({ checks: [], head }), 'Проверки: 0 из 0 прошли');
 });
-test('description: clean author text without hidden markers, bot block kept, legacy markers still readable', () => {
+test('description: clean author text without hidden markers, bot block kept', () => {
   const line = checksLine({ checks: [passedCheck('validate')], head });
   const bot = '<!-- greptile_comment -->\n## Greptile Summary\nBot text\n<!-- /greptile_comment -->';
   const body = composeBody({ author: `${author()}\n\n${line}`, head, current: composeBody({ author: 'old', head: older }) + `\n\n${bot}` });
   assert.doesNotMatch(body, /<!-- mono:ship/);
   assert.ok(body.endsWith(`${bot}\n`));
   assert.doesNotMatch(body, /\bold\b/);
-  assert.equal(authorPart(body), null, 'clean bodies carry no legacy marker wrapper');
   const legacy = composeBody({ author: 'new', head, current: `${SHIP_MARKER}\nold draft claim\n\n<!-- greptile_comment -->\nBot\n<!-- /greptile_comment -->` });
   assert.match(legacy, /<!-- greptile_comment -->\nBot/, 'a draft without the author block keeps the bot block');
   assert.doesNotMatch(legacy, /old draft claim/, 'old author text does not stay visible');
@@ -185,17 +184,6 @@ test('description: clean author text without hidden markers, bot block kept, leg
   assert.match(commas, /перенесено: браузер \/ мобильный экран, живой прогон$/);
   const source = fs.readFileSync(new URL('./ship-pr.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /bodyProblems|descriptionBlockers|description refused|descriptionFailures/, 'publication runs no description check and no description pass');
-});
-test('legacy Ship body markers remain readable by authorPart', () => {
-  const publishedAt = '2026-11-15T10:00:00.000Z';
-  const legacyMarked = `${SHIP_MARKER}\n<!-- mono:ship body head=${head} published=${publishedAt} -->\nsummary\n<!-- /mono:ship body -->\n`;
-  assert.equal(authorPart(legacyMarked).head, head);
-  assert.equal(authorPart(legacyMarked).publishedAt, publishedAt);
-  assert.equal(authorPart(legacyMarked).text, 'summary');
-  assert.equal(authorPart(legacyMarked).outside, '');
-  assert.equal(authorPart(`<!-- mono:ship body head=${head} -->\nlegacy\n<!-- /mono:ship body -->`).publishedAt, null);
-  const nested = legacyMarked.replace('<!-- /mono:ship body -->', '<!-- /mono:ship body -->\nhidden claim\n<!-- /mono:ship body -->');
-  assert.equal(authorPart(nested), null, 'repeated markers leave no trusted author part');
 });
 
 const product = (t, linear) => {
@@ -442,15 +430,6 @@ test('MONO-792: a long P2 cannot hide either urgent reply or mix up their commit
   assert.deepEqual(remarks.map(r => r.body), comments.slice(1).map(c => c.body));
 });
 
-test('a marked reply must publish the confirmed decision and rationale together', () => {
-  const row = { decision: 'rejected', evidence: 'Already guarded.' };
-  const reply = { body: [SHIP_MARKER, row.decision, row.evidence].join('\r\n') };
-  assert.ok(matchesThreadReply(reply, row));
-  assert.equal(matchesThreadReply(reply, { ...row, decision: 'deferred' }), false);
-  assert.equal(matchesThreadReply(reply, { ...row, evidence: 'Another reason.' }), false);
-  assert.equal(matchesThreadReply(undefined, row), false);
-});
-
 test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGES_REQUESTED and null rollup, and guards ready_for_review', async () => {
   const baseOid = '9'.repeat(40);
   const movedHead = '8'.repeat(40);
@@ -604,7 +583,7 @@ test('MONO-1485 R1: P1 #3/#4/#6 and P2 #1/#2/#3 in pr-checks, ship-pr, and grept
   // P2 #1: GitHub-required Greptile Review with app slug greptile-apps is not excluded in evaluateShip or requiredReadyState.
   const reqGreptileRun = { __typename: 'CheckRun', name: 'Greptile Review', status: 'COMPLETED', conclusion: 'FAILURE', head, checkSuite: { commit: { oid: head }, app: { slug: 'greptile-apps' } } };
   const reqGreptileSnap = baseSnap({ requiredChecks: ['validate', 'Greptile Review'], checks: [greenCi, reqGreptileRun] });
-  assert.throws(() => evaluateShip(reqGreptileSnap, null, { shipBotMode: 'on-demand' }), /Greptile Review/);
+  assert.throws(() => evaluateShip(reqGreptileSnap, { shipBotMode: 'on-demand' }), /Greptile Review/);
   assert.deepEqual(requiredReadyState({ snapshot: reqGreptileSnap, head, policy: { shipBotMode: 'on-demand' } }).failed, ['Greptile Review']);
 
   // P2 #2: evaluateShip explicitly refuses isDraft: true even if mergeStateStatus is CLEAN.
@@ -638,7 +617,7 @@ test('MONO-1485 P3: evaluateShip refuses own PENDING review, missing required ch
     err => err instanceof ShipPending && /required check delayed-required-check absent or pending/.test(err.message),
   );
   assert.throws(
-    () => evaluateShip(baseSnap({ requiredChecks: ['validate'], checks: [{ ...greenCi, conclusion: 'FAILURE' }] }), null, { nonBlockingChecks: [{ name: 'validate', reason: 'override attempt' }] }),
+    () => evaluateShip(baseSnap({ requiredChecks: ['validate'], checks: [{ ...greenCi, conclusion: 'FAILURE' }] }), { nonBlockingChecks: [{ name: 'validate', reason: 'override attempt' }] }),
     /required check validate not successful/,
   );
 

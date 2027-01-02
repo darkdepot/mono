@@ -1,9 +1,8 @@
 # Recorded Vercel responses
 
 Sanitized responses from the MONO-421 host probe, local date 2026-11-15, Vercel
-CLI 59.5.0, project `mono-deploy-probe`. `scripts/deploy.test.mjs` and
-`scripts/linear-sync.test.mjs` read their `response`; nothing here makes a
-network request.
+CLI 59.5.0, project `mono-deploy-probe`. `scripts/deploy.test.mjs` reads
+their `response`; nothing here makes a network request.
 
 | File | Observed result |
 | --- | --- |

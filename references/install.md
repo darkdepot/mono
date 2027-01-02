@@ -610,11 +610,10 @@ Product repos keep only `.agents/mono.config.json`; never vendor skill
 bodies, wrappers, workflow lockfiles, checkers or updater CI. A repo that still has
 `.agents/mono-workflow.config.json` keeps working: every command finds the file under
 either name, and the new name wins when both exist. Rename the `choices` file beside it
-in the same commit. Use
-`scripts/project-config.mjs --repo /path/to/product --write --clean` for config
-migration and `--check` for shape, required fields, placeholders and forbidden files;
+in the same commit. Use `scripts/project-config.mjs --repo /path/to/product --write` to create a
+config and `--check` for shape, required fields, placeholders and forbidden files;
 `scripts/settings-show.mjs --repo /path/to/product` shows effective settings and each value's source;
-an old-shape file is rewritten only by `scripts/settings-check.mjs` after the owner's «да», never by `--write --clean`.
+an old-shape file is rewritten only by `scripts/settings-check.mjs` after the owner's «да».
 The optional `projectLabels` section needs no manual setup: the orchestrator offers a scheme once
 ([project labels](project-labels.md#первая-настройка)).
 Config fields/policies: [handbook](../HANDBOOK.md#project-config). Use null for absent

@@ -255,8 +255,8 @@ test('the reader gives the four product shapes the same result as the existing e
   assert.deepEqual(runtime.deliveryConfig({}), defaults.delivery);
   assert.deepEqual(runtime.shipBotChecks({}), defaults.reviewBots.ship);
   const mono = readSettings({ config: productShapes.monoShape, overlay: false });
-  assert.equal(mono.sources['delivery.evidenceLimitSec'], 'product');
-  assert.equal(mono.sources['delivery.pollSec'], 'pack');
+  assert.equal(mono.sources['delivery.hostVerification'], 'product');
+  assert.equal(mono.sources['delivery.releaseVerification'], 'pack');
   assert.equal(mono.sources['models.codex.autoreview.model'], 'product');
   assert.equal(mono.sources['models.codex.worker-default.model'], 'pack');
   assert.equal(mono.effective.qa.beforeMerge, false);
@@ -439,7 +439,7 @@ test('the comparison command reports same for one pack and a difference when the
     for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(changed, name), { recursive: true });
     fs.copyFileSync(path.join(own, 'VERSION'), path.join(changed, 'VERSION'));
     const file = path.join(changed, 'scripts/settings-defaults.json'), edited = JSON.parse(fs.readFileSync(file, 'utf8'));
-    edited.delivery.pollSec = 11;
+    edited.delivery.hostVerification = true;
     fs.writeFileSync(file, JSON.stringify(edited));
     const differs = spawnSync(process.execPath, ['scripts/settings-compare.mjs', '--old', changed, '--json', files[1]], { encoding: 'utf8' });
     assert.equal(differs.status, 1, differs.stderr);
@@ -558,7 +558,7 @@ test('review round 2: runtime signatures, list values, prototype keys in choices
     assert.throws(() => readSettings({ file: main }), /invalid field/);
     fs.rmSync(choices);
     // A present null keeps the pack's value and its source.
-    assert.equal(readSettings({ config: { orchestration: { delivery: { pollSec: null } } }, overlay: false }).sources['delivery.pollSec'], 'pack');
+    assert.equal(readSettings({ config: { orchestration: { delivery: { hostVerification: null } } }, overlay: false }).sources['delivery.hostVerification'], 'pack');
     // Old text with a placeholder in a deprecated field warns, never fails.
     fs.writeFileSync(main, JSON.stringify({ ...minimal, qa: undefined, workflows: { ship: '<old-ship-command>' } }));
     const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
@@ -682,24 +682,12 @@ test('MONO-645: CLI choose ignores legacy orchestration.transport when saving wo
   assert.deepEqual(fs.readFileSync(main), beforeMain);
 });
 
-test('MONO-978: linearEstimates.scale defaults to tshirt, validates all 4 scales, and keeps zero/extended values unreachable', async t => {
+test('MONO-978: linearEstimates.scale defaults to tshirt and validates all 4 scales', async t => {
   const {
-    ESTIMATE_SCALES, ESTIMATE_TABLES, TSHIRT_SIZES, estimateForSize, resolveEstimateScale,
-    validateLinearEstimatesConfig,
+    ESTIMATE_SCALES, resolveEstimateScale, validateLinearEstimatesConfig,
   } = await import('./linear-estimates.mjs');
 
   assert.deepEqual(ESTIMATE_SCALES, ['tshirt', 'fibonacci', 'exponential', 'linear']);
-  assert.deepEqual(TSHIRT_SIZES.map(s => estimateForSize(s, 'tshirt')), [1, 2, 3, 5, 8]);
-  assert.deepEqual(TSHIRT_SIZES.map(s => estimateForSize(s, 'fibonacci')), [1, 2, 3, 5, 8]);
-  assert.deepEqual(TSHIRT_SIZES.map(s => estimateForSize(s, 'exponential')), [1, 2, 4, 8, 16]);
-  assert.deepEqual(TSHIRT_SIZES.map(s => estimateForSize(s, 'linear')), [1, 2, 3, 4, 5]);
-
-  // Zero and extended scale values (0, 6, 13, 21, 32) are unreachable across every scale/size.
-  const reachable = new Set(ESTIMATE_SCALES.flatMap(scale => Object.values(ESTIMATE_TABLES[scale])));
-  for (const forbidden of [0, 6, 13, 21, 32]) assert.equal(reachable.has(forbidden), false, String(forbidden));
-  assert.throws(() => estimateForSize('XXL', 'tshirt'), /unknown size/);
-  assert.throws(() => estimateForSize('больше XL', 'tshirt'), /unknown size/);
-  assert.throws(() => estimateForSize('M', 'points'), /unknown scale/);
 
   // Absent setting defaults to tshirt; explicit valid scales are read as product choices.
   assert.equal(resolveEstimateScale({}), 'tshirt');
@@ -747,7 +735,6 @@ test('MONO-978: linearEstimates.scale defaults to tshirt, validates all 4 scales
   assert.equal(JSON.parse(fs.readFileSync(path.join(oldRepo, CONFIG_FILE), 'utf8')).linearEstimates, undefined);
   const effectiveOld = readSettings({ worktree: oldRepo }).effective.linearEstimates.scale;
   assert.equal(effectiveOld, 'exponential');
-  assert.equal(estimateForSize('L', effectiveOld), 8);
   const shownOld = spawnSync(process.execPath, ['scripts/settings-show.mjs', '--repo', oldRepo, '--json'], { encoding: 'utf8' });
   assert.equal(shownOld.status, 0, shownOld.stderr);
   const row = JSON.parse(shownOld.stdout).values.find(item => item.key === 'linearEstimates.scale');

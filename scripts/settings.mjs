@@ -37,8 +37,6 @@ export function settingsFile(file) {
   return fs.existsSync(acting) ? acting : file;
 }
 export const sameSettingsFile = (a, b) => settingsFile(a) === settingsFile(b);
-// A product settings path with no file under either name.
-export const noSettingsFile = file => isConfigName(file) && !fs.existsSync(settingsFile(file));
 // The product checkout a settings path belongs to; null for a copy elsewhere.
 export const configRepo = file => isConfigName(file) && path.basename(path.dirname(file)) === '.agents' ? path.dirname(path.dirname(file)) : null;
 // The choices file beside a main settings file; null for a copy under another name.
@@ -84,11 +82,6 @@ export function productId(config) {
   return typeof product === 'string' && /^[a-z0-9][a-z0-9-]*$/u.test(product) ? currentProduct(product) : null;
 }
 
-function positive(value, fallback, name) {
-  value = value ?? fallback;
-  if (!Number.isFinite(value) || value <= 0) throw new Error(`invalid ${name}`);
-  return value;
-}
 export function dispatchVerification(config) {
   const verification = config?.orchestration?.dispatch?.verification;
   if (!object(verification) || typeof verification.command !== 'string' || !verification.command.trim() ||
@@ -111,21 +104,16 @@ export function validateCiVerification(value) {
   return { check: value.check, waitSec: value.waitSec };
 }
 
-// Delivery timings: the product's orchestration.delivery over the pack's defaults.
+// Delivery settings: the product's orchestration.delivery over the pack's defaults.
 export function deliveryConfig(source, packRoot = OWN_ROOT) {
   const root = typeof source === 'string' ? readConfigFile(source) : source ?? {};
   const configured = root?.orchestration?.delivery;
   if (configured !== undefined && !object(configured)) throw new Error('orchestration.delivery must be an object');
   const config = configured ?? {}, pack = packDefaults(packRoot).delivery;
-  // confirmationTimeoutSec, collectionTimeoutSec, attemptCap (MONO-505) and ackWaitSec (MONO-1163) no longer exist; older configs may still carry them.
+  // Retired fields (confirmationTimeoutSec, collectionTimeoutSec, attemptCap, ackWaitSec, collectionRetries,
+  // quietSec, evidenceLimitSec, pollSec, stallSec, hangSec, autoMerge) are ignored silently for older configs.
   const ciVerification = validateCiVerification(config.ciVerification === undefined ? pack.ciVerification : config.ciVerification);
   const result = {
-    collectionRetries: config.collectionRetries ?? pack.collectionRetries,
-    quietSec: positive(config.quietSec, pack.quietSec, 'quietSec'),
-    evidenceLimitSec: positive(config.evidenceLimitSec, pack.evidenceLimitSec, 'evidenceLimitSec'),
-    pollSec: positive(config.pollSec, pack.pollSec, 'pollSec'),
-    stallSec: positive(config.stallSec, pack.stallSec, 'stallSec'),
-    hangSec: positive(config.hangSec, pack.hangSec, 'hangSec'),
     // The product's full verification needs the host (for example the process table): the collection runs it.
     hostVerification: config.hostVerification ?? pack.hostVerification,
     // C11=A: opt-in isolated APFS verification volume + DARWIN_USER_TEMP_DIR write grant on macOS (for Swift builds).
@@ -134,15 +122,10 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
     releaseVerification: config.releaseVerification ?? pack.releaseVerification ?? false,
     // Review round takes full verification from CI on the exact head when releaseVerification and release-step targets allow it.
     ciVerification,
-    // MONO-1101: auto-merge confirmed green Ship + green CI PRs directly from the host collector (default true; opt-out false).
-    autoMerge: config.autoMerge ?? pack.autoMerge ?? true,
   };
-  if (!Number.isSafeInteger(result.collectionRetries) || result.collectionRetries < 0)
-    throw new Error('invalid collectionRetries');
   if (typeof result.hostVerification !== 'boolean') throw new Error('orchestration.delivery.hostVerification must be true or false');
   if (typeof result.hostVerificationDarwinUserTemp !== 'boolean') throw new Error('orchestration.delivery.hostVerificationDarwinUserTemp must be true or false');
   if (typeof result.releaseVerification !== 'boolean') throw new Error('orchestration.delivery.releaseVerification must be true or false');
-  if (typeof result.autoMerge !== 'boolean') throw new Error('orchestration.delivery.autoMerge must be true or false');
   if (result.releaseVerification && !dispatchVerification(root)) {
     throw new Error('orchestration.delivery.releaseVerification requires orchestration.dispatch.verification ({command, args})');
   }
@@ -182,10 +165,6 @@ export function releasePolicy(config) {
   return { permission, includeSmallFixes };
 }
 
-export function releasePermission(config) {
-  return releasePolicy(config)?.permission;
-}
-
 export function toolConfigWarning(config) {
   const orchestration = config?.orchestration;
   if (orchestration?.tools !== undefined && orchestration.codex?.mcpServers !== undefined)
@@ -195,11 +174,6 @@ export function toolConfigWarning(config) {
 export function duplicateConfigWarning(repo) {
   if (typeof repo !== 'string' || !repo || !CONFIG_FILES.every(name => fs.existsSync(path.join(repo, name)))) return null;
   return `в продукте лежат оба файла настроек: действует ${CONFIG_FILE}, а ${CONFIG_FILES[1]} не читается`;
-}
-
-export const toolUrlDigest = url => crypto.createHash('sha256').update(url).digest('hex');
-export function pinToolAddress({ url, ...tool }) {
-  return typeof url === 'string' ? { ...tool, urlDigest: toolUrlDigest(url) } : tool;
 }
 
 export function orchestrationTools(config = {}, packRoot = OWN_ROOT) {

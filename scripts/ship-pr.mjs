@@ -6,13 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicJson, canonical, digest, readJson, isMain, shipBotMode, shipBotChecks, commandFlags, requireWorkingGit } from './runtime.mjs';
-import { ShipPending, checkMatchesRequired, directShipGateResult, ignoresGreptileCheck, isBotCheck, latestChecksForHead, readShipSnapshot, requiredShipCheckSpecs } from './pr-checks.mjs';
+import { ShipPending, checkFailed, checkMatchesRequired, checkPassing, checkPending, directShipGateResult, isBotCheck, isOptionalShipCheck, latestChecksForHead, readShipSnapshot, requiredShipCheckSpecs } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
 import { configFile, configName } from './settings.mjs';
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark, clipRemark, commentId } from './pr-publications.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
   urgentBotReplies, threadEvidence, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
-import { enqueueIssueInReview } from './linear-sync.mjs';
 import { extractIssueKey } from './speed-report.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
@@ -71,18 +70,7 @@ function push({ worktree, repo, remote, branch, protection }) {
   catch (error) { throw new Error(`push refused: ${String(error.stderr ?? error.message).trim().slice(0, 2000)}`); }
   return secrets;
 }
-// Legacy PR bodies may still carry mono:ship body markers; authorPart reads them for compatibility.
 // Newly composed PR descriptions carry no hidden mono:ship HTML markers; bot blocks are kept.
-const BODY_START = /<!-- mono:ship body head=([a-f0-9]{40}|none)(?: published=([^\s>]+))? -->\n?/, BODY_END = '<!-- /mono:ship body -->';
-const BODY_MARKERS = /<!-- mono:ship body head=[^>]*-->\n?|<!-- \/mono:ship body -->\n?/g;
-export function authorPart(body) {
-  const text = String(body ?? ''), start = BODY_START.exec(text);
-  if (!start || (text.match(BODY_MARKERS) ?? []).length !== 2) return null;
-  const end = text.indexOf(BODY_END, start.index + start[0].length);
-  if (end < 0) return null;
-  return { head: start[1] === 'none' ? null : start[1], publishedAt: start[2] ?? null, text: text.slice(start.index + start[0].length, end).trim(),
-    outside: (text.slice(0, start.index) + text.slice(end + BODY_END.length)).replace(SHIP_MARKER, '').trim() };
-}
 // A bot's block in the description is the one it marks itself (Greptile: <!-- greptile_comment --> … <!-- /greptile_comment -->).
 export const botBlocks = body => [...String(body ?? '').matchAll(/<!-- ([a-z][a-z0-9_]*)_comment -->[\s\S]*?<!-- \/\1_comment -->/g)].map(match => match[0]);
 export function composeBody({ author, current = '' }) {
@@ -164,7 +152,6 @@ export function openDraft({ worktree, repo, remote, branch, base, title, issue, 
 }
 
 const BOT = login => /\[bot\]$|greptile|devin/i.test(login ?? '');
-const FAILED_RUNS = ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE'];
 const marked = body => String(body ?? '').includes(SHIP_MARKER);
 const clip = clipRemark;
 const firstLine = body => clip(String(body ?? '').replace(/<[^>]+>/g, ' ').split('\n').map(line => line.trim()).find(Boolean) ?? 'remark', 300);
@@ -220,7 +207,7 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
   for (const check of latestChecksForHead(snapshot.checks ?? [], head)) {
     if (!isBlockingCheck(check, snapshot, policy, requiredSpecs)) continue;
     const name = checkName(check);
-    if (checkIsFailed(check)) remarks.push({ id: remarkId(`ci:${name}`), source: 'ci', file: '(pr)', line: 1, title: `CI check failed: ${name}`,
+    if (checkFailed(check)) remarks.push({ id: remarkId(`ci:${name}`), source: 'ci', file: '(pr)', line: 1, title: `CI check failed: ${name}`,
       body: clip(`${name}: ${check.conclusion ?? check.state}${check.targetUrl ? ` ${check.targetUrl}` : ''}`, 4000), urgent: false, head,
       digest: digest({ name, conclusion: check.conclusion ?? check.state, head }) });
   }
@@ -285,22 +272,9 @@ function standalonePolicy(repo, snapshot) {
     shipBotMode: greptileModeAtBase(shipBotMode(config), () => readConfig('.greptile/config.json') ?? {}) };
 }
 
-const checkIsPassing = check => check.__typename === 'StatusContext'
-  ? check.state === 'SUCCESS'
-  : check.status === 'COMPLETED' && ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(check.conclusion);
-const checkIsPending = check => check.__typename === 'StatusContext'
-  ? ['PENDING', 'EXPECTED'].includes(check.state)
-  : check.status !== 'COMPLETED';
-const checkIsFailed = check => check.__typename === 'StatusContext'
-  ? ['FAILURE', 'ERROR'].includes(check.state)
-  : check.status === 'COMPLETED' && FAILED_RUNS.includes(check.conclusion);
-
 const isBlockingCheck = (check, snapshot, policy = {}, requiredSpecs = []) => {
-  const name = checkName(check);
-  if (isBotCheck(check, snapshot, policy)) return false;
-  if (requiredSpecs.length) return requiredSpecs.some(spec => checkMatchesRequired(check, spec));
-  if (greptileAppCheck(check) || ignoresGreptileCheck(name, snapshot, policy)) return false;
-  if ((policy.nonBlockingChecks ?? []).some(item => item?.name === name)) return false;
+  if (isOptionalShipCheck(check, snapshot, policy, requiredSpecs)) return false;
+  if (!requiredSpecs.length && (greptileAppCheck(check) || (policy.nonBlockingChecks ?? []).some(item => item?.name === checkName(check)))) return false;
   return true;
 };
 
@@ -316,17 +290,17 @@ export function requiredReadyState({ snapshot, head, policy = {}, ciCheck }) {
   for (const check of onHead) {
     if (!isBlockingCheck(check, snapshot, policy, requiredSpecs)) continue;
     const name = checkName(check);
-    if (checkIsFailed(check)) failed.add(name);
-    else if (checkIsPending(check)) pending.add(name);
-    else if (!checkIsPassing(check)) failed.add(name);
+    if (checkFailed(check)) failed.add(name);
+    else if (checkPending(check)) pending.add(name);
+    else if (!checkPassing(check)) failed.add(name);
   }
   for (const spec of requiredSpecs) {
     const name = spec.context;
     const matches = onHead.filter(check => checkMatchesRequired(check, spec) && !isBotCheck(check, snapshot, policy));
     if (!matches.length) { deferred.add(name); continue; }
-    if (matches.some(checkIsFailed)) { failed.add(name); continue; }
-    if (matches.some(checkIsPending)) { pending.add(name); continue; }
-    if (!matches.every(checkIsPassing)) failed.add(name);
+    if (matches.some(checkFailed)) { failed.add(name); continue; }
+    if (matches.some(checkPending)) { pending.add(name); continue; }
+    if (!matches.every(checkPassing)) failed.add(name);
   }
   return {
     ok: failed.size === 0 && pending.size === 0,
@@ -380,11 +354,6 @@ async function readyShipOutcome(
   } catch (error) {
     return { ship: error instanceof ShipPending ? 'pending' : 'fail', shipReason: error.message, prReport: error.prReport ?? fallbackReport(shipSnapshot) };
   }
-}
-
-export function matchesThreadReply(reply, row) {
-  return reply?.body?.replaceAll('\r\n', '\n').trim() ===
-    [SHIP_MARKER, row.decision, row.evidence.trim()].join('\n').replaceAll('\r\n', '\n');
 }
 
 const usage = `Usage: ship-pr.mjs <command> [flags]
@@ -441,22 +410,6 @@ async function main(argv) {
       ?? extractIssueKey(pr?.title)
       ?? extractIssueKey(snapshot?.headRefName)
       ?? extractIssueKey(snapshot?.title);
-    const readyRoot = args.root ? path.resolve(args.root) : null;
-    if (readyIssue) {
-      try {
-        enqueueIssueInReview({
-          issueKey: readyIssue,
-          attempt: null,
-          root: readyRoot,
-          repo: args.repo,
-          pr: Number(args.pr),
-          prUrl: pr?.url ?? pr?.html_url ?? null,
-          summary: snapshot?.title ?? pr?.title ?? null,
-        });
-      } catch (error) {
-        console.error(`linear-sync: warning: issueInReview(${readyIssue}) failed: ${error?.message ?? error}`);
-      }
-    }
     const shipOutcome = await evaluateReadyShip({
       repo: args.repo, number: Number(args.pr), head: args.head, issue: readyIssue,
       snapshot, wasDraft: snapshot.isDraft === true, deferred, policy: {},
