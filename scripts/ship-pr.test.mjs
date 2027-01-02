@@ -811,3 +811,56 @@ test('MONO-1485 R2: P1 #1/#6/#7 and P2 #8/#10 schema validation, incomplete resp
   assert.throws(() => evaluateShip(spoofedSnap), ShipPending);
   assert.throws(() => assertValidGithubGraphql('{ repository { object { ... on Commit { statusCheckRollup { contexts { nodes { ... on CheckRun { createdAt } } } } } } } }'), /CheckRun/);
 });
+
+test('MONO-1508: ship-pr.mjs ready does not refuse ordinary PR comments after an old mono:ship marker', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-ready-legacy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const callsFile = path.join(dir, 'gh-calls.json');
+  fs.writeFileSync(callsFile, '[]');
+  fs.writeFileSync(path.join(dir, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const calls = JSON.parse(fs.readFileSync(${JSON.stringify(callsFile)}, 'utf8'));
+calls.push(args);
+fs.writeFileSync(${JSON.stringify(callsFile)}, JSON.stringify(calls));
+const send = value => { process.stdout.write(JSON.stringify(value) + '\\n'); process.exit(0); };
+if (args[0] === 'pr' && args[1] === 'ready') process.exit(0);
+const query = args.find(a => a.startsWith('query=')) || '';
+if (args.includes('user')) send({ login: 'owner' });
+if (args.some(a => a.includes('/issues/12/comments'))) send([
+  { id: 1, node_id: 'I1', body: '<!-- mono:ship -->\\nOld publication', user: { login: 'owner' }, created_at: '2026-12-23T09:00:00Z' },
+  { id: 2, node_id: 'I2', body: 'Ordinary harmless comment after marker', user: { login: 'owner' }, created_at: '2026-12-23T10:00:00Z' },
+]);
+if (args.some(a => a.includes('/pulls/12/comments'))) send([]);
+if (args.some(a => a.includes('/pulls/12/reviews'))) send([]);
+if (args.some(a => a.includes('/pulls/12'))) send({
+  number: 12, state: 'open', draft: true, head: { sha: ${JSON.stringify(head)}, ref: 'sasha/MONO-1508' },
+  title: 'MONO-1508 test', html_url: 'https://github.com/owner/repo/pull/12',
+  body: '<!-- mono:ship -->\\nOld body', user: { login: 'owner' }, created_at: '2026-12-23T08:00:00Z',
+});
+if (args.some(a => a.includes('/rules/branches/'))) send([]);
+if (query.includes('statusCheckRollup')) {
+  send({ data: { repository: { object: { committedDate: '2026-12-23T00:00:00Z', statusCheckRollup: { contexts: { nodes: [{
+    __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS',
+    startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:01:00Z', databaseId: 1,
+    checkSuite: { commit: { oid: ${JSON.stringify(head)} }, app: { slug: 'github-actions', databaseId: 15368 } },
+  }], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+}
+if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+const isAfterReady = calls.some(c => c[0] === 'pr' && c[1] === 'ready');
+send({ data: { repository: { pullRequest: {
+  headRefOid: ${JSON.stringify(head)}, headRefName: 'sasha/MONO-1508', title: 'MONO-1508 test',
+  createdAt: '2026-12-23T00:00:00Z', updatedAt: '2026-12-23T10:01:00Z',
+  state: 'OPEN', isDraft: !isAfterReady, author: { login: 'owner' },
+  mergeStateStatus: isAfterReady ? 'CLEAN' : 'DRAFT', mergeable: 'MERGEABLE',
+  baseRefName: 'main', baseRefOid: 'b'.repeat(40), baseRef: { branchProtectionRule: null },
+} } } });
+`, { mode: 0o755 });
+  const run = spawnSync(process.execPath, [
+    path.resolve('scripts/ship-pr.mjs'), 'ready', '--repo', 'owner/repo', '--pr', '12', '--head', head,
+  ], { env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}` }, encoding: 'utf8' });
+  assert.equal(run.status, 0, `expected ready to succeed past ordinary comments: ${run.stderr}\n${run.stdout}`);
+  const calls = JSON.parse(fs.readFileSync(callsFile, 'utf8'));
+  assert.ok(calls.some(c => c[0] === 'pr' && c[1] === 'ready' && c[2] === '12'), 'gh pr ready must be invoked');
+});

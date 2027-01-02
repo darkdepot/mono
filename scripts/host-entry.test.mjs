@@ -24,6 +24,7 @@ import {
   claudeEntryResolverPath,
   currentPointerPath,
   discoverClaudeProfiles,
+  entryFileDigests,
   inspectClaudeProfileScopes,
   installAgyStableEntry,
   installClaudeStableEntry,
@@ -762,6 +763,73 @@ test('MONO-1332: verificationEnvironment strips TMUX, TERM_PROGRAM, and SSH_TTY'
   assert.equal('SSH_TTY' in scrubbed, false);
   assert.equal(scrubbed.PATH, '/usr/bin');
   assert.equal(scrubbed.HOME, '/tmp/mono-home');
+});
+
+test('MONO-1508: bumping HOST_ENTRY_VERSION refreshes 1.3.0 Claude/Antigravity entrypoints so legacy ship/implementation resolve to delivery', t => {
+  const f = makeIsolatedHostFixture(t, 'mono-1508-host-upgrade-');
+  assert.notEqual(HOST_ENTRY_VERSION, '1.3.0');
+
+  // Install current pack layout (only delivery, no ship/implementation directories) as v1.3.0 active release.
+  const r13Dir = path.join(f.home, '.mono/releases/v1.3.0');
+  fs.mkdirSync(path.join(r13Dir, 'skills/delivery'), { recursive: true });
+  fs.writeFileSync(path.join(r13Dir, 'VERSION'), '1.3.0\n');
+  fs.writeFileSync(path.join(r13Dir, 'skills/delivery/SKILL.md'), '# delivery\n');
+  atomicJson(currentPointerPath(f.home), { schema: 1, version: '1.3.0', tag: 'v1.3.0', commit: '3'.repeat(40), packRoot: r13Dir });
+
+  // Simulate previous v0.112.0 (HOST_ENTRY_VERSION 1.3.0) installed entrypoints whose resolve.mjs predates ship/implementation -> delivery aliases.
+  const claudeDir = claudeEntryDir(f.claudeMain);
+  const agyDir = agyEntryDir(f.home);
+  const oldResolver = '#!/usr/bin/env node\nconsole.log(JSON.stringify({ code: 1, ok: false, reason: "skill not found in pack" })); process.exitCode = 1;\n';
+  for (const [entryDir, host, extra] of [
+    [claudeDir, 'claude', {}],
+    [agyDir, 'agy', { 'plugin.json': { name: 'mono-entry', version: '1.3.0', description: 'Stable Mono entrypoint for Antigravity', skills: ['./'] } }],
+  ]) {
+    fs.mkdirSync(entryDir, { recursive: true });
+    const files = {
+      'SKILL.md': '# old 1.3.0 entry\n',
+      'resolve.mjs': oldResolver,
+      ...extra,
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      fs.writeFileSync(path.join(entryDir, rel), typeof content === 'string' ? content : `${JSON.stringify(content, null, 2)}\n`, { mode: rel.endsWith('.mjs') ? 0o755 : 0o644 });
+    }
+    atomicJson(path.join(entryDir, 'entry.json'), {
+      schema: 1,
+      entryVersion: '1.3.0',
+      host,
+      source: 'darkdepot/mono',
+      pointerPath: currentPointerPath(f.home),
+      resolverScript: path.join(entryDir, 'resolve.mjs'),
+      files: entryFileDigests(files),
+    });
+  }
+
+  // Upgrading via normal install (without force updateEntrypoint) refreshes both entrypoints because HOST_ENTRY_VERSION bumped.
+  const claudeUp = installClaudeStableEntry({ home: f.home, profileDir: f.claudeMain });
+  const agyUp = installAgyStableEntry({ home: f.home });
+  assert.equal(claudeUp.outcome, 'installed');
+  assert.equal(claudeUp.entryVersion, HOST_ENTRY_VERSION);
+  assert.equal(agyUp.outcome, 'installed');
+  assert.equal(agyUp.entryVersion, HOST_ENTRY_VERSION);
+
+  // Refreshed standalone resolvers map legacy ship/implementation/implement to skills/delivery/SKILL.md.
+  const cleanEnv = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CLAUDE_') && k !== 'ANTIGRAVITY_CONVERSATION_ID' && k !== BOUND_PACK_ENV)),
+    HOME: f.home,
+  };
+  for (const legacySkill of ['ship', 'implementation', 'implement']) {
+    const claudeRes = JSON.parse(spawnSync(process.execPath, [
+      claudeEntryResolverPath(f.claudeMain), 'resolve', '--home', f.home, '--profile', f.claudeMain, '--product', 'Mono', '--skill', legacySkill,
+    ], { env: cleanEnv, encoding: 'utf8' }).stdout);
+    assert.equal(claudeRes.ok, true, `claude ${legacySkill} failed: ${JSON.stringify(claudeRes)}`);
+    assert.equal(claudeRes.skillPath, path.join(r13Dir, 'skills/delivery/SKILL.md'));
+
+    const agyRes = JSON.parse(spawnSync(process.execPath, [
+      agyEntryResolverPath(f.home), 'resolve', '--home', f.home, '--product', 'Mono', '--skill', legacySkill,
+    ], { env: cleanEnv, encoding: 'utf8' }).stdout);
+    assert.equal(agyRes.ok, true, `agy ${legacySkill} failed: ${JSON.stringify(agyRes)}`);
+    assert.equal(agyRes.skillPath, path.join(r13Dir, 'skills/delivery/SKILL.md'));
+  }
 });
 
 test('MONO-1345: verificationEnvironment isolates personal model profiles from env and default home path without affecting live launches', t => {

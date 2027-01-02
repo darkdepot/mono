@@ -279,6 +279,11 @@ export function qaDeliveryState({ root, config, issue, head, risk, release, qa, 
     const recipeSource = qaRecipeSource(config);
     const tester = forceGate ? 'gate' : testerMode(config, { root, issue, head, risk, release });
     if (!recipeSource || (tester !== 'gate' && mode === 'ship')) {
+      if (qa !== undefined && qa !== null) {
+        need(ISSUE_RE.test(issue ?? '') && sha(head), 'нужны ключ задачи и полный 40-символьный SHA коммита');
+        const checked = validateQaClaim(qa, { issue, head });
+        if (!checked.ok) return { state: 'failed', reason: checked.reason, connected: Boolean(recipeSource) };
+      }
       return {
         state: 'not-connected',
         reason: TESTER_LINES[tester === 'gate' ? 'setup' : tester],
@@ -381,11 +386,11 @@ export function prepareRemarkOutcomes(root, remarks, defaultIssue, head) {
 }
 
 // Applies validated closed remark outcomes and returns only the remarks actually changed.
-export function commitRemarkOutcomes(root, closedByIssue, head, at = new Date().toISOString()) {
+export function commitRemarkOutcomes(root, closedByIssue, head, at = new Date().toISOString(), options = {}) {
   const resolvedRoot = path.resolve(root);
   const closedRemarks = [];
   for (const [targetIssue, entries] of closedByIssue ?? []) {
-    const applied = applyRemarkOutcomes(resolvedRoot, targetIssue, head, entries, at);
+    const applied = applyRemarkOutcomes(resolvedRoot, targetIssue, head, entries, at, options);
     closedRemarks.push(...applied.map(id => `${targetIssue}:${id}`));
   }
   return closedRemarks;

@@ -564,7 +564,7 @@ export async function runDeploy(command, request, clock = {}) {
       && !targetRun.release
       && !isPackRelease()
       && !request.packResult
-      && (!targetRun.config || (targetRun.targets.length > 0 && targetRun.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack')));
+      && (!targetRun.config || targetRun.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack'));
     const provenDescendantOnTarget = (targetKey, kind, baseSha) => {
       for (const file of filesIn(path.dirname(runFile))) {
         if (file === runFile) continue;
@@ -684,9 +684,14 @@ export async function runDeploy(command, request, clock = {}) {
             ? new Map(Object.entries(run.pendingQaRemarks))
             : null);
         if (!closedByIssue) return;
-        const closedRemarks = commitRemarkOutcomes(request.root, closedByIssue, runHead, new Date(now()).toISOString());
+        const fallbackReport = run.pendingQaReport ?? run.qaAdmission?.qa?.report ?? request.qa?.report ?? null;
+        const closedRemarks = commitRemarkOutcomes(request.root, closedByIssue, runHead, new Date(now()).toISOString(), {
+          allowMissingEvidence: true,
+          fallbackReport,
+        });
         run.qaRemarksApplied = true;
         delete run.pendingQaRemarks;
+        delete run.pendingQaReport;
         if (closedRemarks.length) run.closedRemarks = closedRemarks;
         persist();
       };
@@ -1081,8 +1086,7 @@ export async function runDeploy(command, request, clock = {}) {
           bindRepairs();
           if (preparedQaRemarks && !run.qaRemarksApplied) {
             run.pendingQaRemarks = Object.fromEntries(preparedQaRemarks.closedByIssue);
-          } else if (!run.qaRemarksApplied) {
-            delete run.pendingQaRemarks;
+            if (typeof request.qa?.report === 'string' && request.qa.report.trim()) run.pendingQaReport = request.qa.report.trim();
           }
           persist(); // Immutable pre-merge rollback target and pending QA remarks are read back before gh writes.
           try {
@@ -1908,7 +1912,7 @@ export async function runDeploy(command, request, clock = {}) {
         ? { ...landing, conclusion: landing.reason.slice('completed/'.length) }
         : landing;
       if (landing.code === 0 && !run.release && !request.packRelease && !request.packResult
-        && (!run.config || (run.targets.length > 0 && run.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack')))) {
+        && (!run.config || run.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack'))) {
         const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
         const bare = !run.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
         const rows = run.targets.map(t => t.recipe.kind === 'pack'
@@ -2106,7 +2110,9 @@ export function parseDeployCli(argv, { cwd = process.cwd() } = {}) {
     if (args['qa-verdict'] !== undefined) qa.verdict = args['qa-verdict'];
     if (args['qa-report'] !== undefined) qa.report = args['qa-report'];
     if (args['qa-head'] !== undefined) qa.head = args['qa-head'];
-    else if (!qa.head && (qa.verdict !== undefined || qa.report !== undefined) && request.head) qa.head = request.head;
+    if ((args['qa-verdict'] !== undefined || args['qa-report'] !== undefined) && !qa.head) {
+      need(false, '--qa-head <SHA> is required with --qa-verdict/--qa-report');
+    }
     if (args['qa-remarks'] !== undefined) qa.remarks = readJson(path.resolve(cwd, args['qa-remarks']));
     request = { ...request, qa };
   }
@@ -2123,7 +2129,7 @@ export function parseDeployCli(argv, { cwd = process.cwd() } = {}) {
   };
 }
 
-const DEPLOY_USAGE = 'deploy.mjs merge --pr N --issue KEY --risk LEVEL --repo O/R --head SHA [--qa-verdict passed --qa-report URL] [--qa-remarks FILE] [--already-merged] | deploy.mjs merge|prove|local|check|rollback|return|outcome --request FILE (see skills/deploy/references/)';
+const DEPLOY_USAGE = 'deploy.mjs merge --pr N --issue KEY --risk LEVEL --repo O/R --head SHA [--qa-verdict passed --qa-head SHA --qa-report URL] [--qa-remarks FILE] [--already-merged] | deploy.mjs merge|prove|local|check|rollback|return|outcome --request FILE (see skills/deploy/references/)';
 
 if (isMain(import.meta.url)) {
   try {

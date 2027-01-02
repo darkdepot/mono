@@ -4946,7 +4946,13 @@ test('MONO-1508: direct CLI flags work without --request, --request remains comp
   addRemarks(f.root, 'MONO-423', H, [{ id: 'SC-1', source: 'screen-check', item: 'L1', kind: 'look', evidence: [ev] }]);
   atomicJson(remarksFile, [{ id: 'SC-1', outcome: 'closed', evidence: ev }]);
 
-  // Direct flags parse cleanly without a JSON request file.
+  // Direct flags parse cleanly without a JSON request file (--qa-head is required with --qa-verdict/--qa-report).
+  assert.throws(() => parseDeployCli([
+    'merge', '--pr', '1', '--issue', 'MONO-423', '--risk', 'risky', '--repo', 'test/product', '--head', H,
+    '--qa-verdict', 'passed', '--qa-report', 'https://linear.app/test/issue/MONO-423#comment-1',
+    '--root', f.root, '--config', f.config, '--worktree', f.root,
+  ]), /--qa-head/);
+
   const parsed = parseDeployCli([
     'merge',
     '--pr', '1',
@@ -4955,6 +4961,7 @@ test('MONO-1508: direct CLI flags work without --request, --request remains comp
     '--repo', 'test/product',
     '--head', H,
     '--qa-verdict', 'passed',
+    '--qa-head', H,
     '--qa-report', 'https://linear.app/test/issue/MONO-423#comment-1',
     '--qa-remarks', remarksFile,
     '--root', f.root,
@@ -4976,7 +4983,7 @@ test('MONO-1508: direct CLI flags work without --request, --request remains comp
   cfg.qa.beforeMerge = true;
   fs.writeFileSync(f.config, JSON.stringify(cfg));
   f.mutate(s => {
-    s.prBody = 'Чистое описание PR без скрытых меток.\n\nЗадача: [MONO-423](https://linear.app/test/issue/MONO-423)';
+    s.body = 'Чистое описание PR без скрытых меток.\n\nЗадача: [MONO-423](https://linear.app/test/issue/MONO-423)';
     s.comments = [{ id: 500, user: { login: 'teammate' }, body: 'Looks good to me!', created_at: new Date(T + 5000).toISOString() }];
   });
   const res = await runDeploy(parsed.command, parsed.request, { now: () => f.read().clock, sleep: async () => {} });
@@ -5004,13 +5011,23 @@ test('MONO-1508: direct CLI flags work without --request, --request remains comp
   assert.equal(nbRes.state, 'merged');
   assert.equal(nbRes.closed, true);
   assert.equal(nbRes.outcome, 'выкатили, не проверено');
+
+  // Target=none with unmatched paths (zero matched targets) also closes in one merge command.
+  const unmatched = fixture(t, [{ kind: 'none', paths: ['src/**'], reason: 'CLI library without live prod' }]);
+  unmatched.mutate(s => { s.files = [{ filename: 'docs/readme.md' }]; });
+  const unmatchedRes = await unmatched.call('merge');
+  assert.equal(unmatchedRes.state, 'merged');
+  assert.equal(unmatchedRes.closed, true);
+  assert.equal(unmatchedRes.outcome, null);
+  assert.deepEqual(unmatchedRes.targets, []);
+  assert.equal(unmatched.savedRun().outcome.noTargets, true);
 });
 
 test('MONO-1508: harmless PR comments and legacy/clean PR bodies merge, while red CI, missing required check, skipped check, and risky without QA obey hard gates', async t => {
   // 1. Legacy PR body WITH old mono:ship body marker + harmless post-body comment merges cleanly.
   const legacy = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
   legacy.mutate(s => {
-    s.prBody = `<!-- mono:ship -->\n<!-- mono:ship body head=${H} published=${new Date(T).toISOString()} -->\nOld PR\n<!-- /mono:ship body -->\n`;
+    s.body = `<!-- mono:ship -->\n<!-- mono:ship body head=${H} published=${new Date(T).toISOString()} -->\nOld PR\n<!-- /mono:ship body -->\n`;
     s.comments = [{ id: 701, user: { login: 'owner' }, body: 'Thanks for the quick fix!', created_at: new Date(T + 10000).toISOString() }];
     s.checks.push({ __typename: 'CheckRun', name: 'optional-skipped', status: 'COMPLETED', conclusion: 'SKIPPED', checkSuite: { commit: { oid: H } } });
   });
@@ -5026,7 +5043,7 @@ test('MONO-1508: harmless PR comments and legacy/clean PR bodies merge, while re
   await assert.rejects(missingReq.call('merge', { certificate: undefined, pr: 1 }), /checks/);
   assert.equal(missingReq.read().merged, false);
 
-  // 3. Risky PR without QA via direct flags blocks merge.
+  // 3. Risky PR without QA via direct flags blocks merge; QA report on HEAD A cannot open merge of HEAD B.
   const riskyNoQa = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
   const cfg = readJson(riskyNoQa.config);
   cfg.qa.beforeMerge = true;
@@ -5038,30 +5055,60 @@ test('MONO-1508: harmless PR comments and legacy/clean PR bodies merge, while re
   const blocked = await runDeploy('merge', parsedNoQa.request, { now: () => riskyNoQa.read().clock, sleep: async () => {} });
   assert.equal(blocked.state, 'blocked');
   assert.equal(riskyNoQa.read().merged, false);
+
+  const staleQaParsed = parseDeployCli([
+    'merge', '--pr', '1', '--issue', 'MONO-423', '--risk', 'risky', '--repo', 'test/product', '--head', H,
+    '--qa-verdict', 'passed', '--qa-head', '9'.repeat(40), '--qa-report', 'https://linear.app/test/issue/MONO-423#comment-1',
+    '--root', riskyNoQa.root, '--config', riskyNoQa.config, '--worktree', riskyNoQa.root,
+  ]);
+  const blockedStale = await runDeploy('merge', staleQaParsed.request, { now: () => riskyNoQa.read().clock, sleep: async () => {} });
+  assert.equal(blockedStale.state, 'blocked');
+  assert.match(blockedStale.reason, /другому коммиту/);
+  assert.equal(riskyNoQa.read().merged, false);
+
+  // 4. Product without QA recipe still rejects invalid passed QA claim (wrong HEAD, foreign report, or failed verdict).
+  const noRecipe = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const noRecipeCfg = readJson(noRecipe.config);
+  noRecipeCfg.qa = { enabled: true };
+  fs.writeFileSync(noRecipe.config, JSON.stringify(noRecipeCfg));
+  for (const badQa of [
+    { verdict: 'passed', head: '8'.repeat(40), report: 'https://linear.app/test/issue/MONO-423#comment-1' },
+    { verdict: 'passed', head: H, report: 'https://linear.app/test/issue/OTHER-9#comment-1' },
+    { verdict: 'failed', head: H, report: 'https://linear.app/test/issue/MONO-423#comment-1' },
+  ]) {
+    const res = await noRecipe.call('merge', { risk: 'risky', qa: badQa });
+    assert.equal(res.state, 'blocked');
+    assert.equal(noRecipe.read().merged, false);
+  }
+  const okNoRecipe = await noRecipe.call('merge', { risk: 'risky' });
+  assert.equal(okNoRecipe.state, 'merged');
 });
 
-test('MONO-1508: pendingQaRemarks saved before gh pr merge completes exactly once on retry after interrupted merge', async t => {
+test('MONO-1508: pendingQaRemarks survives retry without remarks file and closes with QA report URL if temp evidence vanishes after merge', async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
   const cfg = readJson(f.config);
   cfg.qa.beforeMerge = true;
   fs.writeFileSync(f.config, JSON.stringify(cfg));
   const ev = path.join(f.root, 'ev.png');
   fs.writeFileSync(ev, 'proof-bytes');
+  const reportUrl = 'https://linear.app/test/issue/MONO-423#comment-99';
   const { addRemarks, readRemarks } = await import('./qa-remarks.mjs');
   addRemarks(f.root, 'MONO-423', H, [
     { id: 'SC-R1', source: 'screen-check', item: 'R1', kind: 'look', evidence: [ev] },
     { id: 'SC-R2', source: 'screen-check', item: 'R2', kind: 'look', evidence: [ev] },
   ]);
 
-  // Simulate process crash right after `gh pr merge` merged on GitHub:
-  // pre-merge run saved pendingQaRemarks, GitHub PR is now merged, but qaRemarksApplied was never written.
-  const claim = {
-    verdict: 'passed',
-    head: H,
-    report: 'https://linear.app/test/issue/MONO-423#comment-99',
-    remarks: [{ id: 'SC-R1', outcome: 'closed', evidence: ev }],
-  };
-  // First simulate an interrupted post-merge state directly by persisting run as deploy does right before gh pr merge.
+  // Pre-merge: missing evidence file is still a refusal.
+  const missingEv = path.join(f.root, 'missing-before-merge.png');
+  const preRefused = await f.call('merge', {
+    risk: 'risky',
+    qa: { verdict: 'passed', head: H, report: reportUrl, remarks: [{ id: 'SC-R1', outcome: 'closed', evidence: missingEv }] },
+  });
+  assert.equal(preRefused.state, 'blocked');
+  assert.match(preRefused.reason, /not found/i);
+  assert.equal(f.read().merged, false);
+
+  // Pre-merge retry WITHOUT remarks file must preserve already-saved pendingQaRemarks for the same HEAD.
   const runFile = path.join(f.root, 'landing/deploy', `${H}.json`);
   atomicJson(runFile, {
     head: H,
@@ -5074,21 +5121,55 @@ test('MONO-1508: pendingQaRemarks saved before gh pr merge completes exactly onc
     intents: {},
     targets: [{ key: digest({ kind: 'pack' }).slice(0, 16), index: 0, recipe: { kind: 'pack' }, checks: [] }],
     pendingQaRemarks: { 'MONO-423': [{ id: 'SC-R1', outcome: 'closed', evidence: [ev] }] },
+    pendingQaReport: reportUrl,
   });
-  f.mutate(s => { s.merged = true; });
-
-  // Retry on already-merged PR MUST apply pendingQaRemarks once and clean up pendingQaRemarks.
-  const retried = await f.call('merge', { risk: 'risky', qa: { verdict: 'passed', head: H, report: claim.report } });
-  assert.equal(retried.state, 'merged');
+  // Simulate retry before merge (without passing qa.remarks): merge succeeds and applies preserved pendingQaRemarks.
+  const mergedWithoutRemarksArg = await f.call('merge', { risk: 'risky', qa: { verdict: 'passed', head: H, report: reportUrl } });
+  assert.equal(mergedWithoutRemarksArg.state, 'merged');
   assert.equal(readRemarks(f.root, 'MONO-423').find(r => r.id === 'SC-R1').outcome, 'closed');
   assert.equal(readRemarks(f.root, 'MONO-423').find(r => r.id === 'SC-R2').outcome, 'open');
   assert.equal(f.savedRun().qaRemarksApplied, true);
   assert.equal(f.savedRun().pendingQaRemarks, undefined);
-  assert.deepEqual(f.savedRun().closedRemarks, ['MONO-423:SC-R1']);
+  assert.equal(f.savedRun().pendingQaReport, undefined);
   const checksAfterFirst = readRemarks(f.root, 'MONO-423').find(r => r.id === 'SC-R1').checks.length;
 
   // Second retry does NOT re-apply or duplicate check entries.
-  const retriedTwice = await f.call('merge', { risk: 'risky', qa: { verdict: 'passed', head: H, report: claim.report } });
+  const retriedTwice = await f.call('merge', { risk: 'risky', qa: { verdict: 'passed', head: H, report: reportUrl } });
   assert.equal(retriedTwice.state, 'merged');
   assert.equal(readRemarks(f.root, 'MONO-423').find(r => r.id === 'SC-R1').checks.length, checksAfterFirst);
+
+  // Post-merge crash recovery when temp evidence file disappeared after merge:
+  // remark closes using the saved QA report URL instead of trapping the run forever.
+  const f2 = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const cfg2 = readJson(f2.config);
+  cfg2.qa.beforeMerge = true;
+  fs.writeFileSync(f2.config, JSON.stringify(cfg2));
+  const tempEv = path.join(f2.root, 'temp-proof.png');
+  fs.writeFileSync(tempEv, 'temp-bytes');
+  addRemarks(f2.root, 'MONO-423', H, [{ id: 'SC-G1', source: 'screen-check', item: 'G1', kind: 'look', evidence: [tempEv] }]);
+  atomicJson(path.join(f2.root, 'landing/deploy', `${H}.json`), {
+    head: H,
+    risk: 'risky',
+    repo: 'test/product',
+    issue: 'MONO-423',
+    pr: 1,
+    config: { targets: [{ kind: 'none', paths: ['**'], reason: 'none' }] },
+    createdAt: T,
+    intents: {},
+    targets: [{ key: digest({ kind: 'none', paths: ['**'], reason: 'none' }).slice(0, 16), index: 0, recipe: { kind: 'none', paths: ['**'], reason: 'none' }, checks: [] }],
+    pendingQaRemarks: { 'MONO-423': [{ id: 'SC-G1', outcome: 'closed', evidence: [tempEv] }] },
+    pendingQaReport: reportUrl,
+  });
+  fs.unlinkSync(tempEv); // Temporary evidence file disappeared after GitHub merge!
+  f2.mutate(s => { s.merged = true; });
+
+  const recovered = await f2.call('merge', { risk: 'risky', qa: { verdict: 'passed', head: H, report: reportUrl } });
+  assert.equal(recovered.state, 'merged');
+  assert.equal(recovered.closed, true);
+  const closedRemark = readRemarks(f2.root, 'MONO-423').find(r => r.id === 'SC-G1');
+  assert.equal(closedRemark.outcome, 'closed');
+  assert.deepEqual(closedRemark.checks.at(-1).evidence, [reportUrl]);
+  assert.equal(f2.savedRun().qaRemarksApplied, true);
+  assert.equal(f2.savedRun().pendingQaRemarks, undefined);
+  assert.equal(f2.savedRun().pendingQaReport, undefined);
 });

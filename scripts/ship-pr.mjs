@@ -390,7 +390,7 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
   remarks --repo R --pr N [--out FILE]                                                                      open remarks on the head (bot, CI, owner) as JSON
   body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"] [--worktree W]       rewrite the author part (templates/pr-body.md) and the checks line in languages.linear of W (default: the Git top level)
-  ready   --repo R --pr N --head SHA [--root DIR] [--issue KEY] [--worktree W]                             leave draft: latest HEAD checks green, no open owner/CI blockers
+  ready   --repo R --pr N --head SHA [--root DIR] [--issue KEY] [--worktree W]                             leave draft: latest HEAD checks green, no failed CI blockers
   report  --repo R --pr N [--issue KEY] [--head SHA]                                                       build Ship report directly from the PR
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
   decide  --worktree W --repo R --pr N --head SHA --decision call|skip --reason TEXT                       manual Greptile decision
@@ -429,7 +429,7 @@ async function main(argv) {
     const found = readRemarks(args.repo, Number(args.pr));
     const { snapshot, pr } = found;
     requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
-    const remarks = collectRemarks({ ...found, policy: {} }).filter(item => item.source === 'ci' || item.source === 'owner');
+    const remarks = collectRemarks({ ...found, policy: {} }).filter(item => item.source === 'ci');
     const blockers = readyBlockers({ head: args.head, remarks });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     const deferred = checkReadyChecks({ snapshot, head: args.head, policy: {} }).deferred;

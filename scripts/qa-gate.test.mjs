@@ -516,3 +516,23 @@ test('MONO-1508: qa-remarks bounds long copied evidence filenames to prevent ENA
   assert.deepEqual(closed.closedRemarks, [`${ISSUE}:${longIdA}`, `${ISSUE}:${longIdB}`]);
   assert.ok(readRemarks(root, ISSUE).every(r => r.outcome === 'closed'));
 });
+
+test('MONO-1508: passed qa claim is validated even when product has no QA recipe', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-norecipe-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const noRecipe = { projectName: 'No Recipe', qa: { enabled: true } };
+
+  // Without qa claim, product without QA recipe stays not-connected.
+  assert.equal(qaDeliveryState({ root, config: noRecipe, issue: ISSUE, head: HEAD, risk: 'risky' }).state, 'not-connected');
+
+  // With invalid qa claim (wrong HEAD, foreign issue report, failed verdict), fails even without recipe.
+  for (const badQa of [
+    { verdict: 'passed', head: OTHER_HEAD, report: REPORT_URL },
+    { verdict: 'passed', head: HEAD, report: 'https://linear.app/darkdepot/issue/OTHER-9#comment-1' },
+    { verdict: 'failed', head: HEAD, report: REPORT_URL },
+  ]) {
+    const res = qaDeliveryState({ root, config: noRecipe, issue: ISSUE, head: HEAD, risk: 'risky', qa: badQa });
+    assert.equal(res.state, 'failed');
+    assert.throws(() => requireQaPassed({ root, config: noRecipe, issue: ISSUE, head: HEAD, risk: 'risky', qa: badQa }), /QA: failed:/);
+  }
+});

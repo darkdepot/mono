@@ -92,20 +92,37 @@ function safeEvidenceFileName(id, short, actual) {
   return `${prefix}${safeStem}${ext}`;
 }
 
+function copyEvidenceFile(root, issue, head, folder, id, actual) {
+  if (actual.startsWith(folder + path.sep)) return actual;
+  const content = fs.readFileSync(actual), short = crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
+  const target = path.join(ensureFolder(root, ["qa", issue, head, "remarks"]), safeEvidenceFileName(id, short, actual));
+  if (fs.existsSync(target) && fs.readFileSync(target).equals(content)) return target;
+  const temp = `${target}.${crypto.randomUUID()}.tmp`;
+  fs.copyFileSync(actual, temp, fs.constants.COPYFILE_EXCL);
+  fs.renameSync(temp, target);
+  return target;
+}
+
 // Evidence already inside the build folder stays where it is; other files are copied under remarks/.
-function keepEvidence(root, issue, head, id, files) {
-  const actuals = validateEvidence(id, files);
+function keepEvidence(root, issue, head, id, files, { allowMissing = false, fallbackReport = null } = {}) {
   const folder = headFolder(root, issue, head);
-  return actuals.map(actual => {
-    if (actual.startsWith(folder + path.sep)) return actual;
-    const content = fs.readFileSync(actual), short = crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
-    const target = path.join(ensureFolder(root, ["qa", issue, head, "remarks"]), safeEvidenceFileName(id, short, actual));
-    if (fs.existsSync(target) && fs.readFileSync(target).equals(content)) return target;
-    const temp = `${target}.${crypto.randomUUID()}.tmp`;
-    fs.copyFileSync(actual, temp, fs.constants.COPYFILE_EXCL);
-    fs.renameSync(temp, target);
-    return target;
-  });
+  if (!allowMissing) {
+    const actuals = validateEvidence(id, files);
+    return actuals.map(actual => copyEvidenceFile(root, issue, head, folder, id, actual));
+  }
+  const list = Array.isArray(files) ? files : [];
+  const kept = [];
+  let missing = false;
+  for (const file of list) {
+    if (!text(file)) { missing = true; continue; }
+    let actual, stat;
+    try { actual = fs.realpathSync(file); stat = fs.statSync(actual); }
+    catch { missing = true; continue; }
+    if (!stat.isFile() || stat.size <= 0) { missing = true; continue; }
+    kept.push(copyEvidenceFile(root, issue, head, folder, id, actual));
+  }
+  if (missing && text(fallbackReport) && !kept.includes(fallbackReport)) kept.push(fallbackReport);
+  return kept;
 }
 
 function writeLedger(root, issue, ledger) {
@@ -268,11 +285,11 @@ export function validateRemarkOutcomes(root, issue, head, outcomes) {
   }
 }
 
-export function applyRemarkOutcomes(root, issue, head, outcomes, now = new Date().toISOString()) {
+export function applyRemarkOutcomes(root, issue, head, outcomes, now = new Date().toISOString(), options = {}) {
   need(KEY.test(issue ?? ""), "issue key required");
-  return withTaskMutex(root, issue, () => applyLocked(root, issue, head, outcomes, now));
+  return withTaskMutex(root, issue, () => applyLocked(root, issue, head, outcomes, now, options));
 }
-function applyLocked(root, issue, head, outcomes, now) {
+function applyLocked(root, issue, head, outcomes, now, { allowMissingEvidence = false, fallbackReport = null } = {}) {
   const ledger = readLedger(root, issue), { remarks } = ledger, applied = [];
   let changed = false;
   for (const entry of outcomes ?? []) {
@@ -281,8 +298,11 @@ function applyLocked(root, issue, head, outcomes, now) {
     const outcome = entry.outcome === "closed" ? "closed" : "open";
     if (remark.outcome === outcome && (outcome === "closed" || (remark.checks ?? []).some(check => check.head === head && check.outcome === entry.outcome))) continue;
     remark.outcome = outcome;
+    const evidence = entry.evidence?.length
+      ? keepEvidence(root, issue, head, remark.id, entry.evidence, { allowMissing: allowMissingEvidence, fallbackReport })
+      : [];
     remark.checks = [...(remark.checks ?? []), { head, outcome: entry.outcome, at: now,
-      ...(entry.evidence?.length ? { evidence: keepEvidence(root, issue, head, remark.id, entry.evidence) } : {}) }];
+      ...(evidence.length ? { evidence } : {}) }];
     changed = true;
     applied.push(remark.id);
   }
