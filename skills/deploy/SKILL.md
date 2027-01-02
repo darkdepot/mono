@@ -33,7 +33,7 @@ description: >-
    ```bash
    node <корень>/scripts/deploy.mjs merge --pr <N> --issue <KEY> --risk <tiny|standard|deep|risky> --repo <owner/repo> --head <SHA> [--root <DIR>] [--config <FILE>] [--worktree <DIR>]
    ```
-   - `risky` (`qa.beforeMerge !== false`): `--qa-verdict passed --qa-report <url>` (или `qa:{verdict:"passed",head,report}`). Флаги: `--pack-release`, `--afk`, `--already-merged` (для потомка B от A укажи, что B без QA).
+   - `risky` (`qa.beforeMerge !== false`): `--qa-verdict passed --qa-report <url>` (или `qa:{verdict:"passed",head,report}`; замечания: `--qa-remarks <файл>`). Флаги: `--pack-release`, `--afk`, `--already-merged` (для потомка B от A укажи, что B без QA).
    - **Цель `none` (или нет `deploy`):** одна команда `merge` закрывает задачу без `check`/`outcome`. При релизном GitHub Actions жди `gh run list --commit <SHA>`: падение → оставь задачу открытой и заведи починку.
 3. **Реальная цель (`pack`/`local`/`command`/`vercel`):** справка цели + read-only проверка прода. **Сбой прода:** 1 быстрая повторная read-only проверка → подтвердился → **немедленный откат** → **повторная read-only проверка** → **полная задача починки** (`output.md`: связь, приоритет, причина, условие разблокировки). Новое не вливай до починки.
 4. Закрой задачу, опубликуй апдейт проекта, заархивируй сессии ролей и покажи владельцу 3–5 строк (`output.md`).

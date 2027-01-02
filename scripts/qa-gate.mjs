@@ -344,7 +344,8 @@ function parseRemarkOutcomes(remarks, defaultIssue) {
     need(row && typeof row === 'object' && !Array.isArray(row), 'each remark outcome must be an object');
     need(typeof row.id === 'string' && row.id.trim().length > 0, 'remark outcome needs id');
     need(['closed', 'open', 'not-rechecked'].includes(row.outcome), 'remark outcome must be closed, open or not-rechecked');
-    need(row.evidence === undefined || Array.isArray(row.evidence), `remark ${row.id} evidence must be an array`);
+    const evidence = typeof row.evidence === 'string' ? [row.evidence] : row.evidence;
+    need(evidence === undefined || Array.isArray(evidence), `remark ${row.id} evidence must be a file path or array`);
     let targetIssue = row.issue ?? defaultIssue;
     let remarkId = row.id.trim();
     const prefixed = /^([A-Z][A-Z0-9]*-\d+):(.+)$/.exec(remarkId);
@@ -356,7 +357,7 @@ function parseRemarkOutcomes(remarks, defaultIssue) {
       remarkId = prefixed[2];
     }
     need(ISSUE_RE.test(targetIssue ?? ''), `invalid remark issue ${targetIssue}`);
-    const entry = { id: remarkId, outcome: row.outcome, ...(row.evidence !== undefined ? { evidence: row.evidence } : {}) };
+    const entry = { id: remarkId, outcome: row.outcome, ...(evidence !== undefined ? { evidence } : {}) };
     const all = allByIssue.get(targetIssue) ?? [];
     all.push(entry);
     allByIssue.set(targetIssue, all);

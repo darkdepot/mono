@@ -64,6 +64,34 @@ function validateEvidence(id, files) {
   });
 }
 
+const MAX_EVIDENCE_NAME_BYTES = 160; // keeps "<target>.<uuid>.tmp" safely below 255-byte NAME_MAX
+
+function truncateUtf8(value, maxBytes) {
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let out = "";
+  for (const ch of value) {
+    if (Buffer.byteLength(out + ch, "utf8") > maxBytes) break;
+    out += ch;
+  }
+  return out;
+}
+
+function safeEvidenceFileName(id, short, actual) {
+  let idPart = id.replace(/[^A-Za-z0-9._-]+/g, "-");
+  if (Buffer.byteLength(idPart, "utf8") > 60) {
+    const idHash = crypto.createHash("sha256").update(id).digest("hex").slice(0, 8);
+    idPart = `${truncateUtf8(idPart, 51)}-${idHash}`;
+  }
+  const base = path.basename(actual);
+  const rawExt = path.extname(base);
+  const ext = rawExt && Buffer.byteLength(rawExt, "utf8") <= 16 ? rawExt : "";
+  const stem = ext ? base.slice(0, base.length - ext.length) : base;
+  const prefix = `${idPart}-${short}-`;
+  const maxStemBytes = Math.max(1, MAX_EVIDENCE_NAME_BYTES - Buffer.byteLength(prefix, "utf8") - Buffer.byteLength(ext, "utf8"));
+  const safeStem = truncateUtf8(stem, maxStemBytes) || "file";
+  return `${prefix}${safeStem}${ext}`;
+}
+
 // Evidence already inside the build folder stays where it is; other files are copied under remarks/.
 function keepEvidence(root, issue, head, id, files) {
   const actuals = validateEvidence(id, files);
@@ -71,7 +99,7 @@ function keepEvidence(root, issue, head, id, files) {
   return actuals.map(actual => {
     if (actual.startsWith(folder + path.sep)) return actual;
     const content = fs.readFileSync(actual), short = crypto.createHash("sha256").update(content).digest("hex").slice(0, 12);
-    const target = path.join(ensureFolder(root, ["qa", issue, head, "remarks"]), `${id.replace(/[^A-Za-z0-9._-]+/g, "-")}-${short}-${path.basename(actual)}`);
+    const target = path.join(ensureFolder(root, ["qa", issue, head, "remarks"]), safeEvidenceFileName(id, short, actual));
     if (fs.existsSync(target) && fs.readFileSync(target).equals(content)) return target;
     const temp = `${target}.${crypto.randomUUID()}.tmp`;
     fs.copyFileSync(actual, temp, fs.constants.COPYFILE_EXCL);

@@ -11,13 +11,13 @@ import { validateDeployConfig, affected, isCommandDeployKind } from './deploy-co
 import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
 import { RULES_UNAVAILABLE_NO_CHECKS_REASON, checkMatchesRequired, readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipCheckSpecs } from './pr-checks.mjs';
 import { commentId, isShipReply, urgentRemark } from './pr-publications.mjs';
-import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
+import { readPrPublications } from './ship-pr.mjs';
 import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, validateQaClaim, prepareRemarkOutcomes, commitRemarkOutcomes, qaRecipeSource, qaRecipeDigest, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
-import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
+import { CONFIG_FILES, configFile, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
+import { monoHome, productFolder } from './mono-home.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
-import { measureChangeSize, measureChangeSizeFromPrFiles, formatSizeLine, attributePathsFor, exclusionCategory } from './change-size.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const need = (ok, message) => { if (!ok) throw new Error(`deploy: ${message}`); };
@@ -94,68 +94,6 @@ function qaOutcome(root, run) {
   }
   return {};
 }
-function readGithubGitattributes(repo, ref, paths) {
-  const result = new Map();
-  if (!ref || !paths.length) return result;
-  for (const attrPath of attributePathsFor(paths)) {
-    const encodedPath = attrPath.split('/').map(encodeURIComponent).join('/');
-    try {
-      const data = gh(`repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`);
-      if (data?.type === 'file' && typeof data.content === 'string') {
-        const text = data.encoding === 'base64'
-          ? Buffer.from(data.content.replace(/\s+/g, ''), 'base64').toString('utf8')
-          : data.content;
-        result.set(attrPath, text);
-      }
-    } catch {}
-  }
-  return result;
-}
-function resolveMergeSize(request, entry, pr, files, head = request.head) {
-  let worker = entry;
-  if (!worker) {
-    try {
-      const registryFile = path.join(request.root, 'workers.json');
-      if (fs.existsSync(registryFile)) worker = readJson(registryFile)[request.issue] ?? null;
-    } catch {}
-  }
-  let pins = null;
-  if (typeof worker?.pins?.file === 'string' && worker.pins.file.trim()) {
-    try { pins = readJson(worker.pins.file); } catch {}
-  }
-  if (typeof pins?.evidenceRoot === 'string' && path.isAbsolute(pins.evidenceRoot)) {
-    try {
-      const file = path.join(pins.evidenceRoot, `${head}.json`);
-      if (fs.existsSync(file)) {
-        const receipt = readJson(file)?.receipt;
-        if (receipt?.head === head && receipt.size && Number.isFinite(receipt.size.lines)) return receipt.size;
-      }
-    } catch {}
-  }
-  const worktree = worker?.worktree ?? request.worktree;
-  const base = pins?.base ?? pr?.base?.sha;
-  if (typeof worktree === 'string' && fs.existsSync(worktree) && SHA.test(base ?? '')) {
-    try {
-      return measureChangeSize(worktree, base, head, { forecast: pins?.sizeForecast ?? null });
-    } catch {}
-  }
-  if (Array.isArray(files) && files.length > 0 && files.every(file => Number.isFinite(file?.additions) && Number.isFinite(file?.deletions))) {
-    const presentPaths = files.filter(file => file.status !== 'removed' && !exclusionCategory(file.filename)).map(file => file.filename);
-    const removedPaths = files.filter(file => file.status === 'removed' && !exclusionCategory(file.filename)).map(file => file.filename);
-    const baseRef = SHA.test(pr?.base?.sha ?? '') ? pr.base.sha : (pr?.base?.ref ?? null);
-    let removedRef = baseRef ?? head;
-    if (removedPaths.length && baseRef) {
-      try {
-        const compared = gh(`repos/${request.repo}/compare/${encodeURIComponent(baseRef)}...${head}`);
-        if (SHA.test(compared?.merge_base_commit?.sha ?? '')) removedRef = compared.merge_base_commit.sha;
-      } catch {}
-    }
-    const gitattributes = readGithubGitattributes(request.repo, head, presentPaths);
-    const baseGitattributes = removedPaths.length ? readGithubGitattributes(request.repo, removedRef, removedPaths) : null;
-    return measureChangeSizeFromPrFiles(files, { forecast: pins?.sizeForecast ?? null, gitattributes, baseGitattributes });
-  }
-  return null;
-}
 
 function findDeployRunFile(deployDir, request) {
   const direct = path.join(deployDir, `${request.head}.json`);
@@ -182,34 +120,12 @@ function findDeployRunFile(deployDir, request) {
 
 const filesIn = directory => fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => name.endsWith('.json')).map(name => path.join(directory, name)) : [];
 
-// Only the latest Ship publication on this head is the boundary. Resolved replies
-// and Ship's own publications are deliberately excluded from new remarks.
-// MONO-532: the review bots Deploy recognizes are the pack's (settings-defaults.json), never a list of its own.
+// Checks only real GitHub review blockers (CHANGES_REQUESTED and unresolved review threads).
+// Ordinary comments added after updating the PR body never block merge, and PR bodies carry no Ship markers.
 const recognizedBots = () => packDefaults().reviewBots.recognized;
-const GREPTILE_BOT_LOGIN = /^(greptile-apps|greptile)(?:\[bot\])?$/i;
-const GREPTILE_STATUS_PREFIX = /^\s*<!--\s*greptile-status\s*-->\s*Automatic reviews are disabled for this repository\./i;
-const GREPTILE_SEVERITY_TAG = /\bP[0-3]\b|badges\/p[0-3]\.svg/i;
-function isGreptileStatusOnly(comment) {
-  const login = comment.user?.login ?? comment.author?.login ?? '';
-  if (!GREPTILE_BOT_LOGIN.test(login)) return false;
-  const body = String(comment.body ?? '');
-  if (!GREPTILE_STATUS_PREFIX.test(body) || GREPTILE_SEVERITY_TAG.test(body)) return false;
-  const rest = body.replace(/^\s*<!--\s*greptile-status\s*-->\s*/i, '').trim();
-  return !/\r?\n/.test(rest);
-}
-function manualShipRemarks({ snapshot, issueComments, reviewComments, pr, reviewBodies = snapshot.reviews }, head, ignoreBots = false, botChecks = recognizedBots()) {
-  const ship = comment => !!snapshot.viewer && (comment.user?.login ?? comment.author?.login) === snapshot.viewer && comment.body?.includes(SHIP_MARKER);
-  const body = authorPart(pr.body);
-  const bodyPublication = body?.head === head && body.publishedAt ? { ...pr, updated_at: body.publishedAt } : null;
-  const publications = [bodyPublication, ...issueComments, ...reviewBodies, ...reviewComments,
-    ...snapshot.threads.flatMap(thread => thread.comments)].filter(Boolean);
-  const onHead = comment => ship(comment) &&
-    (comment.commit_id === head || comment.body.includes(head));
-  const time = comment => stamp(comment.updated_at ?? comment.updatedAt ?? comment.submitted_at ?? comment.publishedAt ?? comment.created_at);
-  const boundary = Math.max(...publications.filter(onHead).map(time));
-  need(Number.isFinite(boundary), 'latest Ship publication time missing; republish Ship body');
+function manualShipRemarks({ snapshot, reviewComments = [], reviewBodies = snapshot.reviews }, _head, ignoreBots = false, botChecks = recognizedBots()) {
   const decisions = new Map();
-  const stateReviews = (snapshot.reviews ?? []).length ? snapshot.reviews : reviewBodies;
+  const stateReviews = (snapshot.reviews ?? []).length ? snapshot.reviews : (reviewBodies ?? []);
   for (const review of [...stateReviews].sort((a, b) =>
     (Date.parse(a.submitted_at ?? a.submittedAt) || 0) - (Date.parse(b.submitted_at ?? b.submittedAt) || 0) || (a.id ?? 0) - (b.id ?? 0))) {
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
@@ -231,22 +147,17 @@ function manualShipRemarks({ snapshot, issueComments, reviewComments, pr, review
     if (!last) return false;
     return !isBotAuthor(last.author ?? last.user) && !isShipReply(last, snapshot.viewer);
   };
-  const threads = snapshot.threads.filter(thread => !ignoreBots || !reviewBot(thread.comments?.[0]?.author) || humanLastWord(thread));
+  const threads = (snapshot.threads ?? []).filter(thread => !ignoreBots || !reviewBot(thread.comments?.[0]?.author) || humanLastWord(thread));
   const openThread = threads.find(thread => thread.isResolved !== true);
   if (openThread) return { unresolved: true, unresolvedThread: openThread, open: [] };
-  const threadComments = new Set(threads.flatMap(thread => thread.comments.map(comment => comment.id)));
-  const inline = reviewComments.filter(comment => !threadComments.has(comment.node_id) || comment.user?.type === 'Bot' || reviewBot(comment.user));
-  const comments = [...issueComments.filter(comment => !isGreptileStatusOnly(comment)), ...reviewBodies, ...inline];
-  if (pr.body && !ship(pr)) comments.push(pr);
-  const open = comments.filter(comment => comment.body?.trim() && !ship(comment) && time(comment) > boundary);
-  if (!open.length && ignoreBots) {
-    const restById = new Map(reviewComments.map(item => [commentId(item), item]));
-    const urgentBotThread = snapshot.threads.find(thread => thread.isResolved !== true && (thread.comments ?? []).some(comment =>
+  if (ignoreBots) {
+    const restById = new Map((reviewComments ?? []).map(item => [commentId(item), item]));
+    const urgentBotThread = (snapshot.threads ?? []).find(thread => thread.isResolved !== true && (thread.comments ?? []).some(comment =>
       comment.pullRequestReview?.state !== 'PENDING' && !isShipReply(comment, snapshot.viewer) &&
       urgentRemark(comment.body ?? restById.get(commentId(comment))?.body ?? '')));
     if (urgentBotThread) return { unresolved: true, unresolvedThread: urgentBotThread, open: [] };
   }
-  return { unresolved: false, open };
+  return { unresolved: false, open: [] };
 }
 
 export function afterShip(...args) {
@@ -258,12 +169,10 @@ export function afterShip(...args) {
 
 function mergeRemarkRefusal(prData, request, binding, bots) {
   const prUrl = `https://github.com/${request.repo}/pull/${binding.pr}`;
-  const { unresolved, unresolvedThread, changesRequestedBy, open } = manualShipRemarks(prData, request.head, true, bots);
+  const { unresolved, unresolvedThread, changesRequestedBy } = manualShipRemarks(prData, request.head, true, bots);
   if (changesRequestedBy) return `outstanding changes requested by ${changesRequestedBy} (${prUrl})`;
   if (unresolved) return `unresolved review thread${unresolvedThread?.id ? ` ${unresolvedThread.id}` : ''} (${prUrl})`;
-  if (!open.length) return null;
-  const ids = open.map(commentId).filter(Boolean);
-  return ids.length ? `new remarks after Ship: ${ids.join(', ')}` : 'new remarks after Ship';
+  return null;
 }
 
 const POLL_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000];
@@ -633,19 +542,20 @@ export async function runDeploy(command, request, clock = {}) {
     };
     const buildAutoCloseOutcome = (targetRun, correctedRef) => {
       const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
+      const bare = !targetRun.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
       const rows = targetRun.targets.map(t => t.recipe.kind === 'pack'
         ? { target: t.index, outcome: order[3], reason: undefined, note: undefined, versionProven: false, proof: undefined }
         : { target: t.index, outcome: order[2], reason: t.recipe.reason, note: undefined, versionProven: false, proof: undefined });
       rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
       return {
-        outcome: rows[0]?.outcome ?? null,
+        outcome: rows[0]?.outcome ?? (bare ? order[2] : null),
+        ...bare,
         targets: rows,
         followups: targetRun.followups ?? [],
-        noTargets: false,
+        noTargets: !rows.length && !bare,
         projectUpdateAllowed: false,
         ...(targetRun.shipHead ? { head: targetRun.head, shipHead: targetRun.shipHead } : {}),
         ...(correctedRef ? { correctedBy: { issue: correctedRef.issue, head: correctedRef.head, pr: correctedRef.pr, merge: correctedRef.merge } } : {}),
-        ...(targetRun.size ? { size: targetRun.size, sizeLine: targetRun.sizeLine ?? formatSizeLine(targetRun.size) } : {}),
         ...qaOutcome(request.root, targetRun),
       };
     };
@@ -654,8 +564,7 @@ export async function runDeploy(command, request, clock = {}) {
       && !targetRun.release
       && !isPackRelease()
       && !request.packResult
-      && targetRun.targets.length > 0
-      && targetRun.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack');
+      && (!targetRun.config || (targetRun.targets.length > 0 && targetRun.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack')));
     const provenDescendantOnTarget = (targetKey, kind, baseSha) => {
       for (const file of filesIn(path.dirname(runFile))) {
         if (file === runFile) continue;
@@ -767,9 +676,24 @@ export async function runDeploy(command, request, clock = {}) {
       let testerLine = null;
       let files = null;
       let prValidationGreen = false;
+      let preparedQaRemarks = null;
+      const applyPendingQaRemarks = () => {
+        if (run.qaRemarksApplied) return;
+        const closedByIssue = preparedQaRemarks?.closedByIssue
+          ?? (run.pendingQaRemarks && typeof run.pendingQaRemarks === 'object'
+            ? new Map(Object.entries(run.pendingQaRemarks))
+            : null);
+        if (!closedByIssue) return;
+        const closedRemarks = commitRemarkOutcomes(request.root, closedByIssue, runHead, new Date(now()).toISOString());
+        run.qaRemarksApplied = true;
+        delete run.pendingQaRemarks;
+        if (closedRemarks.length) run.closedRemarks = closedRemarks;
+        persist();
+      };
       // The landing work after a confirmed merge (pack install record, main check) is done on every path to success.
       const finish = async () => {
         confirmMerge();
+        applyPendingQaRemarks();
         if (run.correctiveFor) {
           for (const file of filesIn(path.dirname(runFile))) {
             if (file === runFile) continue;
@@ -780,10 +704,6 @@ export async function runDeploy(command, request, clock = {}) {
               break;
             }
           }
-        }
-        if (!run.size) {
-          const size = resolveMergeSize(request, entry, pr, files, runHead);
-          if (size) { run.size = size; run.sizeLine = formatSizeLine(size); persist(); }
         }
         let corrected = null;
         if (config.landing?.validation) {
@@ -829,8 +749,7 @@ export async function runDeploy(command, request, clock = {}) {
           ...(corrected ? { correctedBy: { issue: corrected.issue, head: corrected.head, pr: corrected.pr, merge: corrected.merge } } : {}),
           targets: run.targets.map(target => target.index),
           ...(testerLine ? { tester: testerLine } : {}),
-          ...(run.shipHead ? qaOutcome(request.root, run) : {}),
-          ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}) };
+          ...(run.shipHead ? qaOutcome(request.root, run) : {}) };
       };
       let fileError;
       try { files = pages(`repos/${request.repo}/pulls/${binding.pr}/files`); }
@@ -929,7 +848,6 @@ export async function runDeploy(command, request, clock = {}) {
           return { prepared: null, refusal: { state: 'blocked', outcome: null, qa: 'failed', reason, lines: [formatQaBlockLine(reason)] } };
         }
       };
-      let preparedQaRemarks = null;
       if (!pr.merged) {
         requireReadableGate();
         try { elevateRunRisk(); }
@@ -1161,7 +1079,12 @@ export async function runDeploy(command, request, clock = {}) {
           }
           // Only a merge that passed the last checks reserves the deploy run and rollback target.
           bindRepairs();
-          persist(); // Immutable pre-merge rollback target is read back before gh writes.
+          if (preparedQaRemarks && !run.qaRemarksApplied) {
+            run.pendingQaRemarks = Object.fromEntries(preparedQaRemarks.closedByIssue);
+          } else if (!run.qaRemarksApplied) {
+            delete run.pendingQaRemarks;
+          }
+          persist(); // Immutable pre-merge rollback target and pending QA remarks are read back before gh writes.
           try {
             cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
           } catch (error) {
@@ -1172,12 +1095,7 @@ export async function runDeploy(command, request, clock = {}) {
             throw error;
           }
           confirmMerge(); // before the state mutex is released: no snapshot read in between can predate the advance
-          if (preparedQaRemarks && !run.qaRemarksApplied) {
-            const closedRemarks = commitRemarkOutcomes(request.root, preparedQaRemarks.closedByIssue, runHead, new Date(now()).toISOString());
-            run.qaRemarksApplied = true;
-            if (closedRemarks.length) run.closedRemarks = closedRemarks;
-            persist();
-          }
+          applyPendingQaRemarks();
           return null;
         });
         if (late) return late;
@@ -1969,7 +1887,6 @@ export async function runDeploy(command, request, clock = {}) {
       const result = { outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: rows.length > 0 && rows.every(row => row.versionProven && ['выкатили и проверили', 'выкатили, не проверено'].includes(row.outcome)),
         ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}),
         ...(corrected ? { correctedBy: { issue: corrected.issue, head: corrected.head, pr: corrected.pr, merge: corrected.merge } } : {}),
-        ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}),
         ...qaOutcome(request.root, run) };
       delete run.autoClosed; delete run.noneCheckRecorded;
       run.closedAt = now(); run.outcome = result; persist();
@@ -1990,17 +1907,17 @@ export async function runDeploy(command, request, clock = {}) {
       run.landing = landing?.reason?.startsWith('completed/')
         ? { ...landing, conclusion: landing.reason.slice('completed/'.length) }
         : landing;
-      if (landing.code === 0 && !run.release && !request.packRelease && !request.packResult && run.targets.length > 0
-        && run.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack')) {
+      if (landing.code === 0 && !run.release && !request.packRelease && !request.packResult
+        && (!run.config || (run.targets.length > 0 && run.targets.every(target => target.recipe.kind === 'none' || target.recipe.kind === 'pack')))) {
         const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
+        const bare = !run.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
         const rows = run.targets.map(t => t.recipe.kind === 'pack'
           ? { target: t.index, outcome: order[3], reason: undefined, note: undefined, versionProven: false, proof: undefined }
           : { target: t.index, outcome: order[2], reason: t.recipe.reason, note: undefined, versionProven: false, proof: undefined });
         rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
         run.outcome = {
-          outcome: rows[0]?.outcome ?? null, targets: rows, followups: run.followups ?? [], noTargets: false, projectUpdateAllowed: false,
+          outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: false,
           ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}),
-          ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}),
           ...qaOutcome(request.root, run),
         };
         run.closedAt = now();
@@ -2127,22 +2044,72 @@ export async function runDeploy(command, request, clock = {}) {
   return landing?.code === 2 ? { ...state, reason: 'проверка main ещё идёт, повтори merge' } : state;
 }
 
-export function parseDeployCli(argv) {
+function defaultWorktree(cwd = process.cwd()) {
+  try {
+    return execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || path.resolve(cwd);
+  } catch {
+    return path.resolve(cwd);
+  }
+}
+
+function defaultStateRoot(configPath, repo) {
+  let slug = null;
+  try { slug = productId(readGateConfig(configPath)); } catch {}
+  if (!slug && typeof repo === 'string' && repo.includes('/')) slug = repo.split('/').pop().toLowerCase();
+  return productFolder(path.join(monoHome(), 'orchestrator'), slug || 'default');
+}
+
+export function parseDeployCli(argv, { cwd = process.cwd() } = {}) {
   const [command, ...rest] = argv;
   if (!command || command === '--help' || rest.includes('--help')) return { help: true };
   need(['merge', 'prove', 'local', 'check', 'rollback', 'return', 'outcome'].includes(command), 'unknown command');
   let args;
   try {
-    args = commandFlags(rest, ['already-merged', 'no-wait-landing']);
-    allowedFlags(args, ['request', 'already-merged', 'no-wait-landing']);
+    args = commandFlags(rest, ['already-merged', 'no-wait-landing', 'pack-release', 'afk']);
+    allowedFlags(args, [
+      'request', 'already-merged', 'no-wait-landing', 'pack-release', 'afk',
+      'pr', 'issue', 'risk', 'repo', 'head', 'root', 'config', 'worktree', 'fix',
+      'qa-verdict', 'qa-report', 'qa-head', 'qa-remarks',
+    ]);
   } catch (error) {
     need(false, error.message);
   }
   if (args['already-merged'] && command !== 'merge') need(false, '--already-merged is valid only with merge');
   if (args['no-wait-landing'] && command !== 'merge') need(false, '--no-wait-landing is valid only with merge');
-  need(args.request !== undefined, '--request FILE required');
-  const request = readJson(args.request);
-  need(request && typeof request === 'object' && !Array.isArray(request), 'request JSON must be an object');
+  const hasDirectMergeFlags = ['pr', 'issue', 'risk', 'repo', 'head', 'qa-verdict', 'qa-report', 'qa-head', 'qa-remarks']
+    .some(flag => args[flag] !== undefined);
+  let request = {};
+  if (args.request !== undefined) {
+    request = readJson(args.request);
+    need(request && typeof request === 'object' && !Array.isArray(request), 'request JSON must be an object');
+  } else {
+    need(command === 'merge' && hasDirectMergeFlags, '--request FILE or merge flags (--pr --issue --risk --repo --head) required');
+  }
+  if (args.pr !== undefined) {
+    const prNum = Number(args.pr);
+    need(/^[1-9]\d*$/.test(String(args.pr)) && Number.isSafeInteger(prNum), '--pr must be a positive integer');
+    request = { ...request, pr: prNum };
+  }
+  if (args.issue !== undefined) request = { ...request, issue: args.issue };
+  if (args.risk !== undefined) request = { ...request, risk: args.risk };
+  if (args.repo !== undefined) request = { ...request, repo: args.repo };
+  if (args.head !== undefined) request = { ...request, head: args.head };
+  if (args.fix !== undefined) request = { ...request, fix: args.fix };
+  if (args.worktree !== undefined) request = { ...request, worktree: path.resolve(cwd, args.worktree) };
+  else if (!request.worktree) request = { ...request, worktree: defaultWorktree(cwd) };
+  if (args.config !== undefined) request = { ...request, config: path.resolve(cwd, args.config) };
+  else if (!request.config) request = { ...request, config: configFile(request.worktree) };
+  if (args.root !== undefined) request = { ...request, root: path.resolve(cwd, args.root) };
+  else if (!request.root) request = { ...request, root: defaultStateRoot(request.config, request.repo) };
+  if (args['qa-verdict'] !== undefined || args['qa-report'] !== undefined || args['qa-head'] !== undefined || args['qa-remarks'] !== undefined) {
+    const qa = request.qa && typeof request.qa === 'object' && !Array.isArray(request.qa) ? { ...request.qa } : {};
+    if (args['qa-verdict'] !== undefined) qa.verdict = args['qa-verdict'];
+    if (args['qa-report'] !== undefined) qa.report = args['qa-report'];
+    if (args['qa-head'] !== undefined) qa.head = args['qa-head'];
+    else if (!qa.head && (qa.verdict !== undefined || qa.report !== undefined) && request.head) qa.head = request.head;
+    if (args['qa-remarks'] !== undefined) qa.remarks = readJson(path.resolve(cwd, args['qa-remarks']));
+    request = { ...request, qa };
+  }
   return {
     help: false,
     command,
@@ -2150,11 +2117,13 @@ export function parseDeployCli(argv) {
       ...request,
       ...(args['already-merged'] ? { alreadyMerged: true } : {}),
       ...(args['no-wait-landing'] ? { waitLanding: false } : {}),
+      ...(args['pack-release'] ? { packRelease: true } : {}),
+      ...(args.afk ? { afk: true } : {}),
     },
   };
 }
 
-const DEPLOY_USAGE = 'deploy.mjs merge|prove|local|check|rollback|return|outcome --request FILE (see skills/deploy/references/)';
+const DEPLOY_USAGE = 'deploy.mjs merge --pr N --issue KEY --risk LEVEL --repo O/R --head SHA [--qa-verdict passed --qa-report URL] [--qa-remarks FILE] [--already-merged] | deploy.mjs merge|prove|local|check|rollback|return|outcome --request FILE (see skills/deploy/references/)';
 
 if (isMain(import.meta.url)) {
   try {
