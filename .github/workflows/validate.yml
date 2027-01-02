@@ -350,7 +350,6 @@ jobs:
           fi
       - env:
           MONO_BIN: ${{ runner.temp }}/mono-bin/mono
-          MONO_REQUIRE_HOST_SANDBOX: "1"
           MATRIX_MACHINE: ${{ matrix.machine }}
         shell: bash
         run: |
@@ -455,7 +454,6 @@ jobs:
         if: ${{ github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.scope == 'docs-only' }}
         env:
           MONO_BIN: ${{ runner.temp }}/mono-bin/mono
-          MONO_REQUIRE_HOST_SANDBOX: "1"
         shell: bash
         run: |
           chmod +x "$RUNNER_TEMP/mono-bin/mono"

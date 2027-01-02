@@ -42,7 +42,7 @@ function makeRepo(t, { withRemote = true } = {}) {
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(root, { recursive: true });
   registerFixtureCatalog(path.dirname(root), { t });
-  const env = { ...process.env, ...GIT_ENV, MONO_HOST_SLOTS_DIR: path.join(tmp, "slots") };
+  const env = { ...process.env, ...GIT_ENV };
   const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   git(repo, "init", "-q", "-b", "main");
   if (withRemote) {

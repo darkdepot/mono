@@ -273,10 +273,39 @@ export async function runHostVerification(verification, repo, head, evidenceRoot
   const { log, fd } = openVerificationLog(evidenceRoot, collectionId);
   const startedAt = Date.now();
   let runTmp = null;
-  const wrapper = `(async()=>{let token="";for await(const chunk of process.stdin)token+=chunk;if(token!=="go\\n")process.exit(1);
-let status=0;for(const {launch:[command,...args],env} of JSON.parse(process.argv[1])){
-const r=require("node:child_process").spawnSync(command,args,{stdio:["ignore","inherit","inherit"],env:{...process.env,...env}});
-if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}process.exit(status);})()`;
+  const wrapper = `const { spawn } = require("node:child_process");
+const launches = JSON.parse(process.argv[1]);
+let buf = "", started = false, done = false;
+const abortGroup = () => {
+  if (done) return;
+  done = true;
+  try { process.kill(-process.pid, "SIGKILL"); } catch {}
+  process.exit(1);
+};
+process.stdin.setEncoding("utf8");
+process.stdin.on("error", abortGroup);
+process.stdin.on("end", abortGroup);
+process.stdin.on("close", abortGroup);
+const runOne = ({ launch: [command, ...args], env }) => new Promise(resolve => {
+  const c = spawn(command, args, { stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, ...env } });
+  c.once("error", err => { console.error(err.message); resolve(1); });
+  c.once("close", (code, signal) => resolve(code ?? (signal ? 128 : 1)));
+});
+async function run() {
+  let status = 0;
+  for (const item of launches) status ||= await runOne(item);
+  done = true;
+  process.exit(status);
+}
+process.stdin.on("data", chunk => {
+  if (started) return;
+  buf += chunk;
+  const nl = buf.indexOf("\\n");
+  if (nl === -1) return;
+  if (buf.slice(0, nl) !== "go") return abortGroup();
+  started = true;
+  run().catch(err => { console.error(err?.message ?? err); done = true; process.exit(1); });
+});`;
   try {
     let checkout, env;
     try {
@@ -312,6 +341,7 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
         if (done) return;
         done = true;
         if (timer) clearTimeout(timer);
+        try { child.stdin.destroy(); } catch {}
         resolve(value);
       };
       const launches = macOnly ? [] : [{ launch: [command, ...args], env: {} }];
@@ -335,7 +365,7 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
         procStartEpoch = processStartEpoch(group);
         if (!procStart) throw new Error("verification group incarnation unavailable");
         registered = true;
-        child.stdin.end("go\n");
+        child.stdin.write("go\n");
         timer = setTimeout(() => {
           timedOut = true;
           if (group) {

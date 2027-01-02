@@ -148,6 +148,74 @@ test("MONO-1526: failing test stops verification with clear failure output, and 
   assert.throws(() => process.kill(detachedPid, 0), { code: "ESRCH" }, "detached child must be reaped on timeout");
 });
 
+test("MONO-1526: killing only the parent (SIGKILL and SIGTERM) stops the verification process group within seconds and spares a bystander", async t => {
+  const f = makeFixture(t, {
+    "hang.mjs": `
+      import fs from "node:fs";
+      import { spawn } from "node:child_process";
+      const pidFile = process.argv[2];
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      fs.writeFileSync(pidFile, JSON.stringify({ wrapperPid: process.ppid, testPid: process.pid, childPid: child.pid }));
+      setInterval(() => {}, 1000);
+    `,
+  });
+  const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-bystander.pid, "SIGKILL"); } catch {} });
+  await new Promise(resolve => bystander.once("spawn", resolve));
+
+  const hostVerUrl = new URL("./host-verification.mjs", import.meta.url).href;
+  const isAlive = pid => {
+    try { process.kill(pid, 0); return true; }
+    catch (err) { return err.code !== "ESRCH"; }
+  };
+
+  for (const sig of ["SIGKILL", "SIGTERM"]) {
+    const pidFile = path.join(f.root, `parent-death-${sig}.json`);
+    const parent = spawn(process.execPath, [
+      "--input-type=module", "-e",
+      `import { runHostVerification } from ${JSON.stringify(hostVerUrl)};
+       await runHostVerification(
+         { command: process.execPath, args: ["hang.mjs", ${JSON.stringify(pidFile)}], timeoutMs: 60000 },
+         ${JSON.stringify(f.repo)}, ${JSON.stringify(f.head)}, ${JSON.stringify(f.evidence)}, ${JSON.stringify("parent-death-" + sig)}
+       );`,
+    ], { stdio: "ignore" });
+    let info = null;
+    t.after(() => {
+      try { process.kill(parent.pid, "SIGKILL"); } catch {}
+      if (info) {
+        try { process.kill(-info.wrapperPid, "SIGKILL"); } catch {}
+        for (const pid of [info.wrapperPid, info.testPid, info.childPid]) {
+          try { process.kill(pid, "SIGKILL"); } catch {}
+        }
+      }
+    });
+
+    const waitReady = Date.now() + 15_000;
+    while (Date.now() < waitReady && !fs.existsSync(pidFile)) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(fs.existsSync(pidFile), `${sig}: hung test must start and write pid file`);
+    info = JSON.parse(fs.readFileSync(pidFile, "utf8"));
+    for (const pid of [info.wrapperPid, info.testPid, info.childPid]) {
+      assert.equal(isAlive(pid), true, `${sig}: pid ${pid} must be alive before parent dies`);
+    }
+
+    const parentExit = new Promise(resolve => parent.once("exit", resolve));
+    process.kill(parent.pid, sig);
+    await parentExit;
+
+    const deadline = Date.now() + 3000;
+    let remaining = [info.wrapperPid, info.testPid, info.childPid];
+    while (Date.now() < deadline) {
+      remaining = [info.wrapperPid, info.testPid, info.childPid].filter(isAlive);
+      if (remaining.length === 0) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(remaining, [], `${sig}: verification group processes must exit after parent dies`);
+    assert.equal(isAlive(bystander.pid), true, `${sig}: unrelated bystander process must survive`);
+  }
+});
+
 test("MONO-1485 P3: stopHostGroup handles leaderless descendants and reapHostTempProcesses cleans leaked detached children", async t => {
   const T0 = Date.UTC(2026, 11, 12, 10, 0, 0);
   const START = "Sat Dec 12 10:00:00 2026";

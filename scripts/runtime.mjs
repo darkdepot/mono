@@ -1435,8 +1435,6 @@ export function verificationEnvironment(env = process.env) {
   const isolated = { ...env };
   for (const key of [
     "MONO_REVIEW_PROCESSES_FILE",
-    "MONO_HOST_SLOTS_WAIT_FILE",
-    "MONO_HOST_SLOTS_DIR",
     "MONO_WORKFLOW_STATE_ROOT",
     "MONO_SIM_SEATS_DIR",
     "MONO_ORCHESTRATOR_ROOT",
