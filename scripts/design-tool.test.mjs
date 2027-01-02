@@ -12,8 +12,10 @@ import { test } from 'node:test';
 import { CONFIG_FILE, CHOICES_FILE, readBaseConfig, readSettings } from './settings.mjs';
 import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { digest } from './runtime.mjs';
+import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const nativeEnv = resolveNativeBin({ label: 'design-tool', direct: true });
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
 const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
@@ -37,10 +39,14 @@ function tool(repo) {
   return JSON.parse(r.stdout).values.find(row => row.key === 'design.tool');
 }
 // What the Design stage writes: one answer, only while the setting is still empty.
-const chooseField = (repo, set, ...flags) => spawnSync(process.execPath, [path.join(OWN, 'scripts/settings.mjs'), 'choose', '--repo', repo, '--set', set, ...flags], { encoding: 'utf8' });
+const chooseField = (repo, set, ...flags) => spawnSync(nativeEnv.bin, ['settings', 'choose', '--repo', repo, '--set', set, ...flags], {
+  encoding: 'utf8',
+  env: { ...process.env, MONO_PACK_ROOT: REPO_ROOT },
+});
 const choose = (repo, value) => chooseField(repo, `design.tool=${value}`, '--if-unset');
 
 test('Design saves and reads a part, keeps the first choice, and can replace an exhausted sandbox', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = product(t, { ...oldShape, design: { tool: 'paper', parts: { web: { tool: 'wonder', path: './web', sandbox: 'https://example.test/first' }, mobile: { path: './mobile' } } } });
   const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
   const before = fs.readFileSync(main);
@@ -75,6 +81,7 @@ test('Design saves and reads a part, keeps the first choice, and can replace an 
 });
 
 test('Design part fields go to the choices file on a new-shape product too', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = product(t, newShape), main = path.join(repo, CONFIG_FILE);
   const before = fs.readFileSync(main);
   const written = chooseField(repo, 'design.parts.web.main=https://example.test/main', '--if-unset');
@@ -85,6 +92,7 @@ test('Design part fields go to the choices file on a new-shape product too', t =
 });
 
 test('no setting: Design asks once; the answer goes to the choices file of an old main file and the next task does not ask', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = product(t, oldShape), main = path.join(repo, CONFIG_FILE), bytes = fs.readFileSync(main);
   assert.deepEqual([tool(repo).resolved, tool(repo).source], [null, 'pack'], 'unset: the stage asks');
   const text = spawnSync(MONO_LAUNCHER, ['settings', 'show', '--repo', repo], { env: monoLauncherEnv(), encoding: 'utf8' }).stdout;
@@ -104,6 +112,7 @@ test('no setting: Design asks once; the answer goes to the choices file of an ol
 });
 
 test('a configured tool is used without a question and is not replaced by a tool named for one task', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = product(t, { ...newShape, design: { tool: 'wonder' } }), main = path.join(repo, CONFIG_FILE), bytes = fs.readFileSync(main);
   assert.deepEqual([tool(repo).resolved, tool(repo).source], ['wonder', 'product']);
   const named = choose(repo, 'figma');
@@ -113,6 +122,7 @@ test('a configured tool is used without a question and is not replaced by a tool
 });
 
 test('the tool the owner named in the first task is recorded; a new-shape main file takes it itself', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = product(t, newShape);
   assert.equal(tool(repo).resolved, null);
   const written = choose(repo, 'wonder');
@@ -124,6 +134,7 @@ test('the tool the owner named in the first task is recorded; a new-shape main f
 });
 
 test('AE4: an attempt launched before the choice keeps its pins; the main file and its digest do not change', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const repo = product(t, oldShape);
   git(repo, 'init', '-q', '-b', 'main'); git(repo, 'add', '-A'); git(repo, 'commit', '-q', '-m', 'settings');
   const before = git(repo, 'rev-parse', 'HEAD');

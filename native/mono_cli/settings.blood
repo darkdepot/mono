@@ -1,7 +1,10 @@
 namespace mono_cli
 
-pub fn cmd_settings(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
+pub fn cmd_settings(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
     let d = mono_kit.Dispatcher.new(args)
+    d.cmd("check", "Check product settings and model routes", cmd_settings_check)?
+    d.cmd("choose", "Record an explicit product settings choice", cmd_settings_choose)?
+    d.cmd("greptile", "Save product Greptile review mode", cmd_settings_greptile)?
     d.cmd("role", "Resolve model route for a role", cmd_settings_role)?
     d.cmd("show", "Show effective product settings", cmd_settings_show)?
     d.finish_sub("settings")?

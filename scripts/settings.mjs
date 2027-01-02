@@ -10,8 +10,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { requireWorkingGit } from './os-tools.mjs';
 import { fileURLToPath } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
-import { validateModels, validateLanding, withLockSync, workerTransportConflict, WORKER_ROLES, REVIEW_ROUND_ROLES, wholeConfigRole } from './runtime.mjs';
+import { validateModels, validateLanding, withLockSync, REVIEW_ROUND_ROLES, wholeConfigRole } from './runtime.mjs';
 import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
 import { validateLinearEstimatesConfig, resolveEstimateScale } from './linear-estimates.mjs';
@@ -633,15 +632,6 @@ export function choicePlan(input, values, { unless, packRoot } = {}) {
   return { file: intoChoices ? choicesFile : mainFile, current, before, after };
 }
 
-// Legacy orchestration.transport is inert for visible roles; keep function export without raising transport conflicts.
-export function workerChoiceWarnings(before, after, { packRoot } = {}) {
-  const conflicts = ['worker-default', 'worker-complex']
-    .map(role => workerTransportConflict(after, role, { packRoot, transport: null }))
-    .filter(Boolean);
-  if (!conflicts.length) return [];
-  return conflicts.map(conflict => conflict + '. Исполнитель не запустится до исправления настроек.');
-}
-
 export function writeChoice(repo, values, { unless } = {}) {
   const main = configFile(repo);
   if (!fs.existsSync(main)) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
@@ -651,52 +641,3 @@ export function writeChoice(repo, values, { unless } = {}) {
     return file;
   }, SETTINGS_LOCK_OPTIONS);
 }
-
-function parseValue(text) {
-  try { return JSON.parse(text); } catch { return text; }
-}
-export function modelRolesInChoice(values) {
-  return Object.entries(values).flatMap(([field, value]) => {
-    if (field === 'models') return Object.keys(value?.roles ?? {});
-    if (field === 'models.roles') return Object.keys(value ?? {});
-    return field.startsWith('models.roles.') ? [field.split('.')[2]] : [];
-  });
-}
-// runtime.mjs imports this module, so its isMain is not ready at this module's top level.
-// The command runs after this module is evaluated: the delivery check imports modules that import this one (MONO-572).
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) setImmediate(async () => {
-  const [command, ...argv] = process.argv.slice(2);
-  try {
-    const options = {}, sets = {};
-    while (argv.length) {
-      const key = argv.shift(), value = argv.shift();
-      if (key === '--if-unset') { options['if-unset'] = true; if (value !== undefined) argv.unshift(value); continue; }
-      if (!key?.startsWith('--') || value === undefined) throw new Error(`invalid argument ${key}`);
-      if (key === '--set') {
-        const at = value.indexOf('=');
-        if (at < 1) throw new Error('--set requires FIELD=VALUE');
-        sets[value.slice(0, at)] = parseValue(value.slice(at + 1));
-      } else options[key.slice(2)] = value;
-    }
-    if (command === 'choose') {
-      if (!options.repo) throw new Error('choose requires --repo DIR --set FIELD=VALUE');
-      const roles = packDefaults().models.roles;
-      for (const role of modelRolesInChoice(sets)) {
-        if (roles[role]?.legacyFor) throw Object.assign(new Error(`choice: ${role} is a legacy role; use ${roles[role].legacyFor}`), { code: 'CHOICE_REFUSED' });
-      }
-      // MONO-531 (U8): --if-unset writes nothing when a field already has a value (main file or choices); the
-      // refusal names that value, so a second Design session keeps the first answer instead of replacing it.
-      const unless = options['if-unset'] ? merged => {
-        const taken = Object.keys(sets).filter(field => has(merged, field) && getPath(merged, field) !== null);
-        return taken.length ? `already set: ${taken.map(field => `${field}=${JSON.stringify(getPath(merged, field))}`).join(', ')}` : null;
-      } : undefined;
-      const { settingsChoose } = await import('./settings-check.mjs');
-      const { file, warnings } = await settingsChoose({ repo: options.repo, values: sets, unless });
-      for (const warning of warnings) console.error(`Проверка настроек: ${warning}`);
-      console.log(file);
-    } else {
-      console.log(`Usage: settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (resolve model route: ${path.join(OWN_ROOT, 'bin/mono')} settings role; compare old and new effective settings: settings-compare.mjs)`);
-      if (command !== '--help') process.exitCode = 2;
-    }
-  } catch (error) { console.error(error.message); process.exitCode = error.code === 'CHOICE_REFUSED' ? 3 : error.code === 'WAIT' ? 4 : 1; }
-});

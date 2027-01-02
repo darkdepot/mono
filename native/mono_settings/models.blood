@@ -240,16 +240,30 @@ pub fn model_choice_role(models_defs: std.json.Value, overrides: Option<std.json
     role.clone()
 }
 
-pub fn role_scope(config: std.json.Value, role: str, models_defs: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+pub fn roles_scope(config: std.json.Value, names: [str], models_defs: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
     let .Some(models_obj) = obj_get(config, "models") else { return config.clone() }
     let .Some(overrides) = obj_get(models_obj, "roles") else { return config.clone() }
     if !overrides.is_object() { return config.clone() }
     let def_roles = obj_get(models_defs, "roles") ?? empty_obj()
     let scoped = std.json.object()
     for (name, val) in obj_entries(overrides) {
-        if name == role || path_str(def_roles, "$name.legacyFor") == .Some(role.clone()) { scoped.push(name, val) }
+        let leg = path_str(def_roles, "$name.legacyFor") ?? ""
+        if str_in(name, names) || (!leg.is_empty() && str_in(leg, names)) { scoped.push(name, val) }
     }
     mono_kit.json_set_field(config.clone(), "models", mono_kit.json_set_field(move models_obj, "roles", scoped.finish())?)?
+}
+
+pub fn role_scope(config: std.json.Value, role: str, models_defs: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    roles_scope(config, [role.clone()], models_defs)?
+}
+
+pub fn check_model_shape(config: std.json.Value, pack_root: str, host: str = "codex") needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let .Some(m) = obj_get(config, "models") else { return }
+    let shape_m = if match obj_get(m, "roles") { .Some(r) => r.is_object(), .None => false } {
+        mono_kit.json_set_field(m.clone(), "roles", empty_obj())?
+    } else { m.clone() }
+    let sc = std.json.object(); sc.push("models", shape_m)
+    let _ = validate_models(sc.finish(), pack_root, host, "autoreview", false)?
 }
 
 pub fn val_str(v: std.json.Value) -> str {

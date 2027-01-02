@@ -299,7 +299,10 @@ priv fn validate_config_with_defaults(config: std.json.Value, pack_root: str, de
         }
     }
     let ignored = Set.new<str>()
-    for entry in deprecated_fields(config, defaults) { let _ = ignored.insert(entry.field.clone()) }
+    match (try deprecated_fields(config, defaults)) {
+        .Ok(deps) => for entry in deps { let _ = ignored.insert(entry.field.clone()) },
+        .Err(e) => failures.push(e.message),
+    }
     for legacy in ["issueOnlyLane", "ideaGate", "researchGate", "discoveryGate"] { let _ = ignored.insert(legacy.clone()) }
     if has_placeholder_in(config, "", ignored) {
         failures.push("Project config contains unresolved <...> placeholder")
@@ -396,11 +399,14 @@ pub fn check_project_repo(repo: str, pack_root: str) -> ProjectCheckReport needs
             }
             if checked.is_object() {
                 if tool_config_warning(checked) is .Some(tw) { warnings.push("Warning: $tw") }
-                for dep in deprecated_fields(checked, defaults) {
-                    if dep.kind != "silent" {
-                        let tail = if dep.kind == "humanText" { "; its text stays until you move it" } else { "" }
-                        warnings.push("Warning: ${dep.field} is deprecated$tail")
-                    }
+                match (try deprecated_fields(checked, defaults)) {
+                    .Ok(deps) => for dep in deps {
+                        if dep.kind != "silent" {
+                            let tail = if dep.kind == "humanText" { "; its text stays until you move it" } else { "" }
+                            warnings.push("Warning: ${dep.field} is deprecated$tail")
+                        }
+                    },
+                    .Err(e) => failures.push(e.message),
                 }
             }
         }
