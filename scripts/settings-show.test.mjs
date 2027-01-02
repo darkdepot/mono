@@ -440,7 +440,7 @@ test('MONO-1346: broken JSON names file without leaking secrets; unknown role na
   const env = { ...process.env, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: profileFile };
   const run = (script, ...args) => script === 'settings-show.mjs'
     ? showWithEnv(env, ...args)
-    : spawnSync(process.execPath, [path.join(own, 'scripts', script), ...args], { cwd: own, env, encoding: 'utf8' });
+    : spawnSync(MONO_LAUNCHER, ['models', ...args], { cwd: own, env: monoLauncherEnv(env), encoding: 'utf8' });
   const configPath = path.join(dir, '.agents', 'mono.config.json');
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   try {
@@ -450,7 +450,7 @@ test('MONO-1346: broken JSON names file without leaking secrets; unknown role na
     for (const [label, res] of [
       ['settings-show --config', run('settings-show.mjs', '--config', configPath)],
       ['settings-show --repo', run('settings-show.mjs', '--repo', dir)],
-      ['model-profiles show', run('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', configPath)],
+      ['model-profiles show', run('models', 'show', '--host', 'claude-code', '--config', configPath)],
     ]) {
       assert.equal(res.status, 1, `${label}: expected exit 1`);
       assert.ok(res.stderr.includes('.agents/mono.config.json'), `${label}: stderr must name file (${res.stderr})`);
@@ -472,7 +472,7 @@ test('MONO-1346: broken JSON names file without leaking secrets; unknown role na
     assert.equal(unknownShow.status, 1);
     assert.match(unknownShow.stdout, /stage-reseach/);
     assert.doesNotMatch(unknownShow.stdout + unknownShow.stderr, /credential|секрет/i);
-    const unknownProf = run('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', configPath);
+    const unknownProf = run('models', 'show', '--host', 'claude-code', '--config', configPath);
     assert.equal(unknownProf.status, 0, unknownProf.stderr);
     assert.match(unknownProf.stdout, /stage-reseach/);
     assert.doesNotMatch(unknownProf.stdout + unknownProf.stderr, /credential|секрет/i);
@@ -504,7 +504,7 @@ test('MONO-1346: broken JSON names file without leaking secrets; unknown role na
       fs.writeFileSync(configPath, JSON.stringify({ projectName: 'Fixture', models: { roles } }, null, 2));
       const ss = run('settings-show.mjs', '--config', configPath);
       const ssJson = run('settings-show.mjs', '--config', configPath, '--json');
-      const mp = run('model-profiles.mjs', 'show', '--host', 'codex', '--config', configPath);
+      const mp = run('models', 'show', '--host', 'codex', '--config', configPath);
       assert.doesNotThrow(() => JSON.parse(ssJson.stdout), `valid JSON for ${JSON.stringify(roles)}`);
       const combined = ss.stdout + ss.stderr + ssJson.stdout + ssJson.stderr + mp.stdout + mp.stderr;
       assert.ok(!combined.includes(secret) && !combined.includes(ghSecret), `secret leaked for ${JSON.stringify(roles)}:\n${combined}`);
@@ -803,7 +803,7 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
   const git = (...args) => spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }).stdout.trim();
   const runScript = (script, ...args) => script === 'settings-show.mjs'
     ? showWithEnv(env, ...args)
-    : spawnSync(process.execPath, [path.join(own, 'scripts', script), ...args], { cwd: own, env, encoding: 'utf8' });
+    : spawnSync(MONO_LAUNCHER, ['models', ...args], { cwd: own, env: monoLauncherEnv(env), encoding: 'utf8' });
   const base = { schemaVersion: 1, projectName: 'Fixture 1478 R1', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
   const file = path.join(repo, '.agents', 'mono.config.json');
   const commitCfg = cfg => {
@@ -844,7 +844,7 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
     assert.equal(view1.roles['code-review-checker'].codex.model.source, 'pack');
     assert.ok(text1.stdout.includes(`Ревьюер кода: ${rev1['code-review'].model}, глубина ${rev1['code-review'].effort}, следует за паком`), text1.stdout);
     assert.ok(text1.stdout.includes(`Проверяющий находок ревью: ${rev1['code-review-checker'].model}, глубина ${rev1['code-review-checker'].effort}, следует за паком`), text1.stdout);
-    const prof1 = runScript('model-profiles.mjs', 'show', '--host', 'claude-code', '--config', file);
+    const prof1 = runScript('models', 'show', '--host', 'claude-code', '--config', file);
     assert.equal(prof1.status, 0, prof1.stderr);
     assert.ok(prof1.stdout.includes(`- Ревьюер кода: ${rev1['code-review'].model}, глубина ${rev1['code-review'].effort}, следует за паком`), prof1.stdout);
     assert.ok(prof1.stdout.includes(`- Проверяющий находок ревью: ${rev1['code-review-checker'].model}, глубина ${rev1['code-review-checker'].effort}, следует за паком`), prof1.stdout);
@@ -960,8 +960,8 @@ test('MONO-1548 r1: empty CODEX_HOME redacts auth.json, Cyrillic-adjacent tokens
 
     const badCfg = path.join(dir, 'bad-role.json');
     fs.writeFileSync(badCfg, JSON.stringify({ ...cfg, models: { roles: { 'stage-idea': { model: 'bad model with space' } } } }));
-    const mpHint = spawnSync(process.execPath, ['scripts/model-profiles.mjs', 'show', '--host', 'claude-code', '--config', badCfg], {
-      cwd: own, env: { ...process.env, MONO_MODEL_PROFILES_FILE: path.join(dir, 'absent.json'), MONO_HOST: 'cli' }, encoding: 'utf8',
+    const mpHint = spawnSync(MONO_LAUNCHER, ['models', 'show', '--host', 'claude-code', '--config', badCfg], {
+      cwd: own, env: monoLauncherEnv({ ...process.env, MONO_MODEL_PROFILES_FILE: path.join(dir, 'absent.json'), MONO_HOST: 'cli' }), encoding: 'utf8',
     });
     assert.equal(mpHint.status, 0, mpHint.stderr);
     assert.ok(mpHint.stdout.includes(`bin/mono settings show --config ${badCfg}`), mpHint.stdout);

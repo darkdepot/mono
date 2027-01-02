@@ -117,7 +117,7 @@ Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on 
 
 - **PR & merge:** `scripts/pr-checks.mjs`, `scripts/ship-pr.mjs`, `scripts/deploy.mjs`, `scripts/orchestrator/landing-guard.mjs`
 - **Releases & install:** `scripts/pack-install.mjs`, `scripts/pack-update.mjs`, `scripts/pack-release.mjs`, `scripts/pack-releases.mjs`, `scripts/host-verification.mjs`, `bin/mono changelog`
-- **Settings & routing:** `bin/mono project-config`, `bin/mono settings show`, `bin/mono settings role`, `scripts/model-profiles.mjs`, `scripts/agent-launch.mjs`, `scripts/verify-pack-state.mjs`
+- **Settings & routing:** `bin/mono project-config`, `bin/mono settings show`, `bin/mono settings role`, `bin/mono models`, `scripts/agent-launch.mjs`, `scripts/verify-pack-state.mjs`
 - **Checks & diagnostics:** `scripts/validate-workflow.mjs`, `scripts/validate-plugin.mjs`, `scripts/read-budget.mjs`, `scripts/docs-check.mjs`, `scripts/verify.mjs` (native equivalents via `bin/mono`)
 
 ## Validation

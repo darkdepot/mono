@@ -35,9 +35,10 @@ function workspace(t) {
   const env = { ...process.env, MONO_HOST: 'cli', HOME: path.join(dir, 'home') };
   const node = (script, ...args) => spawnSync(process.execPath, [path.join(root, 'scripts', script), ...args], { cwd: dir, env, encoding: 'utf8' });
   const monoShow = (...args) => spawnSync(MONO_LAUNCHER, ['settings', 'show', ...args], { cwd: dir, env: monoLauncherEnv(env), encoding: 'utf8' });
-  const cli = (...args) => node('model-profiles.mjs', ...args, '--host', host);
+  const monoModels = (...args) => spawnSync(MONO_LAUNCHER, ['models', ...args], { cwd: dir, env: monoLauncherEnv(env), encoding: 'utf8' });
+  const cli = (...args) => monoModels(...args, '--host', host);
   const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
-  return { dir, file, write, product, profile, node, monoShow, cli, saved };
+  return { dir, file, write, product, profile, node, monoShow, monoModels, cli, saved };
 }
 const ok = result => { assert.equal(result.status, 0, result.stderr); return result.stdout; };
 
@@ -206,8 +207,8 @@ test('an unclear model asks for the engine, and the answer names roles that cann
   assert.doesNotMatch(out, /не запустятся:/);
   const badStage = ok(f.cli('set', '--role', 'stage-design', '--engine', 'antigravity', '--model', 'sonnet'));
   assert.match(badStage, /не запустятся:\n- Этап Design: .*модель другой семьи, выбран Antigravity/);
-  const stage = (hostKind, ...args) => ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'set', '--role', 'stage-idea', ...args, '--host', host],
-    { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
+  const stage = (hostKind, ...args) => ok(spawnSync(MONO_LAUNCHER, ['models', 'set', '--role', 'stage-idea', ...args, '--host', host],
+    { cwd: f.dir, env: monoLauncherEnv({ ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }), encoding: 'utf8' }));
   for (const model of ['gemini-fixture', claude(9)]) assert.doesNotMatch(stage('cli', '--model', model), /не запустятся/, 'a stage outside the Workbench is a process');
   for (const args of [['--effort', 'low'], ['--model', 'gpt-latest'], ['--model', claude(9)]])
     assert.doesNotMatch(stage('workbench', ...args), /не запустятся/);
@@ -299,7 +300,7 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
     ['codex', 'Codex', defaults.scout.gpt.model, defaults['idea-helper'].gpt.model, defaults['second-voice'].claude.model],
     ['antigravity', 'Antigravity', defaults.scout.antigravity.model, defaults['idea-helper'].antigravity.model, defaults['second-voice'].gpt.model],
   ]) {
-    const out = ok(f.node('model-profiles.mjs', 'show', '--host', target, '--config', file));
+    const out = ok(f.monoModels('show', '--host', target, '--config', file));
     assert.match(out, new RegExp(`^Среда: ${label}$`, 'm'));
     const lines = roleLines(out);
     assert.equal(lines.length, 14, `${target}:\n${out}`);
@@ -314,7 +315,7 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
 
   // With an active profile: show still lists all 14 roles with profile, mixed, product, and pack sources.
   f.profile({ 'stage-idea': { engine: 'antigravity' }, qa: { model: 'opus' } });
-  const withProf = ok(f.node('model-profiles.mjs', 'show', '--host', 'antigravity', '--config', file));
+  const withProf = ok(f.monoModels('show', '--host', 'antigravity', '--config', file));
   assert.equal(roleLines(withProf).length, 14, withProf);
   assert.match(withProf, /^- Этап Idea: gemini-latest, глубина high, из личного профиля$/m);
   assert.match(withProf, /^- Тестировщик \(модель\): opus, глубина low, из личного профиля и настроек продукта$/m);
@@ -335,9 +336,9 @@ test('MONO-1338: show lists all 14 launchable roles in pack order with sources a
 test('MONO-1338: incompatible roles report cause and source-aware fix hint while isolating broken roles', t => {
   const f = workspace(t);
   const external = { id: 'anthropic', endpoint: 'https://proxy.example.invalid/v1', credentialEnv: 'PROXY_KEY' };
-  const run = (hostKind, target, file) => ok(spawnSync(process.execPath,
-    [path.join(root, 'scripts/model-profiles.mjs'), 'show', '--host', target, '--config', file],
-    { cwd: f.dir, env: { ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
+  const run = (hostKind, target, file) => ok(spawnSync(MONO_LAUNCHER,
+    ['models', 'show', '--host', target, '--config', file],
+    { cwd: f.dir, env: monoLauncherEnv({ ...process.env, MONO_HOST: hostKind, HOME: path.join(f.dir, 'home') }), encoding: 'utf8' }));
 
   // Profile incompatibilities: full Claude name for qa in claude-code, short Claude in antigravity,
   // external provider in Workbench, cross-family review and worker.
@@ -421,8 +422,8 @@ test('MONO-1339: unreadable product settings warn with exit 0 after write (set/u
   assert.match(offRes.stdout, /показать модели не удалось/i);
 
   // back in cwd with damaged .agents/mono.config.json (without --config): saves switch, exits 0, warns.
-  const backRes = spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'back', '--host', host],
-    { cwd: brokenDir, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  const backRes = spawnSync(MONO_LAUNCHER, ['models', 'back', '--host', host],
+    { cwd: brokenDir, env: monoLauncherEnv({ ...process.env, MONO_HOST: 'cli' }), encoding: 'utf8' });
   assert.equal(backRes.status, 0, backRes.stderr);
   assert.equal(f.saved().active, 'личный');
   assert.match(backRes.stdout, /показать модели не удалось/i);
@@ -485,8 +486,8 @@ test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses c
     // Workbench still allows the full Claude model name for QA (separate session).
     const wbView = await launchView({ role: 'qa', host: 'claude-code', file, workbench: true });
     assert.equal(wbView.problem, null, `${label}: Workbench allows full Claude name for QA`);
-    const wbShow = ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'show', '--host', 'claude-code', '--config', file],
-      { cwd: f.dir, env: { ...process.env, MONO_HOST: 'workbench', HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
+    const wbShow = ok(spawnSync(MONO_LAUNCHER, ['models', 'show', '--host', 'claude-code', '--config', file],
+      { cwd: f.dir, env: monoLauncherEnv({ ...process.env, MONO_HOST: 'workbench', HOME: path.join(f.dir, 'home') }), encoding: 'utf8' }));
     assert.match(wbShow, new RegExp(`^- Тестировщик \\(модель\\): ${fullModel} в Claude, глубина max,`, 'm'), label);
   }
 
@@ -504,5 +505,62 @@ test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses c
   for (const engine of ['codex', 'antigravity']) {
     const otherFile = qaProduct(`qa-${engine}`, { qa: { engine } });
     assert.equal((await launchView({ role: 'qa', host: 'claude-code', file: otherFile, workbench: false })).problem, null, engine);
+  }
+});
+
+test('MONO-1559: shared model-profiles-cases.json fixture passes via bin/mono models and stays readable by JS library', t => {
+  const { cases } = JSON.parse(fs.readFileSync(path.join(root, 'scripts/test-fixtures/model-profiles-cases.json'), 'utf8'));
+  assert.ok(cases.length >= 20);
+  const baseEnv = monoLauncherEnv(process.env);
+  const prevProfile = process.env.MONO_MODEL_PROFILES_FILE;
+  t.after(() => {
+    if (prevProfile === undefined) delete process.env.MONO_MODEL_PROFILES_FILE;
+    else process.env.MONO_MODEL_PROFILES_FILE = prevProfile;
+  });
+
+  for (const c of cases) {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-models-case-')));
+    try {
+      const home = path.join(dir, 'home');
+      const profFile = path.join(home, 'model-profiles.json');
+      fs.mkdirSync(home, { recursive: true });
+      let cfgPath = null;
+      if (c.configMissing) cfgPath = path.join(dir, 'no-such-config.json');
+      else if (c.configRaw !== undefined) {
+        cfgPath = path.join(dir, 'prod', CONFIG_FILE);
+        fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+        fs.writeFileSync(cfgPath, c.configRaw);
+      } else if (c.config !== undefined) {
+        cfgPath = path.join(dir, 'prod', CONFIG_FILE);
+        fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+        fs.writeFileSync(cfgPath, JSON.stringify(c.config));
+      }
+      if (c.initialProfileRaw !== undefined) fs.writeFileSync(profFile, c.initialProfileRaw);
+      else if (c.initialProfile !== undefined) fs.writeFileSync(profFile, JSON.stringify(c.initialProfile));
+
+      for (let i = 0; i < c.steps.length; i++) {
+        const st = c.steps[i];
+        const args = ['models', ...st.args, ...(st.useConfig ? ['--config', cfgPath] : [])];
+        const res = spawnSync(MONO_LAUNCHER, args, {
+          cwd: dir,
+          env: { ...baseEnv, HOME: home, MONO_HOST: st.hostKind ?? c.hostKind ?? 'cli', MONO_MODEL_PROFILES_FILE: profFile },
+          encoding: 'utf8',
+        });
+        assert.equal(res.status, st.status, `${c.name} step ${i}: stderr=${res.stderr}\nstdout=${res.stdout}`);
+        for (const s of st.stdoutContains ?? []) assert.ok(res.stdout.includes(s), `${c.name} step ${i}: stdout missing ${s}\n${res.stdout}`);
+        for (const s of st.stdoutNotContains ?? []) assert.ok(!res.stdout.includes(s), `${c.name} step ${i}: stdout unexpected ${s}\n${res.stdout}`);
+        for (const s of st.stderrContains ?? []) assert.ok(res.stderr.includes(s), `${c.name} step ${i}: stderr missing ${s}\n${res.stderr}`);
+        if (st.fileAbsent) assert.equal(fs.existsSync(profFile), false, `${c.name} step ${i}: file must stay absent`);
+        if (st.savedRaw !== undefined) assert.equal(fs.readFileSync(profFile, 'utf8'), st.savedRaw, `${c.name} step ${i}: raw file changed`);
+        if (st.saved !== undefined) {
+          assert.deepEqual(JSON.parse(fs.readFileSync(profFile, 'utf8')), st.saved, `${c.name} step ${i}: saved JSON`);
+          process.env.MONO_MODEL_PROFILES_FILE = profFile;
+          const jsActive = activeProfile();
+          assert.equal(jsActive.name, st.saved.active, `${c.name} step ${i}: JS activeProfile name mismatch`);
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
