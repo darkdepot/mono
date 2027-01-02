@@ -1,0 +1,303 @@
+namespace mono_github
+
+// Strict GitHub JSON boundary decoders:
+// - req_*: field must exist, be non-null, and match type.
+// - opt_null_*: field may be absent or null; if present and non-null, must match type.
+// Any type mismatch or null/non-object element in an object list fails with ShipErr.
+
+pub fn expect_obj(val: std.json.Value, label: str) -> std.json.Value fails { ShipErr } {
+    if !val.is_object() { fail ship_fail("invalid GitHub response: expected object for $label") }
+    val.clone()
+}
+
+pub fn expect_list(val: std.json.Value, label: str) -> Vec<std.json.Value> fails { ShipErr } {
+    match val {
+        std.json.Value.List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => fail ship_fail("invalid GitHub response: expected array for $label"),
+    }
+}
+
+pub fn flatten_obj_pages(val: std.json.Value, label: str) -> Vec<std.json.Value> fails { ShipErr } {
+    let pages = expect_list(val, label)?
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..pages.len() {
+        match pages[i] {
+            std.json.Value.List { items } => {
+                for j in 0u64..items.len() {
+                    if !items[j].is_object() {
+                        fail ship_fail("invalid GitHub response: expected object element in $label")
+                    }
+                    out.push(items[j].clone())
+                }
+            },
+            _ => {
+                if !pages[i].is_object() {
+                    fail ship_fail("invalid GitHub response: expected object element in $label")
+                }
+                out.push(pages[i].clone())
+            },
+        }
+    }
+    out
+}
+
+pub fn req_str(obj: std.json.Value, key: str, label: str) -> str fails { ShipErr } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else {
+        fail ship_fail("invalid GitHub response: missing $label")
+    }
+    match v.as_str() {
+        .Some(s) => move s,
+        .None => fail ship_fail("invalid GitHub response: expected string for $label"),
+    }
+}
+
+pub fn opt_null_str(obj: std.json.Value, key: str, label: str) -> Option<str> fails { ShipErr } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return .None }
+    if v.is_null() { return .None }
+    match v.as_str() {
+        .Some(s) => .Some(move s),
+        .None => fail ship_fail("invalid GitHub response: expected string or null for $label"),
+    }
+}
+
+pub fn opt_null_bool(obj: std.json.Value, key: str, label: str) -> Option<bool> fails { ShipErr } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return .None }
+    if v.is_null() { return .None }
+    match v.as_bool() {
+        .Some(b) => .Some(b),
+        .None => fail ship_fail("invalid GitHub response: expected boolean or null for $label"),
+    }
+}
+
+pub fn opt_null_i64(obj: std.json.Value, key: str, label: str) -> Option<i64> fails { ShipErr } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return .None }
+    if v.is_null() { return .None }
+    match mono_settings.as_js_safe_int(v) {
+        .Some(n) => .Some(n),
+        .None => fail ship_fail("invalid GitHub response: expected integer or null for $label"),
+    }
+}
+
+pub fn opt_null_obj(obj: std.json.Value, key: str, label: str) -> Option<std.json.Value> fails { ShipErr } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return .None }
+    if v.is_null() { return .None }
+    if !v.is_object() { fail ship_fail("invalid GitHub response: expected object or null for $label") }
+    .Some(move v)
+}
+
+pub fn opt_null_list(obj: std.json.Value, key: str, label: str) -> Option<Vec<std.json.Value>> fails { ShipErr } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return .None }
+    if v.is_null() { return .None }
+    .Some(expect_list(v, label)?)
+}
+
+@derive(std.Eq, std.Show)
+pub struct GhUser {
+    pub login: Option<str> = .None,
+    pub user_type: Option<str> = .None,
+}
+
+pub struct RestPr {
+    pub state: Option<str> = .None,
+    pub draft: Option<bool> = .None,
+    pub head_sha: Option<str> = .None,
+    pub head_ref: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub body: str = "",
+    pub user_login: Option<str> = .None,
+}
+
+pub struct IssueComment {
+    pub id: Option<i64> = .None,
+    pub node_id: Option<str> = .None,
+    pub body: str = "",
+    pub user: Option<GhUser> = .None,
+    pub created_at: Option<str> = .None,
+    pub html_url: Option<str> = .None,
+}
+
+pub struct PrReview {
+    pub id: Option<i64> = .None,
+    pub node_id: Option<str> = .None,
+    pub state: Option<str> = .None,
+    pub body: str = "",
+    pub user: Option<GhUser> = .None,
+    pub commit_id: Option<str> = .None,
+    pub submitted_at: Option<str> = .None,
+}
+
+pub struct PrCheck {
+    pub typename: str = "CheckRun",
+    pub name: str = "",
+    pub status: Option<str> = .None,
+    pub conclusion: Option<str> = .None,
+    pub state: Option<str> = .None,
+    pub started_at: Option<str> = .None,
+    pub completed_at: Option<str> = .None,
+    pub created_at: Option<str> = .None,
+    pub database_id: Option<i64> = .None,
+    pub head: Option<str> = .None,
+    pub app_id: Option<i64> = .None,
+    pub app_slug: Option<str> = .None,
+    pub app_rest_id: Option<i64> = .None,
+    pub creator_type: Option<str> = .None,
+    pub creator_login: Option<str> = .None,
+}
+
+pub struct PrThreadComment {
+    pub id: Option<str> = .None,
+    pub body: str = "",
+    pub author: Option<GhUser> = .None,
+    pub review_state: Option<str> = .None,
+}
+
+pub struct PrThread {
+    pub id: str = "",
+    pub is_resolved: bool = false,
+    pub comments: Vec<PrThreadComment> = [],
+}
+
+pub struct BotComment {
+    pub id: Option<str> = .None,
+    pub body: str = "",
+    pub user: Option<GhUser> = .None,
+}
+
+pub fn decode_user(val: std.json.Value, label: str) -> GhUser fails { ShipErr } {
+    let o = expect_obj(val, label)?
+    GhUser {
+        login: opt_null_str(o, "login", "$label.login")?,
+        user_type: opt_null_str(o, "type", "$label.type")?,
+    }
+}
+
+pub fn decode_rest_pr(val: std.json.Value) -> RestPr fails { ShipErr } {
+    let o = expect_obj(val, "PR")?
+    let head_obj = opt_null_obj(o, "head", "PR.head")?
+    let user_obj = opt_null_obj(o, "user", "PR.user")?
+    RestPr {
+        state: opt_null_str(o, "state", "PR.state")?,
+        draft: opt_null_bool(o, "draft", "PR.draft")?,
+        head_sha: match head_obj { .Some(h) => opt_null_str(h, "sha", "PR.head.sha")?, .None => .None },
+        head_ref: match head_obj { .Some(h) => opt_null_str(h, "ref", "PR.head.ref")?, .None => .None },
+        title: opt_null_str(o, "title", "PR.title")?,
+        body: opt_null_str(o, "body", "PR.body")? ?? "",
+        user_login: match user_obj { .Some(u) => opt_null_str(u, "login", "PR.user.login")?, .None => .None },
+    }
+}
+
+pub fn decode_issue_comment(val: std.json.Value, label: str = "issue comment") -> IssueComment fails { ShipErr } {
+    let o = expect_obj(val, label)?
+    let user: Option<GhUser> = match opt_null_obj(o, "user", "$label.user")? {
+        .Some(u) => .Some(decode_user(u, "$label.user")?),
+        .None => .None,
+    }
+    IssueComment {
+        id: opt_null_i64(o, "id", "$label.id")?,
+        node_id: opt_null_str(o, "node_id", "$label.node_id")?,
+        body: opt_null_str(o, "body", "$label.body")? ?? "",
+        user,
+        created_at: opt_null_str(o, "created_at", "$label.created_at")?,
+        html_url: opt_null_str(o, "html_url", "$label.html_url")?,
+    }
+}
+
+pub fn decode_issue_comments(raw: std.json.Value, label: str = "issue comments") -> Vec<IssueComment> fails { ShipErr } {
+    let items = flatten_obj_pages(raw, label)?
+    let out: Vec<IssueComment> = []
+    for i in 0u64..items.len() { out.push(decode_issue_comment(items[i], label)?) }
+    out
+}
+
+pub fn decode_reviews(raw: std.json.Value) -> Vec<PrReview> fails { ShipErr } {
+    let items = flatten_obj_pages(raw, "PR reviews")?
+    let out: Vec<PrReview> = []
+    for i in 0u64..items.len() {
+        let o = items[i]
+        let user: Option<GhUser> = match opt_null_obj(o, "user", "PR review.user")? {
+            .Some(u) => .Some(decode_user(u, "PR review.user")?),
+            .None => .None,
+        }
+        out.push(PrReview {
+            id: opt_null_i64(o, "id", "PR review.id")?,
+            node_id: opt_null_str(o, "node_id", "PR review.node_id")?,
+            state: opt_null_str(o, "state", "PR review.state")?,
+            body: opt_null_str(o, "body", "PR review.body")? ?? "",
+            user,
+            commit_id: opt_null_str(o, "commit_id", "PR review.commit_id")?,
+            submitted_at: opt_null_str(o, "submitted_at", "PR review.submitted_at")?,
+        })
+    }
+    out
+}
+
+pub fn decode_check(val: std.json.Value, commit_head: str) -> PrCheck fails { ShipErr } {
+    let o = expect_obj(val, "check")?
+    let typename = req_str(o, "__typename", "check.__typename")?
+    if typename == "CheckRun" {
+        let name = req_str(o, "name", "CheckRun.name")?
+        let cs = opt_null_obj(o, "checkSuite", "CheckRun.checkSuite")?
+        let cs_commit: Option<std.json.Value> = match cs { .Some(c) => opt_null_obj(c, "commit", "CheckRun.checkSuite.commit")?, .None => .None }
+        let head: Option<str> = match cs_commit { .Some(cm) => opt_null_str(cm, "oid", "CheckRun.checkSuite.commit.oid")?, .None => .None }
+        let cs_app: Option<std.json.Value> = match cs { .Some(c) => opt_null_obj(c, "app", "CheckRun.checkSuite.app")?, .None => .None }
+        let top_app = opt_null_obj(o, "app", "CheckRun.app")?
+        let app = opt_or(cs_app, top_app)
+        let db_id: Option<i64> = match app { .Some(a) => opt_null_i64(a, "databaseId", "CheckRun.app.databaseId")?, .None => .None }
+        let raw_id: Option<i64> = match app { .Some(a) => opt_null_i64(a, "id", "CheckRun.app.id")?, .None => .None }
+        let slug_raw: Option<str> = match app { .Some(a) => opt_null_str(a, "slug", "CheckRun.app.slug")?, .None => .None }
+        let app_slug: Option<str> = match slug_raw {
+            .Some(s) => { let t = s.trim(); if t.is_empty() { .None } else { .Some(move t) } },
+            .None => .None,
+        }
+        return PrCheck {
+            typename,
+            name,
+            status: opt_null_str(o, "status", "CheckRun.status")?,
+            conclusion: opt_null_str(o, "conclusion", "CheckRun.conclusion")?,
+            started_at: opt_null_str(o, "startedAt", "CheckRun.startedAt")?,
+            completed_at: opt_null_str(o, "completedAt", "CheckRun.completedAt")?,
+            database_id: opt_null_i64(o, "databaseId", "CheckRun.databaseId")?,
+            head,
+            app_id: opt_or(db_id, raw_id),
+            app_slug,
+            app_rest_id: raw_id,
+        }
+    }
+    if typename == "StatusContext" {
+        let name = req_str(o, "context", "StatusContext.context")?
+        let creator = opt_null_obj(o, "creator", "StatusContext.creator")?
+        return PrCheck {
+            typename,
+            name,
+            state: opt_null_str(o, "state", "StatusContext.state")?,
+            created_at: opt_null_str(o, "createdAt", "StatusContext.createdAt")?,
+            head: .Some(commit_head.clone()),
+            creator_type: match creator { .Some(cr) => opt_null_str(cr, "__typename", "StatusContext.creator.__typename")?, .None => .None },
+            creator_login: match creator { .Some(cr) => opt_null_str(cr, "login", "StatusContext.creator.login")?, .None => .None },
+        }
+    }
+    fail ship_fail("invalid GitHub response: unexpected check __typename $typename")
+}
+
+pub fn decode_thread_comment(val: std.json.Value) -> PrThreadComment fails { ShipErr } {
+    let o = expect_obj(val, "review thread comment")?
+    let author_raw = opt_or(
+        opt_null_obj(o, "author", "review thread comment.author")?,
+        opt_null_obj(o, "user", "review thread comment.user")?,
+    )
+    let author: Option<GhUser> = match author_raw {
+        .Some(u) => .Some(decode_user(u, "review thread comment.author")?),
+        .None => .None,
+    }
+    let pr_rev = opt_null_obj(o, "pullRequestReview", "review thread comment.pullRequestReview")?
+    PrThreadComment {
+        id: opt_null_str(o, "id", "review thread comment.id")?,
+        body: opt_null_str(o, "body", "review thread comment.body")? ?? "",
+        author,
+        review_state: match pr_rev { .Some(rv) => opt_null_str(rv, "state", "review thread comment.pullRequestReview.state")?, .None => .None },
+    }
+}
