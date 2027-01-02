@@ -4,7 +4,6 @@ pub const RULES_UNAVAILABLE_NO_CHECKS_REASON: str = "branch rules unavailable an
 
 priv const PR_GQL: str = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){headRefOid headRefName title createdAt updatedAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts requiredStatusChecks{context app{slug databaseId}}}}}}}"
 priv const CHECKS_GQL: str = "query($$owner:String!,$$name:String!,$$head:GitObjectID!,$$after:String){repository(owner:$$owner,name:$$name){object(oid:$$head){... on Commit{committedDate statusCheckRollup{contexts(first:100,after:$$after){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt databaseId checkSuite{commit{oid} app{slug databaseId}}} ... on StatusContext{context state createdAt targetUrl creator{__typename login}}} pageInfo{hasNextPage endCursor}}}}}}}"
-priv const FORCE_PUSH_GQL: str = "query($$owner:String!,$$name:String!,$$number:Int!,$$after:String){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){timelineItems(first:100,after:$$after,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){nodes{... on HeadRefForcePushedEvent{createdAt beforeCommit{oid} afterCommit{oid}}} pageInfo{hasNextPage endCursor}}}}}"
 priv const THREADS_GQL: str = "query($$owner:String!,$$name:String!,$$number:Int!,$$after:String){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){reviewThreads(first:100,after:$$after){nodes{id isResolved isOutdated comments(first:100){nodes{id body publishedAt lastEditedAt author{login} pullRequestReview{state}} pageInfo{hasNextPage endCursor}}} pageInfo{hasNextPage endCursor}}}}}"
 priv const THREAD_COMMENTS_GQL: str = "query($$id:ID!,$$after:String){node(id:$$id){... on PullRequestReviewThread{comments(first:100,after:$$after){nodes{id body publishedAt lastEditedAt author{login} pullRequestReview{state}} pageInfo{hasNextPage endCursor}}}}}"
 
@@ -15,44 +14,37 @@ pub struct RequiredSpec {
     pub app_slug: Option<str>,
 }
 
-pub fn required_spec_to_json(spec: RequiredSpec) -> std.json.Value {
-    let b = std.json.object()
-    b.push("context", mono_settings.jstr(spec.context))
-    b.push("appId", match spec.app_id { .Some(id) => std.json.Value.from_i64(id), .None => std.json.Value.Null })
-    b.push("appSlug", mono_settings.jopt_str(spec.app_slug))
-    b.finish()
-}
-
 pub fn required_spec_key(spec: RequiredSpec) -> str {
     let id_s = match spec.app_id { .Some(n) => "$n", .None => "" }
     let slug_s = spec.app_slug ?? ""
     "${spec.context}\0$id_s\0$slug_s"
 }
 
-pub fn normalize_required_spec(val: std.json.Value) -> Option<RequiredSpec> {
-    if val.as_str() is .Some(s) {
-        return .Some(RequiredSpec { context: s, app_id: .None, app_slug: .None })
-    }
-    let .Some(ctx) = mono_kit.json_str(val, "context") else { return .None }
-    let app_id: Option<i64> = match mono_settings.obj_get(val, "appId") {
-        .Some(v) => mono_settings.as_js_safe_int(v),
-        .None => match mono_settings.obj_get(val, "integration_id") {
-            .Some(v) => mono_settings.as_js_safe_int(v),
-            .None => Option.None,
-        },
-    }
-    let app_slug: Option<str> = match mono_kit.json_str(val, "appSlug") {
-        .Some(s) => { let t = s.trim(); if t.is_empty() { Option.None } else { Option.Some(move t) } },
-        .None => Option.None,
-    }
-    .Some(RequiredSpec { context: ctx, app_id, app_slug })
+pub struct ShipSnapshot {
+    pub head: str,
+    pub head_ref_name: str,
+    pub title: str,
+    pub state: str,
+    pub is_draft: bool,
+    pub merge_state_status: str,
+    pub mergeable: str,
+    pub base_ref_name: str,
+    pub base_ref_oid: str,
+    pub viewer: str,
+    pub rules_available: bool,
+    pub rules_reason: Option<str>,
+    pub required_checks: Vec<str>,
+    pub required_check_specs: Vec<RequiredSpec>,
+    pub checks: Vec<std.json.Value>,
+    pub threads: Vec<std.json.Value>,
+    pub reviews: Vec<std.json.Value>,
+    pub bot_comments: Vec<std.json.Value>,
+    pub greptile: GreptilePubs,
 }
 
 pub fn check_terminal(check: std.json.Value) -> bool {
     let tn = mono_kit.json_str(check, "__typename") ?? ""
-    if tn == "CheckRun" {
-        return mono_kit.json_str(check, "status") == .Some("COMPLETED")
-    }
+    if tn == "CheckRun" { return mono_kit.json_str(check, "status") == .Some("COMPLETED") }
     if tn == "StatusContext" {
         let st = mono_kit.json_str(check, "state") ?? ""
         return st == "SUCCESS" || st == "FAILURE" || st == "ERROR"
@@ -61,24 +53,17 @@ pub fn check_terminal(check: std.json.Value) -> bool {
 }
 
 pub fn check_app_id(check: std.json.Value) -> Option<i64> {
-    if mono_settings.get_path(check, "checkSuite.app.databaseId") is .Some(v) {
-        if mono_settings.as_js_safe_int(v) is .Some(id) { return .Some(id) }
-    }
-    if mono_settings.get_path(check, "app.databaseId") is .Some(v) {
-        if mono_settings.as_js_safe_int(v) is .Some(id) { return .Some(id) }
-    }
-    if mono_settings.get_path(check, "app.id") is .Some(v) {
-        if mono_settings.as_js_safe_int(v) is .Some(id) { return .Some(id) }
+    for p in ["checkSuite.app.databaseId", "app.databaseId", "app.id"] {
+        if mono_settings.get_path(check, p) is .Some(v) {
+            if mono_settings.as_js_safe_int(v) is .Some(id) { return .Some(id) }
+        }
     }
     .None
 }
 
 pub fn check_app_slug(check: std.json.Value) -> Option<str> {
     let raw = opt_or(mono_settings.path_str(check, "checkSuite.app.slug"), mono_settings.path_str(check, "app.slug"))
-    match raw {
-        .Some(s) => { let t = s.trim(); if t.is_empty() { .None } else { .Some(move t) } },
-        .None => .None,
-    }
+    match raw { .Some(s) => { let t = s.trim(); if t.is_empty() { .None } else { .Some(move t) } }, .None => .None }
 }
 
 priv fn check_app_key(check: std.json.Value) -> str {
@@ -92,22 +77,15 @@ priv fn check_start_time(check: std.json.Value) -> Option<i64> {
         opt_or(mono_kit.json_str(check, "startedAt"), mono_kit.json_str(check, "createdAt")),
         mono_kit.json_str(check, "completedAt"),
     )
-    match raw {
-        .Some(s) => parse_iso_ms(s),
-        .None => .None,
-    }
+    match raw { .Some(s) => parse_iso_ms(s), .None => .None }
 }
 
 priv fn check_run_number(check: std.json.Value) -> Option<i64> {
-    match mono_settings.obj_get(check, "databaseId") {
-        .Some(v) => mono_settings.as_js_safe_int(v),
-        .None => .None,
-    }
+    match mono_settings.obj_get(check, "databaseId") { .Some(v) => mono_settings.as_js_safe_int(v), .None => .None }
 }
 
 // Keep the effective check event per (check name, app) for `head`:
-// - If ANY run for that (name, app) on `head` is still unfinished, wait on it.
-// - Among completed runs, pick the latest by start time, breaking ties by run number (databaseId).
+// unfinished run wins; among completed runs pick latest start time, then higher databaseId.
 pub fn latest_checks_for_head(checks: Vec<std.json.Value>, head: str) -> Vec<std.json.Value> {
     let group_idx = Map.new<str, u64>()
     let groups: Vec<Vec<std.json.Value>> = []
@@ -117,10 +95,7 @@ pub fn latest_checks_for_head(checks: Vec<std.json.Value>, head: str) -> Vec<std
         let key = "${check_name(check)}\0${check_app_key(check)}"
         match group_idx.lookup(key) {
             .Some(pos) => groups[pos].push(check.clone()),
-            .None => {
-                group_idx.insert(move key, groups.len())
-                groups.push([check.clone()])
-            },
+            .None => { group_idx.insert(move key, groups.len()); groups.push([check.clone()]) },
         }
     }
     let latest: Vec<std.json.Value> = []
@@ -128,14 +103,9 @@ pub fn latest_checks_for_head(checks: Vec<std.json.Value>, head: str) -> Vec<std
         let list = groups[g]
         let last_unfinished: Option<std.json.Value> = .None
         for i in 0u64..list.len() {
-            if !check_terminal(list[i]) {
-                last_unfinished = .Some(list[i].clone())
-            }
+            if !check_terminal(list[i]) { last_unfinished = .Some(list[i].clone()) }
         }
-        if last_unfinished is .Some(u) {
-            latest.push(move u)
-            continue
-        }
+        if last_unfinished is .Some(u) { latest.push(move u); continue }
         let best = list[0u64].clone()
         let best_at = check_start_time(best)
         let best_id = check_run_number(best)
@@ -147,23 +117,15 @@ pub fn latest_checks_for_head(checks: Vec<std.json.Value>, head: str) -> Vec<std
                 (.Some(a), .Some(b)) => if a > b { true } else if a == b {
                     match (id, best_id) {
                         (.Some(ia), .Some(ib)) => ia > ib,
-                        (.Some(_), .None) => true,
-                        (.None, .None) => true,
                         (.None, .Some(_)) => false,
+                        _ => true,
                     }
                 } else { false },
                 (.Some(_), .None) => true,
                 (.None, .Some(_)) => false,
-                (.None, .None) => match (id, best_id) {
-                    (.Some(ia), .Some(ib)) => ia > ib,
-                    _ => true,
-                },
+                (.None, .None) => match (id, best_id) { (.Some(ia), .Some(ib)) => ia > ib, _ => true },
             }
-            if wins {
-                best = cand.clone()
-                best_at = at
-                best_id = id
-            }
+            if wins { best = cand.clone(); best_at = at; best_id = id }
         }
         latest.push(move best)
     }
@@ -203,10 +165,7 @@ pub fn filter_enforced_ruleset_checks(
             if ctx.trim().is_empty() { fail ship_fail("invalid required checks") }
             let app_id: Option<i64> = match mono_settings.get_path(item, "app.databaseId") {
                 .Some(v) => mono_settings.as_js_safe_int(v),
-                .None => match mono_settings.obj_get(item, "appId") {
-                    .Some(v) => mono_settings.as_js_safe_int(v),
-                    .None => Option.None,
-                },
+                .None => match mono_settings.obj_get(item, "appId") { .Some(v) => mono_settings.as_js_safe_int(v), .None => Option.None },
             }
             let app_slug_raw = opt_or(mono_settings.path_str(item, "app.slug"), mono_kit.json_str(item, "appSlug"))
             let app_slug: Option<str> = match app_slug_raw {
@@ -216,9 +175,7 @@ pub fn filter_enforced_ruleset_checks(
             bp_specs.push(RequiredSpec { context: ctx, app_id, app_slug })
         }
     } else {
-        for i in 0u64..bp_names.len() {
-            bp_specs.push(RequiredSpec { context: bp_names[i].clone(), app_id: .None, app_slug: .None })
-        }
+        for i in 0u64..bp_names.len() { bp_specs.push(RequiredSpec { context: bp_names[i].clone(), app_id: .None, app_slug: .None }) }
     }
     let active_specs: Vec<RequiredSpec> = []
     let inactive_ignored: Vec<(str, std.json.Value)> = []
@@ -232,16 +189,10 @@ pub fn filter_enforced_ruleset_checks(
             let .Some(ctx) = mono_kit.json_str(entries[j], "context") else { fail ship_fail("invalid required checks") }
             if ctx.trim().is_empty() { fail ship_fail("invalid required checks") }
         }
-        let ruleset_id_opt: Option<i64> = match mono_settings.obj_get(rule, "ruleset_id") {
-            .Some(v) => mono_settings.as_js_safe_int(v),
-            .None => Option.None,
-        }
+        let rid_opt: Option<i64> = match mono_settings.obj_get(rule, "ruleset_id") { .Some(v) => mono_settings.as_js_safe_int(v), .None => Option.None }
         let enforcement: Option<str> = match mono_kit.json_str(rule, "enforcement") {
             .Some(e) => Option.Some(move e),
-            .None => match ruleset_id_opt {
-                .Some(rid) => if rid > 0i64 { ruleset_enforcement(rid) } else { Option.None },
-                .None => Option.None,
-            },
+            .None => match rid_opt { .Some(rid) => if rid > 0i64 { ruleset_enforcement(rid) } else { Option.None }, .None => Option.None },
         }
         if enforcement == .Some("evaluate") || enforcement == .Some("disabled") {
             let enf_str = enforcement ?? ""
@@ -251,7 +202,7 @@ pub fn filter_enforced_ruleset_checks(
                 ib.push("name", mono_settings.jstr(ctx))
                 ib.push("kind", mono_settings.jstr("inactive-ruleset"))
                 ib.push("reason", mono_settings.jstr("ruleset enforcement is $enf_str"))
-                if ruleset_id_opt is .Some(rid) { ib.push("rulesetId", std.json.Value.from_i64(rid)) }
+                if rid_opt is .Some(rid) { ib.push("rulesetId", std.json.Value.from_i64(rid)) }
                 inactive_ignored.push((ctx, ib.finish()))
             }
             continue
@@ -259,22 +210,17 @@ pub fn filter_enforced_ruleset_checks(
         for j in 0u64..entries.len() {
             let entry = entries[j]
             let ctx = mono_kit.json_str(entry, "context") ?? ""
-            let app_id: Option<i64> = match mono_settings.obj_get(entry, "integration_id") {
-                .Some(v) => mono_settings.as_js_safe_int(v),
-                .None => Option.None,
-            }
+            let app_id: Option<i64> = match mono_settings.obj_get(entry, "integration_id") { .Some(v) => mono_settings.as_js_safe_int(v), .None => Option.None }
             active_specs.push(RequiredSpec { context: ctx, app_id, app_slug: .None })
         }
     }
     let seen_specs = Set.new<str>()
     let required_check_specs: Vec<RequiredSpec> = []
     for i in 0u64..bp_specs.len() {
-        let key = required_spec_key(bp_specs[i])
-        if seen_specs.insert(move key) { required_check_specs.push(bp_specs[i].clone()) }
+        if seen_specs.insert(required_spec_key(bp_specs[i])) { required_check_specs.push(bp_specs[i].clone()) }
     }
     for i in 0u64..active_specs.len() {
-        let key = required_spec_key(active_specs[i])
-        if seen_specs.insert(move key) { required_check_specs.push(active_specs[i].clone()) }
+        if seen_specs.insert(required_spec_key(active_specs[i])) { required_check_specs.push(active_specs[i].clone()) }
     }
     let required_set = Set.new<str>()
     let required_checks: Vec<str> = []
@@ -292,28 +238,10 @@ pub fn filter_enforced_ruleset_checks(
     FilteredRulesetChecks { required_checks, required_check_specs, ignored: effective_ignored }
 }
 
-pub struct SnapshotOptions {
-    pub greptile_calls: bool = false,
-    pub managed: bool = false,
-    pub accepted: Vec<GreptileCallRecord> = [],
-    pub bot_checks: Vec<str> = [],
-}
-
-priv fn gql_call(
-    query: str,
-    vars_str: Vec<(str, str)>,
-    vars_int: Vec<(str, i64)>,
-    deadline_ns: Option<u64>,
-) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
+priv fn gql_call(query: str, vars_str: Vec<(str, str)>, vars_int: Vec<(str, i64)>, deadline_ns: Option<u64>) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
     let args: Vec<str> = ["api", "graphql", "-f", "query=$query"]
-    for i in 0u64..vars_str.len() {
-        args.push("-f")
-        args.push("${vars_str[i].0}=${vars_str[i].1}")
-    }
-    for i in 0u64..vars_int.len() {
-        args.push("-F")
-        args.push("${vars_int[i].0}=${vars_int[i].1}")
-    }
+    for i in 0u64..vars_str.len() { args.push("-f"); args.push("${vars_str[i].0}=${vars_str[i].1}") }
+    for i in 0u64..vars_int.len() { args.push("-F"); args.push("${vars_int[i].0}=${vars_int[i].1}") }
     let data = run_gh_snapshot(args, deadline_ns)?
     if mono_settings.obj_get(data, "errors") is .Some(errs) {
         if !errs.is_null() { fail ship_pending("GitHub GraphQL response incomplete") }
@@ -326,115 +254,64 @@ priv fn gql_pages(
     vars_str: Vec<(str, str)>,
     vars_int: Vec<(str, i64)>,
     deadline_ns: Option<u64>,
-    select: (std.json.Value) -> std.json.Value,
-) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
+    start_after: Option<str>,
+    select: (std.json.Value) -> std.json.Value fails E,
+) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr, E } {
     let nodes: Vec<std.json.Value> = []
-    let after: Option<str> = .None
+    let after = start_after.clone()
     loop {
         let cur_vars = vars_str.clone()
         if after is .Some(c) { cur_vars.push(("after", c.clone())) }
-        let d = gql_call(query, cur_vars, vars_int, deadline_ns)?
-        let conn = select(d)
+        let conn = select(gql_call(query, cur_vars, vars_int, deadline_ns)?)?
         let .Some(items) = json_list_opt(mono_settings.obj_get(conn, "nodes")) else { fail ship_fail("incomplete GitHub pagination") }
         let .Some(has_next) = mono_settings.path_bool(conn, "pageInfo.hasNextPage") else { fail ship_fail("incomplete GitHub pagination") }
         for i in 0u64..items.len() { nodes.push(items[i].clone()) }
         if !has_next { break }
-        let end_cursor = mono_settings.path_str(conn, "pageInfo.endCursor")
-        let .Some(next) = end_cursor else { fail ship_fail("invalid GitHub pagination cursor") }
+        let .Some(next) = mono_settings.path_str(conn, "pageInfo.endCursor") else { fail ship_fail("invalid GitHub pagination cursor") }
         if next.is_empty() || after == .Some(next.clone()) { fail ship_fail("invalid GitHub pagination cursor") }
         after = .Some(move next)
     }
     nodes
 }
 
-priv fn checks_for_commit(
-    owner: str,
-    name: str,
-    commit_head: str,
-    deadline_ns: Option<u64>,
-) -> (Option<str>, Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
-    let head_started_at: Option<str> = .None
-    let raw_nodes: Vec<std.json.Value> = []
-    let after: Option<str> = .None
-    loop {
-        let vars: Vec<(str, str)> = [("owner", owner.clone()), ("name", name.clone()), ("head", commit_head.clone())]
-        if after is .Some(c) { vars.push(("after", c.clone())) }
-        let d = gql_call(CHECKS_GQL, vars, [], deadline_ns)?
-        let obj = mono_settings.get_path(d, "repository.object") ?? std.json.Value.Null
-        if !obj.is_object() {
-            fail ship_pending("GitHub check response incomplete: commit object $commit_head unavailable")
-        }
-        head_started_at = mono_kit.json_str(obj, "committedDate")
-        let rollup_opt = mono_settings.obj_get(obj, "statusCheckRollup")
-        let conn = match rollup_opt {
-            .Some(std.json.Value.Null) => {
-                let empty_pi = std.json.object()
-                empty_pi.push("hasNextPage", mono_settings.jbool(false))
-                empty_pi.push("endCursor", std.json.Value.Null)
-                let ec = std.json.object()
-                ec.push("nodes", mono_settings.empty_list())
-                ec.push("pageInfo", empty_pi.finish())
-                ec.finish()
-            },
-            .Some(rollup) => {
-                if !rollup.is_object() {
-                    fail ship_pending("GitHub check response incomplete: statusCheckRollup.contexts missing for $commit_head")
-                }
-                let .Some(ctx) = mono_settings.obj_get(rollup, "contexts") else {
-                    fail ship_pending("GitHub check response incomplete: statusCheckRollup.contexts missing for $commit_head")
-                }
-                if ctx.is_null() {
-                    fail ship_pending("GitHub check response incomplete: statusCheckRollup.contexts missing for $commit_head")
-                }
-                ctx
-            },
-            .None => fail ship_pending("GitHub check response incomplete: statusCheckRollup.contexts missing for $commit_head"),
-        }
-        let .Some(items) = json_list_opt(mono_settings.obj_get(conn, "nodes")) else { fail ship_fail("incomplete GitHub pagination") }
-        let .Some(has_next) = mono_settings.path_bool(conn, "pageInfo.hasNextPage") else { fail ship_fail("incomplete GitHub pagination") }
-        for i in 0u64..items.len() { raw_nodes.push(items[i].clone()) }
-        if !has_next { break }
-        let .Some(next) = mono_settings.path_str(conn, "pageInfo.endCursor") else { fail ship_fail("invalid GitHub pagination cursor") }
-        if next.is_empty() || after == .Some(next.clone()) { fail ship_fail("invalid GitHub pagination cursor") }
-        after = .Some(move next)
+priv fn select_commit_contexts(d: std.json.Value, commit_head: str) -> std.json.Value fails { ShipErr } {
+    let obj = mono_settings.get_path(d, "repository.object") ?? std.json.Value.Null
+    if !obj.is_object() { fail ship_pending("GitHub check response incomplete: commit object $commit_head unavailable") }
+    match mono_settings.obj_get(obj, "statusCheckRollup") {
+        .Some(std.json.Value.Null) => {
+            let pi = std.json.object()
+            pi.push("hasNextPage", mono_settings.jbool(false))
+            pi.push("endCursor", std.json.Value.Null)
+            let ec = std.json.object()
+            ec.push("nodes", mono_settings.empty_list())
+            ec.push("pageInfo", pi.finish())
+            ec.finish()
+        },
+        .Some(rollup) => {
+            if !rollup.is_object() { fail ship_pending("GitHub check response incomplete: statusCheckRollup.contexts missing for $commit_head") }
+            let .Some(ctx) = mono_settings.obj_get(rollup, "contexts") else {
+                fail ship_pending("GitHub check response incomplete: statusCheckRollup.contexts missing for $commit_head")
+            }
+            if ctx.is_null() { fail ship_pending("GitHub check response incomplete: statusCheckRollup.contexts missing for $commit_head") }
+            ctx
+        },
+        .None => fail ship_pending("GitHub check response incomplete: statusCheckRollup.contexts missing for $commit_head"),
     }
-    let checks: Vec<std.json.Value> = []
-    for i in 0u64..raw_nodes.len() {
-        let item = raw_nodes[i].clone()
-        let tn = mono_kit.json_str(item, "__typename") ?? ""
-        let ch_head: std.json.Value = if tn == "CheckRun" {
-            mono_settings.jopt_str(mono_settings.path_str(item, "checkSuite.commit.oid"))
-        } else {
-            mono_settings.jstr(commit_head)
-        }
-        let with_head = mono_kit.json_set_field(move item, "head", move ch_head) catch { e => fail ship_from_cmd(e) }
-        checks.push(move with_head)
-    }
-    (head_started_at, checks)
 }
 
 pub fn read_ship_snapshot(
     repo: str,
     number: u64,
+    recognized_bots: Vec<str>,
     deadline_ns: Option<u64> = .None,
-    bot_since_in: Option<i64> = .None,
-    opts: SnapshotOptions = SnapshotOptions {},
-) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
+) -> ShipSnapshot needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
     if number == 0u64 { fail ship_fail("repo and PR required") }
     let (owner, name) = split_repo(repo)?
     let base_vars: Vec<(str, str)> = [("owner", owner.clone()), ("name", name.clone())]
     let num_vars: Vec<(str, i64)> = [("number", number.to_i64())]
-    let pr_data = gql_call(PR_GQL, base_vars, num_vars, deadline_ns)?
-    let pr = mono_settings.get_path(pr_data, "repository.pullRequest") ?? std.json.Value.Null
+    let pr = mono_settings.get_path(gql_call(PR_GQL, base_vars, num_vars, deadline_ns)?, "repository.pullRequest") ?? std.json.Value.Null
     let .Some(head) = mono_kit.json_str(pr, "headRefOid") else { fail ship_fail("PR not found") }
     if head.is_empty() { fail ship_fail("PR not found") }
-    let bot_since: Option<i64> = match bot_since_in {
-        .Some(0i64) => match mono_kit.json_str(pr, "createdAt") {
-            .Some(ts) => opt_or(parse_iso_ms(ts), Option.Some(0i64)),
-            .None => Option.Some(0i64),
-        },
-        _ => bot_since_in,
-    }
     let .Some(base_ref_name) = mono_kit.json_str(pr, "baseRefName") else { fail ship_fail("PR base branch unavailable") }
     if base_ref_name.is_empty() { fail ship_fail("PR base branch unavailable") }
 
@@ -454,9 +331,7 @@ pub fn read_ship_snapshot(
                 let code = err.http_status ?? 0u16
                 rules_available = false
                 rules_reason = .Some("rules unavailable on this plan/visibility (HTTP $code)")
-            } else {
-                fail err
-            }
+            } else { fail err }
         },
     }
 
@@ -478,10 +353,7 @@ pub fn read_ship_snapshot(
             if ctx.trim().is_empty() { fail ship_fail("invalid required checks") }
         }
         let has_enf = mono_kit.json_str(rule, "enforcement").is_some()
-        let rid_opt: Option<i64> = match mono_settings.obj_get(rule, "ruleset_id") {
-            .Some(v) => mono_settings.as_js_safe_int(v),
-            .None => Option.None,
-        }
+        let rid_opt: Option<i64> = match mono_settings.obj_get(rule, "ruleset_id") { .Some(v) => mono_settings.as_js_safe_int(v), .None => Option.None }
         if !has_enf && rid_opt is .Some(rid) {
             if rid > 0i64 && !ruleset_enforcement_map.contains(rid) {
                 let enf: Option<str> = .None
@@ -490,66 +362,28 @@ pub fn read_ship_snapshot(
                         if !rs.is_object() { fail ship_pending("ruleset response incomplete") }
                         enf = mono_kit.json_str(rs, "enforcement")
                     },
-                    .Err(err) => {
-                        if err.http_status != .Some(403u16) && err.http_status != .Some(404u16) {
-                            fail err
-                        }
-                    },
+                    .Err(err) => { if err.http_status != .Some(403u16) && err.http_status != .Some(404u16) { fail err } },
                 }
                 ruleset_enforcement_map.insert(rid, move enf)
             }
         }
     }
 
-    let (head_started_at, checks) = checks_for_commit(owner, name, head, deadline_ns)?
-    let user_obj = run_gh_snapshot(["api", "user"], deadline_ns)?
-    let viewer = mono_kit.json_str(user_obj, "login")
+    let raw_checks = gql_pages(CHECKS_GQL, [("owner", owner.clone()), ("name", name.clone()), ("head", head.clone())], [], deadline_ns, .None, |d| select_commit_contexts(d, head)?)?
+    let checks: Vec<std.json.Value> = []
+    for i in 0u64..raw_checks.len() {
+        let item = raw_checks[i].clone()
+        let ch_head: std.json.Value = if mono_kit.json_str(item, "__typename") == .Some("CheckRun") {
+            mono_settings.jopt_str(mono_settings.path_str(item, "checkSuite.commit.oid"))
+        } else { mono_settings.jstr(head) }
+        checks.push(mono_kit.json_set_field(move item, "head", move ch_head) catch { e => fail ship_from_cmd(e) })
+    }
+
+    let viewer = mono_kit.json_str(run_gh_snapshot(["api", "user"], deadline_ns)?, "login") ?? ""
     let comments = read_pr_issue_comments_snap(repo, number, deadline_ns)?
-    let pr_author = mono_settings.path_str(pr, "author.login")
-    let greptile = greptile_publications(comments, viewer, pr_author, opts.managed, opts.accepted)
+    let greptile = greptile_publications(comments, if viewer.is_empty() { .None } else { .Some(viewer.clone()) }, mono_settings.path_str(pr, "author.login"))
 
-    let history_heads_set = Set.new<str>()
-    let history_heads: Vec<str> = []
-    if bot_since is .Some(since_ms) {
-        let commits_val = run_gh_snapshot(["api", "--paginate", "--slurp", "repos/$repo/pulls/$number/commits"], deadline_ns)?
-        let commits = flatten_one(commits_val)
-        for i in 0u64..commits.len() {
-            if mono_kit.json_str(commits[i], "sha") is .Some(sha) {
-                if sha != head && history_heads_set.insert(sha.clone()) { history_heads.push(move sha) }
-            }
-        }
-        let rewrites = gql_pages(FORCE_PUSH_GQL, base_vars, num_vars, deadline_ns, |d| {
-            mono_settings.get_path(d, "repository.pullRequest.timelineItems") ?? std.json.Value.Null
-        })?
-        for i in 0u64..rewrites.len() {
-            let ev = rewrites[i]
-            let ev_at: Option<i64> = match mono_kit.json_str(ev, "createdAt") { .Some(ts) => parse_iso_ms(ts), .None => Option.None }
-            if ev_at is .Some(ms) { if ms < since_ms { continue } }
-            for field in ["beforeCommit", "afterCommit"] {
-                let oid = mono_settings.path_str(ev, "$field.oid") ?? ""
-                if !is_sha40(oid) { fail ship_fail("missing PR head in force push history") }
-                if oid != head && history_heads_set.insert(oid.clone()) { history_heads.push(move oid) }
-            }
-        }
-    }
-    if opts.greptile_calls {
-        for i in 0u64..greptile.calls.len() {
-            let ch = greptile.calls[i].head.clone()
-            if ch != head && history_heads_set.insert(ch.clone()) { history_heads.push(move ch) }
-        }
-    }
-    let ci_history: Vec<std.json.Value> = []
-    for i in 0u64..history_heads.len() {
-        let hh = history_heads[i]
-        let (hsa, hchecks) = checks_for_commit(owner, name, hh, deadline_ns)?
-        let hb = std.json.object()
-        hb.push("head", mono_settings.jstr(hh))
-        hb.push("headStartedAt", mono_settings.jopt_str(hsa))
-        hb.push("checks", mono_settings.json_list(move hchecks))
-        ci_history.push(hb.finish())
-    }
-
-    let raw_threads = gql_pages(THREADS_GQL, base_vars, num_vars, deadline_ns, |d| {
+    let raw_threads = gql_pages(THREADS_GQL, base_vars, num_vars, deadline_ns, .None, |d| {
         mono_settings.get_path(d, "repository.pullRequest.reviewThreads") ?? std.json.Value.Null
     })?
     let threads: Vec<std.json.Value> = []
@@ -563,38 +397,19 @@ pub fn read_ship_snapshot(
             inodes.clone()
         } else {
             let existing = match inline_nodes_opt { .Some(v) => v.clone(), .None => [] }
-            let cursor_opt: Option<str> = if has_next_opt == .Some(true) { mono_settings.path_str(inline_val, "pageInfo.endCursor") } else { Option.None }
-            if cursor_opt is .Some(first_cursor) && !first_cursor.is_empty() {
-                let after: Option<str> = .Some(first_cursor.clone())
-                while after is .Some(cur) {
-                    let cur_s = cur.clone()
-                    let d = gql_call(THREAD_COMMENTS_GQL, [("id", tid.clone()), ("after", cur_s.clone())], [], deadline_ns)?
-                    let conn = mono_settings.get_path(d, "node.comments") ?? std.json.Value.Null
-                    let .Some(items) = json_list_opt(mono_settings.obj_get(conn, "nodes")) else { fail ship_fail("incomplete GitHub pagination") }
-                    let .Some(hn) = mono_settings.path_bool(conn, "pageInfo.hasNextPage") else { fail ship_fail("incomplete GitHub pagination") }
-                    for j in 0u64..items.len() { existing.push(items[j].clone()) }
-                    if !hn { after = .None } else {
-                        let .Some(nc) = mono_settings.path_str(conn, "pageInfo.endCursor") else { fail ship_fail("invalid GitHub pagination cursor") }
-                        if nc.is_empty() || nc == cur_s { fail ship_fail("invalid GitHub pagination cursor") }
-                        after = .Some(move nc)
-                    }
-                }
+            let start_cursor: Option<str> = if has_next_opt == .Some(true) { mono_settings.path_str(inline_val, "pageInfo.endCursor") } else { Option.None }
+            let more = gql_pages(THREAD_COMMENTS_GQL, [("id", tid)], [], deadline_ns, start_cursor, |d| {
+                mono_settings.get_path(d, "node.comments") ?? std.json.Value.Null
+            })?
+            if start_cursor.is_some() {
+                for j in 0u64..more.len() { existing.push(more[j].clone()) }
                 existing
-            } else {
-                gql_pages(THREAD_COMMENTS_GQL, [("id", tid.clone())], [], deadline_ns, |d| {
-                    mono_settings.get_path(d, "node.comments") ?? std.json.Value.Null
-                })?
-            }
+            } else { more }
         }
-        let updated_thread = mono_kit.json_set_field(move thread, "comments", mono_settings.json_list(move final_comments)) catch { e => fail ship_from_cmd(e) }
-        threads.push(move updated_thread)
+        threads.push(mono_kit.json_set_field(move thread, "comments", mono_settings.json_list(move final_comments)) catch { e => fail ship_from_cmd(e) })
     }
 
     let reviews = flatten_one(run_gh_snapshot(["api", "--paginate", "--slurp", "repos/$repo/pulls/$number/reviews"], deadline_ns)?)
-    let inline_comments: Vec<std.json.Value> = if opts.greptile_calls {
-        flatten_one(run_gh_snapshot(["api", "--paginate", "--slurp", "repos/$repo/pulls/$number/comments"], deadline_ns)?)
-    } else { [] }
-
     let bot_comments: Vec<std.json.Value> = []
     let all_cr: Vec<std.json.Value> = []
     for i in 0u64..comments.len() { all_cr.push(comments[i].clone()) }
@@ -602,25 +417,17 @@ pub fn read_ship_snapshot(
     for i in 0u64..all_cr.len() {
         let item = all_cr[i]
         let user = mono_settings.obj_get(item, "user")
-        let is_bot_type = mono_settings.path_str(item, "user.type") == .Some("Bot")
         let body = mono_kit.json_str(item, "body") ?? ""
-        if (is_bot_type || is_review_bot(user, RECOGNIZED_BOTS.to_vec(), [])) && !body.trim().is_empty() {
+        if (mono_settings.path_str(item, "user.type") == .Some("Bot") || is_review_bot(user, recognized_bots, [])) && !body.trim().is_empty() {
             let b = std.json.object()
             b.push("id", mono_settings.jopt_str(mono_kit.json_str(item, "node_id")))
             b.push("body", mono_settings.jstr(body))
             b.push("user", user ?? std.json.Value.Null)
-            b.push("reviewBot", mono_settings.jbool(is_review_bot(user, RECOGNIZED_BOTS.to_vec(), [])))
-            if mono_kit.json_str(item, "commit_id") is .Some(cid) { b.push("head", mono_settings.jstr(cid)) }
-            let created_at = opt_or(mono_kit.json_str(item, "created_at"), mono_kit.json_str(item, "submitted_at"))
-            let updated_at = opt_or(mono_kit.json_str(item, "updated_at"), mono_kit.json_str(item, "submitted_at"))
-            b.push("createdAt", mono_settings.jopt_str(created_at))
-            b.push("updatedAt", mono_settings.jopt_str(updated_at))
             bot_comments.push(b.finish())
         }
     }
 
-    let final_data = gql_call(PR_GQL, base_vars, num_vars, deadline_ns)?
-    let final_pr = mono_settings.get_path(final_data, "repository.pullRequest") ?? std.json.Value.Null
+    let final_pr = mono_settings.get_path(gql_call(PR_GQL, base_vars, num_vars, deadline_ns)?, "repository.pullRequest") ?? std.json.Value.Null
     let pr_base_canon = mono_kit.canonical_json(mono_settings.obj_get(pr, "baseRef") ?? std.json.Value.Null) catch { e => fail ship_from_cmd(e) }
     let final_base_canon = mono_kit.canonical_json(mono_settings.obj_get(final_pr, "baseRef") ?? std.json.Value.Null) catch { e => fail ship_from_cmd(e) }
     if mono_kit.json_str(final_pr, "headRefOid") != .Some(head.clone())
@@ -631,79 +438,26 @@ pub fn read_ship_snapshot(
         fail ship_fail("head/base policy changed during GitHub read")
     }
 
-    let filtered = filter_enforced_ruleset_checks(
-        rules,
-        |id| ruleset_enforcement_map.lookup(id) ?? Option.None,
-        bp_checks,
-        bp_specs,
-    )?
-
-    let rb = std.json.object()
-    rb.push("available", mono_settings.jbool(rules_available))
-    rb.push("reason", mono_settings.jopt_str(rules_reason))
-    if rules_available && !filtered.ignored.is_empty() {
-        rb.push("unenforcedChecks", mono_settings.json_list(move filtered.ignored))
+    let filtered = filter_enforced_ruleset_checks(rules, |id| ruleset_enforcement_map.lookup(id) ?? Option.None, bp_checks, bp_specs)?
+    ShipSnapshot {
+        head,
+        head_ref_name: mono_kit.json_str(final_pr, "headRefName") ?? "",
+        title: mono_kit.json_str(final_pr, "title") ?? "",
+        state: mono_kit.json_str(final_pr, "state") ?? "",
+        is_draft: mono_settings.path_bool(final_pr, "isDraft") == .Some(true),
+        merge_state_status: mono_kit.json_str(final_pr, "mergeStateStatus") ?? "UNKNOWN",
+        mergeable: mono_kit.json_str(final_pr, "mergeable") ?? "UNKNOWN",
+        base_ref_name: mono_kit.json_str(final_pr, "baseRefName") ?? "",
+        base_ref_oid: mono_kit.json_str(final_pr, "baseRefOid") ?? "",
+        viewer,
+        rules_available,
+        rules_reason,
+        required_checks: filtered.required_checks,
+        required_check_specs: filtered.required_check_specs,
+        checks,
+        threads,
+        reviews,
+        bot_comments,
+        greptile,
     }
-    let rules_evidence = rb.finish()
-
-    // Compute githubEventAt across PR, comments, reviews, threads, checks
-    let ts_all_valid = true
-    let max_ts: Option<i64> = .None
-    let ts_candidates: Vec<Option<str>> = [mono_kit.json_str(final_pr, "updatedAt")]
-    for i in 0u64..comments.len() {
-        ts_candidates.push(opt_or(mono_kit.json_str(comments[i], "updated_at"), mono_kit.json_str(comments[i], "created_at")))
-    }
-    for i in 0u64..reviews.len() {
-        ts_candidates.push(opt_or(mono_kit.json_str(reviews[i], "updated_at"), mono_kit.json_str(reviews[i], "submitted_at")))
-    }
-    for i in 0u64..threads.len() {
-        let tcomments = json_list_vec(mono_settings.obj_get(threads[i], "comments"))
-        for j in 0u64..tcomments.len() {
-            ts_candidates.push(opt_or(mono_kit.json_str(tcomments[j], "lastEditedAt"), mono_kit.json_str(tcomments[j], "publishedAt")))
-        }
-    }
-    for i in 0u64..checks.len() {
-        ts_candidates.push(opt_or(
-            opt_or(mono_kit.json_str(checks[i], "completedAt"), mono_kit.json_str(checks[i], "createdAt")),
-            mono_kit.json_str(checks[i], "startedAt"),
-        ))
-    }
-    for i in 0u64..ts_candidates.len() {
-        let parsed: Option<i64> = match ts_candidates[i] { .Some(s) => parse_iso_ms(s), .None => Option.None }
-        match parsed {
-            .Some(ms) => {
-                max_ts = match max_ts {
-                    .Some(cur) => .Some(if ms > cur { ms } else { cur }),
-                    .None => .Some(ms),
-                }
-            },
-            .None => { ts_all_valid = false },
-        }
-    }
-
-    let spec_vals: Vec<std.json.Value> = []
-    for i in 0u64..filtered.required_check_specs.len() {
-        spec_vals.push(required_spec_to_json(filtered.required_check_specs[i]))
-    }
-
-    let out = std.json.object()
-    for (k, v) in mono_settings.obj_entries(final_pr) { out.push(k, v) }
-    out.push("githubEventAt", if ts_all_valid && max_ts is .Some(ms) { std.json.Value.from_i64(ms) } else { std.json.Value.Null })
-    out.push("head", mono_settings.jstr(head))
-    out.push("headStartedAt", mono_settings.jopt_str(head_started_at))
-    out.push("ciHistory", mono_settings.json_list(move ci_history))
-    out.push("botSince", match bot_since { .Some(ms) => std.json.Value.from_i64(ms), .None => std.json.Value.Null })
-    out.push("rules", rules_evidence)
-    out.push("requiredChecks", vec_str_to_json(filtered.required_checks))
-    out.push("requiredCheckSpecs", mono_settings.json_list(move spec_vals))
-    out.push("checks", mono_settings.json_list(move checks))
-    out.push("threads", mono_settings.json_list(move threads))
-    out.push("viewer", mono_settings.jopt_str(viewer))
-    out.push("reviews", mono_settings.json_list(move reviews))
-    out.push("botComments", mono_settings.json_list(move bot_comments))
-    out.push("greptile", greptile_pubs_to_json(greptile))
-    if opts.greptile_calls {
-        out.push("inlineComments", mono_settings.json_list(move inline_comments))
-    }
-    out.finish()
 }

@@ -70,6 +70,10 @@ test "body_author strips author checks line and avoids duplicating issue key" {
 
     let (_, ru_author) = body_author("Напоминание.\n\nЗадача: [PLANT-57](https://linear.app/example/issue/PLANT-57)", checks, h, [], .Some("PLANT-57"), "ru")
     assert ru_author == "Напоминание.\n\nЗадача: [PLANT-57](https://linear.app/example/issue/PLANT-57)\n\nПроверки: 1 из 2 прошли; упало: lint"
+
+    // CRLF from GitHub web editor must preserve \r\n\r\n when stripping Checks line
+    let (_, crlf_author) = body_author("🐱 ок\r\n> Проверки: 1\r\nЗадача: MONO-1\r\n", checks, h, [], .Some("MONO-1"), "ru")
+    assert crlf_author == "🐱 ок\r\n\r\nЗадача: MONO-1\n\nПроверки: 1 из 2 прошли; упало: lint"
 }
 
 test "pr_language reads languages.linear from current or legacy config file" {

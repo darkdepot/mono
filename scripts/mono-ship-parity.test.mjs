@@ -150,8 +150,16 @@ function setupMockGh(dir, scenario) {
     if (s.rulesStatus) fail(s.rulesStatus, 'rules unavailable');
     send(s.rules || []);
   }
-  if (args.some(a => a.includes('/issues/') && a.endsWith('/comments'))) send([st.postedComments]);
-  if (args.some(a => a.includes('/pulls/') && a.endsWith('/comments'))) send([s.reviewComments || []]);
+  if (args.some(a => a.includes('/issues/') && a.endsWith('/comments'))) {
+    st.issueCommentsReads = (st.issueCommentsReads ?? 0) + 1;
+    save();
+    if (s.thirdIssueComments && st.issueCommentsReads >= 3) send([s.thirdIssueComments]);
+    send([st.postedComments]);
+  }
+  if (args.some(a => a.includes('/pulls/') && a.endsWith('/comments'))) {
+    if (s.reviewCommentsStatus) fail(s.reviewCommentsStatus, 'Bad Gateway');
+    send([s.reviewComments || []]);
+  }
   if (args.some(a => a.includes('/pulls/') && a.endsWith('/reviews'))) send([s.reviews || []]);
   if (args.some(a => /repos\\/[^/]+\\/[^/]+\\/pulls\\/\\d+$/.test(a))) {
     send({
@@ -335,6 +343,75 @@ test('manual Greptile matrix: none, unconfigured, explicit-bot, on-demand refusa
       assert.equal(nat.res.stderr, leg.res.stderr, `${item.id}: native vs JS stderr mismatch`);
     }
   }
+});
+
+test('Greptile mention and decide fail without posting on /pulls/12/comments 502; custom --mention re-reads publications', (t) => {
+  const nativeEnv = getNativeEnv();
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-502-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const head = fixture.head;
+  const runNative = (cmd, args, opts) => spawnSync(nativeEnv.bin, ['ship', cmd, ...args], opts);
+
+  const cases = [
+    {
+      id: 'mention-own-502',
+      command: 'mention',
+      args: ['--repo', 'owner/repo', '--pr', '12'],
+      baseConfig: { orchestration: { ship: { greptile: { mode: 'own', audience: 'internal', securityReview: 'declined' } } } },
+      reviewCommentsStatus: 502,
+    },
+    {
+      id: 'decide-call-on-demand-502',
+      command: 'decide',
+      args: ['--repo', 'owner/repo', '--pr', '12', '--head', head, '--decision', 'call', '--reason', 'Risky change'],
+      baseConfig: { orchestration: { ship: { greptile: { mode: 'on-demand', audience: 'internal', securityReview: 'declined' } } } },
+      reviewCommentsStatus: 502,
+    },
+    {
+      id: 'mention-none-502',
+      command: 'mention',
+      args: ['--repo', 'owner/repo', '--pr', '12'],
+      baseConfig: { orchestration: { ship: { greptile: { mode: 'none' } } } },
+      reviewCommentsStatus: 502,
+    },
+  ];
+  for (const item of cases) {
+    const nat = runScenario(runNative, item, scratch);
+    assert.equal(nat.res.status, 1, `${item.id}: expected exit 1, got ${nat.res.status} stdout=${nat.res.stdout}`);
+    assert.equal(nat.state.postedComments.length, 0, `${item.id}: must not post comments after read failure`);
+    assert.match(nat.res.stdout, /^ship-pr: fail:/, `${item.id}: expected ship-pr fail output`);
+  }
+
+  // Custom --mention keeps re-reading publications after initial read_pr_state
+  const reread = runScenario(runNative, {
+    id: 'mention-custom-reread',
+    command: 'mention',
+    args: ['--repo', 'owner/repo', '--pr', '12', '--mention', '@devin'],
+    baseConfig: { orchestration: { ship: { greptile: { mode: 'none' } } } },
+    thirdIssueComments: [{ id: 99, body: `<!-- mono:ship -->\n@devin review ${head}`, user: { login: 'owner' } }],
+  }, scratch);
+  assert.equal(reread.res.status, 0, `custom reread failed: ${reread.res.stdout} ${reread.res.stderr}`);
+  assert.equal(reread.res.stdout, '{"mentioned":false}\n');
+  assert.equal(reread.state.issueCommentsReads, 3, 'custom --mention must re-read issue comments');
+  assert.equal(reread.state.postedComments.length, 0);
+});
+
+test('body preserves CRLF blank line after stripping author Checks line', (t) => {
+  const nativeEnv = getNativeEnv();
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-crlf-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const runNative = (cmd, args, opts) => spawnSync(nativeEnv.bin, ['ship', cmd, ...args], opts);
+  const nat = runScenario(runNative, {
+    id: 'body-crlf',
+    command: 'body',
+    args: ['--repo', 'owner/repo', '--pr', '12', '--head', fixture.head],
+    authorText: '🐱 ок\r\n> Проверки: 1\r\nЗадача: MONO-1\r\n',
+    checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+  }, scratch);
+  assert.equal(nat.res.status, 0, `body-crlf failed: ${nat.res.stdout} ${nat.res.stderr}`);
+  assert.ok(nat.state.editedBody.includes('🐱 ок\r\n\r\nЗадача: MONO-1'), `CRLF blank line lost in:\n${JSON.stringify(nat.state.editedBody)}`);
 });
 
 test('remaining JS libraries (pr-checks, greptile-ship, ship-certificate, pr-publications) stay intact for deploy.mjs', async () => {

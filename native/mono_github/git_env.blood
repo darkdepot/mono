@@ -24,130 +24,6 @@ pub fn ship_from_cmd(e: mono_kit.CmdError) -> ShipErr {
     ship_fail(e.message)
 }
 
-pub fn ship_to_cmd(e: ShipErr) -> mono_kit.CmdError {
-    mono_kit.err(e.message)
-}
-
-priv fn is_exec_file(p: str) -> bool needs { std.sys.Fs } {
-    match mono_kit.stat_follow(p) {
-        .Some(st) => st.kind == std.sys.FileKind.File && (st.mode & 0x0049u16) != 0u16,
-        .None => false,
-    }
-}
-
-priv fn is_apple_git_shim(cand: str) -> bool needs { std.sys.Fs } {
-    let .Some(shim) = mono_kit.stat_follow("/usr/bin/git") else { return cand == "/usr/bin/git" }
-    let .Some(c) = mono_kit.stat_follow(cand) else { return cand == "/usr/bin/git" }
-    match (shim.file_id(), c.file_id()) {
-        (.Some(sid), .Some(cid)) => sid == cid,
-        _ => cand == "/usr/bin/git",
-    }
-}
-
-priv fn find_dev_git(dev_dir: str) -> Option<str> needs { std.sys.Fs } {
-    let trimmed = dev_dir.trim()
-    if trimmed.is_empty() || !trimmed.starts_with("/") { return .None }
-    for rel in [
-        "usr/bin/git",
-        "Contents/Developer/usr/bin/git",
-        "Toolchains/XcodeDefault.xctoolchain/usr/bin/git",
-        "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/git",
-    ] {
-        let cand = std.path.join_in(.Posix, trimmed, rel)
-        if is_exec_file(cand) { return .Some(move cand) }
-    }
-    .None
-}
-
-priv fn resolve_darwin_developer_git() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if std.sys.Env.var("DEVELOPER_DIR") is .Some(v) {
-        let trimmed = v.trim()
-        if !trimmed.is_empty() { return find_dev_git(trimmed) }
-    }
-    let out = mono_kit.run_cmd("/usr/bin/xcode-select", ["-p"], mono_kit.RunOptions { timeout_ms: 5_000u64 }) catch {
-        mono_kit.CmdError { .. } => return .None,
-    }
-    if out.timed_out || out.exit_code != .Some(0u8) { return .None }
-    find_dev_git(out.stdout)
-}
-
-priv struct GitPathInspection {
-    git_bin: Option<str>,
-    bypassed_shim: bool,
-    first_shim_idx: Option<u64>,
-    dirs: Vec<str>,
-}
-
-priv fn inspect_working_git_path(cwd: str) -> GitPathInspection needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if !std.os.macos() {
-        return GitPathInspection { git_bin: .Some("git"), bypassed_shim: false, first_shim_idx: .None, dirs: [] }
-    }
-    let path_val = match std.sys.Env.var("PATH") {
-        .Some(v) => v,
-        .None => "/usr/bin:/bin",
-    }
-    if path_val.is_empty() {
-        return GitPathInspection { git_bin: .None, bypassed_shim: false, first_shim_idx: .None, dirs: [] }
-    }
-    let cwd_abs = if cwd.is_empty() {
-        std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
-    } else {
-        mono_kit.resolve_abs(cwd) catch { mono_kit.CmdError { .. } => cwd.clone() }
-    }
-    let dirs = path_val.split(":")
-    let first_shim_idx: Option<u64> = .None
-    for i in 0u64..dirs.len() {
-        let raw_dir = dirs[i]
-        let cand = if raw_dir.is_empty() {
-            std.path.join_in(.Posix, cwd_abs, "git")
-        } else if raw_dir.starts_with("/") {
-            std.path.join_in(.Posix, std.path.normalize_in(.Posix, raw_dir), "git")
-        } else {
-            std.path.join_in(.Posix, mono_kit.resolve_lexical(cwd_abs, raw_dir), "git")
-        }
-        if !is_exec_file(cand) { continue }
-        if is_apple_git_shim(cand) {
-            if resolve_darwin_developer_git().is_some() {
-                let bypassed = first_shim_idx.is_some()
-                return GitPathInspection {
-                    git_bin: .Some(if bypassed { cand } else { "git" }),
-                    bypassed_shim: bypassed,
-                    first_shim_idx,
-                    dirs,
-                }
-            }
-            if first_shim_idx.is_none() { first_shim_idx = .Some(i) }
-            continue
-        }
-        let bypassed = first_shim_idx.is_some()
-        return GitPathInspection {
-            git_bin: .Some(if bypassed { cand } else { "git" }),
-            bypassed_shim: bypassed,
-            first_shim_idx,
-            dirs,
-        }
-    }
-    GitPathInspection { git_bin: .None, bypassed_shim: first_shim_idx.is_some(), first_shim_idx, dirs }
-}
-
-pub fn resolve_working_git(cwd: str = "") -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    inspect_working_git_path(cwd).git_bin
-}
-
-pub fn with_working_git_path(cwd: str = "") -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let info = inspect_working_git_path(cwd)
-    if !info.bypassed_shim { return .None }
-    let .Some(git_bin) = info.git_bin else { return .None }
-    let .Some(idx) = info.first_shim_idx else { return .None }
-    let git_dir = (try std.path.parent_in(.Posix, git_bin)).ok() ?? "."
-    let next_dirs: Vec<str> = []
-    for i in 0u64..info.dirs.len() {
-        if i == idx { next_dirs.push(git_dir.clone()) }
-        next_dirs.push(info.dirs[i].clone())
-    }
-    .Some(mono_kit.env_with_overrides([("PATH", std.text.join(next_dirs, ":"))]))
-}
-
 pub fn extract_http_status(text: str) -> Option<u16> {
     let m = mono_kit.compile_re("HTTP ([0-9]{3})") catch { mono_kit.CmdError { .. } => return .None }
     let .Some(caps) = m.captures(text) else { return .None }
@@ -157,7 +33,7 @@ pub fn extract_http_status(text: str) -> Option<u16> {
 }
 
 pub fn run_gh_raw(args: Vec<str>, timeout_ms: u64 = 120_000u64, cwd: str = "") -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ShipErr } {
-    let env = with_working_git_path(cwd)
+    let env = mono_kit.with_working_git_env([], cwd)
     let out = mono_kit.run_cmd("gh", args, mono_kit.RunOptions { cwd: cwd.clone(), env, timeout_ms }) catch {
         e => fail ship_fail(e.message),
     }
@@ -187,7 +63,7 @@ pub fn run_gh_snapshot(args: Vec<str>, deadline_ns: Option<u64>) -> std.json.Val
         let eff = if rem_ms == 0u64 { 1u64 } else { rem_ms }
         timeout_ms = if eff < 60_000u64 { eff } else { 60_000u64 }
     }
-    let env = with_working_git_path("")
+    let env = mono_kit.with_working_git_env()
     let out = mono_kit.run_cmd("gh", args, mono_kit.RunOptions { cwd: "", env, timeout_ms }) catch {
         e => {
             if deadline_ns is .Some(dl) {
@@ -196,9 +72,7 @@ pub fn run_gh_snapshot(args: Vec<str>, deadline_ns: Option<u64>) -> std.json.Val
             fail ship_pending("GitHub read unavailable: ${e.message}")
         },
     }
-    if out.timed_out {
-        fail ship_pending("GitHub evidence read timed out; repeat the PR check")
-    }
+    if out.timed_out { fail ship_pending("GitHub evidence read timed out; repeat the PR check") }
     if deadline_ns is .Some(dl) {
         if std.sys.Clock.now() >= dl { fail ship_pending("GitHub evidence read timed out; repeat the PR check") }
     }
@@ -223,10 +97,8 @@ pub fn run_gh_snapshot(args: Vec<str>, deadline_ns: Option<u64>) -> std.json.Val
             },
             .None => extract_http_status(out.stderr),
         }
-        let detail = match resp_opt {
-            .Some(resp) => mono_kit.json_str(resp, "message") ?? (if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "gh command failed" }),
-            .None => if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "gh command failed" },
-        }
+        let fallback = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "gh command failed" }
+        let detail = match resp_opt { .Some(resp) => mono_kit.json_str(resp, "message") ?? fallback, .None => fallback }
         let status_part = match status { .Some(code) => " (HTTP $code)", .None => "" }
         fail ship_pending_http("GitHub read unavailable$status_part: $detail", status, out.stderr)
     }

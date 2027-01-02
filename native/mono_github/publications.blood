@@ -1,17 +1,38 @@
 namespace mono_github
 
 pub const SHIP_MARKER: str = "<!-- mono:ship -->"
-pub const RECOGNIZED_BOTS: [str; 2] = ["Greptile Review", "Devin Review"]
+
+pub fn recognized_bots_from_defaults(defaults: std.json.Value) -> Vec<str> {
+    mono_settings.arr_strs(mono_settings.get_path(defaults, "reviewBots.recognized") ?? mono_settings.empty_list()) ?? []
+}
+
+pub fn opt_or<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
+    match move a { .Some(v) => .Some(move v), .None => move b }
+}
+
+pub fn json_list_opt(val: Option<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    let .Some(v) = val else { return .None }
+    if !v.is_array() { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..v.len() {
+        if mono_settings.list_at(v, i) is .Some(it) { out.push(move it) }
+    }
+    .Some(move out)
+}
+
+pub fn json_list_vec(val: Option<std.json.Value>) -> Vec<std.json.Value> {
+    json_list_opt(val) ?? []
+}
+
+pub fn vec_str_to_json(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in items { out.push(mono_settings.jstr(s)) }
+    mono_settings.json_list(move out)
+}
 
 pub fn is_sha40(s: str) -> bool {
-    if s.len() != 40u64 { return false }
-    let b: [u8] = s
-    for i in 0u64..40u64 {
-        let c = b[i]
-        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
-        if !ok { return false }
-    }
-    true
+    let re = mono_kit.compile_re("^[a-f0-9]{40}$") catch { mono_kit.CmdError { .. } => return false }
+    regex.is_match(re, s)
 }
 
 pub fn is_repo_slug(s: str) -> bool {
@@ -52,10 +73,9 @@ pub fn encode_uri_component(s: str) -> str {
 pub fn parse_iso_ms(ts: str) -> Option<i64> {
     let trimmed = ts.trim()
     if trimmed.is_empty() { return .None }
-    let parsed = (try std.time.parse_rfc3339(trimmed)).ok()
-    match parsed {
-        .Some(t) => .Some(t.ns / 1_000_000i64),
-        .None => .None,
+    match (try std.time.parse_rfc3339(trimmed)) {
+        .Ok(t) => .Some(t.ns / 1_000_000i64),
+        .Err(_) => .None,
     }
 }
 
@@ -77,39 +97,6 @@ pub fn flatten_one(val: std.json.Value) -> Vec<std.json.Value> {
     out
 }
 
-pub fn opt_or<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
-    match move a {
-        .Some(v) => .Some(move v),
-        .None => move b,
-    }
-}
-
-pub fn json_list_vec(val: Option<std.json.Value>) -> Vec<std.json.Value> {
-    let .Some(v) = val else { return [] }
-    if !v.is_array() { return [] }
-    let out: Vec<std.json.Value> = []
-    for i in 0u64..v.len() {
-        if mono_settings.list_at(v, i) is .Some(it) { out.push(move it) }
-    }
-    out
-}
-
-pub fn json_list_opt(val: Option<std.json.Value>) -> Option<Vec<std.json.Value>> {
-    let .Some(v) = val else { return .None }
-    if !v.is_array() { return .None }
-    let out: Vec<std.json.Value> = []
-    for i in 0u64..v.len() {
-        if mono_settings.list_at(v, i) is .Some(it) { out.push(move it) }
-    }
-    .Some(move out)
-}
-
-pub fn vec_str_to_json(items: Vec<str>) -> std.json.Value {
-    let out: Vec<std.json.Value> = []
-    for s in items { out.push(mono_settings.jstr(s)) }
-    mono_settings.json_list(move out)
-}
-
 pub fn urgent_remark(body: str) -> bool {
     let re = mono_kit.compile_re("(?i)\\bP[01]\\b|badges/p[01]\\.svg") catch { mono_kit.CmdError { .. } => return false }
     regex.is_match(re, body)
@@ -117,46 +104,8 @@ pub fn urgent_remark(body: str) -> bool {
 
 pub fn is_ship_reply(login: Option<str>, body: Option<str>, viewer: Option<str>) -> bool {
     let .Some(v) = viewer else { return false }
-    if v.is_empty() { return false }
-    if login != .Some(v.clone()) { return false }
-    match body {
-        .Some(b) => b.contains(SHIP_MARKER),
-        .None => false,
-    }
-}
-
-pub fn clip_remark(value: str, limit: u64) -> str fails { ShipErr } {
-    let body = value.trim()
-    let units = std.utf16.utf8_to_utf16(body)
-    if units.len() <= limit { return body }
-    let keep_units = if limit > 90u64 { limit - 90u64 } else { 0u64 }
-    let out = std.text.Builder.new()
-    let used: u64 = 0u64
-    let pos: u64 = 0u64
-    while pos < body.len() {
-        let dec = std.text.decode_char(body, pos)
-        let cp: u32 = dec.c
-        let w: u64 = if cp > 0xFFFFu32 { 2u64 } else { 1u64 }
-        if used + w > keep_units { break }
-        out.push_str(body[pos..(pos + dec.len)])
-        used = used + w
-        pos = pos + dec.len
-    }
-    let d = mono_kit.digest_json(mono_settings.jstr(body)) catch { e => fail ship_from_cmd(e) }
-    out.push_str("…\n[full text sha256 $d]")
-    out.finish()
-}
-
-priv fn is_ascii_alnum(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-}
-
-priv fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
-}
-
-priv fn is_ascii_digit(b: u8) -> bool {
-    b >= 48u8 && b <= 57u8
+    if v.is_empty() || login != .Some(v.clone()) { return false }
+    match body { .Some(b) => b.contains(SHIP_MARKER), .None => false }
 }
 
 pub fn extract_issue_keys(text: str) -> Vec<str> {
@@ -165,30 +114,16 @@ pub fn extract_issue_keys(text: str) -> Vec<str> {
         .Ok(re) => mono_kit.re_replace_all(re, text, " "),
         .Err(_) => text.clone(),
     }
-    let bytes: [u8] = stripped
-    let n = bytes.len()
+    let key_re = mono_kit.compile_pcre("(?i)(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]{0,9}-[1-9][0-9]*(?![A-Za-z0-9])") catch {
+        mono_kit.CmdError { .. } => return [],
+    }
+    let spans = mono_kit.pcre_find_all(key_re, stripped) catch { mono_kit.CmdError { .. } => return [] }
     let seen = Set.new<str>()
     let out: Vec<str> = []
-    let i: u64 = 0u64
-    while i < n {
-        if (i == 0u64 || !is_ascii_alnum(bytes[i - 1u64])) && is_ascii_alpha(bytes[i]) {
-            let start = i
-            let j = i + 1u64
-            while j < n && is_ascii_alnum(bytes[j]) && (j - start) < 10u64 {
-                j = j + 1u64
-            }
-            if j < n && bytes[j] == 45u8 && j + 1u64 < n && bytes[j + 1u64] >= 49u8 && bytes[j + 1u64] <= 57u8 {
-                let k = j + 2u64
-                while k < n && is_ascii_digit(bytes[k]) { k = k + 1u64 }
-                if k == n || !is_ascii_alnum(bytes[k]) {
-                    let key = std.text.upper(stripped[start..k])
-                    if seen.insert(key.clone()) { out.push(move key) }
-                    i = k
-                    continue
-                }
-            }
-        }
-        i = i + 1u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        let key = std.text.upper(stripped[sp.lo..sp.hi])
+        if seen.insert(key.clone()) { out.push(move key) }
     }
     out
 }
@@ -196,10 +131,6 @@ pub fn extract_issue_keys(text: str) -> Vec<str> {
 pub fn extract_issue_key(text: str) -> Option<str> {
     let keys = extract_issue_keys(text)
     if keys.is_empty() { .None } else { .Some(keys[0u64].clone()) }
-}
-
-pub fn read_pr_issue_comments_raw(repo: str, number: u64) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ShipErr } {
-    flatten_one(run_gh_json(["api", "--paginate", "--slurp", "repos/$repo/issues/$number/comments"])?)
 }
 
 pub fn read_pr_issue_comments_snap(repo: str, number: u64, deadline_ns: Option<u64>) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ShipErr } {
@@ -213,7 +144,7 @@ pub struct PrPublications {
 }
 
 pub fn read_pr_publications(repo: str, number: u64) -> PrPublications needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ShipErr } {
-    let issue_comments = read_pr_issue_comments_raw(repo, number)?
+    let issue_comments = flatten_one(run_gh_json(["api", "--paginate", "--slurp", "repos/$repo/issues/$number/comments"])?)
     let review_comments = flatten_one(run_gh_json(["api", "--paginate", "--slurp", "repos/$repo/pulls/$number/comments"])?)
     let pr = run_gh_json(["api", "repos/$repo/pulls/$number"])?
     PrPublications { issue_comments, review_comments, pr }
