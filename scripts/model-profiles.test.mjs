@@ -790,4 +790,20 @@ test('MONO-1559 r2: CLAUDE_SESSION_ID without MONO_HOST detects Workbench in lin
   const plainNoGit = showAt(plainDir, { PATH: noGitPath });
   assert.equal(plainNoGit.status, 0, plainNoGit.stderr);
   assert.match(plainNoGit.stdout, /^Среда: Claude Code$/m);
+
+  // 5. Damaged sibling entries in binding.checkouts (number dir, null, {}, []) are skipped; valid checkout still activates Workbench.
+  for (const badEntry of [{ dir: 12 }, null, {}, []]) {
+    fs.writeFileSync(readyFile, JSON.stringify({
+      products: [{ binding: { checkouts: [{ dir: mainRepo, common: { dir: path.join(mainRepo, '.git') } }, badEntry] } }],
+    }));
+    const atMain = showAt(mainRepo);
+    assert.equal(atMain.status, 0, atMain.stderr);
+    assert.match(atMain.stdout, /^Среда: Workbench \(Claude Code\)$/m, `damaged sibling ${JSON.stringify(badEntry)} in main`);
+    const atWt = showAt(mainWt);
+    assert.equal(atWt.status, 0, atWt.stderr);
+    assert.match(atWt.stdout, /^Среда: Workbench \(Claude Code\)$/m, `damaged sibling ${JSON.stringify(badEntry)} in worktree`);
+    const atPlain = showAt(plainDir);
+    assert.equal(atPlain.status, 0, atPlain.stderr);
+    assert.match(atPlain.stdout, /^Среда: Claude Code$/m, `damaged sibling ${JSON.stringify(badEntry)} in plain`);
+  }
 });

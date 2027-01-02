@@ -429,9 +429,9 @@ pub fn is_workbench_workspace(cwd: str, wdir: str, ready: Option<std.json.Value>
             let .Some(cks) = get_path(row, "binding.checkouts") else { return false }
             if !cks.is_array() { return false }
             for j in 0u64..cks.len() {
-                let .Some(ck) = list_at(cks, j) else { return false }
-                let .Some(d) = mono_kit.json_str(ck, "dir") else { return false }
-                copies.push((d, path_str(ck, "common.dir")))
+                if list_at(cks, j) is .Some(ck) {
+                    if mono_kit.json_str(ck, "dir") is .Some(d) { copies.push((d, path_str(ck, "common.dir"))) }
+                }
             }
         }
     } else if mono_kit.json_str(r, "productRoot") is .Some(pr) {

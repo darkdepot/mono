@@ -415,6 +415,12 @@ test "cli models workbench workspace detects linked git worktree of registered c
         assert !mono_settings.is_workbench_workspace(foreign_repo, wdir, .Some(ready.clone()))
         assert !mono_settings.is_workbench_workspace(plain_dir, wdir, .Some(ready.clone()))
 
+        // Damaged sibling checkout entries (number dir, null, empty object, list) are skipped while valid entries still work.
+        let ready_mixed = mono_kit.parse_json("{\"products\":[{\"binding\":{\"checkouts\":[{\"dir\":${std.json.encode(main_repo)},\"common\":{\"dir\":${std.json.encode(main_git)}}},{\"dir\":12},null,{},[]]}}]}")?
+        assert mono_settings.is_workbench_workspace(main_repo, wdir, .Some(ready_mixed.clone()))
+        assert mono_settings.is_workbench_workspace(main_wt, wdir, .Some(ready_mixed.clone()))
+        assert !mono_settings.is_workbench_workspace(plain_dir, wdir, .Some(ready_mixed))
+
         // Linked worktree whose .git file was deleted still matches via reverse worktrees/*/gitdir link
         mono_kit.remove_file_if_exists("$main_wt/.git")?
         assert mono_settings.is_workbench_workspace(main_wt, wdir, .Some(ready.clone()))
