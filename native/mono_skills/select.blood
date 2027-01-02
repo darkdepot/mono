@@ -151,7 +151,7 @@ pub fn select_qa_scenarios(req: std.json.Value, config: std.json.Value) -> std.j
         if head_bad || base_bad { fail mono_kit.err("task expectations head/base mismatch") }
         let (combined, ids): (Vec<std.json.Value>, Set<str>) = ([], Set.new<str>())
         for list in [jlist(eitems), jlist(mono_settings.obj_get(selection, "expectedItems") ?? mono_settings.empty_list())] {
-            for it in list { if !ids.insert(js_set_key(mono_settings.obj_get(it, "id"))) { fail mono_kit.err("duplicate expected item") }; combined.push(it.clone()) }
+            for it in list { if js_set_key(mono_settings.obj_get(it, "id")) is .Some(k) { if !ids.insert(move k) { fail mono_kit.err("duplicate expected item") } }; combined.push(it.clone()) }
         }
         if !jlist(mono_settings.obj_get(selection, "uncovered") ?? mono_settings.empty_list()).is_empty() { fail mono_kit.err("uncovered scenario selection cannot save task expectations") }
         let base_obj = jobj(mono_settings.js_obj_entries(exp))

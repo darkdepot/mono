@@ -35,9 +35,9 @@ pub fn has_js_length(v_opt: Option<std.json.Value>) -> bool {
 pub fn js_to_string(v: std.json.Value) -> str {
     if v.as_str() is .Some(s) { s } else if v.is_object() { "[object Object]" } else if v.is_array() { std.text.join(jlist(v).map(|x| if x.is_null() { "" } else { js_to_string(x) }), ",") } else { v.encode() }
 }
-pub fn js_set_key(v_opt: Option<std.json.Value>) -> str {
-    let .Some(v) = v_opt else { return "u" }
-    if v.is_null() { "n" } else if v.as_str() is .Some(s) { "s:$s" } else if v.as_f64() is .Some(f) { if f == 0.0 { "f:0" } else { "f:${v.encode()}" } } else { "j:${v.encode()}" }
+pub fn js_set_key(v_opt: Option<std.json.Value>) -> Option<str> {
+    let .Some(v) = v_opt else { return .Some("u") }
+    if v.is_null() { .Some("n") } else if v.as_str() is .Some(s) { .Some("s:$s") } else if v.as_bool() is .Some(b) { .Some(if b { "b:1" } else { "b:0" }) } else if v.as_f64() is .Some(f) { .Some(if f == 0.0 { "f:0" } else { "f:${v.encode()}" }) } else { .None }
 }
 pub fn parent_dir(p: str) -> str { match (try std.path.parent_in(.Posix, p)) { .Ok(d) => d, .Err(_) => "." } }
 pub fn rel_inside(base_dir: str, target: str) -> Option<str> {

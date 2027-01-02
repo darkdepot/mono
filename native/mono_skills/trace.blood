@@ -94,7 +94,10 @@ priv fn turn_state(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>) -> (Set
         let (ety, pty) = (mono_kit.json_str(e, "type") ?? "", mono_kit.json_str(p, "type") ?? "")
         if host == "claude" && ety == "assistant" {
             for b in jlist(mono_settings.get_path(e, "message.content") ?? mono_settings.empty_list()) {
-                if mono_kit.json_str(b, "type") == .Some("tool_use") && mono_kit.json_str(b, "name") == .Some("TaskStop") { let tid = mono_settings.path_str(b, "input.task_id") ?? (mono_settings.path_str(b, "input.shell_id") ?? ""); if !tid.is_empty() { let _ = stopped.insert(move tid) } }
+                if mono_kit.json_str(b, "type") == .Some("tool_use") && mono_kit.json_str(b, "name") == .Some("TaskStop") {
+                    let id_v: Option<std.json.Value> = match mono_settings.get_path(b, "input.task_id") { .Some(v) => if v.is_null() { mono_settings.get_path(b, "input.shell_id") } else { .Some(v) }, .None => mono_settings.get_path(b, "input.shell_id") }
+                    if id_v is .Some(iv) { if iv.as_str() is .Some(tid) { let _ = stopped.insert(move tid) } }
+                }
             }
         }
         if host == "claude" && ety == "system" {
@@ -111,11 +114,11 @@ priv fn turn_state(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>) -> (Set
             } else if sub == "task_notification" && mono_settings.str_in(mono_kit.json_str(e, "status") ?? "", ["completed", "failed", "stopped"]) {
                 if mono_kit.json_str(e, "task_id") is .Some(tid) {
                     let _ = bg.remove(tid)
-                    if bg_all.contains(tid) && !(mono_kit.json_str(e, "status") == .Some("stopped") && stopped.contains(tid)) { let _ = notifs.insert(match mono_settings.obj_get(e, "run_id") { .Some(rv) => if rv.is_null() { "s:$tid" } else { js_set_key(.Some(rv)) }, .None => "s:$tid" }) }
+                    if bg_all.contains(tid) && !(mono_kit.json_str(e, "status") == .Some("stopped") && stopped.contains(tid)) { let _ = notifs.insert(match mono_settings.obj_get(e, "run_id") { .Some(rv) => if rv.is_null() { "s:$tid" } else { js_set_key(.Some(rv)) ?? "obj:${row.line}" }, .None => "s:$tid" }) }
                 }
             }
         }
-        if host == "claude" && ety == "user" && mono_settings.path_str(e, "origin.kind") == .Some("task-notification") { let _ = notifs.remove(js_set_key(mono_settings.get_path(e, "origin.runId"))) }
+        if host == "claude" && ety == "user" && mono_settings.path_str(e, "origin.kind") == .Some("task-notification") { if js_set_key(mono_settings.get_path(e, "origin.runId")) is .Some(rk) { let _ = notifs.remove(rk) } }
         if host == "codex" && ety == "event_msg" { if (pty == "task_started" || pty == "task_complete") && mono_settings.obj_has(p, "turn_id") { identified = true }; if pty == "task_started" { turn_id = mono_kit.json_str(p, "turn_id") } }
         let term_ok = native_proof(host, "terminal", std.json.Value.Null, e, "").status == "confirmed"
             && if host == "claude" { bg.len() == 0u64 && notifs.len() == 0u64 } else { mono_kit.json_str(p, "turn_id") == turn_id && (!identified || match turn_id { .Some(t) => !t.is_empty(), .None => false }) }

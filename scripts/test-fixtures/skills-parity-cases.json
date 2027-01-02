@@ -364,6 +364,39 @@
       "base": "ordinary-pass"
     },
     {
+      "id": "bg-run-id-array",
+      "hosts": ["claude"],
+      "expectedStatus": "unverified",
+      "prependEvents": [
+        { "type": "system", "subtype": "task_started", "task_id": "t1", "is_backgrounded": true },
+        { "type": "system", "subtype": "task_notification", "task_id": "t1", "status": "completed", "run_id": [] },
+        { "type": "user", "origin": { "kind": "task-notification", "runId": [] }, "message": { "content": "done" } }
+      ],
+      "base": "ordinary-pass"
+    },
+    {
+      "id": "bg-run-id-obj",
+      "hosts": ["claude"],
+      "expectedStatus": "unverified",
+      "prependEvents": [
+        { "type": "system", "subtype": "task_started", "task_id": "t1", "is_backgrounded": true },
+        { "type": "system", "subtype": "task_notification", "task_id": "t1", "status": "completed", "run_id": {} },
+        { "type": "user", "origin": { "kind": "task-notification", "runId": {} }, "message": { "content": "done" } }
+      ],
+      "base": "ordinary-pass"
+    },
+    {
+      "id": "taskstop-num-task-id",
+      "hosts": ["claude"],
+      "expectedStatus": "unverified",
+      "prependEvents": [
+        { "type": "system", "subtype": "task_started", "task_id": "foo", "is_backgrounded": true },
+        { "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "ts1", "name": "TaskStop", "input": { "task_id": 1, "shell_id": "foo" } }] } },
+        { "type": "system", "subtype": "task_notification", "task_id": "foo", "status": "stopped" }
+      ],
+      "base": "ordinary-pass"
+    },
+    {
       "id": "expected-windows-string",
       "hosts": ["claude"],
       "expectedStatus": "failed",
@@ -453,6 +486,8 @@
     { "id": "release-results-null-el", "mode": "release", "payload": { "status": "passed", "items": [], "results": [null] } },
     { "id": "card-evidence-num", "mode": "card", "payload": { "reviewEvidence": 3 } },
     { "id": "review-all-targets-obj", "mode": "review", "payload": { "unitId": "u", "scenarioKey": "idea/approve", "host": "claude", "projectId": "00000000-0000-4000-8000-000000000022", "entries": [], "allTargets": {} } },
-    { "id": "review-all-targets-null-el", "mode": "review", "payload": { "unitId": "u", "scenarioKey": "idea/approve", "host": "claude", "projectId": "00000000-0000-4000-8000-000000000022", "entries": [], "allTargets": [null] } }
+    { "id": "review-all-targets-null-el", "mode": "review", "payload": { "unitId": "u", "scenarioKey": "idea/approve", "host": "claude", "projectId": "00000000-0000-4000-8000-000000000022", "entries": [], "allTargets": [null] } },
+    { "id": "review-all-targets-null", "mode": "review", "payload": { "unitId": "u", "scenarioKey": "idea/approve", "host": "claude", "projectId": "00000000-0000-4000-8000-000000000022", "entries": [], "allTargets": null } },
+    { "id": "review-all-targets-missing", "mode": "review", "payload": { "unitId": "u", "scenarioKey": "idea/approve", "host": "claude", "projectId": "00000000-0000-4000-8000-000000000022", "entries": [] } }
   ]
 }

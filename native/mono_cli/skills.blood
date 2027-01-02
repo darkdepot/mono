@@ -93,7 +93,7 @@ priv fn cmd_skills_report(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fa
         "review" => {
             let entries: Vec<std.json.Value> = match mono_settings.obj_get(req, "entries") { .None => [], .Some(raw) => if raw.is_array() { mono_skills.jlist(raw) } else if raw.is_object() { [raw] } else { fail mono_kit.err("expected array or object for entries") } }
             let targets: Vec<mono_skills.ReviewTarget> = []
-            for t in mono_skills.opt_list_or_null(req, "allTargets")? { targets.push(target_from_json(t)?) }
+            for t in mono_skills.req_list(req, "allTargets")? { targets.push(target_from_json(t)?) }
             let (rev, reason) = mono_skills.resolve_review_for_result(entries, target_from_json(req)?, targets)
             mono_kit.write_out(mono_kit.format_json_pretty(mono_skills.jobj([("review", rev ?? std.json.Value.Null), ("reason", mono_settings.jopt_str(reason))])))?
         },
