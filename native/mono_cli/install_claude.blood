@@ -1,0 +1,774 @@
+namespace mono_cli
+
+priv const CLAUDE_MARKETPLACE: str = "mono-marketplace"
+priv const CLAUDE_PLUGIN_ID: str = "mono@mono-marketplace"
+priv const CLAUDE_DEV_PLUGIN_ID: str = "mono@mono-dev"
+priv const CLAUDE_REPO: str = "darkdepot/mono"
+priv const CLAUDE_CMD_TIMEOUT_MS: u64 = 300_000u64
+priv const JSON_CAS_MAX_ATTEMPTS: u64 = 5u64
+
+@derive(std.Eq, std.Show)
+pub struct PinFieldSnap {
+    pub had_source: bool,
+    pub prev_ref: Option<std.json.Value>,
+    pub prev_auto_update: Option<std.json.Value>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PinSnap {
+    pub path: str,
+    pub is_settings: bool,
+    pub existed: bool,
+    pub had_container: bool,
+    pub prev_fields: Option<PinFieldSnap>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ClaudeProfileSnap {
+    pub place: str,
+    pub releases_root: str,
+    pub settings: PinSnap,
+    pub known: PinSnap,
+    pub had_plugin: bool,
+    pub prev_version: Option<str>,
+    pub prev_tag: Option<str>,
+}
+
+priv struct ClaudeInstalledEntry {
+    version: str,
+    install_path: str,
+    disk_version: str,
+}
+
+priv fn canon_dir_path(raw: str) -> str needs { std.sys.Fs } {
+    let abs = (try mono_kit.resolve_abs(raw)).ok() ?? raw.clone()
+    if mono_kit.is_dir_follow(abs) { (try std.sys.Fs.resolve(abs)).ok() ?? abs } else { abs }
+}
+
+priv fn has_claude_registry(dir: str) -> bool needs { std.sys.Fs } {
+    mono_kit.is_file_follow(std.path.join_in(.Posix, std.path.join_in(.Posix, dir, "plugins"), "installed_plugins.json"))
+}
+
+pub fn claude_detect(ctx: PlaceContext) -> Vec<PlaceTarget> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<PlaceTarget> = []
+    let seen = Set.new<str>()
+    let names: Vec<str> = []
+    if (try std.sys.Fs.list(ctx.home)) is .Ok(entries) {
+        for entry in entries {
+            if entry.name.starts_with(".claude") { names.push(entry.name.clone()) }
+        }
+    }
+    std.slice.sort(mut names)
+    for name in names {
+        let full = std.path.join_in(.Posix, ctx.home, name)
+        if mono_kit.is_dir_follow(full) && has_claude_registry(full) {
+            let canon = canon_dir_path(full)
+            if seen.insert(canon.clone()) { out.push(PlaceTarget { kind: "claude", place: move canon }) }
+        }
+    }
+    let env_cfg: Option<str> = match std.sys.Env.var("CLAUDE_CONFIG_DIR") {
+        .Some(raw) => { let t = raw.trim(); if t.is_empty() { .None } else { .Some(canon_dir_path(t)) } },
+        .None => .None,
+    }
+    if env_cfg is .Some(cfg) {
+        if mono_kit.is_dir_follow(cfg) && has_claude_registry(cfg) && seen.insert(cfg.clone()) {
+            out.push(PlaceTarget { kind: "claude", place: cfg.clone() })
+        }
+    }
+    if out.is_empty() && find_executable_in_path("claude").is_some() {
+        let clean = match env_cfg {
+            .Some(cfg) => cfg.clone(),
+            .None => canon_dir_path(std.path.join_in(.Posix, ctx.home, ".claude")),
+        }
+        out.push(PlaceTarget { kind: "claude", place: move clean })
+    }
+    out
+}
+
+priv fn settings_file_path(place: str) -> str { std.path.join_in(.Posix, place, "settings.json") }
+priv fn known_file_path(place: str) -> str { std.path.join_in(.Posix, std.path.join_in(.Posix, place, "plugins"), "known_marketplaces.json") }
+priv fn installed_file_path(place: str) -> str { std.path.join_in(.Posix, std.path.join_in(.Posix, place, "plugins"), "installed_plugins.json") }
+
+// Follows symlinks (including dangling ones) to the real target file path so atomic rename never replaces a symlink.
+priv fn resolve_write_target(path: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let cur = path.clone()
+    for _ in 0u64..16u64 {
+        let .Some(st) = mono_kit.lstat_opt(cur) else { return cur }
+        if st.kind != std.sys.FileKind.Symlink { return cur }
+        if mono_kit.stat_follow(cur).is_some() {
+            return std.sys.Fs.resolve(cur) catch { e => fail mono_kit.io_err(e) }
+        }
+        let raw_target = std.sys.Fs.read_link(cur) catch { e => fail mono_kit.io_err(e) }
+        if raw_target.starts_with("/") {
+            cur = std.path.normalize_in(.Posix, raw_target)
+        } else {
+            let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => "." }
+            cur = mono_kit.resolve_lexical(parent, raw_target)
+        }
+    }
+    fail mono_kit.err("$path: слишком длинная цепочка символических ссылок")
+}
+
+priv fn read_json_object_strict(path: str) -> (bool, std.json.Value) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if mono_kit.stat_follow(path).is_none() { return (false, std.json.object().finish()) }
+    let text = mono_kit.read_text(path)?
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail mono_kit.err("$path: повреждён JSON; файл не перезаписан"),
+    }
+    if !val.is_object() { fail mono_kit.err("$path: ожидался JSON-объект; файл не перезаписан") }
+    (true, move val)
+}
+
+priv fn json_remove_field(move obj: std.json.Value, key: str) -> std.json.Value fails { mono_kit.CmdError } {
+    match move obj {
+        std.json.Value.Object { keys, values } => {
+            let b = std.json.object()
+            for i in 0u64..keys.len() {
+                if keys[i] != key { b.push(keys[i], values[i]) }
+            }
+            b.finish()
+        },
+        _ => fail mono_kit.err("expected JSON object"),
+    }
+}
+
+priv fn json_object_is_empty(val: std.json.Value) -> bool {
+    match val { std.json.Value.Object { keys, .. } => keys.len() == 0u64, _ => false }
+}
+
+priv fn validate_marketplace_entry(path: str, entry: std.json.Value) fails { mono_kit.CmdError } {
+    if !entry.is_object() { fail mono_kit.err("$path: запись $CLAUDE_MARKETPLACE должна быть объектом; файл не перезаписан") }
+    if entry.get_view("source") is .Some(sv) {
+        let src = sv.to_owned()
+        if !src.is_object() { fail mono_kit.err("$path: поле source записи $CLAUDE_MARKETPLACE должно быть объектом; файл не перезаписан") }
+        let kind = mono_kit.json_str(src, "source") ?? ""
+        let repo = mono_kit.json_str(src, "repo") ?? ""
+        if kind != "github" || repo != CLAUDE_REPO {
+            fail mono_kit.err("$path: неожиданный источник $CLAUDE_MARKETPLACE (ожидался github:$CLAUDE_REPO); файл не перезаписан")
+        }
+    }
+}
+
+priv fn snapshot_pin_file(path: str, is_settings: bool) -> PinSnap needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let (existed, doc) = read_json_object_strict(path)?
+    let (had_container, container) = if is_settings {
+        match doc.get_view("extraKnownMarketplaces") {
+            .Some(v) => {
+                let cv = v.to_owned()
+                if !cv.is_object() { fail mono_kit.err("$path: поле extraKnownMarketplaces должно быть объектом; файл не перезаписан") }
+                (true, move cv)
+            },
+            .None => (false, std.json.object().finish()),
+        }
+    } else { (false, move doc) }
+    match container.get_view(CLAUDE_MARKETPLACE) {
+        .Some(ev) => {
+            let entry = ev.to_owned()
+            validate_marketplace_entry(path, entry)?
+            let (had_source, prev_ref): (bool, Option<std.json.Value>) = match entry.get_view("source") {
+                .Some(sv) => (true, match sv.to_owned().get_view("ref") { .Some(rv) => .Some(rv.to_owned()), .None => .None }),
+                .None => (false, .None),
+            }
+            let prev_auto: Option<std.json.Value> = match entry.get_view("autoUpdate") {
+                .Some(av) => .Some(av.to_owned()),
+                .None => .None,
+            }
+            PinSnap {
+                path: path.clone(), is_settings, existed, had_container,
+                prev_fields: .Some(PinFieldSnap { had_source, prev_ref, prev_auto_update: prev_auto }),
+            }
+        },
+        .None => PinSnap { path: path.clone(), is_settings, existed, had_container, prev_fields: .None },
+    }
+}
+
+@derive(std.Eq)
+priv struct FileStamp {
+    existed: bool,
+    len: u64,
+    mtime_ns: i64,
+    sha256: str,
+}
+
+priv fn read_file_stamp(target: str) -> (FileStamp, Vec<u8>) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    match mono_kit.lstat_opt(target) {
+        .Some(st) => {
+            let bytes = mono_kit.read_bytes(target)?
+            (FileStamp { existed: true, len: st.len, mtime_ns: st.modified.ns, sha256: mono_kit.sha256_bytes(bytes) }, move bytes)
+        },
+        .None => (FileStamp { existed: false, len: 0u64, mtime_ns: 0i64, sha256: "" }, []),
+    }
+}
+
+pub fn update_json_file_cas_with_hook(
+    path: str,
+    transform: |bool, std.json.Value| -> Option<std.json.Value> fails E,
+    before_commit: || fails E,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError, E } {
+    let target = resolve_write_target(path)?
+    let target_os = std.path.OsPath.from_str(target)
+    let is_link = match mono_kit.lstat_opt(path) { .Some(st) => st.kind == std.sys.FileKind.Symlink, .None => false }
+    for attempt in 0u64..JSON_CAS_MAX_ATTEMPTS {
+        let (before, raw_bytes) = read_file_stamp(target)?
+        let doc = if before.existed {
+            let text = std.text.from_utf8(raw_bytes) catch { std.Malformed { .. } => fail mono_kit.err("$path: некорректный UTF-8; файл не перезаписан") }
+            let val = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail mono_kit.err("$path: повреждён JSON; файл не перезаписан") }
+            if !val.is_object() { fail mono_kit.err("$path: ожидался JSON-объект; файл не перезаписан") }
+            move val
+        } else { std.json.object().finish() }
+
+        let next_opt = transform(before.existed, doc)?
+        match move next_opt {
+            .None => {
+                before_commit()?
+                let (pre_rm, _) = read_file_stamp(target)?
+                if pre_rm != before {
+                    if attempt + 1u64 < JSON_CAS_MAX_ATTEMPTS { std.sys.Clock.sleep(std.time.millis(15i64)) }
+                    continue
+                }
+                if !is_link { mono_kit.remove_file_if_exists(target)? }
+                return
+            },
+            .Some(new_doc) => {
+                let mode = match mono_kit.lstat_opt(target) {
+                    .Some(st) => if st.mode != 0u16 { (st.mode & 511u16).to_u32() } else { mono_kit.MODE_FILE_PUBLIC },
+                    .None => mono_kit.MODE_FILE_PUBLIC,
+                }
+                let parent_opt: Option<str> = match (try std.path.parent_in(.Posix, target)) {
+                    .Ok(p) => if !p.is_empty() && p != "." { mono_kit.durable_dir(p)?; .Some(move p) } else { .None },
+                    .Err(_) => .None,
+                }
+                // Order: write temp file next to target + fsync -> final lstat+content check -> immediate rename.
+                let af = std.sys.AtomicFile.create(target, mode) catch { e => fail mono_kit.io_err(e) }
+                let wrote = try af.write_all(std.bytes.of_str(mono_kit.format_json_pretty(new_doc)))
+                if wrote is .Err(e) { af.abort(); fail mono_kit.io_err(e) }
+                let (tmp_os, tmp_fd) = af.into_parts()
+                errdefer { let _ = try std.sys.Fs.remove_os(tmp_os) }
+                let synced = try std.sys.Fs.sync(tmp_fd, std.os.SyncMode.Ordered)
+                std.sys.Fs.close_quiet(move tmp_fd)
+                if synced is .Err(e) { fail mono_kit.io_err(e) }
+                before_commit()?
+                let (pre_commit, _) = read_file_stamp(target)?
+                if pre_commit != before {
+                    let _ = try std.sys.Fs.remove_os(tmp_os)
+                    if attempt + 1u64 < JSON_CAS_MAX_ATTEMPTS { std.sys.Clock.sleep(std.time.millis(15i64)) }
+                    continue
+                }
+                std.sys.Fs.rename_os(tmp_os, target_os) catch { e => fail mono_kit.io_err(e) }
+                if parent_opt is .Some(p) { let _ = try mono_kit.sync_dir(p) }
+                return
+            },
+        }
+    }
+    fail mono_kit.err("$path: файл изменялся параллельно другим процессом ($JSON_CAS_MAX_ATTEMPTS попыток); повторите команду")
+}
+
+priv fn update_json_file_cas(
+    path: str,
+    transform: |bool, std.json.Value| -> Option<std.json.Value> fails E,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError, E } {
+    update_json_file_cas_with_hook(path, transform, || {})?
+}
+
+priv fn pin_marketplace_file(path: str, is_settings: bool, tag: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError } {
+    update_json_file_cas(path, |_, doc| {
+        let container = if is_settings {
+            match doc.get_view("extraKnownMarketplaces") {
+                .Some(v) => {
+                    let cv = v.to_owned()
+                    if !cv.is_object() { fail mono_kit.err("$path: поле extraKnownMarketplaces должно быть объектом; файл не перезаписан") }
+                    cv
+                },
+                .None => std.json.object().finish(),
+            }
+        } else { doc.clone() }
+        let entry = match container.get_view(CLAUDE_MARKETPLACE) {
+            .Some(v) => {
+                let ev = v.to_owned()
+                validate_marketplace_entry(path, ev)?
+                ev
+            },
+            .None => std.json.object().finish(),
+        }
+        let src_base = match entry.get_view("source") {
+            .Some(sv) => sv.to_owned(),
+            .None => {
+                let sb = std.json.object()
+                sb.push("source", std.json.Value.Str { value: "github" })
+                sb.push("repo", std.json.Value.Str { value: CLAUDE_REPO })
+                sb.finish()
+            },
+        }
+        let new_src = mono_kit.json_set_field(move src_base, "ref", std.json.Value.Str { value: tag.clone() })?
+        let entry_1 = mono_kit.json_set_field(move entry, "source", move new_src)?
+        let entry_2 = mono_kit.json_set_field(move entry_1, "autoUpdate", std.json.Value.Bool { value: false })?
+        let new_container = mono_kit.json_set_field(move container, CLAUDE_MARKETPLACE, move entry_2)?
+        let new_doc = if is_settings {
+            mono_kit.json_set_field(doc.clone(), "extraKnownMarketplaces", move new_container)?
+        } else { move new_container }
+        .Some(move new_doc)
+    })?
+}
+
+priv fn restore_pin_snap(snap: PinSnap) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError } {
+    if !snap.existed && mono_kit.stat_follow(snap.path).is_none() { return }
+    update_json_file_cas(snap.path, |_, doc| {
+        let container = if snap.is_settings {
+            match doc.get_view("extraKnownMarketplaces") {
+                .Some(v) => {
+                    let cv = v.to_owned()
+                    if !cv.is_object() { fail mono_kit.err("${snap.path}: поле extraKnownMarketplaces должно быть объектом; файл не перезаписан") }
+                    cv
+                },
+                .None => std.json.object().finish(),
+            }
+        } else { doc.clone() }
+        // Only revert the specific keys we touched (source.ref and autoUpdate), preserving concurrent edits.
+        let updated_container = match snap.prev_fields {
+            .Some(pf) => match container.get_view(CLAUDE_MARKETPLACE) {
+                .Some(ev) => {
+                    let live_entry = ev.to_owned()
+                    if !live_entry.is_object() { fail mono_kit.err("${snap.path}: запись $CLAUDE_MARKETPLACE должна быть объектом; файл не перезаписан") }
+                    let entry_after_src = if pf.had_source {
+                        match live_entry.get_view("source") {
+                            .Some(sv) => {
+                                let live_src = sv.to_owned()
+                                if live_src.is_object() {
+                                    let restored_src = match pf.prev_ref {
+                                        .Some(r) => mono_kit.json_set_field(move live_src, "ref", r.clone())?,
+                                        .None => json_remove_field(move live_src, "ref")?,
+                                    }
+                                    mono_kit.json_set_field(move live_entry, "source", move restored_src)?
+                                } else { move live_entry }
+                            },
+                            .None => move live_entry,
+                        }
+                    } else { json_remove_field(move live_entry, "source")? }
+                    let entry_after_auto = match pf.prev_auto_update {
+                        .Some(av) => mono_kit.json_set_field(move entry_after_src, "autoUpdate", av.clone())?,
+                        .None => json_remove_field(move entry_after_src, "autoUpdate")?,
+                    }
+                    mono_kit.json_set_field(move container, CLAUDE_MARKETPLACE, move entry_after_auto)?
+                },
+                .None => move container,
+            },
+            .None => json_remove_field(move container, CLAUDE_MARKETPLACE)?,
+        }
+        let updated_doc = if snap.is_settings {
+            if !snap.had_container && json_object_is_empty(updated_container) {
+                json_remove_field(doc.clone(), "extraKnownMarketplaces")?
+            } else {
+                mono_kit.json_set_field(doc.clone(), "extraKnownMarketplaces", move updated_container)?
+            }
+        } else { move updated_container }
+        if !snap.existed && json_object_is_empty(updated_doc) { .None } else { .Some(move updated_doc) }
+    })?
+}
+
+priv fn check_pin_matches(path: str, is_settings: bool, expected_tag: str) -> bool needs { std.sys.Fs } {
+    let .Ok((existed, doc)) = (try read_json_object_strict(path)) else { return false }
+    if !existed { return false }
+    let container = if is_settings {
+        match doc.get_view("extraKnownMarketplaces") { .Some(v) => v.to_owned(), .None => return false }
+    } else { doc }
+    let .Some(ev) = container.get_view(CLAUDE_MARKETPLACE) else { return false }
+    let entry = ev.to_owned()
+    let auto_ok = match entry.get_view("autoUpdate") { .Some(av) => av.as_bool() == .Some(false), .None => false }
+    if !auto_ok { return false }
+    let .Some(sv) = entry.get_view("source") else { return false }
+    let src = sv.to_owned()
+    mono_kit.json_str(src, "source") == .Some("github")
+        && mono_kit.json_str(src, "repo") == .Some(CLAUDE_REPO)
+        && mono_kit.json_str(src, "ref") == .Some(expected_tag.clone())
+}
+
+// Shared user-scope plugin item parser for both installed_plugins.json and `claude plugin list --json`.
+priv fn parse_user_plugin_item(item: std.json.Value, require_id: bool) -> Option<ClaudeInstalledEntry> needs { std.sys.Fs } {
+    if require_id && (mono_kit.json_str(item, "id") ?? "") != CLAUDE_PLUGIN_ID { return .None }
+    let proj = mono_kit.json_str(item, "projectPath") ?? ""
+    let scope = mono_kit.json_str(item, "scope") ?? "user"
+    if !proj.is_empty() || scope != "user" { return .None }
+    let ver = mono_kit.json_str(item, "version") ?? ""
+    let ip = mono_kit.json_str(item, "installPath") ?? ""
+    let disk_v = if ip.starts_with("/") {
+        ((try mono_kit.read_text(std.path.join_in(.Posix, ip, "VERSION"))).ok() ?? "").trim()
+    } else { "" }
+    .Some(ClaudeInstalledEntry { version: ver, install_path: ip, disk_version: disk_v })
+}
+
+priv fn read_user_installed_from_registry(place: str) -> Option<ClaudeInstalledEntry> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let path = installed_file_path(place)
+    let (existed, doc) = read_json_object_strict(path)?
+    if !existed { return .None }
+    let .Some(pv) = doc.get_view("plugins") else { return .None }
+    let plugins = pv.to_owned()
+    if !plugins.is_object() { return .None }
+    let .Some(rv) = plugins.get_view(CLAUDE_PLUGIN_ID) else { return .None }
+    match rv.to_owned() {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                if parse_user_plugin_item(items[i], false) is .Some(ent) { return .Some(move ent) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    match mono_kit.stat_follow(path) {
+        .Some(st) => st.kind == std.sys.FileKind.File && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16),
+        .None => false,
+    }
+}
+
+priv fn is_apple_git_shim(candidate: str) -> bool needs { std.sys.Fs } {
+    let .Some(shim_st) = mono_kit.stat_follow("/usr/bin/git") else { return candidate == "/usr/bin/git" }
+    let .Some(cand_st) = mono_kit.stat_follow(candidate) else { return candidate == "/usr/bin/git" }
+    cand_st.dev == shim_st.dev && cand_st.inode == shim_st.inode
+}
+
+priv fn find_git_in_developer_dir(dev_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let t = dev_dir.trim()
+    if t.is_empty() || !t.starts_with("/") { return .None }
+    for rel in [
+        "usr/bin/git",
+        "Contents/Developer/usr/bin/git",
+        "Toolchains/XcodeDefault.xctoolchain/usr/bin/git",
+        "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/git",
+    ] {
+        let cand = std.path.join_in(.Posix, t, rel)
+        if is_executable_file(cand) { return .Some(move cand) }
+    }
+    .None
+}
+
+// Read-only macOS check matching scripts/os-tools.mjs: never runs /usr/bin/git or xcrun.
+priv fn resolve_darwin_developer_git() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !std.os.macos() { return .None }
+    if std.sys.Env.var("DEVELOPER_DIR") is .Some(raw) {
+        let explicit = raw.trim()
+        if !explicit.is_empty() { return find_git_in_developer_dir(explicit) }
+    }
+    let out = mono_kit.run_cmd("/usr/bin/xcode-select", ["-p"], mono_kit.RunOptions { timeout_ms: 5_000u64 }) catch {
+        mono_kit.CmdError { .. } => return .None,
+    }
+    if out.timed_out || out.exit_code != .Some(0u8) { return .None }
+    find_git_in_developer_dir(out.stdout.trim())
+}
+
+priv struct WorkingGitPlan {
+    git_bin: Option<str>,
+    bypassed_shim: bool,
+    first_shim_index: i64,
+    dirs: Vec<str>,
+}
+
+priv fn inspect_working_git_path() -> WorkingGitPlan needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !std.os.macos() {
+        return WorkingGitPlan { git_bin: find_executable_in_path("git"), bypassed_shim: false, first_shim_index: -1i64, dirs: [] }
+    }
+    let path_val = match std.sys.Env.var("PATH") {
+        .Some(v) => v,
+        .None => "/usr/bin:/bin",
+    }
+    if path_val.is_empty() {
+        return WorkingGitPlan { git_bin: .None, bypassed_shim: false, first_shim_index: -1i64, dirs: [] }
+    }
+    let dirs = path_val.split(":")
+    let first_shim_index: i64 = -1i64
+    let dev_checked = false
+    let dev_backed = false
+    for i in 0u64..dirs.len() {
+        let raw_dir = dirs[i]
+        let dir = if raw_dir.is_empty() { (try mono_kit.resolve_abs(".")).ok() ?? "." }
+            else { (try mono_kit.resolve_abs(raw_dir)).ok() ?? raw_dir.clone() }
+        let candidate = std.path.join_in(.Posix, dir, "git")
+        if !is_executable_file(candidate) { continue }
+        if is_apple_git_shim(candidate) {
+            if !dev_checked {
+                dev_backed = resolve_darwin_developer_git().is_some()
+                dev_checked = true
+            }
+            if dev_backed {
+                return WorkingGitPlan { git_bin: .Some(move candidate), bypassed_shim: first_shim_index >= 0i64, first_shim_index, dirs }
+            }
+            if first_shim_index < 0i64 { first_shim_index = i.to_i64() }
+            continue
+        }
+        return WorkingGitPlan { git_bin: .Some(move candidate), bypassed_shim: first_shim_index >= 0i64, first_shim_index, dirs }
+    }
+    WorkingGitPlan { git_bin: .None, bypassed_shim: first_shim_index >= 0i64, first_shim_index, dirs }
+}
+
+priv fn claude_env_with_working_git(place: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let overrides: Vec<(str, str)> = [("CLAUDE_CONFIG_DIR", place.clone())]
+    let plan = inspect_working_git_path()
+    if plan.bypassed_shim && plan.first_shim_index >= 0i64 {
+        if plan.git_bin is .Some(gb) {
+            if (try std.path.parent_in(.Posix, gb)) is .Ok(git_dir) {
+                let next_dirs: Vec<str> = []
+                let insert_at = plan.first_shim_index.to_u64()
+                for i in 0u64..plan.dirs.len() {
+                    if i == insert_at { next_dirs.push(git_dir.clone()) }
+                    next_dirs.push(plan.dirs[i].clone())
+                }
+                overrides.push(("PATH", std.text.join(next_dirs, ":")))
+            }
+        }
+    }
+    mono_kit.env_with_overrides(overrides)
+}
+
+priv fn run_claude(place: str, args: Vec<str>, track: Option<ChildTrack> = .None) -> mono_kit.RunOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let .Some(claude_bin) = find_executable_in_path("claude") else {
+        fail mono_kit.err("команда claude не найдена в PATH")
+    }
+    let env = claude_env_with_working_git(place)
+    let out = run_cmd_interruptible(claude_bin, args, mono_kit.RunOptions { env: .Some(env), timeout_ms: CLAUDE_CMD_TIMEOUT_MS }, track)?
+    if out.timed_out {
+        fail mono_kit.err("превышено время ожидания claude ${std.text.join(args, " ")} в профиле $place")
+    }
+    if out.exit_code != .Some(0u8) {
+        let detail = out.stderr.trim()
+        let msg = if !detail.is_empty() { detail } else { out.stdout.trim() }
+        fail mono_kit.err(if msg.is_empty() {
+            "команда claude ${std.text.join(args, " ")} завершилась с ошибкой в профиле $place"
+        } else {
+            "команда claude ${std.text.join(args, " ")} завершилась с ошибкой в профиле $place: $msg"
+        })
+    }
+    out
+}
+
+priv fn read_user_installed_via_cli(place: str, track: Option<ChildTrack> = .None) -> Option<ClaudeInstalledEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let .Ok(out) = (try run_claude(place, ["plugin", "list", "--json"], track)) else { return .None }
+    let .Ok(val) = (try std.json.Value.parse(out.stdout.trim())) else { return .None }
+    match val {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                if parse_user_plugin_item(items[i], true) is .Some(ent) { return .Some(move ent) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn read_user_installed(place: str, track: Option<ChildTrack> = .None) -> Option<ClaudeInstalledEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    match (try read_user_installed_from_registry(place)) {
+        .Ok(.Some(e)) => .Some(move e),
+        _ => read_user_installed_via_cli(place, track),
+    }
+}
+
+pub fn claude_preflight(targets: Vec<PlaceTarget>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if targets.is_empty() { return .None }
+    if find_executable_in_path("claude").is_none() {
+        return .Some("обнаружены профили Claude Code, но команда claude не найдена в PATH")
+    }
+    let git_plan = inspect_working_git_path()
+    if git_plan.git_bin.is_none() {
+        if git_plan.bypassed_shim {
+            return .Some("для установки плагина Mono в Claude Code нужен рабочий git в PATH (/usr/bin/git — заглушка без инструментов разработчика; полный Xcode не требуется): установите git (`xcode-select --install` или `brew install git`) и повторите команду")
+        }
+        return .Some("для установки плагина Mono в Claude Code нужен рабочий git в PATH (полный Xcode не требуется): установите git и повторите команду")
+    }
+    for t in targets {
+        if (try snapshot_pin_file(settings_file_path(t.place), true)) is .Err(e) { return .Some(e.message) }
+        if (try snapshot_pin_file(known_file_path(t.place), false)) is .Err(e) { return .Some(e.message) }
+        if (try read_json_object_strict(installed_file_path(t.place))) is .Err(e) { return .Some(e.message) }
+    }
+    .None
+}
+
+priv fn snapshot_claude_profile(place: str, releases_root: str) -> ClaudeProfileSnap needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let s_snap = snapshot_pin_file(settings_file_path(place), true)?
+    let k_snap = snapshot_pin_file(known_file_path(place), false)?
+    let installed = read_user_installed_from_registry(place)?
+    let (had_plugin, prev_version, prev_tag): (bool, Option<str>, Option<str>) = match installed {
+        .Some(ent) => {
+            let pv = if !ent.disk_version.is_empty() { ent.disk_version } else { ent.version }
+            let pt: Option<str> = if !pv.is_empty() && (try normalize_version(pv)).is_ok() {
+                .Some("v$pv")
+            } else {
+                let sref: Option<str> = match s_snap.prev_fields { .Some(pf) => match pf.prev_ref { .Some(v) => v.as_str(), .None => .None }, .None => .None }
+                let kref: Option<str> = match k_snap.prev_fields { .Some(pf) => match pf.prev_ref { .Some(v) => v.as_str(), .None => .None }, .None => .None }
+                if sref.is_some() { sref } else { kref }
+            }
+            (true, if pv.is_empty() { .None } else { .Some(move pv) }, pt)
+        },
+        .None => (false, .None, .None),
+    }
+    ClaudeProfileSnap { place: place.clone(), releases_root: releases_root.clone(), settings: s_snap, known: k_snap, had_plugin, prev_version, prev_tag }
+}
+
+priv fn measure_claude_outcome(place: str, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let expected_tag = "v${ctx.version}"
+    let settings_ok = check_pin_matches(settings_file_path(place), true, expected_tag)
+    let known_ok = check_pin_matches(known_file_path(place), false, expected_tag)
+    let pins_ok = settings_ok && known_ok
+    let track: Option<ChildTrack> = .Some(install_child_track(ctx.releases_root, ctx.version, "verify"))
+    match read_user_installed(place, track) {
+        .Some(ent) => {
+            let actual = if !ent.disk_version.is_empty() { ent.disk_version.clone() } else { ent.version.clone() }
+            let ver_ok = ent.version == ctx.version && ent.disk_version == ctx.version && ent.install_path.starts_with("/")
+            let verified = pins_ok && ver_ok
+            let detail: Option<str> = if verified {
+                .None
+            } else {
+                let issues: Vec<str> = []
+                if !ver_ok {
+                    if ent.version != ent.disk_version {
+                        issues.push("версия в реестре '${ent.version}', в VERSION '${ent.disk_version}' (ожидалась ${ctx.version})")
+                    } else {
+                        issues.push("ожидалась версия ${ctx.version}, видно '$actual'")
+                    }
+                }
+                if !settings_ok { issues.push("тег в settings.json не соответствует $expected_tag") }
+                if !known_ok { issues.push("тег в plugins/known_marketplaces.json не соответствует $expected_tag") }
+                .Some(std.text.join(issues, ", "))
+            }
+            PlaceOutcome { kind: "claude", place: place.clone(), expected: ctx.version.clone(), actual, verified, warning: .None, detail }
+        },
+        .None => PlaceOutcome {
+            kind: "claude", place: place.clone(), expected: ctx.version.clone(), actual: "", verified: false, warning: .None,
+            detail: .Some("плагин $CLAUDE_PLUGIN_ID не найден в профиле (ожидалась ${ctx.version})"),
+        },
+    }
+}
+
+priv fn known_has_mono_marketplace(place: str) -> bool needs { std.sys.Fs } {
+    match (try read_json_object_strict(known_file_path(place))) {
+        .Ok((true, doc)) => doc.get_view(CLAUDE_MARKETPLACE).is_some(),
+        _ => false,
+    }
+}
+
+priv fn apply_claude_steps(place: str, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let tag = "v${ctx.version}"
+    let track: Option<ChildTrack> = .Some(install_child_track(ctx.releases_root, ctx.version, "install"))
+    if !known_has_mono_marketplace(place) {
+        let _ = run_claude(place, ["plugin", "marketplace", "add", CLAUDE_REPO], track)?
+    }
+    pin_marketplace_file(settings_file_path(place), true, tag)?
+    pin_marketplace_file(known_file_path(place), false, tag)?
+    let _ = run_claude(place, ["plugin", "marketplace", "update", CLAUDE_MARKETPLACE], track)?
+    let already = read_user_installed_from_registry(place)?.is_some()
+    let verb = if already { "update" } else { "install" }
+    let _ = run_claude(place, ["plugin", verb, CLAUDE_PLUGIN_ID, "--scope", "user"], track)?
+    measure_claude_outcome(place, ctx)
+}
+
+priv fn rollback_claude_profile(snap: ClaudeProfileSnap) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let track: Option<ChildTrack> = .Some(install_child_track(snap.releases_root, snap.prev_version ?? "", "rollback"))
+    let cur = (try read_user_installed_from_registry(snap.place)).ok() ?? .None
+    if snap.had_plugin {
+        let needs_switch = match (cur, snap.prev_version) {
+            (.Some(ent), .Some(pv)) => ent.version != pv || ent.disk_version != pv,
+            (.None, .Some(_)) => true,
+            _ => false,
+        }
+        if needs_switch {
+            if snap.prev_tag is .Some(pt) {
+                if !known_has_mono_marketplace(snap.place) {
+                    let _ = run_claude(snap.place, ["plugin", "marketplace", "add", CLAUDE_REPO], track)?
+                }
+                pin_marketplace_file(settings_file_path(snap.place), true, pt)?
+                pin_marketplace_file(known_file_path(snap.place), false, pt)?
+                let _ = run_claude(snap.place, ["plugin", "marketplace", "update", CLAUDE_MARKETPLACE], track)?
+                let verb = if cur.is_some() { "update" } else { "install" }
+                let _ = run_claude(snap.place, ["plugin", verb, CLAUDE_PLUGIN_ID, "--scope", "user"], track)?
+            }
+        }
+    } else if cur.is_some() {
+        let _ = run_claude(snap.place, ["plugin", "uninstall", CLAUDE_PLUGIN_ID, "--scope", "user"], track)?
+    }
+    restore_pin_snap(snap.settings)?
+    restore_pin_snap(snap.known)?
+
+    // Verify actual version on disk after revert instead of trusting CLI exit code.
+    let after = read_user_installed(snap.place, track)
+    if snap.had_plugin {
+        if snap.prev_version is .Some(pv) {
+            let ok = match after {
+                .Some(ent) => ent.version == pv && ent.disk_version == pv && ent.install_path.starts_with("/"),
+                .None => false,
+            }
+            if !ok {
+                let rem = match after {
+                    .Some(ent) => if !ent.disk_version.is_empty() { ent.disk_version } else { ent.version },
+                    .None => "не установлен",
+                }
+                let recovery = if is_legacy_version_le_0_114(pv) { "mono rollback --version $pv" } else { "mono install $pv" }
+                fail mono_kit.err("профиль ${snap.place} не вернулся на $pv (осталась версия '$rem'); проверьте профиль и выполните `$recovery`")
+            }
+        }
+    } else if after is .Some(ent) {
+        let rem = if !ent.disk_version.is_empty() { ent.disk_version } else { ent.version }
+        fail mono_kit.err("профиль ${snap.place} не очистился при откате (осталась версия '$rem'); удалите плагин командой `CLAUDE_CONFIG_DIR=${snap.place} claude plugin uninstall $CLAUDE_PLUGIN_ID --scope user`")
+    }
+}
+
+pub fn claude_apply(target: PlaceTarget, ctx: PlaceContext, mut snaps: Map<str, ClaudeProfileSnap>) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let snap = match snaps.lookup(target.place) {
+        .Some(existing) => existing,
+        .None => {
+            let fresh = snapshot_claude_profile(target.place, ctx.releases_root)?
+            snaps.insert(target.place.clone(), fresh.clone())
+            move fresh
+        },
+    }
+    match (try apply_claude_steps(target.place, ctx)) {
+        .Ok(out) => out,
+        .Err(e) => {
+            if e.code < 128u8 {
+                if (try rollback_claude_profile(snap)) is .Err(re) {
+                    fail mono_kit.err("${e.message}; откат профиля ${target.place} не завершён: ${re.message}")
+                }
+            }
+            fail e
+        },
+    }
+}
+
+pub fn claude_revert(target: PlaceTarget, snaps: Map<str, ClaudeProfileSnap>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    if snaps.lookup(target.place) is .Some(snap) {
+        rollback_claude_profile(snap)?
+    }
+}
+
+pub fn claude_verify(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    measure_claude_outcome(target.place, ctx)
+}
+
+pub fn claude_project_copy_notes(targets: Vec<PlaceTarget>) -> Vec<str> needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    for t in targets {
+        if t.kind != "claude" { continue }
+        let .Ok((true, doc)) = (try read_json_object_strict(installed_file_path(t.place))) else { continue }
+        let .Some(pv) = doc.get_view("plugins") else { continue }
+        let plugins = pv.to_owned()
+        if !plugins.is_object() { continue }
+        let place_copy = t.place.clone()
+        for plugin_id in [CLAUDE_DEV_PLUGIN_ID, CLAUDE_PLUGIN_ID] {
+            let .Some(rv) = plugins.get_view(plugin_id) else { continue }
+            if rv.to_owned() is std.json.Value.List { items } {
+                for i in 0u64..items.len() {
+                    let item = items[i]
+                    let proj = mono_kit.json_str(item, "projectPath") ?? ""
+                    let scope = mono_kit.json_str(item, "scope") ?? ""
+                    let ip = mono_kit.json_str(item, "installPath") ?? ""
+                    if plugin_id == CLAUDE_DEV_PLUGIN_ID {
+                        let folder = if !proj.is_empty() { proj } else if !ip.is_empty() { ip } else { place_copy }
+                        notes.push("копия проекта $CLAUDE_DEV_PLUGIN_ID в $folder (профиль $place_copy, не изменялась)")
+                    } else if !proj.is_empty() || scope == "project" || scope == "local" {
+                        let folder = if !proj.is_empty() { proj } else if !ip.is_empty() { ip } else { place_copy }
+                        notes.push("плагин уровня проекта $CLAUDE_PLUGIN_ID в $folder (профиль $place_copy, не изменялся)")
+                    }
+                }
+            }
+        }
+    }
+    notes
+}
