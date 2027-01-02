@@ -231,3 +231,130 @@ test "settings_rewrite refuses damaged journal, corrupted defaults, and non-loss
         }
     } }
 }
+
+test "MONO-1552 r1: post-crash edits refuse with code 3 and drop journal; non-object choices.qa and resolve_aliases errors refuse with code 1" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("mono-rewrite-r1-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Env.Test.set("MONO_WORKFLOW_STATE_ROOT", "$root/state")
+
+        // 1a. Crash after journal (before main write) + user edits main -> code 3, both files untouched, journal deleted, next run proceeds normally
+        let (pack1, repo1) = setup_pack_and_repo("$root/b1a", old_shape_json())?
+        let main1 = "$repo1/.agents/mono.config.json"
+        let ch1 = "$repo1/.agents/mono.choices.json"
+        std.sys.write_text(ch1, "{\"design\":{\"tool\":\"wonder\"}}\n")?
+        let j1 = rewrite_journal_file(repo1)?
+        let e1: Vec<str> = []
+        assert (try settings_rewrite_with_hooks(repo1, e1, pack1, || { fail mono_kit.err("crash") }, || {}, || {})).is_err()
+        assert mono_kit.exists_follow(j1)
+        let j1_val = std.json.Value.parse(mono_kit.read_text(j1)?)?
+        assert mono_kit.json_str(j1_val, "main").is_some()
+        let edited_main = old_shape_json().replace("\"projectName\":\"Fixture\"", "\"projectName\":\"Fixture\",\"design\":{\"tool\":\"figma\"}")
+        std.sys.write_text(main1, edited_main)?
+        let e2: Vec<str> = []
+        match (try settings_rewrite(repo1, e2, pack1)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.code == 3u8
+                assert e.message.contains("файлы настроек менялись после прерванной переписи")
+                assert e.message.contains("settings check --repo")
+            },
+        }
+        assert mono_kit.read_text(main1)? == edited_main
+        assert mono_kit.read_text(ch1)? == "{\"design\":{\"tool\":\"wonder\"}}\n"
+        assert !mono_kit.exists_follow(j1)
+        // Next run after journal removal runs as an ordinary rewrite
+        let e3: Vec<str> = []
+        let ok1 = settings_rewrite(repo1, e3, pack1)?
+        assert !ok1.resumed && ok1.removed_choices
+
+        // 1b. Crash after journal (before main write) + user edits choices -> code 3, files untouched, journal deleted
+        let (pack2, repo2) = setup_pack_and_repo("$root/b1b", old_shape_json())?
+        let ch2 = "$repo2/.agents/mono.choices.json"
+        std.sys.write_text(ch2, "{\"design\":{\"tool\":\"wonder\"}}\n")?
+        let j2 = rewrite_journal_file(repo2)?
+        let e4: Vec<str> = []
+        assert (try settings_rewrite_with_hooks(repo2, e4, pack2, || { fail mono_kit.err("crash") }, || {}, || {})).is_err()
+        std.sys.write_text(ch2, "{\"design\":{\"tool\":\"paper\"}}\n")?
+        let e5: Vec<str> = []
+        match (try settings_rewrite(repo2, e5, pack2)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == 3u8 && e.message.contains("менялись после прерванной переписи"),
+        }
+        assert mono_kit.read_text(ch2)? == "{\"design\":{\"tool\":\"paper\"}}\n"
+        assert !mono_kit.exists_follow(j2)
+
+        // 1c. Crash after main write + user edits choices -> code 3, files untouched, journal deleted
+        let (pack3, repo3) = setup_pack_and_repo("$root/b1c", old_shape_json())?
+        let main3 = "$repo3/.agents/mono.config.json"
+        let ch3 = "$repo3/.agents/mono.choices.json"
+        std.sys.write_text(ch3, "{\"design\":{\"tool\":\"wonder\"}}\n")?
+        let j3 = rewrite_journal_file(repo3)?
+        let e6: Vec<str> = []
+        assert (try settings_rewrite_with_hooks(repo3, e6, pack3, || {}, || { fail mono_kit.err("crash") }, || {})).is_err()
+        let main3_after = mono_kit.read_text(main3)?
+        std.sys.write_text(ch3, "{\"design\":{\"tool\":\"figma\"}}\n")?
+        let e7: Vec<str> = []
+        match (try settings_rewrite(repo3, e7, pack3)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == 3u8 && e.message.contains("менялись после прерванной переписи"),
+        }
+        assert mono_kit.read_text(main3)? == main3_after
+        assert mono_kit.read_text(ch3)? == "{\"design\":{\"tool\":\"figma\"}}\n"
+        assert !mono_kit.exists_follow(j3)
+
+        // 1d. Legacy JS journal (no `main` key) when main != output -> code 3, files untouched, journal deleted
+        let (pack4, repo4) = setup_pack_and_repo("$root/b1d", old_shape_json())?
+        let main4 = "$repo4/.agents/mono.config.json"
+        let ch4 = "$repo4/.agents/mono.choices.json"
+        std.sys.write_text(ch4, "{\"design\":{\"tool\":\"wonder\"}}\n")?
+        let j4 = rewrite_journal_file(repo4)?
+        std.sys.Fs.make_dir_all((try std.path.parent_in(.Posix, j4))?)?
+        std.sys.write_text(j4, "{\"repo\":\"$repo4\",\"output\":\"0000\",\"choices\":\"${mono_kit.sha256_str("{\"design\":{\"tool\":\"wonder\"}}\n")}\"}\n")?
+        let orig4 = mono_kit.read_text(main4)?
+        let e8: Vec<str> = []
+        match (try settings_rewrite(repo4, e8, pack4)) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == 3u8 && e.message.contains("менялись после прерванной переписи"),
+        }
+        assert mono_kit.read_text(main4)? == orig4
+        assert mono_kit.exists_follow(ch4)
+        assert !mono_kit.exists_follow(j4)
+
+        // 2. Non-object choices.qa (`null`, `false`, `[]`, `123`) refuses with code 1; check shows reason & no offer; files untouched
+        let (pack5, repo5) = setup_pack_and_repo("$root/b2", old_shape_json().replace("\"deployApproval\":\"risky-only\"", "\"deployApproval\":\"risky-only\",\"qa\":{\"mode\":\"terminal\",\"start\":\"true\",\"ready\":{\"command\":\"pwd\",\"identity\":\"x\"},\"data\":{\"source\":\"synthetic\",\"description\":\"x\"},\"forbiddenActions\":[\"none\"]}"))?
+        let main5 = "$repo5/.agents/mono.config.json"
+        let ch5 = "$repo5/.agents/mono.choices.json"
+        let orig5 = mono_kit.read_text(main5)?
+        for bad_qa in ["{\"qa\":null}\n", "{\"qa\":false}\n", "{\"qa\":[]}\n", "{\"qa\":123}\n"] {
+            std.sys.write_text(ch5, bad_qa)?
+            let chk5 = settings_check(repo5, pack5, .None, .None, .None)?
+            assert chk5.rewrite_offer.is_none()
+            assert chk5.errors.len() >= 1u64
+            assert chk5.errors[0u64].contains(".agents/mono.choices.json") && chk5.errors[0u64].contains("qa")
+            let e9: Vec<str> = []
+            match (try settings_rewrite(repo5, e9, pack5)) {
+                .Ok(_) => assert false,
+                .Err(e) => { assert e.code == 1u8; assert e.message.contains(".agents/mono.choices.json") && e.message.contains("qa") },
+            }
+            assert mono_kit.read_text(main5)? == orig5
+            assert mono_kit.read_text(ch5)? == bad_qa
+        }
+
+        // 3. resolve_aliases error in comparable_view propagates (code 1, files untouched, check offers no rewrite)
+        let (pack6, repo6) = setup_pack_and_repo("$root/b3", "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"deployApproval\":\"risky-only\",\"orchestration\":{\"ship\":{\"greptile\":{\"mode\":\"none\"}}},\"models\":{\"roles\":{\"qa\":{\"engine\":\"claude\",\"model\":\"gpt-latest\"}}}}\n")?
+        let main6 = "$repo6/.agents/mono.config.json"
+        let orig6 = mono_kit.read_text(main6)?
+        let chk6 = settings_check(repo6, pack6, .None, .None, .None)?
+        assert chk6.rewrite_offer.is_none()
+        assert chk6.errors.len() >= 1u64
+        assert chk6.errors[0u64].contains("another family")
+        let e10: Vec<str> = []
+        match (try settings_rewrite(repo6, e10, pack6)) {
+            .Ok(_) => assert false,
+            .Err(e) => { assert e.code == 1u8; assert e.message.contains("another family") },
+        }
+        assert mono_kit.read_text(main6)? == orig6
+    } }
+}

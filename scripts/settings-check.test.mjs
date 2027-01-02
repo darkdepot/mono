@@ -215,6 +215,44 @@ test('S8: rewrite finishes an old-JS journal killed between main and choices and
   assert.equal(after.design.tool, 'wonder');
   assert.equal(after.qa.beforeMerge, false);
   assert.equal(isOldShape(after), false);
+
+  // MONO-1552 r1: old JS journal without `main` when main != output refuses with code 3, deletes journal, leaves settings untouched;
+  // non-object choices.qa (`settings choose --set qa=null`) and resolve_aliases conflict both refuse with code 1 and hide rewrite offer.
+  const fDrift = fixture(t);
+  writeChoice(fDrift.repo, { 'design.tool': 'wonder' });
+  const driftMain = fDrift.bytes();
+  const driftChoices = fs.readFileSync(path.join(fDrift.repo, CHOICES_FILE), 'utf8');
+  const driftJournal = path.join(fDrift.state, 'settings', `rewrite-${digest(path.resolve(fDrift.repo)).slice(0, 16)}.json`);
+  fs.mkdirSync(path.dirname(driftJournal), { recursive: true });
+  fs.writeFileSync(driftJournal, JSON.stringify({ repo: fDrift.repo, output: '0'.repeat(64), choices: digest(driftChoices) }));
+  const driftRes = monoRewrite(fDrift.repo, [], { env: fDrift.env });
+  assert.equal(driftRes.status, 3);
+  assert.match(driftRes.stderr, /файлы настроек менялись после прерванной переписи.*bin\/mono settings check --repo /);
+  assert.equal(fDrift.bytes(), driftMain);
+  assert.equal(fs.readFileSync(path.join(fDrift.repo, CHOICES_FILE), 'utf8'), driftChoices);
+  assert.equal(fs.existsSync(driftJournal), false);
+
+  const fQaNull = fixture(t, oldShape({ qa: { mode: 'terminal', install: [], start: 'true', ready: { command: 'pwd', identity: 'x' }, data: { source: 'synthetic', description: 'x' }, forbiddenActions: ['none'] } }));
+  assert.equal(monoChoose(fQaNull.repo, { qa: null }, { env: fQaNull.env }).status, 0);
+  const qaMainBefore = fQaNull.bytes(), qaChoicesBefore = fs.readFileSync(path.join(fQaNull.repo, CHOICES_FILE), 'utf8');
+  const qaChk = monoCheckJson(fQaNull.repo, [], { env: fQaNull.env });
+  assert.equal(rewriteOffer(qaChk), undefined);
+  assert.ok(qaChk.errors.some(e => e.includes('.agents/mono.choices.json') && e.includes('qa')), qaChk.errors.join('\n'));
+  const qaRw = monoRewrite(fQaNull.repo, [], { env: fQaNull.env });
+  assert.equal(qaRw.status, 1);
+  assert.match(qaRw.stderr, /\.agents\/mono\.choices\.json.*qa/);
+  assert.equal(fQaNull.bytes(), qaMainBefore);
+  assert.equal(fs.readFileSync(path.join(fQaNull.repo, CHOICES_FILE), 'utf8'), qaChoicesBefore);
+
+  const fAliasErr = fixture(t, oldShape({ models: { roles: { qa: { engine: 'claude', model: 'gpt-latest' } } } }));
+  const aliasMainBefore = fAliasErr.bytes();
+  const aliasChk = monoCheckJson(fAliasErr.repo, [], { env: fAliasErr.env });
+  assert.equal(rewriteOffer(aliasChk), undefined);
+  assert.ok(aliasChk.errors.some(e => e.includes('another family')), aliasChk.errors.join('\n'));
+  const aliasRw = monoRewrite(fAliasErr.repo, [], { env: fAliasErr.env });
+  assert.equal(aliasRw.status, 1);
+  assert.match(aliasRw.stderr, /another family/);
+  assert.equal(fAliasErr.bytes(), aliasMainBefore);
 });
 
 test('non-object choices, foreign choice fields, qa.seats, design parts, legacy filename, and failing configs during rewrite', t => {

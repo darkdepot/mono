@@ -124,10 +124,9 @@ pub fn rewrite_plan(main: std.json.Value, choices: Option<std.json.Value>, pack_
         .Some(ch) => {
             if !ch.is_object() { fail mono_kit.err("$choices_name is not a JSON object; fix it by hand first") }
             if obj_get(ch, "qa") is .Some(qa) {
-                if qa.is_object() {
-                    let rest = obj_without(qa, "seats")
-                    .Some(if obj_keys(rest).is_empty() { obj_without(ch, "qa") } else { mono_kit.json_set_field(ch.clone(), "qa", move rest)? })
-                } else { .Some(ch.clone()) }
+                if !qa.is_object() { fail mono_kit.err("в $choices_name поле qa должно быть объектом: поправь или убери его вручную, потом перепись") }
+                let rest = obj_without(qa, "seats")
+                .Some(if obj_keys(rest).is_empty() { obj_without(ch, "qa") } else { mono_kit.json_set_field(ch.clone(), "qa", move rest)? })
             } else { .Some(ch.clone()) }
         },
         .None => .None,
@@ -194,7 +193,7 @@ priv fn qa_recipe_key(config: std.json.Value, pack_root: str) -> std.json.Value 
 }
 
 priv fn comparable_view(config: std.json.Value, defaults: std.json.Value, pack_root: str) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
-    let resolved = match (try resolve_aliases(config, pack_root)) { .Ok((r, _)) => r, .Err(_) => config.clone() }
+    let (resolved, _) = resolve_aliases(config, pack_root)?
     let def_roles = obj_keys(require_obj(require_obj(defaults, "models", "models")?, "roles", "models.roles")?)
     let models_b = std.json.object()
     for host in SETTINGS_HOSTS {
@@ -204,10 +203,8 @@ priv fn comparable_view(config: std.json.Value, defaults: std.json.Value, pack_r
     }
     let qa_b = std.json.object()
     qa_b.push("valid", attempt_json(try { if obj_get(resolved, "qa") is .Some(q) { validate_qa_config(q, resolved)? }; jbool(true) }))
-    qa_b.push("recipe", attempt_json(try { jopt_str(qa_recipe_source(resolved, pack_root)?) }))
-    qa_b.push("digest", attempt_json(try { qa_recipe_key(resolved, pack_root)? }))
-    qa_b.push("beforeMerge", jbool(path_bool(resolved, "qa.beforeMerge") != .Some(false)))
-    qa_b.push("enabled", get_path(resolved, "qa.enabled") ?? std.json.Value.Null)
+    qa_b.push("recipe", attempt_json(try { jopt_str(qa_recipe_source(resolved, pack_root)?) })); qa_b.push("digest", attempt_json(try { qa_recipe_key(resolved, pack_root)? }))
+    qa_b.push("beforeMerge", jbool(path_bool(resolved, "qa.beforeMerge") != .Some(false))); qa_b.push("enabled", get_path(resolved, "qa.enabled") ?? std.json.Value.Null)
     let root = std.json.object()
     root.push("models", models_b.finish()); root.push("delivery", attempt_json(try { delivery_config(resolved, defaults)? }))
     root.push("tester", qa_b.finish()); root.push("reviewBots", attempt_json(try { ship_bot_checks(resolved, defaults)? }))
@@ -248,8 +245,7 @@ pub fn verify_rewrite_plan(before: std.json.Value, after: std.json.Value, pack_r
 pub fn render_rewrite_offer(name: str, offer: RewriteOffer, repo: str, choices_rel: str, pack_root: str) -> str {
     let p = offer.plan
     let lines: Vec<str> = ["Настройки $name старого вида, всё работает. Предлагаю обновить, было / станет:"]
-    let dep: Vec<str> = []
-    let empty: Vec<str> = []
+    let dep: Vec<str> = []; let empty: Vec<str> = []
     for (f, k) in p.removed { if k == "empty" { empty.push(field_label(f)) } else if f != "models.pairingAccepted" { dep.push(field_label(f)) } }
     if !dep.is_empty() { lines.push("- убрать устаревшие поля: ${std.text.join(dep, ", ")};") }
     if p.pairs > 0u64 { lines.push("- убрать записи пар моделей (${p.pairs}): пак их больше не проверяет;") }
@@ -265,9 +261,7 @@ pub fn render_rewrite_offer(name: str, offer: RewriteOffer, repo: str, choices_r
         lines.push("- отдельно: роли, записанные моделью, равной стандарту: ${std.text.join(sl, ", ")}; оставляю закреплёнными, скажи, если перевести их на «следует за паком»;")
     }
     if !offer.failing.is_empty() { lines.push("- файл и сейчас не проходит проверку (${std.text.join(offer.failing, "; ")}); перепись этого не меняет;") }
-    lines.push("Модели, глубина, сроки, тестировщик и бот после обновления те же. Если пак стоит ещё на других компьютерах, сначала обнови его там. Обновить?")
-    lines.push("")
-    lines.push("Для агента (владельцу не показывай): покажи текст выше владельцу как есть; ответ на каждый пункт даёт только он, ты за него не отвечаешь, оркестратор тоже.")
+    lines.push("Модели, глубина, сроки, тестировщик и бот после обновления те же. Если пак стоит ещё на других компьютерах, сначала обнови его там. Обновить?\n\nДля агента (владельцу не показывай): покажи текст выше владельцу как есть; ответ на каждый пункт даёт только он, ты за него не отвечаешь, оркестратор тоже.")
     let follow_hint = if !p.standard.is_empty() { " [--follow <роли>, только по «да» на пункт о ролях, равных стандарту]" } else { "" }
     lines.push("- «да» на обновление: ${shell_word(std.path.join_in(.Posix, pack_root, "bin/mono"))} settings rewrite --repo ${shell_word(repo)}$follow_hint")
     lines.push("- без ответа владельца ничего не запускай.")
@@ -282,14 +276,13 @@ pub fn rewrite_journal_file(repo: str) -> str needs { std.sys.Fs, std.sys.Env } 
     std.path.join_in(.Posix, mono_kit.resolve_abs(root)?, "settings/rewrite-${mono_kit.sha256_str(mono_kit.resolve_abs(repo)?)[0u64..16u64]}.json")
 }
 
-priv fn read_journal(file: str) -> Option<(str, str)> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+priv fn read_journal(file: str) -> Option<(Option<str>, str, str)> needs { std.sys.Fs } fails { mono_kit.CmdError } {
     let .Some(bytes) = read_bytes_opt(file)? else { return .None }
     let text = std.text.from_utf8(bytes) catch { _ => fail mono_kit.err("журнал переписи $file не прочитан: некорректный UTF-8") }
     let val = std.json.Value.parse(text) catch { e => fail mono_kit.err("журнал переписи $file не прочитан: invalid JSON at ${e.offset()}") }
-    let (.Some(out), .Some(ch)) = (mono_kit.json_str(val, "output"), mono_kit.json_str(val, "choices")) else {
-        fail mono_kit.err("журнал переписи $file не прочитан: повреждена структура журнала")
-    }
-    .Some((move out, move ch))
+    let (j_main, out_opt, ch_opt) = (mono_kit.json_str(val, "main"), mono_kit.json_str(val, "output"), mono_kit.json_str(val, "choices"))
+    if (obj_has(val, "main") && j_main.is_none()) || out_opt.is_none() || ch_opt.is_none() { fail mono_kit.err("журнал переписи $file не прочитан: повреждена структура журнала") }
+    .Some((move j_main, out_opt ?? "", ch_opt ?? ""))
 }
 
 priv fn settings_pack_digest(pack_root: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
@@ -305,25 +298,33 @@ pub fn settings_rewrite_with_hooks(
     after_journal: || fails E, after_main_write: || fails E, after_choices_remove: || fails E,
 ) -> RewriteResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError, E } {
     let repo = mono_kit.resolve_abs(repo_raw)?
-    let snap = settings_snapshot(repo, .Some(pack_root.clone()))?
     let pack_digest = settings_pack_digest(pack_root)?
     let journal = rewrite_journal_file(repo)?
-    let lock_file = settings_lock_file(snap.main_file)
-    if read_journal(journal)? is .Some((j_out, j_ch)) {
-        if mono_kit.sha256_bytes(snap.main_bytes) == j_out {
-            let need_rm = match snap.choices_bytes { .Some(cb) => mono_kit.sha256_bytes(cb) == j_ch, .None => false }
-            if need_rm || snap.choices_bytes.is_none() {
-                let guard = mono_kit.acquire_lock(lock_file, lock_opts())?
-                defer guard.release()
-                if !verify_unchanged(snap, pack_root, pack_digest, if need_rm { snap.choices_file.clone() } else { snap.main_file.clone() })? {
-                    fail mono_kit.err_code(3u8, CHANGED_ERR)
-                }
-                if need_rm { std.sys.Fs.remove(snap.choices_file) catch { e => fail mono_kit.io_err(e) }; after_choices_remove()? }
+    let lock_file = settings_lock_file(config_file(repo))
+    let snap_opt: Option<SettingsSnapshot> = .None
+    if mono_kit.lstat_opt(journal).is_some() {
+        let guard = mono_kit.acquire_lock(lock_file, lock_opts())?
+        defer guard.release()
+        if read_journal(journal)? is .Some((j_main, j_out, j_ch)) {
+            let live = settings_snapshot(repo, .Some(pack_root.clone()))?
+            let main_h = mono_kit.sha256_bytes(live.main_bytes)
+            let ch_h: Option<str> = match live.choices_bytes { .Some(cb) => .Some(mono_kit.sha256_bytes(cb)), .None => .None }
+            let ch_same = ch_h == .Some(j_ch.clone())
+            if main_h == j_out && (ch_same || ch_h.is_none()) {
+                if !verify_unchanged(live, pack_root, pack_digest, if ch_same { live.choices_file.clone() } else { live.main_file.clone() })? { fail mono_kit.err_code(3u8, CHANGED_ERR) }
+                if ch_same { std.sys.Fs.remove(live.choices_file) catch { e => fail mono_kit.io_err(e) }; after_choices_remove()? }
                 mono_kit.remove_file_if_exists(journal)?
-                return RewriteResult { file: snap.main_file, resumed: true, removed_choices: need_rm, follow: [], bytes: snap.main_bytes.len() }
+                return RewriteResult { file: live.main_file, resumed: true, removed_choices: ch_same, follow: [], bytes: live.main_bytes.len() }
             }
+            if !(j_main == .Some(main_h) && ch_same) {
+                mono_kit.remove_file_if_exists(journal)?
+                let chk = "${shell_word(std.path.join_in(.Posix, pack_root, "bin/mono"))} settings check --repo ${shell_word(repo)}"
+                fail mono_kit.err_code(3u8, "файлы настроек менялись после прерванной переписи: посмотри разницу заново ($chk) и повтори")
+            }
+            snap_opt = .Some(move live)
         }
     }
+    let snap = match move snap_opt { .Some(s) => s, .None => settings_snapshot(repo, .Some(pack_root.clone()))? }
     let defaults = pack_defaults(pack_root)?
     if !is_old_shape(snap.main, defaults)? && snap.choices_bytes.is_none() { fail mono_kit.err_code(3u8, "файл уже нового вида: переписывать нечего") }
     let plan = rewrite_plan(snap.main, snap.choices, pack_root, rel_agents(snap.choices_file))?
@@ -342,19 +343,16 @@ pub fn settings_rewrite_with_hooks(
     errdefer { let _ = (try std.sys.Fs.remove_os(tmp_cleanup)).is_ok() }
     if snap.choices_bytes is .Some(cb) {
         let jb = std.json.object()
-        jb.push("repo", jstr(repo)); jb.push("output", jstr(mono_kit.sha256_bytes(output_bytes)))
-        jb.push("choices", jstr(mono_kit.sha256_bytes(cb))); jb.push("at", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
+        jb.push("repo", jstr(repo)); jb.push("main", jstr(mono_kit.sha256_bytes(snap.main_bytes)))
+        jb.push("output", jstr(mono_kit.sha256_bytes(output_bytes))); jb.push("choices", jstr(mono_kit.sha256_bytes(cb)))
+        jb.push("at", jstr(std.time.format_rfc3339(std.sys.Clock.wall())))
         mono_kit.write_atomic_bytes(journal, std.bytes.of_str(mono_kit.format_json_pretty(jb.finish())))?
         after_journal()?
     }
     if !verify_unchanged(snap, pack_root, pack_digest, snap.main_file)? {
-        if snap.choices_bytes.is_some() { let _ = (try mono_kit.remove_file_if_exists(journal)).is_ok() }
-        fail mono_kit.err_code(3u8, CHANGED_ERR)
+        if snap.choices_bytes.is_some() { let _ = (try mono_kit.remove_file_if_exists(journal)).is_ok() }; fail mono_kit.err_code(3u8, CHANGED_ERR)
     }
-    if (try staged_main.commit()) is .Err(e) {
-        if snap.choices_bytes.is_some() { let _ = (try mono_kit.remove_file_if_exists(journal)).is_ok() }
-        fail e
-    }
+    if (try staged_main.commit()) is .Err(e) { if snap.choices_bytes.is_some() { let _ = (try mono_kit.remove_file_if_exists(journal)).is_ok() }; fail e }
     after_main_write()?
     if snap.choices_bytes is .Some(cb) {
         if read_bytes_opt(snap.main_file)? != .Some(output_bytes.clone()) || read_bytes_opt(snap.choices_file)? != .Some(cb.clone()) {
