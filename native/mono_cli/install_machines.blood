@@ -368,7 +368,7 @@ pub fn kill_tracked_ssh_groups(releases_root: str) needs { std.sys.Fs, std.sys.E
                     if pid > 0u64 && !rec_start.is_empty() && is_pid_alive(pid) {
                         let live_start = probe_pid_lstart(pid)
                         if live_start == .Some(rec_start) {
-                            if (try mono_kit.run_cmd("/bin/sh", ["-c", "kill -9 -- -\"$$1\" \"$$1\" 2>/dev/null || :", "_", "$pid"], mono_kit.RunOptions { timeout_ms: 5_000u64 })) is .Err(_) { () }
+                            if (try mono_kit.run_cmd("/bin/sh", ["-c", "kill -9 -\"$$1\" \"$$1\" 2>/dev/null || :", "_", "$pid"], mono_kit.RunOptions { timeout_ms: 5_000u64 })) is .Err(_) { () }
                         }
                     }
                 }
