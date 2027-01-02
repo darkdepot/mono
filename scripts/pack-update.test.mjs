@@ -1,15 +1,18 @@
 import './test-fixtures/orphan-guard.mjs';
 import './test-fixtures/decision-home.mjs';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { resolveNativeBin } from './mono-parity.mjs';
 import { enqueueUpdateEverywhere, formatUpdateSummary, parsePackUpdateArgs, readUpdateStatusEverywhere } from './pack-update.mjs';
 import { atomicJson } from './runtime.mjs';
 
+const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const PACK_UPDATE_SCRIPT = fileURLToPath(new URL('./pack-update.mjs', import.meta.url));
 const COMMIT_A = 'a'.repeat(40);
 const COMMIT_B = 'b'.repeat(40);
@@ -501,4 +504,114 @@ test('round-1 review: status with machines.json handles failed machine, direct-i
   assert.equal(stAfterOk.installedEverywhere, true);
   assert.equal(stAfterOk.machines.length, 1);
   assert.equal(stAfterOk.machines[0].outcome, 'installed');
+});
+
+test('round-2 safety net: kill -9 mid-remote-dispatch clears stale .machines-status.json so status does not report installedEverywhere=true', async t => {
+  const nativeEnv = resolveNativeBin({ label: 'pack-update', direct: true });
+  const nativeBin = nativeEnv.bin;
+  if (!nativeBin) {
+    t.skip(nativeEnv.skipReason || 'native mono binary unavailable');
+    return;
+  }
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-k9-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const home = path.join(tmp, 'home');
+  const fakeBin = path.join(tmp, 'fake-bin');
+  const mirror = path.join(tmp, 'mirror');
+  const root = path.join(tmp, 'product');
+  const releases = path.join(home, '.mono', 'releases');
+  const relDir = path.join(releases, COMMIT_A);
+  fs.mkdirSync(path.join(home, '.codex', 'skills'), { recursive: true });
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.mkdirSync(path.join(mirror, 'v0.116.0'), { recursive: true });
+  fs.mkdirSync(root, { recursive: true });
+
+  // Build valid 0.116.0 release manifest + tarball in mirror and pre-install it locally
+  const verBuf = Buffer.from('0.116.0\n');
+  const skillBuf = Buffer.from('# v116\n');
+  const blobSha = buf => crypto.createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
+  const core = {
+    schema: 1, tag: 'v0.116.0', version: '0.116.0', commit: COMMIT_A,
+    tree: 'a'.repeat(40), algorithm: 'sha1', surfaceRevision: 6,
+    entryPaths: { skills: 'skills', versionFile: 'VERSION' },
+    files: {
+      VERSION: { mode: '100644', hash: blobSha(verBuf) },
+      'skills/idea/SKILL.md': { mode: '100644', hash: blobSha(skillBuf) },
+    },
+  };
+  const canonical = v => Array.isArray(v) ? `[${v.map(canonical).join(',')}]`
+    : v && typeof v === 'object' ? `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`
+    : JSON.stringify(v);
+  const manifest = { ...core, manifestSha256: crypto.createHash('sha256').update(canonical(core)).digest('hex') };
+  const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
+  fs.writeFileSync(path.join(mirror, 'v0.116.0', 'mono-0.116.0-manifest.json'), manifestText);
+
+  const stage = path.join(tmp, 'stage');
+  fs.mkdirSync(path.join(stage, 'skills', 'idea'), { recursive: true });
+  fs.writeFileSync(path.join(stage, 'VERSION'), verBuf);
+  fs.writeFileSync(path.join(stage, 'skills', 'idea', 'SKILL.md'), skillBuf);
+  const archivePath = path.join(mirror, 'v0.116.0', 'mono-0.116.0-pack.tar.gz');
+  execFileSync('tar', ['-czf', archivePath, '-C', stage, 'VERSION', 'skills/idea/SKILL.md']);
+  const sha = buf => crypto.createHash('sha256').update(buf).digest('hex');
+  fs.writeFileSync(
+    path.join(mirror, 'v0.116.0', 'SHA256SUMS.txt'),
+    `${sha(Buffer.from(manifestText))}  mono-0.116.0-manifest.json\n${sha(fs.readFileSync(archivePath))}  mono-0.116.0-pack.tar.gz\n`,
+  );
+
+  // Pre-seed installed release + current.json + stale allOk:true .machines-status.json
+  fs.mkdirSync(path.join(relDir, 'skills', 'idea'), { recursive: true });
+  fs.writeFileSync(path.join(relDir, 'VERSION'), verBuf);
+  fs.writeFileSync(path.join(relDir, 'skills', 'idea', 'SKILL.md'), skillBuf);
+  atomicJson(path.join(relDir, 'release-manifest.json'), { ...manifest, installer: 'mono' });
+  atomicJson(path.join(releases, 'current.json'), {
+    schema: 1, sequence: 1, version: '0.116.0', commit: COMMIT_A, packRoot: relDir,
+  });
+  fs.symlinkSync(path.join(relDir, 'skills'), path.join(home, '.codex', 'skills', 'mono'));
+  const msFile = path.join(releases, '.machines-status.json');
+  atomicJson(msFile, {
+    schema: 1, version: '0.116.0', commit: COMMIT_A, action: 'install', allOk: true,
+    machines: [{ name: 'second-mac', outcome: 'installed', version: '0.116.0', places: [], reason: '' }],
+  });
+  atomicJson(path.join(home, '.mono', 'machines.json'), [{ ssh: 'second-mac', args: [], path: '' }]);
+
+  const codexStub = path.join(fakeBin, 'codex');
+  fs.writeFileSync(codexStub, '#!/bin/sh\necho codex\n', { mode: 0o755 });
+  const sshPidFile = path.join(tmp, 'ssh.pid');
+  const sshReadyFile = path.join(tmp, 'ssh.ready');
+  const sshStub = path.join(fakeBin, 'ssh');
+  fs.writeFileSync(sshStub, `#!/bin/sh\nprintf '%s\\n' "$$" > '${sshPidFile}'\nprintf 'ready\\n' > '${sshReadyFile}'\nsleep 30\n`, { mode: 0o755 });
+
+  // Before dispatch starts, status reads the stale allOk:true record
+  const before = await readUpdateStatusEverywhere(root, null, { home, env: { HOME: home } });
+  assert.equal(before.installedEverywhere, true);
+
+  const child = spawn(nativeBin, ['install', '0.116.0', '--base-url', `file://${mirror}`], {
+    env: {
+      HOME: home,
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      TMPDIR: tmp,
+      MONO_VERSION: '0.116.0',
+      MONO_PACK_ROOT: REPO_ROOT,
+    },
+    stdio: 'ignore',
+  });
+  const deadline = Date.now() + 25_000;
+  while (!fs.existsSync(sshReadyFile) && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 40));
+  }
+  assert.equal(fs.existsSync(sshReadyFile), true, 'fake ssh should have started during remote dispatch');
+  child.kill('SIGKILL');
+  await new Promise(r => child.once('exit', r));
+  if (fs.existsSync(sshPidFile)) {
+    const spid = Number(fs.readFileSync(sshPidFile, 'utf8').trim());
+    if (Number.isInteger(spid) && spid > 0) {
+      try { process.kill(spid, 'SIGKILL'); } catch {}
+    }
+  }
+
+  const afterKill = await readUpdateStatusEverywhere(root, null, { home, env: { HOME: home } });
+  assert.equal(afterKill.installedEverywhere, false);
+  assert.equal(afterKill.state, 'unknown');
+  assert.match(afterKill.reason, /mono install 0\.116\.0/);
 });

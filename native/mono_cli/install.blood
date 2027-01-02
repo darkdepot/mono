@@ -788,7 +788,7 @@ priv fn ensure_self_binary_cached(
                                     if (try mono_kit.read_bytes(resolved)) is .Ok(data) {
                                         let ok_to_copy = match expected_opt {
                                             .Some(exp) => mono_kit.sha256_bytes(data) == exp,
-                                            .None => is_dev_build,
+                                            .None => false,
                                         }
                                         if ok_to_copy {
                                             let _ = try mono_kit.write_atomic_bytes(bin_path, data, MODE_EXEC, true)
@@ -820,7 +820,7 @@ priv fn ensure_self_binary_cached(
     }
 }
 
-priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_https: bool, raw_args: Vec<str>, prompt_agy_yes: bool, watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+priv fn delegate_to_version(self_ver: str, target_ver: str, mh: str, base_url: str, strict_https: bool, raw_args: Vec<str>, prompt_agy_yes: bool, watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     check_interrupted(watcher)?
     if std.sys.Env.var("MONO_INSTALL_DELEGATED") == .Some(target_ver.clone()) { fail mono_kit.err("повторная делегация установки версии $target_ver") }
     let platform = detect_platform()?
@@ -850,11 +850,18 @@ priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_http
     }
     check_interrupted(watcher)?
     log_step("install", "передаём установку программе Mono $target_ver…")
-    let child_env = if prompt_agy_yes {
-        mono_kit.env_with_overrides([("MONO_VERSION", target_ver.clone()), ("MONO_INSTALL_DELEGATED", target_ver.clone()), ("MONO_INSTALL_AGY_PROMPT", "1")])
+    let releases_root = std.path.join_in(.Posix, mh, "releases")
+    let env_set: Vec<(str, str)> = [("MONO_VERSION", target_ver.clone()), ("MONO_INSTALL_DELEGATED", target_ver.clone())]
+    let env_unset: Vec<str> = []
+    if prompt_agy_yes { env_set.push(("MONO_INSTALL_AGY_PROMPT", "1")) } else { env_unset.push("MONO_INSTALL_AGY_PROMPT") }
+    if self_ver != "unknown" && compare_semver(self_ver, target_ver) > 0i32 {
+        if find_caller_pack_root(releases_root, self_ver) is .Some(caller_root) {
+            env_set.push(("MONO_CALLER_PACK_ROOT", move caller_root))
+        }
     } else {
-        mono_kit.env_with_overrides([("MONO_VERSION", target_ver.clone()), ("MONO_INSTALL_DELEGATED", target_ver.clone())], ["MONO_INSTALL_AGY_PROMPT"])
+        env_unset.push("MONO_CALLER_PACK_ROOT")
     }
+    let child_env = mono_kit.env_with_overrides(env_set, env_unset)
     if !std.sys.allows_native_spawn() {
         let full_args: Vec<str> = ["install"]
         for a in raw_args { full_args.push(a.clone()) }
@@ -867,7 +874,6 @@ priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_http
     std.sys.arg(mut cmd, "install")
     for a in raw_args { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(child_env)
-    let releases_root = std.path.join_in(.Posix, mh, "releases")
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
     let child_pid = child.pid().to_u64()
     let child_start = probe_pid_lstart(child_pid)
@@ -1076,7 +1082,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
             .None => if std.sys.Env.var("MONO_INSTALL_AGY_PROMPT") == .Some("1") { true } else { prompt_agy_first_install(home, pointer_path) },
         }
         if self_ver != target_ver {
-            return delegate_to_version(target_ver, mh, base_url, strict_https, raw_args, args.antigravity.is_none() && include_agy, watcher)?
+            return delegate_to_version(self_ver, target_ver, mh, base_url, strict_https, raw_args, args.antigravity.is_none() && include_agy, watcher)?
         }
     } else if std.sys.Env.var("MONO_RELEASE_BASE_URL") is .Some(u) {
         let t = u.trim()
