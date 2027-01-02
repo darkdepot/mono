@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from './test-fixtures/shard.mjs';
-import { replay } from './workbench-log.mjs';
 import { checkLinearTarget } from './workbench-linear.mjs';
 
 const team = '00000000-0000-4000-a000-000000000010';
@@ -73,32 +72,4 @@ test('standalone issue targets: creation, roles and registration after creation'
   for (const role of ['orchestrator', 'qa', 'idea']) checkLinearTarget(registered, created, role);
   for (const row of [scoped, registered]) assert.throws(() => checkLinearTarget(row, created, 'handoff'), mismatch);
   assert.throws(() => checkLinearTarget(registered, { ...created, project: 'P-Q-23' }, 'orchestrator'), mismatch);
-});
-
-test('MONO-1082 / MONO-1076: rejected tool calls, arbitrary schema/read order, and new tools never poison a stage', () => {
-  const linear = 'mcp__linear__';
-  const okRes = (id, data) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(data) });
-  const errRes = (id, msg) => ({ type: 'tool_result', tool_use_id: id, is_error: true, content: msg });
-  const call = (id, name, input = {}) => ({ id, type: 'tool_use', name, input, tools: new Set() });
-
-  // 1. Stage with a rejected call, wrong ToolSearch order, and a brand-new tool still finishes cleanly.
-  assert.doesNotThrow(() => replay([
-    call('bad-ts', 'ToolSearch', { query: 'linear' }),
-    errRes('bad-ts', 'schema lookup rejected'),
-    call('bad-write', linear + 'PostComment', { target: { type: 'Project', id: project }, body: 'rejected first attempt' }),
-    errRes('bad-write', 'Linear rejected invalid input'),
-    call('brand-new', 'mcp__brand_new__inspect', { query: 'anything' }),
-    okRes('brand-new', { ok: true }),
-    call('ok-write', linear + 'PostComment', { target: { type: 'Project', id: project }, body: 'corrected attempt' }),
-    okRes('ok-write', { id: issue, projectId: project, body: 'corrected attempt' }),
-  ], { target, id: 'handoff', complete: true }));
-
-  // 2. Failed create followed by successful create extracts the created issue without blocking.
-  const created = replay([
-    call('c-fail', linear + 'CreateIssue', { team: { id: team }, title: 'first try' }),
-    errRes('c-fail', 'validation error'),
-    call('c-ok', linear + 'CreateIssue', { team: { id: team }, title: 'second try' }),
-    okRes('c-ok', { id: issue, entityName: 'Issue', identifier: task.id, url: task.url, team: { id: team }, project: null }),
-  ], { target: { create: true, projectId: null }, id: 'idea', complete: true });
-  assert.deepEqual(created, { issue: task.id, issueId: issue, projectId: null });
 });

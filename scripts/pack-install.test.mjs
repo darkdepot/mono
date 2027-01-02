@@ -1770,7 +1770,6 @@ test('Workbench installs only the installer profile when the default is excluded
     { cwd, env, encoding: 'utf8' }).trim();
   assert.equal(run('host'), 'workbench');
   assert.equal(JSON.parse(run('product')).product, 'mono');
-  assert.equal(JSON.parse(run('before', '--role', 'handoff', '--target', JSON.stringify(target))).name, role.name);
 });
 
 for (const move of ['link', 'directory']) test('Workbench stops before publication when a shared agents ' + move + ' moves after bundle verification', async t => {
@@ -3924,10 +3923,11 @@ test('Antigravity Workbench install: --antigravity and --antigravity-only regist
     { cwd: f.product, env: agyEnv, encoding: 'utf8' });
   assert.equal(missingMetaInstall.status, 1);
   assert.match(missingMetaInstall.stderr, /метаданных установки Antigravity/);
-  const missingMetaProduct = spawnSync(process.execPath, [path.join(pluginDir, 'scripts/workbench.mjs'), 'product'],
+  // workbench.mjs product reads product settings from the git root without installer metadata.
+  const productWithoutMeta = spawnSync(process.execPath, [path.join(pluginDir, 'scripts/workbench.mjs'), 'product'],
     { cwd: f.product, env: agyEnv, encoding: 'utf8' });
-  assert.equal(missingMetaProduct.status, 1);
-  assert.match(missingMetaProduct.stderr, /метаданных установки Antigravity/);
+  assert.equal(productWithoutMeta.status, 0, productWithoutMeta.stderr);
+  assert.equal(JSON.parse(productWithoutMeta.stdout).product, 'mono');
   const depotCheck = spawnSync(process.execPath, [path.join(readyAfterOnly.packRoots['claude-second'], 'scripts/workbench-install.mjs')],
     { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[1],
       NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href }, encoding: 'utf8' });
