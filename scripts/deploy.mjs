@@ -370,8 +370,8 @@ export async function runDeploy(command, request, clock = {}) {
         shipHead = request.head;
       } else {
         need(false, mergePr.merged
-          ? `head changed: merged PR #${mergeBinding.pr} has head ${mergePr.head?.sha ?? 'unknown'}, Ship certificate has ${request.head}; back to Ship`
-          : 'head changed; back to Ship');
+          ? `head changed: merged PR #${mergeBinding.pr} has head ${mergePr.head?.sha ?? 'unknown'}, Ship certificate has ${request.head}; повторите проверки и ревью на новом коммите`
+          : 'head changed; повторите проверки и ревью на новом коммите');
       }
       need(mergePr.state === 'open' || mergePr.merged === true, 'PR is not open');
       runFile = path.join(deployDir, `${runHead}.json`);
@@ -952,7 +952,7 @@ export async function runDeploy(command, request, clock = {}) {
           await flagMatches(target, !rb || rb.phase === 'awaiting-prod');
         }
         if (rb) {
-          need(request.fix === rb.issue && request.issue === rb.issue, 'product on rollback; only recorded repair Issue allowed');
+          need(request.fix === rb.issue && request.issue === rb.issue, `product on rollback; only recorded repair Issue allowed (--fix ${rb.issue || '<ключ задачи починки>'})`);
           const attempt = { issue: request.issue, pr: binding.pr, head: runHead };
           const boundRun = rb.fix && path.join(path.dirname(runFile), `${rb.fix.head}.json`);
           const unmergedBinding = rb.fix && rb.fix.issue === attempt.issue && rb.fix.pr === attempt.pr
@@ -1000,8 +1000,8 @@ export async function runDeploy(command, request, clock = {}) {
           }
         }
         const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, 0);
-        need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; back to Ship');
-        need(pr.draft !== true && snapshot.isDraft !== true, 'PR is still a draft; back to Ship');
+        need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; повторите проверки и ревью на новом коммите');
+        need(pr.draft !== true && snapshot.isDraft !== true, 'PR is still a draft; снимите черновик и повторите проверки и ревью на актуальном коммите');
         const bots = shipBotChecks(config);
         if (typeof request.checkSnapshot === 'function') {
           const block = request.checkSnapshot(snapshot, bots);
@@ -1046,7 +1046,7 @@ export async function runDeploy(command, request, clock = {}) {
           const reason = 'final PR remarks read failed: PR head or state incomplete in GitHub response; repeat deploy merge';
           return { state: 'waiting-remarks', outcome: null, reason, lines: [reason] };
         }
-        need(publications.pr.head.sha === request.head && publications.pr.state === 'open' && publications.pr.draft !== true, 'head changed, PR closed, or PR is draft; back to Ship');
+        need(publications.pr.head.sha === request.head && publications.pr.state === 'open' && publications.pr.draft !== true, 'head changed, PR closed, or PR is draft; повторите проверки и ревью на новом коммите');
         const prData = { snapshot, ...publications };
         const refusal = mergeRemarkRefusal(prData, request, binding, bots);
         need(!refusal, refusal);
@@ -1186,7 +1186,7 @@ export async function runDeploy(command, request, clock = {}) {
       const foreignRollback = filesIn(path.join(request.root, 'landing/rollback'))
         .map(file => readJson(file))
         .find(rb => rb.head !== run.head && rb.fix?.head !== run.head);
-      need(!foreignRollback, 'product on rollback; only recorded repair Issue allowed');
+      need(!foreignRollback, `product on rollback; only recorded repair Issue allowed (--fix ${foreignRollback?.issue || '<ключ задачи починки>'})`);
     }
     const currentChecks = t => isCommandTarget(t) ? t.checks.slice(t.proof?.checksFrom ?? 0) : t.checks;
     const latest = (t, id, surface, kind) => currentChecks(t).filter(check => check.id === id && check.surface === surface && check.kind === kind).at(-1);

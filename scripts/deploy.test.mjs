@@ -9,7 +9,6 @@ import { standalone, startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip, parseDeployCli } from './deploy.mjs';
 import { affected, validateDeployConfig, ciVerificationTargetRefusal } from './deploy-config.mjs';
-import { collectRemarks, requestRemark } from './ship-pr.mjs';
 import { digest, readJson, sha256File, withLock } from './runtime.mjs';
 import { packDefaults } from './settings.mjs';
 import { evaluateShip, readShipSnapshot } from './pr-checks.mjs';
@@ -2135,7 +2134,7 @@ test('MONO-777 review: rerun-green never downgrades local, A->B->C shared local 
     // Predecessor A cannot install while target is on rollback, and an unrelated PR D cannot merge.
     await assert.rejects(f.call('local', reqA), /product on rollback/);
     setActive(4, DH, DM);
-    await assert.rejects(f.call('merge', reqD), /product on rollback; only recorded repair Issue allowed/);
+    await assert.rejects(f.call('merge', reqD), /product on rollback; only recorded repair Issue allowed \(--fix MONO-425\)/);
 
     // Authorized rollback repair PR R merges over open predecessor A, installs CM, archives rollback, and closes.
     setActive(3, CH, CM);
@@ -3270,7 +3269,7 @@ test('MONO-1329 guards: live open PR, missing --already-merged, non-ancestor, an
   // 1. Live merge of open PR still refuses head change even when Ship is an ancestor.
   const f = fixture(t, [{ kind: 'pack' }]);
   f.mutate(s => { s.merged = false; s.head = F; s.comparisons[`${H}...${F}`] = { status: 'ahead', files: [] }; });
-  await assert.rejects(f.call('merge'), /head changed; back to Ship/u);
+  await assert.rejects(f.call('merge'), /head changed; повторите проверки и ревью на новом коммите/u);
   assert.equal(merges(f), 0);
   assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${F}.json`)), false);
 
