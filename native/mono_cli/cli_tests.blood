@@ -88,7 +88,7 @@ test "cli consumes regex and mono_posix without ffi or std.Unsafe" {
 }
 
 test "cli settings subcommand dispatcher and role errors" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
         assert dispatch(["settings", "--help"]) == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("Usage: mono settings <subcommand>")
