@@ -18,7 +18,7 @@ priv fn try_compact_hint() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if !pack_root.starts_with("/") { return .None }
     let version = mono_kit.json_str(ptr, "version") ?? ""
     if version.is_empty() { return .None }
-    let parsed = verify_release_dir(pack_root, .Some(commit), VerifyMode.HeaderOnly) catch {
+    let parsed = verify_release_dir_header(pack_root, .Some(commit)) catch {
         mono_kit.CmdError { .. } => return .None,
     }
     if mono_kit.json_str(ptr, "manifestSha256") is .Some(expected_sha) {

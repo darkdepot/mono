@@ -150,18 +150,21 @@ pub fn wait_for_legacy_updates(cmd: str, mh: str, watcher: std.sys.SignalWatcher
     }
 }
 
+priv fn is_label_char(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8)
+        || (ch >= 65u8 && ch <= 90u8)
+        || (ch >= 97u8 && ch <= 122u8)
+        || ch == 45u8
+        || ch == 95u8
+}
+
 priv fn sanitize_update_label_short(request_id: str) -> str {
     let b = std.text.Builder.new()
     let count: u64 = 0u64
     for i in 0u64..request_id.len() {
         if count >= 24u64 { break }
         let ch = request_id.byte(i)
-        let ok = (ch >= 48u8 && ch <= 57u8)
-            || (ch >= 65u8 && ch <= 90u8)
-            || (ch >= 97u8 && ch <= 122u8)
-            || ch == 45u8
-            || ch == 95u8
-        if ok {
+        if is_label_char(ch) {
             b.push_byte(ch)
             count = count + 1u64
         }
@@ -207,13 +210,33 @@ priv fn is_exact_update_label(label: str, digests: Vec<str>, request_id: str) ->
 }
 
 priv fn is_own_update_leftover_label(label: str, digests: Vec<str>) -> bool {
-    let .Ok(re) = (try mono_kit.compile_re("^com\\.darkdepot\\.mono\\.update\\.([0-9a-f]{8})\\.[A-Za-z0-9_-]{1,24}$")) else { return false }
-    let .Some(caps) = re.captures(label) else { return false }
-    let .Some(dig) = caps.text(label, 1u64) else { return false }
-    for d in digests {
-        if d == dig { return true }
-    }
+    let prefix = "com.darkdepot.mono.update."
+    if !label.starts_with(prefix) || label.len() <= prefix.len() + 9u64 { return false }
+    let dig = label[prefix.len()..prefix.len() + 8u64].clone()
+    if label.byte(prefix.len() + 8u64) != 46u8 { return false }
+    let rest = label[prefix.len() + 9u64..label.len()].clone()
+    if rest.is_empty() || rest.len() > 24u64 { return false }
+    for i in 0u64..rest.len() { if !is_label_char(rest.byte(i)) { return false } }
+    for d in digests { if d == dig { return true } }
     false
+}
+
+priv fn bootout_once(
+    launchctl_bin: str,
+    uid: u64,
+    label: str,
+    mut booted: Set<str>,
+    watcher: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    if booted.insert(label.clone()) {
+        let _ = try run_cmd_interruptible_watched(
+            launchctl_bin,
+            ["bootout", "gui/$uid/$label"],
+            mono_kit.RunOptions { timeout_ms: LAUNCHCTL_TIMEOUT_MS },
+            .None,
+            watcher,
+        )
+    }
 }
 
 // Boots out ONLY dead one-shot launchd jobs created by Mono's legacy updater, by exact label.
@@ -227,7 +250,7 @@ pub fn cleanup_dead_legacy_launchd_jobs(cmd: str, mh: str, watcher: std.sys.Sign
         .Some(p) => p,
         .None => if mono_kit.is_file_follow("/bin/launchctl") { "/bin/launchctl" } else { return },
     }
-    let uid = mono_posix.PosixOps.euid()
+    let uid = mono_posix.PosixOps.euid().to_u64()
     let boot_uuid = mono_kit.current_boot_uuid()
     let boot_epoch_ms = mono_kit.current_boot_epoch_ms()
     let booted = Set.new<str>()
@@ -259,15 +282,7 @@ pub fn cleanup_dead_legacy_launchd_jobs(cmd: str, mh: str, watcher: std.sys.Sign
                 let state = mono_kit.json_str(st, "state") ?? ""
                 let has_plist = mono_kit.lstat_opt(std.path.join_in(.Posix, req_dir, "update.plist")).is_some()
                 if (state == "active" || state == "superseded") && !has_plist { continue }
-                if booted.insert(label.clone()) {
-                    let _ = try run_cmd_interruptible_watched(
-                        launchctl_bin,
-                        ["bootout", "gui/$uid/$label"],
-                        mono_kit.RunOptions { timeout_ms: LAUNCHCTL_TIMEOUT_MS },
-                        .None,
-                        watcher,
-                    )
-                }
+                bootout_once(launchctl_bin, uid, label, mut booted, watcher)
             }
         }
         // Also bootout any recorded own update leftovers (read-only: never modifies agent-leftovers.json).
@@ -277,16 +292,8 @@ pub fn cleanup_dead_legacy_launchd_jobs(cmd: str, mh: str, watcher: std.sys.Sign
                 check_interrupted(watcher)?
                 let label = mono_kit.json_str(items[i], "label") ?? ""
                 if !is_own_update_leftover_label(label, digests) { continue }
-                let item_uid = mono_kit.json_u64(items[i], "uid") ?? uid.to_u64()
-                if booted.insert(label.clone()) {
-                    let _ = try run_cmd_interruptible_watched(
-                        launchctl_bin,
-                        ["bootout", "gui/$item_uid/$label"],
-                        mono_kit.RunOptions { timeout_ms: LAUNCHCTL_TIMEOUT_MS },
-                        .None,
-                        watcher,
-                    )
-                }
+                let item_uid = mono_kit.json_u64(items[i], "uid") ?? uid
+                bootout_once(launchctl_bin, item_uid, label, mut booted, watcher)
             }
         }
     }

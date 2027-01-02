@@ -712,7 +712,7 @@ priv fn rollback_claude_profile(snap: ClaudeProfileSnap, watcher: std.sys.Signal
     }
 }
 
-pub fn claude_apply_watched(target: PlaceTarget, ctx: PlaceContext, mut snaps: Map<str, ClaudeProfileSnap>, watcher: std.sys.SignalWatcher) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+pub fn claude_apply(target: PlaceTarget, ctx: PlaceContext, mut snaps: Map<str, ClaudeProfileSnap>, watcher: std.sys.SignalWatcher) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let snap = match snaps.lookup(target.place) {
         .Some(existing) => existing,
         .None => {
@@ -734,7 +734,7 @@ pub fn claude_apply_watched(target: PlaceTarget, ctx: PlaceContext, mut snaps: M
     }
 }
 
-pub fn claude_revert_watched(target: PlaceTarget, snaps: Map<str, ClaudeProfileSnap>, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+pub fn claude_revert(target: PlaceTarget, snaps: Map<str, ClaudeProfileSnap>, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     if snaps.lookup(target.place) is .Some(snap) {
         rollback_claude_profile(snap, watcher)?
     }

@@ -120,7 +120,7 @@ jobs:
           cd native
           blood --version
           blood check
-          blood test
+          blood test --timeout=120
           blood lint
       - name: Build native mono binary (linux-arm64)
         shell: bash
@@ -180,7 +180,7 @@ jobs:
           cd native
           blood --version
           blood check
-          blood test
+          blood test --timeout=120
           blood lint
       - name: Build and verify macos-arm64 and macos-x64 binaries
         shell: bash
@@ -297,7 +297,7 @@ jobs:
           cd native
           blood --version
           blood check
-          blood test
+          blood test --timeout=120
           blood lint
       - name: Build and verify linux-x64 binary
         shell: bash

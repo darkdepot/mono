@@ -34,8 +34,8 @@ priv fn is_affirmative_answer(raw: str) -> bool {
     lower == "y" || lower == "yes" || t == "д" || t == "Д" || t == "да" || t == "Да" || t == "ДА"
 }
 
-pub fn prompt_agy_first_install(home: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if agy_is_installed(home) || !agy_is_available(home) { return false }
+pub fn prompt_agy_first_install(home: str, pointer_path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if mono_kit.exists_follow(pointer_path) || agy_is_installed(home) || !agy_is_available(home) { return false }
     for env_key in ["MONO_UPDATE_THIS_MACHINE_ONLY", "MONO_INSTALL_DELEGATED"] {
         if std.sys.Env.var(env_key) is .Some(v) {
             if !v.trim().is_empty() { return false }
@@ -170,20 +170,20 @@ priv fn restore_agy_on_drift(bin: str, plugin_dir: str, ctx: PlaceContext, base_
         if actual_now == prev_ver {
             return (actual_now, base_reason.clone())
         }
+        let after = actual_now.clone()
         if ctx.prev_pack_root is .Some(prev_root) {
             if mono_kit.is_dir_follow(prev_root) {
                 let track = install_child_track(ctx.releases_root, prev_ver, "rollback")
                 let rb = run_cmd_interruptible_watched(bin, ["plugin", "install", prev_root.clone()], opts, .Some(track), watcher) catch {
                     mono_kit.CmdError { .. } => mono_kit.RunOutput { status: std.sys.Exit.Unknown, exit_code: .None, stdout: "", stderr: "не удалось запустить agy", timed_out: false },
                 }
-                let after = read_agy_disk_version(plugin_dir)
+                after = read_agy_disk_version(plugin_dir)
                 if !rb.timed_out && rb.exit_code == .Some(0u8) && after == prev_ver {
                     return (after, "$base_reason; плагин Antigravity возвращён на $prev_ver")
                 }
-                return (after.clone(), "$base_reason; расхождение: плагин Antigravity на '$after', а current.json на $prev_ver — повторите `mono install ${ctx.version}` или откатите `mono rollback --version $prev_ver`")
             }
         }
-        return (actual_now.clone(), "$base_reason; расхождение: плагин Antigravity на '$actual_now', а current.json на $prev_ver — повторите `mono install ${ctx.version}` или откатите `mono rollback --version $prev_ver`")
+        return (after.clone(), "$base_reason; расхождение: плагин Antigravity на '$after', а current.json на $prev_ver — повторите `mono install ${ctx.version}` или откатите `mono rollback --version $prev_ver`")
     }
     if mono_kit.is_dir_follow(plugin_dir) {
         let track = install_child_track(ctx.releases_root, ctx.version, "rollback")
@@ -205,28 +205,26 @@ priv fn confirm_agy_after_install(bin: str, plugin_dir: str, ctx: PlaceContext, 
         AgyListProbe.Confirmed { actual } => AgyListProbe.Confirmed { actual },
         _ => probe_agy_list_once(bin, plugin_dir, ctx, watcher)?,
     }
-    match final_probe {
-        AgyListProbe.Confirmed { actual } => PlaceOutcome {
-            kind: AGY_KIND, place: plugin_dir.clone(), expected: ctx.version.clone(), actual, verified: true, warning: .None,
-        },
+    let (confirmed, fail_reason): (Option<str>, str) = match final_probe {
+        AgyListProbe.Confirmed { actual } => (.Some(actual), ""),
         AgyListProbe.Unavailable { reason } => {
             let disk_ver = read_agy_disk_version(plugin_dir)
-            if disk_ver == ctx.version {
-                return PlaceOutcome {
-                    kind: AGY_KIND, place: plugin_dir.clone(), expected: ctx.version.clone(), actual: disk_ver, verified: true, warning: .None,
-                }
-            }
-            let (actual, full_reason) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не подтверждён ($reason)", watcher)
-            agy_failed_outcome(ctx, plugin_dir, actual, full_reason)
+            if disk_ver == ctx.version { (.Some(disk_ver), "") }
+            else { (.None, "Antigravity не подтверждён ($reason)") }
         },
-        AgyListProbe.Mismatch { reason, .. } => {
-            let (actual, full_reason) = restore_agy_on_drift(bin, plugin_dir, ctx, "Antigravity не обновлён: $reason", watcher)
-            agy_failed_outcome(ctx, plugin_dir, actual, full_reason)
-        },
+        AgyListProbe.Mismatch { reason, .. } => (.None, "Antigravity не обновлён: $reason"),
     }
+    if confirmed is .Some(actual) {
+        return PlaceOutcome {
+            kind: AGY_KIND, place: plugin_dir.clone(), expected: ctx.version.clone(), actual, verified: true, warning: .None,
+        }
+    }
+    let (actual, full_reason) = restore_agy_on_drift(bin, plugin_dir, ctx, fail_reason, watcher)
+    agy_failed_outcome(ctx, plugin_dir, actual, full_reason)
 }
 
-pub fn agy_apply_watched(target: PlaceTarget, ctx: PlaceContext, watcher: std.sys.SignalWatcher) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+pub fn agy_apply(target: PlaceTarget, ctx: PlaceContext, watcher: std.sys.SignalWatcher) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    check_interrupted(watcher)?
     let plugin_dir = target.place.clone()
     let disk_before = read_agy_disk_version(plugin_dir)
     let .Some(bin) = find_agy_binary(ctx.home) else {
@@ -268,7 +266,7 @@ pub fn agy_apply_watched(target: PlaceTarget, ctx: PlaceContext, watcher: std.sy
     }
 }
 
-pub fn agy_revert_watched(target: PlaceTarget, ctx: PlaceContext, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+pub fn agy_revert(target: PlaceTarget, ctx: PlaceContext, watcher: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let _ = target.place
     let .Some(bin) = find_agy_binary(ctx.home) else { return }
     let opts = mono_kit.RunOptions { env: .Some(agy_env(ctx.home)), timeout_ms: AGY_CMD_TIMEOUT_MS }

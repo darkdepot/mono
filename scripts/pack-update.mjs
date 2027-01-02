@@ -181,7 +181,7 @@ function inspectPlaces({ home, env, current, pointerPath, codexHome, profiles = 
   const agyDir = path.join(realHome, '.gemini', 'config', 'plugins', 'mono');
   if (fs.existsSync(agyDir)) {
     const agyVer = fs.existsSync(path.join(agyDir, 'VERSION')) ? fs.readFileSync(path.join(agyDir, 'VERSION'), 'utf8').trim() : '';
-    places.push({ kind: 'antigravity', place: path.join(realHome, '.gemini', 'config'), expected, actual: agyVer, verified: agyVer === expected });
+    places.push({ kind: 'antigravity', place: agyDir, expected, actual: agyVer, verified: agyVer === expected });
   }
   return places;
 }
@@ -222,7 +222,13 @@ export async function enqueueUpdateEverywhere(input = {}, overrides = {}) {
   const reportedCommit = typeof report?.commit === 'string' && COMMIT_RE.test(report.commit) ? report.commit.toLowerCase() : null;
   const commitMismatch = outcome === 'installed' && commitReq && reportedCommit && commitReq !== reportedCommit;
   const effectiveOutcome = commitMismatch ? 'stopped' : outcome;
-  const state = effectiveOutcome === 'installed' ? 'active' : effectiveOutcome === 'rolled-back' ? 'rolled-back' : 'failed';
+  const state = effectiveOutcome === 'installed'
+    ? 'active'
+    : effectiveOutcome === 'rolled-back'
+      ? 'rolled-back'
+      : effectiveOutcome === 'interrupted'
+        ? 'interrupted'
+        : 'failed';
   const machines = Array.isArray(report?.machines) ? report.machines : [];
   const places = Array.isArray(report?.places) ? report.places : [];
   const reportedVersion = typeof report?.version === 'string' && report.version ? report.version : version;

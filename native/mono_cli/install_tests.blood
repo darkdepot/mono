@@ -147,16 +147,16 @@ priv fn try_extract_fixture_tar(root: str, name: str, gz: Vec<u8>) needs { std.s
 
 test "install helpers parse SHA256SUMS strictly, normalize versions, and reject unsafe tar entries via system tar" {
     let good = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
-    let sums = "# comment\n${good}  mono-0.116.0-pack.tar.gz\n${good} *mono-0.116.0-manifest.json\n"
-    assert parse_expected_sha256(sums, "mono-0.116.0-pack.tar.gz")? == good
-    assert parse_expected_sha256(sums, "mono-0.116.0-manifest.json")? == good
+    let sums = "# comment\n${good}  mono-0.115.0-pack.tar.gz\n${good} *mono-0.115.0-manifest.json\n"
+    assert parse_expected_sha256(sums, "mono-0.115.0-pack.tar.gz")? == good
+    assert parse_expected_sha256(sums, "mono-0.115.0-manifest.json")? == good
     assert (try parse_expected_sha256(sums, "missing.tar.gz")).is_err()
     let conflict = "${good}  a\n0000000000000000000000000000000000000000000000000000000000000000  a\n"
     assert (try parse_expected_sha256(conflict, "a")).is_err()
     assert (try parse_expected_sha256("short  a\n", "a")).is_err()
 
-    assert normalize_version("v0.116.0")? == "0.116.0"
-    assert normalize_version("0.116.0-rc.1")? == "0.116.0-rc.1"
+    assert normalize_version("v0.115.0")? == "0.115.0"
+    assert normalize_version("0.115.0-rc.1")? == "0.115.0-rc.1"
     assert (try normalize_version("../1.0.0")).is_err()
     assert is_safe_rel_path("skills/idea/SKILL.md")
     assert !is_safe_rel_path("../escape") && !is_safe_rel_path("/abs/path") && !is_safe_rel_path("a/../b")
@@ -225,9 +225,9 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
 
         let c1 = "1111111111111111111111111111111111111111"
         let c2 = "2222222222222222222222222222222222222222"
-        build_fixture_release(mirror, "0.116.0", c1, "# Idea v1\n")?
-        build_fixture_release(mirror, "0.117.0", c2, "# Idea v2\n")?
-        build_fixture_release(mirror, "0.118.0", "3333333333333333333333333333333333333333", "# Bad\n", true)?
+        build_fixture_release(mirror, "0.115.0", c1, "# Idea v1\n")?
+        build_fixture_release(mirror, "0.116.0", c2, "# Idea v2\n")?
+        build_fixture_release(mirror, "0.117.0", "3333333333333333333333333333333333333333", "# Bad\n", true)?
 
         let entry_dir = "$codex_home/skills/mono-entry"
         assert_in_temp_inst(root, entry_dir)
@@ -237,15 +237,15 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             std.sys.Env.Test.set("HOME", home)
             std.sys.Env.Test.set("PATH", fake_bin)
-            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
             std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
 
             assert run_install([]) == 0u8
             let j1 = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
             assert mono_kit.json_str(j1, "outcome") == .Some("installed")
-            assert mono_kit.json_str(j1, "version") == .Some("0.116.0")
+            assert mono_kit.json_str(j1, "version") == .Some("0.115.0")
             assert mono_kit.json_str(j1, "commit") == .Some(c1.clone())
-            assert std.sys.Stdio.Capture.stderr_text()?.contains("Mono 0.116.0")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Mono 0.115.0")
 
             let skill_md = mono_kit.read_text("$entry_dir/SKILL.md")?
             assert skill_md.contains("current.json") && skill_md.contains("MONO_BOUND_PACK_ROOT")
@@ -257,28 +257,28 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
 
             // Bad SHA-256 checksum changes nothing and names reason
             std.sys.Stdio.Capture.clear_stdout()
-            std.sys.Env.Test.set("MONO_VERSION", "0.118.0")
+            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
             assert run_install([]) == 1u8
             let jbad = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
             assert mono_kit.json_str(jbad, "outcome") == .Some("stopped")
             assert (mono_kit.json_str(jbad, "reason") ?? "").contains("SHA-256")
             assert mono_kit.json_str(mono_kit.read_json("$mono_dir/releases/current.json")?, "commit") == .Some(c1.clone())
 
-            // Upgrade to 0.117.0
+            // Upgrade to 0.116.0
             std.sys.Stdio.Capture.clear_stdout()
-            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
             assert run_install([]) == 0u8
             let cur2 = mono_kit.read_json("$mono_dir/releases/current.json")?
             assert mono_kit.json_u64(cur2, "sequence") == .Some(2u64)
             assert mono_kit.json_str(cur2, "commit") == .Some(c2)
 
-            // Offline rollback returns to 0.116.0
+            // Offline rollback returns to 0.115.0
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Env.Test.unset("MONO_RELEASE_BASE_URL")
             assert run_rollback([]) == 0u8
             let jrb = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
             assert mono_kit.json_str(jrb, "outcome") == .Some("rolled-back")
-            assert mono_kit.json_str(jrb, "version") == .Some("0.116.0")
+            assert mono_kit.json_str(jrb, "version") == .Some("0.115.0")
             assert mono_kit.json_str(jrb, "commit") == .Some(c1.clone())
             let cur3 = mono_kit.read_json("$mono_dir/releases/current.json")?
             assert mono_kit.json_u64(cur3, "sequence") == .Some(3u64)
@@ -291,7 +291,7 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
             std.sys.Fs.make_dir_all("$claude_dir/plugins")?
             mono_kit.write_atomic_text("$claude_dir/plugins/installed_plugins.json", "{\"version\":2,\"plugins\":{}}\n", 420u32, false)?
             std.sys.Stdio.Capture.clear_stdout()
-            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
             std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
             assert run_install([]) == 1u8
             let jcl = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
@@ -311,14 +311,14 @@ test "flock contention names holder version and PID, and retention keeps current
         assert_in_temp_inst(root, releases)
         std.sys.Fs.make_dir_all(releases)?
 
-        let g1 = try_acquire_install_flock(releases, "0.116.0", "install")?
-        let second = try try_acquire_install_flock(releases, "0.117.0", "install")
+        let g1 = try_acquire_install_flock(releases, "0.115.0", "install")?
+        let second = try try_acquire_install_flock(releases, "0.116.0", "install")
         g1.release()
         match move second {
             .Ok(gu) => { gu.release(); assert false },
-            .Err(mono_kit.CmdError { message, .. }) => { assert message.contains("0.116.0") && message.contains("PID") },
+            .Err(mono_kit.CmdError { message, .. }) => { assert message.contains("0.115.0") && message.contains("PID") },
         }
-        let g2 = try_acquire_install_flock(releases, "0.117.0", "install")?
+        let g2 = try_acquire_install_flock(releases, "0.116.0", "install")?
         g2.release()
 
         let c_cur = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -355,11 +355,6 @@ test "flock contention names holder version and PID, and retention keeps current
 }
 
 test "review fixes: legacy release without archive install hint, corrupted folder repair vs current/bound refusal, crash between SKILL.md and entry.json, and codex_revert" {
-    assert is_legacy_version_le_0_115("0.114.0")
-    assert is_legacy_version_le_0_115("0.113.1")
-    assert is_legacy_version_le_0_115("0.115.0")
-    assert !is_legacy_version_le_0_115("0.115.1")
-    assert !is_legacy_version_le_0_115("0.116.0")
     provide { std.sys.Host, mono_posix.LivePosixOps } {
         let dir = std.r#test.TempDir.with_prefix("mono-inst-r1-")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -381,13 +376,13 @@ test "review fixes: legacy release without archive install hint, corrupted folde
 
         let c1 = "1111111111111111111111111111111111111111"
         let c2 = "2222222222222222222222222222222222222222"
-        build_fixture_release(mirror, "0.116.0", c1, "# v115\n")?
-        build_fixture_release(mirror, "0.117.0", c2, "# v116\n")?
+        build_fixture_release(mirror, "0.115.0", c1, "# v115\n")?
+        build_fixture_release(mirror, "0.116.0", c2, "# v116\n")?
 
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             std.sys.Env.Test.set("HOME", home)
             std.sys.Env.Test.set("PATH", fake_bin)
-            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
             std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
 
             // Item 5: mono install 0.114.0 emits JSON stopped with rollback hint without network
@@ -397,19 +392,19 @@ test "review fixes: legacy release without archive install hint, corrupted folde
             assert mono_kit.json_str(j114, "version") == .Some("0.114.0")
             assert (mono_kit.json_str(j114, "reason") ?? "").contains("mono rollback")
 
-            // Install 0.116.0 cleanly
+            // Install 0.115.0 cleanly
             std.sys.Stdio.Capture.clear_stdout()
             assert run_install([]) == 0u8
 
-            // Item 4a: Corrupted non-current, non-bound 0.117.0 folder is auto-repaired by install
+            // Item 4a: Corrupted non-current, non-bound 0.116.0 folder is auto-repaired by install
             std.sys.Fs.make_dir_all("$releases/$c2")?
             mono_kit.write_atomic_text("$releases/$c2/VERSION", "corrupted\n", 420u32, false)?
             std.sys.Stdio.Capture.clear_stdout()
-            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
             assert run_install([]) == 0u8
-            assert mono_kit.read_text("$releases/$c2/VERSION")?.trim() == "0.117.0"
+            assert mono_kit.read_text("$releases/$c2/VERSION")?.trim() == "0.116.0"
 
-            // Item 4b: Corrupted CURRENT folder (0.117.0) is refused with rollback guidance
+            // Item 4b: Corrupted CURRENT folder (0.116.0) is refused with rollback guidance
             mono_kit.write_atomic_text("$releases/$c2/VERSION", "broken-current\n", 420u32, false)?
             std.sys.Stdio.Capture.clear_stdout()
             assert run_install([]) == 1u8
@@ -417,21 +412,21 @@ test "review fixes: legacy release without archive install hint, corrupted folde
             assert mono_kit.json_str(jcur_bad, "outcome") == .Some("stopped")
             assert (mono_kit.json_str(jcur_bad, "reason") ?? "").contains("mono rollback")
 
-            // Rollback to 0.116.0, bind 0.117.0 in releases/bindings/, verify bound corrupted folder is refused without deletion
+            // Rollback to 0.115.0, bind 0.116.0 in releases/bindings/, verify bound corrupted folder is refused without deletion
             std.sys.Stdio.Capture.clear_stdout()
             assert run_rollback([]) == 0u8
             std.sys.Fs.make_dir_all("$releases/bindings")?
             mono_kit.write_atomic_text("$releases/bindings/b1.json", "{\"commit\":\"$c2\",\"packRoot\":\"$releases/$c2\"}\n", 384u32, false)?
             std.sys.Stdio.Capture.clear_stdout()
-            std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
+            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
             assert run_install([]) == 1u8
             let jbound = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
             assert mono_kit.json_str(jbound, "outcome") == .Some("stopped")
             assert (mono_kit.json_str(jbound, "reason") ?? "").contains("занята")
             assert mono_kit.exists_follow("$releases/$c2/VERSION")
 
-            // Item 6: Crash leaving new SKILL.md + leftover entry.json during transition from legacy must NOT corrupt saved legacy snapshot
-            // (seed previous as legacy so cleanup_legacy_installer_records_if_both_native keeps .legacy-codex-entry).
+            // Item 6: Crash leaving new SKILL.md + leftover entry.json must NOT corrupt saved legacy snapshot
+            // (keep previous as null so cleanup_legacy_installer_records_if_both_native preserves .legacy-codex-entry).
             let bk_dir = std.path.join_in(.Posix, std.path.join_in(.Posix, releases, ".legacy-codex-entry"), mono_kit.sha256_str(std.sys.Fs.resolve(codex_home)?)[0u64..16u64].clone())
             std.sys.Fs.make_dir_all(bk_dir)?
             mono_kit.write_atomic_text("$bk_dir/SKILL.md", "---\nname: mono-entry\n---\nORIGINAL LEGACY\n", 384u32, false)?
@@ -441,7 +436,7 @@ test "review fixes: legacy release without archive install hint, corrupted folde
             let cur_no_prev = mono_kit.json_set_field(move cur_before_i6, "previous", std.json.Value.Null)?
             mono_kit.write_atomic_json("$releases/current.json", cur_no_prev, false)?
             std.sys.Stdio.Capture.clear_stdout()
-            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
             assert run_install([]) == 0u8
             assert !mono_kit.exists_follow("$entry_dir/entry.json")
             assert mono_kit.read_text("$bk_dir/SKILL.md")?.contains("ORIGINAL LEGACY")
@@ -470,17 +465,17 @@ test "review fixes: legacy release without archive install hint, corrupted folde
             // Item 3: codex_verify measures actual VERSION on disk (tampering fails verification), and codex_revert restores previous legacy entry
             let verify_ctx = PlaceContext {
                 home: home.clone(), mono_home: "$home/.mono", releases_root: releases.clone(),
-                pointer_path: "$releases/current.json", pack_root: "$releases/$c1", version: "0.116.0", commit: c1.clone(),
+                pointer_path: "$releases/current.json", pack_root: "$releases/$c1", version: "0.115.0", commit: c1.clone(),
                 is_legacy_target: false, codex_home_override: .Some(codex_home.clone()),
                 prev_version: .Some("0.114.0"), prev_commit: .Some(c1.clone()), prev_pack_root: .Some("$releases/$c1"), prev_is_legacy: true,
             }
             let target = PlaceTarget { kind: "codex", place: std.sys.Fs.resolve(codex_home)? }
             let ok_v = codex_verify(target, verify_ctx)
-            assert ok_v.verified && ok_v.actual == "0.116.0"
+            assert ok_v.verified && ok_v.actual == "0.115.0"
             mono_kit.write_atomic_text("$releases/$c1/VERSION", "0.999.0\n", 420u32, false)?
             let bad_v = codex_verify(target, verify_ctx)
             assert !bad_v.verified && bad_v.actual == "0.999.0"
-            mono_kit.write_atomic_text("$releases/$c1/VERSION", "0.116.0\n", 420u32, false)?
+            mono_kit.write_atomic_text("$releases/$c1/VERSION", "0.115.0\n", 420u32, false)?
             mono_kit.write_atomic_text("$entry_dir/resolve.mjs", "// resolver\n", 493u32, false)?
             codex_revert(target, verify_ctx)?
             assert mono_kit.is_file_follow("$entry_dir/entry.json")
@@ -547,12 +542,12 @@ test "rollback to legacy 0.114.0 release restores legacy SKILL.md and entry.json
         mono_kit.write_atomic_text("$entry_dir/entry.json", "{\"schema\":1,\"name\":\"mono-entry\",\"source\":\"darkdepot/mono\",\"entryVersion\":\"1.3.3\",\"pointerPath\":\"$releases/current.json\",\"resolverScript\":\"$entry_dir/resolve.mjs\",\"files\":{}}\n", 420u32, false)?
         mono_kit.write_atomic_text("$releases/current.json", "{\"schema\":1,\"sequence\":1,\"tag\":\"v0.114.0\",\"version\":\"0.114.0\",\"commit\":\"$legacy_commit\",\"tree\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"surfaceRevision\":6,\"packRoot\":\"$legacy_dir\",\"manifestFile\":\"release-manifest.json\",\"manifestSha256\":\"$l_digest\",\"updatedAt\":\"2027-01-02T00:00:00.000Z\",\"previous\":null}\n", 384u32, false)?
 
-        build_fixture_release(mirror, "0.116.0", new_commit, "# New\n")?
+        build_fixture_release(mirror, "0.115.0", new_commit, "# New\n")?
 
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             std.sys.Env.Test.set("HOME", home)
             std.sys.Env.Test.set("PATH", fake_bin)
-            std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
+            std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
             std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
 
             assert run_install([]) == 0u8
