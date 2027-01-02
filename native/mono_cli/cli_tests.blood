@@ -159,3 +159,33 @@ test "cli settings subcommand dispatcher and subcommand errors" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("settings file missing: /missing.json")
     }
 }
+
+test "cli qa subcommand dispatcher help, errors, and polish-remarks usage" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Signals.Test, mono_posix.MockPosixOps } {
+        assert dispatch(["qa", "--help"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Usage: mono qa <subcommand>")
+        assert out.contains("polish-remarks")
+        assert out.contains("close-polish")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["qa"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing subcommand")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["qa", "bogus"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown subcommand 'bogus'")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["qa", "polish-remarks"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing --root")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["qa", "close-polish"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("missing --root")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["qa", "polish-remarks", "--root", "/a", "--root", "/b", "--sources", "/s"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("duplicate argument --root")
+    }
+}

@@ -1,0 +1,416 @@
+namespace mono_qa
+
+pub const SCREEN_NOISE: [str; 2] = ["antialiasing", "font-1px"]
+priv const MAX_EVIDENCE_NAME_BYTES: u64 = 160u64
+priv const ROW_FIELDS: [str; 6] = ["item", "artboard", "mode", "kind", "expected", "actual"]
+
+@derive(std.Eq, std.Show)
+pub struct RemarkOutcome {
+    pub id: str,
+    pub outcome: str,
+    pub evidence: Option<Vec<str>> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ApplyRemarksOptions {
+    pub allow_missing_evidence: bool = false,
+    pub fallback_report: Option<str> = .None,
+}
+
+priv struct Finding {
+    issue: str,
+    bug: std.json.Value,
+    scope: std.json.Value,
+    pass: std.json.Value,
+    head: std.json.Value,
+    item: std.json.Value,
+}
+
+priv fn need_remarks(ok: bool, message: str) fails { mono_kit.CmdError } {
+    if !ok { fail mono_kit.err("remarks: $message") }
+}
+
+pub fn now_iso_utc() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn remarks_file(root: str, issue: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    path_of(mono_kit.resolve_abs(root)?, ["qa", issue.clone(), "remarks.json"])
+}
+
+// A missing ledger is empty; anything else unreadable is an error, never silently empty.
+priv fn read_ledger(root: str, issue: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    need_remarks(is_issue_key(issue), "issue key required")?
+    let file = remarks_file(root, issue)?
+    if !mono_kit.exists_follow(file) { return mono_kit.parse_json("{\"issue\":\"$issue\",\"remarks\":[]}")? }
+    let ledger = mono_kit.read_json(file)?
+    need_remarks(mono_kit.json_str(ledger, "issue") == .Some(issue.clone()) && jget(ledger, "remarks").is_array(), "ledger of another task or without remarks: $file")?
+    ledger
+}
+
+pub fn read_remarks(root: str, issue: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    opt_rows(read_ledger(root, issue)?, "remarks", "remarks")?
+}
+
+priv fn index_of_id(remarks: Vec<std.json.Value>, id: str) -> Option<u64> {
+    remarks.find_index(|r| mono_kit.json_str(r, "id") == .Some(id.clone()))
+}
+
+priv fn ensure_folder(root: str, parts: [str]) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let dir = path_of(mono_kit.resolve_abs(root)?, parts)
+    mono_kit.durable_dir(dir)?
+    mono_kit.realpath_existing(dir)?
+}
+
+// The real path of a nonempty regular evidence file, or why it cannot be kept.
+priv fn evidence_path(id: str, file: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let actual = mono_kit.realpath_existing(file) catch {
+        mono_kit.CmdError { .. } => fail mono_kit.err("remarks: remark $id evidence file not found: $file"),
+    }
+    let ok = match mono_kit.stat_follow(actual) { .Some(st) => st.kind == std.sys.FileKind.File && st.len > 0u64, .None => false }
+    need_remarks(ok, "remark $id evidence must be a nonempty file: $file")?
+    actual
+}
+
+priv fn validate_evidence(id: str, files: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    for f in files { need_remarks(!f.trim().is_empty() && f.starts_with("/"), "remark $id evidence must be absolute paths")? }
+    let out: Vec<str> = []
+    for f in files { out.push(evidence_path(id, f)?) }
+    out
+}
+
+priv fn truncate_utf8(value: str, max_bytes: u64) -> str {
+    if value.len() <= max_bytes { value.clone() } else { value[0u64..value.floor_char_boundary(max_bytes)].clone() }
+}
+
+// Matches Node path.extname on a single POSIX filename (basename).
+priv fn js_extname(base: str) -> str {
+    if base.is_empty() || base == "." || base == ".." { return "" }
+    let b: [u8] = base
+    let i = b.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 46u8 {
+            if i == 0u64 { return "" }
+            return base[i..base.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn safe_evidence_file_name(id: str, short: str, actual: str) -> str fails { mono_kit.CmdError } {
+    let re = mono_kit.compile_re("[^A-Za-z0-9._-]+")?
+    let id_part = mono_kit.re_replace_all(re, id, "-")
+    if id_part.len() > 60u64 {
+        let id_hash = mono_kit.sha256_str(id)[0u64..8u64].clone()
+        id_part = "${truncate_utf8(id_part, 51u64)}-$id_hash"
+    }
+    let base = (try std.path.file_name_in(.Posix, actual)).ok() ?? "file"
+    let raw_ext = js_extname(base)
+    let ext = if !raw_ext.is_empty() && raw_ext.len() <= 16u64 { raw_ext } else { "" }
+    let stem = if !ext.is_empty() { base[0u64..(base.len() - ext.len())].clone() } else { base.clone() }
+    let prefix = "$id_part-$short-"
+    let used = prefix.len() + ext.len()
+    let max_stem = if MAX_EVIDENCE_NAME_BYTES > used { MAX_EVIDENCE_NAME_BYTES - used } else { 1u64 }
+    let trunc = truncate_utf8(stem, max_stem)
+    let safe_stem = if trunc.is_empty() { "file" } else { trunc }
+    "$prefix$safe_stem$ext"
+}
+
+priv fn copy_evidence_file(root: str, issue: str, head: str, folder: str, id: str, actual: str) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if actual.starts_with("$folder/") { return actual.clone() }
+    let content = mono_kit.read_bytes(actual)?
+    let digest = mono_kit.sha256_bytes(content.view_of())
+    let remarks_dir = ensure_folder(root, ["qa", issue.clone(), head.clone(), "remarks"])?
+    let target = path_of(remarks_dir, [safe_evidence_file_name(id, digest[0u64..12u64].clone(), actual)?])
+    if (try mono_kit.sha256_file(target)).ok() != .Some(digest) {
+        mono_kit.write_atomic_bytes(target, content.view_of(), mono_kit.MODE_FILE_PRIVATE, false)?
+    }
+    target
+}
+
+// Evidence already inside the build folder stays where it is; other files are copied under remarks/.
+priv fn keep_evidence(root: str, issue: str, head: str, id: str, files: Vec<str>, opts: ApplyRemarksOptions = ApplyRemarksOptions {}) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    need_remarks(is_sha40(head), "head must be a full commit SHA")?
+    let folder = ensure_folder(root, ["qa", issue.clone(), head.clone()])?
+    if !opts.allow_missing_evidence { let _ = validate_evidence(id, files)? }
+    let kept: Vec<str> = []
+    let missing = false
+    for f in files {
+        let actual = (try evidence_path(id, f)).ok()
+        if f.trim().is_empty() || actual.is_none() { missing = true; continue }
+        kept.push(copy_evidence_file(root, issue, head, folder, id, actual ?? "")?)
+    }
+    let fallback = (opts.fallback_report ?? "").clone()
+    if missing && !fallback.trim().is_empty() && !kept.contains(fallback) { kept.push(fallback) }
+    kept
+}
+
+priv fn write_remarks(root: str, issue: str, move ledger: std.json.Value, move remarks: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let dir = ensure_folder(root, ["qa", issue.clone()])?
+    mono_kit.write_atomic_json(path_of(dir, ["remarks.json"]), mono_kit.json_set_field(move ledger, "remarks", mono_settings.json_list(move remarks))?)?
+}
+
+priv fn str_vec_to_json(items: Vec<str>) -> std.json.Value { mono_settings.json_list(items.map(|s| mono_settings.jstr(s))) }
+
+// The finding identity of a remark that names its bug: bug, scope and the given pass.
+priv fn push_identity(row: std.json.Value, pass: std.json.Value, mut out: std.json.ObjectBuilder) {
+    let bug = jget(row, "bug")
+    if bug.is_null() { return }
+    out.push("bug", bug)
+    let scope = jget(row, "scope")
+    out.push("scope", if scope.is_null() { mono_settings.jstr("task") } else { scope })
+    if !pass.is_null() { out.push("pass", pass) }
+}
+
+// Where a repeated remark lands: its open entry, or `<id>@<head12>` when every entry of a bugless remark is closed.
+priv fn resolve_entry(remarks: Vec<std.json.Value>, id: str, head: str, has_bug: bool) -> (Option<u64>, str) fails { mono_kit.CmdError } {
+    let found = index_of_id(remarks, id)
+    let .Some(at) = found else { return (.None, id.clone()) }
+    if has_bug || mono_kit.json_str(remarks[at], "outcome") != .Some("closed") { return (found, id.clone()) }
+    let open = remarks.find_index(|r| {
+        let rid = str_or(r, "id", "")
+        (rid == id || rid.starts_with("$id@")) && mono_kit.json_str(r, "outcome") != .Some("closed")
+    })
+    if open.is_some() { return (open, id.clone()) }
+    need_remarks(is_sha40(head), "head must be a full commit SHA")?
+    let base = "$id@${head[0u64..12u64]}"
+    let next = base.clone()
+    let n: u64 = 2u64
+    while index_of_id(remarks, next).is_some() { next = "$base-$n"; n = n + 1u64 }
+    (.None, next)
+}
+
+priv fn add_locked(root: str, issue: str, head: str, entries: Vec<std.json.Value>, now: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let ledger = read_ledger(root, issue)?
+    let remarks = opt_rows(ledger, "remarks", "remarks")?
+    let added: Vec<str> = []
+    let changed = false
+    for entry in entries {
+        let source = str_or(entry, "source", "")
+        need_remarks(!str_or(entry, "id", "").trim().is_empty() && !source.trim().is_empty(), "remark needs id and source")?
+        let (known, id) = resolve_entry(remarks, str_or(entry, "id", ""), head, !jget(entry, "bug").is_null())?
+        if known is .Some(ki) {
+            if str_or(remarks[ki], "head", "") != head {
+                let seen_on = opt_rows(remarks[ki], "seenOn", "remarks")?
+                if !seen_on.any(|v| v.as_str() == .Some(head.clone())) {
+                    seen_on.push(mono_settings.jstr(head))
+                    remarks[ki] = mono_kit.json_set_field(remarks[ki].clone(), "seenOn", mono_settings.json_list(move seen_on))?
+                    changed = true
+                }
+            }
+            continue
+        }
+        let .Some(files) = mono_settings.arr_strs(jget(entry, "evidence")) else {
+            fail mono_kit.err("remarks: remark $id evidence must be absolute paths")
+        }
+        let kept = keep_evidence(root, issue, head, id, files)?
+        let b = std.json.object()
+        b.push("id", mono_settings.jstr(id))
+        b.push("source", mono_settings.jstr(source))
+        for key in ROW_FIELDS { b.push(key, jget(entry, key)) }
+        b.push("head", mono_settings.jstr(head))
+        let pass = match mono_settings.as_js_safe_int(jget(entry, "pass")) { .Some(n) => std.json.Value.from_i64(n), .None => std.json.Value.Null }
+        push_identity(entry, pass, mut b)
+        b.push("evidence", str_vec_to_json(kept))
+        b.push("outcome", mono_settings.jstr("open"))
+        b.push("foundAt", mono_settings.jstr(now))
+        remarks.push(b.finish())
+        added.push(id)
+        changed = true
+    }
+    if changed { write_remarks(root, issue, move ledger, move remarks)? }
+    added
+}
+
+pub fn add_remarks(
+    root: str,
+    issue: str,
+    head: str,
+    entries: Vec<std.json.Value>,
+    now: Option<str> = .None,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError } {
+    need_remarks(is_issue_key(issue), "issue key required")?
+    let ts = now ?? now_iso_utc()
+    with_task_mutex(root, issue, || add_locked(root, issue, head, entries.clone(), ts)?)?
+}
+
+pub fn validate_remark_outcomes(
+    root: str,
+    issue: str,
+    head: str,
+    outcomes: Vec<RemarkOutcome>,
+) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    need_remarks(is_issue_key(issue), "issue key required")?
+    need_remarks(is_sha40(head), "head must be a full commit SHA")?
+    let remarks = read_remarks(root, issue)?
+    for entry in outcomes {
+        let .Some(ri) = index_of_id(remarks, entry.id) else {
+            fail mono_kit.err("remarks: unknown remark $issue:${entry.id}")
+        }
+        if entry.outcome != "not-rechecked" && !(str_or(remarks[ri], "outcome", "") == "closed" && entry.outcome == "closed") {
+            let _ = opt_rows(remarks[ri], "checks", "remarks")?
+        }
+        if entry.evidence is .Some(ev) { let _ = validate_evidence("$issue:${entry.id}", ev)? }
+    }
+}
+
+priv fn apply_locked(
+    root: str,
+    issue: str,
+    head: str,
+    outcomes: Vec<RemarkOutcome>,
+    now: str,
+    opts: ApplyRemarksOptions,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let ledger = read_ledger(root, issue)?
+    let remarks = opt_rows(ledger, "remarks", "remarks")?
+    let applied: Vec<str> = []
+    for entry in outcomes {
+        if entry.outcome == "not-rechecked" { continue }
+        let .Some(ri) = index_of_id(remarks, entry.id) else { continue }
+        let outcome = if entry.outcome == "closed" { "closed" } else { "open" }
+        let cur = str_or(remarks[ri], "outcome", "")
+        if cur == "closed" && outcome == "closed" { continue }
+        let checks = opt_rows(remarks[ri], "checks", "remarks")?
+        let repeated = checks.any(|c| str_or(c, "head", "") == head && str_or(c, "outcome", "") == entry.outcome)
+        if cur == outcome && repeated { continue }
+        let files = entry.evidence ?? []
+        let kept = if files.is_empty() { files } else { keep_evidence(root, issue, head, entry.id, files, opts)? }
+        let b = std.json.object()
+        b.push("head", mono_settings.jstr(head))
+        b.push("outcome", mono_settings.jstr(entry.outcome))
+        b.push("at", mono_settings.jstr(now))
+        if !kept.is_empty() { b.push("evidence", str_vec_to_json(kept)) }
+        checks.push(b.finish())
+        let updated = mono_kit.json_set_field(remarks[ri].clone(), "outcome", mono_settings.jstr(outcome))?
+        remarks[ri] = mono_kit.json_set_field(move updated, "checks", mono_settings.json_list(move checks))?
+        applied.push(entry.id.clone())
+    }
+    if !applied.is_empty() { write_remarks(root, issue, move ledger, move remarks)? }
+    applied
+}
+
+pub fn apply_remark_outcomes(
+    root: str,
+    issue: str,
+    head: str,
+    outcomes: Vec<RemarkOutcome>,
+    now: Option<str> = .None,
+    opts: ApplyRemarksOptions = ApplyRemarksOptions {},
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError } {
+    need_remarks(is_issue_key(issue), "issue key required")?
+    let ts = now ?? now_iso_utc()
+    with_task_mutex(root, issue, || apply_locked(root, issue, head, outcomes.clone(), ts, opts.clone())?)?
+}
+
+priv fn scope_val(row: std.json.Value) -> std.json.Value {
+    let s = jget(row, "scope")
+    if s.is_null() { mono_settings.jstr("task") } else { s }
+}
+
+priv fn finding_of(issue: str, remark: std.json.Value) -> Option<Finding> fails { mono_kit.CmdError } {
+    let pass_v = match mono_settings.as_js_safe_int(jget(remark, "pass")) { .Some(n) => std.json.Value.from_i64(n), .None => std.json.Value.Null }
+    let found = Finding {
+        issue: issue.clone(), bug: jget(remark, "bug"), scope: scope_val(remark),
+        pass: pass_v, head: jget(remark, "head"), item: jget(remark, "item"),
+    }
+    if !found.bug.is_null() { return .Some(found) }
+    if mono_settings.obj_has(remark, "source") && mono_kit.json_str(remark, "source") != .Some("qa") { return .None }
+    let id = str_or(remark, "id", "")
+    let re = mono_kit.compile_re("^V-[0-9a-f]{12}(-project)?(?:-p([1-9][0-9]*))?-(.+)$")?
+    let .Some(caps) = re.captures(id) else { return .None }
+    let pass: Option<i64> = try std.num.parse_i64(caps.text(id, 2u64) ?? "")
+    found.bug = mono_settings.jstr(caps.text(id, 3u64) ?? "")
+    found.scope = mono_settings.jstr(if caps.text(id, 1u64).is_some() { "project" } else { "task" })
+    found.pass = match pass { .Some(n) => std.json.Value.from_i64(n), .None => std.json.Value.Null }
+    .Some(found)
+}
+
+priv fn same_finding(issue: str, row: std.json.Value, entry: Finding) -> bool {
+    let pass = jget(row, "pass")
+    entry.issue == issue && jget(row, "bug") == entry.bug && jget(row, "head") == entry.head
+        && scope_val(row) == entry.scope
+        && (pass.is_null() || entry.pass.is_null() || pass == entry.pass)
+        && (entry.item.is_null() || jget(row, "item") == entry.item)
+}
+
+priv fn is_noise(row: std.json.Value) -> bool { mono_settings.str_in(str_or(row, "kind", ""), SCREEN_NOISE) }
+
+priv fn polish_row(key: str, issue: str, row: std.json.Value, extra: [str]) -> std.json.Value {
+    let b = std.json.object()
+    b.push("id", mono_settings.jstr(key))
+    b.push("source", mono_settings.jstr(issue))
+    for field in ROW_FIELDS { b.push(field, jget(row, field)) }
+    b.push("head", jget(row, "head"))
+    let evidence = jget(row, "evidence")
+    b.push("evidence", if evidence.is_null() { mono_settings.empty_list() } else { evidence })
+    push_identity(row, jget(row, "pass"), mut b)
+    for i in 0u64..extra.len() { if mono_settings.obj_get(row, extra[i]) is .Some(v) { b.push(extra[i], v) } }
+    b.finish()
+}
+
+// Collects open remarks from qa/<KEY>/remarks.json and optional legacy gate.json lists for a polish pass.
+pub fn polish_remarks(root: str, sources: std.json.Value, noise_only: bool = false) -> Vec<std.json.Value> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let valid = sources.is_array() && sources.len() > 0u64
+    for i in 0u64..sources.len() {
+        let src = mono_settings.list_at(sources, i) ?? std.json.Value.Null
+        valid = valid && is_issue_key(str_or(src, "issue", "")) && is_sha40(str_or(src, "head", ""))
+    }
+    need_remarks(valid, "sources need at least one source task with issue and merged head")?
+    let resolved_root = mono_kit.resolve_abs(root)?
+    let result: Vec<std.json.Value> = []
+    let seen = Set.new<str>()
+    let findings: Vec<Finding> = []
+    let noise_items = Set.new<str>()
+    for i in 0u64..sources.len() {
+        let src = mono_settings.list_at(sources, i) ?? std.json.Value.Null
+        let issue = str_or(src, "issue", "")
+        let head = str_or(src, "head", "")
+        // Register every ledger remark (open AND closed) first so legacy gate.lists never resurrects a closed remark or duplicates a finding.
+        for remark in read_remarks(resolved_root, issue)? {
+            let id = shown(jget(remark, "id"))
+            if id.is_empty() { continue }
+            if finding_of(issue, remark)? is .Some(f) { findings.push(move f) }
+            let item = shown(jget(remark, "item"))
+            if is_noise(remark) && !item.is_empty() { let _ = noise_items.insert("$issue:$item") }
+            let is_open = str_or(remark, "outcome", "") == "open"
+            if is_open && noise_only && !is_noise(remark) { continue }
+            if seen.insert("$issue:$id") && is_open { result.push(polish_row("$issue:$id", issue, remark, [])) }
+        }
+
+        let gate_path = gate_file(resolved_root, issue, head)
+        if !mono_kit.exists_follow(gate_path) { continue }
+        let gate = mono_kit.read_json(gate_path)?
+        need_remarks(str_or(gate, "issue", "") == issue && str_or(gate, "head", "") == head, "gate.json of another task or build: $gate_path")?
+        let lists = jget(gate, "lists")
+        if noise_only {
+            for row in opt_rows(lists, "screenNotes", "remarks")? {
+                let item = shown(jget(row, "item"))
+                let key = "$issue:$item"
+                if is_noise(row) && !noise_items.contains(key) && !findings.any(|f| same_finding(issue, row, f)) && seen.insert(key.clone()) {
+                    result.push(polish_row(key, issue, row, ["screen", "point"]))
+                }
+            }
+            continue
+        }
+        for row in opt_rows(lists, "polish", "remarks")? {
+            let remark = shown(jget(row, "remark"))
+            if remark.is_empty() && findings.any(|f| same_finding(issue, row, f)) { continue }
+            let bug = shown(jget(row, "bug"))
+            let id = "${str_or(row, "scope", "task")}:${str_or(row, "head", head)}:${if bug.is_empty() { shown(jget(row, "item")) } else { bug }}"
+            let key = "$issue:${if remark.is_empty() { id } else { remark }}"
+            if seen.insert(key.clone()) { result.push(polish_row(key, issue, row, [])) }
+        }
+        for row in opt_rows(lists, "standGap", "remarks")? {
+            let scope = str_or(row, "scope", "task")
+            let item = shown(jget(row, "item"))
+            let rem = shown(jget(row, "remark"))
+            let key = "$issue:stand:$scope:${if rem.is_empty() { item.clone() } else { rem }}"
+            if !seen.insert(key.clone()) { continue }
+            let named = if item.is_empty() { row.clone() } else { mono_kit.json_set_field(row.clone(), "item", mono_settings.jstr("$scope/$item"))? }
+            result.push(polish_row(key, issue, mono_kit.json_set_field(move named, "standGap", mono_settings.jbool(true))?, ["standGap"]))
+        }
+    }
+    result
+}

@@ -17,6 +17,7 @@ concurrency:
 # the part names below list the same count.
 env:
   MACHINES: 24
+  BLOOD_TEST_TIMEOUT_MS: 180000
 
 jobs:
   # On pull requests, decide once whether the diff stays strictly inside
@@ -120,7 +121,7 @@ jobs:
           cd native
           blood --version
           blood check
-          blood test
+          blood test --timeout=120
           blood lint
       - name: Build native mono binary (linux-arm64)
         shell: bash
@@ -181,7 +182,7 @@ jobs:
           cd native
           blood --version
           blood check
-          blood test
+          blood test --timeout=120
           blood lint
       - name: Build and verify macos-arm64 and macos-x64 binaries
         shell: bash
@@ -225,6 +226,49 @@ jobs:
             echo "Unexpected non-system dylib in macos-x64 binary" >&2
             exit 1
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mono-macos-x64
+          path: ${{ runner.temp }}/mono-macos/mono-*-macos-x64
+          retention-days: 1
+          overwrite: true
+
+  # Smoke-test the cross-compiled macos-x64 release binary on a real Intel Mac runner.
+  smoke-mono-macos-intel:
+    name: smoke-mono-macos-intel
+    needs: [scope, build-mono-macos]
+    if: ${{ always() && !cancelled() && needs.build-mono-macos.result == 'success' && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.native_changed == 'true') }}
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: mono-macos-x64
+          path: ${{ runner.temp }}/mono-macos-x64
+      - name: Run macos-x64 binary on real Intel macOS
+        shell: bash
+        run: |
+          arch="$(uname -m)"
+          echo "Runner arch: $arch"
+          test "$arch" = "x86_64"
+          expected_ver="$(tr -d '\r\n' < VERSION)"
+          bin="$RUNNER_TEMP/mono-macos-x64/mono-${expected_ver}-macos-x64"
+          chmod 0755 "$bin"
+          file "$bin"
+          actual_ver="$(cd "$RUNNER_TEMP" && "$bin" --version)"
+          echo "Intel --version: $actual_ver"
+          test "$actual_ver" = "mono $expected_ver"
+          "$bin" validate-plugin
+          "$bin" install --help >/dev/null
+          "$bin" rollback --help >/dev/null
+          tmp_home="$(mktemp -d "$RUNNER_TEMP/intel-home.XXXXXX")"
+          hint_out="$(HOME="$tmp_home" "$bin" compact-hint)"
+          test -z "$hint_out"
+          rm -rf "$tmp_home"
 
   # Verify Linux x86_64 build (matching release.yml ubuntu-24.04) on push to
   # main or when a PR changes native/, bin/ or .github/.
@@ -256,7 +300,7 @@ jobs:
           cd native
           blood --version
           blood check
-          blood test
+          blood test --timeout=120
           blood lint
       - name: Build and verify linux-x64 binary
         shell: bash

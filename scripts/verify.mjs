@@ -278,6 +278,7 @@ const steps = [
   // docs-check runs manually during wiki sync; keep its native tests in verify.
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs"] },
   { id: "mono-checks-parity", weight: 2, label: "node --test native settings parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-settings-parity.test.mjs"] },
+  { id: "mono-qa-parity", weight: 2, label: "node --test native QA gate, remarks and mutex parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-qa-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },
   { id: "settings", weight: 8, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/project-labels.test.mjs", "scripts/design-tool.test.mjs"] },
   { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
