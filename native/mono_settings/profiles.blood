@@ -12,8 +12,8 @@ pub struct ProfileCommandOptions {
     pub config: Option<str> = .None,
 }
 
-priv fn opt_val_str(val: std.json.Value, key: str) -> Option<str> {
-    match obj_get(val, key) { .Some(v) => if v.is_null() { .None } else { .Some(val_str(v)) }, .None => .None }
+priv fn opt_str_field(val: std.json.Value, key: str) -> Option<str> {
+    match obj_get(val, key) { .Some(v) => v.as_str(), .None => .None }
 }
 
 priv fn obj1(key: str, val: std.json.Value) -> std.json.Value {
@@ -58,15 +58,16 @@ pub fn nfc(text: str) -> str {
 }
 
 priv fn read_profiles_doc(file: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    let raw = std.sys.Fs.read(file) catch {
+    let raw_text = std.sys.Fs.read_text(file) catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
             let b = std.json.object()
             b.push("active", std.json.Value.Null); b.push("previous", std.json.Value.Null); b.push("profiles", empty_obj())
             return b.finish()
         },
         std.sys.IoError { kind, .. } => fail mono_kit.err("файл не читается (${io_code(kind)})"),
+        std.Malformed { .. } => fail mono_kit.err("файл повреждён, это не JSON"),
     }
-    let data = std.json.Value.parse(std.text.from_utf8_lossy(raw)) catch {
+    let data = std.json.Value.parse(raw_text) catch {
         std.json.Bad { .. } => fail mono_kit.err("файл повреждён, это не JSON"),
     }
     if !data.is_object() || !match obj_get(data, "profiles") { .Some(p) => p.is_object(), .None => false } {
@@ -85,7 +86,7 @@ priv fn roles_of(data: std.json.Value, name: str) -> std.json.Value fails { mono
 }
 
 priv fn activate(data: std.json.Value, target: Option<str>) -> std.json.Value fails { mono_kit.CmdError } {
-    let cur = opt_val_str(data, "active")
+    let cur = opt_str_field(data, "active")
     if cur == target { return data.clone() }
     let d1 = mono_kit.json_set_field(data.clone(), "previous", jopt_str(cur))?
     mono_kit.json_set_field(move d1, "active", jopt_str(target))?
@@ -108,7 +109,7 @@ priv fn edit_roles(data_in: std.json.Value, cmd: str, opts: ProfileCommandOption
         fail mono_kit.err("Непонятно, чья это модель: ${opts.model ?? opts.engine ?? ""}. Добавьте --engine gpt, claude или antigravity")
     }
     if cmd == "set" && eng_opt.is_none() && opts.effort.is_none() { fail mono_kit.err("Укажите --model, --engine или --effort") }
-    let name = nfc(opts.profile ?? opt_val_str(data_in, "active") ?? FIRST_PROFILE)
+    let name = nfc(opts.profile ?? opt_str_field(data_in, "active") ?? FIRST_PROFILE)
     if !regex.is_match(mono_kit.compile_re("^[\\p{L}\\p{N}][\\p{L}\\p{N} ._-]*$")?, name) {
         fail mono_kit.err("Имя профиля: буквы, цифры, пробел, точка, дефис")
     }
@@ -144,7 +145,12 @@ priv fn change_profiles(cmd: str, opts: ProfileCommandOptions, defaults: std.jso
     mono_kit.with_lock("$file.lock", mono_kit.LockOptions { reclaim_dead: true }, |_| {
         let updated = try {
             let data = read_profiles_doc(file)?
-            if opt_val_str(data, "active") is .Some(av) { let _ = roles_of(data, av)? }
+            for key in ["active", "previous"] {
+                if obj_get(data, key) is .Some(v) {
+                    if !v.is_null() && !v.is_str() { fail mono_kit.err("неверное значение $key") }
+                }
+            }
+            if opt_str_field(data, "active") is .Some(av) { let _ = roles_of(data, av)? }
             let profiles = obj_get(data, "profiles") ?? empty_obj()
             for (name, _) in js_obj_entries(profiles) {
                 let roles = roles_of(data, name)?
@@ -157,7 +163,7 @@ priv fn change_profiles(cmd: str, opts: ProfileCommandOptions, defaults: std.jso
                 }
             }
             for key in ["active", "previous"] {
-                let valid = match obj_get(data, key) { .Some(v) => obj_has(profiles, val_str(v)), .None => obj_has(profiles, "undefined") }
+                let valid = match opt_str_field(data, key) { .Some(s) => obj_has(profiles, s), .None => false }
                 if !valid { data = mono_kit.json_set_field(move data, key, std.json.Value.Null)? }
             }
             match cmd {
@@ -169,8 +175,8 @@ priv fn change_profiles(cmd: str, opts: ProfileCommandOptions, defaults: std.jso
                 },
                 "off" => activate(data, .None)?,
                 "back" => {
-                    let prev = opt_val_str(data, "previous")
-                    if opt_val_str(data, "active").is_none() && prev.is_none() { fail mono_kit.err("Возвращать нечего: профиль ещё не включали") }
+                    let prev = opt_str_field(data, "previous")
+                    if opt_str_field(data, "active").is_none() && prev.is_none() { fail mono_kit.err("Возвращать нечего: профиль ещё не включали") }
                     activate(data, prev)?
                 },
                 _ => data,
@@ -195,6 +201,12 @@ priv fn comm_client(comm: str) -> Option<str> {
     }
 }
 
+priv fn is_worker_comm(comm: str) -> bool {
+    let base = (try std.path.file_name_in(.Posix, comm)).ok() ?? comm
+    base == "linear-local-coding-worker" || base == "Linear Coding Worker"
+        || (comm.contains("/Linear Coding Worker.app") && comm.contains("/Contents/MacOS/"))
+}
+
 priv fn read_ancestors() -> (Vec<str>, bool) needs { std.sys.Process } {
     let out = mono_kit.run_cmd("/bin/ps", ["-p", "${std.sys.Process.pid()}", "-o", "ppid="], mono_kit.RunOptions { timeout_ms: 5_000u64 }) catch {
         mono_kit.CmdError { .. } => return ([], false),
@@ -213,15 +225,115 @@ priv fn read_ancestors() -> (Vec<str>, bool) needs { std.sys.Process } {
     (move comms, pid <= 1u64)
 }
 
-priv fn own_chat() -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn canonical_path(dir: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.resolve(dir)).ok() ?? (try mono_kit.resolve_abs(dir)).ok() ?? dir.clone()
+}
+
+priv fn path_inside(dir: str, target: str) -> bool {
+    target == dir || target.starts_with("$dir/")
+}
+
+priv fn detect_worker_child(comms: Vec<str>) -> Option<str> {
+    let .Some(i) = comms.find_index(|c| is_worker_comm(c)) else { return .None }
+    if i == 0u64 { return .Some("other") }
+    match comm_client(comms[i - 1u64]) {
+        .Some("antigravity") => .Some("antigravity"),
+        .Some("claude") => .Some("claude"),
+        _ => .Some("other"),
+    }
+}
+
+priv fn claude_session_env(confirmed_claude: bool) -> Option<str> needs { std.sys.Env } {
+    if env_nonempty("CLAUDE_SESSION_ID") is .Some(v) { return .Some(v) }
+    let .Some(code_id) = env_nonempty("CLAUDE_CODE_SESSION_ID") else { return .None }
+    let other = has_env("CODEX_THREAD_ID") || has_env("ANTIGRAVITY_AGENT") || has_env("ANTIGRAVITY_CONVERSATION_ID")
+    if !other || confirmed_claude { .Some(code_id) } else { .None }
+}
+
+priv fn has_session_in_dir(config_dir: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.join_in(.Posix, config_dir, "sessions")
+    let .Ok(entries) = (try std.sys.Fs.list(dir)) else { return false }
+    let id_re = (try mono_kit.compile_re("^[A-Za-z0-9_-]+$")).ok()
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let file = std.path.join_in(.Posix, dir, entry.name)
+        let text_opt: Option<str> = try std.sys.Fs.read_text(file)
+        let .Some(text) = text_opt else { continue }
+        let .Ok(rec) = (try std.json.Value.parse(text)) else { continue }
+        let .Some(sid) = mono_kit.json_str(rec, "sessionId") else { continue }
+        let .Some(rcwd) = mono_kit.json_str(rec, "cwd") else { continue }
+        let sid_ok = match id_re { .Some(re) => regex.is_match(re, sid), .None => !sid.is_empty() }
+        if sid_ok && canonical_path(rcwd) == cwd { return true }
+    }
+    false
+}
+
+priv fn read_ready_json(home: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Ok(mh) = (try mono_kit.mono_home(home)) else { return .None }
+    let orch = std.path.join_in(.Posix, mh, "orchestrator")
+    let cur = std.path.join_in(.Posix, orch, "mono")
+    let old = std.path.join_in(.Posix, orch, "mono-agent-workflow")
+    let use_old = match mono_kit.lstat_opt(old) {
+        .Some(_) => match (try std.sys.Fs.read_link(old)) {
+            .Ok(t) => mono_kit.resolve_lexical(orch, t) != std.path.normalize_in(.Posix, cur),
+            .Err(_) => true,
+        },
+        .None => false,
+    }
+    let file = std.path.join_in(.Posix, if use_old { old } else { cur }, "workbench/ready.json")
+    let .Some(st) = mono_kit.lstat_opt(file) else { return .None }
+    if st.kind != std.sys.FileKind.File { return .None }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(text) = text_opt else { return .None }
+    (try std.json.Value.parse(text)).ok()
+}
+
+priv fn is_workbench_workspace(cwd: str, wdir: str, ready: Option<std.json.Value>) -> bool needs { std.sys.Fs } {
+    if path_inside(wdir, cwd) { return true }
+    let .Some(r) = ready else { return false }
+    let roots: Vec<str> = []
+    if obj_get(r, "products") is .Some(prods) {
+        for i in 0u64..prods.len() {
+            if list_at(prods, i) is .Some(row) {
+                if get_path(row, "binding.checkouts") is .Some(cks) {
+                    for j in 0u64..cks.len() {
+                        if list_at(cks, j) is .Some(ck) {
+                            if mono_kit.json_str(ck, "dir") is .Some(d) { roots.push(canonical_path(d)) }
+                        }
+                    }
+                }
+            }
+        }
+    } else if mono_kit.json_str(r, "productRoot") is .Some(pr) { roots.push(canonical_path(pr)) }
+    let cur = cwd.clone()
+    loop {
+        if roots.any(|d| d == cur) { return true }
+        let parent = std.path.parent_in(.Posix, cur) catch { NotFound {} => break }
+        if parent.is_empty() || parent == cur { break }
+        cur = move parent
+    }
+    false
+}
+
+priv fn is_prepared_profile_dir(config_dir: str, home: str, ready: Option<std.json.Value>) -> bool needs { std.sys.Fs } {
+    let .Some(r) = ready else { return false }
+    let target = canonical_path(config_dir)
+    if obj_get(r, "profileDirs") is .Some(pds) {
+        for (_, v) in obj_entries(pds) { if v.as_str() is .Some(d) { if canonical_path(d) == target { return true } } }
+    }
+    if obj_get(r, "packRoots") is .Some(prs) {
+        for (k, _) in obj_entries(prs) {
+            if k != "antigravity" && canonical_path(std.path.join_in(.Posix, home, ".$k")) == target { return true }
+        }
+    }
+    false
+}
+
+priv fn own_chat(wdir: str, cwd: str, comms: Vec<str>, complete: bool) -> Option<(str, bool)> needs { std.sys.Env } {
     let codex = has_env("CODEX_THREAD_ID")
     let agy = has_env("ANTIGRAVITY_AGENT") || has_env("ANTIGRAVITY_CONVERSATION_ID")
     if !codex && !agy { return .None }
-    let (comms, complete) = read_ancestors()
-    let w_idx: Option<u64> = comms.find_index(|c| {
-        let base = (try std.path.file_name_in(.Posix, c)).ok() ?? c
-        base == "linear-local-coding-worker" || base == "Linear Coding Worker" || (c.contains("/Linear Coding Worker.app") && c.contains("/Contents/MacOS/"))
-    })
+    let w_idx: Option<u64> = comms.find_index(|c| is_worker_comm(c))
     let owner: Option<str> = .None
     for i in 0u64..(w_idx ?? comms.len()) { if comm_client(comms[i]) is .Some(c) { owner = .Some(c) } }
     let hidden = w_idx.is_none() && !complete && (has_env("CLAUDECODE") || has_env("ANTIGRAVITY_AGENT"))
@@ -230,41 +342,82 @@ priv fn own_chat() -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Env, std.s
         else if codex && !hidden { "codex" }
         else if agy && !has_env("CLAUDE_SESSION_ID") { "antigravity" }
         else { return .None }
-    let in_worker = match (try mono_kit.home_dir()) {
-        .Ok(h) => {
-            let cwd = (try std.sys.Fs.resolve(".")).ok() ?? "."
-            let wdir = std.path.join_in(.Posix, (try std.sys.Fs.resolve(h)).ok() ?? h, ".linear/local-coding-worker")
-            cwd == wdir || cwd.starts_with("$wdir/")
-        },
-        .Err(_) => false,
-    }
-    let is_wb = w_idx.is_some() || ((!complete || client == "antigravity") && in_worker)
+    let is_wb = w_idx.is_some() || ((!complete || client == "antigravity") && path_inside(wdir, cwd))
     .Some((client, is_wb))
 }
 
-priv fn detect_host_and_workbench(explicit_host: Option<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn detect_host_and_workbench(explicit_host: Option<str>, default_host: str = "codex") -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mh = env_nonempty("MONO_HOST")
     let host_known = match mh { .Some(v) => str_in(v, ["workbench", "desktop", "cli", "legacy"]), .None => false }
     if explicit_host is .Some(h) { if host_known { return (h.clone(), mh == .Some("workbench")) } }
-    let chat = own_chat()
+    let home = match (try mono_kit.home_dir()) { .Ok(h) => canonical_path(h), .Err(_) => "" }
+    let wdir = if home.is_empty() { "" } else { std.path.join_in(.Posix, home, ".linear/local-coding-worker") }
+    let cwd = canonical_path(".")
+    let has_chat_env = has_env("CODEX_THREAD_ID") || has_env("ANTIGRAVITY_AGENT") || has_env("ANTIGRAVITY_CONVERSATION_ID")
+    let (comms, complete): (Vec<str>, bool) = if has_chat_env { read_ancestors() } else { ([], false) }
+    let anc_loaded = has_chat_env
+    let chat = own_chat(wdir, cwd, comms, complete)
+    let chat_is_claude = match chat { .Some((c, _)) => c == "claude", .None => false }
+    let ready: Option<std.json.Value> = .None
+    let ready_loaded = false
+    let cdir_env = env_nonempty("CLAUDE_CONFIG_DIR")
+    let claude_dir = cdir_env ?? (if home.is_empty() { ".claude" } else { std.path.join_in(.Posix, home, ".claude") })
+
     let host = match explicit_host {
         .Some(h) => h.clone(),
         .None => {
             let mwc = env_nonempty("MONO_WORKBENCH_CLIENT")
             let client: Option<str> = if mwc == .Some("claude") || mwc == .Some("antigravity") { mwc }
                 else if chat is .Some((c, _)) { .Some(c.clone()) }
-                else if has_env("CLAUDE_SESSION_ID") || has_env("CLAUDE_CODE_SESSION_ID") { .Some("claude") }
-                else { .None }
+                else if claude_session_env(false).is_some() { .Some("claude") }
+                else if has_session_in_dir(claude_dir, cwd) { .Some("claude") }
+                else {
+                    if !anc_loaded { let p = read_ancestors(); comms = p.0; complete = p.1; anc_loaded = true }
+                    match detect_worker_child(comms) {
+                        .Some("antigravity") => .Some("antigravity"),
+                        .Some("claude") => .Some("claude"),
+                        .Some(_) => .None,
+                        .None => if cdir_env is .Some(cd) {
+                            if !ready_loaded { ready = if home.is_empty() { .None } else { read_ready_json(home) }; ready_loaded = true }
+                            if is_prepared_profile_dir(cd, home, ready) { .Some("claude") } else { .None }
+                        } else { .None },
+                    }
+                }
             match client {
                 .Some("codex") => "codex", .Some("antigravity") => "antigravity", .Some("claude") => "claude-code",
-                _ => if has_env("CLAUDECODE") { "claude-code" } else { "codex" },
+                _ => if has_env("CLAUDECODE") { "claude-code" } else { default_host.clone() },
             }
         },
     }
+
     let workbench = if host_known { mh == .Some("workbench") }
-        else if chat is .Some((c, wb)) { c != "claude" && wb }
-        else if has_env("CLAUDE_DESKTOP") || has_env("ELECTRON_RUN_AS_NODE") || has_env("TERM_PROGRAM") || has_env("TMUX") || has_env("SSH_TTY") { false }
-        else { has_env("CLAUDE_SESSION_ID") || has_env("MONO_WORKBENCH_CLIENT") }
+    else {
+        let non_claude_chat: Option<bool> = match chat { .Some((c, wb)) => if c == "claude" { .None } else { .Some(wb) }, .None => .None }
+        if non_claude_chat == .Some(true) { true }
+        else {
+            let in_worker = !wdir.is_empty() && path_inside(wdir, cwd)
+            let has_sess = non_claude_chat.is_none() && (has_env("MONO_WORKBENCH_CLIENT") || has_env("CLAUDE_SESSION_ID") || has_env("ANTIGRAVITY_AGENT") || has_env("ANTIGRAVITY_CONVERSATION_ID"))
+            if has_sess && in_worker { true }
+            else {
+                if !ready_loaded && (has_sess || cdir_env.is_some() || claude_session_env(chat_is_claude).is_some()) {
+                    ready = if home.is_empty() { .None } else { read_ready_json(home) }; ready_loaded = true
+                }
+                let in_ws = is_workbench_workspace(cwd, wdir, ready)
+                if has_sess && in_ws { true }
+                else if has_env("CLAUDE_DESKTOP") || has_env("ELECTRON_RUN_AS_NODE") || has_env("TERM_PROGRAM") || has_env("TMUX") || has_env("SSH_TTY") || non_claude_chat.is_some() { false }
+                else {
+                    let claude_ok = claude_session_env(chat_is_claude).is_some() && (in_worker || in_ws)
+                    let worker_claude = if claude_ok {
+                        if !anc_loaded { let p = read_ancestors(); comms = p.0; complete = p.1; anc_loaded = true }
+                        detect_worker_child(comms) == .Some("claude")
+                    } else { false }
+                    if worker_claude || has_session_in_dir(claude_dir, cwd) { true }
+                    else if cdir_env is .Some(cd) { in_ws && is_prepared_profile_dir(cd, home, ready) }
+                    else { false }
+                }
+            }
+        }
+    }
     (host, workbench)
 }
 
@@ -279,7 +432,10 @@ priv fn launch_view(role: str, host: str, merged: std.json.Value, workbench: boo
             let (cfg, _, _) = with_profile(scoped, role, host, pack_root, active.roles, defaults)?
             let rt = role_route(role, cfg, pack_root, host) catch {
                 e => {
-                    let m = opt_val_str(get_path(cfg, "models.roles.$role") ?? empty_obj(), "model") ?? "модель не разрешена"
+                    let m = match get_path(cfg, "models.roles.$role.model") {
+                        .Some(v) => if v.is_null() { "модель не разрешена" } else { val_str(v) },
+                        .None => "модель не разрешена",
+                    }
                     fail mono_kit.err(mono_kit.redact_error("$role ($m): ${e.message}"))
                 },
             }
@@ -374,6 +530,7 @@ priv fn read_product_for_models(file_opt: Option<str>, active: ActiveProfile, pa
             let resolved = settings_file(f)
             let _ = std.sys.Fs.read(resolved) catch {
                 std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail mono_kit.err("ENOENT: no such file or directory, open '$resolved'"),
+                std.sys.IoError { kind: std.sys.IoKind.IsDir, .. } => fail mono_kit.err("EISDIR: illegal operation on a directory, read"),
                 e => fail mono_kit.io_err(e),
             }
             let (_, _, m) = read_merged_config(f)?
@@ -417,10 +574,12 @@ pub fn run_profile_command(cmd: str, opts: ProfileCommandOptions, pack_root: str
     if opts.profile is .Some(raw_p) {
         if !raw_p.is_empty() && Option.Some(nfc(raw_p)) != active.name { out.push("Профиль «$raw_p» сохранён, но не включён") }
     }
-    let (host, workbench) = detect_host_and_workbench(opts.host)
+    let (host, workbench) = detect_host_and_workbench(opts.host, "codex")
     let cfg_arg = opts.config ?? ""
-    let file_opt: Option<str> = if !cfg_arg.is_empty() { .Some(mono_kit.resolve_abs(cfg_arg)?) }
-        else { let loc = mono_kit.resolve_abs(config_file("."))?; if mono_kit.exists_follow(loc) { .Some(loc) } else { .None } }
+    let file_opt: Option<str> = match opts.config {
+        .Some(c) => .Some(mono_kit.resolve_abs(if c.is_empty() { "." } else { c })?),
+        .None => { let loc = mono_kit.resolve_abs(config_file("."))?; if mono_kit.exists_follow(loc) { .Some(loc) } else { .None } },
+    }
     if show { out.push("Среда: ${if workbench { "Workbench (${host_label(host)})" } else { host_label(host) }}") }
     if roles.any(|r| takes_profile(r)) {
         let (view_json, merged) = match (try read_product_for_models(file_opt, active, pack_root)) {

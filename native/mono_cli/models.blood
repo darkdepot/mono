@@ -41,7 +41,11 @@ priv fn parse_models_flags(args: Vec<str>) -> mono_settings.ProfileCommandOption
             i = i + 2u64
             continue
         }
-        if arg.starts_with("-") && arg.len() > 1u64 { fail mono_kit.err("Unknown option '$arg'") }
+        if arg.starts_with("-") && arg.len() > 1u64 {
+            let end = 2u64
+            while end < arg.len() && !arg.is_char_boundary(end) { end = end + 1u64 }
+            fail mono_kit.err("Unknown option '${arg[0u64..end]}'")
+        }
         fail mono_kit.err("Unexpected argument '$arg'. This command does not take positional arguments")
     }
     opts

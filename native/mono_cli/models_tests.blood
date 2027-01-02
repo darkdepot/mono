@@ -1,20 +1,9 @@
 namespace mono_cli
 
-test "cli models passes all 22 shared data fixture cases end-to-end in isolated temp dirs" {
-    provide { std.sys.Host, mono_posix.MockPosixOps } {
-        let pack_root = mono_kit.resolve_abs("..")?
-        let fixture_path = std.path.join_in(.Posix, pack_root, "scripts/test-fixtures/model-profiles-cases.json")
-        let fixture = mono_settings.read_json_file(fixture_path)?
-        let .Some(cases) = mono_settings.obj_get(fixture, "cases") else { fail mono_kit.err("missing cases") }
-        assert cases.is_array() && cases.len() >= 20u64
-
-        let tmp = std.r#test.TempDir.with_prefix("mono-models-fixture-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let base_root = std.sys.Fs.resolve(tmp.path())?
-
-        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
-
-        for ci in 0u64..cases.len() {
+priv fn run_models_fixture_slice(pack_root: str, base_root: str, cases: std.json.Value, start: u64, end_excl: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError, std.sys.IoError, std.Malformed } {
+    let hi = if end_excl < cases.len() { end_excl } else { cases.len() }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+    for ci in start..hi {
             let .Some(c) = mono_settings.list_at(cases, ci) else { continue }
             let cname = mono_kit.json_str(c, "name") ?? ""
             let case_dir = std.path.join_in(.Posix, base_root, cname)
@@ -97,7 +86,32 @@ test "cli models passes all 22 shared data fixture cases end-to-end in isolated 
                 }
             }
         }
-        }
+    }
+}
+
+test "cli models passes shared data fixture cases 01-11 in isolated temp dirs" {
+    provide { std.sys.Host, mono_posix.MockPosixOps } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let fixture = mono_settings.read_json_file(std.path.join_in(.Posix, pack_root, "scripts/test-fixtures/model-profiles-cases.json"))?
+        let .Some(cases) = mono_settings.obj_get(fixture, "cases") else { fail mono_kit.err("missing cases") }
+        assert cases.is_array() && cases.len() >= 20u64
+        let tmp = std.r#test.TempDir.with_prefix("mono-models-fixture-a-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base_root = std.sys.Fs.resolve(tmp.path())?
+        run_models_fixture_slice(pack_root, base_root, cases, 0u64, 11u64)?
+    }
+}
+
+test "cli models passes shared data fixture cases 12-22 in isolated temp dirs" {
+    provide { std.sys.Host, mono_posix.MockPosixOps } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let fixture = mono_settings.read_json_file(std.path.join_in(.Posix, pack_root, "scripts/test-fixtures/model-profiles-cases.json"))?
+        let .Some(cases) = mono_settings.obj_get(fixture, "cases") else { fail mono_kit.err("missing cases") }
+        assert cases.is_array() && cases.len() >= 20u64
+        let tmp = std.r#test.TempDir.with_prefix("mono-models-fixture-b-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base_root = std.sys.Fs.resolve(tmp.path())?
+        run_models_fixture_slice(pack_root, base_root, cases, 11u64, 100u64)?
     }
 }
 
@@ -140,14 +154,72 @@ test "cli models help, flags, NFC, lossy UTF-8, empty env fallback, and mode pre
         let def_file = std.path.join_in(.Posix, home_dir, ".mono/model-profiles.json")
         assert mono_kit.exists_follow(def_file)
 
-        // Invalid UTF-8 bytes in profile file are decoded lossily without crashing.
+        // Invalid UTF-8 bytes inside a JSON string are rejected (not lossily accepted) by both models and settings show.
         let bad_utf8 = std.path.join_in(.Posix, root, "bad-utf8.json")
         assert bad_utf8.starts_with("$root/")
-        std.sys.Fs.write(bad_utf8, [123u8, 255u8, 125u8])?
+        let bad_prefix = std.bytes.of_str("{\"active\":\"astra\",\"profiles\":{\"astra\":{\"roles\":{\"qa\":{\"effort\":\"low\"}}}},\"note\":\"")
+        let bad_suffix = std.bytes.of_str("\"}")
+        let bad_bytes: Vec<u8> = []
+        for i in 0u64..bad_prefix.len() { bad_bytes.push(bad_prefix[i]) }
+        bad_bytes.push(255u8)
+        for i in 0u64..bad_suffix.len() { bad_bytes.push(bad_suffix[i]) }
+        std.sys.Fs.write(bad_utf8, bad_bytes)?
         std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", bad_utf8)
+        let active_bad = mono_settings.active_profile(pack_root)?
+        assert active_bad.name.is_none()
+        assert (active_bad.problem ?? "").contains("файл повреждён, это не JSON")
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch(["models", "show", "--host", "claude-code"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("файл повреждён, это не JSON")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "set", "--role", "qa", "--effort", "high", "--host", "claude-code"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Ничего не записано")
+        assert std.sys.Fs.read(bad_utf8)? == bad_bytes
+
+        // Item 2: non-string active / previous are refused before write without mutating the file.
+        for bad_doc in [
+            "{\"active\":1,\"profiles\":{\"1\":{\"roles\":{}}}}",
+            "{\"active\":true,\"profiles\":{\"true\":{\"roles\":{}}}}",
+            "{\"active\":\"a\",\"previous\":{},\"profiles\":{\"a\":{\"roles\":{}}}}",
+            "{\"active\":\"a\",\"previous\":[],\"profiles\":{\"a\":{\"roles\":{}}}}",
+        ] {
+            let p = std.path.join_in(.Posix, root, "bad-type.json")
+            assert p.starts_with("$root/")
+            std.sys.write_text(p, bad_doc)?
+            std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", p)
+            std.sys.Stdio.Capture.clear_stderr()
+            assert dispatch(["models", "set", "--role", "qa", "--effort", "high", "--host", "claude-code"]) == 1u8
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Ничего не записано")
+            assert mono_kit.read_text(p)? == bad_doc
+        }
+
+        // Item 6: explicit empty --config= prints show header and exits 1; set writes with warning and exits 0.
+        let empty_cfg_prof = std.path.join_in(.Posix, root, "empty-cfg.json")
+        assert empty_cfg_prof.starts_with("$root/")
+        std.sys.Env.Test.set("MONO_MODEL_PROFILES_FILE", empty_cfg_prof)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "show", "--config=", "--host", "claude-code"]) == 1u8
+        let ec_show_out = std.sys.Stdio.Capture.stdout_text()?
+        assert ec_show_out.contains("Личный профиль не включён")
+        assert ec_show_out.contains("Среда: Claude Code")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("EISDIR")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "set", "--role", "qa", "--effort", "low", "--config=", "--host", "claude-code"]) == 0u8
+        let ec_set_out = std.sys.Stdio.Capture.stdout_text()?
+        assert ec_set_out.contains("Включён профиль «личный»")
+        assert ec_set_out.contains("показать модели не удалось")
+        assert ec_set_out.contains("EISDIR")
+
+        // Item 8: short-flag cluster -xy names the first short flag -x (UTF-8 safe).
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "show", "-xy"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Unknown option '-x'\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["models", "show", "-фб"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "Unknown option '-ф'\n"
 
         // Atomic write preserves existing file mode and follows POSIX rename semantics on symlinks.
         let mode_file = std.path.join_in(.Posix, root, "mode-600.json")

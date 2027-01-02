@@ -564,3 +564,92 @@ test('MONO-1559: shared model-profiles-cases.json fixture passes via bin/mono mo
     }
   }
 });
+
+test('MONO-1559 r1: damaged profile types, host/workbench detection without MONO_HOST, --config=, invalid UTF-8 in settings show, and -xy', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-models-r1-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'home');
+  const workerCwd = path.join(home, '.linear', 'local-coding-worker', 'worktrees', 'demo');
+  const outsideCwd = path.join(dir, 'outside');
+  const claudeSessions = path.join(home, '.claude', 'sessions');
+  fs.mkdirSync(workerCwd, { recursive: true });
+  fs.mkdirSync(outsideCwd, { recursive: true });
+  fs.mkdirSync(claudeSessions, { recursive: true });
+  const cfgPath = path.join(outsideCwd, CONFIG_FILE);
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    schemaVersion: 1, projectName: 'R1', linearTeam: 'R1', languages: { linear: 'Russian', repo: 'English' },
+  }));
+
+  const cleanEnv = Object.fromEntries(Object.entries(monoLauncherEnv(process.env)).filter(([k]) =>
+    !k.startsWith('CLAUDE') && !k.startsWith('ANTIGRAVITY_') && !k.startsWith('MONO_HOST') &&
+    k !== 'MONO_WORKBENCH_CLIENT' && k !== 'CODEX_THREAD_ID' && k !== 'TERM_PROGRAM' && k !== 'TMUX' && k !== 'SSH_TTY' && k !== 'ELECTRON_RUN_AS_NODE'));
+  const runModels = (args, cwd, extraEnv = {}) => spawnSync(MONO_LAUNCHER, ['models', ...args], {
+    cwd, env: { ...cleanEnv, HOME: home, ...extraEnv }, encoding: 'utf8',
+  });
+
+  // Item 2: non-string active / previous are refused without rewriting the profile file.
+  const prof = path.join(dir, 'prof.json');
+  for (const raw of [
+    JSON.stringify({ active: 1, profiles: { '1': { roles: {} } } }),
+    JSON.stringify({ active: 'a', previous: {}, profiles: { a: { roles: {} } } }),
+  ]) {
+    fs.writeFileSync(prof, raw);
+    const res = runModels(['set', '--role', 'qa', '--effort', 'high', '--host', 'claude-code'], outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: prof });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /Ничего не записано/);
+    assert.equal(fs.readFileSync(prof, 'utf8'), raw);
+  }
+
+  // Item 4: host and Workbench detection without MONO_HOST or --host.
+  const absentProf = path.join(dir, 'absent.json');
+  // 4a: inside ~/.linear/local-coding-worker with CLAUDE_SESSION_ID and TERM_PROGRAM -> Workbench (Claude Code)
+  const wbWithTerm = runModels(['show'], workerCwd, { CLAUDE_SESSION_ID: 'sess-1', TERM_PROGRAM: 'Apple_Terminal', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(wbWithTerm.status, 0, wbWithTerm.stderr);
+  assert.match(wbWithTerm.stdout, /^Среда: Workbench \(Claude Code\)$/m);
+
+  // 4b: outside Workbench with only CLAUDE_SESSION_ID -> Claude Code (NOT Workbench)
+  const outWithSess = runModels(['show'], outsideCwd, { CLAUDE_SESSION_ID: 'sess-1', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(outWithSess.status, 0, outWithSess.stderr);
+  assert.match(outWithSess.stdout, /^Среда: Claude Code$/m);
+
+  // 4c: only .claude/sessions/*.json matching current folder -> Claude Code (not Codex)
+  fs.writeFileSync(path.join(claudeSessions, '42424.json'), JSON.stringify({ sessionId: 'sess-from-dir', cwd: outsideCwd }));
+  const fromSessionFile = runModels(['show'], outsideCwd, { MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(fromSessionFile.status, 0, fromSessionFile.stderr);
+  assert.match(fromSessionFile.stdout, /^Среда: Workbench \(Claude Code\)$/m);
+  const fromSessionFileCli = runModels(['show'], outsideCwd, { TERM_PROGRAM: 'Apple_Terminal', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(fromSessionFileCli.status, 0, fromSessionFileCli.stderr);
+  assert.match(fromSessionFileCli.stdout, /^Среда: Claude Code$/m);
+
+  // Item 6: explicit empty --config= prints show header and fails (exit 1); set warns and exits 0.
+  const emptyShow = runModels(['show', '--config=', '--host', 'claude-code'], outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(emptyShow.status, 1);
+  assert.match(emptyShow.stdout, /Среда: Claude Code/);
+  assert.match(emptyShow.stderr, /EISDIR/);
+
+  const emptySetProf = path.join(dir, 'empty-set.json');
+  const emptySet = runModels(['set', '--role', 'qa', '--effort', 'low', '--config=', '--host', 'claude-code'], outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: emptySetProf });
+  assert.equal(emptySet.status, 0, emptySet.stderr);
+  assert.match(emptySet.stdout, /показать модели не удалось.*EISDIR/);
+
+  // Item 7: invalid UTF-8 inside a JSON string in profile is skipped by `mono settings show` (not applied).
+  const badUtf8Prof = path.join(dir, 'bad-utf8.json');
+  fs.writeFileSync(badUtf8Prof, Buffer.concat([
+    Buffer.from('{"active":"astra","profiles":{"astra":{"roles":{"qa":{"effort":"low"}}}},"note":"'),
+    Buffer.from([0xff]),
+    Buffer.from('"}'),
+  ]));
+  const ss = spawnSync(MONO_LAUNCHER, ['settings', 'show', '--config', cfgPath], {
+    cwd: outsideCwd, env: { ...cleanEnv, HOME: home, MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: badUtf8Prof }, encoding: 'utf8',
+  });
+  assert.equal(ss.status, 0, ss.stderr);
+  assert.match(ss.stdout, /Личный профиль моделей: файл повреждён, это не JSON/);
+  assert.doesNotMatch(ss.stdout, /Личный профиль: «astra»/);
+  assert.match(ss.stdout, /Тестировщик \(модель\): opus, глубина high, следует за паком/);
+
+  // Item 8: -xy names -x.
+  const shortFlag = runModels(['show', '-xy'], outsideCwd, { MONO_HOST: 'cli', MONO_MODEL_PROFILES_FILE: absentProf });
+  assert.equal(shortFlag.status, 1);
+  assert.equal(shortFlag.stderr.trim(), "Unknown option '-x'");
+});

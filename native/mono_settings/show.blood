@@ -151,17 +151,19 @@ priv fn profile_err(file: str, move name: Option<str>, move roles: Map<str, std.
 pub fn active_profile(pack_root: str) -> ActiveProfile needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     let defaults = pack_defaults(pack_root)?
     let file = profiles_file()?
-    let raw_bytes = std.sys.Fs.read(file) catch {
+    let raw_text = std.sys.Fs.read_text(file) catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None },
         std.sys.IoError { kind, .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл не читается (${io_code(kind)})"),
+        std.Malformed { .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл повреждён, это не JSON"),
     }
-    let raw_text = std.text.from_utf8_lossy(raw_bytes)
     let data = std.json.Value.parse(raw_text) catch { std.json.Bad { .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл повреждён, это не JSON") }
     let .Some(profiles) = obj_get(data, "profiles") else { return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "незнакомый формат файла") }
     if !data.is_object() || !profiles.is_object() { return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "незнакомый формат файла") }
     let .Some(av) = obj_get(data, "active") else { return ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None } }
     if av.is_null() { return ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None } }
-    let aname = val_str(av)
+    let .Some(aname) = av.as_str() else {
+        return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "неверное значение active")
+    }
     let roles_obj_opt: Option<std.json.Value> = match obj_get(profiles, aname) {
         .Some(po) => if po.is_object() { obj_get(po, "roles") } else { .None },
         .None => .None,
