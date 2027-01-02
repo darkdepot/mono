@@ -63,6 +63,17 @@ priv fn is_clean_line(v: Option<std.json.Value>) -> bool {
 }
 priv fn all_nonempty(list: Vec<str>) -> bool { for s in list { if s.trim().is_empty() { return false } }; true }
 
+priv fn is_valid_deploy_path(pat: str) -> bool {
+    if !is_clean_line(.Some(jstr(pat))) || pat.starts_with("/") { return false }
+    for part in pat.split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    for c in pat.chars() {
+        if c == '\\' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' { return false }
+    }
+    true
+}
+
 priv fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError } {
     need(only_keys(deploy, ["targets"]), "deploy", "expected {targets}, unknown field")?
     let targets = obj_get(deploy, "targets") ?? std.json.Value.Null
@@ -83,12 +94,7 @@ priv fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError
         need(only_keys(target, allowed.view_of()), "deploy", "unknown target field (at most five)")?
         if obj_get(target, "paths") is .Some(pv) {
             let ok = match arr_strs(pv) {
-                .Some(ps) => !ps.is_empty() && (for pat in ps {
-                    if !is_clean_line(.Some(jstr(pat))) || pat.starts_with("/") { break false }
-                    for part in pat.split("/") { if part == "." || part == ".." { break false } } else { true }
-                    let bad = for c in pat.chars() { if c == '\\' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' { break true } } else { false }
-                    if bad || pat.contains("/../") || pat.contains("/./") || pat == "." || pat == ".." || pat.starts_with("./") || pat.starts_with("../") || pat.ends_with("/.") || pat.ends_with("/..") { break false }
-                } else { true }),
+                .Some(ps) => !ps.is_empty() && (for pat in ps { if !is_valid_deploy_path(pat) { break false } } else { true }),
                 .None => false,
             }
             need(ok, "deploy", "paths require root-relative patterns with * or **")?
@@ -227,7 +233,7 @@ pub fn validate_landing(config: std.json.Value) -> std.json.Value fails { mono_k
         need(vl.is_object(), "landing", "validation must be an object")?
         need(only_keys(vl, ["check", "timeoutSec"]), "landing", "validation contains unknown keys")?
         need(is_nonempty_str(obj_get(vl, "check")), "landing", "validation.check must be non-empty")?
-        need(match obj_get(vl, "timeoutSec") { .Some(v) => match v.as_i64() { .Some(n) => n > 0i64, .None => false }, .None => false }, "landing", "validation.timeoutSec must be a positive integer")?
+        need(match obj_get(vl, "timeoutSec") { .Some(v) => match as_js_safe_int(v) { .Some(n) => n > 0i64, .None => false }, .None => false }, "landing", "validation.timeoutSec must be a positive integer")?
     }
     if obj_get(l, "install") is .Some(ins) { need(str_in(ins.as_str() ?? "", ["per-merge", "wave-drain"]), "landing", "install must be per-merge or wave-drain")? }
     l
@@ -257,13 +263,13 @@ priv fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { m
     need(qa.is_object(), "qa", "must be an object")?
     need(only_keys(qa, ["mode", "install", "start", "ready", "data", "forbiddenActions", "skills", "enabled", "beforeMerge", "earlyStart", "screenCheck", "seats"]), "qa", "unknown field")?
     for sw in QA_SWITCHES { if obj_get(qa, sw) is .Some(v) { need(v.is_bool(), "qa", "$sw must be boolean")? } }
-    if mono_kit.json_bool(qa, "screenCheck") == .Some(true) && path_bool(config, "orchestration.delivery.hostVerification") == .Some(true) { fail mono_kit.err(SCREEN_HOST_CONFLICT) }
+    if path_bool(qa, "screenCheck") == .Some(true) && path_bool(config, "orchestration.delivery.hostVerification") == .Some(true) { fail mono_kit.err(SCREEN_HOST_CONFLICT) }
     if !has_qa_recipe(qa) { return }
     let mode = mono_kit.json_str(qa, "mode") ?? ""
     need(str_in(mode, ["web", "terminal", "mobile", "macos"]), "qa", "mode must be web, terminal, mobile or macos")?
     if obj_get(qa, "seats") is .Some(sv) {
         need(mode == "mobile", "qa", "seats applies only to mode mobile (web, terminal and macos checks take no simulator seat); remove it for mode $mode")?
-        need(match sv.as_i64() { .Some(n) => n >= 1i64 && n <= 9_007_199_254_740_991i64, .None => false }, "qa", "seats must be a whole number of simulator seats, 1 or more")?
+        need(match as_js_safe_int(sv) { .Some(n) => n >= 1i64, .None => false }, "qa", "seats must be a whole number of simulator seats, 1 or more")?
     }
     need(match obj_get(qa, "install") { .Some(v) => match arr_strs(v) { .Some(l) => all_nonempty(l), .None => false }, .None => false }, "qa", "install must be an array of commands (empty when no installation is needed)")?
     need(is_nonempty_str(obj_get(qa, "start")), "qa", "start is required")?

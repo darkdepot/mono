@@ -9,8 +9,7 @@ pub fn sha256_str(text: str) -> str {
 }
 
 pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { CmdError } {
-    let raw = read_bytes(path)?
-    sha256_bytes(raw)
+    sha256_bytes(read_bytes(path)?)
 }
 
 pub fn parse_json(text: str) -> std.json.Value fails { CmdError } {
@@ -47,13 +46,6 @@ pub fn json_u64(obj: std.json.Value, key: str) -> Option<u64> {
     }
 }
 
-pub fn json_bool(obj: std.json.Value, key: str) -> Option<bool> {
-    match obj.get_view(key) {
-        .Some(v) => v.as_bool(),
-        .None => .None,
-    }
-}
-
 pub fn json_set_field(move obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value fails { CmdError } {
     match move obj {
         std.json.Value.Object { keys, values } => {
@@ -79,22 +71,6 @@ pub fn json_set_field(move obj: std.json.Value, key: str, move val: std.json.Val
     }
 }
 
-pub fn json_remove_field(move obj: std.json.Value, key: str) -> std.json.Value fails { CmdError } {
-    match move obj {
-        std.json.Value.Object { keys, values } => {
-            let b = std.json.object()
-            for i in 0u64..keys.len() {
-                let k = keys[i]
-                if k != key {
-                    b.push(k, values[i])
-                }
-            }
-            b.finish()
-        },
-        _ => fail err("expected JSON object"),
-    }
-}
-
 pub fn format_json_pretty(value: std.json.Value) -> str {
     let pretty = std.json.encode_pretty_with(value, std.json.PrettyOptions { indent: 2u64 })
     "$pretty\n"
@@ -106,28 +82,8 @@ pub fn write_atomic_json(path: str, value: std.json.Value, durable: bool = true)
 
 // Compares strings by UTF-16 code units to match JavaScript Array.prototype.sort() on object keys.
 priv fn cmp_utf16(a: str, b: str) -> std.Ordering {
-    let au: Vec<u16> = []
-    for ch in a.chars() {
-        let cp: u32 = ch
-        if cp <= 0xFFFFu32 {
-            au.push(cp.to_u16())
-        } else {
-            let adj = cp - 0x10000u32
-            au.push((0xD800u32 + (adj >> 10u32)).to_u16())
-            au.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
-        }
-    }
-    let bu: Vec<u16> = []
-    for ch in b.chars() {
-        let cp: u32 = ch
-        if cp <= 0xFFFFu32 {
-            bu.push(cp.to_u16())
-        } else {
-            let adj = cp - 0x10000u32
-            bu.push((0xD800u32 + (adj >> 10u32)).to_u16())
-            bu.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
-        }
-    }
+    let au = std.utf16.utf8_to_utf16(a)
+    let bu = std.utf16.utf8_to_utf16(b)
     let n = std.num.min(au.len(), bu.len())
     for i in 0u64..n {
         if au[i] < bu[i] { return std.Ordering.Less }
@@ -138,24 +94,94 @@ priv fn cmp_utf16(a: str, b: str) -> std.Ordering {
     else { std.Ordering.Equal }
 }
 
-priv fn push_canonical(value: std.json.Value, mut out: std.text.Builder) {
+priv fn format_js_pos_f64(x: f64) -> str {
+    // std.json.encode(x) uses IEEE-754 shortest round-trip decimal (matching V8's significand);
+    // reformat into ECMAScript Number::toString (ES2020 6.1.6.1.20 / RFC 8785).
+    let raw = std.json.encode(x)
+    let (mantissa, exp): (str, i64) = match (try raw.find("e")) {
+        .Ok(idx) => {
+            let exp_raw = raw[(idx + 1u64)..raw.len()]
+            let exp_s = if exp_raw.starts_with("+") { exp_raw[1u64..exp_raw.len()] } else { exp_raw }
+            (raw[0u64..idx].clone(), (try std.num.parse_i64(exp_s)).ok() ?? 0i64)
+        },
+        .Err(_) => (raw.clone(), 0i64),
+    }
+    let (int_part, frac_part): (str, str) = match (try mantissa.find(".")) {
+        .Ok(dot) => (mantissa[0u64..dot].clone(), mantissa[(dot + 1u64)..mantissa.len()].clone()),
+        .Err(_) => (mantissa.clone(), ""),
+    }
+    let all = "$int_part$frac_part"
+    let n: i64 = exp + int_part.len().to_i64()
+    let lo: u64 = 0u64
+    while lo < all.len() && all.byte(lo) == 48u8 {
+        lo = lo + 1u64
+        n = n - 1i64
+    }
+    let hi: u64 = all.len()
+    while hi > lo && all.byte(hi - 1u64) == 48u8 {
+        hi = hi - 1u64
+    }
+    let digits = all[lo..hi]
+    let k: i64 = digits.len().to_i64()
+    let out = std.text.Builder.new()
+    if k <= n && n <= 21i64 {
+        out.push_str(digits)
+        for _ in 0u64..(n - k).to_u64() { out.push_str("0") }
+    } else if n > 0i64 && n <= 21i64 {
+        let split = n.to_u64()
+        out.push_str(digits[0u64..split])
+        out.push_str(".")
+        out.push_str(digits[split..digits.len()])
+    } else if n > -6i64 && n <= 0i64 {
+        out.push_str("0.")
+        for _ in 0u64..(-n).to_u64() { out.push_str("0") }
+        out.push_str(digits)
+    } else {
+        let e = n - 1i64
+        if k == 1i64 {
+            out.push_str(digits)
+        } else {
+            out.push_str(digits[0u64..1u64])
+            out.push_str(".")
+            out.push_str(digits[1u64..digits.len()])
+        }
+        if e >= 0i64 { out.push_str("e+$e") } else { out.push_str("e$e") }
+    }
+    out.finish()
+}
+
+priv fn canonical_number(val: std.json.Value, raw: str) -> str fails { CmdError } {
+    let .Some(f) = val.as_f64() else {
+        fail err("canonical_json: non-finite number '$raw'")
+    }
+    if f == 0.0 { return "0" }
+    if f < 0.0 { return "-${format_js_pos_f64(-f)}" }
+    format_js_pos_f64(f)
+}
+
+priv fn push_canonical(value: std.json.Value, mut out: std.text.Builder) fails { CmdError } {
     match value {
         std.json.Value.Null => out.push_str("null"),
         std.json.Value.Bool { value: b } => out.push_str(if b { "true" } else { "false" }),
-        std.json.Value.Number { value: n } => out.push_str(n.text),
+        std.json.Value.Number { value: n } => out.push_str(canonical_number(value, n.text)?),
         std.json.Value.Str { value: s } => out.push_str(std.json.encode(s)),
         std.json.Value.List { items } => {
             out.push_str("[")
             for i in 0u64..items.len() {
                 if i > 0u64 { out.push_str(",") }
-                push_canonical(items[i].clone(), mut out)
+                push_canonical(items[i].clone(), mut out)?
             }
             out.push_str("]")
         },
         std.json.Value.Object { keys, values } => {
-            let indices: Vec<u64> = []
+            // Keep the last occurrence of any duplicate key, matching JS JSON.parse.
+            let last_idx = Map.new<str, u64>()
             for i in 0u64..keys.len() {
-                indices.push(i)
+                last_idx.insert(keys[i].clone(), i)
+            }
+            let indices: Vec<u64> = []
+            for idx in last_idx.values_view() {
+                indices.push(idx)
             }
             indices.sort_by(|a: u64, b: u64| cmp_utf16(keys[a], keys[b]))
             out.push_str("{")
@@ -164,19 +190,19 @@ priv fn push_canonical(value: std.json.Value, mut out: std.text.Builder) {
                 let idx = indices[i]
                 out.push_str(std.json.encode(keys[idx]))
                 out.push_str(":")
-                push_canonical(values[idx].clone(), mut out)
+                push_canonical(values[idx].clone(), mut out)?
             }
             out.push_str("}")
         },
     }
 }
 
-pub fn canonical_json(value: std.json.Value) -> str {
+pub fn canonical_json(value: std.json.Value) -> str fails { CmdError } {
     let out = std.text.Builder.new()
-    push_canonical(value, mut out)
+    push_canonical(value, mut out)?
     out.finish()
 }
 
-pub fn digest_json(value: std.json.Value) -> str {
-    sha256_str(canonical_json(value))
+pub fn digest_json(value: std.json.Value) -> str fails { CmdError } {
+    sha256_str(canonical_json(value)?)
 }

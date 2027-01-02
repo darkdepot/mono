@@ -58,11 +58,66 @@ test "atomic write creates 0600 file in 0700 dirs, preserves target on abort, an
     }
 }
 
-test "canonical_json and digest_json match scripts/runtime.mjs exactly" {
+test "durable_dir and write_atomic_text handle relative paths with new parent folders" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        durable_dir("q")?
+        assert is_dir_follow("q")
+        write_atomic_text("a/b/f.json", "{\"ok\":true}\n")?
+        assert read_text("a/b/f.json")? == "{\"ok\":true}\n"
+    }
+}
+
+test "canonical_json and digest_json match scripts/runtime.mjs including fractional numbers" {
     let raw = "{\"z\":1,\"a\":[true,null,{\"b\":\"привет\",\"a\":\"ok\"}],\"m\":{\"y\":2,\"x\":\"hi\\n\\\"q\\\"\"}}"
     let val = parse_json(raw)?
-    assert canonical_json(val) == "{\"a\":[true,null,{\"a\":\"ok\",\"b\":\"привет\"}],\"m\":{\"x\":\"hi\\n\\\"q\\\"\",\"y\":2},\"z\":1}"
-    assert digest_json(val) == "7708d8e7fd771f35ac669097ba4e2bac4c5d6e78147d09a4d3792a030bf12612"
+    assert canonical_json(val)? == "{\"a\":[true,null,{\"a\":\"ok\",\"b\":\"привет\"}],\"m\":{\"x\":\"hi\\n\\\"q\\\"\",\"y\":2},\"z\":1}"
+    assert digest_json(val)? == "7708d8e7fd771f35ac669097ba4e2bac4c5d6e78147d09a4d3792a030bf12612"
+
+    // Duplicate keys: last occurrence wins, matching JS JSON.parse
+    let dup = parse_json("{\"a\":1,\"b\":2,\"a\":3}")?
+    assert canonical_json(dup)? == "{\"a\":3,\"b\":2}"
+
+    // Fractional, exponent, negative zero, and boundary f64 values match JS JSON.stringify
+    let cases: Vec<(str, str)> = [
+        ("0", "0"),
+        ("-0", "0"),
+        ("0.0", "0"),
+        ("-0.0", "0"),
+        ("1.0", "1"),
+        ("1.5", "1.5"),
+        ("-12.345", "-12.345"),
+        ("0.25", "0.25"),
+        ("1e3", "1000"),
+        ("1.5e2", "150"),
+        ("0.000001", "0.000001"),
+        ("0.0000001", "1e-7"),
+        ("1.5e-7", "1.5e-7"),
+        ("1e16", "10000000000000000"),
+        ("1e20", "100000000000000000000"),
+        ("1e21", "1e+21"),
+        ("1.25e21", "1.25e+21"),
+        ("9007199254740991", "9007199254740991"),
+        ("9007199254740992", "9007199254740992"),
+        ("9007199254740993", "9007199254740992"),
+        ("-9007199254740992", "-9007199254740992"),
+        ("0.1", "0.1"),
+        ("0.30000000000000004", "0.30000000000000004"),
+        ("1e-6", "0.000001"),
+        ("9.999999999999999e-7", "0.000001"),
+    ]
+    for i in 0u64..cases.len() {
+        let parsed = parse_json(cases[i].0)?
+        assert canonical_json(parsed)? == cases[i].1
+    }
+
+    let sample = parse_json("{\"waitSec\":1.5,\"whole\":1.0,\"negZero\":-0.0,\"tiny\":1e-7,\"plain\":1e-6,\"big\":1e20,\"sci\":1e21}")?
+    assert canonical_json(sample)? == "{\"big\":100000000000000000000,\"negZero\":0,\"plain\":0.000001,\"sci\":1e+21,\"tiny\":1e-7,\"waitSec\":1.5,\"whole\":1}"
+    assert digest_json(sample)? == "5e54ac7d901f37448017fab55caafea396b33b3c7908b617d04a4542363cc780"
+
+    // Non-finite overflow rejects cleanly
+    let overflow = parse_json("{\"n\":1e309}")?
+    assert (try canonical_json(overflow)) is .Err(CmdError { code: 1u8, .. })
+    assert (try digest_json(overflow)) is .Err(CmdError { code: 1u8, .. })
 }
 
 test "mono_home matches scripts/mono-home.mjs rules including legacy dir, symlinks, and missing disk" {
@@ -76,14 +131,12 @@ test "mono_home matches scripts/mono-home.mjs rules including legacy dir, symlin
         assert_in_temp(root, h1)
         std.sys.Fs.make_dir_all(h1)?
         assert mono_home(h1)? == "$h1/.mono"
-        assert installer_folder(h1)? == "$h1/.mono/orchestrator/mono"
 
         // 2. Only old folder with legacy installer
         let h2 = "$root/h2"
         assert_in_temp(root, h2)
         std.sys.Fs.make_dir_all("$h2/.mono-agent-workflow/orchestrator/mono-agent-workflow")?
         assert mono_home(h2)? == "$h2/.mono-agent-workflow"
-        assert installer_folder(h2)? == "$h2/.mono-agent-workflow/orchestrator/mono-agent-workflow"
 
         // 3. Old folder + short compat link .mono -> .mono-agent-workflow
         let h3 = "$root/h3"
@@ -99,7 +152,6 @@ test "mono_home matches scripts/mono-home.mjs rules including legacy dir, symlin
         std.sys.Fs.make_dir_all("$h4/.mono/orchestrator/mono")?
         std.sys.Fs.symlink(".mono", "$h4/.mono-agent-workflow")?
         assert mono_home(h4)? == "$h4/.mono"
-        assert installer_folder(h4)? == "$h4/.mono/orchestrator/mono"
         assert current_name("$h4/.mono-agent-workflow/orchestrator/mono/w.json") == "$h4/.mono/orchestrator/mono/w.json"
 
         // 5. Foreign ~/.mono without orchestrator beside old folder with orchestrator
@@ -115,7 +167,6 @@ test "mono_home matches scripts/mono-home.mjs rules including legacy dir, symlin
         std.sys.Fs.make_dir_all("$h6/disk/orchestrator/mono")?
         std.sys.Fs.symlink("disk", "$h6/.mono")?
         assert mono_home(h6)? == "$h6/disk"
-        assert installer_folder(h6)? == "$h6/disk/orchestrator/mono"
 
         // 7. Broken symlink to missing disk stops with exact Russian message and creates nothing
         let h7 = "$root/h7"

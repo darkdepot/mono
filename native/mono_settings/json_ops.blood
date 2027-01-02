@@ -90,7 +90,28 @@ pub fn get_path(value: std.json.Value, dotted: str) -> Option<std.json.Value> {
 pub fn has_path(value: std.json.Value, dotted: str) -> bool { get_path(value, dotted).is_some() }
 pub fn has_non_null_path(value: std.json.Value, dotted: str) -> bool { match get_path(value, dotted) { .Some(v) => !v.is_null(), .None => false } }
 pub fn path_str(value: std.json.Value, dotted: str) -> Option<str> { match get_path(value, dotted) { .Some(v) => v.as_str(), .None => .None } }
-pub fn path_bool(value: std.json.Value, dotted: str) -> Option<bool> { match get_path(value, dotted) { .Some(v) => v.as_bool(), .None => .None } }
+pub fn path_bool(value: std.json.Value, dotted: str) -> Option<bool> {
+    match get_path(value, dotted) { .Some(v) => v.as_bool(), .None => .None }
+}
+
+pub fn as_js_safe_int(val: std.json.Value) -> Option<i64> {
+    if val.as_i64() is .Some(n) {
+        if n >= -9_007_199_254_740_991i64 && n <= 9_007_199_254_740_991i64 { return .Some(n) }
+        return .None
+    }
+    let .Some(f) = val.as_f64() else { return .None }
+    if f < -9_007_199_254_740_991.0 || f > 9_007_199_254_740_991.0 { return .None }
+    let n = f.to_i64()
+    if n.to_f64() == f { .Some(n) } else { .None }
+}
+
+pub fn obj_without(val: std.json.Value, drop_key: str) -> std.json.Value {
+    let b = std.json.object()
+    for (k, v) in obj_entries(val) {
+        if k != drop_key { b.push(k, v) }
+    }
+    b.finish()
+}
 
 priv fn merge_values(left: std.json.Value, right: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
     if !left.is_object() || !right.is_object() { return right.clone() }
@@ -117,6 +138,6 @@ pub fn with_qa_choices(raw: std.json.Value, choices: Option<std.json.Value>) -> 
     let .Some(cqa) = obj_get(ch, "qa") else { return raw.clone() }
     if !cqa.is_object() { return raw.clone() }
     let raw_qa = match obj_get(raw, "qa") { .Some(v) => if v.is_object() { v } else { empty_obj() }, .None => empty_obj() }
-    let next_qa = merge_values(raw_qa, mono_kit.json_remove_field(move cqa, "seats")?)?
+    let next_qa = merge_values(raw_qa, obj_without(cqa, "seats"))?
     mono_kit.json_set_field(if raw.is_object() { raw.clone() } else { empty_obj() }, "qa", move next_qa)?
 }

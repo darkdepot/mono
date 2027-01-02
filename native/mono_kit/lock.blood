@@ -3,6 +3,7 @@ namespace mono_kit
 pub const DEFAULT_LOCK_WAIT_MS: u64 = 60_000u64
 pub const DEFAULT_LOCK_POLL_MS: u64 = 25u64
 pub const DEFAULT_LOCK_MAX_POLL_MS: u64 = 250u64
+priv const MAX_LOCK_WAIT_MS: u64 = 18_446_744_073_709u64
 priv const PROBE_CMD_TIMEOUT_MS: u64 = 15_000u64
 priv const TZ_MIN_MS: i64 = -43_200_000i64
 priv const TZ_MAX_MS: i64 = 50_400_000i64
@@ -39,6 +40,13 @@ pub fn LockGuard.holder(g: LockGuard) -> view LockHolder {
     g.holder
 }
 
+priv struct ProcInfo {
+    pgid: u32,
+    state: str,
+    lstart_utc: str,
+    start_epoch_ms: Option<i64>,
+}
+
 priv fn is_valid_boot_uuid(s: str) -> bool {
     let re = regex.Matcher.compile("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$", regex.CompileOptions {}) catch {
         regex.Refused { .. } => return false,
@@ -55,40 +63,29 @@ priv fn normalize_ws(s: str) -> str {
 
 priv fn month_num(m: str) -> Option<str> {
     match m {
-        "Jan" => .Some("01"),
-        "Feb" => .Some("02"),
-        "Mar" => .Some("03"),
-        "Apr" => .Some("04"),
-        "May" => .Some("05"),
-        "Jun" => .Some("06"),
-        "Jul" => .Some("07"),
-        "Aug" => .Some("08"),
-        "Sep" => .Some("09"),
-        "Oct" => .Some("10"),
-        "Nov" => .Some("11"),
-        "Dec" => .Some("12"),
+        "Jan" => .Some("01"), "Feb" => .Some("02"), "Mar" => .Some("03"), "Apr" => .Some("04"),
+        "May" => .Some("05"), "Jun" => .Some("06"), "Jul" => .Some("07"), "Aug" => .Some("08"),
+        "Sep" => .Some("09"), "Oct" => .Some("10"), "Nov" => .Some("11"), "Dec" => .Some("12"),
         _ => .None,
     }
 }
 
 priv fn parse_lstart_epoch_ms(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
     let re = regex.Matcher.compile(
         "^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\s+([0-9]{1,2})\\s+([0-9]{2}):([0-9]{2}):([0-9]{2})\\s+([0-9]{4})$",
         regex.CompileOptions {},
-    ) catch {
-        regex.Refused { .. } => return .None,
-    }
-    let .Some(caps) = re.captures(raw.trim()) else { return .None }
-    let .Some(mon_s) = caps.text(raw.trim(), 1u64) else { return .None }
-    let .Some(day_s) = caps.text(raw.trim(), 2u64) else { return .None }
-    let .Some(hh) = caps.text(raw.trim(), 3u64) else { return .None }
-    let .Some(mm) = caps.text(raw.trim(), 4u64) else { return .None }
-    let .Some(ss) = caps.text(raw.trim(), 5u64) else { return .None }
-    let .Some(yyyy) = caps.text(raw.trim(), 6u64) else { return .None }
+    ) catch { regex.Refused { .. } => return .None }
+    let .Some(caps) = re.captures(trimmed) else { return .None }
+    let .Some(mon_s) = caps.text(trimmed, 1u64) else { return .None }
+    let .Some(day_s) = caps.text(trimmed, 2u64) else { return .None }
+    let .Some(hh) = caps.text(trimmed, 3u64) else { return .None }
+    let .Some(mm) = caps.text(trimmed, 4u64) else { return .None }
+    let .Some(ss) = caps.text(trimmed, 5u64) else { return .None }
+    let .Some(yyyy) = caps.text(trimmed, 6u64) else { return .None }
     let .Some(mon) = month_num(mon_s) else { return .None }
     let dd = if day_s.len() == 1u64 { "0$day_s" } else { day_s }
-    let iso = "$yyyy-$mon-${dd}T$hh:$mm:${ss}Z"
-    let ts = std.time.parse_rfc3339(iso) catch { std.Malformed { .. } => return .None }
+    let ts = std.time.parse_rfc3339("$yyyy-$mon-${dd}T$hh:$mm:${ss}Z") catch { std.Malformed { .. } => return .None }
     .Some(ts.ns / 1_000_000i64)
 }
 
@@ -97,9 +94,7 @@ pub fn current_boot_uuid() -> Option<str> needs { std.sys.Fs, std.sys.Process } 
         let out = run_cmd("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], RunOptions { timeout_ms: PROBE_CMD_TIMEOUT_MS }) catch {
             CmdError { .. } => return .None,
         }
-        if out.timed_out || out.exit_code != .Some(0u8) {
-            return .None
-        }
+        if out.timed_out || out.exit_code != .Some(0u8) { return .None }
         let trimmed = out.stdout.trim()
         return if is_valid_boot_uuid(trimmed) { .Some(move trimmed) } else { .None }
     }
@@ -114,23 +109,19 @@ pub fn current_boot_uuid() -> Option<str> needs { std.sys.Fs, std.sys.Process } 
     .None
 }
 
-pub fn current_boot_epoch_ms() -> Option<i64> needs { std.sys.Fs, std.sys.Process } {
+priv fn current_boot_epoch_ms() -> Option<i64> needs { std.sys.Fs, std.sys.Process } {
     if std.os.target() is .MacOs {
         let out = run_cmd("/usr/sbin/sysctl", ["-n", "kern.boottime"], RunOptions { timeout_ms: PROBE_CMD_TIMEOUT_MS }) catch {
             CmdError { .. } => return .None,
         }
-        if out.timed_out || out.exit_code != .Some(0u8) {
-            return .None
-        }
+        if out.timed_out || out.exit_code != .Some(0u8) { return .None }
         let re = regex.Matcher.compile("sec\\s*=\\s*([0-9]+)", regex.CompileOptions {}) catch {
             regex.Refused { .. } => return .None,
         }
         if re.captures(out.stdout) is .Some(caps) {
             if caps.text(out.stdout, 1u64) is .Some(sec_s) {
                 let sec_opt: Option<u64> = try std.text.parse_u64(sec_s)
-                if sec_opt is .Some(sec) {
-                    return .Some(sec.to_i64() * 1_000i64)
-                }
+                if sec_opt is .Some(sec) { return .Some(sec.to_i64() * 1_000i64) }
             }
         }
         return .None
@@ -143,58 +134,60 @@ pub fn current_boot_epoch_ms() -> Option<i64> needs { std.sys.Fs, std.sys.Proces
         for line in stat.split("\n") {
             if line.starts_with("btime ") {
                 let sec_opt: Option<u64> = try std.text.parse_u64(line[6u64..line.len()].trim())
-                if sec_opt is .Some(sec) {
-                    return .Some(sec.to_i64() * 1_000i64)
-                }
+                if sec_opt is .Some(sec) { return .Some(sec.to_i64() * 1_000i64) }
             }
         }
     }
     .None
 }
 
-pub fn process_group_of(pid: u32) -> Option<u32> needs { std.sys.Process } {
-    if pid == 0u32 { return .None }
-    let out = run_cmd("ps", ["-p", "$pid", "-o", "pgid="], RunOptions { timeout_ms: PROBE_CMD_TIMEOUT_MS }) catch {
-        CmdError { .. } => return .None,
+priv fn resolve_in_path(bin: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate = std.path.join_in(.Posix, dir, bin)
+        if is_file_follow(candidate) {
+            return .Some(move candidate)
+        }
     }
-    if out.timed_out || out.exit_code != .Some(0u8) { return .None }
-    let trimmed = out.stdout.trim()
-    let parsed: Option<u64> = try std.text.parse_u64(trimmed)
-    match parsed {
-        .Some(v) => if v > 0u64 && v <= 4_294_967_295u64 { .Some(v.to_u32()) } else { .None },
-        .None => .None,
-    }
+    .None
 }
 
-pub fn process_start(pid: u32) -> Option<str> needs { std.sys.Process } {
+// Single fail-closed `ps` probe returning pgid, state, and UTC lstart in one invocation.
+// Returns `.None` on any probe failure (missing ps, spawn/EAGAIN error, timeout, empty/unparseable output).
+priv fn probe_process(pid: u32) -> Option<ProcInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if pid == 0u32 { return .None }
-    let out = run_cmd("ps", ["-p", "$pid", "-o", "lstart="], RunOptions { timeout_ms: PROBE_CMD_TIMEOUT_MS }) catch {
-        CmdError { .. } => return .None,
-    }
-    if out.timed_out || out.exit_code != .Some(0u8) { return .None }
-    let trimmed = out.stdout.trim()
-    if trimmed.is_empty() { .None } else { .Some(move trimmed) }
-}
-
-pub fn process_start_epoch(pid: u32) -> Option<i64> needs { std.sys.Env, std.sys.Process } {
-    if pid == 0u32 { return .None }
+    let .Some(ps_bin) = resolve_in_path("ps") else { return .None }
     let ctype = if std.os.target() is .MacOs { "en_US.UTF-8" } else { "C.UTF-8" }
     let env = env_with_overrides([("LC_CTYPE", ctype), ("LC_TIME", "C"), ("TZ", "UTC")], ["LC_ALL"])
-    let out = run_cmd("ps", ["-p", "$pid", "-o", "lstart="], RunOptions { env: .Some(move env), timeout_ms: PROBE_CMD_TIMEOUT_MS }) catch {
-        CmdError { .. } => return .None,
-    }
+    let out = run_cmd(
+        ps_bin,
+        ["-p", "$pid", "-o", "pgid=", "-o", "stat=", "-o", "lstart="],
+        RunOptions { env: .Some(move env), timeout_ms: PROBE_CMD_TIMEOUT_MS },
+    ) catch { CmdError { .. } => return .None }
     if out.timed_out || out.exit_code != .Some(0u8) { return .None }
-    parse_lstart_epoch_ms(out.stdout)
-}
-
-priv fn process_state(pid: u32) -> Option<str> needs { std.sys.Process } {
-    if pid == 0u32 { return .None }
-    let out = run_cmd("ps", ["-p", "$pid", "-o", "stat="], RunOptions { timeout_ms: PROBE_CMD_TIMEOUT_MS }) catch {
-        CmdError { .. } => return .None,
+    let line = ""
+    for raw in out.stdout.split("\n") {
+        let t = raw.trim()
+        if !t.is_empty() { line = move t; break }
     }
-    if out.timed_out || out.exit_code != .Some(0u8) { return .None }
-    let trimmed = out.stdout.trim()
-    if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+    if line.is_empty() { return .None }
+    let re = regex.Matcher.compile("^([0-9]+)\\s+(\\S+)(?:\\s+(.*))?$", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return .None,
+    }
+    let .Some(caps) = re.captures(line) else { return .None }
+    let .Some(pgid_s) = caps.text(line, 1u64) else { return .None }
+    let .Some(state_s) = caps.text(line, 2u64) else { return .None }
+    let pgid_opt: Option<u64> = try std.text.parse_u64(pgid_s)
+    let .Some(pgid_u64) = pgid_opt else { return .None }
+    if pgid_u64 == 0u64 || pgid_u64 > 4_294_967_295u64 { return .None }
+    let lstart = (caps.text(line, 3u64) ?? "").trim()
+    .Some(ProcInfo {
+        pgid: pgid_u64.to_u32(),
+        state: state_s.clone(),
+        lstart_utc: lstart.clone(),
+        start_epoch_ms: if lstart.is_empty() { .None } else { parse_lstart_epoch_ms(lstart) },
+    })
 }
 
 priv fn holder_to_json(h: LockHolder) -> std.json.Value {
@@ -241,14 +234,27 @@ priv fn parse_holder_json(raw: str) -> Option<ParsedHolder> {
     })
 }
 
-priv fn build_holder(operation_id: Option<str>, boot_uuid: Option<str>) -> LockHolder needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { CmdError } {
+priv fn build_holder(operation_id: Option<str>, boot_uuid: Option<str>) -> LockHolder needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { CmdError } {
     let pid = std.sys.Process.pid()
     let uuid = std.Uuid.v4() catch { std.os.Errno { code } => fail err("failed to generate lock UUID (errno $code)") }
+    let info = probe_process(pid)
+    let proc_start: Option<str> = match info {
+        .Some(p) => if p.lstart_utc.is_empty() { .None } else { .Some(p.lstart_utc.clone()) },
+        .None => .None,
+    }
+    let proc_start_epoch: Option<i64> = match info {
+        .Some(p) => p.start_epoch_ms,
+        .None => .None,
+    }
+    let process_group: Option<u32> = match info {
+        .Some(p) => .Some(p.pgid),
+        .None => .None,
+    }
     LockHolder {
         pid,
-        proc_start: process_start(pid),
-        proc_start_epoch: process_start_epoch(pid),
-        process_group: process_group_of(pid),
+        proc_start,
+        proc_start_epoch,
+        process_group,
         lock_id: uuid.text(),
         boot_uuid: boot_uuid.clone(),
         operation_id: operation_id.clone(),
@@ -267,56 +273,36 @@ priv fn created_before_boot(holder: ParsedHolder, boot_uuid: Option<str>, boot_e
     if holder.created_at is .Some(created) {
         if boot_epoch_ms is .Some(boot_ms) {
             if (try std.time.parse_rfc3339(created)) is .Ok(ts) {
-                if (ts.ns / 1_000_000i64) < boot_ms {
-                    return true
-                }
+                if (ts.ns / 1_000_000i64) < boot_ms { return true }
             }
         }
     }
     false
 }
 
-priv fn same_proc_start(pid: u32, holder: ParsedHolder) -> bool needs { std.sys.Env, std.sys.Process } {
-    if holder.proc_start_epoch is .Some(rec_epoch) {
-        if process_start_epoch(pid) is .Some(live_epoch) {
-            return live_epoch == rec_epoch
-        }
-    }
-    let .Some(rec_raw) = holder.proc_start else { return false }
-    let .Some(live_raw) = process_start(pid) else { return false }
-    let a = normalize_ws(live_raw)
-    let b = normalize_ws(rec_raw)
-    if a.is_empty() || b.is_empty() { return false }
-    if a == b { return true }
-    if parse_lstart_epoch_ms(b) is .Some(rec_pseudo) {
-        if process_start_epoch(pid) is .Some(live_utc) {
-            let diff = rec_pseudo - live_utc
-            if diff >= TZ_MIN_MS && diff <= TZ_MAX_MS && (diff % TZ_STEP_MS) == 0i64 {
-                return true
-            }
-        }
-    }
-    false
-}
-
-priv fn is_holder_dead(holder: ParsedHolder, boot_uuid: Option<str>, boot_epoch_ms: Option<i64>) -> bool needs { std.sys.Env, std.sys.Process } {
-    if created_before_boot(holder, boot_uuid, boot_epoch_ms) {
-        return true
-    }
+// Fail-closed liveness check: a holder is proven dead ONLY on prior boot, ESRCH from kill(pid, 0),
+// zombie state 'Z', or a successfully read different process start time. Any ps/lstart probe failure
+// returns false ("alive, keep waiting").
+priv fn is_holder_dead(holder: ParsedHolder, boot_uuid: Option<str>, boot_epoch_ms: Option<i64>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if created_before_boot(holder, boot_uuid, boot_epoch_ms) { return true }
     let .Some(pid) = holder.pid else { return false }
     if (try std.sys.Process.kill(pid.to_u64(), 0i32)) is .Err(std.os.Errno { code }) {
-        if code == std.os.ESRCH {
-            return true
-        }
+        if code == std.os.ESRCH { return true }
     }
-    let .Some(st) = process_state(pid) else { return true }
-    if st.starts_with("Z") {
-        return true
+    let .Some(info) = probe_process(pid) else { return false }
+    if info.state.starts_with("Z") { return true }
+    let .Some(live_epoch) = info.start_epoch_ms else { return false }
+    if holder.proc_start_epoch is .Some(rec_epoch) {
+        return live_epoch != rec_epoch
     }
-    if holder.proc_start.is_none() && holder.proc_start_epoch.is_none() {
-        return false
-    }
-    !same_proc_start(pid, holder)
+    let .Some(rec_raw) = holder.proc_start else { return false }
+    let a = normalize_ws(info.lstart_utc)
+    let b = normalize_ws(rec_raw)
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return false }
+    let .Some(rec_pseudo) = parse_lstart_epoch_ms(b) else { return false }
+    let diff = rec_pseudo - live_epoch
+    !(diff >= TZ_MIN_MS && diff <= TZ_MAX_MS && (diff % TZ_STEP_MS) == 0i64)
 }
 
 priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
@@ -325,7 +311,8 @@ priv fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn sync_parent_best_effort(path: str) -> bool needs { std.sys.Fs } {
     if (try std.path.parent_in(.Posix, path)) is .Ok(parent) {
-        return (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))).is_ok()
+        let target = if parent.is_empty() { "." } else { parent }
+        return (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(target))).is_ok()
     }
     false
 }
@@ -349,9 +336,7 @@ priv fn unlink_if_unchanged(path: str, st1: std.sys.Stat, raw1: str) -> bool nee
     let raw2_opt: Option<str> = try std.sys.Fs.read_text(path)
     if raw2_opt != .Some(raw1.clone()) { return false }
     let removed = remove_best_effort(path)
-    if removed {
-        let _ = sync_parent_best_effort(path)
-    }
+    if removed { let _ = sync_parent_best_effort(path) }
     removed
 }
 
@@ -375,14 +360,8 @@ priv fn create_linked_lock(path: str, payload: str, pid: u32, id: str) -> std.os
     }
     let _ = remove_best_effort(temp)
     match res {
-        .Ok(_) => {
-            let _ = sync_parent_best_effort(path)
-            fd
-        },
-        .Err(e) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail e
-        },
+        .Ok(_) => { let _ = sync_parent_best_effort(path); fd },
+        .Err(e) => { std.sys.Fs.close_quiet(move fd); fail e },
     }
 }
 
@@ -398,9 +377,7 @@ priv fn acquire_reclaim_marker(
         match (try create_linked_lock(marker, payload, pid, lock_id)) {
             .Ok(mfd) => return .Some(move mfd),
             .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {
-                if attempt == 0u64 && recover_stale_reclaim(marker, boot_uuid, boot_epoch_ms) {
-                    continue
-                }
+                if attempt == 0u64 && recover_stale_reclaim(marker, boot_uuid, boot_epoch_ms) { continue }
                 return .None
             },
             .Err(_) => return .None,
@@ -420,7 +397,6 @@ priv fn try_reclaim_takeover(
     let marker = "$path.reclaim"
     let marker_holder = build_holder(.None, boot_uuid)?
     let marker_payload = std.json.Value.encode(holder_to_json(marker_holder))
-
     let .Some(marker_fd) = acquire_reclaim_marker(marker, marker_payload, marker_holder.pid, marker_holder.lock_id, boot_uuid, boot_epoch_ms) else {
         return .None
     }
@@ -434,15 +410,10 @@ priv fn try_reclaim_takeover(
     let raw1_opt: Option<str> = try std.sys.Fs.read_text(path)
     let .Some(raw1) = raw1_opt else { return .None }
     let .Some(existing) = parse_holder_json(raw1) else { return .None }
-
     if existing.operation_id is .Some(op_id) {
-        if caller_op_id != .Some(op_id.clone()) {
-            return .None
-        }
+        if caller_op_id != .Some(op_id.clone()) { return .None }
     }
-    if !is_holder_dead(existing, boot_uuid, boot_epoch_ms) {
-        return .None
-    }
+    if !is_holder_dead(existing, boot_uuid, boot_epoch_ms) { return .None }
 
     let .Some(st2) = lstat_opt(path) else { return .None }
     if st2.dev != st1.dev || st2.inode != st1.inode { return .None }
@@ -459,21 +430,30 @@ priv fn try_reclaim_takeover(
         std.sys.Fs.rename_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))?
     }
     match replaced {
-        .Ok(_) => {
-            let _ = sync_parent_best_effort(path)
-            .Some(move fd)
-        },
-        .Err(_) => {
-            std.sys.Fs.close_quiet(move fd)
-            let _ = remove_best_effort(temp)
-            .None
-        },
+        .Ok(_) => { let _ = sync_parent_best_effort(path); .Some(move fd) },
+        .Err(_) => { std.sys.Fs.close_quiet(move fd); let _ = remove_best_effort(temp); .None },
     }
+}
+
+priv fn wait_backoff(start_ns: u64, wait_ns: u64, opts: LockOptions, mut step: u64, timeout_msg: str) needs { std.sys.Clock } fails { CmdError } {
+    let elapsed_ns = std.sys.Clock.now() - start_ns
+    if elapsed_ns >= wait_ns {
+        fail err(timeout_msg)
+    }
+    step = step + 1u64
+    let rem_ms = std.num.max(1u64, (wait_ns - elapsed_ns) / 1_000_000u64)
+    let scaled = if opts.poll_ms >= opts.max_poll_ms || opts.poll_ms > opts.max_poll_ms / step {
+        opts.max_poll_ms
+    } else {
+        opts.poll_ms * step
+    }
+    let delay = std.num.min(std.num.min(scaled, rem_ms), MAX_LOCK_WAIT_MS)
+    std.time.sleep(std.time.millis(delay.to_i64()))
 }
 
 pub fn acquire_lock(path: str, opts: LockOptions = LockOptions {}) -> LockGuard needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { CmdError } {
     if (try std.path.parent_in(.Posix, path)) is .Ok(parent) {
-        if !parent.is_empty() {
+        if !parent.is_empty() && parent != "." {
             durable_dir(parent)?
         }
     }
@@ -484,21 +464,15 @@ pub fn acquire_lock(path: str, opts: LockOptions = LockOptions {}) -> LockGuard 
     let marker = "$path.reclaim"
 
     let start_ns = std.sys.Clock.now()
-    let wait_ns = opts.wait_ms * 1_000_000u64
+    let clamped_wait = if opts.wait_ms > MAX_LOCK_WAIT_MS { MAX_LOCK_WAIT_MS } else { opts.wait_ms }
+    let wait_ns = clamped_wait * 1_000_000u64
     let step: u64 = 0u64
 
     loop {
         if lstat_opt(marker).is_some() {
             let cleared = if opts.reclaim_dead { recover_stale_reclaim(marker, boot_uuid, boot_epoch_ms) } else { false }
             if !cleared {
-                let elapsed_ns = std.sys.Clock.now() - start_ns
-                if elapsed_ns >= wait_ns {
-                    fail err("operation locked: $marker")
-                }
-                step = step + 1u64
-                let rem_ms = (wait_ns - elapsed_ns) / 1_000_000u64
-                let delay = std.num.min(std.num.min(opts.poll_ms * step, opts.max_poll_ms), std.num.max(1u64, rem_ms))
-                std.time.sleep(std.time.millis(delay.to_i64()))
+                wait_backoff(start_ns, wait_ns, opts, mut step, "operation locked: $marker")?
                 continue
             }
         }
@@ -522,14 +496,7 @@ pub fn acquire_lock(path: str, opts: LockOptions = LockOptions {}) -> LockGuard 
             }
         }
 
-        let elapsed_ns = std.sys.Clock.now() - start_ns
-        if elapsed_ns >= wait_ns {
-            fail err("operation locked: $path; retry after the holder completes")
-        }
-        step = step + 1u64
-        let rem_ms = (wait_ns - elapsed_ns) / 1_000_000u64
-        let delay = std.num.min(std.num.min(opts.poll_ms * step, opts.max_poll_ms), std.num.max(1u64, rem_ms))
-        std.time.sleep(std.time.millis(delay.to_i64()))
+        wait_backoff(start_ns, wait_ns, opts, mut step, "operation locked: $path; retry after the holder completes")?
     }
 }
 

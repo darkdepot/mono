@@ -44,7 +44,7 @@ function runMono(args, { cwd = REPO_ROOT, env = process.env, useLauncher = false
 
 test('shared settings-read-parity.json fixture matches JS readSettings byte-for-byte', () => {
   const { cases } = JSON.parse(fs.readFileSync(FIXTURE_FILE, 'utf8'));
-  assert.ok(cases.length >= 7);
+  assert.ok(cases.length >= 8);
   for (const c of cases) {
     const actual = readSettings({ config: c.config, choices: c.choices, overlay: c.overlay });
     assert.deepEqual(actual, c.expected, `fixture drift for case ${c.name}`);

@@ -6,14 +6,14 @@ test "shared parity fixture matches JS readSettings byte-for-byte on all cases" 
         let fixture_path = std.path.join_in(.Posix, pack_root, "scripts/test-fixtures/settings-read-parity.json")
         let fixture = read_json_file(fixture_path)?
         let .Some(cases) = obj_get(fixture, "cases") else { fail mono_kit.err("missing cases") }
-        assert cases.is_array() && cases.len() >= 7u64
+        assert cases.is_array() && cases.len() >= 8u64
         for i in 0u64..cases.len() {
             let .Some(c) = list_at(cases, i) else { continue }
             let name = mono_kit.json_str(c, "name") ?? ""
             let cfg = obj_get(c, "config") ?? empty_obj()
             let ch_val = obj_get(c, "choices") ?? std.json.Value.Null
             let choices: Option<std.json.Value> = if ch_val.is_null() { .None } else { .Some(ch_val) }
-            let overlay = mono_kit.json_bool(c, "overlay") ?? true
+            let overlay = path_bool(c, "overlay") ?? true
             let expected = obj_get(c, "expected") ?? empty_obj()
             let actual = read_settings(ReadSettingsOptions {
                 config: .Some(cfg),
@@ -22,8 +22,8 @@ test "shared parity fixture matches JS readSettings byte-for-byte on all cases" 
                 overlay,
                 pack_root: pack_root.clone(),
             })?
-            let got_canon = mono_kit.canonical_json(actual.to_json())
-            let exp_canon = mono_kit.canonical_json(expected)
+            let got_canon = mono_kit.canonical_json(actual.to_json())?
+            let exp_canon = mono_kit.canonical_json(expected)?
             if got_canon != exp_canon {
                 fail mono_kit.err("parity mismatch in $name:\nGOT: $got_canon\nEXP: $exp_canon")
             }
@@ -135,5 +135,23 @@ test "deprecated_fields, is_old_shape, unknown_sections, suggest_section, and se
         assert unk.len() == 1u64 && unk[0u64].field == "modles" && unk[0u64].suggestion == .Some("models")
         assert section_label("plain") == "plain"
         assert section_label("a\nb") == "\"a\\nb\""
+    }
+}
+
+test "fractional numbers in settings and resolve_role fingerprint match JS" {
+    provide { std.sys.Host } {
+        let pack_root = mono_kit.resolve_abs("..")?
+        let fp_cfg = std.json.Value.parse("{\"orchestration\":{\"delivery\":{\"ciVerification\":{\"check\":\"validate\",\"waitSec\":1.5}}},\"extra\":{\"whole\":1.0,\"negZero\":-0.0,\"tiny\":1e-7,\"sci\":1e21},\"models\":{\"roles\":{\"worker-default\":{\"model\":\"gpt-latest\"}}}}")?
+        let r = resolve_role("worker-default", fp_cfg, ResolveRoleOptions { host: .Some("codex"), pack_root: pack_root.clone() })?
+        assert r.fingerprint == "d540f086aeff3dbfdbcd2b332311e2d12305c128996c2a07533f762a2eea79c0"
+
+        // Whole floats (1800.0, 2.0) are valid integers like in JS; non-integers (1.5, 2.5) fail for integer fields
+        let ok_whole = std.json.Value.parse("{\"landing\":{\"validation\":{\"check\":\"v\",\"timeoutSec\":1800.0}},\"qa\":{\"mode\":\"mobile\",\"seats\":2.0,\"install\":[],\"start\":\"PORT=$$QA_PORT x\",\"ready\":{\"command\":\"a\",\"identity\":\"b\"},\"data\":{\"source\":\"synthetic\",\"description\":\"d\"},\"forbiddenActions\":[\"no\"]}}")?
+        let rep_ok = read_settings(ReadSettingsOptions { config: .Some(ok_whole), overlay: false, pack_root: pack_root.clone() })?
+        assert rep_ok.errors.is_empty()
+
+        let bad_frac = std.json.Value.parse("{\"landing\":{\"validation\":{\"check\":\"v\",\"timeoutSec\":1.5}},\"qa\":{\"mode\":\"mobile\",\"seats\":2.5,\"install\":[],\"start\":\"PORT=$$QA_PORT x\",\"ready\":{\"command\":\"a\",\"identity\":\"b\"},\"data\":{\"source\":\"synthetic\",\"description\":\"d\"},\"forbiddenActions\":[\"no\"]}}")?
+        let rep_bad = read_settings(ReadSettingsOptions { config: .Some(bad_frac), overlay: false, pack_root: pack_root.clone() })?
+        assert rep_bad.errors.len() == 2u64
     }
 }

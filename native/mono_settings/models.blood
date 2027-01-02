@@ -326,6 +326,13 @@ priv fn pick_default_family(spec: std.json.Value, host_family: str, spec_fams: V
     mono_kit.json_str(spec, "defaultFamily") ?? (if !spec_fams.is_empty() { spec_fams[0u64].clone() } else { "" })
 }
 
+priv fn native_provider_obj(native: str) -> std.json.Value {
+    let pb = std.json.object()
+    pb.push("id", jstr(native))
+    pb.push("endpoint", std.json.Value.Null)
+    pb.push("credentialEnv", std.json.Value.Null)
+    pb.finish()
+}
 priv fn parse_effort_by_risk(val: std.json.Value, engine: str) -> Option<Vec<(str, str)>> {
     if !val.is_object() || obj_keys(val).len() != 5u64 { return .None }
     let ebr: Vec<(str, str)> = []
@@ -441,7 +448,7 @@ priv fn resolve_override_route(role: str, spec: std.json.Value, ov: std.json.Val
         mneed(match effort_opt { .Some(s) => valid_effort(engine, s), .None => false }, "$role: unsupported effort")?
     }
     let native = native_provider(engine) ?? ""
-    let prov_in = obj_get(ov, "provider") ?? { let pb = std.json.object(); pb.push("id", jstr(native)); pb.push("endpoint", std.json.Value.Null); pb.push("credentialEnv", std.json.Value.Null); pb.finish() }
+    let prov_in = obj_get(ov, "provider") ?? native_provider_obj(native)
     let (provider, credential_env) = provider_for(prov_in, engine, role)?
     if role == "second-voice" { mneed(provider.id == native && provider.endpoint.is_none(), "$role: requires a native $engine route")? }
     .Some(ModelRoute { engine, model, effort: effort_opt, effort_by_risk: ebr_opt, provider, credential_env, overridden: true })
@@ -503,13 +510,18 @@ priv fn compute_resolved(role: str, config: std.json.Value, host: str, pack_root
     let rev = if str_in(role, REVIEW_ROUND_ROLES) { "code-review" } else { "autoreview" }
     let routes = validate_models(config, pack_root, host, rev, legacy_pins)?
     let .Some(route) = routes.lookup(role) else { fail mono_kit.err("models: unknown role $role") }
-    let fp = std.json.object(); fp.push("route", route.to_json()); fp.push("configDigest", jstr(digest_val))
-    ResolvedRole { route, fingerprint: mono_kit.digest_json(fp.finish()) }
+    let fp = std.json.object()
+    fp.push("route", route.to_json())
+    fp.push("configDigest", jstr(digest_val))
+    ResolvedRole { route, fingerprint: mono_kit.digest_json(fp.finish())? }
 }
 
 pub fn resolve_role(role: str, config: std.json.Value, opts: ResolveRoleOptions) -> ResolvedRole needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     let host = opts.host ?? (if role == "second-voice" { "claude-code" } else { "codex" })
-    let digest_val = opts.config_digest ?? mono_kit.digest_json(config)
+    let digest_val = match opts.config_digest {
+        .Some(d) => d,
+        .None => mono_kit.digest_json(config)?,
+    }
     if opts.legacy_pins is .Some(lp) { return compute_resolved(role, config, host, opts.pack_root, digest_val, lp)? }
     let current = try compute_resolved(role, config, host, opts.pack_root, digest_val, false)
     if opts.pinned_fingerprint is .Some(pinned) {
