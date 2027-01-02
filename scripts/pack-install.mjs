@@ -1322,6 +1322,7 @@ function collectRecordedAgentPlaces(root, home, { removePlaces = [] } = {}) {
 }
 
 function assertInstalledAgentsAvailable({ root, home, installedAgents, removePlaces = [], profiles = [] }) {
+  if (installedAgents.claude && installedAgents.codex) return;
   const activeRecorded = collectRecordedAgentPlaces(root, home, { removePlaces });
   const missingClaude = !installedAgents.claude ? activeRecorded.find(row => row.kind === 'claude') : null;
   const missingCodex = !installedAgents.codex ? activeRecorded.find(row => row.kind === 'codex') : null;
