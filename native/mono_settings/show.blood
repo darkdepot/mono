@@ -1,0 +1,835 @@
+namespace mono_settings
+
+pub struct ActiveProfile {
+    pub name: Option<str>,
+    pub roles: Map<str, std.json.Value>,
+    pub problem: Option<str>,
+}
+
+pub struct SettingsShowView {
+    pub json: std.json.Value,
+    pub has_errors: bool,
+}
+
+priv struct RouteViewParts {
+    family_val: std.json.Value,
+    family: str,
+    engine: str,
+    src_engine: str,
+    model_val: std.json.Value,
+    model: str,
+    src_model: str,
+    standard: Option<str>,
+    alias: Option<str>,
+    effort_val: std.json.Value,
+    effort_res: std.json.Value,
+    src_effort: str,
+    prov_val: std.json.Value,
+    prov_id: str,
+    prov_ep: Option<str>,
+    prov_cred: Option<str>,
+    src_prov: str,
+    fallback: Option<std.json.Value> = .None,
+}
+
+priv fn host_label(host: str) -> str {
+    match host { "claude-code" => "Claude Code", "codex" => "Codex", "antigravity" => "Antigravity", _ => host.clone() }
+}
+
+priv fn role_label(role: str) -> str {
+    match role {
+        "orchestrator" => "Оркестратор",
+        "second-voice" => "Второй голос",
+        "second-voice-alt" => "Второй голос для оркестратора GPT",
+        "worker-default" => "Основной исполнитель",
+        "worker-complex" => "Сложный исполнитель",
+        "worker-claude" => "Исполнитель Claude",
+        "code-review" => "Ревьюер кода",
+        "code-review-checker" => "Проверяющий находок ревью",
+        "autoreview" => "Прежний ревьюер (не запускается)",
+        "idea-helper" => "Помощник идей",
+        "scout" => "Разведчик",
+        "qa" => "Тестировщик (модель)",
+        "stage-idea" => "Этап Idea",
+        "stage-research" => "Этап Research",
+        "stage-discovery" => "Этап Discovery",
+        "stage-design" => "Этап Design",
+        "stage-tech-evaluation" => "Этап Tech Evaluation",
+        "stage-handoff" => "Этап Handoff",
+        _ => role.clone(),
+    }
+}
+
+priv fn family_label(family: str) -> str {
+    match family { "gpt" => "GPT", "claude" => "Claude", "antigravity" => "Antigravity", _ => family.clone() }
+}
+
+priv fn deprecated_kind_label(kind: str) -> str {
+    match kind {
+        "warn" => "устарело, предупреждение при проверке",
+        "silent" => "устарело, принимается молча",
+        "humanText" => "текст человека, перенесите его",
+        _ => kind.clone(),
+    }
+}
+
+priv fn pack_version(root: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = mono_kit.read_text_opt(std.path.join_in(.Posix, root, "VERSION")) catch { mono_kit.CmdError { .. } => return .None }
+    match raw { .Some(t) => .Some(t.trim()), .None => .None }
+}
+
+pub fn profiles_file() -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if std.sys.Env.var("MONO_MODEL_PROFILES_FILE") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    let raw_sr = std.sys.Env.var("MONO_WORKFLOW_STATE_ROOT") ?? ""
+    let state_root = if !raw_sr.is_empty() {
+        mono_kit.resolve_abs(mono_kit.current_name(raw_sr))?
+    } else {
+        mono_kit.mono_home(mono_kit.home_dir()?)?
+    }
+    std.path.join_in(.Posix, state_root, "model-profiles.json")
+}
+
+pub fn takes_profile(role: str) -> bool {
+    role.starts_with("stage-") || str_in(role, [
+        "scout", "idea-helper", "second-voice", "qa",
+        "worker-default", "worker-complex", "code-review", "code-review-checker",
+    ])
+}
+
+priv fn entry_engine(entry: std.json.Value, defaults: std.json.Value) -> Option<str> {
+    if obj_has(entry, "transport") {
+        return match mono_kit.json_str(entry, "transport") { .Some(t) => transport_engine(t), .None => .None }
+    }
+    if obj_has(entry, "engine") { return mono_kit.json_str(entry, "engine") }
+    let .Some(m) = mono_kit.json_str(entry, "model") else { return .None }
+    let aliases = get_path(defaults, "models.aliases") ?? empty_obj()
+    let families = get_path(defaults, "models.families") ?? empty_obj()
+    if mono_kit.json_str(aliases, m) is .Some(fam) { return mono_kit.json_str(families, fam) }
+    if m.starts_with("gpt-") { return .Some("codex") }
+    if (m.starts_with("claude-") && m.len() > 7u64) || is_short_claude_model(m) { return .Some("claude") }
+    if m.starts_with("gemini-") { return .Some("antigravity") }
+    .None
+}
+
+priv fn entry_problem(role: str, entry: std.json.Value, defaults: std.json.Value) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !entry.is_object() { return .Some("это не объект") }
+    for (k, v) in obj_entries(entry) {
+        if !str_in(k, ["engine", "transport", "model", "effort", "provider"]) { return .Some("неизвестное поле $k") }
+        if k == "provider" {
+            if !v.is_object() { return .Some("неверное значение provider") }
+        } else if !(match v.as_str() { .Some(s) => !s.trim().is_empty(), .None => false }) {
+            return .Some("неверное значение $k")
+        }
+        if k == "transport" {
+            let tv = v.as_str() ?? ""
+            if transport_engine(tv).is_none() { return .Some("неизвестный transport $tv") }
+        }
+    }
+    if obj_get(entry, "provider") is .Some(prov) {
+        let engines: Vec<str> = match entry_engine(entry, defaults) { .Some(e) => [e], .None => ["claude", "codex", "antigravity"] }
+        let first_err: Option<str> = .None
+        for eng in engines {
+            match (try provider_for(prov, eng, role)) {
+                .Ok(_) => return .None,
+                .Err(e) => if first_err.is_none() {
+                    first_err = .Some(if e.message.starts_with("models: ") { e.message[8u64..e.message.len()].clone() } else { e.message.clone() })
+                },
+            }
+        }
+        return first_err
+    }
+    .None
+}
+
+priv fn profile_err(file: str, move name: Option<str>, move roles: Map<str, std.json.Value>, reason: str) -> ActiveProfile {
+    let who = if name.is_some() { "Для них" } else { "Сейчас" }
+    ActiveProfile { name, roles, problem: .Some("Личный профиль моделей: $reason. $who действуют обычные настройки ($file)") }
+}
+
+pub fn active_profile(pack_root: str) -> ActiveProfile needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let defaults = pack_defaults(pack_root)?
+    let file = profiles_file()?
+    let raw_text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None },
+        std.sys.IoError { kind, .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл не читается (${kind.message()})"),
+        std.Malformed { .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл повреждён, это не JSON"),
+    }
+    let data = std.json.Value.parse(raw_text) catch { std.json.Bad { .. } => return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "файл повреждён, это не JSON") }
+    let .Some(profiles) = obj_get(data, "profiles") else { return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "незнакомый формат файла") }
+    if !data.is_object() || !profiles.is_object() { return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "незнакомый формат файла") }
+    let .Some(av) = obj_get(data, "active") else { return ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None } }
+    if av.is_null() { return ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None } }
+    let aname = val_str(av)
+    let roles_obj_opt: Option<std.json.Value> = match obj_get(profiles, aname) {
+        .Some(po) => if po.is_object() { obj_get(po, "roles") } else { .None },
+        .None => .None,
+    }
+    let .Some(roles_obj) = roles_obj_opt else {
+        return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "профиля «$aname» нет в profiles или у него нет объекта roles")
+    }
+    if !roles_obj.is_object() { return profile_err(file, move Option.None, move Map.new<str, std.json.Value>(), "профиля «$aname» нет в profiles или у него нет объекта roles") }
+    let roles = Map.new<str, std.json.Value>()
+    let bad: Vec<str> = []
+    for (rname, entry) in obj_entries(roles_obj) {
+        match entry_problem(rname, entry, defaults) {
+            .None => roles.insert(rname.clone(), entry.clone()),
+            .Some(prob) => bad.push("$rname ($prob)"),
+        }
+    }
+    if !bad.is_empty() {
+        return profile_err(file, move Option.Some(move aname), move roles, "пропущены роли ${std.text.join(bad, ", ")}")
+    }
+    ActiveProfile { name: .Some(move aname), roles, problem: .None }
+}
+
+priv fn set_model_role(config: std.json.Value, role: str, entry: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    let root = if config.is_object() { config.clone() } else { empty_obj() }
+    let models_obj = match obj_get(root, "models") { .Some(m) => if m.is_object() { m } else { empty_obj() }, .None => empty_obj() }
+    let roles_obj = match obj_get(models_obj, "roles") { .Some(r) => if r.is_object() { r } else { empty_obj() }, .None => empty_obj() }
+    let next_roles = mono_kit.json_set_field(move roles_obj, role, entry.clone())?
+    let next_models = mono_kit.json_set_field(move models_obj, "roles", move next_roles)?
+    mono_kit.json_set_field(move root, "models", move next_models)?
+}
+
+priv fn with_profile(config: std.json.Value, role: str, host: str, pack_root: str, roles_in: Map<str, std.json.Value>, defaults: std.json.Value) -> (std.json.Value, Map<str, str>, bool) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if !takes_profile(role) { return (config.clone(), Map.new<str, str>(), false) }
+    let .Some(raw_entry) = roles_in.lookup(role) else { return (config.clone(), Map.new<str, str>(), false) }
+    let entry = obj_without(raw_entry, "transport")
+    let eng_opt = entry_engine(raw_entry, defaults)
+    let product = match get_path(config, "models.roles.$role") { .Some(v) => if v.is_object() { v } else { empty_obj() }, .None => empty_obj() }
+    let def_models = obj_get(defaults, "models") ?? empty_obj()
+    let prod_eng: Option<str> = match (try { role_route(role, role_scope(config, role, def_models)?, pack_root, host)? }) {
+        .Ok(r) => .Some(r.engine),
+        .Err(_) => .None,
+    }
+    let switched = eng_opt.is_some() && eng_opt != prod_eng
+    let next = if switched {
+        entry.clone()
+    } else {
+        let acc = product.clone()
+        for (k, v) in obj_entries(entry) { acc = mono_kit.json_set_field(move acc, k, v.clone())? }
+        acc
+    }
+    let standard = eng_opt.is_some() && !obj_has(entry, "model")
+    if standard {
+        let eng = eng_opt ?? ""
+        let fam_opt: Option<str> = for (fnm, fv) in obj_entries(obj_get(def_models, "families") ?? empty_obj()) {
+            if fv.as_str() == .Some(eng.clone()) { break .Some(fnm.clone()) }
+        } else { .None }
+        if fam_opt is .Some(fam) {
+            if path_str(def_models, "roles.$role.$fam.model") is .Some(m) {
+                next = mono_kit.json_set_field(move next, "model", jstr(m))?
+            }
+        }
+    }
+    if !switched && obj_has(product, "transport") {
+        next = obj_without(next, "engine")
+    } else if eng_opt is .Some(e) {
+        next = mono_kit.json_set_field(move next, "engine", jstr(e))?
+    }
+    let srcs = Map.new<str, str>()
+    if eng_opt.is_some() { srcs.insert("engine", "profile") } else if switched { srcs.insert("engine", "pack") }
+    if standard { srcs.insert("model", "pack") } else if obj_has(entry, "model") { srcs.insert("model", "profile") } else if switched { srcs.insert("model", "pack") }
+    if obj_has(entry, "effort") { srcs.insert("effort", "profile") } else if switched { srcs.insert("effort", "pack") }
+    if obj_has(entry, "provider") { srcs.insert("provider", "profile") } else if switched { srcs.insert("provider", "pack") }
+    (set_model_role(config, role, next)?, move srcs, true)
+}
+
+priv fn attempt_personal_roles(role: str, active: ActiveProfile) -> Map<str, std.json.Value> {
+    let first = if role == "worker-complex" { "worker-complex" } else { "worker-default" }
+    let out = Map.new<str, std.json.Value>()
+    for name in [first, "code-review", "code-review-checker", "qa"] {
+        if active.roles.lookup(name) is .Some(e) { out.insert(name.clone(), e) }
+    }
+    out
+}
+
+priv fn lay_personal_roles(merged: std.json.Value, personal_roles: Map<str, std.json.Value>, pack_root: str, defaults: std.json.Value) -> (std.json.Value, Map<str, Map<str, str>>) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let config = merged.clone()
+    let sources = Map.new<str, Map<str, str>>()
+    for rname in personal_roles.keys_view() {
+        if rname == "qa" { continue }
+        let (next_cfg, rsrcs, _) = with_profile(config, rname, "codex", pack_root, personal_roles, defaults)?
+        config = move next_cfg
+        sources.insert(rname.clone(), move rsrcs)
+    }
+    (move config, move sources)
+}
+
+pub fn model_mismatch(role: str, engine: str, model: str) -> Option<str> {
+    if !str_in(engine, ["claude", "codex", "antigravity"]) { return .None }
+    let host_name = match engine { "claude" => "Claude", "codex" => "Codex", _ => "Antigravity" }
+    let exact_short = is_short_claude_model(model)
+    let short_claude = exact_short || model.starts_with("opus") || model.starts_with("sonnet") || model.starts_with("haiku")
+    let bad = (engine == "claude" && (model.starts_with("gpt-") || model.starts_with("gemini-")))
+        || (engine == "codex" && (model.starts_with("claude-") || short_claude || model.starts_with("gemini-")))
+        || (engine == "antigravity" && (model.starts_with("gpt-") || exact_short))
+    if bad { .Some("$role ($model): модель другой семьи, выбран $host_name") } else { .None }
+}
+
+priv fn named_model_effort(engine: str, model: str, has_explicit_effort: bool) -> Option<str> {
+    if engine != "antigravity" || has_explicit_effort { return .None }
+    (try resolve_agy_effort(model, .None)).ok().unwrap_or(.None)
+}
+
+priv fn explicit_worker_route(role: str, config: std.json.Value, pack_root: str) -> Option<ModelRoute> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let .Some(ov) = get_path(config, "models.roles.$role") else { return .None }
+    if !ov.is_object() || !(obj_has(ov, "model") || obj_has(ov, "engine") || obj_has(ov, "transport")) { return .None }
+    let rb = std.json.object()
+    rb.push(role, ov)
+    if role == "worker-default" && !obj_has(ov, "model") {
+        if get_path(config, "models.roles.worker-claude.model") is .Some(lm) {
+            let lcb = std.json.object(); lcb.push("model", lm); rb.push("worker-claude", lcb.finish())
+        }
+    }
+    let mb = std.json.object(); mb.push("roles", rb.finish())
+    let root = std.json.object(); root.push("models", mb.finish())
+    .Some(resolve_role(role, root.finish(), ResolveRoleOptions { pack_root: pack_root.clone() })?.route)
+}
+
+priv fn resolve_worker_role(role: str, config: std.json.Value, transport: str, pack_root: str) -> ModelRoute needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let policy_role = if role == "worker-claude" { "worker-default" } else { role.clone() }
+    let eng = transport_engine(transport) ?? ""
+    let selected = resolve_role(policy_role, config, ResolveRoleOptions { pack_root: pack_root.clone() })?.route
+    if selected.engine == eng {
+        if selected.engine == "antigravity" && is_short_claude_model(selected.model) {
+            fail mono_kit.err(mono_kit.redact_error("$policy_role (${selected.model}): модель другой семьи, выбран Antigravity"))
+        }
+        return selected
+    }
+    let roles_obj = if role == "worker-claude" {
+        match get_path(config, "models.roles") { .Some(r) => if r.is_object() { r } else { empty_obj() }, .None => empty_obj() }
+    } else {
+        let eb = std.json.object(); eb.push("engine", jstr(eng))
+        let rb = std.json.object(); rb.push(role, eb.finish()); rb.finish()
+    }
+    let mb = std.json.object(); mb.push("roles", roles_obj)
+    let fb_cfg = std.json.object(); fb_cfg.push("models", mb.finish())
+    let fallback = resolve_role(role, fb_cfg.finish(), ResolveRoleOptions { pack_root: pack_root.clone() })?.route
+    let effort_opt = get_path(config, "models.roles.$policy_role.effort")
+    if effort_opt.is_none() || explicit_worker_route(policy_role, config, pack_root)?.is_some() { return fallback }
+    let cur_role = match obj_get(roles_obj, role) { .Some(v) => if v.is_object() { v } else { empty_obj() }, .None => empty_obj() }
+    let upd_roles = mono_kit.json_set_field(move roles_obj, role, mono_kit.json_set_field(move cur_role, "effort", effort_opt ?? std.json.Value.Null)?)?
+    let mb2 = std.json.object(); mb2.push("roles", upd_roles)
+    let fb_cfg2 = std.json.object(); fb_cfg2.push("models", mb2.finish())
+    resolve_role(role, fb_cfg2.finish(), ResolveRoleOptions { pack_root: pack_root.clone() })?.route
+}
+
+// Worker launch for worker-default or worker-complex; preserves exact check order against review routes.
+priv fn worker_launch(merged: std.json.Value, role: str, active: ActiveProfile, pack_root: str, defaults: std.json.Value) -> (std.json.Value, Map<str, str>, ModelRoute) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let personal_roles = attempt_personal_roles(role, active)
+    let (config, sources_map) = lay_personal_roles(merged, personal_roles, pack_root, defaults)?
+    let policy_role = if role == "worker-complex" { "worker-complex" } else { "worker-default" }
+    let eng: Option<str> = match explicit_worker_route(policy_role, config, pack_root)? { .Some(r) => .Some(r.engine), .None => .None }
+    let tr = if eng == .Some("claude") { "claude-cli" } else if eng == .Some("antigravity") { "agy-cli" } else { "codex-cli" }
+    let att_role = if role == "worker-complex" { "worker-complex" } else if tr == "claude-cli" { "worker-claude" } else { "worker-default" }
+    let att_route = resolve_worker_role(att_role, config, tr, pack_root)?
+    let cr_route = resolve_role("code-review", config, ResolveRoleOptions { pack_root: pack_root.clone() })?.route
+    let crc_route = resolve_role("code-review-checker", config, ResolveRoleOptions { pack_root: pack_root.clone() })?.route
+    for check in [(policy_role, att_route.engine.clone(), att_route.model.clone()), ("code-review", cr_route.engine, cr_route.model), ("code-review-checker", crc_route.engine, crc_route.model)] {
+        if personal_roles.contains(check.0) {
+            if model_mismatch(check.0, check.1, check.2) is .Some(msg) { fail mono_kit.err(msg) }
+        }
+    }
+    (move config, sources_map.lookup(role) ?? Map.new<str, str>(), move att_route)
+}
+
+priv fn review_launch(merged: std.json.Value, role: str, active: ActiveProfile, pack_root: str, defaults: std.json.Value) -> (std.json.Value, Map<str, str>, ModelRoute) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let def_models = obj_get(defaults, "models") ?? empty_obj()
+    let personal_roles = attempt_personal_roles(role, active)
+    let (config, sources_map) = lay_personal_roles(merged, personal_roles, pack_root, defaults)?
+    let own_route = resolve_role(role, role_scope(config, role, def_models)?, ResolveRoleOptions { pack_root: pack_root.clone() })?.route
+    if personal_roles.contains(role) {
+        if model_mismatch(role, own_route.engine, own_route.model) is .Some(msg) { fail mono_kit.err(msg) }
+    }
+    if obj_get(config, "models") is .Some(mobj) {
+        if obj_get(mobj, "roles") is .Some(mr) {
+            if mr.is_object() {
+                let rb = std.json.object()
+                for (name, val) in obj_entries(mr) { if str_in(name, REVIEW_ROUND_ROLES) { rb.push(name, val) } }
+                let rev_cfg = mono_kit.json_set_field(config.clone(), "models", mono_kit.json_set_field(mobj.clone(), "roles", rb.finish())?)?
+                let _ = resolve_role(role, rev_cfg, ResolveRoleOptions { pack_root: pack_root.clone() })?
+            }
+        }
+    }
+    let route = resolve_role(role, config, ResolveRoleOptions { pack_root: pack_root.clone() })?.route
+    (move config, sources_map.lookup(role) ?? Map.new<str, str>(), move route)
+}
+
+priv fn family_for_engine(def_models: std.json.Value, engine: str) -> str {
+    for (fnm, fv) in obj_entries(obj_get(def_models, "families") ?? empty_obj()) {
+        if fv.as_str() == .Some(engine.clone()) { return fnm.clone() }
+    }
+    engine.clone()
+}
+
+priv fn build_route_view(p: RouteViewParts) -> std.json.Value {
+    let fam_b = std.json.object()
+    fam_b.push("value", p.family_val); fam_b.push("resolved", jstr(p.family)); fam_b.push("engine", jstr(p.engine)); fam_b.push("source", jstr(p.src_engine))
+    let mod_b = std.json.object()
+    mod_b.push("value", p.model_val); mod_b.push("resolved", jstr(p.model)); mod_b.push("source", jstr(p.src_model)); mod_b.push("standard", jopt_str(p.standard))
+    if p.alias is .Some(al) { mod_b.push("alias", jstr(al)) }
+    let ef_b = std.json.object()
+    ef_b.push("value", p.effort_val); ef_b.push("resolved", p.effort_res); ef_b.push("source", jstr(p.src_effort))
+    let pres_b = std.json.object()
+    pres_b.push("id", jstr(p.prov_id)); pres_b.push("endpoint", jopt_str(p.prov_ep)); pres_b.push("credentialEnv", jopt_str(p.prov_cred))
+    let prov_b = std.json.object()
+    prov_b.push("value", p.prov_val); prov_b.push("resolved", pres_b.finish()); prov_b.push("source", jstr(p.src_prov))
+    let out = std.json.object()
+    out.push("family", fam_b.finish()); out.push("model", mod_b.finish()); out.push("effort", ef_b.finish()); out.push("provider", prov_b.finish())
+    if p.fallback is .Some(fb) { out.push("modelFallback", fb) }
+    out.finish()
+}
+
+priv fn err_obj(msg: str) -> std.json.Value { let eb = std.json.object(); eb.push("error", jstr(msg)); eb.finish() }
+
+priv fn role_view_json(role: str, host: str, merged: std.json.Value, aliases: Vec<ResolvedAlias>, route_val: Option<std.json.Value>, sources: Map<str, str>, defaults: std.json.Value) -> std.json.Value {
+    let .Some(rv) = route_val else { return err_obj("not resolved") }
+    if mono_kit.json_str(rv, "error") is .Some(err_msg) { return err_obj(err_msg) }
+    let engine = mono_kit.json_str(rv, "engine") ?? ""
+    let model = mono_kit.json_str(rv, "model") ?? ""
+    if model_mismatch(role, engine, model) is .Some(mismatch) { return err_obj(mismatch) }
+    let def_models = obj_get(defaults, "models") ?? empty_obj()
+    let ov = match get_path(merged, "models.roles.$role") { .Some(v) => if v.is_object() { v } else { empty_obj() }, .None => empty_obj() }
+    let family = family_for_engine(def_models, engine)
+    let choice_role = model_choice_role(def_models, get_path(merged, "models.roles"), role, engine)
+    let alias_opt: Option<str> = for i in 0u64..aliases.len() { if aliases[i].role == choice_role { break .Some(aliases[i].alias.clone()) } } else { .None }
+    let src_engine = sources.lookup("models.$host.$role.engine") ?? "pack"
+    let src_model = sources.lookup("models.$host.$role.model") ?? "pack"
+    let src_effort = sources.lookup("models.$host.$role.effort") ?? "pack"
+    let src_prov = sources.lookup("models.$host.$role.provider") ?? (if obj_has(ov, "provider") { "product" } else { "pack" })
+    let effort_key = if role == "autoreview" { "effortByRisk" } else { "effort" }
+    let named: Option<str> = if role != "autoreview" { named_model_effort(engine, model, obj_has(ov, "effort")) } else { .None }
+    let effort_res = if named is .Some(n) { jstr(n) } else { obj_get(rv, effort_key) ?? std.json.Value.Null }
+    let prov_obj = obj_get(rv, "provider") ?? empty_obj()
+    build_route_view(RouteViewParts {
+        family_val: obj_get(ov, "transport") ?? obj_get(ov, "engine") ?? (if choice_role == role { jopt_str(alias_opt) } else { std.json.Value.Null }),
+        family: family.clone(),
+        engine,
+        src_engine,
+        model_val: get_path(merged, "models.roles.$choice_role.model") ?? std.json.Value.Null,
+        model,
+        src_model: src_model.clone(),
+        standard: path_str(def_models, "roles.$role.$family.model"),
+        alias: alias_opt,
+        effort_val: obj_get(ov, effort_key) ?? std.json.Value.Null,
+        effort_res,
+        src_effort: if named.is_some() { src_model } else { src_effort },
+        prov_val: obj_get(ov, "provider") ?? std.json.Value.Null,
+        prov_id: mono_kit.json_str(prov_obj, "id") ?? "",
+        prov_ep: mono_kit.json_str(prov_obj, "endpoint"),
+        prov_cred: mono_kit.json_str(rv, "credentialEnv"),
+        src_prov,
+    })
+}
+
+priv fn apply_role_sources(base: Map<str, str>, host: str, role: str, overrides: Map<str, str>) -> Map<str, str> {
+    let out = base.clone()
+    for field in overrides.keys_view() {
+        if overrides.lookup(field) is .Some(src) { out.insert("models.$host.$role.$field", src) }
+    }
+    out
+}
+
+priv fn resolve_role_view(report: SettingsReport, base_sources: Map<str, str>, role: str, host: str, pack_root: str, active: ActiveProfile, has_profile: bool, defaults: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let def_models = obj_get(defaults, "models") ?? empty_obj()
+    if role == "worker-default" || role == "worker-complex" || str_in(role, REVIEW_ROUND_ROLES) {
+        let launch_res: Result<(std.json.Value, Map<str, str>, ModelRoute), mono_kit.CmdError> = try {
+            if str_in(role, WORKER_ROLES) { worker_launch(report.merged, role, active, pack_root, defaults)? }
+            else { review_launch(report.merged, role, active, pack_root, defaults)? }
+        }
+        let (merged, launch_srcs, route_val, ok_engine): (std.json.Value, Map<str, str>, std.json.Value, Option<str>) = match move launch_res {
+            .Ok((cfg, srcs, rt)) => { let eng = rt.engine.clone(); (move cfg, move srcs, rt.to_json(), .Some(eng)) },
+            .Err(e) => (report.merged.clone(), Map.new<str, str>(), err_obj(e.message), .None),
+        }
+        let aliases: Vec<ResolvedAlias> = match (try resolve_aliases(merged, pack_root)) { .Ok((_, al)) => al, .Err(_) => [] }
+        let eff_has_err = match get_path(report.effective, "models.$host.$role.error") { .Some(v) => !v.is_null(), .None => false }
+        let merged_srcs = Map.new<str, str>()
+        if ok_engine is .Some(eng) {
+            if eff_has_err {
+                let alias_by_role = Map.new<str, ResolvedAlias>()
+                for i in 0u64..aliases.len() { alias_by_role.insert(aliases[i].role.clone(), aliases[i].clone()) }
+                let mc = model_choice_role(def_models, get_path(merged, "models.roles"), role, eng)
+                for field in ["engine", "model", "effort"] {
+                    let cr = if field == "model" { mc } else { role }
+                    if model_field_source(merged, alias_by_role, role, cr, field).as_str() is .Some(s) {
+                        merged_srcs.insert(field.clone(), s)
+                    }
+                }
+            }
+        }
+        for k in launch_srcs.keys_view() { if launch_srcs.lookup(k) is .Some(s) { merged_srcs.insert(k.clone(), s) } }
+        return role_view_json(role, host, merged, aliases, .Some(route_val), apply_role_sources(base_sources, host, role, merged_srcs), defaults)
+    }
+
+    if has_profile && active.roles.contains(role) {
+        let whole = whole_config_role(role)
+        let base_cfg = if whole { report.merged.clone() } else { role_scope(report.merged, role, def_models)? }
+        let (merged, psrcs, changed) = with_profile(base_cfg, role, host, pack_root, active.roles, defaults)?
+        if changed {
+            let rr = try {
+                let rt = role_route(role, merged, pack_root, host, if whole { .Some("code-review") } else { .None })?
+                let (_, al) = resolve_aliases(merged, pack_root)?
+                (rt.to_json(), move al)
+            }
+            let (route_val, aliases): (std.json.Value, Vec<ResolvedAlias>) = match move rr {
+                .Ok((rv, al)) => (move rv, move al),
+                .Err(e) => (err_obj(e.message), []),
+            }
+            return role_view_json(role, host, merged, aliases, .Some(route_val), apply_role_sources(base_sources, host, role, psrcs), defaults)
+        }
+    }
+
+    role_view_json(role, host, report.merged, report.aliases, get_path(report.effective, "models.$host.$role"), base_sources, defaults)
+}
+
+priv fn web_scout_view_json(report: SettingsReport, defaults: std.json.Value, pack_root: str, active: ActiveProfile) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let def_models = obj_get(defaults, "models") ?? empty_obj()
+    let .Some(web_def) = get_path(def_models, "roles.scout.web") else { return .None }
+    let scoped = role_scope(report.merged, "scout", def_models)?
+    let (config, profile_srcs) = if active.roles.contains("scout") {
+        let (c, s, _) = with_profile(scoped, "scout", "claude-code", pack_root, active.roles, defaults)?
+        (move c, move s)
+    } else { (move scoped, Map.new<str, str>()) }
+    let parts_res = try {
+        let ov = match get_path(config, "models.roles.scout") { .Some(v) => if v.is_object() { v } else { empty_obj() }, .None => empty_obj() }
+        let configured = role_route("scout", config, pack_root, "claude-code")?
+        let fam = engine_family(review_engine(configured.model) ?? configured.engine)
+        let web_model = mono_kit.json_str(web_def, "model") ?? ""
+        let web_effort = mono_kit.json_str(web_def, "effort")
+        if configured.engine == "claude" && fam == .Some("claude") {
+            let aliases_map = obj_get(def_models, "aliases") ?? empty_obj()
+            let alias: Option<str> = match mono_kit.json_str(ov, "model") {
+                .Some(m) => if obj_has(aliases_map, m) { .Some(m) } else { .None },
+                .None => .None,
+            }
+            let explicit_model = if profile_srcs.lookup("model") == .Some("pack") { false } else { obj_has(ov, "model") && alias.is_none() }
+            let eff_res = if explicit_model || obj_has(ov, "effort") { configured.effort } else { web_effort }
+            RouteViewParts {
+                family_val: obj_get(ov, "transport") ?? obj_get(ov, "engine") ?? jopt_str(alias),
+                family: family_for_engine(def_models, configured.engine),
+                engine: configured.engine,
+                src_engine: profile_srcs.lookup("engine") ?? (if obj_has(ov, "engine") || obj_has(ov, "transport") || alias.is_some() { "product" } else { "pack" }),
+                model_val: if explicit_model { obj_get(ov, "model") ?? std.json.Value.Null } else { jopt_str(alias) },
+                model: if explicit_model { configured.model } else { web_model.clone() },
+                src_model: if explicit_model { profile_srcs.lookup("model") ?? "product" } else { "pack" },
+                standard: .Some(web_model),
+                alias,
+                effort_val: obj_get(ov, "effort") ?? std.json.Value.Null,
+                effort_res: jopt_str(eff_res),
+                src_effort: if obj_has(ov, "effort") { profile_srcs.lookup("effort") ?? "product" } else { "pack" },
+                prov_val: obj_get(ov, "provider") ?? std.json.Value.Null,
+                prov_id: configured.provider.id,
+                prov_ep: configured.provider.endpoint,
+                prov_cred: configured.credential_env,
+                src_prov: if obj_has(ov, "provider") { profile_srcs.lookup("provider") ?? "product" } else { "pack" },
+            }
+        } else {
+            let fb_base = role_route("scout", empty_obj(), pack_root, "claude-code")?
+            let req_ef: Option<str> = match mono_kit.json_str(ov, "effort") {
+                .Some(e) => .Some(e),
+                .None => if configured.engine == "antigravity" || fam == .Some("antigravity") { resolve_agy_effort(configured.model, .None)? } else { .None },
+            }
+            let fb_b = std.json.object()
+            fb_b.push("requestedModel", jstr(configured.model))
+            if req_ef is .Some(re) { fb_b.push("requestedEffort", jstr(re)) }
+            fb_b.push("reason", jstr("карантин web-scout работает только в Claude"))
+            RouteViewParts {
+                family_val: std.json.Value.Null,
+                family: family_for_engine(def_models, fb_base.engine),
+                engine: fb_base.engine,
+                src_engine: "pack",
+                model_val: std.json.Value.Null,
+                model: web_model.clone(),
+                src_model: "pack",
+                standard: .Some(web_model),
+                alias: .None,
+                effort_val: std.json.Value.Null,
+                effort_res: jopt_str(web_effort),
+                src_effort: "pack",
+                prov_val: std.json.Value.Null,
+                prov_id: fb_base.provider.id,
+                prov_ep: fb_base.provider.endpoint,
+                prov_cred: fb_base.credential_env,
+                src_prov: "pack",
+                fallback: .Some(fb_b.finish()),
+            }
+        }
+    }
+    match move parts_res { .Ok(parts) => .Some(build_route_view(parts)), .Err(e) => .Some(err_obj(e.message)) }
+}
+
+priv fn push_value_row(mut rows: Vec<std.json.Value>, key: str, label: str, merged: std.json.Value, field: str, resolved: std.json.Value, source: str) {
+    let b = std.json.object()
+    b.push("key", jstr(key)); b.push("label", jstr(label))
+    b.push("value", get_path(merged, field) ?? std.json.Value.Null)
+    b.push("resolved", resolved); b.push("source", jstr(source))
+    rows.push(b.finish())
+}
+
+priv fn value_rows_json(report: SettingsReport, base_sources: Map<str, str>) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    let eff = report.effective
+    if obj_get(eff, "delivery") is .Some(del) {
+        for (k, v) in obj_entries(del) {
+            push_value_row(mut rows, "delivery.$k", "Доставка, $k", report.merged, "orchestration.delivery.$k", v, base_sources.lookup("delivery.$k") ?? "pack")
+        }
+    }
+    if obj_get(eff, "reviewBots") is .Some(rb) {
+        push_value_row(mut rows, "reviewBots", "Боты ревью, которых ждёт Ship", report.merged, "orchestration.ship.botChecks", rb, base_sources.lookup("reviewBots") ?? "pack")
+    }
+    if obj_has(eff, "landing") {
+        push_value_row(mut rows, "landing", "Посадка (landing)", report.merged, "landing", obj_get(eff, "landing") ?? std.json.Value.Null, base_sources.lookup("landing") ?? "pack")
+    }
+    let qa = obj_get(eff, "qa") ?? empty_obj()
+    push_value_row(mut rows, "qa.beforeMerge", "Тестировщик перед вливанием", report.merged, "qa.beforeMerge", obj_get(qa, "beforeMerge") ?? jbool(true), base_sources.lookup("qa.beforeMerge") ?? "pack")
+    let recipe_src = if has_qa_recipe(get_path(report.merged, "qa") ?? std.json.Value.Null) { "product" } else { "pack" }
+    push_value_row(mut rows, "qa.recipe", "Рецепт тестировщика", report.merged, "qa", obj_get(qa, "recipe") ?? std.json.Value.Null, recipe_src)
+    push_value_row(mut rows, "qa.seats", "Места продукта на симуляторах", report.merged, "qa.seats", obj_get(qa, "seats") ?? std.json.Value.from_i64(1i64), base_sources.lookup("qa.seats") ?? "pack")
+
+    if obj_get(eff, "design") is .Some(des) {
+        push_value_row(mut rows, "design.tool", "Инструмент макетов", report.merged, "design.tool", obj_get(des, "tool") ?? std.json.Value.Null, base_sources.lookup("design.tool") ?? "pack")
+        if obj_get(des, "parts") is .Some(parts) {
+            let part_fields: [(str, str); 4] = [("path", "путь к коду"), ("tool", "инструмент"), ("main", "рабочий файл"), ("sandbox", "песочница")]
+            for (part, fields) in js_obj_entries(parts) {
+                for i in 0u64..4u64 {
+                    let (name, lbl) = part_fields[i]
+                    if obj_has(fields, name) {
+                        let key = "design.parts.$part.$name"
+                        push_value_row(mut rows, key.clone(), "Дизайн, $part, $lbl", report.merged, key, obj_get(fields, name) ?? std.json.Value.Null, "product")
+                    }
+                }
+            }
+        }
+    }
+    if obj_get(eff, "linearEstimates") is .Some(le) {
+        push_value_row(mut rows, "linearEstimates.scale", "Шкала оценок Linear", report.merged, "linearEstimates.scale", obj_get(le, "scale") ?? std.json.Value.Null, base_sources.lookup("linearEstimates.scale") ?? "pack")
+    }
+    if obj_get(eff, "projectLabels") is .Some(pl) {
+        let resolved = if pl.as_bool() == .Some(false) { jstr("отключены") } else {
+            let names: Vec<std.json.Value> = []
+            if obj_get(pl, "labels") is .Some(ls) {
+                for i in 0u64..ls.len() {
+                    if list_at(ls, i) is .Some(item) { if mono_kit.json_str(item, "name") is .Some(nm) { names.push(jstr(nm)) } }
+                }
+            }
+            json_list(move names)
+        }
+        push_value_row(mut rows, "projectLabels", "Лейблы проектов", report.merged, "projectLabels", resolved, "product")
+    }
+    json_list(move rows)
+}
+
+pub fn settings_view(read: ReadSettingsOptions, profile: Option<ActiveProfile> = .None) -> SettingsShowView needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let pack_root = mono_kit.resolve_abs(read.pack_root)?
+    let file_opt = read.file.clone()
+    let wt_opt = read.worktree.clone()
+    let report = read_settings(ReadSettingsOptions {
+        file: file_opt.clone(),
+        worktree: wt_opt.clone(),
+        config: read.config.clone(),
+        choices: read.choices.clone(),
+        has_explicit_choices: read.has_explicit_choices,
+        overlay: read.overlay,
+        pack_root: pack_root.clone(),
+    })?
+    let defaults = pack_defaults(pack_root)?
+    let hosts = settings_hosts(defaults)
+    let def_roles = get_path(defaults, "models.roles") ?? empty_obj()
+    let has_profile = profile.is_some()
+    let active = profile ?? ActiveProfile { name: .None, roles: Map.new<str, std.json.Value>(), problem: .None }
+    let base_sources = Map.new<str, str>()
+    for (k, v) in obj_entries(report.sources) { if v.as_str() is .Some(s) { base_sources.insert(k.clone(), move s) } }
+
+    let roles_b = std.json.object()
+    for role in obj_keys(def_roles) {
+        let hosts_b = std.json.object()
+        for host in hosts { hosts_b.push(host, resolve_role_view(report, base_sources, role, host, pack_root, active, has_profile, defaults)?) }
+        roles_b.push(role, hosts_b.finish())
+    }
+    let values = value_rows_json(report, base_sources)
+    let web_scout = web_scout_view_json(report, defaults, pack_root, active)?
+    let repo_for_warn: Option<str> = match wt_opt {
+        .Some(wt) => .Some(mono_kit.resolve_abs(wt)?),
+        .None => match file_opt { .Some(f) => config_repo(mono_kit.resolve_abs(f)?), .None => .None },
+    }
+    let dup_warn: Option<str> = match repo_for_warn { .Some(r) => duplicate_config_warning(r), .None => .None }
+    let file_out: Option<str> = match file_opt {
+        .Some(f) => .Some(f.clone()),
+        .None => match wt_opt { .Some(wt) => .Some(config_file(wt)), .None => .None },
+    }
+    let pack_b = std.json.object()
+    pack_b.push("root", jstr(pack_root)); pack_b.push("version", jopt_str(pack_version(pack_root)))
+    let has_errors = !report.errors.is_empty()
+    let rep_json = report.to_json()
+
+    let out = std.json.object()
+    out.push("file", jopt_str(file_out))
+    out.push("pack", pack_b.finish())
+    if active.name.is_some() || active.problem.is_some() {
+        let pb = std.json.object(); pb.push("name", jopt_str(active.name)); pb.push("problem", jopt_str(active.problem))
+        out.push("profile", pb.finish())
+    }
+    if dup_warn is .Some(w) { let wl: Vec<std.json.Value> = [jstr(w)]; out.push("warnings", json_list(move wl)) }
+    out.push("shape", obj_get(rep_json, "shape") ?? jstr("new"))
+    out.push("roles", roles_b.finish())
+    if web_scout is .Some(ws) { out.push("webScout", ws) }
+    out.push("values", values)
+    out.push("deprecated", obj_get(rep_json, "deprecated") ?? empty_list())
+    out.push("unknown", obj_get(rep_json, "unknown") ?? empty_list())
+    out.push("errors", obj_get(rep_json, "errors") ?? empty_list())
+    out.push("comparison", std.json.Value.Null)
+
+    SettingsShowView { json: out.finish(), has_errors }
+}
+
+priv fn source_text(source: str, feminine: bool) -> str {
+    if source == "profile" { "из личного профиля" }
+    else if source == "product" { if feminine { "закреплена продуктом" } else { "закреплено продуктом" } }
+    else { "следует за паком" }
+}
+
+priv fn plain_value(val: std.json.Value) -> str {
+    match val {
+        std.json.Value.Null => "нет",
+        std.json.Value.List { items } => {
+            if items.len() == 0u64 { return "пусто" }
+            let parts: Vec<str> = []
+            for i in 0u64..items.len() { parts.push(val_str(items[i].clone())) }
+            std.text.join(parts, ", ")
+        },
+        std.json.Value.Object { .. } => {
+            let parts: Vec<str> = []
+            for (k, v) in js_obj_entries(val) {
+                parts.push("$k ${if v.is_object() || v.is_array() { v.encode() } else { val_str(v) }}")
+            }
+            std.text.join(parts, ", ")
+        },
+        _ => val_str(val),
+    }
+}
+
+priv fn model_text(model_obj: std.json.Value) -> str {
+    let resolved = mono_kit.json_str(model_obj, "resolved") ?? ""
+    if resolved == "session-selected" { return "модель сессии" }
+    if mono_kit.json_str(model_obj, "alias") is .Some(al) { if al != resolved { return "$al → $resolved" } }
+    resolved
+}
+
+priv fn provider_text(prov_opt: Option<std.json.Value>) -> str {
+    let .Some(prov) = prov_opt else { return "" }
+    let src = mono_kit.json_str(prov, "source") ?? "pack"
+    let res = obj_get(prov, "resolved") ?? empty_obj()
+    let ep = mono_kit.json_str(res, "endpoint")
+    let cred = mono_kit.json_str(res, "credentialEnv")
+    if src == "pack" && ep.is_none() && cred.is_none() { return "" }
+    let id = mono_kit.json_str(res, "id") ?? ""
+    let ep_s = match ep { .Some(e) => " $e", .None => "" }
+    let cred_s = match cred { .Some(c) => " (ключ из $c)", .None => "" }
+    let src_s = match src { "profile" => "из личного профиля", "product" => "закреплён продуктом", _ => "следует за паком" }
+    ", провайдер $id$ep_s$cred_s $src_s"
+}
+
+priv fn role_line(view: std.json.Value) -> str {
+    if mono_kit.json_str(view, "error") is .Some(err_msg) { return "ошибка: $err_msg" }
+    let fam = obj_get(view, "family") ?? empty_obj()
+    let model = obj_get(view, "model") ?? empty_obj()
+    let effort = obj_get(view, "effort") ?? empty_obj()
+    let prov = obj_get(view, "provider")
+    let ef_res = obj_get(effort, "resolved") ?? std.json.Value.Null
+    let effort_txt = if ef_res.is_null() { "по сессии" } else { plain_value(ef_res) }
+    let fam_src = mono_kit.json_str(fam, "source") ?? "pack"
+    let mod_src = mono_kit.json_str(model, "source") ?? "pack"
+    let ef_src = mono_kit.json_str(effort, "source") ?? "pack"
+    let prov_src = match prov { .Some(p) => mono_kit.json_str(p, "source") ?? "pack", .None => "pack" }
+    if fam_src == "pack" && mod_src == "pack" && ef_src == "pack" && prov_src == "pack" {
+        return "${model_text(model)}, глубина $effort_txt, следует за паком${provider_text(prov)}"
+    }
+    let std_val = obj_get(model, "standard") ?? std.json.Value.Null
+    let mod_res = mono_kit.json_str(model, "resolved") ?? ""
+    let note = if mod_src == "product" && !std_val.is_null() && std_val.as_str() == .Some(mod_res) { " (равна стандарту)" } else { "" }
+    "семья ${family_label(mono_kit.json_str(fam, "resolved") ?? "")} ${source_text(fam_src, true)}, модель ${model_text(model)} ${source_text(mod_src, true)}$note, глубина $effort_txt ${source_text(ef_src, true)}${provider_text(prov)}"
+}
+
+priv fn value_text(row: std.json.Value) -> str {
+    let key = mono_kit.json_str(row, "key") ?? ""
+    let label = mono_kit.json_str(row, "label") ?? ""
+    let res = obj_get(row, "resolved") ?? std.json.Value.Null
+    if key == "design.tool" && res.is_null() { return "$label: не выбран, этап Design спросит один раз" }
+    let res_txt = if key == "qa.beforeMerge" { if res.as_bool() == .Some(true) { "включён" } else { "выключен" } }
+        else if key == "qa.recipe" { match res.as_str() { .Some("config") => "в настройках продукта", .Some("registry") => "в реестре пака", _ => "нет" } }
+        else if key.starts_with("rules.") && res.is_null() { "не включено" }
+        else { plain_value(res) }
+    "$label: $res_txt, ${source_text(mono_kit.json_str(row, "source") ?? "pack", false)}"
+}
+
+priv fn push_list_section(mut lines: Vec<str>, view: std.json.Value, key: str, heading: str, always: bool, fmt: std.json.Value -> Option<str>) {
+    let arr = obj_get(view, key) ?? empty_list()
+    if !always && arr.len() == 0u64 { return }
+    lines.push(""); lines.push(heading.clone())
+    for i in 0u64..arr.len() {
+        if list_at(arr, i) is .Some(item) { if fmt(item) is .Some(line) { lines.push(move line) } }
+    }
+}
+
+pub fn render_text(view: std.json.Value) -> str needs { std.sys.Fs, std.sys.Env } {
+    let lines: Vec<str> = ["Настройки продукта: ${mono_kit.json_str(view, "file") ?? "переданный файл"} (пак ${path_str(view, "pack.version") ?? "без версии"})"]
+    if path_str(view, "profile.name") is .Some(pname) { if !pname.is_empty() { lines.push("Личный профиль: «$pname».") } }
+    if path_str(view, "profile.problem") is .Some(pprob) { if !pprob.is_empty() { lines.push(move pprob) } }
+    if obj_get(view, "warnings") is .Some(ws) {
+        for i in 0u64..ws.len() { if list_at(ws, i) is .Some(w) { if w.as_str() is .Some(s) { lines.push("Предупреждение: $s.") } } }
+    }
+    if mono_kit.json_str(view, "shape") == .Some("old") { lines.push("Файл старого вида: работает, устаревшие поля перечислены ниже.") }
+    lines.push(""); lines.push("Роли:")
+    let web_scout = obj_get(view, "webScout")
+    if obj_get(view, "roles") is .Some(roles_obj) {
+        for (role, hosts_obj) in obj_entries(roles_obj) {
+            let lbl = role_label(role)
+            let h_entries = obj_entries(hosts_obj)
+            let rlines: Vec<str> = []
+            for i in 0u64..h_entries.len() { rlines.push(role_line(h_entries[i].1)) }
+            let all_same = !rlines.is_empty() && (for i in 1u64..rlines.len() { if rlines[i] != rlines[0u64] { break false } } else { true })
+            if all_same { lines.push("$lbl: ${rlines[0u64]}") }
+            else { for i in 0u64..h_entries.len() { lines.push("$lbl (${host_label(h_entries[i].0)}): ${rlines[i]}") } }
+            if role == "scout" {
+                if web_scout is .Some(ws) {
+                    let note = match path_str(ws, "modelFallback.requestedModel") { .Some(rm) => " (выбранная $rm в карантине не используется)", .None => "" }
+                    lines.push("Веб-разведчик (карантин Claude): ${role_line(ws)}$note")
+                }
+            }
+        }
+    }
+    push_list_section(mut lines, view, "values", "Остальное:", true, |row| .Some(value_text(row)))
+    push_list_section(mut lines, view, "deprecated", "Устаревшее:", false, |d| .Some("${mono_kit.json_str(d, "field") ?? ""}: ${deprecated_kind_label(mono_kit.json_str(d, "kind") ?? "")}"))
+    push_list_section(mut lines, view, "unknown", "Неизвестные разделы:", false, |u| {
+        let f = section_label(mono_kit.json_str(u, "field") ?? "")
+        let where = if mono_kit.json_str(u, "file") == .Some("choices") { "в файле выборов" } else { "в файле настроек" }
+        let sugg = match mono_kit.json_str(u, "suggestion") { .Some(s) => "; может быть, $s?", .None => "" }
+        .Some("$f: $where, пак его не читает$sugg")
+    })
+    push_list_section(mut lines, view, "errors", "Ошибки настроек:", false, |e| e.as_str())
+    mono_kit.redact_error(std.text.join(lines, "\n"))
+}
+
+priv fn redact_json_with(val: std.json.Value, r: mono_kit.Redactor) -> std.json.Value {
+    match val {
+        std.json.Value.Str { value } => jstr(r.redact(value)),
+        std.json.Value.List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() { out.push(redact_json_with(items[i].clone(), r)) }
+            json_list(move out)
+        },
+        std.json.Value.Object { .. } => {
+            let b = std.json.object()
+            for (k, v) in obj_entries(val) { b.push(k, redact_json_with(v, r)) }
+            b.finish()
+        },
+        _ => val.clone(),
+    }
+}
+
+pub fn redact_json_strings(val: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } {
+    redact_json_with(val, mono_kit.Redactor.new())
+}

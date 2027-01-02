@@ -10,6 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { CONFIG_FILE, CHOICES_FILE, readBaseConfig, readSettings } from './settings.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { digest } from './runtime.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,7 +32,7 @@ function product(t, main) {
 }
 // What the Design stage reads: the settings view's `design.tool` row (main file with the choices file over it).
 function tool(repo) {
-  const r = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-show.mjs'), '--repo', repo, '--json'], { encoding: 'utf8' });
+  const r = spawnSync(MONO_LAUNCHER, ['settings', 'show', '--repo', repo, '--json'], { env: monoLauncherEnv(), encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout).values.find(row => row.key === 'design.tool');
 }
@@ -49,7 +50,7 @@ test('Design saves and reads a part, keeps the first choice, and can replace an 
   assert.equal(save.stdout.trim(), choices);
   const saved = fs.readFileSync(choices);
   assert.deepEqual(JSON.parse(saved), { design: { parts: { web: { main: link } } } });
-  const show = (...flags) => spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-show.mjs'), '--repo', repo, ...flags], { encoding: 'utf8' });
+  const show = (...flags) => spawnSync(MONO_LAUNCHER, ['settings', 'show', '--repo', repo, ...flags], { env: monoLauncherEnv(), encoding: 'utf8' });
   const shown = show('--json');
   assert.equal(shown.status, 0, shown.stderr);
   const rows = Object.fromEntries(JSON.parse(shown.stdout).values.map(row => [row.key, row.resolved]));
@@ -86,7 +87,7 @@ test('Design part fields go to the choices file on a new-shape product too', t =
 test('no setting: Design asks once; the answer goes to the choices file of an old main file and the next task does not ask', t => {
   const repo = product(t, oldShape), main = path.join(repo, CONFIG_FILE), bytes = fs.readFileSync(main);
   assert.deepEqual([tool(repo).resolved, tool(repo).source], [null, 'pack'], 'unset: the stage asks');
-  const text = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-show.mjs'), '--repo', repo], { encoding: 'utf8' }).stdout;
+  const text = spawnSync(MONO_LAUNCHER, ['settings', 'show', '--repo', repo], { env: monoLauncherEnv(), encoding: 'utf8' }).stdout;
   assert.match(text, /Инструмент макетов: не выбран, этап Design спросит один раз/);
   const written = choose(repo, 'figma');
   assert.equal(written.status, 0, written.stderr);
@@ -136,16 +137,13 @@ test('AE4: an attempt launched before the choice keeps its pins; the main file a
   assert.equal(readSettings({ worktree: repo, base: before }).effective.design.tool, null, 'the base before the choice has none');
 });
 
-test('a comparison with a pack before MONO-531 shows its Paper default for an unset product', t => {
+test('a pack before MONO-531 defaults an unset product to Paper while current pack leaves it null', t => {
   const repo = product(t, newShape), older = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-design-tool-pack-'));
   t.after(() => fs.rmSync(older, { recursive: true, force: true }));
   for (const name of ['scripts', 'references']) fs.cpSync(path.join(OWN, name), path.join(older, name), { recursive: true });
   const file = path.join(older, 'scripts/settings-defaults.json'), { design, ...rest } = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.deepEqual(design, { askOnce: true });
   fs.writeFileSync(file, JSON.stringify(rest, null, 2));
-  const r = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-show.mjs'), '--repo', repo, '--to', older, '--json'], { encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stderr);
-  const row = JSON.parse(r.stdout).values.find(entry => entry.key === 'design.tool');
-  assert.equal(row.resolved, null);
-  assert.deepEqual(row.change, { from: null, to: 'paper' });
+  assert.equal(tool(repo).resolved, null);
+  assert.equal(readSettings({ worktree: repo, packRoot: older }).effective.design.tool, 'paper');
 });
