@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { MONO_LAUNCHER, monoLauncherEnv } from "./mono-parity.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DARWIN_PERL,
@@ -998,9 +999,9 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
   ], { env: envWithGit, encoding: "utf8" });
   assert.equal(projCfg.status, 0, projCfg.stderr);
 
-  const settingsShow = spawnSync(process.execPath, [
-    path.join(REPO_ROOT, "scripts/settings-show.mjs"), "--repo", product,
-  ], { env: envWithGit, encoding: "utf8" });
+  const settingsShow = spawnSync(MONO_LAUNCHER, [
+    "settings", "show", "--repo", product,
+  ], { env: monoLauncherEnv(envWithGit), encoding: "utf8" });
   assert.equal(settingsShow.status, 0, settingsShow.stderr);
 
   // 4. On macOS without working git (only isolated node dir + unbacked /usr/bin shim):
