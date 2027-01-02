@@ -104,7 +104,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
       assert.doesNotMatch(second.id, /^(?:delivery-runtime|skills|idea-gates)-\d+$/);
     }
   }
-  for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 13],
+  for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 12],
     ["skills", 5, 11], ["idea-gates", 3, 8], ["pack-install", 25, 1], ["sim-seats", 3, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
@@ -649,7 +649,7 @@ exit 0
   const docsPlan = JSON.parse(docsRun("--list", "--machines", "1", "--pr-scope").stdout);
   assert.equal(docsPlan.scope, "docs-only");
   assert.deepEqual(docsPlan.units.map((u) => u.id).sort(), [
-    "docs-check-test", "prose-check",
+    "docs-check-test",
     "read-budget", "release-notes", "validate-workflow-fast", "whitespace", "wiki-sync",
   ]);
   // Explicit --scope overrides without re-inspecting git diff and conflicts with --pr-scope.

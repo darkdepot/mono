@@ -1,4 +1,4 @@
-// Read-only parsers for historical worker and review JSONL logs (used by wave-cost.mjs and code-review.mjs).
+// Read-only parsers for historical worker and review JSONL logs.
 import path from "node:path";
 import { zeroUsage, addUsage, finalizeUsage } from "./token-usage.mjs";
 import { readJsonLines } from "./jsonl.mjs";

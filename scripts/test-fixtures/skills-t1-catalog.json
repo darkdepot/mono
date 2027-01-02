@@ -1201,7 +1201,6 @@
           "templates/stage-helper-hook.mjs",
           "references/lifecycle.md",
           "references/model-policy.md",
-          "references/repair-machine.md",
           "agents/linear-scout.md",
           "agents/code-scout.md",
           "agents/web-scout.md"
@@ -1242,7 +1241,6 @@
           "templates/stage-helper-hook.mjs",
           "references/lifecycle.md",
           "references/model-policy.md",
-          "references/repair-machine.md",
           "references/artifact-intake.md",
           "references/landing.md",
           "agents/code-scout.md"

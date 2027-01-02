@@ -1,11 +1,8 @@
 #!/usr/bin/env node
-// MONO-549 (U10, U11, U16): the one check a session with a person runs at its start (orchestrator session start and
-// the entry of every stage that talks to a person). It notices an old-shape settings file and prints what to propose:
-// «было / станет» for the rewrite.
-// Nothing is written by `check`. `apply` writes only after the person's «да», only what was shown (the consent binds
-// the bytes of the main file and of the choices file and the pack version), only while every reader of the file is
-// confirmed to read the new shape (U10), and only when a rewrite preserves the effective settings. `refuse` remembers
-// rewrite refusals for this release. Every Greptile answer, including «нет», goes into the main product file.
+// On-demand product settings check and rewrite/Greptile apply.
+// Nothing is written by `check`. `apply` writes only after the owner's «да»,
+// while every reader of the file is confirmed to read the new shape (U10),
+// and only when a rewrite preserves effective settings. Every Greptile answer goes into the main product file.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,7 +34,6 @@ import { chatHost } from './workbench-host.mjs';
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // The full-set marker (S12): a pack whose defaults file carries it reads a rewritten file. Later releases keep it (U17).
 export const FULL_SET_MARKER = 'fullSet';
-export const REFUSALS_FILE = 'settings/refusals.json';
 export const CHECK_CODEX_LIST_TIMEOUT_MS = 30_000;
 export const CHECK_CODEX_SLOW_MS = 5_000;
 // Empty values that mean the same as an absent field; a rewrite drops them. Non-empty ones stay (R6).
@@ -98,16 +94,13 @@ function productWorktrees(repo) {
 // A shell word: plain when safe, single-quoted otherwise.
 const shellWord = value => /^[A-Za-z0-9_./:=,@+-]+$/.test(value) ? value : `'${String(value).replaceAll("'", `'\\''`)}'`;
 
-// The two inputs a consent binds (S8) and the pack release that shows the plan.
 const settingsPackDigest = (root, version = packVersion(root)) =>
   sha(`${version}\n${fs.readFileSync(path.join(root, SETTINGS_DEFAULTS_FILE), 'utf8')}`).slice(0, 12);
 function inputs(repo, packRoot) {
   const input = settingsSnapshot(repo);
-  const { mainBytes, choicesBytes } = input;
   const version = packVersion(packRoot);
   const pack = settingsPackDigest(packRoot, version);
-  return { ...input, pack, packRoot,
-    version, consent: `${sha(mainBytes).slice(0, 12)}.${choicesBytes === null ? 'none' : sha(choicesBytes).slice(0, 12)}.${pack}` };
+  return { ...input, pack, packRoot, version };
 }
 const sameSettingsInput = input =>
   sameSettingsBytes(input) && (!input.pack || input.pack === settingsPackDigest(input.packRoot));
@@ -506,15 +499,6 @@ async function verifyPlan(before, after, packRoot, { main, choices } = {}) {
   if (isOldShape(after, packDefaults(packRoot))) throw new Error('после переписи файл остался бы старого вида');
 }
 
-// Only a missing store is empty; an unreadable one is an error, so a refusal is neither repeated nor overwritten.
-export function readRefusals(env = process.env) {
-  let value;
-  try { value = readJson(path.join(stateRoot(env), REFUSALS_FILE)); }
-  catch (error) { if (error.code === 'ENOENT') return {}; throw new Error(`память отказов не прочитана: ${error.message}`); }
-  if (!object(value) || Object.values(value).some(product => !object(product) || Object.values(product).some(entry => !object(entry))))
-    throw new Error(`память отказов ${REFUSALS_FILE} повреждена`);
-  return value;
-}
 const choicesName = repo => path.relative(repo, choicesFileOf(configFile(repo)));
 const productKey = (config, repo) => productId(config) ?? path.basename(repo);
 
@@ -543,7 +527,7 @@ function render(result, repo, root) {
   if (rewrite && !rewrite.waiting) lines.push('Модели, глубина, сроки, тестировщик и бот после обновления те же. Если пак стоит ещё на других компьютерах, сначала обнови его там. Обновить?');
   if (greptile) {
     lines.push(`Пользуетесь Greptile в ${name}? Ответ «нет» сохраню в настройках продукта, и Ship перестанет ждать Greptile.`);
-    lines.push(greptile.branchConsent
+    lines.push(greptile.onDemandAvailable
       ? 'Если пользуетесь, предлагаю ревью только по вызову. Базовый прогон стоит один кредит Greptile, повтор расходует ещё один. Можно оставить свою настройку.'
       : `Если пользуетесь, можно оставить свою настройку. Режим «только по вызову» сейчас недоступен: ${greptile.reason}.`);
     lines.push('Кому открыт сервис? Если он открыт внешним пользователям, настоятельно рекомендую включить Security Review в настройках репозитория в Greptile. Для внутреннего или закрытого сервиса рисков меньше, поэтому это рекомендация по желанию. Решение о Security Review любое, оно не влияет на выпуск.');
@@ -552,19 +536,18 @@ function render(result, repo, root) {
   if (!lines.length) return '';
   lines.push('', 'Для агента (владельцу не показывай): покажи текст выше владельцу как есть; ответ на каждый пункт даёт только он, ты за него не отвечаешь, оркестратор тоже.');
   if (rewrite && !rewrite.waiting) {
-    lines.push(`- «да» на обновление: ${node} apply --repo ${repoArg} --consent ${result.consent} --rewrite${rewrite.plan.standard.length ? ' [--follow <роли>, только по «да» на пункт о ролях, равных стандарту]' : ''}`);
-    lines.push(`- «нет»: ${node} refuse --repo ${repoArg} --offer rewrite (только отклонённые пункты); вопрос вернётся со следующим выпуском пака`);
+    lines.push(`- «да» на обновление: ${node} apply --repo ${repoArg} --rewrite${rewrite.plan.standard.length ? ' [--follow <роли>, только по «да» на пункт о ролях, равных стандарту]' : ''}`);
   }
   if (greptile) {
-    const apply = `${node} apply --repo ${repoArg} --consent ${result.consent}`;
+    const apply = `${node} apply --repo ${repoArg}`;
     const details = '--audience <external|internal> --security-review <on|declined>';
     lines.push(`- «нет» Greptile: ${apply} --greptile none`);
     lines.push(`- «оставить свою»: ${apply} --greptile own ${details}`);
-    if (greptile.branchConsent)
-      lines.push(`- «по вызову»: ${apply} --greptile on-demand ${details} --branch-consent ${greptile.branchConsent}`);
-    lines.push('- Впиши ответы владельца про аудиторию и Security Review. Сделай обычный PR продукта с записанным выбором. Если владелец ответил и на другие пункты, после записи заново проверь настройки перед их применением.');
+    if (greptile.onDemandAvailable)
+      lines.push(`- «по вызову»: ${apply} --greptile on-demand ${details}`);
+    lines.push('- Впиши ответы владельца про аудиторию и Security Review. Сделай обычный PR продукта с записанным выбором.');
   }
-  lines.push('- apply сверяет файлы заново: изменились после показа — покажи заново; без ответа владельца ничего не запускай.');
+  lines.push('- без ответа владельца ничего не запускай.');
   return lines.join('\n');
 }
 
@@ -574,10 +557,9 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   repo = path.resolve(repo);
   if (!fs.existsSync(configFile(repo))) return { offers: [], waits: [], errors: [], text: '' };
   const input = inputs(repo, packRoot), defaults = packDefaults(packRoot);
-  // An unreadable refusal store offers nothing (a «нет» is never repeated); the error line says why.
-  const product = productKey(input.main, repo), refused = readRefusals(env)[product]?.[input.version] ?? {};
-  const result = { product, projectName: input.main.projectName ?? null, version: input.version, consent: input.consent,
-    shape: isOldShape(input.main, defaults) ? 'old' : 'new', choicesFile: input.choicesBytes !== null, offers: [], waits: [], errors: [], refused: Object.keys(refused) };
+  const product = productKey(input.main, repo);
+  const result = { product, projectName: input.main.projectName ?? null, version: input.version,
+    shape: isOldShape(input.main, defaults) ? 'old' : 'new', choicesFile: input.choicesBytes !== null, offers: [], waits: [], errors: [] };
   let inventory = null;
   const getInventory = () => inventory ??= collectReadersInventory({
     repo, config: input.main, home, env, root, host,
@@ -588,7 +570,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   });
   let readers = null;
   const confirm = () => readers ??= evaluateReaders(getInventory());
-  if ((result.shape === 'old' || result.choicesFile) && !refused.rewrite) {
+  if (result.shape === 'old' || result.choicesFile) {
     try {
       const plan = rewritePlan(input.main, input.choices, packRoot, choicesName(repo));
       await verifyPlan(plan.merged, plan.after, packRoot, input);
@@ -600,8 +582,8 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   const merged = overlayChoices(input.main, input.choices);
   if (input.main.orchestration?.ship?.greptile === undefined && supportsGreptile(packRoot) &&
       greptileReaders({ inventory: getInventory() }).ok) {
-    const { branchConsent, reason } = greptileBranchOffer(repo, host?.github);
-    result.offers.push({ kind: 'greptile', branchConsent, reason });
+    const offer = greptileBranchOffer(repo, host?.github);
+    result.offers.push({ kind: 'greptile', onDemandAvailable: Boolean(offer.current), reason: offer.reason });
   }
   result.text = render(result, repo, root);
   const config = { ...merged, orchestration: input.main.orchestration };
@@ -723,10 +705,10 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
   }
 }
 
-async function applyGreptile({ repo, input, consent, greptile, branchConsent, packRoot, home, env, root, host }) {
+async function applyGreptile({ repo, input, greptile, packRoot, home, env, root, host }) {
   if (!supportsGreptile(packRoot)) throw waitError('записать выбор Greptile', { waits: ['пак с поддержкой всех трёх режимов Greptile'] });
-  if (input.consent !== consent || input.main.orchestration?.ship?.greptile !== undefined)
-    throw refusedChange('файл настроек изменился после показа: покажи вопрос про Greptile заново');
+  if (input.main.orchestration?.ship?.greptile !== undefined)
+    throw refusedChange('выбор Greptile уже записан в файле настроек');
   const next = structuredClone(input.main);
   next.orchestration ??= {};
   if (!object(next.orchestration)) throw new Error('orchestration должна быть объектом');
@@ -735,14 +717,12 @@ async function applyGreptile({ repo, input, consent, greptile, branchConsent, pa
   next.orchestration.ship.greptile = greptile;
   const mode = shipBotMode(next);
   if (mode === null) throw new Error('нужен ответ про Greptile');
-  if ((mode === 'on-demand') !== Boolean(branchConsent))
-    throw new Error('выбор «по вызову» требует --branch-consent из показанного вопроса');
   const saved = await checkedSettingsWrite(input, () => {
     const readers = greptileReaders({ repo, config: input.main, home, env, root, host });
     if (!readers.ok) throw waitError('записать выбор Greptile', readers);
     const offer = mode === 'on-demand' ? greptileBranchOffer(repo, host?.github) : null;
-    if (offer && offer.branchConsent !== branchConsent)
-      throw refusedChange(`покажи вопрос про Greptile заново: ${offer.reason ?? 'правила ветки или .greptile/config.json изменились'}`);
+    if (offer && !offer.current)
+      throw refusedChange(`режим «по вызову» недоступен: ${offer.reason ?? 'правила ветки или .greptile/config.json недоступны'}`);
     return () => {
       if (!offer) {
         writeFileAtomic(input.mainFile, next);
@@ -765,37 +745,32 @@ async function applyGreptile({ repo, input, consent, greptile, branchConsent, pa
       return { file: input.mainFile, greptile, greptileFile: current.file };
     };
   });
-  if (!saved) throw refusedChange('файл настроек изменился после показа: покажи вопрос про Greptile заново');
+  if (!saved) throw refusedChange('файл настроек изменился во время записи: повтори проверку');
   return saved;
 }
 
-// After the person's «да»: `rewrite` (the shown plan) and `follow` (roles equal to the standard that follow the pack
-// from now on). Each list needs its own «да».
-// Reader and model probes run before the settings lock. Consent still binds the exact pair shown.
-export async function settingsApply({ repo, consent, rewrite = false, follow = [], greptile, branchConsent, packRoot = OWN_ROOT, home, env = process.env, root = null, host } = {}) {
+// After the owner's «да»: `rewrite` (the shown plan) and `follow` (roles equal to the standard that follow the pack
+// from now on). Reader and model probes run before the settings lock.
+export async function settingsApply({ repo, rewrite = false, follow = [], greptile, packRoot = OWN_ROOT, home, env = process.env, root = null, host } = {}) {
   repo = path.resolve(repo);
   if (greptile !== undefined) {
     if (rewrite || follow.length) throw new Error('--greptile applies one answer separately');
-    return applyGreptile({ repo, input: inputs(repo, packRoot), consent, greptile, branchConsent, packRoot, home, env, root, host });
+    return applyGreptile({ repo, input: inputs(repo, packRoot), greptile, packRoot, home, env, root, host });
   }
   if (!rewrite) throw new Error('nothing to apply: --rewrite');
   const input = inputs(repo, packRoot), lockFile = settingsLockFile(input.mainFile), journal = journalFile(env, repo);
-  if (input.consent !== consent) {
+  if (input.choicesBytes !== null) {
     const record = readJournal(journal);
-    if (record && record.consent === consent && input.choicesBytes !== null && sha(input.mainBytes) === record.output &&
-        sha(input.choicesBytes) === record.choices) {
+    if (record && sha(input.mainBytes) === record.output && sha(input.choicesBytes) === record.choices) {
       reclaimDeadLock(lockFile);
       return withLockSync(lockFile, () => {
-        if (!sameSettingsInput(input)) throw refusedChange('файл настроек изменился во время записи: покажи «было / станет» заново');
+        if (!sameSettingsInput(input)) throw refusedChange('файл настроек изменился во время записи: повтори проверку');
         fs.rmSync(input.choicesFile);
         fs.rmSync(journal, { force: true });
         return { file: input.mainFile, resumed: true, removedChoices: true };
       }, SETTINGS_LOCK_OPTIONS);
     }
-    throw refusedChange('файл настроек изменился после показа: покажи «было / станет» заново');
   }
-  const refused = readRefusals(env)[productKey(input.main, repo)]?.[input.version] ?? {};
-  if (refused.rewrite) throw refusedChange('владелец отказался от переписи в этом выпуске пака');
   const options = { repo, packRoot, home, env, root, host, beforeTransport: null, transport: null };
   if (!isOldShape(input.main) && input.choicesBytes === null) throw refusedChange('файл уже нового вида: переписывать нечего');
   const plan = rewritePlan(input.main, input.choices, packRoot, choicesName(repo));
@@ -812,7 +787,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
     if (!readers.ok) throw waitError('переписать', readers);
     checkStageReaders(input.main, plan.after, { ...options, config: input.main, inventory });
     return () => {
-      if (input.choicesBytes !== null) atomicJson(journal, { consent, repo, output: sha(output), choices: sha(input.choicesBytes), at: new Date().toISOString() });
+      if (input.choicesBytes !== null) atomicJson(journal, { repo, output: sha(output), choices: sha(input.choicesBytes), at: new Date().toISOString() });
       writeFileAtomic(input.mainFile, plan.after);
       if (input.choicesBytes !== null) {
         // Keep a concurrent editorial write, even from an editor that takes no lock.
@@ -822,57 +797,42 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
           catch (error) { if (error.code !== 'ENOENT') throw error; }
           if (current === output) writeFileBytesAtomic(input.mainFile, input.mainBytes);
           fs.rmSync(journal, { force: true });
-          throw refusedChange('файл настроек изменился во время записи: покажи «было / станет» заново');
+          throw refusedChange('файл настроек изменился во время записи: повтори проверку');
         }
         fs.rmSync(input.choicesFile); fs.rmSync(journal, { force: true });
       }
       return { file: input.mainFile, removedChoices: input.choicesBytes !== null, follow, bytes: output.length, warnings };
     };
   });
-  if (!saved) throw refusedChange('файл настроек изменился после показа: покажи «было / станет» заново');
+  if (!saved) throw refusedChange('файл настроек изменился во время записи: повтори проверку');
   return saved;
-}
-
-// «нет»: remembered for this product and pack release; a later edit in the same release does not reopen the question.
-export function settingsRefuse({ repo, offers, packRoot = OWN_ROOT, env = process.env, at = new Date().toISOString() }) {
-  repo = path.resolve(repo);
-  if (!offers?.length || offers.some(offer => offer !== 'rewrite')) throw new Error('--offer rewrite required');
-  const config = readJson(configFile(repo)), product = productKey(config, repo), version = packVersion(packRoot);
-  const file = path.join(stateRoot(env), REFUSALS_FILE);
-  return withLockSync(`${file}.lock`, () => {
-    const all = readRefusals(env), entry = ((all[product] ??= {})[version] ??= {});
-    for (const offer of offers) entry[offer] = at;
-    atomicJson(file, all);
-    return { file, product, version, offers };
-  });
 }
 
 if (isMain(import.meta.url)) {
   const argv = process.argv.slice(2);
   const command = argv[0] && !argv[0].startsWith('--') ? argv.shift() : 'check';
-  const options = { offers: [], follow: [] };
+  const options = { follow: [] };
   try {
     while (argv.length) {
       const arg = argv.shift();
       if (arg === '--json') options.json = true;
       else if (arg === '--rewrite') options.rewrite = true;
-      else if (['--repo', '--consent', '--root', '--offer', '--follow', '--greptile', '--audience', '--security-review', '--branch-consent', '--host', '--roles'].includes(arg)) {
+      else if (['--repo', '--root', '--follow', '--greptile', '--audience', '--security-review', '--host', '--roles'].includes(arg)) {
         const value = argv.shift();
         if (!value || value.startsWith('--')) throw new Error(`${arg} needs a value`);
-        if (arg === '--offer') options.offers.push(value);
-        else if (arg === '--follow') options.follow.push(...value.split(',').filter(Boolean));
+        if (arg === '--follow') options.follow.push(...value.split(',').filter(Boolean));
         else options[arg.slice(2)] = value;
       } else throw new Error(`unknown argument ${arg}`);
     }
-    if (['greptile', 'audience', 'security-review', 'branch-consent'].some(key => options[key] !== undefined) &&
+    if (['greptile', 'audience', 'security-review'].some(key => options[key] !== undefined) &&
         (command !== 'apply' || options.greptile === undefined)) throw new Error('Greptile options require apply --greptile MODE');
     if ((options.host !== undefined || options.roles !== undefined) && command !== 'check') throw new Error('--host and --roles are check options');
     if (options.host !== undefined && !CHAT_HOSTS.includes(options.host)) throw new Error('--host must be claude-code, codex or antigravity');
-    if (!options.repo || !['check', 'apply', 'refuse'].includes(command)) {
-      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json] [--host claude-code|codex|antigravity] [--roles ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN --rewrite [--follow ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN --greptile MODE [--audience AUDIENCE --security-review ANSWER] [--branch-consent TOKEN]\n       settings-check.mjs refuse --repo DIR --offer rewrite');
+    if (!options.repo || !['check', 'apply'].includes(command)) {
+      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json] [--host claude-code|codex|antigravity] [--roles ROLE,...]\n       settings-check.mjs apply --repo DIR --rewrite [--follow ROLE,...]\n       settings-check.mjs apply --repo DIR --greptile MODE [--audience AUDIENCE --security-review ANSWER]');
       process.exitCode = 2;
     } else if (command === 'check') {
-      // The check never stops a stage entry: a failure is one line and exit 0.
+      // The check never stops a session: a failure is one line and exit 0.
       try {
         const result = await settingsCheck({ repo: options.repo, root: options.root ? path.resolve(options.root) : null,
           sessionHost: options.host, roles: options.roles?.split(',').filter(Boolean) });
@@ -882,14 +842,14 @@ if (isMain(import.meta.url)) {
           if (result.text) console.log(result.text);
         }
       } catch (error) { console.log(`Проверка настроек не удалась: ${error.message}`); }
-    } else if (command === 'apply') {
+    } else {
       const greptile = options.greptile === undefined ? undefined : { mode: options.greptile,
         ...(options.audience === undefined ? {} : { audience: options.audience }),
         ...(options['security-review'] === undefined ? {} : { securityReview: options['security-review'] }) };
-      const result = await settingsApply({ repo: options.repo, consent: options.consent, rewrite: options.rewrite, follow: options.follow,
-        greptile, branchConsent: options['branch-consent'], root: options.root ? path.resolve(options.root) : null });
+      const result = await settingsApply({ repo: options.repo, rewrite: options.rewrite, follow: options.follow,
+        greptile, root: options.root ? path.resolve(options.root) : null });
       console.log(JSON.stringify(result));
-    } else console.log(JSON.stringify(settingsRefuse({ repo: options.repo, offers: options.offers })));
+    }
   } catch (error) {
     console.error(error.message);
     process.exitCode = ['SHOW_AGAIN', 'CHOICE_REFUSED'].includes(error.code) ? 3 : error.code === 'WAIT' ? 4 : 1;
