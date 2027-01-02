@@ -93,5 +93,5 @@ test "text regex helpers handle PCRE iteration, Cyrillic UTF-8, and replacements
     assert re_replace_all(num_re, "a1b22c", "#") == "a#b#c"
 
     let g1_re = compile_re("(key=)[^\\s]+")?
-    assert re_replace_group1(g1_re, "key=secret ok", "[X]") == "key=[X] ok"
+    assert re_replace_with(g1_re, "key=secret ok", |caps, src| "${caps.text(src, 1u64) ?? ""}[X]") == "key=[X] ok"
 }
