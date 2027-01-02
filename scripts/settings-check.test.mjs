@@ -1101,3 +1101,38 @@ test('MONO-1266: settings-check warns once without failing when both config file
   const single = await settingsCheck({ repo: dir, env, host, roles: [] });
   assert.equal(single.warnings.some(line => /оба файла настроек/.test(line)), false);
 });
+
+test('MONO-1521: settings-check allows single-agent defaults, keeps manual same-family warnings with 2+ agents, and refuses explicit missing agents', async t => {
+  const minimal = (roles = {}) => ({
+    schemaVersion: 1, projectName: 'One Agent Fixture', linearTeam: 'OneAgent',
+    languages: { linear: 'Russian', repo: 'English' },
+    orchestration: { ship: { greptile: { mode: 'none' } } },
+    ...(Object.keys(roles).length ? { models: { roles } } : {}),
+  });
+
+  // 1. Single agent with default config: zero errors, zero false same-family warnings, returns oneAgentNotice.
+  for (const [available, sessionHost] of [['claude', 'claude-code'], ['codex', 'codex'], ['antigravity', 'antigravity']]) {
+    const f = fixture(t, minimal());
+    const checked = await settingsCheck({ ...f.options, sessionHost, available });
+    assert.deepEqual(checked.errors, [], `${available}: unexpected errors`);
+    assert.equal(checked.warnings.some(line => /одна семья|противовес той же семьи|сложная попытка пойдёт через Codex/.test(line)), false, `${available}: ${checked.warnings.join('\n')}`);
+    assert.match(checked.oneAgentNotice, /Работаем с одним агентом/);
+  }
+
+  // 2. Two agents with manual same-family choice: preserves the same-family warning and has no oneAgentNotice.
+  const sameFamily = fixture(t, minimal({
+    'code-review': { engine: 'codex', model: 'gpt-latest', effort: 'high' },
+    'code-review-checker': { engine: 'codex', model: 'gpt-latest', effort: 'high' },
+  }));
+  const twoAgents = await settingsCheck({ ...sameFamily.options, sessionHost: 'claude-code', available: 'claude,codex' });
+  assert.deepEqual(twoAgents.errors, []);
+  assert.equal(twoAgents.oneAgentNotice, undefined);
+  assert.ok(twoAgents.warnings.some(line => /code-review .* и code-review-checker .*: одна семья/.test(line)), twoAgents.warnings.join('\n'));
+
+  // 3. Explicit product choice for an unavailable agent: reported as an error with role, agent, and fix.
+  const explicitMissing = fixture(t, minimal({
+    'worker-default': { engine: 'codex', effort: 'high' },
+  }));
+  const failed = await settingsCheck({ ...explicitMissing.options, sessionHost: 'claude-code', available: 'claude' });
+  assert.ok(failed.errors.some(line => /worker-default: выбран Codex, но он не подключён.*models\.roles\.worker-default/.test(line)), failed.errors.join('\n'));
+});

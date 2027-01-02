@@ -607,7 +607,8 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'public fa
   assert.match(runCli('claude-code').stderr, /ответила другая модель: wrong-model/);
   const noClaude = runCli('codex', { ...baseEnv, PATH: path.dirname(process.execPath) });
   assert.equal(noClaude.status, 1);
-  assert.match(noClaude.stderr, /карантин web-scout недоступен: не найден Claude CLI \(ENOENT\); откат в обычную сессию запрещён/);
+  assert.match(noClaude.stderr, /карантин web-scout недоступен: для веб-разведки нужен Claude Code, но он не установлен на этом компьютере; откат в обычную сессию запрещён/);
+  assert.doesNotMatch(noClaude.stderr, /\(ENOENT\)/);
   f.write('mode', 'logout');
   const loggedOut = runCli('codex');
   assert.equal(loggedOut.status, 1);
