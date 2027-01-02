@@ -81,7 +81,7 @@ pub fn write_atomic_json(path: str, value: std.json.Value, durable: bool = true)
 }
 
 // Compares strings by UTF-16 code units to match JavaScript Array.prototype.sort() on object keys.
-priv fn cmp_utf16(a: str, b: str) -> std.Ordering {
+pub fn cmp_utf16(a: str, b: str) -> std.Ordering {
     let au = std.utf16.utf8_to_utf16(a)
     let bu = std.utf16.utf8_to_utf16(b)
     let n = std.num.min(au.len(), bu.len())
@@ -148,6 +148,13 @@ priv fn format_js_pos_f64(x: f64) -> str {
         if e >= 0i64 { out.push_str("e+$e") } else { out.push_str("e$e") }
     }
     out.finish()
+}
+
+pub fn format_js_number(val: std.json.Value) -> str fails { CmdError } {
+    match val {
+        std.json.Value.Number { value: n } => canonical_number(val, n.text)?,
+        _ => fail err("format_js_number: expected JSON number"),
+    }
 }
 
 priv fn canonical_number(val: std.json.Value, raw: str) -> str fails { CmdError } {

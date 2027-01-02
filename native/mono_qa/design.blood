@@ -1,0 +1,494 @@
+namespace mono_qa
+
+// Design artifact validation, fingerprinting, Linear design dump checking,
+// and direct design-snapshot creation (scripts/design-artifacts.mjs & design-snapshot.mjs).
+
+pub struct DesignApproval {
+    pub comment_id: Option<str>, pub project: str, pub prd: str, pub prd_updated_at: str,
+    pub images: str, pub next: str, pub by: str, pub canvas: str, pub tool: str,
+}
+
+pub struct DesignDumpCheck {
+    pub ok: bool, pub code: str, pub detail: Option<str> = .None,
+    pub project_id: Option<str> = .None, pub record_id: Option<str> = .None,
+    pub directory: Option<str> = .None, pub tool: Option<str> = .None,
+}
+
+pub struct DirectDesignSnapshotOptions {
+    pub root: str, pub issue: str, pub config: str, pub issue_file: str, pub dump: str,
+    pub project_id: Option<str> = .None, pub polish_of: Option<str> = .None,
+}
+
+priv fn is_sha64(value: str) -> bool {
+    let re = mono_kit.compile_re("^[a-f0-9]{64}$") catch { mono_kit.CmdError { .. } => return false }
+    regex.is_match(re, value)
+}
+
+pub fn iso_date_ms(value: str) -> Option<i64> {
+    let re = mono_kit.compile_re("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,3})?(?:Z|[+-][0-9]{2}:[0-9]{2})$") catch { mono_kit.CmdError { .. } => return .None }
+    if !regex.is_match(re, value) { return .None }
+    match (try std.time.parse_rfc3339(value)) { .Ok(ts) => .Some(ts.ns / 1_000_000i64), .Err(_) => .None }
+}
+
+priv fn design_home() -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    std.path.join_in(.Posix, mono_kit.mono_home(mono_kit.home_dir()?)?, "design")
+}
+
+priv fn parent_or_self(p: str) -> str { std.path.parent_in(.Posix, p) catch { NotFound {} => p.clone() } }
+priv fn normalize_newlines(raw: str) -> str { raw.replace("\r\n", "\n").replace("\r", "\n") }
+priv fn has_js_whitespace(s: str) -> bool { for ch in s.chars() { if mono_kit.is_js_whitespace(ch) { return true } }; false }
+
+pub fn design_artifact_names(directory: str) -> Vec<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let entries = std.sys.Fs.list(directory) catch { e => fail mono_kit.io_err(e) }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".png") || name.ends_with(".json") { names.push(name.clone()) }
+    }
+    names.sort_by(|a: str, b: str| mono_kit.cmp_utf16(a, b))
+    let pngs = names.filter(|n| n.ends_with(".png"))
+    let has_comp = names.len() > pngs.len()
+    let pat = mono_kit.compile_re(if has_comp { "^[0-9]{2}-(?:[A-Za-z0-9]+-)+[A-Za-z0-9]+\\.(?:png|json)$" } else { "^[0-9]{2}-[A-Za-z0-9-]+\\.png$" })?
+    if pngs.is_empty() { fail mono_kit.err("approved design files are missing or named incorrectly") }
+    for name in names {
+        let is_reg = match mono_kit.lstat_opt(std.path.join_in(.Posix, directory, name)) { .Some(st) => st.kind == std.sys.FileKind.File, .None => false }
+        if !regex.is_match(pat, name) || !is_reg { fail mono_kit.err("approved design files are missing or named incorrectly") }
+    }
+    if has_comp {
+        let file_set = Set.new<str>()
+        for name in names { let _ = file_set.insert(name.clone()) }
+        for png in pngs { if !file_set.contains("${png[0u64..(png.len() - 4u64)]}.json") { fail mono_kit.err("an approved PNG is missing its composition") } }
+    }
+    names
+}
+
+pub fn design_artifact_fingerprint(directory: str, names: Vec<str>) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let buf = std.text.Builder.new()
+    for name in names { buf.push_str("${mono_kit.sha256_file(std.path.join_in(.Posix, directory, name))?}  $name\n") }
+    mono_kit.sha256_str(buf.finish())
+}
+
+// Shared snapshot digest used by simulator seat freshness checks (scripts/sim-seats.mjs).
+pub fn screen_design_digest(root: str, issue: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let snap = path_of(root, ["qa", issue.clone(), "design-snapshot"])
+    let (manifest, images) = (std.path.join_in(.Posix, snap, "design.json"), std.path.join_in(.Posix, snap, "design"))
+    let (hm, hi) = (mono_kit.exists_follow(manifest), mono_kit.exists_follow(images))
+    if !hm && !hi { return .None }
+    let buf = std.bytes.Bytes.new()
+    if hm { buf.push_bytes(mono_kit.read_bytes(manifest)?.view_of()) } else { buf.push_str("no design.json") }
+    buf.push_byte(0u8)
+    if hi {
+        let entries = std.sys.Fs.list(images) catch { e => fail mono_kit.io_err(e) }
+        let names: Vec<str> = []
+        for i in 0u64..entries.len() { names.push(entries[i].name.clone()) }
+        names.sort_by(|a: str, b: str| mono_kit.cmp_utf16(a, b))
+        for name in names {
+            buf.push_str(name); buf.push_byte(0u8)
+            buf.push_bytes(mono_kit.read_bytes(std.path.join_in(.Posix, images, name))?.view_of()); buf.push_byte(0u8)
+        }
+    }
+    .Some(mono_kit.sha256_bytes(buf.view_of()))
+}
+
+pub fn design_product_directory(config: std.json.Value, repository: str, design_root: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let pname = mono_kit.json_str(config, "projectName") ?? ""
+    if mono_kit.is_js_blank(pname) || repository.is_empty() { fail mono_kit.err("bad-record: projectName and repository required") }
+    let dashed = mono_kit.re_replace_all(mono_kit.compile_re("[^a-z0-9]+")?, std.text.lower(pname), "-")
+    let (lo, hi): (u64, u64) = (0u64, dashed.len())
+    while lo < hi && dashed.byte(lo) == 45u8 { lo = lo + 1u64 }
+    while hi > lo && dashed.byte(hi - 1u64) == 45u8 { hi = hi - 1u64 }
+    let slug = dashed[lo..hi].clone()
+    if slug.is_empty() { fail mono_kit.err("bad-record: projectName slug is empty") }
+    let root = match design_root { .Some(d) => d.clone(), .None => design_home()? }
+    let first = mono_kit.product_folder(root, mono_kit.current_product(slug))
+    let expected = "Репозиторий: $repository"
+    let n: u64 = 1u64
+    loop {
+        let dir = if n == 1u64 { first.clone() } else { "$first-$n" }
+        let mem = std.path.join_in(.Posix, dir, "memory.md")
+        if !mono_kit.exists_follow(mem) { return dir }
+        let line0 = mono_kit.read_text_lossy(mem)?.split("\n")[0u64]
+        if (if line0.ends_with("\r") { line0[0u64..(line0.len() - 1u64)].clone() } else { line0.clone() }) == expected { return dir }
+        n = n + 1u64
+    }
+}
+
+priv fn parse_fence(line: str) -> Option<(u8, u64, str)> {
+    let b: [u8] = line
+    let i: u64 = 0u64
+    while i < b.len() && i < 3u64 && b[i] == 32u8 { i = i + 1u64 }
+    if i >= b.len() || (b[i] != 96u8 && b[i] != 126u8) { return .None }
+    let (ch, start) = (b[i], i)
+    while i < b.len() && b[i] == ch { i = i + 1u64 }
+    if i - start < 3u64 { .None } else { .Some((ch, i - start, line[i..line.len()].clone())) }
+}
+
+priv fn is_ws_tabs(s: str) -> bool { let b: [u8] = s; for i in 0u64..b.len() { if b[i] != 32u8 && b[i] != 9u8 { return false } }; true }
+
+// Advances a markdown fenced-code-block state machine; returns true if `raw` was inside or delimited a fence.
+priv fn step_fence_skip(raw: str, mut fence: Option<(u8, u64)>) -> bool {
+    let delim = parse_fence(raw)
+    if fence is .Some(f) {
+        if delim is .Some(d) { if d.0 == f.0 && d.1 >= f.1 && is_ws_tabs(d.2) { fence = .None } }
+        return true
+    }
+    if delim is .Some(d) { if d.0 == 126u8 || !d.2.contains("`") { fence = .Some((d.0, d.1)); return true } }
+    false
+}
+
+priv struct CommentBlock { fenced: bool, closed: bool, info: str, content: str }
+
+priv fn comment_blocks(markdown: str) -> Vec<CommentBlock> {
+    let out: Vec<CommentBlock> = []
+    let fence: Option<(u8, u64, str)> = .None
+    let (flines, prose): (Vec<str>, Vec<str>) = ([], [])
+    for raw in normalize_newlines(markdown).split("\n") {
+        let delim = parse_fence(raw)
+        if fence is .Some(f) {
+            if delim is .Some(d) {
+                if d.0 == f.0 && d.1 >= f.1 && is_ws_tabs(d.2) {
+                    out.push(CommentBlock { fenced: true, closed: true, info: f.2.clone(), content: std.text.join(flines, "\n") })
+                    fence = .None; flines = []; continue
+                }
+            }
+            flines.push(raw.clone()); continue
+        }
+        if delim is .Some(d) {
+            if d.0 == 126u8 || !d.2.contains("`") {
+                if !prose.is_empty() { out.push(CommentBlock { fenced: false, closed: true, info: "", content: std.text.join(prose, "\n") }); prose = [] }
+                fence = .Some((d.0, d.1, mono_kit.trim_js(d.2))); flines = []; continue
+            }
+        }
+        prose.push(raw.clone())
+    }
+    if fence is .Some(f) { out.push(CommentBlock { fenced: true, closed: false, info: f.2.clone(), content: std.text.join(flines, "\n") }) }
+    if !prose.is_empty() { out.push(CommentBlock { fenced: false, closed: true, info: "", content: std.text.join(prose, "\n") }) }
+    out
+}
+
+priv fn figma_page(text: str) -> bool fails { mono_kit.CmdError } {
+    let url = std.url.parse(text) catch { std.Malformed { .. } => return false }
+    let origin = url.origin()
+    if (origin != "https://www.figma.com" && origin != "https://figma.com")
+        || !url.href().starts_with("$origin/design/") || !text.starts_with("$origin${url.path}")
+        || !regex.is_match(mono_kit.compile_re("^/design/[A-Za-z0-9]+(?:/[^/]+)?$")?, url.path) { return false }
+    let .Some(q) = url.query else { return false }
+    let params = std.url.QueryParams.parse(q) catch { std.Malformed { .. } => return false }
+    let ids = params.get_all("node-id")
+    ids.len() == 1u64 && regex.is_match(mono_kit.compile_re("^[0-9]+-[0-9]+$")?, ids[0u64])
+}
+
+priv struct ApprovalRec { line: str, fenced: bool, closed: bool, info: str }
+priv struct ApprovalCand { comment_id: Option<str>, records: Vec<ApprovalRec>, ts: Option<i64> }
+
+pub fn latest_design_approval(comments: Vec<std.json.Value>) -> Option<DesignApproval> fails { mono_kit.CmdError } {
+    let (marker, prefix) = ("mono-design: approved", "mono-design:")
+    let required: [str; 6] = ["project", "prd", "prd-updatedAt", "images", "next", "by"]
+    let optional: [str; 4] = ["paper", "canvas", "tool", "idea"]
+    let cands: Vec<ApprovalCand> = []
+    for comment in comments {
+        let body = match mono_settings.obj_get(comment, "body") { .None => "", .Some(v) => if v.is_null() { "" } else { v.as_str() ?? v.encode() } }
+        let recs: Vec<ApprovalRec> = []
+        for blk in comment_blocks(body) {
+            if blk.fenced && blk.closed && blk.info == "mono-tech-page" { continue }
+            for raw_line in normalize_newlines(blk.content).split("\n") {
+                let line = mono_kit.trim_js(raw_line)
+                if line.starts_with(prefix) { recs.push(ApprovalRec { line, fenced: blk.fenced, closed: blk.closed, info: blk.info.clone() }) }
+            }
+        }
+        if !recs.is_empty() {
+            let ts: Option<i64> = match mono_kit.json_str(comment, "createdAt") { .Some(s) => iso_date_ms(s), .None => .None }
+            cands.push(ApprovalCand { comment_id: mono_kit.json_str(comment, "id"), records: recs, ts })
+        }
+    }
+    if cands.is_empty() { return .None }
+    if cands.any(|c| c.ts.is_none()) { fail mono_kit.err("bad-record: invalid approval comment timestamp") }
+    cands.sort_by(|a: ApprovalCand, b: ApprovalCand| { let (ta, tb) = (a.ts ?? 0i64, b.ts ?? 0i64); if tb < ta { std.Ordering.Less } else if tb > ta { std.Ordering.Greater } else { std.Ordering.Equal } })
+    if cands.len() > 1u64 && cands[0u64].ts == cands[1u64].ts { fail mono_kit.err("bad-record: duplicate approval timestamp") }
+    let top = cands[0u64]
+    if top.records.len() != 1u64 { fail mono_kit.err("bad-record: malformed approval block") }
+    let rec = top.records[0u64]
+    if !rec.fenced || !rec.closed || rec.info != "text" || !rec.line.starts_with("$marker ") { fail mono_kit.err("bad-record: malformed approval block") }
+    let fields = Map.new<str, str>()
+    let rest = rec.line[(marker.len() + 1u64)..rec.line.len()].clone()
+    for tok in rest.split(" ") {
+        let eq = tok.find("=") catch { NotFound {} => fail mono_kit.err("bad-record: unexpected approval field") }
+        let (k, v) = (tok[0u64..eq].clone(), tok[(eq + 1u64)..tok.len()].clone())
+        if k.is_empty() || v.is_empty() || fields.contains(k) || (!mono_settings.str_in(k, required) && !mono_settings.str_in(k, optional)) {
+            fail mono_kit.err("bad-record: unexpected approval field")
+        }
+        fields.insert(move k, move v)
+    }
+    for i in 0u64..required.len() { if !fields.contains(required[i]) { fail mono_kit.err("bad-record: missing required approval field") } }
+    let by = fields.lookup("by") ?? ""
+    if !mono_settings.str_in(by, ["owner", "orchestrator", "idea"]) { fail mono_kit.err("bad-record: missing required approval field") }
+    let (canvas, tool): (str, str) = if fields.lookup("paper") is .Some(pu) {
+        if fields.contains("canvas") || fields.contains("tool") { fail mono_kit.err("bad-record: mixed paper and canvas") }
+        (pu, "paper")
+    } else {
+        match (fields.lookup("canvas"), fields.lookup("tool")) { (.Some(c), .Some(t)) => (c, t), _ => fail mono_kit.err("bad-record: canvas and tool required") }
+    }
+    let (project, prd, prd_u, images, next) = (fields.lookup("project") ?? "", fields.lookup("prd") ?? "", fields.lookup("prd-updatedAt") ?? "", fields.lookup("images") ?? "", fields.lookup("next") ?? "")
+    if !is_any_uuid(project) || !is_any_uuid(prd) || iso_date_ms(prd_u).is_none() || !is_sha64(images)
+        || !mono_settings.str_in(next, ["tech-evaluation", "handoff"])
+        || !canvas.starts_with("https://") || canvas.len() <= 8u64 || has_js_whitespace(canvas)
+        || !mono_settings.str_in(tool, ["paper", "wonder", "figma", "page"]) {
+        fail mono_kit.err("bad-record: invalid design approval fields")
+    }
+    if tool == "figma" && !figma_page(canvas)? { fail mono_kit.err("bad-record: invalid figma canvas URL") }
+    .Some(DesignApproval { comment_id: top.comment_id.clone(), project, prd, prd_updated_at: prd_u, images, next, by, canvas, tool })
+}
+
+pub fn read_dump_comments(dump_dir: str, project_id: Option<str> = .None) -> Vec<std.json.Value> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let entries = std.sys.Fs.list(dump_dir) catch { e => fail mono_kit.io_err(e) }
+    let page_re = mono_kit.compile_re("^comments-([1-9][0-9]*)\\.json$")?
+    let pages: Vec<(u64, str)> = []
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        if page_re.captures(name) is .Some(c) {
+            let num: Option<u64> = try std.num.parse_u64(c.text(name, 1u64) ?? "")
+            if num is .Some(n) { pages.push((n, name.clone())) }
+        }
+    }
+    pages.sort_by(|a: (u64, str), b: (u64, str)| if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal })
+    if pages.is_empty() { fail mono_kit.err("bad-record: missing comments dump") }
+    let (seen, comments, expected_offset) = (Set.new<str>(), Vec.new<std.json.Value>(), 0i64)
+    for i in 0u64..pages.len() {
+        let (page_num, name) = pages[i]
+        if page_num != i + 1u64 { fail mono_kit.err("bad-record: missing comments page") }
+        let is_last = i + 1u64 == pages.len()
+        let .Some(ext) = extract_comments_payload(mono_kit.read_json(std.path.join_in(.Posix, dump_dir, name))?, true) else {
+            fail mono_kit.err("bad-record: unreadable or incomplete comments page")
+        }
+        if ext.incomplete_replies { fail mono_kit.err("bad-record: unreadable or incomplete comments page") }
+        if project_id is .Some(pid) { if ext.entity_id is .Some(eid) { if !eid.is_empty() && eid != pid { fail mono_kit.err("bad-record: comments belong to another project") } } }
+        if ext.mode == "window" {
+            if !ext.valid_window || (ext.page_offset ?? 0i64) != expected_offset { fail mono_kit.err("bad-record: invalid comments pagination window") }
+            expected_offset = expected_offset + ext.raw_count.to_i64()
+            if !is_last && (ext.page_has_more != .Some(true) || ext.raw_count == 0u64) { fail mono_kit.err("bad-record: inconsistent comments window") }
+            if is_last && (ext.page_has_more != .Some(false) || (ext.page_total_count is .Some(t) && expected_offset != t)) { fail mono_kit.err("bad-record: incomplete comments pages") }
+        } else if ext.mode == "cursor" {
+            if !is_last && (ext.has_next_page != .Some(true) || ext.raw_count == 0u64) { fail mono_kit.err("bad-record: inconsistent cursor pagination") }
+            if is_last && ext.has_next_page != .Some(false) { fail mono_kit.err("bad-record: incomplete comments pages") }
+        } else if pages.len() > 1u64 { fail mono_kit.err("bad-record: unpaginated comments dump has multiple pages") }
+        for item in ext.comments {
+            if !item.is_object() || is_trashed(item) { continue }
+            if mono_settings.obj_get(item, "id") is .Some(id_v) { if is_js_truthy(id_v) && !seen.insert(id_v.encode()) { continue } }
+            comments.push(item.clone())
+        }
+    }
+    comments
+}
+
+priv fn check_design_dump_inner(dump_dir: str, config: std.json.Value, repository: str, design_dir: Option<str>, mut pid_out: Option<str>) -> DesignDumpCheck needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let raw_proj = mono_kit.read_json(std.path.join_in(.Posix, dump_dir, "project.json"))?
+    let proj_opt = normalize_project_entity(unwrap_single_entity(raw_proj, .Some("Project")) ?? raw_proj)
+    pid_out = match proj_opt { .Some(p) => p.uuid.clone(), .None => .None }
+    let .Some(proj) = proj_opt else { return DesignDumpCheck { ok: false, code: "bad-record", project_id: pid_out.clone() } }
+    let .Some(pid) = pid_out.clone() else { return DesignDumpCheck { ok: false, code: "bad-record" } }
+    if proj.trashed || !is_any_uuid(pid) { return DesignDumpCheck { ok: false, code: "bad-record", project_id: .Some(pid) } }
+    let .Some(design) = latest_design_approval(read_dump_comments(dump_dir, .Some(pid.clone()))?)? else {
+        return DesignDumpCheck { ok: false, code: "no-record", project_id: .Some(pid) }
+    }
+    if design.project != pid { return DesignDumpCheck { ok: false, code: "bad-record", project_id: .Some(pid), record_id: design.comment_id } }
+    let raw_prd = mono_kit.read_json(std.path.join_in(.Posix, dump_dir, "prd.json"))?
+    let .Some(prd) = normalize_document_entity(unwrap_single_entity(raw_prd, .Some("Document")) ?? raw_prd) else {
+        return DesignDumpCheck { ok: false, code: "bad-record", project_id: .Some(pid), record_id: design.comment_id }
+    }
+    let prd_ok = !prd.trashed && (match prd.id { .Some(s) => is_any_uuid(s), .None => false })
+        && !(match prd.project_id { .Some(pp) => !pp.is_empty() && pp != pid, .None => false })
+        && is_js_truthy_opt(prd.updated_at)
+    if !prd_ok { return DesignDumpCheck { ok: false, code: "bad-record", project_id: .Some(pid), record_id: design.comment_id } }
+    if prd.id != .Some(design.prd.clone()) || prd.updated_at != .Some(mono_settings.jstr(design.prd_updated_at)) {
+        return DesignDumpCheck { ok: false, code: "stale-prd", project_id: .Some(pid), record_id: design.comment_id }
+    }
+    let (design_root, stop_at): (str, str) = match design_dir {
+        .Some(dd) => {
+            if !dd.starts_with("/") { return DesignDumpCheck { ok: false, code: "bad-record", project_id: .Some(pid), record_id: design.comment_id } }
+            let r = std.path.normalize_in(.Posix, dd); (r.clone(), parent_or_self(r))
+        },
+        .None => { let r = design_home()?; (r.clone(), parent_or_self(parent_or_self(r))) },
+    }
+    let directory = path_of(design_product_directory(config, repository, .Some(design_root))?, ["approved", pid.clone(), design.images[0u64..12u64].clone()])
+    let images_res: Result<str, mono_kit.CmdError> = try {
+        let entry = directory.clone()
+        while entry != stop_at {
+            let st = std.sys.Fs.lstat(entry) catch { e => fail mono_kit.io_err(e) }
+            if st.kind == std.sys.FileKind.Symlink { fail mono_kit.err("symlink") }
+            let par = parent_or_self(entry)
+            if par == entry { break }
+            entry = move par
+        }
+        design_artifact_fingerprint(directory, design_artifact_names(directory)?)?
+    }
+    let .Ok(images) = images_res else {
+        return DesignDumpCheck { ok: false, code: "stale-images", detail: .Some(if mono_kit.exists_follow(directory) { "архив изменился" } else { "архива нет" }), project_id: .Some(pid), record_id: design.comment_id }
+    }
+    let ok = images == design.images
+    DesignDumpCheck { ok, code: if ok { "pass" } else { "stale-images" }, detail: if ok { .None } else { .Some("архив изменился") }, project_id: .Some(pid), record_id: design.comment_id, directory: .Some(directory), tool: .Some(design.tool) }
+}
+
+pub fn check_design_dump(dump_dir: str, config: std.json.Value, repository: str, design_dir: Option<str> = .None) -> DesignDumpCheck needs { std.sys.Fs, std.sys.Env } {
+    let pid: Option<str> = .None
+    check_design_dump_inner(dump_dir, config, repository, design_dir, mut pid) catch { e => DesignDumpCheck { ok: false, code: "bad-record", detail: .Some(e.message), project_id: pid } }
+}
+
+priv struct HeadingNode { start: u64, end: u64, level: u64, title: str, parent: Option<u64> }
+
+pub fn markdown_section(text: str, title: str, required: bool = false) -> str fails { mono_kit.CmdError } {
+    let (lines, nodes, stack) = (text.split("\n"), Vec.new<HeadingNode>(), Vec.new<u64>())
+    let fence: Option<(u8, u64)> = .None
+    let h_re = mono_kit.compile_re("^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")?
+    let tail_re = mono_kit.compile_re("(?:^|[ \t]+)#+[ \t]*$")?
+    for start in 0u64..lines.len() {
+        let raw = lines[start]
+        let line = if raw.ends_with("\r") { raw[0u64..(raw.len() - 1u64)].clone() } else { raw.clone() }
+        if step_fence_skip(line, mut fence) { continue }
+        if h_re.captures(line) is .Some(c) {
+            let level = (c.text(line, 1u64) ?? "").len()
+            while !stack.is_empty() && nodes[stack[stack.len() - 1u64]].level >= level {
+                let p = stack.pop() catch { NotFound {} => break }
+                nodes[p].end = start
+            }
+            let parent: Option<u64> = if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1u64]) }
+            let htitle = mono_kit.trim_js(mono_kit.re_replace_all(tail_re, c.text(line, 2u64) ?? "", ""))
+            stack.push(nodes.len())
+            nodes.push(HeadingNode { start, end: lines.len(), level, title: htitle, parent })
+        }
+    }
+    let (sections, h1s): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0u64..nodes.len() {
+        if nodes[i].parent.is_none() { sections.push(i); if nodes[i].level == 1u64 { h1s.push(i) } }
+    }
+    if h1s.len() == 1u64 { for i in 0u64..nodes.len() { if nodes[i].parent == .Some(h1s[0u64]) { sections.push(i) } } }
+    let matches = sections.filter(|idx| nodes[idx].title == title)
+    if matches.len() != 1u64 {
+        if required || matches.len() > 1u64 { fail mono_kit.err("missing or duplicate section: $title") }
+        return ""
+    }
+    let m = nodes[matches[0u64]]
+    let slice: Vec<str> = []
+    for i in (m.start + 1u64)..m.end { slice.push(lines[i].clone()) }
+    mono_kit.trim_js(std.text.join(slice, "\n"))
+}
+
+priv fn design_surface(body: str) -> str fails { mono_kit.CmdError } {
+    let start_re = mono_kit.compile_re("^>>>\\s*\\*\\*(?:Для агента|For the agent)\\*\\*")?
+    let (out, fence, inside): (Vec<str>, Option<(u8, u64)>, bool) = ([], .None, false)
+    for raw in normalize_newlines(body).split("\n") {
+        if step_fence_skip(raw, mut fence) { continue }
+        let t = mono_kit.trim_js(raw)
+        if !inside { if regex.is_match(start_re, t) { inside = true }; continue }
+        if t == ">>>" { inside = false; continue }
+        out.push(raw.clone())
+    }
+    let parts: Vec<str> = []
+    let sec = markdown_section(body, "Прочитать сначала", false)?
+    if !sec.is_empty() { parts.push(move sec) }
+    let fold = mono_kit.trim_js(std.text.join(out, "\n"))
+    if !fold.is_empty() { parts.push(move fold) }
+    std.text.join(parts, "\n")
+}
+
+priv fn create_unique_dir(parent: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { mono_kit.CmdError } {
+    let (pid, ns) = (std.sys.Process.pid(), std.sys.Clock.now())
+    for n in 0u64..1000u64 {
+        let dir = std.path.join_in(.Posix, parent, "$prefix$pid-$ns-$n")
+        match (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), mono_kit.MODE_DIR_PRIVATE)) {
+            .Ok(_) => return dir,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => continue,
+            .Err(e) => fail mono_kit.io_err(e),
+        }
+    }
+    fail mono_kit.err("design-snapshot: could not create staging directory under $parent")
+}
+
+priv fn copy_file_bytes(from: str, to: str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let bytes = mono_kit.read_bytes(from)?
+    std.sys.Fs.write(to, bytes) catch { e => fail mono_kit.io_err(e) }
+}
+
+priv fn copy_design_snapshot_input(
+    input_issue: str, input_record_id: str, input_images: str, dump: str, input_polish_of: Option<str>,
+    target: str, issue: str, read_first: str, config: str, project_id: Option<str>,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { mono_kit.CmdError } {
+    if input_issue != issue || input_record_id.is_empty() || !is_sha64(input_images) || dump.is_empty()
+        || !read_first.contains("Дизайн: запись mono-design $input_record_id,") || !read_first.contains(input_images) {
+        fail mono_kit.err("UI task does not bind the supplied design snapshot")
+    }
+    let resolved_config = mono_kit.resolve_abs(config)?
+    let raw_cfg = mono_settings.read_config_file(resolved_config)?
+    let loaded_config = match mono_settings.choices_beside(resolved_config)? { .Some(ch) => mono_settings.overlay_choices(raw_cfg, ch)?, .None => raw_cfg }
+    let checked = check_design_dump(dump, loaded_config, parent_or_self(parent_or_self(resolved_config)), .None)
+    if !checked.ok || checked.code != "pass" || checked.record_id != .Some(input_record_id.clone()) {
+        fail mono_kit.err("UI task design record is not the current approved record")
+    }
+    let polish_str = input_polish_of ?? ""
+    let has_polish = is_issue_key(polish_str) && polish_str != issue
+    if (match project_id { .None => !has_polish, .Some(pid) => checked.project_id != .Some(pid.clone()) }) {
+        fail mono_kit.err("UI task and design record belong to different Projects")
+    }
+    let .Some(approved_dir) = checked.directory else { fail mono_kit.err("UI task design record is not the current approved record") }
+    let names = design_artifact_names(approved_dir)?
+    let prepared = create_unique_dir(target, "design-")?
+    let moved_prepared = false
+    defer { if !moved_prepared { let _ = try mono_kit.remove_tree(prepared) } }
+    for name in names { copy_file_bytes(std.path.join_in(.Posix, approved_dir, name), std.path.join_in(.Posix, prepared, name))? }
+    let images = design_artifact_fingerprint(prepared, names)?
+    if images != input_images { fail mono_kit.err("UI task approved design files changed or do not match its version") }
+    let b = std.json.object()
+    b.push("issue", mono_settings.jstr(issue)); b.push("recordId", mono_settings.jstr(checked.record_id ?? ""))
+    b.push("projectId", mono_settings.jstr(checked.project_id ?? "")); b.push("images", mono_settings.jstr(images))
+    b.push("tool", mono_settings.jstr(checked.tool ?? ""))
+    if has_polish { b.push("polishOf", mono_settings.jstr(polish_str)) }
+    b.push("dump", mono_settings.jstr("design-input")); b.push("directory", mono_settings.jstr("design"))
+    b.push("files", str_vec_to_json(names))
+    let result = b.finish()
+    let saved_dump = std.path.join_in(.Posix, target, "design-input")
+    std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(saved_dump), mono_kit.MODE_DIR_PRIVATE) catch { e => fail mono_kit.io_err(e) }
+    for req in ["project.json", "prd.json"] { copy_file_bytes(std.path.join_in(.Posix, dump, req), std.path.join_in(.Posix, saved_dump, req))? }
+    let c_re = mono_kit.compile_re("^comments-[1-9][0-9]*(?:\\.request)?\\.json$")?
+    let dump_entries = std.sys.Fs.list(dump) catch { e => fail mono_kit.io_err(e) }
+    for i in 0u64..dump_entries.len() {
+        let name = dump_entries[i].name
+        if regex.is_match(c_re, name) { copy_file_bytes(std.path.join_in(.Posix, dump, name), std.path.join_in(.Posix, saved_dump, name))? }
+    }
+    mono_kit.rename_path(prepared, std.path.join_in(.Posix, target, "design"))?
+    moved_prepared = true
+    mono_kit.write_atomic_json(std.path.join_in(.Posix, target, "design.json"), result)?
+    result
+}
+
+pub fn prepare_direct_design_snapshot(opts: DirectDesignSnapshotOptions) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, HeldMutexes } fails { mono_kit.CmdError } {
+    if !opts.root.starts_with("/") { fail mono_kit.err("design-snapshot: absolute --root required") }
+    if !is_issue_key(opts.issue) { fail mono_kit.err("design-snapshot: valid --issue KEY required") }
+    if opts.config.is_empty() || opts.issue_file.is_empty() || opts.dump.is_empty() { fail mono_kit.err("design-snapshot: --config, --issue-file and --dump required") }
+    if opts.project_id.is_none() && (opts.polish_of ?? "").is_empty() { fail mono_kit.err("design-snapshot: --project-id or --polish-of required") }
+    let resolved_root = std.path.normalize_in(.Posix, opts.root)
+    let read_first = design_surface(mono_kit.read_text_lossy(mono_kit.resolve_abs(opts.issue_file)?)?)?
+    let design_line = ""
+    for row in read_first.split("\n") { if row.contains("Дизайн: запись mono-design ") { design_line = row.clone(); break } }
+    let record_id = match mono_kit.compile_re("Дизайн: запись mono-design ([^,\\s]+),")?.captures(design_line) { .Some(c) => c.text(design_line, 1u64) ?? "", .None => "" }
+    let images = match mono_kit.compile_re("\\b([a-f0-9]{64})\\b")?.captures(design_line) { .Some(c) => c.text(design_line, 1u64) ?? "", .None => "" }
+    if record_id.is_empty() || images.is_empty() { fail mono_kit.err("UI task does not bind an approved design record") }
+    let (resolved_dump, resolved_config) = (mono_kit.resolve_abs(opts.dump)?, mono_kit.resolve_abs(opts.config)?)
+    with_task_mutex(resolved_root, opts.issue, || {
+        let cur = resolved_root.clone()
+        for seg in ["qa", opts.issue.clone(), "design-snapshot"] {
+            cur = std.path.join_in(.Posix, cur, seg)
+            if mono_kit.lstat_opt(cur) is .Some(st) { if st.kind == std.sys.FileKind.Symlink { fail mono_kit.err("design-snapshot: symlink in path: $cur") } }
+        }
+        let task_qa_dir = path_of(resolved_root, ["qa", opts.issue.clone()])
+        mono_kit.durable_dir(task_qa_dir)?
+        let staged = create_unique_dir(task_qa_dir, ".design-snapshot-")?
+        let moved = false
+        defer { if !moved { let _ = try mono_kit.remove_tree(staged) } }
+        let target = std.path.join_in(.Posix, task_qa_dir, "design-snapshot")
+        let result = copy_design_snapshot_input(opts.issue, record_id, images, resolved_dump, opts.polish_of, staged, opts.issue, read_first, resolved_config, opts.project_id)?
+        mono_kit.remove_tree(target)?
+        mono_kit.rename_path(staged, target)?
+        moved = true
+        let m = mono_kit.json_set_field(move result, "manifest", mono_settings.jstr(std.path.join_in(.Posix, target, "design.json")))?
+        mono_kit.json_set_field(move m, "directory", mono_settings.jstr(std.path.join_in(.Posix, target, "design")))?
+    })?
+}

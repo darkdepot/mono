@@ -7,7 +7,12 @@ pub fn cmd_qa(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     provide { mono_qa.HeldMutexes.Live } {
         let d = mono_kit.Dispatcher.new(args)
         d.cmd("close-polish", "Close a polish task on main without code changes", cmd_qa_close_polish)?
+        d.cmd("design-snapshot", "Prepare approved design snapshot for a task", cmd_qa_design_snapshot)?
         d.cmd("polish-remarks", "Collect open QA remarks for a polish pass", cmd_qa_polish_remarks)?
+        d.cmd("screen-accept", "Record an accepted screen difference (--point <state>/<point>)", cmd_qa_screen_accept)?
+        d.cmd("screen-check", "Record screen check results against saved items or outcome", cmd_qa_screen_check)?
+        d.cmd("screen-compare", "Compare approved and build screen compositions", cmd_qa_screen_compare)?
+        d.cmd("screen-items", "Save the screen check items list for a commit", cmd_qa_screen_items)?
         d.finish_sub("qa")?
     }
 }

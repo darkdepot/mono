@@ -8,7 +8,13 @@ import { test } from './test-fixtures/shard.mjs';
 import './workbench-linear.fixtures.mjs';
 import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
-import { section } from './orchestrator/design-snapshot.mjs';
+const section = (text, title) => {
+  const lines = text.split('\n');
+  const start = lines.findIndex(line => new RegExp(`^#{1,6}\\s+${title}\\s*$`).test(line.trim()));
+  if (start === -1) throw new Error(`missing section: ${title}`);
+  const end = lines.findIndex((line, idx) => idx > start && /^#{1,6}\s+/.test(line.trim()));
+  return lines.slice(start + 1, end === -1 ? lines.length : end).join('\n').trim();
+};
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, PLUGIN_ROLES, PLUGIN_SCOUTS, selectWorkbenchRole } from './workbench-roles.mjs';
 import { agentFilesLedgerPath, archiveLegacyAgentFiles } from './workbench-install.mjs';

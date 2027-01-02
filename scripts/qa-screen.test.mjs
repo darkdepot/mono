@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { designArtifactFingerprint } from './design-artifacts.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { acceptedScreenRemarks, remarksFile } from './qa-remarks.mjs';
 import { compareScreenComposition, compareScreens, readScreenDesign } from './qa-screen.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
@@ -341,14 +342,18 @@ test('MONO-1309 QA CLI help shows <state>/<point>, screen-accept warns without r
   const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1309-cli-')), issue = 'MONO-999';
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const cli = (...args) => spawnSync(process.execPath, [path.join(checkout, 'scripts/orchestrator/qa.mjs'), ...args], {
+  const cli = (...args) => spawnSync(MONO_LAUNCHER, ['qa', ...args], {
     encoding: 'utf8',
-    env: { ...process.env, MONO_HOST: 'cli' },
+    env: monoLauncherEnv({ ...process.env, MONO_HOST: 'cli' }),
   });
 
   // Usage/help names <state>/<point> for screen-accept.
-  const help = cli('unknown-command');
-  assert.match(help.stderr, /screen-accept[^\n]*--point <state>\/<point>/);
+  const help = cli('--help');
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /screen-accept[^\n]*--point <state>\/<point>/);
+  const acceptHelp = cli('screen-accept', '--help');
+  assert.equal(acceptHelp.status, 0, acceptHelp.stderr);
+  assert.match(acceptHelp.stdout, /screen-accept[^\n]*--point <state>\/<point>/);
 
   // Without any snapshot under root, screen-accept succeeds with a warning on stderr and in JSON.
   const noSnap = cli('screen-accept', '--root', root, '--issue', 'MONO-998', '--screen', 'Settings', '--point', 'card/padding',

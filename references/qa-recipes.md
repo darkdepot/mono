@@ -52,10 +52,10 @@ ffmpeg -ss <секунда> -i <файл.mp4> -frames:v 1 <evidence>/frame.png
 
 ## Сверка состава и вида экрана
 
-При утверждённом макете оркестратор собирает снимок `qa/<KEY>/design-snapshot/design.json` + `design/` командой `qa.mjs design-snapshot` ([состав дампа](../skills/orchestrator/references/dispatch.md#дамп-для-design-snapshot)).
-- Состав сверяй командой `node <корень>/scripts/orchestrator/qa.mjs screen-compare --approved <paired.json> --build <build.json> [--tool paper|wonder|figma|page]`.
+При утверждённом макете оркестратор собирает снимок `qa/<KEY>/design-snapshot/design.json` + `design/` командой `bin/mono qa design-snapshot` ([состав дампа](../skills/orchestrator/references/dispatch.md#дамп-для-design-snapshot)).
+- Состав сверяй командой `<корень>/bin/mono qa screen-compare --approved <paired.json> --build <build.json> [--tool paper|wonder|figma|page]`.
 - Вид сверяй глазами (или попиксельно на одном движке и шрифтах), фиксируя среду (браузер/симулятор, размер, тема, шрифты). Видимое расхождение (`visible`) держит слияние; шум (`antialiasing`, `font-1px`) идёт заметкой в доводку.
-- Раннюю сверку и принятые отличия ведут `qa.mjs screen-items`, `screen-check`, `screen-accept`; открытые замечания для доводки собирает `bin/mono qa polish-remarks`. При перепроверке проверяющий перечисляет в отчёте закрытые замечания с файлом доказательства для каждого.
+- Раннюю сверку и принятые отличия ведут `bin/mono qa screen-items`, `screen-check`, `screen-accept`; открытые замечания для доводки собирает `bin/mono qa polish-remarks`. При перепроверке проверяющий перечисляет в отчёте закрытые замечания с файлом доказательства для каждого.
 
 ## Настройки в конфиге (`qa`)
 

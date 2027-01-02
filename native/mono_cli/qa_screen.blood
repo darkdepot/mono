@@ -1,0 +1,94 @@
+namespace mono_cli
+
+priv const DESIGN_SNAPSHOT_USAGE: str = "Usage: mono qa design-snapshot --root <root> --issue <KEY> --config <file> --issue-file <markdown> --dump <dir> (--project-id <uuid> | --polish-of <KEY>)"
+priv const SCREEN_COMPARE_USAGE: str = "Usage: mono qa screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma|page]"
+priv const SCREEN_ITEMS_USAGE: str = "Usage: mono qa screen-items --root <root> --issue <KEY> [--design <file>] --head <SHA> --items <file>"
+priv const SCREEN_CHECK_USAGE: str = "Usage: mono qa screen-check --root <root> --issue <KEY> [--design <file>] --head <SHA> (--outcome passed|mismatches [--replace --reason <text>] | --findings <file>) --report <link>"
+priv const SCREEN_ACCEPT_USAGE: str = "Usage: mono qa screen-accept --root <root> --issue <KEY> --screen <name> --point <state>/<point> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]"
+
+priv struct ScreenFlags { values: Map<str, str>, bools: Set<str> }
+
+priv fn norm_path_arg(raw: str) -> str needs { std.sys.Fs } { if raw.starts_with("/") { mono_kit.current_name(raw) } else { raw.clone() } }
+priv fn opt_path_arg(f: ScreenFlags, key: str) -> Option<str> needs { std.sys.Fs } { match f.values.lookup(key) { .Some(v) => .Some(norm_path_arg(v)), .None => .None } }
+
+priv fn parse_screen_flags(args: Vec<str>, required: [str], optional: [str], booleans: [str], usage: str) -> Option<ScreenFlags> needs { std.sys.Stdio } fails { mono_kit.CmdError } {
+    let (values, bools, i) = (Map.new<str, str>(), Set.new<str>(), 0u64)
+    while i < args.len() {
+        let token = args[i]
+        if token == "--help" || token == "-h" { mono_kit.write_out_line(usage)?; return .None }
+        if !token.starts_with("--") { fail mono_kit.err("$usage\ninvalid argument $token") }
+        let name = token[2u64..token.len()].clone()
+        if values.contains(name) || bools.contains(name) { fail mono_kit.err("$usage\nduplicate argument $token") }
+        if mono_settings.str_in(name, booleans) { let _ = bools.insert(move name); i = i + 1u64; continue }
+        if !mono_settings.str_in(name, required) && !mono_settings.str_in(name, optional) { fail mono_kit.err("$usage\nunknown argument $token") }
+        if i + 1u64 >= args.len() || args[i + 1u64].starts_with("--") { fail mono_kit.err("$usage\nmissing value $token") }
+        values.insert(move name, args[i + 1u64].clone())
+        i = i + 2u64
+    }
+    for j in 0u64..required.len() { if (values.lookup(required[j]) ?? "").is_empty() { fail mono_kit.err("$usage\nmissing --${required[j]}") } }
+    .Some(ScreenFlags { values, bools })
+}
+
+pub fn cmd_qa_design_snapshot(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, mono_qa.HeldMutexes } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_screen_flags(args, ["root", "issue", "config", "issue-file", "dump"], ["project-id", "polish-of", "session"], [], DESIGN_SNAPSHOT_USAGE)? else { return }
+    let (project_id, polish_of) = (f.values.lookup("project-id"), f.values.lookup("polish-of"))
+    if (project_id ?? "").is_empty() && (polish_of ?? "").is_empty() { fail mono_kit.err("$DESIGN_SNAPSHOT_USAGE\nmissing --project-id or --polish-of") }
+    let res = mono_qa.prepare_direct_design_snapshot(mono_qa.DirectDesignSnapshotOptions {
+        root: norm_path_arg(f.values.lookup("root") ?? ""), issue: f.values.lookup("issue") ?? "",
+        config: norm_path_arg(f.values.lookup("config") ?? ""), issue_file: norm_path_arg(f.values.lookup("issue-file") ?? ""),
+        dump: norm_path_arg(f.values.lookup("dump") ?? ""), project_id, polish_of,
+    })?
+    mono_kit.write_out_line(res.encode())?
+}
+
+pub fn cmd_qa_screen_compare(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_screen_flags(args, ["approved", "build"], ["tool"], [], SCREEN_COMPARE_USAGE)? else { return }
+    let tool = f.values.lookup("tool")
+    if tool is .Some(t) { if !mono_settings.str_in(t, ["paper", "wonder", "figma", "page"]) { fail mono_kit.err(SCREEN_COMPARE_USAGE) } }
+    let approved = mono_kit.read_json(mono_kit.resolve_abs(norm_path_arg(f.values.lookup("approved") ?? ""))?)?
+    let build = mono_kit.read_json(mono_kit.resolve_abs(norm_path_arg(f.values.lookup("build") ?? ""))?)?
+    let items: Vec<std.json.Value> = []
+    for d in mono_qa.compare_screen_composition(approved, build, tool == .Some("paper") || tool == .Some("page"))? {
+        let o = std.json.object(); o.push("point", mono_settings.jstr(d.point)); o.push("description", mono_settings.jstr(d.description)); o.push("kind", mono_settings.jstr(d.kind))
+        items.push(o.finish())
+    }
+    let out = std.json.object(); out.push("differences", mono_settings.json_list(move items))
+    mono_kit.write_out_line(out.finish().encode())?
+}
+
+pub fn cmd_qa_screen_items(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, mono_qa.HeldMutexes } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_screen_flags(args, ["root", "issue", "head", "items"], ["design", "session"], [], SCREEN_ITEMS_USAGE)? else { return }
+    let file = mono_qa.record_direct_screen_items(norm_path_arg(f.values.lookup("root") ?? ""), f.values.lookup("issue") ?? "", f.values.lookup("head") ?? "", norm_path_arg(f.values.lookup("items") ?? ""), opt_path_arg(f, "design"))?
+    let out = std.json.object(); out.push("file", mono_settings.jstr(file))
+    mono_kit.write_out_line(out.finish().encode())?
+}
+
+pub fn cmd_qa_screen_check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, mono_qa.HeldMutexes } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_screen_flags(args, ["root", "issue", "head", "report"], ["design", "outcome", "findings", "reason", "session"], ["replace"], SCREEN_CHECK_USAGE)? else { return }
+    let (outcome, findings) = (f.values.lookup("outcome"), opt_path_arg(f, "findings"))
+    if outcome.is_none() == findings.is_none() { fail mono_kit.err("$SCREEN_CHECK_USAGE\nexactly one of --outcome and --findings") }
+    let recorded = mono_qa.record_direct_screen_check(mono_qa.DirectScreenCheckOptions {
+        root: norm_path_arg(f.values.lookup("root") ?? ""), issue: f.values.lookup("issue") ?? "",
+        head: f.values.lookup("head") ?? "", report: f.values.lookup("report") ?? "",
+        outcome, findings, design: opt_path_arg(f, "design"), replace: f.bools.contains("replace"), reason: f.values.lookup("reason"),
+    })?
+    if mono_settings.obj_get(recorded, "unmatchedAccepted") is .Some(ua) {
+        if ua.is_array() && ua.len() > 0u64 {
+            let parts: Vec<str> = []
+            for i in 0u64..ua.len() { if mono_settings.list_at(ua, i) is .Some(r) { parts.push("${mono_kit.json_str(r, "screen") ?? ""}/${mono_kit.json_str(r, "point") ?? ""}") } }
+            std.sys.Stdio.eprintln("screen-check: принятые записи не совпали с расхождениями снимка: ${std.text.join(parts, ", ")}")
+        }
+    }
+    mono_kit.write_out_line(recorded.encode())?
+}
+
+pub fn cmd_qa_screen_accept(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, mono_qa.HeldMutexes } fails { mono_kit.CmdError } {
+    let .Some(f) = parse_screen_flags(args, ["root", "issue"], ["screen", "point", "description", "decision", "reason", "link", "session"], [], SCREEN_ACCEPT_USAGE)? else { return }
+    let saved = mono_qa.accept_screen_remark(norm_path_arg(f.values.lookup("root") ?? ""), f.values.lookup("issue") ?? "", mono_qa.ScreenAcceptOptions {
+        screen: f.values.lookup("screen") ?? "", point: f.values.lookup("point") ?? "",
+        description: f.values.lookup("description") ?? "", decision: f.values.lookup("decision") ?? "",
+        reason: f.values.lookup("reason") ?? "", link: f.values.lookup("link"),
+    })?
+    if mono_kit.json_str(saved, "warning") is .Some(w) { if !w.is_empty() { std.sys.Stdio.eprintln(w) } }
+    mono_kit.write_out_line(saved.encode())?
+}

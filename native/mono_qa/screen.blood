@@ -1,0 +1,1142 @@
+namespace mono_qa
+
+// Screen composition comparison, screen-items, screen-check, screen-accept,
+// and refinement round tracking (scripts/qa-screen.mjs, qa-remarks.mjs, qa.mjs).
+
+priv const TEXT_PROPS: [str; 3] = ["label", "text", "title"]
+priv const SCREEN_OUTCOMES: [str; 2] = ["passed", "mismatches"]
+priv const SCREEN_ITEM_OUTCOMES: [str; 6] = ["passed", "holds", "blocked", "remark", "transient", "stand-gap"]
+priv const SCREEN_FINAL: [str; 5] = ["passed", "holds", "blocked", "remark", "stand-gap"]
+priv const SCREEN_KINDS: [str; 4] = ["look", "action", "value", "state"]
+priv const REFINEMENT_LIMIT: i64 = 2i64
+
+pub struct ScreenDesign {
+    pub issue: str, pub record_id: str, pub images: str, pub tool: Option<str>,
+    pub polish_of: Option<str>, pub directory: str, pub files: Vec<str>,
+    pub images_list: Vec<str>, pub composition: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ScreenDiff { pub point: str, pub description: str, pub kind: str }
+
+pub struct ScreenAcceptOptions {
+    pub screen: str = "", pub point: str = "", pub description: str = "",
+    pub decision: str = "", pub reason: str = "", pub link: Option<str> = .None,
+}
+
+pub struct DirectScreenCheckOptions {
+    pub root: str, pub issue: str, pub head: str, pub report: str,
+    pub outcome: Option<str> = .None, pub findings: Option<str> = .None,
+    pub design: Option<str> = .None, pub replace: bool = false, pub reason: Option<str> = .None,
+}
+
+priv fn need_screen(ok: bool, message: str) fails { mono_kit.CmdError } { if !ok { fail mono_kit.err("screen comparison: $message") } }
+priv fn is_some_obj(val: Option<std.json.Value>) -> bool { match val { .Some(v) => v.is_object(), .None => false } }
+
+// Matches JavaScript JSON.stringify: ES2015 object key order and ECMAScript Number::toString.
+pub fn js_stringify(value: std.json.Value) -> str fails { mono_kit.CmdError } {
+    let out = std.text.Builder.new()
+    push_js_json(value, mut out)?
+    out.finish()
+}
+
+priv fn push_js_json(value: std.json.Value, mut out: std.text.Builder) fails { mono_kit.CmdError } {
+    match value {
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value: b } => out.push_str(if b { "true" } else { "false" }),
+        std.json.Value.Number { .. } => out.push_str(mono_kit.format_js_number(value)?),
+        std.json.Value.Str { value: s } => out.push_str(std.json.encode(s)),
+        std.json.Value.List { items } => {
+            out.push_str("[")
+            for i in 0u64..items.len() { if i > 0u64 { out.push_str(",") }; push_js_json(items[i].clone(), mut out)? }
+            out.push_str("]")
+        },
+        std.json.Value.Object { .. } => {
+            let entries = mono_settings.js_obj_entries(value)
+            out.push_str("{")
+            for i in 0u64..entries.len() {
+                if i > 0u64 { out.push_str(",") }
+                out.push_str("${std.json.encode(entries[i].0)}:")
+                push_js_json(entries[i].1.clone(), mut out)?
+            }
+            out.push_str("}")
+        },
+    }
+}
+
+priv fn shown_opt(val: Option<std.json.Value>) -> str fails { mono_kit.CmdError } {
+    match val { .None => "отсутствует", .Some(v) => js_stringify(v)? }
+}
+
+// Matches Node util.isDeepStrictEqual on JSON values (key-order-independent objects, IEEE-754 numbers with -0 vs +0).
+pub fn json_deep_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (std.json.Value.Null, std.json.Value.Null) => true,
+        (std.json.Value.Bool { value: x }, std.json.Value.Bool { value: y }) => x == y,
+        (std.json.Value.Str { value: x }, std.json.Value.Str { value: y }) => x == y,
+        (std.json.Value.Number { .. }, std.json.Value.Number { .. }) => match (a.as_f64(), b.as_f64()) {
+            (.Some(fa), .Some(fb)) => fa == fb && (fa != 0.0 || (1.0 / fa > 0.0) == (1.0 / fb > 0.0)),
+            _ => false,
+        },
+        (std.json.Value.List { items: la }, std.json.Value.List { items: lb }) => {
+            if la.len() != lb.len() { return false }
+            for i in 0u64..la.len() { if !json_deep_equal(la[i].clone(), lb[i].clone()) { return false } }
+            true
+        },
+        (std.json.Value.Object { .. }, std.json.Value.Object { .. }) => {
+            let (ea, eb) = (mono_settings.obj_entries(a), mono_settings.obj_entries(b))
+            if ea.len() != eb.len() { return false }
+            for i in 0u64..ea.len() {
+                let .Some(vb) = mono_settings.obj_get(b, ea[i].0) else { return false }
+                if !json_deep_equal(ea[i].1.clone(), vb) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn opt_deep_equal(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) { (.None, .None) => true, (.Some(va), .Some(vb)) => json_deep_equal(va, vb), _ => false }
+}
+
+priv fn opt_strict_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(va), .Some(vb)) => match (va, vb) {
+            (std.json.Value.Null, std.json.Value.Null) => true,
+            (std.json.Value.Bool { value: x }, std.json.Value.Bool { value: y }) => x == y,
+            (std.json.Value.Str { value: x }, std.json.Value.Str { value: y }) => x == y,
+            (std.json.Value.Number { .. }, std.json.Value.Number { .. }) => va.as_f64() == vb.as_f64(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn screen_finding_key(screen: str, point: str, description: str) -> str fails { mono_kit.CmdError } {
+    js_stringify(str_vec_to_json([screen.clone(), point.clone(), description.clone()]))?
+}
+
+priv fn screen_finding_key_row(row: std.json.Value) -> str fails { mono_kit.CmdError } {
+    js_stringify(mono_settings.json_list([jget(row, "screen"), jget(row, "point"), jget(row, "description")]))?
+}
+
+pub fn screen_remark_issues(design: ScreenDesign) -> Vec<str> {
+    match design.polish_of { .None => [design.issue.clone()], .Some(p) => [design.issue.clone(), p.clone()] }
+}
+
+pub fn read_screen_design(manifest: str, issue: Option<str> = .None) -> ScreenDesign needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let is_reg = manifest.starts_with("/") && match mono_kit.lstat_opt(manifest) { .Some(st) => st.kind == std.sys.FileKind.File, .None => false }
+    need_screen(is_reg, "an absolute design.json file is required")?
+    let design = mono_kit.read_json(manifest)?
+    let (design_issue, images) = (mono_kit.json_str(design, "issue") ?? "", mono_kit.json_str(design, "images") ?? "")
+    let issue_ok = match issue { .None => true, .Some(k) => mono_kit.json_str(design, "issue") == .Some(k.clone()) }
+    need_screen(is_nonblank_opt(mono_settings.obj_get(design, "recordId")) && issue_ok && mono_kit.json_str(design, "directory") == .Some("design") && is_sha64(images), "design record/issue binding is missing")?
+    let polish_of: Option<str> = match mono_settings.obj_get(design, "polishOf") {
+        .None => .None,
+        .Some(pv) => { let ps = pv.as_str() ?? ""; need_screen(is_issue_key(ps) && ps != design_issue, "polish source must name another issue")?; .Some(move ps) },
+    }
+    let directory = std.path.join_in(.Posix, parent_or_self(manifest), "design")
+    need_screen(match mono_kit.lstat_opt(directory) { .Some(st) => st.kind == std.sys.FileKind.Dir, .None => false }, "design must be a real directory")?
+    let files = design_artifact_names(directory)?
+    let files_match = match mono_settings.obj_get(design, "files") { .Some(fv) => mono_settings.arr_strs(fv) == .Some(files.clone()), .None => false }
+    need_screen(files_match && design_artifact_fingerprint(directory, files)? == images, "approved design files changed")?
+    let (images_list, stems): (Vec<str>, Set<str>) = ([], Set.new<str>())
+    for f in files { if f.ends_with(".png") { images_list.push(f.clone()); let _ = stems.insert(f[0u64..(f.len() - 4u64)].clone()) } }
+    for f in files { if f.ends_with(".json") { need_screen(stems.contains(f[0u64..(f.len() - 5u64)]), "approved composition has no matching PNG")? } }
+    ScreenDesign { issue: design_issue, record_id: mono_kit.json_str(design, "recordId") ?? "", images, tool: mono_kit.json_str(design, "tool"), polish_of, directory, composition: files.len() != images_list.len(), files, images_list }
+}
+
+priv fn assert_children(children_opt: Option<std.json.Value>, where: str, paper: bool) fails { mono_kit.CmdError } {
+    let .Some(children) = children_opt else { fail mono_kit.err("screen comparison: $where needs ordered children") }
+    need_screen(children.is_array(), "$where needs ordered children")?
+    for i in 0u64..children.len() {
+        let node = mono_settings.list_at(children, i) ?? std.json.Value.Null
+        let order_ok = match mono_settings.obj_get(node, "order") { .Some(v) => v.as_f64() == .Some((i + 1u64).to_f64()), .None => false }
+        let kind = mono_kit.json_str(node, "kind") ?? ""
+        need_screen(node.is_object() && order_ok && !mono_kit.is_js_blank(kind), "$where has an invalid child at ${i + 1u64}")?
+        if kind == "group" || mono_settings.obj_has(node, "children") { assert_children(mono_settings.obj_get(node, "children"), where, paper)? }
+        if kind == "text" { need_screen(mono_kit.json_str(node, "text").is_some(), "$where has a text child without text")? }
+        if kind == "instance" { need_screen(is_nonblank_opt(mono_settings.obj_get(node, "component")) && is_some_obj(mono_settings.obj_get(node, "props")), "$where has an instance without name or properties")? }
+        if paper { need_screen(kind != "instance", "$where cannot have a Paper instance")? }
+    }
+}
+
+priv fn assert_composition(value: std.json.Value, where: str, paper: bool = false) fails { mono_kit.CmdError } {
+    need_screen(value.is_object() && is_nonblank_opt(mono_settings.obj_get(value, "screen")) && is_nonblank_opt(mono_settings.obj_get(value, "state")) && is_some_obj(mono_settings.obj_get(value, "tokens")), "$where needs screen, state and tokens")?
+    if mono_settings.obj_get(value, "unavailable_states") is .Some(us) {
+        need_screen(us.is_object(), "$where has invalid unavailable states")?
+        for (st, reason) in mono_settings.js_obj_entries(us) { need_screen(!mono_kit.is_js_blank(st) && is_nonblank_opt(.Some(reason.clone())), "$where has invalid unavailable states")? }
+    }
+    assert_children(mono_settings.obj_get(value, "children"), where, paper)?
+}
+
+priv fn token_name(val: Option<std.json.Value>, tokens: std.json.Value) -> Option<str> {
+    match val { .Some(v) => match v.as_str() { .Some(s) => if mono_settings.obj_has(tokens, s) { .Some(move s) } else { .None }, .None => .None }, .None => .None }
+}
+priv fn nullish_coalesce(first: Option<std.json.Value>, second: Option<std.json.Value>) -> Option<std.json.Value> {
+    match first { .Some(v) => if v.is_null() { second.clone() } else { .Some(v.clone()) }, .None => second.clone() }
+}
+priv fn opt_str_truthy(val: Option<std.json.Value>) -> Option<str> {
+    match val { .Some(v) => match v.as_str() { .Some(s) => if s.is_empty() { .None } else { .Some(move s) }, .None => .None }, .None => .None }
+}
+priv fn union_keys(a: std.json.Value, b: std.json.Value) -> Vec<str> {
+    let (out, seen): (Vec<str>, Set<str>) = ([], Set.new<str>())
+    for (k, _) in mono_settings.js_obj_entries(a) { if seen.insert(k.clone()) { out.push(k.clone()) } }
+    for (k, _) in mono_settings.js_obj_entries(b) { if seen.insert(k.clone()) { out.push(k.clone()) } }
+    out
+}
+
+priv fn visit_layout_fields(layout_opt: Option<std.json.Value>, tokens: std.json.Value, visit: (Option<std.json.Value>, std.json.Value) -> ()) {
+    let .Some(layout) = layout_opt else { return }
+    if !layout.is_object() { return }
+    for (key, value) in mono_settings.js_obj_entries(layout) {
+        if key.ends_with("_token") && key.len() > 6u64 && mono_settings.obj_has(layout, key[0u64..(key.len() - 6u64)]) { continue }
+        let tn: Option<std.json.Value> = match token_name(.Some(value.clone()), tokens) { .Some(s) => .Some(mono_settings.jstr(s)), .None => .None }
+        visit(nullish_coalesce(mono_settings.obj_get(layout, "${key}_token"), tn), value.clone())
+        if value.is_object() { visit_layout_fields(.Some(value.clone()), tokens, visit) }
+    }
+}
+
+priv struct VisibleTextEntry { value: str, node: std.json.Value, point: str }
+
+priv fn visible_text(children_opt: Option<std.json.Value>, point: str, visit: (std.json.Value) -> ()) -> Vec<VisibleTextEntry> {
+    let out: Vec<VisibleTextEntry> = []
+    let .Some(children) = children_opt else { return out }
+    if !children.is_array() { return out }
+    for i in 0u64..children.len() {
+        let .Some(node) = mono_settings.list_at(children, i) else { continue }
+        visit(node.clone())
+        let child = "$point/${i + 1u64}"
+        let nested = visible_text(mono_settings.obj_get(node, "children"), child, visit)
+        let kind = mono_kit.json_str(node, "kind") ?? ""
+        if kind == "text" { out.push(VisibleTextEntry { value: mono_kit.json_str(node, "text") ?? "", node: node.clone(), point: child }) }
+        else if kind == "instance" {
+            let nested_vals = Set.new<str>()
+            for n in nested { let _ = nested_vals.insert(n.value.clone()) }
+            let props = mono_settings.obj_get(node, "props") ?? mono_settings.empty_obj()
+            for k in TEXT_PROPS {
+                if mono_kit.json_str(props, k) is .Some(s) { if !nested_vals.contains(s) { out.push(VisibleTextEntry { value: s, node: node.clone(), point: child.clone() }) } }
+            }
+        }
+        for n in nested { out.push(n.clone()) }
+    }
+    out
+}
+
+priv struct CompareCtx {
+    expected_tokens: std.json.Value, actual_tokens: std.json.Value, paper: bool,
+    mapped_re: regex.Matcher, differences: Vec<ScreenDiff>,
+    observed_as_value: Set<str>, unconfirmed_object_tokens: Set<str>,
+}
+
+priv fn cmp_values(mut ctx: CompareCtx, point: str, want: Option<std.json.Value>, got: Option<std.json.Value>) fails { mono_kit.CmdError } {
+    if opt_deep_equal(want, got) { return }
+    if want is .Some(w) && got is .Some(g) {
+        if w.is_object() && g.is_object() {
+            for key in union_keys(w, g) { cmp_values(mut ctx, "$point/$key", mono_settings.obj_get(w, key), mono_settings.obj_get(g, key))? }
+            return
+        }
+    }
+    ctx.differences.push(ScreenDiff { point: point.clone(), description: "Ожидалось ${shown_opt(want)?}. Получено ${shown_opt(got)?}.", kind: "visible" })
+}
+
+priv fn cmp_token_fields(mut ctx: CompareCtx, want: Option<std.json.Value>, got: Option<std.json.Value>, point: str, layout: bool, shared: bool, exact: bool) fails { mono_kit.CmdError } {
+    if shared && (!is_some_obj(want) || !is_some_obj(got)) { return }
+    if ctx.paper && layout && !exact && want.is_none() { return }
+    let .Some(w) = want else { cmp_values(mut ctx, point, want, got)?; return }
+    let .Some(g) = got else { cmp_values(mut ctx, point, want, got)?; return }
+    if !w.is_object() || !g.is_object() { cmp_values(mut ctx, point, want, got)?; return }
+    let keys = if ctx.paper && layout && !exact {
+        let out: Vec<str> = []; for (k, _) in mono_settings.js_obj_entries(w) { out.push(k.clone()) }; out
+    } else { union_keys(w, g) }
+    for key in keys {
+        if shared && !mono_settings.obj_has(g, key) { continue }
+        if layout && key.ends_with("_token") && key.len() > 6u64 {
+            let base = key[0u64..(key.len() - 6u64)]
+            if mono_settings.obj_has(w, base) || mono_settings.obj_has(g, base) { continue }
+        }
+        let (at, alias, wv, gv) = ("$point/$key", "${key}_token", mono_settings.obj_get(w, key), mono_settings.obj_get(g, key))
+        if is_some_obj(wv) && is_some_obj(gv) {
+            let expected_ref: Option<std.json.Value> = if layout { mono_settings.obj_get(w, alias) } else { .None }
+            let actual_ref: Option<std.json.Value> = if layout { mono_settings.obj_get(g, alias) } else { .None }
+            if opt_str_truthy(expected_ref) is .Some(er) {
+                if mono_settings.obj_get(ctx.expected_tokens, er) is .Some(tv) {
+                    if !is_js_truthy_opt(actual_ref) && json_deep_equal(gv ?? std.json.Value.Null, tv) { let _ = ctx.observed_as_value.insert(er) }
+                    else { let _ = ctx.unconfirmed_object_tokens.insert(er) }
+                }
+            }
+            if is_js_truthy_opt(expected_ref) && is_js_truthy_opt(actual_ref) && !opt_strict_eq(expected_ref, actual_ref) {
+                ctx.differences.push(ScreenDiff { point: at, kind: "visible", description: "Ожидалось ${shown_opt(expected_ref)?} (${shown_opt(wv)?}). Получено ${shown_opt(actual_ref)?} (${shown_opt(gv)?})." })
+            } else {
+                let has_exp = is_js_truthy_opt(expected_ref)
+                cmp_token_fields(mut ctx, wv, gv, at, layout, if has_exp { false } else { shared }, exact || has_exp)?
+            }
+            continue
+        }
+        if !layout && mono_settings.str_in(std.text.lower(key), TEXT_PROPS) { cmp_values(mut ctx, at, wv, gv)?; continue }
+        let (exp_name, act_name) = (token_name(wv, ctx.expected_tokens), token_name(gv, ctx.actual_tokens))
+        let exp_nv: Option<std.json.Value> = match exp_name { .Some(s) => .Some(mono_settings.jstr(s)), .None => .None }
+        let act_nv: Option<std.json.Value> = match act_name { .Some(s) => .Some(mono_settings.jstr(s)), .None => .None }
+        let expected_ref = if layout { nullish_coalesce(mono_settings.obj_get(w, alias), exp_nv) } else { exp_nv }
+        let actual_ref = if layout { nullish_coalesce(mono_settings.obj_get(g, alias), act_nv) } else { act_nv }
+        let expected_value = match exp_name { .Some(n) => mono_settings.obj_get(ctx.expected_tokens, n), .None => wv }
+        let actual_value = match act_name { .Some(n) => mono_settings.obj_get(ctx.actual_tokens, n), .None => gv }
+        if is_js_truthy_opt(expected_ref) && !is_js_truthy_opt(actual_ref) && actual_value.is_some() {
+            if opt_str_truthy(expected_ref) is .Some(er) { let _ = ctx.observed_as_value.insert(move er) }
+        }
+        if is_js_truthy_opt(expected_ref) && is_js_truthy_opt(actual_ref) && !opt_strict_eq(expected_ref, actual_ref) {
+            ctx.differences.push(ScreenDiff { point: at, kind: "visible", description: "Ожидалось ${shown_opt(expected_ref)?} (${shown_opt(expected_value)?}). Получено ${shown_opt(actual_ref)?} (${shown_opt(actual_value)?})." })
+        } else if exp_name.is_none() || exp_name != act_name {
+            let mapped: Option<str> = if !layout { match expected_value { .Some(ev) => match ev.as_str() { .Some(s) => match ctx.mapped_re.captures(s) { .Some(c) => c.text(s, 1u64), .None => .None }, .None => .None }, .None => .None } } else { .None }
+            if !(match mapped { .Some(m) => actual_value == .Some(mono_settings.jstr(m)), .None => false }) { cmp_values(mut ctx, at, expected_value, actual_value)? }
+        }
+    }
+}
+
+priv fn cmp_order(mut ctx: CompareCtx, want_opt: Option<std.json.Value>, got_opt: Option<std.json.Value>, point: str) fails { mono_kit.CmdError } {
+    let wlen = match want_opt { .Some(w) => if w.is_array() { w.len() } else { 0u64 }, .None => 0u64 }
+    let glen = match got_opt { .Some(g) => if g.is_array() { g.len() } else { 0u64 }, .None => 0u64 }
+    cmp_values(mut ctx, "$point/count", .Some(std.json.Value.from_i64(wlen.to_i64())), .Some(std.json.Value.from_i64(glen.to_i64())))?
+    let wlist = want_opt ?? mono_settings.empty_list()
+    let glist = got_opt ?? mono_settings.empty_list()
+    for i in 0u64..std.num.min(wlen, glen) {
+        let (node, obs, child) = (mono_settings.list_at(wlist, i) ?? std.json.Value.Null, mono_settings.list_at(glist, i) ?? std.json.Value.Null, "$point/${i + 1u64}")
+        for f in ["kind", "text", "component"] { cmp_values(mut ctx, "$child/$f", mono_settings.obj_get(node, f), mono_settings.obj_get(obs, f))? }
+        cmp_token_fields(mut ctx, mono_settings.obj_get(node, "props"), mono_settings.obj_get(obs, "props"), "$child/props", false, false, false)?
+        cmp_token_fields(mut ctx, mono_settings.obj_get(node, "layout"), mono_settings.obj_get(obs, "layout"), "$child/layout", true, false, false)?
+        cmp_order(mut ctx, mono_settings.obj_get(node, "children"), mono_settings.obj_get(obs, "children"), child)?
+    }
+}
+
+priv fn record_expected_layout(node: std.json.Value, expected_tokens: std.json.Value, mut group_tokens: Set<str>, mut other_tokens: Set<str>, mut unconfirmed: Set<str>) {
+    let is_group = mono_kit.json_str(node, "kind") == .Some("group")
+    visit_layout_fields(mono_settings.obj_get(node, "layout"), expected_tokens, |ref_v, value| {
+        if opt_str_truthy(ref_v) is .Some(r) {
+            let tok_v = mono_settings.obj_get(expected_tokens, r)
+            if !value.is_object() || is_some_obj(tok_v) {
+                if is_group { let _ = group_tokens.insert(r.clone()) } else { let _ = other_tokens.insert(r.clone()) }
+            }
+            if !is_group && value.is_object() { if tok_v is .Some(tv) { if !json_deep_equal(value, tv) { let _ = unconfirmed.insert(r.clone()) } } }
+        }
+    })
+}
+
+priv fn record_build_layout(node: std.json.Value, actual_tokens: std.json.Value, mut build_literals: Vec<std.json.Value>) {
+    visit_layout_fields(mono_settings.obj_get(node, "layout"), actual_tokens, |ref_v, value| { if !is_js_truthy_opt(ref_v) { build_literals.push(value.clone()) } })
+}
+
+pub fn compare_screen_composition(expected: std.json.Value, actual: std.json.Value, paper: bool = false) -> Vec<ScreenDiff> fails { mono_kit.CmdError } {
+    assert_composition(expected, "approved composition", paper)?
+    assert_composition(actual, "build composition", false)?
+    let ctx = CompareCtx {
+        expected_tokens: mono_settings.obj_get(expected, "tokens") ?? mono_settings.empty_obj(),
+        actual_tokens: mono_settings.obj_get(actual, "tokens") ?? mono_settings.empty_obj(),
+        paper, mapped_re: mono_kit.compile_re(" \\(= ([^)]+)\\)$")?,
+        differences: [], observed_as_value: Set.new<str>(), unconfirmed_object_tokens: Set.new<str>(),
+    }
+    cmp_values(mut ctx, "screen", mono_settings.obj_get(expected, "screen"), mono_settings.obj_get(actual, "screen"))?
+    cmp_values(mut ctx, "state", mono_settings.obj_get(expected, "state"), mono_settings.obj_get(actual, "state"))?
+    cmp_token_fields(mut ctx, mono_settings.obj_get(expected, "layout"), mono_settings.obj_get(actual, "layout"), "screen/layout", true, false, false)?
+    if mono_settings.obj_get(expected, "unavailable_states") is .Some(us) {
+        let act_us = mono_settings.obj_get(actual, "unavailable_states")
+        for (state, _) in mono_settings.js_obj_entries(us) {
+            if !(match act_us { .Some(au) => is_nonblank_opt(mono_settings.obj_get(au, state)), .None => false }) {
+                ctx.differences.push(ScreenDiff { point: "unavailable_states/$state", kind: "visible", description: "Сборка не подтвердила, что состояние недоступно." })
+            }
+        }
+    }
+    if paper {
+        let (group_tokens, other_tokens, unmatched) = (Set.new<str>(), Set.new<str>(), Set.new<str>())
+        let build_literals: Vec<std.json.Value> = []
+        record_expected_layout(expected, ctx.expected_tokens, mut group_tokens, mut other_tokens, mut ctx.unconfirmed_object_tokens)
+        record_build_layout(actual, ctx.actual_tokens, mut build_literals)
+        let want = visible_text(mono_settings.obj_get(expected, "children"), "children", |n| record_expected_layout(n, ctx.expected_tokens, mut group_tokens, mut other_tokens, mut ctx.unconfirmed_object_tokens))
+        let got = visible_text(mono_settings.obj_get(actual, "children"), "children", |n| record_build_layout(n, ctx.actual_tokens, mut build_literals))
+        cmp_values(mut ctx, "texts/count", .Some(std.json.Value.from_i64(want.len().to_i64())), .Some(std.json.Value.from_i64(got.len().to_i64())))?
+        let (groups, cursors) = (Map.new<str, Vec<u64>>(), Map.new<str, u64>())
+        for i in 0u64..got.len() { let cur = groups.lookup(got[i].value) ?? []; cur.push(i); groups.insert(got[i].value.clone(), move cur) }
+        for i in 0u64..want.len() {
+            let entry = want[i]
+            if i < got.len() { cmp_values(mut ctx, "texts/${i + 1u64}", .Some(mono_settings.jstr(entry.value)), .Some(mono_settings.jstr(got[i].value)))? }
+            let matched: Option<u64> = match groups.lookup(entry.value) {
+                .Some(idxs) => { let pos = cursors.lookup(entry.value) ?? 0u64; if pos < idxs.len() { cursors.insert(entry.value.clone(), pos + 1u64); .Some(idxs[pos]) } else { .None } },
+                .None => .None,
+            }
+            if matched is .Some(mi) {
+                cmp_token_fields(mut ctx, mono_settings.obj_get(entry.node, "layout"), mono_settings.obj_get(got[mi].node, "layout"), "${entry.point}/layout", true, mono_kit.json_str(got[mi].node, "kind") == .Some("instance"), false)?
+            } else {
+                visit_layout_fields(mono_settings.obj_get(entry.node, "layout"), ctx.expected_tokens, |rv, _| if opt_str_truthy(rv) is .Some(r) { let _ = unmatched.insert(move r) })
+            }
+        }
+        for r in group_tokens.items_view() {
+            if !other_tokens.contains(r) { if mono_settings.obj_get(ctx.expected_tokens, r) is .Some(tv) { if build_literals.any(|lit| json_deep_equal(lit, tv)) { let _ = ctx.observed_as_value.insert(r.clone()) } } }
+        }
+        for r in unmatched.items_view() { let _ = ctx.observed_as_value.remove(r) }
+    } else { cmp_order(mut ctx, mono_settings.obj_get(expected, "children"), mono_settings.obj_get(actual, "children"), "children")? }
+    for r in ctx.unconfirmed_object_tokens.items_view() { let _ = ctx.observed_as_value.remove(r) }
+    for (token, value) in mono_settings.js_obj_entries(ctx.expected_tokens) {
+        if mono_settings.obj_has(ctx.actual_tokens, token) || !ctx.observed_as_value.contains(token) {
+            cmp_values(mut ctx, "tokens/$token", .Some(value.clone()), mono_settings.obj_get(ctx.actual_tokens, token))?
+        }
+    }
+    ctx.differences
+}
+
+priv fn check_evidence_file(file_opt: Option<std.json.Value>, root: Option<str>) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let file = match file_opt { .Some(v) => v.as_str() ?? "", .None => "" }
+    need_screen(file.starts_with("/"), "evidence path must be absolute")?
+    let st = std.sys.Fs.lstat(file) catch { e => fail mono_kit.io_err(e) }
+    need_screen(st.kind == std.sys.FileKind.File && st.len > 0u64, "evidence must be a nonempty regular file: $file")?
+    if root is .Some(r) { need_screen(mono_kit.realpath_existing(file)?.starts_with("${mono_kit.realpath_existing(r)?}/"), "evidence must be inside the current build folder: $file")? }
+    file
+}
+
+priv fn read_approved_composition(design: ScreenDesign, name: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let approved = mono_kit.read_json(std.path.join_in(.Posix, design.directory, "${name[0u64..(name.len() - 4u64)]}.json"))?
+    need_screen(mono_kit.json_str(approved, "snapshot_png") == .Some(name.clone()), "approved composition does not name $name")?
+    approved
+}
+
+priv fn collect_object_paths(value: std.json.Value, prefix: str, mut points: Vec<str>, mut seen: Set<str>, skip_aliases: bool) {
+    if seen.insert(prefix.clone()) { points.push(prefix.clone()) }
+    if !value.is_object() { return }
+    for (key, nested) in mono_settings.js_obj_entries(value) {
+        if skip_aliases && key.ends_with("_token") && key.len() > 6u64 && mono_settings.obj_has(value, key[0u64..(key.len() - 6u64)]) { continue }
+        collect_object_paths(nested, "$prefix/$key", mut points, mut seen, skip_aliases)
+    }
+}
+
+priv fn collect_children_points(children_opt: Option<std.json.Value>, prefix: str, mut points: Vec<str>, mut seen: Set<str>) {
+    if seen.insert("$prefix/count") { points.push("$prefix/count") }
+    let .Some(children) = children_opt else { return }
+    if !children.is_array() { return }
+    for i in 0u64..children.len() {
+        let .Some(node) = mono_settings.list_at(children, i) else { continue }
+        let child = "$prefix/${i + 1u64}"
+        if seen.insert("$child/kind") { points.push("$child/kind") }
+        if mono_settings.obj_has(node, "text") && seen.insert("$child/text") { points.push("$child/text") }
+        if mono_settings.obj_has(node, "component") && seen.insert("$child/component") { points.push("$child/component") }
+        if mono_settings.obj_get(node, "props") is .Some(p) { collect_object_paths(p, "$child/props", mut points, mut seen, false) }
+        if mono_settings.obj_get(node, "layout") is .Some(l) { collect_object_paths(l, "$child/layout", mut points, mut seen, true) }
+        collect_children_points(mono_settings.obj_get(node, "children"), child, mut points, mut seen)
+    }
+}
+
+priv fn composition_points(approved: std.json.Value, paper: bool) -> Vec<str> fails { mono_kit.CmdError } {
+    assert_composition(approved, "approved composition", paper)?
+    let (points, seen): (Vec<str>, Set<str>) = (["screen", "state"], Set.new<str>())
+    let _ = seen.insert("screen"); let _ = seen.insert("state")
+    if mono_settings.obj_get(approved, "layout") is .Some(l) { collect_object_paths(l, "screen/layout", mut points, mut seen, true) }
+    if mono_settings.obj_get(approved, "unavailable_states") is .Some(us) {
+        for (st, _) in mono_settings.js_obj_entries(us) { if seen.insert("unavailable_states/$st") { points.push("unavailable_states/$st") } }
+    }
+    if mono_settings.obj_get(approved, "tokens") is .Some(toks) {
+        for (tok, val) in mono_settings.js_obj_entries(toks) { collect_object_paths(val, "tokens/$tok", mut points, mut seen, false) }
+    }
+    if paper {
+        let texts = visible_text(mono_settings.obj_get(approved, "children"), "children", |_| ())
+        if seen.insert("texts/count") { points.push("texts/count") }
+        for i in 0u64..texts.len() {
+            if seen.insert("texts/${i + 1u64}") { points.push("texts/${i + 1u64}") }
+            if mono_settings.obj_get(texts[i].node, "layout") is .Some(l) { collect_object_paths(l, "${texts[i].point}/layout", mut points, mut seen, true) }
+        }
+    } else { collect_children_points(mono_settings.obj_get(approved, "children"), "children", mut points, mut seen) }
+    points
+}
+
+pub fn design_screen_points(design: ScreenDesign) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let (by_screen, seen_map) = (Map.new<str, Vec<str>>(), Map.new<str, Set<str>>())
+    if !design.composition { return by_screen }
+    for name in design.images_list {
+        let ap = read_approved_composition(design, name)?
+        let paper = design.tool == .Some("paper") || mono_settings.has_path(ap, "source.paper_file") || mono_kit.json_str(ap, "tool") == .Some("paper")
+        let (screen, state) = (mono_kit.json_str(ap, "screen") ?? "", mono_kit.json_str(ap, "state") ?? "")
+        let (pts, seen) = (by_screen.lookup(screen) ?? [], seen_map.lookup(screen) ?? Set.new<str>())
+        for pt in composition_points(ap, paper)? { let full = "$state/$pt"; if seen.insert(full.clone()) { pts.push(full) } }
+        by_screen.insert(screen.clone(), move pts); seen_map.insert(screen, move seen)
+    }
+    by_screen
+}
+
+pub fn selected_screen_files(design: ScreenDesign, files: Option<std.json.Value>, explicit: bool = false) -> Vec<str> fails { mono_kit.CmdError } {
+    let .Some(fv) = files else {
+        if !explicit || design.images_list.len() == 1u64 { return design.images_list.clone() }
+        fail mono_kit.err("screen comparison: select the approved PNGs for this task before comparing")
+    }
+    let .Some(list) = mono_settings.arr_strs(fv) else { fail mono_kit.err("screen comparison: select the approved PNGs for this task before comparing") }
+    let uniq = Set.new<str>()
+    for f in list { if !uniq.insert(f.clone()) || !design.images_list.contains(f) { fail mono_kit.err("screen comparison: select the approved PNGs for this task before comparing") } }
+    need_screen(!list.is_empty(), "select the approved PNGs for this task before comparing")?
+    design.images_list.filter(|f| uniq.contains(f))
+}
+
+priv fn is_valid_js_date(value: str) -> bool {
+    let t = mono_kit.trim_js(value)
+    !t.is_empty() && ((try std.time.parse_rfc3339(t)).is_ok() || (try std.time.parse_date(t)).is_ok() || (try std.time.parse_rfc3339("${t}Z")).is_ok() || (try std.time.parse_rfc3339("${t}:00Z")).is_ok())
+}
+
+priv fn build_finding_row(comp: std.json.Value, point: str, kind: str, description: str, origin: str, move sources: Option<Vec<std.json.Value>>) -> std.json.Value {
+    let b = std.json.object()
+    for (k, v) in mono_settings.obj_entries(comp) { b.push(k, v) }
+    b.push("point", mono_settings.jstr(point)); b.push("kind", mono_settings.jstr(kind))
+    b.push("description", mono_settings.jstr(description)); b.push("origin", mono_settings.jstr(origin))
+    if move sources is .Some(srcs) { b.push("sources", mono_settings.json_list(move srcs)) }
+    b.finish()
+}
+
+priv fn add_screen_finding(
+    screen: str, state: str, comparison: std.json.Value, origin: str, raw_pt: str, comp_pt: Option<str>, kind: str, desc: str,
+    mut unique_noise: Set<str>, mut res_noise: Vec<std.json.Value>,
+    mut visible_order: Vec<str>, mut visible_origin: Map<str, str>, mut visible_sources: Map<str, Vec<(str, str, str)>>,
+) fails { mono_kit.CmdError } {
+    let pt = "$state/${comp_pt ?? raw_pt.clone()}"
+    if mono_settings.str_in(kind, SCREEN_NOISE) {
+        if unique_noise.insert(screen_finding_key(screen, pt, desc)?) { res_noise.push(build_finding_row(comparison, pt, kind, desc, origin, move Option.None)) }
+    } else {
+        let srcs = match visible_sources.lookup(pt) { .Some(s) => s, .None => { visible_order.push(pt.clone()); visible_origin.insert(pt.clone(), origin.clone()); [] } }
+        if !srcs.any(|s| s.0 == origin && s.2 == desc) { srcs.push((origin.clone(), raw_pt.clone(), desc.clone())) }
+        visible_sources.insert(pt.clone(), move srcs)
+    }
+}
+
+pub fn compare_screens(
+    design: ScreenDesign, input: std.json.Value, head: str, accepted: Vec<std.json.Value>,
+    evidence_root: Option<str>, files: Option<std.json.Value>, stand_gaps: Vec<std.json.Value>,
+) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let selected = selected_screen_files(design, files, false)?
+    need_screen(is_sha40(head) && input.is_object() && mono_kit.json_str(input, "head") == .Some(head.clone()) && mono_kit.json_str(input, "images") == .Some(design.images.clone()), "result must name the current head and approved image fingerprint")?
+    let screens_v = mono_settings.obj_get(input, "screens") ?? std.json.Value.Null
+    need_screen(screens_v.is_array() && screens_v.len() == selected.len(), "each selected PNG needs a comparison")?
+    let (approved_keys, by_image) = (Set.new<str>(), Map.new<str, std.json.Value>())
+    for a in accepted { let _ = approved_keys.insert(screen_finding_key_row(a)?) }
+    for i in 0u64..screens_v.len() {
+        let entry = mono_settings.list_at(screens_v, i) ?? std.json.Value.Null
+        if mono_kit.json_str(entry, "image") is .Some(img) { by_image.insert(img, entry) }
+    }
+    let (res_screens, res_holding, res_noise): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
+    let (res_accepted, res_unmatched, res_notes): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
+    for name in selected {
+        let .Some(entry) = by_image.lookup(name) else { fail mono_kit.err("screen comparison: comparison needs screen and state for $name") }
+        let (screen, state) = (mono_kit.json_str(entry, "screen") ?? "", mono_kit.json_str(entry, "state") ?? "")
+        need_screen(!mono_kit.is_js_blank(screen) && !mono_kit.is_js_blank(state), "comparison needs screen and state for $name")?
+        let approved: Option<std.json.Value> = if design.composition { .Some(read_approved_composition(design, name)?) } else { .None }
+        if approved is .Some(ap) { need_screen(mono_kit.json_str(ap, "screen") == .Some(screen.clone()) && mono_kit.json_str(ap, "state") == .Some(state.clone()), "comparison label differs from approved composition for $name")? }
+        if mono_settings.obj_get(entry, "standGap") is .Some(sg_v) {
+            let sg_id = sg_v.as_str() ?? ""
+            need_screen(!sg_id.is_empty() && stand_gaps.any(|it| mono_kit.json_str(it, "image") == .Some(name.clone()) && mono_kit.json_str(it, "id") == .Some(sg_id.clone())), "stand-gap for $name needs a matching current result")?
+            need_screen(!mono_settings.obj_has(entry, "screenshot") && !mono_settings.obj_has(entry, "composition") && !mono_settings.obj_has(entry, "differences"), "stand-gap for $name cannot replace an observed comparison")?
+            continue
+        }
+        let screenshot = check_evidence_file(mono_settings.obj_get(entry, "screenshot"), evidence_root)?
+        let approved_png = std.path.join_in(.Posix, design.directory, name)
+        need_screen(mono_kit.realpath_existing(screenshot)? != mono_kit.realpath_existing(approved_png)?, "build screenshot must be captured separately")?
+        let env = mono_settings.obj_get(entry, "environment") ?? std.json.Value.Null
+        let fonts_ok = match mono_settings.obj_get(env, "fonts") { .Some(fv) => match mono_settings.arr_strs(fv) { .Some(fs) => !fs.is_empty() && fs.all(|f| !mono_kit.is_js_blank(f)), .None => false }, .None => false }
+        let w_ok = match mono_settings.obj_get(env, "width") { .Some(v) => match mono_settings.as_js_safe_int(v) { .Some(n) => n > 0i64, .None => false }, .None => false }
+        let h_ok = match mono_settings.obj_get(env, "height") { .Some(v) => match mono_settings.as_js_safe_int(v) { .Some(n) => n > 0i64, .None => false }, .None => false }
+        need_screen(env.is_object() && mono_settings.str_in(mono_kit.json_str(env, "platform") ?? "", ["browser", "simulator"])
+            && is_nonblank_opt(mono_settings.obj_get(env, "engine")) && is_nonblank_opt(mono_settings.obj_get(env, "theme"))
+            && is_nonblank_opt(mono_settings.obj_get(env, "frozenTime")) && is_valid_js_date(mono_kit.json_str(env, "frozenTime") ?? "")
+            && fonts_ok && w_ok && h_ok, "pin the capture environment for $name")?
+        let visual_v = mono_settings.obj_get(entry, "differences") ?? std.json.Value.Null
+        need_screen(visual_v.is_array(), "record the visual comparison for $name, even when it matches")?
+        let (ev_files, automated): (Vec<str>, Vec<ScreenDiff>) = ([approved_png, screenshot], [])
+        if approved is .Some(ap) {
+            let build_file = check_evidence_file(mono_settings.obj_get(entry, "composition"), evidence_root)?
+            let comp_path = std.path.join_in(.Posix, design.directory, "${name[0u64..(name.len() - 4u64)]}.json")
+            need_screen(mono_kit.realpath_existing(build_file)? != mono_kit.realpath_existing(comp_path)?, "build composition must be extracted separately")?
+            let paper = design.tool == .Some("paper") || design.tool == .Some("page") || mono_settings.has_path(ap, "source.paper_file") || mono_kit.json_str(ap, "tool") == .Some("paper")
+            for d in compare_screen_composition(ap, mono_kit.read_json(build_file)?, paper)? { automated.push(d.clone()) }
+            ev_files.push(comp_path); ev_files.push(build_file)
+        }
+        let cb = std.json.object()
+        cb.push("issue", mono_settings.jstr(design.issue)); cb.push("screen", mono_settings.jstr(screen))
+        cb.push("state", mono_settings.jstr(state)); cb.push("image", mono_settings.jstr(name))
+        cb.push("environment", env); cb.push("evidence", str_vec_to_json(ev_files))
+        let comparison = cb.finish()
+        if approved.is_none() { res_notes.push(mono_kit.json_set_field(comparison.clone(), "description", mono_settings.jstr("Старая папка без состава: сверка только по картинкам."))?) }
+        let visual_list: Vec<(str, Option<str>, str, str)> = []
+        for i in 0u64..visual_v.len() {
+            let f = mono_settings.list_at(visual_v, i) ?? std.json.Value.Null
+            let (f_pt, f_desc, f_kind) = (mono_kit.json_str(f, "point") ?? "", mono_kit.json_str(f, "description") ?? "", mono_kit.json_str(f, "kind") ?? "")
+            let cp_ok = match mono_settings.obj_get(f, "compositionPoint") { .None => true, .Some(cp) => f_kind == "visible" && is_nonblank_opt(.Some(cp)) }
+            need_screen(f.is_object() && !mono_kit.is_js_blank(f_pt) && !mono_kit.is_js_blank(f_desc) && cp_ok && (f_kind == "visible" || mono_settings.str_in(f_kind, SCREEN_NOISE)), "invalid visual finding for $name")?
+            visual_list.push((f_pt, mono_kit.json_str(f, "compositionPoint"), f_kind, f_desc))
+        }
+        let (vis_order, vis_origin, vis_sources, uniq_noise) = (Vec.new<str>(), Map.new<str, str>(), Map.new<str, Vec<(str, str, str)>>(), Set.new<str>())
+        for d in automated { add_screen_finding(screen, state, comparison, "composition", d.point, .None, d.kind, d.description, mut uniq_noise, mut res_noise, mut vis_order, mut vis_origin, mut vis_sources)? }
+        for v in visual_list { add_screen_finding(screen, state, comparison, "visual", v.0, v.1, v.2, v.3, mut uniq_noise, mut res_noise, mut vis_order, mut vis_origin, mut vis_sources)? }
+        for pt in vis_order {
+            let (uniq_d, seen_d, src_objs): (Vec<str>, Set<str>, Vec<std.json.Value>) = ([], Set.new<str>(), [])
+            for s in vis_sources.lookup(pt) ?? [] {
+                if seen_d.insert(s.2.clone()) { uniq_d.push(s.2.clone()) }
+                let sb = std.json.object(); sb.push("origin", mono_settings.jstr(s.0)); sb.push("point", mono_settings.jstr(s.1)); sb.push("description", mono_settings.jstr(s.2))
+                src_objs.push(sb.finish())
+            }
+            let desc = std.text.join(uniq_d, " ")
+            let row = build_finding_row(comparison, pt, "visible", desc, vis_origin.lookup(pt) ?? "composition", move Option.Some(move src_objs))
+            if approved_keys.contains(screen_finding_key(screen, pt, desc)?) { res_accepted.push(move row) } else { res_holding.push(move row) }
+        }
+        res_screens.push(move comparison)
+    }
+    if !res_holding.is_empty() {
+        let (matched_k, checked_sc, seen_u) = (Set.new<str>(), Set.new<str>(), Set.new<str>())
+        for a in res_accepted { let _ = matched_k.insert(screen_finding_key_row(a)?) }
+        for s in res_screens { if mono_kit.json_str(s, "screen") is .Some(sc) { let _ = checked_sc.insert(sc) } }
+        for entry in accepted {
+            if mono_kit.json_str(entry, "decision") != .Some("accept") { continue }
+            if mono_settings.obj_get(entry, "issue") is .Some(iv) { if iv != mono_settings.jstr(design.issue) { continue } }
+            if !checked_sc.contains(mono_kit.json_str(entry, "screen") ?? "") { continue }
+            let key = screen_finding_key_row(entry)?
+            if matched_k.contains(key) || !seen_u.insert(move key) { continue }
+            let ub = std.json.object(); ub.push("screen", jget(entry, "screen")); ub.push("point", jget(entry, "point")); ub.push("description", jget(entry, "description"))
+            res_unmatched.push(ub.finish())
+        }
+    }
+    let out = std.json.object()
+    out.push("screens", mono_settings.json_list(move res_screens)); out.push("holding", mono_settings.json_list(move res_holding))
+    out.push("noise", mono_settings.json_list(move res_noise)); out.push("accepted", mono_settings.json_list(move res_accepted))
+    out.push("unmatchedAccepted", mono_settings.json_list(move res_unmatched)); out.push("notes", mono_settings.json_list(move res_notes))
+    out.finish()
+}
+
+// Outer SHA-256 over the raw 32-byte SHA-256 digest of each evidence file.
+pub fn screen_capture_digest(comparison: std.json.Value) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let raw = std.bytes.Bytes.new()
+    for screen in opt_rows(comparison, "screens", "screen comparison")? {
+        for ev in opt_rows(screen, "evidence", "screen comparison")? {
+            let inner = std.crypto.sha256(mono_kit.read_bytes(ev.as_str() ?? "")?.view_of())
+            for i in 0u64..32u64 { raw.push_byte(inner[i]) }
+        }
+    }
+    mono_kit.sha256_bytes(raw.view_of())
+}
+
+// --- Screen remarks & refinement rounds (scripts/qa-remarks.mjs) ---
+
+pub fn accepted_screen_remarks(root: str, issue: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let out: Vec<std.json.Value> = []
+    for row in read_remarks(root, issue)? { if mono_kit.json_str(row, "status") == .Some("принято") { out.push(row.clone()) } }
+    out
+}
+
+priv fn latest_screen_design(root: str, issue: str) -> Option<ScreenDesign> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let manifests: Vec<(u64, str)> = []
+    let direct = path_of(root, ["qa", issue.clone(), "design-snapshot", "design.json"])
+    if mono_kit.exists_follow(direct) { manifests.push((18_446_744_073_709_551_615u64, direct)) }
+    let ddir = std.path.join_in(.Posix, root, "dispatch")
+    match (try std.sys.Fs.list(ddir)) {
+        .Ok(entries) => {
+            let re = mono_kit.compile_re("^$issue-a([1-9][0-9]*)$")?
+            for i in 0u64..entries.len() {
+                let name = entries[i].name
+                if re.captures(name) is .Some(c) {
+                    let full = std.path.join_in(.Posix, ddir, name)
+                    if match mono_kit.lstat_opt(full) { .Some(st) => st.kind == std.sys.FileKind.Dir, .None => false } {
+                        let num: Option<u64> = try std.num.parse_u64(c.text(name, 1u64) ?? "")
+                        if num is .Some(n) { manifests.push((n, path_of(full, ["snapshot", "design.json"]))) }
+                    }
+                }
+            }
+        },
+        .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => (),
+        .Err(e) => fail mono_kit.io_err(e),
+    }
+    manifests.sort_by(|a: (u64, str), b: (u64, str)| if b.0 < a.0 { std.Ordering.Less } else if b.0 > a.0 { std.Ordering.Greater } else { std.Ordering.Equal })
+    for (_, m) in manifests { if (try read_screen_design(m, .Some(issue.clone()))) is .Ok(d) { return .Some(move d) } }
+    .None
+}
+
+priv fn screen_point_warning(root: str, issue: str, ledger: std.json.Value, screen: str, point: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    for e in opt_rows(ledger, "remarks", "remarks")? {
+        if mono_kit.json_str(e, "status") == .Some("принято") && mono_kit.json_str(e, "screen") == .Some(screen.clone()) && mono_kit.json_str(e, "point") == .Some(point.clone()) { return .None }
+    }
+    let (round_pts, round_sc) = (Map.new<str, Vec<str>>(), Vec.new<str>())
+    for e in opt_rows(ledger, "screenRounds", "remarks")? {
+        let sc = mono_kit.json_str(e, "screen") ?? ""
+        if mono_kit.is_js_blank(sc) { continue }
+        let .Some(hv) = arr_field(e, "holding") else { continue }
+        let (pts, seen) = (Vec.new<str>(), Set.new<str>())
+        for i in 0u64..hv.len() {
+            if mono_settings.list_at(hv, i) is .Some(rv) {
+                if rv.as_str() is .Some(raw) {
+                    if (try std.json.Value.parse(raw)) is .Ok(p) {
+                        if p.is_array() { if mono_settings.list_at(p, 1u64) is .Some(p1) { if p1.as_str() is .Some(ps) { if !mono_kit.is_js_blank(ps) && seen.insert(ps.clone()) { pts.push(ps) } } } }
+                    }
+                }
+            }
+        }
+        if !pts.is_empty() { if !round_pts.contains(sc) { round_sc.push(sc.clone()) }; round_pts.insert(sc, move pts) }
+    }
+    let design_by = match latest_screen_design(root, issue)? { .Some(d) => design_screen_points(d)?, .None => Map.new<str, Vec<str>>() }
+    let (holding, dpts) = (round_pts.lookup(screen) ?? [], design_by.lookup(screen) ?? [])
+    if holding.contains(point) || dpts.contains(point) { return .None }
+    let cands = if !holding.is_empty() { holding } else { dpts }
+    if !cands.is_empty() {
+        let (clean, ranked) = (mono_kit.trim_js(point), Vec.new<(u64, u64, str)>())
+        for i in 0u64..cands.len() {
+            let c = cands[i]
+            ranked.push(((if c.ends_with("/$clean") { 0u64 } else { 2u64 }) + (if c.contains(clean) { 0u64 } else { 1u64 }), i, c.clone()))
+        }
+        ranked.sort_by(|a: (u64, u64, str), b: (u64, u64, str)| if a.0 != b.0 { if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater } } else if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal })
+        let top: Vec<str> = []
+        for i in 0u64..std.num.min(8u64, ranked.len()) { top.push(ranked[i].2.clone()) }
+        let extra = if ranked.len() > 8u64 { " … (всего ${ranked.len()})" } else { "" }
+        return .Some("Предупреждение: точка \"$point\" не найдена в последнем снимке экрана \"$screen\" (ожидается вид <state>/<point>); подходящие точки: ${std.text.join(top, ", ")}$extra")
+    }
+    let (known, seen_sc) = (Vec.new<str>(), Set.new<str>())
+    for sc in round_sc { if seen_sc.insert(sc.clone()) { known.push(sc.clone()) } }
+    for sc in design_by.keys_view() { if seen_sc.insert(sc.clone()) { known.push(sc.clone()) } }
+    if !known.is_empty() {
+        let top: Vec<str> = []
+        for i in 0u64..std.num.min(8u64, known.len()) { top.push(known[i].clone()) }
+        return .Some("Предупреждение: экран \"$screen\" не найден в последнем снимке задачи $issue (ожидается точка вида <state>/<point>); доступные экраны: ${std.text.join(top, ", ")}")
+    }
+    .Some("Предупреждение: для задачи $issue нет последнего снимка экрана — точка \"$point\" для экрана \"$screen\" записана без сверки (используйте вид <state>/<point>).")
+}
+
+pub fn accept_screen_remark(root: str, issue: str, opts: ScreenAcceptOptions) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError } {
+    need_remarks(!mono_kit.is_js_blank(opts.screen) && !mono_kit.is_js_blank(opts.point) && !mono_kit.is_js_blank(opts.description) && !mono_kit.is_js_blank(opts.reason) && mono_settings.str_in(opts.decision, ["accept", "update-design"]), "screen, point, description, decision and reason are required")?
+    let link = opts.link ?? ""
+    need_remarks(opts.decision != "update-design" || (link.starts_with("https://") && link.len() > 8u64 && !has_js_whitespace(link)), "updated working file needs the screen link")?
+    let resolved_root = mono_kit.resolve_abs(root)?
+    with_task_mutex(resolved_root, issue, || {
+        let ledger = read_ledger(resolved_root, issue)?
+        let remarks = opt_rows(ledger, "remarks", "remarks")?
+        let rb = std.json.object()
+        rb.push("screen", mono_settings.jstr(opts.screen)); rb.push("point", mono_settings.jstr(opts.point))
+        rb.push("description", mono_settings.jstr(opts.description)); rb.push("status", mono_settings.jstr("принято"))
+        rb.push("decision", mono_settings.jstr(opts.decision)); rb.push("reason", mono_settings.jstr(opts.reason))
+        if !link.is_empty() { rb.push("link", mono_settings.jstr(link)) }
+        let row = rb.finish()
+        let key = screen_finding_key(opts.screen, opts.point, opts.description)?
+        for entry in remarks { if mono_kit.json_str(entry, "status") == .Some("принято") && screen_finding_key_row(entry)? == key { return entry.clone() } }
+        let warning = screen_point_warning(resolved_root, issue, ledger, opts.screen, opts.point)?
+        remarks.push(row.clone())
+        write_remarks(resolved_root, issue, move ledger, move remarks)?
+        match warning { .Some(w) => mono_kit.json_set_field(move row, "warning", mono_settings.jstr(w))?, .None => row }
+    })?
+}
+
+priv fn str_rows(obj: std.json.Value, key: str) -> Vec<str> fails { mono_kit.CmdError } {
+    let out: Vec<str> = []
+    for v in opt_rows(obj, key, "remarks")? { if v.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+priv fn screen_round_status_inner(root: str, issue: str, head: str, comparison: std.json.Value, record: bool, accepted: Vec<std.json.Value>) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let ledger = read_ledger(root, issue)?
+    let (progress, p_order) = (Map.new<str, std.json.Value>(), Vec.new<str>())
+    for row in opt_rows(ledger, "screenRounds", "remarks")? {
+        if mono_kit.json_str(row, "screen") is .Some(sc) { if !progress.contains(sc) { p_order.push(sc.clone()) }; progress.insert(sc, row.clone()) }
+    }
+    let accepted_keys = Set.new<str>()
+    for a in accepted { let _ = accepted_keys.insert(screen_finding_key_row(a)?) }
+    for r in opt_rows(ledger, "remarks", "remarks")? { if mono_kit.json_str(r, "status") == .Some("принято") { let _ = accepted_keys.insert(screen_finding_key_row(r)?) } }
+    let (blocked, b_order) = (Map.new<str, Vec<str>>(), Vec.new<str>())
+    for row in opt_rows(comparison, "holding", "remarks")? {
+        let sc = mono_kit.json_str(row, "screen") ?? ""
+        let ks = match blocked.lookup(sc) { .Some(k) => k, .None => { b_order.push(sc.clone()); [] } }
+        ks.push(screen_finding_key_row(row)?); blocked.insert(sc, move ks)
+    }
+    let (changed, seen_sc) = (false, Set.new<str>())
+    for row in opt_rows(comparison, "screens", "remarks")? {
+        let sc = mono_kit.json_str(row, "screen") ?? ""
+        if !seen_sc.insert(sc.clone()) { continue }
+        let (holding, prior) = (blocked.lookup(sc) ?? [], progress.lookup(sc))
+        if prior.is_none() && holding.is_empty() { continue }
+        let seen_heads = match prior { .Some(p) => str_rows(p, "heads")?, .None => [] }
+        if seen_heads.contains(head) && (seen_heads.is_empty() || seen_heads[seen_heads.len() - 1u64] != head) { continue }
+        let fresh = !seen_heads.contains(head)
+        let prior_h = match prior { .Some(p) => str_rows(p, "holding")?, .None => [] }
+        let prior_r = match prior { .Some(p) => mono_settings.as_js_safe_int(jget(p, "rounds")) ?? 0i64, .None => 0i64 }
+        let rounds = std.num.min(REFINEMENT_LIMIT, prior_r + (if fresh && prior_h.any(|k| !accepted_keys.contains(k)) { 1i64 } else { 0i64 }))
+        if fresh || holding != prior_h {
+            let next_h = seen_heads.clone(); if fresh { next_h.push(head.clone()) }
+            let nb = std.json.object()
+            nb.push("screen", mono_settings.jstr(sc)); nb.push("heads", str_vec_to_json(next_h))
+            nb.push("rounds", std.json.Value.from_i64(rounds)); nb.push("holding", str_vec_to_json(holding))
+            if !progress.contains(sc) { p_order.push(sc.clone()) }
+            progress.insert(sc, nb.finish()); changed = true
+        }
+    }
+    if record && changed {
+        let sr: Vec<std.json.Value> = []
+        for sc in p_order { if progress.lookup(sc) is .Some(v) { sr.push(v) } }
+        let dir = ensure_folder(root, ["qa", issue.clone()])?
+        mono_kit.write_atomic_json(path_of(dir, ["remarks.json"]), mono_kit.json_set_field(move ledger, "screenRounds", mono_settings.json_list(move sr))?)?
+    }
+    let decisions: Vec<std.json.Value> = []
+    for sc in b_order {
+        let rounds = match progress.lookup(sc) { .Some(p) => mono_settings.as_js_safe_int(jget(p, "rounds")) ?? 0i64, .None => 0i64 }
+        if rounds >= REFINEMENT_LIMIT {
+            let db = std.json.object()
+            db.push("screen", mono_settings.jstr(sc)); db.push("rounds", std.json.Value.from_i64(rounds))
+            db.push("outcomes", str_vec_to_json(["fix-code", "update-design", "accept"]))
+            db.push("recommendation", mono_settings.jstr("Исправить код по утверждённому экрану, если отличие не меняет согласованное решение."))
+            decisions.push(db.finish())
+        }
+    }
+    decisions
+}
+
+pub fn screen_round_status(root: str, issue: str, head: str, comparison: std.json.Value, record: bool = false, accepted: Vec<std.json.Value> = []) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError } {
+    need_remarks(is_sha40(head), "refinement rounds need a full head")?
+    if record { with_task_mutex(root, issue, || screen_round_status_inner(root, issue, head, comparison, record, accepted)?)? }
+    else { screen_round_status_inner(root, issue, head, comparison, record, accepted)? }
+}
+
+// --- Direct screen-items and screen-check (scripts/orchestrator/qa.mjs) ---
+
+priv fn ensure_direct_dir(root: str, issue: str, folder: str) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if !root.starts_with("/") { fail mono_kit.err("QA: absolute --root required") }
+    if !is_issue_key(issue) { fail mono_kit.err("QA: valid --issue KEY required") }
+    let dir = path_of(std.path.normalize_in(.Posix, root), ["qa", issue.clone(), folder.clone()])
+    mono_kit.durable_dir(dir)?
+    dir
+}
+
+priv fn valid_direct_screen_items(items_opt: Option<std.json.Value>) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
+    let .Some(items) = items_opt else { fail mono_kit.err("screen check: the list needs items") }
+    if !items.is_array() || items.len() == 0u64 { fail mono_kit.err("screen check: the list needs items") }
+    let (ids, out) = (Set.new<str>(), Vec.new<std.json.Value>())
+    for i in 0u64..items.len() {
+        let item = mono_settings.list_at(items, i) ?? std.json.Value.Null
+        let id = mono_kit.json_str(item, "id") ?? ""
+        if !item.is_object() || mono_kit.is_js_blank(id) || !ids.insert(id.clone()) { fail mono_kit.err("screen check: each item needs a unique id") }
+        let (artboard, mode, exp) = (mono_kit.json_str(item, "artboard") ?? "", mono_kit.json_str(item, "mode") ?? "", mono_kit.json_str(item, "expectation") ?? "")
+        if mono_kit.is_js_blank(artboard) || mono_kit.is_js_blank(mode) || mono_kit.is_js_blank(exp) { fail mono_kit.err("screen check: item $id needs artboard, mode and expectation") }
+        let (source, kind_opt) = (mono_kit.json_str(item, "source") ?? "", mono_settings.obj_get(item, "kind"))
+        let kind_s = match kind_opt { .Some(v) => v.as_str() ?? "", .None => "" }
+        if source == "design" { if !mono_settings.str_in(kind_s, SCREEN_KINDS) { fail mono_kit.err("screen check: design item $id needs kind look, action, value or state") } }
+        else if source != "task" || kind_opt.is_some() { fail mono_kit.err("screen check: item $id must be a design item with kind or a task item without kind") }
+        let b = std.json.object()
+        b.push("id", mono_settings.jstr(id)); b.push("source", mono_settings.jstr(source))
+        if !kind_s.is_empty() { b.push("kind", mono_settings.jstr(kind_s)) }
+        b.push("artboard", mono_settings.jstr(artboard)); b.push("mode", mono_settings.jstr(mode)); b.push("expectation", mono_settings.jstr(exp))
+        if mono_settings.obj_get(item, "image") is .Some(img) { b.push("image", img) }
+        out.push(b.finish())
+    }
+    out
+}
+
+priv fn direct_item_identity(item: std.json.Value) -> str fails { mono_kit.CmdError } {
+    let b = std.json.object()
+    for k in ["id", "source", "kind", "artboard", "mode", "expectation"] { b.push(k, jget(item, k)) }
+    if mono_settings.obj_get(item, "image") is .Some(img) { b.push("image", img) }
+    mono_kit.digest_json(b.finish())?
+}
+
+priv fn resolve_saved_screen_design(list: std.json.Value, design_path: Option<str>, issue: str) -> Option<ScreenDesign> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let saved_opt = mono_settings.obj_get(list, "design")
+    let resolved_arg: Option<str> = match design_path { .Some(d) => if !d.is_empty() { .Some(mono_kit.resolve_abs(d)?) } else { .None }, .None => .None }
+    if !is_js_truthy_opt(saved_opt) {
+        if resolved_arg.is_some() { fail mono_kit.err("screen check: screen-items was saved without --design; save screen-items with --design first") }
+        return .None
+    }
+    let saved = saved_opt ?? std.json.Value.Null
+    let manifest_raw = mono_kit.json_str(saved, "manifest") ?? ""
+    if mono_kit.is_js_blank(manifest_raw) || !manifest_raw.starts_with("/") { fail mono_kit.err("screen check: saved design binding is missing a valid manifest path") }
+    let saved_manifest = std.path.normalize_in(.Posix, manifest_raw)
+    if resolved_arg is .Some(arg) { if arg != saved_manifest { fail mono_kit.err("screen check: --design differs from the design saved with screen-items") } }
+    let design = read_screen_design(saved_manifest, .Some(issue.clone()))?
+    if mono_settings.obj_get(saved, "recordId") is .Some(sr) { if sr != mono_settings.jstr(design.record_id) { fail mono_kit.err("screen check: saved design manifest changed since screen-items") } }
+    if mono_settings.obj_get(saved, "images") is .Some(si) { if mono_kit.canonical_json(mono_settings.jstr(design.images))? != mono_kit.canonical_json(si)? { fail mono_kit.err("screen check: saved design manifest changed since screen-items") } }
+    .Some(move design)
+}
+
+pub fn record_direct_screen_items(root: str, issue: str, head: str, items_file: str, design_path: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError } {
+    if !is_sha40(head) { fail mono_kit.err("screen check: head must be a full commit SHA") }
+    let dir = ensure_direct_dir(root, issue, "screen-check")?
+    let resolved_root = std.path.normalize_in(.Posix, root)
+    let raw = mono_kit.read_json(mono_kit.resolve_abs(items_file)?)?
+    let items_in: Option<std.json.Value> = if raw.is_array() { .Some(raw.clone()) } else { mono_settings.obj_get(raw, "items") }
+    let list = valid_direct_screen_items(items_in)?
+    let resolved_design: Option<str> = match design_path { .Some(d) => if !d.is_empty() { .Some(mono_kit.resolve_abs(d)?) } else { .None }, .None => .None }
+    let recheck: Vec<str> = []
+    if raw.is_object() {
+        if arr_field(raw, "recheck") is .Some(rv) {
+            for i in 0u64..rv.len() {
+                let .Some(id) = (mono_settings.list_at(rv, i) ?? std.json.Value.Null).as_str() else { fail mono_kit.err("screen check: recheck must name items of the list") }
+                recheck.push(move id)
+            }
+        }
+    }
+    let id_set = Set.new<str>()
+    for item in list { if mono_kit.json_str(item, "id") is .Some(id) { let _ = id_set.insert(id) } }
+    for id in recheck { if !id_set.contains(id) { fail mono_kit.err("screen check: recheck must name items of the list") } }
+    let file = std.path.join_in(.Posix, dir, "$head.items.json")
+    with_task_mutex(resolved_root, issue, || {
+        if mono_kit.exists_follow(std.path.join_in(.Posix, dir, "$head.json")) { fail mono_kit.err("screen check: this head already has a result; its list is fixed") }
+        let prior: Option<std.json.Value> = if mono_kit.exists_follow(file) { .Some(mono_kit.read_json(file)?) } else { .None }
+        let (design, saved_design): (Option<ScreenDesign>, Option<std.json.Value>) = if resolved_design is .Some(rd) {
+            let d = read_screen_design(rd, .Some(issue.clone()))?
+            let sb = std.json.object(); sb.push("manifest", mono_settings.jstr(rd)); sb.push("recordId", mono_settings.jstr(d.record_id)); sb.push("images", mono_settings.jstr(d.images))
+            (.Some(move d), .Some(sb.finish()))
+        } else if prior is .Some(p) && is_js_truthy_opt(mono_settings.obj_get(p, "design")) {
+            (resolve_saved_screen_design(p, .None, issue)?, mono_settings.obj_get(p, "design"))
+        } else { (.None, .None) }
+        let raw_files: Option<std.json.Value> = if raw.is_object() { mono_settings.obj_get(raw, "files") } else { .None }
+        let final_files: Option<Vec<str>> = if design is .Some(d) {
+            let prior_f: Option<std.json.Value> = match prior { .Some(p) => mono_settings.obj_get(p, "files"), .None => .None }
+            let picked = selected_screen_files(d, if raw_files.is_some() { raw_files } else { prior_f }, true)?
+            for item in list {
+                if mono_settings.obj_get(item, "image") is .Some(iv) {
+                    if !(match iv.as_str() { .Some(img) => picked.contains(img), .None => false }) { fail mono_kit.err("screen check: item image must name a selected PNG") }
+                }
+            }
+            .Some(move picked)
+        } else {
+            if raw_files.is_some() { fail mono_kit.err("screen check: selected files need --design") }
+            .None
+        }
+        let (uniq_r, seen_r) = (Vec.new<str>(), Set.new<str>())
+        for r in recheck { if seen_r.insert(r.clone()) { uniq_r.push(r.clone()) } }
+        let list_v = mono_settings.json_list(list.clone())
+        let dig = match final_files {
+            .None => mono_kit.digest_json(list_v)?,
+            .Some(fs) => { let db = std.json.object(); db.push("items", list_v); db.push("files", str_vec_to_json(fs)); mono_kit.digest_json(db.finish())? },
+        }
+        let out = std.json.object()
+        out.push("head", mono_settings.jstr(head)); out.push("issue", mono_settings.jstr(issue)); out.push("items", mono_settings.json_list(list.clone()))
+        if final_files is .Some(fs) { out.push("files", str_vec_to_json(fs)) }
+        if saved_design is .Some(sd) { out.push("design", sd) }
+        out.push("digest", mono_settings.jstr(dig)); out.push("recheck", str_vec_to_json(uniq_r)); out.push("savedAt", mono_settings.jstr(now_iso_utc()))
+        mono_kit.write_atomic_json(file, out.finish())?
+        file.clone()
+    })?
+}
+
+priv enum ScreenCheckWrite { Done { payload: std.json.Value }, RetryLocks { needed: Vec<str> } }
+
+priv fn run_direct_findings_write(opts: DirectScreenCheckOptions, resolved_root: str, file: str, items_path: str, held_locks: Vec<str>) -> ScreenCheckWrite needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError } {
+    if !mono_kit.exists_follow(items_path) { fail mono_kit.err("screen check: no saved list of screen items for this head; save it with screen-items, or use --outcome") }
+    let list = mono_kit.read_json(items_path)?
+    if !list.is_object() || !(mono_settings.obj_get(list, "items") ?? std.json.Value.Null).is_array() {
+        fail mono_kit.err("screen check: saved items list is invalid")
+    }
+    let design = resolve_saved_screen_design(list, opts.design, opts.issue)?
+    if design is .Some(d) {
+        let needed: Vec<str> = [opts.issue.clone()]
+        for k in screen_remark_issues(d) { if !needed.contains(k) { needed.push(k.clone()) } }
+        if needed.any(|k| !held_locks.contains(k)) { return ScreenCheckWrite.RetryLocks { needed } }
+    }
+    let list_items = opt_rows(list, "items", "screen check")?
+    let by_id = Map.new<str, std.json.Value>()
+    for item in list_items { if mono_kit.json_str(item, "id") is .Some(id) { by_id.insert(id, item.clone()) } }
+    let parsed_findings = mono_kit.read_json(mono_kit.resolve_abs(opts.findings ?? "")?)?
+    let entries_v = if parsed_findings.is_array() { parsed_findings.clone() } else { mono_settings.obj_get(parsed_findings, "items") ?? std.json.Value.Null }
+    if !entries_v.is_array() { fail mono_kit.err("screen check: findings need an items list") }
+    let (entries, seen) = (Vec.new<std.json.Value>(), Set.new<str>())
+    for i in 0u64..entries_v.len() {
+        let entry = mono_settings.list_at(entries_v, i) ?? std.json.Value.Null
+        let eid = mono_kit.json_str(entry, "id") ?? "undefined"
+        let item_opt: Option<std.json.Value> = if mono_kit.json_str(entry, "id") is .Some(id) { by_id.lookup(id) } else { .None }
+        let .Some(item) = item_opt else { fail mono_kit.err("screen check: finding $eid is not on the saved list") }
+        if !seen.insert(eid.clone()) { fail mono_kit.err("screen check: finding $eid is given twice") }
+        let (outc, kind) = (mono_kit.json_str(entry, "outcome") ?? "", mono_kit.json_str(item, "kind") ?? "")
+        if !mono_settings.str_in(outc, SCREEN_ITEM_OUTCOMES) { fail mono_kit.err("screen check: finding $eid needs outcome ${std.text.join(SCREEN_ITEM_OUTCOMES.to_vec(), ", ")}") }
+        if outc == "remark" && kind != "look" { fail mono_kit.err("screen check: $eid is not a look item; a difference there holds") }
+        if design.is_some() && outc == "remark" { fail mono_kit.err("screen check: put look findings in the screen comparison with visible or a named noise kind") }
+        if design.is_none() && outc == "holds" && kind == "look" { fail mono_kit.err("screen check: look item $eid never holds; it is a remark") }
+        if outc == "stand-gap" && kind != "look" && kind != "state" { fail mono_kit.err("screen check: stand-gap only on a look or state item ($eid)") }
+        let ev_files: Vec<str> = match mono_settings.obj_get(entry, "evidence") {
+            .None => [],
+            .Some(ev) => if ev.is_null() { [] } else {
+                let .Some(fs) = mono_settings.arr_strs(ev) else { fail mono_kit.err("screen check: finding $eid evidence must be existing absolute files") }
+                for f in fs { if mono_kit.is_js_blank(f) || !f.starts_with("/") || !mono_kit.is_file_follow(f) { fail mono_kit.err("screen check: finding $eid evidence must be existing absolute files") } }
+                move fs
+            },
+        }
+        if mono_settings.str_in(outc, ["passed", "holds", "remark", "stand-gap"]) && ev_files.is_empty() { fail mono_kit.err("screen check: $outc $eid needs evidence") }
+        if mono_settings.str_in(outc, ["holds", "remark"]) && !is_nonblank_opt(mono_settings.obj_get(entry, "actual")) { fail mono_kit.err("screen check: $outc $eid needs what was seen (actual)") }
+        if mono_settings.str_in(outc, ["blocked", "transient", "stand-gap"]) && !is_nonblank_opt(mono_settings.obj_get(entry, "reason")) { fail mono_kit.err("screen check: $outc $eid needs a reason") }
+        entries.push(move entry)
+    }
+    let now = now_iso_utc()
+    let same: Option<std.json.Value> = if mono_kit.exists_follow(file) { .Some(mono_kit.read_json(file)?) } else { .None }
+    if same is .Some(sm) {
+        if !(mono_settings.obj_get(sm, "results") ?? std.json.Value.Null).is_array() || mono_settings.obj_get(sm, "items") != mono_settings.obj_get(list, "digest") {
+            fail mono_kit.err("screen check: this head already has a result of another list")
+        }
+    }
+    let results = Map.new<str, std.json.Value>()
+    if same is .Some(sm) { for row in opt_rows(sm, "results", "screen check")? { if mono_kit.json_str(row, "id") is .Some(id) { results.insert(id, row.clone()) } } }
+    for entry in entries {
+        let eid = mono_kit.json_str(entry, "id") ?? ""
+        if results.lookup(eid) is .Some(prev) { if mono_settings.str_in(mono_kit.json_str(prev, "outcome") ?? "", SCREEN_FINAL) { fail mono_kit.err("screen check: $eid already has a result on this head; a check of the same head covers only items without one") } }
+    }
+    let fresh: Vec<std.json.Value> = []
+    for entry in entries {
+        let eid = mono_kit.json_str(entry, "id") ?? ""
+        let item = by_id.lookup(eid) ?? std.json.Value.Null
+        let rb = std.json.object()
+        rb.push("id", mono_settings.jstr(eid)); rb.push("source", jget(item, "source"))
+        if mono_kit.json_str(item, "kind") is .Some(k) { if !k.is_empty() { rb.push("kind", mono_settings.jstr(k)) } }
+        rb.push("artboard", jget(item, "artboard")); rb.push("mode", jget(item, "mode")); rb.push("expectation", jget(item, "expectation"))
+        rb.push("identity", mono_settings.jstr(direct_item_identity(item)?)); rb.push("outcome", jget(entry, "outcome"))
+        if mono_kit.json_str(entry, "actual") is .Some(a) { if !a.is_empty() { rb.push("actual", mono_settings.jstr(a)) } }
+        if mono_kit.json_str(entry, "reason") is .Some(r) { if !r.is_empty() { rb.push("reason", mono_settings.jstr(r)) } }
+        let ev = match mono_settings.obj_get(entry, "evidence") { .Some(v) => if v.is_null() { mono_settings.empty_list() } else { v }, .None => mono_settings.empty_list() }
+        rb.push("evidence", ev); rb.push("head", mono_settings.jstr(opts.head)); rb.push("checkedAt", mono_settings.jstr(now))
+        let row = rb.finish()
+        results.insert(eid, row.clone()); fresh.push(move row)
+    }
+    let ordered: Vec<std.json.Value> = []
+    for item in list_items { if mono_kit.json_str(item, "id") is .Some(id) { if results.lookup(id) is .Some(r) { ordered.push(move r) } } }
+    let pf_comp: Option<std.json.Value> = if parsed_findings.is_object() { mono_settings.obj_get(parsed_findings, "comparison") } else { .None }
+    if design.is_none() && pf_comp.is_some() { fail mono_kit.err("screen check: comparison has no approved design") }
+    let same_comp: Option<std.json.Value> = match same { .Some(sm) => mono_settings.obj_get(sm, "comparison"), .None => .None }
+    if is_js_truthy_opt(same_comp) && is_js_truthy_opt(pf_comp) && mono_kit.canonical_json(same_comp ?? std.json.Value.Null)? != mono_kit.canonical_json(pf_comp ?? std.json.Value.Null)? {
+        fail mono_kit.err("screen check: the comparison is already recorded on this head")
+    }
+    let comp_input = nullish_coalesce(same_comp, pf_comp)
+    let has_comp = is_js_truthy_opt(comp_input)
+    let accepted: Vec<std.json.Value> = []
+    if design is .Some(d) && has_comp {
+        for key in screen_remark_issues(d) {
+            for row in accepted_screen_remarks(resolved_root, key)? {
+                accepted.push(if key != opts.issue { mono_kit.json_set_field(row.clone(), "issue", mono_settings.jstr(key))? } else { row.clone() })
+            }
+        }
+    }
+    let comparison: Option<std.json.Value> = if design is .Some(d) && has_comp {
+        let selected = selected_screen_files(d, mono_settings.obj_get(list, "files"), true)?
+        let gaps = Set.new<str>()
+        for row in ordered {
+            if mono_kit.json_str(row, "outcome") == .Some("stand-gap") && is_nonblank_opt(mono_settings.obj_get(row, "reason")) && !opt_rows(row, "evidence", "screen check")?.is_empty() {
+                if mono_kit.json_str(row, "id") is .Some(id) { let _ = gaps.insert(id) }
+            }
+        }
+        let stand_gaps = list_items.filter(|it| { let k = mono_kit.json_str(it, "kind") ?? ""; (k == "look" || k == "state") && gaps.contains(mono_kit.json_str(it, "id") ?? "") })
+        .Some(compare_screens(d, comp_input ?? std.json.Value.Null, opts.head, accepted, .Some(path_of(resolved_root, ["qa", opts.issue.clone(), opts.head.clone()])), .Some(str_vec_to_json(selected)), stand_gaps)?)
+    } else { .None }
+    let capture_digest: Option<str> = match comparison { .Some(c) => .Some(screen_capture_digest(c)?), .None => .None }
+    if same is .Some(sm) { if is_js_truthy_opt(same_comp) && mono_kit.json_str(sm, "captureDigest") != capture_digest { fail mono_kit.err("screen check: the recorded screen evidence changed") } }
+    let by_res = Map.new<str, std.json.Value>()
+    for row in ordered { if mono_kit.json_str(row, "id") is .Some(id) { by_res.insert(id, row.clone()) } }
+    let (unfinished, holding): (Vec<str>, Vec<str>) = ([], [])
+    let single_file: str = match mono_settings.obj_get(list, "files") { .Some(fv) => match mono_settings.arr_strs(fv) { .Some(fs) => if fs.len() == 1u64 { fs[0u64].clone() } else { "" }, .None => "" }, .None => "" }
+    let comp_acc = match comparison { .Some(c) => opt_rows(c, "accepted", "screen check")?, .None => [] }
+    for item in list_items {
+        let id = mono_kit.json_str(item, "id") ?? ""
+        let row_opt = by_res.lookup(id)
+        let outc = match row_opt { .Some(r) => mono_kit.json_str(r, "outcome") ?? "", .None => "" }
+        if !mono_settings.str_in(outc, SCREEN_FINAL) { unfinished.push(id.clone()) }
+        if outc == "blocked" { holding.push(id.clone()) }
+        else if outc == "holds" {
+            let item_img = match mono_kit.json_str(item, "image") { .Some(s) => s, .None => "$single_file" }
+            let row_act = match row_opt { .Some(r) => mono_kit.json_str(r, "actual") ?? "", .None => "" }
+            let covered = mono_kit.json_str(item, "kind") == .Some("look") && !item_img.is_empty() && comp_acc.any(|acc| {
+                mono_kit.json_str(acc, "image") == .Some(item_img.clone()) && match mono_settings.obj_get(acc, "sources") {
+                    .Some(sv) => for j in 0u64..sv.len() { if mono_settings.list_at(sv, j) is .Some(s) { if mono_kit.json_str(s, "description") == .Some(row_act.clone()) { break true } } } else { false },
+                    .None => false,
+                }
+            })
+            if !covered { holding.push(id.clone()) }
+        }
+    }
+    let blocked = !holding.is_empty() || (match comparison { .Some(c) => !opt_rows(c, "holding", "screen check")?.is_empty(), .None => false })
+    let verdict = if blocked { "mismatches" } else if !unfinished.is_empty() || (design.is_some() && comparison.is_none()) { "continue" } else { "passed" }
+    let (missing_modes, seen_modes) = (Vec.new<str>(), Set.new<str>())
+    for item in list_items {
+        let pair = "${mono_kit.json_str(item, "artboard") ?? ""} ${mono_kit.json_str(item, "mode") ?? ""}"
+        if seen_modes.insert(pair.clone()) && !ordered.any(|r| "${mono_kit.json_str(r, "artboard") ?? ""} ${mono_kit.json_str(r, "mode") ?? ""}" == pair && mono_settings.str_in(mono_kit.json_str(r, "outcome") ?? "", SCREEN_FINAL)) {
+            missing_modes.push(move pair)
+        }
+    }
+    let decisions: Vec<std.json.Value> = match comparison { .Some(c) => screen_round_status(resolved_root, opts.issue, opts.head, c, true, accepted)?, .None => [] }
+    let rem_entries: Vec<std.json.Value> = []
+    for row in fresh {
+        if mono_kit.json_str(row, "outcome") != .Some("remark") { continue }
+        let id = mono_kit.json_str(row, "id") ?? ""
+        let rb = std.json.object()
+        rb.push("id", mono_settings.jstr("SC-$id")); rb.push("source", mono_settings.jstr("screen-check")); rb.push("item", mono_settings.jstr(id))
+        rb.push("artboard", jget(row, "artboard")); rb.push("mode", jget(row, "mode")); rb.push("kind", jget(row, "kind"))
+        rb.push("expected", jget(row, "expectation")); rb.push("actual", jget(row, "actual")); rb.push("evidence", jget(row, "evidence"))
+        rem_entries.push(rb.finish())
+    }
+    let added = add_remarks(resolved_root, opts.issue, opts.head, rem_entries, .Some(now.clone()))?
+    let checks: Vec<std.json.Value> = match same { .Some(sm) => opt_rows(sm, "checks", "screen check")?, .None => [] }
+    let ch_b = std.json.object(); ch_b.push("recordedAt", mono_settings.jstr(now)); ch_b.push("report", mono_settings.jstr(opts.report)); ch_b.push("findings", std.json.Value.from_i64(entries.len().to_i64()))
+    checks.push(ch_b.finish())
+    let fb = std.json.object()
+    fb.push("head", mono_settings.jstr(opts.head)); fb.push("issue", mono_settings.jstr(opts.issue)); fb.push("outcome", mono_settings.jstr(verdict))
+    fb.push("report", mono_settings.jstr(opts.report)); fb.push("items", jget(list, "digest")); fb.push("results", mono_settings.json_list(ordered))
+    fb.push("unfinished", str_vec_to_json(unfinished)); fb.push("holding", str_vec_to_json(holding)); fb.push("missingModes", str_vec_to_json(missing_modes))
+    if has_comp { fb.push("comparison", comp_input ?? std.json.Value.Null); fb.push("captureDigest", mono_settings.jopt_str(capture_digest)) }
+    fb.push("checks", mono_settings.json_list(move checks)); fb.push("recordedAt", mono_settings.jstr(now))
+    mono_kit.write_atomic_json(file, fb.finish())?
+    let out = std.json.object()
+    out.push("file", mono_settings.jstr(file)); out.push("outcome", mono_settings.jstr(verdict))
+    out.push("unfinished", str_vec_to_json(unfinished)); out.push("holding", str_vec_to_json(holding))
+    out.push("missingModes", str_vec_to_json(missing_modes)); out.push("remarks", str_vec_to_json(added))
+    if comparison is .Some(c) {
+        out.push("screenComparison", c); out.push("screenDecisions", mono_settings.json_list(move decisions))
+        let unm = opt_rows(c, "unmatchedAccepted", "screen check")?
+        if !unm.is_empty() { out.push("unmatchedAccepted", mono_settings.json_list(move unm)) }
+    }
+    ScreenCheckWrite.Done { payload: out.finish() }
+}
+
+pub fn record_direct_screen_check(opts: DirectScreenCheckOptions) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError } {
+    if !is_sha40(opts.head) { fail mono_kit.err("screen check: head must be a full commit SHA") }
+    if mono_kit.is_js_blank(opts.report) || opts.report.contains("\r") || opts.report.contains("\n") { fail mono_kit.err("screen check: report must be a single line") }
+    let dir = ensure_direct_dir(opts.root, opts.issue, "screen-check")?
+    let (resolved_root, file) = (std.path.normalize_in(.Posix, opts.root), std.path.join_in(.Posix, dir, "${opts.head}.json"))
+    if opts.findings.is_none() {
+        let outc = opts.outcome ?? ""
+        if !mono_settings.str_in(outc, SCREEN_OUTCOMES) { fail mono_kit.err("screen check: outcome must be ${std.text.join(SCREEN_OUTCOMES.to_vec(), " or ")}") }
+        if !(opts.design ?? "").is_empty() { fail mono_kit.err("screen check: approved design requires --findings with a screen comparison") }
+        let reason_s = opts.reason ?? ""
+        if opts.replace && mono_kit.is_js_blank(reason_s) { fail mono_kit.err("screen check: --reason required for --replace") }
+        return with_task_mutex(resolved_root, opts.issue, || {
+            if mono_kit.exists_follow(std.path.join_in(.Posix, dir, "${opts.head}.items.json")) { fail mono_kit.err("screen check: this head has a saved list of screen items; record the check with --findings") }
+            let prior: Option<std.json.Value> = if mono_kit.exists_follow(file) { .Some(mono_kit.read_json(file)?) } else { .None }
+            if prior.is_some() != opts.replace {
+                fail mono_kit.err(if prior.is_some() { "screen check: result already recorded; use --replace with a reason" } else { "screen check: no result on this head to replace" })
+            }
+            let history: Vec<std.json.Value> = match prior {
+                .Some(p) => {
+                    if !p.is_object() { fail mono_kit.err("screen check: prior result is invalid") }
+                    let h: Vec<std.json.Value> = match mono_settings.obj_get(p, "history") {
+                        .None => [],
+                        .Some(hv) => {
+                            if !hv.is_array() { fail mono_kit.err("screen check: history must be an array") }
+                            opt_rows(p, "history", "screen check")?
+                        },
+                    }
+                    h.push(mono_settings.obj_without(p, "history"))
+                    h
+                },
+                .None => [],
+            }
+            let b = std.json.object()
+            b.push("head", mono_settings.jstr(opts.head)); b.push("issue", mono_settings.jstr(opts.issue)); b.push("outcome", mono_settings.jstr(outc)); b.push("report", mono_settings.jstr(opts.report))
+            if opts.replace { b.push("reason", mono_settings.jstr(mono_kit.trim_js(reason_s))) }
+            b.push("recordedAt", mono_settings.jstr(now_iso_utc()))
+            if prior.is_some() { b.push("history", mono_settings.json_list(move history)) }
+            mono_kit.write_atomic_json(file, b.finish())?
+            let out = std.json.object(); out.push("file", mono_settings.jstr(file)); out.finish()
+        })?
+    }
+    if opts.replace || opts.reason.is_some() { fail mono_kit.err("screen check: --replace and --reason apply only with --outcome") }
+    let items_path = std.path.join_in(.Posix, dir, "${opts.head}.items.json")
+    let lock_issues: Vec<str> = [opts.issue.clone()]
+    let pre = try {
+        let pl: Option<std.json.Value> = if mono_kit.exists_follow(items_path) { .Some(mono_kit.read_json(items_path)?) } else { .None }
+        let pm: Option<str> = match pl { .Some(p) => mono_settings.path_str(p, "design.manifest"), .None => .None }
+        let manifest: Option<str> = match pm { .Some(m) => .Some(m), .None => match opts.design { .Some(d) => .Some(mono_kit.resolve_abs(d)?), .None => .None } }
+        if manifest is .Some(m) { for k in screen_remark_issues(read_screen_design(mono_kit.resolve_abs(m)?, .Some(opts.issue.clone()))?) { if !lock_issues.contains(k) { lock_issues.push(k.clone()) } } }
+    }
+    match pre { .Ok(_) | .Err(_) => () }
+    match move (with_task_mutexes(resolved_root, lock_issues, || run_direct_findings_write(opts, resolved_root, file, items_path, lock_issues)?)?) {
+        ScreenCheckWrite.Done { payload } => payload,
+        ScreenCheckWrite.RetryLocks { needed } => match move (with_task_mutexes(resolved_root, needed, || run_direct_findings_write(opts, resolved_root, file, items_path, needed)?)?) {
+            ScreenCheckWrite.Done { payload } => payload,
+            ScreenCheckWrite.RetryLocks { .. } => fail mono_kit.err("screen check: design task binding changed during write"),
+        },
+    }
+}

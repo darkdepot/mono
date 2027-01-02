@@ -405,14 +405,14 @@ test('MONO-1284: unmounted disk prints one clear message without stack trace and
   assert.match(parsed.reason, /^Диск с папкой Mono недоступен:/u);
 });
 
-test('MONO-1302: qa.mjs screen-accept on unmounted disk prints monoHome message without stack and creates nothing', t => {
+test('MONO-1302: mono qa screen-accept on unmounted disk prints monoHome message without stack and creates nothing', t => {
   const home = makeHome(t);
   link(home, NEW, 'missing-disk');
   link(home, OLD, NEW);
-  const env = { HOME: home, PATH: process.env.PATH, MONO_HOST: 'cli' };
+  const env = monoLauncherEnv({ HOME: home, PATH: process.env.PATH, MONO_HOST: 'cli' });
   const root = path.join(home, NEW, 'orchestrator/demo');
-  const step = spawnSync(process.execPath, [
-    'scripts/orchestrator/qa.mjs', 'screen-accept',
+  const step = spawnSync(MONO_LAUNCHER, [
+    'qa', 'screen-accept',
     '--root', root, '--issue', 'MONO-1302', '--screen', 'Home', '--point', 'default/card',
     '--description', 'minor', '--decision', 'accept', '--reason', 'ok',
   ], { env, encoding: 'utf8' });
