@@ -25,7 +25,7 @@
 
 ## Greptile
 
-Пункт появляется, пока нет `orchestration.ship.greptile`, а текущий пак и все читатели объявляют `none`, `own` и `on-demand` в `greptileModes` файла `scripts/settings-defaults.json`. `--greptile` не смешивается с `--rewrite`/`--follow`.
+Пункт появляется, только если в файле продукта ещё нет `orchestration.ship.greptile`, в репозитории есть признаки Greptile (`.greptile/`, `greptile.json` или обязательная проверка Greptile в правилах основной ветки), а текущий пак и все читатели объявляют `none`, `own` и `on-demand` в `greptileModes` файла `scripts/settings-defaults.json`. `--greptile` не смешивается с `--rewrite`/`--follow`; явный вызов `apply --greptile none|own|on-demand` работает и без этих признаков.
 
 - «нет»: `apply --repo <копия> --greptile none`.
 - «оставить свою»: `apply --repo <копия> --greptile own --audience external|internal --security-review on|declined`.

@@ -534,6 +534,42 @@ test('Deploy accepts Бот: нет from a product with Greptile mode none', asy
   assert.equal(f.read().merged, true);
 });
 
+test('MONO-1519: Deploy merges without Greptile config, keeps recognized bot remarks blocking, and preserves own/on-demand Greptile', async t => {
+  // 1. Product without Greptile config and without any Greptile check merges cleanly.
+  const noBot = fixture(t, [{ kind: 'pack' }]);
+  await noBot.call('merge');
+  assert.equal(noBot.read().merged, true);
+
+  // 2. Product without Greptile config where an optional Greptile check appears still merges,
+  //    while an unresolved urgent Greptile thread still blocks merge (reviewBots.recognized).
+  const lateBot = fixture(t, [{ kind: 'pack' }]);
+  lateBot.mutate(s => {
+    s.mergeState = 'UNSTABLE';
+    s.checks.push({ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: H } } });
+    s.threads = [{ id: 'g-urgent', isResolved: false, comments: [{ id: 'g-c1', author: { login: 'greptile-apps[bot]' }, body: 'P1: real bug', publishedAt: new Date(T + 1).toISOString() }] }];
+    s.reviewComments = [{ node_id: 'g-c1', user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'P1: real bug', created_at: new Date(T + 1).toISOString() }];
+  });
+  await assert.rejects(lateBot.call('merge'), /unresolved review thread/);
+  assert.equal(lateBot.read().merged, false);
+  lateBot.mutate(s => { s.threads[0].isResolved = true; });
+  await lateBot.call('merge');
+  assert.equal(lateBot.read().merged, true);
+
+  // 3. Product with Greptile mode own/on-demand without botChecks works as before.
+  for (const mode of ['own', 'on-demand']) {
+    const withGreptile = fixture(t, [{ kind: 'pack' }]);
+    const cfg = readJson(withGreptile.config);
+    cfg.orchestration = { ship: { greptile: { mode, audience: 'external', securityReview: 'declined' } } };
+    fs.writeFileSync(withGreptile.config, JSON.stringify(cfg));
+    withGreptile.mutate(s => {
+      s.mergeState = 'UNSTABLE';
+      s.checks.push({ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: H } } });
+    });
+    await withGreptile.call('merge');
+    assert.equal(withGreptile.read().merged, true, `mode=${mode}`);
+  }
+});
+
 const guarded = (f, timeoutSec = 3600) => { const c = JSON.parse(fs.readFileSync(f.config)); c.landing = { validation: { check: 'validate', timeoutSec } }; fs.writeFileSync(f.config, JSON.stringify(c)); };
 test('merge waits for the main check inside one call, outside deploy.lock', async t => {
   const f = fixture(t, [{ kind: 'pack' }]); guarded(f); f.mutate(s => s.landingPending = 3); const pauses = [];

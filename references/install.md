@@ -89,14 +89,21 @@ reading their existing format during transition.
 For side-by-side releases (`~/.mono/releases/current.json`),
 `scripts/host-entry.mjs` connects all Claude profiles (`~/.claude`,
 `~/.claude-second`, custom profiles — preserving both `user` and `project`
-scopes) and Antigravity (`~/.gemini/config/plugins/mono-entry`) without
-rewriting plugins or running mandatory model `fresh` calls (`claude -p`,
+scopes) and, optionally, Antigravity (`~/.gemini/config/plugins/mono-entry`)
+without rewriting plugins or running mandatory model `fresh` calls (`claude -p`,
 `codex exec`, `agy -p --no-server`) during normal release updates:
 
 ```bash
 node scripts/host-entry.mjs install --home "$HOME"
 node scripts/host-entry.mjs verify --home "$HOME"
 ```
+
+Without flags, `install` and `verify` include Antigravity only if its Mono
+entrypoint is already installed (or when `--agy` / `--host agy` is passed);
+clean installs without Antigravity neither create `~/.gemini` directories nor
+report Antigravity's absence as an error. `--no-agy` is still accepted and
+always skips Antigravity (taking precedence over `--agy`, `--host agy`, and an
+existing entrypoint).
 
 Normal updates switch `current.json` and verify locally (0 plugin rewrites, 0
 model calls). Explicit `--update-entrypoint` updates the entrypoint itself,

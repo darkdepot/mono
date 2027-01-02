@@ -208,7 +208,7 @@ export function orchestrationTools(config = {}, packRoot = OWN_ROOT) {
   const policy = tools === undefined ? codex?.mcpServers : tools;
   const field = tools === undefined ? 'orchestration.codex.mcpServers' : 'orchestration.tools';
   const pack = packDefaults(packRoot);
-  const defaults = pack.tools ?? pack.codex.mcpServers.map(name => ({ name }));
+  const defaults = pack.tools ?? pack.codex?.mcpServers?.map(name => ({ name })) ?? [];
   if (policy === undefined) return defaults;
   if (!object(policy)) throw new Error(`${field} must be an object`);
   if (!Array.isArray(policy.allow)) throw new Error(`${field}.allow must be a list`);
@@ -229,9 +229,18 @@ export function orchestrationTools(config = {}, packRoot = OWN_ROOT) {
   return [...byName.values()];
 }
 
-// Bots Ship waits for: the product's orchestration.ship.botChecks, otherwise the pack's.
+const GREPTILE_BOT = 'Greptile Review';
+// Bots Ship waits for: explicit orchestration.ship.botChecks, otherwise Greptile Review when
+// orchestration.ship.greptile.mode is own or on-demand, otherwise the pack default (empty).
 export function shipBotChecks(config = {}, packRoot = OWN_ROOT) {
-  const checks = config.orchestration?.ship?.botChecks === undefined ? packDefaults(packRoot).reviewBots.ship : config.orchestration.ship.botChecks;
+  let checks = config.orchestration?.ship?.botChecks;
+  if (checks === undefined) {
+    const mode = shipBotMode(config);
+    const defaults = packDefaults(packRoot).reviewBots.ship;
+    checks = mode === 'own' || mode === 'on-demand'
+      ? [...new Set([...defaults, GREPTILE_BOT])]
+      : defaults;
+  }
   if (!Array.isArray(checks) || checks.some(name => typeof name !== 'string' || !name.trim() || name !== name.trim()) ||
       new Set(checks).size !== checks.length) throw new Error('orchestration.ship.botChecks must be a list of unique bot names');
   return [...checks];

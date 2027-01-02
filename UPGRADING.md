@@ -52,6 +52,26 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 Для отката в Claude Code и отдельного шага Antigravity см.
 [инструкцию](references/install.md#plugin-updates).
 
+## Обновление до 0.114.0
+
+- **Antigravity подключается по желанию:** `scripts/host-entry.mjs install` и `verify` без флагов больше не создают каталоги `~/.gemini` и не считают отсутствие Antigravity ошибкой. Точка входа Antigravity ставится и проверяется только при `--agy`, `--host agy` или если уже установлена; `--no-agy` продолжает действовать и побеждает. Установка и обновление через `pack-install.mjs --antigravity` работают как раньше.
+- **Greptile больше не подключается по умолчанию:** в `scripts/settings-defaults.json` список `reviewBots.ship` теперь пуст (список узнаваемых ботов `reviewBots.recognized` не менялся — замечания бота, который всё же пришёл в PR, обрабатываются как раньше), а `settings-check.mjs` предлагает настроить Greptile только при наличии `.greptile/`, `greptile.json` или обязательной проверки Greptile в правилах ветки. Для продуктов с `orchestration.ship.greptile.mode` (`"own"` или `"on-demand"`) без явного `botChecks` поведение обоих режимов не меняется, список ботов остаётся `["Greptile Review"]` без правок.
+- **Сравнение из 0.113.0 и 0.113.1:** `settings-show.mjs` из `0.113.0` и `0.113.1` с `--to` на новую версию покажет для `own` и `on-demand` «сменится на пусто», но новая версия продолжает использовать `"Greptile Review"`.
+- **Если продукт полагался на Greptile без явной настройки** (`orchestration.ship.greptile` и `orchestration.ship.botChecks` не были заданы), добавьте в `.agents/mono.config.json` (или `.agents/mono-workflow.config.json`) явный список `botChecks` в `orchestration.ship`:
+
+  ```json
+  {
+    "orchestration": {
+      "ship": {
+        "botChecks": ["Greptile Review"]
+      }
+    }
+  }
+  ```
+
+  Либо запишите режим командой `node scripts/settings-check.mjs apply --repo <путь> --greptile own|on-demand ...`.
+- **Обратная совместимость и откат:** прежние файлы настроек (включая старый ключ `tools`) читаются без ошибок; откат на `0.113.1` и `0.113.0` не требует правок конфигов.
+
 ## Обновление до 0.113.1
 
 Точечный выпуск после `0.113.0`: Mono на Mac работает без Xcode и Command Line Tools и не вызывает системное окно установки Apple, при отсутствии рабочего `git` сообщает об этом одной строкой, а отказ слияния PR называет конкретную причину. При переходе с версии старше `0.113.0` сначала выполните раздел `0.113.0`.

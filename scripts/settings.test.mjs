@@ -853,3 +853,58 @@ test('MONO-1338: readSettings includes antigravity by hostFamilies and isolates 
   assert.deepEqual(legacyRead.errors, []);
   assert.deepEqual(Object.keys(legacyRead.effective.models), ['claude-code', 'codex']);
 });
+
+test('MONO-1519: shipBotChecks matrix (botChecks x greptile.mode), recognized bots, Mono config, and legacy tools compatibility', t => {
+  assert.deepEqual(defaults.reviewBots.ship, []);
+  assert.deepEqual(defaults.reviewBots.recognized, ['Greptile Review', 'Devin Review']);
+  assert.equal('tools' in defaults, false);
+
+  const modes = [
+    ['unset', undefined],
+    ['none', { mode: 'none' }],
+    ['own', { mode: 'own', audience: 'external', securityReview: 'declined' }],
+    ['on-demand', { mode: 'on-demand', audience: 'internal', securityReview: 'on' }],
+  ];
+  const botCases = [
+    ['unset', undefined],
+    ['empty', []],
+    ['custom', ['Custom Bot']],
+  ];
+  for (const [botLabel, botChecks] of botCases) {
+    for (const [modeLabel, greptile] of modes) {
+      const ship = {
+        ...(botChecks !== undefined ? { botChecks } : {}),
+        ...(greptile !== undefined ? { greptile } : {}),
+      };
+      const config = Object.keys(ship).length ? { orchestration: { ship } } : {};
+      const expected = botChecks !== undefined
+        ? botChecks
+        : (modeLabel === 'own' || modeLabel === 'on-demand' ? ['Greptile Review'] : []);
+      assert.deepEqual(runtime.shipBotChecks(config), expected, `botChecks=${botLabel} mode=${modeLabel}`);
+      const read = readSettings({ config, overlay: false });
+      assert.deepEqual(read.errors, [], `readSettings errors botChecks=${botLabel} mode=${modeLabel}`);
+      assert.deepEqual(read.effective.reviewBots, expected, `readSettings reviewBots botChecks=${botLabel} mode=${modeLabel}`);
+    }
+  }
+
+  // Mono's own config sets greptile.mode = "on-demand" without botChecks and still expects Greptile Review.
+  const ownConfig = JSON.parse(fs.readFileSync(new URL('../.agents/mono.config.json', import.meta.url), 'utf8'));
+  assert.equal(ownConfig.orchestration?.ship?.botChecks, undefined);
+  assert.deepEqual(runtime.shipBotChecks(ownConfig), ['Greptile Review']);
+
+  // Old tools keys (both orchestration.tools and legacy top-level tools) do not break reading or project-config check.
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-1519-tools-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+  const cfg = {
+    schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture',
+    languages: { linear: 'Russian', repo: 'English' },
+    tools: [{ name: 'linear' }],
+    orchestration: { tools: { allow: ['linear', 'docs'] } },
+  };
+  fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(cfg, null, 2) + '\n');
+  const read = readSettings({ file: path.join(repo, CONFIG_FILE), overlay: false });
+  assert.deepEqual(read.errors, []);
+  const check = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
+  assert.equal(check.status, 0, check.stdout + check.stderr);
+});

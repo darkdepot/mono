@@ -391,13 +391,30 @@ export function installAgyStableEntry({
   };
 }
 
+function hasOwnAgyEntry(home = os.homedir()) {
+  const entryDir = agyEntryDir(resolvedLocation(path.resolve(home)));
+  const info = stat(entryDir);
+  if (!info || !info.isDirectory() || info.isSymbolicLink()) return false;
+  if (isOwnEntryMeta(readRegularJson(path.join(entryDir, 'entry.json')), 'agy')) return true;
+  const plugin = readRegularJson(path.join(entryDir, 'plugin.json'));
+  return plugin?.name === HOST_ENTRY_NAME && plugin?.description === 'Stable Mono entrypoint for Antigravity';
+}
+
+function shouldIncludeAgy({ home = os.homedir(), agy = false, noAgy = false, host = null } = {}) {
+  if (noAgy) return false;
+  const targetHost = host ? normalizeHostName(host) : null;
+  if (targetHost === 'claude-code') return Boolean(agy);
+  return Boolean(agy || targetHost === 'antigravity' || hasOwnAgyEntry(home));
+}
+
 // Local verification for normal side-by-side updates: zero plugin rewrites, zero model `fresh` calls.
-export function verifySideBySideHosts({ home = os.homedir(), profiles = [], includeAgy = true, env = process.env } = {}) {
+export function verifySideBySideHosts({ home = os.homedir(), profiles = [], includeAgy = undefined, env = process.env } = {}) {
   const resolvedHome = resolvedLocation(path.resolve(home));
   const pointer = readCurrentReleasePointer(resolvedHome);
   if (!pointer.found || !pointer.valid) {
     return { code: 1, ok: false, reason: pointer.reason ?? 'указатель current.json отсутствует', pointer: null, claude: [], agy: null };
   }
+  const checkAgy = includeAgy ?? hasOwnAgyEntry(resolvedHome);
   const claudeDirs = discoverClaudeProfiles(resolvedHome, profiles, env);
   const claude = claudeDirs.map(dir => {
     const entryDir = claudeEntryDir(dir);
@@ -415,7 +432,7 @@ export function verifySideBySideHosts({ home = os.homedir(), profiles = [], incl
     };
   });
   let agy = null;
-  if (includeAgy) {
+  if (checkAgy) {
     const entryDir = agyEntryDir(resolvedHome);
     const meta = readRegularJson(path.join(entryDir, 'entry.json'));
     const entryOk = entryTargetOk(entryDir, meta, 'agy');
@@ -430,7 +447,7 @@ export function verifySideBySideHosts({ home = os.homedir(), profiles = [], incl
       freshModelCallRequired: false,
     };
   }
-  const allReady = claude.every(p => p.entryInstalled) && (!includeAgy || Boolean(agy?.entryInstalled));
+  const allReady = claude.every(p => p.entryInstalled) && (!checkAgy || Boolean(agy?.entryInstalled));
   return {
     code: allReady ? 0 : 1,
     ok: allReady,
@@ -446,7 +463,7 @@ if (isMain(import.meta.url)) {
   try {
     const [cmd, ...rest] = process.argv.slice(2);
     if (!cmd || cmd === '--help' || cmd === '-h' || rest.includes('--help') || rest.includes('-h')) {
-      console.log('host-entry.mjs <install|resolve|verify> [--home DIR] [--host claude|claude-code|agy|antigravity] [--profile DIR] [--product NAME] [--session-id ID] [--project-path DIR] [--cwd DIR] [--skill NAME] [--update-entrypoint] [--no-agy] [--no-bind]');
+      console.log('host-entry.mjs <install|resolve|verify> [--home DIR] [--host claude|claude-code|agy|antigravity] [--profile DIR] [--product NAME] [--session-id ID] [--project-path DIR] [--cwd DIR] [--skill NAME] [--update-entrypoint] [--agy] [--no-agy] [--no-bind]');
     } else {
       const { values: o } = parseArgs({
         args: rest, strict: true,
@@ -454,24 +471,24 @@ if (isMain(import.meta.url)) {
           home: { type: 'string' }, host: { type: 'string' }, profile: { type: 'string', multiple: true },
           product: { type: 'string' }, 'session-id': { type: 'string' }, 'project-path': { type: 'string' },
           cwd: { type: 'string' }, skill: { type: 'string' }, 'update-entrypoint': { type: 'boolean', default: false },
-          'no-agy': { type: 'boolean', default: false }, 'no-bind': { type: 'boolean', default: false },
+          agy: { type: 'boolean', default: false }, 'no-agy': { type: 'boolean', default: false }, 'no-bind': { type: 'boolean', default: false },
         },
       });
       const home = o.home ?? os.homedir();
       let res;
       if (cmd === 'install') {
         const targetHost = o.host ? normalizeHostName(o.host) : null;
+        const includeAgy = shouldIncludeAgy({ home, agy: o.agy, noAgy: o['no-agy'], host: o.host });
         if (targetHost === 'antigravity') {
-          res = installAgyStableEntry({ home, updateEntrypoint: o['update-entrypoint'] });
-        } else if (targetHost === 'claude-code') {
-          const profiles = discoverClaudeProfiles(home, o.profile ?? []);
-          res = { code: 0, ok: true, claude: profiles.map(profileDir => installClaudeStableEntry({ home, profileDir, updateEntrypoint: o['update-entrypoint'] })) };
+          res = includeAgy
+            ? installAgyStableEntry({ home, updateEntrypoint: o['update-entrypoint'] })
+            : { code: 0, ok: true };
         } else {
           const profiles = discoverClaudeProfiles(home, o.profile ?? []);
           res = {
             code: 0, ok: true,
             claude: profiles.map(profileDir => installClaudeStableEntry({ home, profileDir, updateEntrypoint: o['update-entrypoint'] })),
-            ...(!o['no-agy'] ? { agy: installAgyStableEntry({ home, updateEntrypoint: o['update-entrypoint'] }) } : {}),
+            ...(includeAgy ? { agy: installAgyStableEntry({ home, updateEntrypoint: o['update-entrypoint'] }) } : {}),
           };
         }
       } else if (cmd === 'resolve') {
@@ -482,7 +499,8 @@ if (isMain(import.meta.url)) {
         };
         res = o.skill ? resolveHostSkill({ ...input, skill: o.skill }) : resolveHostTaskPack(input);
       } else if (cmd === 'verify') {
-        res = verifySideBySideHosts({ home, profiles: o.profile ?? [], includeAgy: !o['no-agy'] });
+        const includeAgy = shouldIncludeAgy({ home, agy: o.agy, noAgy: o['no-agy'], host: o.host });
+        res = verifySideBySideHosts({ home, profiles: o.profile ?? [], includeAgy });
       } else {
         throw new Error(`unknown command: ${cmd}`);
       }

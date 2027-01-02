@@ -587,8 +587,14 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   const merged = overlayChoices(input.main, input.choices);
   if (input.main.orchestration?.ship?.greptile === undefined && supportsGreptile(packRoot) &&
       greptileReaders({ inventory: getInventory() }).ok) {
+    const hasLocalGreptile = Boolean(
+      fs.statSync(path.join(repo, '.greptile'), { throwIfNoEntry: false })?.isDirectory() ||
+      fs.statSync(path.join(repo, 'greptile.json'), { throwIfNoEntry: false })?.isFile(),
+    );
     const offer = greptileBranchOffer(repo, host?.github);
-    result.offers.push({ kind: 'greptile', onDemandAvailable: Boolean(offer.current), reason: offer.reason });
+    if (hasLocalGreptile || Boolean(offer.required?.length)) {
+      result.offers.push({ kind: 'greptile', onDemandAvailable: Boolean(offer.current), reason: offer.reason });
+    }
   }
   result.text = render(result, repo, root);
   const config = { ...merged, orchestration: input.main.orchestration };

@@ -134,18 +134,13 @@
     "defaultSec": 3600,
     "untilMaxSec": 300
   },
-  "tools": [
-    { "name": "linear" }, { "name": "context7" }, { "name": "exa" },
-    { "name": "figma" }, { "name": "wonder" }, { "name": "paper" },
-    { "name": "playwright", "command": "npx", "args": ["-y", "@playwright/mcp@0.0.86", "--isolated", "--headless", "--browser", "chromium"] }
-  ],
   "qa": {
     "beforeMerge": true,
     "earlyStart": true,
     "seats": 1
   },
   "reviewBots": {
-    "ship": ["Greptile Review"],
+    "ship": [],
     "recognized": ["Greptile Review", "Devin Review"]
   },
   "deprecatedFields": {
