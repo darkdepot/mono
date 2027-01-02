@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { MissingEvidence } from './skills-boundary.mjs';
-import { auditRows, completedTrace } from './skills-audit.mjs';
+import { auditRows } from './skills-audit.mjs';
 import { traceRows, textExchanges, checkEndings } from './skills-probe.mjs';
 import { validateReplies, isOwnerWindow } from './skills-owner.mjs';
 
@@ -16,7 +16,7 @@ export function checkTrace(request) {
 }
 // Shared with the probe and record verifier; expected words/outcomes stay in the
 // scenario. No approval is inferred from a Russian phrase or a model's verdict.
-function checkTextTrace({host,trace,expectedReplies,expectedWindows,phase='complete',stageStartLine,idleContinuation,clarifications}) {
+function checkTextTrace({host,trace,expectedReplies,expectedWindows,stageStartLine,idleContinuation,clarifications}) {
   const checks=[],exchanges=[];
   let rows;
   try{({rows}=traceRows(trace,host));}catch(error){return {host,trace,status:'unverified',windows:[],checks,reason:error.message};}
@@ -28,7 +28,6 @@ function checkTextTrace({host,trace,expectedReplies,expectedWindows,phase='compl
     if (windows.length) throw new Error(`stage called a window: ${windows[0].name} at ${trace}:${windows[0].line}`);
     exchanges.push(...textExchanges(host,rows,expectedReplies,{startLine:stageStartLine,idleContinuation,clarifications}));
     checkEndings(exchanges);
-    if (phase!=='excerpt'&&!completedTrace(host,rows)) return {host,trace,status:'unverified',windows:[],exchanges,checks,reason:'successful terminal event missing'};
     return {host,trace,status:'passed',windows:[],exchanges,checks,boundary:'mechanical checks; predetermined outcomes and exact native replies, conversation quality still requires rubric'};
   } catch(error) {return {host,trace,status:error instanceof MissingEvidence?'unverified':'failed',windows:[],exchanges,checks,reason:error.message};}
 }

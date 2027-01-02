@@ -1,0 +1,172 @@
+namespace mono_skills
+
+priv const KINDS: [str; 9] = ["main", "correction", "refuse", "empty", "discuss", "question", "continuation", "unclear", "defer"]
+priv const UCA_ASCII: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz"
+
+pub struct ScenarioEntry { pub key: str, pub id: str, pub stage: str, pub kind: str, pub file: str, pub has_seed: bool, pub chain: Vec<str> }
+pub struct StageEntry { pub id: str, pub main: str, pub files: Vec<str>, pub neighbors: Vec<str>, pub chain: Vec<str>, pub scenarios: Vec<str>, pub chain_seed: Option<str> }
+pub struct Catalog {
+    pub index_file: str, pub root: str, pub index: std.json.Value, pub stage_order: Vec<str>,
+    pub stages: Map<str, StageEntry>, pub scenario_order: Vec<str>, pub scenarios: Map<str, ScenarioEntry>,
+    pub files: Map<str, Vec<u8>>, pub digest: str,
+}
+
+priv fn cat_fail(msg: str) -> mono_kit.CmdError { mono_kit.err("skills catalog: $msg") }
+priv fn nonempty_strs(val: Option<std.json.Value>) -> Option<Vec<str>> {
+    let .Some(v) = val else { return .None }
+    let .Some(list) = mono_settings.arr_strs(v) else { return .None }
+    if list.any(|s| mono_kit.is_js_blank(s)) { .None } else { .Some(move list) }
+}
+priv fn uca_pri(c: u32) -> u32 {
+    let lc = if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+    let b: [u8] = UCA_ASCII
+    if lc < 128u32 { for i in 0u64..b.len() { if b[i].to_u32() == lc { return i.to_u32() } } }
+    1000u32 + c
+}
+// Matches JS String.prototype.localeCompare default UCA collation on catalog paths.
+priv fn cmp_locale(a: str, b: str) -> std.Ordering {
+    let (ac, bc): (Vec<u32>, Vec<u32>) = ([], [])
+    for ch in a.chars() { let c: u32 = ch; ac.push(c) }
+    for ch in b.chars() { let c: u32 = ch; bc.push(c) }
+    let n = std.num.min(ac.len(), bc.len())
+    for i in 0u64..n { let (pa, pb) = (uca_pri(ac[i]), uca_pri(bc[i])); if pa != pb { return if pa < pb { std.Ordering.Less } else { std.Ordering.Greater } } }
+    if ac.len() != bc.len() { return if ac.len() < bc.len() { std.Ordering.Less } else { std.Ordering.Greater } }
+    for i in 0u64..n {
+        if ac[i] != bc[i] {
+            let (al, bl) = (ac[i] >= 97u32 && ac[i] <= 122u32, bc[i] >= 97u32 && bc[i] <= 122u32)
+            return if al != bl { if al { std.Ordering.Less } else { std.Ordering.Greater } } else if ac[i] < bc[i] { std.Ordering.Less } else { std.Ordering.Greater }
+        }
+    }
+    std.Ordering.Equal
+}
+
+pub fn catalog_file(root: str, relative: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if mono_kit.is_js_blank(relative) || relative.starts_with("/") { fail cat_fail("invalid path $relative") }
+    for part in relative.split("/") { if part.is_empty() || part == "." || part == ".." { fail cat_fail("invalid path $relative") } }
+    let file = mono_kit.resolve_lexical(root, relative)
+    if !mono_kit.realpath_existing(file)?.starts_with("${mono_kit.realpath_existing(root)?}/") { fail cat_fail("path escapes catalog: $relative") }
+    file
+}
+
+priv fn read_tracked(path: str, mut files: Map<str, Vec<u8>>) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let bytes = mono_kit.read_bytes(path)?
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    files.insert(path.clone(), move bytes)
+    text
+}
+
+pub fn load_catalog(index_path: str) -> Catalog needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let index_file = mono_kit.realpath_existing(index_path)?
+    let (root, files) = (parent_dir(index_file), Map.new<str, Vec<u8>>())
+    let index = mono_kit.parse_json(read_tracked(index_file, mut files)?)?
+    let sv_ok = mono_settings.as_js_safe_int(mono_settings.obj_get(index, "schemaVersion") ?? std.json.Value.Null) == .Some(1i64)
+    let shared_opt = nonempty_strs(mono_settings.obj_get(index, "sharedFiles"))
+    let stages_val = mono_settings.obj_get(index, "stages") ?? std.json.Value.Null
+    let stages_list = jlist(stages_val)
+    if !index.is_object() || !sv_ok || !nonempty(mono_settings.obj_get(index, "productName")) || !nonempty(mono_settings.obj_get(index, "skillPrefix")) || shared_opt.is_none() || !stages_val.is_array() || stages_list.is_empty() { fail cat_fail("invalid index") }
+    let shared = shared_opt.clone() ?? []
+    if !unique_strs(shared) { fail cat_fail("invalid index") }
+    let (stage_order, stage_set) = (Vec.new<str>(), Set.new<str>())
+    for s in stages_list {
+        let .Some(sid) = mono_kit.json_str(s, "id") else { fail cat_fail("invalid index") }
+        if !s.is_object() || !stage_set.insert(sid.clone()) { fail cat_fail("invalid index") }
+        stage_order.push(move sid)
+    }
+    let _ = read_tracked(catalog_file(root, mono_kit.json_str(index, "paperGuard") ?? "")?, mut files)?
+    let (stage_re, scen_re) = (mono_kit.compile_re("^[a-z][a-z-]*$")?, mono_kit.compile_re("^[a-z][a-z0-9-]*$")?)
+    let (stages, scenario_order, scenarios) = (Map.new<str, StageEntry>(), Vec.new<str>(), Map.new<str, ScenarioEntry>())
+    for st in stages_list {
+        let sid = mono_kit.json_str(st, "id") ?? ""
+        let chain_seed: Option<str> = match mono_settings.obj_get(st, "chainSeed") {
+            .Some(v) => if mono_settings.is_json_truthy(v) { let .Some(cs) = v.as_str() else { fail cat_fail("invalid path ${v.encode()}") }; let _ = mono_kit.parse_json(read_tracked(catalog_file(root, cs)?, mut files)?)?; .Some(move cs) } else { .None },
+            .None => .None,
+        }
+        let (sfiles_opt, neigh_opt, scens_opt) = (nonempty_strs(mono_settings.obj_get(st, "files")), mono_settings.arr_strs(mono_settings.obj_get(st, "neighbors") ?? std.json.Value.Null), mono_settings.arr_strs(mono_settings.obj_get(st, "scenarios") ?? std.json.Value.Null))
+        let min_n = mono_settings.as_js_safe_int(mono_settings.obj_get(st, "minimum") ?? std.json.Value.Null) ?? 0i64
+        let (sfiles, neigh, scens) = (sfiles_opt.clone() ?? [], neigh_opt.clone() ?? [], scens_opt.clone() ?? [])
+        if !regex.is_match(stage_re, sid) || !nonempty(mono_settings.obj_get(st, "name")) || sfiles_opt.is_none() || !unique_strs(sfiles) || !shared.all(|f| sfiles.contains(f)) || neigh_opt.is_none() || !unique_strs(neigh) || neigh.any(|id| id == sid || !stage_set.contains(id)) || scens_opt.is_none() || min_n < 1i64 || scens.len().to_i64() < min_n || !unique_strs(scens) { fail cat_fail("invalid stage $sid") }
+        for relative in scens {
+            let file = catalog_file(root, relative)?
+            let sc = mono_kit.parse_json(read_tracked(file, mut files)?)?
+            let (sc_id, kind) = (mono_kit.json_str(sc, "id") ?? "", mono_kit.json_str(sc, "kind") ?? "")
+            let key = "$sid/$sc_id"
+            let recs = mono_settings.obj_get(sc, "expectedRecords") ?? std.json.Value.Null
+            let recs_ok = recs.is_array() && recs.len() > 0u64 && jlist(recs).all(|r| r.is_object() && (nonempty(mono_settings.obj_get(r, "type")) || nonempty(mono_settings.obj_get(r, "forbidden"))))
+            if !sc.is_object() || !regex.is_match(scen_re, sc_id) || mono_kit.json_str(sc, "stage") != .Some(sid.clone()) || scenarios.contains(key) || relative != "$sid/$sc_id/scenario.json" || !nonempty(mono_settings.obj_get(sc, "prompt")) || !nonempty(mono_settings.obj_get(sc, "brief")) || !mono_settings.obj_has(sc, "seed") || !recs_ok || !mono_settings.str_in(kind, KINDS) { fail cat_fail("invalid scenario $relative") }
+            let seed_val = mono_settings.obj_get(sc, "seed") ?? std.json.Value.Null
+            let has_seed = !seed_val.is_null()
+            if has_seed {
+                let .Some(seed_rel) = seed_val.as_str() else { fail cat_fail("invalid path ${seed_val.encode()}") }
+                let seed = mono_kit.parse_json(read_tracked(catalog_file(root, seed_rel)?, mut files)?)?
+                let steps_ok = match nonempty_strs(mono_settings.obj_get(seed, "steps")) { .Some(sl) => !sl.is_empty(), .None => false }
+                if !seed.is_object() || mono_settings.as_js_safe_int(mono_settings.obj_get(seed, "schemaVersion") ?? std.json.Value.Null) != .Some(1i64) || !nonempty(mono_settings.obj_get(seed, "ideaDraft")) || !steps_ok || !(mono_settings.obj_get(seed, "documents") ?? std.json.Value.Null).is_array() { fail cat_fail("invalid seed $key") }
+                if mono_settings.obj_get(seed, "prdApprovalTemplate") is .Some(tv) {
+                    if mono_settings.is_json_truthy(tv) {
+                        let .Some(tpl) = tv.as_str() else { fail cat_fail("seed route does not enter $key") }
+                        let es = mono_kit.json_str(seed, "entryStage") ?? ""
+                        if es != sid || !tpl.contains("next=$es by=owner") { fail cat_fail("seed route does not enter $key") }
+                    }
+                }
+            }
+            let rdir = parent_dir(relative)
+            if mono_kit.is_js_blank(read_tracked(catalog_file(root, if rdir == "." { "rubric.md" } else { "$rdir/rubric.md" })?, mut files)?) { fail cat_fail("missing rubric $key") }
+            let next_ok = match mono_settings.obj_get(sc, "next") { .Some(nv) => nv.is_null() || match nv.as_str() { .Some(ns) => stage_set.contains(ns), .None => false }, .None => false }
+            if !next_ok { fail cat_fail("unknown next $key") }
+            if mono_settings.obj_get(sc, "continuation") is .Some(cv) { if cv.as_str() != .Some("same-session") || sid == "design" { fail cat_fail("invalid continuation $key") } }
+            if mono_settings.obj_get(sc, "routeHint") is .Some(rh) { if !nonempty(.Some(rh)) { fail cat_fail("invalid routeHint $key") } }
+            let sc_chain: Vec<str> = if mono_settings.obj_get(sc, "chain") is .Some(chv) {
+                let .Some(ch) = nonempty_strs(.Some(chv)) else { fail cat_fail("invalid scenario chain $key") }
+                if ch.is_empty() || !unique_strs(ch) { fail cat_fail("invalid scenario chain $key") }
+                ch
+            } else { [] }
+            for host in ["claude", "codex"] {
+                let flow = mono_settings.get_path(sc, "hosts.$host") ?? std.json.Value.Null
+                let er = mono_settings.obj_get(flow, "expectedReplies")
+                if !flow.is_object() || er.is_none() || mono_settings.obj_has(flow, "windows") || mono_settings.obj_has(flow, "expectedWindows") { fail cat_fail("text replies required for $host $key") }
+                let replies = er ?? std.json.Value.Null
+                validate_replies(replies)?
+                validate_clarifications(mono_settings.obj_get(flow, "clarifications"), .Some(replies.clone()), mono_kit.json_str(flow, "idleContinuation"))?
+                if jlist(replies).any(|rep| mono_kit.json_str(rep, "stage") != .Some(sid.clone())) { fail cat_fail("invalid $host text flow $key") }
+            }
+            scenario_order.push(key.clone())
+            scenarios.insert(key.clone(), ScenarioEntry { key, id: sc_id, stage: sid.clone(), kind, file, has_seed, chain: move sc_chain })
+        }
+        let main_id = mono_kit.json_str(st, "main") ?? ""
+        let main_ok = match scenarios.lookup("$sid/$main_id") { .Some(ms) => ms.kind == "main", .None => false }
+        let schain_opt = mono_settings.arr_strs(mono_settings.obj_get(st, "chain") ?? std.json.Value.Null)
+        let schain = schain_opt.clone() ?? []
+        if !main_ok || schain_opt.is_none() || !schain.contains(sid) || !unique_strs(schain) || schain.any(|id| id != sid && !neigh.contains(id)) { fail cat_fail("invalid main/chain $sid") }
+        let pos = schain.find_index(|id| id == sid) ?? 99u64
+        if schain.len() > 3u64 || pos > 1u64 || schain.len() - pos > 2u64 { fail cat_fail("chain is not short $sid") }
+        stages.insert(sid.clone(), StageEntry { id: sid, main: main_id, files: sfiles, neighbors: neigh, chain: schain, scenarios: scens, chain_seed })
+    }
+    for key in scenario_order {
+        let .Some(sc) = scenarios.lookup(key) else { continue }
+        if !sc.chain.is_empty() {
+            let keys = sc.chain.clone()
+            if keys.any(|ck| !scenarios.contains(ck)) { fail cat_fail("invalid scenario chain $key") }
+            keys.push(key.clone())
+            for i in 1u64..keys.len() {
+                let pi = stage_order.find_index(|s| s == (match scenarios.lookup(keys[i - 1u64]) { .Some(x) => x.stage, .None => "" })) ?? 0u64
+                let ci = stage_order.find_index(|s| s == (match scenarios.lookup(keys[i]) { .Some(x) => x.stage, .None => "" })) ?? 0u64
+                if ci <= pi { fail cat_fail("invalid scenario chain $key") }
+            }
+        }
+    }
+    if mono_settings.obj_get(index, "release") is .Some(rel) {
+        let rs_opt = mono_settings.arr_strs(mono_settings.obj_get(rel, "stages") ?? std.json.Value.Null)
+        let rs = rs_opt.clone() ?? []
+        let first_ok = !rs.is_empty() && match stages.lookup(rs[0u64]) { .Some(st) => match scenarios.lookup("${rs[0u64]}/${st.main}") { .Some(sc) => !sc.has_seed, .None => false }, .None => false }
+        if !rel.is_object() || !nonempty(mono_settings.obj_get(rel, "brief")) || !nonempty(mono_settings.obj_get(rel, "routeHint")) || rs_opt.is_none() || !unique_strs(rs) || rs.len() != stage_order.len() || rs.any(|id| !stage_set.contains(id)) || !first_ok { fail cat_fail("release needs every stage once and a seedless first scenario") }
+    }
+    let fkeys: Vec<str> = []
+    for fk in files.keys_view() { fkeys.push(fk.clone()) }
+    fkeys.sort_by(|a: str, b: str| cmp_locale(a, b))
+    let din = std.text.Builder.new()
+    for fk in fkeys { if files.lookup(fk) is .Some(bytes) { din.push_str(rel_inside(root, fk) ?? fk); din.push_str("\u{0}"); din.push_str(mono_kit.sha256_bytes(bytes.view_of())); din.push_str("\u{0}") } }
+    Catalog { index_file, root, index, stage_order, stages, scenario_order, scenarios, files, digest: mono_kit.sha256_str(din.finish()) }
+}
+
+pub fn catalog_summary_json(cat: Catalog) -> std.json.Value {
+    jobj([("indexFile", mono_settings.jstr(cat.index_file)), ("digest", mono_settings.jstr(cat.digest)), ("productName", mono_settings.obj_get(cat.index, "productName") ?? std.json.Value.Null), ("skillPrefix", mono_settings.obj_get(cat.index, "skillPrefix") ?? std.json.Value.Null), ("stages", jstrs(cat.stage_order)), ("scenarios", jstrs(cat.scenario_order))])
+}
