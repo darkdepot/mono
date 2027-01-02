@@ -1,0 +1,216 @@
+namespace mono_qa
+
+pub const MUTEX_FILE: str = "host-mutex.db"
+pub const STATE_MUTEX_FILE: str = "state-mutex.db"
+pub const MUTEX_BUSY_MS: u64 = 60_000u64
+priv const MUTEX_POLL_MS: u64 = 20u64
+
+pub shareable service HeldMutexes {
+    fn is_held(file: str) -> bool
+    fn mark_held(file: str)
+    fn unmark_held(file: str)
+}
+
+priv fn release_held_state(move s: std.sync.Shared<std.sync.Mutex<Set<str>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+pub layer HeldMutexes.Live: HeldMutexes {
+    let state: std.sync.Shared<std.sync.Mutex<Set<str>>> = std.sync.Shared.new_mutex<Set<str>>(Set.new<str>())
+    defer release_held_state(move state)
+
+    fn is_held(file: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.contains(file) }
+    }
+
+    fn mark_held(file: str) {
+        std.sync.Shared.with_mutex(state) { mut s => let _ = s.insert(file.clone()) }
+    }
+
+    fn unmark_held(file: str) {
+        std.sync.Shared.with_mutex(state) { mut s => let _ = s.remove(file) }
+    }
+}
+
+pub fn is_issue_key(value: str) -> bool {
+    let re = mono_kit.compile_re("^[A-Z][A-Z0-9]*-[0-9]+$") catch { mono_kit.CmdError { .. } => return false }
+    regex.is_match(re, value)
+}
+
+pub fn is_sha40(value: str) -> bool {
+    let re = mono_kit.compile_re("^[a-f0-9]{40}$") catch { mono_kit.CmdError { .. } => return false }
+    regex.is_match(re, value)
+}
+
+// Resolves `root` (following symlinks like /tmp -> /private/tmp), then ensures each step in `parts`
+// is a real directory with 0700 mode (refusing any symlink or non-directory).
+priv fn real_folder(root: str, parts: [str]) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let dir = match (try mono_kit.realpath_existing(root)) {
+        .Ok(d) => move d,
+        .Err(e) => {
+            if !mono_kit.exists_follow(root) {
+                if (try mono_kit.home_dir()) is .Ok(home) {
+                    let _ = mono_kit.mono_home(home)?
+                }
+            }
+            fail e
+        },
+    }
+    for i in 0u64..parts.len() {
+        dir = std.path.join_in(.Posix, dir, parts[i])
+        if mono_kit.lstat_opt(dir).is_none() {
+            match (try std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(dir), mono_kit.MODE_DIR_PRIVATE)) {
+                .Ok(_) | .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => (),
+                .Err(e) => fail mono_kit.io_err(e),
+            }
+        }
+        let real = match mono_kit.lstat_opt(dir) { .Some(st) => st.kind == std.sys.FileKind.Dir, .None => false }
+        if !real { fail mono_kit.err("QA mutex: symlink or non-directory in $dir") }
+    }
+    dir
+}
+
+// Resolves any symlink on `file` and creates a 0-byte target when missing so bsqlite.Database.open_rw
+// binds and locks the real on-disk inode (shared with Node's node:sqlite) rather than staying virtual.
+priv fn resolve_mutex_file(file: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let target = file.clone()
+    let hops: u64 = 0u64
+    while !mono_kit.exists_follow(target) && hops < 40u64 {
+        let .Some(st) = mono_kit.lstat_opt(target) else { break }
+        if st.kind != std.sys.FileKind.Symlink { break }
+        let link = std.sys.Fs.read_link(target) catch { e => fail mono_kit.io_err(e) }
+        let parent = std.path.parent_in(.Posix, target) catch { NotFound {} => "." }
+        target = mono_kit.resolve_lexical(if parent.is_empty() { "." } else { parent }, link)
+        hops = hops + 1u64
+    }
+    match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), std.sys.OpenHow.CreateNew, mono_kit.MODE_FILE_PRIVATE)) {
+        .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+        .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => (),
+        .Err(e) => fail mono_kit.io_err(e),
+    }
+    mono_kit.realpath_existing(file)?
+}
+
+priv fn release_db(move db: bsqlite.Database) needs { std.sys.Fs } {
+    match (try db.exec("ROLLBACK")) {
+        .Ok(_) | .Err(_) => (),
+    }
+    bsqlite.Database.close(move db)
+}
+
+priv fn open_locked(file: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(file)?
+    db.set_busy_timeout(std.time.millis(0i64))
+    match (try db.exec("BEGIN IMMEDIATE")) {
+        .Ok(_) => move db,
+        .Err(e) => { bsqlite.Database.close(move db); fail e },
+    }
+}
+
+priv fn acquire_sqlite_mutex(file: str, label: str, busy_ms: u64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { mono_kit.CmdError } {
+    let resolved = resolve_mutex_file(file)?
+    let start_ns = std.sys.Clock.now()
+    loop {
+        match move (try open_locked(resolved)) {
+            .Ok(db) => return move db,
+            .Err(bsqlite.Error.Busy) => {
+                if (std.sys.Clock.now() - start_ns) / 1_000_000u64 >= busy_ms {
+                    fail mono_kit.err("QA mutex: $label is held by another host step (database is locked)")
+                }
+                std.time.sleep(std.time.millis(MUTEX_POLL_MS.to_i64()))
+            },
+            .Err(e) => fail mono_kit.err("QA mutex: $label: ${bsqlite.error_text(e)}"),
+        }
+    }
+}
+
+priv fn hold<R>(
+    file: str,
+    label: str,
+    busy_ms: u64,
+    action: || -> R fails E,
+) -> R needs { std.sys.Fs, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError, E } {
+    if HeldMutexes.is_held(file) {
+        return action()?
+    }
+    let db = acquire_sqlite_mutex(file, label, busy_ms)?
+    HeldMutexes.mark_held(file)
+    defer {
+        HeldMutexes.unmark_held(file)
+        release_db(move db)
+    }
+    action()?
+}
+
+pub fn with_task_mutex<R>(
+    root: str,
+    issue: str,
+    action: || -> R fails E,
+    busy_ms: u64 = MUTEX_BUSY_MS,
+) -> R needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError, E } {
+    if !is_issue_key(issue) {
+        fail mono_kit.err("QA mutex: issue key required")
+    }
+    let folder = real_folder(root, ["qa", issue.clone()])?
+    hold(std.path.join_in(.Posix, folder, MUTEX_FILE), "qa/$issue/", busy_ms, action)?
+}
+
+priv fn release_dbs(move dbs: Vec<bsqlite.Database>) needs { std.sys.Fs } {
+    for db in move dbs {
+        release_db(move db)
+    }
+}
+
+pub fn with_task_mutexes<R>(
+    root: str,
+    issues: Vec<str>,
+    action: || -> R fails E,
+    busy_ms: u64 = MUTEX_BUSY_MS,
+) -> R needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError, E } {
+    let seen = Set.new<str>()
+    let keys: Vec<str> = []
+    for i in 0u64..issues.len() {
+        let key = issues[i]
+        if !is_issue_key(key) {
+            fail mono_kit.err("QA mutex: issue key required")
+        }
+        if seen.insert(key.clone()) {
+            keys.push(key.clone())
+        }
+    }
+    keys.sort()
+    let dbs: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+    let newly_held: Vec<str> = []
+    let acq = try {
+        for i in 0u64..keys.len() {
+            let key = keys[i].clone()
+            let folder = real_folder(root, ["qa", key.clone()])?
+            let file = std.path.join_in(.Posix, folder, MUTEX_FILE)
+            if !HeldMutexes.is_held(file) {
+                let db = acquire_sqlite_mutex(file, "qa/$key/", busy_ms)?
+                dbs.push_linear(move db)
+                HeldMutexes.mark_held(file)
+                newly_held.push(move file)
+            }
+        }
+    }
+    if acq is .Err(e) {
+        for i in 0u64..newly_held.len() { HeldMutexes.unmark_held(newly_held[i]) }
+        release_dbs(move dbs)
+        fail e
+    }
+    defer {
+        for i in 0u64..newly_held.len() { HeldMutexes.unmark_held(newly_held[i]) }
+        release_dbs(move dbs)
+    }
+    action()?
+}
+
+pub fn with_state_mutex<R>(
+    root: str,
+    action: || -> R fails E,
+    busy_ms: u64 = MUTEX_BUSY_MS,
+) -> R needs { std.sys.Fs, std.sys.Env, std.sys.Clock, HeldMutexes } fails { mono_kit.CmdError, E } {
+    let folder = real_folder(root, ["qa"])?
+    hold(std.path.join_in(.Posix, folder, STATE_MUTEX_FILE), "qa/setup.json", busy_ms, action)?
+}

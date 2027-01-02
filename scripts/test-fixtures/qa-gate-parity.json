@@ -1,0 +1,251 @@
+{
+  "issue": "EXAMPLE-1",
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "otherHead": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "reportUrl": "https://linear.app/example/issue/EXAMPLE-1/thin-qa#comment-abc123",
+  "recipeConfig": {
+    "projectName": "Example App",
+    "qa": {
+      "mode": "terminal",
+      "install": [],
+      "start": "node --version",
+      "ready": { "command": "git rev-parse HEAD", "identity": "exact SHA" },
+      "data": { "source": "local-fixtures", "description": "local scratch fixtures" },
+      "forbiddenActions": ["No production writes"]
+    }
+  },
+  "parseRisk": [
+    { "value": null, "expected": null },
+    { "value": "tiny", "expected": "tiny" },
+    { "value": "standard", "expected": "standard" },
+    { "value": "deep", "expected": "deep" },
+    { "value": "risky", "expected": "risky" },
+    { "value": "unknown", "error": "QA: invalid risk: unknown (expected tiny, standard, deep, risky)" },
+    { "value": "", "error": "QA: invalid risk:  (expected tiny, standard, deep, risky)" }
+  ],
+  "stricterRisk": [
+    { "values": ["tiny", "deep", "standard"], "expected": "deep" },
+    { "values": ["standard", "risky"], "expected": "risky" },
+    { "values": [null, "tiny"], "expected": "tiny" },
+    { "values": [], "expected": null }
+  ],
+  "testerMode": [
+    { "name": "risky-gate", "configKind": "recipe", "risk": "risky", "release": false, "expected": "gate" },
+    { "name": "standard-release", "configKind": "recipe", "risk": "standard", "release": false, "expected": "release" },
+    { "name": "tiny-release", "configKind": "recipe", "risk": "tiny", "release": false, "expected": "release" },
+    { "name": "deep-release", "configKind": "recipe", "risk": "deep", "release": false, "expected": "release" },
+    { "name": "risky-release-flag", "configKind": "recipe", "risk": "risky", "release": true, "expected": "release" },
+    { "name": "no-risk", "configKind": "recipe", "risk": null, "release": false, "expected": "no-risk" },
+    { "name": "before-merge-false", "configKind": "beforeMergeFalse", "risk": "risky", "release": false, "expected": "on-request" },
+    { "name": "enabled-false", "configKind": "enabledFalse", "risk": "risky", "release": false, "expected": "off" },
+    { "name": "no-recipe-ask", "configKind": "noRecipe", "risk": "risky", "release": false, "expected": "ask" },
+    { "name": "no-recipe-setup", "configKind": "noRecipeEnabled", "risk": "risky", "release": false, "expected": "setup" }
+  ],
+  "deliveryState": [
+    {
+      "name": "valid-passed-claim",
+      "configKind": "recipe",
+      "risk": "risky",
+      "qa": { "verdict": "passed", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "report": "https://linear.app/example/issue/EXAMPLE-1/thin-qa#comment-abc123" },
+      "expectedState": "passed",
+      "expectedReason": "QA passed"
+    },
+    {
+      "name": "valid-passed-claim-slug-and-kind",
+      "configKind": "recipe",
+      "risk": "risky",
+      "qa": { "verdict": "passed", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "report": "https://linear.app/example/issue/EXAMPLE-1/slug#comment-42", "kind": "project" },
+      "expectedState": "passed",
+      "expectedReason": "QA passed",
+      "expectedKind": "project"
+    },
+    {
+      "name": "missing-qa-risky",
+      "configKind": "recipe",
+      "risk": "risky",
+      "qa": null,
+      "expectedState": "waiting",
+      "expectedReason": "QA: передайте поле qa: { verdict: \"passed\", head: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", report: \"https://linear.app/.../issue/EXAMPLE-1#comment-...\" } в запросе слияния"
+    },
+    {
+      "name": "verdict-failed",
+      "configKind": "recipe",
+      "risk": "risky",
+      "qa": { "verdict": "failed", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "report": "https://linear.app/example/issue/EXAMPLE-1/thin-qa#comment-abc123" },
+      "expectedState": "failed",
+      "expectedReason": "QA: проверка не пройдена — вердикт \"failed\" (нужен \"passed\")"
+    },
+    {
+      "name": "verdict-unverified",
+      "configKind": "recipe",
+      "risk": "risky",
+      "qa": { "verdict": "unverified", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "report": "https://linear.app/example/issue/EXAMPLE-1/thin-qa#comment-abc123" },
+      "expectedState": "failed",
+      "expectedReason": "QA: проверка не пройдена — вердикт \"unverified\" (нужен \"passed\")"
+    },
+    {
+      "name": "verdict-empty",
+      "configKind": "recipe",
+      "risk": "risky",
+      "qa": { "verdict": "", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "report": "https://linear.app/example/issue/EXAMPLE-1/thin-qa#comment-abc123" },
+      "expectedState": "failed",
+      "expectedReason": "QA: проверка не пройдена — вердикт не указан (нужен \"passed\")"
+    },
+    {
+      "name": "wrong-head",
+      "configKind": "recipe",
+      "risk": "risky",
+      "qa": { "verdict": "passed", "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "report": "https://linear.app/example/issue/EXAMPLE-1/thin-qa#comment-abc123" },
+      "expectedState": "failed",
+      "expectedReason": "QA: проверка относится к другому коммиту (bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb), ожидается aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "missing-head",
+      "configKind": "recipe",
+      "risk": "risky",
+      "qa": { "verdict": "passed", "report": "https://linear.app/example/issue/EXAMPLE-1/thin-qa#comment-abc123" },
+      "expectedState": "failed",
+      "expectedReason": "QA: проверка относится к другому коммиту (не указан), ожидается aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "ordinary-standard-not-connected",
+      "configKind": "recipe",
+      "risk": "standard",
+      "qa": null,
+      "expectedState": "not-connected",
+      "expectedReason": "тестировщик проверит выпуск целиком"
+    },
+    {
+      "name": "no-recipe-without-qa",
+      "configKind": "noRecipeEnabled",
+      "risk": "risky",
+      "qa": null,
+      "expectedState": "not-connected",
+      "expectedReason": "тестировщик ещё не настроен",
+      "expectedSetup": "recipe"
+    },
+    {
+      "name": "no-recipe-with-bad-qa-head",
+      "configKind": "noRecipeEnabled",
+      "risk": "risky",
+      "qa": { "verdict": "passed", "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "report": "https://linear.app/example/issue/EXAMPLE-1/thin-qa#comment-abc123" },
+      "expectedState": "failed",
+      "expectedReason": "QA: проверка относится к другому коммиту (bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb), ожидается aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "no-recipe-with-bad-qa-verdict",
+      "configKind": "noRecipeEnabled",
+      "risk": "risky",
+      "qa": { "verdict": "failed", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "report": "https://linear.app/example/issue/EXAMPLE-1/thin-qa#comment-abc123" },
+      "expectedState": "failed",
+      "expectedReason": "QA: проверка не пройдена — вердикт \"failed\" (нужен \"passed\")"
+    }
+  ],
+  "badReportUrls": [
+    "https://linear.app/example/issue/EXAMPLE-1",
+    "https://linear.app/example/issue/EXAMPLE-1#other",
+    "https://linear.app/example/issue/EXAMPLE-1/..#comment-1",
+    "https://linear.app/example#other/issue/EXAMPLE-1#comment-1",
+    "https://linear.app/team/project/other/issue/EXAMPLE-1#comment-1",
+    "https://linear.app/issue/EXAMPLE-1#comment-1",
+    "https://linear.app:444/team/issue/EXAMPLE-1#comment-1",
+    "https://linear.app/example/issue/OTHER-9#comment-1",
+    "https://example.com/report#comment-1",
+    "http://linear.app/example/issue/DEMO-1#comment-1"
+  ],
+  "legacyBadCerts": [
+    { "scope": "task", "issue": "EXAMPLE-1", "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": "OTHER-2", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": { "key": "OTHER-1" }, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": ["OTHER-1"], "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": 123, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": true, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "passed" },
+    { "scope": "task", "issue": "EXAMPLE-1", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "given-version", "recipeSource": "config", "gateEligible": false, "verdict": "passed" },
+    { "scope": "task", "issue": "EXAMPLE-1", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "file", "gateEligible": false, "verdict": "passed" },
+    { "scope": "task", "issue": "EXAMPLE-1", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "mode": "ship", "recipeSource": "config", "gateEligible": true, "verdict": "failed" }
+  ],
+  "polishRemarksFixture": {
+    "issue": "SRC-1",
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ledger": {
+      "issue": "SRC-1",
+      "customTopKey": "keep-me",
+      "remarks": [
+        {
+          "id": "SC-L1",
+          "source": "screen-check",
+          "item": "L1",
+          "artboard": "Home",
+          "mode": "light",
+          "kind": "look",
+          "expected": "a",
+          "actual": "b",
+          "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "evidence": [],
+          "outcome": "closed",
+          "foundAt": "2027-01-01T00:00:00.000Z"
+        },
+        {
+          "id": "V-aaaaaaaaaaaa-B1",
+          "source": "qa",
+          "item": "I1",
+          "artboard": null,
+          "mode": null,
+          "kind": null,
+          "expected": "a",
+          "actual": "b",
+          "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bug": "B1",
+          "scope": "task",
+          "evidence": [],
+          "outcome": "open",
+          "foundAt": "2027-01-01T00:00:00.000Z"
+        },
+        {
+          "id": "SC-N1",
+          "source": "screen-check",
+          "item": "N1",
+          "artboard": "Home",
+          "mode": "light",
+          "kind": "font-1px",
+          "expected": "16px",
+          "actual": "15px",
+          "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "evidence": [],
+          "outcome": "closed",
+          "foundAt": "2027-01-01T00:00:00.000Z"
+        }
+      ]
+    },
+    "gate": {
+      "issue": "SRC-1",
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "state": "passed",
+      "lists": {
+        "passed": [],
+        "holding": [],
+        "standGap": [
+          { "scope": "task", "item": "S1", "remark": "SG-1", "expected": "e", "actual": "a" }
+        ],
+        "separate": [],
+        "polish": [
+          { "remark": "SC-L1", "item": "L1", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "expected": "a", "actual": "b" },
+          { "bug": "B1", "scope": "task", "item": "I1", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "expected": "a", "actual": "b" },
+          { "bug": "B2", "scope": "task", "item": "I2", "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "expected": "c", "actual": "d" }
+        ],
+        "screenNotes": [
+          { "item": "N1", "screen": "Home", "point": "title/font", "kind": "font-1px" },
+          { "item": "N2", "screen": "Home", "point": "sub/font", "kind": "font-1px" }
+        ]
+      }
+    },
+    "expectedIds": [
+      "SRC-1:V-aaaaaaaaaaaa-B1",
+      "SRC-1:task:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:B2",
+      "SRC-1:stand:task:SG-1"
+    ],
+    "expectedNoiseIds": [
+      "SRC-1:N2"
+    ]
+  }
+}
