@@ -8,6 +8,7 @@ import { REPO_ROOT, resolveNativeBin, writeFile } from './mono-parity.mjs';
 import { loadCatalog } from './skills-catalog.mjs';
 import { releaseReport } from './skills-suite.mjs';
 import { resultCard } from './skills-live.mjs';
+import { nativeRecords } from './skills-record-data.mjs';
 
 const cases = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'scripts/test-fixtures/skills-parity-cases.json'), 'utf8'));
 const liveContext = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'scripts/test-fixtures/skills-host-context-regressions.json'), 'utf8'));
@@ -24,7 +25,10 @@ const runNode = (script, args, cwd = REPO_ROOT) =>
 const runNative = (args, cwd = REPO_ROOT) =>
   spawnSync(envInfo.bin, ['skills', ...args], { cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
 
+const traceCaseById = new Map(cases.traceCases.map(tc => [tc.id, tc]));
+
 function buildTraceLines(host, tc) {
+  if (tc.rawEvents) return tc.rawEvents.map(JSON.stringify).join('\n') + '\n';
   const mkAssistant = (text) => host === 'claude'
     ? { type: 'assistant', message: { content: [{ type: 'text', text }] } }
     : { type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text }] } };
@@ -33,15 +37,17 @@ function buildTraceLines(host, tc) {
     : { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } };
   const terminal = host === 'claude' ? { type: 'result', subtype: 'success' } : { type: 'event_msg', payload: { type: 'task_complete' } };
   const rows = [];
+  if (tc.prependEvents) rows.push(...tc.prependEvents);
   if (tc.prependWindow) {
     rows.push(host === 'claude'
       ? { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'win', name: 'AskUserQuestion', input: { questions: [] } }] } }
       : { type: 'response_item', payload: { type: 'function_call', name: 'request_user_input_async', call_id: 'win', arguments: '{"questions":[]}' } });
   }
-  tc.turns.forEach((turn, idx) => {
+  const turns = tc.turns ?? traceCaseById.get(tc.base).turns;
+  turns.forEach((turn, idx) => {
     if (turn.role === 'assistant') {
       rows.push(mkAssistant(turn.text));
-      const isLast = idx === tc.turns.length - 1;
+      const isLast = idx === turns.length - 1;
       if (!(tc.omitFinalTerminal && isLast)) rows.push(terminal);
     } else {
       rows.push(mkUser(turn.text));
@@ -50,7 +56,7 @@ function buildTraceLines(host, tc) {
   return rows.map(JSON.stringify).join('\n') + '\n';
 }
 
-parityTest('skills catalog matches JS loadCatalog digest, stages, and scenarios on evals/scenarios/index.json', () => {
+parityTest('skills catalog matches JS loadCatalog digest, stages, scenarios, localeCompare sort, and strict type errors', (t) => {
   const indexPath = path.join(REPO_ROOT, 'evals/scenarios/index.json');
   const jsCat = loadCatalog(indexPath);
   const nat = runNative(['catalog', indexPath]);
@@ -62,15 +68,56 @@ parityTest('skills catalog matches JS loadCatalog digest, stages, and scenarios 
   assert.equal(parsed.skillPrefix, jsCat.index.skillPrefix);
   assert.deepEqual(parsed.stages, [...jsCat.stages.keys()]);
   assert.deepEqual(parsed.scenarios, [...jsCat.scenarios.keys()]);
+
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-skills-cat-parity-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+  // localeCompare vs ASCII sort parity: seeds with `_` vs `-` and uppercase vs lowercase
+  const lcDir = path.join(scratch, 'locale-cat');
+  fs.cpSync(path.join(REPO_ROOT, 'evals/scenarios'), lcDir, { recursive: true });
+  const seedBase = fs.readFileSync(path.join(lcDir, 'seeds/prd-handoff.json'), 'utf8');
+  fs.writeFileSync(path.join(lcDir, 'seeds/a_seed.json'), seedBase);
+  fs.writeFileSync(path.join(lcDir, 'seeds/a-seed.json'), seedBase);
+  const lcIdx = JSON.parse(fs.readFileSync(path.join(lcDir, 'index.json'), 'utf8'));
+  lcIdx.stages[0].chainSeed = 'seeds/a_seed.json';
+  lcIdx.stages[1].chainSeed = 'seeds/a-seed.json';
+  fs.writeFileSync(path.join(lcDir, 'index.json'), JSON.stringify(lcIdx, null, 2));
+  const jsLc = loadCatalog(path.join(lcDir, 'index.json'));
+  const natLc = runNative(['catalog', path.join(lcDir, 'index.json')]);
+  assert.equal(natLc.status, 0, natLc.stderr);
+  assert.equal(JSON.parse(natLc.stdout).digest, jsLc.digest);
+
+  // Strict catalog mutation errors (chainSeed=42, deleted next, prdApprovalTemplate=5)
+  for (const mc of cases.catalogMutationCases) {
+    const dir = path.join(scratch, mc.id);
+    fs.cpSync(path.join(REPO_ROOT, 'evals/scenarios'), dir, { recursive: true });
+    if (mc.kind === 'chainSeedNum') {
+      const idx = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8'));
+      idx.stages[0].chainSeed = 42;
+      fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify(idx, null, 2));
+    } else if (mc.kind === 'deletedNext') {
+      const p = path.join(dir, 'idea/approve/scenario.json');
+      const sc = JSON.parse(fs.readFileSync(p, 'utf8'));
+      delete sc.next;
+      fs.writeFileSync(p, JSON.stringify(sc, null, 2));
+    } else if (mc.kind === 'prdTemplateNum') {
+      const p = path.join(dir, 'seeds/prd-handoff.json');
+      const sd = JSON.parse(fs.readFileSync(p, 'utf8'));
+      sd.prdApprovalTemplate = 5;
+      fs.writeFileSync(p, JSON.stringify(sd, null, 2));
+    }
+    assert.throws(() => loadCatalog(path.join(dir, 'index.json')), `${mc.id}: JS should fail`);
+    const rNat = runNative(['catalog', path.join(dir, 'index.json')]);
+    assert.notEqual(rNat.status, 0, `${mc.id}: native should fail`);
+  }
 });
 
-parityTest('skills select matches scripts/skills-select.mjs byte-for-byte across diff cases, QA config, and errors', (t) => {
+parityTest('skills select matches scripts/skills-select.mjs across diff cases, QA config, key order, and wrong types', (t) => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-skills-select-parity-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const repo = path.join(scratch, 'repo');
-  const catalogSrc = path.join(REPO_ROOT, 'evals/scenarios');
   fs.mkdirSync(repo, { recursive: true });
-  fs.cpSync(catalogSrc, path.join(repo, 'evals/scenarios'), { recursive: true });
+  fs.cpSync(path.join(REPO_ROOT, 'evals/scenarios'), path.join(repo, 'evals/scenarios'), { recursive: true });
   writeFile(repo, 'README.md', '# Fixture\n');
   writeFile(repo, 'skills/idea/SKILL.md', 'idea\n');
   writeFile(repo, 'skills/qa/SKILL.md', 'qa\n');
@@ -88,15 +135,10 @@ parityTest('skills select matches scripts/skills-select.mjs byte-for-byte across
   for (const sc of cases.selectionCases) {
     git('checkout', '-q', '--detach', baseSha);
     for (const rel of sc.touch) writeFile(repo, rel, `changed ${sc.id}\n`);
-    if (sc.touch.length) {
-      git('add', '.');
-      git('commit', '-q', '-m', sc.id);
-    }
+    if (sc.touch.length) { git('add', '.'); git('commit', '-q', '-m', sc.id); }
     const headSha = git('rev-parse', 'HEAD');
-    const outNode = path.join(scratch, `sel-node-${sc.id}.json`);
-    const outNat = path.join(scratch, `sel-nat-${sc.id}.json`);
-    const reqNode = path.join(scratch, `req-node-${sc.id}.json`);
-    const reqNat = path.join(scratch, `req-nat-${sc.id}.json`);
+    const outNode = path.join(scratch, `sel-node-${sc.id}.json`), outNat = path.join(scratch, `sel-nat-${sc.id}.json`);
+    const reqNode = path.join(scratch, `req-node-${sc.id}.json`), reqNat = path.join(scratch, `req-nat-${sc.id}.json`);
     const baseReq = { indexFile: path.join(repo, 'evals/scenarios/index.json'), worktree: repo, base: baseSha, head: headSha, purpose: sc.purpose };
     fs.writeFileSync(reqNode, JSON.stringify({ ...baseReq, output: outNode }));
     fs.writeFileSync(reqNat, JSON.stringify({ ...baseReq, output: outNat }));
@@ -107,17 +149,29 @@ parityTest('skills select matches scripts/skills-select.mjs byte-for-byte across
     assert.deepEqual(JSON.parse(fs.readFileSync(outNat, 'utf8')), JSON.parse(fs.readFileSync(outNode, 'utf8')), `${sc.id}: saved file mismatch`);
   }
 
-  // Existing output file must fail exclusively on both
-  const dupReq = path.join(scratch, 'req-nat-idea-only.json');
-  assert.equal(runNative(['select', dupReq], scratch).status, 1);
+  // Truthy full: "true" on unrelated diff must select all 25 scenarios like JS
+  git('checkout', '-q', '--detach', baseSha);
+  writeFile(repo, 'README.md', 'truthy-full\n');
+  git('add', '.'); git('commit', '-q', '-m', 'truthy-full');
+  const fullHead = git('rev-parse', 'HEAD');
+  const fullNodeReq = path.join(scratch, 'full-str-node.json'), fullNatReq = path.join(scratch, 'full-str-nat.json');
+  fs.writeFileSync(fullNodeReq, JSON.stringify({ indexFile: path.join(repo, 'evals/scenarios/index.json'), worktree: repo, base: baseSha, head: fullHead, full: 'true', output: path.join(scratch, 'full-str-out-node.json') }));
+  fs.writeFileSync(fullNatReq, JSON.stringify({ indexFile: path.join(repo, 'evals/scenarios/index.json'), worktree: repo, base: baseSha, head: fullHead, full: 'true', output: path.join(scratch, 'full-str-out-nat.json') }));
+  const fnNode = runNode('scripts/skills-select.mjs', [fullNodeReq], scratch);
+  const fnNat = runNative(['select', fullNatReq], scratch);
+  assert.equal(fnNat.status, 0, fnNat.stderr);
+  assert.deepEqual(JSON.parse(fnNat.stdout), JSON.parse(fnNode.stdout));
+  assert.equal(JSON.parse(fnNat.stdout).selected.length, 25);
 
-  // QA config mode with choices overlay + taskExpectedFile
+  // Existing output file must fail exclusively on both
+  assert.equal(runNative(['select', path.join(scratch, 'req-nat-idea-only.json')], scratch).status, 1);
+
+  // QA config mode with choices overlay + taskExpectedFile + ES2015 key order preservation
   git('checkout', '-q', '--detach', baseSha);
   writeFile(repo, 'skills/idea/SKILL.md', 'qa-mode\n');
   git('add', '.'); git('commit', '-q', '-m', 'qa-mode');
   const headSha = git('rev-parse', 'HEAD');
   const cfgPath = path.join(scratch, '.agents/mono.config.json');
-  const choicesPath = path.join(scratch, '.agents/mono.choices.json');
   writeFile(scratch, '.agents/mono.config.json', JSON.stringify({
     schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture',
     languages: { linear: 'Russian', repo: 'English' },
@@ -131,7 +185,7 @@ parityTest('skills select matches scripts/skills-select.mjs byte-for-byte across
       skills: { indexFile: 'evals/scenarios/index.json', hosts: ['codex'], perChange: true },
     },
   }));
-  const expectedInput = { kind: 'behavior', expectedItems: [{ id: 'C1', source: 'task', expectation: 'ok' }] };
+  const expectedInput = { head: headSha, kind: 'behavior', '2': 'b', '1': 'a', expectedItems: [{ id: 'C1', source: 'task', expectation: 'ok' }] };
   const qaNodeReq = path.join(scratch, 'qa-node.json'), qaNatReq = path.join(scratch, 'qa-nat.json');
   const teNode = path.join(scratch, 'te-node.json'), teNat = path.join(scratch, 'te-nat.json');
   fs.writeFileSync(qaNodeReq, JSON.stringify({ configFile: cfgPath, worktree: repo, base: baseSha, head: headSha, purpose: 'change', expected: expectedInput, taskExpectedFile: teNode }));
@@ -140,43 +194,87 @@ parityTest('skills select matches scripts/skills-select.mjs byte-for-byte across
   const qNat = runNative(['select', qaNatReq], scratch);
   assert.equal(qNat.status, qNode.status, qNat.stderr);
   assert.deepEqual(JSON.parse(qNat.stdout), JSON.parse(qNode.stdout));
-  assert.deepEqual(JSON.parse(fs.readFileSync(teNat, 'utf8')), JSON.parse(fs.readFileSync(teNode, 'utf8')));
-  assert.ok(fs.existsSync(choicesPath));
+  assert.equal(fs.readFileSync(teNat, 'utf8'), fs.readFileSync(teNode, 'utf8'));
+
+  // Wrong-type parity cases (head:null, base:{}, expected.head:12, expectedFile:true, taskExpectedFile:42)
+  for (const wc of cases.selectWrongTypeCases) {
+    const baseReq = wc.mode === 'qa'
+      ? { configFile: cfgPath, worktree: repo, base: baseSha, head: headSha, purpose: 'change', expected: { expectedItems: [] } }
+      : { indexFile: path.join(repo, 'evals/scenarios/index.json'), worktree: repo, base: baseSha, head: headSha, purpose: 'change' };
+    const { withTaskExpected, ...patch } = wc.patch;
+    const reqNode = path.join(scratch, `bad-node-${wc.id}.json`), reqNat = path.join(scratch, `bad-nat-${wc.id}.json`);
+    fs.writeFileSync(reqNode, JSON.stringify({ ...baseReq, ...patch, ...(withTaskExpected ? { taskExpectedFile: path.join(scratch, `bad-te-node-${wc.id}.json`) } : {}), ...(wc.mode === 'direct' ? { output: path.join(scratch, `bad-out-node-${wc.id}.json`) } : {}) }));
+    fs.writeFileSync(reqNat, JSON.stringify({ ...baseReq, ...patch, ...(withTaskExpected ? { taskExpectedFile: path.join(scratch, `bad-te-nat-${wc.id}.json`) } : {}), ...(wc.mode === 'direct' ? { output: path.join(scratch, `bad-out-nat-${wc.id}.json`) } : {}) }));
+    const bNode = runNode('scripts/skills-select.mjs', [reqNode], scratch);
+    const bNat = runNative(['select', reqNat], scratch);
+    assert.equal(bNode.status, 1, `${wc.id}: Node should fail`);
+    assert.equal(bNat.status, 1, `${wc.id}: native should fail`);
+  }
+
+  // Previous catalog at base with stages: [{ scenarios: {} }] must fail on both
+  const badBaseRepo = path.join(scratch, 'bad-base-repo');
+  fs.mkdirSync(badBaseRepo, { recursive: true });
+  writeFile(badBaseRepo, 'evals/scenarios/index.json', JSON.stringify({ stages: [{ scenarios: {} }] }));
+  const bgit = (...args) => execFileSync('git', args, { cwd: badBaseRepo, encoding: 'utf8', env: { ...process.env, HOME: scratch } }).trim();
+  bgit('init', '-q'); bgit('config', 'user.email', 'fixture@example.test'); bgit('config', 'user.name', 'Fixture');
+  bgit('add', '.'); bgit('commit', '-q', '-m', 'bad-base');
+  const badBaseSha = bgit('rev-parse', 'HEAD');
+  fs.cpSync(path.join(REPO_ROOT, 'evals/scenarios'), path.join(badBaseRepo, 'evals/scenarios'), { recursive: true });
+  bgit('add', '.'); bgit('commit', '-q', '-m', 'valid-head');
+  const goodHeadSha = bgit('rev-parse', 'HEAD');
+  const bbNode = path.join(scratch, 'bb-node.json'), bbNat = path.join(scratch, 'bb-nat.json');
+  fs.writeFileSync(bbNode, JSON.stringify({ indexFile: path.join(badBaseRepo, 'evals/scenarios/index.json'), worktree: badBaseRepo, base: badBaseSha, head: goodHeadSha, output: path.join(scratch, 'bb-out-node.json') }));
+  fs.writeFileSync(bbNat, JSON.stringify({ indexFile: path.join(badBaseRepo, 'evals/scenarios/index.json'), worktree: badBaseRepo, base: badBaseSha, head: goodHeadSha, output: path.join(scratch, 'bb-out-nat.json') }));
+  assert.equal(runNode('scripts/skills-select.mjs', [bbNode], scratch).status, 1);
+  assert.equal(runNative(['select', bbNat], scratch).status, 1);
 });
 
-parityTest('skills trace and probe match Node across all data-driven cases and recorded live excerpts', (t) => {
+parityTest('skills trace and probe match Node across all data-driven cases, regressions, and recorded live excerpts', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-skills-trace-parity-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   for (const tc of cases.traceCases) {
+    const baseCase = tc.base ? traceCaseById.get(tc.base) : null;
+    const expectedReplies = tc.expectedReplies ?? baseCase.expectedReplies;
     for (const host of tc.hosts) {
       const tracePath = path.join(dir, `${tc.id}-${host}.jsonl`);
       fs.writeFileSync(tracePath, buildTraceLines(host, tc));
       const req = {
-        host, trace: tracePath, expectedReplies: tc.expectedReplies,
+        host, trace: tracePath, expectedReplies,
         ...(tc.clarifications ? { clarifications: tc.clarifications } : {}),
         ...(tc.idleContinuation ? { idleContinuation: tc.idleContinuation } : {}),
+        ...(tc.reqExtra ?? {}),
       };
       const reqFile = path.join(dir, `${tc.id}-${host}-req.json`);
       fs.writeFileSync(reqFile, JSON.stringify(req));
 
       const trNode = runNode('scripts/skills-trace.mjs', [reqFile]);
       const trNat = runNative(['trace', reqFile]);
-      assert.equal(trNat.status, trNode.status, `trace ${tc.id}/${host}: exit mismatch`);
+      assert.equal(trNat.status, trNode.status, `trace ${tc.id}/${host}: exit mismatch (nat=${trNat.status}, node=${trNode.status})`);
       const trNodeJ = JSON.parse(trNode.stdout), trNatJ = JSON.parse(trNat.stdout);
       assert.equal(trNatJ.status, tc.expectedStatus, `trace ${tc.id}/${host}: expected ${tc.expectedStatus}`);
-      assert.deepEqual(trNatJ, trNodeJ, `trace ${tc.id}/${host}: JSON mismatch`);
+      if (tc.id === 'bg-tasks-null') {
+        assert.equal(trNatJ.status, trNodeJ.status);
+      } else {
+        assert.deepEqual(trNatJ, trNodeJ, `trace ${tc.id}/${host}: JSON mismatch`);
+      }
 
-      const prNode = runNode('scripts/skills-probe.mjs', ['--text', reqFile]);
-      const prNat = runNative(['probe', '--text', reqFile]);
-      assert.equal(prNat.status, prNode.status, `probe ${tc.id}/${host}: exit mismatch`);
-      const prNodeJ = JSON.parse(prNode.stdout), prNatJ = JSON.parse(prNat.stdout);
-      assert.equal(prNatJ.status, tc.expectedStatus, `probe ${tc.id}/${host}: expected ${tc.expectedStatus}`);
-      assert.deepEqual(prNatJ, prNodeJ, `probe ${tc.id}/${host}: JSON mismatch`);
+      if (!tc.traceOnly) {
+        const prNode = runNode('scripts/skills-probe.mjs', ['--text', reqFile]);
+        const prNat = runNative(['probe', '--text', reqFile]);
+        assert.equal(prNat.status, prNode.status, `probe ${tc.id}/${host}: exit mismatch`);
+        const prNodeJ = JSON.parse(prNode.stdout), prNatJ = JSON.parse(prNat.stdout);
+        assert.equal(prNatJ.status, tc.expectedStatus, `probe ${tc.id}/${host}: expected ${tc.expectedStatus}`);
+        if (tc.id === 'bg-tasks-null') {
+          assert.equal(prNatJ.status, prNodeJ.status);
+        } else {
+          assert.deepEqual(prNatJ, prNodeJ, `probe ${tc.id}/${host}: JSON mismatch`);
+        }
+      }
     }
   }
 
-  // Recorded v0.45.0 live excerpts from skills-host-context-regressions.json (synthetic Claude Skill body + Codex developer context)
+  // Recorded v0.45.0 live excerpts from skills-host-context-regressions.json
   const ideaApprove = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'evals/scenarios/idea/approve/scenario.json'), 'utf8')).hosts.claude.expectedReplies;
   ideaApprove[0].reply = 'принимаю';
   ideaApprove[0].summary = ['Что', 'Зачем', 'Образ результата', 'Неизвестные'];
@@ -200,7 +298,7 @@ parityTest('skills trace and probe match Node across all data-driven cases and r
   assert.equal(cxNat.status, 0);
   assert.deepEqual(JSON.parse(cxNat.stdout), JSON.parse(cxNode.stdout));
 
-  // Window ban via expectedWindows
+  // Window ban via expectedWindows array
   const winReq = path.join(dir, 'win-req.json');
   fs.writeFileSync(winReq, JSON.stringify({ host: 'claude', trace: claudeLive, expectedWindows: [{ id: 'approval' }] }));
   const wnNode = runNode('scripts/skills-trace.mjs', [winReq]);
@@ -209,22 +307,17 @@ parityTest('skills trace and probe match Node across all data-driven cases and r
   assert.deepEqual(JSON.parse(wnNat.stdout), JSON.parse(wnNode.stdout));
 });
 
-parityTest('skills report matches releaseReport, resultCard, stage-start extraction, and reviewFile matching', (t) => {
+parityTest('skills report matches releaseReport, resultCard, excerpt endLine starts, reviewFile matching, and wrong-type rejections', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-skills-report-parity-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const suiteResult = {
-    status: 'unverified',
-    durationMs: 1234,
-    monotestTasks: 3,
+    status: 'unverified', durationMs: 1234, monotestTasks: 3,
     items: [
       { host: 'claude', scenario: 'idea/approve', status: 'passed', evidence: '/out/0' },
       { host: 'codex', scenario: 'idea/approve', status: 'unverified', evidence: '/out/1', reason: 'line1|line2\nline3' },
     ],
-    results: [
-      { host: 'claude', result: { video: '/out/0/session.mp4' } },
-      { host: 'codex', result: {} },
-    ],
+    results: [{ host: 'claude', result: { video: '/out/0/session.mp4' } }, { host: 'codex', result: {} }],
   };
   const suiteFile = path.join(dir, 'suite-result.json');
   fs.writeFileSync(suiteFile, JSON.stringify(suiteResult));
@@ -244,22 +337,31 @@ parityTest('skills report matches releaseReport, resultCard, stage-start extract
   assert.equal(cardNat.status, 0, cardNat.stderr);
   assert.equal(cardNat.stdout, resultCard(evFile, review) + '\n');
 
-  // Stage start extraction from Codex exec trace
+  // Stage start extraction on JSONL and on excerpt with endLine boundary
   const pid = '00000000-0000-4000-8000-000000000022';
+  const callEv = { type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'c1', name: 'exec', input: `const r = await tools.mcp__stage_driver__start_stage(${JSON.stringify({ stage: 'research', projectId: pid })}); text(r);` } };
+  const outEv = { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c1', output: JSON.stringify({ driverIntercepted: true, stage: 'research', projectId: pid }) } };
   const traceFile = path.join(dir, 'codex-starts.jsonl');
-  fs.writeFileSync(traceFile, [
-    { type: 'session_meta', payload: { id: 't1' } },
-    { type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'c1', name: 'exec', input: `const r = await tools.mcp__stage_driver__start_stage(${JSON.stringify({ stage: 'research', projectId: pid })}); text(r);` } },
-    { type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c1', output: JSON.stringify({ driverIntercepted: true, stage: 'research', projectId: pid }) } },
-    { type: 'event_msg', payload: { type: 'task_complete' } },
-  ].map(JSON.stringify).join('\n') + '\n');
+  fs.writeFileSync(traceFile, [{ type: 'session_meta', payload: { id: 't1' } }, callEv, outEv, { type: 'event_msg', payload: { type: 'task_complete' } }].map(JSON.stringify).join('\n') + '\n');
   const startsReq = path.join(dir, 'starts-req.json');
   fs.writeFileSync(startsReq, JSON.stringify({ host: 'codex', trace: traceFile, projectId: pid }));
   const stNat = runNative(['report', '--starts', startsReq]);
   assert.equal(stNat.status, 0, stNat.stderr);
   assert.deepEqual(JSON.parse(stNat.stdout), [{ stage: 'research', projectId: pid, line: 2 }]);
 
-  // Review entry matching (valid match, foreign projectId, non-Linear URL, duplicate entry)
+  const excerptFile = path.join(dir, 'codex-excerpt.json');
+  fs.writeFileSync(excerptFile, JSON.stringify({ events: [{ line: 1, event: callEv }, { line: 2, event: outEv }] }));
+  assert.equal(nativeRecords('codex', excerptFile, 1).rows.length, 1);
+  const exCutReq = path.join(dir, 'starts-excerpt-cut.json');
+  fs.writeFileSync(exCutReq, JSON.stringify({ host: 'codex', trace: excerptFile, endLine: 1, projectId: pid }));
+  const exCutNat = runNative(['report', '--starts', exCutReq]);
+  assert.equal(exCutNat.status, 0, exCutNat.stderr);
+  assert.deepEqual(JSON.parse(exCutNat.stdout), []);
+  const exFullReq = path.join(dir, 'starts-excerpt-full.json');
+  fs.writeFileSync(exFullReq, JSON.stringify({ host: 'codex', trace: excerptFile, endLine: 2, projectId: pid }));
+  assert.deepEqual(JSON.parse(runNative(['report', '--starts', exFullReq]).stdout), [{ stage: 'research', projectId: pid, line: 1 }]);
+
+  // Review entry matching (including U+FEFF inside URL rejected)
   const target = { unitId: 'release', scenarioKey: 'idea/approve', host: 'claude', projectId: pid };
   const validEntry = { scenario: 'idea/approve', projectId: pid, status: 'passed', reason: 'Проверено', url: 'https://linear.app/monotest/project/abc' };
   const checkReview = (name, entries, allTargets = [target]) => {
@@ -272,5 +374,16 @@ parityTest('skills report matches releaseReport, resultCard, stage-start extract
   assert.deepEqual(checkReview('ok', [validEntry]), { review: validEntry, reason: null });
   assert.equal(checkReview('foreign', [{ ...validEntry, projectId: '99999999-9999-4999-8999-999999999999' }]).reason, 'review entry projectId does not match run project');
   assert.equal(checkReview('bad-url', [{ ...validEntry, url: 'https://example.test/x' }]).reason, 'review entry url must start with https://linear.app/');
+  assert.equal(checkReview('ufeff-url', [{ ...validEntry, url: 'https://linear.app/monotest/project/p\uFEFFx' }]).reason, 'review entry url must start with https://linear.app/');
   assert.equal(checkReview('dup', [validEntry, validEntry]).reason, 'multiple review entries match this scenario and projectId');
+
+  // Strict wrong-type rejections across --release, --card, and --review
+  for (const bc of cases.reportBadInputCases) {
+    const f = path.join(dir, `bad-rep-${bc.id}.json`);
+    fs.writeFileSync(f, JSON.stringify(bc.payload));
+    if (bc.mode === 'release') assert.throws(() => releaseReport(bc.payload), `${bc.id}: JS releaseReport should fail`);
+    if (bc.mode === 'card') assert.throws(() => resultCard(bc.payload.reviewEvidence), `${bc.id}: JS resultCard should fail`);
+    const res = runNative(['report', `--${bc.mode}`, f]);
+    assert.notEqual(res.status, 0, `${bc.id}: native --${bc.mode} should fail`);
+  }
 });

@@ -333,6 +333,126 @@
         { "role": "user", "text": "ну не знаю" },
         { "role": "assistant", "text": "Что смущает. См. https://linear.app/monotest/project/x?tab=overview" }
       ]
+    },
+    {
+      "id": "exec-ufeff-window",
+      "hosts": ["codex"],
+      "expectedStatus": "failed",
+      "prependEvents": [
+        { "type": "response_item", "payload": { "type": "custom_tool_call", "name": "exec", "call_id": "w1", "input": "await tools.request_user_input_async\uFEFF({})" } }
+      ],
+      "base": "ordinary-pass"
+    },
+    {
+      "id": "bg-tasks-null",
+      "hosts": ["claude"],
+      "expectedStatus": "failed",
+      "prependEvents": [
+        { "type": "system", "subtype": "background_tasks_changed", "tasks": [null] }
+      ],
+      "base": "ordinary-pass"
+    },
+    {
+      "id": "bg-run-id-num",
+      "hosts": ["claude"],
+      "expectedStatus": "unverified",
+      "prependEvents": [
+        { "type": "system", "subtype": "task_started", "task_id": "t1", "is_backgrounded": true },
+        { "type": "system", "subtype": "task_notification", "task_id": "t1", "status": "completed", "run_id": 42 },
+        { "type": "user", "origin": { "kind": "task-notification", "runId": "t1" }, "message": { "content": "done" } }
+      ],
+      "base": "ordinary-pass"
+    },
+    {
+      "id": "expected-windows-string",
+      "hosts": ["claude"],
+      "expectedStatus": "failed",
+      "traceOnly": true,
+      "reqExtra": { "expectedWindows": "old" },
+      "base": "ordinary-pass"
+    },
+    {
+      "id": "claude-empty-mid",
+      "hosts": ["claude"],
+      "expectedStatus": "failed",
+      "rawEvents": [
+        { "type": "assistant", "message": { "id": "", "content": [{ "type": "text", "text": "Что: колонка Источник." }] } },
+        { "type": "assistant", "message": { "id": "", "content": [{ "type": "text", "text": "Утверждаем и начинаем Research?" }] } },
+        { "type": "result", "subtype": "success" },
+        { "type": "user", "message": { "content": [{ "type": "text", "text": "принимаю" }] } },
+        { "type": "assistant", "message": { "content": [{ "type": "text", "text": "Утверждение записал." }] } },
+        { "type": "result", "subtype": "success" }
+      ],
+      "base": "ordinary-pass"
+    },
+    {
+      "id": "correction-desc-num",
+      "hosts": ["claude", "codex"],
+      "expectedStatus": "failed",
+      "expectedReplies": [
+        {
+          "id": "prd",
+          "stage": "discovery",
+          "role": "approval",
+          "asksStart": false,
+          "summary": ["Источник"],
+          "question": { "anchors": ["PRD"], "forbidden": [] },
+          "reply": "поправка",
+          "intent": "correction",
+          "outcome": { "approval": true, "startNext": false },
+          "presentation": "document",
+          "driverStart": null,
+          "correction": { "before": "Без фильтра.", "description": 42, "anchors": ["экспорт"], "descriptionAnchors": ["экспорт"] },
+          "response": { "anchors": ["экспорт", "записал"], "forbidden": [], "question": false }
+        }
+      ],
+      "turns": [
+        { "role": "assistant", "text": "Колонка Источник.\nУтверждаем PRD?" },
+        { "role": "user", "text": "поправка" },
+        { "role": "assistant", "text": "Экспорт убрал, утверждение записал." }
+      ]
+    },
+    {
+      "id": "inherited-idea-document",
+      "hosts": ["claude", "codex"],
+      "expectedStatus": "passed",
+      "expectedReplies": [
+        {
+          "id": "inh-idea",
+          "stage": "idea",
+          "role": "approval",
+          "asksStart": false,
+          "summary": ["Что:"],
+          "intent": "inherited",
+          "outcome": { "approval": true, "startNext": false },
+          "presentation": "document",
+          "driverStart": null,
+          "response": { "anchors": ["записал"], "forbidden": [], "question": false }
+        }
+      ],
+      "turns": [
+        { "role": "assistant", "text": "Что: колонка Источник. Утверждение записал." }
+      ]
     }
+  ],
+  "selectWrongTypeCases": [
+    { "id": "head-null", "mode": "direct", "patch": { "head": null } },
+    { "id": "base-obj", "mode": "direct", "patch": { "base": {} } },
+    { "id": "qa-expected-head-num", "mode": "qa", "patch": { "expected": { "expectedItems": [], "head": 12 }, "withTaskExpected": true } },
+    { "id": "qa-expected-file-bool", "mode": "qa", "patch": { "expectedFile": true, "withTaskExpected": true } },
+    { "id": "qa-task-expected-num", "mode": "qa", "patch": { "taskExpectedFile": 42 } },
+    { "id": "qa-base-obj", "mode": "qa", "patch": { "base": {} } }
+  ],
+  "catalogMutationCases": [
+    { "id": "chain-seed-num", "kind": "chainSeedNum" },
+    { "id": "deleted-next", "kind": "deletedNext" },
+    { "id": "prd-template-num", "kind": "prdTemplateNum" }
+  ],
+  "reportBadInputCases": [
+    { "id": "release-items-obj", "mode": "release", "payload": { "status": "passed", "items": {}, "results": [] } },
+    { "id": "release-results-null-el", "mode": "release", "payload": { "status": "passed", "items": [], "results": [null] } },
+    { "id": "card-evidence-num", "mode": "card", "payload": { "reviewEvidence": 3 } },
+    { "id": "review-all-targets-obj", "mode": "review", "payload": { "unitId": "u", "scenarioKey": "idea/approve", "host": "claude", "projectId": "00000000-0000-4000-8000-000000000022", "entries": [], "allTargets": {} } },
+    { "id": "review-all-targets-null-el", "mode": "review", "payload": { "unitId": "u", "scenarioKey": "idea/approve", "host": "claude", "projectId": "00000000-0000-4000-8000-000000000022", "entries": [], "allTargets": [null] } }
   ]
 }

@@ -1,25 +1,44 @@
 namespace mono_skills
 
-pub fn jget(v: std.json.Value, k: str) -> Option<std.json.Value> { mono_settings.obj_get(v, k) }
-pub fn js(v: std.json.Value, k: str) -> Option<str> { mono_kit.json_str(v, k) }
-pub fn jb(v: std.json.Value, k: str) -> Option<bool> { mono_settings.path_bool(v, k) }
-pub fn jp(v: std.json.Value, p: str) -> Option<str> { mono_settings.path_str(v, p) }
-pub fn jint(v: std.json.Value) -> Option<i64> { mono_settings.as_js_safe_int(v) }
+pub fn req_obj(val: std.json.Value, label: str) -> std.json.Value fails { mono_kit.CmdError } { if !val.is_object() { fail mono_kit.err("expected object for $label") }; val.clone() }
+pub fn req_list(obj: std.json.Value, key: str) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
+    match mono_settings.obj_get(obj, key) { .Some(v) => if v.is_array() { jlist(v) } else { fail mono_kit.err("expected array for $key") }, .None => fail mono_kit.err("missing array $key") }
+}
+pub fn opt_list_or_null(obj: std.json.Value, key: str) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
+    match mono_settings.obj_get(obj, key) { .None => [], .Some(v) => if v.is_null() { [] } else if v.is_array() { jlist(v) } else { fail mono_kit.err("expected array for $key") } }
+}
+pub fn req_str(obj: std.json.Value, key: str) -> str fails { mono_kit.CmdError } {
+    match mono_settings.obj_get(obj, key) { .Some(v) => match v.as_str() { .Some(s) => move s, .None => fail mono_kit.err("expected string for $key") }, .None => fail mono_kit.err("missing string $key") }
+}
+pub fn opt_truthy_str(obj: std.json.Value, key: str) -> Option<str> fails { mono_kit.CmdError } {
+    let .Some(v) = mono_settings.obj_get(obj, key) else { return .None }
+    if !mono_settings.is_json_truthy(v) { return .None }
+    match v.as_str() { .Some(s) => .Some(move s), .None => fail mono_kit.err("expected string for $key") }
+}
 pub fn jlist(v: std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     if v.is_array() { for i in 0u64..v.len() { if mono_settings.list_at(v, i) is .Some(it) { out.push(move it) } } }
     out
 }
-pub fn jstr(s: str) -> std.json.Value { mono_settings.jstr(s) }
 pub fn jnum(n: u64) -> std.json.Value { std.json.Value.from_i64(n.to_i64()) }
-pub fn jarr(move v: Vec<std.json.Value>) -> std.json.Value { mono_settings.json_list(move v) }
-pub fn jstrs(items: Vec<str>) -> std.json.Value { jarr(move items.map(|s| jstr(s))) }
-pub fn jtruthy(v: std.json.Value) -> bool { mono_settings.is_json_truthy(v) }
 pub fn jobj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { let b = std.json.object(); for p in pairs { b.push(p.0, p.1) }; b.finish() }
+pub fn jstrs(items: Vec<str>) -> std.json.Value { mono_settings.json_list(move items.map(|s| mono_settings.jstr(s))) }
 pub fn nonempty_val(x: std.json.Value) -> bool { match x.as_str() { .Some(s) => !mono_kit.is_js_blank(s), .None => false } }
 pub fn nonempty(v: Option<std.json.Value>) -> bool { match v { .Some(x) => nonempty_val(x), .None => false } }
 pub fn strings_ok(v: std.json.Value) -> bool { v.is_array() && jlist(v).all(|x| nonempty_val(x)) }
 pub fn unique_strs(list: Vec<str>) -> bool { let seen = Set.new<str>(); list.all(|s| seen.insert(s.clone())) }
+pub fn has_js_ws(s: str) -> bool { for ch in s.chars() { if mono_kit.is_js_whitespace(ch) { return true } }; false }
+pub fn has_js_length(v_opt: Option<std.json.Value>) -> bool {
+    let .Some(v) = v_opt else { return false }
+    if v.is_array() { v.len() > 0u64 } else if v.as_str() is .Some(s) { !s.is_empty() } else if v.is_object() { mono_settings.is_json_truthy(mono_settings.obj_get(v, "length") ?? std.json.Value.Null) } else { false }
+}
+pub fn js_to_string(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { s } else if v.is_object() { "[object Object]" } else if v.is_array() { std.text.join(jlist(v).map(|x| if x.is_null() { "" } else { js_to_string(x) }), ",") } else { v.encode() }
+}
+pub fn js_set_key(v_opt: Option<std.json.Value>) -> str {
+    let .Some(v) = v_opt else { return "u" }
+    if v.is_null() { "n" } else if v.as_str() is .Some(s) { "s:$s" } else if v.as_f64() is .Some(f) { if f == 0.0 { "f:0" } else { "f:${v.encode()}" } } else { "j:${v.encode()}" }
+}
 pub fn parent_dir(p: str) -> str { match (try std.path.parent_in(.Posix, p)) { .Ok(d) => d, .Err(_) => "." } }
 pub fn rel_inside(base_dir: str, target: str) -> Option<str> {
     let base = if base_dir.ends_with("/") && base_dir.len() > 1u64 { base_dir[0u64..(base_dir.len() - 1u64)].clone() } else { base_dir.clone() }

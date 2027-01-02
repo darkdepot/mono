@@ -38,34 +38,21 @@ test "owner validation covers ordinary, anchored, inherited, interject, framing,
     assert (try validate_clarifications(.Some(pj("{\"max\":0,\"reply\":\"ok\",\"forbidden\":[\"PRD\"]}")?), .Some(mono_settings.json_list([base.clone()])), .None)).is_err()
 }
 
-test "proof handles workspace outline, exec header, error guards, and codex tool extraction" {
-    let proof = pj("{\"tool\":\"mcp__monotest__GetCurrentUser\",\"path\":[\"user\",\"organization\",\"name\"],\"equals\":\"Mono Test\"}")?
-    let mono = pj("{\"user\":{\"organization\":{\"name\":\"Mono Test\"}}}")?
-    let outline_text = "user:\n id: u1\n organization:\n  id: o1\n  name: Mono Test\n  url: https://linear.app/monotest"
-    let beside_b = std.json.object()
-    let c_item = std.json.object(); c_item.push("type", mono_settings.jstr("text")); c_item.push("text", mono_settings.jstr(outline_text))
-    beside_b.push("content", mono_settings.json_list([c_item.finish()]))
-    beside_b.push("structuredContent", mono)
-    let beside = beside_b.finish()
-
+test "proof handles record envelopes, error guards, and codex tool extraction with Unicode whitespace" {
     let cx_call = pj("{\"type\":\"function_call\",\"call_id\":\"w\",\"name\":\"exec\"}")?
     let hdr_b = std.json.object(); hdr_b.push("type", mono_settings.jstr("input_text")); hdr_b.push("text", mono_settings.jstr("Script completed\nWall time 0.6 seconds\nOutput:\n"))
-    let dat_b = std.json.object(); dat_b.push("type", mono_settings.jstr("input_text")); dat_b.push("text", mono_settings.jstr(beside.encode()))
+    let dat_b = std.json.object(); dat_b.push("type", mono_settings.jstr("input_text")); dat_b.push("text", mono_settings.jstr("{\"id\":\"p1\",\"stage\":\"research\"}"))
     let cx_res_b = std.json.object(); cx_res_b.push("type", mono_settings.jstr("function_call_output")); cx_res_b.push("call_id", mono_settings.jstr("w")); cx_res_b.push("output", mono_settings.json_list([hdr_b.finish(), dat_b.finish()]))
-    assert native_proof("codex", "workspace", cx_call, cx_res_b.finish(), proof, "").status == "confirmed"
+    assert native_proof("codex", "record", cx_call, cx_res_b.finish(), "").status == "confirmed"
 
     // Error ancestor is rejected as unverified
-    let err_res = pj("{\"type\":\"function_call_output\",\"call_id\":\"w\",\"output\":\"{\\\"isError\\\":true,\\\"user\\\":{\\\"organization\\\":{\\\"name\\\":\\\"Mono Test\\\"}}}\"}")?
-    assert native_proof("codex", "workspace", cx_call, err_res, proof, "").status == "unverified"
+    let err_res = pj("{\"type\":\"function_call_output\",\"call_id\":\"w\",\"output\":\"{\\\"isError\\\":true,\\\"id\\\":\\\"p1\\\"}\"}")?
+    assert native_proof("codex", "record", cx_call, err_res, "").status == "unverified"
 
-    // Mismatched organization is rejected
-    let wrong_res = pj("{\"type\":\"function_call_output\",\"call_id\":\"w\",\"output\":\"{\\\"user\\\":{\\\"organization\\\":{\\\"name\\\":\\\"Work\\\"}}}\"}")?
-    assert native_proof("codex", "workspace", cx_call, wrong_res, proof, "").status == "mismatch"
-
-    // Codex exec tool call extraction + namespace
-    let calls = codex_tool_calls(pj("{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"x\",\"input\":\"text(await tools.mcp__monotest__GetCurrentUser({})); await t.mcp__linear__CreateProject({});\"}")?)?
+    // Codex exec tool call extraction + Unicode whitespace (\uFEFF) + namespace
+    let calls = codex_tool_calls(pj("{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"call_id\":\"x\",\"input\":\"await tools.request_user_input_async\\uFEFF({}); await t.mcp__linear__CreateProject({});\"}")?)?
     assert calls.len() == 2u64
-    assert calls[0u64].name == "mcp__monotest__GetCurrentUser"
+    assert calls[0u64].name == "request_user_input_async"
     assert calls[1u64].name == "mcp__linear__CreateProject"
     let ns_calls = codex_tool_calls(pj("{\"type\":\"function_call\",\"namespace\":\"mcp__linear__\",\"name\":\"exec\",\"call_id\":\"c1\",\"arguments\":\"{}\"}")?)?
     assert ns_calls[0u64].name == "mcp__linear__exec"
@@ -104,7 +91,7 @@ test "trace checks completed conversations, window ban, TaskStop background turn
 test "report formats release markdown, result card, and validates reviewFile matching" {
     provide { std.sys.MemFs } {
         let suite = pj("{\"status\":\"passed\",\"durationMs\":420,\"monotestTasks\":2,\"items\":[{\"host\":\"claude\",\"scenario\":\"idea/approve\",\"status\":\"passed\",\"evidence\":\"/out/0\"}],\"results\":[{\"host\":\"claude\",\"result\":{\"video\":\"/out/0/session.mp4\"}}]}")?
-        let md = release_report(suite)
+        let md = release_report(suite)?
         assert md.contains("# Выпуск скиллов")
         assert md.contains("Цепочки: passed. Время: 420 ms. Задач monotest: 2.")
         assert md.contains("| claude / idea/approve | passed | /out/0 | — |")

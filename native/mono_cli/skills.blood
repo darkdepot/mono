@@ -27,17 +27,15 @@ priv fn cmd_skills_catalog(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } f
 
 priv fn cmd_skills_select(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { mono_kit.CmdError } {
     let .Some(file) = parse_one_file(args, "Usage: mono skills select <request.json>", false)? else { return }
-    let req = mono_kit.parse_json(mono_kit.read_text_lossy(file)?)?
-    let cfg_path = mono_kit.json_str(req, "configFile") ?? ""
-    let sel = if !cfg_path.is_empty() {
-        let (_, _, merged) = mono_settings.read_merged_config(cfg_path)?
-        mono_skills.select_qa_scenarios(req, merged)?
-    } else {
-        let s = mono_skills.select_scenarios(req)?
-        let out_p = mono_kit.json_str(req, "output") ?? ""
-        if out_p.is_empty() { fail mono_kit.err("selection output path required") }
-        mono_skills.write_exclusive_json(out_p, s)?
-        s
+    let req = mono_skills.req_obj(mono_kit.parse_json(mono_kit.read_text_lossy(file)?)?, "request")?
+    let sel = match mono_skills.opt_truthy_str(req, "configFile")? {
+        .Some(cfg_path) => { let (_, _, merged) = mono_settings.read_merged_config(cfg_path)?; mono_skills.select_qa_scenarios(req, merged)? },
+        .None => {
+            let s = mono_skills.select_scenarios(req)?
+            let out_p = mono_skills.req_str(req, "output")?
+            if out_p.is_empty() { fail mono_kit.err("selection output path required") }
+            mono_skills.write_exclusive_json(out_p, s)?; s
+        },
     }
     mono_kit.write_out(mono_kit.format_json_pretty(sel))?
     if mono_kit.json_str(sel, "status") == .Some("uncovered") { fail mono_kit.err_code(2u8, "") }
@@ -53,13 +51,20 @@ priv fn cmd_skills_probe(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fai
     let .Some(file) = parse_one_file(args, "Usage: mono skills probe [--text] <request.json>", true)? else { return }
     let res = match (try { mono_kit.parse_json(mono_kit.read_text_lossy(file)?)? }) {
         .Ok(req) => mono_skills.probe_text(req),
-        .Err(e) => mono_skills.jobj([("status", mono_skills.jstr("unverified")), ("reason", mono_skills.jstr(e.message))]),
+        .Err(e) => mono_skills.jobj([("status", mono_settings.jstr("unverified")), ("reason", mono_settings.jstr(e.message))]),
     }
     emit_status_json(res)?
 }
 
-priv fn target_from_json(t: std.json.Value) -> mono_skills.ReviewTarget {
-    mono_skills.ReviewTarget { unit_id: mono_kit.json_str(t, "unitId") ?? "", scenario_key: mono_kit.json_str(t, "scenarioKey") ?? "", host: mono_kit.json_str(t, "host") ?? "", project_id: mono_kit.json_str(t, "projectId") ?? "" }
+priv fn opt_null_str(obj: std.json.Value, key: str) -> str fails { mono_kit.CmdError } {
+    match mono_settings.obj_get(obj, key) { .None => "", .Some(v) => if v.is_null() { "" } else { match v.as_str() { .Some(s) => move s, .None => fail mono_kit.err("expected string for $key") } } }
+}
+priv fn opt_null_u64(obj: std.json.Value, key: str) -> Option<u64> fails { mono_kit.CmdError } {
+    match mono_settings.obj_get(obj, key) { .None => .None, .Some(v) => if v.is_null() { .None } else { match mono_settings.as_js_safe_int(v) { .Some(n) => if n >= 0i64 { .Some(n.to_u64()) } else { fail mono_kit.err("invalid $key") }, .None => fail mono_kit.err("invalid $key") } } }
+}
+priv fn target_from_json(t: std.json.Value) -> mono_skills.ReviewTarget fails { mono_kit.CmdError } {
+    let _ = mono_skills.req_obj(t, "target")?
+    mono_skills.ReviewTarget { unit_id: opt_null_str(t, "unitId")?, scenario_key: opt_null_str(t, "scenarioKey")?, host: opt_null_str(t, "host")?, project_id: opt_null_str(t, "projectId")? }
 }
 
 priv fn cmd_skills_report(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
@@ -67,31 +72,29 @@ priv fn cmd_skills_report(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fa
     let (mode, file): (Option<str>, Option<str>) = (.None, .None)
     for arg in args {
         if arg == "--help" || arg == "-h" { mono_kit.write_out("$usage\n")?; return }
-        if mono_settings.str_in(arg, ["--release", "--card", "--starts", "--review"]) {
-            if mode.is_some() { fail mono_kit.usage_err("duplicate or conflicting report mode: $arg") }
-            mode = .Some(arg[2u64..arg.len()].clone()); continue
-        }
+        if mono_settings.str_in(arg, ["--release", "--card", "--starts", "--review"]) { if mode.is_some() { fail mono_kit.usage_err("duplicate or conflicting report mode: $arg") }; mode = .Some(arg[2u64..arg.len()].clone()); continue }
         if arg.starts_with("-") { fail mono_kit.usage_err("unknown argument: $arg") }
         if file.is_some() { fail mono_kit.usage_err("unexpected argument: $arg") }
         file = .Some(arg.clone())
     }
     let .Some(path) = file else { fail mono_kit.usage_err(usage) }
-    let req = mono_kit.parse_json(mono_kit.read_text_lossy(path)?)?
+    let req = mono_skills.req_obj(mono_kit.parse_json(mono_kit.read_text_lossy(path)?)?, "report request")?
     match mode ?? if mono_settings.obj_has(req, "reviewEvidence") { "card" } else { "release" } {
-        "release" => mono_kit.write_out("${mono_skills.release_report(req)}\n")?,
-        "card" => mono_kit.write_out("${mono_skills.result_card(mono_kit.json_str(req, "reviewEvidence") ?? path, mono_settings.obj_get(req, "review"))?}\n")?,
+        "release" => mono_kit.write_out("${mono_skills.release_report(req)?}\n")?,
+        "card" => {
+            let ev_path = match mono_settings.obj_get(req, "reviewEvidence") { .Some(v) => match v.as_str() { .Some(s) => move s, .None => fail mono_kit.err("reviewEvidence path required") }, .None => path.clone() }
+            mono_kit.write_out("${mono_skills.result_card(ev_path, mono_settings.obj_get(req, "review"))?}\n")?
+        },
         "starts" => {
-            let sl: u64 = match mono_settings.obj_get(req, "stageStartLine") { .Some(v) => (mono_settings.as_js_safe_int(v) ?? 0i64).to_u64(), .None => 0u64 }
-            let el: Option<u64> = match mono_settings.obj_get(req, "endLine") { .Some(v) => match mono_settings.as_js_safe_int(v) { .Some(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }, .None => .None }, .None => .None }
-            let out = mono_skills.trace_stage_starts(mono_kit.json_str(req, "host") ?? "", mono_kit.json_str(req, "trace") ?? "", sl, el, mono_kit.json_str(req, "projectId") ?? "")
-                .map(|st| mono_skills.jobj([("stage", mono_skills.jstr(st.stage)), ("projectId", mono_skills.jstr(st.project_id)), ("line", mono_skills.jnum(st.line))]))
-            mono_kit.write_out(mono_kit.format_json_pretty(mono_skills.jarr(move out)))?
+            let out = mono_skills.trace_stage_starts(opt_null_str(req, "host")?, opt_null_str(req, "trace")?, opt_null_u64(req, "stageStartLine")? ?? 0u64, opt_null_u64(req, "endLine")?, opt_null_str(req, "projectId")?)
+                .map(|st| mono_skills.jobj([("stage", mono_settings.jstr(st.stage)), ("projectId", mono_settings.jstr(st.project_id)), ("line", mono_skills.jnum(st.line))]))
+            mono_kit.write_out(mono_kit.format_json_pretty(mono_settings.json_list(move out)))?
         },
         "review" => {
-            let raw = mono_settings.obj_get(req, "entries") ?? mono_settings.empty_list()
-            let entries: Vec<std.json.Value> = if raw.is_array() { mono_skills.jlist(raw) } else { [raw] }
-            let targets = mono_skills.jlist(mono_settings.obj_get(req, "allTargets") ?? mono_settings.empty_list()).map(|t| target_from_json(t))
-            let (rev, reason) = mono_skills.resolve_review_for_result(entries, target_from_json(req), targets)
+            let entries: Vec<std.json.Value> = match mono_settings.obj_get(req, "entries") { .None => [], .Some(raw) => if raw.is_array() { mono_skills.jlist(raw) } else if raw.is_object() { [raw] } else { fail mono_kit.err("expected array or object for entries") } }
+            let targets: Vec<mono_skills.ReviewTarget> = []
+            for t in mono_skills.opt_list_or_null(req, "allTargets")? { targets.push(target_from_json(t)?) }
+            let (rev, reason) = mono_skills.resolve_review_for_result(entries, target_from_json(req)?, targets)
             mono_kit.write_out(mono_kit.format_json_pretty(mono_skills.jobj([("review", rev ?? std.json.Value.Null), ("reason", mono_settings.jopt_str(reason))])))?
         },
         _ => fail mono_kit.usage_err(usage),
