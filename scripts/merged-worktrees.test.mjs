@@ -6,6 +6,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import {
+  MERGED_WORKTREES_SWEEP_BUDGET_MS,
+  MERGED_WORKTREES_SWITCH_MIN_BUDGET_MS,
   findBlockedIgnoredFile,
   isRebuildableIgnoredPath,
   parseWorktreePorcelain,
@@ -436,6 +438,7 @@ test('MONO-1535 review B5: passes exact remaining timeout to readBusy and stops 
     repo: 'test/product',
     worktree: f.repo,
     issue: 'MONO-1535',
+    mergedHead: wt.sha,
     cwd: f.base,
     budgetMs: 60_000,
     now: () => clock,
@@ -625,4 +628,302 @@ exec ${JSON.stringify(realGit)} "$@"
 
   assert.equal(fs.readFileSync(path.join(wtDirty.dir, 'late-new.txt'), 'utf8'), 'unsaved\n', 'late untracked file must be preserved');
   assert.ok(rows.some(r => r.path === wtDirty.dir && r.action === 'keep' && /dirty.*after switch/i.test(r.reason)));
+});
+
+test('MONO-1568: empty ignored dirs (including nested) are allowed; non-empty dir, symlink, or unreadable dir still blocks', t => {
+  const f = makeTempGitFixture(t);
+  fs.appendFileSync(path.join(f.repo, '.gitignore'), '.worktrees/\nsym-ignored\n');
+  git(f.repo, 'add', '.gitignore');
+  git(f.repo, 'commit', '-m', 'ignore worktrees and sym');
+  git(f.repo, 'push', 'origin', 'main');
+  const mainSha = git(f.repo, 'rev-parse', 'HEAD');
+
+  const mkPr = (n, headRef) => [{ number: n, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: headRef, repo: { full_name: 'test/product' } } }];
+
+  const wtEmpty = f.addBranchCommit('ig-empty', 'e1.txt', '1\n', { from: mainSha });
+  fs.mkdirSync(path.join(wtEmpty.dir, '.worktrees', 'nested', 'deep'), { recursive: true });
+  assert.equal(findBlockedIgnoredFile(wtEmpty.dir).ok, true, 'nested empty ignored dirs must pass');
+
+  const wtWithFile = f.addBranchCommit('ig-file', 'e2.txt', '2\n', { from: mainSha });
+  fs.mkdirSync(path.join(wtWithFile.dir, '.worktrees', 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(wtWithFile.dir, '.worktrees', 'nested', 'data.txt'), '');
+  assert.equal(findBlockedIgnoredFile(wtWithFile.dir).ok, false, 'ignored dir with any file must block');
+
+  const extEmpty = path.join(f.base, 'ext-empty');
+  fs.mkdirSync(extEmpty, { recursive: true });
+  const wtWithSymInside = f.addBranchCommit('ig-sym-in', 'e3.txt', '3\n', { from: mainSha });
+  fs.mkdirSync(path.join(wtWithSymInside.dir, '.worktrees'), { recursive: true });
+  fs.symlinkSync(extEmpty, path.join(wtWithSymInside.dir, '.worktrees', 'link'));
+  assert.equal(findBlockedIgnoredFile(wtWithSymInside.dir).ok, false, 'symlink inside ignored dir must block');
+
+  const wtSymItself = f.addBranchCommit('ig-sym-top', 'e4.txt', '4\n', { from: mainSha });
+  fs.symlinkSync(extEmpty, path.join(wtSymItself.dir, 'sym-ignored'));
+  assert.equal(findBlockedIgnoredFile(wtSymItself.dir).ok, false, 'ignored symlink to empty dir must block');
+
+  const wtRealEnv = f.addBranchCommit('ig-env', 'e5.txt', '5\n', { from: mainSha });
+  fs.writeFileSync(path.join(wtRealEnv.dir, '.env.local'), 'SECRET=1\n');
+
+  const wtUnreadable = f.addBranchCommit('ig-unreadable', 'e6.txt', '6\n', { from: mainSha });
+  const lockedSub = path.join(wtUnreadable.dir, '.worktrees', 'locked');
+  fs.mkdirSync(lockedSub, { recursive: true });
+  const canChmod = process.getuid?.() !== 0;
+  if (canChmod) fs.chmodSync(lockedSub, 0o000);
+  try {
+    if (canChmod) assert.equal(findBlockedIgnoredFile(wtUnreadable.dir).ok, false, 'unreadable ignored dir must block');
+
+    const pullsBySha = {
+      [wtEmpty.sha]: mkPr(1, 'ig-empty'),
+      [wtWithFile.sha]: mkPr(2, 'ig-file'),
+      [wtWithSymInside.sha]: mkPr(3, 'ig-sym-in'),
+      [wtSymItself.sha]: mkPr(4, 'ig-sym-top'),
+      [wtRealEnv.sha]: mkPr(5, 'ig-env'),
+      [wtUnreadable.sha]: mkPr(6, 'ig-unreadable'),
+    };
+
+    releaseMergedWorktrees({
+      root: f.stateRoot,
+      repo: 'test/product',
+      worktree: f.repo,
+      issue: 'MONO-1568',
+      cwd: f.base,
+      worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+      readDefaultBranch: () => 'main',
+      readBusy: () => ({ cwds: [], commands: [] }),
+      readPulls: sha => pullsBySha[sha] ?? [],
+    });
+
+    assert.equal(git(wtEmpty.dir, 'rev-parse', 'HEAD'), mainSha, 'empty ignored dir copy must be released');
+    assert.equal(git(wtEmpty.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD');
+    assert.equal(git(wtWithFile.dir, 'rev-parse', 'HEAD'), wtWithFile.sha, 'non-empty ignored dir must be kept');
+    assert.equal(git(wtWithSymInside.dir, 'rev-parse', 'HEAD'), wtWithSymInside.sha, 'symlink inside ignored dir must be kept');
+    assert.equal(git(wtSymItself.dir, 'rev-parse', 'HEAD'), wtSymItself.sha, 'ignored symlink must be kept');
+    assert.equal(git(wtRealEnv.dir, 'rev-parse', 'HEAD'), wtRealEnv.sha, 'real ignored .env.local must be kept');
+    if (canChmod) {
+      assert.equal(git(wtUnreadable.dir, 'rev-parse', 'HEAD'), wtUnreadable.sha, 'unreadable ignored dir must be kept');
+    }
+  } finally {
+    if (canChmod) try { fs.chmodSync(lockedSub, 0o700); } catch {}
+  }
+});
+
+test('MONO-1568: 170 copies release just-merged task copies (branch & HEAD) on first merge while capping old sweep at 20s', t => {
+  const f = makeTempGitFixture(t);
+  fs.appendFileSync(path.join(f.repo, '.gitignore'), '.worktrees/\n');
+  git(f.repo, 'add', '.gitignore');
+  git(f.repo, 'commit', '-m', 'ignore worktrees');
+  git(f.repo, 'push', 'origin', 'main');
+  const mainSha = git(f.repo, 'rev-parse', 'HEAD');
+  const tree = git(f.repo, 'rev-parse', 'HEAD^{tree}');
+  const makeCommit = msg => git(f.repo, 'commit-tree', tree, '-p', mainSha, '-m', msg);
+  const mkPr = (n, headRef) => [{ number: n, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: headRef, repo: { full_name: 'test/product' } } }];
+
+  const freshBranch = 'sasha/mono-1568-fresh';
+  const freshSha = makeCommit('fresh-pr');
+  git(f.repo, 'branch', freshBranch, freshSha);
+  const pullsBySha = { [freshSha]: mkPr(1568, freshBranch) };
+
+  const oldWts = [];
+  for (let i = 1; i <= 168; i++) {
+    const id = String(i).padStart(3, '0');
+    const dir = path.join(f.wbWorktrees, `wt-${id}`);
+    const sha = makeCommit(`old-${id}`);
+    const br = `old-${id}`;
+    git(f.repo, 'branch', br, sha);
+    git(f.repo, 'worktree', 'add', '-q', dir, br);
+    pullsBySha[sha] = mkPr(1000 + i, br);
+    oldWts.push({ dir: fs.realpathSync(dir), sha });
+  }
+  // #169 detached at mergedHead, #170 on mergedBranch with empty .worktrees/ (both last alphabetically).
+  const wtDetachedFresh = path.join(f.wbWorktrees, 'wt-169-detached');
+  git(f.repo, 'worktree', 'add', '-q', '--detach', wtDetachedFresh, freshSha);
+  const wtBranchFresh = path.join(f.wbWorktrees, 'wt-170-branch');
+  git(f.repo, 'worktree', 'add', '-q', wtBranchFresh, freshBranch);
+  fs.mkdirSync(path.join(wtBranchFresh, '.worktrees', 'empty'), { recursive: true });
+
+  let clock = 1_000_000;
+  const rows = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1568',
+    mergedBranch: freshBranch,
+    mergedHead: freshSha,
+    cwd: f.base,
+    now: () => clock,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => { clock += 2_000; return { cwds: [], commands: [] }; },
+    readPulls: sha => { clock += 1_000; return pullsBySha[sha] ?? []; },
+  });
+
+  const realDetached = fs.realpathSync(wtDetachedFresh);
+  const realBranch = fs.realpathSync(wtBranchFresh);
+  assert.equal(git(realDetached, 'rev-parse', 'HEAD'), mainSha, 'detached copy at mergedHead must be released on merge #1');
+  assert.equal(git(realBranch, 'rev-parse', 'HEAD'), mainSha, 'branch copy at mergedBranch must be released on merge #1');
+  assert.equal(rows[0].path, realDetached, 'priority copies must run before old copies');
+  assert.equal(rows[1].path, realBranch, 'priority copies must run before old copies');
+  // 2 priority releases (~9s) + 20s sweep cap -> total simulated time well under 35s (not 60s on old copies).
+  assert.ok(clock - 1_000_000 < 35_000, `expected priority + <=20s sweep, got ${clock - 1_000_000}ms`);
+  // Cursor saved from oldWts (not wt-170), so next merge continues into oldWts without restarting at wt-001.
+  const firstOldReleased = rows.filter(r => r.action === 'release' && oldWts.some(w => w.dir === r.path));
+  assert.ok(firstOldReleased.length > 0 && firstOldReleased.length < 10, 'sweep should release only a few old copies within 20s');
+  const nextStart = clock;
+  const rows2 = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1568',
+    cwd: f.base,
+    now: () => clock,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => { clock += 2_000; return { cwds: [], commands: [] }; },
+    readPulls: sha => { clock += 1_000; return pullsBySha[sha] ?? []; },
+  });
+  assert.ok(clock - nextStart <= MERGED_WORKTREES_SWEEP_BUDGET_MS + 5_000, 'second sweep must stay within 20s cap');
+  assert.notEqual(rows2[0]?.path, oldWts[0].dir, 'second sweep must continue from cursor, not restart at wt-001');
+});
+
+test('MONO-1568: round-robin visits every remaining copy across consecutive sweeps and handles corrupt cursor gracefully', t => {
+  const f = makeTempGitFixture(t);
+  const mkPr = (n, headRef) => [{ number: n, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: headRef, repo: { full_name: 'test/product' } } }];
+  const wts = [1, 2, 3, 4, 5, 6].map(i => f.addBranchCommit(`rr-${i}`, `f${i}.txt`, `${i}\n`));
+  const pullsBySha = Object.fromEntries(wts.map((w, i) => [w.sha, mkPr(i + 1, `rr-${i + 1}`)]));
+
+  // Corrupt cursor file before pass 1 -> must fall back to starting from beginning.
+  fs.writeFileSync(path.join(f.stateRoot, 'worktree-sweep-cursor.json'), '{not-valid-json');
+
+  let clock = 2_000_000;
+  const visitedPerPass = [];
+  for (let pass = 0; pass < 3; pass++) {
+    const rows = releaseMergedWorktrees({
+      root: f.stateRoot,
+      repo: 'test/product',
+      worktree: f.repo,
+      issue: 'MONO-1568',
+      cwd: f.base,
+      sweepBudgetMs: 20_000,
+      now: () => clock,
+      worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+      readDefaultBranch: () => 'main',
+      // Each release takes 2k (pulls) + 3k (pre-busy) + 3k (post-busy) = 8k -> 2 releases (16k) fit, 3rd stops (<5k left before switch).
+      readPulls: sha => { clock += 2_000; return pullsBySha[sha] ?? []; },
+      readBusy: () => { clock += 3_000; return { cwds: [], commands: [] }; },
+    });
+    visitedPerPass.push(rows.filter(r => r.action === 'release').map(r => r.path));
+  }
+
+  assert.deepEqual(visitedPerPass, [
+    [wts[0].dir, wts[1].dir],
+    [wts[2].dir, wts[3].dir],
+    [wts[4].dir, wts[5].dir],
+  ]);
+  for (const w of wts) {
+    assert.equal(git(w.dir, 'rev-parse', 'HEAD'), f.mainSha, `expected ${w.dir} released after 3 sweeps`);
+  }
+});
+
+test('MONO-1568: skips git switch below minimum remaining budget, and completes post-switch busy/restore after budget expires', t => {
+  const f = makeTempGitFixture(t);
+  const mkPr = (n, headRef) => [{ number: n, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: headRef, repo: { full_name: 'test/product' } } }];
+
+  // Part A: remaining time before switch is 2s (< MERGED_WORKTREES_SWITCH_MIN_BUDGET_MS) -> must NOT start git switch.
+  const wtLow = f.addBranchCommit('low-left', 'l.txt', '1\n');
+  let clockA = 3_000_000;
+  const rowsA = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1568',
+    cwd: f.base,
+    sweepBudgetMs: 20_000,
+    now: () => clockA,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readPulls: () => { clockA += 20_000 - (MERGED_WORKTREES_SWITCH_MIN_BUDGET_MS - 1_000); return mkPr(1, 'low-left'); },
+    readBusy: () => ({ cwds: [], commands: [] }),
+  });
+  assert.equal(git(wtLow.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'low-left', 'switch must not start with insufficient remaining budget');
+  assert.ok(rowsA.some(r => r.path === wtLow.dir && r.action === 'keep' && /budget exceeded/.test(r.reason)));
+
+  // Part B: remaining time before switch is sufficient (8s), budget expires before post-switch busy -> post-switch busy still gets positive timeout and restores branch!
+  const wtPost = f.addBranchCommit('post-expired', 'p.txt', '2\n');
+  let clockB = 4_000_000;
+  let busyCall = 0;
+  let postBusyTimeout = null;
+  const rowsB = releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1568',
+    mergedBranch: 'post-expired',
+    cwd: f.base,
+    budgetMs: 20_000,
+    now: () => clockB,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readPulls: () => { clockB += 12_000; return mkPr(2, 'post-expired'); }, // 8s left (>= 5s min)
+    readBusy: opts => {
+      busyCall += 1;
+      if (busyCall === 1) return { cwds: [], commands: [] };
+      // Simulate switch taking 15s so budget is already expired (-7s) when post-switch busy runs!
+      clockB += 15_000;
+      postBusyTimeout = opts?.timeoutMs;
+      return { cwds: [wtPost.dir], commands: [] };
+    },
+  });
+  assert.ok(postBusyTimeout > 0, `post-switch readBusy must receive fixed positive timeout even after budget expired, got ${postBusyTimeout}`);
+  assert.equal(git(wtPost.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'post-expired', 'post-switch busy must restore branch even after budget expired');
+  assert.equal(git(wtPost.dir, 'rev-parse', 'HEAD'), wtPost.sha);
+  assert.ok(rowsB.some(r => r.path === wtPost.dir && r.action === 'keep' && /after switch; restored/.test(r.reason)));
+});
+
+test('MONO-1568: cheap local checks run before GitHub (no readPulls for dirty, in-progress, ignored, other-repo, locked, or already-on-main copies)', t => {
+  const f = makeTempGitFixture(t);
+  const wtDirty = f.addBranchCommit('ch-dirty', 'd.txt', '1\n');
+  fs.writeFileSync(path.join(wtDirty.dir, 'd.txt'), 'modified\n');
+
+  const wtIgnored = f.addBranchCommit('ch-ignored', 'i.txt', '1\n');
+  fs.writeFileSync(path.join(wtIgnored.dir, '.env.local'), 'SECRET=1\n');
+
+  const wtRebase = f.addBranchCommit('ch-rebase', 'r.txt', '1\n');
+  const rebaseGitDir = path.resolve(wtRebase.dir, git(wtRebase.dir, 'rev-parse', '--git-dir'));
+  fs.mkdirSync(path.join(rebaseGitDir, 'rebase-merge'), { recursive: true });
+
+  const wtLocked = f.addBranchCommit('ch-locked', 'l.txt', '1\n');
+  git(f.repo, 'worktree', 'lock', wtLocked.dir);
+
+  const wtOtherRepo = f.addBranchCommit('ch-other', 'o.txt', '1\n');
+  fs.rmSync(wtOtherRepo.dir, { recursive: true, force: true });
+  git(f.base, 'clone', f.bare, wtOtherRepo.dir);
+
+  const wtOnMain = path.join(f.wbWorktrees, 'wt-on-main');
+  git(f.repo, 'worktree', 'add', '--detach', wtOnMain, f.mainSha);
+
+  const wtClean = f.addBranchCommit('ch-clean', 'c.txt', '1\n');
+  const queriedShas = [];
+
+  releaseMergedWorktrees({
+    root: f.stateRoot,
+    repo: 'test/product',
+    worktree: f.repo,
+    issue: 'MONO-1568',
+    cwd: f.base,
+    worktreesDir: path.join(f.home, '.linear', 'local-coding-worker', 'worktrees'),
+    readDefaultBranch: () => 'main',
+    readBusy: () => ({ cwds: [], commands: [] }),
+    readPulls: sha => {
+      queriedShas.push(sha);
+      return sha === wtClean.sha
+        ? [{ number: 99, state: 'closed', merged_at: '2027-01-02T10:00:00Z', merge_commit_sha: f.mainSha, base: { ref: 'main', repo: { full_name: 'test/product' } }, head: { ref: 'ch-clean', repo: { full_name: 'test/product' } } }]
+        : [];
+    },
+  });
+
+  assert.deepEqual(queriedShas, [wtClean.sha], 'readPulls must only be called for clean non-main worktree');
+  assert.equal(git(wtClean.dir, 'rev-parse', 'HEAD'), f.mainSha);
+  assert.equal(git(wtDirty.dir, 'rev-parse', 'HEAD'), wtDirty.sha);
+  assert.equal(git(wtIgnored.dir, 'rev-parse', 'HEAD'), wtIgnored.sha);
+  assert.equal(git(wtRebase.dir, 'rev-parse', 'HEAD'), wtRebase.sha);
+  assert.equal(git(wtLocked.dir, 'rev-parse', 'HEAD'), wtLocked.sha);
 });

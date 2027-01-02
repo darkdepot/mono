@@ -2,11 +2,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { checkBusy, readBusySnapshot } from './cleanup.mjs';
+import { checkBusy, oneLine, readBusySnapshot, safeLstat, safeRealpath } from './cleanup.mjs';
 import { isOwnedCanonicalDir, isSameOrAncestorPath, requireWorkingGit, samePhysicalPath, withWorkingGitPath } from './runtime.mjs';
 import { workbenchWorktreesDir } from './workbench-host.mjs';
 
 export const MERGED_WORKTREES_BUDGET_MS = 60_000;
+export const MERGED_WORKTREES_SWEEP_BUDGET_MS = 20_000;
+export const MERGED_WORKTREES_SWITCH_MIN_BUDGET_MS = 5_000;
+export const MERGED_WORKTREES_SWITCH_TIMEOUT_MS = 30_000;
+const POST_SWITCH_BUSY_TIMEOUT_MS = 30_000;
+const CURSOR_FILE = 'worktree-sweep-cursor.json';
 
 const SHA_RE = /^[a-f0-9]{40}$/;
 const BRANCH_NAME_RE = /^(?!-)(?!.*(?:\.\.|[\s~^:?*[\\\x00-\x1f\x7f]))\S+$/;
@@ -27,17 +32,35 @@ class BudgetExceeded extends Error {
   constructor() { super('budget exceeded'); }
 }
 
-const oneLine = error => String(error?.message ?? error).replace(/\s+/g, ' ').trim();
-const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
-const safeRealpath = target => { try { return fs.realpathSync(target); } catch { return null; } };
 const isStrictlyInside = (parent, candidate) => !samePhysicalPath(parent, candidate) && isSameOrAncestorPath(parent, candidate);
+const stateDir = root => { const d = typeof root === 'string' && path.isAbsolute(root) ? safeRealpath(root) : null; return d && safeLstat(d)?.isDirectory() ? d : null; };
 
 function appendCleanupLog(root, row) {
-  const realRoot = typeof root === 'string' && path.isAbsolute(root) ? safeRealpath(root) : null;
-  if (realRoot && safeLstat(realRoot)?.isDirectory()) {
-    try { fs.appendFileSync(path.join(realRoot, 'cleanup.jsonl'), `${JSON.stringify(row)}\n`, { mode: 0o600 }); } catch {}
-  }
+  const dir = stateDir(root);
+  if (dir) try { fs.appendFileSync(path.join(dir, 'cleanup.jsonl'), `${JSON.stringify(row)}\n`, { mode: 0o600 }); } catch {}
   return row;
+}
+
+function readCursor(root, repo) {
+  const dir = stateDir(root);
+  if (!dir) return null;
+  try { const v = JSON.parse(fs.readFileSync(path.join(dir, CURSOR_FILE), 'utf8'))?.[repo]; return typeof v === 'string' && v ? v : null; } catch { return null; }
+}
+
+function writeCursor(root, repo, cursor) {
+  const dir = stateDir(root);
+  if (!dir) return;
+  const file = path.join(dir, CURSOR_FILE), st = safeLstat(file);
+  if (st && !st.isFile()) return;
+  let data = {};
+  try { const prev = JSON.parse(fs.readFileSync(file, 'utf8')); if (prev && typeof prev === 'object' && !Array.isArray(prev)) data = prev; } catch {}
+  try { fs.writeFileSync(file, `${JSON.stringify({ ...data, [repo]: cursor })}\n`, { mode: 0o600 }); } catch {}
+}
+
+function rotateFromCursor(items, cursor) {
+  items.sort((a, b) => a.path.localeCompare(b.path));
+  const start = cursor ? items.findIndex(c => c.path.localeCompare(cursor) > 0) : 0;
+  return start > 0 ? [...items.slice(start), ...items.slice(0, start)] : items;
 }
 
 function runGit(cwd, args, { timeoutMs } = {}) {
@@ -51,11 +74,15 @@ function runGit(cwd, args, { timeoutMs } = {}) {
   );
 }
 
-function gitPath(dir, flag, timeoutMs) {
+function gitPaths(dir, flags, timeoutMs) {
   if (typeof dir !== 'string' || !dir || !safeLstat(dir)?.isDirectory()) return null;
-  const res = runGit(dir, ['rev-parse', flag], { timeoutMs });
-  return !res.error && res.status === 0 && res.stdout.trim() ? safeRealpath(path.resolve(dir, res.stdout.trim())) : null;
+  const res = runGit(dir, ['rev-parse', ...flags], { timeoutMs });
+  const lines = !res.error && res.status === 0 ? res.stdout.trim().split(/\r?\n/) : [];
+  if (lines.length !== flags.length || lines.some(l => !l)) return null;
+  const resolved = lines.map(l => safeRealpath(path.resolve(dir, l)));
+  return resolved.every(Boolean) ? resolved : null;
 }
+const gitPath = (dir, flag, timeoutMs) => gitPaths(dir, [flag], timeoutMs)?.[0] ?? null;
 
 function githubRepoFromOrigin(originUrl) {
   if (typeof originUrl !== 'string' || !originUrl.trim()) return null;
@@ -97,13 +124,27 @@ export function isRebuildableIgnoredPath(rawEntry) {
   return parts.some(isRebuildableDir) || (!isDir && REBUILDABLE_FILE_RE.test(parts.at(-1)));
 }
 
+function isEmptyIgnoredDir(wtPath, rawEntry) {
+  if (!rawEntry.endsWith('/')) return false;
+  const isRealDir = p => { const st = safeLstat(p); return Boolean(st && !st.isSymbolicLink() && st.isDirectory()); };
+  const stack = [path.join(wtPath, rawEntry.slice(0, -1))];
+  if (!isRealDir(stack[0])) return false;
+  while (stack.length) {
+    const dir = stack.pop();
+    let names;
+    try { names = fs.readdirSync(dir); } catch { return false; }
+    for (const name of names) { const child = path.join(dir, name); if (!isRealDir(child)) return false; stack.push(child); }
+  }
+  return true;
+}
+
 export function findBlockedIgnoredFile(wtPath, { timeoutMs } = {}) {
   const res = runGit(wtPath, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], { timeoutMs });
   if (res.error || res.status !== 0) {
     return { ok: false, reason: `ignored file check failed: ${oneLine(res.error?.message || res.stderr || `git ls-files exited ${res.status}`)}` };
   }
   for (const rawEntry of res.stdout.split('\0')) {
-    if (rawEntry && !isRebuildableIgnoredPath(rawEntry)) {
+    if (rawEntry && !isRebuildableIgnoredPath(rawEntry) && !isEmptyIgnoredDir(wtPath, rawEntry)) {
       return { ok: false, reason: `ignored file: ${rawEntry.replace(/\/+$/, '')}` };
     }
   }
@@ -172,31 +213,24 @@ function readHeadAndBranch(wtPath, timeoutMs) {
   return !symRes.error && symRes.status === 1 ? { ok: true, head, branch: null } : { ok: false, reason: 'unable to read worktree branch' };
 }
 
-function readWorktreeState(wtPath, targetRef, ensureBudget) {
-  const gitDir = gitPath(wtPath, '--git-dir', ensureBudget());
-  if (!gitDir) return { ok: false, reason: 'git metadata unavailable' };
-  if (IN_PROGRESS_GIT_FILES.some(name => safeLstat(path.join(gitDir, name)) != null)) {
-    return { ok: false, reason: 'git operation in progress' };
-  }
+function readWorktreeState(wtPath, callerCommonDir, isAncestor, ensureBudget) {
+  const dirs = gitPaths(wtPath, ['--git-common-dir', '--git-dir'], ensureBudget());
+  if (!dirs || !samePhysicalPath(callerCommonDir, dirs[0])) return { ok: false, reason: 'worktree belongs to another repository (git-common-dir mismatch)' };
+  const gitDir = dirs[1];
+  if (IN_PROGRESS_GIT_FILES.some(name => safeLstat(path.join(gitDir, name)) != null)) return { ok: false, reason: 'git operation in progress' };
   const hb = readHeadAndBranch(wtPath, ensureBudget());
   if (!hb.ok) return hb;
   const { head, branch } = hb;
-  const ancRes = runGit(wtPath, ['merge-base', '--is-ancestor', head, targetRef], { timeoutMs: ensureBudget() });
-  if (!ancRes.error && ancRes.status === 0) return { ok: true, alreadyInTarget: true, head, branch, gitDir };
-  if (ancRes.error || ancRes.status !== 1) return { ok: false, reason: 'unable to compare HEAD with default branch', head, branch };
+  const anc = isAncestor(wtPath, head, ensureBudget);
+  if (anc === true) return { ok: true, alreadyInTarget: true, head, branch, gitDir };
+  if (anc !== false) return { ok: false, reason: 'unable to compare HEAD with default branch', head, branch };
   const statusRes = runGit(wtPath, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { timeoutMs: ensureBudget() });
-  if (statusRes.error || statusRes.status !== 0) {
-    return { ok: false, reason: `git status failed: ${oneLine(statusRes.error?.message || statusRes.stderr || statusRes.status)}`, head, branch };
-  }
+  if (statusRes.error || statusRes.status !== 0) return { ok: false, reason: `git status failed: ${oneLine(statusRes.error?.message || statusRes.stderr || statusRes.status)}`, head, branch };
   if (statusRes.stdout.length > 0) return { ok: false, reason: 'dirty working tree', head, branch };
   const idxRes = runGit(wtPath, ['ls-files', '-v', '-z'], { timeoutMs: ensureBudget() });
-  if (idxRes.error || idxRes.status !== 0) {
-    return { ok: false, reason: `git ls-files -v failed: ${oneLine(idxRes.error?.message || idxRes.stderr || idxRes.status)}`, head, branch };
-  }
+  if (idxRes.error || idxRes.status !== 0) return { ok: false, reason: `git ls-files -v failed: ${oneLine(idxRes.error?.message || idxRes.stderr || idxRes.status)}`, head, branch };
   for (const entry of idxRes.stdout.split('\0')) {
-    if (entry && !entry.startsWith('H ')) {
-      return { ok: false, reason: `index has assume-unchanged or skip-worktree entry: ${entry.slice(2)}`, head, branch };
-    }
+    if (entry && !entry.startsWith('H ')) return { ok: false, reason: `index has assume-unchanged or skip-worktree entry: ${entry.slice(2)}`, head, branch };
   }
   const ignored = findBlockedIgnoredFile(wtPath, { timeoutMs: ensureBudget() });
   return ignored.ok ? { ok: true, alreadyInTarget: false, head, branch, gitDir } : { ok: false, reason: ignored.reason, head, branch };
@@ -235,47 +269,33 @@ function readOurSwitchReflog(wtPath, gitDir, targetSha, targetRef) {
 }
 
 function safeRestoreHead(wtPath, targetSha, reflog, fallback) {
-  const cur = readHeadAndBranch(wtPath, 5_000);
+  const cur = readHeadAndBranch(wtPath, 10_000);
   if (!cur.ok || cur.branch !== null || cur.head !== targetSha) return { ok: false, reason: 'HEAD already changed by another process' };
-  if (!isCleanStatus(wtPath, 5_000)) return { ok: false, reason: 'working tree not clean' };
+  if (!isCleanStatus(wtPath, 10_000)) return { ok: false, reason: 'working tree not clean' };
   const oldSha = reflog?.oldSha, fromRef = reflog?.fromRef;
   if (fromRef && !SHA_RE.test(fromRef) && SHA_RE.test(oldSha ?? '')) {
-    const b = runGit(wtPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${fromRef}`], { timeoutMs: 5_000 });
+    const b = runGit(wtPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${fromRef}`], { timeoutMs: 10_000 });
     if (!b.error && b.status === 0 && b.stdout.trim() === oldSha) {
-      const sw = runGit(wtPath, ['switch', '--no-overwrite-ignore', fromRef], { timeoutMs: 10_000 });
+      const sw = runGit(wtPath, ['switch', '--no-overwrite-ignore', fromRef], { timeoutMs: MERGED_WORKTREES_SWITCH_TIMEOUT_MS });
       if (!sw.error && sw.status === 0) return { ok: true, reason: 'restored' };
     }
   }
-  const sw = runGit(wtPath, ['switch', '--detach', '--no-overwrite-ignore', SHA_RE.test(oldSha ?? '') ? oldSha : fallback.head], { timeoutMs: 10_000 });
+  const sw = runGit(wtPath, ['switch', '--detach', '--no-overwrite-ignore', SHA_RE.test(oldSha ?? '') ? oldSha : fallback.head], { timeoutMs: MERGED_WORKTREES_SWITCH_TIMEOUT_MS });
   return sw.error || sw.status !== 0 ? { ok: false, reason: 'restore failed' } : { ok: true, reason: 'restored' };
 }
 
 export function releaseMergedWorktrees({
-  root,
-  repo,
-  worktree,
-  issue = null,
-  cwd = process.cwd(),
-  budgetMs = MERGED_WORKTREES_BUDGET_MS,
-  now = Date.now,
-  worktreesDir,
-  readDefaultBranch,
-  readBusy = readBusySnapshot,
-  readPulls,
+  root, repo, worktree, issue = null, mergedBranch = null, mergedHead = null, cwd = process.cwd(),
+  budgetMs = MERGED_WORKTREES_BUDGET_MS, sweepBudgetMs = MERGED_WORKTREES_SWEEP_BUDGET_MS,
+  switchMinBudgetMs = MERGED_WORKTREES_SWITCH_MIN_BUDGET_MS,
+  now = Date.now, worktreesDir, readDefaultBranch, readBusy = readBusySnapshot, readPulls,
 } = {}) {
   const rows = [];
   const log = ({ path: wtPath = null, head = null, branch = null, pr = null, target = null, action, reason }) => {
     const row = {
-      at: new Date(now()).toISOString(),
-      kind: 'worktree',
-      issue: issue ?? null,
-      path: wtPath,
-      ...(head ? { head } : {}),
-      ...(branch !== null ? { branch } : {}),
-      ...(pr !== null ? { pr } : {}),
-      ...(target ? { target } : {}),
-      action,
-      reason,
+      at: new Date(now()).toISOString(), kind: 'worktree', issue: issue ?? null, path: wtPath,
+      ...(head ? { head } : {}), ...(branch !== null ? { branch } : {}), ...(pr !== null ? { pr } : {}), ...(target ? { target } : {}),
+      action, reason,
     };
     rows.push(appendCleanupLog(root, row));
     return row;
@@ -283,15 +303,9 @@ export function releaseMergedWorktrees({
   const keep = (wtPath, reason, extra = {}) => log({ path: wtPath, action: 'keep', reason, ...extra });
 
   try {
-    if (typeof worktree !== 'string' || !path.isAbsolute(worktree) || typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
-      return rows;
-    }
-    const deadline = now() + budgetMs;
-    const ensureBudget = () => {
-      const left = deadline - now();
-      if (left <= 0) throw new BudgetExceeded();
-      return left;
-    };
+    if (typeof worktree !== 'string' || !path.isAbsolute(worktree) || typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return rows;
+    const makeEnsure = deadline => () => { const left = deadline - now(); if (left <= 0) throw new BudgetExceeded(); return left; };
+    const priorityDeadline = now() + budgetMs, ensureSetup = makeEnsure(priorityDeadline);
 
     const wbDir = worktreesDir ?? workbenchWorktreesDir();
     const wbStat = safeLstat(wbDir);
@@ -302,13 +316,13 @@ export function releaseMergedWorktrees({
     const realWorktree = safeRealpath(worktree);
     if (!realWorktree || !safeLstat(realWorktree)?.isDirectory()) return rows;
 
-    const callerCommonDir = gitPath(realWorktree, '--git-common-dir', ensureBudget());
+    const callerCommonDir = gitPath(realWorktree, '--git-common-dir', ensureSetup());
     if (!callerCommonDir) return rows;
 
-    const listRes = runGit(realWorktree, ['worktree', 'list', '--porcelain', '-z'], { timeoutMs: ensureBudget() });
+    const listRes = runGit(realWorktree, ['worktree', 'list', '--porcelain', '-z'], { timeoutMs: ensureSetup() });
     if (listRes.error || listRes.status !== 0) return rows;
 
-    const excluded = [realWorktree, gitPath(realWorktree, '--show-toplevel', ensureBudget()), safeRealpath(cwd), gitPath(cwd, '--show-toplevel', ensureBudget())].filter(Boolean);
+    const excluded = [realWorktree, gitPath(realWorktree, '--show-toplevel', ensureSetup()), safeRealpath(cwd), gitPath(cwd, '--show-toplevel', ensureSetup())].filter(Boolean);
     const isExcluded = wt => excluded.some(ex => samePhysicalPath(wt, ex) || isSameOrAncestorPath(wt, ex));
 
     const candidates = [];
@@ -319,11 +333,11 @@ export function releaseMergedWorktrees({
       const realWt = safeRealpath(entry.worktree);
       if (!realWt || !isOwnedCanonicalDir(realWt) || !isStrictlyInside(realWbRoot, realWt) || isExcluded(realWt)) continue;
       if (entry.locked) { keep(realWt, 'worktree is locked', { head: entry.head, branch: entry.branch }); continue; }
-      candidates.push({ rawPath: entry.worktree, path: realWt });
+      candidates.push({ rawPath: entry.worktree, path: realWt, head: entry.head, branch: entry.branch });
     }
     if (candidates.length === 0) return rows;
 
-    const originRes = runGit(realWorktree, ['remote', 'get-url', 'origin'], { timeoutMs: ensureBudget() });
+    const originRes = runGit(realWorktree, ['remote', 'get-url', 'origin'], { timeoutMs: ensureSetup() });
     const originUrl = !originRes.error && originRes.status === 0 ? originRes.stdout.trim() : '';
     if (!originUrl) { keep(realWorktree, 'origin remote unavailable'); return rows; }
     const originRepo = githubRepoFromOrigin(originUrl);
@@ -335,7 +349,7 @@ export function releaseMergedWorktrees({
     const fetchDefaultBranch = readDefaultBranch ?? (timeoutMs => defaultReadDefaultBranch(repo, { cwd: realWorktree, timeoutMs }));
     let defaultBranch;
     try {
-      defaultBranch = fetchDefaultBranch(ensureBudget());
+      defaultBranch = fetchDefaultBranch(ensureSetup());
       if (typeof defaultBranch !== 'string' || !BRANCH_NAME_RE.test(defaultBranch)) throw new Error('invalid default_branch');
     } catch (error) {
       if (error instanceof BudgetExceeded) throw error;
@@ -343,13 +357,13 @@ export function releaseMergedWorktrees({
       return rows;
     }
 
-    const fetchRes = runGit(realWorktree, ['fetch', '--no-tags', 'origin', `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`], { timeoutMs: ensureBudget() });
+    const fetchRes = runGit(realWorktree, ['fetch', '--no-tags', 'origin', `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`], { timeoutMs: ensureSetup() });
     if (fetchRes.error || fetchRes.status !== 0) {
       keep(realWorktree, `fetch origin/${defaultBranch} failed: ${oneLine(fetchRes.error?.message || fetchRes.stderr || `git fetch exited ${fetchRes.status}`)}`);
       return rows;
     }
     const targetRef = `refs/remotes/origin/${defaultBranch}`;
-    const targetRes = runGit(realWorktree, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`], { timeoutMs: ensureBudget() });
+    const targetRes = runGit(realWorktree, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`], { timeoutMs: ensureSetup() });
     const targetSha = targetRes.stdout?.trim() ?? '';
     if (targetRes.error || targetRes.status !== 0 || !SHA_RE.test(targetSha)) {
       keep(realWorktree, `origin/${defaultBranch} unavailable`);
@@ -358,93 +372,104 @@ export function releaseMergedWorktrees({
 
     const fetchPulls = readPulls ?? ((sha, timeoutMs) => defaultReadPulls(repo, sha, { cwd: realWorktree, timeoutMs }));
     const pullsCache = new Map();
-    candidates.sort((a, b) => a.path.localeCompare(b.path));
+    const ancestorCache = new Map([[targetSha, true]]);
+    const isAncestor = (wtPath, sha, ensureBudget) => {
+      if (ancestorCache.has(sha)) return ancestorCache.get(sha);
+      const r = runGit(wtPath, ['merge-base', '--is-ancestor', sha, targetRef], { timeoutMs: ensureBudget() });
+      if (r.error || (r.status !== 0 && r.status !== 1)) return null;
+      const ok = r.status === 0;
+      ancestorCache.set(sha, ok);
+      return ok;
+    };
 
-    for (const { rawPath, path: realWt } of candidates) {
-      let meta = {};
-      try {
-        ensureBudget();
-        const sameCommon = () => {
-          const wtCommon = gitPath(realWt, '--git-common-dir', ensureBudget());
-          return Boolean(wtCommon && samePhysicalPath(callerCommonDir, wtCommon));
-        };
-        if (!sameCommon()) { keep(realWt, 'worktree belongs to another repository (git-common-dir mismatch)'); continue; }
+    const matchBranch = typeof mergedBranch === 'string' && mergedBranch.trim() ? mergedBranch.trim().replace(/^refs\/heads\//, '') : null;
+    const matchHead = typeof mergedHead === 'string' && SHA_RE.test(mergedHead) ? mergedHead : null;
+    const isPriority = c => Boolean((matchBranch && c.branch === matchBranch) || (matchHead && c.head === matchHead));
+    const priority = candidates.filter(isPriority).sort((a, b) => a.path.localeCompare(b.path));
+    const others = rotateFromCursor(candidates.filter(c => !isPriority(c)), readCursor(root, repo));
 
-        const state1 = readWorktreeState(realWt, targetRef, ensureBudget);
-        meta = { head: state1.head ?? null, branch: state1.branch ?? null };
-        if (!state1.ok) { keep(realWt, state1.reason, meta); continue; }
-        if (state1.alreadyInTarget) continue;
+    const processOne = (rawPath, realWt, ensureBudget, meta) => {
+      const state1 = readWorktreeState(realWt, callerCommonDir, isAncestor, ensureBudget);
+      Object.assign(meta, { head: state1.head ?? null, branch: state1.branch ?? null });
+      if (!state1.ok) { keep(realWt, state1.reason, meta); return; }
+      if (state1.alreadyInTarget) return;
 
-        const pulls = pullsCache.has(state1.head)
-          ? pullsCache.get(state1.head)
-          : (() => { const res = fetchPulls(state1.head, ensureBudget()); pullsCache.set(state1.head, res); return res; })();
-        const prCheck = selectMergedPr(pulls, { repo, defaultBranch, branch: state1.branch });
-        if (!prCheck.ok) { keep(realWt, prCheck.reason, meta); continue; }
+      const pulls = pullsCache.has(state1.head)
+        ? pullsCache.get(state1.head)
+        : (() => { const res = fetchPulls(state1.head, ensureBudget()); pullsCache.set(state1.head, res); return res; })();
+      const prCheck = selectMergedPr(pulls, { repo, defaultBranch, branch: state1.branch });
+      if (!prCheck.ok) { keep(realWt, prCheck.reason, meta); return; }
 
-        const matchedPr = prCheck.prs.find(pr => {
-          const r = runGit(realWt, ['merge-base', '--is-ancestor', pr.merge_commit_sha, targetRef], { timeoutMs: ensureBudget() });
-          return !r.error && r.status === 0;
-        });
-        if (!matchedPr) {
-          const num = prCheck.prs[0]?.number ?? null;
-          keep(realWt, `PR #${num ?? '?'} merge commit is not in origin/${defaultBranch}`, { ...meta, pr: num });
-          continue;
-        }
-        meta = { ...meta, pr: matchedPr.number ?? null };
-
-        // Re-verify path, repo identity, cleanliness, HEAD/branch, then busy immediately before switch.
-        ensureBudget();
-        if (safeRealpath(wbDir) !== realWbRoot || safeRealpath(rawPath) !== realWt ||
-            !isOwnedCanonicalDir(realWt) || !isStrictlyInside(realWbRoot, realWt)) {
-          keep(realWt, 'worktree path changed before switch', meta); continue;
-        }
-        if (!sameCommon()) { keep(realWt, 'worktree belongs to another repository (git-common-dir mismatch)', meta); continue; }
-        const state2 = readWorktreeState(realWt, targetRef, ensureBudget);
-        if (!state2.ok) { keep(realWt, state2.reason, { ...meta, head: state2.head ?? state1.head, branch: state2.branch ?? state1.branch }); continue; }
-        if (state2.alreadyInTarget) continue;
-        if (state2.head !== state1.head || state2.branch !== state1.branch) {
-          keep(realWt, 'worktree HEAD or branch changed before switch', { ...meta, head: state2.head, branch: state2.branch }); continue;
-        }
-
-        const busyCheck = checkBusy(realWt, readBusy({ timeoutMs: ensureBudget() }), 'worktree');
-        if (!busyCheck.ok) { keep(realWt, busyCheck.reason, meta); continue; }
-
-        const hbFinal = readHeadAndBranch(realWt, ensureBudget());
-        if (!hbFinal.ok || hbFinal.head !== state1.head || hbFinal.branch !== state1.branch) {
-          keep(realWt, 'worktree HEAD or branch changed before switch', { ...meta, head: hbFinal.head ?? state2.head, branch: hbFinal.branch ?? state2.branch }); continue;
-        }
-        if (!isCleanStatus(realWt, ensureBudget())) { keep(realWt, 'dirty working tree', meta); continue; }
-
-        const sw = runGit(realWt, ['-c', 'core.logAllRefUpdates=always', 'switch', '--detach', '--no-overwrite-ignore', targetRef], { timeoutMs: ensureBudget() });
-        if (sw.error || sw.status !== 0) {
-          keep(realWt, `switch failed: ${oneLine(sw.error?.message || sw.stderr || `git switch exited ${sw.status}`)}`, meta);
-          continue;
-        }
-
-        const curAfter = readHeadAndBranch(realWt, 5_000);
-        if (!curAfter.ok || curAfter.branch !== null || curAfter.head !== targetSha) {
-          keep(realWt, 'HEAD changed by another process after switch', { ...meta, head: curAfter.head ?? targetSha, branch: curAfter.branch ?? null });
-          continue;
-        }
-        const reflog = readOurSwitchReflog(realWt, state2.gitDir, targetSha, targetRef);
-        if (!reflog || reflog.oldSha !== state1.head) {
-          const r = safeRestoreHead(realWt, targetSha, reflog, state2);
-          keep(realWt, `HEAD changed during switch (reflog old=${reflog?.oldSha ?? 'unknown'}, expected=${state1.head}); ${r.reason}`, { ...meta, head: reflog?.oldSha ?? state2.head });
-          continue;
-        }
-        if (!isCleanStatus(realWt, 5_000)) { keep(realWt, 'working tree became dirty after switch', { ...meta, head: targetSha }); continue; }
-        const postBusy = checkBusy(realWt, readBusy({ timeoutMs: Math.max(0, deadline - now()) }), 'worktree');
-        if (!postBusy.ok) {
-          const r = safeRestoreHead(realWt, targetSha, reflog, state2);
-          keep(realWt, `${postBusy.reason} after switch; ${r.reason}`, { ...meta, head: r.ok ? state1.head : targetSha });
-          continue;
-        }
-
-        log({ path: realWt, ...meta, target: targetSha, action: 'release', reason: `merged PR #${matchedPr.number ?? '?'} to ${defaultBranch}` });
-      } catch (error) {
-        if (error instanceof BudgetExceeded) { keep(realWt, 'budget exceeded', meta); break; }
-        keep(realWt, `error: ${oneLine(error)}`, meta);
+      const matchedPr = prCheck.prs.find(pr => isAncestor(realWt, pr.merge_commit_sha, ensureBudget) === true);
+      if (!matchedPr) {
+        const num = prCheck.prs[0]?.number ?? null;
+        keep(realWt, `PR #${num ?? '?'} merge commit is not in origin/${defaultBranch}`, { ...meta, pr: num });
+        return;
       }
+      meta.pr = matchedPr.number ?? null;
+
+      // Re-verify path, repo identity, cleanliness, HEAD/branch, then busy immediately before switch.
+      ensureBudget();
+      if (safeRealpath(wbDir) !== realWbRoot || safeRealpath(rawPath) !== realWt ||
+          !isOwnedCanonicalDir(realWt) || !isStrictlyInside(realWbRoot, realWt)) {
+        keep(realWt, 'worktree path changed before switch', meta); return;
+      }
+      const state2 = readWorktreeState(realWt, callerCommonDir, isAncestor, ensureBudget);
+      if (!state2.ok) { keep(realWt, state2.reason, { ...meta, head: state2.head ?? state1.head, branch: state2.branch ?? state1.branch }); return; }
+      if (state2.alreadyInTarget) return;
+      if (state2.head !== state1.head || state2.branch !== state1.branch) {
+        keep(realWt, 'worktree HEAD or branch changed before switch', { ...meta, head: state2.head, branch: state2.branch }); return;
+      }
+
+      const busyCheck = checkBusy(realWt, readBusy({ timeoutMs: ensureBudget() }), 'worktree');
+      if (!busyCheck.ok) { keep(realWt, busyCheck.reason, meta); return; }
+
+      const hbFinal = readHeadAndBranch(realWt, ensureBudget());
+      if (!hbFinal.ok || hbFinal.head !== state1.head || hbFinal.branch !== state1.branch) {
+        keep(realWt, 'worktree HEAD or branch changed before switch', { ...meta, head: hbFinal.head ?? state2.head, branch: hbFinal.branch ?? state2.branch }); return;
+      }
+      if (!isCleanStatus(realWt, ensureBudget())) { keep(realWt, 'dirty working tree', meta); return; }
+      if (ensureBudget() < switchMinBudgetMs) throw new BudgetExceeded();
+
+      const sw = runGit(realWt, ['-c', 'core.logAllRefUpdates=always', 'switch', '--detach', '--no-overwrite-ignore', targetRef], { timeoutMs: MERGED_WORKTREES_SWITCH_TIMEOUT_MS });
+      if (sw.error || sw.status !== 0) { keep(realWt, `switch failed: ${oneLine(sw.error?.message || sw.stderr || `git switch exited ${sw.status}`)}`, meta); return; }
+
+      const curAfter = readHeadAndBranch(realWt, 10_000);
+      if (!curAfter.ok || curAfter.branch !== null || curAfter.head !== targetSha) {
+        keep(realWt, 'HEAD changed by another process after switch', { ...meta, head: curAfter.head ?? targetSha, branch: curAfter.branch ?? null }); return;
+      }
+      const reflog = readOurSwitchReflog(realWt, state2.gitDir, targetSha, targetRef);
+      if (!reflog || reflog.oldSha !== state1.head) {
+        const r = safeRestoreHead(realWt, targetSha, reflog, state2);
+        keep(realWt, `HEAD changed during switch (reflog old=${reflog?.oldSha ?? 'unknown'}, expected=${state1.head}); ${r.reason}`, { ...meta, head: reflog?.oldSha ?? state2.head }); return;
+      }
+      if (!isCleanStatus(realWt, 10_000)) { keep(realWt, 'working tree became dirty after switch', { ...meta, head: targetSha }); return; }
+      const postBusy = checkBusy(realWt, readBusy({ timeoutMs: POST_SWITCH_BUSY_TIMEOUT_MS }), 'worktree');
+      if (!postBusy.ok) {
+        const r = safeRestoreHead(realWt, targetSha, reflog, state2);
+        keep(realWt, `${postBusy.reason} after switch; ${r.reason}`, { ...meta, head: r.ok ? state1.head : targetSha }); return;
+      }
+      log({ path: realWt, ...meta, target: targetSha, action: 'release', reason: `merged PR #${matchedPr.number ?? '?'} to ${defaultBranch}` });
+    };
+
+    const runPhase = (list, deadline, trackCursor) => {
+      const ensureBudget = makeEnsure(deadline);
+      let lastDone = null, timedOut = false;
+      for (const { rawPath, path: realWt } of list) {
+        if (now() >= deadline) { timedOut = true; break; }
+        const meta = {};
+        try { processOne(rawPath, realWt, ensureBudget, meta); lastDone = realWt; }
+        catch (error) {
+          if (error instanceof BudgetExceeded) { keep(realWt, 'budget exceeded', meta); if (!lastDone) lastDone = realWt; timedOut = true; break; }
+          keep(realWt, `error: ${oneLine(error)}`, meta); lastDone = realWt;
+        }
+      }
+      if (trackCursor && lastDone) writeCursor(root, repo, lastDone);
+      return timedOut;
+    };
+
+    if (!(priority.length > 0 && runPhase(priority, priorityDeadline, false)) && others.length > 0 && sweepBudgetMs > 0) {
+      runPhase(others, now() + sweepBudgetMs, true);
     }
     return rows;
   } catch (error) {

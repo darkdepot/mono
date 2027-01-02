@@ -6488,6 +6488,43 @@ test('MONO-1535 review B5: releaseMergedWorktrees runs after deploy.lock is rele
   assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), baseSha);
 });
 
+test('MONO-1568: deploy.mjs merge prioritizes merged PR branch/HEAD copy and releases empty ignored dir while keeping real ignored file', t => {
+  const ctx = setupMergedWorktreesFixture(t);
+  const { f, wbWorktrees, repo, baseSha, git, createWorktree, readCleanup, prObj, mergeCli } = ctx;
+  fs.appendFileSync(path.join(repo, '.gitignore'), '.worktrees/\n');
+  git(repo, 'add', '.gitignore');
+  git(repo, 'commit', '-m', 'ignore worktrees');
+  git(repo, 'push', 'origin', 'main');
+  const mainSha = git(repo, 'rev-parse', 'HEAD');
+
+  const wtOld = createWorktree(wbWorktrees, 'wt-a-old', { branch: 'sasha/old-1568', from: mainSha, commitFile: 'a.txt', commitText: 'a\n' });
+  fs.mkdirSync(path.join(wtOld.dir, '.worktrees', 'empty'), { recursive: true });
+  const wtRealIgnored = createWorktree(wbWorktrees, 'wt-b-env', { branch: 'sasha/env-1568', from: mainSha, commitFile: 'b.txt', commitText: 'b\n' });
+  fs.writeFileSync(path.join(wtRealIgnored.dir, '.env.local'), 'SECRET=1\n');
+  const wtMerged = createWorktree(wbWorktrees, 'wt-z-merged', { branch: 'sasha/mono-1568-e2e', from: mainSha, commitFile: 'z.txt', commitText: 'z\n' });
+  fs.mkdirSync(path.join(wtMerged.dir, '.worktrees'), { recursive: true });
+
+  f.mutate(s => {
+    s.headRef = 'sasha/mono-1568-e2e';
+    s.commitPulls = {
+      [wtOld.sha]: [prObj(160, { headRef: 'sasha/old-1568', mergeCommitSha: mainSha })],
+      [wtRealIgnored.sha]: [prObj(161, { headRef: 'sasha/env-1568', mergeCommitSha: mainSha })],
+      [wtMerged.sha]: [prObj(162, { headRef: 'sasha/mono-1568-e2e', mergeCommitSha: mainSha })],
+    };
+  });
+
+  const res = mergeCli();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).state, 'merged');
+  assert.equal(git(wtMerged.dir, 'rev-parse', 'HEAD'), mainSha, 'just-merged task copy must be released');
+  assert.equal(git(wtOld.dir, 'rev-parse', 'HEAD'), mainSha, 'old copy with empty .worktrees must be released');
+  assert.equal(git(wtRealIgnored.dir, 'rev-parse', 'HEAD'), wtRealIgnored.sha, 'copy with real .env.local must remain');
+
+  const log = readCleanup().filter(r => r.kind === 'worktree');
+  assert.equal(log[0]?.path, wtMerged.dir, 'merged PR copy must be processed before alphabetically earlier copies');
+  assert.equal(log[0]?.action, 'release');
+});
+
 test('MONO-1536: deploy.mjs merge removes vanished copy session temp folder, keeps neighbor and foreign entries, works with Codex-only env, and ignores cleanup errors', t => {
   const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
   const root = fs.realpathSync(f.root);

@@ -338,7 +338,7 @@ export async function runDeploy(command, request, clock = {}) {
       ...qaOutcome(request.root, targetRun),
     };
   };
-  let confirmedMergeIssue = null;
+  let confirmedMerge = null;
   const result = await underDeployLock(async () => {
     refreshQa();
     const isGitRepo = () => {
@@ -641,11 +641,12 @@ export async function runDeploy(command, request, clock = {}) {
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
       if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
-      let mergeConfirmed = false;
+      let mergeConfirmed = false, mergedBranch = typeof pr?.head?.ref === 'string' && pr.head.ref ? pr.head.ref : null;
       const confirmMerge = () => {
         if (mergeConfirmed) return;
         const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
         need(merged.merged && merged.head.sha === runHead && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
+        if (typeof merged.head?.ref === 'string' && merged.head.ref) mergedBranch = merged.head.ref;
         run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
         persist();
         mergeConfirmed = true;
@@ -676,7 +677,7 @@ export async function runDeploy(command, request, clock = {}) {
       // The landing work after a confirmed merge (pack install record, main check) is done on every path to success.
       const finish = async () => {
         confirmMerge();
-        confirmedMergeIssue = run.issue;
+        confirmedMerge = { issue: run.issue, branch: mergedBranch, head: runHead };
         applyPendingQaRemarks();
         try {
           sweepQaWorkspaces({ root: request.root, issue: run.issue });
@@ -1970,20 +1971,18 @@ export async function runDeploy(command, request, clock = {}) {
     return run.landing;
   });
   const state = waited ? { ...result, state: landing.code ? 'waiting-validation' : 'merged', landing, ...(closedMeta ?? {}) } : result;
-  if (confirmedMergeIssue) {
+  if (confirmedMerge) {
     try {
       releaseMergedWorktrees({
-        root: request.root,
-        repo: request.repo,
-        worktree: request.worktree,
-        issue: confirmedMergeIssue,
+        root: request.root, repo: request.repo, worktree: request.worktree,
+        issue: confirmedMerge.issue, mergedBranch: confirmedMerge.branch, mergedHead: confirmedMerge.head,
       });
     } catch (error) {
       try {
         fs.appendFileSync(path.join(request.root, 'cleanup.jsonl'), `${JSON.stringify({
           at: new Date().toISOString(),
           kind: 'worktree',
-          issue: confirmedMergeIssue ?? null,
+          issue: confirmedMerge.issue ?? null,
           path: null,
           action: 'keep',
           reason: `error: ${String(error?.message ?? error).replace(/\s+/g, ' ').trim()}`,
