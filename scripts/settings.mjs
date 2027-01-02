@@ -110,8 +110,8 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
   const configured = root?.orchestration?.delivery;
   if (configured !== undefined && !object(configured)) throw new Error('orchestration.delivery must be an object');
   const config = configured ?? {}, pack = packDefaults(packRoot).delivery;
-  // Retired fields (confirmationTimeoutSec, collectionTimeoutSec, attemptCap, ackWaitSec, collectionRetries,
-  // quietSec, evidenceLimitSec, pollSec, stallSec, hangSec, autoMerge) are ignored silently for older configs.
+  // Retired delivery keys stay in settings-defaults.json only because pre-0.114.0 `settings-show.mjs --to` reads them;
+  // deliveryConfig ignores them (along with older confirmationTimeoutSec, collectionTimeoutSec, attemptCap, ackWaitSec).
   const ciVerification = validateCiVerification(config.ciVerification === undefined ? pack.ciVerification : config.ciVerification);
   const result = {
     // The product's full verification needs the host (for example the process table): the collection runs it.

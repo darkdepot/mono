@@ -251,8 +251,14 @@ test('the reader gives the four product shapes the same result as the existing e
     assert.deepEqual(settings.effective.reviewBots, runtime.shipBotChecks(config), name);
     assert.deepEqual(settings.effective.landing, runtime.validateLanding(config), name);
   }
-  // The defaults themselves: delivery timings and Ship bots come from the defaults file.
-  assert.deepEqual(runtime.deliveryConfig({}), defaults.delivery);
+  // The defaults themselves: active delivery settings and Ship bots come from the defaults file.
+  const activeDeliveryDefaults = {
+    hostVerification: defaults.delivery.hostVerification,
+    hostVerificationDarwinUserTemp: defaults.delivery.hostVerificationDarwinUserTemp,
+    releaseVerification: defaults.delivery.releaseVerification,
+    ciVerification: defaults.delivery.ciVerification,
+  };
+  assert.deepEqual(runtime.deliveryConfig({}), activeDeliveryDefaults);
   assert.deepEqual(runtime.shipBotChecks({}), defaults.reviewBots.ship);
   const mono = readSettings({ config: productShapes.monoShape, overlay: false });
   assert.equal(mono.sources['delivery.hostVerification'], 'product');
@@ -543,7 +549,12 @@ test('skills selection reads the product settings with the choices file over the
 
 test('review round 2: runtime signatures, list values, prototype keys in choices, per-role errors, placeholders in deprecated text', () => {
   // The runtime exports keep one argument: mapping over configs still works.
-  assert.deepEqual([{}].map(runtime.deliveryConfig), [defaults.delivery]);
+  assert.deepEqual([{}].map(runtime.deliveryConfig), [{
+    hostVerification: defaults.delivery.hostVerification,
+    hostVerificationDarwinUserTemp: defaults.delivery.hostVerificationDarwinUserTemp,
+    releaseVerification: defaults.delivery.releaseVerification,
+    ciVerification: defaults.delivery.ciVerification,
+  }]);
   assert.deepEqual([{}].map(runtime.shipBotChecks), [defaults.reviewBots.ship]);
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-round2-'));
   try {
@@ -751,6 +762,22 @@ test('MONO-908 C11=A: orchestration.delivery.hostVerificationDarwinUserTemp defa
       () => runtime.deliveryConfig({ orchestration: { delivery: { hostVerificationDarwinUserTemp: bad } } }),
       /orchestration\.delivery\.hostVerificationDarwinUserTemp must be true or false/,
     );
+  }
+});
+
+test('MONO-1527: settings-defaults.json keeps pre-0.114.0 delivery keys for older settings-show --to while new reader hides them', () => {
+  const retiredNumeric = ['quietSec', 'evidenceLimitSec', 'pollSec', 'stallSec', 'hangSec'];
+  for (const key of retiredNumeric) {
+    assert.equal(typeof defaults.delivery[key], 'number', `defaults.delivery.${key} must be a number for pre-0.114.0 readers`);
+    assert.ok(Number.isFinite(defaults.delivery[key]) && defaults.delivery[key] > 0, `defaults.delivery.${key} must be positive`);
+  }
+  assert.ok(Number.isSafeInteger(defaults.delivery.collectionRetries) && defaults.delivery.collectionRetries >= 0);
+  assert.equal(typeof defaults.delivery.autoMerge, 'boolean');
+
+  const active = runtime.deliveryConfig({});
+  assert.deepEqual(Object.keys(active).sort(), ['ciVerification', 'hostVerification', 'hostVerificationDarwinUserTemp', 'releaseVerification']);
+  for (const key of [...retiredNumeric, 'collectionRetries', 'autoMerge']) {
+    assert.equal(Object.hasOwn(active, key), false, `deliveryConfig must not expose retired ${key}`);
   }
 });
 

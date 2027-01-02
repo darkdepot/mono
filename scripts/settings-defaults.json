@@ -113,10 +113,17 @@
     "hostFamilies": { "claude-code": "claude", "codex": "gpt", "antigravity": "antigravity" }
   },
   "delivery": {
+    "collectionRetries": 1,
+    "quietSec": 120,
+    "evidenceLimitSec": 7200,
+    "pollSec": 10,
+    "stallSec": 120,
+    "hangSec": 3600,
     "hostVerification": false,
     "hostVerificationDarwinUserTemp": false,
     "releaseVerification": false,
-    "ciVerification": null
+    "ciVerification": null,
+    "autoMerge": true
   },
   "waits": {
     "helperSec": 2100,
