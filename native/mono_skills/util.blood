@@ -1,0 +1,32 @@
+namespace mono_skills
+
+pub fn jget(v: std.json.Value, k: str) -> Option<std.json.Value> { mono_settings.obj_get(v, k) }
+pub fn js(v: std.json.Value, k: str) -> Option<str> { mono_kit.json_str(v, k) }
+pub fn jb(v: std.json.Value, k: str) -> Option<bool> { mono_settings.path_bool(v, k) }
+pub fn jp(v: std.json.Value, p: str) -> Option<str> { mono_settings.path_str(v, p) }
+pub fn jint(v: std.json.Value) -> Option<i64> { mono_settings.as_js_safe_int(v) }
+pub fn jlist(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.is_array() { for i in 0u64..v.len() { if mono_settings.list_at(v, i) is .Some(it) { out.push(move it) } } }
+    out
+}
+pub fn jstr(s: str) -> std.json.Value { mono_settings.jstr(s) }
+pub fn jnum(n: u64) -> std.json.Value { std.json.Value.from_i64(n.to_i64()) }
+pub fn jarr(move v: Vec<std.json.Value>) -> std.json.Value { mono_settings.json_list(move v) }
+pub fn jstrs(items: Vec<str>) -> std.json.Value { jarr(move items.map(|s| jstr(s))) }
+pub fn jtruthy(v: std.json.Value) -> bool { mono_settings.is_json_truthy(v) }
+pub fn jobj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { let b = std.json.object(); for p in pairs { b.push(p.0, p.1) }; b.finish() }
+pub fn nonempty_val(x: std.json.Value) -> bool { match x.as_str() { .Some(s) => !mono_kit.is_js_blank(s), .None => false } }
+pub fn nonempty(v: Option<std.json.Value>) -> bool { match v { .Some(x) => nonempty_val(x), .None => false } }
+pub fn strings_ok(v: std.json.Value) -> bool { v.is_array() && jlist(v).all(|x| nonempty_val(x)) }
+pub fn unique_strs(list: Vec<str>) -> bool { let seen = Set.new<str>(); list.all(|s| seen.insert(s.clone())) }
+pub fn parent_dir(p: str) -> str { match (try std.path.parent_in(.Posix, p)) { .Ok(d) => d, .Err(_) => "." } }
+pub fn rel_inside(base_dir: str, target: str) -> Option<str> {
+    let base = if base_dir.ends_with("/") && base_dir.len() > 1u64 { base_dir[0u64..(base_dir.len() - 1u64)].clone() } else { base_dir.clone() }
+    if target == base { .Some("") } else if target.starts_with(if base == "/" { "/" } else { "$base/" }) { .Some(target[(if base == "/" { 1u64 } else { base.len() + 1u64 })..target.len()].clone()) } else { .None }
+}
+pub fn is_uuid(value: str) -> bool {
+    let re = mono_kit.compile_re("(?i)^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$") catch { mono_kit.CmdError { .. } => return false }
+    regex.is_match(re, value)
+}
+pub fn missing_ev(msg: str) -> mono_kit.CmdError { mono_kit.err_code(2u8, msg) }

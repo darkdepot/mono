@@ -1,0 +1,163 @@
+namespace mono_skills
+
+priv const KINDS: [str; 9] = ["main", "correction", "refuse", "empty", "discuss", "question", "continuation", "unclear", "defer"]
+
+pub struct ScenarioEntry { pub key: str, pub id: str, pub stage: str, pub kind: str, pub file: str, pub has_seed: bool, pub chain: Vec<str> }
+pub struct StageEntry { pub id: str, pub main: str, pub files: Vec<str>, pub neighbors: Vec<str>, pub chain: Vec<str>, pub scenarios: Vec<str>, pub chain_seed: Option<str> }
+pub struct Catalog {
+    pub index_file: str, pub root: str, pub index: std.json.Value, pub stage_order: Vec<str>,
+    pub stages: Map<str, StageEntry>, pub scenario_order: Vec<str>, pub scenarios: Map<str, ScenarioEntry>,
+    pub files: Map<str, Vec<u8>>, pub digest: str,
+}
+
+priv fn cat_fail(msg: str) -> mono_kit.CmdError { mono_kit.err("skills catalog: $msg") }
+priv fn nonempty_strs(val: Option<std.json.Value>) -> Option<Vec<str>> {
+    let .Some(v) = val else { return .None }
+    let .Some(list) = mono_settings.arr_strs(v) else { return .None }
+    if list.any(|s| mono_kit.is_js_blank(s)) { .None } else { .Some(move list) }
+}
+
+pub fn catalog_file(root: str, relative: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if mono_kit.is_js_blank(relative) || relative.starts_with("/") { fail cat_fail("invalid path $relative") }
+    for part in relative.split("/") { if part.is_empty() || part == "." || part == ".." { fail cat_fail("invalid path $relative") } }
+    let file = mono_kit.resolve_lexical(root, relative)
+    if !mono_kit.realpath_existing(file)?.starts_with("${mono_kit.realpath_existing(root)?}/") { fail cat_fail("path escapes catalog: $relative") }
+    file
+}
+
+priv fn read_tracked(path: str, mut files: Map<str, Vec<u8>>) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let bytes = mono_kit.read_bytes(path)?
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    files.insert(path.clone(), move bytes)
+    text
+}
+
+pub fn load_catalog(index_path: str) -> Catalog needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let index_file = mono_kit.realpath_existing(index_path)?
+    let root = parent_dir(index_file)
+    let files = Map.new<str, Vec<u8>>()
+    let index = mono_kit.parse_json(read_tracked(index_file, mut files)?)?
+    let sv_ok = match jget(index, "schemaVersion") { .Some(v) => jint(v) == .Some(1i64), .None => false }
+    let shared_opt = nonempty_strs(jget(index, "sharedFiles"))
+    let stages_list = jlist(jget(index, "stages") ?? std.json.Value.Null)
+    if !sv_ok || !nonempty(jget(index, "productName")) || !nonempty(jget(index, "skillPrefix")) || shared_opt.is_none() || stages_list.is_empty() {
+        fail cat_fail("invalid index")
+    }
+    let shared = shared_opt.clone() ?? []
+    if !unique_strs(shared) { fail cat_fail("invalid index") }
+    let stage_order: Vec<str> = []
+    let stage_set = Set.new<str>()
+    for s in stages_list {
+        let .Some(sid) = js(s, "id") else { fail cat_fail("invalid index") }
+        if !stage_set.insert(sid.clone()) { fail cat_fail("invalid index") }
+        stage_order.push(move sid)
+    }
+    let _ = read_tracked(catalog_file(root, js(index, "paperGuard") ?? "")?, mut files)?
+    let (stage_re, scen_re) = (mono_kit.compile_re("^[a-z][a-z-]*$")?, mono_kit.compile_re("^[a-z][a-z0-9-]*$")?)
+    let (stages, scenario_order, scenarios) = (Map.new<str, StageEntry>(), Vec.new<str>(), Map.new<str, ScenarioEntry>())
+    for st in stages_list {
+        let (sid, cs) = (js(st, "id") ?? "", js(st, "chainSeed") ?? "")
+        let chain_seed: Option<str> = if cs.is_empty() { .None } else { let _ = mono_kit.parse_json(read_tracked(catalog_file(root, cs)?, mut files)?)?; .Some(move cs) }
+        let sfiles_opt = nonempty_strs(jget(st, "files"))
+        let neigh_opt = mono_settings.arr_strs(jget(st, "neighbors") ?? std.json.Value.Null)
+        let scens_opt = mono_settings.arr_strs(jget(st, "scenarios") ?? std.json.Value.Null)
+        let min_n = match jget(st, "minimum") { .Some(v) => jint(v) ?? 0i64, .None => 0i64 }
+        let (sfiles, neigh, scens) = (sfiles_opt.clone() ?? [], neigh_opt.clone() ?? [], scens_opt.clone() ?? [])
+        if !regex.is_match(stage_re, sid) || !nonempty(jget(st, "name")) || sfiles_opt.is_none() || !unique_strs(sfiles)
+            || !shared.all(|f| sfiles.contains(f)) || neigh_opt.is_none() || !unique_strs(neigh)
+            || neigh.any(|id| id == sid || !stage_set.contains(id)) || scens_opt.is_none() || min_n < 1i64
+            || scens.len().to_i64() < min_n || !unique_strs(scens) {
+            fail cat_fail("invalid stage $sid")
+        }
+        for relative in scens {
+            let file = catalog_file(root, relative)?
+            let sc = mono_kit.parse_json(read_tracked(file, mut files)?)?
+            let (sc_id, kind) = (js(sc, "id") ?? "", js(sc, "kind") ?? "")
+            let key = "$sid/$sc_id"
+            let recs = jget(sc, "expectedRecords") ?? std.json.Value.Null
+            let recs_ok = recs.is_array() && recs.len() > 0u64 && jlist(recs).all(|r| r.is_object() && (nonempty(jget(r, "type")) || nonempty(jget(r, "forbidden"))))
+            if !regex.is_match(scen_re, sc_id) || js(sc, "stage") != .Some(sid.clone()) || scenarios.contains(key)
+                || relative != "$sid/$sc_id/scenario.json" || !nonempty(jget(sc, "prompt")) || !nonempty(jget(sc, "brief"))
+                || !mono_settings.obj_has(sc, "seed") || !recs_ok || !mono_settings.str_in(kind, KINDS) {
+                fail cat_fail("invalid scenario $relative")
+            }
+            let seed_val = jget(sc, "seed") ?? std.json.Value.Null
+            let has_seed = !seed_val.is_null()
+            if has_seed {
+                let seed = mono_kit.parse_json(read_tracked(catalog_file(root, seed_val.as_str() ?? "")?, mut files)?)?
+                let steps_ok = match nonempty_strs(jget(seed, "steps")) { .Some(sl) => !sl.is_empty(), .None => false }
+                if jint(jget(seed, "schemaVersion") ?? std.json.Value.Null) != .Some(1i64) || !nonempty(jget(seed, "ideaDraft")) || !steps_ok || !(jget(seed, "documents") ?? std.json.Value.Null).is_array() {
+                    fail cat_fail("invalid seed $key")
+                }
+                let (tpl, es) = (js(seed, "prdApprovalTemplate") ?? "", js(seed, "entryStage") ?? "")
+                if !tpl.is_empty() && (es != sid || !tpl.contains("next=$es by=owner")) { fail cat_fail("seed route does not enter $key") }
+            }
+            let rdir = parent_dir(relative)
+            if mono_kit.is_js_blank(read_tracked(catalog_file(root, if rdir == "." { "rubric.md" } else { "$rdir/rubric.md" })?, mut files)?) { fail cat_fail("missing rubric $key") }
+            if jget(sc, "next") is .Some(nv) { if !nv.is_null() && !stage_set.contains(nv.as_str() ?? "") { fail cat_fail("unknown next $key") } }
+            if jget(sc, "continuation") is .Some(cv) { if cv.as_str() != .Some("same-session") || sid == "design" { fail cat_fail("invalid continuation $key") } }
+            if jget(sc, "routeHint") is .Some(rh) { if !nonempty(.Some(rh)) { fail cat_fail("invalid routeHint $key") } }
+            let sc_chain: Vec<str> = if jget(sc, "chain") is .Some(chv) {
+                let .Some(ch) = nonempty_strs(.Some(chv)) else { fail cat_fail("invalid scenario chain $key") }
+                if ch.is_empty() || !unique_strs(ch) { fail cat_fail("invalid scenario chain $key") }
+                ch
+            } else { [] }
+            for host in ["claude", "codex"] {
+                let flow = mono_settings.get_path(sc, "hosts.$host") ?? std.json.Value.Null
+                let er = jget(flow, "expectedReplies")
+                if er.is_none() || mono_settings.obj_has(flow, "windows") || mono_settings.obj_has(flow, "expectedWindows") { fail cat_fail("text replies required for $host $key") }
+                let replies = er ?? std.json.Value.Null
+                validate_replies(replies)?
+                validate_clarifications(jget(flow, "clarifications"), .Some(replies.clone()), js(flow, "idleContinuation"))?
+                if jlist(replies).any(|rep| js(rep, "stage") != .Some(sid.clone())) { fail cat_fail("invalid $host text flow $key") }
+            }
+            scenario_order.push(key.clone())
+            scenarios.insert(key.clone(), ScenarioEntry { key, id: sc_id, stage: sid.clone(), kind, file, has_seed, chain: move sc_chain })
+        }
+        let main_id = js(st, "main") ?? ""
+        let main_ok = match scenarios.lookup("$sid/$main_id") { .Some(ms) => ms.kind == "main", .None => false }
+        let schain_opt = mono_settings.arr_strs(jget(st, "chain") ?? std.json.Value.Null)
+        let schain = schain_opt.clone() ?? []
+        if !main_ok || schain_opt.is_none() || !schain.contains(sid) || !unique_strs(schain) || schain.any(|id| id != sid && !neigh.contains(id)) {
+            fail cat_fail("invalid main/chain $sid")
+        }
+        let pos = schain.find_index(|id| id == sid) ?? 99u64
+        if schain.len() > 3u64 || pos > 1u64 || schain.len() - pos > 2u64 { fail cat_fail("chain is not short $sid") }
+        stages.insert(sid.clone(), StageEntry { id: sid, main: main_id, files: sfiles, neighbors: neigh, chain: schain, scenarios: scens, chain_seed })
+    }
+    for key in scenario_order {
+        let .Some(sc) = scenarios.lookup(key) else { continue }
+        if !sc.chain.is_empty() {
+            let keys = sc.chain.clone()
+            if keys.any(|ck| !scenarios.contains(ck)) { fail cat_fail("invalid scenario chain $key") }
+            keys.push(key.clone())
+            for i in 1u64..keys.len() {
+                let pi = stage_order.find_index(|s| s == (match scenarios.lookup(keys[i - 1u64]) { .Some(x) => x.stage, .None => "" })) ?? 0u64
+                let ci = stage_order.find_index(|s| s == (match scenarios.lookup(keys[i]) { .Some(x) => x.stage, .None => "" })) ?? 0u64
+                if ci <= pi { fail cat_fail("invalid scenario chain $key") }
+            }
+        }
+    }
+    if jget(index, "release") is .Some(rel) {
+        let rs_opt = mono_settings.arr_strs(jget(rel, "stages") ?? std.json.Value.Null)
+        let rs = rs_opt.clone() ?? []
+        let first_ok = !rs.is_empty() && match stages.lookup(rs[0u64]) { .Some(st) => match scenarios.lookup("${rs[0u64]}/${st.main}") { .Some(sc) => !sc.has_seed, .None => false }, .None => false }
+        if !nonempty(jget(rel, "brief")) || !nonempty(jget(rel, "routeHint")) || rs_opt.is_none() || !unique_strs(rs) || rs.len() != stage_order.len() || rs.any(|id| !stage_set.contains(id)) || !first_ok {
+            fail cat_fail("release needs every stage once and a seedless first scenario")
+        }
+    }
+    let fkeys: Vec<str> = []
+    for fk in files.keys_view() { fkeys.push(fk.clone()) }
+    fkeys.sort()
+    let din = std.text.Builder.new()
+    for fk in fkeys {
+        if files.lookup(fk) is .Some(bytes) {
+            din.push_str(rel_inside(root, fk) ?? fk); din.push_str("\u{0}"); din.push_str(mono_kit.sha256_bytes(bytes.view_of())); din.push_str("\u{0}")
+        }
+    }
+    Catalog { index_file, root, index, stage_order, stages, scenario_order, scenarios, files, digest: mono_kit.sha256_str(din.finish()) }
+}
+
+pub fn catalog_summary_json(cat: Catalog) -> std.json.Value {
+    jobj([("indexFile", jstr(cat.index_file)), ("digest", jstr(cat.digest)), ("productName", jget(cat.index, "productName") ?? std.json.Value.Null), ("skillPrefix", jget(cat.index, "skillPrefix") ?? std.json.Value.Null), ("stages", jstrs(cat.stage_order)), ("scenarios", jstrs(cat.scenario_order))])
+}

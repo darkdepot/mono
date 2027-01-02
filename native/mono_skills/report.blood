@@ -1,0 +1,97 @@
+namespace mono_skills
+
+pub struct ReviewTarget { pub unit_id: str, pub scenario_key: str, pub host: str, pub project_id: str }
+
+pub fn release_report(result: std.json.Value) -> str {
+    let status = js(result, "status") ?? ""
+    let dur = match jget(result, "durationMs") { .Some(v) => v.encode(), .None => "undefined" }
+    let tasks = match jget(result, "monotestTasks") { .Some(v) => if v.is_null() { "не измерено" } else { v.encode() }, .None => "не измерено" }
+    let lines: Vec<str> = [
+        "# Выпуск скиллов", "",
+        "Цепочки: $status. Время: $dur ms. Задач monotest: $tasks.", "",
+        "| Хост / этап | Исход | Доказательство | не проверено / причина |", "| --- | --- | --- | --- |",
+    ]
+    for item in jlist(jget(result, "items") ?? mono_settings.empty_list()) {
+        let (h, sc, ist, ev) = (js(item, "host") ?? "", js(item, "scenario") ?? "", js(item, "status") ?? "", js(item, "evidence") ?? "")
+        let why = if ist == "passed" { "—" } else { match js(item, "reason") { .Some(r) => r.replace("|", "/").replace("\n", " "), .None => "Не проверено: нет причины в следе" } }
+        lines.push("| $h / $sc | $ist | $ev | $why |")
+    }
+    lines.push(""); lines.push("| Клиент | Снимок полного итога и вопроса согласия | не проверено / причина |"); lines.push("| --- | --- | --- |")
+    let runs = jlist(jget(result, "results") ?? mono_settings.empty_list())
+    for client in ["Claude Code terminal (tmux)", "Codex CLI (tmux)", "Claude Code Desktop", "Codex app"] {
+        let host = if client.starts_with("Claude") { "claude" } else { "codex" }
+        let videos: Vec<str> = []
+        if client.contains("tmux") {
+            for run in runs { if js(run, "host") == .Some(host.clone()) { if jp(run, "result.video") is .Some(v) { if !v.is_empty() { videos.push(move v) } } } }
+        }
+        lines.push(if !videos.is_empty() { "| $client | видео | ${std.text.join(videos, "<br>")} |" }
+            else { "| $client | не проверено | Снимок и текст панели / проба изоляции проверяются оркестратором на хосте, вне фонового драйвера |" })
+    }
+    lines.push("")
+    lines.push("Приёмка проекта не подтверждена этим фоновым проходом. Обязательны ключ старых версий со снимками, повтор красного на исправленной версии один раз, реальные решения ворот broken/fixed/unverified на отдельной невливаемой ветке и проверка обычных сессий обоих хостов. Пробелы — оркестратору; владелец не снимает и не прогоняет.")
+    lines.push("")
+    lines.push("Расход на правку: не проверено — этот проход измеряет выпуск; оркестратор добавляет время и уникальные задачи отдельного perChange-прохода. Основной конфиг остаётся perChange: false.")
+    std.text.join(lines, "\n")
+}
+
+priv fn non_null(opt: Option<std.json.Value>) -> Option<std.json.Value> {
+    match opt { .Some(v) => if v.is_null() { .None } else { .Some(v.clone()) }, .None => .None }
+}
+
+pub fn result_card(evidence_path: str, review_opt: Option<std.json.Value> = .None) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if evidence_path.is_empty() { fail mono_kit.err("reviewEvidence path required") }
+    let ev = mono_kit.parse_json(mono_kit.read_text_lossy(evidence_path)?)?
+    let req = jget(ev, "request") ?? mono_settings.empty_obj()
+    let proj_opt: Option<std.json.Value> = match non_null(jget(ev, "project")) { .Some(p) => .Some(move p), .None => non_null(jget(req, "project")) }
+    let verdict_opt: Option<std.json.Value> = match non_null(review_opt) { .Some(r) => .Some(move r), .None => non_null(jget(ev, "review")) }
+    let lines: Vec<str> = ["Итог прогона Mono Test", ""]
+    let req_pname = js(req, "projectName") ?? "без имени"
+    if proj_opt is .Some(proj) {
+        lines.push("Проект: ${js(proj, "name") ?? req_pname}")
+        if js(proj, "url") is .Some(u) { if !u.is_empty() { lines.push("Ссылка: $u") } }
+    } else { lines.push("Проекта $req_pname нет.") }
+    if verdict_opt is .Some(v) {
+        lines.push(""); lines.push("Проверка записей: ${js(v, "status") ?? ""}")
+        if js(v, "reason") is .Some(r) { if !r.is_empty() { lines.push("Причина: $r") } }
+        if js(v, "url") is .Some(u) { if !u.is_empty() { lines.push("Запись: $u") } }
+    } else { lines.push(""); lines.push("Проверка записей: не проверено (читается напрямую в Linear)") }
+    std.text.join(lines, "\n")
+}
+
+priv fn review_matches(entry: std.json.Value, t: ReviewTarget) -> bool {
+    let scen = mono_kit.trim_js(js(entry, "scenario") ?? "")
+    if scen.is_empty() { return false }
+    if scen == "${t.unit_id}:${t.scenario_key}:${t.host}" { return true }
+    let ehost = match jget(entry, "host") { .None => "", .Some(v) => mono_kit.trim_js(match v.as_str() { .Some(s) => s, .None => v.encode() }) }
+    scen == t.scenario_key && (ehost.is_empty() || ehost == t.host)
+}
+
+priv fn validate_review_entry(entry: std.json.Value) -> Result<std.json.Value, str> {
+    let (pid, st, reason, url) = (mono_kit.trim_js(js(entry, "projectId") ?? ""), js(entry, "status") ?? "", mono_kit.trim_js(js(entry, "reason") ?? ""), mono_kit.trim_js(js(entry, "url") ?? ""))
+    if !is_uuid(pid) { return .Err("review entry missing valid projectId") }
+    if st != "passed" && st != "failed" { return .Err("review entry status must be passed or failed") }
+    if reason.is_empty() || reason.contains("\r") || reason.contains("\n") { return .Err("review entry requires a single-line reason") }
+    let re = mono_kit.compile_re("^https://linear\\.app/\\S+$") catch { mono_kit.CmdError { .. } => return .Err("review entry url must start with https://linear.app/") }
+    if !regex.is_match(re, url) { return .Err("review entry url must start with https://linear.app/") }
+    .Ok(jobj([("scenario", jstr(mono_kit.trim_js(js(entry, "scenario") ?? ""))), ("projectId", jstr(pid)), ("status", jstr(st)), ("reason", jstr(reason)), ("url", jstr(url))]))
+}
+
+pub fn resolve_review_for_result(entries: Vec<std.json.Value>, target: ReviewTarget, all_targets: Vec<ReviewTarget>) -> (Option<std.json.Value>, Option<str>) {
+    let cands = entries.filter(|e| review_matches(e, target))
+    if cands.is_empty() { return (.None, .None) }
+    if !is_uuid(target.project_id) { return (.None, .Some("run result has no projectId to match review entry")) }
+    let first_err: Option<str> = .None
+    let valid: Vec<(std.json.Value, std.json.Value)> = []
+    for entry in cands {
+        match validate_review_entry(entry) {
+            .Err(msg) => if first_err.is_none() { first_err = .Some(move msg) },
+            .Ok(val) => if js(val, "projectId") == .Some(target.project_id.clone()) { valid.push((entry.clone(), move val)) },
+        }
+    }
+    if valid.is_empty() { return (.None, .Some(first_err ?? "review entry projectId does not match run project")) }
+    if valid.len() > 1u64 { return (.None, .Some("multiple review entries match this scenario and projectId")) }
+    let (raw, val) = (valid[0u64].0.clone(), valid[0u64].1.clone())
+    let pid = js(val, "projectId") ?? ""
+    if all_targets.filter(|t| review_matches(raw, t) && t.project_id == pid).len() > 1u64 { return (.None, .Some("review entry matches more than one run result")) }
+    (.Some(move val), .None)
+}

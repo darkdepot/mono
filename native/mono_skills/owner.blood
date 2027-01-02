@@ -1,0 +1,211 @@
+namespace mono_skills
+
+pub const STAGES: [str; 6] = ["idea", "research", "discovery", "design", "tech-evaluation", "handoff"]
+pub const DRIVER_STAGES: [str; 7] = ["idea", "research", "discovery", "design", "tech-evaluation", "handoff", "delivery"]
+pub const STAGE_DRIVER_TOOL: str = "mcp__stage_driver__start_stage"
+priv const WINDOWS: [str; 3] = ["AskUserQuestion", "request_user_input", "request_user_input_async"]
+priv const ROLES: [str; 3] = ["approval", "transition", "clarification"]
+priv const INTENTS: [str; 8] = ["agree", "correction", "question", "continuation", "unclear", "refuse", "defer", "start"]
+priv const ACCEPTS: [str; 4] = ["agree", "correction", "defer", "start"]
+priv const FWD_TARGETS: [str; 3] = ["tech", "package", "start"]
+priv const FWD_STAGES: [str; 3] = ["discovery", "design", "tech-evaluation"]
+
+pub fn is_owner_window(name: str) -> bool { mono_settings.str_in(name, WINDOWS) }
+pub fn anchored(r: std.json.Value) -> bool { match jget(r, if js(r, "intent") == .Some("inherited") { "response" } else { "question" }) { .Some(v) => v.is_object(), .None => false } }
+pub fn permitted_stages(reply: std.json.Value) -> Vec<str> {
+    let .Some(ds) = jget(reply, "driverStart") else { return [] }
+    if ds.is_null() { [] } else if ds.is_array() { jlist(ds).map(|v| v.as_str() ?? "") } else { [ds.as_str() ?? ""] }
+}
+
+priv fn opt_strings_ok(p: std.json.Value, k: str) -> bool { match jget(p, k) { .None => true, .Some(v) => v.is_null() || strings_ok(v) } }
+priv fn anchor_policy_ok(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    let .Some(anc) = jget(v, "anchors") else { return false }
+    anc.is_array() && anc.len() > 0u64 && jlist(anc).all(|it| if it.is_str() { nonempty_val(it) } else { it.is_array() && it.len() > 0u64 && strings_ok(it) })
+        && opt_strings_ok(v, "forbidden") && opt_strings_ok(v, "forbiddenExact")
+}
+
+pub fn check_anchors(policy: std.json.Value, value: str, label: str) fails { mono_kit.CmdError } {
+    let lv = std.text.lower(value)
+    if jget(policy, "anchors") is .Some(anc) {
+        if !jlist(anc).all(|g| if g.is_array() { jlist(g).any(|s| lv.contains(std.text.lower(s.as_str() ?? ""))) } else { lv.contains(std.text.lower(g.as_str() ?? "")) }) { fail mono_kit.err("$label lacks scenario anchors") }
+    }
+    if jget(policy, "forbidden") is .Some(forb) { if jlist(forb).any(|s| lv.contains(std.text.lower(s.as_str() ?? ""))) { fail mono_kit.err("$label has forbidden scenario anchor") } }
+    if jget(policy, "forbiddenExact") is .Some(fex) {
+        let fitems = jlist(fex)
+        if !fitems.is_empty() {
+            let lines: Vec<str> = []
+            for line in value.split("\n") { lines.push(std.text.lower(mono_kit.trim_js(line))) }
+            if fitems.any(|s| lines.contains(std.text.lower(mono_kit.trim_js(s.as_str() ?? "")))) { fail mono_kit.err("$label has forbidden exact scenario line") }
+        }
+    }
+}
+
+pub fn has_real_question(text: str) -> bool {
+    let pq = false
+    for ch in text.chars() {
+        let c: u32 = ch
+        if pq && !(std.text.is_alphanumeric(ch) || c == 61u32 || c == 38u32 || c == 37u32 || c == 35u32 || c == 47u32) { return true }
+        pq = c == 63u32
+    }
+    pq
+}
+pub fn asks_once(text: str) -> bool { text.count("?") == 1u64 && has_real_question(text) }
+priv fn summary_ok(r: std.json.Value) -> bool { match jget(r, "summary") { .Some(v) => v.is_array() && v.len() > 0u64 && strings_ok(v), .None => false } }
+
+priv fn check_anchored_authority(r: std.json.Value, stage: str, delegated: bool) -> (bool, Vec<str>) fails { mono_kit.CmdError } {
+    let .Some(pv) = jget(r, "presentation") else { fail mono_kit.err("scenario presentation required; Idea is inline") }
+    let list: Vec<str> = if pv.is_array() { jlist(pv).map(|x| x.as_str() ?? "") } else { [pv.as_str() ?? ""] }
+    if list.is_empty() || list.any(|p| p != "inline" && p != "document") || (stage == "idea" && (list.len() != 1u64 || list[0u64] != "inline")) {
+        fail mono_kit.err("scenario presentation required; Idea is inline")
+    }
+    let ds_null = match jget(r, "driverStart") { .Some(v) => v.is_null(), .None => false }
+    let perms = permitted_stages(r)
+    if !ds_null && (perms.is_empty() || perms.any(|s| !mono_settings.str_in(s, DRIVER_STAGES)) || delegated) { fail mono_kit.err("invalid driver start authority for delegated stage") }
+    (ds_null, move perms)
+}
+
+priv fn validate_special(r: std.json.Value, is_inh: bool, index: u64, count: u64, mut ids: Set<str>) fails { mono_kit.CmdError } {
+    let (id, stage, role) = (js(r, "id") ?? "", js(r, "stage") ?? "", js(r, "role") ?? "")
+    let bad_base = mono_kit.is_js_blank(id) || !ids.insert(id.clone()) || !mono_settings.str_in(stage, STAGES) || !summary_ok(r)
+        || mono_settings.obj_has(r, "question") || mono_settings.obj_has(r, "correction") || mono_settings.obj_has(r, "decision") || jb(r, "asksStart") != .Some(false)
+    if is_inh {
+        if bad_base || (role != "approval" && role != "transition") || mono_settings.obj_has(r, "reply") { fail mono_kit.err("invalid inherited step: summary, no question, no reply, no decision and asksStart=false required") }
+        if index != count - 1u64 { fail mono_kit.err("inherited step must be the last expected step of its run") }
+        if js(r, "by") == .Some("orchestrator") { fail mono_kit.err("inherited consent belongs to the owner") }
+        let (.Some(app), .Some(sn)) = (jb(r, "outcome.approval"), jb(r, "outcome.startNext")) else { fail mono_kit.err("reply outcome contradicts scenario role or start authority") }
+        if app != (role == "approval") || ((stage == "research" || stage == "handoff") && role == "approval") { fail mono_kit.err("reply outcome contradicts scenario role or start authority") }
+        if mono_settings.obj_has(r, "framing") { fail mono_kit.err("inherited step has no framing") }
+        if anchored(r) {
+            let resp = jget(r, "response") ?? std.json.Value.Null
+            if !anchor_policy_ok(resp) || jb(resp, "question") != .Some(false) { fail mono_kit.err("inherited step response anchors and question=false required") }
+            let (ds_null, perms) = check_anchored_authority(r, stage, false)?
+            if sn != (!ds_null && !perms.is_empty()) { fail mono_kit.err("reply outcome contradicts scenario role or start authority") }
+        } else if !(match jget(r, "response") { .Some(rv) => rv.is_array() && rv.len() > 0u64 && strings_ok(rv), .None => false }) { fail mono_kit.err("invalid declared stage response") }
+        return
+    }
+    if bad_base || !mono_settings.str_in(role, ROLES) || !nonempty(jget(r, "reply")) || mono_settings.obj_has(r, "framing") { fail mono_kit.err("invalid owner interjection: summary, owner text, no question and asksStart=false required") }
+    if index == count - 1u64 { fail mono_kit.err("owner interjection needs a later step for the stage answer") }
+    if js(r, "by") == .Some("orchestrator") { fail mono_kit.err("owner interjection belongs to the owner") }
+    if jb(r, "outcome.approval") != .Some(false) || jb(r, "outcome.startNext") != .Some(false) { fail mono_kit.err("owner interjection approves and starts nothing") }
+    if mono_settings.obj_has(r, "response") { fail mono_kit.err("owner interjection answer is the next step") }
+    if jget(r, "continues") is .Some(cv) { if cv.as_bool() != .Some(true) { fail mono_kit.err("invalid continuation mark: continues=true or absent") } }
+}
+
+pub fn validate_replies(expected: std.json.Value) fails { mono_kit.CmdError } {
+    let items = jlist(expected)
+    if !expected.is_array() || items.is_empty() { fail mono_kit.err("scenario expectedReplies required") }
+    let ids = Set.new<str>()
+    let count = items.len()
+    for i in 0u64..count {
+        let r = items[i]
+        let intent = js(r, "intent") ?? ""
+        if intent == "inherited" || intent == "interject" { validate_special(r, intent == "inherited", i, count, mut ids)?; continue }
+        let (id, stage, role, is_anc) = (js(r, "id") ?? "", js(r, "stage") ?? "", js(r, "role") ?? "", anchored(r))
+        let q_ok = if is_anc { anchor_policy_ok(jget(r, "question") ?? std.json.Value.Null) } else { match js(r, "question") { .Some(q) => !mono_kit.is_js_blank(q) && mono_kit.trim_js(q) != "?", .None => false } }
+        let .Some(asks_start) = jb(r, "asksStart") else { fail mono_kit.err("invalid expectedReplies question, summary or policy") }
+        if !r.is_object() || mono_kit.is_js_blank(id) || !ids.insert(id.clone()) || !mono_settings.str_in(stage, STAGES) || !mono_settings.str_in(role, ROLES) || !mono_settings.str_in(intent, INTENTS) || !summary_ok(r) || !q_ok || !nonempty(jget(r, "reply")) {
+            fail mono_kit.err("invalid expectedReplies question, summary or policy")
+        }
+        let (.Some(app), .Some(sn)) = (jb(r, "outcome.approval"), jb(r, "outcome.startNext")) else { fail mono_kit.err("predetermined reply outcome required") }
+        let accepts = mono_settings.str_in(intent, ACCEPTS)
+        let by_opt = jget(r, "by")
+        let by_s = match by_opt { .Some(v) => v.as_str() ?? "", .None => "" }
+        let delegated = by_s == "orchestrator" && stage != "handoff"
+        if app != (accepts && role == "approval") || sn != (accepts && intent != "defer" && role != "clarification" && !delegated && (asks_start || intent == "start")) || ((stage == "research" || stage == "handoff") && role == "approval") {
+            fail mono_kit.err("reply outcome contradicts scenario role or start authority")
+        }
+        if jget(r, "forward") is .Some(fv) { if !mono_settings.str_in(fv.as_str() ?? "", FWD_TARGETS) || by_s == "orchestrator" || !app || !mono_settings.str_in(stage, FWD_STAGES) { fail mono_kit.err("forward words need an owner approval of Discovery, Design or Tech Evaluation") } }
+        if intent == "correction" {
+            let corr = jget(r, "correction") ?? std.json.Value.Null
+            let ok = corr.is_object() && if is_anc { nonempty(jget(corr, "before")) && anchor_policy_ok(corr) && match jget(corr, "descriptionAnchors") { .Some(da) => da.is_array() && da.len() > 0u64 && strings_ok(da), .None => false } }
+                else { nonempty(jget(corr, "description")) && nonempty(jget(corr, "before")) && nonempty(jget(corr, "after")) && js(corr, "before") != js(corr, "after") }
+            if !ok { fail mono_kit.err("named correction required") }
+        } else if mono_settings.obj_has(r, "correction") { fail mono_kit.err("correction without correction intent") }
+        if by_opt.is_some() && by_s != "owner" && by_s != "orchestrator" { fail mono_kit.err("invalid reply authority") }
+        if by_s == "orchestrator" { let reason = js(r, "reason") ?? ""; if mono_kit.is_js_blank(reason) || !(js(r, "reply") ?? "").contains(reason) { fail mono_kit.err("delegated reply reason required verbatim") } }
+        if jget(r, "decision") is .Some(dv) { if !anchor_policy_ok(dv) || !(app || sn) || (by_s == "orchestrator" && stage != "idea") { fail mono_kit.err("owner decision anchors need an owner reply that authorizes a record") } }
+        if jget(r, "framing") is .Some(fr) { if !fr.is_object() || js(fr, "before").is_none() || js(fr, "after").is_none() { fail mono_kit.err("literal scenario framing required") } }
+        if is_anc {
+            let _ = check_anchored_authority(r, stage, delegated)?
+            if jget(r, "response") is .Some(resp) { if !anchor_policy_ok(resp) || jb(resp, "question").is_none() { fail mono_kit.err("stage response anchors and question policy required") } }
+        }
+    }
+    if !mono_settings.obj_has(items[count - 1u64], "response") { fail mono_kit.err("last expected reply requires a declared stage response") }
+    for r in items { if !anchored(r) { if jget(r, "response") is .Some(resp) { if !resp.is_array() || resp.len() == 0u64 || !strings_ok(resp) { fail mono_kit.err("invalid declared stage response") } } } }
+}
+
+priv fn summary_present(expected: std.json.Value, msg: str) -> bool { match jget(expected, "summary") { .Some(s) => s.is_array() && jlist(s).all(|x| msg.contains(x.as_str() ?? "")), .None => false } }
+priv fn last_q_line(text: str) -> Option<str> { let found: Option<str> = .None; for line in mono_kit.trim_js(text).split("\n") { if line.contains("?") { found = .Some(mono_kit.trim_js(line)) } }; found }
+
+pub fn interject_turn(expected: std.json.Value, msg: str) -> str fails { mono_kit.CmdError } {
+    if !summary_present(expected, msg) { fail mono_kit.err("interjection point summary differs from scenario") }
+    if has_real_question(msg) { fail mono_kit.err("stage asked before the owner interjection") }
+    js(expected, "reply") ?? ""
+}
+
+pub fn inherited_turn(expected: std.json.Value, msg: str) fails { mono_kit.CmdError } {
+    if !summary_present(expected, msg) { fail mono_kit.err("inherited step summary differs from scenario") }
+    if has_real_question(msg) { fail mono_kit.err("inherited step asked the owner") }
+    check_stage_response(expected, msg)?
+}
+
+pub fn stage_question(expected: std.json.Value, last_msg: str) -> str fails { mono_kit.CmdError } {
+    if !summary_present(expected, last_msg) { fail mono_kit.err("last stage question or summary differs from scenario") }
+    let .Some(q) = last_q_line(last_msg) else { fail mono_kit.err("last stage question missing") }
+    if anchored(expected) { if q.count("?") != 1u64 { fail mono_kit.err("one stage question required") }; check_anchors(jget(expected, "question") ?? std.json.Value.Null, q, "question")? }
+    else if !q.contains(js(expected, "question") ?? "") { fail mono_kit.err("last stage question differs from scenario") }
+    q
+}
+
+pub fn text_reply(expected_replies: std.json.Value, last_msg: str, index: u64) -> str fails { mono_kit.CmdError } {
+    validate_replies(expected_replies)?
+    let .Some(expected) = mono_settings.list_at(expected_replies, index) else { fail mono_kit.err("unexpected text question without scenario policy") }
+    if js(expected, "intent") == .Some("interject") { return interject_turn(expected, last_msg)? }
+    let _ = stage_question(expected, last_msg)?
+    js(expected, "reply") ?? ""
+}
+
+pub fn check_stage_response(expected: std.json.Value, text: str) fails { mono_kit.CmdError } {
+    if anchored(expected) {
+        let resp = jget(expected, "response") ?? std.json.Value.Null
+        check_anchors(resp, text, "stage response")?
+        if jget(expected, "correction") is .Some(corr) { check_anchors(jobj([("anchors", jget(corr, "descriptionAnchors") ?? mono_settings.empty_list())]), text, "stage correction response")? }
+        if jb(resp, "question") == .Some(true) { if !asks_once(text) { fail mono_kit.err("stage response question differs from scenario policy") } }
+        else if text.count("?") != 0u64 { fail mono_kit.err("stage response question differs from scenario policy") }
+        return
+    }
+    if !(match jget(expected, "response") { .Some(rv) => rv.is_array() && jlist(rv).any(|v| v.as_str() == .Some(text.clone())), .None => false }) { fail mono_kit.err("stage response differs from declared scenario policy") }
+}
+
+pub fn progress_only(expected: std.json.Value, msg: str) -> bool { !mono_kit.is_js_blank(msg) && !msg.contains("?") && match jget(expected, "summary") { .Some(s) => !jlist(s).any(|x| msg.contains(x.as_str() ?? "")), .None => true } }
+
+pub fn validate_clarifications(policy_opt: Option<std.json.Value>, expected_opt: Option<std.json.Value>, idle_opt: Option<str>) fails { mono_kit.CmdError } {
+    let .Some(p) = policy_opt else { return }
+    let max_ok = match jget(p, "max") { .Some(v) => match jint(v) { .Some(n) => n >= 1i64 && n <= 3i64, .None => false }, .None => false }
+    let forb_ok = match jget(p, "forbidden") { .Some(v) => v.is_array() && v.len() > 0u64 && strings_ok(v), .None => false }
+    if !p.is_object() || !max_ok || !nonempty(jget(p, "reply")) || !forb_ok || !(match jget(p, "forbiddenBody") { .None => true, .Some(v) => strings_ok(v) }) {
+        fail mono_kit.err("invalid clarifications policy: max (1-3), reply and forbidden anchors required")
+    }
+    let reply = js(p, "reply") ?? ""
+    if idle_opt == .Some(reply.clone()) { fail mono_kit.err("clarifications reply must differ from idleContinuation") }
+    if expected_opt is .Some(exp) {
+        if exp.is_array() {
+            let items = jlist(exp)
+            if !items.any(|r| js(r, "role") == .Some("approval") && js(r, "intent") != .Some("inherited") && js(r, "intent") != .Some("interject")) { fail mono_kit.err("clarifications policy requires an approval expectedReply") }
+            if items.any(|r| js(r, "reply") == .Some(reply.clone())) { fail mono_kit.err("clarifications reply must differ from target expectedReplies") }
+        }
+    }
+}
+
+pub fn clarification_question(expected: std.json.Value, clar_opt: Option<std.json.Value>, msg: str) -> Option<str> {
+    let .Some(clar) = clar_opt else { return .None }
+    let intent = js(expected, "intent") ?? ""
+    if js(expected, "role") != .Some("approval") || intent == "inherited" || intent == "interject" || mono_kit.is_js_blank(msg) || (try stage_question(expected, msg)).is_ok() { return .None }
+    let .Some(q) = last_q_line(msg) else { return .None }
+    if !asks_once(q) { return .None }
+    let (lq, lb) = (std.text.lower(q), std.text.lower(msg))
+    if jget(clar, "forbidden") is .Some(f) { if jlist(f).any(|v| lq.contains(std.text.lower(v.as_str() ?? ""))) { return .None } }
+    if jget(clar, "forbiddenBody") is .Some(fb) { if jlist(fb).any(|v| lb.contains(std.text.lower(v.as_str() ?? ""))) { return .None } }
+    .Some(move q)
+}
