@@ -259,8 +259,75 @@ pub fn has_lone_surrogate(text: str) -> bool {
     false
 }
 
-priv fn is_pure_json_int(raw: str) -> bool {
-    !raw.contains(".") && !raw.contains("e") && !raw.contains("E")
+priv fn check_lossless_number(val: std.json.Value, raw: str, where: str) fails { CmdError } {
+    let b: [u8] = raw
+    let n = b.len()
+    let start: u64 = if n > 0u64 && b[0u64] == 45u8 { 1u64 } else { 0u64 }
+    let exp_idx: u64 = n
+    let dot_idx: u64 = n
+    for i in start..n {
+        if b[i] == 46u8 && dot_idx == n { dot_idx = i }
+        if (b[i] == 101u8 || b[i] == 69u8) && exp_idx == n { exp_idx = i }
+    }
+    let mant: Vec<u8> = []
+    let frac_len: i64 = 0i64
+    for i in start..exp_idx {
+        if i != dot_idx {
+            mant.push(b[i])
+            if dot_idx < exp_idx && i > dot_idx { frac_len = frac_len + 1i64 }
+        }
+    }
+    let lo: u64 = 0u64
+    while lo < mant.len() && mant[lo] == 48u8 { lo = lo + 1u64 }
+    if lo == mant.len() {
+        // Exact zero (0, -0, 0.0, 0e5, 0e-999) is always lossless.
+        return
+    }
+    let hi: u64 = mant.len()
+    while hi > lo && mant[hi - 1u64] == 48u8 { hi = hi - 1u64 }
+    let trailing_zeros: i64 = (mant.len() - hi).to_i64()
+    let sig_bytes: Vec<u8> = []
+    for i in lo..hi { sig_bytes.push(mant[i]) }
+    let sig = std.text.from_utf8(sig_bytes) catch {
+        _ => fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь"),
+    }
+    let .Some(f) = val.as_f64() else {
+        fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь")
+    }
+    if f == 0.0 {
+        fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь")
+    }
+    let exp_val: i64 = if exp_idx < n {
+        let exp_str = raw[(exp_idx + 1u64)..n]
+        let exp_clean = if exp_str.starts_with("+") { exp_str[1u64..exp_str.len()] } else { exp_str }
+        let e_opt: Option<i64> = try std.text.parse_i64(exp_clean)
+        match e_opt {
+            .Some(e) => e,
+            .None => fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь"),
+        }
+    } else { 0i64 }
+    let shift = exp_val - frac_len + trailing_zeros
+    if shift >= 0i64 {
+        let total_digits = sig.len() + shift.to_u64()
+        if total_digits > 16u64 {
+            fail err("целое число вне безопасного диапазона JSON ($raw)$where: нельзя переписать файл без потерь")
+        }
+        let n_opt: Option<i64> = try std.text.parse_i64(sig)
+        let ok = match n_opt {
+            .Some(v0) => {
+                let v = v0
+                for _ in 0u64..shift.to_u64() { v = v * 10i64 }
+                v <= 9_007_199_254_740_991i64
+            },
+            .None => false,
+        }
+        if !ok {
+            fail err("целое число вне безопасного диапазона JSON ($raw)$where: нельзя переписать файл без потерь")
+        }
+    }
+    let _ = canonical_number(val, raw) catch {
+        _ => fail err("число вне диапазона JSON ($raw)$where: нельзя переписать файл без потерь"),
+    }
 }
 
 pub fn check_lossless_json_value(val: std.json.Value, file: Option<str> = .None) fails { CmdError } {
@@ -273,19 +340,7 @@ pub fn check_lossless_json_value(val: std.json.Value, file: Option<str> = .None)
         },
         std.json.Value.Number { value } => {
             let where = match file { .Some(f) => " в файле $f", .None => "" }
-            if is_pure_json_int(value.text) {
-                let n_opt: Option<i64> = try std.text.parse_i64(value.text)
-                let ok = match n_opt {
-                    .Some(n) => n >= -9_007_199_254_740_991i64 && n <= 9_007_199_254_740_991i64,
-                    .None => false,
-                }
-                if !ok {
-                    fail err("целое число вне безопасного диапазона JSON (${value.text})$where: нельзя переписать файл без потерь")
-                }
-            }
-            let _ = canonical_number(val, value.text) catch {
-                _ => fail err("число вне диапазона JSON (${value.text})$where: нельзя переписать файл без потерь"),
-            }
+            check_lossless_number(val, value.text, where)?
         },
         _ => (),
     }

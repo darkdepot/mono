@@ -196,8 +196,13 @@ test "read_lossless_json refuses out-of-range numbers, >2^53 integers, lone surr
         for bad in [
             "{\"x\":1e999}\n",
             "{\"x\":-1e999}\n",
+            "{\"custom\":1e-999}\n",
+            "{\"x\":-1e-999}\n",
             "{\"x\":9007199254740993}\n",
             "{\"x\":-9007199254740993}\n",
+            "{\"x\":9007199254740993e0}\n",
+            "{\"x\":9007199254740993.0}\n",
+            "{\"x\":1234567890123456789012e0}\n",
             "{\"x\":99999999999999999999999}\n",
             "{\"x\":\"\\ud800\"}\n",
             "{\"\\ud800\":1}\n",
@@ -211,8 +216,8 @@ test "read_lossless_json refuses out-of-range numbers, >2^53 integers, lone surr
             }
         }
 
-        // Valid safe integers, finite floats, surrogate pairs, and escaped literal \ud800 pass
-        let ok_text = "{\"safe\":9007199254740991,\"neg\":-9007199254740991,\"emoji\":\"\\ud83d\\ude00\",\"lit\":\"\\\\ud800\",\"\\ud83d\\ude00\":1}\n"
+        // Valid safe integers, ordinary floats/exponents (1.0, 1e3, 0e5, 0.1, 1.5e-7), surrogate pairs, and escaped literal \ud800 pass
+        let ok_text = "{\"safe\":9007199254740991,\"neg\":-9007199254740991,\"a\":1.0,\"b\":1e3,\"c\":0e5,\"d\":0.1,\"e\":1.5e-7,\"z\":-0.0,\"emoji\":\"\\ud83d\\ude00\",\"lit\":\"\\\\ud800\",\"\\ud83d\\ude00\":1}\n"
         std.sys.write_text(file, ok_text)?
         let (bytes, parsed) = read_lossless_json(file)?
         assert bytes == std.bytes.of_str(ok_text)
@@ -246,5 +251,14 @@ test "write_atomic_bytes_if_unchanged preserves mode and reports Changed when mo
         })?
         assert outcome == AtomicReplaceOutcome.Changed
         assert read_bytes(file)? == external
+
+        // Error inside before_commit() aborts the staged temp file so no temp files remain
+        let err_res = try write_atomic_bytes_if_unchanged_with_hook(file, v3, .Some(external.clone()), 438u32, || {
+            fail err("boom in hook")
+        })
+        assert err_res.is_err()
+        assert read_bytes(file)? == external
+        let entries = std.sys.Fs.list(root)?
+        assert entries.len() == 1u64
     }
 }

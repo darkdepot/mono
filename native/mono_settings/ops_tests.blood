@@ -201,6 +201,14 @@ test "review r1: prepare-then-verify-then-rename never clobbers concurrent edits
         assert path_bool(after_choose, "concurrentEdit") == .Some(true)
         assert path_str(after_choose, "design.tool") == .Some("figma")
 
+        // 1b. choose: error in before_commit() aborts staged temp file and leaves no stray files in .agents
+        let hook_err = try settings_choose_with_hook(repo, [("design.tool", jstr("paper"))], false, pack, || {
+            fail mono_kit.err("hook boom")
+        })
+        assert hook_err.is_err()
+        assert path_str(read_json_file(main)?, "design.tool") == .Some("figma")
+        assert std.sys.Fs.list("$repo/.agents")?.len() == 1u64
+
         // 2. rollback_greptile_file: concurrent edit between preparing rollback temp file and rename is NOT clobbered
         let gfile = "$repo/.greptile/config.json"
         let orig_g = std.bytes.of_str("{\"keep\":1,\"autoReview\":{\"opened\":true}}\n")
@@ -212,11 +220,13 @@ test "review r1: prepare-then-verify-then-rename never clobbers concurrent edits
         })
         assert read_bytes_opt(gfile)? == .Some(late_g)
 
-        // 3. greptile on-demand: first write succeeds, then main file changes before second rename -> rolls back .greptile/config.json and preserves concurrent main edit
+        // 3. greptile on-demand with existing choices file: first write succeeds, then main file changes before second rename -> target-last check catches it, rolls back .greptile/config.json, preserves concurrent main edit, leaves no stray temp/lock files
         let gh_bin = make_fake_gh_script(root)?
         let orig_path = std.sys.Env.var("PATH") ?? ""
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("PATH", "$gh_bin:$orig_path")
+            let choices_path = "$repo/.agents/mono.choices.json"
+            std.sys.write_text(choices_path, "{\"design\":{\"tool\":\"wonder\"}}\n")?
             std.sys.write_text(main, base_json)?
             write_atomic_bytes_preserve_mode(gfile, orig_g)?
             let saw_first_write = false
@@ -224,14 +234,17 @@ test "review r1: prepare-then-verify-then-rename never clobbers concurrent edits
                 if (try read_bytes_opt(gfile)) is .Ok(.Some(b)) {
                     if std.text.from_utf8_lossy(b).contains("\"autoReview\": []") { saw_first_write = true }
                 }
-                let _ = (try std.sys.write_text(main, "{\"schemaVersion\":1,\"projectName\":\"Fixture\",\"linearTeam\":\"Fixture\",\"concurrentMain\":true}\n")).is_ok()
+                let _ = (try std.sys.write_text(main, "{\"schemaVersion\":1,\"projectName\":\"B\",\"linearTeam\":\"Fixture\",\"concurrentMain\":true}\n")).is_ok()
             })) {
                 .Ok(_) => assert false,
                 .Err(e) => { assert e.code == 3u8; assert e.message.contains("изменился во время записи") },
             }
             assert saw_first_write
             assert read_bytes_opt(gfile)? == .Some(orig_g.clone())
+            assert path_str(read_json_file(main)?, "projectName") == .Some("B")
             assert path_bool(read_json_file(main)?, "concurrentMain") == .Some(true)
+            assert std.sys.Fs.list("$repo/.agents")?.len() == 2u64
+            mono_kit.remove_file_if_exists(choices_path)?
 
             // 4. greptile on-demand: real second-write I/O failure (main file replaced by dir or unwritable) rolls back newly created .greptile/config.json
             std.sys.write_text(main, base_json)?
@@ -272,11 +285,13 @@ test "review r1: lossless refusal for 1e999, lone surrogates, corrupted deprecat
         let (pack, repo) = setup_pack_and_repo(root, "{}\n")?
         let main = "$repo/.agents/mono.config.json"
 
-        // Out-of-range numbers, >2^53 integers, and lone surrogates (value & key) are refused with code 1 naming the file, leaving file untouched
+        // Out-of-range numbers (overflow + underflow), >2^53 integers (with or without exponent), and lone surrogates (value & key) are refused with code 1 naming the file, leaving file untouched
         for (raw, if_unset, field, val) in [
             ("{\"design\":1e999}\n", false, "design.tool", jstr("figma")),
+            ("{\"custom\":1e-999}\n", false, "design.tool", jstr("figma")),
             ("{\"a\":1e999}\n", true, "a", jstr("1")),
             ("{\"big\":9007199254740993}\n", false, "design.tool", jstr("figma")),
+            ("{\"big\":1234567890123456789012e0}\n", false, "design.tool", jstr("figma")),
             ("{\"note\":\"\\ud800\"}\n", false, "design.tool", jstr("figma")),
             ("{\"\\ud800\":\"badkey\"}\n", false, "design.tool", jstr("figma")),
             ("{\"note\":\"\\udc00\"}\n", false, "design.tool", jstr("figma")),
@@ -298,8 +313,8 @@ test "review r1: lossless refusal for 1e999, lone surrogates, corrupted deprecat
         }
         assert mono_kit.read_text(main)? == orch_raw
 
-        // Valid surrogate pair and escaped literal backslash-u are accepted
-        std.sys.write_text(main, "{\"note\":\"\\ud83d\\ude00\",\"lit\":\"\\\\ud800\"}\n")?
+        // Ordinary numbers (1.0, 1e3, 0e5, 0.1, 1.5e-7), valid surrogate pair, and escaped literal backslash-u are accepted
+        std.sys.write_text(main, "{\"a\":1.0,\"b\":1e3,\"c\":0e5,\"d\":0.1,\"e\":1.5e-7,\"note\":\"\\ud83d\\ude00\",\"lit\":\"\\\\ud800\"}\n")?
         let ok_sur = settings_choose(repo, [("design.tool", jstr("figma"))], true, pack)?
         assert ok_sur.file == main
 
@@ -318,14 +333,14 @@ test "review r1: lossless refusal for 1e999, lone surrogates, corrupted deprecat
             assert mono_kit.read_text(main)? == old_raw
         }
 
-        // Missing config hint names bin/mono project-config --repo DIR --write and quotes paths with spaces
+        // Missing config hint names <pack-root>/bin/mono project-config --repo DIR --write and quotes paths with spaces
         let spaced = "$root/my product"
         std.sys.Fs.make_dir_all(spaced)?
         match (try settings_choose(spaced, [("design.tool", jstr("figma"))], false, pack)) {
             .Ok(_) => assert false,
             .Err(e) => {
                 assert e.code == 1u8
-                assert e.message.contains("bin/mono project-config --repo '")
+                assert e.message.contains("$pack/bin/mono project-config --repo '")
                 assert e.message.contains("my product' --write")
             },
         }

@@ -679,12 +679,14 @@ test('MONO-581 / MONO-584 / MONO-645 / MONO-1484: choose and check handle model 
   }
 });
 
-test('MONO-1549 review r1: lossless refusal (1e999, >2^53 int, lone surrogates), corrupted deprecatedFields, and quoted missing-config hint via CLI', t => {
+test('MONO-1549 review r1/r2: lossless refusal (1e999, 1e-999, >2^53 int with/without exp, lone surrogates), corrupted deprecatedFields, and runnable missing-config hint via CLI', t => {
   if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   for (const [raw, cmdArgs] of [
     ['{"design":1e999}\n', ['choose', '--set', 'design.tool=figma']],
+    ['{"custom":1e-999}\n', ['choose', '--set', 'design.tool=figma']],
     ['{"a":1e999}\n', ['choose', '--set', 'a=1', '--if-unset']],
     ['{"big":9007199254740993}\n', ['choose', '--set', 'design.tool=figma']],
+    ['{"big":1234567890123456789012e0}\n', ['choose', '--set', 'design.tool=figma']],
     ['{"note":"\\ud800"}\n', ['choose', '--set', 'design.tool=figma']],
     ['{"\\ud800":"badkey"}\n', ['choose', '--set', 'design.tool=figma']],
     ['{"orchestration":1e999}\n', ['greptile', '--mode', 'none']],
@@ -696,10 +698,14 @@ test('MONO-1549 review r1: lossless refusal (1e999, >2^53 int, lone surrogates),
     assert.match(res.stderr, /mono\.config\.json/);
     assert.equal(f.bytes(), raw, `file must stay untouched for ${raw}`);
   }
-  // --set with 1e999 or lone surrogate also fails with code 1
+  // Ordinary numbers (1.0, 1e3, 0e5, 0.1, 1.5e-7) are accepted without refusal
+  const fNorm = fixture(t, {});
+  fs.writeFileSync(path.join(fNorm.repo, CONFIG_FILE), '{"schemaVersion":1,"a":1.0,"b":1e3,"c":0e5,"d":0.1,"e":1.5e-7}\n');
+  assert.equal(monoChoose(fNorm.repo, { 'design.tool': 'figma' }, { env: fNorm.env }).status, 0);
+  // --set with 1e999, 1e-999, >2^53 int, or lone surrogate also fails with code 1
   const fSet = fixture(t, { schemaVersion: 1, projectName: 'F', linearTeam: 'F' });
   const beforeSet = fSet.bytes();
-  for (const badSet of ['a=1e999', 'a=9007199254740993', 'a="\\ud800"']) {
+  for (const badSet of ['a=1e999', 'a=1e-999', 'a=9007199254740993', 'a=1234567890123456789012e0', 'a="\\ud800"']) {
     const r = runMono(['choose', '--repo', fSet.repo, '--set', badSet], { env: fSet.env });
     assert.equal(r.status, 1, badSet);
     assert.equal(fSet.bytes(), beforeSet);
@@ -715,14 +721,57 @@ test('MONO-1549 review r1: lossless refusal (1e999, >2^53 int, lone surrogates),
     assert.equal(r.status, 1, JSON.stringify(badWarn));
     assert.equal(fOld.bytes(), oldBytes);
   }
-  // Missing config hint uses bin/mono project-config --repo '...' --write with quoted spaced path
+  // Missing config hint uses full <pack-root>/bin/mono path with quoted spaced repo and actually runs from the product folder
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-missing-hint-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const spaced = path.join(tmp, 'my product');
   fs.mkdirSync(spaced, { recursive: true });
   const miss = monoChoose(spaced, { 'design.tool': 'figma' });
   assert.equal(miss.status, 1);
-  assert.match(miss.stderr, /bin\/mono project-config --repo '.*my product' --write/);
+  const match = /create it with (.+)$/m.exec(miss.stderr);
+  assert.ok(match, `expected runnable hint in stderr: ${miss.stderr}`);
+  assert.match(match[1], /bin\/mono project-config --repo '.*my product' --write$/);
+  const execHint = spawnSync('/bin/sh', ['-c', match[1]], {
+    cwd: spaced,
+    encoding: 'utf8',
+    env: { ...process.env, MONO_BIN: nativeEnv.bin, MONO_PACK_ROOT: REPO_ROOT },
+  });
+  assert.equal(execHint.status, 0, `hint failed from product dir: ${execHint.stdout}\n${execHint.stderr}`);
+  assert.equal(fs.existsSync(path.join(spaced, CONFIG_FILE)), true);
+});
+
+test('MONO-1549 review r2: greptile on-demand with large choices file never overwrites concurrent main-file edit after .greptile write', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const f = greptileProduct(t);
+  const mainFile = path.join(f.repo, CONFIG_FILE);
+  const gFile = path.join(f.repo, '.greptile', 'config.json');
+  const origG = '{"keep":1,"autoReview":{"opened":true}}\n';
+  fs.writeFileSync(gFile, origG);
+  const baseA = { ...f.read(), projectName: 'A' };
+  fs.writeFileSync(mainFile, JSON.stringify(baseA, null, 2) + '\n');
+  fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify({ bigPad: 'x'.repeat(4 * 1024 * 1024) }) + '\n');
+  const tmpB = path.join(f.repo, '.agents', 'mono.config.json.b.tmp');
+  fs.writeFileSync(tmpB, JSON.stringify({ ...baseA, projectName: 'B' }, null, 2) + '\n');
+
+  const child = spawn(nativeEnv.bin, ['settings', 'greptile', '--repo', f.repo, '--mode', 'on-demand', '--audience', 'internal', '--security-review', 'on'], {
+    env: { ...process.env, ...f.env, MONO_PACK_ROOT: REPO_ROOT },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let done = false;
+  const exitP = new Promise(resolve => child.on('close', code => { done = true; resolve(code); }));
+  while (!done) {
+    try {
+      if (fs.readFileSync(gFile, 'utf8') !== origG) {
+        fs.renameSync(tmpB, mainFile);
+        break;
+      }
+    } catch { /* retry */ }
+    await new Promise(r => setTimeout(r, 1));
+  }
+  if (fs.existsSync(tmpB)) fs.renameSync(tmpB, mainFile);
+  const code = await exitP;
+  assert.equal(f.read().projectName, 'B', `concurrent edit B must never be reverted to A (exit=${code})`);
+  if (code === 3) assert.equal(fs.readFileSync(gFile, 'utf8'), origG, 'rolled back .greptile/config.json on code 3');
 });
 
 test('MONO-1266: mono settings check warns once when both config files exist', t => {
