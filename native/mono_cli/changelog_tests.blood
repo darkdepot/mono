@@ -23,7 +23,7 @@ priv fn seed_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$frag_dir/MONO-9.md", "- Ninth change.\n")?
 }
 
-priv fn run_ch(root: str, extra: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env } fails { std.Malformed } {
+priv fn run_ch(root: str, extra: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let args: Vec<str> = ["changelog", "--worktree", root.clone(), "--config", "$root/config.json"]
         for a in extra { args.push(a.clone()) }
@@ -39,7 +39,7 @@ priv fn mk_marker(key: str, ch: str) -> str {
 }
 
 test "changelog golden: prefix and numeric order, preserve existing text, repeat, and --check" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
         let dir = std.r#test.TempDir.with_prefix("mono-ch-golden-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
@@ -65,7 +65,7 @@ test "changelog golden: prefix and numeric order, preserve existing text, repeat
 }
 
 test "changelog --issues: CRLF first appearance, empty vs missing section, unconfigured, multiline" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
         let dir = std.r#test.TempDir.with_prefix("mono-ch-issues-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
@@ -101,7 +101,7 @@ test "changelog --issues: CRLF first appearance, empty vs missing section, uncon
 }
 
 test "changelog refusals leave files intact: empty, heading, mismatch, symlink, key, UTF-8, alias, outside" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
         for scenario in ["empty", "missing-heading", "mismatch", "symlink", "bad-key", "bad-utf8", "alias", "outside"] {
             let dir = std.r#test.TempDir.with_prefix("mono-ch-ref-")?
             defer std.r#test.TempDir.close_quiet(move dir)
@@ -238,7 +238,7 @@ test "changelog preserves permissions, handles >64-bit numbers, CRLF/BOM, EOF he
 }
 
 test "changelog scopes markers to Unreleased until dated release and keeps plain-language summary" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
         let dir = std.r#test.TempDir.with_prefix("mono-ch-scope-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
@@ -275,7 +275,7 @@ test "changelog scopes markers to Unreleased until dated release and keeps plain
 }
 
 test "changelog validates landing config, legacy config fallback, and CLI flags" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
         let dir = std.r#test.TempDir.with_prefix("mono-ch-cfg-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
@@ -319,7 +319,7 @@ test "changelog validates landing config, legacy config fallback, and CLI flags"
 }
 
 test "changelog matches JS on Unicode blank fragments, float-integer timeoutSec, and bare CR" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
         // 1. Visually empty fragments (NBSP + LF, BOM + CRLF, U+3000 + U+2028) fail with code 1 and keep file intact
         for blank in ["\u{00A0}\n", "\u{FEFF}\r\n", "\u{3000}\u{2028}\u{2029}\u{2000}\u{202F}\u{205F}\u{1680}"] {
             let dir = std.r#test.TempDir.with_prefix("mono-ch-blank-")?
