@@ -158,10 +158,11 @@ test('keys: a repeat is one ticket; task and project, a continuation and another
   assert.equal(task.status, 'granted');
   assert.equal(task.id, again.id);
   assert.notEqual(task.id, project.id);
-  // Legacy --expectations is still silently accepted when passed by an older session.
+  // Legacy --expectations is still silently accepted when passed by an older session, and maps to the same ticket.
   const withExp = ask(dir, { ...pass('task'), expectations: 'e1' }, owner);
   assert.equal(withExp.status, 'granted');
-  assert.equal(withExp.key.expectations, 'e1');
+  assert.equal(withExp.id, task.id);
+  assert.equal(Object.hasOwn(withExp.key, 'expectations'), false);
   const continued = ask(dir, { ...pass('task'), continuation: 1 }, owner);
   assert.notEqual(continued.id, task.id);
   assert.ok(continued.requestedAt >= task.requestedAt && continued.seq > task.seq, 'the continuation has its own request time');
@@ -170,7 +171,7 @@ test('keys: a repeat is one ticket; task and project, a continuation and another
   assert.equal(ask(dir, stand('APP-9', { seats: 4 }), owner).id, first.id);
   assert.notEqual(ask(dir, stand('APP-9', { seats: 4, launch: 'other' }), owner).id, first.id);
   assert.equal(ticketId(ticketKey(stand('APP-9'))), ticketId(ticketKey(stand('APP-9', { seats: 3 }))), 'declared seats are not part of the key');
-  assert.equal(readJournal(dir).filter(event => event.event === 'requested').length, 6);
+  assert.equal(readJournal(dir).filter(event => event.event === 'requested').length, 5);
 });
 
 test('freshness: a refreshed design snapshot abandons a waiting screen-check; qa-pass grants without state.json and releases on dead holder', t => {
