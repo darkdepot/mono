@@ -684,16 +684,28 @@ return (async function wikiSync(testing) {
   const TREE = "https://api.github.com/repos/" + SETTINGS.repo + "/git/trees/" + SETTINGS.branch + "?recursive=1"
   const LIST = SETTINGS.docsDir + "/sources.lock.json"
 
+  const READ_PAUSES = [2000, 5000]
+  async function readRetry(step) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const value = await step()
+        if (value !== null) return value
+      } catch (error) {
+        // Retry below.
+      }
+      if (attempt >= READ_PAUSES.length) return null
+      await pause(READ_PAUSES[attempt])
+    }
+  }
+
   // A text of the settings branch, or null: Framer shows every failed answer as not ok.
   async function readText(path) {
-    try {
+    return readRetry(async () => {
       const answer = await net(RAW + path)
       if (!answer || answer.ok !== true) return null
       const text = await answer.text()
       return typeof text === "string" ? text : null
-    } catch (error) {
-      return null
-    }
+    })
   }
 
   // 1. Integrity. Before anything else the function compares its own fingerprint with
@@ -1068,14 +1080,11 @@ return (async function wikiSync(testing) {
     for (const node of nameless) fail(null, "record " + node.id + " (" + string(node[K.title]) + ") has no address; it stays and no record is deleted in this run")
     const extra = nameless.length > 0 ? [] : records().filter(node => !workOf(node) && !strayOf(node) && !listed.has(addressOf(node)))
     if (extra.length > 0) {
-      let files = null
-      try {
+      const files = await readRetry(async () => {
         const answer = await net(TREE)
         const body = answer && answer.ok === true ? await answer.json() : null
-        if (body && body.truncated === false && Array.isArray(body.tree) && body.tree.some(file => file.path === LIST)) files = body.tree.map(file => String(file.path))
-      } catch (error) {
-        files = null
-      }
+        return body && body.truncated === false && Array.isArray(body.tree) && body.tree.some(file => file.path === LIST) ? body.tree.map(file => String(file.path)) : null
+      })
       for (const node of extra) {
         const address = addressOf(node)
         if (files === null) { fail(null, "record " + address + ": it has no page in the list, and the file list of the branch was not received whole from GitHub; the record stays"); continue }
