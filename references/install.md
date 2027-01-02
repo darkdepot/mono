@@ -45,7 +45,7 @@ folder. The version cache is `packRoot`; the marketplace clone is
 not. The plugin has the repository layout: `skills/`, `references/`, `templates/`,
 `scripts/`, `agents/`, `AGENTS.md`, `VERSION`. Plugin manifest versions
 (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`) are validated as
-semver (`scripts/validate-plugin.mjs`) and may track the stable entrypoint
+semver (`bin/mono validate-plugin`) and may track the stable entrypoint
 independently from bundle `VERSION` (release tasks currently bump both).
 
 ### Stable Codex / ChatGPT entrypoint (`scripts/codex-entry.mjs`)
@@ -680,7 +680,7 @@ tools.
 
 Use SemVer; pre-1.0 breaking minors require clear release notes. Release tasks
 update `VERSION` and the plugin manifests (`.claude-plugin/plugin.json`,
-`.codex-plugin/plugin.json`; `scripts/validate-plugin.mjs` validates semver in each).
+`.codex-plugin/plugin.json`; `bin/mono validate-plugin` validates semver in each).
 See [Try unreleased code](#try-unreleased-code) to test changes from a checkout
 without installing a release.
 

@@ -1,0 +1,591 @@
+namespace mono_github
+
+pub struct NonBlockingCheck {
+    pub name: str,
+    pub reason: str,
+}
+
+pub struct ShipPolicy {
+    pub required_checks: Vec<RequiredSpec> = [],
+    pub bot_checks: Vec<str> = [],
+    pub ship_bot_mode: Option<str> = .None,
+    pub non_blocking_checks: Vec<NonBlockingCheck> = [],
+    pub recognized_bots: Vec<str> = [],
+}
+
+priv fn review_bot_login(check: PrCheck) -> Option<str> {
+    let login: Option<str> = if check.typename == "StatusContext" {
+        if check.creator_type == .Some("Bot") { check.creator_login.clone() } else { .None }
+    } else {
+        check.app_slug.clone()
+    }
+    match login {
+        .Some(l) => if l.is_empty() { .None } else if l.ends_with("[bot]") { .Some(move l) } else { .Some("$l[bot]") },
+        .None => .None,
+    }
+}
+
+pub fn is_review_bot(user: Option<GhUser>, names: Vec<str>, checks: Vec<PrCheck>) -> bool {
+    let login: Option<str> = match user { .Some(u) => u.login.clone(), .None => .None }
+    if mono_settings.str_in(GREPTILE_CHECK, names.view_of()) && greptile_author_login(login) { return true }
+    if mono_settings.str_in("Devin Review", names.view_of()) {
+        if login == .Some("devin-ai-integration[bot]") || login == .Some("devin-ai[bot]") { return true }
+    }
+    if login == .Some("github-actions[bot]") { return false }
+    let .Some(ul) = login else { return false }
+    for i in 0u64..checks.len() {
+        let ch = checks[i]
+        if mono_settings.str_in(ch.name, names.view_of()) && review_bot_login(ch) == .Some(ul.clone()) { return true }
+    }
+    false
+}
+
+priv fn solely_greptile(name: str, snapshot: ShipSnapshot) -> bool {
+    let matched = false
+    for i in 0u64..snapshot.checks.len() {
+        if snapshot.checks[i].name != name { continue }
+        matched = true
+        if !greptile_app_check(snapshot.checks[i]) { return false }
+    }
+    matched
+}
+
+priv fn has_non_greptile_check_on_head(name: str, snapshot: ShipSnapshot) -> bool {
+    let on_head = latest_checks_for_head(snapshot.checks, snapshot.head)
+    for i in 0u64..on_head.len() {
+        if on_head[i].name == name && !greptile_app_check(on_head[i]) { return true }
+    }
+    false
+}
+
+pub fn required_ship_check_specs(snapshot: ShipSnapshot, policy: ShipPolicy) -> Vec<RequiredSpec> {
+    let seen = Set.new<str>()
+    let out: Vec<RequiredSpec> = []
+    if !snapshot.required_check_specs.is_empty() {
+        for i in 0u64..snapshot.required_check_specs.len() {
+            if seen.insert(required_spec_key(snapshot.required_check_specs[i])) { out.push(snapshot.required_check_specs[i].clone()) }
+        }
+    } else {
+        for i in 0u64..snapshot.required_checks.len() {
+            let sp = RequiredSpec { context: snapshot.required_checks[i].clone(), app_id: .None, app_slug: .None }
+            if seen.insert(required_spec_key(sp)) { out.push(move sp) }
+        }
+    }
+    for i in 0u64..policy.required_checks.len() {
+        if seen.insert(required_spec_key(policy.required_checks[i])) { out.push(policy.required_checks[i].clone()) }
+    }
+    out
+}
+
+pub fn required_ship_checks(snapshot: ShipSnapshot, policy: ShipPolicy) -> Vec<str> {
+    let specs = required_ship_check_specs(snapshot, policy)
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for i in 0u64..specs.len() {
+        if seen.insert(specs[i].context.clone()) { out.push(specs[i].context.clone()) }
+    }
+    out
+}
+
+priv fn in_bot_names(name: str, policy: ShipPolicy) -> bool {
+    mono_settings.str_in(name, policy.bot_checks.view_of()) || mono_settings.str_in(name, policy.recognized_bots.view_of())
+}
+
+pub fn is_bot_check_obj(check: PrCheck, snapshot: ShipSnapshot, policy: ShipPolicy) -> bool {
+    let specs = required_ship_check_specs(snapshot, policy)
+    let matched_required = false
+    let app_bound = false
+    for i in 0u64..specs.len() {
+        if check_matches_required(check, specs[i]) {
+            matched_required = true
+            if specs[i].app_id.is_some() || specs[i].app_slug.is_some() { app_bound = true }
+        }
+    }
+    if greptile_app_check(check) {
+        if !matched_required { return true }
+        return !app_bound && has_non_greptile_check_on_head(check.name, snapshot)
+    }
+    if matched_required { return false }
+    in_bot_names(check.name, policy)
+}
+
+pub fn is_bot_check_name(name: str, snapshot: ShipSnapshot, policy: ShipPolicy) -> bool {
+    let req = required_ship_checks(snapshot, policy)
+    if mono_settings.str_in(name, req.view_of()) { return false }
+    solely_greptile(name, snapshot) || in_bot_names(name, policy)
+}
+
+pub fn ignores_greptile_check(name: str, snapshot: ShipSnapshot, policy: ShipPolicy) -> bool {
+    let req = required_ship_checks(snapshot, policy)
+    if mono_settings.str_in(name, req.view_of()) { return false }
+    if solely_greptile(name, snapshot) { return true }
+    let mode_suppress = policy.ship_bot_mode == .Some("none") || policy.ship_bot_mode == .Some("on-demand")
+    mode_suppress && name == GREPTILE_CHECK && is_bot_check_name(name, snapshot, policy)
+}
+
+priv fn green_check(check: PrCheck) -> bool {
+    if check.typename == "CheckRun" {
+        return check.status == .Some("COMPLETED") && check.conclusion == .Some("SUCCESS")
+    }
+    check.typename == "StatusContext" && check.state == .Some("SUCCESS")
+}
+
+pub fn check_passing(check: PrCheck) -> bool {
+    if check.typename == "StatusContext" { return check.state == .Some("SUCCESS") }
+    if check.status != .Some("COMPLETED") { return false }
+    check.conclusion == .Some("SUCCESS") || check.conclusion == .Some("SKIPPED") || check.conclusion == .Some("NEUTRAL")
+}
+
+pub fn check_pending(check: PrCheck) -> bool {
+    if check.typename == "StatusContext" {
+        return check.state != .Some("SUCCESS") && check.state != .Some("FAILURE") && check.state != .Some("ERROR")
+    }
+    check.status != .Some("COMPLETED")
+}
+
+pub fn check_failed(check: PrCheck) -> bool {
+    if check.typename == "StatusContext" {
+        return check.state == .Some("FAILURE") || check.state == .Some("ERROR")
+    }
+    if check.status != .Some("COMPLETED") { return false }
+    check.conclusion != .Some("SUCCESS") && check.conclusion != .Some("SKIPPED") && check.conclusion != .Some("NEUTRAL")
+}
+
+priv fn is_non_blocking_with_reason(name: str, policy: ShipPolicy) -> bool {
+    for i in 0u64..policy.non_blocking_checks.len() {
+        if policy.non_blocking_checks[i].name == name && !policy.non_blocking_checks[i].reason.trim().is_empty() { return true }
+    }
+    false
+}
+
+priv fn matches_any_spec(check: PrCheck, specs: Vec<RequiredSpec>) -> bool {
+    for i in 0u64..specs.len() { if check_matches_required(check, specs[i]) { return true } }
+    false
+}
+
+pub fn is_optional_ship_check(check: PrCheck, snapshot: ShipSnapshot, policy: ShipPolicy, required_specs: Vec<RequiredSpec>) -> bool {
+    if is_bot_check_obj(check, snapshot, policy) { return true }
+    if !required_specs.is_empty() { return !matches_any_spec(check, required_specs) }
+    if ignores_greptile_check(check.name, snapshot, policy) { return true }
+    is_non_blocking_with_reason(check.name, policy)
+}
+
+pub fn is_blocking_check(check: PrCheck, snapshot: ShipSnapshot, policy: ShipPolicy, required_specs: Vec<RequiredSpec>) -> bool {
+    if is_optional_ship_check(check, snapshot, policy, required_specs) { return false }
+    if required_specs.is_empty() {
+        if greptile_app_check(check) { return false }
+        for i in 0u64..policy.non_blocking_checks.len() {
+            if policy.non_blocking_checks[i].name == check.name { return false }
+        }
+    }
+    true
+}
+
+priv fn upper_trimmed_opt(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(std.text.upper(t)) }
+}
+
+pub fn format_github_merge_state(snapshot: ShipSnapshot, pr_mergeable_state: Option<str> = .None) -> str {
+    let status = upper_trimmed_opt(snapshot.merge_state_status)
+    let rest_state = upper_trimmed_opt(pr_mergeable_state)
+    let mergeable = upper_trimmed_opt(snapshot.mergeable)
+    let primary = if status is .Some(s) && s != "CLEAN" { s.clone() }
+        else if rest_state is .Some(r) && r != "CLEAN" { r.clone() }
+        else if mergeable is .Some(m) && m != "MERGEABLE" { m.clone() }
+        else { opt_or(opt_or(status.clone(), rest_state.clone()), mergeable.clone()) ?? "UNKNOWN" }
+    let parts: Vec<str> = [primary.clone()]
+    if rest_state is .Some(r) && r != "CLEAN" && r != primary { parts.push(r.clone()) }
+    if mergeable is .Some(m) && m != "MERGEABLE" && !mono_settings.str_in(m, parts.view_of()) { parts.push(m.clone()) }
+    if parts.len() == 1u64 { parts[0u64].clone() } else { "${parts[0u64]} (${std.text.join(parts.slice(1u64, parts.len()), ", ")})" }
+}
+
+pub fn merge_state_not_clean_reason(snapshot: ShipSnapshot, policy: ShipPolicy = ShipPolicy {}, pr_mergeable_state: Option<str> = .None) -> str {
+    let head = snapshot.head
+    let on_head = latest_checks_for_head(snapshot.checks, head)
+    let required_specs = required_ship_check_specs(snapshot, policy)
+    let issues: Vec<str> = []
+    let seen = Set.new<str>()
+    if !required_specs.is_empty() {
+        for i in 0u64..required_specs.len() {
+            let spec = required_specs[i]
+            let name = spec.context
+            let matching: Vec<PrCheck> = []
+            for j in 0u64..on_head.len() {
+                if check_matches_required(on_head[j], spec) && !is_optional_ship_check(on_head[j], snapshot, policy, required_specs) {
+                    matching.push(on_head[j].clone())
+                }
+            }
+            let state_opt: Option<str> = if matching.is_empty() {
+                .Some("не запускалась")
+            } else {
+                let any_fail = for j in 0u64..matching.len() { if !check_pending(matching[j]) && !check_passing(matching[j]) { break true } } else { false }
+                let any_pend = for j in 0u64..matching.len() { if check_pending(matching[j]) { break true } } else { false }
+                if any_fail { .Some("упала") } else if any_pend { .Some("ещё идёт") } else { .None }
+            }
+            if state_opt is .Some(st) {
+                if seen.insert("$name\0$st") { issues.push("$name — $st") }
+            }
+        }
+    } else {
+        let head_blocking = Set.new<str>()
+        for i in 0u64..on_head.len() {
+            let c = on_head[i]
+            if is_optional_ship_check(c, snapshot, policy, required_specs) { continue }
+            let _ = head_blocking.insert(c.name.clone())
+            if check_passing(c) { continue }
+            let st = if check_pending(c) { "ещё идёт" } else { "упала" }
+            if seen.insert("${c.name}\0$st") { issues.push("${c.name} — $st") }
+        }
+        for i in 0u64..snapshot.checks.len() {
+            let c = snapshot.checks[i]
+            if c.head == .Some(head.clone()) || is_optional_ship_check(c, snapshot, policy, required_specs) { continue }
+            if !head_blocking.contains(c.name) && seen.insert("${c.name}\0не запускалась") { issues.push("${c.name} — не запускалась") }
+        }
+    }
+    let gh_state = format_github_merge_state(snapshot, pr_mergeable_state)
+    let mss = snapshot.merge_state_status
+    let rest_low = std.text.ascii_lower_str(pr_mergeable_state ?? "")
+    let structural = snapshot.mergeable == .Some("CONFLICTING")
+        || mss == .Some("DIRTY") || mss == .Some("BEHIND") || mss == .Some("DRAFT") || mss == .Some("HAS_HOOKS")
+        || rest_low == "dirty" || rest_low == "behind" || rest_low == "draft" || rest_low == "has_hooks"
+    if !issues.is_empty() {
+        let list_s = std.text.join(issues, ", ")
+        return if structural && !gh_state.is_empty() { "merge state is not clean: $list_s; состояние GitHub: $gh_state" } else { "merge state is not clean: $list_s" }
+    }
+    "merge state is not clean: состояние GitHub $gh_state"
+}
+
+priv fn is_thread_bot_author(user: Option<GhUser>, bot_names: Vec<str>, all_checks: Vec<PrCheck>) -> bool {
+    let .Some(u) = user else { return true }
+    if u.user_type == .Some("Bot") { return true }
+    if u.login is .Some(l) {
+        if std.text.ascii_lower_str(l).ends_with("[bot]") { return true }
+    }
+    is_review_bot(.Some(u.clone()), bot_names, all_checks)
+}
+
+pub fn evaluate_ship(snapshot: ShipSnapshot, policy: ShipPolicy = ShipPolicy {}) -> str fails { ShipErr } {
+    if snapshot.state != "OPEN" { fail ship_fail("PR is not open") }
+    if snapshot.is_draft { fail ship_fail("PR is still a draft") }
+    let head = snapshot.head
+    let on_head = latest_checks_for_head(snapshot.checks, head)
+    let head_names = Set.new<str>()
+    for i in 0u64..on_head.len() { let _ = head_names.insert(on_head[i].name.clone()) }
+    let required_specs = required_ship_check_specs(snapshot, policy)
+
+    let blocking_count: u64 = 0u64
+    for i in 0u64..on_head.len() {
+        let ch = on_head[i]
+        let excl = is_bot_check_obj(ch, snapshot, policy) || (!matches_any_spec(ch, required_specs) && ignores_greptile_check(ch.name, snapshot, policy))
+        if !excl { blocking_count = blocking_count + 1u64 }
+    }
+    if !snapshot.rules_available && blocking_count == 0u64 { fail ship_fail(RULES_UNAVAILABLE_NO_CHECKS_REASON) }
+    let readable_empty = snapshot.rules_available && required_specs.is_empty() && snapshot.checks.is_empty()
+    let pending_reason: Option<str> = if readable_empty { .None }
+        else if snapshot.checks.is_empty() || (on_head.is_empty() && !required_specs.is_empty()) { .Some("checks not created on head") }
+        else { .None }
+
+    let pending_checks = Set.new<str>()
+    let passing_indices = Set.new<u64>()
+    let accepted_failure = false
+    let excluded_bot_failure = false
+
+    for i in 0u64..snapshot.checks.len() {
+        let ch = snapshot.checks[i]
+        if ch.head == .Some(head.clone()) { continue }
+        let excl = is_bot_check_obj(ch, snapshot, policy) || (!matches_any_spec(ch, required_specs) && ignores_greptile_check(ch.name, snapshot, policy))
+        if !excl && !head_names.contains(ch.name) { fail ship_fail("check ${ch.name} belongs to an old head") }
+    }
+
+    for i in 0u64..on_head.len() {
+        let ch = on_head[i]
+        let name = ch.name.clone()
+        let excl = is_bot_check_obj(ch, snapshot, policy) || (!matches_any_spec(ch, required_specs) && ignores_greptile_check(name, snapshot, policy))
+        if excl { if !green_check(ch) { excluded_bot_failure = true }; continue }
+        let pass = check_passing(ch)
+        let non_blocking = is_non_blocking_with_reason(name, policy) || (!required_specs.is_empty() && !matches_any_spec(ch, required_specs))
+        let terminal = check_terminal(ch)
+        let awaiting = if ch.typename == "CheckRun" {
+            ch.status == .Some("QUEUED") || ch.status == .Some("IN_PROGRESS") || ch.status == .Some("WAITING") || ch.status == .Some("PENDING") || ch.status == .Some("REQUESTED")
+        } else if ch.typename == "StatusContext" {
+            ch.state == .Some("PENDING") || ch.state == .Some("EXPECTED")
+        } else { false }
+        if !(pass || (non_blocking && terminal) || awaiting) { fail ship_fail("check $name not green or accepted non-blocking") }
+        if awaiting {
+            let _ = pending_checks.insert(name.clone())
+            if pending_reason.is_none() { pending_reason = .Some("check $name pending on head") }
+        }
+        if !pass && non_blocking && terminal { accepted_failure = true }
+        if pass { let _ = passing_indices.insert(i) }
+    }
+
+    for i in 0u64..required_specs.len() {
+        let spec = required_specs[i]
+        let name = spec.context
+        let match_idx: Vec<u64> = []
+        let any_pending = false
+        for j in 0u64..on_head.len() {
+            let ch = on_head[j]
+            let excl = is_bot_check_obj(ch, snapshot, policy) || (!matches_any_spec(ch, required_specs) && ignores_greptile_check(name, snapshot, policy))
+            if check_matches_required(ch, spec) && !excl {
+                match_idx.push(j)
+                if !check_terminal(ch) { any_pending = true }
+            }
+        }
+        if match_idx.is_empty() || any_pending {
+            let ci_pending = for pc in pending_checks.items_view() {
+                if !is_bot_check_name(pc, snapshot, policy) { break true }
+            } else { false }
+            let msg = if match_idx.is_empty() && !on_head.is_empty() && !ci_pending {
+                "required check $name absent or pending (not among current CI checks on head)"
+            } else { "required check $name absent or pending" }
+            if pending_reason.is_none() { pending_reason = .Some(move msg) }
+        } else {
+            let any_pass = for j in 0u64..match_idx.len() { if passing_indices.contains(match_idx[j]) { break true } } else { false }
+            if !any_pass { fail ship_fail("required check $name not successful") }
+        }
+    }
+
+    if snapshot.viewer.is_empty() { fail ship_fail("own review state unavailable") }
+    for i in 0u64..snapshot.reviews.len() {
+        let r = snapshot.reviews[i]
+        let rlogin: Option<str> = match r.user { .Some(u) => u.login.clone(), .None => .None }
+        if r.state == .Some("PENDING") && rlogin == .Some(snapshot.viewer.clone()) {
+            fail ship_fail("unpublished own PENDING review")
+        }
+    }
+    let sorted_reviews = snapshot.reviews.clone()
+    sorted_reviews.sort_by(|a: PrReview, b: PrReview| {
+        let ta = match a.submitted_at { .Some(s) => parse_iso_ms(s) ?? 0i64, .None => 0i64 }
+        let tb = match b.submitted_at { .Some(s) => parse_iso_ms(s) ?? 0i64, .None => 0i64 }
+        if ta < tb { return std.Ordering.Less }
+        if ta > tb { return std.Ordering.Greater }
+        let ia = a.id ?? 0i64
+        let ib = b.id ?? 0i64
+        if ia < ib { std.Ordering.Less } else if ia > ib { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let decisions = Map.new<str, str>()
+    let dec_order: Vec<str> = []
+    for i in 0u64..sorted_reviews.len() {
+        let r = sorted_reviews[i]
+        let st = r.state.clone() ?? ""
+        if st != "APPROVED" && st != "CHANGES_REQUESTED" && st != "DISMISSED" { continue }
+        let login = match r.user { .Some(u) => u.login.clone() ?? "", .None => "" }
+        if login.is_empty() || r.id.is_none() { fail ship_fail("review decision identity unavailable") }
+        if !decisions.contains(login) { dec_order.push(login.clone()) }
+        decisions.insert(move login, move st)
+    }
+    for i in 0u64..dec_order.len() {
+        if decisions.lookup(dec_order[i]) == .Some("CHANGES_REQUESTED") { fail ship_fail("outstanding changes requested by ${dec_order[i]}") }
+    }
+
+    let bot_names: Vec<str> = []
+    let bn_seen = Set.new<str>()
+    for i in 0u64..policy.bot_checks.len() { if bn_seen.insert(policy.bot_checks[i].clone()) { bot_names.push(policy.bot_checks[i].clone()) } }
+    for i in 0u64..policy.recognized_bots.len() { if bn_seen.insert(policy.recognized_bots[i].clone()) { bot_names.push(policy.recognized_bots[i].clone()) } }
+    for i in 0u64..snapshot.threads.len() {
+        let thread = snapshot.threads[i]
+        if thread.is_resolved { continue }
+        let published: Vec<PrThreadComment> = []
+        for j in 0u64..thread.comments.len() {
+            if thread.comments[j].review_state != .Some("PENDING") { published.push(thread.comments[j].clone()) }
+        }
+        let started_by_human = if thread.comments.is_empty() { true } else {
+            !is_thread_bot_author(thread.comments[0u64].author, bot_names, snapshot.checks)
+        }
+        let human_last_word = if published.is_empty() { false } else {
+            let last = published[published.len() - 1u64]
+            let ul: Option<str> = match last.author { .Some(u) => u.login.clone(), .None => .None }
+            !is_thread_bot_author(last.author, bot_names, snapshot.checks) && !is_ship_reply(ul, last.body, .Some(snapshot.viewer.clone()))
+        }
+        let urgent_bot = for j in 0u64..published.len() {
+            let c = published[j]
+            let ul: Option<str> = match c.author { .Some(u) => u.login.clone(), .None => .None }
+            if !is_ship_reply(ul, c.body, .Some(snapshot.viewer.clone())) && urgent_remark(c.body) { break true }
+        } else { false }
+        if started_by_human || human_last_word || urgent_bot {
+            fail ship_fail("unresolved thread ${thread.id}")
+        }
+    }
+
+    let mergeable = snapshot.mergeable
+    let mss = snapshot.merge_state_status
+    if mergeable == .Some("CONFLICTING") || mss == .Some("DIRTY") || mss == .Some("BEHIND") || mss == .Some("DRAFT") || mss == .Some("HAS_HOOKS") {
+        fail ship_fail(merge_state_not_clean_reason(snapshot, policy))
+    }
+    if pending_reason is .Some(pr_msg) {
+        if (mss == .Some("CLEAN") || mss == .Some("UNSTABLE") || mss == .Some("BLOCKED") || mss == .Some("UNKNOWN"))
+            && (mergeable == .Some("MERGEABLE") || mergeable == .Some("UNKNOWN")) {
+            fail ship_pending(pr_msg)
+        }
+    }
+    if mergeable == .Some("UNKNOWN") || mss == .Some("UNKNOWN") { fail ship_pending("mergeability pending (UNKNOWN)") }
+    if !(mergeable == .Some("MERGEABLE") && (mss == .Some("CLEAN") || (mss == .Some("UNSTABLE") && (accepted_failure || excluded_bot_failure)))) {
+        fail ship_fail(merge_state_not_clean_reason(snapshot, policy))
+    }
+    "all ship conditions satisfied"
+}
+
+// Distinct from latest_checks_for_head: prReport deduplicates by check name using completedAt ?? startedAt ?? createdAt.
+pub fn ship_report_from_pr(repo: str, number: u64, issue: Option<str>, head: str, snapshot: ShipSnapshot) -> std.json.Value {
+    let pr_url = "https://github.com/$repo/pull/$number"
+    let latest_idx = Map.new<str, u64>()
+    let latest_at: Vec<Option<i64>> = []
+    let latest_checks: Vec<PrCheck> = []
+    for i in 0u64..snapshot.checks.len() {
+        let ch = snapshot.checks[i]
+        if !head.is_empty() && ch.head != .Some(head.clone()) { continue }
+        let at_raw = opt_or(opt_or(ch.completed_at.clone(), ch.started_at.clone()), ch.created_at.clone())
+        let at: Option<i64> = match at_raw { .Some(ts) => parse_iso_ms(ts), .None => .None }
+        match latest_idx.lookup(ch.name) {
+            .None => { latest_idx.insert(ch.name.clone(), latest_checks.len()); latest_checks.push(ch.clone()); latest_at.push(at) },
+            .Some(pos) => {
+                let replace = match (at, latest_at[pos]) { (.Some(a), .Some(b)) => a >= b, (.None, .Some(_)) => false, _ => true }
+                if replace { latest_checks[pos] = ch.clone(); latest_at[pos] = at }
+            },
+        }
+    }
+    let passed: u64 = 0u64
+    let failed: Vec<str> = []
+    let pending: Vec<str> = []
+    for i in 0u64..latest_checks.len() {
+        let c = latest_checks[i]
+        if c.typename == "StatusContext" {
+            if c.state == .Some("SUCCESS") { passed = passed + 1u64 }
+            if c.state == .Some("FAILURE") || c.state == .Some("ERROR") { failed.push(c.name.clone()) }
+            if c.state == .Some("PENDING") || c.state == .Some("EXPECTED") { pending.push(c.name.clone()) }
+        } else {
+            if c.status == .Some("COMPLETED") && c.conclusion == .Some("SUCCESS") { passed = passed + 1u64 }
+            if c.status == .Some("COMPLETED") && c.conclusion != .Some("SUCCESS") && c.conclusion != .Some("SKIPPED") && c.conclusion != .Some("NEUTRAL") { failed.push(c.name.clone()) }
+            if c.status != .Some("COMPLETED") { pending.push(c.name.clone()) }
+        }
+    }
+    let unresolved: u64 = 0u64
+    for i in 0u64..snapshot.threads.len() {
+        if !snapshot.threads[i].is_resolved { unresolved = unresolved + 1u64 }
+    }
+    let merge_state = snapshot.merge_state_status ?? "UNKNOWN"
+    let mergeable = snapshot.mergeable ?? "UNKNOWN"
+    let lines: Vec<str> = ["PR: $pr_url"]
+    if issue is .Some(iss) { lines.push("Задача: $iss") }
+    if !head.is_empty() { lines.push("Head SHA: $head") }
+    let fail_part = if !failed.is_empty() { "; упало: ${std.text.join(failed, ", ")}" } else { "" }
+    let pend_part = if !pending.is_empty() { "; идёт: ${std.text.join(pending, ", ")}" } else { "" }
+    lines.push("Проверки: $passed из ${latest_checks.len()} прошли$fail_part$pend_part")
+    lines.push("Слияние: $merge_state ($mergeable); нерешённых обсуждений: $unresolved; комментариев ботов: ${snapshot.bot_comments.len()}")
+
+    let cb = std.json.object()
+    cb.push("total", std.json.Value.from_u64(latest_checks.len()))
+    cb.push("passed", std.json.Value.from_u64(passed))
+    cb.push("failed", vec_str_to_json(failed))
+    cb.push("pending", vec_str_to_json(pending))
+
+    let b = std.json.object()
+    b.push("repo", mono_settings.jstr(repo))
+    b.push("pr", std.json.Value.from_u64(number))
+    b.push("url", mono_settings.jstr(pr_url))
+    b.push("issue", mono_settings.jopt_str(issue))
+    b.push("head", if head.is_empty() { std.json.Value.Null } else { mono_settings.jstr(head) })
+    b.push("checks", cb.finish())
+    b.push("unresolvedThreads", std.json.Value.from_u64(unresolved))
+    b.push("botComments", std.json.Value.from_u64(snapshot.bot_comments.len()))
+    b.push("mergeState", mono_settings.jstr(merge_state))
+    b.push("mergeable", mono_settings.jstr(mergeable))
+    b.push("targetVerification", std.json.Value.Null)
+    b.push("preflight", std.json.Value.Null)
+    b.push("summary", mono_settings.jstr(std.text.join(lines, "\n")))
+    b.finish()
+}
+
+pub struct DirectGateOutcome {
+    pub ship: str,
+    pub ship_reason: str,
+    pub pr_report: std.json.Value,
+}
+
+pub fn direct_ship_gate_eval(repo: str, number: u64, head: str, issue: Option<str>, snapshot: ShipSnapshot, policy: ShipPolicy = ShipPolicy {}) -> DirectGateOutcome {
+    let pr_report = ship_report_from_pr(repo, number, issue, snapshot.head, snapshot)
+    if !is_sha40(head) { return DirectGateOutcome { ship: "fail", ship_reason: "ship requires a full head SHA", pr_report } }
+    if snapshot.head != head { return DirectGateOutcome { ship: "fail", ship_reason: "PR head moved: expected $head, found ${snapshot.head}", pr_report } }
+    match (try evaluate_ship(snapshot, policy)) {
+        .Ok(_) => {
+            let passed = match mono_settings.get_path(pr_report, "checks.passed") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let total = match mono_settings.get_path(pr_report, "checks.total") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let ms = snapshot.merge_state_status ?? "UNKNOWN"
+            DirectGateOutcome {
+                ship: "green",
+                ship_reason: "PR $repo#$number ready on ${snapshot.head}; $passed/$total checks passed; merge=$ms",
+                pr_report,
+            }
+        },
+        .Err(err) => DirectGateOutcome { ship: if err.is_pending { "pending" } else { "fail" }, ship_reason: err.message, pr_report },
+    }
+}
+
+pub fn failed_ci_blockers(snapshot: ShipSnapshot, head: str, policy: ShipPolicy = ShipPolicy {}) -> Vec<str> {
+    let required_specs = required_ship_check_specs(snapshot, policy)
+    let on_head = latest_checks_for_head(snapshot.checks, head)
+    let blockers: Vec<str> = []
+    for i in 0u64..on_head.len() {
+        let ch = on_head[i]
+        if is_blocking_check(ch, snapshot, policy, required_specs) && check_failed(ch) {
+            blockers.push("failed CI on head: CI check failed: ${ch.name}")
+        }
+    }
+    blockers
+}
+
+pub fn check_ready_checks(snapshot: ShipSnapshot, head: str, policy: ShipPolicy = ShipPolicy {}) -> Vec<str> fails { ShipErr } {
+    if snapshot.head != head { fail ship_fail("PR head moved: ${snapshot.head}") }
+    let required_specs = required_ship_check_specs(snapshot, policy)
+    let on_head = latest_checks_for_head(snapshot.checks, head)
+    let failed_set = Set.new<str>()
+    let failed: Vec<str> = []
+    let pending_set = Set.new<str>()
+    let pending: Vec<str> = []
+    let deferred_set = Set.new<str>()
+    let deferred: Vec<str> = []
+
+    for i in 0u64..on_head.len() {
+        let ch = on_head[i]
+        if !is_blocking_check(ch, snapshot, policy, required_specs) { continue }
+        let name = ch.name.clone()
+        if check_failed(ch) || (!check_pending(ch) && !check_passing(ch)) {
+            if failed_set.insert(name.clone()) { failed.push(move name) }
+        } else if check_pending(ch) {
+            if pending_set.insert(name.clone()) { pending.push(move name) }
+        }
+    }
+    for i in 0u64..required_specs.len() {
+        let spec = required_specs[i]
+        let name = spec.context.clone()
+        let has_match = for j in 0u64..on_head.len() {
+            if check_matches_required(on_head[j], spec) && !is_bot_check_obj(on_head[j], snapshot, policy) { break true }
+        } else { false }
+        if !has_match && deferred_set.insert(name.clone()) { deferred.push(move name) }
+    }
+    if !failed.is_empty() { fail ship_fail("stays draft: failed CI on head: ${std.text.join(failed, ", ")}") }
+    if !pending.is_empty() { fail ship_fail("stays draft: required CI checks not green on head (pending: ${std.text.join(pending, ", ")})") }
+    deferred
+}
+
+pub fn mention_needed(snapshot: ShipSnapshot, issue_comments: Vec<IssueComment>, ship_bot_mode: Option<str>, mention: str = "@greptileai") -> bool {
+    if ship_bot_mode == .Some("none") && mentions_greptile(mention) { return false }
+    for i in 0u64..snapshot.checks.len() {
+        if snapshot.checks[i].head == .Some(snapshot.head.clone()) && is_bot_login(.Some(snapshot.checks[i].name.clone())) {
+            return false
+        }
+    }
+    for i in 0u64..snapshot.reviews.len() {
+        let rlogin: Option<str> = match snapshot.reviews[i].user { .Some(u) => u.login.clone(), .None => .None }
+        if is_bot_login(rlogin) && snapshot.reviews[i].commit_id == .Some(snapshot.head.clone()) {
+            return false
+        }
+    }
+    for i in 0u64..issue_comments.len() {
+        if issue_comments[i].body.contains(SHIP_MARKER) && issue_comments[i].body.contains(snapshot.head) { return false }
+    }
+    true
+}
