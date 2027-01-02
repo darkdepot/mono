@@ -1,56 +1,30 @@
-// Host release verification runner, process-group cleanup, and host-run marker lifecycle.
-import crypto from "node:crypto";
+// Direct host release verification runner (clean checkout, temporary HOME, timeout, and process-group cleanup).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import {
-  atomicJson,
-  canonical,
   processStart,
   processStartEpoch,
   processTable,
   readJson,
   readProcessTempRootMarker,
   requireWorkingGit,
-  resolvedLocation,
   verificationEnvironment,
-  withLockSync,
 } from "./runtime.mjs";
-import { monoHome, samePath } from "./mono-home.mjs";
-import {
-  decisionRoots,
-  productCatalogsFile,
-  protectedLocation,
-  recordProductCatalog,
-  verificationMount,
-  verificationTemp,
-  workerGrants,
-} from "./decision-storage.mjs";
-import {
-  acquireWarmVerificationSlot,
-  cleanWarmTempDir,
-  createHostVerificationTemp,
-  ensureWarmVerificationVolume,
-  hostVerificationSandbox,
-  isBootProbeCached,
-  prepareWarmVerificationCheckout,
-  probeHostVerificationSandboxOnce,
-  recordBootProbeSuccess,
-  releaseVerificationVolume,
-  releaseWarmCheckoutClaim,
-  sandboxProbeCacheFile,
-} from "./host-verification-sandbox.mjs";
 
-const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const requireThat = (truth, reason) => { if (!truth) throw new Error(reason); };
 
 const GIT_ROUTING = [
   "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
   "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
 ];
+const ISOLATED_ENV_KEYS = [
+  "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_CLI_HOME", "XDG_CONFIG_HOME",
+  "MONO_TEST_SHARD", "MONO_TEST_SHARD_REPORT", "NODE_TEST_CONTEXT",
+];
 const safeGitArgs = ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "advice.graftFileDeprecated=false"];
+
 function safeGitEnv() {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   Object.assign(env, {
@@ -59,12 +33,14 @@ function safeGitEnv() {
   });
   return env;
 }
+
 function rejectExecutableFilters(cwd, env = safeGitEnv()) {
   const result = spawnSync(requireWorkingGit(env, { cwd }), [...safeGitArgs, "config", "--null", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"], { cwd, env, encoding: "utf8" });
   requireThat([0, 1].includes(result.status), "cannot inspect repository Git filter configuration");
   requireThat(!result.stdout.split("\0").some(item => item.slice(item.indexOf("\n") + 1).trim()),
-    "repository Git filters require a trusted isolation policy before privileged verification reads");
+    "repository Git filters are not permitted during release verification");
 }
+
 function git(cwd, ...args) {
   const env = safeGitEnv();
   rejectExecutableFilters(cwd, env);
@@ -76,66 +52,26 @@ export function directoryEntries(directory) {
   catch (error) { if (error.code === "ENOENT") return []; throw error; }
 }
 
-export class HostRunBusy extends Error {
-  constructor(message) { super(message); this.code = "EHOSTRUN"; }
-}
-
-export const hostRunMarker = (evidenceRoot, collectionId) =>
-  path.join(evidenceRoot, "verification", `${collectionId.replace(/[^A-Za-z0-9.-]+/g, "-")}.running`);
-
-export const hostRunCheckout = (evidenceRoot, collectionId) =>
-  hostRunMarker(evidenceRoot, collectionId).replace(/\.running$/, ".checkout");
-
-export function removeHostCheckout(evidenceRoot, collectionId) {
-  releaseWarmCheckoutClaim(evidenceRoot, collectionId);
-  const checkout = hostRunCheckout(evidenceRoot, collectionId);
-  releaseVerificationVolume(checkout);
-  fs.rmSync(checkout, { recursive: true, force: true });
-}
-
-function readRunRecord(file) {
-  try {
-    const record = readJson(file);
-    if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error(`invalid record: ${file}`);
-    return record;
-  } catch (error) {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  }
-}
-
-const hostRunRoot = pinsFile => path.dirname(path.dirname(path.dirname(pinsFile)));
-
-function evidenceRoots(root) {
+// Compatibility helper retained for pack-install.mjs until MONO-1520 lands.
+export function hostRunsInProgress(root) {
+  const markers = [];
   const roots = new Set();
   const dispatch = path.join(root, "dispatch");
   for (const name of directoryEntries(dispatch)) {
     const pinsFile = path.join(dispatch, name, "pins.json");
     try {
-      const stat = fs.lstatSync(pinsFile, { throwIfNoEntry: false });
-      if (!stat?.isFile()) continue;
-      const record = readRunRecord(pinsFile);
-      if (typeof record?.evidenceRoot === "string" && path.isAbsolute(record.evidenceRoot)) {
-        roots.add(record.evidenceRoot);
-      }
+      if (!fs.lstatSync(pinsFile, { throwIfNoEntry: false })?.isFile()) continue;
+      const record = readJson(pinsFile);
+      if (typeof record?.evidenceRoot === "string" && path.isAbsolute(record.evidenceRoot)) roots.add(record.evidenceRoot);
     } catch {}
   }
   const releaseVerification = path.join(root, "landing", "release-verification");
   if (fs.existsSync(path.join(releaseVerification, "verification"))) roots.add(releaseVerification);
-  return roots;
-}
-
-export function hostRunsInProgress(root) {
-  const markers = [];
-  try {
-    for (const evidenceRoot of evidenceRoots(root)) {
-      const directory = path.join(evidenceRoot, "verification");
-      for (const name of directoryEntries(directory).filter(entry => entry.endsWith(".running")).sort()) {
-        markers.push(path.join(directory, name));
-      }
+  for (const evidenceRoot of roots) {
+    const directory = path.join(evidenceRoot, "verification");
+    for (const name of directoryEntries(directory).filter(entry => entry.endsWith(".running")).sort()) {
+      markers.push(path.join(directory, name));
     }
-  } catch (error) {
-    throw new HostRunBusy(`host verification markers unavailable; wait for evidence access to be restored: ${error.message}`);
   }
   return markers;
 }
@@ -218,18 +154,13 @@ export async function reapHostTempProcesses(tempRoot, {
   waitMs = 50,
   maxWaitMs = 1000,
 } = {}) {
-  const mount = typeof tempRoot === "string" && path.isAbsolute(tempRoot) ? verificationMount(tempRoot) : null;
-  const sharedTemp = typeof tempRoot === "string" && path.isAbsolute(tempRoot) ? verificationTemp(tempRoot) : null;
-  const volumeTemp = (mount !== null && (tempRoot === path.join(mount, "t") || path.dirname(tempRoot) === path.join(mount, "t"))) ||
-    (sharedTemp !== null && (tempRoot === sharedTemp || path.dirname(tempRoot) === sharedTemp));
-  if (typeof tempRoot !== "string" || !path.isAbsolute(tempRoot) || (!volumeTemp && path.basename(tempRoot).length < 7)) return [];
+  if (typeof tempRoot !== "string" || !path.isAbsolute(tempRoot) || path.basename(tempRoot).length < 7) return [];
   const baseNames = new Set([path.resolve(tempRoot)]);
   try { baseNames.add(fs.realpathSync(tempRoot)); } catch {}
   for (const name of [...baseNames]) {
     if (name.startsWith("/private/")) baseNames.add(name.slice("/private".length));
     else if (name.startsWith("/var/") || name.startsWith("/tmp/")) baseNames.add("/private" + name);
     if (name.startsWith("/System/Volumes/Data/")) baseNames.add(name.slice("/System/Volumes/Data".length));
-    else if (volumeTemp && name.startsWith("/Users/")) baseNames.add("/System/Volumes/Data" + name);
   }
   const references = [...baseNames].map(name => name.replace(/\/+$/u, "")).filter(Boolean);
   let effectiveStart = Number.isFinite(startedAt) ? startedAt : null;
@@ -273,250 +204,9 @@ export async function reapHostTempProcesses(tempRoot, {
   return found.matches;
 }
 
-function snapshotEvidenceDir(baseRoot, dir) {
-  const entries = {};
-  if (!fs.existsSync(dir)) return entries;
-  for (const name of fs.readdirSync(dir)) {
-    if (!name.endsWith(".json")) continue;
-    const file = path.join(dir, name);
-    const rel = path.relative(baseRoot, file);
-    try {
-      const stat = fs.lstatSync(file);
-      if (stat.isFile()) {
-        const content = fs.readFileSync(file);
-        entries[rel] = { hash: crypto.createHash("sha256").update(content).digest("hex"), content: content.toString("base64") };
-      } else {
-        entries[rel] = { nonFile: true };
-      }
-    } catch {}
-  }
-  return entries;
-}
+export const DEFAULT_HOST_TIMEOUT_MS = 30 * 60_000;
+export const DEFAULT_MAC_TIMEOUT_MS = 10 * 60_000;
 
-function captureEvidenceSnapshot(evidenceRoot) {
-  return {
-    ...snapshotEvidenceDir(evidenceRoot, evidenceRoot),
-    ...snapshotEvidenceDir(evidenceRoot, path.join(evidenceRoot, "history")),
-  };
-}
-
-function reconcileEvidenceSnapshot(evidenceRoot, snapshot = {}) {
-  const touched = [];
-  const quarantineDir = path.join(evidenceRoot, "quarantine");
-  const quarantine = (file) => {
-    try {
-      fs.mkdirSync(quarantineDir, { recursive: true });
-      fs.renameSync(file, path.join(quarantineDir, `${Date.now()}-${path.basename(file)}`));
-    } catch {
-      try { fs.rmSync(file, { force: true }); } catch {}
-    }
-  };
-  for (const [rel, before] of Object.entries(snapshot)) {
-    const file = path.isAbsolute(rel) ? rel : path.join(evidenceRoot, rel);
-    let stat = null;
-    try { stat = fs.lstatSync(file); } catch {}
-    if (!stat) {
-      touched.push(`missing ${path.basename(file)}`);
-      if (before.content !== undefined) {
-        try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, Buffer.from(before.content, "base64")); } catch {}
-      }
-      continue;
-    }
-    if (!stat.isFile()) {
-      if (!before.nonFile) {
-        touched.push(`replaced ${path.basename(file)}`);
-        quarantine(file);
-        if (before.content !== undefined) {
-          try { fs.writeFileSync(file, Buffer.from(before.content, "base64")); } catch {}
-        }
-      }
-      continue;
-    }
-    const content = fs.readFileSync(file);
-    const hash = crypto.createHash("sha256").update(content).digest("hex");
-    if (hash !== before.hash) {
-      touched.push(`modified ${path.basename(file)}`);
-      if (before.content !== undefined) {
-        try { fs.writeFileSync(file, Buffer.from(before.content, "base64")); } catch {}
-      }
-    }
-  }
-  for (const dir of [evidenceRoot, path.join(evidenceRoot, "history")]) {
-    if (!fs.existsSync(dir)) continue;
-    for (const name of fs.readdirSync(dir)) {
-      if (!name.endsWith(".json")) continue;
-      const file = path.join(dir, name);
-      const rel = path.relative(evidenceRoot, file);
-      if (Object.hasOwn(snapshot, rel) || Object.hasOwn(snapshot, file)) continue;
-      touched.push(`unexpected ${name}`);
-      quarantine(file);
-    }
-  }
-  return touched.length ? `evidence changed during host verification: ${touched.join("; ")}` : null;
-}
-
-export const HOST_RUN_LEGACY_MAX_AGE_MS = 3600_000;
-const releaseVerifyTree = id => /^release-verify:([a-f0-9]{40}):/.exec(id ?? "")?.[1] ?? null;
-
-function ownerProcessLive(state, rows, { allowOwnPid = false } = {}) {
-  if (!Number.isSafeInteger(state?.ownerPid) || state.ownerPid <= 1) return false;
-  if (allowOwnPid && state.ownerPid === process.pid) return false;
-  const owner = rows.find(row => row.pid === state.ownerPid && !row.state.startsWith("Z"));
-  if (!owner) return false;
-  if (state.ownerProcStart || Number.isFinite(state.ownerProcStartEpoch)) {
-    return sameLeader(owner, state.ownerProcStart ?? null, state.ownerProcStartEpoch ?? null);
-  }
-  return true;
-}
-
-function hostRunMarkerState(state, rows, { allowOwnPid = false, now = Date.now() } = {}) {
-  if (!state || typeof state !== "object" || Array.isArray(state)) return "unconfirmed";
-  if (ownerProcessLive(state, rows, { allowOwnPid })) return "live";
-  if (state.group !== null && state.group !== undefined) {
-    return hostGroupState(rows, state.group, {
-      procStart: state.procStart ?? null,
-      procStartEpoch: state.procStartEpoch ?? null,
-    });
-  }
-  if (Number.isSafeInteger(state.ownerPid) && state.ownerPid > 1) {
-    return "stopped";
-  }
-  // Legacy marker without ownerPid stays live until max run age, then can be cleaned.
-  if (state.ownerPid === undefined) {
-    const started = Date.parse(state.startedAt ?? "");
-    if (!Number.isFinite(started)) return "unconfirmed";
-    return now - started < HOST_RUN_LEGACY_MAX_AGE_MS ? "live" : "stopped";
-  }
-  return "unconfirmed";
-}
-
-function trySettleDeadHostRunsSync(openMarkers, { ownTree = null, now = Date.now() } = {}) {
-  let rows;
-  try { rows = processTable({ commands: false }); }
-  catch { return openMarkers; }
-  const stillOpen = [];
-  for (const marker of openMarkers) {
-    let state;
-    try { state = readRunRecord(marker); }
-    catch { stillOpen.push(marker); continue; }
-    if (!state) continue;
-    if (typeof state.collectionId !== "string" || !state.collectionId || hostRunMarkerState(state, rows, { now }) !== "stopped") {
-      stillOpen.push(marker);
-      continue;
-    }
-    const markerTree = releaseVerifyTree(state.collectionId);
-    // Never delete or reconcile markers/checkouts belonging to another release tree.
-    if (ownTree && markerTree && markerTree !== ownTree) continue;
-    const evidenceRoot = resolvedLocation(path.dirname(path.dirname(marker)));
-    if (state.evidenceSnapshot) reconcileEvidenceSnapshot(evidenceRoot, state.evidenceSnapshot);
-    removeHostCheckout(evidenceRoot, state.collectionId);
-    fs.rmSync(marker, { force: true });
-  }
-  return stillOpen;
-}
-
-export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
-  const marker = hostRunMarker(evidenceRoot, collectionId);
-  const root = hostRunRoot(pinsFile);
-  return withLockSync(path.join(root, "launch.lock"), () => {
-    const open = trySettleDeadHostRunsSync(hostRunsInProgress(root), { ownTree: releaseVerifyTree(collectionId) });
-    if (open.length) {
-      throw new HostRunBusy(`host verification ${path.basename(open[0], ".running")} is running or unrecovered in this orchestrator root; repeat after it ends`);
-    }
-    const snapshotRoot = resolvedLocation(evidenceRoot);
-    fs.mkdirSync(path.dirname(marker), { recursive: true });
-    const ownerPid = process.pid;
-    const ownerProcStart = processStart(ownerPid);
-    const ownerProcStartEpoch = processStartEpoch(ownerPid);
-    const state = {
-      collectionId,
-      pinsFile,
-      ownerPid,
-      ...(ownerProcStart ? { ownerProcStart } : {}),
-      ...(Number.isFinite(ownerProcStartEpoch) ? { ownerProcStartEpoch } : {}),
-      group: null,
-      startedAt: new Date().toISOString(),
-      headDirectories: [snapshotRoot],
-      historyDirectories: [path.join(snapshotRoot, "history")],
-      evidenceSnapshot: captureEvidenceSnapshot(snapshotRoot),
-    };
-    atomicJson(marker, state);
-    options?.onOpen?.(state);
-    return marker;
-  }, options);
-}
-
-export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { afterStop, markerState } = {}) {
-  const state = markerState ?? readRunRecord(hostRunMarker(evidenceRoot, collectionId));
-  if (!state || state.collectionId !== collectionId || !samePath(state.pinsFile ?? pinsFile, pinsFile)) return null;
-  evidenceRoot = fs.realpathSync(evidenceRoot);
-  const marker = hostRunMarker(evidenceRoot, collectionId);
-  let rows = null;
-  try { rows = processTable({ commands: false }); } catch {}
-  if (rows && ownerProcessLive(state, rows, { allowOwnPid: true })) {
-    throw new HostRunBusy(`host verification ${collectionId} is owned by a live process`);
-  }
-  if (state.group !== null) {
-    const failure = Number.isInteger(state.group) && state.group > 0 && state.procStart
-      ? await stopHostGroup(state.group, state.procStart, { procStartEpoch: state.procStartEpoch ?? null })
-      : "verification group without a start identity";
-    if (failure) throw new Error(`host verification group of ${collectionId} not confirmed stopped: ${failure}`);
-  } else {
-    const disposition = rows ? hostRunMarkerState(state, rows, { allowOwnPid: true }) : "unconfirmed";
-    if (disposition !== "stopped") {
-      throw new HostRunBusy(`host verification ${collectionId} is still starting or owner status unconfirmed`);
-    }
-  }
-  afterStop?.();
-  const root = hostRunRoot(pinsFile);
-  const settle = () => {
-    const touched = state.evidenceSnapshot ? reconcileEvidenceSnapshot(evidenceRoot, state.evidenceSnapshot) : null;
-    removeHostCheckout(evidenceRoot, collectionId);
-    fs.rmSync(marker, { force: true });
-    return touched ?? "host run interrupted";
-  };
-  if (markerState) return withLockSync(path.join(root, "launch.lock"), settle);
-  return withLockSync(path.join(root, "launch.lock"), () => {
-    const current = readRunRecord(marker);
-    return current && canonical(current) === canonical(state) ? settle() : null;
-  });
-}
-
-export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker = false, markerState } = {}) {
-  const root = hostRunRoot(pinsFile);
-  const marker = hostRunMarker(evidenceRoot, collectionId);
-  return withLockSync(path.join(root, "launch.lock"), () => {
-    let current = null, markerError = null, inaccessible = false;
-    try {
-      const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
-      if (stat && !stat.isFile()) markerError = `not a regular file: ${marker}`;
-      else if (stat) current = readRunRecord(marker);
-      if (!current) markerError ??= `missing ${marker}`;
-      else if (markerState && canonical(current) !== canonical(markerState)) markerError = `changed ${marker}`;
-    } catch (error) {
-      markerError = error.message;
-      inaccessible = true;
-    }
-    const state = markerState ?? current;
-    if (!state) return inaccessible ? { touched: `evidence changed during host verification: marker unavailable: ${markerError}` } : { gone: true };
-    if (state.collectionId !== collectionId || !samePath(state.pinsFile, pinsFile)) return null;
-    const snapshotRoot = resolvedLocation(evidenceRoot);
-    const touched = state.evidenceSnapshot ? reconcileEvidenceSnapshot(snapshotRoot, state.evidenceSnapshot) : null;
-    if (!keepMarker) removeHostCheckout(evidenceRoot, collectionId);
-    const pending = keepMarker || inaccessible;
-    try {
-      if (!pending) fs.rmSync(marker, { force: true });
-      else if (markerError) atomicJson(marker, state);
-    } catch (error) {
-      markerError = [markerError, error.message].filter(Boolean).join("; ");
-      return { touched: `evidence changed during host verification: marker unavailable: ${markerError}`, pending: true };
-    }
-    if (markerError) return { touched: touched ? `${touched}; marker unavailable: ${markerError}` : `evidence changed during host verification: marker unavailable: ${markerError}`, pending };
-    return { touched, pending };
-  }) ?? { gone: true };
-}
-
-const SANDBOX_TEST = "macOS sandbox permits";
 const MAC_PATTERNS = ["cleanup after parent exit"];
 export const MAC_TESTS = [
   "--test", "--test-reporter=tap", "--test-concurrency=2",
@@ -524,15 +214,14 @@ export const MAC_TESTS = [
   "scripts/skills-process.test.mjs",
 ];
 export const RELEASE_MAC_PATTERNS = [
-  "AE8 teardown owned volume", "AE8 teardown gate volume", "MONO-1102: warm macOS APFS volume",
   "a real node --test file process stops once the shell",
 ];
 export const RELEASE_MAC_RUNS = [
   ["--test", "--test-reporter=tap", "--test-concurrency=2",
-    "scripts/host-verification-sandbox.test.mjs", "scripts/orphan-guard.test.mjs", "scripts/os-tools.test.mjs"],
+    "scripts/orphan-guard.test.mjs", "scripts/os-tools.test.mjs"],
   ["--test", "--test-reporter=tap", "--test-name-pattern=^MONO-1518:", "scripts/pack-machines.test.mjs"],
 ];
-export const LINUX_ONLY_TESTS = ["Linux bwrap allows the checkout and private temp, and denies a neighboring write"];
+export const LINUX_ONLY_TESTS = [];
 
 export const declaredTests = source => source.split(/^(?=(?:[^\n]*\))?[ \t]*test\()/m).flatMap(block => {
   const match = /^(?:[^\n]*?\))?[ \t]*test\((?:(["'`])((?:\\.|(?!\1).)*)\1( \+)?)?/.exec(block);
@@ -565,8 +254,10 @@ export function requireMacTests(tap, readSource, release) {
 
 const failureLines = text => text.split("\n").filter(line => /^\s*(FAIL\b|not ok\b|✖)|AssertionError|Error:/.test(line)).join("\n");
 
-function openVerificationLog(marker) {
-  const base = marker.replace(/\.running$/, "");
+function openVerificationLog(evidenceRoot, collectionId) {
+  const dir = path.join(evidenceRoot, "verification");
+  fs.mkdirSync(dir, { recursive: true });
+  const base = path.join(dir, collectionId.replace(/[^A-Za-z0-9.-]+/g, "-"));
   for (let n = 1; ; n++) {
     const log = n === 1 ? `${base}.log` : `${base}-${n}.log`;
     try { return { log, fd: fs.openSync(log, "wx", 0o644) }; }
@@ -574,156 +265,107 @@ function openVerificationLog(marker) {
   }
 }
 
-export async function runHostVerification(verification, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
-  const { command, args, ci, macOnly = !!ci, mono, darwinUserTemp, releaseMac, unsandboxed } = verification;
-  const marker = hostRunMarker(evidenceRoot, collectionId);
-  let checkout = null;
-  let warmSlot = null;
-  let warmMount = null;
-  let keepWarmClaim = false;
-  let opened;
-  try {
-    openHostRun(evidenceRoot, collectionId, pinsFile, { onOpen: state => { opened = state; onMarker?.(state); } });
-  } catch (error) {
-    if (error.code === "EHOSTRUN") return { command, args, host: true, head, exitCode: null, busy: error.message };
-    throw error;
-  }
-  const { log, fd } = openVerificationLog(marker);
+export async function runHostVerification(verification, repo, head, evidenceRoot, collectionId) {
+  const { command, args = [], ci, macOnly = !!ci, releaseMac = false, timeoutMs } = verification;
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : (macOnly ? DEFAULT_MAC_TIMEOUT_MS : DEFAULT_HOST_TIMEOUT_MS);
+  const { log, fd } = openVerificationLog(evidenceRoot, collectionId);
   const startedAt = Date.now();
-  let tempRoot;
+  let runTmp = null;
   const wrapper = `(async()=>{let token="";for await(const chunk of process.stdin)token+=chunk;if(token!=="go\\n")process.exit(1);
 let status=0;for(const {launch:[command,...args],env} of JSON.parse(process.argv[1])){
 const r=require("node:child_process").spawnSync(command,args,{stdio:["ignore","inherit","inherit"],env:{...process.env,...env}});
 if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}process.exit(status);})()`;
   try {
-    let sandbox, env;
-    let preparing = "clean checkout of the head";
-    const probeCacheFile = sandboxProbeCacheFile(process.env);
+    let checkout, env;
     try {
-      removeHostCheckout(evidenceRoot, collectionId);
-      const objects = path.resolve(repo, git(repo, "rev-parse", "--git-common-dir"), "objects");
-      const pins = pinsFile && fs.lstatSync(pinsFile, { throwIfNoEntry: false }) ? readJson(pinsFile) : null;
-      if (!fs.lstatSync(productCatalogsFile(), { throwIfNoEntry: false })) {
-        const bootstrapCatalog = pins?.root
-          ? path.dirname(protectedLocation(pins.root, "product root", []))
-          : path.join(monoHome(), "orchestrator");
-        recordProductCatalog(bootstrapCatalog);
-      }
-      const grants = [...(pins?.workerWritableRoots ?? []), ...workerGrants(pins?.root)];
-      const allowDarwinUserTemp = process.platform === "darwin" && (darwinUserTemp === true || pins?.hostVerificationDarwinUserTemp === true);
+      const commonDir = path.resolve(repo, git(repo, "rev-parse", "--git-common-dir"));
+      const tempParent = process.platform === "darwin" ? "/tmp" : os.tmpdir();
+      runTmp = fs.realpathSync(fs.mkdtempSync(path.join(tempParent, "mono-verify-")));
+      checkout = path.join(runTmp, "checkout");
+      const tempHome = path.join(runTmp, "home");
+      const tempDir = path.join(runTmp, "tmp");
+      fs.mkdirSync(tempHome, { recursive: true });
+      fs.mkdirSync(tempDir, { recursive: true });
+      const gitEnv = safeGitEnv();
+      const gitBin = requireWorkingGit(gitEnv, { cwd: repo });
+      execFileSync(gitBin, [...safeGitArgs, "init", "-q", checkout], { cwd: runTmp, env: gitEnv, stdio: "ignore" });
+      fs.writeFileSync(path.join(checkout, ".git", "objects", "info", "alternates"), path.join(commonDir, "objects") + "\n");
+      execFileSync(gitBin, [...safeGitArgs, "checkout", "-q", "--detach", head], { cwd: checkout, env: gitEnv, stdio: "ignore" });
+
       env = verificationEnvironment();
       for (const key of GIT_ROUTING) delete env[key];
-      const gitEnv = safeGitEnv();
-      warmSlot = acquireWarmVerificationSlot(evidenceRoot, objects, allowDarwinUserTemp ? "apfs" : "dir", { collectionId, marker, pinsFile });
-      if (allowDarwinUserTemp) {
-        preparing = "isolated macOS checkout and private temporary directory";
-        decisionRoots(grants);
-        const protectedRoots = [
-          repo, git(repo, "rev-parse", "--absolute-git-dir"), path.dirname(objects),
-          ...opened.headDirectories, ...opened.historyDirectories, evidenceRoot, pinsFile,
-          pins?.root, pins?.root && path.join(pins.root, "workers.json"),
-          pins?.packRoot, pins?.skillsRoot, path.resolve(scriptDir, ".."),
-        ].filter(Boolean);
-        ({ checkout, tempRoot, mount: warmMount } = ensureWarmVerificationVolume(warmSlot.slotDir, grants));
-        Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
-        preparing = "host verification sandbox";
-        sandbox = hostVerificationSandbox(checkout, tempRoot, process.platform, protectedRoots, { darwinUserTemp: true });
-        probeHostVerificationSandboxOnce(sandbox, {
-          cwd: checkout, env, checkout, tempRoot, profileKind: "darwin-user-temp", cacheFile: probeCacheFile,
-        });
-        preparing = "clean checkout of the head";
-        prepareWarmVerificationCheckout(checkout, objects, head, { gitArgs: safeGitArgs, gitEnv });
-      } else {
-        checkout = path.join(warmSlot.slotDir, "checkout");
-        prepareWarmVerificationCheckout(checkout, objects, head, { gitArgs: safeGitArgs, gitEnv });
-        preparing = "private host verification temporary directory";
-        tempRoot = createHostVerificationTemp();
-        Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
-        preparing = "host verification sandbox";
-        decisionRoots(grants);
-        protectedLocation(tempRoot, "private host verification temporary directory", grants);
-        sandbox = hostVerificationSandbox(checkout, tempRoot);
-        probeHostVerificationSandboxOnce(sandbox, {
-          cwd: checkout, env, checkout, tempRoot,
-          profileKind: process.platform === "darwin" ? "darwin-tight" : `${process.platform}-sandbox`,
-          cacheFile: probeCacheFile,
-        });
-      }
-      if (macOnly || releaseMac || (mono && process.platform === "darwin")) {
-        delete env.MONO_TEST_SHARD;
-        delete env.MONO_TEST_SHARD_REPORT;
-        delete env.NODE_TEST_CONTEXT;
-      }
-      if (mono && process.platform === "darwin") {
-        const sandboxSelfHash = crypto.createHash("sha256")
-          .update(fs.readFileSync(path.join(scriptDir, "host-verification-sandbox.mjs")))
-          .update(fs.readFileSync(path.join(scriptDir, "host-verification-sandbox.test.mjs")))
-          .digest("hex");
-        const skipSelfTest = process.env.MONO_REQUIRE_HOST_SANDBOX !== "1" &&
-          isBootProbeCached("darwin-mono-sandbox-test", sandboxSelfHash, { cacheFile: probeCacheFile });
-        if (!skipSelfTest) {
-          preparing = "installed macOS sandbox test";
-          const testEnv = { ...env, MONO_REQUIRE_HOST_SANDBOX: "1" };
-          await new Promise((resolve, reject) => {
-            const probe = spawn(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=^${SANDBOX_TEST}`, path.join(scriptDir, "host-verification-sandbox.test.mjs")],
-              { cwd: scriptDir, env: testEnv, stdio: ["ignore", fd, fd], timeout: 180_000 });
-            probe.once("error", reject);
-            probe.once("close", (code, signal) => code === 0 ? resolve() : reject(new Error(signal ? `signal ${signal}` : `exit ${code}`)));
-          });
-          requireThat(passedTests(fs.readFileSync(log, "utf8")).some(name => name.startsWith(SANDBOX_TEST)), `no passing macOS test for ${SANDBOX_TEST}`);
-          recordBootProbeSuccess("darwin-mono-sandbox-test", sandboxSelfHash, { cacheFile: probeCacheFile });
-        }
-      }
+      for (const key of ISOLATED_ENV_KEYS) delete env[key];
+      Object.assign(env, { HOME: tempHome, TMPDIR: tempDir, TMP: tempDir, TEMP: tempDir });
     } catch (cause) {
-      const error = `${preparing} failed: ${cause.message}`;
+      const error = `clean checkout of the head failed: ${cause.message}`;
       fs.writeSync(fd, error + "\n");
-      if (!cause?.volumeCleanupFailed) removeHostCheckout(evidenceRoot, collectionId);
       return { command, args, host: true, head, exitCode: 1, error, durationMs: Date.now() - startedAt, log, tail: error };
     }
-    let group = null, procStart = null, procStartEpoch = null, exited = false, registered = null;
+
+    let group = null, procStart = null, procStartEpoch = null, exited = false, timedOut = false, registered = null;
     const { exitCode, error } = await new Promise(resolve => {
-      const confined = [sandbox.command, ...sandbox.args];
-      const hostTemp = Object.fromEntries(["TMPDIR", "TMP", "TEMP"].map(key => [key, os.tmpdir()]));
-      const launches = macOnly ? [] : [unsandboxed ? { launch: [command, ...args], env: hostTemp } : { launch: [...confined, command, ...args] }];
-      if (macOnly || releaseMac) launches.push({ launch: [...confined, command, ...MAC_TESTS] });
-      if (releaseMac) for (const run of RELEASE_MAC_RUNS) launches.push({
-        launch: [command, ...run],
-        env: { ...hostTemp, MONO_CLAUDE_LOGIN_CHECK: "off" },
-      });
+      let done = false;
+      let timer = null;
+      const finish = value => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve(value);
+      };
+      const launches = macOnly ? [] : [{ launch: [command, ...args], env: {} }];
+      if (macOnly || releaseMac) launches.push({ launch: [command, ...MAC_TESTS], env: {} });
+      if (releaseMac) {
+        for (const run of RELEASE_MAC_RUNS) {
+          launches.push({ launch: [command, ...run], env: { MONO_CLAUDE_LOGIN_CHECK: "off" } });
+        }
+      }
       const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launches)],
         { cwd: checkout, detached: true, stdio: ["pipe", fd, fd], env });
       child.stdin.on("error", () => {});
-      child.once("error", cause => resolve({ exitCode: null, error: cause.message }));
-      child.once("exit", (code, signal) => { exited = true; resolve({ exitCode: code ?? (signal ? 128 : null), error: signal ? `signal ${signal}` : null }); });
+      child.once("error", cause => finish({ exitCode: null, error: cause.message }));
+      child.once("exit", (code, signal) => {
+        exited = true;
+        finish({ exitCode: code ?? (signal ? 128 : null), error: signal ? `signal ${signal}` : null });
+      });
       try {
         group = child.pid;
         procStart = processStart(group);
         procStartEpoch = processStartEpoch(group);
         if (!procStart) throw new Error("verification group incarnation unavailable");
-        const state = { ...opened, group, procStart, ...(Number.isFinite(procStartEpoch) ? { procStartEpoch } : {}) };
-        atomicJson(marker, state);
-        onMarker?.(state);
         registered = true;
         child.stdin.end("go\n");
-      } catch (cause) { child.stdin.destroy(); registered = cause.message; }
+        timer = setTimeout(() => {
+          timedOut = true;
+          if (group) {
+            try { process.kill(-group, "SIGKILL"); } catch {}
+          }
+          finish({ exitCode: 1, error: `host verification timed out after ${effectiveTimeoutMs}ms` });
+        }, effectiveTimeoutMs);
+      } catch (cause) {
+        child.stdin.destroy();
+        registered = cause.message;
+      }
     });
     fs.closeSync(fd);
     const descendants = group ? await stopHostGroup(group, procStart, { procStartEpoch, leaderExited: exited }) : null;
-    keepWarmClaim = Boolean(descendants);
     let text, logError;
     try { text = fs.readFileSync(log, "utf8"); }
     catch (cause) { text = logError = `host verification log unavailable: ${cause.message}`; }
-    if ((macOnly || releaseMac) && exitCode === 0 && !logError) {
+    if ((macOnly || releaseMac) && exitCode === 0 && !timedOut && !logError) {
       try { requireMacTests(text, file => git(repo, "show", `${head}:${file}`), releaseMac); }
       catch (cause) { logError = cause.message; text += "\n" + logError; }
     }
+    const finalError = logError ?? error;
     return {
       command, args, host: true, head,
       ...(macOnly ? { hostArgs: MAC_TESTS } : {}),
       ...(releaseMac ? { tests: passedTests(text) } : {}),
       ...(ci ? { ci } : {}),
-      exitCode: registered === true && !logError ? exitCode ?? 1 : 1,
-      ...((logError ?? error) ? { error: logError ?? error } : {}),
+      ...(timedOut ? { timedOut: true } : {}),
+      exitCode: registered === true && !logError && !timedOut ? exitCode ?? 1 : 1,
+      ...(finalError ? { error: finalError } : {}),
       ...(registered !== true ? { error: `verification group registration failed: ${registered}` } : {}),
       ...(descendants ? { descendants } : {}),
       durationMs: Date.now() - startedAt,
@@ -732,14 +374,9 @@ if(r.error)console.error(r.error.message);status||=r.status??(r.signal?128:1);}p
     };
   } finally {
     try { fs.closeSync(fd); } catch {}
-    if (tempRoot) await reapHostTempProcesses(tempRoot, { startedAt }).catch(() => {});
-    if (warmMount) {
-      if (!keepWarmClaim) {
-        try { cleanWarmTempDir(warmMount); } catch {}
-      }
-    } else if (tempRoot) {
-      fs.rmSync(tempRoot, { recursive: true, force: true });
+    if (runTmp) {
+      await reapHostTempProcesses(runTmp, { startedAt }).catch(() => {});
+      fs.rmSync(runTmp, { recursive: true, force: true });
     }
-    warmSlot?.release(keepWarmClaim);
   }
 }

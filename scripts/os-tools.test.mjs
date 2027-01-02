@@ -910,10 +910,6 @@ test("guard: executable code outside tests and QA recipes has no unlisted python
       tokens: new Set(["python3"]),
       reason: "Linux-only renameat2(RENAME_EXCHANGE) branch intentionally preserved; macOS uses /usr/bin/perl SYS_renameatx_np",
     }],
-    ["scripts/host-verification-sandbox.mjs", {
-      tokens: new Set(["xcrun"]),
-      reason: "Seatbelt write-allow regex for Apple's xcrun_db cache when Xcode's /usr/bin/git is active (not an invocation)",
-    }],
   ]);
 
   const FORBIDDEN_RE = /\b(python3|xcrun|xcodebuild|xcode-select)\b/g;

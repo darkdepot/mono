@@ -1,19 +1,14 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { monoHome } from '../mono-home.mjs';
-import { copyPluginFixture } from '../plugin-fixture.mjs';
-import { createHostVerificationTemp, releaseWarmVerificationVolumes } from '../host-verification-sandbox.mjs';
-import { atomicJson, canonical, readJson, samePhysicalPath, withLockSync } from '../runtime.mjs';
-import { productCatalogsFile, readProductCatalogs, recordProductCatalog, verificationMount, verificationTemp } from '../decision-storage.mjs';
+import { atomicJson, canonical, samePhysicalPath, withLockSync } from '../runtime.mjs';
+import { productCatalogsFile, readProductCatalogs, recordProductCatalog } from '../decision-storage.mjs';
 
-// Fake collectors need writable service storage even under an outer verification.
-// Keep their evidence, home and registry outside Darwin's shared user temp.
-// The default macOS /tmp is also writable by Codex. In a real outer
-// verification prefer its private temp root. Else use the ignored fixture area.
 function fixtureRoot() {
-  const inherited = fs.realpathSync(process.env.TMPDIR || '/tmp');
-  if (process.platform !== 'darwin' || verificationMount(inherited) || verificationTemp(inherited))
-    return createHostVerificationTemp();
+  if (process.platform !== 'darwin') {
+    return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-v-')));
+  }
   const parent = path.resolve(import.meta.dirname, '../../.worktrees');
   fs.mkdirSync(parent, { recursive: true });
   // Spotlight never indexes a folder named *.noindex or anything inside it, so
@@ -24,30 +19,10 @@ function fixtureRoot() {
   return root;
 }
 const root = fixtureRoot();
-// Keep the pack a sibling of test worktrees, including in a restricted shell
-// where the fixture area itself lives under the checkout.
-export function fixturePack() {
-  const copy = path.join(root, 'pack');
-  if (!fs.existsSync(copy)) copyPluginFixture(copy);
-  return copy;
-}
-// A gate-owned mount can be a sibling of its staging tree. Neither the
-// per-test cleanup nor process exit may recursively remove an unreleased disk.
-const pending = new Set();
 process.on('exit', () => {
-  if (!pending.size) fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true });
 });
-export function guardVerificationRoot(directory) {
-  pending.add(directory);
-  return () => {
-    const evidence = path.join(directory, 'evidence', 'verification');
-    releaseWarmVerificationVolumes(path.join(directory, 'evidence'));
-    if (fs.existsSync(evidence) && fs.readdirSync(evidence).some(name => /\.(mount|sparseimage)$/.test(name)))
-      throw new Error('volume cleanup incomplete: ' + evidence);
-    fs.rmSync(directory, { recursive: true, force: true });
-    pending.delete(directory);
-  };
-}
+
 const catalogRefCounts = new Map();
 export function registerFixtureCatalog(productsRoot, { t, home = process.env.HOME, env = {} } = {}) {
   const realProducts = path.resolve(productsRoot);
@@ -79,6 +54,7 @@ export function registerFixtureCatalog(productsRoot, { t, home = process.env.HOM
   if (t) t.after(unregister);
   return { ...res, unregister };
 }
+
 process.env.HOME = path.join(root, 'home');
 fs.mkdirSync(process.env.HOME);
 delete process.env.MONO_WORKFLOW_STATE_ROOT; // the state of a test lives in its own home

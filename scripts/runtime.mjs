@@ -193,17 +193,6 @@ function darwinSpellingsOfResolved(resolved, platform = process.platform) {
 export function darwinPathSpellings(file, platform = process.platform) {
   return darwinSpellingsOfResolved(resolvedLocation(file), platform);
 }
-function pathAncestorsAndSelf(value) {
-  const result = [];
-  let current = value;
-  while (true) {
-    result.push(current);
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  return result;
-}
 function tailIsPrefix(prefix, target) {
   return prefix.length <= target.length && prefix.every((part, index) => target[index] === part);
 }
@@ -340,120 +329,6 @@ export function createPathCache(platform = process.platform) {
     pathsOverlap: overlap,
   };
 }
-function trieInsert(rootNode, tail) {
-  let node = rootNode;
-  for (const part of tail) {
-    let next = node.children.get(part);
-    if (!next) {
-      next = { terminal: false, children: new Map() };
-      node.children.set(part, next);
-    }
-    node = next;
-  }
-  node.terminal = true;
-}
-function trieHasPrefix(rootNode, tail) {
-  let node = rootNode;
-  for (const part of tail) {
-    node = node.children.get(part);
-    if (!node) return false;
-    if (node.terminal) return true;
-  }
-  return false;
-}
-function trieHasExtension(rootNode, tail) {
-  let node = rootNode;
-  for (const part of tail) {
-    node = node.children.get(part);
-    if (!node) return false;
-  }
-  return true;
-}
-export function createGrantIndex(roots, { platform = process.platform, cache } = {}) {
-  const pathCache = cache ?? createPathCache(platform);
-  const resolvedRoots = [...new Set(roots.map(pathCache.resolve))];
-  const grantExactKeys = new Set();
-  const grantAncestorOrSelfKeys = new Set();
-  const existingGrantInodes = new Set();
-  const grantAnchorAncestorInodes = new Set();
-  const missingGrantTrieByAnchor = new Map();
-
-  for (const resolved of resolvedRoots) {
-    for (const spelling of darwinSpellingsOfResolved(resolved, platform)) {
-      const key = normalizePathKey(spelling, platform);
-      grantExactKeys.add(key);
-      for (const ancestor of pathAncestorsAndSelf(key)) grantAncestorOrSelfKeys.add(ancestor);
-    }
-    const g = pathCache.anchor(resolved);
-    if (g.inodeKey === null) continue;
-    for (const ancestorInode of pathCache.ancestorInodeKeys(g.anchor)) {
-      grantAnchorAncestorInodes.add(ancestorInode);
-    }
-    if (g.tail.length === 0) {
-      existingGrantInodes.add(g.inodeKey);
-    } else {
-      let trie = missingGrantTrieByAnchor.get(g.inodeKey);
-      if (!trie) {
-        trie = { terminal: false, children: new Map() };
-        missingGrantTrieByAnchor.set(g.inodeKey, trie);
-      }
-      trieInsert(trie, g.tail);
-    }
-  }
-
-  const hasAncestorGrant = target => {
-    const resolved = pathCache.resolve(target);
-    if (resolvedRoots.length === 0) return false;
-    for (const spelling of darwinSpellingsOfResolved(resolved, platform)) {
-      const key = normalizePathKey(spelling, platform);
-      for (const ancestor of pathAncestorsAndSelf(key)) {
-        if (grantExactKeys.has(ancestor)) return true;
-      }
-    }
-    const t = pathCache.anchor(resolved);
-    if (t.inodeKey === null) return false;
-    for (const ancestorInode of pathCache.ancestorInodeKeys(t.anchor)) {
-      if (existingGrantInodes.has(ancestorInode)) return true;
-    }
-    if (t.tail.length > 0) {
-      const trie = missingGrantTrieByAnchor.get(t.inodeKey);
-      if (trie && trieHasPrefix(trie, t.tail)) return true;
-    }
-    return false;
-  };
-
-  const hasOverlap = target => {
-    const resolved = pathCache.resolve(target);
-    if (resolvedRoots.length === 0) return false;
-    for (const spelling of darwinSpellingsOfResolved(resolved, platform)) {
-      const key = normalizePathKey(spelling, platform);
-      if (grantAncestorOrSelfKeys.has(key)) return true;
-      for (const ancestor of pathAncestorsAndSelf(key)) {
-        if (grantExactKeys.has(ancestor)) return true;
-      }
-    }
-    const t = pathCache.anchor(resolved);
-    if (t.inodeKey === null) return false;
-    for (const ancestorInode of pathCache.ancestorInodeKeys(t.anchor)) {
-      if (existingGrantInodes.has(ancestorInode)) return true;
-    }
-    if (t.tail.length === 0) {
-      return grantAnchorAncestorInodes.has(t.inodeKey);
-    }
-    const trie = missingGrantTrieByAnchor.get(t.inodeKey);
-    if (!trie) return false;
-    return trieHasPrefix(trie, t.tail) || trieHasExtension(trie, t.tail);
-  };
-
-  const validateTarget = (target, label = "evidenceRoot") => {
-    const resolved = pathCache.resolve(target);
-    if (hasOverlap(resolved))
-      throw new Error(`${label} must be outside worktree, orchestrator root and worker-writable roots (no overlapping grants)`);
-    return resolved;
-  };
-
-  return { platform, cache: pathCache, hasAncestorGrant, hasOverlap, validateTarget };
-}
 export function samePhysicalPath(left, right, platform = process.platform) {
   return createPathCache(platform).samePhysicalPath(left, right);
 }
@@ -462,12 +337,6 @@ export function isSameOrAncestorPath(ancestor, target, platform = process.platfo
 }
 export function pathsOverlap(left, right, platform = process.platform) {
   return createPathCache(platform).pathsOverlap(left, right);
-}
-export function validateEvidenceGrants(evidencePath, roots, label = "evidenceRoot", { platform = process.platform, cache, grantIndex } = {}) {
-  if (grantIndex) return grantIndex.validateTarget(evidencePath, label);
-  const pathCache = cache ?? createPathCache(platform);
-  if (roots.length === 0) return pathCache.resolve(evidencePath);
-  return createGrantIndex(roots, { platform, cache: pathCache }).validateTarget(evidencePath, label);
 }
 export function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
