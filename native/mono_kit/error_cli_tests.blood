@@ -95,3 +95,15 @@ test "text regex helpers handle PCRE iteration, Cyrillic UTF-8, and replacements
     let g1_re = compile_re("(key=)[^\\s]+")?
     assert re_replace_with(g1_re, "key=secret ok", |caps, src| "${caps.text(src, 1u64) ?? ""}[X]") == "key=[X] ok"
 }
+
+test "is_js_blank matches ECMAScript String.prototype.trim whitespace set" {
+    assert is_js_blank("")
+    assert is_js_blank(" \t\n\r")
+    assert is_js_blank("\u{000B}\u{000C}\u{00A0}\u{1680}")
+    assert is_js_blank("\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}")
+    assert is_js_blank("\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}")
+    assert !is_js_blank("\u{FEFF}a")
+    assert !is_js_blank("\u{00A0}-\n")
+    assert !is_js_blank("\u{200B}")
+    assert !is_js_blank("\u{180E}")
+}
