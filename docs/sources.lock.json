@@ -85,8 +85,8 @@
     "docs/stages/discovery.md": {
       "version": "0.112.0",
       "sources": {
-        "references/lifecycle.md": "a7301e825661d280ab3e270564131e7b829060155f37081fb60594675aca5e2a",
-        "skills/discovery/SKILL.md": "91a8afdc9d5deb27cca52ed4e10df50b0f46f9541d1be7a94181870b544602b2"
+        "references/lifecycle.md": "cded6e65c9b53f215683f3a425fc629352486de387aac91f1e3fce51e5703a92",
+        "skills/discovery/SKILL.md": "514ef53af31b2e602095e7cee5ac482c3939e23f68ca6a57cd29cfee1981662b"
       }
     },
     "docs/stages/handoff.md": {

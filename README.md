@@ -156,7 +156,7 @@ node scripts/project-config.mjs --repo /path/to/product --check
 | [mono:deploy](skills/deploy/SKILL.md) | Вливает зелёный PR, подтверждает версию у пользователей, проверяет и при поломке откатывает. |
 | [mono:delivery](skills/delivery/SKILL.md) | Одна видимая сессия исполнителя, которая проходит Implementation, проверки и открывает черновой PR с зелёным CI. |
 | [mono:orchestrator](skills/orchestrator/SKILL.md) | Управляющая сессия продукта: запускает исполнителей, следит за ними и ведёт выкладку. |
-| [mono:review](skills/review/SKILL.md) | Проверка готовности входов, качества документов Linear и ручное ревью ветки. Ничего не меняет. |
+| [mono:review](skills/review/SKILL.md) | Независимое код-ревью PR на другой модели и добровольное второе мнение. Ничего не меняет. |
 
 ## Настройка
 

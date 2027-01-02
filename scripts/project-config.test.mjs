@@ -201,64 +201,20 @@ test('old review helper prerequisite is optional and an existing value is accept
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
-test('ideaGate validates optional cutoff and four custom heading names', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-config-'));
+test('MONO-1506: legacy ideaGate, researchGate and discoveryGate keys are accepted without error or unknown-field warnings', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-legacy-gate-config-'));
   try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
+    const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
-    for (const [ideaGate, valid] of [
-      [undefined, true], [{}, true], [{ since: '2026-10-17' }, true],
-      [{ headings: { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' } }, true],
-      [null, false], [[], false], [{ unknown: true }, false], [{ since: null }, false],
-      [{ since: '2026-02-30' }, false], [{ since: '2026-10-17T00:00:00Z' }, false],
-      [{ headings: ['A', 'B', 'C', 'D'] }, false], [{ headings: { what: 'A' } }, false],
-      [{ headings: 'ru' }, false],
-      ...[' A', 'A ', '', ' ', '\tA', 'A\t'].map(what => [{ headings: { what, why: 'B', outcome: 'C', unknowns: 'D' } }, false]),
-      [{ headings: { what: 'A', why: 'A', outcome: 'C', unknowns: 'D' } }, false],
-      [{ headings: { what: 'A\nB', why: 'B', outcome: 'C', unknowns: 'D' } }, false],
+    for (const extra of [
+      { ideaGate: { since: '2026-10-17', headings: { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' } } },
+      { ideaGate: { since: null }, researchGate: { since: null }, discoveryGate: { since: null } },
+      { ideaGate: {}, researchGate: { since: '2026-10-19' }, discoveryGate: { since: '2026-10-20' } },
     ]) {
-      config.ideaGate = ideaGate;
-      fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
+      fs.writeFileSync(path.join(root, '.agents/mono.config.json'), JSON.stringify({ ...base, ...extra }));
       const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
-      assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(ideaGate)}: ${result.stderr}`);
-      if (!valid) assert.match(result.stderr, /ideaGate/);
-    }
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-test('researchGate validates an optional UTC date without accepting null or unknown fields', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-research-config-'));
-  try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
-    fs.mkdirSync(path.join(root, '.agents'));
-    for (const [researchGate, valid] of [
-      [undefined, true], [{}, true], [{ since: '2026-10-17' }, true], [{ since: '2028-02-29' }, true],
-      [null, false], [[], false], [{ unknown: true }, false], [{ since: null }, false],
-      [{ since: '2026-02-30' }, false], [{ since: '2026-10-17T00:00:00Z' }, false], [{ since: 2026 }, false],
-    ]) {
-      config.researchGate = researchGate;
-      fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
-      assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(researchGate)}: ${result.stderr}`);
-      if (!valid) assert.match(result.stderr, /researchGate/);
-    }
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-test('discoveryGate validates an optional UTC date without accepting null or unknown fields', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-discovery-config-'));
-  try {
-    const config = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
-    fs.mkdirSync(path.join(root, '.agents'));
-    for (const [discoveryGate, valid] of [
-      [undefined, true], [{}, true], [{ since: '2026-10-17' }, true], [{ since: '2028-02-29' }, true],
-      [null, false], [[], false], [{ unknown: true }, false], [{ headings: { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' } }, false], [{ since: null }, false],
-      [{ since: '2026-02-30' }, false], [{ since: '2026-10-17T00:00:00Z' }, false], [{ since: 2026 }, false],
-    ]) {
-      config.discoveryGate = discoveryGate;
-      fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
-      const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
-      assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(discoveryGate)}: ${result.stderr}`);
-      if (!valid) assert.match(result.stderr, /discoveryGate/);
-      if (discoveryGate && Object.hasOwn(discoveryGate, "since") && !valid) assert.match(result.stderr, /bad-since/);
+      assert.equal(result.status, 0, `${JSON.stringify(extra)}: ${result.stderr}`);
+      assert.doesNotMatch(result.stdout, /unknown field (?:ideaGate|researchGate|discoveryGate)/);
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -679,39 +635,6 @@ test('MONO-1266: project-config --check warns once when both config files exist 
     const onlyNew = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
     assert.equal(onlyNew.status, 0, onlyNew.stderr);
     assert.doesNotMatch(onlyNew.stdout, /оба файла настроек/);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('MONO-1441: ideaGate.headings accepts 3-6 headings with optional scope/unknowns and preserves 4-key configs colliding with defaults', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-scope-config-'));
-  try {
-    const base = JSON.parse(fs.readFileSync('.agents/mono.config.json'));
-    fs.mkdirSync(path.join(root, '.agents'));
-    const check = (linear, headings) => {
-      fs.writeFileSync(path.join(root, '.agents/mono.config.json'), JSON.stringify({
-        ...base, languages: { ...base.languages, linear }, ideaGate: { headings },
-      }));
-      return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
-    };
-    for (const [linear, headings, valid] of [
-      ['Russian', { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' }, true],
-      ['Russian', { what: 'A', why: 'B', outcome: 'C' }, true],
-      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: 'E', outOfScope: 'F' }, true],
-      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: 'E', outOfScope: 'F', unknowns: 'D' }, true],
-      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: 'E' }, true],
-      ['English', { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' }, true],
-      ['English', { what: 'Что входит', why: 'B', outcome: 'C', unknowns: 'D' }, true],
-      ['Russian', { what: 'Что входит', why: 'B', outcome: 'C', unknowns: 'D' }, true],
-      ['English', { what: 'In scope', why: 'B', outcome: 'C', unknowns: 'D' }, true],
-      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: '' }, false],
-      ['Russian', { what: 'A', why: 'B', outcome: 'C', inScope: ' E' }, false],
-      ['Russian', { what: 'A', why: 'B', outcome: 'C', outOfScope: 'A' }, false],
-      ['Russian', { what: 'A', why: 'B', outcome: 'C', extra: 'X' }, false],
-    ]) {
-      const result = check(linear, headings);
-      assert.equal(result.status, valid ? 0 : 1, `${linear} ${JSON.stringify(headings)}: ${result.stderr}`);
-      if (!valid) assert.match(result.stderr, /ideaGate/);
-    }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

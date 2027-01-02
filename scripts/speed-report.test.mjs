@@ -335,3 +335,61 @@ test("MONO-1403: speed-report prefers teamId in API query and filterLinearProjec
   assert.match(keyReq.query, /accessibleTeams: \{ some: \{ key: \{ eq: \$teamKey \} \} \}/);
   assert.equal(keyReq.variables.teamKey, "OLD");
 });
+
+test("MONO-1506 R7: speed-report parses new human consent/package/start comments alongside legacy formats", async (t) => {
+  const root = makeTempDir(t);
+  const linearJsonPath = path.join(root, "linear-new.json");
+  fs.writeFileSync(
+    linearJsonPath,
+    JSON.stringify({
+      entities: [
+        // New human format: Утверждена идея -> Записана версия 1 пакета -> Старт работ записан (15m)
+        {
+          id: "aaaa1111-1111-4111-8111-111111111111", entityName: "Project", identifier: "P-MONO-601", name: "Новый формат готов",
+          comments: [
+            { id: "h1", createdAt: "2027-01-02T10:00:00Z", body: "Утверждена идея: прямой формат записи. От владельца ничего не нужно.\n\nРешение владельца: делаем.\nВедёт сессия проекта." },
+            { id: "h2", createdAt: "2027-01-02T10:12:00Z", body: "Записана версия 1 пакета: 2 задачи. От владельца: ничего." },
+            { id: "h3", createdAt: "2027-01-02T10:15:00Z", body: "Старт работ записан: MONO-1601, MONO-1602. Пакет v1.\n\nСоответствие: T1:MONO-1601, T2:MONO-1602." },
+          ],
+        },
+        // New human format: lone package without start -> preparing
+        {
+          id: "aaaa2222-2222-4222-8222-222222222222", entityName: "Project", identifier: "P-MONO-602", name: "Новый формат готовится",
+          comments: [
+            { id: "h4", createdAt: "2027-01-02T11:00:00Z", body: "Утверждена идея: нарезка.\n\nРешение владельца: ок.\nВедёт сессия проекта." },
+            { id: "h5", createdAt: "2027-01-02T11:10:00Z", body: "Записана версия 1 пакета: 1 задача. От владельца: ничего." },
+          ],
+        },
+        // New human format: deferred start («Старт работ за владельцем.») -> skipped as owner-led
+        {
+          id: "aaaa3333-3333-4333-8333-333333333333", entityName: "Project", identifier: "P-MONO-603", name: "Отложенный старт",
+          comments: [
+            { id: "h6", createdAt: "2027-01-02T12:00:00Z", body: "Утверждена идея: позже.\n\nРешение владельца: да, но позже.\nВедёт сессия проекта.\nСтарт работ за владельцем." },
+            { id: "h7", createdAt: "2027-01-02T12:20:00Z", body: "Старт работ записан: MONO-1603. Пакет v1." },
+          ],
+        },
+        // Legacy format still parsed alongside new format (10m)
+        {
+          id: "aaaa4444-4444-4444-8444-444444444444", entityName: "Project", identifier: "P-MONO-604", name: "Старый формат",
+          comments: [
+            { id: "o1", createdAt: "2027-01-02T13:00:00Z", body: "Ведёт оркестратор.\n```text\nmono-idea: approved project=aaaa4444-4444-4444-8444-444444444444 sha256=aaa consent=start\n```" },
+            { id: "o2", createdAt: "2027-01-02T13:10:00Z", body: "mono-package: start project=aaaa4444-4444-4444-8444-444444444444 issues=T1:MONO-1604 by=idea" },
+          ],
+        },
+      ],
+    }),
+  );
+
+  const report = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2027-01-02", until: "2027-01-03", linearJson: linearJsonPath, env: {}, ghJson: () => [] });
+  assert.equal(report.preparation.summary.n, 2);
+  const readyIds = report.preparation.projects.filter((c) => c.status === "ready").map((c) => c.identifier).sort();
+  assert.deepEqual(readyIds, ["P-MONO-601", "P-MONO-604"]);
+  const prepIds = report.preparation.projects.filter((c) => c.status === "preparing").map((c) => c.identifier);
+  assert.deepEqual(prepIds, ["P-MONO-602"]);
+  assert.deepEqual(report.preparation.skippedOwnerLed.map((s) => s.identifier), ["P-MONO-603"]);
+
+  // Verify issue key extraction on project selector for new human start comment
+  const scoped = await buildSpeedReport({ root, repo: "darkdepot/mono", since: "2027-01-02", until: "2027-01-03", linearJson: linearJsonPath, project: "P-MONO-601", env: {}, ghJson: () => [] });
+  assert.equal(scoped.preparation.summary.n, 1);
+  assert.equal(scoped.preparation.projects[0].durationMin, 15);
+});

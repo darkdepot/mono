@@ -148,11 +148,6 @@
     "ship": ["Greptile Review"],
     "recognized": ["Greptile Review", "Devin Review"]
   },
-  "rules": {
-    "ideaSince": "2026-10-18",
-    "researchSince": "2026-10-19",
-    "polishSince": null
-  },
   "deprecatedFields": {
     "warn": [
       "workflows.implementation",

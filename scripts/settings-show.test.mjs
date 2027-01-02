@@ -204,21 +204,25 @@ test('a provider override, an invalid recipe and an invalid rule date are shown 
     assert.equal(view.roles['code-review'].codex.provider.source, 'pack');
 
     // MONO-532: the switch alone is valid (no recipe); a started recipe without its fields is not.
-    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', qa: { beforeMerge: false, mode: 'web' }, researchGate: { since: null } });
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', qa: { beforeMerge: false, mode: 'web' } });
     const broken = show('--repo', dir, '--json');
     assert.equal(broken.status, 1);
     const brokenView = JSON.parse(broken.stdout);
     const recipe = brokenView.values.find(row => row.key === 'qa.recipe');
     assert.deepEqual([recipe.value, recipe.resolved, recipe.source], [{ beforeMerge: false, mode: 'web' }, null, 'product']);
     assert.ok(brokenView.errors.some(error => error.startsWith('qa: ')));
-    assert.ok(brokenView.errors.some(error => /^rules: researchGate\.since/.test(error)), brokenView.errors.join('\n'));
 
     assert.equal(show('--repo', dir, '--to', '--json').status, 1);
     assert.match(show('--repo', dir, '--to', path.join(dir, 'missing')).stderr, /not a pack folder/);
     scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', design: { tool: 'bogus' } });
     assert.ok(settingsView({ file: path.join(dir, '.agents', 'mono-workflow.config.json') }).errors.some(error => error.startsWith('design: ')));
+    // Legacy ideaGate/researchGate keys are accepted silently; design.tool: null still fails.
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' }, ideaGate: { since: null }, researchGate: { since: null } });
+    const legacyOk = show('--repo', dir, '--json');
+    assert.equal(legacyOk.status, 0, legacyOk.stdout + legacyOk.stderr);
+    assert.deepEqual(JSON.parse(legacyOk.stdout).errors, []);
     // An explicit null is checked before the defaults fill in, as the config check reads it.
-    for (const [field, config] of [['ideaGate', { ideaGate: { since: null } }], ['design', { design: { tool: null } }]]) {
+    for (const [field, config] of [['design', { design: { tool: null } }]]) {
       scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', ...config });
       const run = show('--repo', dir, '--json');
       assert.equal(run.status, 1, field);

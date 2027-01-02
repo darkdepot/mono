@@ -1,11 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { designArtifactNames, designArtifactFingerprint } from '../design-artifacts.mjs';
+import { checkDesignDump, designArtifactNames, designArtifactFingerprint } from '../design-artifacts.mjs';
 import { withTaskMutex } from '../qa-mutex.mjs';
 import { atomicJson, readJson } from '../runtime.mjs';
+import { readSettings } from '../settings.mjs';
 
 export function section(text, title, required = false) {
   const lines = text.split('\n');
@@ -94,9 +93,10 @@ export function copyDesignSnapshot(source, target, issue, body, config, projectI
       !readFirst.includes(`Дизайн: запись mono-design ${input.recordId},`) || !readFirst.includes(input.images))
     throw new Error('UI task does not bind the supplied design snapshot');
   const dump = path.resolve(source, input.dump);
-  const output = execFileSync(process.execPath, [fileURLToPath(new URL('../idea-gate.mjs', import.meta.url)),
-    'design', '--mode', 'fresh', '--dump', dump, '--config', config], { encoding: 'utf8' });
-  const checked = JSON.parse(output.trim().split('\n').at(-1));
+  const resolvedConfig = path.resolve(config);
+  const loadedConfig = readSettings({ file: resolvedConfig }).merged;
+  const repository = path.dirname(path.dirname(resolvedConfig));
+  const checked = checkDesignDump(dump, loadedConfig, repository);
   if (!checked.ok || checked.code !== 'pass' || checked.recordId !== input.recordId)
     throw new Error('UI task design record is not the current approved record');
   // The host names the task that owns the approved design's journal. Project work still requires the same project.

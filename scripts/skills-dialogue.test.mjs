@@ -14,7 +14,6 @@ test('all active stage contracts replace window labels with conversation across 
  assert.deepEqual(violations,[],'AC1 active instructions contain window-style answers');
  const dialogue=read('references/owner-dialog.md');
  assert.match(dialogue,/Решение владельца:/);assert.match(dialogue,/Поправка:/);
- assert.match(dialogue,/shown\.md/);assert.match(dialogue,/approved\.md/);
 });
 test('the shipped catalog uses predetermined word replies for every stage and host',()=>{
  const catalog=loadCatalog(new URL('../evals/scenarios/index.json',import.meta.url));

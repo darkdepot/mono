@@ -11,7 +11,14 @@ import { fileURLToPath } from 'node:url';
 import { checkQaVideo, convertQaVideo, requireVideoTools } from './qa-video.mjs';
 import { codexTerminals } from './skills-audit.mjs';
 import { MissingEvidence, shellQuote as quote } from './skills-boundary.mjs';
-import { readRecordDump } from './skills-records.mjs';
+import {
+  extractCommentsPayload,
+  normalizeDocumentEntity,
+  normalizeIssueEntity,
+  normalizeProjectEntity,
+  unwrapMcpPayload,
+  unwrapSingleEntity,
+} from './linear-tools.mjs';
 import { childEnv, requestToolViolation, rolloutFiles } from './skills-run.mjs';
 
 const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
@@ -53,16 +60,61 @@ export async function startRecording(dir){
   throw new Error('запись терминала не началась: нужны asciinema и tmux');
 }
 
+function readDumpSummary(root, project) {
+  if (!project) return { project: null, projectComments: [], documents: [], issues: [] };
+  const unwrap = file => unwrapMcpPayload(JSON.parse(fs.readFileSync(file, 'utf8')));
+  const rawProject = unwrap(path.join(root, 'project.json'));
+  const projNorm = normalizeProjectEntity(unwrapSingleEntity(rawProject, 'Project') ?? rawProject);
+  const proj = projNorm ? { ...projNorm.raw, uuid: projNorm.uuid, name: projNorm.name, status: projNorm.status, url: projNorm.url, description: projNorm.body } : null;
+  const commentFiles = fs.readdirSync(root).filter(n => /^comments-[1-9][0-9]*\.json$/.test(n)).sort();
+  const projectComments = commentFiles.flatMap(n => extractCommentsPayload(unwrap(path.join(root, n)))?.comments ?? []);
+  const docsDir = path.join(root, 'documents');
+  const documents = fs.existsSync(docsDir) ? fs.readdirSync(docsDir).filter(n => n.endsWith('.json')).sort().map(n => {
+    const raw = unwrap(path.join(docsDir, n));
+    return normalizeDocumentEntity(unwrapSingleEntity(raw, 'Document') ?? raw);
+  }).filter(Boolean) : [];
+  const issuesDir = path.join(root, 'issues');
+  const issues = fs.existsSync(issuesDir) ? fs.readdirSync(issuesDir).sort().map(entry => {
+    const file = path.join(issuesDir, entry, 'issue.json');
+    if (!fs.existsSync(file)) return null;
+    const raw = unwrap(file);
+    const norm = normalizeIssueEntity(unwrapSingleEntity(raw, 'Issue') ?? raw);
+    return norm ? { id: norm.key ?? norm.uuid, title: norm.title } : null;
+  }).filter(Boolean) : [];
+  return { project: proj, projectComments, documents, issues };
+}
+
 // The last screen comes from the independent fresh read, not from the session.
-export function resultCard(reviewEvidence){
-  const {request}=JSON.parse(fs.readFileSync(reviewEvidence,'utf8'));
-  const {project,projectComments,documents,issues}=readRecordDump(request.dumpDir,request.project,request.projectName);
-  if(!project)return `Свежее чтение Mono Test\n\nПроекта ${request.projectName} нет.`;
-  const excerpt=text=>(text??'').split('\n').filter(line=>line.trim()).slice(0,10).map(line=>'  '+line.slice(0,110)).join('\n');
-  const latest=projectComments.toSorted((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt))).at(-1);
-  return ['Свежее чтение Mono Test','',`Проект: ${project.name}`,`Статус: ${project.status?.name??project.status}`,`Ссылка: ${project.url}`,'',
-    'Описание:',excerpt(project.description),'',`Документы: ${documents.map(d=>d.title).join('; ')||'нет'}`,`Задачи: ${issues.map(i=>`${i.id} ${i.title}`).join('; ').slice(0,300)||'нет'}`,
-    ...(latest?['','Последняя запись в проекте:',excerpt(latest.body)]:[])].join('\n');
+export function resultCard(reviewEvidence, review = null){
+  if(typeof reviewEvidence!=='string'||!reviewEvidence)throw new Error('reviewEvidence path required');
+  const evidence=JSON.parse(fs.readFileSync(reviewEvidence,'utf8'));
+  const request=evidence.request??{};
+  if(typeof request.dumpDir==='string'&&request.dumpDir){
+    const {project,projectComments,documents,issues}=readDumpSummary(request.dumpDir,request.project);
+    if(!project)return `Свежее чтение Mono Test\n\nПроекта ${request.projectName} нет.`;
+    const excerpt=text=>(text??'').split('\n').filter(line=>line.trim()).slice(0,10).map(line=>'  '+line.slice(0,110)).join('\n');
+    const latest=projectComments.toSorted((a,b)=>String(a.createdAt).localeCompare(String(b.createdAt))).at(-1);
+    return ['Свежее чтение Mono Test','',`Проект: ${project.name}`,`Статус: ${project.status?.name??project.status}`,`Ссылка: ${project.url}`,'',
+      'Описание:',excerpt(project.description),'',`Документы: ${documents.map(d=>d.title).join('; ')||'нет'}`,`Задачи: ${issues.map(i=>`${i.id} ${i.title}`).join('; ').slice(0,300)||'нет'}`,
+      ...(latest?['','Последняя запись в проекте:',excerpt(latest.body)]:[])].join('\n');
+  }
+  const project=evidence.project??request.project??null;
+  const verdict=review??evidence.review??null;
+  const lines=['Итог прогона Mono Test',''];
+  if(project){
+    lines.push(`Проект: ${project.name??request.projectName??'без имени'}`);
+    if(project.url)lines.push(`Ссылка: ${project.url}`);
+  }else{
+    lines.push(`Проекта ${request.projectName??'без имени'} нет.`);
+  }
+  if(verdict){
+    lines.push('',`Проверка записей: ${verdict.status}`);
+    if(verdict.reason)lines.push(`Причина: ${verdict.reason}`);
+    if(verdict.url)lines.push(`Запись: ${verdict.url}`);
+  }else{
+    lines.push('','Проверка записей: не проверено (читается напрямую в Linear)');
+  }
+  return lines.join('\n');
 }
 
 export async function finishRecording({dir,cast,socket,closed,close},card){

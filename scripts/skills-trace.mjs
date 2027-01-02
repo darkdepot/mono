@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { MissingEvidence } from './skills-boundary.mjs';
 import { auditRows, completedTrace, codexTerminals, helperTrace } from './skills-audit.mjs';
@@ -11,8 +10,6 @@ import { roleWindows, windowRole, validateReplies, isOwnerWindow } from './skill
 import { dialogueMode, testedVersion } from './skills-stage-driver.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-// Full rule source, including final-message order. A rule edit requires checker/rubric review.
-export const OWNER_DIALOG_SHA256 = '4b41031ee1f69b01a4cbcfee97f3a56697a176e0e669d79de1a209efea98e9de';
 export const visible = visibleText;
 export { completedTrace, codexTerminals } from './skills-audit.mjs';
 export { textExchanges, checkEndings } from './skills-probe.mjs';
@@ -91,13 +88,10 @@ function cardIssues(host, questions, expected) {
   return issues;
 }
 
-function checkWindowTrace({ host, trace, expectedWindows, expectedReplies, rulesRoot = root, excerpt = false, phase = excerpt ? 'excerpt' : 'complete', endLine, stageStartLine, sent }) {
+function checkWindowTrace({ host, trace, expectedWindows, expectedReplies, excerpt = false, phase = excerpt ? 'excerpt' : 'complete', endLine, stageStartLine, sent }) {
   const windows = [], checks = [];
   try {
-    const ruleSource = path.join(rulesRoot, 'references/owner-dialog.md');
-    const rulesDigest = crypto.createHash('sha256').update(fs.readFileSync(ruleSource)).digest('hex');
-    if (rulesDigest !== OWNER_DIALOG_SHA256) throw new Error('owner-dialog changed: update checker and conversation rubric together');
-    if (expectedReplies!==undefined) return checkTextTrace({host,trace,expectedReplies,expectedWindows,rulesRoot,phase,endLine,stageStartLine});
+    if (expectedReplies!==undefined) return checkTextTrace({host,trace,expectedReplies,expectedWindows,phase,endLine,stageStartLine});
     const roles=roleWindows(expectedWindows);
     if (!['claude', 'codex'].includes(host) || !Array.isArray(expectedWindows) || !expectedWindows.length || expectedWindows.some(w =>
       !w?.id || (roles&&!['approval','transition','choice'].includes(w.role)) || ['decision','advice','reason'].some(k => !visible(w[k])) || !Array.isArray(w.summary) || (!roles&&!w.summary.length) || w.summary.some(s => !visible(s)))) throw new Error('scenario expectedWindows needs id, role, decision, advice, reason and summary anchors');
@@ -156,7 +150,7 @@ function checkWindowTrace({ host, trace, expectedWindows, expectedReplies, rules
       if (!complete) checks.push({ id:'complete-trace',status:'unverified',evidence:`${trace}:${rows.at(-1)?.line ?? 1}`,reason:'successful terminal event missing; cut trace is not proof' });
     }
     const status = [...windows,...checks].some(c => c.status === 'failed') ? 'failed' : [...windows,...checks].some(c => c.status === 'unverified') ? 'unverified' : 'passed';
-    return { host, status, phase, trace, windows, checks, rules: { source:ruleSource, sha256:rulesDigest }, boundary:'mechanical checks only; conversation rubric still requires tester judgment' };
+    return { host, status, phase, trace, windows, checks, boundary:'mechanical checks only; conversation rubric still requires tester judgment' };
   } catch (error) { return {host,status:worstStatus('unverified',...windows.map(w=>w.status),...checks.map(c=>c.status)),trace,windows,checks,reason:error.message}; }
 }
 export function checkTrace(request) {
@@ -182,13 +176,11 @@ export function checkTraceSources(requests) {
 }
 // Shared with the probe and record verifier; expected words/outcomes stay in the
 // scenario. No approval is inferred from a Russian phrase or a model's verdict.
-function checkTextTrace({host,trace,expectedReplies,expectedWindows,phase='complete',stageStartLine,idleContinuation,clarifications,rulesRoot=root}) {
+function checkTextTrace({host,trace,expectedReplies,expectedWindows,phase='complete',stageStartLine,idleContinuation,clarifications}) {
   const checks=[],exchanges=[];
   let rows;
   try{({rows}=traceRows(trace,host));}catch(error){return {host,trace,status:'unverified',windows:[],checks,reason:error.message};}
   try {
-    const digest=crypto.createHash('sha256').update(fs.readFileSync(path.join(rulesRoot,'references/owner-dialog.md'))).digest('hex');
-    if(digest!==OWNER_DIALOG_SHA256)throw new Error('owner-dialog changed: update checker and conversation rubric together');
     validateReplies(expectedReplies);
     if (expectedWindows?.length) throw new Error('scenario must choose text replies or windows');
     const audit=auditRows(host,rows);

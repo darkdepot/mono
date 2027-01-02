@@ -8,7 +8,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { configFile, configRepo, duplicateConfigWarning, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, resolveAliases, roleRoute, roleScope, sectionLabel, settingsFile, settingsHosts } from './settings.mjs';
 import { layPersonalRoles, redactError, resolveRole, REVIEW_ROUND_ROLES, wholeConfigRole, WORKER_ROLES } from './runtime.mjs';
 import { activeProfile, attemptPersonalRoles, productWorker, withProfile } from './model-profiles.mjs';
@@ -151,22 +150,9 @@ function valueRows(settings) {
   // MONO-1217: `value` carries the whole scheme for agents, the text line only the names in their order of choice.
   if (effective.projectLabels !== undefined)
     add('projectLabels', 'Лейблы проектов', 'projectLabels', effective.projectLabels === false ? 'отключены' : effective.projectLabels.labels.map(label => label.name), 'product');
-  for (const [key, field, stage] of [['ideaSince', 'ideaGate.since', 'Idea'], ['researchSince', 'researchGate.since', 'Research']])
-    if (effective.rules) add(`rules.${key}`, `Правило ${stage} действует с`, field, effective.rules[key], sources[`rules.${key}`]);
   return rows;
 }
 
-// Rule dates the reader passes through unchecked. The product's own fields are checked
-// before the defaults fill in, as the config check reads them (an explicit null included); the effective rule dates
-// as the gates read them. An invalid one is an error.
-function passThroughErrors(settings) {
-  const errors = new Set(), rules = settings.effective.rules, merged = settings.merged ?? {};
-  try { validateIdeaGate(merged.ideaGate, merged.languages?.linear); } catch (error) { errors.add(`rules: ${error.message}`); }
-  try { validateResearchGate(merged.researchGate); } catch (error) { errors.add(`rules: ${error.message}`); }
-  if (rules) for (const [check, key] of [[validateIdeaGate, 'ideaSince'], [validateResearchGate, 'researchSince']])
-    try { check({ since: rules[key] }); } catch (error) { errors.add(`rules: ${error.message}`); }
-  return [...errors];
-}
 // The QA recipe source as the other pack would find it: the product's own recipe, or that pack's registry.
 function recipeFrom(merged, packRoot) {
   if (hasQaRecipe(getPath(merged, 'qa'))) return 'config';
@@ -217,7 +203,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
   const settings = readSettings({ file, worktree, config, choices, packRoot });
   if (packRoot !== OWN_ROOT) settings.effective.qa.recipe = recipeFrom(settings.merged, packRoot);
   const defaults = packDefaults(packRoot);
-  const errors = [...settings.errors, ...passThroughErrors(settings)];
+  const errors = [...settings.errors];
   if (to && !fs.existsSync(path.join(to, 'scripts'))) throw new Error(`not a pack folder: ${to}`);
   const comparison = to ? { to, version: version(to), available: hasPackDefaults(to) } : null;
   if (comparison && !comparison.available) comparison.reason = 'the other pack version has no settings defaults file';

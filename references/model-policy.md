@@ -25,7 +25,7 @@
 | `stage-tech-evaluation` | `opus` | `high` | Tech Evaluation | Владелец |
 | `stage-handoff` | `opus` | `high` | Handoff | Владелец |
 
-`idea-helper` и внутренние `scout` (`code`, `linear`) следуют за хостом (в чате Antigravity это `gemini-latest`, `high`), выбор другой программы запускает процесс; `web-scout` (`--kind web`) на любом хосте идёт через карантинный `claude-cli` по умолчанию на `opus` с усилием `high` (внутреннее значение пакета `models.roles.scout.web` в `scripts/settings-defaults.json`, не поле настроек продукта; явная модель Claude в `models.roles.scout` или личном профиле и явное усилие сохраняются, не-Claude даёт `modelFallback`) ([таблица](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#публикация-qa)).
+`idea-helper` и внутренние `scout` (`code`, `linear`) следуют за хостом (в чате Antigravity это `gemini-latest`, `high`), выбор другой программы запускает процесс; `web-scout` (`--kind web`) на любом хосте идёт через карантинный `claude-cli` по умолчанию на `opus` с усилием `high` (внутреннее значение пакета `models.roles.scout.web` в `scripts/settings-defaults.json`, не поле настроек продукта; явная модель Claude в `models.roles.scout` или личном профиле и явное усилие сохраняются, не-Claude даёт `modelFallback`) ([таблица](scout-launch.md), [QA](../skills/orchestrator/references/delivery.md#qa-и-симулятор)).
 
 ## Ревьюер и автор
 
@@ -35,7 +35,7 @@
 
 ## Переопределения продукта
 
-`models.roles` принимает имена моделей (ручной пин идёт в харнесс напрямую), `gpt-latest`, `claude-latest`, `gemini-latest` (актуальная модель семейства), `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; для GPT имя движка `codex`, не `gpt`; у ролей ревью движок без `engine` следует за моделью) и `antigravity`/`agy-cli` (`<id>-<effort>` разбирается). Старые `worker-claude`/`second-voice-alt` подставляют Claude. `workerAudience` и старое поле `orchestration.transport` принимаются схемой без ошибок и не влияют на видимые сессии. См. [запуск исполнителей](../skills/orchestrator/references/dispatch.md#основной-путь-прямая-видимая-сессия), [настройки](settings-check.md#выбор-моделей).
+`models.roles` принимает имена моделей (ручной пин идёт в харнесс напрямую), `gpt-latest`, `claude-latest`, `gemini-latest` (актуальная модель семейства), `engine`/`transport`/`effort`/`provider` (пропущенное наследуется; для GPT имя движка `codex`, не `gpt`; у ролей ревью движок без `engine` следует за моделью) и `antigravity`/`agy-cli` (`<id>-<effort>` разбирается). Старые `worker-claude`/`second-voice-alt` подставляют Claude. `workerAudience` и старое поле `orchestration.transport` принимаются схемой без ошибок и не влияют на видимые сессии. См. [запуск исполнителей](../skills/orchestrator/references/dispatch.md), [настройки](settings-check.md#выбор-моделей).
 
 ## Личный профиль
 

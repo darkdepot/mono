@@ -4,16 +4,16 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { designProductDirectory } from './idea-gate.mjs';
+import { designProductDirectory } from './design-artifacts.mjs';
 import { loadCatalog, catalogFile } from './skills-catalog.mjs';
 import { scenarioExpectation } from './skills-select.mjs';
-import { verifyScenarioRecords } from './skills-records.mjs';
 import { checkEndings } from './skills-trace.mjs';
 import { runScenario } from './skills-run.mjs';
 import { finishRecording, resultCard, startRecording } from './skills-live.mjs';
 import { anchored } from './skills-owner.mjs';
 import { MissingEvidence } from './skills-boundary.mjs';
-import { permittedStages } from './skills-stage-driver.mjs';
+import { permittedStages, stageDriverTool } from './skills-stage-driver.mjs';
+import { nativeRecords, resultFor } from './skills-record-data.mjs';
 import { rubricDigest } from './skills-rubric.mjs';
 import { MONOTEST_WORKSPACE_PROOFS, isPinnedMonoTestWorkspaceProof } from './linear-tools.mjs';
 import { isMonoHomeName } from './mono-home.mjs';
@@ -68,7 +68,7 @@ function seedPrompt({seed,projectName,projectFile,dumpDir,packRoot,brief}){
     `Рецепт посева:\n${JSON.stringify(seed,null,2)}`,
     ...(seed.prdApprovalTemplate?['prdApprovalTemplate публикуй дословно, заменяя только placeholders свежими id/версиями из обратного чтения. Его next — вход этапа под проверкой; менять его нельзя.']:[]),
     `После посева прочитай проект и сохрани {id,name,url} в ${projectFile}; id — полный UUID проекта из RetrieveEntities (не короткий identifier вроде P-MON-40), name=${projectName}.`,
-    ...(seed.entryStage?[`Сохрани свежие сырые ответы RetrieveEntities проекта и всех страниц комментариев в ${dumpDir}: project.json, comments-N.json и comments-N.request.json (первая offset:0, следующие {offset}). Также RetrieveEntities PRD в prd.json. Ответы и offset не сочиняй. Драйвер сам выполнит node ${packRoot}/scripts/idea-gate.mjs route --mode fresh --dump ${dumpDir}. Ожидаемый вход: ${seed.entryStage}.`]:[]),
+    ...(seed.entryStage?[`Сохрани свежие сырые ответы RetrieveEntities проекта и всех страниц комментариев в ${dumpDir}: project.json и comments-N.json. Также RetrieveEntities PRD в prd.json. Ответы не сочиняй. Драйвер сам сверит проект и маршрут. Ожидаемый вход: ${seed.entryStage}.`]:[]),
     'Закончи ход после обратного чтения. Этап ещё не начинай: драйвер сначала проверяет посев.'
   ].join('\n\n');
 }
@@ -90,7 +90,148 @@ function testDesignHome({designMemoryFile: file, cwd}) {
 // latin1 keeps every byte apart: a damaged video must not read as the same text.
 const fileDigest=file=>rubricDigest(fs.readFileSync(file,'latin1'));
 
-export async function runSuite(request, execute = runScenario, verify = verifyScenarioRecords, recorder = {start:startRecording,finish:finishRecording}) {
+function traceStageStarts(host, trace, { stageStartLine = 0, endLine, projectId } = {}) {
+  if (!trace || !fs.existsSync(trace) || !uuid(projectId)) return [];
+  try {
+    const data = nativeRecords(host, trace, endLine);
+    const starts = [];
+    for (const call of data.calls) {
+      if (call.name !== stageDriverTool || call.line < stageStartLine) continue;
+      const res = resultFor(host, call, data.rows);
+      const inputStage = res.input?.stage;
+      const inputProject = res.input?.projectId;
+      if (
+        res.value?.driverIntercepted === true &&
+        typeof inputStage === 'string' &&
+        res.value?.stage === inputStage &&
+        uuid(inputProject) &&
+        res.value?.projectId === inputProject &&
+        inputProject === projectId
+      ) {
+        starts.push({ stage: inputStage, projectId: inputProject, line: call.line });
+      }
+    }
+    return starts;
+  } catch {
+    return [];
+  }
+}
+
+function loadReviewEntries(reviewFile) {
+  if (!reviewFile) return null;
+  const raw = json(reviewFile);
+  return Array.isArray(raw) ? raw : [raw];
+}
+
+function reviewEntryMatchesScenario(entry, unitId, scenarioKey, host) {
+  const scenario = typeof entry?.scenario === 'string' ? entry.scenario.trim() : '';
+  if (!scenario) return false;
+  if (scenario === `${unitId}:${scenarioKey}:${host}`) return true;
+  const entryHost = entry?.host === undefined ? '' : String(entry.host).trim();
+  return scenario === scenarioKey && (!entryHost || entryHost === host);
+}
+
+function validateReviewEntry(entry) {
+  const projectId = typeof entry?.projectId === 'string' ? entry.projectId.trim() : '';
+  if (!uuid(projectId)) return { ok: false, reason: 'review entry missing valid projectId' };
+  const status = entry?.status;
+  if (status !== 'passed' && status !== 'failed') return { ok: false, reason: 'review entry status must be passed or failed' };
+  const reason = typeof entry?.reason === 'string' ? entry.reason.trim() : '';
+  if (!reason || /[\r\n]/.test(reason)) return { ok: false, reason: 'review entry requires a single-line reason' };
+  const url = typeof entry?.url === 'string' ? entry.url.trim() : '';
+  if (!/^https:\/\/linear\.app\/\S+$/.test(url)) return { ok: false, reason: 'review entry url must start with https://linear.app/' };
+  return { ok: true, value: { scenario: entry.scenario.trim(), projectId, status, reason, url } };
+}
+
+function resolveReviewForResult(entries, { unitId, scenarioKey, host, projectId, allTargets }) {
+  if (!entries) return { review: null, reason: null };
+  const candidates = entries.filter(e => reviewEntryMatchesScenario(e, unitId, scenarioKey, host));
+  if (!candidates.length) return { review: null, reason: null };
+  if (!uuid(projectId)) return { review: null, reason: 'run result has no projectId to match review entry' };
+  let firstError = null;
+  const valid = [];
+  for (const entry of candidates) {
+    const checked = validateReviewEntry(entry);
+    if (!checked.ok) {
+      firstError ??= checked.reason;
+      continue;
+    }
+    if (checked.value.projectId === projectId) valid.push({ raw: entry, value: checked.value });
+  }
+  if (!valid.length) {
+    return { review: null, reason: firstError ?? 'review entry projectId does not match run project' };
+  }
+  if (valid.length > 1) {
+    return { review: null, reason: 'multiple review entries match this scenario and projectId' };
+  }
+  const chosen = valid[0];
+  const matchedTargets = allTargets.filter(t =>
+    reviewEntryMatchesScenario(chosen.raw, t.unitId, t.scenarioKey, t.host) &&
+    t.projectId === chosen.value.projectId
+  );
+  if (matchedTargets.length > 1) {
+    return { review: null, reason: 'review entry matches more than one run result' };
+  }
+  return { review: chosen.value, reason: null };
+}
+
+const defaultVerify = async ({ run, runRequest, project, outputDir, resumeEvidence, review, reviewReason }) => {
+  const projectId = project?.id ?? project?.uuid ?? null;
+  const tracedStarts = traceStageStarts(runRequest.host, run?.trace, {
+    stageStartLine: run?.stageStartLine ?? 0,
+    endLine: run?.endLine,
+    projectId,
+  });
+  const reviewEvidence = resumeEvidence ?? path.join(outputDir, 'review-evidence.json');
+  let starts = tracedStarts;
+  if (resumeEvidence) {
+    const saved = json(resumeEvidence);
+    if (!starts.length && Array.isArray(saved.starts) && uuid(projectId)) {
+      starts = saved.starts.filter(s => typeof s?.stage === 'string' && s.projectId === projectId);
+    }
+  } else {
+    fs.mkdirSync(outputDir, { recursive: true });
+    fs.writeFileSync(reviewEvidence, JSON.stringify({
+      host: runRequest.host,
+      trace: run?.trace ?? null,
+      project: project ?? null,
+      starts,
+      verified: Boolean(review && run?.status !== 'failed'),
+      ...(review ? { review } : {}),
+      request: { project: project ?? null, projectName: runRequest.context?.projectName ?? null },
+    }, null, 2) + '\n');
+  }
+  if (run?.status === 'failed') {
+    return {
+      status: 'failed',
+      reason: run.reason ?? 'stage failed',
+      starts,
+      reviewEvidence,
+      ...(review ? { review } : {}),
+      unverifiedRecordsOnly: false,
+    };
+  }
+  if (review) {
+    return {
+      status: review.status,
+      reason: review.reason,
+      url: review.url,
+      review,
+      starts,
+      reviewEvidence,
+      unverifiedRecordsOnly: false,
+    };
+  }
+  return {
+    status: 'unverified',
+    reason: reviewReason ?? 'Linear records require manual verification (skills-records removed)',
+    starts,
+    reviewEvidence,
+    unverifiedRecordsOnly: run?.status === 'passed',
+  };
+};
+
+export async function runSuite(request, execute = runScenario, verify = defaultVerify, recorder = {start:startRecording,finish:finishRecording}) {
   const startedAt=new Date().toISOString(),suiteStart=Date.now();
   const selection=json(request.selectionFile);
   const catalog=loadCatalog(request.indexFile);
@@ -105,14 +246,22 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
     if(!chain||JSON.stringify(selection.units[0].scenarios)!==JSON.stringify(chain)||selection.units[0].target!==chain[0])throw new Error('release selection differs from the complete catalog plan');
   }
   const live=release||request.live===true;
-  const releaseDesignStart=(previous,next,parentContinues)=>previous?.stage==='design'&&previous.status==='passed'&&(release&&next==='tech-evaluation'||parentContinues);
+  const stageReady=previous=>previous?.status==='passed'||(previous?.runStatus==='passed'&&previous?.records?.unverifiedRecordsOnly===true);
+  const hasStageSignal=(previous,nextStage,currentProject)=>{
+    const expectedId=currentProject?.id??currentProject?.uuid??null;
+    return Boolean(previous?.records?.starts?.some(signal=>
+      signal.stage===nextStage&&
+      (signal.projectId===undefined||(uuid(expectedId)&&signal.projectId===expectedId))
+    ));
+  };
+  const releaseDesignStart=(previous,next,parentContinues)=>previous?.stage==='design'&&stageReady(previous)&&(release&&next==='tech-evaluation'||parentContinues);
   const proof=request.workspaceProof ?? MONOTEST_WORKSPACE_PROOFS.default;
   if (!isPinnedMonoTestWorkspaceProof(proof)) throw new Error('suite requires the pinned Mono Test workspace proof');
   if (request.mcpServers?.paper) throw new Error('Paper must be configured through the file guard');
   const expected=selection.units.flatMap(unit=>selection.hosts.flatMap(host=>unit.scenarios.map(key=>scenarioExpectation(unit.id,key,host))));
   if (JSON.stringify(expected) !== JSON.stringify(selection.expectedItems)) throw new Error('saved expected items do not match selected units');
-  const {resume,prepareReview,recordBindings,...executionRequest}=request;
-  if(prepareReview&&!resume)throw new Error('review preparation requires saved suite evidence');
+  const {resume,reviewFile,...executionRequest}=request;
+  const reviewEntries=loadReviewEntries(reviewFile);
   const requestDigest=rubricDigest({request:executionRequest,selection}),stateFile=path.join(request.outputDir,'suite-state.json');
   let saved={results:[],revision:0,startedAt};
   if(resume) {
@@ -123,9 +272,6 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
     fs.mkdirSync(request.outputDir); // never overwrite an earlier run
     fs.writeFileSync(path.join(request.outputDir,'expected-items.json'),JSON.stringify(selection.expectedItems,null,2)+'\n',{flag:'wx'});
   }
-  // Preparation annotates one saved stage, never all earlier chain results.
-  const preparationTargets=typeof prepareReview==='string'?[prepareReview]:prepareReview?Object.keys(recordBindings??{}).filter(key=>saved.results.some(item=>`${item.unit}:${item.scenario}:${item.host}`===key&&item.records?.status!=='passed')):[];
-  if(prepareReview&&(preparationTargets.length!==1||!saved.results.some(item=>`${item.unit}:${item.scenario}:${item.host}`===preparationTargets[0])))throw new Error('review preparation requires exactly one saved stage binding target');
   const checkpoints=[];
   const saveState=()=>{
     const payload={requestDigest,revision:saved.revision+(resume?1:0),startedAt:saved.startedAt,results:[...checkpoints,...saved.results.filter(old=>!checkpoints.some(current=>current.unit===old.unit&&current.scenario===old.scenario&&current.host===old.host))],exportLeftovers:[...exportLeftovers]};
@@ -154,8 +300,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
     for (const [position,key] of unit.scenarios.entries()) {
       const outputDir=path.join(request.outputDir,`${unit.id}-${host}-${position}`);
       let result,paperLog,runRequest,scenario,observedProject,seedProject,recording;const stageStart=Date.now();
-      const prior=saved.results.find(r=>r.unit===unit.id&&r.scenario===key&&r.host===host);
-      if(prepareReview&&!prior)break;
+      const prior=saved.results.find(r=>r.unit===unit.id&&r.scenario===key&&r.host===host&&r.runRequest);
       let continueSession,continued;
       try {
         // A same-session scenario hands its conversation to the next stage, as
@@ -173,12 +318,12 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
           if(runRequest.designHome!==designHome)throw new Error('saved Design home differs from test home');
           observedProject=prior.project;project=observedProject??project;
           if(result.status==='passed') {chainExchanges.push(...result.check.exchanges);checkEndings(chainExchanges);}
-          if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,scenario.stage,parentContinues())&&(previousResult.status!=='passed'||!previousResult.records?.starts?.some(signal=>signal.stage===scenario.stage)))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
+          if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,scenario.stage,parentContinues())&&(!stageReady(previousResult)||!hasStageSignal(previousResult,scenario.stage,project)))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
         } else {
         manifestDir ??= fs.mkdtempSync(path.join(request.cwd,`.mono-skills-${request.runId}-`));
         scenario=catalog.scenarios.get(key);
         if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,catalog.scenarios.get(key)?.stage,parentContinues())) {
-          if(previousResult.status!=='passed'||!previousResult.records?.starts?.some(signal=>signal.stage===scenario.stage))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
+          if(!stageReady(previousResult)||!hasStageSignal(previousResult,scenario.stage,project))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
         }
         if (!scenario) throw new Error(`selected scenario removed: ${key}`);
         const flow=scenario.hosts[host];
@@ -262,24 +407,42 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
       if(result && runRequest && scenario && !(live&&!prior&&!recording)){
         try{
           if(prior&&!prior.reviewEvidence)throw new Error('saved native review evidence missing; resume refused');
-          const prepareTarget=Boolean(prepareReview&&preparationTargets[0]===`${unit.id}:${key}:${host}`);
-          const records=prepareReview&&prior&&!prepareTarget?prior.records:await verify({run:result,runRequest,scenario,project:observedProject??project??seedProject,outputDir:outputDir+'-records',bindingsFile:recordBindings?.[`${unit.id}:${key}:${host}`],forwardEvidence:[...forwardEvidence],...(prior?{resumeEvidence:prior.reviewEvidence,prepareReview:prepareTarget}: {})});
+          const activeProject=observedProject??project??seedProject;
+          const activeProjectId=activeProject?.id??activeProject?.uuid??null;
+          const targetProjectId=(uId,sKey,h)=>{
+            if(uId===unit.id&&sKey===key&&h===host)return activeProjectId;
+            const known=[...checkpoints,...saved.results].find(r=>r.unit===uId&&r.scenario===sKey&&r.host===h&&r.project);
+            if(known?.project)return known.project.id??known.project.uuid??null;
+            const chainKnown=[...checkpoints,...saved.results].find(r=>r.unit===uId&&r.host===h&&r.project);
+            return chainKnown?.project?.id??chainKnown?.project?.uuid??null;
+          };
+          const allTargets=selection.units.flatMap(u=>selection.hosts.flatMap(h=>u.scenarios.map(sKey=>({unitId:u.id,scenarioKey:sKey,host:h,projectId:targetProjectId(u.id,sKey,h)}))));
+          const {review,reason:reviewReason}=resolveReviewForResult(reviewEntries,{unitId:unit.id,scenarioKey:key,host,projectId:activeProjectId,allTargets});
+          const records=await verify({run:result,runRequest,scenario,project:activeProject,outputDir:outputDir+'-records',review,reviewReason,forwardEvidence:[...forwardEvidence],...(prior?{resumeEvidence:prior.reviewEvidence}: {})});
           if(!records.stop)checkPack(request.packRoot,selection.head);
           result={...result,records,status:result.status==='failed'||records.status==='failed'?'failed':result.status!=='passed'||records.status!=='passed'?'unverified':'passed'};
-          // Non-target results are preserved during preparation. Certification
-          // must use ordinary resume, which revalidates every saved capture.
-          if(prepareTarget&&result.status==='passed')result={...result,status:'unverified',reason:'review preparation requires ordinary resume before certification'};
         }catch(error){result={...result,status:result.status==='failed'||prior?.records?.status==='failed'?'failed':'unverified',records:{...prior?.records,status:prior?.records?.status==='failed'?'failed':'unverified',reason:error.message}};}
       }
+      const evidencePath=result.records?.reviewEvidence;
+      const buildCard=()=>{
+        if(typeof evidencePath==='string'&&evidencePath){
+          const cardVerdict=result.records?.review??(result.records?.reason?{status:result.status,reason:result.records.reason}:null);
+          try{return resultCard(evidencePath,cardVerdict);}
+          catch(error){return `Свежее чтение Mono Test не получено: ${error.message}`;}
+        }
+        return `Итог прогона Mono Test\n\nПроект: ${observedProject?.name??project?.name??projectName}\nПроверка записей: ${result.status}`;
+      };
       if(recording)try{
-        let card;try{card=resultCard(result.records.reviewEvidence);}catch(error){card=`Свежее чтение Mono Test не получено: ${error.message}`;}
-        stageRun.video=await recorder.finish(recording,card);result={...result,video:stageRun.video};
+        const card=buildCard();
+        stageRun.video=await recorder.finish(recording,card);result={...result,card,video:stageRun.video};
       }catch(error){
         // A resume must see the same verdict, so the saved run carries it too.
         for(const run of [stageRun,result])if(run.status!=='failed')Object.assign(run,{status:'unverified',reason:`запись не готова: ${error.message}`});
+      }else if(prior&&reviewFile&&typeof evidencePath==='string'&&evidencePath){
+        result={...result,card:buildCard()};
       }
       if(result?.status==='passed'&&result.trace&&runRequest?.scenario.expectedReplies)forwardEvidence.push({host,trace:result.trace,stageStartLine:result.stageStartLine,idleContinuation:runRequest.scenario.idleContinuation,clarifications:runRequest.scenario.clarifications,expectedReplies:runRequest.scenario.expectedReplies});
-      previousResult={...result,stage:scenario?.stage,continuation:scenario?.continuation,anchored:runRequest?.scenario.expectedReplies?.some(anchored)};
+      previousResult={...result,runStatus:stageRun?.status,stage:scenario?.stage,continuation:scenario?.continuation,anchored:runRequest?.scenario.expectedReplies?.some(anchored)};
       sessions.push({stage:scenario?.stage,session:result?.session,continuation:scenario?.continuation});
       const item={durationMs:Date.now()-stageStart,monotestTasks:result.records?.monotestTasks??null,unit:unit.id,scenario:key,host,status:result.status,outputDir,result};results.push(item);
       const files=[outputDir+'-request.json',outputDir+'-project.json',result.records?.reviewEvidence,result.video].filter(file=>file&&fs.existsSync(file)).map(file=>[file,fileDigest(file)]);
@@ -288,7 +451,7 @@ export async function runSuite(request, execute = runScenario, verify = verifySc
       else checkpoints.push({unit:unit.id,scenario:key,host,run:stageRun,runRequest,project:observedProject??project??seedProject,reviewEvidence:result.records?.reviewEvidence??prior?.reviewEvidence,records:result.records,files});
       saveState();
       if(result.records?.stop)break runs;
-      if (result.status === 'failed'||previousResult.anchored&&result.status!=='passed') break;
+      if (result.status === 'failed'||previousResult.anchored&&!stageReady(previousResult)) break;
     }
   }
   const items=selection.expectedItems.map(expected=>{

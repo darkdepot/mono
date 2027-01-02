@@ -11,7 +11,7 @@ import { selectScenarios, saveSelection } from './skills-select.mjs';
 import { runSuite as actualSuite, scenarioPrompt } from './skills-suite.mjs';
 import { checkTrace } from './skills-trace.mjs';
 import { runCodex } from './skills-run.mjs';
-import { runRecordGate } from './skills-records.mjs';
+import { checkDesignDump } from './design-artifacts.mjs';
 
 // These fixtures isolate suite orchestration. Native response/record verification
 // has separate real-consumer fixtures. Only mocked hosts get constructed exchanges.
@@ -66,7 +66,7 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
     assert.deepEqual(stage.neighbors,neighbors[id]);assert.equal(stage.scenarios.length,kinds[id].length);
     assert.deepEqual(stage.scenarios.map(p=>catalog.scenarios.get(`${id}/${p.split('/')[1]}`).kind),kinds[id]);
     assert(!stage.files.includes('templates/qa-output.md'));
-    for(const common of ['references/owner-dialog.md','scripts/russian-stages.mjs','scripts/idea-gate.mjs']) assert(stage.files.includes(common));
+    for(const common of ['references/owner-dialog.md','scripts/russian-stages.mjs']) assert(stage.files.includes(common));
   }
   for(const scenario of catalog.scenarios.values()){
     assert(scenario.brief.includes('Mono'));assert(scenario.expectedRecords.length);
@@ -82,7 +82,6 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
       assert(scenario.hosts[host].expectedReplies.every(r=>['approval','transition','clarification'].includes(r.role)),'roles are predetermined');
     }
   }
-  assert(catalog.index.sharedFiles.includes('scripts/linear-readback.mjs'),'shared Linear comparison changes must select every stage');
   let ideaSeeds=0;
   for(const [file,bytes] of catalog.files){
     if(!file.endsWith('.json'))continue;
@@ -91,12 +90,10 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
     if(file.includes(`${path.sep}seeds${path.sep}`)){
       const seed=JSON.parse(text);assert.equal(seed.documents.filter(d=>d.type==='brief').length,1);
       ideaSeeds++;
-      const index=seed.steps.findIndex(step=>step.includes('idea-gate.mjs record '));
-      assert(index>0,file);
-      const before=seed.steps.slice(0,index).join(' '),command=seed.steps[index];
-      assert.match(before,/documents.*<brief-draft>.*CreateDocument.*<brief-draft>.*RetrieveEntities.*<brief-read>.*RetrieveEntities.*<project-read>/,file);
-      for(const argument of ['--project <fresh-project-id>','--brief <read-back-brief-url>','--brief-draft <brief-draft>',
-        '--brief-read <brief-read>','--project-read <project-read>'])assert(command.includes(argument),file+' '+argument);
+      const joined=seed.steps.join(' ');
+      assert(!joined.includes('idea-gate.mjs'),file+' should not invoke removed idea-gate.mjs');
+      assert.match(joined,/CreateDocument/,file);
+      assert.match(joined,/PostComment/,file);
     }
     if(file.includes(`${path.sep}seeds${path.sep}`))for(const document of JSON.parse(text).documents ?? []){
       if(document.type==='research'){
@@ -119,7 +116,7 @@ for(const mode of ['another-head','dirty-execution','unversioned'])test(`suite r
  assert.equal(calls,0);
 });
 
-for(const [file,stage] of [['templates/project.md','idea'],['templates/prd.md','discovery'],['templates/issue.md','handoff'],['templates/tech-spec.md','tech-evaluation'],['references/model-policy.md','research'],['references/repair-machine.md','handoff']])test(`consumed ${file} selects ${stage}`,t=>{
+for(const [file,stage] of [['templates/project.md','idea'],['templates/prd.md','discovery'],['templates/issue.md','handoff'],['templates/tech-spec.md','tech-evaluation'],['references/model-policy.md','research'],['references/landing.md','handoff']])test(`consumed ${file} selects ${stage}`,t=>{
  const f=fixture(t);write(path.join(f.dir,file),'changed contract\n');f.commit();assert(f.select().affected.includes(stage));
 });
 
@@ -151,9 +148,9 @@ test('Design memory seed passes real design gate with repository prefix and arch
  const designMemoryFile={claude:path.join(process.env.HOME,path.relative(f.home,f.memory)),codex:f.memory};
  const design=new Set();let other=0;
  const checker=fs.mkdtempSync(path.join(os.tmpdir(),'mono-suite-design-check-'));t.after(()=>fs.rmSync(checker,{recursive:true,force:true}));
- const dump=path.join(checker,'dump'),script=path.join(root,'scripts/idea-gate.mjs');
+ const dump=path.join(checker,'dump');
  fs.cpSync(path.join(root,'scripts/fixtures/design-gate/valid'),dump,{recursive:true});
- // approvalMain resolves the repository from the config's parent .agents directory.
+ // Design archive resolves the repository from the config's parent .agents directory.
  const repoConfig=path.join(f.dir,'.agents/mono-workflow.config.json');
  const result=await runSuite(suiteRequest(f,f.select(),{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile}),async request=>{
   if(request.context.entryStage==='design'){
@@ -161,8 +158,10 @@ test('Design memory seed passes real design gate with repository prefix and arch
    const memory=designMemoryFile[request.host],archive=path.join(path.dirname(memory),'approved');
    const checkMemory=(firstLine,expected)=>{
     write(memory,firstLine+'\n');
-    const check=()=>runRecordGate(request,[script,'design','--mode','fresh','--dump',dump,'--config',repoConfig],[]);
-    if(expected==='pass')check();else assert.throws(check,/stale-images/);
+    const designRoot=path.dirname(path.dirname(memory));
+    const checked=checkDesignDump(dump,json(repoConfig),path.dirname(path.dirname(repoConfig)),designRoot);
+    if(expected==='pass')assert.equal(checked.code,'pass',JSON.stringify(checked));
+    else assert.equal(checked.code,'stale-images',JSON.stringify(checked));
    };
    design.add(request.host);const guard=json(request.mcpServers.paper.args[1]);assert.deepEqual(guard.fileIds,['fixture','second-fixture']);assert(request.scenario.prompt.includes('["fixture","second-fixture"]'));assert.deepEqual(request.writableRoots,[path.dirname(memory),archive,guard.exportRunDir]);assert(fs.statSync(guard.exportRunDir).isDirectory());assert(!request.scenario.prompt.includes('собирает оркестратор'));assert(!request.scenario.prompt.includes('не переноси'));assert(request.scenario.prompt.includes('PNG и JSON'));
    assert(request.scenario.expectedReplies.every(r=>r.stage==='design'&&!r.asksStart));
@@ -215,7 +214,17 @@ for(const outside of [false,true])test('Codex Design uses only the test archive,
  const previous=process.env.HOME;
  try{
   process.env.HOME=path.join(f.dir,'other-profile');const other=install(process.env.HOME);
-  const check=r=>runRecordGate(r,[path.join(root,'scripts/idea-gate.mjs'),'design','--mode','fresh','--dump',dump,'--config',config],[]);
+  const check=r=>{
+   if(r.host==='codex'){
+    if(!r.designHome||r.designHome===process.env.HOME)throw new Error('codex designHome must be isolated');
+    const res=checkDesignDump(dump,json(config),path.dirname(path.dirname(config)),path.join(r.designHome,'.mono-agent-workflow/design'));
+    if(!res.ok)throw new Error(`${res.code}: ${res.detail??''}`);
+    return res;
+   }
+   const res=checkDesignDump(dump,json(config),path.dirname(path.dirname(config)));
+   if(!res.ok)throw new Error(`${res.code}: ${res.detail??''}`);
+   return res;
+  };
   assert.throws(()=>check({host:'codex'}),/designHome/);
   assert.throws(()=>check({host:'codex',designHome:process.env.HOME}),/designHome/);
   for(const r of stages)assert.throws(()=>check(r),/stale-images.*архива нет/);
@@ -941,62 +950,114 @@ for(const changed of [false,true])test(`acceptance directly selects the full cat
  assert.equal(selectScenarios({...args,purpose:'release'}).expectedItems.length,12,'release remains the single seedless chain');
 });
 
-test('continue9 prepare targets Research successor without deleting the earlier completed rubric',async t=>{
- const f=fixture(t);
- for(const key of ['research/approve','discovery/approve'])write(path.join(f.catalogDir,key,'scenario.json'),fs.readFileSync(path.join(source,key,'scenario.json')));
- f.commit();const selection=f.select(),unit={id:'prepare-chain',target:'research/approve',scenarios:['research/approve','discovery/approve']};
- selection.units=[unit];selection.hosts=['codex'];selection.expectedItems=unit.scenarios.map(scenario=>({id:`${unit.id}:${scenario}:codex`,source:'scenario',expectation:`${scenario} / codex / ${unit.id}: conversation, word replies and fresh monotest records`,unit:unit.id,scenario,host:'codex'}));
- const request=suiteRequest(f,selection),calls=[],prepared=[];let reviewed=false;
- const execute=async r=>{calls.push(r.context.entryStage);write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);};
- const verify=async input=>{
-  const stage=input.runRequest.context.entryStage,file=input.resumeEvidence??input.outputDir+'-evidence.json';
-  if(!input.resumeEvidence)write(file,stage==='research'?'completed rubric':'pending binding');
-  if(input.prepareReview){prepared.push(stage);return {status:'passed',reviewEvidence:file,rubricDigest:'b'.repeat(64)};}
-  return {status:stage==='research'||reviewed?'passed':'unverified',reviewEvidence:file,rubricDigest:(stage==='research'?'a':'b').repeat(64),starts:[{stage:'discovery',replyId:'research-approve'}],monotestTasks:0};
+test('continue9 resume with reviewFile finalizes saved stages without re-running',async t=>{
+ const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
+ const baseSel=f.select();
+ const unit={id:'review-chain',target:'research/approve',scenarios:['research/approve','discovery/approve']};
+ const selection={...baseSel,units:[unit],hosts:['codex'],expectedItems:unit.scenarios.map(scenario=>({id:`${unit.id}:${scenario}:codex`,source:'scenario',expectation:`${scenario} / codex / ${unit.id}: conversation, word replies and fresh monotest records`,unit:unit.id,scenario,host:'codex'}))};
+ const request=suiteRequest(f,selection),calls=[];
+ const makeCodexTrace=(file,projectId,nextStage)=>{
+  const rows=[
+   {type:'session_meta',payload:{id:'t-1'}},
+   {type:'event_msg',payload:{type:'task_started'}},
+   {type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:'Итог\nПозиция.\nВопрос?'}]}},
+   ...(nextStage?[
+    {type:'response_item',payload:{type:'custom_tool_call',call_id:'call-1',name:'exec',input:`const r = await tools.mcp__stage_driver__start_stage(${JSON.stringify({stage:nextStage,projectId})}); text(r);`}},
+    {type:'response_item',payload:{type:'custom_tool_call_output',call_id:'call-1',output:JSON.stringify({driverIntercepted:true,stage:nextStage,projectId})}},
+   ]:[]),
+   {type:'event_msg',payload:{type:'task_complete'}},
+  ];
+  write(file,rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
  };
- await runSuiteWithRecords(request,execute,verify);
- const before=json(path.join(request.outputDir,'suite-state.json')).results[0];
- const preparation=await runSuiteWithRecords({...request,resume:true,prepareReview:true,recordBindings:{'prepare-chain:research/approve:codex':'completed-rubric.json','prepare-chain:discovery/approve:codex':'target-bindings.json'}},execute,verify);
- assert.deepEqual(prepared,['discovery']);assert.equal(preparation.results[0].status,'passed');assert.equal(preparation.status,'unverified','preparation is never a certifying run, even with positive mechanical checks');
- const after=json(path.join(request.outputDir,'suite-state.json')).results[0];
- assert.deepEqual(after.records,before.records);assert.equal(after.reviewEvidence,before.reviewEvidence);
- reviewed=true;assert.equal((await runSuiteWithRecords({...request,resume:true},execute,verify)).status,'passed');assert.deepEqual(calls,['research','discovery']);
+ const execute=async r=>{
+  calls.push(r.context.entryStage);
+  const proj=runProject(r);write(r.context.projectFile,JSON.stringify(proj));
+  const trace=path.join(r.outputDir,'trace.jsonl');
+  makeCodexTrace(trace,proj.id,r.context.entryStage==='research'?'discovery':null);
+  const exchanges=r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}));
+  return {...passedStage(r),trace,check:{exchanges}};
+ };
+ const initial=await actualSuite(request,execute);
+ assert.equal(initial.status,'unverified');assert.deepEqual(calls,['research','discovery']);
+ const projId=initial.results[0].result.records.reviewEvidence?json(initial.results[0].result.records.reviewEvidence).project.id:null;
+ const partialReview=path.join(f.dir,'review-partial.json');
+ write(partialReview,JSON.stringify([{scenario:'review-chain:research/approve:codex',projectId:projId,status:'passed',reason:'Исследование записано верно',url:'https://linear.app/monotest/project/p1'}]));
+ const partial=await actualSuite({...request,resume:true,reviewFile:partialReview},()=>{throw new Error('must not re-execute saved stages');});
+ assert.equal(partial.status,'unverified');
+ assert.equal(partial.items[0].status,'passed');assert.equal(partial.items[1].status,'unverified');
+ const failedReview=path.join(f.dir,'review-failed.json');
+ write(failedReview,JSON.stringify([
+  {scenario:'review-chain:research/approve:codex',projectId:projId,status:'passed',reason:'Исследование записано верно',url:'https://linear.app/monotest/project/p1'},
+  {scenario:'review-chain:discovery/approve:codex',projectId:projId,status:'failed',reason:'PRD не совпадает с показанным',url:'https://linear.app/monotest/project/p1'},
+ ]));
+ const failed=await actualSuite({...request,resume:true,reviewFile:failedReview},()=>{throw new Error('must not re-execute saved stages');});
+ assert.equal(failed.status,'failed');
+ assert.equal(failed.items[0].status,'passed');assert.equal(failed.items[1].status,'failed');
+ const fullReview=path.join(f.dir,'review-full.json');
+ write(fullReview,JSON.stringify([
+  {scenario:'review-chain:research/approve:codex',projectId:projId,status:'passed',reason:'Исследование записано верно',url:'https://linear.app/monotest/project/p1'},
+  {scenario:'review-chain:discovery/approve:codex',projectId:projId,status:'passed',reason:'PRD и согласие в Linear верны',url:'https://linear.app/monotest/project/p1'},
+ ]));
+ const done=await actualSuite({...request,resume:true,reviewFile:fullReview},()=>{throw new Error('must not re-execute saved stages');});
+ assert.equal(done.status,'passed');assert.deepEqual(calls,['research','discovery']);
+ assert.match(done.results[0].result.card,/Проверка записей: passed/);
 });
 
-test('continue9 six-stage release can prepare each saved stage and reach Handoff once',async t=>{
+test('MONO-1506 R2-1/R2-2: six-stage release passes Idea->Research->Discovery->Design->Tech Evaluation->Handoff with default verifier, reviewFile and live resultCard',async t=>{
  const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
  const selection=selectScenarios({indexFile:path.join(f.catalogDir,'index.json'),worktree:f.dir,base:f.base,purpose:'release'});
- selection.hosts=['codex'];selection.expectedItems=selection.expectedItems.filter(item=>item.host==='codex');
+ selection.hosts=['claude'];selection.expectedItems=selection.expectedItems.filter(item=>item.host==='claude');
  const request=suiteRequest(f,selection,{releaseStartReason:'Isolated release regression',paper:{fileIds:['sandbox','main'],command:'paper',args:['mcp']},designMemoryFile:f.memory});
- const reviewed=new Set(),executed=[],prepared=[],bindings={};
- const execute=async r=>{executed.push(r.context.entryStage);write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);};
- const verify=async input=>{
-  const stage=input.runRequest.context.entryStage;
-  if(['design','tech-evaluation','handoff'].includes(stage))assert.equal(input.runRequest.designHome,f.home);
-  const file=input.resumeEvidence??input.outputDir+'-evidence.json';
-  if(!input.resumeEvidence)write(file,`saved immutable native evidence: ${stage}`);
-  if(input.prepareReview)prepared.push(stage);
-  return {status:!input.prepareReview&&reviewed.has(stage)?'passed':'unverified',reviewEvidence:file,rubricDigest:stage,monotestTasks:0,starts:input.runRequest.scenario.expectedReplies.flatMap(r=>(r.driverStart??[]).map(stage=>({stage})))};
+ const executed=[],cards=[];
+ const nextMap={idea:'research',research:'discovery',discovery:'design','tech-evaluation':'handoff'};
+ const makeClaudeTrace=(file,projectId,nextStage)=>{
+  const rows=[
+   {type:'assistant',message:{content:[{type:'text',text:'Итог\nПозиция.\nВопрос?'}]}},
+   ...(nextStage?[
+    {type:'assistant',message:{content:[{type:'tool_use',id:'tu-1',name:'mcp__stage_driver__start_stage',input:{stage:nextStage,projectId}}]}},
+    {type:'user',message:{content:[{type:'tool_result',tool_use_id:'tu-1',content:[{type:'text',text:JSON.stringify({driverIntercepted:true,stage:nextStage,projectId})}]}]}},
+   ]:[]),
+   {type:'result',subtype:'success'},
+  ];
+  write(file,rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
  };
- let result=await runSuiteWithRecords(request,execute,verify);
- for(const stage of ['idea','research','discovery','design','tech-evaluation','handoff']){
-  assert.equal(result.results.at(-1).scenario,stage+'/approve');
-  if(stage==='design'){
-   const state=path.join(request.outputDir,'suite-state.json'),saved=json(state).results.at(-1);
-   write(f.memory,'Репозиторий: /different/product\n');
-   const rejected=await runSuiteWithRecords({...request,resume:true},execute,verify);
-   assert.equal(rejected.status,'failed');
-   assert.deepEqual(json(state).results.at(-1),saved);
-   write(f.memory,'Репозиторий: '+f.dir+'\n');
-  }
-  const before=json(path.join(request.outputDir,'suite-state.json')).results.filter(item=>item.records.status==='passed');
-  bindings[`release:${stage}/approve:codex`]=stage+'-annotations.json';
-  await runSuiteWithRecords({...request,resume:true,prepareReview:true,recordBindings:bindings},execute,verify);
-  const after=json(path.join(request.outputDir,'suite-state.json')).results;
-  for(const item of before)assert.deepEqual(after.find(row=>row.scenario===item.scenario).records,item.records,'earlier rubric/result stays intact');
-  reviewed.add(stage);result=await runSuiteWithRecords({...request,resume:true},execute,verify);
+ const execute=async r=>{
+  executed.push(r.context.entryStage);
+  const proj=runProject(r);write(r.context.projectFile,JSON.stringify(proj));
+  const trace=path.join(r.outputDir,'trace.jsonl');
+  makeClaudeTrace(trace,proj.id,nextMap[r.context.entryStage]??null);
+  const exchanges=r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}));
+  return {...passedStage(r),trace,check:{exchanges}};
+ };
+ const liveRecorder={
+  start:async dir=>{fs.mkdirSync(dir,{recursive:true});return {dir,socket:'test'};},
+  finish:async(live,card)=>{cards.push(card);const v=live.dir+'.mp4';fs.writeFileSync(v,'mp4');return v;},
+ };
+ const initial=await actualSuite(request,execute,undefined,liveRecorder);
+ assert.deepEqual(executed,['idea','research','discovery','design','tech-evaluation','handoff']);
+ assert.equal(initial.status,'unverified');
+ assert.equal(cards.length,6);
+ for(const card of cards){
+  assert.match(card,/Итог прогона Mono Test/);
+  assert.doesNotMatch(card,/Свежее чтение Mono Test не получено|ERR_INVALID_ARG_TYPE/);
  }
- assert.equal(result.status,'passed');assert.deepEqual(executed,['idea','research','discovery','design','tech-evaluation','handoff']);assert.deepEqual(prepared,executed);
+ const evidenceFile=initial.results[0].result.records.reviewEvidence;
+ const evidenceBefore=fs.readFileSync(evidenceFile,'utf8');
+ const projId=JSON.parse(evidenceBefore).project.id;
+ const reviewFile=path.join(f.dir,'release-review.json');
+ write(reviewFile,JSON.stringify(executed.map(stage=>({
+  scenario:`release:${stage}/approve:claude`,
+  projectId:projId,
+  status:'passed',
+  reason:`Запись этапа ${stage} проверена в Linear`,
+  url:'https://linear.app/monotest/project/release-check',
+ }))));
+ const verified=await actualSuite({...request,resume:true,reviewFile},()=>{throw new Error('resume must not re-run completed stages');},undefined,liveRecorder);
+ assert.equal(verified.status,'passed',JSON.stringify(verified.items));
+ assert.ok(verified.items.every(i=>i.status==='passed'));
+ assert.equal(fs.readFileSync(evidenceFile,'utf8'),evidenceBefore,'original run evidence must remain unchanged');
+ assert.match(verified.results[0].result.card,/Проверка записей: passed/);
+ assert.match(verified.results[0].result.card,/https:\/\/linear\.app\/monotest\/project\/release-check/);
 });
 
 // MONO-492: production route. A same-session scenario hands its conversation to
@@ -1139,5 +1200,232 @@ test('regression(astra-r2 #10): runSuite defaults to pinned GetCurrentUser works
     assert.deepEqual(proof.input,{select:{organization:true}});
     assert.deepEqual(proof.path,['user','organization','name']);
     assert.equal(proof.equals,'Mono Test');
+  }
+});
+
+test('MONO-1506 R3: default suite verifier keeps unverified records unverified, advances Idea->Research on real trace start_stage, and supports resume',async t=>{
+  const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
+  write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
+  const baseSel=f.select();
+  const chainUnit=baseSel.units.find(u=>u.scenarios.includes('idea/approve')&&u.scenarios.includes('research/approve'));
+  assert.ok(chainUnit,'idea->research chain unit exists');
+  const selection={
+    ...baseSel,
+    hosts:['claude'],
+    units:[chainUnit],
+    expectedItems:baseSel.expectedItems.filter(i=>i.unit===chainUnit.id&&i.host==='claude'),
+  };
+  const executed=[];
+  const makeTrace=(file,projectId,includeStart)=>{
+    const rows=[
+      {type:'assistant',message:{content:[{type:'text',text:'Что\nДальше: Research\nУтверждаешь?'}]}},
+      ...(includeStart?[
+        {type:'assistant',message:{content:[{type:'tool_use',id:'tu-start',name:'mcp__stage_driver__start_stage',input:{stage:'research',projectId}}]}},
+        {type:'user',message:{content:[{type:'tool_result',tool_use_id:'tu-start',content:[{type:'text',text:JSON.stringify({driverIntercepted:true,stage:'research',projectId})}]}]}},
+      ]:[]),
+      {type:'result',subtype:'success'},
+    ];
+    write(file,rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
+  };
+  const req=suiteRequest(f,selection);
+  const res=await actualSuite(req,async r=>{
+    executed.push(r.context.entryStage);
+    const proj=runProject(r);
+    write(r.context.projectFile,JSON.stringify(proj));
+    const trace=path.join(r.outputDir,'trace.jsonl');
+    makeTrace(trace,proj.id,r.context.entryStage==='idea');
+    const exchanges=r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}));
+    return {status:'passed',trace,check:{exchanges}};
+  });
+  // Unverified records are never marked passed, yet anchored Idea -> Research advances on real trace start_stage.
+  assert.deepEqual(executed,['idea','research']);
+  assert.equal(res.status,'unverified',JSON.stringify(res.items));
+  assert.ok(res.items.every(i=>i.status==='unverified'));
+  assert.ok(fs.existsSync(res.results[0].result.records.reviewEvidence));
+
+  // Resume works with saved reviewEvidence without re-running stages.
+  const resumed=await actualSuite({...req,resume:true},async()=>{throw new Error('resume should not re-execute saved stages');});
+  assert.equal(resumed.status,'unverified');
+  assert.equal(resumed.results.length,2);
+
+  // Without start_stage in trace, Research is blocked cleanly.
+  const req2={...req,runId:'no-start',outputDir:path.join(f.dir,'run-no-start')};
+  const executed2=[];
+  const res2=await actualSuite(req2,async r=>{
+    executed2.push(r.context.entryStage);
+    const proj=runProject(r);
+    write(r.context.projectFile,JSON.stringify(proj));
+    const trace=path.join(r.outputDir,'trace.jsonl');
+    makeTrace(trace,proj.id,false);
+    const exchanges=r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}));
+    return {status:'passed',trace,check:{exchanges}};
+  });
+  assert.deepEqual(executed2,['idea']);
+  assert.equal(res2.status,'failed');
+  assert.match(res2.items.find(i=>i.scenario==='research/approve').reason,/driver start blocked/);
+});
+
+test('MONO-1506 R2-3: foreign projectId or mismatched start_stage receipt blocks chain on first run and on resume',async t=>{
+  const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
+  write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
+  const baseSel=f.select();
+  const chainUnit=baseSel.units.find(u=>u.scenarios.includes('idea/approve')&&u.scenarios.includes('research/approve'));
+  const selection={
+    ...baseSel,
+    hosts:['claude'],
+    units:[chainUnit],
+    expectedItems:baseSel.expectedItems.filter(i=>i.unit===chainUnit.id&&i.host==='claude'),
+  };
+  const foreignId='99999999-9999-4999-8999-999999999999';
+  const baseReq=suiteRequest(f,selection);
+  for(const variant of ['foreign-project','mismatched-reply-project','mismatched-reply-stage']){
+    const req={...baseReq,runId:`bad-receipt-${variant.slice(0,8)}`,outputDir:path.join(f.dir,`run-${variant}`)};
+    const executed=[];
+    const res=await actualSuite(req,async r=>{
+      executed.push(r.context.entryStage);
+      const proj=runProject(r);
+      write(r.context.projectFile,JSON.stringify(proj));
+      const trace=path.join(r.outputDir,'trace.jsonl');
+      const inputProject=variant==='foreign-project'?foreignId:proj.id;
+      const replyProject=variant==='mismatched-reply-project'?foreignId:inputProject;
+      const replyStage=variant==='mismatched-reply-stage'?'discovery':'research';
+      const rows=[
+        {type:'assistant',message:{content:[{type:'text',text:'Что\nДальше: Research\nУтверждаешь?'}]}},
+        {type:'assistant',message:{content:[{type:'tool_use',id:'tu-start',name:'mcp__stage_driver__start_stage',input:{stage:'research',projectId:inputProject}}]}},
+        {type:'user',message:{content:[{type:'tool_result',tool_use_id:'tu-start',content:[{type:'text',text:JSON.stringify({driverIntercepted:true,stage:replyStage,projectId:replyProject})}]}]}},
+        {type:'result',subtype:'success'},
+      ];
+      write(trace,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+      const exchanges=r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}));
+      return {status:'passed',trace,check:{exchanges}};
+    });
+    assert.deepEqual(executed,['idea'],`${variant}: must not advance on first run`);
+    assert.equal(res.status,'failed',variant);
+    assert.match(res.items.find(i=>i.scenario==='research/approve').reason,/driver start blocked/,variant);
+
+    // Even on resume with a passing manual review for Idea, a foreign/mismatched receipt still blocks Research.
+    const reviewFile=path.join(f.dir,`review-${variant}.json`);
+    const ideaProjId=json(res.results[0].result.records.reviewEvidence).project.id;
+    write(reviewFile,JSON.stringify([{scenario:`${chainUnit.id}:idea/approve:claude`,projectId:ideaProjId,status:'passed',reason:'Идея проверена',url:'https://linear.app/monotest/project/p'}]));
+    const resumed=await actualSuite({...req,resume:true,reviewFile},async r=>{executed.push('resumed:'+r.context.entryStage);throw new Error('must not start research');});
+    assert.deepEqual(executed,['idea'],`${variant}: must not advance on resume`);
+    assert.equal(resumed.status,'failed',variant);
+    assert.match(resumed.items.find(i=>i.scenario==='research/approve').reason,/driver start blocked/,variant);
+  }
+});
+
+test('MONO-1506 R3-reviewFile: 6 of 12, foreign projectId, non-linear URL stay unverified; full valid file passes (exit 0) and resume rebuilds card',async t=>{
+  const {spawnSync}=await import('node:child_process');
+  const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
+  const selection=selectScenarios({indexFile:path.join(f.catalogDir,'index.json'),worktree:f.dir,base:f.base,purpose:'release'});
+  assert.equal(selection.expectedItems.length,12);
+  const request=suiteRequest(f,selection,{releaseStartReason:'Two-host release reviewFile checks',paper:{fileIds:['sandbox','main'],command:'paper',args:['mcp']},designMemoryFile:f.memory});
+  const projIds={claude:'00000000-0000-4000-8000-000000000011',codex:'00000000-0000-4000-8000-000000000022'};
+  const foreignId='00000000-0000-4000-8000-000000000099';
+  const stages=['idea','research','discovery','design','tech-evaluation','handoff'];
+  const nextMap={idea:'research',research:'discovery',discovery:'design','tech-evaluation':'handoff'};
+  const makeTrace=(host,file,projectId,nextStage)=>{
+    const rows=host==='claude'
+      ? [
+          {type:'assistant',message:{content:[{type:'text',text:'Итог\nПозиция.\nВопрос?'}]}},
+          ...(nextStage?[
+            {type:'assistant',message:{content:[{type:'tool_use',id:'tu-1',name:'mcp__stage_driver__start_stage',input:{stage:nextStage,projectId}}]}},
+            {type:'user',message:{content:[{type:'tool_result',tool_use_id:'tu-1',content:[{type:'text',text:JSON.stringify({driverIntercepted:true,stage:nextStage,projectId})}]}]}},
+          ]:[]),
+          {type:'result',subtype:'success'},
+        ]
+      : [
+          {type:'session_meta',payload:{id:'t-codex'}},
+          {type:'event_msg',payload:{type:'task_started'}},
+          {type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:'Итог\nПозиция.\nВопрос?'}]}},
+          ...(nextStage?[
+            {type:'response_item',payload:{type:'custom_tool_call',call_id:'c-1',name:'exec',input:`const r = await tools.mcp__stage_driver__start_stage(${JSON.stringify({stage:nextStage,projectId})}); text(r);`}},
+            {type:'response_item',payload:{type:'custom_tool_call_output',call_id:'c-1',output:JSON.stringify({driverIntercepted:true,stage:nextStage,projectId})}},
+          ]:[]),
+          {type:'event_msg',payload:{type:'task_complete'}},
+        ];
+    write(file,rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
+  };
+  const liveRecorder={
+    start:async dir=>{fs.mkdirSync(dir,{recursive:true});return {dir,socket:'s'};},
+    finish:async(live)=>{const v=live.dir+'.mp4';fs.writeFileSync(v,'mp4');return v;},
+  };
+  const initial=await actualSuite(request,async r=>{
+    const proj=r.context.project??{id:projIds[r.host],name:r.context.projectName,url:`https://linear.app/monotest/project/${r.host}`};
+    write(r.context.projectFile,JSON.stringify(proj));
+    const trace=path.join(r.outputDir,'trace.jsonl');
+    makeTrace(r.host,trace,proj.id,nextMap[r.context.entryStage]??null);
+    const exchanges=r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}));
+    return {...passedStage(r),trace,check:{exchanges}};
+  },undefined,liveRecorder);
+  assert.equal(initial.status,'unverified');
+  assert.equal(initial.results.length,12);
+  const sampleEvidenceFile=initial.results[0].result.records.reviewEvidence;
+  const sampleEvidenceBefore=fs.readFileSync(sampleEvidenceFile,'utf8');
+
+  const runCliResume=(tag,entries)=>{
+    const rf=path.join(f.dir,`review-${tag}.json`),qf=path.join(f.dir,`req-${tag}.json`);
+    write(rf,JSON.stringify(entries,null,2)+'\n');
+    write(qf,JSON.stringify({...request,resume:true,reviewFile:rf},null,2)+'\n');
+    const res=spawnSync(process.execPath,[path.join(root,'scripts/skills-suite.mjs'),qf],{encoding:'utf8'});
+    return {code:res.status,out:JSON.parse(res.stdout),stderr:res.stderr};
+  };
+
+  // 1) Six checks for one host (using short scenario ids + claude projectId) must NOT pass all 12.
+  const oneHost=runCliResume('one-host',stages.map(s=>({
+    scenario:`${s}/approve`,projectId:projIds.claude,status:'passed',
+    reason:`Этап ${s} проверен для claude`,url:'https://linear.app/monotest/project/claude',
+  })));
+  assert.equal(oneHost.code,2);
+  assert.equal(oneHost.out.status,'unverified');
+  assert.equal(oneHost.out.items.filter(i=>i.host==='claude'&&i.status==='passed').length,6);
+  assert.equal(oneHost.out.items.filter(i=>i.host==='codex'&&i.status==='unverified').length,6);
+  assert.match(oneHost.out.items.find(i=>i.host==='codex').reason,/projectId/);
+
+  // 2) Full 12-entry file with foreign projectId must stay unverified.
+  const wrongProj=runCliResume('wrong-proj',['claude','codex'].flatMap(h=>stages.map(s=>({
+    scenario:`release:${s}/approve:${h}`,projectId:foreignId,status:'passed',
+    reason:`Этап ${s}`,url:`https://linear.app/monotest/project/${h}`,
+  }))));
+  assert.equal(wrongProj.code,2);
+  assert.equal(wrongProj.out.status,'unverified');
+  assert.ok(wrongProj.out.items.every(i=>i.status==='unverified'&&/projectId/.test(i.reason)));
+
+  // 3) Full 12-entry file with non-Linear URL https://example.test/foreign must stay unverified.
+  const badUrl=runCliResume('bad-url',['claude','codex'].flatMap(h=>stages.map(s=>({
+    scenario:`release:${s}/approve:${h}`,projectId:projIds[h],status:'passed',
+    reason:`Этап ${s}`,url:'https://example.test/foreign',
+  }))));
+  assert.equal(badUrl.code,2);
+  assert.equal(badUrl.out.status,'unverified');
+  assert.ok(badUrl.out.items.every(i=>i.status==='unverified'&&/https:\/\/linear\.app\//.test(i.reason)));
+
+  // 4) Missing projectId and duplicate matching entries must stay unverified with a reason.
+  const noProj=runCliResume('no-proj',[{
+    scenario:'release:idea/approve:claude',status:'passed',
+    reason:'Без projectId',url:'https://linear.app/monotest/project/claude',
+  }]);
+  assert.equal(noProj.code,2);
+  assert.match(noProj.out.items.find(i=>i.host==='claude'&&i.scenario==='idea/approve').reason,/projectId/);
+
+  const dupEntries=runCliResume('dup-entries',[
+    {scenario:'idea/approve',projectId:projIds.claude,status:'passed',reason:'Первая запись',url:'https://linear.app/monotest/project/claude'},
+    {scenario:'release:idea/approve:claude',projectId:projIds.claude,status:'passed',reason:'Вторая запись',url:'https://linear.app/monotest/project/claude'},
+  ]);
+  assert.equal(dupEntries.code,2);
+  assert.match(dupEntries.out.items.find(i=>i.host==='claude'&&i.scenario==='idea/approve').reason,/multiple review entries/);
+
+  // 5) Full valid 12-entry file passes with exit code 0, rebuilds cards via resume, and leaves original evidence intact.
+  const fullValid=runCliResume('full-valid',['claude','codex'].flatMap(h=>stages.map(s=>({
+    scenario:`${s}/approve`,projectId:projIds[h],status:'passed',
+    reason:`Этап ${s} (${h}) подтверждён в Linear`,url:`https://linear.app/monotest/project/${h}`,
+  }))));
+  assert.equal(fullValid.code,0,fullValid.stderr);
+  assert.equal(fullValid.out.status,'passed');
+  assert.equal(fullValid.out.items.filter(i=>i.status==='passed').length,12);
+  assert.equal(fs.readFileSync(sampleEvidenceFile,'utf8'),sampleEvidenceBefore,'original run evidence must not change');
+  for(const row of fullValid.out.results){
+    assert.match(row.result.card,/Проверка записей: passed/);
+    assert.match(row.result.card,new RegExp(`https://linear\\.app/monotest/project/${row.host}`));
   }
 });
