@@ -69,12 +69,12 @@ priv fn verify_place_target(target: PlaceTarget, prior: PlaceOutcome, ctx: Place
     if prior.warning.is_some() { return prior.clone() }
     match target.kind {
         "codex" => codex_verify(target, ctx),
-        "antigravity" => agy_verify(target, ctx),
+        "antigravity" => if prior.verified { prior.clone() } else { agy_verify(target, ctx) },
         _ => prior.clone(),
     }
 }
 
-priv fn apply_remote_machines(ctx: PlaceContext, is_install: bool) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn apply_remote_machines(ctx: PlaceContext, is_install: bool) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     run_remote_machines_with_timeout(ctx, is_install, REMOTE_SSH_TIMEOUT_MS)
 }
 
@@ -586,7 +586,7 @@ priv fn delegate_to_version(target_ver: str, mh: str, base_url: str, strict_http
     cmd.env = .Some(child_env)
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { e => fail mono_kit.io_err(e) }
     defer { let _ = try std.sys.Signals.close(move watcher) }
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail mono_kit.io_err(e) }
     loop {
         if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) { child.abort(); return 128u8 + sig.number().to_u8() }
         match (try child.wait_within(50_000_000u64)) {
@@ -682,6 +682,8 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
 
     let (target_ver, base_url, strict_https) = ("", DEFAULT_RELEASE_BASE_URL, true)
     let custom_base_url: Option<str> = .None
+    let skip_agy = args.antigravity == .Some(false)
+    let include_agy = false
     if is_install {
         let self_ver = resolve_version()
         target_ver = match args.version {
@@ -690,20 +692,23 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
         }
         if args.base_url is .Some(u) { base_url = validate_base_url(u, false)?; strict_https = false; custom_base_url = .Some(base_url.clone()) }
         else if std.sys.Env.var("MONO_RELEASE_BASE_URL") is .Some(u) { let t = u.trim(); if !t.is_empty() { base_url = validate_base_url(t, false)?; strict_https = false; custom_base_url = .Some(base_url.clone()) } }
-        if self_ver != target_ver { return delegate_to_version(target_ver, mh, base_url, strict_https, raw_args)? }
-    } else if std.sys.Env.var("MONO_RELEASE_BASE_URL") is .Some(u) {
-        let t = u.trim()
-        if !t.is_empty() { custom_base_url = .Some(validate_base_url(t, false)?) }
-    }
-
-    let skip_agy = args.antigravity == .Some(false)
-    let include_agy = if is_install {
-        match args.antigravity {
+        include_agy = match args.antigravity {
             .Some(true) => true,
             .Some(false) => false,
             .None => prompt_agy_first_install(home),
         }
-    } else { false }
+        if self_ver != target_ver {
+            let child_args: Vec<str> = []
+            for a in raw_args { child_args.push(a.clone()) }
+            if args.antigravity.is_none() && !agy_is_installed(home) && agy_is_available(home) {
+                child_args.push(if include_agy { "--antigravity" } else { "--no-antigravity" })
+            }
+            return delegate_to_version(target_ver, mh, base_url, strict_https, child_args)?
+        }
+    } else if std.sys.Env.var("MONO_RELEASE_BASE_URL") is .Some(u) {
+        let t = u.trim()
+        if !t.is_empty() { custom_base_url = .Some(validate_base_url(t, false)?) }
+    }
 
     let probe = PlaceContext { home: home.clone(), mono_home: mh.clone(), releases_root: releases_root.clone(), pointer_path: pointer_path.clone(), pack_root: "", version: target_ver.clone(), commit: "", is_legacy_target: false, codex_home_override: args.codex_home.clone(), include_agy, skip_agy, base_url: custom_base_url.clone() }
     let plan = collect_place_plans(probe)
@@ -832,6 +837,12 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
             .Err(e) => { revert_applied_places(cmd, applied, ctx); fail e },
         }
     }
+    if applied.is_empty() {
+        let stop_reason = if warnings.is_empty() { "ни одно место установки не подтвердило версию ${manifest.version}" } else { std.text.join(warnings, "; ") }
+        log_step(cmd, "остановлено: $stop_reason")
+        emit_report("stopped", manifest.version, manifest.commit, raw_outcomes, stop_reason, [])?
+        return 1u8
+    }
     log_step(cmd, "переключаем указатель current.json…")
     let (cas_seq, cas_commit): (Option<u64>, Option<str>) = if is_install { (.None, .None) } else { (cur_snap.seq, cur_snap.commit) }
     if (try with_pointer_lock(releases_root, || { switch_pointer_locked(releases_root, manifest, real_pack, cas_seq, cas_commit)? })) is .Err(e) {
@@ -859,6 +870,11 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     }
     let remote = apply_remote_machines(ctx, is_install)
     for ms in remote.summaries { log_step(cmd, "компьютер $ms") }
+    if !is_install && remote.exit_code != 0u8 {
+        let retry_hint = "не все компьютеры получили откат; чтобы повторить на ту же версию, выполните `mono rollback --version ${manifest.version}`"
+        log_step(cmd, retry_hint)
+        warnings.push(move retry_hint)
+    }
     log_step(cmd, "готово: Mono ${manifest.version} (${manifest.commit[0u64..12u64]}) → ${std.text.join(place_labels, ", ")}.")
     emit_report(if is_install { "installed" } else { "rolled-back" }, manifest.version, manifest.commit, outcomes, std.text.join(warnings, "; "), remote.machines)?
     if remote.exit_code != 0u8 { return remote.exit_code }

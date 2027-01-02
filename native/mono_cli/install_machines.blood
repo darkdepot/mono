@@ -35,20 +35,24 @@ pub fn shell_quote(value: str) -> str {
     "'$escaped'"
 }
 
+priv fn legacy_skip_step(arg: str) -> u64 {
+    for flag in ["--root", "--config", "--watcher-config"] {
+        if arg == flag { return 2u64 }
+        if arg.starts_with("$flag=") { return 1u64 }
+    }
+    0u64
+}
+
 pub fn filter_machine_args(raw_args: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let i: u64 = 0u64
     while i < raw_args.len() {
-        let a = raw_args[i]
-        if a == "--root" || a == "--config" || a == "--watcher-config" {
-            i = if i + 1u64 < raw_args.len() { i + 2u64 } else { i + 1u64 }
+        let step = legacy_skip_step(raw_args[i])
+        if step > 0u64 {
+            i = std.num.min(i + step, raw_args.len())
             continue
         }
-        if a.starts_with("--root=") || a.starts_with("--config=") || a.starts_with("--watcher-config=") {
-            i = i + 1u64
-            continue
-        }
-        out.push(a.clone())
+        out.push(raw_args[i].clone())
         i = i + 1u64
     }
     out
@@ -157,7 +161,7 @@ pub fn build_remote_script(
     while launcher_src.contains(delim) { delim = "${delim}_X" }
     let b = std.text.Builder.new()
     b.push_str("set -eu\n")
-    b.push_str("unset MONO_INSTALL_DELEGATED || :\n")
+    b.push_str("unset MONO_BIN MONO_INSTALL_DELEGATED || :\n")
     b.push_str("export $LOCAL_ONLY_ENV=1\n")
     b.push_str("export MONO_RELEASE_ONLY=1\n")
     b.push_str("export MONO_VERSION=${shell_quote(launcher_ver)}\n")
@@ -180,11 +184,9 @@ pub fn build_remote_script(
     if is_install {
         b.push_str("install --version ${shell_quote(ctx.version)}")
         if ctx.include_agy { b.push_str(" --antigravity") }
-        if ctx.skip_agy { b.push_str(" --no-antigravity") }
         if ctx.base_url is .Some(u) { b.push_str(" --base-url ${shell_quote(u)}") }
     } else {
         b.push_str("rollback --commit ${shell_quote(ctx.commit)}")
-        if ctx.skip_agy { b.push_str(" --no-antigravity") }
     }
     for arg in filter_machine_args(machine.args) {
         b.push_str(" ${shell_quote(arg)}")
@@ -313,13 +315,33 @@ priv fn parse_remote_output(
     failed_remote(name, reason)
 }
 
+priv struct ConcurrentRunResult {
+    rows: Vec<MachineReportRow>,
+    signal_exit: Option<u8>,
+}
+
+priv fn abort_all_active(move active: Vec<ActiveRemote>, mut results: Vec<Option<MachineReportRow>>, reason: str) needs { std.sys.Process } {
+    std.Vec.drain_with(move active, |move item| {
+        let ActiveRemote { idx, name, child, .. } = move item
+        child.abort()
+        results[idx] = .Some(failed_remote(name, reason))
+    })
+}
+
 priv fn run_remote_jobs_concurrent(
     jobs: Vec<RemoteJob>,
     timeout_ms: u64,
-) -> Vec<MachineReportRow> needs { std.sys.Process, std.sys.Clock } {
+) -> ConcurrentRunResult needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let total = jobs.len()
     let results: Vec<Option<MachineReportRow>> = []
     for _ in 0u64..total { results.push(.None) }
+    let watcher_opt: Option<std.sys.SignalWatcher> = (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])).ok()
+    defer {
+        match move watcher_opt {
+            .Some(w) => if (try std.sys.Signals.close(move w)) is .Err(_) { () },
+            .None => (),
+        }
+    }
     let active: Vec<ActiveRemote> = []
     for idx in 0u64..total {
         let job = jobs[idx]
@@ -344,8 +366,18 @@ priv fn run_remote_jobs_concurrent(
             .Err(e) => results[idx] = .Some(failed_remote(job.name, "не удалось запустить ssh: ${e.kind.message()}")),
         }
     }
+    let signal_exit: Option<u8> = .None
     let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     while !active.is_empty() {
+        if watcher_opt is .Some(w) {
+            if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(sig)) {
+                let code = 128u8 + sig.number().to_u8()
+                signal_exit = .Some(code)
+                abort_all_active(move active, mut results, "прервано сигналом ${sig.number()}")
+                active = []
+                break
+            }
+        }
         let made_progress = false
         let next_active: Vec<ActiveRemote> = []
         let now = std.sys.Clock.now()
@@ -426,10 +458,7 @@ priv fn run_remote_jobs_concurrent(
             std.time.sleep(std.time.millis(15i64))
         }
     }
-    std.Vec.drain_with(move active, |move item| {
-        let ActiveRemote { child, .. } = move item
-        child.abort()
-    })
+    abort_all_active(move active, mut results, "внутренняя ошибка ожидания ssh")
     let out_rows: Vec<MachineReportRow> = []
     for idx in 0u64..total {
         match results[idx] {
@@ -437,14 +466,24 @@ priv fn run_remote_jobs_concurrent(
             .None => out_rows.push(failed_remote(jobs[idx].name, "внутренняя ошибка ожидания ssh")),
         }
     }
-    out_rows
+    ConcurrentRunResult { rows: out_rows, signal_exit }
+}
+
+priv fn fail_all_machines(specs: Vec<MachineSpec>, reason: str) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env } {
+    let (entries, sums): (Vec<str>, Vec<str>) = ([], [])
+    for m in specs {
+        let row = failed_remote(m.ssh, reason)
+        entries.push(encode_machine_json(row))
+        sums.push(format_machine_summary(row))
+    }
+    RemoteMachinesResult { machines: entries, summaries: sums, exit_code: 1u8 }
 }
 
 pub fn run_remote_machines_with_timeout(
     ctx: PlaceContext,
     is_install: bool,
     timeout_ms: u64,
-) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> RemoteMachinesResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let specs = read_machines_file(ctx.mono_home) catch {
         mono_kit.CmdError { message, .. } => {
             let row = failed_remote("", message)
@@ -455,24 +494,10 @@ pub fn run_remote_machines_with_timeout(
         return RemoteMachinesResult { machines: [], summaries: [], exit_code: 0u8 }
     }
     let .Some(ssh_bin) = find_executable_in_path("ssh") else {
-        let (entries, sums): (Vec<str>, Vec<str>) = ([], [])
-        for m in specs {
-            let row = failed_remote(m.ssh, "команда ssh не найдена в PATH")
-            entries.push(encode_machine_json(row))
-            sums.push(format_machine_summary(row))
-        }
-        return RemoteMachinesResult { machines: entries, summaries: sums, exit_code: 1u8 }
+        return fail_all_machines(specs, "команда ssh не найдена в PATH")
     }
     let launcher_src = locate_bin_mono(ctx) catch {
-        mono_kit.CmdError { message, .. } => {
-            let (entries, sums): (Vec<str>, Vec<str>) = ([], [])
-            for m in specs {
-                let row = failed_remote(m.ssh, message)
-                entries.push(encode_machine_json(row))
-                sums.push(format_machine_summary(row))
-            }
-            return RemoteMachinesResult { machines: entries, summaries: sums, exit_code: 1u8 }
-        },
+        mono_kit.CmdError { message, .. } => return fail_all_machines(specs, message),
     }
     let launcher_ver = if is_install {
         ctx.version.clone()
@@ -480,7 +505,7 @@ pub fn run_remote_machines_with_timeout(
         let sv = resolve_version()
         if sv != "unknown" { sv } else { ctx.prev_version ?? ctx.version.clone() }
     }
-    let env_snap = mono_kit.env_with_overrides([], ["MONO_INSTALL_DELEGATED"])
+    let env_snap = mono_kit.env_with_overrides([], ["MONO_BIN", "MONO_INSTALL_DELEGATED"])
     let nonce = nonce_hex()
     let timeout_ns = timeout_ms * 1_000_000u64
     let jobs: Vec<RemoteJob> = []
@@ -497,12 +522,12 @@ pub fn run_remote_machines_with_timeout(
             is_install,
         })
     }
-    let results = run_remote_jobs_concurrent(jobs, timeout_ms)
-    let (entries, sums, exit_code): (Vec<str>, Vec<str>, u8) = ([], [], 0u8)
-    for row in results {
+    let run_res = run_remote_jobs_concurrent(jobs, timeout_ms)
+    let (entries, sums, exit_code): (Vec<str>, Vec<str>, u8) = ([], [], run_res.signal_exit ?? 0u8)
+    for row in run_res.rows {
         entries.push(encode_machine_json(row))
         sums.push(format_machine_summary(row))
-        if !row.ok { exit_code = 1u8 }
+        if !row.ok && exit_code == 0u8 { exit_code = 1u8 }
     }
     RemoteMachinesResult { machines: entries, summaries: sums, exit_code }
 }
