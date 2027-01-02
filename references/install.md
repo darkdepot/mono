@@ -10,13 +10,14 @@ curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -
 
 - **With Antigravity:** append `--antigravity` (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install --antigravity`).
 - **Specific version:** append the version number (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install <VERSION>`), or run `bin/mono install <VERSION>` from an installed release or repository checkout.
-- **Rollback (offline, from saved releases under `~/.mono/releases/`):** `bin/mono rollback` (previous version) or `bin/mono rollback --version 0.114.0`.
+- **Rollback (offline, from saved releases under `~/.mono/releases/`):** `bin/mono rollback` (previous version) or `bin/mono rollback --version 0.115.0`.
 - **Legacy compatibility shim (`scripts/pack-update.mjs`):** `node "$TAG_COPY/scripts/pack-update.mjs" enqueue ...` delegates directly to `bin/mono install` and prints the final JSON result; `status` reads `~/.mono/releases/current.json`, installed places, and `~/.mono/releases/.machines-status.json`.
 
 ## System Requirements (macOS)
 
-Mono installs, updates, and runs on macOS using built-in OS tools and Node.js
-22.13+ — **full Xcode and Apple Command Line Tools are not required**. A working
+Mono installs and updates on macOS using built-in OS tools without Node.js;
+Node.js 22.13+ is still needed to run the remaining JavaScript scripts. **Full
+Xcode and Apple Command Line Tools are not required.** A working
 `git` from any installation must be on `PATH`; if `/usr/bin/git` is only an unbacked
 Apple shim and no other `git` is available, Mono exits with a clear single-line
 message without opening Apple's developer-tools install dialog. Xcode is needed
@@ -125,6 +126,11 @@ and never invokes real `agy` under a temporary `HOME`.
 
 ## Plugin Updates
 
+From `0.116.0`, install, update, and rollback run through `bin/mono install`
+and `bin/mono rollback` (see [Quick Install and Update](#quick-install-and-update)).
+The `scripts/pack-install.mjs` details below describe the legacy installer kept
+for the transition release.
+
 The Mono session installs a merged, tagged release `v<VERSION>` for every
 available agent — one agent (`claude` or `codex`) is enough: all Claude Code
 profiles when `claude` is on `PATH`, and the active Codex home when `codex` is
@@ -212,6 +218,10 @@ places directly and reports `code`, `state`, `requestId`, `selected`, `places`,
 `machines`, and `installedEverywhere`.
 
 ### QA admission before updating
+
+Legacy `scripts/pack-install.mjs` admission (normal `0.116.0` updates use
+`bin/mono install`, which verifies `SHA256SUMS.txt` and the release manifest
+directly without a tag checkout or `--check-admission`).
 
 `--check-admission` remains available as an optional read-only dry-run; normal
 background updates verify release identity and integrity once directly inside
@@ -330,24 +340,26 @@ release, in `~/.mono/machines.json`. Without this file the step
 does not exist:
 
 ```json
-[{ "ssh": "HOST", "args": ["--config", "/absolute/path/on/that/machine.json"], "path": "/extra/bin" }]
+[{ "ssh": "HOST", "args": ["--profile", "/absolute/path/to/extra/claude-profile"], "path": "/extra/bin" }]
 ```
 
-`ssh` is a host that opens without a password prompt. Optional `args` are
-`enqueue` options for that machine (its own `--config`, `--root`, `--profile`), with that machine's absolute paths. Optional `path` is added
-to `PATH` there when a login shell does not find `node`, `git` or `gh`.
+`ssh` is a host that opens without a password prompt. Optional `args` are extra
+`bin/mono install` / `rollback` options for that machine (such as `--profile`,
+`--antigravity`, or `--codex-home`); legacy `--root`, `--config`, and
+`--watcher-config` entries are skipped automatically. Optional `path` is
+prepended to `PATH` there when a login shell does not find `claude`, `codex`,
+`git`, or `curl`.
 
-`enqueue` (and `pack-install.mjs --background`) then sends the release to all
-listed machines at once: it clones the tag from GitHub into a new folder
-`~/.mono/release-copies/<commit>-<id>`, checks the commit, copies the
-release verification record of this machine and starts the same background update
-there. That update removes only its own folder, once the version is installed; while
-it waits, or after a failure, the folder stays. With a list, `enqueue` returns after every machine has answered (up to 15
-minutes). An unreachable machine does not affect the others: `enqueue` exits with 1
-and names it in `machines`; repeat the same `enqueue` to send again. `status`
-asks every machine and sets `installedEverywhere: true` only when the version
-selected now on every machine, this one included, is the new one; until then the
-release is not finished.
+`bin/mono install` and `bin/mono rollback` (as well as the `pack-update.mjs
+enqueue` transition shim) send the current `bin/mono` launcher over `ssh` to all
+listed machines in parallel without requiring Node.js or a repository checkout
+on the remote host, and wait up to 15 minutes per machine. An unreachable
+machine does not affect the others: the command exits with 1 and names it in
+`machines`; repeat the same command to retry. Set
+`MONO_UPDATE_THIS_MACHINE_ONLY=1` to update only the local machine.
+`pack-update.mjs status` reads `~/.mono/releases/.machines-status.json` from the
+last run and sets `installedEverywhere: true` only when every listed machine
+confirmed the active version.
 
 ### Mono in Linear Workbench
 
