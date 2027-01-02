@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { atomicJson, canonical, isMain, readJson, requireWorkingGit, withLock, withWorkingGitPath } from "./runtime.mjs";
-import { productCatalogsFile, recordProductCatalog } from "./decision-storage.mjs";
-import { deliveryConfig, dispatchVerification, readBaseConfig } from "./settings.mjs";
-import { MAC_TESTS, missingMacTest, runHostVerification, directoryEntries, recoverHostRun, settleHostRun } from "./host-verification.mjs";
+import { dispatchVerification, readBaseConfig } from "./settings.mjs";
+import { MAC_TESTS, missingMacTest, runHostVerification } from "./host-verification.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
 import { extractIssueKey } from "./speed-report.mjs";
 import { compareSemver } from "./pack-catalog.mjs";
@@ -349,25 +347,6 @@ export function writeCommitVerificationStatus(githubRepo, commit, { state = "suc
   return entry;
 }
 
-async function recoverReleaseHostRuns(evidenceRoot, tree = null) {
-  const dir = path.join(evidenceRoot, "verification");
-  const prefix = tree ? `release-verify:${tree}:` : null;
-  for (const name of directoryEntries(dir).filter(entry => entry.endsWith(".running")).sort()) {
-    const file = path.join(dir, name);
-    let state;
-    try { state = readJson(file); } catch {
-      if (!prefix || name.includes(tree)) throw new Error(`повреждённая метка проверки выпуска: ${file}`);
-      continue;
-    }
-    if (!state?.collectionId || !state?.pinsFile) {
-      if (!prefix || name.includes(tree)) throw new Error(`повреждённая метка проверки выпуска: ${file}`);
-      continue;
-    }
-    if (prefix && !state.collectionId.startsWith(prefix)) continue;
-    await recoverHostRun(evidenceRoot, state.collectionId, state.pinsFile);
-  }
-}
-
 function isStandardMonoVerification(expected) {
   return expected?.command === "node" && canonical(expected?.args ?? []) === canonical(["scripts/verify.mjs"]);
 }
@@ -637,26 +616,16 @@ export async function verifyPackRelease({
   const config = readBaseConfig(repo, sha);
   const expected = dispatchVerification(config);
   if (!expected) throw new Error(`на коммите ${sha} не задана команда проверки orchestration.dispatch.verification`);
-  const delivery = deliveryConfig(config);
-  const hostSpec = delivery.hostVerificationDarwinUserTemp ? { ...expected, darwinUserTemp: true } : expected;
   const ciCheck = configuredReleaseCiCheck(config);
   const ghRepo = parseGithubRepo(repo, { env, githubRepo });
-  // The full suite writes fixtures outside the sandbox grants, so an explicit --full of Mono runs like a plain verify.mjs.
-  // Its output names no tests, so the macOS part runs after it and proves them in the record.
-  const fullSpec = full && isStandardMonoVerification(expected) ? { ...hostSpec, unsandboxed: true, releaseMac: true } : hostSpec;
+  // --full runs verify.mjs on the Mac and then proves every macOS test in the record.
+  const fullSpec = full && isStandardMonoVerification(expected) ? { ...expected, releaseMac: true } : expected;
   const canUseCi = !full && Boolean(ciCheck) && Boolean(ghRepo) && isStandardMonoVerification(expected);
   fs.mkdirSync(root, { recursive: true });
   const realRoot = fs.realpathSync(root);
-  const home = typeof env?.HOME === "string" && path.isAbsolute(env.HOME) ? env.HOME : os.homedir();
-  if (!fs.lstatSync(productCatalogsFile(home, env), { throwIfNoEntry: false })) {
-    recordProductCatalog(path.dirname(realRoot), { home, env });
-  }
   const evidenceRoot = path.join(realRoot, RELEASE_VERIFICATION_DIR);
-  const pinsFile = path.join(evidenceRoot, "pins.json");
   fs.mkdirSync(evidenceRoot, { recursive: true });
   return withLock(path.join(evidenceRoot, `verify-${tree}.lock`), async () => {
-    // Recover only dead/interrupted markers for this tree under verify-${tree}.lock; never touch foreign trees.
-  await recoverReleaseHostRuns(evidenceRoot, tree);
     const collectionId = `release-verify:${tree}:${Date.now()}-${process.pid}`;
     const totalStart = Date.now();
     const startedAt = new Date(totalStart).toISOString();
@@ -703,7 +672,6 @@ export async function verifyPackRelease({
       }
     }
 
-    let markerState = null;
     let verification;
     let ciProof = null;
     let hostOnly = false;
@@ -717,8 +685,8 @@ export async function verifyPackRelease({
       const hStart = Date.now();
       hostStartedAt = new Date(hStart).toISOString();
       verification = await runHost(
-        { ...hostSpec, macOnly: true, releaseMac: true, mono: true, noSlot: true, ci: ciProof },
-        repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; },
+        { ...expected, macOnly: true, releaseMac: true, ci: ciProof },
+        repo, sha, evidenceRoot, collectionId,
       );
       hostMs = Date.now() - hStart;
       hostFinishedAt = new Date().toISOString();
@@ -748,8 +716,8 @@ export async function verifyPackRelease({
       const hStart = Date.now();
       hostStartedAt = new Date(hStart).toISOString();
       const hostPromise = runHost(
-        { ...hostSpec, macOnly: true, releaseMac: true, mono: true, noSlot: true, ci: { check: ciCheck, commit: sha, tree } },
-        repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; },
+        { ...expected, macOnly: true, releaseMac: true, ci: { check: ciCheck, commit: sha, tree } },
+        repo, sha, evidenceRoot, collectionId,
       ).then(res => {
         hostMs = Date.now() - hStart;
         hostFinishedAt = new Date().toISOString();
@@ -776,17 +744,14 @@ export async function verifyPackRelease({
     } else {
       const hStart = Date.now();
       hostStartedAt = new Date(hStart).toISOString();
-      verification = await runHost(fullSpec, repo, sha, evidenceRoot, collectionId, pinsFile, state => { markerState = state; });
+      verification = await runHost(fullSpec, repo, sha, evidenceRoot, collectionId);
       hostMs = Date.now() - hStart;
       hostFinishedAt = new Date().toISOString();
     }
 
     if (verification.busy !== undefined) throw new Error(`проверка выпуска не запущена: ${verification.busy}`);
-    const settled = settleHostRun(evidenceRoot, collectionId, pinsFile, { markerState, keepMarker: !!verification.descendants });
-    if (!settled || settled.gone || settled.pending || settled.touched || verification.descendants) {
-      const reason = settled?.gone ? "метка проверки снята восстановлением до завершения"
-        : settled?.touched ?? verification.descendants ?? "прогон проверки выпуска не завершился чисто";
-      throw new Error(`запись проверки выпуска не создана: ${reason}`);
+    if (verification.descendants) {
+      throw new Error(`запись проверки выпуска не создана: ${verification.descendants}`);
     }
     if (ciAbsentError && verification.exitCode === 0) {
       throw new Error(ciAbsentError);

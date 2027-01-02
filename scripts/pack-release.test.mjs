@@ -5,12 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
-import { deliveryConfig, readJson } from "./runtime.mjs";
-import { productCatalogsFile, readProductCatalogs } from "./decision-storage.mjs";
+import { deliveryConfig } from "./runtime.mjs";
 import { settingsCheck } from "./settings-check.mjs";
-import { openHostRun } from "./host-verification.mjs";
 import { installAntigravity, installPack } from "./pack-install.mjs";
-import { usableHostVerificationSandbox } from "./test-fixtures/host-verification-sandbox.mjs";
 import {
   RELEASE_VERIFICATION_CONTEXT,
   checkReleaseStatus,
@@ -20,11 +17,12 @@ import {
   publishPackRelease,
   pushGitEnv,
   readAndValidateReleaseRecord,
+  readReleaseRecordForQa,
   releaseVerificationFile,
   releaseVerificationRequired,
   verifyPackRelease,
 } from "./pack-release.mjs";
-import { MAC_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS } from "./host-verification.mjs";
+import { MAC_TESTS, RELEASE_MAC_PATTERNS, RELEASE_MAC_RUNS, runHostVerification } from "./host-verification.mjs";
 
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
 
@@ -44,7 +42,7 @@ function makeRepo(t, { withRemote = true } = {}) {
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(root, { recursive: true });
   registerFixtureCatalog(path.dirname(root), { t });
-  const env = { ...process.env, ...GIT_ENV, MONO_HOST_SLOTS_DIR: path.join(tmp, "slots") };
+  const env = { ...process.env, ...GIT_ENV };
   const git = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   git(repo, "init", "-q", "-b", "main");
   if (withRemote) {
@@ -124,23 +122,9 @@ function fakeGh({ releases = [], statuses = new Map(), failReleases = false, fai
   return { gh, calls, statuses };
 }
 
-// Runs the commit's configured command in a clean detached checkout while opening
-// the real host-run marker, so U3/U4 tests stay runnable even when verify.mjs
-// executes tests inside a macOS Seatbelt sandbox (where nested sandbox-exec is denied).
-async function localRunHost(expected, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
-  openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
-  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), "mono-pack-rel-co-"));
-  const log = path.join(evidenceRoot, "verification", `${collectionId.replace(/[^A-Za-z0-9.-]+/g, "-")}.log`);
-  try {
-    execFileSync("git", ["clone", "-q", repo, checkout], { env: { ...process.env, ...GIT_ENV }, stdio: "ignore" });
-    execFileSync("git", ["checkout", "-q", "--detach", head], { cwd: checkout, env: { ...process.env, ...GIT_ENV }, stdio: "ignore" });
-    const res = spawnSync(expected.command, expected.args, { cwd: checkout, encoding: "utf8" });
-    const output = `${res.stdout ?? ""}${res.stderr ?? ""}`;
-    fs.writeFileSync(log, output);
-    return { command: expected.command, args: expected.args, host: true, head, exitCode: res.status ?? 1, log, tail: output.slice(-4000) };
-  } finally {
-    fs.rmSync(checkout, { recursive: true, force: true });
-  }
+// Runs the commit's configured command in a clean detached checkout.
+async function localRunHost(expected, repo, head, evidenceRoot, collectionId) {
+  return runHostVerification(expected, repo, head, evidenceRoot, collectionId);
 }
 
 test("MONO-881 settings: releaseVerification defaults to false and requires orchestration.dispatch.verification", async t => {
@@ -207,16 +191,13 @@ test("MONO-881 U3: verify writes green/red records, preserves history, recovers 
   assert.deepEqual(redRun.record.failed, ["darwin timeout check", "suite-alpha"]);
   assert.deepEqual(redRun.record.history, []);
 
-  // Re-run on the same tree (simulated flake passing on retry via custom runHost opening real marker).
+  // Re-run on the same tree (simulated flake passing on retry via custom runHost).
   const retry = await verifyPackRelease({
     root: f.root,
     repo: f.repo,
     commit: redRel.sha,
     env: f.env,
-    runHost: async (expected, _repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
-      openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
-      return { command: expected.command, args: expected.args, host: true, head, exitCode: 0 };
-    },
+    runHost: async (expected, _repo, head) => ({ command: expected.command, args: expected.args, host: true, head, exitCode: 0 }),
   });
   assert.equal(retry.ok, true);
   assert.equal(retry.record.result, "green");
@@ -226,8 +207,8 @@ test("MONO-881 U3: verify writes green/red records, preserves history, recovers 
   assert.deepEqual(retry.record.history[0].failed, ["darwin timeout check", "suite-alpha"]);
   assert.equal("history" in retry.record.history[0], false);
 
-  // Interrupted run leaves marker and writes NO record; retry recovers the stale marker and succeeds.
-  const interRel = f.commitVersion("1.0.2", {
+  // Unstopped descendants fail closed and write NO record.
+  const descRel = f.commitVersion("1.0.2", {
     releaseVerification: true,
     verification: { command: process.execPath, args: ["check.mjs"] },
   });
@@ -235,43 +216,16 @@ test("MONO-881 U3: verify writes green/red records, preserves history, recovers 
     verifyPackRelease({
       root: f.root,
       repo: f.repo,
-      commit: interRel.sha,
+      commit: descRel.sha,
       env: f.env,
-      runHost: async (_expected, _repo, _head, evidenceRoot, collectionId, pinsFile, onMarker) => {
-        openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
-        throw new Error("simulated crash before settleHostRun");
-      },
+      runHost: async (expected, _repo, head) => ({
+        command: expected.command, args: expected.args, host: true, head, exitCode: 0,
+        descendants: "verification descendants still live after SIGKILL",
+      }),
     }),
-    /simulated crash/
+    /запись проверки выпуска не создана: verification descendants still live/
   );
-  assert.equal(fs.existsSync(releaseVerificationFile(f.root, interRel.tree)), false, "interrupted run writes no record");
-  const verDir = path.join(fs.realpathSync(f.root), "landing/release-verification/verification");
-  assert.equal(fs.readdirSync(verDir).filter(name => name.endsWith(".running")).length, 1, "marker remains until recovery");
-
-  const recovered = await verifyPackRelease({ root: f.root, repo: f.repo, commit: interRel.sha, runHost: localRunHost, env: f.env });
-  assert.equal(recovered.ok, true);
-  assert.equal(fs.readdirSync(verDir).filter(name => name.endsWith(".running")).length, 0, "recovery cleared stale marker");
-
-  // Tampering with release-verification directory during host run is caught by settleHostRun.
-  const tamperRel = f.commitVersion("1.0.3", {
-    releaseVerification: true,
-    verification: { command: process.execPath, args: ["check.mjs"] },
-  });
-  await assert.rejects(
-    verifyPackRelease({
-      root: f.root,
-      repo: f.repo,
-      commit: tamperRel.sha,
-      env: f.env,
-      runHost: async (expected, _repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
-        openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
-        atomicJson(path.join(evidenceRoot, `${tamperRel.tree}.json`), { forged: true });
-        return { command: expected.command, args: expected.args, host: true, head, exitCode: 0 };
-      },
-    }),
-    /evidence changed during host verification/
-  );
-  assert.equal(fs.existsSync(releaseVerificationFile(f.root, tamperRel.tree)), false, "forged record quarantined and rejected");
+  assert.equal(fs.existsSync(releaseVerificationFile(f.root, descRel.tree)), false, "unstopped descendants write no record");
 });
 
 test("MONO-881 U4/AE4: publish, release.yml check-status, previous-release rule, and read errors", async t => {
@@ -413,19 +367,50 @@ test("MONO-881 U4/AE4: publish, release.yml check-status, previous-release rule,
   assert.ok(r09.sha && r11.sha && r20.sha);
 });
 
-test("MONO-881 U3: verify runs default runHostVerification when host sandbox is available", async t => {
+test("MONO-1526: verify runs default runHostVerification directly from a clean checkout without a sandbox", async t => {
   const f = makeRepo(t, { withRemote: false });
-  const probeTemp = fs.mkdtempSync(path.join(os.tmpdir(), "mono-pack-rel-probe-"));
-  t.after(() => fs.rmSync(probeTemp, { recursive: true, force: true }));
-  if (!usableHostVerificationSandbox(t, f.repo, probeTemp)) return;
   const rel = f.commitVersion("1.0.0", {
     releaseVerification: true,
     verification: { command: process.execPath, args: ["check.mjs"] },
-    extraFiles: { "check.mjs": "console.log('ok 1 - sandboxed');\n" },
+    extraFiles: { "check.mjs": "console.log('ok 1 - direct clean checkout');\n" },
   });
+  // Uncommitted dirty edit in working tree must NOT affect verification of the committed tree.
+  fs.writeFileSync(path.join(f.repo, "check.mjs"), "process.exit(1);\n");
   const res = await verifyPackRelease({ root: f.root, repo: f.repo, commit: rel.sha, env: f.env });
   assert.equal(res.ok, true);
   assert.equal(res.record.tree, rel.tree);
+
+  // Hung test stops on timeout, kills its child process, records red, and blocks publishPackRelease.
+  const pidFile = path.join(f.tmp, "hung-release.pid");
+  const hungRel = f.commitVersion("1.0.1", {
+    releaseVerification: true,
+    verification: { command: process.execPath, args: ["hang.mjs", pidFile] },
+    extraFiles: {
+      "hang.mjs": `
+        import fs from "node:fs";
+        import { spawn } from "node:child_process";
+        const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+        fs.writeFileSync(process.argv[2], String(child.pid));
+        setInterval(() => {}, 1000);
+      `,
+    },
+  });
+  const hungRes = await verifyPackRelease({
+    root: f.root, repo: f.repo, commit: hungRel.sha, env: f.env,
+    runHost: (spec, repo, head, evidenceRoot, collectionId) =>
+      runHostVerification({ ...spec, timeoutMs: 3000 }, repo, head, evidenceRoot, collectionId),
+  });
+  assert.equal(hungRes.ok, false);
+  assert.equal(hungRes.record.result, "red");
+  assert.ok(hungRes.record.failed.some(line => /timed out/i.test(line)), JSON.stringify(hungRes.record.failed));
+  const hungChildPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+  assert.ok(hungChildPid > 0);
+  assert.throws(() => process.kill(hungChildPid, 0), { code: "ESRCH" }, "child of hung release verification must be killed");
+  const stub = fakeGh();
+  assert.throws(
+    () => publishPackRelease({ root: f.root, repo: f.repo, tag: "v1.0.1", commit: hungRel.sha, githubRepo: "example/mono", gh: stub.gh, env: f.env }),
+    /проверка выпуска красная/
+  );
 });
 
 test("MONO-881 pack-install admission enforces releaseVerification record + status outside testerMode and allows rollback", async t => {
@@ -663,67 +648,53 @@ test("pack-release publish ignores global push.followTags=true and pushes only t
   assert.equal(f.git(f.bare, "tag", "-l"), "v1.0.1");
 });
 
-test("MONO-908 C11=A: verifyPackRelease forwards darwinUserTemp only when hostVerificationDarwinUserTemp is true", async t => {
-  const f = makeRepo(t);
-  const cmd = { command: process.execPath, args: ["-e", "process.exit(0)"] };
-  const seen = [];
-  const runHost = async (spec, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
-    seen.push(spec);
-    return localRunHost(spec, repo, head, evidenceRoot, collectionId, pinsFile, onMarker);
-  };
-  const off = f.commitVersion("1.0.0", { releaseVerification: true, verification: cmd });
-  await verifyPackRelease({ root: f.root, repo: f.repo, commit: off.sha, runHost, env: f.env });
-  assert.deepEqual(seen.at(-1), cmd);
-
-  atomicJson(path.join(f.repo, ".agents/mono-workflow.config.json"), {
-    schemaVersion: 1, projectName: "Mono", linearTeam: "Mono", languages: { linear: "Russian", repo: "English" },
-    orchestration: {
-      dispatch: { verification: cmd },
-      delivery: { releaseVerification: true, hostVerificationDarwinUserTemp: true },
+test("MONO-1526: previous release verification records with legacy sandbox fields remain readable for check-record and admission", async t => {
+  const f = makeRepo(t, { withRemote: false });
+  const stdCmd = { command: "node", args: ["scripts/verify.mjs"] };
+  const macFiles = Object.fromEntries([MAC_TESTS, ...RELEASE_MAC_RUNS].flat().filter(arg => arg.endsWith(".test.mjs")).map(file => [file, ""]));
+  macFiles["scripts/os-tools.test.mjs"] = 'test("double symlink to /usr/bin/git", () => {});\n';
+  const rel = f.commitVersion("1.0.0", {
+    releaseVerification: true,
+    verification: stdCmd,
+    extraFiles: { "scripts/verify.mjs": "console.log('ok');\n", ...macFiles },
+  });
+  const macNames = MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|");
+  // Legacy record written before MONO-1526: includes removed sandbox test names, hostArgs, phases, and extra legacy keys.
+  atomicJson(releaseVerificationFile(f.root, rel.tree), {
+    tree: rel.tree,
+    commit: rel.sha,
+    command: stdCmd.command,
+    args: stdCmd.args,
+    result: "green",
+    failed: [],
+    startedAt: "2026-12-30T10:00:00.000Z",
+    finishedAt: "2026-12-30T10:03:00.000Z",
+    history: [],
+    phases: { ciMs: 1200, hostMs: 178000, totalMs: 179200 },
+    ci: {
+      repo: "example/mono", check: "validate", workflow: ".github/workflows/validate.yml", event: "push",
+      commit: rel.sha, tree: rel.tree, scope: "full", runId: 42, conclusion: "success",
     },
+    host: {
+      platform: "darwin", command: stdCmd.command, args: MAC_TESTS,
+      startedAt: "2026-12-30T10:00:01.000Z", finishedAt: "2026-12-30T10:03:00.000Z",
+      durationMs: 178000, exitCode: 0, result: "green", log: "/tmp/old.log",
+      tests: [
+        ...macNames,
+        ...RELEASE_MAC_PATTERNS,
+        "double symlink to /usr/bin/git",
+        "AE8 teardown owned volume",
+        "MONO-1102: warm macOS APFS volume reuses mounted sparseimage",
+      ],
+    },
+    hostArgs: MAC_TESTS,
   });
-  f.git(f.repo, "add", ".");
-  f.git(f.repo, "commit", "-qm", "enable darwinUserTemp");
-  const onSha = f.git(f.repo, "rev-parse", "HEAD");
-  await verifyPackRelease({ root: f.root, repo: f.repo, commit: onSha, runHost, env: f.env });
-  assert.deepEqual(seen.at(-1), { ...cmd, darwinUserTemp: true });
-});
 
-test("MONO-908 S9 bootstrap: verify on a host with no product-catalogs.json registers its catalog and fails closed on a symlinked catalog", async t => {
-  const f = makeRepo(t);
-  const probeTemp = fs.mkdtempSync(path.join(f.tmp, "sandbox-probe-"));
-  if (!usableHostVerificationSandbox(t, f.repo, probeTemp)) return;
-  const cmd = { command: process.execPath, args: ["-e", "console.log('bootstrap-ok')"] };
-  const commit = f.commitVersion("1.0.0", { releaseVerification: true, verification: cmd });
-
-  const freshHome = path.join(f.tmp, "fresh-verify-home");
-  fs.mkdirSync(freshHome, { recursive: true });
-  const catalogFile = productCatalogsFile(freshHome);
-  assert.equal(fs.existsSync(catalogFile), false);
-
-  const cli = path.resolve("scripts/pack-release.mjs");
-  const res = spawnSync(process.execPath, [cli, "verify", "--root", f.root, "--repo", f.repo, "--commit", commit.sha], {
-    env: { ...f.env, HOME: freshHome },
-    encoding: "utf8",
-  });
-  assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.equal(fs.existsSync(catalogFile), true, "verify must bootstrap missing product-catalogs.json");
-  const { catalogs } = readProductCatalogs([], { home: freshHome });
-  assert.ok(catalogs.includes(fs.realpathSync(path.dirname(f.root))), `expected ${path.dirname(f.root)} in ${JSON.stringify(catalogs)}`);
-
-  // If product-catalogs.json is a symlink, verify must still fail closed (never overwrite or follow).
-  const symlinkHome = path.join(f.tmp, "symlink-verify-home");
-  const badTarget = path.join(f.tmp, "outside-target.json");
-  fs.writeFileSync(badTarget, JSON.stringify({ version: 1, catalogs: [path.dirname(f.root)] }));
-  const badCatalogFile = productCatalogsFile(symlinkHome);
-  fs.mkdirSync(path.dirname(badCatalogFile), { recursive: true });
-  fs.symlinkSync(badTarget, badCatalogFile);
-  const badRes = spawnSync(process.execPath, [cli, "verify", "--root", f.root, "--repo", f.repo, "--commit", commit.sha], {
-    env: { ...f.env, HOME: symlinkHome },
-    encoding: "utf8",
-  });
-  assert.notEqual(badRes.status, 0, "symlinked product-catalogs.json must fail closed");
-  assert.match(badRes.stdout + badRes.stderr, /without symlinks|regular file/i);
+  const validated = readAndValidateReleaseRecord({ root: f.root, repo: f.repo, commit: rel.sha, env: f.env });
+  assert.equal(validated.tree, rel.tree);
+  assert.equal(validated.record.result, "green");
+  const forQa = readReleaseRecordForQa({ root: f.root, repo: f.repo, commit: rel.sha, env: f.env });
+  assert.equal(forQa.tree, rel.tree);
 });
 
 test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + host-only checks, validates provenance/consumers, never silently re-runs full verify, and supports --full", async t => {
@@ -757,14 +728,13 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   };
 
   const macFiles = Object.fromEntries([MAC_TESTS, ...RELEASE_MAC_RUNS].flat().filter(arg => arg.endsWith(".test.mjs")).map(file => [file, ""]));
-  macFiles["scripts/host-verification-sandbox.test.mjs"] = 'test("SwiftPM builds", () => {});\n';
-  const macTests = [...MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|"), ...RELEASE_MAC_PATTERNS, "SwiftPM builds"];
+  macFiles["scripts/os-tools.test.mjs"] = 'test("double symlink to /usr/bin/git", () => {});\n';
+  const macTests = [...MAC_TESTS.find(arg => arg.startsWith("--test-name-pattern=")).match(/\^\((.+)\)$/)[1].split("|"), ...RELEASE_MAC_PATTERNS, "double symlink to /usr/bin/git"];
   const r1 = writeMonoCommit("1.0.0", { extraFiles: { "scripts/verify.mjs": "console.log('full');\n", ...macFiles } });
   const stubHost = () => {
     const seen = [];
-    const runHost = async (spec, _repo, head, evidenceRoot, collectionId, pinsFile, onMarker) => {
+    const runHost = async (spec, _repo, head) => {
       seen.push(spec);
-      openHostRun(evidenceRoot, collectionId, pinsFile, { sandboxed: true, onOpen: onMarker });
       return { command: spec.command, args: spec.args, host: true, head, exitCode: 0, ...(spec.releaseMac ? { tests: macTests } : {}) };
     };
     return { seen, runHost };
@@ -844,8 +814,6 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   assert.equal(res1.ok, true);
   assert.equal(h1.seen.length, 1);
   assert.equal(h1.seen[0].macOnly, true);
-  assert.equal(h1.seen[0].mono, true);
-  assert.equal(h1.seen[0].noSlot, true);
   assert.equal(h1.seen[0].releaseMac, true);
   assert.deepEqual(res1.record.host.tests, macTests);
   assert.equal(res1.record.ci.repo, "example/mono");
@@ -967,34 +935,6 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   assert.equal(h3.seen.length, 0, "missing CI must never silently trigger full local re-run");
   assert.equal(sleepCallsOnMissing, 0, "missing CI must refuse immediately without waiting 1 minute");
 
-  // 3b. Regression (Astra #2): parallel verify of treeB must NOT stop or recover an active .running
-  //     marker belonging to another treeA!
-  const evidenceRoot = path.join(fs.realpathSync(f.root), "landing", "release-verification");
-  const otherTreeMarker = path.join(evidenceRoot, "verification", `release-verify:${r1.tree}:live-other.running`);
-  fs.mkdirSync(path.dirname(otherTreeMarker), { recursive: true });
-  atomicJson(otherTreeMarker, {
-    collectionId: `release-verify:${r1.tree}:live-other`,
-    pinsFile: path.join(evidenceRoot, "pins.json"),
-    group: process.pid,
-    startedAt: new Date().toISOString(),
-    snapshot: [],
-  });
-  let sawOtherMarkerAlive = false;
-  await assert.rejects(
-    verifyPackRelease({
-      root: f.root, repo: f.repo, commit: r2.sha, githubRepo: "example/mono",
-      runHost: async (spec, _repo, head) => {
-        sawOtherMarkerAlive = fs.existsSync(otherTreeMarker);
-        return { command: spec.command, args: spec.args, host: true, head, exitCode: null, busy: "another release verification is running" };
-      },
-      gh: gh2.gh, env: f.env,
-    }),
-    /проверка выпуска не запущена: another release verification is running/,
-  );
-  assert.equal(sawOtherMarkerAlive, true, "recoverReleaseHostRuns for treeB must leave treeA's live marker untouched");
-  assert.equal(fs.existsSync(otherTreeMarker), true, "verifying treeB must never remove or stop treeA's live marker");
-  fs.rmSync(otherTreeMarker, { force: true });
-
   // 4. Red CI on sha fails closed immediately without invoking host verification or accepting another commit.
   const r4 = writeMonoCommit("1.0.3");
   const h4 = stubHost();
@@ -1040,7 +980,6 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
   const res6 = await verifyPackRelease({ root: f.root, repo: f.repo, commit: r1.sha, githubRepo: "example/mono", full: true, runHost: h6.runHost, gh: gh1.gh, env: f.env });
   assert.equal(res6.ok, true);
   assert.equal(h6.seen[0].macOnly, undefined, "--full must run full verification");
-  assert.equal(h6.seen[0].unsandboxed, true, "the full suite cannot pass inside the sandbox");
   assert.equal(h6.seen[0].releaseMac, true, "--full proves the macOS tests too");
   assert.equal(res6.record.ci, undefined);
   assert.deepEqual([res6.record.host.args, res6.record.host.tests], [stdCmd.args, macTests]);
@@ -1058,7 +997,7 @@ test("MONO-1073: verifyPackRelease uses green GitHub CI for the exact tree + hos
     [ciRecord, null],
     [{ ...ciRecord, host: undefined }, /нет Mac-теста/],
     [{ ...fullRecord, host: undefined }, /нет Mac-теста/],
-    ...[undefined, [], ["macOS test"], macTests.filter(name => name !== "SwiftPM builds"), "SwiftPM builds"]
+    ...[undefined, [], ["macOS test"], macTests.filter(name => name !== "double symlink to /usr/bin/git"), "double symlink to /usr/bin/git"]
       .map(tests => [{ ...ciRecord, host: { ...ciRecord.host, tests } }, /нет Mac-теста/]),
     [{ ...ciRecord, ci: undefined }, /нет ни CI, ни полного прогона/],
   ]) {
@@ -1156,26 +1095,25 @@ test("MONO-1485 P3: release macOS test suite covers every test skipped outside m
     assert.deepEqual(missing(file, source), [], `${file}: add these macOS tests to RELEASE_MAC_RUNS in scripts/host-verification.mjs`);
     if (macOnlyTitles(source).length) found.push(name);
   }
-  for (const name of ["host-verification-sandbox.test.mjs", "orphan-guard.test.mjs"]) {
+  for (const name of ["orphan-guard.test.mjs", "os-tools.test.mjs", "pack-machines.test.mjs"]) {
     assert.ok(found.includes(name), `${name}: its macOS tests are no longer detected`);
   }
 
-  // 3. requireMacTests fails on any skipped, failed, or missing test (except LINUX_ONLY_TESTS).
+  // 3. requireMacTests fails on any skipped, failed, or missing test.
   const sources = {
-    "scripts/host-verification-sandbox.test.mjs": `test("SwiftPM builds", () => {});\n]) test("refuses: " + label, () => {});\ntest("${LINUX_ONLY_TESTS[0]}", () => {});\n`,
+    "scripts/os-tools.test.mjs": `test("double symlink to /usr/bin/git", () => {});\n]) test("refuses: " + label, () => {});\n`,
   };
   const read = file => sources[file] ?? "";
-  const names = [...macNames, ...RELEASE_MAC_PATTERNS, "SwiftPM builds", "refuses: a"];
+  const names = [...macNames, ...RELEASE_MAC_PATTERNS, "double symlink to /usr/bin/git", "refuses: a"];
   const tap = (change = {}) => names.filter(name => change[name] !== null)
     .map((name, i) => `${change[name] === "not ok" ? "not ok" : "ok"} ${i + 1} - ${name.replaceAll("#", "\\#")}${change[name]?.startsWith("#") ? ` ${change[name]}` : ""}\n`).join("");
-  requireMacTests(tap() + `ok 99 - ${LINUX_ONLY_TESTS[0]} # SKIP Linux required\n`, read, true);
-  for (const name of ["SwiftPM builds", "refuses: a"]) {
+  requireMacTests(tap(), read, true);
+  for (const name of ["double symlink to /usr/bin/git", "refuses: a"]) {
     assert.throws(() => requireMacTests(tap({ [name]: "# SKIP reason" }), read, true), err => err.message.includes(`macOS test skipped: ${name}`), name);
     assert.throws(() => requireMacTests(tap({ [name]: "not ok" }), read, true), /macOS test failed: /, name);
     assert.throws(() => requireMacTests(tap({ [name]: null }), read, true), /no passing macOS test for /, name);
     assert.ok(missingMacTest(names.filter(item => item !== name), read, true), name);
   }
   assert.throws(() => requireMacTests(tap() + "    ok 1 - inner # SKIP\n", read, true), /macOS test skipped: inner/);
-  assert.throws(() => requireMacTests(tap() + `not ok 99 - ${LINUX_ONLY_TESTS[0]}\n`, read, true), /macOS test failed: Linux/);
   assert.equal(missingMacTest(names, read, true), null);
 });

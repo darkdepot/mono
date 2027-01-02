@@ -134,13 +134,14 @@ pack releases must be verified on the host and published through
    or `landing.validation.check`) and runs Mono's `node scripts/verify.mjs`,
    `verify` requires green full GitHub CI for the exact same Git tree (red or
    absent CI refuses, pending CI is awaited) and runs once the tests only a Mac
-   can run: `MAC_TESTS` inside `sandbox-exec`, `RELEASE_MAC_RUNS` outside it.
+   can run directly in a clean checkout with temporary `HOME` (`MAC_TESTS` and
+   `RELEASE_MAC_RUNS`).
    It writes the CI+host record to `landing/release-verification/<tree>.json`
    (passed macOS tests in `host.tests`); no status, no tag. QA then reads it with
    `pack-release.mjs check-record`. Repeat tests only when one failed
    (`verify.mjs --rerun-failed`), the flaky tests themselves changed, the tree
    has no record, or the environment changed. `--full` replaces CI with `verify.mjs`
-   on the Mac, outside the sandbox; name the reason in the release Issue.
+   on the Mac; name the reason in the release Issue.
 2. Publish the tag:
    `node scripts/pack-release.mjs publish --root "$PRODUCT_STATE" --repo "$REPO" --tag "v$RELEASE_VERSION" --commit "$RELEASE_COMMIT"`.
    It validates the green record for the commit's tree and configured command,

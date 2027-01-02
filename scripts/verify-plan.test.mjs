@@ -110,7 +110,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
   }
-  for (const id of ["login-preflight", "skills-continuation", "model-routes", "orphan-guard", "decision-storage", "validate-plugin", "validate-workflow", "validate-workflow-test"]) {
+  for (const id of ["login-preflight", "skills-continuation", "model-routes", "orphan-guard", "mono-home", "validate-plugin", "validate-workflow", "validate-workflow-test"]) {
     assert.ok(ci.units.some((unit) => unit.id === id), `expected ${id} in plan`);
   }
   assert.equal(ci.units.some((unit) => unit.id === "other-tests"), false, "every repo script test is assigned explicitly or to workbench");
