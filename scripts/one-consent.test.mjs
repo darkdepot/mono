@@ -8,8 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test, atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
 import { checkIdea, checkResearch, checkResearchSnapshot, ideaFingerprint } from './idea-gate.mjs';
-import { dispatchIdea, ideaBinding, verifyIdeaArtifact } from './orchestrator/command-state.mjs';
-import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
+import { dispatchIdea, ideaBinding, ideaDispatchFixture, ideaProjectId, verifyIdeaArtifact } from './fixtures/idea-dispatch.mjs';
 import { compositionFixture } from './test-fixtures/design-gate.mjs';
 
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
@@ -810,7 +809,7 @@ test('MONO-1441 AC1: 5-section idea without unknowns passes record, verify, prep
     const cfgObj = { projectName: 'Demo', languages: { linear }, ...(customHeadings ? { ideaGate: { headings: customHeadings } } : {}) };
     const cfg = write(path.join(sub, 'config.json'), cfgObj);
     const out = path.join(sub, 'out');
-    const decision = write(path.join(sub, 'decision.md'), 'Решение владельца: утверждаю.\nВедёт оркестратор.\nДо начала работы выясню: срок обновления.\n');
+    const decision = write(path.join(sub, 'decision.md'), 'Решение владельца: утверждаю.\nВедёт сессия проекта.\nДо начала работы выясню: срок обновления.\n');
     const rec = cli(['record', '--draft', write(path.join(sub, 'draft.md'), draft), '--project', projectId, '--decision', decision, '--config', cfg, '--out', out]);
     assert.equal(rec.status, 0, `${tag} record: ${rec.stdout}${rec.stderr}`);
     const body = fs.readFileSync(path.join(out, 'body.md'), 'utf8');

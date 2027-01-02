@@ -117,7 +117,7 @@ test('«было / станет»: only listed deprecated fields and pair record
   for (const field of ['prerequisites', 'deployApproval']) assert.equal(Object.hasOwn(after, field), false);
   assert.deepEqual(after.workflows, { documentation: 'fixture docs workflow', deploy: 'fixture deploy text: run the fixture release by hand' });
   assert.deepEqual(after.artifactRoots, ['plans']);
-  assert.deepEqual(after.issueOnlyLane, { ownerPrincipal: owner });
+  assert.deepEqual(after.issueOnlyLane, { enabled: true, ownerPrincipal: owner });
   assert.deepEqual(after.orchestration, { delivery: { evidenceLimitSec: 6000 }, ship: { greptile: { mode: 'none' } } });
   assert.equal(Object.hasOwn(after.models, 'pairingAccepted'), false);
   assert.equal(Object.hasOwn(after.models.roles, 'autoreview'), false);
@@ -325,11 +325,35 @@ test('U17: a file rewritten by this release with a later design.tool figma and a
 });
 
 test('a file that already fails the config check shows that line; the rewrite does not add a failure', async t => {
-  const f = fixture(t, oldShape({ issueOnlyLane: { enabled: true, ownerPrincipal: '<set team name>' } }));
+  const f = fixture(t, oldShape({ linearTeam: '<set team name>', issueOnlyLane: { enabled: '<set team name>', ownerPrincipal: '<set owner>' } }));
   const result = await settingsCheck(f.options);
   assert.match(result.text, /файл и сейчас не проходит проверку \(Project config contains unresolved <\.\.\.> placeholder\)/);
   await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
-  assert.deepEqual(f.read().issueOnlyLane, { ownerPrincipal: '<set team name>' });
+  assert.deepEqual(f.read().issueOnlyLane, { enabled: '<set team name>', ownerPrincipal: '<set owner>' });
+});
+
+test('MONO-1492: issueOnlyLane in new-shape settings is accepted without errors or rewrite offers', async t => {
+  for (const lane of [
+    { enabled: true, ownerPrincipal: owner },
+    { enabled: false },
+    { enabled: '<set team name>' },
+    { ownerPrincipal: owner },
+    { enabled: true, ownerPrincipal: '  ' },
+    {},
+  ]) {
+    const f = fixture(t, {
+      schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture',
+      languages: { linear: 'Russian', repo: 'English' }, issueOnlyLane: lane,
+    });
+    assert.equal(isOldShape(f.read()), false, JSON.stringify(lane));
+    const result = await settingsCheck(f.options);
+    assert.equal(rewriteOffer(result), undefined, JSON.stringify(lane));
+    assert.deepEqual(result.errors, [], JSON.stringify(lane));
+    assert.equal(result.text, '', JSON.stringify(lane));
+    const check = spawnSync(process.execPath, [path.join(OWN, 'scripts/project-config.mjs'), '--repo', f.repo, '--check'], { encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stdout + check.stderr);
+    assert.doesNotMatch(check.stdout + check.stderr, /issueOnlyLane|Warning/);
+  }
 });
 
 test('the command never stops a stage entry and prints nothing for a new-shape file without offers', t => {
@@ -368,7 +392,7 @@ test('MONO-1228: without --host the check takes the chat that runs it, whatever 
 
 test('every entry point with a person runs the check (U16)', () => {
   assert.match(fs.readFileSync(path.join(OWN, 'references/settings-check.md'), 'utf8'), /`node <pack-root>\/scripts\/settings-check\.mjs --repo /);
-  for (const skill of ['orchestrator', 'idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff', 'issue', 'implementation'])
+  for (const skill of ['orchestrator', 'idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff', 'implementation'])
     assert.match(fs.readFileSync(path.join(OWN, 'skills', skill, 'SKILL.md'), 'utf8'), /scripts\/settings-check\.mjs|references\/settings-check\.md/, skill);
 });
 
@@ -894,24 +918,6 @@ test('MONO-711: a local terminal recipe allows GPT selection before origin/main 
   await settingsApply({ ...f.options, consent: check.consent, rewrite: true });
   assert.equal(f.read().qa.mode, 'terminal');
   assert.equal(fs.existsSync(choices), false);
-
-  const issue = 'TEST-711', expected = path.join(f.tmp, 'expected.json'), issueFile = path.join(f.tmp, 'issue.md');
-  fs.mkdirSync(f.options.root, { recursive: true });
-  fs.writeFileSync(expected, JSON.stringify({ issue, head, base: head, scope: 'task', mode: 'given-version',
-    kind: 'behavior', recipeSource: 'config', expectedItems: ['fixture expectation'] }));
-  fs.writeFileSync(issueFile, '# Fixture issue\n');
-  const bin = path.join(f.tmp, 'bin');
-  fs.mkdirSync(bin);
-  fs.symlinkSync(path.join(OWN, 'scripts/test-fixtures/fake-codex-linear.mjs'), path.join(bin, 'codex'));
-  const catalog = path.join(bin, 'catalog');
-  fs.writeFileSync(catalog, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(knownCodex))});\n`, { mode: 0o700 });
-  const result = spawnSync(process.execPath, ['scripts/orchestrator/qa.mjs', 'launch-gpt', '--root', f.options.root,
-    '--issue', issue, '--head', head, '--repo', f.repo, '--config', main, '--expected', expected, '--issue-file', issueFile],
-  { encoding: 'utf8', env: { ...process.env, ...f.env, PATH: bin + path.delimiter + process.env.PATH,
-    MONO_MODEL_CATALOG_BIN: catalog, MONO_LOGIN_PROBE_BIN: fakeLogin, MONO_FAKE_LOGIN: '{}' } });
-  assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /в origin\/main нужен конфиг qa/);
-  assert.equal(fs.existsSync(path.join(f.options.root, 'qa', issue, head, 'task-launch.json')), false);
 });
 
 test('MONO-978: settingsCheck rejects unknown linearEstimates.scale and rewrite moves valid choice into main config', async t => {

@@ -121,7 +121,7 @@ test("release notes: summary preserves dots in code, links, filenames, versions,
     "- Команда `scripts/release-notes.mjs --tag v1.2.3. Next` готовит заметки. Вторая фраза (MONO-201).",
     "- Ссылка [SECURITY.md](https://github.com/darkdepot/mono/blob/main/SECURITY.md) и адрес https://github.com/darkdepot/mono/security/advisories/new открывают форму. Дальше детали (MONO-202).",
     "- Обновлены release.yml и .codex-plugin/plugin.json для v0.99.0 и 1.2.3-rc.1. Детали ниже (MONO-203).",
-    "- У проекта строка «Проект идёт в Capy.» или «Проект идёт на Mac.» без лишнего разрыва (MONO-204)",
+    "- У проекта строка «Проект идёт в облаке.» или «Проект идёт на Mac.» без лишнего разрыва (MONO-204)",
     "- Пункт без ясной первой фразы, только запятые и версия v0.99.0 (UTF-8) (MONO-205)",
     "",
   ].join("\n");
@@ -133,7 +133,7 @@ test("release notes: summary preserves dots in code, links, filenames, versions,
     "- Команда `scripts/release-notes.mjs --tag v1.2.3. Next` готовит заметки.",
     "- Ссылка [SECURITY.md](https://github.com/darkdepot/mono/blob/main/SECURITY.md) и адрес https://github.com/darkdepot/mono/security/advisories/new открывают форму.",
     "- Обновлены release.yml и .codex-plugin/plugin.json для v0.99.0 и 1.2.3-rc.1.",
-    "- У проекта строка «Проект идёт в Capy.» или «Проект идёт на Mac.» без лишнего разрыва",
+    "- У проекта строка «Проект идёт в облаке.» или «Проект идёт на Mac.» без лишнего разрыва",
     "- Пункт без ясной первой фразы, только запятые и версия v0.99.0 (UTF-8)",
   ].join("\n"));
 });

@@ -43,14 +43,100 @@ export function stricterRisk(...values) {
   return best >= 0 ? RISK_LEVELS[best] : null;
 }
 
-// MONO-1135, MONO-1480: the risk the host recorded at launch (never a worker report) and/or passed by the
-// orchestrator from the task's «Ревью-гейт». Retire removes the registry entry but keeps the launch pins, so a risky
-// task merged after its worker was retired still waits. When both sources exist and disagree, the stricter wins.
-export function recordedRisk(root, issue) {
-  let entry, pins;
-  try { entry = read(path.join(root, 'workers.json'))[issue]; } catch { /* the launch pins may still answer */ }
-  try { pins = read(recordedPinsFile(root, issue, entry)); } catch { /* an entry marked risky still waits */ }
-  return { risk: stricterRisk(entry?.risk, pins?.risk), release: pins?.release === true, modelRoutes: entry?.modelRoutes ?? pins?.modelRoutes ?? null };
+export function issueRiskFile(root, issue) {
+  return path.join(root, 'qa', issue, 'risk.json');
+}
+
+export function recordIssueRisk({ root, issue, risk, pr = null, release = false }) {
+  const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : null;
+  const parsedRisk = parseRisk(risk);
+  if (!resolvedRoot || !issue || !parsedRisk) return null;
+  const file = issueRiskFile(resolvedRoot, issue);
+  return withTaskMutex(resolvedRoot, issue, () => {
+    let prior = null;
+    try { prior = read(file); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw new Error(`QA: risk.json unreadable for ${issue} (${file}): ${error.message}`);
+    }
+    if (prior !== null && (typeof prior !== 'object' || Array.isArray(prior))) {
+      throw new Error(`QA: risk.json invalid for ${issue} (${file})`);
+    }
+    const priorRisk = parseRisk(prior?.risk, `saved risk in ${file}`);
+    const nextRisk = stricterRisk(priorRisk, parsedRisk);
+    const nonReleaseRisky = Boolean(
+      prior?.nonReleaseRisky === true ||
+      (priorRisk === 'risky' && prior?.release !== true) ||
+      (parsedRisk === 'risky' && release !== true),
+    );
+    const next = {
+      issue,
+      risk: nextRisk,
+      ...(Number.isInteger(pr) && pr > 0 ? { pr } : Number.isInteger(prior?.pr) ? { pr: prior.pr } : {}),
+      ...(release === true || prior?.release === true ? { release: true } : {}),
+      ...(nonReleaseRisky ? { nonReleaseRisky: true } : {}),
+      at: Date.now(),
+    };
+    atomicJson(file, next);
+    return next;
+  });
+}
+
+// MONO-1135, MONO-1480, MONO-1485: the risk the host recorded at launch, on the issue (survives head changes),
+// or in gate.json. Stored risk values are validated strictly; when sources disagree, the strictest wins.
+export function recordedRisk(root, issue, head = null) {
+  const resolvedRoot = typeof root === 'string' && root.trim() ? path.resolve(root) : root;
+  let entry = null, pins = null, issueRisk = null, gate = null;
+  try { entry = read(path.join(resolvedRoot, 'workers.json'))?.[issue] ?? null; } catch { /* corrupt/missing workers.json falls back to dispatch pins */ }
+  const explicitPins = typeof entry?.pins?.file === 'string' && entry.pins.file.trim() ? entry.pins.file.trim() : null;
+  const expectedDigest = typeof entry?.pins?.digest === 'string' && /^[a-f0-9]{64}$/i.test(entry.pins.digest) ? entry.pins.digest.toLowerCase() : null;
+  if (explicitPins && expectedDigest) {
+    let bytes;
+    try { bytes = fs.readFileSync(explicitPins); }
+    catch (error) { throw new Error(`QA: pinned launch settings unreadable for ${issue} (${explicitPins}): ${error.code ?? error.message}`); }
+    const actual = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (actual !== expectedDigest) throw new Error(`QA: pinned launch settings digest mismatch for ${issue} (${explicitPins})`);
+    try { pins = JSON.parse(bytes.toString('utf8')); }
+    catch (error) { throw new Error(`QA: pinned launch settings invalid JSON for ${issue} (${explicitPins}): ${error.message}`); }
+  } else {
+    try { pins = read(recordedPinsFile(resolvedRoot, issue, entry)); } catch { /* an entry marked risky still waits */ }
+  }
+  if (resolvedRoot && issue) {
+    const rf = issueRiskFile(resolvedRoot, issue);
+    try { issueRisk = read(rf); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw new Error(`QA: risk.json unreadable for ${issue} (${rf}): ${error.message}`);
+    }
+    if (issueRisk !== null && (typeof issueRisk !== 'object' || Array.isArray(issueRisk))) {
+      throw new Error(`QA: risk.json invalid for ${issue} (${rf})`);
+    }
+  }
+  if (resolvedRoot && issue && sha(head)) {
+    const gf = gateFile(resolvedRoot, issue, head);
+    try { gate = read(gf); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw new Error(`QA: gate.json unreadable for ${issue} (${gf}): ${error.message}`);
+    }
+    if (gate !== null && (typeof gate !== 'object' || Array.isArray(gate))) {
+      throw new Error(`QA: gate.json invalid for ${issue} (${gf})`);
+    }
+  }
+  const entryRisk = parseRisk(entry?.risk, `saved workers.json risk for ${issue}`);
+  const pinsRisk = parseRisk(pins?.risk, `saved pins.json risk for ${issue}`);
+  const issueRiskVal = parseRisk(issueRisk?.risk, `saved risk.json risk for ${issue}`);
+  const gateRiskVal = parseRisk(gate?.risk, `saved gate.json risk for ${issue}`);
+  const nonReleaseRisky = Boolean(
+    (entryRisk === 'risky' && pins?.release !== true) ||
+    (pinsRisk === 'risky' && pins?.release !== true) ||
+    issueRisk?.nonReleaseRisky === true ||
+    (issueRiskVal === 'risky' && issueRisk?.release !== true) ||
+    (gateRiskVal === 'risky' && gate?.release !== true),
+  );
+  return {
+    risk: stricterRisk(entryRisk, pinsRisk, issueRiskVal, gateRiskVal),
+    release: pins?.release === true || issueRisk?.release === true || gate?.release === true,
+    nonReleaseRisky,
+    modelRoutes: entry?.modelRoutes ?? pins?.modelRoutes ?? null,
+  };
 }
 function recordedPinsFile(root, issue, entry) {
   if (typeof entry?.pins?.file === 'string' && entry.pins.file.trim()) return entry.pins.file;
@@ -60,10 +146,13 @@ function recordedPinsFile(root, issue, entry) {
   }
   return lastPinsFile(root, issue);
 }
-function taskTesterMode(root, issue, { risk, release } = {}) {
+function taskTesterMode(root, issue, { head, risk, release } = {}) {
   const requested = parseRisk(risk);
-  const recorded = recordedRisk(root, issue);
-  if (recorded.release || release === true) return 'release';
+  const recorded = recordedRisk(root, issue, head);
+  if (recorded.nonReleaseRisky) return 'gate';
+  if (release === true) return 'release';
+  if (recorded.risk === 'risky') return 'gate';
+  if (recorded.release && requested !== 'risky') return 'release';
   const effective = stricterRisk(requested, recorded.risk);
   return effective === 'risky' ? 'gate' : ORDINARY_RISKS.includes(effective) ? 'release' : 'no-risk';
 }
@@ -78,13 +167,13 @@ function lastPinsFile(root, issue) {
 // `release` (ordinary risk or pack release: checked at release), `no-risk` (no host-recorded risk: checked at release),
 // `on-request` (switched off before merge), `off` (the owner declined QA), `ask` (no recipe and no answer yet) or
 // `setup` (the owner agreed, the agent composes the recipe). A product with a recipe already has the owner's consent.
-export function testerMode(config, { root, issue, risk, release } = {}) {
+export function testerMode(config, { root, issue, head, risk, release } = {}) {
   const parsedRisk = parseRisk(risk);
   const recipe = qaRecipeSource(config);
   if (config.qa?.enabled === false) return 'off';
   if (!qaBeforeMerge(config)) return 'on-request';
   if (!recipe) return config.qa?.enabled === true ? 'setup' : 'ask';
-  return taskTesterMode(root, issue, { risk: parsedRisk, release });
+  return taskTesterMode(root, issue, { head, risk: parsedRisk, release });
 }
 
 // MONO-484: a pass is bound to the effective recipe, not only to its source category.
@@ -206,13 +295,20 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
     // MONO-532 (R9), MONO-1135, MONO-1480: the merge goes on without the tester, with its line: switched off (on request
     // and before a release), ordinary/release or unrecorded risk (checked at release), declined, not agreed or no recipe yet.
     // The polish closure on main (`main-final`) and `ungatedTester` (`forceGate`) read passes for any risk.
-    const tester = forceGate ? 'gate' : testerMode(config, { root, issue, risk, release });
+    const tester = forceGate ? 'gate' : testerMode(config, { root, issue, head, risk, release });
     if (!recipeSource || (tester !== 'gate' && mode === 'ship'))
       return { state: 'not-connected', reason: TESTER_LINES[tester === 'gate' ? 'setup' : tester], ...(tester === 'setup' ? { setup: 'recipe' } : {}) };
     connected = true;
     const stateFile = path.join(root, 'qa/state.json');
-    // No host state yet: the tester has not started. The code keeps the answer `waiting`.
-    if (!snapshot && !fs.existsSync(stateFile)) throw Object.assign(new Error('QA: ждёт проверки тестировщиком'), { code: 'ENOENT' });
+    // No host state yet: if a pass already exists on disk, name the missing state-write command explicitly.
+    if (!snapshot && !fs.existsSync(stateFile)) {
+      const passDir = issue && sha(head) ? path.join(root, 'qa', issue, head) : null;
+      const hasPass = Boolean(passDir && (fs.existsSync(path.join(passDir, 'task-report.json')) || fs.existsSync(path.join(passDir, 'task-progress.json'))));
+      const message = hasPass
+        ? 'QA: ждёт состояния хоста (qa/state.json отсутствует; запишите его командой qa.mjs state-write)'
+        : 'QA: ждёт проверки тестировщиком';
+      throw Object.assign(new Error(message), { code: 'ENOENT' });
+    }
     const state = snapshot ?? read(stateFile), task = state.tasks?.[issue];
     need(task && task.head === head && sha(head), 'current task/head missing from host state');
     need(task.project === null || (typeof task.project === 'string' && task.project.trim()), 'task project must be explicit');
@@ -345,7 +441,10 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
       // on the new rules (expectations with kind); without kind the gate reads the report as 0.58 did.
       // A project pass whose build's task expectations cannot be read honours a progress file (fail closed).
       const newRules = newRulesBuild(dir, scope, expected);
-      const honourProgress = expected.hostRunner === 'gpt' || newRules !== false;
+      const reportFile = path.join(dir, `${scope}-report.json`);
+      const hasLaunch = fs.existsSync(path.join(dir, `${scope}-launch.json`));
+      const hasReport = fs.existsSync(reportFile);
+      const honourProgress = expected.hostRunner === 'gpt' || newRules !== false || hasLaunch || !hasReport;
       const open = honourProgress && openPassReason(root, target.issue, target.head, scope);
       if (open) throw Object.assign(new Error(`QA: ${open}`), { code: 'QA_PASS_OPEN' });
       // New rules only: the task expectations of that build carry `kind` (the project pass reads its task's).
@@ -359,14 +458,23 @@ export function qaDeliveryState({ root, config, issue, head, ship, shipCertifica
       if (expected.recipeDigest !== undefined)
         need(expected.recipeDigest === qaRecipeDigest(config), 'recipe changed since the expectations were saved');
       // One read of the report: the bytes a closed pass is bound to are the bytes validated.
-      const reportFile = path.join(dir, `${scope}-report.json`);
-      const reportBytes = fs.readFileSync(reportFile);
+      let reportBytes;
+      try { reportBytes = fs.readFileSync(reportFile); }
+      catch (error) {
+        if (error.code === 'ENOENT') {
+          throw Object.assign(new Error(`QA: нет сохранённого отчёта ${scope}-report.json на ${target.head}`), { code: 'ENOENT', path: reportFile });
+        }
+        throw error;
+      }
       const report = JSON.parse(reportBytes);
       let publicationError, publicationDebt = null;
       try { publicationDebt = requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes, legacyPublications }); }
       catch (error) { publicationError = error; }
-      const closed = honourProgress && openPassReason(root, target.issue, target.head, scope, reportBytes);
-      if (closed) throw publicationError ?? Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
+      const closed = openPassReason(root, target.issue, target.head, scope, reportBytes, { ship: incomingShip, expected: saved });
+      if (closed && /was closed for PR #/u.test(closed)) {
+        throw publicationError ?? Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PR_MISMATCH' });
+      }
+      if (honourProgress && closed) throw publicationError ?? Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
       let cert;
       try {
         cert = validateQaCertificate(reportWithQaCaptures(report, reportFile), expected, {

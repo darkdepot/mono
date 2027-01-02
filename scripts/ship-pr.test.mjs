@@ -1,19 +1,14 @@
 import './test-fixtures/decision-home.mjs';
 import { atomicJson, digest, readJson, runtimePackRoot } from './runtime.mjs';
-import { promisify } from 'node:util';
-import { withRemarkLock } from './remark-check.mjs';
-import { sha256File } from './orchestrator/command-state.mjs';
 import test from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, evaluateReadyShip, u6File, verdictFor, matchesThreadReply, carriedFix } from './ship-pr.mjs';
-import { evaluateShip, shipGateResult } from './gate.mjs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requiredReadyState, checkReadyChecks, leaveDraft, evaluateReadyShip, matchesThreadReply, remarkDigest } from './ship-pr.mjs';
+import { evaluateShip, directShipGateResult } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
-import { prRemarkFindings, remarkDigest } from './code-review.mjs';
-import { greptilePublications, publishGreptileCall } from './greptile-ship.mjs';
 
 const head = 'a'.repeat(40), older = 'b'.repeat(40);
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -100,11 +95,8 @@ test('remarks: bot threads, bot comments, failed CI on the head and owner instru
     ['ci', 'ci:deploy', '(pr)', 1, false, false],
   ]);
   assert.match(readyBlockers({ head, remarks })[0], /T1/);
-  const [urgent] = prRemarkFindings(remarks.map(requestRemark));
-  assert.deepEqual([urgent.source, urgent.weight, urgent.firstSeenHead], ['bot', 'P1', older]);
   assert.doesNotMatch(remarks[0].body, /Fixed in abc/, 'Ship\'s own reply is not part of the remark');
   assert.equal(remarks[0].title, '**Gate lets stale work through**');
-  assert.doesNotThrow(() => prRemarkFindings(remarks.map(requestRemark)), 'every remark is a valid collection request remark');
   const followup = { id: 'urgent', author: { login: 'greptile-apps' }, body: 'P1 urgent quote <!-- mono:ship -->' };
   const reopened = { ...threads[1], comments: [...threads[1].comments, followup] };
   const [thread, review] = collectRemarks({ snapshot: snapshot({ threads: [reopened], botComments: [{ ...followup, head: older }] }),
@@ -129,7 +121,6 @@ test('an edit past the clipping limit still changes the remark', () => {
   const read = body => collectRemarks({ snapshot: snapshot({ botComments: [{ id: 'B1', body, updatedAt: 'u' }] }) })[0];
   const long = 'x'.repeat(5000), first = read(long), second = read(long + ' fix this too');
   assert.ok(first.body.length <= 4000); assert.notEqual(first.digest, second.digest); assert.notEqual(first.body, second.body);
-  assert.doesNotThrow(() => prRemarkFindings([requestRemark(first)]));
 });
 test('remark digest changes when the remark text changes', () => {
   const read = body => collectRemarks({ snapshot: snapshot({ botComments: [{ id: 'B1', body, updatedAt: 'u' }] }) })[0].digest;
@@ -165,9 +156,6 @@ test('mention: once per head and only while the bot has not reported on it', () 
   assert.equal(mentionNeeded({ snapshot: snapshot({ checks: [{ name: 'Greptile Review', head }] }) }), false);
   assert.equal(mentionNeeded({ snapshot: snapshot({ reviews: [{ user: { login: 'greptile-apps[bot]' }, commit_id: head }] }) }), false);
   assert.equal(mentionNeeded({ snapshot: snapshot({ reviews: [{ user: { login: 'greptile-apps[bot]' }, commit_id: older }] }) }), true);
-});
-test('the read-only pass result sits next to the attempt state file, per head', () => {
-  assert.equal(u6File('/s/ship.json', head), `/s/ship.json.u6-${head}.json`);
 });
 
 const author = (extra = '') => `Ship пишет описание для людей.\n\n## Что изменилось\n\n- описание на русском\n\n## Зачем\n\nТак его читают.\n\n## Как проверить\n\n1. Открой PR, увидишь разделы.${extra}\n\nЗадача: [MONO-324](https://linear.app/example/issue/MONO-324)`;
@@ -226,6 +214,10 @@ test('MONO-562: the lines the body command writes follow languages.linear of the
   assert.doesNotMatch(en.author, /Проверки|Задача|прошли/);
   const ru = bodyAuthor({ text: 'Напоминание приходит один раз.\n\nПроверки: всё зелёное', checks, head, issue: 'PLANT-57', language: prLanguage(product(t, 'Russian')) });
   assert.equal(ru.author, 'Напоминание приходит один раз.\n\nПроверки: 1 из 2 прошли; упало: lint · Задача: PLANT-57');
+  const withIssueRu = bodyAuthor({ text: 'Напоминание.\n\nЗадача: [PLANT-57](https://linear.app/example/issue/PLANT-57)', checks, head, issue: 'PLANT-57', language: 'ru' });
+  assert.equal(withIssueRu.author, 'Напоминание.\n\nЗадача: [PLANT-57](https://linear.app/example/issue/PLANT-57)\n\nПроверки: 1 из 2 прошли; упало: lint', 'do not duplicate Задача: KEY when already present');
+  const withIssueEn = bodyAuthor({ text: 'Reminder.\n\nIssue: [PLANT-57](https://linear.app/example/issue/PLANT-57)', checks, head, issue: 'PLANT-57', language: 'en' });
+  assert.equal(withIssueEn.author, 'Reminder.\n\nIssue: [PLANT-57](https://linear.app/example/issue/PLANT-57)\n\nChecks: 1 of 2 passed; failed: lint', 'do not duplicate Issue: KEY when already present');
   assert.match(draftBody({ issue: 'PLANT-57', issueUrl: 'https://l/PLANT-57', title: 'One reminder', language: 'en' }), /\nIssue: \[PLANT-57\]/);
   assert.match(draftBody({ issue: 'PLANT-57', issueUrl: 'https://l/PLANT-57', title: 'Одно напоминание' }), /\nЗадача: \[PLANT-57\]/);
 });
@@ -392,14 +384,6 @@ else process.exit(93);
   }
   assert.match(run('on-demand', 'decide', [...decision.slice(0, -1), ' ']).stdout, /nonempty reason/);
   assert.equal(fs.existsSync(comment), false);
-  for (const [command, flags] of [['decide', decision], ['mention', []]])
-    assert.match(run('on-demand', command, flags, { MONO_WORKER_JOURNAL_IDENTITY: 'managed fixture' }).stdout, /orchestrated attempt/);
-  const registry = path.join(work, 'workflow/orchestrator/product/workers.json');
-  fs.mkdirSync(path.dirname(registry), { recursive: true });
-  fs.writeFileSync(registry, JSON.stringify({ child: { stage: 'mono-deliver', repo: repoName, pr: 1 } }));
-  for (const [command, flags] of [['decide', decision], ['mention', []]])
-    assert.match(run('on-demand', command, flags).stdout, /orchestrated attempt/);
-  fs.unlinkSync(registry);
   const skipped = run('on-demand', 'decide', decision);
   assert.equal(skipped.status, 0, skipped.stdout + skipped.stderr);
   const saved = JSON.parse(fs.readFileSync(comment, 'utf8'));
@@ -434,16 +418,6 @@ test('MONO-792: a long P2 cannot hide either urgent reply or mix up their commit
   assert.deepEqual(remarks.map(r => r.body), comments.slice(1).map(c => c.body));
 });
 
-test('MONO-792: late bot remarks keep the original inline and observed issue heads', () => {
-  const user = { login: 'greptile-apps[bot]', type: 'Bot' }, body = 'P1 lost records', created_at = new Date(1000).toISOString();
-  const issue = { node_id: 'IC', user, body, created_at };
-  const reviewComments = [{ ...issue, node_id: 'RC', original_commit_id: older, commit_id: head }];
-  const botComments = [{ id: 'IC', body, user, head: older, observedHeads: [older, head] }];
-  const remarks = collectRemarks({ snapshot: snapshot({ botComments }), reviewComments, issueComments: [issue],
-    late: { publications: [{ head: 'c'.repeat(40), at: 0 }], journal: [] } });
-  assert.deepEqual(remarks.map(r => [r.id, r.head]), [['IC', older], ['RC', older]]);
-});
-
 test('a marked reply must publish the confirmed decision and rationale together', () => {
   const row = { decision: 'rejected', evidence: 'Already guarded.' };
   const reply = { body: [SHIP_MARKER, row.decision, row.evidence].join('\r\n') };
@@ -453,165 +427,7 @@ test('a marked reply must publish the confirmed decision and rationale together'
   assert.equal(matchesThreadReply(undefined, row), false);
 });
 
-test('recorded remark decisions bind ready to the current PR, reasoning and commits', async t => {
-  const { recordProductCatalog } = await import('./decision-storage.mjs');
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-')));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  recordProductCatalog(dir, { home: process.env.HOME, env: {} });
-  const root = path.join(dir, 'control'), worktree = path.join(dir, 'work');
-  const pinsFile = path.join(root, 'dispatch', 'TEST-1-a2', 'pins.json');
-  const input = path.join(worktree, 'proposal.json'), stateFile = path.join(worktree, 'state'), state = u6File(stateFile, head);
-  atomicJson(pinsFile, { root, worktree });
-  const binding = { file: pinsFile, digest: sha256File(pinsFile) };
-  const remark = { id: 'bot-1', source: 'bot', title: 'remark', body: 'old text', urgent: false, head };
-  const live = [{ ...remark, digest: remarkDigest(remark) }];
-  const remarks = [{ ...remark, decision: 'rejected', evidence: 'line 1' }];
-  atomicJson(input, remarks);
-  const context = { request: { pins: binding, worktree, head }, base: older, live };
-  const ready = (extra = {}) => verdictFor({ ...context, ...extra }, state);
-  assert.equal(ready({ live: [] }), null, 'nothing recorded and nothing to settle');
-  assert.throws(() => ready(), /unreadable direct remark verdict/);
-  // MONO-1101: ship-pr.mjs check records dispositions directly, without a model call or a running collector.
-  const check = (...args) => spawnSync(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
-    'check', '--worktree', worktree, '--head', head, '--base', older, '--remarks', input, ...args],
-    { cwd: worktree, env: { ...process.env, PATH: worktree + ':/usr/bin:/bin' }, encoding: 'utf8', timeout: 15000 });
-  const recorded = check('--pins', pinsFile, '--state-file', stateFile);
-  assert.equal(recorded.status, 0, recorded.stderr + recorded.stdout);
-  assert.deepEqual(JSON.parse(recorded.stdout), { file: state, needsFix: [] });
-  assert.deepEqual(readyBlockers({ head, remarks: live, check: ready() }), []);
-  withRemarkLock(binding, () => assert.throws(() => withRemarkLock(binding, () => {}), /in progress/));
-  for (const change of [{ live: [] }, { live: [...live, live[0]] }, { live: [{ ...live[0], digest: 'edited' }] }])
-    assert.throws(() => ready(change), /live PR remarks differ/);
-  for (const change of [{ base: head }, { request: { ...context.request, head: older } }])
-    assert.throws(() => ready(change), /stale/);
-  for (const change of [{ evidence: 'different' }, { decision: 'deferred' }, { body: 'new text' }]) {
-    atomicJson(input, [{ ...remarks[0], ...change }]);
-    assert.throws(() => ready(), /changed decisions/);
-  }
-  atomicJson(input, remarks);
-  atomicJson(state, {});
-  assert.throws(() => ready(), /no recorded remark decisions/);
-  const manual = check('--state-file', path.join(dir, 'manual'));
-  assert.equal(manual.status, 1);
-  assert.match(manual.stdout, /must be outside|overlapping grants/);
-});
-
-test('MONO-908 round 1: carriedFix accepts reviewed SHA-less P1 comment from non-Greptile review bots (e.g. Devin) and rejects unreviewed/non-bot ones', () => {
-  const origin = '1'.repeat(40);
-  const fixedHead = '2'.repeat(40);
-  const commentAt = '2026-12-21T08:00:00Z';
-  const body = '**P1** Missing null guard in handler.';
-  const commentId = 'IC_devin_p1';
-  const item = { id: commentId, source: 'bot', file: '(pr)', line: 1, title: 'P1 Missing null guard', body, urgent: true, head: fixedHead, headless: true };
-  const input = { id: commentId, source: 'bot', file: '(pr)', line: 1, title: 'P1 Missing null guard', body, urgent: true, head: origin };
-  const [finding] = prRemarkFindings([input]);
-  const makeReceipt = (overrides = {}) => ({
-    head: fixedHead,
-    recordedAt: '2026-12-21T08:05:00Z',
-    prRemarks: [input],
-    review: {
-      outcome: 'clean',
-      spent: true,
-      round: 2,
-      contractDigest: 'c-digest',
-      record: {
-        findings: [{ ...finding, status: 'closed', unchecked: false, firstSeenHead: origin, lastCheckedHead: fixedHead }],
-        rounds: [{ head: fixedHead, number: 2, findingKeys: [finding.key] }],
-      },
-    },
-    ...overrides,
-  });
-  const previous = sha => sha === origin ? { head: origin, recordedAt: '2026-12-21T07:55:00Z', review: { contractDigest: 'c-digest' } } : null;
-  const devinSnap = { head: fixedHead, threads: [], botComments: [{ id: commentId, user: { login: 'devin-ai-integration[bot]', type: 'Bot' }, reviewBot: true, body, createdAt: commentAt, updatedAt: commentAt }] };
-  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous), true, 'reviewed Devin SHA-less P1 fix must be accepted');
-  const nonBotSnap = { head: fixedHead, threads: [], botComments: [{ id: commentId, user: { login: 'random[bot]', type: 'Bot' }, reviewBot: false, body, createdAt: commentAt, updatedAt: commentAt }] };
-  assert.equal(carriedFix(item, nonBotSnap, makeReceipt(), previous), false, 'non-review bot must be rejected');
-  // MONO-1101: single-pass review closes fixed remarks without a separate checker pass; open (unclosed) findings still reject.
-  const uncheckedReceipt = makeReceipt();
-  uncheckedReceipt.review.record.findings[0].unchecked = true;
-  assert.equal(carriedFix(item, devinSnap, uncheckedReceipt, previous), true, 'single-pass closed fix must be accepted');
-  const openReceipt = makeReceipt();
-  openReceipt.review.record.findings[0].status = 'confirmed';
-  assert.equal(carriedFix(item, devinSnap, openReceipt, previous), false, 'unclosed finding must be rejected');
-  // After rebase: follows(origin, fixedHead) is true while ancestor(origin, fixedHead) is false.
-  const follows = (from, to) => from === origin && to === fixedHead;
-  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows }), true, 'rebased Devin SHA-less P1 fix must be accepted');
-  assert.equal(carriedFix(item, devinSnap, makeReceipt(), previous, { follows: () => false }), false, 'non-following head must be rejected');
-});
-
-test('MONO-1112: DNS failure on Greptile call POST clears pending and lets retry post while post-send network error keeps pending', async t => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'greptile-dns-')));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const evidenceRoot = path.join(dir, 'evidence');
-  fs.mkdirSync(evidenceRoot, { recursive: true });
-
-  const makeHarness = (number, firstError) => {
-    const comments = [];
-    let postAttempts = 0;
-    let refused = 0;
-    const callsFile = path.join(evidenceRoot, `greptile-calls-${digest({ repo: 'o/r', number })}.json`);
-    const gh = (...args) => {
-      if (args.includes('POST')) {
-        postAttempts++;
-        if (postAttempts === 1) throw firstError;
-        const c = {
-          id: postAttempts,
-          user: { login: 'owner', id: 7 },
-          body: args.at(-1).slice('body='.length),
-          created_at: new Date().toISOString(),
-          html_url: `https://github.com/o/r/pull/${number}#issuecomment-${postAttempts}`,
-        };
-        comments.push(c);
-        return c;
-      }
-      if (args.includes('--slurp')) return [comments];
-      if (args.includes('user')) return { login: 'owner', id: 7 };
-      return { state: 'open', draft: false, user: { login: 'owner' }, head: { sha: head } };
-    };
-    const call = () => publishGreptileCall(
-      { repo: 'o/r', number, head, reason: 'Manual review', history: { evidenceRoot }, onRefused: () => { refused++; } },
-      { json: gh },
-    );
-    return { call, callsFile, comments, getRefused: () => refused, getPostAttempts: () => postAttempts };
-  };
-
-  // AC1: DNS resolution failures mean POST never left the host -> clear pending, invoke onRefused, rethrow, retry succeeds.
-  const dnsErrors = [
-    'error connecting to api.github.com: dial tcp: lookup api.github.com: no such host',
-    'Could not resolve host: api.github.com',
-    'Post "https://api.github.com/repos/o/r/issues/3/comments": dial tcp: lookup api.github.com on 127.0.0.53:53: server misbehaving',
-  ];
-  for (const [index, stderr] of dnsErrors.entries()) {
-    const err = Object.assign(new Error('Command failed: gh api'), { stdout: '', stderr, status: 1, pid: 12345 });
-    const h = makeHarness(index + 1, err);
-    await assert.rejects(h.call(), thrown => thrown === err, `DNS failure must rethrow (${stderr})`);
-    assert.equal(h.getRefused(), 1, `onRefused must run on DNS failure (${stderr})`);
-    assert.deepEqual(readJson(h.callsFile), { calls: [] }, `pending must be cleared on DNS failure (${stderr})`);
-    const retried = await h.call();
-    assert.equal(retried.posted, true, `retry must post after DNS failure (${stderr})`);
-    assert.equal(h.comments.length, 1);
-    assert.equal(readJson(h.callsFile).pending, undefined);
-    assert.equal(readJson(h.callsFile).calls.length, 1);
-  }
-
-  // AC2: network failures after send (or HTTP 5xx carrying DNS words) keep pending so retry does not double-spend.
-  const ambiguousErrors = [
-    'error connecting to api.github.com: read tcp 10.0.0.2:54321->140.82.121.6:443: read: connection reset by peer',
-    'Post "https://api.github.com/repos/o/r/issues/11/comments": context deadline exceeded (Client.Timeout exceeded while awaiting headers)',
-    'gh: upstream lookup api.github.com failed (HTTP 502)',
-  ];
-  for (const [index, stderr] of ambiguousErrors.entries()) {
-    const err = Object.assign(new Error('Command failed: gh api'), { stdout: '', stderr, status: 1, pid: 12345 });
-    const h = makeHarness(index + 10, err);
-    await assert.rejects(h.call(), thrown => thrown === err, `ambiguous failure must rethrow (${stderr})`);
-    assert.equal(h.getRefused(), 0, `onRefused must not run on ambiguous failure (${stderr})`);
-    assert.deepEqual(readJson(h.callsFile), { calls: [], pending: { head } }, `pending must remain on ambiguous failure (${stderr})`);
-    await assert.rejects(h.call(), /Greptile call awaiting read-back/, `retry must block without read-back (${stderr})`);
-    assert.equal(h.getPostAttempts(), 1, 'second call must not POST while pending awaits read-back');
-  }
-});
-
-test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGES_REQUESTED and null rollup, guards ready_for_review and preflight base', async () => {
+test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGES_REQUESTED and null rollup, and guards ready_for_review', async () => {
   const baseOid = '9'.repeat(40);
   const movedHead = '8'.repeat(40);
   const movedBaseOid = '7'.repeat(40);
@@ -668,26 +484,6 @@ test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGE
   assert.equal(p2.ship, 'pending');
   assert.match(p2.shipReason, /deploy-preview pending/);
 
-  // 5. Preflight proof is reused only when head and base match; moved head or moved base drops cached proof.
-  const seenProofs = [];
-  const fakeProof = { receipt: { path: '/tmp/r.json', digest: 'd' } };
-  await evaluateReadyShip(
-    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap(), proof: fakeProof },
-    {
-      readSnapshot: () => baseSnap(),
-      shipGateResult: async (_req, io) => { seenProofs.push(io.proof); return { line: 'ok', prReport: { pr: 820 } }; },
-    },
-  );
-  await evaluateReadyShip(
-    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap(), proof: fakeProof },
-    {
-      readSnapshot: () => baseSnap({ baseRefOid: movedBaseOid }),
-      shipGateResult: async (_req, io) => { seenProofs.push(io.proof); return { line: 'ok', prReport: { pr: 820 } }; },
-    },
-  );
-  assert.equal(seenProofs[0], fakeProof, 'same head and base reuses preflight proof');
-  assert.equal(seenProofs[1], null, 'changed baseRefOid must re-verify preflight');
-
   const moved = await evaluateReadyShip(
     { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125', snapshot: baseSnap() },
     { readSnapshot: () => baseSnap({ head: movedHead, headRefOid: movedHead }) },
@@ -695,9 +491,318 @@ test('MONO-1125: ready + ship reads one fresh full snapshot, catches late CHANGE
   assert.equal(moved.ship, 'fail');
   assert.match(moved.shipReason, /PR head moved/);
 
-  // 6. gate.mjs ship returns structured prReport directly.
-  const gateRes = await shipGateResult({ repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125' }, { snapshot: baseSnap() });
+  // 5. directShipGateResult returns structured prReport directly.
+  const gateRes = await directShipGateResult({ repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1125' }, { snapshot: baseSnap() });
   assert.match(gateRes.line, /PR darkdepot\/mono#820 ready on/);
   assert.equal(gateRes.prReport.pr, 820);
   assert.equal(gateRes.prReport.checks.passed, 1);
+});
+
+test('MONO-1485 R1: P1 #3/#4/#6 and P2 #1/#2/#3 in pr-checks, ship-pr, and greptile-ship', async () => {
+  const { evaluateShip, filterEnforcedRulesetChecks, latestChecksForHead, ShipPending } = await import('./pr-checks.mjs');
+  const { publishGreptileDecision } = await import('./greptile-ship.mjs');
+
+  const greenCi = { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2026-12-23T10:00:00Z', head, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } };
+  const baseSnap = (extra = {}) => ({
+    head, headRefOid: head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    viewer: 'owner', requiredChecks: ['validate'], rules: { available: true, reason: null },
+    checks: [greenCi], reviews: [], threads: [], botComments: [], ...extra,
+  });
+
+  // P1 #3a: new QUEUED check without timestamps supersedes older COMPLETED SUCCESS of same name.
+  const queued = { __typename: 'CheckRun', name: 'validate', status: 'QUEUED', conclusion: null, startedAt: null, completedAt: null, head, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } };
+  assert.equal(latestChecksForHead([greenCi, queued], head)[0].status, 'QUEUED');
+  assert.throws(() => evaluateShip(baseSnap({ checks: [greenCi, queued] })), ShipPending);
+
+  // P1 #3b: active ruleset check missing on head stays required even when mergeStateStatus is CLEAN; inactive rulesets are ignored.
+  const activeRes = filterEnforcedRulesetChecks({
+    rules: [
+      { type: 'required_status_checks', ruleset_id: 1, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+      { type: 'required_status_checks', ruleset_id: 2, parameters: { required_status_checks: [{ context: 'EvalOnly' }] } },
+    ],
+    rulesetEnforcement: id => (id === 1 ? 'active' : 'evaluate'),
+    pr: baseSnap(),
+    final: baseSnap(),
+    checks: [greenCi],
+    head,
+  });
+  assert.deepEqual(activeRes.requiredChecks, ['Verify']);
+  assert.deepEqual(activeRes.ignored.map(item => item.name), ['EvalOnly']);
+
+  // P1 #4: evaluateShip without judgment refuses unresolved human-started thread and bot-started thread with human last word.
+  const humanThread = { id: 'TH1', isResolved: false, comments: [{ id: 'C1', author: { login: 'reviewer' }, body: 'Please fix', publishedAt: '2026-12-23T10:01:00Z', pullRequestReview: { state: 'COMMENTED' } }] };
+  assert.throws(() => evaluateShip(baseSnap({ threads: [humanThread] })), /unresolved thread TH1/);
+  const botThenHuman = {
+    id: 'TB1', isResolved: false,
+    comments: [
+      { id: 'B1', author: { login: 'greptile-apps[bot]' }, body: 'Nit', publishedAt: '2026-12-23T10:01:00Z', pullRequestReview: { state: 'COMMENTED' } },
+      { id: 'H1', author: { login: 'reviewer' }, body: 'Actually this is a real bug', publishedAt: '2026-12-23T10:02:00Z', pullRequestReview: { state: 'COMMENTED' } },
+    ],
+  };
+  assert.throws(() => evaluateShip(baseSnap({ threads: [botThenHuman] })), /unresolved thread TB1/);
+
+  // P1 #6: publishGreptileDecision with action=call refuses draft PR before posting, and on non-draft posts decision + @greptileai call.
+  const postedDraft = [];
+  await assert.rejects(
+    publishGreptileDecision({ repo: 'darkdepot/mono', number: 12, head, action: 'call', reason: 'Risky auth change' }, {
+      json: (...args) => {
+        if (args.includes('POST')) { postedDraft.push(args); return { id: 1, body: '' }; }
+        if (args[1] === 'user') return { login: 'owner' };
+        if (args.some(a => typeof a === 'string' && a.endsWith('/comments'))) return [[]];
+        return { state: 'open', draft: true, head: { sha: head }, user: { login: 'owner' } };
+      },
+    }),
+    /draft/i,
+  );
+  assert.equal(postedDraft.length, 0, 'draft PR must fail before posting decision');
+
+  const postedBodies = [];
+  const comments = [];
+  const decided = await publishGreptileDecision({ repo: 'darkdepot/mono', number: 12, head, action: 'call', reason: 'Risky auth change' }, {
+    json: (...args) => {
+      if (args.includes('POST')) {
+        const body = args.find(a => a.startsWith('body=')).slice('body='.length);
+        const comment = { id: 100 + postedBodies.length, body, html_url: 'https://github.com/darkdepot/mono/pull/12#issuecomment-1', user: { login: 'owner' }, created_at: '2026-12-23T10:05:00Z' };
+        postedBodies.push(body);
+        comments.push(comment);
+        return comment;
+      }
+      if (args[1] === 'user') return { login: 'owner' };
+      if (args.some(a => typeof a === 'string' && a.endsWith('/comments'))) return [comments];
+      return { state: 'open', draft: false, head: { sha: head }, user: { login: 'owner' } };
+    },
+  });
+  assert.equal(decided.called, true);
+  assert.equal(postedBodies.length, 2);
+  assert.match(postedBodies[0], /mono:greptile decision/);
+  assert.match(postedBodies[1], new RegExp(`@greptileai review ${head}`));
+
+  // P2 #1: GitHub-required Greptile Review with app slug greptile-apps is not excluded in evaluateShip or requiredReadyState.
+  const reqGreptileRun = { __typename: 'CheckRun', name: 'Greptile Review', status: 'COMPLETED', conclusion: 'FAILURE', head, checkSuite: { commit: { oid: head }, app: { slug: 'greptile-apps' } } };
+  const reqGreptileSnap = baseSnap({ requiredChecks: ['validate', 'Greptile Review'], checks: [greenCi, reqGreptileRun] });
+  assert.throws(() => evaluateShip(reqGreptileSnap, null, { shipBotMode: 'on-demand' }), /Greptile Review/);
+  assert.deepEqual(requiredReadyState({ snapshot: reqGreptileSnap, head, policy: { shipBotMode: 'on-demand' } }).failed, ['Greptile Review']);
+
+  // P2 #2: evaluateShip explicitly refuses isDraft: true even if mergeStateStatus is CLEAN.
+  assert.throws(() => evaluateShip(baseSnap({ isDraft: true, mergeStateStatus: 'CLEAN' })), /draft/i);
+
+  // P2 #3: resolved owner thread does not emit an owner remark or hold Ready.
+  const resolvedOwner = { id: 'TO1', isResolved: true, comments: [{ id: 'CO1', author: { login: 'owner' }, body: 'Please rename', publishedAt: '2026-12-23T11:00:00Z' }] };
+  const shipStart = [{ node_id: 'I0', body: `${SHIP_MARKER}\nDraft`, user: { login: 'owner' }, created_at: '2026-12-23T09:00:00Z' }];
+  const ownerRemarks = collectRemarks({ snapshot: baseSnap({ threads: [resolvedOwner] }), issueComments: shipStart }).filter(r => r.source === 'owner');
+  assert.deepEqual(ownerRemarks, []);
+});
+
+test('MONO-1485 P3: evaluateShip refuses own PENDING review, missing required checks, and UNKNOWN mergeability', async () => {
+  const { evaluateShip, ShipPending } = await import('./pr-checks.mjs');
+  const greenCi = { __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2026-12-23T10:00:00Z', head, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } };
+  const baseSnap = (extra = {}) => ({
+    head, headRefOid: head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    viewer: 'owner', requiredChecks: ['validate'], rules: { available: true, reason: null },
+    checks: [greenCi], reviews: [], threads: [], botComments: [], ...extra,
+  });
+
+  // 1. Unpublished own PENDING review is a terminal refusal.
+  assert.throws(
+    () => evaluateShip(baseSnap({ reviews: [{ id: 1, state: 'PENDING', user: { login: 'owner' } }] })),
+    /unpublished own PENDING review/,
+  );
+
+  // 2. Missing required check raises ShipPending (and never passes).
+  assert.throws(
+    () => evaluateShip(baseSnap({ requiredChecks: ['validate', 'delayed-required-check'] })),
+    err => err instanceof ShipPending && /required check delayed-required-check absent or pending/.test(err.message),
+  );
+  assert.throws(
+    () => evaluateShip(baseSnap({ requiredChecks: ['validate'], checks: [{ ...greenCi, conclusion: 'FAILURE' }] }), null, { nonBlockingChecks: [{ name: 'validate', reason: 'override attempt' }] }),
+    /required check validate not successful/,
+  );
+
+  // 3. UNKNOWN mergeability or UNKNOWN mergeStateStatus always raises ShipPending.
+  for (const unknown of [
+    { mergeable: 'UNKNOWN' },
+    { mergeStateStatus: 'UNKNOWN' },
+    { mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' },
+  ]) {
+    assert.throws(() => evaluateShip(baseSnap(unknown)), ShipPending, JSON.stringify(unknown));
+  }
+});
+
+test('MONO-1485 P3: readShipSnapshot selects active ruleset checks, ignores evaluate/disabled rulesets, and handles 403/404 vs 500', async t => {
+  const { readShipSnapshot, evaluateShip, ShipPending } = await import('./pr-checks.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-p3-rulesets-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const scenarioFile = path.join(dir, 'scenario.json');
+  fs.writeFileSync(path.join(dir, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const s = JSON.parse(fs.readFileSync(${JSON.stringify(scenarioFile)}, 'utf8'));
+const args = process.argv.slice(2);
+const send = v => { process.stdout.write(JSON.stringify(v) + '\\n'); process.exit(0); };
+const fail = (status, msg) => { process.stdout.write(JSON.stringify({ status: String(status), message: msg }) + '\\n'); process.stderr.write('gh: ' + msg + ' (HTTP ' + status + ')\\n'); process.exit(1); };
+const query = args.find(a => a.startsWith('query=')) || '';
+if (args.includes('user')) send({ login: 'owner' });
+if (args.includes('--slurp')) send([[]]);
+const rulesetArg = args.find(a => /\\/rulesets\\/\\d+$/.test(a));
+if (rulesetArg) {
+  const id = rulesetArg.split('/').at(-1);
+  const entry = (s.rulesets || {})[id];
+  if (!entry) fail(404, 'Not Found');
+  if (entry.status) fail(entry.status, 'ruleset error');
+  send(entry);
+}
+if (args.some(a => a.includes('/rules/branches/'))) send(s.rules || []);
+if (query.includes('statusCheckRollup')) send({ data: { repository: { object: { committedDate: '2026-12-23T00:00:00Z', statusCheckRollup: { contexts: { nodes: s.checks || [], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+send({ data: { repository: { pullRequest: s.pr } } });
+`, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const basePr = (overrides = {}) => ({
+    headRefOid: head, createdAt: '2026-12-23T00:00:00Z', updatedAt: '2026-12-23T00:01:00Z', state: 'OPEN', isDraft: false,
+    author: { login: 'owner' }, mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE',
+    baseRefName: 'main', baseRefOid: 'b'.repeat(40), baseRef: { branchProtectionRule: null }, ...overrides,
+  });
+  const rules = [{ type: 'required_status_checks', ruleset_id: 19, parameters: { required_status_checks: [{ context: 'Verify' }] } }];
+  const checks = [{ __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS', completedAt: '2026-12-23T00:01:00Z', checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } } }];
+
+  // 1. Inactive rulesets (evaluate / disabled) are ignored even when BLOCKED.
+  for (const enforcement of ['evaluate', 'disabled']) {
+    fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr({ mergeStateStatus: 'BLOCKED' }), rules, rulesets: { 19: { id: 19, enforcement } }, checks }));
+    const snap = readShipSnapshot('owner/repo', 42);
+    assert.deepEqual(snap.requiredChecks, [], enforcement);
+    assert.ok(snap.rules.unenforcedChecks.every(item => item.reason.includes(enforcement)));
+  }
+
+  // 2. Active ruleset keeps missing check required even when mergeStateStatus is CLEAN.
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules, rulesets: { 19: { id: 19, enforcement: 'active' } }, checks }));
+  const activeSnap = readShipSnapshot('owner/repo', 42);
+  assert.deepEqual(activeSnap.requiredChecks, ['Verify']);
+  assert.throws(() => evaluateShip(activeSnap), ShipPending);
+
+  // 3. Mixed evaluate + active naming the same check keeps it required and excludes it from unenforcedChecks.
+  fs.writeFileSync(scenarioFile, JSON.stringify({
+    pr: basePr({ mergeStateStatus: 'BLOCKED' }),
+    rules: [
+      { type: 'required_status_checks', ruleset_id: 1, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+      { type: 'required_status_checks', ruleset_id: 2, parameters: { required_status_checks: [{ context: 'Verify' }] } },
+    ],
+    rulesets: { 1: { id: 1, enforcement: 'evaluate' }, 2: { id: 2, enforcement: 'active' } },
+    checks,
+  }));
+  const mixedSnap = readShipSnapshot('owner/repo', 42);
+  assert.deepEqual(mixedSnap.requiredChecks, ['Verify']);
+  assert.equal(mixedSnap.rules.unenforcedChecks, undefined);
+
+  // 4. Ruleset metadata 403/404 fails closed (keeps check required); 500 throws retryable ShipPending.
+  for (const status of [403, 404]) {
+    fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules, rulesets: { 19: { status } }, checks }));
+    assert.deepEqual(readShipSnapshot('owner/repo', 42).requiredChecks, ['Verify'], `HTTP ${status}`);
+  }
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules, rulesets: { 19: { status: 500 } }, checks }));
+  assert.throws(() => readShipSnapshot('owner/repo', 42), err => err instanceof ShipPending && /HTTP 500/.test(err.message));
+});
+
+test('MONO-1485 R2: P1 #1/#6/#7 and P2 #8/#10 schema validation, incomplete responses, reruns, app identity, and empty-checks repos', async t => {
+  const { readShipSnapshot, evaluateShip, filterEnforcedRulesetChecks, latestChecksForHead, ShipPending } = await import('./pr-checks.mjs');
+  const { assertValidGithubGraphql } = await import('./test-fixtures/graphql-schema.mjs');
+
+  // P1 #1: GraphQL query in readShipSnapshot must pass real GitHub schema validation (no CheckRun.createdAt).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-r2-schema-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const scenarioFile = path.join(dir, 'scenario.json');
+  const schemaModule = new URL('./test-fixtures/graphql-schema.mjs', import.meta.url).href;
+  fs.writeFileSync(path.join(dir, 'gh'), `#!${process.execPath}
+(async () => {
+  const fs = require('node:fs');
+  const { assertValidGithubGraphql } = await import(${JSON.stringify(schemaModule)});
+  const s = JSON.parse(fs.readFileSync(${JSON.stringify(scenarioFile)}, 'utf8'));
+  const args = process.argv.slice(2);
+  const send = v => { process.stdout.write(JSON.stringify(v) + '\\n'); process.exit(0); };
+  const fail = (status, msg) => { process.stdout.write(JSON.stringify({ status: String(status), message: msg }) + '\\n'); process.stderr.write('gh: ' + msg + ' (HTTP ' + status + ')\\n'); process.exit(1); };
+  const query = args.find(a => a.startsWith('query=')) || '';
+  if (query) {
+    try { assertValidGithubGraphql(query.slice('query='.length)); }
+    catch (err) { process.stdout.write(JSON.stringify({ errors: [{ message: err.message }] }) + '\\n'); process.stderr.write(err.message + '\\n'); process.exit(1); }
+  }
+  if (args.includes('user')) send({ login: 'owner' });
+  if (args.includes('--slurp')) send([[]]);
+  if (args.some(a => a.includes('/rules/branches/'))) {
+    if (s.rulesStatus) fail(s.rulesStatus, 'rules unavailable');
+    send(s.rules || []);
+  }
+  if (query.includes('statusCheckRollup')) {
+    if (Object.hasOwn(s, 'object')) send({ data: { repository: { object: s.object } } });
+    send({ data: { repository: { object: { committedDate: '2026-12-23T00:00:00Z', statusCheckRollup: Object.hasOwn(s, 'rollup') ? s.rollup : { contexts: { nodes: s.checks || [], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+  }
+  if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+  if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+  send({ data: { repository: { pullRequest: s.pr } } });
+})();
+`, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${dir}${path.delimiter}${prevPath}`;
+  t.after(() => { process.env.PATH = prevPath; });
+
+  const basePr = (overrides = {}) => ({
+    headRefOid: head, createdAt: '2026-12-23T00:00:00Z', updatedAt: '2026-12-23T00:01:00Z', state: 'OPEN', isDraft: false,
+    author: { login: 'owner' }, mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE',
+    baseRefName: 'main', baseRefOid: 'b'.repeat(40), baseRef: { branchProtectionRule: null }, ...overrides,
+  });
+
+  // P1 #1 + P1 #6: valid schema read + honest statusCheckRollup: null + incomplete responses refused.
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules: [], rollup: null }));
+  const emptySnap = readShipSnapshot('owner/repo', 1);
+  assert.deepEqual(emptySnap.checks, []);
+  // P2 #10: readable empty rules with honest empty checks passes evaluateShip too.
+  assert.equal(evaluateShip(emptySnap), 'all ship conditions satisfied');
+
+  // P1 #6: object: null and statusCheckRollup: {} (missing contexts) throw ShipPending.
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules: [], object: null }));
+  assert.throws(() => readShipSnapshot('owner/repo', 1), err => err instanceof ShipPending && /incomplete|object/i.test(err.message));
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rules: [], rollup: {} }));
+  assert.throws(() => readShipSnapshot('owner/repo', 1), err => err instanceof ShipPending && /incomplete|contexts/i.test(err.message));
+
+  // P2 #10: closed rules (403) + no checks stops evaluateShip with actionable message.
+  fs.writeFileSync(scenarioFile, JSON.stringify({ pr: basePr(), rulesStatus: 403, rollup: null }));
+  const closedSnap = readShipSnapshot('owner/repo', 1);
+  assert.throws(() => evaluateShip(closedSnap), /добавь проверку или влей в GitHub вручную/i);
+
+  // P1 #7: reruns wait on ANY unfinished run (even with older startedAt), and among completed runs pick latest startedAt then databaseId.
+  const mkRun = (extra) => ({
+    __typename: 'CheckRun', name: 'validate', head,
+    checkSuite: { commit: { oid: head }, app: { slug: 'github-actions', databaseId: 15368 } },
+    ...extra,
+  });
+  // Unfinished run with older startedAt still wins over completed run.
+  const olderInProgress = mkRun({ status: 'IN_PROGRESS', conclusion: null, startedAt: '2026-12-23T10:00:00Z', completedAt: null, databaseId: 10 });
+  const newerSuccess = mkRun({ status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:01:00Z', completedAt: '2026-12-23T10:02:00Z', databaseId: 11 });
+  assert.equal(latestChecksForHead([newerSuccess, olderInProgress], head)[0].status, 'IN_PROGRESS');
+
+  // Among completed runs, latest startedAt wins even if the older run completed later.
+  const earlierStartLateFinish = mkRun({ status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:10:00Z', databaseId: 20 });
+  const laterStartFastFinish = mkRun({ status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:02:00Z', completedAt: '2026-12-23T10:03:00Z', databaseId: 21 });
+  assert.equal(latestChecksForHead([laterStartFastFinish, earlierStartLateFinish], head)[0].conclusion, 'SUCCESS');
+
+  // Tie on startedAt breaks by higher databaseId regardless of array order.
+  const tieLower = mkRun({ status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:02:00Z', databaseId: 500 });
+  const tieHigher = mkRun({ status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:02:00Z', databaseId: 501 });
+  assert.equal(latestChecksForHead([tieHigher, tieLower], head)[0].databaseId, 501);
+  assert.equal(latestChecksForHead([tieLower, tieHigher], head)[0].databaseId, 501);
+
+  // P2 #8: required check app identity preserved across rulesets and branchProtectionRule.
+  const filtered = filterEnforcedRulesetChecks({
+    rules: [{ type: 'required_status_checks', enforcement: 'active', parameters: { required_status_checks: [{ context: 'validate', integration_id: 15368 }] } }],
+  });
+  assert.deepEqual(filtered.requiredCheckSpecs, [{ context: 'validate', appId: 15368, appSlug: null }]);
+  const spoofedSnap = {
+    ...emptySnap,
+    requiredChecks: ['validate'],
+    requiredCheckSpecs: [{ context: 'validate', appId: 15368, appSlug: null }],
+    checks: [mkRun({ status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:01:00Z', databaseId: 30, checkSuite: { commit: { oid: head }, app: { slug: 'other-app', databaseId: 99999 } } })],
+  };
+  assert.throws(() => evaluateShip(spoofedSnap), ShipPending);
+  assert.throws(() => assertValidGithubGraphql('{ repository { object { ... on Commit { statusCheckRollup { contexts { nodes { ... on CheckRun { createdAt } } } } } } } }'), /CheckRun/);
 });

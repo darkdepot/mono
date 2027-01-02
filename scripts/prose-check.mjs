@@ -65,8 +65,8 @@ const LINK = /^(?:<?https?:\/\/|\[[^\]]*\]\(<?https?:)|(?<!\]\(<?)https?:\/\//;
 const ANCHOR = new RegExp(String.raw`^(?:[-*+]\s+|\d+\.\s+)?(?:\*\*)?${CODE_ITEM}\b`, 'u');
 // A labelled list of codes (source, examples, coverage) names them on purpose, at a line start or a line end.
 const LABELLED_CODES = new RegExp(String.raw`(?:Откуда|Примеры|Покрывает|Покрытие|Source|From|Covers):?\s+${CODE_ITEM}(?:\s*(?:,|и|and)\s*${CODE_ITEM})*`, 'gu');
-// Machine lines that stand outside fences by their own rule: mono-* lines and the issue-only marker fields.
-const MACHINE_LINE = /^(?:mono-[a-z-]+(?::|\s|$)|(?:Marker version|Scope fingerprint|Acceptance IDs|Risk class|Approval|Owner principal):\s)/;
+// Machine lines that stand outside fences by their own rule: mono-* lines.
+const MACHINE_LINE = /^mono-[a-z-]+(?::|\s|$)/;
 // The PR thread reply form ends with the fix commit.
 const FIX_COMMIT = /(?:Исправлено в|Fixed in)\s+[a-f0-9]{7,40}\.?\s*$/u;
 const TRACE_LINE = new RegExp(String.raw`^(?:[-*+]\s+)?${CODE_ITEM}(?:\s*(?:[,;]|и|and)\s*${CODE_ITEM})*\.?$`, 'u');

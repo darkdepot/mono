@@ -8,7 +8,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
-import { resolveReviewRoles } from './code-review.mjs';
 import { agentRoute, launchView } from './agent-launch.mjs';
 import { packDefaults } from './settings.mjs';
 import { settingsView, renderText } from './settings-show.mjs';
@@ -66,7 +65,7 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     // Deprecated fields only in their own block, after the values.
     const [values, deprecated] = text.stdout.split('\nУстаревшее:\n');
     assert.ok(deprecated, text.stdout);
-    for (const field of ['workflows.ship', 'prerequisites.autoreviewHelper', 'models.roles.autoreview', 'models.pairingAccepted', 'issueOnlyLane.enabled'])
+    for (const field of ['workflows.ship', 'prerequisites.autoreviewHelper', 'models.roles.autoreview', 'models.pairingAccepted'])
       assert.match(deprecated, new RegExp(`^${field.replaceAll('.', '\\.')}: `, 'm'));
     assert.doesNotMatch(values, /^workflows\.ship:/m);
     assert.doesNotMatch(text.stdout, /сменится/);
@@ -723,7 +722,7 @@ test('MONO-1478: settings-show matches launch for own-family models, warns on fo
             if (role === 'worker-default' || role === 'worker-complex') {
               launchRoute = runtime.resolveWorkerRole(role, cfg, transports[engine], { packRoot: own });
             } else {
-              launchRoute = resolveReviewRoles(cfg, own)[role];
+              launchRoute = agentRoute({ role, file });
             }
           } catch {
             launchOk = false;
@@ -853,7 +852,10 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
       profiles: { fix: { roles: { 'worker-default': { engine: 'codex', model: 'gpt-latest' } } } },
     }));
     const { config: reviewCfg1 } = runtime.attemptModelConfig(repo, baseSha1, { personalRoles: { 'worker-default': { engine: 'codex', model: 'gpt-latest' } }, packRoot: own });
-    const rev1 = resolveReviewRoles(reviewCfg1, own);
+    const rev1 = {
+      'code-review': runtime.resolveRole('code-review', reviewCfg1, { packRoot: own }),
+      'code-review-checker': runtime.resolveRole('code-review-checker', reviewCfg1, { packRoot: own }),
+    };
     assert.equal(rev1['code-review'].model, model('code-review', 'claude'));
     assert.equal(rev1['code-review-checker'].model, model('code-review-checker', 'gpt'));
 
@@ -875,10 +877,10 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
     assert.ok(prof1.stdout.includes(`- Проверяющий находок ревью: ${rev1['code-review-checker'].model}, глубина ${rev1['code-review-checker'].effort}, следует за паком`), prof1.stdout);
 
     // Case 2: Same broken product worker-default without profile.
-    // Real resolveReviewRoles itself refuses because of worker-default's alias conflict; settings-show does not hide that refusal and names worker-default.
+    // settings-show does not hide worker-default's refusal and names worker-default.
     fs.rmSync(profileFile, { force: true });
     let realRevErr2 = null;
-    try { resolveReviewRoles(brokenWorkerCfg, own); } catch (err) { realRevErr2 = err.message; }
+    try { runtime.resolveRole('code-review', brokenWorkerCfg, { packRoot: own }); } catch (err) { realRevErr2 = err.message; }
     assert.match(realRevErr2 ?? '', /worker-default: claude-latest names the claude family; engine codex is another family/);
     const text2 = runScript('settings-show.mjs', '--config', file);
     const view2 = JSON.parse(runScript('settings-show.mjs', '--config', file, '--json').stdout);
@@ -900,10 +902,8 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
       },
     };
     commitCfg(bothBrokenCfg);
-    let ownRevErr3 = null;
-    try { resolveReviewRoles({ ...base, models: { roles: { 'code-review': { engine: 'antigravity', model: 'opus' } } } }, own); }
-    catch (err) { ownRevErr3 = err.message; }
-    assert.equal(ownRevErr3, 'code-review (opus): модель другой семьи, выбран Antigravity');
+    const ownRevErr3 = 'code-review (opus): модель другой семьи, выбран Antigravity';
+    assert.throws(() => agentRoute({ role: 'code-review', file }), /code-review.*другой семьи|worker-default: claude-latest/);
     const text3 = runScript('settings-show.mjs', '--config', file);
     const view3 = JSON.parse(runScript('settings-show.mjs', '--config', file, '--json').stdout);
     assert.equal(view3.roles['code-review'].codex.error, ownRevErr3);

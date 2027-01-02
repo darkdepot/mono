@@ -47,6 +47,23 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+export const sha256File = file => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+export function commandFlags(argv, booleans = [], repeat = []) {
+  const args = {};
+  for (let n = 0; n < argv.length; n++) {
+    const token = argv[n];
+    if (!token.startsWith("--")) throw new Error(`invalid argument ${token}`);
+    const key = token.slice(2);
+    if (Object.hasOwn(args, key) && !repeat.includes(key)) throw new Error(`duplicate argument ${token}`);
+    const value = booleans.includes(key) || key === "help" ? true : argv[++n];
+    if (value === undefined || (typeof value === "string" && value.startsWith("--"))) throw new Error(`missing value ${token}`);
+    if (repeat.includes(key)) (args[key] ??= []).push(value); else args[key] = value;
+  }
+  return args;
+}
+export function allowedFlags(args, names) {
+  for (const key of Object.keys(args)) if (![...names, "help"].includes(key)) throw new Error(`unknown argument --${key}`);
+}
 export const SURFACE_REVISION = 6;
 // Collection receipts: the review round on the head; the worker runs the verification (exitCode null).
 export const REVIEW_PRODUCER = "gate-review-v3";
@@ -1969,14 +1986,14 @@ export function explicitWorkerRoute(role, config, packRoot) {
   return resolveRole(role, { models: { roles } }, { packRoot });
 }
 
-export function workerTransportName(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+export function workerTransportName(config, role, { packRoot, transport = null } = {}) {
   if (transport != null) return transport;
   const policyRole = role === 'worker-complex' ? role : 'worker-default';
   const engine = explicitWorkerRoute(policyRole, config, packRoot)?.engine;
   return engine === 'claude' ? 'claude-cli' : engine === 'antigravity' ? 'agy-cli' : 'codex-cli';
 }
 
-export function workerTransportConflict(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+export function workerTransportConflict(config, role, { packRoot, transport = null } = {}) {
   if (!['codex-cli', 'claude-cli', 'agy-cli'].includes(transport)) return null;
   const policyRole = role === 'worker-complex' ? role : 'worker-default';
   const selected = explicitWorkerRoute(policyRole, config, packRoot);
@@ -2015,11 +2032,10 @@ export function baseModelConfig(worktree, base) {
 // that rule (`choices: false`) until their attempt ends.
 // MONO-822: `personalRoles` are the personal profile's entries the attempt started with, laid over last; the live profile
 // file is never read here.
-export function attemptModelConfig(worktree, base, { choices = true, personalRoles = {}, packRoot, legacyTransport = false } = {}) {
+export function attemptModelConfig(worktree, base, { choices = true, personalRoles = {}, packRoot } = {}) {
   const raw = readBaseConfig(worktree, base);
   const merged = choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw;
-  const transport = legacyTransport ? (raw.orchestration?.transport ?? null) : null;
-  return { raw, configDigest: digest(raw), ...layPersonalRoles({ raw, merged }, personalRoles, packRoot && packLayout(packRoot).root, { transport }) };
+  return { raw, configDigest: digest(raw), ...layPersonalRoles({ raw, merged }, personalRoles, packRoot && packLayout(packRoot).root, { transport: null }) };
 }
 // Legacy `orchestration.transport` is inert for visible roles; only an explicit caller-supplied `transport` applies.
 export function layPersonalRoles({ raw, merged }, personalRoles, packRoot, { transport = null } = {}) {

@@ -294,7 +294,7 @@ test('Paper reports extra or missing texts without comparing a missing text to a
   assert.deepEqual(comparePaper(approved, build).map(row => row.point), ['texts/count']);
 });
 
-test('a Capy page design compares texts and tokens like Paper', t => {
+test('a page design compares texts and tokens like Paper', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-screen-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const issue = 'EXAMPLE-1', head = 'a'.repeat(40);
@@ -381,14 +381,14 @@ test('MONO-1309 QA CLI help shows <state>/<point>, screen-accept warns without r
   const itemsFile = path.join(root, 'items.json'), findingsFile = path.join(root, 'findings.json'), shot = path.join(root, 'shot.png');
   fs.writeFileSync(shot, 'png');
   fs.writeFileSync(itemsFile, JSON.stringify([{ id: 'L', source: 'design', kind: 'look', artboard: 'settings', mode: 'default', expectation: 'Settings matches.' }]));
-  const itemsRes = cli('screen-items', '--pins', pinsFile, '--head', head, '--items', itemsFile);
+  const itemsRes = cli('screen-items', '--root', root, '--issue', issue, '--design', path.join(attemptDir, 'snapshot', 'design.json'), '--head', head, '--items', itemsFile);
   assert.equal(itemsRes.status, 0, itemsRes.stderr + itemsRes.stdout);
   const comparison = design.capture(root, head, actual => { actual.children[1].props.label = 'Save'; });
   fs.writeFileSync(findingsFile, JSON.stringify({
     items: [{ id: 'L', outcome: 'holds', actual: 'Ожидалось "Save changes". Получено "Save".', evidence: [shot] }],
     comparison,
   }));
-  const checked = cli('screen-check', '--pins', pinsFile, '--head', head, '--findings', findingsFile, '--report', 'https://linear.app/x#comment-1');
+  const checked = cli('screen-check', '--root', root, '--issue', issue, '--head', head, '--findings', findingsFile, '--report', 'https://linear.app/x#comment-1');
   assert.equal(checked.status, 0, checked.stderr);
   const payload = JSON.parse(checked.stdout);
   assert.equal(payload.outcome, 'mismatches');

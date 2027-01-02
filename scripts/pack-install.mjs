@@ -12,9 +12,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation } from './runtime.mjs';
 import { isBenchRoot, inspectBenchRoot, isProcessStillLive, watcherScriptIndex, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
-import { attemptState } from './orchestrator/command-state.mjs';
 import { isLiveRegisteredWorker, readRegistrySafe } from './legacy-workers.mjs';
-import { hostGroupState, hostRunsInProgress } from './review-rounds.mjs';
+import { hostGroupState, hostRunsInProgress } from './host-verification.mjs';
 import { configFile, readConfigFile, readGateConfig, settingsFile, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
@@ -1026,7 +1025,7 @@ export function verifyInstallQuiescence(root, roots, config, wave = false, optio
     const workers = readJson(path.join(dir, 'workers.json'));
     // This wave must retain its landed/stopped provenance until close. These
     // records are history, not active attempts; an unproven/paused one still blocks.
-    const active = dir === root && wave ? Object.fromEntries(Object.entries(workers).filter(([, entry]) => attemptState(dir, entry, readConfigFile(config)).state !== 'landed')) : workers;
+    const active = Object.fromEntries(Object.entries(workers).filter(([, entry]) => isLiveRegisteredWorker(entry)));
     verifyQuiescence(readJson(path.join(dir, 'control.json')), active);
   }
 }

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
+import { readSettings } from './settings.mjs';
 
 const risks = ['tiny', 'standard', 'deep', 'risky', 'riskyCritical'];
 test('shared MCP settings validate both keys and warn when the newer key wins', t => {
@@ -711,5 +712,39 @@ test('MONO-1441: ideaGate.headings accepts 3-6 headings with optional scope/unkn
       assert.equal(result.status, valid ? 0 : 1, `${linear} ${JSON.stringify(headings)}: ${result.stderr}`);
       if (!valid) assert.match(result.stderr, /ideaGate/);
     }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('MONO-1483: legacy Capy config keys are accepted and have no effect on effective settings', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-legacy-capy-config-'));
+  try {
+    const base = {
+      schemaVersion: 1,
+      projectName: 'Fixture',
+      linearTeam: 'Fixture',
+      languages: { linear: 'Russian', repo: 'English' },
+      orchestration: { delivery: { autoMerge: true } },
+    };
+    const withLegacy = {
+      ...base,
+      capy: { captain: 'jam_01example', enabled: true },
+      place: 'capy',
+      orchestration: { ...base.orchestration, capy: { chat: 'jam_01example' }, place: 'capy' },
+    };
+    fs.mkdirSync(path.join(root, '.agents'));
+    const configPath = path.join(root, '.agents/mono.config.json');
+
+    fs.writeFileSync(configPath, JSON.stringify(base));
+    const baseline = readSettings({ file: configPath });
+    assert.deepEqual(baseline.errors, []);
+
+    fs.writeFileSync(configPath, JSON.stringify(withLegacy));
+    const checked = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+    assert.match(checked.stdout, /check passed/);
+
+    const loaded = readSettings({ file: configPath });
+    assert.deepEqual(loaded.errors, []);
+    assert.deepEqual(loaded.effective, baseline.effective);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

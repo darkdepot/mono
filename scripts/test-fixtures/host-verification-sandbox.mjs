@@ -30,8 +30,7 @@ export function usableHostVerificationSandbox(t, checkout, tempRoot, required = 
 // Use the production checkout, marker, child group and log for live probes.
 export async function verifyFixture(root, repo, verification, { darwinUserTemp = false } = {}) {
   const { execFileSync } = await import("node:child_process");
-  const { runHostVerification } = await import("../gate.mjs");
-  const { settleHostRun } = await import("../review-rounds.mjs");
+  const { runHostVerification, settleHostRun } = await import("../host-verification.mjs");
   const catalog = registerFixtureCatalog(path.dirname(root));
   const evidence = path.join(root, "evidence");
   const pins = path.join(root, "dispatch", "MONO-908-a1", "pins.json");

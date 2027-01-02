@@ -9,13 +9,13 @@ import { spawnSync, spawn } from "node:child_process";
 import { after, test, atomicFixtureJson as atomicJson } from "./test-fixtures/shard.mjs";
 import { ownerWatchdog } from "./test-fixtures/fixture-processes.mjs";
 import { digest, processStart, withLock } from "./runtime.mjs";
-import * as state from "./orchestrator/command-state.mjs";
-import { isLiveRegisteredWorker } from "./legacy-workers.mjs";
+import * as state from "./legacy-workers.mjs";
+const { isLiveRegisteredWorker } = state;
 import { updateBlockers } from './verify-pack-state.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 
 const script = path.resolve("scripts/orchestrator/landing-drain.mjs");
-test('plugin update checks all products, including paused attempts, without changing registries', t => {
+test('plugin update checks all products for live workers while skipping dead/paused legacy attempts without changing registries', t => {
   const f = fixture(t), folder = path.join(f.scratch, 'plugin');
   fs.mkdirSync(folder); f.entry.packRoot = folder;
   atomicJson(f.pending, [f.record]); f.registry();
@@ -28,8 +28,8 @@ test('plugin update checks all products, including paused attempts, without chan
   const before = files.map(file => fs.readFileSync(file));
   const result = spawnSync(process.execPath, [path.resolve('scripts/verify-pack-state.mjs'), 'before-update', '--folder', folder, '--products-root', f.scratch], { env: f.env, encoding: 'utf8' });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /other-product\/MONO-902/); assert.match(result.stderr, /other-product\/MONO-903/);
-  assert.doesNotMatch(result.stderr, /MONO-901|MONO-904/);
+  assert.match(result.stderr, /other-product\/MONO-902/);
+  assert.doesNotMatch(result.stderr, /MONO-901|MONO-903|MONO-904/);
   files.forEach((file, index) => assert.deepEqual(fs.readFileSync(file), before[index]));
 });
 
@@ -41,10 +41,10 @@ test('plugin update lists unknown entries and still checks later products', t =>
   for (const dir of [folder, first, second]) fs.mkdirSync(dir);
   const unknownFile = path.join(first, 'workers.json'), knownFile = path.join(second, 'workers.json');
   atomicJson(unknownFile, { foreign: { issue: 'X-1', attempt: 1, stage: 'mono-deploy' } });
-  const paused = { issue: 'MONO-902', attempt: 1, stage: 'mono-deliver', pid: null, packRoot: path.join(folder, 'older') };
+  const live = { issue: 'MONO-902', attempt: 1, stage: 'mono-deliver', pid: process.pid, procStart: null, packRoot: path.join(folder, 'older') };
   const run = () => spawnSync(process.execPath, [path.resolve('scripts/verify-pack-state.mjs'), 'before-update', '--folder', folder, '--products-root', products], { encoding: 'utf8' });
   for (const blocking of [true, false]) {
-    atomicJson(knownFile, { paused: { ...paused, packRoot: blocking ? paused.packRoot : path.join(products, 'elsewhere') } });
+    atomicJson(knownFile, { live: { ...live, packRoot: blocking ? live.packRoot : path.join(products, 'elsewhere') } });
     const before = [unknownFile, knownFile].map(file => fs.readFileSync(file));
     const result = run();
     assert.equal(result.status, blocking ? 1 : 0, result.stdout + result.stderr);
@@ -247,11 +247,11 @@ test("landing U7 attempt state: conservative order and stopped landed identity",
   const priorPath = process.env.PATH; process.env.PATH = f.env.PATH; t.after(() => { process.env.PATH = priorPath; });
   assert.equal(typeof state.attemptState, "function", "shared attempt classification is required");
   const classify = () => state.attemptState(f.root, f.entry);
-  assert.equal(classify().state, "active", "stopped without landing is active");
+  assert.equal(classify().state, "stopped", "dead process without landing is stopped (not active)");
   atomicJson(f.pending, [f.record]); assert.equal(classify().state, "landed");
   f.entry.pid = process.pid; f.entry.procStart = processStart(process.pid); assert.equal(classify().state, "active", "live pid wins over landing");
   f.entry.procStart = "different start"; assert.equal(classify().state, "landed", "reused pid is stopped");
-  f.entry.pid = null; assert.equal(classify().state, "active", "unfinished start is active");
+  f.entry.pid = null; assert.equal(classify().state, "landed", "null pid with valid landing is landed");
   const { pid, thread_id, procStart, ...session } = f.entry, visible = { ...session, visible: true };
   assert.equal(state.attemptState(f.root, visible).state, "active", "MONO-1215: a merged but unstopped visible session is active");
   const workersFile = path.join(f.root, "workers.json"); atomicJson(workersFile, { [f.issue]: visible });
@@ -262,13 +262,13 @@ test("landing U7 attempt state: conservative order and stopped landed identity",
   assert.equal(state.attemptState(f.root, stopped).state, "landed", "a stopped visible session is landed");
   f.registry();
   f.entry.pid = 99999999;
-  f.report.attempt = 2; f.publish(); assert.equal(classify().state, "active", "foreign report is active");
-  fs.writeFileSync(f.reportFile, "unreadable JSON"); assert.equal(classify().state, "active");
+  f.report.attempt = 2; f.publish(); assert.equal(classify().state, "stopped", "dead worker with foreign report is stopped");
+  fs.writeFileSync(f.reportFile, "unreadable JSON"); assert.equal(classify().state, "stopped");
   f.report.attempt = 1; f.publish(); fs.unlinkSync(f.confirmFile); assert.equal(classify().state, "landed", "a green ship report needs no confirmation: the worker read its certificate back");
   f.publish(); const mergeSha = f.record.mergeSha; f.record.mergeSha = "invalid"; atomicJson(f.pending, [f.record]);
-  assert.equal(classify().state, "active", "malformed landing is uncertain"); f.record.mergeSha = mergeSha;
-  f.publish(); f.record.attempt = 2; atomicJson(f.pending, [f.record]); assert.equal(classify().state, "active", "another attempt's landing cannot release this one");
-  f.record.attempt = 1; atomicJson(f.pending, [f.record]); f.entry.pins = null; assert.equal(classify().state, "active", "missing pins is active");
+  assert.equal(classify().state, "stopped", "dead worker with malformed landing is stopped"); f.record.mergeSha = mergeSha;
+  f.publish(); f.record.attempt = 2; atomicJson(f.pending, [f.record]); assert.equal(classify().state, "stopped", "dead worker with foreign attempt landing is stopped");
+  f.record.attempt = 1; atomicJson(f.pending, [f.record]); f.entry.pins = null; assert.equal(classify().state, "stopped", "dead worker with missing pins is stopped");
 });
 
 test("landing U7 record authenticates merged PR and preserves first guard outcome", t => {
@@ -344,13 +344,13 @@ test("landing U7 numeric certificate binds to an explicit repository with a fork
   assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(JSON.parse(fs.readFileSync(f.pending))[0].repo, "owner/repo");
 });
 
-test("landing U7 status lists every active attempt and excludes stopped landed", t => {
+test("landing U7 status lists every active live attempt and excludes stopped/landed legacy attempts", t => {
   const f = fixture(t); atomicJson(f.pending, [f.record]);
   let r = f.run("status"); assert.equal(r.status, 0, r.stdout + r.stderr);
   f.entry.pid = process.pid; f.entry.procStart = "fixture start"; f.registry();
   f.workers["MONO-902"] = { ...f.entry, issue: "MONO-902", pid: null }; f.registry();
   r = f.run("status"); assert.equal(r.status, 2, r.stdout + r.stderr);
-  assert.deepEqual(JSON.parse(r.stdout).blockers.map(row => row.issue), ["MONO-901", "MONO-902"]);
+  assert.deepEqual(JSON.parse(r.stdout).blockers.map(row => row.issue), ["MONO-901"]);
   assert.ok(JSON.parse(r.stdout).blockers.every(row => row.reason));
 });
 
@@ -374,13 +374,15 @@ await withLock(args.root+'/dispatch.lock',()=>withLock(args.root+'/launch.lock',
   assert.ok(JSON.parse(fs.readFileSync(path.join(f.root, 'workers.json')))[f.issue], 'landed provenance remains intact');
 });
 
-test('landing breaking installation does not count a paused record as landed quiescence', t => {
+test('landing breaking installation ignores dead/paused legacy records for quiescence while live workers still block', t => {
   const f = fixture(t); atomicJson(f.pending, [f.record]); f.entry.pid = null; f.registry();
   atomicJson(path.join(f.root, 'control.json'), { state: 'idle', halt: true });
   const code = `import {verifyInstallQuiescence} from ${JSON.stringify(path.resolve('scripts/pack-install.mjs'))};verifyInstallQuiescence(${JSON.stringify(f.root)},[${JSON.stringify(f.root)}],${JSON.stringify(f.config)},true);`;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: f.repo, env: f.env, encoding: 'utf8' });
-  assert.equal(result.status, 1); assert.match(result.stderr, /not quiescent/);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'workers.json')))[f.issue].pid, null);
+  const pausedRes = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: f.repo, env: f.env, encoding: 'utf8' });
+  assert.equal(pausedRes.status, 0, pausedRes.stdout + pausedRes.stderr);
+  f.entry.pid = process.pid; f.entry.procStart = null; f.registry();
+  const liveRes = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: f.repo, env: f.env, encoding: 'utf8' });
+  assert.equal(liveRes.status, 1); assert.match(liveRes.stderr, /not quiescent/);
 });
 
 test('landing installer recovers dead pending and guard locks left by a killed wave process', t => {
@@ -428,7 +430,7 @@ for (const scenario of ["no-halt", "active", "red-tip", "non-ancestor", "checkou
   test(`landing U7 verify rejects ${scenario} without moving records`, t => {
     const f = fixture(t); atomicJson(f.pending, [f.record]);
     atomicJson(path.join(f.root, "control.json"), { state: "active", halt: scenario !== "no-halt" });
-    if (scenario === "active") { f.entry.pid = null; f.registry(); }
+    if (scenario === "active") { f.entry.pid = process.pid; f.entry.procStart = null; f.registry(); }
     if (scenario === "red-tip") { f.mock.conclusion = "failure"; f.github(); }
     if (scenario === "non-ancestor") {
       f.git("checkout", "--orphan", "other"); f.git("rm", "-rf", "."); fs.writeFileSync(path.join(f.repo, "other"), "other"); f.git("add", "other"); f.git("commit", "-m", "other root");
@@ -635,9 +637,9 @@ test("landing U7 status waits for a resumed landed worker's new pid", async t =>
 });
 
 test("landing U7 default status output names blocking attempts and reasons", t => {
-  const f = fixture(t); f.entry.pid = null; f.registry();
+  const f = fixture(t); f.entry.pid = process.pid; f.entry.procStart = "fixture start"; f.registry();
   const r = spawnSync(process.execPath, f.args("status").filter(arg => arg !== "--json"), { cwd: f.repo, env: f.env, encoding: "utf8" });
-  assert.equal(r.status, 2, r.stdout + r.stderr); assert.match(r.stdout, /MONO-901/); assert.match(r.stdout, /unfinished start/);
+  assert.equal(r.status, 2, r.stdout + r.stderr); assert.match(r.stdout, /MONO-901/); assert.match(r.stdout, /live/);
 });
 
 test("MONO-542 a retired attempt with only a pending installation record still verifies from its retire receipt and archive", t => {
@@ -713,9 +715,7 @@ function qaFixture(t) {
   saveState();
   const prepare = () => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',
     '--root', f.root, '--config', f.config, '--issue', f.issue, '--head', f.head, '--ship-report', f.reportFile], { env: f.env, encoding: 'utf8' });
-  const qaStatus = () => spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
-    '--root', f.root, '--config', f.config, '--report', f.reportFile], { env: f.env, encoding: 'utf8' });
-  return { ...f, dir, expected, certificate, current, save, saveState, prepare, qaStatus };
+  return { ...f, dir, expected, certificate, current, save, saveState, prepare };
 }
 
 for (const scenario of ['missing', 'foreign-head', 'foreign-issue', 'failed', 'unverified', 'given-version', 'file-recipe', 'short-without-reason']) {
@@ -734,12 +734,10 @@ for (const scenario of ['missing', 'foreign-head', 'foreign-issue', 'failed', 'u
     }
     const r = f.prepare(); assert.notEqual(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout + r.stderr, /QA|qa/);
     assertRecordRefused(f, [], /QA|qa/, '901');
-    const status = f.qaStatus(); assert.notEqual(status.status, 0, status.stdout + status.stderr);
-    assert.match(status.stdout, /waiting|failed/);
     atomicJson(f.pending, [f.record]);
     const shared = state.attemptState(f.root, f.entry);
-    assert.equal(shared.state, 'active'); assert.match(shared.reason, /QA|qa/);
-    assert.notEqual(f.run('status').status, 0);
+    assert.equal(shared.state, 'stopped'); assert.match(shared.reason, /QA|qa/);
+    assert.notEqual(f.run('verify', ['--install-sha', f.tip]).status, 0);
   });
 }
 
@@ -751,7 +749,6 @@ for (const short of [false, true]) {
     }
     f.save();
     assert.equal(f.prepare().status, 0);
-    assert.equal(f.qaStatus().status, 0);
     const r = f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.equal(f.run('status').status, 0);
@@ -876,7 +873,7 @@ test('QA default observers read host config even when worker config is missing',
   fs.unlinkSync(path.join(f.repo, '.agents/mono-workflow.config.json'));
   atomicJson(f.pending, [f.record]);
   const result = state.attemptState(f.root, f.entry);
-  assert.equal(result.state, 'active', JSON.stringify(result));
+  assert.equal(result.state, 'stopped', JSON.stringify(result));
   assert.equal(result.qa.state, 'waiting');
   assert.throws(() => state.landedShip(f.root, f.entry), /QA/);
 });
@@ -894,7 +891,7 @@ test('QA unknown host configuration cannot establish a landed attempt', t => {
   const f = fixture(t); delete f.entry.config; f.registry();
   atomicJson(f.pending, [f.record]);
   const result = state.attemptState(f.root, f.entry);
-  assert.equal(result.state, 'active', JSON.stringify(result));
+  assert.equal(result.state, 'stopped', JSON.stringify(result));
 });
 
 test('QA legacy dispatch recovers the original host config, never the worker copy', t => {
@@ -916,8 +913,6 @@ test('QA connected standalone preparation uses read-back ship and still requires
   atomicJson(recovered, { issue: f.issue, head: f.head, certificate: f.report.certificate });
   const run = head => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',
     '--root', f.root, '--config', f.config, '--issue', f.issue, '--head', head, '--ship-report', recovered], { env: f.env, encoding: 'utf8' });
-  const status = () => spawnSync(process.execPath, [path.resolve('scripts/delivery-state.mjs'), 'qa-status',
-    '--root', f.root, '--config', f.config, '--report', recovered], { env: f.env, encoding: 'utf8' });
   // The launch pins keep the risk after the registry entry is gone; with neither, preparation proceeds with a line.
   assert.notEqual(run(f.head).status, 0, 'connected risky task cannot skip missing QA');
   fs.unlinkSync(f.entry.pins.file);
@@ -927,19 +922,12 @@ test('QA connected standalone preparation uses read-back ship and still requires
   // With host-recorded risky class, standalone read-back ship still requires QA without confirmFile.
   atomicJson(path.join(f.root, 'workers.json'), { [f.issue]: { issue: f.issue, risk: 'risky' } });
   assert.notEqual(run(f.head).status, 0, 'connected risky task cannot skip missing QA');
-  const waiting = status(); assert.match(waiting.stdout, /waiting/, waiting.stderr);
-  assert.equal(JSON.parse(waiting.stdout).state, 'waiting');
   f.save();
   const good = run(f.head); assert.equal(good.status, 0, good.stdout + good.stderr);
-  assert.deepEqual(JSON.parse(status().stdout), JSON.parse(good.stdout), 'one standalone record gives identical QA status');
+  assert.equal(JSON.parse(good.stdout).state, 'passed');
   f.certificate.head = 'f'.repeat(40); f.save();
-  assert.equal(JSON.parse(status().stdout).state, 'failed');
   assert.notEqual(run(f.head).status, 0);
   assert.notEqual(run('f'.repeat(40)).status, 0, 'read-back certificate is still bound to live head');
-  atomicJson(recovered, { issue: f.issue, head: f.head, certificate: f.report.certificate, stage: 'mono-deliver' });
-  const malformedWorker = status();
-  assert.notEqual(malformedWorker.status, 0);
-  assert.match(malformedWorker.stderr, /invalid phase identity/, 'worker-shaped records still require the full worker contract');
 });
 
 test('QA preparation names a missing config without raw ENOENT', t => {
@@ -1038,15 +1026,15 @@ test('MONO-1132 round 2: landedShip and attemptState keep 0.80.0 attempts landed
   f.publish();
   assert.equal(state.attemptState(f.root, f.entry, config).state, 'landed');
 
-  // 3. Foreign repo or foreign PR specified as PR URL is rejected (attempt stays active).
+  // 3. Foreign repo or foreign PR specified as PR URL is rejected (dead attempt is stopped, not landed).
   delete f.report.certificate;
   f.report.pr = 'https://github.com/other/repo/pull/901';
   f.publish();
   assert.throws(() => state.landedShip(f.root, f.entry, 'Owner/Repo', config), /repository mismatch/);
-  assert.equal(state.attemptState(f.root, f.entry, config).state, 'active');
+  assert.equal(state.attemptState(f.root, f.entry, config).state, 'stopped');
 
   f.report.pr = 'https://github.com/owner/repo/pull/999';
   f.publish();
   assert.throws(() => state.landedShip(f.root, f.entry, 'Owner/Repo', config), /PR number mismatch/);
-  assert.equal(state.attemptState(f.root, f.entry, config).state, 'active');
+  assert.equal(state.attemptState(f.root, f.entry, config).state, 'stopped');
 });

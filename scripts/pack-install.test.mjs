@@ -1167,7 +1167,10 @@ test('MONO-650 installs from the merged Deploy run after an unmerged run was sup
   stoppedBeforeReplacing(await f.runRelease(), /найдено 0/);
   const shipCert465 = f.record.qaAdmission.shipCertificate.replace(/PR: #1\b/, `PR: #${pr}`);
   const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
+  const progressFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-progress.json');
+  const prog = read(progressFile);
   atomicJson(expectedFile, { ...read(expectedFile), shipCertificate: shipCert465 });
+  atomicJson(progressFile, { ...prog, closedPr: pr, ...(prog.key ? { key: { ...prog.key, pr } } : {}) });
   atomicJson(f.recordFile, { ...f.record, pr, qaAdmission: { ...f.record.qaAdmission, shipCertificate: shipCert465 } });
   f.revoke();
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
@@ -5825,6 +5828,9 @@ test('MONO-1132 pack-install QA admission accepts matching Ship binding without 
   const f = await releaseQa(t);
   f.confirm();
   const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
+  const progressFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-progress.json');
+  const prog = read(progressFile);
+  atomicJson(progressFile, { ...prog, closedPr: 42, ...(prog.key ? { key: { ...prog.key, pr: 42 } } : {}) });
   const savedExpected = read(expectedFile);
   delete savedExpected.shipCertificate;
   const goodShip = { issue: f.record.issue, head: f.record.head, pr: 42, repo: 'acme/app' };
@@ -5868,6 +5874,9 @@ test('MONO-1132 round 2: pack-install --check-admission accepts mixed-case/.git/
   const f = await releaseQa(t);
   f.confirm();
   const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
+  const progressFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-progress.json');
+  const prog = read(progressFile);
+  atomicJson(progressFile, { ...prog, closedPr: 42, ...(prog.key ? { key: { ...prog.key, pr: 42 } } : {}) });
   const baseExpected = read(expectedFile);
   delete baseExpected.shipCertificate;
   const record = { ...f.record, repo: 'ACME/App', pr: 42 };

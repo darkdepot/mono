@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { closePolish, qaDeliveryState, qaPublicationPending } from './qa-gate.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
-import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, readFences, verifyQaCommentPublication } from './qa-publication.mjs';
+import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, readFences } from './qa-publication.mjs';
 import { checkQaVideo, convertQaVideo, recordingBeside, RECORDINGS, requireVideoTools } from './qa-video.mjs';
 import { fixtureReport, HOST_PATH, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
 import { atomicFixtureJson as atomicJson } from './test-fixtures/shard.mjs';
@@ -213,7 +213,6 @@ test('MONO-657: the helper, report digest, launch and model route must match at 
   assert.equal(verification.effort, opened.launch.effort);
   assert.equal(receipt.claudeVerification, publicationDigest(fs.readFileSync(qa.verification)));
   assert.equal(f.gate().state, 'passed');
-  verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
   for (const [field, value, reason] of [
     ['agentId', 'other-helper', /другому помощнику/],
     ['report', 'c'.repeat(64), /другому сохранённому отчёту/],
@@ -223,7 +222,6 @@ test('MONO-657: the helper, report digest, launch and model route must match at 
     atomicJson(qa.verification, { ...verification, [field]: value });
     atomicJson(f.files.publication, receipt);
     assert.match(f.gate().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
-    assert.throws(() => verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body }), reason);
     assert.throws(() => confirmQaPublication({ ...f, ...evidence }), reason);
     assert.equal(fs.existsSync(f.files.publication), false);
   }
@@ -368,7 +366,6 @@ test('MONO-692: unrelated fences and certificate examples do not affect confirme
   assert.ok(middle > 0);
   for (const changed of [exampleCert + '\n\n' + body, examplePub + '\n\n' + body, extra + '\n\n' + body,
     body.slice(0, middle) + '\n\n' + examplePub + body.slice(middle) + '\n\n```text\nUnclosed note']) {
-    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: changed });
     fs.writeFileSync(evidence.bodyFile, changed);
     assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
   }
@@ -581,7 +578,6 @@ test('MONO-1226: antigravity launch publishes and confirms with video, marking u
     const evidence = readback(f, opened.launch);
     const confirmed = confirmQaPublication({ ...f, ...evidence });
     assert.equal(confirmed.attachment.id, evidence.attachmentId);
-    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
     assert.equal(f.gate().state, 'passed');
   }
   const missing = fixture(t, { kind: 'no-behavior' });
@@ -667,7 +663,6 @@ test('MONO-721: formatQaPublication leads with summary line above folded verbati
 
     const evidence = readback(f, opened.launch);
     assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
-    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
   }
 });
 
@@ -686,37 +681,7 @@ test('MONO-721: no-behavior formatQaPublication uses certificate verdict with ze
     }));
     const evidence = readback(f, opened.launch);
     assert.equal(confirmQaPublication({ ...f, ...evidence }).attachment, null);
-    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
   }
-});
-
-test('MONO-721: verifyQaCommentPublication accepts both short, folded and previously confirmed bare-fence comments', t => {
-  const f = fixture(t);
-  const opened = f.open('claude');
-  const report = save(f, opened);
-  const rawReport = fs.readFileSync(f.files.report, 'utf8');
-  const legacyBody = `\`\`\`\`\`\n${rawReport}\n\`\`\`\`\`\n\n\`\`\`\n${report.certificate}\n\`\`\``;
-  const legacyFolded = legacyFoldedBody(f);
-  const newBody = formatQaPublication({ ...f, launchId: opened.launch.id });
-  assert.notEqual(newBody, legacyBody);
-
-  const downloadedFile = path.join(f.root, 'download-legacy.cast');
-  fs.copyFileSync(f.mainVideo, downloadedFile);
-  const legacyFile = path.join(f.root, 'legacy-readback.md');
-  fs.writeFileSync(legacyFile, legacyBody);
-  confirmQaPublication({ ...f, launchId: opened.launch.id, commentId: 'legacy-comment', bodyFile: legacyFile,
-    attachmentId: 'attachment-from-linear', downloadedFile });
-  verifyQaCommentPublication({ ...f, commentId: 'legacy-comment', body: legacyBody });
-  verifyQaCommentPublication({ ...f, commentId: 'legacy-comment', body: legacyFolded });
-
-  const newFile = path.join(f.root, 'new-readback.md');
-  fs.writeFileSync(newFile, newBody);
-  confirmQaPublication({ ...f, launchId: opened.launch.id, commentId: 'new-comment', bodyFile: newFile,
-    attachmentId: 'attachment-from-linear', downloadedFile });
-  verifyQaCommentPublication({ ...f, commentId: 'new-comment', body: newBody });
-  verifyQaCommentPublication({ ...f, commentId: 'new-comment', body: legacyBody });
-  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: 'new-comment', body: tamperDigest(newBody, 'reportSha256') }), /report digest differs/);
-  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: 'new-comment', body: legacyBody.replace('Fixture report', 'Tampered report') }), /report digest differs/);
 });
 
 test('MONO-1259: a legacy report Linear stored without the last newline of its code block still matches', t => {
@@ -727,8 +692,8 @@ test('MONO-1259: a legacy report Linear stored without the last newline of its c
   assert.notEqual(stored, body);
   fs.writeFileSync(evidence.bodyFile, stored);
   confirmQaPublication({ ...f, ...evidence });
-  for (const text of [body, stored]) verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: text });
-  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: stored.replace('Fixture report', 'Edited report') }), /report digest differs/);
+  fs.writeFileSync(evidence.bodyFile, stored.replace('Fixture report', 'Edited report'));
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /report digest differs/);
 });
 
 test('MONO-1335: a legacy report and certificate with inline triple backticks still confirm when Linear shortens four-backtick fences to three', t => {
@@ -775,14 +740,11 @@ test('MONO-1335: a legacy report and certificate with inline triple backticks st
   fs.writeFileSync(evidence.bodyFile, stored);
   assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
   assert.equal(f.gate().state, 'passed');
-  for (const text of [sent, stored]) verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: text });
 
   const tamperedReport = stored.replace('в описании.', 'изменено.');
   const certOffset = stored.lastIndexOf(QA_MARKER);
   const tamperedCert = stored.slice(0, certOffset) + stored.slice(certOffset).replace('не считается.', 'подменена.');
   const tamperedCases = [[tamperedReport, /report digest differs/], [tamperedCert, /certificate digest differs/]];
-  for (const [tampered, reason] of tamperedCases)
-    assert.throws(() => verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: tampered }), reason);
   for (const [tampered, reason] of tamperedCases) {
     fs.writeFileSync(evidence.bodyFile, tampered);
     assert.throws(() => confirmQaPublication({ ...f, ...evidence }), reason);
@@ -841,7 +803,6 @@ test('MONO-1204: passes launched with .cast or WebM before the update can be con
     const evidence = readback(f, launch);
     confirmQaPublication({ ...f, ...evidence });
     assert.equal(f.gate().state, 'passed');
-    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: fs.readFileSync(evidence.bodyFile, 'utf8') });
   }
 });
 
@@ -1235,7 +1196,6 @@ test('MONO-1419: huge reports, truncated lists/reasons, Linear markup variants a
   ]) {
     fs.writeFileSync(ev.bodyFile, variant);
     assert.equal(confirmQaPublication({ ...f, ...ev }).launchId, opened.launch.id);
-    verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: variant });
   }
   const otherBytes = Buffer.from(JSON.stringify({ ...bigReport, summary: 'Изменённый отчёт Маяк' }, null, 2) + '\n');
   fs.writeFileSync(f.files.report, otherBytes);
@@ -1255,34 +1215,6 @@ test('MONO-1419: huge reports, truncated lists/reasons, Linear markup variants a
   assert.ok(b35.length < 15_000 && !b35.includes(f35.root) && !b35.includes('- C21 ('));
   for (const re of [/- C1 \(не прошёл\): Парус ошибка 1: .*…$/m, /- C20 \(не прошёл\): Парус ошибка 20: .*…$/m, /^Ещё 15 записей в полном отчёте \(task-report\.json\)\.$/m]) assert.match(b35, re);
   assert.equal(confirmQaPublication({ ...f35, ...e35 }).launchId, o35.launch.id);
-  verifyQaCommentPublication({ ...f35, commentId: e35.commentId, body: b35 });
-});
-
-test('MONO-1419 R1-1: verifyQaCommentPublication checks saved publication and launch binding without report file', t => {
-  const f = fixture(t), opened = f.open('claude'); save(f, opened, 'failed');
-  const ev = readback(f, opened.launch), orig = fs.readFileSync(ev.bodyFile, 'utf8');
-  confirmQaPublication({ ...f, ...ev });
-  const savedReport = fs.readFileSync(f.files.report), savedLaunch = JSON.parse(fs.readFileSync(f.files.launch, 'utf8'));
-  fs.unlinkSync(f.files.report);
-  verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: orig });
-  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: orig.replace('verdict: failed', 'verdict: passed') }), /verdict differs/);
-  atomicJson(f.files.report, { ...JSON.parse(savedReport), summary: 'Подменённый отчёт Маяк' });
-  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: orig.replace('verdict: failed', 'verdict: passed') }), /verdict differs/);
-  fs.unlinkSync(f.files.report);
-  atomicJson(f.files.launch, { ...savedLaunch, family: 'gpt' });
-  assert.throws(() => verifyQaCommentPublication({ ...f, commentId: ev.commentId, body: orig }), /report family differs/);
-  const nb = fixture(t, { kind: 'no-behavior' });
-  publishPassFile({ ...nb, part: 'expected', value: { ...nb.expected, expectedItems: [], taskCriteria: [] } });
-  const nbOpen = nb.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa', videoOmissionReason: 'Comments only' });
-  const nbReport = save(nb, nbOpen, 'failed'), qa = claudeHelper(nb, nbOpen);
-  qa.journal(qa.assignment, qa.finished(nbReport)); qa.beginAndEnd();
-  const nbEv = readback(nb, nbOpen.launch), nbBody = fs.readFileSync(nbEv.bodyFile, 'utf8');
-  confirmQaPublication({ ...nb, ...nbEv });
-  fs.unlinkSync(nb.files.report);
-  verifyQaCommentPublication({ ...nb, commentId: nbEv.commentId, body: nbBody });
-  assert.throws(() => verifyQaCommentPublication({ ...nb, commentId: nbEv.commentId, body: nbBody.replace('verdict: failed', 'verdict: passed') }), /verdict differs/);
-  atomicJson(nb.files.launch, { ...nbOpen.launch, videoOmissionReason: 'Other reason' });
-  assert.throws(() => verifyQaCommentPublication({ ...nb, commentId: nbEv.commentId, body: nbBody }), /video omission reason differs/);
 });
 
 test('MONO-1419 R1-2: block identity comes from certificate; project without/null issue and foreign cert fields', t => {
@@ -1306,7 +1238,6 @@ test('MONO-1419 R1-2: block identity comes from certificate; project without/nul
     confirmQaPublication({ ...pIn, ...pEv });
     confirmQaPublication({ ...pIn, ...pEv });
     assert.ok(fs.existsSync(path.join(pf.dir, 'project-publication.json')));
-    assert.throws(() => verifyQaCommentPublication({ ...pf, commentId: pEv.commentId, body: projBody }), /QA certificate/);
     if (family === 'claude' && !Object.hasOwn(certPatch, 'issue')) {
       writeProj({ issue: 'OTHER-2' });
       assert.throws(() => formatQaPublication({ ...pIn, launchId: pRun.launch.id }), /another task or commit/);

@@ -14,7 +14,17 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { canonical, processStartEpoch } from './runtime.mjs';
-import { screenCheckRequestFile, screenDesignDigest } from './review-rounds.mjs';
+function screenCheckRequestFile(root, issue, attempt) {
+  return path.join(root, 'consumed', `${issue}-a${attempt}`, 'screen-check-request.json');
+}
+function screenDesignDigest(pinsFile) {
+  const snapshot = path.join(path.dirname(pinsFile), 'snapshot'), hash = crypto.createHash('sha256');
+  const manifest = path.join(snapshot, 'design.json'), images = path.join(snapshot, 'design');
+  hash.update(fs.existsSync(manifest) ? fs.readFileSync(manifest) : 'no design.json').update('\0');
+  for (const name of fs.existsSync(images) ? fs.readdirSync(images).sort() : [])
+    hash.update(name).update('\0').update(fs.readFileSync(path.join(images, name))).update('\0');
+  return hash.digest('hex');
+}
 import { productId, readConfigFile, readSettings, withQaChoices, choicesBeside } from './settings.mjs';
 import { qaRecipeMode } from './qa-recipe.mjs';
 import { monoHome } from './mono-home.mjs';

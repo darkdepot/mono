@@ -2,8 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain } from "../runtime.mjs";
-import { commandFlags, allowedFlags } from "./command-state.mjs";
+import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain, commandFlags, allowedFlags } from "../runtime.mjs";
 import { readConfigFile } from "../settings.mjs";
 
 const SHA = /^[a-f0-9]{40}$/;

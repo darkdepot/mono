@@ -12,7 +12,6 @@ import { after, test } from './test-fixtures/shard.mjs';
 import { createHash } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
 import { awaitSweeps, guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
-import { collectorLock } from './review-rounds.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWorkerProcessStub, chainStub } from './fixtures/workbench.mjs';
@@ -31,6 +30,7 @@ import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { qaPublicationTask } from './qa-publication.mjs';
 import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
+import { computeManifestDigest, RELEASE_MANIFEST_FILE, RELEASE_STORE_SCHEMA } from './pack-releases.mjs';
 
 const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
 // Use separate release trees so that every hook checks the real package
@@ -1056,16 +1056,11 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   }
   const head = '1'.repeat(40);
   const sibling = path.join(path.dirname(f.root), 'sibling');
-  const pins = dir => write(path.join(dir, 'dispatch/Q-1-a1/pins.json'), { product: 'demo', root: dir + '/',
-    shipRepo: 'sample-0/app', liveRun: true, screenCheck: true });
-  const foreign = pins(sibling);
   for (const op of ['live-run', 'screen-check', 'screen-items'])
-    refused(command('qa', op, '--pins', foreign, '--head', head), /папка попытки/, 1);
-  for (const gpt of ['launch-gpt', 'publish-gpt'])
-    refused(command('qa', gpt, '--root', f.root, '--issue', task.id, '--head', head, '--config', f.file), /launch-claude/, 1);
+    refused(command('qa', op, '--root', sibling, '--issue', 'Q-1', '--head', head), /состояние QA/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', task.id,
     '--head', head, '--repo', 'another/app'), /состояние QA/, 1);
-  const live = space => command('qa', 'live-run', '--pins', pins(f.root), '--head', head, '--outcome', 'passed',
+  const live = space => command('qa', 'live-run', '--root', f.root, '--issue', 'Q-1', '--head', head, '--outcome', 'passed',
     '--report', 'https://linear.app/' + space + '/issue/Q-1#comment-test');
   refused(live('other'), /пространство/, 1);
   ok(live('test-space'));
@@ -1822,7 +1817,7 @@ test('MONO-1082 / MONO-1076: stage recovers after a rejected call, new tool, mis
   f.env.CLAUDE_CONFIG_DIR = origConfig;
 
   // 3. Failed CreateIssue followed by successful CreateIssue still extracts `created` in workbench.mjs after.
-  const iss = fixture(t, 'claude', 'issue', 'work', true, 'demo');
+  const iss = fixture(t, 'claude', 'idea', 'work', true, 'demo');
   ok(iss.launch());
   iss.parent.push(iss.call);
   iss.child.push(
@@ -1971,7 +1966,7 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatch
       evidenceRoot: path.join(f.root, 'qa', key, head),
     });
     ok(command('qa', 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', key, '--head', head, '--part', 'expected', '--file', expectedFile));
-    ok(command('qa', 'live-run', '--pins', pinsFile, '--head', head, '--outcome', 'passed',
+    ok(command('qa', 'live-run', '--root', f.root, '--issue', key, '--head', head, '--outcome', 'passed',
       '--report', `https://linear.app/test-space/issue/${key}#comment-ok`));
   }
 
@@ -1984,19 +1979,17 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatch
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'REN-1', '--head', head, '--repo', 'other/app'), /состояние QA/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'bad-1', '--head', head, '--repo', 'sample-0/app'), /состояние QA/, 1);
 
-  // Old-key attempt (Q-1) accepts new-key Linear URLs (REN-1) for closeout, taskChange and report,
-  // and refuses another issue number, another workspace, or non-canonical href.
-  const q1Pins = path.join(f.root, 'dispatch/Q-1-a1/pins.json');
-  ok(command('qa', 'live-run', '--pins', q1Pins, '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck',
+  // Direct live-run accepts canonical Linear URLs for the issue and refuses another issue number, workspace, or non-canonical href.
+  ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck',
     '--report', 'https://linear.app/test-space/issue/REN-1#comment-new'));
-  ok(command('qa', 'live-run', '--pins', q1Pins, '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck-slug',
+  ok(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'recheck-slug',
     '--report', 'https://linear.app/test-space/issue/REN-1/slug#comment-new'));
   for (const badUrl of [
     'https://linear.app/test-space/issue/REN-2#comment-new',
     'https://linear.app/other/issue/REN-1#comment-new',
     'https://linear.app/test-space/issue/REN-1/../REN-2',
   ]) {
-    refused(command('qa', 'live-run', '--pins', q1Pins, '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl), /пространство или задача/, 1);
+    refused(command('qa', 'live-run', '--root', f.root, '--issue', 'REN-1', '--head', head, '--outcome', 'passed', '--replace', '--reason', 'bad', '--report', badUrl), /пространство или задача/, 1);
   }
   const checkState = (args, role) => f.run(['--input-type=module', '-e',
     'import fs from "node:fs"; import { checkWorkbenchState } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/workbench.mjs')).href) + ';' +
@@ -2017,4 +2010,64 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatch
 
   write(f.file, { ...currentConfig, projectName: 'other', linearTeam: 'Renamed Team' });
   refused(f.run([wb, 'product']), /изменён продукт/, 1);
+});
+
+test('MONO-1491: Claude session accepts workbench.mjs product and qa.mjs from verified same-version release dir while refusing stale or foreign dirs', t => {
+  const f = fixture(t, 'claude-third', 'handoff', 'work', false, 'demo');
+  const sha = '1'.repeat(40);
+  const version = f.ready.version;
+  const releasesRoot = path.join(path.dirname(path.dirname(f.shared)), 'releases');
+  const makeRelease = (dir, commit, ver = version) => {
+    cloneTree(pack, dir);
+    fs.writeFileSync(path.join(dir, 'VERSION'), ver + '\n');
+    const core = {
+      schema: RELEASE_STORE_SCHEMA,
+      tag: 'v' + ver,
+      version: ver,
+      commit,
+      tree: 'a'.repeat(40),
+      algorithm: 'sha1',
+      surfaceRevision: 1,
+      entryPaths: { skills: 'skills', references: 'references', templates: 'templates', scripts: 'scripts', agents: 'agents', versionFile: 'VERSION' },
+      files: { VERSION: { mode: '100644', hash: 'a'.repeat(40) } },
+    };
+    const manifest = { ...core, manifestSha256: computeManifestDigest(core), publishedAt: '2027-01-01T00:00:00.000Z' };
+    write(path.join(dir, RELEASE_MANIFEST_FILE), manifest);
+  };
+
+  const releaseDir = path.join(releasesRoot, sha);
+  makeRelease(releaseDir, sha);
+  const releaseWb = path.join(releaseDir, 'scripts/workbench.mjs');
+  const releaseQa = path.join(releaseDir, 'scripts/orchestrator/qa.mjs');
+
+  // 1. Unbound Claude session: workbench.mjs product and qa.mjs both succeed from verified same-version release dir.
+  delete f.env.MONO_BOUND_PACK_ROOT;
+  const prod = ok(f.run([releaseWb, 'product']));
+  assert.equal(prod.product, 'demo');
+  const head = 'a'.repeat(40);
+  const expectedFile = write(path.join(f.root, 'expected-rel.json'), {
+    workbench: prod.workbench, issue: 'Q-1', issueId: issue, projectId: project, head, scope: 'task',
+    evidenceRoot: path.join(f.root, 'qa', 'Q-1', head),
+  });
+  ok(f.run([releaseQa, 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', 'Q-1', '--head', head, '--part', 'expected', '--file', expectedFile]));
+
+  // 2. Bound to the same active profile pack root: verified same-version release dir also succeeds.
+  f.env.MONO_BOUND_PACK_ROOT = pack;
+  assert.equal(ok(f.run([releaseWb, 'product'])).product, 'demo');
+  delete f.env.MONO_BOUND_PACK_ROOT;
+
+  // 3. Stale/wrong-commit release dir under releases/ is refused.
+  const staleDir = path.join(releasesRoot, '2'.repeat(40));
+  makeRelease(staleDir, '2'.repeat(40));
+  refused(f.run([path.join(staleDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
+
+  // 4. Directory outside releases/ with matching manifest is refused.
+  const foreignDir = path.join(f.env.HOME, 'foreign-release');
+  makeRelease(foreignDir, sha);
+  refused(f.run([path.join(foreignDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
+
+  // 5. Copy of the same release under another name inside releases/ (e.g. releases/backup) is refused.
+  const backupDir = path.join(releasesRoot, 'backup');
+  makeRelease(backupDir, sha);
+  refused(f.run([path.join(backupDir, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
 });
