@@ -67,7 +67,7 @@ pub fn resolve_version() -> str needs { std.sys.Fs, std.sys.Env } {
     "unknown"
 }
 
-priv fn cmd_docs_check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { mono_kit.CmdError } {
+priv fn cmd_docs_check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
     let code = run_docs_check(args)
     if code != 0u8 { fail mono_kit.err_code(code, "") }
 }
@@ -90,6 +90,7 @@ priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     d.cmd("read-budget", "Measure skill read budget", run_read_budget)?
     d.cmd("settings", "Read product settings and model routes", cmd_settings)?
     d.cmd("validate-plugin", "Verify plugin manifests and skill paths", run_validate_plugin)?
+    d.cmd("validate-workflow", "Validate repository structure, skills, links, and settings", run_validate_workflow)?
     d.cmd("install", "Install or switch a Mono release", cmd_install)?
     d.cmd("rollback", "Roll back Mono to the previous release", cmd_rollback)?
     d.finish(resolve_version())?

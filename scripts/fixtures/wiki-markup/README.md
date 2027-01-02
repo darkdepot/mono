@@ -1,6 +1,6 @@
 # Wiki markup samples
 
-One sample per case of the Markdown that a wiki page in `docs/` may and may not use. Two programs read this folder and must agree on it: the page check (`scripts/docs-check.mjs`, tested by `scripts/docs-check.test.mjs`) and the program that carries the pages to the wiki site. Every file in `allowed/` passes in both, every file in `forbidden/` is rejected by both.
+One sample per case of the Markdown that a wiki page in `docs/` may and may not use. Two programs read this folder and must agree on it: the page check (`bin/mono docs-check`, tested by `scripts/docs-check.test.mjs`) and the program that carries the pages to the wiki site. Every file in `allowed/` passes in both, every file in `forbidden/` is rejected by both.
 
 ## Layout
 

@@ -37,12 +37,12 @@ Mono (`darkdepot/mono`): skills and scripts taking ideas to shipped PRs via Line
 
 ## Validation
 
-- Fast: `node --test scripts/<target>.test.mjs`, `node scripts/validate-workflow.mjs`, `node scripts/validate-plugin.mjs`, `node scripts/read-budget.mjs` (diagnostic size report). Run `node scripts/docs-check.mjs` when updating `docs/` or syncing the wiki.
+- Fast: `node --test scripts/<target>.test.mjs`, `bin/mono validate-workflow`, `bin/mono validate-plugin`, `bin/mono read-budget` (diagnostic size report). Run `bin/mono docs-check` when updating `docs/` or syncing the wiki.
 - Full local (optional; GitHub CI runs it on PRs): `node scripts/verify.mjs` (`MONO_VERIFY_JOBS=1` serial; `--report` / `--rerun-failed`; [Validation](HANDBOOK.md#validation)).
 
 ### Structural Validation
 
-`scripts/validate-workflow.mjs` checks repository structure only (plugin manifests, live links between files, valid `.agents/mono.config.json`, and skill frontmatter); prose and headings stay free to reword.
+`bin/mono validate-workflow` checks repository structure only (plugin manifests, live links between files, valid `.agents/mono.config.json`, and skill frontmatter); prose and headings stay free to reword.
 
 ## Deeper Docs
 
