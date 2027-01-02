@@ -11,6 +11,7 @@ import {
   readJson,
   redactSecrets,
   syncDir,
+  withWorkingGitPath,
 } from './runtime.mjs';
 import { readOperation, readOperationById } from './workbench-operation.mjs';
 import { currentName } from './mono-home.mjs';
@@ -162,6 +163,27 @@ export function buildAgentEnv({
   };
   for (const forbidden of FORBIDDEN_ENV_KEYS) delete env[forbidden];
   return env;
+}
+
+const KNOWN_BIN_NAMES = ['node', 'git', 'gh', 'claude', 'codex', 'agy', 'jq'];
+
+export function buildUpdateEnv({ home = os.homedir(), env = process.env, nodeBin = process.execPath, binDirs = [], basePath = '/usr/bin:/bin:/usr/sbin:/sbin' } = {}) {
+  const resolvedHome = path.resolve(home);
+  const effectiveEnv = withWorkingGitPath(env);
+  const found = [];
+  for (const dir of String(effectiveEnv?.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    try { if (KNOWN_BIN_NAMES.some(bin => fs.existsSync(path.join(dir, bin)))) found.push(dir); } catch { /* ignore */ }
+  }
+  const localBin = path.join(resolvedHome, '.local/bin');
+  if (stat(localBin)?.isDirectory()) found.push(localBin);
+  return buildAgentEnv({
+    home: resolvedHome,
+    user: env?.USER || process.env.USER || os.userInfo().username,
+    logname: env?.LOGNAME || env?.USER || process.env.LOGNAME || process.env.USER || os.userInfo().username,
+    tmpdir: env?.TMPDIR || os.tmpdir(),
+    binDirs: [...binDirs, ...found, path.dirname(path.resolve(nodeBin))],
+    basePath,
+  });
 }
 
 function escapeXml(value) {

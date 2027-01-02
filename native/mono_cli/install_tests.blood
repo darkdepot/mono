@@ -135,7 +135,7 @@ priv fn last_stdout_line(text: str) -> str {
     if lines.is_empty() { "" } else { lines[lines.len() - 1u64].clone() }
 }
 
-priv fn try_extract_fixture_tar(root: str, name: str, gz: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+priv fn try_extract_fixture_tar(root: str, name: str, gz: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let arc = "$root/$name.tar.gz"
     let dst = "$root/$name-out"
     assert_in_temp_inst(root, arc)
@@ -426,11 +426,15 @@ test "review fixes: legacy release without archive install hint, corrupted folde
             assert mono_kit.exists_follow("$releases/$c2/VERSION")
 
             // Item 6: Crash leaving new SKILL.md + leftover entry.json must NOT corrupt saved legacy snapshot
+            // (keep previous as null so cleanup_legacy_installer_records_if_both_native preserves .legacy-codex-entry).
             let bk_dir = std.path.join_in(.Posix, std.path.join_in(.Posix, releases, ".legacy-codex-entry"), mono_kit.sha256_str(std.sys.Fs.resolve(codex_home)?)[0u64..16u64].clone())
             std.sys.Fs.make_dir_all(bk_dir)?
             mono_kit.write_atomic_text("$bk_dir/SKILL.md", "---\nname: mono-entry\n---\nORIGINAL LEGACY\n", 384u32, false)?
             mono_kit.write_atomic_text("$bk_dir/entry.json", "{\"schema\":1,\"name\":\"mono-entry\",\"source\":\"darkdepot/mono\",\"resolverScript\":\"$entry_dir/resolve.mjs\"}\n", 384u32, false)?
             mono_kit.write_atomic_text("$entry_dir/entry.json", "{\"schema\":1,\"name\":\"mono-entry\",\"source\":\"darkdepot/mono\",\"resolverScript\":\"$entry_dir/resolve.mjs\"}\n", 420u32, false)?
+            let cur_before_i6 = mono_kit.read_json("$releases/current.json")?
+            let cur_no_prev = mono_kit.json_set_field(move cur_before_i6, "previous", std.json.Value.Null)?
+            mono_kit.write_atomic_json("$releases/current.json", cur_no_prev, false)?
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
             assert run_install([]) == 0u8
