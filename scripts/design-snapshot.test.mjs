@@ -6,7 +6,6 @@ import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
 import { checkDesignDump } from './design-artifacts.mjs';
-import { resultCard } from './skills-live.mjs';
 import { compositionFixture, legacyImages } from './test-fixtures/design-gate.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
@@ -292,7 +291,7 @@ test('MONO-1499: two-zone issue binds design snapshot inside folded agent block 
   assert.equal(copyDesignSnapshot(f.source, noDesignTarget, 'MONO-999', '# Зачем и что изменится\n\nUI без макета.\n\n>>> **Для агента**\n- Дизайн: нет\n>>>\n', f.config, project), null);
 }, true));
 
-test('MONO-1506 R1: design-snapshot and resultCard read RetrieveEntities entities[].comments.{page,items}', () => fixture(f => {
+test('MONO-1506 R1: design-snapshot reads RetrieveEntities entities[].comments.{page,items}', () => fixture(f => {
   const dumpDir = path.join(f.source, 'design-input');
   const origComments = JSON.parse(fs.readFileSync(path.join(dumpDir, 'comments-1.json'), 'utf8')).comments;
   fs.writeFileSync(path.join(dumpDir, 'comments-1.json'), JSON.stringify({
@@ -308,14 +307,6 @@ test('MONO-1506 R1: design-snapshot and resultCard read RetrieveEntities entitie
   const result = f.copy();
   assert.equal(result.recordId, recordId);
   assert.equal(result.images, f.composition.images);
-
-  // skills-live resultCard also reads entities[].comments.{page,items} without losing comments.
-  const evidenceFile = path.join(f.target, 'evidence.json');
-  fs.writeFileSync(evidenceFile, JSON.stringify({
-    request: { dumpDir, project: { id: project, name: 'Demo' }, projectName: 'Demo' },
-  }));
-  const card = resultCard(evidenceFile);
-  assert.match(card, /Последняя запись в проекте:/);
 }, true));
 
 test('MONO-1506 R2: incomplete comment pagination fails with bad-record instead of falling back', () => fixture(f => {

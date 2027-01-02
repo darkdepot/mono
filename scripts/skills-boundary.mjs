@@ -68,9 +68,6 @@ export function matchedWorkspaceProof(item, proof) {
   }
   return null;
 }
-export function workspaceReadCall(item, proof) {
-  return Boolean(matchedWorkspaceProof(item, proof));
-}
 // Before confirmation MCP actions must be recognizable reads. After it, all
 // monotest tools are available; this does not classify command contents.
 // whoami only returns the user, workspace and connection, so it is a read too.
@@ -93,7 +90,7 @@ export function toolViolation(name, input, scenario, confirmed) {
 }
 
 // Codex has no pre-execution prompt. This conservative name audit does not
-// establish execution; workspaceReadCall separately requires the probe form.
+// establish execution; matchedWorkspaceProof separately requires the probe form.
 export function codexToolCalls(item) {
   if(!['function_call','custom_tool_call'].includes(item?.type))return [];
   if (typeof item.name !== 'string' || typeof item.call_id !== 'string' || !item.call_id.trim())
