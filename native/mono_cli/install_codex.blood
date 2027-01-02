@@ -4,73 +4,52 @@ priv const CODEX_ENTRY_SCHEMA: u64 = 1u64
 priv const CODEX_ENTRY_VERSION: str = "1.3.3"
 priv const CODEX_ENTRY_NAME: str = "mono-entry"
 priv const CODEX_ENTRY_SOURCE: str = "darkdepot/mono"
-priv const LEGACY_ENTRY_DESC: str = "\"Mono for Codex and ChatGPT: opens the active release for idea, research, discovery, design, tech-evaluation, handoff, delivery, review, qa, deploy and orchestrator.\""
+priv const ENTRY_DESC: str = "\"Mono for Codex and ChatGPT: opens the active release for idea, research, discovery, design, tech-evaluation, handoff, delivery, review, qa, deploy and orchestrator.\""
 
 pub fn find_executable_in_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
     for dir in path_env.split(":") {
-        let trimmed = dir.trim()
-        if trimmed.is_empty() { continue }
-        let cand = std.path.join_in(.Posix, trimmed, name)
+        let t = dir.trim()
+        if t.is_empty() { continue }
+        let cand = std.path.join_in(.Posix, t, name)
         if mono_kit.stat_follow(cand) is .Some(st) {
-            if st.kind == std.sys.FileKind.File {
-                // On real POSIX fs require any execute bit; on MemFs st.mode == 0u16.
-                if st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16 {
-                    return .Some(move cand)
-                }
-            }
+            if st.kind == std.sys.FileKind.File && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16) { return .Some(move cand) }
         }
     }
     .None
 }
 
 pub fn resolve_codex_home(ctx: PlaceContext) -> str needs { std.sys.Fs, std.sys.Env } {
-    let raw = if ctx.codex_home_override is .Some(ov) {
-        ov.clone()
-    } else if std.sys.Env.var("CODEX_HOME") is .Some(env_dir) {
-        let t = env_dir.trim()
-        if !t.is_empty() { t } else { std.path.join_in(.Posix, ctx.home, ".codex") }
-    } else {
-        std.path.join_in(.Posix, ctx.home, ".codex")
-    }
+    let raw = if ctx.codex_home_override is .Some(ov) { ov.clone() }
+        else if std.sys.Env.var("CODEX_HOME") is .Some(e) { let t = e.trim(); if !t.is_empty() { t } else { std.path.join_in(.Posix, ctx.home, ".codex") } }
+        else { std.path.join_in(.Posix, ctx.home, ".codex") }
     let abs = mono_kit.resolve_abs(raw) catch { mono_kit.CmdError { .. } => raw.clone() }
-    if mono_kit.is_dir_follow(abs) {
-        std.sys.Fs.resolve(abs) catch { std.sys.IoError { .. } => abs }
-    } else {
-        abs
-    }
+    if mono_kit.is_dir_follow(abs) { std.sys.Fs.resolve(abs) catch { std.sys.IoError { .. } => abs } } else { abs }
 }
 
 pub fn codex_detect(ctx: PlaceContext) -> Vec<PlaceTarget> needs { std.sys.Fs, std.sys.Env } {
     let place = resolve_codex_home(ctx)
-    let present = ctx.codex_home_override.is_some()
-        || mono_kit.is_dir_follow(place)
-        || find_executable_in_path("codex").is_some()
-    if !present {
-        return []
+    if ctx.codex_home_override.is_some() || mono_kit.is_dir_follow(place) || find_executable_in_path("codex").is_some() {
+        return [PlaceTarget { kind: "codex", place }]
     }
-    [PlaceTarget { kind: "codex", place }]
+    []
 }
 
 pub fn claude_detect(ctx: PlaceContext) -> Vec<PlaceTarget> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<PlaceTarget> = []
     let seen = Set.new<str>()
-    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(env_dir) {
-        let t = env_dir.trim()
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(e) {
+        let t = e.trim()
         if !t.is_empty() && mono_kit.is_dir_follow(t) {
             let abs = mono_kit.resolve_abs(t) catch { mono_kit.CmdError { .. } => t.clone() }
-            if seen.insert(abs.clone()) {
-                out.push(PlaceTarget { kind: "claude", place: move abs })
-            }
+            if seen.insert(abs.clone()) { out.push(PlaceTarget { kind: "claude", place: move abs }) }
         }
     }
     if (try std.sys.Fs.list(ctx.home)) is .Ok(entries) {
         for entry in entries {
             if entry.name == ".claude" || entry.name.starts_with(".claude-") {
                 let full = std.path.join_in(.Posix, ctx.home, entry.name)
-                if mono_kit.is_dir_follow(full) && seen.insert(full.clone()) {
-                    out.push(PlaceTarget { kind: "claude", place: move full })
-                }
+                if mono_kit.is_dir_follow(full) && seen.insert(full.clone()) { out.push(PlaceTarget { kind: "claude", place: move full }) }
             }
         }
     }
@@ -81,178 +60,84 @@ pub fn claude_detect(ctx: PlaceContext) -> Vec<PlaceTarget> needs { std.sys.Fs, 
 }
 
 pub fn render_codex_entry_skill(pointer_path: str) -> str {
-    let out = std.text.Builder.new()
-    out.push_str("---\n")
-    out.push_str("name: mono-entry\n")
-    out.push_str("description: ")
-    out.push_str(LEGACY_ENTRY_DESC)
-    out.push_str("\n---\n\n")
-    out.push_str("# Mono Entrypoint\n\n")
-    out.push_str("Source: `darkdepot/mono`.\n\n")
-    out.push_str("1. If `MONO_BOUND_PACK_ROOT` is set and that directory exists, stay on that `packRoot` for the entire chat and pass it to subagents.\n")
-    out.push_str("2. Otherwise read `")
-    out.push_str(pointer_path)
-    out.push_str("` (`current.json`) and take its `packRoot` field. Open the requested skill from `<packRoot>/skills/<skill>/SKILL.md`.\n")
-    out.push_str("3. Keep the chosen `packRoot` for the rest of this chat. If a previously chosen `packRoot` directory is no longer on disk, re-read `")
-    out.push_str(pointer_path)
-    out.push_str("` (`current.json`) and continue from the active `packRoot`.\n")
-    out.finish()
-}
-
-priv fn render_legacy_codex_skill(resolver_script: str, pointer_path: str) -> str {
-    let out = std.text.Builder.new()
-    out.push_str("---\n")
-    out.push_str("name: mono-entry\n")
-    out.push_str("description: ")
-    out.push_str(LEGACY_ENTRY_DESC)
-    out.push_str("\n---\n\n")
-    out.push_str("# Mono Stable Entrypoint\n\n")
-    out.push_str("Source: `")
-    out.push_str(CODEX_ENTRY_SOURCE)
-    out.push_str("`. Entrypoint version: `")
-    out.push_str(CODEX_ENTRY_VERSION)
-    out.push_str("` (independent of bundle `VERSION`).\n\n")
-    out.push_str("1. If `MONO_BOUND_PACK_ROOT` is set, stay on that bound pack root for the entire task.\n")
-    out.push_str("2. Otherwise resolve the active release via `node \"")
-    out.push_str(resolver_script)
-    out.push_str("\" resolve --surface <cli|desktop|linear> [--session-id <id>] [--skill <name>]` (reads `")
-    out.push_str(pointer_path)
-    out.push_str("`; falls back to `CODEX_THREAD_ID` when `--session-id` is omitted).\n")
-    out.push_str("3. Keep the resolved absolute `packRoot` for all subagents, helpers, and resumed turns of this task.\n")
-    out.finish()
+    "---\nname: mono-entry\ndescription: $ENTRY_DESC\n---\n\n# Mono Entrypoint\n\nSource: `$CODEX_ENTRY_SOURCE`.\n\n1. If `MONO_BOUND_PACK_ROOT` is set and that directory exists, stay on that `packRoot` for the entire chat and pass it to subagents.\n2. Otherwise read `$pointer_path` (`current.json`) and take its `packRoot` field. Open the requested skill from `<packRoot>/skills/<skill>/SKILL.md`.\n3. Keep the chosen `packRoot` for the rest of this chat. If a previously chosen `packRoot` directory is no longer on disk, re-read `$pointer_path` (`current.json`) and continue from the active `packRoot`.\n"
 }
 
 priv fn legacy_backup_dir(releases_root: str, codex_place: str) -> str {
-    let key = mono_kit.sha256_str(codex_place)[0u64..16u64].clone()
-    std.path.join_in(.Posix, std.path.join_in(.Posix, releases_root, ".legacy-codex-entry"), key)
+    std.path.join_in(.Posix, std.path.join_in(.Posix, releases_root, ".legacy-codex-entry"), mono_kit.sha256_str(codex_place)[0u64..16u64].clone())
 }
 
 priv fn snapshot_legacy_codex_entry(entry_dir: str, backup_dir: str) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
-    let entry_json = std.path.join_in(.Posix, entry_dir, "entry.json")
-    let skill_md = std.path.join_in(.Posix, entry_dir, "SKILL.md")
-    if !mono_kit.is_file_follow(entry_json) || !mono_kit.is_file_follow(skill_md) {
-        return
-    }
-    let meta = mono_kit.read_json(entry_json) catch { mono_kit.CmdError { .. } => return }
-    if mono_kit.json_str(meta, "source") != .Some(CODEX_ENTRY_SOURCE) || mono_kit.json_str(meta, "name") != .Some(CODEX_ENTRY_NAME) {
-        return
-    }
+    let ej = std.path.join_in(.Posix, entry_dir, "entry.json")
+    let sm = std.path.join_in(.Posix, entry_dir, "SKILL.md")
+    if !mono_kit.is_file_follow(ej) || !mono_kit.is_file_follow(sm) { return }
+    let meta = mono_kit.read_json(ej) catch { mono_kit.CmdError { .. } => return }
+    if mono_kit.json_str(meta, "source") != .Some(CODEX_ENTRY_SOURCE) || mono_kit.json_str(meta, "name") != .Some(CODEX_ENTRY_NAME) { return }
     mono_kit.durable_dir(backup_dir)?
-    mono_kit.write_atomic_bytes(std.path.join_in(.Posix, backup_dir, "entry.json"), mono_kit.read_bytes(entry_json)?, mono_kit.MODE_FILE_PRIVATE, true)?
-    mono_kit.write_atomic_bytes(std.path.join_in(.Posix, backup_dir, "SKILL.md"), mono_kit.read_bytes(skill_md)?, mono_kit.MODE_FILE_PRIVATE, true)?
+    mono_kit.write_atomic_bytes(std.path.join_in(.Posix, backup_dir, "entry.json"), mono_kit.read_bytes(ej)?, mono_kit.MODE_FILE_PRIVATE, true)?
+    mono_kit.write_atomic_bytes(std.path.join_in(.Posix, backup_dir, "SKILL.md"), mono_kit.read_bytes(sm)?, mono_kit.MODE_FILE_PRIVATE, true)?
 }
 
 priv fn restore_legacy_codex_entry(entry_dir: str, ctx: PlaceContext, backup_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError } {
     mono_kit.durable_dir(entry_dir)?
-    let resolver_in_dir = std.path.join_in(.Posix, entry_dir, "resolve.mjs")
-    let has_local_resolver = mono_kit.is_file_follow(resolver_in_dir)
-    let fallback_resolver = std.path.join_in(.Posix, std.path.join_in(.Posix, ctx.pack_root, "scripts"), "codex-entry.mjs")
-
-    // Prefer exact snapshot of the previous legacy entry when resolver matches.
-    let snap_json = std.path.join_in(.Posix, backup_dir, "entry.json")
-    let snap_skill = std.path.join_in(.Posix, backup_dir, "SKILL.md")
-    if mono_kit.is_file_follow(snap_json) && mono_kit.is_file_follow(snap_skill) {
-        if (try mono_kit.read_json(snap_json)) is .Ok(snap_meta) {
-            let snap_resolver = mono_kit.json_str(snap_meta, "resolverScript") ?? ""
-            if !snap_resolver.is_empty() && mono_kit.is_file_follow(snap_resolver) {
-                let skill_bytes = mono_kit.read_bytes(snap_skill)?
-                mono_kit.write_atomic_bytes(std.path.join_in(.Posix, entry_dir, "SKILL.md"), skill_bytes, mono_kit.MODE_FILE_PUBLIC, true)?
-                // Recompute files digests so verifyOwnEntryDir accepts even if resolve.mjs changed or stayed identical.
-                let files_b = std.json.object()
-                files_b.push("SKILL.md", std.json.Value.Str { value: "sha256:${mono_kit.sha256_bytes(skill_bytes)}" })
-                if has_local_resolver {
-                    let res_bytes = mono_kit.read_bytes(resolver_in_dir)?
-                    files_b.push("resolve.mjs", std.json.Value.Str { value: "sha256:${mono_kit.sha256_bytes(res_bytes)}" })
-                }
-                let entry_ver = mono_kit.json_str(snap_meta, "entryVersion") ?? CODEX_ENTRY_VERSION
-                let b = std.json.object()
-                b.push("schema", std.json.Value.from_u64(CODEX_ENTRY_SCHEMA))
-                b.push("name", std.json.Value.Str { value: CODEX_ENTRY_NAME })
-                b.push("source", std.json.Value.Str { value: CODEX_ENTRY_SOURCE })
-                b.push("entryVersion", std.json.Value.Str { value: move entry_ver })
-                b.push("pointerPath", std.json.Value.Str { value: ctx.pointer_path.clone() })
-                b.push("resolverScript", std.json.Value.Str { value: move snap_resolver })
-                b.push("files", files_b.finish())
-                b.push("installedAt", std.json.Value.Str { value: std.time.format_rfc3339(std.sys.Clock.wall()) })
-                mono_kit.write_atomic_text(std.path.join_in(.Posix, entry_dir, "entry.json"), mono_kit.format_json_pretty(b.finish()), mono_kit.MODE_FILE_PUBLIC, true)?
-                return
+    let res_local = std.path.join_in(.Posix, entry_dir, "resolve.mjs")
+    let has_local = mono_kit.is_file_follow(res_local)
+    let fallback = std.path.join_in(.Posix, std.path.join_in(.Posix, ctx.pack_root, "scripts"), "codex-entry.mjs")
+    let resolver = ""
+    let entry_ver = CODEX_ENTRY_VERSION
+    let skill_bytes: Vec<u8> = []
+    let snap_j = std.path.join_in(.Posix, backup_dir, "entry.json")
+    let snap_s = std.path.join_in(.Posix, backup_dir, "SKILL.md")
+    if mono_kit.is_file_follow(snap_j) && mono_kit.is_file_follow(snap_s) {
+        if (try mono_kit.read_json(snap_j)) is .Ok(m) {
+            let sr = mono_kit.json_str(m, "resolverScript") ?? ""
+            if !sr.is_empty() && mono_kit.is_file_follow(sr) {
+                resolver = move sr
+                entry_ver = mono_kit.json_str(m, "entryVersion") ?? CODEX_ENTRY_VERSION
+                skill_bytes = mono_kit.read_bytes(snap_s)?
             }
         }
     }
-
-    let resolver_script = if has_local_resolver {
-        resolver_in_dir.clone()
-    } else if mono_kit.is_file_follow(fallback_resolver) {
-        fallback_resolver
-    } else {
-        fail mono_kit.err("не удалось восстановить вход Codex для старой версии ${ctx.version}: не найден resolve.mjs или scripts/codex-entry.mjs")
+    if resolver.is_empty() {
+        resolver = if has_local { res_local.clone() }
+            else if mono_kit.is_file_follow(fallback) { fallback }
+            else { fail mono_kit.err("не удалось восстановить вход Codex для старой версии ${ctx.version}: нет resolve.mjs и scripts/codex-entry.mjs") }
+        let md = "---\nname: mono-entry\ndescription: $ENTRY_DESC\n---\n\n# Mono Stable Entrypoint\n\nSource: `$CODEX_ENTRY_SOURCE`. Entrypoint version: `$CODEX_ENTRY_VERSION` (independent of bundle `VERSION`).\n\n1. If `MONO_BOUND_PACK_ROOT` is set, stay on that bound pack root for the entire task.\n2. Otherwise resolve the active release via `node \"$resolver\" resolve --surface <cli|desktop|linear> [--session-id <id>] [--skill <name>]` (reads `${ctx.pointer_path}`; falls back to `CODEX_THREAD_ID` when `--session-id` is omitted).\n3. Keep the resolved absolute `packRoot` for all subagents, helpers, and resumed turns of this task.\n"
+        skill_bytes = std.bytes.of_str(md)
     }
-    let skill_text = render_legacy_codex_skill(resolver_script, ctx.pointer_path)
-    mono_kit.write_atomic_text(std.path.join_in(.Posix, entry_dir, "SKILL.md"), skill_text, mono_kit.MODE_FILE_PUBLIC, true)?
-
-    let files_b = std.json.object()
-    files_b.push("SKILL.md", std.json.Value.Str { value: "sha256:${mono_kit.sha256_str(skill_text)}" })
-    if has_local_resolver {
-        let res_bytes = mono_kit.read_bytes(resolver_in_dir)?
-        files_b.push("resolve.mjs", std.json.Value.Str { value: "sha256:${mono_kit.sha256_bytes(res_bytes)}" })
-    }
+    mono_kit.write_atomic_bytes(std.path.join_in(.Posix, entry_dir, "SKILL.md"), skill_bytes, mono_kit.MODE_FILE_PUBLIC, true)?
+    let fb = std.json.object()
+    fb.push("SKILL.md", std.json.Value.Str { value: "sha256:${mono_kit.sha256_bytes(skill_bytes)}" })
+    if has_local { fb.push("resolve.mjs", std.json.Value.Str { value: "sha256:${mono_kit.sha256_file(res_local)?}" }) }
     let b = std.json.object()
     b.push("schema", std.json.Value.from_u64(CODEX_ENTRY_SCHEMA))
-    b.push("name", std.json.Value.Str { value: CODEX_ENTRY_NAME })
-    b.push("source", std.json.Value.Str { value: CODEX_ENTRY_SOURCE })
-    b.push("entryVersion", std.json.Value.Str { value: CODEX_ENTRY_VERSION })
-    b.push("pointerPath", std.json.Value.Str { value: ctx.pointer_path.clone() })
-    b.push("resolverScript", std.json.Value.Str { value: move resolver_script })
-    b.push("files", files_b.finish())
-    b.push("installedAt", std.json.Value.Str { value: std.time.format_rfc3339(std.sys.Clock.wall()) })
+    for (k, v) in [("name", CODEX_ENTRY_NAME), ("source", CODEX_ENTRY_SOURCE), ("entryVersion", entry_ver), ("pointerPath", ctx.pointer_path.clone()), ("resolverScript", resolver), ("installedAt", std.time.format_rfc3339(std.sys.Clock.wall()))] {
+        b.push(k, std.json.Value.Str { value: v.clone() })
+    }
+    b.push("files", fb.finish())
     mono_kit.write_atomic_text(std.path.join_in(.Posix, entry_dir, "entry.json"), mono_kit.format_json_pretty(b.finish()), mono_kit.MODE_FILE_PUBLIC, true)?
 }
 
 pub fn codex_apply(target: PlaceTarget, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
-    let skills_dir = std.path.join_in(.Posix, target.place, "skills")
-    let entry_dir = std.path.join_in(.Posix, skills_dir, CODEX_ENTRY_NAME)
+    let entry_dir = std.path.join_in(.Posix, std.path.join_in(.Posix, target.place, "skills"), CODEX_ENTRY_NAME)
     let skill_file = std.path.join_in(.Posix, entry_dir, "SKILL.md")
     let entry_json = std.path.join_in(.Posix, entry_dir, "entry.json")
     let backup_dir = legacy_backup_dir(ctx.releases_root, target.place)
-
     if ctx.is_legacy_target {
         restore_legacy_codex_entry(entry_dir, ctx, backup_dir)?
-        let ok = mono_kit.is_file_follow(skill_file) && mono_kit.is_file_follow(entry_json)
-        if !ok {
+        if !mono_kit.is_file_follow(skill_file) || !mono_kit.is_file_follow(entry_json) {
             fail mono_kit.err("вход Codex после восстановления старой версии не прошёл проверку: $entry_dir")
         }
-        return PlaceOutcome {
-            kind: "codex",
-            place: target.place.clone(),
-            expected: ctx.version.clone(),
-            actual: ctx.version.clone(),
-            verified: true,
+    } else {
+        snapshot_legacy_codex_entry(entry_dir, backup_dir)?
+        mono_kit.durable_dir(entry_dir)?
+        mono_kit.write_atomic_text(skill_file, render_codex_entry_skill(ctx.pointer_path), mono_kit.MODE_FILE_PUBLIC, true)?
+        mono_posix.PosixOps.chmod(skill_file, mono_kit.MODE_FILE_PUBLIC) catch { std.os.Errno { code } => fail mono_kit.err("chmod $skill_file не удался (errno $code)") }
+        mono_kit.remove_file_if_exists(entry_json)?
+        let check = mono_kit.read_text(skill_file)?
+        if !check.contains("name: mono-entry") || !check.contains(ctx.pointer_path) || !check.contains("MONO_BOUND_PACK_ROOT") {
+            fail mono_kit.err("вход Codex не прошёл проверку после записи: $skill_file")
         }
     }
-
-    // Preserve any existing legacy entry metadata before switching to single-file SKILL.md,
-    // and never touch resolve.mjs so already-open chats keep working.
-    snapshot_legacy_codex_entry(entry_dir, backup_dir)?
-    mono_kit.durable_dir(entry_dir)?
-    let skill_text = render_codex_entry_skill(ctx.pointer_path)
-    mono_kit.write_atomic_text(skill_file, skill_text, mono_kit.MODE_FILE_PUBLIC, true)?
-    mono_posix.PosixOps.chmod(skill_file, mono_kit.MODE_FILE_PUBLIC) catch {
-        std.os.Errno { code } => fail mono_kit.err("не удалось задать права на $skill_file (errno $code)"),
-    }
-    mono_kit.remove_file_if_exists(entry_json)?
-
-    let check = mono_kit.read_text(skill_file)?
-    let verified = check.contains("name: mono-entry")
-        && check.contains(ctx.pointer_path)
-        && check.contains("MONO_BOUND_PACK_ROOT")
-    if !verified {
-        fail mono_kit.err("вход Codex не прошёл проверку после записи: $skill_file")
-    }
-    PlaceOutcome {
-        kind: "codex",
-        place: target.place.clone(),
-        expected: ctx.version.clone(),
-        actual: ctx.version.clone(),
-        verified: true,
-    }
+    PlaceOutcome { kind: "codex", place: target.place.clone(), expected: ctx.version.clone(), actual: ctx.version.clone(), verified: true }
 }

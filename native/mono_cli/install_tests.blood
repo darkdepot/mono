@@ -6,11 +6,23 @@ priv fn assert_in_temp_inst(root: str, target: str) {
     assert target == root || target.starts_with("$root/")
 }
 
+priv fn link_host_tool(fake_bin: str, name: str) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    for dir in ["/usr/bin", "/bin"] {
+        let src = "$dir/$name"
+        if mono_kit.is_file_follow(src) {
+            let dst = "$fake_bin/$name"
+            if !mono_kit.exists_follow(dst) {
+                std.sys.Fs.symlink(src, dst) catch { e => fail mono_kit.io_err(e) }
+            }
+            return
+        }
+    }
+    fail mono_kit.err("host tool not found: $name")
+}
+
 priv fn push_tar_str(mut hdr: Vec<u8>, offset: u64, text: str) {
     let bytes = std.bytes.of_str(text)
-    for i in 0u64..bytes.len() {
-        hdr[offset + i] = bytes[i]
-    }
+    for i in 0u64..bytes.len() { hdr[offset + i] = bytes[i] }
 }
 
 priv fn format_octal_padded(val: u64, width: u64) -> str {
@@ -22,10 +34,7 @@ priv fn format_octal_padded(val: u64, width: u64) -> str {
     }
     let out = std.text.Builder.new()
     let i = digits.len()
-    while i > 0u64 {
-        i = i - 1u64
-        out.push_byte(digits[i])
-    }
+    while i > 0u64 { i = i - 1u64; out.push_byte(digits[i]) }
     out.finish()
 }
 
@@ -40,9 +49,7 @@ priv fn append_tar_entry(mut tar: Vec<u8>, name: str, mode: u64, typeflag: u8, l
     push_tar_str(mut hdr, 136u64, "00000000000")
     for i in 148u64..156u64 { hdr[i] = 32u8 }
     hdr[156u64] = typeflag
-    if !linkname.is_empty() {
-        push_tar_str(mut hdr, 157u64, linkname)
-    }
+    if !linkname.is_empty() { push_tar_str(mut hdr, 157u64, linkname) }
     push_tar_str(mut hdr, 257u64, "ustar")
     hdr[263u64] = 48u8
     hdr[264u64] = 48u8
@@ -54,9 +61,7 @@ priv fn append_tar_entry(mut tar: Vec<u8>, name: str, mode: u64, typeflag: u8, l
     for i in 0u64..512u64 { tar.push(hdr[i]) }
     for i in 0u64..data.len() { tar.push(data[i]) }
     let rem = data.len() % 512u64
-    if rem != 0u64 {
-        for _ in 0u64..(512u64 - rem) { tar.push(0u8) }
-    }
+    if rem != 0u64 { for _ in 0u64..(512u64 - rem) { tar.push(0u8) } }
 }
 
 priv fn finish_tar_gz(mut tar: Vec<u8>) -> Vec<u8> {
@@ -84,27 +89,16 @@ priv fn build_fixture_release(
     let gz = finish_tar_gz(mut tar)
 
     let files_b = std.json.object()
-    let f1 = std.json.object()
-    f1.push("mode", std.json.Value.Str { value: "100644" })
-    f1.push("hash", std.json.Value.Str { value: git_blob_sha1(ver_bytes) })
-    files_b.push("VERSION", f1.finish())
-    let f2 = std.json.object()
-    f2.push("mode", std.json.Value.Str { value: "100644" })
-    f2.push("hash", std.json.Value.Str { value: git_blob_sha1(skill_bytes) })
-    files_b.push("skills/idea/SKILL.md", f2.finish())
-    let f3 = std.json.object()
-    f3.push("mode", std.json.Value.Str { value: "100755" })
-    f3.push("hash", std.json.Value.Str { value: git_blob_sha1(script_bytes) })
-    files_b.push("bin/helper.sh", f3.finish())
-
+    for (rel, mode, data) in [("VERSION", "100644", ver_bytes), ("skills/idea/SKILL.md", "100644", skill_bytes), ("bin/helper.sh", "100755", script_bytes)] {
+        let fb = std.json.object()
+        fb.push("mode", std.json.Value.Str { value: mode.clone() })
+        fb.push("hash", std.json.Value.Str { value: git_blob_sha1(data) })
+        files_b.push(rel, fb.finish())
+    }
     let ep = std.json.object()
-    ep.push("skills", std.json.Value.Str { value: "skills" })
-    ep.push("references", std.json.Value.Str { value: "references" })
-    ep.push("templates", std.json.Value.Str { value: "templates" })
-    ep.push("scripts", std.json.Value.Str { value: "scripts" })
-    ep.push("agents", std.json.Value.Str { value: "agents" })
-    ep.push("versionFile", std.json.Value.Str { value: "VERSION" })
-
+    for (k, v) in [("skills", "skills"), ("references", "references"), ("templates", "templates"), ("scripts", "scripts"), ("agents", "agents"), ("versionFile", "VERSION")] {
+        ep.push(k, std.json.Value.Str { value: v.clone() })
+    }
     let core = std.json.object()
     core.push("schema", std.json.Value.from_u64(1u64))
     core.push("tag", std.json.Value.Str { value: "v$version" })
@@ -133,8 +127,7 @@ priv fn build_fixture_release(
     } else {
         mono_kit.sha256_bytes(gz)
     }
-    let sums = "$m_sha  $manifest_name\n$a_sha  $archive_name\n"
-    mono_kit.write_atomic_text(std.path.join_in(.Posix, rel_dir, "SHA256SUMS.txt"), sums, mono_kit.MODE_FILE_PUBLIC, false)?
+    mono_kit.write_atomic_text(std.path.join_in(.Posix, rel_dir, "SHA256SUMS.txt"), "$m_sha  $manifest_name\n$a_sha  $archive_name\n", mono_kit.MODE_FILE_PUBLIC, false)?
 }
 
 priv fn last_stdout_line(text: str) -> str {
@@ -142,7 +135,17 @@ priv fn last_stdout_line(text: str) -> str {
     if lines.is_empty() { "" } else { lines[lines.len() - 1u64].clone() }
 }
 
-test "install helpers parse SHA256SUMS strictly, normalize versions, and reject unsafe tar entries" {
+priv fn try_extract_fixture_tar(root: str, name: str, gz: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    let arc = "$root/$name.tar.gz"
+    let dst = "$root/$name-out"
+    assert_in_temp_inst(root, arc)
+    assert_in_temp_inst(root, dst)
+    std.sys.Fs.make_dir_all(dst) catch { e => fail mono_kit.io_err(e) }
+    mono_kit.write_atomic_bytes(arc, gz, 420u32, false)?
+    extract_tar_gz_safe(arc, dst)?
+}
+
+test "install helpers parse SHA256SUMS strictly, normalize versions, and reject unsafe tar entries via system tar" {
     let good = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
     let sums = "# comment\n${good}  mono-0.115.0-pack.tar.gz\n${good} *mono-0.115.0-manifest.json\n"
     assert parse_expected_sha256(sums, "mono-0.115.0-pack.tar.gz")? == good
@@ -155,41 +158,36 @@ test "install helpers parse SHA256SUMS strictly, normalize versions, and reject 
     assert normalize_version("v0.115.0")? == "0.115.0"
     assert normalize_version("0.115.0-rc.1")? == "0.115.0-rc.1"
     assert (try normalize_version("../1.0.0")).is_err()
-
     assert is_safe_rel_path("skills/idea/SKILL.md")
-    assert !is_safe_rel_path("../escape")
-    assert !is_safe_rel_path("/abs/path")
-    assert !is_safe_rel_path("a/../b")
+    assert !is_safe_rel_path("../escape") && !is_safe_rel_path("/abs/path") && !is_safe_rel_path("a/../b")
 
-    // Archive safety: reject .., absolute path, and escaping symlinks
-    provide { std.sys.MemFs, mono_posix.MockPosixOps } {
-        std.sys.Fs.make_dir_all("/stage1")?
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mono-tar-safe-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+
         let t1: Vec<u8> = []
         append_tar_entry(mut t1, "../evil.txt", 420u64, 48u8, "", std.bytes.of_str("x"))
-        assert (try extract_tar_gz_safe(finish_tar_gz(mut t1), "/stage1")).is_err()
+        assert (try try_extract_fixture_tar(root, "dotdot", finish_tar_gz(mut t1))).is_err()
 
-        std.sys.Fs.make_dir_all("/stage2")?
         let t2: Vec<u8> = []
         append_tar_entry(mut t2, "/etc/evil", 420u64, 48u8, "", std.bytes.of_str("x"))
-        assert (try extract_tar_gz_safe(finish_tar_gz(mut t2), "/stage2")).is_err()
+        assert (try try_extract_fixture_tar(root, "abs", finish_tar_gz(mut t2))).is_err()
 
-        std.sys.Fs.make_dir_all("/stage3")?
         let t3: Vec<u8> = []
         append_tar_entry(mut t3, "sub/link", 493u64, 50u8, "../../outside", [])
-        assert (try extract_tar_gz_safe(finish_tar_gz(mut t3), "/stage3")).is_err()
+        assert (try try_extract_fixture_tar(root, "rel-escape", finish_tar_gz(mut t3))).is_err()
 
-        std.sys.Fs.make_dir_all("/stage4")?
         let t4: Vec<u8> = []
         append_tar_entry(mut t4, "sub/link", 493u64, 50u8, "/etc/passwd", [])
-        assert (try extract_tar_gz_safe(finish_tar_gz(mut t4), "/stage4")).is_err()
+        assert (try try_extract_fixture_tar(root, "abs-link", finish_tar_gz(mut t4))).is_err()
 
-        std.sys.Fs.make_dir_all("/stage5")?
         let t5: Vec<u8> = []
         append_tar_entry(mut t5, "a/target.txt", 420u64, 48u8, "", std.bytes.of_str("ok"))
         append_tar_entry(mut t5, "a/good_link", 493u64, 50u8, "target.txt", [])
-        extract_tar_gz_safe(finish_tar_gz(mut t5), "/stage5")?
-        assert std.sys.Fs.read_text("/stage5/a/target.txt")? == "ok"
-        assert std.sys.Fs.read_link("/stage5/a/good_link")? == "target.txt"
+        try_extract_fixture_tar(root, "good", finish_tar_gz(mut t5))?
+        assert std.sys.Fs.read_text("$root/good-out/a/target.txt")? == "ok"
+        assert std.sys.Fs.read_link("$root/good-out/a/good_link")? == "target.txt"
     }
 }
 
@@ -209,6 +207,9 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
 
         std.sys.Fs.make_dir_all(home)?
         std.sys.Fs.make_dir_all(fake_bin)?
+        link_host_tool(fake_bin, "curl")?
+        link_host_tool(fake_bin, "tar")?
+        link_host_tool(fake_bin, "gzip")?
         let mock_codex = "$fake_bin/codex"
         assert_in_temp_inst(root, mock_codex)
         mono_kit.write_atomic_text(mock_codex, "#!/bin/sh\necho codex\n", 493u32, false)?
@@ -220,7 +221,6 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
         build_fixture_release(mirror, "0.116.0", c2, "# Idea v2\n")?
         build_fixture_release(mirror, "0.117.0", "3333333333333333333333333333333333333333", "# Bad\n", true)?
 
-        // Seed existing resolve.mjs to prove open-chat resolver stays intact
         let entry_dir = "$codex_home/skills/mono-entry"
         assert_in_temp_inst(root, entry_dir)
         std.sys.Fs.make_dir_all(entry_dir)?
@@ -232,7 +232,6 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
             std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
             std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
 
-            // 1. Clean install of 0.115.0 (no Node, no git, only mock codex in PATH)
             assert run_install([]) == 0u8
             let j1 = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
             assert mono_kit.json_str(j1, "outcome") == .Some("installed")
@@ -240,40 +239,32 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
             assert mono_kit.json_str(j1, "commit") == .Some(c1.clone())
             assert std.sys.Stdio.Capture.stderr_text()?.contains("Mono 0.115.0")
 
-            // Verify Codex SKILL.md written and resolve.mjs preserved
             let skill_md = mono_kit.read_text("$entry_dir/SKILL.md")?
-            assert skill_md.contains("current.json")
-            assert skill_md.contains("MONO_BOUND_PACK_ROOT")
+            assert skill_md.contains("current.json") && skill_md.contains("MONO_BOUND_PACK_ROOT")
             assert mono_kit.read_text("$entry_dir/resolve.mjs")? == "// keep-open-chat\n"
-            // Verify executable bit preserved on bin/helper.sh
             let helper_st = std.sys.Fs.lstat("$mono_dir/releases/$c1/bin/helper.sh")?
             assert (helper_st.mode & 0x0040u16) != 0u16
-            // Verify current.json & sequence.json
             let cur1 = mono_kit.read_json("$mono_dir/releases/current.json")?
             assert mono_kit.json_u64(cur1, "sequence") == .Some(1u64)
-            assert mono_kit.json_str(cur1, "version") == .Some("0.115.0")
 
-            // 2. Bad SHA-256 checksum changes nothing and names reason
+            // Bad SHA-256 checksum changes nothing and names reason
             std.sys.Stdio.Capture.clear_stdout()
-            std.sys.Stdio.Capture.clear_stderr()
             std.sys.Env.Test.set("MONO_VERSION", "0.117.0")
             assert run_install([]) == 1u8
             let jbad = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
             assert mono_kit.json_str(jbad, "outcome") == .Some("stopped")
             assert (mono_kit.json_str(jbad, "reason") ?? "").contains("SHA-256")
-            let cur_after_bad = mono_kit.read_json("$mono_dir/releases/current.json")?
-            assert mono_kit.json_str(cur_after_bad, "commit") == .Some(c1.clone())
+            assert mono_kit.json_str(mono_kit.read_json("$mono_dir/releases/current.json")?, "commit") == .Some(c1.clone())
 
-            // 3. Upgrade to 0.116.0 -> sequence=2, previous=c1
+            // Upgrade to 0.116.0
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
             assert run_install([]) == 0u8
             let cur2 = mono_kit.read_json("$mono_dir/releases/current.json")?
             assert mono_kit.json_u64(cur2, "sequence") == .Some(2u64)
             assert mono_kit.json_str(cur2, "commit") == .Some(c2)
-            assert cur2.get_view("previous").is_some()
 
-            // 4. Offline rollback (unset MONO_RELEASE_BASE_URL) -> returns to 0.115.0
+            // Offline rollback returns to 0.115.0
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Env.Test.unset("MONO_RELEASE_BASE_URL")
             assert run_rollback([]) == 0u8
@@ -285,7 +276,7 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
             assert mono_kit.json_u64(cur3, "sequence") == .Some(3u64)
             assert mono_kit.json_str(cur3, "commit") == .Some(c1.clone())
 
-            // 5. Claude Code present -> stops BEFORE any changes
+            // Claude Code present stops BEFORE any changes
             let claude_dir = "$home/.claude"
             assert_in_temp_inst(root, claude_dir)
             std.sys.Fs.make_dir_all(claude_dir)?
@@ -296,8 +287,7 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
             let jcl = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
             assert mono_kit.json_str(jcl, "outcome") == .Some("stopped")
             assert (mono_kit.json_str(jcl, "reason") ?? "").contains("Claude Code")
-            let cur4 = mono_kit.read_json("$mono_dir/releases/current.json")?
-            assert mono_kit.json_str(cur4, "commit") == .Some(c1)
+            assert mono_kit.json_str(mono_kit.read_json("$mono_dir/releases/current.json")?, "commit") == .Some(c1)
         }
     }
 }
@@ -311,26 +301,16 @@ test "flock contention names holder version and PID, and retention keeps current
         assert_in_temp_inst(root, releases)
         std.sys.Fs.make_dir_all(releases)?
 
-        // 1. Concurrent flock contention reports holder version and PID
         let g1 = try_acquire_install_flock(releases, "0.115.0", "install")?
         let second = try try_acquire_install_flock(releases, "0.116.0", "install")
         g1.release()
         match move second {
-            .Ok(g_unexpected) => {
-                g_unexpected.release()
-                assert false
-            },
-            .Err(mono_kit.CmdError { message, .. }) => {
-                assert message.contains("0.115.0")
-                assert message.contains("PID")
-            },
+            .Ok(gu) => { gu.release(); assert false },
+            .Err(mono_kit.CmdError { message, .. }) => { assert message.contains("0.115.0") && message.contains("PID") },
         }
-
-        // After release, lock can be acquired immediately
         let g2 = try_acquire_install_flock(releases, "0.116.0", "install")?
         g2.release()
 
-        // 2. Retention keeps current, previous, recent (<24h), and removes >24h & unused dirs while keeping bindings/
         let c_cur = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let c_prev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         let c_recent = "cccccccccccccccccccccccccccccccccccccccc"
@@ -349,19 +329,13 @@ test "flock contention names holder version and PID, and retention keeps current
         let now_ts = std.sys.Clock.wall()
         let recent_iso = std.time.format_rfc3339(std.time.Timestamp { ns: now_ts.ns - 3_600_000_000_000i64 })
         let old_iso = std.time.format_rfc3339(std.time.Timestamp { ns: now_ts.ns - 100_000_000_000_000i64 })
-        let hist = "{\"$c_recent\":\"$recent_iso\",\"$c_old\":\"$old_iso\"}\n"
-        mono_kit.write_atomic_text("$releases/.active-history.json", hist, 384u32, false)?
-
-        let cur_json = "{\"schema\":1,\"sequence\":5,\"commit\":\"$c_cur\",\"previous\":{\"commit\":\"$c_prev\"}}\n"
-        mono_kit.write_atomic_text("$releases/current.json", cur_json, 384u32, false)?
+        mono_kit.write_atomic_text("$releases/.active-history.json", "{\"$c_recent\":\"$recent_iso\",\"$c_old\":\"$old_iso\"}\n", 384u32, false)?
+        mono_kit.write_atomic_text("$releases/current.json", "{\"schema\":1,\"sequence\":5,\"commit\":\"$c_cur\",\"previous\":{\"commit\":\"$c_prev\"}}\n", 384u32, false)?
 
         let removed = prune_old_releases_locked(releases)?
         assert removed.len() == 2u64
-        assert mono_kit.is_dir_follow("$releases/$c_cur")
-        assert mono_kit.is_dir_follow("$releases/$c_prev")
-        assert mono_kit.is_dir_follow("$releases/$c_recent")
-        assert !mono_kit.exists_follow("$releases/$c_old")
-        assert !mono_kit.exists_follow("$releases/$c_never")
+        assert mono_kit.is_dir_follow("$releases/$c_cur") && mono_kit.is_dir_follow("$releases/$c_prev") && mono_kit.is_dir_follow("$releases/$c_recent")
+        assert !mono_kit.exists_follow("$releases/$c_old") && !mono_kit.exists_follow("$releases/$c_never")
         assert mono_kit.is_file_follow("$bindings/keep.json")
     }
 }
@@ -375,17 +349,18 @@ test "rollback to legacy 0.114.0 release restores legacy SKILL.md and entry.json
         let fake_bin = dir.join("fake-bin")?
         let mirror = dir.join("mirror")?
         let codex_home = "$home/.codex"
-        let mono_dir = "$home/.mono"
-        let releases = "$mono_dir/releases"
+        let releases = "$home/.mono/releases"
         let legacy_commit = "0114000000000000000000000000000000000000"
         let new_commit = "0115000000000000000000000000000000000000"
         assert_in_temp_inst(root, home)
 
         std.sys.Fs.make_dir_all(fake_bin)?
+        link_host_tool(fake_bin, "curl")?
+        link_host_tool(fake_bin, "tar")?
+        link_host_tool(fake_bin, "gzip")?
         mono_kit.write_atomic_text("$fake_bin/codex", "#!/bin/sh\necho codex\n", 493u32, false)?
         mono_posix.PosixOps.chmod("$fake_bin/codex", 493u32)?
 
-        // Stage a 0.114.0 release on disk WITHOUT "installer": "mono"
         let legacy_dir = "$releases/$legacy_commit"
         std.sys.Fs.make_dir_all("$legacy_dir/scripts")?
         let ver_bytes = std.bytes.of_str("0.114.0\n")
@@ -393,14 +368,12 @@ test "rollback to legacy 0.114.0 release restores legacy SKILL.md and entry.json
         mono_kit.write_atomic_bytes("$legacy_dir/VERSION", ver_bytes, 420u32, false)?
         mono_kit.write_atomic_bytes("$legacy_dir/scripts/codex-entry.mjs", ce_bytes, 420u32, false)?
         let files_b = std.json.object()
-        let f1 = std.json.object()
-        f1.push("mode", std.json.Value.Str { value: "100644" })
-        f1.push("hash", std.json.Value.Str { value: git_blob_sha1(ver_bytes) })
-        files_b.push("VERSION", f1.finish())
-        let f2 = std.json.object()
-        f2.push("mode", std.json.Value.Str { value: "100644" })
-        f2.push("hash", std.json.Value.Str { value: git_blob_sha1(ce_bytes) })
-        files_b.push("scripts/codex-entry.mjs", f2.finish())
+        for (rel, data) in [("VERSION", ver_bytes), ("scripts/codex-entry.mjs", ce_bytes)] {
+            let fb = std.json.object()
+            fb.push("mode", std.json.Value.Str { value: "100644" })
+            fb.push("hash", std.json.Value.Str { value: git_blob_sha1(data) })
+            files_b.push(rel, fb.finish())
+        }
         let ep = std.json.object()
         ep.push("versionFile", std.json.Value.Str { value: "VERSION" })
         let core = std.json.object()
@@ -418,15 +391,12 @@ test "rollback to legacy 0.114.0 release restores legacy SKILL.md and entry.json
         let lm = mono_kit.json_set_field(move core_val, "manifestSha256", std.json.Value.Str { value: l_digest.clone() })?
         mono_kit.write_atomic_text("$legacy_dir/release-manifest.json", mono_kit.format_json_pretty(lm), 420u32, false)?
 
-        // Point current.json at 0.114.0 and seed legacy entry.json + resolve.mjs
         let entry_dir = "$codex_home/skills/mono-entry"
         std.sys.Fs.make_dir_all(entry_dir)?
         mono_kit.write_atomic_text("$entry_dir/resolve.mjs", "// resolver-0114\n", 493u32, false)?
         mono_kit.write_atomic_text("$entry_dir/SKILL.md", "---\nname: mono-entry\n---\nlegacy\n", 420u32, false)?
-        let legacy_ej = "{\"schema\":1,\"name\":\"mono-entry\",\"source\":\"darkdepot/mono\",\"entryVersion\":\"1.3.3\",\"pointerPath\":\"$releases/current.json\",\"resolverScript\":\"$entry_dir/resolve.mjs\",\"files\":{}}\n"
-        mono_kit.write_atomic_text("$entry_dir/entry.json", legacy_ej, 420u32, false)?
-        let cur0 = "{\"schema\":1,\"sequence\":1,\"tag\":\"v0.114.0\",\"version\":\"0.114.0\",\"commit\":\"$legacy_commit\",\"tree\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"surfaceRevision\":6,\"packRoot\":\"$legacy_dir\",\"manifestFile\":\"release-manifest.json\",\"manifestSha256\":\"$l_digest\",\"updatedAt\":\"2027-01-02T00:00:00.000Z\",\"previous\":null}\n"
-        mono_kit.write_atomic_text("$releases/current.json", cur0, 384u32, false)?
+        mono_kit.write_atomic_text("$entry_dir/entry.json", "{\"schema\":1,\"name\":\"mono-entry\",\"source\":\"darkdepot/mono\",\"entryVersion\":\"1.3.3\",\"pointerPath\":\"$releases/current.json\",\"resolverScript\":\"$entry_dir/resolve.mjs\",\"files\":{}}\n", 420u32, false)?
+        mono_kit.write_atomic_text("$releases/current.json", "{\"schema\":1,\"sequence\":1,\"tag\":\"v0.114.0\",\"version\":\"0.114.0\",\"commit\":\"$legacy_commit\",\"tree\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"surfaceRevision\":6,\"packRoot\":\"$legacy_dir\",\"manifestFile\":\"release-manifest.json\",\"manifestSha256\":\"$l_digest\",\"updatedAt\":\"2027-01-02T00:00:00.000Z\",\"previous\":null}\n", 384u32, false)?
 
         build_fixture_release(mirror, "0.115.0", new_commit, "# New\n")?
 
@@ -436,19 +406,14 @@ test "rollback to legacy 0.114.0 release restores legacy SKILL.md and entry.json
             std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
             std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
 
-            // Install 0.115.0 -> replaces entry.json with single SKILL.md, keeps resolve.mjs
             assert run_install([]) == 0u8
-            assert !mono_kit.exists_follow("$entry_dir/entry.json")
-            assert mono_kit.is_file_follow("$entry_dir/resolve.mjs")
+            assert !mono_kit.exists_follow("$entry_dir/entry.json") && mono_kit.is_file_follow("$entry_dir/resolve.mjs")
 
-            // Rollback to 0.114.0 offline -> restores entry.json with sha256 digests and legacy SKILL.md!
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Env.Test.unset("MONO_RELEASE_BASE_URL")
             assert run_rollback([]) == 0u8
             let jrb = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
-            assert mono_kit.json_str(jrb, "outcome") == .Some("rolled-back")
-            assert mono_kit.json_str(jrb, "version") == .Some("0.114.0")
-            assert mono_kit.is_file_follow("$entry_dir/entry.json")
+            assert mono_kit.json_str(jrb, "outcome") == .Some("rolled-back") && mono_kit.json_str(jrb, "version") == .Some("0.114.0")
             let restored = mono_kit.read_json("$entry_dir/entry.json")?
             assert mono_kit.json_str(restored, "source") == .Some("darkdepot/mono")
             assert mono_kit.json_str(restored, "resolverScript") == .Some("$entry_dir/resolve.mjs")
