@@ -5,17 +5,17 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { validateConfig } from "./project-config.mjs";
-import { readingPaths } from "./read-budget.mjs";
+import { readingPaths, resolveReadingPath } from "./read-budget.mjs";
 import { isMain } from "./runtime.mjs";
 import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MARKDOWN_DIRS = ["skills", "references", "templates", "agents"];
 const ROOT_MARKDOWN_FILES = ["AGENTS.md", "HANDBOOK.md", "README.md"];
-const MARKDOWN_LINK = /(!?)\[([^\[\]]*)\]\(((?:<(?:корень|pack-root)>\/)?[^()\s<>]+)\)/g;
+const MARKDOWN_LINK = /(!?)\[([^\[\]]*)\]\(((?:<(?:корень|pack-root)>\/)?[^()\s<>]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\)/g;
 const PACK_PREFIX_PATH = /(?<![\w/.-])((?:<(?:корень|pack-root)>\/)(?:skills|references|templates|scripts|evals|agents)\/[\w./-]+\.(?:md|mjs|json|sh))(?![\w.-])/g;
+const BACKTICK_PACK_PATH = /`((?:(?:\.\.?\/)+|(?:skills|references|templates|scripts|evals|agents)\/)[\w./-]+\.(?:md|mjs|json|sh))`/g;
 const EXTERNAL_URL = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
-const STATE_FILES = new Set(["ledger.md"]);
 
 const toPosix = (filePath) => filePath.split(path.sep).join("/");
 
@@ -32,8 +32,9 @@ function walkMarkdown(root, dir) {
   return results.sort();
 }
 
-function stripFences(text) {
+function stripFences(text, { keepMarkdown = false } = {}) {
   let fence = null;
+  let keep = false;
   return text.split(/\r?\n/).map((line) => {
     const match = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (match) {
@@ -42,16 +43,18 @@ function stripFences(text) {
       if (fence === null) {
         if (marker[0] !== "`" || !info.includes("`")) {
           fence = marker;
+          keep = keepMarkdown && /^markdown\b/i.test(info.trim());
           return "";
         }
       } else {
         if (marker[0] === fence[0] && marker.length >= fence.length && info.trim() === "") {
           fence = null;
+          keep = false;
         }
         return "";
       }
     }
-    return fence === null ? line : "";
+    return fence === null || keep ? line : "";
   });
 }
 
@@ -59,8 +62,16 @@ function maskInlineCode(line) {
   return line.replace(/(`+)(.+?)\1(?!`)/g, (span) => "c".repeat(span.length));
 }
 
+function stripQuotes(value) {
+  const trimmed = String(value ?? "").trim();
+  if (trimmed.length >= 2 && ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function parseFrontmatter(text) {
-  const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!match) return null;
   const fields = {};
   let folded = null;
@@ -107,10 +118,10 @@ function validateSkills(root, failures) {
       failures.push(`${rel}: missing YAML frontmatter`);
       continue;
     }
-    if (frontmatter.name !== skill) {
+    if (stripQuotes(frontmatter.name) !== skill) {
       failures.push(`${rel}: frontmatter name must be ${skill}`);
     }
-    if (!frontmatter.description || frontmatter.description.trim().length === 0) {
+    if (stripQuotes(frontmatter.description).length === 0) {
       failures.push(`${rel}: frontmatter missing description`);
     }
   }
@@ -171,7 +182,7 @@ function validateLinks(root, failures) {
 
   for (const relFile of files) {
     const text = fs.readFileSync(path.join(root, relFile), "utf8");
-    const lines = stripFences(text);
+    const lines = stripFences(text, { keepMarkdown: relFile.startsWith("templates/") });
 
     for (let index = 0; index < lines.length; index += 1) {
       const rawLine = lines[index];
@@ -206,6 +217,20 @@ function validateLinks(root, failures) {
         if (brokenLinksOnLine.has(named)) continue;
         const resolved = resolveSkillPath(realRoot, relFile, named);
         if (!isInsideRoot(realRoot, resolved) || !fs.statSync(resolved).isFile()) {
+          brokenLinksOnLine.add(named);
+          failures.push(`${relFile}:${index + 1}: broken pack path ${named}`);
+        }
+      }
+
+      for (const match of rawLine.matchAll(BACKTICK_PACK_PATH)) {
+        const named = match[1];
+        if (brokenLinksOnLine.has(named) || /[<>*]/.test(named)) continue;
+        const candidates = named.startsWith(".")
+          ? [path.resolve(path.dirname(path.join(realRoot, relFile)), named)]
+          : [resolveSkillPath(realRoot, relFile, named), path.resolve(realRoot, named)];
+        const ok = candidates.some((candidate) => isInsideRoot(realRoot, candidate) && fs.statSync(candidate).isFile());
+        if (!ok) {
+          brokenLinksOnLine.add(named);
           failures.push(`${relFile}:${index + 1}: broken pack path ${named}`);
         }
       }
@@ -213,18 +238,10 @@ function validateLinks(root, failures) {
 
     if (relFile.startsWith("skills/")) {
       for (const ref of readingPaths(text, { file: relFile })) {
-        if (STATE_FILES.has(ref) || ref === "AGENTS.md" || EXTERNAL_URL.test(ref) || ref.startsWith("/")) continue;
-        const stripped = ref.replace(/^<(?:корень|pack-root)>\//, "");
-        if (/[<>*]/.test(stripped)) continue;
-        let resolved;
-        if (/^(?:<(?:корень|pack-root)>\/)?(?:skills|references|templates|scripts|evals|agents)\//.test(ref)) {
-          resolved = resolveSkillPath(realRoot, relFile, ref);
-        } else if (/^(?:\.\/)?[^/]+\.md$/.test(ref)) {
-          resolved = path.resolve(path.dirname(path.join(realRoot, relFile)), ref);
-        } else {
-          continue;
-        }
-        if (!isInsideRoot(realRoot, resolved) || !fs.statSync(resolved).isFile()) {
+        const resolved = resolveReadingPath(realRoot, relFile, ref);
+        if (resolved.error) {
+          failures.push(resolved.error);
+        } else if (resolved.path && !fs.statSync(path.join(realRoot, resolved.path)).isFile()) {
           failures.push(`${relFile}: broken reading path ${ref}`);
         }
       }

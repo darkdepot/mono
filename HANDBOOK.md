@@ -56,12 +56,12 @@ Core owner policy is maintained in one place: [AGENTS.md](AGENTS.md#owner-policy
 
 Mono installs as a GitHub marketplace plugin for Claude Code, Codex, and Antigravity; product repositories keep only `.agents/mono.config.json`.
 
-- **Install, update, rollback, and multi-host layout:** [references/install.md](references/install.md)
+- **Install, update, rollback, and multi-host layout:** [references/install.md](references/install.md) (including [trying unreleased code](references/install.md#try-unreleased-code) and [Workbench role validation](references/install.md#workbench-role-validation))
 - **Upgrade steps between releases:** [UPGRADING.md](UPGRADING.md)
 - **Key commands:**
 
 ```bash
-# Inspect installed releases and enqueue updates
+# Inspect installed releases and check update queue status
 node scripts/pack-releases.mjs current
 node scripts/pack-update.mjs status --root "$(node scripts/mono-home.mjs installer)"
 
@@ -78,7 +78,7 @@ Product settings live in `.agents/mono.config.json` (optional local choices over
 - **Key commands:**
 
 ```bash
-# Validate product config and clean legacy files
+# Validate product config (for legacy config migration/cleanup, use --write --clean per references/install.md#project-config-contract)
 node scripts/project-config.mjs --repo /path/to/product --check
 
 # Print effective settings with their sources (pack / product / profile)
@@ -116,7 +116,7 @@ Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on 
 
 ### Key runtime scripts
 
-- **PR & merge:** `scripts/pr-checks.mjs`, `scripts/ship-pr.mjs`, `scripts/deploy.mjs`, `scripts/landing-guard.mjs`, `scripts/landing-drain.mjs`
+- **PR & merge:** `scripts/pr-checks.mjs`, `scripts/ship-pr.mjs`, `scripts/deploy.mjs`, `scripts/orchestrator/landing-guard.mjs`, `scripts/orchestrator/landing-drain.mjs`
 - **Releases & install:** `scripts/pack-install.mjs`, `scripts/pack-update.mjs`, `scripts/pack-release.mjs`, `scripts/pack-releases.mjs`, `scripts/host-verification.mjs`, `scripts/changelog-assemble.mjs`
 - **Settings & routing:** `scripts/project-config.mjs`, `scripts/settings-show.mjs`, `scripts/model-profiles.mjs`, `scripts/agent-launch.mjs`, `scripts/verify-pack-state.mjs`
 - **Checks & diagnostics:** `scripts/validate-workflow.mjs`, `scripts/validate-plugin.mjs`, `scripts/read-budget.mjs`, `scripts/docs-check.mjs`, `scripts/verify.mjs` (native equivalents via `bin/mono`)

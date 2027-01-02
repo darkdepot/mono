@@ -500,7 +500,7 @@ JSON array of absolute directory paths, no symlinks), or set in the installer's
 follow the same real-directory, `agents`-link and three-tier connector rules as
 `~/.claude*`. It reads each profile's connector names from its settings,
 checks the exact roles and hooks and switches that file once. Its `packRoots`
-keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in it, or a machine without that file, gets a clear refusal; repeat the install. Give Deploy the complete result as `packResult` and run its outcome check from the verified release with the same persistent config. Keep the release open until the [private checks](../HANDBOOK.md#workbench-role-validation) pass before release and again after installation. Live workers stay on their bound release without U3/U4/U5/U11 adoption hooks, history scans, or entry locks (in Claude, an open orchestrator chat checks `pack-releases.mjs current` at turn start and, on a version change, reads `<current.packRoot>/skills/orchestrator/SKILL.md` directly and switches `<pack-root>` to `current.packRoot` instead of re-invoking the skill; in Codex and Antigravity in-session reload is unverified), and an unfinished update journal never locks Workbench entry or blocks a newer tag (newer installs supersede older unfinished `.progress.json` records cleanly).
+keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in it, or a machine without that file, gets a clear refusal; repeat the install. Give Deploy the complete result as `packResult` and run its outcome check from the verified release with the same persistent config. Keep the release open until the [private checks](#workbench-role-validation) pass before release and again after installation. Live workers stay on their bound release without U3/U4/U5/U11 adoption hooks, history scans, or entry locks (in Claude, an open orchestrator chat checks `pack-releases.mjs current` at turn start and, on a version change, reads `<current.packRoot>/skills/orchestrator/SKILL.md` directly and switches `<pack-root>` to `current.packRoot` instead of re-invoking the skill; in Codex and Antigravity in-session reload is unverified), and an unfinished update journal never locks Workbench entry or blocks a newer tag (newer installs supersede older unfinished `.progress.json` records cleanly).
 
 Work installations serialize only via `pack-install.lock` (no global product `dispatch.lock`/`launch.lock`, no installer `halt` on `control.json` — explicit owner `halt` stays untouched — no holder polling, no direct-launch ban, no mass watcher stop/restart, no abandoned `mono-bench-*` cleanup, and no first-install QA task-directory locking). Run `pack-install.mjs --background` (or `pack-update.mjs enqueue`) for the background `launchd` publisher: if a newer update arrives while a live operation is running, it stays queued (`waiting`) without bootout and installs automatically once the running operation finishes; if an install is interrupted mid-switch, `launchd` restart or the next `pack-install.mjs` / `pack-update.mjs` run finishes recovery or rollback cleanly, restoring the previous verified copies and pointer. Codex always stays outside the Workbench transaction and its rollback, and is updated in the same run whether or not ChatGPT/Codex is open (`«Codex отложен»` only without the release store or if installing its entrypoint fails). `scripts/deploy.mjs` reads the operation record by `operationId` (`waiting` while open pre-`readyAt`, closed/ready `installed` -> «выкатили и проверили», closed `rolled-back` -> «откатили», closed `not-installed`/missing -> `stopped`) without waiting on open chats. Check outcome with `--operation-status <id>`.
 
@@ -539,6 +539,24 @@ version in fresh sessions. On return to 0.73.0 verify its original single
 `profiles` map and `productRoot` with that version's reader. A failed upgrade
 restores the previous pointer from the journal, including on repeated recovery.
 Keep Desktop and terminal definitions in place.
+
+#### Workbench role validation
+
+After installation, verify the installed pack in fresh private chats on every
+installed profile, reading only one preassigned project per product:
+
+- Pass the exact project key and expected UUID to Handoff and its scout; keep
+  one chat open while checking another, then return to the first.
+- Confirm the loaded version changed, the actual child and nested model and
+  effort match before acting and at completion, and that a neighboring project,
+  an old role, and a foreign helper are rejected.
+- Never issue live writes during the check.
+- Shared plugin roles (`mono:idea`, `mono:research`, `mono:discovery`,
+  `mono:design`, `mono:tech-evaluation`, `mono:handoff`, `mono:qa`) and plugin
+  scouts (`mono:linear-scout`, `mono:code-scout`) load from `agents/*.md` in
+  the plugin cache without writing files to `~/.claude*/agents`; `web-scout`
+  runs via quarantined `claude-cli` (`scripts/agent-launch.mjs scout --role scout --kind web`,
+  see [scout launch](scout-launch.md)).
 
 ## Compatibility
 
@@ -640,4 +658,11 @@ tools.
 Use SemVer; pre-1.0 breaking minors require clear release notes. Release tasks
 update `VERSION` and the plugin manifests (`.claude-plugin/plugin.json`,
 `.codex-plugin/plugin.json`; `scripts/validate-plugin.mjs` validates semver in each).
-Try unreleased code per the [handbook](../HANDBOOK.md#install-or-update-a-release).
+See [Try unreleased code](#try-unreleased-code) to test changes from a checkout
+without installing a release.
+
+### Try unreleased code
+
+To try unreleased code without installation, launch Claude from the checkout with
+`claude --plugin-dir "$PWD"`, or open `skills/<skill>/SKILL.md` from Codex in that
+checkout. These sessions do not change the installed pack.

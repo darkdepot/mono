@@ -17,8 +17,10 @@ function write(root, rel, content) {
 }
 
 function makeMinimalRepo(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-validate-workflow-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "mono-validate-workflow-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const root = path.join(parent, "repo");
+  fs.mkdirSync(root);
   write(root, "VERSION", "0.112.0\n");
   write(root, ".claude-plugin/plugin.json", { name: "mono", version: "0.112.0", skills: "./skills/" });
   write(root, ".codex-plugin/plugin.json", { name: "mono", version: "0.112.0", skills: "./skills/" });
@@ -93,15 +95,19 @@ test("validate-workflow fails on broken links between files and escapes outside 
   const cases = [
     ["broken markdown link in HANDBOOK.md", (root) => write(root, "HANDBOOK.md", "# Handbook\n\nSee [missing](references/missing.md).\n"), /HANDBOOK\.md:3: broken link references\/missing\.md/],
     ["broken markdown link in references/", (root) => write(root, "references/guide.md", "# Guide\n\nSee [missing](../templates/missing.md).\n"), /references\/guide\.md:3: broken link \.\.\/templates\/missing\.md/],
+    ["broken markdown link with title", (root) => write(root, "templates/item.md", '# Item\n\nSee [guide](../references/broken.md "Title").\n'), /templates\/item\.md:3: broken link \.\.\/references\/broken\.md/],
+    ["broken markdown link inside template markdown fence", (root) => write(root, "templates/item.md", "# Item\n\n```markdown\nSee [guide](../references/broken.md).\n```\n"), /templates\/item\.md:4: broken link \.\.\/references\/broken\.md/],
+    ["broken backtick pack path in references/", (root) => write(root, "references/guide.md", "# Guide\n\nUse `templates/missing.md`.\n"), /references\/guide\.md:3: broken pack path templates\/missing\.md/],
     ["broken <корень>/ pack path in skill reference", (root) => write(root, "skills/idea/references/local.md", "See `<корень>/references/deleted.md`.\n"), /skills\/idea\/references\/local\.md:1: broken pack path <корень>\/references\/deleted\.md/],
     ["broken <корень>/ markdown directory link", (root) => write(root, "skills/idea/references/local.md", "See [missing dir](<корень>/absent-dir/).\n"), /skills\/idea\/references\/local\.md:1: broken link <корень>\/absent-dir\//],
-    ["broken reading path in skill reference", (root) => write(root, "skills/idea/references/local.md", "Прочитай, когда:\n- `missing-sibling.md`: нет файла.\n"), /skills\/idea\/references\/local\.md: broken reading path missing-sibling\.md/],
+    ["broken reading path in skill reference", (root) => write(root, "skills/idea/references/local.md", "Прочитай, когда:\n- `missing-sibling.md`: нет файла.\n"), /skills\/idea\/references\/local\.md: missing reading input missing-sibling\.md/],
+    ["broken ./ relative reading path in skill", (root) => write(root, "skills/idea/SKILL.md", "---\nname: idea\ndescription: Valid.\n---\nПрочитай, когда:\n- `./references/dead.md`: нет файла.\n"), /skills\/idea\/SKILL\.md:.*dead\.md/],
+    ["broken ../ relative reading path in skill", (root) => write(root, "skills/idea/SKILL.md", "---\nname: idea\ndescription: Valid.\n---\nПрочитай, когда:\n- `../../references/dead.md`: нет файла.\n"), /skills\/idea\/SKILL\.md:.*dead\.md/],
     ["broken link in README.md", (root) => write(root, "README.md", "# Mono\n\n[broken](references/gone.md)\n"), /README\.md:3: broken link references\/gone\.md/],
     ["absolute markdown link", (root) => write(root, "references/guide.md", "# Guide\n\n[abs](/etc/hosts)\n"), /references\/guide\.md:3: link \/etc\/hosts must be relative/],
     ["link escaping repository root", (root) => {
       const outside = path.join(path.dirname(root), "outside.md");
       fs.writeFileSync(outside, "outside\n");
-      t.after(() => fs.rmSync(outside, { force: true }));
       write(root, "references/guide.md", "# Guide\n\n[escape](../../outside.md)\n");
     }, /references\/guide\.md:3: broken link \.\.\/\.\.\/outside\.md/],
   ];
@@ -145,6 +151,8 @@ test("validate-workflow fails on invalid .agents/mono.config.json and broken ski
     ["unresolved placeholder in .agents/mono.config.json", (root) => write(root, ".agents/mono.config.json", { schemaVersion: 1, projectName: "Fixture", linearTeam: "<set team name>", languages: { linear: "Russian", repo: "English" } }), /placeholder/],
     ["mismatched skill frontmatter name", (root) => write(root, "skills/idea/SKILL.md", "---\nname: wrong\ndescription: Valid description.\n---\n# body\n"), /skills\/idea\/SKILL\.md: frontmatter name must be idea/],
     ["missing skill frontmatter", (root) => write(root, "skills/idea/SKILL.md", "# No frontmatter\n"), /skills\/idea\/SKILL\.md: missing YAML frontmatter/],
+    ["empty quoted skill frontmatter description", (root) => write(root, "skills/idea/SKILL.md", '---\nname: idea\ndescription: ""\n---\n# body\n'), /skills\/idea\/SKILL\.md: frontmatter missing description/],
+    ["invalid four-dash closing frontmatter delimiter", (root) => write(root, "skills/idea/SKILL.md", "---\nname: idea\ndescription: Valid description.\n----\n# body\n"), /skills\/idea\/SKILL\.md: missing YAML frontmatter/],
   ];
 
   for (const [label, mutate, pattern] of cases) {

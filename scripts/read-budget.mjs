@@ -66,37 +66,34 @@ export function readingPaths(text, { includeConditional = true, file = "", warni
   return [...result];
 }
 
+export function resolveReadingPath(root, from, reference, { fileFor = (name) => path.join(root, name) } = {}) {
+  if (STATE_FILES.has(reference)) return { skipped: true };
+  if (/^mono-[^/]+\/SKILL\.md$/.test(reference)) reference = `skills/${reference}`;
+  if (/^<(?:корень|pack-root)>\//.test(reference) || (/^skills\/[^/]+\//.test(from) && /^(?:references|templates)\//.test(reference)))
+    reference = path.relative(root, resolveSkillPath(root, from, reference)).split(path.sep).join('/');
+  if (/^(?:https?:|\/)/.test(reference) || /[<>*]/.test(reference)) return { skipped: true };
+  const candidate = /^(?:AGENTS\.md|skills\/|references\/|templates\/|docs\/|plans\/|examples\/|evals\/)/.test(reference)
+    ? path.posix.normalize(reference)
+    : path.posix.normalize(path.posix.join(path.posix.dirname(from), reference));
+  if (candidate.startsWith("../")) {
+    return { error: `${from}: reading input escapes corpus: ${reference}` };
+  }
+  const absolute = fileFor(candidate);
+  if (!fs.existsSync(absolute)) {
+    return { error: `${from}: missing reading input ${reference} (${candidate})` };
+  }
+  const actual = fs.realpathSync(absolute);
+  if (actual !== root && !actual.startsWith(root + path.sep)) {
+    return { error: `${from}: reading input escapes root: ${reference}` };
+  }
+  return { path: path.relative(root, actual).split(path.sep).join("/") };
+}
+
 export function measureReadBudget(root, { skills = DELIVERY_SKILLS, includeConditional = true } = {}) {
   root = fs.realpathSync(root);
   const layout = packLayout(root);
   const fileFor = name => layout.file(name);
   const warnings = [];
-  const normalize = (reference, from) => {
-    if (STATE_FILES.has(reference)) return null;
-    if (/^mono-[^/]+\/SKILL\.md$/.test(reference)) reference = `skills/${reference}`;
-    if (/^<(?:корень|pack-root)>\//.test(reference) || (/^skills\/[^/]+\//.test(from) && /^(?:references|templates)\//.test(reference)))
-      reference = path.relative(root, resolveSkillPath(root, from, reference)).split(path.sep).join('/');
-    if (/^(?:https?:|\/)/.test(reference) || /[<>*]/.test(reference)) return null;
-    const names = /^(?:AGENTS\.md|skills\/|references\/|templates\/|docs\/|plans\/|examples\/|evals\/)/.test(reference)
-      ? [reference] : [path.posix.normalize(path.posix.join(path.posix.dirname(from), reference))];
-    for (const name of names.map((value) => path.posix.normalize(value))) {
-      if (name.startsWith("../")) continue;
-      const absolute = fileFor(name);
-      if (!fs.existsSync(absolute)) {
-        warnings.push(`${from}: missing reading input ${reference} (${name})`);
-        return null;
-      }
-      const actual = fs.realpathSync(absolute);
-      if (actual !== root && !actual.startsWith(root + path.sep)) {
-        warnings.push(`${from}: reading input escapes root: ${reference}`);
-        return null;
-      }
-      const canonical = path.relative(root, actual).split(path.sep).join("/");
-      return canonical;
-    }
-    warnings.push(`${from}: reading input escapes corpus: ${reference}`);
-    return null;
-  };
   const entries = new Map();
   const queue = skills.map((skill) => [`skills/${skill}/SKILL.md`, "stage root"]);
   for (let index = 0; index < queue.length; index++) {
@@ -105,8 +102,9 @@ export function measureReadBudget(root, { skills = DELIVERY_SKILLS, includeCondi
     const data = fs.readFileSync(fileFor(name));
     entries.set(name, { path: name, bytes: data.length, read_by: new Set([from]) });
     for (const ref of readingPaths(data.toString("utf8"), { includeConditional, file: name, warnings })) {
-      const next = normalize(ref, name);
-      if (next) queue.push([next, name]);
+      const resolved = resolveReadingPath(root, name, ref, { fileFor });
+      if (resolved.error) warnings.push(resolved.error);
+      else if (resolved.path) queue.push([resolved.path, name]);
     }
   }
   const files = [...entries.values()].sort((a, b) => a.path.localeCompare(b.path))
