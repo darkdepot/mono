@@ -57,11 +57,15 @@ priv fn settings_lock_file(main_file: str) -> str { std.path.join_in(.Posix, (tr
 priv fn rel_agents(file: str) -> str { ".agents/${(try std.path.file_name_in(.Posix, file)).ok() ?? file.clone()}" }
 priv fn lock_opts() -> mono_kit.LockOptions { mono_kit.LockOptions { wait_ms: SETTINGS_LOCK_WAIT_MS, poll_ms: 20u64, max_poll_ms: 100u64, reclaim_dead: true } }
 
-pub fn settings_snapshot(repo: str) -> SettingsSnapshot needs { std.sys.Fs } fails { mono_kit.CmdError } {
+pub fn settings_snapshot(repo: str, pack_root: Option<str> = .None) -> SettingsSnapshot needs { std.sys.Fs } fails { mono_kit.CmdError } {
     let main_file = config_file(repo)
     let choices_file = choices_file_of(main_file) ?? std.path.join_in(.Posix, repo, CHOICES_FILE)
     let .Some(main_bytes) = read_bytes_opt(main_file)? else {
-        fail mono_kit.err("choice: $CONFIG_FILE missing; create it with bin/mono project-config --repo ${shell_word(repo)} --write")
+        let mono_cmd = match pack_root {
+            .Some(pr) => shell_word(std.path.join_in(.Posix, pr, "bin/mono")),
+            .None => "bin/mono",
+        }
+        fail mono_kit.err("choice: $CONFIG_FILE missing; create it with $mono_cmd project-config --repo ${shell_word(repo)} --write")
     }
     let choices_bytes = read_bytes_opt(choices_file)?
     let main = parse_rewritable_json_bytes(main_bytes, main_file)?
@@ -77,8 +81,13 @@ pub fn settings_snapshot(repo: str) -> SettingsSnapshot needs { std.sys.Fs } fai
     SettingsSnapshot { main_file, choices_file, main_bytes, choices_bytes, main, choices }
 }
 
-priv fn same_settings_bytes(snap: SettingsSnapshot) -> bool needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    read_bytes_opt(snap.main_file)? == .Some(snap.main_bytes.clone()) && read_bytes_opt(snap.choices_file)? == snap.choices_bytes
+// Always reads the non-target sibling first and the target file last right before rename.
+priv fn same_settings_bytes(snap: SettingsSnapshot, target_file: str) -> bool needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if target_file == snap.choices_file {
+        read_bytes_opt(snap.main_file)? == .Some(snap.main_bytes.clone()) && read_bytes_opt(snap.choices_file)? == snap.choices_bytes
+    } else {
+        read_bytes_opt(snap.choices_file)? == snap.choices_bytes && read_bytes_opt(snap.main_file)? == .Some(snap.main_bytes.clone())
+    }
 }
 
 pub fn product_id(config: std.json.Value) -> Option<str> {
@@ -209,20 +218,18 @@ pub fn settings_choose_with_hook(
         if path_str(def_roles, "$role.legacyFor") is .Some(target) { fail mono_kit.err_code(3u8, "choice: $role is a legacy role; use $target") }
     }
     loop {
-        let snap = settings_snapshot(repo)?
+        let snap = settings_snapshot(repo, .Some(pack_root.clone()))?
         let prep = try prepare_choose(snap, values, if_unset, defaults, pack_root)
         let guard = mono_kit.acquire_lock(settings_lock_file(snap.main_file), lock_opts())?
         defer guard.release()
-        if !same_settings_bytes(snap)? { continue }
+        if !same_settings_bytes(snap, snap.main_file)? { continue }
         let (file, current, warnings) = match move prep { .Ok(v) => v, .Err(e) => fail e }
         let encoded = std.bytes.of_str(mono_kit.format_json_pretty(normalize_json(current, .Some(file.clone()))?))
         let staged = mono_kit.prepare_atomic_bytes_preserve_mode(file, encoded)?
+        let tmp_cleanup = staged.tmp.clone()
+        errdefer { let _ = (try std.sys.Fs.remove_os(tmp_cleanup)).is_ok() }
         before_commit()?
-        let same = match (try same_settings_bytes(snap)) {
-            .Ok(b) => b,
-            .Err(e) => { staged.abort(); fail e },
-        }
-        if !same { staged.abort(); continue }
+        if !same_settings_bytes(snap, file)? { staged.abort(); continue }
         staged.commit()?
         return ChooseResult { file, warnings }
     }
@@ -371,7 +378,7 @@ pub fn settings_greptile_with_hook(
 ) -> GreptileApplyResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
     let repo = mono_kit.resolve_abs(repo_raw)?
     if !supports_greptile(pack_defaults(pack_root)?) { fail mono_kit.err("пак не поддерживает все три режима Greptile") }
-    let snap = settings_snapshot(repo)?
+    let snap = settings_snapshot(repo, .Some(pack_root.clone()))?
     if has_path(snap.main, "orchestration.ship.greptile") { fail mono_kit.err_code(3u8, "выбор Greptile уже записан в файле настроек") }
     let gb = std.json.object()
     gb.push("mode", jstr(mode))
@@ -404,12 +411,12 @@ pub fn settings_greptile_with_hook(
     } else { .Ok(.None) }
     let guard = mono_kit.acquire_lock(settings_lock_file(snap.main_file), lock_opts())?
     defer guard.release()
-    if !same_settings_bytes(snap)? { fail mono_kit.err_code(3u8, "файл настроек изменился во время записи: повтори проверку") }
+    if !same_settings_bytes(snap, snap.main_file)? { fail mono_kit.err_code(3u8, "файл настроек изменился во время записи: повтори проверку") }
     let current_opt = match move offer_res { .Ok(v) => v, .Err(e) => fail e }
     let .Some(current) = current_opt else {
         let staged_main = mono_kit.prepare_atomic_bytes_preserve_mode(snap.main_file, main_bytes)?
         before_main_commit()
-        let same = match (try same_settings_bytes(snap)) {
+        let same = match (try same_settings_bytes(snap, snap.main_file)) {
             .Ok(b) => b,
             .Err(e) => { staged_main.abort(); fail e },
         }
@@ -428,7 +435,7 @@ pub fn settings_greptile_with_hook(
         .Err(e) => { staged_g.abort(); fail e },
     }
     before_greptile_commit()
-    let same_pre = match (try same_settings_bytes(snap)) {
+    let same_pre = match (try same_settings_bytes(snap, snap.main_file)) {
         .Ok(b) => b,
         .Err(e) => { staged_g.abort(); staged_main.abort(); fail e },
     }
@@ -449,7 +456,7 @@ pub fn settings_greptile_with_hook(
         fail e
     }
     before_main_commit()
-    let same_post = match (try same_settings_bytes(snap)) {
+    let same_post = match (try same_settings_bytes(snap, snap.main_file)) {
         .Ok(b) => b,
         .Err(e) => {
             staged_main.abort()
@@ -556,7 +563,7 @@ pub fn settings_check(repo_raw: str, pack_root: str, host_opt: Option<str>, role
     if !mono_kit.exists_follow(config_file(repo)) {
         return CheckReport { missing: true, product: "", project_name: .None, version: .None, shape: "new", choices_file: false, greptile_offer: .None, delivery: .None, complex_delivery: .None, errors: [], warnings: [], one_agent_notice: .None, text: "" }
     }
-    let snap = settings_snapshot(repo)?
+    let snap = settings_snapshot(repo, .Some(pack_root.clone()))?
     let defaults = pack_defaults(pack_root)?
     let merged = overlay_choices(snap.main, snap.choices ?? std.json.Value.Null)?
     let product = product_id(snap.main) ?? ((try std.path.file_name_in(.Posix, repo)).ok() ?? "")

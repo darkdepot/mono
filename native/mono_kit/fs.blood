@@ -147,11 +147,10 @@ pub fn commit_atomic_if_bytes_eq(
     expected_bytes: Option<Vec<u8>>,
     before_commit: || fails E,
 ) -> AtomicReplaceOutcome needs { std.sys.Fs } fails { CmdError, E } {
+    let tmp_cleanup = staged.tmp.clone()
+    errdefer { let _ = (try std.sys.Fs.remove_os(tmp_cleanup)).is_ok() }
     before_commit()?
-    let actual = match (try read_bytes_opt(staged.target)) {
-        .Ok(b) => b,
-        .Err(e) => { staged.abort(); fail e },
-    }
+    let actual = read_bytes_opt(staged.target)?
     if actual != expected_bytes {
         staged.abort()
         return AtomicReplaceOutcome.Changed
