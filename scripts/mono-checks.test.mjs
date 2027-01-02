@@ -6,12 +6,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { MONO_LAUNCHER, REPO_ROOT, resolveNativeBin } from "./mono-parity.mjs";
+import { envWithoutPackRoot, MONO_LAUNCHER, REPO_ROOT, resolveNativeBin } from "./mono-parity.mjs";
 
 const nativeEnv = resolveNativeBin({ label: "mono-checks" });
 const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 
-const runMono = (args, { cwd = REPO_ROOT, env = process.env, encoding = "utf8" } = {}) =>
+const runMono = (args, { cwd = REPO_ROOT, env = envWithoutPackRoot(), encoding = "utf8" } = {}) =>
   spawnSync(nativeEnv.bin, args, { cwd, env, encoding, maxBuffer: 16 * 1024 * 1024 });
 
 const nativeTest = (name, fn) => test(name, (t) => {
@@ -331,8 +331,7 @@ nativeTest("pack root priority: B/bin/mono checks B (not cwd pack A) across all 
   // Outside any repo without MONO_PACK_ROOT: direct binary exits 2 and creates nothing
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), "mono-checks-norepo-"));
   t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.MONO_PACK_ROOT;
+  const cleanEnv = envWithoutPackRoot();
   for (const args of [["docs-check"], ["docs-check", "--write"], ["docs-check", "--stamp"], ["validate-workflow"], ["read-budget"], ["validate-plugin"]]) {
     const r = spawnSync(directBin, args, { cwd: empty, env: cleanEnv, encoding: "utf8" });
     assert.equal(r.status, 2, `${args.join(" ")} outside repo without MONO_PACK_ROOT should exit 2, got ${r.status}`);

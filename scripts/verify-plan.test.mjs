@@ -998,10 +998,10 @@ test("validate-workflow runs directly without spawning child validators", async 
 });
 
 test("MONO-1073: bin/mono validate-workflow --fast runs static and structural checks in seconds without heavy fixtures", async (t) => {
-  const { resolveNativeBin, REPO_ROOT } = await import("./mono-parity.mjs");
+  const { envWithoutPackRoot, resolveNativeBin, REPO_ROOT } = await import("./mono-parity.mjs");
   const nativeEnv = resolveNativeBin({ label: "verify-plan" });
   if (!nativeEnv.bin) { t.skip(nativeEnv.skipReason); return; }
-  const env = { ...process.env };
+  const env = envWithoutPackRoot();
   delete env.MONO_TEST_SHARD;
   delete env.MONO_TEST_SHARD_REPORT;
   delete env.MONO_SECTION_TIMINGS;

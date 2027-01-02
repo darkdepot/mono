@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { resolveNativeBin, REPO_ROOT } from "./mono-parity.mjs";
+import { envWithoutPackRoot, resolveNativeBin, REPO_ROOT } from "./mono-parity.mjs";
 
 const nativeEnv = resolveNativeBin({ label: "validate-workflow" });
 
@@ -68,7 +68,7 @@ function makeMinimalRepo(t) {
   return root;
 }
 
-const runCli = (args, { cwd = REPO_ROOT, env = { ...process.env, MONO_PACK_ROOT: REPO_ROOT } } = {}) =>
+const runCli = (args, { cwd = REPO_ROOT, env = envWithoutPackRoot() } = {}) =>
   spawnSync(nativeEnv.bin, ["validate-workflow", ...args], { cwd, env, encoding: "utf8" });
 
 const parseFailures = (res) =>
@@ -130,7 +130,7 @@ nativeTest("validate-workflow runs directly without spawning child processes (MO
     })
     : runCli(["--full", "--root", REPO_ROOT], {
       cwd: REPO_ROOT,
-      env: { ...process.env, PATH: `${decoy}${path.delimiter}${process.env.PATH}`, MONO_PACK_ROOT: REPO_ROOT },
+      env: { ...envWithoutPackRoot(), PATH: `${decoy}${path.delimiter}${process.env.PATH}` },
     });
   assert.equal(res.status, 0, res.stderr + res.stdout);
   assert.equal(fs.existsSync(log), false, `validate-workflow must not spawn child validators: ${fs.existsSync(log) ? fs.readFileSync(log, "utf8") : ""}`);

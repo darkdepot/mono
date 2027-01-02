@@ -1,5 +1,5 @@
 import './test-fixtures/decision-home.mjs';
-import { resolveNativeBin } from './mono-parity.mjs';
+import { envWithoutPackRoot, resolveNativeBin } from './mono-parity.mjs';
 const DELIVERY_SKILLS = ['delivery'];
 const nativeEnv = resolveNativeBin({ label: 'delivery-runtime' });
 import assert from "node:assert/strict";
@@ -22,12 +22,12 @@ test("standalone read-budget CLI prints diagnostic totals without ceiling warnin
   for (const skill of [...DELIVERY_SKILLS, "deploy"]) write(path.join(root, "skills", skill, "SKILL.md"), "Read now:\n1. `AGENTS.md`\n\nRead when:\n- `missing.md` — optional note.\n- `ledger.md` — runtime state.\n");
   write(path.join(root, "AGENTS.md"), "x".repeat(4096));
   const args = ["read-budget", "--root", root];
-  const bare = pass(run(nativeEnv.bin, args, root));
+  const bare = pass(run(nativeEnv.bin, args, root, envWithoutPackRoot()));
   assert.match(bare.stdout, /^Read budget: \d+ bytes \/ ~[\d.]+ tokens; 2 files$/m);
   assert.match(bare.stdout, /^Deploy: \d+ bytes \/ ~[\d.]+ tokens; 2 files$/m);
   assert.doesNotMatch(bare.stdout, /WARNING|ceiling/);
   assert.match(bare.stderr, /warning:.*missing reading input missing\.md/);
   assert.doesNotMatch(bare.stderr, /ledger\.md/);
-  const advisory = pass(run(nativeEnv.bin, [...args, "--advisory"], root));
+  const advisory = pass(run(nativeEnv.bin, [...args, "--advisory"], root, envWithoutPackRoot()));
   assert.equal(advisory.stdout, bare.stdout);
 });

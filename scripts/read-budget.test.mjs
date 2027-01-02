@@ -4,13 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { resolveNativeBin, REPO_ROOT } from "./mono-parity.mjs";
+import { envWithoutPackRoot, resolveNativeBin, REPO_ROOT } from "./mono-parity.mjs";
 
 const DELIVERY_SKILLS = ["delivery"];
 const nativeEnv = resolveNativeBin({ label: "read-budget" });
 
 const runReadBudget = (args, cwd = REPO_ROOT) =>
-  spawnSync(nativeEnv.bin, ["read-budget", ...args], { cwd, encoding: "utf8" });
+  spawnSync(nativeEnv.bin, ["read-budget", ...args], { cwd, env: envWithoutPackRoot(), encoding: "utf8" });
 
 function measureReadBudget(root, { skills = DELIVERY_SKILLS, includeConditional = true } = {}) {
   const args = ["--root", root, "--json"];

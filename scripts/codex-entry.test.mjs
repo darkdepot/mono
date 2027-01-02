@@ -9,7 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, readJson } from './runtime.mjs';
 import { bindingFilePath, bindingKey, resolveOrBindPackRoot } from './pack-releases.mjs';
-import { resolveNativeBin } from './mono-parity.mjs';
+import { envWithoutPackRoot, resolveNativeBin } from './mono-parity.mjs';
 import { releaseNotes } from './release-notes.mjs';
 import { publishPackRelease } from './pack-release.mjs';
 import {
@@ -76,7 +76,7 @@ test('MONO-1089 PR2: plugin manifest version is decoupled from bundle VERSION in
   const nativeEnv = resolveNativeBin({ label: 'codex-entry' });
   const checkPlugin = (dir) => {
     if (!nativeEnv.bin) return null;
-    const res = spawnSync(nativeEnv.bin, ['validate-plugin', '--root', dir], { encoding: 'utf8' });
+    const res = spawnSync(nativeEnv.bin, ['validate-plugin', '--root', dir], { env: envWithoutPackRoot(), encoding: 'utf8' });
     return res.status === 0 ? [] : res.stderr.trim().split('\n').filter(Boolean);
   };
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-decouple-ver-')));

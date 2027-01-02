@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { resolveNativeBin } from "./mono-parity.mjs";
+import { envWithoutPackRoot, resolveNativeBin } from "./mono-parity.mjs";
 
 const LOCK_FILE = "docs/sources.lock.json";
 const nativeEnv = resolveNativeBin({ label: "wiki-sync" });
@@ -65,7 +65,7 @@ function createDocsCheckScratch() {
       if (pagesLock) pagesLock[file] = { version: "1.2.3", sources: { "README.md": readmeSha } };
     });
     if (pagesLock) w(LOCK_FILE, `${JSON.stringify({ pages: pagesLock }, null, 2)}\n`);
-    const res = spawnSync(nativeEnv.bin, ["docs-check", "--root", dir], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const res = spawnSync(nativeEnv.bin, ["docs-check", "--root", dir], { env: envWithoutPackRoot(), encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
     assert.ok(res.status === 0 || res.status === 1, `docs-check unexpected status=${res.status}: ${res.stderr}`);
     const byFile = new Map(files.map((f) => [f, []]));
     if (res.status === 0) {

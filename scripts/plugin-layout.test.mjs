@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from './test-fixtures/shard.mjs';
 import { packLayout, identity } from './runtime.mjs';
-import { resolveNativeBin } from './mono-parity.mjs';
+import { envWithoutPackRoot, resolveNativeBin } from './mono-parity.mjs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
@@ -67,7 +67,7 @@ test('incompatible-update quiescence requires idle control', () => {
 
 const nativeEnv = resolveNativeBin({ label: 'plugin-layout' });
 const checkPlugin = (root) => {
-  const res = spawnSync(nativeEnv.bin, ['validate-plugin', '--root', root], { encoding: 'utf8' });
+  const res = spawnSync(nativeEnv.bin, ['validate-plugin', '--root', root], { env: envWithoutPackRoot(), encoding: 'utf8' });
   return res.status === 0 ? [] : res.stderr.trim().split('\n').filter(Boolean);
 };
 

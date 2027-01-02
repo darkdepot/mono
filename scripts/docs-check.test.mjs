@@ -6,13 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { resolveNativeBin } from "./mono-parity.mjs";
+import { envWithoutPackRoot, resolveNativeBin } from "./mono-parity.mjs";
 
 const MARKUP_FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "wiki-markup");
 const nativeEnv = resolveNativeBin({ label: "docs-check" });
 
 const cli = (root, ...args) =>
-  spawnSync(nativeEnv.bin, ["docs-check", "--root", root, ...args], { encoding: "utf8" });
+  spawnSync(nativeEnv.bin, ["docs-check", "--root", root, ...args], { env: envWithoutPackRoot(), encoding: "utf8" });
 
 const nativeTest = (name, fn) => test(name, (t) => {
   if (!nativeEnv.bin) { t.skip(nativeEnv.skipReason); return; }
@@ -594,8 +594,7 @@ nativeTest("the command rewrites counts with --write, refuses unknown options, a
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), "mono-docs-norepo-"));
   t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
   if (process.env.MONO_BIN) {
-    const cleanEnv = { ...process.env };
-    delete cleanEnv.MONO_PACK_ROOT;
+    const cleanEnv = envWithoutPackRoot();
     for (const args of [[], ["--write"], ["--stamp"]]) {
       const res = spawnSync(nativeEnv.bin, ["docs-check", ...args], { cwd: empty, env: cleanEnv, encoding: "utf8" });
       assert.equal(res.status, 2, `outside repo ${args.join(" ")} should exit 2`);
