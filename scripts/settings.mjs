@@ -678,11 +678,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
         sets[value.slice(0, at)] = parseValue(value.slice(at + 1));
       } else options[key.slice(2)] = value;
     }
-    if (command === 'role') {
-      if (!options.role || !CHAT_HOSTS.includes(options.host ?? 'codex')) throw new Error('role requires --role ROLE [--host claude-code|codex|antigravity] [--config FILE]');
-      const merged = options.config ? readSettings({ file: path.resolve(options.config) }).merged : {};
-      console.log(JSON.stringify(roleRoute(options.role, merged, { host: options.host ?? 'codex' })));
-    } else if (command === 'choose') {
+    if (command === 'choose') {
       if (!options.repo) throw new Error('choose requires --repo DIR --set FIELD=VALUE');
       const roles = packDefaults().models.roles;
       for (const role of modelRolesInChoice(sets)) {
@@ -699,7 +695,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       for (const warning of warnings) console.error(`Проверка настроек: ${warning}`);
       console.log(file);
     } else {
-      console.log('Usage: settings.mjs role --role ROLE [--host claude-code|codex|antigravity] [--config FILE]\n       settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (compare old and new effective settings: settings-compare.mjs)');
+      console.log(`Usage: settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (resolve model route: ${path.join(OWN_ROOT, 'bin/mono')} settings role; compare old and new effective settings: settings-compare.mjs)`);
       if (command !== '--help') process.exitCode = 2;
     }
   } catch (error) { console.error(error.message); process.exitCode = error.code === 'CHOICE_REFUSED' ? 3 : error.code === 'WAIT' ? 4 : 1; }

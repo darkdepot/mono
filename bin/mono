@@ -75,8 +75,9 @@ resolve_pack_root() {
 exec_target() {
   target_bin="$1"; shift
   case "$target_bin" in /*|./*|../*) ;; *) target_bin="./$target_bin" ;; esac
-  unset MONO_VERSION
+  unset MONO_VERSION MONO_PACK_ROOT
   [ -n "$pack_root" ] || pack_root="$(resolve_pack_root "$0" 2>/dev/null || :)"
+  if [ -n "$pack_root" ]; then MONO_PACK_ROOT="$pack_root"; export MONO_PACK_ROOT; fi
   if pack_ver="$(read_version)"; then MONO_VERSION="$pack_ver"; export MONO_VERSION; fi
   release_busy
   rm_dir_safe "$work_dir"; work_dir=""
