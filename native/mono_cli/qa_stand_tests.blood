@@ -69,8 +69,10 @@ test "qa_stand cleanup parsers, check_busy, measure_tree hardlink dedup, and rem
         assert mono_qa.check_busy(dir, .Some(mono_qa.BusySnapshot { cwds: [], commands: [] })).ok
         assert !mono_qa.check_busy(dir, .Some(mono_qa.BusySnapshot { cwds: ["$dir/sub"], commands: [] }), "qa workspace").ok
         assert !mono_qa.check_busy(dir, .Some(mono_qa.BusySnapshot { cwds: [], commands: ["node $dir/app.mjs"] }), "qa workspace").ok
+        assert !mono_qa.check_busy(dir, .Some(mono_qa.BusySnapshot { cwds: [], commands: ["node\u{00A0}$dir\u{00A0}--flag"] }), "qa workspace").ok
+        assert !mono_qa.check_busy(dir, .Some(mono_qa.BusySnapshot { cwds: [], commands: ["node\u{2003}$dir\u{3000}--flag"] }), "qa workspace").ok
         assert mono_qa.check_busy(dir, .Some(mono_qa.BusySnapshot { cwds: [], commands: ["node $dir-sibling/app.mjs"] }), "qa workspace").ok
-        assert mono_qa.read_busy_snapshot().is_some()
+        assert mono_qa.read_busy_snapshot()?.is_some()
 
         let mdir = std.path.join_in(.Posix, dir, "measure")
         assert_abs_in_temp(dir, mdir)
@@ -89,7 +91,8 @@ test "qa_stand cleanup parsers, check_busy, measure_tree hardlink dedup, and rem
         std.sys.Fs.create_dir(marked)?
         std.sys.write_text(std.path.join_in(.Posix, marked, ".mono-qa-workspace"), "11111111-1111-4111-8111-111111111111\n")?
         std.sys.write_text(std.path.join_in(.Posix, marked, "data.txt"), "payload")?
-        mono_qa.remove_marked_dir(marked, ".mono-qa-workspace")?
+        let mst = std.sys.Fs.lstat(marked)?
+        mono_qa.remove_dir_anchored(marked, mst.dev, mst.inode, ".mono-qa-workspace", "11111111-1111-4111-8111-111111111111", mono_posix.RM_CHECK_DEV_INO | mono_posix.RM_CHECK_MARKER | mono_posix.RM_TRIM_MARKER)?
         assert !mono_qa.has_entry(marked)?
     }
 }
@@ -139,7 +142,7 @@ test "qa_stand session_temp allocates 0700 marked dir in Workbench, reuses acros
         let rows = mono_qa.sweep_session_temp_dirs(mono_qa.SweepSessionTempOptions {
             root: root.clone(), home: .Some(home.clone()), temp_root: .Some(temp_root.clone()),
             busy: .Some(.Some(mono_qa.BusySnapshot { cwds: [], commands: [] })),
-        })
+        })?
         assert !mono_qa.has_entry(dir_gone)?
         assert mono_qa.has_entry(dir_live)?
         assert mono_qa.has_entry(bad_dir)?
@@ -222,14 +225,18 @@ test "qa_stand release_scope ordering, extract_issue_keys, and live_run strict h
             let _ = test_git(repo, ["add", "."])?
             let _ = test_git(repo, ["commit", "-m", msg.clone()])?
         }
+        std.sys.write_text(std.path.join_in(.Posix, repo, "e.txt"), "empty-msg\n")?
+        let _ = test_git(repo, ["add", "."])?
+        let _ = test_git(repo, ["commit", "--allow-empty-message", "-m", ""])?
         let to_sha = test_git(repo, ["rev-parse", "HEAD"])?
         let risks = mono_kit.parse_json("{\"EX-1\":\"standard\",\"EX-2\":\"risky\"}")?
         let scope = mono_qa.release_scope(root, repo, from_sha, to_sha, .Some(risks))?
         let changes = mono_settings.obj_get(scope, "changes") ?? std.json.Value.Null
-        assert changes.len() == 3u64
+        assert changes.len() == 4u64
         assert mono_kit.json_str(mono_settings.list_at(changes, 0u64) ?? std.json.Value.Null, "issue") == .Some("EX-2")
         assert (mono_settings.obj_get(mono_settings.list_at(changes, 1u64) ?? std.json.Value.Null, "issue") ?? std.json.Value.Null).is_null()
-        assert mono_kit.json_str(mono_settings.list_at(changes, 2u64) ?? std.json.Value.Null, "issue") == .Some("EX-1")
+        assert (mono_settings.obj_get(mono_settings.list_at(changes, 2u64) ?? std.json.Value.Null, "issue") ?? std.json.Value.Null).is_null()
+        assert mono_kit.json_str(mono_settings.list_at(changes, 3u64) ?? std.json.Value.Null, "issue") == .Some("EX-1")
 
         let url1 = "https://linear.app/space-a/issue/EX-2#comment-1"
         let url2 = "https://linear.app/space-a/issue/EX-2/slug#comment-2"
@@ -265,6 +272,7 @@ test "qa_stand video format detection and CLI flag validation" {
         assert dispatch(["qa", "sleep-check"]) == 2u8
         assert dispatch(["qa", "copy", "--root", "/a", "--root", "/b", "--issue", "T-1", "--head", "a", "--source", "/s"]) == 1u8
         assert dispatch(["qa", "clean", "--unknown", "x"]) == 1u8
+        assert dispatch(["qa", "release-scope", "--root", "/a", "--repo", "/r", "--from", "a", "--to", "b", "--session", "s1"]) == 1u8
     }
 }
 
@@ -301,6 +309,6 @@ test "qa_stand foreign uid directory and marker are never adopted or deleted" {
         assert mono_kit.json_u64(clean, "removed") == .Some(0u64)
         assert mono_kit.json_u64(clean, "kept") == .Some(1u64)
         assert mono_kit.exists_follow(ws)
-        assert mono_posix.MockPosixControl.rmdir_calls().is_empty()
+        assert mono_posix.MockPosixControl.remove_dir_fd_calls().is_empty()
     }
 }

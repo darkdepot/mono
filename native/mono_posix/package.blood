@@ -8,7 +8,7 @@ Package {
             "mono_posix_chmod",
             "mono_posix_statfs_avail",
             "mono_posix_set_cloexec",
-            "mono_posix_rmdir",
+            "mono_posix_remove_dir_fd",
             "mono_posix_stat_blocks",
         ]
         common: Link {

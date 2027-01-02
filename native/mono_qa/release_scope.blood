@@ -71,8 +71,9 @@ pub fn release_scope(root: str, repo: str, from: str, to: str, risks: Option<std
     let (by_id, changes): (Map<str, u64>, Vec<ScopeChange>) = (Map.new<str, u64>(), [])
     if !log_out.is_empty() {
         for raw_line in log_out.split("\n") {
-            if raw_line.len() < 41u64 { continue }
-            let (commit, title) = (raw_line[0u64..40u64].clone(), raw_line[41u64..raw_line.len()].clone())
+            if raw_line.len() < 40u64 { continue }
+            let commit = raw_line[0u64..40u64].clone()
+            let title = if raw_line.len() > 41u64 { raw_line[41u64..raw_line.len()].clone() } else { "" }
             let keys = extract_issue_keys(title)?
             let targets: Vec<Option<str>> = if keys.is_empty() { [.None] } else {
                 let t: Vec<Option<str>> = []; for i in 0u64..keys.len() { t.push(.Some(keys[i].clone())) }; t

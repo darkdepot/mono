@@ -309,3 +309,204 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   }
 });
+
+test('R1 #1: symlink swap during mono qa clean and session-temp sweep deletes zero files in sibling victim', async (t) => {
+  if (!NATIVE.bin) return t.skip(NATIVE.skipReason);
+  const f = makeScratch(t, 'mono-qa-r1-sym-');
+
+  // Helper to populate a victim dir with matching subdir names so path-based traversal through a swapped symlink would wipe them.
+  const makeVictim = (name, prefix, dirs, perDir) => {
+    const v = path.join(f.dir, name);
+    for (let i = 0; i < dirs; i++) {
+      const sub = path.join(v, `${prefix}-${i}`);
+      fs.mkdirSync(sub, { recursive: true });
+      for (let j = 0; j < perDir; j++) fs.writeFileSync(path.join(sub, `v-${j}.txt`), 'keep');
+    }
+    return v;
+  };
+  const countFiles = (d) => {
+    let total = 0;
+    for (const sub of fs.readdirSync(d)) {
+      const full = path.join(d, sub);
+      if (fs.lstatSync(full).isDirectory()) total += fs.readdirSync(full).length;
+    }
+    return total;
+  };
+
+  // A) Symlink swap race during `mono qa clean` on a workspace with matching subdir names (`dir-0`..`dir-19`).
+  const victimA = makeVictim('victim-ws', 'dir', 20, 10);
+  const created = f.mono(['qa', 'copy', '--root', f.root, '--issue', 'RACE-1', '--head', f.head, '--base', f.base, '--source', f.repo], { cwd: f.repo });
+  assert.equal(created.status, 0, created.stderr);
+  const ws = JSON.parse(created.stdout).workspace;
+  assertInTemp(f.dir, ws);
+  for (let i = 0; i < 20; i++) {
+    const sub = path.join(ws, `dir-${i}`);
+    fs.mkdirSync(sub, { recursive: true });
+    for (let j = 0; j < 100; j++) fs.writeFileSync(path.join(sub, `f-${j}.txt`), 'payload');
+  }
+  const asideA = path.join(f.dir, 'aside-ws');
+  const childA = spawn(NATIVE.bin, ['qa', 'clean', '--root', f.root, '--issue', 'RACE-1'], { env: f.env, stdio: 'pipe' });
+  let swappedA = false;
+  let runningA = true;
+  childA.once('close', () => { runningA = false; });
+  while (runningA) {
+    if (!swappedA && fs.existsSync(ws) && !fs.lstatSync(ws).isSymbolicLink()) {
+      let entries;
+      try { entries = fs.readdirSync(ws); } catch { entries = []; }
+      if (entries.length < 23) {
+        try {
+          fs.renameSync(ws, asideA);
+          fs.symlinkSync(victimA, ws);
+          swappedA = true;
+        } catch {}
+      }
+    }
+    await new Promise(r => setImmediate(r));
+  }
+  assert.equal(swappedA, true, 'race harness must actually swap workspace to symlink mid-delete');
+  assert.equal(countFiles(victimA), 200, 'victim sibling folder must lose ZERO files when workspace is swapped to symlink');
+
+  // B) Symlink swap race on `.mono-sweep-*` during session-temp sweep (triggered by `mono qa copy`).
+  const victimB = makeVictim('victim-st', 'd', 20, 10);
+  const wtRoot = path.join(f.home, '.linear/local-coding-worker/worktrees/darkdepot');
+  const wtLive = path.join(wtRoot, 'mono-live');
+  const wtGone = path.join(wtRoot, 'mono-gone');
+  fs.mkdirSync(wtLive, { recursive: true });
+  fs.mkdirSync(wtGone, { recursive: true });
+  const stRes = f.mono(['session-temp'], { cwd: wtGone });
+  assert.equal(stRes.status, 0, stRes.stderr);
+  const stDir = stRes.stdout.trim();
+  assertInTemp(f.tempRoot, stDir);
+  for (let i = 0; i < 20; i++) {
+    const sub = path.join(stDir, `d-${i}`);
+    fs.mkdirSync(sub, { recursive: true });
+    for (let j = 0; j < 100; j++) fs.writeFileSync(path.join(sub, `f-${j}.txt`), 'payload');
+  }
+  fs.rmSync(wtGone, { recursive: true, force: true });
+
+  const monoTempDir = path.join(f.tempRoot, 'mono');
+  const asideB = path.join(f.dir, 'aside-st');
+  const childB = spawn(NATIVE.bin, ['qa', 'copy', '--root', f.root, '--issue', 'RACE-2', '--head', f.head, '--base', f.base, '--source', f.repo], { cwd: f.repo, env: f.env, stdio: 'pipe' });
+  let swappedB = false;
+  let runningB = true;
+  childB.once('close', () => { runningB = false; });
+  while (runningB) {
+    if (!swappedB) {
+      let names = [];
+      try { names = fs.readdirSync(monoTempDir); } catch {}
+      const sweepName = names.find(n => n.startsWith('.mono-sweep-'));
+      if (sweepName) {
+        const sweepPath = path.join(monoTempDir, sweepName);
+        try {
+          if (!fs.lstatSync(sweepPath).isSymbolicLink()) {
+            fs.renameSync(sweepPath, asideB);
+            fs.symlinkSync(victimB, sweepPath);
+            swappedB = true;
+          }
+        } catch {}
+      }
+    }
+    await new Promise(r => setTimeout(r, 1));
+  }
+  assert.equal(countFiles(victimB), 200, 'victim sibling folder must lose ZERO files when .mono-sweep-* is swapped to symlink');
+});
+
+test('R1 #2: busy stand with NBSP (U+00A0) delimiter in command line is kept by mono qa clean', (t) => {
+  if (!NATIVE.bin) return t.skip(NATIVE.skipReason);
+  const f = makeScratch(t, 'mono-qa-r1-nbsp-');
+  const created = f.mono(['qa', 'copy', '--root', f.root, '--issue', 'NBSP-1', '--head', f.head, '--base', f.base, '--source', f.repo], { cwd: f.repo });
+  assert.equal(created.status, 0, created.stderr);
+  const ws = JSON.parse(created.stdout).workspace;
+  assertInTemp(f.dir, ws);
+
+  // Fake ps returning self pid + another process referencing ws delimited by U+00A0 (NBSP).
+  const bin = path.join(f.dir, 'nbsp-bin');
+  fs.mkdirSync(bin, { recursive: true });
+  const psScript = path.join(bin, 'ps');
+  fs.writeFileSync(psScript, `#!/usr/bin/env node
+console.log(process.ppid + ' S mono-self');
+console.log('999999 S node\\u00A0' + ${JSON.stringify(ws)} + '\\u00A0--serve');
+`, { mode: 0o755 });
+  const clean = f.mono(['qa', 'clean', '--root', f.root, '--issue', 'NBSP-1'], {
+    env: { ...f.env, PATH: `${bin}${path.delimiter}${f.env.PATH}` },
+  });
+  assert.equal(clean.status, 0, clean.stderr);
+  const parsed = JSON.parse(clean.stdout);
+  assert.equal(parsed.removed, 0, 'NBSP-delimited busy workspace must not be removed');
+  assert.equal(parsed.kept, 1, 'NBSP-delimited busy workspace must be kept');
+  assert.equal(fs.existsSync(ws), true, 'workspace directory must remain on disk');
+});
+
+test('R1 #3: SIGINT (130) and SIGTERM (143) during first git rev-parse stop immediately and create no copy', async (t) => {
+  if (!NATIVE.bin) return t.skip(NATIVE.skipReason);
+  const f = makeScratch(t, 'mono-qa-r1-sig1-');
+  const realGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  const bin = path.join(f.dir, 'sig1-bin');
+  fs.mkdirSync(bin, { recursive: true });
+
+  for (const [sig, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    const ready = path.join(f.dir, `revparse-started-${sig}`);
+    const afterLog = path.join(f.dir, `git-calls-${sig}.log`);
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(afterLog)}
+for a in "$@"; do
+  if [ "$a" = "--show-toplevel" ]; then
+    echo 1 > ${JSON.stringify(ready)}
+    sleep 30
+  fi
+done
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
+    const launchId = randomUUID();
+    const copyName = `first-${sig.toLowerCase()}`;
+    const child = spawn(NATIVE.bin, [
+      'qa', 'copy', '--root', f.root, '--issue', 'SIG1-1', '--head', f.head, '--base', f.base,
+      '--launch-id', launchId, '--name', copyName, '--source', f.repo,
+    ], {
+      cwd: f.repo,
+      env: { ...f.env, PATH: `${bin}${path.delimiter}${f.env.PATH}` },
+      stdio: 'ignore',
+    });
+    const deadline = Date.now() + 10_000;
+    while (!fs.existsSync(ready) && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+    assert.equal(fs.existsSync(ready), true, `${sig}: copy did not reach first git rev-parse`);
+    child.kill(sig);
+    const [code, termSig] = await once(child, 'close');
+    assert.ok(code === expectedCode || termSig === sig, `${sig}: expected exit ${expectedCode} or signal ${sig}, got code=${code} sig=${termSig}`);
+    const calls = fs.readFileSync(afterLog, 'utf8');
+    assert.equal(calls.includes('init'), false, `${sig}: must not proceed to git init after signal in rev-parse`);
+    assert.equal(fs.existsSync(workspaceRecordFile(f.root, 'SIG1-1', f.head, launchId)), false, `${sig}: must not create workspace record after signal`);
+  }
+});
+
+test('R1 #5: release-scope includes commits with empty message and rejects --session', (t) => {
+  if (!NATIVE.bin) return t.skip(NATIVE.skipReason);
+  const f = makeScratch(t, 'mono-qa-r1-empty-');
+  const fromSha = f.head;
+  // Middle commit with empty message
+  fs.writeFileSync(path.join(f.repo, 'empty1.txt'), '1\n');
+  f.git(f.repo, 'add', '.');
+  f.git(f.repo, 'commit', '--allow-empty-message', '-m', '');
+  const emptyMid = f.git(f.repo, 'rev-parse', 'HEAD');
+  // Regular commit
+  fs.writeFileSync(path.join(f.repo, 'mid.txt'), '2\n');
+  f.git(f.repo, 'add', '.');
+  f.git(f.repo, 'commit', '-m', 'work (EMP-1)');
+  // Last commit with empty message (trailing tab stripped by trim)
+  fs.writeFileSync(path.join(f.repo, 'empty2.txt'), '3\n');
+  f.git(f.repo, 'add', '.');
+  f.git(f.repo, 'commit', '--allow-empty-message', '-m', '');
+  const emptyLast = f.git(f.repo, 'rev-parse', 'HEAD');
+
+  const res = f.mono(['qa', 'release-scope', '--root', f.root, '--repo', f.repo, '--from', fromSha, '--to', emptyLast]);
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  const commits = out.changes.flatMap(c => c.commits);
+  assert.ok(commits.some(c => c.commit === emptyMid && c.title === ''), 'middle empty-message commit must be included');
+  assert.ok(commits.some(c => c.commit === emptyLast && c.title === ''), 'last empty-message commit must be included');
+  assert.equal(out.changes.length, 3, 'all 3 commits (2 empty + EMP-1) must appear in changes');
+
+  const badSession = f.mono(['qa', 'release-scope', '--root', f.root, '--repo', f.repo, '--from', fromSha, '--to', emptyLast, '--session', 's1']);
+  assert.equal(badSession.status, 1, 'release-scope must reject --session like old qa.mjs');
+  assert.match(badSession.stderr, /unknown argument --session/);
+});

@@ -70,7 +70,7 @@ pub fn cmd_qa_video(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.P
 }
 
 pub fn cmd_qa_release_scope(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
-    let .Some(f) = parse_stand_flags(args, ["root", "repo", "from", "to"], ["risks", "session"], [], QA_RELEASE_SCOPE_USAGE)? else { return }
+    let .Some(f) = parse_stand_flags(args, ["root", "repo", "from", "to"], ["risks"], [], QA_RELEASE_SCOPE_USAGE)? else { return }
     let risks: Option<std.json.Value> = match f.values.lookup("risks") {
         .Some(raw) => {
             let parsed = if mono_kit.trim_js(raw).starts_with("{") { mono_kit.parse_json(raw)? } else { mono_qa.read_json_lossy(mono_kit.resolve_abs(norm_path_arg(raw))?)? }

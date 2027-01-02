@@ -128,14 +128,14 @@ pub fn append_cleanup_log(root: str, row: std.json.Value) -> std.json.Value need
     row.clone()
 }
 
-pub fn remove_marked_dir(target: str, marker_name: str) needs { std.sys.Fs, mono_posix.PosixOps } fails { mono_kit.CmdError } {
-    let entries = std.sys.Fs.list(target) catch { e => fail mono_kit.io_err(e) }
-    for i in 0u64..entries.len() {
-        if entries[i].name != marker_name { mono_kit.remove_tree(std.path.join_in(.Posix, target, entries[i].name))? }
+pub fn is_signal_err(e: mono_kit.CmdError) -> bool { e.code >= 128u8 }
+
+pub fn remove_dir_anchored(target: str, dev: u64, ino: u64, marker_name: str, expected_marker: str, flags: u32) needs { mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let parent = std.path.parent_in(.Posix, target) catch { NotFound {} => fail mono_kit.err("invalid target path: $target") }
+    let name = std.path.file_name_in(.Posix, target) catch { NotFound {} => fail mono_kit.err("invalid target path: $target") }
+    mono_posix.PosixOps.remove_dir_fd(parent, name, dev, ino, marker_name, expected_marker, flags) catch {
+        std.os.Errno { code } => fail mono_kit.err("remove $target failed (errno $code)"),
     }
-    let marker_file = std.path.join_in(.Posix, target, marker_name)
-    if has_entry(marker_file)? { std.sys.Fs.remove(marker_file) catch { e => fail mono_kit.io_err(e) } }
-    mono_posix.PosixOps.rmdir(target) catch { std.os.Errno { code } => fail mono_kit.err("rmdir $target failed (errno $code)") }
 }
 
 pub fn measure_tree(root_path: str) -> TreeStats needs { std.sys.Fs, mono_posix.PosixOps } {
@@ -223,6 +223,9 @@ pub fn run_cmd_interruptible(
         let exited = if out_eof && err_eof { (try child.wait_within(20_000_000u64)).ok() ?? .None } else { (try child.try_wait()).ok() ?? .None }
         if exited.is_some() {
             let rem = child.close() catch { e => fail mono_kit.io_err(e) }
+            if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(sig)) {
+                fail mono_kit.err_code(128u8 + sig.number().to_u8(), "interrupted by signal ${sig.number()}")
+            }
             if !rem.stdout.is_empty() { out_buf.push_str(rem.stdout) }
             if !rem.stderr.is_empty() { err_buf.push_str(rem.stderr) }
             let exit_code: Option<u8> = match rem.status { std.sys.Exit.Code { code } => .Some(code), _ => .None }
@@ -267,7 +270,7 @@ pub fn parse_ps_commands(stdout: str, self_pid: u32) -> Option<Vec<str>> {
     if seen_self { .Some(move commands) } else { .None }
 }
 
-priv fn read_process_paths(timeout_ms: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn read_process_paths(timeout_ms: u64) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     if timeout_ms == 0u64 { return .None }
     let self_pid = std.sys.Process.pid()
     if std.os.target() is .Linux {
@@ -297,20 +300,26 @@ priv fn read_process_paths(timeout_ms: u64) -> Option<Vec<str>> needs { std.sys.
         return if seen_self { .Some(move paths) } else { .None }
     }
     let (env, cap) = (mono_kit.env_with_overrides([("LC_ALL", "en_US.UTF-8")]), std.num.min(60_000u64, timeout_ms))
-    let res = match (try mono_kit.run_cmd("lsof", ["-nP", "-w", "-Fpfn"], mono_kit.RunOptions { cwd: "/", env: .Some(env.clone()), timeout_ms: cap })) {
+    let res = match (try run_cmd_interruptible("lsof", ["-nP", "-w", "-Fpfn"], mono_kit.RunOptions { cwd: "/", env: .Some(env.clone()), timeout_ms: cap })) {
         .Ok(r) => r,
-        .Err(_) => if std.os.macos() {
-            (try mono_kit.run_cmd("/usr/sbin/lsof", ["-nP", "-w", "-Fpfn"], mono_kit.RunOptions { cwd: "/", env: .Some(env), timeout_ms: cap })).ok() ?? return .None
+        .Err(e) => if is_signal_err(e) { fail e } else if std.os.macos() {
+            match (try run_cmd_interruptible("/usr/sbin/lsof", ["-nP", "-w", "-Fpfn"], mono_kit.RunOptions { cwd: "/", env: .Some(env), timeout_ms: cap })) {
+                .Ok(r2) => r2,
+                .Err(e2) => if is_signal_err(e2) { fail e2 } else { return .None },
+            }
         } else { return .None },
     }
     if res.timed_out || res.exit_code != .Some(0u8) { .None } else { parse_lsof_cwds(res.stdout, self_pid) }
 }
 
-priv fn read_process_commands(timeout_ms: u64) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process } {
+priv fn read_process_commands(timeout_ms: u64) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     if timeout_ms == 0u64 { return .None }
     let env = mono_kit.env_with_overrides([("LC_ALL", "en_US.UTF-8")])
     let opts = mono_kit.RunOptions { cwd: "/", env: .Some(env), timeout_ms: std.num.min(30_000u64, timeout_ms) }
-    let res = (try mono_kit.run_cmd("ps", ["-ww", "-axo", "pid=,stat=,command="], opts)).ok() ?? return .None
+    let res = match (try run_cmd_interruptible("ps", ["-ww", "-axo", "pid=,stat=,command="], opts)) {
+        .Ok(r) => r,
+        .Err(e) => if is_signal_err(e) { fail e } else { return .None },
+    }
     if res.timed_out || res.exit_code != .Some(0u8) { .None } else { parse_ps_commands(res.stdout, std.sys.Process.pid()) }
 }
 
@@ -321,10 +330,10 @@ priv fn remaining_ms(start_ns: u64, timeout_ms: Option<u64>, cap: u64) -> u64 ne
     }
 }
 
-pub fn read_busy_snapshot(timeout_ms: Option<u64> = .None) -> Option<BusySnapshot> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn read_busy_snapshot(timeout_ms: Option<u64> = .None) -> Option<BusySnapshot> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     let start_ns = std.sys.Clock.now()
-    let .Some(cwds) = read_process_paths(remaining_ms(start_ns, timeout_ms, 60_000u64)) else { return .None }
-    let .Some(commands) = read_process_commands(remaining_ms(start_ns, timeout_ms, 30_000u64)) else { return .None }
+    let .Some(cwds) = read_process_paths(remaining_ms(start_ns, timeout_ms, 60_000u64))? else { return .None }
+    let .Some(commands) = read_process_commands(remaining_ms(start_ns, timeout_ms, 30_000u64))? else { return .None }
     .Some(BusySnapshot { cwds, commands })
 }
 
@@ -347,19 +356,42 @@ priv fn target_variants(real_path: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn is_ws_byte(b: u8) -> bool { b == 32u8 || (b >= 9u8 && b <= 13u8) }
-priv fn is_before_delim(b: u8) -> bool { is_ws_byte(b) || b == 61u8 || b == 58u8 || b == 39u8 || b == 34u8 || b == 40u8 || b == 44u8 || b == 59u8 || b == 96u8 }
-priv fn is_after_delim(b: u8) -> bool { is_ws_byte(b) || b == 47u8 || b == 58u8 || b == 39u8 || b == 34u8 || b == 41u8 || b == 44u8 || b == 59u8 || b == 96u8 }
+priv fn char_before(s: str, idx: u64) -> Option<std.text.Char> {
+    if idx == 0u64 { return .None }
+    let p = idx - 1u64
+    while p > 0u64 && !s.is_char_boundary(p) { p = p - 1u64 }
+    for ch in s[p..idx].chars() { return .Some(ch) }
+    .None
+}
+
+priv fn char_at(s: str, idx: u64) -> Option<std.text.Char> {
+    if idx >= s.len() { return .None }
+    for ch in s[idx..s.len()].chars() { return .Some(ch) }
+    .None
+}
+
+priv fn is_before_delim(ch: std.text.Char) -> bool {
+    let c: u32 = ch
+    mono_kit.is_js_whitespace(ch) || c == 61u32 || c == 58u32 || c == 39u32 || c == 34u32 || c == 40u32 || c == 44u32 || c == 59u32 || c == 96u32
+}
+
+priv fn is_after_delim(ch: std.text.Char) -> bool {
+    let c: u32 = ch
+    mono_kit.is_js_whitespace(ch) || c == 47u32 || c == 58u32 || c == 39u32 || c == 34u32 || c == 41u32 || c == 44u32 || c == 59u32 || c == 96u32
+}
 
 priv fn cmd_references_needle(hay: str, needle: str) -> bool {
     if needle.is_empty() || hay.len() < needle.len() { return false }
-    let hb: [u8] = hay
     let pos: u64 = 0u64
     while pos + needle.len() <= hay.len() {
         let idx = hay.find_from(needle, pos) catch { NotFound {} => return false }
-        let before_ok = idx == 0u64 || is_before_delim(hb[idx - 1u64]) || (hb[idx - 1u64] == 47u8 && idx >= 4u64 && hay[0u64..idx].ends_with("://"))
+        let before_ok = match char_before(hay, idx) {
+            .None => true,
+            .Some(ch) => is_before_delim(ch) || (idx >= 3u64 && hay[0u64..idx].ends_with("://")),
+        }
         let end_idx = idx + needle.len()
-        if before_ok && (end_idx >= hay.len() || is_after_delim(hb[end_idx])) { return true }
+        let after_ok = match char_at(hay, end_idx) { .None => true, .Some(ch) => is_after_delim(ch) }
+        if before_ok && after_ok { return true }
         let next = idx + 1u64
         while next < hay.len() && !hay.is_char_boundary(next) { next = next + 1u64 }
         pos = next

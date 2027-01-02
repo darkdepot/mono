@@ -20,7 +20,8 @@ pub struct SweepSessionTempOptions {
 }
 
 priv struct WorktreeInfo { owner: str, copy_name: str, copy_path: str }
-priv struct StagedSessionTemp { target: str, staged: str, worktree: str }
+priv struct SessionTempCand { copy_path: str, dev: u64, ino: u64, marker_raw: str }
+priv struct StagedSessionTemp { target: str, staged: str, worktree: str, dev: u64, ino: u64, marker_raw: str }
 
 priv fn is_valid_segment(name: str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.starts_with(".") && !name.contains("/") && !name.contains("\\") && !name.contains("\u{0}")
@@ -152,13 +153,14 @@ priv fn is_moved_worktree_present(git_dir: Option<str>) -> bool needs { std.sys.
     !is_path_absent(if raw.starts_with("/") { raw } else { mono_kit.resolve_lexical(gd, raw) })
 }
 
-pub fn read_session_temp_marker(dir: str) -> Option<SessionTempMarker> needs { std.sys.Fs, mono_posix.PosixOps } {
+priv fn read_session_temp_marker_raw(dir: str) -> Option<(SessionTempMarker, str)> needs { std.sys.Fs, mono_posix.PosixOps } {
     let mf = std.path.join_in(.Posix, dir, SESSION_TEMP_MARKER_FILE)
     let .Some(st) = mono_kit.lstat_opt(mf) else { return .None }
     if st.kind != std.sys.FileKind.File { return .None }
     let uid = mono_posix.PosixOps.stat_uid(mf, false) catch { std.os.Errno { .. } => return .None }
     if uid != mono_posix.PosixOps.euid() { return .None }
-    let data = (try read_json_lossy(mf)).ok() ?? return .None
+    let raw = (try mono_kit.read_text_lossy(mf)).ok() ?? return .None
+    let data = (try mono_kit.parse_json(raw)).ok() ?? return .None
     if !data.is_object() { return .None }
     if mono_settings.as_js_safe_int(jget(data, "version")) != .Some(1i64) { return .None }
     let .Some(gd_val) = mono_settings.obj_get(data, "gitDir") else { return .None }
@@ -169,7 +171,11 @@ pub fn read_session_temp_marker(dir: str) -> Option<SessionTempMarker> needs { s
     }
     let .Some(wt) = mono_kit.json_str(data, "worktree") else { return .None }
     if !is_valid_canonical_abs(wt) { return .None }
-    .Some(SessionTempMarker { version: 1i64, worktree: wt, git_dir })
+    .Some((SessionTempMarker { version: 1i64, worktree: wt, git_dir }, raw))
+}
+
+pub fn read_session_temp_marker(dir: str) -> Option<SessionTempMarker> needs { std.sys.Fs, mono_posix.PosixOps } {
+    match read_session_temp_marker_raw(dir) { .Some((m, _)) => .Some(m), .None => .None }
 }
 
 priv fn write_session_temp_marker(dir: str, worktree: str, git_dir: Option<str>) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
@@ -251,16 +257,19 @@ priv fn log_session_temp(root: str, target: Option<str>, worktree: Option<str>, 
     append_cleanup_log(root, b.finish())
 }
 
-priv fn check_session_temp_candidate(target: str, mono_dir: str, worktrees_root: str) -> Option<WorktreeInfo> needs { std.sys.Fs, mono_posix.PosixOps } {
+priv fn check_session_temp_candidate(target: str, mono_dir: str, worktrees_root: str) -> Option<SessionTempCand> needs { std.sys.Fs, mono_posix.PosixOps } {
     let parent = std.path.parent_in(.Posix, target) catch { NotFound {} => return .None }
     if parent != mono_dir || !is_owned_canonical_dir(target) { return .None }
-    let .Some(marker) = read_session_temp_marker(target) else { return .None }
+    let .Some(st) = mono_kit.lstat_opt(target) else { return .None }
+    let .Some((marker, marker_raw)) = read_session_temp_marker_raw(target) else { return .None }
     let .Some(parsed) = parse_worktree_path(marker.worktree, worktrees_root) else { return .None }
     if !is_owned_canonical_dir(worktrees_root) || !has_any_worktree(worktrees_root) { return .None }
-    if is_path_absent(parsed.copy_path) && !is_moved_worktree_present(marker.git_dir) { .Some(move parsed) } else { .None }
+    if is_path_absent(parsed.copy_path) && !is_moved_worktree_present(marker.git_dir) {
+        .Some(SessionTempCand { copy_path: parsed.copy_path, dev: st.dev, ino: st.inode, marker_raw })
+    } else { .None }
 }
 
-pub fn sweep_session_temp_dirs(opts: SweepSessionTempOptions) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } {
+pub fn sweep_session_temp_dirs(opts: SweepSessionTempOptions) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let rows: Vec<std.json.Value> = []
     let run = try {
         let mono_dir = std.path.join_in(.Posix, resolve_user_temp_root(opts.temp_root)?, "mono")
@@ -277,16 +286,19 @@ pub fn sweep_session_temp_dirs(opts: SweepSessionTempOptions) -> Vec<std.json.Va
             let (entry, target) = (entries[i].clone(), std.path.join_in(.Posix, mono_dir, entries[i]))
             let step = try {
                 if (entry.starts_with(SWEEP_PREFIX) || entry.starts_with(CREATE_PREFIX)) && is_owned_canonical_dir(target) && !has_entry(std.path.join_in(.Posix, target, SESSION_TEMP_MARKER_FILE))? {
-                    let _ = try mono_posix.PosixOps.rmdir(target); continue
+                    if mono_kit.lstat_opt(target) is .Some(st) {
+                        let _ = try remove_dir_anchored(target, st.dev, st.inode, "", "", mono_posix.RM_CHECK_DEV_INO | mono_posix.RM_EMPTY_ONLY)
+                    }
+                    continue
                 }
                 let .Some(cand) = check_session_temp_candidate(target, mono_dir, wt_root) else { continue }
-                if !busy_loaded { busy_cache = read_busy_snapshot(); busy_loaded = true }
+                if !busy_loaded { busy_cache = read_busy_snapshot()?; busy_loaded = true }
                 let bc = check_busy(target, busy_cache, "session temp")
                 if !bc.ok { rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", bc.reason)); continue }
                 if !is_owned_canonical_dir(mono_dir) {
                     rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "session temp container changed before remove")); continue
                 }
-                let staged = target.clone()
+                let (staged, final_cand) = (target.clone(), cand.clone())
                 if !entry.starts_with(SWEEP_PREFIX) {
                     if !(match check_session_temp_candidate(target, mono_dir, wt_root) { .Some(r) => r.copy_path == cand.copy_path, .None => false }) {
                         rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "session temp state changed before remove")); continue
@@ -297,20 +309,30 @@ pub fn sweep_session_temp_dirs(opts: SweepSessionTempOptions) -> Vec<std.json.Va
                         .Ok(_) => (), .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => continue,
                         .Err(e) => { rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "rename failed: ${one_line(e.kind.message())}")); continue },
                     }
-                    if !(match check_session_temp_candidate(staged, mono_dir, wt_root) { .Some(r) => r.copy_path == cand.copy_path, .None => false }) {
-                        if !((try has_entry(target)).ok() ?? true) { let _ = try std.sys.Fs.rename(staged, target) }
-                        rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "session temp worktree reappeared before remove")); continue
+                    match check_session_temp_candidate(staged, mono_dir, wt_root) {
+                        .Some(r) => if r.copy_path == cand.copy_path { final_cand = r } else {
+                            if !((try has_entry(target)).ok() ?? true) { let _ = try std.sys.Fs.rename(staged, target) }
+                            rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "session temp worktree reappeared before remove")); continue
+                        },
+                        .None => {
+                            if !((try has_entry(target)).ok() ?? true) { let _ = try std.sys.Fs.rename(staged, target) }
+                            rows.push(log_session_temp(opts.root, .Some(target.clone()), .Some(cand.copy_path), "keep", "session temp worktree reappeared before remove")); continue
+                        },
                     }
                 }
-                staged_list.push(StagedSessionTemp { target: target.clone(), staged, worktree: cand.copy_path })
+                staged_list.push(StagedSessionTemp { target: target.clone(), staged, worktree: final_cand.copy_path, dev: final_cand.dev, ino: final_cand.ino, marker_raw: final_cand.marker_raw })
             }
-            if step is .Err(e) { rows.push(log_session_temp(opts.root, .Some(target), .None, "keep", "error: ${one_line(e.message)}")) }
+            if step is .Err(e) {
+                if is_signal_err(e) { fail e }
+                rows.push(log_session_temp(opts.root, .Some(target), .None, "keep", "error: ${one_line(e.message)}"))
+            }
         }
         for i in 0u64..staged_list.len() {
             let it = staged_list[i]
             let rm_step = try {
                 let stats = measure_tree(it.staged)
-                if (try remove_marked_dir(it.staged, SESSION_TEMP_MARKER_FILE)) is .Err(e) {
+                let rm_flags = mono_posix.RM_CHECK_DEV_INO | mono_posix.RM_CHECK_MARKER
+                if (try remove_dir_anchored(it.staged, it.dev, it.ino, SESSION_TEMP_MARKER_FILE, it.marker_raw, rm_flags)) is .Err(e) {
                     rows.push(log_session_temp(opts.root, .Some(it.target.clone()), .Some(it.worktree.clone()), "keep", "remove failed: ${one_line(e.message)}")); continue
                 }
                 if has_entry(it.staged)? {
@@ -318,9 +340,15 @@ pub fn sweep_session_temp_dirs(opts: SweepSessionTempOptions) -> Vec<std.json.Va
                 }
                 rows.push(log_session_temp(opts.root, .Some(it.target.clone()), .Some(it.worktree.clone()), "remove", "session temp", stats.files, stats.bytes))
             }
-            if rm_step is .Err(e) { rows.push(log_session_temp(opts.root, .Some(it.target.clone()), .Some(it.worktree.clone()), "keep", "error: ${one_line(e.message)}")) }
+            if rm_step is .Err(e) {
+                if is_signal_err(e) { fail e }
+                rows.push(log_session_temp(opts.root, .Some(it.target.clone()), .Some(it.worktree.clone()), "keep", "error: ${one_line(e.message)}"))
+            }
         }
     }
-    if run is .Err(e) { rows.push(log_session_temp(opts.root, .None, .None, "keep", "error: ${one_line(e.message)}")) }
+    if run is .Err(e) {
+        if is_signal_err(e) { fail e }
+        rows.push(log_session_temp(opts.root, .None, .None, "keep", "error: ${one_line(e.message)}"))
+    }
     rows
 }

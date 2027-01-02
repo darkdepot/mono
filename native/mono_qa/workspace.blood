@@ -75,7 +75,14 @@ pub fn host_git(cwd: str, args: Vec<str>, temp: Option<str> = .None) -> str need
     mono_kit.trim_js(res.stdout)
 }
 
-priv fn has_legacy_mono_proof(real_root: str, target: str, issue: str, head: str, launch_id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
+priv fn try_host_git(cwd: str, args: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    match (try host_git(cwd, args)) {
+        .Ok(v) => .Some(move v),
+        .Err(e) => if is_signal_err(e) { fail e } else { .None },
+    }
+}
+
+priv fn has_legacy_mono_proof(real_root: str, target: str, issue: str, head: str, launch_id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let pass_dir = qa_pass_folder(real_root, issue, head) catch { mono_kit.CmdError { .. } => return false }
     let names = read_dir_sorted(pass_dir) catch { mono_kit.CmdError { .. } => return false }
     let prefix = "copy-$launch_id-"
@@ -89,7 +96,7 @@ priv fn has_legacy_mono_proof(real_root: str, target: str, issue: str, head: str
         let copy_dir = std.path.join_in(.Posix, target, copy_name)
         if !is_owned_canonical_dir(copy_dir) { continue }
         let .Some(gst) = mono_kit.lstat_opt(std.path.join_in(.Posix, copy_dir, ".git")) else { continue }
-        if gst.kind == std.sys.FileKind.Dir && (try host_git(copy_dir, ["rev-parse", "HEAD"])).ok() == .Some(checked_head) && (try host_git(copy_dir, ["remote", "-v"])).ok() == .Some("") { return true }
+        if gst.kind == std.sys.FileKind.Dir && try_host_git(copy_dir, ["rev-parse", "HEAD"])? == .Some(checked_head) && try_host_git(copy_dir, ["remote", "-v"])? == .Some("") { return true }
     }
     false
 }
@@ -148,7 +155,7 @@ priv enum RecordCheck {
     Skip { path: Option<str>, reason: str },
     Foreign { path: str, reason: str },
     Absent { path: str, data: WorkspaceRecordData },
-    Ok { path: str, data: WorkspaceRecordData },
+    Ok { path: str, data: WorkspaceRecordData, dev: u64, ino: u64 },
 }
 
 priv fn validate_record(file: str, real_root: str, issue: str, head: str, scope: Option<str>, launch_id: str) -> RecordCheck needs { std.sys.Fs, std.sys.Env } {
@@ -174,12 +181,12 @@ priv fn validate_record(file: str, real_root: str, issue: str, head: str, scope:
     if bad is .Some(reason) { return RecordCheck.Invalid { path: .Some(target), reason } }
     if (try resolved_location(target)).ok() != .Some(target.clone()) { return RecordCheck.Invalid { path: .Some(target), reason: "non-canonical workspace path" } }
     let checkout: Option<str> = match mono_kit.json_str(data, "checkout") { .Some(c) => if c.starts_with("/") { .Some(move c) } else { .None }, .None => .None }
-    RecordCheck.Ok { path: target.clone(), data: WorkspaceRecordData { path: target, marker, checkout } }
+    RecordCheck.Ok { path: target.clone(), data: WorkspaceRecordData { path: target, marker, checkout }, dev: 0u64, ino: 0u64 }
 }
 
-priv fn verify_workspace_state(file: str, real_root: str, issue: str, head: str, scope: Option<str>, launch_id: str, trigger_issue: Option<Option<str>> = .None) -> RecordCheck needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
+priv fn verify_workspace_state(file: str, real_root: str, issue: str, head: str, scope: Option<str>, launch_id: str, trigger_issue: Option<Option<str>> = .None) -> RecordCheck needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let (target, data) = match validate_record(file, real_root, issue, head, scope, launch_id) {
-        RecordCheck.Ok { path: p, data: d } => (move p, move d),
+        RecordCheck.Ok { path: p, data: d, .. } => (move p, move d),
         other => return move other,
     }
     if trigger_issue is .Some(ti) {
@@ -190,17 +197,19 @@ priv fn verify_workspace_state(file: str, real_root: str, issue: str, head: str,
     }
     if !((try has_entry(target)).ok() ?? true) { return RecordCheck.Absent { path: target, data } }
     if !is_owned_canonical_dir(target) { return RecordCheck.Foreign { path: target, reason: "not a real canonical directory of current user" } }
+    let .Some(st) = mono_kit.lstat_opt(target) else { return RecordCheck.Absent { path: target, data } }
     if data.marker is .Some(m) {
         if read_workspace_marker(target) != .Some(m.clone()) && !is_empty_dir(target) { return RecordCheck.Foreign { path: target, reason: "workspace marker mismatch" } }
-    } else if !has_legacy_mono_proof(real_root, target, issue, head, launch_id) && !is_empty_dir(target) {
+    } else if !has_legacy_mono_proof(real_root, target, issue, head, launch_id)? && !is_empty_dir(target) {
         return RecordCheck.Foreign { path: target, reason: "legacy workspace lacks Mono copy proof" }
     }
-    RecordCheck.Ok { path: target, data }
+    RecordCheck.Ok { path: target, data, dev: st.dev, ino: st.inode }
 }
 
-priv fn git_checkout_info(dir: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+priv fn git_checkout_info(dir: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
     if dir.is_empty() || !mono_kit.is_dir_follow(dir) { return .None }
-    let lines = ((try host_git(dir, ["rev-parse", "--show-toplevel", "--git-common-dir"])).ok() ?? return .None).split("\n")
+    let .Some(out) = try_host_git(dir, ["rev-parse", "--show-toplevel", "--git-common-dir"])? else { return .None }
+    let lines = out.split("\n")
     if lines.len() < 2u64 { return .None }
     let (top, common) = (mono_kit.trim_js(lines[0]), mono_kit.trim_js(lines[1]))
     if top.is_empty() || common.is_empty() { return .None }
@@ -208,27 +217,28 @@ priv fn git_checkout_info(dir: str) -> Option<(str, str)> needs { std.sys.Fs, st
     .Some((rt, rc))
 }
 
-priv fn git_origin_url(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
-    let s = mono_kit.trim_js((try host_git(dir, ["config", "--get", "remote.origin.url"])).ok() ?? return .None)
+priv fn git_origin_url(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let .Some(raw) = try_host_git(dir, ["config", "--get", "remote.origin.url"])? else { return .None }
+    let s = mono_kit.trim_js(raw)
     while s.ends_with("/") { s = s[0u64..s.len() - 1u64].clone() }
     if s.ends_with(".git") { s = s[0u64..s.len() - 4u64].clone() }
     if s.is_empty() { .None } else { .Some(move s) }
 }
 
-priv fn resolve_caller_checkout(cwd: str, real_repo: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
-    let .Some((cwd_top, cwd_common)) = git_checkout_info(cwd) else { return .None }
-    let repo_common: Option<str> = match git_checkout_info(real_repo) {
+priv fn resolve_caller_checkout(cwd: str, real_repo: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { mono_kit.CmdError } {
+    let .Some((cwd_top, cwd_common)) = git_checkout_info(cwd)? else { return .None }
+    let repo_common: Option<str> = match git_checkout_info(real_repo)? {
         .Some((_, rc)) => .Some(rc),
         .None => if mono_kit.is_dir_follow(real_repo) {
-            match (try host_git(real_repo, ["rev-parse", "--git-common-dir"])).ok() {
+            match try_host_git(real_repo, ["rev-parse", "--git-common-dir"])? {
                 .Some(c) => if c.is_empty() { .None } else { safe_realpath(mono_kit.resolve_lexical(real_repo, c)) },
                 .None => .None,
             }
         } else { .None },
     }
     if repo_common == .Some(cwd_common) { return .Some(cwd_top) }
-    let cwd_origin = git_origin_url(cwd_top)
-    if cwd_origin.is_some() && cwd_origin == git_origin_url(real_repo) { .Some(cwd_top) } else { .None }
+    let cwd_origin = git_origin_url(cwd_top)?
+    if cwd_origin.is_some() && cwd_origin == git_origin_url(real_repo)? { .Some(cwd_top) } else { .None }
 }
 
 pub fn record_qa_workspace(root: str, issue: str, head: str, scope: str, launch_id: str, workspace: str, checkout: Option<str> = .None, marker: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, mono_posix.PosixOps } fails { mono_kit.CmdError } {
@@ -251,9 +261,9 @@ pub fn ensure_qa_workspace(root: str, issue: str, head: str, scope: str = "task"
     std.sys.Fs.make_dir_all(abs_root) catch { e => fail mono_kit.io_err(e) }
     let (real_root, file) = (mono_kit.realpath_existing(abs_root)?, workspace_record_file(mono_kit.realpath_existing(abs_root)?, issue, head, run_id)?)
     with_task_mutex(real_root, issue, || {
-        match verify_workspace_state(file, real_root, issue, head, .Some(scope.clone()), run_id) {
+        match verify_workspace_state(file, real_root, issue, head, .Some(scope.clone()), run_id)? {
             RecordCheck.Invalid { reason, .. } => fail mono_kit.err("QA workspace: $reason"),
-            RecordCheck.Ok { path: ws, data } => {
+            RecordCheck.Ok { path: ws, data, .. } => {
                 let _ = ensure_workspace_subdirs(ws)?
                 if data.marker is .Some(m) { if read_workspace_marker(ws) != .Some(m.clone()) { let _ = write_workspace_marker(ws, m)? } }
                 if checkout is .Some(co_opt) {
@@ -310,7 +320,7 @@ pub fn create_qa_copy(input: CreateQaCopyInput) -> CreateQaCopyResult needs { st
         if eff_mode == "given-version" { let _ = host_git(real_repo, ["merge-base", "--is-ancestor", v.clone(), input.head.clone()])? }
     }
     let cwd = mono_kit.resolve_abs(if input.cwd.is_empty() { "." } else { input.cwd })?
-    let workspace = ensure_qa_workspace(real_root, input.issue, input.head, input.scope, .Some(run_id.clone()), .Some(resolve_caller_checkout(cwd, real_repo)))?
+    let workspace = ensure_qa_workspace(real_root, input.issue, input.head, input.scope, .Some(run_id.clone()), .Some(resolve_caller_checkout(cwd, real_repo)?))?
     let (tmp, home) = ensure_workspace_subdirs(workspace)?
     let (copy, evidence) = (std.path.join_in(.Posix, workspace, input.name), std.path.join_in(.Posix, qa_pass_folder(real_root, input.issue, input.head)?, "copy-$run_id-${input.name}.json"))
     need(mono_kit.lstat_opt(copy).is_none(), "QA copy: ${input.name} already exists")?
@@ -332,7 +342,7 @@ pub fn create_qa_copy(input: CreateQaCopyInput) -> CreateQaCopyResult needs { st
         })?
     }
     if pub_res is .Err(e) { let _ = try mono_kit.remove_tree(partial); fail e }
-    let _ = sweep_qa_workspaces(real_root, .None, .Some(run_id.clone()))
+    let _ = sweep_qa_workspaces(real_root, .None, .Some(run_id.clone()))?
     CreateQaCopyResult { workspace, copy, tmp, home, checked_head, evidence, launch_id: run_id }
 }
 
@@ -384,7 +394,7 @@ priv fn log_ws_cleanup(root: str, issue: Option<str>, launch_id: Option<str>, ta
     append_cleanup_log(root, b.finish())
 }
 
-pub fn clean_qa_workspace(root: str, issue: str, head: str, launch_id: str, scope: Option<str> = .None, trigger_issue: Option<Option<str>> = .None, busy: Option<Option<BusySnapshot>> = .None) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } {
+pub fn clean_qa_workspace(root: str, issue: str, head: str, launch_id: str, scope: Option<str> = .None, trigger_issue: Option<Option<str>> = .None, busy: Option<Option<BusySnapshot>> = .None) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let (iss, lid): (Option<str>, Option<str>) = (if issue.is_empty() { .None } else { .Some(issue.clone()) }, if launch_id.is_empty() { .None } else { .Some(launch_id.clone()) })
     let run = try {
         if !root.starts_with("/") || !is_issue_key(issue) || !is_sha40(head) || !is_run_id(launch_id) || (match scope { .Some(s) => !mono_settings.str_in(s, QA_SCOPES), .None => false }) {
@@ -392,7 +402,7 @@ pub fn clean_qa_workspace(root: str, issue: str, head: str, launch_id: str, scop
         }
         let real_root = mono_kit.realpath_existing(root)?
         let file = std.path.join_in(.Posix, qa_pass_folder(real_root, issue, head)?, "workspace-$launch_id.json")
-        let target = match verify_workspace_state(file, real_root, issue, head, scope, launch_id, trigger_issue) {
+        let target = match verify_workspace_state(file, real_root, issue, head, scope, launch_id, trigger_issue)? {
             RecordCheck.Missing => return .None,
             RecordCheck.Invalid { path: p, reason } | RecordCheck.Skip { path: p, reason } => return .Some(log_ws_cleanup(root, iss, lid, p, "keep", reason)),
             RecordCheck.Foreign { path: p, reason } => return .Some(log_ws_cleanup(root, iss, lid, .Some(p), "keep", reason)),
@@ -403,15 +413,20 @@ pub fn clean_qa_workspace(root: str, issue: str, head: str, launch_id: str, scop
             RecordCheck.Ok { path: p, .. } => p,
         }
         let stats = measure_tree(target)
-        let bc = check_busy(target, match busy { .Some(b) => b, .None => read_busy_snapshot() }, "qa workspace")
+        let snap = match busy { .Some(b) => b.clone(), .None => read_busy_snapshot()? }
+        let bc = check_busy(target, snap, "qa workspace")
         if !bc.ok { return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", bc.reason)) }
-        match verify_workspace_state(file, real_root, issue, head, scope, launch_id, trigger_issue) {
+        let (final_data, final_dev, final_ino) = match verify_workspace_state(file, real_root, issue, head, scope, launch_id, trigger_issue)? {
             RecordCheck.Missing => return .None,
-            RecordCheck.Ok { path: fp, .. } => if fp != target { return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "workspace changed before remove")) },
+            RecordCheck.Ok { path: fp, data: fd, dev, ino } => if fp != target { return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "workspace changed before remove")) } else { (fd, dev, ino) },
             RecordCheck.Invalid { reason, .. } | RecordCheck.Skip { reason, .. } | RecordCheck.Foreign { reason, .. } => return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", reason)),
             RecordCheck.Absent { .. } => return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "workspace changed before remove")),
         }
-        if (try remove_marked_dir(target, WORKSPACE_MARKER_FILE)) is .Err(e) {
+        let rm_res = match final_data.marker {
+            .Some(m) => try remove_dir_anchored(target, final_dev, final_ino, WORKSPACE_MARKER_FILE, m, mono_posix.RM_CHECK_DEV_INO | mono_posix.RM_CHECK_MARKER | mono_posix.RM_TRIM_MARKER | mono_posix.RM_ALLOW_EMPTY),
+            .None => try remove_dir_anchored(target, final_dev, final_ino, "", "", mono_posix.RM_CHECK_DEV_INO),
+        }
+        if rm_res is .Err(e) {
             return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "remove failed: ${one_line(e.message)}"))
         }
         if has_entry(target)? { return .Some(log_ws_cleanup(root, iss, lid, .Some(target), "keep", "workspace still exists after remove")) }
@@ -420,7 +435,10 @@ pub fn clean_qa_workspace(root: str, issue: str, head: str, launch_id: str, scop
         }
         Option.Some(log_ws_cleanup(root, iss, lid, .Some(target), "remove", "qa workspace", stats.files, stats.bytes))
     }
-    match move run { .Ok(row) => move row, .Err(e) => .Some(log_ws_cleanup(root, iss, lid, .None, "keep", "error: ${one_line(e.message)}")) }
+    match move run {
+        .Ok(row) => move row,
+        .Err(e) => if is_signal_err(e) { fail e } else { .Some(log_ws_cleanup(root, iss, lid, .None, "keep", "error: ${one_line(e.message)}")) },
+    }
 }
 
 priv fn clean_result_json(issue: str, removed: u64, kept: u64, move results: Vec<std.json.Value>) -> std.json.Value {
@@ -442,7 +460,7 @@ pub fn clean_qa_workspaces(root: str, issue: str, head: Option<str> = .None, sco
     let (results, removed): (Vec<std.json.Value>, u64) = ([], 0u64)
     for i in 0u64..records.len() {
         let rec = records[i]
-        if clean_qa_workspace(real_root, rec.issue, rec.head, rec.launch_id, scope, .None, busy) is .Some(row) {
+        if clean_qa_workspace(real_root, rec.issue, rec.head, rec.launch_id, scope, .None, busy)? is .Some(row) {
             if mono_kit.json_str(row, "action") == .Some("remove") { removed = removed + 1u64 }
             results.push(move row)
         }
@@ -451,7 +469,7 @@ pub fn clean_qa_workspaces(root: str, issue: str, head: Option<str> = .None, sco
     clean_result_json(issue, removed, kept, move results)
 }
 
-pub fn sweep_qa_workspaces(root: str, issue: Option<str> = .None, exclude_launch_id: Option<str> = .None, busy: Option<Option<BusySnapshot>> = .None) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } {
+pub fn sweep_qa_workspaces(root: str, issue: Option<str> = .None, exclude_launch_id: Option<str> = .None, busy: Option<Option<BusySnapshot>> = .None) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let (rows, real_root_opt): (Vec<std.json.Value>, Option<str>) = ([], .None)
     let ws_run = try {
         if !root.starts_with("/") || (match issue { .Some(k) => !is_issue_key(k), .None => false }) || !has_entry(root)? { return rows }
@@ -470,10 +488,13 @@ pub fn sweep_qa_workspaces(root: str, issue: Option<str> = .None, exclude_launch
         }
         for i in 0u64..candidates.len() {
             let it = candidates[i]
-            if clean_qa_workspace(real_root, it.issue, it.head, it.launch_id, .None, .Some(issue.clone()), busy) is .Some(row) { rows.push(move row) }
+            if clean_qa_workspace(real_root, it.issue, it.head, it.launch_id, .None, .Some(issue.clone()), busy)? is .Some(row) { rows.push(move row) }
         }
     }
-    if ws_run is .Err(e) { rows.push(log_ws_cleanup(root, issue.clone(), .None, .None, "keep", "error: ${one_line(e.message)}")) }
-    for row in sweep_session_temp_dirs(SweepSessionTempOptions { root: real_root_opt ?? root.clone(), busy: busy.clone() }) { rows.push(row.clone()) }
+    if ws_run is .Err(e) {
+        if is_signal_err(e) { fail e }
+        rows.push(log_ws_cleanup(root, issue.clone(), .None, .None, "keep", "error: ${one_line(e.message)}"))
+    }
+    for row in sweep_session_temp_dirs(SweepSessionTempOptions { root: real_root_opt ?? root.clone(), busy: busy.clone() })? { rows.push(row.clone()) }
     rows
 }

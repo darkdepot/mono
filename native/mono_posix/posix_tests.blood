@@ -24,13 +24,13 @@ test "mock posix ops cover all five primitives and errors" {
         assert PosixOps.stat_blocks("/virtual/file", false)? == 8u64
 
         PosixOps.chmod("/virtual/file", 448u32)?
-        PosixOps.rmdir("/virtual/empty")?
+        PosixOps.remove_dir_fd("/virtual", "empty", 1u64, 2u64, "", "", RM_CHECK_DEV_INO | RM_EMPTY_ONLY)?
         PosixOps.set_cloexec(7i32, false)?
         PosixOps.set_cloexec(7i32, true)?
 
-        let rmdirs = MockPosixControl.rmdir_calls()
-        assert rmdirs.len() == 1u64
-        assert rmdirs[0] == "/virtual/empty"
+        let rms = MockPosixControl.remove_dir_fd_calls()
+        assert rms.len() == 1u64
+        assert rms[0].parent == "/virtual" && rms[0].name == "empty"
 
         let chmods = MockPosixControl.chmod_calls()
         assert chmods.len() == 1u64
@@ -98,8 +98,35 @@ test "live posix ops work in an isolated temp directory" {
         let empty_dir = dir.join("empty-dir")?
         assert_abs_in_temp(dir.path(), empty_dir)
         std.sys.Fs.create_dir(empty_dir)?
-        PosixOps.rmdir(empty_dir)?
+        let est = std.sys.Fs.lstat(empty_dir)?
+        PosixOps.remove_dir_fd(root, "empty-dir", est.dev, est.inode, "", "", RM_CHECK_DEV_INO | RM_EMPTY_ONLY)?
         assert (try std.sys.Fs.lstat(empty_dir)).is_err()
+
+        let victim = dir.join("victim")?
+        let victim_file = std.path.join_in(.Posix, victim, "keep.txt")
+        let sym_target = dir.join("sym-dir")?
+        assert_abs_in_temp(dir.path(), victim)
+        assert_abs_in_temp(dir.path(), sym_target)
+        std.sys.Fs.create_dir(victim)?
+        std.sys.write_text(victim_file, "safe")?
+        std.sys.Fs.symlink(victim, sym_target)?
+        assert (try PosixOps.remove_dir_fd(root, "sym-dir", 0u64, 0u64, "", "", 0u32)).is_err()
+        assert std.sys.Fs.read_text(victim_file)? == "safe"
+
+        let marked = dir.join("marked-dir")?
+        let sub = std.path.join_in(.Posix, marked, "sub")
+        let sub_link = std.path.join_in(.Posix, marked, "link-to-victim")
+        assert_abs_in_temp(dir.path(), marked)
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(std.path.join_in(.Posix, sub, "a.txt"), "1")?
+        std.sys.Fs.symlink(victim, sub_link)?
+        std.sys.write_text(std.path.join_in(.Posix, marked, ".m"), "ok-token\n")?
+        let mst = std.sys.Fs.lstat(marked)?
+        assert (try PosixOps.remove_dir_fd(root, "marked-dir", mst.dev, mst.inode + 1u64, ".m", "ok-token", RM_CHECK_DEV_INO | RM_CHECK_MARKER | RM_TRIM_MARKER)).is_err()
+        assert (try PosixOps.remove_dir_fd(root, "marked-dir", mst.dev, mst.inode, ".m", "wrong", RM_CHECK_DEV_INO | RM_CHECK_MARKER | RM_TRIM_MARKER)).is_err()
+        PosixOps.remove_dir_fd(root, "marked-dir", mst.dev, mst.inode, ".m", "ok-token", RM_CHECK_DEV_INO | RM_CHECK_MARKER | RM_TRIM_MARKER)?
+        assert (try std.sys.Fs.lstat(marked)).is_err()
+        assert std.sys.Fs.read_text(victim_file)? == "safe"
 
         let fd = std.sys.Fs.open(file, std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
