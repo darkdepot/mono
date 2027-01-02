@@ -245,7 +245,7 @@ pub fn cleanup_dead_legacy_launchd_jobs(cmd: str, mh: str, watcher: std.sys.Sign
     if !std.os.macos() && !test_launchctl { return }
     let roots = legacy_state_roots(mh)
     if roots.is_empty() { return }
-    let launchctl_bin = match find_executable_in_path("launchctl") {
+    let launchctl_bin = match mono_kit.find_executable_in_path("launchctl") {
         .Some(p) => p,
         .None => if mono_kit.is_file_follow("/bin/launchctl") { "/bin/launchctl" } else { return },
     }

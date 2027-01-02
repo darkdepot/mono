@@ -3,752 +3,355 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { monoHome } from './mono-home.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { EXIT, configRequest, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines } from './sim-seats.mjs';
-import { processStartEpoch } from './runtime.mjs';
-import { productId } from './settings.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 
-// MONO-526: the machine's simulator seats. Tests never touch the real ~/.mono/sim-seats.
-const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-'));
-process.env.MONO_SIM_SEATS_DIR = fallbackDir;
-process.on('exit', () => fs.rmSync(fallbackDir, { recursive: true, force: true }));
-const packRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const script = path.join(packRoot, 'scripts/sim-seats.mjs');
-const scratch = t => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; };
-const seatsDir = (t, machine) => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-')), dir = path.join(base, 'sim-seats');
-  t.after(() => {
-    try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch {}
-  });
-  if (machine !== undefined) { fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'machine.json'), JSON.stringify({ seats: machine, measured: '2026-12-02' })); }
-  return dir;
+// Native `mono sim-seats` integration, fixture parity, concurrency, crash, and legacy SQLite tests.
+// Never touches the real ~/.mono/sim-seats.
+const nativeEnv = resolveNativeBin({ label: 'sim-seats' });
+const CASES = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'scripts/test-fixtures/sim-seats-cases.json'), 'utf8'));
+const EXIT = CASES.exitCodes;
+const LINE = 'ждёт места для проверки на симуляторе';
+
+const mobileRecipe = {
+  mode: 'mobile', install: [], start: 'stand up --port $QA_PORT',
+  ready: { command: 'stand ready', identity: 'run id and udid' },
+  data: { source: 'synthetic', description: 'Synthetic stand data' },
+  forbiddenActions: ['No real data writes'],
 };
-// A stand-in orchestrator session: a process the test owns and may stop.
+const recipeMap = {
+  MOBILE: mobileRecipe,
+  MOBILE_0: { ...mobileRecipe, seats: 0 },
+  MOBILE_2: { ...mobileRecipe, seats: 2 },
+  MOBILE_3: { ...mobileRecipe, seats: 3 },
+  MOBILE_5: { ...mobileRecipe, seats: 5 },
+  WEB: { ...mobileRecipe, mode: 'web' },
+  TERMINAL: { ...mobileRecipe, mode: 'terminal', start: 'node cli.mjs' },
+  MACOS: { ...mobileRecipe, mode: 'macos', start: 'xcodebuild test' },
+};
+const expandCfg = obj => {
+  const copy = { ...obj };
+  if (typeof copy.qa === 'string') copy.qa = recipeMap[copy.qa];
+  return copy;
+};
+
 const started = new Set();
 process.on('exit', () => { for (const child of started) try { child.kill('SIGKILL'); } catch {} });
+
+function scratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch {} });
+  return dir;
+}
+
+function seatsDir(t, machine) {
+  const dir = path.join(scratch(t), 'sim-seats');
+  if (machine !== undefined) {
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'machine.json'), JSON.stringify({ seats: machine, measured: '2026-12-02' }));
+  }
+  return dir;
+}
+
 function session(t) {
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' });
   started.add(child);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-  return { pid: child.pid, procStart: processStartEpoch(child.pid), child };
+  return child;
 }
-const kill = async owner => { const gone = new Promise(resolve => owner.child.once('exit', resolve)); owner.child.kill('SIGKILL'); await gone; };
-const stand = (issue, extra = {}) => ({ product: 'app', seats: 2, kind: 'stand', issue, launch: `launch-${issue}`, ...extra });
-const ask = (dir, input, owner) => request(input, { dir, session: { pid: owner.pid, procStart: owner.procStart } });
-const status = (dir, id) => show({ ticket: id }, { dir }).ticket;
-function evidence(dir, ticket, body) {
+
+async function killWait(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const done = new Promise(resolve => child.once('exit', resolve));
+  child.kill('SIGKILL');
+  await done;
+}
+
+function runSeats(dir, args, { env: extraEnv = {}, session: owner } = {}) {
+  const fullArgs = ['sim-seats', ...args, ...(owner ? ['--session', String(owner.pid)] : [])];
+  const env = { ...process.env, MONO_SIM_SEATS_DIR: dir, MONO_SIM_SEATS_POLL_MS: '20', MONO_PACK_ROOT: REPO_ROOT, ...extraEnv };
+  return spawnSync(nativeEnv.bin, fullArgs, { env, encoding: 'utf8', timeout: 30000 });
+}
+
+function startSeats(t, dir, args, { env: extraEnv = {}, session: owner } = {}) {
+  const fullArgs = ['sim-seats', ...args, ...(owner ? ['--session', String(owner.pid)] : [])];
+  const env = { ...process.env, MONO_SIM_SEATS_DIR: dir, MONO_SIM_SEATS_POLL_MS: '20', MONO_PACK_ROOT: REPO_ROOT, ...extraEnv };
+  const child = spawn(nativeEnv.bin, fullArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  started.add(child);
+  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', d => stdout += d);
+  child.stderr.on('data', d => stderr += d);
+  const done = new Promise(resolve => child.once('exit', code => resolve({ status: code, stdout, stderr })));
+  return Object.assign(done, { child });
+}
+
+const ticketOf = out => /ticket=(\S+)/.exec(out)?.[1];
+const showTicket = (dir, id) => JSON.parse(runSeats(dir, ['show', '--ticket', id]).stdout);
+const readTickets = dir => {
+  const dbPath = path.join(dir, 'seats.db');
+  if (!fs.existsSync(dbPath)) return [];
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 10000');
+    return db.prepare('SELECT body FROM tickets').all().map(r => JSON.parse(r.body));
+  } catch (e) {
+    if (/locked|busy/i.test(String(e?.message))) return [];
+    throw e;
+  } finally { db.close(); }
+};
+const until = async (check, ms = 10000) => {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('timed out');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+};
+const evidence = (dir, ticket, body) => {
   const file = path.join(dir, `${ticket}-${Math.random().toString(16).slice(2)}.stop.json`);
   fs.writeFileSync(file, JSON.stringify({ ticket, ...body }));
   return file;
-}
-// Takes the granted ticket through starting and ready with a run id.
-function raise(dir, id, run = `run-${id}`, udid = `udid-${id}`) {
-  assert.equal(mark({ ticket: id, stand: 'starting', attempt: `attempt-${id}` }, { dir }).code, EXIT.ok);
-  assert.equal(mark({ ticket: id, stand: 'ready', udid, run }, { dir }).code, EXIT.ok);
+};
+const standArgs = (issue, ...extra) => ['hold', '--product', 'app', '--product-name', 'App', '--kind', 'stand', '--issue', issue, '--launch', `l-${issue}`, ...extra];
+const raise = (dir, id, run = `run-${id}`, udid = `udid-${id}`) => {
+  assert.equal(runSeats(dir, ['mark', '--ticket', id, '--stand', 'starting', '--attempt', `a-${id}`]).status, EXIT.ok);
+  assert.equal(runSeats(dir, ['mark', '--ticket', id, '--stand', 'ready', '--udid', udid, '--run', run]).status, EXIT.ok);
   return { run, udid };
-}
-const stopRun = (dir, id, { run, udid }) => stopped({ ticket: id, evidence: evidence(dir, id, { run, udid, checks: { runFinished: true, resourcesGone: true } }) }, { dir });
-const at = (h, m) => new Date(Date.UTC(2026, 10, 26, h, m)).toISOString();
-const row = (id, product, status, seats, requestedAt, seq) => ({ id, product, status, seats, requestedAt, seq });
+};
+const stopRun = (dir, id, { run, udid }) =>
+  runSeats(dir, ['stopped', '--ticket', id, '--evidence', evidence(dir, id, { run, udid, checks: { runFinished: true, resourcesGone: true } })]);
 
-test('grant: holders first, waiters by request time, a product limit and a machine limit', () => {
-  // AE4: machine 3, product X with one seat held by X-1; X-2 asked at 10:00 waits, Y-1 asked at 10:05 gets a seat.
-  const tickets = [row('X-1', 'x', 'ready', 1, at(9, 0), 1), row('X-2', 'x', 'waiting', 1, at(10, 0), 2), row('Y-1', 'y', 'waiting', 1, at(10, 5), 3)];
-  assert.deepEqual(grant(tickets, 3), { granted: ['Y-1'], abandoned: [] });
-  // 26.11.2026 with two seats: 884 holds, 880 gets the second seat at once, 882 the first one freed.
-  const day = [row('884', 'app', 'ready', 2, at(8, 0), 1), row('880', 'app', 'waiting', 2, at(9, 0), 2), row('882', 'app', 'waiting', 2, at(9, 30), 3)];
-  assert.deepEqual(grant(day, 2).granted, ['880']);
-  day[1].status = 'ready'; day[0].status = 'stopped';
-  assert.deepEqual(grant(day, 2).granted, ['882']);
-  // Different declared seats of one product: the limit is the smallest among live tickets.
-  const mixed = [row('a', 'p', 'ready', 3, at(8, 0), 1), row('b', 'p', 'waiting', 1, at(8, 1), 2), row('c', 'p', 'waiting', 3, at(8, 2), 3)];
-  assert.equal(productLimit(mixed, 'p'), 1);
-  assert.deepEqual(grant(mixed, 5).granted, []);
-  mixed[1].status = 'cancelled';
-  assert.deepEqual(grant(mixed, 5).granted, ['c']);
-  // A stale waiter is abandoned and the next one served; ties keep the request order.
-  const stale = [row('s1', 'p', 'waiting', 1, at(8, 0), 1), row('s2', 'p', 'waiting', 1, at(8, 0), 2)];
-  assert.deepEqual(grant(stale, 1, ticket => ticket.id !== 's1'), { granted: ['s2'], abandoned: ['s1'] });
-});
+test('fixture cases: keys, product configs, bad arguments, and stop evidence branches', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const owner = session(t);
+  const gitRepo = scratch(t);
+  execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.invalid', 'init', '-q', '-b', 'main'], { cwd: gitRepo });
+  fs.writeFileSync(path.join(gitRepo, 'f.txt'), 'x');
+  execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.invalid', 'add', '.'], { cwd: gitRepo });
+  execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.invalid', 'commit', '-qm', 'init'], { cwd: gitRepo });
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: gitRepo, encoding: 'utf8' }).trim();
+  const patch = args => {
+    const out = [...args];
+    const ri = out.indexOf('--repo');
+    if (ri >= 0) { out[ri + 1] = gitRepo; const hi = out.indexOf('--head'); if (hi >= 0) out[hi + 1] = head; }
+    return out;
+  };
 
-test('AE1: product and machine with two seats; 880 gets a seat beside 884, after its stop the next waiter gets it', t => {
-  const dir = seatsDir(t, 2), owner = session(t);
-  const pass884 = ask(dir, stand('APP-884'), owner); raise(dir, pass884.id);
-  const check880 = ask(dir, stand('APP-880'), owner);
-  assert.equal(check880.status, 'granted', '880 is granted at once');
-  const waiting882 = ask(dir, stand('APP-882'), owner);
-  assert.equal(waiting882.status, 'waiting');
-  const run880 = raise(dir, check880.id);
-  assert.equal(stopRun(dir, check880.id, run880).code, EXIT.ok);
-  assert.equal(status(dir, waiting882.id).status, 'granted', 'the next waiter gets the freed seat');
-  assert.equal(status(dir, pass884.id).status, 'ready', '884 keeps its seat');
-});
-
-test('AE2 and AE3: a full product waits; the first waiter gets the freed seat; one seat lets one check at a time', t => {
-  const dir = seatsDir(t, 2), owner = session(t);
-  const a = ask(dir, stand('APP-884'), owner), b = ask(dir, stand('APP-880'), owner);
-  const runA = raise(dir, a.id); raise(dir, b.id);
-  const w882 = ask(dir, stand('APP-882'), owner), w883 = ask(dir, stand('APP-883'), owner);
-  assert.deepEqual([w882.status, w883.status], ['waiting', 'waiting'], 'no grant while 2 of 2 are held');
-  stopRun(dir, a.id, runA);
-  assert.deepEqual([status(dir, w882.id).status, status(dir, w883.id).status], ['granted', 'waiting']);
-  // AE3: a product with one seat.
-  const single = seatsDir(t, 3);
-  const first = ask(single, stand('APP-1', { seats: 1 }), owner), second = ask(single, stand('APP-2', { seats: 1 }), owner);
-  assert.deepEqual([first.status, second.status], ['granted', 'waiting']);
-  const run = raise(single, first.id);
-  assert.equal(status(single, second.id).status, 'waiting');
-  stopRun(single, first.id, run);
-  assert.equal(status(single, second.id).status, 'granted');
-});
-
-test('U3: before starting end or session death returns the seat; after it only a confirmed stop does', async t => {
-  const dir = seatsDir(t, 1), owner = session(t), next = session(t);
-  // end before starting.
-  const ended = ask(dir, stand('APP-1'), owner), queued = ask(dir, stand('APP-2'), next);
-  assert.equal(end({ ticket: ended.id }, { dir }).code, EXIT.ok);
-  assert.equal(status(dir, queued.id).status, 'granted');
-  assert.equal(end({ ticket: queued.id }, { dir }).code, EXIT.ok);
-  // Session death before starting.
-  const dying = session(t), lost = ask(dir, stand('APP-3'), dying), after = ask(dir, stand('APP-4'), next);
-  assert.equal(lost.status, 'granted');
-  await kill(dying);
-  assert.equal(status(dir, after.id).status, 'granted', 'the dead session\'s ticket was cancelled');
-  assert.equal(status(dir, lost.id).status, 'cancelled');
-  assert.equal(end({ ticket: after.id }, { dir }).code, EXIT.ok);
-  // After starting: session death and end keep the seat; the next waits for stopped.
-  const crashed = session(t), held = ask(dir, stand('APP-5'), crashed), waiter = ask(dir, stand('APP-6'), next);
-  mark({ ticket: held.id, stand: 'starting', attempt: 'attempt-5' }, { dir });
-  await kill(crashed);
-  assert.equal(status(dir, waiter.id).status, 'waiting');
-  const awaiting = status(dir, held.id);
-  assert.equal(awaiting.status, 'awaiting-stop');
-  assert.match(awaiting.awaitingStop.reason, /session ended after stand starting/);
-  assert.equal(end({ ticket: held.id }, { dir }).code, EXIT.notConfirmed);
-  // No confirmation: the seat stays held.
-  const vague = evidence(dir, held.id, { attempt: 'attempt-5', run: null, checks: { noRunForAttempt: true } });
-  assert.equal(stopped({ ticket: held.id, evidence: vague }, { dir }).code, EXIT.notConfirmed);
-  assert.equal(status(dir, waiter.id).status, 'waiting');
-  // (a) the launch will not happen and left nothing.
-  const branchA = evidence(dir, held.id, { attempt: 'attempt-5', run: null, checks: { noRunForAttempt: true, portFree: true } });
-  assert.equal(stopped({ ticket: held.id, evidence: branchA }, { dir }).code, EXIT.ok);
-  assert.equal(status(dir, waiter.id).status, 'granted');
-  // (b) this run was found and its cleanup confirmed.
-  const queued2 = ask(dir, stand('APP-7'), next);
-  mark({ ticket: waiter.id, stand: 'starting', attempt: 'attempt-6' }, { dir });
-  const wrongAttempt = evidence(dir, waiter.id, { attempt: 'attempt-5', run: 'run-6', checks: { runFinished: true, resourcesGone: true } });
-  assert.equal(stopped({ ticket: waiter.id, evidence: wrongAttempt }, { dir }).code, EXIT.notConfirmed);
-  const branchB = evidence(dir, waiter.id, { attempt: 'attempt-6', run: 'run-6', checks: { runFinished: true, resourcesGone: true } });
-  assert.equal(stopped({ ticket: waiter.id, evidence: branchB }, { dir }).code, EXIT.ok);
-  assert.equal(status(dir, queued2.id).status, 'granted');
-});
-
-test('keys: a repeat is one ticket; task and project, a continuation and another launch are new tickets; --expectations is optional for qa-pass', t => {
-  const dir = seatsDir(t, 4), owner = session(t), head = 'a'.repeat(40);
-  const pass = scope => ({ product: 'app', seats: 4, kind: 'qa-pass', issue: 'APP-9', head, scope });
-  const task = ask(dir, pass('task'), owner), again = ask(dir, pass('task'), owner), project = ask(dir, pass('project'), owner);
-  assert.equal(task.status, 'granted');
-  assert.equal(task.id, again.id);
-  assert.notEqual(task.id, project.id);
-  // Legacy --expectations is still silently accepted when passed by an older session, and maps to the same ticket.
-  const withExp = ask(dir, { ...pass('task'), expectations: 'e1' }, owner);
-  assert.equal(withExp.status, 'granted');
-  assert.equal(withExp.id, task.id);
-  assert.equal(Object.hasOwn(withExp.key, 'expectations'), false);
-  const continued = ask(dir, { ...pass('task'), continuation: 1 }, owner);
-  assert.notEqual(continued.id, task.id);
-  assert.ok(continued.requestedAt >= task.requestedAt && continued.seq > task.seq, 'the continuation has its own request time');
-  // stand: the same launch id is the same ticket, another launch of the same task a new one.
-  const first = ask(dir, stand('APP-9', { seats: 4 }), owner);
-  assert.equal(ask(dir, stand('APP-9', { seats: 4 }), owner).id, first.id);
-  assert.notEqual(ask(dir, stand('APP-9', { seats: 4, launch: 'other' }), owner).id, first.id);
-  assert.equal(ticketId(ticketKey(stand('APP-9'))), ticketId(ticketKey(stand('APP-9', { seats: 3 }))), 'declared seats are not part of the key');
-  assert.equal(listTickets(dir).length, 5);
-});
-
-test('freshness: a refreshed design snapshot abandons a waiting screen-check; qa-pass grants without state.json and releases on dead holder', t => {
-  const dir = seatsDir(t, 1), owner = session(t), root = scratch(t), head = 'b'.repeat(40);
-  const snapshot = path.join(root, 'qa/APP-880/design-snapshot');
-  fs.mkdirSync(path.join(snapshot, 'design'), { recursive: true });
-  fs.writeFileSync(path.join(snapshot, 'design.json'), JSON.stringify({ artboards: ['Home'] }));
-  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v1');
-  const blocker = ask(dir, stand('APP-1'), owner);
-  const check = ask(dir, { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-880', attempt: 2, head, collection: 'c-2', root }, owner);
-  const pass = ask(dir, { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-884', head, scope: 'task' }, owner);
-  assert.deepEqual([check.status, pass.status], ['waiting', 'waiting']);
-  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v2');
-  end({ ticket: blocker.id }, { dir });
-  assert.equal(status(dir, check.id).status, 'abandoned');
-  assert.equal(status(dir, pass.id).status, 'granted');
-  // Dead holder cancels a granted qa-pass ticket and frees the seat.
-  const transient = session(t);
-  end({ ticket: pass.id }, { dir });
-  const held = ask(dir, { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-885', head, scope: 'task' }, transient);
-  assert.equal(held.status, 'granted');
-  process.kill(transient.pid, 'SIGKILL');
-  for (let i = 0; i < 50; i++) {
-    try { process.kill(transient.pid, 0); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); } catch { break; }
+  for (const c of CASES.keyCases) {
+    const dir = seatsDir(t, 4);
+    const r1 = runSeats(dir, ['hold', ...patch(c.args)], { session: owner });
+    assert.equal(r1.status, EXIT.ok, `${c.name}: ${r1.stderr}`);
+    if (c.sameAs) {
+      const r2 = runSeats(dir, ['hold', ...patch(c.sameAs)], { session: owner });
+      assert.equal(r2.status, EXIT.ok, `${c.name} sameAs: ${r2.stderr}`);
+      assert.equal(ticketOf(r2.stdout), ticketOf(r1.stdout), `${c.name} dedup`);
+    }
   }
-  const next = ask(dir, { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-886', head, scope: 'task' }, owner);
-  assert.equal(next.status, 'granted');
-  assert.equal(status(dir, held.id).status, 'cancelled');
-});
 
-test('the old recipe end to end: ready without a run id, checks, stop evidence; several seats need the run id', t => {
-  const dir = seatsDir(t, 2), owner = session(t);
-  const one = ask(dir, stand('APP-1', { seats: 1 }), owner), two = ask(dir, stand('APP-2', { seats: 1 }), owner);
-  mark({ ticket: one.id, stand: 'starting', attempt: 'a1' }, { dir });
-  mark({ ticket: one.id, stand: 'ready', udid: 'U-1' }, { dir });
-  assert.throws(() => mark({ ticket: one.id, check: 'started', udid: 'U-other', evidence: 'rec' }, { dir }), /simulator U-1/);
-  assert.equal(mark({ ticket: one.id, check: 'started', udid: 'U-1', evidence: 'check-1.json' }, { dir }).code, EXIT.ok);
-  assert.equal(mark({ ticket: one.id, check: 'ended', udid: 'U-1', evidence: 'check-1.json' }, { dir }).code, EXIT.ok);
-  const partial = evidence(dir, one.id, { run: null, udid: 'U-1', checks: { groupStopped: true } });
-  assert.equal(stopped({ ticket: one.id, evidence: partial }, { dir }).code, EXIT.notConfirmed, 'a group stop alone is not a stop of the run');
-  assert.equal(status(dir, two.id).status, 'waiting');
-  const full = evidence(dir, one.id, { run: null, udid: 'U-1', checks: { groupStopped: true, portSilent: true, simulatorGone: true } });
-  assert.equal(stopped({ ticket: one.id, evidence: full }, { dir }).code, EXIT.ok);
-  assert.equal(status(dir, two.id).status, 'granted');
-  // A product with two seats and no run id: the same evidence does not return the seat.
-  const many = seatsDir(t, 2);
-  const shared = ask(many, stand('APP-3', { seats: 2 }), owner);
-  mark({ ticket: shared.id, stand: 'starting', attempt: 'a3' }, { dir: many });
-  mark({ ticket: shared.id, stand: 'ready', udid: 'U-3' }, { dir: many });
-  const same = evidence(many, shared.id, { run: null, udid: 'U-3', checks: { groupStopped: true, portSilent: true, simulatorGone: true } });
-  const result = stopped({ ticket: shared.id, evidence: same }, { dir: many });
-  assert.equal(result.code, EXIT.notConfirmed);
-  assert.equal(result.ticket.status, 'awaiting-stop');
-  assert.equal(result.ticket.seat, true);
-});
+  for (const c of CASES.configCases) {
+    const repo = scratch(t);
+    fs.mkdirSync(path.join(repo, '.agents'));
+    const cfg = path.join(repo, '.agents/mono-workflow.config.json');
+    fs.writeFileSync(cfg, JSON.stringify(expandCfg(c.config)));
+    if (c.choices) fs.writeFileSync(path.join(repo, '.agents/mono-workflow.choices.json'), JSON.stringify(expandCfg(c.choices)));
+    const dir = seatsDir(t, 4);
+    const res = runSeats(dir, ['hold', '--config', cfg, '--kind', 'stand', '--issue', 'APP-1', '--launch', 'l1'], { session: owner });
+    if (c.expect.ok) {
+      assert.equal(res.status, EXIT.ok, `${c.name}: ${res.stderr}`);
+      const shown = showTicket(dir, ticketOf(res.stdout));
+      assert.equal(shown.product, c.expect.product);
+      assert.equal(shown.productName, c.expect.productName);
+      assert.equal(shown.seats, c.expect.seats);
+    } else {
+      assert.equal(res.status, c.expect.code, `${c.name}: ${res.stderr}`);
+      assert.ok(res.stderr.includes(c.expect.match), `${c.name}: ${res.stderr}`);
+    }
+  }
+  const missingCfg = runSeats(seatsDir(t, 1), ['hold', '--config', path.join(scratch(t), 'missing.json'), '--kind', 'stand', '--issue', 'APP-1', '--launch', 'l1'], { session: owner });
+  assert.equal(missingCfg.status, EXIT.error);
+  assert.match(missingCfg.stderr, /unreadable: ENOENT/);
 
-test('verdicts and checks: UTC times, outcomes kept apart, invalid outcome refused', t => {
-  const dir = seatsDir(t, 1), owner = session(t);
-  const first = ask(dir, stand('APP-1', { seats: 1 }), owner), second = ask(dir, stand('APP-2', { seats: 1 }), owner);
-  const run = raise(dir, first.id);
-  mark({ ticket: first.id, check: 'started', udid: run.udid, evidence: 'r1' }, { dir });
-  mark({ ticket: first.id, check: 'ended', udid: run.udid, evidence: 'r1' }, { dir });
-  verdict({ ticket: first.id, outcome: 'failed' }, { dir });
-  stopRun(dir, first.id, run);
-  const run2 = raise(dir, second.id);
-  verdict({ ticket: second.id, outcome: 'stand-failure' }, { dir });
-  stopRun(dir, second.id, run2);
-  assert.throws(() => verdict({ ticket: first.id, outcome: 'maybe' }, { dir }), /--outcome/);
-  const t1 = status(dir, first.id), t2 = status(dir, second.id);
-  assert.match(t1.requestedAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
-  assert.equal(t1.checks.length, 1);
-  assert.ok(t1.checks[0].startedAt && t1.checks[0].endedAt);
-  assert.deepEqual([t1.verdicts.map(v => v.outcome), t2.verdicts.map(v => v.outcome)], [['failed'], ['stand-failure']]);
-  assert.ok(t1.evidence && t2.grantedAt >= t2.requestedAt);
-});
+  for (const c of CASES.badArgCases) {
+    const args = c.args[0] === 'hold' ? [...c.args, '--session', String(owner.pid)] : c.args;
+    const res = runSeats(seatsDir(t, 1), args);
+    assert.equal(res.status, c.code, `${c.name}: ${res.stderr}`);
+    assert.ok(res.stderr.includes(c.match), `${c.name}: ${res.stderr}`);
+  }
 
-test('environment: the first hold creates the directory; one that cannot be created is an error; a dead session pid is refused', async t => {
-  const parent = scratch(t), blocked = path.join(parent, 'file');
-  fs.writeFileSync(blocked, '');
-  const owner = session(t);
-  assert.throws(() => ask(path.join(blocked, 'sim-seats'), stand('APP-1'), owner), error => error.exitCode === EXIT.error && /cannot be created or written/.test(error.message));
-  assert.throws(() => mark({ ticket: 's-x', stand: 'starting', attempt: 'a' }, { dir: path.join(parent, 'missing') }), /hold creates it/);
-  assert.equal(simSeatsDir({ MONO_WORKFLOW_STATE_ROOT: '/state' }), '/state/sim-seats');
-  assert.equal(simSeatsDir({}), path.join(monoHome(), 'sim-seats'));
-  const dead = spawnSync(process.execPath, ['-e', '']).pid;
-  assert.throws(() => findSession(dead), /not running/);
-  assert.throws(() => request({ ...stand('APP-1'), seats: 0 }, { dir: path.join(parent, 'x'), session: owner }), /--seats/);
-});
-
-// The command line: real processes and a fake orchestrator session.
-function cli(t, dir, args, { session: owner } = {}) {
-  const env = { ...process.env, MONO_SIM_SEATS_DIR: dir, MONO_SIM_SEATS_POLL_MS: '20' };
-  const child = spawn(process.execPath, [script, ...args, ...(owner ? ['--session', String(owner.pid)] : [])], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let stdout = '', stderr = '';
-  child.stdout.on('data', data => stdout += data); child.stderr.on('data', data => stderr += data);
-  const done = new Promise(resolve => child.once('exit', code => resolve({ code, stdout, stderr })));
-  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-  return Object.assign(done, { child });
-}
-const ticketOf = out => /ticket=(\S+)/.exec(out)?.[1];
-const until = async (check, ms = 10000) => { const deadline = Date.now() + ms; while (!check()) { if (Date.now() > deadline) throw new Error('timed out'); await new Promise(resolve => setTimeout(resolve, 20)); } };
-const standArgs = (issue, ...extra) => ['hold', '--product', 'app', '--kind', 'stand', '--issue', issue, '--launch', `l-${issue}`, ...extra];
-
-test('cli: a clean machine gets its one seat with one warning; a race for the last seat has one winner', async t => {
-  const dir = seatsDir(t), owner = session(t);
-  const first = await cli(t, dir, standArgs('APP-1'), { session: owner });
-  assert.equal(first.code, EXIT.ok, first.stderr);
-  assert.match(first.stdout, /^granted ticket=s-[0-9a-f]{16} status=granted product=app issue=APP-1/);
-  assert.equal(first.stderr.match(/machine\.json missing or invalid/g)?.length, 1, 'one warning');
-  assert.ok(fs.statSync(dir).isDirectory());
-  // Two processes race for the seat after the first returns it.
-  const racers = [cli(t, dir, standArgs('APP-2'), { session: owner }), cli(t, dir, standArgs('APP-3'), { session: owner })];
-  await until(() => listTickets(dir).length === 3);
-  const ended = await cli(t, dir, ['end', '--ticket', ticketOf(first.stdout)]);
-  assert.equal(ended.code, EXIT.ok, ended.stderr);
-  const winner = await Promise.race(racers);
-  assert.equal(winner.code, EXIT.ok, `${winner.stdout}${winner.stderr}`);
-  await new Promise(resolve => setTimeout(resolve, 300));
-  const granted = listTickets(dir).filter(ticket => ticket.grantedAt);
-  assert.equal(granted.length, 2, `exactly one racer got the seat: ${JSON.stringify(listTickets(dir))}`);
-  const loser = racers.find(run => run.child.exitCode === null);
-  assert.ok(loser, 'the other racer still waits');
-});
-
-test('cli: parallel holds of one key give one ticket and one "already granted"; a second starting is "already started"', async t => {
-  // Two orchestrator sessions deliver the same event; the same session asking again is covered by the next test.
-  const dir = seatsDir(t, 2), owner = session(t), twin = session(t);
-  const runs = await Promise.all([cli(t, dir, standArgs('APP-5'), { session: owner }), cli(t, dir, standArgs('APP-5'), { session: twin })]);
-  assert.deepEqual(runs.map(run => run.code).sort(), [EXIT.ok, EXIT.alreadyGranted]);
-  assert.equal(new Set(runs.map(run => ticketOf(run.stdout))).size, 1);
-  assert.equal(listTickets(dir).length, 1);
-  const id = ticketOf(runs[0].stdout);
-  const starts = await Promise.all([cli(t, dir, ['mark', '--ticket', id, '--stand', 'starting', '--attempt', 'a1']), cli(t, dir, ['mark', '--ticket', id, '--stand', 'starting', '--attempt', 'a2'])]);
-  assert.deepEqual(starts.map(run => run.code).sort(), [EXIT.ok, EXIT.alreadyStarted]);
-  assert.equal((await cli(t, dir, ['mark', '--ticket', id, '--stand', 'starting', '--attempt', 'a1'])).code, EXIT.alreadyStarted);
-  // After starting the hold of the same key is still "already granted"; the hold exiting keeps the seat.
-  assert.equal((await cli(t, dir, standArgs('APP-5'), { session: owner })).code, EXIT.alreadyGranted);
-  assert.equal(status(dir, id).status, 'starting');
-  const file = evidence(dir, id, { attempt: status(dir, id).attempt, run: null, checks: { noRunForAttempt: true, portFree: true } });
-  const stop = await cli(t, dir, ['stopped', '--ticket', id, '--evidence', file]);
-  assert.equal(stop.code, EXIT.ok, stop.stderr);
-  assert.match(stop.stdout, /^stopped ticket=/);
-  const refused = await cli(t, dir, ['verdict', '--ticket', id, '--outcome', 'nope']);
-  assert.equal(refused.code, EXIT.usage);
-});
-
-test('cli: an invalid machine.json is one machine seat with one warning, however long the hold waits', async t => {
-  const dir = seatsDir(t, 1), owner = session(t);
-  fs.writeFileSync(path.join(dir, 'machine.json'), JSON.stringify({ seats: 'two' }));
-  const first = await cli(t, dir, standArgs('APP-1', '--seats', '3'), { session: owner });
-  assert.equal(first.code, EXIT.ok, first.stderr);
-  const second = cli(t, dir, standArgs('APP-2', '--seats', '3'), { session: owner });
-  await until(() => listTickets(dir).some(ticket => ticket.issue === 'APP-2'));
-  await new Promise(resolve => setTimeout(resolve, 300));
-  assert.equal(second.child.exitCode, null, 'the product has room, the machine has one seat');
-  second.child.kill('SIGKILL');
-  const { stderr } = await second;
-  assert.equal(stderr.match(/machine\.json missing or invalid/g)?.length, 1);
-});
-
-test('review fixes: a found run confirms a several-seat stop; check intervals pair; pinned keys; the announcing session owns the ticket', async t => {
-  const dir = seatsDir(t, 2), owner = session(t), other = session(t);
-  const shared = ask(dir, stand('APP-3', { seats: 2 }), owner);
-  mark({ ticket: shared.id, stand: 'starting', attempt: 'a3' }, { dir });
-  mark({ ticket: shared.id, stand: 'ready', udid: 'U-3' }, { dir });
-  assert.throws(() => mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r9' }, { dir }), /no check started/);
-  mark({ ticket: shared.id, check: 'started', udid: 'U-3', evidence: 'r1' }, { dir });
-  mark({ ticket: shared.id, check: 'started', udid: 'U-3', evidence: 'r1' }, { dir });
-  mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r1' }, { dir });
-  mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r1' }, { dir });
-  assert.equal(status(dir, shared.id).checks.length, 1);
-  assert.ok(status(dir, shared.id).checks[0].endedAt);
-  const found = evidence(dir, shared.id, { run: 'run-found', udid: 'U-3', checks: { runFinished: true, resourcesGone: true } });
-  assert.equal(stopped({ ticket: shared.id, evidence: found }, { dir }).code, EXIT.ok);
-  assert.equal(status(dir, shared.id).status, 'stopped');
-  assert.equal(status(dir, shared.id).evidence, found);
-  const pinned = issue => ({ product: 'app', seats: 2, kind: 'pinned', issue, head: 'd'.repeat(40), expectations: 'e', trial: 'tr-1', repo: '/r' });
-  assert.equal(ticketId(ticketKey(pinned('APP-1'))), ticketId(ticketKey(pinned('APP-2'))), 'a pinned version is keyed by SHA, expectations and trial');
-  // Session B wins the announcement of a ticket A filed: B's session owns it, A ending does not cancel it.
-  const filed = ask(dir, stand('APP-8'), owner);
-  const won = await hold(stand('APP-8'), { dir, session: { pid: other.pid, procStart: other.procStart } });
-  assert.equal(won.code, EXIT.ok);
-  assert.equal(won.ticket.id, filed.id);
-  await kill(owner);
-  assert.equal(status(dir, filed.id).status, 'granted');
-  // A reopened key is a new ticket: a late end or mark naming the old one never touches it.
-  assert.equal(end({ ticket: filed.id }, { dir }).code, EXIT.ok);
-  const reopened = ask(dir, stand('APP-8'), other);
-  assert.equal(reopened.id, `${filed.id}-2`);
-  assert.equal(reopened.status, 'granted');
-  assert.equal(end({ ticket: filed.id }, { dir }).code, EXIT.ok);
-  assert.throws(() => mark({ ticket: filed.id, stand: 'starting', attempt: 'late' }, { dir }), /cancelled/);
-  assert.equal(status(dir, reopened.id).status, 'granted');
-  assert.equal(ask(dir, stand('APP-8'), other).id, reopened.id, 'the key now names the new ticket');
-  // A retried check after the stop is recognised; a pinned version needs no issue.
-  assert.equal(mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r1' }, { dir }).code, EXIT.ok);
-  assert.doesNotThrow(() => ask(dir, { ...pinned('APP-1'), issue: undefined, repo: scratch(t) }, other));
-});
-
-test('a stale waiter neither takes a seat nor lowers its product limit', t => {
-  const tickets = [row('h', 'p', 'ready', 3, at(8, 0), 1), row('stale', 'p', 'waiting', 1, at(8, 1), 2), row('w', 'p', 'waiting', 3, at(8, 2), 3)];
-  assert.deepEqual(grant(tickets, 5, ticket => ticket.id !== 'stale'), { granted: ['w'], abandoned: ['stale'] });
-  // Through the queue: a stale screen check behind the queue does not hold back a fresh pass of the same product.
-  const dir = seatsDir(t, 3), owner = session(t), root = scratch(t), head = 'e'.repeat(40);
-  const snapshot = path.join(root, 'qa/APP-1/design-snapshot');
-  fs.mkdirSync(path.join(snapshot, 'design'), { recursive: true });
-  fs.writeFileSync(path.join(snapshot, 'design.json'), JSON.stringify({ artboards: ['Home'] }));
-  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v2');
-  const holder = ask(dir, stand('APP-9', { seats: 3 }), owner);
-  const stale = ask(dir, { product: 'app', seats: 1, kind: 'screen-check', issue: 'APP-1', attempt: 1, head, collection: 'new', design: 'stale-digest', root }, owner);
-  assert.equal(stale.status, 'abandoned');
-  assert.equal(ask(dir, stand('APP-2', { seats: 3 }), owner).status, 'granted');
-  assert.equal(status(dir, holder.id).status, 'granted');
-});
-
-test('race: two processes for the last seat, many times, always exactly one winner', async t => {
-  const owner = session(t);
-  for (let round = 0; round < 8; round++) {
-    const dir = seatsDir(t, 1);
-    const racers = [cli(t, dir, standArgs(`APP-${round}1`), { session: owner }), cli(t, dir, standArgs(`APP-${round}2`), { session: owner })];
-    const first = await Promise.race(racers);
-    assert.equal(first.code, EXIT.ok, `${first.stdout}${first.stderr}`);
-    await until(() => listTickets(dir).length === 2);
-    await new Promise(resolve => setTimeout(resolve, 100));
-    assert.equal(listTickets(dir).filter(ticket => ticket.grantedAt).length, 1, `round ${round}: one grant`);
-    assert.equal(racers.filter(run => run.child.exitCode === null).length, 1, `round ${round}: the other waits`);
-    for (const run of racers) run.child.kill('SIGKILL');
+  for (const c of CASES.stopEvidenceCases) {
+    const dir = seatsDir(t, 2);
+    const h = runSeats(dir, standArgs('APP-1', '--seats', String(c.seats)), { session: owner });
+    const id = ticketOf(h.stdout);
+    assert.equal(runSeats(dir, ['mark', '--ticket', id, '--stand', 'starting', '--attempt', 'a1']).status, EXIT.ok);
+    if (c.stage === 'ready-no-run') assert.equal(runSeats(dir, ['mark', '--ticket', id, '--stand', 'ready', '--udid', 'U-1']).status, EXIT.ok);
+    if (c.stage === 'ready-with-run') assert.equal(runSeats(dir, ['mark', '--ticket', id, '--stand', 'ready', '--udid', 'U-1', '--run', 'run-1']).status, EXIT.ok);
+    const s = runSeats(dir, ['stopped', '--ticket', id, '--evidence', evidence(dir, id, c.evidence)]);
+    assert.equal(s.status, c.expectCode, `${c.name}: ${s.stdout}${s.stderr}`);
+    if (c.match) assert.ok(s.stdout.includes(c.match), `${c.name}: ${s.stdout}`);
   }
 });
 
-test('crash: a process killed inside a transaction leaves the queue as it was, and the queue goes on', async t => {
-  const dir = seatsDir(t, 1), owner = session(t);
-  const before = ask(dir, stand('APP-1'), owner);
-  const code = `import(${JSON.stringify(script)}).then(({ request, txHooks }) => {
-    txHooks.beforeCommit = () => { require('node:fs').writeSync(1, 'in-tx\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); };
-    request(${JSON.stringify(stand('APP-2'))}, { dir: ${JSON.stringify(dir)}, session: ${JSON.stringify({ pid: owner.pid, procStart: owner.procStart })} });
-  });`;
-  const child = spawn(process.execPath, ['--input-type=commonjs', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] });
-  t.after(() => { try { child.kill('SIGKILL'); } catch {} });
-  await new Promise((resolve, reject) => { child.stdout.on('data', data => { if (String(data).includes('in-tx')) resolve(); }); child.once('exit', () => reject(new Error('child exited before its transaction'))); });
-  const gone = new Promise(resolve => child.once('exit', resolve));
-  child.kill('SIGKILL'); await gone;
-  // Nothing of the killed transaction is visible: no ticket; the database is usable at once.
-  assert.deepEqual(listTickets(dir).map(ticket => ticket.issue), ['APP-1']);
-  assert.equal(end({ ticket: before.id }, { dir }).code, EXIT.ok);
-  const next = ask(dir, stand('APP-2'), owner);
-  assert.equal(next.status, 'granted');
-  assert.equal(status(dir, before.id).status, 'cancelled');
-  assert.ok(fs.existsSync(databaseFile(dir)));
-});
+test('lifecycle: AE1/AE2/AE3, U3 dead sessions, U7 continuation auto, verdicts, checks, and status lines', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const owner = session(t), dying = session(t), crashed = session(t);
 
-test('round 3: a lost grant line is recovered by the same session; verdicts are idempotent; zombie and dead sessions; an unwritable directory', async t => {
-  const dir = seatsDir(t, 2), owner = session(t), other = session(t);
-  const asOwner = { pid: owner.pid, procStart: owner.procStart }, asOther = { pid: other.pid, procStart: other.procStart };
-  // The first hold announced the grant and died before printing it: the same session gets it again, another does not.
-  const first = await hold(stand('APP-1'), { dir, session: asOwner });
-  assert.equal(first.code, EXIT.ok);
-  assert.equal((await hold(stand('APP-1'), { dir, session: asOwner })).code, EXIT.ok);
-  assert.equal((await hold(stand('APP-1'), { dir, session: asOther })).code, EXIT.alreadyGranted);
-  mark({ ticket: first.ticket.id, stand: 'starting', attempt: 'a1' }, { dir });
-  assert.equal((await hold(stand('APP-1'), { dir, session: asOwner })).code, EXIT.alreadyGranted, 'after starting nobody gets the launch again');
-  // A repeated verdict is one entry; a verdict with its own id is another.
-  verdict({ ticket: first.ticket.id, outcome: 'failed' }, { dir });
-  verdict({ ticket: first.ticket.id, outcome: 'failed' }, { dir });
-  verdict({ ticket: first.ticket.id, outcome: 'failed', id: 'v2' }, { dir });
-  verdict({ ticket: first.ticket.id, outcome: 'failed', id: 'v2' }, { dir });
-  assert.equal(status(dir, first.ticket.id).verdicts.length, 2);
-  // An exited but unreaped session (a zombie) is dead: its waiting ticket is cancelled.
-  const parent = spawn('/bin/sh', ['-c', 'sleep 0.1 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
-  t.after(() => { try { parent.kill('SIGKILL'); } catch {} });
-  const zombie = Number(await new Promise(resolve => parent.stdout.once('data', data => resolve(String(data).trim()))));
-  await until(() => { try { return execFileSync('ps', ['-o', 'stat=', '-p', String(zombie)], { encoding: 'utf8' }).trim().startsWith('Z'); } catch { return false; } });
-  assert.equal(ask(dir, stand('APP-2'), { pid: zombie, procStart: processStartEpoch(zombie) }).status, 'cancelled');
-  // A request whose session is already gone is never granted.
-  const dead = spawnSync(process.execPath, ['-e', '']).pid;
-  assert.equal(request(stand('APP-3'), { dir, session: { pid: dead, procStart: null } }).status, 'cancelled');
-  // A directory that cannot be written refuses every transition.
-  fs.chmodSync(dir, 0o500);
-  t.after(() => { try { fs.chmodSync(dir, 0o700); } catch {} });
-  assert.throws(() => verdict({ ticket: first.ticket.id, outcome: 'passed' }, { dir }), /cannot be written/);
-  fs.chmodSync(dir, 0o700);
-});
-
-test('cli: an unwritable state root fails hold with an error and grants nothing', async t => {
-  const parent = scratch(t), owner = session(t);
-  fs.writeFileSync(path.join(parent, 'root'), '');
-  const result = await cli(t, path.join(parent, 'root', 'sim-seats'), standArgs('APP-1'), { session: owner });
-  assert.equal(result.code, EXIT.error);
-  assert.match(result.stderr, /cannot be created or written/);
-  assert.equal(result.stdout, '');
-});
-
-test('host slots keep their own directory', () => {
-  assert.notEqual(simSeatsDir({ MONO_WORKFLOW_STATE_ROOT: '/s' }), path.join('/s', 'host-slots'));
-  execFileSync(process.execPath, ['--check', script]);
-});
-
-// MONO-527: the waiting line, the trial of seats and its summary.
-const app = (issue, extra = {}) => stand(issue, { productName: 'App', ...extra });
-const other = (product, issue) => ({ product, productName: product.toUpperCase(), seats: 1, kind: 'stand', issue, launch: `launch-${issue}` });
-const LINE = 'ждёт места для проверки на симуляторе';
-
-test('status: AE2 a full product, R3 a free product on a full machine, AE4 after Y starts, queue order', t => {
-  const owner = session(t);
-  // AE2: 2 of 2 held by APP-884 and APP-880, APP-882 and APP-883 wait.
-  const full = seatsDir(t, 2);
-  const a = ask(full, app('APP-884'), owner), b = ask(full, app('APP-880'), owner);
-  raise(full, a.id); raise(full, b.id);
-  ask(full, app('APP-882'), owner); ask(full, app('APP-883'), owner);
-  assert.deepEqual(statusLines({}, { dir: full }), [
+  // AE2 + status lines + U3 session death
+  const dir = seatsDir(t, 2);
+  const a = ticketOf(runSeats(dir, standArgs('APP-884', '--seats', '2'), { session: owner }).stdout);
+  const b = ticketOf(runSeats(dir, standArgs('APP-880', '--seats', '2'), { session: owner }).stdout);
+  const runA = raise(dir, a);
+  raise(dir, b);
+  const w882 = startSeats(t, dir, standArgs('APP-882', '--seats', '2'), { session: owner });
+  await until(() => readTickets(dir).length === 3);
+  const w883 = startSeats(t, dir, standArgs('APP-883', '--seats', '2'), { session: owner });
+  await until(() => readTickets(dir).length === 4);
+  const st = runSeats(dir, ['status']);
+  assert.equal(st.status, EXIT.ok);
+  assert.equal(st.stdout, [
     `\`APP-882\` ${LINE}: места App 2 из 2 (\`APP-884\`, \`APP-880\`), машина 2 из 2; первая в очереди`,
     `\`APP-883\` ${LINE}: места App 2 из 2 (\`APP-884\`, \`APP-880\`), машина 2 из 2; вторая в очереди`,
-  ]);
-  // R3: the product's seats are free, the machine is held by other products' tasks.
-  const busy = seatsDir(t, 2);
-  raise(busy, ask(busy, other('x', 'X-1'), owner).id); raise(busy, ask(busy, other('y', 'Y-1'), owner).id);
-  ask(busy, app('APP-882'), owner);
-  assert.deepEqual(statusLines({}, { dir: busy }), [`\`APP-882\` ${LINE}: места App 0 из 2, машина 2 из 2 (\`X-1\`, \`Y-1\`); первая в очереди`]);
-  assert.deepEqual(statusLines({ product: 'x' }, { dir: busy }), [], '--product keeps only that product\'s lines');
-  assert.equal(statusLines({ product: 'app' }, { dir: busy }).length, 1);
-  // AE4: machine 3, X has one seat held by X-1; after Y starts X-2 still waits.
-  const ae4 = seatsDir(t, 3);
-  raise(ae4, ask(ae4, other('x', 'X-1'), owner).id);
-  ask(ae4, other('x', 'X-2'), owner);
-  const y = ask(ae4, other('y', 'Y-1'), owner);
-  assert.equal(y.status, 'granted');
-  raise(ae4, y.id);
-  assert.deepEqual(statusLines({}, { dir: ae4 }), [`\`X-2\` ${LINE}: места X 1 из 1 (\`X-1\`), машина 2 из 3; первая в очереди`]);
+    '',
+  ].join('\n'));
+  assert.equal(stopRun(dir, a, runA).status, EXIT.ok);
+  assert.equal((await w882).status, EXIT.ok);
+  assert.equal(w883.child.exitCode, null);
+  await killWait(w883.child);
+
+  // U3: dying before starting cancels; crashing after starting keeps seat as awaiting-stop
+  const u3 = seatsDir(t, 1);
+  const lost = ticketOf(runSeats(u3, standArgs('APP-3', '--seats', '1'), { session: dying }).stdout);
+  await killWait(dying);
+  const next = runSeats(u3, standArgs('APP-4', '--seats', '1'), { session: crashed });
+  assert.equal(next.status, EXIT.ok);
+  assert.equal(showTicket(u3, lost).status, 'cancelled');
+  const heldId = ticketOf(next.stdout);
+  assert.equal(runSeats(u3, ['mark', '--ticket', heldId, '--stand', 'starting', '--attempt', 'a4']).status, EXIT.ok);
+  await killWait(crashed);
+  const aw = showTicket(u3, heldId);
+  assert.equal(aw.status, 'awaiting-stop');
+  assert.match(aw.awaitingStop.reason, /session ended after stand starting/);
+  assert.equal(runSeats(u3, ['end', '--ticket', heldId]).status, EXIT.notConfirmed);
+  assert.match(runSeats(u3, ['status']).stdout, /`APP-4` ждёт подтверждения остановки: прогон не назван \(попытка `a4`\), место App занято с \d{2}\.\d{2}\.\d{4} \d{2}:\d{2} UTC/);
+
+  // U7: continuation auto + check intervals + verdicts + closed exit 6
+  const u7 = seatsDir(t, 1);
+  const head = 'c'.repeat(40);
+  const passArgs = ['hold', '--product', 'app', '--seats', '1', '--kind', 'qa-pass', '--issue', 'APP-1', '--head', head, '--scope', 'task', '--continuation', 'auto'];
+  const c0 = ticketOf(runSeats(u7, passArgs, { session: owner }).stdout);
+  const r0 = raise(u7, c0);
+  assert.equal(runSeats(u7, ['mark', '--ticket', c0, '--check', 'started', '--udid', r0.udid, '--evidence', 'rec1']).status, EXIT.ok);
+  assert.equal(runSeats(u7, ['mark', '--ticket', c0, '--check', 'ended', '--udid', r0.udid, '--evidence', 'rec1']).status, EXIT.ok);
+  assert.equal(runSeats(u7, ['verdict', '--ticket', c0, '--outcome', 'paused', '--id', 'p1']).status, EXIT.ok);
+  assert.equal(runSeats(u7, ['verdict', '--ticket', c0, '--outcome', 'paused', '--id', 'p1']).status, EXIT.ok);
+  assert.equal(stopRun(u7, c0, r0).status, EXIT.ok);
+  const c1 = ticketOf(runSeats(u7, passArgs, { session: owner }).stdout);
+  assert.notEqual(c1, c0);
+  const r1 = raise(u7, c1);
+  assert.equal(runSeats(u7, ['verdict', '--ticket', c1, '--outcome', 'passed']).status, EXIT.ok);
+  assert.equal(stopRun(u7, c1, r1).status, EXIT.ok);
+  assert.equal(runSeats(u7, passArgs, { session: owner }).status, EXIT.closed);
+  const t0 = showTicket(u7, c0);
+  assert.match(t0.requestedAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  assert.equal(t0.verdicts.length, 1);
+  assert.equal(t0.checks.length, 1);
 });
 
-test('status: declared seats that differ are shown; a stop not confirmed has its own line; no directory prints nothing', t => {
-  const owner = session(t), dir = seatsDir(t, 3);
-  const a = ask(dir, app('APP-1', { seats: 3 }), owner);
-  raise(dir, a.id);
-  const narrow = ask(dir, app('APP-2', { seats: 1 }), owner);
-  assert.deepEqual(statusLines({}, { dir }), [`\`APP-2\` ${LINE}: места App 1 из 1 (\`APP-1\`), машина 1 из 3; первая в очереди; места App объявлены по-разному (1, 3), действует 1`]);
-  end({ ticket: narrow.id }, { dir });
-  // The holder's stop is not confirmed: the seat stays held and the line names the run, the task and the time.
-  const since = () => new Date(Date.UTC(2026, 10, 26, 14, 5));
-  assert.equal(end({ ticket: a.id }, { dir, now: since }).code, EXIT.notConfirmed);
-  const stuck = ask(dir, app('APP-3', { seats: 3, launch: 'l3' }), owner);
-  mark({ ticket: stuck.id, stand: 'starting', attempt: 'a3' }, { dir });
-  end({ ticket: stuck.id }, { dir, now: since });
-  const lines = statusLines({}, { dir });
-  assert.ok(lines.includes(`\`APP-1\` ждёт подтверждения остановки: прогон \`run-${a.id}\`, место App занято с 26.11.2026 14:05 UTC`), lines.join('\n'));
-  assert.ok(lines.includes('`APP-3` ждёт подтверждения остановки: прогон не назван (попытка `a3`), место App занято с 26.11.2026 14:05 UTC'), lines.join('\n'));
-  assert.deepEqual(statusLines({ product: 'x' }, { dir }), []);
-  const none = path.join(scratch(t), 'sim-seats');
-  assert.deepEqual(statusLines({}, { dir: none }), []);
-  assert.equal(fs.existsSync(none), false, 'status never creates the directory');
-  // Differing declarations are shown even when nobody waits.
-  const held = seatsDir(t, 3);
-  ask(held, app('APP-7', { seats: 3 }), owner); ask(held, app('APP-8', { seats: 2 }), owner);
-  assert.deepEqual(statusLines({ product: 'app' }, { dir: held }), ['Места App объявлены по-разному (2, 3), действует 2']);
-  // A display value stays on one line and cannot close its quote.
-  ask(held, { product: 'app', productName: 'App\nTwo', seats: 1, kind: 'stand', label: 'two\nlines `x`', launch: 'lx' }, owner);
-  const quoted = statusLines({}, { dir: held });
-  assert.equal(quoted.length, 1);
-  assert.ok(quoted[0].startsWith("`two lines 'x'` ждёт места"), quoted[0]);
-  assert.match(quoted[0], /места App Two \d из 1/);
-});
+test('concurrency, machine.json warnings, freshness, zombie/dead sessions, chmod 0500, and env vars', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const owner = session(t), twin = session(t);
 
-test('cli: status lines and empty directory', async t => {
-  const dir = seatsDir(t, 1), owner = session(t);
-  const held = ask(dir, app('APP-1'), owner);
-  raise(dir, held.id);
-  ask(dir, app('APP-2'), owner);
-  const lines = await cli(t, dir, ['status', '--product', 'app']);
-  assert.equal(lines.code, EXIT.ok, lines.stderr);
-  assert.equal(lines.stdout, `\`APP-2\` ${LINE}: места App 1 из 2, машина 1 из 1 (\`APP-1\`); первая в очереди\n`);
-  assert.equal((await cli(t, dir, ['status'])).stdout, lines.stdout);
-  const empty = await cli(t, path.join(scratch(t), 'sim-seats'), ['status']);
-  assert.deepEqual([empty.code, empty.stdout], [EXIT.ok, '']);
-});
-
-// MONO-528: the product declares its seats (qa.seats) and the host rule takes a seat before every mobile stand.
-const mobileRecipe = { mode: 'mobile', install: [], start: 'stand up --port $QA_PORT', ready: { command: 'stand ready', identity: 'run id and udid' },
-  data: { source: 'synthetic', description: 'Synthetic stand data' }, forbiddenActions: ['No real data writes'] };
-function productConfig(t, { projectName = 'Example Ledger', qa = mobileRecipe, dispatch } = {}) {
-  const repo = scratch(t);
-  fs.mkdirSync(path.join(repo, '.agents'));
-  const file = path.join(repo, '.agents/mono-workflow.config.json');
-  fs.writeFileSync(file, JSON.stringify({ projectName, ...(qa ? { qa } : {}), ...(dispatch ? { orchestration: { dispatch } } : {}) }));
-  return file;
-}
-// Every file under a host root with its bytes: waiting for a seat must leave it as it was.
-const tree = dir => fs.readdirSync(dir, { recursive: true }).sort().map(name => {
-  const file = path.join(dir, name);
-  return fs.statSync(file).isFile() ? `${name}:${fs.readFileSync(file, 'base64')}` : `${name}/`;
-});
-
-test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.seats, absent = 1; web, terminal and bad configs are refused', t => {
-  for (const [config, expected] of [[{ projectName: 'Example Ledger' }, 'example-ledger'], [{ projectName: ' Example  App 2 ' }, 'example-app-2'],
-    [{ projectName: 'Example', orchestration: { dispatch: { product: 'ledger' } } }, 'ledger'], [{ projectName: '!!!' }, null],
-    [{ projectName: 'Example', orchestration: { dispatch: { product: 'Bad Slug' } } }, null], [{}, null]])
-    assert.equal(productId(config), expected, JSON.stringify(config));
-  assert.deepEqual(configRequest(productConfig(t)), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 });
-  assert.deepEqual(configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 3 }, dispatch: { product: 'ledger' } })), { product: 'ledger', productName: 'Example Ledger', seats: 3 });
-  // A registry record counts by the mode of its section: the pack's own record is terminal; no recipe takes no seat.
-  assert.throws(() => configRequest(productConfig(t, { projectName: 'Mono', qa: null })), /qa.mode terminal takes no simulator seat/);
-  assert.throws(() => configRequest(productConfig(t, { qa: null })), /no QA recipe with a mode/);
-  // MONO-532 (U9): the recipe is read as the QA host reads it, with a recipe the pack wrote into the choices file;
-  // the declared seats stay the main file's (a choices file never changes them).
-  const main = productConfig(t, { qa: { ...mobileRecipe, seats: 2 } });
-  fs.writeFileSync(path.join(path.dirname(main), 'mono-workflow.choices.json'), JSON.stringify({ qa: { ...mobileRecipe, seats: 5 } }));
-  assert.deepEqual(configRequest(main), { product: 'example-ledger', productName: 'Example Ledger', seats: 2 });
-  const composed = productConfig(t, { qa: null });
-  fs.writeFileSync(path.join(path.dirname(composed), 'mono-workflow.choices.json'), JSON.stringify({ qa: mobileRecipe }));
-  assert.deepEqual(configRequest(composed), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 });
-  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'web' } })), /qa.mode web takes no simulator seat/);
-  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'terminal', start: 'node cli.mjs' } })), /qa.mode terminal takes no simulator seat/);
-  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'macos', start: 'xcodebuild test' } })), /qa.mode macos takes no simulator seat/);
-  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 0 } })), /seats must be a whole number/);
-  assert.throws(() => configRequest(productConfig(t, { projectName: '!!!' })), /no product id/);
-  assert.throws(() => configRequest(path.join(scratch(t), 'missing.json')), /unreadable: ENOENT/);
-});
-
-test('MONO-528 AE3 and the rule: one seat without qa.seats; the second pass waits before it starts, spends nothing, and starts after the stop (old recipe, S12)', async t => {
-  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), config = productConfig(t), head = 'a'.repeat(40);
-  fs.writeFileSync(path.join(root, 'attempts.json'), JSON.stringify({ 'APP-1': 1, 'APP-2': 1 }));
-  const pass = issue => ['hold', '--config', config, '--kind', 'qa-pass', '--issue', issue, '--head', head, '--scope', 'task', '--continuation', 'auto'];
-  const first = await cli(t, dir, pass('APP-1'), { session: owner });
-  assert.equal(first.code, EXIT.ok, first.stderr);
-  assert.match(first.stdout, /^granted ticket=\S+ status=granted product=example-ledger issue=APP-1/);
-  assert.equal((await cli(t, dir, [...pass('APP-1'), '--seats', '2'], { session: owner })).code, EXIT.usage, '--config replaces --seats');
-  const before = tree(root);
-  const second = cli(t, dir, pass('APP-2'), { session: owner });
-  await until(() => listTickets(dir).length === 2);
-  await new Promise(resolve => setTimeout(resolve, 300));
-  assert.equal(second.child.exitCode, null, 'no grant: the host does not launch the tester');
-  assert.deepEqual(statusLines({}, { dir }), [`\`APP-2\` ${LINE}: места Example Ledger 1 из 1 (\`APP-1\`), машина 1 из 2; первая в очереди`]);
-  assert.deepEqual(tree(root), before, 'waiting writes nothing under the host root');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'attempts.json'), 'utf8'))['APP-2'], 1, 'no attempt');
-  // The holder runs an old recipe: ready without a run id; the stop by group, port and simulator (one product seat).
-  const id = ticketOf(first.stdout);
-  assert.equal((await cli(t, dir, ['mark', '--ticket', id, '--stand', 'starting', '--attempt', 'start-1'])).code, EXIT.ok);
-  assert.equal((await cli(t, dir, ['mark', '--ticket', id, '--stand', 'ready', '--udid', 'SIM-1'])).code, EXIT.ok);
-  assert.equal((await cli(t, dir, ['verdict', '--ticket', id, '--outcome', 'passed'])).code, EXIT.ok);
-  const partial = evidence(dir, id, { run: null, udid: 'SIM-1', checks: { groupStopped: true } });
-  assert.equal((await cli(t, dir, ['stopped', '--ticket', id, '--evidence', partial])).code, EXIT.notConfirmed, 'the group stop alone keeps the seat');
-  assert.equal(second.child.exitCode, null);
-  const proof = evidence(dir, id, { run: null, udid: 'SIM-1', checks: { groupStopped: true, portSilent: true, simulatorGone: true } });
-  assert.equal((await cli(t, dir, ['stopped', '--ticket', id, '--evidence', proof])).code, EXIT.ok);
-  const granted = await second;
-  assert.equal(granted.code, EXIT.ok, granted.stderr);
-  assert.match(granted.stdout, /^granted .*issue=APP-2/);
-});
-
-test('MONO-528 rule: only the machine is full; the line names the machine holders and the pass starts after their stop', async t => {
-  const dir = seatsDir(t, 1), owner = session(t), config = productConfig(t, { qa: { ...mobileRecipe, seats: 2 } });
-  const zeta = ask(dir, { product: 'zeta', productName: 'Zeta', seats: 1, kind: 'stand', issue: 'ZETA-1', launch: 'z-1' }, owner);
-  const run = raise(dir, zeta.id);
-  const waiting = cli(t, dir, ['hold', '--config', config, '--kind', 'stand', '--issue', 'APP-7', '--launch', 'l-7'], { session: owner });
-  await until(() => statusLines({}, { dir }).length === 1);
-  assert.deepEqual(statusLines({}, { dir }), [`\`APP-7\` ${LINE}: места Example Ledger 0 из 2, машина 1 из 1 (\`ZETA-1\`); первая в очереди`]);
+  // Missing machine.json -> 1 seat + 1 warning; invalid machine.json -> 1 warning even while waiting
+  const cleanDir = seatsDir(t);
+  const first = runSeats(cleanDir, standArgs('APP-1', '--seats', '3'), { session: owner });
+  assert.equal(first.status, EXIT.ok, first.stderr);
+  assert.equal(first.stderr.match(/machine\.json missing or invalid/g)?.length, 1);
+  fs.writeFileSync(path.join(cleanDir, 'machine.json'), JSON.stringify({ seats: 'two' }));
+  const waiting = startSeats(t, cleanDir, standArgs('APP-2', '--seats', '3'), { session: owner });
+  await until(() => readTickets(cleanDir).length === 2);
+  await new Promise(r => setTimeout(r, 150));
   assert.equal(waiting.child.exitCode, null);
-  stopRun(dir, zeta.id, run);
-  const done = await waiting;
-  assert.equal(done.code, EXIT.ok, done.stderr);
-  assert.match(done.stdout, /product=example-ledger issue=APP-7/);
-});
+  await killWait(waiting.child);
+  assert.equal((await waiting).stderr.match(/machine\.json missing or invalid/g)?.length, 1);
 
-test('MONO-528 U7: a repeated event, a pause, the seat to another task, the continuation waits by its own request time', async t => {
-  const dir = seatsDir(t, 1), owner = session(t), head = 'c'.repeat(40);
-  const passOf = (issue, continuation = 'auto') => ({ product: 'app', productName: 'App', seats: 1, kind: 'qa-pass', issue, head, scope: 'task', continuation });
-  const options = { dir, session: owner, pollMs: 10 };
-  const first = await hold(passOf('APP-1'), options);
-  assert.equal(first.code, EXIT.ok);
-  // The event is delivered again by the same session: the same ticket; `stand starting` is the one launch gate.
-  const again = await hold(passOf('APP-1'), options);
-  assert.equal(again.ticket.id, first.ticket.id);
-  const other = ask(dir, passOf('APP-2'), owner);
-  assert.equal(other.status, 'waiting');
-  const run = raise(dir, first.ticket.id);
-  assert.equal(mark({ ticket: first.ticket.id, stand: 'starting', attempt: 'again' }, { dir }).code, EXIT.alreadyStarted, 'a repeat raises no second stand');
-  // The pass pauses (a stand failure, a limit or sleep): the verdict `paused`, then the seat returns by the stop.
-  assert.equal(verdict({ ticket: first.ticket.id, outcome: 'paused', id: 'pause-1' }, { dir }).code, EXIT.ok);
-  assert.equal(verdict({ ticket: first.ticket.id, outcome: 'paused', id: 'pause-1' }, { dir }).code, EXIT.ok);
-  assert.equal(stopRun(dir, first.ticket.id, run).code, EXIT.ok);
-  assert.equal(status(dir, other.id).status, 'granted', 'the seat goes to the task that waited');
-  // The continuation is a new ticket with its own request time; it waits behind the holder, no priority.
-  const continuation = ask(dir, passOf('APP-1'), owner);
-  assert.notEqual(continuation.id, first.ticket.id);
-  assert.equal(continuation.status, 'waiting');
-  assert.ok(continuation.requestedAt >= other.requestedAt);
-  assert.equal(ask(dir, passOf('APP-1'), owner).id, continuation.id, 'a repeated continuation event is the same ticket');
-  assert.equal(ask(dir, passOf('APP-1', 1), owner).id, continuation.id, 'auto numbered it 1');
-  assert.deepEqual(statusLines({}, { dir }), [`\`APP-1\` ${LINE}: места App 1 из 1 (\`APP-2\`), машина 1 из 1; первая в очереди`]);
-  stopRun(dir, other.id, raise(dir, other.id));
-  assert.equal(status(dir, continuation.id).status, 'granted');
-  let app1 = listTickets(dir).filter(ticket => ticket.issue === 'APP-1').sort((a, b) => a.seq - b.seq);
-  assert.equal(app1.filter(ticket => ticket.startingAt).length, 1, 'one stand so far: the continuation has not started');
-  assert.deepEqual(app1.flatMap(ticket => ticket.verdicts.map(v => v.outcome)), ['paused']);
-  assert.deepEqual(app1.map(ticket => ticket.key.continuation), [0, 1]);
-  // The continuation finishes: a late repeat of the event files nothing and launches nothing (closed).
-  const runC = raise(dir, continuation.id);
-  verdict({ ticket: continuation.id, outcome: 'passed' }, { dir });
-  stopRun(dir, continuation.id, runC);
-  const late = await hold(passOf('APP-1'), options);
-  assert.deepEqual([late.code, late.ticket.id], [EXIT.closed, continuation.id]);
-  assert.equal(listTickets(dir).filter(ticket => ticket.issue === 'APP-1').length, 2);
-  assert.throws(() => ask(dir, passOf('APP-1', 'later'), owner), /--continuation must be auto or an integer/);
-});
+  // Parallel holds of one key (0 + 3) and parallel starting (0 + 4) + same-session recovery
+  const parDir = seatsDir(t, 2);
+  const [p1, p2] = await Promise.all([
+    startSeats(t, parDir, standArgs('APP-5'), { session: owner }),
+    startSeats(t, parDir, standArgs('APP-5'), { session: twin }),
+  ]);
+  assert.deepEqual([p1.status, p2.status].sort(), [EXIT.ok, EXIT.alreadyGranted]);
+  const pid = ticketOf(p1.stdout);
+  assert.equal(pid, ticketOf(p2.stdout));
+  const winnerSession = p1.status === EXIT.ok ? owner : twin;
+  assert.equal(runSeats(parDir, standArgs('APP-5'), { session: winnerSession }).status, EXIT.ok);
+  const [s1, s2] = await Promise.all([
+    startSeats(t, parDir, ['mark', '--ticket', pid, '--stand', 'starting', '--attempt', 'a1']),
+    startSeats(t, parDir, ['mark', '--ticket', pid, '--stand', 'starting', '--attempt', 'a2']),
+  ]);
+  assert.deepEqual([s1.status, s2.status].sort(), [EXIT.ok, EXIT.alreadyStarted]);
+  assert.equal(runSeats(parDir, standArgs('APP-5'), { session: winnerSession }).status, EXIT.alreadyGranted);
 
-test('MONO-528 S6: repeated delivery of screen-check and qa-pass deduplicates without qa/state.json or screen-check-request.json', async t => {
-  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = 'd'.repeat(40);
-  const collectionId = `preflight-collect:${head}:1`;
-  const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-3', attempt: 1, head, collection: collectionId, root };
-  const pass = { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-4', head, scope: 'project' };
-  const options = { dir, session: owner, pollMs: 10 };
-  // A repeated delivery of each event: one ticket, one stand, one verdict.
-  for (const input of [check, pass]) {
-    const one = await hold(input, options), two = await hold(input, options);
-    assert.deepEqual([one.code, two.code, one.ticket.id], [EXIT.ok, EXIT.ok, two.ticket.id], input.kind);
-    raise(dir, one.ticket.id);
-    assert.equal(mark({ ticket: one.ticket.id, stand: 'starting', attempt: 'second' }, { dir }).code, EXIT.alreadyStarted);
-    verdict({ ticket: one.ticket.id, outcome: 'passed', id: `v-${input.kind}` }, { dir });
-    verdict({ ticket: one.ticket.id, outcome: 'passed', id: `v-${input.kind}` }, { dir });
+  // Race for last seat (6 rounds): always exactly 1 winner
+  for (let round = 0; round < 6; round++) {
+    const rdir = seatsDir(t, 1);
+    const racers = [
+      startSeats(t, rdir, standArgs(`APP-${round}1`), { session: owner }),
+      startSeats(t, rdir, standArgs(`APP-${round}2`), { session: owner }),
+    ];
+    const winner = await Promise.race(racers);
+    assert.equal(winner.status, EXIT.ok, winner.stderr);
+    await until(() => readTickets(rdir).length === 2);
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(readTickets(rdir).filter(tk => tk.grantedAt).length, 1);
+    for (const r of racers) await killWait(r.child);
   }
-  const all = listTickets(dir);
-  for (const kind of ['screen-check', 'qa-pass']) {
-    const mine = all.filter(ticket => ticket.kind === kind);
-    assert.deepEqual([mine.length, mine.filter(t => t.startingAt).length, mine.flatMap(t => t.verdicts).length], [1, 1, 1], kind);
-  }
-  // The continuation of a check by items keeps its own ticket and grants once a seat frees.
-  const continued = ask(dir, { ...check, continuation: 1 }, owner);
-  assert.equal(continued.status, 'waiting');
-  for (const ticket of listTickets(dir).filter(ticket => ticket.status === 'ready')) stopRun(dir, ticket.id, { run: ticket.run, udid: ticket.udid });
-  assert.equal(status(dir, continued.id).status, 'granted');
-  // Replayed `--continuation auto` finds the event's latest ticket and launches nothing new.
-  assert.equal(ask(dir, { ...check, continuation: 'auto' }, owner).id, continued.id);
-  const done = listTickets(dir).find(ticket => ticket.kind === 'screen-check' && ticket.key.continuation === 0);
-  assert.equal(done.status, 'stopped');
-  assert.equal(listTickets(dir).filter(ticket => ticket.kind === 'screen-check').length, 2);
+
+  // Freshness (screen-check design snapshot change -> abandoned 5)
+  const fdir = seatsDir(t, 1), root = scratch(t);
+  const snap = path.join(root, 'qa/APP-880/design-snapshot');
+  fs.mkdirSync(path.join(snap, 'design'), { recursive: true });
+  fs.writeFileSync(path.join(snap, 'design.json'), JSON.stringify({ artboards: ['Home'] }));
+  fs.writeFileSync(path.join(snap, 'design/home.png'), 'v1');
+  const blocker = ticketOf(runSeats(fdir, standArgs('APP-1'), { session: owner }).stdout);
+  const sc = startSeats(t, fdir, ['hold', '--product', 'app', '--seats', '1', '--kind', 'screen-check', '--issue', 'APP-880', '--attempt', '1', '--head', 'b'.repeat(40), '--collection', 'c-1', '--root', root], { session: owner });
+  await until(() => readTickets(fdir).length === 2);
+  fs.writeFileSync(path.join(snap, 'design/home.png'), 'v2');
+  assert.equal(runSeats(fdir, ['end', '--ticket', blocker]).status, EXIT.ok);
+  assert.equal((await sc).status, EXIT.abandoned);
+
+  // Zombie session is dead; chmod 0500 refuses transitions; status on empty dir creates nothing; MONO_WORKFLOW_STATE_ROOT works
+  const zParent = spawn('/bin/sh', ['-c', 'sleep 0.05 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  started.add(zParent);
+  t.after(() => { try { zParent.kill('SIGKILL'); } catch {} });
+  const zPid = Number(await new Promise(resolve => zParent.stdout.once('data', d => resolve(String(d).trim()))));
+  await until(() => { try { return execFileSync('ps', ['-o', 'stat=', '-p', String(zPid)], { encoding: 'utf8' }).trim().startsWith('Z'); } catch { return false; } });
+  assert.equal(runSeats(fdir, [...standArgs('APP-Z'), '--session', String(zPid)]).status, EXIT.error);
+
+  fs.chmodSync(fdir, 0o500);
+  t.after(() => { try { fs.chmodSync(fdir, 0o700); } catch {} });
+  const ro = runSeats(fdir, ['verdict', '--ticket', blocker, '--outcome', 'passed']);
+  assert.equal(ro.status, EXIT.error);
+  assert.match(ro.stderr, /cannot be written/);
+  fs.chmodSync(fdir, 0o700);
+
+  const stateRoot = scratch(t);
+  const emptyStatus = spawnSync(nativeEnv.bin, ['sim-seats', 'status'], {
+    encoding: 'utf8',
+    env: { ...process.env, MONO_SIM_SEATS_DIR: '', MONO_WORKFLOW_STATE_ROOT: stateRoot, MONO_PACK_ROOT: REPO_ROOT },
+  });
+  assert.equal(emptyStatus.status, EXIT.ok);
+  assert.equal(emptyStatus.stdout, '');
+  assert.equal(fs.existsSync(path.join(stateRoot, 'sim-seats')), false);
 });
 
-test('MONO-528 review 2: auto continues after a lost verdict and past a gap, closes on a final verdict; a refreshed mockup is a new screen check', t => {
-  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = 'f'.repeat(40);
-  const passOf = continuation => ({ product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-5', head, scope: 'task', continuation });
-  // The session died after stand starting, before any verdict: the orchestrator confirms the stop; the check continues.
-  const first = ask(dir, passOf('auto'), owner), run = raise(dir, first.id);
-  assert.equal(stopRun(dir, first.id, run).code, EXIT.ok);
-  const second = ask(dir, passOf('auto'), owner);
-  assert.equal(second.key.continuation, 1);
-  // A final verdict closes the event; a `paused` written late changes nothing.
-  const run2 = raise(dir, second.id);
-  verdict({ ticket: second.id, outcome: 'failed' }, { dir });
-  stopRun(dir, second.id, run2);
-  verdict({ ticket: second.id, outcome: 'paused' }, { dir });
-  assert.equal(ask(dir, passOf('auto'), owner).id, second.id);
-  // An explicit number past a gap: auto finds the highest one.
-  const gap = ask(dir, passOf(4), owner);
-  assert.equal(ask(dir, passOf('auto'), owner).id, gap.id);
-  // Screen check: the key carries the approved design snapshot (qa/<KEY>/design-snapshot/);
-  // a refreshed snapshot is a new check, and a waiting check whose design changed is abandoned.
-  const snapshot = path.join(root, 'qa/APP-6/design-snapshot');
-  fs.mkdirSync(path.join(snapshot, 'design'), { recursive: true });
-  fs.writeFileSync(path.join(snapshot, 'design.json'), JSON.stringify({ artboards: ['Home'] }));
-  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v1');
-  const collectionId = `preflight-collect:${head}:1`;
-  const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-6', attempt: 1, head, collection: collectionId, root, continuation: 'auto' };
-  const old = ask(dir, check, owner), oldRun = raise(dir, old.id);
-  verdict({ ticket: old.id, outcome: 'passed' }, { dir });
-  stopRun(dir, old.id, oldRun);
-  assert.equal(ask(dir, check, owner).id, old.id, 'the same mockup: the finished check stays closed');
-  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v2');
-  const fresh = ask(dir, check, owner);
-  assert.notEqual(fresh.id, old.id);
-  assert.notEqual(fresh.key.design, old.key.design);
-  // The mockup changes again while a check waits: it is abandoned, not granted.
-  const one = seatsDir(t, 1);
-  const holder = ask(one, { product: 'app', seats: 1, kind: 'stand', issue: 'APP-9', launch: 'l9' }, owner);
-  const queued = ask(one, { ...check, seats: 1 }, owner);
-  assert.equal(queued.status, 'waiting');
-  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v3');
-  end({ ticket: holder.id }, { dir: one });
-  assert.equal(status(one, queued.id).status, 'abandoned');
-});
+test('crash (kill -9 mid-write) and legacy SQLite DB (trials/journal + unknown fields)', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const owner = session(t);
 
-test('MONO-1525: seats.db created with legacy trials/journal tables opens cleanly and preserves monotonic rev', async t => {
-  const dir = seatsDir(t, 1), owner = session(t);
-  const { DatabaseSync } = await import('node:sqlite');
-  const db = new DatabaseSync(databaseFile(dir));
+  // Legacy DB with extra tables & unknown ticket fields
+  const legDir = seatsDir(t, 1);
+  const db = new DatabaseSync(path.join(legDir, 'seats.db'));
   db.exec(`PRAGMA journal_mode = WAL;
     CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
     CREATE TABLE tickets (id TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -756,74 +359,249 @@ test('MONO-1525: seats.db created with legacy trials/journal tables opens cleanl
     CREATE TABLE trials (id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE journal (rev INTEGER NOT NULL, n INTEGER NOT NULL, at TEXT NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (rev, n));`);
   const legacyTicket = {
-    id: 's-legacy0000000001', generation: 1, key: ticketKey(stand('APP-1')), seq: 1,
-    product: 'app', productName: 'App', seats: 1, kind: 'stand', issue: 'APP-1', label: null, root: null, repo: null,
-    session: { pid: owner.pid, procStart: owner.procStart }, keeper: { pid: 999999, procStart: 1 },
-    status: 'granted', requestedAt: at(10, 0), grantedAt: at(10, 0), announced: true,
+    id: 's-legacy0000000001', generation: 1,
+    key: { product: 'app', kind: 'stand', continuation: 0, issue: 'APP-1', label: null, launch: 'l-APP-1' },
+    seq: 1, product: 'app', productName: 'App', seats: 1, kind: 'stand', issue: 'APP-1', label: null, root: null, repo: null,
+    session: { pid: owner.pid, procStart: null }, keeper: { pid: 999999, procStart: 1 },
+    status: 'granted', requestedAt: '2026-11-26T10:00:00.000Z', grantedAt: '2026-11-26T10:00:00.000Z', announced: true,
     attempt: null, run: null, udid: null, awaitingStop: null, checks: [], verdicts: [], peakLoad: 2.5, minFreeMem: 1e9, closedAt: null,
   };
   db.prepare('INSERT INTO meta (k, v) VALUES (?, ?)').run('seq', 1);
   db.prepare('INSERT INTO meta (k, v) VALUES (?, ?)').run('rev', 5);
   db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?)').run(legacyTicket.id, JSON.stringify(legacyTicket));
-  db.prepare('INSERT INTO keys (base, id) VALUES (?, ?)').run(ticketId(legacyTicket.key), legacyTicket.id);
-  db.prepare('INSERT INTO journal (rev, n, at, event, body) VALUES (?, ?, ?, ?, ?)').run(5, 0, at(10, 0), 'granted', '{}');
+  db.prepare('INSERT INTO keys (base, id) VALUES (?, ?)').run(legacyTicket.id, legacyTicket.id);
+  db.prepare('INSERT INTO journal (rev, n, at, event, body) VALUES (?, ?, ?, ?, ?)').run(5, 0, '2026-11-26T10:00:00.000Z', 'granted', '{}');
   db.close();
-  assert.equal(status(dir, legacyTicket.id).status, 'granted');
-  const waiting = ask(dir, stand('APP-2', { seats: 1 }), owner);
-  assert.equal(waiting.status, 'waiting');
-  assert.equal(end({ ticket: legacyTicket.id }, { dir }).code, EXIT.ok);
-  assert.equal(status(dir, waiting.id).status, 'granted');
-  const checkDb = new DatabaseSync(databaseFile(dir));
-  const rev = checkDb.prepare("SELECT v FROM meta WHERE k = 'rev'").get().v;
-  const oldJournal = checkDb.prepare('SELECT COUNT(*) AS c FROM journal').get().c;
-  checkDb.close();
-  assert.ok(rev > 5, 'meta.rev keeps increasing so rollback never collides on journal primary key');
-  assert.equal(oldJournal, 1, 'legacy journal rows stay untouched');
+
+  assert.equal(runSeats(legDir, ['end', '--ticket', legacyTicket.id]).status, EXIT.ok);
+  const afterLeg = showTicket(legDir, legacyTicket.id);
+  assert.equal(afterLeg.status, 'cancelled');
+  assert.deepEqual(afterLeg.keeper, { pid: 999999, procStart: 1 });
+  assert.equal(afterLeg.peakLoad, 2.5);
+  const chkLeg = new DatabaseSync(path.join(legDir, 'seats.db'));
+  assert.ok(chkLeg.prepare("SELECT v FROM meta WHERE k = 'rev'").get().v > 5);
+  assert.equal(chkLeg.prepare('SELECT COUNT(*) AS c FROM journal').get().c, 1);
+  chkLeg.close();
+
+  // kill -9 mid-write: writer killed inside BEGIN IMMEDIATE; mono sim-seats recovers with integrity_check ok and WAL intact
+  const crashDir = seatsDir(t, 1);
+  const heldId = ticketOf(runSeats(crashDir, standArgs('APP-1'), { session: owner }).stdout);
+  const writerCode = `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(${JSON.stringify(path.join(crashDir, 'seats.db'))});
+    db.exec('PRAGMA busy_timeout = 60000; BEGIN IMMEDIATE;');
+    db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?)').run('s-uncommitted', '{"id":"s-uncommitted","status":"granted"}');
+    process.stdout.write('LOCKED\\n');
+    setInterval(() => {}, 1e6);
+  `;
+  const writer = spawn(process.execPath, ['--input-type=module', '-e', writerCode], { stdio: ['ignore', 'pipe', 'inherit'] });
+  started.add(writer);
+  t.after(() => { try { writer.kill('SIGKILL'); } catch {} });
+  await new Promise((resolve, reject) => {
+    writer.stdout.on('data', d => { if (String(d).includes('LOCKED')) resolve(); });
+    writer.once('exit', () => reject(new Error('writer exited early')));
+  });
+  const pendingEnd = startSeats(t, crashDir, ['end', '--ticket', heldId]);
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal(pendingEnd.child.exitCode, null, 'mono sim-seats waits on BEGIN IMMEDIATE lock');
+  await killWait(writer);
+  assert.equal((await pendingEnd).status, EXIT.ok);
+  const chkCrash = new DatabaseSync(path.join(crashDir, 'seats.db'));
+  assert.equal(chkCrash.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+  assert.equal(chkCrash.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+  assert.deepEqual(chkCrash.prepare('SELECT id FROM tickets').all().map(r => r.id), [heldId]);
+  chkCrash.close();
 });
 
-test('MONO-1369: a flag without a value before the next flag is refused and leaves the seat untouched', async t => {
-  const dir = seatsDir(t, 1), owner = session(t);
-  const held = ask(dir, stand('APP-1'), owner);
-  assert.equal((await cli(t, dir, ['mark', '--ticket', held.id, '--stand', 'starting', '--attempt', 'a1'])).code, EXIT.ok);
-  const bad = await cli(t, dir, ['mark', '--ticket', held.id, '--stand', 'ready', '--udid', '--run']);
-  assert.equal(bad.code, EXIT.usage, `expected usage error, got code=${bad.code} udid=${status(dir, held.id).udid}`);
-  assert.match(bad.stderr, /bad argument --udid/);
-  assert.deepEqual([status(dir, held.id).status, status(dir, held.id).udid, status(dir, held.id).run], ['starting', null, null]);
-  const badWithValue = await cli(t, dir, ['mark', '--ticket', held.id, '--stand', 'ready', '--udid', '--run', 'run-1']);
-  assert.equal(badWithValue.code, EXIT.usage);
-  assert.match(badWithValue.stderr, /bad argument --udid/);
-  assert.equal(status(dir, held.id).status, 'starting');
-  const ok = await cli(t, dir, ['mark', '--ticket', held.id, '--stand', 'ready', '--udid', 'SIM-1', '--run', 'run-1']);
-  assert.equal(ok.code, EXIT.ok, ok.stderr);
-  assert.deepEqual([status(dir, held.id).status, status(dir, held.id).udid, status(dir, held.id).run], ['ready', 'SIM-1', 'run-1']);
-});
+test('corrupt/mistyped DB fields, symlinks, and waiting hold single write-probe leave disk intact on refusal', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const owner = session(t);
+  const baseTicket = (overrides = {}) => ({
+    id: 't1', generation: 1,
+    key: { product: 'app', kind: 'stand', continuation: 0, issue: 'APP-1', label: null, launch: 'l-APP-1' },
+    seq: 1, product: 'app', productName: 'App', seats: 1, kind: 'stand', issue: 'APP-1', label: null, root: null, repo: null,
+    session: { pid: owner.pid, procStart: null }, status: 'ready',
+    requestedAt: '2026-01-01T00:00:00.000Z', grantedAt: '2026-01-01T00:00:01.000Z', startingAt: '2026-01-01T00:00:02.000Z', readyAt: '2026-01-01T00:00:03.000Z',
+    announced: true, attempt: 'a1', run: null, udid: 'UDID-1', awaitingStop: null, checks: [], verdicts: [], closedAt: null,
+    ...overrides,
+  });
+  const seedDb = (dir, { tickets = [], keys = [], meta = [['seq', 1], ['rev', 1]] } = {}) => {
+    const db = new DatabaseSync(path.join(dir, 'seats.db'));
+    db.exec(`PRAGMA journal_mode = WAL;
+      CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+      CREATE TABLE tickets (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE keys (base TEXT PRIMARY KEY, id TEXT NOT NULL);`);
+    for (const [k, v] of meta) db.prepare('INSERT INTO meta (k, v) VALUES (?, ?)').run(k, v);
+    for (const [id, b] of tickets) db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?)').run(id, typeof b === 'string' ? b : JSON.stringify(b));
+    for (const [b, id] of keys) db.prepare('INSERT INTO keys (base, id) VALUES (?, ?)').run(b, id);
+    db.close();
+  };
+  const dumpRows = dir => {
+    const db = new DatabaseSync(path.join(dir, 'seats.db'), { readOnly: true });
+    try {
+      return JSON.stringify({
+        meta: db.prepare('SELECT k, v FROM meta ORDER BY k').all(),
+        tickets: db.prepare('SELECT id, body FROM tickets ORDER BY id').all(),
+        keys: db.prepare('SELECT base, id FROM keys ORDER BY base').all(),
+      });
+    } finally { db.close(); }
+  };
 
-test('MONO-1507 R2 #7: qa-pass ignores expectations in both old and new forms; old then new yields already-granted', async t => {
-  const dir = seatsDir(t, 2), firstOwner = session(t), secondOwner = session(t), head = '8'.repeat(40);
-  const base = { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-9', head, scope: 'task', continuation: 'auto' };
+  // checks={} refuses mark --check without modifying disk
+  const dChecks = seatsDir(t, 2);
+  seedDb(dChecks, { tickets: [['t1', baseTicket({ checks: {} })]] });
+  const beforeChecks = dumpRows(dChecks);
+  assert.equal(runSeats(dChecks, ['mark', '--ticket', 't1', '--check', 'started', '--udid', 'UDID-1', '--evidence', 'ev1']).status, EXIT.error);
+  assert.equal(dumpRows(dChecks), beforeChecks);
 
-  // 1. Old call form with --expectations, then new call form without --expectations -> same ticket, already-granted.
-  const first = await hold({ ...base, expectations: 'legacy-digest-1' }, { dir, session: firstOwner, pollMs: 10 });
-  assert.equal(first.code, EXIT.ok);
-  assert.equal(Object.hasOwn(first.ticket.key, 'expectations'), false);
-  const second = await hold(base, { dir, session: secondOwner, pollMs: 10 });
-  assert.deepEqual([second.code, second.ticket.id], [EXIT.alreadyGranted, first.ticket.id]);
-  assert.equal(listTickets(dir).length, 1);
+  // verdicts={} refuses verdict and hold --continuation auto without modifying disk
+  const dVerdicts = seatsDir(t, 2);
+  const tid = ticketOf(runSeats(seatsDir(t, 2), standArgs('APP-1'), { session: owner }).stdout);
+  seedDb(dVerdicts, {
+    tickets: [[tid, baseTicket({ id: tid, status: 'stopped', closedAt: '2026-01-01T00:05:00.000Z', verdicts: {} })]],
+    keys: [[tid, tid]],
+  });
+  const beforeVerdicts = dumpRows(dVerdicts);
+  assert.equal(runSeats(dVerdicts, ['verdict', '--ticket', tid, '--outcome', 'passed']).status, EXIT.error);
+  assert.equal(runSeats(dVerdicts, [...standArgs('APP-1'), '--continuation', 'auto'], { session: owner }).status, EXIT.error);
+  assert.equal(dumpRows(dVerdicts), beforeVerdicts);
 
-  // 2. Ticket already saved in SQLite by a pre-MONO-1507 version WITH key.expectations -> new call form finds it and returns already-granted.
-  const legacyDir = seatsDir(t, 2);
-  const stored = ask(legacyDir, base, firstOwner);
-  const { DatabaseSync } = await import('node:sqlite');
-  const legacyKeyObj = { ...stored.key, expectations: 'old-version-digest' };
-  const legacyId = ticketId(legacyKeyObj);
-  const db = new DatabaseSync(databaseFile(legacyDir));
-  const body = JSON.parse(db.prepare('SELECT body FROM tickets WHERE id = ?').get(stored.id).body);
-  db.prepare('DELETE FROM tickets WHERE id = ?').run(stored.id);
-  db.prepare('DELETE FROM keys WHERE id = ?').run(stored.id);
-  db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?)').run(legacyId, JSON.stringify({ ...body, id: legacyId, key: legacyKeyObj, announced: true }));
-  db.prepare('INSERT INTO keys (base, id) VALUES (?, ?)').run(legacyId, legacyId);
-  db.close();
-  const replayed = await hold(base, { dir: legacyDir, session: secondOwner, pollMs: 10 });
-  assert.deepEqual([replayed.code, replayed.ticket.id], [EXIT.alreadyGranted, legacyId]);
-  assert.equal(listTickets(legacyDir).length, 1);
+  // seats="bad" fails closed on no-run stopped (exit 7 awaiting-stop)
+  const dSeats = seatsDir(t, 2);
+  seedDb(dSeats, { tickets: [['t1', baseTicket({ seats: 'bad', run: null })]] });
+  const evFile = path.join(dSeats, 'ev.json');
+  fs.writeFileSync(evFile, JSON.stringify({ ticket: 't1', udid: 'UDID-1', run: null, checks: { groupStopped: true, portSilent: true, simulatorGone: true } }));
+  assert.equal(runSeats(dSeats, ['stopped', '--ticket', 't1', '--evidence', evFile]).status, EXIT.notConfirmed);
+
+  // Non-object ticket body (null / []) and non-int meta.seq refuse cleanly without modifying disk
+  for (const [label, seed] of [
+    ['null-body', { tickets: [['t1', 'null']] }],
+    ['array-body', { tickets: [['t1', '[]']] }],
+    ['bad-seq', { meta: [['seq', 'bad'], ['rev', 1]] }],
+  ]) {
+    const d = seatsDir(t, 2);
+    seedDb(d, seed);
+    const snap = dumpRows(d);
+    assert.equal(runSeats(d, ['status']).status, EXIT.error, label);
+    assert.equal(dumpRows(d), snap, label);
+  }
+
+  // Numeric fields instead of strings render cleanly in status
+  const dNum = seatsDir(t, 1);
+  seedDb(dNum, {
+    tickets: [
+      ['t1', baseTicket({ id: 't1', status: 'ready', issue: 42, productName: 99, seats: 1 })],
+      ['t2', baseTicket({ id: 't2', seq: 2, status: 'waiting', issue: 77, productName: 99, seats: 1, requestedAt: '2026-01-01T00:01:00.000Z' })],
+    ],
+  });
+  const numStatus = runSeats(dNum, ['status']);
+  assert.equal(numStatus.status, EXIT.ok);
+  assert.match(numStatus.stdout, /`77` ждёт места для проверки на симуляторе: места 99 1 из 1 \(`42`\)/);
+
+  // Symlink instead of seats.db (pointing to real DB or dangling) refuses cleanly without touching target
+  const dReal = seatsDir(t, 2);
+  seedDb(dReal, { tickets: [['t1', baseTicket()]] });
+  const realSnap = dumpRows(dReal);
+  const dSym = seatsDir(t, 2);
+  fs.symlinkSync(path.join(dReal, 'seats.db'), path.join(dSym, 'seats.db'));
+  assert.equal(runSeats(dSym, ['show', '--ticket', 't1']).status, EXIT.error);
+  assert.equal(runSeats(dSym, ['status']).status, EXIT.error);
+  assert.equal(dumpRows(dReal), realSnap);
+
+  const dDang = seatsDir(t, 2);
+  const dangTarget = path.join(dDang, 'never-created.db');
+  fs.symlinkSync(dangTarget, path.join(dDang, 'seats.db'));
+  assert.equal(runSeats(dDang, standArgs('APP-1'), { session: owner }).status, EXIT.error);
+  assert.equal(fs.existsSync(dangTarget), false);
+
+  // Waiting hold probes dir writability once and leaves no .sim-seats-w-* files
+  const dProbe = seatsDir(t, 1);
+  const holder = ticketOf(runSeats(dProbe, standArgs('APP-1'), { session: owner }).stdout);
+  const waiter = startSeats(t, dProbe, standArgs('APP-2'), { session: owner });
+  await until(() => readTickets(dProbe).length === 2);
+  await new Promise(r => setTimeout(r, 150));
+  assert.deepEqual(fs.readdirSync(dProbe).filter(n => n.startsWith('.sim-seats-w-')), []);
+  assert.equal(runSeats(dProbe, ['end', '--ticket', holder]).status, EXIT.ok);
+  assert.equal((await waiter).status, EXIT.ok);
+  assert.deepEqual(fs.readdirSync(dProbe).filter(n => n.startsWith('.sim-seats-w-')), []);
+
+  // Round-2: cancelled -2 with invalid generation ("2", "1", "x", 1.5) refuses hold without overwriting -2
+  const dGen = seatsDir(t, 2);
+  const g1 = ticketOf(runSeats(dGen, standArgs('APP-91'), { session: owner }).stdout);
+  assert.equal(runSeats(dGen, ['end', '--ticket', g1]).status, EXIT.ok);
+  const g2 = ticketOf(runSeats(dGen, standArgs('APP-91'), { session: owner }).stdout);
+  assert.equal(g2, `${g1}-2`);
+  assert.equal(runSeats(dGen, ['end', '--ticket', g2]).status, EXIT.ok);
+  for (const badGen of ['2', '1', 'x', 1.5]) {
+    {
+      const db = new DatabaseSync(path.join(dGen, 'seats.db'));
+      const row = JSON.parse(db.prepare('SELECT body FROM tickets WHERE id = ?').get(g2).body);
+      row.generation = badGen;
+      row.keeper = { preserve: true };
+      db.prepare('UPDATE tickets SET body = ? WHERE id = ?').run(JSON.stringify(row), g2);
+      db.close();
+    }
+    const genSnap = dumpRows(dGen);
+    const res = runSeats(dGen, standArgs('APP-91'), { session: owner });
+    assert.equal(res.status, EXIT.error, `generation=${JSON.stringify(badGen)}`);
+    assert.match(res.stderr, /corrupt ticket/, `generation=${JSON.stringify(badGen)}`);
+    assert.equal(dumpRows(dGen), genSnap, `generation=${JSON.stringify(badGen)}`);
+  }
+
+  // Round-2: missing keys row while base is cancelled and base-2 is ready never overwrites ready base-2
+  const dMissingKey = seatsDir(t, 2);
+  const k1 = ticketOf(runSeats(dMissingKey, standArgs('APP-92'), { session: owner }).stdout);
+  assert.equal(runSeats(dMissingKey, ['end', '--ticket', k1]).status, EXIT.ok);
+  const k2 = ticketOf(runSeats(dMissingKey, standArgs('APP-92'), { session: owner }).stdout);
+  assert.equal(runSeats(dMissingKey, ['mark', '--ticket', k2, '--stand', 'starting', '--attempt', 'a1']).status, EXIT.ok);
+  assert.equal(runSeats(dMissingKey, ['mark', '--ticket', k2, '--stand', 'ready', '--udid', 'UDID-1', '--run', 'r1']).status, EXIT.ok);
+  {
+    const db = new DatabaseSync(path.join(dMissingKey, 'seats.db'));
+    db.exec('DELETE FROM keys');
+    db.close();
+  }
+  const mkSnap = dumpRows(dMissingKey);
+  assert.equal(runSeats(dMissingKey, standArgs('APP-92'), { session: owner }).status, EXIT.error);
+  assert.equal(dumpRows(dMissingKey), mkSnap);
+  assert.equal(showTicket(dMissingKey, k2).status, 'ready');
+
+  // Round-2: ready ticket and evidence both with run:{"id":"r"} or run:["r"] keep awaiting-stop (code 7), never release seat
+  for (const badRun of [{ id: 'r' }, ['r']]) {
+    const dObjRun = seatsDir(t, 2);
+    seedDb(dObjRun, { tickets: [['t1', baseTicket({ run: badRun, udid: 'UDID-1', seats: 1 })]] });
+    const evObjRun = path.join(dObjRun, 'ev-obj-run.json');
+    fs.writeFileSync(evObjRun, JSON.stringify({ ticket: 't1', udid: 'UDID-1', run: badRun, checks: { runFinished: true, resourcesGone: true } }));
+    assert.equal(runSeats(dObjRun, ['stopped', '--ticket', 't1', '--evidence', evObjRun]).status, EXIT.notConfirmed);
+    assert.equal(showTicket(dObjRun, 't1').status, 'awaiting-stop');
+  }
+
+  // Round-2: corrupt status (non-string, missing, unknown word) refuses with code 1 and "corrupt ticket", never grants seat
+  for (const [label, patch] of [
+    ['non-string', tk => { tk.status = 123; }],
+    ['missing', tk => { delete tk.status; }],
+    ['unknown', tk => { tk.status = 'mystery'; }],
+  ]) {
+    const dSt = seatsDir(t, 1);
+    const tk = baseTicket({ status: 'ready', seats: 1 });
+    patch(tk);
+    seedDb(dSt, { tickets: [['t1', tk]] });
+    const stSnap = dumpRows(dSt);
+    const res = runSeats(dSt, standArgs('APP-93'), { session: owner });
+    assert.equal(res.status, EXIT.error, label);
+    assert.match(res.stderr, /corrupt ticket status for t1 in .*seats\.db \(other tickets are intact\)/, label);
+    assert.equal(dumpRows(dSt), stSnap, label);
+  }
+
+  // Round-2: corrupt status / corrupt live session / granted with stand state / live ticket with closedAt never release or overwrite
+  const dGuard = seatsDir(t, 2);
+  seedDb(dGuard, { tickets: [['t1', baseTicket({ status: 'granted', udid: 'UDID-1', startingAt: '2026-01-01T00:00:02.000Z' })]] });
+  const gSnap = dumpRows(dGuard);
+  assert.equal(runSeats(dGuard, ['end', '--ticket', 't1']).status, EXIT.error);
+  assert.equal(dumpRows(dGuard), gSnap);
+
+  const dSess = seatsDir(t, 2);
+  seedDb(dSess, { tickets: [['t1', baseTicket({ status: 'granted', session: { pid: '1234' }, startingAt: null, readyAt: null, udid: null })]] });
+  const sSnap = dumpRows(dSess);
+  assert.equal(runSeats(dSess, ['status']).status, EXIT.error);
+  assert.equal(dumpRows(dSess), sSnap);
 });
