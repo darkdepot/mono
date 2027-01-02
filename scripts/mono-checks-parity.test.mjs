@@ -187,9 +187,9 @@ test('validate-plugin parity on manifests, decoupled semver, root plugin.json, l
   };
   write(pack, 'VERSION', '0.32.0\n');
   for (const tool of ['claude', 'codex']) write(pack, `.${tool}-plugin/plugin.json`, JSON.stringify({ name: 'mono', version: '1.0.0', skills: './skills/' }));
-  write(pack, 'skills/idea/SKILL.md', 'Прочитай сразу: `references/examples.md`.\n`<корень>/references/contracts/project.md`\n`<pack-root>/scripts/gate.mjs`\n');
+  write(pack, 'skills/idea/SKILL.md', 'Прочитай сразу: `references/examples.md`.\n`<корень>/references/artifact-rules.md`\n`<pack-root>/scripts/gate.mjs`\n');
   write(pack, 'skills/idea/references/examples.md', '# Examples\n');
-  write(pack, 'references/contracts/project.md', '# Contract\n');
+  write(pack, 'references/artifact-rules.md', '# Rules\n');
   write(pack, 'scripts/gate.mjs', '');
   checkBoth();
 

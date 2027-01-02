@@ -22,7 +22,6 @@ description: >-
 - `<корень>/references/brief.md`: богатый контекст сверх описания, замена тела или пункт карты;
 - `<корень>/references/writing.md`: разделы «Описание проекта» и «Слова владельца», перед записью;
 - `references/record.md`: перед показом и записью (сразу, если проект в Linear);
-- `<корень>/references/contracts/project.md`: разделы о записи проекта, с `references/record.md` при сомнении;
 - `<корень>/references/owner-dialog.md`: до показа итога;
 - `<корень>/skills/research/references/plan.md`: перед утверждением проекта;
 - `<корень>/skills/research/references/find-on-web.md`: перед внешним поиском;

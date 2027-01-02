@@ -202,7 +202,7 @@ test('MONO-1168: wave-cost parses dispatch.mjs DISPATCHED/AUTO-MERGED ledger lin
     fs.mkdirSync(path.join(root, 'reports'));
     const packFiles = [
       path.join(root, '.mono-agent-workflow/releases/e53aa8a4a50334ba2397b40b0019869909a31802/skills/delivery/SKILL.md'),
-      path.join(root, '.mono-agent-workflow/releases/e53aa8a4a50334ba2397b40b0019869909a31802/references/contracts/project.md'),
+      path.join(root, '.mono-agent-workflow/releases/e53aa8a4a50334ba2397b40b0019869909a31802/references/artifact-rules.md'),
       path.join(root, '.claude/plugins/cache/mono-marketplace/mono/0.86.0/skills/ship/SKILL.md'),
       path.join(root, '.codex/plugins/cache/mono-marketplace/mono/0.86.0/templates/issue.md'),
       path.join(root, '.gemini/config/plugins/mono/references/lifecycle.md'),

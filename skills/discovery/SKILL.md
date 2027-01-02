@@ -22,8 +22,7 @@ description: >-
 - `references/helpers.md`: перед разведчиком, второй моделью или строителем;
 - `<корень>/references/owner-dialog.md`: до показа итога;
 - `references/prd.md`: до PRD или при переносе пункта по вызову техлида;
-- `<корень>/templates/prd.md`: до PRD;
-- `<корень>/references/contracts/prd.md`: до PRD.
+- `<корень>/templates/prd.md`: до PRD.
 
 ## Вход и границы
 

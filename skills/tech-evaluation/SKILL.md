@@ -23,7 +23,6 @@ description: >-
 - `references/helpers.md`: перед проверкой помощником или второй моделью;
 - `references/page.md`: до страницы и её утверждения;
 - `references/spec.md`: до Tech Spec, записи результата и при `bad-record`;
-- `<корень>/references/contracts/tech-spec.md`: до Tech Spec;
 - `<корень>/templates/tech-spec.md`: до Tech Spec.
 
 ## Вход и границы

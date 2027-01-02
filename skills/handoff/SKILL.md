@@ -20,13 +20,9 @@ description: >-
 - `<корень>/references/owner-dialog.md`: показ итога;
 - `references/examples.md`: нужны примеры;
 - `references/find-in-code.md`: разведчик кода;
-- `<корень>/references/contracts/prd.md`: сверка PRD;
-- `<корень>/references/contracts/tech-spec.md`: есть Tech Spec или ремонт;
 - `references/record.md`: вход, запись пакета и старт;
-- `<корень>/references/contracts/issue.md`: тела задач;
 - `<корень>/templates/issue.md`: тела задач;
 - `references/review.md`: проверка черновика;
-- `<корень>/references/contracts/project.md`: запись и статус проекта;
 - `references/repair.md`: ремонт пакета или `scope-drift-needs-handoff`.
 
 ## Вход и границы

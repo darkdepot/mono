@@ -654,7 +654,7 @@ exit 0
   const docsPlan = JSON.parse(docsRun("--list", "--machines", "1", "--pr-scope").stdout);
   assert.equal(docsPlan.scope, "docs-only");
   assert.deepEqual(docsPlan.units.map((u) => u.id).sort(), [
-    "docs-check", "docs-check-test", "lint-artifacts", "prose-check",
+    "docs-check", "docs-check-test", "prose-check",
     "read-budget", "release-notes", "validate-workflow-fast", "whitespace", "wiki-sync",
   ]);
   // Explicit --scope overrides without re-inspecting git diff and conflicts with --pr-scope.

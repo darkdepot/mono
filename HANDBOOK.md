@@ -1798,7 +1798,6 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 
 | Need | Source |
 | --- | --- |
-| Artifact contracts and stable rule IDs | [Contract index](references/artifact-contracts.md), [Project](references/contracts/project.md), [PRD](references/contracts/prd.md), [Tech Spec](references/contracts/tech-spec.md), [Issue](references/contracts/issue.md); retired IDs are not reused |
 | Scoped discovery intake and source precedence | [Artifact intake](references/artifact-intake.md); supplied paths, current Linear package and scoped context take precedence over stale scratch evidence; name missing/conflicting inputs |
 | Artifact form and execution quality | [Artifact rules](references/artifact-rules.md), [simplicity](references/simplicity.md), [execution quality](references/execution-quality.md), [repair](references/repair-machine.md) |
 | Risk, review and phase boundaries | [Readiness gates](references/readiness-gates.md), [review rubric](skills/review/references/review-rubric.md), [lifecycle](references/lifecycle.md) (order, statuses, record chain and stage tasks; each stage keeps its own rules in its skill), [ship feedback loop](skills/ship/references/ship-feedback-loop.md) |
@@ -2403,7 +2402,6 @@ node scripts/validate-workflow.mjs --model-policy-fixtures
 node scripts/read-budget.mjs
 node scripts/validate-plugin.mjs
 claude plugin validate . --strict
-node scripts/lint-mono-artifacts.mjs
 node --test scripts/route-gate.test.mjs scripts/design-gate.test.mjs scripts/tech-gate.test.mjs scripts/initiative-gate.test.mjs
 ```
 
