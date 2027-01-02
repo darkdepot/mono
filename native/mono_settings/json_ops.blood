@@ -1,0 +1,143 @@
+namespace mono_settings
+
+pub fn jstr(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+pub fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+pub fn jopt_str(o: Option<str>) -> std.json.Value { match o { .Some(s) => jstr(s), .None => std.json.Value.Null } }
+pub fn empty_obj() -> std.json.Value { std.json.object().finish() }
+pub fn json_list(move v: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: move v.items } }
+pub fn empty_list() -> std.json.Value { let e: Vec<std.json.Value> = []; json_list(move e) }
+
+pub fn str_in(needle: str, list: [str]) -> bool {
+    for i in 0u64..list.len() { if list[i] == needle { return true } }
+    false
+}
+
+pub fn has_control_char(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() { if b[i] <= 31u8 || b[i] == 127u8 { return true } }
+    false
+}
+
+pub fn is_trimmed_nonempty(s: str) -> bool { !s.is_empty() && s.trim() == s }
+pub fn is_unsafe_key(key: str) -> bool { key == "__proto__" || key == "prototype" || key == "constructor" }
+
+pub fn parse_json_file(text: str, file: str) -> std.json.Value fails { mono_kit.CmdError } {
+    std.json.Value.parse(text) catch {
+        b => {
+            let loc = b.location(std.bytes.of_str(text))
+            let where = if loc.line > 0u64 && loc.column > 0u64 { " (строка ${loc.line}, столбец ${loc.column})" } else { " (позиция ${b.offset()})" }
+            fail mono_kit.err("сломан JSON в файле $file$where")
+        },
+    }
+}
+
+pub fn read_json_file(file: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    parse_json_file(mono_kit.read_text(file)?, file)?
+}
+
+pub fn obj_entries(val: std.json.Value) -> Vec<(str, std.json.Value)> {
+    match val {
+        std.json.Value.Object { keys, values } => {
+            let idx = Map.new<str, u64>()
+            let out: Vec<(str, std.json.Value)> = []
+            for i in 0u64..std.num.min(keys.len(), values.len()) {
+                let k = keys[i]
+                if idx.lookup(k) is .Some(pos) { out[pos] = (k.clone(), values[i].clone()) }
+                else { idx.insert(k.clone(), out.len()); out.push((k.clone(), values[i].clone())) }
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+pub fn obj_keys(val: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, _) in obj_entries(val) { out.push(k.clone()) }
+    out
+}
+
+pub fn obj_has(val: std.json.Value, key: str) -> bool { val.is_object() && val.get_view(key).is_some() }
+pub fn obj_get(val: std.json.Value, key: str) -> Option<std.json.Value> { match val.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None } }
+pub fn list_at(val: std.json.Value, i: u64) -> Option<std.json.Value> { match val.at_view(i) { .Some(v) => .Some(v.to_owned()), .None => .None } }
+
+pub fn only_keys(val: std.json.Value, allowed: [str]) -> bool {
+    if !val.is_object() { return false }
+    for k in obj_keys(val) { if !str_in(k, allowed) { return false } }
+    true
+}
+
+pub fn arr_strs(val: std.json.Value) -> Option<Vec<str>> {
+    if !val.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0u64..val.len() {
+        let .Some(it) = val.at_view(i) else { return .None }
+        let .Some(s) = it.as_str() else { return .None }
+        out.push(move s)
+    }
+    .Some(move out)
+}
+
+pub fn get_path(value: std.json.Value, dotted: str) -> Option<std.json.Value> {
+    let cur = value.clone()
+    for part in dotted.split(".") {
+        let .Some(next) = obj_get(cur, part) else { return .None }
+        cur = move next
+    }
+    .Some(move cur)
+}
+
+pub fn has_path(value: std.json.Value, dotted: str) -> bool { get_path(value, dotted).is_some() }
+pub fn has_non_null_path(value: std.json.Value, dotted: str) -> bool { match get_path(value, dotted) { .Some(v) => !v.is_null(), .None => false } }
+pub fn path_str(value: std.json.Value, dotted: str) -> Option<str> { match get_path(value, dotted) { .Some(v) => v.as_str(), .None => .None } }
+pub fn path_bool(value: std.json.Value, dotted: str) -> Option<bool> {
+    match get_path(value, dotted) { .Some(v) => v.as_bool(), .None => .None }
+}
+
+pub fn as_js_safe_int(val: std.json.Value) -> Option<i64> {
+    if val.as_i64() is .Some(n) {
+        if n >= -9_007_199_254_740_991i64 && n <= 9_007_199_254_740_991i64 { return .Some(n) }
+        return .None
+    }
+    let .Some(f) = val.as_f64() else { return .None }
+    if f < -9_007_199_254_740_991.0 || f > 9_007_199_254_740_991.0 { return .None }
+    let n = f.to_i64()
+    if n.to_f64() == f { .Some(n) } else { .None }
+}
+
+pub fn obj_without(val: std.json.Value, drop_key: str) -> std.json.Value {
+    let b = std.json.object()
+    for (k, v) in obj_entries(val) {
+        if k != drop_key { b.push(k, v) }
+    }
+    b.finish()
+}
+
+priv fn merge_values(left: std.json.Value, right: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    if !left.is_object() || !right.is_object() { return right.clone() }
+    let out = obj_entries(left)
+    let pos_by_key = Map.new<str, u64>()
+    for i in 0u64..out.len() { pos_by_key.insert(out[i].0.clone(), i) }
+    for (k, rv) in obj_entries(right) {
+        if is_unsafe_key(k) { fail mono_kit.err("choices: invalid field ${std.json.encode(k)}") }
+        if pos_by_key.lookup(k) is .Some(pos) { out[pos] = (k.clone(), merge_values(out[pos].1, rv)?) }
+        else { pos_by_key.insert(k.clone(), out.len()); out.push((k.clone(), rv.clone())) }
+    }
+    let b = std.json.object()
+    for i in 0u64..out.len() { b.push(out[i].0, out[i].1) }
+    b.finish()
+}
+
+pub fn overlay_choices(main: std.json.Value, choices: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    if !choices.is_object() { return main.clone() }
+    merge_values(if main.is_null() { empty_obj() } else { main.clone() }, choices)?
+}
+
+pub fn with_qa_choices(raw: std.json.Value, choices: Option<std.json.Value>) -> std.json.Value fails { mono_kit.CmdError } {
+    let .Some(ch) = choices else { return raw.clone() }
+    let .Some(cqa) = obj_get(ch, "qa") else { return raw.clone() }
+    if !cqa.is_object() { return raw.clone() }
+    let raw_qa = match obj_get(raw, "qa") { .Some(v) => if v.is_object() { v } else { empty_obj() }, .None => empty_obj() }
+    let next_qa = merge_values(raw_qa, obj_without(cqa, "seats"))?
+    mono_kit.json_set_field(if raw.is_object() { raw.clone() } else { empty_obj() }, "qa", move next_qa)?
+}

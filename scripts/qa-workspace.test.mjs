@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { verificationEnvironment } from './runtime.mjs';
 import * as qaWorkspace from './qa-workspace.mjs';
 import { cleanQaWorkspace, ensureQaWorkspace, recordQaWorkspace, workspaceRecordFile } from './qa-workspace.mjs';
-import { SESSION_TEMP_MARKER_FILE, readSessionTempMarker, resolveUserTempRoot, sessionTempDir, sweepSessionTempDirs } from './session-temp.mjs';
+import { SESSION_TEMP_MARKER_FILE, readSessionTempMarker, resolveUserTempRoot } from './session-temp.mjs';
 
 const SESSION_TEMP_CLI = path.join(import.meta.dirname, 'session-temp.mjs');
 

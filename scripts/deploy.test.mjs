@@ -6076,6 +6076,418 @@ test('MONO-1538 review: installed without version or with version: null stays op
   assert.equal(fNonMono.savedRun().closedAt, undefined);
 });
 
+function setupMergedWorktreesFixture(t) {
+  const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
+  const root = fs.realpathSync(f.root);
+  const home = path.join(root, 'temp-home');
+  const wbWorktrees = path.join(home, '.linear', 'local-coding-worker', 'worktrees', 'test');
+  const bare = path.join(root, 'origin.git');
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(wbWorktrees, { recursive: true });
+  fs.mkdirSync(bare, { recursive: true });
+
+  const git = (cwd, ...args) => {
+    const res = spawnSync(
+      'git',
+      ['-c', 'user.name=F', '-c', 'user.email=f@e.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args],
+      { cwd, encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  git(bare, 'init', '--bare', '-b', 'main');
+  git(root, 'clone', bare, repo);
+  fs.writeFileSync(path.join(repo, '.gitignore'), [
+    'node_modules/',
+    'dist/',
+    '.env',
+    '.env.*',
+    '*.pem',
+    'secrets/',
+    '.claude/settings.local.json',
+    '.DS_Store',
+  ].join('\n') + '\n');
+  fs.writeFileSync(path.join(repo, 'base.txt'), 'v1\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-m', 'base');
+  git(repo, 'push', '-u', 'origin', 'main');
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+
+  const createWorktree = (parentDir, dirName, { branch = null, from = baseSha, commitFile = null, commitText = 'c\n' } = {}) => {
+    const target = path.join(parentDir, dirName);
+    if (branch) git(repo, 'worktree', 'add', '-b', branch, target, from);
+    else git(repo, 'worktree', 'add', '--detach', target, from);
+    const realTarget = fs.realpathSync(target);
+    if (commitFile) {
+      fs.writeFileSync(path.join(realTarget, commitFile), commitText);
+      git(realTarget, 'add', '.');
+      git(realTarget, 'commit', '-m', `add ${commitFile}`);
+    }
+    return { dir: realTarget, sha: git(realTarget, 'rev-parse', 'HEAD') };
+  };
+
+  const readCleanup = () => {
+    const file = path.join(root, 'cleanup.jsonl');
+    return fs.existsSync(file)
+      ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      : [];
+  };
+
+  const prObj = (number, { state = 'closed', mergedAt = '2027-01-02T10:00:00Z', mergeCommitSha = baseSha, baseRef = 'main', headRef = 'feat', headRepo = 'test/product' } = {}) => ({
+    number,
+    state,
+    merged_at: mergedAt,
+    merge_commit_sha: mergedAt ? mergeCommitSha : null,
+    base: { ref: baseRef, repo: { full_name: 'test/product' } },
+    head: { ref: headRef, repo: { full_name: headRepo } },
+  });
+
+  const sessionTempRoot = path.join(root, 'session-tmp');
+  fs.mkdirSync(sessionTempRoot, { recursive: true });
+  const env = { ...process.env, HOME: home, MONO_SESSION_TEMP_ROOT: sessionTempRoot, MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
+  const mergeCli = (worktreeDir = repo, { cwd = root, extraEnv = {} } = {}) => {
+    const reqFile = path.join(root, 'merge-req.json');
+    fs.writeFileSync(reqFile, JSON.stringify({ ...f.request, root, worktree: worktreeDir }));
+    return spawnSync(process.execPath, [deployCliScript, 'merge', '--request', reqFile], {
+      encoding: 'utf8',
+      cwd,
+      env: { ...env, ...extraEnv },
+    });
+  };
+
+  return { f, root, home, wbWorktrees, bare, repo, baseSha, git, createWorktree, readCleanup, prObj, env, mergeCli };
+}
+
+test('MONO-1535: deploy.mjs merge releases clean merged Workbench worktrees and preserves sibling task, self/request worktree, human worktree, local branches, and history (cases 6, 7, 13, 15)', t => {
+  const ctx = setupMergedWorktreesFixture(t);
+  const { f, root, home, wbWorktrees, repo, baseSha, git, createWorktree, readCleanup, prObj, mergeCli } = ctx;
+
+  // Merged task worktree on PR branch (with two commits; we also test a detached worktree at the earlier non-tip commit).
+  const mergedBranch = 'sasha/mono-100';
+  const mergedWt = createWorktree(wbWorktrees, 'wt-merged-branch', { branch: mergedBranch, commitFile: 'm1.txt', commitText: 'm1\n' });
+  const nonTipSha = mergedWt.sha;
+  fs.writeFileSync(path.join(mergedWt.dir, 'm2.txt'), 'm2\n');
+  git(mergedWt.dir, 'add', '.');
+  git(mergedWt.dir, 'commit', '-m', 'second commit');
+  const tipSha = git(mergedWt.dir, 'rev-parse', 'HEAD');
+  // Build/dep folders inside mergedWt must NOT block releasing it.
+  fs.mkdirSync(path.join(mergedWt.dir, 'node_modules', 'dotenv'), { recursive: true });
+  fs.writeFileSync(path.join(mergedWt.dir, 'node_modules', 'dotenv', '.env'), 'DEP_ENV=1\n');
+  fs.mkdirSync(path.join(mergedWt.dir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(mergedWt.dir, 'dist', 'bundle.js'), 'ok\n');
+  fs.writeFileSync(path.join(mergedWt.dir, '.DS_Store'), 'os');
+
+  // Detached worktree at the earlier (non-tip) commit of the same merged PR.
+  const detachedMergedWt = createWorktree(wbWorktrees, 'wt-merged-detached', { from: nonTipSha });
+
+  // Case 6: sibling task in an open PR (must remain intact).
+  const siblingWt = createWorktree(wbWorktrees, 'wt-sibling', { branch: 'sasha/mono-200', commitFile: 's.txt', commitText: 's\n' });
+
+  // Case 13: external human worktree outside Workbench + symlink inside worktrees pointing outside.
+  const humanDir = path.join(root, 'human-worktrees');
+  fs.mkdirSync(humanDir, { recursive: true });
+  const humanWt = createWorktree(humanDir, 'human-copy', { from: tipSha });
+  const symlinkEscape = path.join(wbWorktrees, 'wt-symlink-escape');
+  fs.symlinkSync(humanWt.dir, symlinkEscape);
+
+  // request.worktree and caller's own cwd worktree (both at merged commit -> must be skipped!).
+  const reqWt = createWorktree(wbWorktrees, 'wt-request', { from: tipSha });
+  const callerWt = createWorktree(wbWorktrees, 'wt-caller', { from: tipSha });
+
+  // Case 7: history/logs/evidence files that must never be touched.
+  const qaEvidence = path.join(root, 'qa', 'MONO-423', H, 'main.mp4');
+  fs.mkdirSync(path.dirname(qaEvidence), { recursive: true });
+  fs.writeFileSync(qaEvidence, 'mp4-bytes');
+  const fakeConversation = path.join(home, '.claude', 'projects', 'demo', 'session.jsonl');
+  fs.mkdirSync(path.dirname(fakeConversation), { recursive: true });
+  fs.writeFileSync(fakeConversation, '{"msg":"hello"}\n');
+
+  // Advance origin/main with a squash commit so origin/main moves ahead of baseSha.
+  const adv = createWorktree(humanDir, 'adv-main', { from: baseSha, commitFile: 'squashed.txt', commitText: 'merged\n' });
+  git(adv.dir, 'push', 'origin', 'HEAD:refs/heads/main');
+  const newMainSha = adv.sha;
+  git(repo, 'worktree', 'remove', '--force', adv.dir);
+
+  f.mutate(s => {
+    s.commitPulls = {
+      [tipSha]: [prObj(100, { headRef: mergedBranch, mergeCommitSha: newMainSha })],
+      [nonTipSha]: [prObj(100, { headRef: mergedBranch, mergeCommitSha: newMainSha })],
+      [siblingWt.sha]: [prObj(200, { state: 'open', mergedAt: null, headRef: 'sasha/mono-200' })],
+    };
+  });
+
+  // Before confirmed merge (red CI), nothing is touched.
+  f.mutate(s => { s.checks[0].conclusion = 'FAILURE'; });
+  const refused = mergeCli(reqWt.dir, { cwd: callerWt.dir });
+  assert.equal(refused.status, 1);
+  assert.equal(git(mergedWt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), mergedBranch);
+  assert.equal(git(detachedMergedWt.dir, 'rev-parse', 'HEAD'), nonTipSha);
+
+  // Confirmed merge detaches mergedWt and detachedMergedWt to fetched origin/main.
+  f.mutate(s => { s.checks[0].conclusion = 'SUCCESS'; });
+  const merged = mergeCli(reqWt.dir, { cwd: callerWt.dir });
+  assert.equal(merged.status, 0, merged.stderr);
+  assert.equal(JSON.parse(merged.stdout).state, 'merged');
+
+  assert.equal(git(mergedWt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD', 'merged PR branch worktree must be detached');
+  assert.equal(git(mergedWt.dir, 'rev-parse', 'HEAD'), newMainSha, 'merged PR branch worktree must sit on fetched origin/main');
+  assert.equal(git(detachedMergedWt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD');
+  assert.equal(git(detachedMergedWt.dir, 'rev-parse', 'HEAD'), newMainSha, 'non-tip detached worktree must sit on origin/main');
+
+  // Local branches survive!
+  assert.equal(git(repo, 'rev-parse', `refs/heads/${mergedBranch}`), tipSha, 'local branch of merged PR must survive');
+  assert.equal(git(repo, 'rev-parse', 'refs/heads/sasha/mono-200'), siblingWt.sha);
+
+  // Case 6, Case 13, self/request exclusions survive untouched!
+  assert.equal(git(siblingWt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'sasha/mono-200');
+  assert.equal(git(siblingWt.dir, 'rev-parse', 'HEAD'), siblingWt.sha);
+  assert.equal(git(humanWt.dir, 'rev-parse', 'HEAD'), tipSha, 'external human worktree must remain untouched');
+  assert.equal(git(reqWt.dir, 'rev-parse', 'HEAD'), tipSha, 'request.worktree must remain untouched');
+  assert.equal(git(callerWt.dir, 'rev-parse', 'HEAD'), tipSha, 'caller worktree must remain untouched');
+
+  // Case 7: evidence, conversation, ledger, cleanup log remain intact.
+  assert.equal(fs.readFileSync(qaEvidence, 'utf8'), 'mp4-bytes');
+  assert.equal(fs.readFileSync(fakeConversation, 'utf8'), '{"msg":"hello"}\n');
+  assert.equal(fs.existsSync(path.join(root, 'ledger.md')), true);
+  const log = readCleanup();
+  assert.ok(log.some(r => r.path === mergedWt.dir && r.action === 'release' && r.pr === 100));
+  assert.ok(log.some(r => r.path === detachedMergedWt.dir && r.action === 'release' && r.pr === 100));
+  assert.ok(log.some(r => r.path === siblingWt.dir && r.action === 'keep' && /open PR #200/.test(r.reason)));
+});
+
+test('MONO-1535: deploy.mjs merge preserves dirty worktrees, ignored config/key files, and unmerged/non-main/wrong-branch PRs (cases 8, 9)', t => {
+  const ctx = setupMergedWorktreesFixture(t);
+  const { f, wbWorktrees, baseSha, git, createWorktree, readCleanup, prObj, mergeCli } = ctx;
+
+  // Base merged commit reused for dirty/ignored/wrong-branch checks.
+  const mergedWt = createWorktree(wbWorktrees, 'wt-dirty-edit', { branch: 'sasha/m8-edit', commitFile: 'e.txt', commitText: 'v1\n' });
+  const mergedSha = mergedWt.sha;
+  fs.writeFileSync(path.join(mergedWt.dir, 'e.txt'), 'uncommitted edit\n');
+
+  const untrackedWt = createWorktree(wbWorktrees, 'wt-dirty-new', { from: mergedSha });
+  fs.writeFileSync(path.join(untrackedWt.dir, 'new-file.txt'), 'untracked\n');
+
+  const envWt = createWorktree(wbWorktrees, 'wt-ignored-env', { from: mergedSha });
+  fs.writeFileSync(path.join(envWt.dir, '.env.local'), 'API_KEY=secret\n');
+
+  const pemWt = createWorktree(wbWorktrees, 'wt-ignored-pem', { from: mergedSha });
+  fs.writeFileSync(path.join(pemWt.dir, 'dev.pem'), 'PRIVATE KEY\n');
+
+  const localCfgWt = createWorktree(wbWorktrees, 'wt-ignored-cfg', { from: mergedSha });
+  fs.mkdirSync(path.join(localCfgWt.dir, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(localCfgWt.dir, '.claude', 'settings.local.json'), '{"key":1}\n');
+
+  const wrongBranchWt = createWorktree(wbWorktrees, 'wt-wrong-branch', { branch: 'sasha/other-branch', from: mergedSha });
+
+  // Case 9 variants: extra local commit, non-main merge, closed unmerged, open PR, merged+open PR.
+  const extraCommitWt = createWorktree(wbWorktrees, 'wt-extra-commit', { branch: 'sasha/extra', from: mergedSha, commitFile: 'extra.txt', commitText: 'extra\n' });
+  const nonMainWt = createWorktree(wbWorktrees, 'wt-non-main', { branch: 'sasha/release-pr', commitFile: 'rel.txt', commitText: 'rel\n' });
+  const closedUnmergedWt = createWorktree(wbWorktrees, 'wt-closed-unmerged', { branch: 'sasha/closed-pr', commitFile: 'cl.txt', commitText: 'cl\n' });
+  const openPrWt = createWorktree(wbWorktrees, 'wt-open-pr', { branch: 'sasha/open-pr', commitFile: 'op.txt', commitText: 'op\n' });
+  const bothMergedAndOpenWt = createWorktree(wbWorktrees, 'wt-merged-and-open', { branch: 'sasha/both-pr', commitFile: 'bo.txt', commitText: 'bo\n' });
+
+  f.mutate(s => {
+    s.commitPulls = {
+      [mergedSha]: [prObj(80, { headRef: 'sasha/m8-edit' })],
+      [extraCommitWt.sha]: [],
+      [nonMainWt.sha]: [prObj(91, { baseRef: 'release', headRef: 'sasha/release-pr' })],
+      [closedUnmergedWt.sha]: [prObj(92, { state: 'closed', mergedAt: null, headRef: 'sasha/closed-pr' })],
+      [openPrWt.sha]: [prObj(93, { state: 'open', mergedAt: null, headRef: 'sasha/open-pr' })],
+      [bothMergedAndOpenWt.sha]: [
+        prObj(94, { headRef: 'sasha/both-pr' }),
+        prObj(95, { state: 'open', mergedAt: null, headRef: 'sasha/both-pr' }),
+      ],
+    };
+  });
+
+  const res = mergeCli();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).state, 'merged');
+
+  // None of these worktrees may be switched to baseSha (origin/main).
+  for (const [label, wt, expectedSha] of [
+    ['uncommitted edit', mergedWt, mergedSha],
+    ['untracked file', untrackedWt, mergedSha],
+    ['ignored .env.local', envWt, mergedSha],
+    ['ignored dev.pem', pemWt, mergedSha],
+    ['ignored settings.local.json', localCfgWt, mergedSha],
+    ['wrong branch', wrongBranchWt, mergedSha],
+    ['extra commit', extraCommitWt, extraCommitWt.sha],
+    ['non-main merge', nonMainWt, nonMainWt.sha],
+    ['closed unmerged', closedUnmergedWt, closedUnmergedWt.sha],
+    ['open PR', openPrWt, openPrWt.sha],
+    ['merged + open PR', bothMergedAndOpenWt, bothMergedAndOpenWt.sha],
+  ]) {
+    assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), expectedSha, `${label} must remain on its commit`);
+    assert.notEqual(git(wt.dir, 'rev-parse', 'HEAD'), baseSha, `${label} must not switch to origin/main`);
+  }
+  assert.equal(fs.readFileSync(path.join(mergedWt.dir, 'e.txt'), 'utf8'), 'uncommitted edit\n');
+  assert.equal(fs.readFileSync(path.join(untrackedWt.dir, 'new-file.txt'), 'utf8'), 'untracked\n');
+  assert.equal(fs.readFileSync(path.join(envWt.dir, '.env.local'), 'utf8'), 'API_KEY=secret\n');
+
+  const log = readCleanup();
+  assert.ok(log.some(r => r.path === mergedWt.dir && r.action === 'keep' && /dirty/.test(r.reason)));
+  assert.ok(log.some(r => r.path === untrackedWt.dir && r.action === 'keep' && /dirty/.test(r.reason)));
+  assert.ok(log.some(r => r.path === envWt.dir && r.action === 'keep' && /ignored file: \.env\.local/.test(r.reason)));
+  assert.ok(log.some(r => r.path === pemWt.dir && r.action === 'keep' && /ignored file: dev\.pem/.test(r.reason)));
+  assert.ok(log.some(r => r.path === localCfgWt.dir && r.action === 'keep' && /ignored file: \.claude/.test(r.reason)));
+  assert.ok(log.some(r => r.path === wrongBranchWt.dir && r.action === 'keep' && /does not match merged PR/.test(r.reason)));
+  assert.ok(log.some(r => r.path === extraCommitWt.dir && r.action === 'keep' && /no PR for commit/.test(r.reason)));
+  assert.ok(log.some(r => r.path === nonMainWt.dir && r.action === 'keep' && /no merged PR to main/.test(r.reason)));
+  assert.ok(log.some(r => r.path === closedUnmergedWt.dir && r.action === 'keep' && /no merged PR to main/.test(r.reason)));
+  assert.ok(log.some(r => r.path === openPrWt.dir && r.action === 'keep' && /open PR #93/.test(r.reason)));
+  assert.ok(log.some(r => r.path === bothMergedAndOpenWt.dir && r.action === 'keep' && /open PR #95/.test(r.reason)));
+});
+
+test('MONO-1535: deploy.mjs merge preserves busy or unknown-busy worktrees, re-checks busy mid-sweep, and retries on next merge (case 11)', t => {
+  const ctx = setupMergedWorktreesFixture(t);
+  const { f, root, wbWorktrees, baseSha, git, createWorktree, readCleanup, prObj, env, mergeCli } = ctx;
+
+  const wtA = createWorktree(wbWorktrees, 'wt-1-first', { branch: 'sasha/busy-a', commitFile: 'a.txt', commitText: 'a\n' });
+  const wtB = createWorktree(wbWorktrees, 'wt-2-second', { branch: 'sasha/busy-b', commitFile: 'b.txt', commitText: 'b\n' });
+  f.mutate(s => {
+    s.commitPulls = {
+      [wtA.sha]: [prObj(111, { headRef: 'sasha/busy-a' })],
+      [wtB.sha]: [prObj(112, { headRef: 'sasha/busy-b' })],
+    };
+  });
+
+  // 1. Unknown busy (broken ps) -> both kept, merge succeeds.
+  const badBin = path.join(root, 'bad-bin');
+  fs.mkdirSync(badBin, { recursive: true });
+  fs.writeFileSync(path.join(badBin, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const unknownRes = mergeCli(ctx.repo, { extraEnv: { PATH: `${badBin}${path.delimiter}${env.PATH}` } });
+  assert.equal(unknownRes.status, 0, unknownRes.stderr);
+  assert.equal(JSON.parse(unknownRes.stdout).state, 'merged');
+  assert.equal(git(wtA.dir, 'rev-parse', 'HEAD'), wtA.sha);
+  assert.equal(git(wtB.dir, 'rev-parse', 'HEAD'), wtB.sha);
+  assert.ok(readCleanup().some(r => r.path === wtA.dir && r.action === 'keep' && /process list unavailable/.test(r.reason)));
+
+  // 2. Process starts inside wtB mid-sweep (after wtA's ps check) -> wtA detached, wtB kept.
+  const realPs = spawnSync('which', ['ps'], { encoding: 'utf8' }).stdout.trim();
+  const wrapBin = path.join(root, 'wrap-ps');
+  fs.mkdirSync(wrapBin, { recursive: true });
+  const marker = path.join(root, 'ps-fired');
+  const pidFile = path.join(root, 'holder.pid');
+  const readyFile = path.join(root, 'holder.ready');
+  const killHolder = () => {
+    try {
+      const pid = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL');
+    } catch {}
+  };
+  t.after(killHolder);
+  const holderScript = path.join(root, 'holder.cjs');
+  fs.writeFileSync(holderScript, `const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(readyFile)}, 'ok');
+setInterval(() => {}, 1000);
+`);
+  const launchScript = path.join(root, 'launch.cjs');
+  fs.writeFileSync(launchScript, `const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const child = spawn(process.execPath, [${JSON.stringify(holderScript)}], { cwd: ${JSON.stringify(wtB.dir)}, detached: true, stdio: 'ignore' });
+child.unref();
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+const until = Date.now() + 5000;
+while (!fs.existsSync(${JSON.stringify(readyFile)}) && Date.now() < until) {}
+`);
+  fs.writeFileSync(path.join(wrapBin, 'ps'), `#!/bin/sh
+if [ "$1" = "-ww" ] && [ ! -f ${JSON.stringify(marker)} ]; then
+  : > ${JSON.stringify(marker)}
+  tmp=${JSON.stringify(path.join(root, 'ps.out'))}
+  ${JSON.stringify(realPs)} "$@" > "$tmp"
+  status=$?
+  ${JSON.stringify(process.execPath)} ${JSON.stringify(launchScript)}
+  cat "$tmp"
+  rm -f "$tmp"
+  exit $status
+fi
+exec ${JSON.stringify(realPs)} "$@"
+`, { mode: 0o755 });
+
+  const midSweepRes = mergeCli(ctx.repo, { extraEnv: { PATH: `${wrapBin}${path.delimiter}${env.PATH}` } });
+  assert.equal(midSweepRes.status, 0, midSweepRes.stderr);
+  assert.equal(git(wtA.dir, 'rev-parse', 'HEAD'), baseSha, 'idle wtA must be detached to origin/main');
+  assert.equal(git(wtB.dir, 'rev-parse', 'HEAD'), wtB.sha, 'wtB occupied mid-sweep must stay untouched');
+  assert.ok(readCleanup().some(r => r.path === wtB.dir && r.action === 'keep' && /process/.test(r.reason)));
+
+  // 3. After process exits, next merge picks up wtB.
+  const pid = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+  killHolder();
+  const waitExit = Date.now() + 3000;
+  while (Date.now() < waitExit) {
+    try { process.kill(pid, 0); } catch { break; }
+  }
+  const retryRes = mergeCli();
+  assert.equal(retryRes.status, 0, retryRes.stderr);
+  assert.equal(git(wtB.dir, 'rev-parse', 'HEAD'), baseSha, 'wtB must be detached once process exits');
+});
+
+test('MONO-1535: cleanup failure leaves deploy.mjs merge exit code and JSON output unchanged and next merge cleans remainder (case 12)', t => {
+  const normalizeMergeOut = out => {
+    assert.equal(typeof out.closedAt, 'number');
+    const { closedAt: _ts, ...rest } = out;
+    return rest;
+  };
+
+  // Baseline merge output with no worktrees / no failure.
+  const baseCtx = setupMergedWorktreesFixture(t);
+  const baseRes = baseCtx.mergeCli();
+  assert.equal(baseRes.status, 0, baseRes.stderr);
+  const baseOut = normalizeMergeOut(JSON.parse(baseRes.stdout));
+
+  // Merge where GitHub pulls lookup fails -> exit 0, identical output, error in cleanup.jsonl.
+  const ctx = setupMergedWorktreesFixture(t);
+  const { f, wbWorktrees, baseSha, git, createWorktree, readCleanup, prObj, mergeCli } = ctx;
+  const wt = createWorktree(wbWorktrees, 'wt-retry', { branch: 'sasha/retry-12', commitFile: 'r.txt', commitText: 'r\n' });
+  f.mutate(s => { s.commitPullsError = 'HTTP 500: GitHub unavailable'; });
+  const failGhRes = mergeCli();
+  assert.equal(failGhRes.status, 0, failGhRes.stderr);
+  assert.deepEqual(normalizeMergeOut(JSON.parse(failGhRes.stdout)), baseOut);
+  assert.equal(f.read().merged, true);
+  assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), wt.sha);
+  assert.ok(readCleanup().some(r => r.path === wt.dir && r.action === 'keep' && /HTTP 500/.test(r.reason)));
+
+  // Merge where git switch fails due to index.lock -> exit 0, identical output, error in cleanup.jsonl.
+  f.mutate(s => {
+    delete s.commitPullsError;
+    s.commitPulls = { [wt.sha]: [prObj(120, { headRef: 'sasha/retry-12' })] };
+  });
+  const wtGitDir = path.resolve(wt.dir, git(wt.dir, 'rev-parse', '--git-dir'));
+  const indexLock = path.join(wtGitDir, 'index.lock');
+  fs.writeFileSync(indexLock, 'locked');
+  const failSwitchRes = mergeCli();
+  assert.equal(failSwitchRes.status, 0, failSwitchRes.stderr);
+  assert.deepEqual(normalizeMergeOut(JSON.parse(failSwitchRes.stdout)), baseOut);
+  assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), wt.sha);
+  assert.ok(readCleanup().some(r => r.path === wt.dir && r.action === 'keep' && /switch failed/.test(r.reason)));
+
+  // Next merge after index.lock is removed cleans up the remainder.
+  fs.unlinkSync(indexLock);
+  const okRes = mergeCli();
+  assert.equal(okRes.status, 0, okRes.stderr);
+  assert.equal(git(wt.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD');
+  assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), baseSha);
+});
+
+test('MONO-1535 review B5: releaseMergedWorktrees runs after deploy.lock is released', t => {
+  const ctx = setupMergedWorktreesFixture(t);
+  const { f, root, wbWorktrees, baseSha, git, createWorktree, prObj, mergeCli } = ctx;
+  const wt = createWorktree(wbWorktrees, 'wt-outside-lock', { branch: 'sasha/outside-lock', commitFile: 'l.txt', commitText: 'l\n' });
+  f.mutate(s => {
+    s.recordLockStateAt = path.join(root, 'deploy.lock');
+    s.commitPulls = {
+      [wt.sha]: [{ ...prObj(155, { headRef: 'sasha/outside-lock' }), merge_commit_sha: baseSha, head: { ref: 'sasha/outside-lock', repo: { full_name: 'test/product' } } }],
+    };
+  });
+  const res = mergeCli();
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).state, 'merged');
+  assert.equal(f.read().lockHeldDuringCleanup, false, 'deploy.lock must be released before releaseMergedWorktrees runs');
+  assert.equal(git(wt.dir, 'rev-parse', 'HEAD'), baseSha);
+});
+
 test('MONO-1536: deploy.mjs merge removes vanished copy session temp folder, keeps neighbor and foreign entries, works with Codex-only env, and ignores cleanup errors', t => {
   const f = fixture(t, [{ kind: 'none', paths: ['**'], reason: 'none' }]);
   const root = fs.realpathSync(f.root);
