@@ -284,17 +284,19 @@ test "install via file:// in TempDir, preserves resolve.mjs, blocks on Claude Co
             assert mono_kit.json_u64(cur3, "sequence") == .Some(3u64)
             assert mono_kit.json_str(cur3, "commit") == .Some(c1.clone())
 
-            // Claude Code present stops BEFORE any changes
+            // Empty ~/.claude without installed_plugins.json and without claude in PATH is ignored;
+            // a real Claude profile without claude in PATH stops BEFORE any changes.
             let claude_dir = "$home/.claude"
             assert_in_temp_inst(root, claude_dir)
-            std.sys.Fs.make_dir_all(claude_dir)?
+            std.sys.Fs.make_dir_all("$claude_dir/plugins")?
+            mono_kit.write_atomic_text("$claude_dir/plugins/installed_plugins.json", "{\"version\":2,\"plugins\":{}}\n", 420u32, false)?
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Env.Test.set("MONO_VERSION", "0.116.0")
             std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
             assert run_install([]) == 1u8
             let jcl = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
             assert mono_kit.json_str(jcl, "outcome") == .Some("stopped")
-            assert (mono_kit.json_str(jcl, "reason") ?? "").contains("Claude Code")
+            assert (mono_kit.json_str(jcl, "reason") ?? "").contains("claude")
             assert mono_kit.json_str(mono_kit.read_json("$mono_dir/releases/current.json")?, "commit") == .Some(c1)
         }
     }
