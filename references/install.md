@@ -154,7 +154,6 @@ places, and `~/.mono/releases/.machines-status.json` directly and reports
 
 ### In-session reload and compaction hint
 
-<<<<<<< HEAD
 In Claude, an open orchestrator chat checks `pack-releases.mjs current` after a
 pack release/update or at new session start (not on every turn) and, when
 `current.version` differs from `<pack-root>/VERSION`, reads
@@ -163,15 +162,6 @@ pack release/update or at new session start (not on every turn) and, when
 version checks, and continues without re-invoking the skill (live workers stay
 on their bound version); in Codex and Antigravity in-session reload is
 unverified, so running sessions keep old rules until restarted.
-=======
-Legacy `scripts/pack-install.mjs` admission (normal `0.116.0` updates use
-`bin/mono install`, which verifies `SHA256SUMS.txt` and the release manifest
-directly without a tag checkout or `--check-admission`).
-
-`--check-admission` remains available as an optional read-only dry-run; normal
-background updates verify release identity and integrity once directly inside
-the single locked run without a separate preliminary pass:
->>>>>>> origin/main
 
 After a compaction the orchestrator always rereads that file in full. In Claude
 the plugin's `SessionStart` hook (`compact`, `bin/mono compact-hint` with
