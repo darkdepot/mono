@@ -7,7 +7,6 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   DELIVERY_SKILLS,
-  READ_BUDGET_MAX_BYTES,
   measureReadBudget,
   readingPaths,
 } from "./read-budget.mjs";
@@ -46,7 +45,7 @@ test("measureReadBudget handles recursive union, shared files, cycles, aliases, 
   write("references/nested.md", "Read `references/shared.md`.\n");
 
   // Nested conditional addition is included in full mode
-  write("references/large.md", "x".repeat(READ_BUDGET_MAX_BYTES));
+  write("references/large.md", "x".repeat(4096));
   write("references/nested.md", "Read when:\n- `references/large.md` — conditional.\n");
   assert.ok(measureReadBudget(scratch).files.some((entry) => entry.path === "references/large.md"));
   write("references/nested.md", "Read `references/shared.md`.\n");

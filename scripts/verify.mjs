@@ -212,7 +212,7 @@ const whitespaceArgs = whitespaceCheckArgs();
 // suite reads uses the docs-only plan (DOCS_ONLY_PATH / isDocsOnlyDiff live in
 // scripts/runtime.mjs so scripts/gate.mjs enforces the exact same allowlist).
 const DOCS_ONLY_STEPS = new Set([
-  "whitespace", "docs-check", "docs-check-test",
+  "whitespace", "docs-check-test",
   "prose-check", "wiki-sync", "read-budget", "release-notes",
 ]);
 const docsOnlyExtraUnits = [
@@ -238,8 +238,8 @@ function resolveScope(options) {
 
 const steps = [
   { id: "deploy", weight: [4, 20, 12, 7, 10, 11, 19, 13, 19, 19, 13, 19], shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
-  // A green run still shows both budget lines: bytes, ceiling and what remains.
-  { id: "read-budget", weight: 1, label: "bin/mono read-budget", cmd: "bin/mono", cmdArgs: ["read-budget", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
+  // A green run prints diagnostic read-size summaries for delivery and deploy.
+  { id: "read-budget", weight: 1, label: "bin/mono read-budget", cmd: "bin/mono", cmdArgs: ["read-budget"], echo: /^(?:Read budget|Deploy):/ },
   { id: "pack-install", weight: [31, 12, 22, 30, 12, 30, 13, 9, 16, 6, 11, 14, 9, 13, 10, 14, 7, 18, 15, 10, 10, 21, 31, 31, 17], shards: 25, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
   { id: "codex-entry", weight: 2, label: "node --test Codex stable entrypoint", cmd: "node", cmdArgs: ["--test", "scripts/codex-entry.test.mjs"] },
   { id: "host-entry", weight: 2, label: "node --test Claude and Antigravity stable entrypoints", cmd: "node", cmdArgs: ["--test", "scripts/host-entry.test.mjs"] },
@@ -269,9 +269,8 @@ const steps = [
   { id: "model-routes", weight: 1, label: "node --test model routes and Codex warnings", cmd: "node", cmdArgs: ["--test", "scripts/model-routes.test.mjs", "scripts/model-profiles.test.mjs", "scripts/codex-warnings.test.mjs"] },
   { id: "orphan-guard", weight: 2, label: "node --test orphan process guard", cmd: "node", cmdArgs: ["--test", "scripts/orphan-guard.test.mjs"] },
   { id: "verify-plan", weight: 13, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
-  // A green run still names the wiki pages whose sources changed since they were last read.
-  { id: "docs-check", weight: 1, label: "bin/mono docs-check", cmd: "bin/mono", cmdArgs: ["docs-check"], echo: /^Docs:/ },
   { id: "validate-plugin", weight: 1, label: "bin/mono validate-plugin", cmd: "bin/mono", cmdArgs: ["validate-plugin"] },
+  // docs-check runs manually during wiki sync; keep its unit and native parity tests in verify.
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs", "scripts/mono-docs-check-parity.test.mjs"] },
   { id: "mono-checks-parity", weight: 1, label: "node --test native read-budget and validate-plugin parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-checks-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },

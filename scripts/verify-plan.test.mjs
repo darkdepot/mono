@@ -500,19 +500,18 @@ fi
 exit 0
 `, { mode: 0o700 });
 
-  // 1. Local without Blood and without MONO_BIN: runs ordinary docs tests, marks bin/mono AND docs-check-test SKIP + ok:false, and --rerun-failed re-runs all three.
+  // 1. Local without Blood and without MONO_BIN: runs ordinary docs tests, marks bin/mono AND docs-check-test SKIP + ok:false, and --rerun-failed re-runs both.
   const localReport = path.join(scratch, "local-no-blood.json");
   const localNoBlood = spawnSync(process.execPath, [verify, "--scope", "docs-only", "--report", localReport], { cwd: scratch, env: baseEnv, encoding: "utf8" });
   assert.equal(localNoBlood.status, 1, localNoBlood.stdout + localNoBlood.stderr);
-  assert.match(localNoBlood.stdout, /SKIP bin\/mono docs-check \(skipped: blood compiler not found and MONO_BIN is not set\)/);
   assert.match(localNoBlood.stdout, /SKIP bin\/mono read-budget \(skipped: blood compiler not found and MONO_BIN is not set\)/);
   assert.match(localNoBlood.stdout, /SKIP node --test docs check \(.*ordinary tests passed, native parity skipped/);
-  assert.match(localNoBlood.stdout, /Verification incomplete:.*3 skipped/);
+  assert.match(localNoBlood.stdout, /Verification incomplete:.*2 skipped/);
   assert.doesNotMatch(localNoBlood.stdout, /Verification passed/);
   assert.match(fs.readFileSync(nodeCallsLog, "utf8"), /docs-check\.test\.mjs/, "ordinary docs tests must still execute when Blood is missing");
 
   const parsedLocal = JSON.parse(fs.readFileSync(localReport, "utf8"));
-  for (const id of ["docs-check", "read-budget", "docs-check-test"]) {
+  for (const id of ["read-budget", "docs-check-test"]) {
     const u = parsedLocal.units.find((entry) => entry.id === id);
     assert.equal(u.ok, false, `${id} must not be ok:true when native checks are skipped`);
   }
@@ -527,17 +526,16 @@ exit 0
   assert.match(ordFail.stdout, /FAIL node --test docs check/);
   assert.match(ordFail.stdout, /ordinary docs test failed/);
 
-  // Adding MONO_BIN and running --rerun-failed must re-run all 3 skipped checks (docs-check, read-budget, docs-check-test).
+  // Adding MONO_BIN and running --rerun-failed must re-run both skipped checks (read-budget, docs-check-test).
   const rerun = spawnSync(process.execPath, [verify, "--scope", "docs-only", "--rerun-failed", localReport], {
     cwd: scratch,
     env: { ...baseEnv, MONO_BIN: env.MONO_BIN },
     encoding: "utf8",
   });
   assert.equal(rerun.status, 0, rerun.stdout + rerun.stderr);
-  assert.match(rerun.stdout, /PASS bin\/mono docs-check/);
   assert.match(rerun.stdout, /PASS bin\/mono read-budget/);
   assert.match(rerun.stdout, /PASS node --test docs check/);
-  assert.match(rerun.stdout, /Verification passed \(3 checks, failed checks only\)\./);
+  assert.match(rerun.stdout, /Verification passed \(2 checks, failed checks only\)\./);
 
   // 2. CI / --machine without Blood and without MONO_BIN (even without CI=true): fails bin/mono AND requires native parity.
   const ciReport = path.join(scratch, "ci-no-blood.json");
@@ -547,11 +545,10 @@ exit 0
     encoding: "utf8",
   });
   assert.equal(ciNoBlood.status, 1, ciNoBlood.stdout + ciNoBlood.stderr);
-  assert.match(ciNoBlood.stdout, /FAIL bin\/mono docs-check \(blood compiler not found and MONO_BIN is not set \(required in CI\)\)/);
   assert.match(ciNoBlood.stdout, /FAIL bin\/mono read-budget \(blood compiler not found and MONO_BIN is not set \(required in CI\)\)/);
   assert.match(ciNoBlood.stdout, /FAIL node --test docs check/);
   const parsedReport = JSON.parse(fs.readFileSync(ciReport, "utf8"));
-  for (const id of ["docs-check", "read-budget", "docs-check-test"]) {
+  for (const id of ["read-budget", "docs-check-test"]) {
     assert.equal(parsedReport.units.find((u) => u.id === id).ok, false, `CI must mark ${id} failed`);
   }
 
@@ -579,7 +576,6 @@ chmod 0755 "$out"
   fs.writeFileSync(nodeCallsLog, "");
   const warmRun = spawnSync(process.execPath, [verify, "--scope", "docs-only"], { cwd: scratch, env: warmEnv, encoding: "utf8" });
   assert.equal(warmRun.status, 0, warmRun.stdout + warmRun.stderr);
-  assert.match(warmRun.stdout, /PASS bin\/mono docs-check/);
   assert.match(warmRun.stdout, /PASS bin\/mono read-budget/);
   assert.match(fs.readFileSync(nodeCallsLog, "utf8"), /req=1 args=.*mono-docs-check-parity\.test\.mjs/, "verify must set MONO_REQUIRE_NATIVE_PARITY=1 when Blood is available");
   const buildCount = fs.readFileSync(buildLog, "utf8").trim().split("\n").filter(Boolean).length;
@@ -603,13 +599,12 @@ chmod 0755 "$out"
     encoding: "utf8",
   });
   assert.equal(brokenRun.status, 1, brokenRun.stdout + brokenRun.stderr);
-  assert.match(brokenRun.stdout, /SKIP bin\/mono docs-check/);
   assert.match(brokenRun.stdout, /SKIP bin\/mono read-budget/);
   assert.match(brokenRun.stdout, /SKIP node --test docs check/);
-  assert.match(brokenRun.stdout, /Verification incomplete:.*3 skipped/);
+  assert.match(brokenRun.stdout, /Verification incomplete:.*2 skipped/);
   assert.doesNotMatch(brokenRun.stdout, /Verification passed/);
   const parsedBroken = JSON.parse(fs.readFileSync(brokenReport, "utf8"));
-  for (const id of ["docs-check", "read-budget", "docs-check-test"]) {
+  for (const id of ["read-budget", "docs-check-test"]) {
     assert.equal(parsedBroken.units.find((entry) => entry.id === id).ok, false, `broken Blood must not mark ${id} ok:true`);
   }
 });
@@ -654,7 +649,7 @@ exit 0
   const docsPlan = JSON.parse(docsRun("--list", "--machines", "1", "--pr-scope").stdout);
   assert.equal(docsPlan.scope, "docs-only");
   assert.deepEqual(docsPlan.units.map((u) => u.id).sort(), [
-    "docs-check", "docs-check-test", "prose-check",
+    "docs-check-test", "prose-check",
     "read-budget", "release-notes", "validate-workflow-fast", "whitespace", "wiki-sync",
   ]);
   // Explicit --scope overrides without re-inspecting git diff and conflicts with --pr-scope.

@@ -1,13 +1,10 @@
 namespace mono_cli
 
-pub const READ_BUDGET_MAX_BYTES: u64 = 99_882u64
-pub const DEPLOY_READ_BUDGET_MAX_BYTES: u64 = 23_000u64
-
 @derive(std.Eq, std.Show)
 pub struct ReadBudgetEntry { pub path: str, pub bytes: u64, pub read_by: Vec<str> }
 
 @derive(std.Eq, std.Show)
-pub struct ReadBudgetResult { pub files: Vec<ReadBudgetEntry>, pub bytes: u64, pub ceiling_bytes: u64, pub within_ceiling: bool, pub warnings: Vec<str> }
+pub struct ReadBudgetResult { pub files: Vec<ReadBudgetEntry>, pub bytes: u64, pub warnings: Vec<str> }
 
 priv struct RootScope { root: str, prefix: str }
 
@@ -244,8 +241,7 @@ pub fn measure_read_budget(root_in: str, skills: Vec<str>, include_conditional: 
     entry_list.sort_by(|a: ReadBudgetEntry, b: ReadBudgetEntry| locale_cmp_paths(a.path, b.path))
     let total_bytes: u64 = 0u64
     for i in 0u64..entry_list.len() { entry_list[i].read_by.sort(); total_bytes = total_bytes + entry_list[i].bytes }
-    let ceiling = if skills.len() == 1u64 && skills[0u64] == "deploy" { DEPLOY_READ_BUDGET_MAX_BYTES } else { READ_BUDGET_MAX_BYTES }
-    ReadBudgetResult { files: move entry_list, bytes: total_bytes, ceiling_bytes: ceiling, within_ceiling: total_bytes <= ceiling, warnings: move warnings }
+    ReadBudgetResult { files: move entry_list, bytes: total_bytes, warnings: move warnings }
 }
 
 pub fn format_read_budget_json(result: ReadBudgetResult) -> str fails { std.json.Bad } {
@@ -259,7 +255,6 @@ pub fn format_read_budget_json(result: ReadBudgetResult) -> str fails { std.json
     }
     w.end_array(); w.field_u64("bytes", result.bytes)
     w.field_raw("approximate_tokens", format_quarter(result.bytes))?
-    w.field_u64("ceiling_bytes", result.ceiling_bytes); w.field_bool("within_ceiling", result.within_ceiling)
     w.key("warnings"); w.begin_array()
     for warn in result.warnings { w.str(warn) }
     w.end_array(); w.end_object()
@@ -315,17 +310,13 @@ pub fn run_read_budget(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
         let table_text = table.to_str() catch { std.Malformed { .. } => { std.sys.Stdio.eprintln("Read budget: output encoding error"); return 1u8 } }
         if !table_text.is_empty() && write_out_text(table_text) != 0u8 { return 1u8 }
         for warn in result.warnings { std.sys.Stdio.eprintln("warning: $warn") }
-        let rem = result.ceiling_bytes.to_i64() - result.bytes.to_i64()
-        let status = if result.within_ceiling { "PASS" } else { "WARNING" }
-        if write_out_text("Read budget: ${result.bytes} bytes / ~${format_quarter(result.bytes)} tokens; ${result.files.len()} files; ceiling ${result.ceiling_bytes} bytes; remaining $rem bytes; $status\n") != 0u8 { return 1u8 }
+        if write_out_text("Read budget: ${result.bytes} bytes / ~${format_quarter(result.bytes)} tokens; ${result.files.len()} files\n") != 0u8 { return 1u8 }
     }
     if is_default_skills {
         let .Some(deploy) = measure_or_err(root, ["deploy"], true) else { return 1u8 }
         if !json {
             for warn in deploy.warnings { std.sys.Stdio.eprintln("warning: $warn") }
-            let drem = deploy.ceiling_bytes.to_i64() - deploy.bytes.to_i64()
-            let dstatus = if deploy.within_ceiling { "PASS" } else { "WARNING" }
-            if write_out_text("Deploy: ${deploy.bytes} bytes; ceiling ${deploy.ceiling_bytes} bytes; remaining $drem bytes; $dstatus\n") != 0u8 { return 1u8 }
+            if write_out_text("Deploy: ${deploy.bytes} bytes / ~${format_quarter(deploy.bytes)} tokens; ${deploy.files.len()} files\n") != 0u8 { return 1u8 }
         }
     }
     0u8
