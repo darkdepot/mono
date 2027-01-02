@@ -18,11 +18,9 @@ const GIB = 1024 ** 3;
 // Ubuntu CI weights. Lift only their low-weight tail shards on local Darwin runs so they
 // finish in the middle without bunching up at t=0 (CI plan and digest stay unchanged).
 const DARWIN_LOCAL_WEIGHT_FLOOR = new Map([
-  ["pack-install", 14], ["delivery-runtime", 14],
+  ["delivery-runtime", 14],
   ["deploy", 14], ["agent-launch", 14],
   ["skills", 14],
-  ["workbench-deploy-readiness", 14],
-  ["workbench-agent", 14], ["workbench-rollback", 14],
 ]);
 
 function macPerfCores() {
@@ -246,9 +244,6 @@ const steps = [
   { id: "deploy", weight: [4, 20, 12, 7, 10, 11, 19, 13, 19, 19, 13, 19], shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
   // A green run prints diagnostic read-size summaries for delivery and deploy.
   { id: "read-budget", weight: 1, label: "bin/mono read-budget", cmd: "bin/mono", cmdArgs: ["read-budget"], echo: /^(?:Read budget|Deploy):/ },
-  { id: "pack-install", weight: [31, 12, 22, 30, 12, 30, 13, 9, 16, 6, 11, 14, 9, 13, 10, 14, 7, 18, 15, 10, 10, 21, 31, 31, 17], shards: 25, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
-  { id: "codex-entry", weight: 2, label: "node --test Codex stable entrypoint", cmd: "node", cmdArgs: ["--test", "scripts/codex-entry.test.mjs"] },
-  { id: "host-entry", weight: 2, label: "node --test Claude and Antigravity stable entrypoints", cmd: "node", cmdArgs: ["--test", "scripts/host-entry.test.mjs"] },
   { id: "wiki-sync", weight: 8, label: "node --test wiki sync program", cmd: "node", cmdArgs: ["--test", "scripts/wiki-sync.test.mjs"] },
   { id: "login-preflight", weight: 2, label: "node --test login preflight", cmd: "node", cmdArgs: ["--test", "scripts/login-preflight.test.mjs"] },
   // Kept whole until MONO-713 settles its timing fixes in this file.
@@ -259,13 +254,12 @@ const steps = [
   { id: "qa", weight: 6, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-sleep.test.mjs", "scripts/qa-video.test.mjs", "scripts/qa-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-workspace.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
   { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
-  { id: "check-verify-pack-state", weight: 1, label: "node --check scripts/verify-pack-state.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify-pack-state.mjs"] },
   { id: "check-cleanup", weight: 1, label: "node --check scripts/cleanup.mjs", cmd: "node", cmdArgs: ["--check", "scripts/cleanup.mjs"] },
   { id: "check-verify", weight: 1, label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
   { id: "release-notes", weight: 2, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs"] },
   { id: "pack-release", weight: 8, label: "node --test pack release and CI verification", cmd: "node", cmdArgs: ["--test", "scripts/pack-release.test.mjs", "scripts/ci-verification-pin.test.mjs"] },
-  { id: "pack-update", weight: 25, label: "node --test background pack update", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs", "scripts/mono-1090.test.mjs"] },
-  { id: "pack-releases", weight: 2, label: "node --test side-by-side pack releases", cmd: "node", cmdArgs: ["--test", "scripts/pack-releases.test.mjs", "scripts/pack-machines.test.mjs", "scripts/compact-hint.test.mjs"] },
+  { id: "pack-update", weight: 3, label: "node --test pack update shim", cmd: "node", cmdArgs: ["--test", "scripts/pack-update.test.mjs"] },
+  { id: "pack-releases", weight: 2, label: "node --test side-by-side pack releases", cmd: "node", cmdArgs: ["--test", "scripts/pack-releases.test.mjs", "scripts/compact-hint.test.mjs"] },
   { id: "mono-home", weight: 2, label: "node --test Mono folder and fixture home", cmd: "node", cmdArgs: ["--test", "scripts/decision-home.test.mjs", "scripts/mono-home.test.mjs"] },
   { id: "speed-report", weight: 1, label: "node --test speed report", cmd: "node", cmdArgs: ["--test", "scripts/speed-report.test.mjs"] },
   { id: "model-routes", weight: 1, label: "node --test model routes and Codex warnings", cmd: "node", cmdArgs: ["--test", "scripts/model-routes.test.mjs", "scripts/model-profiles.test.mjs", "scripts/codex-warnings.test.mjs"] },
@@ -280,16 +274,13 @@ const steps = [
   { id: "mono-qa-parity", weight: 2, label: "node --test native QA gate, remarks and mutex parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-qa-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },
   { id: "settings", weight: 8, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/project-labels.test.mjs", "scripts/design-tool.test.mjs"] },
-  { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
+  { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs"] },
   { id: "web-scout-quarantine", weight: 3, label: "node --test web scout quarantine", cmd: "node", cmdArgs: ["--test", "scripts/web-scout-quarantine.test.mjs"] },
   { id: "design-snapshot", weight: 4, label: "node --test design snapshot", cmd: "node", cmdArgs: ["--test", "scripts/design-snapshot.test.mjs"] },
   { id: "cleanup", weight: 2, label: "node --test cleanup helpers", cmd: "node", cmdArgs: ["--test", "scripts/cleanup.test.mjs", "scripts/merged-worktrees.test.mjs"] },
   { id: "locks", weight: 6, label: "node --test process locks", cmd: "node", cmdArgs: ["--test", "scripts/locks.test.mjs"] },
   { id: "delivery-runtime", weight: [37, 39, 24, 17, 19, 11, 11, 16], shards: 8, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/landing-guard.test.mjs", "scripts/project-config.test.mjs", "scripts/host-verification.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/mono-ship-parity.test.mjs"] },
   { id: "linear-tools", weight: 1, label: "node --test Linear tool registry", cmd: "node", cmdArgs: ["--test", "scripts/linear-tools.test.mjs"] },
-  { id: "workbench-deploy-readiness", weight: [7, 9, 22, 19, 10], shards: 5, label: "node --test Workbench deploy readiness", cmd: "node", cmdArgs: ["--test", "scripts/workbench-deploy-readiness.test.mjs"] },
-  { id: "workbench-agent", weight: [20, 17], shards: 2, label: "node --test Workbench agent", cmd: "node", cmdArgs: ["--test", "scripts/workbench-agent.test.mjs"] },
-  { id: "workbench-rollback", weight: [5, 11], shards: 2, label: "node --test Workbench rollback", cmd: "node", cmdArgs: ["--test", "scripts/workbench-rollback.test.mjs"] },
   { id: "validate-workflow", weight: 1, label: "bin/mono validate-workflow", cmd: "bin/mono", cmdArgs: ["validate-workflow"] },
   { id: "validate-workflow-test", weight: 1, label: "node --test structural workflow validator and read-budget", cmd: "node", cmdArgs: ["--test", "scripts/validate-workflow.test.mjs", "scripts/read-budget.test.mjs", "scripts/mono-checks.test.mjs"] },
 ];
@@ -301,20 +292,9 @@ const allScriptTests = fs.readdirSync(path.join(root, "scripts"), { withFileType
   .filter((file) => file.isFile() && file.name.endsWith(".test.mjs"))
   .map((file) => "scripts/" + file.name)
   .sort();
-const workbenchTests = allScriptTests
-  .filter((file) => /^scripts\/workbench-.*\.test\.mjs$/.test(file) && !explicitTests.has(file));
-steps.push({
-  id: "workbench",
-  weight: 5,
-  label: "node --test Workbench",
-  cmd: "node",
-  cmdArgs: workbenchTests.length
-    ? ["--test", ...workbenchTests]
-    : ["-e", 'console.error("no unassigned scripts/workbench-*.test.mjs"); process.exit(1);'],
-});
 // Auto-discover any new scripts/*.test.mjs not explicitly assigned to a step,
 // so newly added test files are never silently skipped by CI.
-const assignedTests = new Set([...explicitTests, ...workbenchTests, ...HOST_ONLY_TESTS]);
+const assignedTests = new Set([...explicitTests, ...HOST_ONLY_TESTS]);
 const extraTests = allScriptTests.filter((file) => !assignedTests.has(file));
 if (extraTests.length) {
   steps.push({
@@ -358,7 +338,7 @@ const units = steps.flatMap((step) => step.shards === undefined
 // leave one of the three outer queues free there. The plan never depends on the
 // CPU count of the calculating host.
 const PLAN_QUEUES = 3;
-const busy = new Set(["delivery-runtime-2", "delivery-runtime-1", "pack-install-23", "pack-install-24", "pack-install-1", "pack-install-6", "pack-install-4"]);
+const busy = new Set(["delivery-runtime-2", "delivery-runtime-1"]);
 // Several files run concurrently inside one Node test step. When two runners
 // could both start it immediately, prefer the one launching fewer such groups.
 const nested = new Set(["delivery-runtime", "skills", "settings", "qa"]);
@@ -707,7 +687,7 @@ if (options.machine === undefined && process.platform === "darwin") {
 
 const NATIVE_TEST_STEPS = new Set([
   "docs-check-test", "mono-checks-parity", "validate-workflow-test",
-  "wiki-sync", "codex-entry", "delivery-runtime", "verify-plan",
+  "wiki-sync", "delivery-runtime", "verify-plan", "pack-update",
 ]);
 const isNativeStep = (step) => step.cmd === "bin/mono";
 const isNativeParityStep = (step) => NATIVE_TEST_STEPS.has(step.step ?? step.id);

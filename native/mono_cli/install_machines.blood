@@ -124,6 +124,18 @@ priv fn try_read_launcher(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(move text)
 }
 
+pub fn cached_launcher_path(mono_home: str, version: str) -> str {
+    std.path.join_in(.Posix, std.path.join_in(.Posix, std.path.join_in(.Posix, mono_home, "bin"), version), "mono-launcher")
+}
+
+pub fn cache_release_launcher(mono_home: str, version: str, pack_root: str) needs { std.sys.Fs, std.sys.Env } {
+    if mono_home.is_empty() || version.is_empty() || version == "unknown" { return }
+    let src = std.path.join_in(.Posix, std.path.join_in(.Posix, pack_root, "bin"), "mono")
+    if try_read_launcher(src) is .Some(text) {
+        let _ = try mono_kit.write_atomic_text(cached_launcher_path(mono_home, version), text, 493u32, true)
+    }
+}
+
 priv fn split_semver_parts(raw: str) -> Option<(u64, u64, u64, str)> {
     let no_build = match (try raw.trim().find("+")) { .Ok(i) => raw.trim()[0u64..i].clone(), .Err(_) => raw.trim().clone() }
     let (core, pre) = match (try no_build.find("-")) {
@@ -153,130 +165,38 @@ pub fn compare_semver(a: str, b: str) -> i32 {
     if pre1 < pre2 { -1i32 } else if pre1 > pre2 { 1i32 } else { 0i32 }
 }
 
-priv fn pack_dir_version(dir: str) -> Option<str> needs { std.sys.Fs } {
-    if read_version_file(std.path.join_in(.Posix, dir, "VERSION")) is .Some(v) {
-        if looks_like_semver(v) { return .Some(move v) }
-    }
-    if read_regular_json_opt(std.path.join_in(.Posix, dir, RELEASE_MANIFEST_FILE)) is .Some(m) {
-        if mono_kit.json_str(m, "version") is .Some(v) {
-            if looks_like_semver(v) { return .Some(move v) }
+priv fn read_current_launcher(ctx: PlaceContext, is_install: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    // 1. Explicit launcher passed down by a newer version running `mono install <older>`.
+    if std.sys.Env.var("MONO_REMOTE_LAUNCHER") is .Some(raw_l) {
+        let lp = raw_l.trim()
+        if !lp.is_empty() {
+            if try_read_launcher(lp) is .Some(t) { return t }
         }
     }
-    .None
-}
-
-priv fn find_pack_root_for_version(releases_root: str, target_ver: str) -> Option<str> needs { std.sys.Fs } {
-    if releases_root.is_empty() || target_ver.is_empty() || target_ver == "unknown" { return .None }
-    let entries = std.sys.Fs.list(releases_root) catch { std.sys.IoError { .. } => return .None }
-    for e in entries {
-        if e.kind == std.sys.FileKind.Dir && is_commit_sha(e.name) {
-            let dir = std.path.join_in(.Posix, releases_root, e.name)
-            if pack_dir_version(dir) == .Some(target_ver.clone()) {
-                if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, dir, "bin"), "mono")).is_some() {
-                    return .Some(move dir)
-                }
-            }
-        }
-    }
-    .None
-}
-
-pub fn find_caller_pack_root(releases_root: str, self_ver: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    for env_key in ["MONO_CALLER_PACK_ROOT", "MONO_PACK_ROOT"] {
-        if std.sys.Env.var(env_key) is .Some(raw_pr) {
-            let pr = raw_pr.trim()
-            if !pr.is_empty() && try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, pr, "bin"), "mono")).is_some() {
-                if pack_dir_version(pr) is .Some(pv) {
-                    if self_ver == "unknown" || compare_semver(pv, self_ver) >= 0i32 { return .Some(move pr) }
-                }
-            }
-        }
-    }
-    if find_pack_root_for_version(releases_root, self_ver) is .Some(dir) { return .Some(move dir) }
-    if std.os.argv0_bytes() is .Some(raw) {
-        if (try raw.to_str()) is .Ok(argv0) {
-            if argv0.contains("/") {
-                let resolved = std.sys.Fs.resolve(argv0) catch {
-                    std.sys.IoError { .. } => std.path.normalize_in(.Posix, argv0),
-                }
-                if (try std.path.parent_in(.Posix, resolved)) is .Ok(d1) {
-                    if (try std.path.parent_in(.Posix, d1)) is .Ok(d2) {
-                        if pack_dir_version(d2) == .Some(self_ver.clone()) && try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, d2, "bin"), "mono")).is_some() {
-                            return .Some(move d2)
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if mono_kit.find_repo_root(.None) is .Some(repo) {
-        if pack_dir_version(repo) == .Some(self_ver.clone()) && try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, repo, "bin"), "mono")).is_some() {
-            return .Some(move repo)
-        }
-    }
-    .None
-}
-
-priv fn locate_bin_mono(ctx: PlaceContext, is_install: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    // 2. Launcher cached next to the executing version's binary in `<mono_home>/bin/<version>/mono-launcher`.
     let self_ver = resolve_version()
-    // 1. Executing/calling launcher pack root (e.g. `bin/mono` sets MONO_PACK_ROOT;
-    //    downgrade delegation from a newer version sets MONO_CALLER_PACK_ROOT).
-    for env_key in ["MONO_CALLER_PACK_ROOT", "MONO_PACK_ROOT"] {
-        if std.sys.Env.var(env_key) is .Some(raw_pr) {
-            let pr = raw_pr.trim()
-            if !pr.is_empty() {
-                let ok_ver = match pack_dir_version(pr) {
-                    .Some(pv) => self_ver == "unknown" || compare_semver(pv, self_ver) >= 0i32,
-                    .None => self_ver == "unknown",
-                }
-                if ok_ver {
-                    if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, pr, "bin"), "mono")) is .Some(t) { return t }
-                }
-            }
-        }
-    }
-    // 2. Installed release directory matching the currently executing version (`self_ver`),
-    //    never picking an older target's `ctx.pack_root/bin/mono` on rollback or downgrade.
     if self_ver != "unknown" {
-        if ctx.prev_pack_root is .Some(prev) {
-            if pack_dir_version(prev) == .Some(self_ver.clone()) {
-                if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, prev, "bin"), "mono")) is .Some(t) { return t }
+        if try_read_launcher(cached_launcher_path(ctx.mono_home, self_ver)) is .Some(t) { return t }
+    }
+    // 3. Running from a pack or dev repo checkout before `<version>` was installed locally.
+    if std.sys.Env.var("MONO_PACK_ROOT") is .Some(raw_pr) {
+        let pr = raw_pr.trim()
+        if !pr.is_empty() {
+            let pr_ver = read_version_file(std.path.join_in(.Posix, pr, "VERSION"))
+            let ok_ver = match pr_ver {
+                .Some(pv) => self_ver == "unknown" || compare_semver(pv, self_ver) >= 0i32,
+                .None => self_ver == "unknown",
             }
-        }
-        if ctx.version == self_ver {
-            let from_pack = std.path.join_in(.Posix, std.path.join_in(.Posix, ctx.pack_root, "bin"), "mono")
-            if try_read_launcher(from_pack) is .Some(t) { return t }
-        }
-        if find_pack_root_for_version(ctx.releases_root, self_ver) is .Some(dir) {
-            if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, dir, "bin"), "mono")) is .Some(t) { return t }
+            if ok_ver {
+                if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, pr, "bin"), "mono")) is .Some(t) { return t }
+            }
         }
     }
-    // 3. Adjacent to the executing binary (`argv0`) or current repo checkout.
-    if std.os.argv0_bytes() is .Some(raw) {
-        if (try raw.to_str()) is .Ok(argv0) {
-            if argv0.contains("/") {
-                let resolved = std.sys.Fs.resolve(argv0) catch {
-                    std.sys.IoError { .. } => std.path.normalize_in(.Posix, argv0),
-                }
-                if (try std.path.parent_in(.Posix, resolved)) is .Ok(d1) {
-                    if try_read_launcher(std.path.join_in(.Posix, d1, "mono")) is .Some(t) { return t }
-                    if (try std.path.parent_in(.Posix, d1)) is .Ok(d2) {
-                        if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, d2, "bin"), "mono")) is .Some(t) { return t }
-                    }
-                }
-            }
-        }
+    if is_install && !ctx.is_legacy_target && (self_ver == "unknown" || ctx.version == self_ver) {
+        if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, ctx.pack_root, "bin"), "mono")) is .Some(t) { return t }
     }
     if mono_kit.find_repo_root(.None) is .Some(repo) {
         if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, repo, "bin"), "mono")) is .Some(t) { return t }
-    }
-    // 4. Last-resort fallback only for non-legacy packs (never send a legacy launcher without VERSION support).
-    if ctx.prev_pack_root is .Some(prev) && !ctx.prev_is_legacy {
-        if try_read_launcher(std.path.join_in(.Posix, std.path.join_in(.Posix, prev, "bin"), "mono")) is .Some(t) { return t }
-    }
-    if is_install && !ctx.is_legacy_target {
-        let from_pack = std.path.join_in(.Posix, std.path.join_in(.Posix, ctx.pack_root, "bin"), "mono")
-        if try_read_launcher(from_pack) is .Some(t) { return t }
     }
     fail mono_kit.err("не найден файл bin/mono текущей версии для отправки на другой компьютер")
 }
@@ -294,7 +214,7 @@ pub fn build_remote_script(
     let b = std.text.Builder.new()
     b.push_str("set -eu\n")
     b.push_str("unset MONO_BIN MONO_INSTALL_DELEGATED MONO_INSTALL_AGY_PROMPT || :\n")
-    b.push_str("unset MONO_CALLER_PACK_ROOT MONO_PACK_ROOT || :\n")
+    b.push_str("unset MONO_REMOTE_LAUNCHER MONO_PACK_ROOT || :\n")
     b.push_str("export $LOCAL_ONLY_ENV=1\n")
     b.push_str("export MONO_RELEASE_ONLY=1\n")
     b.push_str("export MONO_VERSION=${shell_quote(launcher_ver)}\n")
@@ -781,12 +701,12 @@ pub fn run_remote_machines_with_timeout_watched(
         return RemoteMachinesResult { machines: [], summaries: [], exit_code: 0u8 }
     }
     clear_machines_status_record(ctx.releases_root)
-    let .Some(ssh_bin) = find_executable_in_path("ssh") else {
+    let .Some(ssh_bin) = mono_kit.find_executable_in_path("ssh") else {
         let res = fail_all_machines(specs, "команда ssh не найдена в PATH")
         write_machines_status_record(ctx, is_install, res.exit_code, res.machines)
         return res
     }
-    let launcher_src = locate_bin_mono(ctx, is_install) catch {
+    let launcher_src = read_current_launcher(ctx, is_install) catch {
         mono_kit.CmdError { message, .. } => {
             let res = fail_all_machines(specs, message)
             write_machines_status_record(ctx, is_install, res.exit_code, res.machines)
@@ -799,7 +719,7 @@ pub fn run_remote_machines_with_timeout_watched(
         let sv = resolve_version()
         if sv != "unknown" { sv } else { ctx.prev_version ?? ctx.version.clone() }
     }
-    let env_snap = mono_kit.env_with_overrides([], ["MONO_BIN", "MONO_INSTALL_DELEGATED", "MONO_INSTALL_AGY_PROMPT", "MONO_CALLER_PACK_ROOT"])
+    let env_snap = mono_kit.env_with_overrides([], ["MONO_BIN", "MONO_INSTALL_DELEGATED", "MONO_INSTALL_AGY_PROMPT", "MONO_REMOTE_LAUNCHER"])
     let nonce = nonce_hex()
     let timeout_ns = timeout_ms * 1_000_000u64
     let jobs: Vec<RemoteJob> = []

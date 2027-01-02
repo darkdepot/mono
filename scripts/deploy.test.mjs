@@ -5845,10 +5845,9 @@ function makeNewInstallerFixture(t, { version = '0.115.0', tagSha = M } = {}) {
   return { f, tempHome, monoRoot, readyFile, staleReady, savedRun, runOutcomeCli };
 }
 
-test('MONO-1538: new installer installed closes Mono release (even with workbenchRequired and stale ready.json)', async t => {
+test('MONO-1538: new installer installed closes Mono release (even with stale ready.json)', async t => {
   const { f, tempHome, readyFile, staleReady, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
   await f.call('merge', { packRelease: true });
-  assert.equal(savedRun().workbenchRequired, true);
   writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
   const places = [
     { kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true },
@@ -5992,47 +5991,18 @@ test('MONO-1538: new installer rolled-back closes as rollback and stopped stays 
   assert.ok(savedRun().closedAt);
 });
 
-test('MONO-1538: old installer response without commit reads ready.json on standard Mono layout', async t => {
-  const { f, tempHome, readyFile, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
-  await f.call('merge', { packRelease: true });
-  writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
-  const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
-
-  // 1. Standard layout passes workbenchLocation and reaches checkReady on stale ready.json (fails publication check, not folder layout).
-  const staleRes = runOutcomeCli({ outcome: 'installed', places });
-  assert.equal(staleRes.status, 0, staleRes.stderr);
-  assert.equal(staleRes.json.state, 'stopped');
-  assert.equal(staleRes.json.open, true);
-  assert.match(staleRes.json.reason, /публикац/i);
-  assert.doesNotMatch(staleRes.json.reason, /нужны постоянная папка|нет ни одного профиля/);
-  assert.equal(savedRun().closedAt, undefined);
-
-  // 2. Without ready.json, checkReady explicitly reports Workbench not installed.
-  fs.unlinkSync(readyFile);
-  const noReadyRes = runOutcomeCli({ outcome: 'installed', places });
-  assert.equal(noReadyRes.status, 0, noReadyRes.stderr);
-  assert.equal(noReadyRes.json.state, 'stopped');
-  assert.equal(noReadyRes.json.open, true);
-  assert.match(noReadyRes.json.reason, /Workbench не установлен|не установлен/i);
-  assert.equal(savedRun().closedAt, undefined);
-});
-
-test('MONO-1538 review: present empty operationId/workbench fields never bypass Workbench verification', async t => {
+test('MONO-1538: installed without commit or without version stays open with reason', async t => {
   const { f, tempHome, savedRun, runOutcomeCli } = makeNewInstallerFixture(t);
   await f.call('merge', { packRelease: true });
   writeFakeCurrentRelease(tempHome, { version: '0.115.0', commit: M });
   const places = [{ kind: 'claude', place: path.join(tempHome, '.claude'), expected: '0.115.0', actual: '0.115.0', verified: true }];
 
-  for (const extra of [{ operationId: null }, { operationId: '' }, { workbench: null }, { workbench: false }]) {
-    const res = runOutcomeCli({ outcome: 'installed', version: '0.115.0', commit: M, places, ...extra });
-    assert.equal(res.status, 0, `${JSON.stringify(extra)}: ${res.stderr}`);
-    assert.equal(res.json.state, 'stopped', `${JSON.stringify(extra)} must not bypass Workbench`);
-    assert.equal(res.json.outcome, null);
-    assert.equal(res.json.open, true);
-    assert.match(res.json.reason, /публикац|Workbench/i);
-    assert.doesNotMatch(res.json.reason, /нужны постоянная папка|нет ни одного профиля/);
-    assert.equal(savedRun().closedAt, undefined);
-  }
+  const noCommit = runOutcomeCli({ outcome: 'installed', version: '0.115.0', places });
+  assert.equal(noCommit.status, 0, noCommit.stderr);
+  assert.equal(noCommit.json.state, 'stopped');
+  assert.equal(noCommit.json.open, true);
+  assert.match(noCommit.json.reason, /коммит/i);
+  assert.equal(savedRun().closedAt, undefined);
 });
 
 test('MONO-1538 review: installed without version or with version: null stays open with reason', async t => {

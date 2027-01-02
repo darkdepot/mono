@@ -3,10 +3,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { registeredCheckout } from './workbench-products.mjs';
 import { resolvedLocation } from './runtime.mjs';
 import { installerFolder, monoHome } from './mono-home.mjs';
-import { CLAUDE_CODE_SESSION_ENV, CLAUDE_SESSION_ENV } from './host-entry-core.mjs';
+
+const CLAUDE_SESSION_ENV = 'CLAUDE_SESSION_ID';
+const CLAUDE_CODE_SESSION_ENV = 'CLAUDE_CODE_SESSION_ID';
 
 const hasOtherClientEnv = (env = process.env) => Boolean(
   env.CODEX_THREAD_ID || env.ANTIGRAVITY_AGENT || env.ANTIGRAVITY_CONVERSATION_ID,
@@ -220,35 +221,6 @@ function findSessionInDir(configDir, cwd, requested) {
   return matches[0].sessionId;
 }
 
-function readReadyFiles() {
-  const list = [];
-  try {
-    const file = path.join(installerRoot(), 'workbench/ready.json');
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (stat?.isFile()) list.push(JSON.parse(fs.readFileSync(file, 'utf8')));
-  } catch { /* unreadable ready.json does not claim the workspace */ }
-  return list;
-}
-
-function isWorkbenchWorkspace(cwd, readyList = readReadyFiles()) {
-  if (inside(workerDir, cwd)) return true;
-  return readyList.some(ready => {
-    try { return Boolean(registeredCheckout(ready, cwd)); }
-    catch { return false; }
-  });
-}
-
-function isPreparedProfileDir(configDir, readyList = readReadyFiles()) {
-  if (!configDir) return false;
-  const resolved = canonicalCwd(configDir);
-  return readyList.some(ready => {
-    const dirs = ready?.profileDirs && typeof ready.profileDirs === 'object' ? Object.values(ready.profileDirs) : [];
-    if (dirs.some(dir => typeof dir === 'string' && canonicalCwd(dir) === resolved)) return true;
-    const keys = ready?.packRoots && typeof ready.packRoots === 'object' ? Object.keys(ready.packRoots) : [];
-    return keys.some(key => key !== 'antigravity' && canonicalCwd(path.join(home, '.' + key)) === resolved);
-  });
-}
-
 function detectWorkbenchClient(cwd) {
   const explicit = process.env.MONO_WORKBENCH_CLIENT;
   if (explicit === 'claude' || explicit === 'antigravity') return explicit;
@@ -259,8 +231,6 @@ function detectWorkbenchClient(cwd) {
     if (findSessionInDir(process.env.CLAUDE_CONFIG_DIR, cwd)) return 'claude';
     const child = detectWorkerChild();
     if (child === 'antigravity' || child === 'claude') return child;
-    if (child) return null;
-    if (isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR)) return 'claude';
     return null;
   }
   if (findSessionInDir(path.join(home, '.claude'), cwd)) return 'claude';
@@ -317,22 +287,16 @@ export function hostKind(_role, budget = processBudget()) {
     process.env.ANTIGRAVITY_CONVERSATION_ID,
   );
   if (hasSessionEnv && inWorker) return 'workbench';
-  let readyList = null;
-  const readies = () => (readyList ??= readReadyFiles());
-  if (hasSessionEnv && isWorkbenchWorkspace(cwd, readies())) return 'workbench';
   if (process.env.CLAUDE_DESKTOP || process.env.ELECTRON_RUN_AS_NODE) return 'desktop';
   if (process.env.TERM_PROGRAM || process.env.TMUX || process.env.SSH_TTY) return 'cli';
   if (chat) return 'legacy';
   if (claudeSessionEnv(process.env, { confirmedClaude: owner?.client === 'claude' }) &&
-      (inWorker || isWorkbenchWorkspace(cwd, readies())) &&
+      inWorker &&
       detectWorkerChild() === 'claude') {
     return 'workbench';
   }
   const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
   if (findSessionInDir(configDir, cwd)) return 'workbench';
-  if (process.env.CLAUDE_CONFIG_DIR && isWorkbenchWorkspace(cwd, readies()) && isPreparedProfileDir(process.env.CLAUDE_CONFIG_DIR, readies())) {
-    return 'workbench';
-  }
   return 'legacy';
 }
 

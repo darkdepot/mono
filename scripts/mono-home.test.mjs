@@ -7,13 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
-import { installCodexStableEntry } from './codex-entry.mjs';
 import { readProductCatalogs, recordProductCatalog } from './decision-storage.mjs';
-import { installAgyStableEntry, installClaudeStableEntry } from './host-entry.mjs';
 import { currentName, currentNames, folderProduct, formerName, installerFolder, linkShortName, monoHome, monoHomeShell, productFolder, settleMonoHome } from './mono-home.mjs';
-import { installBindings, workbenchLocation } from './workbench-install.mjs';
-import { checkWatcher } from './workbench-products.mjs';
-import { fixtureGitEnv, fixtureProduct } from './fixtures/workbench.mjs';
 import { atomicJson, durableDirectory, findMonoStateRoot, readJson } from './runtime.mjs';
 
 const OLD = '.mono-agent-workflow', NEW = '.mono', PRODUCT = 'mono-agent-workflow';
@@ -144,12 +139,6 @@ test('state saved with old paths works by both names after the move', t => {
   assert.deepEqual(readJson(at(NEW, 'product-catalogs.json')).catalogs, savedCatalogs, 'a repeated install keeps the saved catalogs');
 });
 
-test('the installer folder is accepted by its short name', t => {
-  const home = makeHome(t);
-  folder(home, OLD, 'orchestrator', PRODUCT); link(home, NEW, OLD);
-  assert.equal(workbenchLocation({ home, root: path.join(home, NEW, 'orchestrator', PRODUCT) }).root, path.join(home, OLD, 'orchestrator', PRODUCT));
-});
-
 test('command arguments reach a script with the real folder name', t => {
   const home = makeHome(t), script = path.join(home, 'args.mjs');
   folder(home, OLD, 'orchestrator');
@@ -158,35 +147,6 @@ test('command arguments reach a script with the real folder name', t => {
   const run = (...args) => JSON.parse(execFileSync(process.execPath, [script, ...args], { encoding: 'utf8' }));
   assert.deepEqual(run('--root', path.join(home, NEW, 'orchestrator/x'), `--log=${path.join(home, NEW, 'a')}`, 'text about .mono'),
     ['--root', path.join(home, OLD, 'orchestrator/x'), `--log=${path.join(home, OLD, 'a')}`, 'text about .mono']);
-});
-
-test('installed resolve.mjs files find the release on a clean, an old and a moved home', t => {
-  const homes = [
-    ...([LAYOUTS[0], LAYOUTS[1], LAYOUTS[3], LAYOUTS[4], LAYOUTS[9], LAYOUTS[11]].map(layout => [layout, () => makeHome(t)])),
-    // MONO-1437: a checkout (and its temp home) living inside ~/.mono must not break the moved-home pointer.
-    [LAYOUTS[4], () => { const dir = path.join(makeHome(t), NEW, 'repo', 'home'); fs.mkdirSync(dir, { recursive: true }); return dir; }],
-  ];
-  for (const [[name, prepare, expected], createHome] of homes) {
-    const home = createHome();
-    prepare(home);
-    const pack = path.join(home, expected, 'releases', 'a'.repeat(40)), claude = path.join(home, '.claude'), codex = path.join(home, '.codex');
-    for (const dir of [claude, codex, path.join(home, '.gemini/config'), path.join(pack, 'skills/ship')]) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(pack, 'VERSION'), '1.0.0\n');
-    fs.writeFileSync(path.join(pack, 'skills/ship/SKILL.md'), '# ship\n');
-    // After a move the pointer still names the old path.
-    const pointer = expected === NEW && fs.existsSync(path.join(home, OLD)) ? path.join(home, OLD, 'releases', 'a'.repeat(40)) : pack;
-    atomicJson(path.join(home, expected, 'releases/current.json'), { schema: 1, sequence: 1, version: '1.0.0', tag: 'v1.0.0', commit: 'a'.repeat(40), packRoot: pointer });
-    const scripts = [
-      [installClaudeStableEntry({ home, profileDir: claude }).resolverScript, '--host', 'claude'],
-      [installAgyStableEntry({ home }).resolverScript, '--host', 'agy'],
-      [installCodexStableEntry({ home, codexHome: codex }).resolverScript],
-    ];
-    for (const [script, ...args] of scripts) {
-      const found = JSON.parse(execFileSync(process.execPath, [script, 'resolve', '--home', home, '--skill', 'ship', ...args], { env: { HOME: home, PATH: process.env.PATH }, encoding: 'utf8' }));
-      assert.equal(fs.realpathSync(found.packRoot), pack, `${name}: ${script}`);
-      assert.equal(found.version, '1.0.0');
-    }
-  }
 });
 
 test('MONO-1253: evidence, design and orchestrator folders of Mono: the real older one, else the new', t => {
@@ -397,12 +357,6 @@ test('MONO-1284: unmounted disk prints one clear message without stack trace and
   const show = spawnSync(MONO_LAUNCHER, ['settings', 'show', '--config', cfg], { env: monoLauncherEnv(env), encoding: 'utf8' });
   assert.notEqual(show.status, 0);
   assert.match(show.stderr, singleLine);
-  const pack = spawnSync(process.execPath, ['scripts/pack-install.mjs', '--tag', 'v1.0.0'], { env, encoding: 'utf8' });
-  assert.equal(pack.status, 1);
-  assert.equal(pack.stderr, '');
-  const parsed = JSON.parse(pack.stdout);
-  assert.equal(parsed.outcome, 'stopped');
-  assert.match(parsed.reason, /^Диск с папкой Mono недоступен:/u);
 });
 
 test('MONO-1302: qa.mjs screen-accept on unmounted disk prints monoHome message without stack and creates nothing', t => {
@@ -447,58 +401,4 @@ test('MONO-1254: a checkout and its git worktree inside the folder work by both 
     assert.match(git(at(name, 'copy'), 'worktree', 'list'), /tree/);
   }
   assert.equal(git(at(NEW, 'copy'), 'rev-list', '--count', 'side'), '3');
-});
-
-test('MONO-1314: moved ~/.mono-agent-workflow link and ~/.mono count as one place in checkWatcher and reservations; foreign symlinks still fail', t => {
-  const home = makeHome(t), at = (...names) => path.join(home, ...names);
-  const oldRepo = at(OLD, 'e2e/repos/demo');
-  folder(home, OLD, 'orchestrator', PRODUCT, 'workbench');
-  folder(home, OLD, 'e2e/repos/demo/.agents');
-  folder(home, '.claude/plugins/marketplaces/mono-marketplace');
-  for (const f of ['settings.json', 'plugins/known_marketplaces.json', 'plugins/installed_plugins.json']) {
-    atomicJson(at('.claude', f), {});
-  }
-  const cfg = path.join(oldRepo, '.agents/mono.config.json');
-  atomicJson(cfg, { projectName: 'demo', linearTeam: 'Demo' });
-  const savedBinding = fixtureProduct(oldRepo, 'demo', 1, 'Demo', 'DM');
-  move(home);
-  const newRoot = at(NEW, 'orchestrator/mono');
-  const newRepo = at(NEW, 'e2e/repos/demo');
-  const newCfg = path.join(newRepo, '.agents/mono.config.json');
-  const oldCfg = path.join(oldRepo, '.agents/mono.config.json');
-
-  // checkWatcher accepts both old (~/.mono-agent-workflow) and new (~/.mono) paths after the move.
-  checkWatcher(savedBinding, oldCfg);
-  checkWatcher(savedBinding, newCfg);
-  checkWatcher({ ...savedBinding, productRoot: newRepo }, oldCfg);
-
-  // Real foreign symlinks are still refused.
-  const foreignLink = at('foreign-demo');
-  fs.symlinkSync(newRepo, foreignLink);
-  assert.throws(() => checkWatcher(savedBinding, path.join(foreignLink, '.agents/mono.config.json')), /нужен обычный файл|watcher config/);
-  assert.throws(() => checkWatcher({ ...savedBinding, productRoot: foreignLink }, path.join(foreignLink, '.agents/mono.config.json')), /нужен обычный файл|нужен физический путь|watcher config/);
-
-  // reservations accepts a product saved under ~/.mono-agent-workflow and registered under ~/.mono.
-  const loc = workbenchLocation({ home, root: newRoot });
-  atomicJson(path.join(newRoot, 'workbench/owners.json'), [savedBinding]);
-  const updatedBinding = { ...savedBinding, productRoot: newRepo };
-  atomicJson(path.join(newRoot, 'workbench/products.json'), [updatedBinding]);
-  const owners = installBindings(loc, true, 'null');
-  assert.equal(owners.length, 1);
-  assert.equal(owners[0].product, 'demo');
-
-  // Another product cannot claim the same root under the new name while owners.json reserves the old name.
-  const hijacked = {
-    ...updatedBinding,
-    product: 'other',
-    repository: 'sample-2/other',
-    teamName: 'Other',
-    teamId: '00000000-0000-4000-a000-000000000022',
-    teamKey: 'OT',
-    probe: { project: 'P-OT-23', projectId: '00000000-0000-4000-b000-000000000022' },
-  };
-  atomicJson(newCfg, { projectName: 'other', linearTeam: 'Other' });
-  execFileSync('git', ['-C', newRepo, 'remote', 'set-url', 'origin', 'git@github.com:sample-2/other.git'], { env: fixtureGitEnv });
-  atomicJson(path.join(newRoot, 'workbench/products.json'), [hijacked]);
-  assert.throws(() => installBindings(loc, true, 'null'), /постоянный корень занят другим продуктом/);
 });

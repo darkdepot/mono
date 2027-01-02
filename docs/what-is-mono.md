@@ -27,28 +27,15 @@ sources:
 
 ## Как установить
 
-Нужен Node.js 22.13 или новее. Подключите Linear (создавать свои статусы проектов не нужно) и войдите в GitHub через `gh`. Выполните команды для своей среды. Достаточно одного подключённого агента (Claude Code или Codex): с двумя ревью кода идёт на модели другого семейства, с одним — отдельной чистой сессией с пометкой «одна семья», а без Claude исследование идёт без веб-поиска.
+Подключите Linear (создавать свои статусы проектов не нужно) и войдите в GitHub через `gh`; для скриптов плагина нужен Node.js 22.13 или новее. Достаточно одного подключённого агента (Claude Code или Codex): с двумя ревью кода идёт на модели другого семейства, с одним — отдельной чистой сессией с пометкой «одна семья», а без Claude исследование идёт без веб-поиска.
 
-**Claude Code**
-
-```sh
-claude plugin marketplace add darkdepot/mono
-claude plugin install mono@mono-marketplace
-```
-
-**Codex**
+Выполните одну команду — она же обновляет уже установленный Mono (для подключения Antigravity добавьте `--antigravity`):
 
 ```sh
-git clone --branch v<VERSION> https://github.com/darkdepot/mono.git mono
-node mono/scripts/pack-releases.mjs publish --repo "$PWD/mono" --tag v<VERSION>
-node mono/scripts/codex-entry.mjs install
+curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install
 ```
 
-В Codex появится один скилл `mono-entry`: он открывает действующую версию Mono.
-
-Вместо `<VERSION>` подставьте номер со страницы выпусков GitHub или из файла [`VERSION`](../VERSION).
-
-Для Linear Workbench зарегистрируйте свои продукты вне чата и выполните [полную установку для профилей Claude этого компьютера](../references/install.md#mono-in-linear-workbench). Затем откройте новый чат в любом из них. Рабочие чаты можно оставить открытыми.
+Установщик проверяет контрольную сумму выпуска, кладёт файлы в `~/.mono/releases/`, подключает все профили Claude Code и скилл `mono-entry` в Codex (в Codex он открывает действующую версию Mono). Для отката используется `bin/mono rollback`; подробности о конкретных версиях, откате и других компьютерах описаны в [инструкции установки](../references/install.md). Рабочие чаты можно оставить открытыми.
 
 ## Первый запуск
 

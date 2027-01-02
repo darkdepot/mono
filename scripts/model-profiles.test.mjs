@@ -10,9 +10,7 @@ import { agentRoute, launchView } from './agent-launch.mjs';
 import { activeProfile, profilesFile, withProfile } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
-import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
-import { selectWorkbenchRole } from './workbench-roles.mjs';
-import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv, REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 
 const nativeEnv = resolveNativeBin({ label: 'model-profiles', direct: true });
 
@@ -280,17 +278,6 @@ test('settings-show marks the personal profile, and the product check does not s
     assert.doesNotMatch(checked.stdout + checked.stderr, /fixture|antigravity|[Лл]ичный профиль/);
   }
   assert.equal(settingsView({ file }).roles.qa[host].model.source, 'pack');
-});
-
-test('Workbench role selection takes the current model without a reinstall', t => {
-  const f = workspace(t);
-  const productRoot = path.dirname(path.dirname(f.product('one')));
-  const recorded = { name: 'mono:idea', role: 'stage-idea', model: defaults['stage-idea'].claude.model, effort: 'high', helpers: [] };
-  const bundle = { productRoot, roles: { idea: recorded, qa: { ...recorded, name: 'mono:qa', role: 'qa' } } };
-  f.profile({ 'stage-idea': { model: claude(4), effort: 'low' }, qa: { model: 'gpt-latest' } });
-  const { role } = selectWorkbenchRole(bundle, 'idea');
-  assert.deepEqual([role.model, role.effort], [claude(4), 'low']);
-  assert.throws(() => selectWorkbenchRole(bundle, 'qa'), /qa.*native Claude/);
 });
 
 test('MONO-1338: show lists all 14 launchable roles in pack order with sources across all three hosts; mutations keep changed-only output', t => {

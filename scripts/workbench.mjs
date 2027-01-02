@@ -8,7 +8,7 @@ import { hostKind } from './workbench-host.mjs';
 import { configFile, productId } from './settings.mjs';
 import { isMain, readJson, resolvedLocation } from './runtime.mjs';
 import { requireWorkingGit, withWorkingGitPath } from './os-tools.mjs';
-import { currentName, monoHome, productFolder } from './mono-home.mjs';
+import { monoHome, productFolder } from './mono-home.mjs';
 
 const GITHUB_ORIGIN_RE = /^(?:https?:\/\/(?:[^@/\s]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
 
@@ -62,13 +62,6 @@ export function productInfo(cwd = process.cwd()) {
     ...(linearTeam ? { linearTeam } : {}),
     workbench: { product, repository },
   };
-}
-
-// Temporary compatibility shim for scripts/orchestrator/qa.mjs (MONO-1534); removed with the installer.
-export function checkWorkbenchState(args) {
-  if (typeof args?.root === 'string' && args.root) {
-    args.root = currentName(args.root).replace(/\/+$/, '') || '/';
-  }
 }
 
 export function runWorkbenchCli(argv = process.argv.slice(2)) {
