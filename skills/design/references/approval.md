@@ -23,7 +23,7 @@
 2. Во временной папке посчитай `images`:
    `printf '%s\n' *.png *.json | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256`
    Перенеси в `~/.mono/design/<slug>/approved/<uuid проекта>/<первые 12 знаков images>/` (прошлые версии не перезаписывай; без JSON считай по `*.png`).
-3. Сверь `updatedAt` PRD; опубликуй комментарий в две зоны (машинную строку читает `qa.mjs design-snapshot`):
+3. Сверь `updatedAt` PRD; опубликуй комментарий в две зоны (машинную строку читает `bin/mono qa design-snapshot`):
 
 ````markdown
 Утверждён дизайн: <суть в 1 фразе>. <От владельца ничего не нужно | Ждёт слова владельца>.
@@ -37,7 +37,7 @@ mono-design: approved project=<uuid> prd=<uuid PRD> prd-updatedAt=<ISO> canvas=<
 >>>
 ````
 
-- `canvas` — ссылка на страницу песочницы (Figma: `/design/…` с одним `node-id=<a-b>`). Старые `paper=<url>` (`tool=paper`) и `tool=page` годны; для `tool=page` без локального архива скачай PNG и JSON из комментария Linear в `approved/<uuid>/<images[:12]>/` и сверь `images`, иначе `qa.mjs design-snapshot` откажет.
+- `canvas` — ссылка на страницу песочницы (Figma: `/design/…` с одним `node-id=<a-b>`). Старые `paper=<url>` (`tool=paper`) и `tool=page` годны; для `tool=page` без локального архива скачай PNG и JSON из комментария Linear в `approved/<uuid>/<images[:12]>/` и сверь `images`, иначе `bin/mono qa design-snapshot` откажет.
 - Действует последняя запись по `createdAt`; при починке опубликуй новый комментарий (старый и прежние PNG не трогай).
 
 ## Состав, повторный вход, отмена и финал

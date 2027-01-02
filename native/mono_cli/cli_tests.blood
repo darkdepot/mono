@@ -6,6 +6,7 @@ test "cli help and version ignore foreign cwd VERSION and use MONO_VERSION or bi
         let help_out = std.sys.Stdio.Capture.stdout_text()?
         assert help_out.contains("changelog")
         assert help_out.contains("docs-check")
+        assert help_out.contains("models")
         assert help_out.contains("read-budget")
         assert help_out.contains("settings")
         assert help_out.contains("ship")
@@ -99,6 +100,7 @@ test "cli settings subcommand dispatcher and subcommand errors" {
         assert out.contains("check")
         assert out.contains("choose")
         assert out.contains("greptile")
+        assert out.contains("rewrite")
         assert out.contains("role")
         assert out.contains("show")
 
@@ -133,6 +135,22 @@ test "cli settings subcommand dispatcher and subcommand errors" {
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch(["settings", "greptile"]) == 2u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono settings greptile")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["settings", "rewrite", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono settings rewrite")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert dispatch(["settings", "rewrite"]) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: mono settings rewrite")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "rewrite", "--repo", "/x", "--follow"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--follow needs a value")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert dispatch(["settings", "rewrite", "--repo", "/x", "--bogus"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown argument --bogus")
 
         std.sys.Stdio.Capture.clear_stdout()
         assert dispatch(["settings", "show", "--help"]) == 0u8

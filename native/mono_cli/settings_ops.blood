@@ -3,6 +3,7 @@ namespace mono_cli
 priv const CHOOSE_USAGE: str = "Usage: mono settings choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]"
 priv const CHECK_USAGE: str = "Usage: mono settings check --repo DIR [--json] [--host claude-code|codex|antigravity] [--roles ROLE,...] [--available LIST|path]"
 priv const GREPTILE_USAGE: str = "Usage: mono settings greptile --repo DIR --mode MODE [--audience AUDIENCE --security-review ANSWER]"
+priv const REWRITE_USAGE: str = "Usage: mono settings rewrite --repo DIR [--follow ROLE,...]"
 
 priv fn next_val(args: Vec<str>, idx: u64, flag: str) -> str fails { mono_kit.CmdError } {
     if idx >= args.len() || args[idx].is_empty() || args[idx].starts_with("--") { fail mono_kit.err("$flag needs a value") }
@@ -118,4 +119,24 @@ pub fn cmd_settings_greptile(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, 
     let (.Some(repo), .Some(mode)) = (repo_opt, mode_opt) else { mono_kit.write_out_line(GREPTILE_USAGE)?; fail mono_kit.err_code(2u8, "") }
     let res = mono_settings.settings_greptile(repo, mode, audience_opt, security_opt, mono_settings.resolve_pack_root(pack_root_opt)?)?
     mono_kit.write_out_line(res.to_json().encode())?
+}
+
+pub fn cmd_settings_rewrite(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
+    let repo_opt: Option<str> = .None
+    let pack_root_opt: Option<str> = .None
+    let follow: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" { mono_kit.write_out_line(REWRITE_USAGE)?; return }
+        match arg {
+            "--repo" => { i = i + 1u64; repo_opt = .Some(next_val(args, i, arg)?) },
+            "--follow" => { i = i + 1u64; for p in next_val(args, i, arg)?.split(",") { if !p.is_empty() { follow.push(p.clone()) } } },
+            "--pack-root" => { i = i + 1u64; pack_root_opt = .Some(next_val(args, i, arg)?) },
+            _ => fail mono_kit.err("unknown argument $arg"),
+        }
+        i = i + 1u64
+    }
+    let .Some(repo) = repo_opt else { mono_kit.write_out_line(REWRITE_USAGE)?; fail mono_kit.err_code(2u8, "") }
+    mono_kit.write_out_line(mono_settings.settings_rewrite(repo, follow, mono_settings.resolve_pack_root(pack_root_opt)?)?.to_json().encode())?
 }

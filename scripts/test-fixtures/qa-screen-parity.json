@@ -1,0 +1,504 @@
+{
+  "compositionCases": [
+    {
+      "name": "01: Paper compares standalone design text to matching text inside build component",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{ "order": 1, "kind": "text", "text": "Купить", "layout": { "color": "#fff", "padding": 4 } }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "instance", "component": "Button", "props": {},
+          "layout": { "color": "#000", "padding": 20 },
+          "children": [{ "order": 1, "kind": "text", "text": "Купить", "layout": { "color": "#fff", "padding": 4, "width": 200 } }]
+        }]
+      },
+      "expected": []
+    },
+    {
+      "name": "02a: Paper lists instance text properties before nested texts and skips repeated property",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [
+          { "order": 1, "kind": "text", "text": "Купить" },
+          { "order": 2, "kind": "text", "text": "Сейчас" },
+          { "order": 3, "kind": "text", "text": "Описание" }
+        ]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "instance", "component": "Card",
+          "props": { "title": "Описание", "text": "Сейчас", "label": "Купить" },
+          "children": [{ "order": 1, "kind": "text", "text": "Описание" }]
+        }]
+      },
+      "expected": []
+    },
+    {
+      "name": "02b: Paper reports changed instance label text",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [
+          { "order": 1, "kind": "text", "text": "Купить" },
+          { "order": 2, "kind": "text", "text": "Сейчас" },
+          { "order": 3, "kind": "text", "text": "Описание" }
+        ]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "instance", "component": "Card",
+          "props": { "title": "Описание", "text": "Сейчас", "label": "Продать" },
+          "children": [{ "order": 1, "kind": "text", "text": "Описание" }]
+        }]
+      },
+      "expected": [
+        { "point": "texts/1", "kind": "visible", "description": "Ожидалось \"Купить\". Получено \"Продать\"." }
+      ]
+    },
+    {
+      "name": "03: Paper matches repeated texts in occurrence order and reports different screen order",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [
+          { "order": 1, "kind": "text", "text": "Buy", "layout": { "color": "#fff" } },
+          { "order": 2, "kind": "text", "text": "Details" },
+          { "order": 3, "kind": "text", "text": "Buy", "layout": { "color": "#000", "padding": 4 } }
+        ]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "group",
+          "children": [
+            { "order": 1, "kind": "text", "text": "Buy", "layout": { "color": "#fff" } },
+            { "order": 2, "kind": "text", "text": "Buy", "layout": { "color": "#f00", "padding": 8 } },
+            { "order": 3, "kind": "text", "text": "Details" }
+          ]
+        }]
+      },
+      "expected": [
+        { "point": "texts/2", "kind": "visible", "description": "Ожидалось \"Details\". Получено \"Buy\"." },
+        { "point": "texts/3", "kind": "visible", "description": "Ожидалось \"Buy\". Получено \"Details\"." },
+        { "point": "children/3/layout/color", "kind": "visible", "description": "Ожидалось \"#000\". Получено \"#f00\"." },
+        { "point": "children/3/layout/padding", "kind": "visible", "description": "Ожидалось 4. Получено 8." }
+      ]
+    },
+    {
+      "name": "04a: Paper compares only shared layout keys for text supplied by instance property (mismatch)",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": { "text/brand": "#fff" },
+        "children": [{ "order": 1, "kind": "text", "text": "Buy", "layout": { "padding": 4, "type": { "weight": 700, "color": "text/brand" } } }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{ "order": 1, "kind": "instance", "component": "Button", "props": { "label": "Buy" }, "layout": { "type": { "color": "#000", "width": 200 } } }]
+      },
+      "expected": [
+        { "point": "children/1/layout/type/color", "kind": "visible", "description": "Ожидалось \"#fff\". Получено \"#000\"." }
+      ]
+    },
+    {
+      "name": "04b: Paper compares only shared layout keys for text supplied by instance property (match)",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": { "text/brand": "#fff" },
+        "children": [{ "order": 1, "kind": "text", "text": "Buy", "layout": { "padding": 4, "type": { "weight": 700, "color": "text/brand" } } }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{ "order": 1, "kind": "instance", "component": "Button", "props": { "label": "Buy" }, "layout": { "type": { "color": "#fff", "width": 200 } } }]
+      },
+      "expected": []
+    },
+    {
+      "name": "05a: Paper confirms group-only tokens from build layout literals",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": { "space/4": 16, "space/2": 8 },
+        "children": [{
+          "order": 1, "kind": "group",
+          "layout": { "horizontal": { "padding": "space/4", "gap": 8, "gap_token": "space/2" } },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "instance", "component": "Button", "props": {},
+          "layout": { "vertical": { "padding": 16, "gap": 8 } },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "expected": []
+    },
+    {
+      "name": "05b: Paper reports missing group-only token when build literal differs",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": { "space/4": 16, "space/2": 8 },
+        "children": [{
+          "order": 1, "kind": "group",
+          "layout": { "horizontal": { "padding": "space/4", "gap": 8, "gap_token": "space/2" } },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "instance", "component": "Button", "props": {},
+          "layout": { "vertical": { "padding": 16, "gap": 12 } },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "expected": [
+        { "point": "tokens/space/2", "kind": "visible", "description": "Ожидалось 8. Получено отсутствует." }
+      ]
+    },
+    {
+      "name": "06: Paper cannot confirm token also used by unmatched text via coincidental literal",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": { "space/4": 16 },
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "padding": "space/4" },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy", "layout": { "padding": "space/4" } }]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "padding": 16 },
+          "children": [{ "order": 1, "kind": "text", "text": "Sell" }]
+        }]
+      },
+      "expected": [
+        { "point": "texts/1", "kind": "visible", "description": "Ожидалось \"Buy\". Получено \"Sell\"." },
+        { "point": "tokens/space/4", "kind": "visible", "description": "Ожидалось 16. Получено отсутствует." }
+      ]
+    },
+    {
+      "name": "07: Paper confirms object token in group layout regardless of key order",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default",
+        "tokens": { "shadow/md": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": "shadow/md" },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": { "color": "#000", "blur": 4, "y": 2, "x": 0 } },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "expected": []
+    },
+    {
+      "name": "08: Paper finds object token references in nested group layouts with alias",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default",
+        "tokens": { "shadow/md": { "x": 0, "y": 2, "blur": 4, "color": "#000" }, "space/4": 16 },
+        "children": [{
+          "order": 1, "kind": "group",
+          "layout": { "effects": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" }, "shadow_token": "shadow/md", "padding": "space/4" } },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "group",
+          "layout": { "effects": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" }, "padding": 16 } },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "expected": []
+    },
+    {
+      "name": "09: Paper keeps token finding for changed/extended/named build object",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default",
+        "tokens": { "shadow/md": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": "shadow/md" },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "group",
+          "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" }, "shadow_token": "shadow/other" },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "expected": [
+        { "point": "tokens/shadow/md", "kind": "visible", "description": "Ожидалось {\"x\":0,\"y\":2,\"blur\":4,\"color\":\"#000\"}. Получено отсутствует." }
+      ]
+    },
+    {
+      "name": "10: Paper compares declared build token by dictionary value even with equal layout object",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default",
+        "tokens": { "shadow/md": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": "shadow/md" },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default",
+        "tokens": { "shadow/md": { "x": 0, "y": 2, "blur": 8, "color": "#000" } },
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+          "children": [{ "order": 1, "kind": "text", "text": "Buy" }]
+        }]
+      },
+      "expected": [
+        { "point": "tokens/shadow/md/blur", "kind": "visible", "description": "Ожидалось 4. Получено 8." }
+      ]
+    },
+    {
+      "name": "11: Paper keeps group token finding when unmatched text also uses aliased object token",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default",
+        "tokens": { "shadow/md": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": "shadow/md" },
+          "children": [{
+            "order": 1, "kind": "text", "text": "Buy",
+            "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" }, "shadow_token": "shadow/md" }
+          }]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+          "children": [{ "order": 1, "kind": "text", "text": "Sell" }]
+        }]
+      },
+      "expected": [
+        { "point": "texts/1", "kind": "visible", "description": "Ожидалось \"Buy\". Получено \"Sell\"." },
+        { "point": "tokens/shadow/md", "kind": "visible", "description": "Ожидалось {\"x\":0,\"y\":2,\"blur\":4,\"color\":\"#000\"}. Получено отсутствует." }
+      ]
+    },
+    {
+      "name": "12: Paper keeps token finding when only one of two texts sharing token matches",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default",
+        "tokens": { "shadow/md": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": "shadow/md" },
+          "children": [
+            { "order": 1, "kind": "text", "text": "Buy", "layout": { "shadow": "shadow/md" } },
+            { "order": 2, "kind": "text", "text": "Details", "layout": { "shadow": "shadow/md" } }
+          ]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+          "children": [
+            { "order": 1, "kind": "text", "text": "Buy", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" } } },
+            { "order": 2, "kind": "text", "text": "Sell", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" } } }
+          ]
+        }]
+      },
+      "expected": [
+        { "point": "texts/2", "kind": "visible", "description": "Ожидалось \"Details\". Получено \"Sell\"." },
+        { "point": "tokens/shadow/md", "kind": "visible", "description": "Ожидалось {\"x\":0,\"y\":2,\"blur\":4,\"color\":\"#000\"}. Получено отсутствует." }
+      ]
+    },
+    {
+      "name": "13: MONO-731 Paper catches extended build shadow on aliased object token",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default",
+        "tokens": { "shadow/md": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": "shadow/md" },
+          "children": [
+            { "order": 1, "kind": "text", "text": "Buy", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" }, "shadow_token": "shadow/md" } },
+            { "order": 2, "kind": "text", "text": "Details", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" }, "shadow_token": "shadow/md" } }
+          ]
+        }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{
+          "order": 1, "kind": "group", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+          "children": [
+            { "order": 1, "kind": "text", "text": "Buy", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" } } },
+            { "order": 2, "kind": "text", "text": "Details", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000", "inset": false } } }
+          ]
+        }]
+      },
+      "expected": [
+        { "point": "children/1/2/layout/shadow/inset", "kind": "visible", "description": "Ожидалось отсутствует. Получено false." },
+        { "point": "tokens/shadow/md", "kind": "visible", "description": "Ожидалось {\"x\":0,\"y\":2,\"blur\":4,\"color\":\"#000\"}. Получено отсутствует." }
+      ]
+    },
+    {
+      "name": "14: MONO-731 Paper rejects drifted inline object token even when another node matches",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default",
+        "tokens": { "shadow/md": { "x": 0, "y": 2, "blur": 4, "color": "#000" } },
+        "children": [
+          { "order": 1, "kind": "text", "text": "Buy", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" }, "shadow_token": "shadow/md" } },
+          { "order": 2, "kind": "text", "text": "Details", "layout": { "shadow": { "x": 0, "y": 2, "blur": 8, "color": "#000" }, "shadow_token": "shadow/md" } }
+        ]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [
+          { "order": 1, "kind": "text", "text": "Buy", "layout": { "shadow": { "x": 0, "y": 2, "blur": 4, "color": "#000" } } },
+          { "order": 2, "kind": "instance", "component": "Button", "props": { "label": "Details" }, "layout": {} }
+        ]
+      },
+      "expected": [
+        { "point": "tokens/shadow/md", "kind": "visible", "description": "Ожидалось {\"x\":0,\"y\":2,\"blur\":4,\"color\":\"#000\"}. Получено отсутствует." }
+      ]
+    },
+    {
+      "name": "15: Paper reports extra/missing texts count without comparing mismatched node",
+      "tool": "paper",
+      "approved": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [{ "order": 1, "kind": "text", "text": "Buy", "layout": { "color": "#fff" } }]
+      },
+      "build": {
+        "screen": "Checkout", "state": "default", "tokens": {},
+        "children": [
+          { "order": 1, "kind": "text", "text": "Buy", "layout": { "color": "#fff" } },
+          { "order": 2, "kind": "text", "text": "Details" }
+        ]
+      },
+      "expected": [
+        { "point": "texts/count", "kind": "visible", "description": "Ожидалось 1. Получено 2." }
+      ]
+    },
+    {
+      "name": "16: Page tool compares like Paper",
+      "tool": "page",
+      "approved": {
+        "screen": "Settings", "state": "default", "tokens": { "space/4": "16px" },
+        "layout": { "direction": "column", "padding": "space/4" },
+        "children": [
+          { "order": 1, "kind": "text", "text": "Account settings" },
+          { "order": 2, "kind": "text", "text": "Save changes" }
+        ]
+      },
+      "build": {
+        "screen": "Settings", "state": "default", "tokens": { "space/4": "16px" },
+        "layout": { "direction": "column", "padding": "space/4" },
+        "children": [
+          { "order": 1, "kind": "text", "text": "Account settings" },
+          { "order": 2, "kind": "instance", "component": "Button", "props": { "label": "Save changes" }, "children": [{ "order": 1, "kind": "text", "text": "Save changes" }] }
+        ]
+      },
+      "expected": []
+    },
+    {
+      "name": "17: Wonder strict mode handles U7 (= code) mapping, unavailable_states, Cyrillic, emoji, floats, numeric keys, null vs missing",
+      "tool": "wonder",
+      "approved": {
+        "screen": "Настройки 🚀", "state": "default",
+        "tokens": { "ratio": 1.5, "tiny": 0.0000001, "huge": 1e21, "int": 1.0, "obj": { "a": "кириллица", "10": "ten", "2": "two", "emoji": "🎉" } },
+        "unavailable_states": { "offline": "No network" },
+        "children": [
+          { "order": 1, "kind": "instance", "component": "Btn", "props": { "label": "Сохранить 🚀", "tone": "brand (= primary)", "nullable": null }, "layout": { "pad": 1.5, "pad_token": "ratio" } }
+        ]
+      },
+      "build": {
+        "screen": "Настройки 🚀", "state": "default",
+        "tokens": { "ratio": 1.5, "tiny": 0.0000001, "huge": 1e21, "int": 1, "obj": { "2": "two", "10": "two-wrong", "a": "кириллица", "emoji": "🎉" } },
+        "children": [
+          { "order": 1, "kind": "instance", "component": "Btn", "props": { "label": "Сохранить 🚀", "tone": "primary" }, "layout": { "pad": 1.5, "pad_token": "other" } }
+        ]
+      },
+      "expected": [
+        { "point": "unavailable_states/offline", "kind": "visible", "description": "Сборка не подтвердила, что состояние недоступно." },
+        { "point": "children/1/props/nullable", "kind": "visible", "description": "Ожидалось null. Получено отсутствует." },
+        { "point": "children/1/layout/pad", "kind": "visible", "description": "Ожидалось \"ratio\" (1.5). Получено \"other\" (1.5)." },
+        { "point": "tokens/obj/10", "kind": "visible", "description": "Ожидалось \"ten\". Получено \"two-wrong\"." }
+      ]
+    },
+    {
+      "name": "18: Numeric keys order and float formatting in shown() JSON.stringify output",
+      "tool": "figma",
+      "approved": {
+        "screen": "Numbers", "state": "default", "tokens": {},
+        "children": [
+          { "order": 1, "kind": "text", "text": "x", "layout": { "cfg": { "z": "кириллица 🚀", "10": 1e-7, "2": 1.5, "0": 1e21 } } }
+        ]
+      },
+      "build": {
+        "screen": "Numbers", "state": "default", "tokens": {},
+        "children": [
+          { "order": 1, "kind": "text", "text": "x", "layout": {} }
+        ]
+      },
+      "expected": [
+        {
+          "point": "children/1/layout/cfg",
+          "kind": "visible",
+          "description": "Ожидалось {\"0\":1e+21,\"2\":1.5,\"10\":1e-7,\"z\":\"кириллица 🚀\"}. Получено отсутствует."
+        }
+      ]
+    }
+  ],
+  "fingerprintPayloads": [
+    {
+      "name": "cyrillic-emoji-floats-numeric-keys",
+      "value": {
+        "z": "Привет 🚀🎉\n\"quoted\"\\slash",
+        "10": 1e-7,
+        "2": 1.5,
+        "0": 1e21,
+        "zero": 0.0,
+        "intFloat": 42.0,
+        "nested": [{ "b": true, "a": null, "100": -0.25, "20": 3.14159 }]
+      }
+    },
+    {
+      "name": "screen-items-cyrillic-emoji",
+      "items": [
+        { "id": "L1", "source": "design", "kind": "look", "artboard": "Экран 🚀", "mode": "тёмная", "expectation": "Отступ 1.5x и «кавычки»", "image": "01-settings-default.png" },
+        { "id": "T1", "source": "task", "artboard": "Экран 🚀", "mode": "светлая", "expectation": "Кнопка 2/10 работает ✅" }
+      ],
+      "files": ["01-settings-default.png"]
+    }
+  ],
+  "designSnapshotFaults": [
+    "foreign-task",
+    "wrong-record",
+    "wrong-images",
+    "stale-prd",
+    "missing-manifest"
+  ],
+  "designToolCases": [
+    { "name": "unset-new-shape", "config": { "schemaVersion": 1, "projectName": "Fixture Product", "linearTeam": "Fixture", "languages": { "linear": "Russian", "repo": "English" } }, "expectedTool": null, "expectedSource": "pack" },
+    { "name": "set-wonder", "config": { "schemaVersion": 1, "projectName": "Fixture Product", "linearTeam": "Fixture", "languages": { "linear": "Russian", "repo": "English" }, "design": { "tool": "wonder" } }, "expectedTool": "wonder", "expectedSource": "product" },
+    { "name": "set-paper-with-parts", "config": { "schemaVersion": 1, "projectName": "Fixture Product", "linearTeam": "Fixture", "languages": { "linear": "Russian", "repo": "English" }, "design": { "tool": "paper", "parts": { "web": { "tool": "wonder", "path": "./web", "sandbox": "https://example.test/first" }, "mobile": { "path": "./mobile" } } } }, "expectedTool": "paper", "expectedSource": "product" },
+    { "name": "set-figma", "config": { "schemaVersion": 1, "projectName": "Fixture Product", "linearTeam": "Fixture", "languages": { "linear": "Russian", "repo": "English" }, "design": { "tool": "figma" } }, "expectedTool": "figma", "expectedSource": "product" }
+  ]
+}

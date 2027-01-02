@@ -92,6 +92,7 @@ priv fn dispatch_inner(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
     d.cmd("compact-hint", "Print post-compaction orchestrator hint", cmd_compact_hint)?
     d.cmd("docs-check", "Check docs/ against the repository", cmd_docs_check)?
     d.cmd("install", "Install or switch a Mono release", cmd_install)?
+    d.cmd("models", "Manage personal model profiles", cmd_models)?
     d.cmd("project-config", "Create, print, or validate product settings", cmd_project_config)?
     d.cmd("qa", "QA state, remarks and polish closeout", cmd_qa)?
     d.cmd("read-budget", "Measure skill read budget", run_read_budget)?

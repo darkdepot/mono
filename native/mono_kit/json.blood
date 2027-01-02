@@ -150,6 +150,13 @@ priv fn format_js_pos_f64(x: f64) -> str {
     out.finish()
 }
 
+pub fn format_js_number(val: std.json.Value) -> str fails { CmdError } {
+    match val {
+        std.json.Value.Number { value: n } => canonical_number(val, n.text)?,
+        _ => fail err("format_js_number: expected JSON number"),
+    }
+}
+
 priv fn canonical_number(val: std.json.Value, raw: str) -> str fails { CmdError } {
     let .Some(f) = val.as_f64() else {
         fail err("canonical_json: non-finite number '$raw'")
@@ -257,6 +264,12 @@ pub fn has_lone_surrogate(text: str) -> bool {
         i = i + 1u64
     }
     false
+}
+
+pub fn read_json_no_surrogates(path: str) -> std.json.Value needs { std.sys.Fs } fails { CmdError } {
+    let text = read_text(path)?
+    if has_lone_surrogate(text) { fail err("$path: invalid JSON: lone UTF-16 surrogate") }
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail err("$path: invalid JSON") }
 }
 
 priv fn check_lossless_number(val: std.json.Value, raw: str, where: str) fails { CmdError } {

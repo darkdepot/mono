@@ -9,6 +9,19 @@ pub fn is_mono_home_name(name: str) -> bool {
     name == MONO_HOME_DIR || name == MONO_HOME_OLD_DIR
 }
 
+pub fn current_product(product: str) -> str {
+    if product == MONO_PRODUCT_OLD_NAME { MONO_PRODUCT_NAME } else { product.clone() }
+}
+
+pub fn product_folder(parent: str, product: str) -> str needs { std.sys.Fs } {
+    if product != MONO_PRODUCT_NAME && product != MONO_PRODUCT_OLD_NAME {
+        return std.path.join_in(.Posix, parent, product)
+    }
+    let name = std.path.join_in(.Posix, parent, MONO_PRODUCT_NAME)
+    let old = std.path.join_in(.Posix, parent, MONO_PRODUCT_OLD_NAME)
+    if lstat_opt(old).is_some() && !links_to(old, name) { old } else { name }
+}
+
 priv fn links_to(file: str, target: str) -> bool needs { std.sys.Fs } {
     let link_raw = std.sys.Fs.read_link(file) catch {
         std.sys.IoError { .. } => return false,

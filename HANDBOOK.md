@@ -98,7 +98,7 @@ Post-merge delivery is configured under `deploy.targets` in `.agents/mono.config
 Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on a clean isolated copy of the exact commit before merge, producing live evidence and MP4 recordings without ever writing to production data. For `risky` merges with `qa.beforeMerge !== false`, `scripts/deploy.mjs` requires `qa: { verdict: "passed", head, report }` (legacy `mono-qa certificate` reports remain readable).
 
 - **Skill and platform recipes:** [skills/qa/SKILL.md](skills/qa/SKILL.md), [references/qa-recipes.md](references/qa-recipes.md) (`references/qa-recipes/{web,mobile,macos,terminal}.md`), [references/cloud-mac.md](references/cloud-mac.md).
-- **Host utilities:** `bin/mono qa` (`polish-remarks`, `close-polish`), `mono sim-seats` (`bin/mono`), `scripts/orchestrator/qa.mjs` (`copy`, `clean`, `video`, `release-scope`, `design-snapshot`, `screen-compare`, `screen-items`, `screen-check`, `screen-accept`, `live-run`, `sleep-check`), `scripts/qa-screen.mjs`, `scripts/qa-sleep.mjs`.
+- **Host utilities:** `bin/mono qa` (`polish-remarks`, `close-polish`, `design-snapshot`, `screen-compare`, `screen-items`, `screen-check`, `screen-accept`), `mono sim-seats` (`bin/mono`), `scripts/orchestrator/qa.mjs` (`copy`, `clean`, `video`, `release-scope`, `live-run`, `sleep-check`), `scripts/qa-screen.mjs`, `scripts/qa-sleep.mjs`.
 
 ## Documentation Map
 
@@ -117,7 +117,7 @@ Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on 
 
 - **PR & merge:** `bin/mono ship` (`body`, `ready`, `decide`, `mention`), `scripts/pr-checks.mjs`, `scripts/deploy.mjs`, `scripts/orchestrator/landing-guard.mjs`
 - **Releases & install:** `scripts/pack-install.mjs`, `scripts/pack-update.mjs`, `scripts/pack-release.mjs`, `scripts/pack-releases.mjs`, `scripts/host-verification.mjs`, `bin/mono changelog`
-- **Settings & routing:** `bin/mono project-config`, `bin/mono settings show`, `bin/mono settings role`, `scripts/model-profiles.mjs`, `scripts/agent-launch.mjs`, `scripts/verify-pack-state.mjs`
+- **Settings & routing:** `bin/mono project-config`, `bin/mono settings check|choose|greptile|rewrite|role|show`, `bin/mono models`, `scripts/agent-launch.mjs`, `scripts/verify-pack-state.mjs`
 - **Checks & diagnostics:** `bin/mono validate-workflow`, `bin/mono validate-plugin`, `bin/mono read-budget`, `bin/mono docs-check`, `bin/mono skills` (`catalog`, `select`, `trace`, `probe`, `report`), `scripts/verify.mjs`
 
 ## Validation

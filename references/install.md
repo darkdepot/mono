@@ -631,7 +631,7 @@ either name, and the new name wins when both exist. Rename the `choices` file be
 in the same commit. Use `bin/mono project-config --repo /path/to/product --write` to create a
 config and `--check` for shape, required fields, placeholders and forbidden files;
 `bin/mono settings show --repo /path/to/product` shows effective settings and each value's source;
-an old-shape file is rewritten only by `scripts/settings-check.mjs` after the owner's «да».
+an old-shape file is rewritten only by `bin/mono settings rewrite` after the owner's «да».
 The optional `projectLabels` section needs no manual setup: the orchestrator offers a scheme once
 ([project labels](project-labels.md#первая-настройка)).
 Config fields/policies: [handbook](../HANDBOOK.md#project-config). Use null for absent

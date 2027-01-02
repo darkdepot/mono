@@ -275,10 +275,12 @@ const steps = [
   { id: "verify-plan", weight: 13, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
   { id: "validate-plugin", weight: 1, label: "bin/mono validate-plugin", cmd: "bin/mono", cmdArgs: ["validate-plugin"] },
   { id: "project-config", weight: 1, label: "bin/mono project-config --repo . --check", cmd: "bin/mono", cmdArgs: ["project-config", "--repo", ".", "--check"] },
+  { id: "models-show", weight: 1, label: "bin/mono models show --host codex", cmd: "bin/mono", cmdArgs: ["models", "show", "--host", "codex"] },
   // docs-check runs manually during wiki sync; keep its native tests in verify.
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs"] },
   { id: "mono-checks-parity", weight: 2, label: "node --test native settings parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-settings-parity.test.mjs"] },
   { id: "mono-qa-parity", weight: 2, label: "node --test native QA gate, remarks and mutex parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-qa-parity.test.mjs"] },
+  { id: "mono-screen-parity", weight: 3, label: "node --test native design-snapshot and screen parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-screen-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },
   { id: "settings", weight: 8, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/project-labels.test.mjs", "scripts/design-tool.test.mjs"] },
   { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
@@ -707,8 +709,9 @@ if (options.machine === undefined && process.platform === "darwin") {
 }
 
 const NATIVE_TEST_STEPS = new Set([
-  "docs-check-test", "mono-checks-parity", "mono-skills-parity", "validate-workflow-test",
-  "wiki-sync", "codex-entry", "delivery-runtime", "verify-plan",
+  "docs-check-test", "mono-checks-parity", "mono-qa-parity", "mono-screen-parity", "mono-skills-parity",
+  "qa", "design-snapshot", "mono-home", "settings",
+  "validate-workflow-test", "wiki-sync", "codex-entry", "delivery-runtime", "verify-plan",
 ]);
 const isNativeStep = (step) => step.cmd === "bin/mono";
 const isNativeParityStep = (step) => NATIVE_TEST_STEPS.has(step.step ?? step.id);

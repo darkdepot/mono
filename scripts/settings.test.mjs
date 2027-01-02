@@ -10,11 +10,8 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import * as runtime from './runtime.mjs';
 import { packDefaults, readSettings, deprecatedFields, isOldShape, writeChoice, resolveAliases, CHOICES_FILE, CONFIG_FILE, configFile, configName, productId, readBaseConfig, readConfigFile, sameSettingsFile } from './settings.mjs';
-import { rewritePlan } from './settings-check.mjs';
 import { settingsView } from './settings-show.mjs';
-import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
-import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
-import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv, REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname;
 const nativeEnv = resolveNativeBin({ label: 'settings', direct: true });
@@ -184,7 +181,17 @@ test('legacy choices supply Claude models while Second Voice defaults to the opp
   roles['worker-default'] = { engine: 'claude' };
   assert.equal(runtime.resolveRole('worker-default', config).model, roles['worker-claude'].model);
   roles['worker-default'].model = roles['worker-claude'].model;
-  assert.equal(rewritePlan(config, null).standard.some(({ role }) => role === 'worker-default'), false);
+  if (nativeEnv.bin) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-legacy-std-'));
+    try {
+      fs.mkdirSync(path.join(tmp, '.agents'));
+      fs.writeFileSync(path.join(tmp, CONFIG_FILE), JSON.stringify({ deployApproval: 'risky-only', ...config }));
+      const chk = spawnSync(nativeEnv.bin, ['settings', 'check', '--repo', tmp, '--json'], { encoding: 'utf8', env: monoEnv });
+      assert.equal(chk.status, 0, chk.stderr);
+      const offer = JSON.parse(chk.stdout).offers.find(o => o.kind === 'rewrite');
+      assert.equal(offer.plan.standard.some(({ role }) => role === 'worker-default'), false);
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  }
   delete roles['worker-default'].model;
   roles['worker-claude'].model = 'claude-latest';
   const view = settingsView({ config, choices: null }).roles['worker-default'].codex;
@@ -413,7 +420,14 @@ test('a Design record with tool=figma passes the design gate and the worker desi
     fs.writeFileSync(config, JSON.stringify({ projectName: 'Demo Product', design: { tool: 'figma' } }));
     fs.writeFileSync(path.join(source, 'design.json'), JSON.stringify({ issue: 'MONO-999', recordId, images, dump: 'design-input' }));
     const body = `# Прочитать сначала\nДизайн: запись mono-design ${recordId}, images ${images}\n\n# Снимок контекста\nПравило.\n`;
-    const result = copyDesignSnapshot(source, target, 'MONO-999', body, config, project);
+    const issueFile = path.join(root, 'issue-MONO-999.md');
+    fs.writeFileSync(issueFile, body);
+    const res = spawnSync(MONO_LAUNCHER, [
+      'qa', 'design-snapshot', '--root', root, '--issue', 'MONO-999', '--config', config,
+      '--issue-file', issueFile, '--dump', dump, '--project-id', project,
+    ], { encoding: 'utf8', env: monoLauncherEnv({ ...process.env, HOME: root, MONO_HOST: 'cli' }) });
+    assert.equal(res.status, 0, res.stderr);
+    const result = JSON.parse(res.stdout);
     assert.equal(result.recordId, recordId);
   } finally {
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;

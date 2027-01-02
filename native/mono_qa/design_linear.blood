@@ -1,0 +1,256 @@
+namespace mono_qa
+
+// Five Linear payload/entity normalizers ported from scripts/linear-tools.mjs.
+
+priv const WRAPPER_TYPES: [str; 10] = ["Project", "Issue", "Document", "Comment", "Team", "Initiative", "Attachment", "IssueLabel", "ProjectUpdate", "ProjectMilestone"]
+priv const WRAPPER_KEYS: [str; 10] = ["project", "issue", "document", "comment", "team", "initiative", "attachment", "label", "projectUpdate", "milestone"]
+
+pub struct NormalizedProject { pub uuid: Option<str>, pub trashed: bool }
+pub struct NormalizedDocument { pub id: Option<str>, pub project_id: Option<str>, pub updated_at: Option<std.json.Value>, pub trashed: bool }
+pub struct ExtractedComments {
+    pub mode: str, pub comments: Vec<std.json.Value>, pub raw_count: u64,
+    pub valid_window: bool, pub page_offset: Option<i64>, pub page_has_more: Option<bool>,
+    pub page_total_count: Option<i64>, pub has_next_page: Option<bool>,
+    pub incomplete_replies: bool, pub entity_id: Option<str>,
+}
+
+pub fn is_any_uuid(value: str) -> bool {
+    let re = mono_kit.compile_re("(?i)^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$") catch { mono_kit.CmdError { .. } => return false }
+    regex.is_match(re, value)
+}
+
+priv fn is_js_truthy(val: std.json.Value) -> bool {
+    match val {
+        std.json.Value.Null => false,
+        std.json.Value.Bool { value: b } => b,
+        std.json.Value.Str { value: s } => !s.is_empty(),
+        std.json.Value.Number { .. } => match val.as_f64() { .Some(f) => f != 0.0, .None => false },
+        std.json.Value.List { .. } | std.json.Value.Object { .. } => true,
+    }
+}
+
+priv fn is_js_truthy_opt(val: Option<std.json.Value>) -> bool { match val { .Some(v) => is_js_truthy(v), .None => false } }
+priv fn is_nonblank_opt(val: Option<std.json.Value>) -> bool { match val { .Some(v) => match v.as_str() { .Some(s) => !mono_kit.is_js_blank(s), .None => false }, .None => false } }
+priv fn is_error_obj(obj: std.json.Value) -> bool { obj.is_object() && (is_js_truthy_opt(mono_settings.obj_get(obj, "isError")) || is_js_truthy_opt(mono_settings.obj_get(obj, "is_error"))) }
+priv fn parse_json_opt(text: str) -> Option<std.json.Value> { if mono_kit.has_lone_surrogate(text) { .None } else { (try std.json.Value.parse(text)).ok() } }
+priv fn obj_field(obj: std.json.Value, key: str) -> Option<std.json.Value> { match mono_settings.obj_get(obj, key) { .Some(v) => if v.is_object() { .Some(move v) } else { .None }, .None => .None } }
+priv fn arr_field(obj: std.json.Value, key: str) -> Option<std.json.Value> { match mono_settings.obj_get(obj, key) { .Some(v) => if v.is_array() { .Some(move v) } else { .None }, .None => .None } }
+priv fn has_uuid_str(obj: std.json.Value, key: str) -> bool { match mono_kit.json_str(obj, key) { .Some(s) => is_any_uuid(s), .None => false } }
+priv fn nonblank_field(raw: std.json.Value, key: str) -> Option<str> { match mono_kit.json_str(raw, key) { .Some(s) => if mono_kit.is_js_blank(s) { .None } else { .Some(move s) }, .None => .None } }
+priv fn is_trashed(raw: std.json.Value) -> bool { match mono_settings.obj_get(raw, "trashed") { .Some(v) => v.as_bool() == .Some(true), .None => false } }
+
+priv fn text_block_json(blk: std.json.Value) -> Option<std.json.Value> {
+    if !blk.is_object() || mono_kit.json_str(blk, "type") != .Some("text") { return .None }
+    let .Some(t) = mono_kit.json_str(blk, "text") else { return .None }
+    parse_json_opt(t)
+}
+
+priv fn unwrap_mcp_payload(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        std.json.Value.Null => .None,
+        std.json.Value.Str { value: s } => parse_json_opt(s),
+        std.json.Value.List { items } => {
+            if items.len() == 1u64 && items[0u64].is_object() && mono_kit.json_str(items[0u64], "type") == .Some("text") && mono_kit.json_str(items[0u64], "text").is_some() {
+                return if is_error_obj(items[0u64]) { .None } else { text_block_json(items[0u64]) }
+            }
+            .Some(value.clone())
+        },
+        std.json.Value.Object { .. } => {
+            if is_error_obj(value) { return .None }
+            let sc: Option<std.json.Value> = match mono_settings.obj_get(value, "structuredContent") { .Some(v) => if v.is_null() { .None } else { .Some(move v) }, .None => .None }
+            if arr_field(value, "content") is .Some(content) {
+                for i in 0u64..content.len() { if mono_settings.list_at(content, i) is .Some(b) { if is_error_obj(b) { return .None } } }
+                if sc.is_some() { return sc }
+                return if content.len() == 1u64 { match mono_settings.list_at(content, 0u64) { .Some(b) => text_block_json(b), .None => .None } } else { .None }
+            }
+            if sc.is_some() { sc } else { .Some(value.clone()) }
+        },
+        _ => .Some(value.clone()),
+    }
+}
+
+priv fn entity_type_of(entity: std.json.Value) -> Option<str> {
+    if !entity.is_object() { return .None }
+    if mono_kit.json_str(entity, "entityName") is .Some(name) { if !name.is_empty() { return .Some(move name) } }
+    if mono_kit.json_str(entity, "type") is .Some(t) { if !t.is_empty() && t.byte(0u64) >= 65u8 && t.byte(0u64) <= 90u8 { return .Some(move t) } }
+    .None
+}
+
+priv fn is_new_entity_shape(entity: std.json.Value) -> bool {
+    if !entity.is_object() { return false }
+    if mono_kit.json_str(entity, "entityName").is_some() { return true }
+    let no_uuid = !mono_settings.obj_has(entity, "uuid")
+    if no_uuid && entity_type_of(entity).is_some() { return true }
+    has_uuid_str(entity, "id") && no_uuid && (mono_settings.obj_has(entity, "identifier") || mono_settings.obj_has(entity, "leadTeam") || mono_settings.obj_has(entity, "parent") || mono_settings.obj_has(entity, "body"))
+}
+
+priv fn matches_type(entity: std.json.Value, expected_type: Option<str>) -> bool {
+    match expected_type { .None => true, .Some(exp) => match entity_type_of(entity) { .Some(a) => a == exp, .None => true } }
+}
+
+priv fn filter_entities(list: std.json.Value, expected_type: Option<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..list.len() { if mono_settings.list_at(list, i) is .Some(e) { if e.is_object() && matches_type(e, expected_type) { out.push(move e) } } }
+    out
+}
+
+priv fn extract_entities(data: std.json.Value, expected_type: Option<str>) -> Vec<std.json.Value> {
+    let .Some(payload) = unwrap_mcp_payload(data) else { return [] }
+    if !is_js_truthy(payload) { return [] }
+    if payload.is_array() { return filter_entities(payload, expected_type) }
+    if !payload.is_object() { return [] }
+    for key in ["entities", "results", "items"] { if arr_field(payload, key) is .Some(a) { return filter_entities(a, expected_type) } }
+    if obj_field(payload, "entity") is .Some(ent) { return if matches_type(ent, expected_type) { [ent] } else { [] } }
+    let already = has_uuid_str(payload, "id") || has_uuid_str(payload, "uuid") || mono_settings.obj_has(payload, "entityName") || mono_settings.obj_has(payload, "__typename")
+    if !already {
+        let present: Vec<str> = []
+        for i in 0u64..WRAPPER_KEYS.len() { if obj_field(payload, WRAPPER_KEYS[i]).is_some() { present.push(WRAPPER_KEYS[i].clone()) } }
+        if expected_type is .Some(exp) {
+            let ek: Option<str> = for i in 0u64..WRAPPER_TYPES.len() { if WRAPPER_TYPES[i] == exp { break .Some(WRAPPER_KEYS[i]) } } else { .None }
+            for k in present { if ek != .Some(k.clone()) { return [] } }
+            if ek is .Some(key) { if obj_field(payload, key) is .Some(w) { return if matches_type(w, expected_type) { [w] } else { [] } } }
+        } else {
+            let wrapped: Vec<str> = []
+            for k in present { if obj_field(payload, k) is .Some(w) { if has_uuid_str(w, "id") || has_uuid_str(w, "uuid") { wrapped.push(k.clone()) } } }
+            if wrapped.len() == 1u64 { if obj_field(payload, wrapped[0u64]) is .Some(w) { return [w] } }
+            if wrapped.len() > 1u64 { return [] }
+        }
+    }
+    if matches_type(payload, expected_type) { [payload] } else { [] }
+}
+
+pub fn unwrap_single_entity(data: std.json.Value, expected_type: Option<str> = .None) -> Option<std.json.Value> {
+    let list = extract_entities(data, expected_type)
+    if list.len() == 1u64 { .Some(list[0u64].clone()) } else { .None }
+}
+
+pub fn normalize_project_entity(raw: std.json.Value) -> Option<NormalizedProject> {
+    if !raw.is_object() { return .None }
+    let no_uuid = !mono_settings.obj_has(raw, "uuid")
+    let is_new = is_new_entity_shape(raw) || (has_uuid_str(raw, "id") && no_uuid) || (mono_kit.json_str(raw, "identifier").is_some() && no_uuid)
+    .Some(NormalizedProject { uuid: nonblank_field(raw, if is_new { "id" } else { "uuid" }), trashed: is_trashed(raw) })
+}
+
+priv struct DocLink { kind: str, state: str, ttype: Option<str>, tid: Option<str> }
+
+priv fn classify_document_project_id(raw: std.json.Value, is_new: bool) -> Option<str> {
+    let links: Vec<DocLink> = []
+    if mono_settings.obj_get(raw, "parent") is .Some(val) {
+        if val.is_null() { links.push(DocLink { kind: "any", state: "null", ttype: .None, tid: .None }) }
+        else if val.is_object() && entity_type_of(val) is .Some(t) && !mono_kit.is_js_blank(t) && nonblank_field(val, "id") is .Some(id) {
+            links.push(DocLink { kind: t.clone(), state: "present", ttype: .Some(t), tid: .Some(id) })
+        } else { links.push(DocLink { kind: "any", state: "malformed", ttype: .None, tid: .None }) }
+    }
+    let specs: [(str, str, str); 3] = [("projectId", "project", "Project"), ("issueId", "issue", "Issue"), ("initiativeId", "initiative", "Initiative")]
+    for i in 0u64..specs.len() {
+        let id_key = specs[i].0
+        let obj_key = specs[i].1
+        let kind = specs[i].2.clone()
+        if mono_settings.obj_get(raw, id_key) is .Some(val) {
+            let (st, tid): (str, Option<str>) = if val.is_null() { ("null", .None) } else if is_nonblank_opt(.Some(val.clone())) { ("present", val.as_str()) } else { ("malformed", .None) }
+            links.push(DocLink { kind: kind.clone(), state: st, ttype: .Some(kind.clone()), tid })
+        }
+        if mono_settings.obj_get(raw, obj_key) is .Some(val) {
+            if val.is_null() { links.push(DocLink { kind: kind.clone(), state: "null", ttype: .Some(kind.clone()), tid: .None }) }
+            else if val.is_object() && nonblank_field(val, "id") is .Some(id) { links.push(DocLink { kind: kind.clone(), state: "present", ttype: .Some(kind.clone()), tid: .Some(id) }) }
+            else if !(!is_new && val.is_str() && mono_settings.obj_has(raw, id_key)) { links.push(DocLink { kind: kind.clone(), state: "malformed", ttype: .Some(kind.clone()), tid: .None }) }
+        }
+    }
+    if links.is_empty() || links.any(|l| l.state == "malformed") { return .None }
+    let first_t: Option<str> = .None
+    let first_id: Option<str> = .None
+    for l in links {
+        if l.state != "present" { continue }
+        if first_t.is_none() { first_t = l.ttype.clone(); first_id = l.tid.clone() }
+        else if l.ttype != first_t || l.tid != first_id { return .None }
+    }
+    let .Some(tt) = first_t else { return .None }
+    if links.any(|l| l.state == "null" && (l.kind == "any" || l.kind == tt)) { return .None }
+    if tt == "Project" { first_id } else { .None }
+}
+
+pub fn normalize_document_entity(raw: std.json.Value) -> Option<NormalizedDocument> {
+    if !raw.is_object() { return .None }
+    let is_new = is_new_entity_shape(raw) || mono_settings.obj_has(raw, "parent") || mono_settings.obj_has(raw, "body")
+    .Some(NormalizedDocument { id: nonblank_field(raw, "id"), project_id: classify_document_project_id(raw, is_new), updated_at: mono_settings.obj_get(raw, "updatedAt"), trashed: is_trashed(raw) })
+}
+
+priv fn flatten_comment_items(list: std.json.Value, flatten_replies: bool) -> (Vec<std.json.Value>, bool) {
+    let out: Vec<std.json.Value> = []
+    let incomplete = false
+    for i in 0u64..list.len() {
+        let .Some(item) = mono_settings.list_at(list, i) else { continue }
+        out.push(item.clone())
+        if !item.is_object() || !flatten_replies { continue }
+        let .Some(rep) = mono_settings.obj_get(item, "replies") else { continue }
+        if rep.is_null() { continue }
+        let replies_opt: Option<std.json.Value> = if rep.is_array() { .Some(rep) }
+            else if arr_field(rep, "items") is .Some(ri) && obj_field(rep, "page") is .Some(rp) {
+                let off_ok = match mono_settings.obj_get(rp, "offset") { .None => true, .Some(v) => v.is_null() || mono_settings.as_js_safe_int(v) == .Some(0i64) }
+                let hm_false = match mono_settings.obj_get(rp, "hasMore") { .Some(v) => v.as_bool() == .Some(false), .None => false }
+                let tot_ok = match mono_settings.obj_get(rp, "totalCount") { .None => true, .Some(v) => mono_settings.as_js_safe_int(v) == .Some(ri.len().to_i64()) }
+                if !off_ok || !hm_false || !tot_ok { incomplete = true }
+                .Some(ri)
+            } else { incomplete = true; .None }
+        if replies_opt is .Some(replies) {
+            for j in 0u64..replies.len() {
+                let .Some(r) = mono_settings.list_at(replies, j) else { continue }
+                if r.is_object() && !mono_settings.obj_has(r, "parentId") && !mono_settings.obj_has(r, "parent") {
+                    if mono_settings.obj_get(item, "id") is .Some(pid) {
+                        out.push(mono_kit.json_set_field(r.clone(), "parentId", pid) catch { mono_kit.CmdError { .. } => r.clone() })
+                        continue
+                    }
+                }
+                out.push(move r)
+            }
+        }
+    }
+    (out, incomplete)
+}
+
+pub fn extract_comments_payload(raw: std.json.Value, flatten_replies: bool = true) -> Option<ExtractedComments> {
+    let .Some(value) = unwrap_mcp_payload(raw) else { return .None }
+    if !is_js_truthy(value) { return .None }
+    if value.is_array() {
+        let (comments, incomplete_replies) = flatten_comment_items(value, flatten_replies)
+        return .Some(ExtractedComments { mode: "array", comments, raw_count: value.len(), valid_window: false, page_offset: .None, page_has_more: .None, page_total_count: .None, has_next_page: .None, incomplete_replies, entity_id: .None })
+    }
+    if !value.is_object() { return .None }
+    if arr_field(value, "entities") is .Some(ents) {
+        if ents.len() != 1u64 { return .None }
+        let .Some(ent) = mono_settings.list_at(ents, 0u64) else { return .None }
+        let cval_opt: Option<std.json.Value> = if ent.is_object() { mono_settings.obj_get(ent, "comments") } else { .None }
+        let .Some(cval) = cval_opt else { return .None }
+        let .Some(inner) = extract_comments_payload(cval, flatten_replies) else { return .None }
+        inner.entity_id = mono_kit.json_str(ent, "id")
+        return .Some(move inner)
+    }
+    if obj_field(value, "page") is .Some(page) && arr_field(value, "items") is .Some(raw_items) {
+        let hm_opt: Option<bool> = match mono_settings.obj_get(page, "hasMore") { .Some(v) => v.as_bool(), .None => .None }
+        if hm_opt is .Some(has_more) {
+            let off_opt: Option<i64> = match mono_settings.obj_get(page, "offset") { .None => .Some(0i64), .Some(v) => if v.is_null() { .Some(0i64) } else { mono_settings.as_js_safe_int(v) } }
+            let count_ok = match mono_settings.obj_get(page, "count") { .None => true, .Some(v) => mono_settings.as_js_safe_int(v) == .Some(raw_items.len().to_i64()) }
+            let (tot_ok, tot_opt): (bool, Option<i64>) = match mono_settings.obj_get(page, "totalCount") {
+                .None => (true, .None),
+                .Some(v) => match (mono_settings.as_js_safe_int(v), off_opt) { (.Some(t), .Some(o)) => (o + raw_items.len().to_i64() <= t, .Some(t)), _ => (false, .None) },
+            }
+            let valid_window = match off_opt { .Some(o) => o >= 0i64 && count_ok && tot_ok, .None => false }
+            let (comments, incomplete_replies) = flatten_comment_items(raw_items, flatten_replies)
+            return .Some(ExtractedComments { mode: "window", comments, raw_count: raw_items.len(), valid_window, page_offset: off_opt, page_has_more: .Some(has_more), page_total_count: tot_opt, has_next_page: .None, incomplete_replies, entity_id: .None })
+        }
+    }
+    if mono_settings.obj_get(value, "comments") is .Some(cval) {
+        if cval.is_array() {
+            let (comments, incomplete_replies) = flatten_comment_items(cval, flatten_replies)
+            let has_next: Option<bool> = match mono_settings.obj_get(value, "hasNextPage") { .Some(v) => v.as_bool(), .None => .None }
+            let entity_id: Option<str> = if !mono_settings.obj_has(value, "hasNextPage") { mono_kit.json_str(value, "id") } else { .None }
+            return .Some(ExtractedComments { mode: if has_next.is_some() { "cursor" } else { "array" }, comments, raw_count: cval.len(), valid_window: false, page_offset: .None, page_has_more: .None, page_total_count: .None, has_next_page: has_next, incomplete_replies, entity_id })
+        }
+        if cval.is_object() {
+            let .Some(inner) = extract_comments_payload(cval, flatten_replies) else { return .None }
+            inner.entity_id = mono_kit.json_str(value, "id")
+            return .Some(move inner)
+        }
+    }
+    .None
+}

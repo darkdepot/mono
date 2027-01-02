@@ -125,6 +125,7 @@ priv fn read_json_object(file: str, kind: str, issue: str) -> std.json.Value nee
         e => fail mono_kit.err("QA: $kind unreadable for $issue ($file): ${e.message}"),
     }
     let .Some(text) = raw else { return std.json.Value.Null }
+    if mono_kit.has_lone_surrogate(text) { fail mono_kit.err("QA: $kind unreadable for $issue ($file): invalid JSON: lone UTF-16 surrogate") }
     let parsed = std.json.Value.parse(text) catch {
         _ => fail mono_kit.err("QA: $kind unreadable for $issue ($file): invalid JSON"),
     }

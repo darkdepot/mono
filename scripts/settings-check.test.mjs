@@ -1,6 +1,6 @@
 import './test-fixtures/orphan-guard.mjs';
-// MONO-549 / MONO-1549: old-shape rewrite in scripts/settings-check.mjs (without reader waiting)
-// and native `mono settings check|choose|greptile` (models, single-agent notice, Greptile branch rules & rollback, concurrent lock race).
+// MONO-549 / MONO-1549 / MONO-1552: native `mono settings check|choose|greptile|rewrite`
+// (old-shape rewrite, S8 crash recovery, models, single-agent notice, Greptile branch rules & rollback, concurrent lock race).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fs from 'node:fs';
@@ -10,8 +10,6 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, writeChoice, isOldShape } from './settings.mjs';
-import * as settingsCheckModule from './settings-check.mjs';
-import { settingsCheck, settingsApply, rewritePlan, packVersion } from './settings-check.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { latestDesignApproval } from './design-artifacts.mjs';
 import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
@@ -82,6 +80,16 @@ function monoCheckJson(repo, extraArgs = [], opts = {}) {
   return JSON.parse(res.stdout);
 }
 
+function monoRewrite(repo, extraArgs = [], opts = {}) {
+  return runMono(['rewrite', '--repo', repo, ...extraArgs], opts);
+}
+
+function monoRewriteJson(repo, extraArgs = [], opts = {}) {
+  const res = monoRewrite(repo, extraArgs, opts);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  return JSON.parse(res.stdout);
+}
+
 const effective = async config => {
   const summary = await effectiveSummary(OWN, config, null);
   for (const host of ['claude-code', 'codex']) {
@@ -93,30 +101,28 @@ const effective = async config => {
 const rewriteOffer = result => result.offers.find(offer => offer.kind === 'rewrite');
 const greptileOffer = result => result.offers.find(offer => offer.kind === 'greptile');
 
-// --- Old-shape rewrite in scripts/settings-check.mjs (without reader waiting) ---
+// --- Native `mono settings check` + `mono settings rewrite` (old-shape rewrite) ---
 
-test('MONO-1549: reader-waiting exports are removed from settings-check.mjs and defaults carry fullSet', () => {
+test('MONO-1552: scripts/settings-check.mjs is deleted and defaults carry fullSet', () => {
   assert.equal(defaults.fullSet, true);
-  assert.equal(typeof packVersion(), 'string');
-  for (const removed of ['readersState', 'collectReadersInventory', 'evaluateReaders', 'checkStageReaders', 'greptileReaders', 'settingsChoose', 'settingsRefuse', 'REFUSALS_FILE', 'legacyOffers']) {
-    assert.equal(removed in settingsCheckModule, false, `${removed} must be removed`);
-  }
+  assert.equal(fs.existsSync(path.join(OWN, 'scripts/settings-check.mjs')), false);
 });
 
-test('«было / станет»: rewrite removes deprecated fields and pairs, keeps human text and effective settings', async t => {
+test('«было / станет»: rewrite removes deprecated fields and pairs, keeps human text, runs hint from spaced repo, and preserves effective settings', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const f = fixture(t, oldShape({ workflows: { ...oldShape().workflows, deploy: 'fixture deploy text: run the fixture release by hand' } }));
   const before = f.read();
-  const result = await settingsCheck(f.options);
+  const result = monoCheckJson(f.repo, [], { env: f.env });
   const offer = rewriteOffer(result);
   assert.equal(offer.waiting, false);
   assert.match(result.text, /старого вида, всё работает\. Предлагаю обновить, было \/ станет/);
   assert.match(result.text, /убрать записи пар моделей \(2\)/);
   assert.match(result.text, /текст в выкатка \(workflows\.deploy\) остаётся/);
   assert.match(result.text, /Обновить\?/);
-  assert.match(result.text, /apply --repo .* --rewrite/);
-  assert.doesNotMatch(result.text, /--consent|--branch-consent|refuse/);
+  assert.match(result.text, /bin\/mono settings rewrite --repo /);
+  assert.doesNotMatch(result.text, /--consent|--branch-consent|refuse|settings-check\.mjs/);
   assert.equal(f.bytes(), JSON.stringify(before, null, 2) + '\n', 'check writes nothing');
-  await settingsApply({ ...f.options, rewrite: true });
+  monoRewriteJson(f.repo, [], { env: f.env });
   const after = f.read();
   assert.equal(isOldShape(after), false);
   for (const field of ['prerequisites', 'deployApproval']) assert.equal(Object.hasOwn(after, field), false);
@@ -127,51 +133,72 @@ test('«было / станет»: rewrite removes deprecated fields and pairs, 
   assert.equal(Object.hasOwn(after.models, 'pairingAccepted'), false);
   assert.equal(Object.hasOwn(after.models.roles, 'autoreview'), false);
   assert.deepEqual(await effective(after), await effective(before));
-  const again = await settingsCheck(f.options);
+  const again = monoCheckJson(f.repo, [], { env: f.env });
   assert.equal(rewriteOffer(again), undefined);
   assert.equal(again.text, '');
+
+  // Rendered rewrite hint executes directly from inside a spaced product folder
+  const spacedDir = path.join(f.tmp, 'my product');
+  fs.mkdirSync(path.join(spacedDir, '.agents'), { recursive: true });
+  fs.writeFileSync(path.join(spacedDir, CONFIG_FILE), JSON.stringify(oldShape({ orchestration: { ship: { greptile: { mode: 'none' } } } }), null, 2) + '\n');
+  const spacedCheck = monoCheckJson(spacedDir, [], { env: f.env });
+  const m = /- «да» на обновление: (.+?)(\s+\[--follow .*\])?$/m.exec(spacedCheck.text);
+  assert.ok(m, spacedCheck.text);
+  const execHint = spawnSync('/bin/sh', ['-c', m[1]], {
+    cwd: spacedDir,
+    encoding: 'utf8',
+    env: { ...process.env, ...f.env, MONO_BIN: nativeEnv.bin, MONO_PACK_ROOT: REPO_ROOT },
+  });
+  assert.equal(execHint.status, 0, execHint.stdout + execHint.stderr);
+  assert.equal(isOldShape(JSON.parse(fs.readFileSync(path.join(spacedDir, CONFIG_FILE), 'utf8'))), false);
 });
 
-test('MONO-1505 / MONO-1450: settings-check rejects refuse, --consent, --branch-consent, --latest, and --greptile', t => {
+test('MONO-1505 / MONO-1552: mono settings rewrite rejects legacy flags --consent, --branch-consent, --latest, --greptile, --rewrite', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const f = fixture(t);
   for (const args of [
     ['refuse', '--repo', f.repo],
-    ['apply', '--repo', f.repo, '--consent', 'tok', '--rewrite'],
-    ['apply', '--repo', f.repo, '--branch-consent', 'tok', '--rewrite'],
-    ['apply', '--repo', f.repo, '--latest', 'worker-default'],
-    ['apply', '--repo', f.repo, '--greptile', 'none'],
+    ['rewrite', '--repo', f.repo, '--consent', 'tok'],
+    ['rewrite', '--repo', f.repo, '--branch-consent', 'tok'],
+    ['rewrite', '--repo', f.repo, '--latest', 'worker-default'],
+    ['rewrite', '--repo', f.repo, '--greptile', 'none'],
+    ['rewrite', '--repo', f.repo, '--rewrite'],
   ]) {
-    const out = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-check.mjs'), ...args], { encoding: 'utf8', env: { ...process.env, ...f.env } });
-    assert.notEqual(out.status, 0, args.join(' '));
+    assert.notEqual(runMono(args, { env: f.env }).status, 0, args.join(' '));
   }
 });
 
-test('AE2: a role written with the standard model stays pinned without --follow and follows the pack with --follow', async t => {
+test('AE2: a role written with the standard model stays pinned without --follow and follows the pack with --follow', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const f = fixture(t);
-  const result = await settingsCheck(f.options);
+  const result = monoCheckJson(f.repo, [], { env: f.env });
   assert.deepEqual(rewriteOffer(result).plan.standard.map(entry => entry.role), ['qa']);
   assert.match(result.text, /роли, записанные моделью, равной стандарту: .*; оставляю закреплёнными/);
-  await settingsApply({ ...f.options, rewrite: true });
+  monoRewriteJson(f.repo, [], { env: f.env });
   assert.equal(f.read().models.roles.qa.model, model('qa', 'claude'));
   assert.equal(readSettings({ file: path.join(f.repo, CONFIG_FILE) }).sources['models.codex.qa.model'], 'product');
 
   const g = fixture(t);
-  await settingsApply({ ...g.options, rewrite: true, follow: ['qa'] });
+  monoRewriteJson(g.repo, ['--follow', 'qa'], { env: g.env });
   assert.equal(Object.hasOwn(g.read().models.roles.qa, 'model'), false);
   const followed = readSettings({ file: path.join(g.repo, CONFIG_FILE) });
   assert.equal(followed.sources['models.codex.qa.model'], 'pack');
   assert.equal(followed.effective.models.codex.qa.model, model('qa', 'claude'));
-  await assert.rejects(settingsApply({ ...g.options, rewrite: true, follow: ['worker-complex'] }), /уже нового вида/);
+  const again = monoRewrite(g.repo, ['--follow', 'worker-complex'], { env: g.env });
+  assert.equal(again.status, 3);
+  assert.match(again.stderr, /уже нового вида/);
 });
 
-test('S8: a rewrite killed between main and choices finishes cleanly and reclaims dead lock', async t => {
+test('S8: rewrite finishes an old-JS journal killed between main and choices and reclaims dead lock', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const f = fixture(t);
   writeChoice(f.repo, { 'design.tool': 'wonder' });
-  const shown = await settingsCheck(f.options);
+  const shown = monoCheckJson(f.repo, [], { env: f.env });
   assert.match(shown.text, /перенести выборы из \.agents\/mono\.choices\.json/);
   writeChoice(f.repo, { 'qa.beforeMerge': false });
   const choicesBytes = fs.readFileSync(path.join(f.repo, CHOICES_FILE));
-  const output = JSON.stringify(rewritePlan(f.read(), JSON.parse(choicesBytes)).after, null, 2) + '\n';
+  const plan = rewriteOffer(monoCheckJson(f.repo, [], { env: f.env })).plan;
+  const output = JSON.stringify(plan.after, null, 2) + '\n';
   const digest = value => crypto.createHash('sha256').update(value).digest('hex');
   const journal = path.join(f.state, 'settings', `rewrite-${digest(path.resolve(f.repo)).slice(0, 16)}.json`);
   fs.mkdirSync(path.dirname(journal), { recursive: true });
@@ -179,83 +206,195 @@ test('S8: a rewrite killed between main and choices finishes cleanly and reclaim
   fs.writeFileSync(path.join(f.repo, CONFIG_FILE), output);
   const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
   fs.writeFileSync(path.join(f.repo, '.agents/mono-workflow.settings.lock'), JSON.stringify({ pid: Number(dead.stdout), lockId: 'dead-writer' }));
-  const resumed = await settingsApply({ ...f.options, rewrite: true });
+  const resumed = monoRewriteJson(f.repo, [], { env: f.env });
   assert.equal(resumed.resumed, true);
+  assert.equal(resumed.removedChoices, true);
   assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
   assert.equal(fs.existsSync(journal), false);
   const after = f.read();
   assert.equal(after.design.tool, 'wonder');
   assert.equal(after.qa.beforeMerge, false);
   assert.equal(isOldShape(after), false);
+
+  // MONO-1552 r1: old JS journal without `main` when main != output refuses with code 3, deletes journal, leaves settings untouched;
+  // non-object choices.qa (`settings choose --set qa=null`) and resolve_aliases conflict both refuse with code 1 and hide rewrite offer.
+  const fDrift = fixture(t);
+  writeChoice(fDrift.repo, { 'design.tool': 'wonder' });
+  const driftMain = fDrift.bytes();
+  const driftChoices = fs.readFileSync(path.join(fDrift.repo, CHOICES_FILE), 'utf8');
+  const driftJournal = path.join(fDrift.state, 'settings', `rewrite-${digest(path.resolve(fDrift.repo)).slice(0, 16)}.json`);
+  fs.mkdirSync(path.dirname(driftJournal), { recursive: true });
+  fs.writeFileSync(driftJournal, JSON.stringify({ repo: fDrift.repo, output: '0'.repeat(64), choices: digest(driftChoices) }));
+  const driftRes = monoRewrite(fDrift.repo, [], { env: fDrift.env });
+  assert.equal(driftRes.status, 3);
+  assert.match(driftRes.stderr, /файлы настроек менялись после прерванной переписи.*bin\/mono settings check --repo /);
+  assert.equal(fDrift.bytes(), driftMain);
+  assert.equal(fs.readFileSync(path.join(fDrift.repo, CHOICES_FILE), 'utf8'), driftChoices);
+  assert.equal(fs.existsSync(driftJournal), false);
+
+  const fQaNull = fixture(t, oldShape({ qa: { mode: 'terminal', install: [], start: 'true', ready: { command: 'pwd', identity: 'x' }, data: { source: 'synthetic', description: 'x' }, forbiddenActions: ['none'] } }));
+  assert.equal(monoChoose(fQaNull.repo, { qa: null }, { env: fQaNull.env }).status, 0);
+  const qaMainBefore = fQaNull.bytes(), qaChoicesBefore = fs.readFileSync(path.join(fQaNull.repo, CHOICES_FILE), 'utf8');
+  const qaChk = monoCheckJson(fQaNull.repo, [], { env: fQaNull.env });
+  assert.equal(rewriteOffer(qaChk), undefined);
+  assert.ok(qaChk.errors.some(e => e.includes('.agents/mono.choices.json') && e.includes('qa')), qaChk.errors.join('\n'));
+  const qaRw = monoRewrite(fQaNull.repo, [], { env: fQaNull.env });
+  assert.equal(qaRw.status, 1);
+  assert.match(qaRw.stderr, /\.agents\/mono\.choices\.json.*qa/);
+  assert.equal(fQaNull.bytes(), qaMainBefore);
+  assert.equal(fs.readFileSync(path.join(fQaNull.repo, CHOICES_FILE), 'utf8'), qaChoicesBefore);
+
+  const fAliasErr = fixture(t, oldShape({ models: { roles: { qa: { engine: 'claude', model: 'gpt-latest' } } } }));
+  const aliasMainBefore = fAliasErr.bytes();
+  const aliasChk = monoCheckJson(fAliasErr.repo, [], { env: fAliasErr.env });
+  assert.equal(rewriteOffer(aliasChk), undefined);
+  assert.ok(aliasChk.errors.some(e => e.includes('another family')), aliasChk.errors.join('\n'));
+  const aliasRw = monoRewrite(fAliasErr.repo, [], { env: fAliasErr.env });
+  assert.equal(aliasRw.status, 1);
+  assert.match(aliasRw.stderr, /another family/);
+  assert.equal(fAliasErr.bytes(), aliasMainBefore);
 });
 
-test('non-object choices, foreign choice fields, qa.seats, design parts, linearEstimates, projectLabels and failing configs during rewrite', async t => {
+test('MONO-1552 r2: two concurrent rewrite retries under live lock never overwrite post-crash edit and return already-new after clean resume', async t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
+  const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+  const spawnRewrite = (repo, env) => new Promise(resolve => {
+    const child = spawn(nativeEnv.bin, ['settings', 'rewrite', '--repo', repo], {
+      env: { ...process.env, ...env, MONO_PACK_ROOT: REPO_ROOT },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', d => { stdout += d; });
+    child.stderr.on('data', d => { stderr += d; });
+    child.on('close', status => resolve({ status, stdout, stderr }));
+  });
+
+  // Case A: crash + human edit to main; two concurrent retries wait on live lock -> BOTH exit 3 with drift message, neither touches main/choices
+  const fA = fixture(t);
+  writeChoice(fA.repo, { 'design.tool': 'wonder' });
+  const origMainA = fA.bytes(), chBytesA = fs.readFileSync(path.join(fA.repo, CHOICES_FILE));
+  const jA = path.join(fA.state, 'settings', `rewrite-${digest(path.resolve(fA.repo)).slice(0, 16)}.json`);
+  fs.mkdirSync(path.dirname(jA), { recursive: true });
+  fs.writeFileSync(jA, JSON.stringify({ repo: fA.repo, main: digest(origMainA), output: '0'.repeat(64), choices: digest(chBytesA) }));
+  const editedA = JSON.stringify({ ...fA.read(), design: { tool: 'figma' } }, null, 2) + '\n';
+  fs.writeFileSync(path.join(fA.repo, CONFIG_FILE), editedA);
+  const lockA = path.join(fA.repo, '.agents/mono-workflow.settings.lock');
+  fs.writeFileSync(lockA, JSON.stringify({ pid: process.pid, lockId: 'live-test-holder', createdAt: new Date().toISOString() }));
+  const pA1 = spawnRewrite(fA.repo, fA.env), pA2 = spawnRewrite(fA.repo, fA.env);
+  await new Promise(r => setTimeout(r, 200));
+  fs.rmSync(lockA);
+  const [rA1, rA2] = await Promise.all([pA1, pA2]);
+  assert.equal(rA1.status, 3, rA1.stderr);
+  assert.equal(rA2.status, 3, rA2.stderr);
+  assert.match(rA1.stderr, /файлы настроек менялись после прерванной переписи/);
+  assert.match(rA2.stderr, /файлы настроек менялись после прерванной переписи/);
+  assert.equal(fA.bytes(), editedA);
+  assert.deepEqual(fs.readFileSync(path.join(fA.repo, CHOICES_FILE)), chBytesA);
+  assert.equal(fs.existsSync(jA), false);
+
+  // Case B: valid resume race under live lock -> one finishes (0, resumed: true), second sees already-new (3, «уже нового вида»)
+  const fB = fixture(t);
+  writeChoice(fB.repo, { 'design.tool': 'wonder' });
+  const chBytesB = fs.readFileSync(path.join(fB.repo, CHOICES_FILE));
+  const outB = JSON.stringify(rewriteOffer(monoCheckJson(fB.repo, [], { env: fB.env })).plan.after, null, 2) + '\n';
+  const jB = path.join(fB.state, 'settings', `rewrite-${digest(path.resolve(fB.repo)).slice(0, 16)}.json`);
+  fs.mkdirSync(path.dirname(jB), { recursive: true });
+  fs.writeFileSync(jB, JSON.stringify({ repo: fB.repo, main: digest(fB.bytes()), output: digest(outB), choices: digest(chBytesB) }));
+  fs.writeFileSync(path.join(fB.repo, CONFIG_FILE), outB);
+  const lockB = path.join(fB.repo, '.agents/mono-workflow.settings.lock');
+  fs.writeFileSync(lockB, JSON.stringify({ pid: process.pid, lockId: 'live-test-holder-b', createdAt: new Date().toISOString() }));
+  const pB1 = spawnRewrite(fB.repo, fB.env), pB2 = spawnRewrite(fB.repo, fB.env);
+  await new Promise(r => setTimeout(r, 200));
+  fs.rmSync(lockB);
+  const [rB1, rB2] = await Promise.all([pB1, pB2]);
+  const resultsB = [rB1, rB2].sort((a, b) => a.status - b.status);
+  assert.equal(resultsB[0].status, 0, resultsB[0].stderr);
+  assert.equal(JSON.parse(resultsB[0].stdout).resumed, true);
+  assert.equal(resultsB[1].status, 3, resultsB[1].stderr);
+  assert.match(resultsB[1].stderr, /файл уже нового вида: переписывать нечего/);
+  assert.equal(fs.existsSync(path.join(fB.repo, CHOICES_FILE)), false);
+  assert.equal(fs.existsSync(jB), false);
+});
+
+test('non-object choices, foreign choice fields, qa.seats, design parts, legacy filename, and failing configs during rewrite', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const f = fixture(t);
   const choices = path.join(f.repo, CHOICES_FILE);
   for (const badChoices of [JSON.stringify([{ role: 'fixture' }]), 'null']) {
     fs.writeFileSync(choices, badChoices);
-    await assert.rejects(settingsCheck(f.options), /is not a JSON object/);
-    await assert.rejects(settingsApply({ ...f.options, rewrite: true }), /is not a JSON object/);
+    const badChk = runMono(['check', '--repo', f.repo], { env: f.env });
+    assert.equal(badChk.status, 0);
+    assert.match(badChk.stdout, /Проверка настроек не удалась: .*is not a JSON object/);
+    const badRw = monoRewrite(f.repo, [], { env: f.env });
+    assert.equal(badRw.status, 1);
+    assert.match(badRw.stderr, /is not a JSON object/);
     assert.equal(fs.existsSync(choices), true, 'broken choices file stays on disk');
   }
   fs.writeFileSync(choices, JSON.stringify({ issueOnlyLane: { ownerPrincipal: '00000000-0000-4000-8000-000000000002' } }));
-  const foreign = await settingsCheck(f.options);
+  const foreign = monoCheckJson(f.repo, [], { env: f.env });
   assert.equal(rewriteOffer(foreign), undefined);
   assert.match(foreign.errors.join('\n'), /поля, которые пак сам не пишет \(issueOnlyLane\.ownerPrincipal\)/);
 
   fs.writeFileSync(choices, JSON.stringify({ design: { tool: 'wonder' } }));
-  assert.match((await settingsCheck(f.options)).text, /удалить его: design\.tool = "wonder"/);
+  assert.match(monoCheckJson(f.repo, [], { env: f.env }).text, /удалить его: design\.tool = "wonder"/);
 
-  const plan = rewritePlan(f.read(), { qa: { seats: 3 }, design: { tool: 'wonder' } });
-  assert.equal(plan.after.qa, undefined, 'seats stay the main file\'s');
-  assert.equal(plan.after.design.tool, 'wonder');
+  // qa.seats in choices is never copied into main (refused when absent from main, preserved from main when already set there)
+  fs.writeFileSync(choices, JSON.stringify({ qa: { seats: 3 }, design: { tool: 'wonder' } }));
+  const seatsRefused = monoCheckJson(f.repo, [], { env: f.env });
+  assert.equal(rewriteOffer(seatsRefused), undefined);
+  assert.match(seatsRefused.errors.join('\n'), /итоговые настройки отличались бы от нынешних/);
+  const fSeats = fixture(t, oldShape({ qa: { seats: 3 } }));
+  fs.writeFileSync(path.join(fSeats.repo, CHOICES_FILE), JSON.stringify({ qa: { seats: 3 }, design: { tool: 'wonder' } }));
+  monoRewriteJson(fSeats.repo, [], { env: fSeats.env });
+  assert.deepEqual(fSeats.read().qa, { seats: 3 });
+  assert.equal(fSeats.read().design.tool, 'wonder');
 
   // Rewrite folds choose-saved design.parts into main file without losing path/tool
-  if (nativeEnv.bin) {
-    const web = { path: './web', tool: 'wonder', main: 'https://example.test/main', sandbox: 'https://example.test/sandbox' };
-    const fp = fixture(t, oldShape({ design: { parts: { web: { path: web.path, tool: web.tool } } } }));
-    const saved = monoChoose(fp.repo, { 'design.parts.web.main': web.main, 'design.parts.web.sandbox': web.sandbox }, { env: fp.env });
-    assert.equal(saved.status, 0, saved.stderr);
-    assert.equal(saved.stdout.trim(), path.join(fp.repo, CHOICES_FILE));
-    const shown = await settingsCheck(fp.options);
-    assert.equal(rewriteOffer(shown)?.waiting, false);
-    assert.match(shown.text, /design\.parts\.web\.main/);
-    await settingsApply({ ...fp.options, rewrite: true });
-    assert.equal(fs.existsSync(path.join(fp.repo, CHOICES_FILE)), false);
-    assert.deepEqual(fp.read().design.parts, { web });
-    assert.deepEqual(readSettings({ worktree: fp.repo }).effective.design.parts, { web });
-  }
+  const web = { path: './web', tool: 'wonder', main: 'https://example.test/main', sandbox: 'https://example.test/sandbox' };
+  const fp = fixture(t, oldShape({ design: { parts: { web: { path: web.path, tool: web.tool } } } }));
+  const saved = monoChoose(fp.repo, { 'design.parts.web.main': web.main, 'design.parts.web.sandbox': web.sandbox }, { env: fp.env });
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.equal(saved.stdout.trim(), path.join(fp.repo, CHOICES_FILE));
+  const shown = monoCheckJson(fp.repo, [], { env: fp.env });
+  assert.equal(rewriteOffer(shown)?.waiting, false);
+  assert.match(shown.text, /design\.parts\.web\.main/);
+  monoRewriteJson(fp.repo, [], { env: fp.env });
+  assert.equal(fs.existsSync(path.join(fp.repo, CHOICES_FILE)), false);
+  assert.deepEqual(fp.read().design.parts, { web });
+  assert.deepEqual(readSettings({ worktree: fp.repo }).effective.design.parts, { web });
 
   // Rewrite preserves existing validation failures
   const f2 = fixture(t, oldShape({ linearTeam: '<set team name>', issueOnlyLane: { enabled: '<set team name>', ownerPrincipal: '<set owner>' } }));
-  assert.match((await settingsCheck(f2.options)).text, /файл и сейчас не проходит проверку/);
-  await settingsApply({ ...f2.options, rewrite: true });
+  assert.match(monoCheckJson(f2.repo, [], { env: f2.env }).text, /файл и сейчас не проходит проверку/);
+  monoRewriteJson(f2.repo, [], { env: f2.env });
   assert.deepEqual(f2.read().issueOnlyLane, { enabled: '<set team name>', ownerPrincipal: '<set owner>' });
 
-  // Rewrite requires --rewrite
-  await assert.rejects(settingsApply({ ...f.options }), /nothing to apply: --rewrite/);
+  // Missing --repo exits 2
+  assert.equal(runMono(['rewrite'], { env: f.env }).status, 2);
 });
 
-test('U17: rewritten file takes later choices directly and passes project-config check', async t => {
+test('U17: rewritten file takes later choices directly and passes project-config check', t => {
+  if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const f = fixture(t);
-  await settingsApply({ ...f.options, rewrite: true });
+  monoRewriteJson(f.repo, [], { env: f.env });
   const written = writeChoice(f.repo, { 'design.tool': 'figma' });
   assert.equal(written, path.join(f.repo, CONFIG_FILE));
-  const check = spawnSync(process.execPath, [path.join(OWN, 'scripts/project-config.mjs'), '--repo', f.repo, '--check'], { encoding: 'utf8' });
+  const check = spawnSync(nativeEnv.bin, ['project-config', '--repo', f.repo, '--check'], { encoding: 'utf8', env: { ...process.env, MONO_PACK_ROOT: REPO_ROOT } });
   assert.equal(check.status, 0, check.stderr);
   assert.equal(readSettings({ file: path.join(f.repo, CONFIG_FILE) }).effective.design.tool, 'figma');
   const legacy = JSON.parse(fs.readFileSync(new URL('./fixtures/design-gate/valid/comments-1.json', import.meta.url))).comments[1];
   const figma = { ...legacy, body: legacy.body.replace('paper=https://app.paper.design/file/demo', 'canvas=https://www.figma.com/design/FixtureKey0000000000000/Fixture-design?node-id=0-1').replace(' images=', ' tool=figma images=') };
   assert.equal(latestDesignApproval([figma]).fields.tool, 'figma');
-  assert.equal(rewriteOffer(await settingsCheck(f.options)), undefined);
+  assert.equal(rewriteOffer(monoCheckJson(f.repo, [], { env: f.env })), undefined);
 });
 
-test('settings-check reference documents mono settings check, choose, greptile and removes code 4', () => {
+test('settings-check reference documents mono settings check, choose, greptile, rewrite and removes code 4 and settings-check.mjs', () => {
   const doc = fs.readFileSync(path.join(OWN, 'references/settings-check.md'), 'utf8');
   assert.match(doc, /`<pack-root>\/bin\/mono settings check --repo /);
   assert.match(doc, /bin\/mono settings choose --repo /);
   assert.match(doc, /bin\/mono settings greptile --repo /);
-  assert.doesNotMatch(doc, /код `4`|`4` есть читатель/);
+  assert.match(doc, /bin\/mono settings rewrite --repo /);
+  assert.doesNotMatch(doc, /код `4`|`4` есть читатель|settings-check\.mjs/);
 });
 
 // --- Native `mono settings check`, `choose`, `greptile` ---
@@ -639,14 +778,14 @@ test('MONO-581 / MONO-584 / MONO-645 / MONO-1484: choose and check handle model 
   // Rewrite with conflicting legacy transport, QA model migration, Claude route errors, local terminal recipe, linearEstimates & projectLabels (scheme + false + bad)
   const fConf = fixture(t, { ...oldShape(), orchestration: { transport: 'codex-cli' }, models: { roles: { 'worker-default': { engine: 'claude', model: 'opus' } } } });
   fs.writeFileSync(path.join(fConf.repo, CHOICES_FILE), '{"design":{"tool":"figma"}}\n');
-  const repConf = await settingsApply({ ...fConf.options, rewrite: true });
+  const repConf = monoRewriteJson(fConf.repo, [], { env: fConf.env });
   assert.equal(repConf.removedChoices, true);
   assert.doesNotMatch(repConf.warnings.join('\n'), /orchestration\.transport/);
 
   const fErr = fixture(t, oldShape({ models: { roles: { qa: { model: 'claude-latest', effort: 'invalid' }, 'stage-research': { model: 'claude-latest', effort: 'invalid' }, scout: { model: 'claude-latest', effort: 'invalid' } } } }));
   const errBefore = monoCheckJson(fErr.repo, ['--roles', 'qa,stage-research,scout'], { env: fErr.env }).errors;
   assert.equal(errBefore.length, 3);
-  await settingsApply({ ...fErr.options, rewrite: true });
+  monoRewriteJson(fErr.repo, [], { env: fErr.env });
   assert.deepEqual(monoCheckJson(fErr.repo, ['--roles', 'qa,stage-research,scout'], { env: fErr.env }).errors, errBefore);
 
   const fRec = fixture(t, { ...oldShape(), projectName: 'Mono' });
@@ -655,7 +794,7 @@ test('MONO-581 / MONO-584 / MONO-645 / MONO-1484: choose and check handle model 
   assert.equal(rRec.status, 0, rRec.stderr);
   assert.equal(rRec.stdout.trim(), path.join(fRec.repo, CHOICES_FILE));
   assert.deepEqual(monoCheckJson(fRec.repo, ['--roles', 'qa,worker-default,code-review'], { env: fRec.env }).errors, []);
-  await settingsApply({ ...fRec.options, rewrite: true });
+  monoRewriteJson(fRec.repo, [], { env: fRec.env });
   assert.equal(fRec.read().qa.mode, 'terminal');
   assert.deepEqual(fRec.read().models.roles.qa, gptQa);
 
@@ -672,7 +811,7 @@ test('MONO-581 / MONO-584 / MONO-645 / MONO-1484: choose and check handle model 
     assert.equal(fOld.bytes(), beforeMain);
     assert.equal(monoChoose(fOld.repo, { 'linearEstimates.scale': 'fibonacci', projectLabels }, { env: fOld.env }).status, 0);
     assert.deepEqual(monoCheckJson(fOld.repo, [], { env: fOld.env }).errors, []);
-    await settingsApply({ ...fOld.options, rewrite: true });
+    monoRewriteJson(fOld.repo, [], { env: fOld.env });
     assert.deepEqual(fOld.read().linearEstimates, { scale: 'fibonacci' });
     assert.deepEqual(fOld.read().projectLabels, projectLabels);
     assert.equal(fs.existsSync(path.join(fOld.repo, CHOICES_FILE)), false);
