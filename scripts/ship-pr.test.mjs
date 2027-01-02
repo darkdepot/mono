@@ -864,3 +864,107 @@ send({ data: { repository: { pullRequest: {
   const calls = JSON.parse(fs.readFileSync(callsFile, 'utf8'));
   assert.ok(calls.some(c => c[0] === 'pr' && c[1] === 'ready' && c[2] === '12'), 'gh pr ready must be invoked');
 });
+
+test('MONO-1517: ship-pr ready and evaluateShip name check states or GitHub merge state on non-clean merge state', async t => {
+  const greenCi = {
+    __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS',
+    completedAt: '2026-12-23T10:00:00Z', head, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } },
+  };
+  const baseSnap = (extra = {}) => ({
+    head, headRefOid: head, state: 'OPEN', isDraft: false, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+    viewer: 'owner', requiredChecks: ['validate'], rules: { available: true, reason: null },
+    checks: [greenCi], reviews: [], threads: [], botComments: [], ...extra,
+  });
+
+  // 1. All checks green, GitHub holds PR as BLOCKED -> names BLOCKED.
+  const blocked = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1517', snapshot: baseSnap() },
+    { readSnapshot: () => baseSnap({ mergeStateStatus: 'BLOCKED' }) },
+  );
+  assert.equal(blocked.ship, 'fail');
+  assert.match(blocked.shipReason, /merge state is not clean/);
+  assert.match(blocked.shipReason, /BLOCKED/);
+
+  // 2. BEHIND with pending required check -> names check as «ещё идёт» and GitHub state BEHIND.
+  const pendingCheck = {
+    __typename: 'CheckRun', name: 'Verify', status: 'IN_PROGRESS', conclusion: null,
+    head, checkSuite: { commit: { oid: head }, app: { slug: 'github-actions' } },
+  };
+  const behindPending = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1517', snapshot: baseSnap() },
+    { readSnapshot: () => baseSnap({ mergeStateStatus: 'BEHIND', requiredChecks: ['validate', 'Verify'], checks: [greenCi, pendingCheck] }) },
+  );
+  assert.equal(behindPending.ship, 'fail');
+  assert.match(behindPending.shipReason, /merge state is not clean/);
+  assert.match(behindPending.shipReason, /Verify/);
+  assert.match(behindPending.shipReason, /ещё идёт/);
+  assert.match(behindPending.shipReason, /BEHIND/);
+
+  // 3. DIRTY with missing required check -> names check as «не запускалась» and GitHub state DIRTY.
+  const dirtyMissing = await evaluateReadyShip(
+    { repo: 'darkdepot/mono', number: 820, head, issue: 'MONO-1517', snapshot: baseSnap() },
+    { readSnapshot: () => baseSnap({ mergeStateStatus: 'DIRTY', requiredChecks: ['validate', 'required-e2e'], checks: [greenCi] }) },
+  );
+  assert.equal(dirtyMissing.ship, 'fail');
+  assert.match(dirtyMissing.shipReason, /merge state is not clean/);
+  assert.match(dirtyMissing.shipReason, /required-e2e/);
+  assert.match(dirtyMissing.shipReason, /не запускалась/);
+  assert.match(dirtyMissing.shipReason, /DIRTY/);
+
+  // 4. CONFLICTING with green checks -> names CONFLICTING; UNSTABLE without optional failure -> names UNSTABLE.
+  assert.throws(
+    () => evaluateShip(baseSnap({ mergeable: 'CONFLICTING', mergeStateStatus: 'CLEAN' })),
+    /merge state is not clean.*CONFLICTING/,
+  );
+  assert.throws(
+    () => evaluateShip(baseSnap({ mergeStateStatus: 'UNSTABLE' })),
+    /merge state is not clean.*UNSTABLE/,
+  );
+
+  // 5. Real CLI `ship-pr.mjs ready` with green checks and GitHub BLOCKED reports BLOCKED in shipReason.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-ready-blocked-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'gh'), `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const send = value => { process.stdout.write(JSON.stringify(value) + '\\n'); process.exit(0); };
+if (args[0] === 'pr' && args[1] === 'ready') process.exit(0);
+const query = args.find(a => a.startsWith('query=')) || '';
+if (args.includes('user')) send({ login: 'owner' });
+if (args.some(a => a.includes('/issues/12/comments'))) send([]);
+if (args.some(a => a.includes('/pulls/12/comments'))) send([]);
+if (args.some(a => a.includes('/pulls/12/reviews'))) send([]);
+if (args.some(a => a.includes('/pulls/12'))) send({
+  number: 12, state: 'open', draft: false, head: { sha: ${JSON.stringify(head)}, ref: 'sasha/mono-1517' },
+  title: 'MONO-1517 test', html_url: 'https://github.com/owner/repo/pull/12',
+  body: '', user: { login: 'owner' }, created_at: '2026-12-23T08:00:00Z',
+});
+if (args.some(a => a.includes('/rules/branches/'))) send([{
+  type: 'required_status_checks', enforcement: 'active',
+  parameters: { required_status_checks: [{ context: 'validate' }] },
+}]);
+if (query.includes('statusCheckRollup')) {
+  send({ data: { repository: { object: { committedDate: '2026-12-23T00:00:00Z', statusCheckRollup: { contexts: { nodes: [{
+    __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS',
+    startedAt: '2026-12-23T10:00:00Z', completedAt: '2026-12-23T10:01:00Z', databaseId: 1,
+    checkSuite: { commit: { oid: ${JSON.stringify(head)} }, app: { slug: 'github-actions', databaseId: 15368 } },
+  }], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+}
+if (query.includes('timelineItems')) send({ data: { repository: { pullRequest: { timelineItems: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+if (query.includes('reviewThreads')) send({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } });
+send({ data: { repository: { pullRequest: {
+  headRefOid: ${JSON.stringify(head)}, headRefName: 'sasha/mono-1517', title: 'MONO-1517 test',
+  createdAt: '2026-12-23T00:00:00Z', updatedAt: '2026-12-23T10:01:00Z',
+  state: 'OPEN', isDraft: false, author: { login: 'owner' },
+  mergeStateStatus: 'BLOCKED', mergeable: 'MERGEABLE',
+  baseRefName: 'main', baseRefOid: 'b'.repeat(40), baseRef: { branchProtectionRule: null },
+} } } });
+`, { mode: 0o755 });
+  const run = spawnSync(process.execPath, [
+    path.resolve('scripts/ship-pr.mjs'), 'ready', '--repo', 'owner/repo', '--pr', '12', '--head', head,
+  ], { env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}` }, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const out = JSON.parse(run.stdout);
+  assert.equal(out.ship, 'fail');
+  assert.match(out.shipReason, /merge state is not clean/);
+  assert.match(out.shipReason, /BLOCKED/);
+});

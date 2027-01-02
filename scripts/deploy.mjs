@@ -9,7 +9,7 @@ import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { readOperationById } from './workbench-operation.mjs';
 import { validateDeployConfig, affected, isCommandDeployKind } from './deploy-config.mjs';
 import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certificate.mjs';
-import { RULES_UNAVAILABLE_NO_CHECKS_REASON, checkMatchesRequired, readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipCheckSpecs } from './pr-checks.mjs';
+import { RULES_UNAVAILABLE_NO_CHECKS_REASON, checkMatchesRequired, readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, mergeStateNotCleanReason, requiredShipCheckSpecs } from './pr-checks.mjs';
 import { commentId, isShipReply, urgentRemark } from './pr-publications.mjs';
 import { readPrPublications } from './ship-pr.mjs';
 import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, validateQaClaim, prepareRemarkOutcomes, commitRemarkOutcomes, qaRecipeSource, qaRecipeDigest, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
@@ -1030,8 +1030,11 @@ export async function runDeploy(command, request, clock = {}) {
           const openThread = (snapshot.threads ?? []).find(thread => thread?.isResolved !== true);
           need(!openThread, `unresolved review thread ${openThread?.id ?? 'unknown'} (${prUrl}); resolve review threads on GitHub`);
         }
-        need((snapshot.mergeStateStatus === 'CLEAN' && pr.mergeable_state === 'clean') ||
-          (optionalNotGreen && snapshot.mergeable === 'MERGEABLE' && snapshot.mergeStateStatus === 'UNSTABLE' && pr.mergeable_state === 'unstable'), 'merge state is not clean');
+        const mergeStateClean = (snapshot.mergeStateStatus === 'CLEAN' && pr.mergeable_state === 'clean') ||
+          (optionalNotGreen && snapshot.mergeable === 'MERGEABLE' && snapshot.mergeStateStatus === 'UNSTABLE' && pr.mergeable_state === 'unstable');
+        if (!mergeStateClean) {
+          need(false, mergeStateNotCleanReason(snapshot, { botChecks: bots }, { head: request.head, prMergeableState: pr.mergeable_state }));
+        }
         need(allBlockingGreen, 'checks unfinished or red');
         let publications;
         try {
