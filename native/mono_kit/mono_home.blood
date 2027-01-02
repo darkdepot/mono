@@ -89,7 +89,7 @@ priv fn join_prefix_parts(parts: Vec<str>, end_excl: u64, leaf: str) -> str {
     std.text.join(out, "/")
 }
 
-priv fn current_name(file: str) -> str needs { std.sys.Fs } {
+pub fn current_name(file: str) -> str needs { std.sys.Fs } {
     if !file.contains("mono") {
         return file.clone()
     }
