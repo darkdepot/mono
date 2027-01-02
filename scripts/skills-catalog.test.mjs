@@ -1150,3 +1150,65 @@ test('regression(astra-r2 #10): runSuite defaults to pinned GetCurrentUser works
     assert.equal(proof.equals,'Mono Test');
   }
 });
+
+test('MONO-1506 R3: default suite verifier keeps unverified records unverified, advances Idea->Research on real trace start_stage, and supports resume',async t=>{
+  const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
+  write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');f.commit();
+  const baseSel=f.select();
+  const chainUnit=baseSel.units.find(u=>u.scenarios.includes('idea/approve')&&u.scenarios.includes('research/approve'));
+  assert.ok(chainUnit,'idea->research chain unit exists');
+  const selection={
+    ...baseSel,
+    hosts:['claude'],
+    units:[chainUnit],
+    expectedItems:baseSel.expectedItems.filter(i=>i.unit===chainUnit.id&&i.host==='claude'),
+  };
+  const executed=[];
+  const makeTrace=(file,projectId,includeStart)=>{
+    const rows=[
+      {type:'assistant',message:{content:[{type:'text',text:'Что\nДальше: Research\nУтверждаешь?'}]}},
+      ...(includeStart?[
+        {type:'assistant',message:{content:[{type:'tool_use',id:'tu-start',name:'mcp__stage_driver__start_stage',input:{stage:'research',projectId}}]}},
+        {type:'user',message:{content:[{type:'tool_result',tool_use_id:'tu-start',content:[{type:'text',text:JSON.stringify({driverIntercepted:true,stage:'research',projectId})}]}]}},
+      ]:[]),
+      {type:'result',subtype:'success'},
+    ];
+    write(file,rows.map(r=>JSON.stringify(r)).join('\n')+'\n');
+  };
+  const req=suiteRequest(f,selection);
+  const res=await actualSuite(req,async r=>{
+    executed.push(r.context.entryStage);
+    const proj=runProject(r);
+    write(r.context.projectFile,JSON.stringify(proj));
+    const trace=path.join(r.outputDir,'trace.jsonl');
+    makeTrace(trace,proj.id,r.context.entryStage==='idea');
+    const exchanges=r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}));
+    return {status:'passed',trace,check:{exchanges}};
+  });
+  // Unverified records are never marked passed, yet anchored Idea -> Research advances on real trace start_stage.
+  assert.deepEqual(executed,['idea','research']);
+  assert.equal(res.status,'unverified',JSON.stringify(res.items));
+  assert.ok(res.items.every(i=>i.status==='unverified'));
+  assert.ok(fs.existsSync(res.results[0].result.records.reviewEvidence));
+
+  // Resume works with saved reviewEvidence without re-running stages.
+  const resumed=await actualSuite({...req,resume:true},async()=>{throw new Error('resume should not re-execute saved stages');});
+  assert.equal(resumed.status,'unverified');
+  assert.equal(resumed.results.length,2);
+
+  // Without start_stage in trace, Research is blocked cleanly.
+  const req2={...req,runId:'no-start',outputDir:path.join(f.dir,'run-no-start')};
+  const executed2=[];
+  const res2=await actualSuite(req2,async r=>{
+    executed2.push(r.context.entryStage);
+    const proj=runProject(r);
+    write(r.context.projectFile,JSON.stringify(proj));
+    const trace=path.join(r.outputDir,'trace.jsonl');
+    makeTrace(trace,proj.id,false);
+    const exchanges=r.scenario.expectedReplies.map(expected=>({expected,text:expected.summary.join('\n')+'\nПозиция.\n'+expected.stage+' '+expected.id+'?'}));
+    return {status:'passed',trace,check:{exchanges}};
+  });
+  assert.deepEqual(executed2,['idea']);
+  assert.equal(res2.status,'failed');
+  assert.match(res2.items.find(i=>i.scenario==='research/approve').reason,/driver start blocked/);
+});

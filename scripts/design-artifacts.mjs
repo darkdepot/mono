@@ -53,14 +53,20 @@ export function designProductDirectory(config, repository, designRoot = designHo
   }
 }
 
-function fencedBlocks(markdown) {
+function commentBlocks(markdown) {
   const out = [];
   let fence = null;
+  let prose = [];
+  const flushProse = () => {
+    if (!prose.length) return;
+    out.push({ fenced: false, closed: true, info: '', content: prose.join('\n') });
+    prose = [];
+  };
   for (const raw of String(markdown ?? '').replace(/\r\n?/g, '\n').split('\n')) {
     const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw);
     if (fence) {
       if (match && match[1][0] === fence.char && match[1].length >= fence.len && /^[ \t]*$/.test(match[2])) {
-        out.push({ info: fence.info, content: fence.lines.join('\n') });
+        out.push({ fenced: true, closed: true, info: fence.info, content: fence.lines.join('\n') });
         fence = null;
       } else {
         fence.lines.push(raw);
@@ -68,27 +74,35 @@ function fencedBlocks(markdown) {
       continue;
     }
     if (match && (match[1][0] === '~' || !match[2].includes('`'))) {
+      flushProse();
       fence = { char: match[1][0], len: match[1].length, info: match[2].trim(), lines: [] };
+      continue;
     }
+    prose.push(raw);
   }
+  if (fence) out.push({ fenced: true, closed: false, info: fence.info, content: fence.lines.join('\n') });
+  flushProse();
   return out;
 }
 
 function latestApproval(comments, marker, required, optional = []) {
   const prefix = marker.slice(0, marker.indexOf(':') + 1);
   const candidates = comments.map(comment => {
-    const blocks = fencedBlocks(comment.body);
-    const records = blocks.flatMap(block => block.info === 'mono-tech-page' ? []
+    const blocks = commentBlocks(comment.body);
+    const records = blocks.flatMap(block => block.fenced && block.closed && block.info === 'mono-tech-page' ? []
       : block.content.split(/\r?\n/).map(line => line.trim())
-        .filter(line => line.startsWith(prefix)).map(line => ({ line, info: block.info })));
-    return { comment, records };
-  }).filter(c => c.records.length)
-    .sort((a, b) => isoDate(b.comment.createdAt) - isoDate(a.comment.createdAt));
+        .filter(line => line.startsWith(prefix))
+        .map(line => ({ line, fenced: block.fenced, closed: block.closed, info: block.info })));
+    return { comment, records, ts: isoDate(comment.createdAt) };
+  }).filter(c => c.records.length);
   if (!candidates.length) return null;
-  if (candidates.length > 1 && isoDate(candidates[0].comment.createdAt) === isoDate(candidates[1].comment.createdAt))
+  if (candidates.some(c => !Number.isFinite(c.ts)))
+    throw new Error('bad-record: invalid approval comment timestamp');
+  candidates.sort((a, b) => b.ts - a.ts);
+  if (candidates.length > 1 && candidates[0].ts === candidates[1].ts)
     throw new Error('bad-record: duplicate approval timestamp');
   const { comment, records } = candidates[0];
-  if (records.length !== 1 || records[0].info !== 'text' || !records[0].line.startsWith(marker + ' '))
+  if (records.length !== 1 || !records[0].fenced || !records[0].closed || records[0].info !== 'text' || !records[0].line.startsWith(marker + ' '))
     throw new Error('bad-record: malformed approval block');
   const fields = {};
   for (const token of records[0].line.slice(marker.length + 1).split(' ')) {
@@ -133,17 +147,43 @@ export function latestDesignApproval(comments) {
   return approval;
 }
 
-export function readDumpComments(dumpDir) {
+export function readDumpComments(dumpDir, { projectId = null } = {}) {
   const names = fs.readdirSync(dumpDir)
     .filter(name => /^comments-([1-9][0-9]*)\.json$/.test(name))
     .sort((a, b) => Number(a.slice(9, -5)) - Number(b.slice(9, -5)));
+  if (!names.length) throw new Error('bad-record: missing comments dump');
   const seen = new Set();
   const comments = [];
-  for (const name of names) {
+  let expectedOffset = 0;
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const pageNum = Number(name.slice(9, -5));
+    if (pageNum !== i + 1) throw new Error('bad-record: missing comments page');
+    const isLast = i === names.length - 1;
     const raw = JSON.parse(fs.readFileSync(path.join(dumpDir, name), 'utf8'));
     const extracted = extractCommentsPayload(raw);
-    const items = extracted?.items ?? (Array.isArray(raw?.comments) ? raw.comments : []);
-    for (const item of items) {
+    if (!extracted || extracted.incompleteReplies) throw new Error('bad-record: unreadable or incomplete comments page');
+    if (projectId && extracted.entityId && extracted.entityId !== projectId)
+      throw new Error('bad-record: comments belong to another project');
+    if (extracted.mode === 'window') {
+      const offset = extracted.page?.offset ?? 0;
+      if (!extracted.validWindow || offset !== expectedOffset)
+        throw new Error('bad-record: invalid comments pagination window');
+      expectedOffset += extracted.rawCount;
+      if (!isLast && (!extracted.page.hasMore || extracted.rawCount <= 0))
+        throw new Error('bad-record: inconsistent comments window');
+      if (isLast && (extracted.page.hasMore !== false ||
+          (extracted.page.totalCount !== undefined && expectedOffset !== extracted.page.totalCount)))
+        throw new Error('bad-record: incomplete comments pages');
+    } else if (extracted.mode === 'cursor') {
+      if (!isLast && (!extracted.hasNextPage || extracted.rawCount <= 0))
+        throw new Error('bad-record: inconsistent cursor pagination');
+      if (isLast && extracted.hasNextPage !== false)
+        throw new Error('bad-record: incomplete comments pages');
+    } else if (names.length > 1) {
+      throw new Error('bad-record: unpaginated comments dump has multiple pages');
+    }
+    for (const item of extracted.comments) {
       if (!item || typeof item !== 'object' || item.trashed === true) continue;
       if (item.id && seen.has(item.id)) continue;
       if (item.id) seen.add(item.id);
@@ -161,20 +201,16 @@ export function checkDesignDump(dumpDir, config, repository, designDir = null) {
     projectId = project?.uuid ?? null;
     if (!project || project.trashed || !isAnyUuid(projectId))
       return { ok: false, code: 'bad-record', projectId };
-    const comments = readDumpComments(dumpDir);
+    const comments = readDumpComments(dumpDir, { projectId });
     const design = latestDesignApproval(comments);
     if (!design) return { ok: false, code: 'no-record', projectId };
     const d = design.fields;
     if (d.project !== projectId) return { ok: false, code: 'bad-record', projectId, recordId: design.comment.id };
-    const prdApproval = latestApproval(comments, 'mono-prd: approved',
-      ['project', 'document', 'updatedAt', 'by'], ['next', 'design', 'idea']);
     const rawPrd = JSON.parse(fs.readFileSync(path.join(dumpDir, 'prd.json'), 'utf8'));
     const prd = normalizeDocumentEntity(unwrapSingleEntity(rawPrd, 'Document') ?? rawPrd);
     if (!prd || prd.trashed || !isAnyUuid(prd.id) || (prd.projectId && prd.projectId !== projectId) || !prd.updatedAt)
       return { ok: false, code: 'bad-record', projectId, recordId: design.comment.id };
-    if (d.prd !== prd.id || d['prd-updatedAt'] !== prd.updatedAt ||
-        (prdApproval && (prdApproval.fields.project !== projectId || prdApproval.fields.document !== prd.id ||
-          prdApproval.fields.updatedAt !== prd.updatedAt || isoDate(design.comment.createdAt) <= isoDate(prdApproval.comment.createdAt)))) {
+    if (d.prd !== prd.id || d['prd-updatedAt'] !== prd.updatedAt) {
       return { ok: false, code: 'stale-prd', projectId, recordId: design.comment.id };
     }
     if (designDir !== null && (typeof designDir !== 'string' || !path.isAbsolute(designDir)))

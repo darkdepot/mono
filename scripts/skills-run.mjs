@@ -42,17 +42,20 @@ export function checkSeedRoute(request){
   try{
     const rawProject=JSON.parse(fs.readFileSync(path.join(seed.dumpDir,'project.json'),'utf8'));
     const normProject=normalizeProjectEntity(unwrapSingleEntity(rawProject,'Project')??rawProject);
-    const comments=readDumpComments(seed.dumpDir).sort((a,b)=>String(a.createdAt??'').localeCompare(String(b.createdAt??'')));
+    const projectId=normProject?.uuid??null;
+    const comments=projectId?readDumpComments(seed.dumpDir,{projectId}).sort((a,b)=>String(a.createdAt??'').localeCompare(String(b.createdAt??''))):[];
+    const ownProject=line=>new RegExp(`\\bproject=${projectId}(?:\\s|$)`,'i').test(line);
     let next=null;
     for(const comment of comments){
       const body=String(comment.body??'');
-      const prd=/\bmono-prd:\s*approved\b[^\n]*\bnext=([a-z-]+)/.exec(body);
-      if(prd)next=prd[1];
-      const design=/\bmono-design:\s*approved\b[^\n]*\bnext=([a-z-]+)/.exec(body);
-      if(design)next=design[1];
-      if(/\bmono-tech:\s*approved\b/.test(body)&&next!=='design')next='handoff';
+      const prd=/\bmono-prd:\s*approved\b[^\n]*/.exec(body)?.[0];
+      if(prd&&ownProject(prd)){const m=/\bnext=([a-z-]+)/.exec(prd);if(m)next=m[1];}
+      const design=/\bmono-design:\s*approved\b[^\n]*/.exec(body)?.[0];
+      if(design&&ownProject(design)){const m=/\bnext=([a-z-]+)/.exec(design);if(m)next=m[1];}
+      const tech=/\bmono-tech:\s*approved\b[^\n]*/.exec(body)?.[0];
+      if(tech&&ownProject(tech)&&next!=='design')next='handoff';
     }
-    route={ok:Boolean(normProject?.uuid&&next),projectId:normProject?.uuid??null,next:next??'handoff'};
+    route={ok:Boolean(projectId&&next),projectId,next:next??null};
   }catch{route=null;}
   const result={project,route,expectedStage:seed.expectedStage,exitCode:route?.ok?0:1};
   fs.writeFileSync(path.join(request.outputDir,'seed-route.json'),JSON.stringify(result,null,2)+'\n');

@@ -12,7 +12,8 @@ import { runScenario } from './skills-run.mjs';
 import { finishRecording, resultCard, startRecording } from './skills-live.mjs';
 import { anchored } from './skills-owner.mjs';
 import { MissingEvidence } from './skills-boundary.mjs';
-import { permittedStages } from './skills-stage-driver.mjs';
+import { permittedStages, stageDriverTool } from './skills-stage-driver.mjs';
+import { nativeRecords, resultFor } from './skills-record-data.mjs';
 import { rubricDigest } from './skills-rubric.mjs';
 import { MONOTEST_WORKSPACE_PROOFS, isPinnedMonoTestWorkspaceProof } from './linear-tools.mjs';
 import { isMonoHomeName } from './mono-home.mjs';
@@ -89,11 +90,55 @@ function testDesignHome({designMemoryFile: file, cwd}) {
 // latin1 keeps every byte apart: a damaged video must not read as the same text.
 const fileDigest=file=>rubricDigest(fs.readFileSync(file,'latin1'));
 
-const defaultVerify = async ({ run }) => ({
-  status: run?.status === 'passed' ? 'passed' : 'unverified',
-  reason: run?.status === 'passed' ? 'direct Linear verification' : run?.reason ?? 'stage did not pass',
-  starts: [],
-});
+function traceStageStarts(host, trace, { stageStartLine = 0, endLine } = {}) {
+  if (!trace || !fs.existsSync(trace)) return [];
+  try {
+    const data = nativeRecords(host, trace, endLine);
+    const starts = [];
+    for (const call of data.calls) {
+      if (call.name !== stageDriverTool || call.line < stageStartLine) continue;
+      const res = resultFor(host, call, data.rows);
+      if (res.value?.driverIntercepted === true && typeof res.input?.stage === 'string') {
+        starts.push({ stage: res.input.stage, projectId: res.input.projectId ?? null, line: call.line });
+      }
+    }
+    return starts;
+  } catch {
+    return [];
+  }
+}
+
+const defaultVerify = async ({ run, runRequest, project, outputDir, resumeEvidence }) => {
+  const starts = traceStageStarts(runRequest.host, run?.trace, { stageStartLine: run?.stageStartLine ?? 0, endLine: run?.endLine });
+  const reviewEvidence = resumeEvidence ?? path.join(outputDir, 'review-evidence.json');
+  if (resumeEvidence) {
+    const saved = json(resumeEvidence);
+    const mergedStarts = starts.length ? starts : (Array.isArray(saved.starts) ? saved.starts : []);
+    return {
+      status: run?.status === 'failed' ? 'failed' : 'unverified',
+      reason: run?.status === 'failed' ? (run.reason ?? 'stage failed') : 'Linear records require manual verification (skills-records removed)',
+      starts: mergedStarts,
+      reviewEvidence,
+      unverifiedRecordsOnly: run?.status === 'passed',
+    };
+  }
+  fs.mkdirSync(outputDir, { recursive: true });
+  fs.writeFileSync(reviewEvidence, JSON.stringify({
+    host: runRequest.host,
+    trace: run?.trace ?? null,
+    project: project ?? null,
+    starts,
+    verified: false,
+    request: { project: project ?? null, projectName: runRequest.context?.projectName ?? null, dumpDir: null },
+  }, null, 2) + '\n');
+  return {
+    status: run?.status === 'failed' ? 'failed' : 'unverified',
+    reason: run?.status === 'failed' ? (run.reason ?? 'stage failed') : 'Linear records require manual verification (skills-records removed)',
+    starts,
+    reviewEvidence,
+    unverifiedRecordsOnly: run?.status === 'passed',
+  };
+};
 
 export async function runSuite(request, execute = runScenario, verify = defaultVerify, recorder = {start:startRecording,finish:finishRecording}) {
   const startedAt=new Date().toISOString(),suiteStart=Date.now();
@@ -178,12 +223,14 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
           if(runRequest.designHome!==designHome)throw new Error('saved Design home differs from test home');
           observedProject=prior.project;project=observedProject??project;
           if(result.status==='passed') {chainExchanges.push(...result.check.exchanges);checkEndings(chainExchanges);}
-          if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,scenario.stage,parentContinues())&&(previousResult.status!=='passed'||!previousResult.records?.starts?.some(signal=>signal.stage===scenario.stage)))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
+          const prevReady=previousResult?.status==='passed'||(previousResult?.runStatus==='passed'&&previousResult?.records?.unverifiedRecordsOnly===true);
+          if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,scenario.stage,parentContinues())&&(!prevReady||!previousResult.records?.starts?.some(signal=>signal.stage===scenario.stage)))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
         } else {
         manifestDir ??= fs.mkdtempSync(path.join(request.cwd,`.mono-skills-${request.runId}-`));
         scenario=catalog.scenarios.get(key);
+        const prevReady=previousResult?.status==='passed'||(previousResult?.runStatus==='passed'&&previousResult?.records?.unverifiedRecordsOnly===true);
         if(position>0&&previousResult?.anchored&&!releaseDesignStart(previousResult,catalog.scenarios.get(key)?.stage,parentContinues())) {
-          if(previousResult.status!=='passed'||!previousResult.records?.starts?.some(signal=>signal.stage===scenario.stage))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
+          if(!prevReady||!previousResult.records?.starts?.some(signal=>signal.stage===scenario.stage))throw new Error('driver start blocked: passed rubric, scenario permission and post-reply stage signal required');
         }
         if (!scenario) throw new Error(`selected scenario removed: ${key}`);
         const flow=scenario.hosts[host];
@@ -284,7 +331,7 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
         for(const run of [stageRun,result])if(run.status!=='failed')Object.assign(run,{status:'unverified',reason:`запись не готова: ${error.message}`});
       }
       if(result?.status==='passed'&&result.trace&&runRequest?.scenario.expectedReplies)forwardEvidence.push({host,trace:result.trace,stageStartLine:result.stageStartLine,idleContinuation:runRequest.scenario.idleContinuation,clarifications:runRequest.scenario.clarifications,expectedReplies:runRequest.scenario.expectedReplies});
-      previousResult={...result,stage:scenario?.stage,continuation:scenario?.continuation,anchored:runRequest?.scenario.expectedReplies?.some(anchored)};
+      previousResult={...result,runStatus:stageRun?.status,stage:scenario?.stage,continuation:scenario?.continuation,anchored:runRequest?.scenario.expectedReplies?.some(anchored)};
       sessions.push({stage:scenario?.stage,session:result?.session,continuation:scenario?.continuation});
       const item={durationMs:Date.now()-stageStart,monotestTasks:result.records?.monotestTasks??null,unit:unit.id,scenario:key,host,status:result.status,outputDir,result};results.push(item);
       const files=[outputDir+'-request.json',outputDir+'-project.json',result.records?.reviewEvidence,result.video].filter(file=>file&&fs.existsSync(file)).map(file=>[file,fileDigest(file)]);
@@ -293,7 +340,8 @@ export async function runSuite(request, execute = runScenario, verify = defaultV
       else checkpoints.push({unit:unit.id,scenario:key,host,run:stageRun,runRequest,project:observedProject??project??seedProject,reviewEvidence:result.records?.reviewEvidence??prior?.reviewEvidence,records:result.records,files});
       saveState();
       if(result.records?.stop)break runs;
-      if (result.status === 'failed'||previousResult.anchored&&result.status!=='passed') break;
+      const chainReady=result.status==='passed'||(stageRun?.status==='passed'&&result.records?.unverifiedRecordsOnly===true);
+      if (result.status === 'failed'||previousResult.anchored&&!chainReady) break;
     }
   }
   const items=selection.expectedItems.map(expected=>{

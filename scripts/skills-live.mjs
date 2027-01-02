@@ -67,7 +67,7 @@ function readDumpSummary(root, project) {
   const projNorm = normalizeProjectEntity(unwrapSingleEntity(rawProject, 'Project') ?? rawProject);
   const proj = projNorm ? { ...projNorm.raw, uuid: projNorm.uuid, name: projNorm.name, status: projNorm.status, url: projNorm.url, description: projNorm.body } : null;
   const commentFiles = fs.readdirSync(root).filter(n => /^comments-[1-9][0-9]*\.json$/.test(n)).sort();
-  const projectComments = commentFiles.flatMap(n => extractCommentsPayload(unwrap(path.join(root, n)))?.items ?? []);
+  const projectComments = commentFiles.flatMap(n => extractCommentsPayload(unwrap(path.join(root, n)))?.comments ?? []);
   const docsDir = path.join(root, 'documents');
   const documents = fs.existsSync(docsDir) ? fs.readdirSync(docsDir).filter(n => n.endsWith('.json')).sort().map(n => {
     const raw = unwrap(path.join(docsDir, n));

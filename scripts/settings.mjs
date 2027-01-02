@@ -575,14 +575,6 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
   });
   // MONO-1217: no pack default; a product without the section has no project labels at all.
   if (merged.projectLabels !== undefined) section('projectLabels', () => validateProjectLabelsConfig(merged.projectLabels));
-  section('rules', () => {
-    for (const [key, field] of [['ideaSince', 'ideaGate.since'], ['researchSince', 'researchGate.since']])
-      sources[`rules.${key}`] = source(field);
-    return {
-      ideaSince: merged.ideaGate?.since ?? defaults.rules.ideaSince,
-      researchSince: merged.researchGate?.since === undefined ? defaults.rules.researchSince : merged.researchGate.since,
-    };
-  });
   return { raw, choices: chosen, merged, effective, sources, aliases, deprecated: deprecatedFields(raw, defaults),
     unknown: unknownSections(raw, chosen, defaults), shape: isOldShape(raw, defaults) ? 'old' : 'new', errors };
 }

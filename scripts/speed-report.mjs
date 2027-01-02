@@ -523,28 +523,42 @@ function linesOutsideFences(body) {
 
 function parseProjectComment(body) {
   const text = String(body || "");
+  const outside = linesOutsideFences(text);
   const ideaLine = /^\s*mono-idea:\s*approved\b.*$/im.exec(text)?.[0] || null;
+  const humanIdea = outside.some((l) => /^\s*Утверждена идея(?::|\s|$)/i.test(l));
   const pkgStartLine = /^\s*mono-package:\s*start\b.*$/im.exec(text)?.[0] || null;
-  const isOwnerLedLine = linesOutsideFences(text).some((l) => /^\s*Ведёт владелец(?:\.|:|\s|$)/i.test(l));
-  const issueKeys = [];
+  const humanPkgStart = outside.some((l) => /^\s*Старт работ записан(?::|\s|$)/i.test(l));
+  const humanPkgRecorded = outside.some((l) => /^\s*Записана версия\s+\d+\s+пакета(?::|\s|$)/i.test(l));
+  const isOwnerLedLine = outside.some((l) => /^\s*Ведёт владелец(?:\.|:|\s|$)/i.test(l));
+  const isStartDeferredLine = outside.some((l) => /^\s*Старт работ за владельцем(?:\.|:|\s|$)/i.test(l));
+  const issueKeySet = new Set();
   if (pkgStartLine) {
     const im = /\bissues=([^\s\n]+)/i.exec(pkgStartLine);
     if (im) {
       for (const token of im[1].split(",")) {
         const key = extractIssueKey(token.includes(":") ? token.split(":").pop() : token);
-        if (key) issueKeys.push(key);
+        if (key) issueKeySet.add(key);
+      }
+    }
+  }
+  if (humanPkgStart) {
+    for (const line of outside) {
+      if (!/^\s*(?:Старт работ записан|Соответствие(?:\s+задач)?)(?::|\s|$)/i.test(line)) continue;
+      for (const match of line.matchAll(/\b[A-Z][A-Z0-9]*-\d+\b/g)) {
+        const key = extractIssueKey(match[0]);
+        if (key) issueKeySet.add(key);
       }
     }
   }
   return {
-    isIdea: Boolean(ideaLine),
-    hasConsentDefer: Boolean(ideaLine && /\bconsent=defer\b/i.test(ideaLine)),
-    isIdeaDefer: /^\s*mono-idea:\s*defer\b/im.test(text),
+    isIdea: Boolean(ideaLine || humanIdea),
+    hasConsentDefer: Boolean((ideaLine && /\bconsent=defer\b/i.test(ideaLine)) || isStartDeferredLine),
+    isIdeaDefer: /^\s*mono-idea:\s*defer\b/im.test(text) || isStartDeferredLine,
     isOwnerLedLine,
-    isPkgRecorded: /^\s*mono-package:\s*recorded\b/im.test(text),
+    isPkgRecorded: /^\s*mono-package:\s*recorded\b/im.test(text) || humanPkgRecorded,
     isPkgReady: /^\s*mono-package:\s*ready\b/im.test(text),
-    isPkgStart: Boolean(pkgStartLine),
-    issueKeys,
+    isPkgStart: Boolean(pkgStartLine || humanPkgStart),
+    issueKeys: [...issueKeySet],
   };
 }
 
