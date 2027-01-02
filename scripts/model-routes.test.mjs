@@ -14,6 +14,7 @@ import { activeProfile, attemptPersonalRoles, takesProfile } from './model-profi
 import { selectWorkerAttempt, sessionModel, workerLaunch } from './model-routing.mjs';
 import { agentRoute, launchView } from './agent-launch.mjs';
 import { ROLE_LABELS, settingsView } from './settings-show.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { modelMismatch } from './login-preflight.mjs';
 
 const resolveReviewRoles = (config, packRoot = OWN) => {
@@ -216,6 +217,8 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
   const whole = role => WORKER_ROLES.includes(role) || REVIEW_ROUND_ROLES.includes(role);
   const runCli = (script, ...args) => spawnSync(process.execPath, [path.join(OWN, 'scripts', script), ...args],
     { cwd: p.repo, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
+  const runShow = (...args) => spawnSync(MONO_LAUNCHER, ['settings', 'show', ...args],
+    { cwd: p.repo, env: monoLauncherEnv({ ...process.env, MONO_HOST: 'cli' }), encoding: 'utf8' });
   const realLaunch = (base, role) => {
     try {
       if (whole(role)) {
@@ -275,8 +278,8 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
       const profShow = runCli('model-profiles.mjs', 'show', '--host', host, '--config', file);
       assert.equal(profShow.status, 0, `${name}: ${profShow.stderr}`);
       const shown = parseShow(profShow.stdout);
-      const settingsJson = JSON.parse(runCli('settings-show.mjs', '--config', file, '--json').stdout);
-      const settingsText = runCli('settings-show.mjs', '--config', file).stdout;
+      const settingsJson = JSON.parse(runShow('--config', file, '--json').stdout);
+      const settingsText = runShow('--config', file).stdout;
       for (const role of roles) {
         const tag = `${name} / ${role}`, label = ROLE_LABELS[role];
         const real = realLaunch(base, role);

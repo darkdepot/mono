@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { installCodexStableEntry } from './codex-entry.mjs';
 import { readProductCatalogs, recordProductCatalog } from './decision-storage.mjs';
 import { installAgyStableEntry, installClaudeStableEntry } from './host-entry.mjs';
@@ -393,7 +394,7 @@ test('MONO-1284: unmounted disk prints one clear message without stack trace and
   }
   const cfg = path.join(home, 'repo/.agents/mono.config.json');
   atomicJson(cfg, { projectName: 'Demo', linearTeam: 'Demo' });
-  const show = spawnSync(process.execPath, ['scripts/settings-show.mjs', '--config', cfg], { env, encoding: 'utf8' });
+  const show = spawnSync(MONO_LAUNCHER, ['settings', 'show', '--config', cfg], { env: monoLauncherEnv(env), encoding: 'utf8' });
   assert.notEqual(show.status, 0);
   assert.match(show.stderr, singleLine);
   const pack = spawnSync(process.execPath, ['scripts/pack-install.mjs', '--tag', 'v1.0.0'], { env, encoding: 'utf8' });

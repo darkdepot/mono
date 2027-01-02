@@ -3,32 +3,17 @@ namespace mono_settings
 priv const AGENT_ENGINES: [str; 3] = ["claude", "codex", "antigravity"]
 
 @derive(std.Eq, std.Show)
-pub struct Available {
-    pub engines: Vec<str>,
-    pub unknown: Vec<str>,
-}
+pub struct Available { pub engines: Vec<str>, pub unknown: Vec<str> }
 
 @derive(std.Eq, std.Show)
-pub struct WorkerAssignment {
-    pub name: str,
-    pub role: str,
-    pub source: str,
-    pub fallback: bool,
-}
+pub struct WorkerAssignment { pub name: str, pub role: str, pub fallback: bool }
 
 @derive(std.Eq, std.Show)
-pub struct StartupModelsResult {
-    pub errors: Vec<str>,
-    pub warnings: Vec<str>,
-}
+pub struct StartupModelsResult { pub errors: Vec<str>, pub warnings: Vec<str> }
 
-pub fn engine_label(engine: str) -> str {
-    match engine { "claude" => "Claude Code", "codex" => "Codex", "antigravity" => "Antigravity", _ => engine.clone() }
-}
-
-priv fn host_engine(host: str) -> str {
-    match host { "claude-code" => "claude", "codex" => "codex", "antigravity" => "antigravity", _ => "" }
-}
+priv fn engine_label(e: str) -> str { match e { "claude" => "Claude Code", "codex" => "Codex", "antigravity" => "Antigravity", _ => e.clone() } }
+priv fn host_engine(h: str) -> str { match h { "claude-code" => "claude", "codex" => "codex", "antigravity" => "antigravity", _ => "" } }
+priv fn route_family(r: ModelRoute) -> Option<str> { engine_family(review_engine(r.model) ?? r.engine) }
 
 priv fn normalize_engine(raw: str) -> Option<str> {
     let v = std.text.ascii_lower_str(mono_kit.trim_js(raw))
@@ -47,33 +32,14 @@ priv fn detect_available_engines() -> Vec<str> needs { std.sys.Fs, std.sys.Env }
         dirs.push(mono_kit.resolve_abs(dir) catch { mono_kit.CmdError { .. } => dir.clone() })
     }
     let out: Vec<str> = []
-    for pair in [("claude", "claude"), ("codex", "codex"), ("antigravity", "agy")] {
-        let found = for d in dirs {
-            let cand = std.path.join_in(.Posix, d, pair.1)
-            if mono_kit.stat_follow(cand) is .Some(st) {
+    for (eng, bin) in [("claude", "claude"), ("codex", "codex"), ("antigravity", "agy")] {
+        let ok = for d in dirs {
+            if mono_kit.stat_follow(std.path.join_in(.Posix, d, bin)) is .Some(st) {
                 if st.kind == std.sys.FileKind.File && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16) { break true }
             }
         } else { false }
-        if found { out.push(pair.0.clone()) }
+        if ok { out.push(eng.clone()) }
     }
-    out
-}
-
-priv fn split_available_tokens(text: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let cur = std.text.Builder.new()
-    for ch in text.chars() {
-        let cp: u32 = ch
-        if cp == 44u32 || mono_kit.is_js_whitespace(ch) {
-            let tok = cur.finish()
-            if !tok.is_empty() { out.push(move tok) }
-            cur = std.text.Builder.new()
-        } else {
-            cur.push_char(ch)
-        }
-    }
-    let tail = cur.finish()
-    if !tail.is_empty() { out.push(move tail) }
     out
 }
 
@@ -85,11 +51,15 @@ pub fn parse_available(raw_opt: Option<str>) -> Option<Available> needs { std.sy
     if lower == "path" { return .Some(Available { engines: detect_available_engines(), unknown: [] }) }
     let found = Set.new<str>()
     let unknown: Vec<str> = []
-    for tok in split_available_tokens(trimmed) {
-        match normalize_engine(tok) {
-            .Some(eng) => { let _ = found.insert(eng) },
-            .None => unknown.push(tok.clone()),
-        }
+    let cur = std.text.Builder.new()
+    for ch in "$trimmed,".chars() {
+        let cp: u32 = ch
+        if cp == 44u32 || mono_kit.is_js_whitespace(ch) {
+            let tok = cur.finish()
+            cur = std.text.Builder.new()
+            if tok.is_empty() { continue }
+            match normalize_engine(tok) { .Some(eng) => { let _ = found.insert(eng) }, .None => unknown.push(move tok) }
+        } else { cur.push_char(ch) }
     }
     let engines: Vec<str> = []
     for eng in AGENT_ENGINES { if found.contains(eng) { engines.push(eng.clone()) } }
@@ -113,32 +83,10 @@ pub fn one_agent_notice(av: Option<Available>) -> Option<str> {
     .Some("Работаем с одним агентом ($label): все роли и проверка кода идут в $label отдельной сессией с пометкой «одна семья»$extra.")
 }
 
-pub fn model_mismatch(role: str, route: ModelRoute) -> Option<str> {
-    let name = match route.engine {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        _ => return .None,
-    }
-    let m = route.model
-    let exact_short = is_short_claude_model(m)
-    let short_claude = exact_short || m.starts_with("opus") || m.starts_with("sonnet") || m.starts_with("haiku")
-    let bad = (route.engine == "claude" && (m.starts_with("gpt-") || m.starts_with("gemini-")))
-        || (route.engine == "codex" && (m.starts_with("claude-") || short_claude || m.starts_with("gemini-")))
-        || (route.engine == "antigravity" && (m.starts_with("gpt-") || exact_short))
-    if bad { .Some("$role ($m): модель другой семьи, выбран $name") } else { .None }
-}
-
-pub fn route_family(r: ModelRoute) -> Option<str> {
-    engine_family(review_engine(r.model) ?? r.engine)
-}
-
 pub fn check_model_shape(config: std.json.Value, pack_root: str) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     let .Some(m) = obj_get(config, "models") else { return }
     let shape = if match obj_get(m, "roles") { .Some(r) => r.is_object(), .None => false } {
-        let sc = std.json.object()
-        sc.push("models", mono_kit.json_set_field(m, "roles", empty_obj())?)
-        sc.finish()
+        let sc = std.json.object(); sc.push("models", mono_kit.json_set_field(m, "roles", empty_obj())?); sc.finish()
     } else { config.clone() }
     let (res, _) = resolve_aliases(shape, pack_root)?
     let _ = validate_models(res, pack_root, "codex", "autoreview", false)?
@@ -174,15 +122,13 @@ pub fn review_warnings(config: std.json.Value, defaults: std.json.Value, pack_ro
     for k in obj_keys(def_roles) { if k.starts_with("stage-") { stages.push(k.clone()) } }
     for i in 0u64..hosts.len() {
         let host = hosts[i]
-        let rev = (try route_for("code-review", config, host, pack_root, def_models, true)).ok()
-        let chk = (try route_for("code-review-checker", config, host, pack_root, def_models, true)).ok()
-        if rev is .Some(r) {
-            if chk is .Some(c) {
-                if route_family(r) == route_family(c) {
-                    let msg = "code-review (${r.model}) и code-review-checker (${c.model}): одна семья"
-                    if seen.insert(msg.clone()) { out.push(move msg) }
-                }
-            }
+        match ((try route_for("code-review", config, host, pack_root, def_models, true)).ok(),
+            (try route_for("code-review-checker", config, host, pack_root, def_models, true)).ok()) {
+            (.Some(r), .Some(c)) => if route_family(r) == route_family(c) {
+                let msg = "code-review (${r.model}) и code-review-checker (${c.model}): одна семья"
+                if seen.insert(msg.clone()) { out.push(move msg) }
+            },
+            _ => (),
         }
         let .Some(voice) = (try route_for("second-voice", config, host, pack_root, def_models, false)).ok() else { continue }
         let fam = route_family(voice)
@@ -203,21 +149,6 @@ pub fn review_warnings(config: std.json.Value, defaults: std.json.Value, pack_ro
     out
 }
 
-pub fn explicit_worker_route(role: str, config: std.json.Value, pack_root: str) -> Option<ModelRoute> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
-    let .Some(ov) = get_path(config, "models.roles.$role") else { return .None }
-    if !obj_has(ov, "model") && !obj_has(ov, "engine") && !obj_has(ov, "transport") { return .None }
-    let rb = std.json.object()
-    rb.push(role, ov)
-    if role == "worker-default" && !obj_has(ov, "model") {
-        if get_path(config, "models.roles.worker-claude.model") is .Some(lm) {
-            let wc = std.json.object(); wc.push("model", lm); rb.push("worker-claude", wc.finish())
-        }
-    }
-    let m = std.json.object(); m.push("roles", rb.finish())
-    let wrap = std.json.object(); wrap.push("models", m.finish())
-    .Some(role_route(role, wrap.finish(), pack_root, "codex", .None)?)
-}
-
 pub fn worker_assignments(config: std.json.Value, pack_root: str) -> Vec<WorkerAssignment> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
     let out: Vec<WorkerAssignment> = []
     for policy_role in ["worker-default", "worker-complex"] {
@@ -226,46 +157,14 @@ pub fn worker_assignments(config: std.json.Value, pack_root: str) -> Vec<WorkerA
             .Some(r) => match r.engine { "claude" => "claude-cli", "antigravity" => "agy-cli", _ => "codex-cli" },
             .None => "codex-cli",
         }
-        let role = if policy_role == "worker-complex" { "worker-complex" }
-            else if name == "claude-cli" { "worker-claude" }
-            else { "worker-default" }
-        let fallback = explicit.is_none()
-        let source = if fallback { "по умолчанию для $policy_role" } else { "семья роли $policy_role" }
-        out.push(WorkerAssignment { name, role, source, fallback })
+        let role = if policy_role == "worker-complex" { "worker-complex" } else if name == "claude-cli" { "worker-claude" } else { "worker-default" }
+        out.push(WorkerAssignment { name, role, fallback: explicit.is_none() })
     }
     out
 }
 
-priv fn resolve_worker_role(role: str, config: std.json.Value, transport: str, pack_root: str) -> ModelRoute needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
-    let policy_role = if role == "worker-claude" { "worker-default" } else { role.clone() }
-    let engine = transport_engine(transport) ?? ""
-    let selected = role_route(policy_role, config, pack_root, "codex", .None)?
-    if selected.engine == engine {
-        if selected.engine == "antigravity" && is_short_claude_model(selected.model) {
-            fail mono_kit.err(mono_kit.redact_error("$policy_role (${selected.model}): модель другой семьи, выбран Antigravity"))
-        }
-        return selected
-    }
-    let roles_val = if role == "worker-claude" {
-        get_path(config, "models.roles") ?? empty_obj()
-    } else {
-        let e = std.json.object(); e.push("engine", jstr(engine))
-        let r = std.json.object(); r.push(role, e.finish()); r.finish()
-    }
-    let wrap = std.json.object(); let m = std.json.object(); m.push("roles", roles_val); wrap.push("models", m.finish())
-    let fallback = role_route(role, wrap.finish(), pack_root, "codex", .None)?
-    let effort_opt = get_path(config, "models.roles.$policy_role.effort")
-    if effort_opt.is_none() || explicit_worker_route(policy_role, config, pack_root)?.is_some() { return fallback }
-    let cur = obj_get(roles_val, role) ?? empty_obj()
-    let upd = mono_kit.json_set_field(cur, "effort", effort_opt ?? std.json.Value.Null)?
-    let nr = mono_kit.json_set_field(roles_val, role, move upd)?
-    let w2 = std.json.object(); let m2 = std.json.object(); m2.push("roles", nr); w2.push("models", m2.finish())
-    role_route(role, w2.finish(), pack_root, "codex", .None)?
-}
-
 priv fn has_engine_choice(entry: Option<std.json.Value>) -> bool {
-    let .Some(e) = entry else { return false }
-    e.is_object() && (obj_has(e, "engine") || obj_has(e, "transport") || obj_has(e, "model") || obj_has(e, "provider"))
+    match entry { .Some(e) => e.is_object() && (obj_has(e, "engine") || obj_has(e, "transport") || obj_has(e, "model") || obj_has(e, "provider")), .None => false }
 }
 
 pub fn adapt_route_for_available(route: ModelRoute, role: str, host: str, config: std.json.Value, av_opt: Option<Available>, pack_root: str, defaults: std.json.Value) -> ModelRoute needs { std.sys.Fs } fails { mono_kit.CmdError } {
@@ -274,73 +173,52 @@ pub fn adapt_route_for_available(route: ModelRoute, role: str, host: str, config
     let def_models = obj_get(defaults, "models") ?? empty_obj()
     let cfg_roles = get_path(config, "models.roles")
     let policy_role = if role == "worker-claude" { "worker-default" } else if role == "second-voice-alt" { "second-voice" } else { role.clone() }
-    let base_prod = model_choice_role(def_models, cfg_roles, policy_role, route.engine)
-    let product_role = if has_engine_choice(get_path(config, "models.roles.$policy_role")) { policy_role.clone() } else { base_prod }
+    let product_role = if has_engine_choice(get_path(config, "models.roles.$policy_role")) { policy_role.clone() } else { model_choice_role(def_models, cfg_roles, policy_role, route.engine) }
     let product_entry = get_path(config, "models.roles.$product_role")
     let chosen = engine_label(route.engine)
     if has_engine_choice(product_entry) {
-        let connected = if av.engines.is_empty() { " (ни один агент не подключён)" } else {
-            let ls: Vec<str> = []
-            for e in av.engines { ls.push(engine_label(e)) }
-            " (подключены: ${std.text.join(ls, ", ")})"
-        }
+        let ls: Vec<str> = []
+        for e in av.engines { ls.push(engine_label(e)) }
+        let connected = if ls.is_empty() { " (ни один агент не подключён)" } else { " (подключены: ${std.text.join(ls, ", ")})" }
         fail mono_kit.err("$role: выбран $chosen, но он не подключён$connected. Чтобы исправить: подключите $chosen или измените/уберите models.roles.$product_role в .agents/mono.config.json")
     }
-    if av.engines.is_empty() {
-        fail mono_kit.err("$role: ни один агент (Claude Code, Codex, Antigravity) не подключён. Подключите хотя бы одного агента и повторите запуск")
-    }
-    let cands: Vec<str> = [host_engine(host), "claude", "codex", "antigravity"]
-    let fb_eng = for c in cands { if !c.is_empty() && str_in(c, av.engines.view_of()) { break c.clone() } } else { "" }
-    let fb_fam = engine_family(fb_eng) ?? ""
-    let .Some(spec) = get_path(def_models, "roles.$policy_role.$fb_fam") else {
+    if av.engines.is_empty() { fail mono_kit.err("$role: ни один агент (Claude Code, Codex, Antigravity) не подключён. Подключите хотя бы одного агента и повторите запуск") }
+    let fb_eng = for c in [host_engine(host), "claude", "codex", "antigravity"] { if !c.is_empty() && str_in(c, av.engines.view_of()) { break c.clone() } } else { "" }
+    let .Some(spec) = get_path(def_models, "roles.$policy_role.${engine_family(fb_eng) ?? ""}") else {
         fail mono_kit.err("$role: нет штатной модели для ${engine_label(fb_eng)}; подключите $chosen")
     }
     let fb_role = model_choice_role(def_models, cfg_roles, policy_role, fb_eng)
     let fb_ov: Option<std.json.Value> = if fb_role != policy_role { get_path(config, "models.roles.$fb_role") } else { .None }
-    let res_fb: Option<std.json.Value> = match fb_ov {
+    let fb_model: Option<str> = match fb_ov {
         .Some(ov) => {
             let r = std.json.object(); r.push(fb_role, ov)
             let m = std.json.object(); m.push("roles", r.finish())
             let w = std.json.object(); w.push("models", m.finish())
             let (resolved, _) = resolve_aliases(w.finish(), pack_root)?
-            get_path(resolved, "models.roles.$fb_role")
+            path_str(resolved, "models.roles.$fb_role.model")
         },
         .None => .None,
     }
     let exp_effort: Option<str> = match product_entry { .Some(e) => mono_kit.json_str(e, "effort"), .None => .None }
     let fb_effort: Option<str> = match fb_ov { .Some(e) => mono_kit.json_str(e, "effort"), .None => .None }
-    let fb_model: Option<str> = match res_fb { .Some(v) => mono_kit.json_str(v, "model"), .None => .None }
     let adapted = ModelRoute {
-        engine: fb_eng.clone(),
-        model: fb_model ?? (mono_kit.json_str(spec, "model") ?? ""),
+        engine: fb_eng.clone(), model: fb_model ?? (mono_kit.json_str(spec, "model") ?? ""),
         effort: if exp_effort.is_some() { exp_effort } else if fb_effort.is_some() { fb_effort } else { mono_kit.json_str(spec, "effort") },
-        effort_by_risk: .None,
-        provider: Provider { id: native_provider(fb_eng) ?? "", endpoint: .None },
-        credential_env: .None,
-        overridden: false,
+        effort_by_risk: .None, provider: Provider { id: native_provider(fb_eng) ?? "", endpoint: .None }, credential_env: .None, overridden: false,
     }
-    if model_mismatch(role, adapted) is .Some(mm) { fail mono_kit.err(mm) }
+    if model_mismatch(role, adapted.engine, adapted.model) is .Some(mm) { fail mono_kit.err(mm) }
     adapted
 }
 
 pub fn startup_models(config: std.json.Value, session_host: str, roles_opt: Option<Vec<str>>, pack_root: str, defaults: std.json.Value, workers: Vec<WorkerAssignment>, av: Option<Available>) -> StartupModelsResult needs { std.sys.Fs, std.sys.Env } {
-    if (try check_model_shape(config, pack_root)) is .Err(e) {
-        return StartupModelsResult { errors: [e.message], warnings: [] }
-    }
+    if (try check_model_shape(config, pack_root)) is .Err(e) { return StartupModelsResult { errors: [e.message], warnings: [] } }
     let def_models = obj_get(defaults, "models") ?? empty_obj()
     let def_roles = obj_get(def_models, "roles") ?? empty_obj()
     let errors: Vec<str> = []
     let seen_err = Set.new<str>()
     let warnings = review_warnings(config, defaults, pack_root, [session_host.clone()], av)
-    if get_path(config, "models.roles") is .Some(mr) {
-        if mr.is_object() {
-            for r in obj_keys(mr) {
-                if !obj_has(def_roles, r) {
-                    let msg = "models: unknown role $r"
-                    if seen_err.insert(msg.clone()) { errors.push(move msg) }
-                }
-            }
-        }
+    for r in obj_keys(get_path(config, "models.roles") ?? empty_obj()) {
+        if !obj_has(def_roles, r) { let msg = "models: unknown role $r"; if seen_err.insert(msg.clone()) { errors.push(move msg) } }
     }
     let role_list: Vec<str> = match roles_opt {
         .Some(rs) => rs,
@@ -348,9 +226,7 @@ pub fn startup_models(config: std.json.Value, session_host: str, roles_opt: Opti
             let rs: Vec<str> = ["idea-helper", "scout", "second-voice", "code-review", "code-review-checker"]
             if path_bool(config, "qa.beforeMerge") != .Some(false) && path_bool(config, "qa.enabled") != .Some(false) { rs.push("qa") }
             for w in workers { if !w.role.is_empty() { rs.push(w.role.clone()) } }
-            if session_host != "codex" {
-                for r in obj_keys(def_roles) { if r.starts_with("stage-") { rs.push(r.clone()) } }
-            }
+            if session_host != "codex" { for r in obj_keys(def_roles) { if r.starts_with("stage-") { rs.push(r.clone()) } } }
             rs
         },
     }
@@ -361,26 +237,18 @@ pub fn startup_models(config: std.json.Value, session_host: str, roles_opt: Opti
         let res = try {
             let worker_tr: Option<str> = for w in workers { if w.role == role { break .Some(w.name.clone()) } } else { .None }
             let base = match worker_tr {
-                .Some(tr) => {
-                    let sr = if role == "worker-claude" { "worker-default" } else { role.clone() }
-                    resolve_worker_role(role, model_scope(config, [sr], def_models), tr, pack_root)?
-                },
+                .Some(tr) => resolve_worker_role(role, model_scope(config, [if role == "worker-claude" { "worker-default" } else { role.clone() }], def_models), tr, pack_root)?,
                 .None => route_for(role, config, session_host, pack_root, def_models, str_in(role, REVIEW_ROUND_ROLES))?,
             }
             adapt_route_for_available(base, role, session_host, config, av, pack_root, defaults)?
         }
         match move res {
             .Ok(rt) => checked.push((role.clone(), move rt)),
-            .Err(e) => {
-                let msg = if e.message.contains(role) { e.message } else { "$role: ${e.message}" }
-                if seen_err.insert(msg.clone()) { errors.push(move msg) }
-            },
+            .Err(e) => { let msg = if e.message.contains(role) { e.message } else { "$role: ${e.message}" }; if seen_err.insert(msg.clone()) { errors.push(move msg) } },
         }
     }
-    for pair in checked {
-        if model_mismatch(pair.0, pair.1) is .Some(mm) {
-            if seen_err.insert(mm.clone()) { errors.push(move mm) }
-        }
+    for (role, rt) in checked {
+        if model_mismatch(role, rt.engine, rt.model) is .Some(mm) { if seen_err.insert(mm.clone()) { errors.push(move mm) } }
     }
     StartupModelsResult { errors, warnings }
 }

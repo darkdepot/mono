@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
 import { readSettings } from './settings.mjs';
-import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
+import { MONO_LAUNCHER, REPO_ROOT, monoLauncherEnv, resolveNativeBin } from './mono-parity.mjs';
 
 const nativeEnv = resolveNativeBin({ label: 'project-config', direct: true });
 
@@ -147,7 +147,7 @@ test('design parts are checked in both the merged config and the settings view',
   const main = path.join(repo, '.agents/mono-workflow.config.json');
   const choices = path.join(repo, '.agents/mono-workflow.choices.json');
   const check = () => runProjectConfig(['--repo', repo, '--check']);
-  const show = () => spawnSync(process.execPath, ['scripts/settings-show.mjs', '--repo', repo, '--json'], { encoding: 'utf8' });
+  const show = () => spawnSync(MONO_LAUNCHER, ['settings', 'show', '--repo', repo, '--json'], { env: monoLauncherEnv(), encoding: 'utf8' });
   for (const [parts, field] of [
     [{ web: { path: './web', tool: 'wonder', main: 'https://example.test/file?id=1' }, mobile: { sandbox: 'https://example.test/sandbox' } }, null],
     [[], 'design.parts'],
@@ -595,9 +595,14 @@ test('MONO-1338: engine "gpt" preserves unsupported engine/transport and hints c
   assert.equal(cfgCheck.status, 1);
   assert.match(cfgCheck.stderr, /stage-idea: unsupported engine\/transport.*engine: "codex"/);
 
-  const settingsCheck = spawnSync(process.execPath, ['scripts/settings-check.mjs', '--repo', root, '--host', 'claude-code'], { encoding: 'utf8' });
-  assert.equal(settingsCheck.status, 0, settingsCheck.stderr);
-  assert.match(settingsCheck.stdout, /stage-idea: unsupported engine\/transport.*engine: "codex"/);
+  if (nativeEnv.bin) {
+    const settingsCheck = spawnSync(nativeEnv.bin, ['settings', 'check', '--repo', root, '--host', 'claude-code'], {
+      encoding: 'utf8',
+      env: { ...process.env, MONO_PACK_ROOT: REPO_ROOT },
+    });
+    assert.equal(settingsCheck.status, 0, settingsCheck.stderr);
+    assert.match(settingsCheck.stdout, /stage-idea: unsupported engine\/transport.*engine: "codex"/);
+  }
 });
 
 test('project config validates the Greptile choice and its mode-specific fields', async () => {

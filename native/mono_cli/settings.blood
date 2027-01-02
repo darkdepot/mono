@@ -6,5 +6,6 @@ pub fn cmd_settings(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.E
     d.cmd("choose", "Record an explicit product settings choice", cmd_settings_choose)?
     d.cmd("greptile", "Save product Greptile review mode", cmd_settings_greptile)?
     d.cmd("role", "Resolve model route for a role", cmd_settings_role)?
+    d.cmd("show", "Show effective product settings", cmd_settings_show)?
     d.finish_sub("settings")?
 }

@@ -12,6 +12,7 @@ import * as runtime from './runtime.mjs';
 import { packDefaults, readSettings, deprecatedFields, isOldShape, writeChoice, resolveAliases, CHOICES_FILE, CONFIG_FILE, configFile, configName, productId, readBaseConfig, readConfigFile, sameSettingsFile } from './settings.mjs';
 import { rewritePlan } from './settings-check.mjs';
 import { settingsView } from './settings-show.mjs';
+import { MONO_LAUNCHER, monoLauncherEnv } from './mono-parity.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
 import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
@@ -735,7 +736,7 @@ test('MONO-978: linearEstimates.scale defaults to tshirt and validates all 4 sca
   assert.equal(JSON.parse(fs.readFileSync(path.join(oldRepo, CONFIG_FILE), 'utf8')).linearEstimates, undefined);
   const effectiveOld = readSettings({ worktree: oldRepo }).effective.linearEstimates.scale;
   assert.equal(effectiveOld, 'exponential');
-  const shownOld = spawnSync(process.execPath, ['scripts/settings-show.mjs', '--repo', oldRepo, '--json'], { encoding: 'utf8' });
+  const shownOld = spawnSync(MONO_LAUNCHER, ['settings', 'show', '--repo', oldRepo, '--json'], { env: monoLauncherEnv(), encoding: 'utf8' });
   assert.equal(shownOld.status, 0, shownOld.stderr);
   const row = JSON.parse(shownOld.stdout).values.find(item => item.key === 'linearEstimates.scale');
   assert.deepEqual([row.resolved, row.source], ['exponential', 'product']);
@@ -794,7 +795,7 @@ test('MONO-1253: choices keep the name of the main file; renaming both by a comm
   const { repo, git, commit } = namedRepo(t, { [OLD_CONFIG]: productShapes.redShape });
   assert.equal(writeChoice(repo, { 'design.tool': 'wonder' }), path.join(repo, OLD_CHOICES));
   const show = name => {
-    const run = spawnSync(process.execPath, ['scripts/settings-show.mjs', '--config', path.join(repo, name), '--json'], { encoding: 'utf8' });
+    const run = spawnSync(MONO_LAUNCHER, ['settings', 'show', '--config', path.join(repo, name), '--json'], { env: monoLauncherEnv(), encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
     return JSON.parse(run.stdout).values;
   };

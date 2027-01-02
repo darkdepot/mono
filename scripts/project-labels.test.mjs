@@ -8,9 +8,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { CHOICES_FILE, CONFIG_FILE, readSettings } from './settings.mjs';
 import { renderText, settingsView } from './settings-show.mjs';
+import { MONO_LAUNCHER, REPO_ROOT, monoLauncherEnv, resolveNativeBin } from './mono-parity.mjs';
 import { validateConfig } from './project-config.mjs';
 import { validateProjectLabelsConfig } from './project-labels.mjs';
-import { REPO_ROOT, resolveNativeBin } from './mono-parity.mjs';
 
 const nativeEnv = resolveNativeBin({ label: 'project-labels', direct: true });
 
@@ -70,12 +70,11 @@ test('choose writes the scheme and refuses a broken one; settings-show gives it 
   const file = path.join(repo, CONFIG_FILE);
   fs.mkdirSync(path.dirname(file));
   fs.writeFileSync(file, JSON.stringify(base));
-  const run = (script, ...args) => spawnSync(process.execPath, [`scripts/${script}`, ...args], { encoding: 'utf8' });
   const choose = (field, value) => spawnSync(nativeEnv.bin, ['settings', 'choose', '--repo', repo, '--set', `${field}=${JSON.stringify(value)}`], {
     encoding: 'utf8',
     env: { ...process.env, MONO_PACK_ROOT: REPO_ROOT },
   });
-  const show = () => run('settings-show.mjs', '--repo', repo, '--json');
+  const show = () => spawnSync(MONO_LAUNCHER, ['settings', 'show', '--repo', repo, '--json'], { env: monoLauncherEnv(), encoding: 'utf8' });
 
   const before = fs.readFileSync(file);
   const refused = choose('projectLabels', { ...scheme, labels: [] });

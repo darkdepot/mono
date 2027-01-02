@@ -254,7 +254,7 @@ priv fn uses_qa_port(start: str) -> bool {
     false
 }
 
-priv fn has_qa_recipe(qa: std.json.Value) -> bool {
+pub fn has_qa_recipe(qa: std.json.Value) -> bool {
     if !qa.is_object() { return false }
     for k in obj_keys(qa) { if !str_in(k, QA_SWITCHES) { return true } }
     false
@@ -379,7 +379,7 @@ pub fn validate_project_labels_config(pl: std.json.Value) -> std.json.Value fail
 priv fn push_err(mut errors: Vec<str>, name: str, msg: str) { errors.push(if msg.starts_with("$name:") { msg.clone() } else { "$name: $msg" }) }
 priv fn src_str(val: std.json.Value, dotted: str) -> std.json.Value { jstr(if has_non_null_path(val, dotted) { "product" } else { "pack" }) }
 
-priv fn model_field_source(merged: std.json.Value, alias_by_role: Map<str, ResolvedAlias>, role: str, choice_role: str, field: str) -> std.json.Value {
+pub fn model_field_source(merged: std.json.Value, alias_by_role: Map<str, ResolvedAlias>, role: str, choice_role: str, field: str) -> std.json.Value {
     if alias_by_role.lookup(choice_role).is_some() && field != "effort" { return jstr(if field == "engine" { "product" } else { "pack" }) }
     if field == "engine" && has_path(merged, "models.roles.$role.transport") { return jstr("product") }
     src_str(merged, "models.roles.$choice_role.${if field == "effort" && role == "autoreview" { "effortByRisk" } else { field.clone() }}")

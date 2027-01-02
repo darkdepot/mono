@@ -397,7 +397,7 @@ priv fn try_reclaim_takeover(
     caller_op_id: Option<str>,
     boot_uuid: Option<str>,
     boot_epoch_ms: Option<i64>,
-) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { CmdError } {
+) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let marker = "$path.reclaim"
     let marker_holder = build_holder(.None, boot_uuid, "$marker:reclaim")
     let marker_payload = std.json.Value.encode(holder_to_json(marker_holder))
@@ -492,7 +492,7 @@ pub fn acquire_lock(path: str, opts: LockOptions = LockOptions {}) -> LockGuard 
             if raw_opt is .Some(raw) {
                 if parse_holder_json(raw) is .Some(existing) {
                     if is_holder_dead(existing, boot_uuid, boot_epoch_ms) {
-                        if try_reclaim_takeover(path, holder, payload, opts.operation_id, boot_uuid, boot_epoch_ms)? is .Some(fd) {
+                        if try_reclaim_takeover(path, holder, payload, opts.operation_id, boot_uuid, boot_epoch_ms) is .Some(fd) {
                             return LockGuard { path: path.clone(), fd: move fd, holder: move holder }
                         }
                     }

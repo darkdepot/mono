@@ -33,12 +33,9 @@ test "parse_available, one_agent_notice, and model_mismatch match JS rules" {
         assert (try parse_available(.Some("bogus"))).is_err()
         assert parse_available(.Some("none"))? == .Some(Available { engines: [], unknown: [] })
 
-        let bad_claude = ModelRoute { engine: "claude", model: "gpt-latest", effort: .Some("high"), effort_by_risk: .None, provider: Provider { id: "anthropic", endpoint: .None }, credential_env: .None, overridden: true }
-        assert model_mismatch("qa", bad_claude) == .Some("qa (gpt-latest): модель другой семьи, выбран Claude")
-        let agy_claude = ModelRoute { engine: "antigravity", model: "claude-opus-5", effort: .Some("high"), effort_by_risk: .None, provider: Provider { id: "google", endpoint: .None }, credential_env: .None, overridden: true }
-        assert model_mismatch("code-review", agy_claude).is_none()
-        let agy_short = ModelRoute { engine: "antigravity", model: "opus", effort: .Some("high"), effort_by_risk: .None, provider: Provider { id: "google", endpoint: .None }, credential_env: .None, overridden: true }
-        assert model_mismatch("code-review", agy_short) == .Some("code-review (opus): модель другой семьи, выбран Antigravity")
+        assert model_mismatch("qa", "claude", "gpt-latest") == .Some("qa (gpt-latest): модель другой семьи, выбран Claude")
+        assert model_mismatch("code-review", "antigravity", "claude-opus-5").is_none()
+        assert model_mismatch("code-review", "antigravity", "opus") == .Some("code-review (opus): модель другой семьи, выбран Antigravity")
     }
 }
 

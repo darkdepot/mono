@@ -9,7 +9,7 @@
 - Запись выбора Greptile после «да» владельца: `<pack-root>/bin/mono settings greptile --repo <копия> --mode none|own|on-demand [--audience external|internal --security-review on|declined]`.
 - Обновление файла старой формы (пока прежней командой): проверь `node <pack-root>/scripts/settings-check.mjs --repo <копия>`, покажи владельцу «было / станет» выше «Для агента» и после его «да» запусти `node <pack-root>/scripts/settings-check.mjs apply --repo <копия> --rewrite [--follow ROLE,...]` (`--follow` только с `--rewrite` для ролей со стандартной моделью).
 - Коды выхода `choose`, `greptile` и `apply --rewrite`: `0` успех; `3` файл настроек, правила ветки или `.greptile/config.json` не позволяют применить изменение либо выбор модели/CI отклонён; `1` прочая ошибка; `2` неполная команда.
-- После записи закоммить изменённый файл настроек обычным способом продукта. Для просмотра действующих настроек и их источников используй `node <pack-root>/scripts/settings-show.mjs --repo <копия продукта>`.
+- После записи закоммить изменённый файл настроек обычным способом продукта. Для просмотра действующих настроек и их источников используй `<pack-root>/bin/mono settings show --repo <копия продукта>`.
 
 ## Выбор моделей
 
