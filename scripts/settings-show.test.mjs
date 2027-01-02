@@ -536,7 +536,7 @@ test('MONO-1346: broken JSON names file without leaking secrets; unknown role na
   }
 });
 
-test('MONO-1457 r1: settings-show webScout matches agent-launch check across product, profile, fallback, and --to cases', async t => {
+test('MONO-1457 r1: settings-show webScout matches helperLaunch across product, profile, fallback, and --to cases', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-web-scout-show-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const terminal = new URL('./fixtures/terminal-ancestry.mjs', import.meta.url).href;
@@ -545,8 +545,10 @@ test('MONO-1457 r1: settings-show webScout matches agent-launch check across pro
   const base = { schemaVersion: 1, projectName: 'Fixture Web', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
   const runShow = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, env, encoding: 'utf8' });
   const checkWeb = (file, host) => {
-    const res = spawnSync(process.execPath, ['--import', terminal, 'scripts/agent-launch.mjs', 'check', '--role', 'scout', '--kind', 'web', '--host', host, '--config', file],
-      { cwd: own, env, encoding: 'utf8' });
+    const res = spawnSync(process.execPath, [
+      '--import', terminal, '--input-type=module', '-e',
+      'import { helperLaunch } from "./scripts/agent-launch.mjs"; console.log(JSON.stringify(helperLaunch({ role: "scout", kind: "web", host: process.env.CHECK_HOST, file: process.env.CHECK_FILE })));',
+    ], { cwd: own, env: { ...env, CHECK_HOST: host, CHECK_FILE: file }, encoding: 'utf8' });
     assert.equal(res.status, 0, res.stderr);
     return JSON.parse(res.stdout);
   };

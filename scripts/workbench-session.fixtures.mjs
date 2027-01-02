@@ -354,7 +354,7 @@ test('MONO-1537: workbench product resolves from main checkout, subdirectory, an
   write(path.join(repo, CONFIG_FILE), { projectName: 'My Cool App', linearTeam: 'Product Team' });
   write(path.join(subdir, 'keep.txt'), 'ok\n');
   git(repo, 'add', '.');
-  git(repo, 'commit', '-qm', 'init');
+  git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'init');
   git(repo, 'remote', 'add', 'origin', 'git@github.com:ExampleOrg/Cool-App.git');
   const worktree = path.join(scratch, 'wt-feature');
   git(repo, 'worktree', 'add', '-q', '--detach', worktree, 'HEAD');
