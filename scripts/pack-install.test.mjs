@@ -23,7 +23,7 @@ import { readSystemArgv } from './verify-pack-state.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { agyTreeDigest, codexEntries } from './pack-catalog.mjs';
-import { antigravityBusy, buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity, processPlaces, verifyInstallQuiescence } from './pack-install.mjs';
+import { antigravityBusy, buildGitFetchEnv, cleanupLegacyClaudeU3Hooks, installPack, installAntigravity, processPlaces } from './pack-install.mjs';
 import { buildUpdateEnv, formatUpdateSummary } from './pack-update.mjs';
 import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import { readPublication } from './workbench-publication.mjs';
@@ -450,6 +450,7 @@ test('Codex list scopes by marketplace with 300s timeout, retries a timeout once
   const scoped = 'plugin list --marketplace mono-marketplace --json', all = 'plugin list --json';
   const timeout = { code: 'ETIMEDOUT' }, killed = { signal: 'SIGTERM', status: null }, refused = { status: 19, stderr: 'fixture Codex refusal' };
   const old = { status: 2, stderr: "error: unexpected argument '--marketplace' found\n" }, rows = [{ pluginId: 'mono@mono-marketplace' }];
+  const originalExec = childProcess.execFileSync;
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   for (const [replies, commands, failure] of [
     [[timeout, rows], [scoped, scoped]], [[killed, rows], [scoped, scoped]], [[old, rows], [scoped, all]],
@@ -457,6 +458,7 @@ test('Codex list scopes by marketplace with 300s timeout, retries a timeout once
   ]) {
     const seen = [], queue = [...replies];
     t.mock.method(childProcess, 'execFileSync', (file, args, options) => {
+      if (file === '/usr/bin/xcode-select') return originalExec(file, args, options);
       assert.deepEqual([file, options.timeout, options.env.CODEX_HOME], ['codex', 300_000, '/codex']);
       seen.push(args.join(' '));
       const reply = queue.shift();
@@ -707,26 +709,6 @@ test('wrong installed commit cannot pass on a matching version string', async t 
   assert.ok(result.places.every(place => place.actual === '1.0.0' && place.verified));
 });
 
-test('wave verify precedes installation, close follows verification, and failed verification never installs or closes', async t => {
-  for (const allowed of [true, false]) await t.test(String(allowed), async t => {
-    const f = fixture(t), cycle = [];
-    f.host.verifyDrain = async (args, held) => {
-      assert.deepEqual(held, { underInstallLocks: true });
-      assert.equal(fs.existsSync(path.join(f.root, 'dispatch.lock')), false);
-      assert.equal(fs.existsSync(path.join(f.root, 'launch.lock')), false);
-      assert.equal(read(path.join(f.root, 'control.json')).halt ?? false, false);
-      assert.equal(args['install-sha'], f.releases['v1.1.0'].sha); cycle.push('verify');
-      return { code: allowed ? 0 : 1 };
-    };
-    f.host.closeDrain = async args => { assert.ok(JSON.parse(args.evidence).every(place => place.verified)); cycle.push('close'); return { code: 0 }; };
-    const result = await installPack({ ...f.options, wave: true }, f.host);
-    assert.equal(result.outcome, allowed ? 'installed' : 'stopped', JSON.stringify(result));
-    assert.deepEqual(cycle, allowed ? ['verify', 'close'] : ['verify']);
-    if (!allowed) assert.ok(!f.calls().some(c => ['update', 'add'].includes(c.args[1])));
-    assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-  });
-});
-
 test('a corrected release can be retried after completed rollback without recapturing previous versions', async t => {
   const f = fixture(t); f.fault({ tree: true }); assert.equal((await f.run()).outcome, 'rolled-back');
   const baseline = path.join(f.root, 'landing/install/v1.1.0.json'), bytes = fs.readFileSync(baseline);
@@ -810,18 +792,6 @@ test('a Claude profile with only a foreign project copy installs the user scope 
   const result = await f.run(); assert.equal(result.outcome, 'installed', JSON.stringify(result));
   assert.ok(f.calls().some(row => row.profile === f.profiles[1] && row.args[1] === 'install'));
   assert.deepEqual(read(file).plugins['mono@mono-marketplace'].filter(row => row.projectPath), [local]);
-});
-
-test('recovery after close observes the archived wave and replays close without re-verifying empty pending records', async t => {
-  const f = fixture(t), archive = path.join(f.root, `landing/installed/${f.releases['v1.1.0'].sha}.json`);
-  let verifies = 0, closes = 0;
-  f.host.verifyDrain = async () => { verifies++; return { code: 0 }; };
-  f.host.closeDrain = async () => { closes++; atomicJson(archive, { closed: true }); if (closes === 1) throw new Error('interrupted after close'); return { code: 0 }; };
-  const first = await installPack({ ...f.options, wave: true }, f.host); assert.equal(first.outcome, 'stopped');
-  const offset = f.calls().length, second = await installPack({ ...f.options, wave: true }, f.host);
-  assert.equal(second.outcome, 'installed', JSON.stringify(second)); assert.equal(verifies, 1); assert.equal(closes, 2);
-  assert.ok(!f.calls().slice(offset).some(row => ['add', 'update', 'install'].includes(row.args[1])));
-  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
 });
 
 test('the CLI isolates its lock group from a live caller and recovers after the installer child is killed', t => {
@@ -956,18 +926,6 @@ test('added-place recovery survives an interrupted extension and rolls every pla
   assert.equal((await f.run({ removePlaces: [place] })).outcome, 'installed');
 });
 
-test('completed wave permits a new profile without re-verifying an already archived wave', async t => {
-  const f = fixture(t); let verifies = 0, closes = 0;
-  const archive = path.join(f.root, 'landing/installed', `${f.releases['v1.1.0'].sha}.json`);
-  f.host.verifyDrain = () => { verifies++; return { code: 0 }; };
-  f.host.closeDrain = () => { closes++; atomicJson(archive, { closed: true }); return { code: 0 }; };
-  assert.equal((await f.run({ wave: true })).outcome, 'installed');
-  const place = path.join(f.home, '.claude-extra'); addClaudeProfile(f, place);
-  const result = await f.run({ wave: true });
-  assert.equal(result.outcome, 'installed', JSON.stringify(result)); assert.equal(result.places.length, 4);
-  assert.equal(verifies, 1); assert.equal(closes, 2);
-});
-
 test('review regression: compatible installs reject structurally invalid own and foreign controls', async t => {
   for (const own of [true, false]) for (const value of [null, [], {}, { state: 'broken' }, { state: 'idle', halt: 'yes' }]) {
     const f = fixture(t), dir = own ? f.root : path.join(f.tmp, 'products/other');
@@ -1079,25 +1037,6 @@ test('MONO-650 manual and automatic installs check QA admission on every run and
     certificate: 'mono-qa certificate\n' + JSON.stringify({ scope: 'task', issue: f.issue, head: f.head, mode: 'ship', recipeSource: 'config', gateEligible: true, verdict: 'passed' }),
   });
   assert.equal(f.manual().outcome, 'admitted');
-});
-
-test('MONO-650 wave verification and replay require admission before closing or replacing places', async t => {
-  const f = await releaseQa(t);
-  const archive = path.join(f.root, 'landing/installed', `${f.record.merge}.json`);
-  const host = { verifyDrain: async () => ({ code: 0 }), closeDrain: async args => {
-    atomicJson(archive, { evidence: args.evidence });
-    return { code: 0 };
-  } };
-  stoppedBeforeReplacing(await f.runRelease({ wave: true }, { ...host, verifyDrain: async () => {
-    f.revoke(); return { code: 0 };
-  } }), /проверка не пройдена/);
-  assert.ok(!fs.existsSync(archive));
-  f.confirm();
-  assert.equal((await f.runRelease({ wave: true }, host)).outcome, 'installed');
-  assert.ok(fs.existsSync(archive));
-  f.revoke();
-  stoppedBeforeReplacing(await f.runRelease({ wave: true }, { ...host, closeDrain: () => assert.fail('replayed a closed wave without admission') }),
-    /проверка не пройдена/, ['1.1.0', '1.1.0']);
 });
 
 test('MONO-650 a partial installation rechecks QA admission before resuming', async t => {
@@ -1312,51 +1251,12 @@ test('pins v1: physical aliases cannot mix current or historical Claude and Code
   });
 });
 
-test('pins v1: resumed wave rollback skips outgoing verification', async t => {
-  const f = fixture(t); let verifies = 0;
-  f.host.verifyDrain = async () => { verifies++; return { code: 0 }; };
-  f.host.closeDrain = async () => ({ code: 0 });
-  assert.equal((await f.run({ wave: true })).outcome, 'installed');
-  const progressFile = path.join(f.root, 'landing/install/v1.1.0.progress.json');
-  const progress = read(progressFile);
-  delete progress.outcome;
-  progress.phase = 'rollback';
-  progress.reason = 'interrupted rollback';
-  atomicJson(progressFile, progress);
-  f.host.verifyDrain = async () => { verifies++; return { code: 1 }; };
-  const result = await f.run({ wave: true });
-  assert.equal(result.outcome, 'rolled-back', JSON.stringify(result)); assert.equal(verifies, 1);
-  assert.ok(result.places.every(row => row.actual === '1.0.0' && row.verified));
-  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-});
-
 test('pins v1: failed clean installation reports actual versions without rollback targets', async t => {
   const f = fixture(t); fs.rmSync(f.home, { recursive: true }); fs.mkdirSync(f.home); f.fault({ skill: true });
   const result = await f.run();
   assert.equal(result.outcome, 'stopped', JSON.stringify(result)); assert.match(result.reason, /no previous release/);
   assert.equal(result.places.length, 1);
   assert.ok(result.places.every(row => row.actual === '1.1.0' && row.folders.length === 1 && !row.verified), JSON.stringify(result.places));
-  assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
-});
-
-test('round 3: archived outgoing wave does not block a partly completed rollback', async t => {
-  const f = fixture(t); let verifies = 0;
-  f.host.verifyDrain = async () => { verifies++; return { code: 0 }; };
-  f.host.closeDrain = async args => { atomicJson(path.join(f.root, 'landing/installed', args['install-sha'] + '.json'), { evidence: args.evidence }); return { code: 0 }; };
-  assert.equal((await f.run({ wave: true })).outcome, 'installed');
-  // Seed a partly completed rollback where profile 0 already returned to 1.0.0 while profile 1 remains on 1.1.0.
-  fs.rmSync(path.join(f.profiles[0], 'plugins/cache/mono-marketplace/mono/1.0.0'), { recursive: true, force: true });
-  addClaudeProfile(f, f.profiles[0], 'v1.0.0');
-  const progressFile = path.join(f.root, 'landing/install/v1.1.0.progress.json');
-  const progress = read(progressFile);
-  delete progress.outcome;
-  progress.phase = 'rollback';
-  progress.reason = 'interrupted partial rollback';
-  atomicJson(progressFile, progress);
-  f.host.verifyDrain = async () => { verifies++; return { code: 1 }; };
-  const result = await f.run({ wave: true });
-  assert.equal(result.outcome, 'rolled-back', JSON.stringify(result)); assert.equal(verifies, 1);
-  assert.ok(result.places.every(row => row.actual === '1.0.0' && row.verified));
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
 });
 
@@ -1458,24 +1358,8 @@ test('MONO-1254: the first new version leaves the folder, the second moves it wi
   assert.match(first.note, /при следующем обновлении: прежняя версия Mono ещё не знает новую папку/);
   assert.equal((await f.update('1.2.0')).state, 'later', 'a repeat of the same version still has the old one to go back to');
   f.inPlace();
-  const watcher = { pid: 70101, ppid: 1, group: 70101, uid: process.getuid(), state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', procStartEpoch: 1700000000, command: '/opt/homebrew/bin/node' };
-  const argv = ['--root', f.options.root, '--config', f.options.config];
-  const calls = [];
-  let refuse = true;
-  Object.assign(f.host, { processes: () => [watcher], cwdOf: () => f.tmp,
-    readArgv: () => new Map([[watcher.pid, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...argv]]]),
-    stopWatcher: async ({ root }) => { f.inPlace(); calls.push({ stop: root }); if (refuse) throw new Error('still running'); } });
-  addRelease(f, '1.3.0');
-  const failedStop = await f.run({ tag: 'v1.3.0' });
-  assert.equal(failedStop.outcome, 'rolled-back', JSON.stringify(failedStop));
-  assert.match(failedStop.reason, /still running/);
-  f.inPlace();
-  assert.deepEqual(calls.splice(0), [{ stop: f.options.root }]);
-  refuse = false;
   assert.deepEqual(await f.update('1.4.0'), MOVED);
   f.moved();
-  assert.deepEqual(calls, [{ stop: f.options.root }], 'legacy watcher stops once and never restarts while the folder moves');
-  Object.assign(f.host, { processes: () => [], readArgv: () => new Map() });
   addRelease(f, '1.5.0');
   const broken = await f.run({ tag: 'v1.5.0', onAfterSwitch: () => { throw new Error('stop after switch'); } });
   assert.deepEqual([broken.outcome, read(f.ready).version], ['rolled-back', '1.4.0'], 'a failed update right after the move is undone');
@@ -1489,24 +1373,6 @@ test('MONO-1254: the first new version leaves the folder, the second moves it wi
   }
 });
 
-test('MONO-1254: a watcher of another recorded catalog really stops before the move and does not restart', async t => {
-  const f = oldHomeFixture(t);
-  await f.update('1.2.0');
-  const catalog = path.join(f.old, 'other-products'), demo = path.join(catalog, 'demo');
-  recordProductCatalog(catalog, { home: f.home, env: f.env });
-  fs.mkdirSync(demo, { recursive: true });
-  const script = path.join(f.tmp, 'watch-workers.mjs');
-  fs.writeFileSync(script, 'setInterval(() => {}, 1000);');
-  const child = childProcess.spawn(process.execPath, [script, '--root', demo], { stdio: 'ignore' });
-  t.after(() => child.kill('SIGKILL'));
-  const row = { pid: child.pid, ppid: 1, group: child.pid, uid: process.getuid(), state: 'S', procStart: processStart(child.pid), procStartEpoch: 1700000000, command: `node ${script} --root ${demo}` };
-  Object.assign(f.host, { processes: () => [row], cwdOf: () => f.tmp, readArgv: () => new Map([[row.pid, [process.execPath, script, '--root', demo]]]) });
-  assert.deepEqual(await f.update('1.3.0'), MOVED);
-  f.moved();
-  await waitForPidExit(child.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
-  assert.throws(() => process.kill(child.pid, 0), { code: 'ESRCH' });
-});
-
 test('MONO-1254: an old home with the short installer name keeps its Workbench roles after the move', async t => {
   const f = oldHomeFixture(t, 'mono');
   await f.update('1.2.0');
@@ -1514,23 +1380,14 @@ test('MONO-1254: an old home with the short installer name keeps its Workbench r
   f.moved();
 });
 
-test('MONO-1254 / MONO-1484: a live worker of any product refuses install and names it; dead records stay intact and do not block', async t => {
+test('MONO-1254: an active host verification delays folder move, a stale marker allows move and keeps legacy files intact', async t => {
   const f = oldHomeFixture(t);
   await f.update('1.2.0');
   const catalog = path.join(f.old, 'other-products'), other = path.join(catalog, 'demo'); // recorded by --products-root earlier
   recordProductCatalog(catalog, { home: f.home, env: f.env });
-  const child = childProcess.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-  t.after(() => child.kill('SIGKILL'));
   atomicJson(path.join(other, 'control.json'), { state: 'active' });
-  atomicJson(path.join(other, 'workers.json'), { 'DEMO-7': { pid: child.pid } });
+  atomicJson(path.join(other, 'workers.json'), { 'DEMO-7': { pid: 999999 } });
   addRelease(f, '1.3.0');
-  const refused = await f.run({ tag: 'v1.3.0' });
-  assert.equal(refused.code, 1, JSON.stringify(refused));
-  assert.equal(refused.outcome, 'stopped');
-  assert.match(refused.reason, /работает старый исполнитель DEMO-7 \(demo\)/);
-  f.inPlace();
-  child.kill('SIGKILL');
-  await waitForPidExit(child.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
   const marker = path.join(other, 'landing/release-verification/verification/check.running');
   atomicJson(marker, { group: null, startedAt: new Date().toISOString() });
   assert.match((await f.run({ tag: 'v1.3.0' })).monoHome.note, /: идёт полная проверка на этом компьютере$/);
@@ -1538,7 +1395,7 @@ test('MONO-1254 / MONO-1484: a live worker of any product refuses install and na
   atomicJson(marker, { group: null, startedAt: '2026-01-01T00:00:00.000Z' }); // left by a check that never started
   assert.deepEqual(await f.update('1.4.0'), MOVED);
   f.moved();
-  assert.deepEqual(read(path.join(f.next, 'other-products/demo/workers.json')), { 'DEMO-7': { pid: child.pid } });
+  assert.deepEqual(read(path.join(f.next, 'other-products/demo/workers.json')), { 'DEMO-7': { pid: 999999 } });
 });
 
 test('MONO-1254: an update finishes an interrupted move and never touches a foreign ~/.mono', async t => {
@@ -1730,46 +1587,34 @@ test('MONO-1281: broken symlink to an unmounted disk stops with a clear Russian 
   }
 });
 
-test('MONO-1280: normal install tolerates transient empty-command processes, sees newly resolved sessions and watchers, and waits when a process stays unreadable', async t => {
+test('MONO-1280: normal install tolerates transient empty-command processes, sees newly resolved sessions, and waits when a process stays unreadable', async t => {
   const uid = process.getuid();
   // Two consecutive reads see the same mid-execve process without a command; on read #3 it resolves,
-  // a second transient process exits, and a newer unrelated empty-command process appears.
+  // a second transient process exits, and a newly spawned claude session gets its command.
   const f1 = fixture(t);
   let calls1 = 0;
-  const watcherArgs = ['--root', f1.root, '--config', f1.options.config];
-  const restarted = [];
   Object.assign(f1.host, {
     processes: () => {
       calls1++;
       if (calls1 === 1) return [
         { pid: 81001, ppid: 1, group: 81001, uid, state: 'R', procStart: 't1', procStartEpoch: 1700000001, command: '' },
-        { pid: 81002, ppid: 1, group: 81002, uid, state: 'R', procStart: 't1', procStartEpoch: 1700000001, command: '' },
+        { pid: 81005, ppid: 1, group: 81005, uid, state: 'R', procStart: 't4', procStartEpoch: 1700000004, command: '' },
       ];
       if (calls1 === 2) return [
         { pid: 81001, ppid: 1, group: 81001, uid, state: 'R', procStart: 't1', procStartEpoch: 1700000001, command: '' },
-        { pid: 81002, ppid: 1, group: 81002, uid, state: 'S', procStart: 't1', procStartEpoch: 1700000001, command: '/opt/homebrew/bin/node' },
+        { pid: 81005, ppid: 1, group: 81005, uid, state: 'S', procStart: 't4', procStartEpoch: 1700000004, command: 'claude --continue' },
         { pid: 81003, ppid: 1, group: 81003, uid, state: 'R', procStart: 't2', procStartEpoch: 1700000002, command: '' },
       ];
-      if (calls1 === 3) return [
+      return [
         { pid: 81001, ppid: 1, group: 81001, uid, state: 'S', procStart: 't1', procStartEpoch: 1700000001, command: '/usr/bin/git status' },
-        { pid: 81002, ppid: 1, group: 81002, uid, state: 'S', procStart: 't1', procStartEpoch: 1700000001, command: '/opt/homebrew/bin/node' },
+        { pid: 81005, ppid: 1, group: 81005, uid, state: 'S', procStart: 't4', procStartEpoch: 1700000004, command: 'claude --continue' },
         { pid: 81004, ppid: 1, group: 81004, uid, state: 'R', procStart: 't3', procStartEpoch: 1700000003, command: '' },
       ];
-      // Second host.processes() call (processPlaces after switch): newly spawned claude session gets command on retry.
-      if (calls1 === 4) return [
-        { pid: 81005, ppid: 1, group: 81005, uid, state: 'R', procStart: 't4', procStartEpoch: 1700000004, command: '' },
-      ];
-      return [
-        { pid: 81005, ppid: 1, group: 81005, uid, state: 'S', procStart: 't4', procStartEpoch: 1700000004, command: 'claude --continue' },
-      ];
     },
-    readArgv: () => new Map([[81002, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...watcherArgs]]]),
     cwdOf: () => '/product',
-    stopWatcher: async ({ root, argv }) => { restarted.push({ root, argv }); },
   });
   const ok = await f1.run();
   assert.equal(ok.outcome, 'installed', ok.reason ?? JSON.stringify(ok));
-  assert.deepEqual(restarted, [{ root: f1.root, argv: watcherArgs }], 'a watcher that resolved on retry must still be detected and stopped');
   assert.deepEqual(ok.restart.map(r => r.pid), [81005], 'a claude session that resolved on retry must still appear in restart inventory');
 
   // A process that never gets a command line and never exits still makes normal install wait cautiously.
@@ -1779,67 +1624,6 @@ test('MONO-1280: normal install tolerates transient empty-command processes, see
   assert.equal(waiting.code, 2);
   assert.equal(waiting.outcome, 'waiting');
   assert.equal(waiting.reason, 'process commands unavailable');
-});
-
-test('MONO-1280: folder move tolerates transient empty-command processes, stops a real watcher resolved on retry, and names process-list errors honestly', async t => {
-  const uid = process.getuid();
-
-  await t.test('persistently unreadable process keeps folder and names process-list failure', async () => {
-    const f1 = oldHomeFixture(t);
-    await f1.update('1.2.0');
-    let phaseCalls = 0;
-    f1.host.processes = () => {
-      phaseCalls++;
-      // Initial pre-install detectRunningWatchers (call 1) is clean;
-      // the folder-move detectRunningWatchers (call 2+) hits a persistently unreadable process.
-      if (phaseCalls <= 1) return [];
-      return [{ pid: 82099, ppid: 1, group: 82099, uid, state: 'S', procStart: 'stuck', command: '' }];
-    };
-    const blocked = await f1.update('1.3.0');
-    assert.deepEqual(blocked, {
-      state: 'later',
-      note: 'Папка Mono переедет в ~/.mono при следующем обновлении: не удалось прочитать список процессов',
-    });
-    f1.inPlace();
-  });
-
-  await t.test('transient empty-command processes do not block move and a watcher resolved on retry still stops', async () => {
-    const f2 = oldHomeFixture(t);
-    await f2.update('1.2.0');
-    const argv = ['--root', f2.options.root, '--config', f2.options.config];
-    const calls = [];
-    let moveRead = 0;
-    Object.assign(f2.host, {
-      processes: () => {
-        moveRead++;
-        // Pre-install detectRunningWatchers (call 1) sees nothing;
-        // folder-move detectRunningWatchers sees a transient empty-cmd process across 2 reads + a watcher resolving on retry.
-        if (moveRead <= 1) return [];
-        const step = moveRead - 1;
-        if (step === 1) return [
-          { pid: 82001, ppid: 1, group: 82001, uid, state: 'R', procStart: 'm1', procStartEpoch: 1700000010, command: '' },
-          { pid: 82002, ppid: 1, group: 82002, uid, state: 'R', procStart: 'm1', procStartEpoch: 1700000010, command: '' },
-          { pid: 82003, ppid: 1, group: 82003, uid, state: 'R', procStart: 'm1', procStartEpoch: 1700000010, command: '' },
-        ];
-        if (step === 2) return [
-          { pid: 82001, ppid: 1, group: 82001, uid, state: 'R', procStart: 'm1', procStartEpoch: 1700000010, command: '' },
-          { pid: 82002, ppid: 1, group: 82002, uid, state: 'S', procStart: 'm1', procStartEpoch: 1700000010, command: '/opt/homebrew/bin/node' },
-          { pid: 82004, ppid: 1, group: 82004, uid, state: 'R', procStart: 'm2', procStartEpoch: 1700000011, command: '' },
-        ];
-        return [
-          { pid: 82001, ppid: 1, group: 82001, uid, state: 'S', procStart: 'm1', procStartEpoch: 1700000010, command: '/usr/bin/git rev-parse HEAD' },
-          { pid: 82002, ppid: 1, group: 82002, uid, state: 'S', procStart: 'm1', procStartEpoch: 1700000010, command: '/opt/homebrew/bin/node' },
-          { pid: 82005, ppid: 1, group: 82005, uid, state: 'R', procStart: 'm3', procStartEpoch: 1700000012, command: '' },
-        ];
-      },
-      readArgv: () => new Map([[82002, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...argv]]]),
-      cwdOf: () => f2.tmp,
-      stopWatcher: async ({ root }) => { f2.inPlace(); calls.push({ stop: root }); },
-    });
-    assert.deepEqual(await f2.update('1.3.0'), MOVED);
-    f2.moved();
-    assert.deepEqual(calls, [{ stop: f2.options.root }]);
-  });
 });
 
 test('MONO-1280: antigravityBusy tolerates transient empty-command processes, detects newly resolved agy, and fails closed when unreadable', t => {
@@ -4917,176 +4701,6 @@ test('MONO-901 rollback and downgrade to 0.75.x and 0.74.0 preserve legacy forma
   }
 });
 
-test('MONO-1107: Darwin process table with batch readSystemArgv stops running watchers without restarting and ignores --once/--help and stopped products', async t => {
-  await t.test('stops running watchers via primary node scan and watcher.json fallback in one batch readArgv call while skipping --once, --help, zombie, and stopped products', async t => {
-    const f = fixture(t);
-    const products = path.dirname(f.root);
-    const notesRoot = path.join(products, 'notes');
-    const fallbackRoot = path.join(products, 'fallback-prod');
-    const onceRoot = path.join(products, 'once-prod');
-    const stoppedRoot = path.join(products, 'stopped-prod');
-    const notesCfg = path.join(f.tmp, 'notes.json');
-    const fallbackCfg = path.join(f.tmp, 'fallback.json');
-    const onceCfg = path.join(f.tmp, 'once.json');
-    const stoppedCfg = path.join(f.tmp, 'stopped.json');
-    for (const [dir, cfg] of [[notesRoot, notesCfg], [fallbackRoot, fallbackCfg], [onceRoot, onceCfg], [stoppedRoot, stoppedCfg]]) {
-      fs.mkdirSync(dir, { recursive: true });
-      atomicJson(path.join(dir, 'control.json'), { state: 'active' });
-      atomicJson(path.join(dir, 'workers.json'), {});
-      atomicJson(cfg, {});
-    }
-    const uid = process.getuid();
-    const fallbackPid = 70102;
-    const fallbackStart = 'Mon Dec 22 01:01:00 2026';
-    atomicJson(path.join(fallbackRoot, 'watcher.json'), { pid: fallbackPid, procStart: fallbackStart, packVersion: '1.0.0' });
-    atomicJson(path.join(stoppedRoot, 'watcher.json'), { pid: 79999, procStart: 'DEAD-PROC-START', packVersion: '1.0.0' });
-
-    const monoArgs = ['--root', f.root, '--config', f.options.config, '--interval-sec', '25', '--stall-sec', '180'];
-    const notesArgs = ['--root', notesRoot, '--config', notesCfg, '--idle-sec', '90'];
-    const fallbackArgs = ['--root', fallbackRoot, '--config', fallbackCfg];
-
-    // Darwin processTable() puts ONLY the executable path in `command` (no argv).
-    const darwinRows = [
-      { pid: 70101, ppid: 1, group: 70101, uid, state: 'S', procStart: 'Mon Dec 22 01:00:00 2026', procStartEpoch: 1700000000, command: '/opt/homebrew/bin/node' },
-      { pid: fallbackPid, ppid: 1, group: fallbackPid, uid, state: 'S', procStart: fallbackStart, procStartEpoch: 1700000001, command: '/opt/custom/bin/mono-runtime' },
-      { pid: 70103, ppid: 1, group: 70103, uid, state: 'S', procStart: 'Mon Dec 22 01:02:00 2026', procStartEpoch: 1700000002, command: '/usr/local/bin/node' },
-      { pid: 70104, ppid: 1, group: 70104, uid, state: 'S', procStart: 'Mon Dec 22 01:03:00 2026', procStartEpoch: 1700000003, command: '/opt/homebrew/bin/node' },
-      { pid: 70105, ppid: 1, group: 70105, uid, state: 'S', procStart: 'Mon Dec 22 01:04:00 2026', procStartEpoch: 1700000004, command: '/opt/homebrew/bin/node' },
-      { pid: 70106, ppid: 1, group: 70106, uid, state: 'Z', procStart: 'Mon Dec 22 01:05:00 2026', procStartEpoch: 1700000005, command: '/opt/homebrew/bin/node' },
-      { pid: 70107, ppid: 1, group: 70107, uid, state: 'S', procStart: 'Mon Dec 22 01:06:00 2026', procStartEpoch: 1700000006, command: '/opt/homebrew/bin/node' },
-      { pid: 70108, ppid: 1, group: 70108, uid, state: 'S', procStart: 'Mon Dec 22 01:07:00 2026', procStartEpoch: 1700000007, command: '/bin/zsh' },
-    ];
-    const argvTable = new Map([
-      [70101, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', ...monoArgs]],
-      [fallbackPid, ['/opt/custom/bin/mono-runtime', '/old/pack/scripts/watch-workers.mjs', ...fallbackArgs]],
-      [70103, ['/usr/local/bin/node', '/old/pack/scripts/watch-workers.mjs', ...notesArgs]],
-      [70104, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', onceRoot, '--config', onceCfg, '--once']],
-      [70105, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', onceRoot, '--config', onceCfg, '--help']],
-      [70106, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', onceRoot, '--config', onceCfg]],
-      [70107, ['/opt/homebrew/bin/node', '/app/server.mjs', '--port', '3000']],
-    ]);
-
-    const readArgvCalls = [];
-    // Matches readSystemArgv(rows): requires an array of process rows and returns Map<pid, string[]>.
-    const darwinReadArgv = rows => {
-      if (!Array.isArray(rows)) throw new TypeError('rows.filter is not a function');
-      readArgvCalls.push(rows.map(row => row?.pid));
-      const map = new Map();
-      for (const row of rows) {
-        if (Number.isSafeInteger(row?.pid) && !row.state?.startsWith('Z') && argvTable.has(row.pid)) {
-          map.set(row.pid, argvTable.get(row.pid));
-        }
-      }
-      return map;
-    };
-
-    const stopped = [];
-    const res = await installPack({
-      ...f.options,
-      watcherConfigs: { [notesRoot]: notesCfg, [fallbackRoot]: fallbackCfg, [onceRoot]: onceCfg, [stoppedRoot]: stoppedCfg },
-    }, {
-      processes: () => darwinRows,
-      readArgv: darwinReadArgv,
-      cwdOf: () => f.tmp,
-      stopWatcher: async (opts) => {
-        stopped.push({ root: opts.root, config: opts.config, argv: opts.argv });
-      },
-      checkLogin: false,
-    });
-
-    assert.equal(res.code, 0, JSON.stringify(res));
-    assert.equal(res.outcome, 'installed', JSON.stringify(res));
-    assert.equal(readArgvCalls.length, 1, `expected single batch readArgv call, got ${readArgvCalls.length}: ${JSON.stringify(readArgvCalls)}`);
-    assert.deepEqual(
-      stopped,
-      [
-        { root: fallbackRoot, config: fallbackCfg, argv: fallbackArgs },
-        { root: f.root, config: f.options.config, argv: monoArgs },
-        { root: notesRoot, config: notesCfg, argv: notesArgs },
-      ],
-      'must stop only running long-lived watchers (skipping --once, --help, zombie, and stopped products)',
-    );
-    assert.equal(res.watchers.length, 3);
-    assert.ok(res.watchers.every(w => w.stopped === true && w.restarted === false));
-  });
-
-  await t.test('does not stop or start any watcher when only --once, --help, non-watcher node, and stopped products exist on Darwin', async t => {
-    const f = fixture(t);
-    const products = path.dirname(f.root);
-    const stoppedRoot = path.join(products, 'stopped-prod');
-    const stoppedCfg = path.join(f.tmp, 'stopped.json');
-    fs.mkdirSync(stoppedRoot, { recursive: true });
-    atomicJson(path.join(stoppedRoot, 'control.json'), { state: 'active' });
-    atomicJson(path.join(stoppedRoot, 'workers.json'), {});
-    atomicJson(path.join(stoppedRoot, 'watcher.json'), { pid: 79998, procStart: 'DEAD-PROC', packVersion: '1.0.0' });
-    atomicJson(stoppedCfg, {});
-    const uid = process.getuid();
-
-    const darwinRows = [
-      { pid: 70201, ppid: 1, group: 70201, uid, state: 'S', procStart: 'Mon Dec 22 02:00:00 2026', procStartEpoch: 1700000100, command: '/opt/homebrew/bin/node' },
-      { pid: 70202, ppid: 1, group: 70202, uid, state: 'S', procStart: 'Mon Dec 22 02:01:00 2026', procStartEpoch: 1700000101, command: '/opt/homebrew/bin/node' },
-      { pid: 70203, ppid: 1, group: 70203, uid, state: 'S', procStart: 'Mon Dec 22 02:02:00 2026', procStartEpoch: 1700000102, command: '/opt/homebrew/bin/node' },
-    ];
-    const argvTable = new Map([
-      [70201, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', f.root, '--config', f.options.config, '--once']],
-      [70202, ['/opt/homebrew/bin/node', '/old/pack/scripts/watch-workers.mjs', '--root', stoppedRoot, '--config', stoppedCfg, '--help']],
-      [70203, ['/opt/homebrew/bin/node', '/app/worker.mjs']],
-    ]);
-    const readArgvCalls = [];
-    const darwinReadArgv = rows => {
-      if (!Array.isArray(rows)) throw new TypeError('rows.filter is not a function');
-      readArgvCalls.push(rows.map(row => row?.pid));
-      return new Map(rows.filter(row => argvTable.has(row.pid)).map(row => [row.pid, argvTable.get(row.pid)]));
-    };
-
-    const stopped = [];
-    const res = await installPack({
-      ...f.options,
-      watcherConfigs: { [stoppedRoot]: stoppedCfg },
-    }, {
-      processes: () => darwinRows,
-      readArgv: darwinReadArgv,
-      cwdOf: () => f.tmp,
-      stopWatcher: async (opts) => { stopped.push({ root: opts.root, argv: opts.argv }); },
-      checkLogin: false,
-    });
-
-    assert.equal(res.code, 0, JSON.stringify(res));
-    assert.equal(res.outcome, 'installed', JSON.stringify(res));
-    assert.equal(readArgvCalls.length, 1);
-    assert.deepEqual(stopped, [], 'must not touch watchers when none were running');
-    assert.deepEqual(res.watchers, []);
-  });
-
-  await t.test('falls back per-row when batch readArgv throws on one unreadable process', async t => {
-    const f = fixture(t);
-    const uid = process.getuid();
-    const monoArgs = ['--root', f.root, '--config', f.options.config, '--interval-sec', '40'];
-    const rows = [
-      { pid: 70301, ppid: 1, group: 70301, uid, state: 'S', procStart: 'Mon Dec 22 03:00:00 2026', procStartEpoch: 1700000200, command: '/usr/bin/node' },
-      { pid: 70302, ppid: 1, group: 70302, uid, state: 'S', procStart: 'Mon Dec 22 03:01:00 2026', procStartEpoch: 1700000201, command: '/usr/bin/node' },
-    ];
-    const readArgvWithOneEacces = batch => {
-      if (!Array.isArray(batch)) throw new TypeError('rows.filter is not a function');
-      if (batch.some(row => row.pid === 70301)) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
-      return new Map([[70302, ['/usr/bin/node', '/old/pack/scripts/watch-workers.mjs', ...monoArgs]]]);
-    };
-
-    const stopped = [];
-    const res = await installPack(f.options, {
-      processes: () => rows,
-      readArgv: readArgvWithOneEacces,
-      cwdOf: () => f.tmp,
-      stopWatcher: async (opts) => { stopped.push({ root: opts.root, argv: opts.argv }); },
-      checkLogin: false,
-    });
-
-    assert.equal(res.code, 0, JSON.stringify(res));
-    assert.deepEqual(stopped, [{ root: f.root, argv: monoArgs }]);
-    assert.deepEqual(res.watchers, [{ root: f.root, config: f.options.config, argv: monoArgs, stopped: true, restarted: false }]);
-  });
-});
-
 test('MONO-1131: pack-install CLI after handover, --mode rollback, and --background exit 0 without unsettled top-level await when workbench/updates/requests exists', async t => {
   const f = workbenchFixture(t);
   addRelease(f, '1.3.0');
@@ -5788,30 +5402,6 @@ test('MONO-1507 pack-install --check-admission accepts valid qaAdmission.qa and 
   assert.match(badReport.reason, /ссылка на комментарий отчёта QA в Linear/);
 });
 
-test('MONO-1121: verifyInstallQuiescence checks multiple roots and skips inactive mono-bench-* roots', t => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-quiescence-roots-')));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const root = path.join(dir, 'product-a');
-  const otherRoot = path.join(dir, 'product-b');
-  const benchRoot = path.join(dir, 'mono-bench-abandoned');
-  const config = path.join(dir, 'mono-workflow.config.json');
-  atomicJson(config, { projectName: 'Demo', linearTeam: 'Demo' });
-  atomicJson(path.join(root, 'control.json'), { state: 'idle' });
-  atomicJson(path.join(root, 'workers.json'), {});
-  atomicJson(path.join(otherRoot, 'control.json'), { state: 'idle' });
-  atomicJson(path.join(otherRoot, 'workers.json'), {});
-  atomicJson(path.join(benchRoot, 'control.json'), { state: 'active' });
-  atomicJson(path.join(benchRoot, 'workers.json'), {});
-
-  verifyInstallQuiescence(root, [root, otherRoot, benchRoot], config, false, { processes: () => [] });
-
-  atomicJson(path.join(otherRoot, 'control.json'), { state: 'active' });
-  assert.throws(
-    () => verifyInstallQuiescence(root, [root, otherRoot, benchRoot], config, false, { processes: () => [] }),
-    /not quiescent: control\.state=active/,
-  );
-});
-
 test('MONO-1312: repeated rollback finds moved control snapshot after renaming external Mono folder to .mono', async t => {
   const f = fixture(t);
   const disk = path.join(f.tmp, 'disk');
@@ -5849,286 +5439,6 @@ test('MONO-1312: repeated rollback finds moved control snapshot after renaming e
   const missing = await f.run({ root: newRoot, tag: 'v1.0.0' });
   assert.equal(missing.outcome, 'stopped', JSON.stringify(missing));
   assert.match(missing.reason, /ENOENT/);
-});
-
-test('MONO-1484: upgrade over live old watcher, no watcher, and live old worker in verified temp HOME preserves legacy records and logs', async t => {
-  const realHome = fs.realpathSync(os.homedir());
-  const assertIsolatedHome = home => {
-    const canon = fs.realpathSync(home);
-    assert.equal(path.isAbsolute(canon), true, 'temp HOME must be an absolute path');
-    assert.notEqual(canon, realHome, 'temp HOME must never be the real user HOME');
-    assert.equal(canon.startsWith(path.join(realHome, '.mono')), false, 'temp HOME must stay outside real ~/.mono');
-    return canon;
-  };
-  const addWatcherlessRelease = (f, version) => {
-    const watcherPath = path.join(f.repo, 'scripts/watch-workers.mjs');
-    if (fs.existsSync(watcherPath)) fs.unlinkSync(watcherPath);
-    const scriptsDir = path.join(f.repo, 'scripts');
-    if (fs.existsSync(scriptsDir) && fs.readdirSync(scriptsDir).length === 0) fs.rmdirSync(scriptsDir);
-    fs.writeFileSync(path.join(f.repo, 'VERSION'), `${version}\n`);
-    const git = (...args) => execFileSync('git', [...NO_AUTO_MAINT, ...args], { cwd: f.repo, env: f.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-    git('add', '-A');
-    git('commit', '-qm', version);
-    git('tag', `v${version}`);
-    const folder = path.join(f.tmp, `release-${version}`);
-    cloneTree(f.repo, folder, { skip: ['.git'] });
-    f.releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
-    atomicJson(path.join(f.tmp, 'releases.json'), f.releases);
-    assert.equal(fs.existsSync(path.join(folder, 'scripts/watch-workers.mjs')), false, 'new release has no watch-workers.mjs');
-    return f.releases[`v${version}`];
-  };
-  const seedLegacyArtifacts = (root, workersObj) => {
-    const workersFile = path.join(root, 'workers.json');
-    const logFile = path.join(root, 'logs/OLD-1-mono-deliver-a1.jsonl');
-    const pinsFile = path.join(root, 'dispatch/OLD-1-a1/pins.json');
-    const logBytes = `${JSON.stringify({ type: 'thread.started', thread_id: 'legacy-1' })}\n`;
-    const pinsObj = { issue: 'OLD-1', attempt: 1, worktree: path.join(root, 'wt') };
-    atomicJson(workersFile, workersObj);
-    fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    fs.writeFileSync(logFile, logBytes);
-    atomicJson(pinsFile, pinsObj);
-    return {
-      workersFile, logFile, pinsFile,
-      workersBefore: fs.readFileSync(workersFile, 'utf8'),
-      logBefore: logBytes,
-      pinsBefore: fs.readFileSync(pinsFile, 'utf8'),
-      assertIntact() {
-        assert.equal(fs.readFileSync(workersFile, 'utf8'), this.workersBefore, 'workers.json must remain untouched');
-        assert.equal(fs.readFileSync(logFile, 'utf8'), this.logBefore, 'legacy log must remain untouched');
-        assert.equal(fs.readFileSync(pinsFile, 'utf8'), this.pinsBefore, 'legacy attempt folder must remain untouched');
-      },
-    };
-  };
-  const spawnStubWatcher = async (subT, f) => {
-    const stubScript = path.join(f.tmp, 'old-pack/scripts/watch-workers.mjs');
-    fs.mkdirSync(path.dirname(stubScript), { recursive: true });
-    fs.writeFileSync(stubScript, `
-      import fs from 'node:fs';
-      import path from 'node:path';
-      import { execFileSync } from 'node:child_process';
-      process.on('SIGTERM', () => process.exit(0));
-      const root = process.argv[process.argv.indexOf('--root') + 1];
-      const procStart = execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
-      const file = path.join(root, 'watcher.json');
-      fs.writeFileSync(file + '.tmp', JSON.stringify({ pid: process.pid, procStart, packVersion: '1.0.0', startedAt: new Date().toISOString(), beatAt: new Date().toISOString(), intervalSec: 1 }));
-      fs.renameSync(file + '.tmp', file);
-      setInterval(() => {}, 1000);
-    `);
-    const child = await spawnManagedChild(process.execPath, [stubScript, '--root', f.root, '--config', f.options.config, '--interval-sec', '30'], { stdio: 'ignore' });
-    subT.after(() => child.stop({ signal: 'SIGKILL' }));
-    const pulseFile = path.join(f.root, 'watcher.json');
-    await waitForFileState(pulseFile, file => {
-      try { return JSON.parse(fs.readFileSync(file, 'utf8')).pid === child.pid; } catch { return false; }
-    }, { child: child.child, timeoutMs: 10_000 });
-    return { child, stubScript, pulseFile };
-  };
-
-  // 1. Live old watcher: stopped via real SIGTERM, does not reappear, new release has no watch-workers.mjs, old records & logs intact.
-  await t.test('upgrade over live old watcher stops it permanently without respawn and preserves legacy records and logs', async subT => {
-    const f = fixture(subT);
-    assertIsolatedHome(f.home);
-    addWatcherlessRelease(f, '1.2.0');
-    const legacy = seedLegacyArtifacts(f.root, {
-      'OLD-1': { issue: 'OLD-1', attempt: 1, stage: 'mono-deliver', pid: 999991, procStart: 'DEAD-PROC-START' },
-    });
-    const { child } = await spawnStubWatcher(subT, f);
-    const trackedPids = new Set([child.pid]);
-    const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
-      processes: () => processTable().filter(row => trackedPids.has(row.pid)),
-      readArgv: readSystemArgv,
-      cwdOf: () => f.tmp,
-      checkLogin: false,
-    });
-    assert.equal(res.code, 0, JSON.stringify(res));
-    assert.equal(res.outcome, 'installed', JSON.stringify(res));
-    assert.equal(res.watchers.length, 1);
-    assert.equal(res.watchers[0].root, f.root);
-    assert.equal(res.watchers[0].stopped, true);
-    assert.equal(res.watchers[0].restarted, false);
-    await waitForPidExit(child.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
-    assert.throws(() => process.kill(child.pid, 0), { code: 'ESRCH' }, 'old watcher process must be stopped');
-    // Confirm no new watch-workers.mjs process appeared for this temp root.
-    await new Promise(resolve => setTimeout(resolve, 250));
-    const liveAfter = processTable().filter(row => String(row.command ?? '').includes(f.root));
-    assert.deepEqual(liveAfter, [], 'no new watcher process may appear after upgrade');
-    legacy.assertIntact();
-  });
-
-  // 2. No watcher running: clean upgrade over dead watcher.json + dead workers.json, old records & logs intact.
-  await t.test('upgrade without a running watcher succeeds cleanly and preserves legacy records and logs', async subT => {
-    const f = fixture(subT);
-    assertIsolatedHome(f.home);
-    addWatcherlessRelease(f, '1.2.0');
-    atomicJson(path.join(f.root, 'watcher.json'), { pid: 999992, procStart: 'DEAD-WATCHER', packVersion: '1.0.0' });
-    const legacy = seedLegacyArtifacts(f.root, {
-      'OLD-1': { issue: 'OLD-1', attempt: 1, stage: 'mono-deliver', pid: 999991, procStart: 'DEAD-PROC-START' },
-    });
-    const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
-      processes: () => [],
-      cwdOf: () => f.tmp,
-      checkLogin: false,
-    });
-    assert.equal(res.code, 0, JSON.stringify(res));
-    assert.equal(res.outcome, 'installed', JSON.stringify(res));
-    assert.deepEqual(res.watchers, []);
-    legacy.assertIntact();
-  });
-
-  // 3. Live old worker: refuses install and names the worker, keeps worker/watcher/places/records intact; succeeds once worker stops.
-  await t.test('upgrade with a live old worker refuses and names it, keeps all legacy records and logs intact, and succeeds once stopped', async subT => {
-    const f = fixture(subT);
-    assertIsolatedHome(f.home);
-    addWatcherlessRelease(f, '1.2.0');
-    const workerChild = await spawnManagedChild(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-    subT.after(() => workerChild.stop({ signal: 'SIGKILL' }));
-    const workerStart = processStart(workerChild.pid);
-    const legacy = seedLegacyArtifacts(f.root, {
-      'LEGACY-42': { issue: 'LEGACY-42', attempt: 1, stage: 'mono-deliver', pid: workerChild.pid, procStart: workerStart },
-    });
-    const { child: watcherChild } = await spawnStubWatcher(subT, f);
-    const trackedPids = new Set([workerChild.pid, watcherChild.pid]);
-
-    const refused = await installPack({ ...f.options, tag: 'v1.2.0' }, {
-      processes: () => processTable().filter(row => trackedPids.has(row.pid)),
-      readArgv: readSystemArgv,
-      cwdOf: () => f.tmp,
-      checkLogin: false,
-    });
-    assert.equal(refused.code, 1, JSON.stringify(refused));
-    assert.equal(refused.outcome, 'stopped', JSON.stringify(refused));
-    assert.match(refused.reason, /работает старый исполнитель LEGACY-42/);
-    assert.doesNotThrow(() => process.kill(workerChild.pid, 0), 'live old worker must not be killed on refusal');
-    assert.doesNotThrow(() => process.kill(watcherChild.pid, 0), 'live old watcher must not be stopped before refusal');
-    legacy.assertIntact();
-
-    // Stop the fake worker -> retry install now succeeds, stops old watcher without respawn, and keeps workers.json/logs intact.
-    await workerChild.stop({ signal: 'SIGKILL' });
-    const installed = await installPack({ ...f.options, tag: 'v1.2.0' }, {
-      processes: () => processTable().filter(row => trackedPids.has(row.pid)),
-      readArgv: readSystemArgv,
-      cwdOf: () => f.tmp,
-      checkLogin: false,
-    });
-    assert.equal(installed.code, 0, JSON.stringify(installed));
-    assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
-    assert.equal(installed.watchers.length, 1);
-    assert.equal(installed.watchers[0].stopped, true);
-    assert.equal(installed.watchers[0].restarted, false);
-    await waitForPidExit(watcherChild.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
-    assert.throws(() => process.kill(watcherChild.pid, 0), { code: 'ESRCH' });
-    legacy.assertIntact();
-  });
-
-  // 4. P1.1 / P2-7: unrelated Node scripts (including with --import / -r value flags) must NEVER be signalled,
-  //    while a real watcher launched with Node flags (e.g. `node --no-warnings <old>/scripts/watch-workers.mjs`) IS stopped.
-  await t.test('Node flags before watch-workers.mjs are detected and stopped, while --import/-r runner with watcher path in args stays alive', async subT => {
-    const f = fixture(subT);
-    assertIsolatedHome(f.home);
-    addWatcherlessRelease(f, '1.2.0');
-    const runnerScript = path.join(f.tmp, 'runner-noop.mjs');
-    const preloadScript = path.join(f.tmp, 'preload-noop.mjs');
-    fs.writeFileSync(runnerScript, 'setInterval(() => {}, 1000);\n');
-    fs.writeFileSync(preloadScript, 'export const loaded = true;\n');
-
-    const bystanderDirect = await spawnManagedChild(
-      process.execPath,
-      [runnerScript, '--watcher', '/old/scripts/watch-workers.mjs', '--root', f.root],
-      { stdio: 'ignore' },
-    );
-    subT.after(() => bystanderDirect.stop({ signal: 'SIGKILL' }));
-
-    const bystanderImport = await spawnManagedChild(
-      process.execPath,
-      ['--import', preloadScript, runnerScript, '--watcher', '/old/scripts/watch-workers.mjs', '--root', f.root],
-      { stdio: 'ignore' },
-    );
-    subT.after(() => bystanderImport.stop({ signal: 'SIGKILL' }));
-
-    const bystanderStdin = await spawnManagedChild(
-      process.execPath,
-      ['-', '--watcher', '/old/scripts/watch-workers.mjs', '--root', f.root],
-      { stdio: ['pipe', 'ignore', 'ignore'] },
-    );
-    bystanderStdin.child.stdin.end('setInterval(() => {}, 1000);\n');
-    subT.after(() => bystanderStdin.stop({ signal: 'SIGKILL' }));
-
-    const stubScript = path.join(f.tmp, 'old-pack/scripts/watch-workers.mjs');
-    fs.mkdirSync(path.dirname(stubScript), { recursive: true });
-    fs.writeFileSync(stubScript, `
-      import fs from 'node:fs';
-      import path from 'node:path';
-      import { execFileSync } from 'node:child_process';
-      process.on('SIGTERM', () => process.exit(0));
-      const root = process.argv[process.argv.indexOf('--root') + 1];
-      const procStart = execFileSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).trim();
-      const file = path.join(root, 'watcher.json');
-      fs.writeFileSync(file + '.tmp', JSON.stringify({ pid: process.pid, procStart, packVersion: '1.0.0', startedAt: new Date().toISOString(), beatAt: new Date().toISOString(), intervalSec: 1 }));
-      fs.renameSync(file + '.tmp', file);
-      setInterval(() => {}, 1000);
-    `);
-    const flaggedWatcher = await spawnManagedChild(
-      process.execPath,
-      ['--no-warnings', '--import', preloadScript, stubScript, '--root', f.root, '--config', f.options.config, '--interval-sec', '30'],
-      { stdio: 'ignore' },
-    );
-    subT.after(() => flaggedWatcher.stop({ signal: 'SIGKILL' }));
-    await waitForFileState(path.join(f.root, 'watcher.json'), file => {
-      try { return JSON.parse(fs.readFileSync(file, 'utf8')).pid === flaggedWatcher.pid; } catch { return false; }
-    }, { child: flaggedWatcher.child, timeoutMs: 10_000 });
-
-    const trackedPids = new Set([bystanderDirect.pid, bystanderImport.pid, bystanderStdin.pid, flaggedWatcher.pid]);
-    const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
-      processes: () => processTable().filter(row => trackedPids.has(row.pid)),
-      readArgv: readSystemArgv,
-      cwdOf: () => f.tmp,
-      checkLogin: false,
-    });
-    assert.equal(res.code, 0, JSON.stringify(res));
-    assert.equal(res.outcome, 'installed', JSON.stringify(res));
-    assert.equal(res.watchers.length, 1, JSON.stringify(res.watchers));
-    assert.equal(res.watchers[0].root, f.root);
-    assert.equal(res.watchers[0].stopped, true);
-    assert.equal(res.watchers[0].restarted, false);
-    await waitForPidExit(flaggedWatcher.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
-    assert.throws(() => process.kill(flaggedWatcher.pid, 0), { code: 'ESRCH' }, 'flagged watcher must be stopped');
-    assert.doesNotThrow(() => process.kill(bystanderDirect.pid, 0), 'direct bystander process must stay alive');
-    assert.doesNotThrow(() => process.kill(bystanderImport.pid, 0), '--import bystander process must stay alive');
-    assert.doesNotThrow(() => process.kill(bystanderStdin.pid, 0), 'stdin bystander process must stay alive');
-  });
-
-  // 5. P1.2: two watchers for the same product root are BOTH stopped regardless of process-table row order.
-  for (const order of ['forward', 'reversed']) {
-    await t.test(`two live watchers for the same product root are both stopped (${order} process order)`, async subT => {
-      const f = fixture(subT);
-      assertIsolatedHome(f.home);
-      addWatcherlessRelease(f, '1.2.0');
-      const legacy = seedLegacyArtifacts(f.root, {});
-      const { child: first } = await spawnStubWatcher(subT, f);
-      const { child: second } = await spawnStubWatcher(subT, f);
-      // watcher.json now holds only `second.pid`; `first.pid` is a second live watcher for the same --root.
-      assert.equal(read(path.join(f.root, 'watcher.json')).pid, second.pid);
-      const trackedPids = new Set([first.pid, second.pid]);
-      const res = await installPack({ ...f.options, tag: 'v1.2.0' }, {
-        processes: () => {
-          const rows = processTable().filter(row => trackedPids.has(row.pid));
-          rows.sort((a, b) => (order === 'forward' ? a.pid - b.pid : b.pid - a.pid));
-          return rows;
-        },
-        readArgv: readSystemArgv,
-        cwdOf: () => f.tmp,
-        checkLogin: false,
-      });
-      assert.equal(res.code, 0, JSON.stringify(res));
-      assert.equal(res.outcome, 'installed', JSON.stringify(res));
-      assert.equal(res.watchers.length, 2, JSON.stringify(res.watchers));
-      assert.ok(res.watchers.every(w => w.root === f.root && w.stopped === true && w.restarted === false));
-      await waitForPidExit(first.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
-      await waitForPidExit(second.pid, { timeoutMs: DEFAULT_CHILD_EMERGENCY_MS });
-      assert.throws(() => process.kill(first.pid, 0), { code: 'ESRCH' }, 'first watcher must be stopped');
-      assert.throws(() => process.kill(second.pid, 0), { code: 'ESRCH' }, 'second watcher must be stopped');
-      legacy.assertIntact();
-    });
-  }
 });
 
 test('MONO-1520: Codex-only install and upgrade succeed, Mono opens in Codex, and .claude is never created', async t => {

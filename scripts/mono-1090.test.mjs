@@ -397,87 +397,6 @@ test('MONO-1090 Astra #3: crash between pointer switch and readyAt recovers prog
   assert.equal(enter.stdout.trim(), pack12);
 });
 
-test('MONO-1090 Install Finding #1: install restarts ONLY watchers running right before it, never starts stopped ones', async t => {
-  const f = makeFixture(t, 'mono-1090-watchers-');
-  const notesRoot = path.join(f.products, 'notes');
-  const prodCRoot = path.join(f.products, 'prod-c');
-  const notesDir = path.join(f.tmp, 'product-notes');
-  const prodCDir = path.join(f.tmp, 'product-c');
-  const notesCfg = path.join(notesDir, '.agents/mono-workflow.config.json');
-  const prodCCfg = path.join(prodCDir, '.agents/mono-workflow.config.json');
-  for (const d of [notesRoot, prodCRoot, path.dirname(notesCfg), path.dirname(prodCCfg)]) fs.mkdirSync(d, { recursive: true });
-  atomicJson(notesCfg, { projectName: 'Notes', linearTeam: 'Notes', orchestration: { dispatch: { product: 'notes' } } });
-  atomicJson(prodCCfg, { projectName: 'ProdC', linearTeam: 'ProdC', orchestration: { dispatch: { product: 'prod-c' } } });
-  // Notes has control active + registered in products.json + passed via --watcher-config (reproducing second-Mac incident!).
-  atomicJson(path.join(notesRoot, 'control.json'), { state: 'active' });
-  atomicJson(path.join(notesRoot, 'workers.json'), {});
-  // ProdC has a dead/stale watcher.json.
-  atomicJson(path.join(prodCRoot, 'control.json'), { state: 'active' });
-  atomicJson(path.join(prodCRoot, 'workers.json'), {});
-  atomicJson(path.join(prodCRoot, 'watcher.json'), { pid: 999991, procStart: 'DEAD-PROC', packVersion: '1.0.0' });
-  // Register notes alongside mono-agent-workflow in products.json.
-  const existingProducts = readJson(registryPath(f.root));
-  fs.writeFileSync(registryPath(f.root), JSON.stringify([
-    ...existingProducts,
-    fixtureProduct(notesDir, 'notes', 1, 'Notes', 'NT'),
-  ], null, 2), { mode: 0o600 });
-
-  // Case A: ZERO long-running watchers running (including a one-shot `watch-workers.mjs --once`, active notes,
-  // registered products, dead watcher.json, and --watcher-config) -> after install STILL zero watchers touched!
-  const stoppedA = [];
-  const resA = await installPack({
-    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
-    watcherConfigs: { [notesRoot]: notesCfg, [prodCRoot]: prodCCfg },
-    tag: f.v11.tag, commit: f.v11.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(100),
-  }, {
-    processes: () => [{
-      pid: 55501, ppid: 1, group: 55501, uid: process.getuid(), state: 'S',
-      procStart: 'ONCE-WATCHER-1', procStartEpoch: 1700000000,
-      command: `node /old/pack/scripts/watch-workers.mjs --once --root ${f.root} --config ${f.config}`,
-    }],
-    cwdOf: () => f.tmp,
-    stopWatcher: async (opts) => { stoppedA.push({ root: opts.root, argv: opts.argv }); },
-    checkLogin: false,
-  });
-  assert.equal(resA.code, 0, JSON.stringify(resA));
-  assert.deepEqual(stoppedA, [], 'with only a --once watcher and stopped products, install MUST NOT stop or start any watcher');
-  assert.deepEqual(resA.watchers, []);
-
-  // Case B: ONE long-running watcher with custom flags (for mono-agent-workflow) alongside a one-shot --once watcher
-  // for prodC and stopped notes -> ONLY mono-agent-workflow is stopped without restarting!
-  const liveWatcherPid = 55512;
-  const liveWatcherStart = 'LIVE-WATCHER-1';
-  atomicJson(path.join(f.root, 'watcher.json'), { pid: liveWatcherPid, procStart: liveWatcherStart, packVersion: '1.1.0' });
-  const stoppedB = [];
-  const resB = await installPack({
-    root: f.root, productsRoot: f.products, repo: f.repo, config: f.config,
-    watcherConfigs: { [notesRoot]: notesCfg, [prodCRoot]: prodCCfg },
-    tag: f.v12.tag, commit: f.v12.sha, home: f.home, env: f.env, codexOutsideWorkbench: true, readClock: () => makeClock(200),
-  }, {
-    processes: () => [
-      {
-        pid: liveWatcherPid, ppid: 1, group: liveWatcherPid, uid: process.getuid(), state: 'S',
-        procStart: liveWatcherStart, procStartEpoch: 1700000000,
-        command: `node /old/pack/scripts/watch-workers.mjs --root ${f.root} --config ${f.config} --interval-sec 30 --stall-sec 180`,
-      },
-      {
-        pid: 55513, ppid: 1, group: 55513, uid: process.getuid(), state: 'S',
-        procStart: 'ONCE-WATCHER-2', procStartEpoch: 1700000000,
-        command: `node /old/pack/scripts/watch-workers.mjs --root ${prodCRoot} --config ${prodCCfg} --once`,
-      },
-    ],
-    cwdOf: () => f.tmp,
-    stopWatcher: async (opts) => { stoppedB.push({ root: opts.root, config: opts.config, argv: opts.argv }); },
-    checkLogin: false,
-  });
-  assert.equal(resB.code, 0, JSON.stringify(resB));
-  assert.deepEqual(stoppedB.map(row => row.root), [f.root], 'ONLY the 1 long-running watcher must be stopped (never --once): ' + JSON.stringify(stoppedB));
-  assert.equal(stoppedB[0].root, f.root);
-  assert.equal(stoppedB[0].config, f.config);
-  assert.deepEqual(stoppedB[0].argv, ['--root', f.root, '--config', f.config, '--interval-sec', '30', '--stall-sec', '180']);
-  assert.deepEqual(resB.watchers, [{ root: f.root, config: f.config, argv: stoppedB[0].argv, stopped: true, restarted: false }]);
-});
-
 test('MONO-1090 Install Finding #2: pack-install publishes to ~/.mono/releases/current.json so #735/#737 bind old tasks to 1.1.0 and new tasks to 1.2.0', async t => {
   const f = makeFixture(t, 'mono-1090-release-store-');
   const overrides = { processes: () => [], cwdOf: () => f.tmp, restartWatcher: async () => {}, checkLogin: false };
@@ -812,7 +731,7 @@ test('MONO-1221: an open chat bound through the release store keeps the old plug
 
 test('MONO-1230: a started task keeps its pack through another case of CODEX_HOME and through a moved plugin folder', t => {
   const { home, place, pack, seed, remove } = oldPluginPlace(t);
-  const upper = path.join(home, '.CODEX'), workers = path.join(home, 'products/mono/workers.json');
+  const upper = path.join(home, '.CODEX');
   const chat = path.join(place, 'sessions/2026/12/25/rollout-2026-12-25T10-00-00-chat-9.jsonl');
   const bind = { releasesRoot: defaultReleasesRoot(home), host: 'codex', profile: place, product: 'mono', sessionId: 'chat-9', env: {}, legacyFallbackPackRoot: pack };
   const guarded = (label, codexHome) => {
@@ -820,9 +739,6 @@ test('MONO-1230: a started task keeps its pack through another case of CODEX_HOM
     fs.writeFileSync(chat, '');
     assert.deepEqual([remove(codexHome)].map(({ reason, calls }) => [/задача chat-9$/.test(reason), calls]), [[true, []]], `${label}: chat`);
     fs.rmSync(chat);
-    atomicJson(workers, { 'MONO-7': { issue: 'MONO-7', attempt: 1, pid: process.pid, packRoot: pack } });
-    assert.deepEqual([remove(codexHome)].map(({ reason, calls }) => [/задача MONO-7$/.test(reason), calls]), [[true, []]], `${label}: live worker`);
-    fs.rmSync(workers);
   };
   seed('[plugins."mono@mono-marketplace"]\nenabled = true\n');
   resolveOrBindPackRoot(bind);
@@ -932,13 +848,6 @@ test('MONO-1221: a started task or a broken codex keeps the old plugin until the
   assert.notEqual(resolve('chat-2').packRoot, old.cache, 'a new task takes the active release');
 
   fs.rmSync(chat);
-  // Registered after the catalog check: a live worker may write to the temporary folder that holds this fixture.
-  const onAfterDecision = () => atomicJson(path.join(f.root, 'workers.json'), { 'MONO-7': { issue: 'MONO-7', attempt: 1, pid: process.pid, packRoot: old.cache } });
-  await kept(f.v12, 200, /его использует задача MONO-7$/, { onAfterDecision });
-  assert.deepEqual(old.calls(), []);
-
-  // Dead legacy worker entry (P2 #14) no longer holds the old Codex plugin cache.
-  atomicJson(path.join(f.root, 'workers.json'), { 'MONO-7': { issue: 'MONO-7', attempt: 1, pid: 99999999, packRoot: old.cache } });
   fs.writeFileSync(path.join(f.tmp, 'codex-broken'), '');
   await kept(f.v12, 300, /не удалён, повтор при следующем обновлении: Error: codex is broken$/);
   fs.rmSync(path.join(f.tmp, 'codex-broken'));

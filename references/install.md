@@ -609,19 +609,18 @@ the host/pack or pin an earlier model in `models.roles.<role>.model`.
 
 ## Quiescence
 
-An incompatible (`--breaking`) update requires each product's state to have no
-live legacy workers in `workers.json` and `control.state=idle` (checked via
+An incompatible (`--breaking`) update requires each product's state to have
+`control.state=idle` (checked via
 `scripts/verify-pack-state.mjs quiescence --root /path/to/own/product-state`).
 Each product confirms its own quiescence; never edit another product state.
 Rollback installs the previous version under the same installer checks.
-Model-benchmark roots (`mono-bench-*` under the products directory) count as active only when backed by a live non-watcher process, lock, or unreadable state; `pack-install.mjs` stops any live legacy `watch-workers.mjs` without restarting it and never deletes benchmark roots during installation. Restart
+Model-benchmark roots (`mono-bench-*` under the products directory) count as active only when backed by a live non-watcher process, lock, or unreadable state; `pack-install.mjs` never deletes benchmark roots during installation. Restart
 sessions after cut-over. Ordinary compatible updates use the folder condition
 in [Plugin Updates](#plugin-updates); they do not require machine-wide quiescence.
 
 ## Install-Source Verification (Deploy)
 
-Verify the expected GitHub merge SHA for per-merge, or T and every task's merge
-ancestry for the optional wave-drain path, from its matching main checkout. A mismatch is a deploy
+Verify the expected GitHub merge SHA from its matching main checkout. A mismatch is a deploy
 blocker. The checkout verifies Git objects; GitHub is the plugin copy source.
 
 ## Project Config Contract

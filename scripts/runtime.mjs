@@ -1104,7 +1104,6 @@ export function identity(value) {
   return typeof value?.packVersion === "string" && value.packVersion.length > 0 &&
     (value.sourceCommit === undefined || (typeof value.sourceCommit === 'string' && /^[a-f0-9]{40}$/.test(value.sourceCommit))) && Number.isInteger(value.surfaceRevision) && value.surfaceRevision > 0;
 }
-export const IDENTITY_FIELDS = Object.freeze(["packVersion", "sourceCommit", "surfaceRevision"]);
 export function requireCompatiblePack(installed, expected) {
   if (installed.surfaceRevision !== expected.surfaceRevision)
     throw new Error(`surfaceRevision expected ${expected.surfaceRevision} but installed ${installed.surfaceRevision}; start a new attempt`);
