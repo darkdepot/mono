@@ -51,7 +51,62 @@ read_version() {
     validate_version "$env_version"
     return $?
   fi
+  if [ -n "${resolved_install_version:-}" ]; then
+    validate_version "$resolved_install_version"
+    return $?
+  fi
   return 1
+}
+
+extract_install_version_arg() {
+  [ "${1:-}" = "install" ] || return 1
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --version)
+        shift; [ "$#" -gt 0 ] || return 1
+        cand="${1#v}"
+        validate_version "$cand" && return 0
+        return 1
+        ;;
+      --version=*)
+        cand="${1#--version=}"; cand="${cand#v}"
+        validate_version "$cand" && return 0
+        return 1
+        ;;
+      --codex-home|--mono-home|--base-url)
+        shift; [ "$#" -gt 0 ] && shift
+        ;;
+      -*)
+        shift
+        ;;
+      *)
+        cand="${1#v}"
+        validate_version "$cand" && return 0
+        return 1
+        ;;
+    esac
+  done
+  return 1
+}
+
+resolve_latest_release_version() {
+  rl_url="${MONO_LATEST_RELEASE_URL:-https://github.com/darkdepot/mono/releases/latest}"
+  rl_strict=1
+  if [ -n "${MONO_LATEST_RELEASE_URL:-}" ]; then rl_strict=0; fi
+  command -v curl >/dev/null 2>&1 || return 1
+  if [ "$rl_strict" = "1" ]; then
+    rl_eff="$(curl -fsSLI --connect-timeout 30 --speed-limit 1 --speed-time 30 --proto '=https' --proto-redir '=https' -o /dev/null -w '%{url_effective}' -- "$rl_url" 2>/dev/null || :)"
+  else
+    rl_eff="$(curl -fsSLI --connect-timeout 30 --speed-limit 1 --speed-time 30 -o /dev/null -w '%{url_effective}' -- "$rl_url" 2>/dev/null || :)"
+  fi
+  case "$rl_eff" in
+    */tag/v*) rl_ver="${rl_eff##*/tag/v}" ;;
+    */tag/*) rl_ver="${rl_eff##*/tag/}" ;;
+    *) return 1 ;;
+  esac
+  rl_ver="${rl_ver%%[?#]*}"
+  validate_version "$rl_ver"
 }
 
 resolve_pack_root() {
@@ -365,31 +420,47 @@ if [ "${MONO_RELEASE_ONLY:-0}" != "1" ] && [ -f "$pack_root/native/workspace.blo
     dev_root="$dev_cache_base/mono/dev"
     dev_bin="$dev_root/$dev_hash/mono"
     [ -f "$dev_bin" ] && [ -x "$dev_bin" ] && [ -s "$dev_bin" ] && exec_target "$dev_bin" "$@"
-    mkdir -p -- "$dev_root" || fail "cannot create dev cache directory: $dev_root"
-    dev_root="$(cd -P -- "$dev_root" && pwd -P)"
-    make_work_dir "$dev_root"
-    tmp_bin="$work_dir/mono"
-    claim_shared_src "$dev_cache_base/mono/dev-work"
-    if snapshot_and_build "$dev_hash"; then sb_rc=0; else sb_rc=$?; fi
-    if [ "$sb_rc" -eq 0 ] || [ "$sb_rc" -eq 10 ]; then exec_target "$dev_bin" "$@"; fi
-    # Shared snapshot changed or failed mid-build: fall back once to this process's temp dir.
-    if [ "$using_shared" -eq 1 ] && { [ "$sb_rc" -eq 2 ] || [ "$sb_rc" -eq 3 ]; }; then
-      release_busy; using_shared=0; snap_dir="$work_dir/src"
-      fresh_hash="$(native_fingerprint "$pack_root/native")" || fail "failed to hash native/ sources"
-      if snapshot_and_build "$fresh_hash"; then sb_rc=0; else sb_rc=$?; fi
+    if [ "${MONO_NO_DOWNLOAD:-0}" != "1" ]; then
+      mkdir -p -- "$dev_root" || fail "cannot create dev cache directory: $dev_root"
+      dev_root="$(cd -P -- "$dev_root" && pwd -P)"
+      make_work_dir "$dev_root"
+      tmp_bin="$work_dir/mono"
+      claim_shared_src "$dev_cache_base/mono/dev-work"
+      if snapshot_and_build "$dev_hash"; then sb_rc=0; else sb_rc=$?; fi
       if [ "$sb_rc" -eq 0 ] || [ "$sb_rc" -eq 10 ]; then exec_target "$dev_bin" "$@"; fi
+      # Shared snapshot changed or failed mid-build: fall back once to this process's temp dir.
+      if [ "$using_shared" -eq 1 ] && { [ "$sb_rc" -eq 2 ] || [ "$sb_rc" -eq 3 ]; }; then
+        release_busy; using_shared=0; snap_dir="$work_dir/src"
+        fresh_hash="$(native_fingerprint "$pack_root/native")" || fail "failed to hash native/ sources"
+        if snapshot_and_build "$fresh_hash"; then sb_rc=0; else sb_rc=$?; fi
+        if [ "$sb_rc" -eq 0 ] || [ "$sb_rc" -eq 10 ]; then exec_target "$dev_bin" "$@"; fi
+      fi
+      fail "local build snapshot could not be verified"
     fi
-    fail "local build snapshot could not be verified"
   fi
 fi
 
 # 3. Release cache (<mono_home>/bin/<version>/mono-<platform>).
-version="$(read_version)" || fail "invalid or missing VERSION file (or MONO_VERSION): $pack_root/VERSION"
+resolved_install_version=""
+if ! version="$(read_version)"; then
+  if [ -z "$env_version" ] && [ "${1:-}" = "install" ]; then
+    if resolved_install_version="$(extract_install_version_arg "$@")"; then
+      version="$resolved_install_version"
+    elif [ "${MONO_NO_DOWNLOAD:-0}" != "1" ] && resolved_install_version="$(resolve_latest_release_version)"; then
+      version="$resolved_install_version"
+    else
+      fail "invalid or missing VERSION file (or MONO_VERSION): $pack_root/VERSION"
+    fi
+  else
+    fail "invalid or missing VERSION file (or MONO_VERSION): $pack_root/VERSION"
+  fi
+fi
 mono_home="$(resolve_mono_home)"
 release_dir="$mono_home/bin/$version"; release_bin="$release_dir/mono-$platform"
 [ -f "$release_bin" ] && [ -x "$release_bin" ] && [ -s "$release_bin" ] && exec_target "$release_bin" "$@"
 
 # 4. Download release asset + SHA256SUMS.txt, verify SHA-256, atomically cache.
+[ "${MONO_NO_DOWNLOAD:-0}" != "1" ] || fail "release binary not cached and download disabled: $release_bin"
 strict_https=1
 if [ -n "${MONO_RELEASE_BASE_URL:-}" ]; then
   strict_https=0; base_url="$MONO_RELEASE_BASE_URL"
